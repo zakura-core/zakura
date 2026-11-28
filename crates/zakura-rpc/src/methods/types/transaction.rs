@@ -536,7 +536,6 @@ impl TransactionTemplate<NegativeOrZero> {
                 Zatoshis::try_from(issuance.block_subsidy)?,
                 Zatoshis::try_from(issuance.lockbox_value)?,
                 Zatoshis::try_from(issuance.fees)?,
-                Zatoshis::try_from(issuance.nsm_fee_contribution)?,
             );
             config.coinbase_data = miner_params
                 .data()

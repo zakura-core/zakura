@@ -807,17 +807,6 @@ impl V7Chain {
                 "value pool deltas of a v7 transaction MUST sum to zero",
             ),
             (
-                "an NSM delta, whose bundle is not active at NU7.1",
-                ValueDeltas {
-                    transparent: amount(fee),
-                    fee: amount(-fee + 1),
-                    nsm: amount(-1),
-                    ..ValueDeltas::default()
-                },
-                SIGHASH_ALL,
-                "v7 bundle Nsm is not active",
-            ),
-            (
                 "a SIGHASH_NONE signature",
                 stated_fee_deltas(),
                 SIGHASH_NONE,
@@ -831,6 +820,32 @@ impl V7Chain {
                 "a v7 transaction with {description} is rejected with {error:?}: {message}",
             );
         }
+
+        // NU7.1 does not activate the NSM bundle. Signing converts the transaction to
+        // zcash_primitives, which cannot represent an NSM delta, so this signs the
+        // transfer without it and adds it afterwards. The node rejects the inactive bundle
+        // before it checks any script, so it never reaches the stale signature.
+        let mut with_nsm = signed_transfer(
+            key,
+            &coin,
+            to_key_less_fee(&coin)?,
+            stated_fee_deltas(),
+            SIGHASH_ALL,
+        )?;
+        let Transaction::V7 { v7_fields, .. } = &mut with_nsm else {
+            unreachable!("signed_transfer builds a v7 transaction");
+        };
+        v7_fields.value_deltas = ValueDeltas {
+            transparent: amount(fee),
+            fee: amount(-fee + 1),
+            nsm: amount(-1),
+            ..ValueDeltas::default()
+        };
+        let message = self.node.send_rejected(&with_nsm).await?;
+        assert!(
+            message.contains("v7 bundle Nsm is not active"),
+            "a v7 transaction with an NSM delta is rejected as inactive: {message}",
+        );
 
         // A v7 transaction encodes its consensus branch ID, and v7 starts at NU7.1, so
         // the v7 decoder rejects an earlier one before the transaction reaches the
@@ -1317,8 +1332,14 @@ fn add_coinbase_fault(
     // The zatoshis that the fault adds to the miner's output.
     let miner_change = match fault {
         CoinbaseFault::FeeBelowBlockFees => {
-            deltas.fee = (deltas.fee - one.constrain()?)?;
-            -1
+            // The coinbase's delta follows its fee delta, so the coinbase stays consistent
+            // with itself and only the block's fees reject it.
+            let contribution = |fee: Amount<NegativeAllowed>| i64::from(fee) * NSM_FEE_TENTHS / 10;
+            let lowered = (deltas.fee - one.constrain()?)?;
+            let released = contribution(deltas.fee) - contribution(lowered);
+            deltas.fee = lowered;
+            deltas.coinbase = (deltas.coinbase + delta(released)?)?;
+            released - 1
         }
         CoinbaseFault::HeightAhead => {
             // A coinbase expires at its own height, so the expiry moves with it.

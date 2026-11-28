@@ -2,15 +2,17 @@
 //!
 //! Decoding already enforces the rules on each bundle's own encoding. The rules here
 //! relate a transaction's bundles to each other, to the epoch of its block, and to the
-//! outputs it spends. The coinbase rules that relate the coinbase transaction to its
-//! block live with the block's miner fee check.
+//! outputs it spends. The rules that one transaction decides by itself come from
+//! `zcash_primitives`, the one implementation that wallets, the builder, and this node
+//! share. The coinbase rules that relate the coinbase transaction to its block live with
+//! the block's miner fee check.
 //!
 //! [ZIP 248]: https://zips.z.cash/zip-0248
 
 use zakura_chain::{
-    parameters::NetworkUpgrade,
+    parameters::{subsidy::SubsidyError, NetworkUpgrade},
     transaction::{
-        v7::{BundleKind, ValueDeltas},
+        v7::{BundleKind, RuleCheckError, TransactionRuleError, ValueDeltas},
         Transaction,
     },
     transparent,
@@ -37,7 +39,10 @@ pub(crate) fn activation(bundle: BundleKind) -> Option<NetworkUpgrade> {
         | BundleKind::Orchard
         | BundleKind::Ironwood
         | BundleKind::Fee => Some(NetworkUpgrade::Nu7_1),
-        // NU7.1 does not deploy ZIP 233.
+        // NU7.1 does not deploy ZIP 233. Activating it also needs `zcash_primitives` to
+        // decode an NSM delta and to check ZIP 233's sign rule on it in
+        // `check_v7_transaction_rules`, and its output rule to count a ZIP 233 amount as
+        // an output, as `check::has_inputs_and_outputs` does.
         BundleKind::Nsm => None,
     }
 }
@@ -47,7 +52,7 @@ pub(crate) fn activation(bundle: BundleKind) -> Option<NetworkUpgrade> {
 /// versions pass.
 ///
 /// These run before the spent outputs are loaded, so a transaction that fails them costs
-/// no state lookups.
+/// no state lookups. The transaction verifier checks the expiry height range before them.
 pub(crate) fn check_bundles_and_deltas(
     tx: &Transaction,
     network_upgrade: NetworkUpgrade,
@@ -55,12 +60,12 @@ pub(crate) fn check_bundles_and_deltas(
     let Some(fields) = tx.v7_fields() else {
         return Ok(());
     };
-    let deltas = &fields.value_deltas;
 
+    // `zcash_primitives` checks these when decoding, so they run before
+    // `transaction_rules_hold` converts the transaction, and their errors name the rule.
     bundles_are_active(tx, network_upgrade)?;
-    deltas_have_bundles(tx, deltas)?;
-    delta_signs_are_valid(tx, deltas)?;
-    deltas_balance(tx, deltas)
+    deltas_have_bundles(tx, &fields.value_deltas)?;
+    transaction_rules_hold(tx, network_upgrade)
 }
 
 /// Checks the ZIP 248 rule that relates a v7 transaction's transparent delta to the
@@ -121,7 +126,9 @@ fn deltas_have_bundles(tx: &Transaction, deltas: &ValueDeltas) -> Result<(), Tra
     Ok(())
 }
 
-/// Checks the sign rules on the fee and NSM value pool deltas.
+/// Checks the rules that one v7 transaction decides by itself with
+/// [`Transaction::check_v7_transaction_rules`], mapping each violation to the error of
+/// the rule it breaks.
 ///
 /// # Consensus
 ///
@@ -129,61 +136,54 @@ fn deltas_have_bundles(tx: &Transaction, deltas: &ValueDeltas) -> Result<(), Tra
 /// > nonnegative. [...] For non-coinbase transactions, the value of
 /// > mValuePoolDeltas[FeeBundleId] MUST be nonpositive.
 ///
-/// <https://zips.z.cash/zip-0248#cross-bundle-and-chain-context-rules>
-///
-/// > The value of mValuePoolDeltas[NSMBundleId], if present, MUST be nonpositive.
-///
-/// <https://zips.z.cash/zip-0233#changes-to-the-zcash-protocol-specification>
-///
-/// ZIP 2002 and ZIP 233 also bound each value's absolute value by MAX_MONEY, which the
-/// delta's amount type already guarantees.
-///
-/// NU7.1 does not activate the NSM bundle, so [`bundles_are_active`] rejects an NSM
-/// delta first. This rule holds once an upgrade activates it.
-pub(crate) fn delta_signs_are_valid(
-    tx: &Transaction,
-    deltas: &ValueDeltas,
-) -> Result<(), TransactionError> {
-    let fee = i64::from(deltas.fee);
-    if tx.is_coinbase() && fee < 0 {
-        return Err(TransactionError::V7CoinbaseFeeRemovesValue);
-    }
-    if !tx.is_coinbase() && fee > 0 {
-        return Err(TransactionError::V7FeeAddsValue);
-    }
-    if i64::from(deltas.nsm) > 0 {
-        return Err(TransactionError::V7NsmAddsValue);
-    }
-    Ok(())
-}
-
-/// Checks that the value pool deltas sum to zero.
-///
-/// # Consensus
-///
 /// > For every transaction, the sum of all value pool delta values MUST equal 0.
 ///
-/// This replaces, for v7 transactions, the implicit fee of earlier versions: a v7
-/// transaction states its fee in its fee bundle.
-fn deltas_balance(tx: &Transaction, deltas: &ValueDeltas) -> Result<(), TransactionError> {
-    // Each delta is within ±MAX_MONEY, so the sum of seven fits in an i128 without
-    // overflow.
-    let sum: i128 = [
-        deltas.transparent,
-        deltas.coinbase,
-        tx.sapling_value_balance().sapling_amount(),
-        tx.orchard_value_balance().orchard_amount(),
-        tx.ironwood_value_balance().ironwood_amount(),
-        deltas.fee,
-        deltas.nsm,
-    ]
-    .into_iter()
-    .map(|delta| i128::from(i64::from(delta)))
-    .sum();
-    if sum == 0 {
-        Ok(())
-    } else {
-        Err(TransactionError::V7UnbalancedValuePoolDeltas)
+/// <https://zips.z.cash/zip-0248#cross-bundle-and-chain-context-rules>
+///
+/// The check also covers the input and output, Orchard pool, and coinbase rules that
+/// [`TransactionRuleError`] lists. Its coinbase rules check the coinbase bundle against
+/// itself. The block checks the bundle against the block.
+fn transaction_rules_hold(
+    tx: &Transaction,
+    network_upgrade: NetworkUpgrade,
+) -> Result<(), TransactionError> {
+    tx.check_v7_transaction_rules(network_upgrade)
+        .map_err(|error| match error {
+            RuleCheckError::Rule(rule) => rule_error(tx, rule),
+            // `zcash_primitives` also checks, when decoding, that each Orchard and Ironwood
+            // action's `rk` is a valid point, which this node's decoder leaves to signature
+            // verification. Whether a transaction converts depends only on its bytes, so a
+            // failure is an invalid transaction, as it is for every earlier version.
+            RuleCheckError::Unrepresentable(_) => {
+                TransactionError::UnsupportedByNetworkUpgrade(tx.version(), network_upgrade)
+            }
+        })
+}
+
+/// Returns the error of the rule that `rule` reports `tx` breaking.
+fn rule_error(tx: &Transaction, rule: TransactionRuleError) -> TransactionError {
+    match rule {
+        TransactionRuleError::CoinbaseFeeNegative => TransactionError::V7CoinbaseFeeRemovesValue,
+        TransactionRuleError::FeePositive => TransactionError::V7FeeAddsValue,
+        TransactionRuleError::Unbalanced => TransactionError::V7UnbalancedValuePoolDeltas,
+        TransactionRuleError::TransparentDeltaMismatch => {
+            TransactionError::V7TransparentDeltaMismatch
+        }
+        TransactionRuleError::NoInputs => TransactionError::NoInputs,
+        TransactionRuleError::NoOutputs => TransactionError::NoOutputs,
+        TransactionRuleError::OrchardBalanceNegative => TransactionError::DisabledAddToOrchardPool,
+        TransactionRuleError::CoinbaseDeltaMismatch => SubsidyError::V7CoinbaseDeltaMismatch.into(),
+        TransactionRuleError::CoinbaseExpiryMismatch => match tx.coinbase_height() {
+            Some(block_height) => TransactionError::CoinbaseExpiryBlockHeight {
+                expiry_height: tx.expiry_height(),
+                block_height,
+                transaction_hash: tx.hash(),
+            },
+            None => TransactionError::V7RuleViolated(rule.to_string()),
+        },
+        // A rule that a later `zcash_primitives` adds. It is enforced as soon as the Common
+        // pin moves, so moving the pin is a consensus change.
+        _ => TransactionError::V7RuleViolated(rule.to_string()),
     }
 }
 

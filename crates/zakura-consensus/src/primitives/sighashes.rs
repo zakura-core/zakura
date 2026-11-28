@@ -36,28 +36,20 @@ impl From<SigHash> for BundleSighashes {
     }
 }
 
-impl orchard::bundle::SignatureDigests for BundleSighashes {
-    fn spend_auth(&self, index: usize) -> Option<[u8; 32]> {
-        match self {
-            Self::Shared(sighash) => Some(sighash.0),
-            Self::PerSignature(sighashes) => sighashes.spend_auth(index),
+impl From<&BundleSighashes> for orchard::bundle::SignatureDigests {
+    fn from(sighashes: &BundleSighashes) -> Self {
+        match sighashes {
+            BundleSighashes::Shared(sighash) => sighash.0.into(),
+            BundleSighashes::PerSignature(sighashes) => sighashes.as_ref().clone().into(),
         }
-    }
-
-    fn binding(&self) -> [u8; 32] {
-        self.commitment()
     }
 }
 
-impl sapling_crypto::bundle::SignatureDigests for BundleSighashes {
-    fn spend_auth(&self, index: usize) -> Option<[u8; 32]> {
-        match self {
-            Self::Shared(sighash) => Some(sighash.0),
-            Self::PerSignature(sighashes) => sighashes.spend_auth(index),
+impl From<&BundleSighashes> for sapling_crypto::bundle::SignatureDigests {
+    fn from(sighashes: &BundleSighashes) -> Self {
+        match sighashes {
+            BundleSighashes::Shared(sighash) => sighash.0.into(),
+            BundleSighashes::PerSignature(sighashes) => sighashes.as_ref().clone().into(),
         }
-    }
-
-    fn binding(&self) -> [u8; 32] {
-        self.commitment()
     }
 }

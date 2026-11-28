@@ -581,11 +581,14 @@ fn v7_coinbase_is_valid(
             signed(expected_block_subsidy) - signed(lockbox_deposit) - contribution
         })
         .map_err(|_| SubsidyError::Underflow)?;
-    if deltas.coinbase != expected_coinbase_delta {
-        Err(SubsidyError::V7CoinbaseDeltaMismatch)?;
-    }
+    // The transaction verifier's rule check already ties the coinbase delta to the
+    // bundle's subsidy and lockbox deposit and to the fee delta, so check the fee delta
+    // against the block first: a wrong fee then fails as a fee mismatch.
     if deltas.fee != signed(block_transaction_fees) {
         Err(SubsidyError::V7CoinbaseFeesMismatch)?;
+    }
+    if deltas.coinbase != expected_coinbase_delta {
+        Err(SubsidyError::V7CoinbaseDeltaMismatch)?;
     }
 
     Ok(())

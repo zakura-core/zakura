@@ -14,6 +14,7 @@ mod deltas;
 mod digest;
 mod fields;
 mod registry;
+mod rules;
 mod sighash;
 
 #[cfg(test)]
@@ -24,6 +25,7 @@ pub use fields::{
     MAX_COINBASE_DATA_LEN,
 };
 pub use registry::BundleKind;
+pub use rules::{RuleCheckError, TransactionRuleError};
 pub use sighash::{ShieldedBundle, ShieldedSighashes};
 
 pub(crate) use codec::{read, V7_VERSION_GROUP_ID};

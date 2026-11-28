@@ -19,12 +19,13 @@ use zakura_chain::{
     amount::{Amount, NegativeAllowed, NonNegative},
     block::Height,
     parameters::{
+        subsidy::SubsidyError,
         testnet::{ConfiguredActivationHeights, Parameters},
         Network, NetworkUpgrade,
     },
     serialization::ZcashDeserializeInto,
     transaction::{
-        v7::{BundleKind, CoinbaseBundle, ShieldedBundle, V7Fields, ValueDeltas},
+        v7::{BundleKind, CoinbaseBundle, RuleCheckError, ShieldedBundle, V7Fields, ValueDeltas},
         LockTime, SigHash, SigHasher, Transaction,
     },
     transparent,
@@ -113,7 +114,8 @@ fn balanced_transfer_deltas() -> ValueDeltas {
     }
 }
 
-/// A v7 coinbase transaction that pays 100 zatoshis of subsidy and collects no fees.
+/// A v7 coinbase transaction that pays 100 zatoshis of subsidy, collects no fees, and
+/// expires at its block height.
 fn coinbase(value_deltas: ValueDeltas) -> Transaction {
     let bundle = CoinbaseBundle::new(
         NU7_1_HEIGHT,
@@ -127,7 +129,17 @@ fn coinbase(value_deltas: ValueDeltas) -> Transaction {
         value: 100.try_into().expect("valid"),
         lock_script: transparent::Script::new(&[0x51]),
     };
-    v7(Vec::new(), vec![output], value_deltas, Some(bundle))
+    with_expiry(
+        v7(Vec::new(), vec![output], value_deltas, Some(bundle)),
+        NU7_1_HEIGHT,
+    )
+}
+
+fn with_expiry(mut tx: Transaction, height: Height) -> Transaction {
+    if let Transaction::V7 { expiry_height, .. } = &mut tx {
+        *expiry_height = height;
+    }
+    tx
 }
 
 /// Runs both phases of the ZIP 248 checks in the verifier's order.
@@ -245,36 +257,125 @@ fn fee_sign_depends_on_the_transaction_kind() {
     );
 }
 
-/// ZIP 233's NSM delta removes value from circulation, so a positive one is rejected.
+/// NU7.1 does not activate ZIP 233's NSM bundle, so an NSM delta of either sign is
+/// rejected as inactive. That check runs before the transaction is converted for the
+/// `zcash_primitives` rule check, which cannot represent an NSM delta.
 #[test]
-fn nsm_delta_must_not_add_value() {
+fn nsm_delta_is_rejected_before_the_rule_check() {
     let _init_guard = zakura_test::init();
-    let with_nsm = |nsm: i64| {
-        transfer(ValueDeltas {
+    for nsm in [-1, 1] {
+        let (tx, _) = transfer(ValueDeltas {
             nsm: amount(nsm),
             fee: amount(-9_999 - nsm),
             ..balanced_transfer_deltas()
+        });
+        assert_eq!(
+            zip248::check_bundles_and_deltas(&tx, NetworkUpgrade::Nu7_1),
+            Err(TransactionError::V7BundleNotActive(BundleKind::Nsm)),
+            "{nsm}"
+        );
+        assert!(
+            matches!(
+                tx.check_v7_transaction_rules(NetworkUpgrade::Nu7_1),
+                Err(RuleCheckError::Unrepresentable(_))
+            ),
+            "{nsm}"
+        );
+    }
+}
+
+/// A coinbase transaction's delta is its bundle's subsidy less its lockbox deposit and
+/// the ZIP 235 contribution from the fees it collects.
+#[test]
+fn coinbase_delta_must_match_its_bundle() {
+    let _init_guard = zakura_test::init();
+    let tx = coinbase(ValueDeltas {
+        transparent: amount(-99),
+        coinbase: amount(99),
+        ..ValueDeltas::default()
+    });
+    assert_eq!(
+        check_at_nu7_1(&tx, &[]),
+        Err(SubsidyError::V7CoinbaseDeltaMismatch.into())
+    );
+}
+
+#[test]
+fn coinbase_expiry_must_be_its_bundle_height() {
+    let _init_guard = zakura_test::init();
+    let tx = with_expiry(
+        coinbase(ValueDeltas {
+            transparent: amount(-100),
+            coinbase: amount(100),
+            ..ValueDeltas::default()
+        }),
+        Height(0),
+    );
+    assert_eq!(
+        check_at_nu7_1(&tx, &[]),
+        Err(TransactionError::CoinbaseExpiryBlockHeight {
+            expiry_height: None,
+            block_height: NU7_1_HEIGHT,
+            transaction_hash: tx.hash(),
         })
-        .0
+    );
+}
+
+#[test]
+fn transaction_needs_an_output() {
+    let _init_guard = zakura_test::init();
+    let (tx, spent) = transfer(balanced_transfer_deltas());
+    let Transaction::V7 { inputs, .. } = &tx else {
+        unreachable!("the fixture is v7");
     };
-    let deltas = |tx: &Transaction| tx.v7_fields().expect("the fixture is v7").value_deltas;
+    let no_outputs = v7(
+        inputs.clone(),
+        Vec::new(),
+        ValueDeltas {
+            transparent: amount(10_000),
+            fee: amount(-10_000),
+            ..ValueDeltas::default()
+        },
+        None,
+    );
+    assert_eq!(
+        check_at_nu7_1(&no_outputs, &spent),
+        Err(TransactionError::NoOutputs)
+    );
+}
 
-    let adds_value = with_nsm(1);
-    assert_eq!(
-        zip248::delta_signs_are_valid(&adds_value, &deltas(&adds_value)),
-        Err(TransactionError::V7NsmAddsValue)
-    );
-    let removes_value = with_nsm(-1);
-    assert_eq!(
-        zip248::delta_signs_are_valid(&removes_value, &deltas(&removes_value)),
-        Ok(())
-    );
+/// This node's decoder keeps an Ironwood action's `rk` as bytes, but `zcash_primitives`
+/// rejects one that is not a valid point when the rule check converts the transaction.
+/// That depends only on the transaction, so it is rejected as invalid, not retried.
+#[test]
+fn ironwood_rk_that_is_not_a_point_is_invalid() {
+    let _init_guard = zakura_test::init();
+    let mut tx = SHIELDING_TO_IRONWOOD.tx.clone();
+    let Transaction::V7 {
+        ironwood_shielded_data: Some(ironwood),
+        ..
+    } = &mut tx
+    else {
+        unreachable!("the fixture is a v7 transaction with an Ironwood bundle");
+    };
+    ironwood
+        .actions
+        .iter_mut()
+        .next()
+        .expect("the bundle has an action")
+        .action
+        .rk = [0xff; 32].into();
 
-    // NU7.1 does not activate the NSM bundle, so the full check rejects it first.
+    let error = zip248::check_bundles_and_deltas(&tx, NetworkUpgrade::Nu7_1)
+        .expect_err("zcash_primitives rejects the rk");
     assert_eq!(
-        zip248::check_bundles_and_deltas(&adds_value, NetworkUpgrade::Nu7_1),
-        Err(TransactionError::V7BundleNotActive(BundleKind::Nsm))
+        error,
+        TransactionError::UnsupportedByNetworkUpgrade(tx.version(), NetworkUpgrade::Nu7_1)
     );
+    assert!(matches!(
+        error.body_verification_class(),
+        zakura_header_chain::BodyVerificationClass::ConsensusInvalid(_)
+    ));
 }
 
 #[test]
@@ -907,12 +1008,12 @@ fn orchard_style_bundles_verify_only_against_their_per_signature_digests() {
     }
 }
 
-/// Each Sapling signature of a v7 transaction verifies against the digest that
-/// [`BundleSighashes`] supplies for it, and a spend authorization signature does not
-/// verify against the digest of the binding signature.
+/// Each Sapling signature of a v7 transaction verifies against its own digest in
+/// [`ShieldedSighashes`](zakura_chain::transaction::v7::ShieldedSighashes), and a spend
+/// authorization signature does not verify against the digest of the binding signature.
 #[test]
 fn sapling_signatures_verify_only_against_their_per_signature_digests() {
-    use sapling_crypto::{bundle::SignatureDigests, value::CommitmentSum};
+    use sapling_crypto::value::CommitmentSum;
 
     let _init_guard = zakura_test::init();
     let sighasher = SigHasher::new(
@@ -924,20 +1025,18 @@ fn sapling_signatures_verify_only_against_their_per_signature_digests() {
     let bundle = sighasher
         .sapling_bundle()
         .expect("the transaction has a Sapling bundle");
-    let sighashes = BundleSighashes::PerSignature(Arc::new(
-        sighasher
-            .v7_shielded_sighashes(ShieldedBundle::Sapling)
-            .expect("the transaction has no transparent inputs"),
-    ));
-    let shared = BundleSighashes::Shared(SigHash(SignatureDigests::binding(&sighashes)));
+    let sighashes = sighasher
+        .v7_shielded_sighashes(ShieldedBundle::Sapling)
+        .expect("the transaction has no transparent inputs");
     assert_eq!(bundle.shielded_spends().len(), 2);
 
     for (index, spend) in bundle.shielded_spends().iter().enumerate() {
-        let own = SignatureDigests::spend_auth(&sighashes, index).expect("the spend exists");
+        let own = sighashes.spend_auth(index).expect("the spend exists");
         assert!(spend.rk().verify(&own, spend.spend_auth_sig()).is_ok());
-        let other =
-            SignatureDigests::spend_auth(&shared, index).expect("a shared digest covers it");
-        assert!(spend.rk().verify(&other, spend.spend_auth_sig()).is_err());
+        assert!(spend
+            .rk()
+            .verify(&sighashes.binding(), spend.spend_auth_sig())
+            .is_err());
     }
 
     let spends = CommitmentSum::try_sum(bundle.shielded_spends().iter().map(|spend| spend.cv()))
@@ -947,9 +1046,6 @@ fn sapling_signatures_verify_only_against_their_per_signature_digests() {
             .expect("the value commitments are valid");
     let bvk = (spends - outputs).into_bvk(i64::from(*bundle.value_balance()));
     assert!(bvk
-        .verify(
-            &SignatureDigests::binding(&sighashes),
-            &bundle.authorization().binding_sig
-        )
+        .verify(&sighashes.binding(), &bundle.authorization().binding_sig)
         .is_ok());
 }

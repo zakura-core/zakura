@@ -893,6 +893,29 @@ impl Transaction {
         v7::V7Ref::of(self).map_or_else(Vec::new, |v7| v7.bundles())
     }
 
+    /// Checks the [ZIP 248] rules that a v7 transaction decides by itself, with the
+    /// `zcash_primitives` check that implements them: the fee sign, the value pool deltas
+    /// summing to zero, an input and an output, a nonnegative Orchard pool balance, the
+    /// transparent delta of a transaction without transparent inputs, and a coinbase
+    /// transaction's delta and expiry height against its coinbase bundle. Earlier versions
+    /// pass without a conversion.
+    ///
+    /// `zcash_primitives` checks, when decoding, some rules that this crate's decoder leaves
+    /// to consensus: bundle availability, the bundle-local rules, the ZIP 203 expiry height
+    /// range, and that each Orchard and Ironwood action's `rk` is a valid point. A
+    /// transaction that breaks one of them is [`v7::RuleCheckError::Unrepresentable`].
+    ///
+    /// [ZIP 248]: https://zips.z.cash/zip-0248
+    pub fn check_v7_transaction_rules(&self, nu: NetworkUpgrade) -> Result<(), v7::RuleCheckError> {
+        if self.v7_fields().is_none() {
+            return Ok(());
+        }
+        self.to_librustzcash_data(nu)
+            .map_err(v7::RuleCheckError::Unrepresentable)?
+            .check_v7_transaction_rules()
+            .map_err(v7::RuleCheckError::Rule)
+    }
+
     /// Returns the v7-only value pool deltas and coinbase bundle, or `None` before v7.
     pub fn v7_fields(&self) -> Option<&v7::V7Fields> {
         match self {

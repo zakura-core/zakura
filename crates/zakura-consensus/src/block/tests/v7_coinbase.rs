@@ -212,7 +212,8 @@ fn v7_coinbase_fields_must_match_the_block() {
 }
 
 /// A coinbase that moves value between its coinbase and fee deltas still pays the
-/// same total, but each delta must state its own amount.
+/// same total, but each delta must state its own amount. The fee delta is checked
+/// first.
 #[test]
 fn v7_coinbase_deltas_are_checked_separately() {
     let _init_guard = zakura_test::init();
@@ -221,6 +222,11 @@ fn v7_coinbase_deltas_are_checked_separately() {
         f.coinbase_delta += 1;
         f.fee_delta -= 1;
     });
+    assert_eq!(
+        miner_fees_are_valid(&network, FEES, &shifted),
+        subsidy_error(SubsidyError::V7CoinbaseFeesMismatch)
+    );
+    let shifted = coinbase(&network, FEES, |f| f.coinbase_delta += 1);
     assert_eq!(
         miner_fees_are_valid(&network, FEES, &shifted),
         subsidy_error(SubsidyError::V7CoinbaseDeltaMismatch)

@@ -74,8 +74,8 @@ pub enum TransactionError {
     #[error("the fee bundle of a v7 coinbase transaction MUST NOT remove value")]
     V7CoinbaseFeeRemovesValue,
 
-    #[error("the NSM value pool delta of a v7 transaction MUST NOT add value")]
-    V7NsmAddsValue,
+    #[error("the v7 transaction breaks a ZIP 248 rule: {0}")]
+    V7RuleViolated(String),
 
     #[error(
         "the transparent value pool delta of a v7 transaction MUST equal the value of its \
@@ -482,7 +482,7 @@ impl TransactionError {
             Self::V7CoinbaseFeeRemovesValue => {
                 consensus("transaction.v7_coinbase_fee_removes_value")
             }
-            Self::V7NsmAddsValue => consensus("transaction.v7_nsm_adds_value"),
+            Self::V7RuleViolated(_) => consensus("transaction.v7_rule_violated"),
             Self::V7TransparentDeltaMismatch => {
                 consensus("transaction.v7_transparent_delta_mismatch")
             }
@@ -634,7 +634,7 @@ impl TransactionError {
             | V7UnbalancedValuePoolDeltas
             | V7FeeAddsValue
             | V7CoinbaseFeeRemovesValue
-            | V7NsmAddsValue
+            | V7RuleViolated(_)
             | V7TransparentDeltaMismatch
             | CoinbaseOutputsNotDecryptable
             | CoinbaseInMempool

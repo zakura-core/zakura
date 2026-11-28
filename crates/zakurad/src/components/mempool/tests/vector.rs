@@ -272,7 +272,7 @@ fn transaction_data_failures_ban_every_version() {
         TransactionError::CoinbaseInMempool,
         TransactionError::NonCoinbaseHasCoinbaseInput,
         TransactionError::NonCoinbaseHasNullPrevout,
-        TransactionError::V7NsmAddsValue,
+        TransactionError::V7RuleViolated("a v7 rule".into()),
         TransactionError::DuplicateTransparentSpend(OutPoint::from_usize(
             zakura_chain::transaction::Hash([0; 32]),
             0,

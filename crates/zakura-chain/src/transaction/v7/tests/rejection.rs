@@ -153,12 +153,18 @@ fn rejects_shielded_deltas_without_bundles() {
         assert_rejected(&envelope.encode(), "a shielded delta without its bundle");
     }
 
-    // The NSM bundle has only a delta, which decodes, and consensus rejects.
+    // The NSM bundle has only a delta. Bundle availability is not a parsing rule, so it
+    // decodes, and consensus rejects it. No consensus branch activates the bundle, so
+    // `zcash_primitives` rejects it when decoding.
     let mut nsm = transparent_envelope(OUTPOINT);
     nsm.deltas.push((6, 0, 10));
-    let tx = assert_accepted(&nsm.encode(), "an NSM delta");
+    let bytes = nsm.encode();
+    let tx = decode(&bytes).expect("zakura decodes an NSM delta");
+    assert_eq!(encode(&tx), bytes, "an NSM delta re-encodes");
     let fields = tx.v7_fields().expect("the transaction is v7");
     assert_eq!(i64::from(fields.value_deltas.nsm), 10);
+    let error = common_read(&bytes).expect_err("zcash_primitives rejects an NSM delta");
+    assert!(super::is_bundle_rule_error(&error), "{error}");
 
     let mut out_of_range = transparent_envelope(OUTPOINT);
     out_of_range.deltas.push((5, 0, i64::MAX));

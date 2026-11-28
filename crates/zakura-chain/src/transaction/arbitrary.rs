@@ -213,7 +213,9 @@ impl Transaction {
         );
         (
             any::<LockTime>(),
-            any::<block::Height>(),
+            // zcash_primitives rejects a v7 expiry height above the ZIP 203 range when
+            // decoding.
+            (0..=block::Height::MAX_EXPIRY_HEIGHT.0).prop_map(block::Height),
             vec(prevout_input, 0..MAX_ARBITRARY_ITEMS),
             vec(any::<transparent::Output>(), 0..MAX_ARBITRARY_ITEMS),
             option::of(any::<sapling::ShieldedData<sapling::SharedAnchor>>()),
@@ -990,14 +992,16 @@ fn v7_fields_strategy() -> BoxedStrategy<v7::V7Fields> {
                 .expect("the generated fields are in range")
             },
         );
-    (any::<[Amount<NegativeAllowed>; 4]>(), option::of(coinbase))
+    (any::<[Amount<NegativeAllowed>; 3]>(), option::of(coinbase))
         .prop_map(
-            |([transparent, coinbase_delta, fee, nsm], coinbase)| v7::V7Fields {
+            |([transparent, coinbase_delta, fee], coinbase)| v7::V7Fields {
                 value_deltas: v7::ValueDeltas {
                     transparent,
                     coinbase: coinbase_delta,
                     fee,
-                    nsm,
+                    // No consensus branch activates the ZIP 233 bundle, so
+                    // `zcash_primitives` cannot decode an NSM delta.
+                    nsm: Amount::zero(),
                 },
                 coinbase,
             },

@@ -5,15 +5,16 @@
 //!   identity, as for v5 and v6, while `zcash_primitives` rejects any encoding that is
 //!   not a valid point. The difference is harmless: spend authorization signature
 //!   verification fails for such an `rk`.
-//! - The decoder accepts a transaction that breaks a ZIP 248 bundle-local rule, which
-//!   consensus rejects, while `zcash_primitives` rejects it when decoding. The rules are
-//!   a transparent or coinbase delta without its bundle, and a coinbase transaction that
-//!   spends from a pool, except Sapling spends, which both decoders reject.
+//! - The decoder accepts a transaction that breaks a rule it leaves to consensus, which
+//!   `zcash_primitives` checks when decoding. These are the ZIP 248 bundle-local rules (a
+//!   transparent or coinbase delta without its bundle, and a coinbase transaction that
+//!   spends from a pool, except Sapling spends, which both decoders reject), bundle
+//!   availability (an NSM delta), and the ZIP 203 expiry height range.
 
 use crate::transaction::Transaction;
 
 use super::{
-    breaks_bundle_local_rule, coinbase::v7_coinbase_envelope, common_read, decode,
+    breaks_rule_checked_at_consensus, coinbase::v7_coinbase_envelope, common_read, decode,
     is_bundle_rule_error, transparent_envelope, usize_to_u64, vectors::TEST_VECTORS, Envelope,
     OUTPOINT,
 };
@@ -99,8 +100,8 @@ enum Outcome {
     BothReject,
     /// The first known divergence: an `rk` that is not a valid point.
     InvalidRk,
-    /// The second known divergence: a ZIP 248 bundle-local rule.
-    BundleLocalRule,
+    /// The second known divergence: a rule the decoder leaves to consensus.
+    ConsensusRule,
 }
 
 /// Decodes `bytes` with both decoders, returning a description of any divergence other
@@ -114,8 +115,10 @@ fn compare(bytes: &[u8]) -> Result<Outcome, String> {
         (Ok(tx), Err(error)) if has_invalid_rk(tx) && is_invalid_rk_error(error) => {
             Ok(Outcome::InvalidRk)
         }
-        (Ok(tx), Err(error)) if breaks_bundle_local_rule(tx) && is_bundle_rule_error(error) => {
-            Ok(Outcome::BundleLocalRule)
+        (Ok(tx), Err(error))
+            if breaks_rule_checked_at_consensus(tx) && is_bundle_rule_error(error) =>
+        {
+            Ok(Outcome::ConsensusRule)
         }
         _ => Err(format!(
             "zakura {:?}, zcash_primitives {:?}",
@@ -273,7 +276,7 @@ fn bundle_local_rules_are_the_known_divergence() {
     for (case, envelope) in cases {
         assert_eq!(
             compare(&envelope.encode()),
-            Ok(Outcome::BundleLocalRule),
+            Ok(Outcome::ConsensusRule),
             "{case}"
         );
     }

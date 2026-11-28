@@ -70,23 +70,15 @@ impl ShieldedSighashes {
     }
 }
 
-impl ::orchard::bundle::SignatureDigests for ShieldedSighashes {
-    fn spend_auth(&self, index: usize) -> Option<[u8; 32]> {
-        ShieldedSighashes::spend_auth(self, index)
-    }
-
-    fn binding(&self) -> [u8; 32] {
-        ShieldedSighashes::binding(self)
+impl From<ShieldedSighashes> for ::orchard::bundle::SignatureDigests {
+    fn from(sighashes: ShieldedSighashes) -> Self {
+        Self::per_signature(sighashes.spend_auth, sighashes.binding)
     }
 }
 
-impl sapling_crypto::bundle::SignatureDigests for ShieldedSighashes {
-    fn spend_auth(&self, index: usize) -> Option<[u8; 32]> {
-        ShieldedSighashes::spend_auth(self, index)
-    }
-
-    fn binding(&self) -> [u8; 32] {
-        ShieldedSighashes::binding(self)
+impl From<ShieldedSighashes> for sapling_crypto::bundle::SignatureDigests {
+    fn from(sighashes: ShieldedSighashes) -> Self {
+        Self::per_signature(sighashes.spend_auth, sighashes.binding)
     }
 }
 

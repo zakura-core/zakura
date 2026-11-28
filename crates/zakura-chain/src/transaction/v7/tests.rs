@@ -46,13 +46,16 @@ fn vector_transaction(bytes: &[u8]) -> Transaction {
     decode(bytes).expect("vectors decode")
 }
 
-/// Returns `true` if `tx` breaks a ZIP 248 bundle-local rule: a transparent or coinbase
-/// delta without its bundle, or a coinbase transaction that spends from a pool.
+/// Returns `true` if `tx` breaks a rule that the decoder leaves to consensus but
+/// `zcash_primitives` checks when decoding:
 ///
-/// The decoder accepts such a transaction and consensus rejects it, while
-/// `zcash_primitives` rejects it when decoding. A coinbase transaction's Sapling spends
-/// are the exception: both decoders reject them.
-fn breaks_bundle_local_rule(tx: &Transaction) -> bool {
+/// - a ZIP 248 bundle-local rule: a transparent or coinbase delta without its bundle, or
+///   a coinbase transaction that spends from a pool. A coinbase transaction's Sapling
+///   spends are the exception: both decoders reject them;
+/// - bundle availability: an NSM delta, since no consensus branch activates the ZIP 233
+///   bundle;
+/// - the ZIP 203 expiry height range.
+fn breaks_rule_checked_at_consensus(tx: &Transaction) -> bool {
     let fields = tx.v7_fields().expect("the transaction is v7");
     let has_transparent = !tx.inputs().is_empty() || !tx.outputs().is_empty();
     let spends = !tx.inputs().is_empty()
@@ -66,10 +69,14 @@ fn breaks_bundle_local_rule(tx: &Transaction) -> bool {
     (!fields.value_deltas.transparent.is_zero() && !has_transparent)
         || (!fields.value_deltas.coinbase.is_zero() && fields.coinbase.is_none())
         || (fields.coinbase.is_some() && spends)
+        || !fields.value_deltas.nsm.is_zero()
+        || tx
+            .expiry_height()
+            .is_some_and(|height| height > crate::block::Height::MAX_EXPIRY_HEIGHT)
 }
 
-/// Returns `true` if `error` is `zcash_primitives` rejecting a transaction that breaks a
-/// ZIP 248 bundle-local rule.
+/// Returns `true` if `error` is `zcash_primitives` rejecting, when decoding, a transaction
+/// that breaks a rule [`breaks_rule_checked_at_consensus`] describes.
 fn is_bundle_rule_error(error: &std::io::Error) -> bool {
     error
         .get_ref()

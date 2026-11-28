@@ -22,15 +22,15 @@
 //! native block sync wakes immediately to fetch the missing body or to re-arm
 //! its claim-expiry timer.
 
-use std::{
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
 use zakura_chain::block;
+// The simulator parks a task on a contended `zakura_rt` mutex. A std mutex
+// would block the run's only thread while its holder waits at a preemption
+// point, such as block sync's start under `if_all_unclaimed`.
 use zakura_rt::{
     collections::{HashMap, HashSet},
-    sync::watch,
+    sync::{watch, Mutex, MutexGuard, PoisonError},
     time::Instant,
 };
 

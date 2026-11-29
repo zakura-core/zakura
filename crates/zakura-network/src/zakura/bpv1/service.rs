@@ -1176,7 +1176,23 @@ async fn run_bpv1_driver(
             msg = rx.recv() => {
                 let Some(msg) = msg else { break };
                 match msg {
-                    DriverMsg::BlockInput(input) => node.apply_block_input(input),
+                    DriverMsg::BlockInput(input) => {
+                        // Headerchain publishes a header's snapshot before it
+                        // answers the header's admission, so a snapshot can
+                        // wait here behind the answer. Apply it first: the
+                        // sessions then hear that `top` rose before they hear
+                        // that the table rejected the header's metadata
+                        // (bpv1-21).
+                        if snapshots.has_changed().unwrap_or(false) {
+                            apply_frontiers(
+                                snapshots
+                                    .borrow_and_update()
+                                    .as_ref()
+                                    .map(|snapshot| snapshot.frontiers),
+                            );
+                        }
+                        node.apply_block_input(input)
+                    }
                     DriverMsg::ReplayActiveToPeer {
                         peer_node,
                         session_gen,

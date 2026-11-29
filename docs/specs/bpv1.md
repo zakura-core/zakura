@@ -593,11 +593,15 @@ peer is lying. The receiver cannot yet check such a message.
     not a violation. Admission is local work, so the pause ends.
   - The metadata crossed, but this node dropped it: admission rejected the
     peer's copy, or the retired block left the retired record. The message
-    spends the block's two counters, as for a retired block, and returns
-    `Drop`. An exhausted counter returns `Disconnect` (close-15). The counters
-    start at the part count of the peer's `HeaderMeta`, or keep a retired
-    block's counters. The receiver remembers these blocks in a per-peer set
-    bounded like pending metadata.
+    spends one of two per-peer counters, parts and announced indices, and
+    returns `Drop`. An exhausted counter returns `Disconnect` (close-15).
+    Every dropped block shares the two counters, so a peer gains nothing
+    from more dropped metadata. Each counter starts at the parts of
+    `DROPPED_META_ALLOWANCE_BLOCKS` largest blocks the profile allows, and
+    each block this node retires adds one largest block back, up to that
+    start. An honest peer sends traffic only for its unretired blocks, at
+    most its concurrent-block bound. The receiver remembers these blocks in a
+    per-peer set bounded like pending metadata.
   - The metadata crossed the connection in neither direction. The message
     returns `Disconnect` (close-21): a conformant peer queues the metadata
     ahead of the block's traffic on the same stream.
@@ -650,8 +654,9 @@ that this node subscribed to or asked for, plus the parts the peer flagged
 within its push bound: `n` per stripe from `proposer_node` and `n - k` from any
 other peer, for each admitted block. Data-stream messages about unknown blocks
 add at most the per-peer early-record bound per
-`EARLY_AGE`, plus, behind each `HeaderMeta` this node dropped, one part and one
-announced index per part of the block. Control-stream announcements about unknown or retired blocks are
+`EARLY_AGE`, plus the dropped-metadata counters: the parts of
+`DROPPED_META_ALLOWANCE_BLOCKS` largest blocks, and one largest block per
+block this node retires. Control-stream announcements about unknown or retired blocks are
 small, and their cadence in section 5 records floods. Total receive bytes are
 therefore bounded by this node's own subscriptions and `Want`s over the
 retained blocks, `(n - k) × S` pushed bytes per stripe per connection (`n × S`
@@ -1002,8 +1007,8 @@ authorize its seeds (section 3).
 - **Reservation precheck**, on the fixed prefix `(block_id, index)`
   - a block this node has not admitted follows section 3: behind the peer's
     `HeaderMeta` under admission it goes to the data-stream early record,
-    behind dropped metadata it spends the block's part counter and returns
-    `Drop`, or `Disconnect` once the counter is exhausted, and otherwise it returns
+    behind dropped metadata it spends the peer's dropped-metadata part counter
+    and returns `Drop`, or `Disconnect` once the counter is exhausted, and otherwise it returns
     `Disconnect` (close-21)
   - a retired block spends the peer's retired part counter and returns `Drop`;
     an exhausted counter returns `Disconnect`
@@ -1534,6 +1539,7 @@ registry.
 | `MAX_OPEN_SUBS` | 1,024 per connection direction | W2 limit on subscriptions outside `Idle`. The publisher acts only above twice this value. |
 | Publisher accept limit | `TBD`, at most `MAX_OPEN_SUBS` | Local capacity. The publisher refuses above it. |
 | `PROPAGATION_DEPTH` | 16 blocks | W2 window for coded propagation and the retired record. |
+| `DROPPED_META_ALLOWANCE_BLOCKS` | 4 largest blocks (W2: 86 parts each) | Per-peer traffic behind dropped metadata. It matches the default concurrent-block bound. |
 | Early record per peer; node-wide; `EARLY_AGE` | `TBD`; experiments used a 64 MiB node-wide buffer | Messages about unknown blocks. |
 | Peer-view and advert retention | `TBD`; `ADV_KEEP` = 64 blocks | Learning bounds. |
 | Concurrent blocks | `TBD`; experiments used 4 | Assembly bound. |

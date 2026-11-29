@@ -47,12 +47,18 @@ impl PeerState {
             "{PEER_REPLAY}: bpv1-14 dropped-metadata marks {} exceeded {MAX_PENDING_META_COUNT}",
             self.meta_dropped.len()
         );
+        let cap = dropped_allowance_cap(self.config.profile);
+        assert!(
+            self.dropped_allowance.part_remaining <= cap
+                && self.dropped_allowance.have_remaining <= cap,
+            "{PEER_REPLAY}: bpv1-21 the dropped-metadata allowance exceeded {cap}"
+        );
         // bpv1-14: the early record holds only traffic behind the peer's
         // `HeaderMeta` while local admission runs.
         assert!(
             self.early_data
                 .iter()
-                .all(|e| self.meta_received_pending.contains_key(&e.kind.block_id())),
+                .all(|e| self.meta_received_pending.contains(&e.kind.block_id())),
             "{PEER_REPLAY}: bpv1-14 the early record holds traffic with no pending HeaderMeta"
         );
         assert!(

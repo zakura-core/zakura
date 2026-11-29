@@ -1887,47 +1887,67 @@ fn bpv1_14_part_for_dropped_header_meta_drops() {
     peer.assert_invariants();
 }
 
-/// bpv1-21: traffic behind dropped metadata spends the block's counters, as
-/// a retired block's does, so a peer cannot reuse a drop mark without bound.
+/// bpv1-21: traffic behind dropped metadata spends one allowance that every
+/// dropped block shares, so a fresh rejected `HeaderMeta` adds nothing. A
+/// local retirement adds one largest block back.
 #[test]
-fn bpv1_21_traffic_behind_dropped_meta_spends_the_counters() {
+fn bpv1_21_traffic_behind_dropped_meta_shares_one_allowance() {
     let now = Instant::now();
-    let block_id = block::Hash([0x74; 32]);
+    let largest = Profile::TINY.max_total_parts();
+    let cap = DROPPED_META_ALLOWANCE_BLOCKS * largest;
     let total = tiny().total_parts().unwrap();
-    let rejected = || {
-        let mut peer = PeerState::new(PeerConfig::for_profile(Profile::TINY), node_id(2), 1);
+    let hash = |i: u32| {
+        let mut bytes = [0x74; 32];
+        bytes[..4].copy_from_slice(&i.to_le_bytes());
+        block::Hash(bytes)
+    };
+    let reject = |peer: &mut PeerState, block_id| {
         peer.step(now, recv_meta(block_id));
         peer.step(now, PeerInput::MetaRejected { block_id });
-        peer
     };
+    let new_peer = || PeerState::new(PeerConfig::for_profile(Profile::TINY), node_id(2), 1);
 
-    let mut peer = rejected();
-    for index in 0..total {
-        peer.step(now, tiny_part_prefix(block_id, index));
-        assert!(peer.close_cause().is_none(), "part {index} drops");
+    // Each block's parts follow its own rejected `HeaderMeta`.
+    let mut peer = new_peer();
+    for sent in 0..cap {
+        let block_id = hash(sent / total);
+        if sent % total == 0 {
+            reject(&mut peer, block_id);
+        }
+        peer.step(now, tiny_part_prefix(block_id, sent % total));
+        assert!(peer.close_cause().is_none(), "part {sent} drops");
     }
-    peer.step(now, tiny_part_prefix(block_id, 0));
+    let fresh = hash(cap);
+    reject(&mut peer, fresh);
+    peer.step(now, tiny_part_prefix(fresh, 0));
     assert_closed(&peer, Bpv1CloseRow::Row15RetiredCounterExhausted);
 
-    // A repeated `HeaderMeta` and its rejection leave the spent counter.
-    let mut peer = rejected();
-    peer.step(now, tiny_part_prefix(block_id, 0));
-    peer.step(now, recv_meta(block_id));
-    peer.step(now, PeerInput::MetaRejected { block_id });
-    for index in 1..total {
-        peer.step(now, tiny_part_prefix(block_id, index));
-        assert!(peer.close_cause().is_none(), "part {index} drops");
+    // Announced indices share the same bound, and a retirement adds one
+    // largest block back.
+    let mut peer = new_peer();
+    let all = || (0..total).collect::<Vec<_>>();
+    for block in 0..cap / total {
+        reject(&mut peer, hash(block));
+        peer.step(now, have_with(hash(block), HaveFlags::Plain, all()));
+        assert!(peer.close_cause().is_none(), "block {block}'s Have drops");
     }
-    peer.step(now, tiny_part_prefix(block_id, 0));
-    assert_closed(&peer, Bpv1CloseRow::Row15RetiredCounterExhausted);
-
-    let mut peer = rejected();
+    let retired = block::Hash([0x73; 32]);
+    let coding = tiny();
     peer.step(
         now,
-        have_with(block_id, HaveFlags::Plain, (0..total).collect()),
+        PeerInput::Retire(Retire {
+            block_id: retired,
+            stripes: coding.stripes,
+            n: coding.n,
+        }),
     );
-    assert!(peer.close_cause().is_none());
-    peer.step(now, have_with(block_id, HaveFlags::Plain, vec![0]));
+    for block in cap / total..(cap + largest) / total {
+        reject(&mut peer, hash(block));
+        peer.step(now, have_with(hash(block), HaveFlags::Plain, all()));
+        assert!(peer.close_cause().is_none(), "block {block}'s Have drops");
+    }
+    reject(&mut peer, fresh);
+    peer.step(now, have_with(fresh, HaveFlags::Plain, vec![0]));
     assert_closed(&peer, Bpv1CloseRow::Row15RetiredCounterExhausted);
 }
 

@@ -285,7 +285,11 @@ impl SharedBodyClaims {
             ) {
                 if let Some(window) = table.window {
                     let top = window.high_inclusive;
-                    if table.released.contains_key(&hash) || table.released.len() < MAX_SEEN {
+                    // Like a mark, a record keeps the highest top, so a
+                    // release under a lower window never ends it early.
+                    if let Some(recorded) = table.released.get_mut(&hash) {
+                        *recorded = (*recorded).max(top);
+                    } else if table.released.len() < MAX_SEEN {
                         table.released.insert(hash, top);
                     } else {
                         table.unrecorded_through = table.unrecorded_through.max(Some(top));
@@ -885,6 +889,28 @@ mod tests {
         assert!(
             claims.claim_at(child, deadline, t0),
             "the retry claims the body again"
+        );
+    }
+
+    /// A second release under a lower window top keeps the higher record, so
+    /// the record stays until the window passes the block's earlier top.
+    #[test]
+    fn a_second_release_keeps_the_higher_record() {
+        let claims = SharedBodyClaims::new();
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_secs(15);
+        let hash = block::Hash([0xAA; 32]);
+        claims.set_bpv1_window(window(88, 120));
+        assert!(claims.claim_at(hash, deadline, t0));
+        assert!(claims.release(hash, BodyClaimRelease::Fallback));
+        // A reorg lowers the window's top, and the block is released again.
+        claims.set_bpv1_window(window(88, 116));
+        claims.release(hash, BodyClaimRelease::Fallback);
+
+        claims.set_bpv1_window(window(116, 148));
+        assert!(
+            !claims.claim_at(hash, deadline, t0),
+            "the record still sits at 120"
         );
     }
 

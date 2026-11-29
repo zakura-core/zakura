@@ -358,7 +358,8 @@ impl SharedBodyClaims {
     /// Returns `true` while a live claim covers `hash`, or a live reservation
     /// covers it and `height` lies in BPv1's window: header sync reserves at
     /// a peer's height, and native block sync's height is the header's own.
-    /// A live reservation asked about outside the window ends. If no entry covers it, and native block sync never saw it covered before,
+    /// A live reservation asked about outside the window ends. If no entry
+    /// covers it, and native block sync never saw it covered before,
     /// and `height` lies in BPv1's window while BPv1 is live, reserves it for
     /// the window's grace and returns `true`. Otherwise returns `false`, and
     /// native block sync fetches the body.
@@ -971,10 +972,16 @@ mod tests {
         claims.set_bpv1_peer([7; 32], true);
         // Header sync reserves at the height a peer's status names.
         assert!(claims.defer_to_bpv1(hash, 105, t0));
+        let mut generation = claims.subscribe();
+        generation.borrow_and_update();
 
         assert!(
             !claims.defer_to_bpv1(hash, 117, t0),
             "native block sync fetches a header above the window at once"
+        );
+        assert!(
+            generation.has_changed().unwrap(),
+            "ending the reservation wakes the holders"
         );
         assert!(
             !claims.is_claimed(hash, t0),

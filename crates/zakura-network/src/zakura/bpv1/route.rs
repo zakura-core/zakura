@@ -292,6 +292,7 @@ pub(crate) fn route_block_output(output: BlockOutput) -> BlockRoute {
         BlockOutput::PublishEvictRetired { block_id } => {
             broadcast(PeerInput::EvictRetired { block_id })
         }
+        BlockOutput::PublishTopRaised { heights } => broadcast(PeerInput::TopRaised { heights }),
         shell => BlockRoute::Shell(shell),
     }
 }

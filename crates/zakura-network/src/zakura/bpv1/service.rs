@@ -2579,8 +2579,8 @@ mod tests {
 
     /// Several tasks step the block table and run the rest of each step's
     /// outputs after unlocking it, in any order. The shared claims still
-    /// follow the table's step order, so an ended admission's release never
-    /// removes the claim of the admission that replaced it.
+    /// follow the table's step order, so a later copy of an ended admission's
+    /// metadata never takes the body back from native block sync.
     #[test]
     fn body_claims_follow_the_block_table_step_order() {
         use super::super::{
@@ -2613,7 +2613,10 @@ mod tests {
         });
         assert!(!claims.is_claimed(h, t0), "the ended admission released it");
         let retry = step(meta(2));
-        assert!(claims.is_claimed(h, t0), "the next admission claims again");
+        assert!(
+            !claims.is_claimed(h, t0),
+            "native block sync keeps a released body"
+        );
 
         // The shell runs `retry` before `ended` here, as a task that unlocked
         // later can. Neither carries a claim output to reorder.
@@ -2628,7 +2631,7 @@ mod tests {
                 "{output:?} ran under the table lock"
             );
         }
-        assert!(claims.is_claimed(h, t0));
+        assert!(!claims.is_claimed(h, t0));
     }
 
     #[test]

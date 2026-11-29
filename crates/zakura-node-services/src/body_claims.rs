@@ -45,8 +45,6 @@ pub enum BodyClaimRelease {
     /// Block retired or consensus-invalid.
     Retired,
     /// Every copy of the block's metadata failed its commitment check.
-    /// Native block sync fetches the body, and BPv1 never claims it again,
-    /// so repeated bad metadata cannot keep deferring native block sync.
     FailedMeta,
 }
 
@@ -92,17 +90,20 @@ const MAX_SEEN: usize = 1024;
 struct Table {
     entries: HashMap<block::Hash, Entry>,
     /// Hashes seen reserved or claimed, or released for a reason other than
-    /// [`BodyClaimRelease::Committed`], by height. They are never reserved again. A hash leaves
-    /// when BPv1's window moves above its height.
+    /// [`BodyClaimRelease::Committed`], by the window's top when last seen.
+    /// They are never reserved again. A hash leaves when BPv1's window moves
+    /// above that top.
     seen: HashMap<block::Hash, u32>,
-    /// The highest height of a hash that [`Self::see`] could not record at
-    /// the cap. Nothing at or below it is reserved until BPv1's window moves
-    /// above it, so a skipped mark never lets a hash be reserved again.
+    /// The highest window top under which [`Self::see`] could not record a
+    /// hash at the cap. Nothing at or below it is reserved until BPv1's
+    /// window moves above it, so a skipped mark never lets a hash be reserved
+    /// again.
     unmarked_through: Option<u32>,
-    /// Hashes released for [`BodyClaimRelease::FailedMeta`], by height. They
-    /// are never claimed again, and leave with [`Self::seen`]. Holds at most
-    /// [`MAX_SEEN`].
-    failed_meta: HashMap<block::Hash, u32>,
+    /// Hashes released for a reason other than
+    /// [`BodyClaimRelease::Committed`], by the window's top at the release.
+    /// Native block sync owns their bodies, so they are never claimed again,
+    /// and they leave as [`Self::seen`] does. Holds at most [`MAX_SEEN`].
+    released: HashMap<block::Hash, u32>,
     window: Option<Bpv1Window>,
     /// The node ids of the peers with a live BPv1 session. Only they send
     /// this node `HeaderMeta`.
@@ -116,18 +117,17 @@ impl Table {
         before - self.entries.len()
     }
 
-    /// Records `hash` at `height` in [`Self::seen`], keeping the highest
-    /// height seen for it: a header-sync target's height comes from the peer.
-    /// At the cap, raises [`Self::unmarked_through`] to `height` instead.
+    /// Records `hash` in [`Self::seen`] at the window's top, or raises an
+    /// existing mark to it. At the cap, raises [`Self::unmarked_through`] to
+    /// the top instead. Records nothing while BPv1 publishes no window.
     ///
-    /// Records nothing while BPv1 publishes no window, and never above the
-    /// window's top, which no real header in the window exceeds, so a peer's
-    /// height cannot keep a mark past the window.
-    fn see(&mut self, hash: block::Hash, height: u32) {
+    /// The mark never uses a caller's height: header sync's height comes from
+    /// a peer's status, and no header in the window lies above its top.
+    fn see(&mut self, hash: block::Hash) {
         let Some(window) = self.window else {
             return;
         };
-        let height = height.min(window.high_inclusive);
+        let height = window.high_inclusive;
         if let Some(marked) = self.seen.get_mut(&hash) {
             *marked = (*marked).max(height);
             return;
@@ -140,9 +140,14 @@ impl Table {
     }
 
     fn is_live(&self, hash: &block::Hash, now: Instant) -> bool {
+        self.live_kind(hash, now).is_some()
+    }
+
+    fn live_kind(&self, hash: &block::Hash, now: Instant) -> Option<EntryKind> {
         self.entries
             .get(hash)
-            .is_some_and(|entry| now < entry.expiry)
+            .filter(|entry| now < entry.expiry)
+            .map(|entry| entry.kind)
     }
 }
 
@@ -185,8 +190,8 @@ impl SharedBodyClaims {
     ///
     /// Returns `true` if the claim is newly installed, replaces an expired
     /// entry, or replaces a live reservation. Returns `false` if a live claim
-    /// already exists, `deadline` has passed, or `hash` was released for
-    /// [`BodyClaimRelease::FailedMeta`].
+    /// already exists, `deadline` has passed, or `hash` was released for a
+    /// reason other than [`BodyClaimRelease::Committed`].
     pub fn claim_at(&self, hash: block::Hash, deadline: Instant, now: Instant) -> bool {
         let earlier_expiry = {
             let mut table = self.lock();
@@ -198,7 +203,7 @@ impl SharedBodyClaims {
                 .entries
                 .get(&hash)
                 .is_some_and(|entry| entry.kind == EntryKind::Claimed);
-            if now >= deadline || claimed || table.failed_meta.contains_key(&hash) {
+            if now >= deadline || claimed || table.released.contains_key(&hash) {
                 drop(table);
                 if pruned {
                     self.bump_generation();
@@ -243,19 +248,19 @@ impl SharedBodyClaims {
     }
 
     /// Releases `hash`. Unless the block committed, notifies subscribers so
-    /// native block sync can fetch the body immediately, and marks `hash`
-    /// seen, so a later [`Self::defer_to_bpv1`] never reserves it.
+    /// native block sync can fetch the body immediately, and hands the body
+    /// to native block sync for as long as the window holds it: a later
+    /// [`Self::defer_to_bpv1`] never reserves it, and a later
+    /// [`Self::claim_at`] never claims it, so metadata that BPv1 keeps
+    /// rejecting cannot keep native block sync off the body.
     pub fn release(&self, hash: block::Hash, reason: BodyClaimRelease) -> bool {
         let removed = {
             let mut table = self.lock();
             if reason != BodyClaimRelease::Committed {
-                // The release does not carry a height. The window's top
-                // keeps the mark until the window passes it.
+                table.see(hash);
                 if let Some(window) = table.window {
-                    table.see(hash, window.high_inclusive);
-                    if reason == BodyClaimRelease::FailedMeta && table.failed_meta.len() < MAX_SEEN
-                    {
-                        table.failed_meta.insert(hash, window.high_inclusive);
+                    if table.released.len() < MAX_SEEN {
+                        table.released.insert(hash, window.high_inclusive);
                     }
                 }
             }
@@ -278,7 +283,7 @@ impl SharedBodyClaims {
                 .seen
                 .retain(|_, height| *height > window.low_exclusive);
             table
-                .failed_meta
+                .released
                 .retain(|_, height| *height > window.low_exclusive);
             if table
                 .unmarked_through
@@ -312,8 +317,10 @@ impl SharedBodyClaims {
     /// before it fetches the header `hash` from a BPv1 peer, so the header
     /// and the body share one reservation.
     ///
-    /// Returns `true` while a live claim or reservation covers `hash`. If no
-    /// entry covers it, and native block sync never saw it covered before,
+    /// Returns `true` while a live claim covers `hash`, or a live reservation
+    /// covers it and `height` lies in BPv1's window: header sync reserves at
+    /// a peer's height, and native block sync's height is the header's own.
+    /// If no entry covers it, and native block sync never saw it covered before,
     /// and `height` lies in BPv1's window while BPv1 is live, reserves it for
     /// the window's grace and returns `true`. Otherwise returns `false`, and
     /// native block sync fetches the body.
@@ -324,12 +331,13 @@ impl SharedBodyClaims {
     pub fn defer_to_bpv1(&self, hash: block::Hash, height: u32, now: Instant) -> bool {
         let earliest_expiry = {
             let mut table = self.lock();
-            if table.is_live(&hash, now) {
-                table.see(hash, height);
-                return true;
+            if let Some(kind) = table.live_kind(&hash, now) {
+                table.see(hash);
+                let in_window = table.window.is_some_and(|window| window.contains(height));
+                return kind == EntryKind::Claimed || in_window;
             }
             if table.seen.contains_key(&hash) {
-                table.see(hash, height);
+                table.see(hash);
                 return false;
             }
             if table.seen.len() >= MAX_SEEN
@@ -354,7 +362,7 @@ impl SharedBodyClaims {
                     expiry,
                 },
             );
-            table.seen.insert(hash, height);
+            table.see(hash);
             earliest
         };
         if earliest_expiry {
@@ -615,25 +623,31 @@ mod tests {
     }
 
     #[test]
-    fn a_moving_window_forgets_heights_below_it() {
+    fn a_moving_window_forgets_marks_below_it() {
         let claims = SharedBodyClaims::new();
         let t0 = Instant::now();
         let (a, b) = (block::Hash([0xAA; 32]), block::Hash([0xBB; 32]));
         claims.set_bpv1_window(window(84, 116));
         claims.set_bpv1_peer([7; 32], true);
         assert!(claims.defer_to_bpv1(a, 90, t0));
-        assert!(claims.defer_to_bpv1(b, 100, t0));
         let t1 = t0 + Duration::from_secs(1);
         claims.prune_expired(t1);
-
         claims.set_bpv1_window(window(90, 120));
-        assert_eq!(claims.lock().seen.len(), 1, "height 90 left the window");
-        assert!(!claims.defer_to_bpv1(b, 100, t1), "height 100 stays seen");
+        assert!(claims.defer_to_bpv1(b, 100, t1));
+
+        claims.set_bpv1_window(window(116, 148));
+        assert_eq!(
+            claims.lock().seen.keys().collect::<Vec<_>>(),
+            [&b],
+            "a's mark sat at the old top, 116"
+        );
+        let t2 = t1 + Duration::from_secs(1);
+        assert!(!claims.defer_to_bpv1(b, 117, t2), "b's mark sits at 120");
 
         claims.set_bpv1_window(None);
         let c = block::Hash([0xCC; 32]);
         assert!(
-            !claims.defer_to_bpv1(c, 101, t1),
+            !claims.defer_to_bpv1(c, 101, t2),
             "no window, no reservation"
         );
     }
@@ -773,51 +787,96 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_meta_release_refuses_every_later_claim() {
+    fn a_release_refuses_every_later_claim_until_the_window_passes() {
         let claims = SharedBodyClaims::new();
         let t0 = Instant::now();
         let deadline = t0 + Duration::from_secs(15);
-        let failed = block::Hash([0xAA; 32]);
         claims.set_bpv1_window(window(84, 116));
         claims.set_bpv1_peer([7; 32], true);
-        assert!(claims.claim_at(failed, deadline, t0));
-        assert!(claims.release(failed, BodyClaimRelease::FailedMeta));
+        for (byte, reason) in [
+            (0xAA, BodyClaimRelease::Fallback),
+            (0xBB, BodyClaimRelease::Retired),
+            (0xCC, BodyClaimRelease::FailedMeta),
+        ] {
+            let released = block::Hash([byte; 32]);
+            assert!(claims.claim_at(released, deadline, t0));
+            assert!(claims.release(released, reason));
+            assert!(
+                !claims.claim_at(released, deadline, t0),
+                "{reason:?}: another copy's metadata cannot defer native block sync again"
+            );
+            assert!(!claims.is_claimed(released, t0));
+            assert!(!claims.defer_to_bpv1(released, 101, t0));
+        }
 
+        let committed = block::Hash([0xDD; 32]);
+        assert!(claims.claim_at(committed, deadline, t0));
+        assert!(claims.release(committed, BodyClaimRelease::Committed));
         assert!(
-            !claims.claim_at(failed, deadline, t0),
-            "another copy's metadata cannot defer native block sync again"
+            claims.claim_at(committed, deadline, t0),
+            "a committed release hands nothing to native block sync"
         );
-        assert!(!claims.is_claimed(failed, t0));
-        assert!(!claims.defer_to_bpv1(failed, 101, t0));
 
         claims.set_bpv1_window(window(116, 140));
         assert!(
-            claims.claim_at(failed, deadline, t0),
+            claims.claim_at(block::Hash([0xAA; 32]), deadline, t0),
             "the mark leaves with the window"
         );
     }
 
     #[test]
-    fn a_mark_keeps_the_highest_height_it_was_seen_at() {
+    fn a_reservation_holds_only_a_body_in_the_window() {
+        let claims = SharedBodyClaims::new();
+        let t0 = Instant::now();
+        let hash = block::Hash([0xAA; 32]);
+        claims.set_bpv1_window(window(104, 116));
+        claims.set_bpv1_peer([7; 32], true);
+        // Header sync reserves at the height a peer's status names.
+        assert!(claims.defer_to_bpv1(hash, 105, t0));
+
+        assert!(
+            !claims.defer_to_bpv1(hash, 117, t0),
+            "native block sync fetches a header above the window at once"
+        );
+        assert!(
+            claims.defer_to_bpv1(hash, 105, t0),
+            "header sync still waits at the peer's height"
+        );
+        assert!(
+            !claims.defer_to_bpv1(hash, 105, t0 + Duration::from_secs(1)),
+            "the hash is reserved once"
+        );
+
+        let claimed = block::Hash([0xBB; 32]);
+        assert!(claims.claim_at(claimed, t0 + Duration::from_secs(15), t0));
+        assert!(
+            claims.defer_to_bpv1(claimed, 117, t0),
+            "a claim holds the body until BPv1 admits or releases it"
+        );
+    }
+
+    #[test]
+    fn a_mark_sits_at_the_window_top_whatever_height_a_peer_names() {
         let claims = SharedBodyClaims::new();
         let t0 = Instant::now();
         let hash = block::Hash([0xAA; 32]);
         claims.set_bpv1_window(window(84, 116));
         claims.set_bpv1_peer([7; 32], true);
-        // Header sync reserves at a peer's height, and native block sync
-        // later asks at the header's own height.
+        // Header sync reserves at a peer's understated height, and the window
+        // passes that height before native block sync asks at the header's.
         assert!(claims.defer_to_bpv1(hash, 86, t0));
         let expired = t0 + Duration::from_secs(1);
-        assert!(!claims.defer_to_bpv1(hash, 101, expired));
-
         claims.set_bpv1_window(window(90, 122));
         assert!(
             !claims.defer_to_bpv1(hash, 101, expired),
-            "the mark stays while the window holds the header's height"
+            "native block sync never reserves the body a second time"
         );
 
-        // A peer's height above the window cannot pin the mark.
+        // Asking again raises the mark to the new top, 122, and a peer's
+        // height above the window cannot raise it further.
         assert!(!claims.defer_to_bpv1(hash, u32::MAX, expired));
+        claims.set_bpv1_window(window(116, 148));
+        assert!(claims.lock().seen.contains_key(&hash));
         claims.set_bpv1_window(window(122, 154));
         assert!(
             !claims.lock().seen.contains_key(&hash),
@@ -830,7 +889,7 @@ mod tests {
         let claims = SharedBodyClaims::new();
         let t0 = Instant::now();
         let released = block::Hash([0xAA; 32]);
-        claims.set_bpv1_window(window(84, 116));
+        claims.set_bpv1_window(window(84, 100));
         claims.set_bpv1_peer([7; 32], true);
         assert!(claims.claim_at(released, t0 + Duration::from_secs(15), t0));
         for index in 0..MAX_SEEN {
@@ -839,12 +898,13 @@ mod tests {
             assert!(claims.defer_to_bpv1(block::Hash(bytes), 85, t0));
         }
 
-        // The full set refuses the release's mark.
+        // The full set refuses the release's mark, made under a higher top.
+        claims.set_bpv1_window(window(84, 116));
         assert!(claims.release(released, BodyClaimRelease::Fallback));
         assert!(!claims.lock().seen.contains_key(&released));
 
         // The window drops the filler marks but still holds the block.
-        claims.set_bpv1_window(window(85, 117));
+        claims.set_bpv1_window(window(100, 132));
         assert!(claims.lock().seen.is_empty());
         assert!(
             !claims.defer_to_bpv1(released, 101, t0),

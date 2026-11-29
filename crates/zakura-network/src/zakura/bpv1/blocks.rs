@@ -259,8 +259,7 @@ pub enum ClaimRelease {
     Repair,
     /// Retired / consensus-invalid / evicted.
     Retired,
-    /// Every copy of the metadata failed its commitment check. Block sync
-    /// fetches the body, and no later copy claims it again.
+    /// Every copy of the metadata failed its commitment check.
     FailedCommitment,
 }
 

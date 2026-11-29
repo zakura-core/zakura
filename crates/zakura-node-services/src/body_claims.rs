@@ -18,9 +18,9 @@
 //! Native block sync reserves each hash at most once, so BPv1 delays a body by
 //! at most one grace before its claim, and never after a release. Releasing an
 //! entry for any reason but [`BodyClaimRelease::Committed`], or installing a
-//! claim with an earlier expiry, bumps one watch generation, so native block
-//! sync wakes immediately to fetch the missing body or to re-arm its
-//! claim-expiry timer.
+//! claim or reservation with an earlier expiry, bumps one watch generation, so
+//! native block sync wakes immediately to fetch the missing body or to re-arm
+//! its claim-expiry timer.
 
 use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
@@ -154,7 +154,8 @@ impl Table {
 pub struct SharedBodyClaims {
     table: Arc<Mutex<Table>>,
     /// Bumped on a release for any reason but [`BodyClaimRelease::Committed`],
-    /// when a new claim installs an earlier expiry deadline, and when a prune
+    /// when a new claim or reservation installs an earlier expiry deadline,
+    /// and when a prune
     /// removes an expired entry. A holder's expiry timer may have been armed
     /// for that entry, so its removal must wake the holder.
     generation_tx: Arc<watch::Sender<u64>>,
@@ -317,37 +318,48 @@ impl SharedBodyClaims {
     /// the window's grace and returns `true`. Otherwise returns `false`, and
     /// native block sync fetches the body.
     ///
-    /// A new reservation does not bump the generation. Each caller re-arms
-    /// its own timer from [`Self::next_expiry`].
+    /// A new reservation with the earliest expiry bumps the generation, as a
+    /// claim does: header sync and native block sync both reserve, and the
+    /// other holder's expiry timer was armed before this reservation existed.
     pub fn defer_to_bpv1(&self, hash: block::Hash, height: u32, now: Instant) -> bool {
-        let mut table = self.lock();
-        if table.is_live(&hash, now) {
-            table.see(hash, height);
-            return true;
-        }
-        if table.seen.contains_key(&hash) {
-            table.see(hash, height);
-            return false;
-        }
-        if table.seen.len() >= MAX_SEEN
-            || table
-                .unmarked_through
-                .is_some_and(|through| height <= through)
-            || table.bpv1_peers.is_empty()
-        {
-            return false;
-        }
-        let Some(window) = table.window.filter(|window| window.contains(height)) else {
-            return false;
+        let earliest_expiry = {
+            let mut table = self.lock();
+            if table.is_live(&hash, now) {
+                table.see(hash, height);
+                return true;
+            }
+            if table.seen.contains_key(&hash) {
+                table.see(hash, height);
+                return false;
+            }
+            if table.seen.len() >= MAX_SEEN
+                || table
+                    .unmarked_through
+                    .is_some_and(|through| height <= through)
+                || table.bpv1_peers.is_empty()
+            {
+                return false;
+            }
+            let Some(window) = table.window.filter(|window| window.contains(height)) else {
+                return false;
+            };
+            let expiry = now + window.grace;
+            // The comparison includes expired entries, which a holder's
+            // timer may still be armed for.
+            let earliest = table.entries.values().all(|entry| expiry < entry.expiry);
+            table.entries.insert(
+                hash,
+                Entry {
+                    kind: EntryKind::Reserved,
+                    expiry,
+                },
+            );
+            table.seen.insert(hash, height);
+            earliest
         };
-        table.entries.insert(
-            hash,
-            Entry {
-                kind: EntryKind::Reserved,
-                expiry: now + window.grace,
-            },
-        );
-        table.seen.insert(hash, height);
+        if earliest_expiry {
+            self.bump_generation();
+        }
         true
     }
 
@@ -660,6 +672,57 @@ mod tests {
             !generation.has_changed().unwrap(),
             "a prune that removes nothing does not wake"
         );
+    }
+
+    /// Header sync and native block sync both reserve. A holder arms its
+    /// expiry timer from [`SharedBodyClaims::next_expiry`] before the other
+    /// holder's reservation exists, so the earliest one must wake it.
+    #[test]
+    fn a_reservation_with_the_earliest_expiry_wakes_subscribers() {
+        let claims = SharedBodyClaims::new();
+        let mut generation = claims.subscribe();
+        let t0 = Instant::now();
+        let (a, b, c) = (
+            block::Hash([0xAA; 32]),
+            block::Hash([0xBB; 32]),
+            block::Hash([0xCC; 32]),
+        );
+        claims.set_bpv1_window(window(84, 116));
+        claims.set_bpv1_peer([7; 32], true);
+        let e = block::Hash([0xEE; 32]);
+        assert!(claims.claim_at(e, t0 + Duration::from_secs(15), t0));
+        generation.borrow_and_update();
+
+        assert!(claims.defer_to_bpv1(a, 101, t0));
+        assert!(
+            generation.has_changed().unwrap(),
+            "the reservation expires before the claim"
+        );
+        generation.borrow_and_update();
+
+        assert!(claims.defer_to_bpv1(a, 101, t0));
+        assert!(
+            !generation.has_changed().unwrap(),
+            "a live reservation installs nothing"
+        );
+
+        assert!(claims.claim_at(b, t0 + Duration::from_millis(500), t0));
+        generation.borrow_and_update();
+        assert!(claims.defer_to_bpv1(c, 102, t0));
+        assert!(
+            !generation.has_changed().unwrap(),
+            "an earlier claim's timer fires first and re-arms"
+        );
+
+        let t1 = t0 + Duration::from_millis(100);
+        assert!(claims.release(b, BodyClaimRelease::Committed));
+        let d = block::Hash([0xDD; 32]);
+        assert!(claims.defer_to_bpv1(d, 103, t1));
+        assert!(
+            !generation.has_changed().unwrap(),
+            "`a` and `c` still expire before `d`"
+        );
+        assert_eq!(claims.next_expiry(), Some(t0 + Duration::from_secs(1)));
     }
 
     #[test]

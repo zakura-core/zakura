@@ -261,8 +261,8 @@ pub enum ClaimRelease {
     Retired,
     /// Every copy of the metadata failed its commitment check.
     FailedCommitment,
-    /// The metadata waits for a parent that headerchain lacks. Its retry
-    /// claims the body again.
+    /// The table keeps the metadata waiting for a parent that headerchain
+    /// lacks, and its retry claims the body again.
     Parked,
 }
 
@@ -2276,8 +2276,9 @@ impl BlockTable {
             }
             HeaderAdmissionResult::MissingParent { parent_hash } => {
                 // Headerchain lacks the parent, so native block sync cannot
-                // fetch this body either. A retry claims it again.
-                release_admission_claim(step, block_id, ClaimRelease::Parked);
+                // fetch this body either. Metadata the table keeps waiting
+                // releases the claim as `Parked`, and its retry claims the
+                // body again. Metadata it refuses hands the body over.
                 if let Some(parked_at) = entry.parked_at {
                     let entry = self
                         .admitting
@@ -2309,6 +2310,12 @@ impl BlockTable {
                     },
                     step,
                 );
+                let reason = if held {
+                    ClaimRelease::Parked
+                } else {
+                    ClaimRelease::Fallback
+                };
+                release_admission_claim(step, block_id, reason);
                 if held {
                     self.work_to_block.insert(work_id, block_id);
                     step.outputs.push(BlockOutput::CheckUnknownParent {
@@ -2429,6 +2436,8 @@ impl BlockTable {
         step: &mut BlockStep,
     ) {
         if retries_admission(entry.best_moves, self.best_moves, parked_at, now) {
+            // The retry claims the body again after this release.
+            release_admission_claim(step, block_id, ClaimRelease::Parked);
             self.start_admission(
                 now,
                 entry.arrived_at,
@@ -2440,7 +2449,7 @@ impl BlockTable {
             );
             return;
         }
-        self.insert_pending(
+        let held = self.insert_pending(
             block_id,
             PendingMetaEntry {
                 envelope: entry.envelope,
@@ -2455,6 +2464,12 @@ impl BlockTable {
             },
             step,
         );
+        let reason = if held {
+            ClaimRelease::Parked
+        } else {
+            ClaimRelease::Fallback
+        };
+        release_admission_claim(step, block_id, reason);
     }
 
     /// Bytes held in metadata in header admission, its unknown-parent checks,

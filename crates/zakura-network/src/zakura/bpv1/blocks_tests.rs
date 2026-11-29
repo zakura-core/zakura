@@ -5545,6 +5545,69 @@ fn a_parked_child_claims_its_body_again_on_retry() {
     table.assert_invariants();
 }
 
+/// A child that the table refuses to keep waiting, here at its peer's
+/// pending cap, hands its body to native block sync, so a fresh copy can't
+/// claim it again.
+#[test]
+fn a_refused_waiting_child_hands_its_body_over() {
+    let claims = SharedBodyClaims::new();
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    let now = Instant::now();
+    let coding = Profile::TINY.derive_coding(64, 2).unwrap();
+    // Publishes the window as the shell does, then applies the step's claims.
+    let sync = |table: &mut BlockTable, step: &BlockStep| {
+        if let Some(window) = table.take_window_change() {
+            claims.set_bpv1_window(Some(window));
+        }
+        apply_claims(&claims, now, step);
+    };
+    let release_of = |step: &BlockStep, id: block::Hash| {
+        step.outputs.iter().find_map(|o| match o {
+            BlockOutput::ReleaseBodyClaim { block_id, reason } if *block_id == id => Some(*reason),
+            _ => None,
+        })
+    };
+    let tip = table.step(
+        now,
+        BlockInput::TipHeight {
+            height: 9,
+            hash: TEST_TIP_HASH,
+        },
+    );
+    sync(&mut table, &tip);
+
+    let cap = u8::try_from(MAX_PENDING_META_PER_PEER).expect("the cap fits in a byte");
+    let child = |i: u8| block::Hash([0x30 + i; 32]);
+    for i in 0..cap {
+        let parked = park_unknown_parent(&mut table, now, node_id(1), child(i));
+        sync(&mut table, &parked);
+        assert_eq!(release_of(&parked, child(i)), Some(ClaimRelease::Parked));
+    }
+    let refused = park_unknown_parent(&mut table, now, node_id(1), child(cap));
+    sync(&mut table, &refused);
+    assert_eq!(table.pending_meta_len(), MAX_PENDING_META_PER_PEER);
+    assert_eq!(
+        release_of(&refused, child(cap)),
+        Some(ClaimRelease::Fallback)
+    );
+
+    let fresh = table.step(
+        now,
+        BlockInput::MetaReceived {
+            envelope: make_envelope(child(cap), coding, [0xAA; 32], node_id(2)),
+            from_peer: node_id(2),
+            session_gen: 1,
+        },
+    );
+    assert_claim_precedes_admission(&fresh, child(cap));
+    sync(&mut table, &fresh);
+    assert!(
+        !claims.is_claimed(child(cap), now),
+        "a fresh copy can't claim the body again"
+    );
+    table.assert_invariants();
+}
+
 /// A block that passes its commitment check while every slot is busy
 /// releases its early claim, so native block sync fetches it at once.
 #[test]

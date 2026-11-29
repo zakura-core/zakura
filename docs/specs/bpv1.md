@@ -613,7 +613,11 @@ peer is lying. The receiver cannot yet check such a message.
   peer's `HeaderMeta` for the block is ahead of its traffic on the data
   stream, which can lag the control stream by any backlog. An entry leaves
   when the block is admitted or retired, when the session ends, or when the
-  record is full and a newer entry arrives. A rejection of the peer's
+  record is full and a newer entry arrives. A held `BlockDone` replaces its
+  block's held `StripeDone`s. A full record evicts its oldest `StripeDone`
+  first, because a lost `BlockDone` loses a completed holder. With no
+  `StripeDone` held, a new `StripeDone` returns `Drop` and a new `BlockDone`
+  evicts the oldest `BlockDone`. A rejection of the peer's
   `HeaderMeta` keeps the entries, because another peer's copy can still admit
   the block.
 

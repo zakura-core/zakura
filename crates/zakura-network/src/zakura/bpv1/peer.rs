@@ -54,7 +54,8 @@ pub const DEFAULT_EARLY_AGE: Duration = Duration::from_secs(10);
 /// frames.
 pub const DEFAULT_EARLY_PEER_BYTES_CAP: usize = 2 * PART_RULE.payload.max();
 
-/// Control-stream early-record entry cap. At the cap the oldest entry leaves.
+/// Control-stream early-record entry cap. At the cap the oldest
+/// `StripeDone` leaves first, and a `BlockDone` leaves only for a newer one.
 pub const EARLY_CONTROL_CAP: usize = 64;
 
 /// Largest blocks of `Part`s and `Have` indices that a peer may send behind
@@ -2714,12 +2715,35 @@ impl PeerState {
     /// admitted. It never pauses control (bpv1-54). The peer's `HeaderMeta`
     /// for the block is ahead of its traffic on the data stream, which can
     /// lag the control stream by any backlog, so the entry waits without an
-    /// age limit. It leaves when the
-    /// block admits, when the block retires, when newer entries push it out
-    /// at the cap, or when the session ends.
+    /// age limit. It leaves when the block admits, when the block retires,
+    /// when the cap pushes it out, or when the session ends.
+    ///
+    /// A `BlockDone` stops everything its block's `StripeDone`s stop, so it
+    /// replaces them. At the cap the oldest `StripeDone` leaves, because a
+    /// lost `StripeDone` costs only parts the peer does not need, while a
+    /// lost `BlockDone` loses a completed holder. With no `StripeDone` held,
+    /// a new `StripeDone` drops and a new `BlockDone` replaces the oldest.
     fn buffer_early_control(&mut self, block_id: block::Hash, kind: EarlyControlKind) {
+        let is_block_done = matches!(kind, EarlyControlKind::BlockDone);
+        if is_block_done {
+            self.early_control.retain(|e| {
+                e.block_id != block_id || matches!(e.kind, EarlyControlKind::BlockDone)
+            });
+        }
         if self.early_control.len() >= EARLY_CONTROL_CAP {
-            self.early_control.pop_front();
+            let oldest_stripe_done = self
+                .early_control
+                .iter()
+                .position(|e| matches!(e.kind, EarlyControlKind::StripeDone(_)));
+            match oldest_stripe_done {
+                Some(index) => {
+                    self.early_control.remove(index);
+                }
+                None if is_block_done => {
+                    self.early_control.pop_front();
+                }
+                None => return,
+            }
         }
         self.early_control
             .push_back(EarlyControlEntry { block_id, kind });

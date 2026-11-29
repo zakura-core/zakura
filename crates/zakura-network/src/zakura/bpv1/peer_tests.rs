@@ -1988,8 +1988,48 @@ fn an_early_block_done_waits_for_admission_past_the_early_age() {
     peer.assert_invariants();
 }
 
-/// At `EARLY_CONTROL_CAP`, the oldest held control message leaves for the
-/// newest.
+/// F-958: a held `BlockDone` outlives any number of later `StripeDone`s,
+/// which leave first at `EARLY_CONTROL_CAP`. The `BlockDone` replaces its own
+/// block's held `StripeDone`s.
+#[test]
+fn an_early_block_done_outlives_later_stripe_dones_at_the_cap() {
+    let now = Instant::now();
+    let done = block::Hash([0x77; 32]);
+    let busy = block::Hash([0x78; 32]);
+    let mut peer = PeerState::new(PeerConfig::for_profile(Profile::TINY), node_id(2), 1);
+    peer.step(
+        now,
+        PeerInput::RecvStripeDone {
+            block_id: done,
+            stripe: 0,
+        },
+    );
+    peer.step(now, PeerInput::RecvBlockDone { block_id: done });
+    for stripe in 0..2 * u32::try_from(EARLY_CONTROL_CAP).unwrap() {
+        peer.step(
+            now,
+            PeerInput::RecvStripeDone {
+                block_id: busy,
+                stripe,
+            },
+        );
+        peer.assert_invariants();
+    }
+
+    let s = peer.step(now, admitted(done, tiny(), node_id(3)));
+    assert!(reports_block_done(&s, done));
+    assert!(
+        !s.outputs.iter().any(
+            |o| matches!(o, PeerOutput::CancelQueuedStripe { block_id, .. } if *block_id == done)
+        ),
+        "the BlockDone replaced its block's StripeDone"
+    );
+    assert!(peer.close_cause().is_none());
+    peer.assert_invariants();
+}
+
+/// At `EARLY_CONTROL_CAP` with only `BlockDone`s held, the oldest leaves for
+/// a newer `BlockDone`, and a new `StripeDone` drops.
 #[test]
 fn the_early_control_record_evicts_its_oldest_entry_at_the_cap() {
     let now = Instant::now();
@@ -2011,6 +2051,32 @@ fn the_early_control_record_evicts_its_oldest_entry_at_the_cap() {
     let newest = *blocks.last().unwrap();
     let s = peer.step(now, admitted(newest, tiny(), node_id(3)));
     assert!(reports_block_done(&s, newest));
+    peer.assert_invariants();
+
+    // Refill the record, then a `StripeDone` finds no `StripeDone` to evict.
+    peer.step(
+        now,
+        PeerInput::RecvBlockDone {
+            block_id: block::Hash([0x7A; 32]),
+        },
+    );
+    let extra = block::Hash([0x79; 32]);
+    peer.step(
+        now,
+        PeerInput::RecvStripeDone {
+            block_id: extra,
+            stripe: 0,
+        },
+    );
+    let s = peer.step(now, admitted(extra, tiny(), node_id(3)));
+    assert!(
+        !s.outputs
+            .iter()
+            .any(|o| matches!(o, PeerOutput::CancelQueuedStripe { .. })),
+        "the StripeDone dropped"
+    );
+    let s = peer.step(now, admitted(blocks[1], tiny(), node_id(3)));
+    assert!(reports_block_done(&s, blocks[1]), "every BlockDone stayed");
     peer.assert_invariants();
 }
 

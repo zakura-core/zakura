@@ -5459,7 +5459,7 @@ fn a_block_without_a_slot_releases_its_early_claim() {
 
 /// 06 §6: the window BPv1 publishes to native block sync is its admission
 /// window, `(top - PROPAGATION_DEPTH, verified + PROPAGATION_DEPTH]`, and the
-/// grace is two median round trips plus the floor.
+/// grace is two median round trips plus the floor, at most `META_GRACE_MAX`.
 #[test]
 fn the_published_window_is_the_admission_window() {
     let t0 = Instant::now();
@@ -5505,4 +5505,12 @@ fn the_published_window_is_the_admission_window() {
             "height {height} is inside the window"
         );
     }
+
+    // A peer can delay its packets to look slower, so the grace stops at its
+    // ceiling.
+    for peer in [4, 5] {
+        observe(&mut table, t0, node_id(peer), 4_000, 1_000_000);
+    }
+    let slow = table.take_window_change().expect("the grace changed");
+    assert_eq!(slow.grace, META_GRACE_MAX, "the grace has a ceiling");
 }

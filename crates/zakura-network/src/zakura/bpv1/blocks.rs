@@ -72,9 +72,15 @@ pub const VERIFY_DEADLINE: Duration = Duration::from_secs(120);
 
 /// The fixed part of how long native block sync waits for BPv1's
 /// `HeaderMeta` after it learns a header in BPv1's window. The grace is
-/// `2 × median RTT + META_GRACE_FLOOR`: one round trip for the header to
-/// reach this node and one for the metadata, plus local scheduling.
+/// `2 × median RTT + META_GRACE_FLOOR`, at most [`META_GRACE_MAX`]: one round
+/// trip for the header to reach this node and one for the metadata, plus local
+/// scheduling.
 pub const META_GRACE_FLOOR: Duration = Duration::from_millis(250);
+
+/// The longest metadata grace. A peer can delay its packets to raise its
+/// measured RTT, but never lower it, so the grace needs a ceiling. Two
+/// 375 ms round trips plus [`META_GRACE_FLOOR`] reach it.
+pub const META_GRACE_MAX: Duration = Duration::from_secs(1);
 
 /// Maximum metadata entries in header admission or the commitment check.
 /// Pending metadata never counts here (`bpv1-75`).
@@ -1641,7 +1647,8 @@ impl BlockTable {
                 .paths
                 .median_rtt()
                 .saturating_mul(2)
-                .saturating_add(META_GRACE_FLOOR),
+                .saturating_add(META_GRACE_FLOOR)
+                .min(META_GRACE_MAX),
         }
     }
 

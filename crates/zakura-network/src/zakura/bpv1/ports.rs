@@ -242,6 +242,7 @@ impl BlockFallbackPort for SharedBodyClaims {
             ClaimRelease::Fallback | ClaimRelease::Repair => BodyClaimRelease::Fallback,
             ClaimRelease::Retired => BodyClaimRelease::Retired,
             ClaimRelease::FailedCommitment => BodyClaimRelease::FailedMeta,
+            ClaimRelease::Parked => BodyClaimRelease::Parked,
         };
         SharedBodyClaims::release(self, hash, mapped)
     }

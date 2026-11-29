@@ -5317,7 +5317,7 @@ fn every_admission_exit_releases_the_early_claim() {
             HeaderAdmissionResult::MissingParent {
                 parent_hash: block::Hash([0xEE; 32]),
             },
-            ClaimRelease::Fallback,
+            ClaimRelease::Parked,
         ),
     ];
     for (byte, result, reason) in cases {
@@ -5405,6 +5405,66 @@ fn every_admission_exit_releases_the_early_claim() {
     assert!(was_admitted(&admitted, id));
     assert_eq!(release_of(&admitted, id), None);
     assert_eq!(claims.next_expiry(), Some(at + RECONSTRUCTION_DEADLINE));
+    table.assert_invariants();
+}
+
+/// 06 §6: a child whose metadata arrives before its parent's header releases
+/// its early claim while it waits, and its retry claims the body again, so
+/// native block sync skips the body once headerchain admits the child.
+#[test]
+fn a_parked_child_claims_its_body_again_on_retry() {
+    let claims = SharedBodyClaims::new();
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    let now = Instant::now();
+    let parent = block::Hash([0x01; 32]);
+    let child = block::Hash([0x02; 32]);
+    let coding = Profile::TINY.derive_coding(64, 2).unwrap();
+    // Publishes the window as the shell does, then applies the step's claims.
+    let sync = |table: &mut BlockTable, at: Instant, step: &BlockStep| {
+        if let Some(window) = table.take_window_change() {
+            claims.set_bpv1_window(Some(window));
+        }
+        apply_claims(&claims, at, step);
+    };
+    let tip = table.step(
+        now,
+        BlockInput::TipHeight {
+            height: 9,
+            hash: TEST_TIP_HASH,
+        },
+    );
+    sync(&mut table, now, &tip);
+    let received = receive(
+        &mut table,
+        now,
+        make_envelope(child, coding, [0xAA; 32], node_id(1)),
+    );
+    sync(&mut table, now, &received);
+    assert!(claims.is_claimed(child, now), "claimed before headerchain");
+
+    let parked = missing_parent(&mut table, now, &received, parent);
+    sync(&mut table, now, &parked);
+    assert_eq!(
+        table.pending_meta_len(),
+        1,
+        "the child waits for its parent"
+    );
+    assert!(!claims.is_claimed(child, now), "released while it waits");
+
+    let at = now + Duration::from_millis(50);
+    let retried = table.step(
+        at,
+        BlockInput::ParentAdmitted {
+            hash: parent,
+            height: 10,
+        },
+    );
+    sync(&mut table, at, &retried);
+    assert_claim_precedes_admission(&retried, child);
+    assert!(
+        claims.is_claimed(child, at),
+        "the retry holds native block sync off the body"
+    );
     table.assert_invariants();
 }
 

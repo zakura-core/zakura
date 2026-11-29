@@ -46,6 +46,10 @@ pub enum BodyClaimRelease {
     Retired,
     /// Every copy of the block's metadata failed its commitment check.
     FailedMeta,
+    /// BPv1 parked the block's metadata because headerchain lacks its parent.
+    /// Native block sync can't fetch the body either, and the retry claims it
+    /// again.
+    Parked,
 }
 
 /// The heights whose bodies BPv1 may fetch, as BPv1 last published them.
@@ -100,9 +104,10 @@ struct Table {
     /// again.
     unmarked_through: Option<u32>,
     /// Hashes released for a reason other than
-    /// [`BodyClaimRelease::Committed`], by the window's top at the release.
-    /// Native block sync owns their bodies, so they are never claimed again,
-    /// and they leave as [`Self::seen`] does. Holds at most [`MAX_SEEN`].
+    /// [`BodyClaimRelease::Committed`] or [`BodyClaimRelease::Parked`], by
+    /// the window's top at the release. Native block sync owns their bodies,
+    /// so they are never claimed again, and they leave as [`Self::seen`]
+    /// does. Holds at most [`MAX_SEEN`].
     released: HashMap<block::Hash, u32>,
     window: Option<Bpv1Window>,
     /// The node ids of the peers with a live BPv1 session. Only they send
@@ -191,7 +196,8 @@ impl SharedBodyClaims {
     /// Returns `true` if the claim is newly installed, replaces an expired
     /// entry, or replaces a live reservation. Returns `false` if a live claim
     /// already exists, `deadline` has passed, or `hash` was released for a
-    /// reason other than [`BodyClaimRelease::Committed`].
+    /// reason other than [`BodyClaimRelease::Committed`] or
+    /// [`BodyClaimRelease::Parked`].
     pub fn claim_at(&self, hash: block::Hash, deadline: Instant, now: Instant) -> bool {
         let earlier_expiry = {
             let mut table = self.lock();
@@ -252,12 +258,19 @@ impl SharedBodyClaims {
     /// to native block sync for as long as the window holds it: a later
     /// [`Self::defer_to_bpv1`] never reserves it, and a later
     /// [`Self::claim_at`] never claims it, so metadata that BPv1 keeps
-    /// rejecting cannot keep native block sync off the body.
+    /// rejecting cannot keep native block sync off the body. A
+    /// [`BodyClaimRelease::Parked`] release notifies and marks the same way,
+    /// but leaves the body claimable for BPv1's retry.
     pub fn release(&self, hash: block::Hash, reason: BodyClaimRelease) -> bool {
         let removed = {
             let mut table = self.lock();
             if reason != BodyClaimRelease::Committed {
                 table.see(hash);
+            }
+            if !matches!(
+                reason,
+                BodyClaimRelease::Committed | BodyClaimRelease::Parked
+            ) {
                 if let Some(window) = table.window {
                     if table.released.len() < MAX_SEEN {
                         table.released.insert(hash, window.high_inclusive);
@@ -821,6 +834,36 @@ mod tests {
         assert!(
             claims.claim_at(block::Hash([0xAA; 32]), deadline, t0),
             "the mark leaves with the window"
+        );
+    }
+
+    /// A parked child's release wakes holders and marks the hash, but BPv1's
+    /// retry still claims the body. Native block sync can't fetch it until
+    /// headerchain knows the parent.
+    #[test]
+    fn a_parked_release_leaves_the_body_claimable() {
+        let claims = SharedBodyClaims::new();
+        let mut generation = claims.subscribe();
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_secs(15);
+        let child = block::Hash([0xAA; 32]);
+        claims.set_bpv1_window(window(84, 116));
+        claims.set_bpv1_peer([7; 32], true);
+        assert!(claims.claim_at(child, deadline, t0));
+        generation.borrow_and_update();
+
+        assert!(claims.release(child, BodyClaimRelease::Parked));
+        assert!(
+            generation.has_changed().unwrap(),
+            "the release wakes holders"
+        );
+        assert!(
+            !claims.defer_to_bpv1(child, 101, t0),
+            "the hash stays marked"
+        );
+        assert!(
+            claims.claim_at(child, deadline, t0),
+            "the retry claims the body again"
         );
     }
 

@@ -261,6 +261,9 @@ pub enum ClaimRelease {
     Retired,
     /// Every copy of the metadata failed its commitment check.
     FailedCommitment,
+    /// The metadata waits for a parent that headerchain lacks. Its retry
+    /// claims the body again.
+    Parked,
 }
 
 /// Decoded `HeaderMeta` envelope presented to [`BlockTable`].
@@ -2256,7 +2259,7 @@ impl BlockTable {
             HeaderAdmissionResult::MissingParent { parent_hash } => {
                 // Headerchain lacks the parent, so native block sync cannot
                 // fetch this body either. A retry claims it again.
-                release_admission_claim(step, block_id, ClaimRelease::Fallback);
+                release_admission_claim(step, block_id, ClaimRelease::Parked);
                 if let Some(parked_at) = entry.parked_at {
                     let entry = self
                         .admitting

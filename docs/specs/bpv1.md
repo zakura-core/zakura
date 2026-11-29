@@ -124,11 +124,13 @@ reconstruction deadline. The node MUST install the claim before it submits the
 header to header admission. Native block sync requests the bodies of the
 headers that header admission publishes, so a later claim can lose that race.
 Metadata that leaves admission without a block slot releases the claim, and
-native block sync then fetches the body at once. After a release for any reason
-but the block's commitment to the chain, no later copy claims the body while
-the block stays in BPv1's window, so metadata that BPv1 keeps rejecting cannot
-keep native block sync off the block. BPv1 can still deliver the block without
-a claim.
+native block sync then fetches the body at once. Metadata whose parent
+headerchain lacks also releases the claim while it waits, but native block
+sync cannot fetch that body either, and the retry claims it again. After any
+other release but the block's commitment to the chain, no later copy claims
+the body while the block stays in BPv1's window, so metadata that BPv1 keeps
+rejecting cannot keep native block sync off the block. BPv1 can still deliver
+the block without a claim.
 
 When native block sync learns a header before BPv1 claims its body, and the
 height lies in BPv1's window (section 2) while BPv1 has a live session, native

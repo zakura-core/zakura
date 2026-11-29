@@ -1237,9 +1237,9 @@ reads as unset, so those nodes also get the small handshake windows.
     `Propagation` leases, so they never wait behind bulk consumers. Each
     BPv1 session funds its base `b_bpv1` from `Sessions` when BPv1 admits the
     peer: its unsolicited receive credit, its output gates, its held frames
-    and its early records. BPv1 adds 22.9 MiB to a full connection, so a
-    16 GiB Mainnet host funds 47 full connections, not 78, and the smallest
-    Mainnet host grows from about 9.9 GiB to about 10.7 GiB.
+    and its early records. BPv1 adds 19.0 MiB to a full connection, so a
+    16 GiB Mainnet host funds 50 full connections, not 78, and the smallest
+    Mainnet host grows from about 9.9 GiB to about 10.6 GiB.
   - **Preferred gateways.** A mining node holds up to ten connection places
     above `max_connections` for the mining gateways it ranks highest. While
     places are held, ordinary connections leave one full connection's bases

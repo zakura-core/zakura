@@ -147,7 +147,9 @@ the window moves above the window's top when the node last saw the block, so a
 peer's height never ends a mark early. The node remembers at most 1,024 such
 blocks, and reserves nothing new at that cap. A block that the cap leaves
 unmarked still stops reservations at or below the window's top until the
-window moves above it. A request that native
+window moves above it. The node also remembers at most 1,024 released blocks,
+and a release that the cap leaves unrecorded stops every claim until the window
+moves above the window's top at that release. A request that native
 block sync started before any claim or reservation runs to completion. Removing
 an expired claim or reservation wakes every holder whose timer waited on it.
 Header sync and native block sync both reserve, so a new claim or reservation

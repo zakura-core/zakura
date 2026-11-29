@@ -83,11 +83,13 @@ struct Entry {
     expiry: Instant,
 }
 
-/// The most hashes that [`Table::seen`] holds. BPv1's window spans
-/// `2 × PROPAGATION_DEPTH` heights, so honest forks stay far below it. A
-/// peer's statuses can name hashes that never become blocks. At the cap
-/// nothing new is reserved, and both syncs fetch at once. A mark that the cap
-/// refuses still stops reservations, through [`Table::unmarked_through`].
+/// The most hashes that [`Table::seen`] and [`Table::released`] each hold.
+/// BPv1's window spans `2 × PROPAGATION_DEPTH` heights, so honest forks stay
+/// far below it. A peer's statuses can name hashes that never become blocks.
+/// At the cap nothing new is reserved, and both syncs fetch at once. A mark
+/// that the cap refuses still stops reservations, through
+/// [`Table::unmarked_through`], and a release record it refuses stops claims,
+/// through [`Table::unrecorded_through`].
 const MAX_SEEN: usize = 1024;
 
 #[derive(Debug, Default)]
@@ -109,6 +111,11 @@ struct Table {
     /// so they are never claimed again, and they leave as [`Self::seen`]
     /// does. Holds at most [`MAX_SEEN`].
     released: HashMap<block::Hash, u32>,
+    /// The highest window top under which a release could not record its
+    /// hash in [`Self::released`] at the cap. No claim is installed until
+    /// BPv1's window moves above it, so a dropped record never lets a
+    /// released body be claimed again.
+    unrecorded_through: Option<u32>,
     window: Option<Bpv1Window>,
     /// The node ids of the peers with a live BPv1 session. Only they send
     /// this node `HeaderMeta`.
@@ -195,9 +202,10 @@ impl SharedBodyClaims {
     ///
     /// Returns `true` if the claim is newly installed, replaces an expired
     /// entry, or replaces a live reservation. Returns `false` if a live claim
-    /// already exists, `deadline` has passed, or `hash` was released for a
+    /// already exists, `deadline` has passed, `hash` was released for a
     /// reason other than [`BodyClaimRelease::Committed`] or
-    /// [`BodyClaimRelease::Parked`].
+    /// [`BodyClaimRelease::Parked`], or a release that the cap could not
+    /// record is still in BPv1's window.
     pub fn claim_at(&self, hash: block::Hash, deadline: Instant, now: Instant) -> bool {
         let earlier_expiry = {
             let mut table = self.lock();
@@ -209,7 +217,11 @@ impl SharedBodyClaims {
                 .entries
                 .get(&hash)
                 .is_some_and(|entry| entry.kind == EntryKind::Claimed);
-            if now >= deadline || claimed || table.released.contains_key(&hash) {
+            if now >= deadline
+                || claimed
+                || table.released.contains_key(&hash)
+                || table.unrecorded_through.is_some()
+            {
                 drop(table);
                 if pruned {
                     self.bump_generation();
@@ -272,8 +284,11 @@ impl SharedBodyClaims {
                 BodyClaimRelease::Committed | BodyClaimRelease::Parked
             ) {
                 if let Some(window) = table.window {
-                    if table.released.len() < MAX_SEEN {
-                        table.released.insert(hash, window.high_inclusive);
+                    let top = window.high_inclusive;
+                    if table.released.contains_key(&hash) || table.released.len() < MAX_SEEN {
+                        table.released.insert(hash, top);
+                    } else {
+                        table.unrecorded_through = table.unrecorded_through.max(Some(top));
                     }
                 }
             }
@@ -303,6 +318,12 @@ impl SharedBodyClaims {
                 .is_some_and(|height| height <= window.low_exclusive)
             {
                 table.unmarked_through = None;
+            }
+            if table
+                .unrecorded_through
+                .is_some_and(|height| height <= window.low_exclusive)
+            {
+                table.unrecorded_through = None;
             }
         }
         table.window = window;
@@ -864,6 +885,45 @@ mod tests {
         assert!(
             claims.claim_at(child, deadline, t0),
             "the retry claims the body again"
+        );
+    }
+
+    /// A release that the full map cannot record stops every claim until the
+    /// window moves above it, so a peer that fills the map cannot claim a
+    /// released body again.
+    #[test]
+    fn a_release_past_the_cap_stops_claims_until_the_window_passes() {
+        let claims = SharedBodyClaims::new();
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_secs(15);
+        claims.set_bpv1_window(window(84, 116));
+        for index in 0..MAX_SEEN {
+            let mut bytes = [0; 32];
+            bytes[..8].copy_from_slice(&u64::try_from(index).unwrap().to_le_bytes());
+            let filler = block::Hash(bytes);
+            assert!(claims.claim_at(filler, deadline, t0));
+            assert!(claims.release(filler, BodyClaimRelease::Fallback));
+        }
+        let dropped = block::Hash([0xAA; 32]);
+        assert!(claims.claim_at(dropped, deadline, t0));
+        assert!(claims.release(dropped, BodyClaimRelease::Fallback));
+        assert!(
+            !claims.lock().released.contains_key(&dropped),
+            "the full map drops the record"
+        );
+        assert!(
+            !claims.claim_at(dropped, deadline, t0),
+            "native block sync keeps the body"
+        );
+        assert!(
+            !claims.claim_at(block::Hash([0xBB; 32]), deadline, t0),
+            "every claim waits for the window"
+        );
+
+        claims.set_bpv1_window(window(116, 148));
+        assert!(
+            claims.claim_at(dropped, deadline, t0),
+            "the window moved above the dropped release"
         );
     }
 

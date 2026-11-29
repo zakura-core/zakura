@@ -1888,8 +1888,8 @@ fn bpv1_14_part_for_dropped_header_meta_drops() {
 }
 
 /// bpv1-21: traffic behind dropped metadata spends one allowance that every
-/// dropped block shares, so a fresh rejected `HeaderMeta` adds nothing. A
-/// local retirement adds one largest block back.
+/// dropped block shares, so a fresh rejected `HeaderMeta` adds nothing. Each
+/// height the table's `top` rises adds one largest block back.
 #[test]
 fn bpv1_21_traffic_behind_dropped_meta_shares_one_allowance() {
     let now = Instant::now();
@@ -1922,7 +1922,7 @@ fn bpv1_21_traffic_behind_dropped_meta_shares_one_allowance() {
     peer.step(now, tiny_part_prefix(fresh, 0));
     assert_closed(&peer, Bpv1CloseRow::Row15RetiredCounterExhausted);
 
-    // Announced indices share the same bound, and a retirement adds one
+    // Announced indices share the same bound, and a height of `top` adds one
     // largest block back.
     let mut peer = new_peer();
     let all = || (0..total).collect::<Vec<_>>();
@@ -1931,16 +1931,7 @@ fn bpv1_21_traffic_behind_dropped_meta_shares_one_allowance() {
         peer.step(now, have_with(hash(block), HaveFlags::Plain, all()));
         assert!(peer.close_cause().is_none(), "block {block}'s Have drops");
     }
-    let retired = block::Hash([0x73; 32]);
-    let coding = tiny();
-    peer.step(
-        now,
-        PeerInput::Retire(Retire {
-            block_id: retired,
-            stripes: coding.stripes,
-            n: coding.n,
-        }),
-    );
+    peer.step(now, PeerInput::TopRaised { heights: 1 });
     for block in cap / total..(cap + largest) / total {
         reject(&mut peer, hash(block));
         peer.step(now, have_with(hash(block), HaveFlags::Plain, all()));
@@ -1949,6 +1940,33 @@ fn bpv1_21_traffic_behind_dropped_meta_shares_one_allowance() {
     reject(&mut peer, fresh);
     peer.step(now, have_with(fresh, HaveFlags::Plain, vec![0]));
     assert_closed(&peer, Bpv1CloseRow::Row15RetiredCounterExhausted);
+}
+
+/// bpv1-21: a node catching up from more than `PROPAGATION_DEPTH` behind
+/// drops every tip block's `HeaderMeta` (bpv1-76) and retires nothing, but
+/// its `top` still follows the header tip. A peer that sends each new block's
+/// parts and `Have`s behind that dropped metadata stays connected however
+/// many blocks the catch-up takes.
+#[test]
+fn bpv1_21_a_catching_up_node_keeps_a_peer_whose_metadata_it_drops() {
+    let now = Instant::now();
+    let total = tiny().total_parts().unwrap();
+    let all = (0..total).collect::<Vec<_>>();
+    // Twice the blocks the allowance holds without a refill.
+    let blocks = 2 * DROPPED_META_ALLOWANCE_BLOCKS * Profile::TINY.max_total_parts() / total;
+    let mut peer = PeerState::new(PeerConfig::for_profile(Profile::TINY), node_id(2), 1);
+    for i in 0..blocks {
+        let mut bytes = [0x77; 32];
+        bytes[..4].copy_from_slice(&i.to_le_bytes());
+        let block_id = block::Hash(bytes);
+        peer.step(now, PeerInput::TopRaised { heights: 1 });
+        peer.step(now, recv_meta(block_id));
+        peer.step(now, PeerInput::MetaRejected { block_id });
+        peer.step(now, tiny_part_prefix(block_id, 0));
+        peer.step(now, have_with(block_id, HaveFlags::Plain, all.clone()));
+        assert!(peer.close_cause().is_none(), "block {i}'s traffic drops");
+    }
+    peer.assert_invariants();
 }
 
 /// bpv1-21: data that waited behind metadata the table then rejects spends

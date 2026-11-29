@@ -778,6 +778,12 @@ pub enum BlockOutput {
         /// Evicted block hash.
         block_id: block::Hash,
     },
+    /// Tell every live `PeerState` that `top` rose by `heights`, which paces
+    /// its dropped-metadata allowance (bpv1-21).
+    PublishTopRaised {
+        /// How many heights `top` rose.
+        heights: u32,
+    },
 }
 
 /// Worker job on a stripe that reached `k` parts.
@@ -1954,9 +1960,13 @@ impl BlockTable {
         step
     }
 
-    /// Raises `top` to `height` and retires the blocks that leave the window.
+    /// Raises `top` to `height`, tells every session how far it rose, and
+    /// retires the blocks that leave the window.
     fn raise_top(&mut self, height: u32, step: &mut BlockStep) {
         if height > self.top {
+            step.outputs.push(BlockOutput::PublishTopRaised {
+                heights: height - self.top,
+            });
             self.top = height;
             self.retire_out_of_window(step);
         }

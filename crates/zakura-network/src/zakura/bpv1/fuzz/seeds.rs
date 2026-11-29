@@ -90,6 +90,7 @@ const PEER_TICK: u8 = 23;
 const PEER_TICK_LONG: u8 = 24;
 const PEER_IDLE: u8 = 25;
 const PEER_STALLED: u8 = 26;
+const PEER_TOP_RAISED: u8 = 28;
 
 /// The `TINY` exact layout (index 2) for block 0, empty for the others.
 const PEER_EXACT: u8 = 2 << 1;
@@ -146,6 +147,7 @@ fn peer_seeds() -> Vec<Bpv1Seed> {
                     (PEER_IDLE, 0, 0),
                     (PEER_META, 1, 1),
                     (PEER_REJECTED, 1, 0),
+                    (PEER_TOP_RAISED, 0, 1),
                     (PEER_STALLED, 0, 0),
                 ],
             ),

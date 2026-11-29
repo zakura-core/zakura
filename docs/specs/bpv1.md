@@ -601,10 +601,12 @@ peer is lying. The receiver cannot yet check such a message.
     Every dropped block shares the two counters, so a peer gains nothing
     from more dropped metadata. Each counter starts at the parts of
     `DROPPED_META_ALLOWANCE_BLOCKS` largest blocks the profile allows, and
-    each block this node retires adds one largest block back, up to that
+    each height that `top` rises adds one largest block back, up to that
     start. An honest peer sends traffic only for its unretired blocks, at
-    most its concurrent-block bound. The receiver remembers these blocks in a
-    per-peer set bounded like pending metadata.
+    most its concurrent-block bound. A node catching up from far behind
+    retires nothing while it drops every tip block's metadata, but its `top`
+    follows the header tip, so its peers keep their allowance. The receiver
+    remembers these blocks in a per-peer set bounded like pending metadata.
   - The metadata crossed the connection in neither direction. The message
     returns `Disconnect` (close-21): a conformant peer queues the metadata
     ahead of the block's traffic on the same stream.
@@ -663,7 +665,7 @@ other peer, for each admitted block. Data-stream messages about unknown blocks
 add at most the per-peer early-record bound per
 `EARLY_AGE`, plus the dropped-metadata counters: the parts of
 `DROPPED_META_ALLOWANCE_BLOCKS` largest blocks, and one largest block per
-block this node retires. Control-stream announcements about unknown or retired blocks are
+height that `top` rises. Control-stream announcements about unknown or retired blocks are
 small, and their cadence in section 5 records floods. Total receive bytes are
 therefore bounded by this node's own subscriptions and `Want`s over the
 retained blocks, `(n - k) × S` pushed bytes per stripe per connection (`n × S`

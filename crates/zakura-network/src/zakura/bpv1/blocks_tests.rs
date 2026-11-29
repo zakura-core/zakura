@@ -471,7 +471,14 @@ fn best_header_moving_during_the_checks_retries_admission() {
             height: 11,
         },
     );
-    assert!(moved.outputs.is_empty(), "nothing is pending yet");
+    // The move raises `top` and wakes nothing.
+    assert!(
+        moved
+            .outputs
+            .iter()
+            .all(|output| matches!(output, BlockOutput::PublishTopRaised { .. })),
+        "nothing is pending yet"
+    );
 
     let retried = unknown_parent_checked(&mut table, now, &checking, UnknownParentVerdict::Park);
     assert_eq!(table.pending_meta_len(), 0);
@@ -958,6 +965,44 @@ fn duplicate_metadata_is_rejected_for_every_session_that_sent_it() {
         },
     );
     assert_eq!(rejected_sessions(&refused, old), both);
+    table.assert_invariants();
+}
+
+/// bpv1-21: `top` rises with the verified tip and the best header, and the
+/// table tells every session how far, which paces each session's
+/// dropped-metadata allowance. A move that leaves `top` where it is says
+/// nothing.
+#[test]
+fn a_rising_top_publishes_its_heights() {
+    let now = Instant::now();
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    let raised = |step: &BlockStep| -> Vec<u32> {
+        step.outputs
+            .iter()
+            .filter_map(|output| match output {
+                BlockOutput::PublishTopRaised { heights } => Some(*heights),
+                _ => None,
+            })
+            .collect()
+    };
+    let tip = BlockInput::TipHeight {
+        height: 100,
+        hash: TEST_TIP_HASH,
+    };
+    assert_eq!(raised(&table.step(now, tip)), [100]);
+    let best = block::Hash([0x24; 32]);
+    let header = BlockInput::ParentAdmitted {
+        hash: best,
+        height: 103,
+    };
+    assert_eq!(raised(&table.step(now, header.clone())), [3]);
+    // A verified tip below `top`, and the same best header again, move nothing.
+    let behind = BlockInput::TipHeight {
+        height: 101,
+        hash: block::Hash([0x25; 32]),
+    };
+    assert!(raised(&table.step(now, behind)).is_empty());
+    assert!(raised(&table.step(now, header)).is_empty());
     table.assert_invariants();
 }
 

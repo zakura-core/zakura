@@ -61,8 +61,10 @@ pub const EARLY_CONTROL_CAP: usize = 64;
 /// Largest blocks of `Part`s and `Have` indices that a peer may send behind
 /// all the `HeaderMeta`s this session dropped, shared across those blocks
 /// (bpv1-21). An honest peer sends traffic only for its unretired blocks, at
-/// most its concurrent-block bound. Each local retirement adds one largest
-/// block back, up to this bound.
+/// most its concurrent-block bound. Each height the table's `top` rises adds
+/// one largest block back, up to this bound. A node catching up retires
+/// nothing while it drops every tip block's metadata, but its `top` still
+/// follows the header tip, so it keeps its peers.
 // The default concurrent-block bound is 4, which fits in a `u32`.
 pub const DROPPED_META_ALLOWANCE_BLOCKS: u32 = DEFAULT_MAX_CONCURRENT_BLOCKS as u32;
 
@@ -438,6 +440,12 @@ pub enum PeerInput {
     EvictRetired {
         /// Block consensus hash.
         block_id: block::Hash,
+    },
+    /// Local `BlockTable` raised its `top` by `heights`: each height adds one
+    /// largest block back to the dropped-metadata allowance (bpv1-21).
+    TopRaised {
+        /// How many heights `top` rose.
+        heights: u32,
     },
     /// Periodic timer tick driving early expiry, late pulls, deadlines, liveness, and `Have` flush.
     Tick,
@@ -1396,6 +1404,13 @@ impl PeerState {
                 self.handle_recv_block_done(block_id, &mut step);
             }
             PeerInput::Retire(retire) => self.handle_retire(retire, &mut step),
+            PeerInput::TopRaised { heights } => {
+                let profile = self.config.profile;
+                self.dropped_allowance.refill(
+                    heights.saturating_mul(profile.max_total_parts()),
+                    dropped_allowance_cap(profile),
+                );
+            }
             PeerInput::MetaRejected { block_id } => {
                 if self.meta_received_pending.remove(&block_id) {
                     self.note_meta_dropped(block_id);
@@ -2557,11 +2572,6 @@ impl PeerState {
             }
         };
         self.retired.insert(block_id, counters);
-        // The chain moved a block, so the peer may again send a largest
-        // block's traffic behind dropped metadata.
-        let profile = self.config.profile;
-        self.dropped_allowance
-            .refill(profile.max_total_parts(), dropped_allowance_cap(profile));
 
         // Drop any held early entries for this retired block. Its retired
         // counters bound every later part, so lost flags no longer matter.

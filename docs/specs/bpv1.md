@@ -139,7 +139,8 @@ block sync reserves the body for the metadata grace: `2 ×` the median path RTT
 plus `META_GRACE_FLOOR`, at most `META_GRACE_MAX`. `HeaderMeta` that arrives
 in the grace turns the reservation into the claim. A reservation holds native
 block sync only while the header's height lies in the window, because header
-sync reserves at the height that a peer's status names. Native block sync
+sync reserves at the height that a peer's status names. Asked about a height
+outside the window, the node ends the reservation. Native block sync
 reserves each block at most once, and never reserves a block that it saw
 claimed, so BPv1 delays a body by at most one grace before its claim, and never
 after a release. A release for any reason but the block's commitment to the

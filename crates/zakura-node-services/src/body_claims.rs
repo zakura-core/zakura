@@ -358,7 +358,7 @@ impl SharedBodyClaims {
     /// Returns `true` while a live claim covers `hash`, or a live reservation
     /// covers it and `height` lies in BPv1's window: header sync reserves at
     /// a peer's height, and native block sync's height is the header's own.
-    /// If no entry covers it, and native block sync never saw it covered before,
+    /// A live reservation asked about outside the window ends. If no entry covers it, and native block sync never saw it covered before,
     /// and `height` lies in BPv1's window while BPv1 is live, reserves it for
     /// the window's grace and returns `true`. Otherwise returns `false`, and
     /// native block sync fetches the body.
@@ -372,7 +372,16 @@ impl SharedBodyClaims {
             if let Some(kind) = table.live_kind(&hash, now) {
                 table.see(hash);
                 let in_window = table.window.is_some_and(|window| window.contains(height));
-                return kind == EntryKind::Claimed || in_window;
+                if kind == EntryKind::Claimed || in_window {
+                    return true;
+                }
+                // BPv1 fetches no body outside its window, so the
+                // reservation ends here. The queue and the writer check only
+                // the hash, and would skip the body until it expired.
+                table.entries.remove(&hash);
+                drop(table);
+                self.bump_generation();
+                return false;
             }
             if table.seen.contains_key(&hash) {
                 table.see(hash);
@@ -968,11 +977,11 @@ mod tests {
             "native block sync fetches a header above the window at once"
         );
         assert!(
-            claims.defer_to_bpv1(hash, 105, t0),
-            "header sync still waits at the peer's height"
+            !claims.is_claimed(hash, t0),
+            "the queue and the writer see the reservation end"
         );
         assert!(
-            !claims.defer_to_bpv1(hash, 105, t0 + Duration::from_secs(1)),
+            !claims.defer_to_bpv1(hash, 105, t0),
             "the hash is reserved once"
         );
 

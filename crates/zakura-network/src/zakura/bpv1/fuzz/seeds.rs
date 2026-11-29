@@ -90,6 +90,7 @@ const PEER_TICK: u8 = 23;
 const PEER_TICK_LONG: u8 = 24;
 const PEER_IDLE: u8 = 25;
 const PEER_STALLED: u8 = 26;
+const PEER_TOP_RAISED: u8 = 28;
 
 /// The `TINY` exact layout (index 2) for block 0, empty for the others.
 const PEER_EXACT: u8 = 2 << 1;
@@ -146,6 +147,7 @@ fn peer_seeds() -> Vec<Bpv1Seed> {
                     (PEER_IDLE, 0, 0),
                     (PEER_META, 1, 1),
                     (PEER_REJECTED, 1, 0),
+                    (PEER_TOP_RAISED, 0, 1),
                     (PEER_STALLED, 0, 0),
                 ],
             ),
@@ -484,11 +486,14 @@ fn mesh_seeds() -> Vec<Bpv1Seed> {
         (MESH_TICK_LONG, 0, 200),
     ]);
     // The receivers' header admission fails locally, then a stalled link.
+    // Each write sends the proposer's `HeaderMeta` to the next receiver.
     let mut local_failures = propose(0);
     local_failures.extend([
-        (MESH_CONTROL, 0, 0),
+        (MESH_WRITE, 0, 0),
+        (MESH_DATA, 0, 0),
         (MESH_FAIL, 1, 0),
-        (MESH_CONTROL, 0, 0),
+        (MESH_WRITE, 1, 0),
+        (MESH_DATA, 0, 0),
         (MESH_FAIL, 2, 0),
     ]);
     local_failures.extend(pump(3));
@@ -519,7 +524,8 @@ fn mesh_seeds() -> Vec<Bpv1Seed> {
     sync_past.extend(pump(4));
     sync_past.extend(propose(1));
     sync_past.extend([
-        (MESH_CONTROL, 0, 0),
+        (MESH_WRITE, 0, 0),
+        (MESH_DATA, 0, 0),
         (MESH_STALL_OR_FALLBACK, 0, 2),
         (MESH_TICK, 0, 1),
     ]);
@@ -527,7 +533,8 @@ fn mesh_seeds() -> Vec<Bpv1Seed> {
     // The adversary flags a push to node 1, then sends the part forged.
     let mut forged = propose(0);
     forged.extend([
-        (MESH_CONTROL, 0, 0),
+        (MESH_WRITE, 0, 0),
+        (MESH_DATA, 0, 0),
         (MESH_COMPLETE, 1, 0),
         (MESH_COMPLETE, 1, 0),
         (MESH_ADVERSARY, 0x25, 0x01),

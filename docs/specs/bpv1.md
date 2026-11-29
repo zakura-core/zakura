@@ -595,6 +595,9 @@ peer is lying. The receiver cannot yet check such a message.
     peer's copy, or the retired block left the retired record. The message
     spends one of two per-peer counters, parts and announced indices, and
     returns `Drop`. An exhausted counter returns `Disconnect` (close-15).
+    Data that the early record held for the block when this node dropped the
+    metadata spends the counters too, so a peer cannot resend rejected
+    metadata to get free traffic behind each copy.
     Every dropped block shares the two counters, so a peer gains nothing
     from more dropped metadata. Each counter starts at the parts of
     `DROPPED_META_ALLOWANCE_BLOCKS` largest blocks the profile allows, and

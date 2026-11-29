@@ -977,6 +977,17 @@ struct RetiredCounters {
     /// Whether the peer sent the block's `HeaderMeta` on this connection, so
     /// a repeat closes with row 5 while the block stays retired (bpv1-4).
     meta_received: bool,
+    /// Whether this session wrote the block's `HeaderMeta`, so the peer may
+    /// send the block's traffic without sending the metadata back (bpv1-4).
+    meta_sent: bool,
+}
+
+impl RetiredCounters {
+    /// Whether the block's `HeaderMeta` crossed this connection in either
+    /// direction, so the peer may still send the block's traffic.
+    fn meta_crossed(&self) -> bool {
+        self.meta_received || self.meta_sent
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1391,16 +1402,23 @@ impl PeerState {
                 }
                 // Another peer's copy can still admit the block, so its held
                 // `StripeDone`s and `BlockDone` stay.
-                self.drop_early_data_for_block(block_id, &mut step);
+                self.drop_early_data_behind_dropped_meta(block_id, &mut step);
             }
             PeerInput::EvictRetired { block_id } => {
-                if self.retired.remove(&block_id).is_some() {
+                // Traffic for a block whose metadata never crossed this
+                // connection still closes 21 once the counters leave.
+                if self
+                    .retired
+                    .remove(&block_id)
+                    .is_some_and(|retired| retired.meta_crossed())
+                {
                     self.note_meta_dropped(block_id);
                 }
                 if self.meta_received_pending.remove(&block_id) {
                     // The peer's metadata crossed, so its later data drops.
                     self.note_meta_dropped(block_id);
-                    self.drop_early_for_block(block_id, &mut step);
+                    self.early_control.retain(|e| e.block_id != block_id);
+                    self.drop_early_data_behind_dropped_meta(block_id, &mut step);
                 }
                 self.flags_lost.retain(|b| *b != block_id);
             }
@@ -2529,11 +2547,13 @@ impl PeerState {
                     have_remaining: total_parts.saturating_sub(block.peer_have.count_ones()),
                 },
                 meta_received: block.meta_received || meta_pending,
+                meta_sent: block.meta_sent,
             }
         } else {
             RetiredCounters {
                 late: LateAllowance::new(total),
                 meta_received: meta_pending,
+                meta_sent: false,
             }
         };
         self.retired.insert(block_id, counters);
@@ -2761,11 +2781,7 @@ impl PeerState {
         if self.meta_received_pending.contains(&block_id) {
             self.buffer_early_data(now, kind, step);
         } else if self.meta_dropped.contains(&block_id) {
-            let spent = match &kind {
-                EarlyDataKind::Part(_) => self.dropped_allowance.spend_part(),
-                EarlyDataKind::Have(have) => self.dropped_allowance.spend_have(have.indices.len()),
-            };
-            if !spent {
+            if !self.spend_dropped_allowance(&kind) {
                 self.close_protocol(
                     BPV1_DATA_KIND,
                     Bpv1CloseRow::Row15RetiredCounterExhausted,
@@ -2900,10 +2916,35 @@ impl PeerState {
 
     fn drop_early_for_block(&mut self, block_id: block::Hash, step: &mut PeerStep) {
         self.early_control.retain(|e| e.block_id != block_id);
-        self.drop_early_data_for_block(block_id, step);
+        self.take_early_data_for_block(block_id, step);
     }
 
-    fn drop_early_data_for_block(&mut self, block_id: block::Hash, step: &mut PeerStep) {
+    /// Drops the held data of `block_id`, whose `HeaderMeta` this session
+    /// dropped. The data spends the dropped-metadata allowance, as data that
+    /// arrives after the drop does (bpv1-21), so a peer that resends rejected
+    /// metadata never sends free traffic behind it. Spending past the
+    /// allowance closes with row 15.
+    fn drop_early_data_behind_dropped_meta(&mut self, block_id: block::Hash, step: &mut PeerStep) {
+        let data = self.take_early_data_for_block(block_id, step);
+        if !data
+            .iter()
+            .all(|entry| self.spend_dropped_allowance(&entry.kind))
+        {
+            self.close_protocol(
+                BPV1_DATA_KIND,
+                Bpv1CloseRow::Row15RetiredCounterExhausted,
+                step,
+            );
+        }
+    }
+
+    /// Removes the held data of `block_id`, frees its bytes, remembers its
+    /// lost push flags, and returns it.
+    fn take_early_data_for_block(
+        &mut self,
+        block_id: block::Hash,
+        step: &mut PeerStep,
+    ) -> VecDeque<EarlyDataEntry> {
         let (data, kept): (VecDeque<_>, _) = std::mem::take(&mut self.early_data)
             .into_iter()
             .partition(|e| e.kind.block_id() == block_id);
@@ -2911,6 +2952,16 @@ impl PeerState {
         self.release_early(data.iter().map(|e| e.kind.held_bytes()).sum(), step);
         for entry in &data {
             self.note_dropped_early(&entry.kind);
+        }
+        data
+    }
+
+    /// Spends the dropped-metadata allowance for `kind`. Returns `false` if
+    /// too little remained.
+    fn spend_dropped_allowance(&mut self, kind: &EarlyDataKind) -> bool {
+        match kind {
+            EarlyDataKind::Part(_) => self.dropped_allowance.spend_part(),
+            EarlyDataKind::Have(have) => self.dropped_allowance.spend_have(have.indices.len()),
         }
     }
 

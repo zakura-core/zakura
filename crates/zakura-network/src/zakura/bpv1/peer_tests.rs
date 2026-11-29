@@ -1951,6 +1951,63 @@ fn bpv1_21_traffic_behind_dropped_meta_shares_one_allowance() {
     assert_closed(&peer, Bpv1CloseRow::Row15RetiredCounterExhausted);
 }
 
+/// bpv1-21: data that waited behind metadata the table then rejects spends
+/// the dropped-metadata allowance too, so a peer that resends the rejected
+/// `HeaderMeta` gets no free traffic behind each copy.
+#[test]
+fn bpv1_21_held_data_behind_resent_rejected_meta_spends_the_allowance() {
+    let now = Instant::now();
+    let cap = DROPPED_META_ALLOWANCE_BLOCKS * Profile::TINY.max_total_parts();
+    let total = tiny().total_parts().unwrap();
+    let block_id = block::Hash([0x76; 32]);
+    let all = (0..total).collect::<Vec<_>>();
+
+    let mut peer = PeerState::new(PeerConfig::for_profile(Profile::TINY), node_id(2), 1);
+    for copy in 0..cap / total {
+        peer.step(now, recv_meta(block_id));
+        peer.step(now, have_with(block_id, HaveFlags::Plain, all.clone()));
+        peer.step(now, PeerInput::MetaRejected { block_id });
+        assert!(peer.close_cause().is_none(), "copy {copy}'s Have drops");
+        assert_eq!(peer.early_data_bytes(), 0);
+    }
+    peer.step(now, recv_meta(block_id));
+    peer.step(now, have_with(block_id, HaveFlags::Plain, vec![0]));
+    peer.step(now, PeerInput::MetaRejected { block_id });
+    assert_closed(&peer, Bpv1CloseRow::Row15RetiredCounterExhausted);
+}
+
+/// bpv1-14: evicting a retired block leaves a dropped mark only when the
+/// block's metadata crossed the connection. Otherwise the peer's traffic for
+/// it still closes 21.
+#[test]
+fn bpv1_14_an_evicted_block_whose_metadata_never_crossed_closes_21() {
+    let now = Instant::now();
+    let coding = tiny();
+    let block_id = block::Hash([0x77; 32]);
+    let retire = PeerInput::Retire(Retire {
+        block_id,
+        stripes: coding.stripes,
+        n: coding.n,
+    });
+    let new_peer = || PeerState::new(PeerConfig::for_profile(Profile::TINY), node_id(2), 1);
+
+    let mut peer = new_peer();
+    peer.step(now, retire.clone());
+    peer.step(now, PeerInput::EvictRetired { block_id });
+    peer.step(now, tiny_part_prefix(block_id, 0));
+    assert_closed(&peer, Bpv1CloseRow::Row21DataBeforeHeaderMeta);
+
+    // Metadata that arrives after the retirement still crosses.
+    let mut peer = new_peer();
+    peer.step(now, retire);
+    peer.step(now, recv_meta(block_id));
+    peer.step(now, PeerInput::EvictRetired { block_id });
+    let s = peer.step(now, tiny_part_prefix(block_id, 0));
+    assert!(peer.close_cause().is_none());
+    assert_eq!(drop_reason(&s, 0), Some(DropReason::MetaDropped));
+    peer.assert_invariants();
+}
+
 /// Whether `step` reports that the peer finished `block_id`.
 fn reports_block_done(step: &PeerStep, block_id: block::Hash) -> bool {
     step.outputs

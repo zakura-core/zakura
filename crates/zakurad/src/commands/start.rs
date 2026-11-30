@@ -359,6 +359,22 @@ impl StartCmd {
             .map_err(|error| eyre!("invalid consensus configuration: {error}"))
     }
 
+    /// Refuses the classic pool on a `zakura`-only stack. The classic pool relays
+    /// transactions only through legacy peers, and a `zakura`-only node has none.
+    fn validate_mempool_config(config: &ZakuradConfig) -> Result<(), Report> {
+        if config.mempool.implementation == mempool::config::Implementation::Classic
+            && !config.network.legacy_p2p()
+        {
+            return Err(eyre!(
+                "mempool.implementation = \"classic\" relays transactions only through legacy \
+                 peers, and network.p2p_stack = \"zakura\" has none; set \
+                 mempool.implementation to \"core\" or \"default\", or network.p2p_stack to \
+                 \"dual\""
+            ));
+        }
+        Ok(())
+    }
+
     /// Refuses miner mesh settings that cannot work together, and warns when the gateway
     /// would be of no use to other miners.
     ///
@@ -691,6 +707,7 @@ impl StartCmd {
 
         Self::validate_consensus_config(&config)?;
         Self::validate_debug_blocksync_throughput_config(&config)?;
+        Self::validate_mempool_config(&config)?;
         Self::validate_miner_mesh_config(&config)?;
         let mut network_config = Self::network_config_for_start(&config)?;
         config.rpc.validate().map_err(|error| eyre!(error))?;
@@ -1927,6 +1944,7 @@ impl StartCmd {
 
         Self::validate_consensus_config(&config).map_err(config_error)?;
         Self::validate_debug_blocksync_throughput_config(&config).map_err(config_error)?;
+        Self::validate_mempool_config(&config).map_err(config_error)?;
         Self::validate_miner_mesh_config(&config).map_err(config_error)?;
         config.rpc.validate().map_err(config_error)?;
 

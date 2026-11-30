@@ -112,6 +112,44 @@ fn zcashd_compat_config_enables_mode() {
     assert!(config.zcashd_compat.enabled);
 }
 
+/// A `zakura`-only node has no legacy peers, so it refuses the classic pool,
+/// which relays only through them. Every other stack and pool starts.
+#[test]
+fn the_classic_pool_needs_legacy_peers() {
+    use crate::components::mempool::config::Implementation;
+
+    let cmd = StartCmd {
+        filters: Vec::new(),
+        zcashd_compat: false,
+        unsafe_low_specs: false,
+    };
+    for stack in [P2pStack::Legacy, P2pStack::Dual, P2pStack::Zakura] {
+        for implementation in [
+            Implementation::Default,
+            Implementation::Classic,
+            Implementation::Core,
+        ] {
+            let mut config = ZakuradConfig::default();
+            config.network.p2p_stack = stack;
+            config.mempool.implementation = implementation;
+            let result = cmd.override_config(config);
+            if stack == P2pStack::Zakura && implementation == Implementation::Classic {
+                let error = result.expect_err("a zakura-only stack refuses the classic pool");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("mempool.implementation = \"classic\" relays transactions"),
+                    "unexpected error: {error}"
+                );
+            } else {
+                result.unwrap_or_else(|error| {
+                    panic!("{stack:?} with {implementation:?} starts: {error}")
+                });
+            }
+        }
+    }
+}
+
 #[test]
 fn blocksync_throughput_probe_requires_v2_p2p() {
     let cmd = StartCmd {

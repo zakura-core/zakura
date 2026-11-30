@@ -1386,23 +1386,32 @@ impl StartCmd {
         }
 
         // Start concurrent tasks which don't add load to other tasks
-        info!("spawning block gossip task");
-        let block_gossip_task_handle = spawn_erased(
-            sync::gossip_best_tip_block_hashes(
-                sync_status.clone(),
-                latest_chain_tip.clone(),
-                block_announcements,
-                block_adverts,
-                read_only_state_service.clone(),
-                Some(submit_block_channel.receiver()),
-            )
-            .in_current_span(),
-        );
-        node_tasks.supervise(
-            "chain tip block gossip",
-            block_gossip_task_handle,
-            error_exit_status,
-        );
+        //
+        // Block gossip advertises to legacy TCP peers only; BPv1 and header sync carry new
+        // blocks over v2. A `zakura`-only node has no legacy peers, so it runs no gossip task.
+        // It drops the state's announcement feed and the mined-block channel, so neither
+        // queues events, and a submission withdraws its early relay at once.
+        if config.network.legacy_p2p() {
+            info!("spawning block gossip task");
+            let block_gossip_task_handle = spawn_erased(
+                sync::gossip_best_tip_block_hashes(
+                    sync_status.clone(),
+                    latest_chain_tip.clone(),
+                    block_announcements,
+                    block_adverts,
+                    read_only_state_service.clone(),
+                    Some(submit_block_channel.receiver()),
+                )
+                .in_current_span(),
+            );
+            node_tasks.supervise(
+                "chain tip block gossip",
+                block_gossip_task_handle,
+                error_exit_status,
+            );
+        } else {
+            drop((block_announcements, block_adverts, submit_block_channel));
+        }
 
         // The pool core decides and announces in its own tasks, so it runs
         // them in the queue checker's and the gossip task's places.

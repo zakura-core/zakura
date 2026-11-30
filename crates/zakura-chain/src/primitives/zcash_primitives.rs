@@ -336,7 +336,7 @@ enum SighashError {
     InvalidPreviousOutputAmount,
     /// `zcash_primitives` refused to compute the signature hash, as it does for a v7
     /// signature that does not use `SIGHASH_ALL`.
-    Refused(zp_tx::sighash::SighashError),
+    Common(zp_tx::sighash::SighashError),
 }
 
 impl std::fmt::Display for SighashError {
@@ -370,12 +370,19 @@ impl std::fmt::Display for SighashError {
                  the amount should have been validated before sighash \
                  computation",
             ),
-            Self::Refused(e) => write!(f, "zcash_primitives refused the signature hash: {e}"),
+            Self::Common(error) => error.fmt(f),
         }
     }
 }
 
-impl std::error::Error for SighashError {}
+impl std::error::Error for SighashError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Common(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 /// Compute a signature hash using librustzcash.
 ///
@@ -544,7 +551,7 @@ fn sighash_inner(
         zp_tx::TxVersion::V5 | zp_tx::TxVersion::V6 | zp_tx::TxVersion::V7 => {
             let txid_parts = tx_data.digest(zp_tx::txid::TxIdDigester);
             *zp_tx::sighash::signature_hash(tx_data, &signable_input, &txid_parts)
-                .map_err(SighashError::Refused)?
+                .map_err(SighashError::Common)?
                 .as_ref()
         }
         // `signature_hash` sends these versions to the same function, without the digests.

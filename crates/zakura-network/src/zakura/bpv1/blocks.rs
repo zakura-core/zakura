@@ -778,6 +778,12 @@ pub enum BlockOutput {
         /// Evicted block hash.
         block_id: block::Hash,
     },
+    /// Tell every live `PeerState` that `top` rose by `heights`, which paces
+    /// its dropped-metadata allowance (bpv1-21).
+    PublishTopRaised {
+        /// How many heights `top` rose.
+        heights: u32,
+    },
 }
 
 /// Worker job on a stripe that reached `k` parts.
@@ -1954,9 +1960,13 @@ impl BlockTable {
         step
     }
 
-    /// Raises `top` to `height` and retires the blocks that leave the window.
+    /// Raises `top` to `height`, tells every session how far it rose, and
+    /// retires the blocks that leave the window.
     fn raise_top(&mut self, height: u32, step: &mut BlockStep) {
         if height > self.top {
+            step.outputs.push(BlockOutput::PublishTopRaised {
+                heights: height - self.top,
+            });
             self.top = height;
             self.retire_out_of_window(step);
         }
@@ -1988,11 +1998,6 @@ impl BlockTable {
         step: &mut BlockStep,
     ) {
         let block_id = envelope.block_id;
-        // An admitted or retired block's admission already cleared every
-        // session's received marker, and the table never uses this copy.
-        if self.blocks.contains_key(&block_id) {
-            return;
-        }
         // bpv1-10: validate the canonical coding tuple of every copy against
         // the local profile BEFORE scheduling any headerchain admission work.
         if self
@@ -2010,6 +2015,19 @@ impl BlockTable {
                 session_gen,
                 row: Bpv1CloseRow::Row4BadMetaOrCommitment,
             });
+            return;
+        }
+        // An admitted block's admission reaches every session, which clears
+        // its received marker, and the table never uses this copy. A session
+        // that opened after the block retired never hears of it, so its copy
+        // is rejected: the session then drops the peer's later data for the
+        // block instead of holding it, or closing once the block is evicted.
+        // The copy's coding passed the check above, so the part count the
+        // session drops against stays within the profile's largest layout.
+        if let Some(block) = self.blocks.get(&block_id) {
+            if block.phase == BlockPhase::Retired {
+                reject_meta(step, block_id, from_peer, session_gen);
+            }
             return;
         }
         // A block still admitting or pending records this sender, so

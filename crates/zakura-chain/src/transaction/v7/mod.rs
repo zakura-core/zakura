@@ -106,16 +106,7 @@ impl<'a> V7Ref<'a> {
 
     /// Returns `mValuePoolDeltas` in encoding order, which omits zero deltas.
     pub(crate) fn value_pool_deltas(&self) -> Vec<(BundleKind, Amount<NegativeAllowed>)> {
-        self.pool_deltas()
-            .nonzero()
-            .into_iter()
-            .map(|(id, delta)| {
-                (
-                    BundleKind::of(id).expect("every delta field belongs to a registered bundle"),
-                    delta,
-                )
-            })
-            .collect()
+        self.pool_deltas().nonzero()
     }
 
     /// Returns the bundles that have an entry in any of the transaction's maps, in bundle

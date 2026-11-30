@@ -40,8 +40,14 @@ pub const DEFAULT_VERIFY_CONCURRENCY: usize = 8;
 /// Default Reed–Solomon decode/re-encode worker concurrency.
 pub const DEFAULT_DECODE_CONCURRENCY: usize = 2;
 
-/// Default maximum simultaneous BPv1 peer sessions.
-pub const DEFAULT_MAX_BPV1_SESSIONS: usize = 64;
+/// Default maximum simultaneous BPv1 peer sessions: one for every connection a
+/// default node admits, ordinary peers plus preferred gateways.
+///
+/// Sessions are granted first come, first served. A cap below the connection
+/// count would let peers that never offer parts hold every slot and leave the
+/// node's own outbound peers without BPv1.
+pub const DEFAULT_MAX_BPV1_SESSIONS: usize =
+    crate::zakura::handler::DEFAULT_ZAKURA_MAX_CONNECTIONS + crate::zakura::MAX_PREFERRED_GATEWAYS;
 
 /// `zakura-quic` `ConnLoad` poll interval.
 pub const PATH_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -124,7 +130,9 @@ pub struct ZakuraBpv1Config {
     /// The session writer can enqueue a full stripe per peer before feedback
     /// arrives. Leave copies off unless measuring that policy explicitly.
     pub proposer_direct_copies: bool,
-    /// Maximum simultaneous BPv1 peer sessions.
+    /// Maximum simultaneous BPv1 peer sessions. Default: 102, one for every
+    /// connection a default node admits. Keep it at or above the admitted
+    /// connection count: sessions are granted first come, first served.
     pub max_sessions: usize,
     /// Maximum concurrently active (non-retired) blocks admitted for collection.
     pub max_concurrent_blocks: usize,

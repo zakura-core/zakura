@@ -220,7 +220,7 @@ fn bpv1_held_output_bytes(config: &Config, limits: &ZakuraLocalLimits) -> u128 {
     if !config.zakura.bpv1.enabled {
         return 0;
     }
-    u128::try_from(limits.max_connections)
+    u128::try_from(limits.total_connections())
         .unwrap_or(u128::MAX)
         .saturating_mul(u128::from(
             crate::zakura::bpv1::BPV1_SESSION_HELD_OUTPUT_BYTES,

@@ -369,7 +369,7 @@ pub struct ZakuraConfig {
     /// connections it serves (zakura-quic CTRL-26 lists what this leaves out).
     /// The node reserves one socket queue per bound socket and
     /// `max_pending_handshakes` handshakes, and funds the rest divided by the
-    /// admitted connection's cost: 107 connections at default Mainnet
+    /// admitted connection's cost: 108 connections at default Mainnet
     /// windows on one socket. A larger `max_connections` is lowered at startup.
     /// A closed connection releases its stream buffers and costs nothing more
     /// until it drains.
@@ -505,8 +505,9 @@ impl ZakuraConfig {
     ///
     /// The handshake share is the `[network.zakura.quic]` receive window. The
     /// kinds are legacy gossip (2), legacy requests (3), discovery (4), header
-    /// sync (5) and block sync (6), and `tx-relay`'s data (9) and state (10)
-    /// when it is enabled. The compatibility exchanges and TCP ingress
+    /// sync (5) and block sync (6), `tx-relay`'s data (9) and state (10)
+    /// when it is enabled, and BPv1's control (11) and data (12) when it is
+    /// enabled. The compatibility exchanges and TCP ingress
     /// have their own envelope terms, so they are not kinds. Other kinds keep
     /// [`ReactorShares::from_quic`]'s share.
     pub fn reactor_shares(&self, network: &Network) -> ReactorShares {

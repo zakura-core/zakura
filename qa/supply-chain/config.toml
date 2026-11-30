@@ -478,12 +478,12 @@ criteria = "safe-to-deploy"
 [[exemptions.zakura-address]]
 version = "6.0.0-rc.1"
 criteria = "safe-to-deploy"
-notes = "Common v6.0.0-rc.1 release (zakura-address 6.0.0-rc.1); carry the existing exact-version audit backlog forward. Direct package review remains pending; this is not an audit certification."
+notes = "Common v6.0.0-rc.1 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-bellman]]
 version = "6.0.0-rc.1"
 criteria = "safe-to-deploy"
-notes = "Common v6.0.0-rc.1 release (zakura-bellman 6.0.0-rc.1); carry the existing exact-version audit backlog forward. Direct package review remains pending; this is not an audit certification."
+notes = "Common v6.0.0-rc.1 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-bento]]
 version = "0.1.0"
@@ -503,122 +503,122 @@ notes = "Introduced by Common v5.0.0-rc.2; exact-version audit backlog entry pen
 [[exemptions.zakura-bls12-381]]
 version = "6.0.0-rc.1"
 criteria = "safe-to-deploy"
-notes = "Common v6.0.0-rc.1 release (zakura-bls12-381 6.0.0-rc.1); carry the existing exact-version audit backlog forward. Direct package review remains pending; this is not an audit certification."
+notes = "Common v6.0.0-rc.1 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-equihash]]
 version = "6.0.0-rc.1"
 criteria = "safe-to-deploy"
-notes = "Common v6.0.0-rc.1 release (zakura-equihash 6.0.0-rc.1); carry the existing exact-version audit backlog forward. Direct package review remains pending; this is not an audit certification."
+notes = "Common v6.0.0-rc.1 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-halo2-gadgets]]
 version = "6.0.0-rc.1"
 criteria = "safe-to-deploy"
-notes = "Common v6.0.0-rc.1 release (zakura-halo2-gadgets 6.0.0-rc.1); carry the existing exact-version audit backlog forward. Direct package review remains pending; this is not an audit certification."
+notes = "Common v6.0.0-rc.1 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-halo2-poseidon]]
 version = "6.0.0-rc.1"
 criteria = "safe-to-deploy"
-notes = "Common v6.0.0-rc.1 release (zakura-halo2-poseidon 6.0.0-rc.1); carry the existing exact-version audit backlog forward. Direct package review remains pending; this is not an audit certification."
+notes = "Common v6.0.0-rc.1 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-halo2-proofs]]
 version = "6.0.0-rc.1"
 criteria = "safe-to-deploy"
-notes = "Common v6.0.0-rc.1 release (zakura-halo2-proofs 6.0.0-rc.1); carry the existing exact-version audit backlog forward. Direct package review remains pending; this is not an audit certification."
+notes = "Common v6.0.0-rc.1 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-jubjub]]
 version = "6.0.0-rc.1"
 criteria = "safe-to-deploy"
-notes = "Common v6.0.0-rc.1 release (zakura-jubjub 6.0.0-rc.1); carry the existing exact-version audit backlog forward. Direct package review remains pending; this is not an audit certification."
+notes = "Common v6.0.0-rc.1 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-note-encryption]]
 version = "6.0.0-rc.1"
 criteria = "safe-to-deploy"
-notes = "Common v6.0.0-rc.1 release (zakura-note-encryption 6.0.0-rc.1); carry the existing exact-version audit backlog forward. Direct package review remains pending; this is not an audit certification."
+notes = "Common v6.0.0-rc.1 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-orchard]]
 version = "6.0.0-rc.1"
 criteria = "safe-to-deploy"
-notes = "Common v6.0.0-rc.1 release (zakura-orchard 6.0.0-rc.1); carry the existing exact-version audit backlog forward. Direct package review remains pending; this is not an audit certification."
+notes = "Common v6.0.0-rc.1 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-orchard-legacy]]
 version = "6.0.0-rc.1"
 criteria = "safe-to-deploy"
-notes = "Common v6.0.0-rc.1 release (zakura-orchard-legacy 6.0.0-rc.1); carry the existing exact-version audit backlog forward. Direct package review remains pending; this is not an audit certification."
+notes = "Common v6.0.0-rc.1 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-pairing]]
 version = "6.0.0-rc.1"
 criteria = "safe-to-deploy"
-notes = "Common v6.0.0-rc.1 release (zakura-pairing 6.0.0-rc.1); carry the existing exact-version audit backlog forward. Direct package review remains pending; this is not an audit certification."
+notes = "Common v6.0.0-rc.1 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-pasta-curves]]
 version = "6.0.0-rc.1"
 criteria = "safe-to-deploy"
-notes = "Common v6.0.0-rc.1 release (zakura-pasta-curves 6.0.0-rc.1); carry the existing exact-version audit backlog forward. Direct package review remains pending; this is not an audit certification."
+notes = "Common v6.0.0-rc.1 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-primitives]]
 version = "6.0.0-rc.1"
 criteria = "safe-to-deploy"
-notes = "Common v6.0.0-rc.1 release (zakura-primitives 6.0.0-rc.1); carry the existing exact-version audit backlog forward. Direct package review remains pending; this is not an audit certification."
+notes = "Common v6.0.0-rc.1 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-protocol]]
 version = "6.0.0-rc.1"
 criteria = "safe-to-deploy"
-notes = "Common v6.0.0-rc.1 release (zakura-protocol 6.0.0-rc.1); carry the existing exact-version audit backlog forward. Direct package review remains pending; this is not an audit certification."
+notes = "Common v6.0.0-rc.1 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-reddsa]]
 version = "6.0.0-rc.1"
 criteria = "safe-to-deploy"
-notes = "Common v6.0.0-rc.1 release (zakura-reddsa 6.0.0-rc.1); carry the existing exact-version audit backlog forward. Direct package review remains pending; this is not an audit certification."
+notes = "Common v6.0.0-rc.1 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-redjubjub]]
 version = "6.0.0-rc.1"
 criteria = "safe-to-deploy"
-notes = "Common v6.0.0-rc.1 release (zakura-redjubjub 6.0.0-rc.1); carry the existing exact-version audit backlog forward. Direct package review remains pending; this is not an audit certification."
+notes = "Common v6.0.0-rc.1 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-sapling-crypto]]
 version = "6.0.0-rc.1"
 criteria = "safe-to-deploy"
-notes = "Common v6.0.0-rc.1 release (zakura-sapling-crypto 6.0.0-rc.1); carry the existing exact-version audit backlog forward. Direct package review remains pending; this is not an audit certification."
+notes = "Common v6.0.0-rc.1 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-sensei]]
 version = "0.2.0-rc.1"
 criteria = "safe-to-deploy"
-notes = "Common v6.0.0-rc.1 release (zakura-sensei 0.2.0-rc.1); carry the existing exact-version audit backlog forward. Direct package review remains pending; this is not an audit certification."
+notes = "Common v6.0.0-rc.1 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-sensei-artifacts]]
 version = "0.3.0-rc.1"
 criteria = "safe-to-deploy"
-notes = "Common v6.0.0-rc.1 release (zakura-sensei-artifacts 0.3.0-rc.1); carry the existing exact-version audit backlog forward. Direct package review remains pending; this is not an audit certification."
+notes = "Common v6.0.0-rc.1 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-sensei-macros]]
 version = "0.1.2-rc.1"
 criteria = "safe-to-deploy"
-notes = "Common v6.0.0-rc.1 release (zakura-sensei-macros 0.1.2-rc.1); carry the existing exact-version audit backlog forward. Direct package review remains pending; this is not an audit certification."
+notes = "Common v6.0.0-rc.1 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-sensei-shared]]
 version = "0.3.0-rc.1"
 criteria = "safe-to-deploy"
-notes = "Common v6.0.0-rc.1 release (zakura-sensei-shared 0.3.0-rc.1); carry the existing exact-version audit backlog forward. Direct package review remains pending; this is not an audit certification."
+notes = "Common v6.0.0-rc.1 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-sinsemilla]]
 version = "6.0.0-rc.1"
 criteria = "safe-to-deploy"
-notes = "Common v6.0.0-rc.1 release (zakura-sinsemilla 6.0.0-rc.1); carry the existing exact-version audit backlog forward. Direct package review remains pending; this is not an audit certification."
+notes = "Common v6.0.0-rc.1 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-transparent]]
 version = "6.0.0-rc.1"
 criteria = "safe-to-deploy"
-notes = "Common v6.0.0-rc.1 release (zakura-transparent 6.0.0-rc.1); carry the existing exact-version audit backlog forward. Direct package review remains pending; this is not an audit certification."
+notes = "Common v6.0.0-rc.1 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-udon]]
 version = "0.4.0-rc.1"
 criteria = "safe-to-deploy"
-notes = "Common v6.0.0-rc.1 release (zakura-udon 0.4.0-rc.1); carry the existing exact-version audit backlog forward. Direct package review remains pending; this is not an audit certification."
+notes = "Common v6.0.0-rc.1 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-zcash-script]]
 version = "0.0.3-rc.1"
 criteria = "safe-to-deploy"
-notes = "Common v6.0.0-rc.1 release (zakura-zcash-script 0.0.3-rc.1); carry the existing exact-version audit backlog forward. Direct package review remains pending; this is not an audit certification."
+notes = "Common v6.0.0-rc.1 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zerovec]]
 version = "0.11.6"

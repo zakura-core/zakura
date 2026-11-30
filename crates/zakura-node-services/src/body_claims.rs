@@ -67,6 +67,11 @@ impl Bpv1Window {
     fn contains(&self, height: u32) -> bool {
         self.low_exclusive < height && height <= self.high_inclusive
     }
+
+    /// Whether the window holds no height, as while the node catches up.
+    fn is_empty(&self) -> bool {
+        self.high_inclusive <= self.low_exclusive
+    }
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -204,8 +209,8 @@ impl SharedBodyClaims {
     /// entry, or replaces a live reservation. Returns `false` if a live claim
     /// already exists, `deadline` has passed, `hash` was released for a
     /// reason other than [`BodyClaimRelease::Committed`] or
-    /// [`BodyClaimRelease::Parked`], or a release that the cap could not
-    /// record is still in BPv1's window.
+    /// [`BodyClaimRelease::Parked`], a release that the cap could not record
+    /// is still in BPv1's window, or BPv1's window is empty.
     pub fn claim_at(&self, hash: block::Hash, deadline: Instant, now: Instant) -> bool {
         let earlier_expiry = {
             let mut table = self.lock();
@@ -217,8 +222,13 @@ impl SharedBodyClaims {
                 .entries
                 .get(&hash)
                 .is_some_and(|entry| entry.kind == EntryKind::Claimed);
+            // BPv1 admits nothing in an empty window, and a release's record
+            // there is gone at the next window, so a peer could otherwise
+            // resend metadata to claim the body again.
+            let empty_window = table.window.is_some_and(|window| window.is_empty());
             if now >= deadline
                 || claimed
+                || empty_window
                 || table.released.contains_key(&hash)
                 || table.unrecorded_through.is_some()
             {
@@ -921,6 +931,30 @@ mod tests {
         assert!(
             !claims.claim_at(hash, deadline, t0),
             "the record still sits at 120"
+        );
+    }
+
+    /// While the node catches up, BPv1's window holds no height, and a
+    /// release's record would be gone at the next window. So no claim is
+    /// installed, and a peer can't resend metadata to hold the body.
+    #[test]
+    fn an_empty_window_refuses_every_claim() {
+        let claims = SharedBodyClaims::new();
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_secs(15);
+        let hash = block::Hash([0xE1; 32]);
+        // A header tip of 1,000 and a verified tip of 100 give `(984, 116]`.
+        claims.set_bpv1_window(window(984, 116));
+        assert!(!claims.claim_at(hash, deadline, t0));
+        assert!(
+            !claims.is_claimed(hash, t0),
+            "native block sync keeps the body"
+        );
+
+        claims.set_bpv1_window(window(84, 116));
+        assert!(
+            claims.claim_at(hash, deadline, t0),
+            "a window that holds heights takes claims again"
         );
     }
 

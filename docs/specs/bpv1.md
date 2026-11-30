@@ -131,7 +131,8 @@ that the node refuses to keep waiting releases the claim like any other exit.
 After any other release but the block's commitment to the chain, no later copy
 claims the body while the block stays in BPv1's window, so metadata that BPv1
 keeps rejecting cannot keep native block sync off the block. BPv1 can still
-deliver the block without a claim.
+deliver the block without a claim. While BPv1's window holds no height, as
+while the node catches up, no metadata claims a body.
 
 When native block sync learns a header before BPv1 claims its body, and the
 height lies in BPv1's window (section 2) while BPv1 has a live session, native

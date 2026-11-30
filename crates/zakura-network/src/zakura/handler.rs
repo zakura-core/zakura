@@ -64,7 +64,7 @@ use super::transport::{
     IpAdmission, MovedNodeIds, NeutralCause, NodeResources, OrderedStreamFailure,
     OrderedStreamFailureCause, OwnerBound, OwnerGuard, OwnerPhase, ProvenNode, ReactorBudget,
     ReactorShares, RegisteredPeers, ResourceEnvelope, SessionLayout, SlotClass, SlotRefusal,
-    StreamResources, TransportLimits, COMPAT_RESPONSE_MAX_AGGREGATE_BYTES,
+    StreamResources, TransportLimits, RESPONSE_MAX_AGGREGATE_BYTES,
 };
 #[cfg(any(test, feature = "zakura-testkit"))]
 use crate::zakura::drive_header_sync_actions;
@@ -7766,15 +7766,15 @@ struct ResponseBound {
 
 impl ResponseBound {
     /// The bound of a request whose response has no derivable limit: any number of
-    /// frames, up to the compatibility response cap.
+    /// frames, up to the response cap.
     const MAX: Self = Self {
         // Widening usize to u64 is lossless on supported targets.
-        bytes: COMPAT_RESPONSE_MAX_AGGREGATE_BYTES as u64,
+        bytes: RESPONSE_MAX_AGGREGATE_BYTES as u64,
     };
 }
 
 /// The most output this service's response to a request can need: any number
-/// of frames, up to the compatibility response cap, or the whole output gate of
+/// of frames, up to the response cap, or the whole output gate of
 /// `gate_bytes` if that is smaller, so the worker refuses a larger result instead
 /// of charging it less than it holds.
 fn response_bound(gate_bytes: u64) -> ResponseBound {

@@ -68,7 +68,7 @@ pub(crate) use lifetime::OwnerCounts;
 pub(crate) use lifetime::{
     check_reactor_shares, frame_wire_bytes, ConnectionResources, FrameGate, FrameGrant,
     NodeResources, OwnerBound, OwnerGuard, OwnerPhase, ResourceEnvelope, StreamResources,
-    TransportLimits, COMPAT_RESPONSE_MAX_AGGREGATE_BYTES,
+    TransportLimits, RESPONSE_MAX_AGGREGATE_BYTES,
 };
 pub use lifetime::{ReactorShares, DEFAULT_REACTOR_OUTPUT_BYTES, TCP_INGRESS_BUDGET};
 pub(crate) use message_rule::frame_filter::{FrameFilter, InboundReader};

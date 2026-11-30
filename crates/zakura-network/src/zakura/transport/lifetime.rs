@@ -57,12 +57,10 @@ use zakura_chain::serialization::MAX_PROTOCOL_MESSAGE_LEN;
 
 /// The most response frame bytes one request-response exchange may retain.
 ///
-/// A request can name up to `MAX_TX_INV_IN_SENT_MESSAGE` hashes. Without this cap,
-/// `encode_response` would retain a whole multi-frame response before its first write,
-/// and a hostile responder could fill a requester with tens of GiB of accepted frames
-/// before any decode. The local service emits far less, because `zakurad` caps
-/// `getdata` at about 1 MiB, so an honest peer never exceeds it.
-pub(crate) const COMPAT_RESPONSE_MAX_AGGREGATE_BYTES: usize = 8 * MAX_PROTOCOL_MESSAGE_LEN;
+/// Without this cap, `encode_response` would retain a whole multi-frame response before
+/// its first write, and a hostile responder could fill a requester with accepted frames
+/// before any decode. No production service uses the request-response mode.
+pub(crate) const RESPONSE_MAX_AGGREGATE_BYTES: usize = 8 * MAX_PROTOCOL_MESSAGE_LEN;
 
 /// One legacy TCP connection's ingress: the decoder holds at most one incomplete
 /// message of `MAX_INCOMPLETE_MESSAGE_BYTES`, a header and a protocol-maximum body.

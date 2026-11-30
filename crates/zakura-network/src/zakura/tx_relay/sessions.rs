@@ -43,8 +43,9 @@ impl TxRelaySessions {
         }
     }
 
-    /// Whether `peer` has at least one live session.
-    pub fn is_live(&self, peer: &ZakuraPeerId) -> bool {
+    /// Whether `peer` has at least one live session. Only tests read the record.
+    #[cfg(test)]
+    pub(crate) fn is_live(&self, peer: &ZakuraPeerId) -> bool {
         self.lock().contains_key(peer)
     }
 

@@ -344,6 +344,64 @@ fn transaction_needs_an_output() {
     );
 }
 
+/// The verifier's own checks reject these transactions first. When `zcash_primitives`
+/// rejects them, the rejection carries the same error.
+#[test]
+fn rules_checked_twice_keep_their_errors() {
+    let _init_guard = zakura_test::init();
+
+    let (null_prevout, _) = spends_the_null_prevout();
+    assert_eq!(
+        zip248::check_bundles_and_deltas(&null_prevout, NetworkUpgrade::Nu7_1),
+        Err(TransactionError::NonCoinbaseHasNullPrevout)
+    );
+
+    let mut no_flags = SHIELDING_TO_IRONWOOD.tx.clone();
+    let Transaction::V7 {
+        ironwood_shielded_data: Some(ironwood),
+        ..
+    } = &mut no_flags
+    else {
+        unreachable!("the fixture is a v7 transaction with an Ironwood bundle");
+    };
+    ironwood.flags = zakura_chain::orchard::Flags::empty();
+    assert_eq!(
+        zip248::check_bundles_and_deltas(&no_flags, NetworkUpgrade::Nu7_1),
+        Err(TransactionError::NotEnoughFlags)
+    );
+
+    let mut orchard_coinbase = coinbase(ValueDeltas {
+        transparent: amount(-100),
+        coinbase: amount(100),
+        ..ValueDeltas::default()
+    });
+    let Transaction::V7 {
+        orchard_shielded_data,
+        ..
+    } = &mut orchard_coinbase
+    else {
+        unreachable!("the fixture is v7");
+    };
+    let Transaction::V7 {
+        orchard_shielded_data: orchard,
+        ..
+    } = &SPENDING_FROM_ORCHARD.tx
+    else {
+        unreachable!("the fixture is v7");
+    };
+    orchard_shielded_data.clone_from(orchard);
+    // A coinbase transaction never enables spends, which `zcash_primitives` checks when it
+    // decodes the bundle.
+    orchard_shielded_data
+        .as_mut()
+        .expect("the fixture has an Orchard bundle")
+        .flags = zakura_chain::orchard::Flags::ENABLE_OUTPUTS;
+    assert_eq!(
+        zip248::check_bundles_and_deltas(&orchard_coinbase, NetworkUpgrade::Nu7_1),
+        Err(TransactionError::CoinbaseHasOrchardShieldedData)
+    );
+}
+
 /// This node's decoder keeps an Ironwood action's `rk` as bytes, but `zcash_primitives`
 /// rejects one that is not a valid point when the rule check converts the transaction.
 /// That depends only on the transaction, so it is rejected as invalid, not retried.

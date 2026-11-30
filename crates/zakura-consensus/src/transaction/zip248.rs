@@ -172,6 +172,11 @@ fn rule_error(tx: &Transaction, rule: TransactionRuleError) -> TransactionError 
         TransactionRuleError::NoInputs => TransactionError::NoInputs,
         TransactionRuleError::NoOutputs => TransactionError::NoOutputs,
         TransactionRuleError::OrchardBalanceNegative => TransactionError::DisabledAddToOrchardPool,
+        TransactionRuleError::CoinbaseOrchardActions => {
+            TransactionError::CoinbaseHasOrchardShieldedData
+        }
+        TransactionRuleError::NoSpendsOrOutputs(_) => TransactionError::NotEnoughFlags,
+        TransactionRuleError::NullPrevout => TransactionError::NonCoinbaseHasNullPrevout,
         TransactionRuleError::CoinbaseDeltaMismatch => SubsidyError::V7CoinbaseDeltaMismatch.into(),
         TransactionRuleError::CoinbaseExpiryMismatch => match tx.coinbase_height() {
             Some(block_height) => TransactionError::CoinbaseExpiryBlockHeight {

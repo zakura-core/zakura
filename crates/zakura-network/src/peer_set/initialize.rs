@@ -51,7 +51,10 @@ use crate::{
     },
     peer_cache_updater::peer_cache_updater,
     peer_registry::PeerRegistry,
-    peer_set::{set::MorePeers, ActiveConnectionCounter, CandidateSet, ConnectionTracker, PeerSet},
+    peer_set::{
+        no_legacy_peers::NoLegacyPeers, set::MorePeers, ActiveConnectionCounter, CandidateSet,
+        ConnectionTracker, PeerSet,
+    },
     protocol::external::{
         canonical_peer_addr, canonical_socket_addr, types::PeerServices, BlockChecksums,
     },
@@ -515,9 +518,17 @@ where
         )
         .unwrap();
 
-    // Local gossip and inventory fetches reach legacy TCP peers only. A
-    // `zakura`-only node has none, so this peer set stays empty there.
-    let block_adverts = BoxCloneService::new(block_advertiser);
+    // Local gossip and inventory fetches reach legacy TCP peers only. A `zakura`-only node
+    // has none, and its legacy peer set stops once startup drops the last address book
+    // updater sender. Its callers get handles that stay ready and fail every request at once.
+    let (peer_set, block_adverts) = if config.legacy_p2p() {
+        (peer_set, BoxCloneService::new(block_advertiser))
+    } else {
+        (
+            BoxCloneSyncService::new(NoLegacyPeers),
+            BoxCloneService::new(NoLegacyPeers),
+        )
+    };
 
     if let Some(shutdown) = zakura_startup_shutdown {
         shutdown.disarm();

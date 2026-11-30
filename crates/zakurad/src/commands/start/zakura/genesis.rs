@@ -12,8 +12,10 @@ use zakura_network::zakura::GenesisFetch;
 
 use super::ZAKURA_BLOCK_SYNC_DRIVER_TIMEOUT;
 
-/// How long one wait for a native peer to serve genesis lasts before it logs and continues.
-const GENESIS_FETCH_LOG_INTERVAL: Duration = Duration::from_secs(30);
+/// How long one fetch round waits for a native peer to serve genesis. A round
+/// without genesis logs and starts another, which asks every connected peer
+/// again: a peer that lacked genesis in one round may hold it in the next.
+const GENESIS_FETCH_ROUND: Duration = Duration::from_secs(30);
 
 /// How long verifying and committing the fetched genesis may take. A checkpoint
 /// commit of one block finishes well within this on a slow disk.
@@ -60,13 +62,13 @@ where
             ?genesis_hash,
             "requesting the genesis block from native peers"
         );
-        let Ok(block) =
-            tokio::time::timeout(GENESIS_FETCH_LOG_INTERVAL, fetch.fetch().boxed()).await
+        let Ok(block) = tokio::time::timeout(GENESIS_FETCH_ROUND, fetch.fetch().boxed()).await
         else {
             info!(
                 ?genesis_hash,
-                "still waiting for a native peer to serve the genesis block"
+                "still waiting for a native peer to serve the genesis block, asking peers again"
             );
+            fetch.ask_again();
             continue;
         };
         if block.hash() != genesis_hash {

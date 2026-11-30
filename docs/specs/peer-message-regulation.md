@@ -1004,8 +1004,9 @@ sends this request once, after the peer's `Status`. The node keeps the first blo
 the body checks and drops later ones. A session whose request fails does not send it again. The
 request fails when the peer ends the range without genesis, misses block sync's request timeout,
 or sends another block or a bad body; the last two also end the session. Another session or a
-reconnect asks again. If the node's own commit of the genesis block fails, every open session
-sends the request once more. Scheduled ranges start above the verified tip, so they never include
+reconnect asks again. Every 30 s without genesis, and after the node's own commit of the genesis
+block fails, every open session sends the request once more, so a peer that lacked genesis earlier
+is asked again. Scheduled ranges start above the verified tip, so they never include
 height 0. The receiver serves height 0 like any other height.
 
 Repeated unavailable-range requests still consume lookup work. The receiver MUST bound that work

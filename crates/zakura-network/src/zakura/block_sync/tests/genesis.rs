@@ -253,6 +253,36 @@ async fn a_range_unavailable_answer_is_not_retried_on_its_session() {
     reactor_task.abort();
 }
 
+/// A peer that lacked genesis in one round is asked again in the next, so a
+/// node whose only peers answered `RangeUnavailable` does not stall once one
+/// of them gets genesis.
+#[tokio::test(start_paused = true)]
+async fn a_new_round_asks_a_peer_that_lacked_genesis_again() {
+    let genesis = mainnet_genesis();
+    let mut fetch = GenesisFetch::new(genesis.hash());
+    let (service, reactor_task) = spawn_genesis_fetch_service(&fetch);
+
+    let (_peer, inbound, mut outbound) = connect(&service, 1, &genesis).await;
+    expect_genesis_request(&mut outbound).await;
+    send(
+        &inbound,
+        BlockSyncMessage::RangeUnavailable {
+            start_height: block::Height(0),
+            count: 1,
+        },
+    )
+    .await;
+    let request_timeout = ZakuraBlockSyncConfig::default().request_timeout;
+    expect_no_retry(&mut outbound, request_timeout * 4).await;
+
+    fetch.ask_again();
+    let waiting = spawn_fetch(fetch);
+    expect_genesis_request(&mut outbound).await;
+    serve(&inbound, genesis.clone()).await;
+    assert_eq!(fetched(waiting).await, genesis);
+    reactor_task.abort();
+}
+
 #[tokio::test]
 async fn a_session_that_drops_mid_request_is_asked_again_after_reconnecting() {
     let genesis = mainnet_genesis();

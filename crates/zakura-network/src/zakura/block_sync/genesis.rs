@@ -102,6 +102,18 @@ impl GenesisFetch {
             delivered.await;
         }
     }
+
+    /// Start a new round while no block waits, so every connected peer is
+    /// asked again, including peers that answered `RangeUnavailable` or
+    /// timed out in the current round and may hold genesis now.
+    pub fn ask_again(&mut self) {
+        let slot = self.shared.lock();
+        if slot.is_some() || self.rounds.borrow().is_none() {
+            return;
+        }
+        self.last_round = self.last_round.saturating_add(1);
+        self.rounds.send_replace(Some(self.last_round));
+    }
 }
 
 impl GenesisFetchHandle {

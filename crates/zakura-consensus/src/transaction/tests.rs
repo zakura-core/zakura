@@ -59,15 +59,9 @@ use super::{check, Request, Verifier};
 mod prop;
 
 /// The post-quantum transparent output, once per signature scheme: the file is written
-/// against `crypto` and `PARAMETERS`, so each scheme runs every case.
+/// against `crypto` and `PARAMETERS`, so each scheme runs every case. One is defined.
 #[cfg(feature = "pq")]
 mod pq {
-    mod sha2_128f {
-        use zcash_transparent::pq::sha2_128f as crypto;
-        const PARAMETERS: zcash_transparent::pq::ParameterSet =
-            zcash_transparent::pq::ParameterSet::Sha2_128f;
-        include!("tests/pq.rs");
-    }
     mod sha2_192s {
         use zcash_transparent::pq::sha2_192s as crypto;
         const PARAMETERS: zcash_transparent::pq::ParameterSet =

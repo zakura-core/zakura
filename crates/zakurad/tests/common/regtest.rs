@@ -699,36 +699,23 @@ enum PqSpendScenario {
     Reorg,
 }
 
+/// A signing key of the one post-quantum parameter set.
 #[cfg(feature = "pq")]
-enum PqTestKey {
-    Fast(zcash_transparent::pq::sha2_128f::SigningKey),
-    Small(zcash_transparent::pq::sha2_192s::SigningKey),
-}
+struct PqTestKey(zcash_transparent::pq::sha2_192s::SigningKey);
 
 #[cfg(feature = "pq")]
 impl PqTestKey {
-    fn new(parameters: zcash_transparent::pq::ParameterSet, seed: u8) -> Self {
-        use zcash_transparent::pq::{self, ParameterSet};
-        match parameters {
-            ParameterSet::Sha2_128f => Self::Fast(pq::sha2_128f::SigningKey::from_seed(
-                &[seed; pq::sha2_128f::SEED_BYTES],
-            )),
-            ParameterSet::Sha2_192s => Self::Small(pq::sha2_192s::SigningKey::from_seed(
-                &[seed; pq::sha2_192s::SEED_BYTES],
-            )),
-        }
+    fn new(seed: u8) -> Self {
+        use zcash_transparent::pq::sha2_192s;
+        Self(sha2_192s::SigningKey::from_seed(
+            &[seed; sha2_192s::SEED_BYTES],
+        ))
     }
     fn public_key(&self) -> Vec<u8> {
-        match self {
-            Self::Fast(key) => key.public_key().to_vec(),
-            Self::Small(key) => key.public_key().to_vec(),
-        }
+        self.0.public_key().to_vec()
     }
     fn sign(&self, message: &[u8], context: &[u8]) -> Vec<u8> {
-        match self {
-            Self::Fast(key) => key.sign(message, context).unwrap(),
-            Self::Small(key) => key.sign(message, context).unwrap(),
-        }
+        self.0.sign(message, context).unwrap()
     }
 }
 
@@ -761,7 +748,10 @@ enum PqFundedKind {
 #[cfg(feature = "pq")]
 struct PqFunded {
     kind: PqFundedKind,
-    /// Which of this scheme's keys sign, in the order the revealed script expects. More
+    /// Which of the fixture's two key sets the signers come from, so that two
+    /// post-quantum inputs of one transaction can be signed by unrelated keys.
+    key_set: usize,
+    /// Which of that set's keys sign, in the order the revealed script expects. More
     /// than one signer means a multisig script, whose input also carries the dummy
     /// element legacy `OP_CHECKMULTISIG` consumes.
     signers: Vec<usize>,
@@ -807,7 +797,7 @@ impl PqFunded {
     fn parameters(&self) -> Option<zcash_transparent::pq::ParameterSet> {
         match &self.kind {
             PqFundedKind::Pq { parameters, .. } => Some(*parameters),
-            PqFundedKind::Restricted { .. } => Some(zcash_transparent::pq::ParameterSet::Sha2_128f),
+            PqFundedKind::Restricted { .. } => Some(zcash_transparent::pq::ParameterSet::Sha2_192s),
             PqFundedKind::Legacy { .. } | PqFundedKind::Wrapped { .. } => None,
         }
     }
@@ -833,15 +823,6 @@ impl PqFunded {
             signatures
         }
     }
-}
-
-/// Which of the fixture's two key sets belongs to this scheme.
-#[cfg(feature = "pq")]
-fn pq_scheme_index(parameters: zcash_transparent::pq::ParameterSet) -> usize {
-    usize::from(matches!(
-        parameters,
-        zcash_transparent::pq::ParameterSet::Sha2_192s
-    ))
 }
 
 /// The fixture entries whose outputs only the post-quantum rules can spend.
@@ -934,34 +915,31 @@ async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
         ..Default::default()
     });
     let miner = Address::from_script_hash(NetworkKind::Regtest, OP_TRUE_SCRIPT_HASH);
-    let schemes = [ParameterSet::Sha2_128f, ParameterSet::Sha2_192s];
-    let keys: Vec<Vec<PqTestKey>> = schemes
-        .iter()
-        .map(|&set| (1..=3).map(|seed| PqTestKey::new(set, seed)).collect())
-        .collect();
-    let context: Vec<Vec<u8>> = schemes
-        .iter()
-        .map(|&set| output::signing_context(net.network_type(), set).to_vec())
+    let set = ParameterSet::Sha2_192s;
+    // Two unrelated sets of three keys, so that fixtures can be told apart by signer.
+    let keys: Vec<Vec<PqTestKey>> = [1..=3, 4..=6]
+        .into_iter()
+        .map(|seeds| seeds.map(PqTestKey::new).collect())
         .collect();
 
-    let single = |set: ParameterSet| -> Result<PqFunded> {
-        let index = pq_scheme_index(set);
+    let single = |key_set: usize| -> Result<PqFunded> {
         Ok(PqFunded {
             kind: PqFundedKind::Pq {
                 parameters: set,
-                body: single_key::body(set, &keys[index][0].public_key())?,
+                body: single_key::body(set, &keys[key_set][0].public_key())?,
             },
+            key_set,
             signers: vec![0],
         })
     };
-    let two_of_three = |set: ParameterSet| -> PqFunded {
-        let index = pq_scheme_index(set);
-        let public: Vec<Vec<u8>> = keys[index].iter().map(PqTestKey::public_key).collect();
+    let two_of_three = |key_set: usize| -> PqFunded {
+        let public: Vec<Vec<u8>> = keys[key_set].iter().map(PqTestKey::public_key).collect();
         PqFunded {
             kind: PqFundedKind::Pq {
                 parameters: set,
                 body: multisig_body(&public, 2),
             },
+            key_set,
             // The second signature comes from the last key, so matching also has to skip one.
             signers: vec![0, 2],
         }
@@ -974,34 +952,39 @@ async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
     // and outside everything the format gives rules for.
     let mut restricted = vec![0x00, 0x60, 0x20];
     restricted.extend([0x11; 32]);
-    let fifteen: Vec<Vec<u8>> = vec![keys[0][0].public_key(); 15];
+    // Sixteen signatures, the most the small-opcode multisig shape here can require, put the
+    // spend past the default relay size, which fifteen of these signatures do not.
+    let sixteen: Vec<Vec<u8>> = vec![keys[0][0].public_key(); 16];
     let large = PqFunded {
         kind: PqFundedKind::Pq {
-            parameters: schemes[0],
-            body: multisig_body(&fifteen, 15),
+            parameters: set,
+            body: multisig_body(&sixteen, 16),
         },
-        signers: vec![0; 15],
+        key_set: 0,
+        signers: vec![0; 16],
     };
     let fixture = vec![
-        single(schemes[0])?,
-        two_of_three(schemes[0]),
+        single(0)?,
+        two_of_three(0),
         PqFunded {
             kind: PqFundedKind::Restricted {
                 script: restricted,
-                revealed: single_key::body(schemes[0], &keys[0][0].public_key())?,
+                revealed: single_key::body(set, &keys[0][0].public_key())?,
             },
+            key_set: 0,
             signers: vec![0],
         },
         PqFunded {
             kind: PqFundedKind::Legacy {
                 redeem: Code(legacy),
             },
+            key_set: 0,
             signers: vec![0],
         },
-        single(schemes[1])?,
-        two_of_three(schemes[1]),
-        single(schemes[0])?,
-        single(schemes[1])?,
+        single(1)?,
+        two_of_three(1),
+        single(0)?,
+        single(1)?,
         large,
         // A namespace script hidden inside a pay-to-script-hash redeem script. `OP_0`,
         // `OP_1` and a push of thirty-two bytes leave those bytes on the stack, so the
@@ -1015,6 +998,7 @@ async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
                         .collect::<Vec<u8>>(),
                 ),
             },
+            key_set: 0,
             signers: Vec::new(),
         },
     ];
@@ -1085,7 +1069,7 @@ async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
     let mut spends = Vec::new();
     for index in 0..7 {
         // Entry seven is spent as the second input of entry six's transaction, so one
-        // fixture also covers two post-quantum inputs of different schemes side by side.
+        // fixture also covers two post-quantum inputs of unrelated keys side by side.
         let paired = (index == 6).then_some(7);
         let inputs: Vec<usize> = std::iter::once(index).chain(paired).collect();
         let previous: Vec<Output> = inputs
@@ -1147,13 +1131,13 @@ async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
                     vec![signature]
                 }
                 Some(parameters) => {
-                    let scheme = pq_scheme_index(parameters);
+                    let context = output::signing_context(net.network_type(), parameters);
                     entry
                         .signers
                         .iter()
                         .map(|&signer| {
                             let mut signature =
-                                keys[scheme][signer].sign(&digest.0, &context[scheme]);
+                                keys[entry.key_set][signer].sign(&digest.0, context);
                             signature.push(1);
                             signature
                         })
@@ -1177,7 +1161,7 @@ async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
     for index in PQ_SPENDS {
         assert!(
             client.send_raw_transaction(&spends[index]).await.is_err(),
-            "both post-quantum schemes are refused before activation"
+            "post-quantum spends are refused before activation"
         );
     }
     // A namespace script can also hide inside a pay-to-script-hash redeem script, where
@@ -1253,7 +1237,7 @@ async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
     )?
     .is_valid(0)
     .wrap_err("a wrapped namespace script stays spendable after activation")?;
-    // A valid fifteen-signature spend is accepted by consensus and refused by relay, which
+    // A valid sixteen-signature spend is accepted by consensus and refused by relay, which
     // caps how large a transaction it will forward.
     let oversized_entry = &fixture[8];
     let mut oversized = transaction(
@@ -1281,12 +1265,13 @@ async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
             HashType::ALL,
             Some((0, oversized_entry.revealed().0.clone())),
         );
-    let mut signature = keys[0][0].sign(&digest.0, &context[0]);
+    let mut signature =
+        keys[0][0].sign(&digest.0, output::signing_context(net.network_type(), set));
     signature.push(1);
     install(
         &mut oversized,
         0,
-        &oversized_entry.arguments(vec![signature; 15]),
+        &oversized_entry.arguments(vec![signature; 16]),
         oversized_entry.revealed(),
     );
     assert!(oversized.zcash_serialize_to_vec()?.len() > 250_000);
@@ -1300,7 +1285,7 @@ async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
     let error = client
         .send_raw_transaction(&oversized)
         .await
-        .expect_err("valid fifteen-signature 128f spend exceeds default relay size");
+        .expect_err("valid sixteen-signature spend exceeds default relay size");
     assert!(
         error.to_string().contains("configured mempool maximum"),
         "relay rejects the size, not the valid signatures: {error}"

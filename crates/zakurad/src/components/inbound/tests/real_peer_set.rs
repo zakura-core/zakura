@@ -217,11 +217,11 @@ async fn dual_stack_node_coexists_with_legacy_tcp_peer() -> Result<(), crate::Bo
     let response = peer_set.clone().oneshot(Request::Peers).await;
     assert!(
         matches!(response, Ok(Response::Peers(_))),
-        "the dual-stack peer set must route `Peers` to the legacy TCP peer, \
+        "the peer set must route `Peers` to the legacy TCP peer, \
          actual result: {response:?}"
     );
 
-    // The gossip tasks broadcast through the dual-stack peer set; they must still
+    // The gossip tasks broadcast through the legacy peer set; they must still
     // be running (no error/panic) with the Zakura endpoint enabled.
     assert!(
         block_gossip_task_handle.now_or_never().is_none(),

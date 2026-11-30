@@ -213,9 +213,8 @@ READY_TIMEOUT="${READY_TIMEOUT:-120}"
 # Zakura's application idle reaper retires a hard-stopped QUIC peer after 150 seconds.
 # This timeout also includes the JSONL writer's approximately 17-second flush interval.
 NODE4_DISCONNECT_TIMEOUT="${NODE4_DISCONNECT_TIMEOUT:-210}"
-# Propagation to the Zakura peer can take a little while: the dual-stack tries
-# the (empty) legacy peer set first, and the legacy->Zakura upgrade re-dials a
-# few times before the connection settles. The loop exits as soon as the block
+# Propagation to the Zakura peer can take a little while: the legacy->Zakura
+# upgrade re-dials a few times before the connection settles. The loop exits as soon as the block
 # arrives, so a generous ceiling only matters on failure.
 PROPAGATE_TIMEOUT="${PROPAGATE_TIMEOUT:-${DEFAULT_PROPAGATE_TIMEOUT}}"
 # The from-scratch reset catch-up is given its own, larger ceiling. After a
@@ -1503,7 +1502,7 @@ done
   "block did not propagate to legacy-only node3 over TCP (got ${h3}, want ${target})"
 if [[ "${h4}" -lt "${target}" ]]; then
   if strict_upgrade; then
-    fail "block did not propagate to upgraded dual-stack node4 over the Zakura adapter (got ${h4}, want ${target})"
+    fail "block did not propagate to upgraded dual-stack node4 over P2P v2 (got ${h4}, want ${target})"
   fi
 
   printf '  known issue: node4 upgraded-Zakura propagation did not complete (got %s, want %s); see stako/p2p-services/P2_E2E_KNOWN_ISSUES.md\n' \

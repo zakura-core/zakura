@@ -1597,8 +1597,9 @@ impl StartCmd {
             );
             // Only dual-stack nodes (Zakura + legacy peers) fall back to legacy ChainSync on a
             // Zakura stall; a Zakura-only node has no legacy peers to drive body sync. The
-            // fallback resumes legacy ChainSync as the body-sync driver while the Zakura
-            // reactors stay alive as a serving/advertising bridge for zakura-only peers.
+            // fallback resumes legacy ChainSync over legacy TCP peers only, so it helps only
+            // when this node has TCP peers that do not upgrade to P2P v2. The Zakura reactors
+            // stay alive meanwhile and keep serving v2 peers.
             let legacy_fallback = config.network.v2_p2p() && config.network.legacy_p2p();
             spawn_erased(
                 syncer

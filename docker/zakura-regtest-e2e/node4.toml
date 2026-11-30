@@ -3,8 +3,8 @@
 # Dials node 1 over legacy TCP; because both advertise the P2P-v2 service bit,
 # the connection is upgraded to Zakura and the legacy connection is dropped.
 # This node preserves coverage of the legacy->Zakura upgrade path now that node2
-# is pure Zakura-only and node3 is legacy-only. Block gossip to this node flows
-# over the Zakura legacy-gossip adapter after the upgrade.
+# is pure Zakura-only and node3 is legacy-only. After the upgrade, blocks reach
+# this node over header sync, block sync and BPv1.
 
 [network]
 network = "Regtest"

@@ -2,11 +2,7 @@
 
 use crate::amount::{Amount, NegativeAllowed};
 
-use super::{
-    fields::ValueDeltas,
-    registry::{self, BundleId, REGISTRY},
-    V7Ref,
-};
+use super::{fields::ValueDeltas, registry::BundleKind, V7Ref};
 
 /// Every value pool delta of a v7 transaction, zero for an absent entry.
 ///
@@ -21,36 +17,25 @@ pub(super) struct PoolDeltas {
 }
 
 impl PoolDeltas {
-    /// Pairs each registered bundle, in registry order, with the field that holds its
-    /// delta. This is the only mapping from bundles to delta fields, and its length is
-    /// the registry's.
-    pub(super) fn entries_mut(
-        &mut self,
-    ) -> [(BundleId, &mut Amount<NegativeAllowed>); REGISTRY.len()] {
-        [
-            (registry::TRANSPARENT, &mut self.unbundled.transparent),
-            (registry::COINBASE, &mut self.unbundled.coinbase),
-            (registry::SAPLING, &mut self.sapling),
-            (registry::ORCHARD, &mut self.orchard),
-            (registry::IRONWOOD, &mut self.ironwood),
-            (registry::FEE, &mut self.unbundled.fee),
-            (registry::NSM, &mut self.unbundled.nsm),
-        ]
-    }
-
-    /// Returns the field that holds `bundle`'s delta, or `None` if it has none.
-    pub(super) fn get_mut(&mut self, bundle: BundleId) -> Option<&mut Amount<NegativeAllowed>> {
-        self.entries_mut()
-            .into_iter()
-            .find(|(registered, _)| *registered == bundle)
-            .map(|(_, delta)| delta)
+    /// Returns the field that holds `bundle`'s delta. Every registered bundle may have a
+    /// value pool delta, so this is the only mapping from bundles to delta fields.
+    pub(super) fn get_mut(&mut self, bundle: BundleKind) -> &mut Amount<NegativeAllowed> {
+        match bundle {
+            BundleKind::Transparent => &mut self.unbundled.transparent,
+            BundleKind::Coinbase => &mut self.unbundled.coinbase,
+            BundleKind::Sapling => &mut self.sapling,
+            BundleKind::Orchard => &mut self.orchard,
+            BundleKind::Ironwood => &mut self.ironwood,
+            BundleKind::Fee => &mut self.unbundled.fee,
+            BundleKind::Nsm => &mut self.unbundled.nsm,
+        }
     }
 
     /// Returns `mValuePoolDeltas` in encoding order, which omits zero deltas.
-    pub(super) fn nonzero(mut self) -> Vec<(BundleId, Amount<NegativeAllowed>)> {
-        self.entries_mut()
+    pub(super) fn nonzero(mut self) -> Vec<(BundleKind, Amount<NegativeAllowed>)> {
+        BundleKind::ALL
             .into_iter()
-            .map(|(bundle, delta)| (bundle, *delta))
+            .map(|bundle| (bundle, *self.get_mut(bundle)))
             .filter(|(_, delta)| *delta != Amount::<NegativeAllowed>::zero())
             .collect()
     }

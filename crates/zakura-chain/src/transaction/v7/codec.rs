@@ -36,7 +36,7 @@ use super::{
     fields::{
         CoinbaseBundle, CoinbaseError, MinerPoll, MinerSignal, V7Fields, MAX_COINBASE_DATA_LEN,
     },
-    registry::{self, BundleId},
+    registry::{BundleId, BundleKind, Registration, MAX_MAP_ENTRIES},
     V7Ref,
 };
 
@@ -85,9 +85,10 @@ fn read_bundle_id<R: io::Read>(
 /// bundle prefix with.
 pub(super) fn write_bundle_id<W: io::Write + ?Sized>(
     writer: &mut W,
-    bundle: BundleId,
+    bundle: BundleKind,
 ) -> io::Result<()> {
-    for id in [bundle.0, bundle.1] {
+    let (bundle_type, variant) = bundle.id();
+    for id in [bundle_type, variant] {
         // A `u32` fits in the `usize` of every target Zakura builds for.
         CompactSizeMessage::try_from(id as usize)?.zcash_serialize(writer)?;
     }
@@ -116,7 +117,7 @@ impl TrustedPreallocate for RawDelta {
     }
 
     fn max_allocation() -> u64 {
-        registry::MAX_MAP_ENTRIES
+        MAX_MAP_ENTRIES
     }
 }
 
@@ -140,7 +141,7 @@ impl TrustedPreallocate for RawBundle {
     }
 
     fn max_allocation() -> u64 {
-        registry::MAX_MAP_ENTRIES
+        MAX_MAP_ENTRIES
     }
 }
 
@@ -193,26 +194,39 @@ fn check_parsing_rules(
     Ok(())
 }
 
-/// Checks that `bundle` is registered for v7 and permitted in the map `permitted`
-/// selects.
-fn check_registered(
+/// Returns the registered bundle that `bundle` identifies, if it is permitted in the map
+/// `permitted` selects.
+fn registered(
     bundle: BundleId,
-    permitted: impl FnOnce(&registry::Registration) -> bool,
-) -> Result<(), SerializationError> {
-    match registry::registration(bundle) {
-        Some(registration) if permitted(&registration) => Ok(()),
-        Some(_) => Err(parse(
+    permitted: fn(&Registration) -> bool,
+) -> Result<BundleKind, SerializationError> {
+    let kind = BundleKind::of(bundle).ok_or(parse("the v7 bundle is not registered"))?;
+    if !permitted(&kind.registration()) {
+        return Err(parse(
             "the v7 bundle registry does not permit this map entry",
-        )),
-        None => Err(parse("the v7 bundle is not registered")),
+        ));
     }
+    Ok(kind)
+}
+
+/// The entries of `mEffectBundles` or `mAuthBundles`, by registered bundle.
+type BundleMap = Vec<(BundleKind, Vec<u8>)>;
+
+/// Checks that every entry of a bundle map is registered and permitted in that map.
+fn registered_map(
+    map: Vec<RawBundle>,
+    permitted: fn(&Registration) -> bool,
+) -> Result<BundleMap, SerializationError> {
+    map.into_iter()
+        .map(|entry| Ok((registered(entry.bundle, permitted)?, entry.data)))
+        .collect()
 }
 
 /// Returns the payload of `bundle` in `map`, if the map has an entry for it.
-fn payload_of(map: &[RawBundle], bundle: BundleId) -> Option<&[u8]> {
+fn payload_of(map: &BundleMap, bundle: BundleKind) -> Option<&[u8]> {
     map.iter()
-        .find(|entry| entry.bundle == bundle)
-        .map(|entry| entry.data.as_slice())
+        .find(|(kind, _)| *kind == bundle)
+        .map(|(_, data)| data.as_slice())
 }
 
 /// Decodes a recognized bundle payload, which must consume exactly its declared length.
@@ -241,20 +255,20 @@ fn read_sighash_info_v0<R: io::Read>(
     Ok(())
 }
 
-/// Reads one signature, preceded by its `sighashInfo`, for each of `count` items that
-/// were already decoded.
-fn read_signatures<R: io::Read, T: ZcashDeserialize>(
+/// Reads one signature or script, preceded by its `sighashInfo`, for each of `count`
+/// inputs, spends, or actions that were already decoded.
+fn read_signed<R: io::Read, T: ZcashDeserialize>(
     reader: &mut ZcashReader<R>,
     count: usize,
 ) -> Result<Vec<T>, SerializationError> {
-    // `count` is the number of spends or actions already read from the payload, so it
-    // is bounded by the input and safe to allocate for.
-    let mut signatures = Vec::with_capacity(count);
+    // `count` is the number of items already read from the effecting data, so it is
+    // bounded by the input and safe to allocate for.
+    let mut signed = Vec::with_capacity(count);
     for _ in 0..count {
         read_sighash_info_v0(reader)?;
-        signatures.push(reader.read_value()?);
+        signed.push(reader.read_value()?);
     }
-    Ok(signatures)
+    Ok(signed)
 }
 
 // --- decoding ---------------------------------------------------------------
@@ -284,44 +298,37 @@ pub(crate) fn read<R: io::Read>(
 
     let mut pool_deltas = PoolDeltas::default();
     for delta in &deltas {
-        check_registered(delta.bundle, |r| r.value_pool_delta)?;
-        // Every registered pair has a delta field, which the registry tests check.
-        *pool_deltas
-            .get_mut(delta.bundle)
-            .ok_or(parse("the v7 bundle has no value pool delta"))? = delta.value.try_into()?;
+        let bundle = registered(delta.bundle, |r| r.value_pool_delta)?;
+        *pool_deltas.get_mut(bundle) = delta.value.try_into()?;
     }
-    for effect in &effects {
-        check_registered(effect.bundle, |r| r.effecting)?;
-    }
-    for auth in &auths {
-        check_registered(auth.bundle, |r| r.authorizing)?;
-    }
+    let effects = registered_map(effects, |r| r.effecting)?;
+    let auths = registered_map(auths, |r| r.authorizing)?;
     let effect = |bundle| payload_of(&effects, bundle);
     let auth = |bundle| payload_of(&auths, bundle);
 
-    let (inputs, outputs) = match effect(registry::TRANSPARENT) {
-        Some(effect) => read_transparent(effect, auth(registry::TRANSPARENT))?,
+    let (inputs, outputs) = match effect(BundleKind::Transparent) {
+        Some(effect) => read_transparent(effect, auth(BundleKind::Transparent))?,
         None => (Vec::new(), Vec::new()),
     };
-    let coinbase = effect(registry::COINBASE)
+    let coinbase = effect(BundleKind::Coinbase)
         .map(|effect| decode_payload(effect, read_coinbase))
         .transpose()?;
     let is_coinbase = coinbase.is_some();
     let sapling_shielded_data = shielded_bundle(
-        effect(registry::SAPLING),
-        auth(registry::SAPLING),
+        effect(BundleKind::Sapling),
+        auth(BundleKind::Sapling),
         pool_deltas.sapling,
         |effect, auth, value_balance| read_sapling(effect, auth, value_balance, is_coinbase),
     )?;
     let orchard_shielded_data = shielded_bundle(
-        effect(registry::ORCHARD),
-        auth(registry::ORCHARD),
+        effect(BundleKind::Orchard),
+        auth(BundleKind::Orchard),
         pool_deltas.orchard,
         |effect, auth, value_balance| read_orchard(effect, auth, value_balance, Pool::Orchard),
     )?;
     let ironwood_shielded_data = shielded_bundle(
-        effect(registry::IRONWOOD),
-        auth(registry::IRONWOOD),
+        effect(BundleKind::Ironwood),
+        auth(BundleKind::Ironwood),
         pool_deltas.ironwood,
         |effect, auth, value_balance| read_orchard(effect, auth, value_balance, Pool::Ironwood),
     )?;
@@ -407,12 +414,7 @@ fn read_transparent(
     let unlock_scripts = match (input_effects.is_empty(), auth) {
         (true, None) => Vec::new(),
         (false, Some(auth)) => decode_payload(auth, |reader| {
-            let mut scripts = Vec::with_capacity(input_effects.len());
-            for _ in 0..input_effects.len() {
-                read_sighash_info_v0(reader)?;
-                scripts.push(reader.read_value::<transparent::Script>()?);
-            }
-            Ok(scripts)
+            read_signed::<_, transparent::Script>(reader, input_effects.len())
         })?,
         (true, Some(_)) => {
             return Err(parse(
@@ -519,7 +521,7 @@ fn read_sapling(
             let spend_proofs: Vec<Groth16Proof> =
                 reader.read_external_count(spend_prefixes.len())?;
             let spend_sigs: Vec<redjubjub::Signature<redjubjub::SpendAuth>> =
-                read_signatures(reader, spend_prefixes.len())?;
+                read_signed(reader, spend_prefixes.len())?;
             let output_proofs: Vec<Groth16Proof> =
                 reader.read_external_count(output_prefixes.len())?;
             read_sighash_info_v0(reader)?;
@@ -571,10 +573,33 @@ pub(super) enum Pool {
 }
 
 impl Pool {
+    /// The bundle that acts on this pool.
+    pub(super) fn kind(self) -> BundleKind {
+        match self {
+            Pool::Orchard => BundleKind::Orchard,
+            Pool::Ironwood => BundleKind::Ironwood,
+        }
+    }
+
     /// The flag bits a bundle of this pool may set. `enableCrossAddress` must be 0 in an
     /// Orchard bundle (ZIP 2006) and is unrestricted in an Ironwood bundle.
     fn allowed_flag_bits(self) -> u8 {
         orchard_allowed_flag_bits(self == Pool::Ironwood)
+    }
+}
+
+impl<'a> V7Ref<'a> {
+    /// Returns the Orchard and Ironwood bundles that the transaction has, in bundle type
+    /// order, with the pool each acts on.
+    pub(super) fn orchard_protocol_bundles(
+        &self,
+    ) -> impl Iterator<Item = (Pool, &'a orchard::ShieldedData)> {
+        [
+            (Pool::Orchard, self.orchard),
+            (Pool::Ironwood, self.ironwood),
+        ]
+        .into_iter()
+        .filter_map(|(pool, bundle)| Some((pool, bundle?)))
     }
 }
 
@@ -604,7 +629,7 @@ fn read_orchard(
         if proof.0.len() != orchard::shielded_data::expected_proof_size(actions.len()) {
             return Err(SerializationError::NonCanonicalShieldedProofSize);
         }
-        let sigs: Vec<Signature<SpendAuth>> = read_signatures(reader, actions.len())?;
+        let sigs: Vec<Signature<SpendAuth>> = read_signed(reader, actions.len())?;
         read_sighash_info_v0(reader)?;
         let binding_sig: Signature<Binding> = reader.read_value()?;
         Ok((shared_anchor, proof, sigs, binding_sig))
@@ -668,7 +693,7 @@ pub(crate) fn write<W: io::Write + ?Sized>(tx: &V7Ref<'_>, writer: &mut W) -> io
 }
 
 /// The payloads of the effecting and authorizing maps, in bundle type order.
-type Payloads = (Vec<(BundleId, Vec<u8>)>, Vec<(BundleId, Vec<u8>)>);
+type Payloads = (BundleMap, BundleMap);
 
 impl V7Ref<'_> {
     /// Encodes every bundle's effecting and authorizing payloads.
@@ -677,40 +702,38 @@ impl V7Ref<'_> {
         let mut auths = Vec::new();
         if self.has_transparent_effects() {
             effects.push((
-                registry::TRANSPARENT,
+                BundleKind::Transparent,
                 payload(|w| self.write_transparent_effects(w))?,
             ));
             if !self.inputs.is_empty() {
                 auths.push((
-                    registry::TRANSPARENT,
+                    BundleKind::Transparent,
                     payload(|w| self.write_transparent_auth(w))?,
                 ));
             }
         }
         if let Some(coinbase) = &self.fields.coinbase {
             effects.push((
-                registry::COINBASE,
+                BundleKind::Coinbase,
                 payload(|w| write_coinbase(coinbase, w))?,
             ));
         }
         if let Some(sapling) = self.sapling {
             effects.push((
-                registry::SAPLING,
+                BundleKind::Sapling,
                 payload(|w| write_sapling_effects(sapling, w))?,
             ));
             auths.push((
-                registry::SAPLING,
+                BundleKind::Sapling,
                 payload(|w| write_sapling_auth(sapling, w))?,
             ));
         }
-        for (bundle, data, pool) in [
-            (registry::ORCHARD, self.orchard, Pool::Orchard),
-            (registry::IRONWOOD, self.ironwood, Pool::Ironwood),
-        ] {
-            if let Some(data) = data {
-                effects.push((bundle, payload(|w| write_orchard_effects(data, pool, w))?));
-                auths.push((bundle, payload(|w| write_orchard_auth(data, w))?));
-            }
+        for (pool, data) in self.orchard_protocol_bundles() {
+            effects.push((
+                pool.kind(),
+                payload(|w| write_orchard_effects(data, pool, w))?,
+            ));
+            auths.push((pool.kind(), payload(|w| write_orchard_auth(data, w))?));
         }
         Ok((effects, auths))
     }

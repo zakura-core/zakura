@@ -1,43 +1,34 @@
-//! The registry table is the one source of which pairs decode, where, and with which
-//! value pool delta.
+//! The registry is the one source of which pairs decode, where, and with which value
+//! pool delta.
 
-use super::super::{
-    deltas::PoolDeltas,
-    registry::{registration, BundleId, REGISTRY},
-};
+use super::super::{deltas::PoolDeltas, registry::BundleKind};
 
 #[test]
-fn registration_reads_the_registry_table() {
-    for (bundle, expected) in REGISTRY {
-        assert_eq!(registration(bundle), Some(expected), "{bundle:?}");
+fn registered_pairs_round_trip_in_type_order() {
+    for kind in BundleKind::ALL {
+        assert_eq!(BundleKind::of(kind.id()), Some(kind), "{kind:?}");
     }
+    // The map entry cap counts bundle types, so it relies on one pair per type.
+    assert!(
+        BundleKind::ALL
+            .windows(2)
+            .all(|pair| pair[0].id().0 < pair[1].id().0),
+        "the registry has one pair per type, in type order"
+    );
     for unregistered in [(7, 0), (0, 1), (5, 1), (u32::MAX, 0)] {
-        assert_eq!(registration(unregistered), None, "{unregistered:?}");
+        assert_eq!(BundleKind::of(unregistered), None, "{unregistered:?}");
     }
 }
 
 #[test]
-fn delta_fields_match_the_registry_exactly() {
-    let with_deltas: Vec<BundleId> = REGISTRY
-        .iter()
-        .filter(|(_, registration)| registration.value_pool_delta)
-        .map(|(bundle, _)| *bundle)
-        .collect();
-    let fields: Vec<BundleId> = PoolDeltas::default()
-        .entries_mut()
-        .into_iter()
-        .map(|(bundle, _)| bundle)
-        .collect();
-    assert_eq!(fields, with_deltas);
-
-    // Each field is distinct: setting one delta shows up under its own bundle only.
-    for (index, bundle) in with_deltas.iter().enumerate() {
+fn each_bundle_has_its_own_delta_field() {
+    for (index, bundle) in BundleKind::ALL.into_iter().enumerate() {
         let mut deltas = PoolDeltas::default();
         let value = i64::try_from(index + 1).expect("few bundles");
-        *deltas.get_mut(*bundle).expect("registered") = value.try_into().expect("in range");
+        *deltas.get_mut(bundle) = value.try_into().expect("in range");
         let nonzero = deltas.nonzero();
         assert_eq!(nonzero.len(), 1, "{bundle:?}");
-        assert_eq!(nonzero[0].0, *bundle);
+        assert_eq!(nonzero[0].0, bundle);
         assert_eq!(i64::from(nonzero[0].1), value);
     }
 }

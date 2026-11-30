@@ -21,7 +21,7 @@ use crate::{
 use super::{
     codec::{prevout_input, SIGHASH_VARIANT_0},
     digest::write_bundle_id,
-    registry::{self, BundleId},
+    registry::BundleKind,
     V7Ref,
 };
 
@@ -40,11 +40,11 @@ pub enum ShieldedBundle {
 }
 
 impl ShieldedBundle {
-    fn id(self) -> BundleId {
+    fn kind(self) -> BundleKind {
         match self {
-            Self::Sapling => registry::SAPLING,
-            Self::Orchard => registry::ORCHARD,
-            Self::Ironwood => registry::IRONWOOD,
+            Self::Sapling => BundleKind::Sapling,
+            Self::Orchard => BundleKind::Orchard,
+            Self::Ironwood => BundleKind::Ironwood,
         }
     }
 }
@@ -131,7 +131,7 @@ impl V7SighashCache {
         })
     }
 
-    fn digest(&self, bundle: BundleId, context: &[u8]) -> Option<[u8; 32]> {
+    fn digest(&self, bundle: BundleKind, context: &[u8]) -> Option<[u8; 32]> {
         let mut h = self.prefix.clone()?;
         write_bundle_id(&mut h, bundle);
         h.update(context);
@@ -145,7 +145,7 @@ impl V7SighashCache {
             return None;
         }
         let context = self.transparent_contexts.get(input_index)?.as_ref()?;
-        self.digest(registry::TRANSPARENT, context).map(SigHash)
+        self.digest(BundleKind::Transparent, context).map(SigHash)
     }
 
     /// Returns the digests of every signature of `bundle`, or `None` if the transaction
@@ -157,11 +157,11 @@ impl V7SighashCache {
             ShieldedBundle::Ironwood => self.ironwood_actions,
         }?;
         let spend_auth = (0..count)
-            .map(|index| self.digest(bundle.id(), &u16::try_from(index).ok()?.to_le_bytes()))
+            .map(|index| self.digest(bundle.kind(), &u16::try_from(index).ok()?.to_le_bytes()))
             .collect::<Option<_>>()?;
         Some(ShieldedSighashes {
             spend_auth,
-            binding: self.digest(bundle.id(), &[])?,
+            binding: self.digest(bundle.kind(), &[])?,
         })
     }
 }

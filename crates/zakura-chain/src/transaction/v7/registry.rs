@@ -1,22 +1,28 @@
 //! The v7 bundle type registry of ZIP 248, for the pairs this node represents.
 
-/// A `(bundleType, bundleVariant)` pair.
+/// A `(bundleType, bundleVariant)` pair, as a v7 transaction encodes it.
 pub(super) type BundleId = (u32, u32);
 
-/// The transparent bundle.
-pub(super) const TRANSPARENT: BundleId = (0, 0);
-/// The coinbase bundle.
-pub(super) const COINBASE: BundleId = (1, 0);
-/// The Sapling bundle.
-pub(super) const SAPLING: BundleId = (2, 0);
-/// The Orchard bundle, acting on the Orchard pool.
-pub(super) const ORCHARD: BundleId = (3, 0);
-/// The Ironwood bundle, acting on the Ironwood pool.
-pub(super) const IRONWOOD: BundleId = (4, 0);
-/// The transaction fee bundle of ZIP 2002.
-pub(super) const FEE: BundleId = (5, 0);
-/// The NSM field of ZIP 233.
-pub(super) const NSM: BundleId = (6, 0);
+/// A bundle that ZIP 248 registers for v7 transactions, in bundle type order.
+///
+/// Registration alone does not activate a bundle: consensus checks that separately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) enum BundleKind {
+    /// The transparent bundle.
+    Transparent,
+    /// The coinbase bundle.
+    Coinbase,
+    /// The Sapling bundle.
+    Sapling,
+    /// The Orchard bundle, acting on the Orchard pool.
+    Orchard,
+    /// The Ironwood bundle, acting on the Ironwood pool.
+    Ironwood,
+    /// The transaction fee bundle of ZIP 2002.
+    Fee,
+    /// The NSM field of ZIP 233.
+    Nsm,
+}
 
 /// Which maps of a v7 transaction may contain an entry for a registered pair.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,30 +49,51 @@ const DELTA_ONLY: Registration = Registration {
     authorizing: false,
 };
 
-/// The registry: every registered pair, in bundle type order, with the maps it may
-/// appear in. Each pair has its own bundle type.
-pub(super) const REGISTRY: [(BundleId, Registration); 7] = [
-    (TRANSPARENT, ALL_MAPS),
-    (COINBASE, DELTA_AND_EFFECTS),
-    (SAPLING, ALL_MAPS),
-    (ORCHARD, ALL_MAPS),
-    (IRONWOOD, ALL_MAPS),
-    (FEE, DELTA_ONLY),
-    (NSM, DELTA_ONLY),
-];
+impl BundleKind {
+    /// Every registered bundle, in bundle type order. Each has its own bundle type.
+    pub(super) const ALL: [BundleKind; 7] = [
+        BundleKind::Transparent,
+        BundleKind::Coinbase,
+        BundleKind::Sapling,
+        BundleKind::Orchard,
+        BundleKind::Ironwood,
+        BundleKind::Fee,
+        BundleKind::Nsm,
+    ];
+
+    /// Returns the `(bundleType, bundleVariant)` pair that identifies this bundle.
+    pub(super) fn id(self) -> BundleId {
+        match self {
+            BundleKind::Transparent => (0, 0),
+            BundleKind::Coinbase => (1, 0),
+            BundleKind::Sapling => (2, 0),
+            BundleKind::Orchard => (3, 0),
+            BundleKind::Ironwood => (4, 0),
+            BundleKind::Fee => (5, 0),
+            BundleKind::Nsm => (6, 0),
+        }
+    }
+
+    /// Returns the registered bundle that `id` identifies, or `None` if the pair is not
+    /// registered for v7.
+    pub(super) fn of(id: BundleId) -> Option<BundleKind> {
+        BundleKind::ALL.into_iter().find(|kind| kind.id() == id)
+    }
+
+    /// Returns the maps a v7 transaction may contain an entry for this bundle in.
+    pub(super) fn registration(self) -> Registration {
+        match self {
+            BundleKind::Transparent
+            | BundleKind::Sapling
+            | BundleKind::Orchard
+            | BundleKind::Ironwood => ALL_MAPS,
+            BundleKind::Coinbase => DELTA_AND_EFFECTS,
+            BundleKind::Fee | BundleKind::Nsm => DELTA_ONLY,
+        }
+    }
+}
 
 /// The most entries a decodable map can have: at most one per bundle type, and only
 /// registered types decode.
 // `usize` to `u64` is lossless on every target Zakura builds for.
-pub(super) const MAX_MAP_ENTRIES: u64 = REGISTRY.len() as u64;
-
-/// Returns the registry entry for `bundle`, or `None` if the pair is not registered for
-/// v7.
-///
-/// Registration alone does not activate a pair: consensus checks that separately.
-pub(super) fn registration(bundle: BundleId) -> Option<Registration> {
-    REGISTRY
-        .iter()
-        .find(|(registered, _)| *registered == bundle)
-        .map(|(_, registration)| *registration)
-}
+pub(super) const MAX_MAP_ENTRIES: u64 = BundleKind::ALL.len() as u64;

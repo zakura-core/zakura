@@ -25,7 +25,7 @@ use crate::{
 
 use super::{
     codec::{self, Pool, V7_VERSION_GROUP_ID},
-    registry::{self, BundleId},
+    registry::BundleKind,
     V7Ref,
 };
 
@@ -67,7 +67,7 @@ fn hash_encoding(
 }
 
 /// Hashes a bundle's type and variant in their encoding.
-pub(super) fn write_bundle_id(state: &mut State, bundle: BundleId) {
+pub(super) fn write_bundle_id(state: &mut State, bundle: BundleKind) {
     codec::write_bundle_id(&mut HashWriter(state), bundle)
         .expect("registered bundle identifiers fit in a compactSize, and hashing cannot fail");
 }
@@ -111,7 +111,7 @@ impl V7Ref<'_> {
     }
 
     /// The `bundle_effects_digest` of each bundle in `mEffectBundles`, in encoding order.
-    fn effects_digests(&self) -> Vec<(BundleId, [u8; 32])> {
+    fn effects_digests(&self) -> Vec<(BundleKind, [u8; 32])> {
         let mut digests = Vec::new();
         if self.has_transparent_effects() {
             // T.3.0, which is ZIP 244's transparent digest of a present bundle.
@@ -119,12 +119,12 @@ impl V7Ref<'_> {
             h.update(zip244::hash_prevouts(self.inputs).as_bytes());
             h.update(zip244::hash_sequence(self.inputs).as_bytes());
             h.update(zip244::hash_outputs(self.outputs).as_bytes());
-            digests.push((registry::TRANSPARENT, finalize_node_hash(h)));
+            digests.push((BundleKind::Transparent, finalize_node_hash(h)));
         }
         if let Some(coinbase) = &self.fields.coinbase {
             // T.3.1 hashes the fields in their encoding.
             digests.push((
-                registry::COINBASE,
+                BundleKind::Coinbase,
                 hash_encoding(COINBASE_PERSONALIZATION, |w| {
                     codec::write_coinbase(coinbase, w)
                 }),
@@ -135,26 +135,21 @@ impl V7Ref<'_> {
             let mut h = hasher(SAPLING_EFFECTS_PERSONALIZATION);
             h.update(zip244::hash_sapling_spends(sapling, Zip244Version::V6).as_bytes());
             h.update(zip244::hash_sapling_outputs(sapling).as_bytes());
-            digests.push((registry::SAPLING, finalize_node_hash(h)));
+            digests.push((BundleKind::Sapling, finalize_node_hash(h)));
         }
-        for (bundle, data, pool) in [
-            (registry::ORCHARD, self.orchard, Pool::Orchard),
-            (registry::IRONWOOD, self.ironwood, Pool::Ironwood),
-        ] {
-            if let Some(data) = data {
-                digests.push((bundle, orchard_effects_digest(data, pool)));
-            }
+        for (pool, data) in self.orchard_protocol_bundles() {
+            digests.push((pool.kind(), orchard_effects_digest(data, pool)));
         }
         digests
     }
 
     /// The `bundle_auth_digest` of each bundle in `mAuthBundles`, in encoding order.
-    fn auth_digests(&self) -> Vec<(BundleId, [u8; 32])> {
+    fn auth_digests(&self) -> Vec<(BundleKind, [u8; 32])> {
         let mut digests = Vec::new();
         if !self.inputs.is_empty() {
             // A.1.0 hashes each input's sighashInfo and scriptSig, as they are encoded.
             digests.push((
-                registry::TRANSPARENT,
+                BundleKind::Transparent,
                 hash_encoding(ZCASH_TRANSPARENT_SCRIPTS_HASH_PERSONALIZATION, |w| {
                     self.write_transparent_auth(w)
                 }),
@@ -163,27 +158,14 @@ impl V7Ref<'_> {
         if let Some(sapling) = self.sapling {
             // A.1.2 hashes the authorizing data as it is encoded.
             digests.push((
-                registry::SAPLING,
+                BundleKind::Sapling,
                 hash_encoding(SAPLING_AUTH_PERSONALIZATION, |w| {
                     codec::write_sapling_auth(sapling, w)
                 }),
             ));
         }
-        for (bundle, data, personalization) in [
-            (
-                registry::ORCHARD,
-                self.orchard,
-                ORCHARD_AUTH_PERSONALIZATION,
-            ),
-            (
-                registry::IRONWOOD,
-                self.ironwood,
-                IRONWOOD_AUTH_PERSONALIZATION,
-            ),
-        ] {
-            if let Some(data) = data {
-                digests.push((bundle, orchard_auth_digest(data, personalization)));
-            }
+        for (pool, data) in self.orchard_protocol_bundles() {
+            digests.push((pool.kind(), orchard_auth_digest(data, pool)));
         }
         digests
     }
@@ -246,8 +228,11 @@ fn orchard_effects_digest(bundle: &orchard::ShieldedData, pool: Pool) -> [u8; 32
 
 /// A.1.3 and A.1.4: the anchor, the proof bytes without their length prefix (as in
 /// ZIP 244), and each signature in its field encoding, which includes `sighashInfo`.
-fn orchard_auth_digest(bundle: &orchard::ShieldedData, personalization: &[u8; 16]) -> [u8; 32] {
-    let mut h = hasher(personalization);
+fn orchard_auth_digest(bundle: &orchard::ShieldedData, pool: Pool) -> [u8; 32] {
+    let mut h = hasher(match pool {
+        Pool::Orchard => ORCHARD_AUTH_PERSONALIZATION,
+        Pool::Ironwood => IRONWOOD_AUTH_PERSONALIZATION,
+    });
     h.update(&<[u8; 32]>::from(bundle.shared_anchor));
     h.update(&bundle.proof.0);
     for action in bundle.actions.iter() {

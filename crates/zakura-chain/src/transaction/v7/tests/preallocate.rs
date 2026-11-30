@@ -11,7 +11,7 @@ use crate::{
 use super::{
     super::{
         codec::{InputEffects, RawBundle, RawDelta},
-        registry::{MAX_MAP_ENTRIES, REGISTRY},
+        registry::MAX_MAP_ENTRIES,
     },
     compact_size, decode, usize_to_u64, Envelope,
 };
@@ -57,11 +57,6 @@ fn is_too_long<T>(result: &Result<T, SerializationError>) -> bool {
 fn map_entries_are_capped_at_the_registered_types() {
     let _init_guard = zakura_test::init();
 
-    // The cap counts bundle types, so it relies on one pair per type.
-    assert!(
-        REGISTRY.windows(2).all(|pair| pair[0].0 .0 < pair[1].0 .0),
-        "the registry has one pair per type, in type order"
-    );
     assert_eq!(RawDelta::max_allocation(), MAX_MAP_ENTRIES);
     assert_eq!(RawBundle::max_allocation(), MAX_MAP_ENTRIES);
 

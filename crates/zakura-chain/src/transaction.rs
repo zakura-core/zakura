@@ -852,9 +852,9 @@ impl Transaction {
     /// and that input is a coinbase input (null prevout), and from v7 on, it has a coinbase
     /// bundle.
     pub fn is_coinbase(&self) -> bool {
-        match self {
-            Transaction::V7 { v7_fields, .. } => v7_fields.coinbase.is_some(),
-            _ => {
+        match self.v7_fields() {
+            Some(v7_fields) => v7_fields.coinbase.is_some(),
+            None => {
                 self.inputs().len() == 1
                     && matches!(
                         self.inputs().first(),
@@ -871,11 +871,9 @@ impl Transaction {
     /// coinbase bundle's `blockHeight` field, and this returns `None` if there is no
     /// coinbase bundle.
     pub fn coinbase_height(&self) -> Option<block::Height> {
-        match self {
-            Transaction::V7 { v7_fields, .. } => {
-                v7_fields.coinbase.as_ref().map(v7::CoinbaseBundle::height)
-            }
-            _ => match self.inputs().first() {
+        match self.v7_fields() {
+            Some(v7_fields) => v7_fields.coinbase.as_ref().map(v7::CoinbaseBundle::height),
+            None => match self.inputs().first() {
                 Some(transparent::Input::Coinbase { height, .. }) => Some(*height),
                 _ => None,
             },
@@ -884,10 +882,7 @@ impl Transaction {
 
     /// Returns the v7 coinbase bundle, or `None` if this is not a v7 coinbase transaction.
     pub fn v7_coinbase(&self) -> Option<&v7::CoinbaseBundle> {
-        match self {
-            Transaction::V7 { v7_fields, .. } => v7_fields.coinbase.as_ref(),
-            _ => None,
-        }
+        self.v7_fields()?.coinbase.as_ref()
     }
 
     /// Returns the v7-only value pool deltas and coinbase bundle, or `None` before v7.

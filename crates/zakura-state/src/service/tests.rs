@@ -2403,7 +2403,10 @@ async fn checkpoint_handoff_request_drains_waiting_children() -> Result<()> {
     );
 
     // Exercise the internal writer queue with the small historical vectors. Production consensus
-    // submits semantic blocks after Canopy; this test only checks their release to the writer.
+    // submits semantic blocks after Canopy, and the writer can't commit these pre-Canopy blocks,
+    // so the test takes the writer's channel and checks the release there.
+    let (released_tx, mut released_rx) = tokio::sync::mpsc::unbounded_channel();
+    let _writer = state.block_write_sender.non_finalized.replace(released_tx);
     let _child = state.queue_and_commit_to_non_finalized_state(blocks[2].clone().prepare(), None);
     state
         .queue_and_commit_to_finalized_state(blocks[1].clone().into())
@@ -2430,6 +2433,11 @@ async fn checkpoint_handoff_request_drains_waiting_children() -> Result<()> {
     assert!(!state
         .non_finalized_state_queued_blocks
         .has_queued_children(blocks[1].hash()));
+    let Ok(super::write::NonFinalizedWriteMessage::Commit { queued, .. }) = released_rx.try_recv()
+    else {
+        panic!("the handoff sends the waiting child to the writer");
+    };
+    assert_eq!(queued.0.hash, blocks[2].hash());
     state
         .call(Request::CheckCheckpointHandoff)
         .await

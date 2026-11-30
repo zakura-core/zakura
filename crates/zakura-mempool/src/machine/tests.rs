@@ -270,6 +270,14 @@ impl Bench {
         (answer, self.took(step))
     }
 
+    /// Reserves `tx` for a `tx-relay` fetch. Returns the answer, and what else
+    /// the input caused.
+    fn reserve_relayed(&mut self, tx: &Tx) -> (Result<ReservationId, Unreserved>, Step) {
+        let (answer, step) = self.machine.reserve_relayed(tx.id(), self.at());
+        self.tracker.reserve_answered(tx.id(), &answer);
+        (answer, self.took(step))
+    }
+
     /// Reserves `tx`, and expects a grant.
     fn reserved(&mut self, tx: &Tx) -> ReservationId {
         match self.reserve(tx).0 {
@@ -280,9 +288,21 @@ impl Bench {
 
     /// Submits the body of `tx` under `reservation`.
     fn submit(&mut self, reservation: ReservationId, tx: &Tx) -> (WaiterId, Step) {
+        self.submit_until(reservation, tx, None)
+    }
+
+    /// Submits the body of `tx` under `reservation`, whose submitter stops
+    /// waiting at `give_up` on the test's clock, if set.
+    fn submit_until(
+        &mut self,
+        reservation: ReservationId,
+        tx: &Tx,
+        give_up: Option<Duration>,
+    ) -> (WaiterId, Step) {
+        let give_up = give_up.map(|at| self.base + at);
         let (waiter, step) =
             self.machine
-                .submit(reservation, tx.real.transaction.clone(), self.at());
+                .submit(reservation, tx.real.transaction.clone(), give_up, self.at());
         self.tracker.waits(waiter, tx.id());
         (waiter, self.took(step))
     }

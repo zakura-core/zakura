@@ -218,8 +218,6 @@ impl Harness {
 
             async move {
                 match request {
-                    // Gossip always fetches the body, so the state never reports it present.
-                    zs::Request::AnyChainBlock(_) => Ok(zs::Response::Block(None)),
                     zs::Request::KnownBlock(hash) => Ok(zs::Response::KnownBlock(
                         known
                             .borrow()
@@ -238,6 +236,7 @@ impl Harness {
         tip_sender.set_finalized_tip(tip_block);
 
         let downloads = Downloads::new(
+            crate::components::test_misbehavior::reporter(),
             MAX_INBOUND_CONCURRENCY,
             false,
             network,

@@ -305,11 +305,22 @@ impl DiscoveryPeer {
 
     /// Carries out `act`: checks it's ready, builds its frames from the
     /// models' state now, and labels each, failing unless the models give
-    /// the act's frame the act's label.
+    /// the act's frame the act's label. An act that fails puts back the held
+    /// answers it took, so a composed peer that skips it still sends them.
     pub(crate) fn act(&mut self, act: DiscoveryAct) -> Result<Vec<Outgoing>, String> {
         if !self.ready(act) {
             return Err(format!("{}'s precondition doesn't hold", act.name()));
         }
+        let held = self.models.as_ref().map(|models| models.held.clone());
+        let sent = self.act_ready(act);
+        if let (Err(_), Some(models), Some(held)) = (&sent, self.models.as_mut(), held) {
+            models.held = held;
+        }
+        sent
+    }
+
+    /// [`Self::act`] for an `act` that is ready.
+    fn act_ready(&mut self, act: DiscoveryAct) -> Result<Vec<Outgoing>, String> {
         let row = act.row();
         let sent = match act {
             DiscoveryAct::UndeclaredType { message_type } => {
@@ -404,7 +415,7 @@ impl DiscoveryPeer {
                 let author = self
                     .relays
                     .iter()
-                    .find(|author| author.public() == records[0].body.node_id)
+                    .find(|author| author.public() == records[0].body.node_id())
                     .cloned()
                     .expect("the peer relays its own fixture authors' records");
                 records[0] = self.expired(records[0].clone(), &author);
@@ -432,7 +443,9 @@ impl DiscoveryPeer {
             }
         };
         let label = sent.last().map(record_label);
-        if label != Some(act.label()) {
+        // The models already labelled the frames, so a lenient peer sends
+        // them as labelled rather than leave the models ahead of the wire.
+        if label != Some(act.label()) && !self.lenient {
             return Err(format!(
                 "{act:?}'s frame is labelled {label:?}, not {}",
                 act.label()
@@ -501,7 +514,7 @@ impl DiscoveryPeer {
                 let author = self
                     .relays
                     .iter()
-                    .find(|author| author.public() == records[0].body.node_id)
+                    .find(|author| author.public() == records[0].body.node_id())
                     .expect("the peer relays its own fixture authors' records");
                 forge(&mut records[0], author);
                 frame = DiscoveryFrame {
@@ -543,6 +556,11 @@ impl DiscoveryPeer {
 
     /// The held `Peers` `frame` with one more record, by an author no
     /// script relays, whose extension bytes take the payload to `len`.
+    ///
+    /// The node refuses the frame for its size, before it verifies a record,
+    /// so the extra record is signed with Ed25519 alone. With an ML-DSA-65
+    /// key and signature it would be too long to land one byte past the cap
+    /// of a small `GetPeers` limit.
     fn over_owed(&self, frame: DiscoveryFrame, len: usize) -> Result<DiscoveryFrame, String> {
         let DiscoveryMessage::Peers { records } = frame.message else {
             return Err("over-owed needs a held Peers".to_owned());
@@ -551,8 +569,13 @@ impl DiscoveryPeer {
         let with = |extensions: Vec<u8>| -> Result<DiscoveryFrame, String> {
             let mut extra = body(&author, &self.handshake, unix_now(), vec![FIXTURE_ADDR]);
             extra.extensions = extensions;
-            let extra = ZakuraNodeRecord::sign(extra, &author)
-                .map_err(|error| format!("the over-owed record doesn't sign: {error:?}"))?;
+            let pre_image = extra
+                .encode_for_signature()
+                .map_err(|error| format!("the over-owed record doesn't encode: {error:?}"))?;
+            let extra = ZakuraNodeRecord {
+                signature: author.sign(&pre_image),
+                body: extra,
+            };
             let mut records = records.clone();
             records.push(extra);
             Ok(DiscoveryFrame::of(DiscoveryMessage::Peers { records }))

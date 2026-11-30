@@ -489,7 +489,7 @@ fn blob_store_looks_in_the_trace_first() {
     ));
     assert_eq!(
         BlobStore::for_trace(Path::new("t")),
-        BlobStore::new(vec![PathBuf::from("t/blobs"), BlobStore::committed()])
+        BlobStore::new(vec![PathBuf::from("t/blobs")])
     );
 }
 
@@ -1781,7 +1781,7 @@ fn meta_record() -> impl Strategy<Value = MetaRecord> {
 fn record() -> impl Strategy<Value = Record> {
     prop_oneof![
         meta_record().prop_map(|meta| Record::Meta(Box::new(meta))),
-        draws().prop_map(|draws| Record::Init(InitRecord { draws })),
+        draws().prop_map(|draws| Record::Init(InitRecord { draws, obs: None })),
         step().prop_map(Record::Step),
         end().prop_map(Record::End),
     ]

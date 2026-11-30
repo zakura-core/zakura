@@ -6,15 +6,15 @@
 
 mod support;
 
-use std::{fs, path::PathBuf, process::Command};
+use std::{fs, process::Command};
 
-use support::{byte_inputs, inputs};
+use support::inputs;
 use zakura_sim::NaReason;
 use zakura_sim::{
     check::PropertyOutcome,
     domain::header_sync::{
-        CHUNK_BUDGET_BOUND, RESET_INVALIDATES_WORK, STALE_COMPLETION_INERT,
-        TEARDOWN_RETURNS_BASELINE,
+        CHUNK_BUDGET_BOUND, OUTSTANDING_WORK_BOUNDED, RESET_INVALIDATES_WORK,
+        STALE_COMPLETION_INERT, TEARDOWN_RETURNS_BASELINE,
     },
     harness::{
         header_node::{
@@ -70,8 +70,9 @@ fn held_until_reset(kind: OpKind, nth: u32) -> Hold {
 
 /// The node at A3 syncing from `mirror-0` at A6. Its first locator read is
 /// held until an invalidation of its tip, made once the read is submitted.
-/// The read then answers in the reset's generation, so the reactor reads
-/// again before it starts a round. A reconsider follows the read.
+/// The read then answers in the reset's generation. A reactor that hasn't
+/// adopted the reset yet reads again before it starts a round, and one that
+/// has uses the answer. A reconsider follows the read.
 pub fn held_locator() -> StorageScenario {
     StorageScenario {
         node: Chain::main(3),
@@ -85,6 +86,9 @@ pub fn held_locator() -> StorageScenario {
             Trigger::Completed(Select::nth(OpKind::Locator, 1)),
         ),
         weights: Default::default(),
+        node_settings: Default::default(),
+        page_delays: Vec::new(),
+        budget: None,
     }
 }
 
@@ -156,6 +160,9 @@ pub fn two_forks() -> StorageScenario {
         policy: Policy::converging(),
         controls: Vec::new(),
         weights: Default::default(),
+        node_settings: Default::default(),
+        page_delays: Vec::new(),
+        budget: None,
     }
 }
 
@@ -238,6 +245,9 @@ pub fn quiet_reset() -> StorageScenario {
             ),
         ],
         weights: Default::default(),
+        node_settings: Default::default(),
+        page_delays: Vec::new(),
+        budget: None,
     }
 }
 
@@ -443,10 +453,10 @@ fn a_round_started_before_adopting_a_reset_retires_obsolete() {
     );
 }
 
-/// The witnesses `cargo xtask planted` runs as typed cases, each committed
-/// as `tests/fixtures/header-reset-<name>.json` with its Plan bytes beside
-/// it in `header-reset-<name>.plan`.
-fn committed_witnesses() -> [(&'static str, StorageScenario); 6] {
+/// The witnesses `cargo xtask planted` runs as typed cases. The QA store
+/// holds each as `fixtures/header-reset-<name>.json`.
+/// Each runs under the empty Plan.
+fn typed_witnesses() -> [(&'static str, StorageScenario); 6] {
     [
         ("held-locator", held_locator()),
         ("held-prepare", held_prepare()),
@@ -457,41 +467,11 @@ fn committed_witnesses() -> [(&'static str, StorageScenario); 6] {
     ]
 }
 
-/// The Plan bytes every committed witness runs under: a fixed draw.
-fn committed_plan() -> Vec<u8> {
-    byte_inputs(2, 256).remove(1)
-}
-
-/// The committed fixture `header-reset-<name>.<extension>`.
-fn fixture(name: &str, extension: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures")
-        .join(format!("header-reset-{name}.{extension}"))
-}
-
-/// Each committed witness is its builder's scenario, as JSON, with the
-/// fixed Plan bytes, and holds and applies under them.
+/// Each typed witness holds and applies under the empty Plan.
 #[test]
-fn the_committed_witnesses_match_their_builders() {
-    for (name, scenario) in committed_witnesses() {
-        let committed: StorageScenario = serde_json::from_str(
-            &fs::read_to_string(fixture(name, "json"))
-                .unwrap_or_else(|error| panic!("{name}: {error}")),
-        )
-        .unwrap_or_else(|error| panic!("{name}: {error}"));
-        assert_eq!(
-            serde_json::to_value(&committed).expect("scenarios serialize"),
-            serde_json::to_value(&scenario).expect("scenarios serialize"),
-            "{name}: run `regenerate_reset_witnesses`"
-        );
-        let plan =
-            fs::read(fixture(name, "plan")).unwrap_or_else(|error| panic!("{name}: {error}"));
-        assert_eq!(
-            plan,
-            committed_plan(),
-            "{name}: run `regenerate_reset_witnesses`"
-        );
-        let report = run(&scenario, zakura_sim::Plan::from_fuzz(&plan));
+fn every_typed_witness_holds_and_applies() {
+    for (name, scenario) in typed_witnesses() {
+        let report = run(&scenario, zakura_sim::Plan::from_fuzz(&[]));
         assert!(
             matches!(
                 outcome(&report, RESET_INVALIDATES_WORK),
@@ -502,24 +482,13 @@ fn the_committed_witnesses_match_their_builders() {
     }
 }
 
-/// Rewrites the committed witnesses from their builders.
-#[test]
-#[ignore = "rewrites the committed reset witnesses"]
-fn regenerate_reset_witnesses() {
-    for (name, scenario) in committed_witnesses() {
-        let json = serde_json::to_string_pretty(&scenario).expect("scenarios serialize");
-        fs::write(fixture(name, "json"), json + "\n").expect("the fixture directory exists");
-        fs::write(fixture(name, "plan"), committed_plan()).expect("the fixture directory exists");
-    }
-}
-
 /// The reset property's report and the full log depend only on the
 /// scenario and the plan: the held-prepare witness under plan A twice, then
 /// B, then A again, gives A's every time, and B's log differs.
 #[test]
 fn the_reset_witness_repeats_a_a_and_a_b_a() {
     let scenario = held_prepare();
-    let plans = [committed_plan(), vec![7; 256]];
+    let plans = [Vec::new(), vec![7; 256]];
     let runs: Vec<(String, String)> = [&plans[0], &plans[0], &plans[1], &plans[0]]
         .into_iter()
         .map(|plan| {
@@ -535,29 +504,54 @@ fn the_reset_witness_repeats_a_a_and_a_b_a() {
     assert_ne!(runs[0].0, runs[2].0, "plan B's log differs");
 }
 
-/// `record --witness` judges each committed witness as `cargo xtask
-/// planted` runs it, expecting a hold, and `replay` reruns the trace Exact
+/// `cargo xtask planted header-sync/outstanding-work-bounded` runs these
+/// witnesses too. Each holds the property and applies under the empty Plan
+/// and under generated plans.
+#[test]
+fn the_outstanding_witnesses_hold_outstanding_work_bounded() {
+    let witnesses = [
+        ("held-apply", held_apply()),
+        ("held-reply", held_reply()),
+        ("quiet-reset", quiet_reset()),
+        ("quiet-reset-deep", quiet_reset_deep()),
+    ];
+    for (name, scenario) in witnesses {
+        let mut plans = vec![zakura_sim::Plan::from_fuzz(&[])];
+        plans.extend(inputs(8, 256));
+        for (index, input) in plans.into_iter().enumerate() {
+            let report = run(&scenario, input);
+            assert!(
+                matches!(
+                    outcome(&report, OUTSTANDING_WORK_BOUNDED),
+                    PropertyOutcome::Held { applicable } if *applicable > 0
+                ),
+                "{name} plan {index}"
+            );
+        }
+    }
+}
+
+/// `record --witness` judges each typed witness as `cargo xtask planted`
+/// runs it, expecting a hold, and `replay` reruns the trace Exact
 /// in a fresh process.
 #[test]
-fn the_committed_witnesses_record_and_replay_in_a_fresh_process() {
+fn every_typed_witness_records_and_replays_in_a_fresh_process() {
     let zakura_sim = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_zakura-sim"))
             .args(args)
             .output()
             .expect("the binary runs")
     };
-    for (name, _) in committed_witnesses() {
+    for (name, scenario) in typed_witnesses() {
         let dir = tempfile::TempDir::new().expect("a temporary directory");
         let trace = dir.path().join("trace");
-        let scenario = fs::read_to_string(fixture(name, "json")).expect("the witness is committed");
+        let scenario = serde_json::to_string(&scenario).expect("scenarios serialize");
         let recorded = zakura_sim(&[
             "record",
             "--sim",
             Storage::NAME,
             "--scenario",
             &scenario,
-            "--plan",
-            fixture(name, "plan").to_str().expect("the path is UTF-8"),
             "--out",
             trace.to_str().expect("the path is UTF-8"),
             "--witness",
@@ -661,7 +655,9 @@ fn locators_before_start(report: &RunReport) -> (Vec<(u64, String)>, Option<(u64
 
 /// Each witness takes the path it names, so a run that holds the property
 /// some other way doesn't pass for it. The held locator read answers in
-/// the reset's generation and the reactor reads again before it starts.
+/// the reset's generation, and under some plan the reactor reads again
+/// before it starts: whether its reconsider runs before the answer depends
+/// on the interleaving.
 /// The held apply is refused stale. The held reply commits, then arrives in
 /// the reset's generation. A replaced session's held read serves nothing,
 /// so the new session reads again and starts. Under some plan a read held
@@ -671,6 +667,7 @@ fn locators_before_start(report: &RunReport) -> (Vec<(u64, String)>, Option<(u64
 #[test]
 fn each_witness_takes_the_path_it_names() {
     let mut reused = 0;
+    let mut reread = 0;
     for input in inputs(8, 256) {
         let report = run(&held_locator(), input.clone());
         let read = first_op(&report, |request| {
@@ -686,7 +683,10 @@ fn each_witness_takes_the_path_it_names() {
         };
         assert_eq!(Some(header_generation), reset_generation(&report));
         let (locators, started) = locators_before_start(&report);
-        assert!(started.is_some() && locators.len() >= 2, "{locators:?}");
+        assert!(started.is_some(), "{locators:?}");
+        if locators.len() >= 2 {
+            reread += 1;
+        }
 
         let report = run(&held_apply(), input.clone());
         let apply = first_op(&report, |request| {
@@ -732,4 +732,5 @@ fn each_witness_takes_the_path_it_names() {
         assert!(!reactor(&report).any(|(_, fact)| matches!(fact, ReactorFact::Started { .. })));
     }
     assert!(reused > 0, "no plan reused the read across the tip's move");
+    assert!(reread > 0, "no plan read the held locator again");
 }

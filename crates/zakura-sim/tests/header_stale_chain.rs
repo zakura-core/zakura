@@ -6,9 +6,9 @@
 
 mod support;
 
-use std::{cell::RefCell, fs, path::PathBuf, process::Command, rc::Rc};
+use std::{cell::RefCell, fs, process::Command, rc::Rc};
 
-use support::{byte_inputs, inputs};
+use support::inputs;
 use zakura_sim::NaReason;
 use zakura_sim::{
     check::PropertyOutcome,
@@ -147,6 +147,9 @@ pub fn pre_reset_commit() -> StorageScenario {
             Some(Trigger::Committed(Select::nth(OpKind::Apply, 1))),
         )],
         weights: Default::default(),
+        node_settings: Default::default(),
+        page_delays: Vec::new(),
+        budget: None,
     }
 }
 
@@ -204,6 +207,9 @@ pub fn fork_stale_apply() -> StorageScenario {
         },
         controls: Vec::new(),
         weights: Default::default(),
+        node_settings: Default::default(),
+        page_delays: Vec::new(),
+        budget: None,
     }
 }
 
@@ -229,6 +235,9 @@ pub fn reset_inside_status_floor() -> StorageScenario {
             ),
         ],
         weights: Default::default(),
+        node_settings: Default::default(),
+        page_delays: Vec::new(),
+        budget: None,
     }
 }
 
@@ -468,51 +477,21 @@ fn each_witness_takes_the_path_it_names() {
     }
 }
 
-/// The witnesses `cargo xtask planted` runs as typed cases, each committed
-/// as `tests/fixtures/header-chain-<name>.json` with its Plan bytes beside
-/// it in `header-chain-<name>.plan`.
-fn committed_witnesses() -> [(&'static str, StorageScenario); 2] {
+/// The witnesses `cargo xtask planted` runs as typed cases. The QA store
+/// holds each as `fixtures/header-chain-<name>.json`.
+/// Each runs under the empty Plan.
+fn typed_witnesses() -> [(&'static str, StorageScenario); 2] {
     [
         ("fork-stale-apply", fork_stale_apply()),
         ("pre-reset-commit", pre_reset_commit()),
     ]
 }
 
-/// The Plan bytes every committed witness runs under: a fixed draw.
-fn committed_plan() -> Vec<u8> {
-    byte_inputs(2, 256).remove(1)
-}
-
-/// The committed fixture `header-chain-<name>.<extension>`.
-fn fixture(name: &str, extension: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures")
-        .join(format!("header-chain-{name}.{extension}"))
-}
-
-/// Each committed witness is its builder's scenario, as JSON, with the
-/// fixed Plan bytes, and holds and applies under them.
+/// Each typed witness holds and applies under the empty Plan.
 #[test]
-fn the_committed_witnesses_match_their_builders() {
-    for (name, scenario) in committed_witnesses() {
-        let committed: StorageScenario = serde_json::from_str(
-            &fs::read_to_string(fixture(name, "json"))
-                .unwrap_or_else(|error| panic!("{name}: {error}")),
-        )
-        .unwrap_or_else(|error| panic!("{name}: {error}"));
-        assert_eq!(
-            serde_json::to_value(&committed).expect("scenarios serialize"),
-            serde_json::to_value(&scenario).expect("scenarios serialize"),
-            "{name}: run `regenerate_chain_witnesses`"
-        );
-        let plan =
-            fs::read(fixture(name, "plan")).unwrap_or_else(|error| panic!("{name}: {error}"));
-        assert_eq!(
-            plan,
-            committed_plan(),
-            "{name}: run `regenerate_chain_witnesses`"
-        );
-        let (report, _) = run(&scenario, zakura_sim::Plan::from_fuzz(&plan));
+fn every_typed_witness_holds_and_applies() {
+    for (name, scenario) in typed_witnesses() {
+        let (report, _) = run(&scenario, zakura_sim::Plan::from_fuzz(&[]));
         assert!(
             matches!(
                 outcome(&report, STALE_CHAIN_EFFECT_INERT),
@@ -523,24 +502,13 @@ fn the_committed_witnesses_match_their_builders() {
     }
 }
 
-/// Rewrites the committed witnesses from their builders.
-#[test]
-#[ignore = "rewrites the committed stale-chain witnesses"]
-fn regenerate_chain_witnesses() {
-    for (name, scenario) in committed_witnesses() {
-        let json = serde_json::to_string_pretty(&scenario).expect("scenarios serialize");
-        fs::write(fixture(name, "json"), json + "\n").expect("the fixture directory exists");
-        fs::write(fixture(name, "plan"), committed_plan()).expect("the fixture directory exists");
-    }
-}
-
 /// The pre-reset-commit witness's log and the property's report depend only
 /// on the scenario and the plan: plan A twice, then B, then A again, gives
 /// A's every time, and B's log differs.
 #[test]
 fn the_chain_witness_repeats_a_a_and_a_b_a() {
     let scenario = pre_reset_commit();
-    let plans = [committed_plan(), vec![7; 256]];
+    let plans = [Vec::new(), vec![7; 256]];
     let runs: Vec<(String, String)> = [&plans[0], &plans[0], &plans[1], &plans[0]]
         .into_iter()
         .map(|plan| {
@@ -556,29 +524,27 @@ fn the_chain_witness_repeats_a_a_and_a_b_a() {
     assert_ne!(runs[0].0, runs[2].0, "plan B's log differs");
 }
 
-/// `record --witness` judges each committed witness as `cargo xtask
-/// planted` runs it, expecting a hold, and `replay` reruns the trace Exact
+/// `record --witness` judges each typed witness as `cargo xtask planted`
+/// runs it, expecting a hold, and `replay` reruns the trace Exact
 /// in a fresh process.
 #[test]
-fn the_committed_witnesses_record_and_replay_in_a_fresh_process() {
+fn every_typed_witness_records_and_replays_in_a_fresh_process() {
     let zakura_sim = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_zakura-sim"))
             .args(args)
             .output()
             .expect("the binary runs")
     };
-    for (name, _) in committed_witnesses() {
+    for (name, scenario) in typed_witnesses() {
         let dir = tempfile::TempDir::new().expect("a temporary directory");
         let trace = dir.path().join("trace");
-        let scenario = fs::read_to_string(fixture(name, "json")).expect("the witness is committed");
+        let scenario = serde_json::to_string(&scenario).expect("scenarios serialize");
         let recorded = zakura_sim(&[
             "record",
             "--sim",
             Storage::NAME,
             "--scenario",
             &scenario,
-            "--plan",
-            fixture(name, "plan").to_str().expect("the path is UTF-8"),
             "--out",
             trace.to_str().expect("the path is UTF-8"),
             "--witness",

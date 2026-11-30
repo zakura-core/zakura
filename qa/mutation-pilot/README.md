@@ -176,8 +176,8 @@ results. `discovery` skips each case whose catalogue entry sets
 ## Feedback comparison
 
 `feedback.toml` is the feedback comparison's frozen case list (fuzz-14).
-Each case names a retained planted case by its path under `qa/planted/`,
-with its property, fuzz target and fault class. The list also freezes the
+Each case names a retained planted case by its path under the QA store's
+`qa/planted/` (`scripts/qa_store.py`), with its property, fuzz target and fault class. The list also freezes the
 bounds: ten seeds, two arms (semantic feedback `on` and `off`), 600 seconds
 per campaign, one worker, `campaign start`'s default input limits
 (4096-byte inputs, a 30-second input limit, 4096 MiB RSS), no restarts, no
@@ -185,22 +185,25 @@ sanitizer, the empty corpus above, and each target's extra libFuzzer flags
 from `qa/suite.toml`. Confirmation gets 300 seconds per child. To extend the
 list, add a `[[case]]`.
 
-The cases run on `header_sync_storage`, `header_sync_wire`, `sync_storage`,
-`sync_wire` and `discovery_wire`. Each passes the protocol-state collector,
-and each harness logs the observations the collector reads. Nightly
-`cargo xtask planted --targets` confirms each case's committed input through
-its target. `discovery_wire` has one input case. `block_sync_storage` has
-none in the list: a generated run takes about 96 seconds, so a 600-second
-campaign runs a handful of inputs.
+The cases run on `header_sync_storage`, `header_sync_wire`, `sync_storage`
+and `sync_wire`. Each passes the protocol-state collector, and each harness
+logs the observations the collector reads. The joint-run droplet's
+`cargo xtask planted --targets` confirms each case's seed through its target.
+`discovery_wire` has none in the list: #2604 removed its one seed case, and
+issue #2639 re-evaluates it. `block_sync_storage` has none in the list: a
+generated run takes about 96 seconds, so a 600-second campaign runs a handful
+of inputs.
 
-`cargo xtask planted pilot feedback` reads the list and checks each case: its
-patch must exist, its property must be the case's directory, and its target
-must run its input's harness. A case listed twice and a typed case fail. The
-runner then builds the runner tree's `HEAD`, as
+`cargo xtask planted pilot feedback` builds the runner tree's simulator to
+list the QA store's seeds, then reads the list and checks each case: its patch
+must exist, its property must be the case's directory, its seed must be in
+the registry, and its target must run its seed's harness. A case listed
+twice and a typed case fail. The runner then builds the runner tree's
+`HEAD`, as
 `planted --targets` does: each original campaign runs `HEAD`, and each
 mutant runs `HEAD` with the case's patch. The list's cases come from the
 runner's tree. The list and each case's `.toml` must match `HEAD`, and
-`HEAD`'s checkout must hold the same patches, inputs and production files,
+`HEAD`'s checkout must hold the same patches, case files and production files,
 so commit any change to the list or a case first. The simulator builds
 with the checkout's own toolchain, and the report's `sim_rustc` records its
 `rustc --version`. Each fuzz build must name the checkout's commit,
@@ -258,14 +261,14 @@ whatever its class. A campaign's unique
 abstract states are the distinct protocol-state features its runs hit, in
 either arm. The report sets no discovery threshold.
 
-A full run takes 300 campaigns: per seed and arm, one original campaign for
-each of five targets and one mutant campaign for each of ten cases. At
-600 seconds each, that's 50 hours of campaign time, less the time that
+A full run takes 260 campaigns: per seed and arm, one original campaign for
+each of four targets and one mutant campaign for each of nine cases. At
+600 seconds each, that's about 43 hours of campaign time, less the time that
 mutant campaigns stop early at a finding. Run it only on a remote campaign
 host. One invocation per target, with `--only` naming each of the target's
 cases, keeps every case's seeds and arms in one report, and runs each
 original campaign once. Each invocation needs its own `--out` and `--work`.
-Five invocations run in parallel, one core per campaign. The longest, a
+Four invocations run in parallel, one core per campaign. The longest, a
 target with three cases, runs 80 campaigns, about 13 hours.
 
 ### Re-deriving a report

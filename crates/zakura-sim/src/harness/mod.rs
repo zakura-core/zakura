@@ -15,6 +15,7 @@ pub mod block_node;
 pub mod block_semantic;
 pub mod block_sync;
 pub mod block_work;
+pub mod bpv1_mesh;
 pub mod coverage;
 pub mod discovery;
 pub mod discovery_machine;
@@ -31,10 +32,11 @@ mod record;
 pub mod scenario;
 pub mod sync;
 pub mod sync_wire;
+pub mod tx_relay;
 pub mod wire_node;
 pub mod wire_plans;
 
-use std::{cell::RefCell, fmt, net::SocketAddr, rc::Rc, time::Duration};
+use std::{cell::RefCell, collections::BTreeMap, fmt, net::SocketAddr, rc::Rc, time::Duration};
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
@@ -92,6 +94,12 @@ pub trait Subsystem: HasView + Sized + 'static {
     /// this harness can cover only these. None by default.
     const COMPOSES: &'static [&'static str] = &[];
 
+    /// Whether a prefix that starts with no family's tag draws a free
+    /// scenario, as a machine's operation tape does: its bytes pick the
+    /// actions from the harness's whole alphabet. `false` by default, for a
+    /// harness whose untagged prefix runs a default or planned scenario.
+    const UNTAGGED_FREE: bool = false;
+
     /// Whether the harness plants the bugs its `Active` properties catch,
     /// as the race fixtures do, so its runs must violate them. `false` by
     /// default.
@@ -147,6 +155,13 @@ pub trait Subsystem: HasView + Sized + 'static {
         Vec::new()
     }
 
+    /// Full fuzz inputs the harness builds in code, such as its named
+    /// witnesses under the empty Plan. A fuzz campaign and the target check
+    /// start from them beside the seed registry's corpus seeds.
+    fn corpus() -> Vec<Vec<u8>> {
+        Vec::new()
+    }
+
     /// Whether this generator reads `prefix`, exactly
     /// [`Subsystem::SCENARIO_BYTES`] long, as its own rather than drawing a
     /// fallback scenario for it, as `draw` does for another generator's
@@ -156,9 +171,8 @@ pub trait Subsystem: HasView + Sized + 'static {
     }
 
     /// Carries a full fuzz input built for an older `generator` to this one
-    /// with its meaning kept, as a seed's `derived_from` claims it was. Fails
-    /// by default: a harness that never changed its generator migrates
-    /// nothing.
+    /// with its meaning kept. Fails by default: a harness that never changed
+    /// its generator migrates nothing.
     fn migrate(_source: &[u8], generator: u32) -> Result<Vec<u8>, String> {
         Err(format!(
             "{} migrates no generator-{generator} input",
@@ -175,16 +189,67 @@ pub struct ScenarioFamily {
     pub name: &'static str,
     /// The bytes at the prefix's start that pick it.
     pub tag: Vec<u8>,
+    /// How many values of the byte after the tag pick distinct scenarios,
+    /// such as one fault each. 1 when that byte picks nothing. Only the
+    /// generator's cycle draws read it ([`DrawPolicy::Cycle`]).
+    ///
+    /// [`DrawPolicy::Cycle`]: crate::explore::generate::DrawPolicy::Cycle
+    pub variants: u16,
+    /// True if the family's draw composes the scenario from the bytes after
+    /// the tag: the adversary's actions, the node's limits or the links'
+    /// faults, rather than naming one planned scenario. The generator's free
+    /// draws write only free tags ([`DrawPolicy::Free`]), and the reach
+    /// report counts their runs as random.
+    ///
+    /// [`DrawPolicy::Free`]: crate::explore::generate::DrawPolicy::Free
+    pub free: bool,
 }
 
 impl ScenarioFamily {
-    /// The family `tag` picks, named `name`.
+    /// The family `tag` picks, named `name`, with one variant.
     pub fn new(name: &'static str, tag: impl Into<Vec<u8>>) -> Self {
         ScenarioFamily {
             name,
             tag: tag.into(),
+            variants: 1,
+            free: false,
         }
     }
+
+    /// The free family `tag` picks, named `name`: its draw composes the
+    /// scenario from the prefix's other bytes ([`ScenarioFamily::free`]).
+    pub fn free(name: &'static str, tag: impl Into<Vec<u8>>) -> Self {
+        ScenarioFamily {
+            free: true,
+            ..ScenarioFamily::new(name, tag)
+        }
+    }
+
+    /// This family, whose byte after the tag picks one of `variants`
+    /// scenarios, from 0.
+    pub fn with_variants(self, variants: usize) -> Self {
+        let variants = u16::try_from(variants)
+            .ok()
+            .filter(|variants| (1..=256).contains(variants))
+            .expect("one byte picks 1 to 256 variants");
+        ScenarioFamily { variants, ..self }
+    }
+}
+
+/// `source`, a full fuzz input whose scenario prefix was `old` bytes long,
+/// with the prefix widened to `new` bytes: zeros after the old prefix, then
+/// the Plan bytes. A harness that adds a longer free family to a short
+/// prefix migrates with it, since its old draws read only the first `old`
+/// bytes, and a missing byte already read as 0.
+pub fn widen_prefix(source: &[u8], old: usize, new: usize) -> Vec<u8> {
+    let at = old.min(source.len());
+    let (prefix, plan) = source.split_at(at);
+    let mut widened = prefix.to_vec();
+    if !plan.is_empty() {
+        widened.resize(new, 0);
+        widened.extend_from_slice(plan);
+    }
+    widened
 }
 
 /// Why a harness couldn't run a scenario.
@@ -259,8 +324,27 @@ pub fn run_steered<S: Subsystem>(
     sink: &mut dyn RecordSink,
     steer: Box<dyn Steer>,
 ) -> Result<(RunReport, Vec<u8>), HarnessError> {
+    let (run, bytes) = run_steered_keeping::<S>(scenario, prepared, input, sink, steer);
+    let report = run?;
+    Ok((
+        report,
+        bytes.expect("run_set_up sets the Sim up before it runs"),
+    ))
+}
+
+/// [`run_steered`], keeping the Plan bytes the steer recorded even when the
+/// run fails: a harness failure during or after the run keeps the choices
+/// made until then, which replay it. `None` if the harness never set the
+/// Sim up.
+pub(crate) fn run_steered_keeping<S: Subsystem>(
+    scenario: &S::Scenario,
+    prepared: S::Prepared,
+    input: PlanInput,
+    sink: &mut dyn RecordSink,
+    steer: Box<dyn Steer>,
+) -> (Result<RunReport, HarnessError>, Option<Vec<u8>>) {
     let mut steered = None;
-    let (report, ()) = run_set_up::<S, ()>(
+    let run = run_set_up::<S, ()>(
         scenario,
         prepared,
         input,
@@ -268,9 +352,9 @@ pub fn run_steered<S: Subsystem>(
         None,
         |sim| steered = Some(sim.steer(steer)),
         |_, _, _, _| (),
-    )?;
-    let steered = steered.expect("run_set_up sets the Sim up before it runs");
-    Ok((report, steered.bytes()))
+    )
+    .map(|(report, ())| report);
+    (run, steered.map(|steered| steered.bytes()))
 }
 
 /// [`run_prepared`], also returning what `read` takes from the harness and
@@ -302,6 +386,9 @@ fn run_set_up<S: Subsystem, T: 'static>(
     // and the checker's, so the two can't disagree (V12 F-299).
     let assumptions = S::assumptions(scenario);
     let config = limit_livelock(S::config(scenario), &assumptions);
+    // Before setup, so a datagram setup sends is hashed only if the run
+    // records its steps.
+    let _records_steps = crate::net::RecordsSteps::set(sink.wants_steps());
     let mut sim = Sim::new(config, input);
     set_up(&mut sim);
     let this = Rc::new(S::build(&mut sim, scenario, prepared));
@@ -427,7 +514,53 @@ pub(crate) fn registry<S: Subsystem>() -> Registry<S> {
         },
     ];
     properties.extend(S::properties());
+    let known = treated_as_known();
+    for property in &mut properties {
+        property.status = known_status(&known, property.id.as_str(), property.status);
+    }
     Registry::new(properties).unwrap_or_else(|error| panic!("{}: {error}", S::NAME))
+}
+
+/// The variable that names properties a run treats as `Known`, comma
+/// separated, each as `<id>` or `<id>=<issue>`, issue 0 when left out. An
+/// `Active` property it names records its violations and lets the run go
+/// on, as a `Known` one does, so a search can look past an open bug it
+/// keeps finding. A trace records each status, so replaying one needs the
+/// same value. Unset, every property keeps its own status.
+pub const KNOWN_VAR: &str = "ZAKURA_SIM_KNOWN";
+
+/// Property `id`'s status `status`, or `Known` at its issue if `known`,
+/// from [`treated_as_known`], names it and `status` is `Active`.
+pub(crate) fn known_status(known: &BTreeMap<String, u32>, id: &str, status: Status) -> Status {
+    match known.get(id) {
+        Some(&issue) if status == Status::Active => Status::Known { issue },
+        _ => status,
+    }
+}
+
+/// The properties [`KNOWN_VAR`] names, each with its issue.
+///
+/// # Panics
+///
+/// If an issue isn't a number, so a mistyped value can't pass silently.
+pub(crate) fn treated_as_known() -> BTreeMap<String, u32> {
+    let Ok(value) = std::env::var(KNOWN_VAR) else {
+        return BTreeMap::new();
+    };
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| match entry.split_once('=') {
+            Some((id, issue)) => (
+                id.to_owned(),
+                issue
+                    .parse()
+                    .unwrap_or_else(|_| panic!("{KNOWN_VAR}: `{issue}` isn't an issue number")),
+            ),
+            None => (entry.to_owned(), 0),
+        })
+        .collect()
 }
 
 /// Checks [`NO_TASK_PANIC`]: violated at a step where a task panicked.
@@ -471,6 +604,17 @@ fn registered<S: Subsystem>() -> Vec<PropertyRef> {
         .collect()
 }
 
+/// The ID of each property `S` checks that registers no trigger-history
+/// check, in report order.
+fn untriggered<S: Subsystem>() -> Vec<String> {
+    registry::<S>()
+        .properties()
+        .iter()
+        .filter(|property| property.witness.is_none())
+        .map(|property| property.id.to_string())
+        .collect()
+}
+
 /// A harness by name, without its type, so a trace's `meta.sim` can pick
 /// it.
 pub struct HarnessEntry {
@@ -500,21 +644,38 @@ pub struct HarnessEntry {
     pub properties: fn() -> Vec<PropertyRef>,
     /// [`witness_into`] on a serialized scenario.
     pub witness: WitnessFn,
+    /// The ID of each property that registers no trigger-history check, in
+    /// report order. The witness test judges such a property only as
+    /// applicable. A machine lists none, since its witness test checks the
+    /// machine's own reach instead.
+    pub untriggered: fn() -> Vec<String>,
     /// [`explore::run_bytes`]: a full fuzz input, the sink, and an extra
     /// checker.
     pub run_bytes: fn(&[u8], &mut dyn RecordSink, Option<&mut dyn Checker>) -> ExploreRun,
+    /// [`explore::run_steered_bytes`], for a harness the scheduler runs. A
+    /// machine has none: it makes no picks to steer.
+    pub run_steered_bytes: Option<SteeredRunFn>,
     /// [`Subsystem::accepts`].
     pub accepts: fn(&[u8]) -> bool,
     /// [`Subsystem::families`]. A machine has none.
     pub families: fn() -> Vec<ScenarioFamily>,
+    /// [`Subsystem::UNTAGGED_FREE`]. True for a machine, whose operation
+    /// tape draws any operation.
+    pub untagged_free: bool,
     /// [`Subsystem::migrate`].
     pub migrate: fn(&[u8], u32) -> Result<Vec<u8>, String>,
+    /// [`Subsystem::corpus`]. A machine has none.
+    pub corpus: fn() -> Vec<Vec<u8>>,
 }
 
 /// [`HarnessEntry::witness`]: the serialized scenario, the input, the
 /// property, the expectation, the expected co-violations and the sink.
 pub type WitnessFn =
     fn(&Value, PlanInput, &str, Expect, &[String], &mut dyn RecordSink) -> Result<(), WitnessError>;
+
+/// [`HarnessEntry::run_steered_bytes`]: a full fuzz input, the sink and the
+/// steer, returning the run and the input that replays it unsteered.
+pub type SteeredRunFn = fn(&[u8], &mut dyn RecordSink, Box<dyn Steer>) -> (ExploreRun, Vec<u8>);
 
 impl HarnessEntry {
     /// The scenario that the full fuzz `input`'s prefix decodes to.
@@ -575,10 +736,14 @@ pub const fn entry<S: Subsystem>() -> HarnessEntry {
         draw: draw_value::<S>,
         properties: registered::<S>,
         witness: witness_value::<S>,
+        untriggered: untriggered::<S>,
         run_bytes: explore::run_bytes::<S>,
+        run_steered_bytes: Some(explore::run_steered_bytes::<S>),
         accepts: S::accepts,
         families: S::families,
+        untagged_free: S::UNTAGGED_FREE,
         migrate: S::migrate,
+        corpus: S::corpus,
     }
 }
 
@@ -613,8 +778,12 @@ pub static HARNESSES: &[HarnessEntry] = &[
     entry::<block_sync::Storage>(),
     entry::<header_sync::HeaderWire>(),
     entry::<discovery_service::DiscoveryWire>(),
+    entry::<discovery_service::DiscoveryComposed>(),
+    entry::<discovery_service::DiscoverySpam>(),
     entry::<sync::SyncStorage>(),
     entry::<sync_wire::SyncWire>(),
+    entry::<sync_wire::SyncComposed>(),
+    entry::<tx_relay::TxRelayWire>(),
 ];
 
 /// The harness named `name`.

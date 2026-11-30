@@ -5,6 +5,8 @@
 //! The file holds one test, because it sets a process-wide variable.
 #![cfg(zakura_sim)]
 
+mod support;
+
 use std::{env, fs, path::Path};
 
 use serde_json::Value;
@@ -15,10 +17,6 @@ use zakura_sim::{
     witness::{witness, Expect, WitnessScenario},
     MemorySink, Plan,
 };
-
-/// The committed input that reaches discovery's lost-wakeup race
-/// (`tests/witness.rs` runs it).
-const INPUT: &[u8] = include_bytes!("fixtures/discovery-wait-complete.bin");
 
 /// Each record file in `dir`, parsed, in the order the process wrote them.
 fn records(dir: &Path) -> Vec<Value> {
@@ -36,10 +34,13 @@ fn records(dir: &Path) -> Vec<Value> {
 fn the_hook_writes_one_record_per_run_and_nothing_when_unset() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("records");
+    // The input reaches discovery's lost-wakeup race (`tests/witness.rs`
+    // runs it).
+    let input = support::discovery_inputs::wait_complete_input();
     let run = || {
         run_harness::<WaitComplete>(
             &Default::default(),
-            Plan::from_fuzz(INPUT),
+            Plan::from_fuzz(&input),
             &mut MemorySink::default(),
             None,
         )
@@ -62,7 +63,9 @@ fn the_hook_writes_one_record_per_run_and_nothing_when_unset() {
             .iter()
             .find(|report| report["property"] == WAIT_COMPLETE_WAKES)
             .unwrap();
-        assert_eq!(report["outcome"]["held"]["applicable"], 1);
+        // The listening node rests on its exchange budget after the wake,
+        // then again once it closes, and the property judges each rest.
+        assert_eq!(report["outcome"]["held"]["applicable"], 2);
         assert!(record["source"].is_string());
     }
 

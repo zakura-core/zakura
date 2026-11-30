@@ -19,6 +19,7 @@ pub(crate) async fn zakura_header_sync_driver_startup<State>(
     header_chain_authority: zakura_state::HeaderChainBodyEvidenceAuthority,
     network: &zakura_chain::parameters::Network,
     coordinator: &std::sync::Arc<super::SyncCoordinator>,
+    announcement_claims: zakura_consensus::AnnouncementClaims,
 ) -> Result<ZakuraHeaderSyncDriverStartup, Report>
 where
     State: Service<
@@ -130,7 +131,9 @@ where
             header_chain_authority,
             network.clone(),
             committed_snapshots,
+            announcement_claims,
         )),
+        body_claims: None,
     })
 }
 
@@ -324,17 +327,21 @@ pub(crate) struct HeaderChainServicePort<State, ReadState> {
     network: zakura_chain::parameters::Network,
     adapter_key: port::AdapterKey,
     selected_chain: tokio::sync::watch::Receiver<Option<zakura_header_chain::EngineSnapshot>>,
+    announcement_claims: zakura_consensus::AnnouncementClaims,
 }
 
 impl<State, ReadState> HeaderChainServicePort<State, ReadState> {
     /// Build the port over the state services. `selected_chain` is state's
-    /// committed snapshot watch, which [`Port::selected_chain`] hands out.
+    /// committed snapshot watch, which [`Port::selected_chain`] hands out. `announcement_claims`
+    /// receives a claim for each valid header applied just above the verified tip, unless its
+    /// table is full.
     pub(crate) fn new(
         state: State,
         read_state: ReadState,
         authority: zakura_state::HeaderChainBodyEvidenceAuthority,
         network: zakura_chain::parameters::Network,
         selected_chain: tokio::sync::watch::Receiver<Option<zakura_header_chain::EngineSnapshot>>,
+        announcement_claims: zakura_consensus::AnnouncementClaims,
     ) -> Self {
         Self {
             state,
@@ -343,6 +350,7 @@ impl<State, ReadState> HeaderChainServicePort<State, ReadState> {
             network,
             adapter_key: port::AdapterKey::new(),
             selected_chain,
+            announcement_claims,
         }
     }
 }
@@ -465,7 +473,19 @@ where
         let state = self.state.clone();
         let authority = self.authority.clone();
         let adapter_key = self.adapter_key.clone();
-        Box::pin(async move { apply_header_target(state, authority, adapter_key, target).await })
+        let announcement_claims = self.announcement_claims.clone();
+        let selected_chain = self.selected_chain.clone();
+        Box::pin(async move {
+            apply_header_target(
+                state,
+                authority,
+                adapter_key,
+                announcement_claims,
+                selected_chain,
+                target,
+            )
+            .await
+        })
     }
 
     fn selected_chain(
@@ -480,6 +500,126 @@ where
     ) -> HeaderChainFuture<'_, Result<port::SelectedChainMembership, PortError>> {
         let read_state = self.read_state.clone();
         Box::pin(async move { selected_chain_contains(read_state, hash).await })
+    }
+
+    fn header_validation_lease(
+        &self,
+        parent_hash: block::Hash,
+    ) -> HeaderChainFuture<'_, Result<Option<zakura_header_chain::ValidationLease>, PortError>>
+    {
+        let read_state = self.read_state.clone();
+        Box::pin(async move {
+            read_validation_lease(read_state, parent_hash)
+                .await
+                .map_err(|failure| {
+                    tracing::debug!(%parent_hash, %failure, "header validation lease read failed");
+                    PortError::Unavailable { source: None }
+                })
+        })
+    }
+
+    fn admit_exact_header(
+        &self,
+        header: Arc<block::Header>,
+        source: zakura_header_chain::SourceId,
+        session_id: u64,
+        request_id: std::num::NonZeroU64,
+    ) -> HeaderChainFuture<'_, Result<port::ExactHeaderAdmission, PortError>> {
+        let state = self.state.clone();
+        let read_state = self.read_state.clone();
+        let authority = self.authority.clone();
+        let adapter_key = self.adapter_key.clone();
+        let announcement_claims = self.announcement_claims.clone();
+        let selected_chain = self.selected_chain.clone();
+        Box::pin(async move {
+            let hash = header.hash();
+            // Coalesce by hash with header sync: a header already retained on
+            // the selected chain or a retained fork is admitted as known.
+            if let Ok(Some(lease)) = read_validation_lease(read_state.clone(), hash).await {
+                return Ok(already_known(&lease));
+            }
+
+            let parent_hash = header.previous_block_hash;
+            let parent_frontier = match read_validation_lease(read_state.clone(), parent_hash).await
+            {
+                Ok(Some(lease)) => lease.parent(),
+                Ok(None) => {
+                    return Ok(port::ExactHeaderAdmission::MissingParent { parent_hash });
+                }
+                Err(failure) => {
+                    tracing::debug!(target: "bpv1_stage", block_id = %hash, %parent_hash,
+                        ?failure, "exact_header_parent_read_failed");
+                    return Ok(port::ExactHeaderAdmission::LocalError);
+                }
+            };
+
+            let request = {
+                let selected = selected_chain.borrow();
+                let Some(snapshot) = selected.as_ref() else {
+                    tracing::debug!(target: "bpv1_stage", block_id = %hash,
+                        "exact_header_snapshot_missing");
+                    return Ok(port::ExactHeaderAdmission::LocalError);
+                };
+                port::PrepareHeaderTarget::exact_header(
+                    header,
+                    parent_frontier,
+                    snapshot,
+                    source,
+                    session_id,
+                    request_id,
+                )
+            };
+            let request = match request {
+                Ok(request) => request,
+                Err(admission) => {
+                    tracing::debug!(target: "bpv1_stage", block_id = %hash, ?admission,
+                        "exact_header_target_rejected");
+                    return Ok(admission);
+                }
+            };
+            let height = request.target.height;
+            let prepared =
+                match prepare_header_target(read_state.clone(), adapter_key.clone(), request).await
+                {
+                    Ok(prepared) => prepared,
+                    Err(error) => {
+                        tracing::debug!(target: "bpv1_stage", block_id = %hash, ?error,
+                            "exact_header_prepare_failed");
+                        return Ok(port::ExactHeaderAdmission::target_failure(&error));
+                    }
+                };
+
+            match apply_header_target(
+                state,
+                authority,
+                adapter_key,
+                announcement_claims,
+                selected_chain,
+                prepared,
+            )
+            .await
+            {
+                Ok(outcome) => {
+                    if let port::ApplyHeaderTargetOutcome::ResourceStalled(receipt) = &outcome {
+                        tracing::debug!(target: "bpv1_stage", block_id = %hash, ?receipt,
+                            "exact_header_apply_stalled");
+                    }
+                    Ok(port::ExactHeaderAdmission::applied(outcome, height))
+                }
+                Err(error) => match port::ExactHeaderAdmission::target_failure(&error) {
+                    // Re-check whether a concurrent admission retained `hash`.
+                    port::ExactHeaderAdmission::LocalError => {
+                        tracing::debug!(target: "bpv1_stage", block_id = %hash, ?error,
+                            "exact_header_apply_failed");
+                        match read_validation_lease(read_state, hash).await {
+                            Ok(Some(lease)) => Ok(already_known(&lease)),
+                            _ => Ok(port::ExactHeaderAdmission::LocalError),
+                        }
+                    }
+                    admission => Ok(admission),
+                },
+            }
+        })
     }
 }
 
@@ -584,6 +724,40 @@ fn classify_body_size_hint_failure(
         source,
         Some(Box::new(error)),
     )
+}
+
+/// Reads the validation lease anchored at `hash`, within the driver timeout.
+/// `Err` describes a failed or timed-out read.
+async fn read_validation_lease<ReadState>(
+    read_state: ReadState,
+    hash: block::Hash,
+) -> Result<Option<zakura_header_chain::ValidationLease>, String>
+where
+    ReadState: Service<
+            zakura_state::ReadRequest,
+            Response = zakura_state::ReadResponse,
+            Error = zakura_state::BoxError,
+        > + Send
+        + 'static,
+    ReadState::Future: Send + 'static,
+{
+    match tokio::time::timeout(
+        ZAKURA_HEADER_SYNC_DRIVER_TIMEOUT,
+        read_state.oneshot(zakura_state::ReadRequest::HeaderValidationLease { parent_hash: hash }),
+    )
+    .await
+    {
+        Ok(Ok(zakura_state::ReadResponse::HeaderValidationLease(lease))) => Ok(lease),
+        failure => Err(format!("{failure:?}")),
+    }
+}
+
+/// An exact header that state already retains.
+fn already_known(lease: &zakura_header_chain::ValidationLease) -> port::ExactHeaderAdmission {
+    port::ExactHeaderAdmission::Admitted {
+        height: lease.parent().height,
+        already_known: true,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -725,10 +899,16 @@ where
     ))
 }
 
+/// Applies a prepared header target to state's header chain.
+///
+/// Headers that state accepts just above the verified tip get a claim in `announcement_claims`, so
+/// their blocks keep the place in receipt order they had when this apply started.
 async fn apply_header_target<State>(
     state: State,
     authority: zakura_state::HeaderChainBodyEvidenceAuthority,
     adapter_key: port::AdapterKey,
+    announcement_claims: zakura_consensus::AnnouncementClaims,
+    selected_chain: tokio::sync::watch::Receiver<Option<zakura_header_chain::EngineSnapshot>>,
     target: port::PreparedHeaderTarget,
 ) -> port::ApplyHeaderTargetReply
 where
@@ -747,6 +927,10 @@ where
         ))
     })?;
     let (owner, source, target_tip_hash) = (insert.owner, insert.source, insert.target_tip_hash);
+    // Reserved before the wait on the state writer, so a body that reaches the verifier during
+    // that wait, the block's own or a rival's, is ranked by when this header arrived. Only the
+    // lab checks this ordering end to end; the claim API tests cover the reservation itself.
+    let claims = begin_announcement_claims(&announcement_claims, &selected_chain, &insert.batch);
     let prepared = authority.from_registered_header_attempt(insert);
     match wait_for_header_target_apply(
         owner,
@@ -757,7 +941,16 @@ where
         Ok(zakura_state::Response::HeaderChainInsertApplied(
             zakura_header_chain::ApplyResult::Committed
             | zakura_header_chain::ApplyResult::NoChange(_),
-        )) => Ok(port::ApplyHeaderTargetOutcome::Applied),
+        )) => {
+            // State has now checked the contextual difficulty and time rules, the last header
+            // rules, so the claims are kept. NoChange includes a header the chain evicted at
+            // once, whose claim then holds a table slot until the tip passes it. Any other
+            // outcome removes the claims.
+            if let Some(claims) = claims {
+                claims.commit();
+            }
+            Ok(port::ApplyHeaderTargetOutcome::Applied)
+        }
         Ok(zakura_state::Response::HeaderChainInsertApplied(
             zakura_header_chain::ApplyResult::ResourceStalled(receipt),
         )) => Ok(port::ApplyHeaderTargetOutcome::ResourceStalled(receipt)),
@@ -782,6 +975,31 @@ where
             target_tip_hash,
         )),
     }
+}
+
+/// Reserves a place in receipt order for each header of `batch` that is valid now and just
+/// above the verified tip.
+///
+/// Returns `None` until state has published a header-chain snapshot, because the verified tip
+/// is unknown before that.
+fn begin_announcement_claims(
+    announcement_claims: &zakura_consensus::AnnouncementClaims,
+    selected_chain: &tokio::sync::watch::Receiver<Option<zakura_header_chain::EngineSnapshot>>,
+    batch: &zakura_header_chain::PreparedHeaderBatch,
+) -> Option<zakura_consensus::PendingClaims> {
+    let verified_tip = selected_chain
+        .borrow()
+        .as_ref()?
+        .frontiers
+        .verified_best
+        .height;
+    // A header deferred for its future timestamp is not valid yet, so it gets no claim.
+    let valid_now = batch
+        .headers()
+        .iter()
+        .filter(|header| header.validation == zakura_header_chain::HeaderValidationState::Valid)
+        .map(|header| (header.hash, header.height));
+    Some(announcement_claims.begin(valid_now, verified_tip))
 }
 
 /// Classify state's refusal of a prepared header target.
@@ -1978,6 +2196,101 @@ mod tests {
         }
         let restart = classify("header-chain writer exited".into());
         assert!(!restart.is_automatic_header_peer_fault());
+    }
+
+    /// The headers a peer serves on the Regtest genesis block, and the port that admits them
+    /// over real state, whose verified tip is genesis.
+    async fn claiming_port() -> (
+        engine_comparison::ProductionState,
+        Arc<dyn Port>,
+        zakura_storage::header::fixture::HeaderFixture,
+    ) {
+        let state = engine_comparison::ProductionState::start().await;
+        let port = state.port();
+        (
+            state,
+            port,
+            zakura_storage::header::fixture::HeaderFixture::regtest(),
+        )
+    }
+
+    #[tokio::test]
+    async fn applied_headers_just_above_the_verified_tip_are_claimed() {
+        let (state, port, fixture) = claiming_port().await;
+        let anchor = fixture.anchor();
+
+        // A batch that reaches past the tip, as catch-up delivers.
+        let near = engine_comparison::admit(&*port, anchor, &fixture.extend(anchor, 5, 0), 1).await;
+        let claimed: Vec<_> = near
+            .iter()
+            .filter(|header| state.announcement_claims.is_claimed(header.hash))
+            .map(|header| header.height)
+            .collect();
+        assert_eq!(claimed, [block::Height(1), block::Height(2)]);
+
+        // A batch that starts far above the tip gets no claim at all.
+        let far =
+            engine_comparison::admit(&*port, near[4], &fixture.extend(near[4], 3, 0), 2).await;
+        assert!(far
+            .iter()
+            .all(|header| !state.announcement_claims.is_claimed(header.hash)));
+    }
+
+    #[tokio::test]
+    async fn a_header_that_state_refuses_at_apply_is_not_claimed() {
+        let (state, port, fixture) = claiming_port().await;
+        let anchor = fixture.anchor();
+
+        // The header passes every context-free rule, but its time is not after the median time
+        // of its ancestors, which only state can check.
+        let mut header = *fixture.extend(anchor, 1, 0)[0];
+        header.time = fixture.genesis_header().time - chrono::Duration::seconds(1);
+        let header = Arc::new(header);
+        let request = fixture.target_request(
+            &engine_comparison::snapshot(&*port),
+            anchor,
+            std::slice::from_ref(&header),
+            1,
+        );
+        let prepared = port
+            .prepare_header_target(request)
+            .await
+            .expect("the header passes context-free validation");
+        let refused = port
+            .apply_header_target(prepared)
+            .await
+            .expect_err("state refuses a header that fails contextual validation");
+
+        assert_eq!(
+            refused.category,
+            zakura_header_chain::ErrorCategory::InvalidHeader
+        );
+        assert!(!state.announcement_claims.is_claimed(header.hash()));
+    }
+
+    #[tokio::test]
+    async fn a_header_deferred_for_its_future_timestamp_is_not_claimed() {
+        let (state, port, fixture) = claiming_port().await;
+        let anchor = fixture.anchor();
+
+        let mut header = *fixture.extend(anchor, 1, 0)[0];
+        header.time = chrono::Utc::now() + chrono::Duration::hours(3);
+        let header = Arc::new(header);
+        let request = fixture.target_request(
+            &engine_comparison::snapshot(&*port),
+            anchor,
+            std::slice::from_ref(&header),
+            1,
+        );
+        let prepared = port
+            .prepare_header_target(request)
+            .await
+            .expect("a future header passes context-free validation");
+        port.apply_header_target(prepared)
+            .await
+            .expect("state admits a future header as deferred");
+
+        assert!(!state.announcement_claims.is_claimed(header.hash()));
     }
 
     #[test]

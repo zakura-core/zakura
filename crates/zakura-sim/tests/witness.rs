@@ -2,25 +2,33 @@
 //! witness test fails.
 #![cfg(zakura_sim)]
 
+mod support;
+
 use std::time::Duration;
 
 use zakura_rt::time::sleep;
 use zakura_sim::{
-    domain::discovery::WAIT_COMPLETE_WAKES,
-    harness::{self, discovery::WaitComplete, Subsystem},
+    check::after_step,
+    domain::discovery::{WaitState, WAIT_COMPLETE_WAKES},
+    harness::{
+        self,
+        discovery::{run_config, spawn, WaitComplete},
+        Subsystem,
+    },
     property::{
         HasView, Kind, Pending, Property, PropertyId, Source, Sources, Status, TriggerHistory,
         Verdict,
     },
     witness::{check_witness, witness, Expect, WitnessError, WitnessScenario},
-    NaReason, Observation, ObservationLog, Plan, PlanChoice, PlanInput, PropertyOutcome, RunConfig,
-    Sim,
+    MemorySink, NaReason, Observation, ObservationLog, Plan, PlanChoice, PlanInput,
+    PropertyOutcome, Record, RunConfig, Sim,
 };
 
-/// The committed input that holds discovery's source back at its
-/// `notified` until the sink has run all three marks (`tests/discovery.rs`
-/// builds it).
-const INPUT: &[u8] = include_bytes!("fixtures/discovery-wait-complete.bin");
+/// The input that holds discovery's source back at its `notified` until
+/// the sink has run all three marks.
+fn input() -> Vec<u8> {
+    support::discovery_inputs::wait_complete_input()
+}
 
 /// S4.7's scenario under `input`.
 fn lost_wakeup(input: PlanInput) -> WitnessScenario<WaitComplete> {
@@ -38,25 +46,54 @@ fn lost_wakeup(input: PlanInput) -> WitnessScenario<WaitComplete> {
 #[test]
 fn discovery_wait_complete_lost_wakeup() {
     check_witness(
-        lost_wakeup(Plan::from_fuzz(INPUT)),
+        lost_wakeup(Plan::from_fuzz(&input())),
         WAIT_COMPLETE_WAKES,
         Expect::Holds,
     );
 }
 
-/// The byte of [`INPUT`] that picks the sink's first step of the final
-/// mark. Each later byte picks between the sink and the source, and 1 picks
-/// the source.
-const FINAL_MARK_STARTS: usize = 147;
+/// The byte of [`input`] that picks the sink's first step of the final
+/// mark: the step that lands the final record or runs the final notify,
+/// whichever comes first. Each later byte picks between the sink and the
+/// source, and 1 picks the source.
+///
+/// A run of [`input`] finds the byte, so a change to the steps before the
+/// final mark doesn't move the test off it.
+fn final_mark_starts() -> usize {
+    let input = input();
+    let mut starts = None;
+    let mut find = after_step(|cx| {
+        if starts.is_none() {
+            let state = WaitState::of(cx.log.entries());
+            if state.all_recorded() || state.all_marked() {
+                starts = Some(cx.step);
+            }
+        }
+        None
+    });
+    let mut sim = Sim::new(run_config(), Plan::from_fuzz(&input));
+    spawn(&mut sim);
+    let mut sink = MemorySink::default();
+    sim.run(&mut find, &mut sink);
+    drop(find);
+    let step = starts.expect("the input runs the final mark");
+    sink.records
+        .iter()
+        .find_map(|record| match record {
+            Record::Step(record) if record.step == step => record.offset,
+            _ => None,
+        })
+        .expect("a byte picks the final mark's first step")
+}
 
-/// S4.7's sink side: [`INPUT`] up to the sink's first step of the final
+/// S4.7's sink side: [`input`] up to the sink's first step of the final
 /// mark, then four picks of the source. The source's check lands while the
 /// final mark is half done. The sink records before it notifies, so the
 /// check passes. A sink that notifies first strands the source: its check
 /// fails, and its next `Notified` comes after the last notify.
 #[test]
 fn discovery_wait_complete_check_inside_final_mark() {
-    let mut input = INPUT[..=FINAL_MARK_STARTS].to_vec();
+    let mut input = input()[..=final_mark_starts()].to_vec();
     input.extend([1; 4]);
     check_witness(
         lost_wakeup(Plan::from_fuzz(&input)),
@@ -70,12 +107,14 @@ fn discovery_wait_complete_check_inside_final_mark() {
 fn violated_witness_fails_while_fixed() {
     assert_eq!(
         witness(
-            lost_wakeup(Plan::from_fuzz(INPUT)),
+            lost_wakeup(Plan::from_fuzz(&input())),
             WAIT_COMPLETE_WAKES,
             Expect::Violated
         ),
+        // Judged at two rests: while the listening node waits out its
+        // exchange budget, and after it closes.
         Err(WitnessError::Outcome(PropertyOutcome::Held {
-            applicable: 1
+            applicable: 2
         }))
     );
 }
@@ -117,7 +156,7 @@ fn harness_end_fails() {
 fn unregistered_property_fails() {
     assert_eq!(
         witness(
-            lost_wakeup(Plan::from_fuzz(INPUT)),
+            lost_wakeup(Plan::from_fuzz(&input())),
             "discovery/no-such-property",
             Expect::Holds
         ),
@@ -410,7 +449,7 @@ fn recorded_witness_judges_its_own_trace() {
 
     let (trace, result) = harness::record_witness(
         entry,
-        harness::RecordInput::Input(INPUT),
+        harness::RecordInput::Input(&input()),
         &dir.path().join("holds"),
         WAIT_COMPLETE_WAKES,
         Expect::Holds,
@@ -422,24 +461,25 @@ fn recorded_witness_judges_its_own_trace() {
 
     let (trace, result) = harness::record_witness(
         entry,
-        harness::RecordInput::Input(INPUT),
+        harness::RecordInput::Input(&input()),
         &dir.path().join("violated"),
         WAIT_COMPLETE_WAKES,
         Expect::Violated,
         &[],
     )
     .expect("a failed witness test still writes its trace");
+    // Judged at both rests, as in `violated_witness_fails_while_fixed`.
     assert_eq!(
         result,
         Err(WitnessError::Outcome(PropertyOutcome::Held {
-            applicable: 1
+            applicable: 2
         }))
     );
     assert!(trace.end.is_some());
 
     let error = harness::record_witness(
         entry,
-        harness::RecordInput::Input(INPUT),
+        harness::RecordInput::Input(&input()),
         &dir.path().join("unregistered"),
         "discovery/no-such-property",
         Expect::Holds,

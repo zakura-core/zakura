@@ -159,8 +159,9 @@ impl EnginePort {
             HeaderChainEngine::from_audited_state(graph, metadata, vec![anchor], vec![anchor], [])
                 .expect("a one-node engine is coherent");
         // Production mirrors the current snapshot as soon as it attaches.
-        let (selected, _) = watch::channel(Some(engine.snapshot()));
-        let views = ViewPublisher::new(engine.snapshot());
+        let view = engine.committed_view();
+        let (selected, _) = watch::channel(Some(view.snapshot.clone()));
+        let views = ViewPublisher::new(view);
         EnginePort {
             key: AdapterKey::new(),
             config,
@@ -243,6 +244,12 @@ impl EnginePort {
     }
 
     /// Locks full state. Only a holder of the engine lock may take it.
+    ///
+    /// Bind the guard to a local declared after the engine guard, so it
+    /// drops first. Left as a block's tail temporary, it outlives the engine
+    /// guard, whose drop is a preemption point. A task the scheduler runs
+    /// there takes the engine lock and blocks the run's only thread on this
+    /// std lock. [`Self::views`] has the same rule.
     fn full_state(&self) -> StdMutexGuard<'_, VerifiedChain> {
         self.full_state
             .lock()
@@ -895,7 +902,6 @@ impl EnginePort {
                 None => ApplyHeaderTargetOutcome::Applied,
             });
         }
-        let after = transition.snapshot_after_commit().clone();
         // A stalled transition publishes no hint changes.
         let hints = if stalled.is_none() {
             hint_hashes(&engine, transition.change_set())
@@ -906,7 +912,7 @@ impl EnginePort {
             .install_committed_transition(transition)
             .map_err(|error| local_resource(owner, Some(Box::new(error))))?;
         let updates = hint_updates(&engine, hints);
-        self.publish_locked(after, effect, updates);
+        self.publish_locked(engine.committed_view(), effect, updates);
         drop(engine);
         Ok(match stalled {
             Some(receipt) => ApplyHeaderTargetOutcome::ResourceStalled(receipt),
@@ -1091,19 +1097,16 @@ impl EnginePort {
     /// meet only each other here, and park.
     fn publish_locked(
         &self,
-        snapshot: EngineSnapshot,
+        view: CommittedHeaderChainView,
         effect: TransitionEffect,
         updates: Vec<(block::Height, block::Hash, BodySizeHint)>,
     ) -> CommittedHeaderChainView {
         let (view, views) = {
             let mut publisher = self.views();
-            (
-                publisher.next(snapshot.clone(), effect, updates),
-                publisher.sender(),
-            )
+            (publisher.next(view, effect, updates), publisher.sender())
         };
         if let Some(selected) = self.selected_sender() {
-            selected.send_replace(Some(self.published(snapshot)));
+            selected.send_replace(Some(self.published(view.snapshot.clone())));
         }
         if let Some(views) = views {
             views.send_replace(Some(view.clone()));
@@ -1249,6 +1252,90 @@ impl Port for EnginePort {
         hash: block::Hash,
     ) -> HeaderChainFuture<'_, Result<SelectedChainMembership, PortError>> {
         self.run_on_poll(HeaderRequest::SelectedChainContains { hash })
+    }
+
+    fn header_validation_lease(
+        &self,
+        parent_hash: block::Hash,
+    ) -> HeaderChainFuture<'_, Result<Option<ValidationLease>, PortError>> {
+        Box::pin(async move {
+            let engine = self.engine();
+            self.validation_lease(&engine, parent_hash)
+                .map_err(unavailable)
+        })
+    }
+
+    fn admit_exact_header(
+        &self,
+        header: Arc<block::Header>,
+        source: SourceId,
+        session_id: u64,
+        request_id: std::num::NonZeroU64,
+    ) -> HeaderChainFuture<
+        '_,
+        Result<zakura_node_services::header_chain::ExactHeaderAdmission, PortError>,
+    > {
+        Box::pin(async move {
+            use zakura_node_services::header_chain::ExactHeaderAdmission;
+
+            let hash = header.hash();
+            // Coalesce by hash with header sync: already-retained headers (selected
+            // chain OR retained fork) succeed without re-validating.
+            let (parent_frontier, snapshot) = {
+                let engine = self.engine();
+                if let Some(node) = engine.graph().header_node(hash) {
+                    return Ok(ExactHeaderAdmission::Admitted {
+                        height: node.height,
+                        already_known: true,
+                    });
+                }
+                let Some(parent) = engine.graph().header_node(header.previous_block_hash) else {
+                    return Ok(ExactHeaderAdmission::MissingParent {
+                        parent_hash: header.previous_block_hash,
+                    });
+                };
+                (
+                    zakura_header_chain::Frontier::new(parent.height, parent.hash),
+                    engine.snapshot(),
+                )
+            };
+
+            let request = match PrepareHeaderTarget::exact_header(
+                header,
+                parent_frontier,
+                &snapshot,
+                source,
+                session_id,
+                request_id,
+            ) {
+                Ok(request) => request,
+                Err(admission) => return Ok(admission),
+            };
+            let height = request.target.height;
+            let prepared = match self.prepare(request) {
+                Ok(prepared) => prepared,
+                Err(error) => return Ok(ExactHeaderAdmission::target_failure(&error)),
+            };
+
+            match self.apply(prepared) {
+                Ok(outcome) => Ok(ExactHeaderAdmission::applied(outcome, height)),
+                Err(error) => match ExactHeaderAdmission::target_failure(&error) {
+                    // Re-check whether a concurrent admission retained `hash`.
+                    ExactHeaderAdmission::LocalError => {
+                        let engine = self.engine();
+                        if let Some(node) = engine.graph().header_node(hash) {
+                            Ok(ExactHeaderAdmission::Admitted {
+                                height: node.height,
+                                already_known: true,
+                            })
+                        } else {
+                            Ok(ExactHeaderAdmission::LocalError)
+                        }
+                    }
+                    admission => Ok(admission),
+                },
+            }
+        })
     }
 }
 

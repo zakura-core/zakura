@@ -1065,7 +1065,7 @@ async fn sync_checkpoints_local() -> Result<()> {
         .spawn_child(args!["start"])?
         .with_timeout(LARGE_CHECKPOINT_TIMEOUT);
     let producer_rpc_addr = read_listen_addr_from_logs(&mut producer, OPENED_RPC_ENDPOINT_MSG)?;
-    producer.expect_stdout_line_matches("activating mempool")?;
+    producer.expect_stdout_line_matches("mempool activated")?;
 
     let producer_rpc =
         RpcRequestClient::new_with_timeout(producer_rpc_addr, Duration::from_secs(15 * 60));
@@ -2353,7 +2353,7 @@ async fn rejected_block_does_not_reject_same_hash_block_children() -> Result<()>
         .spawn_child(args!["start"])?
         .with_timeout(EXTENDED_LAUNCH_DELAY);
     let rpc_address = read_listen_addr_from_logs(&mut block_builder, OPENED_RPC_ENDPOINT_MSG)?;
-    block_builder.expect_stdout_line_matches("activating mempool")?;
+    block_builder.expect_stdout_line_matches("mempool activated")?;
 
     let client = RpcRequestClient::new(rpc_address);
     let mut blocks = Vec::new();
@@ -2373,7 +2373,7 @@ async fn rejected_block_does_not_reject_same_hash_block_children() -> Result<()>
         .spawn_child(args!["start"])?
         .with_timeout(EXTENDED_LAUNCH_DELAY);
     let rpc_address = read_listen_addr_from_logs(&mut zakurad, OPENED_RPC_ENDPOINT_MSG)?;
-    zakurad.expect_stdout_line_matches("activating mempool")?;
+    zakurad.expect_stdout_line_matches("mempool activated")?;
 
     let client = RpcRequestClient::new(rpc_address);
     client.submit_block(blocks[0].clone()).await?;
@@ -2479,7 +2479,7 @@ async fn getrawtransaction_confirmations_include_non_finalized_blocks() -> Resul
         .spawn_child(args!["start"])?;
     let rpc_address = read_listen_addr_from_logs(&mut zakurad, OPENED_RPC_ENDPOINT_MSG)?;
 
-    zakurad.expect_stdout_line_matches("activating mempool")?;
+    zakurad.expect_stdout_line_matches("mempool activated")?;
 
     let client = RpcRequestClient::new(rpc_address);
     client.generate(1).await?;
@@ -2514,7 +2514,7 @@ async fn getrawtransaction_confirmations_include_non_finalized_blocks() -> Resul
         .spawn_child(args!["start"])?;
     let rpc_address = read_listen_addr_from_logs(&mut zakurad, OPENED_RPC_ENDPOINT_MSG)?;
 
-    zakurad.expect_stdout_line_matches("activating mempool")?;
+    zakurad.expect_stdout_line_matches("mempool activated")?;
 
     let client = RpcRequestClient::new(rpc_address);
     client
@@ -2604,7 +2604,7 @@ async fn pruned_storage_mode_prunes_during_regtest_sync() -> Result<()> {
         .take()
         .expect("zakurad should have a test directory");
 
-    zakurad.expect_stdout_line_matches("activating mempool")?;
+    zakurad.expect_stdout_line_matches("mempool activated")?;
 
     let client = RpcRequestClient::new(rpc_address);
 
@@ -2687,8 +2687,8 @@ async fn startup_upgrades_previous_database_and_records_finalized_height() -> Re
 }
 
 #[tokio::test]
-async fn regtest_coinbase() -> Result<()> {
-    common::coinbase::regtest_coinbase().await
+async fn regtest_coinbase_names_the_gateway() -> Result<()> {
+    common::coinbase::regtest_coinbase_names_the_gateway().await
 }
 
 #[cfg(feature = "indexer-rpc")]
@@ -3200,6 +3200,7 @@ async fn nu6_funding_streams_and_coinbase_balance() -> Result<()> {
         &miner_params,
         Amount::zero(),
         None,
+        None,
     )
     .expect("coinbase transaction should be valid under the given parameters");
 
@@ -3266,6 +3267,7 @@ async fn nu6_funding_streams_and_coinbase_balance() -> Result<()> {
         Height(block_template.height()),
         &miner_params,
         Amount::zero(),
+        None,
         None,
     )
     .expect("coinbase transaction should be valid under the given parameters");
@@ -3498,7 +3500,7 @@ async fn invalidate_and_reconsider_block() -> Result<()> {
         .spawn_child(args!["start"])?
         .with_timeout(EXTENDED_LAUNCH_DELAY);
     let rpc_address = read_listen_addr_from_logs(&mut child, OPENED_RPC_ENDPOINT_MSG)?;
-    child.expect_stdout_line_matches("activating mempool")?;
+    child.expect_stdout_line_matches("mempool activated")?;
 
     let rpc_client = RpcRequestClient::new(rpc_address);
     let mut blocks = Vec::new();
@@ -3584,7 +3586,7 @@ async fn precious_block_prefers_equal_work_siblings() -> Result<()> {
         .spawn_child(args!["start"])?
         .with_timeout(EXTENDED_LAUNCH_DELAY);
     let rpc_address = read_listen_addr_from_logs(&mut child, OPENED_RPC_ENDPOINT_MSG)?;
-    child.expect_stdout_line_matches("activating mempool")?;
+    child.expect_stdout_line_matches("mempool activated")?;
     let rpc_client = RpcRequestClient::new(rpc_address);
     rpc_client.generate(2).await?;
 
@@ -3673,7 +3675,7 @@ async fn restores_non_finalized_state_and_commits_new_blocks() -> Result<()> {
     let rpc_client = RpcRequestClient::new(rpc_address);
     child.expect_stdout_line_matches("verified final checkpoint")?;
     wake_debug_mempool(&rpc_client).await?;
-    child.expect_stdout_line_matches("activating mempool")?;
+    child.expect_stdout_line_matches("mempool activated")?;
     let generated_block_hashes = rpc_client.generate(INITIAL_NON_FINALIZED_BLOCKS).await?;
 
     child.kill(true)?;
@@ -3715,7 +3717,7 @@ async fn restores_non_finalized_state_and_commits_new_blocks() -> Result<()> {
 
     tracing::info!("checking that Zakura can commit blocks after restoring non-finalized state");
     wake_debug_mempool(&rpc_client).await?;
-    child.expect_stdout_line_matches("activating mempool")?;
+    child.expect_stdout_line_matches("mempool activated")?;
     rpc_client
         .generate(1)
         .await
@@ -3786,7 +3788,7 @@ async fn restores_non_finalized_state_and_commits_new_blocks() -> Result<()> {
     // after checkpoint verification.
 
     wake_debug_mempool(&rpc_client).await?;
-    child.expect_stdout_line_matches("activating mempool")?;
+    child.expect_stdout_line_matches("mempool activated")?;
     rpc_client
         .generate(1)
         .await
@@ -3815,7 +3817,7 @@ async fn restores_non_finalized_state_and_commits_new_blocks() -> Result<()> {
 
     tracing::info!("checking that Zakura commits blocks with empty non-finalized state");
     wake_debug_mempool(&rpc_client).await?;
-    child.expect_stdout_line_matches("activating mempool")?;
+    child.expect_stdout_line_matches("mempool activated")?;
     rpc_client
         .generate(1)
         .await
@@ -4240,6 +4242,26 @@ async fn zcashd_compat_transparent_tx_confirms() -> Result<()> {
     common::zcashd_compat::tx_flow::transparent_tx_confirms().await
 }
 
+/// Submits a signed parent and child through Zakura, then mines them.
+///
+/// See [`common::zcashd_compat::tx_flow::parent_and_child`] for details.
+#[tokio::test]
+#[ignore]
+async fn zcashd_compat_parent_and_child_submitted_to_zakura() -> Result<()> {
+    use common::zcashd_compat::tx_flow::{parent_and_child, SubmitPath};
+    parent_and_child(SubmitPath::Zakura).await
+}
+
+/// Has zcashd advertise a signed parent and child to Zakura, then mines them.
+///
+/// See [`common::zcashd_compat::tx_flow::parent_and_child`] for details.
+#[tokio::test]
+#[ignore]
+async fn zcashd_compat_parent_and_child_advertised_by_zcashd() -> Result<()> {
+    use common::zcashd_compat::tx_flow::{parent_and_child, SubmitPath};
+    parent_and_child(SubmitPath::ZcashdAdvert).await
+}
+
 /// Verifies that zakurad shuts down cleanly while supervising a running zcashd.
 ///
 /// See [`common::zcashd_compat::resilience::zakurad_clean_shutdown`] for details.
@@ -4367,4 +4389,102 @@ async fn zcashd_compat_reorg_context_zakura_tip_behind_recovers() -> Result<()> 
 #[cfg(unix)]
 async fn zcashd_compat_reorg_churn() -> Result<()> {
     common::zcashd_compat::reorg::churn().await
+}
+
+/// Startup survives every way a default seed's retired v2 node ID can reach the config:
+/// a file zakurad rewrites, a file it cannot rewrite, and an environment override. In
+/// each case the node keeps running until it is killed.
+#[test]
+fn retired_seed_ids_never_stop_startup() -> Result<()> {
+    use std::{fs, io::Write as _, process::Stdio};
+
+    use tempfile::TempDir;
+    use zakura_test::command::{test_cmd, CommandExt as _};
+
+    let _init_guard = zakura_test::init();
+    // asia-0's p2p-v2/3 and p2p-v2/5 node IDs.
+    let retired = "1398f62c6d1a457c51ba6a4b5f3dbd2f69fca93216218dc8997e416bd17d93ca";
+    let current = "078a60720f0d474743a51674b152f49f575704a77905c16475683cff9d18f246";
+    let retired_entry = format!("{retired}@127.0.0.1:1");
+    let rewritten = regex::escape("rewrote default seeds' retired node IDs");
+    let not_rewritten = regex::escape("could not rewrite the config file");
+    let warning = regex::escape("names a default seed by its p2p-v2/3 node ID");
+
+    // Runs `start` with `env` and waits for lines matching each of `expected` in order.
+    // The replacement logs before "Starting zakurad", so its lines come first. Killing the
+    // node then shows it was still running. Returns the matched lines.
+    let start = |dir: &TempDir, env: &[(&str, &str)], expected: &[&str]| -> Result<Vec<String>> {
+        let config_path = dir.path().join("zakura.toml");
+        let mut command = test_cmd(&common::zakurad_exe_path(), dir.path())?;
+        command
+            .args([
+                "-c",
+                config_path.to_str().expect("temp path is Unicode"),
+                "start",
+            ])
+            .envs(env.iter().copied())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command
+            .spawn2(dir, common::zakurad_exe_path())?
+            .with_timeout(EXTENDED_LAUNCH_DELAY);
+        let matched = expected
+            .iter()
+            .map(|regex| child.expect_stdout_line_matches(*regex))
+            .collect::<Result<Vec<_>>>()?;
+        child.kill(false)?;
+        child
+            .wait_with_output()?
+            .assert_failure()?
+            .assert_was_killed()?;
+        Ok(matched)
+    };
+
+    // A file with a retired ID is rewritten in place, and nothing is left to warn about.
+    let mut config = default_test_config(&Mainnet);
+    config.network.zakura.bootstrap_peers = vec![retired_entry.clone()];
+    let dir = testdir()?.with_config(&mut config)?;
+    let matched = start(
+        &dir,
+        &[],
+        &[rewritten.as_str(), &format!("{warning}|Starting zakurad")],
+    )?;
+    assert!(matched[1].contains("Starting zakurad"), "{}", matched[1]);
+    let file = fs::read_to_string(dir.path().join("zakura.toml"))?;
+    assert!(file.contains(current) && !file.contains(retired), "{file}");
+
+    // A file the rewrite cannot read as UTF-8 still loads, since the loader is lossy.
+    // Startup warns, leaves the file alone and dials the current ID.
+    let dir = testdir()?.with_config(&mut config)?;
+    let config_path = dir.path().join("zakura.toml");
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&config_path)?
+        .write_all(b"# not UTF-8: \xff\n")?;
+    let before = fs::read(&config_path)?;
+    start(
+        &dir,
+        &[],
+        &[not_rewritten.as_str(), warning.as_str(), "Starting zakurad"],
+    )?;
+    assert_eq!(fs::read(&config_path)?, before, "the file is left alone");
+
+    // An environment override is not in the file, so only the loaded config changes. The
+    // file lists a current seed, and the override replaces that entry.
+    let mut config = default_test_config(&Mainnet);
+    config.network.zakura.bootstrap_peers = vec![format!("{current}@127.0.0.1:1")];
+    let dir = testdir()?.with_config(&mut config)?;
+    let config_path = dir.path().join("zakura.toml");
+    let before = fs::read(&config_path)?;
+    start(
+        &dir,
+        &[(
+            "ZAKURA_NETWORK__ZAKURA__BOOTSTRAP_PEERS[0]",
+            retired_entry.as_str(),
+        )],
+        &[warning.as_str(), "Starting zakurad"],
+    )?;
+    assert_eq!(fs::read(&config_path)?, before, "the file is left alone");
+
+    Ok(())
 }

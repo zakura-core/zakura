@@ -42,6 +42,7 @@ pub mod handshake;
 pub mod honest;
 pub mod limit;
 mod stage;
+pub mod tx_relay;
 
 use std::{
     cell::{Cell, RefCell},
@@ -109,6 +110,12 @@ const REDIAL_SETTLE: Duration = Duration::from_secs(10);
 /// How long an [`PeerAction::Open`] waits for the node to refuse the stream.
 const REFUSAL_WAIT: Duration = Duration::from_secs(10);
 
+/// How long a dialing peer whose control handshake failed waits for the
+/// node's connection close to land before it reads the close's code. The
+/// refusal can end the peer's control-stream read before the peer's
+/// endpoint takes the close, which a later datagram carries.
+const CLOSE_WAIT: Duration = Duration::from_secs(1);
+
 /// The address peer `index` binds for its `dial`-th connection, from 0:
 /// `10.<index + 1>.0.<dial + 1>:4000`. A listening peer binds its first.
 /// So every connection incarnation has its own 4-tuple.
@@ -126,7 +133,28 @@ pub fn peer_addr(index: usize, dial: usize) -> SocketAddr {
     SocketAddr::from((Ipv4Addr::new(10, octet(index), 0, octet(dial)), 4000))
 }
 
-/// The peer that binds `addr`, by index, if [`peer_addr`] gives it.
+/// The globally routable address a [`PeerSpec::public`] peer `index` binds
+/// for its `dial`-th connection: `11.<index + 1>.0.<dial + 1>:4000`.
+/// Production's discovery dials and samples a record only if each of its
+/// addresses is globally routable, which [`peer_addr`]'s RFC 1918 range
+/// isn't (#2267).
+///
+/// # Panics
+///
+/// If `index` or `dial` is past 253, which no scenario reaches.
+pub fn public_peer_addr(index: usize, dial: usize) -> SocketAddr {
+    let SocketAddr::V4(private) = peer_addr(index, dial) else {
+        unreachable!("peer_addr gives IPv4 addresses")
+    };
+    let [_, index, zero, dial] = private.ip().octets();
+    SocketAddr::from((Ipv4Addr::new(PUBLIC_OCTET, index, zero, dial), 4000))
+}
+
+/// The first octet of [`public_peer_addr`]'s range.
+const PUBLIC_OCTET: u8 = 11;
+
+/// The peer that binds `addr`, by index, if [`peer_addr`] or
+/// [`public_peer_addr`] gives it.
 pub fn peer_of(addr: SocketAddr) -> Option<usize> {
     if addr.port() >= 4001 {
         return Some(usize::from((addr.port() - 4001) % 256));
@@ -134,9 +162,13 @@ pub fn peer_of(addr: SocketAddr) -> Option<usize> {
     let SocketAddr::V4(v4) = addr else {
         return None;
     };
-    let [ten, index, zero, dial] = v4.ip().octets();
+    let [first, index, zero, dial] = v4.ip().octets();
     let given = |octet: u8| (1..255).contains(&octet);
-    (ten == 10 && zero == 0 && given(index) && given(dial) && v4.port() == 4000)
+    ((first == 10 || first == PUBLIC_OCTET)
+        && zero == 0
+        && given(index)
+        && given(dial)
+        && v4.port() == 4000)
         .then(|| usize::from(index - 1))
 }
 
@@ -201,7 +233,39 @@ pub struct PeerSpec {
     /// ones keep their form.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discovery: Option<DiscoveryScript>,
+    /// Whether a discovery act that isn't ready within [`STALE_ACT_WAIT`]
+    /// of becoming the script's next action is offered anyway, and skipped
+    /// once picked if it still isn't ready, as is one whose precondition
+    /// ended after its offer or that its state can't build. A skip logs
+    /// `ActSkipped` on the discovery stream. An act whose frame the models
+    /// label otherwise than the act's own label still sends, with the
+    /// models' labels. The script also ends with its connection, unless a
+    /// `Redial` comes next. Without it, such an act stalls the script or
+    /// fails the run, as does any step after a close but a `Redial`. A
+    /// composed script sets it, since its acts aren't tuned to their
+    /// scenario. Left out of a serialized scenario when false, so saved
+    /// ones keep their form.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_stale_acts: bool,
+    /// Whether the peer spams: as a dialer it dials again after any close
+    /// while its script has steps left, so it keeps going after the node
+    /// refuses it, and a discovery scenario runs its actions as fast as the
+    /// schedule lets them, with no [`ADVERSARY_RATE`] limit and no
+    /// `BoundedAdversary` declared. Left out of a serialized scenario when
+    /// false, so saved ones keep their form.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spams: bool,
+    /// Whether the peer binds [`public_peer_addr`] in place of
+    /// [`peer_addr`], and its discovery `Hello` record names that address.
+    /// A discovery node then dials and samples its record. Left out of a
+    /// serialized scenario when false, so saved ones keep their form.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub public: bool,
 }
+
+/// How long a discovery act may wait to become ready before a peer with
+/// [`PeerSpec::skip_stale_acts`] offers it anyway.
+pub const STALE_ACT_WAIT: Duration = Duration::from_secs(1);
 
 impl PeerSpec {
     /// The endpoint address, with a distinct port when peers share an IP.
@@ -213,7 +277,18 @@ impl PeerSpec {
                 u16::try_from(4001 + index + 256 * dial)
                     .expect("a handshake scenario has bounded peers and retries"),
             ),
-            None => peer_addr(index, dial),
+            None => self.listen_addr(index, dial),
+        }
+    }
+
+    /// The address peer `index` listens on for its `dial`-th connection
+    /// and names in its discovery `Hello` record: [`public_peer_addr`] if
+    /// it's [`public`](Self::public), else [`peer_addr`].
+    pub fn listen_addr(&self, index: usize, dial: usize) -> SocketAddr {
+        if self.public {
+            public_peer_addr(index, dial)
+        } else {
+            peer_addr(index, dial)
         }
     }
 
@@ -229,6 +304,9 @@ impl PeerSpec {
             adversary: None,
             invalid_tip: false,
             discovery: None,
+            skip_stale_acts: false,
+            spams: false,
+            public: false,
         }
     }
 
@@ -352,7 +430,7 @@ pub struct PeerFailure(Arc<Mutex<Option<String>>>);
 impl PeerFailure {
     /// Records `why`, unless a failure is already recorded. The lock is
     /// never held across another call.
-    fn record(&self, why: String) {
+    pub(crate) fn record(&self, why: String) {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -509,14 +587,31 @@ impl PeerControl {
         self
     }
 
+    /// Also logs the peers' frames on tx-relay's `streams`, which the
+    /// evidence judges at their label's stage.
+    pub(crate) fn with_tx_relay(mut self, streams: &[Stream]) -> Self {
+        let evidence = std::mem::take(&mut self.evidence);
+        self.evidence = evidence.with_tx_relay(
+            streams
+                .iter()
+                .map(|stream| StreamId {
+                    kind: stream.kind,
+                    version: stream.version,
+                })
+                .collect(),
+        );
+        self
+    }
+
     /// Adds peer `name`'s script, limited to [`ADVERSARY_RATE`] actions
-    /// per virtual second if it's an `adversary`. Returns the readiness its
-    /// task keeps, and the receiver it takes actions from, which holds one.
+    /// per virtual second if `limited`, as an adversary that doesn't spam
+    /// is. Returns the readiness its task keeps, and the receiver it takes
+    /// actions from, which holds one.
     pub(crate) fn add(
         &mut self,
         name: &str,
         script: Vec<PeerAction>,
-        adversary: bool,
+        limited: bool,
     ) -> (Readiness, mpsc::Receiver<PeerAction>) {
         let (to_task, commands) = mpsc::channel(1);
         let readiness = Readiness::default();
@@ -526,7 +621,7 @@ impl PeerControl {
             next: 0,
             readiness: readiness.clone(),
             to_task,
-            limit: adversary.then(|| RateLimit::new(ADVERSARY_RATE)),
+            limit: limited.then(|| RateLimit::new(ADVERSARY_RATE)),
         });
         (readiness, commands)
     }
@@ -804,7 +899,7 @@ impl Crafted {
 }
 
 /// `header`'s 8 bytes, then `payload`, as a peer writes them.
-fn frame_bytes(header: &FrameHeader, payload: &[u8]) -> Vec<u8> {
+pub(crate) fn frame_bytes(header: &FrameHeader, payload: &[u8]) -> Vec<u8> {
     // Written lengths stay far below 4 GiB.
     let len = u32::try_from(header.payload_len).expect("a written payload fits u32");
     let mut bytes = Vec::with_capacity(8 + payload.len());
@@ -1151,7 +1246,7 @@ struct HeaderStream {
 }
 
 /// One socket at `addr`, with room for the streams a scenario opens.
-fn bind_config(addr: SocketAddr) -> QuicBindConfig {
+pub(crate) fn bind_config(addr: SocketAddr) -> QuicBindConfig {
     QuicBindConfig {
         addrs: vec![addr],
         max_bidi_streams: 16,
@@ -1393,8 +1488,16 @@ impl PeerTask {
         let discovery = match (self.spec.discovery.clone(), discovery) {
             (Some(script), Some(stream)) => {
                 let secret = SeededInputs::node_key(self.seed, key_index(self.index));
-                match DiscoveryPeer::new(stream, script, secret, peer_addr(self.index, 0)) {
-                    Ok(peer) => Some(peer),
+                match DiscoveryPeer::new(
+                    stream,
+                    script,
+                    secret,
+                    self.spec.listen_addr(self.index, 0),
+                ) {
+                    Ok(mut peer) => {
+                        peer.lenient = self.spec.skip_stale_acts;
+                        Some(peer)
+                    }
                     Err(why) => {
                         self.fail(why);
                         return std::future::pending().await;
@@ -1515,6 +1618,11 @@ impl PeerTask {
             )
             .await
             else {
+                // As the responder waits for the close before it records
+                // one, bounded so a node that never closes still fails.
+                if conn.close_reason().is_none() {
+                    let _ = zakura_rt::time::timeout(CLOSE_WAIT, conn.closed()).await;
+                }
                 self.record_connection_close(
                     &conn,
                     Remote {
@@ -1541,21 +1649,35 @@ impl PeerTask {
             if let Ended::Failed = self.serve(&conn, negotiated, remote, scripts).await {
                 return;
             }
-            // Only a redial may follow a closed connection.
-            self.readiness.set(true);
-            let next = self.commands.recv().await;
-            self.readiness.taken();
-            self.taken += 1;
-            match next {
-                Some(PeerAction::Redial) => {}
-                Some(action) => {
-                    self.fail(format!(
-                        "can't {} after its connection closed",
-                        action.name()
-                    ));
+            // Only a redial may follow a closed connection, but a spammer
+            // dials again while it has steps left. A script that skips
+            // stale acts ends with its connection instead, since its steps
+            // aren't tuned to the connection's lifetime.
+            if self.spec.spams {
+                if self.taken >= self.spec.script.len() {
                     return;
                 }
-                None => return,
+            } else {
+                if self.spec.skip_stale_acts
+                    && !matches!(self.spec.script.get(self.taken), Some(PeerAction::Redial))
+                {
+                    return;
+                }
+                self.readiness.set(true);
+                let next = self.commands.recv().await;
+                self.readiness.taken();
+                self.taken += 1;
+                match next {
+                    Some(PeerAction::Redial) => {}
+                    Some(action) => {
+                        self.fail(format!(
+                            "can't {} after its connection closed",
+                            action.name()
+                        ));
+                        return;
+                    }
+                    None => return,
+                }
             }
             quic.shutdown().await;
             zakura_rt::time::sleep(REDIAL_SETTLE).await;
@@ -1606,7 +1728,12 @@ impl PeerTask {
                     Ended::Closed
                 }
             };
+            // A script that skips stale acts ends with its connection, as a
+            // dialer's does, so it takes no steps on the node's redials.
             if let Ended::Failed = ended {
+                return;
+            }
+            if self.spec.skip_stale_acts {
                 return;
             }
         }
@@ -1799,17 +1926,39 @@ impl PeerTask {
         // their frames are read as discovery's.
         let mut discovery_ids = BTreeSet::new();
         discovery_ids.extend(discovery.as_ref().map(|stream| stream.id));
+        // The script index whose discovery act waits to become ready, and
+        // when its wait ends ([`PeerSpec::skip_stale_acts`]).
+        let mut stale_wait: Option<(usize, Instant)> = None;
         loop {
             let now = Instant::now();
             let next = self.spec.script.get(self.taken).copied();
             let wake = scripts.wake(next);
             let discovery_ready = match next {
-                Some(PeerAction::Discover { act }) => scripts
-                    .discovery
-                    .as_ref()
-                    .is_some_and(|script| discovery.is_some() && script.ready(act)),
+                Some(PeerAction::Discover { act }) => {
+                    scripts.discovery.as_ref().is_some_and(|script| {
+                        if discovery.is_none() {
+                            return false;
+                        }
+                        if script.ready(act) || !self.spec.skip_stale_acts {
+                            return script.ready(act);
+                        }
+                        let until = match stale_wait {
+                            Some((index, until)) if index == self.taken => until,
+                            _ => {
+                                let until = now + STALE_ACT_WAIT;
+                                stale_wait = Some((self.taken, until));
+                                until
+                            }
+                        };
+                        now >= until
+                    })
+                }
                 _ => true,
             };
+            // The wait still to run out, which the peer's one timer serves.
+            let stale_deadline = stale_wait
+                .filter(|(index, until)| *index == self.taken && *until > now && !discovery_ready)
+                .map(|(_, until)| until);
             let ready = settled
                 && discovery_settled
                 && discovery_ready
@@ -1825,6 +1974,10 @@ impl PeerTask {
                     .map_or(honest.deadline(), |wake| wake.min(honest.deadline()))
             });
             let held = scripts.discovery.as_ref().and_then(DiscoveryPeer::deadline);
+            let held = match (held, stale_deadline) {
+                (Some(held), Some(stale)) => Some(held.min(stale)),
+                (deadline, None) | (None, deadline) => deadline,
+            };
             let deadline = match (honest_deadline, held) {
                 (Some(honest), Some(held)) => Some(honest.min(held)),
                 (deadline, None) | (None, deadline) => deadline,
@@ -2004,9 +2157,23 @@ impl PeerTask {
                                     act.name()
                                 ));
                             };
-                            match script.act(act) {
-                                Ok(acted) => answers = acted,
-                                Err(why) => return self.fail(why),
+                            let stream = discovery
+                                .as_ref()
+                                .expect("the act's script runs on a discovery stream")
+                                .id;
+                            let skip = RecordBody::ActSkipped { act: act.name() };
+                            if self.spec.skip_stale_acts && !script.ready(act) {
+                                self.record(remote, stream, skip);
+                            } else {
+                                match script.act(act) {
+                                    Ok(acted) => answers = acted,
+                                    // An act its state can't build sends
+                                    // nothing, so a composed script skips it.
+                                    Err(_) if self.spec.skip_stale_acts => {
+                                        self.record(remote, stream, skip);
+                                    }
+                                    Err(why) => return self.fail(why),
+                                }
                             }
                         }
                     }

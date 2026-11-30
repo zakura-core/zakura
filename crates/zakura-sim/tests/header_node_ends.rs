@@ -1,7 +1,6 @@
 //! hdr-9a: the node's end facts on `header-sync/storage`. The harness
-//! records each environment action where it acts, a link the node's own
-//! service cancels records nothing, and every view-side fact takes the
-//! node's next stamp. A reactor that returns by itself is recorded, not
+//! records each environment action where it acts, a replacement closes no
+//! link, and every view-side fact takes the node's next stamp. A reactor that returns by itself is recorded, not
 //! failed (`tests/header_pairing.rs`).
 #![cfg(zakura_sim)]
 
@@ -24,9 +23,10 @@ use zakura_sim::{
         header_sync::{Storage, StorageScenario},
         record, run_prepared, HarnessEntry, HarnessError, RecordInput, Subsystem,
     },
+    observe::ReactorFact,
     record::RecordSink,
     trace::{replay_with, ReplayOptions, TraceReader},
-    MemorySink, PlanInput, RunReport,
+    MemorySink, Observation, PlanInput, RunReport,
 };
 
 /// What [`run`] returns: the report, the node's end facts with their
@@ -135,12 +135,11 @@ fn close_and_relink_steps_record_the_connections_they_end() {
 }
 
 /// A relink that replaces `mirror-0`'s session while its first prepare is
-/// held, without a close step. Under some plans the node's own service
-/// then closes the first link, which the session view sees as
-/// `LinkClosed`. The harness records only its relink: a connection the
-/// node's service cancels records no end.
+/// held, without a close step. The replacement resets only the old session,
+/// so the node's service never closes the first link, and the harness
+/// records only its relink.
 #[test]
-fn a_service_side_close_records_no_end() {
+fn a_replacement_closes_no_link_and_records_only_its_relink() {
     let scenario = StorageScenario {
         policy: Policy {
             holds: vec![Hold {
@@ -158,7 +157,6 @@ fn a_service_side_close_records_no_end() {
         }],
         ..StorageScenario::default()
     };
-    let mut service_closed = 0;
     for input in inputs(16, 256) {
         let ran = run(&scenario, input);
         let first = first_link(&ran.sessions, "mirror-0");
@@ -170,17 +168,15 @@ fn a_service_side_close_records_no_end() {
                 EnvironmentAction::Relink
             )],
         );
-        if ran.sessions.contains(&SessionFact::LinkClosed {
-            peer: "mirror-0".to_owned(),
-            connection: first,
-        }) {
-            service_closed += 1;
-        }
+        assert!(
+            !ran.sessions.contains(&SessionFact::LinkClosed {
+                peer: "mirror-0".to_owned(),
+                connection: first,
+            }),
+            "the replacement closed the first link: {:#?}",
+            ran.sessions
+        );
     }
-    assert!(
-        service_closed > 0,
-        "no plan's service closed the first link"
-    );
 }
 
 /// A churn and a `Relink` of the same mirror overlap, so two relinks can be
@@ -252,7 +248,9 @@ fn overlapping_relinks_each_name_their_own_connection() {
 
 /// A `Shutdown` step records one end for the node under test, with no
 /// connection, at its pick. The links its stop closes record nothing more,
-/// and a reactor the harness stopped isn't recorded as exited.
+/// and a reactor the harness stopped isn't recorded as exited. The calls
+/// its stop drops are the tap's facts, which
+/// [`each_dropped_call_is_recorded_after_the_shutdown_it_follows`] checks.
 #[test]
 fn a_shutdown_records_one_end_at_its_pick() {
     let scenario = StorageScenario {
@@ -265,8 +263,12 @@ fn a_shutdown_records_one_end_at_its_pick() {
     };
     for input in inputs(8, 256) {
         let ran = run(&scenario, input);
+        let ends: Vec<EndFact> = facts(&ran.ends)
+            .into_iter()
+            .filter(|fact| !matches!(fact, EndFact::CallDropped { .. }))
+            .collect();
         assert_eq!(
-            facts(&ran.ends),
+            ends,
             [environment("node", None, EnvironmentAction::Shutdown)]
         );
         assert!(ran
@@ -275,6 +277,64 @@ fn a_shutdown_records_one_end_at_its_pick() {
             .iter()
             .any(|pick| pick.identity == "peer:node:shutdown"));
     }
+}
+
+/// The tap records each call the reactor drops, as the log's `CallEnded`
+/// `dropped` shows, once and in the log's order, as a `CallDropped` whose
+/// stamp orders it against the `Shutdown`. A stop's drops come after it.
+#[test]
+fn each_dropped_call_is_recorded_after_the_shutdown_it_follows() {
+    let scenario = StorageScenario {
+        controls: vec![ControlStep {
+            peer: "node".to_owned(),
+            action: ControlAction::Shutdown,
+            when: Some(Trigger::Submitted(Select::nth(OpKind::Prepare, 1))),
+        }],
+        ..StorageScenario::default()
+    };
+    let mut dropped_any = false;
+    for input in inputs(8, 256) {
+        let ran = run(&scenario, input);
+        let logged: Vec<u64> = ran
+            .report
+            .log
+            .entries()
+            .iter()
+            .filter_map(|entry| match &entry.obs {
+                Observation::Reactor {
+                    event: ReactorFact::CallEnded { call, end, .. },
+                    ..
+                } if end == "dropped" => Some(*call),
+                _ => None,
+            })
+            .collect();
+        let recorded: Vec<(u64, u64)> = ran
+            .ends
+            .iter()
+            .filter_map(|(stamp, fact)| match fact {
+                EndFact::CallDropped { call } => Some((*stamp, *call)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            recorded.iter().map(|(_, call)| *call).collect::<Vec<_>>(),
+            logged,
+            "{recorded:?}"
+        );
+        let shutdown = ran
+            .ends
+            .iter()
+            .find(|(_, fact)| *fact == environment("node", None, EnvironmentAction::Shutdown))
+            .map(|(stamp, _)| *stamp)
+            .expect("the node shuts down");
+        assert!(
+            recorded.iter().all(|(stamp, _)| *stamp > shutdown),
+            "{:?}",
+            ran.ends
+        );
+        dropped_any |= !logged.is_empty();
+    }
+    assert!(dropped_any, "some stop drops a call");
 }
 
 /// The end facts take the node's stamps, which other stores take too: the

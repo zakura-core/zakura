@@ -20,9 +20,11 @@ use zakura_rt::{
 };
 
 use crate::{
+    composite::COMPOSITE_KEY_TAGS,
     config::{QuicBindConfig, QuicConfig},
     congestion::{CongestionProbe, InstrumentedFactory},
     conn::{Conn, ConnObserver, Hooks},
+    credential::NodeCredential,
     driver::{
         endpoint::{EndpointCmd, EndpointTask, SHUTDOWN_DRAIN},
         ConnRef, Connecting, Handshake,
@@ -164,6 +166,9 @@ type AdmissionObserver = Arc<dyn Fn(SocketAddr, bool) + Send + Sync>;
 /// sender, so it never keeps an endpoint task alive.
 pub(crate) struct Shared {
     pub(crate) id: NodeId,
+    /// The credential this node presents. A dial to any ID it proves would
+    /// reach this node (DIAL-1).
+    pub(crate) credential: NodeCredential,
     pub(crate) config: QuicConfig,
     pub(crate) max_bidi_streams: u32,
     pub(crate) tls: TlsConfig,
@@ -293,6 +298,7 @@ impl QuicEndpoint {
         }
         let shared = Arc::new(Shared {
             id: secret.public(),
+            credential: secret.credential().clone(),
             config: config.clone(),
             max_bidi_streams: bind.max_bidi_streams,
             tls: TlsConfig::with_inputs(&secret, &inputs)?,
@@ -464,6 +470,12 @@ impl QuicEndpoint {
         self.inner.shared.connections.discovery_room()
     }
 
+    /// Discovery address attempts that would fit after one live connection leaves.
+    /// Conservatively keep room for an inbound attempt if an inbound connection leaves.
+    pub fn discovery_replacement_capacity(&self) -> usize {
+        self.inner.shared.connections.discovery_replacement_room()
+    }
+
     /// Network changes the endpoint has passed to its connections (SOCK-12).
     pub fn network_changes(&self) -> u64 {
         self.inner.shared.network_changes.load(Ordering::Relaxed)
@@ -554,8 +566,13 @@ impl QuicEndpoint {
         if alpns.is_empty() {
             return Err(ConnectError::AlpnMismatch);
         }
-        // DIAL-1.
-        if addr.id == shared.id {
+        // DIAL-1: this node answers to its own ID and to each ID its
+        // credential would prove to a dialer (TLS-7).
+        if addr.id == shared.id
+            || shared
+                .credential
+                .proves_dialed_id(addr.id, &COMPOSITE_KEY_TAGS)
+        {
             return Err(ConnectError::SelfDial);
         }
         if *shared.shutdown.borrow() {
@@ -599,18 +616,18 @@ impl QuicEndpoint {
                 let started = Instant::now();
                 let result = self.dial_once(socket, crypto, target, deadline, slot).await;
                 record_handshake(&result, started);
-                (target, result)
+                (target, started, result)
             });
         }
 
         let mut best: Option<ConnectError> = None;
-        while let Some((target, result)) = attempts.next().await {
+        while let Some((target, started, result)) = attempts.next().await {
             match result {
                 Ok((conn, handshake)) => {
                     // Dropping `attempts` drops every other attempt, which
                     // closes those connections with code 0.
                     drop(attempts);
-                    return finish_dial(conn, handshake, addr.id, target);
+                    return finish_dial(conn, handshake, addr.id, target, started);
                 }
                 Err(error) => {
                     if best.as_ref().is_none_or(|best| error.rank() > best.rank()) {
@@ -777,6 +794,7 @@ fn finish_dial(
     handshake: Handshake,
     expected: NodeId,
     target: SocketAddr,
+    started: Instant,
 ) -> Result<Conn, ConnectError> {
     let close = |reason: &'static [u8]| {
         let _ = conn.send(crate::driver::ConnCmd::Close {
@@ -785,15 +803,26 @@ fn finish_dial(
         });
     };
     // The verifier already enforced TLS-7; this guards against a verifier bug.
-    if handshake.remote_id != Some(expected) {
+    let Some(remote) = handshake
+        .remote
+        .filter(|remote| remote.proves_dialed_id(expected, &COMPOSITE_KEY_TAGS))
+    else {
         close(b"identity");
         return Err(ConnectError::WrongIdentity);
-    }
+    };
     let Some(alpn) = handshake.alpn else {
         close(b"alpn");
         return Err(ConnectError::AlpnMismatch);
     };
-    Ok(Conn::new(conn, expected, target, true, alpn))
+    Ok(Conn::new(
+        conn,
+        remote,
+        Some(expected),
+        target,
+        started,
+        true,
+        alpn,
+    ))
 }
 
 /// Waits for a handshake, closing the connection at the deadline (ADM-6,
@@ -816,6 +845,7 @@ async fn establish(
 /// Finishes one inbound handshake and hands the connection to the acceptor.
 pub(crate) async fn inbound_handshake(
     connecting: Connecting,
+    admitted_at: Instant,
     source_validated: bool,
     deadline: Option<Duration>,
     pending: PendingGuard,
@@ -838,7 +868,7 @@ pub(crate) async fn inbound_handshake(
         wait_closed(&shared).await;
         return;
     };
-    let (Some(remote_id), Some(alpn)) = (handshake.remote_id, handshake.alpn) else {
+    let (Some(remote_credential), Some(alpn)) = (handshake.remote, handshake.alpn) else {
         let _ = conn.send(crate::driver::ConnCmd::Close {
             code: VarInt::from_u32(0),
             reason: bytes::Bytes::from_static(b"identity"),
@@ -850,7 +880,15 @@ pub(crate) async fn inbound_handshake(
     // `handle` runs before the pending count drops, so an acceptor that moves
     // the connection into its own accounting there leaves no gap (ADM-7).
     let pending = pending.handoff();
-    let handled = acceptor.handle(Conn::new(conn, remote_id, remote, source_validated, alpn));
+    let handled = acceptor.handle(Conn::new(
+        conn,
+        remote_credential,
+        None,
+        remote,
+        admitted_at,
+        source_validated,
+        alpn,
+    ));
     drop(pending);
     handled.await;
 }
@@ -1337,6 +1375,17 @@ impl ConnectionSlots {
             .saturating_sub(held.live)
     }
 
+    /// Room after losing one connection, preserving the inbound reserve.
+    fn discovery_replacement_room(&self) -> usize {
+        let held = self.held();
+        let after = Held {
+            live: held.live.saturating_sub(1),
+            inbound: held.inbound.saturating_sub(1),
+        };
+        self.limit(DialCeiling::Discovery, after)
+            .saturating_sub(after.live)
+    }
+
     /// Whether a dial attempt would get a slot right now.
     pub(crate) fn can_dial(&self) -> bool {
         self.live() < self.max
@@ -1668,6 +1717,18 @@ mod tests {
         assert_eq!(maintained_slots, 2);
         assert_eq!(full_count, 8);
         assert_eq!(slots.live(), 0);
+    }
+
+    #[test]
+    fn replacement_room_respects_the_discovery_and_inbound_reserves() {
+        let slots = ConnectionSlots::new(8, 2, Some(2), 0);
+        let _outbound = slots.claim_dial_slots(5, DialCeiling::Discovery).unwrap();
+        assert_eq!(slots.discovery_replacement_room(), 1);
+        let _inbound = slots.claim_inbound().unwrap();
+        assert_eq!(slots.discovery_replacement_room(), 0);
+        assert!(slots.claim_inbound().is_none());
+        let _maintained = slots.claim_dial().unwrap();
+        assert_eq!(slots.discovery_replacement_room(), 0);
     }
 
     /// Inbound attempts stop at their own cap, and each holds it until its

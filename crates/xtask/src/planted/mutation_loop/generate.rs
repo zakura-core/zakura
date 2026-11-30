@@ -16,6 +16,12 @@
 //!   reports the property, else on the first harness that does, as
 //!   `zakura-sim generators` lists them. `--generate-harness <name>` runs
 //!   every case on that harness.
+//! - **Draws.** An `inproc` search passes `--generate-draws` to
+//!   `zakura-sim generate --draws`, `mix` by default: its runs take turns
+//!   between a cycled family under the Plan, a cycled family under PCT, and
+//!   a free draw, so each seed's runs cover every family, the schedules a
+//!   Plan's bytes rarely order, and scenarios no family names. The report
+//!   records the policy, and each lane the mode of the run that stopped it.
 //! - **Budget.** An `inproc` search draws `--generate-runs` inputs, or the
 //!   count `--generate-harness-runs <harness>=<n>` sets for its harness. A
 //!   harness whose runs take seconds gets a smaller count, and the report
@@ -30,8 +36,8 @@
 //!   baseline failure, under `generator_baseline_failures`. Either way that
 //!   harness and seed's lane is `baseline-fails` for every case. The
 //!   witness lane doesn't depend on it.
-//! - **Exclusions.** Every `inproc` search skips each committed input under
-//!   [`EXCLUDED_DIRS`], by SHA-256, so it can't rediscover a witness. A
+//! - **Exclusions.** Every `inproc` search skips each seed's input in the
+//!   registry, by SHA-256, so it can't rediscover a seed witness. A
 //!   `libfuzzer` campaign starts from an empty corpus and excludes nothing.
 //! - **Classes.** A lane gets the witness lane's classes
 //!   ([`classify::generated`]).
@@ -83,13 +89,13 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use super::{
     super::lane::{
         self, campaign_failure, confirm_and_replay, left_failures, run_lane_child, BuildFailure,
-        CampaignBounds, CampaignFacts, Confirm, LaneError, LaneSpec, EXPECT_VAR,
+        CampaignBounds, CampaignFacts, Confirm, LaneError, LaneSpec, StartCorpus, EXPECT_VAR,
     },
+    super::seeds::{self, Registry},
     classify::{self, kill_violations, Class, Classified, GenerateFacts, GenerateStop, Reason},
     host_memory, key, scoped,
     triage::Triage,
@@ -97,10 +103,16 @@ use super::{
     WORK_LIST,
 };
 use crate::{
-    planted::pilot::hex,
     sim_minimize::{self, ChildEnd},
     BoxError,
 };
+
+/// The draw policy an `inproc` search takes by default
+/// (`zakura-sim generate --draws`).
+pub(in crate::planted) const DEFAULT_DRAWS: &str = "mix";
+
+/// Every draw policy `zakura-sim generate --draws` takes.
+const DRAW_POLICIES: &[&str] = &["uniform", "cycle", "free", "mix"];
 
 /// The seeds a lane searches by default: the pilot's discovery seeds.
 const DEFAULT_SEEDS: &[u64] = &[11, 23, 47, 89, 179];
@@ -109,34 +121,23 @@ const DEFAULT_SEEDS: &[u64] = &[11, 23, 47, 89, 179];
 /// `seconds_per_seed`.
 const DEFAULT_SECONDS: u64 = 600;
 
-/// The directories whose committed inputs every search excludes, relative
-/// to the repository root.
-pub(super) const EXCLUDED_DIRS: &[&str] = &[
-    "qa/planted",
-    "qa/native-mutations",
-    "crates/zakura-sim/tests/fixtures",
-];
-
 /// The fuzz package a `libfuzzer` lane builds its targets from, relative to
 /// the repository root.
 const FUZZ_DIR: &str = "qa/fuzz/sim";
 
-/// True if `changed`, paths relative to the repository root, holds one
-/// whose change can change any case's generator lanes under `flags`: the
-/// work list, whose `[[no-generator]]` records decide which cases get a
-/// lane, then a `.bin` input under [`EXCLUDED_DIRS`], the only files an
-/// `inproc` search skips ([`write_exclusions`]), or a file under
-/// [`FUZZ_DIR`], whose targets a `libfuzzer` lane builds. False with the
-/// lanes off, so a triage-only commit selects no case.
+/// True if `changed`, paths relative to the repository's or the QA store's
+/// root, holds one whose change can change any case's generator lanes under
+/// `flags`: the store's work list, whose `[[no-generator]]` records decide
+/// which cases get a lane, then the store's seeds, whose inputs an `inproc`
+/// search skips ([`write_exclusions`]), or a file under [`FUZZ_DIR`], whose
+/// targets a `libfuzzer` lane builds. False with the lanes off, so a
+/// triage-only commit selects no case.
 pub(super) fn affected(flags: &GenerateFlags, changed: &[PathBuf]) -> bool {
     flags.on()
         && changed.iter().any(|path| {
             path == Path::new(WORK_LIST)
                 || match flags.mode {
-                    GenerateMode::Inproc => {
-                        path.extension().is_some_and(|extension| extension == "bin")
-                            && EXCLUDED_DIRS.iter().any(|dir| path.starts_with(dir))
-                    }
+                    GenerateMode::Inproc => path.starts_with(seeds::REGISTRY),
                     GenerateMode::Libfuzzer => path.starts_with(FUZZ_DIR),
                 }
         })
@@ -145,9 +146,6 @@ pub(super) fn affected(flags: &GenerateFlags, changed: &[PathBuf]) -> bool {
 /// The file every `inproc` search reads its exclusions from, under
 /// `--out`.
 const EXCLUDE_FILE: &str = "generate/exclude.txt";
-
-/// The empty corpus every `libfuzzer` campaign starts from, under `--out`.
-const EMPTY_CORPUS: &str = "generate/empty-corpus";
 
 /// The directory, under a search's, where `zakura-sim generate` writes.
 pub(super) const SEARCH_DIR: &str = "search";
@@ -231,6 +229,9 @@ pub(in crate::planted) struct GenerateFlags {
     /// `--generate-harness-runs`: the runs an `inproc` search on a harness
     /// draws instead of `runs`.
     pub(in crate::planted) harness_runs: BTreeMap<String, u64>,
+    /// `--generate-draws`: how an `inproc` search draws each run's
+    /// scenario family and schedule.
+    pub(in crate::planted) draws: String,
 }
 
 impl Default for GenerateFlags {
@@ -242,6 +243,7 @@ impl Default for GenerateFlags {
             mode: GenerateMode::Inproc,
             seconds: DEFAULT_SECONDS,
             harness_runs: BTreeMap::new(),
+            draws: DEFAULT_DRAWS.to_owned(),
         }
     }
 }
@@ -287,6 +289,15 @@ impl GenerateFlags {
                     }
                 };
             }
+            "--generate-draws" => {
+                if !DRAW_POLICIES.contains(&value) {
+                    return Err(format!(
+                        "--generate-draws takes one of {}, not `{value}`",
+                        DRAW_POLICIES.join(", ")
+                    ));
+                }
+                self.draws = value.to_owned();
+            }
             "--generate-seconds" => {
                 self.seconds = number(value)?;
                 if self.seconds == 0 {
@@ -325,7 +336,11 @@ pub(in crate::planted) struct GenerateConfig {
     /// A `libfuzzer` campaign's budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(in crate::planted) seconds: Option<u64>,
-    /// How many committed inputs every search excludes.
+    /// An `inproc` search's draw policy. Reports from before the flag
+    /// drew uniformly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::planted) draws: Option<String>,
+    /// How many seed inputs every search excludes.
     pub(in crate::planted) excluded_inputs: usize,
 }
 
@@ -374,6 +389,10 @@ pub(in crate::planted) struct GeneratorReport {
     /// `zakura-sim generate` reports it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(in crate::planted) family: Option<String>,
+    /// The stopping run's mode under `--generate-draws mix`, such as
+    /// `free/pct`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::planted) run_mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(in crate::planted) confirmation: Option<FollowUp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -463,6 +482,7 @@ impl GeneratorReport {
             millis: None,
             input: None,
             family: None,
+            run_mode: None,
             confirmation: None,
             shrunk: None,
             unpatched: Vec::new(),
@@ -811,8 +831,6 @@ pub(super) struct Lanes {
     pub(super) baselines: BTreeMap<Pair, GenBaseline>,
     /// The digests every `inproc` search excludes.
     pub(super) exclude: PathBuf,
-    /// The empty corpus every `libfuzzer` campaign starts from.
-    pub(super) corpus: PathBuf,
     /// Each harness's fuzz target, for `libfuzzer` lanes.
     pub(super) targets: BTreeMap<String, String>,
     /// The unpatched build's `zakura-sim`, copied out of slot 0's target.
@@ -947,6 +965,14 @@ impl Search {
     fn family(&self) -> Option<String> {
         match &self.searched {
             Searched::Inproc(ran) => ran.generated.as_ref()?.family.clone(),
+            Searched::Campaign(_) => None,
+        }
+    }
+
+    /// The mode of the run that stopped a mixed `inproc` search.
+    fn run_mode(&self) -> Option<String> {
+        match &self.searched {
+            Searched::Inproc(ran) => ran.generated.as_ref()?.mode.clone(),
             Searched::Campaign(_) => None,
         }
     }
@@ -1183,9 +1209,9 @@ pub(super) fn plan(
         .collect()
 }
 
-/// The work list's `[[no-generator]]` records in `tree`: each property's
-/// reason.
-pub(super) fn no_generator(tree: &Path) -> Result<BTreeMap<String, String>, BoxError> {
+/// The `[[no-generator]]` records in the QA store `store`'s work list: each
+/// property's reason.
+pub(super) fn no_generator(store: &Path) -> Result<BTreeMap<String, String>, BoxError> {
     #[derive(Deserialize)]
     struct List {
         #[serde(default, rename = "no-generator")]
@@ -1196,7 +1222,7 @@ pub(super) fn no_generator(tree: &Path) -> Result<BTreeMap<String, String>, BoxE
         reason: String,
         properties: Vec<String>,
     }
-    let list: List = toml::from_str(&fs::read_to_string(tree.join(WORK_LIST))?)?;
+    let list: List = toml::from_str(&fs::read_to_string(store.join(WORK_LIST))?)?;
     Ok(list
         .no_generator
         .into_iter()
@@ -1234,24 +1260,10 @@ fn harness_targets(tree: &Path) -> Result<BTreeMap<String, String>, BoxError> {
     Ok(targets)
 }
 
-/// Writes the SHA-256 of every committed input under [`EXCLUDED_DIRS`] in
-/// `tree` to `file`, one per line. Returns how many it wrote.
-pub(super) fn write_exclusions(tree: &Path, file: &Path) -> Result<usize, BoxError> {
-    let mut digests = BTreeSet::new();
-    let mut pending: Vec<PathBuf> = EXCLUDED_DIRS.iter().map(|dir| tree.join(dir)).collect();
-    while let Some(dir) = pending.pop() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries {
-            let path = entry?.path();
-            if path.is_dir() {
-                pending.push(path);
-            } else if path.extension().is_some_and(|extension| extension == "bin") {
-                digests.insert(hex(&Sha256::digest(fs::read(&path)?)));
-            }
-        }
-    }
+/// Writes the SHA-256 of every admitted seed's input in `registry` to
+/// `file`, one per line, each once. Returns how many it wrote.
+pub(super) fn write_exclusions(registry: &Registry, file: &Path) -> Result<usize, BoxError> {
+    let digests: BTreeSet<&str> = registry.input_digests().collect();
     if let Some(parent) = file.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -1335,10 +1347,10 @@ pub(super) fn baseline_lane(
 }
 
 impl Runner {
-    /// Sets the generator lanes up on slot 0's unpatched `built`, and runs
-    /// each harness and seed's baseline search. Returns the lanes, the
-    /// setup the report records, and the baselines' property findings and
-    /// failures.
+    /// Sets the generator lanes up on slot 0's unpatched `built`, which
+    /// lists `registry`, and runs each harness and seed's baseline search.
+    /// Returns the lanes, the setup the report records, and the baselines'
+    /// property findings and failures.
     pub(super) fn lanes(
         &self,
         cases: &[LoopCase],
@@ -1346,6 +1358,7 @@ impl Runner {
         slot: &Slot,
         built: &Built,
         source: &str,
+        registry: &Registry,
     ) -> Result<(Lanes, GenerateConfig, BaselineFound), BoxError> {
         let flags = self.generate.clone();
         let sim = built
@@ -1353,9 +1366,7 @@ impl Runner {
             .as_ref()
             .ok_or("the unpatched build made no zakura-sim binary")?;
         let exclude = self.out.join(EXCLUDE_FILE);
-        let excluded_inputs = write_exclusions(&slot.tree, &exclude)?;
-        let corpus = self.out.join(EMPTY_CORPUS);
-        fs::create_dir_all(&corpus)?;
+        let excluded_inputs = write_exclusions(registry, &exclude)?;
         let unpatched_sim = self.out.join(UNPATCHED_SIM);
         fs::create_dir_all(unpatched_sim.parent().expect("the copy lies under --out"))?;
         fs::copy(sim, &unpatched_sim)?;
@@ -1369,7 +1380,7 @@ impl Runner {
             cases,
             runnables,
             &generator_map(sim)?,
-            &no_generator(&slot.tree)?,
+            &no_generator(&self.store)?,
             flags.harness.as_deref(),
             libfuzzer.then_some(&targets),
         );
@@ -1385,6 +1396,7 @@ impl Runner {
             seeds: flags.seeds.clone(),
             harness: flags.harness.clone().unwrap_or_else(|| "auto".to_owned()),
             seconds: libfuzzer.then_some(flags.seconds),
+            draws: (!libfuzzer).then(|| flags.draws.clone()),
             excluded_inputs,
         };
         let mut lanes = Lanes {
@@ -1392,7 +1404,6 @@ impl Runner {
             plans,
             baselines: BTreeMap::new(),
             exclude,
-            corpus,
             targets,
             unpatched_sim,
         };
@@ -1437,6 +1448,7 @@ impl Runner {
                     seed,
                     runs: lanes.flags.runs_for(harness),
                     exclude: lanes.exclude.clone(),
+                    draws: lanes.flags.draws.clone(),
                 };
                 Searched::Inproc(self.witness(slot, built, &runnable, dir, source, deadline, cap)?)
             }
@@ -1457,7 +1469,7 @@ impl Runner {
                         .map_err(|_| format!("a libfuzzer seed fits a u32, and {seed} doesn't"))?,
                     feedback: "on",
                     libfuzzer_args: &[],
-                    corpus: &lanes.corpus,
+                    corpus: StartCorpus::NoSeeds,
                 };
                 // One worker per campaign, so a lane's memory is one
                 // process's, as an `inproc` search's is.
@@ -1932,6 +1944,7 @@ impl Runner {
                         lane.unpatched = checks;
                         lane.input = kill.input.map(|input| self.relative(&input));
                         lane.family = search.family();
+                        lane.run_mode = search.run_mode();
                         lane.violated = Some(kill.id);
                     }
                     println!(

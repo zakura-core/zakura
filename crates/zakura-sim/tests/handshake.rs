@@ -12,9 +12,13 @@ use zakura_sim::{
     NullSink, PlanInput, PropertyOutcome,
 };
 
+/// `handshake/counts`' op tape in which one host's connection moves
+/// through QUIC, control and registration.
+const OWNERS: [u8; 12] = [0, 0, 0, 2, 0, 0, 3, 0, 0, 5, 0, 0];
+
 #[test]
 fn counts_trace_replays_with_each_named_rule() {
-    let input = [0, 0, 0, 2, 0, 0, 3, 0, 0, 5, 0, 0];
+    let input = OWNERS.to_vec();
     (handshake_counts::ENTRY.witness)(
         &(handshake_counts::ENTRY.draw)(&input),
         PlanInput::Bytes(Vec::new()),
@@ -33,6 +37,14 @@ fn counts_trace_replays_with_each_named_rule() {
     .unwrap();
     assert_eq!(trace.meta.properties.len(), 6);
     replay_with(&trace, &handshake_counts::ENTRY, ReplayOptions::default()).unwrap();
+}
+
+/// The scenario `handshake/wire`'s decoder draws from `prefix`, zero-padded
+/// to its input length.
+fn drawn(prefix: &[u8]) -> Scenario {
+    let mut input = vec![0; Wire::SCENARIO_BYTES];
+    input[..prefix.len()].copy_from_slice(prefix);
+    Wire::draw(&input)
 }
 
 fn run(scenario: Scenario) -> zakura_sim::RunReport {
@@ -306,7 +318,7 @@ fn inbound_connection_pressure_preserves_a_wire_dial() {
 
 #[test]
 fn slow_control_steps_share_one_deadline() {
-    let scenario = Wire::draw(include_bytes!("fixtures/handshake-slow-control.bin"));
+    let scenario = drawn(&[3, 0, 0xe1, 0xe1]);
     let entry = harness::find(Wire::NAME).unwrap();
     let report = (entry.run)(
         &serde_json::to_value(scenario).unwrap(),
@@ -539,9 +551,7 @@ fn installed_services_follow_each_peers_negotiation() {
 #[test]
 fn invalid_stream_churn_obeys_the_open_rate() {
     use zakura_sim::{observe::TransportFact, Observation};
-    let report = run(Wire::draw(include_bytes!(
-        "fixtures/handshake-stream-churn.bin"
-    )));
+    let report = run(drawn(&[8, 64]));
     assert_held(&report, "session/stream-opens-bounded");
     zakura_sim::witness::judge_report::<Wire>(
         &report,
@@ -757,9 +767,7 @@ fn complete_session_transfers_setup_to_installed_owners() {
 
 #[test]
 fn fast_fail_handshakes_exhaust_the_address_cadence() {
-    let report = run(Wire::draw(include_bytes!(
-        "fixtures/handshake-cadence-burst.bin"
-    )));
+    let report = run(drawn(&[5, 31, 0, 1, 1]));
     for id in [
         "handshake/attempts-within-cadence",
         "handshake/cadence-never-refuses-conformant",
@@ -792,9 +800,7 @@ fn fast_fail_handshakes_exhaust_the_address_cadence() {
 
 #[test]
 fn sixteen_conformant_dialers_share_an_address_cadence() {
-    let report = run(Wire::draw(include_bytes!(
-        "fixtures/handshake-cadence-conformant.bin"
-    )));
+    let report = run(drawn(&[5, 1, 0, 1, 3, 15, 15]));
     assert_held(&report, "handshake/cadence-never-refuses-conformant");
     zakura_sim::witness::judge_report::<Wire>(
         &report,

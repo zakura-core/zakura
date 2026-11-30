@@ -116,6 +116,16 @@ directly, without a legacy handshake first, sends no name at all and gets no
 upgrade row, so its downloads read "address hidden" and "Zakura, version not
 recorded".
 
+An outside peer's location (city and country) comes from DB-IP's free "IP to
+City Lite" database, read on the dashboard host with the `python3-maxminddb`
+package (`peer_location.py`, `--geo-db`); no address is sent anywhere to be
+located. The mainnet deploy keeps the database in
+`/var/lib/zakura-mainnet-dashboard/geo/` and downloads a new one when the
+installed copy is not this month's. Locations are approximate and the page
+credits DB-IP, as its licence asks. Only peers that may be shown are located,
+so a private peer has no location. Without the database or the reader, the
+column reads "unknown" and the page is otherwise unchanged.
+
 Limits: a legacy download time is in whole milliseconds and includes any wait
 behind other requests on the same connection. A peer that connects to us does
 so from a temporary port, so peers are told apart by IP address alone and two
@@ -149,9 +159,9 @@ build that writes `legacy_gossip.jsonl` and know each other's names
 (`fleet.py peer-names`). Without those, a legacy node still appears with its
 own stage times, and its source shows as outside the fleet.
 
-`propagation.py`, `propagation.html`, and the shared `peer_addresses.py` are
-installed beside `zakura-cluster-status.py`; the dashboard loads them only when a node in its
-list has a `profiler_url`.
+`propagation.py`, `propagation.html`, `peer_location.py`, and the shared
+`peer_addresses.py` are installed beside `zakura-cluster-status.py`; the
+dashboard loads them only when a node in its list has a `profiler_url`.
 
 ### Tip Agreement and Orphan Pairs
 
@@ -327,9 +337,11 @@ python3 /opt/zakura-fleet-watchdog/zakura-cluster-watchdog.py \
   --dry-run
 ```
 
-During restart deploys, the workflows write a Unix timestamp 20 minutes in the
-future to `/run/zakura-fleet-watchdog/deploy-suppressed-until`. While that marker
-is active, new failure alerts are logged locally but not posted to Slack.
+During mainnet restart deploys, the workflow writes a Unix timestamp 20 minutes
+in the future to `/run/zakura-fleet-watchdog/deploy-suppressed-until`. The
+workflow preserves this file through the watchdog restart and removes its own
+marker during cleanup. While the marker is active, new failure alerts are logged
+locally but not posted to Slack. The timestamp limits the mute if cleanup fails.
 
 ## Release-State Availability
 
@@ -533,8 +545,9 @@ Regular mainnet deploys install the fleet watchdog as a versioned release under
 `zakura-cluster-watchdog.py` and `fleets.toml` symlinks. They keep the live unit
 and its drop-ins (including the Mac comparison settings), state and every
 non-Slack env setting, and replace the webhook (env mode 600) only when the
-secret is provided. Once the lane is enabled they also refresh the checker on
-`zakura-compat` before activating the fleet release. A checker refresh failure
+secret is provided. They refresh the checker on `zakura-compat` before activating
+the fleet release when the lane is enabled or `zakura-compat` is being deployed.
+A checker refresh failure
 fails deployment and leaves the existing fleet release and service unchanged.
 Neither path retires the Rust watchdog.
 

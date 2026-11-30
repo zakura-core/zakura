@@ -14,7 +14,7 @@ use std::{
     task::{Context, Poll},
     time::{Duration, Instant},
 };
-use zakura_node_services::block_memory::{is_read_capacity_refusal, BlockHandle};
+use zakura_node_services::{block_memory::is_read_capacity_refusal, block_relay::ServedBlock};
 
 use futures::{
     future::{FutureExt, TryFutureExt},
@@ -28,6 +28,7 @@ use zakura_state::{self as zs};
 
 use zakura_chain::{
     block::{self},
+    chain_tip::ChainTip,
     parameters::Network,
     serialization::ZcashSerialize,
     transaction::UnminedTxId,
@@ -220,16 +221,33 @@ async fn retained_block_height(mut state: State, hash: block::Hash) -> Option<bl
     }
 }
 
-/// Returns an admitted block or a committed block from any active chain.
+/// Returns a committed block from any active chain, or else a pending block.
 ///
 /// Peers can request a hash on any active chain, even when this node does not consider it best.
+/// A pending body can be unvalidated and differ from a committed block with the same header
+/// hash, so committed state wins. A registration is removed only after its block commits, so
+/// a pending miss followed by state is never a gap.
+///
+/// A prepared body is the exception: it is served from memory without reading state, because
+/// state can be busy committing that very block while peers wait for it. The best tip decides
+/// whether to skip the read. Once `hash` is the best tip, state has a committed copy and wins as
+/// above. A copy committed to a side chain, or to the best chain below a newer tip, is not
+/// noticed here; the submission's own duplicate verdict withdraws a prepared body that differs
+/// from it.
 async fn block_by_hash_or_pending(
     mut state: State,
     pending_blocks: PendingBlockRegistry,
+    latest_chain_tip: impl ChainTip,
     hash: block::Hash,
-) -> Result<Option<BlockHandle>, zn::BoxError> {
-    if let Some(block) = pending_blocks.get(hash) {
-        return Ok(Some(block.into()));
+) -> Result<Option<ServedBlock>, zn::BoxError> {
+    let pending = pending_blocks.get_for_peer(hash);
+    let prepared = pending.as_ref().is_some_and(|body| {
+        body.pending_send
+            .as_ref()
+            .is_some_and(|permit| permit.prepared_bytes().is_some())
+    });
+    if prepared && latest_chain_tip.best_tip_hash() != Some(hash) {
+        return Ok(pending);
     }
 
     let response = state
@@ -239,8 +257,8 @@ async fn block_by_hash_or_pending(
         .await?;
 
     match response {
-        zs::Response::Block(Some(block)) => Ok(Some(block)),
-        zs::Response::Block(None) => Ok(None),
+        zs::Response::Block(Some(block)) => Ok(Some(block.into())),
+        zs::Response::Block(None) => Ok(pending),
         _ => unreachable!("wrong response from state"),
     }
 }
@@ -324,6 +342,9 @@ pub enum Setup {
         /// A service that manages cached blockchain state.
         state: State,
 
+        /// The best tip, read to decide whether state holds a block that is also pending.
+        latest_chain_tip: zs::LatestChainTip,
+
         /// Scores peer misbehavior, and bans peers whose score reaches the ban threshold.
         misbehavior: zn::MisbehaviorReporter,
     },
@@ -397,6 +418,12 @@ pub struct Inbound {
 
     /// Early-advertised mined blocks waiting for contextual commit.
     pending_blocks: PendingBlockRegistry,
+
+    /// Whether a gossiped block can also be requested from a second announcer expected to
+    /// deliver it sooner.
+    second_block_request: bool,
+    /// Shares the node's bounded writer for local-submission wait traces.
+    trace: zakura_jsonl_trace::JsonlEventEmitter,
 }
 
 impl Inbound {
@@ -426,12 +453,27 @@ impl Inbound {
                 zcashd_compat_peer_ips,
             )),
             pending_blocks: PendingBlockRegistry::default(),
+            second_block_request: false,
+            trace: zakura_jsonl_trace::JsonlEventEmitter::noop(),
         }
     }
 
     /// Shares one pending-block registry with the mining RPCs.
     pub fn with_pending_blocks(mut self, pending_blocks: PendingBlockRegistry) -> Self {
         self.pending_blocks = pending_blocks;
+        self
+    }
+
+    /// Lets a gossiped block also be requested from a second announcer the peer set expects to
+    /// deliver it sooner. See `[network.block_download_score_and_hedge] enabled`.
+    pub fn with_second_block_request(mut self, enabled: bool) -> Self {
+        self.second_block_request = enabled;
+        self
+    }
+
+    /// Records completed local-submission waits using the node's existing trace writer.
+    pub fn with_trace(mut self, trace: zakura_jsonl_trace::JsonlEventEmitter) -> Self {
+        self.trace = trace;
         self
     }
 
@@ -478,15 +520,21 @@ impl Service<zn::Request> for Inbound {
 
                     let cached_peer_addr_response = CachedPeerAddrResponse::new(address_book);
 
-                    let block_downloads = Box::pin(BlockDownloads::new(
-                        full_verify_concurrency_limit,
-                        self.expose_peer_addresses,
-                        Timeout::new(block_download_peer_set, BLOCK_DOWNLOAD_TIMEOUT),
-                        Timeout::new(block_verifier, BLOCK_VERIFY_TIMEOUT),
-                        state.clone(),
-                        latest_chain_tip,
-                        network,
-                    ));
+                    let block_downloads = Box::pin(
+                        BlockDownloads::new(
+                            misbehavior.clone(),
+                            full_verify_concurrency_limit,
+                            self.expose_peer_addresses,
+                            Timeout::new(block_download_peer_set, BLOCK_DOWNLOAD_TIMEOUT),
+                            Timeout::new(block_verifier, BLOCK_VERIFY_TIMEOUT),
+                            state.clone(),
+                            latest_chain_tip.clone(),
+                            network,
+                        )
+                        .with_second_block_request(self.second_block_request)
+                        .with_pending_blocks(self.pending_blocks.clone())
+                        .with_trace(self.trace.clone()),
+                    );
 
                     result = Ok(());
                     Setup::Initialized {
@@ -494,6 +542,7 @@ impl Service<zn::Request> for Inbound {
                         block_downloads,
                         mempool,
                         state,
+                        latest_chain_tip,
                         misbehavior,
                     }
                 }
@@ -530,6 +579,7 @@ impl Service<zn::Request> for Inbound {
                 mut block_downloads,
                 mempool,
                 state,
+                latest_chain_tip,
                 misbehavior,
             } => {
                 // # Correctness
@@ -542,26 +592,10 @@ impl Service<zn::Request> for Inbound {
                         continue;
                     };
 
-                    // A rewritten coinbase height on a tip child is rejected before the block
-                    // reaches the verifier, so it is never a `RouterError` or a
-                    // `VerifyBlockError` and `block_misbehavior` cannot classify it. It is also
-                    // a rejection that must re-request the block: the poisoned response
-                    // held the per-hash dedupe slot while it was outstanding, so honest peers'
-                    // `inv`s for the same hash were already dropped as `AlreadyQueued`. Without
-                    // the re-request the block waits for the syncer's next round, which is the
-                    // delay the attack is trying to cause.
-                    // Failed pushes separately retain one concurrent announcement and transfer
-                    // their queue slot to its download, regardless of the rejection reason.
-                    //
-                    // Scoring and re-requesting are kept together here rather than split across
-                    // `block_misbehavior`, because the re-request needs `block_downloads` and
-                    // the two decisions are the same decision.
+                    // Each candidate's height was checked and attributed at receipt. A mismatch
+                    // reaches this stream only if the download ended without an eligible body.
+                    // Retry because announcements for this hash were deduplicated while it ran.
                     if let Some(mismatch) = err.downcast_ref::<GossipedTipChildHeightMismatch>() {
-                        if let Some(advertiser_addr) = advertiser_addr {
-                            misbehavior
-                                .report(advertiser_addr, zn::constants::MAX_PEER_MISBEHAVIOR_SCORE);
-                        }
-
                         // A failed parent recovery is left to the syncer. A re-request would
                         // leave the recovery bounds, because it is an ordinary download.
                         if !mismatch.parent_recovery {
@@ -585,6 +619,7 @@ impl Service<zn::Request> for Inbound {
                     block_downloads,
                     mempool,
                     state,
+                    latest_chain_tip,
                     misbehavior,
                 }
             }
@@ -615,19 +650,27 @@ impl Service<zn::Request> for Inbound {
     fn call(&mut self, req: zn::Request) -> Self::Future {
         let pruned_block_not_found_logger = self.pruned_block_not_found_logger.clone();
         let pending_blocks = self.pending_blocks.clone();
-        let (cached_peer_addr_response, block_downloads, mempool, state) = match &mut self.setup {
-            Setup::Initialized {
-                cached_peer_addr_response,
-                block_downloads,
-                mempool,
-                state,
-                misbehavior: _,
-            } => (cached_peer_addr_response, block_downloads, mempool, state),
-            _ => {
-                debug!("ignoring request from remote peer during setup");
-                return async { Ok(zn::Response::Nil) }.boxed();
-            }
-        };
+        let (cached_peer_addr_response, block_downloads, mempool, state, latest_chain_tip) =
+            match &mut self.setup {
+                Setup::Initialized {
+                    cached_peer_addr_response,
+                    block_downloads,
+                    mempool,
+                    state,
+                    latest_chain_tip,
+                    misbehavior: _,
+                } => (
+                    cached_peer_addr_response,
+                    block_downloads,
+                    mempool,
+                    state,
+                    latest_chain_tip,
+                ),
+                _ => {
+                    debug!("ignoring request from remote peer during setup");
+                    return async { Ok(zn::Response::Nil) }.boxed();
+                }
+            };
 
         let response = match req {
             zn::Request::Peers => {
@@ -673,9 +716,10 @@ impl Service<zn::Request> for Inbound {
                 }
 
                 let state = state.clone();
+                let latest_chain_tip = latest_chain_tip.clone();
 
                 async move {
-                    let mut blocks: Vec<InventoryResponse<(BlockHandle, Option<PeerSocketAddr>), block::Hash>> = Vec::new();
+                    let mut blocks: Vec<InventoryResponse<(zn::DeliveredBlock, Option<PeerSocketAddr>), block::Hash>> = Vec::new();
                     let mut total_size = 0;
                     let mut state_lookup_bytes = 0;
                     let mut lookup_results = Vec::new();
@@ -688,6 +732,7 @@ impl Service<zn::Request> for Inbound {
                         let block = match block_by_hash_or_pending(
                             state.clone(),
                             pending_blocks.clone(),
+                            latest_chain_tip.clone(),
                             hash,
                         )
                         .await
@@ -725,7 +770,7 @@ impl Service<zn::Request> for Inbound {
                             Some((block, size)) => {
                                 total_size += size;
 
-                                blocks.push(Available((block, None)))
+                                blocks.push(Available((block.into(), None)))
                             },
                             // We don't need to limit the size of the missing block IDs list,
                             // because it is already limited to the size of the getdata request
@@ -890,6 +935,7 @@ impl Service<zn::Request> for Inbound {
                     .boxed()
             }
             zn::Request::DisconnectPeer(_) => unreachable!("disconnect requests are local to the peer set"),
+            zn::Request::BlockByHashPrimary { .. } | zn::Request::BlockByHashHedge { .. } => unreachable!("block download coordination is local to the peer set"),
             zn::Request::Ping(_) => {
                 unreachable!("ping requests are handled internally");
             }

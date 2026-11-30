@@ -58,12 +58,13 @@ use zakura_chain::{
     block::{self, Block, Commitment, Header, Height, SerializedBlock, TryIntoHeight},
     chain_sync_status::ChainSyncStatus,
     chain_tip::{ChainTip, NetworkChainTipHeightEstimator},
+    miner_mesh::MinerMeshCommitment,
     parameters::{
         subsidy::{
             block_subsidy, founders_reward, funding_stream_values, is_zip234_active, miner_subsidy,
             parent_nsm_value_balance, FundingStreamReceiver,
         },
-        ConsensusBranchId, Network, NetworkUpgrade,
+        ConsensusBranchId, Network, NetworkUpgrade, GENESIS_PREVIOUS_BLOCK_HASH,
     },
     serialization::{BytesInDisplayOrder, Duration32, ZcashDeserialize, ZcashSerialize},
     subtree::NoteCommitmentSubtreeIndex,
@@ -120,6 +121,7 @@ use types::{
             ZCASHD_FUNDING_STREAM_ORDER,
         },
         proposal::proposal_block_from_template,
+        synced_to_tip,
         trace::{next_request_id, BuildTimes, MiningTemplateTrace, WaitReason},
         BlockTemplateResponse, BlockTemplateTimeSource, GetBlockTemplateHandler,
         GetBlockTemplateParameters, GetBlockTemplateResponse, TemplateBuildWork,
@@ -130,6 +132,7 @@ use types::{
     get_raw_mempool::{self, GetRawMempoolResponse},
     get_standard_fee::GetStandardFeeResponse,
     long_poll::LongPollInput,
+    miner_mesh_info::{GetMinerMeshInfoResponse, MeshNode, MinerMeshSources},
     network_info::{GetNetworkInfoResponse, NetworkInfo},
     peer_info::PeerInfo,
     submit_block::{
@@ -250,6 +253,7 @@ pub(crate) const RPC_METHOD_ACCESS: &[(&str, RpcAccess)] = &[
     ("invalidateblock", RpcAccess::Admin),
     ("reconsiderblock", RpcAccess::Admin),
     ("preciousblock", RpcAccess::Admin),
+    ("getminermeshinfo", RpcAccess::Admin),
     ("generate", RpcAccess::Test),
     ("addnode", RpcAccess::Test),
     ("rpc.discover", RpcAccess::Unauthenticated),
@@ -294,6 +298,8 @@ pub(super) const PARAM_VERBOSITY_DESC: &str = "Whether to include verbose output
 pub(super) const PARAM_N_DESC: &str = "The output index in the transaction.";
 pub(super) const PARAM_INCLUDE_MEMPOOL_DESC: &str =
     "Whether to include mempool transactions in the response.";
+pub(super) const RESULT_GETMINERMESHINFO_DESC: &str =
+    "The node's miner mesh window, ranked gateways, connection slots, and registered peers.";
 pub(super) const RESULT_PRECIOUSBLOCK_DESC: &str =
     "Always null. Errors are returned as JSON-RPC errors.";
 
@@ -828,6 +834,49 @@ pub trait RpcServer {
     #[method(name = "getpeerinfo")]
     async fn get_peer_info(&self) -> Result<Vec<PeerInfo>>;
 
+    /// Returns this node's view of the miner mesh.
+    ///
+    /// The response is a [`GetMinerMeshInfoResponse`] JSON struct: the
+    /// gateways recent blocks name, the connection places this node holds for
+    /// the best of them, and its v2 peers.
+    ///
+    /// Zakura-specific.
+    /// method: post
+    /// tags: network
+    ///
+    /// # Notes
+    ///
+    /// A node that prefers gateways, because it mines or sets
+    /// `mining.miner_mesh`, counts the gateways that recent best-chain
+    /// coinbases name, and while it is synced, v2 networking holds up to ten connection
+    /// places that ordinary peers cannot fill for the highest-ranked gateways
+    /// it can reach. A relay's template nodes keep their places whether or
+    /// not it is synced. Each gateway's `state` is `preferred` when it may fill a
+    /// held place, `standby` when it is reachable but ranked below those,
+    /// `backoff` when it is known but waiting out a failed dial or a lost
+    /// connection, `unmatched` when v2 networking has no usable dial address for it,
+    /// and `ambiguous` when v2 networking knows two or more nodes with its ID.
+    ///
+    /// A relay's template nodes, the ones `mining.miner_mesh_template_nodes`
+    /// lists, come first in `gateways` with `template_node` true. Within the
+    /// funded places, each keeps a held place whatever its `state`, unless it
+    /// is `ambiguous`, and `connected` says whether it is connected now.
+    ///
+    /// A gateway's `gateway_id` is the 20-byte ID the blocks name it by, the
+    /// first 20 bytes of its v2 node ID. Each peer's `node_id` is its full
+    /// 32-byte v2 node ID.
+    ///
+    /// `synced` is evaluated at request time. The ranking and held places reflect
+    /// the last update applied by networking and can lag a change in tip freshness.
+    ///
+    /// `announced_gateways` lists the gateway IDs this node's coinbases name:
+    /// its own, or the relay `mining.miner_mesh_gateways` names.
+    ///
+    /// `window` is null on a node that does not prefer gateways, and `slots`
+    /// is null on a node that runs no v2 networking.
+    #[method(name = "getminermeshinfo")]
+    async fn get_miner_mesh_info(&self) -> Result<GetMinerMeshInfoResponse>;
+
     /// Requests that a ping be sent to all other nodes, to measure ping time.
     ///
     /// Results provided in getpeerinfo, pingtime and pingwait fields are decimal seconds.
@@ -1060,6 +1109,9 @@ where
 
     /// The services this node sends in its legacy P2P handshake, reported by `getnetworkinfo`.
     local_services: PeerServices,
+
+    /// Where `getminermeshinfo` reads the miner mesh state.
+    miner_mesh: MinerMeshSources,
 
     // Services
     //
@@ -1433,6 +1485,7 @@ where
             rpc_surface: RpcSurface::Full,
             end_of_support_height: None,
             local_services: PeerServices::NODE_NETWORK,
+            miner_mesh: MinerMeshSources::default(),
             mempool: mempool.clone(),
             state: state.clone(),
             read_state: read_state.clone(),
@@ -1504,27 +1557,54 @@ where
     /// worker failures to RPC errors.
     ///
     /// Also returns how long the build waited to start and how long it ran.
+    ///
+    /// `bpv1_proposer` comes from the same
+    /// [`GetBlockTemplateHandler::template_bpv1_proposer`] answer that sized the selection of
+    /// `mempool_txs`, so the build never adds a commitment output the selection did not reserve.
+    ///
+    /// An empty template keeps `precomputed_coinbase` when the coinbase carries the BPv1
+    /// commitment this template needs, or none when it needs none.
     #[allow(clippy::too_many_arguments)]
     async fn build_mining_template(
         &self,
-        precomputed_coinbase: Option<TransactionTemplate<zakura_chain::amount::NegativeOrZero>>,
+        precomputed_coinbase: Option<types::get_block_template::PrecomputedCoinbase>,
         miner_params: &types::get_block_template::MinerParams,
         chain_info: &zakura_state::GetBlockTemplateChainInfo,
         long_poll_id: types::long_poll::LongPollId,
         mempool_txs: Vec<types::get_block_template::zip317::SelectedMempoolTx>,
         submit_old: Option<bool>,
+        bpv1_proposer: Option<Arc<dyn zakura_node_services::bpv1_proposer::Bpv1ProposerHook>>,
     ) -> Result<(BlockTemplateResponse, BuildTimes)> {
+        // An empty body's `C` does not depend on the parent, so the commitment matches the
+        // precomputed one unless BPv1 eligibility changed. Preparing it again registers the body
+        // under this parent's light-client root. The empty body's encoding is a few hashes, so
+        // it runs here.
+        let precomputed_coinbase = precomputed_coinbase
+            .filter(|_| mempool_txs.is_empty())
+            .filter(|precomputed| {
+                let bpv1_commitment = bpv1_proposer.as_ref().and_then(|proposer| {
+                    let height = chain_info.tip_height.next().ok()?;
+                    types::get_block_template::bpv1_template_commitment(
+                        proposer.as_ref(),
+                        chain_info.chain_history_root,
+                        height,
+                        std::iter::empty(),
+                    )
+                });
+                bpv1_commitment == precomputed.bpv1_commitment
+            });
         // An empty template with a completed coinbase has no proof work to queue.
-        if precomputed_coinbase.is_some() && mempool_txs.is_empty() {
+        if let Some(precomputed) = precomputed_coinbase {
             let started = std::time::Instant::now();
             let template = BlockTemplateResponse::new_internal(
                 &self.network,
-                precomputed_coinbase,
+                Some(precomputed.coinbase),
                 miner_params,
                 chain_info,
                 long_poll_id,
                 mempool_txs,
                 submit_old,
+                None,
             )
             .map_misc_error()?;
             let times = BuildTimes {
@@ -1534,13 +1614,18 @@ where
             return Ok((template, times));
         }
 
-        let work = match (&precomputed_coinbase, chain_info.tip_height.next()) {
-            (None, Ok(height)) => {
-                TemplateBuildWork::for_coinbase(&self.network, height, miner_params)
+        // When BPv1 encoding is active, run template construction
+        // on the blocking pool (`TemplateBuildWork::Proof`) even for transparent
+        // miners so Reed–Solomon encoding never blocks an async worker thread.
+        let work = if bpv1_proposer.is_some() {
+            TemplateBuildWork::Proof
+        } else {
+            match chain_info.tip_height.next() {
+                Ok(height) => TemplateBuildWork::for_coinbase(&self.network, height, miner_params),
+                // A parent with no next height leaves no proof to create, and the build rejects
+                // it.
+                Err(_) => TemplateBuildWork::ProofFree,
             }
-            // A coinbase that is already built leaves no proof to create, and neither does a
-            // parent with no next height, which the build rejects.
-            _ => TemplateBuildWork::ProofFree,
         };
         let network = self.network.clone();
         let miner_params = miner_params.clone();
@@ -1552,12 +1637,13 @@ where
                 let started = std::time::Instant::now();
                 let template = BlockTemplateResponse::new_internal(
                     &network,
-                    precomputed_coinbase,
+                    None,
                     &miner_params,
                     &chain_info,
                     long_poll_id,
                     mempool_txs,
                     submit_old,
+                    bpv1_proposer.as_ref(),
                 );
                 let times = BuildTimes {
                     wait: started.saturating_duration_since(requested),
@@ -1651,6 +1737,18 @@ where
             .await
     }
 
+    /// Returns the BPv1 proposer for a template with no mempool transactions.
+    ///
+    /// Such a template has no selection, and the commitment output always fits beside its
+    /// coinbase, so this is the template's only eligibility decision.
+    fn empty_template_bpv1_proposer(
+        &self,
+        chain_info: &zakura_state::GetBlockTemplateChainInfo,
+    ) -> Option<Arc<dyn zakura_node_services::bpv1_proposer::Bpv1ProposerHook>> {
+        let height = chain_info.tip_height.next().ok()?;
+        self.gbt.template_bpv1_proposer(height)
+    }
+
     /// Builds the coinbase-only template a long poll returns once it sees a new tip.
     ///
     /// Miners want work on the new tip before the mempool has caught up with it, so this
@@ -1662,7 +1760,7 @@ where
     async fn new_tip_template(
         &self,
         request_id: u64,
-        precomputed_coinbase: Option<TransactionTemplate<zakura_chain::amount::NegativeOrZero>>,
+        precomputed_coinbase: Option<types::get_block_template::PrecomputedCoinbase>,
         miner_params: &types::get_block_template::MinerParams,
         chain_info: &zakura_state::GetBlockTemplateChainInfo,
         rejection_state: &types::get_block_template::TemplateRejections,
@@ -1688,6 +1786,7 @@ where
                 long_poll_id,
                 vec![],
                 submit_old,
+                self.empty_template_bpv1_proposer(chain_info),
             )
             .await?;
         let response = self
@@ -1729,6 +1828,7 @@ where
                 long_poll_id,
                 vec![],
                 submit_old,
+                self.empty_template_bpv1_proposer(chain_info),
             )
             .await?;
 
@@ -1883,7 +1983,7 @@ where
         submitted_at: std::time::Instant,
         submission: MinedBlockSubmission,
     ) -> Result<SubmitBlockResponse> {
-        let mut block_verifier_router = self.gbt.block_verifier_router();
+        let block_verifier_router = self.gbt.block_verifier_router();
         let height = block
             .coinbase_height()
             .ok_or_error(0, "coinbase height not found")?;
@@ -1895,78 +1995,41 @@ where
         // Block gossip sizes its advert fan-out from this. Sizing walks every transaction, so it
         // runs only after the reservation rejects duplicate and over-capacity submissions.
         let size = block.zcash_serialized_size();
-        let admission = zakura_state::BlockAdmission::pending();
-        let request = zakura_consensus::Request::CommitMined {
-            block: block.clone().into(),
+        let lifecycle = submission_lifecycle::Submission {
+            block,
+            hash: block_hash,
+            height,
             size,
-            admission: admission.clone(),
-        };
-        let pending_blocks = self.gbt.pending_blocks();
-        let mined_block_sender = self.gbt.mined_block_sender();
-        let optimistic_block_inventory = self.gbt.optimistic_block_inventory();
-
-        // This task owns the commit and registry lifecycle. RPC cancellation only detaches it.
-        let lifecycle = tokio::spawn(async move {
-            let _submission_guard = submission_guard;
-            let verification =
-                async move { block_verifier_router.ready().await?.call(request).await };
-            tokio::pin!(verification);
-
-            let admission_start = std::time::Instant::now();
-            let mut pending_registration = None;
-            let mut early_sent = false;
-            let verification_result = tokio::select! {
-                biased;
-
-                // Observe a completed commit before advertising its pending body.
-                result = &mut verification => result,
-                admitted = admission.wait() => {
-                    metrics::histogram!("mining.state_admission.duration_seconds")
-                        .record(admission_start.elapsed().as_secs_f64());
-                    if admitted
-                        && admission.optimistic_relay_authorized()
-                        && optimistic_block_inventory
-                    {
-                        if let Some(registration) = pending_blocks.insert(block.clone()) {
-                            let event = EarlyMinedBlock {
-                                admission: admission.clone(),
-                                hash: block_hash,
-                                height,
-                                size,
-                                submitted_at,
-                                submission,
-                                pending: registration.signal(),
-                            };
-                            if mined_block_sender.send(event).is_ok() {
-                                early_sent = true;
-                                pending_registration = Some(registration);
-                            }
-                        }
-                    }
-                    verification.await
-                },
-            };
-
-            if let Some(registration) = pending_registration {
-                registration.resolve(
-                    verification_result
-                        .as_ref()
-                        .map(|_| block.clone())
-                        .map_err(|_| ()),
-                );
-            }
-
-            if verification_result.is_err() && early_sent {
-                metrics::counter!("mining.optimistic_inventory.post_admission_failures")
-                    .increment(1);
-                tracing::warn!(
-                    ?block_hash,
-                    ?height,
-                    "mined block failed contextual commit after state admission"
-                );
-            }
-            verification_result
-        });
+            submitted_at,
+            method: submission,
+            reservation: submission_guard,
+        }
+        .spawn(
+            block_verifier_router,
+            self.gbt.mined_block_sender(),
+            submission_lifecycle::RelayPolicy::AfterStateAdmission {
+                pending_blocks: self.gbt.pending_blocks(),
+                optimistic_block_inventory: self.gbt.optimistic_block_inventory(),
+                bpv1_proposer: self.gbt.bpv1_proposer(),
+            },
+            move |outcome| {
+                let submission_lifecycle::VerificationOutcome::Completed(result) =
+                    outcome.verification
+                else {
+                    unreachable!("ordinary submissions use the verifier's existing deadlines")
+                };
+                if result.is_err() && outcome.relay.requested {
+                    metrics::counter!("mining.optimistic_inventory.post_admission_failures")
+                        .increment(1);
+                    tracing::warn!(
+                        ?block_hash,
+                        ?height,
+                        "mined block failed contextual commit after state admission"
+                    );
+                }
+                result
+            },
+        );
 
         let block_verifier_router_response = lifecycle.await.map_err(|error| {
             ErrorObject::new(
@@ -1975,13 +2038,23 @@ where
             )
         })?;
 
+        Self::mined_block_response(
+            block_verifier_router_response,
+            block_hash,
+            height,
+            submission,
+        )
+    }
+
+    fn mined_block_response(
+        block_verifier_router_response: std::result::Result<block::Hash, tower::BoxError>,
+        block_hash: block::Hash,
+        height: Height,
+        submission: MinedBlockSubmission,
+    ) -> Result<SubmitBlockResponse> {
         let chain_error = match block_verifier_router_response {
-            // Currently, this match arm returns `null` (Accepted) for blocks committed
-            // to any chain, but Accepted is only for blocks in the best chain.
-            //
-            // TODO (#5487):
-            // - Inconclusive: check if the block is on a side-chain
-            // The difference is important to miners, because they want to mine on the best chain.
+            // Acceptance means local commitment, including a side chain. It does not
+            // promise best-chain selection or delivery to any peer.
             Ok(hash) => {
                 tracing::info!(
                     ?hash,
@@ -2013,6 +2086,12 @@ where
 
         let response = match chain_error {
             Ok(source) if source.is_duplicate_request() => SubmitBlockErrorResponse::Duplicate,
+            Ok(source)
+                if submission == MinedBlockSubmission::TrustedBlock
+                    && source.is_verification_unavailable() =>
+            {
+                SubmitBlockErrorResponse::Inconclusive
+            }
             Ok(RouterError::Block { source })
                 if matches!(
                     source.as_ref(),
@@ -2042,8 +2121,10 @@ where
             // if mining pools really need it.
             Ok(_verify_chain_error) => SubmitBlockErrorResponse::Rejected,
 
-            // This match arm is currently unreachable, but if future changes add extra error types,
-            // we want to turn them into `Rejected`.
+            // A closed verifier buffer can fail readiness without returning a block verdict.
+            Err(_) if submission == MinedBlockSubmission::TrustedBlock => {
+                SubmitBlockErrorResponse::Inconclusive
+            }
             Err(_unknown_error_type) => SubmitBlockErrorResponse::Rejected,
         };
 
@@ -2056,10 +2137,29 @@ where
         self
     }
 
+    /// Attaches the optional BPv1 proposer hook for template-time commitment
+    /// embedding and solved-block publication.
+    pub fn with_bpv1_proposer(
+        mut self,
+        proposer: Arc<dyn zakura_node_services::bpv1_proposer::Bpv1ProposerHook>,
+    ) -> Self {
+        self.gbt.set_bpv1_proposer(proposer);
+        self
+    }
+
     /// Writes a `mining_template.jsonl` row to `trace` for each stage of the
     /// `getblocktemplate` path from a new tip to a returned template.
     pub fn with_template_trace(mut self, trace: JsonlEventEmitter) -> Self {
         self.gbt.trace = MiningTemplateTrace(trace);
+        self
+    }
+
+    /// Makes every coinbase this node builds name the gateway in `commitment`.
+    ///
+    /// When `mining.miner_mesh` is set, the node passes the gateway
+    /// `mining.miner_mesh_gateways` names, or else its own v2 node ID.
+    pub fn with_mesh_commitment(mut self, commitment: MinerMeshCommitment) -> Self {
+        self.gbt.set_mesh_commitment(commitment);
         self
     }
 
@@ -2069,6 +2169,14 @@ where
     /// When unset, `getnetworkinfo` reports [`PeerServices::NODE_NETWORK`].
     pub fn with_local_services(mut self, local_services: PeerServices) -> Self {
         self.local_services = local_services;
+        self
+    }
+
+    /// Sets where `getminermeshinfo` reads the miner mesh state.
+    ///
+    /// When unset, it reports no counts and no v2 networking.
+    pub fn with_miner_mesh(mut self, miner_mesh: MinerMeshSources) -> Self {
+        self.miner_mesh = miner_mesh;
         self
     }
 
@@ -2353,6 +2461,9 @@ where
             estimated_height,
             chain_supply: GetBlockchainInfoBalance::chain_supply(value_balance),
             value_pools: GetBlockchainInfoBalance::value_pools(value_balance, None),
+            nsm_value_balance: nsm_value_balance_zat
+                .and_then(|balance| balance.constrain().ok())
+                .map(|balance| GetBlockchainInfoBalance::nsm(network, tip_height, balance, None)),
             nsm_value_balance_zat,
             upgrades,
             consensus,
@@ -2657,15 +2768,31 @@ where
                 unreachable!("unmatched response to a BlockInfo request");
             };
 
+            // The parent's balances can be missing if it left the non-finalized state between
+            // the two reads. Then the change is unknown, except before genesis, where it is zero.
             let delta = block_info.as_ref().and_then(|d| {
                 let value_pools = d.value_pools().constrain::<NegativeAllowed>().ok()?;
-                let prev_value_pools = prev_block_info
-                    .map(|d| d.value_pools().constrain::<NegativeAllowed>())
-                    .unwrap_or(Ok(ValueBalance::<NegativeAllowed>::zero()))
-                    .ok()?;
+                let prev_value_pools = match prev_block_info {
+                    Some(prev) => prev.value_pools().constrain::<NegativeAllowed>().ok()?,
+                    None if previous_block_hash == GENESIS_PREVIOUS_BLOCK_HASH => {
+                        ValueBalance::<NegativeAllowed>::zero()
+                    }
+                    None => return None,
+                };
                 (value_pools - prev_value_pools).ok()
             });
             let size = size.or(block_info.as_ref().map(|d| d.size() as usize));
+            let nsm_value_balance = block_info.as_ref().and_then(|d| {
+                let balance = d
+                    .value_pools()
+                    .nsm_value_balance_amount()
+                    .constrain()
+                    .ok()?;
+                let change = delta.map(|delta| delta.nsm_value_balance_amount());
+                Some(GetBlockchainInfoBalance::nsm(
+                    &network, height, balance, change,
+                ))
+            });
 
             Ok(GetBlockResponse::Object(Box::new(BlockObject {
                 hash,
@@ -2684,6 +2811,7 @@ where
                 chain_supply: block_info
                     .as_ref()
                     .map(|d| GetBlockchainInfoBalance::chain_supply(*d.value_pools())),
+                nsm_value_balance,
                 value_pools: block_info
                     .map(|d| GetBlockchainInfoBalance::value_pools(*d.value_pools(), delta)),
                 size: size.map(|size| size as i64),
@@ -3522,7 +3650,7 @@ where
     ) -> Result<GetBlockTemplateResponse> {
         use types::get_block_template::{
             check_parameters, check_synced_to_tip, fetch_chain_info, fetch_mempool_transactions,
-            validate_block_proposal, zip317::select_mempool_transactions,
+            validate_block_proposal,
         };
 
         // Clone Services
@@ -3735,16 +3863,31 @@ where
                     // before we start waiting for a new tip since computing the coinbase tx takes a few
                     // seconds if the miner mines to a shielded address, and we want to return fast
                     // when the tip changes.
+                    //
+                    // An empty body's BPv1 commitment `C` does not depend on the parent, so the
+                    // coinbase carries it too. The precompute registers nothing with the
+                    // proposer: the new-tip template registers the body under the new parent's
+                    // light-client root, which is still unknown here.
+                    let bpv1_proposer = self.gbt.template_bpv1_proposer(precomputed_height);
                     let precompute_coinbase = |network, height, params| {
                         let work = TemplateBuildWork::for_coinbase(&network, height, &params);
                         self.gbt.run_template_build(work, move || {
+                            let bpv1_commitment = bpv1_proposer
+                                .and_then(|proposer| proposer.empty_template_commitment(height));
                             TransactionTemplate::new_coinbase(
                                 &network,
                                 height,
                                 &params,
                                 Amount::zero(),
                                 None,
+                                bpv1_commitment.as_ref().map(|c| c.as_slice()),
                             )
+                            .map(|coinbase| {
+                                types::get_block_template::PrecomputedCoinbase {
+                                    coinbase,
+                                    bpv1_commitment,
+                                }
+                            })
                         })
                     };
 
@@ -3903,8 +4046,17 @@ where
             let height = chain_info.tip_height.next().map_misc_error()?;
 
             // Select mempool transactions by ancestor-package priority.
+            // BPv1 eligibility is decided once, here. Selection reserves the 46-byte
+            // `OP_RETURN BP 01 C` coinbase output, and the build receives the same
+            // answer, so the commitment output never pushes a template past `MAX_BLOCK_BYTES`.
+            // This reservation must share one coinbase size estimate with the 46-byte miner
+            // mesh output (#2666), so a template can carry both.
+            let bpv1_proposer = self.gbt.template_bpv1_proposer(height);
+            let extra_coinbase_null_data_len = bpv1_proposer
+                .as_ref()
+                .map(|_| zakura_node_services::bpv1_proposer::BPV1_COMMITMENT_NULL_DATA_LEN);
             let selection_started = std::time::Instant::now();
-            let mempool_txs = select_mempool_transactions(
+            let mempool_txs = types::get_block_template::zip317::select_mempool_transactions(
                 &self.network,
                 height,
                 miner_params,
@@ -3918,6 +4070,7 @@ where
                 },
                 mempool_txs,
                 mempool_tx_deps,
+                extra_coinbase_null_data_len,
             )
             .map_misc_error()?;
             let selection = selection_started.elapsed();
@@ -3940,6 +4093,7 @@ where
                     server_long_poll_id,
                     mempool_txs,
                     submit_old,
+                    bpv1_proposer,
                 )
                 .await?;
             if let Some(response) = self
@@ -4186,6 +4340,31 @@ where
             .into_iter()
             .map(PeerInfo::from)
             .collect())
+    }
+
+    async fn get_miner_mesh_info(&self) -> Result<GetMinerMeshInfoResponse> {
+        let MinerMeshSources { coverage, endpoint } = &self.miner_mesh;
+        let miner_params = self.gbt.miner_params();
+        let node = MeshNode {
+            node_id: endpoint
+                .as_ref()
+                .map(|endpoint| *endpoint.local_node_id().as_bytes()),
+            announced_gateway: miner_params
+                .and_then(|params| params.mesh_commitment())
+                .map(|commitment| commitment.gateway_id()),
+            mining: miner_params.is_some(),
+            synced: synced_to_tip(&self.network, &self.latest_chain_tip).is_ok(),
+        };
+        let places = endpoint
+            .as_ref()
+            .map(|endpoint| endpoint.connection_places());
+        let coverage = coverage.as_ref().map(|coverage| coverage.borrow().clone());
+
+        Ok(GetMinerMeshInfoResponse::new(
+            node,
+            coverage.as_ref(),
+            places.as_ref(),
+        ))
     }
 
     async fn ping(&self) -> Result<()> {
@@ -4980,6 +5159,16 @@ pub struct GetBlockchainInfoResponse {
     #[getset(get = "pub")]
     value_pools: BlockchainValuePoolBalances,
 
+    /// The NSM value balance after the tip, in the same shape as a `valuePools` entry. Absent
+    /// when `nsm_value_balance_zat` is.
+    #[serde(
+        rename = "nsmValueBalance",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[getset(get = "pub")]
+    nsm_value_balance: Option<GetBlockchainInfoBalance>,
+
     /// The ZIP 234 NSM value balance, in zatoshis.
     ///
     /// This is an accounting counter rather than a pool of spendable value: it tracks
@@ -5168,6 +5357,7 @@ impl Default for GetBlockchainInfoResponse {
             estimated_height: Height(1),
             chain_supply: GetBlockchainInfoBalance::chain_supply(Default::default()),
             value_pools: GetBlockchainInfoBalance::zero_pools(),
+            nsm_value_balance: None,
             nsm_value_balance_zat: None,
             upgrades: IndexMap::new(),
             consensus: TipConsensusBranch {
@@ -5219,6 +5409,7 @@ impl GetBlockchainInfoResponse {
             value_pools,
             // Left unset so this constructor's signature stays stable; callers that
             // report the ZIP 234 counter set it with `with_nsm_value_balance_zat`.
+            nsm_value_balance: None,
             nsm_value_balance_zat: None,
             upgrades,
             consensus,
@@ -5555,6 +5746,7 @@ impl Default for GetBlockResponse {
             difficulty: None,
             chain_supply: None,
             value_pools: None,
+            nsm_value_balance: None,
             previous_block_hash: None,
             next_block_hash: None,
             solution: None,
@@ -5680,6 +5872,16 @@ pub struct BlockObject {
     )]
     #[getset(get = "pub")]
     value_pools: Option<BlockchainValuePoolBalances>,
+
+    /// The NSM value balance after this block and the block's change to it, in the same shape
+    /// as a `valuePools` entry.
+    #[serde(
+        rename = "nsmValueBalance",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[getset(get = "pub")]
+    nsm_value_balance: Option<GetBlockchainInfoBalance>,
 
     /// Information about the note commitment trees.
     #[getset(get_copy = "pub")]
@@ -6423,3 +6625,6 @@ pub enum AddNodeCommand {
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(transparent)]
 pub struct GetTxOutResponse(Option<types::transaction::OutputObject>);
+
+mod submission_lifecycle;
+pub(crate) mod trusted_block;

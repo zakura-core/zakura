@@ -26,7 +26,7 @@ use zakura_network::{
 };
 use zakura_sim::{
     harness::{
-        discovery_service::{spawn, NodeSpec},
+        discovery_service::{spawn, NodeSpec, EXCHANGE_BUDGET_MS},
         header_sync::wire_config,
         LinkEntry, LinkSpec, NetScenario,
     },
@@ -50,9 +50,11 @@ const DISCOVERY_TASKS: [&str; 5] = [
     "discovery_source",
 ];
 
-/// Runs the node with one verification slot and `peer-1`'s address, where
-/// no peer listens, as its static candidate, and `peer-0` dialing and
-/// opening a discovery stream, under the all-defaults Plan.
+/// Runs the node with one verification slot, `peer-1`'s address as its
+/// bootstrap peer and `peer-2`'s as a book entry, where no peer listens on
+/// either, and `peer-0` dialing and opening a discovery stream, under the
+/// all-defaults Plan. Only the bootstrap dialer dials a bootstrap peer, so
+/// the book entry is what the candidate dialer dials.
 fn run() -> RunReport {
     let mut sim = Sim::new(wire_config(), Plan::from_fuzz(&[]));
     spawn(
@@ -61,6 +63,7 @@ fn run() -> RunReport {
         &NodeSpec {
             verification_slots: 1,
             static_candidates: vec![1],
+            book_candidates: vec![2],
             peer_sample_limit: None,
         },
         &[PeerSpec {
@@ -136,6 +139,7 @@ fn run_peers(static_candidates: Vec<usize>, peers: &[PeerSpec]) -> RunReport {
         &NodeSpec {
             verification_slots: 1,
             static_candidates,
+            book_candidates: Vec::new(),
             peer_sample_limit: None,
         },
         peers,
@@ -174,14 +178,14 @@ fn peer_frames(report: &RunReport) -> Vec<(u64, String, &'static str)> {
         .collect()
 }
 
-/// The causes the node closed connections with.
+/// The labels of the causes the node closed connections with.
 fn closes(report: &RunReport) -> Vec<String> {
     report
         .log
         .entries()
         .iter()
         .filter_map(|entry| match &entry.obs {
-            Observation::ConnectionClosed { cause, .. } => Some(cause.clone()),
+            Observation::ConnectionClosed { cause, .. } => Some(cause.label().to_owned()),
             _ => None,
         })
         .collect()
@@ -316,16 +320,17 @@ fn the_node_dials_a_listening_static_candidate() {
 
 /// The node's datagrams to `peer` that [`a_redial_the_peer_never_handled`]
 /// drops, by ID on their link, from the log entries `entries`. Each redial
-/// after the node tore its first connection from `peer` down starts with a
-/// client Initial, padded to at least 1,200 bytes, and the redial's later
-/// datagrams are dropped until the node ends it with a registration or a
-/// failed dial. The first redial the node ends with a refused handshake is
-/// the last one dropped.
+/// after the node tore its first connection from `peer` down starts with
+/// [`FIRST_FLIGHT_DATAGRAMS`] Initial datagrams, each at least 1,200 bytes.
+/// The redial's later datagrams are dropped until the node ends it
+/// with a registration or a failed dial. The first redial the node ends with
+/// a refused handshake is the last one dropped.
 fn dropped_redial(entries: &[zakura_sim::observe::Entry], peer: std::net::SocketAddr) -> Vec<u64> {
     let remote = peer.to_string();
     let to_peer = format!("{NODE_ADDR}->{peer}");
     let mut torn_down = false;
     let mut redialing = false;
+    let mut first_flight_sent = 0;
     let mut dropped = Vec::new();
     for entry in entries {
         match &entry.obs {
@@ -346,10 +351,13 @@ fn dropped_redial(entries: &[zakura_sim::observe::Entry], peer: std::net::Socket
                 outcome: DatagramOutcome::Sent,
                 ..
             } if *link == to_peer && torn_down => {
-                if redialing {
+                if redialing && first_flight_sent < FIRST_FLIGHT_DATAGRAMS && *len >= 1_200 {
+                    first_flight_sent += 1;
+                } else if redialing {
                     dropped.push(*id);
                 } else if *len >= 1_200 {
                     redialing = true;
+                    first_flight_sent = 1;
                 }
             }
             _ => {}
@@ -357,6 +365,10 @@ fn dropped_redial(entries: &[zakura_sim::observe::Entry], peer: std::net::Socket
     }
     dropped
 }
+
+/// Two Initial datagrams carry the ClientHello, and a third adds padding
+/// so the listener can send its full reply before validating the address.
+const FIRST_FLIGHT_DATAGRAMS: usize = 3;
 
 /// The production QUIC handshake timeout a listening peer accepts with,
 /// from the config the wire node builds.
@@ -373,14 +385,14 @@ fn handshake_timeout_ns() -> u64 {
 }
 
 /// The node redials `peer-0`, which listens, and a focused Plan drops every
-/// datagram the node sends on the redial after its first Initial, until the
-/// node refuses the redial's handshake, at least the peer's QUIC
-/// handshake timeout after the redial's Initial. The peer's flight reaches the node, so the node's QUIC
-/// handshake completes, but the node's last flight never reaches the peer,
-/// whose handshake ends before `Acceptor::handle`. So the node refuses
-/// a handshake the peer never counted as a connection. The node's next
-/// connection to the peer registers, the exchange completes on it, and the
-/// peer's frames are placed on it.
+/// datagram the node sends after its padded first flight, until the node
+/// refuses the redial's handshake. The refusal comes at least one QUIC
+/// handshake timeout after the first flight's last datagram. The peer's
+/// flight reaches the node, so the node's QUIC handshake completes. The
+/// node's last flight never reaches the peer, whose handshake ends before
+/// `Acceptor::handle`. The node refuses a handshake the peer never counted
+/// as a connection. The next connection registers, the exchange completes,
+/// and the peer's frames are placed on that connection.
 ///
 /// This fails with `UnplacedRecord` if the node and the peer count the
 /// peer's connections apart (#2160), and if the drops, the refusal or the
@@ -423,6 +435,7 @@ fn a_redial_the_peer_never_handled() {
                 &NodeSpec {
                     verification_slots: 1,
                     static_candidates: vec![0],
+                    book_candidates: Vec::new(),
                     peer_sample_limit: None,
                 },
                 &peers,
@@ -460,8 +473,9 @@ fn a_redial_the_peer_never_handled() {
             } if *from == remote)
         })
         .expect("the node refused the redial's handshake");
-    // The redial's Initial is the node's datagram to the peer just before
-    // the first one dropped.
+    // The first flight's last datagram is the node's datagram to the peer just
+    // before the first one dropped. The peer's handshake timeout runs from
+    // its first, which is no later.
     let initial = dropped[0] - 1;
     let initial_at = entries
         .iter()
@@ -582,29 +596,33 @@ fn a_peer_holds_an_answer_and_asks_on_its_own() {
     assert_eq!(closes(&report), ["discovery_exchange_complete"]);
 }
 
-/// A peer that holds an answer past the node's 2 s initial wait times the
-/// exchange out. Without the peer's `Hello`, the node closes with
-/// `discovery_exchange_timed_out`. Without its `Peers`, the node's
-/// `GetPeers` exchange is still open when the session retires its queries,
-/// so the writer fence closes first, with `unfinished_exchange`.
+/// A peer that holds an answer past the node's discovery-only exchange
+/// budget ([`EXCHANGE_BUDGET_MS`]) times the exchange out, and the node
+/// closes with `discovery_exchange_timed_out`. An answer that arrives after
+/// the 2 s initial wait but within the budget still completes the
+/// exchange, because the listening node waits out the budget for its
+/// dialer. Without its `Peers`, the node's `GetPeers` exchange is still
+/// open when the session retires its queries, so the writer fence resets
+/// only the session, and the timeout still names the close.
 #[test]
 fn a_held_answer_times_the_exchange_out() {
-    for (answer, cause) in [
-        (Answer::Hello, "discovery_exchange_timed_out"),
-        (Answer::Peers, "unfinished_exchange"),
-    ] {
+    for answer in [Answer::Hello, Answer::Peers] {
         let peers = [discovering(
             PeerSpec::dialing(),
             DiscoveryScript {
                 holds: vec![Hold {
                     answer,
-                    until_ms: 3_000,
+                    until_ms: EXCHANGE_BUDGET_MS + 1_000,
                 }],
                 ..DiscoveryScript::default()
             },
         )];
         let report = run_peers(Vec::new(), &peers);
         assert_eq!(report.end.harness, None, "{answer:?}: {:?}", report.end);
-        assert_eq!(closes(&report), [cause], "{answer:?}");
+        assert_eq!(
+            closes(&report),
+            ["discovery_exchange_timed_out"],
+            "{answer:?}"
+        );
     }
 }

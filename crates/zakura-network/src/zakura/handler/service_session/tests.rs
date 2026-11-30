@@ -258,12 +258,18 @@ impl Fixture {
         if let Some(max_open_streams) = max_open_streams {
             local.max_open_streams = max_open_streams;
         }
+        // The client's node ID sorts below the server's, so the client wins
+        // an open collision; the tests that hold credit rely on that.
         let server = LocalEndpointFactory::with_limits(&local)
-            .endpoint(93101)
-            .await?;
-        let client = LocalEndpointFactory::with_limits(&local)
             .endpoint(93102)
             .await?;
+        let client = LocalEndpointFactory::with_limits(&local)
+            .endpoint(93101)
+            .await?;
+        assert!(
+            client.local_id() < server.local_id(),
+            "the fixture's client must win open collisions"
+        );
         let (server_tx, server_sessions) = mpsc::channel(2);
         let (client_tx, client_sessions) = mpsc::channel(2);
         let (server_sibling_tx, server_siblings) = mpsc::channel(1);
@@ -712,6 +718,7 @@ async fn serving_sets_the_window_to_the_negotiated_shares() -> Result<(), BoxErr
                 ConnectionServeContext {
                     capability_epoch: handler.capability_epoch.load(Ordering::SeqCst),
                     limits: local.clamp(&local.initial_limits()),
+                    metered_epoch: Instant::now(),
                     // The sibling only: the session service's kinds stay out.
                     accepted_capabilities: SIBLING.capability,
                     role: "responder",
@@ -721,6 +728,7 @@ async fn serving_sets_the_window_to_the_negotiated_shares() -> Result<(), BoxErr
                     conn: ZakuraConnTrace::without_peer(1),
                     control_handshake: None,
                     registration_report: None,
+                    connection_token: None,
                 },
             )
             .await
@@ -873,6 +881,7 @@ impl RawFixture {
                     ConnectionServeContext {
                         capability_epoch: handler.capability_epoch.load(Ordering::SeqCst),
                         limits,
+                        metered_epoch: Instant::now(),
                         accepted_capabilities: DATA.capability | SIBLING.capability,
                         role: "responder",
                         direction: ServicePeerDirection::Inbound,
@@ -881,6 +890,7 @@ impl RawFixture {
                         conn: ZakuraConnTrace::without_peer(1),
                         control_handshake: None,
                         registration_report: None,
+                        connection_token: None,
                     },
                 )
                 .await
@@ -1385,6 +1395,7 @@ fn raw_worker_context(client: &QuicEndpoint, slots: Arc<Semaphore>) -> StreamWor
         stream_token: cancel.child_token(),
         close_cause: CloseCause::new(),
         freshness_tx,
+        kind_version: (0, 0),
     }
 }
 
@@ -1957,7 +1968,15 @@ async fn prelude_frame_cap_must_fit_a_header_and_a_payload_byte() -> Result<(), 
             "cap {cap}"
         );
         if !admitted {
-            assert_eq!(close_cause.get(), Some("undersized_frame_cap"), "cap {cap}");
+            assert_eq!(
+                close_cause.get(),
+                Some(CloseOutcome::fault(
+                    SIBLING.kind,
+                    SIBLING.version,
+                    CloseRow::CONN_CLOSE_16
+                )),
+                "cap {cap}"
+            );
             let mut byte = [0; 1];
             let read = timeout(TEST_TIMEOUT, recv.read_exact(&mut byte)).await?;
             assert!(
@@ -2132,6 +2151,9 @@ async fn failed_write_records_cause_before_claim_cancels_session() -> Result<(),
         match expected {
             Some(OrderedStreamFailure::RemoteClose) => peer_recv.stop(0u32.into())?,
             Some(OrderedStreamFailure::WriteTimeout) => {}
+            Some(OrderedStreamFailure::ReadTimeout) => {
+                unreachable!("this fixture drives writes and resets")
+            }
             None => cancel.cancel(),
         }
         timeout(TEST_TIMEOUT, cancel.cancelled()).await?;

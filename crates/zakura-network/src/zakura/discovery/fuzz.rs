@@ -122,9 +122,11 @@ fn record_with_services(
     expires: u64,
     services: Vec<ZakuraServiceId>,
 ) -> ZakuraNodeRecord {
-    ZakuraNodeRecord::sign(
+    // A replay rebuilds its records, so their bytes may not depend on a
+    // random hedge.
+    ZakuraNodeRecord::sign_with_randomness(
         ZakuraNodeRecordBody {
-            node_id: signer.public(),
+            keys: signer.key_list().clone(),
             direct_addrs: vec![socket(address)],
             services,
             zakura_protocol_min: ZAKURA_PROTOCOL_VERSION_CURRENT,
@@ -136,6 +138,7 @@ fn record_with_services(
             extensions: Vec::new(),
         },
         signer,
+        [0; 32],
     )
     .expect("the signer authors its own record")
 }
@@ -428,7 +431,7 @@ impl BookDriver {
                 self.sample = sample.iter().map(signed_bytes).collect();
                 assert!(sample.len() <= limit.min(SAMPLE_WINDOW), "{BOOK_PROPERTY}");
                 let ids: HashSet<NodeId> =
-                    sample.iter().map(|record| record.body.node_id).collect();
+                    sample.iter().map(|record| record.body.node_id()).collect();
                 assert_eq!(
                     ids.len(),
                     sample.len(),
@@ -436,7 +439,7 @@ impl BookDriver {
                 );
                 // A sample discloses only live, vouched records, as stored.
                 for record in &sample {
-                    let node_id = record.body.node_id;
+                    let node_id = record.body.node_id();
                     let tracked = self
                         .tracked
                         .get(&node_id)
@@ -1682,8 +1685,8 @@ fn encode_book_v3(op: &BookOp) -> [u8; BOOK_OP_BYTES] {
         .unwrap_or_else(|| panic!("decoder v3 has no bytes for {op:?}"))
 }
 
-/// The committed record-book witness, `zakura-sim`'s
-/// `tests/fixtures/discovery-record-book.bin`, under the current decoder.
+/// The record-book witness, `zakura-sim`'s `discovery-record-book` seed,
+/// under the current decoder.
 ///
 /// Its steps reach each planted bypass's trigger:
 /// - step 6 evicts at the record limit;
@@ -1736,3 +1739,12 @@ pub fn discovery_book_witness_bytes() -> Vec<u8> {
     .flat_map(encode_book_v3)
     .collect()
 }
+
+/// The session-installation witness, `zakura-sim`'s
+/// `discovery-session-installation` seed: it installs a current result,
+/// rejects a stale result, retains a hint, and reads it.
+pub const DISCOVERY_STATE_WITNESS: &[u8] = &[
+    0, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 0, 0, 1, 1, 5, 0, 0, 0, 4, 0, 1, 1, 5, 0, 0, 0, 6, 0, 1, 1,
+    7, 0, 0, 40, 8, 0, 0, 0, // Peer 0 disconnects while peer 1's `Hello` installs.
+    3, 0, 1, 0, 0, 1, 0, 0, 3, 1, 0, 0, 4, 1, 0, 0, 5, 0, 0, 0, 8, 0, 0, 0,
+];

@@ -900,9 +900,11 @@ impl TransportTap {
             let load = TransportFact::HandshakeCounts {
                 connections: sample.connections,
                 inbound_connections: sample.inbound_connections,
-                connection_permits: sample.connection_permits,
-                inbound_connection_permits: sample.inbound_connection_permits,
+                node_connections: sample.node_connections,
+                inbound_node_connections: sample.inbound_node_connections,
+                ordinary_inbound_connections: sample.ordinary_inbound_connections,
                 connection_cap: sample.connection_cap,
+                gateway_capacity: sample.gateway_capacity,
                 address_cap: sample.address_cap,
                 quic_handoffs: quic.handoffs,
                 quic_pending: quic.pending,
@@ -1259,6 +1261,29 @@ impl TransportTap {
                 self.remote(conn_id)?,
                 TransportFact::FrameRead { quic_stream, seq },
             ),
+            TransportEvent::FrameHeld {
+                conn_id,
+                quic_stream,
+                seq,
+                bytes,
+            } => (
+                Some(conn_id),
+                self.remote(conn_id)?,
+                TransportFact::FrameHeld {
+                    quic_stream,
+                    seq,
+                    bytes,
+                },
+            ),
+            TransportEvent::FrameReleased {
+                conn_id,
+                quic_stream,
+                seq,
+            } => (
+                Some(conn_id),
+                self.remote(conn_id)?,
+                TransportFact::FrameReleased { quic_stream, seq },
+            ),
             TransportEvent::Regulated {
                 conn_id,
                 quic_stream,
@@ -1308,13 +1333,7 @@ impl TransportTap {
                 remote,
                 conn_id,
                 cause,
-            } => (
-                conn_id,
-                remote,
-                TransportFact::CloseDecided {
-                    cause: cause.map(str::to_owned),
-                },
-            ),
+            } => (conn_id, remote, TransportFact::CloseDecided { cause }),
             TransportEvent::TornDown { conn_id } => (
                 Some(conn_id),
                 self.remote(conn_id)?,

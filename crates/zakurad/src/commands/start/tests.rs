@@ -1,9 +1,9 @@
 use eyre::eyre;
 use tokio_util::sync::CancellationToken;
-use zakura_chain::block;
+use zakura_chain::{block, miner_mesh::GatewayId};
 
 use super::{error_exit_status, supervise_block_sync_driver, NodeTasks, StartCmd};
-use crate::components::zcashd_compat;
+use crate::components::{miner_mesh::LocalGateway, zcashd_compat};
 use crate::config::ZakuradConfig;
 use zakura_network::types::PeerServices;
 use zakura_network::P2pStack;
@@ -28,6 +28,29 @@ async fn shutdown_cannot_mask_a_ready_writer_failure() {
             .unwrap_err()
             .to_string(),
         "task failed"
+    );
+}
+
+/// The node keeps the first sighting of each block legacy peers show it, to rank the block's
+/// body. If peers could fill that store, they could deny an honest block its place, so at the
+/// default connection limits it must hold everything they can show it while an entry lasts.
+///
+/// The store's size and lifetime are set in `zakura-consensus`. Each connection's allowance
+/// and the connection limits are set in `zakura-network`, which does not depend on it. This
+/// test fails if either side changes without the other.
+#[test]
+fn legacy_peers_cannot_fill_the_block_sighting_store_at_the_default_limits() {
+    use zakura_consensus::AnnouncementClaims;
+
+    let most_shown = zakura_network::BlockAnnouncementHook::most_blocks_passed_within(
+        &ZakuradConfig::default().network,
+        AnnouncementClaims::LEGACY_SIGHTING_LIFETIME,
+    );
+    assert!(
+        most_shown <= AnnouncementClaims::MAX_LEGACY_SIGHTINGS,
+        "legacy peers can show the node {most_shown} blocks while a sighting lasts, but the \
+         store holds {}: raise the store's size or lower what one connection may pass on",
+        AnnouncementClaims::MAX_LEGACY_SIGHTINGS,
     );
 }
 
@@ -110,6 +133,419 @@ fn blocksync_throughput_probe_requires_v2_p2p() {
         ),
         "unexpected error: {error}"
     );
+}
+
+#[test]
+fn announcing_a_gateway_requires_v2_p2p() {
+    let cmd = StartCmd {
+        filters: Vec::new(),
+        zcashd_compat: false,
+        unsafe_low_specs: false,
+    };
+    let mut config = ZakuradConfig::default();
+    config.network.p2p_stack = P2pStack::Legacy;
+    config.mining.miner_mesh = true;
+
+    let error = cmd
+        .override_config(config.clone())
+        .expect_err("a gateway needs the v2 stack");
+    assert!(
+        error
+            .to_string()
+            .contains("mining.miner_mesh requires the Zakura P2P v2 stack"),
+        "unexpected error: {error}"
+    );
+
+    // The same node starts without the flag, and with the flag once it runs v2.
+    config.mining.miner_mesh = false;
+    cmd.override_config(config.clone())
+        .expect("a legacy node that does not announce is valid");
+    config.mining.miner_mesh = true;
+    config.network.p2p_stack = P2pStack::Dual;
+    cmd.override_config(config.clone())
+        .expect("a v2 node can announce");
+
+    // A gateway others cannot dial, or a node that builds no coinbase, is warned about but
+    // not refused. The warnings themselves are not captured here.
+    config.network.zakura.listen_addr = None;
+    config.mining.miner_address = None;
+    cmd.override_config(config)
+        .expect("a gateway without a listen address or miner address still starts");
+}
+
+/// A gateway that cannot keep a key file would come back with a new ID, so it refuses to
+/// start. One whose key is saved, or that announces nothing, starts.
+#[test]
+fn announcing_a_gateway_requires_a_key_that_survives_restarts() {
+    let dir = tempfile::tempdir().expect("failed to create temp dir");
+    // The identity directory's path is taken by a regular file, so it can hold no key file.
+    let blocked = dir.path().join("blocked");
+    std::fs::write(&blocked, "").expect("write the blocking file");
+
+    let mut config = ZakuradConfig::default();
+    config.network.p2p_stack = P2pStack::Dual;
+    config.network.identity_dir = blocked;
+
+    StartCmd::network_config_for_start(&config)
+        .expect("a node that does not announce may have no usable key file");
+
+    config.mining.miner_mesh = true;
+    let error = StartCmd::network_config_for_start(&config)
+        .expect_err("a gateway must be able to keep its key");
+    assert!(
+        error
+            .to_string()
+            .contains("mining.miner_mesh needs a node key that stays the same across restarts"),
+        "unexpected error: {error}"
+    );
+
+    config.network.identity_dir = dir.path().join("identity");
+    let network = StartCmd::network_config_for_start(&config)
+        .expect("a gateway with a writable key directory saves its key");
+    let persisted = config
+        .network
+        .zakura_secret_key()
+        .expect("read the saved identity")
+        .public();
+    std::fs::rename(&config.network.identity_dir, dir.path().join("moved"))
+        .expect("move the identity directory before endpoint startup");
+    assert_eq!(
+        network
+            .zakura_secret_key()
+            .expect("load the endpoint identity")
+            .public(),
+        persisted
+    );
+    assert!(
+        !config.network.identity_dir.exists(),
+        "startup must not generate a replacement key"
+    );
+}
+
+/// A start command with no flags, for checking a config the way `zakurad start` does.
+fn plain_start() -> StartCmd {
+    StartCmd {
+        filters: Vec::new(),
+        zcashd_compat: false,
+        unsafe_low_specs: false,
+    }
+}
+
+/// The gateway ID of a pool's relay node.
+const RELAY: GatewayId = GatewayId::from_bytes([0x42; 20]);
+
+#[test]
+fn naming_more_than_one_gateway_is_refused_as_not_supported_yet() {
+    let mut config = ZakuradConfig::default();
+    config.mining.miner_mesh = true;
+    config.mining.miner_mesh_gateways = vec![RELAY, GatewayId::from_bytes([0x43; 20])];
+
+    let error = plain_start()
+        .override_config(config)
+        .expect_err("a node names one gateway for now");
+    assert!(
+        error
+            .to_string()
+            .contains("naming more than one gateway is not supported yet"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn a_named_gateway_without_miner_mesh_is_refused() {
+    let mut config = ZakuradConfig::default();
+    config.mining.miner_mesh_gateways = vec![RELAY];
+
+    let error = plain_start()
+        .override_config(config)
+        .expect_err("the gateway would never be named");
+    assert!(
+        error
+            .to_string()
+            .contains("mining.miner_mesh_gateways has no effect unless mining.miner_mesh is set"),
+        "unexpected error: {error}"
+    );
+}
+
+/// A template node that names its relay is not a gateway itself, so it may run only the
+/// legacy stack and keeps no node key, with or without a miner address.
+#[test]
+fn a_node_naming_its_relay_needs_neither_v2_nor_a_lasting_key() {
+    let dir = tempfile::tempdir().expect("failed to create temp dir");
+    // The identity directory's path is taken by a regular file, so it can hold no key file.
+    let blocked = dir.path().join("blocked");
+    std::fs::write(&blocked, "").expect("write the blocking file");
+
+    let mut config = announcing_config();
+    config.network.p2p_stack = P2pStack::Legacy;
+    config.network.identity_dir = blocked;
+    config.mining.miner_mesh_gateways = vec![RELAY];
+
+    plain_start()
+        .override_config(config.clone())
+        .expect("a legacy template node may name its relay");
+    StartCmd::network_config_for_start(&config).expect("a node naming its relay pins no key");
+
+    config.mining.miner_address = None;
+    plain_start()
+        .override_config(config)
+        .expect("one without a miner address only gets a warning");
+}
+
+#[test]
+fn a_relay_without_a_miner_address_needs_v2() {
+    let mut config = ZakuradConfig::default();
+    config.network.p2p_stack = P2pStack::Legacy;
+    config.mining.miner_mesh = true;
+    config.mining.miner_address = None;
+
+    let error = plain_start()
+        .override_config(config)
+        .expect_err("a relay is a gateway, so it needs v2");
+    assert!(
+        error
+            .to_string()
+            .contains("mining.miner_mesh requires the Zakura P2P v2 stack"),
+        "unexpected error: {error}"
+    );
+}
+
+/// A node that runs the miner mesh and builds coinbases.
+fn announcing_config() -> ZakuradConfig {
+    let mut config = ZakuradConfig::default();
+    config.mining.miner_mesh = true;
+    config.mining.miner_address = Some(
+        "t1bmMa1wJDFdbc2TiURQP5BbBz6jHjUBuHq"
+            .parse()
+            .expect("a valid transparent address"),
+    );
+    config
+}
+
+const OWN_NODE_ID: [u8; 32] = [0x07; 32];
+
+#[test]
+fn a_node_without_the_miner_mesh_announces_and_stands_for_nothing() {
+    let mut config = announcing_config();
+    config.mining.miner_mesh = false;
+
+    assert_eq!(
+        StartCmd::local_mesh_gateway(&config, Some(&OWN_NODE_ID)).unwrap(),
+        LocalGateway::default(),
+    );
+}
+
+#[test]
+fn a_miner_names_itself_unless_it_names_a_relay() {
+    let mut config = announcing_config();
+    let own = Some(GatewayId::from_node_id(&OWN_NODE_ID));
+    assert_eq!(
+        StartCmd::local_mesh_gateway(&config, Some(&OWN_NODE_ID)).unwrap(),
+        LocalGateway {
+            announced: own,
+            stands_for: own,
+        },
+    );
+    assert!(
+        StartCmd::local_mesh_gateway(&config, None).is_err(),
+        "a node that names itself needs its v2 node ID"
+    );
+
+    config.mining.miner_mesh_gateways = vec![RELAY];
+    let relay = LocalGateway {
+        announced: Some(RELAY),
+        stands_for: Some(RELAY),
+    };
+    assert_eq!(
+        StartCmd::local_mesh_gateway(&config, Some(&OWN_NODE_ID)).unwrap(),
+        relay,
+        "the configured relay comes before the node itself"
+    );
+    assert_eq!(
+        StartCmd::local_mesh_gateway(&config, None).unwrap(),
+        relay,
+        "a node naming its relay needs no v2 endpoint"
+    );
+}
+
+/// A node with no miner address builds no coinbase, so it announces nothing. A relay that
+/// names itself still stands for itself, so it counts the blocks that name it.
+#[test]
+fn a_node_without_a_miner_address_announces_nothing() {
+    let mut config = announcing_config();
+    config.mining.miner_address = None;
+    assert_eq!(
+        StartCmd::local_mesh_gateway(&config, Some(&OWN_NODE_ID)).unwrap(),
+        LocalGateway {
+            announced: None,
+            stands_for: Some(GatewayId::from_node_id(&OWN_NODE_ID)),
+        },
+    );
+
+    config.mining.miner_mesh_gateways = vec![RELAY];
+    assert_eq!(
+        StartCmd::local_mesh_gateway(&config, None).unwrap(),
+        LocalGateway::default(),
+        "a template node with no miner address names its relay in no coinbase"
+    );
+}
+
+/// A node that lists its own ID would name itself while skipping the checks a gateway needs.
+#[test]
+fn naming_this_node_in_its_gateway_list_is_refused() {
+    let mut config = announcing_config();
+    config.mining.miner_mesh_gateways = vec![GatewayId::from_node_id(&OWN_NODE_ID)];
+
+    let error = StartCmd::local_mesh_gateway(&config, Some(&OWN_NODE_ID))
+        .expect_err("the node would name itself as if it were a relay");
+    assert!(
+        error
+            .to_string()
+            .contains("mining.miner_mesh_gateways names this node"),
+        "unexpected error: {error}"
+    );
+}
+
+/// A mesh node whose miner settings the RPC rejects would build no coinbase, so it is refused
+/// rather than reporting a gateway its blocks never name. Without the mesh the node starts as
+/// before.
+#[test]
+fn a_mesh_node_with_a_miner_address_for_another_network_is_refused() {
+    let mut config = ZakuradConfig::default();
+    config.network.p2p_stack = P2pStack::Dual;
+    config.mining.miner_address = Some(
+        "tmJymvcUCn1ctbghvTJpXBwHiMEB8P6wxNV"
+            .parse()
+            .expect("a valid Testnet transparent address"),
+    );
+
+    plain_start()
+        .override_config(config.clone())
+        .expect("a node without the mesh keeps its earlier checks");
+
+    config.mining.miner_mesh = true;
+    let error = plain_start()
+        .override_config(config.clone())
+        .expect_err("a Mainnet node cannot pay a Testnet address");
+    assert!(
+        error
+            .to_string()
+            .contains("mining.miner_mesh needs a mining config that builds coinbases"),
+        "unexpected error: {error}"
+    );
+
+    config.mining.miner_mesh_gateways = vec![RELAY];
+    let error = plain_start()
+        .override_config(config)
+        .expect_err("a template node naming a relay is checked the same way");
+    assert!(
+        error
+            .to_string()
+            .contains("mining.miner_mesh needs a mining config that builds coinbases"),
+        "unexpected error: {error}"
+    );
+}
+
+/// The gateway IDs of a pool's template nodes, numbered from `first`.
+fn template_nodes(first: u8, count: u8) -> Vec<GatewayId> {
+    (first..first + count)
+        .map(|byte| GatewayId::from_bytes([byte; 20]))
+        .collect()
+}
+
+/// A relay that is its own gateway may list its template nodes, with or without a miner
+/// address of its own.
+#[test]
+fn a_relay_that_is_its_own_gateway_may_list_its_template_nodes() {
+    let mut config = ZakuradConfig::default();
+    config.network.p2p_stack = P2pStack::Dual;
+    config.mining.miner_mesh = true;
+    config.mining.miner_address = None;
+    config.mining.miner_mesh_template_nodes = template_nodes(1, 4);
+
+    plain_start()
+        .override_config(config.clone())
+        .expect("a relay keeps places for up to four template nodes");
+    StartCmd::local_mesh_gateway(&config, Some(&OWN_NODE_ID))
+        .expect("the relay lists only other nodes");
+
+    config.mining.miner_address = announcing_config().mining.miner_address;
+    plain_start()
+        .override_config(config)
+        .expect("a gateway that also mines may list its other template nodes");
+}
+
+/// Each way a template-node list cannot work refuses to start, naming why.
+#[test]
+fn a_template_node_list_that_cannot_work_is_refused() {
+    let mut relay = ZakuradConfig::default();
+    relay.network.p2p_stack = P2pStack::Dual;
+    relay.mining.miner_mesh = true;
+    relay.mining.miner_address = None;
+
+    let mut without_mesh = relay.clone();
+    without_mesh.mining.miner_mesh = false;
+    without_mesh.mining.miner_mesh_template_nodes = template_nodes(1, 1);
+
+    let mut naming_a_relay = announcing_config();
+    naming_a_relay.mining.miner_mesh_gateways = vec![RELAY];
+    naming_a_relay.mining.miner_mesh_template_nodes = template_nodes(1, 1);
+
+    let mut too_many = relay.clone();
+    too_many.mining.miner_mesh_template_nodes = template_nodes(1, 5);
+
+    let mut repeated = relay.clone();
+    repeated.mining.miner_mesh_template_nodes =
+        [template_nodes(1, 2), template_nodes(1, 1)].concat();
+
+    for (config, expected) in [
+        (
+            without_mesh,
+            "mining.miner_mesh_template_nodes has no effect unless mining.miner_mesh is set",
+        ),
+        (
+            naming_a_relay,
+            "mining.miner_mesh_template_nodes needs this node to be its own gateway",
+        ),
+        (
+            too_many,
+            "mining.miner_mesh_template_nodes lists 5 template nodes, but at most 4",
+        ),
+        (repeated, "more than once"),
+    ] {
+        let error = plain_start()
+            .override_config(config)
+            .expect_err("the list cannot work");
+        assert!(
+            error.to_string().contains(expected),
+            "expected {expected:?}, got: {error}"
+        );
+    }
+
+    let mut listing_itself = relay;
+    listing_itself.mining.miner_mesh_template_nodes = vec![GatewayId::from_node_id(&OWN_NODE_ID)];
+    let error = StartCmd::local_mesh_gateway(&listing_itself, Some(&OWN_NODE_ID))
+        .expect_err("the relay would keep a place for itself");
+    assert!(
+        error
+            .to_string()
+            .contains("mining.miner_mesh_template_nodes lists this node"),
+        "unexpected error: {error}"
+    );
+}
+
+#[test]
+fn a_miner_or_a_node_running_the_miner_mesh_prefers_gateways() {
+    let mut config = ZakuradConfig::default();
+    config.mining.miner_address = None;
+    assert!(!StartCmd::prefers_gateways(&config));
+
+    config.mining.miner_address = announcing_config().mining.miner_address;
+    assert!(StartCmd::prefers_gateways(&config));
+
+    config.mining.miner_address = None;
+    config.mining.miner_mesh = true;
+    assert!(StartCmd::prefers_gateways(&config));
 }
 
 #[test]

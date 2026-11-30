@@ -22,6 +22,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Child, Command, Output},
+    sync::OnceLock,
     thread,
     time::{Duration, Instant},
 };
@@ -37,13 +38,36 @@ use zakura_sim::{
         stats::{CleanupCounts, Counts, ProcessStats, PropertyCounts, STATS_VAR, STATS_VERSION},
         ProcessFailure, ABANDON_LIMIT_PANIC, EXPECT_VAR,
     },
-    harness,
+    harness, planted,
     property::Status as PropertyStatus,
+    seed::{self, Index, Seed, SeedSet},
     trace::BuildInfo,
 };
 
-/// The harness the tests fuzz. It has one committed seed.
+/// The harness the tests fuzz. [`qa_store`] gives it one corpus seed.
 const SIM: &str = "discovery/wait-complete";
+
+/// A QA store, built once per test process in a temporary directory, that
+/// holds one corpus seed for [`SIM`]: its default Plan. The `campaign`
+/// commands that [`spawn`] and [`cli`] run read their seeds from it, so a
+/// test that counts seeds doesn't depend on the real store in the Space.
+fn qa_store() -> &'static Path {
+    static STORE: OnceLock<tempfile::TempDir> = OnceLock::new();
+    STORE
+        .get_or_init(|| {
+            let dir = TempDir::new().unwrap();
+            let seed = Seed::new(
+                "campaign-wait-complete",
+                SIM,
+                "crates/zakura-sim/tests/campaign.rs",
+                vec![0],
+            );
+            assert_eq!(seed::check(&seed), Ok(()));
+            Index::write(dir.path(), &[seed]).unwrap();
+            dir
+        })
+        .path()
+}
 
 /// The stand-in fuzzer. `@CONTROL@` and `@ABANDON@` are replaced.
 const STUB: &str = r#"#!/usr/bin/env bash
@@ -215,7 +239,7 @@ impl Fixture {
     }
 
     /// `start`'s options: `workers` workers of `seconds` each, two
-    /// restarts, the committed fixtures.
+    /// restarts, the corpus seeds.
     fn options(&self, workers: usize, seconds: u64) -> StartOptions {
         StartOptions {
             campaign: "test".to_owned(),
@@ -240,7 +264,7 @@ impl Fixture {
                 compact_secs: None,
                 libfuzzer_args: Vec::new(),
             },
-            fixtures: vec![fixtures()],
+            seeds: true,
             suite: None,
             artifacts: None,
             parent: None,
@@ -268,8 +292,6 @@ impl Fixture {
             seconds,
             "--timeout",
             "1",
-            "--fixtures",
-            FIXTURES,
         ]
     }
 }
@@ -281,6 +303,7 @@ fn spawn(store: &Path, args: &[&str]) -> Child {
         .args(args)
         .arg("--store")
         .arg(store)
+        .env(planted::STORE_ENV, qa_store())
         .spawn()
         .unwrap()
 }
@@ -292,6 +315,7 @@ fn cli(store: &Path, args: &[&str]) -> Output {
         .args(args)
         .arg("--store")
         .arg(store)
+        .env(planted::STORE_ENV, qa_store())
         .output()
         .unwrap()
 }
@@ -314,14 +338,6 @@ fn identity() -> BuildIdentity {
         rustflags: "--cfg zakura_sim".to_owned(),
         cargo_args: Vec::new(),
     }
-}
-
-/// The committed fixture directory.
-const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
-
-/// [`FIXTURES`] as a path.
-fn fixtures() -> PathBuf {
-    PathBuf::from(FIXTURES)
 }
 
 /// Waits up to 30 s for `ready`.
@@ -507,7 +523,7 @@ fn resumed_runs_keep_corpus_additions_and_failures() {
     assert!(!failures.is_empty(), "a worker crashed once");
     let manifest = host_a.store.read_manifest(&first).unwrap();
     let seeds = inputs(&host_a.store, &manifest.initial_snapshot);
-    assert_eq!(seeds.len(), 1, "the harness has one committed seed");
+    assert_eq!(seeds.len(), 1, "the QA store gives the harness one seed");
 
     // Another host: a copy of the store, without the cache of anything.
     let other = TempDir::new().unwrap();
@@ -918,8 +934,6 @@ fn fuzzers_run_without_the_supervisors_expected_property() {
         build,
         "--seconds",
         "1",
-        "--fixtures",
-        FIXTURES,
     ];
     let output = Command::new(env!("CARGO_BIN_EXE_zakura-sim"))
         .arg("campaign")
@@ -1093,12 +1107,10 @@ fn a_changed_generator_starts_a_new_segment() {
         generator: real.generator + 1,
         ..*real
     }));
-    // The committed seed fits only the real generator.
-    let no_seeds = fixture.dir.path().join("no-seeds");
-    fs::create_dir(&no_seeds).unwrap();
+    // The corpus seeds fit only the real generator.
     let mut options = fixture.options(1, 1);
     options.harness = bumped;
-    options.fixtures = vec![no_seeds];
+    options.seeds = false;
     let prepared = campaign::prepare_start(&fixture.store, options).unwrap();
     let run = prepared.manifest().clone();
     let end = prepared.run(&fixture.store).unwrap();
@@ -1155,11 +1167,10 @@ fn a_changed_generator_starts_a_new_segment() {
         manifest.harness,
         fixture.store.read_manifest(&run).unwrap().harness
     );
-    let seeds: BTreeSet<Digest> = zakura_sim::seed::load(&[fixtures()], Some(SIM))
-        .unwrap()
+    let seeds: BTreeSet<Digest> = zakura_sim::seed::load(SeedSet::Corpus, Some(SIM))
         .admitted
         .iter()
-        .map(|seed| Digest::of(&seed.input))
+        .map(|seed| Digest::of(seed.input()))
         .collect();
     assert_eq!(inputs(&fixture.store, &manifest.initial_snapshot), seeds);
 }

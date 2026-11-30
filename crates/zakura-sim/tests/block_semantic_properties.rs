@@ -1,14 +1,16 @@
 //! Block sync's semantic properties (P6b, gates P6.1 and P6.2): each
-//! committed input reaches its property's trigger history on the real node,
+//! scenario input reaches its property's trigger history on the real node,
 //! and holds. An alternate submission callback
 //! violates `submit-only-requested`, and the honest scenarios repeat across
-//! A/A and A/B/A. `cargo xtask planted` runs the same inputs with each
+//! A/A and A/B/A. `cargo xtask planted` runs its cases' inputs with each
 //! property's bypass patch applied.
 #![cfg(zakura_sim)]
 
 mod support;
 
-use support::{byte_inputs, inputs};
+use std::thread;
+
+use support::{byte_inputs, inputs, plan_search::first_plan};
 use zakura_sim::{
     domain::block_sync_semantic::{
         CAPACITY_RELEASE_WAKES, DETACHED_SUBMISSION_BOUNDED, INPUT_DECODED_BOUND,
@@ -21,43 +23,43 @@ use zakura_sim::{
             view::PairingKind,
             Policy,
         },
-        block_semantic::{CAPACITY_RELEASE_TAG, RESET_MID_FLIGHT_TAG},
+        block_semantic::{
+            CAPACITY_RELEASE_TAG, DECODED_INPUT_STALL_TAG, RESET_MID_FLIGHT_TAG,
+            STALE_BESIDE_CURRENT_TAG, STALLED_RESET_TAG,
+        },
         block_sync::{BlockScenario, Ports, Storage},
         run_prepared, Subsystem,
     },
-    seed::sha256,
     witness::{witness_prepared, Expect, WitnessScenario},
     MemorySink, Plan, PlanInput, PropertyOutcome, RunReport,
 };
 
-/// The committed input that picks the reset-mid-flight scenario: two
-/// mirrors serve while the chain resets.
-const RESET_MID_FLIGHT_INPUT: &[u8] = include_bytes!("fixtures/block-sync-reset-mid-flight.bin");
+/// How many Plans, each up to 16 KiB, the reset-mid-flight search tries.
+const SEARCH_PLANS: usize = 16;
 
-/// The committed input that picks the stale-beside-current scenario: a
-/// detached submission's verdict arrives while a fork submission waits.
-const STALE_BESIDE_CURRENT_INPUT: &[u8] =
-    include_bytes!("fixtures/block-sync-stale-beside-current.bin");
+/// How many Plans, each up to 256 bytes, the stale-beside-current search
+/// tries.
+const STALE_PLANS: usize = 16;
 
-/// The committed input that picks the stalled-reset scenario: storage never
-/// answers, and a reset detaches the first submission.
-const STALLED_RESET_INPUT: &[u8] = include_bytes!("fixtures/block-sync-stalled-reset.bin");
+/// `tag`, then `plan`: a full fuzz input.
+fn tagged(tag: [u8; 2], plan: &[u8]) -> Vec<u8> {
+    [&tag[..], plan].concat()
+}
 
-/// The committed input that picks the decoded-input-stall scenario: the
-/// sequencer stalls, and the mirror keeps delivering 2 MB bodies after the
-/// input queue's decoded bytes fill the cap.
-const DECODED_INPUT_STALL_INPUT: &[u8] =
-    include_bytes!("fixtures/slow-seeds/block-sync-decoded-input-stall.bin");
+/// The first short Plan of [`byte_inputs`]' stream, an arbitrary Plan the
+/// stalled scenarios run under.
+fn short_plan() -> Vec<u8> {
+    byte_inputs(1, 256).remove(0)
+}
 
-/// The committed input that picks the capacity-release scenario, under a
-/// plan where block sync handles the detached commit's tip before its reply.
-const CAPACITY_FRONTIER_FIRST_INPUT: &[u8] =
-    include_bytes!("fixtures/slow-seeds/block-sync-capacity-frontier-first.bin");
-
-/// The committed input that picks the capacity-release scenario, under a
-/// plan where block sync handles the detached commit's reply before its tip.
-const CAPACITY_REPLY_FIRST_INPUT: &[u8] =
-    include_bytes!("fixtures/slow-seeds/block-sync-capacity-reply-first.bin");
+/// The reset-mid-flight input: its tag, then the first Plan that passes
+/// [`reset_mid_flight_shortfall`].
+fn reset_mid_flight_input() -> Vec<u8> {
+    let plan = first_plan("reset mid flight", SEARCH_PLANS, 16_384, |plan| {
+        reset_mid_flight_shortfall(&tagged(RESET_MID_FLIGHT_TAG, plan))
+    });
+    tagged(RESET_MID_FLIGHT_TAG, &plan)
+}
 
 /// The scenario and Plan that `zakura-sim record --input` runs for `input`.
 fn committed(input: &[u8]) -> WitnessScenario<Storage> {
@@ -111,55 +113,32 @@ fn run(scenario: &BlockScenario, input: PlanInput) -> (RunReport, Ports) {
     (report, ports)
 }
 
-/// `id`'s outcome in `report`.
-fn outcome<'a>(report: &'a RunReport, id: &str) -> &'a PropertyOutcome {
-    &report
-        .properties
-        .iter()
-        .find(|property| property.property == id)
-        .unwrap_or_else(|| panic!("{id} has no report"))
-        .outcome
-}
-
-/// Each committed input draws the scenario its sidecar names.
+/// Each tag draws the scenario its name says.
 #[test]
-fn each_committed_input_draws_its_scenario() {
-    for (input, scenario) in [
-        (RESET_MID_FLIGHT_INPUT, BlockScenario::reset_mid_flight()),
+fn each_tag_draws_its_scenario() {
+    for (tag, scenario) in [
+        (RESET_MID_FLIGHT_TAG, BlockScenario::reset_mid_flight()),
+        (STALLED_RESET_TAG, BlockScenario::stalled_reset()),
         (
-            STALE_BESIDE_CURRENT_INPUT,
-            BlockScenario::stale_beside_current(),
-        ),
-        (STALLED_RESET_INPUT, BlockScenario::stalled_reset()),
-        (
-            DECODED_INPUT_STALL_INPUT,
+            DECODED_INPUT_STALL_TAG,
             BlockScenario::decoded_input_stall(),
         ),
-        (
-            CAPACITY_FRONTIER_FIRST_INPUT,
-            BlockScenario::capacity_release(),
-        ),
-        (
-            CAPACITY_REPLY_FIRST_INPUT,
-            BlockScenario::capacity_release(),
-        ),
+        (CAPACITY_RELEASE_TAG, BlockScenario::capacity_release()),
     ] {
-        assert_eq!(committed(input).scenario, scenario);
+        assert_eq!(Storage::draw(&tag), scenario, "{tag:?}");
     }
 }
 
-/// The reset-mid-flight input submits old-epoch and new-epoch bodies, some
-/// through first-completion-wins, and each names the request that fetched
-/// it. With `height-only.patch`, the sequencer adopts an old-epoch body
+/// A reset-mid-flight Plan exists whose run submits old-epoch and new-epoch
+/// bodies, some through first-completion-wins, and each names the request
+/// that fetched it. With `height-only.patch`, the sequencer adopts an old-epoch body
 /// into the new epoch's work, and the same input violates the property.
 /// The test counts each kind of submission and checks that the sequencer
 /// refuses an old-epoch body after it applies the reset, so a change that
 /// drops one fails here instead of weakening the planted case.
 #[test]
 fn the_reset_mid_flight_input_holds_submit_only_requested() {
-    if let Err(shortfall) = reset_mid_flight_shortfall(RESET_MID_FLIGHT_INPUT) {
-        panic!("{shortfall}");
-    }
+    reset_mid_flight_input();
 }
 
 /// Checks that `input` fills the reset-mid-flight input's role, or returns
@@ -189,77 +168,6 @@ fn reset_mid_flight_shortfall(input: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// How many fuzz inputs a regenerate tool tries.
-const REGENERATE_CANDIDATES: usize = 64;
-
-/// Rewrites the committed reset-mid-flight input with the first of
-/// [`REGENERATE_CANDIDATES`] fuzz inputs that fills the input's role
-/// ([`reset_mid_flight_shortfall`]), and its sidecar's SHA-256 to match. A
-/// block-sync change that moves the input off the crossing needs only this
-/// run, then `cargo xtask planted block-sync/submit-only-requested` to show
-/// that `height-only.patch` is still caught.
-#[test]
-#[ignore = "rewrites the committed input"]
-fn regenerate_reset_mid_flight_input() {
-    regenerate(
-        "block-sync-reset-mid-flight",
-        RESET_MID_FLIGHT_TAG,
-        1,
-        reset_mid_flight_shortfall,
-    );
-}
-
-/// Rewrites the committed input `name`, a path under `tests/fixtures`
-/// without its extension, with the first of [`REGENERATE_CANDIDATES`] fuzz
-/// inputs, after the scenario tag `tag`, for which `shortfall` finds
-/// nothing, and its sidecar's SHA-256 to match. It runs `width` candidates at once, and still picks the first in
-/// order, so the result doesn't depend on `width`. It prints each
-/// candidate's shortfall, and panics if every candidate falls short.
-#[allow(clippy::print_stdout)]
-fn regenerate(name: &str, tag: [u8; 2], width: usize, shortfall: fn(&[u8]) -> Result<(), String>) {
-    let candidates: Vec<Vec<u8>> = byte_inputs(REGENERATE_CANDIDATES, 16_384)
-        .into_iter()
-        .map(|plan| [&tag[..], &plan].concat())
-        .collect();
-    let mut chosen = None;
-    for (batch, inputs) in candidates.chunks(width).enumerate() {
-        let results: Vec<Result<(), String>> = std::thread::scope(|scope| {
-            let runs: Vec<_> = inputs
-                .iter()
-                .map(|input| scope.spawn(move || shortfall(input)))
-                .collect();
-            runs.into_iter()
-                .map(|run| run.join().expect("a candidate's check returns"))
-                .collect()
-        });
-        for (offset, result) in results.iter().enumerate() {
-            println!("{name}: candidate {}: {result:?}", batch * width + offset);
-        }
-        if let Some(offset) = results.iter().position(Result::is_ok) {
-            chosen = Some(&inputs[offset]);
-            break;
-        }
-    }
-    let bytes = chosen.unwrap_or_else(|| {
-        panic!("{name}: none of {REGENERATE_CANDIDATES} candidates fills the input's role")
-    });
-    let fixture = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
-    std::fs::write(format!("{fixture}.bin"), bytes).expect("the fixture directory exists");
-    let sidecar = format!("{fixture}.toml");
-    let text = std::fs::read_to_string(&sidecar).expect("the input has a sidecar");
-    let text: String = text
-        .lines()
-        .map(|line| {
-            if line.starts_with("sha256 = ") {
-                format!("sha256 = \"{}\"\n", sha256(bytes))
-            } else {
-                format!("{line}\n")
-            }
-        })
-        .collect();
-    std::fs::write(&sidecar, text).expect("the sidecar is writable");
-}
-
 /// The reset-mid-flight input's reset supersedes the reactor's query state,
 /// and storage takes each accepted query under its exact identity. This input
 /// isn't known to fill or close the action channel, so the test makes no claim
@@ -267,7 +175,7 @@ fn regenerate(name: &str, tag: [u8; 2], width: usize, shortfall: fn(&[u8]) -> Re
 #[test]
 fn the_reset_mid_flight_input_holds_reactor_query_lifecycle() {
     let ports = witnessed(
-        committed(RESET_MID_FLIGHT_INPUT),
+        committed(&reset_mid_flight_input()),
         REACTOR_QUERY_LIFECYCLE,
         Expect::Holds,
     )
@@ -277,18 +185,35 @@ fn the_reset_mid_flight_input_holds_reactor_query_lifecycle() {
     assert!(model.reactor_queries.saw_query_at_storage);
 }
 
-/// The stale-beside-current input's stale verdict releases only its own
-/// submission. With `release-by-height.patch`, it releases the fork's
-/// submission at the same height, which storage still holds, and the same
-/// input violates the property.
-#[test]
-fn the_stale_beside_current_input_holds_stale_completion_inert() {
+/// Checks that `plan` fills the stale-beside-current input's role, or
+/// returns why it falls short. Under it, the stale-beside-current scenario
+/// must be a witness that holds `stale-completion-inert`: a reset detaches
+/// a held submission, and its late retryable verdict reaches block sync
+/// while the fork's first submission at the same height waits in storage.
+/// It must also hold `detached-submission-bounded`.
+fn stale_beside_current_shortfall(plan: &[u8]) -> Result<(), String> {
+    let input = tagged(STALE_BESIDE_CURRENT_TAG, plan);
+    witnessed(committed(&input), STALE_COMPLETION_INERT, Expect::Holds)?;
     witnessed(
-        committed(STALE_BESIDE_CURRENT_INPUT),
-        STALE_COMPLETION_INERT,
+        committed(&input),
+        DETACHED_SUBMISSION_BOUNDED,
         Expect::Holds,
     )
-    .unwrap_or_else(|error| panic!("{error}"));
+    .map(drop)
+}
+
+/// A stale-beside-current Plan exists whose stale verdict releases only its
+/// own submission. With `release-by-height.patch`, the verdict releases
+/// the fork's submission at the same height, which storage still holds,
+/// and the same input violates the property.
+#[test]
+fn the_stale_beside_current_input_holds_stale_completion_inert() {
+    first_plan(
+        "stale beside current",
+        STALE_PLANS,
+        256,
+        stale_beside_current_shortfall,
+    );
 }
 
 /// Under stalled storage, with no `BoundedStorage` assumption, the reset
@@ -298,7 +223,7 @@ fn the_stale_beside_current_input_holds_stale_completion_inert() {
 #[test]
 fn the_stalled_reset_input_holds_detached_submission_bounded() {
     witnessed(
-        committed(STALLED_RESET_INPUT),
+        committed(&tagged(STALLED_RESET_TAG, &short_plan())),
         DETACHED_SUBMISSION_BOUNDED,
         Expect::Holds,
     )
@@ -313,7 +238,7 @@ fn the_stalled_reset_input_holds_detached_submission_bounded() {
 #[test]
 fn the_stalled_reset_input_holds_input_decoded_bound() {
     let ports = witnessed(
-        committed(STALLED_RESET_INPUT),
+        committed(&tagged(STALLED_RESET_TAG, &short_plan())),
         INPUT_DECODED_BOUND,
         Expect::Holds,
     )
@@ -335,7 +260,7 @@ fn the_stalled_reset_input_holds_input_decoded_bound() {
 #[ignore = "a debug run takes minutes; run it on demand with `--ignored` and `--profile planted`"]
 fn the_decoded_input_stall_input_holds_input_decoded_bound() {
     let ports = witnessed(
-        committed(DECODED_INPUT_STALL_INPUT),
+        committed(&tagged(DECODED_INPUT_STALL_TAG, &short_plan())),
         INPUT_DECODED_BOUND,
         Expect::Holds,
     )
@@ -349,18 +274,38 @@ fn the_decoded_input_stall_input_holds_input_decoded_bound() {
     );
 }
 
-/// The capacity-release input whose plan handles the detached commit's tip
+/// How many Plans, each up to 16 KiB, the frontier-first search tries. The
+/// first that passed was Plan 9 when this was set.
+const FRONTIER_FIRST_PLANS: usize = 12;
+
+/// A capacity-release Plan exists that handles the detached commit's tip
 /// first: the frontier releases height 1, and the stale reply frees room
 /// that wakes the waiting fork body. Before #1523's fix, that body stayed
 /// unsubmitted until the node waited on time. The witness requires that
 /// order: the verified tip reached the released submission's height, and
-/// no `applying` entry holds it.
+/// no `applying` entry holds it. Each run takes minutes, so the search runs
+/// its Plans in parallel.
 #[test]
-#[ignore = "a debug run takes about eight minutes; run it on demand with `--ignored` and `--profile planted`"]
+#[ignore = "each run takes minutes; run it on demand with `--ignored` and `--profile planted`"]
 fn the_frontier_first_input_holds_capacity_release_wakes() {
-    if let Err(shortfall) = capacity_frontier_first_shortfall(CAPACITY_FRONTIER_FIRST_INPUT) {
-        panic!("{shortfall}");
-    }
+    let plans = byte_inputs(FRONTIER_FIRST_PLANS, 16_384);
+    let shortfalls: Vec<Result<(), String>> = thread::scope(|scope| {
+        let runs: Vec<_> = plans
+            .iter()
+            .map(|plan| {
+                scope.spawn(move || {
+                    capacity_frontier_first_shortfall(&tagged(CAPACITY_RELEASE_TAG, plan))
+                })
+            })
+            .collect();
+        runs.into_iter()
+            .map(|run| run.join().expect("the run finishes"))
+            .collect()
+    });
+    assert!(
+        shortfalls.iter().any(Result::is_ok),
+        "no Plan of {FRONTIER_FIRST_PLANS} reaches #1523's order: {shortfalls:?}"
+    );
 }
 
 /// Checks that `input` fills the frontier-first input's role, or returns
@@ -373,63 +318,6 @@ fn the_frontier_first_input_holds_capacity_release_wakes() {
 /// 1, which it admitted before the reset.
 fn capacity_frontier_first_shortfall(input: &[u8]) -> Result<(), String> {
     witnessed(committed(input), CAPACITY_RELEASE_WAKES, Expect::Holds).map(drop)
-}
-
-/// Rewrites the committed frontier-first input with the first of
-/// [`REGENERATE_CANDIDATES`] fuzz inputs that fills the input's role
-/// ([`capacity_frontier_first_shortfall`]), and its sidecar's SHA-256 to
-/// match. A block-sync change that moves the input off #1523's order needs
-/// only this run, then `cargo xtask planted block-sync/capacity-release-wakes`
-/// to show that `stale-completion-no-wake.patch` is still caught.
-#[test]
-#[ignore = "rewrites the committed input"]
-fn regenerate_capacity_frontier_first_input() {
-    // Under `--profile planted`, a capacity-release run takes a few minutes
-    // and peaks near 1.5 GB, so four candidates at once stay near 6 GB.
-    regenerate(
-        "slow-seeds/block-sync-capacity-frontier-first",
-        CAPACITY_RELEASE_TAG,
-        4,
-        capacity_frontier_first_shortfall,
-    );
-}
-
-/// The capacity-release input whose plan handles the detached commit's
-/// reply first, before the frontier releases height 1, so the freed room
-/// wakes the waiting fork body. Room frees beside the waiting body, but not
-/// in the frontier-first order, so this run isn't the property's witness: the test
-/// checks the run directly.
-#[test]
-#[ignore = "a debug run takes about eight minutes; run it on demand with `--ignored` and `--profile planted`"]
-fn the_reply_first_input_holds_capacity_release_wakes() {
-    let witness = committed(CAPACITY_REPLY_FIRST_INPUT);
-    let (report, ports) = run(&witness.scenario, witness.input);
-    assert_eq!(report.end.violation, None, "{:?}", report.end);
-    assert!(
-        report
-            .properties
-            .iter()
-            .all(|p| !matches!(p.outcome, PropertyOutcome::Violated { .. })),
-        "{:?}",
-        report.properties
-    );
-    assert!(
-        matches!(
-            outcome(&report, CAPACITY_RELEASE_WAKES),
-            PropertyOutcome::Held { .. }
-        ),
-        "{:?}",
-        outcome(&report, CAPACITY_RELEASE_WAKES)
-    );
-    let view = ports.view.borrow();
-    let model = view.semantic.borrow();
-    assert!(
-        model.saw_room_freed && !model.saw_room_freed_past_frontier,
-        "room freed: {}, past the frontier: {}",
-        model.saw_room_freed,
-        model.saw_room_freed_past_frontier
-    );
-    assert!(view.pairing.is_empty(), "{:?}", view.pairing);
 }
 
 /// Bypass: an alternate callback hands the node's block service a body

@@ -18,7 +18,8 @@ use std::{
 
 use support::script::{run_under, OBSERVED};
 use zakura_network::zakura::{
-    wire_codec::WireMessage, DiscoveryMessage, MAX_NODE_RECORD_BYTES, MSG_DISCOVERY_PEERS,
+    wire_codec::WireMessage, CloseOutcome, CloseRow, DiscoveryMessage, MAX_NODE_RECORD_BYTES,
+    MSG_DISCOVERY_PEERS,
 };
 use zakura_sim::NaReason;
 use zakura_sim::{
@@ -26,13 +27,16 @@ use zakura_sim::{
     harness::{
         discovery_service::{
             act_scenario, asking_scenario, wire_properties, DiscoveryWire, NodeHandle, SavedPlan,
-            WireScenario, ASKED, CONFORMANT_ACTS, FAMILY, HOSTILE_ACTS, SCRIPTED,
+            WireScenario, ASKED, CONFORMANT_ACTS, FAMILY, HOSTILE_ACTS, OWED_PEERS, SCRIPTED,
         },
         run_prepared, HarnessError, Subsystem,
     },
-    model::{is_fault_cause, Label},
+    model::Label,
     observe::{StreamId, TransportFact},
-    peer::discovery::{relayed_node, DiscoveryAct, DiscoveryRow, Request},
+    peer::{
+        discovery::{relayed_node, DiscoveryAct, DiscoveryRow, Request},
+        public_peer_addr,
+    },
     table::{GeneratedId, Template},
     witness::{judge_report, Expect},
     MemorySink, Observation, Plan, PropertyOutcome, RunReport,
@@ -229,9 +233,8 @@ fn apply_on_row(row: DiscoveryRow) {
 /// #2114's audit: the node checks a `Peers` against its own request's cap,
 /// `peers_cap(limit)`, which is under the row's maximum when its limit is
 /// under 32. In the over-owed witness, a node asking for [`LIMIT`] record
-/// gets a `Peers` one byte over that cap and under the row's maximum, two
-/// validly signed records that decode. The
-/// peer's models label it `over-owed`, not `Conformant` and not
+/// gets a `Peers` one byte over that cap and under the row's maximum. The
+/// extra record carries only an Ed25519 signature. The peer's models label it `over-owed`, not `Conformant` and not
 /// `long-payload`. The node reads it, its claim of the answer refuses it,
 /// and the node closes the connection with a fault cause.
 ///
@@ -245,55 +248,64 @@ fn over_owed_at_its_cap(scenario: &WireScenario, report: &RunReport) {
     let cap = peers.payload.min() + LIMIT * MAX_NODE_RECORD_BYTES;
     assert!(cap < peers.payload.max(), "{cap}");
     let entries = report.log.entries();
-    let (connection, seq) = entries
+    let (connection, stream, seq) = entries
         .iter()
         .find_map(|entry| match &entry.obs {
             Observation::PeerFrame {
                 connection,
-                quic_stream: Some(_),
+                quic_stream: Some(stream),
                 seq,
                 row: Some(row),
                 label: Label::OverOwed,
                 ..
-            } if row == DiscoveryRow::Peers.name() => Some((*connection, *seq)),
+            } if row == DiscoveryRow::Peers.name() => Some((*connection, *stream, *seq)),
             _ => None,
         })
         .expect("the act's Peers is over-owed");
-    let read = entries.iter().find_map(|entry| match &entry.obs {
+    let mut events = entries.iter();
+    let read = events.find_map(|entry| match &entry.obs {
         Observation::Transport {
             connection: Some(on),
             event:
                 TransportFact::HeaderRead {
+                    quic_stream,
                     seq: read,
                     message_type,
                     payload_len,
                     ..
                 },
             ..
-        } if (*on, *read, *message_type) == (connection, seq, u16::from(MSG_DISCOVERY_PEERS)) => {
+        } if (*on, *quic_stream, *read, *message_type)
+            == (connection, stream, seq, u16::from(MSG_DISCOVERY_PEERS)) =>
+        {
             Some(*payload_len)
         }
         _ => None,
     });
     // A u32 fits usize on every supported target.
     assert_eq!(read.map(|len| len as usize), Some(cap + 1));
-    let fault = entries.iter().any(|entry| {
-        matches!(&entry.obs, Observation::ConnectionClosed { connection: on, cause }
-            if *on == connection && is_fault_cause(cause))
+    let close = events.find_map(|entry| match &entry.obs {
+        Observation::ConnectionClosed {
+            connection: on,
+            cause,
+        } if *on == connection => Some(cause),
+        _ => None,
     });
-    assert!(fault, "the node admitted a Peers over its cap");
+    assert_eq!(
+        close.and_then(|cause| cause.row()),
+        Some(CloseRow::REG_CLOSE_7),
+        "the reply must close the connection for exceeding its reservation: {close:?}"
+    );
 }
 
 /// The node's fault closes in `report`, by cause.
-fn fault_closes(report: &RunReport) -> Vec<String> {
+fn fault_closes(report: &RunReport) -> Vec<CloseOutcome> {
     report
         .log
         .entries()
         .iter()
         .filter_map(|entry| match &entry.obs {
-            Observation::ConnectionClosed { cause, .. } if is_fault_cause(cause) => {
-                Some(cause.clone())
-            }
+            Observation::ConnectionClosed { cause, .. } if cause.is_fault() => Some(*cause),
             _ => None,
         })
         .collect()
@@ -321,15 +333,14 @@ fn every_discovery_property_applies_in_its_witness() {
     let report = run(&WireScenario::default());
     let honest: Vec<String> = HONEST.iter().map(|suffix| id(suffix)).collect();
     witnessed(&report, "honest", &honest);
-    assert_eq!(fault_closes(&report), Vec::<String>::new());
+    assert_eq!(fault_closes(&report), Vec::<CloseOutcome>::new());
 }
 
 /// `discovery/wire` draws each act witness, each asking witness of
 /// [`OWED`], and each conformant control, from its family's tag, so the
 /// generator reaches stream 4's refusal, `sender-within-owed` and
 /// `conformant-never-closes` IDs (mutation plan, mut-6). Each family's name
-/// is its own. The drawn `expired-hello` is the scenario of
-/// `conformant-never-closes`' planted case.
+/// is its own.
 #[test]
 fn each_hostile_family_draws_its_witness() {
     let families = DiscoveryWire::families();
@@ -355,36 +366,65 @@ fn each_hostile_family_draws_its_witness() {
         assert_eq!(act.label(), Label::Conformant, "{name}");
         assert_eq!(drawn(name), act_scenario(act), "{name}");
     }
-    let planted: WireScenario = serde_json::from_str(EXPIRED_HELLO_SCENARIO).unwrap();
-    assert_eq!(drawn("expired-hello"), planted);
     let names: BTreeSet<&str> = families.iter().map(|family| family.name).collect();
     assert_eq!(names.len(), families.len(), "{families:?}");
 }
 
-/// The committed scenario of `conformant-never-closes`' planted case.
-const EXPIRED_HELLO_SCENARIO: &str = include_str!(
-    "../../../qa/planted/discovery/s4v2/conformant-never-closes/close-on-expired-hello.scenario.json"
-);
-
 /// The node's answers carry only what their requests asked for:
 /// `sender-within-owed` applies and holds on a `Peers` that answers a
 /// `GetPeers` for one record, and on a `Services` that answers a
-/// `GetServices` for header sync alone, which the node doesn't run.
-/// `services/sender-within-owed`'s planted case makes the node ignore the
-/// wanted list, and the same scenario then violates the ID.
-/// `peers/sender-within-owed` stays a `Draft`: every simulated peer binds
-/// an RFC 1918 address, which the book's sampler refuses, so the `Peers`
-/// answer carries no records.
+/// `GetServices` for header sync alone, which the node doesn't run. Each
+/// ID's planted case makes the node ignore what its request asked, and a
+/// search finds an input that then violates the ID.
 ///
-/// This fails if the node's answer passes its request, or a witness stops
-/// reaching its ID.
+/// The `GetPeers` scenario's other peers listen on public addresses, so
+/// the node dials them and confirms their records, and its book can sample
+/// more records than the request asks for (#2267).
+///
+/// This fails if the node's answer passes its request, a witness stops
+/// reaching its ID, or the node's book stops confirming the public peers'
+/// records.
 #[test]
 fn answers_within_their_requests_hold_sender_within_owed() {
     for (suffix, request) in OWED {
-        let report = run(&asking_scenario(request));
+        let (report, node) = run_node(&asking_scenario(request));
         witnessed(&report, request, &[id(suffix)]);
-        assert_eq!(fault_closes(&report), Vec::<String>::new(), "{request:?}");
+        assert_eq!(
+            fault_closes(&report),
+            Vec::<CloseOutcome>::new(),
+            "{request:?}"
+        );
+        if request == Request::GetOnePeer {
+            assert_eq!(
+                confirmed_public_records(&node),
+                OWED_PEERS - 1,
+                "the node confirms each public peer's record"
+            );
+        }
     }
+}
+
+/// How many records in the node's book name only public peer addresses
+/// ([`public_peer_addr`]) and have a confirmed address, read once the run
+/// has ended, as [`book_holds_relayed`] reads.
+fn confirmed_public_records(node: &NodeHandle) -> usize {
+    let handle = node.get().expect("the run built the node");
+    let read = pin!(handle.persisted_entries());
+    let entries = match read.poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(entries) => entries,
+        Poll::Pending => panic!("the book's lock is free after the run"),
+    };
+    let public = |addr: &std::net::SocketAddr| {
+        (0..OWED_PEERS).any(|index| *addr == public_peer_addr(index, 0))
+    };
+    entries
+        .iter()
+        .filter(|entry| {
+            !entry.confirmed_addrs.is_empty()
+                && !entry.record.body.direct_addrs.is_empty()
+                && entry.record.body.direct_addrs.iter().all(public)
+        })
+        .count()
 }
 
 /// `undeclared-type-closes` and each `hello` ID apply and hold in their
@@ -464,7 +504,11 @@ fn conformant_controls_hold_conformant_never_closes() {
             _ => Vec::new(),
         };
         witnessed(&report, control, &ids);
-        assert_eq!(fault_closes(&report), Vec::<String>::new(), "{control:?}");
+        assert_eq!(
+            fault_closes(&report),
+            Vec::<CloseOutcome>::new(),
+            "{control:?}"
+        );
         let labels: BTreeSet<&str> = report
             .log
             .entries()
@@ -501,10 +545,41 @@ fn bypass(id: &GeneratedId<'_>) -> Vec<Vec<Observation>> {
         quic_stream: Some(4),
         seq: 0,
     };
+    // The node's frame on the ID's row, as the peer's models labelled it.
+    let sent = |label: Label| Observation::NodeFrame {
+        connection: 1,
+        stream: STREAM,
+        quic_stream: Some(4),
+        seq: 0,
+        row: id.row.map(str::to_owned),
+        rule_stream: STREAM,
+        label,
+        exhausted: false,
+        exchange: None,
+    };
     match id.template {
         Template::Closes(label) => vec![vec![peer(label)], vec![judged]],
+        Template::SenderWithinOwed => vec![vec![sent(Label::OverOwed)]],
         template => panic!("no scripted bypass covers {template:?}"),
     }
+}
+
+/// `peers/sender-within-owed` fails, alone, on the history of a node that
+/// answers a `GetPeers` with more records than it asked for: the peer's
+/// models label the node's `Peers` over-owed. This is its bypass in the
+/// coverage manifest.
+#[test]
+fn peers_sender_within_owed_breaks_in_its_bypass() {
+    let name = id("peers/sender-within-owed");
+    let parsed = GeneratedId::parse(&name).expect("a generated ID parses back");
+    let report = run_under(wire_properties(), OBSERVED, bypass(&parsed));
+    let violated: Vec<&str> = report
+        .properties
+        .iter()
+        .filter(|property| matches!(property.outcome, PropertyOutcome::Violated { .. }))
+        .map(|property| property.property.as_str())
+        .collect();
+    assert_eq!(violated, [name.as_str()], "{:?}", report.properties);
 }
 
 /// Each [`SCRIPTED`] ID fails on a scripted history that bypasses its
@@ -522,10 +597,6 @@ fn scripted_bypasses_violate_the_unplanted_discovery_ids() {
     }
 }
 
-/// The `late-response` saved Plan's committed input: its tag, then its
-/// Plan.
-const LATE_RESPONSE: &[u8] = include_bytes!("fixtures/discovery-wire-late-response.bin");
-
 /// `discovery/late-response-admitted` applies and holds in the
 /// `late-response` saved Plan, where the node reads the held `Peers` after
 /// its initial wait timed out (`discovery_wire_lifecycle.rs` checks that
@@ -536,7 +607,8 @@ const LATE_RESPONSE: &[u8] = include_bytes!("fixtures/discovery-wire-late-respon
 /// delivering the `Peers` after the timeout.
 #[test]
 fn late_response_admitted_applies_in_its_saved_plan() {
-    let (prefix, plan) = LATE_RESPONSE.split_at(DiscoveryWire::SCENARIO_BYTES);
+    let input = support::discovery_inputs::late_response_input();
+    let (prefix, plan) = input.split_at(DiscoveryWire::SCENARIO_BYTES.min(input.len()));
     assert_eq!(SavedPlan::from_tag(prefix), Some(SavedPlan::LateResponse));
     let (report, _) = run_plan(&DiscoveryWire::draw(prefix), plan);
     witnessed(
@@ -544,7 +616,7 @@ fn late_response_admitted_applies_in_its_saved_plan() {
         "late-response",
         &[LATE_RESPONSE_ADMITTED.to_owned()],
     );
-    assert_eq!(fault_closes(&report), Vec::<String>::new());
+    assert_eq!(fault_closes(&report), Vec::<CloseOutcome>::new());
     assert_eq!(
         *outcome(&run(&WireScenario::default()), LATE_RESPONSE_ADMITTED),
         PropertyOutcome::not_applicable(NaReason::NeverApplied)

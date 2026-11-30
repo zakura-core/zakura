@@ -1,6 +1,6 @@
 //! Control-handshake labels keyed to production's validation errors.
 
-use zakura_network::zakura::ZakuraValidationError;
+use zakura_network::zakura::{CloseOutcome, CloseRow, NeutralCause, ZakuraValidationError};
 
 /// Maps every production validation error to its stable oracle label.
 pub fn validation_label(error: ZakuraValidationError) -> &'static str {
@@ -201,7 +201,7 @@ pub fn properties<S: HasView>() -> Vec<Property<S>> {
         ),
         (
             "handshake/counts-match-permits",
-            "Admission machine charges equal the live handshake and connection semaphore permits.",
+            "Admission machine charges equal the live handshake semaphore permits, and connection slots equal their per-node sum within the cap.",
         ),
     ] {
         properties.push(Property {
@@ -217,7 +217,7 @@ pub fn properties<S: HasView>() -> Vec<Property<S>> {
     }
     properties.push(Property {
         id: PropertyId::new("handshake/dial-reserve-kept"),
-        claim: "Inbound load preserves each dial reserve and cannot refuse a dial within that reserve.",
+        claim: "Inbound load outside the places held for preferred gateways preserves each dial reserve and cannot refuse a dial within that reserve.",
         kind: Kind::Safety,
         assumes: &[],
         needs: &[Source::Closes],
@@ -661,11 +661,15 @@ fn check_cadence<S: HasView>(cx: &mut CheckCtx<'_, S>) -> Verdict {
         if let TransportFact::HandshakeCounts {
             address_cap,
             connection_cap,
+            gateway_capacity,
             cap,
             ..
         } = event
         {
-            limits.insert(*instance, (*address_cap, connection_cap + cap));
+            limits.insert(
+                *instance,
+                (*address_cap, connection_cap + gateway_capacity + cap),
+            );
         }
         if !matches!(
             event,
@@ -731,9 +735,10 @@ fn check_cadence<S: HasView>(cx: &mut CheckCtx<'_, S>) -> Verdict {
                     );
                 }
             }
-            // Registration, a local refusal after TLS, and a cancelled
-            // admission refund the attempt.
-            "registered" | "refused" | "cancelled" => window.refund(now),
+            // A local refusal after TLS and a cancelled admission refund the
+            // attempt. The node's bucket refuses as "node-exhausted", which
+            // no address's charges need to earn.
+            "refused" | "cancelled" => window.refund(now),
             "exhausted" if !rate && !window.refusal_earned(now) => {
                 return cx.violated(
                     "an address with a token is never exhausted",
@@ -851,7 +856,7 @@ fn admission_reached(property: &PropertyId, log: &crate::ObservationLog) -> bool
                     inbound,
                     cap,
                     connections,
-                    inbound_connections,
+                    ordinary_inbound_connections,
                     connection_cap,
                     ..
                 },
@@ -876,7 +881,8 @@ fn admission_reached(property: &PropertyId, log: &crate::ObservationLog) -> bool
             "handshake/dial-reserve-kept" => {
                 (*cap > 0 && *inbound >= cap - reserve(*cap))
                     || (*connection_cap > 0
-                        && *inbound_connections >= connection_cap - reserve(*connection_cap))
+                        && *ordinary_inbound_connections
+                            >= connection_cap - reserve(*connection_cap))
             }
             _ => false,
         }
@@ -891,8 +897,10 @@ fn check_counts<S: HasView>(cx: &mut CheckCtx<'_, S>) -> Verdict {
                 TransportFact::HandshakeCounts {
                     connections,
                     inbound_connections,
-                    connection_permits,
-                    inbound_connection_permits,
+                    node_connections,
+                    inbound_node_connections,
+                    ordinary_inbound_connections,
+                    connection_cap,
                     pending,
                     inbound,
                     pending_permits,
@@ -913,15 +921,29 @@ fn check_counts<S: HasView>(cx: &mut CheckCtx<'_, S>) -> Verdict {
         applies = true;
         match cx.id().as_str() {
             "handshake/counts-match-permits"
-                if pending != pending_permits
-                    || inbound != inbound_permits
-                    || connections != connection_permits
-                    || inbound_connections != inbound_connection_permits =>
+                if pending != pending_permits || inbound != inbound_permits =>
             {
                 return cx.violated(
-                    "machine charges equal handshake and connection permits",
+                    "machine charges equal handshake permits",
                     format!(
-                        "pending {pending}/{inbound}, permits {pending_permits}/{inbound_permits}; connections {connections}/{inbound_connections}, permits {connection_permits}/{inbound_connection_permits}"
+                        "pending {pending}/{inbound}, permits {pending_permits}/{inbound_permits}"
+                    ),
+                );
+            }
+            "handshake/counts-match-permits"
+                if connections != node_connections
+                    || inbound_connections != inbound_node_connections
+                    || ordinary_inbound_connections != inbound_connections
+                    || !wire_connection_counts_fit(
+                        *connections,
+                        *inbound_connections,
+                        *connection_cap,
+                    ) =>
+            {
+                return cx.violated(
+                    "connection slots equal their per-node sum and stay within the cap",
+                    format!(
+                        "connections {connections}/{inbound_connections}, per node {node_connections}/{inbound_node_connections}, cap {connection_cap}"
                     ),
                 );
             }
@@ -985,6 +1007,19 @@ fn reserve(cap: usize) -> usize {
     }
 }
 
+// The wire scenarios never publish a gateway ranking. Every admitted connection is
+// ordinary even though QUIC has room for funded gateways before learning the peer ID.
+fn wire_connection_counts_fit(total: usize, inbound: usize, ordinary_cap: usize) -> bool {
+    total <= ordinary_cap && inbound <= ordinary_cap - reserve(ordinary_cap)
+}
+
+#[test]
+fn funded_gateways_do_not_expand_unranked_wire_admission() {
+    assert!(wire_connection_counts_fit(92, 69, 92));
+    assert!(!wire_connection_counts_fit(93, 69, 92));
+    assert!(!wire_connection_counts_fit(92, 70, 92));
+}
+
 fn check_reserve<S: HasView>(cx: &mut CheckCtx<'_, S>) -> Verdict {
     let mut applies = false;
     for obs in cx.observations() {
@@ -1000,8 +1035,11 @@ fn check_reserve<S: HasView>(cx: &mut CheckCtx<'_, S>) -> Verdict {
         };
         match event {
             TransportFact::HandshakeCounts {
+                connections,
                 inbound_connections,
+                ordinary_inbound_connections,
                 connection_cap,
+                gateway_capacity,
                 inbound,
                 cap,
                 quic_inbound,
@@ -1010,15 +1048,17 @@ fn check_reserve<S: HasView>(cx: &mut CheckCtx<'_, S>) -> Verdict {
                 ..
             } => {
                 applies = true;
-                if *inbound_connections > connection_cap - reserve(*connection_cap)
+                if !wire_connection_counts_fit(*connections, *inbound_connections, *connection_cap)
                     || *inbound > cap - reserve(*cap)
                     || *quic_inbound
-                        > connection_cap + cap - reserve(*connection_cap) - reserve(*cap)
+                        > connection_cap + gateway_capacity + cap
+                            - reserve(*connection_cap)
+                            - reserve(*cap)
                     || quic_inbound > quic_max_inbound
                     || quic_inbound > quic_below_reserve
                 {
                     return cx.violated("inbound charges leave the connection, QUIC, and handshake reserves",
-                        format!("connections {inbound_connections}/{connection_cap}; pending {inbound}/{cap}; QUIC {quic_inbound}/{quic_max_inbound}, inbound ceiling {quic_below_reserve}"));
+                        format!("ordinary inbound connections {ordinary_inbound_connections}/{connection_cap}; pending {inbound}/{cap}; QUIC {quic_inbound}/{quic_max_inbound}, inbound ceiling {quic_below_reserve}"));
                 }
             }
             TransportFact::DialFailed { error } => {
@@ -1662,11 +1702,11 @@ fn check_prelude<S: HasView>(cx: &mut CheckCtx<'_, S>) -> Verdict {
             }
         }
         if let Observation::ConnectionClosed { connection, cause } = obs {
-            if claim.ends_with("-resets") && crate::model::is_fault_cause(cause)
+            if claim.ends_with("-resets") && cause.is_fault()
                 && cx.log.entries().iter().any(|entry| matches!(&entry.obs,
                     Observation::Transport { connection: Some(judged_connection), event: TransportFact::PreludeJudged { rejection: Some(rejection), .. }, .. }
                     if judged_connection == connection && rejection == label)) {
-                return cx.violated("a reset-only prelude never charges a fault", cause);
+                return cx.violated("a reset-only prelude never charges a fault", cause.to_string());
             }
         }
     }
@@ -1691,15 +1731,25 @@ fn prelude_effect(key: &ObligationKey, obs: &Observation) -> bool {
             if key.subject == Subject::Owner(format!("reset/{shared_id}/{quic_stream}"))
                 && *code == if claim == "bad-magic-resets" { 2 } else { 5 });
     }
-    let expected = match claim {
-        "undersized-cap-closes" => "undersized_frame_cap",
-        "unexpected-request-id-closes" => "unexpected_request_id",
-        "request-without-id-closes" => "request_without_id",
-        "ineligible-opener-closes" => "unexpected_stream",
-        _ => return false,
+    let Observation::ConnectionClosed { connection, cause } = obs else {
+        return false;
     };
-    matches!(obs, Observation::ConnectionClosed { connection, cause }
-        if key.subject == Subject::Owner(format!("close/{connection}")) && cause == expected)
+    if key.subject != Subject::Owner(format!("close/{connection}")) {
+        return false;
+    }
+    match claim {
+        "undersized-cap-closes" => cause.row() == Some(CloseRow::CONN_CLOSE_16),
+        "unexpected-request-id-closes" => cause.row() == Some(CloseRow::CONN_CLOSE_14),
+        "request-without-id-closes" => cause.row() == Some(CloseRow::CONN_CLOSE_15),
+        "ineligible-opener-closes" => matches!(
+            cause,
+            CloseOutcome::Neutral {
+                cause: NeutralCause::IncompatibleConfiguration,
+                ..
+            }
+        ),
+        _ => false,
+    }
 }
 
 /// Checks worker installation against this fixture's offered capabilities and layouts.

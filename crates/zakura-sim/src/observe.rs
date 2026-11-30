@@ -3,7 +3,8 @@
 //! Checkers read only the [`ObservationLog`]. Each entry carries the step
 //! that appended it. Step 0 is setup, before the first pick.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
+use zakura_network::zakura::CloseOutcome;
 
 use crate::model::Label;
 
@@ -254,9 +255,10 @@ pub enum Observation {
     ConnectionClosed {
         /// The connection.
         connection: u64,
-        /// The first cause the node recorded, such as
-        /// `service_protocol_reject`.
-        cause: String,
+        /// The first cause the node recorded, such as a fault of
+        /// `bsync-close-3`.
+        #[serde(serialize_with = "close_outcome")]
+        cause: CloseOutcome,
     },
     /// The node asked storage to punish the peer on a connection.
     Misbehavior {
@@ -372,6 +374,11 @@ pub enum Observation {
         outcome: DatagramOutcome,
         /// When it was sent, in nanoseconds since the run's start.
         sent_at: u64,
+        /// The SHA-256 of its payload, in hex, taken at the send. Only a run
+        /// that records its steps takes it ([`crate::ActionSource::record_contents`]),
+        /// so its step digests catch a change in content, not just length.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        digest: Option<String>,
     },
     /// One event a node's transport reported through its tap, in the order
     /// the transport reported it.
@@ -2123,18 +2130,24 @@ pub enum TransportFact {
         /// The enabled mask after the change.
         supported: u64,
     },
-    /// Admission machine charges and independently read semaphore usage.
+    /// Admission machine charges, its per-node connection slots, and
+    /// independently read handshake semaphore usage.
     HandshakeCounts {
         /// Connection slots charged by the machine.
         connections: usize,
         /// Inbound connection slots charged by the machine.
         inbound_connections: usize,
-        /// Live total connection permits.
-        connection_permits: usize,
-        /// Live inbound connection permits.
-        inbound_connection_permits: usize,
-        /// Total connection capacity.
+        /// Connection slots summed over the machine's per-node record.
+        node_connections: usize,
+        /// Inbound connection slots summed over the machine's per-node record.
+        inbound_node_connections: usize,
+        /// Inbound connection slots outside the preferred set's one place
+        /// per member, which the inbound share bounds.
+        ordinary_inbound_connections: usize,
+        /// Ordinary connection capacity.
         connection_cap: usize,
+        /// Additional memory-funded gateway places.
+        gateway_capacity: usize,
         /// The configured registered-connection limit per address.
         address_cap: usize,
         /// Transfers during which QUIC and the handler may both charge one address.
@@ -2253,6 +2266,24 @@ pub enum TransportFact {
         /// The frame's position among this stream's reads.
         seq: u64,
     },
+    /// The service's receive handle returned the frame, which stays funded
+    /// until the handle releases it.
+    FrameHeld {
+        /// The QUIC stream.
+        quic_stream: u64,
+        /// The frame's position among this stream's reads.
+        seq: u64,
+        /// The frame's wire bytes, header included, before its gate clamps
+        /// them.
+        bytes: u64,
+    },
+    /// The service's receive handle released the frame it returned last.
+    FrameReleased {
+        /// The QUIC stream.
+        quic_stream: u64,
+        /// The frame's position among this stream's reads.
+        seq: u64,
+    },
     /// A regulation table changed state, inside the lock that applied it.
     Regulated {
         /// The service session's QUIC stream.
@@ -2296,8 +2327,10 @@ pub enum TransportFact {
     /// The node decided to close the connection: its first recorded close
     /// cause, or `None` for a cancellation with no cause recorded first.
     CloseDecided {
-        /// The first recorded cause, such as `unexpected_stream`.
-        cause: Option<String>,
+        /// The first recorded cause, such as a neutral
+        /// `unexpected_stream`.
+        #[serde(serialize_with = "optional_close_outcome")]
+        cause: Option<CloseOutcome>,
     },
     /// The connection's workers drained and its peer was unregistered.
     TornDown,
@@ -2363,6 +2396,23 @@ pub struct KindLoad {
 
 /// Whether `bytes` is 0, so a row omits the field and an honest run's log
 /// keeps its form.
+/// Writes a close outcome as its label: a fault's row ID, or a neutral
+/// close's site.
+fn close_outcome<S: Serializer>(cause: &CloseOutcome, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(cause.label())
+}
+
+/// Writes an optional close outcome as its label, or null.
+fn optional_close_outcome<S: Serializer>(
+    cause: &Option<CloseOutcome>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match cause {
+        Some(cause) => serializer.serialize_str(cause.label()),
+        None => serializer.serialize_none(),
+    }
+}
+
 fn is_zero(bytes: &u64) -> bool {
     *bytes == 0
 }

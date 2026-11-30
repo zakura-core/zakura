@@ -2,8 +2,8 @@
 //! simulated QUIC, each behind a real handler that registers header sync,
 //! block sync and discovery, so all three services share each connection.
 //!
-//! Each saved scenario has a committed input. It replays to its pinned end
-//! record, repeats A/A and A/B/A, and replays Exact in a fresh process
+//! Each saved scenario runs from its tag. It runs to its step budget holding its
+//! witnesses, repeats A/A and A/B/A, and replays Exact in a fresh process
 //! through `zakura-sim replay`.
 #![cfg(zakura_sim)]
 
@@ -12,7 +12,7 @@ mod support;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, Output},
     time::Duration,
 };
@@ -27,15 +27,18 @@ use zakura_sim::{
         connection::{CONNECTION_SHARES_BOUND, CREDIT_ISOLATED, SEND_ISOLATED},
         session::{REPLACEMENT_PRESERVES_AUTHORIZATION, STALLED_SERVICE_ISOLATED},
     },
+    explore::generate::ReachSearch,
     harness::{
-        run_prepared, run_steered,
-        sync::SyncPorts,
-        sync_wire::{combined, SavedWire, SyncWire, COMBINED_TAG, CURATED, STALL_GROWTH, STALL_MS},
+        block_node::policy::Trigger,
+        run_prepared,
+        sync::{SyncAction, SyncPorts, SyncStep},
+        sync_wire::{SavedWire, SyncWire, COMBINED_TAG, CURATED, STALL_GROWTH, STALL_MS},
         HarnessError, Subsystem,
     },
     observe::{BlockSyncFact, StorageFact, StorageRequest, TransportFact},
-    seed, Category, Identity, MemorySink, NullSink, Observation, ObservationLog, Outcome, Plan,
-    PlanInput, PropertyOutcome, RunReport, Steer,
+    witness::{witness_prepared, Expect},
+    Category, Identity, MemorySink, Observation, ObservationLog, Outcome, Plan, PlanInput,
+    PropertyOutcome, RunReport, Steer,
 };
 
 /// Runs `saved` under `input`, and returns the report with its records and
@@ -71,9 +74,9 @@ fn run_scenario_judged_by_caller(
     (report, sink.lines(), ports)
 }
 
-/// Runs a committed input as `zakura-sim record --input` does.
+/// Runs a full fuzz input as `zakura-sim record --input` does.
 fn replay(input: &[u8]) -> (RunReport, Vec<String>, SyncPorts) {
-    let (prefix, plan) = input.split_at(SyncWire::SCENARIO_BYTES);
+    let (prefix, plan) = input.split_at(SyncWire::SCENARIO_BYTES.min(input.len()));
     run_scenario(&SyncWire::draw(prefix), Plan::from_fuzz(plan))
 }
 
@@ -207,8 +210,9 @@ fn refused_stale_writes(log: &ObservationLog) -> Vec<u64> {
 /// registry writes meet the replacement's entry, and the gates refuse them.
 #[test]
 fn a_replaced_connection_reopens_every_service_under_fresh_ids() {
-    let committed = Plan::from_fuzz(&[]);
-    for input in std::iter::once(committed).chain(inputs(2, 256)) {
+    // The tag runs the empty Plan first.
+    let empty = Plan::from_fuzz(&[]);
+    for input in std::iter::once(empty).chain(inputs(2, 256)) {
         let (report, _, ports) = run(SavedWire::Replace, input);
         let tip = ports.mirror_tip();
         assert_eq!(ports.tips(), (tip, tip), "{:?}", report.end);
@@ -302,8 +306,9 @@ fn replacement_claims_at_superseded_end(log: &ObservationLog) -> Vec<usize> {
 /// node's tips still reach the mirror's tip.
 #[test]
 fn a_superseded_routine_drops_beside_its_replacements_claims() {
-    let committed = Plan::from_fuzz(&[]);
-    for input in std::iter::once(committed).chain(inputs(2, 256)) {
+    // The tag runs the empty Plan first.
+    let empty = Plan::from_fuzz(&[]);
+    for input in std::iter::once(empty).chain(inputs(2, 256)) {
         let (report, _, ports) = run(SavedWire::ReplaceClaims, input);
         let tip = ports.mirror_tip();
         assert_eq!(ports.tips(), (tip, tip), "{:?}", report.end);
@@ -383,8 +388,9 @@ fn a_redial_asleep_at_the_budget_finishes_in_the_drain() {
 /// complete.
 #[test]
 fn a_stalled_block_session_starves_no_other_service() {
-    let committed = Plan::from_fuzz(&[]);
-    for input in std::iter::once(committed).chain(inputs(2, 256)) {
+    // The tag runs the empty Plan first.
+    let empty = Plan::from_fuzz(&[]);
+    for input in std::iter::once(empty).chain(inputs(2, 256)) {
         let (report, _, ports) = run(SavedWire::StalledBlocks, input);
         let tip = ports.mirror_tip();
         let fixture_tip = ports.chain.last().expect("the fixture has blocks").height.0;
@@ -567,9 +573,72 @@ fn a_saturating_service_starves_no_other_on_its_connection() {
     }
 }
 
+/// How many blocks [`small_bodies`]'s mirrors serve at the start.
+const SMALL_BODY_BLOCKS: u32 = 320;
+
+/// Each body's size in [`small_bodies`]: far under the 64 KiB a stream
+/// writes ahead of quinn-proto, so some 30 bodies can queue on one stream.
+const SMALL_BODY_BYTES: u32 = 2_000;
+
+/// How many times [`small_bodies`] grows the mirrors' chain by one block.
+const SMALL_BODY_GROWS: u64 = 24;
+
+/// zakura#2365: [`SavedWire::Saturated`]'s windows and links, with
+/// [`SMALL_BODY_BLOCKS`] bodies of [`SMALL_BODY_BYTES`] in place of its
+/// eight large ones. Every 250 ms from the first second, the mirrors' chain
+/// grows by one block, so each mirror writes header-sync frames while its
+/// block-sync stream keeps small bodies queued.
+fn small_bodies() -> <SyncWire as Subsystem>::Scenario {
+    let mut scenario = SavedWire::Saturated.scenario();
+    scenario.sync.blocks = SMALL_BODY_BLOCKS;
+    scenario.sync.body_bytes = SMALL_BODY_BYTES;
+    // Room to sync every block and then drain, with QUIC's per-datagram
+    // steps for some 700 KB of bodies.
+    scenario.sync.steps = Some(800_000);
+    scenario
+        .sync
+        .control
+        .extend((0..SMALL_BODY_GROWS).map(|grow| SyncStep {
+            action: SyncAction::Grow { len: 1 },
+            when: Some(Trigger::VirtualTime(1_000 + 250 * grow)),
+        }));
+    scenario
+}
+
+/// zakura#2365: a header-sync frame a mirror writes while its block-sync
+/// stream keeps many small bodies queued reaches the node within
+/// [`SEND_ISOLATED`]'s bound, with its trigger history.
+///
+/// quinn-proto offers a reopened send window to the most recently blocked
+/// stream first. So a frame that blocks before block sync's could wait
+/// behind every body block sync keeps queuing. It doesn't: on the droplet,
+/// the longest wait is 48,240 bytes, 24 bodies of 2,001, against a bound of
+/// 67,685, and no wait passes one 64 KiB send window.
+#[test]
+fn a_frame_behind_many_small_bodies_waits_within_one_send_window() {
+    let scenario = small_bodies();
+    let ports = SyncWire::prepare(&scenario);
+    let mut sink = MemorySink::default();
+    if let Err(error) = witness_prepared::<SyncWire>(
+        &scenario,
+        ports.clone(),
+        Plan::from_fuzz(&[]),
+        SEND_ISOLATED,
+        Expect::Holds,
+        &mut sink,
+    ) {
+        panic!("{SEND_ISOLATED}: {error}");
+    }
+    // The saturated scenario's own growth comes on top of the timed ones.
+    let tip = ports.mirror_tip();
+    let grows = u32::try_from(SMALL_BODY_GROWS).expect("a few grows");
+    assert_eq!(tip.height.0, SMALL_BODY_BLOCKS + STALL_GROWTH + grows);
+    assert_eq!(ports.tips(), (tip, tip));
+}
+
 /// fuzz-13's combined actions: each curated combination of a chain change
 /// at a pipeline stage, a connection replacement and a read stall runs its
-/// committed Plan with no active property violated, and both of the node's
+/// prefix under the empty Plan with no active property violated, and both of the node's
 /// tips reach the mirrors' tip.
 #[test]
 fn curated_combined_actions_sync_both_tips() {
@@ -580,23 +649,29 @@ fn curated_combined_actions_sync_both_tips() {
     }
 }
 
-/// The committed input, `known-failures/sync-wire-reset-mid-write.bin`,
-/// that reaches zakura#2378. Its prefix, [`RESET_MID_WRITE_PREFIX`], picks
-/// fuzz-13's combined actions `FB 14`: the fork while storage holds a
-/// submission, with every read stalled. Its Plan replays a random Plan's
-/// run that [`WriterLast`] steered, so each block request's writer runs last
-/// among the ready actions while its frame write is under way, as a slow
-/// thread would. The fork's tip reset then retires a request while its frame
-/// is partly written. It sits outside the seed corpus because it fails by design.
-/// `regenerate_reset_mid_write` rebuilds it.
-const RESET_MID_WRITE: &str = "reset-mid-write";
+/// How many runs [`a_mid_write_reset_keeps_an_honest_connection`]'s
+/// search may take to reset a block request mid-write. Searches from seeds
+/// 0 to 5 took 247, 93, 36, 118, 19 and 128 runs when this was set, at about
+/// 1.3 s a run in the `planted` profile, so 1,250 leaves a margin of five
+/// times the slowest. The hybrid key share made the reset rarer: with a
+/// one-datagram hello the same searches took 30, 24, 9, 1, 6 and 6 runs.
+const MID_WRITE_RESET_RUNS: u64 = 1_250;
 
-/// [`RESET_MID_WRITE`]'s scenario prefix.
-const RESET_MID_WRITE_PREFIX: [u8; 2] = [COMBINED_TAG, 0b0001_0100];
+/// The longest Plan the search draws: long enough that most drawn Plans
+/// outlast their run, since an exhausted Plan picks the same way each
+/// time.
+const MID_WRITE_PLAN_BYTES: usize = 400_000;
+
+/// fuzz-13's combined actions `FB 14`: the fork while storage holds a
+/// submission, with every mirror's range reads stalled. The fork's tip
+/// reset then retires block requests while the stall keeps them
+/// outstanding.
+const FORK_AT_SUBMISSION_STALLED: [u8; 2] = [COMBINED_TAG, 0b0001_0100];
 
 /// A steer that picks each block request's writer last among the ready
 /// actions while its frame write is under way, as a slow thread would.
-/// Otherwise it lets the Plan pick.
+/// Otherwise it lets the Plan pick. Random Plans alone rarely leave a
+/// request mid-write when the fork's reset lands.
 ///
 /// A writer is the task whose step logged the request's `started` step, and
 /// its write is under way until the request's next step. Among the other
@@ -616,6 +691,11 @@ struct WriterLast {
 }
 
 impl WriterLast {
+    /// The steer for any input: it reads only the run's log.
+    fn for_input(_: &[u8]) -> Box<dyn Steer> {
+        Box::new(WriterLast::default())
+    }
+
     /// Reads the log entries after the ones already read.
     fn catch_up(&mut self, log: &ObservationLog) {
         for entry in &log.entries()[self.read..] {
@@ -642,6 +722,8 @@ impl WriterLast {
 }
 
 impl Steer for WriterLast {
+    /// The first ready action after the previous pick that isn't a writer
+    /// mid-write, if any writer is mid-write and ready.
     fn pick(&mut self, options: &[Identity], log: &ObservationLog) -> Option<usize> {
         self.catch_up(log);
         let writing = |option: &Identity| {
@@ -688,98 +770,49 @@ fn mid_write_resets(log: &ObservationLog) -> Vec<u64> {
     resets
 }
 
-/// zakura#2378's known failure: a reset that retires a block request mid-write
-/// cancels the whole block-sync session, and the writer fence closes the
+/// A run that reset a block request mid-write: its end, and
+/// [`STALLED_SERVICE_ISOLATED`]'s outcome.
+fn mid_write_reset(report: &RunReport) -> Option<(String, PropertyOutcome)> {
+    if mid_write_resets(&report.log).is_empty() {
+        return None;
+    }
+    Some((
+        format!("{:?}", report.end),
+        outcome(report, STALLED_SERVICE_ISOLATED).clone(),
+    ))
+}
+
+/// zakura#2378: a reset that retires a block request mid-write once
+/// cancelled the whole block-sync session, and the writer fence closed the
 /// honest connection with `unfinished_exchange` while the session's other
-/// requests wait, which [`STALLED_SERVICE_ISOLATED`] forbids.
+/// requests waited, which [`STALLED_SERVICE_ISOLATED`] forbids. The fence
+/// now holds the session's token, so the reset ends only the session, and
+/// the connection stays open.
 ///
-/// [`RESET_MID_WRITE`]'s input must validate as a seed of `sync/wire`
-/// whose only witness expects that violation, and decode to its combined
-/// actions. Its run must reset a request mid-write and then end in exactly
-/// that violation. The test fails with "fixed: remove this expectation
-/// (zakura#2378)" once the reset no longer closes the connection, and asks
-/// for a new input if the schedule stops reaching the mid-write reset at
-/// all.
+/// A search over Plans for [`FORK_AT_SUBMISSION_STALLED`], under
+/// [`WriterLast`], finds a run that resets a request mid-write, and in that
+/// run the property holds.
 #[test]
-fn a_mid_write_reset_closes_an_honest_connection_until_zakura_2378_is_fixed() {
-    let report = seed::load(&[known_failures()], Some(SyncWire::NAME))
-        .expect("the known-failure directory lists");
+fn a_mid_write_reset_keeps_an_honest_connection() {
+    let search = ReachSearch {
+        // The scenario prefix, widened with zeros, so every drawn byte is Plan.
+        prefix: {
+            let mut prefix = FORK_AT_SUBMISSION_STALLED.to_vec();
+            prefix.resize(SyncWire::SCENARIO_BYTES, 0);
+            prefix
+        },
+        max_bytes: MID_WRITE_PLAN_BYTES,
+        steer: Some(WriterLast::for_input),
+        ..ReachSearch::new(support::REACH_SEED, MID_WRITE_RESET_RUNS)
+    };
+    let reached = support::reaches_with(SyncWire::NAME, &search, mid_write_reset);
+    let (end, outcome) = reached.found;
     assert!(
-        report.rejected.is_empty() && report.quarantined.is_empty(),
-        "{:?} {:?}",
-        report.rejected,
-        report.quarantined
+        matches!(outcome, PropertyOutcome::Held { applicable } if applicable > 0),
+        "run {} reset a block request mid-write, and {STALLED_SERVICE_ISOLATED} is \
+         {outcome:?}: {end}",
+        reached.run
     );
-    let seed = report
-        .admitted
-        .iter()
-        .find(|seed| seed.path == reset_mid_write().with_extension("bin"))
-        .expect("the input is a committed seed");
-    let witnesses: Vec<(&str, &str)> = seed
-        .sidecar
-        .witness
-        .iter()
-        .map(|witness| (witness.property.as_str(), witness.expect.as_str()))
-        .collect();
-    assert_eq!(witnesses, [(STALLED_SERVICE_ISOLATED, "violated")]);
-    let (prefix, plan) = seed.input.split_at(SyncWire::SCENARIO_BYTES);
-    assert_eq!(
-        SyncWire::draw(prefix),
-        combined(&RESET_MID_WRITE_PREFIX),
-        "the fork while storage holds a submission, with every read stalled"
-    );
-    let (report, _, _) =
-        run_scenario_judged_by_caller(&SyncWire::draw(prefix), Plan::from_fuzz(plan));
-    assert!(
-        !mid_write_resets(&report.log).is_empty(),
-        "{RESET_MID_WRITE} no longer resets a block request mid-write, so it no longer \
-         reaches zakura#2378: build a new input: {:?}",
-        report.end
-    );
-    let violation = report.end.violation.as_ref().unwrap_or_else(|| {
-        panic!(
-            "{RESET_MID_WRITE} no longer violates {STALLED_SERVICE_ISOLATED}, so zakura#2378 \
-             is fixed: remove this expectation (zakura#2378): {:?}",
-            report.end
-        )
-    });
-    assert!(
-        violation.property == STALLED_SERVICE_ISOLATED
-            && violation.actual.contains("with cause unfinished_exchange"),
-        "{RESET_MID_WRITE} should violate {STALLED_SERVICE_ISOLATED} with an \
-         unfinished_exchange close until zakura#2378 is fixed, and violated another: \
-         {violation:?}"
-    );
-}
-
-/// The committed fixture directory.
-fn fixtures() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
-}
-
-/// The committed seeds that fail by design, outside the seed corpus.
-fn known_failures() -> PathBuf {
-    fixtures().join("known-failures")
-}
-
-/// [`RESET_MID_WRITE`]'s fixture path, without an extension.
-fn reset_mid_write() -> PathBuf {
-    known_failures().join(format!("sync-wire-{RESET_MID_WRITE}"))
-}
-
-/// Saved scenario `saved`'s fixture path, without an extension.
-fn base(saved: SavedWire) -> PathBuf {
-    fixtures().join(format!("sync-wire-{}", saved.name()))
-}
-
-/// Saved scenario `saved`'s committed input and pinned end record.
-fn committed(saved: SavedWire) -> (Vec<u8>, String) {
-    let base = base(saved);
-    let input = fs::read(base.with_extension("bin"))
-        .unwrap_or_else(|error| panic!("{}: {error}", saved.name()));
-    let end = fs::read_to_string(base.with_extension("end.json"))
-        .unwrap_or_else(|error| panic!("{}: {error}", saved.name()));
-    (input, end.trim_end().to_owned())
 }
 
 /// A run's end record: its last line.
@@ -787,19 +820,51 @@ fn end(lines: &[String]) -> &str {
     lines.last().expect("a run writes its end record")
 }
 
-/// Each saved scenario's committed input replays to its pinned end record.
+/// Each saved scenario, its tag under the empty Plan, runs to its step
+/// budget with no property violated, its drain runs dry, and cleanup finds
+/// no panic, failed unwind or leaked task. Each of its witnesses applies
+/// and holds.
 #[test]
-fn saved_scenarios_replay_their_end_records() {
+fn saved_scenarios_run_to_their_budget_holding_their_witnesses() {
     for saved in SavedWire::ALL {
         let name = saved.name();
-        let (input, pinned) = committed(saved);
+        let input = saved.tag();
+        assert_eq!(SyncWire::draw(&input), saved.scenario(), "{name}");
+        let (report, _, _) = replay(&input);
         assert_eq!(
-            SyncWire::draw(&input[..SyncWire::SCENARIO_BYTES]),
-            saved.scenario(),
-            "{name}"
+            report.end.outcome,
+            Outcome::Budget,
+            "{name}: {:?}",
+            report.end
         );
-        let (_, lines, _) = replay(&input);
-        assert_eq!(end(&lines), pinned, "{name}");
+        assert!(
+            report
+                .end
+                .drain
+                .as_ref()
+                .is_some_and(|drain| !drain.exhausted),
+            "{name}: {:?}",
+            report.end
+        );
+        let cleanup = &report.cleanup;
+        assert_eq!(
+            (cleanup.panicked, cleanup.unwind_failures, cleanup.leaked),
+            (0, 0, 0),
+            "{name}: {cleanup:?}"
+        );
+        for property in &report.properties {
+            assert!(
+                !matches!(property.outcome, PropertyOutcome::Violated { .. }),
+                "{name}: {property:?}"
+            );
+        }
+        for (property, _) in saved.witnesses() {
+            assert!(
+                matches!(outcome(&report, property), PropertyOutcome::Held { applicable } if *applicable > 0),
+                "{name}: {property}: {:?}",
+                outcome(&report, property)
+            );
+        }
     }
 }
 
@@ -812,7 +877,7 @@ fn saved_scenarios_repeat_a_a_and_a_b_a() {
         let b = SavedWire::ALL[(index + 1) % SavedWire::ALL.len()];
         let runs: Vec<Vec<String>> = [a, a, b, a]
             .into_iter()
-            .map(|saved| replay(&committed(saved).0).1)
+            .map(|saved| replay(&saved.tag()).1)
             .collect();
         assert_eq!(runs[0], runs[1], "{} twice", a.name());
         assert_eq!(
@@ -840,27 +905,29 @@ fn trace_end(dir: &Path) -> String {
     trace.lines().last().unwrap().to_owned()
 }
 
-/// `zakura-sim record` runs each saved scenario's committed input in one
-/// process, to its pinned end record, and `zakura-sim replay` reruns its
-/// trace Exact in another.
+/// `zakura-sim record --input` runs each saved scenario's tag in another
+/// process to the end record this process's run gives, and `zakura-sim
+/// replay` reruns its trace Exact in a third.
 #[test]
 fn saved_scenarios_replay_exact_in_a_fresh_process() {
     for saved in SavedWire::ALL {
         let name = saved.name();
         let dir = TempDir::new().unwrap();
         let trace = dir.path().join("trace");
-        let input = base(saved).with_extension("bin");
+        let input = dir.path().join("input.bin");
+        fs::write(&input, saved.tag()).unwrap();
         let recorded = zakura_sim(&[
             "record",
-            "--sim",
-            SyncWire::NAME,
             "--input",
             input.to_str().unwrap(),
+            "--sim",
+            SyncWire::NAME,
             "--out",
             trace.to_str().unwrap(),
         ]);
         assert!(recorded.status.success(), "{name}: {recorded:?}");
-        assert_eq!(trace_end(&trace), committed(saved).1, "{name}");
+        let (_, lines, _) = replay(&saved.tag());
+        assert_eq!(trace_end(&trace), end(&lines), "{name}");
         let replayed = zakura_sim(&["replay", trace.to_str().unwrap()]);
         let stdout = String::from_utf8_lossy(&replayed.stdout);
         assert!(
@@ -869,175 +936,4 @@ fn saved_scenarios_replay_exact_in_a_fresh_process() {
             "{name}: {replayed:?}"
         );
     }
-}
-
-/// Rewrites every saved scenario's input, sidecar and end record, and each
-/// curated combination's input and sidecar. Each input is its prefix and
-/// the default Plan. [`RESET_MID_WRITE`]'s input stays, and only its
-/// sidecar is rewritten. Run it with `RUSTFLAGS="--cfg
-/// zakura_sim" cargo test --manifest-path crates/zakura-sim/Cargo.toml
-/// --test sync_wire -- --ignored regenerate_saved_scenarios`.
-#[test]
-#[ignore = "rewrites the committed saved scenarios"]
-fn regenerate_saved_scenarios() {
-    for saved in SavedWire::ALL {
-        let input = saved.tag().to_vec();
-        let (_, lines, _) = replay(&input);
-        let base = base(saved);
-        fs::write(base.with_extension("bin"), &input).expect("the fixture directory exists");
-        let scenario = serde_json::to_value(saved.scenario()).expect("scenarios serialize");
-        let mut sidecar = format!(
-            "# The committed fuzz input `sync-wire-{name}.bin`: the harness that\n\
-             # runs it, the generator version it was built for, and its SHA-256. Its\n\
-             # first two bytes pick the saved `{name}` scenario, and\n\
-             # `sync-wire-{name}.end.json` is its pinned end record.\n\
-             harness = \"{harness}\"\n\
-             generator = {generator}\n\
-             sha256 = \"{digest}\"\n\
-             scenario_sha256 = \"{scenario}\"\n\
-             source = \"crates/zakura-sim/tests/sync_wire.rs\"\n",
-            name = saved.name(),
-            harness = SyncWire::NAME,
-            generator = SyncWire::GENERATOR,
-            digest = seed::sha256(&input),
-            scenario = seed::scenario_sha256(&scenario),
-        );
-        for (property, expect) in saved.witnesses() {
-            sidecar.push_str(&format!(
-                "\n[[witness]]\nproperty = \"{property}\"\nexpect = \"{expect}\"\n"
-            ));
-        }
-        fs::write(base.with_extension("toml"), sidecar).expect("the fixture directory exists");
-        fs::write(
-            base.with_extension("end.json"),
-            format!("{}\n", end(&lines)),
-        )
-        .expect("the fixture directory exists");
-    }
-    for (name, prefix) in CURATED {
-        let base = fixtures().join(format!("sync-wire-{name}"));
-        fs::write(base.with_extension("bin"), prefix).expect("the fixture directory exists");
-        let scenario = serde_json::to_value(SyncWire::draw(&prefix)).expect("scenarios serialize");
-        let sidecar = format!(
-            "# The committed fuzz input `sync-wire-{name}.bin`: the harness that\n\
-             # runs it, the generator version it was built for, and its SHA-256. Its\n\
-             # two bytes pick a combination of fuzz-13's actions, a seed of the\n\
-             # `sync_wire` fuzz target.\n\
-             harness = \"{harness}\"\n\
-             generator = {generator}\n\
-             sha256 = \"{digest}\"\n\
-             scenario_sha256 = \"{scenario}\"\n\
-             source = \"crates/zakura-sim/tests/sync_wire.rs\"\n",
-            harness = SyncWire::NAME,
-            generator = SyncWire::GENERATOR,
-            digest = seed::sha256(&prefix),
-            scenario = seed::scenario_sha256(&scenario),
-        );
-        fs::write(base.with_extension("toml"), sidecar).expect("the fixture directory exists");
-    }
-    // `regenerate_reset_mid_write` builds the input, so only its sidecar is
-    // rewritten here.
-    write_reset_mid_write_sidecar();
-}
-
-/// How many Plans `regenerate_reset_mid_write` tries.
-const RESET_MID_WRITE_SEARCH: u64 = 200;
-
-/// Rebuilds [`RESET_MID_WRITE`]'s input and sidecar. It searches for a Plan
-/// that reaches zakura#2378. Each try runs [`RESET_MID_WRITE_PREFIX`]'s
-/// scenario on [`search_plan`]'s bytes for a seed, under [`WriterLast`]. The
-/// first try that resets a request mid-write and ends in the
-/// [`STALLED_SERVICE_ISOLATED`] violation wins. It saves the prefix and the
-/// Plan bytes that replay that run with no steer, and fails unless they do.
-/// The steer is what reaches the reset: random Plans alone rarely leave a
-/// request mid-write when the fork's reset lands. Run it with
-/// `RUSTFLAGS="--cfg zakura_sim" cargo test --manifest-path
-/// crates/zakura-sim/Cargo.toml --test sync_wire -- --ignored
-/// regenerate_reset_mid_write`.
-#[test]
-#[ignore = "a tool, not a test: it rewrites the committed zakura#2378 input"]
-fn regenerate_reset_mid_write() {
-    let scenario = SyncWire::draw(&RESET_MID_WRITE_PREFIX);
-    let (steered, plan) = (0..RESET_MID_WRITE_SEARCH)
-        .find_map(|seed| {
-            let ports = SyncWire::prepare(&scenario);
-            let input = Plan::from_fuzz(&search_plan(seed));
-            let steer = Box::new(WriterLast::default());
-            let (report, plan) =
-                match run_steered::<SyncWire>(&scenario, ports, input, &mut NullSink, steer) {
-                    Ok(steered) => steered,
-                    Err(HarnessError::Run { failure, report }) => {
-                        panic!("seed {seed}: {failure}: {:?}", report.end)
-                    }
-                    Err(error) => panic!("seed {seed}: {error}"),
-                };
-            let reaches = !mid_write_resets(&report.log).is_empty()
-                && report.end.violation.as_ref().is_some_and(|violation| {
-                    violation.property == STALLED_SERVICE_ISOLATED
-                        && violation.actual.contains("with cause unfinished_exchange")
-                });
-            reaches.then_some((report, plan))
-        })
-        .unwrap_or_else(|| {
-            panic!("none of {RESET_MID_WRITE_SEARCH} steered Plans reached zakura#2378")
-        });
-    let (replayed, _, _) = run_scenario_judged_by_caller(&scenario, Plan::from_fuzz(&plan));
-    assert!(
-        replayed.picks == steered.picks,
-        "the recorded bytes don't replay the steered run: {:?} {:?}",
-        steered.end,
-        replayed.end
-    );
-    fs::write(
-        reset_mid_write().with_extension("bin"),
-        [&RESET_MID_WRITE_PREFIX[..], &plan].concat(),
-    )
-    .expect("the fixture directory exists");
-    write_reset_mid_write_sidecar();
-}
-
-/// Seed `seed`'s Plan bytes for `regenerate_reset_mid_write`: enough
-/// xorshift64 output that no run exhausts it.
-fn search_plan(seed: u64) -> Vec<u8> {
-    // An odd state is never zero, and xorshift64 never reaches zero from a
-    // nonzero state.
-    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-    (0..400_000)
-        .map(|_| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            // Truncation keeps the low byte, which is all a byte needs.
-            state as u8
-        })
-        .collect()
-}
-
-/// Writes [`RESET_MID_WRITE`]'s sidecar for its committed input.
-fn write_reset_mid_write_sidecar() {
-    let base = reset_mid_write();
-    let input = fs::read(base.with_extension("bin")).expect("the input is committed");
-    let scenario = serde_json::to_value(SyncWire::draw(&input[..SyncWire::SCENARIO_BYTES]))
-        .expect("scenarios serialize");
-    let sidecar = format!(
-        "# The committed fuzz input `sync-wire-{RESET_MID_WRITE}.bin`: the harness that\n\
-         # runs it, the generator version it was built for, and its SHA-256. Its\n\
-         # two bytes pick a combination of fuzz-13's actions, and its Plan resets a\n\
-         # block request mid-write, zakura#2378's known failure. It sits outside the\n\
-         # seed corpus because it fails by design.\n\
-         harness = \"{harness}\"\n\
-         generator = {generator}\n\
-         sha256 = \"{digest}\"\n\
-         scenario_sha256 = \"{scenario}\"\n\
-         source = \"crates/zakura-sim/tests/sync_wire.rs\"\n\
-         \n\
-         [[witness]]\n\
-         property = \"{STALLED_SERVICE_ISOLATED}\"\n\
-         expect = \"violated\"\n",
-        harness = SyncWire::NAME,
-        generator = SyncWire::GENERATOR,
-        digest = seed::sha256(&input),
-        scenario = seed::scenario_sha256(&scenario),
-    );
-    fs::write(base.with_extension("toml"), sidecar).expect("the fixture directory exists");
 }

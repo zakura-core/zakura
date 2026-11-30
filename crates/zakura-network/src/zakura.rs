@@ -18,6 +18,7 @@ use crate::{
 };
 
 mod block_sync;
+pub mod bpv1;
 mod discovery;
 #[cfg(all(test, not(zakura_sim)))]
 mod example_reactor;
@@ -31,6 +32,7 @@ pub(crate) mod machine_test;
 mod node_envelope;
 mod peer_memory;
 mod regulation;
+mod retired_seed_node_ids;
 #[cfg(any(test, feature = "zakura-testkit", zakura_sim))]
 pub mod testkit;
 mod trace;
@@ -39,6 +41,10 @@ mod tx_relay;
 pub mod wire_codec;
 
 pub use block_sync::*;
+pub use bpv1::{
+    bpv1_custom_service, bpv1_service_id, Bpv1Handle, Bpv1Ports, Bpv1Service, ZakuraBpv1Config,
+    ZAKURA_CAP_BPV1,
+};
 pub use discovery::*;
 pub use handler::*;
 pub use handshake::*;
@@ -50,6 +56,7 @@ pub use peer_memory::*;
 pub use regulation::{replay_cadence_bytes, CadenceReplaySummary};
 #[cfg(zakura_sim)]
 pub use regulation::{FreeSlots, SessionOwnership, SessionSlotsProbe};
+pub use retired_seed_node_ids::retired_seed_replacements;
 pub use trace::{
     commit_state_trace, peer_label as zakura_trace_peer_label,
     reject_reason_label as zakura_trace_reject_reason_label, ZakuraTrace, ZakuraTraceEvent,
@@ -57,6 +64,8 @@ pub use trace::{
     LEGACY_REQUEST_TABLE, QUEUE_SEND_TABLE, QUIC_CONN_TABLE, RATELIMIT_TABLE, STREAM_TABLE,
 };
 pub use transport::*;
+#[cfg(zakura_sim)]
+pub use tx_relay::sim as tx_relay_sim;
 pub use tx_relay::{
     tx_relay_service, tx_relay_service_id, MayCool, TxRelaySessions, ZakuraTxRelayConfig,
 };
@@ -89,6 +98,7 @@ pub const ZAKURA_CAP_HEADER_SYNC: u64 = 1 << 10;
 // Bits 6 and 7 are reserved for spentness hints and wallet transaction submission.
 // Bit `1 << 8` identifies block sync (stream version 3) in `block_sync::wire`.
 // Bit `1 << 2` identified the retired discovery stream version 1. Do not reuse it.
+// Bit `1 << 12` identified the retired BPv1 stream version 1. Do not reuse it.
 
 /// Production default for per-service peer caps.
 pub const DEFAULT_SERVICE_MAX_PEERS: usize = 256;

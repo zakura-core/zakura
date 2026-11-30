@@ -75,6 +75,7 @@
 pub(crate) mod zakura;
 
 use std::{
+    collections::HashSet,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::Path,
     sync::Arc,
@@ -95,12 +96,19 @@ use tokio_util::sync::CancellationToken;
 use tower::{load_shed::LoadShed, timeout::Timeout, util::BoxService, ServiceExt};
 use tracing::Instrument;
 
-use zakura_chain::block::{self, genesis::regtest_genesis_block};
+use zakura_chain::{
+    block::{self, genesis::regtest_genesis_block},
+    chain_tip::ChainTip,
+    miner_mesh::{GatewayId, MinerMeshCommitment},
+};
 use zakura_consensus::router::BackgroundTaskHandles;
 use zakura_jsonl_trace::{JsonlEventEmitter, JsonlTracer};
 use zakura_network::types::PeerServices;
 use zakura_node_services::task::{spawn_buffer, spawn_erased};
-use zakura_rpc::EarlyMinedBlockChannel;
+use zakura_rpc::{
+    config::mining::{Config as MiningConfig, MAX_MINER_MESH_TEMPLATE_NODES},
+    EarlyMinedBlockChannel,
+};
 use zakura_state::StorageMode;
 
 use zakura::{
@@ -114,6 +122,7 @@ use crate::{
         health,
         inbound::{self, InboundSetupData, MAX_INBOUND_RESPONSE_TIME},
         mempool::{self, Mempool},
+        miner_mesh,
         sync::{self, show_block_chain_progress, VERIFICATION_PIPELINE_SCALING_MULTIPLIER},
         tokio::{new_runtime, RuntimeRun},
         zcashd_compat, ChainSync, Inbound,
@@ -222,6 +231,34 @@ fn use_zakura_block_sync(config: &zakura_network::Config) -> bool {
     config.v2_p2p()
 }
 
+/// Claims receipt order in `claims` for each block a legacy peer newly announces, or whose block
+/// header arrives at the start of a `block` message, so legacy-only blocks follow the same
+/// equal-work rule as blocks whose headers arrive first.
+///
+/// The best chain tip stands in for header sync's verified tip, which a node without native
+/// header sync never reports.
+struct LegacyBlockClaims<Tip> {
+    claims: zakura_consensus::AnnouncementClaims,
+    latest_chain_tip: Tip,
+}
+
+impl<Tip: ChainTip + Send + Sync> zakura_network::BlockAnnouncements for LegacyBlockClaims<Tip> {
+    fn announced(&self, hash: block::Hash) {
+        // Before the first block is committed there is no tip to place a claim above.
+        if let Some(verified_tip) = self.latest_chain_tip.best_tip_height() {
+            self.claims.note_announcement(hash, verified_tip);
+        }
+    }
+
+    fn block_header_arrived(&self, hash: block::Hash) {
+        // The tip is read when the block header arrives, so a rival committed while the rest
+        // of this block arrives does not move it out of the claim window.
+        if let Some(verified_tip) = self.latest_chain_tip.best_tip_height() {
+            self.claims.note_block_header(hash, verified_tip);
+        }
+    }
+}
+
 /// The tasks spawned by the `start` command, which are all aborted when this is dropped.
 #[derive(Default)]
 struct NodeTasks {
@@ -320,6 +357,199 @@ impl StartCmd {
             .consensus
             .validate()
             .map_err(|error| eyre!("invalid consensus configuration: {error}"))
+    }
+
+    /// Refuses miner mesh settings that cannot work together, and warns when the gateway
+    /// would be of no use to other miners.
+    ///
+    /// A node that names another node as its gateway is not a gateway itself, so it needs
+    /// nothing more. A node that is a gateway needs the v2 stack, because other miners find
+    /// it by its v2 node ID.
+    fn validate_miner_mesh_config(config: &ZakuradConfig) -> Result<(), Report> {
+        let mining = &config.mining;
+        if mining.miner_mesh_gateways.len() > 1 {
+            return Err(eyre!(
+                "mining.miner_mesh_gateways names {} gateways, but naming more than one gateway \
+                 is not supported yet",
+                mining.miner_mesh_gateways.len()
+            ));
+        }
+
+        Self::validate_miner_mesh_template_nodes(mining)?;
+
+        if !mining.miner_mesh {
+            if !mining.miner_mesh_gateways.is_empty() {
+                return Err(eyre!(
+                    "mining.miner_mesh_gateways has no effect unless mining.miner_mesh is set"
+                ));
+            }
+            return Ok(());
+        }
+
+        // The coinbase names a gateway only when the RPC can build coinbases from this config,
+        // so a node that would announce must have one it accepts.
+        if mining.miner_address.is_some() {
+            zakura_rpc::MinerParams::new(&config.network.network, mining.clone()).map_err(
+                |error| {
+                    eyre!("mining.miner_mesh needs a mining config that builds coinbases: {error}")
+                },
+            )?;
+        }
+
+        if let Some(gateway) = mining.miner_mesh_gateways.first() {
+            if mining.miner_address.is_none() {
+                warn!(
+                    %gateway,
+                    "mining.miner_mesh_gateways is set but mining.miner_address is not, so this \
+                     node builds no coinbase to name the gateway in"
+                );
+            }
+            return Ok(());
+        }
+
+        if !config.network.v2_p2p() {
+            return Err(eyre!(
+                "mining.miner_mesh requires the Zakura P2P v2 stack; set network.p2p_stack to \
+                 \"zakura\" or \"dual\""
+            ));
+        }
+
+        // An unset address also binds loopback only.
+        if config
+            .network
+            .zakura
+            .listen_addr
+            .is_none_or(|addr| addr.ip().is_loopback())
+        {
+            warn!(
+                "mining.miner_mesh is set but network.zakura.listen_addr is unset or loopback, \
+                 so other miners cannot dial this gateway"
+            );
+        }
+
+        if mining.miner_address.is_none() {
+            info!(
+                "mining.miner_mesh is set without mining.miner_address, so this node acts as a \
+                 gateway that other nodes' coinbases can name, and prefers other gateways"
+            );
+        }
+
+        Ok(())
+    }
+
+    /// Refuses a `mining.miner_mesh_template_nodes` list that cannot work: on a node that is
+    /// not its own gateway, with repeats, or with more entries than
+    /// [`MAX_MINER_MESH_TEMPLATE_NODES`].
+    ///
+    /// Only a gateway keeps places for template nodes, since the template nodes connect to it
+    /// as the gateway their coinbases name. [`Self::local_mesh_gateway`] refuses a list that
+    /// names this node, once its node ID is known.
+    fn validate_miner_mesh_template_nodes(mining: &MiningConfig) -> Result<(), Report> {
+        let template_nodes = &mining.miner_mesh_template_nodes;
+        if template_nodes.is_empty() {
+            return Ok(());
+        }
+        if !mining.miner_mesh {
+            return Err(eyre!(
+                "mining.miner_mesh_template_nodes has no effect unless mining.miner_mesh is set"
+            ));
+        }
+        if !mining.miner_mesh_gateways.is_empty() {
+            return Err(eyre!(
+                "mining.miner_mesh_template_nodes needs this node to be its own gateway, but \
+                 mining.miner_mesh_gateways names another node; list the template nodes on that \
+                 gateway instead"
+            ));
+        }
+        if template_nodes.len() > MAX_MINER_MESH_TEMPLATE_NODES {
+            return Err(eyre!(
+                "mining.miner_mesh_template_nodes lists {} template nodes, but at most \
+                 {MAX_MINER_MESH_TEMPLATE_NODES} are supported",
+                template_nodes.len()
+            ));
+        }
+        let mut seen = HashSet::new();
+        if let Some(repeated) = template_nodes.iter().find(|node| !seen.insert(*node)) {
+            return Err(eyre!(
+                "mining.miner_mesh_template_nodes lists {repeated} more than once"
+            ));
+        }
+        Ok(())
+    }
+
+    /// This node is its own gateway: `mining.miner_mesh` is set and
+    /// `mining.miner_mesh_gateways` is empty.
+    fn is_own_gateway(config: &ZakuradConfig) -> bool {
+        config.mining.miner_mesh && config.mining.miner_mesh_gateways.is_empty()
+    }
+
+    /// Whether this node prefers to stay connected to the mining gateways that recent blocks
+    /// name: it mines, or it sets `mining.miner_mesh`, as a pool's relay node does.
+    fn prefers_gateways(config: &ZakuradConfig) -> bool {
+        config.mining.miner_address.is_some() || config.mining.miner_mesh
+    }
+
+    /// Returns this node's part in the miner mesh: the gateway its coinbases name, if any, and
+    /// the gateway it stands for, if any.
+    ///
+    /// A node announces a gateway only when it builds coinbases, so it needs a miner address
+    /// and `mining.miner_mesh`. It announces the gateway `mining.miner_mesh_gateways` names,
+    /// or else itself. A node that names itself stands for itself, with or without a miner
+    /// address, as a relay does; a node that names a relay stands for the relay while it
+    /// announces it.
+    ///
+    /// `own_node_id` is this node's v2 node ID, or `None` when the v2 endpoint is not running.
+    /// A node that lists its own ID in `mining.miner_mesh_gateways` is refused, since it would
+    /// name itself without the checks a gateway needs. Without a v2 endpoint the node cannot
+    /// be that gateway anyway, so its entry is not compared. A node that lists its own ID in
+    /// `mining.miner_mesh_template_nodes` is refused too, since it would keep a place for
+    /// itself.
+    fn local_mesh_gateway(
+        config: &ZakuradConfig,
+        own_node_id: Option<&[u8; 32]>,
+    ) -> Result<miner_mesh::LocalGateway, Report> {
+        let mining = &config.mining;
+        if !mining.miner_mesh {
+            return Ok(miner_mesh::LocalGateway::default());
+        }
+        let own_gateway = own_node_id.map(GatewayId::from_node_id);
+        if own_gateway.is_some_and(|own| mining.miner_mesh_template_nodes.contains(&own)) {
+            return Err(eyre!(
+                "mining.miner_mesh_template_nodes lists this node; list only the pool's template \
+                 nodes"
+            ));
+        }
+        let stands_for = match mining.miner_mesh_gateways.first() {
+            Some(relay) if Some(*relay) == own_gateway => {
+                return Err(eyre!(
+                    "mining.miner_mesh_gateways names this node; leave it empty to name this node"
+                ));
+            }
+            Some(relay) => *relay,
+            None => own_gateway.ok_or_else(|| {
+                eyre!("mining.miner_mesh is set but the v2 endpoint is not running")
+            })?,
+        };
+        let announced = mining.miner_address.is_some().then_some(stands_for);
+        Ok(miner_mesh::LocalGateway {
+            announced,
+            stands_for: (announced.is_some() || Self::is_own_gateway(config)).then_some(stands_for),
+        })
+    }
+
+    /// Prepares the endpoint config, pinning a persistent identity for a node that coinbases
+    /// name as a gateway.
+    fn network_config_for_start(config: &ZakuradConfig) -> Result<zakura_network::Config, Report> {
+        let mut network = config.network.clone();
+        if Self::is_own_gateway(config) {
+            network.pin_stable_zakura_identity().map_err(|error| {
+                eyre!(
+                    "mining.miner_mesh needs a node key that stays the same across restarts: \
+                     {error}"
+                )
+            })?;
+        }
+        Ok(network)
     }
 
     fn validate_debug_blocksync_throughput_config(config: &ZakuradConfig) -> Result<(), Report> {
@@ -461,6 +691,8 @@ impl StartCmd {
 
         Self::validate_consensus_config(&config)?;
         Self::validate_debug_blocksync_throughput_config(&config)?;
+        Self::validate_miner_mesh_config(&config)?;
+        let mut network_config = Self::network_config_for_start(&config)?;
         config.rpc.validate().map_err(|error| eyre!(error))?;
         let backend_verifications = config
             .sync
@@ -614,6 +846,10 @@ impl StartCmd {
             zakura::SyncCoordinator::new()
         };
 
+        // Header sync, legacy block `inv`s and the block headers of legacy `block` messages
+        // claim blocks announced first, and the block verifier ranks equal-work bodies by those
+        // claims.
+        let announcement_claims = zakura_consensus::AnnouncementClaims::default();
         let zakura_header_sync_driver_startup = if config.network.v2_p2p() {
             Some(
                 zakura_header_sync_driver_startup(
@@ -622,6 +858,7 @@ impl StartCmd {
                     header_chain_body_evidence.clone(),
                     &config.network.network,
                     &zakura_block_sync_handoff,
+                    announcement_claims.clone(),
                 )
                 .boxed()
                 .await?,
@@ -644,6 +881,23 @@ impl StartCmd {
             node_tasks.track(&task);
         }
 
+        // BPv1 takes the block verifier when it is built, before the network starts.
+        info!("initializing verifiers");
+        let (tx_verifier_setup_tx, tx_verifier_setup_rx) = oneshot::channel();
+        let (block_verifier_router, tx_verifier, consensus_task_handles, max_checkpoint_height) =
+            zakura_consensus::router::init_with_read_state(
+                config.consensus.clone(),
+                &config.network.network,
+                state.clone(),
+                read_only_state_service.clone(),
+                tx_verifier_setup_rx,
+                announcement_claims.clone(),
+                read_only_state_service.subscribe_non_finalized_state(),
+            )
+            .boxed()
+            .await;
+        node_tasks.track(&consensus_task_handles.state_checkpoint_verify_handle);
+
         info!("initializing network");
         // The service that our node uses to respond to requests by peers. The
         // load_shed middleware ensures that we reduce the size of the peer set
@@ -663,6 +917,17 @@ impl StartCmd {
             .flatten()
             .map(|pruning| pruning.tx_retention);
         let pending_blocks = zakura_rpc::PendingBlockRegistry::default();
+        // Submission waits, the mempool and getblocktemplate share one bounded trace writer.
+        let template_path_trace = JsonlEventEmitter::new(
+            config
+                .network
+                .zakura
+                .trace_dir
+                .clone()
+                .map(JsonlTracer::spawn)
+                .unwrap_or_else(JsonlTracer::noop),
+            zakura_jsonl_trace::node_id(),
+        );
         let inbound = LoadShed::new(spawn_buffer(
             Timeout::new(
                 Inbound::new(
@@ -672,7 +937,9 @@ impl StartCmd {
                     zcashd_compat_block_gossip_peer_ips.clone(),
                     setup_rx,
                 )
-                .with_pending_blocks(pending_blocks.clone()),
+                .with_pending_blocks(pending_blocks.clone())
+                .with_second_block_request(config.network.block_download_score_and_hedge.enabled)
+                .with_trace(template_path_trace.clone()),
                 MAX_INBOUND_RESPONSE_TIME,
             ),
             inbound::downloads::MAX_INBOUND_CONCURRENCY,
@@ -683,8 +950,11 @@ impl StartCmd {
         // The pool is chosen once, at startup. `tx-relay` needs the pool
         // core's port before the network starts, so it is built here and
         // handed to the core below.
-        let pool_implementation = config.mempool.implementation.resolve();
-        let tx_relay_port = if config.network.zakura.tx_relay.enabled {
+        let v2_p2p = config.network.v2_p2p();
+        let pool_implementation = config.mempool.implementation.resolve(v2_p2p);
+        // The service is registered on the v2 endpoint, which a legacy-only
+        // stack never starts, so a legacy-only core keeps the adapter path.
+        let tx_relay_port = if config.network.zakura.tx_relay.enabled && v2_p2p {
             if pool_implementation == mempool::config::Implementation::Core {
                 let port = mempool::core::TxRelayPort::new();
                 custom_services.push(zakura_network::zakura::tx_relay_service(
@@ -695,17 +965,80 @@ impl StartCmd {
                 ));
                 Some(port)
             } else {
-                warn!("tx-relay needs `[mempool] implementation = \"core\"`, so it stays off");
+                // `tx-relay` is on by default, so this is the `classic` rollback.
+                info!("tx-relay runs only with the pool core, so it stays off");
                 None
             }
         } else {
             None
         };
 
-        // The network counts `tx-relay`'s memory shares only when it is
-        // registered, not merely enabled.
-        let mut network_config = config.network.clone();
-        network_config.zakura.tx_relay.enabled = tx_relay_port.is_some();
+        // BPv1 runs only when explicitly enabled AND headerchain is attached
+        // (`Zakura` or `Dual` p2p_stack — strictly absent in `Legacy`, `dual-1`).
+        let mut zakura_header_sync_driver_startup = zakura_header_sync_driver_startup;
+        let bpv1_handle = if config.network.zakura.bpv1.enabled {
+            if let Some(driver_startup) = zakura_header_sync_driver_startup.as_mut() {
+                config
+                    .network
+                    .zakura
+                    .bpv1
+                    .validate()
+                    .map_err(|reason| eyre!("invalid [network.zakura.bpv1] config: {reason}"))?;
+                // Resolve the node key once, so BPv1 and the endpoint share one node id.
+                let secret_key = network_config
+                    .zakura_secret_key()
+                    .map_err(|error| eyre!(error))?;
+                network_config.zakura_node_secret_key = Some((&secret_key).into());
+                let (svc, handle) = zakura::bpv1_wiring::build_bpv1_service(
+                    &config.network.zakura.bpv1,
+                    // decision-26: `Have`s follow block gossip's advertisement pacing.
+                    zakura_network::zakura::bpv1::HavePacing::from_network_config(&config.network),
+                    config.network.network.clone(),
+                    secret_key.public(),
+                    Arc::new(zakura::bpv1_wiring::RouterBlockVerifierAdapter::new(
+                        block_verifier_router.clone(),
+                        zakura_block_sync_handoff.clone(),
+                    )),
+                    driver_startup,
+                    // Child token so disabling/shutting down BPv1 never shuts down the daemon.
+                    shutdown.child_token(),
+                );
+                custom_services.push(svc);
+                Some(handle)
+            } else {
+                warn!(
+                    "bpv1 requires `Zakura` or `Dual` p2p_stack (headerchain attached), so it stays off"
+                );
+                None
+            }
+        } else {
+            None
+        };
+
+        // The network counts `bpv1` memory shares only when it is registered,
+        // not merely enabled.
+        network_config.zakura.bpv1.enabled = bpv1_handle.is_some();
+        let tx_relay_registered = tx_relay_port.is_some();
+        info!(
+            configured = config.network.zakura.tx_relay.enabled,
+            registered = tx_relay_registered,
+            "tx-relay"
+        );
+        metrics::gauge!("zakura.p2p.tx_relay.registered").set(if tx_relay_registered {
+            1.0
+        } else {
+            0.0
+        });
+
+        // A mining node, or a relay that runs the miner mesh, prefers to stay connected to the
+        // mining gateways that recent blocks name, and a relay keeps places for its template
+        // nodes; the tracker started below fills the ranking.
+        let (miner_gateways, miner_gateway_publisher) = miner_mesh::ranking_channel(
+            Self::prefers_gateways(&config),
+            config.mining.miner_mesh_template_nodes.clone(),
+            config.network.network.clone(),
+            latest_chain_tip.clone(),
+        );
 
         let (peer_set, address_book, misbehavior, zakura_endpoint, block_adverts) =
             zakura_network::init_with_zakura(
@@ -717,6 +1050,11 @@ impl StartCmd {
                 zcashd_compat_block_gossip_peer_ips.clone(),
                 zakura_header_sync_driver_startup,
                 custom_services,
+                zakura_network::BlockAnnouncementHook::new(LegacyBlockClaims {
+                    claims: announcement_claims.clone(),
+                    latest_chain_tip: latest_chain_tip.clone(),
+                }),
+                Some(miner_gateways),
             )
             .await
             .map_err(|error| eyre!(error))?;
@@ -742,20 +1080,6 @@ impl StartCmd {
         };
 
         // Start health server if configured (after sync_status is available)
-
-        info!("initializing verifiers");
-        let (tx_verifier_setup_tx, tx_verifier_setup_rx) = oneshot::channel();
-        let (block_verifier_router, tx_verifier, consensus_task_handles, max_checkpoint_height) =
-            zakura_consensus::router::init_with_read_state(
-                config.consensus.clone(),
-                &config.network.network,
-                state.clone(),
-                read_only_state_service.clone(),
-                tx_verifier_setup_rx,
-            )
-            .boxed()
-            .await;
-        node_tasks.track(&consensus_task_handles.state_checkpoint_verify_handle);
 
         if let Some(endpoint) = zakura_endpoint.clone() {
             let trace = endpoint.trace();
@@ -809,20 +1133,18 @@ impl StartCmd {
             misbehavior.clone(),
         );
 
-        // The mempool and `getblocktemplate` trace the path from a new tip to a mining template.
-        // They share one writer.
-        let template_path_trace = JsonlEventEmitter::new(
-            config
-                .network
-                .zakura
-                .trace_dir
-                .clone()
-                .map(JsonlTracer::spawn)
-                .unwrap_or_else(JsonlTracer::noop),
-            zakura_jsonl_trace::node_id(),
+        info!(
+            configured = config.mempool.implementation.as_str(),
+            resolved = pool_implementation.as_str(),
+            "initializing mempool"
         );
-
-        info!(?pool_implementation, "initializing mempool");
+        // A canary's effective pool, read from its metrics rather than from
+        // a config that says `default`.
+        metrics::gauge!(
+            "mempool.implementation",
+            "implementation" => pool_implementation.as_str(),
+        )
+        .set(1.0);
         let (mempool, mempool_transaction_subscriber, verifier_pool, mempool_tasks) =
             if pool_implementation == mempool::config::Implementation::Core {
                 let parts = mempool::core::start(
@@ -925,6 +1247,12 @@ impl StartCmd {
                 sync_status: zakura_rpc::node::NodeSyncStatus::new(sync_status.clone()),
                 latest_chain_tip: latest_chain_tip.clone(),
                 address_book: address_book.clone(),
+                miner_mesh: zakura_rpc::MinerMeshSources {
+                    coverage: miner_gateway_publisher
+                        .as_ref()
+                        .map(|publisher| publisher.coverage()),
+                    endpoint: zakura_endpoint.clone(),
+                },
             },
             LAST_WARN_ERROR_LOG_SENDER.subscribe(),
             Some(submit_block_channel.sender()),
@@ -934,6 +1262,21 @@ impl StartCmd {
         let rpc_impl = rpc_impl
             .with_template_trace(template_path_trace)
             .with_local_services(config.network.handshake_services(advertised_services));
+        let rpc_impl = if let Some(bpv1) = bpv1_handle.as_ref() {
+            rpc_impl.with_bpv1_proposer(Arc::new(bpv1.clone()))
+        } else {
+            rpc_impl
+        };
+        let own_node_id = zakura_endpoint
+            .as_ref()
+            .map(|endpoint| *endpoint.local_node_id().as_bytes());
+        let local_mesh_gateway = Self::local_mesh_gateway(&config, own_node_id.as_ref())?;
+        let rpc_impl = if let Some(gateway) = local_mesh_gateway.announced {
+            info!(%gateway, "coinbases this node builds name this miner's gateway");
+            rpc_impl.with_mesh_commitment(MinerMeshCommitment::new(gateway))
+        } else {
+            rpc_impl
+        };
         node_tasks.supervise("rpc transaction queue", rpc_tx_queue_handle, Ok);
 
         let node_services = ready.as_ref().map(|_| crate::node::NodeServices {
@@ -1141,6 +1484,18 @@ impl StartCmd {
             mempool_crawler_task_handle,
             error_exit_status,
         );
+
+        // A node that prefers gateways counts the gateways recent blocks name, to choose
+        // which mining gateways to stay connected to.
+        if let Some(publisher) = miner_gateway_publisher {
+            let miner_mesh_task_handle = miner_mesh::spawn(
+                read_only_state_service.clone(),
+                chain_tip_change.clone(),
+                local_mesh_gateway,
+                publisher,
+            );
+            node_tasks.supervise("miner mesh tracker", miner_mesh_task_handle, |()| Ok(()));
+        }
 
         info!("spawning syncer task");
         // In regtest, commit the genesis block directly (bypassing the syncer's genesis
@@ -1567,6 +1922,7 @@ impl StartCmd {
 
         Self::validate_consensus_config(&config).map_err(config_error)?;
         Self::validate_debug_blocksync_throughput_config(&config).map_err(config_error)?;
+        Self::validate_miner_mesh_config(&config).map_err(config_error)?;
         config.rpc.validate().map_err(config_error)?;
 
         Ok(config)

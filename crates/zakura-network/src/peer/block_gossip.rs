@@ -24,6 +24,7 @@ use tokio::{
     time::{sleep_until, timeout, Instant},
 };
 use zakura_chain::{block, chain_tip::ChainTip};
+use zakura_node_services::block_relay::PendingBlockSendPermit;
 
 use crate::{
     constants::{BLOCK_GOSSIP_TIMEOUT, REQUEST_TIMEOUT},
@@ -46,6 +47,8 @@ pub(crate) struct BlockAdvert {
     pub(crate) hash: block::Hash,
     /// Whether to push the block before its `inv`.
     pub(crate) push: bool,
+    /// Permission for this submission attempt to begin writing.
+    pub(crate) pending_send: Option<PendingBlockSendPermit>,
     /// Receives the outcome of the local write.
     pub(crate) result: oneshot::Sender<Result<(), BlockAdvertError>>,
 }
@@ -53,6 +56,10 @@ pub(crate) struct BlockAdvert {
 /// Why a connection did not write a block advert.
 #[derive(Clone, Debug, thiserror::Error)]
 pub(crate) enum BlockAdvertError {
+    /// The temporary submission was rejected or withdrawn before the write started.
+    #[error("submission withdrawn before advert delivery")]
+    SubmissionWithdrawn,
+
     /// The peer was banned, or fell below the minimum protocol version, after the advert was
     /// queued. Nothing was written.
     #[error("peer authorization was revoked before advert delivery")]
@@ -114,19 +121,13 @@ impl AdvertFanout {
     /// `full_block_window`, rounded down.
     pub(crate) fn window(&self, size: Option<u32>) -> usize {
         let window = size.map_or(self.full_block_window, |size| {
-            let size = u64::from(size).max(self.small_size_bytes);
-            let below_full = self.full_size_bytes.saturating_sub(size);
-            let size_range = self.full_size_bytes.saturating_sub(self.small_size_bytes);
-            let window_range = self
-                .small_block_window
-                .saturating_sub(self.full_block_window);
-            // Both factors fit in 64 bits, so the product cannot overflow.
-            let above_full =
-                window_range as u128 * u128::from(below_full) / u128::from(size_range.max(1));
-            // `above_full` is at most `window_range`.
-            usize::try_from(above_full).map_or(self.small_block_window, |above_full| {
-                self.full_block_window + above_full
-            })
+            advert_window(
+                self.full_block_window,
+                self.small_block_window,
+                self.small_size_bytes,
+                self.full_size_bytes,
+                u64::from(size),
+            )
         });
         if let Some(size) = size {
             metrics::histogram!("peer.block_gossip.advert_block_size_bytes")
@@ -146,10 +147,35 @@ impl AdvertFanout {
     }
 }
 
+/// Returns the initial peer count for a block of `size` bytes.
+///
+/// Blocks at or below `small_size_bytes` use `small_block_window`. Blocks at or
+/// above `full_size_bytes` use `full_block_window`. Between these sizes, the
+/// window decreases linearly from `small_block_window` to `full_block_window`,
+/// rounded down. BPv1 paces `Have`s with the same window (decision-26).
+pub(crate) fn advert_window(
+    full_block_window: usize,
+    small_block_window: usize,
+    small_size_bytes: u64,
+    full_size_bytes: u64,
+    size: u64,
+) -> usize {
+    let size = size.max(small_size_bytes);
+    let below_full = full_size_bytes.saturating_sub(size);
+    let size_range = full_size_bytes.saturating_sub(small_size_bytes);
+    let window_range = small_block_window.saturating_sub(full_block_window);
+    // Both factors fit in 64 bits, so the product cannot overflow.
+    let above_full = window_range as u128 * u128::from(below_full) / u128::from(size_range.max(1));
+    // `above_full` is at most `window_range`.
+    usize::try_from(above_full).map_or(small_block_window, |above_full| {
+        full_block_window + above_full
+    })
+}
+
 /// Every this many selected recipients, a random peer replaces the next-lowest RTT.
 ///
 /// Random peers keep the initial group from depending entirely on the lowest RTTs.
-const ADVERT_RANDOM_INTERVAL: usize = 4;
+pub(crate) const ADVERT_RANDOM_INTERVAL: usize = 4;
 /// Allow the kernel send queue to drain after the framed block write completes.
 const BLOCK_WRITE_GRACE: Duration = Duration::from_millis(750);
 /// Expire request tracking for peers that already have the block. This does not pace gossip.
@@ -378,6 +404,13 @@ impl BlockGossipPeer {
         self.registry.as_ref().and_then(PeerRegistryUpdater::rtt)
     }
 
+    /// The expected time for this peer to answer a block request, from its recent answers.
+    pub(crate) fn delivery_score(&self) -> Option<Duration> {
+        self.registry
+            .as_ref()
+            .and_then(PeerRegistryUpdater::delivery_score)
+    }
+
     /// Advertises `broadcast`'s block to this peer, then tracks the upload the peer requests.
     ///
     /// Returns false if the `inv` was not written, or if the peer requested the block and the
@@ -385,7 +418,7 @@ impl BlockGossipPeer {
     #[cfg(test)]
     pub(crate) async fn advertise(self, hash: block::Hash) -> bool {
         matches!(
-            self.advertise_outcome(hash, false).await,
+            self.advertise_outcome(hash, false, None).await,
             AdvertOutcome::Sent
         )
     }
@@ -396,7 +429,12 @@ impl BlockGossipPeer {
     /// An announcement may suppress a new advert but cannot replace an active upload's outcome
     /// or one this connection already delivered. A retry after a joined upload failed still
     /// advertises: the peer's claim does not satisfy the delivery this broadcast owes.
-    async fn advertise_outcome(self, hash: block::Hash, push: bool) -> AdvertOutcome {
+    async fn advertise_outcome(
+        self,
+        hash: block::Hash,
+        push: bool,
+        pending_send: Option<PendingBlockSendPermit>,
+    ) -> AdvertOutcome {
         if self.can_skip_advert(hash) {
             metrics::counter!("peer.block_gossip.advert_skipped", "when" => "fan_out").increment(1);
             return AdvertOutcome::Skipped;
@@ -427,7 +465,12 @@ impl BlockGossipPeer {
             retried = true;
         };
         let (result, written) = oneshot::channel();
-        let advert = BlockAdvert { hash, push, result };
+        let advert = BlockAdvert {
+            hash,
+            push,
+            result,
+            pending_send,
+        };
         // A sidecar learns the tip only from inventory, so it waits for its busy connection.
         // Other connections have a shorter inventory-write timeout.
         let inventory_wait = if self.sidecar {
@@ -443,6 +486,7 @@ impl BlockGossipPeer {
         .await;
         match advertised {
             Ok(Some(Ok(()))) => {}
+            Ok(Some(Err(BlockAdvertError::SubmissionWithdrawn))) => return AdvertOutcome::Failed,
             Ok(Some(Err(BlockAdvertError::AuthorizationRevoked))) => {
                 claim.0.send_replace(UploadState::Revoked);
                 return AdvertOutcome::Revoked;
@@ -519,6 +563,7 @@ pub(crate) fn broadcast_block(
     window: usize,
     delayed_at: Instant,
     push: bool,
+    pending_send: Option<PendingBlockSendPermit>,
 ) -> BoxFuture<'static, Result<Response, BoxError>> {
     let (mut initial, skipped) = select_peers(peers, hash, &mut rand_10::rng());
     if skipped > 0 {
@@ -530,10 +575,11 @@ pub(crate) fn broadcast_block(
     let delayed = initial.split_off(sidecars.saturating_add(window).min(initial.len()));
     async move {
         let advertise = |peers: Vec<BlockGossipPeer>, push: bool| {
+            let pending_send = pending_send.clone();
             futures::stream::iter(peers)
                 .map(move |peer| {
                     let push = push && peer.accepts_block_push;
-                    peer.advertise_outcome(hash, push)
+                    peer.advertise_outcome(hash, push, pending_send.clone())
                 })
                 .buffer_unordered(usize::MAX)
         };
@@ -651,7 +697,16 @@ impl<C: ChainTip + Clone + Send + 'static> BlockAdvertiser<C> {
                     .cloned()
                     .collect();
                 if !candidates.is_empty() {
-                    match broadcast_block(candidates, block.hash, window, delayed_at, push).await {
+                    match broadcast_block(
+                        candidates,
+                        block.hash,
+                        window,
+                        delayed_at,
+                        push,
+                        block.pending_send.clone(),
+                    )
+                    .await
+                    {
                         Ok(response) => return Ok(response),
                         Err(error) => tracing::debug!(
                             hash = ?block.hash,
@@ -839,6 +894,7 @@ mod tests {
             TEST_WINDOW,
             Instant::now() + Duration::from_millis(500),
             false,
+            None,
         ))];
         if early_and_committed {
             broadcasts.push(tokio::spawn(broadcast_block(
@@ -847,6 +903,7 @@ mod tests {
                 TEST_WINDOW,
                 Instant::now() + Duration::from_millis(500),
                 false,
+                None,
             )));
         }
         for _ in 0..TEST_WINDOW {
@@ -871,6 +928,7 @@ mod tests {
             TEST_WINDOW,
             Instant::now() + Duration::from_millis(500),
             false,
+            None,
         )));
         let wait = loop {
             let (_, hash) = writes.recv().await.expect("mock connections stay open");
@@ -980,6 +1038,7 @@ mod tests {
                 2,
                 start + Duration::from_secs(60),
                 false,
+                None,
             ),
         ));
         for _ in 0..2 {
@@ -1001,6 +1060,7 @@ mod tests {
                 2,
                 Instant::now() + Duration::from_secs(60),
                 false,
+                None,
             ),
         ));
         let advert = receiver.recv().await.unwrap();
@@ -1128,7 +1188,8 @@ mod tests {
                 let hash = block::Hash([39; 32]);
 
                 let (peer, mut receiver) = peer();
-                let mut early = broadcast_block(vec![peer.clone()], hash, 1, Instant::now(), false);
+                let mut early =
+                    broadcast_block(vec![peer.clone()], hash, 1, Instant::now(), false, None);
                 assert!((&mut early).now_or_never().is_none());
                 accept(&mut receiver, hash).await;
                 assert!((&mut early).now_or_never().is_none());
@@ -1137,7 +1198,7 @@ mod tests {
                     peer.announced.record([hash]);
                 }
                 let mut committed =
-                    broadcast_block(vec![peer.clone()], hash, 1, Instant::now(), false);
+                    broadcast_block(vec![peer.clone()], hash, 1, Instant::now(), false, None);
                 if announce_after_selection {
                     peer.announced.record([hash]);
                 }
@@ -1165,13 +1226,14 @@ mod tests {
         let hash = block::Hash([40; 32]);
 
         let (peer, mut receiver) = peer();
-        let mut early = broadcast_block(vec![peer.clone()], hash, 1, Instant::now(), false);
+        let mut early = broadcast_block(vec![peer.clone()], hash, 1, Instant::now(), false, None);
         assert!((&mut early).now_or_never().is_none());
         accept(&mut receiver, hash).await;
         assert!((&mut early).now_or_never().is_none());
         peer.uploads.requested(hash);
         peer.announced.record([hash]);
-        let mut committed = broadcast_block(vec![peer.clone()], hash, 1, Instant::now(), false);
+        let mut committed =
+            broadcast_block(vec![peer.clone()], hash, 1, Instant::now(), false, None);
         assert!((&mut committed).now_or_never().is_none());
         peer.uploads.unavailable(hash);
         assert!(early.await.is_err());
@@ -1241,6 +1303,7 @@ mod tests {
             TEST_WINDOW,
             Instant::now() + Duration::from_millis(500),
             false,
+            None,
         ));
         for _ in 0..TEST_WINDOW {
             assert_eq!(writes.recv().await.unwrap().1, parent);
@@ -1253,6 +1316,7 @@ mod tests {
             TEST_WINDOW,
             Instant::now() + Duration::from_millis(500),
             false,
+            None,
         ));
         for _ in 0..TEST_WINDOW {
             assert_eq!(writes.recv().await.unwrap().1, child);
@@ -1292,6 +1356,7 @@ mod tests {
             fanout.window(block.size),
             Instant::now() + Duration::from_millis(500),
             false,
+            None,
         ));
         let mut wave = Vec::new();
         // Stop before the delayed group becomes eligible.
@@ -1455,6 +1520,7 @@ mod tests {
                     fanout.window(size),
                     start + delay,
                     false,
+                    None,
                 ));
                 let mut seen = std::collections::HashSet::new();
                 for position in 0..count {
@@ -1496,6 +1562,7 @@ mod tests {
                 fanout.window(size),
                 start + fanout.delay(),
                 false,
+                None,
             ));
             for _ in 0..300 {
                 writes.recv().await.unwrap();
@@ -1532,6 +1599,7 @@ mod tests {
                         initial,
                         start + delay,
                         false,
+                        None,
                     ));
                     for _ in 0..count {
                         writes.recv().await.unwrap();
@@ -1570,6 +1638,7 @@ mod tests {
             32,
             start + delay,
             false,
+            None,
         ));
         for position in 0..300 {
             writes.recv().await.unwrap();
@@ -1608,6 +1677,7 @@ mod tests {
             32,
             start + delay,
             false,
+            None,
         ));
         let mut seen = std::collections::HashSet::new();
         for position in 0..300 {
@@ -1630,14 +1700,21 @@ mod tests {
         let hash = block::Hash([0xd5; 32]);
         let start = Instant::now();
         let deadline = start + Duration::from_millis(500);
-        let first = tokio::spawn(broadcast_block(peers.clone(), hash, 32, deadline, false));
+        let first = tokio::spawn(broadcast_block(
+            peers.clone(),
+            hash,
+            32,
+            deadline,
+            false,
+            None,
+        ));
         for _ in 0..32 {
             writes.recv().await.unwrap();
             assert_eq!(start.elapsed(), Duration::ZERO);
         }
         // All peers enter the joined broadcast immediately. Existing claims must not block
         // its attempts to announce to other peers.
-        let joined = tokio::spawn(broadcast_block(peers, hash, 32, start, false));
+        let joined = tokio::spawn(broadcast_block(peers, hash, 32, start, false, None));
         for _ in 32..300 {
             writes.recv().await.unwrap();
             assert_eq!(start.elapsed(), Duration::ZERO);
@@ -1685,6 +1762,7 @@ mod tests {
             1,
             start + delay,
             false,
+            None,
         ));
         let mut seen = std::collections::HashSet::new();
         assert!(seen.insert(queued.recv().await.unwrap()));
@@ -1719,6 +1797,7 @@ mod tests {
                     1,
                     start,
                     false,
+                    None,
                 )));
             }
             let mut healthy = std::collections::HashSet::new();
@@ -1853,6 +1932,7 @@ mod tests {
             1,
             Instant::now() + Duration::from_millis(500),
             false,
+            None,
         ));
         accept(&mut receiver, hash).await;
         peer.uploads.requested(hash);
@@ -1867,6 +1947,7 @@ mod tests {
             1,
             Instant::now() + Duration::from_millis(500),
             false,
+            None,
         );
         assert!(delayed_early.await.is_ok());
         assert!(
@@ -1887,6 +1968,7 @@ mod tests {
             TEST_WINDOW,
             Instant::now() + Duration::from_millis(500),
             false,
+            None,
         ));
         let advert = receiver.recv().await.unwrap();
         advert
@@ -1900,6 +1982,7 @@ mod tests {
             TEST_WINDOW,
             Instant::now() + Duration::from_millis(500),
             false,
+            None,
         ));
         accept(&mut receiver, hash).await;
         tokio::time::advance(BLOCK_REQUEST_WAIT).await;
@@ -1924,6 +2007,7 @@ mod tests {
                 TEST_WINDOW,
                 Instant::now() + Duration::from_millis(500),
                 false,
+                None,
             )));
             let next_block = mined + Duration::from_secs(1);
             let mut first = None;
@@ -2081,7 +2165,7 @@ mod tests {
 
             let hash = block::Hash([90; 32]);
             let delayed_at = Instant::now() + Duration::from_secs(1);
-            let broadcast = tokio::spawn(broadcast_block(peers, hash, 2, delayed_at, push));
+            let broadcast = tokio::spawn(broadcast_block(peers, hash, 2, delayed_at, push, None));
             let mut pushes = Vec::new();
             for receiver in &mut receivers {
                 let advert = receiver.recv().await.expect("every peer gets the block");
@@ -2288,9 +2372,9 @@ mod tests {
             let (peer, mut receiver) = peer();
 
             let hash = block::Hash([62; 32]);
-            let first = tokio::spawn(peer.clone().advertise_outcome(hash, false));
+            let first = tokio::spawn(peer.clone().advertise_outcome(hash, false, None));
             let advert = receiver.recv().await.unwrap();
-            let second = tokio::spawn(peer.advertise_outcome(hash, false));
+            let second = tokio::spawn(peer.advertise_outcome(hash, false, None));
             tokio::task::yield_now().await;
             advert
                 .result
@@ -2396,6 +2480,7 @@ mod tests {
             TEST_WINDOW,
             Instant::now(),
             false,
+            None,
         ));
         assert_eq!(
             writes
@@ -2422,7 +2507,7 @@ mod tests {
             peer.announced.record([hash]);
         }
         assert!(
-            broadcast_block(peers, hash, TEST_WINDOW, Instant::now(), false)
+            broadcast_block(peers, hash, TEST_WINDOW, Instant::now(), false, None)
                 .await
                 .is_ok()
         );
@@ -2437,7 +2522,8 @@ mod tests {
             block::Hash([32; 32]),
             TEST_WINDOW,
             Instant::now(),
-            false
+            false,
+            None,
         )
         .await
         .is_err());
@@ -2452,7 +2538,7 @@ mod tests {
         peers[0].announced.record([hash]);
         peers[1].announced.record([hash]);
         let started = Instant::now();
-        let broadcast = tokio::spawn(broadcast_block(peers, hash, 1, Instant::now(), false));
+        let broadcast = tokio::spawn(broadcast_block(peers, hash, 1, Instant::now(), false, None));
         assert_eq!(
             writes.recv().await.expect("the last peer needs it"),
             (2, hash)
@@ -2473,7 +2559,7 @@ mod tests {
 
         let (peer, mut receiver) = peer();
         // The advert is selected before the announcement, and written after it.
-        let advert = peer.clone().advertise_outcome(hash, false);
+        let advert = peer.clone().advertise_outcome(hash, false, None);
         peer.announced.record([hash]);
         assert!(matches!(advert.await, AdvertOutcome::Skipped));
         assert!(receiver.try_recv().is_err());
@@ -2487,8 +2573,15 @@ mod tests {
         let (peers, mut writes) = connected_peers(1);
         peers[0].announced.record([hash]);
         let (early, committed) = tokio::join!(
-            broadcast_block(peers.clone(), hash, TEST_WINDOW, Instant::now(), false),
-            broadcast_block(peers, hash, TEST_WINDOW, Instant::now(), false),
+            broadcast_block(
+                peers.clone(),
+                hash,
+                TEST_WINDOW,
+                Instant::now(),
+                false,
+                None
+            ),
+            broadcast_block(peers, hash, TEST_WINDOW, Instant::now(), false, None),
         );
         assert!(early.is_ok());
         assert!(committed.is_ok());
@@ -2511,8 +2604,8 @@ mod tests {
             let hash = block::Hash([37; 32]);
 
             let delayed_at = Instant::now() + Duration::from_millis(500);
-            let mut early = broadcast_block(peers.clone(), hash, 1, delayed_at, false);
-            let mut committed = broadcast_block(peers, hash, 1, delayed_at, false);
+            let mut early = broadcast_block(peers.clone(), hash, 1, delayed_at, false, None);
+            let mut committed = broadcast_block(peers, hash, 1, delayed_at, false, None);
             assert!((&mut early).now_or_never().is_none());
             assert!((&mut committed).now_or_never().is_none());
             let first = first_rx
@@ -2560,7 +2653,14 @@ mod tests {
         let hash = block::Hash([42; 32]);
 
         let (delivered, mut receiver) = peer();
-        let early = broadcast_block(vec![delivered.clone()], hash, 1, Instant::now(), false);
+        let early = broadcast_block(
+            vec![delivered.clone()],
+            hash,
+            1,
+            Instant::now(),
+            false,
+            None,
+        );
         let early = tokio::spawn(early);
         accept(&mut receiver, hash).await;
         tokio::time::advance(BLOCK_REQUEST_WAIT).await;
@@ -2571,9 +2671,16 @@ mod tests {
         let (failed, failed_receiver) = peer();
         drop(failed_receiver);
         assert!(
-            broadcast_block(vec![delivered, failed], hash, 1, Instant::now(), false)
-                .await
-                .is_ok(),
+            broadcast_block(
+                vec![delivered, failed],
+                hash,
+                1,
+                Instant::now(),
+                false,
+                None
+            )
+            .await
+            .is_ok(),
             "an echo turned a delivered advert into a failed broadcast"
         );
         assert!(receiver.try_recv().is_err(), "no duplicate inventory");
@@ -2586,11 +2693,16 @@ mod tests {
         announcer.announced.record([hash]);
         let (failed, failed_receiver) = peer();
         drop(failed_receiver);
-        assert!(
-            broadcast_block(vec![announcer, failed], hash, 1, Instant::now(), false)
-                .await
-                .is_err()
-        );
+        assert!(broadcast_block(
+            vec![announcer, failed],
+            hash,
+            1,
+            Instant::now(),
+            false,
+            None
+        )
+        .await
+        .is_err());
         assert!(receiver.try_recv().is_err());
     }
 
@@ -2611,7 +2723,7 @@ mod tests {
                     later.announced.record([hash]);
                 }
                 let delayed_at = Instant::now() + Duration::from_millis(500);
-                let mut broadcast = broadcast_block(peers, hash, 1, delayed_at, false);
+                let mut broadcast = broadcast_block(peers, hash, 1, delayed_at, false, None);
                 assert!((&mut broadcast).now_or_never().is_none());
                 let first = first_rx.try_recv().unwrap();
                 if !announce_before_selection {

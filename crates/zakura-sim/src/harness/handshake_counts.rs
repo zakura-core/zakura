@@ -7,7 +7,11 @@ use std::{
 };
 use zakura_rt::time::Instant;
 
-use zakura_network::zakura::{HandshakeCadenceAdmission, HandshakeCounts, IpAdmission};
+use zakura_network::zakura::{
+    GatewayRanking, GatewayStanding, HandshakeCadenceAdmission, HandshakeCounts, IpAdmission,
+    RankedGateway, SlotClass, SlotRefusal, SlotSplit,
+};
+use zakura_quic::{NodeId, NodeSecretKey};
 
 use super::{machine::Machine, HarnessEntry};
 use crate::property::Status;
@@ -29,6 +33,9 @@ pub const CADENCE: &str = "handshake/attempts-within-cadence";
 pub const CONFORMANT: &str = "handshake/cadence-never-refuses-conformant";
 
 const HOSTS: usize = 8;
+/// Remote node IDs the owners draw from, few enough that one node often
+/// holds several connection slots.
+const NODES: usize = 4;
 const SLOTS: usize = 128;
 const CONNECTION_CAP: usize = 92;
 const INBOUND_CONNECTION_CAP: usize = 69;
@@ -44,7 +51,7 @@ const MACHINE: Machine = Machine {
     rules: &[
         (
             CADENCE,
-            "Failed attempts consume only initial, refilled, and refunded tokens.",
+            "TLS attempts consume only initial, refilled, and refunded tokens.",
             Status::Active,
         ),
         (
@@ -64,12 +71,12 @@ const MACHINE: Machine = Machine {
         ),
         (
             RESERVE,
-            "Inbound connections and handshakes preserve the dial reserve.",
+            "Inbound connections and handshakes preserve the dial reserve, and no ordinary slot is granted at or above the ordinary limit.",
             Status::Active,
         ),
         (
             COUNTS,
-            "Machine charges equal the live connection, handshake, and registration owners.",
+            "Machine charges equal the live connection, handshake, and registration owners, and so does their split into one preferred slot per preferred gateway holding any, within the hold, and ordinary slots.",
             Status::Active,
         ),
     ],
@@ -97,6 +104,7 @@ enum Phase {
 struct Owner {
     host: usize,
     ip: IpAddr,
+    node: NodeId,
     inbound: bool,
     phase: Phase,
 }
@@ -180,7 +188,7 @@ fn actual(counts: &HandshakeCounts) -> CountsView {
 fn release(counts: &mut HandshakeCounts, owner: Owner) {
     release_handshake(counts, owner);
     if !owner.inbound || owner.phase != Phase::Quic {
-        counts.release_connection(owner.inbound);
+        counts.release_connection(owner.node, owner.inbound);
     }
 }
 
@@ -199,6 +207,107 @@ fn release_handshake(counts: &mut HandshakeCounts, owner: Owner) {
         }
         Phase::Registered => counts.remove_registered(owner.ip),
     }
+}
+
+/// The live owners' connection slots of `node` in one direction.
+fn live_slots(owners: &[Option<Owner>; SLOTS], node: NodeId, inbound: bool) -> usize {
+    owners
+        .iter()
+        .flatten()
+        .filter(|owner| {
+            owner.node == node
+                && owner.inbound == inbound
+                && (!owner.inbound || owner.phase != Phase::Quic)
+        })
+        .count()
+}
+
+/// The live owners' slots split by `set`, counted from the owners alone:
+/// one preferred slot per member holding any, inbound if it holds an
+/// inbound one.
+fn owner_split(owners: &[Option<Owner>; SLOTS], set: &[NodeId]) -> SlotSplit {
+    let view = expected(owners);
+    let holding = |inbound_only: bool| {
+        set.iter()
+            .filter(|&&member| {
+                live_slots(owners, member, true) > 0
+                    || (!inbound_only && live_slots(owners, member, false) > 0)
+            })
+            .count()
+    };
+    SlotSplit {
+        preferred: holding(false),
+        ordinary: view.connections - holding(false),
+        ordinary_inbound: view.inbound_connections - holding(true),
+    }
+}
+
+/// Judges one connection claim against the owners before it, under the
+/// preferred set the claim was decided with.
+fn check_claim(
+    failures: &mut Vec<(String, MachineFailure)>,
+    owners: &[Option<Owner>; SLOTS],
+    counts: &HandshakeCounts,
+    node: NodeId,
+    inbound: bool,
+    claim: Result<SlotClass, SlotRefusal>,
+) {
+    let preferred = counts.preferred_gateways();
+    let before = owner_split(owners, preferred.set());
+    if claim.is_ok() && before.ordinary + before.preferred >= CONNECTION_CAP + preferred.hold() {
+        failure(
+            failures,
+            RESERVE,
+            "a slot was granted above the ordinary limit plus the active gateway places",
+        );
+    }
+    match claim {
+        Ok(SlotClass::Ordinary) => {
+            if before.ordinary >= CONNECTION_CAP {
+                failure(
+                    failures,
+                    RESERVE,
+                    "an ordinary slot was granted at or above the ordinary limit",
+                );
+            }
+            if inbound && before.ordinary_inbound >= INBOUND_CONNECTION_CAP {
+                failure(
+                    failures,
+                    RESERVE,
+                    "an ordinary inbound slot was granted past the inbound share",
+                );
+            }
+        }
+        Ok(SlotClass::Preferred) => {
+            if !preferred.contains(&node)
+                || live_slots(owners, node, true) + live_slots(owners, node, false) > 0
+            {
+                failure(
+                    failures,
+                    COUNTS,
+                    "a preferred slot went to a node that is not a member holding no slot",
+                );
+            }
+        }
+        Err(_) => {}
+    }
+}
+
+/// Ranks the table in order. The low four bits mark dialable nodes.
+fn ranking_from(nodes: &[NodeId; NODES], arg: u8) -> GatewayRanking {
+    nodes
+        .iter()
+        .enumerate()
+        .map(|(index, &node)| {
+            let standing = if arg & (1 << index) != 0 {
+                GatewayStanding::Dialable
+            } else {
+                GatewayStanding::Unmatched
+            };
+            // The table holds four nodes, so the count fits.
+            RankedGateway::resolved(node, (NODES - index) as u32, standing)
+        })
+        .collect()
 }
 
 fn failure(failures: &mut Vec<(String, MachineFailure)>, id: &str, message: impl Into<String>) {
@@ -239,6 +348,9 @@ fn operations(input: &[u8]) -> Vec<u8> {
         1 => {
             for slot in 0..26 {
                 let host = slot % 4 + (slot / 12) * 8;
+                // Eight addresses would reach the node's reserve, which
+                // admits one attempt per address.
+                operations.extend([7, NODE_REFILL_MS, 0]);
                 operations.extend([0, slot, host, 2, slot, 0]);
             }
             for slot in 26..34 {
@@ -248,6 +360,7 @@ fn operations(input: &[u8]) -> Vec<u8> {
         _ => {
             for slot in 0..70u8 {
                 let host = if slot % 8 < 4 { slot % 8 } else { slot % 8 + 4 };
+                operations.extend([7, NODE_REFILL_MS, 0]);
                 operations.extend([0, slot, host, 2, slot, 0, 3, slot, 0]);
             }
             for slot in 70..94 {
@@ -259,6 +372,12 @@ fn operations(input: &[u8]) -> Vec<u8> {
     operations.extend(input.iter().skip(3).take(1536 - operations.len()));
     operations
 }
+
+/// Milliseconds that refill the node's cadence by at least one token: it
+/// refills 24 tokens a second. A burst that waits this long before each
+/// attempt is never refused for the node's rate, so it reaches the
+/// connection caps.
+const NODE_REFILL_MS: u8 = 42;
 
 /// The cadence refills one token per sixteenth of a second: sixteen nodes
 /// share an address, and each retries once a second.
@@ -284,13 +403,14 @@ impl CadenceLog {
         ip: IpAddr,
         failures: &mut Vec<(String, MachineFailure)>,
     ) -> bool {
-        let admitted = counts.admit_cadence(
+        let admission = counts.admit_cadence(
             ip,
             false,
             ADDRESS_CAP,
             CONNECTION_CAP + PENDING_CAP,
             self.now(),
-        ) == HandshakeCadenceAdmission::Admit;
+        );
+        let admitted = admission == HandshakeCadenceAdmission::Admit;
         if admitted && !self.windows[host].charge(self.now_ns) {
             failure(
                 failures,
@@ -298,7 +418,12 @@ impl CadenceLog {
                 "an address started more TLS attempts than its cadence pays for",
             );
         }
-        if !admitted && !self.windows[host].refusal_earned(self.now_ns) {
+        // The node's bucket bounds every address together, so only an
+        // address refusal must be earned by that address's charges.
+        if !admitted
+            && admission != HandshakeCadenceAdmission::NodeExhausted
+            && !self.windows[host].refusal_earned(self.now_ns)
+        {
             failure(failures, CONFORMANT, "an address with a token was refused");
         }
         admitted
@@ -312,6 +437,10 @@ impl CadenceLog {
 
 fn history(input: &[u8]) -> Vec<(usize, MachineStep)> {
     let mut counts = HandshakeCounts::default();
+    let nodes: [NodeId; NODES] = std::array::from_fn(|index| {
+        let seed = u8::try_from(index + 1).expect("the node table is small");
+        NodeSecretKey::from_bytes(&[seed; 32]).public()
+    });
     // The address cap is sixteen, so it fits `u32`.
     let mut cadence = CadenceLog {
         origin: Instant::now(),
@@ -321,11 +450,15 @@ fn history(input: &[u8]) -> Vec<(usize, MachineStep)> {
     let mut owners = [None; SLOTS];
     let mut history = Vec::new();
     let mut active = false;
+    // Whether a preferred set was ever published. Until then every inbound
+    // slot is ordinary, so the inbound share bounds them all.
+    let mut published = false;
     for (index, bytes) in operations(input).chunks(3).enumerate() {
-        let op = bytes[0] % 10;
+        let op = bytes[0] % 11;
         let slot = usize::from(*bytes.get(1).unwrap_or(&0)) % SLOTS;
         let arg = *bytes.get(2).unwrap_or(&0);
         let (host, ip) = address(arg);
+        let node = nodes[usize::from(arg >> 4) % NODES];
         let mut failures = Vec::new();
         match (op, owners[slot]) {
             (0 | 1, None) => {
@@ -344,8 +477,13 @@ fn history(input: &[u8]) -> Vec<(usize, MachineStep)> {
                     .flatten()
                     .filter(|owner| owner.inbound && owner.phase == Phase::Quic)
                     .count();
+                let claim =
+                    (!inbound).then(|| counts.claim_connection(node, false, CONNECTION_CAP));
+                if let Some(claim) = claim {
+                    check_claim(&mut failures, &owners, &counts, node, false, claim);
+                }
                 let admitted = if inbound {
-                    !counts.connections_full(true, CONNECTION_CAP)
+                    counts.inbound_place_free(CONNECTION_CAP)
                         && (counts.ip_admission(
                             ip,
                             quic_host,
@@ -355,7 +493,7 @@ fn history(input: &[u8]) -> Vec<(usize, MachineStep)> {
                         ) == IpAdmission::Open
                             && !counts.pending_full(quic_total, PENDING_CAP))
                 } else {
-                    counts.claim_connection(false, CONNECTION_CAP)
+                    claim.is_some_and(|claim| claim.is_ok())
                 };
                 active |= admitted;
                 let admitted =
@@ -366,27 +504,49 @@ fn history(input: &[u8]) -> Vec<(usize, MachineStep)> {
                     owners[slot] = Some(Owner {
                         host,
                         ip,
+                        node,
                         inbound,
                         phase: Phase::Quic,
                     });
                     active = true;
                 }
-                if !inbound
-                    && !admitted
-                    && view.connections - view.inbound_connections
-                        < CONNECTION_CAP - INBOUND_CONNECTION_CAP
-                {
-                    failure(
-                        &mut failures,
-                        RESERVE,
-                        "inbound load refused a dial before TLS",
-                    );
+                // A refused dial must be one the limits explain: a member's
+                // first slot is refused only at the limit, and an ordinary
+                // dial only once ordinary dials fill the reserve or ordinary inbound slots pass their share.
+                if !inbound && !admitted {
+                    let preferred = counts.preferred_gateways();
+                    let split = owner_split(&owners, preferred.set());
+                    let fresh_member = preferred.contains(&node)
+                        && live_slots(&owners, node, true) + live_slots(&owners, node, false) == 0;
+                    let ordinary_outbound = split.ordinary - split.ordinary_inbound;
+                    if (fresh_member && view.connections < CONNECTION_CAP + preferred.hold())
+                        || (split.ordinary_inbound <= INBOUND_CONNECTION_CAP
+                            && ordinary_outbound < CONNECTION_CAP - INBOUND_CONNECTION_CAP
+                            && view.connections < CONNECTION_CAP + preferred.hold())
+                    {
+                        failure(
+                            &mut failures,
+                            RESERVE,
+                            "inbound load refused a dial before TLS",
+                        );
+                    }
                 }
             }
             (2, Some(mut owner)) if owner.phase == Phase::Quic => {
                 let view = expected(&owners);
-                let connection_claimed =
-                    !owner.inbound || counts.claim_connection(true, CONNECTION_CAP);
+                let set_before = counts.preferred_gateways().clone();
+                let connection_claimed = !owner.inbound || {
+                    let claim = counts.claim_connection(owner.node, true, CONNECTION_CAP);
+                    check_claim(&mut failures, &owners, &counts, owner.node, true, claim);
+                    if claim.is_err() && *counts.preferred_gateways() != set_before {
+                        failure(
+                            &mut failures,
+                            COUNTS,
+                            "a refused claim changed the preferred set",
+                        );
+                    }
+                    claim.is_ok()
+                };
                 let claimed = connection_claimed
                     && if owner.inbound {
                         counts.claim_transferred_pending();
@@ -415,7 +575,7 @@ fn history(input: &[u8]) -> Vec<(usize, MachineStep)> {
                     owners[slot] = Some(owner);
                 } else {
                     if connection_claimed {
-                        counts.release_connection(owner.inbound);
+                        counts.release_connection(owner.node, owner.inbound);
                     }
                     owners[slot] = None;
                 }
@@ -424,14 +584,11 @@ fn history(input: &[u8]) -> Vec<(usize, MachineStep)> {
                 let registered = counts.can_register(owner.ip, ADDRESS_CAP, false);
                 release_handshake(&mut counts, owner);
                 if registered {
-                    if owner.inbound {
-                        cadence.refund(&mut counts, owner.host, owner.ip);
-                    }
                     counts.add_registered(owner.ip);
                     owner.phase = Phase::Registered;
                     owners[slot] = Some(owner);
                 } else {
-                    counts.release_connection(owner.inbound);
+                    counts.release_connection(owner.node, owner.inbound);
                     owners[slot] = None;
                 }
             }
@@ -468,6 +625,15 @@ fn history(input: &[u8]) -> Vec<(usize, MachineStep)> {
                 release(&mut counts, owner);
                 owners[slot] = None;
             }
+            (10, _) => {
+                // The ranking changes. Slots already held stay held.
+                counts.publish_gateway_ranking(
+                    &ranking_from(&nodes, arg),
+                    usize::from(arg >> 4) % 4,
+                    CONNECTION_CAP,
+                );
+                published = true;
+            }
             _ => {}
         }
         let actual = actual(&counts);
@@ -491,6 +657,21 @@ fn history(input: &[u8]) -> Vec<(usize, MachineStep)> {
                 "transport reservations differ from live owners",
             );
         }
+        let by_node = counts.summed_node_connections();
+        if by_node.total() != actual.connections
+            || by_node.inbound != actual.inbound_connections
+            || nodes.iter().any(|&node| {
+                let slots = counts.node_connections(&node);
+                slots.inbound != live_slots(&owners, node, true)
+                    || slots.outbound != live_slots(&owners, node, false)
+            })
+        {
+            failure(
+                &mut failures,
+                COUNTS,
+                "per-node connection slots differ from live owners",
+            );
+        }
         let per_host_full = (0..HOSTS).any(|host| {
             let quic = owners
                 .iter()
@@ -509,8 +690,33 @@ fn history(input: &[u8]) -> Vec<(usize, MachineStep)> {
                 "live handshake owners exceed a pending bound",
             );
         }
-        if actual.connections > CONNECTION_CAP
-            || actual.inbound_connections > INBOUND_CONNECTION_CAP
+        let preferred = counts.preferred_gateways();
+        let split = counts.slot_split();
+        let owners_split = owner_split(&owners, preferred.set());
+        if split.preferred + split.ordinary != actual.connections
+            || split.ordinary != owners_split.ordinary
+            || split.ordinary_inbound != owners_split.ordinary_inbound
+            || split.preferred > preferred.hold()
+            || preferred.set().len() > preferred.hold()
+        {
+            failure(
+                &mut failures,
+                COUNTS,
+                format!(
+                    "split {split:?} differs from owners {owners_split:?} or passes the hold {}",
+                    preferred.hold()
+                ),
+            );
+        }
+        if split.preferred != owners_split.preferred {
+            failure(
+                &mut failures,
+                COUNTS,
+                "preferred slots differ from the members holding a slot",
+            );
+        }
+        if actual.connections > CONNECTION_CAP + NODES
+            || (!published && actual.inbound_connections > INBOUND_CONNECTION_CAP)
         {
             failure(
                 &mut failures,
@@ -585,7 +791,7 @@ mod tests {
     }
 
     #[test]
-    fn registrations_and_transport_retries_refund_their_attempts() {
+    fn transport_retries_refund_their_attempts_and_registrations_keep_theirs() {
         let mut input = Vec::new();
         for _ in 0..40 {
             input.extend([0, 0, 0, 9, 0, 0]);
@@ -619,6 +825,7 @@ mod tests {
         let mut input = Vec::new();
         for slot in 0..70u8 {
             let host = if slot % 8 < 4 { slot % 8 } else { slot % 8 + 4 };
+            input.extend([7, NODE_REFILL_MS, 0]);
             input.extend([0, slot, host, 2, slot, 0, 3, slot, 0]);
         }
         for slot in 70..94u8 {
@@ -658,6 +865,39 @@ mod tests {
             &mut crate::NullSink,
         )
         .unwrap();
+    }
+
+    /// A published hold keeps one place for its gateway: ordinary dials
+    /// fill the ordinary limit, the gateway's dial takes an extra place, and a
+    /// ranked caller unknown to v2 takes a place it outranks.
+    #[test]
+    fn a_published_hold_keeps_a_place_for_its_gateway() {
+        // A hold limit of one; nodes 1 to 3 dialable, node 0 unknown.
+        let mut input = vec![10, 0, 0x1e];
+        for slot in 0..92 {
+            input.extend([1, slot, 0x30]);
+        }
+        input.extend([1, 92, 0x30, 1, 93, 0x10]);
+        let steps = history(&input);
+        holds(&input);
+        assert!(steps.iter().any(|(_, step)| matches!(step,
+            MachineStep::Handshake(step) if step.actual.connections == CONNECTION_CAP + 1)));
+
+        // Node 0 calls in at the ordinary limit and outranks the member.
+        let mut input = vec![10, 0, 0x1e];
+        for slot in 0..92 {
+            input.extend([1, slot, 0x30]);
+        }
+        input.extend([0, 92, 0x00, 2, 92, 0]);
+        let steps = history(&input);
+        holds(&input);
+        let (claimed, _) = steps.last().expect("the history ends with its teardown");
+        // The claim is the last op, before the teardown step: it fills the
+        // limit only if the caller was granted the held place.
+        assert!(steps.iter().any(|(number, step)| matches!(step,
+            MachineStep::Handshake(step) if *number == claimed - 1
+                && step.actual.connections == CONNECTION_CAP + 1
+                && step.actual.inbound_connections == 1)));
     }
 
     #[test]

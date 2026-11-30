@@ -45,7 +45,7 @@
 //! `planted --targets` does, and each case's mutant is `HEAD` with the
 //! case's patch. The list and its cases are read from the tree the runner
 //! runs from. The list and each case's file must match `HEAD`, and the
-//! checkout of `HEAD` must hold the same patches, inputs and production
+//! checkout of `HEAD` must hold the same patches, case files and production
 //! files. Every fuzz build must share the first one's toolchain
 //! ([`TOOLCHAIN_FIELDS`]), which the report records. Each seed runs in both
 //! arms, semantic feedback on and off, which differ only in their store,
@@ -77,7 +77,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     apply, checkout::Checkout, classify as planted_verdict, git, provenance, record,
-    remove_worktree, Expect, Located, Run, Verdict,
+    remove_worktree, seeds, Expect, Located, Run, Verdict,
 };
 use crate::{
     run_command,
@@ -95,7 +95,7 @@ mod tests;
 
 use super::lane::{
     self, confirm_and_replay, run_lane_child, sim_build_failure, BuildFailure, CampaignBounds,
-    CampaignFacts, Confirm, LaneError, LaneSpec,
+    CampaignFacts, Confirm, LaneError, LaneSpec, StartCorpus,
 };
 #[cfg(test)]
 use super::lane::{
@@ -222,6 +222,8 @@ struct Case {
     also_violates: Vec<String>,
     harness: String,
     target: String,
+    /// The witness the case pins: a catalogue case's committed fuzz input,
+    /// or a feedback case's planted case file, which names its seed.
     witness: PathBuf,
     witness_sha256: String,
     /// The review's argument that the mutation can't change behavior.
@@ -499,17 +501,13 @@ fn feedback_comparison(repo_root: &Path, flags: Flags, work: &Path) -> Result<Wr
         arms,
         ..
     } = flags;
-    let (bytes, list) = feedback::read(repo_root)?;
-    // The pins check each case's patch, input and production files at
-    // `HEAD`. The list and each case's file come from the tree, so they
-    // must match `HEAD` too.
-    let mut read_from_tree = vec![PathBuf::from(feedback::LIST)];
-    read_from_tree.extend(
-        list.cases
-            .iter()
-            .map(|case| case.patch.with_extension("toml")),
-    );
-    check_committed(repo_root, &read_from_tree)?;
+    let registry = seeds::build(repo_root, &work.join("registry"))?;
+    let store = super::planted_layout::require_store()?;
+    let (bytes, list) = feedback::read(repo_root, &store, &registry)?;
+    // The pins check each case's patch and input in the store, and its
+    // production files at `HEAD`. The list comes from the tree, so it must
+    // match `HEAD` too.
+    check_committed(repo_root, &[PathBuf::from(feedback::LIST)])?;
     let cases = select(&list.cases, &only)?;
     let seeds = select_allocated(&list.bounds.seeds, &seeds, "seed")?;
     let arms = select_allocated(&list.bounds.feedback_arms, &arms, "arm")?;
@@ -1106,8 +1104,9 @@ fn discovery(
         check_pins(&tree, plan.revision, cases)?;
         meta.sim_rustc = sim_rustc(&tree, plan.toolchain);
         let pairing = Pairing::of(&plan.pin, &tree);
-        let corpus = tree.join(&plan.bounds.corpus);
-        check_empty_corpus(&corpus)?;
+        let empty = tree.join(&plan.bounds.corpus);
+        check_empty_corpus(&empty)?;
+        let corpus = StartCorpus::of_tree(&tree, &empty);
         let built = build_sim(
             &tree,
             &work.join("baseline").join("sim-target"),
@@ -1127,7 +1126,7 @@ fn discovery(
                     lane,
                     plan.bounds,
                     &pairing,
-                    &corpus,
+                    corpus,
                     false,
                 )?
                 .map_err(|error| match error {
@@ -1142,7 +1141,7 @@ fn discovery(
         let mut rows = Vec::new();
         for case in cases {
             let row = discovery_case(
-                repo_root, plan, &pairing, case, lanes, &baselines, &corpus, out, work,
+                repo_root, plan, &pairing, case, lanes, &baselines, corpus, out, work,
             )?;
             for seed in &row.seeds {
                 println!(
@@ -1174,7 +1173,7 @@ fn discovery_case(
     case: &Case,
     lanes: &[Lane],
     baselines: &BTreeMap<(String, Lane), Result<Campaign, LaneError>>,
-    corpus: &Path,
+    corpus: StartCorpus<'_>,
     out: &Path,
     work: &Path,
 ) -> Result<DiscoveryCase, BoxError> {
@@ -1361,7 +1360,7 @@ fn campaign_lane(
     lane: Lane,
     bounds: &Bounds,
     pairing: &Pairing,
-    corpus: &Path,
+    corpus: StartCorpus<'_>,
     mutated: bool,
 ) -> Result<Result<Campaign, LaneError>, BoxError> {
     let name = lane_name(case, lane, mutated);
@@ -1418,7 +1417,7 @@ fn lane_spec<'a>(
     lane: Lane,
     bounds: &'a Bounds,
     name: &'a str,
-    corpus: &'a Path,
+    corpus: StartCorpus<'a>,
 ) -> LaneSpec<'a> {
     LaneSpec {
         target: &case.target,

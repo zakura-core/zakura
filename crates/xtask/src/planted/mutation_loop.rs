@@ -7,8 +7,11 @@
 //! `--planted <prefix>`, the retained `qa/planted/` cases whose path under
 //! `qa/planted/` starts with the prefix. A property ID prefix selects its
 //! cases, and a case's path without `.patch` selects that case alone. Each case names a patch, the property the patch
-//! must violate, and one witness: a planted case's committed input or
-//! typed scenario, a committed fuzz input, or one `zakura-sim` test.
+//! must violate, and one witness: a planted case's seed or typed scenario,
+//! a seed of the simulator's registry by name, or one `zakura-sim` test.
+//! The unpatched build lists the registry, which names each seed's
+//! harness, and writes each seed's input, which every slot runs
+//! ([`super::seeds`]).
 //!
 //! The runner checks out `HEAD`, the pinned revision, once per worker slot
 //! under `--work`. Each slot owns its worktree and target directory, and
@@ -61,7 +64,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     env, fs, io,
-    path::{Path, PathBuf},
+    path::{self, Path, PathBuf},
     process::Command,
     sync::{atomic::Ordering, Mutex},
     thread,
@@ -76,11 +79,13 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::{
-    apply, changed_since_rev, git, is_affected,
+    apply, git, is_affected,
     lane::{sim_build_failure, BuildFailure},
     patched_files,
     pilot::{add_worktree, file_sha256, fresh_dir, head, hex, INTERRUPTED_ERROR},
-    planted_layout, provenance, remove_worktree, CaseFile, TypedFile, PLANTED_DIR, PROFILE, SHARED,
+    planted_layout, provenance, remove_worktree, require_plain_relative,
+    seeds::{self, Registry},
+    CaseFile, PLANTED_DIR, PROFILE, SHARED,
 };
 use crate::{
     run_command,
@@ -103,10 +108,11 @@ use generate::{
     PropertyFinding,
 };
 
-/// The loop's retained cases, relative to the repository root.
+/// The loop's retained cases, relative to the QA store's root.
 const CASES: &str = "qa/native-mutations/cases.json";
 
-/// The generator prompt, whose hash the report records.
+/// The generator prompt, whose hash the report records, relative to the
+/// repository root.
 const PROMPT: &str = "qa/native-mutations/PROMPT.md";
 
 /// The report's file name under `--out`.
@@ -141,15 +147,15 @@ const POLL: Duration = Duration::from_millis(50);
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(untagged)]
 pub(super) enum WitnessSpec {
-    /// A retained planted case's committed input or typed scenario.
+    /// A retained planted case's seed or typed scenario.
     Planted {
-        /// The case file, relative to the repository root.
+        /// The case file, relative to the QA store's root.
         planted: PathBuf,
     },
-    /// A committed fuzz input, whose sidecar names its harness.
-    Input {
-        /// The input, relative to the repository root.
-        input: PathBuf,
+    /// A seed of the simulator's registry, which names its harness.
+    Seed {
+        /// The seed's name.
+        seed: String,
     },
     /// One `zakura-sim` integration test.
     Test {
@@ -200,15 +206,20 @@ enum Runnable {
         args: Vec<String>,
         property: String,
     },
+    /// `zakura-sim record` of a seed, before the registry names its harness
+    /// ([`resolve_seeds`]), which makes it a [`Runnable::Record`].
+    Seed { name: String, property: String },
     /// One test in one test binary.
     Test { target: String, test: String },
     /// `zakura-sim generate`'s search on a harness: `runs` inputs drawn
-    /// from `seed`, skipping the digests in `exclude`.
+    /// from `seed` under the draw policy `draws`, skipping the digests in
+    /// `exclude`.
     Generate {
         harness: String,
         seed: u64,
         runs: u64,
         exclude: PathBuf,
+        draws: String,
     },
 }
 
@@ -373,15 +384,18 @@ pub(super) struct Flags {
     pub(super) planted: Vec<String>,
     pub(super) only: Vec<String>,
     pub(super) changed_since: Option<String>,
+    /// `--store-changed`: the file that lists the store's changed paths.
+    pub(super) store_changed: Option<PathBuf>,
     pub(super) jobs: usize,
     /// `Some(None)` for `--memory-max off`.
     pub(super) memory_max: Option<Option<u64>>,
     pub(super) generate: GenerateFlags,
 }
 
-/// Reads the flags after `planted loop`. `--out` and `--work` become
-/// absolute, since cargo runs from each slot's worktree. Every flag but
-/// `--list` takes a value.
+/// Reads the flags after `planted loop`. `--out`, `--work` and
+/// `--store-changed` become absolute, since cargo runs from each slot's
+/// worktree. `--cases` stays as given: a relative directory is in the QA
+/// store. Every flag but `--list` takes a value.
 pub(super) fn parse_flags(mut args: impl Iterator<Item = String>) -> Result<Flags, BoxError> {
     let mut flags = Flags {
         jobs: DEFAULT_JOBS,
@@ -400,10 +414,13 @@ pub(super) fn parse_flags(mut args: impl Iterator<Item = String>) -> Result<Flag
         match flag.as_str() {
             "--out" if out.is_none() => out = Some(std::path::absolute(value)?),
             "--work" if flags.work.is_none() => flags.work = Some(std::path::absolute(value)?),
-            "--cases" if flags.cases.is_none() => flags.cases = Some(std::path::absolute(value)?),
+            "--cases" if flags.cases.is_none() => flags.cases = Some(PathBuf::from(value)),
             "--planted" => flags.planted.push(value),
             "--only" => flags.only.push(value),
             "--changed-since" if flags.changed_since.is_none() => flags.changed_since = Some(value),
+            "--store-changed" if flags.store_changed.is_none() => {
+                flags.store_changed = Some(std::path::absolute(value)?);
+            }
             "--jobs" => {
                 flags.jobs = value
                     .parse()
@@ -421,6 +438,11 @@ pub(super) fn parse_flags(mut args: impl Iterator<Item = String>) -> Result<Flag
             }
             _ => return Err(format!("unknown or repeated flag `{flag}`").into()),
         }
+    }
+    if flags.store_changed.is_some() && flags.changed_since.is_none() {
+        return Err(
+            UsageError("`--store-changed` adds to `--changed-since`, which is missing").into(),
+        );
     }
     flags.out = match out {
         Some(out) => out,
@@ -456,23 +478,34 @@ impl<'a> From<&'a LoopCase> for ListedCase<'a> {
 pub(crate) fn run(repo_root: &Path, args: impl Iterator<Item = String>) -> Result<(), BoxError> {
     let flags = parse_flags(args)?;
     install_interrupt_handler();
+    let store = planted_layout::require_store()?;
     let mut cases = Vec::new();
     if flags.cases.is_some() || flags.planted.is_empty() {
-        let dir = flags.cases.clone().unwrap_or_else(|| {
-            repo_root
+        let dir = match &flags.cases {
+            Some(dir) => store.join(dir),
+            None => store
                 .join(CASES)
                 .parent()
                 .map(Path::to_path_buf)
-                .unwrap_or_default()
-        });
-        cases.extend(native_cases(repo_root, &dir)?);
+                .unwrap_or_default(),
+        };
+        cases.extend(native_cases(&store, &dir)?);
     }
-    cases.extend(planted_cases(repo_root, &flags.planted)?);
+    cases.extend(planted_cases(
+        &store,
+        &flags.planted,
+        &mut std::io::stderr(),
+    )?);
+    let changed = flags.changed_since.as_deref().map(|rev| super::Changed {
+        rev,
+        store: flags.store_changed.as_deref(),
+    });
     let cases = select(
         repo_root,
+        &store,
         cases,
         &flags.only,
-        flags.changed_since.as_deref(),
+        changed,
         &flags.generate,
     )?;
     if flags.list {
@@ -495,6 +528,7 @@ pub(crate) fn run(repo_root: &Path, args: impl Iterator<Item = String>) -> Resul
     };
     let pinned = head(repo_root)?;
     let runner = Runner {
+        store: store.clone(),
         out: flags.out.clone(),
         work,
         pinned: pinned.clone(),
@@ -512,7 +546,7 @@ pub(crate) fn run(repo_root: &Path, args: impl Iterator<Item = String>) -> Resul
         let _ = fs::remove_dir_all(&slot.target);
     }
     let mut outcome = outcome?;
-    let records = triage::read(repo_root)?;
+    let records = triage::read(&store)?;
     for stale in triage::apply(&mut outcome.cases, &records) {
         println!("stale triage: {}: it matches no lane", stale.describe());
     }
@@ -577,8 +611,8 @@ pub(crate) fn run(repo_root: &Path, args: impl Iterator<Item = String>) -> Resul
 }
 
 /// The loop cases of `<dir>/cases.json`: its entries that name a property,
-/// with patches relative to `dir`.
-pub(super) fn native_cases(repo_root: &Path, dir: &Path) -> Result<Vec<LoopCase>, BoxError> {
+/// with patches relative to `dir`, each labeled by its path in `store`.
+pub(super) fn native_cases(store: &Path, dir: &Path) -> Result<Vec<LoopCase>, BoxError> {
     let listed_in = dir.join("cases.json");
     let entries: Vec<Value> = serde_json::from_slice(
         &fs::read(&listed_in).map_err(|error| format!("{}: {error}", listed_in.display()))?,
@@ -592,7 +626,7 @@ pub(super) fn native_cases(repo_root: &Path, dir: &Path) -> Result<Vec<LoopCase>
             .map_err(|error| format!("{}: {error}", listed_in.display()))?;
         let patch = dir.join(&entry.patch);
         cases.push(LoopCase {
-            label: relative_label(repo_root, &patch),
+            label: relative_label(store, &patch),
             patch,
             listed_in: listed_in.clone(),
             property: entry.property,
@@ -613,17 +647,20 @@ pub(super) fn selects(prefix: &str, path: &str) -> bool {
         .is_some_and(|rest| prefix.ends_with('/') || rest.starts_with('/') || rest.starts_with('.'))
 }
 
-/// Every retained planted case whose property starts with one of
-/// `prefixes`, with its own committed witness. Fails on a case that names
-/// a nested `set`, which the loop's classes don't judge.
+/// Every retained planted case in `store` whose property starts with one
+/// of `prefixes`, with its own stored witness. Fails on a case that names
+/// a nested `set`, which the loop's classes don't judge. Each skipped
+/// search case gets a line in `notes`, which `run` points at stderr so that
+/// `--list` keeps stdout to its JSON.
 pub(super) fn planted_cases(
-    repo_root: &Path,
+    store: &Path,
     prefixes: &[String],
+    notes: &mut dyn io::Write,
 ) -> Result<Vec<LoopCase>, BoxError> {
     if prefixes.is_empty() {
         return Ok(Vec::new());
     }
-    let root = repo_root.join(PLANTED_DIR);
+    let root = store.join(PLANTED_DIR);
     let mut cases = Vec::new();
     let mut matched = BTreeSet::new();
     for patch in planted_layout::files(&root, "patch")? {
@@ -636,13 +673,26 @@ pub(super) fn planted_cases(
         }
         matched.extend(prefixes.iter().filter(|prefix| selects(prefix, &path)));
         let case_file = patch.with_extension("toml");
-        let CaseFile { also_violates, .. } = toml::from_str(&fs::read_to_string(&case_file)?)
+        let CaseFile {
+            also_violates,
+            search,
+            ..
+        } = toml::from_str(&fs::read_to_string(&case_file)?)
             .map_err(|error| format!("{}: {error}", case_file.display()))?;
+        // A search case commits no input for a witness lane to run. The
+        // loop's generator lanes search each mutant instead.
+        if search.is_some() {
+            writeln!(
+                notes,
+                "{path}: skipped: a search case has no committed witness"
+            )?;
+            continue;
+        }
         cases.push(LoopCase {
-            label: relative_label(repo_root, &patch),
+            label: relative_label(store, &patch),
             listed_in: case_file.clone(),
             witness: WitnessSpec::Planted {
-                planted: PathBuf::from(relative_label(repo_root, &case_file)),
+                planted: PathBuf::from(relative_label(store, &case_file)),
             },
             patch,
             property,
@@ -657,23 +707,24 @@ pub(super) fn planted_cases(
     Ok(cases)
 }
 
-/// `path` relative to `repo_root`, or whole if it lies outside.
-fn relative_label(repo_root: &Path, path: &Path) -> String {
-    path.strip_prefix(repo_root)
+/// `path` relative to `root`, or whole if it lies outside.
+fn relative_label(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
         .unwrap_or(path)
         .to_string_lossy()
         .into_owned()
 }
 
-/// The cases `only` names by property, or all of them, then those a change
-/// since `changed_since` affects, with the generator lanes `generate`
-/// turns on. `None` if the change affects none. Fails on zero cases before
-/// the change filter.
+/// The cases `only` names by property, or all of them, then those the
+/// changes `changed_since` names affect, with the generator lanes
+/// `generate` turns on. `None` if the changes affect none. Fails on zero
+/// cases before the change filter.
 fn select(
     repo_root: &Path,
+    store: &Path,
     cases: Vec<LoopCase>,
     only: &[String],
-    changed_since: Option<&str>,
+    changed_since: Option<super::Changed<'_>>,
     generate: &GenerateFlags,
 ) -> Result<Option<Vec<LoopCase>>, BoxError> {
     if let Some(unknown) = only
@@ -689,13 +740,13 @@ fn select(
     if cases.is_empty() {
         return Err("zero loop cases selected".into());
     }
-    let Some(rev) = changed_since else {
+    let Some(since) = changed_since else {
         return Ok(Some(cases));
     };
-    let changed = changed_since_rev(repo_root, rev)?;
+    let changed = since.paths(repo_root)?;
     let mut affected = Vec::new();
     for case in cases {
-        if is_affected(&watched(repo_root, &case)?, &changed)
+        if is_affected(&watched(repo_root, store, &case)?, &changed)
             || generate::affected(generate, &changed)
         {
             affected.push(case);
@@ -704,35 +755,34 @@ fn select(
     Ok((!affected.is_empty()).then_some(affected))
 }
 
-/// Every path whose change can change `case`'s result, relative to
-/// `repo_root`: the patch, the file that lists the case, the witness's
-/// files, the files the patch changes, a planted witness's checks, the
-/// shared machinery, and its work-list entry's paths ([`entry_paths`]).
-fn watched(repo_root: &Path, case: &LoopCase) -> Result<Vec<PathBuf>, BoxError> {
+/// Every path whose change can change `case`'s result: the patch, the file
+/// that lists the case and the witness's files, relative to `store`, the
+/// files the patch changes, a planted witness's checks and the shared
+/// machinery, relative to `repo_root`, and its work-list entry's paths
+/// ([`entry_paths`]). The store's paths and the repository's don't overlap.
+fn watched(repo_root: &Path, store: &Path, case: &LoopCase) -> Result<Vec<PathBuf>, BoxError> {
     let mut watched: Vec<PathBuf> = [&case.patch, &case.listed_in]
         .into_iter()
-        .filter_map(|path| path.strip_prefix(repo_root).ok().map(Path::to_path_buf))
+        .filter_map(|path| path.strip_prefix(store).ok().map(Path::to_path_buf))
         .collect();
     watched.extend(SHARED.iter().map(PathBuf::from));
     watched.extend(patched_files(repo_root, &case.patch)?);
-    watched.extend(entry_paths(repo_root, case)?);
+    watched.extend(entry_paths(store, case)?);
     match &case.witness {
         WitnessSpec::Planted { planted } => {
             watched.push(planted.clone());
-            let file: CaseFile = toml::from_str(&fs::read_to_string(repo_root.join(planted))?)?;
-            if let Some(input) = file.input {
-                watched.push(input.with_extension("toml"));
-                watched.push(input);
+            let file = planted_case(store, planted)?;
+            if let Some(name) = &file.seed {
+                watched.push(seeds::input_path(name));
             }
-            if let Some(TypedFile { scenario, plan, .. }) = file.typed {
-                watched.extend([scenario, plan]);
+            if let Some(typed) = file.typed {
+                let plan = typed.plan_file()?;
+                watched.push(typed.scenario);
+                watched.extend(plan.map(|plan| plan.path().to_path_buf()));
             }
             watched.extend(file.checks);
         }
-        WitnessSpec::Input { input } => {
-            watched.push(input.with_extension("toml"));
-            watched.push(input.clone());
-        }
+        WitnessSpec::Seed { seed } => watched.push(seeds::input_path(seed)),
         WitnessSpec::Test { test_target, .. } => {
             watched.push(PathBuf::from(format!(
                 "crates/zakura-sim/tests/{test_target}.rs"
@@ -742,7 +792,7 @@ fn watched(repo_root: &Path, case: &LoopCase) -> Result<Vec<PathBuf>, BoxError> 
     Ok(watched)
 }
 
-/// The mutation loop's work list, relative to the repository root.
+/// The mutation loop's work list, relative to the QA store's root.
 const WORK_LIST: &str = "qa/native-mutations/work-list.toml";
 
 /// The parts of [`WORK_LIST`] that [`entry_paths`] reads.
@@ -772,15 +822,15 @@ struct WorkInstance {
 }
 
 /// The work-list paths that bear on `case`'s result: the work list itself,
-/// and its entry's checks, shared code and code, with the code of the
-/// entry's instance of `case`'s property. A change to an instance's code can
-/// change whether a patch to the entry's shared code survives. Empty for a
-/// case that names no entry.
-fn entry_paths(repo_root: &Path, case: &LoopCase) -> Result<Vec<PathBuf>, BoxError> {
+/// in `store`, and its entry's checks, shared code and code, with the code
+/// of the entry's instance of `case`'s property, in the repository. A change
+/// to an instance's code can change whether a patch to the entry's shared
+/// code survives. Empty for a case that names no entry.
+fn entry_paths(store: &Path, case: &LoopCase) -> Result<Vec<PathBuf>, BoxError> {
     let Some(id) = &case.entry else {
         return Ok(Vec::new());
     };
-    let list: WorkList = toml::from_str(&fs::read_to_string(repo_root.join(WORK_LIST))?)?;
+    let list: WorkList = toml::from_str(&fs::read_to_string(store.join(WORK_LIST))?)?;
     let entry = list
         .entry
         .into_iter()
@@ -824,6 +874,8 @@ fn command_line(command: &mut Command) -> String {
 
 /// What every slot shares.
 struct Runner {
+    /// The QA store's root, which holds the witnesses' files.
+    store: PathBuf,
     out: PathBuf,
     work: PathBuf,
     pinned: String,
@@ -939,25 +991,24 @@ impl Runner {
     /// Runs every case: the baselines on slot 0, then each mutant on the
     /// next free slot, then each case the memory cap killed alone.
     fn run_all(&self, cases: &[LoopCase], slots: &[Slot]) -> Result<Outcome, BoxError> {
-        // Each slot reads its witnesses' inputs from its own tree, which no
-        // other slot resets.
+        // Every slot reads its witnesses' inputs from the store, which no
+        // mutant changes.
         let slot_runnables = slots
             .iter()
-            .map(|slot| {
+            .map(|_| {
                 cases
                     .iter()
-                    .map(|case| runnable(&slot.tree, &case.witness, &case.property))
+                    .map(|case| runnable(&self.store, &case.witness, &case.property))
                     .collect::<Result<Vec<_>, _>>()
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let runnables = &slot_runnables[0];
         let source = provenance::Provenance::read(&slots[0].tree, provenance::SOURCE_PATHS).source;
         let all: Vec<usize> = (0..cases.len()).collect();
         let host_jobs = thread::available_parallelism().map_or(1, usize::from);
         let baseline_dir = self.out.join("baseline");
         let built = match self.build(
             &slots[0],
-            runnables,
+            &slot_runnables[0],
             &all,
             self.generate.on(),
             &baseline_dir,
@@ -966,6 +1017,23 @@ impl Runner {
             Ok(built) => built,
             Err(failure) => return Err(format!("the unpatched build fails: {failure}").into()),
         };
+        // Only the simulator lists the registry, and a build without it
+        // runs only tests, so no seed.
+        let registry = match &built.sim {
+            Some(sim) => Some((sim, Registry::read(sim, &baseline_dir.join("seeds"))?)),
+            None => None,
+        };
+        let slot_runnables = match &registry {
+            Some((sim, registry)) => resolve_seeds(
+                slot_runnables,
+                sim,
+                registry,
+                &baseline_dir.join("seed-inputs"),
+            )?,
+            None => slot_runnables,
+        };
+        let registry = registry.map(|(_, registry)| registry);
+        let runnables = &slot_runnables[0];
         // Every slot starts from slot 0's dependencies, so a slot's first
         // mutant rebuilds only the workspace crates.
         for slot in &slots[1..] {
@@ -989,8 +1057,11 @@ impl Runner {
         }
         let baselines = self.baselines(cases, runnables, &slots[0], &built, &source)?;
         let (lanes, generate, found) = if self.generate.on() {
+            let registry = registry
+                .as_ref()
+                .ok_or("the generator lanes' build made no zakura-sim binary")?;
             let (lanes, config, found) =
-                self.lanes(cases, runnables, &slots[0], &built, &source)?;
+                self.lanes(cases, runnables, &slots[0], &built, &source, registry)?;
             (Some(lanes), Some(config), found)
         } else {
             (None, None, generate::BaselineFound::default())
@@ -1394,7 +1465,7 @@ impl Runner {
             .iter()
             .filter_map(|index| match &runnables[*index] {
                 Runnable::Test { target, .. } => Some(target.as_str()),
-                Runnable::Record { .. } | Runnable::Generate { .. } => None,
+                Runnable::Record { .. } | Runnable::Seed { .. } | Runnable::Generate { .. } => None,
             })
             .collect();
         let mut built = Built::default();
@@ -1489,11 +1560,15 @@ impl Runner {
                     .args(["--witness", property, "--expect", "holds"]);
                 (command, None)
             }
+            Runnable::Seed { name, .. } => {
+                return Err(format!("the registry never named the seed {name}'s harness").into())
+            }
             Runnable::Generate {
                 harness,
                 seed,
                 runs,
                 exclude,
+                draws,
             } => {
                 let sim = built
                     .sim
@@ -1503,6 +1578,7 @@ impl Runner {
                 command
                     .args(["generate", "--sim", harness])
                     .args(["--seed", &seed.to_string(), "--runs", &runs.to_string()])
+                    .args(["--draws", draws])
                     .arg("--exclude")
                     .arg(exclude)
                     .arg("--out")
@@ -1562,54 +1638,67 @@ impl Runner {
     }
 }
 
-/// How the runner runs `witness` for `property`, reading a planted case or
-/// an input's sidecar from `tree`.
+/// The planted case file `planted` under `store`, the QA store's root. The
+/// case file and a typed case's scenario and Plan file must be plain
+/// relative paths, as the planted loader requires, so that no case reads a
+/// file outside the store.
+fn planted_case(store: &Path, planted: &Path) -> Result<CaseFile, BoxError> {
+    require_plain_relative(Path::new("a planted witness"), planted)?;
+    let path = store.join(planted);
+    let file: CaseFile = toml::from_str(
+        &fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?,
+    )
+    .map_err(|error| format!("{}: {error}", path.display()))?;
+    if let Some(typed) = &file.typed {
+        require_plain_relative(&path, &typed.scenario)?;
+        if let Some(plan) = typed.plan_file()? {
+            require_plain_relative(&path, plan.path())?;
+        }
+    }
+    Ok(file)
+}
+
+/// How the runner runs `witness` for `property`, reading a planted case
+/// from `tree`, the QA store's root. A seed's run waits for the registry ([`resolve_seeds`]).
 fn runnable(tree: &Path, witness: &WitnessSpec, property: &str) -> Result<Runnable, BoxError> {
-    let input_args = |input: &Path| -> Result<Runnable, BoxError> {
-        Ok(Runnable::Record {
-            harness: super::harness_of(tree, input)?,
-            args: vec![
-                "--input".to_owned(),
-                tree.join(input).to_string_lossy().into_owned(),
-            ],
-            property: property.to_owned(),
-        })
+    let seed = |name: &str| Runnable::Seed {
+        name: name.to_owned(),
+        property: property.to_owned(),
     };
     match witness {
         WitnessSpec::Planted { planted } => {
             let path = tree.join(planted);
-            let file: CaseFile = toml::from_str(
-                &fs::read_to_string(&path)
-                    .map_err(|error| format!("{}: {error}", path.display()))?,
-            )
-            .map_err(|error| format!("{}: {error}", path.display()))?;
-            match (file.input, file.typed) {
-                (Some(input), None) => input_args(&input),
-                (
-                    None,
-                    Some(TypedFile {
-                        harness,
-                        scenario,
-                        plan,
-                    }),
-                ) => Ok(Runnable::Record {
-                    harness,
-                    args: vec![
+            let file = planted_case(tree, planted)?;
+            match (file.seed, file.typed) {
+                (Some(name), None) => Ok(seed(&name)),
+                (None, Some(typed)) => {
+                    let plan = typed
+                        .plan_file()
+                        .map_err(|error| format!("{}: {error}", path.display()))?;
+                    let mut args = vec![
                         "--scenario".to_owned(),
-                        fs::read_to_string(tree.join(&scenario))?,
-                        "--plan".to_owned(),
-                        tree.join(plan).to_string_lossy().into_owned(),
-                    ],
-                    property: property.to_owned(),
-                }),
+                        fs::read_to_string(tree.join(&typed.scenario))?,
+                    ];
+                    if let Some(plan) = plan {
+                        args.extend([
+                            plan.flag().to_owned(),
+                            tree.join(plan.path()).to_string_lossy().into_owned(),
+                        ]);
+                    }
+                    Ok(Runnable::Record {
+                        harness: typed.harness,
+                        args,
+                        property: property.to_owned(),
+                    })
+                }
                 _ => Err(format!(
-                    "{}: names neither or both of input and typed",
+                    "{}: names no seed or typed case, or more than one",
                     path.display()
                 )
                 .into()),
             }
         }
-        WitnessSpec::Input { input } => input_args(input),
+        WitnessSpec::Seed { seed: name } => Ok(seed(name)),
         WitnessSpec::Test { test, test_target } => Ok(Runnable::Test {
             target: test_target.clone(),
             test: test.clone(),
@@ -1617,11 +1706,57 @@ fn runnable(tree: &Path, witness: &WitnessSpec, property: &str) -> Result<Runnab
     }
 }
 
+/// Each slot's runnables of `slot_runnables` with every seed's run a
+/// `zakura-sim record --input` of the seed's input, on the harness
+/// `registry` names. `sim`, the unpatched build's `zakura-sim`, writes each
+/// input under `inputs`: a seed's builder can run the code a mutant
+/// changes, so every slot runs the unpatched build's input. Fails on a seed
+/// the registry lacks or rejects.
+fn resolve_seeds(
+    slot_runnables: Vec<Vec<Runnable>>,
+    sim: &Path,
+    registry: &Registry,
+    inputs: &Path,
+) -> Result<Vec<Vec<Runnable>>, BoxError> {
+    let mut written: BTreeMap<String, PathBuf> = BTreeMap::new();
+    slot_runnables
+        .into_iter()
+        .map(|runnables| {
+            runnables
+                .into_iter()
+                .map(|runnable| match runnable {
+                    Runnable::Seed { name, property } => {
+                        let file = match written.get(&name) {
+                            Some(file) => file.clone(),
+                            None => {
+                                let seed = registry.seed(&name)?;
+                                let file = path::absolute(seeds::write_input(
+                                    sim,
+                                    seed,
+                                    &inputs.join(&name),
+                                )?)?;
+                                written.insert(name.clone(), file.clone());
+                                file
+                            }
+                        };
+                        Ok(Runnable::Record {
+                            harness: registry.harness(&name)?,
+                            args: vec!["--input".to_owned(), file.display().to_string()],
+                            property,
+                        })
+                    }
+                    runnable => Ok(runnable),
+                })
+                .collect()
+        })
+        .collect()
+}
+
 /// A case's witness in words.
 fn describe(witness: &WitnessSpec) -> String {
     match witness {
         WitnessSpec::Planted { planted } => planted.display().to_string(),
-        WitnessSpec::Input { input } => input.display().to_string(),
+        WitnessSpec::Seed { seed } => format!("seed {seed}"),
         WitnessSpec::Test { test, test_target } => format!("{test_target}::{test}"),
     }
 }

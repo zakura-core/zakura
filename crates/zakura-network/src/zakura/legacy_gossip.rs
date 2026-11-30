@@ -1,6 +1,7 @@
 //! Legacy Zebra gossip compatibility over Zakura streams.
 
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
     fmt,
     future::Future,
@@ -47,7 +48,7 @@ use super::trace::BlockBodySource;
 use super::transport::{COMPAT_RESPONSE_MAX_AGGREGATE_BYTES, DEFAULT_REACTOR_OUTPUT_BYTES};
 use super::TxRelaySessions;
 use super::{
-    spawn_supervised_peer_task, BoxRunFuture, Frame, FramedSend, OrderedSendError, Peer,
+    spawn_supervised_peer_task, BoxRunFuture, CloseRow, Frame, FramedSend, OrderedSendError, Peer,
     ReactorBudget, RequestResponseService, Service as ZakuraService, ServicePeerDirection,
     SessionDemand, SessionOpening, SessionPolicy, SinkReject, Stream, ZakuraConnId,
     ZakuraPeerHandle, ZakuraPeerId, ZakuraSupervisorHandle, ZakuraTrace, FRAME_HEADER_BYTES,
@@ -102,6 +103,10 @@ pub const MSG_RESPONSE_PONG: u16 = 17;
 pub const MSG_RESPONSE_NIL: u16 = 18;
 
 const LEGACY_GOSSIP_INBOUND_QUEUE: usize = 256;
+const LEGACY_GOSSIP_DECODED_SLOTS: usize = 8;
+/// The share of [`LEGACY_GOSSIP_DECODED_SLOTS`] one peer may hold across all of its
+/// gossip sessions, so a single peer cannot keep every other peer's gossip out.
+const LEGACY_GOSSIP_PEER_DECODED_SLOTS: usize = 2;
 const LEGACY_REQUEST_IN_FLIGHT_LIMIT: usize = 64;
 /// Decoded compatibility work that the inbound queue and its handlers may retain,
 /// until each handler hands its payload to the inbound service.
@@ -179,6 +184,8 @@ const LEGACY_REQUEST_STREAM_RATE_DIVISOR: u32 = 2;
 /// fetch on the legacy peer set forever, starving the Zakura path.
 const DUAL_STACK_LEGACY_INVENTORY_TIMEOUT: Duration = Duration::from_secs(3);
 const LEGACY_RESPONSE_CHUNK_BYTES: usize = 512 * 1024;
+/// Bound framing work while allowing a maximum-size item in 256-byte chunks.
+pub(super) const LEGACY_RESPONSE_MAX_FRAMES: usize = 8192;
 const REQUEST_ID_BYTES: usize = 8;
 const RESPONSE_CHUNK_HEADER_BYTES: usize = REQUEST_ID_BYTES + 1;
 const NO_STOP_HASH: block::Hash = block::Hash([0; 32]);
@@ -509,6 +516,9 @@ impl LegacyRequestFrame {
     /// Convert a legacy network request into an inventory request frame.
     pub fn from_request(request: Request) -> Result<Self, LegacyGossipError> {
         match request {
+            Request::BlockByHashPrimary { hash, .. } => {
+                Ok(Self::BlocksByHash(std::iter::once(hash).collect()))
+            }
             Request::BlocksByHash(hashes) | Request::BlocksByHashFrom { hashes, .. } => {
                 let hashes = truncate_to_inventory_cap(hashes)?;
                 Ok(Self::BlocksByHash(hashes))
@@ -825,15 +835,31 @@ impl LegacyResponseCodec {
                 for block in blocks {
                     match block {
                         InventoryResponse::Available((block, _)) => {
-                            push_chunked_response(
-                                &mut frames,
-                                &mut budget,
-                                MSG_RESPONSE_BLOCK,
-                                request_id,
-                                max_frame_bytes,
-                                max_message_bytes,
-                                block.zcash_serialize_to_vec()?,
-                            )?;
+                            // A withdrawn temporary body is reported missing, as on legacy TCP.
+                            // Encoding is this transport's write start: frames are queued to the
+                            // stream only after it.
+                            let encoded = match block.pending_send() {
+                                // A prepared body is chunked from its shared buffer.
+                                Some(permit) => {
+                                    permit.try_start_write(|| match permit.prepared_bytes() {
+                                        Some(bytes) => Ok(Cow::Borrowed(bytes)),
+                                        None => block.zcash_serialize_to_vec().map(Cow::Owned),
+                                    })
+                                }
+                                None => Some(block.zcash_serialize_to_vec().map(Cow::Owned)),
+                            };
+                            match encoded {
+                                Some(bytes) => push_chunked_response(
+                                    &mut frames,
+                                    &mut budget,
+                                    MSG_RESPONSE_BLOCK,
+                                    request_id,
+                                    max_frame_bytes,
+                                    max_message_bytes,
+                                    &bytes?,
+                                )?,
+                                None => missing.push(block.hash()),
+                            }
                         }
                         InventoryResponse::Missing(hash) => missing.push(hash),
                     }
@@ -858,7 +884,7 @@ impl LegacyResponseCodec {
                                 request_id,
                                 max_frame_bytes,
                                 max_message_bytes,
-                                transaction.transaction().zcash_serialize_to_vec()?,
+                                &transaction.transaction().zcash_serialize_to_vec()?,
                             )?;
                         }
                         InventoryResponse::Missing(id) => missing.push(id),
@@ -1345,6 +1371,7 @@ fn ensure_header_count(count: usize) -> Result<(), LegacyGossipError> {
 #[derive(Default)]
 struct ResponseEncodeBudget {
     bytes: usize,
+    frames: usize,
 }
 
 impl ResponseEncodeBudget {
@@ -1352,6 +1379,10 @@ impl ResponseEncodeBudget {
     /// response once cumulative payload bytes exceed the responder aggregate
     /// budget.
     fn account(&mut self, payload_len: usize) -> Result<(), LegacyGossipError> {
+        if self.frames >= LEGACY_RESPONSE_MAX_FRAMES {
+            return Err(LegacyGossipError::ResponseFrameBudget);
+        }
+        self.frames += 1;
         self.bytes = self.bytes.saturating_add(payload_len);
         if self.bytes > COMPAT_RESPONSE_MAX_AGGREGATE_BYTES {
             return Err(LegacyGossipError::ResponseAggregateBudget(self.bytes));
@@ -1397,7 +1428,7 @@ fn push_chunked_response(
     request_id: u64,
     max_frame_bytes: u32,
     max_message_bytes: u32,
-    bytes: Vec<u8>,
+    bytes: &[u8],
 ) -> Result<(), LegacyGossipError> {
     if bytes.len() > MAX_PROTOCOL_MESSAGE_LEN {
         return Err(LegacyGossipError::OversizedResponse(bytes.len()));
@@ -1410,16 +1441,13 @@ fn push_chunked_response(
     let chunk_count = bytes.len().div_ceil(chunk_bytes);
 
     for (index, chunk) in bytes.chunks(chunk_bytes).enumerate() {
+        budget.account(RESPONSE_CHUNK_HEADER_BYTES + chunk.len())?;
         let mut payload = Vec::with_capacity(RESPONSE_CHUNK_HEADER_BYTES + chunk.len());
         // The stream prelude already has this id, but each response frame repeats it so
         // malformed peers are rejected at the frame boundary before decoding payload bytes.
         payload.extend_from_slice(&request_id.to_le_bytes());
         payload.push(u8::from(index + 1 == chunk_count));
         payload.extend_from_slice(chunk);
-        // Charge each chunk against the shared budget so a response that
-        // aggregates many available items aborts mid-encode rather than after
-        // the whole `Vec<Frame>` has been materialized.
-        budget.account(payload.len())?;
         frames.push(Frame {
             message_type,
             flags: 0,
@@ -2200,7 +2228,13 @@ impl Service<Request> for LegacyRequestAdapter {
     }
 
     fn call(&mut self, request: Request) -> Self::Future {
-        let client = self.client.clone();
+        let mut client = self.client.clone();
+        if let Request::BlockByHashPrimary { attempt, .. } = &request {
+            // The primary is now using native peers. Its former legacy peer's score
+            // no longer predicts its arrival, but a hedge already sent can still win.
+            attempt.close();
+            client.block_attempt = Some(attempt.clone());
+        }
         Box::pin(async move {
             let source = request.inventory_source();
             let retry_source_missing = source.is_some();
@@ -2223,6 +2257,10 @@ enum DualStackRoute {
     /// legacy peer set and stalls (its syncer can never obtain tips or fetch
     /// blocks). The set mirrors `LegacyRequestFrame::from_request`.
     LegacyFirstThenZakura,
+    /// A second request for a slow legacy block download: legacy peer set only, because the
+    /// peer set picks a legacy peer that announced the block. A block it returns counts as
+    /// received over legacy.
+    LegacyBlockHedge,
     /// Anything the Zakura adapter cannot serve (e.g. peer-address discovery):
     /// legacy peer set only.
     Passthrough,
@@ -2323,7 +2361,8 @@ where
             | Request::AdvertiseBlockToAll(..)
             | Request::AdvertiseMinedBlock(..)
             | Request::AdvertiseTransactionIds(..) => DualStackRoute::Advertise,
-            Request::BlocksByHash(..)
+            Request::BlockByHashPrimary { .. }
+            | Request::BlocksByHash(..)
             | Request::BlocksByHashFrom { .. }
             | Request::TransactionsById(..)
             | Request::TransactionsByIdFrom { .. }
@@ -2331,6 +2370,7 @@ where
             | Request::FindHeaders { .. }
             | Request::MempoolTransactionIds
             | Request::PushTransaction(..) => DualStackRoute::LegacyFirstThenZakura,
+            Request::BlockByHashHedge { .. } => DualStackRoute::LegacyBlockHedge,
             _ => DualStackRoute::Passthrough,
         };
 
@@ -2338,6 +2378,9 @@ where
         let requested_block_hashes = match &request {
             Request::BlocksByHash(hashes) | Request::BlocksByHashFrom { hashes, .. } => {
                 Some(hashes.clone())
+            }
+            Request::BlockByHashHedge { hash, .. } | Request::BlockByHashPrimary { hash, .. } => {
+                Some(IndexSet::from([*hash]))
             }
             _ => None,
         };
@@ -2398,10 +2441,39 @@ where
                     // even when it has no ready peer (e.g. every legacy peer was
                     // upgraded to Zakura). Bound the legacy attempt so we fall
                     // back to the Zakura path instead of blocking forever.
-                    let legacy_attempt = timeout(DUAL_STACK_LEGACY_INVENTORY_TIMEOUT, async {
-                        legacy.ready().await?.call(request.clone()).await
-                    })
-                    .await;
+                    let (legacy_request, deadline) = match &request {
+                        Request::BlockByHashPrimary { attempt, .. } => {
+                            (request.clone(), Some(attempt.clone()))
+                        }
+                        Request::BlocksByHash(hashes)
+                        | Request::BlocksByHashFrom { hashes, .. }
+                            if hashes.len() == 1 =>
+                        {
+                            let attempt = crate::BlockHedge::new(tokio::time::Instant::now());
+                            attempt.close();
+                            (
+                                Request::BlockByHashPrimary {
+                                    hash: hashes[0],
+                                    source: request.inventory_source(),
+                                    attempt: attempt.clone(),
+                                },
+                                Some(attempt),
+                            )
+                        }
+                        _ => (request.clone(), None),
+                    };
+                    let legacy_attempt = {
+                        let pending = async { legacy.ready().await?.call(legacy_request).await };
+                        tokio::pin!(pending);
+                        let outcome =
+                            timeout(DUAL_STACK_LEGACY_INVENTORY_TIMEOUT, &mut pending).await;
+                        if outcome.is_err() {
+                            if let Some(deadline) = deadline {
+                                deadline.legacy_timeout();
+                            }
+                        }
+                        outcome
+                    };
                     match legacy_attempt {
                         Ok(Ok(response)) if !all_inventory_missing(&response) => {
                             Ok(record_source(response, BlockBodySource::Legacy))
@@ -2423,6 +2495,12 @@ where
                             .map(|response| record_source(response, BlockBodySource::Zakura)),
                     }
                 }
+                DualStackRoute::LegacyBlockHedge => legacy
+                    .ready()
+                    .await?
+                    .call(request)
+                    .await
+                    .map(|response| record_source(response, BlockBodySource::Legacy)),
                 DualStackRoute::Passthrough => legacy.ready().await?.call(request).await,
             }
         })
@@ -2461,6 +2539,8 @@ pub struct ZakuraRequestClient {
     trace: ZakuraTrace,
     request_interval: Duration,
     next_request_at: Arc<Mutex<Instant>>,
+    /// Set only on the per-call clone for a block with a competing download.
+    block_attempt: Option<crate::BlockHedge>,
 }
 
 impl ZakuraRequestClient {
@@ -2499,6 +2579,7 @@ impl ZakuraRequestClient {
             trace,
             request_interval: Duration::from_nanos(interval_nanos),
             next_request_at: Arc::new(Mutex::new(Instant::now())),
+            block_attempt: None,
         }
     }
 
@@ -2520,12 +2601,24 @@ impl ZakuraRequestClient {
         *next_request_at = request_at + self.request_interval;
     }
 
+    fn ensure_still_needed(&self) -> Result<(), BoxError> {
+        if self
+            .block_attempt
+            .as_ref()
+            .is_some_and(crate::BlockHedge::is_satisfied)
+        {
+            return Err("block already delivered".into());
+        }
+        Ok(())
+    }
+
     async fn request(
         &self,
         frame: LegacyRequestFrame,
         source: Option<PeerSource>,
         retry_source_missing: bool,
     ) -> Result<Response, BoxError> {
+        self.ensure_still_needed()?;
         let preferred = match source {
             Some(PeerSource::Zakura(peer_id)) => Some(peer_id),
             _ => None,
@@ -2583,6 +2676,7 @@ impl ZakuraRequestClient {
     ) -> Result<Response, BoxError> {
         let mut last_response = initial_response;
         for _ in 0..SOURCE_INVENTORY_MISSING_RETRIES {
+            self.ensure_still_needed()?;
             sleep(SOURCE_INVENTORY_MISSING_RETRY_DELAY).await;
             match self
                 .request_one(handle.clone(), frame.clone(), request_kind)
@@ -2621,7 +2715,9 @@ impl ZakuraRequestClient {
         frame: LegacyRequestFrame,
         request_kind: LegacyRequestKind,
     ) -> Result<Response, BoxError> {
+        self.ensure_still_needed()?;
         self.wait_for_request_slot().await;
+        self.ensure_still_needed()?;
         let request_id = NEXT_LEGACY_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
         // Capture the requested inventory (if any) before consuming the frame,
         // so the response can be bound to IDs we actually asked for.
@@ -2652,13 +2748,12 @@ impl ZakuraRequestClient {
             }
             _ => (None, None),
         };
-        let exchange = handle.request(
+        let exchange = handle.request_frame(
             ZAKURA_STREAM_LEGACY_REQUESTS,
             request_id,
-            frame.message_type,
-            frame.flags,
-            frame.payload,
+            frame,
             started,
+            self.block_attempt.as_ref(),
         );
         // A transaction attempt is also cut off `LEGACY_TRANSACTION_ATTEMPT_TIMEOUT`
         // after the connection starts its exchange. It yields `None` when that
@@ -2928,6 +3023,9 @@ impl LegacyGossipForwarder {
 #[derive(Debug)]
 pub struct LegacyGossipSink {
     inbound_tx: mpsc::Sender<LegacyInboundWork>,
+    gossip_slots: Arc<Semaphore>,
+    /// Each peer's decoded-gossip slot pool, by peer. See `peer_gossip_slots`.
+    peer_gossip_slots: StdMutex<HashMap<ZakuraPeerId, std::sync::Weak<Semaphore>>>,
     inbound_budget: InboundBudget,
     outbound: LegacyGossipOutbound,
     switch: TxRelaySwitch,
@@ -2969,6 +3067,8 @@ impl LegacyGossipSink {
         let outbound = outbound_for_supervisor(&supervisor);
         Self {
             inbound_tx,
+            gossip_slots: Arc::new(Semaphore::new(LEGACY_GOSSIP_DECODED_SLOTS)),
+            peer_gossip_slots: StdMutex::default(),
             inbound_budget: InboundBudget::new(LEGACY_INBOUND_RETAINED_BYTES),
             outbound,
             switch: TxRelaySwitch::for_supervisor(&supervisor),
@@ -2978,18 +3078,45 @@ impl LegacyGossipSink {
 }
 
 impl LegacyGossipSink {
+    /// `peer`'s share of the node's decoded-gossip slots. All of the peer's
+    /// sessions draw on one pool while any session or queued item holds it,
+    /// so reopening the gossip stream can't add slots.
+    fn peer_gossip_slots(&self, peer: &ZakuraPeerId) -> Arc<Semaphore> {
+        let mut pools = self
+            .peer_gossip_slots
+            .lock()
+            .expect("the peer gossip slot mutex is never held across a panic");
+        pools.retain(|_, pool| pool.strong_count() > 0);
+        if let Some(pool) = pools.get(peer).and_then(std::sync::Weak::upgrade) {
+            return pool;
+        }
+        let pool = Arc::new(Semaphore::new(LEGACY_GOSSIP_PEER_DECODED_SLOTS));
+        pools.insert(peer.clone(), Arc::downgrade(&pool));
+        pool
+    }
+
     /// Decodes a gossip frame from `peer_id` and queues it for the worker.
-    /// A frame over the retained-byte budget or the queue is dropped, and a
-    /// transaction advert from a peer `switch` leaves to `tx-relay` is
-    /// dropped with no penalty.
+    /// A frame is dropped before decoding when the peer's `peer_slots` or the
+    /// node's `gossip_slots` are all held. A frame over the retained-byte
+    /// budget or the queue is dropped, and a transaction advert from a peer
+    /// `switch` leaves to `tx-relay` is dropped with no penalty.
     fn enqueue_gossip_frame(
         inbound_tx: &mpsc::Sender<LegacyInboundWork>,
+        gossip_slots: &Arc<Semaphore>,
+        peer_slots: &Arc<Semaphore>,
         inbound_budget: &InboundBudget,
         switch: &TxRelaySwitch,
         peer_id: ZakuraPeerId,
         frame: Frame,
     ) -> Result<(), SinkReject> {
-        let frame = LegacyGossipFrame::decode_frame(frame).map_err(SinkReject::protocol)?;
+        let Ok(peer_admission) = peer_slots.clone().try_acquire_owned() else {
+            return Ok(());
+        };
+        let Ok(admission) = gossip_slots.clone().try_acquire_owned() else {
+            return Ok(());
+        };
+        let frame = LegacyGossipFrame::decode_frame(frame)
+            .map_err(|error| SinkReject::protocol(CloseRow::CONN_CLOSE_24, error))?;
         let message_type = frame.message_type();
         if message_type == MSG_ADVERTISE_TX_IDS {
             count_received_tx_messages(message_type, 1);
@@ -3010,6 +3137,7 @@ impl LegacyGossipSink {
         match inbound_tx.try_send(LegacyInboundWork::Gossip(LegacyGossipInbound {
             peer_id,
             frame,
+            _admission: (peer_admission, admission),
             _charge: charge,
         })) {
             Ok(()) => Ok(()),
@@ -3036,6 +3164,8 @@ impl LegacyGossipSink {
 
         Self::enqueue_gossip_frame(
             &self.inbound_tx,
+            &self.gossip_slots,
+            &self.peer_gossip_slots(&peer_id),
             &self.inbound_budget,
             &self.switch,
             peer_id,
@@ -3048,10 +3178,12 @@ impl LegacyGossipSink {
     fn decode_request(stream_kind: u16, frame: &Frame) -> Result<LegacyRequestFrame, SinkReject> {
         if stream_kind != ZAKURA_STREAM_LEGACY_REQUESTS {
             return Err(SinkReject::protocol(
+                CloseRow::CONN_CLOSE_23,
                 "unsupported legacy request stream kind",
             ));
         }
-        LegacyRequestFrame::decode_borrowed(frame).map_err(SinkReject::protocol)
+        LegacyRequestFrame::decode_borrowed(frame)
+            .map_err(|error| SinkReject::protocol(CloseRow::CONN_CLOSE_23, error))
     }
 
     fn request<'a>(
@@ -3182,9 +3314,11 @@ impl ZakuraService for LegacyGossipSink {
         };
         let outbound = self.outbound.clone();
         let inbound_tx = self.inbound_tx.clone();
+        let gossip_slots = self.gossip_slots.clone();
         let inbound_budget = self.inbound_budget.clone();
         let switch = self.switch.clone();
         let peer_id = peer.id.clone();
+        let peer_slots = self.peer_gossip_slots(&peer_id);
         let conn_id = peer.conn_id;
         let cancel_token = peer.cancel_token();
         let session = LegacyGossipPeerSession::new(peer_id.clone(), conn_id, session_id, send);
@@ -3270,13 +3404,15 @@ impl ZakuraService for LegacyGossipSink {
 
                     match Self::enqueue_gossip_frame(
                         &inbound_tx,
+                        &gossip_slots,
+                        &peer_slots,
                         &inbound_budget,
                         &switch,
                         peer_id.clone(),
                         frame,
                     ) {
                         Ok(()) => {}
-                        Err(SinkReject::Protocol(error)) => {
+                        Err(SinkReject::Protocol(_, error)) => {
                             debug!(
                                 ?error,
                                 ?peer_id,
@@ -3347,6 +3483,9 @@ enum LegacyInboundWork {
 
 #[derive(Debug)]
 struct LegacyGossipInbound {
+    /// The sending peer's and the node's decoded-gossip slots, held until
+    /// this item's handler ends.
+    _admission: (OwnedSemaphorePermit, OwnedSemaphorePermit),
     peer_id: ZakuraPeerId,
     frame: LegacyGossipFrame,
     /// Funds `frame` until this item's handler ends.
@@ -3719,6 +3858,9 @@ pub enum LegacyGossipError {
     /// The encoded response would exceed the responder-side aggregate budget.
     #[error("legacy response exceeded responder aggregate budget: {0} bytes")]
     ResponseAggregateBudget(usize),
+    /// Peer-selected chunk sizes would require excessive frame allocations.
+    #[error("legacy response exceeded local frame budget")]
+    ResponseFrameBudget,
     /// The legacy service returned an unexpected response variant.
     #[error("unexpected legacy response: {0}")]
     UnexpectedResponse(&'static str),
@@ -3776,6 +3918,7 @@ impl LegacyGossipError {
             | Self::Serialization(_) => true,
             Self::UnsupportedRequest(_)
             | Self::ResponseAggregateBudget(_)
+            | Self::ResponseFrameBudget
             | Self::UnexpectedResponse(_)
             | Self::MissingResponse(_)
             | Self::Io(_)
@@ -3876,7 +4019,7 @@ mod tests {
         assert!(check(ZAKURA_STREAM_LEGACY_REQUESTS, &valid).is_ok());
         assert!(matches!(
             check(ZAKURA_STREAM_GOSSIP, &valid),
-            Err(SinkReject::Protocol(_))
+            Err(SinkReject::Protocol(..))
         ));
         for invalid in [
             frame(MSG_REQUEST_BLOCKS_BY_HASH, 1, one_block),
@@ -3888,7 +4031,7 @@ mod tests {
             assert!(
                 matches!(
                     check(ZAKURA_STREAM_LEGACY_REQUESTS, &invalid),
-                    Err(SinkReject::Protocol(_))
+                    Err(SinkReject::Protocol(..))
                 ),
                 "{invalid:?}"
             );
@@ -4047,6 +4190,16 @@ mod tests {
                             .collect(),
                     )
                 }
+                // The legacy peer set answers a hedge with the block, like `BlocksByHash`.
+                Request::BlockByHashHedge { hash, .. }
+                | Request::BlockByHashPrimary { hash, .. }
+                    if hash == self.block.hash() =>
+                {
+                    Response::Blocks(vec![InventoryResponse::Available((
+                        self.block.clone().into(),
+                        None,
+                    ))])
+                }
                 request => {
                     return std::future::ready(Err(format!(
                         "unexpected block inventory request: {request:?}"
@@ -4134,6 +4287,14 @@ mod tests {
             .expect("zero bytes always fit")
     }
 
+    /// A decoded-gossip slot from a pool of its own, for a work item that a
+    /// test builds by hand.
+    fn free_slot() -> OwnedSemaphorePermit {
+        Arc::new(Semaphore::new(1))
+            .try_acquire_owned()
+            .expect("a fresh one-slot pool has its slot")
+    }
+
     /// A sink that sends its work to `inbound_tx` under the production budget.
     fn test_sink(
         inbound_tx: mpsc::Sender<LegacyInboundWork>,
@@ -4141,6 +4302,8 @@ mod tests {
     ) -> LegacyGossipSink {
         LegacyGossipSink {
             inbound_tx,
+            gossip_slots: Arc::new(Semaphore::new(LEGACY_GOSSIP_DECODED_SLOTS)),
+            peer_gossip_slots: StdMutex::default(),
             inbound_budget: InboundBudget::new(LEGACY_INBOUND_RETAINED_BYTES),
             outbound,
             switch: TxRelaySwitch::default(),
@@ -4378,6 +4541,87 @@ mod tests {
         assert_eq!(least_available, LEGACY_CLIENT_INVENTORY_SLOTS - 1);
         assert!(all_inventory_missing(&retried.await??));
         assert_eq!(inventory.available_permits(), LEGACY_CLIENT_INVENTORY_SLOTS);
+        Ok(())
+    }
+
+    /// A native peer handoff competes with completion even after the client has
+    /// selected the peer and is waiting for its outbound queue.
+    #[tokio::test(start_paused = true)]
+    async fn native_block_dispatch_rechecks_completion_after_queue_capacity() -> Result<(), BoxError>
+    {
+        let (sender, mut receiver) = mpsc::channel(1);
+        let occupied = sender.clone().reserve_owned().await?;
+        let handle = ZakuraPeerHandle::new_for_tests(ZakuraPeerId::new(vec![1; 32])?, sender);
+        let mut client = ZakuraRequestClient::new(ZakuraSupervisorHandle::new(1));
+        let attempt = crate::BlockHedge::new(Instant::now());
+        client.block_attempt = Some(attempt.clone());
+        let request = client.request_one(
+            handle,
+            LegacyRequestFrame::BlocksByHash(vec![block_hash(1)]),
+            LegacyRequestKind::Blocks,
+        );
+        tokio::pin!(request);
+        assert!(futures::poll!(&mut request).is_pending());
+        // Drive the pacing timer before checking the blocked send.
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(futures::poll!(&mut request).is_pending());
+        assert!(attempt.first_dispatch().is_none());
+        attempt.mark_satisfied();
+        drop(occupied);
+        assert!(request
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("already delivered"));
+        assert!(receiver.try_recv().is_err());
+        assert!(attempt.first_dispatch().is_none());
+        Ok(())
+    }
+
+    /// A native exchange already handed to a peer drains, but its missing reply
+    /// cannot trigger another attempt once the legacy peer supplied the block.
+    #[tokio::test(start_paused = true)]
+    async fn completed_download_drains_native_exchange_without_retrying_source(
+    ) -> Result<(), BoxError> {
+        let hash = block_hash(1);
+        let peer = ZakuraPeerId::new(vec![1; 32])?;
+        let supervisor = ZakuraSupervisorHandle::new(8);
+        let (sender, mut outbound) = mpsc::channel(2);
+        supervisor
+            .register_handle_for_tests(ZakuraPeerHandle::new_for_tests(peer.clone(), sender))
+            .await;
+        let attempt = crate::BlockHedge::new(Instant::now());
+        let mut client = ZakuraRequestClient::new(supervisor);
+        client.block_attempt = Some(attempt.clone());
+        let result = tokio::spawn(async move {
+            client
+                .request(
+                    LegacyRequestFrame::BlocksByHash(vec![hash]),
+                    Some(PeerSource::Zakura(peer)),
+                    true,
+                )
+                .await
+        });
+        let crate::zakura::ZakuraOutboundFrame::Request {
+            request_id,
+            completion,
+            ..
+        } = timeout(Duration::from_secs(1), outbound.recv())
+            .await?
+            .unwrap();
+        assert!(attempt.first_dispatch().is_some());
+        attempt.mark_satisfied();
+        let missing = Response::Blocks(vec![InventoryResponse::Missing(hash)]);
+        let cap = u32::try_from(MAX_PROTOCOL_MESSAGE_LEN)?;
+        let frames = LegacyResponseCodec::encode_response(request_id, missing, cap, cap)?;
+        assert!(
+            completion
+                .send(Ok(ResponseFrames::with_zero_grant_for_tests(frames).await))
+                .is_ok(),
+            "the exchange can still hand off its response"
+        );
+        assert!(timeout(Duration::from_secs(1), result).await??.is_err());
+        assert!(outbound.try_recv().is_err());
         Ok(())
     }
 
@@ -5138,6 +5382,7 @@ mod tests {
         for byte in [1, 2] {
             inbound_tx
                 .send(LegacyInboundWork::Gossip(LegacyGossipInbound {
+                    _admission: (free_slot(), free_slot()),
                     peer_id: inbound_peer(),
                     frame: LegacyGossipFrame::AdvertiseBlock(block_hash(byte)),
                     _charge: free_charge(),
@@ -5776,6 +6021,7 @@ mod tests {
             .await?;
         inbound_tx
             .send(LegacyInboundWork::Gossip(LegacyGossipInbound {
+                _admission: (free_slot(), free_slot()),
                 peer_id: peer_id.clone(),
                 frame: LegacyGossipFrame::AdvertiseBlock(block_hash(12)),
                 _charge: free_charge(),
@@ -5837,6 +6083,7 @@ mod tests {
         for _ in 0..4 {
             inbound_tx
                 .send(LegacyInboundWork::Gossip(LegacyGossipInbound {
+                    _admission: (free_slot(), free_slot()),
                     peer_id: peer_id.clone(),
                     frame: frame.clone(),
                     _charge: free_charge(),
@@ -7047,6 +7294,7 @@ mod tests {
 
         inbound_tx
             .send(LegacyInboundWork::Gossip(LegacyGossipInbound {
+                _admission: (free_slot(), free_slot()),
                 peer_id: peer_id.clone(),
                 frame: frame.clone(),
                 _charge: free_charge(),
@@ -7054,6 +7302,7 @@ mod tests {
             .await?;
         inbound_tx
             .send(LegacyInboundWork::Gossip(LegacyGossipInbound {
+                _admission: (free_slot(), free_slot()),
                 peer_id: peer_id.clone(),
                 frame: frame.clone(),
                 _charge: free_charge(),
@@ -7074,6 +7323,7 @@ mod tests {
 
         inbound_tx
             .send(LegacyInboundWork::Gossip(LegacyGossipInbound {
+                _admission: (free_slot(), free_slot()),
                 peer_id,
                 frame,
                 _charge: free_charge(),
@@ -7651,6 +7901,129 @@ mod tests {
             blocks.as_slice(),
             [InventoryResponse::Available((received, None))] if received.hash() == block.hash()
         ));
+
+        Ok(())
+    }
+
+    /// The v2 compatibility adapter applies the same withdrawal as legacy TCP: a temporary body
+    /// whose submission failed before encoding is reported missing, while a committed one is sent.
+    #[test]
+    fn encode_response_reports_withdrawn_pending_bodies_missing() -> Result<(), BoxError> {
+        use zakura_node_services::block_relay::{
+            PendingBlockSendPermit, PendingBlockStatus, ServedBlock,
+        };
+
+        let block = Arc::new(Block::zcash_deserialize(
+            BLOCK_TESTNET_141042_BYTES.as_slice(),
+        )?);
+        let cap = u32::try_from(MAX_PROTOCOL_MESSAGE_LEN)?;
+        let encode = |permit: PendingBlockSendPermit| {
+            LegacyResponseCodec::encode_response(
+                9,
+                Response::Blocks(vec![InventoryResponse::Available((
+                    ServedBlock {
+                        block: block.clone().into(),
+                        pending_send: Some(permit),
+                    }
+                    .into(),
+                    None,
+                ))]),
+                cap,
+                cap,
+            )
+        };
+
+        let (status, withdrawn) = PendingBlockSendPermit::channel();
+        status.send_replace(PendingBlockStatus::Failed);
+        let frames = encode(withdrawn)?;
+        assert_eq!(
+            frames
+                .iter()
+                .map(|frame| frame.message_type)
+                .collect::<Vec<_>>(),
+            vec![MSG_RESPONSE_MISSING_BLOCKS],
+            "a withdrawn body is never encoded"
+        );
+        let Response::Blocks(blocks) =
+            LegacyResponseCodec::decode_response(9, LegacyRequestKind::Blocks, frames, None)?
+        else {
+            panic!("a block request decodes as a block response");
+        };
+        assert_eq!(blocks, vec![InventoryResponse::Missing(block.hash())]);
+
+        let (status, committed) = PendingBlockSendPermit::channel();
+        status.send_replace(PendingBlockStatus::Committed);
+        // A same-hash retry has its own permit, unaffected by the withdrawn attempt.
+        let (_retry_status, retry) = PendingBlockSendPermit::channel();
+        for permit in [committed, retry] {
+            let frames = encode(permit)?;
+            assert!(frames
+                .iter()
+                .all(|frame| frame.message_type == MSG_RESPONSE_BLOCK));
+        }
+
+        Ok(())
+    }
+
+    /// A prepared body is chunked from its exact bytes instead of a serialization of the block,
+    /// and is withdrawn like any other temporary body.
+    #[test]
+    fn encode_response_sends_prepared_bytes_verbatim_and_withholds_them_once_withdrawn(
+    ) -> Result<(), BoxError> {
+        use zakura_node_services::block_relay::{
+            PendingBlockSendPermit, PendingBlockStatus, ServedBlock,
+        };
+
+        let block = Arc::new(Block::zcash_deserialize(
+            BLOCK_TESTNET_141042_BYTES.as_slice(),
+        )?);
+        // Bytes no serialization of `block` produces, so an adapter that serialized it would
+        // differ.
+        let mut prepared = block.zcash_serialize_to_vec()?;
+        prepared.extend_from_slice(b"prepared, not serialized");
+        let (status, permit) = PendingBlockSendPermit::prepared_channel(prepared.clone().into());
+        let encode = |max_frame_bytes: u32| {
+            LegacyResponseCodec::encode_response(
+                9,
+                Response::Blocks(vec![InventoryResponse::Available((
+                    ServedBlock {
+                        block: block.clone().into(),
+                        pending_send: Some(permit.clone()),
+                    }
+                    .into(),
+                    None,
+                ))]),
+                max_frame_bytes,
+                u32::try_from(MAX_PROTOCOL_MESSAGE_LEN)?,
+            )
+        };
+
+        // A frame limit far below the body forces several chunks.
+        let frames = encode(256)?;
+        assert!(frames.len() > 1);
+        let mut received = Vec::new();
+        for (index, frame) in frames.iter().enumerate() {
+            assert_eq!(frame.message_type, MSG_RESPONSE_BLOCK);
+            assert_eq!(frame.payload[..8], 9u64.to_le_bytes());
+            assert_eq!(
+                frame.payload[8],
+                u8::from(index + 1 == frames.len()),
+                "only the last chunk is marked final"
+            );
+            received.extend_from_slice(&frame.payload[RESPONSE_CHUNK_HEADER_BYTES..]);
+        }
+        assert_eq!(received, prepared);
+
+        status.send_replace(PendingBlockStatus::Failed);
+        let frames = encode(256)?;
+        assert_eq!(
+            frames
+                .iter()
+                .map(|frame| frame.message_type)
+                .collect::<Vec<_>>(),
+            vec![MSG_RESPONSE_MISSING_BLOCKS],
+            "withdrawn prepared bytes are never encoded"
+        );
 
         Ok(())
     }
@@ -8440,6 +8813,14 @@ mod tests {
                     }
                     Response::Blocks(hashes.into_iter().map(InventoryResponse::Missing).collect())
                 }
+                Request::BlockByHashPrimary { hash, .. } => match self.inventory {
+                    StubInventory::Error => {
+                        return std::future::ready(Err("legacy inventory unavailable".into()))
+                    }
+                    StubInventory::Missing => {
+                        Response::Blocks(vec![InventoryResponse::Missing(hash)])
+                    }
+                },
                 _ => Response::Nil,
             };
             std::future::ready(Ok(response))
@@ -8577,6 +8958,48 @@ mod tests {
         assert_eq!(
             trace.first_block_body_source(hash),
             Some(BlockBodySource::Legacy)
+        );
+
+        requester.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dual_stack_block_hedge_counts_its_block_as_received_over_legacy(
+    ) -> Result<(), BoxError> {
+        let _guard = zakura_test::init();
+        let block = Arc::new(Block::zcash_deserialize(
+            BLOCK_TESTNET_141042_BYTES.as_slice(),
+        )?);
+        let hash = block.hash();
+        let requester = ZakuraTestNode::builder(9221).spawn().await?;
+
+        let trace = ZakuraTrace::noop();
+        let mut composite = ZakuraDualStackService::new_with_trace(
+            BlockInventoryResponder { block },
+            requester.supervisor(),
+            true,
+            trace.clone(),
+            1,
+        );
+
+        let response = composite
+            .ready()
+            .await?
+            .call(Request::BlockByHashHedge {
+                hash,
+                attempt: crate::BlockHedge::new(tokio::time::Instant::now()),
+            })
+            .await?;
+        assert!(matches!(
+            response,
+            Response::Blocks(ref blocks)
+                if matches!(blocks.as_slice(), [InventoryResponse::Available(_)])
+        ));
+        assert_eq!(
+            trace.first_block_body_source(hash),
+            Some(BlockBodySource::Legacy),
+            "a later answer to the first request must not count as the first arrival"
         );
 
         requester.shutdown().await;
@@ -8752,6 +9175,162 @@ mod tests {
         }
 
         node.shutdown().await;
+        Ok(())
+    }
+    /// Decode eight maximum-size serialized blocks under the default frame and response limits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn maximum_block_responses_decode_under_default_limits() -> Result<(), BoxError> {
+        let _guard = zakura_test::init();
+        let mut block = Block::zcash_deserialize(BLOCK_TESTNET_141042_BYTES.as_slice())?;
+        let size = block.zcash_serialize_to_vec()?.len();
+        // Expand one output script without changing its CompactSize width unexpectedly.
+        // These are wire-valid blocks. Consensus validity is outside the response decoder.
+        let output = &mut Arc::make_mut(&mut block.transactions[0]).outputs_mut()[0];
+        let script_size = output.lock_script.as_raw_bytes().len() + 2_000_000 - size - 4;
+        output.lock_script = zakura_chain::transparent::Script::new(&vec![0; script_size]);
+        assert_eq!(block.zcash_serialize_to_vec()?.len(), 2_000_000);
+        let blocks: Vec<_> = (0..8_u8)
+            .map(|index| {
+                let mut block = block.clone();
+                Arc::make_mut(&mut block.header).nonce.0[0] = index;
+                Arc::new(block)
+            })
+            .collect();
+        let requested = blocks
+            .iter()
+            .map(|block| block.hash())
+            .collect::<IndexSet<_>>();
+        let server = ZakuraTestNode::builder(95200)
+            .service_from_supervisor(move |supervisor| {
+                Arc::new(LegacyGossipSink::spawn(
+                    tower::service_fn(move |request: Request| {
+                        let response = match request {
+                            Request::BlocksByHash(hashes)
+                            | Request::BlocksByHashFrom { hashes, .. } => Response::Blocks(
+                                hashes
+                                    .into_iter()
+                                    .map(|hash| {
+                                        InventoryResponse::Available((
+                                            blocks
+                                                .iter()
+                                                .find(|block| block.hash() == hash)
+                                                .unwrap()
+                                                .clone()
+                                                .into(),
+                                            None,
+                                        ))
+                                    })
+                                    .collect(),
+                            ),
+                            _ => Response::Nil,
+                        };
+                        std::future::ready(Ok::<_, BoxError>(response))
+                    }),
+                    supervisor,
+                ))
+            })
+            .spawn()
+            .await?;
+        let receiver = ZakuraTestNode::builder(95201).spawn().await?;
+        receiver.connect_native(&server, TEST_NET_TIMEOUT).await?;
+        let response = tokio::time::timeout(
+            TEST_NET_TIMEOUT,
+            LegacyRequestAdapter::new(receiver.supervisor())
+                .request_from_source(Request::BlocksByHash(requested), None),
+        )
+        .await??;
+        let Response::Blocks(received) = response else {
+            panic!("block response")
+        };
+        assert_eq!(received.len(), 8);
+        for item in received {
+            let InventoryResponse::Available((block, _)) = item else {
+                panic!("available block")
+            };
+            assert_eq!(block.zcash_serialize_to_vec()?.len(), 2_000_000);
+        }
+        receiver.shutdown().await;
+        server.shutdown().await;
+        Ok(())
+    }
+    /// One-byte chunks cannot multiply a legal block into millions of allocations.
+    #[test]
+    fn tiny_response_caps_stop_at_local_frame_budget() {
+        let mut frames = Vec::new();
+        let mut budget = ResponseEncodeBudget::default();
+        let error = push_chunked_response(
+            &mut frames,
+            &mut budget,
+            MSG_RESPONSE_BLOCK,
+            1,
+            u32::try_from(FRAME_HEADER_BYTES + RESPONSE_CHUNK_HEADER_BYTES + 1).unwrap(),
+            u32::try_from(MAX_PROTOCOL_MESSAGE_LEN).unwrap(),
+            &vec![0; MAX_PROTOCOL_MESSAGE_LEN],
+        )
+        .unwrap_err();
+        assert!(matches!(error, LegacyGossipError::ResponseFrameBudget));
+        assert!(!error.is_peer_fault());
+        assert_eq!(frames.len(), LEGACY_RESPONSE_MAX_FRAMES);
+        assert!(frames
+            .iter()
+            .all(|frame| frame.payload.capacity() == RESPONSE_CHUNK_HEADER_BYTES + 1));
+    }
+    /// Decoded gossip holds at most its peer's share of the node's slots, over
+    /// every session of that peer, and the node's eight, each until its item's
+    /// handler ends. So neither one peer nor all gossip together can fill the
+    /// queue it shares with requests.
+    #[test]
+    fn decoded_gossip_keeps_request_queue_capacity() -> Result<(), BoxError> {
+        let (tx, mut rx) = mpsc::channel(LEGACY_GOSSIP_INBOUND_QUEUE);
+        let sink = test_sink(tx.clone(), LegacyGossipOutbound::default());
+        let peer = |byte: u8| ZakuraPeerId::new(vec![byte; 32]);
+        let frame = LegacyGossipFrame::AdvertiseTransactionIds(vec![
+            legacy_tx_id(1);
+            usize::try_from(
+                MAX_TX_INV_IN_SENT_MESSAGE
+            )?
+        ])
+        .encode_frame()?;
+        // Each peer floods the queue with as many adverts as get in.
+        let flood_from = |byte: u8| -> Result<(), BoxError> {
+            for _ in 0..LEGACY_GOSSIP_INBOUND_QUEUE {
+                sink.deliver(peer(byte)?, ZAKURA_STREAM_GOSSIP, frame.clone())?;
+            }
+            Ok(())
+        };
+        flood_from(1)?;
+        assert_eq!(
+            rx.len(),
+            LEGACY_GOSSIP_PEER_DECODED_SLOTS,
+            "one peer takes only its share of the node's slots"
+        );
+        assert_eq!(
+            sink.peer_gossip_slots(&peer(1)?).available_permits(),
+            0,
+            "a reopened session draws on its peer's held pool"
+        );
+        // One peer more than the node's slots fit at each peer's share.
+        let peers = u8::try_from(LEGACY_GOSSIP_DECODED_SLOTS / LEGACY_GOSSIP_PEER_DECODED_SLOTS)?;
+        for byte in 2..=peers + 1 {
+            flood_from(byte)?;
+        }
+        assert_eq!(rx.len(), LEGACY_GOSSIP_DECODED_SLOTS);
+        let slots = &sink.gossip_slots;
+        assert_eq!(slots.available_permits(), 0);
+        let running = rx.try_recv()?;
+        assert_eq!(slots.available_permits(), 0);
+        let (response_tx, _) = oneshot::channel();
+        tx.try_send(LegacyInboundWork::Request(LegacyRequestInbound {
+            peer_id: peer(1)?,
+            request_id: 1,
+            frame: LegacyRequestFrame::Ping,
+            response_tx,
+            _charge: free_charge(),
+        }))?;
+        drop(running);
+        assert_eq!(slots.available_permits(), 1);
+        drop(rx);
+        assert_eq!(slots.available_permits(), LEGACY_GOSSIP_DECODED_SLOTS);
         Ok(())
     }
 

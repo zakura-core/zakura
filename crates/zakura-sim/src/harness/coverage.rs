@@ -46,15 +46,17 @@ impl Passing {
 pub enum Bypass {
     /// A test that runs a planted variant itself, as the race fixtures do.
     Test(Witness),
-    /// A patch `qa/planted/<property>/<name>.patch`, which `cargo xtask
-    /// planted` applies to a scratch checkout. The name is without
-    /// `.patch`.
+    /// A patch `qa/planted/<property>/<name>.patch` in the QA store
+    /// ([`crate::planted`]), which `cargo xtask planted` applies to a
+    /// scratch checkout. The name is without `.patch`. The suite manifest
+    /// checks that the case exists only when a store is present.
     Planted(&'static str),
-    /// A production patch relative to `qa/native-mutations`, bound to this
-    /// property in `cases.json`. The droplet mutation campaign runs it.
+    /// A production patch relative to the QA store's `qa/native-mutations`,
+    /// bound to this property in `cases.json`. The droplet mutation campaign runs it.
     Native(&'static str),
     /// No bug can violate the property yet: its check is missing what the
-    /// reason names. Only a `Draft` property names one.
+    /// reason names. Only a `Draft` property names one, unless the reason
+    /// cites the issue that tracks the property's removed planted case.
     Pending(&'static str),
 }
 
@@ -173,6 +175,21 @@ const fn header(property: &'static str, passing: &'static str) -> Coverage {
     }
 }
 
+/// A header-sync generated property's row whose bypass is its planted
+/// case `case`, under the QA store's `qa/planted/<property>/`, rather than
+/// [`HEADER_BYPASS`].
+const fn header_caught(
+    property: &'static str,
+    passing: &'static str,
+    case: &'static str,
+) -> Coverage {
+    Coverage {
+        property,
+        passing: passes(HEADER_WITNESSES, passing),
+        bypass: Bypass::Planted(case),
+    }
+}
+
 /// A header-sync generated property no scenario reaches, for `reason`:
 /// `witness` shows it stays `NotApplicable`, and the scripted bypass still
 /// violates it.
@@ -190,6 +207,10 @@ const fn header_unreachable(
         bypass: HEADER_BYPASS,
     }
 }
+
+/// The bypass of a property whose planted case #2604 removed, because its
+/// patch no longer applied or its input no longer reached the bug.
+const REMOVED_BY_2604: &str = "#2604 removed its planted case; #2639 re-evaluates it";
 
 /// The scripted bypass that violates every header-sync generated ID.
 const HEADER_BYPASS: Bypass = Bypass::Test(sim_test(
@@ -289,6 +310,51 @@ const fn handshake_guard(
         property,
         passing: passes("tests/handshake.rs", test),
         bypass: Bypass::Native(patch),
+    }
+}
+
+/// The file of `tx-relay/wire`'s witness tests (#2577).
+const TX_RELAY_WITNESSES: &str = "tests/tx_relay_wire.rs";
+
+/// A `tx-relay` domain property's row: its witness test runs its named
+/// prefix, and its bypass test feeds the oracle the hook history of a node
+/// that breaks it.
+const fn tx_relay(property: &'static str, test: &'static str, bypass: &'static str) -> Coverage {
+    Coverage {
+        property,
+        passing: passes(TX_RELAY_WITNESSES, test),
+        bypass: Bypass::Test(sim_test(TX_RELAY_WITNESSES, bypass)),
+    }
+}
+
+/// The scripted bypass that violates every `tx-relay` generated ID.
+const TX_RELAY_BYPASS: Bypass = Bypass::Test(sim_test(
+    TX_RELAY_WITNESSES,
+    "scripted_bypasses_violate_every_generated_id",
+));
+
+/// The test where every reachable `tx-relay` generated ID holds, and every
+/// unreachable one stays unreached.
+const TX_RELAY_GENERATED: &str = "every_generated_property_holds_in_a_witness";
+
+/// A `tx-relay` generated property's row.
+const fn tx_relay_table(property: &'static str) -> Coverage {
+    Coverage {
+        property,
+        passing: passes(TX_RELAY_WITNESSES, TX_RELAY_GENERATED),
+        bypass: TX_RELAY_BYPASS,
+    }
+}
+
+/// A `tx-relay` generated property no scenario reaches, for `reason`.
+const fn tx_relay_unreachable(property: &'static str, reason: &'static str) -> Coverage {
+    Coverage {
+        property,
+        passing: Passing::Unreachable {
+            reason,
+            witness: sim_test(TX_RELAY_WITNESSES, TX_RELAY_GENERATED),
+        },
+        bypass: TX_RELAY_BYPASS,
     }
 }
 
@@ -612,7 +678,7 @@ pub static COVERAGE: &[Coverage] = &[
             "tests/handshake.rs",
             "fast_fail_handshakes_exhaust_the_address_cadence",
         ),
-        bypass: Bypass::Planted("bypass-cadence-admission"),
+        bypass: Bypass::Pending(REMOVED_BY_2604),
     },
     Coverage {
         property: "handshake/cadence-never-refuses-conformant",
@@ -620,7 +686,7 @@ pub static COVERAGE: &[Coverage] = &[
             "tests/handshake.rs",
             "sixteen_conformant_dialers_share_an_address_cadence",
         ),
-        bypass: Bypass::Planted("refuse-funded-attempt"),
+        bypass: Bypass::Pending(REMOVED_BY_2604),
     },
     Coverage {
         property: "session/renegotiation-covers-inflight-handshakes",
@@ -636,13 +702,13 @@ pub static COVERAGE: &[Coverage] = &[
             "tests/handshake.rs",
             "slow_control_steps_share_one_deadline",
         ),
-        bypass: Bypass::Planted("no-overall-deadline"),
+        bypass: Bypass::Pending(REMOVED_BY_2604),
     },
     Coverage {
         property: super::super::domain::block_sync::PAYLOAD_INVENTORY_AGREES,
         passing: passes(
             "tests/block_resource_properties.rs",
-            "the_handoff_input_holds_payload_inventory_agrees",
+            "the_stalled_reset_input_holds_payload_inventory_agrees",
         ),
         bypass: Bypass::Planted("lost-payload-release"),
     },
@@ -719,7 +785,7 @@ pub static COVERAGE: &[Coverage] = &[
             "tests/replay_exact.rs",
             "discovery_book_records_and_replays_signed_samples",
         ),
-        bypass: Bypass::Planted("skip-book-eviction"),
+        bypass: Bypass::Pending(REMOVED_BY_2604),
     },
     Coverage {
         property: "discovery/session-installation",
@@ -748,7 +814,7 @@ pub static COVERAGE: &[Coverage] = &[
             DISCOVERY_WITNESSES,
             "late_response_admitted_applies_in_its_saved_plan",
         ),
-        bypass: Bypass::Planted("revoke-on-timeout"),
+        bypass: Bypass::Pending(REMOVED_BY_2604),
     },
     Coverage {
         property: super::header_sync::OPERATION_IDS,
@@ -845,18 +911,10 @@ pub static COVERAGE: &[Coverage] = &[
         bypass: Bypass::Planted("score-corrupted"),
     },
     Coverage {
-        property: super::super::domain::header_sync::WATCH_OBSERVED_UNDER_FLOOD,
-        passing: passes(
-            "tests/header_flood_watch.rs",
-            "the_committed_flood_inputs_hold_their_watch_rules",
-        ),
-        bypass: Bypass::Planted("watch-check-revert"),
-    },
-    Coverage {
         property: super::super::domain::header_sync::WATCH_OBSERVED_UNDER_LIFECYCLE_FLOOD,
         passing: passes(
             "tests/header_flood_watch.rs",
-            "the_committed_flood_inputs_hold_their_watch_rules",
+            "the_flood_seed_holds_its_watch_rule",
         ),
         bypass: Bypass::Planted("watch-check-revert"),
     },
@@ -866,7 +924,7 @@ pub static COVERAGE: &[Coverage] = &[
             "tests/header_release_wake.rs",
             "the_release_wake_input_holds_capacity_release_wakes",
         ),
-        bypass: Bypass::Planted("missed-release-wake"),
+        bypass: Bypass::Planted("refill-adds-nothing"),
     },
     Coverage {
         property: super::super::domain::header_sync::HOLD_RELEASE_WAKES,
@@ -1008,80 +1066,142 @@ pub static COVERAGE: &[Coverage] = &[
         "block-sync/s6v3/range-unavailable/receiver-work-authorized",
         "an ending carries no body, so the node admits no work from it",
     ),
-    header("header-sync/s5v9/conformant-never-closes", EVERY),
-    header("header-sync/s5v9/status/sender-cadence", EVERY),
+    header_caught(
+        "header-sync/s5v9/conformant-never-closes",
+        EVERY,
+        "target-page-refused",
+    ),
+    header_caught(
+        "header-sync/s5v9/status/sender-cadence",
+        EVERY,
+        "pacing-floors-cut",
+    ),
     header(
         "header-sync/s5v9/subscribe-headers/sender-within-live",
         EVERY,
     ),
-    header(
+    header_caught(
         "header-sync/s5v9/subscribe-headers/sender-within-credit",
         EVERY,
+        "page-past-credit",
     ),
-    header("header-sync/s5v9/headers/sender-answers-open", EVERY),
-    header("header-sync/s5v9/headers-outcome/sender-ends-once", EVERY),
-    header("header-sync/s5v9/undeclared-type-closes", STATUS),
-    header("header-sync/s5v9/status/reserved-flags-closes", STATUS),
-    header("header-sync/s5v9/status/short-payload-closes", STATUS),
-    header("header-sync/s5v9/status/long-payload-closes", STATUS),
-    header("header-sync/s5v9/status/bad-content-closes", STATUS),
+    header_caught(
+        "header-sync/s5v9/headers/sender-answers-open",
+        EVERY,
+        "page-misnamed",
+    ),
+    header_caught(
+        "header-sync/s5v9/headers-outcome/sender-ends-once",
+        EVERY,
+        "outcome-misnamed",
+    ),
+    header_caught(
+        "header-sync/s5v9/undeclared-type-closes",
+        STATUS,
+        "undeclared-type-skipped",
+    ),
+    header_caught(
+        "header-sync/s5v9/status/reserved-flags-closes",
+        STATUS,
+        "reserved-flags-skipped",
+    ),
+    header_caught(
+        "header-sync/s5v9/status/short-payload-closes",
+        STATUS,
+        "short-payload-skipped",
+    ),
+    header_caught(
+        "header-sync/s5v9/status/long-payload-closes",
+        STATUS,
+        "oversize-skipped",
+    ),
+    header_caught(
+        "header-sync/s5v9/status/bad-content-closes",
+        STATUS,
+        "work-anchor-unchecked",
+    ),
     header("header-sync/s5v9/status/cadence-never-closes", STATUS),
-    header(
+    header_caught(
         "header-sync/s5v9/subscribe-headers/reserved-flags-closes",
         SUBSCRIBE,
+        "reserved-flags-skipped",
     ),
-    header(
+    header_caught(
         "header-sync/s5v9/subscribe-headers/short-payload-closes",
         SUBSCRIBE,
+        "short-payload-skipped",
     ),
-    header(
+    header_caught(
         "header-sync/s5v9/subscribe-headers/long-payload-closes",
         SUBSCRIBE,
+        "oversize-skipped",
     ),
-    header(
+    header_caught(
         "header-sync/s5v9/subscribe-headers/over-live-closes",
         SUBSCRIBE,
+        "no-slot-dropped",
     ),
-    header(
+    header_caught(
         "header-sync/s5v9/subscribe-headers/over-credit-closes",
         SUBSCRIBE,
+        "above-reservation-skipped",
     ),
-    header(
+    header_caught(
         "header-sync/s5v9/subscribe-headers/after-close-closes",
         SUBSCRIBE,
+        "after-close-dropped",
     ),
-    header(
+    header_caught(
         "header-sync/s5v9/subscribe-headers/bad-cursor-closes",
         SUBSCRIBE,
+        "unknown-acknowledgement-dropped",
     ),
-    header(
+    header_caught(
         "header-sync/s5v9/subscribe-headers/bad-content-closes",
         SUBSCRIBE,
+        "repeated-locator-unchecked",
     ),
-    header("header-sync/s5v9/headers/reserved-flags-closes", HEADERS),
-    header("header-sync/s5v9/headers/short-payload-closes", HEADERS),
+    header_caught(
+        "header-sync/s5v9/headers/reserved-flags-closes",
+        HEADERS,
+        "reserved-flags-skipped",
+    ),
+    header_caught(
+        "header-sync/s5v9/headers/short-payload-closes",
+        HEADERS,
+        "short-payload-skipped",
+    ),
     header("header-sync/s5v9/headers/long-payload-closes", HEADERS),
-    header("header-sync/s5v9/headers/unsolicited-closes", HEADERS),
+    header_caught(
+        "header-sync/s5v9/headers/unsolicited-closes",
+        HEADERS,
+        "unsolicited-skipped",
+    ),
     header("header-sync/s5v9/headers/bad-content-closes", HEADERS),
-    header(
+    header_caught(
         "header-sync/s5v9/headers-outcome/reserved-flags-closes",
         OUTCOME,
+        "reserved-flags-skipped",
     ),
-    header(
+    header_caught(
         "header-sync/s5v9/headers-outcome/short-payload-closes",
         OUTCOME,
+        "short-payload-skipped",
     ),
-    header(
+    header_caught(
         "header-sync/s5v9/headers-outcome/long-payload-closes",
         OUTCOME,
+        "oversize-skipped",
     ),
-    header(
+    header_caught(
         "header-sync/s5v9/headers-outcome/unsolicited-closes",
         OUTCOME,
+        "unsolicited-skipped",
     ),
-    header(
+    header_caught(
         "header-sync/s5v9/headers-outcome/bad-content-closes",
         OUTCOME,
+        "outcome-window-unchecked",
     ),
     header_unreachable(
         "header-sync/s5v9/headers/over-owed-closes",
@@ -1126,7 +1246,7 @@ pub static COVERAGE: &[Coverage] = &[
     discovery(
         "discovery/s4v2/hello/cadence-never-closes",
         HELLO_ACTS,
-        Bypass::Planted("close-on-empty-hello-bucket"),
+        Bypass::Pending(REMOVED_BY_2604),
     ),
     discovery(
         "discovery/s4v2/get-peers/reserved-flags-closes",
@@ -1146,17 +1266,17 @@ pub static COVERAGE: &[Coverage] = &[
     discovery(
         "discovery/s4v2/get-peers/over-margin-closes",
         GET_PEERS_ACTS,
-        Bypass::Planted("admit-past-margin"),
+        Bypass::Pending(REMOVED_BY_2604),
     ),
     discovery(
         "discovery/s4v2/get-peers/bad-content-closes",
         GET_PEERS_ACTS,
-        Bypass::Planted("drop-refused-get-peers"),
+        Bypass::Pending(REMOVED_BY_2604),
     ),
     discovery(
         "discovery/s4v2/get-peers/cadence-never-closes",
         GET_PEERS_ACTS,
-        Bypass::Planted("close-on-empty-get-peers-bucket"),
+        Bypass::Pending(REMOVED_BY_2604),
     ),
     discovery(
         "discovery/s4v2/peers/reserved-flags-closes",
@@ -1206,17 +1326,17 @@ pub static COVERAGE: &[Coverage] = &[
     discovery(
         "discovery/s4v2/get-services/over-margin-closes",
         GET_SERVICES_ACTS,
-        Bypass::Planted("admit-past-margin"),
+        Bypass::Pending(REMOVED_BY_2604),
     ),
     discovery(
         "discovery/s4v2/get-services/bad-content-closes",
         GET_SERVICES_ACTS,
-        Bypass::Planted("drop-refused-get-services"),
+        Bypass::Pending(REMOVED_BY_2604),
     ),
     discovery(
         "discovery/s4v2/get-services/cadence-never-closes",
         GET_SERVICES_ACTS,
-        Bypass::Planted("close-on-empty-get-services-bucket"),
+        Bypass::Pending(REMOVED_BY_2604),
     ),
     discovery(
         "discovery/s4v2/services/reserved-flags-closes",
@@ -1241,7 +1361,7 @@ pub static COVERAGE: &[Coverage] = &[
     discovery(
         "discovery/s4v2/services/bad-content-closes",
         SERVICES_ACTS,
-        Bypass::Planted("skip-services-node-id"),
+        Bypass::Pending(REMOVED_BY_2604),
     ),
     discovery(
         "discovery/s4v2/hello/sender-cadence",
@@ -1261,7 +1381,7 @@ pub static COVERAGE: &[Coverage] = &[
     discovery(
         "discovery/s4v2/peers/sender-ends-once",
         GET_PEERS_ACTS,
-        Bypass::Planted("answer-peers-twice"),
+        Bypass::Pending(REMOVED_BY_2604),
     ),
     discovery(
         "discovery/s4v2/get-services/sender-within-limit",
@@ -1276,16 +1396,15 @@ pub static COVERAGE: &[Coverage] = &[
     discovery(
         "discovery/s4v2/services/sender-ends-once",
         GET_SERVICES_ACTS,
-        Bypass::Planted("answer-services-twice"),
+        Bypass::Pending(REMOVED_BY_2604),
     ),
     discovery(
         "discovery/s4v2/peers/sender-within-owed",
         OWED_ANSWERS,
-        Bypass::Pending(
-            "every simulated peer binds an RFC 1918 address, which `is_sample_eligible` refuses, \
-             so the node answers every GetPeers with no records and no limit bug can reach this \
-             check yet",
-        ),
+        Bypass::Test(sim_test(
+            DISCOVERY_WITNESSES,
+            "peers_sender_within_owed_breaks_in_its_bypass",
+        )),
     ),
     discovery(
         "discovery/s4v2/services/sender-within-owed",
@@ -1312,15 +1431,16 @@ pub static COVERAGE: &[Coverage] = &[
     },
     // The committed recovery fixtures: hdr-11's control and hdr-13's close,
     // fault and departure classes. `cargo xtask planted` runs every case
-    // under the property's directory, hdr-11's `skipped-apply` and hdr-13's
-    // four; this row names one of hdr-13's.
+    // under the property's directory, hdr-11's `skipped-apply`, hdr-13's
+    // four and #2355's `stalled-successor-on-faults`; this row names one of
+    // hdr-13's.
     Coverage {
         property: crate::domain::header_sync_progress::BOUNDED_ADVERSARY_PROGRESS,
         passing: passes(
             "tests/header_recovery_progress.rs",
             "the_committed_fixtures_match_their_names",
         ),
-        bypass: Bypass::Planted("stalled-successor"),
+        bypass: Bypass::Pending(REMOVED_BY_2604),
     },
     Coverage {
         property: crate::domain::header_sync_progress::HONEST_PROGRESS,
@@ -1328,10 +1448,10 @@ pub static COVERAGE: &[Coverage] = &[
             "tests/header_wire_progress.rs",
             "the_progress_fixture_holds_honest_progress",
         ),
-        bypass: Bypass::Planted("skipped-apply"),
+        bypass: Bypass::Pending(REMOVED_BY_2604),
     },
     // The stuck floor's witness test is ignored, since one debug run takes
-    // minutes. `cargo xtask planted` runs its committed input unpatched as a
+    // minutes. `cargo xtask planted` runs its seed unpatched as a
     // witness test that expects a hold, before it runs the patch.
     Coverage {
         property: crate::domain::block_sync::RETAINED_BYTE_BOUND,
@@ -1353,7 +1473,7 @@ pub static COVERAGE: &[Coverage] = &[
         property: crate::domain::block_sync::BUDGET_LEDGERS_AGREE,
         passing: passes(
             "tests/block_resource_properties.rs",
-            "the_handoff_input_holds_budget_ledgers_agree",
+            "the_stalled_reset_input_holds_budget_ledgers_agree",
         ),
         bypass: Bypass::Planted("handoff-keeps-charge"),
     },
@@ -1525,4 +1645,105 @@ pub static COVERAGE: &[Coverage] = &[
              refusal bug can reach this check yet; checker tests cover crafted refusals",
         ),
     },
+    tx_relay(
+        crate::domain::tx_relay::REQUESTS_WITHIN_LIMIT,
+        "requests_within_limit_holds_in_its_witness",
+        "requests_within_limit_breaks_in_its_bypass",
+    ),
+    tx_relay(
+        crate::domain::tx_relay::SERVING_WITHIN_LIMIT,
+        "serving_within_limit_holds_in_its_witness",
+        "serving_within_limit_breaks_in_its_bypass",
+    ),
+    tx_relay(
+        crate::domain::tx_relay::PENDING_WITHIN_BOUND,
+        "pending_within_bound_holds_in_its_witness",
+        "pending_within_bound_breaks_in_its_bypass",
+    ),
+    tx_relay(
+        crate::domain::tx_relay::SKIP_SET_WITHIN_BOUND,
+        "skip_set_within_bound_holds_in_its_witness",
+        "skip_set_within_bound_breaks_in_its_bypass",
+    ),
+    tx_relay(
+        crate::domain::tx_relay::REQUESTED_BODIES_ONLY,
+        "requested_bodies_only_holds_in_its_witness",
+        "requested_bodies_only_breaks_in_its_bypass",
+    ),
+    tx_relay(
+        crate::domain::tx_relay::COOLING_BODIES_DROPPED,
+        "cooling_bodies_dropped_holds_in_its_witness",
+        "cooling_bodies_dropped_breaks_in_its_bypass",
+    ),
+    tx_relay(
+        crate::domain::tx_relay::STALLED_PEERS_PARKED,
+        "stalled_peers_parked_holds_in_its_witness",
+        "stalled_peers_parked_breaks_in_its_bypass",
+    ),
+    tx_relay(
+        crate::domain::tx_relay::HELLO_FIRST,
+        "hello_first_holds_in_its_witness",
+        "hello_first_breaks_in_its_bypass",
+    ),
+    tx_relay(
+        crate::domain::tx_relay::NO_PROBE,
+        "no_probe_holds_in_its_witness",
+        "no_probe_breaks_in_its_bypass",
+    ),
+    tx_relay(
+        crate::domain::tx_relay::ANNOUNCE_AFTER_ADMISSION,
+        "announce_after_admission_holds_in_its_witness",
+        "announce_after_admission_breaks_in_its_bypass",
+    ),
+    tx_relay(
+        crate::domain::tx_relay::FAULT_CLOSE_NAMES_A_BROKEN_ROW,
+        "fault_close_names_a_broken_row_holds_in_its_witness",
+        "fault_close_names_a_broken_row_breaks_in_its_bypass",
+    ),
+    tx_relay_table("tx-relay/s9v1/conformant-never-closes"),
+    tx_relay_table("tx-relay/s9v1/undeclared-type-closes"),
+    tx_relay_table("tx-relay/s9v1/have/reserved-flags-closes"),
+    tx_relay_table("tx-relay/s9v1/have/short-payload-closes"),
+    tx_relay_table("tx-relay/s9v1/have/long-payload-closes"),
+    tx_relay_unreachable(
+        "tx-relay/s9v1/have/over-rate-closes",
+        "no peer can tell which flooded Have overran the node's byte bucket: the node refills it while it reads the flood, by an amount the run's schedule sets",
+    ),
+    tx_relay_table("tx-relay/s9v1/have/bad-content-closes"),
+    tx_relay_table("tx-relay/s9v1/tx/reserved-flags-closes"),
+    tx_relay_table("tx-relay/s9v1/tx/short-payload-closes"),
+    tx_relay_table("tx-relay/s9v1/tx/long-payload-closes"),
+    tx_relay_table("tx-relay/s9v1/tx/unsolicited-closes"),
+    tx_relay_unreachable(
+        "tx-relay/s9v1/tx/over-owed-closes",
+        "each request owes one answer, and a second answer to it is unrequested, so the peer labels it unsolicited, never over-owed",
+    ),
+    tx_relay_table("tx-relay/s9v1/tx/bad-content-closes"),
+    tx_relay_table("tx-relay/s10v1/conformant-never-closes"),
+    tx_relay_table("tx-relay/s10v1/undeclared-type-closes"),
+    tx_relay_table("tx-relay/s10v1/hello/reserved-flags-closes"),
+    tx_relay_table("tx-relay/s10v1/hello/short-payload-closes"),
+    tx_relay_table("tx-relay/s10v1/hello/long-payload-closes"),
+    tx_relay_table("tx-relay/s10v1/hello/bad-content-closes"),
+    tx_relay_table("tx-relay/s10v1/hello/cadence-never-closes"),
+    tx_relay_table("tx-relay/s10v1/get-txs/reserved-flags-closes"),
+    tx_relay_table("tx-relay/s10v1/get-txs/short-payload-closes"),
+    tx_relay_table("tx-relay/s10v1/get-txs/long-payload-closes"),
+    tx_relay_unreachable(
+        "tx-relay/s10v1/get-txs/over-margin-closes",
+        "a request past the node's Hello is refused only while the node's writer holds the earlier ones unstarted, which no peer sees, so the peer labels it conformant and the node's close is neutral",
+    ),
+    tx_relay_table("tx-relay/s10v1/get-txs/bad-content-closes"),
+    tx_relay_table("tx-relay/s10v1/not-found/reserved-flags-closes"),
+    tx_relay_table("tx-relay/s10v1/not-found/short-payload-closes"),
+    tx_relay_table("tx-relay/s10v1/not-found/long-payload-closes"),
+    tx_relay_table("tx-relay/s10v1/not-found/unsolicited-closes"),
+    tx_relay_unreachable(
+        "tx-relay/s10v1/not-found/over-owed-closes",
+        "each request owes one answer, and a second answer to it is unrequested, so the peer labels it unsolicited, never over-owed",
+    ),
+    tx_relay_unreachable(
+        "tx-relay/s10v1/not-found/bad-content-closes",
+        "a NotFound has no content rule of its own: one for an id the node never asked for breaks row 9, which the peer labels unsolicited",
+    ),
 ];

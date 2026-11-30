@@ -15,8 +15,8 @@ use std::{
 use sha2::{Digest, Sha256};
 use zakura_sim::{
     explore::generate::{
-        draws, generate, generator_harnesses, inputs, read_exclusions, GenerateOptions,
-        GenerateReport, Stop, REPORT_FILE, UNTAGGED,
+        draws, draws_with, generate, generator_harnesses, inputs, planned_draws, read_exclusions,
+        Draw, DrawPolicy, GenerateOptions, GenerateReport, Schedule, Stop, REPORT_FILE, UNTAGGED,
     },
     harness::{self, HarnessEntry, HARNESSES},
     trace::end_records::END_RECORDS_VAR,
@@ -47,6 +47,9 @@ fn options(out: &Path, records: Option<&Path>) -> GenerateOptions {
         out: out.to_owned(),
         records: records.map(Path::to_owned),
         abandon_limit: 1,
+        draw_policy: DrawPolicy::Uniform,
+        schedule: Schedule::Plan,
+        families: BTreeSet::new(),
     }
 }
 
@@ -205,7 +208,8 @@ fn the_generator_map_leaves_out_planted_harnesses() {
 /// its 256 prefixes.
 /// A draw that matches a new tag fails here until the harness lists it.
 /// Some prefix that each listed tag starts draws a rare scenario, so no
-/// family is stale.
+/// family is stale. A tag longer than two bytes starts no such prefix, so
+/// the scenario the tag itself draws must be rare instead.
 #[test]
 fn every_fixed_tag_a_draw_matches_is_a_listed_family() {
     const RARE: usize = 256;
@@ -241,14 +245,18 @@ fn every_fixed_tag_a_draw_matches_is_a_listed_family() {
             );
         }
         for family in &families {
-            assert!(
+            let picks = if family.tag.len() > 2 {
+                let scenario = entry.scenario(&family.tag).to_string();
+                counts.get(&scenario).is_none_or(|count| *count <= RARE)
+            } else {
                 drawn.iter().any(|(prefix, scenario)| {
                     prefix.starts_with(&family.tag) && counts[scenario] <= RARE
-                }),
-                "{}: no prefix family {}'s tag starts draws a rare scenario, so the tag \
-                 picks nothing",
-                entry.name,
-                family.name
+                })
+            };
+            assert!(
+                picks,
+                "{}: family {}'s tag draws no rare scenario, so the tag picks nothing",
+                entry.name, family.name
             );
         }
     }
@@ -285,6 +293,348 @@ fn the_draws_reach_each_family() {
             .collect::<Vec<_>>(),
         plain
     );
+}
+
+/// The cycle draws visit every slot once per block: each family's variants
+/// and one untagged run. On `handshake/wire`, whose hello, ack and prelude
+/// families pick a fault by the byte after the tag, a block of runs draws
+/// every fault of each, which uniform draws of the same length miss. The
+/// uniform policy gives [`draws`]' inputs, and the bytes past what a slot
+/// writes are [`inputs`]' own.
+#[test]
+fn the_cycle_draws_visit_every_variant_once_per_block() {
+    use zakura_sim::harness::{handshake_wire::Wire, Subsystem};
+    let families = Wire::families();
+    let slots: usize = families
+        .iter()
+        .map(|family| usize::from(family.variants))
+        .sum::<usize>()
+        + 1;
+    assert!(
+        families.iter().any(|family| family.variants > 1),
+        "{families:?}"
+    );
+    for block in 0..2 {
+        let drawn: Vec<(Option<&str>, Vec<u8>)> =
+            draws_with(SEED, 512, families.clone(), DrawPolicy::Cycle)
+                .skip(block * slots)
+                .take(slots)
+                .collect();
+        let mut seen = BTreeSet::new();
+        for (family, input) in &drawn {
+            let family = family.unwrap();
+            let slot = match families.iter().find(|listed| listed.name == family) {
+                Some(listed) => {
+                    assert!(input.starts_with(&listed.tag), "{family}: {input:02x?}");
+                    let variant = (listed.variants > 1).then(|| input[listed.tag.len()]);
+                    if let Some(variant) = variant {
+                        assert!(u16::from(variant) < listed.variants, "{family}");
+                    }
+                    (family, variant)
+                }
+                None => {
+                    assert_eq!(family, UNTAGGED);
+                    (family, None)
+                }
+            };
+            assert!(seen.insert(slot), "block {block} draws {slot:?} twice");
+        }
+        assert_eq!(seen.len(), slots, "block {block}");
+    }
+    let uniform: Vec<_> = draws_with(SEED, 512, families.clone(), DrawPolicy::Uniform)
+        .take(64)
+        .collect();
+    assert_eq!(
+        uniform,
+        draws(SEED, 512, families).take(64).collect::<Vec<_>>()
+    );
+    let plain: Vec<Vec<u8>> = inputs(SEED, 512).take(64).collect();
+    let block = Wire::families();
+    for ((family, input), plain) in draws_with(SEED, 512, block.clone(), DrawPolicy::Cycle)
+        .take(64)
+        .zip(&plain)
+    {
+        let written = block
+            .iter()
+            .find(|listed| Some(listed.name) == family)
+            .map_or(0, |listed| {
+                listed.tag.len() + usize::from(listed.variants > 1)
+            });
+        if plain.len() > written {
+            assert_eq!(input[written..], plain[written..]);
+        }
+    }
+}
+
+/// A PCT search stops on the planted race, and the input it saves replays
+/// the same violation with no steer: the zero-padded prefix, then the Plan
+/// bytes the steered run recorded.
+#[test]
+fn a_pct_search_saves_an_input_that_replays_unsteered() {
+    let root = tempfile::tempdir().unwrap();
+    let entry = entry(PLANTED);
+    let report = generate(
+        entry,
+        &GenerateOptions {
+            schedule: Schedule::Pct,
+            ..options(root.path(), None)
+        },
+    )
+    .unwrap();
+    assert_eq!(report.schedule, Schedule::Pct);
+    let Stop::Violation { property } = &report.stop else {
+        panic!("the PCT search missed the planted race: {report:?}");
+    };
+    let saved = fs::read(report.input.as_ref().unwrap()).unwrap();
+    assert_eq!(
+        hex(&Sha256::digest(&saved)),
+        report.input_sha256.clone().unwrap()
+    );
+    let run = (entry.run_bytes)(&saved, &mut zakura_sim::NullSink, None);
+    assert_eq!(
+        zakura_sim::explore::classify(entry, &run).outcome,
+        zakura_sim::explore::ExploreOutcome::Fail {
+            property: property.clone()
+        }
+    );
+    // The saved replay isn't the draw, so excluding the reported draw digest
+    // skips that run on the same seed.
+    let draw = report
+        .draw_sha256
+        .clone()
+        .expect("a steered run's replay differs from its draw");
+    let again = generate(
+        entry,
+        &GenerateOptions {
+            schedule: Schedule::Pct,
+            exclude: BTreeSet::from([draw]),
+            ..options(&root.path().join("again"), None)
+        },
+    )
+    .unwrap();
+    assert_eq!(again.skipped, 1, "{again:?}");
+    assert_ne!(again.kill_run, report.kill_run, "{again:?}");
+}
+
+/// A mixed search takes turns of three: a cycled draw under the Plan, a
+/// cycled draw under PCT, and a free draw, under PCT on odd turns. On
+/// `discovery/wire` the free draws visit each free family once per block,
+/// and every draw past its tag keeps [`inputs`]' bytes.
+#[test]
+fn the_mixed_draws_take_turns_and_reach_every_free_family() {
+    let entry = entry("discovery/wire");
+    let families = (entry.families)();
+    let free: BTreeSet<&str> = families
+        .iter()
+        .filter(|family| family.free)
+        .map(|family| family.name)
+        .collect();
+    assert_eq!(free, BTreeSet::from(["composed", "spam"]));
+    let drawn: Vec<Draw> = planned_draws(
+        SEED,
+        512,
+        families.clone(),
+        entry.untagged_free,
+        DrawPolicy::Mix,
+    )
+    .take(3 * 8)
+    .collect();
+    let mut reached = BTreeSet::new();
+    for (index, draw) in drawn.iter().enumerate() {
+        let round = index / 3;
+        let expected = match (index % 3, round % 2) {
+            (1, _) | (2, 1) => Schedule::Pct,
+            _ => Schedule::Plan,
+        };
+        assert_eq!(draw.schedule, Some(expected), "run {index}");
+        if index % 3 == 2 {
+            assert!(draw.free, "run {index}: {:?}", draw.family);
+            reached.insert(draw.family.unwrap());
+        }
+        let family = families
+            .iter()
+            .find(|listed| Some(listed.name) == draw.family);
+        if let Some(family) = family {
+            assert!(draw.input.starts_with(&family.tag), "run {index}");
+            assert_eq!(draw.free, family.free, "run {index}");
+        }
+    }
+    assert_eq!(reached, free);
+    // The free policy draws only free families.
+    assert!(
+        planned_draws(SEED, 512, families, entry.untagged_free, DrawPolicy::Free)
+            .take(16)
+            .all(|draw| draw.free && draw.schedule.is_none())
+    );
+}
+
+/// A machine harness's untagged op tape is free, so every draw of a free
+/// search on it is, and a harness with neither free families nor a free
+/// tape draws no free input.
+#[test]
+fn a_free_search_is_free_only_where_the_prefix_is() {
+    let machine = HARNESSES
+        .iter()
+        .find(|entry| entry.machine)
+        .expect("a machine harness");
+    assert!(machine.untagged_free);
+    assert!(
+        planned_draws(SEED, 512, (machine.families)(), true, DrawPolicy::Free)
+            .take(8)
+            .all(|draw| draw.free)
+    );
+    let fixed = entry(CLEAN);
+    assert!(!fixed.untagged_free);
+    assert!(
+        planned_draws(SEED, 64, (fixed.families)(), false, DrawPolicy::Free)
+            .take(8)
+            .all(|draw| !draw.free)
+    );
+}
+
+/// A mixed search counts its runs per mode, and runs each PCT turn under
+/// PCT on a harness the scheduler runs. The race fixtures draw no free
+/// scenario, so no run counts as random and no property has random reach.
+#[test]
+fn a_mixed_search_counts_its_modes() {
+    let root = tempfile::tempdir().unwrap();
+    let report = generate(
+        entry(CLEAN),
+        &GenerateOptions {
+            runs: 12,
+            draw_policy: DrawPolicy::Mix,
+            ..options(root.path(), None)
+        },
+    )
+    .unwrap();
+    assert_eq!(report.stop, Stop::Clean, "{report:?}");
+    assert_eq!(report.modes.values().sum::<u64>(), 12, "{:?}", report.modes);
+    assert_eq!(
+        report.modes.get("cycle/pct"),
+        Some(&6),
+        "{:?}",
+        report.modes
+    );
+    assert_eq!(
+        report.modes.get("cycle/plan"),
+        Some(&6),
+        "{:?}",
+        report.modes
+    );
+    assert_eq!(report.random_runs, 0);
+    assert!(report.random_properties.is_empty());
+}
+
+/// An enumerating search on the planted race finds the lost update within
+/// its depth-2 schedules of one drawn input, and the input it saves replays
+/// the violation with no steer. On the fixed fixtures it runs every
+/// schedule of each input and moves on.
+#[test]
+fn an_enumerating_search_finds_the_race_and_exhausts_clean_inputs() {
+    let root = tempfile::tempdir().unwrap();
+    let entry = entry(PLANTED);
+    let report = generate(
+        entry,
+        &GenerateOptions {
+            schedule: Schedule::Enumerate,
+            ..options(root.path(), None)
+        },
+    )
+    .unwrap();
+    let Stop::Violation { property } = &report.stop else {
+        panic!("the enumeration missed the planted race: {report:?}");
+    };
+    let saved = fs::read(report.input.as_ref().unwrap()).unwrap();
+    let run = (entry.run_bytes)(&saved, &mut zakura_sim::NullSink, None);
+    assert_eq!(
+        zakura_sim::explore::classify(entry, &run).outcome,
+        zakura_sim::explore::ExploreOutcome::Fail {
+            property: property.clone()
+        }
+    );
+    let clean = generate(
+        self::entry(CLEAN),
+        &GenerateOptions {
+            schedule: Schedule::Enumerate,
+            ..options(&root.path().join("clean"), None)
+        },
+    )
+    .unwrap();
+    assert_eq!(clean.stop, Stop::Clean, "{clean:?}");
+    assert!(clean.exhausted > 0, "{clean:?}");
+}
+
+/// A search restricted to one family draws only that family, and a family
+/// the harness doesn't list is an error before any run.
+#[test]
+fn a_family_filter_draws_only_the_named_family() {
+    let root = tempfile::tempdir().unwrap();
+    let entry = entry("discovery/wire");
+    let family = (entry.families)()[0].name;
+    let report = generate(
+        entry,
+        &GenerateOptions {
+            runs: 2,
+            families: BTreeSet::from([family.to_owned()]),
+            draw_policy: DrawPolicy::Cycle,
+            ..options(root.path(), None)
+        },
+    )
+    .unwrap();
+    assert_eq!(report.executed, 2, "{report:?}");
+    assert_eq!(
+        report.families.keys().collect::<Vec<_>>(),
+        [family],
+        "{report:?}"
+    );
+    let unknown = generate(
+        entry,
+        &GenerateOptions {
+            families: BTreeSet::from(["no-such-family".to_owned()]),
+            ..options(&root.path().join("unknown"), None)
+        },
+    );
+    assert!(unknown.is_err());
+}
+
+/// A wire harness's older input keeps its scenario: the migration widens
+/// the two-byte prefix to the new one and keeps the Plan bytes, and a
+/// first byte that is now a free family's tag becomes the default
+/// scenario's.
+#[test]
+fn the_wire_harnesses_migrate_their_two_byte_prefixes() {
+    for (name, old, free_tags) in [
+        ("discovery/wire", 3, &[0xFD_u8, 0xFC][..]),
+        ("sync/wire", 5, &[0xFA][..]),
+    ] {
+        let entry = entry(name);
+        let plan = [9_u8, 8, 7];
+        let source = [&[0x11_u8, 0x22][..], &plan].concat();
+        let migrated = (entry.migrate)(&source, old).unwrap();
+        assert_eq!(migrated.len(), entry.scenario_bytes + plan.len(), "{name}");
+        assert_eq!(migrated[..2], [0x11, 0x22], "{name}");
+        assert!(
+            migrated[2..entry.scenario_bytes]
+                .iter()
+                .all(|byte| *byte == 0),
+            "{name}"
+        );
+        assert_eq!(migrated[entry.scenario_bytes..], plan, "{name}");
+        assert_eq!(
+            entry.scenario(&migrated[..entry.scenario_bytes]),
+            entry.scenario(&[0x11, 0x22]),
+            "{name}"
+        );
+        for tag in free_tags {
+            let source = [&[*tag, 0][..], &plan].concat();
+            let migrated = (entry.migrate)(&source, old).unwrap();
+            assert_ne!(migrated[0], *tag, "{name}");
+            assert_eq!(migrated[entry.scenario_bytes..], plan, "{name}");
+        }
+        // A prefix with no Plan bytes stays as it was.
+        assert_eq!((entry.migrate)(&[0x11], old).unwrap(), vec![0x11], "{name}");
+        assert!((entry.migrate)(&source, old + 1).is_err(), "{name}");
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {

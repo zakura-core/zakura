@@ -1,8 +1,8 @@
 # The full property suite (campaign.md, C1): what the suite runs beyond the
 # harness registry. `cargo xtask sim-suite` joins this file with the
 # registered harnesses and their properties, the coverage manifest, the
-# planted cases under qa/planted/, the committed seeds, the test and fuzz
-# targets `cargo metadata` reports and their sources, and fails if any of
+# QA store's planted cases and seeds when $ZAKURA_QA_STORE names one, the
+# test and fuzz targets `cargo metadata` reports and their sources, and fails if any of
 # them is missing here. A new harness, fuzz target or ignored test fails
 # the check until this file runs it, excludes it with a reason, or lists it
 # as missing.
@@ -75,12 +75,6 @@ run = true
 timeout-secs = 3600
 
 [[ignored]]
-file = "crates/zakura-sim/tests/block_semantic_properties.rs"
-test = "the_reply_first_input_holds_capacity_release_wakes"
-run = true
-timeout-secs = 3600
-
-[[ignored]]
 file = "crates/zakura-sim/tests/block_resource_properties.rs"
 test = "the_stuck_floor_fills_the_commit_window_within_retained_byte_bound"
 run = true
@@ -120,160 +114,22 @@ run = true
 timeout-secs = 1800
 
 [[ignored]]
-file = "crates/zakura-sim/tests/discovery.rs"
-test = "regenerate_wait_complete_input"
+file = "crates/zakura-sim/tests/header_wire_witness.rs"
+test = "regenerate_planted_scenarios"
 run = false
-reason = "a tool, not a test: it rewrites the committed input from the fixed build, where the source wakes"
-
-[[ignored]]
-file = "crates/zakura-sim/tests/replay_exact.rs"
-test = "regenerate_discovery_book_input"
-run = false
-reason = "a tool, not a test: it rewrites the committed input from the witness zakura-network encodes"
-
-[[ignored]]
-file = "crates/zakura-sim/tests/header_wire_lifecycle.rs"
-test = "regenerate_saved_plans"
-run = false
-reason = "a tool, not a test: it rewrites the committed saved Plans"
-
-[[ignored]]
-file = "crates/zakura-sim/tests/header_authority.rs"
-test = "regenerate_authority_witnesses"
-run = false
-reason = "a tool, not a test: it rewrites the committed authority witnesses from their builders"
-
-[[ignored]]
-file = "crates/zakura-sim/tests/header_reset_invalidates.rs"
-test = "regenerate_reset_witnesses"
-run = false
-reason = "a tool, not a test: it rewrites the committed reset witnesses from their builders"
-
-[[ignored]]
-file = "crates/zakura-sim/tests/header_hold_release.rs"
-test = "regenerate_hold_fixtures"
-run = false
-reason = "a tool, not a test: it rewrites the committed hold fixtures from their names"
-
-[[ignored]]
-file = "crates/zakura-sim/tests/header_peer_retirement.rs"
-test = "regenerate_retirement_fixtures"
-run = false
-reason = "a tool, not a test: it rewrites the committed retirement fixtures from their names"
-
-[[ignored]]
-file = "crates/zakura-sim/tests/header_recovery_progress.rs"
-test = "regenerate_recovery_fixtures"
-run = false
-reason = "a tool, not a test: it rewrites the committed recovery fixtures from their names"
-
-[[ignored]]
-file = "crates/zakura-sim/tests/header_stale_chain.rs"
-test = "regenerate_chain_witnesses"
-run = false
-reason = "a tool, not a test: it rewrites the committed stale-chain witnesses from their builders"
-
-[[ignored]]
-file = "crates/zakura-sim/tests/sync_wire.rs"
-test = "regenerate_saved_scenarios"
-run = false
-reason = "a tool, not a test: it rewrites the committed saved scenarios"
-
-[[ignored]]
-file = "crates/zakura-sim/tests/sync_wire.rs"
-test = "regenerate_reset_mid_write"
-run = false
-reason = "a tool, not a test: it searches for and rewrites zakura#2378's committed input"
-
-[[ignored]]
-file = "crates/zakura-sim/tests/sync_harness.rs"
-test = "regenerate_saved_scenarios"
-run = false
-reason = "a tool, not a test: it rewrites the committed saved scenarios"
-
-[[ignored]]
-file = "crates/zakura-sim/tests/discovery_wire_lifecycle.rs"
-test = "regenerate_saved_plans"
-run = false
-reason = "a tool, not a test: it rewrites the committed saved Plans"
+reason = "a tool, not a test: it rewrites the QA store's planted scenarios from their builders"
 
 [[ignored]]
 file = "crates/zakura-sim/tests/discovery_wire_planted.rs"
 test = "regenerate_planted_reader_scenarios"
 run = false
-reason = "a tool, not a test: it rewrites the planted cases' scenarios"
+reason = "a tool, not a test: it rewrites the QA store's planted scenarios"
 
 [[ignored]]
 file = "crates/zakura-sim/tests/discovery_wire_planted_guards.rs"
 test = "regenerate_planted_guard_scenarios"
 run = false
-reason = "a tool, not a test: it rewrites the planted cases' scenarios"
-
-[[ignored]]
-file = "crates/zakura-sim/tests/header_chain_selected.rs"
-test = "regenerate_selection_witnesses"
-run = false
-reason = "a tool, not a test: it rewrites the committed selection witnesses from their builders"
-
-[[ignored]]
-file = "crates/zakura-sim/tests/header_publication_liveness.rs"
-test = "regenerate_liveness_witnesses"
-run = false
-reason = "a tool, not a test: it rewrites the committed liveness witnesses from their fixtures"
-
-[[ignored]]
-file = "crates/zakura-sim/tests/header_publication.rs"
-test = "regenerate_publication_witnesses"
-run = false
-reason = "a tool, not a test: it rewrites the committed publication witnesses from their builders"
-
-[[ignored]]
-file = "crates/zakura-sim/tests/header_storage_seeds.rs"
-test = "regenerate_storage_seeds"
-run = false
-reason = "a tool, not a test: it rewrites the committed seeds"
-
-[[ignored]]
-file = "crates/zakura-sim/tests/header_storage_witness_seeds.rs"
-test = "regenerate_witness_seeds"
-run = false
-reason = "a tool, not a test: it rewrites the committed witness seeds"
-
-[[ignored]]
-file = "crates/zakura-sim/tests/block_semantic_properties.rs"
-test = "regenerate_reset_mid_flight_input"
-run = false
-reason = "a tool, not a test: it rewrites the committed reset-mid-flight input"
-
-[[ignored]]
-file = "crates/zakura-sim/tests/block_table.rs"
-test = "regenerate_old_chain_plan"
-run = false
-reason = "a tool, not a test: it rewrites the committed old-chain Plan bytes"
-
-[[ignored]]
-file = "crates/zakura-sim/tests/block_semantic_properties.rs"
-test = "regenerate_capacity_frontier_first_input"
-run = false
-reason = "a tool, not a test: it rewrites the committed frontier-first input"
-
-[[ignored]]
-file = "crates/zakura-sim/tests/header_flood_watch.rs"
-test = "regenerate_flood_seeds"
-run = false
-reason = "a tool, not a test: it rewrites the committed inputs"
-
-[[ignored]]
-file = "crates/zakura-sim/tests/header_release_wake.rs"
-test = "regenerate_release_wake_seeds"
-run = false
-reason = "a tool, not a test: it rewrites the committed inputs"
-
-[[ignored]]
-file = "crates/zakura-sim/tests/header_repair.rs"
-test = "regenerate_repair_seeds"
-run = false
-reason = "a tool, not a test: it rewrites the committed inputs"
+reason = "a tool, not a test: it rewrites the QA store's planted scenarios"
 
 # Commands the package rows don't cover: the doc tests, and the release and
 # AddressSanitizer runs of the scheduler and runtime that CI's
@@ -295,6 +151,22 @@ timeout-secs = 2700
 id = "sim-asan/zakura-rt-zakura-scheduler"
 build = "sim-asan"
 args = "test --locked -p zakura-rt -p zakura-scheduler --features zakura-scheduler/sanitizer --target x86_64-unknown-linux-gnu --tests"
+timeout-secs = 2700
+
+# zakura-sim's own release and AddressSanitizer runs (sim-7.2): the
+# library's unit tests and the scheduler, race and replay test targets.
+# `cli` spawns the `zakura-sim` binary, which Cargo builds with the same
+# flags.
+[[lane]]
+id = "sim-release/zakura-sim"
+build = "sim-release"
+args = "test --locked -p zakura-sim --release --lib --test draws --test race_fixtures --test discovery --test witness --test cli --test replay_exact --test idle --test time --test race_schedules"
+timeout-secs = 2700
+
+[[lane]]
+id = "sim-asan/zakura-sim"
+build = "sim-asan"
+args = "test --locked -p zakura-sim --features zakura-scheduler/sanitizer --target x86_64-unknown-linux-gnu --lib --test draws --test race_fixtures --test discovery --test witness --test cli --test race_schedules"
 timeout-secs = 2700
 
 # Fuzz targets. A `sim` target runs the one harness that
@@ -341,6 +213,17 @@ smoke-secs = 60
 args = ["-len_control=0"]
 timeout-secs = 1800
 
+# `sync/composed` runs `sync/wire`'s node and mirrors with the topology,
+# chain, closes, growths, reorgs, block holds and teardown its 27-byte
+# prefix composes, so the target fuzzes how many of each a run takes and in
+# what order.
+[[target]]
+package = "sim"
+name = "sync_composed"
+smoke-secs = 60
+args = ["-max_len=4096", "-len_control=0"]
+timeout-secs = 1800
+
 # `block-sync/storage`'s two-byte prefix picks a saved scenario or the
 # default one. A generated run takes about 96 s and needs about 7 GB, so the
 # row raises the RSS limit to 8 GiB, and its smoke and scheduled campaign run
@@ -365,6 +248,26 @@ package = "sim"
 name = "discovery_wire"
 smoke-secs = 60
 args = ["-len_control=0"]
+timeout-secs = 1800
+
+# `discovery/composed` runs `discovery/wire`'s node with one peer whose
+# script, holds, links and node limits its 17-byte prefix composes, so the
+# target fuzzes the order, count and mix of the peer's exchanges.
+[[target]]
+package = "sim"
+name = "discovery_composed"
+smoke-secs = 60
+args = ["-max_len=4096", "-len_control=0"]
+timeout-secs = 1800
+
+# `discovery/spam` runs `discovery/wire`'s node with one to three
+# spammers, which act without a rate limit and dial again after every
+# close, beside an honest peer whose requests must never close it.
+[[target]]
+package = "sim"
+name = "discovery_spam"
+smoke-secs = 60
+args = ["-max_len=4096", "-len_control=0"]
 timeout-secs = 1800
 
 # `header-sync/wire` runs the header-sync node behind its real transport on
@@ -496,109 +399,30 @@ package = "sim"
 name = "feedback_probe"
 reason = "runs no registered harness; `cargo xtask sim-feedback` builds it to check that libFuzzer keeps an input for a semantic feature alone"
 
-# Harnesses no target runs yet. Each stays in the report as unimplemented.
-[[missing-target]]
+# Harnesses no target runs by design (phase F of the property wrap-up).
+# Each is a fixed fixture whose input picks among a handful of scenarios,
+# so a target would fuzz only its schedule. Its tests still run in the
+# suite. The reach report (`scripts/suite_fuzz_run.py reach`) lists any
+# property that only these fixtures apply as a reach finding.
+[[excluded-harness]]
 harness = "header-sync/smoke"
-owner = "E5a"
-reason = "no target: the harness has a fixed scenario, and no plan maps it to a target"
+reason = "no peers and no storage scenario: it checks only the sim/* properties, which every harness checks"
 
-[[missing-target]]
+[[excluded-harness]]
 harness = "header-sync/flood"
-owner = "E5a"
-reason = "no target: the harness has two fixed scenarios, the flood fixtures, and no plan maps it to a target"
+reason = "two fixed flood fixtures: header-sync/storage's grammar can't express 17 mirrors, Flood, Churn, Commit or an All trigger, so watch-observed-under-flood and watch-observed-under-lifecycle-flood stay witness-only; its storage properties are header-sync/storage's, which that grammar searches"
 
-[[missing-target]]
+[[excluded-harness]]
 harness = "header-sync/release-wake"
-owner = "E5a"
-reason = "no target: the harness has two fixed scenarios, the wake fixtures, and no plan maps it to a target"
+reason = "two fixed wake fixtures: the grammar can't express their long chains, the HeadroomWait trigger or the Settle source, and capacity-release-wakes needs the WakeFixture evidence its prepare arms; its storage properties are header-sync/storage's"
 
-[[missing-target]]
+[[excluded-harness]]
 harness = "header-sync/repair"
-owner = "E5a"
-reason = "no target: the harness has four fixed scenarios, the repair fixtures, and no plan maps it to a target"
+reason = "four fixed repair fixtures: the grammar can't express RepairStatus, SessionEnded or Retired, or the checkpoint ceiling its prepare sets; it registers only header-sync/storage's properties, which that grammar searches"
 
-[[missing-target]]
+[[excluded-harness]]
 harness = "header-sync/liveness"
-owner = "E5a"
-reason = "no target: the harness has fixed scenarios, the hdr-10, hdr-11 and hdr-12 liveness fixtures, and no plan maps it to a target"
-
-# Planned rows from campaign.md's requirement map and the P4 plan. Each
-# stays in the report as unimplemented until its chunk registers it, and
-# then the check fails until its row here goes.
-[[pending]]
-id = "header-sync/committed-state-adopted-under-flood"
-kind = "property"
-owner = "P4b"
-plan = "https://valargroup.getoutline.com/doc/cbd7a07a-99da-4ae7-9bdd-d4a15e950f51"
-
-[[pending]]
-id = "sync/stale-block-completion-inert"
-kind = "property"
-owner = "P8b"
-plan = "https://valargroup.getoutline.com/doc/46ef78e4-cbeb-4349-aa6e-c75f55a96911"
-
-# The protocol-state features of the G1–G3 plan's feature table, whose
-# first eight rows campaign.md's generator coverage map repeats. G2a and G2b
-# add the actions that reach them, and E2b collects them as fuzzer feedback.
-[[pending]]
-id = "feature/request-reset"
-kind = "feature"
-owner = "G2a/E2b"
-plan = "https://valargroup.getoutline.com/doc/ddf09ddc-0577-4872-82af-fb522cbd4776"
-
-[[pending]]
-id = "feature/completion-cancellation"
-kind = "feature"
-owner = "G2a/E2b"
-plan = "https://valargroup.getoutline.com/doc/ddf09ddc-0577-4872-82af-fb522cbd4776"
-
-[[pending]]
-id = "feature/competing-forks"
-kind = "feature"
-owner = "G2a/E2b"
-plan = "https://valargroup.getoutline.com/doc/ddf09ddc-0577-4872-82af-fb522cbd4776"
-
-[[pending]]
-id = "feature/replacement"
-kind = "feature"
-owner = "G2b/E2b"
-plan = "https://valargroup.getoutline.com/doc/ddf09ddc-0577-4872-82af-fb522cbd4776"
-
-[[pending]]
-id = "feature/budget"
-kind = "feature"
-owner = "G2a/E2b"
-plan = "https://valargroup.getoutline.com/doc/ddf09ddc-0577-4872-82af-fb522cbd4776"
-
-[[pending]]
-id = "feature/regulation"
-kind = "feature"
-owner = "G2b/E2b"
-plan = "https://valargroup.getoutline.com/doc/ddf09ddc-0577-4872-82af-fb522cbd4776"
-
-[[pending]]
-id = "feature/hold"
-kind = "feature"
-owner = "G2a/E2b"
-plan = "https://valargroup.getoutline.com/doc/ddf09ddc-0577-4872-82af-fb522cbd4776"
-
-[[pending]]
-id = "feature/reorg-stage"
-kind = "feature"
-owner = "G2b/E2b"
-plan = "https://valargroup.getoutline.com/doc/ddf09ddc-0577-4872-82af-fb522cbd4776"
-
-[[pending]]
-id = "feature/recovery"
-kind = "feature"
-owner = "G2a/E2b"
-plan = "https://valargroup.getoutline.com/doc/ddf09ddc-0577-4872-82af-fb522cbd4776"
-
-[[pending]]
-id = "feature/teardown"
-kind = "feature"
-owner = "G2b/E2b"
-plan = "https://valargroup.getoutline.com/doc/ddf09ddc-0577-4872-82af-fb522cbd4776"
+reason = "42 fixed liveness fixtures: the grammar can't express an All trigger, hold deadlines, or the evidence and sources its prepare and build add, so hold-release-wakes stays witness-only; bounded-adversary-progress and the storage properties are header-sync/storage's"
 
 # Preserved machine drivers run without the simulator. The semantic work
 # target uses the shared artifact pipeline without starting Sim or QUIC.
@@ -670,6 +494,40 @@ package = "p2p"
 name = "discovery_candidate"
 smoke-secs = 60
 args = ["-max_len=512"]
+timeout-secs = 1800
+
+# The handshake parsers' targets read peer-chosen bytes, not machine
+# histories. The longest credential's SPKI is 10,418 bytes, the longest key
+# list is 1,089, and a raw composite input with an honest signature is about
+# 3,900.
+[[target]]
+package = "p2p"
+name = "credential_parse"
+smoke-secs = 60
+args = ["-max_len=10500"]
+timeout-secs = 1800
+
+[[target]]
+package = "p2p"
+name = "key_list_decode"
+smoke-secs = 60
+args = ["-max_len=2048"]
+timeout-secs = 1800
+
+[[target]]
+package = "p2p"
+name = "composite_verify"
+smoke-secs = 60
+args = ["-max_len=4096"]
+timeout-secs = 1800
+
+# A record's extension area is at most 8,486 bytes: the body cap less the
+# shortest fields.
+[[target]]
+package = "p2p"
+name = "record_signature"
+smoke-secs = 60
+args = ["-max_len=9001"]
 timeout-secs = 1800
 
 [[target]]
@@ -753,4 +611,51 @@ package = "sim"
 name = "header_publisher_policy"
 smoke-secs = 60
 args = ["-max_len=512"]
+timeout-secs = 1800
+
+[[target]]
+package = "p2p"
+name = "bpv1_peer"
+smoke-secs = 60
+args = ["-max_len=512"]
+timeout-secs = 1800
+
+[[target]]
+package = "p2p"
+name = "bpv1_block"
+smoke-secs = 60
+args = ["-max_len=512"]
+timeout-secs = 1800
+
+[[target]]
+package = "p2p"
+name = "bpv1_mesh"
+smoke-secs = 60
+args = ["-max_len=1024"]
+timeout-secs = 1800
+
+[[target]]
+package = "p2p"
+name = "bpv1_wire"
+smoke-secs = 60
+args = ["-max_len=8229"]
+timeout-secs = 1800
+
+[[target]]
+package = "p2p"
+name = "bpv1_codec"
+smoke-secs = 60
+args = ["-max_len=16384"]
+timeout-secs = 1800
+
+# `tx-relay/wire` runs production `tx-relay` behind its real transport on
+# simulated QUIC, with a test pool. Its 24-byte prefix composes the pool's
+# verdicts, the node's own bodies, the links, and each peer's answers and
+# steps from `tx-relay`'s whole message alphabet, so the target fuzzes the
+# order, count and mix of the peers' messages.
+[[target]]
+package = "sim"
+name = "tx_relay_wire"
+smoke-secs = 60
+args = ["-max_len=4096", "-len_control=0"]
 timeout-secs = 1800

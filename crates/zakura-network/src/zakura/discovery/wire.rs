@@ -10,17 +10,20 @@ use std::{
     time::Duration,
 };
 
-use zakura_quic::NodeId;
+use zakura_quic::{
+    NodeId, NodeKeyList, MAX_NODE_KEY_LIST_BYTES, MIN_NODE_KEY_LIST_BYTES, NODE_KEY_ENTRY_BYTES,
+};
 
 use super::protocol::{
     network_id_from_code, summary_tag_service, validate_known_summary_payload,
     validate_record_body_bounds, DiscoveryMessage, GetPeers, GetServices, ServiceSummaryEnvelope,
-    Services, ZakuraNodeRecord, ZakuraNodeRecordBody, ZakuraServiceId, MAX_DIRECT_ADDRS_PER_RECORD,
-    MAX_DISCOVERY_EXCLUDED_NODE_IDS, MAX_DISCOVERY_RECORDS_PER_RESPONSE,
-    MAX_GET_PEERS_WANTED_SERVICES, MAX_GET_SERVICES_WANTED, MAX_NODE_RECORD_BODY_BYTES,
-    MAX_NODE_RECORD_BYTES, MAX_SERVICES_PER_RECORD, MAX_SERVICE_SUMMARIES_PER_RESPONSE,
-    MAX_SERVICE_SUMMARY_BYTES, MAX_ZAKURA_SERVICE_ID_BYTES, MSG_DISCOVERY_GET_PEERS,
-    MSG_DISCOVERY_GET_SERVICES, MSG_DISCOVERY_HELLO, MSG_DISCOVERY_PEERS, MSG_DISCOVERY_SERVICES,
+    Services, ZakuraDiscoveryPersistedEntry, ZakuraNodeRecord, ZakuraNodeRecordBody,
+    ZakuraServiceId, MAX_DIRECT_ADDRS_PER_RECORD, MAX_DISCOVERY_EXCLUDED_NODE_IDS,
+    MAX_DISCOVERY_RECORDS_PER_RESPONSE, MAX_GET_PEERS_WANTED_SERVICES, MAX_GET_SERVICES_WANTED,
+    MAX_NODE_RECORD_BODY_BYTES, MAX_NODE_RECORD_BYTES, MAX_NODE_RECORD_FIELDS_BYTES,
+    MAX_SERVICES_PER_RECORD, MAX_SERVICE_SUMMARIES_PER_RESPONSE, MAX_SERVICE_SUMMARY_BYTES,
+    MAX_ZAKURA_SERVICE_ID_BYTES, MSG_DISCOVERY_GET_PEERS, MSG_DISCOVERY_GET_SERVICES,
+    MSG_DISCOVERY_HELLO, MSG_DISCOVERY_PEERS, MSG_DISCOVERY_SERVICES,
 };
 use crate::zakura::{
     regulation::ResponseCap,
@@ -34,9 +37,10 @@ pub(crate) const SEND_INTERVAL: Duration = Duration::from_secs(15);
 
 /// The receiver's bucket for each row with a cadence.
 ///
-/// The capacity covers a connection-wide outage (see [`Cadence::min_capacity`]),
-/// so the bucket observes bursts; exhaustion is recorded and the frame still
-/// reaches the handler.
+/// The capacity covers a connection-wide outage (see [`Cadence::min_capacity`]).
+/// Every discovery row is paced, so on an empty bucket the stream's reader
+/// waits for the next token instead of forwarding the frame. The wait never
+/// closes the connection.
 const CADENCE: Cadence = Cadence {
     capacity: Cadence::min_capacity(SEND_INTERVAL),
     refill_interval: Duration::from_secs(7),
@@ -52,11 +56,15 @@ const SOCKET_ADDR_V6_BYTES: usize = 1 + 16 + 2 + 4 + 4;
 const SERVICE_ID_MIN_BYTES: usize = 2 + 1;
 const SERVICE_ID_MAX_BYTES: usize = 2 + MAX_ZAKURA_SERVICE_ID_BYTES;
 
-/// A record body's fixed fields: node id, empty address and service lists,
-/// protocol range, network id, chain id, sequence, and expiry.
-pub(crate) const RECORD_BODY_FIXED_BYTES: usize = NODE_ID_BYTES + 2 + 2 + 2 + 2 + 4 + 32 + 8 + 8;
-/// The smallest encoded record: its length, the fixed body, and the signature.
-pub(crate) const NODE_RECORD_MIN_BYTES: usize = 4 + RECORD_BODY_FIXED_BYTES + SIGNATURE_BYTES;
+/// A record body's fields after the author's key list: empty address and
+/// service lists, protocol range, network id, chain id, sequence, and expiry.
+const RECORD_BODY_FIELDS_BYTES: usize = 2 + 2 + 2 + 2 + 4 + 32 + 8 + 8;
+/// The smallest record body: a one-entry key list and the other fields, with
+/// no address, service or extension.
+pub(crate) const RECORD_BODY_MIN_BYTES: usize = MIN_NODE_KEY_LIST_BYTES + RECORD_BODY_FIELDS_BYTES;
+/// The smallest encoded record: its length, the smallest body, and the
+/// signature.
+pub(crate) const NODE_RECORD_MIN_BYTES: usize = 4 + RECORD_BODY_MIN_BYTES + SIGNATURE_BYTES;
 
 /// A `GetPeers` with no wanted services and no exclusions: the limit and both
 /// counts.
@@ -80,6 +88,14 @@ const fn peers_bytes(records: usize) -> usize {
     2 + records * MAX_NODE_RECORD_BYTES
 }
 
+/// Outgoing payload budget for the two-byte count and twelve default signed
+/// records (one IPv4 address and seven services). The byte budget also bounds
+/// replies containing larger records. Incoming frames and serving pools use
+/// [`PEERS_MAX_BYTES`], the protocol limit for 32 maximum-sized records.
+pub(crate) const SERVED_PEERS_MAX_BYTES: usize = 2 + 12 * 5_630;
+
+const _: () = assert!(peers_bytes(7) <= SERVED_PEERS_MAX_BYTES);
+
 /// The most a `Peers` answer to a `GetPeers` with `limit` may carry: one frame
 /// with at most `limit` records.
 pub(crate) fn peers_cap(limit: u16) -> ResponseCap {
@@ -88,6 +104,36 @@ pub(crate) fn peers_cap(limit: u16) -> ResponseCap {
         // Widening usize to u64 is lossless on supported targets.
         bytes: peers_bytes(usize::from(limit)) as u64,
     }
+}
+
+/// The most this node sends in answer to a `GetPeers` with `limit`: what the
+/// requester accepts ([`peers_cap`]), and at most [`SERVED_PEERS_MAX_BYTES`].
+pub(crate) fn served_peers_cap(limit: u16) -> ResponseCap {
+    let accepted = peers_cap(limit);
+    ResponseCap {
+        // Widening usize to u64 is lossless on supported targets.
+        bytes: accepted.bytes.min(SERVED_PEERS_MAX_BYTES as u64),
+        ..accepted
+    }
+}
+
+/// The longest prefix of `records` whose `Peers` payload fits `cap` bytes.
+pub(crate) fn records_within(
+    mut records: Vec<ZakuraNodeRecord>,
+    cap: u64,
+) -> Vec<ZakuraNodeRecord> {
+    // The record count's two bytes come first.
+    let mut bytes = 2u64;
+    let fits = records
+        .iter()
+        .take_while(|record| {
+            // Widening usize to u64 is lossless on supported targets.
+            bytes = bytes.saturating_add(record_len(record) as u64);
+            bytes <= cap
+        })
+        .count();
+    records.truncate(fits);
+    records
 }
 
 const GET_SERVICES_MAX_BYTES: usize = 2 + MAX_GET_SERVICES_WANTED * SERVICE_ID_MAX_BYTES;
@@ -125,13 +171,15 @@ pub(crate) fn services_cap(wanted_len: usize) -> ResponseCap {
     }
 }
 
-// The body cap leaves no extension room in a record with the most and largest
-// addresses and services.
+// A record with the longest key list and the most and largest addresses and
+// services fills the fields' share of the body cap exactly, which leaves it
+// the room reserved for a second signature and no more.
 const _: () = assert!(
-    RECORD_BODY_FIXED_BYTES
+    MAX_NODE_KEY_LIST_BYTES
+        + RECORD_BODY_FIELDS_BYTES
         + MAX_DIRECT_ADDRS_PER_RECORD * SOCKET_ADDR_V6_BYTES
         + MAX_SERVICES_PER_RECORD * SERVICE_ID_MAX_BYTES
-        == MAX_NODE_RECORD_BODY_BYTES
+        == MAX_NODE_RECORD_FIELDS_BYTES
 );
 
 const fn row(
@@ -250,11 +298,7 @@ impl WireMessage for DiscoveryMessage {
                     out,
                     write_record,
                 )?;
-                check_unique(
-                    records,
-                    |record| &record.body.node_id,
-                    "unique record node ids",
-                )
+                check_unique_authors(records)
             }
             Self::GetServices(query) => {
                 write_wanted(&query.wanted_services, MAX_GET_SERVICES_WANTED, out)
@@ -316,11 +360,7 @@ impl WireMessage for DiscoveryMessage {
                     "record count",
                     read_record,
                 )?;
-                check_unique(
-                    &records,
-                    |record| &record.body.node_id,
-                    "unique record node ids",
-                )?;
+                check_unique_authors(&records)?;
                 Self::Peers { records }
             }
             MSG_DISCOVERY_GET_SERVICES => Self::GetServices(GetServices {
@@ -410,6 +450,17 @@ fn check_unique<T, K: PartialEq>(
         }
     }
     Ok(())
+}
+
+/// Reject a list in which two records have the same author. A node id is the
+/// hash of its key list, so two authors are the same exactly when their key
+/// lists are equal.
+fn check_unique_authors(records: &[ZakuraNodeRecord]) -> Result<(), WireError> {
+    check_unique(
+        records,
+        |record| &record.body.keys,
+        "unique record node ids",
+    )
 }
 
 // Every list bound fits the `u16` count. Widening u16 to usize is lossless.
@@ -505,8 +556,23 @@ fn read_list<'a, T>(
     Ok(items)
 }
 
+/// Reads a record author's key list: a count byte, then that many entries.
+///
+/// Only a malformed list fails here. A list with no key this release can
+/// check still decodes, so its record is dropped later without blaming the
+/// peer that relayed it.
+fn read_key_list(reader: &mut BoundedReader<'_>) -> Result<NodeKeyList, WireError> {
+    const ITEM: &str = "record key list";
+    let [count] = reader.array::<1>(ITEM)?;
+    let entries = reader.bytes(usize::from(count) * NODE_KEY_ENTRY_BYTES, ITEM)?;
+    let mut bytes = Vec::with_capacity(1 + entries.len());
+    bytes.push(count);
+    bytes.extend_from_slice(entries);
+    NodeKeyList::decode(&bytes).map_err(|_| WireError::OutOfRange(ITEM))
+}
+
 fn read_node_id(reader: &mut BoundedReader<'_>, item: &'static str) -> Result<NodeId, WireError> {
-    NodeId::from_bytes(&reader.array(item)?).map_err(|_| WireError::OutOfRange(item))
+    Ok(NodeId::from_bytes(&reader.array(item)?))
 }
 
 /// Write a request's wanted list, whose service ids are unique.
@@ -577,7 +643,7 @@ fn write_record(record: &ZakuraNodeRecord, out: &mut Vec<u8>) -> Result<(), Wire
 /// Write a record body's canonical bytes, which its signature covers. The
 /// caller has checked the body with `validate_record_body_bounds`.
 pub(super) fn write_record_body(body: &ZakuraNodeRecordBody, out: &mut Vec<u8>) {
-    out.extend_from_slice(body.node_id.as_bytes());
+    out.extend_from_slice(&body.keys.encode());
     write_count(body.direct_addrs.len(), out);
     for addr in &body.direct_addrs {
         write_socket_addr(addr, out);
@@ -611,14 +677,19 @@ pub(super) fn record_len(record: &ZakuraNodeRecord) -> usize {
         .iter()
         .map(|service| 2 + service.as_str().len())
         .sum();
-    4 + RECORD_BODY_FIXED_BYTES + addrs + services + body.extensions.len() + SIGNATURE_BYTES
+    4 + body.keys.encoded_len()
+        + RECORD_BODY_FIELDS_BYTES
+        + addrs
+        + services
+        + body.extensions.len()
+        + SIGNATURE_BYTES
 }
 
 fn read_record(reader: &mut BoundedReader<'_>) -> Result<ZakuraNodeRecord, WireError> {
     let body_len = read_u32(reader, "record body length")?;
     let body_len = usize::try_from(body_len)
         .ok()
-        .filter(|&len| (RECORD_BODY_FIXED_BYTES..=MAX_NODE_RECORD_BODY_BYTES).contains(&len))
+        .filter(|&len| (RECORD_BODY_MIN_BYTES..=MAX_NODE_RECORD_BODY_BYTES).contains(&len))
         .ok_or(WireError::OutOfRange("record body length"))?;
     let mut body = BoundedReader::new(reader.bytes(body_len, "record body")?);
     let body = read_record_body(&mut body)?;
@@ -628,7 +699,7 @@ fn read_record(reader: &mut BoundedReader<'_>) -> Result<ZakuraNodeRecord, WireE
 
 /// Read a whole record body: the fixed fields, then the extension area.
 fn read_record_body(reader: &mut BoundedReader<'_>) -> Result<ZakuraNodeRecordBody, WireError> {
-    let node_id = read_node_id(reader, "record node id")?;
+    let keys = read_key_list(reader)?;
     let direct_addrs = read_list(
         reader,
         MAX_DIRECT_ADDRS_PER_RECORD,
@@ -656,7 +727,7 @@ fn read_record_body(reader: &mut BoundedReader<'_>) -> Result<ZakuraNodeRecordBo
     // Every byte after the fixed fields is the signed extension area.
     let extensions = reader.take_remaining().to_vec();
     Ok(ZakuraNodeRecordBody {
-        node_id,
+        keys,
         direct_addrs,
         services,
         zakura_protocol_min,
@@ -745,4 +816,152 @@ fn read_envelope(reader: &mut BoundedReader<'_>) -> Result<ServiceSummaryEnvelop
     };
     check_envelope(&envelope)?;
     Ok(envelope)
+}
+
+/// The header of an encoded discovery book file: a tag and a format version.
+const PERSISTED_BOOK_MAGIC: &[u8; 8] = b"ZKDBOOK\x01";
+
+/// The book file holds at most this many signed records plus their dial history.
+pub(super) const MAX_PERSISTED_DISCOVERY_ENTRIES: usize = 256;
+
+/// Maximum bytes for a record, optional source, timestamps, two address lists,
+/// and failure count. Each optional value has a one-byte presence tag.
+const MAX_PERSISTED_ENTRY_BYTES: usize = MAX_NODE_RECORD_BYTES
+    + (1 + NODE_ID_BYTES)
+    + 8
+    + 2 * (1 + 8)
+    + 2 * (2 + MAX_DIRECT_ADDRS_PER_RECORD * SOCKET_ADDR_V6_BYTES)
+    + 4;
+
+/// Header and entry count followed by the largest possible entries.
+pub(super) const MAX_BOOK_FILE_BYTES: usize =
+    PERSISTED_BOOK_MAGIC.len() + 2 + MAX_PERSISTED_DISCOVERY_ENTRIES * MAX_PERSISTED_ENTRY_BYTES;
+
+/// Encodes at most `max_entries` discovery book entries for the local book
+/// file. Each record keeps its wire encoding, so a loaded record carries the
+/// exact bytes its signature covers.
+pub(crate) fn encode_persisted_entries(
+    entries: &[ZakuraDiscoveryPersistedEntry],
+    max_entries: usize,
+) -> Result<Vec<u8>, WireError> {
+    let max_entries = max_entries.min(usize::from(u16::MAX));
+    if entries.len() > max_entries {
+        return Err(WireError::CountOutOfRange {
+            // Widening usize to u64 is lossless on supported targets.
+            count: entries.len() as u64,
+            min: 0,
+            max: max_entries,
+        });
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(PERSISTED_BOOK_MAGIC);
+    write_count(entries.len(), &mut out);
+    for entry in entries {
+        write_record(&entry.record, &mut out)?;
+        match entry.source {
+            Some(source) => {
+                out.push(1);
+                out.extend_from_slice(source.as_bytes());
+            }
+            None => out.push(0),
+        }
+        out.extend_from_slice(&entry.last_seen.to_le_bytes());
+        write_optional_u64(entry.last_dial_attempt, &mut out);
+        write_optional_u64(entry.last_success, &mut out);
+        for addrs in [&entry.confirmed_addrs, &entry.dialed_addrs] {
+            write_list(addrs, MAX_DIRECT_ADDRS_PER_RECORD, &mut out, |addr, out| {
+                write_socket_addr(addr, out);
+                Ok(())
+            })?;
+        }
+        out.extend_from_slice(&entry.failure_count.to_le_bytes());
+    }
+    Ok(out)
+}
+
+/// Decodes a local discovery book file holding at most `max_entries` entries.
+///
+/// Decoding checks only the encoding. The caller re-imports every entry
+/// through the book, which verifies each record before it can be dialed.
+pub(crate) fn decode_persisted_entries(
+    bytes: &[u8],
+    max_entries: usize,
+) -> Result<Vec<ZakuraDiscoveryPersistedEntry>, WireError> {
+    let mut reader = BoundedReader::new(bytes);
+    if reader.array::<8>("discovery book header")? != *PERSISTED_BOOK_MAGIC {
+        return Err(WireError::OutOfRange("discovery book header"));
+    }
+    read_list(
+        &mut reader,
+        max_entries,
+        NODE_RECORD_MIN_BYTES,
+        "discovery book entry count",
+        read_persisted_entry,
+    )
+    .and_then(|entries| {
+        if reader.remaining() == 0 {
+            Ok(entries)
+        } else {
+            Err(WireError::TrailingBytes)
+        }
+    })
+}
+
+fn read_persisted_entry(
+    reader: &mut BoundedReader<'_>,
+) -> Result<ZakuraDiscoveryPersistedEntry, WireError> {
+    let record = read_record(reader)?;
+    let source = match reader.array::<1>("entry source flag")? {
+        [0] => None,
+        [1] => Some(read_node_id(reader, "entry source")?),
+        _ => return Err(WireError::OutOfRange("entry source flag")),
+    };
+    let last_seen = read_u64(reader, "entry last seen")?;
+    let last_dial_attempt = read_optional_u64(reader, "entry last dial attempt")?;
+    let last_success = read_optional_u64(reader, "entry last success")?;
+    let mut read_addrs = |what| {
+        read_list(
+            reader,
+            MAX_DIRECT_ADDRS_PER_RECORD,
+            SOCKET_ADDR_V4_BYTES,
+            what,
+            read_socket_addr,
+        )
+    };
+    let confirmed_addrs = read_addrs("entry confirmed address count")?;
+    let dialed_addrs = read_addrs("entry dialed address count")?;
+    let failure_count = read_u32(reader, "entry failure count")?;
+    Ok(ZakuraDiscoveryPersistedEntry {
+        record,
+        source,
+        // Only configuration can grant static trust. The file has no such field.
+        is_static: false,
+        last_seen,
+        last_dial_attempt,
+        last_success,
+        confirmed_addrs,
+        dialed_addrs,
+        failure_count,
+    })
+}
+
+fn write_optional_u64(value: Option<u64>, out: &mut Vec<u8>) {
+    match value {
+        Some(value) => {
+            out.push(1);
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        None => out.push(0),
+    }
+}
+
+fn read_optional_u64(
+    reader: &mut BoundedReader<'_>,
+    item: &'static str,
+) -> Result<Option<u64>, WireError> {
+    match reader.array::<1>(item)? {
+        [0] => Ok(None),
+        [1] => Ok(Some(read_u64(reader, item)?)),
+        _ => Err(WireError::OutOfRange(item)),
+    }
 }

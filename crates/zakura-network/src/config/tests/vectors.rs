@@ -3,6 +3,7 @@
 use std::{
     fs,
     net::{IpAddr, SocketAddr},
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex,
@@ -22,11 +23,13 @@ use zakura_chain::{
 use crate::{
     config::zakura_listens_on_loopback_with_non_loopback_bootstrap_peers,
     config::zakura_secret_key_file_path,
+    config::{UnstableZakuraIdentityError, ZakuraSecretKeyError},
     constants::{
         INBOUND_PEER_LIMIT_MULTIPLIER, OUTBOUND_PEER_LIMIT_DIVISOR, OUTBOUND_PEER_LIMIT_MULTIPLIER,
     },
     zakura::{
-        ZakuraLocalLimits, DEFAULT_HS_RANGE, DEFAULT_TESTNET_ZAKURA_BOOTSTRAP_PEERS,
+        retired_seed_replacements, ZakuraConfig, ZakuraLocalLimits, DEFAULT_HS_RANGE,
+        DEFAULT_MAINNET_ZAKURA_BOOTSTRAP_PEERS, DEFAULT_TESTNET_ZAKURA_BOOTSTRAP_PEERS,
         DEFAULT_ZAKURA_BOOTSTRAP_PEERS, DEFAULT_ZAKURA_BUDGETED_CONNECTIONS,
         DEFAULT_ZAKURA_LISTEN_ADDR, DEFAULT_ZAKURA_MAX_CONNS_PER_IP,
     },
@@ -1331,6 +1334,32 @@ fn zakura_bootstrap_peers_parse_in_nested_config() {
     assert_eq!(config.zakura.message_rate_per_second, 5);
 }
 
+/// Config load checks the budget without `tx-relay`, which zakurad turns off
+/// with the classic pool, so a budget that funds the floor only without it
+/// still loads.
+#[test]
+fn zakura_peer_memory_budget_at_load_leaves_out_tx_relay() {
+    let _init_guard = zakura_test::init();
+
+    // One 256 MiB socket queue, 32 handshakes of 64 MiB, and Mainnet's floor
+    // of 17 connections of 142,599,875 bytes, which is 16 with `tx-relay`'s
+    // 4,259,840 bytes added to each.
+    let config: Config = toml::from_str(
+        r#"
+        p2p_stack = "dual"
+
+        [zakura]
+        peer_memory_budget_bytes = 4840116979
+        "#,
+    )
+    .expect("the budget funds the floor without tx-relay");
+    assert!(config.zakura.tx_relay.enabled);
+    assert!(config
+        .zakura
+        .budgeted_max_connections(&config.network)
+        .is_err());
+}
+
 #[test]
 fn zakura_peer_memory_budget_lowers_or_refuses_at_load() {
     let _init_guard = zakura_test::init();
@@ -1358,12 +1387,12 @@ fn zakura_peer_memory_budget_lowers_or_refuses_at_load() {
         r#"
         [zakura]
         max_connections = 256
-        peer_memory_budget_bytes = 38751881472
+        peer_memory_budget_bytes = 40012006144
         "#,
     )
     .unwrap();
     // One 256 MiB socket queue, 32 handshakes of 64 MiB, and 256 admitted
-    // connections of 141,937,353 bytes.
+    // connections of 146,859,715 bytes.
     assert_eq!(
         config.zakura.budgeted_max_connections(&config.network),
         Ok(256)
@@ -1391,7 +1420,7 @@ fn zakura_peer_memory_budget_lowers_or_refuses_at_load() {
             bind.max_inbound_connections,
             bind.max_closing_connections
         ),
-        (124, 8, Some(93), 248)
+        (134, 8, Some(103), 268)
     );
 
     // With a 1 GiB receive window, the handshake headroom alone exceeds the
@@ -1786,7 +1815,9 @@ fn zakura_secret_key_text_forms_keep_their_node_id() {
     // RFC 8032 §7.1 test 1: the seed and the public key it derives.
     const SEED_HEX: &str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
     const SEED_BASE32: &str = "TVQ3DHPP7VNGBOUEJL2JF3BMYRCETRLJPMZGSGLQHOWAGHFOP5QA";
-    const NODE_ID: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+    // The node ID of the key list that holds that public key, `d75a98...511a`,
+    // and the fingerprint of the ML-DSA-65 key the same seed derives.
+    const NODE_ID: &str = "12ffc5e1bb88a852797a9b981b411a1b6a87f73aa3758e967d3c0d2bada0cddd";
 
     let key_dir = tempfile::tempdir().expect("failed to create temp key dir");
     let key_file = key_dir.path().join("mainnet.zakura-iroh-secret-key");
@@ -1820,6 +1851,150 @@ fn zakura_secret_key_text_forms_keep_their_node_id() {
         load_or_generate_zakura_secret_key(&fresh_file).public(),
         fresh.public()
     );
+}
+
+/// A config whose key file is under `identity_dir`, and that key file's path.
+fn config_with_identity_dir(identity_dir: &Path) -> (Config, PathBuf) {
+    let config = Config {
+        identity_dir: identity_dir.to_path_buf(),
+        zakura_node_secret_key: None,
+        ..Config::default()
+    };
+    let key_file = zakura_secret_key_file_path(&config.identity_dir, &config.network);
+    (config, key_file)
+}
+
+/// A node with no key file yet gets one, and then starts with that key.
+#[test]
+fn stable_identity_check_saves_a_first_key() {
+    let _init_guard = zakura_test::init();
+    let dir = tempfile::tempdir().expect("failed to create temp key dir");
+    let (mut config, key_file) = config_with_identity_dir(dir.path());
+
+    config
+        .pin_stable_zakura_identity()
+        .expect("a new key can be saved to an empty directory");
+
+    let saved = fs::read_to_string(&key_file).expect("the check wrote the key file");
+    let started_with = config.zakura_secret_key().expect("the saved key loads");
+    assert_eq!(started_with.to_hex(), saved);
+
+    // A fresh startup loads the same file.
+    let (mut config, _) = config_with_identity_dir(dir.path());
+    config
+        .pin_stable_zakura_identity()
+        .expect("an existing key file is stable");
+    assert_eq!(fs::read_to_string(&key_file).expect("read key file"), saved);
+}
+
+/// Two initializers that both observed a missing key must use the first installed key.
+#[test]
+fn first_key_creation_preserves_a_concurrent_winner() {
+    let dir = tempfile::tempdir().expect("create identity directory");
+    let (_, path) = config_with_identity_dir(dir.path());
+    let first =
+        crate::config::create_zakura_secret_key(&path, crate::config::FirstKeyWrite::NoReplace)
+            .expect("first key is installed");
+    let second =
+        crate::config::create_zakura_secret_key(&path, crate::config::FirstKeyWrite::NoReplace)
+            .expect("existing key is loaded");
+    assert_eq!(first.public(), second.public());
+}
+
+/// A key file that cannot be parsed or read is an error, and is left as it is.
+#[test]
+fn stable_identity_check_refuses_a_broken_key_file_and_keeps_it() {
+    let _init_guard = zakura_test::init();
+
+    let dir = tempfile::tempdir().expect("failed to create temp key dir");
+    let (mut config, key_file) = config_with_identity_dir(dir.path());
+    fs::write(&key_file, "not a key").expect("write a broken key file");
+    assert!(matches!(
+        config.pin_stable_zakura_identity(),
+        Err(UnstableZakuraIdentityError::Unparsable { path }) if path == key_file,
+    ));
+    assert_eq!(
+        fs::read_to_string(&key_file).expect("read key file"),
+        "not a key",
+    );
+
+    // A directory in the key file's place cannot be read as a key.
+    let dir = tempfile::tempdir().expect("failed to create temp key dir");
+    let (mut config, key_file) = config_with_identity_dir(dir.path());
+    fs::create_dir(&key_file).expect("create a directory in the key file's place");
+    assert!(matches!(
+        config.pin_stable_zakura_identity(),
+        Err(UnstableZakuraIdentityError::Unreadable { path, .. }) if path == key_file,
+    ));
+    assert!(key_file.is_dir());
+}
+
+/// A node that cannot save its first key would change identity on every start.
+#[cfg(unix)]
+#[test]
+fn stable_identity_check_refuses_a_key_it_cannot_save() {
+    let _init_guard = zakura_test::init();
+    let dir = tempfile::tempdir().expect("failed to create temp key dir");
+    // The identity directory is a link to nowhere: it holds no key file, and
+    // it cannot be created.
+    let blocked = dir.path().join("identity");
+    std::os::unix::fs::symlink(dir.path().join("missing"), &blocked)
+        .expect("create the dangling link");
+    let (mut config, key_file) = config_with_identity_dir(&blocked);
+
+    assert!(matches!(
+        config.pin_stable_zakura_identity(),
+        Err(UnstableZakuraIdentityError::NotSaved { path, .. }) if path == key_file,
+    ));
+}
+
+/// A key file that is a link to a missing file is not replaced with a new key.
+#[cfg(unix)]
+#[test]
+fn stable_identity_check_refuses_a_key_file_link_with_no_target() {
+    let _init_guard = zakura_test::init();
+    let dir = tempfile::tempdir().expect("failed to create temp key dir");
+    let (mut config, key_file) = config_with_identity_dir(dir.path());
+    std::os::unix::fs::symlink(dir.path().join("missing"), &key_file)
+        .expect("create the dangling link");
+
+    assert!(matches!(
+        config.pin_stable_zakura_identity(),
+        Err(UnstableZakuraIdentityError::Unreadable { path, .. }) if path == key_file,
+    ));
+    assert!(key_file.is_symlink());
+    assert!(!dir.path().join("missing").exists());
+}
+
+/// A configured key is stable when it parses, and no key file is written for it.
+#[test]
+fn stable_identity_check_accepts_a_configured_key() {
+    let _init_guard = zakura_test::init();
+    let dir = tempfile::tempdir().expect("failed to create temp key dir");
+    let (file_config, key_file) = config_with_identity_dir(dir.path());
+
+    let configured = "01".repeat(32);
+    let mut config = Config {
+        identity_dir: file_config.identity_dir.clone(),
+        ..toml::from_str(&format!("zakura_node_secret_key = '{configured}'"))
+            .expect("valid configured key parses")
+    };
+    config
+        .pin_stable_zakura_identity()
+        .expect("a valid configured key is stable");
+    assert!(!key_file.exists());
+
+    let mut config = Config {
+        identity_dir: file_config.identity_dir,
+        ..toml::from_str("zakura_node_secret_key = 'not a key'")
+            .expect("the key is only parsed when it is used")
+    };
+    assert!(matches!(
+        config.pin_stable_zakura_identity(),
+        Err(UnstableZakuraIdentityError::Configured(
+            ZakuraSecretKeyError::InvalidConfigured
+        )),
+    ));
 }
 
 #[test]
@@ -2093,6 +2268,48 @@ fn unconditional_peers_parse_pinned_dns_names_and_roundtrip() {
     // Mainnet runs only the legacy stack by default.
     toml::from_str::<Config>(&format!("unconditional_peers = ['{pinned}']"))
         .expect_err("a pin needs both stacks");
+}
+
+/// The discovery sequence file a release from before key lists wrote, named
+/// after the node's key, is renamed to the node ID's name once.
+#[test]
+fn legacy_discovery_sequence_file_moves_to_the_node_id_name_once() {
+    let _init_guard = zakura_test::init();
+
+    let identity_dir = tempfile::tempdir().expect("failed to create temp identity dir");
+    let config = Config {
+        identity_dir: identity_dir.path().to_owned(),
+        ..Config::default()
+    };
+    let secret_key = zakura_quic::NodeSecretKey::from_bytes(&[7; 32]);
+    let (key, node_id) = (secret_key.public_key(), secret_key.public());
+    let legacy = identity_dir.path().join(format!(
+        "{}.{key}.zakura-discovery-sequence",
+        config.network.lowercase_name()
+    ));
+    let current = config.zakura_discovery_sequence_file(&node_id);
+    assert_ne!(legacy, current);
+
+    // A node that never wrote a sequence file has nothing to move.
+    config.move_legacy_zakura_discovery_sequence_file(&key, &node_id);
+    assert!(!current.exists());
+
+    fs::write(&legacy, "41\n").expect("write the older release's file");
+    config.move_legacy_zakura_discovery_sequence_file(&key, &node_id);
+    assert!(!legacy.exists());
+    assert_eq!(
+        fs::read_to_string(&current).expect("read moved file"),
+        "41\n"
+    );
+
+    // A file under the old name never replaces the one the node now writes.
+    fs::write(&legacy, "7\n").expect("write a stale file under the old name");
+    config.move_legacy_zakura_discovery_sequence_file(&key, &node_id);
+    assert_eq!(
+        fs::read_to_string(&current).expect("read kept file"),
+        "41\n"
+    );
+    assert!(legacy.exists());
 }
 
 /// A node ID can only pin a DNS name with a port, and must be a valid node ID.
@@ -2808,4 +3025,185 @@ trace_peer_names = { "not-an-ip" = "us-0" }
 "#,
     )
     .is_err());
+}
+
+#[test]
+fn block_download_score_and_hedge_is_off_by_default_and_rejects_unknown_keys() {
+    let _init_guard = zakura_test::init();
+
+    assert!(!Config::default().block_download_score_and_hedge.enabled);
+    let config: Config = toml::from_str("").expect("an empty config parses");
+    assert!(!config.block_download_score_and_hedge.enabled);
+
+    let config: Config = toml::from_str("[block_download_score_and_hedge]\nenabled = true")
+        .expect("the setting parses");
+    assert!(config.block_download_score_and_hedge.enabled);
+    let roundtrip: Config = toml::from_str(&toml::to_string(&config).expect("config serializes"))
+        .expect("serialized config parses");
+    assert_eq!(
+        roundtrip.block_download_score_and_hedge,
+        config.block_download_score_and_hedge
+    );
+
+    assert!(
+        toml::from_str::<Config>("[block_download_score_and_hedge]\nenabeld = true").is_err(),
+        "a misspelled key is rejected"
+    );
+}
+
+/// The p2p-v2/3 Mainnet defaults, as configs written then spell them out.
+const RETIRED_MAINNET_DEFAULTS: [&str; 9] = [
+    "1398f62c6d1a457c51ba6a4b5f3dbd2f69fca93216218dc8997e416bd17d93ca@165.22.54.66:8234",
+    "fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618@104.131.184.123:8234",
+    "9ec67ad6834bc2ca0d659c240e042d3446c37cabcc092b527d459c87d938b4a4@159.65.183.89:8234",
+    "bd3dc5d2a3d44c6bf90e364bf446231dbf9737e38a562ccf9e91ea631ea59b22@143.244.184.176:8234",
+    "14ab98fa0c4b07d40119e1dbc9f3c36d20c8f226ae5ba4216218a2034f148e57@159.203.38.10:8234",
+    "681d21b18644cd82ec13256a97f92bec1fff815683ef6f65dc7c993f098a4fe5@64.227.44.93:8234",
+    "058b3f20dc9bef7bb447f94d7663d793cfbc036720f97e52d7f13661b21818e1@161.35.156.226:8234",
+    "291323d78eb7186c3fa225ef5e305e95363e0ef06d42dca91bd4ef0254aed1ae@139.59.64.115:8234",
+    "85e425233a68697d4be91dd5d542305a8a327cd06d992d53c0913cef2fa75084@168.144.173.250:8234",
+];
+
+/// The p2p-v2/3 Testnet defaults.
+const RETIRED_TESTNET_DEFAULTS: [&str; 3] = [
+    "57ad39fad4f0bca46cf1ea831772a99d5027b372fef2be5a0ea68e1b5bb4da49@167.99.103.111:8234",
+    "2bbb907b5d90598ef49f2e637066586b311a64587479be6ed43e8388587fcd2a@164.92.209.78:8234",
+    "50999835f48f4a048c0e9042e5332844c9673943d7fab1f7e993bae698c27ea3@206.189.148.0:8234",
+];
+
+/// Replaces `entry` as the only entry of a list.
+fn replace_one(entry: &str) -> Option<String> {
+    retired_seed_replacements(&[entry]).remove(0)
+}
+
+/// Each seed's old default entry becomes its current default entry, on both networks,
+/// and a current entry is left alone.
+#[test]
+fn retired_default_entries_map_onto_the_current_defaults() {
+    let old = RETIRED_MAINNET_DEFAULTS
+        .iter()
+        .chain(&RETIRED_TESTNET_DEFAULTS);
+    let current = DEFAULT_MAINNET_ZAKURA_BOOTSTRAP_PEERS
+        .iter()
+        .chain(DEFAULT_TESTNET_ZAKURA_BOOTSTRAP_PEERS);
+
+    for (old, current) in old.zip(current) {
+        assert_eq!(replace_one(old).as_deref(), Some(*current), "{old}");
+        assert_eq!(replace_one(current), None, "{current}");
+    }
+}
+
+#[test]
+fn only_the_version_3_seed_pin_is_migrated() {
+    let protocol_4_seed =
+        "a5f148b592404c5fcdc27f06919681c1dceddb274336abf5c91e70780471bc12@165.22.54.66:8234";
+    assert_eq!(replace_one(protocol_4_seed), None);
+}
+
+#[test]
+fn replace_retired_seed_node_id_keeps_the_written_address() {
+    let (retired, _) = RETIRED_MAINNET_DEFAULTS[0].split_once('@').unwrap();
+    let (current, _) = DEFAULT_MAINNET_ZAKURA_BOOTSTRAP_PEERS[0]
+        .split_once('@')
+        .unwrap();
+
+    assert_eq!(
+        replace_one(&format!("{retired}@192.0.2.7:9000")),
+        Some(format!("{current}@192.0.2.7:9000")),
+    );
+    assert_eq!(
+        replace_one(&format!("{}@192.0.2.7:9000", retired.to_uppercase())),
+        Some(format!("{current}@192.0.2.7:9000")),
+        "node IDs compare as values, not as text",
+    );
+
+    for untouched in [
+        format!("{}@192.0.2.7:9000", "ab".repeat(32)),
+        retired.to_string(),
+        "not-a-node-id@192.0.2.7:9000".to_string(),
+    ] {
+        assert_eq!(replace_one(&untouched), None, "{untouched}");
+    }
+}
+
+#[test]
+fn replace_retired_seed_node_ids_reports_each_replacement() {
+    let other = format!("{}@192.0.2.9:8234", "cd".repeat(32));
+    let mut zakura = ZakuraConfig {
+        bootstrap_peers: vec![
+            RETIRED_MAINNET_DEFAULTS[2].to_string(),
+            other.clone(),
+            RETIRED_TESTNET_DEFAULTS[1].to_string(),
+        ],
+        ..ZakuraConfig::default()
+    };
+
+    let replaced = zakura.replace_retired_seed_node_ids();
+
+    let expected = vec![
+        DEFAULT_MAINNET_ZAKURA_BOOTSTRAP_PEERS[2].to_string(),
+        other,
+        DEFAULT_TESTNET_ZAKURA_BOOTSTRAP_PEERS[1].to_string(),
+    ];
+    assert_eq!(zakura.bootstrap_peers, expected);
+    assert_eq!(
+        replaced,
+        vec![
+            (RETIRED_MAINNET_DEFAULTS[2].to_string(), expected[0].clone()),
+            (RETIRED_TESTNET_DEFAULTS[1].to_string(), expected[2].clone()),
+        ]
+    );
+    assert!(
+        zakura.replace_retired_seed_node_ids().is_empty(),
+        "a second pass finds nothing"
+    );
+}
+
+/// A generated config spells out the Mainnet defaults, possibly by their retired IDs. On
+/// Testnet that list still counts as the implicit default, so the node gets the Testnet
+/// seeds. On Mainnet it is kept as written, so the startup replacement reports it.
+#[test]
+fn retired_mainnet_defaults_follow_the_network() {
+    let peers = RETIRED_MAINNET_DEFAULTS
+        .iter()
+        .map(|entry| format!("'{entry}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let parse = |network: &str| -> Config {
+        toml::from_str(&format!(
+            "network = '{network}'\n[zakura]\nbootstrap_peers = [{peers}]"
+        ))
+        .expect("config with retired default seeds parses")
+    };
+
+    assert_eq!(
+        parse("Testnet").zakura.bootstrap_peers,
+        default_testnet_zakura_bootstrap_peers()
+    );
+    assert_eq!(
+        parse("Mainnet").zakura.bootstrap_peers,
+        RETIRED_MAINNET_DEFAULTS.map(String::from)
+    );
+}
+
+/// A list that already names a seed by its current ID keeps the seed's retired entry, so
+/// the two never join into one wider bootstrap dial.
+#[test]
+fn retired_entry_is_kept_when_the_current_id_is_listed() {
+    let (retired, _) = RETIRED_MAINNET_DEFAULTS[0].split_once('@').unwrap();
+    let (current, _) = DEFAULT_MAINNET_ZAKURA_BOOTSTRAP_PEERS[0]
+        .split_once('@')
+        .unwrap();
+    let other_seed = RETIRED_MAINNET_DEFAULTS[1];
+    let retired_entry = format!("{retired}@192.0.2.1:8234");
+    let current_entry = format!("{current}@192.0.2.2:8234");
+
+    assert_eq!(
+        retired_seed_replacements(&[&retired_entry, &current_entry, other_seed]),
+        vec![
+            None,
+            None,
+            Some(DEFAULT_MAINNET_ZAKURA_BOOTSTRAP_PEERS[1].to_string())
+        ],
+    );
 }

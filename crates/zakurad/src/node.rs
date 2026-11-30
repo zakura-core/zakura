@@ -103,6 +103,7 @@ mod tests {
 
     use super::*;
     use tokio::time::timeout;
+    use zakura_chain::parameters::Network;
     use zakura_network::zakura::{Peer, Service, Stream, ZakuraConnId, ZakuraPeerId};
 
     #[derive(Debug)]
@@ -182,5 +183,85 @@ mod tests {
         .await
         .expect("dropping the node future releases its Zakura endpoint");
         drop(socket);
+    }
+
+    /// A Regtest node that joins only through v2 `bootstrap_peers` and asks no legacy peer.
+    fn regtest_node_config(
+        p2p_stack: zakura_network::P2pStack,
+        identity_dir: &std::path::Path,
+        bootstrap_peers: Vec<String>,
+    ) -> ZakuradConfig {
+        let native_socket = UdpSocket::bind("127.0.0.1:0").expect("test UDP port is available");
+        let native_addr = native_socket
+            .local_addr()
+            .expect("test UDP socket has an address");
+        drop(native_socket);
+
+        let mut config = ZakuradConfig::default();
+        config.network.network = Network::new_regtest(Default::default());
+        config.network.listen_addr = "127.0.0.1:0".parse().expect("valid test address");
+        config.network.p2p_stack = p2p_stack;
+        config.network.initial_mainnet_peers.clear();
+        config.network.initial_testnet_peers.clear();
+        config.network.cache_dir = zakura_network::CacheDir::disabled();
+        config.network.identity_dir = identity_dir.to_owned();
+        config.network.zakura.listen_addr = Some(native_addr);
+        config.network.zakura.bootstrap_peers = bootstrap_peers;
+        config.state = zakura_state::Config::ephemeral();
+        config
+    }
+
+    /// Starts `config` on the current `LocalSet`, because the node future is not `Send`,
+    /// and returns its services once every initial task runs.
+    async fn start_node(
+        config: ZakuradConfig,
+        shutdown: CancellationToken,
+    ) -> (tokio::task::JoinHandle<Result<(), Report>>, NodeServices) {
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let node = tokio::task::spawn_local(run_with_services_ready(
+            config,
+            Vec::new(),
+            shutdown,
+            ready_tx,
+        ));
+        match timeout(Duration::from_secs(60), ready_rx).await {
+            Ok(Ok(services)) => (node, services),
+            Ok(Err(_)) => panic!(
+                "node exited before it finished starting: {:?}",
+                node.await.expect("node task does not panic")
+            ),
+            Err(_) => panic!("node did not finish starting in time"),
+        }
+    }
+
+    async fn stop_node(
+        node: tokio::task::JoinHandle<Result<(), Report>>,
+        shutdown: CancellationToken,
+    ) {
+        shutdown.cancel();
+        timeout(Duration::from_secs(60), node)
+            .await
+            .expect("node stops in time")
+            .expect("node task does not panic")
+            .expect("node stops without an error");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_zakura_only_node_finishes_starting() {
+        let _guard = zakura_test::init();
+        let identity_dir = tempfile::tempdir().expect("temporary identity directory is created");
+        let config = regtest_node_config(
+            zakura_network::P2pStack::Zakura,
+            identity_dir.path(),
+            Vec::new(),
+        );
+
+        let shutdown = CancellationToken::new();
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (node, _services) = start_node(config, shutdown.clone()).await;
+                stop_node(node, shutdown).await;
+            })
+            .await;
     }
 }

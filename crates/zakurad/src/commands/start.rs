@@ -1263,23 +1263,27 @@ impl StartCmd {
             warn!("error setting up the transaction verifier with a handle to the mempool service");
         };
 
-        info!("fully initializing inbound peer request handler");
-        // Fully start the inbound service as soon as possible
-        let setup_data = InboundSetupData {
-            address_book: address_book.clone(),
-            block_download_peer_set: peer_set.clone(),
-            block_verifier: block_verifier_router.clone(),
-            mempool: mempool.clone(),
-            state: state.clone(),
-            latest_chain_tip: latest_chain_tip.clone(),
-            network: config.network.network.clone(),
-            misbehavior,
-        };
-        setup_tx
-            .send(setup_data)
-            .map_err(|_| eyre!("could not send setup data to inbound service"))?;
-        // And give it time to clear its queue
-        tokio::task::yield_now().await;
+        // Only legacy TCP peers send requests to the inbound service. A `zakura`-only node
+        // has none, so the network drops the service and nothing receives its setup data.
+        if config.network.legacy_p2p() {
+            info!("fully initializing inbound peer request handler");
+            // Fully start the inbound service as soon as possible
+            let setup_data = InboundSetupData {
+                address_book: address_book.clone(),
+                block_download_peer_set: peer_set.clone(),
+                block_verifier: block_verifier_router.clone(),
+                mempool: mempool.clone(),
+                state: state.clone(),
+                latest_chain_tip: latest_chain_tip.clone(),
+                network: config.network.network.clone(),
+                misbehavior,
+            };
+            setup_tx
+                .send(setup_data)
+                .map_err(|_| eyre!("could not send setup data to inbound service"))?;
+            // And give it time to clear its queue
+            tokio::task::yield_now().await;
+        }
 
         // Create a channel to send mined blocks to the gossip task
         let submit_block_channel = EarlyMinedBlockChannel::new();

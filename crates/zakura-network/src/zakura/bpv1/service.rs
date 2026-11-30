@@ -361,7 +361,7 @@ impl SharedNode {
 
     fn apply_block_input(self: &Arc<Self>, input: BlockInput) {
         let step = self.change_table(|table| {
-            let step = table.step(Instant::now(), input);
+            let step = step_block_table(table, &*self.fallback, Instant::now(), input);
             metrics::gauge!("zakura.p2p.bpv1.pending_meta.count")
                 .set(table.pending_meta_len() as f64);
             metrics::gauge!("zakura.p2p.bpv1.path.entries").set(table.paths().len() as f64);
@@ -501,18 +501,10 @@ impl SharedNode {
                 // Blocks close only for `HeaderMeta` rows 3 and 4, read on data.
                 self.protocol_close(&peer, session_gen, BPV1_DATA_KIND, row);
             }
-            BlockOutput::ClaimBody { block_id, deadline } => {
-                let installed = self.fallback.claim(block_id, deadline);
-                tracing::debug!(target: "bpv1_stage", %block_id, installed, "body_claim_installed");
-            }
-            BlockOutput::ExtendBodyClaim { block_id, deadline } => {
-                let extended = self.fallback.extend(block_id, deadline);
-                tracing::debug!(target: "bpv1_stage", %block_id, extended, "body_claim_extended");
-            }
-            BlockOutput::ReleaseBodyClaim { block_id, reason } => {
-                let released = self.fallback.release(block_id, reason);
-                tracing::debug!(target: "bpv1_stage", %block_id, ?reason, released,
-                    "body_claim_released");
+            BlockOutput::ClaimBody { .. }
+            | BlockOutput::ExtendBodyClaim { .. }
+            | BlockOutput::ReleaseBodyClaim { .. } => {
+                unreachable!("step_block_table applies body-claim outputs under the table lock")
             }
             BlockOutput::StartStripeJob {
                 work_id,
@@ -1137,6 +1129,7 @@ impl Service for Bpv1Service {
             if let Some(prev) = sessions.insert(peer_node, live) {
                 prev.cancel.cancel();
             }
+            self.node.fallback.set_peer_live(peer_node, true);
             (session_gen, snapshot)
         };
 
@@ -1180,6 +1173,7 @@ impl Service for Bpv1Service {
             if let Some(sess) = sessions.remove(&peer_node) {
                 sess.cancel.cancel();
             }
+            self.node.fallback.set_peer_live(peer_node, false);
         }
     }
 }
@@ -1305,7 +1299,9 @@ async fn run_bpv1_driver(
                             let peer_states =
                                 sessions.values().map(|s| *lock(&s.snapshot)).collect();
                             node.change_table(|table| {
-                                table.step(
+                                step_block_table(
+                                    table,
+                                    &*node.fallback,
                                     Instant::now(),
                                     BlockInput::SessionEnded {
                                         peer: peer_node,
@@ -1336,7 +1332,10 @@ async fn run_bpv1_driver(
                     for (peer, live) in sessions.iter() {
                         if let Some(load) = &live.load {
                             let estimate = conn_load_to_path_estimate(&load.borrow());
-                            out.push(table.step(
+                            // New round trips change the grace.
+                            out.push(step_block_table(
+                                table,
+                                &*node.fallback,
                                 now,
                                 BlockInput::PathObserved {
                                     peer: *peer,
@@ -2253,6 +2252,7 @@ async fn run_peer_routine(
             .is_some_and(|s| s.conn_id == conn_id && s.session_gen == session_gen)
         {
             sessions.remove(&peer_node);
+            node.fallback.set_peer_live(peer_node, false);
         }
     }
     // `SessionEnded` releases every claim and pending push of this session,
@@ -2656,9 +2656,108 @@ fn record_proposer_event(event: &ProposerEvent) {
     }
 }
 
+/// Runs one `table` transition at `now` and applies its effects on the
+/// shared body claims before the caller unlocks `table`.
+///
+/// Publishes the window first, because native block sync and header sync read
+/// it when they react to a header. Then applies the step's claims, extensions
+/// and releases in order, and returns the step without them. Several tasks
+/// step `table`, and each runs the rest of its outputs after unlocking. The
+/// shared claims know an entry only by its hash, so a claim or release run
+/// after unlocking could land after a later step's claim or release of the
+/// same hash.
+fn step_block_table(
+    table: &mut BlockTable,
+    fallback: &dyn BlockFallbackPort,
+    now: Instant,
+    input: BlockInput,
+) -> BlockStep {
+    let mut step = table.step(now, input);
+    if let Some(window) = table.take_window_change() {
+        fallback.publish_window(window);
+    }
+    step.outputs.retain(|output| match *output {
+        BlockOutput::ClaimBody { block_id, deadline } => {
+            let installed = fallback.claim(block_id, deadline);
+            tracing::debug!(target: "bpv1_stage", %block_id, installed, "body_claim_installed");
+            false
+        }
+        BlockOutput::ExtendBodyClaim { block_id, deadline } => {
+            let extended = fallback.extend(block_id, deadline);
+            tracing::debug!(target: "bpv1_stage", %block_id, extended, "body_claim_extended");
+            false
+        }
+        BlockOutput::ReleaseBodyClaim { block_id, reason } => {
+            let released = fallback.release(block_id, reason);
+            tracing::debug!(target: "bpv1_stage", %block_id, ?reason, released,
+                "body_claim_released");
+            false
+        }
+        _ => true,
+    });
+    step
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Several tasks step the block table and run the rest of each step's
+    /// outputs after unlocking it, in any order. The shared claims still
+    /// follow the table's step order, so a later copy of an ended admission's
+    /// metadata never takes the body back from native block sync.
+    #[test]
+    fn body_claims_follow_the_block_table_step_order() {
+        use super::super::{
+            blocks::{BlockConfig, HeaderAdmissionResult},
+            test_support::{admit_work, make_envelope, node_id, TEST_TIP_HASH},
+        };
+        use zakura_node_services::body_claims::SharedBodyClaims;
+
+        let claims = SharedBodyClaims::new();
+        let t0 = Instant::now();
+        let h = block::Hash([0xC3; 32]);
+        let coding = Profile::TINY.derive_coding(64, 2).unwrap();
+        let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+        let mut step = |input| step_block_table(&mut table, &claims, t0, input);
+        step(BlockInput::TipHeight {
+            height: 9,
+            hash: TEST_TIP_HASH,
+        });
+        let meta = |from: u8| BlockInput::MetaReceived {
+            envelope: make_envelope(h, coding, [0x5A; 32], node_id(from)),
+            from_peer: node_id(from),
+            session_gen: 1,
+        };
+
+        let first = step(meta(1));
+        assert!(claims.is_claimed(h, t0), "the claim precedes the header");
+        let ended = step(BlockInput::HeaderAdmitted {
+            work_id: admit_work(&first),
+            result: HeaderAdmissionResult::LocalError,
+        });
+        assert!(!claims.is_claimed(h, t0), "the ended admission released it");
+        let retry = step(meta(2));
+        assert!(
+            !claims.is_claimed(h, t0),
+            "native block sync keeps a released body"
+        );
+
+        // The shell runs `retry` before `ended` here, as a task that unlocked
+        // later can. Neither carries a claim output to reorder.
+        for output in retry.outputs.iter().chain(&ended.outputs) {
+            assert!(
+                !matches!(
+                    output,
+                    BlockOutput::ClaimBody { .. }
+                        | BlockOutput::ExtendBodyClaim { .. }
+                        | BlockOutput::ReleaseBodyClaim { .. }
+                ),
+                "{output:?} ran under the table lock"
+            );
+        }
+        assert!(!claims.is_claimed(h, t0));
+    }
 
     #[test]
     fn custom_service_starts_with_the_endpoint_node_id() {

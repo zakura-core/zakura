@@ -120,7 +120,53 @@ enter the existing consensus block-validation path.
 
 A node MUST keep at most one submission of a block in that path at a time. Its
 body claim keeps native block sync off the block from admission until the
-reconstruction deadline. Assembly extends a live claim until a verdict or the
+reconstruction deadline. The node MUST install the claim before it submits the
+header to header admission. Native block sync requests the bodies of the
+headers that header admission publishes, so a later claim can lose that race.
+Metadata that leaves admission without a block slot releases the claim, and
+native block sync then fetches the body at once. Metadata whose parent
+headerchain lacks also releases the claim while it waits, but native block
+sync cannot fetch that body either, and the retry claims it again. Metadata
+that the node refuses to keep waiting releases the claim like any other exit.
+After any other release but the block's commitment to the chain, no later copy
+claims the body while the block stays in BPv1's window, so metadata that BPv1
+keeps rejecting cannot keep native block sync off the block. BPv1 can still
+deliver the block without a claim. While BPv1's window holds no height, as
+while the node catches up, no metadata claims a body.
+
+When native block sync learns a header before BPv1 claims its body, and the
+height lies in BPv1's window (section 2) while BPv1 has a live session, native
+block sync reserves the body for the metadata grace: `2 ×` the median path RTT
+plus `META_GRACE_FLOOR`, at most `META_GRACE_MAX`. `HeaderMeta` that arrives
+in the grace turns the reservation into the claim. A reservation holds native
+block sync only while the header's height lies in the window, because header
+sync reserves at the height that a peer's status names. Asked about a height
+outside the window, the node ends the reservation. Native block sync
+reserves each block at most once, and never reserves a block that it saw
+claimed, so BPv1 delays a body by at most one grace before its claim, and never
+after a release. A release for any reason but the block's commitment to the
+chain marks the block, so a later request is never reserved. A mark stays until
+the window moves above the window's top when the node last saw the block, so a
+peer's height never ends a mark early. The node remembers at most 1,024 such
+blocks, and reserves nothing new at that cap. A block that the cap leaves
+unmarked still stops reservations at or below the window's top until the
+window moves above it. The node also remembers at most 1,024 released blocks,
+and a release that the cap leaves unrecorded stops every claim until the window
+moves above the window's top at that release. A request that native
+block sync started before any claim or reservation runs to completion. Removing
+an expired claim or reservation wakes every holder whose timer waited on it.
+Header sync and native block sync both reserve, so a new claim or reservation
+that expires before every other entry wakes every holder too.
+
+A peer with a live BPv1 session sends `HeaderMeta`, which carries the header,
+for each block it admits. So header sync MUST NOT fetch a header in BPv1's
+window from that peer while a claim or reservation on the header's hash is
+live. Header sync's first wait takes the same once-per-hash reservation as
+native block sync, so the header and its body share one grace. Header sync
+fetches the header when the claim is released or the reservation expires. It
+fetches a header from a peer without BPv1 at once.
+
+Assembly extends a live claim until a verdict or the
 verification deadline, which starts at the first submission. It never renews an
 expired claim, because block sync may already fetch the body. When the
 verification deadline passes, the node MUST use the existing block-download
@@ -1578,6 +1624,7 @@ registry.
 | Parameter | Reference value | Meaning and authority |
 | --- | --- | --- |
 | Stall interval; `STALL_BACKOFF` | `SLOW_X` × one part's estimated arrival (decision-22); 2.0 | Recovery; the reconstruction deadline is the only bound (decision-17). |
+| Metadata grace; `META_GRACE_FLOOR`; `META_GRACE_MAX` | `2 ×` median path RTT + `META_GRACE_FLOOR`, at most `META_GRACE_MAX`; 250 ms; 1 s | How long native block sync reserves a body in BPv1's window for its `HeaderMeta`. One round trip for the header and one for the metadata. A peer can delay its packets to raise its measured RTT, so the grace stops at `META_GRACE_MAX`. |
 | Reconstruction deadline | 15 s | Monotonic from metadata admission. |
 | Verification deadline | 120 s | Monotonic from the first verifier submission. The verifier's wait for another delivery's pending commit. |
 | Retention after completion | 5 s, extended until every neighbour reports `BlockDone`, within a 60 s bound | Experimental. |

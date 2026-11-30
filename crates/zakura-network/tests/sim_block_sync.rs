@@ -654,7 +654,8 @@ fn fixture_block(height: u32) -> Arc<block::Block> {
         | Transaction::V3 { inputs, .. }
         | Transaction::V4 { inputs, .. }
         | Transaction::V5 { inputs, .. }
-        | Transaction::V6 { inputs, .. } => &mut inputs[0],
+        | Transaction::V6 { inputs, .. }
+        | Transaction::V7 { inputs, .. } => &mut inputs[0],
     };
     let transparent::Input::Coinbase {
         height: coinbase_height,

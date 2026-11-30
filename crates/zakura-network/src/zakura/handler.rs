@@ -256,10 +256,8 @@ const LEGACY_RESPONSE_REQUEST_ID_BYTES: usize = 8;
 const LEGACY_RESPONSE_CHUNK_HEADER_BYTES: usize = LEGACY_RESPONSE_REQUEST_ID_BYTES + 1;
 const LEGACY_COMPACT_SIZE_PREFIX_BYTES: usize = 9;
 const LEGACY_BLOCK_HASH_BYTES: usize = 32;
-const LEGACY_INVENTORY_HASH_BYTES: usize = 36;
 /// A witnessed transaction's inventory entry: a type code and two 32-byte hashes.
 const LEGACY_WTX_INVENTORY_BYTES: usize = 68;
-const LEGACY_RESPONSE_MAX_FRAMES_PER_ITEM: usize = 8;
 const _: () = assert!(LEGACY_GOSSIP_STREAM_KIND == super::legacy_gossip::ZAKURA_STREAM_GOSSIP);
 const _: () =
     assert!(LEGACY_REQUEST_STREAM_KIND == super::legacy_gossip::ZAKURA_STREAM_LEGACY_REQUESTS);
@@ -317,6 +315,14 @@ pub struct ZakuraConfig {
     /// Native bootstrap uses direct addresses only because relays and discovery
     /// are disabled for Zakura v1. Each entry must contain the peer's 32-byte
     /// node id and a directly reachable socket address.
+    ///
+    /// An ordinary node dials at most two of these peers, only while it has
+    /// few outbound peers of its own, and closes those connections once it
+    /// has enough. A node that finds its own ID in the list is a seed and
+    /// keeps every other entry connected. So a private fleet stays a full mesh
+    /// when every node gets the same list, itself included. If each node lists
+    /// only the others, each keeps two, and the fleet can split into groups
+    /// that stay apart until a connection drops or a node restarts.
     ///
     /// An entry can still name a default seed by its p2p-v2/3 node ID, which
     /// [`replace_retired_seed_node_ids`](Self::replace_retired_seed_node_ids)
@@ -1040,6 +1046,9 @@ pub struct ZakuraEndpoint {
     /// that ended on a mismatch. No upgrade dial starts for a hint inside its
     /// floor (zakura-quic DIAL-5). See [`upgrade_hint`].
     upgrade_alpn_floors: Arc<StdMutex<HashMap<NodeAddr, Instant>>>,
+    /// The bootstrap peers' configured node IDs, which the candidate dialer
+    /// never dials. See [`Self::set_seed_ids`].
+    seed_ids: Arc<StdMutex<Arc<HashSet<NodeId>>>>,
 }
 
 #[derive(Debug)]
@@ -1316,6 +1325,38 @@ impl ZakuraEndpoint {
         ZakuraUpgradeDialStart::Started
     }
 
+    /// Sets the bootstrap peers' configured node IDs, so the candidate dialer
+    /// leaves seeds to the bootstrap dialer. The bootstrap dialer sets them
+    /// once, before it starts.
+    pub(crate) fn set_seed_ids(&self, node_ids: HashSet<NodeId>) {
+        *self
+            .seed_ids
+            .lock()
+            .expect("Zakura seed ID mutex is never poisoned") = Arc::new(node_ids);
+    }
+
+    /// Returns the bootstrap peers' configured node IDs.
+    pub(crate) fn seed_ids(&self) -> Arc<HashSet<NodeId>> {
+        self.seed_ids
+            .lock()
+            .expect("Zakura seed ID mutex is never poisoned")
+            .clone()
+    }
+
+    /// Returns a token for one new connection's lifetime, which the handler's
+    /// shutdown also cancels. A bootstrap dial serves its connection under
+    /// one ([`NativeDialKind::Bootstrap`]), so cancelling it closes that
+    /// connection and no other.
+    pub(crate) fn connection_token(&self) -> CancellationToken {
+        self.handler.shutdown.child_token()
+    }
+
+    /// The address attempts a dial to `node_addr` would claim transport slots
+    /// for at once, as [`QuicEndpoint::dial_attempt_count`] counts them.
+    pub(crate) fn dial_attempt_count(&self, node_addr: &NodeAddr) -> usize {
+        self.quic.dial_attempt_count(node_addr)
+    }
+
     /// Starts `hint`'s ALPN-mismatch floor, and drops the floors that ended.
     fn hold_upgrade_alpn_floor(&self, hint: NodeAddr) {
         let now = Instant::now();
@@ -1399,6 +1440,11 @@ impl ZakuraEndpoint {
         self.quic.discovery_capacity()
     }
 
+    /// Transport room for an ordinary replacement after one established connection leaves.
+    pub(crate) fn discovery_replacement_address_capacity(&self) -> usize {
+        self.quic.discovery_replacement_capacity()
+    }
+
     /// Select preferred gateways within this endpoint's funded extra capacity.
     pub fn publish_gateway_ranking(&self, ranking: impl IntoIterator<Item = super::RankedGateway>) {
         self.handler.publish_gateway_ranking(ranking);
@@ -1447,14 +1493,22 @@ impl ZakuraEndpoint {
     }
 
     /// How many dials discovery can start now: the handler's free ordinary
-    /// connection slots, which leave the places held for preferred gateways.
+    /// connection slots, which leave the places held for preferred gateways,
+    /// and no more than bring the ordinary outbound slots to
+    /// `outbound_target`. Inbound slots don't count against the target.
     /// Each dial holds one slot from its start, or fails as a local limit
     /// without one.
-    pub(crate) fn discovery_dial_permits(&self, ordinary_cap: usize) -> usize {
-        self.supervisor
-            .ip_slots
-            .counts()
-            .free_ordinary_connections(ordinary_cap.min(self.handler.limits.max_connections))
+    pub(crate) fn discovery_dial_permits(
+        &self,
+        ordinary_cap: usize,
+        outbound_target: usize,
+    ) -> usize {
+        let split = self.supervisor.ip_slots.counts().slot_split();
+        let ordinary_outbound = split.ordinary.saturating_sub(split.ordinary_inbound);
+        ordinary_cap
+            .min(self.handler.limits.max_connections)
+            .saturating_sub(split.ordinary)
+            .min(outbound_target.saturating_sub(ordinary_outbound))
     }
 
     /// How many dials to preferred gateways can start now: every free
@@ -1552,6 +1606,7 @@ impl ZakuraEndpoint {
             block_sync_actions: None,
             upgrade_dials: Arc::new(StdMutex::new(HashMap::new())),
             upgrade_alpn_floors: Arc::new(StdMutex::new(HashMap::new())),
+            seed_ids: Arc::default(),
         }
     }
 
@@ -1613,6 +1668,7 @@ impl ZakuraEndpoint {
                 .map(|actions| Arc::new(AsyncMutex::new(Some(actions)))),
             upgrade_dials: Arc::new(StdMutex::new(HashMap::new())),
             upgrade_alpn_floors: Arc::new(StdMutex::new(HashMap::new())),
+            seed_ids: Arc::default(),
         }
     }
 }
@@ -1897,7 +1953,19 @@ struct ZakuraPeerConnectionEntry {
     disconnect_token: CancellationToken,
     /// The connection's close outcome, which a tampered body records.
     close_cause: CloseCause,
+    /// Who opened the connection.
+    direction: ServicePeerDirection,
     registered_at: Instant,
+}
+
+/// A registered connection this node dialed. See
+/// [`ZakuraSupervisorHandle::outbound_peers`].
+#[derive(Debug)]
+pub(crate) struct OutboundPeer {
+    pub(crate) peer_id: ZakuraPeerId,
+    /// The [`admission_host`] the connection is charged to, if its IP is known.
+    pub(crate) host: Option<IpAddr>,
+    pub(crate) registered_at: Instant,
 }
 
 impl ZakuraSupervisorState {
@@ -2103,6 +2171,7 @@ impl ZakuraSupervisorHandle {
                 handle,
                 CancellationToken::new(),
                 CloseCause::new(),
+                ServicePeerDirection::Inbound,
                 super::ZAKURA_CAP_LEGACY_GOSSIP,
             )
             .await;
@@ -2333,6 +2402,25 @@ impl ZakuraSupervisorHandle {
         }
     }
 
+    /// Returns the registered connections this node dialed, leaving out
+    /// those whose disconnect has been requested.
+    pub(crate) async fn outbound_peers(&self) -> Vec<OutboundPeer> {
+        let state = self.inner.lock().await;
+        state
+            .active_by_peer
+            .iter()
+            .filter(|(_, entry)| {
+                entry.direction == ServicePeerDirection::Outbound
+                    && !entry.disconnect_token.is_cancelled()
+            })
+            .map(|(peer_id, entry)| OutboundPeer {
+                peer_id: peer_id.clone(),
+                host: state.host(entry.conn_id),
+                registered_at: entry.registered_at,
+            })
+            .collect()
+    }
+
     /// Registers the authenticated connection of `peer_id`, whose handshake
     /// also proved the node IDs `proven_earlier` that the peer had before it
     /// added keys (zakura-quic TLS-7).
@@ -2347,6 +2435,7 @@ impl ZakuraSupervisorHandle {
         outbound_handle: ZakuraPeerHandle,
         disconnect_token: CancellationToken,
         close_cause: CloseCause,
+        direction: ServicePeerDirection,
         _accepted_capabilities: u64,
     ) -> ZakuraRegistration {
         // Discovery matches the registered IP against advertised addresses,
@@ -2397,6 +2486,7 @@ impl ZakuraSupervisorHandle {
                     outbound_handle,
                     disconnect_token,
                     close_cause,
+                    direction,
                     registered_at: Instant::now(),
                 };
                 // The replaced registration keeps its per-IP charge until its
@@ -2671,6 +2761,10 @@ struct ConnectionServeContext {
     control_handshake: Option<ControlHandshakeGuard>,
     /// Tells a reported dial how registration ended. See [`DialReport`].
     registration_report: Option<oneshot::Sender<DialRegistration>>,
+    /// The connection's cancellation token, when its dialer holds one (see
+    /// [`NativeDialKind::Bootstrap`]). Otherwise the connection gets a new
+    /// child of the handler's shutdown token.
+    connection_token: Option<CancellationToken>,
 }
 
 struct RegisteredConnectionServeContext {
@@ -3859,6 +3953,7 @@ impl ZakuraProtocolHandler {
                     conn,
                     control_handshake: Some(control_handshake),
                     registration_report: None,
+                    connection_token: None,
                 },
             )
             .await;
@@ -5291,7 +5386,7 @@ impl ZakuraProtocolHandler {
         connection: Connection,
         peer_id: ZakuraPeerId,
         remote_ip: Option<IpAddr>,
-        context: ConnectionServeContext,
+        mut context: ConnectionServeContext,
     ) -> Result<(), ZakuraHandlerError> {
         // Production endpoints are direct-only, so every admitted peer needs an IP slot.
         if remote_ip.is_none() {
@@ -5353,7 +5448,10 @@ impl ZakuraProtocolHandler {
             peer_id: peer_id.clone(),
             sender: outbound_tx,
         };
-        let connection_token = self.shutdown.child_token();
+        let connection_token = context
+            .connection_token
+            .take()
+            .unwrap_or_else(|| self.shutdown.child_token());
         // Every way the connection's token is cancelled reaches this hook, so
         // it's the one place a close with no recorded cause is decided.
         #[cfg(zakura_sim)]
@@ -5369,6 +5467,7 @@ impl ZakuraProtocolHandler {
                 outbound_handle,
                 connection_token.clone(),
                 close_cause.clone(),
+                context.direction,
                 context.accepted_capabilities,
             )
             .await;
@@ -6317,6 +6416,7 @@ async fn spawn_zakura_endpoint_inner(
         block_sync_actions,
         upgrade_dials: Arc::new(StdMutex::new(HashMap::new())),
         upgrade_alpn_floors: Arc::new(StdMutex::new(HashMap::new())),
+        seed_ids: Arc::default(),
     };
     let startup_shutdown = endpoint.background_shutdown_token().drop_guard();
 
@@ -6415,13 +6515,14 @@ async fn spawn_zakura_endpoint_inner(
         &config.zakura.bootstrap_peers,
     )
     .await;
-    // Track the maintained bootstrap redial tasks and the discovery candidate
-    // dialer under the endpoint shutdown owner so `ZakuraEndpoint::shutdown`
-    // drains them. Previously their handles were dropped, leaving detached loops
-    // that kept retrying dials against a torn-down router while holding endpoint
-    // clones past teardown.
+    // Track the bootstrap dialer and the discovery candidate dialer under the
+    // endpoint shutdown owner so `ZakuraEndpoint::shutdown` drains them.
+    // Previously their handles were dropped, leaving detached loops that kept
+    // retrying dials against a torn-down router while holding endpoint clones
+    // past teardown.
     for task in spawn_native_bootstrap_dialer(
         endpoint.clone(),
+        discovery.clone(),
         config.zakura.bootstrap_peers.clone(),
         limits.clone(),
     ) {
@@ -6544,7 +6645,10 @@ pub(crate) struct DialReport {
 
 /// Selects whether a native dial may use the transport's reserved capacity.
 pub(crate) enum NativeDialKind {
-    /// Bootstrap and maintained dials may use every live slot.
+    /// A bootstrap dial may use every live slot, and serves its connection
+    /// under `connection_token`, so the bootstrap dialer can close it.
+    Bootstrap { connection_token: CancellationToken },
+    /// Maintained dials, such as upgrade hand-offs, may use every live slot.
     Maintained,
     /// Discovery leaves room for an inbound connection and maintained dials.
     Discovery { ordinary_cap: usize },
@@ -6580,7 +6684,9 @@ pub(crate) async fn serve_reported_native_dial_connection(
 ) -> Result<(), ZakuraHandlerError> {
     let dialed = node_addr.id;
     let ordinary_cap = match kind {
-        NativeDialKind::Maintained => endpoint.handler.limits.max_connections,
+        NativeDialKind::Bootstrap { .. } | NativeDialKind::Maintained => {
+            endpoint.handler.limits.max_connections
+        }
         NativeDialKind::Discovery { ordinary_cap } => {
             ordinary_cap.min(endpoint.handler.limits.max_connections)
         }
@@ -6603,7 +6709,9 @@ pub(crate) async fn serve_reported_native_dial_connection(
     let offered: Vec<&[u8]> = alpns.iter().map(Vec::as_slice).collect();
     let dial = async {
         match kind {
-            NativeDialKind::Maintained => endpoint.quic.connect(node_addr, &offered).await,
+            NativeDialKind::Bootstrap { .. } | NativeDialKind::Maintained => {
+                endpoint.quic.connect(node_addr, &offered).await
+            }
             NativeDialKind::Discovery { .. } => {
                 endpoint.quic.connect_discovery(node_addr, &offered).await
             }
@@ -6775,6 +6883,10 @@ pub(crate) async fn serve_reported_native_dial_connection(
                 conn,
                 control_handshake: None,
                 registration_report,
+                connection_token: match kind {
+                    NativeDialKind::Bootstrap { connection_token } => Some(connection_token),
+                    NativeDialKind::Maintained | NativeDialKind::Discovery { .. } => None,
+                },
             },
         )
         .await
@@ -8078,8 +8190,10 @@ async fn write_outbound_request_frame_inner(
     flags: u16,
     payload: Vec<u8>,
 ) -> Result<ResponseFrames, OutboundRequestError> {
+    let inbound_frame_cap = inbound_frame_cap_for_stream(&limits, stream);
     // The legacy request stream validates responses with a legacy-message-specific budget.
-    let budget = LegacyResponseBudget::from_request(message_type, &payload, limits)?;
+    let budget =
+        LegacyResponseBudget::from_request(message_type, &payload, limits, inbound_frame_cap)?;
     // Fund the whole response before the stream opens. The read state's precheck
     // keeps each frame within this budget before the reader allocates its payload.
     let grant = resources
@@ -8092,7 +8206,6 @@ async fn write_outbound_request_frame_inner(
         .map_err(OutboundRequestError::Local)?
         .map_err(|error| OutboundRequestError::Local(Box::new(error)))?;
     let outbound_frame_cap = application_frame_cap(&limits, stream);
-    let inbound_frame_cap = inbound_frame_cap_for_stream(&limits, stream);
     let prelude = StreamPrelude {
         magic: STREAM_PRELUDE_MAGIC,
         stream_kind: stream.kind,
@@ -8199,10 +8312,15 @@ struct LegacyResponseBudget {
 }
 
 impl LegacyResponseBudget {
+    /// The budget for the response to a `message_type` request carrying
+    /// `payload`, under `limits`. `max_frame_bytes` is the frame cap the
+    /// responder chunks inventory under, which is the cap the requester
+    /// advertised in its prelude.
     fn from_request(
         message_type: u16,
         payload: &[u8],
         limits: ZakuraConnectionLimits,
+        max_frame_bytes: u32,
     ) -> Result<Self, OutboundRequestError> {
         let kind = match message_type {
             LEGACY_REQUEST_BLOCKS_BY_HASH => LegacyResponseKind::Blocks,
@@ -8225,19 +8343,30 @@ impl LegacyResponseBudget {
         let (max_items, max_frames, max_bytes) = match kind {
             LegacyResponseKind::Blocks | LegacyResponseKind::Transactions => {
                 let item_count = legacy_inventory_count(payload, kind)?;
+                // The responder splits each item into chunks that fit its frame cap,
+                // and one more frame can end the response.
+                let chunks_per_item = super::legacy_gossip::response_chunk_bytes(
+                    max_frame_bytes,
+                    limits.max_message_bytes,
+                )
+                .map_or(1, |chunk_bytes| max_message_bytes.div_ceil(chunk_bytes));
                 let max_frames = item_count
-                    .saturating_mul(LEGACY_RESPONSE_MAX_FRAMES_PER_ITEM)
-                    .saturating_add(1);
+                    .saturating_mul(chunks_per_item)
+                    .saturating_add(1)
+                    .min(super::legacy_gossip::LEGACY_RESPONSE_MAX_FRAMES);
                 let item_bytes = match kind {
                     LegacyResponseKind::Blocks => LEGACY_BLOCK_HASH_BYTES,
-                    LegacyResponseKind::Transactions => LEGACY_INVENTORY_HASH_BYTES,
+                    LegacyResponseKind::Transactions => LEGACY_WTX_INVENTORY_BYTES,
                     _ => unreachable!("matched inventory response kind"),
                 };
                 let missing_bytes = LEGACY_RESPONSE_REQUEST_ID_BYTES
                     .saturating_add(LEGACY_COMPACT_SIZE_PREFIX_BYTES)
                     .saturating_add(item_count.saturating_mul(item_bytes));
+                // Chunks retain their own headers in addition to each assembled item.
+                let chunk_headers = max_frames.saturating_mul(LEGACY_RESPONSE_CHUNK_HEADER_BYTES);
                 let max_bytes = item_count
                     .saturating_mul(max_message_bytes)
+                    .saturating_add(chunk_headers)
                     .saturating_add(missing_bytes)
                     .max(LEGACY_RESPONSE_CHUNK_HEADER_BYTES);
                 (item_count, max_frames, max_bytes)
@@ -8258,9 +8387,7 @@ impl LegacyResponseBudget {
             LegacyResponseKind::TransactionIds => {
                 let max_bytes = LEGACY_RESPONSE_REQUEST_ID_BYTES
                     .saturating_add(LEGACY_COMPACT_SIZE_PREFIX_BYTES)
-                    .saturating_add(
-                        max_inventory_items.saturating_mul(LEGACY_INVENTORY_HASH_BYTES),
-                    );
+                    .saturating_add(max_inventory_items.saturating_mul(LEGACY_WTX_INVENTORY_BYTES));
                 (max_inventory_items, 1, max_bytes)
             }
             LegacyResponseKind::Pong | LegacyResponseKind::Nil => {
@@ -8339,16 +8466,15 @@ impl LegacyResponseBudget {
             .saturating_add(LEGACY_RESPONSE_REQUEST_ID_BYTES)
             .saturating_add(LEGACY_COMPACT_SIZE_PREFIX_BYTES)
             .min(COMPAT_RESPONSE_MAX_AGGREGATE_BYTES);
-        let most_frames = COMPAT_RESPONSE_MAX_AGGREGATE_BYTES
-            / LEGACY_RESPONSE_CHUNK_HEADER_BYTES.saturating_add(1);
         let filled_frames =
             (COMPAT_RESPONSE_MAX_AGGREGATE_BYTES / chunk_bytes).saturating_add(self.max_items);
+        // The encoder stops at `LEGACY_RESPONSE_MAX_FRAMES`, however small the chunks.
         let frames = self
             .max_items
             .saturating_mul(chunks_per_item)
             .min(filled_frames)
-            .min(most_frames)
-            .saturating_add(1);
+            .saturating_add(1)
+            .min(super::legacy_gossip::LEGACY_RESPONSE_MAX_FRAMES);
         ResponseBound {
             // Widening usize to u64 is lossless on supported targets.
             bytes: payload_bytes
@@ -8429,8 +8555,12 @@ fn response_bound(
     if stream_kind != LEGACY_REQUEST_STREAM_KIND {
         return Some(underived);
     }
-    let Ok(budget) = LegacyResponseBudget::from_request(frame.message_type, &frame.payload, limits)
-    else {
+    let Ok(budget) = LegacyResponseBudget::from_request(
+        frame.message_type,
+        &frame.payload,
+        limits,
+        max_frame_bytes,
+    ) else {
         return Some(underived);
     };
     Some(budget.response_bound(max_frame_bytes)).filter(|bound| bound.bytes <= gate_bytes)
@@ -9355,6 +9485,7 @@ impl ZakuraHandlerError {
 #[cfg(all(test, not(zakura_sim)))]
 mod tests {
     mod admission_rate;
+    mod bootstrap_dial;
     mod bounded_decoding;
     mod cadence_park;
     pub(super) mod connection;
@@ -9980,6 +10111,49 @@ mod tests {
         NEXT_TEST_CONN_ID.fetch_add(1, Ordering::Relaxed)
     }
 
+    /// `outbound_peers` lists only the connections this node dialed, and
+    /// leaves out one whose disconnect was requested.
+    #[tokio::test]
+    async fn outbound_peers_lists_only_dialed_connections() {
+        let supervisor = ZakuraSupervisorHandle::new(4);
+        let register = |byte: u8, direction: ServicePeerDirection| {
+            let supervisor = supervisor.clone();
+            async move {
+                let peer = test_peer(byte);
+                let (outbound_tx, _outbound_rx) = mpsc::channel(1);
+                let token = CancellationToken::new();
+                supervisor
+                    .register(
+                        test_conn_id(),
+                        peer.clone(),
+                        &[],
+                        Some(IpAddr::from([203, 0, 113, byte])),
+                        [byte; TRANSCRIPT_HASH_BYTES],
+                        ZakuraPeerHandle::new_for_tests(peer.clone(), outbound_tx),
+                        token.clone(),
+                        CloseCause::new(),
+                        direction,
+                        ZAKURA_CAP_DISCOVERY,
+                    )
+                    .await;
+                (peer, token)
+            }
+        };
+        let (dialed, dialed_token) = register(1, ServicePeerDirection::Outbound).await;
+        register(2, ServicePeerDirection::Inbound).await;
+
+        let outbound = supervisor.outbound_peers().await;
+        assert_eq!(outbound.len(), 1);
+        assert_eq!(outbound[0].peer_id, dialed);
+        assert_eq!(outbound[0].host, Some(IpAddr::from([203, 0, 113, 1])));
+
+        dialed_token.cancel();
+        assert!(
+            supervisor.outbound_peers().await.is_empty(),
+            "a connection whose disconnect was requested is no longer listed"
+        );
+    }
+
     fn registered_conn_id(registration: ZakuraRegistration) -> ZakuraConnId {
         match registration {
             ZakuraRegistration::Registered { conn_id, .. } => conn_id,
@@ -10018,6 +10192,7 @@ mod tests {
                 ZakuraPeerHandle::new_for_tests(peer_id.clone(), outbound_tx),
                 CancellationToken::new(),
                 CloseCause::new(),
+                ServicePeerDirection::Inbound,
                 ZAKURA_CAP_LEGACY_GOSSIP,
             )
             .await;
@@ -10107,6 +10282,7 @@ mod tests {
                     ZakuraPeerHandle::new_for_tests(peer.clone(), outbound_tx),
                     CancellationToken::new(),
                     CloseCause::new(),
+                    ServicePeerDirection::Inbound,
                     ZAKURA_CAP_LEGACY_GOSSIP,
                 )
                 .await,
@@ -10150,6 +10326,7 @@ mod tests {
                     outbound_handle,
                     token,
                     CloseCause::new(),
+                    ServicePeerDirection::Inbound,
                     ZAKURA_CAP_LEGACY_GOSSIP | ZAKURA_CAP_HEADER_SYNC,
                 )
                 .await
@@ -10650,6 +10827,7 @@ mod tests {
                 outbound_handle,
                 disconnect_token,
                 CloseCause::new(),
+                ServicePeerDirection::Inbound,
                 ZAKURA_CAP_LEGACY_GOSSIP | ZAKURA_CAP_HEADER_SYNC,
             )
             .await;
@@ -10677,6 +10855,7 @@ mod tests {
                 outbound_handle,
                 disconnect_token,
                 CloseCause::new(),
+                ServicePeerDirection::Inbound,
                 ZAKURA_CAP_LEGACY_GOSSIP | ZAKURA_CAP_HEADER_SYNC,
             )
             .await
@@ -11761,6 +11940,7 @@ mod tests {
                     outbound_handle,
                     token,
                     CloseCause::new(),
+                    ServicePeerDirection::Inbound,
                     ZAKURA_CAP_LEGACY_GOSSIP | ZAKURA_CAP_HEADER_SYNC,
                 )
                 .await
@@ -11833,6 +12013,7 @@ mod tests {
                     outbound_handle,
                     token,
                     CloseCause::new(),
+                    ServicePeerDirection::Inbound,
                     ZAKURA_CAP_LEGACY_GOSSIP | ZAKURA_CAP_HEADER_SYNC,
                 )
                 .await
@@ -11897,6 +12078,7 @@ mod tests {
                     outbound_handle,
                     CancellationToken::new(),
                     CloseCause::new(),
+                    ServicePeerDirection::Inbound,
                     ZAKURA_CAP_DISCOVERY,
                 )
                 .await
@@ -11966,6 +12148,7 @@ mod tests {
                     outbound_handle,
                     token,
                     CloseCause::new(),
+                    ServicePeerDirection::Inbound,
                     ZAKURA_CAP_LEGACY_GOSSIP | ZAKURA_CAP_HEADER_SYNC,
                 )
                 .await
@@ -12178,6 +12361,7 @@ mod tests {
                     ZakuraPeerHandle::new_for_tests(peer.clone(), outbound),
                     replacement_cancel.clone(),
                     replacement_cause.clone(),
+                    ServicePeerDirection::Inbound,
                     ZAKURA_CAP_BLOCK_SYNC_REGULATED,
                 )
                 .await,
@@ -13542,8 +13726,13 @@ mod tests {
         // Legacy streams have no rows, but their request budget still rejects
         // a header before the peer supplies any payload bytes.
         let mut legacy = LegacyResponseReadState::new(
-            LegacyResponseBudget::from_request(LEGACY_REQUEST_PING, &[], test_connection_limits())
-                .unwrap(),
+            LegacyResponseBudget::from_request(
+                LEGACY_REQUEST_PING,
+                &[],
+                test_connection_limits(),
+                test_connection_limits().max_frame_bytes,
+            )
+            .unwrap(),
         );
         for (payload_len, expected) in [
             (9, FrameRejection::AboveReservation { bytes: 8 }),
@@ -14562,9 +14751,13 @@ mod tests {
 
         for (request, kind, response, requested) in cases {
             let request = request.encode_frame()?;
-            let budget =
-                LegacyResponseBudget::from_request(request.message_type, &request.payload, limits)
-                    .map_err(|error| -> BoxError { format!("{error:?}").into() })?;
+            let budget = LegacyResponseBudget::from_request(
+                request.message_type,
+                &request.payload,
+                limits,
+                limits.max_frame_bytes,
+            )
+            .map_err(|error| -> BoxError { format!("{error:?}").into() })?;
             let item_bytes = match kind {
                 LegacyRequestKind::Blocks => BLOCK_TESTNET_141042_BYTES.len(),
                 LegacyRequestKind::Transactions => transaction.size(),
@@ -14762,9 +14955,13 @@ mod tests {
         ];
         for (request, response) in cases {
             let request = request.encode_frame()?;
-            let budget =
-                LegacyResponseBudget::from_request(request.message_type, &request.payload, limits)
-                    .map_err(|error| -> BoxError { format!("{error:?}").into() })?;
+            let budget = LegacyResponseBudget::from_request(
+                request.message_type,
+                &request.payload,
+                limits,
+                limits.max_frame_bytes,
+            )
+            .map_err(|error| -> BoxError { format!("{error:?}").into() })?;
             let mut frames = LegacyResponseCodec::encode_response(
                 request_id,
                 response,
@@ -14803,6 +15000,7 @@ mod tests {
             request_frame.message_type,
             &request_frame.payload,
             limits,
+            limits.max_frame_bytes,
         )
         .map_err(|error| -> BoxError { format!("{error:?}").into() })?;
         let frames = LegacyResponseCodec::encode_response(
@@ -15020,9 +15218,13 @@ mod tests {
         let blocks = LegacyRequestFrame::BlocksByHash(vec![block_hash(7); max_items])
             .encode_frame()
             .expect("max-inventory blocks request encodes");
-        let blocks_budget =
-            LegacyResponseBudget::from_request(blocks.message_type, &blocks.payload, limits)
-                .expect("budget derives from a max-inventory blocks request");
+        let blocks_budget = LegacyResponseBudget::from_request(
+            blocks.message_type,
+            &blocks.payload,
+            limits,
+            limits.max_frame_bytes,
+        )
+        .expect("budget derives from a max-inventory blocks request");
         assert!(
             blocks_budget.max_bytes <= COMPAT_RESPONSE_MAX_AGGREGATE_BYTES,
             "BlocksByHash retained-frame budget {} must be clamped to the aggregate cap {}",
@@ -15034,8 +15236,13 @@ mod tests {
         let txs = LegacyRequestFrame::TransactionsById(vec![legacy_tx_id(7); max_items])
             .encode_frame()
             .expect("max-inventory transactions request encodes");
-        let txs_budget = LegacyResponseBudget::from_request(txs.message_type, &txs.payload, limits)
-            .expect("budget derives from a max-inventory transactions request");
+        let txs_budget = LegacyResponseBudget::from_request(
+            txs.message_type,
+            &txs.payload,
+            limits,
+            limits.max_frame_bytes,
+        )
+        .expect("budget derives from a max-inventory transactions request");
         assert!(
             txs_budget.max_bytes <= COMPAT_RESPONSE_MAX_AGGREGATE_BYTES,
             "TransactionsById retained-frame budget {} must be clamped to the aggregate cap {}",
@@ -15049,9 +15256,13 @@ mod tests {
         let small = LegacyRequestFrame::BlocksByHash(vec![block_hash(1)])
             .encode_frame()
             .expect("single-item blocks request encodes");
-        let small_budget =
-            LegacyResponseBudget::from_request(small.message_type, &small.payload, limits)
-                .expect("budget derives from a single-item blocks request");
+        let small_budget = LegacyResponseBudget::from_request(
+            small.message_type,
+            &small.payload,
+            limits,
+            limits.max_frame_bytes,
+        )
+        .expect("budget derives from a single-item blocks request");
         assert!(
             small_budget.max_bytes >= limits.max_message_bytes as usize,
             "a single-item request must still permit one full response message; budget was {}",
@@ -15105,8 +15316,13 @@ mod tests {
             .pop()
             .expect("a 501-hash list fits in one frame under the test limits");
             let mut state = LegacyResponseReadState::new(
-                LegacyResponseBudget::from_request(request.message_type, &request.payload, limits)
-                    .expect("a FindBlocks request has a known response kind"),
+                LegacyResponseBudget::from_request(
+                    request.message_type,
+                    &request.payload,
+                    limits,
+                    limits.max_frame_bytes,
+                )
+                .expect("a FindBlocks request has a known response kind"),
             );
 
             let result = state.validate_frame(request_id, frame.clone());
@@ -15132,8 +15348,13 @@ mod tests {
         .pop()
         .expect("a three-hash list fits in one frame under the test limits");
         let mut state = LegacyResponseReadState::new(
-            LegacyResponseBudget::from_request(request.message_type, &request.payload, limits)
-                .expect("a FindBlocks request has a known response kind"),
+            LegacyResponseBudget::from_request(
+                request.message_type,
+                &request.payload,
+                limits,
+                limits.max_frame_bytes,
+            )
+            .expect("a FindBlocks request has a known response kind"),
         );
         let result = state.validate_frame(request_id, frame.clone());
         assert!(
@@ -15163,6 +15384,7 @@ mod tests {
                     request_frame.message_type,
                     &request_frame.payload,
                     limits,
+                    limits.max_frame_bytes,
                 )
                 .expect("budget derives from request")
             };
@@ -15442,6 +15664,7 @@ mod tests {
                     outbound_handle,
                     CancellationToken::new(),
                     CloseCause::new(),
+                    ServicePeerDirection::Inbound,
                     ZAKURA_CAP_LEGACY_GOSSIP | ZAKURA_CAP_HEADER_SYNC,
                 )
                 .await
@@ -15624,6 +15847,7 @@ mod tests {
                 ZakuraPeerHandle::new_for_tests(peer, outbound_tx),
                 CancellationToken::new(),
                 CloseCause::new(),
+                ServicePeerDirection::Inbound,
                 ZAKURA_CAP_LEGACY_GOSSIP,
             )
             .await;
@@ -15785,6 +16009,7 @@ mod tests {
                 ZakuraPeerHandle::new_for_tests(peer.clone(), outbound_tx),
                 token,
                 CloseCause::new(),
+                ServicePeerDirection::Inbound,
                 ZAKURA_CAP_LEGACY_GOSSIP,
             )
             .await
@@ -16374,6 +16599,103 @@ mod tests {
         .await?;
 
         server_ep.shutdown().await;
+        Ok(())
+    }
+    /// A peer with a small negotiated frame cap can return a full-size block.
+    #[test]
+    fn small_frame_caps_accept_full_block_responses() -> Result<(), BoxError> {
+        use zakura_chain::serialization::ZcashSerialize;
+        let mut block = Block::zcash_deserialize(BLOCK_TESTNET_141042_BYTES.as_slice())?;
+        let size = block.zcash_serialize_to_vec()?.len();
+        let output = &mut Arc::make_mut(&mut block.transactions[0]).outputs_mut()[0];
+        let script_size = output.lock_script.as_raw_bytes().len() + 2_000_000 - size - 4;
+        output.lock_script = zakura_chain::transparent::Script::new(&vec![0; script_size]);
+        let block = Arc::new(block);
+        let request = LegacyRequestFrame::BlocksByHash(vec![block.hash()]).encode_frame()?;
+        let mut limits = test_connection_limits();
+        limits.max_frame_bytes = 64 * 1024;
+        limits.max_message_bytes = u32::try_from(block.zcash_serialize_to_vec()?.len())?;
+        assert_eq!(limits.max_message_bytes, 2_000_000);
+        let budget = LegacyResponseBudget::from_request(
+            request.message_type,
+            &request.payload,
+            limits,
+            limits.max_frame_bytes,
+        )
+        .map_err(|error| format!("{error:?}"))?;
+        let mut state = LegacyResponseReadState::new(budget);
+        let frames = LegacyResponseCodec::encode_response(
+            1,
+            Response::Blocks(vec![InventoryResponse::Available((block.into(), None))]),
+            limits.max_frame_bytes,
+            limits.max_message_bytes,
+        )?;
+        assert!(frames.len() > 9);
+        for frame in frames {
+            state
+                .validate_frame(1, frame)
+                .map_err(|error| format!("{error:?}"))?;
+        }
+        state.finish().map_err(|error| format!("{error:?}"))?;
+        Ok(())
+    }
+
+    /// An inventory response may take as many frames as the responder's chunks
+    /// for its items need, plus one, so an empty request allows a single frame.
+    #[test]
+    fn inventory_frame_allowance_follows_the_responder_chunking() -> Result<(), BoxError> {
+        let limits = test_connection_limits();
+        let allowance = |count: usize, frame_cap: u32| -> Result<usize, BoxError> {
+            let hashes = (0..count)
+                .map(|_| zakura_chain::block::Hash([7; 32]))
+                .collect();
+            let request = LegacyRequestFrame::BlocksByHash(hashes).encode_frame()?;
+            let budget = LegacyResponseBudget::from_request(
+                request.message_type,
+                &request.payload,
+                limits,
+                frame_cap,
+            )
+            .map_err(|error| format!("{error:?}"))?;
+            Ok(budget.max_frames)
+        };
+        assert_eq!(allowance(0, limits.max_frame_bytes)?, 1);
+        // A 2,000,000-byte block across 64 KiB frames needs 31 chunks.
+        assert!(allowance(1, 64 * 1024)? > 31);
+        assert_eq!(
+            allowance(
+                usize::try_from(MAX_TX_INV_IN_SENT_MESSAGE)?,
+                limits.max_frame_bytes
+            )?,
+            super::super::legacy_gossip::LEGACY_RESPONSE_MAX_FRAMES
+        );
+        Ok(())
+    }
+
+    /// The responder reserves output for no more frames than its encoder can
+    /// build, so a tiny negotiated frame cap doesn't inflate the reservation.
+    #[test]
+    fn tiny_frame_caps_reserve_at_most_the_encoder_frame_ceiling() -> Result<(), BoxError> {
+        let limits = test_connection_limits();
+        let request = LegacyRequestFrame::BlocksByHash(vec![zakura_chain::block::Hash([7; 32])])
+            .encode_frame()?;
+        let budget = LegacyResponseBudget::from_request(
+            request.message_type,
+            &request.payload,
+            limits,
+            limits.max_frame_bytes,
+        )
+        .map_err(|error| format!("{error:?}"))?;
+        // A 20-byte frame cap leaves three object bytes per chunk.
+        let reserved = budget.response_bound(20).bytes;
+        let most = COMPAT_RESPONSE_MAX_AGGREGATE_BYTES.saturating_add(
+            super::super::legacy_gossip::LEGACY_RESPONSE_MAX_FRAMES
+                .saturating_mul(RESPONSE_FRAME_OVERHEAD_BYTES),
+        );
+        assert!(
+            reserved <= u64::try_from(most)?,
+            "reserved {reserved} bytes"
+        );
         Ok(())
     }
 }

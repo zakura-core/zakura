@@ -872,6 +872,46 @@ async fn admitted_body_is_served_by_every_query(mode: Mode) {
     harness.verifier.expect_no_requests().await;
 }
 
+async fn legacy_announcer_is_sent_to_network_download_request(mode: Mode) {
+    let mut harness = active_pool(mode).await;
+    let sample = samples(1).remove(0);
+    let id = sample.transaction.id();
+    let addr = std::net::SocketAddr::from(([192, 0, 2, 1], 48233));
+
+    harness
+        .ask(Request::QueueFromPeer {
+            transactions: vec![id.into()],
+            source: QueueSource::LegacySocket(addr),
+        })
+        .await;
+    let fetch = harness
+        .peers
+        .expect_request(zn::Request::TransactionsByIdFrom {
+            ids: [id].into(),
+            source: zn::PeerSource::LegacySocket(addr.into()),
+        })
+        .await;
+    harness
+        .ask(Request::QueueFromPeer {
+            transactions: vec![id.into()],
+            source: legacy_peer(2),
+        })
+        .await;
+    fetch.respond(zn::Response::Transactions(vec![
+        zn::InventoryResponse::Available((sample.transaction.clone(), None)),
+    ]));
+    harness.verify(Ok(passed(&sample, Vec::new()))).await;
+    timeout(ANSWER_WAIT, async {
+        while !harness.ids().await.contains(&id) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the original download is admitted");
+    harness.peers.expect_no_requests().await;
+    harness.verifier.expect_no_requests().await;
+}
+
 async fn queued_id_is_fetched_then_verified(mode: Mode) {
     let mut harness = active_pool(mode).await;
     let sample = samples(1).remove(0);
@@ -1423,7 +1463,7 @@ async fn a_mined_id_frees_its_fetch_slot(mode: Mode) {
 /// An id a block mines while the pool is still fetching it is answered at
 /// the second stage as today's pool answers a cancelled task.
 async fn a_transaction_mined_while_it_is_brought_in_is_answered_as_cancelled(mode: Mode) {
-    let mut harness = pool(Config::default(), Peers::Silent, mode).await;
+    let mut harness = pool(Config::default(), Peers::Mock, mode).await;
     harness.activate().await;
     // Block 1 starts an upgrade, which resets today's pool.
     harness
@@ -1434,11 +1474,17 @@ async fn a_transaction_mined_while_it_is_brought_in_is_answered_as_cancelled(mod
         .next()
         .expect("block 2 has a transaction")
         .transaction;
-    // An id whose fetch never completes, from peers that never answer.
     let fetching = harness
         .queue_one(fetched.id())
         .await
         .expect("the id is queued");
+    // The pool fetches only after it checks that the id isn't mined, so
+    // waiting for the fetch keeps block 2 from landing before that check.
+    // The fetch is never answered.
+    let _unanswered = harness
+        .peers
+        .expect_request(zn::Request::TransactionsById([fetched.id()].into()))
+        .await;
 
     harness
         .commit(zakura_test::vectors::BLOCK_MAINNET_2_BYTES.as_slice())
@@ -1999,6 +2045,7 @@ both_pools!(
     empty_active_pool_answers_each_query_as_today,
     admitted_body_is_served_by_every_query,
     queued_id_is_fetched_then_verified,
+    legacy_announcer_is_sent_to_network_download_request,
     failed_fetch_answers_the_receiver_and_caches_nothing,
     failed_verification_is_answered_then_cached_for_the_tip,
     local_verifier_failures_are_not_cached,

@@ -471,7 +471,14 @@ fn best_header_moving_during_the_checks_retries_admission() {
             height: 11,
         },
     );
-    assert!(moved.outputs.is_empty(), "nothing is pending yet");
+    // The move raises `top` and wakes nothing.
+    assert!(
+        moved
+            .outputs
+            .iter()
+            .all(|output| matches!(output, BlockOutput::PublishTopRaised { .. })),
+        "nothing is pending yet"
+    );
 
     let retried = unknown_parent_checked(&mut table, now, &checking, UnknownParentVerdict::Park);
     assert_eq!(table.pending_meta_len(), 0);
@@ -958,6 +965,44 @@ fn duplicate_metadata_is_rejected_for_every_session_that_sent_it() {
         },
     );
     assert_eq!(rejected_sessions(&refused, old), both);
+    table.assert_invariants();
+}
+
+/// bpv1-21: `top` rises with the verified tip and the best header, and the
+/// table tells every session how far, which paces each session's
+/// dropped-metadata allowance. A move that leaves `top` where it is says
+/// nothing.
+#[test]
+fn a_rising_top_publishes_its_heights() {
+    let now = Instant::now();
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    let raised = |step: &BlockStep| -> Vec<u32> {
+        step.outputs
+            .iter()
+            .filter_map(|output| match output {
+                BlockOutput::PublishTopRaised { heights } => Some(*heights),
+                _ => None,
+            })
+            .collect()
+    };
+    let tip = BlockInput::TipHeight {
+        height: 100,
+        hash: TEST_TIP_HASH,
+    };
+    assert_eq!(raised(&table.step(now, tip)), [100]);
+    let best = block::Hash([0x24; 32]);
+    let header = BlockInput::ParentAdmitted {
+        hash: best,
+        height: 103,
+    };
+    assert_eq!(raised(&table.step(now, header.clone())), [3]);
+    // A verified tip below `top`, and the same best header again, move nothing.
+    let behind = BlockInput::TipHeight {
+        height: 101,
+        hash: block::Hash([0x25; 32]),
+    };
+    assert!(raised(&table.step(now, behind)).is_empty());
+    assert!(raised(&table.step(now, header)).is_empty());
     table.assert_invariants();
 }
 
@@ -1517,10 +1562,11 @@ fn bpv1_59_lying_and_empty_announcers_cannot_stop_honest_fetches() {
         mesh.connect(0, e, honest, honest, peer_cfg, honest_est, honest_est);
     }
     mesh.connect(1, 2, honest, honest, peer_cfg, honest_est, honest_est);
-    // The entry peers' data reaches the victims after the adversaries
-    // announce, so the victims pull before any holder push arrives.
+    // The entry peers' `HeaderMeta` leads their parts on the data stream. A
+    // slow link spaces the parts behind it, so the adversaries announce and
+    // the victims pull from them before most holder pushes arrive.
     let slow_data = LinkProfile {
-        data_delay: Duration::from_millis(150),
+        rate_bps: 2_000,
         ..honest
     };
     for victim in [3, 4] {
@@ -3506,6 +3552,141 @@ fn fix4_committed_fallback_block_frees_its_slot_without_eviction() {
     );
 }
 
+/// bpv1-57: block sync commits a block BPv1 still collects. BPv1 can no
+/// longer commit it, so it retires at once without faulting a peer: its
+/// pulls stop, its claim goes as `Committed`, it records a `Fallback`
+/// outcome, and the next block takes its slot without an eviction.
+#[test]
+fn bpv1_57_a_committed_collecting_block_retires_and_frees_its_slot() {
+    let mut cfg = BlockConfig::for_profile(Profile::TINY);
+    cfg.max_concurrent_blocks = 1;
+    let mut table = BlockTable::new(cfg);
+    let t0 = Instant::now();
+    let block_id = block::Hash([0xC3; 32]);
+    let encoded = encode_body(&Profile::TINY, &[0xC3; 128], 2).unwrap();
+    admit(&mut table, t0, block_id, encoded.coding, encoded.part_root);
+    insert(
+        &mut table,
+        t0,
+        block_id,
+        &encoded.parts[0],
+        node_id(2),
+        PartAuth::Want(1),
+    );
+
+    let step = table.step(t0, BlockInput::FallbackDone { block_id });
+    assert_eq!(table.block_phase(&block_id), Some(BlockPhase::Retired));
+    assert!(step.events.contains(&BlockEvent::Outcome {
+        block_id,
+        outcome: BlockOutcome::Fallback,
+    }));
+    assert!(step.outputs.iter().any(|o| matches!(
+        o,
+        BlockOutput::ReleaseBodyClaim {
+            reason: ClaimRelease::Committed,
+            ..
+        }
+    )));
+    assert!(!step
+        .outputs
+        .iter()
+        .any(|o| matches!(o, BlockOutput::ClosePeer { .. })));
+    let late = tick(
+        &mut table,
+        t0 + RECONSTRUCTION_DEADLINE,
+        &[pull_state(node_id(3))],
+    );
+    assert!(late.outputs.is_empty(), "a retired block pulls nothing");
+
+    let next = admit_block(
+        &mut table,
+        t0,
+        block::Hash([0xC4; 32]),
+        2,
+        encoded.coding,
+        encoded.part_root,
+    );
+    assert!(
+        !next
+            .events
+            .iter()
+            .any(|e| matches!(e, BlockEvent::Retired { .. })),
+        "admission evicts nothing"
+    );
+    table.assert_invariants();
+}
+
+/// bpv1-57: block sync commits a block while its metadata is in admission.
+/// No `FallbackDone` can reach a block the table does not hold yet, so the
+/// admission records it as retired, without fault and without collecting it.
+/// Every session then drops the block's later parts, and a later copy starts
+/// no new admission.
+#[test]
+fn bpv1_57_metadata_for_the_committed_tip_is_retired_at_admission() {
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    let t0 = Instant::now();
+    let block_id = block::Hash([0xC5; 32]);
+    let encoded = encode_body(&Profile::TINY, &[0xC5; 128], 2).unwrap();
+    let envelope = make_envelope(block_id, encoded.coding, encoded.part_root, node_id(1));
+    let received = receive(&mut table, t0, envelope.clone());
+    let admitted = header_result(
+        &mut table,
+        t0,
+        &received,
+        HeaderAdmissionResult::Admitted {
+            height: 1,
+            parent_hash: TEST_TIP_HASH,
+        },
+    );
+    table.step(
+        t0,
+        BlockInput::TipHeight {
+            height: 1,
+            hash: block_id,
+        },
+    );
+
+    let step = commitment_ok(&mut table, t0, &admitted);
+    assert_eq!(table.block_phase(&block_id), Some(BlockPhase::Retired));
+    assert!(step.outputs.iter().any(|o| matches!(
+        o,
+        BlockOutput::PublishRetire { block_id: id, .. } if *id == block_id
+    )));
+    assert!(!step.outputs.iter().any(|o| matches!(
+        o,
+        BlockOutput::PublishAdmitted { .. }
+            | BlockOutput::ClaimBody { .. }
+            | BlockOutput::ClosePeer { .. }
+    )));
+    let again = receive(&mut table, t0, envelope);
+    assert!(
+        matches!(
+            again.outputs.as_slice(),
+            [BlockOutput::MetaRejected { block_id: id, .. }] if *id == block_id
+        ),
+        "a later copy starts no admission, and its session drops the \
+         peer's later data for the block: {:?}",
+        again.outputs
+    );
+    // A forged coding on a retired block's copy closes its sender instead of
+    // setting the session's drop counters to the forged part count.
+    let mut forged = make_envelope(block_id, encoded.coding, encoded.part_root, node_id(2));
+    forged.coding.stripes = u32::MAX;
+    let forged = receive(&mut table, t0, forged);
+    assert!(
+        matches!(
+            forged.outputs.as_slice(),
+            [BlockOutput::ClosePeer {
+                row: Bpv1CloseRow::Row4BadMetaOrCommitment,
+                ..
+            }]
+        ),
+        "{:?}",
+        forged.outputs
+    );
+    table.assert_invariants();
+}
+
 /// decision-18: a padding source part (`wire_len = 0`) is held from
 /// admission. The planner never requests it, and the stripe decodes and
 /// assembles once its real parts reach `k`.
@@ -4803,7 +4984,14 @@ fn bpv1_83_siblings_of_the_next_block_evict_each_block_above_it_once() {
             session_gen: 1,
         },
     );
-    assert!(again.outputs.is_empty() && again.events.is_empty());
+    assert!(
+        matches!(
+            again.outputs.as_slice(),
+            [BlockOutput::MetaRejected { block_id, .. }] if *block_id == above[3]
+        ) && again.events.is_empty(),
+        "only the copy's rejection: {:?}",
+        again.outputs
+    );
     assert_eq!(table.block_phase(&above[3]), Some(BlockPhase::Retired));
     table.assert_invariants();
 }

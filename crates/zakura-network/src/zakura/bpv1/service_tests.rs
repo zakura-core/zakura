@@ -41,7 +41,7 @@ use crate::{
     config::Config,
     zakura::{
         node_envelope::NodeEnvelope,
-        transport::{framed_channel, Peer, Service},
+        transport::{framed_channel, Peer, Service, ServiceRegistry},
         ServicePeerDirection, ZakuraLocalLimits, ZakuraPeerId,
     },
 };
@@ -62,6 +62,30 @@ fn engine_snapshot(header_best: Frontier, verified_best: Frontier) -> EngineSnap
         oldest_retained_height: verified_best.height,
         alarms: Default::default(),
     }
+}
+
+/// COMPAT-9: BPv1 stream version 2 rides capability bit 13. A `v1.9.0` peer
+/// offers only the retired bit 12, which selects no BPv1 stream.
+#[tokio::test]
+async fn bpv1_streams_need_the_stream_version_2_bit() {
+    let shutdown = CancellationToken::new();
+    let ports = ports(
+        10,
+        ScriptedVerifier::new(VerifierVerdict::Valid),
+        SharedBodyClaims::new(),
+    );
+    let (svc, _handle) = start(Profile::TINY, regtest_nu7(), node_id(70), ports, &shutdown);
+    let registry = ServiceRegistry::new(vec![svc as Arc<dyn Service>]).unwrap();
+    assert_eq!(ZAKURA_CAP_BPV1, 1 << 13);
+    assert!(registry
+        .persistent_streams_for_negotiated(1 << 12)
+        .is_empty());
+    let streams = registry.persistent_streams_for_negotiated(ZAKURA_CAP_BPV1 | (1 << 12));
+    assert_eq!(streams.len(), 2);
+    assert!(streams
+        .iter()
+        .all(|s| s.version == 2 && s.capability == ZAKURA_CAP_BPV1));
+    shutdown.cancel();
 }
 
 #[test]

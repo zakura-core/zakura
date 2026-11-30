@@ -367,8 +367,12 @@ fn serving_output_counts_admitted_sessions() {
     // they hold outside their output gates.
     let tx_relay =
         u128::from(sessions) * u128::from(crate::zakura::tx_relay::wire::SESSION_HELD_OUTPUT_BYTES);
+    // BPv1 runs at most `max_sessions` sessions.
+    let bpv1_sessions = u64::try_from(config.zakura.bpv1.max_sessions)
+        .expect("the session cap fits in u64")
+        .min(sessions);
     let bpv1 =
-        u128::from(sessions) * u128::from(crate::zakura::bpv1::BPV1_SESSION_HELD_OUTPUT_BYTES);
+        u128::from(bpv1_sessions) * u128::from(crate::zakura::bpv1::BPV1_SESSION_HELD_OUTPUT_BYTES);
     assert_eq!(
         envelope.serve_output_bytes,
         2 * u128::from(sessions * SESSION) + discovery + tx_relay + bpv1

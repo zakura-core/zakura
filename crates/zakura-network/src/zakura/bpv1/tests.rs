@@ -146,6 +146,32 @@ fn build_committed_nu7_block_with_outputs(
     }
 }
 
+/// `max_total_parts` bounds the coding of every body up to the block limit,
+/// and the largest body reaches it.
+#[test]
+fn max_total_parts_bounds_every_block() {
+    assert_eq!(Profile::W2.max_total_parts(), 86);
+    assert_eq!(Profile::TINY.max_total_parts(), 3_072);
+    for profile in [Profile::W2, Profile::TINY] {
+        let max = profile.max_total_parts();
+        let limit = profile.max_block_bytes;
+        let step = (limit / 4_000).max(1);
+        for body in (1..=limit)
+            .step_by(usize::try_from(step).unwrap())
+            .chain([limit])
+        {
+            let total = profile
+                .derive_coding(body, 2)
+                .unwrap()
+                .total_parts()
+                .unwrap();
+            assert!(total <= max, "{profile:?} body {body}: {total} > {max}");
+        }
+        let largest = profile.derive_coding(limit, 2).unwrap();
+        assert_eq!(largest.total_parts(), Some(max), "{profile:?}");
+    }
+}
+
 /// decision-18: the part size table in 01 §4, the multi-stripe switch at
 /// `STRIPE_K × S_MAX`, and `wire_len(i)` trimming at the body's end.
 #[test]

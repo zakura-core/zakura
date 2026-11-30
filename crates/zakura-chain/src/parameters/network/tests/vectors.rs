@@ -35,6 +35,7 @@ fn check_parameters_impl() {
         zp_consensus::NetworkUpgrade::Nu6_2,
         zp_consensus::NetworkUpgrade::Nu6_3,
         zp_consensus::NetworkUpgrade::Nu7,
+        zp_consensus::NetworkUpgrade::Nu7_1,
     ];
 
     for (network, zp_network) in [

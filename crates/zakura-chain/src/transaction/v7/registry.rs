@@ -5,27 +5,6 @@ pub(super) type BundleId = (u32, u32);
 
 /// A bundle that ZIP 248 registers for v7 transactions, in bundle type order.
 ///
-/// Registration alone does not activate a bundle: consensus checks that separately.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(super) enum BundleKind {
-    /// The transparent bundle.
-    Transparent,
-    /// The coinbase bundle.
-    Coinbase,
-    /// The Sapling bundle.
-    Sapling,
-    /// The Orchard bundle, acting on the Orchard pool.
-    Orchard,
-    /// The Ironwood bundle, acting on the Ironwood pool.
-    Ironwood,
-    /// The transaction fee bundle of ZIP 2002.
-    Fee,
-    /// The NSM field of ZIP 233.
-    Nsm,
-}
-
-/// A bundle that ZIP 248 registers for v7 transactions, in bundle type order.
-///
 /// Registration alone does not activate a bundle: full validators check that each bundle
 /// a transaction contains is active in the consensus epoch of its block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -40,9 +19,9 @@ pub enum BundleKind {
     Coinbase,
     /// The Sapling bundle.
     Sapling,
-    /// The Orchard bundle.
+    /// The Orchard bundle, acting on the Orchard pool.
     Orchard,
-    /// The Ironwood bundle.
+    /// The Ironwood bundle, acting on the Ironwood pool.
     Ironwood,
     /// The transaction fee bundle of ZIP 2002.
     Fee,

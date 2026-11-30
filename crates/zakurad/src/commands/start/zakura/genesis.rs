@@ -91,7 +91,7 @@ where
 }
 
 /// Whether the best chain in `read_state` contains `hash`.
-async fn state_contains<ReadState>(read_state: ReadState, hash: block::Hash) -> Result<bool, Report>
+pub(crate) async fn state_contains<ReadState>(read_state: ReadState, hash: block::Hash) -> Result<bool, Report>
 where
     ReadState: Service<
             zakura_state::ReadRequest,

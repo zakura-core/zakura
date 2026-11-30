@@ -851,11 +851,22 @@ impl StartCmd {
         // claims.
         let announcement_claims = zakura_consensus::AnnouncementClaims::default();
         // A zakura-only node has no legacy peers, so its block-sync peers serve genesis.
-        // Other stacks keep the legacy-compatible genesis fetch.
-        let native_genesis_fetch =
-            (config.network.v2_p2p() && !config.network.legacy_p2p()).then(|| {
-                zakura_network::zakura::GenesisFetch::new(config.network.network.genesis_hash())
-            });
+        // Other stacks keep the legacy-compatible genesis fetch. A node whose state
+        // already holds genesis creates no fetch, so its peer routines carry none.
+        let native_genesis_fetch = if config.network.v2_p2p()
+            && !config.network.legacy_p2p()
+            && !zakura::state_contains(
+                read_only_state_service.clone(),
+                config.network.network.genesis_hash(),
+            )
+            .await?
+        {
+            Some(zakura_network::zakura::GenesisFetch::new(
+                config.network.network.genesis_hash(),
+            ))
+        } else {
+            None
+        };
         let zakura_header_sync_driver_startup = if config.network.v2_p2p() {
             let mut startup = zakura_header_sync_driver_startup(
                 state.clone(),

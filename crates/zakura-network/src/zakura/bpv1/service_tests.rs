@@ -114,7 +114,11 @@ fn config_default_is_on_and_disabled_adds_zero_envelope_bytes() {
         super::config::BPV1_SESSION_HELD_OUTPUT_BYTES,
         u64::from(super::wire::CONTROL_FRAME_CAP) + u64::from(super::wire::DATA_FRAME_CAP),
     );
-    let expected_delta = u128::from(limits_enabled.total_connections() as u64)
+    // One session per admitted connection, up to `max_sessions`.
+    let sessions = limits_enabled
+        .total_connections()
+        .min(cfg_enabled.zakura.bpv1.max_sessions);
+    let expected_delta = u128::try_from(sessions).expect("a session count fits in u128")
         * u128::from(super::config::BPV1_SESSION_HELD_OUTPUT_BYTES);
     assert_eq!(
         env_enabled.serve_output_bytes - env_disabled.serve_output_bytes,

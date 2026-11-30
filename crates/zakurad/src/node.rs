@@ -215,13 +215,12 @@ mod tests {
     /// and returns its services once every initial task runs.
     async fn start_node(
         config: ZakuradConfig,
-        shutdown: CancellationToken,
     ) -> (tokio::task::JoinHandle<Result<(), Report>>, NodeServices) {
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
         let node = tokio::task::spawn_local(run_with_services_ready(
             config,
             Vec::new(),
-            shutdown,
+            CancellationToken::new(),
             ready_tx,
         ));
         match timeout(Duration::from_secs(60), ready_rx).await {
@@ -234,16 +233,13 @@ mod tests {
         }
     }
 
-    async fn stop_node(
-        node: tokio::task::JoinHandle<Result<(), Report>>,
-        shutdown: CancellationToken,
-    ) {
-        shutdown.cancel();
-        timeout(Duration::from_secs(60), node)
-            .await
-            .expect("node stops in time")
-            .expect("node task does not panic")
-            .expect("node stops without an error");
+    /// Drops a node started by [`start_node`] without a clean shutdown. A clean shutdown
+    /// sets the process-wide `zakura_chain::shutdown` flag, which then fails every
+    /// checkpoint commit, such as a Regtest genesis self-seed, of the other nodes that
+    /// tests run in this process.
+    async fn stop_node(node: tokio::task::JoinHandle<Result<(), Report>>) {
+        node.abort();
+        let _ = node.await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -256,11 +252,10 @@ mod tests {
             Vec::new(),
         );
 
-        let shutdown = CancellationToken::new();
         tokio::task::LocalSet::new()
             .run_until(async {
-                let (node, _services) = start_node(config, shutdown.clone()).await;
-                stop_node(node, shutdown).await;
+                let (node, _services) = start_node(config).await;
+                stop_node(node).await;
             })
             .await;
     }

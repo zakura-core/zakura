@@ -1088,7 +1088,7 @@ immediate retry.
 `tx-relay` uses capability bit 14 and two stream kinds negotiated together as one session. A node
 runs it only with the v2 stack and the pool core. The source is
 `crates/zakura-network/src/zakura/tx_relay/`, and its contract is the module docs of
-`tx_relay/machine.rs`. Discovery advertises it as `tx-relay-2`.
+`tx_relay/machine.rs`. Discovery advertises it as `txrelay2`.
 
 Version 1 used capability bit 11 and had no `Have` credit. It is retired, and bit 11 is not
 reused. A version 1 node and a version 2 node open no `tx-relay` session, so the legacy adapter

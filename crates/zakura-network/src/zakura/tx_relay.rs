@@ -40,9 +40,11 @@ use super::{CustomService, ZakuraServiceId};
 
 /// The service id `tx-relay` advertises and seeks in discovery. It names
 /// the stream version, so a node never prefers peers it can't open a
-/// session with: version 1 advertised `tx-relay`.
+/// session with: version 1 advertised `tx-relay`. It keeps that id's
+/// length, so a default node's record keeps its size, and a full `Peers`
+/// answer its count.
 pub fn tx_relay_service_id() -> ZakuraServiceId {
-    ZakuraServiceId::try_from("tx-relay-2")
+    ZakuraServiceId::try_from("txrelay2")
         .expect("the tx-relay service id is non-empty bounded ASCII")
 }
 

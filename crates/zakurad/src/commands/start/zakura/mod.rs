@@ -5,6 +5,7 @@ pub(crate) mod block_sync_driver;
 pub(crate) mod bpv1_wiring;
 mod coordinator;
 pub(crate) mod frontier;
+mod genesis;
 pub(crate) mod header_sync_driver;
 pub(crate) mod throughput_probe;
 pub(crate) mod trace;
@@ -23,6 +24,7 @@ pub(crate) use coordinator::{
     SyncCoordinator,
 };
 pub(crate) use frontier::{query_block_sync_frontiers, verified_block_tip_from_state};
+pub(crate) use genesis::commit_native_genesis;
 pub(crate) use header_sync_driver::zakura_header_sync_driver_startup;
 #[cfg(test)]
 pub(crate) use header_sync_driver::{block_roots_cover_range, root_covered_query_best_header_tip};

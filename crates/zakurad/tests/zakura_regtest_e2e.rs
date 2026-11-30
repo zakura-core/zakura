@@ -46,8 +46,8 @@
 //! compatibility, the legacy->Zakura upgrade handshake, and block propagation
 //! to the pure-Zakura and legacy-only peers. The pure-Zakura node also disables
 //! the Regtest genesis self-seed (`sync.debug_skip_regtest_genesis_self_seed`),
-//! so the run additionally proves it bootstraps the genesis block over Zakura
-//! from an empty state — the production Mainnet/Testnet bootstrap path that was
+//! so the run additionally proves it fetches the genesis block with a native
+//! height-0 block-sync request from an empty state — the production Mainnet/Testnet bootstrap path that was
 //! previously stuck at height 0. After propagation, the pure-Zakura node is reset
 //! to an empty state while the seed sits idle at the tip, proving it re-downloads
 //! the whole chain over kind-6 block sync (gossip cannot help, since the seed

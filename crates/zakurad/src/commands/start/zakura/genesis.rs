@@ -1,0 +1,187 @@
+//! Commits genesis that native peers serve, on a node whose state lacks it.
+
+use std::time::Duration;
+
+use eyre::{eyre, Report};
+use futures::FutureExt;
+use tower::{Service, ServiceExt};
+use tracing::{info, warn};
+
+use zakura_chain::block;
+use zakura_network::zakura::GenesisFetch;
+
+use super::ZAKURA_BLOCK_SYNC_DRIVER_TIMEOUT;
+
+/// How long one wait for a native peer to serve genesis lasts before it logs and continues.
+const GENESIS_FETCH_LOG_INTERVAL: Duration = Duration::from_secs(30);
+
+/// How long verifying and committing the fetched genesis may take.
+const GENESIS_COMMIT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Fetch genesis from native peers through `fetch` and commit it through
+/// `verifier`, until `read_state` holds genesis.
+///
+/// The block-sync peer routines already matched the block's header hash to
+/// [`GenesisFetch::genesis_hash`]. This function checks the hash again before
+/// it trusts the block, and a block that fails verification is fetched again.
+pub(crate) async fn commit_native_genesis<Verifier, ReadState>(
+    fetch: GenesisFetch,
+    verifier: Verifier,
+    read_state: ReadState,
+) -> Result<(), Report>
+where
+    Verifier: Service<
+            zakura_consensus::Request,
+            Response = block::Hash,
+            Error = zakura_consensus::BoxError,
+        > + Clone
+        + Send
+        + 'static,
+    Verifier::Future: Send,
+    ReadState: Service<
+            zakura_state::ReadRequest,
+            Response = zakura_state::ReadResponse,
+            Error = zakura_state::BoxError,
+        > + Clone
+        + Send
+        + 'static,
+    ReadState::Future: Send,
+{
+    let genesis_hash = fetch.genesis_hash();
+    while !state_contains(read_state.clone(), genesis_hash).await? {
+        info!(
+            ?genesis_hash,
+            "requesting the genesis block from native peers"
+        );
+        let Ok(block) =
+            tokio::time::timeout(GENESIS_FETCH_LOG_INTERVAL, fetch.fetch().boxed()).await
+        else {
+            info!(
+                ?genesis_hash,
+                "still waiting for a native peer to serve the genesis block"
+            );
+            continue;
+        };
+        if block.hash() != genesis_hash {
+            warn!(
+                fetched = ?block.hash(),
+                ?genesis_hash,
+                "native genesis fetch returned another block, fetching it again"
+            );
+            continue;
+        }
+        let commit = verifier
+            .clone()
+            .oneshot(zakura_consensus::Request::Commit(block.into()));
+        match tokio::time::timeout(GENESIS_COMMIT_TIMEOUT, commit).await {
+            Ok(Ok(hash)) => info!(?hash, "committed the genesis block from a native peer"),
+            Ok(Err(error)) => warn!(
+                ?error,
+                "the genesis block from a native peer did not commit, fetching it again"
+            ),
+            Err(_) => warn!(
+                timeout = ?GENESIS_COMMIT_TIMEOUT,
+                "committing the genesis block from a native peer timed out, fetching it again"
+            ),
+        }
+    }
+    Ok(())
+}
+
+/// Whether the best chain in `read_state` contains `hash`.
+async fn state_contains<ReadState>(read_state: ReadState, hash: block::Hash) -> Result<bool, Report>
+where
+    ReadState: Service<
+            zakura_state::ReadRequest,
+            Response = zakura_state::ReadResponse,
+            Error = zakura_state::BoxError,
+        > + Send,
+    ReadState::Future: Send,
+{
+    let depth = read_state.oneshot(zakura_state::ReadRequest::Depth(hash));
+    match tokio::time::timeout(ZAKURA_BLOCK_SYNC_DRIVER_TIMEOUT, depth)
+        .await
+        .map_err(|_| eyre!("timed out reading whether state holds genesis"))?
+        .map_err(|error| eyre!(error))?
+    {
+        zakura_state::ReadResponse::Depth(depth) => Ok(depth.is_some()),
+        response => Err(eyre!("unexpected Depth response: {response:?}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use tower::service_fn;
+    use zakura_chain::{block::genesis::regtest_genesis_block, parameters::Network};
+
+    use super::*;
+
+    /// A state that holds genesis once the recorded commits include it.
+    fn read_state(
+        committed: Arc<Mutex<Vec<block::Hash>>>,
+    ) -> impl Service<
+        zakura_state::ReadRequest,
+        Response = zakura_state::ReadResponse,
+        Error = zakura_state::BoxError,
+        Future = impl Send,
+    > + Clone
+           + Send
+           + 'static {
+        service_fn(move |request| {
+            let committed = committed.clone();
+            async move {
+                let zakura_state::ReadRequest::Depth(hash) = request else {
+                    unreachable!("the genesis commit reads only Depth");
+                };
+                let held = committed
+                    .lock()
+                    .expect("lock is not poisoned")
+                    .contains(&hash);
+                Ok(zakura_state::ReadResponse::Depth(held.then_some(0)))
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn the_fetched_genesis_is_committed_once() {
+        let genesis = regtest_genesis_block();
+        assert_eq!(
+            genesis.hash(),
+            Network::new_regtest(Default::default()).genesis_hash()
+        );
+        let fetch = GenesisFetch::new(genesis.hash());
+        let committed = Arc::new(Mutex::new(Vec::new()));
+        let verifier = service_fn({
+            let committed = committed.clone();
+            move |request| {
+                let committed = committed.clone();
+                async move {
+                    let zakura_consensus::Request::Commit(block) = request else {
+                        unreachable!("the genesis commit sends only Commit");
+                    };
+                    committed
+                        .lock()
+                        .expect("lock is not poisoned")
+                        .push(block.hash());
+                    Ok::<_, zakura_consensus::BoxError>(block.hash())
+                }
+            }
+        });
+
+        let committing = tokio::spawn(commit_native_genesis(
+            fetch.clone(),
+            verifier,
+            read_state(committed.clone()),
+        ));
+        fetch.serve_as_peer(genesis.clone()).await;
+        tokio::time::timeout(Duration::from_secs(5), committing)
+            .await
+            .expect("the commit finishes")
+            .expect("the task does not panic")
+            .expect("the commit succeeds");
+
+        assert_eq!(*committed.lock().unwrap(), vec![genesis.hash()]);
+    }
+}

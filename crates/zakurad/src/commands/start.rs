@@ -85,7 +85,7 @@ use eyre::{eyre, Report};
 use futures::{
     future::BoxFuture,
     stream::{FuturesUnordered, StreamExt},
-    FutureExt,
+    FutureExt, TryFutureExt,
 };
 use tokio::{
     pin, select,
@@ -850,19 +850,25 @@ impl StartCmd {
         // claim blocks announced first, and the block verifier ranks equal-work bodies by those
         // claims.
         let announcement_claims = zakura_consensus::AnnouncementClaims::default();
+        // A zakura-only node has no legacy peers, so its block-sync peers serve genesis.
+        // Other stacks keep the legacy-compatible genesis fetch.
+        let native_genesis_fetch =
+            (config.network.v2_p2p() && !config.network.legacy_p2p()).then(|| {
+                zakura_network::zakura::GenesisFetch::new(config.network.network.genesis_hash())
+            });
         let zakura_header_sync_driver_startup = if config.network.v2_p2p() {
-            Some(
-                zakura_header_sync_driver_startup(
-                    state.clone(),
-                    read_only_state_service.clone(),
-                    header_chain_body_evidence.clone(),
-                    &config.network.network,
-                    &zakura_block_sync_handoff,
-                    announcement_claims.clone(),
-                )
-                .boxed()
-                .await?,
+            let mut startup = zakura_header_sync_driver_startup(
+                state.clone(),
+                read_only_state_service.clone(),
+                header_chain_body_evidence.clone(),
+                &config.network.network,
+                &zakura_block_sync_handoff,
+                announcement_claims.clone(),
             )
+            .boxed()
+            .await?;
+            startup.genesis_fetch = native_genesis_fetch.clone();
+            Some(startup)
         } else {
             None
         };
@@ -1530,28 +1536,49 @@ impl StartCmd {
             )
         }
         let syncer_task_handle = if use_zakura_block_sync(&config.network) {
-            info!(
-                "legacy-compatible genesis fetch will complete before Zakura block sync takes \
-                 ownership at height 1"
-            );
+            // A zakura-only node commits genesis from its native peers first, so the
+            // legacy-compatible fetch in `bootstrap_genesis_then_pause` finds it in state.
+            let native_genesis = match native_genesis_fetch {
+                Some(fetch) => {
+                    info!(
+                        "native genesis fetch will complete before Zakura block sync takes \
+                         ownership at height 1"
+                    );
+                    Some(zakura::commit_native_genesis(
+                        fetch,
+                        block_verifier_router.clone(),
+                        read_only_state_service.clone(),
+                    ))
+                }
+                None => {
+                    info!(
+                        "legacy-compatible genesis fetch will complete before Zakura block sync \
+                         takes ownership at height 1"
+                    );
+                    None
+                }
+            };
             // Only dual-stack nodes (Zakura + legacy peers) fall back to legacy ChainSync on a
             // Zakura stall; a Zakura-only node has no legacy peers to drive body sync. The
             // fallback resumes legacy ChainSync as the body-sync driver while the Zakura
             // reactors stay alive as a serving/advertising bridge for zakura-only peers.
             let legacy_fallback = config.network.v2_p2p() && config.network.legacy_p2p();
-            spawn_erased(
-                syncer
-                    .bootstrap_genesis_then_pause(
-                        read_only_state_service.clone(),
-                        zakura_bootstrap_snapshots
-                            .expect("Zakura block sync has a durable snapshot receiver"),
-                        zakura_bootstrap_runtime_status
-                            .expect("Zakura block sync has a header-runtime status receiver"),
-                        legacy_fallback,
-                        zakura_block_sync_handoff.clone(),
-                    )
-                    .in_current_span(),
-            )
+            let bootstrap = syncer
+                .bootstrap_genesis_then_pause(
+                    read_only_state_service.clone(),
+                    zakura_bootstrap_snapshots
+                        .expect("Zakura block sync has a durable snapshot receiver"),
+                    zakura_bootstrap_runtime_status
+                        .expect("Zakura block sync has a header-runtime status receiver"),
+                    legacy_fallback,
+                    zakura_block_sync_handoff.clone(),
+                )
+                .boxed();
+            let bootstrap = match native_genesis {
+                Some(native_genesis) => native_genesis.and_then(|()| bootstrap).boxed(),
+                None => bootstrap,
+            };
+            spawn_erased(bootstrap.in_current_span())
         } else {
             spawn_erased(syncer.sync().in_current_span())
         };

@@ -21,8 +21,8 @@
 #   4. the pure Zakura-only node2 has zero legacy peers (no legacy stack at all),
 #   4b. the pure Zakura-only node2 bootstraps the genesis block over Zakura: with
 #      the Regtest genesis self-seed disabled (sync.debug_skip_regtest_genesis_self_seed)
-#      and no legacy stack, node2 can only reach genesis by downloading it from
-#      a Zakura peer (node1, or node4 learned from node1) — the production Mainnet/Testnet bootstrap path,
+#      and no legacy stack, node2 can only reach genesis by requesting height 0 on
+#      native block sync from a Zakura peer (node1, or node4 learned from node1) — the production Mainnet/Testnet bootstrap path,
 #   5. blocks generated on node1 propagate to the pure-Zakura node2 AND the
 #      legacy-only node3 — so node2, which has no legacy stack, proves
 #      pure-Zakura propagation,
@@ -557,10 +557,11 @@ wait_for_block_sync_reset() {
   fail "${node} block sync did not reset its body pipeline to reorg base ${height} within ${timeout}s"
 }
 
-# The compatibility downloader fetches only genesis. Follow the append-only
-# legacy trace from this restart and validate the exact durable handoff boundary.
+# Zakura-only node2 commits genesis from its native peers, so the compatibility
+# downloader verifies nothing. Follow the append-only legacy trace from this
+# restart and validate the exact durable handoff boundary.
 wait_for_genesis_handoff() {
-  local expected_height="$1" lines_before="$2" timeout="$3"
+  local expected_height="$1" lines_before="$2" timeout="$3" log_lines_before="$4"
   local file="${ZAKURA_E2E_TRACE_DIR}/node2/legacy_sync.jsonl"
   local deadline=$((SECONDS + timeout)) summary verified_height handoff_count
   local handoff_row legacy_summary
@@ -627,19 +628,14 @@ wait_for_genesis_handoff() {
             | .height
           ]
           | unique
-          | sort
-          | {
-              first: (first // -1),
-              last: (last // -1),
-              count: length
-            }
+          | length
         ')
-  printf '%s' "${legacy_summary}" \
-    | jq -e --argjson expected "${expected_height}" '
-        .first == 0 and .last == $expected and .count == ($expected + 1)
-      ' >/dev/null \
-    || fail "node2 compatibility trace did not verify only genesis before handoff"
-  log "node2 compatibility bootstrap verified genesis and handed height 1 onward to native sync"
+  [[ "${legacy_summary}" == "0" ]] \
+    || fail "node2 compatibility trace verified ${legacy_summary} block(s); zakura-only genesis must come from native peers"
+  node2_logs_after "${log_lines_before}" \
+    | grep -F "committed the genesis block from a native peer" >/dev/null \
+    || fail "node2 reached the genesis handoff without committing genesis from a native peer"
+  log "node2 committed genesis from a native peer and handed height 1 onward to native sync"
 }
 
 # Native header and body work can prefetch during checkpoint verification.
@@ -922,7 +918,7 @@ wait_for_node2_exact_reopen() {
       | sed -n '1p')
     if [[ -n "${loaded_tip}" ]]; then
       if printf '%s\n' "${logs}" \
-        | grep -F "starting genesis block download and verify" >/dev/null
+        | grep -F -e "starting genesis block download and verify" -e "requesting the genesis block from native peers" >/dev/null
       then
         fail "node2 ${label} replayed genesis instead of reopening durable height ${height}"
       fi
@@ -944,7 +940,7 @@ assert_node2_post_reorg_restore() {
 
   logs=$(node2_logs_after "${lines_before}")
   if printf '%s\n' "${logs}" \
-    | grep -F "starting genesis block download and verify" >/dev/null
+    | grep -F -e "starting genesis block download and verify" -e "requesting the genesis block from native peers" >/dev/null
   then
     fail "node2 post-reorg restart replayed genesis instead of restoring its database"
   fi
@@ -1411,8 +1407,8 @@ assert_node4_post_quantum_handshakes
 #
 # node2 sets sync.debug_skip_regtest_genesis_self_seed, so it does NOT commit the
 # Regtest genesis locally. With no legacy stack, its only way to obtain genesis is
-# to download and verify it from node1 over Zakura (the bootstrap_genesis_then_pause
-# path). Until that succeeds, native header sync cannot anchor at genesis and the
+# to request height 0 from node1 on native block sync (stream 6) and commit it.
+# Until that succeeds, native header sync cannot anchor at genesis and the
 # node stays stuck at height 0 -- the exact Mainnet Zakura-only bug this guards
 # against. This assertion runs before any block is mined, so node1 is still at the
 # genesis-only tip and node2 must reach height 0 purely by fetching genesis.
@@ -1428,22 +1424,21 @@ while (( SECONDS < deadline )); do
 done
 [[ "${n2_genesis}" == "${genesis_hash}" ]] || fail \
   "pure-Zakura node2 never committed genesis over Zakura (self-seed disabled); genesis bootstrap is broken"
-# Confirm genesis arrived via a real download+verify, not a self-seed that silently
-# ignored the flag. `request_genesis` only logs the download-start line when genesis
-# is ABSENT at startup, so this line cannot appear on a self-seeding node -- it
-# proves node2 fetched genesis from a peer over Zakura.
+# Confirm genesis arrived via the native fetch, not a self-seed that silently
+# ignored the flag. Only `commit_native_genesis` logs this line, after it commits
+# a block that a native peer served, so it proves node2 fetched genesis over Zakura.
 deadline=$((SECONDS + READY_TIMEOUT)); n2_bootstrapped=0
 while (( SECONDS < deadline )); do
   # Consume all log output: with pipefail, grep -q can close the pipe early and
   # turn Docker's resulting SIGPIPE into a false-negative pipeline status.
   if docker compose -f "${COMPOSE_FILE}" logs zakura-node-2 2>/dev/null \
-    | grep -F "starting genesis block download and verify" >/dev/null; then
+    | grep -F "committed the genesis block from a native peer" >/dev/null; then
     n2_bootstrapped=1; break
   fi
   sleep 2
 done
 [[ "${n2_bootstrapped}" -eq 1 ]] || fail \
-  "node2 committed genesis but never logged a genesis download; the self-seed shortcut may have run instead of a real over-Zakura fetch"
+  "node2 committed genesis but never logged a native genesis commit; the self-seed shortcut may have run instead of a real over-Zakura fetch"
 snapshot_timeline "genesis-bootstrap"
 
 log "generating ${GENERATE_BLOCKS} block(s) on node1"
@@ -1623,6 +1618,7 @@ fi
 node2_legacy_lines_before=$(trace_line_count "${ZAKURA_E2E_TRACE_DIR}/node2/legacy_sync.jsonl")
 node2_block_lines_before=$(trace_line_count "${ZAKURA_E2E_TRACE_DIR}/node2/block_sync.jsonl")
 node2_header_lines_before=$(trace_line_count "${ZAKURA_E2E_TRACE_DIR}/node2/header_sync.jsonl")
+node2_log_lines_before=$(docker_log_line_count)
 start_node2_after_reset "post-reset catch-up"
 snapshot_timeline "post-reset-catch-up-started"
 
@@ -1633,7 +1629,8 @@ if [[ "${ZAKURA_E2E_REQUIRE_HANDOFF}" == "1" ]]; then
   (( checkpoint_handoff_height < catchup_target )) \
     || fail "checkpoint handoff height ${checkpoint_handoff_height} leaves no native suffix below target ${catchup_target}"
   wait_for_genesis_handoff \
-    "${checkpoint_handoff_height}" "${node2_legacy_lines_before}" "${CATCHUP_TIMEOUT}"
+    "${checkpoint_handoff_height}" "${node2_legacy_lines_before}" "${CATCHUP_TIMEOUT}" \
+    "${node2_log_lines_before}"
 fi
 
 # Node2 restarts its counters at zero.

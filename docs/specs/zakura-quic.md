@@ -1,6 +1,6 @@
 # Spec: `zakura-quic` transport
 
-Status: draft for review, 2026-12-01. Version 0.38.
+Status: draft for review, 2026-12-02. Version 0.39.
 This document is authoritative for the `zakura-quic` crate, its configuration,
 its wire behavior and its `quinn-proto` dependency policy.
 [Decision 0003](../decisions/zakura/0003-zakura-quic-transport.md) records the
@@ -105,6 +105,10 @@ on fresh connections; it changes CTRL-4, COMPAT-13 and §16, and §17ai lists
 each change.
 Version 0.38 counts block sync's larger `Status` capacity in the default
 connection cost; it changes CTRL-26, and §17aj lists the change.
+Version 0.39 drops the legacy gossip and legacy request stream kinds, so the
+default connection cost leaves out their receive shares, and lowers the
+default `peer_memory_budget_bytes` to 16 GiB; it changes CTRL-26, and §17ak
+lists the change.
 
 ## 0. Conventions
 
@@ -1148,7 +1152,7 @@ These keys stay in `[network.zakura]` and keep their meaning:
 IPv4 address or global IPv6 /64, ADM-3),
 `max_pending_handshakes` (32), `stream_open_rate_per_second`,
 `message_rate_per_second` and the handshake's `max_open_streams`.
-`peer_memory_budget_bytes` (18 GiB) joins them under CTRL-26.
+`peer_memory_budget_bytes` (16 GiB) joins them under CTRL-26.
 
 - **CTRL-26.** A QUIC connection in its handshake can make the node hold
   `receive_window_bytes + send_window_bytes` of flow-control credit, 64 MiB
@@ -1156,9 +1160,9 @@ IPv4 address or global IPv6 /64, ADM-3),
   negotiates its streams, the application raises its receive window once
   (API-9) by the receive share of each stream kind it negotiated, so an
   admitted connection holds that window plus `send_window_bytes`:
-  155,803,351 B at the defaults on Mainnet and Testnet with `tx-relay`
-  and BPv1 registered, 151,543,511 B without `tx-relay`, and
-  146,890,455 B without BPv1. Per-stream receive
+  135,880,407 B at the defaults on Mainnet and Testnet with `tx-relay`
+  and BPv1 registered, 131,620,567 B without `tx-relay`, and
+  126,967,511 B without BPv1. Per-stream receive
   windows sit inside the connection window and add nothing.
   `zakura_quic::connection_memory_bytes` is the only implementation of the
   handshake cost, and `ConnectionMemory` in `zakura-network` of the admitted
@@ -2794,4 +2798,20 @@ Changed:
   Mainnet and Testnet, and 157,896,961 B on Regtest. The default
   `peer_memory_budget_bytes` stays 18 GiB, which covers Regtest's need for
   102 connections (18,521,409,126 B). It still funds 108 connections at
+  Mainnet defaults.
+
+## 17ak. Changes in version 0.39
+
+Zakura nodes no longer carry legacy gossip or legacy requests over v2
+streams. A node no longer registers stream kinds 2 and 3 or advertises
+capability bit 0, so a default connection negotiates neither kind's receive
+share. Those shares were 2 MiB and 17 MiB, 19,922,944 B in all. A peer that
+opens kind 2 or 3 gets the unknown-stream reset.
+
+Changed:
+
+- **CTRL-26.** An admitted connection holds 135,880,407 B at the defaults on
+  Mainnet and Testnet, and 137,974,017 B on Regtest. The default
+  `peer_memory_budget_bytes` is 16 GiB, Regtest's need for 102 connections
+  (16,489,268,838 B) rounded up to a whole GiB. It funds 108 connections at
   Mainnet defaults.

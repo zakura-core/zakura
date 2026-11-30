@@ -1199,11 +1199,8 @@ charge.
   - per-connection receive and output shares: 4 MiB for the data stream and 64 KiB for the state
     stream, both provisional
 
-While a peer has a live `tx-relay` session, the legacy adapter leaves that peer's transactions to
-it. It drops the peer's transaction id adverts, answers its transaction and mempool requests as
-missing or empty, and neither advertises nor requests transactions from it. Block traffic is
-unchanged. A session counts as live once `tx-relay` holds a view of the pool, and stops when the
-session ends or the pool stops.
+`tx-relay` is the only path that moves transactions between Zakura peers. A session counts as
+live once `tx-relay` holds a view of the pool, and stops when the session ends or the pool stops.
 
 ### Block sync successor (planned)
 

@@ -883,7 +883,14 @@ restart_node2_preserving_state() {
   wait_ready 18332 "node2 (${label})"
 }
 
+# The restart matrix removes node2's container on a reset, and its recreation
+# starts with empty logs, so every line of the recreated container comes after
+# the reset. A stopped container keeps its logs, so count them to skip them.
 docker_log_line_count() {
+  if ! docker container inspect zakura-node-2 >/dev/null 2>&1; then
+    echo 0
+    return
+  fi
   docker logs zakura-node-2 2>&1 | wc -l
 }
 

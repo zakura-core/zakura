@@ -1,4 +1,4 @@
-//! Node-wide owners for work that legacy TCP and compatibility peers can start.
+//! Node-wide owners for work that legacy TCP peers can start.
 //!
 //! # Capacity and progress contract
 //!
@@ -16,22 +16,17 @@
 //! Two limits need no counter here, because their callers' own limits derive them.
 //!
 //! **Inbound service calls (C.1 to C.4, C.9 to C.11, L.mempool).** Every caller holds
-//! a clone of one inbound service. These callers can run at once:
+//! a clone of one inbound service. One call per TCP connection can run at once,
+//! because `Connection` awaits each call before it reads the next message.
+//! `peerset_total_connection_limit` bounds the connections.
 //!
-//! - One call per TCP connection, because `Connection` awaits each call before it reads
-//!   the next message. `peerset_total_connection_limit` bounds the connections.
-//! - One call per permit of the compatibility request worker. The worker refuses a
-//!   request locally when its `LEGACY_REQUEST_IN_FLIGHT_LIMIT` permits run out.
-//! - One call from the compatibility gossip worker, which awaits each call.
-//!
-//! Every request kind therefore has at most `peerset_total_connection_limit +
-//! LEGACY_REQUEST_IN_FLIGHT_LIMIT + 1` calls at once. A semaphore of that size per kind
-//! could never refuse a conformant caller, so this module has none. The `LoadShed`
+//! Every request kind therefore has at most `peerset_total_connection_limit` calls at
+//! once. A semaphore of that size per kind could never refuse a conformant caller, so
+//! this module has none. The `LoadShed`
 //! buffer in `zakurad` sheds calls above its queue, and the state's read pools own each
 //! lookup's backend work, including work that outlives a dropped caller.
 //!
-//! `a_tcp_connection_runs_one_inbound_call_at_a_time` and
-//! `the_compat_worker_holds_its_caller_bound` test these boundaries.
+//! `a_tcp_connection_runs_one_inbound_call_at_a_time` tests this boundary.
 //!
 //! **TCP handshakes (L.handshake).** The `ActiveConnectionCounter`s own the aggregate
 //! bound. The accept loop and the crawler reserve a connection before its handshake
@@ -54,7 +49,7 @@ use zakura_rt::sync::atomic::{AtomicU64, Ordering};
 /// Later owners, such as mempool verification, keep the decoded payload outside this
 /// budget. A connection handles one message at a time, so this bound applies only to a
 /// node whose connections all hold large transactions at once. This is an unmeasured
-/// choice, and it matches the compatibility partition.
+/// choice.
 pub(crate) const TCP_INBOUND_RETAINED_BYTES: u64 = 128 * 1024 * 1024;
 
 /// The heap bytes of a vector's own allocation.

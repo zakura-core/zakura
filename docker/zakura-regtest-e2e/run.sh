@@ -29,7 +29,7 @@
 #   6. Zakura v2 nodes reach sync.block.verified_tip.height ==
 #      sync.block.best_header_tip.height after gossip propagation,
 #   7. Reset pure-Zakura node2 from scratch while node1 remains idle at tip.
-#      Node2 downloads the configured checkpoint prefix through compatibility requests.
+#      Node2 commits genesis from its native peers.
 #      Node2 hands ownership to native header sync.
 #      Kind-6 block sync downloads the remaining suffix.
 #      Node1 does not advertise the old blocks again.
@@ -1560,7 +1560,7 @@ fi
 # Node2 previously reached the initial tip through inbound gossip.
 # The reset discards node2's state before node1 deepens the chain.
 # Node1 does not advertise the old blocks again.
-# Node2 downloads the checkpoint prefix through compatibility requests.
+# Node2 commits genesis from its native peers.
 # It then hands ownership to the native header engine.
 # Native block sync downloads the post-checkpoint suffix.
 log "starting pure-Zakura node2 for a from-scratch kind-6 catch-up"
@@ -1661,7 +1661,7 @@ if ! awk "BEGIN{exit !(${after_served} > ${before_served})}"; then
 fi
 assert_block_sync_budget_empty "post-catch-up"
 if [[ "${ZAKURA_E2E_REQUIRE_HANDOFF}" == "1" ]]; then
-  log "node2 compatibility-fetched genesis, handed off, then downloaded native kind-6 heights 1..${catchup_target}"
+  log "node2 committed genesis from a native peer, handed off, then downloaded native kind-6 heights 1..${catchup_target}"
 else
   log "node2 completed its from-scratch catch-up to height ${catchup_target} with native kind-6 activity"
 fi

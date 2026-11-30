@@ -1355,9 +1355,11 @@ where
 
     /// Download and verify genesis.
     /// Hand body sync to native Zakura and watch for progress.
-    /// On a dual-stack node, optionally run a compatibility recovery round after a stall.
+    /// On a dual-stack node, optionally run a legacy recovery round after a stall.
     ///
-    /// The legacy-compatible downloader fetches only genesis.
+    /// The legacy downloader fetches only genesis, from legacy TCP peers.
+    /// A zakura-only node commits genesis from its native peers before this runs,
+    /// so the legacy downloader finds genesis in state and asks no peer.
     /// The genesis commit publishes the durable header runtime.
     /// Native Zakura owns every body apply from height 1 onward.
     ///

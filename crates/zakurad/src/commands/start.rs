@@ -1534,7 +1534,7 @@ impl StartCmd {
         }
         let syncer_task_handle = if use_zakura_block_sync(&config.network) {
             info!(
-                "legacy-compatible genesis fetch will complete before Zakura block sync takes \
+                "legacy TCP genesis fetch will complete before Zakura block sync takes \
                  ownership at height 1"
             );
             // Only dual-stack nodes (Zakura + legacy peers) fall back to legacy ChainSync on a

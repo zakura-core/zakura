@@ -165,8 +165,7 @@ async fn inbound_peers_empty_address_book() -> Result<(), crate::BoxError> {
 ///
 /// This guards the backwards-compatibility property that enabling the new gossip
 /// stack (`v2_p2p`) does not break the old one: the legacy peer must still reach
-/// the node's inbound service over TCP (B -> A), and the dual-stack peer set (the
-/// `ZakuraDualStackService` composite that wraps the legacy peer set) must still
+/// the node's inbound service over TCP (B -> A), and the node's peer set must still
 /// route requests to that legacy peer (A -> B).
 #[tokio::test]
 async fn dual_stack_node_coexists_with_legacy_tcp_peer() -> Result<(), crate::BoxError> {
@@ -213,8 +212,8 @@ async fn dual_stack_node_coexists_with_legacy_tcp_peer() -> Result<(), crate::Bo
         ),
     };
 
-    // A -> B through the dual-stack peer set (the ZakuraDualStackService composite):
-    // a passthrough request must still route to the legacy TCP peer and return.
+    // A -> B through the node's peer set: a request must still route to the
+    // legacy TCP peer and return.
     let response = peer_set.clone().oneshot(Request::Peers).await;
     assert!(
         matches!(response, Ok(Response::Peers(_))),

@@ -30,7 +30,7 @@ use tokio_util::task::AbortOnDropHandle;
 use tower::{
     discover::Change,
     layer::Layer,
-    util::{BoxCloneService, BoxCloneSyncService, BoxService},
+    util::{BoxCloneService, BoxCloneSyncService},
     Service, ServiceExt,
 };
 use tracing::Instrument;
@@ -39,7 +39,7 @@ use zakura_chain::{
     chain_tip::ChainTip,
     diagnostic::task::{CheckForPanics, WaitForPanics},
 };
-use zakura_node_services::task::{erased, spawn_buffer};
+use zakura_node_services::task::erased;
 
 use crate::{
     address_book_updater::AddressBookUpdater,
@@ -231,12 +231,6 @@ where
     };
     let mut config = config;
     leave_out_undialable_unconditional_peers(&mut config, listen_addr);
-    // Clone the inbound service for the Zakura legacy-gossip sink before the
-    // handshake builder consumes the original below. The factory only runs when
-    // `v2_p2p` is enabled; otherwise the endpoint is `None` and the clone drops.
-    // TCP and compatibility ingress reach the backend through clones of this one
-    // service, so its load-shedding buffer is their shared admission.
-    let inbound_for_zakura_sink = inbound_service.clone();
     // Block advertisement looks up advertised blocks through the same service that answers
     // peers' `getdata`, so it precomputes checksums of the bodies connections will send.
     let inbound_for_checksum_warmup = inbound_service.clone();
@@ -244,13 +238,6 @@ where
     let peer_registry = PeerRegistry::default();
     let zakura_endpoint = crate::zakura::spawn_zakura_endpoint_with_peer_registry(
         &config,
-        move |supervisor, trace| {
-            Arc::new(crate::zakura::LegacyGossipSink::spawn_with_trace(
-                inbound_for_zakura_sink,
-                supervisor,
-                trace,
-            )) as Arc<dyn crate::zakura::Service>
-        },
         header_sync_driver_startup,
         custom_services,
         peer_registry.clone(),
@@ -511,12 +498,6 @@ where
         ))));
     }
 
-    // Capture the supervisor before the endpoint is moved into the keep-alive
-    // task, so we can back the dual-stack adapters with the same first-seen cache.
-    let zakura_supervisor_and_trace = zakura_endpoint
-        .as_ref()
-        .map(|endpoint| (endpoint.supervisor(), endpoint.trace()));
-
     let returned_zakura_endpoint = zakura_endpoint.clone();
     if let Some(zakura_endpoint) = zakura_endpoint {
         task_handles.push(AbortOnDropHandle::new(tokio::spawn(erased(async move {
@@ -534,39 +515,9 @@ where
         )
         .unwrap();
 
-    // When the Zakura endpoint is active, wrap the legacy peer set so locally
-    // originated gossip and inventory fetches also flow over Zakura. The internal
-    // candidate set and crawler keep using the unwrapped legacy peer set above;
-    // only the service handed to the syncer/mempool/inbound becomes dual-stack.
-    //
-    // Block advertisements get their own service, so they reach busy peers without waiting for an
-    // idle one, while every other request keeps the peer set's readiness backpressure.
-    let (peer_set, block_adverts) = match zakura_supervisor_and_trace {
-        Some((supervisor, trace)) => {
-            let dual_stack = crate::zakura::ZakuraDualStackService::new_with_trace(
-                peer_set,
-                supervisor.clone(),
-                config.legacy_p2p(),
-                trace.clone(),
-                config.zakura.stream_open_rate_per_second,
-            );
-            let advert_dual_stack = crate::zakura::ZakuraDualStackService::new_with_trace(
-                block_advertiser,
-                supervisor,
-                config.legacy_p2p(),
-                trace,
-                config.zakura.stream_open_rate_per_second,
-            );
-            (
-                BoxCloneSyncService::new(spawn_buffer(
-                    BoxService::new(dual_stack),
-                    constants::PEERSET_BUFFER_SIZE,
-                )),
-                BoxCloneService::new(advert_dual_stack),
-            )
-        }
-        None => (peer_set, BoxCloneService::new(block_advertiser)),
-    };
+    // Local gossip and inventory fetches reach legacy TCP peers only. A
+    // `zakura`-only node has none, so this peer set stays empty there.
+    let block_adverts = BoxCloneService::new(block_advertiser);
 
     if let Some(shutdown) = zakura_startup_shutdown {
         shutdown.disarm();

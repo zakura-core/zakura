@@ -1,5 +1,4 @@
-//! The record of live `tx-relay` sessions, which the legacy adapter reads to
-//! leave a peer's transactions to `tx-relay`.
+//! The record of live `tx-relay` sessions.
 
 use std::sync::Arc;
 
@@ -45,7 +44,7 @@ impl TxRelaySessions {
     }
 
     /// Whether `peer` has at least one live session.
-    pub(crate) fn is_live(&self, peer: &ZakuraPeerId) -> bool {
+    pub fn is_live(&self, peer: &ZakuraPeerId) -> bool {
         self.lock().contains_key(peer)
     }
 

@@ -19,13 +19,18 @@ const GENESIS_FETCH_LOG_INTERVAL: Duration = Duration::from_secs(30);
 /// commit of one block finishes well within this on a slow disk.
 const GENESIS_COMMIT_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// How long to wait after a fetched genesis fails to commit before fetching it
+/// again, so a local verifier fault does not loop genesis downloads.
+const GENESIS_REFETCH_DELAY: Duration = Duration::from_secs(5);
+
 /// Fetch genesis from native peers through `fetch` and commit it through
 /// `verifier`, until `read_state` holds genesis.
 ///
 /// The block-sync peer routines already matched the block's header hash to
 /// [`GenesisFetch::genesis_hash`]. This function checks the hash again before
-/// it trusts the block, and a block that fails verification is fetched again.
-/// Returning drops `fetch`, which ends it for the peer routines.
+/// it trusts the block. A block that fails verification is fetched again after
+/// [`GENESIS_REFETCH_DELAY`]. Returning drops `fetch`, which ends it for the
+/// peer routines.
 pub(crate) async fn commit_native_genesis<Verifier, ReadState>(
     mut fetch: GenesisFetch,
     verifier: Verifier,
@@ -70,13 +75,17 @@ where
                 ?genesis_hash,
                 "native genesis fetch returned another block, fetching it again"
             );
+            tokio::time::sleep(GENESIS_REFETCH_DELAY).await;
             continue;
         }
         let commit = verifier
             .clone()
             .oneshot(zakura_consensus::Request::Commit(block.into()));
         match tokio::time::timeout(GENESIS_COMMIT_TIMEOUT, commit).await {
-            Ok(Ok(hash)) => info!(?hash, "committed the genesis block from a native peer"),
+            Ok(Ok(hash)) => {
+                info!(?hash, "committed the genesis block from a native peer");
+                continue;
+            }
             Ok(Err(error)) => warn!(
                 ?error,
                 "the genesis block from a native peer did not commit, fetching it again"
@@ -86,12 +95,16 @@ where
                 "committing the genesis block from a native peer timed out, fetching it again"
             ),
         }
+        tokio::time::sleep(GENESIS_REFETCH_DELAY).await;
     }
     Ok(())
 }
 
 /// Whether the best chain in `read_state` contains `hash`.
-pub(crate) async fn state_contains<ReadState>(read_state: ReadState, hash: block::Hash) -> Result<bool, Report>
+pub(crate) async fn state_contains<ReadState>(
+    read_state: ReadState,
+    hash: block::Hash,
+) -> Result<bool, Report>
 where
     ReadState: Service<
             zakura_state::ReadRequest,
@@ -190,6 +203,13 @@ mod tests {
         (service, attempts)
     }
 
+    /// Let spawned tasks run without letting paused time auto-advance.
+    async fn settle() {
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+    }
+
     #[tokio::test]
     async fn the_fetched_genesis_is_committed_once() {
         let genesis = regtest_genesis_block();
@@ -214,6 +234,49 @@ mod tests {
             .expect("the task does not panic")
             .expect("the commit succeeds");
 
+        assert_eq!(*committed.lock().unwrap(), vec![genesis.hash()]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_commit_waits_before_fetching_again() {
+        let genesis = regtest_genesis_block();
+        let fetch = GenesisFetch::new(genesis.hash());
+        let peer = fetch.handle();
+        let committed = Arc::new(Mutex::new(Vec::new()));
+        let (verifier, attempts) = verifier(1, committed.clone());
+
+        let committing = tokio::spawn(commit_native_genesis(
+            fetch,
+            verifier,
+            read_state(committed.clone()),
+        ));
+        assert!(peer.serve_as_peer(genesis.clone()));
+        settle().await;
+        assert_eq!(*attempts.lock().unwrap(), 1, "the first commit failed");
+        assert!(
+            !peer.serve_as_peer(genesis.clone()),
+            "the fetch stays disarmed right after a failed commit"
+        );
+
+        tokio::time::advance(GENESIS_REFETCH_DELAY - Duration::from_millis(1)).await;
+        settle().await;
+        assert!(
+            !peer.serve_as_peer(genesis.clone()),
+            "no new round before the refetch delay"
+        );
+
+        tokio::time::advance(Duration::from_millis(1)).await;
+        settle().await;
+        assert!(
+            peer.serve_as_peer(genesis.clone()),
+            "a new round arms after the refetch delay"
+        );
+        tokio::time::timeout(Duration::from_secs(5), committing)
+            .await
+            .expect("the commit finishes")
+            .expect("the task does not panic")
+            .expect("the commit succeeds");
+        assert_eq!(*attempts.lock().unwrap(), 2);
         assert_eq!(*committed.lock().unwrap(), vec![genesis.hash()]);
     }
 }

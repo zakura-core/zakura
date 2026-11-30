@@ -952,16 +952,14 @@ async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
     // and outside everything the format gives rules for.
     let mut restricted = vec![0x00, 0x60, 0x20];
     restricted.extend([0x11; 32]);
-    // Sixteen signatures, the most the small-opcode multisig shape here can require, put the
-    // spend past the default relay size, which fifteen of these signatures do not.
-    let sixteen: Vec<Vec<u8>> = vec![keys[0][0].public_key(); 16];
+    let fifteen: Vec<Vec<u8>> = vec![keys[0][0].public_key(); 15];
     let large = PqFunded {
         kind: PqFundedKind::Pq {
             parameters: set,
-            body: multisig_body(&sixteen, 16),
+            body: multisig_body(&fifteen, 15),
         },
         key_set: 0,
-        signers: vec![0; 16],
+        signers: vec![0; 15],
     };
     let fixture = vec![
         single(0)?,
@@ -1001,6 +999,8 @@ async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
             key_set: 0,
             signers: Vec::new(),
         },
+        // The second input of the oversized spend, which takes it past the relay size cap.
+        single(1)?,
     ];
     let mut config = os_assigned_rpc_port_config(false, &net)?;
     config.mempool.debug_enable_at_height = Some(0);
@@ -1237,9 +1237,12 @@ async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
     )?
     .is_valid(0)
     .wrap_err("a wrapped namespace script stays spendable after activation")?;
-    // A valid sixteen-signature spend is accepted by consensus and refused by relay, which
-    // caps how large a transaction it will forward.
-    let oversized_entry = &fixture[8];
+    // A valid spend of the fifteen-signature input and one more single-key input is accepted
+    // by consensus and refused by relay, which caps how large a transaction it will forward.
+    // Fifteen is the most signature checks relay accepts in one post-quantum input, and
+    // fifteen of these signatures alone stay under that cap, hence the second input. Every
+    // input is standard, so the size is the only reason relay has to refuse it.
+    let oversized_entries = [8usize, 10];
     let mut oversized = transaction(
         OutPoint {
             hash: funding.hash(),
@@ -1248,44 +1251,78 @@ async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
         funded_value,
         miner.script(),
     );
-    install(
-        &mut oversized,
-        0,
-        &oversized_entry.arguments(oversized_entry.placeholders()),
-        oversized_entry.revealed(),
-    );
+    if let Transaction::V5 {
+        inputs, outputs, ..
+    } = &mut oversized
+    {
+        inputs.push(Input::PrevOut {
+            outpoint: OutPoint {
+                hash: funding.hash(),
+                index: 10,
+            },
+            unlock_script: Script::new(&[]),
+            sequence: u32::MAX,
+        });
+        outputs[0] = Output::new((funded_value + funded_value)?, miner.script());
+    }
+    for (input_index, &entry) in oversized_entries.iter().enumerate() {
+        let entry = &fixture[entry];
+        install(
+            &mut oversized,
+            input_index,
+            &entry.arguments(entry.placeholders()),
+            entry.revealed(),
+        );
+    }
     let large_fee = zakura_chain::transaction::zip317::conventional_fee(&oversized);
     if let Transaction::V5 { outputs, .. } = &mut oversized {
-        outputs[0] = Output::new((funded_value - large_fee)?.constrain()?, miner.script());
-    }
-    let previous = Output::new(funded_value, oversized_entry.lock_script());
-    let digest = oversized
-        .sighasher(NetworkUpgrade::Nu5, Arc::new(vec![previous.clone()]))?
-        .sighash(
-            HashType::ALL,
-            Some((0, oversized_entry.revealed().0.clone())),
+        outputs[0] = Output::new(
+            (outputs[0].value() - large_fee)?.constrain()?,
+            miner.script(),
         );
-    let mut signature =
-        keys[0][0].sign(&digest.0, output::signing_context(net.network_type(), set));
-    signature.push(1);
-    install(
-        &mut oversized,
-        0,
-        &oversized_entry.arguments(vec![signature; 16]),
-        oversized_entry.revealed(),
-    );
+    }
+    let previous: Vec<Output> = oversized_entries
+        .iter()
+        .map(|&entry| Output::new(funded_value, fixture[entry].lock_script()))
+        .collect();
+    let hasher = oversized.sighasher(NetworkUpgrade::Nu5, Arc::new(previous.clone()))?;
+    let context = output::signing_context(net.network_type(), set);
+    for (input_index, &entry) in oversized_entries.iter().enumerate() {
+        let entry = &fixture[entry];
+        let digest = hasher.sighash(
+            HashType::ALL,
+            Some((input_index, entry.revealed().0.clone())),
+        );
+        let signatures = entry
+            .signers
+            .iter()
+            .map(|&signer| {
+                let mut signature = keys[entry.key_set][signer].sign(&digest.0, context);
+                signature.push(1);
+                signature
+            })
+            .collect();
+        install(
+            &mut oversized,
+            input_index,
+            &entry.arguments(signatures),
+            entry.revealed(),
+        );
+    }
     assert!(oversized.zcash_serialize_to_vec()?.len() > 250_000);
-    zakura_script::CachedFfiTransaction::new_for_network(
+    let verifier = zakura_script::CachedFfiTransaction::new_for_network(
         Arc::new(oversized.clone()),
-        Arc::new(vec![previous]),
+        Arc::new(previous),
         &net,
         activation,
-    )?
-    .is_valid(0)?;
+    )?;
+    for input_index in 0..oversized_entries.len() {
+        verifier.is_valid(input_index)?;
+    }
     let error = client
         .send_raw_transaction(&oversized)
         .await
-        .expect_err("valid sixteen-signature spend exceeds default relay size");
+        .expect_err("a valid spend larger than the default relay size is refused");
     assert!(
         error.to_string().contains("configured mempool maximum"),
         "relay rejects the size, not the valid signatures: {error}"

@@ -375,6 +375,38 @@ impl StartCmd {
         Ok(())
     }
 
+    /// Says which peers this node cannot exchange transactions with, when it runs P2P v2
+    /// without `tx-relay`. Over P2P v2 only `tx-relay` carries transactions.
+    ///
+    /// The node still starts, because the operator chose the config. `validate_mempool_config`
+    /// refuses the classic pool on a `zakura`-only stack.
+    fn transaction_relay_gap(
+        config: &ZakuradConfig,
+        pool: mempool::config::Implementation,
+    ) -> Option<String> {
+        let network = &config.network;
+        let runs_tx_relay =
+            network.zakura.tx_relay.enabled && pool == mempool::config::Implementation::Core;
+        if !network.v2_p2p() || runs_tx_relay {
+            return None;
+        }
+        let reason = if pool == mempool::config::Implementation::Classic {
+            "mempool.implementation = \"classic\" runs without tx-relay"
+        } else {
+            "network.zakura.tx_relay.enabled = false"
+        };
+        Some(if network.legacy_p2p() {
+            format!(
+                "{reason}, so this node exchanges transactions only with legacy TCP peers; \
+                 its P2P v2 peers get none from it and send it none"
+            )
+        } else {
+            format!(
+                "{reason} on network.p2p_stack = \"zakura\", so this node relays no transactions"
+            )
+        })
+    }
+
     /// Refuses miner mesh settings that cannot work together, and warns when the gateway
     /// would be of no use to other miners.
     ///
@@ -970,26 +1002,26 @@ impl StartCmd {
         // handed to the core below.
         let v2_p2p = config.network.v2_p2p();
         let pool_implementation = config.mempool.implementation.resolve(v2_p2p);
-        // The service is registered on the v2 endpoint, which a legacy-only
-        // stack never starts, so a legacy-only core keeps the adapter path.
-        let tx_relay_port = if config.network.zakura.tx_relay.enabled && v2_p2p {
-            if pool_implementation == mempool::config::Implementation::Core {
-                let port = mempool::core::TxRelayPort::new();
-                custom_services.push(zakura_network::zakura::tx_relay_service(
-                    port.handle(),
-                    port.may_cool(),
-                    &config.network.zakura.tx_relay,
-                    config.network.unconditional_peers.clone(),
-                ));
-                Some(port)
-            } else {
-                // `tx-relay` is on by default, so this is the `classic` rollback.
-                info!("tx-relay runs only with the pool core, so it stays off");
-                None
-            }
+        // The service is registered on the v2 endpoint, which a legacy-only stack never
+        // starts.
+        let tx_relay_port = if config.network.zakura.tx_relay.enabled
+            && v2_p2p
+            && pool_implementation == mempool::config::Implementation::Core
+        {
+            let port = mempool::core::TxRelayPort::new();
+            custom_services.push(zakura_network::zakura::tx_relay_service(
+                port.handle(),
+                port.may_cool(),
+                &config.network.zakura.tx_relay,
+                config.network.unconditional_peers.clone(),
+            ));
+            Some(port)
         } else {
             None
         };
+        if let Some(gap) = Self::transaction_relay_gap(&config, pool_implementation) {
+            warn!("{gap}");
+        }
 
         // BPv1 runs when enabled, which is the default, and headerchain is attached
         // (`Zakura` or `Dual` p2p_stack — strictly absent in `Legacy`, `dual-1`).

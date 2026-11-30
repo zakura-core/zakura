@@ -150,6 +150,38 @@ fn the_classic_pool_needs_legacy_peers() {
     }
 }
 
+/// A node that runs P2P v2 without `tx-relay` warns which peers it cannot exchange
+/// transactions with: none on `zakura`, only legacy TCP peers on `dual`.
+#[test]
+fn a_node_without_tx_relay_names_its_transaction_relay_gap() {
+    use crate::components::mempool::config::Implementation;
+
+    for stack in [P2pStack::Legacy, P2pStack::Dual, P2pStack::Zakura] {
+        for pool in [Implementation::Classic, Implementation::Core] {
+            for tx_relay in [true, false] {
+                let mut config = ZakuradConfig::default();
+                config.network.p2p_stack = stack;
+                config.network.zakura.tx_relay.enabled = tx_relay;
+                let gap = StartCmd::transaction_relay_gap(&config, pool);
+                let runs_tx_relay = tx_relay && pool == Implementation::Core;
+                match (stack, runs_tx_relay) {
+                    (P2pStack::Legacy, _) | (_, true) => assert_eq!(gap, None),
+                    (P2pStack::Dual, false) => assert!(
+                        gap.as_deref()
+                            .is_some_and(|gap| gap.contains("only with legacy TCP peers")),
+                        "{stack:?}, {pool:?}, tx_relay = {tx_relay}: {gap:?}"
+                    ),
+                    (_, false) => assert!(
+                        gap.as_deref()
+                            .is_some_and(|gap| gap.contains("relays no transactions")),
+                        "{stack:?}, {pool:?}, tx_relay = {tx_relay}: {gap:?}"
+                    ),
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn blocksync_throughput_probe_requires_v2_p2p() {
     let cmd = StartCmd {

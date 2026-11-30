@@ -2343,7 +2343,7 @@ mod tests {
         let unknown_payload = b"unknown-kind-frame".to_vec();
         // Reset and drop unknown kind 9.
         hostile.send_frame(9, unknown_payload.clone()).await?;
-        // Deliver known gossip kind 2.
+        // Deliver the known recorder kind.
         hostile.send_frame(TEST_RECORDER_STREAM, known_payload.clone()).await?;
 
         await_until("known-kind frame delivered", Duration::from_secs(5), || {
@@ -2363,6 +2363,48 @@ mod tests {
         assert!(
             !delivered.iter().any(|m| m.frame.payload == unknown_payload),
             "unknown-kind frame must be reset before delivery, got {delivered:?}"
+        );
+
+        hostile.shutdown().await;
+        cluster.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retired_legacy_kinds_are_reset_and_the_connection_survives() -> Result<(), BoxError> {
+        // A v1.9.0 peer still opens kind 3, and could open kind 2. This node no longer
+        // registers either, so it resets those streams and keeps the connection: frames of a
+        // known kind sent before and after them are still delivered.
+        let _guard = zakura_test::init();
+        let mut cluster = ZakuraTestCluster::new();
+        let victim_idx = cluster.spawn_node(1).await?;
+        let victim = cluster.node(victim_idx);
+        let recorder = victim.recorder();
+        let hostile =
+            HostilePeer::connect_native_with_capabilities(victim, 2, ZAKURA_CAP_TEST_RECORDER)
+                .await?;
+
+        let legacy_payload = b"legacy-kind-frame".to_vec();
+        for (index, kind) in [2, 3].into_iter().enumerate() {
+            hostile.send_frame(kind, legacy_payload.clone()).await?;
+            let known_payload = format!("known-kind-frame-{index}").into_bytes();
+            hostile
+                .send_frame(TEST_RECORDER_STREAM, known_payload.clone())
+                .await?;
+            await_until(
+                "known-kind frame delivered after a legacy-kind stream",
+                Duration::from_secs(5),
+                || recorder.contains_payload(TEST_RECORDER_STREAM, &known_payload),
+            )
+            .await?;
+        }
+
+        assert!(
+            !recorder
+                .drain()
+                .iter()
+                .any(|m| m.frame.payload == legacy_payload),
+            "a legacy-kind frame must be reset before delivery"
         );
 
         hostile.shutdown().await;

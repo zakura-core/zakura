@@ -513,7 +513,11 @@ fn each_neutral_close_closes_in_its_witness() {
 }
 
 /// The generated IDs no `tx-relay` scenario reaches, each with why.
-const UNREACHED: [(&str, &str); 5] = [
+const UNREACHED: [(&str, &str); 6] = [
+    (
+        "tx-relay/s10v2/have-credit/cadence-never-closes",
+        "a valid grant needs 128 entries the node sent, so no peer runs the cadence's 2,402 dry before row 18 closes it",
+    ),
     (
         "tx-relay/s9v2/have/over-rate-closes",
         "no peer floods: it can't tell which Have overran the node's bucket",

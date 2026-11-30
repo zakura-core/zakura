@@ -997,6 +997,12 @@ Body ranges follow one snapshot of the selected header branch, including retaine
 bodies when first-received mining chooses a different equal-work tip. The response stops at the
 first unavailable selected body rather than substituting a body from another branch at that height.
 
+A node whose state lacks genesis requests it with `GetBlocks { start_height: 0, count: 1 }`.
+It expects the network's genesis hash at height 0, so the identity check below refuses any other
+block. The node keeps one such request live across all of its connections, and a peer that fails
+it waits 30 seconds before the node asks it again. Scheduled ranges start above the verified tip,
+so they never include height 0. The receiver serves height 0 like any other height.
+
 Repeated unavailable-range requests still consume lookup work. The receiver MUST bound that work
 even when responses are small and output backpressure does not engage. Continuous requests MUST
 yield shared execution so another runnable peer can progress. Prioritization policy remains

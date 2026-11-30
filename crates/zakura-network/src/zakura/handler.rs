@@ -1092,6 +1092,8 @@ pub struct ZakuraHeaderSyncDriverStartup {
     pub header_chain_port: Arc<dyn zakura_node_services::header_chain::Port>,
     /// Optional shared body claims coordinating native block sync with BPv1.
     pub body_claims: Option<zakura_node_services::body_claims::SharedBodyClaims>,
+    /// The native genesis request for a node whose state lacks genesis.
+    pub genesis_fetch: Option<super::GenesisFetch>,
 }
 
 impl ZakuraEndpoint {
@@ -6284,6 +6286,9 @@ async fn spawn_zakura_endpoint_inner(
             startup.trace = trace.clone();
             if let Some(claims) = driver_startup.body_claims.clone() {
                 startup = startup.with_body_claims(claims);
+            }
+            if let Some(fetch) = driver_startup.genesis_fetch.clone() {
+                startup = startup.with_genesis_fetch(fetch);
             }
             // With `checkpoint_sync = false` the verifier stops checkpointing
             // lower than this, so the cap only ever misses heights, never caps

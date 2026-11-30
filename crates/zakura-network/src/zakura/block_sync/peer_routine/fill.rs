@@ -149,13 +149,13 @@ pub(super) struct FillReport {
 /// Requester and transport capacity for one request, acquired before any work
 /// is taken or any byte is charged. Dropping it releases what it still holds,
 /// in field order.
-struct RequestCapacity<'a> {
+pub(super) struct RequestCapacity<'a> {
     /// A reserved slot in this peer's guarded outbound queue.
-    slot: GuardedFrameSlot<'a>,
+    pub(super) slot: GuardedFrameSlot<'a>,
     /// The writer-fenced exchange that the request's response will end.
-    exchange: Exchange,
+    pub(super) exchange: Exchange,
     /// This request's entry in the node-wide requester pool.
-    entry: PoolEntry,
+    pub(super) entry: PoolEntry,
 }
 
 /// A contiguous run that the work queue holds provisionally for one attempt's
@@ -607,7 +607,7 @@ impl PeerIO {
     /// Acquire a requester pool entry, an exchange, and a guarded transport slot,
     /// in that order. A refusal releases whatever this call already acquired.
     /// `FillStop::Budget` means the node-wide requester pool is empty.
-    fn acquire_request_capacity<'a>(
+    pub(super) fn acquire_request_capacity<'a>(
         &self,
         request_sender: &'a FramedSend,
     ) -> Result<RequestCapacity<'a>, FillStop> {

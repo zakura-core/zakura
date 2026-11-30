@@ -48,6 +48,7 @@ pub mod block_sync_observe;
 mod config;
 mod error;
 mod events;
+mod genesis;
 mod peer_registry;
 mod peer_routine;
 mod pipe;
@@ -88,6 +89,7 @@ pub use events::{
     BlockApplyOutcome, BlockApplyResult, BlockApplyToken, BlockSyncAction, BlockSyncBlockMeta,
     BlockSyncEvent, BlockSyncMisbehavior,
 };
+pub use genesis::GenesisFetch;
 #[cfg(any(test, zakura_sim, feature = "zakura-testkit"))]
 pub use peer_routine::routine_accepts_body;
 pub use reactor::spawn_block_sync_reactor;

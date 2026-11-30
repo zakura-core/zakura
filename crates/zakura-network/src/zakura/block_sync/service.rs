@@ -999,7 +999,8 @@ impl Service for BlockSyncService {
                             run_cancel,
                             wiring.trace,
                             wiring.decoded_pool.clone(),
-                        );
+                        )
+                        .with_genesis_fetch(wiring.genesis_fetch);
                         #[cfg(any(test, zakura_sim))]
                         let routine = routine.with_observer(wiring.observer);
                         zakura_rt::select! {

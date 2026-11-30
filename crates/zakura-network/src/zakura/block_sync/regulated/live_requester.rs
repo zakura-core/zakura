@@ -330,6 +330,17 @@ impl FrameWriteClaim for FencedRequest {
     }
 }
 
+/// The write claim of a genesis request, which takes no scheduler work.
+#[derive(Debug)]
+pub(crate) struct GenesisRequestWrite(pub(crate) ExchangeWriter);
+
+impl FrameWriteClaim for GenesisRequestWrite {
+    fn try_start(&self) -> bool {
+        self.0.try_start(|| true)
+    }
+    fn written(&self) {}
+}
+
 #[cfg(all(test, not(zakura_sim)))]
 mod tests {
     use super::*;

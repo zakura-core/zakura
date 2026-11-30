@@ -134,6 +134,7 @@ where
             announcement_claims,
         )),
         body_claims: None,
+        genesis_fetch: None,
     })
 }
 

@@ -50,6 +50,7 @@ use std::{sync::Arc, time::Duration};
 use zakura_chain::block;
 
 mod fill;
+mod genesis;
 #[cfg(any(test, feature = "p2p-fuzz"))]
 pub use fill::{replay_block_fill_bytes, BlockFillReplaySummary};
 mod io;
@@ -209,6 +210,7 @@ pub(super) struct PeerRoutine {
     config: ZakuraBlockSyncConfig,
     state: PeerState,
     io: PeerIO,
+    genesis: genesis::GenesisLane,
 }
 
 impl PeerRoutine {
@@ -285,6 +287,7 @@ impl PeerRoutine {
             },
             config,
             state,
+            genesis: genesis::GenesisLane::default(),
         }
     }
 
@@ -446,6 +449,7 @@ impl PeerRoutine {
                 self.handle_deadlines(now)?;
             }
             self.flush_pending_status();
+            self.drive_genesis(now);
             let retry_filter_deadline = if self.io.session.outbound_capacity() > 0 {
                 self.try_fill().retry_at
             } else {
@@ -466,6 +470,9 @@ impl PeerRoutine {
             zakura_rt::pin!(timeout);
             let outbound_queue_poll = time::sleep(OUTBOUND_FULL_POLL_INTERVAL);
             zakura_rt::pin!(outbound_queue_poll);
+            let genesis_wake = self.genesis_wake(Instant::now());
+            let genesis_sleep = time::sleep_until(genesis_wake.unwrap_or_else(Instant::now));
+            zakura_rt::pin!(genesis_sleep);
 
             // The routine's snapshot, once per iteration, after the deadlines
             // and the fill above have reserved or released request bytes. The
@@ -514,6 +521,7 @@ impl PeerRoutine {
                 entry = request_pool.entry(), if self.state.request_pool_waiting => { drop(entry); }
                 _ = bbr_trace_ticks.tick() => self.trace_bbr_sample(),
                 _ = &mut outbound_queue_poll, if !outbound_queue_has_capacity => {}
+                _ = &mut genesis_sleep, if genesis_wake.is_some() => {}
             }
         }
     }
@@ -567,6 +575,9 @@ impl PeerRoutine {
             self.publish_slot_diagnostics();
         }
         let height = match authorization {
+            Authorization::Block(super::genesis::GENESIS_HEIGHT) => {
+                return self.handle_genesis_body(frame.payload);
+            }
             Authorization::Block(height) => height,
             Authorization::Status(status) => {
                 self.trace_message_received("status");
@@ -582,10 +593,16 @@ impl PeerRoutine {
                     Outcome::Done => "blocks_done",
                     Outcome::Unavailable => "range_unavailable",
                 });
-                self.handle_ending(completed);
+                // A live genesis request whose ending arrives returned no genesis.
+                if completed.range.start() == super::genesis::GENESIS_HEIGHT {
+                    self.fail_genesis(Instant::now());
+                } else {
+                    self.handle_ending(completed);
+                }
                 return Ok(());
             }
             Authorization::IncompatibleHeader => {
+                self.fail_genesis(Instant::now());
                 // Height-only requests cannot identify which live range the
                 // unexpected header belongs to. Defer each still-wanted
                 // body for this supplier without delaying other suppliers.
@@ -641,7 +658,29 @@ impl PeerRoutine {
                 .saturating_sub(super::wire::BLOCK_SYNC_MESSAGE_TYPE_BYTES),
         )
         .unwrap_or(u64::MAX);
-        let (block, raw_payload) = match super::wire::decode_block_payload(frame.payload) {
+        let (block, raw_payload) = self.decode_authorized_body(frame.payload, height)?;
+        self.trace_wake("own_body");
+        self.handle_body(ReceivedBody {
+            height,
+            hash: block.hash(),
+            previous_block_hash: block.header.previous_block_hash,
+            block,
+            raw_payload,
+            serialized_bytes,
+            permit,
+        });
+        Ok(())
+    }
+
+    /// Decode a body that authorization admitted for `height`, then check its
+    /// coinbase height and that its transactions match its header. A failure
+    /// reports misbehavior where it applies and rejects the peer.
+    fn decode_authorized_body(
+        &self,
+        payload: Vec<u8>,
+        height: block::Height,
+    ) -> Result<(Arc<block::Block>, super::wire::DecodedBlockPayload), SinkReject> {
+        let (block, raw_payload) = match super::wire::decode_block_payload(payload) {
             Ok(decoded) => decoded,
             Err(error) => {
                 // A malformed body is `MalformedMessage` misbehavior AND a fatal
@@ -686,17 +725,7 @@ impl PeerRoutine {
                 ));
             }
         }
-        self.trace_wake("own_body");
-        self.handle_body(ReceivedBody {
-            height,
-            hash: block.hash(),
-            previous_block_hash: block.header.previous_block_hash,
-            block,
-            raw_payload,
-            serialized_bytes,
-            permit,
-        });
-        Ok(())
+        Ok((block, raw_payload))
     }
 
     /// Return only unreceived work still owned by this routine. A body already

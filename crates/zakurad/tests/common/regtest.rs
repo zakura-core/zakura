@@ -1240,8 +1240,8 @@ async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
     // A valid spend of the fifteen-signature input and one more single-key input is accepted
     // by consensus and refused by relay, which caps how large a transaction it will forward.
     // Fifteen is the most signature checks relay accepts in one post-quantum input, and
-    // fifteen of these signatures alone stay under that cap, hence the second input. Every
-    // input is standard, so the size is the only reason relay has to refuse it.
+    // fifteen of these signatures alone stay under the size cap, hence the second input.
+    // Every input is standard, so the size is the only reason relay has to refuse it.
     let oversized_entries = [8usize, 10];
     let mut oversized = transaction(
         OutPoint {
@@ -1293,12 +1293,18 @@ async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
             HashType::ALL,
             Some((input_index, entry.revealed().0.clone())),
         );
+        // Signing is deterministic, so each distinct signer signs once and repeats reuse it.
+        let mut signed: Vec<(usize, Vec<u8>)> = Vec::new();
         let signatures = entry
             .signers
             .iter()
             .map(|&signer| {
+                if let Some((_, signature)) = signed.iter().find(|(known, _)| *known == signer) {
+                    return signature.clone();
+                }
                 let mut signature = keys[entry.key_set][signer].sign(&digest.0, context);
                 signature.push(1);
+                signed.push((signer, signature.clone()));
                 signature
             })
             .collect();
@@ -1310,6 +1316,12 @@ async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
         );
     }
     assert!(oversized.zcash_serialize_to_vec()?.len() > 250_000);
+    // Relay refuses on size before it looks at anything else, so standardness is checked
+    // here directly rather than inferred from the error.
+    zakura_consensus::transaction::check::mempool_standard_input_scripts_for_network(
+        &oversized, &previous, &net, activation,
+    )
+    .map_err(|error| eyre!("the oversized spend is standard apart from its size: {error}"))?;
     let verifier = zakura_script::CachedFfiTransaction::new_for_network(
         Arc::new(oversized.clone()),
         Arc::new(previous),

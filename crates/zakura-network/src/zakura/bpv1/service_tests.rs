@@ -88,6 +88,15 @@ async fn bpv1_streams_need_the_stream_version_2_bit() {
     shutdown.cancel();
 }
 
+/// Sessions are granted first come, first served, so a cap below the admitted
+/// connections would let idle peers hold every slot (F-979).
+#[test]
+fn default_session_cap_covers_every_admitted_connection() {
+    let cfg = Config::default();
+    let limits = ZakuraLocalLimits::from_config(&cfg);
+    assert!(cfg.zakura.bpv1.max_sessions >= limits.total_connections());
+}
+
 #[test]
 fn config_default_is_on_and_disabled_adds_zero_envelope_bytes() {
     let mut cfg = Config::default();

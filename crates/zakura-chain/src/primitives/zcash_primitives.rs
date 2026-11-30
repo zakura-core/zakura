@@ -334,6 +334,10 @@ enum SighashError {
     /// Reaching this branch means the caller passed an output whose amount
     /// was not validated by the consensus rules before sighash computation.
     InvalidPreviousOutputAmount,
+    /// The Common signature-hash routine rejected an existing transaction format.
+    Common(zp_tx::sighash::SighashError),
+    /// Zakura's transaction types do not represent v7 transactions.
+    UnsupportedV7,
 }
 
 impl std::fmt::Display for SighashError {
@@ -367,11 +371,20 @@ impl std::fmt::Display for SighashError {
                  the amount should have been validated before sighash \
                  computation",
             ),
+            Self::Common(error) => error.fmt(f),
+            Self::UnsupportedV7 => f.write_str("v7 signature hashes are unsupported"),
         }
     }
 }
 
-impl std::error::Error for SighashError {}
+impl std::error::Error for SighashError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Common(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 /// Compute a signature hash using librustzcash.
 ///
@@ -505,12 +518,15 @@ fn sighash_inner(
         // transaction's effecting data on every call rather than caching it.
         zp_tx::TxVersion::V5 | zp_tx::TxVersion::V6 => {
             let txid_parts = tx_data.digest(zp_tx::txid::TxIdDigester);
-            *zp_tx::sighash::signature_hash(tx_data, &signable_input, &txid_parts).as_ref()
+            *zp_tx::sighash::signature_hash(tx_data, &signable_input, &txid_parts)
+                .map_err(SighashError::Common)?
+                .as_ref()
         }
         // `signature_hash` sends these versions to the same function, without the digests.
         zp_tx::TxVersion::Sprout(_) | zp_tx::TxVersion::V3 | zp_tx::TxVersion::V4 => {
             v4_signature_hash(tx_data, &signable_input)
         }
+        zp_tx::TxVersion::V7 => return Err(SighashError::UnsupportedV7),
     };
     Ok(SigHash(sighash))
 }

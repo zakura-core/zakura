@@ -494,7 +494,7 @@ pub const COMPOSED_SLOTS: usize = 20;
 
 /// The first byte of every composed prefix: [`TxRelayWire`]'s generator.
 /// Any other first byte draws the default scenario.
-pub const COMPOSED_VERSION: u8 = 1;
+pub const COMPOSED_VERSION: u8 = 2;
 
 /// The length of a composed prefix.
 pub const COMPOSED_BYTES: usize = 4 + COMPOSED_SLOTS;
@@ -713,7 +713,7 @@ fn row_prefix(answer: Answer, hello: HelloMode, steps: &[RelayStep]) -> [u8; COM
 const WAIT: RelayStep = RelayStep::Wait { secs: 1 };
 
 /// One witness and one twin per fault row of `tx-relay`'s close table.
-pub const ROW_WITNESSES: [RowWitness; 8] = [
+pub const ROW_WITNESSES: [RowWitness; 10] = [
     RowWitness {
         row: CloseRow::RELAY_CLOSE_3,
         witness: || row_prefix(Answer::Serve, HelloMode::First, &[RelayStep::MalformedHave]),
@@ -806,6 +806,28 @@ pub const ROW_WITNESSES: [RowWitness; 8] = [
                 &[RelayStep::Announce, WAIT],
             )
         },
+        twin: || {
+            row_prefix(
+                Answer::Serve,
+                HelloMode::First,
+                &[RelayStep::Announce, WAIT],
+            )
+        },
+    },
+    RowWitness {
+        row: CloseRow::RELAY_CLOSE_17,
+        witness: || row_prefix(Answer::Never, HelloMode::First, &[RelayStep::OverrunCredit]),
+        twin: || {
+            row_prefix(
+                Answer::Never,
+                HelloMode::First,
+                &[RelayStep::AnnounceFake { count: 1_024 }, WAIT],
+            )
+        },
+    },
+    RowWitness {
+        row: CloseRow::RELAY_CLOSE_18,
+        witness: || row_prefix(Answer::Serve, HelloMode::First, &[RelayStep::BadGrant]),
         twin: || {
             row_prefix(
                 Answer::Serve,

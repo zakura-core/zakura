@@ -73,6 +73,8 @@ impl MessageSample for TxRelayMessage {
                 body: vec![9; largest],
             },
             Self::NotFound(witnessed(6)),
+            Self::HaveCredit(1),
+            Self::HaveCredit(u32::MAX),
         ]
     }
 
@@ -87,21 +89,29 @@ impl MessageSample for TxRelayMessage {
             (any_id(), prop::collection::vec(any::<u8>(), 1..64))
                 .prop_map(|(id, body)| Self::Tx { id, body }),
             any_id().prop_map(Self::NotFound),
+            (1..=u32::MAX).prop_map(Self::HaveCredit),
         ]
         .boxed()
     }
 
     fn violations() -> Vec<Violation<Self>> {
-        vec![Violation {
-            // A zero count, padded to the row's minimum length.
-            name: "have with no ids",
-            frame: frame(Self::Have(vec![(legacy(1), 1)]).message_type(), {
-                let mut payload = vec![0];
-                payload.extend_from_slice(&[0; 68]);
-                payload
-            }),
-            rejected_by: |error| matches!(error, WireError::CountOutOfRange { count: 0, .. }),
-        }]
+        vec![
+            Violation {
+                // A zero count, padded to the row's minimum length.
+                name: "have with no ids",
+                frame: frame(Self::Have(vec![(legacy(1), 1)]).message_type(), {
+                    let mut payload = vec![0];
+                    payload.extend_from_slice(&[0; 68]);
+                    payload
+                }),
+                rejected_by: |error| matches!(error, WireError::CountOutOfRange { count: 0, .. }),
+            },
+            Violation {
+                name: "have credit of zero",
+                frame: frame(Self::HaveCredit(1).message_type(), vec![0; 4]),
+                rejected_by: |error| matches!(error, WireError::OutOfRange("have credit")),
+            },
+        ]
     }
 
     fn opaque_types() -> &'static [u16] {

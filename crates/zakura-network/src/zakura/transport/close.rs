@@ -214,6 +214,10 @@ impl CloseRow {
     pub const RELAY_CLOSE_11: Self = Self("relay-close-11");
     /// A `Tx` body that doesn't decode.
     pub const RELAY_CLOSE_12: Self = Self("relay-close-12");
+    /// A `Have` with more entries than the receiver granted.
+    pub const RELAY_CLOSE_17: Self = Self("relay-close-17");
+    /// A `HaveCredit` outside the grant rule.
+    pub const RELAY_CLOSE_18: Self = Self("relay-close-18");
 }
 
 /// Why a close assigns the peer no fault.

@@ -37,8 +37,8 @@ use serde::{Deserialize, Serialize};
 use zakura_chain::transaction::{Hash, UnminedTxId};
 use zakura_network::zakura::{
     tx_relay_sim::{
-        TxRelayMessage, HAVE_RATE, KNOWN_CAP, MAX_HAVE_ENTRIES, MAX_SERVES, MAX_TX_BYTES,
-        PENDING_PER_PEER, TX_RELAY_DATA_KIND, TX_RELAY_STATE_KIND, TX_RELAY_STREAMS,
+        TxRelayMessage, HAVE_CREDIT, HAVE_RATE, KNOWN_CAP, MAX_HAVE_ENTRIES, MAX_SERVES,
+        MAX_TX_BYTES, TX_RELAY_DATA_KIND, TX_RELAY_STATE_KIND, TX_RELAY_STREAMS,
         ZAKURA_CAP_TX_RELAY,
     },
     wire_codec::{decode_frame, encode_frame},
@@ -126,6 +126,8 @@ pub enum RelayRow {
     GetTxs,
     /// `NotFound`, on the state stream.
     NotFound,
+    /// `HaveCredit`, on the state stream.
+    HaveCredit,
     /// `Have`, on the data stream.
     Have,
     /// `Tx`, on the data stream.
@@ -134,10 +136,11 @@ pub enum RelayRow {
 
 impl RelayRow {
     /// Every row, state stream first.
-    pub const ALL: [RelayRow; 5] = [
+    pub const ALL: [RelayRow; 6] = [
         RelayRow::Hello,
         RelayRow::GetTxs,
         RelayRow::NotFound,
+        RelayRow::HaveCredit,
         RelayRow::Have,
         RelayRow::Tx,
     ];
@@ -174,11 +177,12 @@ pub enum RelayStep {
         /// How many.
         count: u16,
     },
-    /// Announces [`PENDING_PER_PEER`] and 64 more fresh ids, paced, past
-    /// the node's pending set.
+    /// Announces [`HAVE_CREDIT`] and 64 more fresh ids, paced by the
+    /// node's credit, past what a session holds.
     FillPending,
-    /// Announces [`KNOWN_CAP`] and 64 more fresh ids, paced, past the
-    /// node's skip set.
+    /// Announces [`KNOWN_CAP`] and 64 more fresh ids, paced by the node's
+    /// credit, past the node's skip set. They are too large to fetch, so
+    /// the node holds none of them and grants their credit back.
     FillKnown,
     /// Asks for the oldest id the node announced that it hasn't fetched.
     Fetch,
@@ -232,6 +236,12 @@ pub enum RelayStep {
     /// in one write, for ids it announced, while the peer stops reading its
     /// data stream: row 8, neutral.
     TooManyRequests,
+    /// Fresh ids for its whole credit, then a full `Have` more, in one
+    /// write: row 17. Every id it holds takes a slot the node can't grant
+    /// back, so the second frame passes the credit.
+    OverrunCredit,
+    /// A `HaveCredit` below the grant minimum: row 18.
+    BadGrant,
 }
 
 impl RelayStep {
@@ -262,7 +272,7 @@ impl RelayStep {
     /// the harness's generator. The bound fillers come last: they announce
     /// tens of thousands of ids. The header faults close at once, one per
     /// row and fault.
-    pub const FAULTS: [RelayStep; 25] = [
+    pub const FAULTS: [RelayStep; 30] = [
         RelayStep::BadHello,
         RelayStep::UnrequestedTx { tx: 0 },
         RelayStep::UnrequestedNotFound,
@@ -288,6 +298,11 @@ impl RelayStep {
         header_fault(RelayRow::Tx, HeaderFault::ReservedFlags),
         header_fault(RelayRow::Tx, HeaderFault::ShortPayload),
         header_fault(RelayRow::Tx, HeaderFault::LongPayload),
+        RelayStep::OverrunCredit,
+        RelayStep::BadGrant,
+        header_fault(RelayRow::HaveCredit, HeaderFault::ReservedFlags),
+        header_fault(RelayRow::HaveCredit, HeaderFault::ShortPayload),
+        header_fault(RelayRow::HaveCredit, HeaderFault::LongPayload),
     ];
 }
 
@@ -520,6 +535,8 @@ struct Session {
     announced: VecDeque<UnminedTxId>,
     /// Every id the node announced on it.
     told: BTreeSet<TxKey>,
+    /// `Have` entries the node granted it that it has not sent.
+    credit: usize,
     /// Until when, in milliseconds since the run's start, its data reader
     /// reads nothing.
     data_paused: Arc<AtomicU64>,
@@ -714,6 +731,7 @@ impl RelayPeer {
             node_hellos: 0,
             announced: VecDeque::new(),
             told: BTreeSet::new(),
+            credit: HAVE_CREDIT,
             data_paused,
         })
     }
@@ -838,7 +856,10 @@ impl RelayPeer {
                 {
                     return;
                 }
-                if connection.to_announce.is_empty() && at >= next_step {
+                // Steps wait for paced announcements, but not for credit
+                // the node may never grant.
+                let paced = connection.to_announce.is_empty() || session.credit == 0;
+                if paced && at >= next_step {
                     match steps.next() {
                         Some(step) => {
                             match self.step(conn, step, &mut session, &mut connection).await {
@@ -856,7 +877,7 @@ impl RelayPeer {
                     }
                 }
             }
-            let wake = self.next_wake(admitted, &mut connection, next_step, reopen_at);
+            let wake = self.next_wake(admitted, &session, &mut connection, next_step, reopen_at);
             let event = zakura_rt::select! {
                 event = incoming.recv() => event,
                 () = sleep_until(wake) => continue,
@@ -898,6 +919,7 @@ impl RelayPeer {
     fn next_wake(
         &self,
         admitted: bool,
+        session: &Session,
         connection: &mut Connection,
         next_step: Duration,
         reopen_at: Option<Duration>,
@@ -908,7 +930,7 @@ impl RelayPeer {
             if !connection.asked.is_empty() && self.spec.answer != Answer::Never {
                 wake = wake.min(connection.next_answer);
             }
-            if let Some(bytes) = self.next_have_bytes(connection) {
+            if let Some(bytes) = self.next_have_bytes(session, connection) {
                 let at = now();
                 wake = wake.min(connection.sender.ready_at(bytes, at));
             } else {
@@ -993,6 +1015,10 @@ impl RelayPeer {
                         session.announced.push_back(id);
                     }
                 }
+            }
+            TxRelayMessage::HaveCredit(add) => {
+                let add = usize::try_from(add).unwrap_or(usize::MAX);
+                session.credit = session.credit.saturating_add(add);
             }
             TxRelayMessage::Hello { .. }
             | TxRelayMessage::Tx { .. }
@@ -1084,10 +1110,21 @@ impl RelayPeer {
             && (state.is_empty() || self.write_all(connection, &mut session.state, state).await)
     }
 
-    /// The payload bytes of the next paced `Have`, if one waits.
-    fn next_have_bytes(&self, connection: &Connection) -> Option<u64> {
-        let entries = connection.to_announce.len().min(MAX_HAVE_ENTRIES);
+    /// The payload bytes of the next paced `Have`, if one waits and the
+    /// node's credit lets it go.
+    fn next_have_bytes(&self, session: &Session, connection: &Connection) -> Option<u64> {
+        let entries = Self::have_entries(session, connection);
         (entries > 0).then(|| have_bytes(entries))
+    }
+
+    /// How many entries the next paced `Have` takes: what waits, within one
+    /// frame and the node's credit.
+    fn have_entries(session: &Session, connection: &Connection) -> usize {
+        connection
+            .to_announce
+            .len()
+            .min(MAX_HAVE_ENTRIES)
+            .min(session.credit)
     }
 
     /// Sends the next paced `Have` if its bucket pays for it.
@@ -1097,7 +1134,7 @@ impl RelayPeer {
         connection: &mut Connection,
         at: Duration,
     ) -> bool {
-        let Some(bytes) = self.next_have_bytes(connection) else {
+        let Some(bytes) = self.next_have_bytes(session, connection) else {
             return true;
         };
         if !connection.sender.try_pay(bytes, at) {
@@ -1106,7 +1143,8 @@ impl RelayPeer {
         // The node's bucket is at least as deep and refills faster, so a
         // paced frame always fits it.
         connection.receiver.try_pay(bytes, at);
-        let take = connection.to_announce.len().min(MAX_HAVE_ENTRIES);
+        let take = Self::have_entries(session, connection);
+        session.credit -= take;
         let entries: Vec<(UnminedTxId, u32)> = connection.to_announce.drain(..take).collect();
         connection.announced.extend(entries.iter().copied());
         let have = TxRelayMessage::Have(entries);
@@ -1154,15 +1192,15 @@ impl RelayPeer {
                 (Vec::new(), Vec::new())
             }
             RelayStep::AnnounceFake { count } => {
-                self.queue_fresh(connection, usize::from(count));
+                self.queue_fresh(connection, usize::from(count), FAKE_SIZE);
                 (Vec::new(), Vec::new())
             }
             RelayStep::FillPending => {
-                self.queue_fresh(connection, PENDING_PER_PEER + 64);
+                self.queue_fresh(connection, HAVE_CREDIT + 64, FAKE_SIZE);
                 (Vec::new(), Vec::new())
             }
             RelayStep::FillKnown => {
-                self.queue_fresh(connection, KNOWN_CAP + 64);
+                self.queue_fresh(connection, KNOWN_CAP + 64, MAX_TX_BYTES + 1);
                 (Vec::new(), Vec::new())
             }
             RelayStep::Fetch => match session.announced.pop_front() {
@@ -1272,6 +1310,7 @@ impl RelayPeer {
                     },
                     RelayRow::GetTxs => TxRelayMessage::GetTxs(id),
                     RelayRow::NotFound => TxRelayMessage::NotFound(id),
+                    RelayRow::HaveCredit => TxRelayMessage::HaveCredit(1),
                     RelayRow::Have => TxRelayMessage::Have(vec![(id, FAKE_SIZE)]),
                     RelayRow::Tx => TxRelayMessage::Tx {
                         id: self.bodies[0].0,
@@ -1338,6 +1377,42 @@ impl RelayPeer {
                 pause_reads(session);
                 (Vec::new(), ids.into_iter().map(ask).collect())
             }
+            RelayStep::OverrunCredit => {
+                // With no credit left, a grant may be on its way, so the
+                // overrun would not be sure.
+                if session.credit == 0 {
+                    return Some(true);
+                }
+                let fresh = |count: usize, connection: &mut Connection| {
+                    let ids = (0..count).map(|_| (self.fresh(connection), FAKE_SIZE));
+                    TxRelayMessage::Have(ids.collect())
+                };
+                let spent = fresh(session.credit, connection);
+                let past = fresh(MAX_HAVE_ENTRIES, connection);
+                session.credit = 0;
+                let mut outs = vec![
+                    Out::conformant(&spent),
+                    Out::breaking(&past, Label::BadContent, CloseRow::RELAY_CLOSE_17),
+                ];
+                for out in &mut outs {
+                    let bytes = u64::try_from(out.payload.len()).unwrap_or(u64::MAX);
+                    if !connection.receiver.try_pay(bytes, now()) {
+                        out.family = out.family.with(Label::OverRate);
+                    }
+                }
+                (outs, Vec::new())
+            }
+            RelayStep::BadGrant => {
+                let grant = TxRelayMessage::HaveCredit(1);
+                (
+                    Vec::new(),
+                    vec![Out::breaking(
+                        &grant,
+                        Label::BadContent,
+                        CloseRow::RELAY_CLOSE_18,
+                    )],
+                )
+            }
             RelayStep::TooManyRequests => {
                 // While the peer reads nothing, the node starts at most
                 // [`STARTED_WHILE_PAUSED`] answers, and the rest queue
@@ -1362,11 +1437,11 @@ impl RelayPeer {
         self.spec.faults
     }
 
-    /// Queues `count` fresh ids to announce, paced.
-    fn queue_fresh(&self, connection: &mut Connection, count: usize) {
+    /// Queues `count` fresh ids of `size` bytes to announce, paced.
+    fn queue_fresh(&self, connection: &mut Connection, count: usize, size: u32) {
         for _ in 0..count {
             let id = self.fresh(connection);
-            connection.to_announce.push_back((id, FAKE_SIZE));
+            connection.to_announce.push_back((id, size));
         }
     }
 }

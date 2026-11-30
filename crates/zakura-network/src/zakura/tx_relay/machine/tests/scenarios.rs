@@ -8,15 +8,15 @@ use zakura_node_services::mempool::port::{
     Change, Charge, LocalFault, RejectionScope, RemovalReason,
 };
 
-use super::{body, hello, ids, script_len, Bench, SIZE};
+use super::{hello, ids, Bench, SIZE};
 use crate::zakura::tx_relay::machine::{
     peer::Hello,
     reactor::Recorded,
     session::{Timer, Timers},
     CloseReason, FanOut, Paid, PeerKey, RelayEffect, SessionId, Unreserved, Verdict, Violation,
-    ADVERT_DELAY, BASE_COOLDOWN, HAVE_RETRY, INITIAL_WINDOW, MAX_COOLDOWN, MAX_COOLDOWN_PEERS,
-    MAX_SERVES, MAX_TX_BYTES, NO_ROOM_FIRST, PARK_COOLDOWN, PENDING_CAP, PENDING_PER_PEER,
-    RANK_INTERVAL, RETRY_FIRST, TRIED_PER_ENTRY,
+    ADVERT_DELAY, BASE_COOLDOWN, GRANT_MIN, HAVE_CREDIT, HAVE_RETRY, INITIAL_WINDOW, MAX_COOLDOWN,
+    MAX_COOLDOWN_PEERS, MAX_SERVES, MAX_TX_BYTES, NO_ROOM_FIRST, PARK_COOLDOWN, RANK_INTERVAL,
+    RETRY_FIRST, TRIED_PER_ENTRY,
 };
 
 /// A millisecond.
@@ -604,62 +604,84 @@ fn hostile_announcers_delay_an_honest_one_by_at_most_a_deadline_each() {
     }
 }
 
-/// A pending set at its bound drops new announcements as overflow, never as
-/// a violation, and leaves no holder behind for them. An id it already holds
-/// is checked first, and is no overflow. The flood costs only its own peer:
-/// another peer's id is asked for at once.
+/// An id announced again after its request was given up, but while that
+/// request is still on the wire, is both pending afresh and kept beside the
+/// old request. It holds one credit slot, not two, so the credit bound
+/// holds.
 #[test]
-fn a_full_pending_set_counts_new_announcements_as_overflow() {
+fn an_id_announced_again_beside_a_given_up_request_takes_one_slot() {
     let mut bench = Bench::new();
-    let script = script_len();
-    let flood = 0..u32::try_from(PENDING_PER_PEER).expect("fits");
-    let full: Vec<UnminedTxId> = flood.map(|n| body(n + 1_000, script).id()).collect();
-    let flooder = bench.join(1);
-    bench.have(flooder, &full);
-    let fresh = [bench.id(0), bench.id(1)];
-    bench.have(flooder, &[full[0], fresh[0], fresh[1]]);
-    assert!(bench.closes().is_empty(), "overflow is no violation");
-    let state = bench.machine.session(flooder).expect("open");
-    assert_eq!(state.pending.len(), PENDING_PER_PEER);
-    assert_eq!(state.overflow, 2, "a held id is no overflow");
-    let wanted = bench.machine.wanted();
-    let gone = fresh.iter().all(|id| wanted.entry(*id).is_none());
-    assert!(gone, "no holder is left");
+    let session = bench.join(1);
+    let id = bench.id(0);
+    bench.have(session, &[id]);
+    bench.fetch(session, id);
+    let missed = deadline(&bench, session, id);
+    bench.tick(missed - bench.now);
+    let state = bench.machine.session(session).expect("open");
+    let given_up = state.requests[&id].reservation.is_none();
+    assert!(given_up && !holds(&bench, session, id), "the peer tried it");
 
-    let honest = bench.join(2);
-    let id = bench.id(2);
-    bench.have(honest, &[id]);
-    assert!(bench.reserved(id), "another peer's id is not delayed");
+    bench.have(session, &[id]);
+    let state = bench.machine.session(session).expect("open");
+    assert!(holds(&bench, session, id) && state.reannounced.contains_key(&id));
+    assert_eq!(state.slots(), 1, "one slot for one id");
+    assert_eq!(state.granted, HAVE_CREDIT - 2, "two entries spent");
+    assert_eq!(state.free_credit(), 1, "the tried id's slot is free");
 }
 
-/// An id whose only holder ended while its body waits for a verdict has no
-/// holder left, so a later announcement of it is its first source, taken
-/// past a full pending cap. If the verdict then leaves it undecided, the
-/// node still has a source for it.
+/// A `Have` of ids the pool already holds takes no slot, so its credit
+/// comes back in the same step's grant.
 #[test]
-fn an_id_whose_holder_ended_mid_verdict_is_a_first_source() {
+fn pooled_ids_return_their_credit_in_the_same_step() {
     let mut bench = Bench::new();
-    let script = script_len();
-    let per = u32::try_from(PENDING_PER_PEER).expect("fits");
-    let pool: Vec<UnminedTxId> = (0..per).map(|n| body(n + 1_000, script).id()).collect();
-    // A session past its share, then sessions that fill the cap.
-    let late = bench.join(1);
-    bench.have(late, &pool[..300]);
-    let fillers = u64::try_from(PENDING_CAP / PENDING_PER_PEER).expect("small");
-    for peer in 2..=fillers + 1 {
-        let session = bench.join(peer);
-        bench.have(session, &pool);
-    }
-    let supplier = bench.join(fillers + 2);
-    let waiter = bench.supply(supplier, 0);
-    let id = bench.id(0);
-    bench.end(supplier);
+    let count = u32::try_from(GRANT_MIN).expect("small");
+    let pooled: Vec<UnminedTxId> = (0..count).map(|n| bench.id(n)).collect();
+    bench.add(&pooled);
+    let session = bench.join(1);
+    bench.have(session, &pooled);
+    let add = u32::try_from(GRANT_MIN).expect("small");
+    assert!(bench
+        .effects
+        .contains(&RelayEffect::Credit { session, add }));
+    let state = bench.machine.session(session).expect("open");
+    assert_eq!(state.granted, HAVE_CREDIT);
+}
 
-    bench.have(late, &[id]);
-    assert!(holds(&bench, late, id), "a first source past the full cap");
-    bench.verdict(waiter, Verdict::LocalFault(LocalFault::VerifyTimeout));
-    let wanted = bench.machine.wanted().entry(id).is_some();
-    assert!(wanted && holds(&bench, late, id), "the node keeps a source");
+/// A sender spends its peer's credit oldest first and keeps the rest
+/// queued. A child its last credit can't cover waits, its parent goes
+/// first, and with no credit left the session sets no timer: the next
+/// grant lets the child go.
+#[test]
+fn a_sender_waits_for_credit_and_keeps_parents_first() {
+    let mut bench = Bench::new();
+    let last = u32::try_from(HAVE_CREDIT).expect("small");
+    let fillers: Vec<UnminedTxId> = (2..=last).map(|n| bench.id(n)).collect();
+    let (parent, child) = (bench.id(0), bench.id(1));
+    bench.add(&fillers);
+    bench.add(&[parent]);
+    bench.add(&[child]);
+    bench.depends(child, &[parent]);
+    let session = bench.join(1);
+    let room = MAX_SERVES + 1;
+    let first = bench.take_have(session, HAVE_CREDIT - 1);
+    assert_eq!(first, fillers);
+    assert_eq!(
+        bench.send_have(session, room, Paid::Now),
+        vec![parent],
+        "one credit"
+    );
+    assert!(bench.send_have(session, room, Paid::Now).is_empty());
+    assert_eq!(
+        bench.machine.next_deadline(),
+        None,
+        "no timer waits on credit"
+    );
+
+    assert!(!bench.have_credit(session, GRANT_MIN - 1) && bench.machine.session(session).is_none());
+    let session = bench.join(2);
+    bench.take_have(session, HAVE_CREDIT);
+    assert!(bench.have_credit(session, GRANT_MIN));
+    assert_eq!(bench.send_have(session, room, Paid::Now), vec![child]);
 }
 
 /// More colluding sessions than the tried set's cap, all older than honest
@@ -986,8 +1008,8 @@ fn an_id_a_cooling_peer_announced_is_not_announced_back_to_it() {
 }
 
 /// A verdict's charge reaches only the peer that supplied the body: a
-/// cooldown stops new asks of that peer and no other, its announcements are
-/// dropped until the cooldown ends, and a second cooldown after the first
+/// cooldown stops new asks of that peer and no other, its announcements
+/// wait until the cooldown ends, and a second cooldown after the first
 /// closes it.
 #[test]
 fn a_cooldown_stops_its_supplier_only_and_a_second_one_closes_it() {
@@ -997,8 +1019,8 @@ fn a_cooldown_stops_its_supplier_only_and_a_second_one_closes_it() {
     let waiter = bench.supply(supplier, 0);
     bench.verdict(waiter, cooldown);
     assert!(bench.closes().is_empty(), "a first cooldown closes nothing");
-    let (ignored, heard) = (bench.id(1), bench.id(2));
-    bench.have(supplier, &[ignored]);
+    let (kept, heard) = (bench.id(1), bench.id(2));
+    bench.have(supplier, &[kept]);
     bench.have(other, &[heard]);
     assert_eq!(called(&bench), vec![heard], "the cooling peer is skipped");
 
@@ -1007,6 +1029,27 @@ fn a_cooldown_stops_its_supplier_only_and_a_second_one_closes_it() {
     bench.verdict(waiter, cooldown);
     let repeated = CloseReason::RepeatedCooldown;
     assert_eq!(bench.closes(), vec![(supplier, repeated)]);
+}
+
+/// A cooling peer's announcements wait, holding their credit slots, and
+/// are asked for once the cooldown ends, so a first cooldown, which an
+/// honest peer can earn near an upgrade, loses none of them.
+#[test]
+fn a_cooling_peers_announcements_wait_for_the_cooldown_to_end() {
+    let mut bench = Bench::new();
+    let session = bench.join(1);
+    let waiter = bench.supply(session, 0);
+    let cooldown = bench.rejection(RejectionScope::ExactTip, Charge::Cooldown);
+    bench.verdict(waiter, cooldown);
+    let id = bench.id(1);
+    bench.have(session, &[id]);
+    let state = bench.machine.session(session).expect("open");
+    assert!(state.waiting.contains_key(&id) && !holds(&bench, session, id));
+    assert_eq!(state.slots(), 1, "it holds its slot");
+    assert!(called(&bench).is_empty(), "nothing is asked while it cools");
+    bench.tick(BASE_COOLDOWN);
+    assert!(holds(&bench, session, id), "the cooldown ended");
+    assert_eq!(called(&bench), vec![id]);
 }
 
 /// A peer whose bodies earn cooldowns gets no more of them verified per

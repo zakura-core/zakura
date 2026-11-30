@@ -15,8 +15,8 @@ use zakura_rt::collections::{HashMap, HashSet};
 #[cfg(doc)]
 use super::MAX_SERVES;
 use super::{
-    CallId, EntryGen, PeerKey, Time, WaiterId, BASE_DEADLINE, INITIAL_WINDOW, KNOWN_CAP,
-    MAX_OUTSTANDING_BYTES, MIN_RATE, PENDING_PER_PEER, SENDER_ALLOWANCE,
+    CallId, EntryGen, PeerKey, Time, WaiterId, BASE_DEADLINE, HAVE_CREDIT, INITIAL_WINDOW,
+    KNOWN_CAP, MAX_OUTSTANDING_BYTES, MIN_RATE, SENDER_ALLOWANCE,
 };
 
 /// What the peer said in its `Hello`.
@@ -110,9 +110,10 @@ pub(crate) struct PeerState {
     pub(crate) known: Known,
     /// Adverts held for the advert delay, with when they are due.
     pub(crate) held: Held,
-    /// Ids announced before this session had both the go and its `Hello`,
-    /// with their sizes, distinct and within the pending bound. They enter
-    /// the table once it has both.
+    /// Ids announced before this session had both the go and its `Hello`, or
+    /// while its peer cooled, with their sizes, distinct and none pending or
+    /// announced again beside a request. They enter the table once it has
+    /// both and the cooldown ended.
     pub(crate) waiting: IndexMap<UnminedTxId, u32>,
     /// The last change-log position this session read.
     pub(crate) cursor: u64,
@@ -122,8 +123,12 @@ pub(crate) struct PeerState {
     /// announcement is taken afresh once the request ends. At most one per
     /// outstanding request.
     pub(crate) reannounced: HashMap<UnminedTxId, u32>,
-    /// Ids dropped because the pending set was full.
-    pub(crate) overflow: u64,
+    /// `Have` entries this node granted the peer that it has not sent. With
+    /// [`Self::slots`], at most [`HAVE_CREDIT`].
+    pub(crate) granted: usize,
+    /// `Have` entries the peer granted this node that it has not sent: at
+    /// most [`HAVE_CREDIT`].
+    pub(crate) peer_credit: usize,
     /// The request window: how many ids it may have reserving, requested
     /// or awaiting a verdict, with what its peer's ended sessions left. See
     /// the module docs' request limit.
@@ -147,7 +152,8 @@ impl PeerState {
             waiting: IndexMap::new(),
             cursor: 0,
             reannounced: HashMap::default(),
-            overflow: 0,
+            granted: HAVE_CREDIT,
+            peer_credit: HAVE_CREDIT,
             window: INITIAL_WINDOW,
         }
     }
@@ -157,34 +163,42 @@ impl PeerState {
         self.pending.holds(id, generation)
     }
 
-    /// Room left in its pending set.
-    pub(crate) fn room(&self) -> usize {
-        PENDING_PER_PEER.saturating_sub(self.pending.len())
+    /// The credit slots its ids hold: one for each distinct id pending,
+    /// waiting, or announced again beside an old request. An id announced
+    /// again can also be pending, and holds one slot. `waiting` shares no
+    /// id with the others, and `reannounced` holds at most one id per
+    /// request, so this is a short count.
+    pub(crate) fn slots(&self) -> usize {
+        let beside = self
+            .reannounced
+            .keys()
+            .filter(|id| !self.pending.contains(**id))
+            .count();
+        self.pending.len() + self.waiting.len() + beside
+    }
+
+    /// The credit this node may grant the peer now: what neither a slot nor
+    /// unused credit holds.
+    pub(crate) fn free_credit(&self) -> usize {
+        HAVE_CREDIT.saturating_sub(self.slots().saturating_add(self.granted))
     }
 
     /// Takes `id` out of the pending set if it is pending in `generation`.
-    /// `records` is the node's count of pending records; see [`PendingSet`].
     pub(crate) fn take_pending_of(
         &mut self,
         id: UnminedTxId,
         generation: EntryGen,
-        records: &mut usize,
     ) -> Option<Pending> {
         if !self.holds(id, generation) {
             return None;
         }
-        self.pending.take(id, records)
+        self.pending.take(id)
     }
 
     /// Drops every pending reference to `id` in `generation`, because it was
-    /// decided. `records` is the node's count of pending records.
-    pub(crate) fn drop_decided(
-        &mut self,
-        id: UnminedTxId,
-        generation: EntryGen,
-        records: &mut usize,
-    ) {
-        self.pending.drop_entry(id, generation, records);
+    /// decided.
+    pub(crate) fn drop_decided(&mut self, id: UnminedTxId, generation: EntryGen) {
+        self.pending.drop_entry(id, generation);
     }
 
     /// Records that it announced or supplied `id`, whose short id is
@@ -446,11 +460,6 @@ pub(crate) type ReadyKey = (Time, u64);
 /// Both maps are B-trees: at a full set a hash map rounds up to twice the
 /// buckets it needs, and the ordered walk keeps every pass over the set
 /// deterministic.
-///
-/// Every insert and removal takes the node's count of pending records, so
-/// that count is always the records every session holds, released only
-/// when one leaves its set. The node-wide cap reads it; see
-/// `PENDING_CAP`.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PendingSet {
     held: BTreeMap<OrdId, PendingSlot>,
@@ -505,10 +514,9 @@ impl PendingSet {
         self.held.len()
     }
 
-    /// Adds `pending`, unfiled until the machine files it, and counts it in
-    /// `records`. The set must not already hold its id: a stale reference
-    /// goes first.
-    pub(crate) fn push(&mut self, pending: Pending, records: &mut usize) {
+    /// Adds `pending`, unfiled until the machine files it. The set must not
+    /// already hold its id: a stale reference goes first.
+    pub(crate) fn push(&mut self, pending: Pending) {
         let old = self.held.insert(
             OrdId(pending.id),
             PendingSlot {
@@ -518,9 +526,6 @@ impl PendingSet {
             },
         );
         debug_assert!(old.is_none(), "one reference per id");
-        if old.is_none() {
-            *records = records.saturating_add(1);
-        }
     }
 
     /// Whether `id` is pending, in any generation.
@@ -540,32 +545,24 @@ impl PendingSet {
         self.held.get(&OrdId(id)).map(|held| held.pending(id))
     }
 
-    /// Takes the pending reference to `id` out, unfiles it, and uncounts it
-    /// from `records`.
-    pub(crate) fn take(&mut self, id: UnminedTxId, records: &mut usize) -> Option<Pending> {
+    /// Takes the pending reference to `id` out and unfiles it.
+    pub(crate) fn take(&mut self, id: UnminedTxId) -> Option<Pending> {
         let held = self.held.remove(&OrdId(id))?;
         if let Some(key) = held.filed {
             self.ready.remove(&key);
         }
-        *records = records.saturating_sub(1);
         Some(held.pending(id))
     }
 
     /// Drops the pending reference to `id` if it is in `generation`.
-    pub(crate) fn drop_entry(
-        &mut self,
-        id: UnminedTxId,
-        generation: EntryGen,
-        records: &mut usize,
-    ) {
+    pub(crate) fn drop_entry(&mut self, id: UnminedTxId, generation: EntryGen) {
         if self.holds(id, generation) {
-            self.take(id, records);
+            self.take(id);
         }
     }
 
-    /// Drops every pending reference, uncounting them from `records`.
-    pub(crate) fn clear(&mut self, records: &mut usize) {
-        *records = records.saturating_sub(self.held.len());
+    /// Drops every pending reference.
+    pub(crate) fn clear(&mut self) {
         self.held.clear();
         self.ready.clear();
     }

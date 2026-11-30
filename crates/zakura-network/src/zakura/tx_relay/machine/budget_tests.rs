@@ -1,15 +1,23 @@
 //! The machine's bounds with 100 sessions: a full pool costs a few refused
-//! reserves per `NoRoom` backoff, and nothing the machine keeps grows past
-//! what its sessions hold.
+//! reserves per `NoRoom` backoff, nothing the machine keeps grows past what
+//! its sessions hold, and `Have` credit keeps every honest announcement
+//! however the other sessions fill their own.
 
 use std::time::Duration;
 
 use zakura_chain::transaction::{self, UnminedTxId};
 
+use std::collections::{BTreeMap, VecDeque};
+
+use zakura_node_services::mempool::port::{RejectionScope, ReservationId};
+use zakura_rt::collections::HashSet;
+
 use super::{
+    peer::{max_span, PeerState},
     tests::{body, hello, on, script_len, SIZE},
-    CallId, Granted, Mail, Mirror, PeerKey, PeerMachine, RelayConfig, RelayEffect, RelayMachine,
-    Shared, Unreserved, MAX_SERVES, NO_ROOM_FIRST, PENDING_CAP, PENDING_PER_PEER, PENDING_SHARE,
+    CallId, CloseReason, Granted, Mail, Mirror, PeerKey, PeerMachine, RelayConfig, RelayEffect,
+    RelayMachine, SessionId, Shared, Unreserved, Violation, GRANT_INTERVAL, GRANT_MIN, HAVE_CREDIT,
+    MAX_SERVES, NO_ROOM_FIRST,
 };
 use crate::zakura::tx_relay::wire::MAX_HAVE_ENTRIES;
 
@@ -97,21 +105,22 @@ fn refused_reserves_per_backoff_stay_within_those_in_flight_plus_the_probe() {
     machine.assert_invariants();
 }
 
+/// The node's own full pool, which it announces to every session.
+const POOL: u32 = 8_000;
+
 /// The many-sessions load the plan names, in one run: 100 sessions, each
-/// announcing the same pool-sized set of ids, which fills the node-wide
-/// pending cap and leaves the later sessions their share, beside a full
-/// pool of other transactions the node holds and announces, which stays
-/// full through repeated `NoRoom` backoffs, then rounds in which every
-/// grant's request misses its deadline and releases its slot before the
-/// peer answers `NotFound`, with the actor falling off the pool's change log
-/// after each round. The refused reserves per backoff stay within the
-/// budget, and nothing the machine keeps grows past what its sessions hold.
+/// spending its whole credit on the same ids, beside a full pool of other
+/// transactions the node holds and announces, which stays full through
+/// repeated `NoRoom` backoffs, then rounds in which every grant's request
+/// misses its deadline and releases its slot before the peer answers
+/// `NotFound`, with the actor falling off the pool's change log after each
+/// round. The refused reserves per backoff stay within the budget, and
+/// nothing the machine keeps grows past what its sessions hold.
 #[test]
 fn a_full_load_keeps_its_budgets_and_its_state_bounded() {
     let script = script_len();
-    let pool_size = u32::try_from(PENDING_PER_PEER).expect("small");
     // A full pool the node holds, apart from the ids the peers announce.
-    let pooled: Vec<(UnminedTxId, u32)> = (0..pool_size)
+    let pooled: Vec<(UnminedTxId, u32)> = (0..POOL)
         .map(|n| (body(1_000_000 + n, script).id(), SIZE))
         .collect();
     let mut machine = RelayMachine::new(
@@ -123,9 +132,8 @@ fn a_full_load_keeps_its_budgets_and_its_state_bounded() {
         pooled.clone(),
     );
     let mut now = Duration::ZERO;
-    let ids: Vec<(UnminedTxId, u32)> = (0..pool_size)
-        .map(|n| (body(n, script).id(), SIZE))
-        .collect();
+    let credit = u32::try_from(HAVE_CREDIT).expect("small");
+    let ids: Vec<(UnminedTxId, u32)> = (0..credit).map(|n| (body(n, script).id(), SIZE)).collect();
     let mut sessions = Vec::new();
     for peer in 0..SESSIONS {
         let session = machine.connect(PeerKey(peer), false, now);
@@ -133,45 +141,41 @@ fn a_full_load_keeps_its_budgets_and_its_state_bounded() {
         machine.have(session, &ids, now);
         sessions.push(session);
     }
-    // The first sessions fill the node-wide cap, and the rest hold their
-    // share, the ids past it counted as overflow, which closes nothing.
-    let full = PENDING_CAP / PENDING_PER_PEER;
-    let dropped = u64::try_from(PENDING_PER_PEER - PENDING_SHARE).expect("fits");
+    // Every session holds every id it was granted, whatever the others
+    // hold, and has no credit left to grant.
     for (n, session) in sessions.iter().enumerate() {
         let state = machine.session(*session).expect("live");
-        let (held, overflow) = if n < full {
-            (PENDING_PER_PEER, 0)
-        } else {
-            (PENDING_SHARE, dropped)
-        };
-        assert_eq!(state.pending.len(), held, "session {n}'s pending set");
-        assert_eq!(state.overflow, overflow, "session {n}'s overflow");
+        assert_eq!(
+            state.pending.len(),
+            HAVE_CREDIT,
+            "session {n}'s pending set"
+        );
+        assert_eq!(state.free_credit(), 0, "session {n}'s credit is spent");
     }
     // Sessions that have not sent their `Hello` keep what they were
-    // announced while they wait, within their own pending bound, and that
-    // leaves what fetchable sessions may take alone.
-    let records = machine.shared.pending;
-    let silent: Vec<_> = (0..=full)
+    // announced while they wait, within their own credit.
+    let silent: Vec<_> = (0..4)
         .map(|n| {
-            let peer = SESSIONS + u64::try_from(n).expect("small");
-            let session = machine.connect(PeerKey(peer), false, now);
+            let session = machine.connect(PeerKey(SESSIONS + n), false, now);
             machine.have(session, &ids, now);
             session
         })
         .collect();
     for (n, session) in silent.iter().enumerate() {
         let state = machine.session(*session).expect("live");
-        assert_eq!(state.waiting.len(), PENDING_PER_PEER, "silent session {n}");
+        assert_eq!(state.waiting.len(), HAVE_CREDIT, "silent session {n}");
+        assert_eq!(state.slots(), HAVE_CREDIT, "waiting ids hold their slots");
     }
-    assert_eq!(machine.shared.pending, records, "waiting holds no record");
-    // Once one may fetch, what it kept joins its pending set by the same
-    // rule as any announcement. Every id already has a source, so past the
-    // full cap it keeps its share and no id loses its source. Sessions that
-    // announce before their `Hello`, one after another, stay within the
-    // cap's bound however they order it.
+    // Once one may fetch, what it kept joins its pending set, every id of
+    // it, in the slots it already held.
     machine.hello(silent[0], hello(), now);
     let state = machine.session(silent[0]).expect("live");
-    assert_eq!(state.pending.len(), PENDING_SHARE, "its share of held ids");
+    assert_eq!(
+        state.pending.len(),
+        HAVE_CREDIT,
+        "it takes every id it kept"
+    );
+    assert_eq!(state.slots(), HAVE_CREDIT, "and counts each once");
     let mut late = Vec::new();
     for n in 0..SESSIONS {
         let session = machine.connect(PeerKey(2 * SESSIONS + n), false, now);
@@ -179,13 +183,17 @@ fn a_full_load_keeps_its_budgets_and_its_state_bounded() {
         machine.hello(session, hello(), now);
         late.push(session);
     }
-    let live = sessions.len() + silent.len() + late.len();
-    let bound = 2 * PENDING_CAP + live * PENDING_SHARE;
-    assert!(machine.shared.pending <= bound, "records stay bounded");
+    let live: Vec<SessionId> = machine.session_ids().collect();
+    let slots: usize = live
+        .iter()
+        .filter_map(|session| machine.session(*session))
+        .map(PeerState::slots)
+        .sum();
+    assert!(slots <= live.len() * HAVE_CREDIT, "records stay bounded");
     for session in silent.into_iter().chain(late) {
         machine.end(session, now);
     }
-    assert_eq!(machine.wanted().len(), PENDING_PER_PEER);
+    assert_eq!(machine.wanted().len(), HAVE_CREDIT);
     let sessions_count = usize::try_from(SESSIONS).expect("small");
 
     // A full pool: those in flight are refused, then one probe a backoff.
@@ -270,10 +278,10 @@ fn a_full_load_keeps_its_budgets_and_its_state_bounded() {
             0,
             "round {round}: every slot came back"
         );
-        assert!(machine.wanted().len() <= PENDING_PER_PEER);
+        assert!(machine.wanted().len() <= HAVE_CREDIT);
         assert_eq!(
             machine.visible().len(),
-            PENDING_PER_PEER,
+            usize::try_from(POOL).expect("small"),
             "the pool stays full"
         );
         let adverts: usize = sessions
@@ -288,9 +296,10 @@ fn a_full_load_keeps_its_budgets_and_its_state_bounded() {
         }
         for session in &sessions {
             let state = machine.session(*session).expect("live");
-            assert!(state.pending.len() <= PENDING_PER_PEER);
+            assert!(state.pending.len() <= HAVE_CREDIT);
             assert!(
-                state.held.iter().count() + state.announced.iter().count() <= 2 * PENDING_PER_PEER,
+                state.held.iter().count() + state.announced.iter().count()
+                    <= 2 * usize::try_from(POOL).expect("small"),
                 "round {round}: a session's adverts stay within the pool"
             );
             assert!(
@@ -307,53 +316,214 @@ fn a_full_load_keeps_its_budgets_and_its_state_bounded() {
     machine.assert_invariants();
 }
 
-/// Honest peers that all announce the same full pool in wire-sized frames,
-/// interleaved, every peer's first two before any `Hello`, leave every id a
-/// session that can fetch it, however full the pending cap gets: an id no
-/// session holds yet is its first source, which copies of other ids never
-/// crowd out.
+/// A cheap distinct id: the machine only keys on ids.
+fn plain_id(n: u64) -> UnminedTxId {
+    let mut bytes = [0u8; 32];
+    bytes[..8].copy_from_slice(&n.to_le_bytes());
+    UnminedTxId::from_legacy_id(transaction::Hash(bytes))
+}
+
+/// How one scripted peer of the acceptance test behaves.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum Role {
+    /// Never sends its `Hello`, so its ids wait for good.
+    Silent,
+    /// Never answers a request, so its session is parked.
+    Staller,
+    /// Answers `NotFound` at once and spends each grant on fresh ids.
+    Refiller,
+    /// Announced the honest peer's first ids before it connected, and
+    /// answers `NotFound` at once.
+    Echo,
+    /// The honest peer, offering its whole pool through its credit.
+    Honest,
+}
+
+/// A scripted peer: its role, the credit this node granted it, and the
+/// ids it still has to announce, oldest first.
+struct Scripted {
+    role: Role,
+    credit: usize,
+    queue: VecDeque<UnminedTxId>,
+}
+
+/// Issue 2736's flood, against credit: 101 other sessions each hold their
+/// whole credit, some never sending `Hello`, some stalling until they are
+/// parked, some answering `NotFound` and refilling, and some naming the
+/// honest peer's ids first. The honest peer then offers a whole pool through
+/// its credit. After every pass each session stays within its credit, the
+/// sessions hold at most their credit in all, and the honest peer is never
+/// closed. Every id it announced is decided, none dropped, within one
+/// request's longest span.
 #[test]
-fn interleaved_full_pools_leave_every_id_a_source() {
-    let script = script_len();
-    let pool_size = u32::try_from(PENDING_PER_PEER).expect("small");
-    let ids: Vec<(UnminedTxId, u32)> = (0..pool_size)
-        .map(|n| (body(n, script).id(), SIZE))
-        .collect();
+fn an_honest_pool_gets_through_its_credit_under_a_flood() {
     let config = RelayConfig {
         fan_out: super::FanOut::default(),
         short_id_key: 7,
     };
     let mut machine = RelayMachine::new(config, on(Vec::new()), Vec::new());
-    let now = Duration::ZERO;
-    let sessions: Vec<_> = (0..92)
-        .map(|peer| machine.connect(PeerKey(peer), false, now))
-        .collect();
-    for (frame, chunk) in ids.chunks(MAX_HAVE_ENTRIES).enumerate() {
-        if frame == 2 {
-            for session in &sessions {
-                machine.hello(*session, hello(), now);
+    let mut now = Duration::ZERO;
+    let honest_ids: Vec<UnminedTxId> = (0..u64::from(POOL)).map(plain_id).collect();
+    let mut fresh = u64::from(POOL);
+    let mut fresh_ids = |count: usize| -> VecDeque<UnminedTxId> {
+        (0..count)
+            .map(|_| {
+                fresh += 1;
+                plain_id(fresh)
+            })
+            .collect()
+    };
+    let mut peers: BTreeMap<SessionId, Scripted> = BTreeMap::new();
+    let roles = [
+        (Role::Silent, 40),
+        (Role::Staller, 40),
+        (Role::Refiller, 10),
+        (Role::Echo, 11),
+    ];
+    let mut key = 0;
+    for (role, count) in roles {
+        for _ in 0..count {
+            key += 1;
+            let session = machine.connect(PeerKey(key), false, now);
+            if role != Role::Silent {
+                machine.hello(session, hello(), now);
             }
-        }
-        for session in &sessions {
-            machine.have(*session, chunk, now);
+            let queue = match role {
+                Role::Echo => honest_ids[..HAVE_CREDIT].iter().copied().collect(),
+                Role::Refiller => fresh_ids(2 * HAVE_CREDIT),
+                _ => fresh_ids(HAVE_CREDIT),
+            };
+            let credit = HAVE_CREDIT;
+            peers.insert(
+                session,
+                Scripted {
+                    role,
+                    credit,
+                    queue,
+                },
+            );
         }
     }
-    assert!(machine.shared.pending >= PENDING_CAP, "the cap filled");
-    assert_eq!(
-        machine.wanted().len(),
-        PENDING_PER_PEER,
-        "every id a source"
+    let send = |machine: &mut RelayMachine, peers: &mut BTreeMap<SessionId, Scripted>, now| {
+        let mut sent = false;
+        for (session, peer) in peers.iter_mut() {
+            let take = peer.queue.len().min(peer.credit).min(MAX_HAVE_ENTRIES);
+            if take == 0 || machine.session(*session).is_none() {
+                continue;
+            }
+            peer.credit -= take;
+            let entries: Vec<(UnminedTxId, u32)> =
+                peer.queue.drain(..take).map(|id| (id, SIZE)).collect();
+            machine.have(*session, &entries, now);
+            sent = true;
+        }
+        sent
+    };
+    // The others spend their credit first, so the echoes name the honest
+    // peer's ids before it connects.
+    send(&mut machine, &mut peers, now);
+    key += 1;
+    let honest = machine.connect(PeerKey(key), false, now);
+    machine.hello(honest, hello(), now);
+    peers.insert(
+        honest,
+        Scripted {
+            role: Role::Honest,
+            credit: HAVE_CREDIT,
+            queue: honest_ids.iter().copied().collect(),
+        },
     );
+
+    let mut decided: HashSet<UnminedTxId> = HashSet::default();
+    let mut reservation = 0;
+    for pass in 0..100_000 {
+        let mut moved = send(&mut machine, &mut peers, now);
+        let mut effects: VecDeque<RelayEffect> = machine.take_effects().into();
+        while let Some(effect) = effects.pop_front() {
+            moved = true;
+            match effect {
+                RelayEffect::Credit { session, add } => {
+                    let peer = peers.get_mut(&session).expect("a scripted session");
+                    peer.credit += usize::try_from(add).expect("small");
+                    assert!(peer.credit <= HAVE_CREDIT, "relay/peer-credit-bound");
+                }
+                RelayEffect::Reserve { call, id } => {
+                    let claim = machine.wanted().entry(id).and_then(|entry| entry.claim);
+                    // The pool settles each of the honest peer's ids, and
+                    // grants every other claim a slot.
+                    let answer = if claim == Some(honest) {
+                        decided.insert(id);
+                        Err(Unreserved::Rejected {
+                            scope: RejectionScope::ExactTip,
+                        })
+                    } else {
+                        reservation += 1;
+                        Ok(Granted {
+                            reservation: ReservationId(reservation),
+                            cancelled: false,
+                        })
+                    };
+                    machine.reserve_answer(call, answer, now);
+                }
+                RelayEffect::Ask { session, id } => match peers[&session].role {
+                    Role::Refiller | Role::Echo => machine.not_found(session, id, now),
+                    Role::Staller => {}
+                    Role::Silent | Role::Honest => unreachable!("{session:?} is never asked"),
+                },
+                RelayEffect::Close { session, reason } => {
+                    assert_ne!(
+                        session, honest,
+                        "the honest peer is never closed: {reason:?}"
+                    );
+                }
+                _ => {}
+            }
+            effects.extend(machine.take_effects());
+        }
+        // Each session within its credit, and all within theirs.
+        let live: Vec<SessionId> = machine.session_ids().collect();
+        let mut slots = 0;
+        for session in &live {
+            let state = machine.session(*session).expect("live");
+            assert!(
+                state.slots() + state.granted <= HAVE_CREDIT,
+                "relay/credit-bound"
+            );
+            slots += state.slots();
+        }
+        assert!(
+            slots <= live.len() * HAVE_CREDIT,
+            "total slots within credit"
+        );
+        assert!(live.contains(&honest), "the honest session stays open");
+        if pass % 256 == 0 {
+            machine.assert_invariants();
+        }
+        let state = machine.session(honest).expect("live");
+        if peers[&honest].queue.is_empty() && state.slots() == 0 {
+            break;
+        }
+        if !moved {
+            now = machine
+                .next_deadline()
+                .expect("the honest peer waits on a timer");
+            machine.tick(now);
+        }
+    }
     machine.assert_invariants();
+    let all: HashSet<UnminedTxId> = honest_ids.into_iter().collect();
+    assert_eq!(decided, all, "every honest announcement was decided");
+    assert!(
+        now <= max_span(),
+        "within one request's longest span: {now:?}"
+    );
 }
 
-/// A decided id stays counted against the pending cap until each session
-/// that held it drops its reference, not when the entry ends, so sessions
-/// that read the decision late never let others past the cap.
+/// A decided id holds its credit slot until its session reads the
+/// decision, and the step that reads it grants the slot back.
 #[test]
-fn a_decided_reference_counts_until_its_session_drops_it() {
-    let script = script_len();
-    let ids: Vec<(UnminedTxId, u32)> = (0..10).map(|n| (body(n, script).id(), SIZE)).collect();
+fn a_decided_id_frees_its_slot_when_its_session_reads_it() {
+    let ids: Vec<(UnminedTxId, u32)> = (0..200).map(|n| (plain_id(n), SIZE)).collect();
     let config = RelayConfig {
         fan_out: super::FanOut::default(),
         short_id_key: 7,
@@ -364,74 +534,36 @@ fn a_decided_reference_counts_until_its_session_drops_it() {
     let mut holder = PeerMachine::connect(&mut shared, &pool, PeerKey(1), now);
     holder.hello(&mut shared, &pool, hello(), now);
     holder.have(&mut shared, &pool, &ids, now);
-    assert_eq!(shared.pending, ids.len());
+    assert_eq!(holder.state.slots(), ids.len());
+    assert_eq!(holder.state.granted, HAVE_CREDIT - ids.len());
+    shared.effects.clear();
 
     for (id, _) in &ids {
         let generation = shared.wanted.entry(*id).expect("wanted").generation;
         shared.wanted.decide(*id, generation);
     }
     assert_eq!(
-        shared.pending,
+        holder.state.slots(),
         ids.len(),
-        "still held until it reads the ring"
+        "held until it reads the ring"
     );
     holder.tick(&mut shared, &pool, now);
-    assert_eq!(shared.pending, 0, "dropped once it read the decisions");
-}
-
-/// A cheap distinct id: the machine only keys on ids.
-fn plain_id(n: u64) -> UnminedTxId {
-    let mut bytes = [0u8; 32];
-    bytes[..8].copy_from_slice(&n.to_le_bytes());
-    UnminedTxId::from_legacy_id(transaction::Hash(bytes))
-}
-
-/// Sessions that read decisions late still hold their references, so
-/// first sources stop at twice the cap's references however fast the table
-/// empties: holders of decided ids they have not read yet, and each next
-/// session taking fresh ids, stay within that plus their shares.
-#[test]
-fn late_readers_keep_first_sources_within_twice_the_cap() {
-    let config = RelayConfig {
-        fan_out: super::FanOut::default(),
-        short_id_key: 7,
-    };
-    let mut shared = Shared::new(config);
-    let pool = Mirror::new(&on(Vec::new()), Vec::new());
-    let now = Duration::ZERO;
-    let per = u64::try_from(PENDING_PER_PEER).expect("small");
-    let holders = 20;
-    let mut machines = Vec::new();
-    for peer in 0..holders {
-        let ids: Vec<(UnminedTxId, u32)> =
-            (0..per).map(|n| (plain_id(peer * per + n), SIZE)).collect();
-        let mut holder = PeerMachine::connect(&mut shared, &pool, PeerKey(peer), now);
-        holder.hello(&mut shared, &pool, hello(), now);
-        holder.have(&mut shared, &pool, &ids, now);
-        // Its ids are decided before it reads the ring.
-        for (id, _) in &ids {
-            if let Some(entry) = shared.wanted.entry(*id) {
-                let generation = entry.generation;
-                shared.wanted.decide(*id, generation);
-            }
-        }
-        machines.push(holder);
-    }
-    let shares = usize::try_from(holders).expect("small") * PENDING_SHARE;
-    assert!(
-        shared.pending <= 2 * PENDING_CAP + shares,
-        "{}",
-        shared.pending
+    assert_eq!(
+        holder.state.slots(),
+        0,
+        "dropped once it read the decisions"
     );
+    let add = u32::try_from(ids.len()).expect("small");
+    let session = holder.session();
+    assert_eq!(shared.effects, [RelayEffect::Credit { session, add }]);
+    assert_eq!(holder.state.granted, HAVE_CREDIT);
 }
 
-/// A session that gets the go takes its waiting ids in and counts them
-/// before any other session reads its mail, so two replacements never
-/// spend the same room.
+/// Ids a session keeps before the go hold their slots, and taking them in
+/// moves each slot rather than counting it twice.
 #[test]
-fn the_go_counts_the_ids_it_takes_in() {
-    let script = script_len();
-    let ids: Vec<(UnminedTxId, u32)> = (0..3).map(|n| (body(n, script).id(), SIZE)).collect();
+fn waiting_ids_hold_their_slots_through_the_go() {
+    let ids: Vec<(UnminedTxId, u32)> = (0..3).map(|n| (plain_id(n), SIZE)).collect();
     let config = RelayConfig {
         fan_out: super::FanOut::default(),
         short_id_key: 7,
@@ -445,13 +577,172 @@ fn the_go_counts_the_ids_it_takes_in() {
     second.hello(&mut shared, &pool, hello(), now);
     second.have(&mut shared, &pool, &ids, now);
     assert_eq!(second.state.waiting.len(), ids.len(), "it waits for the go");
+    assert_eq!(second.state.slots() + second.state.granted, HAVE_CREDIT);
 
     first.end_session(&mut shared);
     second.read_mail(&mut shared, &pool, Mail::Go);
     assert_eq!(second.state.pending.len(), ids.len());
+    assert_eq!(second.state.slots(), ids.len(), "one slot per id");
+    assert_eq!(second.state.slots() + second.state.granted, HAVE_CREDIT);
+}
+
+/// A replacement session gets fresh credit on both sides at once, while
+/// the session it replaces still holds its ids, so one connection holds at
+/// most two windows. Once the old session ends, the replacement takes its
+/// ids in, in the slots they held.
+#[test]
+fn a_replacement_holds_at_most_a_second_window() {
+    let config = RelayConfig {
+        fan_out: super::FanOut::default(),
+        short_id_key: 7,
+    };
+    let mut machine = RelayMachine::new(config, on(Vec::new()), Vec::new());
+    let now = Duration::ZERO;
+    let credit = u64::try_from(HAVE_CREDIT).expect("small");
+    let window = |first: u64| -> Vec<(UnminedTxId, u32)> {
+        (first..first + credit)
+            .map(|n| (plain_id(n), SIZE))
+            .collect()
+    };
+    let old = machine.connect(PeerKey(1), false, now);
+    machine.hello(old, hello(), now);
+    machine.have(old, &window(0), now);
+    let new = machine.connect(PeerKey(1), false, now);
+    machine.hello(new, hello(), now);
+    let fresh = machine.session(new).expect("live");
     assert_eq!(
-        shared.pending,
-        ids.len(),
-        "counted before anyone else reads"
+        (fresh.granted, fresh.peer_credit),
+        (HAVE_CREDIT, HAVE_CREDIT)
+    );
+    machine.have(new, &window(credit), now);
+    let held: usize = [old, new]
+        .iter()
+        .filter_map(|session| machine.session(*session))
+        .map(PeerState::slots)
+        .sum();
+    assert_eq!(held, 2 * HAVE_CREDIT, "two windows while both are live");
+
+    machine.end(old, now);
+    let state = machine.session(new).expect("it has the go");
+    assert_eq!(state.pending.len(), HAVE_CREDIT);
+    assert_eq!(state.slots() + state.granted, HAVE_CREDIT);
+}
+
+/// A `Have` past the session's credit closes its connection on row 17,
+/// whether one frame passes it or a later one does, as two frames the IO
+/// merges do. Up to the credit, nothing closes.
+#[test]
+fn a_have_past_the_credit_closes() {
+    let config = RelayConfig {
+        fan_out: super::FanOut::default(),
+        short_id_key: 7,
+    };
+    let overrun = CloseReason::Violation(Violation::CreditOverrun);
+    let closed = |effects: Vec<RelayEffect>| {
+        effects
+            .into_iter()
+            .any(|effect| matches!(effect, RelayEffect::Close { reason, .. } if reason == overrun))
+    };
+    let half: Vec<(UnminedTxId, u32)> = (0..600).map(|n| (plain_id(n), SIZE)).collect();
+    let more: Vec<(UnminedTxId, u32)> = (600..1_200).map(|n| (plain_id(n), SIZE)).collect();
+    let mut machine = RelayMachine::new(config, on(Vec::new()), Vec::new());
+    let now = Duration::ZERO;
+    let session = machine.connect(PeerKey(1), false, now);
+    machine.hello(session, hello(), now);
+    machine.have(session, &half, now);
+    assert!(!closed(machine.take_effects()), "within the credit");
+    machine.have(session, &more, now);
+    assert!(closed(machine.take_effects()), "the second frame passes it");
+    assert!(machine.session(session).is_none());
+
+    let merged: Vec<(UnminedTxId, u32)> = half.into_iter().chain(more).collect();
+    let session = machine.connect(PeerKey(2), false, now);
+    machine.have(session, &merged[..=HAVE_CREDIT], now);
+    assert!(
+        closed(machine.take_effects()),
+        "one past it, before any Hello"
+    );
+}
+
+/// A session grants only once [`GRANT_MIN`] slots are free, all of them in
+/// one grant, and at most once per [`GRANT_INTERVAL`]: a grant that has to
+/// wait sets the timer that sends it.
+#[test]
+fn grants_wait_for_grant_min_and_their_interval() {
+    let config = RelayConfig {
+        fan_out: super::FanOut::default(),
+        short_id_key: 7,
+    };
+    let mut shared = Shared::new(config);
+    let pool = Mirror::new(&on(Vec::new()), Vec::new());
+    let mut now = Duration::ZERO;
+    let ids: Vec<(UnminedTxId, u32)> = (0..u64::try_from(HAVE_CREDIT).expect("small"))
+        .map(|n| (plain_id(n), SIZE))
+        .collect();
+    let mut machine = PeerMachine::connect(&mut shared, &pool, PeerKey(1), now);
+    machine.hello(&mut shared, &pool, hello(), now);
+    machine.have(&mut shared, &pool, &ids, now);
+    let session = machine.session();
+    let decide = |shared: &mut Shared, ids: &[(UnminedTxId, u32)]| {
+        for (id, _) in ids {
+            let generation = shared.wanted.entry(*id).expect("wanted").generation;
+            shared.wanted.decide(*id, generation);
+        }
+    };
+    let grants = |shared: &mut Shared| -> Vec<u32> {
+        std::mem::take(&mut shared.effects)
+            .into_iter()
+            .filter_map(|effect| match effect {
+                RelayEffect::Credit { add, .. } => Some(add),
+                _ => None,
+            })
+            .collect()
+    };
+    grants(&mut shared);
+
+    decide(&mut shared, &ids[..GRANT_MIN - 1]);
+    machine.tick(&mut shared, &pool, now);
+    assert!(grants(&mut shared).is_empty(), "fewer than GRANT_MIN wait");
+    assert!(machine.next_deadline(&shared).is_none(), "with no timer");
+    decide(&mut shared, &ids[GRANT_MIN - 1..GRANT_MIN]);
+    machine.tick(&mut shared, &pool, now);
+    let min = u32::try_from(GRANT_MIN).expect("small");
+    assert_eq!(grants(&mut shared), [min], "every free slot, at once");
+
+    now += GRANT_INTERVAL / 2;
+    decide(&mut shared, &ids[GRANT_MIN..2 * GRANT_MIN]);
+    machine.tick(&mut shared, &pool, now);
+    assert!(grants(&mut shared).is_empty(), "within the interval");
+    let due = machine.next_deadline(&shared).expect("a grant timer");
+    assert_eq!(due, GRANT_INTERVAL);
+    machine.tick(&mut shared, &pool, due);
+    assert_eq!(grants(&mut shared), [min], "when the interval ends");
+    assert_eq!(machine.state.granted, 2 * GRANT_MIN);
+    assert_eq!(machine.session(), session);
+}
+
+/// A grant outside the rule is refused and leaves the credit alone: below
+/// [`GRANT_MIN`], or past [`HAVE_CREDIT`] in all. A `Have` spends credit,
+/// and a grant up to what it spent is taken.
+#[test]
+fn a_grant_outside_the_rule_is_refused() {
+    let config = RelayConfig {
+        fan_out: super::FanOut::default(),
+        short_id_key: 7,
+    };
+    let mut shared = Shared::new(config);
+    let pool = Mirror::new(&on(Vec::new()), Vec::new());
+    let mut machine = PeerMachine::connect(&mut shared, &pool, PeerKey(1), Duration::ZERO);
+    let min = u32::try_from(GRANT_MIN).expect("small");
+    assert!(!machine.have_credit(min), "nothing spent, nothing to grant");
+    machine.state.peer_credit -= 2 * GRANT_MIN;
+    assert!(!machine.have_credit(min - 1), "below GRANT_MIN");
+    assert!(!machine.have_credit(2 * min + 1), "past HAVE_CREDIT");
+    assert!(machine.have_credit(min));
+    assert!(machine.have_credit(min));
+    assert_eq!(machine.state.peer_credit, HAVE_CREDIT);
+    assert!(
+        !machine.have_credit(min),
+        "spent grants are not taken twice"
     );
 }

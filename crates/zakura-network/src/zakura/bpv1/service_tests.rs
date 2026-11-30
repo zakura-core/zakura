@@ -89,10 +89,11 @@ async fn bpv1_streams_need_the_stream_version_2_bit() {
 }
 
 #[test]
-fn config_default_is_opt_in_and_disabled_adds_zero_envelope_bytes() {
+fn config_default_is_on_and_disabled_adds_zero_envelope_bytes() {
     let mut cfg = Config::default();
-    assert!(!cfg.zakura.bpv1.enabled, "BPv1 must be opt-in by default");
+    assert!(cfg.zakura.bpv1.enabled, "BPv1 is on by default");
     assert!(cfg.zakura.bpv1.validate().is_ok());
+    cfg.zakura.bpv1.enabled = false;
     // Hold max_connections fixed under a generous peer memory budget so both
     // envelopes compare the exact same connection count.
     cfg.zakura.max_connections = 8;

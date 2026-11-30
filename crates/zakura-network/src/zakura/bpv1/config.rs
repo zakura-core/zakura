@@ -1,8 +1,8 @@
 //! Configuration and derived resource sizing for BPv1.
 //!
-//! BPv1 is opt-in (`enabled: false` by default) until fleet runs meet its
-//! activation criteria. Every parameter has a documented default derived from
-//! the W2 2 MB block budget and the 500 ms propagation target.
+//! BPv1 runs by default on every stack that runs P2P v2. Every parameter has
+//! a documented default derived from the W2 2 MB block budget and the 500 ms
+//! propagation target.
 
 use std::time::Duration;
 
@@ -110,14 +110,14 @@ impl HavePacing {
 
 /// Operator configuration for `[network.zakura.bpv1]`.
 ///
-/// Opt-in (`enabled = false` by default). When disabled, BPv1 advertises no
+/// On by default (`enabled = true`). When disabled, BPv1 advertises no
 /// capability bit, opens no streams, and adds zero bytes to `NodeEnvelope`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ZakuraBpv1Config {
     /// Enable BPv1 block propagation on `Zakura` and `Dual` stacks.
     ///
-    /// Ignored in `Legacy` mode (no headerchain). Default: `false` (opt-in).
+    /// Ignored in `Legacy` mode (no headerchain). Default: `true`.
     pub enabled: bool,
     /// Enable experimental proposer direct copies. Default: `false`.
     ///
@@ -143,7 +143,7 @@ pub struct ZakuraBpv1Config {
 impl Default for ZakuraBpv1Config {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             proposer_direct_copies: false,
             max_sessions: DEFAULT_MAX_BPV1_SESSIONS,
             max_concurrent_blocks: DEFAULT_MAX_CONCURRENT_BLOCKS,

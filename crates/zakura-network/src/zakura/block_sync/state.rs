@@ -78,7 +78,7 @@ pub struct BlockSyncStartup {
     /// when a claim releases with `Fallback` or expires.
     pub body_claims: Option<zakura_node_services::body_claims::SharedBodyClaims>,
     /// The genesis request that this node's peer routines serve while it is armed.
-    pub genesis_fetch: Option<super::GenesisFetch>,
+    pub genesis_fetch: Option<super::GenesisFetchHandle>,
     /// Receives block sync's events in test and simulator builds.
     #[cfg(any(test, zakura_sim))]
     pub observer: super::block_sync_observe::ObserverSlot,
@@ -157,7 +157,7 @@ impl BlockSyncStartup {
 
     /// Let peer routines serve `fetch` while it is armed, for a node whose
     /// state lacks genesis.
-    pub fn with_genesis_fetch(mut self, fetch: super::GenesisFetch) -> Self {
+    pub fn with_genesis_fetch(mut self, fetch: super::GenesisFetchHandle) -> Self {
         self.genesis_fetch = Some(fetch);
         self
     }
@@ -352,7 +352,7 @@ pub(super) struct RoutineWiring {
     pub(super) sequencer_input: mpsc::Sender<super::sequencer_task::SequencedBody>,
     pub(super) sequencer_input_bytes: Arc<AtomicU64>,
     pub(super) sequencer_input_decoded_attributed_memory_bytes: Arc<AtomicU64>,
-    pub(super) genesis_fetch: Option<super::GenesisFetch>,
+    pub(super) genesis_fetch: Option<super::GenesisFetchHandle>,
     #[cfg(test)]
     pub(super) actions: mpsc::Sender<BlockSyncAction>,
     pub(super) routine_to_reactor: mpsc::Sender<super::events::RoutineToReactor>,

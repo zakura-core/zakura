@@ -1094,7 +1094,7 @@ pub struct ZakuraHeaderSyncDriverStartup {
     /// Optional shared body claims coordinating native block sync with BPv1.
     pub body_claims: Option<zakura_node_services::body_claims::SharedBodyClaims>,
     /// The native genesis request for a node whose state lacks genesis.
-    pub genesis_fetch: Option<super::GenesisFetch>,
+    pub genesis_fetch: Option<super::GenesisFetchHandle>,
 }
 
 impl ZakuraEndpoint {

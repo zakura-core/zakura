@@ -867,7 +867,9 @@ impl StartCmd {
             )
             .boxed()
             .await?;
-            startup.genesis_fetch = native_genesis_fetch.clone();
+            startup.genesis_fetch = native_genesis_fetch
+                .as_ref()
+                .map(zakura_network::zakura::GenesisFetch::handle);
             Some(startup)
         } else {
             None

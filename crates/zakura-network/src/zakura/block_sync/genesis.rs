@@ -1,123 +1,64 @@
-//! Native genesis fetch: one `GetBlocks { start_height: 0, count: 1 }` on stream 6.
+//! Native genesis fetch: `GetBlocks { start_height: 0, count: 1 }` on stream 6.
 //!
 //! Header sync and block sync both anchor at genesis, so a node whose state lacks
-//! genesis must get it first. zakurad arms a [`GenesisFetch`] and awaits the block.
-//! One peer routine at a time claims the fetch and requests height 0 with the
-//! network's genesis hash as the only expected header. The routine's requester
-//! refuses any other header before it decodes the body, and a delivered block
-//! never enters the work queue or the sequencer.
+//! genesis must get it first. zakurad creates a [`GenesisFetch`] only in that
+//! case, and awaits the block. While the fetch is armed, every block-sync peer
+//! routine asks its peer for height 0 once per fetch round, with the network's
+//! genesis hash as the only expected header. The first block that passes the
+//! routine's checks is delivered, and later blocks are dropped. Genesis is about
+//! 2 KB, so asking every peer at once costs little, and a slow or malicious peer
+//! cannot delay an honest one.
 
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use zakura_chain::block;
-use zakura_rt::{
-    collections::HashMap,
-    sync::{Mutex, MutexGuard, Notify, PoisonError},
-    time::Instant,
-};
-
-use super::ZakuraPeerId;
-
-/// How long a peer that failed a genesis request waits before it may claim again.
-const GENESIS_PEER_BACKOFF: Duration = Duration::from_secs(30);
-
-/// How often a routine rechecks an armed fetch that it could not claim.
-pub(super) const GENESIS_CLAIM_POLL: Duration = Duration::from_secs(1);
+use zakura_rt::sync::{watch, Mutex, MutexGuard, Notify, PoisonError};
 
 /// The height a genesis request asks for.
 pub(super) const GENESIS_HEIGHT: block::Height = block::Height(0);
 
-/// A shared request for the network's genesis block from native peers.
+/// A fetch round: the number of times zakurad armed the fetch, or `None`
+/// while a delivered block waits or after zakurad took it.
+type Round = Option<u64>;
+
+/// zakurad's request for the network's genesis block from native peers.
 ///
-/// Cloning shares the same fetch. Block-sync routines serve it while it is
-/// armed, and [`Self::fetch`] arms it.
-#[derive(Clone, Debug)]
+/// The fetch starts armed. Peer routines serve it through
+/// [`GenesisFetchHandle`]s. Dropping the fetch ends it for every routine.
+#[derive(Debug)]
 pub struct GenesisFetch {
     shared: Arc<Shared>,
+    rounds: watch::Sender<Round>,
+    last_round: u64,
+}
+
+/// A peer routine's view of the [`GenesisFetch`].
+#[derive(Clone, Debug)]
+pub struct GenesisFetchHandle {
+    shared: Arc<Shared>,
+    rounds: watch::Receiver<Round>,
 }
 
 #[derive(Debug)]
 struct Shared {
     hash: block::Hash,
-    machine: Mutex<GenesisMachine>,
-    delivered: Notify,
-}
-
-/// The fetch's decisions, without IO.
-#[derive(Debug, Default)]
-struct GenesisMachine {
-    /// Whether a caller waits for a block that nobody delivered yet.
-    armed: bool,
-    /// The routine that holds the only live request, by peer and session generation.
-    holder: Option<(ZakuraPeerId, u64)>,
-    /// Peers whose last request failed, and when each may claim again.
-    /// Only a claim holder can add an entry, and entries expire, so the map holds
-    /// at most the peers that failed in the last [`GENESIS_PEER_BACKOFF`].
-    backoff: HashMap<ZakuraPeerId, Instant>,
-    /// A block delivered after its caller stopped waiting.
-    delivered: Option<Arc<block::Block>>,
-}
-
-impl GenesisMachine {
-    /// Take a delivered block, or arm the fetch.
-    fn take_or_arm(&mut self) -> Option<Arc<block::Block>> {
-        let delivered = self.delivered.take();
-        self.armed = delivered.is_none();
-        delivered
-    }
-
-    /// Give the only live request to `(peer, generation)` if the fetch is
-    /// armed, nobody holds it, and the peer is not backing off.
-    fn try_claim(&mut self, peer: &ZakuraPeerId, generation: u64, now: Instant) -> bool {
-        self.backoff.retain(|_, until| *until > now);
-        if !self.armed || self.holder.is_some() || self.backoff.contains_key(peer) {
-            return false;
-        }
-        self.holder = Some((peer.clone(), generation));
-        true
-    }
-
-    /// End `(peer, generation)`'s claim. A failure backs the peer off until
-    /// `GENESIS_PEER_BACKOFF` after `failed_at`.
-    fn release(&mut self, peer: &ZakuraPeerId, generation: u64, failed_at: Option<Instant>) {
-        if !self.holds(peer, generation) {
-            return;
-        }
-        self.holder = None;
-        if let Some(now) = failed_at {
-            self.backoff
-                .insert(peer.clone(), now + GENESIS_PEER_BACKOFF);
-        }
-    }
-
-    /// Store `block` from `(peer, generation)` and disarm. Returns whether the
-    /// claim was still live.
-    fn deliver(&mut self, peer: &ZakuraPeerId, generation: u64, block: Arc<block::Block>) -> bool {
-        if !self.holds(peer, generation) {
-            return false;
-        }
-        self.holder = None;
-        self.armed = false;
-        self.delivered = Some(block);
-        true
-    }
-
-    fn holds(&self, peer: &ZakuraPeerId, generation: u64) -> bool {
-        self.holder
-            .as_ref()
-            .is_some_and(|(holder, held)| holder == peer && *held == generation)
-    }
+    /// The first block delivered in the current round.
+    delivered: Mutex<Option<Arc<block::Block>>>,
+    delivered_notify: Notify,
 }
 
 impl GenesisFetch {
-    /// An idle fetch for the block whose hash is `genesis_hash`.
+    /// An armed fetch for the block whose hash is `genesis_hash`.
     pub fn new(genesis_hash: block::Hash) -> Self {
+        let (rounds, _) = watch::channel(Some(1));
         Self {
             shared: Arc::new(Shared {
                 hash: genesis_hash,
-                machine: Mutex::default(),
-                delivered: Notify::new(),
+                delivered: Mutex::new(None),
+                delivered_notify: Notify::new(),
             }),
+            rounds,
+            last_round: 1,
         }
     }
 
@@ -126,194 +67,150 @@ impl GenesisFetch {
         self.shared.hash
     }
 
-    /// Arm the fetch and wait for a peer to deliver genesis.
+    /// A handle for the block-sync peer routines.
+    pub fn handle(&self) -> GenesisFetchHandle {
+        GenesisFetchHandle {
+            shared: Arc::clone(&self.shared),
+            rounds: self.rounds.subscribe(),
+        }
+    }
+
+    /// Wait for a peer to deliver genesis, and disarm the fetch.
     ///
-    /// The returned block's header hashes to [`Self::genesis_hash`], and its
-    /// transactions match its Merkle root. Consensus checks remain the caller's.
-    /// Dropping the future keeps the fetch armed, and the next call returns a
-    /// block delivered in between.
-    pub async fn fetch(&self) -> Arc<block::Block> {
+    /// A call after a taken block arms a new round, so every connected peer is
+    /// asked again. The returned block's header hashes to
+    /// [`Self::genesis_hash`], and its transactions match its Merkle root.
+    /// Consensus checks remain the caller's. Dropping the future keeps the
+    /// round armed, and the next call returns a block delivered in between.
+    pub async fn fetch(&mut self) -> Arc<block::Block> {
         loop {
-            let delivered = self.shared.delivered.notified();
+            let delivered = self.shared.delivered_notify.notified();
             let mut delivered = std::pin::pin!(delivered);
             delivered.as_mut().enable();
-            if let Some(block) = self.lock().take_or_arm() {
-                return block;
+            {
+                let mut slot = self.shared.lock();
+                if let Some(block) = slot.take() {
+                    // Disarm under the slot lock, so no later block is stored.
+                    self.rounds.send_replace(None);
+                    return block;
+                }
+            }
+            if self.rounds.borrow().is_none() {
+                self.last_round = self.last_round.saturating_add(1);
+                self.rounds.send_replace(Some(self.last_round));
             }
             delivered.await;
         }
     }
+}
 
-    /// Whether a caller waits for genesis.
-    pub(super) fn is_armed(&self) -> bool {
-        self.lock().armed
+impl GenesisFetchHandle {
+    /// The header hash a genesis request expects.
+    pub(super) fn hash(&self) -> block::Hash {
+        self.shared.hash
     }
 
-    /// Claim the only live genesis request for `peer`'s session `generation`.
-    pub(super) fn try_claim(
-        &self,
-        peer: &ZakuraPeerId,
-        generation: u64,
-        now: Instant,
-    ) -> Option<GenesisClaim> {
-        self.lock()
-            .try_claim(peer, generation, now)
-            .then(|| GenesisClaim {
-                fetch: self.clone(),
-                peer: peer.clone(),
-                generation,
-            })
+    /// The armed round, and mark it seen. `None` when the fetch has ended.
+    pub(super) fn current_round(&mut self) -> Option<Round> {
+        self.rounds.has_changed().ok()?;
+        Some(*self.rounds.borrow_and_update())
     }
 
-    /// Deliver `block` as a peer routine does: wait until a caller arms the
-    /// fetch, claim it, then deliver.
-    #[cfg(any(test, feature = "zakura-testkit"))]
-    pub async fn serve_as_peer(&self, block: Arc<block::Block>) {
-        let peer = ZakuraPeerId::new(vec![0xee; 32]).expect("a 32-byte id is within bounds");
-        loop {
-            if let Some(claim) = self.try_claim(&peer, 0, Instant::now()) {
-                return claim.deliver(block);
-            }
-            zakura_rt::time::sleep(Duration::from_millis(10)).await;
+    /// Wait for zakurad to arm or disarm the fetch. Returns the new round, or
+    /// `None` once zakurad dropped the fetch.
+    pub(super) async fn round_changed(&mut self) -> Option<Round> {
+        self.rounds.changed().await.ok()?;
+        Some(*self.rounds.borrow_and_update())
+    }
+
+    /// Hand `block`, whose header the requester matched to [`Self::hash`], to
+    /// zakurad. Keeps it only if the fetch is armed and no block was delivered
+    /// in this round. Returns whether it was kept.
+    pub(super) fn deliver(&self, block: Arc<block::Block>) -> bool {
+        let mut slot = self.shared.lock();
+        if slot.is_some() || self.rounds.borrow().is_none() {
+            return false;
         }
+        *slot = Some(block);
+        drop(slot);
+        self.shared.delivered_notify.notify_waiters();
+        true
     }
 
-    fn lock(&self) -> MutexGuard<'_, GenesisMachine> {
-        self.shared
-            .machine
+    /// Deliver `block` as a peer routine does after its checks.
+    #[cfg(any(test, feature = "zakura-testkit"))]
+    pub fn serve_as_peer(&self, block: Arc<block::Block>) -> bool {
+        self.deliver(block)
+    }
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, Option<Arc<block::Block>>> {
+        self.delivered
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
 }
 
-/// One routine's right to the only live genesis request.
-///
-/// Dropping the claim releases the fetch without backing the peer off, so a
-/// session that ends for an unrelated reason does not penalize its peer.
-#[derive(Debug)]
-pub(super) struct GenesisClaim {
-    fetch: GenesisFetch,
-    peer: ZakuraPeerId,
-    generation: u64,
-}
-
-impl GenesisClaim {
-    /// The header hash the request expects.
-    pub(super) fn hash(&self) -> block::Hash {
-        self.fetch.genesis_hash()
-    }
-
-    /// Release the fetch and back this peer off: it answered without genesis,
-    /// answered wrongly, or missed the deadline.
-    pub(super) fn fail(self, now: Instant) {
-        self.fetch
-            .lock()
-            .release(&self.peer, self.generation, Some(now));
-    }
-
-    /// Hand `block`, whose header the requester matched to [`Self::hash`], to
-    /// the waiting caller.
-    pub(super) fn deliver(self, block: Arc<block::Block>) {
-        if self
-            .fetch
-            .lock()
-            .deliver(&self.peer, self.generation, block)
-        {
-            self.fetch.shared.delivered.notify_waiters();
-        }
-    }
-}
-
-impl Drop for GenesisClaim {
-    fn drop(&mut self) {
-        self.fetch.lock().release(&self.peer, self.generation, None);
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
-    fn peer(byte: u8) -> ZakuraPeerId {
-        ZakuraPeerId::new(vec![byte; 32]).expect("test peer id is within bounds")
-    }
-
-    #[test]
-    fn one_peer_holds_the_request_and_a_failure_backs_it_off() {
-        let now = Instant::now();
-        let mut machine = GenesisMachine::default();
-        assert!(
-            !machine.try_claim(&peer(1), 1, now),
-            "an idle fetch is never claimed"
-        );
-
-        assert_eq!(machine.take_or_arm(), None);
-        assert!(machine.try_claim(&peer(1), 1, now));
-        assert!(
-            !machine.try_claim(&peer(2), 1, now),
-            "one request at a time"
-        );
-
-        machine.release(&peer(1), 1, Some(now));
-        assert!(
-            !machine.try_claim(&peer(1), 2, now),
-            "a failed peer backs off"
-        );
-        assert!(
-            machine.try_claim(&peer(2), 1, now),
-            "another peer takes over"
-        );
-
-        machine.release(&peer(2), 1, None);
-        assert!(
-            machine.try_claim(&peer(1), 2, now + GENESIS_PEER_BACKOFF),
-            "the backoff expires"
-        );
-        assert!(machine.backoff.is_empty(), "expired backoff entries leave");
-    }
-
-    #[test]
-    fn only_the_holder_delivers_and_delivery_disarms() {
-        let now = Instant::now();
+    #[tokio::test]
+    async fn the_first_block_of_a_round_is_delivered_and_the_rest_are_dropped() {
         let block = zakura_chain::block::genesis::regtest_genesis_block();
-        let mut machine = GenesisMachine::default();
-        machine.take_or_arm();
-        assert!(machine.try_claim(&peer(1), 1, now));
-
-        assert!(
-            !machine.deliver(&peer(1), 2, block.clone()),
-            "an old session of the holder cannot deliver"
+        let mut fetch = GenesisFetch::new(block.hash());
+        let mut handle = fetch.handle();
+        assert_eq!(
+            handle.current_round(),
+            Some(Some(1)),
+            "a new fetch is armed"
         );
-        machine.release(&peer(1), 2, Some(now));
-        assert!(machine.holds(&peer(1), 1), "an old session cannot release");
+        assert_eq!(handle.hash(), block.hash());
 
-        assert!(machine.deliver(&peer(1), 1, block.clone()));
-        assert!(!machine.armed);
+        assert!(handle.deliver(block.clone()));
+        assert!(!handle.deliver(block.clone()), "one block per round");
+        assert_eq!(fetch.fetch().await, block);
+        assert_eq!(handle.round_changed().await, Some(None), "taking disarms");
         assert!(
-            !machine.try_claim(&peer(2), 1, now),
-            "a delivered fetch stops"
-        );
-        assert_eq!(machine.take_or_arm(), Some(block));
-        assert!(
-            !machine.armed,
-            "taking a delivered block leaves the fetch idle"
+            !handle.deliver(block.clone()),
+            "a disarmed fetch drops blocks"
         );
     }
 
     #[tokio::test]
-    async fn a_block_delivered_while_nobody_waits_reaches_the_next_fetch() {
+    async fn fetching_again_arms_a_new_round() {
         let block = zakura_chain::block::genesis::regtest_genesis_block();
-        let fetch = GenesisFetch::new(block.hash());
+        let mut fetch = GenesisFetch::new(block.hash());
+        let mut handle = fetch.handle();
+        handle.deliver(block.clone());
+        fetch.fetch().await;
+
         let waiting = tokio::time::timeout(Duration::from_millis(10), fetch.fetch()).await;
-        assert!(waiting.is_err(), "nothing delivered yet");
-        assert!(fetch.is_armed(), "a dropped wait keeps the fetch armed");
+        assert!(waiting.is_err(), "nothing delivered in the new round yet");
+        assert_eq!(handle.current_round(), Some(Some(2)));
 
-        let claim = fetch
-            .try_claim(&peer(1), 1, Instant::now())
-            .expect("the armed fetch is free");
-        assert_eq!(claim.hash(), block.hash());
-        claim.deliver(block.clone());
+        let waiting = tokio::time::timeout(Duration::from_millis(10), fetch.fetch()).await;
+        assert!(waiting.is_err());
+        assert_eq!(
+            handle.current_round(),
+            Some(Some(2)),
+            "a dropped wait keeps its round"
+        );
 
+        assert!(handle.deliver(block.clone()));
         assert_eq!(fetch.fetch().await, block);
+    }
+
+    #[tokio::test]
+    async fn dropping_the_fetch_ends_it_for_routines() {
+        let fetch = GenesisFetch::new(block::Hash([1; 32]));
+        let mut handle = fetch.handle();
+        let mut late = fetch.handle();
+        drop(fetch);
+        assert_eq!(handle.round_changed().await, None);
+        assert_eq!(late.current_round(), None);
     }
 }

@@ -15,7 +15,8 @@ use super::ZAKURA_BLOCK_SYNC_DRIVER_TIMEOUT;
 /// How long one wait for a native peer to serve genesis lasts before it logs and continues.
 const GENESIS_FETCH_LOG_INTERVAL: Duration = Duration::from_secs(30);
 
-/// How long verifying and committing the fetched genesis may take.
+/// How long verifying and committing the fetched genesis may take. A checkpoint
+/// commit of one block finishes well within this on a slow disk.
 const GENESIS_COMMIT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Fetch genesis from native peers through `fetch` and commit it through
@@ -24,8 +25,9 @@ const GENESIS_COMMIT_TIMEOUT: Duration = Duration::from_secs(60);
 /// The block-sync peer routines already matched the block's header hash to
 /// [`GenesisFetch::genesis_hash`]. This function checks the hash again before
 /// it trusts the block, and a block that fails verification is fetched again.
+/// Returning drops `fetch`, which ends it for the peer routines.
 pub(crate) async fn commit_native_genesis<Verifier, ReadState>(
-    fetch: GenesisFetch,
+    mut fetch: GenesisFetch,
     verifier: Verifier,
     read_state: ReadState,
 ) -> Result<(), Report>
@@ -144,6 +146,50 @@ mod tests {
         })
     }
 
+    /// A verifier that fails the first `failures` commits, then records each
+    /// committed hash in `committed`. Returns the attempt counter too.
+    fn verifier(
+        failures: usize,
+        committed: Arc<Mutex<Vec<block::Hash>>>,
+    ) -> (
+        impl Service<
+                zakura_consensus::Request,
+                Response = block::Hash,
+                Error = zakura_consensus::BoxError,
+                Future = impl Send,
+            > + Clone
+            + Send
+            + 'static,
+        Arc<Mutex<usize>>,
+    ) {
+        let attempts = Arc::new(Mutex::new(0));
+        let service = service_fn({
+            let attempts = attempts.clone();
+            move |request| {
+                let committed = committed.clone();
+                let attempts = attempts.clone();
+                async move {
+                    let zakura_consensus::Request::Commit(block) = request else {
+                        unreachable!("the genesis commit sends only Commit");
+                    };
+                    let mut attempts = attempts.lock().expect("lock is not poisoned");
+                    *attempts += 1;
+                    if *attempts <= failures {
+                        return Err::<block::Hash, zakura_consensus::BoxError>(
+                            "verifier fault".into(),
+                        );
+                    }
+                    committed
+                        .lock()
+                        .expect("lock is not poisoned")
+                        .push(block.hash());
+                    Ok(block.hash())
+                }
+            }
+        });
+        (service, attempts)
+    }
+
     #[tokio::test]
     async fn the_fetched_genesis_is_committed_once() {
         let genesis = regtest_genesis_block();
@@ -152,30 +198,16 @@ mod tests {
             Network::new_regtest(Default::default()).genesis_hash()
         );
         let fetch = GenesisFetch::new(genesis.hash());
+        let peer = fetch.handle();
         let committed = Arc::new(Mutex::new(Vec::new()));
-        let verifier = service_fn({
-            let committed = committed.clone();
-            move |request| {
-                let committed = committed.clone();
-                async move {
-                    let zakura_consensus::Request::Commit(block) = request else {
-                        unreachable!("the genesis commit sends only Commit");
-                    };
-                    committed
-                        .lock()
-                        .expect("lock is not poisoned")
-                        .push(block.hash());
-                    Ok::<_, zakura_consensus::BoxError>(block.hash())
-                }
-            }
-        });
+        let (verifier, _) = verifier(0, committed.clone());
 
         let committing = tokio::spawn(commit_native_genesis(
-            fetch.clone(),
+            fetch,
             verifier,
             read_state(committed.clone()),
         ));
-        fetch.serve_as_peer(genesis.clone()).await;
+        assert!(peer.serve_as_peer(genesis.clone()));
         tokio::time::timeout(Duration::from_secs(5), committing)
             .await
             .expect("the commit finishes")

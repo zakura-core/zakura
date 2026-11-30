@@ -1,8 +1,11 @@
 //! A peer routine's part in the native genesis fetch.
 //!
-//! Scheduled work starts above the verified tip, so height 0 on this stream is
-//! only ever the genesis request. Its body goes to the [`GenesisFetch`], never to
-//! the work queue or the sequencer.
+//! While zakurad's fetch is armed, the routine sends one genesis request per
+//! fetch round, after its peer's `Status`. It never retries a request that
+//! failed in the same round: another session, a reconnect, or zakurad's next
+//! round asks again. Scheduled work starts above the verified tip, so height 0
+//! on this stream is only ever the genesis request. Its body goes to the fetch,
+//! never to the work queue or the sequencer.
 
 use std::sync::Arc;
 
@@ -12,7 +15,7 @@ use zakura_rt::time::Instant;
 use super::PeerRoutine;
 use crate::zakura::{
     block_sync::{
-        genesis::{GenesisClaim, GenesisFetch, GENESIS_CLAIM_POLL, GENESIS_HEIGHT},
+        genesis::{GenesisFetchHandle, GENESIS_HEIGHT},
         regulated::live_requester::GenesisRequestWrite,
         BlockSyncMessage,
     },
@@ -22,63 +25,89 @@ use crate::zakura::{
 /// This routine's part in the native genesis fetch.
 #[derive(Debug, Default)]
 pub(super) struct GenesisLane {
-    fetch: Option<GenesisFetch>,
-    /// The live request's claim and deadline.
-    live: Option<(GenesisClaim, Instant)>,
+    /// The fetch, while zakurad holds it. `None` on a node that had genesis at
+    /// startup, and after zakurad drops the fetch, so the routine then touches
+    /// no shared state for genesis.
+    fetch: Option<GenesisFetchHandle>,
+    /// The fetch round zakurad armed, as this routine last saw it.
+    armed: Option<u64>,
+    /// The last round this session requested genesis in.
+    requested: Option<u64>,
+    /// When the unanswered request expires.
+    deadline: Option<Instant>,
+}
+
+impl GenesisLane {
+    /// Wait until zakurad arms, disarms or drops the fetch, then follow it.
+    /// Never completes once the fetch is gone.
+    pub(super) async fn follow_fetch(&mut self) {
+        let Some(fetch) = &mut self.fetch else {
+            return std::future::pending().await;
+        };
+        match fetch.round_changed().await {
+            Some(round) => self.armed = round,
+            None => self.drop_fetch(),
+        }
+    }
+
+    fn drop_fetch(&mut self) {
+        self.fetch = None;
+        self.armed = None;
+    }
 }
 
 impl PeerRoutine {
     /// Let this routine request genesis while `fetch` is armed.
     pub(in crate::zakura::block_sync) fn with_genesis_fetch(
         mut self,
-        fetch: Option<GenesisFetch>,
+        fetch: Option<GenesisFetchHandle>,
     ) -> Self {
-        self.genesis.fetch = fetch;
+        if let Some(mut fetch) = fetch {
+            if let Some(round) = fetch.current_round() {
+                self.genesis.armed = round;
+                self.genesis.fetch = Some(fetch);
+            }
+        }
         self
     }
 
-    /// When this routine next acts on the genesis fetch: the live request's
-    /// deadline, or a claim poll while the fetch is armed.
-    pub(super) fn genesis_wake(&self, now: Instant) -> Option<Instant> {
-        if let Some((_, deadline)) = &self.genesis.live {
-            return Some(*deadline);
-        }
-        self.genesis
-            .fetch
-            .as_ref()
-            .filter(|fetch| fetch.is_armed())
-            .map(|_| now + GENESIS_CLAIM_POLL)
+    /// When the unanswered genesis request expires.
+    pub(super) fn genesis_deadline(&self) -> Option<Instant> {
+        self.genesis.deadline
     }
 
-    /// Fail an overdue genesis request. Then request genesis from this peer if
-    /// it sent its `Status` and this routine claims the fetch.
+    /// Abandon an overdue genesis request. Then request genesis from this peer
+    /// if the fetch is armed, the peer sent its `Status`, and this session has
+    /// not requested in this round.
+    ///
+    /// A request that local capacity refuses is retried on this routine's next
+    /// wake, which comes at least every `BBR_TRACE_INTERVAL`.
     pub(super) fn drive_genesis(&mut self, now: Instant) {
         if self
             .genesis
-            .live
-            .as_ref()
-            .is_some_and(|(_, deadline)| now >= *deadline)
+            .deadline
+            .is_some_and(|deadline| now >= deadline)
         {
             // The peer still owes the ending. The requester's retirement
             // deadline bounds that wait like any abandoned exchange.
             self.io.requester.retire(GENESIS_HEIGHT, false);
-            self.fail_genesis(now);
+            self.genesis.deadline = None;
         }
-        if self.genesis.live.is_some() || !self.state.received_status {
-            return;
-        }
-        let Some(claim) = self
-            .genesis
-            .fetch
-            .as_ref()
-            .and_then(|fetch| fetch.try_claim(&self.io.peer, self.io.generation, now))
-        else {
+        let Some(round) = self.genesis.armed else {
             return;
         };
-        // An unsent request drops its claim without a backoff, so a later poll
-        // or another routine retries.
-        if self.send_genesis_request(claim.hash()) {
-            self.genesis.live = Some((claim, now + self.config.request_timeout));
+        if self.genesis.deadline.is_some()
+            || self.genesis.requested == Some(round)
+            || !self.state.received_status
+        {
+            return;
+        }
+        let Some(hash) = self.genesis.fetch.as_ref().map(GenesisFetchHandle::hash) else {
+            return;
+        };
+        if self.send_genesis_request(hash) {
+            self.genesis.requested = Some(round);
+            self.genesis.deadline = Some(now + self.config.request_timeout);
         }
     }
 
@@ -119,29 +148,24 @@ impl PeerRoutine {
         true
     }
 
-    /// Hand the genesis body in `payload` to the fetch. The requester already
-    /// matched its header to the genesis hash. A body that arrives after its
-    /// request failed is dropped undecoded.
+    /// Decode the genesis body in `payload` and hand it to the fetch. The
+    /// requester already matched its header to the genesis hash. A body that
+    /// arrives after its request expired, or after zakurad dropped the fetch,
+    /// is dropped undecoded.
     pub(super) fn handle_genesis_body(&mut self, payload: Vec<u8>) -> Result<(), SinkReject> {
-        let Some((claim, _)) = self.genesis.live.take() else {
+        if self.genesis.deadline.take().is_none() {
+            return Ok(());
+        }
+        let Some(fetch) = &self.genesis.fetch else {
             return Ok(());
         };
-        match self.decode_authorized_body(payload, GENESIS_HEIGHT) {
-            Ok((block, _)) => {
-                claim.deliver(block);
-                Ok(())
-            }
-            Err(reject) => {
-                claim.fail(Instant::now());
-                Err(reject)
-            }
-        }
+        let (block, _) = self.decode_authorized_body(payload, GENESIS_HEIGHT)?;
+        fetch.deliver(block);
+        Ok(())
     }
 
-    /// Release a live genesis request and back its peer off.
-    pub(super) fn fail_genesis(&mut self, now: Instant) {
-        if let Some((claim, _)) = self.genesis.live.take() {
-            claim.fail(now);
-        }
+    /// End the genesis request: its peer sent the range's ending.
+    pub(super) fn end_genesis_request(&mut self) {
+        self.genesis.deadline = None;
     }
 }

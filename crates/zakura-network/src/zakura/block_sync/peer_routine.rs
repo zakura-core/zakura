@@ -470,8 +470,8 @@ impl PeerRoutine {
             zakura_rt::pin!(timeout);
             let outbound_queue_poll = time::sleep(OUTBOUND_FULL_POLL_INTERVAL);
             zakura_rt::pin!(outbound_queue_poll);
-            let genesis_wake = self.genesis_wake(Instant::now());
-            let genesis_sleep = time::sleep_until(genesis_wake.unwrap_or_else(Instant::now));
+            let genesis_deadline = self.genesis_deadline();
+            let genesis_sleep = time::sleep_until(genesis_deadline.unwrap_or_else(Instant::now));
             zakura_rt::pin!(genesis_sleep);
 
             // The routine's snapshot, once per iteration, after the deadlines
@@ -521,7 +521,10 @@ impl PeerRoutine {
                 entry = request_pool.entry(), if self.state.request_pool_waiting => { drop(entry); }
                 _ = bbr_trace_ticks.tick() => self.trace_bbr_sample(),
                 _ = &mut outbound_queue_poll, if !outbound_queue_has_capacity => {}
-                _ = &mut genesis_sleep, if genesis_wake.is_some() => {}
+                _ = &mut genesis_sleep, if genesis_deadline.is_some() => {}
+                // Arming wakes the routine, so a peer that already sent its
+                // `Status` gets the genesis request at once.
+                () = self.genesis.follow_fetch() => {}
             }
         }
     }
@@ -593,16 +596,16 @@ impl PeerRoutine {
                     Outcome::Done => "blocks_done",
                     Outcome::Unavailable => "range_unavailable",
                 });
-                // A live genesis request whose ending arrives returned no genesis.
+                // The genesis request is not in the window, so its ending
+                // only ends the request. This session does not ask again.
                 if completed.range.start() == super::genesis::GENESIS_HEIGHT {
-                    self.fail_genesis(Instant::now());
+                    self.end_genesis_request();
                 } else {
                     self.handle_ending(completed);
                 }
                 return Ok(());
             }
             Authorization::IncompatibleHeader => {
-                self.fail_genesis(Instant::now());
                 // Height-only requests cannot identify which live range the
                 // unexpected header belongs to. Defer each still-wanted
                 // body for this supplier without delaying other suppliers.

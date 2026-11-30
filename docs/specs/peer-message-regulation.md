@@ -999,9 +999,14 @@ first unavailable selected body rather than substituting a body from another bra
 
 A node whose state lacks genesis requests it with `GetBlocks { start_height: 0, count: 1 }`.
 It expects the network's genesis hash at height 0, so the identity check below refuses any other
-block. The node keeps one such request live across all of its connections, and a peer that fails
-it waits 30 seconds before the node asks it again. Scheduled ranges start above the verified tip,
-so they never include height 0. The receiver serves height 0 like any other height.
+block before the node decodes its transactions. While the node waits for genesis, each session
+sends this request once, after the peer's `Status`. The node keeps the first block that passes
+the body checks and drops later ones. A session whose request fails does not send it again. The
+request fails when the peer ends the range without genesis, misses block sync's request timeout,
+or sends another block or a bad body; the last two also end the session. Another session or a
+reconnect asks again. If the node's own commit of the genesis block fails, every open session
+sends the request once more. Scheduled ranges start above the verified tip, so they never include
+height 0. The receiver serves height 0 like any other height.
 
 Repeated unavailable-range requests still consume lookup work. The receiver MUST bound that work
 even when responses are small and output backpressure does not engage. Continuous requests MUST

@@ -2260,6 +2260,60 @@ fn a_reopened_session_shares_its_connections_walk_meter() {
     );
 }
 
+/// A walk whose first page reaches the target returns its token when the
+/// page is sent, so reopening one header behind each new tip never waits. A
+/// first page that stops short, or that `Close` keeps from going, leaves the
+/// token spent.
+#[test]
+fn a_walk_whose_first_page_reaches_the_target_returns_its_token() {
+    use super::state::{Page, OPEN_WALKS};
+    use crate::zakura::regulation::SharedBucket;
+
+    let meter = SharedBucket::new(OPEN_WALKS);
+    let now = zakura_rt::time::Instant::now();
+    let header = |height: u32| {
+        let byte = u8::try_from(height).expect("the test stays below 256 headers");
+        Frontier::new(block::Height(height), block::Hash([byte; 32]))
+    };
+    // One session per `Open`, all on one connection and at one instant. The
+    // `Open`'s only locator is `parent`, and its first page carries one
+    // header.
+    let open = |parent: u32, target: u32, close: bool| {
+        let mut owner = PublisherOwner::new(limits()).with_open_walks(meter.clone());
+        let mut subscriber = Subscriber::new();
+        let update = subscriber.open(
+            header(target).hash,
+            vec![header(parent)],
+            credit(),
+            AuxSchema::None,
+        );
+        assert_eq!(owner.apply(&update), Ok(Applied::Live));
+        let job = owner.state.next_job::<HB>(None, now)?;
+        if close {
+            let update = subscriber.close().expect("the subscription is live");
+            assert_eq!(owner.apply(&update), Ok(Applied::Live));
+        }
+        let page = Page {
+            parent: header(parent),
+            last: header(parent + 1),
+            target: header(target),
+            count: 1,
+            reaches_target: parent + 1 == target,
+            payload_len: usize::try_from(p::<HB>()).expect("a page fits usize"),
+        };
+        assert_eq!(owner.state.commit(job.key, &page), !close);
+        Some(())
+    };
+    for tip in 1..=OPEN_WALKS.capacity * 4 {
+        assert!(open(tip - 1, tip, false).is_some(), "reopen at {tip} waits");
+    }
+    assert!(open(0, 1, true).is_some());
+    for _ in 1..OPEN_WALKS.capacity {
+        assert!(open(0, 5, false).is_some());
+    }
+    assert!(open(0, 1, false).is_none(), "spent walks keep their tokens");
+}
+
 /// A peer that reopens for walks soon meets the meter, and each `Open` the
 /// meter holds back still ends once its token returns: within one refill
 /// interval, far below a subscriber's 30 s request timeout.

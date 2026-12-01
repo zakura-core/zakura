@@ -410,6 +410,18 @@ impl SharedBucket {
         }
     }
 
+    /// Returns a token that [`Self::take`] gave, up to the capacity.
+    pub(crate) fn refund(&self) {
+        if let Some(bucket) = self
+            .bucket
+            .lock()
+            .unwrap_or_else(zakura_rt::sync::PoisonError::into_inner)
+            .as_mut()
+        {
+            bucket.refund();
+        }
+    }
+
     /// When the bucket earns its next token, as of its latest refill, or
     /// `None` before its first use.
     pub(crate) fn next_token_at(&self) -> Option<Instant> {

@@ -16,8 +16,8 @@
 //! stops the publisher: state records the [`Exit`] and starts nothing more.
 //!
 //! A job that leases from an `Open`'s locators walks the target's ancestry
-//! in storage, and output bytes don't pay for that walk. [`OPEN_WALKS`]
-//! meters those jobs, and the task waits until [`PublisherState::walk_due`].
+//! in storage. [`OPEN_WALKS`] meters those jobs, and the task waits until
+//! [`PublisherState::walk_due`].
 //!
 //! State holds values only. The runtime owner holds each permit, frame, and
 //! capacity signal, and tells state about them by identity: a [`SlotOffer`]
@@ -61,7 +61,12 @@ use crate::zakura::{
 /// locator. At a locator below the retained headers (at most 65,536), that
 /// walk took 143 ms in release, against 13 ms to read a full 4,000-header
 /// page and 27 µs for a one-header page. Pages pay for themselves in output
-/// bytes, and the walk doesn't, so a peer could repeat `Open`s for walks.
+/// bytes, and a deeper walk doesn't, so a peer could repeat `Open`s for walks.
+///
+/// A walk whose first page reaches the target took one step per header of
+/// that page, so the page pays for it, and the job's token comes back when the
+/// page is sent. A subscriber that reopens a few headers behind each new tip,
+/// as the reactor does, spends no token.
 ///
 /// A session holds one live subscription, so at most one `Open` waits, for
 /// at most one refill interval: far below a subscriber's 30 s request
@@ -159,6 +164,8 @@ struct InProgress {
     subscription: u64,
     /// The selected chain the job read.
     seen: Option<EngineSnapshot>,
+    /// Whether the job spent an [`OPEN_WALKS`] token.
+    walked: bool,
 }
 
 /// One page's work: the lease to take and the page it may produce.
@@ -490,8 +497,9 @@ impl PublisherState {
     /// it.
     ///
     /// A job that leases from the `Open`'s locators spends an [`OPEN_WALKS`]
-    /// token at `now`. Without one, its subscription waits until
-    /// [`Self::walk_due`], and another subscription may go first.
+    /// token at `now`, which [`Self::commit`] returns if its page reaches the
+    /// target. Without one, its subscription waits until [`Self::walk_due`],
+    /// and another subscription may go first.
     pub(super) fn next_job<const HEADER_BYTES: usize>(
         &mut self,
         selected: Option<&EngineSnapshot>,
@@ -540,6 +548,7 @@ impl PublisherState {
                 continue;
             }
             let key = JobKey(self.jobs_started);
+            let mut walked = false;
             let job = if let Position::Following(last) = subscription.position {
                 let Some(selected) = selected else {
                     continue;
@@ -579,6 +588,7 @@ impl PublisherState {
                         self.walk_due = Some(due);
                         continue;
                     }
+                    walked = true;
                 }
                 Job {
                     key,
@@ -608,6 +618,7 @@ impl PublisherState {
                 key,
                 subscription: id,
                 seen: job.selected.clone(),
+                walked,
             });
             return Some(job);
         }
@@ -677,7 +688,8 @@ impl PublisherState {
     ///
     /// A page of any job but the one in progress spends nothing. Neither does
     /// a page whose subscription ended, is closing, or has its own outcome
-    /// queued.
+    /// queued. A sent page that reaches the target returns its job's
+    /// [`OPEN_WALKS`] token.
     pub(super) fn commit(&mut self, key: JobKey, page: &Page) -> bool {
         let Some(job) = self.settle(key) else {
             return false;
@@ -717,6 +729,9 @@ impl PublisherState {
             .is_err()
         {
             return false;
+        }
+        if job.walked && page.reaches_target {
+            self.open_walks.refund();
         }
         subscription.checked_tip = None;
         subscription.position = if page.reaches_target || subscription.position.reached() {

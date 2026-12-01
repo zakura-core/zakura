@@ -680,6 +680,13 @@ work before yielding to other runnable work. Grant processing MUST NOT allocate 
 of response jobs. Credit authorizes future responses; it does not allocate executing workers.
 The implementation MUST preserve control progress while response output is blocked.
 
+Before its first page, an `Open` walks the initial target's ancestry down to the nearest locator.
+A page pays for itself in output bytes, but a walk deeper than its first page does not. The
+publisher MAY meter these walks per connection and hold an `Open` until the meter allows it. A walk
+whose first page reaches the initial target took one step per header of that page, so the page pays
+for it. The publisher SHOULD NOT charge that walk to the meter, so a subscriber that opens a new
+subscription a few headers behind each new tip is never held.
+
 `Open` MUST carry `1..=13` unique locator hashes. Its acknowledged cursor MUST be the start
 cursor. It MUST add nonzero header and byte credit. The byte credit MUST fit the fixed response
 fields and one entry under the selected schema. The subscriber MUST select the target from a

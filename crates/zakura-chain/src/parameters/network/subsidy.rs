@@ -536,6 +536,9 @@ fn first_height_with_halving(halving: u32, halving_at: impl Fn(Height) -> u32) -
 /// earlier rules. Leaving NU7.1 out keeps those periods, and the period still counts on from
 /// NU7.1 at 20 seconds. Founders reward heights are below Canopy, so their check doesn't
 /// change.
+///
+/// ZIP 223 doesn't define `FirstHalvingHeight` for this case yet, so this is a placeholder.
+/// The alternative is ZIP 207's `HeightForHalving(1)` on the whole schedule.
 fn first_halving_height_without_nu7_1(network: &Network) -> Option<Height> {
     first_height_with_halving(1, |height| {
         halving_over_eras(

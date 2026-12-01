@@ -592,42 +592,52 @@ fn nu7_1_moved_heights_keep_their_address_period() {
     }
 }
 
-/// Scheduling NU7.1 leaves every address period below it unchanged, even when the
-/// first halving comes after NU7.1, and the period doesn't skip one at NU7.1.
+/// Scheduling NU7.1 leaves `FirstHalvingHeight` and every address period through NU7.1
+/// unchanged, even when the first halving comes after NU7.1, and the period then counts
+/// on at 20 seconds.
 #[test]
 fn nu7_1_keeps_address_periods_below_it_when_the_first_halving_follows() {
     let _init_guard = zakura_test::init();
 
-    const NU7_1: u32 = 300;
-    let regtest = |nu7_1: Option<u32>| {
+    let regtest = |nu7: u32, nu7_1: Option<u32>| {
         Network::new_regtest(testnet::RegtestParameters {
             activation_heights: ConfiguredActivationHeights {
-                nu7: Some(2),
+                nu7: Some(nu7),
                 nu7_1,
                 ..Default::default()
             },
             ..Default::default()
         })
     };
-    let without_nu7_1 = regtest(None);
-    let network = regtest(Some(NU7_1));
-    assert!(
-        height_for_halving(1, &network).expect("the halving has a height") > Height(NU7_1),
-        "the first halving follows NU7.1",
-    );
 
-    let period = |height: u32| funding_stream_address_period(Height(height), &network);
-    for height in 1..NU7_1 {
-        assert_eq!(
-            period(height),
-            funding_stream_address_period(Height(height), &without_nu7_1),
-            "at {height}",
+    // NU7.1 after NU7, and NU7.1 at NU7's height, where only NU7.1's own spacing is left out.
+    for (nu7, nu7_1) in [(2, 300), (100, 100)] {
+        let without_nu7_1 = regtest(nu7, None);
+        let network = regtest(nu7, Some(nu7_1));
+        assert!(
+            height_for_halving(1, &network).expect("the halving has a height") > Height(nu7_1),
+            "the first halving follows NU7.1",
         );
+        assert_eq!(
+            network.height_for_first_halving(),
+            without_nu7_1.height_for_first_halving(),
+        );
+        for height in 1..=nu7_1 {
+            assert_eq!(
+                funding_stream_address_period(Height(height), &network),
+                funding_stream_address_period(Height(height), &without_nu7_1),
+                "at {height} with NU7 at {nu7} and NU7.1 at {nu7_1}",
+            );
+        }
     }
-    for height in NU7_1..NU7_1 + 2_000 {
-        let step = period(height) - period(height - 1);
-        assert!(step == 0 || step == 1, "step {step} at {height}");
-    }
+
+    // With NU7 at 2 and NU7.1 at 300, the anchor stays at 857 while the first halving moves
+    // to 997, and the next period starts 22 blocks after NU7.1 at 20 seconds (17 at 25).
+    let network = regtest(2, Some(300));
+    assert_eq!(network.height_for_first_halving(), Height(857));
+    assert_eq!(height_for_halving(1, &network), Some(Height(997)));
+    let period = |height: u32| funding_stream_address_period(Height(height), &network);
+    assert_eq!((period(300), period(321), period(322)), (-78, -78, -77));
 }
 
 #[test]

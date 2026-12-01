@@ -69,9 +69,10 @@ fn serve_limits() -> ServeLimits {
 /// A header tree, the leases issued on it, and scripted replies.
 ///
 /// Like state, it holds one lease per peer, refuses a second for capacity
-/// until the first ends, and keeps a peer's continuation after each partial
-/// read, which a later lease toward the same target from the last header
-/// read reuses without walking the ancestry. It indexes the selected chain by
+/// until the first ends, and keeps a continuation after each partial read,
+/// which a later lease toward the same target from the last header read
+/// reuses without walking the ancestry. A peer keeps at most two, one per
+/// subscription, and a third evicts its oldest. It indexes the selected chain by
 /// height, as state's selected projection and finalized index do, so a
 /// membership query walks nothing and outlives a header removed from the tree.
 #[derive(Default)]
@@ -85,8 +86,9 @@ struct Store {
     next_lease: u64,
     /// Each live lease's peer and the signal its end releases.
     leases: HashMap<u64, (SourceId, ServingCapacitySignal)>,
-    /// Each peer's target and last header read, after a partial read.
-    continuations: HashMap<SourceId, (block::Hash, Frontier)>,
+    /// Each peer's target and last header read after a partial read, oldest
+    /// first.
+    continuations: Vec<(SourceId, block::Hash, Frontier)>,
     /// Leases that walked the ancestry instead of reusing a continuation.
     walks: usize,
     /// Parent steps those walks took.
@@ -124,13 +126,17 @@ impl Store {
         let Some(&(target, _)) = self.tree.nodes.get(&request.target_tip_hash) else {
             return Ok(AcquirePathReply::TargetNotRetained);
         };
-        let current = match self.continuations.remove(&request.source) {
-            Some((continued, last))
-                if continued == target.hash && request.locator_hashes == [last.hash] =>
-            {
-                last
-            }
-            _ => {
+        let continued = self
+            .continuations
+            .iter()
+            .position(|&(peer, continued, last)| {
+                peer == request.source
+                    && continued == target.hash
+                    && request.locator_hashes == [last.hash]
+            });
+        let current = match continued {
+            Some(index) => self.continuations.remove(index).2,
+            None => {
                 self.walks += 1;
                 let mut current = target;
                 while !request.locator_hashes.contains(&current.hash) {
@@ -244,10 +250,20 @@ impl Store {
         if !complete {
             let height = path.common_ancestor.height.0 + u32::try_from(count).unwrap_or(0);
             let last = headers.last().expect("a partial read has a header").hash();
-            self.continuations.insert(
+            let mine = |&&(cached, ..): &&(SourceId, block::Hash, Frontier)| cached == peer;
+            if self.continuations.iter().filter(mine).count() >= 2 {
+                let oldest = self
+                    .continuations
+                    .iter()
+                    .position(|&(cached, ..)| cached == peer)
+                    .expect("the peer holds two");
+                self.continuations.remove(oldest);
+            }
+            self.continuations.push((
                 peer,
-                (path.target.hash, Frontier::new(block::Height(height), last)),
-            );
+                path.target.hash,
+                Frontier::new(block::Height(height), last),
+            ));
         }
         let finalized_tree_aux = headers
             .iter()
@@ -2378,6 +2394,46 @@ async fn a_second_open_is_admitted_and_a_third_faults() {
         PublisherOwner::new(without_records).apply(&records),
         Err(PublisherFault::UnadvertisedSchema)
     );
+}
+
+/// Two subscriptions taking turns on one session each keep their own
+/// continuation. Only the `Open`s walk, so the second subscription can't
+/// make every later page walk the ancestry without spending the walk meter.
+#[tokio::test(start_paused = true)]
+async fn two_subscriptions_taking_turns_walk_only_at_their_opens() {
+    let port = FakePort::new(Semaphore::MAX_PERMITS);
+    let chain = port.grow(50);
+    let one_header = PageLimits {
+        max_headers: 1,
+        ..limits()
+    };
+    let mut harness = Harness::advertising(port.clone(), serve_limits(), one_header);
+    let open = |id| SubscribeHeaders {
+        operation: Operation::Open,
+        subscription_id: id,
+        update_sequence: 0,
+        initial_target_tip_hash: chain[49].hash,
+        acknowledged: Cursor {
+            height: port.genesis.height,
+            hash: port.genesis.hash,
+            headers: 0,
+            bytes: 0,
+        },
+        locator_hashes: vec![port.genesis.hash],
+        added_credit: Credit {
+            objects: 10,
+            ..credit()
+        },
+        tree_aux_schema: AuxSchema::None,
+    };
+    for id in [1, 2] {
+        assert_eq!(harness.publisher.apply(&open(id)).await, Ok(Applied::Live));
+    }
+    harness.drain().await;
+    assert_eq!(harness.inbox.len(), 20, "each subscription sends 10 pages");
+    let store = port.store();
+    // Each `Open` walks the 50 headers below the target once.
+    assert_eq!((store.walks, store.walk_steps), (2, 100));
 }
 
 /// A capacity refusal waits for its release signal, and a lost lease is

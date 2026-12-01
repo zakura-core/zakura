@@ -282,9 +282,11 @@ impl EnginePort {
         self.leases().live()
     }
 
-    /// The peers whose consumed lease is cached for continuation, in peer
+    /// The peer of each consumed lease cached for continuation, in peer
     /// order. The cache holds no capacity and keeps at most
-    /// [`MAX_RETAINED_PATH_LEASES`](super::lease::MAX_RETAINED_PATH_LEASES).
+    /// [`MAX_RETAINED_PATH_LEASES`](super::lease::MAX_RETAINED_PATH_LEASES),
+    /// and [`MAX_PEER_CONTINUATIONS`](super::lease::MAX_PEER_CONTINUATIONS)
+    /// per peer.
     pub fn continued_peers(&self) -> Vec<SourceId> {
         self.leases().continued()
     }
@@ -363,15 +365,16 @@ impl EnginePort {
         {
             return Ok(AcquirePathReply::Busy);
         }
-        let continuation = match leases.take_continuation(peer) {
+        let continuation = match leases.take_continuation(peer, |cursor| {
+            cursor.session_id == session_id
+                && cursor.target.hash == target_tip_hash
+                && locator_hashes == [cursor.last_frontier.hash]
+        }) {
+            // A continuation can't extend the range its class permits.
             Some((key, cursor))
-                if cursor.session_id == session_id
-                    && cursor.target.hash == target_tip_hash
-                    && locator_hashes == [cursor.last_frontier.hash]
-                    // A continuation can't extend the range its class permits.
-                    && (capacity == Capacity::General
-                        || Capacity::for_range(cursor.last_frontier, cursor.target)
-                            == Capacity::Bounded) =>
+                if capacity == Capacity::General
+                    || Capacity::for_range(cursor.last_frontier, cursor.target)
+                        == Capacity::Bounded =>
             {
                 Some((key, cursor))
             }

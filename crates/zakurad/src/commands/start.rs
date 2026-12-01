@@ -123,7 +123,7 @@ use crate::{
         inbound::{self, InboundSetupData, MAX_INBOUND_RESPONSE_TIME},
         mempool::{self, Mempool},
         miner_mesh,
-        sync::{self, show_block_chain_progress, VERIFICATION_PIPELINE_SCALING_MULTIPLIER},
+        sync::{self, show_block_chain_progress},
         tokio::{new_runtime, RuntimeRun},
         zcashd_compat, ChainSync, Inbound,
     },
@@ -786,8 +786,9 @@ impl StartCmd {
             state_config,
             &config.network.network,
             max_checkpoint_height,
-            config.sync.checkpoint_verify_concurrency_limit
-                * (VERIFICATION_PIPELINE_SCALING_MULTIPLIER + 1),
+            config
+                .sync
+                .checkpoint_output_lookahead(&config.network.network, max_checkpoint_height),
         )
         .boxed()
         .await
@@ -973,7 +974,7 @@ impl StartCmd {
             None
         };
 
-        // BPv1 runs only when explicitly enabled AND headerchain is attached
+        // BPv1 runs when enabled, which is the default, and headerchain is attached
         // (`Zakura` or `Dual` p2p_stack — strictly absent in `Legacy`, `dual-1`).
         let mut zakura_header_sync_driver_startup = zakura_header_sync_driver_startup;
         let bpv1_handle = if config.network.zakura.bpv1.enabled {
@@ -1006,7 +1007,9 @@ impl StartCmd {
                 custom_services.push(svc);
                 Some(handle)
             } else {
-                warn!(
+                // `enabled` is the default, so a legacy-only node reaches this
+                // branch without asking for BPv1.
+                debug!(
                     "bpv1 requires `Zakura` or `Dual` p2p_stack (headerchain attached), so it stays off"
                 );
                 None

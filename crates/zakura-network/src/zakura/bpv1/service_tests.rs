@@ -88,11 +88,21 @@ async fn bpv1_streams_need_the_stream_version_2_bit() {
     shutdown.cancel();
 }
 
+/// Sessions are granted first come, first served, so a cap below the admitted
+/// connections would let idle peers hold every slot (F-979).
 #[test]
-fn config_default_is_opt_in_and_disabled_adds_zero_envelope_bytes() {
+fn default_session_cap_covers_every_admitted_connection() {
+    let cfg = Config::default();
+    let limits = ZakuraLocalLimits::from_config(&cfg);
+    assert!(cfg.zakura.bpv1.max_sessions >= limits.total_connections());
+}
+
+#[test]
+fn config_default_is_on_and_disabled_adds_zero_envelope_bytes() {
     let mut cfg = Config::default();
-    assert!(!cfg.zakura.bpv1.enabled, "BPv1 must be opt-in by default");
+    assert!(cfg.zakura.bpv1.enabled, "BPv1 is on by default");
     assert!(cfg.zakura.bpv1.validate().is_ok());
+    cfg.zakura.bpv1.enabled = false;
     // Hold max_connections fixed under a generous peer memory budget so both
     // envelopes compare the exact same connection count.
     cfg.zakura.max_connections = 8;
@@ -113,7 +123,11 @@ fn config_default_is_opt_in_and_disabled_adds_zero_envelope_bytes() {
         super::config::BPV1_SESSION_HELD_OUTPUT_BYTES,
         u64::from(super::wire::CONTROL_FRAME_CAP) + u64::from(super::wire::DATA_FRAME_CAP),
     );
-    let expected_delta = u128::from(limits_enabled.max_connections as u64)
+    // One session per admitted connection, up to `max_sessions`.
+    let sessions = limits_enabled
+        .total_connections()
+        .min(cfg_enabled.zakura.bpv1.max_sessions);
+    let expected_delta = u128::try_from(sessions).expect("a session count fits in u128")
         * u128::from(super::config::BPV1_SESSION_HELD_OUTPUT_BYTES);
     assert_eq!(
         env_enabled.serve_output_bytes - env_disabled.serve_output_bytes,
@@ -204,6 +218,13 @@ async fn bpv1_proposer_hook_handles_post_nu7_pre_nu7_reuse_and_pool_coinbase() {
         Bpv1ProposerHook::publish_solved_block(&handle_a, solved, Height(12)),
         "committed post-NU7 block must publish via BPv1ProposerHook"
     );
+
+    let prepared = Arc::new(solved_block(&handle_a, Height(12), 9));
+    let bytes = prepared.transactions.zcash_serialize_to_vec().unwrap();
+    let mut changed = bytes.clone();
+    *changed.last_mut().unwrap() ^= 1;
+    assert!(!handle_a.publish_prepared_server_block(prepared.clone(), Height(12), &changed));
+    assert!(handle_a.publish_prepared_server_block(prepared, Height(12), &bytes));
 
     shutdown.cancel();
 }

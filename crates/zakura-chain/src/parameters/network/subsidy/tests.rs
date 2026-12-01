@@ -84,9 +84,13 @@ fn reissuance_fraction_changes_at_nu7_1() {
     let balance = Amount::try_from(1_000_000_000_000_i64).unwrap();
 
     for (height, numerator, bonus) in [
-        (NU7_1 - 1, 1_375, 137_500),
-        (NU7_1, 1_100, 110_000),
-        (NU7_1 + 1, 1_100, 110_000),
+        (NU7_1 - 1, BLOCK_SUBSIDY_FRACTION_NUMERATOR, 137_500),
+        (NU7_1, POST_NU7_1_BLOCK_SUBSIDY_FRACTION_NUMERATOR, 110_000),
+        (
+            NU7_1 + 1,
+            POST_NU7_1_BLOCK_SUBSIDY_FRACTION_NUMERATOR,
+            110_000,
+        ),
     ] {
         let height = Height(height);
         assert_eq!(
@@ -112,7 +116,7 @@ fn reissuance_trigger_keeps_the_nu7_fraction_at_a_shared_nu7_1_height() {
     let network = nu7_1_network(840_000, 1).unwrap();
     assert_eq!(
         block_subsidy_fraction_numerator(&network, Height(1)),
-        Ok(1_100)
+        Ok(POST_NU7_1_BLOCK_SUBSIDY_FRACTION_NUMERATOR)
     );
     // NU7's 1,375 gives this crossing. NU7.1's 1,100 would give 22,409,143.
     assert_eq!(

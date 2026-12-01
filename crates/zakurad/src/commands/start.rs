@@ -1060,7 +1060,7 @@ impl StartCmd {
             None
         };
 
-        // BPv1 runs only when explicitly enabled AND headerchain is attached
+        // BPv1 runs when enabled, which is the default, and headerchain is attached
         // (`Zakura` or `Dual` p2p_stack — strictly absent in `Legacy`, `dual-1`).
         let mut zakura_header_sync_driver_startup = zakura_header_sync_driver_startup;
         let bpv1 = if config.network.zakura.bpv1.enabled {
@@ -1091,7 +1091,9 @@ impl StartCmd {
                     shutdown.child_token(),
                 ))
             } else {
-                warn!(
+                // `enabled` is the default, so a legacy-only node reaches this
+                // branch without asking for BPv1.
+                debug!(
                     "bpv1 requires `Zakura` or `Dual` p2p_stack (headerchain attached), so it stays off"
                 );
                 None

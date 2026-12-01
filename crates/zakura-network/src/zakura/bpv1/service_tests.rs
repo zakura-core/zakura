@@ -88,11 +88,26 @@ async fn bpv1_streams_need_the_stream_version_2_bit() {
     shutdown.cancel();
 }
 
+/// Sessions are granted first come, first served, so a cap below the admitted
+/// connections would let idle peers hold every slot (F-979). By default BPv1
+/// sets no cap of its own, and the memory budget funds each session's base.
 #[test]
-fn config_default_is_opt_in_and_disabled_adds_zero_envelope_bytes() {
+fn default_session_cap_covers_every_admitted_connection() {
+    let cfg = Config::default();
+    let limits = ZakuraLocalLimits::from_config(&cfg);
+    assert_eq!(cfg.zakura.bpv1.max_sessions, None);
+    assert!(cfg
+        .zakura
+        .bpv1
+        .admits_session(limits.total_connections() - 1));
+}
+
+#[test]
+fn config_default_is_on_and_disabled_adds_zero_envelope_bytes() {
     let mut cfg = Config::default();
-    assert!(!cfg.zakura.bpv1.enabled, "BPv1 must be opt-in by default");
+    assert!(cfg.zakura.bpv1.enabled, "BPv1 is on by default");
     assert!(cfg.zakura.bpv1.validate().is_ok());
+    cfg.zakura.bpv1.enabled = false;
     // Hold max_connections fixed under a generous peer memory budget so both
     // envelopes compare the exact same connection count.
     cfg.zakura.max_connections = Some(8);

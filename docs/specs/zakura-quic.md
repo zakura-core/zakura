@@ -1,6 +1,6 @@
 # Spec: `zakura-quic` transport
 
-Status: draft for review, 2026-11-25. Version 0.36.
+Status: draft for review, 2026-12-01. Version 0.37.
 This document is authoritative for the `zakura-quic` crate, its configuration,
 its wire behavior and its `quinn-proto` dependency policy.
 [Decision 0003](../decisions/zakura/0003-zakura-quic-transport.md) records the
@@ -95,10 +95,14 @@ Version 0.35 signs every discovery record with ML-DSA-65 as well as
 Ed25519, in that room, and requires both signatures of every record; it
 changes ID-7, ID-8, ID-11, ID-13, API-1, COMPAT-10, COMPAT-13 and §16, and
 §17ag lists each change.
-Version 0.36 replaces the per-connection memory budget with one node-wide
+Version 0.36 counts BPv1's receive shares in the default connection cost,
+because BPv1 now runs by default on v2 stacks, and raises the default
+`peer_memory_budget_bytes` to 18 GiB; it changes CTRL-26, and §17ah lists
+the change.
+Version 0.37 replaces the per-connection memory budget with one node-wide
 memory pool, in which receive credit follows requests and send windows
 follow the congestion window; it changes ADM-12, CTRL-26, §9.1, API-9 and
-§16, and §17ah lists each change.
+§16, and §17ai lists each change.
 
 ## 0. Conventions
 
@@ -1217,15 +1221,15 @@ reads as unset, so those nodes also get the small handshake windows.
     admission's charge per block: one checkpoint range, which the checkpoint
     byte rule bounds at about 170 MiB, or the 512 MiB semantic window above
     the last checkpoint, whichever is larger. The `Sessions` floor funds 19
-    full connections on Mainnet. With the draft values and
-    `p2p_stack = "zakura"`, Mainnet, Testnet and Regtest each need a host of
-    about 9.9 GiB. In `Dual` mode, legacy TCP ingress and one legacy read add
-    1.2 GiB of fixed terms, and Mainnet needs about 11.4 GiB. Below its
-    minimum, the node starts with no shared space and logs one warning that
-    lists every term and each raised setting that adds to them. It refuses
-    only once the draft constants are measured.
-  - **BPv1.** With `[network.zakura.bpv1] enabled = true`, the `Propagation`
-    reserve covers what BPv1 retains for its concurrent blocks, in place of
+    full connections on Mainnet. With the draft values, BPv1 on and
+    `p2p_stack = "zakura"`, Mainnet and Testnet need a host of about 10.6 GiB
+    and Regtest about 10.7 GiB. In `Dual` mode, legacy TCP ingress and one
+    legacy read add 1.2 GiB of fixed terms, and Mainnet needs about
+    12.1 GiB. Below its minimum, the node starts with no shared space and
+    logs one warning that lists every term and each raised setting that adds
+    to them. It refuses only once the draft constants are measured.
+  - **BPv1.** BPv1 runs by default on v2 stacks. While it runs, the
+    `Propagation` reserve covers what BPv1 retains for its concurrent blocks, in place of
     the tip-block term. It holds the block table's part and metadata budgets,
     one largest `HeaderMeta` and local encoding per concurrent block, the
     proposer's prepared encodings plus as many encodes in flight, and
@@ -1238,8 +1242,9 @@ reads as unset, so those nodes also get the small handshake windows.
     BPv1 session funds its base `b_bpv1` from `Sessions` when BPv1 admits the
     peer: its unsolicited receive credit, its output gates, its held frames
     and its early records. BPv1 adds 19.0 MiB to a full connection, so a
-    16 GiB Mainnet host funds 50 full connections, not 78, and the smallest
-    Mainnet host grows from about 9.9 GiB to about 10.6 GiB.
+    16 GiB Mainnet host funds 50 full connections, not the 78 it funds with
+    `enabled = false`, and the smallest Mainnet host is about 10.6 GiB, not
+    9.9 GiB.
   - **Preferred gateways.** A mining node holds up to ten connection places
     above `max_connections` for the mining gateways it ranks highest. While
     places are held, ordinary connections leave one full connection's bases
@@ -2823,9 +2828,25 @@ Changed:
 
 ## 17ah. Changes in version 0.36
 
+BPv1 used to be opt-in, so the default connection cost left out its two
+receive shares. It now runs by default on every stack that runs v2, so a
+default connection negotiates BPv1's control share (512 KiB) and data share
+(8 MiB) as well. At 17 GiB the default budget would fund 100 connections on
+Regtest, not the default 102.
+
+Changed:
+
+- **CTRL-26.** An admitted connection holds 155,772,611 B at the defaults on
+  Mainnet and Testnet, and 157,866,221 B on Regtest. The default
+  `peer_memory_budget_bytes` is 18 GiB, Regtest's need for 102 connections
+  (18,518,273,646 B) rounded up to a whole GiB. It funds 108 connections at
+  Mainnet defaults.
+
+## 17ai. Changes in version 0.37
+
 `peer_memory_budget_bytes` sized every connection for worst-case windows, so
 an idle peer held as much memory as a busy one, and the budget bounded only
-QUIC flow-control credit. Version 0.36 replaces it with one node-wide
+QUIC flow-control credit. Version 0.37 replaces it with one node-wide
 `[memory]` budget and a lease pool. An idle peer holds only its bases,
 receive credit follows the node's requests, and send windows follow the
 congestion window.

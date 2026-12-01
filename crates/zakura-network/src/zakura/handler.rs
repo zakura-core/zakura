@@ -488,7 +488,7 @@ pub struct ZakuraConfig {
     pub block_sync: ZakuraBlockSyncConfig,
     /// `tx-relay` settings (`[network.zakura.tx_relay]`).
     pub tx_relay: super::ZakuraTxRelayConfig,
-    /// BPv1 block propagation settings (`[network.zakura.bpv1]`, opt-in).
+    /// BPv1 block propagation settings (`[network.zakura.bpv1]`).
     pub bpv1: super::ZakuraBpv1Config,
     /// Optional private dev-network cohort tag.
     ///
@@ -577,8 +577,9 @@ impl ZakuraConfig {
     /// The handshake share is the `[network.zakura.quic]` receive window if
     /// set, and [`CONTROL_RECEIVE_BYTES`] if not. The
     /// kinds are legacy gossip (2), legacy requests (3), discovery (4), header
-    /// sync (5) and block sync (6), and `tx-relay`'s data (9) and state (10)
-    /// when it is enabled. The compatibility exchanges and TCP ingress
+    /// sync (5) and block sync (6), `tx-relay`'s data (9) and state (10)
+    /// when it is enabled, and BPv1's control (11) and data (12) when it is
+    /// enabled. The compatibility exchanges and TCP ingress
     /// have their own envelope terms, so they are not kinds. Other kinds keep
     /// [`ReactorShares::from_quic`]'s share.
     pub fn reactor_shares(&self, network: &Network) -> ReactorShares {

@@ -1763,9 +1763,10 @@ mod tests {
     fn bpv1_sizes_its_reserve_session_base_and_send_window() {
         use crate::zakura::bpv1::block_push_bytes;
 
-        let off = zakura_cfg(&Network::Mainnet);
-        let mut on = off.clone();
-        on.zakura.bpv1.enabled = true;
+        let on = zakura_cfg(&Network::Mainnet);
+        assert!(on.zakura.bpv1.enabled, "BPv1 is on by default");
+        let mut off = on.clone();
+        off.zakura.bpv1.enabled = false;
         let budget_b = host_b(16 * GIB);
         let off_plan = MemoryPlan::size(budget_b, &off, &Network::Mainnet).expect("16 GiB fits");
         let on_plan = MemoryPlan::size(budget_b, &on, &Network::Mainnet).expect("16 GiB fits");

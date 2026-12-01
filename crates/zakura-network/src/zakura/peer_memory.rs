@@ -130,11 +130,13 @@ mod tests {
 
     /// A connection costs its handshake window, every reactor's receive share
     /// and its send window. Regtest's larger header share costs more, and
-    /// `tx-relay`'s two kinds add their own shares, not a stream window each.
+    /// `tx-relay`'s and BPv1's two kinds each add their own shares, not a
+    /// stream window each.
     #[test]
     fn a_connection_costs_its_windows_and_every_reactor_share() {
         let mut config = ZakuraConfig::default();
         config.tx_relay.enabled = false;
+        config.bpv1.enabled = false;
         assert_eq!(
             config.connection_memory(&Network::Mainnet, &[]),
             ConnectionMemory {
@@ -155,6 +157,14 @@ mod tests {
                 .connection_memory(&Network::Mainnet, &[])
                 .admitted_bytes,
             CONNECTION + 4 * MIB + 64 * KIB
+        );
+
+        config.bpv1.enabled = true;
+        assert_eq!(
+            config
+                .connection_memory(&Network::Mainnet, &[])
+                .admitted_bytes,
+            CONNECTION + 4 * MIB + 64 * KIB + 8 * MIB + 512 * KIB
         );
     }
 

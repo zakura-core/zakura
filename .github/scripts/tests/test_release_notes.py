@@ -97,9 +97,9 @@ pub const POST_BLOSSOM_POW_TARGET_SPACING: u32 = 75;
 pub const POST_NU7_POW_TARGET_SPACING: u32 = 25;
 pub const POST_NU7_1_POW_TARGET_SPACING: u32 = 20;
 
-    pub fn target_spacings(
+    pub(crate) fn target_spacing_eras(
         network: &Network,
-    ) -> impl Iterator<Item = (block::Height, Duration)> + '_ {
+    ) -> impl Iterator<Item = (NetworkUpgrade, block::Height, Duration)> + '_ {
         [
             (NetworkUpgrade::Genesis, PRE_BLOSSOM_POW_TARGET_SPACING),
             (
@@ -240,7 +240,7 @@ class SupportWindowTests(unittest.TestCase):
             "(NetworkUpgrade::Nu7_1, POST_NU7_1_POW_TARGET_SPACING.into()),\n"
             "            (NetworkUpgrade::Nu8, POST_NU8_POW_TARGET_SPACING.into()),",
         )
-        with self.assertRaisesRegex(NotesError, "target_spacings"):
+        with self.assertRaisesRegex(NotesError, "target_spacing_eras"):
             self.window(upgrades=upgrades)
 
     def test_a_mainnet_nu7_1_height_fails_until_the_schedule_has_it(self):

@@ -354,7 +354,7 @@ class SelfTests(unittest.TestCase):
             self.assertIsNotNone(match, name)
             return int(match.group(1).replace("_", ""))
 
-        function = re.search(r"fn target_spacings\(.*?\.into_iter\(\)", upgrades, re.DOTALL)
+        function = re.search(r"fn target_spacing_eras\(.*?\.into_iter\(\)", upgrades, re.DOTALL)
         self.assertEqual(re.findall(r"NetworkUpgrade::(\w+)", function.group(0)),
                          ["Genesis", "Blossom", "Nu7", "Nu7_1"])
         # NU7.1 has no Mainnet height yet, so its spacing isn't in the Mainnet schedule.

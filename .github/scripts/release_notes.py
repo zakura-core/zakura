@@ -237,14 +237,14 @@ def mainnet_heights(source: str) -> str:
 def spacing_schedule(upgrades: str, heights: str) -> tuple[tuple[int, int], ...]:
     """Return Mainnet's `(first height, target spacing in seconds)` pairs, oldest first.
 
-    Refuses a `NetworkUpgrade::target_spacings` that lists other upgrades, so a
+    Refuses a `NetworkUpgrade::target_spacing_eras` that lists other upgrades, so a
     new spacing change fails here instead of silently skewing the support window.
     """
-    function = re.search(r"fn target_spacings\(.*?\.into_iter\(\)", upgrades, re.DOTALL)
+    function = re.search(r"fn target_spacing_eras\(.*?\.into_iter\(\)", upgrades, re.DOTALL)
     listed = re.findall(r"NetworkUpgrade::(\w+)", function[0]) if function else []
     if listed != ["Genesis", "Blossom", "Nu7", "Nu7_1"]:
         raise NotesError(
-            f"`target_spacings` in {NETWORK_UPGRADE} changed; update the schedule in release_notes.py"
+            f"`target_spacing_eras` in {NETWORK_UPGRADE} changed; update the schedule in release_notes.py"
         )
     mainnet = mainnet_heights(heights)
     # NU7.1 has no Mainnet height yet, so its 20 second spacing isn't in the schedule.

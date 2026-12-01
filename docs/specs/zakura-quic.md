@@ -1,6 +1,6 @@
 # Spec: `zakura-quic` transport
 
-Status: draft for review, 2026-11-30. Version 0.36.
+Status: draft for review, 2026-12-01. Version 0.37.
 This document is authoritative for the `zakura-quic` crate, its configuration,
 its wire behavior and its `quinn-proto` dependency policy.
 [Decision 0003](../decisions/zakura/0003-zakura-quic-transport.md) records the
@@ -99,6 +99,8 @@ Version 0.36 counts BPv1's receive shares in the default connection cost,
 because BPv1 now runs by default on v2 stacks, and raises the default
 `peer_memory_budget_bytes` to 18 GiB; it changes CTRL-26, and §17ah lists
 the change.
+Version 0.37 counts block sync's larger `Status` capacity in the default
+connection cost; it changes CTRL-26, and §17ai lists the change.
 
 ## 0. Conventions
 
@@ -1150,9 +1152,9 @@ IPv4 address or global IPv6 /64, ADM-3),
   negotiates its streams, the application raises its receive window once
   (API-9) by the receive share of each stream kind it negotiated, so an
   admitted connection holds that window plus `send_window_bytes`:
-  155,772,611 B at the defaults on Mainnet and Testnet with `tx-relay`
-  and BPv1 registered, 151,512,771 B without `tx-relay`, and
-  146,859,715 B without BPv1. Per-stream receive
+  155,803,351 B at the defaults on Mainnet and Testnet with `tx-relay`
+  and BPv1 registered, 151,543,511 B without `tx-relay`, and
+  146,890,455 B without BPv1. Per-stream receive
   windows sit inside the connection window and add nothing.
   `zakura_quic::connection_memory_bytes` is the only implementation of the
   handshake cost, and `ConnectionMemory` in `zakura-network` of the admitted
@@ -2744,4 +2746,19 @@ Changed:
   Mainnet and Testnet, and 157,866,221 B on Regtest. The default
   `peer_memory_budget_bytes` is 18 GiB, Regtest's need for 102 connections
   (18,518,273,646 B) rounded up to a whole GiB. It funds 108 connections at
+  Mainnet defaults.
+
+## 17ai. Changes in version 0.37
+
+Block sync's `Status` now follows header sync's cadence, at most one a
+second with a capacity of 602, so a new tip reaches peers without waiting
+for a refill. Its receive share grows by 580 × 53 B, 30,740 B per
+connection.
+
+Changed:
+
+- **CTRL-26.** An admitted connection holds 155,803,351 B at the defaults on
+  Mainnet and Testnet, and 157,896,961 B on Regtest. The default
+  `peer_memory_budget_bytes` stays 18 GiB, which covers Regtest's need for
+  102 connections (18,521,409,126 B). It still funds 108 connections at
   Mainnet defaults.

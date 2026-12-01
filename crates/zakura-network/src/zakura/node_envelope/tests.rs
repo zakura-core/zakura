@@ -168,11 +168,19 @@ fn the_default_envelope_sums_the_reactor_shares() {
         share(10),
         crate::zakura::tx_relay::wire::TX_RELAY_STATE_BUDGET
     );
+    assert_eq!(
+        share(crate::zakura::bpv1::wire::BPV1_CONTROL_KIND),
+        crate::zakura::bpv1::wire::BPV1_CONTROL_BUDGET
+    );
+    assert_eq!(
+        share(crate::zakura::bpv1::wire::BPV1_DATA_KIND),
+        crate::zakura::bpv1::wire::BPV1_DATA_BUDGET
+    );
     assert_eq!(shares.control_receive_bytes, 32 * MIB);
     // The connection window and the stream window that carry the shares.
     assert_eq!(
         shares.receive_window(shares.kinds.iter().map(|(kind, _)| *kind)),
-        32 * MIB + 79_750_851
+        32 * MIB + 88_663_747
     );
     assert_eq!(
         u64::from(limits.quic.stream_receive_window_bytes),
@@ -185,17 +193,17 @@ fn the_default_envelope_sums_the_reactor_shares() {
     let transport = ResourceEnvelope::new(
         limits.transport_limits_for_kinds(shares.kinds.iter().map(|(kind, _)| *kind)),
     );
-    // Per connection: 79,750,851 B of receive shares and 185,136,635 B of output shares.
-    assert_eq!(transport.connection_raw_bytes, 79_750_851);
-    assert_eq!(transport.connection_output_bytes, 185_136_635);
+    // Per connection: 88,663,747 B of receive shares and 194,049,531 B of output shares.
+    assert_eq!(transport.connection_raw_bytes, 88_663_747);
+    assert_eq!(transport.connection_output_bytes, 194_049_531);
     // The shared compatibility client holds at most 288 exchanges at once.
     assert_eq!(transport.compat_response_bytes, 288 * 20 * MIB);
     assert_eq!(
         envelope.transport_bytes,
-        102 * u128::from(79_750_851_u64 + 185_136_635) + u128::from(288 * 20 * MIB)
+        102 * u128::from(88_663_747_u64 + 194_049_531) + u128::from(288 * 20 * MIB)
     );
-    // 102 × 146,859,715 + 32 × 64 MiB + 256 MiB.
-    assert_eq!(envelope.quic_bytes, 17_395_610_034);
+    // 102 × 155,772,611 + 32 × 64 MiB + 256 MiB.
+    assert_eq!(envelope.quic_bytes, 18_304_725_426);
 }
 
 /// A custom stream kind takes the `other` share on a live connection, so the peer
@@ -302,7 +310,7 @@ fn configured_serving_budgets_set_the_serve_output_bound() {
 fn tx_relay_counts_what_it_holds_outside_its_output_gate() {
     let mut config = Config::default();
     // Keep both runs at the same funded capacity even with the extra reactor.
-    config.zakura.peer_memory_budget_bytes = 17 << 30;
+    config.zakura.peer_memory_budget_bytes = 18 << 30;
     config.zakura.tx_relay.enabled = false;
     let off_limits = ZakuraLocalLimits::from_config(&config);
     let off = NodeEnvelope::for_node(&config, &off_limits, &[], 16)
@@ -355,13 +363,19 @@ fn serving_output_counts_admitted_sessions() {
 
     let envelope =
         NodeEnvelope::for_node(&config, &limits, &[], 16).expect("the default config fits");
-    // `tx-relay` is on by default, so each connection adds what it holds
-    // outside its output gate.
+    // `tx-relay` and BPv1 are on by default, so each connection adds what
+    // they hold outside their output gates.
     let tx_relay =
         u128::from(sessions) * u128::from(crate::zakura::tx_relay::wire::SESSION_HELD_OUTPUT_BYTES);
+    // BPv1 runs at most `max_sessions` sessions.
+    let bpv1_sessions = u64::try_from(config.zakura.bpv1.max_sessions)
+        .expect("the session cap fits in u64")
+        .min(sessions);
+    let bpv1 =
+        u128::from(bpv1_sessions) * u128::from(crate::zakura::bpv1::BPV1_SESSION_HELD_OUTPUT_BYTES);
     assert_eq!(
         envelope.serve_output_bytes,
-        2 * u128::from(sessions * SESSION) + discovery + tx_relay
+        2 * u128::from(sessions * SESSION) + discovery + tx_relay + bpv1
     );
     assert_eq!(
         envelope.retained_bytes_bound(),
@@ -383,7 +397,7 @@ fn serving_output_counts_admitted_sessions() {
         NodeEnvelope::for_node(&config, &limits, &[], 16).expect("the smaller pools fit");
     assert_eq!(
         envelope.serve_output_bytes,
-        2 * u128::from(5 * SESSION) + discovery + tx_relay
+        2 * u128::from(5 * SESSION) + discovery + tx_relay + bpv1
     );
 }
 

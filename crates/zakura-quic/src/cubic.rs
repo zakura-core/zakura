@@ -39,7 +39,7 @@ const MAX_TARGET_GROWTH: f64 = 1.5;
 pub(crate) struct CubicConfig {
     /// Congestion window a new connection starts with (CTRL-4).
     pub(crate) initial_window: u64,
-    /// Lowest window a loss can leave, if set (CTRL-41). Persistent
+    /// Floor for loss reductions, if set (CTRL-41). Persistent
     /// congestion still drops to two datagrams (RFC 9002 §7.6.2).
     pub(crate) min_window: Option<u64>,
 }
@@ -64,11 +64,10 @@ pub(crate) struct Cubic {
     /// Start of the congestion-avoidance epoch, moved forward by each idle
     /// period so the epoch counts only time spent sending.
     epoch_start: Option<Instant>,
-    /// Send time of the newest packet ACKed in the current ACK batch.
-    newest_acked_sent: Option<Instant>,
-    /// Set when an ACK batch left nothing in flight: the send time of the
-    /// last packet before the idle period began.
-    idle_after: Option<Instant>,
+    /// Time of the last congestion-controlled ACK.
+    last_ack: Option<Instant>,
+    /// Time when ACK processing first found the path drained.
+    idle_since: Option<Instant>,
     /// Window before the last reduction, in bytes.
     w_max: f64,
     /// Seconds the cubic function takes to grow back to `w_max`.
@@ -87,8 +86,8 @@ impl Cubic {
             ssthresh: u64::MAX,
             recovery_start: None,
             epoch_start: None,
-            newest_acked_sent: None,
-            idle_after: None,
+            last_ack: None,
+            idle_since: None,
             w_max: 0.0,
             k: 0.0,
             w_est: 0.0,
@@ -103,7 +102,7 @@ impl Cubic {
         2 * self.current_mtu
     }
 
-    /// The smallest window a non-persistent loss may leave.
+    /// Floor for a non-persistent loss reduction.
     fn loss_floor(&self) -> u64 {
         self.config
             .min_window
@@ -143,17 +142,17 @@ impl Cubic {
     /// Handles `bytes` ACKed at `now` from packets sent at `sent`, with `rtt`
     /// the smoothed round-trip time.
     fn ack(&mut self, now: Instant, sent: Instant, bytes: u64, app_limited: bool, rtt: Duration) {
-        self.newest_acked_sent = self.newest_acked_sent.max(Some(sent));
-        // The first ACK after an idle period acknowledges a packet sent once
-        // the sender resumed. Shift the epoch by the gap between that send
-        // and the last one before the idle period, so the cubic function
-        // resumes where it paused (RFC 9438 §5.8). Linux's tcp_cubic shifts by
-        // the same gap. Only ACKed packets count: ACK-only packets never leave
-        // anything in flight.
-        if let Some(last_sent) = self.idle_after.take() {
-            if let Some(start) = self.epoch_start.as_mut() {
-                *start = (*start + sent.saturating_duration_since(last_sent)).min(now);
-            }
+        let last_ack = self.last_ack.replace(now);
+        let drained = self.idle_since.take();
+        // An application-limited ACK earns no epoch time. For a busy sender,
+        // exclude only the interval between draining the path and sending again.
+        let pause = if app_limited {
+            last_ack.map(|last| now.saturating_duration_since(last))
+        } else {
+            drained.map(|idle| sent.saturating_duration_since(idle))
+        };
+        if let (Some(start), Some(pause)) = (&mut self.epoch_start, pause) {
+            *start += pause.min(now.saturating_duration_since(*start));
         }
         if app_limited || self.in_recovery(sent) {
             return;
@@ -217,14 +216,13 @@ impl Controller for Cubic {
 
     fn on_end_acks(
         &mut self,
-        _now: Instant,
+        now: Instant,
         in_flight: u64,
         _app_limited: bool,
         _largest_packet_num_acked: Option<u64>,
     ) {
-        let newest_acked_sent = self.newest_acked_sent.take();
         if in_flight == 0 {
-            self.idle_after = newest_acked_sent;
+            self.idle_since.get_or_insert(now);
         }
     }
 
@@ -251,7 +249,7 @@ impl Controller for Cubic {
             window
         };
         // The product is below `window`, a u64, so the cast doesn't overflow.
-        self.ssthresh = ((window * BETA_CUBIC) as u64).max(self.loss_floor());
+        self.ssthresh = ((window * BETA_CUBIC) as u64).max(self.loss_floor().min(self.window));
         self.window = self.ssthresh;
 
         if is_persistent_congestion {
@@ -426,16 +424,34 @@ mod tests {
     #[test]
     fn floor_holds_except_under_persistent_congestion() {
         let t0 = Instant::now();
-        let mut cc = cubic(Some(256 * KIB));
+        let mut cc = cubic(Some(160 * KIB));
         let mut now = t0;
         for _ in 0..10 {
             now += RTT;
             lose(&mut cc, now);
-            assert!(cc.window() >= 256 * KIB);
+            assert_eq!(cc.window(), 160 * KIB);
         }
         now += RTT;
         cc.on_congestion_event(now, now, true, u64::from(MTU));
         assert_eq!(cc.window(), 2 * u64::from(MTU));
+    }
+
+    #[test]
+    fn loss_below_the_floor_keeps_the_current_window() {
+        let mut cc = cubic(Some(256 * KIB));
+        lose(&mut cc, Instant::now());
+        assert_eq!(cc.window(), 200 * KIB);
+    }
+
+    #[test]
+    fn consecutive_busy_round_trips_keep_the_epoch_start() {
+        let mut cc = cubic(None);
+        let now = Instant::now();
+        lose(&mut cc, now);
+        let drained = round_trip(&mut cc, now + RTT);
+        let epoch = cc.epoch_start.unwrap();
+        round_trip(&mut cc, drained);
+        assert_eq!(cc.epoch_start, Some(epoch));
     }
 
     /// Slow start grows by the bytes ACKed, and losses of packets sent

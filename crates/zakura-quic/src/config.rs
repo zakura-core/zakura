@@ -83,7 +83,7 @@ pub struct QuicConfig {
     /// Initial congestion window in bytes, 512 KiB by default; unset keeps the
     /// controller's default (CTRL-4).
     pub initial_window_bytes: Option<u64>,
-    /// Lowest congestion window a loss may leave, in bytes; unset keeps
+    /// Floor for loss reductions, in bytes. Loss below the floor keeps the current window. Unset keeps
     /// RFC 9002's two datagrams. CUBIC only (CTRL-41).
     pub min_window_bytes: Option<u64>,
     /// Per-stream receive window in bytes (CTRL-5).

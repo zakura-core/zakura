@@ -16,6 +16,8 @@ const KIB: u64 = 1024;
 const MIB: u64 = 1024 * KIB;
 const GIB: u64 = 1024 * MIB;
 
+/// Default initial congestion window in bytes (CTRL-4).
+pub const DEFAULT_INITIAL_WINDOW_BYTES: u64 = 512 * KIB;
 /// Default handshake deadline in seconds (CTRL-17).
 pub const DEFAULT_HANDSHAKE_TIMEOUT_SECS: u32 = 10;
 /// Default pending handshakes above which unvalidated sources get a Retry (CTRL-22).
@@ -65,8 +67,9 @@ pub enum CongestionController {
 
 /// `[network.zakura.quic]`: every QUIC setting Zakura controls (SPEC §9.1).
 ///
-/// Defaults reproduce the Iroh backend's behavior, except the handshake
-/// deadline (CTRL-17) and the Retry threshold (CTRL-22) (CTRL-0).
+/// Defaults reproduce the Iroh backend's behavior, except the initial
+/// congestion window (CTRL-4), the handshake deadline (CTRL-17), and the Retry
+/// threshold (CTRL-22) (CTRL-0).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct QuicConfig {
@@ -76,7 +79,8 @@ pub struct QuicConfig {
     pub send_buffer_bytes: u32,
     /// Congestion controller (CTRL-3).
     pub congestion_controller: CongestionController,
-    /// Initial congestion window in bytes; unset keeps the controller's default (CTRL-4).
+    /// Initial congestion window in bytes, 512 KiB by default; unset keeps the
+    /// controller's default (CTRL-4).
     pub initial_window_bytes: Option<u64>,
     /// Per-stream receive window in bytes (CTRL-5).
     pub stream_receive_window_bytes: u32,
@@ -142,7 +146,7 @@ impl Default for QuicConfig {
             recv_buffer_bytes: 7 * MIB as u32,
             send_buffer_bytes: 7 * MIB as u32,
             congestion_controller: CongestionController::Cubic,
-            initial_window_bytes: None,
+            initial_window_bytes: Some(DEFAULT_INITIAL_WINDOW_BYTES),
             stream_receive_window_bytes: 16 * MIB as u32,
             receive_window_bytes: None,
             send_window_bytes: 32 * MIB,
@@ -476,11 +480,59 @@ mod tests {
             .is_ok());
     }
 
+    /// CTRL-4: default initial window is 512 KiB for every controller; an
+    /// explicit setting overrides it and `None` keeps `quinn-proto`'s default.
+    #[test]
+    fn initial_window_follows_the_config() {
+        let now = std::time::Instant::now();
+        let initial_window = |config: &QuicConfig| {
+            config
+                .congestion_factory()
+                .build(now, 1200)
+                .initial_window()
+        };
+
+        assert_eq!(initial_window(&QuicConfig::default()), 512 * KIB);
+
+        let new_reno_default = QuicConfig {
+            congestion_controller: CongestionController::NewReno,
+            ..QuicConfig::default()
+        };
+        assert_eq!(initial_window(&new_reno_default), 512 * KIB);
+
+        let custom = QuicConfig {
+            initial_window_bytes: Some(64 * KIB),
+            ..QuicConfig::default()
+        };
+        assert_eq!(initial_window(&custom), 64 * KIB);
+
+        let unset_cubic = QuicConfig {
+            initial_window_bytes: None,
+            ..QuicConfig::default()
+        };
+        let quinn_cubic_default = Arc::new(CubicConfig::default())
+            .build(now, 1200)
+            .initial_window();
+        assert_eq!(initial_window(&unset_cubic), quinn_cubic_default);
+        assert!(quinn_cubic_default < 512 * KIB);
+
+        let unset_new_reno = QuicConfig {
+            congestion_controller: CongestionController::NewReno,
+            initial_window_bytes: None,
+            ..QuicConfig::default()
+        };
+        let quinn_new_reno_default = Arc::new(NewRenoConfig::default())
+            .build(now, 1200)
+            .initial_window();
+        assert_eq!(initial_window(&unset_new_reno), quinn_new_reno_default);
+    }
+
     #[test]
     fn defaults_are_valid_and_match_today() {
         let config = QuicConfig::default();
         config.validate().unwrap();
         assert_eq!(config.recv_buffer_bytes, 7_340_032);
+        assert_eq!(config.initial_window_bytes, Some(512 * KIB));
         assert_eq!(config.max_incoming, 65_536);
         assert_eq!(config.incoming_buffer_bytes, 10 * MIB);
         assert_eq!(config.incoming_buffer_total_bytes, 100 * MIB);
@@ -535,6 +587,26 @@ mod tests {
             ..QuicConfig::default()
         };
         assert_eq!(config.validate().unwrap_err().key, "retry_threshold");
+
+        let config = QuicConfig {
+            initial_window_bytes: Some(14_719),
+            ..QuicConfig::default()
+        };
+        assert_eq!(config.validate().unwrap_err().key, "initial_window_bytes");
+
+        let config = QuicConfig {
+            initial_window_bytes: Some(16 * MIB + 1),
+            ..QuicConfig::default()
+        };
+        assert_eq!(config.validate().unwrap_err().key, "initial_window_bytes");
+
+        for bound in [14_720, 16 * MIB] {
+            let config = QuicConfig {
+                initial_window_bytes: Some(bound),
+                ..QuicConfig::default()
+            };
+            assert!(config.validate().is_ok());
+        }
     }
 
     #[test]
@@ -542,8 +614,13 @@ mod tests {
         let config: QuicConfig =
             toml::from_str("congestion_controller = \"new_reno\"\nretry_threshold = 0\n").unwrap();
         assert_eq!(config.congestion_controller, CongestionController::NewReno);
+        assert_eq!(config.initial_window_bytes, Some(512 * KIB));
         assert_eq!(config.retry_threshold, Some(0));
         config.validate().unwrap();
+
+        let custom_iw: QuicConfig = toml::from_str("initial_window_bytes = 65536\n").unwrap();
+        assert_eq!(custom_iw.initial_window_bytes, Some(65_536));
+        custom_iw.validate().unwrap();
 
         assert!(toml::from_str::<QuicConfig>("transport = \"iroh\"\n").is_err());
         // Keys removed with multipath and BBR refuse to parse (SPEC §17d).

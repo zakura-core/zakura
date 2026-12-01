@@ -425,6 +425,69 @@ async fn a_push_that_joins_a_hedged_download_keeps_the_second_copy() {
     assert!(!reporter.is_banned(second_peer().ip()));
 }
 
+/// A joined push that no other body can fix, rejected after the first request has answered,
+/// stops the second request before the download's slot is released.
+#[tokio::test(start_paused = true)]
+async fn a_rejected_joined_push_stops_the_second_request_before_release() {
+    use futures::StreamExt;
+    use zakura_consensus::{BlockError, RouterError, VerifyBlockError};
+
+    let (network, mut sent) = network();
+    let (commits, mut verification) = mpsc::unbounded_channel();
+    let verifier = service_fn(move |request| {
+        let (reply, decision) = oneshot::channel::<Result<block::Hash, BoxError>>();
+        commits.send((request, reply)).unwrap();
+        async { decision.await.unwrap() }
+    });
+    let (_tip_sender, tip, _) = zs::ChainTipSender::new(None, &Network::Mainnet);
+    let mut downloads = Downloads::new(
+        crate::components::test_misbehavior::reporter(),
+        MAX_INBOUND_CONCURRENCY,
+        false,
+        network,
+        verifier,
+        state_missing_only(hash()),
+        tip,
+        Network::Mainnet,
+    )
+    .with_second_block_request(true);
+    assert_eq!(
+        downloads.download_and_verify(hash(), None),
+        DownloadAction::AddedToQueue
+    );
+    let primary = next_sent(&mut sent).await;
+    let secondary = next_dispatched(&mut sent).await;
+    let pusher: PeerSocketAddr = "127.0.0.3:8233".parse().unwrap();
+    let bytes = &zakura_test::vectors::BLOCK_MAINNET_GENESIS_BYTES;
+    assert_eq!(
+        downloads.verify_pushed(
+            body(bytes).into(),
+            Some(zn::PeerSource::LegacySocket(pusher))
+        ),
+        DownloadAction::AlreadyQueued
+    );
+
+    tokio::time::sleep(SOON).await;
+    let (_, pushed) = verification
+        .try_recv()
+        .expect("the pushed body is verified");
+    primary.answer.send(Ok(from_first())).unwrap();
+    tokio::time::sleep(SOON).await;
+    pushed
+        .send(Err(RouterError::from(VerifyBlockError::from(
+            BlockError::NoTransactions,
+        ))
+        .into()))
+        .unwrap();
+
+    assert!(downloads.next().await.unwrap().is_err());
+    assert!(
+        secondary.answer.is_closed(),
+        "the second request is dropped before the slot is released"
+    );
+    assert!(verification.try_recv().is_err());
+}
+
 /// Waits for the next request, which the download sends without waiting.
 async fn next_sent(sent: &mut mpsc::UnboundedReceiver<Sent>) -> Sent {
     tokio::time::timeout(SOON * 2, sent.recv())

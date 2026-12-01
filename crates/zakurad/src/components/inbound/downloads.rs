@@ -1481,7 +1481,7 @@ where
                     Err(error) => {
                         // No body for this header can verify, and `release` is about to free
                         // the slot and source charge that cover the other exchanges.
-                        other.abort();
+                        other.abort().await;
                         return Err(error);
                     }
                 }
@@ -1702,20 +1702,16 @@ impl CompetingReply {
         });
     }
 
-    /// Stops the exchange, and any exchange it already handed on, before `release` frees the
-    /// slot and source charge that cover them.
-    fn abort(self) {
-        let Self::Pending(task) = self else {
-            return;
-        };
-        task.abort();
-        tokio::spawn(async move {
+    /// Stops the exchange, and any exchange it already handed on, and waits for each to stop,
+    /// so none outlives `release` freeing the slot and source charge that cover them.
+    async fn abort(self) {
+        let mut next = Some(self);
+        while let Some(Self::Pending(task)) = next.take() {
+            task.abort();
             if let Ok(Ok(copies)) = task.await {
-                if let Some(rest) = copies.other {
-                    rest.abort();
-                }
+                next = copies.other;
             }
-        });
+        }
     }
 }
 

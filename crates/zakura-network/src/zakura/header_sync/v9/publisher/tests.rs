@@ -2260,14 +2260,17 @@ fn a_reopened_session_shares_its_connections_walk_meter() {
     );
 }
 
-/// A walk whose first page reaches the target at most its own length below
-/// the selected tip earns its token back at the session's next `Open`, so
-/// reopening one header behind each new tip never waits. A first page that
-/// stops short, a tip further on, a page `Close` keeps from going, or a
-/// session that ends before its next `Open` leaves the token spent.
+/// A near-tip `Open` gets its walk token back once its first page is sent:
+/// the page reaches the target in at most [`NEAR_TIP_HEADERS`] headers, and the
+/// selected tip is at most that many headers above the target. Reopening one
+/// header behind each new tip never waits, even from a new session each time.
+/// A deeper walk, a tip further on, a page `Close` keeps from going, and a
+/// page that stops short all keep their tokens.
+///
+/// [`NEAR_TIP_HEADERS`]: super::state::NEAR_TIP_HEADERS
 #[test]
-fn a_walk_whose_first_page_reaches_the_target_returns_its_token() {
-    use super::state::{Page, OPEN_WALKS};
+fn a_near_tip_open_gets_its_walk_token_back() {
+    use super::state::{Page, NEAR_TIP_HEADERS as NEAR, OPEN_WALKS};
     use crate::zakura::regulation::SharedBucket;
 
     /// The test chain's header at `height`.
@@ -2275,17 +2278,19 @@ fn a_walk_whose_first_page_reaches_the_target_returns_its_token() {
         let byte = u8::try_from(height).expect("the test stays below 256 headers");
         Frontier::new(block::Height(height), block::Hash([byte; 32]))
     }
-    /// Run one subscription on `owner` at `now`: an `Open` whose only locator
-    /// is `parent`, a job that reads the selected tip `tip`, a one-header first
-    /// page, then `Close` and its written outcome. `early` closes before the
-    /// page commits. Returns whether the meter let the job start.
-    fn reopen(
-        owner: &mut PublisherOwner,
-        subscriber: &mut Subscriber,
+    /// Open one subscription in a new session on the connection's `meter` at
+    /// `now`: its only locator is `parent`, its job reads the selected tip
+    /// `tip`, and its first page carries `count` headers. `close` closes it
+    /// before the page commits. Returns whether the meter let the job start.
+    fn open(
+        meter: &SharedBucket,
         now: zakura_rt::time::Instant,
         (parent, target, tip): (u32, u32, u32),
-        early: bool,
+        count: u32,
+        close: bool,
     ) -> bool {
+        let mut owner = PublisherOwner::new(limits()).with_open_walks(meter.clone());
+        let mut subscriber = Subscriber::new();
         let update = subscriber.open(
             header(target).hash,
             vec![header(parent)],
@@ -2297,85 +2302,40 @@ fn a_walk_whose_first_page_reaches_the_target_returns_its_token() {
         let Some(job) = owner.state.next_job::<HB>(Some(&selected), now) else {
             return false;
         };
-        let close = subscriber.close().expect("the subscription is live");
-        if early {
-            assert_eq!(owner.apply(&close), Ok(Applied::Live));
+        if close {
+            let update = subscriber.close().expect("the subscription is live");
+            assert_eq!(owner.apply(&update), Ok(Applied::Live));
         }
+        let last = header(parent + count);
         let page = Page {
             parent: header(parent),
-            last: header(parent + 1),
+            last,
             target: header(target),
-            count: 1,
-            reaches_target: parent + 1 == target,
-            payload_len: usize::try_from(p::<HB>()).expect("a page fits usize"),
+            count,
+            reaches_target: last.hash == header(target).hash,
+            payload_len: usize::try_from(p::<HB>() * count).expect("a page fits usize"),
         };
-        assert_eq!(owner.state.commit(job.key, &page), !early);
-        if !early {
-            assert_eq!(owner.apply(&close), Ok(Applied::Live));
-        }
-        assert_eq!(owner.end_due().len(), 1);
-        let terminal = owner
-            .next_terminal::<HB>()
-            .expect("the Close ended the subscription");
-        assert_eq!(
-            owner.state.terminal_written(terminal.slot, true),
-            ControlFlow::Continue(())
-        );
-        assert_eq!(
-            subscriber.receive(&terminal.frame),
-            Received::Ended(HeadersOutcomeCode::SubscriptionClosed)
-        );
+        assert_eq!(owner.state.commit(job.key, &page), !close);
         true
     }
 
+    let meter = SharedBucket::new(OPEN_WALKS);
     let now = zakura_rt::time::Instant::now();
-    // One session, at one instant. Every other reopen reads a tip one header
-    // past its target.
-    let mut owner = PublisherOwner::new(limits());
-    let mut subscriber = Subscriber::new();
+    // Every other reopen reads a tip one header past its target.
     for target in 1..=OPEN_WALKS.capacity * 4 {
         let tip = target + target % 2;
-        let reopened = reopen(
-            &mut owner,
-            &mut subscriber,
-            now,
-            (target - 1, target, tip),
-            false,
-        );
+        let reopened = open(&meter, now, (target - 1, target, tip), 1, false);
         assert!(reopened, "reopen at {target} waits");
     }
-    // A tip two headers past a one-header page, a page `Close` keeps from
-    // going, and short pages all keep their tokens.
-    assert!(reopen(&mut owner, &mut subscriber, now, (0, 1, 3), false));
-    assert!(reopen(&mut owner, &mut subscriber, now, (0, 1, 1), true));
-    for _ in 0..2 {
-        assert!(reopen(&mut owner, &mut subscriber, now, (0, 5, 5), false));
-    }
-    let held = reopen(&mut owner, &mut subscriber, now, (0, 1, 1), false);
+    assert!(open(&meter, now, (0, NEAR, 2 * NEAR), NEAR, false));
+    // A walk one header too deep, a tip one header too far, a closed
+    // subscription, and a short page.
+    assert!(open(&meter, now, (0, NEAR + 1, NEAR + 1), NEAR + 1, false));
+    assert!(open(&meter, now, (NEAR, NEAR + 1, 2 * NEAR + 2), 1, false));
+    assert!(open(&meter, now, (0, 1, 1), 1, true));
+    assert!(open(&meter, now, (0, 5, 5), 1, false));
+    let held = open(&meter, now, (0, 1, 1), 1, false);
     assert!(!held, "spent walks keep their tokens");
-
-    // A stream reset retires each session before its next `Open`, so no page
-    // earns its token back on the connection's meter.
-    let meter = SharedBucket::new(OPEN_WALKS);
-    let session = || PublisherOwner::new(limits()).with_open_walks(meter.clone());
-    for target in 1..=OPEN_WALKS.capacity {
-        let span = (target - 1, target, target);
-        assert!(reopen(
-            &mut session(),
-            &mut Subscriber::new(),
-            now,
-            span,
-            false
-        ));
-    }
-    let held = reopen(
-        &mut session(),
-        &mut Subscriber::new(),
-        now,
-        (4, 5, 5),
-        false,
-    );
-    assert!(!held, "a retired session earns nothing back");
 }
 
 /// A peer that reopens for walks soon meets the meter, and each `Open` the

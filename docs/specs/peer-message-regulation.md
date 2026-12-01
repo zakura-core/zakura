@@ -684,13 +684,10 @@ Before its first page, an `Open` walks the initial target's ancestry down to the
 After the subscription reaches its target, its first following page walks again, from the selected
 tip down to the target. A page pays for itself in output bytes, but a walk deeper than its page does
 not. The publisher MAY meter `Open` walks per connection and hold an `Open` until the meter allows
-it. When the first page reaches the initial target and the selected tip is at most that page's
-length above the target, the `Open`'s walk and the walk down from that tip each take at most one
-step per header of that page. Headers the chain gains later lengthen the following walk, but the
-subscriber does not choose them. The publisher SHOULD then return the `Open`'s charge when the
-same session sends its next `Open`. A stream reset that cuts the page off ends the session first,
-so that page earns nothing back. A subscriber that opens a new subscription a few headers behind
-each new tip then does not drain the meter.
+it. A near-tip `Open` costs about as much as a small page: its first page reaches the initial target
+within a few headers, and the selected tip is within as many headers above the target. The publisher
+SHOULD return the charge of such an `Open`, so a subscriber that opens a new subscription a few
+headers behind each new tip does not drain the meter. Zakura's bound is 16 headers.
 
 `Open` MUST carry `1..=13` unique locator hashes. Its acknowledged cursor MUST be the start
 cursor. It MUST add nonzero header and byte credit. The byte credit MUST fit the fixed response

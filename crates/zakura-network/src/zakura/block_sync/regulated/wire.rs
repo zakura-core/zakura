@@ -50,7 +50,10 @@ pub(in crate::zakura::block_sync) const RULES: &[MessageRule] = &[
         role: MessageRole::Announcement {
             cadence: Cadence {
                 capacity: 22,
-                refill_interval: Duration::from_secs(15),
+                // A new tip spends the sender's copy of this bucket, so the
+                // refill must outpace runs of blocks well ahead of the block
+                // spacing; see `StatusSender::try_send`.
+                refill_interval: Duration::from_secs(5),
                 send_interval: Duration::from_secs(30),
             },
         },

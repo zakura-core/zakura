@@ -30,9 +30,9 @@ const STATUS_BUCKET_CAPACITY: u32 = match RULES[0].role {
 /// The sender charges its copy of the bucket when it queues a Status, and the
 /// receiver charges its bucket when the Status arrives. While frames arrive
 /// promptly the receiver's bucket never empties. A transport stall that buffers
-/// Statuses delivers them together, and one longer than about three minutes of
-/// tips every second can exceed the bucket; the receiver records that and does
-/// not treat it as a violation.
+/// Statuses delivers them together, and one longer than about a minute of tips
+/// every second can exceed the bucket; the receiver records that and does not
+/// treat it as a violation.
 const TIP_RESERVE_TOKENS: u32 = STATUS_BUCKET_CAPACITY / 2;
 
 /// Whether `latest` announces blocks that `previous` did not: a higher
@@ -220,6 +220,12 @@ mod tests {
     use std::{sync::Arc, time::Duration};
     use zakura_chain::block;
 
+    /// The Status row's refill interval, which every receiver observes.
+    const STATUS_REFILL: Duration = match RULES[0].role {
+        MessageRole::Announcement { cadence } => cadence.refill_interval,
+        _ => panic!("the first block-sync row is the Status announcement"),
+    };
+
     #[tokio::test(start_paused = true)]
     async fn replacements_and_range_corrections_share_the_connection_cadence() {
         let sender = Arc::new(StatusSender::new(u32::MAX, Duration::ZERO));
@@ -391,12 +397,13 @@ mod tests {
             }
             tokio::time::advance(Duration::from_secs(1)).await;
         }
-        // The first Status, then one per second while more than the reserve is left.
-        let burst = usize::try_from(STATUS_BUCKET_CAPACITY - TIP_RESERVE_TOKENS).unwrap();
-        assert!(queued[..burst]
+        // The first Status, then one per second while more than the reserve is
+        // left. Refills during that run add a few more.
+        let burst = 1 + queued
             .windows(2)
-            .all(|pair| pair[1] - pair[0] == TIP_MIN_GAP));
-        assert!(queued[burst] - queued[burst - 1] > TIP_MIN_GAP);
+            .position(|pair| pair[1] - pair[0] > TIP_MIN_GAP)
+            .expect("the reserve ends the run of early sends");
+        assert!(burst >= usize::try_from(STATUS_BUCKET_CAPACITY - TIP_RESERVE_TOKENS).unwrap());
         // Once the reserve is reached, a refused tip is due at the next refill,
         // not at the 30 s interval. The gap has passed on each attempt here.
         let mut deferred = None;
@@ -415,10 +422,10 @@ mod tests {
             }
         }
         let (refused_at, due) = deferred.expect("the bucket copy stops a burst at the reserve");
-        assert!(due > refused_at && due <= refused_at + Duration::from_secs(15));
-        // After the burst, one per refill interval (15 s), not per send interval (30 s).
+        assert!(due > refused_at && due <= refused_at + STATUS_REFILL);
+        // After the burst, one per refill interval, not per send interval (30 s).
         let after = queued.len() - burst;
-        let refills = (600 - burst) / 15;
+        let refills = (600 - burst) / usize::try_from(STATUS_REFILL.as_secs()).unwrap();
         assert!(
             after.abs_diff(refills) <= 2,
             "{after} announcements after the burst for {refills} refills"
@@ -430,7 +437,7 @@ mod tests {
     /// charged as each was queued, so it cannot see the stall.
     ///
     /// With a tip every second, the burst fits the receiver's bucket up to a
-    /// 165 s stall (11 early sends, then one per 15 s refill) and exceeds it
+    /// 59 s stall (13 early sends, then one per 5 s refill) and exceeds it
     /// after that. At the NU7 block spacing of 25 s, a ten-minute stall exceeds
     /// it by a few frames, which the 30 s cadence's sizing alone would have
     /// fit. Exhaustion only records a trace on the receiver.
@@ -460,8 +467,8 @@ mod tests {
         }
 
         let capacity = usize::try_from(STATUS_BUCKET_CAPACITY).unwrap();
-        assert_eq!(stalled(165, 1).await, (capacity, 0));
-        let (buffered, exhausted) = stalled(180, 1).await;
+        assert_eq!(stalled(59, 1).await, (capacity, 0));
+        let (buffered, exhausted) = stalled(60, 1).await;
         assert_eq!((buffered, exhausted), (capacity + 1, 1));
         let (buffered, exhausted) = stalled(600, 25).await;
         assert_eq!(exhausted, buffered - capacity);

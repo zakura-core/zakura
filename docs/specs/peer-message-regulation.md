@@ -946,7 +946,7 @@ there.
   - exact consumption
 - **Cadence**
   - capacity = 22
-  - refill = 1 message / 15 seconds
+  - refill = 1 message / 5 seconds
   - on_empty = record and forward (exhaustion is not a violation)
 
 The sender MUST send at most one `Status` every 30 seconds, including range corrections, with one
@@ -961,11 +961,12 @@ work without requiring a separate relevance snapshot.
 
 The receiver capacity allows 20 messages buffered over the maximum ten-minute transport outage at
 the 30-second interval, plus the initial message and one message of jitter. Early tip sends leave
-at least 11 tokens in the sender's copy, so at most 11 go out back to back one second apart, and
-later ones follow the 15-second refill. The sender spends tokens when it queues a `Status`, not
-when the receiver reads it, so a transport stall that buffers early sends can still deliver more
-than the capacity at once. The receiver records that exhaustion and does not treat it as a
-violation.
+at least 11 tokens in the sender's copy, so a run of new tips one second apart spends it down to
+11, and later ones follow the 5-second refill. The refill is at least four times the block rate at
+25- or 20-second spacing, so a run of blocks well ahead of schedule still has each new tip
+announced at once. The sender spends tokens when it queues a `Status`, not when the receiver reads
+it, so a transport stall that buffers early sends can still deliver more than the capacity at
+once. The receiver records that exhaustion and does not treat it as a violation.
 
 #### `GetBlocks` — Request, discriminator 2
 

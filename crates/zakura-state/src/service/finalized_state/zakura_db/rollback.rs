@@ -14,10 +14,7 @@ use zakura_chain::{
     ironwood, orchard,
     parallel::tree::{NoteCommitmentTreeError, NoteCommitmentTrees},
     parameters::{
-        subsidy::{
-            block_subsidy, funding_stream_values, is_zip234_active, parent_nsm_value_balance,
-            FundingStreamReceiver, SubsidyError,
-        },
+        subsidy::{self, is_zip234_active, parent_nsm_value_balance, SubsidyError},
         Network, NetworkUpgrade,
     },
     sapling,
@@ -249,10 +246,6 @@ pub enum RollbackFinalizedStateError {
     /// Computing a block subsidy failed.
     #[error("failed to compute block subsidy")]
     Subsidy(#[from] SubsidyError),
-
-    /// Amount arithmetic failed while computing deferred pool balance changes.
-    #[error("failed to compute deferred pool balance change")]
-    DeferredPoolBalance(#[source] amount::Error),
 
     /// RocksDB failed while writing the rollback batch.
     #[error("failed to write rollback batch")]
@@ -791,19 +784,11 @@ fn deferred_pool_balance_change(
         None
     };
 
-    let block_subsidy = block_subsidy(height, network, nsm_value_balance)?;
-    let deferred_amount = funding_stream_values(height, network, block_subsidy)?
-        .remove(&FundingStreamReceiver::Deferred)
-        .unwrap_or_default()
-        .checked_sub(network.lockbox_disbursement_total_amount(height))
-        .ok_or_else(|| {
-            RollbackFinalizedStateError::DeferredPoolBalance(amount::Error::Constraint {
-                value: i64::MIN,
-                range: -zakura_chain::amount::MAX_MONEY..=zakura_chain::amount::MAX_MONEY,
-            })
-        })?;
-
-    Ok(Some(DeferredPoolBalanceChange::new(deferred_amount)))
+    Ok(Some(subsidy::deferred_pool_balance_change(
+        height,
+        network,
+        nsm_value_balance,
+    )?))
 }
 
 /// Reverses `block`'s transparent changes: the canonical UTXO set and, unless

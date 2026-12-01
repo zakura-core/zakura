@@ -2,6 +2,7 @@
 
 use std::{
     collections::HashMap,
+    future::Future,
     net::IpAddr,
     pin::Pin,
     sync::Arc,
@@ -426,6 +427,10 @@ struct Admission {
     /// this download, so an untrusted body cannot consume another peer's announcement.
     pushes: HashMap<block::Hash, PendingPush>,
 
+    /// One sender per in-flight download. It hands the download the first body that a peer
+    /// pushes for the same hash, so the push is verified instead of dropped.
+    pushed_copies: HashMap<block::Hash, oneshot::Sender<PushedCopy>>,
+
     /// Fair source-local verification gates for admitted downloads.
     ///
     /// Tasks are spawned immediately, but same-source tasks must acquire this gate
@@ -464,6 +469,7 @@ impl Admission {
     fn release(&mut self, hash: &block::Hash) {
         self.parent_recoveries.remove(hash);
         self.pushes.remove(hash);
+        self.pushed_copies.remove(hash);
 
         if let Some((_, Some(source))) = self.cancel_handles.remove(hash) {
             let source_count = self
@@ -870,6 +876,21 @@ where
 
         if admission.cancel_handles.contains_key(&hash) || admission.local_waits.contains_key(&hash)
         {
+            let pushed_copy = pushed
+                .is_some()
+                .then(|| admission.pushed_copies.remove(&hash))
+                .flatten();
+            if let (Some(block), Some(pushed_copy)) = (pushed, pushed_copy) {
+                let pusher_addr = legacy_socket_addr(&download_source);
+                if pushed_copy.send((block, pusher_addr)).is_ok() {
+                    debug!(
+                        ?hash,
+                        queue_len, "pushed block joined its in-flight inbound download"
+                    );
+                    metrics::counter!("gossip.pushed.joined.download.count").increment(1);
+                    return DownloadAction::AlreadyQueued;
+                }
+            }
             if let Some(push) = admission.pushes.get_mut(&hash) {
                 if (download_source.is_none() || download_source != push.source)
                     && push.announcement.is_none()
@@ -1330,7 +1351,7 @@ where
             pushed,
         } = download;
 
-        if pushed.is_some() {
+        let pushed_copy = if pushed.is_some() {
             admission.pushes.insert(
                 hash,
                 PendingPush {
@@ -1338,7 +1359,12 @@ where
                     announcement: None,
                 },
             );
-        }
+            None
+        } else {
+            let (pushed_copy_tx, pushed_copy_rx) = oneshot::channel();
+            admission.pushed_copies.insert(hash, pushed_copy_tx);
+            Some(pushed_copy_rx)
+        };
 
         let source_lock = advertiser.as_ref().map(|source| {
             *admission.source_counts.entry(source.clone()).or_default() += 1;
@@ -1389,23 +1415,20 @@ where
             let candidates = match pushed {
                 Some(block) => {
                     metrics::counter!("gossip.pushed.block.count").increment(1);
-                    let pusher_addr = match &download_source {
-                        Some(zn::PeerSource::LegacySocket(addr)) => Some(*addr),
-                        _ => None,
-                    };
+                    let pusher_addr = legacy_socket_addr(&download_source);
                     DownloadedCandidates::single(checks.check(block.into(), pusher_addr)?)
                 }
                 None => {
-                    let downloaded = download_block(
+                    let download = download_block(
                         spawner.network.clone(),
                         hash,
                         download_source.clone(),
                         second_request,
-                        checks,
-                    )
-                    .await?;
-                    metrics::counter!("gossip.downloaded.block.count").increment(1);
-                    downloaded
+                        checks.clone(),
+                    );
+                    let pushed_copy =
+                        pushed_copy.expect("every download task has a pushed copy receiver");
+                    download_or_pushed_copy(download, pushed_copy, checks).await?
                 }
             };
 
@@ -1542,6 +1565,56 @@ where
 
 type BlockCandidate = (zn::DeliveredBlock, Option<PeerSocketAddr>, block::Height);
 type DownloadError = (BoxError, Option<PeerSocketAddr>);
+
+/// A body that a peer pushed while its hash was downloading, and the pusher's address.
+type PushedCopy = (BlockHandle, Option<PeerSocketAddr>);
+
+/// Returns the address of a legacy peer, which misbehavior reports need.
+fn legacy_socket_addr(source: &Option<zn::PeerSource>) -> Option<PeerSocketAddr> {
+    match source {
+        Some(zn::PeerSource::LegacySocket(addr)) => Some(*addr),
+        _ => None,
+    }
+}
+
+/// Waits for `download`, unless a peer pushes the same block first.
+///
+/// A pushed body that passes its checks becomes the first candidate. The download keeps running
+/// as the other candidate, so a pushed body that fails verification cannot cancel an honest
+/// download of the same hash.
+async fn download_or_pushed_copy(
+    download: impl Future<Output = Result<DownloadedCandidates, DownloadError>> + Send + 'static,
+    mut pushed_copy: oneshot::Receiver<PushedCopy>,
+    checks: CandidateChecks,
+) -> Result<DownloadedCandidates, DownloadError> {
+    let mut download = download.boxed();
+    let pushed = tokio::select! {
+        biased;
+        downloaded = &mut download => return count_download(downloaded),
+        Ok((block, pusher_addr)) = &mut pushed_copy => checks.check(block.into(), pusher_addr),
+    };
+
+    match pushed {
+        Ok(first) => {
+            metrics::counter!("gossip.pushed.block.count").increment(1);
+            let other = tokio::spawn(download.map_ok(|downloaded| downloaded.first));
+            Ok(DownloadedCandidates {
+                first,
+                other: Some(CompetingReply::Pending(other)),
+            })
+        }
+        // `check` has already reported the pusher, so the download proceeds alone.
+        Err(_) => count_download(download.await),
+    }
+}
+
+fn count_download(
+    downloaded: Result<DownloadedCandidates, DownloadError>,
+) -> Result<DownloadedCandidates, DownloadError> {
+    let downloaded = downloaded?;
+    metrics::counter!("gossip.downloaded.block.count").increment(1);
+    Ok(downloaded)
+}
 
 #[derive(Clone)]
 struct CandidateChecks {
@@ -2895,6 +2968,110 @@ mod tests {
             downloads.next().await.is_none(),
             "a successful push needs no replacement"
         );
+
+        Ok(())
+    }
+
+    /// A block pushed while its hash downloads is verified without waiting for the download. A
+    /// pushed body that fails its checks or verification leaves the download to finish.
+    #[tokio::test]
+    async fn push_during_download_joins_it() -> Result<(), BoxError> {
+        let canonical: Arc<Block> =
+            zakura_test::vectors::BLOCK_MAINNET_1_BYTES.zcash_deserialize_into()?;
+        let hash = canonical.hash();
+        let announcer = zn::PeerSource::LegacySocket("203.0.113.7:8233".parse()?);
+        let pusher = zn::PeerSource::LegacySocket("203.0.113.8:8233".parse()?);
+
+        let without_transactions = {
+            let mut block = canonical.as_ref().clone();
+            block.transactions.clear();
+            Arc::new(block)
+        };
+        let far_ahead = poison_coinbase_height(&canonical, block::Height(999_999));
+
+        for (pushed, pushed_is_valid) in [
+            (canonical.clone(), true),
+            (without_transactions, false),
+            (far_ahead, false),
+        ] {
+            assert_eq!(pushed.hash(), hash);
+            let (requested_tx, mut requested_rx) = mpsc::unbounded_channel();
+            let reply = Arc::new(tokio::sync::Semaphore::new(0));
+            let network_reply = reply.clone();
+            let network_block = canonical.clone();
+            let network = BoxCloneService::new(service_fn(move |request: zn::Request| {
+                let canonical = network_block.clone();
+                let requested_tx = requested_tx.clone();
+                let reply = network_reply.clone();
+                async move {
+                    requested_tx.send(request)?;
+                    let _permit = reply.acquire().await?;
+                    Ok(zn::Response::Blocks(vec![Available((
+                        canonical.into(),
+                        None,
+                    ))]))
+                }
+            }));
+            let verifier = BoxCloneService::new(service_fn(
+                |request: zakura_consensus::Request| async move {
+                    let zakura_consensus::Request::Commit(block) = request else {
+                        return Err("unexpected verifier request".into());
+                    };
+                    assert_eq!(block.coinbase_height(), Some(block::Height(1)));
+                    Ok(block.hash())
+                },
+            ));
+            let (_tip_sender, latest_chain_tip, _tip_change) =
+                zs::ChainTipSender::new(None, &Network::Mainnet);
+            let mut downloads = Downloads::new(
+                crate::components::test_misbehavior::reporter(),
+                MAX_INBOUND_CONCURRENCY,
+                false,
+                network,
+                verifier,
+                BoxCloneService::new(service_fn(|request| async move {
+                    match request {
+                        zs::Request::KnownBlock(_) => Ok(zs::Response::KnownBlock(None)),
+                        request => Err(format!("unexpected state request: {request:?}").into()),
+                    }
+                })),
+                latest_chain_tip,
+                Network::Mainnet,
+            );
+
+            assert_eq!(
+                downloads.download_and_verify(hash, Some(announcer.clone())),
+                DownloadAction::AddedToQueue
+            );
+            requested_rx
+                .recv()
+                .await
+                .expect("the download is requested");
+            assert_eq!(
+                downloads.verify_pushed(pushed.into(), Some(pusher.clone())),
+                DownloadAction::AlreadyQueued
+            );
+
+            if !pushed_is_valid {
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(100), downloads.next())
+                        .await
+                        .is_err(),
+                    "an invalid pushed body waits for the download"
+                );
+                reply.add_permits(1);
+            }
+            let verified = tokio::time::timeout(Duration::from_secs(1), downloads.next())
+                .await
+                .expect("verification completes")
+                .expect("downloads stream is open");
+            assert_eq!(verified.map_err(|(error, _)| error)?, hash);
+            assert_eq!(downloads.spawner.admission().queue_len(), 0);
+            assert!(
+                downloads.spawner.admission().pushed_copies.is_empty(),
+                "a finished download releases its pushed copy sender"
+            );
+        }
 
         Ok(())
     }

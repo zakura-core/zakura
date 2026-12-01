@@ -18,6 +18,9 @@
 //! A job that leases from an `Open`'s locators walks the target's ancestry
 //! in storage, and output bytes don't pay for that walk. [`OPEN_WALKS`]
 //! meters those jobs, and the task waits until [`PublisherState::walk_due`].
+//! A later page that walks because state no longer cached its path spends the
+//! same meter after the walk, and while that leaves the meter in debt, no
+//! page job starts.
 //!
 //! State holds values only. The runtime owner holds each permit, frame, and
 //! capacity signal, and tells state about them by identity: a [`SlotOffer`]
@@ -62,6 +65,13 @@ use crate::zakura::{
 /// walk took 143 ms in release, against 13 ms to read a full 4,000-header
 /// page and 27 µs for a one-header page. Pages pay for themselves in output
 /// bytes, and the walk doesn't, so a peer could repeat `Open`s for walks.
+///
+/// A later page leases from the last header sent and continues the path
+/// state cached for it, without a walk. State caches a bounded number of
+/// paths across all peers, so peers that take turns can evict each other's,
+/// and then each page walks again. A page that walks when it should have
+/// continued spends a token too, after the walk, and with none left the
+/// meter owes it and holds back the session's pages until a refill pays it.
 ///
 /// A session holds one live subscription, so at most one `Open` waits, for
 /// at most one refill interval: far below a subscriber's 30 s request
@@ -180,6 +190,9 @@ pub(super) struct Job {
     /// An older selected tip a following page leases toward instead of
     /// `lease_target`, if the selected chain still contains it.
     pub(super) pin: Option<Frontier>,
+    /// The target of the path state should have cached for this job's lease,
+    /// if any. A lease toward it that walks spends an [`OPEN_WALKS`] token.
+    pub(super) continues: Option<block::Hash>,
     pub(super) following: bool,
     pub(super) count: u32,
     pub(super) schema: AuxSchema,
@@ -491,7 +504,8 @@ impl PublisherState {
     ///
     /// A job that leases from the `Open`'s locators spends an [`OPEN_WALKS`]
     /// token at `now`. Without one, its subscription waits until
-    /// [`Self::walk_due`], and another subscription may go first.
+    /// [`Self::walk_due`], and another subscription may go first. While the
+    /// meter owes a token, no page job starts before then either.
     pub(super) fn next_job<const HEADER_BYTES: usize>(
         &mut self,
         selected: Option<&EngineSnapshot>,
@@ -554,6 +568,13 @@ impl PublisherState {
                 if count == 0 && subscription.checked_tip == Some(tip.hash) {
                     continue;
                 }
+                // A check leases nothing.
+                if count > 0 {
+                    if let Err(due) = self.open_walks.paid_up(now) {
+                        self.walk_due = Some(self.walk_due.map_or(due, |held| held.min(due)));
+                        continue;
+                    }
+                }
                 Job {
                     key,
                     id,
@@ -563,6 +584,7 @@ impl PublisherState {
                     parent: Some(last),
                     probe: false,
                     pin: subscription.pin.filter(|pin| count > 0 && *pin != tip),
+                    continues: subscription.pin.map(|pin| pin.hash),
                     following: true,
                     count,
                     schema,
@@ -574,11 +596,13 @@ impl PublisherState {
                 }
                 let target = subscription.fixed.target;
                 let last = subscription.position.last();
-                if last.is_none() {
-                    if let Err(due) = self.open_walks.take(now) {
-                        self.walk_due = Some(due);
-                        continue;
-                    }
+                let metered = match last {
+                    None => self.open_walks.take(now),
+                    Some(_) => self.open_walks.paid_up(now),
+                };
+                if let Err(due) = metered {
+                    self.walk_due = Some(self.walk_due.map_or(due, |held| held.min(due)));
+                    continue;
                 }
                 Job {
                     key,
@@ -596,6 +620,7 @@ impl PublisherState {
                         && selected
                             .is_some_and(|selected| selected.frontiers.header_best.hash != target),
                     pin: None,
+                    continues: last.map(|_| target),
                     following: false,
                     count,
                     schema,

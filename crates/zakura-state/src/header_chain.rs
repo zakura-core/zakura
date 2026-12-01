@@ -39,6 +39,9 @@ pub struct RetainedPathLease {
     pub scope: HeaderWorkAuthority,
     /// Bounded inactivity deadline.
     pub idle_deadline: Instant,
+    /// Whether acquisition walked the target's ancestry to a locator, instead of
+    /// continuing a path the peer's last read left cached.
+    pub walked: bool,
 }
 
 /// Result of attempting to acquire an exact retained target path.

@@ -30,7 +30,10 @@
 //! [`Port::selected_chain_contains`], which walks nothing and takes no lease.
 //! Local failures wait for an update, a selected-chain change, or a capacity
 //! release, never for a timer. The one timer is the walk meter's: a job that
-//! would lease from an `Open`'s locators waits for its token.
+//! would lease from an `Open`'s locators waits for its token. State's cache is
+//! shared by every peer, so peers that take turns can evict each other's
+//! paths. A lease that walks when it should have continued spends the meter
+//! after the walk, and a page job waits while the meter owes a token.
 //!
 //! [`PublisherState`] holds the subscription policy, which runs without a
 //! runtime and holds only values. This module holds the resources: the lock,
@@ -580,7 +583,7 @@ impl Publisher {
                 .session_cancel(&life.peer, life.session_id, cancel.clone());
         }
         let shared = Arc::new(Mutex::new(sim_chain!(
-            PublisherOwner::new(limits).with_open_walks(open_walks) => observed_by((tap, life.clone()))
+            PublisherOwner::new(limits).with_open_walks(open_walks.clone()) => observed_by((tap, life.clone()))
         )));
         let wake = Arc::new(Notify::new());
         // One panic ends the task, so the channel never needs more room.
@@ -594,6 +597,7 @@ impl Publisher {
                     port,
                     push,
                     owner,
+                    open_walks,
                     panics,
                     #[cfg(any(test, zakura_sim))]
                     life,
@@ -654,6 +658,9 @@ struct Task {
     port: Arc<dyn Port>,
     push: Push,
     owner: LeaseOwner,
+    /// The connection's walk meter, which page jobs charge for walks that
+    /// should have continued a cached path.
+    open_walks: SharedBucket,
     /// Page jobs report a panic here, even after their page was abandoned.
     panics: mpsc::Sender<Box<dyn Any + Send>>,
     /// Where the task reports its start and end, if anywhere.
@@ -969,6 +976,7 @@ fn start_page<'a, const HEADER_BYTES: usize>(
     let port = task.port.clone();
     let check_port = task.port.clone();
     let panics = task.panics.clone();
+    let open_walks = task.open_walks.clone();
     let owner = task.owner;
     let id = job.id;
     let following = job.following;
@@ -990,7 +998,7 @@ fn start_page<'a, const HEADER_BYTES: usize>(
             Admission::Page(push.acquire(bytes).await)
         };
         let running = zakura_rt::task::spawn_named("header_sync_page_job", async move {
-            let job = AssertUnwindSafe(run_job::<HEADER_BYTES>(&*port, owner, &job));
+            let job = AssertUnwindSafe(run_job::<HEADER_BYTES>(&*port, owner, &open_walks, &job));
             match job.catch_unwind().await {
                 Ok(output) => Some((output, permit)),
                 // The permit drops once the job has ended, panic or not.
@@ -1078,9 +1086,12 @@ async fn still_selected(
 }
 
 /// Read one page, or decide the subscription's outcome, through `port`.
+/// A lease toward the path the job [`continues`](Job::continues) that walked
+/// instead charges `open_walks`, whatever the job does next.
 async fn run_job<const HEADER_BYTES: usize>(
     port: &dyn Port,
     owner: LeaseOwner,
+    open_walks: &SharedBucket,
     job: &Job,
 ) -> Result<EncodedPage, Refusal> {
     if job.count == 0 {
@@ -1125,6 +1136,9 @@ async fn run_job<const HEADER_BYTES: usize>(
             Ok(AcquirePathReply::Busy) => return Err(refused(LeaseRefused::Busy)),
             Err(error) => return Err(port_failure(job.id, "acquire", &error).into()),
         };
+        if path.walked && job.continues == Some(lease_target) {
+            open_walks.charge(Instant::now());
+        }
         if let Some(output) = on_lease_acquired(job.parent, path.common_ancestor, path.target) {
             release(port, job.id, path).await;
             return Err(output.into());

@@ -43,6 +43,10 @@ const HB: usize = REGTEST_HEADER_BYTES;
 /// How long the paused clock runs before a receive counts as quiet.
 const QUIET: Duration = Duration::from_secs(1);
 
+/// The most continuations [`Store`] keeps, as state's
+/// `MAX_RETAINED_PATH_LEASES`.
+const MAX_CONTINUATIONS: usize = 16;
+
 /// Three headers per page, and bytes for two schema-1 entries, so pages
 /// split by count without records and by bytes with them.
 fn limits() -> PageLimits {
@@ -72,9 +76,11 @@ fn serve_limits() -> ServeLimits {
 /// until the first ends, and keeps a continuation after each partial read,
 /// which a later lease toward the same target from the last header read
 /// reuses without walking the ancestry. A peer keeps at most two, one per
-/// subscription, and a third evicts its oldest. It indexes the selected chain by
-/// height, as state's selected projection and finalized index do, so a
-/// membership query walks nothing and outlives a header removed from the tree.
+/// subscription, and a third evicts its oldest. The store keeps at most
+/// [`MAX_CONTINUATIONS`], and one more evicts the oldest. It indexes the
+/// selected chain by height, as state's selected projection and finalized
+/// index do, so a membership query walks nothing and outlives a header
+/// removed from the tree.
 #[derive(Default)]
 struct Store {
     tree: HeaderTree,
@@ -134,6 +140,7 @@ impl Store {
                     && continued == target.hash
                     && request.locator_hashes == [last.hash]
             });
+        let walked = continued.is_none();
         let current = match continued {
             Some(index) => self.continuations.remove(index).2,
             None => {
@@ -166,6 +173,7 @@ impl Store {
                 current,
                 target,
                 request.scope,
+                walked,
             ),
         )))
     }
@@ -258,6 +266,8 @@ impl Store {
                     .position(|&(cached, ..)| cached == peer)
                     .expect("the peer holds two");
                 self.continuations.remove(oldest);
+            } else if self.continuations.len() >= MAX_CONTINUATIONS {
+                self.continuations.remove(0);
             }
             self.continuations.push((
                 peer,
@@ -2434,6 +2444,79 @@ async fn two_subscriptions_taking_turns_walk_only_at_their_opens() {
     let store = port.store();
     // Each `Open` walks the 50 headers below the target once.
     assert_eq!((store.walks, store.walk_steps), (2, 100));
+}
+
+/// One more connection than state caches paths for, each with one
+/// subscription on one-header pages. Each page evicts the path another
+/// connection's next page would continue, so every page walks. A walk that
+/// a page expected to continue spends its connection's walk meter, so each
+/// connection walks at most its burst, one owed walk, and a walk per refill
+/// interval, and its pages still all arrive.
+#[tokio::test(start_paused = true)]
+async fn connections_that_evict_each_others_paths_spend_the_walk_meter() {
+    use super::state::OPEN_WALKS;
+
+    const CONNECTIONS: u8 = 17;
+    const PAGES: u32 = 20;
+    const REFILLS: u32 = 4;
+    let port = FakePort::new(Semaphore::MAX_PERMITS);
+    let chain = port.grow(50);
+    let capacity = ServeCapacity::new("header_sync_v9", &SUBSCRIBE_HEADERS, serve_limits())
+        .expect("the test budgets are valid");
+    let one_header = PageLimits {
+        max_headers: 1,
+        ..limits()
+    };
+    let open = SubscribeHeaders {
+        operation: Operation::Open,
+        subscription_id: 1,
+        update_sequence: 0,
+        initial_target_tip_hash: chain[49].hash,
+        acknowledged: Cursor {
+            height: port.genesis.height,
+            hash: port.genesis.hash,
+            headers: 0,
+            bytes: 0,
+        },
+        locator_hashes: vec![port.genesis.hash],
+        added_credit: Credit {
+            objects: PAGES,
+            ..credit()
+        },
+        tree_aux_schema: AuxSchema::None,
+    };
+    let mut sessions = Vec::new();
+    let mut readers = Vec::new();
+    for n in 1..=CONNECTIONS {
+        let (publisher, mut recv, cancel, _task) =
+            session_advertising(&port, &capacity, &peer(n), 1, 64, one_header);
+        assert_eq!(publisher.apply(&open).await, Ok(Applied::Live));
+        readers.push(tokio::spawn(async move {
+            let mut pages = 0;
+            while recv.recv().await.is_some() {
+                pages += 1;
+            }
+            pages
+        }));
+        sessions.push((publisher, cancel));
+    }
+    tokio::time::sleep(OPEN_WALKS.refill_interval * REFILLS).await;
+    let walks = port.store().walks;
+    let allowed = usize::from(CONNECTIONS)
+        * usize::try_from(OPEN_WALKS.capacity + 1 + REFILLS).expect("a small count fits");
+    assert!(
+        walks <= allowed,
+        "{walks} walks, over the meter's {allowed}"
+    );
+    // The meter delays the pages, and they all still arrive.
+    tokio::time::sleep(OPEN_WALKS.refill_interval * PAGES).await;
+    for (_, cancel) in &sessions {
+        cancel.cancel();
+    }
+    drop(sessions);
+    for reader in readers {
+        assert_eq!(reader.await.expect("the reader ends"), PAGES);
+    }
 }
 
 /// A capacity refusal waits for its release signal, and a lost lease is

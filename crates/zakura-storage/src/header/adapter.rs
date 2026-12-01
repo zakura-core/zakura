@@ -499,6 +499,7 @@ impl EnginePort {
             spec.target,
             spec.scope,
         );
+        let walked = continued_from.is_none();
         match leases.commit(peer, spec, now, continued_from) {
             Some(lease_id) => {
                 AcquirePathReply::Acquired(Box::new(RetainedHeaderPath::from_adapter(
@@ -509,6 +510,7 @@ impl EnginePort {
                     common_ancestor,
                     target,
                     scope,
+                    walked,
                 )))
             }
             None => AcquirePathReply::Busy,

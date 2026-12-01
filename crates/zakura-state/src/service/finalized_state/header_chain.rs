@@ -1045,7 +1045,8 @@ struct CanonicalHeaderPathCursor {
 }
 
 impl CanonicalHeaderPathCursor {
-    fn lease(&self) -> RetainedPathLease {
+    /// The lease this cursor backs, reporting whether its acquisition `walked`.
+    fn lease(&self, walked: bool) -> RetainedPathLease {
         RetainedPathLease {
             lease_id: self.lease_id,
             peer: self.peer,
@@ -1054,6 +1055,7 @@ impl CanonicalHeaderPathCursor {
             common_ancestor: self.common_ancestor,
             scope: self.scope,
             idle_deadline: self.idle_deadline,
+            walked,
         }
     }
 }
@@ -1068,6 +1070,8 @@ struct RetainedPathLeaseSpec {
     position: CanonicalHeaderPathPosition,
     retained_path: Arc<[block::Hash]>,
     capacity: RetainedPathCapacity,
+    /// Whether the path came from an ancestry walk rather than a cached cursor.
+    walked: bool,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -1329,7 +1333,7 @@ impl RetainedPathLeaseRegistry {
             idle_deadline: now + RETAINED_PATH_LEASE_IDLE,
             capacity: spec.capacity,
         };
-        let lease = cursor.lease();
+        let lease = cursor.lease(spec.walked);
         self.by_peer.insert(spec.peer, cursor);
         RetainedPathLeaseOutcome::Acquired(Box::new(lease))
     }
@@ -2381,6 +2385,7 @@ impl HeaderChainReader {
                     position: cursor.position,
                     retained_path: cursor.retained_path,
                     capacity,
+                    walked: false,
                 },
             );
         }
@@ -2472,6 +2477,7 @@ impl HeaderChainReader {
                 position,
                 retained_path,
                 capacity,
+                walked: true,
             },
         )
     }

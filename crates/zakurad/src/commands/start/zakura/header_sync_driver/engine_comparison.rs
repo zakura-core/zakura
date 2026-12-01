@@ -767,7 +767,7 @@ async fn adapter_deadlines_match_the_contract() {
         header_generation: zakura_header_chain::HeaderGeneration::new(1),
         branch: zakura_header_chain::BranchId::new(anchor.hash, anchor.hash),
     };
-    let path = RetainedHeaderPath::from_adapter(&key, 1, peer(1), 1, anchor, anchor, scope);
+    let path = RetainedHeaderPath::from_adapter(&key, 1, peer(1), 1, anchor, anchor, scope, true);
     let permit = LocatorReadPermit::new(
         Arc::new(tokio::sync::Semaphore::new(1))
             .try_acquire_owned()

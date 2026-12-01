@@ -93,11 +93,15 @@ pub struct RetainedHeaderPath {
     pub target: Frontier,
     /// Original request scope, retained for correlation across local head updates.
     pub scope: HeaderWorkAuthority,
+    /// Whether the acquisition walked the target's ancestry to a locator,
+    /// instead of continuing a path the requester's last read left cached.
+    pub walked: bool,
 }
 
 impl RetainedHeaderPath {
     /// Construct a retained path in a state adapter.
     #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
     pub fn from_adapter(
         adapter_key: &AdapterKey,
         adapter_id: u64,
@@ -106,6 +110,7 @@ impl RetainedHeaderPath {
         common_ancestor: Frontier,
         target: Frontier,
         scope: HeaderWorkAuthority,
+        walked: bool,
     ) -> Self {
         Self {
             adapter_seal: adapter_key.0.clone(),
@@ -115,6 +120,7 @@ impl RetainedHeaderPath {
             common_ancestor,
             target,
             scope,
+            walked,
         }
     }
 
@@ -144,6 +150,7 @@ impl fmt::Debug for RetainedHeaderPath {
             .field("common_ancestor", &self.common_ancestor)
             .field("target", &self.target)
             .field("scope", &self.scope)
+            .field("walked", &self.walked)
             .finish()
     }
 }
@@ -157,6 +164,7 @@ impl PartialEq for RetainedHeaderPath {
             && self.common_ancestor == other.common_ancestor
             && self.target == other.target
             && self.scope == other.scope
+            && self.walked == other.walked
     }
 }
 
@@ -881,6 +889,7 @@ mod tests {
             common_ancestor,
             target,
             scope,
+            false,
         );
 
         assert_eq!(

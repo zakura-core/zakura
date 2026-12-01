@@ -135,6 +135,7 @@ fn continuation_cache_matches_session_target_and_first_locator() {
         else {
             panic!("a mismatched cache entry must fall back to normal acquisition");
         };
+        assert!(first.walked && next.walked, "a mismatch walks");
         assert_eq!(next.common_ancestor.hash, ancestor);
         let fresh = runtime
             .leases
@@ -161,14 +162,16 @@ fn subscriptions_taking_turns_each_continue_their_own_path() {
     let source = SourceId::from_digest([0xd6; 32]);
     let target = path[5].hash;
     let scope = HeaderWorkAuthority::for_target(&runtime.publisher().snapshot(), target);
-    // Leases a one-header page after `after` and returns the path index it used.
-    let page = |after: block::Hash| {
+    // Leases a one-header page after `after`, checks whether the lease
+    // `walks`, and returns the path index it used.
+    let page = |after: block::Hash, walks: bool| {
         let RetainedPathLeaseOutcome::Acquired(lease) = reader
             .acquire_retained_path(source, 7, target, &[after], scope)
             .unwrap()
         else {
             panic!("each page has capacity");
         };
+        assert_eq!(lease.walked, walks);
         let index = runtime
             .leases
             .lock()
@@ -185,11 +188,11 @@ fn subscriptions_taking_turns_each_continue_their_own_path() {
         index
     };
     // Both walk from one locator, so their cursors match the same request.
-    let first = page(path[2].hash);
-    let second = page(path[2].hash);
+    let first = page(path[2].hash, true);
+    let second = page(path[2].hash, true);
     for after in [path[3].hash, path[4].hash] {
-        assert!(Arc::ptr_eq(&first, &page(after)));
-        assert!(Arc::ptr_eq(&second, &page(after)));
+        assert!(Arc::ptr_eq(&first, &page(after, false)));
+        assert!(Arc::ptr_eq(&second, &page(after, false)));
     }
 }
 
@@ -3039,6 +3042,7 @@ fn retained_path_rejects_a_target_pruned_before_lease_commit_or_page_capture() {
         position: cursor.position,
         retained_path: cursor.retained_path.clone(),
         capacity,
+        walked: false,
     };
 
     let mut parent = path[2].clone();
@@ -3362,6 +3366,7 @@ fn reservation_commit_keeps_the_waiter_until_exact_release_or_expiry() {
                 position: CanonicalHeaderPathPosition::Complete,
                 capacity,
                 retained_path: Arc::from([]),
+                walked: true,
             },
             now,
         ) else {

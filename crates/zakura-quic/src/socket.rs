@@ -7,7 +7,7 @@
 //! production pair. A simulation injects its own through
 //! [`crate::QuicEndpoint::bind_with`], and those never touch the OS.
 //!
-//! On Linux, sends and receives go through `sendmsg`/`recvmsg` with
+//! On Linux, sends go through `sendmsg` and receives through `recvmmsg`, with
 //! generic segmentation offload (`UDP_SEGMENT`), generic receive offload
 //! (`UDP_GRO`), packet info for wildcard binds and the don't-fragment option
 //! that path MTU discovery needs. Other platforms use tokio's plain
@@ -221,6 +221,37 @@ pub trait UdpIo: fmt::Debug + Send + Sync + 'static {
     /// `WouldBlock` once the queue is empty.
     fn try_recv(&self, buf: &mut [u8]) -> io::Result<Option<RecvMeta>>;
 
+    /// The most messages one [`try_recv_batch`](Self::try_recv_batch) call
+    /// fills. The endpoint keeps this many receive buffers.
+    const RECV_BATCH: usize = 1;
+
+    /// Receives up to one datagram or GRO batch into each of `bufs`, and
+    /// writes what [`try_recv`](Self::try_recv) would return for it to the
+    /// matching slot of `metas`. Returns how many slots it filled.
+    ///
+    /// It fails only when the first receive fails, with `WouldBlock` once the
+    /// queue is empty. A later error ends the batch early, and the next call
+    /// reports it if it persists. The default calls `try_recv` once per
+    /// buffer.
+    fn try_recv_batch(
+        &self,
+        bufs: &mut [Vec<u8>],
+        metas: &mut [Option<RecvMeta>],
+    ) -> io::Result<usize> {
+        let mut filled = 0;
+        for (buf, meta) in bufs.iter_mut().zip(metas.iter_mut()) {
+            match self.try_recv(buf) {
+                Ok(received) => {
+                    *meta = received;
+                    filled += 1;
+                }
+                Err(error) if filled == 0 => return Err(error),
+                Err(_) => break,
+            }
+        }
+        Ok(filled)
+    }
+
     /// Sends one transmit. A datagram the network can't take is dropped
     /// rather than reported, because QUIC recovers from loss.
     fn try_send(&self, transmit: &Transmit, contents: &[u8]) -> io::Result<()>;
@@ -383,6 +414,21 @@ impl TokioUdpIo {
     }
 }
 
+#[cfg(test)]
+impl TokioUdpIo {
+    /// Takes the failure [`test_hooks::RECV_FAIL_PORT`] injects for this
+    /// socket's port.
+    fn injected_recv_failure(&self) -> Option<io::Error> {
+        let port = test_hooks::RECV_FAIL_PORT.load(Ordering::Relaxed);
+        (port != 0
+            && self.socket.local_addr().map(|a| a.port()).ok() == Some(port)
+            && test_hooks::RECV_FAIL_PORT
+                .compare_exchange(port, 0, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok())
+        .then(|| io::Error::other("injected socket failure"))
+    }
+}
+
 impl UdpIo for TokioUdpIo {
     /// Waits on tokio's readiness for the socket.
     async fn readable(&self) -> io::Result<()> {
@@ -394,20 +440,32 @@ impl UdpIo for TokioUdpIo {
         self.socket.writable().await
     }
 
+    /// `recvmmsg` returns up to 32 messages per call on Linux.
+    #[cfg(target_os = "linux")]
+    const RECV_BATCH: usize = linux::RECV_BATCH;
+
+    /// Receives through one `recvmmsg` call with GRO and packet info.
+    #[cfg(target_os = "linux")]
+    fn try_recv_batch(
+        &self,
+        bufs: &mut [Vec<u8>],
+        metas: &mut [Option<RecvMeta>],
+    ) -> io::Result<usize> {
+        #[cfg(test)]
+        if let Some(error) = self.injected_recv_failure() {
+            return Err(error);
+        }
+        self.socket.try_io(tokio::io::Interest::READABLE, || {
+            linux::recv_batch(&self.socket, bufs, metas, self.gro)
+        })
+    }
+
     /// Receives through `recvmsg` with GRO and packet info on Linux, and
     /// `recv_from` elsewhere.
     fn try_recv(&self, buf: &mut [u8]) -> io::Result<Option<RecvMeta>> {
         #[cfg(test)]
-        {
-            let port = test_hooks::RECV_FAIL_PORT.load(Ordering::Relaxed);
-            if port != 0
-                && self.socket.local_addr().map(|a| a.port()).ok() == Some(port)
-                && test_hooks::RECV_FAIL_PORT
-                    .compare_exchange(port, 0, Ordering::Relaxed, Ordering::Relaxed)
-                    .is_ok()
-            {
-                return Err(io::Error::other("injected socket failure"));
-            }
+        if let Some(error) = self.injected_recv_failure() {
+            return Err(error);
         }
         #[cfg(target_os = "linux")]
         {
@@ -603,6 +661,7 @@ mod linux {
         io, mem,
         net::{IpAddr, Ipv4Addr, Ipv6Addr},
         os::fd::AsRawFd,
+        ptr,
         sync::OnceLock,
     };
 
@@ -613,6 +672,10 @@ mod linux {
 
     /// Control buffer size; GRO plus IPv6 packet info needs 64 bytes.
     const CONTROL_BYTES: usize = 128;
+
+    /// Messages one `recvmmsg` call reads. Matches the per-call datagram
+    /// count of the `quinn` crate's receive path.
+    pub(super) const RECV_BATCH: usize = 32;
 
     /// A control buffer aligned for `cmsghdr`.
     #[repr(C, align(8))]
@@ -772,28 +835,102 @@ mod linux {
         let Ok(len) = usize::try_from(received) else {
             return Err(io::Error::last_os_error());
         };
+        Ok(received_meta(&hdr, len, name, &control, gro))
+    }
+
+    /// Receives up to one datagram or GRO batch into each of `bufs` with one
+    /// `recvmmsg` call, and returns how many it received. Each message's
+    /// name, control buffer and header live on this stack frame; only the
+    /// payload buffers are the caller's.
+    pub(super) fn recv_batch(
+        socket: &tokio::net::UdpSocket,
+        bufs: &mut [Vec<u8>],
+        metas: &mut [Option<RecvMeta>],
+        gro: bool,
+    ) -> io::Result<usize> {
+        let count = bufs.len().min(metas.len()).min(RECV_BATCH);
+        let mut names: [SockAddrStorage; RECV_BATCH] =
+            std::array::from_fn(|_| SockAddrStorage::zeroed());
+        let mut controls: [Control; RECV_BATCH] =
+            std::array::from_fn(|_| Control([0; CONTROL_BYTES]));
+        let mut iovs: [libc::iovec; RECV_BATCH] = std::array::from_fn(|_| libc::iovec {
+            iov_base: ptr::null_mut(),
+            iov_len: 0,
+        });
+        let mut msgs: [libc::mmsghdr; RECV_BATCH] = std::array::from_fn(|_| libc::mmsghdr {
+            msg_hdr: zeroed(),
+            msg_len: 0,
+        });
+        for (i, buf) in bufs.iter_mut().take(count).enumerate() {
+            iovs[i] = libc::iovec {
+                iov_base: buf.as_mut_ptr().cast(),
+                iov_len: buf.len(),
+            };
+            let hdr = &mut msgs[i].msg_hdr;
+            hdr.msg_namelen = names[i].size_of();
+            hdr.msg_name = (&raw mut names[i]).cast();
+            hdr.msg_iov = &raw mut iovs[i];
+            hdr.msg_iovlen = 1;
+            hdr.msg_control = controls[i].0.as_mut_ptr().cast();
+            hdr.msg_controllen = CONTROL_BYTES as _;
+        }
+        // RECV_BATCH bounds `count`, so it fits in `c_uint`.
+        let vlen = count as libc::c_uint;
+        // SAFETY: the first `count` headers point at live names, control
+        // buffers and iovecs on this frame and at `count` live payload
+        // buffers of the lengths given, which nothing else borrows during
+        // the call. The kernel writes at most `vlen` headers.
+        let received = unsafe {
+            libc::recvmmsg(
+                socket.as_raw_fd(),
+                msgs.as_mut_ptr(),
+                vlen,
+                0,
+                ptr::null_mut(),
+            )
+        };
+        // A negative return is the only failure; others are message counts.
+        let Ok(received) = usize::try_from(received) else {
+            return Err(io::Error::last_os_error());
+        };
+        let received = received.min(count);
+        for (i, meta) in metas.iter_mut().take(received).enumerate() {
+            let name = mem::replace(&mut names[i], SockAddrStorage::zeroed());
+            // `msg_len` is a byte count no larger than the buffer, a `usize`.
+            let len = (msgs[i].msg_len as usize).min(bufs[i].len());
+            *meta = received_meta(&msgs[i].msg_hdr, len, name, &controls[i], gro);
+        }
+        Ok(received)
+    }
+
+    /// Turns a receive the kernel completed into its metadata, or `None` for
+    /// a datagram to drop.
+    fn received_meta(
+        hdr: &libc::msghdr,
+        len: usize,
+        name: SockAddrStorage,
+        control: &Control,
+        gro: bool,
+    ) -> Option<RecvMeta> {
         if hdr.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
             // A truncated datagram is corrupt, and without the GRO control
             // message the batch can't be split.
             metrics::counter!("zakura.quic.socket.recv_truncated").increment(1);
-            return Ok(None);
+            return None;
         }
         // SAFETY: the kernel initialized `msg_namelen` bytes of `name`, which
         // can't exceed the storage size passed in.
-        let remote = unsafe { SockAddr::new(name, hdr.msg_namelen) }.as_socket();
-        let Some(remote) = remote else {
-            return Ok(None);
-        };
+        let remote = unsafe { SockAddr::new(name, hdr.msg_namelen) }.as_socket()?;
         // glibc declares `msg_controllen` as `usize` and musl as `u32`; both fit.
         #[allow(clippy::unnecessary_cast)]
         let controllen = (hdr.msg_controllen as usize).min(CONTROL_BYTES);
         let (stride, dst_ip) = parse_control(&control.0[..controllen]);
-        Ok(Some(RecvMeta {
+        Some(RecvMeta {
             remote,
             len,
             stride: stride.filter(|_| gro).unwrap_or(len).clamp(1, len.max(1)),
             dst_ip,
-        }))
+        })
     }
 
     /// Reads the GRO segment size and the packet-info destination address.
@@ -1096,6 +1233,118 @@ mod tests {
             assert!(result.is_err_and(|error| is_eio(&error)));
         }
         assert!(gso.enabled());
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use std::{collections::VecDeque, net::SocketAddr};
+
+    use super::*;
+
+    /// A socket that replays scripted receive results.
+    #[derive(Debug, Default)]
+    struct Scripted {
+        results: Mutex<VecDeque<io::Result<Option<RecvMeta>>>>,
+    }
+
+    impl UdpIo for Scripted {
+        async fn readable(&self) -> io::Result<()> {
+            Ok(())
+        }
+
+        async fn writable(&self) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn try_recv(&self, _buf: &mut [u8]) -> io::Result<Option<RecvMeta>> {
+            self.results
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pop_front()
+                .unwrap_or_else(|| Err(io::ErrorKind::WouldBlock.into()))
+        }
+
+        fn try_send(&self, _transmit: &Transmit, _contents: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn gso(&self) -> bool {
+            false
+        }
+
+        fn mtud_allowed(&self) -> bool {
+            false
+        }
+    }
+
+    fn meta(port: u16) -> RecvMeta {
+        RecvMeta {
+            remote: SocketAddr::from(([192, 0, 2, 1], port)),
+            len: 1,
+            stride: 1,
+            dst_ip: None,
+        }
+    }
+
+    /// The default batch fills one slot per `try_recv`, keeps a malformed
+    /// datagram's `None`, fails only on the first receive and stops at the
+    /// first later error.
+    #[test]
+    fn the_default_batch_calls_try_recv_once_per_buffer() {
+        let socket = Scripted::default();
+        socket.results.lock().unwrap().extend([
+            Ok(Some(meta(1))),
+            Ok(None),
+            Ok(Some(meta(3))),
+            Err(io::ErrorKind::WouldBlock.into()),
+            Err(io::ErrorKind::ConnectionReset.into()),
+        ]);
+        let mut bufs = vec![vec![0; 8]; 4];
+        let mut metas = vec![None; 4];
+        assert_eq!(socket.try_recv_batch(&mut bufs, &mut metas).unwrap(), 3);
+        assert_eq!(metas[..3], [Some(meta(1)), None, Some(meta(3))]);
+        let error = socket.try_recv_batch(&mut bufs, &mut metas).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+        let error = socket.try_recv_batch(&mut bufs, &mut metas).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    }
+
+    /// SOCK-13: on Linux one `recvmmsg` call returns every queued datagram,
+    /// each in its own buffer with its own sender.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn one_receive_call_returns_many_datagrams() {
+        const COUNT: usize = 20;
+        let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver.set_nonblocking(true).unwrap();
+        let addr = receiver.local_addr().unwrap();
+        // Without GRO, so each datagram arrives as its own message.
+        let io = TokioUdpIo::new(receiver, false).unwrap();
+        let senders: Vec<_> = (0..2)
+            .map(|_| std::net::UdpSocket::bind("127.0.0.1:0").unwrap())
+            .collect();
+        for i in 0..COUNT {
+            // Payloads of different sizes, so a mixed-up buffer shows. `i`
+            // stays below COUNT, so it fits in a byte.
+            senders[i % 2]
+                .send_to(&vec![i as u8; 100 + i], addr)
+                .unwrap();
+        }
+        let mut bufs = vec![vec![0; RECV_BUFFER_BYTES]; TokioUdpIo::RECV_BATCH];
+        let mut metas = vec![None; TokioUdpIo::RECV_BATCH];
+        io.readable().await.unwrap();
+        let filled = io.try_recv_batch(&mut bufs, &mut metas).unwrap();
+        // Loopback queues each datagram before `send_to` returns.
+        assert_eq!(filled, COUNT);
+        for (i, (buf, meta)) in bufs.iter().zip(&metas).take(filled).enumerate() {
+            let meta = meta.expect("a well-formed datagram");
+            assert_eq!(meta.remote, senders[i % 2].local_addr().unwrap());
+            assert_eq!((meta.len, meta.stride), (100 + i, 100 + i));
+            assert!(buf[..meta.len].iter().all(|byte| usize::from(*byte) == i));
+        }
+        let error = io.try_recv_batch(&mut bufs, &mut metas).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
     }
 }
 

@@ -11,7 +11,9 @@
 use std::time::Duration;
 
 use zakura_chain::transaction::{UnminedTx, UnminedTxId};
-use zakura_node_services::mempool::port::{ChainTip, Change, RejectionScope, ReservationId};
+use zakura_node_services::mempool::port::{
+    ChainTip, Change, RejectionScope, RemovalReason, ReservationId,
+};
 use zakura_rt::collections::{HashMap, HashSet};
 
 use super::{
@@ -426,10 +428,11 @@ impl PeerMachine {
         let announced = self.state.announced.is_sent(&id);
         let servable =
             announced && pool.holds(&id) && size.is_some_and(|size| size <= hello.max_tx_bytes);
-        if !servable && announced {
-            // The answer withdraws the advert the peer asked from, so a later
-            // admission is announced again. A queued one, of a later
-            // admission, has not reached the peer yet and stays.
+        if !servable && (announced || self.state.announced.is_parked(&id)) {
+            // The answer withdraws the advert the peer asked from, sent or
+            // parked by a reset, so a later admission is announced again. A
+            // queued one, of a later admission, has not reached the peer yet
+            // and stays.
             self.state.announced.remove(&id);
         }
         let session = self.session;
@@ -860,6 +863,7 @@ impl PeerMachine {
             return;
         }
         let rank = shared.reactor.rank(session);
+        let mut reset = false;
         for logged in batch {
             let (seq, short) = (logged.seq, logged.short);
             if seq <= self.state.cursor {
@@ -874,6 +878,9 @@ impl PeerMachine {
                         // `NotFound` counts the advert's delay from now.
                         request.admission_seen.get_or_insert(self.now);
                     }
+                    // A re-admission ends a reset's parking: the advert the
+                    // peer already has stands again below, or goes.
+                    let parked = state.announced.unpark(&id);
                     // Only an id's last change in the batch decides an
                     // advert, so an addition the batch also removes and
                     // adds again is announced once. Every session reads
@@ -888,7 +895,9 @@ impl PeerMachine {
                     {
                         continue;
                     }
-                    if shared.fan_out.at_once(rank, size) {
+                    if parked {
+                        state.announced.insert_sent(id, seq);
+                    } else if shared.fan_out.at_once(rank, size) {
                         state.announced.insert(id, seq);
                         shared.effects.push(RelayEffect::Advert { session, id });
                     } else {
@@ -900,6 +909,18 @@ impl PeerMachine {
                         self.held_due = Some(self.held_due.map_or(due, |held| held.min(due)));
                     }
                 }
+                Change::Removed {
+                    id,
+                    reason: RemovalReason::Reset,
+                } => {
+                    // Parking lasts until the next reset, so the parked
+                    // adverts stay within one pool's worth.
+                    if !reset {
+                        self.state.announced.clear_parked();
+                        reset = true;
+                    }
+                    self.state.reset(id, seq);
+                }
                 Change::Removed { id, .. } => self.state.forget(id, short, seq),
                 Change::Refused(_) => {}
             }
@@ -909,7 +930,8 @@ impl PeerMachine {
 
     /// A session with the go that lost its place in the log rebuilds from
     /// the snapshot. An advert it sent still stands for an id the pool
-    /// holds, and a held one keeps its deadline. What it finds follows the
+    /// holds, and a held one keeps its deadline. A parked one goes, since a
+    /// snapshot cannot show a reset. What it finds follows the
     /// same fan-out as a read: at once inside the id's window, after the
     /// advert delay outside it. The skip set is not pruned.
     fn rebuild(&mut self, shared: &mut Shared, pool: &dyn PoolView) {
@@ -921,6 +943,7 @@ impl PeerMachine {
         let last_seq = pool.last_seq();
         let state = &mut self.state;
         state.announced.retain(|id, _| pool.holds(id));
+        state.announced.clear_parked();
         state.held.retain(|id| pool.holds(id));
         if pool.live() {
             for id in pool.ids() {
@@ -1096,6 +1119,7 @@ impl PeerMachine {
         // snapshot, as a resync does.
         let state = &mut self.state;
         state.announced.retain(|id, _| pool.holds(id));
+        state.announced.clear_parked();
         state.held.retain(|id| pool.holds(id));
         state.cursor = seq;
         if pool.live() {

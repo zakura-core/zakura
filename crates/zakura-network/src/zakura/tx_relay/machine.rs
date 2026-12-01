@@ -193,10 +193,16 @@
 //!   body, which costs that peer one advert and nobody else anything.
 //! - **An advert stands until the session answers `NotFound` for it or
 //!   reads the id's removal,** and a re-admission after either is announced
-//!   afresh. A session that falls off the change log cannot see removals,
-//!   since a snapshot cannot show whether an id left and came back, so it
-//!   keeps its adverts for visible ids and its held deadlines, and
-//!   announces what it finds with the usual window and delay. An advert's
+//!   afresh. A reset's removal is no removal for the peer, which keeps what
+//!   it had: a sent advert parks, unserved, until the session reads the
+//!   re-admission, which restores it without a second advert, and the skip
+//!   set stays. A queued or held advert goes, so the re-admission announces
+//!   it. A `NotFound` answer meanwhile withdraws a parked advert, and the
+//!   next reset drops what is still parked. A session that falls off the
+//!   change log cannot see removals, since a snapshot cannot show whether
+//!   an id left and came back, so it keeps its adverts for visible ids and
+//!   its held deadlines, drops its parked ones, and announces what it finds
+//!   with the usual window and delay. An advert's
 //!   delay counts from the first admission the session saw: one held
 //!   across a removal and re-admission it has not read yet can fire on the
 //!   earlier schedule. That moves one advert earlier, never later.
@@ -2023,6 +2029,12 @@ impl RelayMachine {
             for (id, _) in state.announced.iter() {
                 assert!(self.pool.holds(id), "relay/advert-of-a-pooled-id");
                 assert!(!busy(id), "relay/no-advert-of-an-id-in-flight");
+            }
+            for id in state.announced.parked() {
+                assert!(
+                    !self.pool.holds(id),
+                    "relay/parked-advert-of-an-unpooled-id"
+                );
             }
             for (id, _) in state.held.iter() {
                 let pooled = self.pool.holds(&id) && !busy(&id);

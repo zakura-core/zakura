@@ -99,7 +99,8 @@ pub(crate) struct PeerState {
     pub(crate) submissions: Submissions,
     /// Ids this node announced to it and has not seen leave the pool, with
     /// the change-log position it announced them at, and which of them are
-    /// still queued for a `Have`. Full ids.
+    /// still queued for a `Have`, and the sent ones a reset parked. Full
+    /// ids.
     pub(crate) announced: Announced,
     /// The short ids of what it announced to us or supplied, oldest first,
     /// with the change-log position when it did, to skip adverts. A removal
@@ -256,6 +257,22 @@ impl PeerState {
         self.held.remove(id);
     }
 
+    /// `id` left the pool at change-log position `seq` for a reset, which
+    /// verifies it again. The peer still has what it had, so the reset
+    /// withdraws only what has not reached it: a sent advert parks until
+    /// the re-admission and the skip set stays, while a queued or held
+    /// advert goes. An outstanding request forgets when it saw the old
+    /// admission.
+    pub(crate) fn reset(&mut self, id: UnminedTxId, seq: u64) {
+        if self.announced.get(&id).is_some_and(|at| *at < seq) {
+            self.announced.park(&id);
+        }
+        if let Some(request) = self.requests.get_mut(&id) {
+            request.admission_seen = None;
+        }
+        self.held.remove(id);
+    }
+
     /// The announced bytes of what it is asked for or reserving.
     pub(crate) fn asked_bytes(&self) -> u64 {
         let requested = self.requests.values().map(|request| request.size);
@@ -338,10 +355,16 @@ pub(crate) fn max_span() -> Duration {
 /// [`Announced::take`] puts it in a frame. Only a sent id is served. Every
 /// change to the set goes through here, so a queued id leaves the queue
 /// exactly when it stops being announced.
+///
+/// A reset parks a sent announcement while the pool verifies its id again.
+/// The id is out of the pool then, so a parked one is not served. Reading
+/// the re-admission either restores it as sent or drops it, and the next
+/// reset drops the ones that never came back.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Announced {
     at: HashMap<UnminedTxId, u64>,
     queued: IndexSet<UnminedTxId>,
+    parked: HashSet<UnminedTxId>,
 }
 
 impl Announced {
@@ -361,14 +384,53 @@ impl Announced {
         self.queued.insert(id);
     }
 
-    /// Withdraws `id`'s announcement, sent or not.
+    /// Withdraws `id`'s announcement, sent, queued or parked.
     pub(crate) fn remove(&mut self, id: &UnminedTxId) {
         if self.at.remove(id).is_some() {
             self.queued.shift_remove(id);
         }
+        self.parked.remove(id);
     }
 
-    /// Keeps only the announcements `keep` accepts.
+    /// Parks `id`'s announcement if it was sent, and withdraws it if it is
+    /// still queued.
+    pub(crate) fn park(&mut self, id: &UnminedTxId) {
+        let sent = self.is_sent(id);
+        self.remove(id);
+        if sent {
+            self.parked.insert(*id);
+        }
+    }
+
+    /// Whether a reset parked `id`'s sent announcement.
+    pub(crate) fn is_parked(&self, id: &UnminedTxId) -> bool {
+        self.parked.contains(id)
+    }
+
+    /// Takes `id` out of the parked announcements, and returns whether it
+    /// was there.
+    pub(crate) fn unpark(&mut self, id: &UnminedTxId) -> bool {
+        self.parked.remove(id)
+    }
+
+    /// Records `id` as announced at change-log position `seq` and already
+    /// sent, as a parked announcement is once its id is back.
+    pub(crate) fn insert_sent(&mut self, id: UnminedTxId, seq: u64) {
+        self.at.insert(id, seq);
+    }
+
+    /// Drops every parked announcement.
+    pub(crate) fn clear_parked(&mut self) {
+        self.parked.clear();
+    }
+
+    /// The parked announcements.
+    #[cfg(test)]
+    pub(crate) fn parked(&self) -> impl Iterator<Item = &UnminedTxId> {
+        self.parked.iter()
+    }
+
+    /// Keeps only the announcements `keep` accepts. Parked ones stay.
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&UnminedTxId, &mut u64) -> bool) {
         self.at.retain(|id, seq| keep(id, seq));
         let at = &self.at;

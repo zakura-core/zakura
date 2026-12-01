@@ -1459,9 +1459,9 @@ fn an_addition_removed_before_its_have_is_never_sent() {
 }
 
 /// An advert stands until the session reads the id's removal: a removal for
-/// any reason, a tip reset among them, withdraws it whether it was queued or
-/// sent, and a later admission is announced afresh to the peer that was
-/// told before.
+/// any reason withdraws it whether it was queued or sent, and a later
+/// admission is announced afresh to the peer that was told before. A tip
+/// reset parks a sent advert, and the peer's request meanwhile withdraws it.
 #[test]
 fn a_removal_withdraws_an_advert_and_a_readmission_is_announced_again() {
     for sent in [false, true] {
@@ -1488,6 +1488,53 @@ fn a_removal_withdraws_an_advert_and_a_readmission_is_announced_again() {
             assert_eq!(bench.effects, vec![answer(session, id, true)], "{case}");
         }
     }
+}
+
+/// A reset is no removal for the peer, which keeps what it had. An advert
+/// it was sent comes back with the re-admission without a second advert,
+/// and its request is served. A peer that announced an id is not told it.
+/// Only an advert still queued at the reset is announced again.
+#[test]
+fn a_reset_keeps_what_the_peer_has() {
+    let mut bench = Bench::new();
+    let (sent, told, queued) = (bench.id(0), bench.id(1), bench.id(2));
+    let (told_to, teller) = (bench.join(1), bench.join(2));
+    bench.add(&[sent]);
+    assert_eq!(bench.take_have(told_to, usize::MAX), vec![sent]);
+    assert_eq!(bench.take_have(teller, usize::MAX), vec![sent]);
+    bench.have(teller, &[told]);
+    bench.add(&[told]);
+    assert_eq!(bench.adverts(), vec![(told_to, told)]);
+    assert_eq!(bench.take_have(told_to, usize::MAX), vec![told]);
+    bench.add(&[queued]);
+
+    bench.new_tip(true);
+    bench.add(&[sent, told, queued]);
+    let mut adverts = bench.adverts();
+    adverts.sort_by_key(|(session, _)| *session);
+    assert_eq!(adverts, vec![(told_to, queued), (teller, queued)]);
+    for (session, id) in [(told_to, sent), (told_to, told), (teller, sent)] {
+        bench.get_txs(session, id);
+        assert_eq!(bench.effects, vec![answer(session, id, true)]);
+    }
+}
+
+/// A reset drops what an earlier reset parked, so an id the pool never
+/// verified again before the next reset is announced afresh once it is
+/// back.
+#[test]
+fn a_parked_advert_lasts_until_the_next_reset() {
+    let mut bench = Bench::new();
+    let (lost, kept) = (bench.id(0), bench.id(1));
+    let session = bench.join(1);
+    bench.add(&[lost, kept]);
+    assert_eq!(bench.take_have(session, usize::MAX), vec![lost, kept]);
+    bench.new_tip(true);
+    bench.add(&[kept]);
+    assert!(bench.adverts().is_empty());
+    bench.new_tip(true);
+    bench.add(&[lost, kept]);
+    assert_eq!(bench.adverts(), vec![(session, lost)]);
 }
 
 /// A peer's own `NotFound` withdraws what it told this node: an id it

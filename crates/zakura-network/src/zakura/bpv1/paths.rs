@@ -15,6 +15,9 @@ use zakura_rt::{collections::HashMap, time::Instant};
 
 use super::{peer::SLOW_X, wire::PROPAGATION_DEPTH};
 
+#[cfg(test)]
+mod tests;
+
 /// Fallback bandwidth (100 KB/s) used when no peer in the table has a measured
 /// bandwidth (`decision-3`).
 pub const DEFAULT_UNMEASURED_RATE_BPS: u64 = 100_000;
@@ -188,9 +191,9 @@ impl PeerPaths {
 
     /// Drops the path entry when a connection ends (`bpv1-65`).
     pub fn remove(&mut self, peer: &NodeId) -> bool {
-        self.samples.remove(peer);
+        let had_samples = self.samples.remove(peer).is_some();
         let removed = self.entries.remove(peer).is_some();
-        if removed {
+        if removed || had_samples {
             self.recompute_medians();
         }
         removed

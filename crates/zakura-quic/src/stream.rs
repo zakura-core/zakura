@@ -28,10 +28,11 @@ use crate::{
 /// round trip to the connection task and its own packet.
 pub(crate) const WRITE_AHEAD_BYTES: usize = 64 * 1024;
 
-/// The least `read` and `read_exact` ask the connection task for (DRV-4).
-/// A small frame then costs one request, and a stream pins at most this much
-/// data its application hasn't asked for.
-pub(crate) const READ_AHEAD_BYTES: usize = 4 * 1024;
+/// The least `read` and `read_exact` ask the connection task for (DRV-6).
+/// Every small frame that fits costs no request of its own, and a stream pins
+/// at most this much data its application hasn't asked for. 64 KiB holds a
+/// run of `Have` frames or the tail of a BPv1 part.
+pub(crate) const READ_AHEAD_BYTES: usize = 64 * 1024;
 
 type WriteReply = oneshot::Receiver<Result<(), WriteError>>;
 

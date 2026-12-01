@@ -65,11 +65,13 @@ use crate::zakura::{
 ///
 /// The token also pays for the first following run, which walks from the
 /// selected tip down to the target. When the first page reaches the target
-/// and the selected tip the job read is at most one page above it, each of
-/// those walks takes at most one step per header of that page, so the page
-/// pays for both and the job's token comes back when the page is sent. A
-/// subscriber that reopens a few headers behind each new tip, as the reactor
-/// does, keeps its tokens.
+/// and the selected tip the job read is at most one page above it, the
+/// `Open`'s walk and the walk down from that tip each take at most one step
+/// per header of that page, so the page pays for both and the job's token
+/// comes back when the page is sent. Headers the chain gains later lengthen
+/// the following walk, but the peer doesn't choose them. A subscriber that
+/// reopens a few headers behind each new tip, as the reactor does, keeps its
+/// tokens.
 ///
 /// A session holds one live subscription, so at most one `Open` waits, for
 /// at most one refill interval: far below a subscriber's 30 s request

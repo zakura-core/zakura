@@ -685,9 +685,11 @@ After the subscription reaches its target, its first following page walks again,
 tip down to the target. A page pays for itself in output bytes, but a walk deeper than its page does
 not. The publisher MAY meter `Open` walks per connection and hold an `Open` until the meter allows
 it. When the first page reaches the initial target and the selected tip is at most that page's
-length above the target, each of the two walks takes at most one step per header of that page. The
-publisher SHOULD then return the `Open`'s charge, so a subscriber that opens a new subscription a
-few headers behind each new tip does not drain the meter.
+length above the target, the `Open`'s walk and the walk down from that tip each take at most one
+step per header of that page. Headers the chain gains later lengthen the following walk, but the
+subscriber does not choose them. The publisher SHOULD then return the `Open`'s charge, so a
+subscriber that opens a new subscription a few headers behind each new tip does not drain the
+meter.
 
 `Open` MUST carry `1..=13` unique locator hashes. Its acknowledged cursor MUST be the start
 cursor. It MUST add nonzero header and byte credit. The byte credit MUST fit the fixed response

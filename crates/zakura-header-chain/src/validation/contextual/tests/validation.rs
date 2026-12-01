@@ -379,6 +379,51 @@ fn nu7_1_difficulty_vectors_match_expected_nbits() {
     }
 }
 
+/// Checks fixed `nBits` values, calculated independently, where the damped
+/// median timespan is clamped at the `PoWMaxAdjustUp` and `PoWMaxAdjustDown`
+/// bounds on both sides of NU7.1.
+#[test]
+fn nu7_1_difficulty_bounds_match_expected_nbits() {
+    const NU7: u32 = 100;
+    const NU7_1: u32 = 200;
+
+    let network = configured_nu7_1_testnet(NU7, NU7_1);
+    let candidate_time =
+        DateTime::from_timestamp(2_000_000_000, 0).expect("test timestamp is in range");
+
+    // Blocks 1 second apart are clamped at the lower bound, and blocks 10,000
+    // seconds apart at the upper bound. The targets have the means from
+    // `nu7_1_difficulty_vectors_match_expected_nbits`. At NU7.1 - 1, the
+    // 2,550-second timespan bounds are exactly 2,142 and 3,366 seconds. From
+    // NU7.1, the 2,560-second timespan bounds are 2,150.4 and 3,379.2 seconds,
+    // which floor to 2,150 and 3,379.
+    for (height, fast_bits, slow_bits) in [
+        (NU7_1 - 1, 0x1e0ac481, 0x1e10eba7),
+        (NU7_1, 0x1e0ac1a0, 0x1e10e7ad),
+        (NU7_1 + 1, 0x1e0ac1a0, 0x1e10e7ad),
+    ] {
+        for (spacing, expected_bits) in [(1, fast_bits), (10_000, slow_bits)] {
+            let mut context = nu7_vector_context(candidate_time, MAX_POW_ADJUSTMENT_BLOCK_SPAN);
+            for (offset, (_, time)) in (1..).zip(context.iter_mut()) {
+                *time = candidate_time - Duration::seconds(spacing * offset);
+            }
+            let actual = AdjustedDifficulty::new_from_header_time(
+                candidate_time,
+                block::Height(height - 1),
+                &network,
+                context,
+            )
+            .expect("the vector supplies the complete height-dependent context")
+            .expected_difficulty_threshold();
+            assert_eq!(
+                actual,
+                compact_vector_target(expected_bits),
+                "unexpected nBits at candidate height {height} with {spacing}-second spacing"
+            );
+        }
+    }
+}
+
 #[test]
 fn nu7_1_testnet_minimum_difficulty_gap_is_strictly_above_360_seconds() {
     // NU7.1 is above the Testnet minimum difficulty start height of 299,188, so

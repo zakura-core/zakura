@@ -3856,6 +3856,63 @@ fn plan_paths(peers: &[(NodeId, u64, u64)], rtt: Duration) -> PeerPaths {
     paths
 }
 
+/// Each neighbour's seeds take their stripes in turn, for any stripe
+/// count, and the leading stripe rotates across neighbours. The proposer's
+/// link once wrote every stripe-0 seed before the first stripe-1 seed, so
+/// receivers finished stripe 0 about 100 ms before stripe 1 on 8 MB blocks.
+#[test]
+fn queue_seeds_takes_stripes_in_turn_for_any_stripe_count() {
+    let local = node_id(1);
+    for (body_bytes, stripes) in [(64, 1), (200, 2), (480, 4), (1_000, 8)] {
+        let encoded = encode_body(&Profile::TINY, &vec![0x5A; body_bytes], 2).unwrap();
+        let coding = encoded.coding;
+        assert_eq!(coding.stripes, stripes, "{body_bytes} bytes");
+        let stripe = |index: u32| coding.split_index(index).unwrap().0;
+        let peers: Vec<NodeId> = (2..5).map(node_id).collect();
+        let plan = seed_plan(&coding, local, &peers, &PeerPaths::new(), false);
+        let outputs = queue_seeds(block::Hash([0x5A; 32]), &coding, &plan, &encoded.parts);
+        let mut multi_stripe = 0u32;
+        for (output, (peer, planned)) in outputs.iter().zip(by_peer(&plan.covering)) {
+            let ProposerOutput::QueueSeeds {
+                peer: queued_peer,
+                seeds,
+                ..
+            } = output
+            else {
+                unreachable!("queue_seeds emits QueueSeeds only");
+            };
+            assert_eq!(*queued_peer, peer);
+            let queued: Vec<u32> = seeds.iter().map(|seed| seed.part.index()).collect();
+
+            // Each stripe keeps its planned order. The turns start at the
+            // rotating lead, or the next stripe the neighbour holds.
+            let mut by_stripe: Vec<Vec<u32>> = vec![Vec::new(); stripes as usize];
+            for seed in &planned {
+                by_stripe[stripe(seed.index) as usize].push(seed.index);
+            }
+            let held = by_stripe.iter().filter(|s| !s.is_empty()).count();
+            let lead = if held > 1 {
+                multi_stripe += 1;
+                (multi_stripe - 1) % stripes
+            } else {
+                0
+            };
+            let mut expected = Vec::new();
+            for round in 0..by_stripe.iter().map(Vec::len).max().unwrap_or(0) {
+                for turn in 0..stripes {
+                    if let Some(&index) = by_stripe[((lead + turn) % stripes) as usize].get(round) {
+                        expected.push(index);
+                    }
+                }
+            }
+            assert_eq!(queued, expected, "{stripes} stripes");
+        }
+        if stripes > 1 {
+            assert!(multi_stripe > 1, "several neighbours hold several stripes");
+        }
+    }
+}
+
 /// decision-19 seed plan: deal-1 pushes every part once within the `n − k`
 /// cap, any one neighbour's loss leaves every stripe recoverable (bpv1-67),
 /// and no neighbour gets an index twice.

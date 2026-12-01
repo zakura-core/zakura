@@ -1474,7 +1474,10 @@ push. A direct copy can cross the holder push of the same part; the receiver
 drops the second copy as surplus.
 
 The proposer queues each neighbour's deal-1 and deal-2 seeds after its
-`HeaderMeta`. It releases that neighbour's direct copies once the
+`HeaderMeta`. A neighbour's seeds take their stripes in turn, each stripe in
+plan order, so no stripe waits for another to finish on the proposer's link.
+The leading stripe rotates across the neighbours that hold seeds of more than
+one stripe. It releases that neighbour's direct copies once the
 connection's data writer has nothing queued or in flight, so they follow the
 neighbour's own seeds and wait for no other connection. Each release takes up
 to `COPY_BATCH` copies behind one push-flagged `Have`. Before each copy the

@@ -15,7 +15,7 @@ use zakura_rt::{
 };
 
 use super::{
-    blocks::{ReleaseReason, MAX_PENDING_META_COUNT},
+    blocks::{ReleaseReason, DEFAULT_MAX_CONCURRENT_BLOCKS, MAX_PENDING_META_COUNT},
     close::{Bpv1CloseCause, Bpv1CloseRow},
     paths::{Arrival, RateSample},
     profile::{Coding, Profile, W2_MAX_HAVE_INDICES},
@@ -54,8 +54,19 @@ pub const DEFAULT_EARLY_AGE: Duration = Duration::from_secs(10);
 /// frames.
 pub const DEFAULT_EARLY_PEER_BYTES_CAP: usize = 2 * PART_RULE.payload.max();
 
-/// Control-stream early-record entry cap.
+/// Control-stream early-record entry cap. At the cap the oldest
+/// `StripeDone` leaves first, and a `BlockDone` leaves only for a newer one.
 pub const EARLY_CONTROL_CAP: usize = 64;
+
+/// Largest blocks of `Part`s and `Have` indices that a peer may send behind
+/// all the `HeaderMeta`s this session dropped, shared across those blocks
+/// (bpv1-21). An honest peer sends traffic only for its unretired blocks, at
+/// most its concurrent-block bound. Each height the table's `top` rises adds
+/// one largest block back, up to this bound. A node catching up retires
+/// nothing while it drops every tip block's metadata, but its `top` still
+/// follows the header tip, so it keeps its peers.
+// The default concurrent-block bound is 4, which fits in a `u32`.
+pub const DROPPED_META_ALLOWANCE_BLOCKS: u32 = DEFAULT_MAX_CONCURRENT_BLOCKS as u32;
 
 /// Session park cooldown on first stall (`30 s`, bpv1-58).
 pub const LIVENESS_COOLDOWN: Duration = Duration::from_secs(30);
@@ -121,6 +132,12 @@ pub struct PeerConfig {
     pub early_age: Duration,
 }
 
+/// The most traffic a session accepts behind the `HeaderMeta`s it dropped,
+/// in parts and in announced indices (bpv1-21).
+fn dropped_allowance_cap(profile: Profile) -> u32 {
+    DROPPED_META_ALLOWANCE_BLOCKS.saturating_mul(profile.max_total_parts())
+}
+
 impl PeerConfig {
     /// Production defaults for `profile`.
     pub const fn for_profile(profile: Profile) -> Self {
@@ -178,6 +195,10 @@ pub enum DropReason {
     LocalCapacity,
     /// Refused before proof because the block table no longer holds the block.
     NotAdmitted,
+    /// Arrived for a block whose `HeaderMeta` crossed but whose state this
+    /// session dropped: the table rejected the peer's copy, or evicted the
+    /// retired block (bpv1-14).
+    MetaDropped,
 }
 
 /// Block admitted locally in `BlockTable`; triggers `HeaderMeta` send (unless
@@ -328,7 +349,7 @@ pub enum PeerInput {
     /// Block admitted locally in `BlockTable`; triggers `HeaderMeta` send (unless
     /// the peer already sent it) and replays held early entries.
     BlockAdmitted(BlockAdmitted),
-    /// Inbound `HeaderMeta` decoded on the control stream.
+    /// Inbound `HeaderMeta` decoded on the data stream.
     RecvHeaderMeta {
         /// Consensus hash of the header carried in `HeaderMeta`.
         block_id: block::Hash,
@@ -420,6 +441,12 @@ pub enum PeerInput {
         /// Block consensus hash.
         block_id: block::Hash,
     },
+    /// Local `BlockTable` raised its `top` by `heights`: each height adds one
+    /// largest block back to the dropped-metadata allowance (bpv1-21).
+    TopRaised {
+        /// How many heights `top` rose.
+        heights: u32,
+    },
     /// Periodic timer tick driving early expiry, late pulls, deadlines, liveness, and `Have` flush.
     Tick,
     /// The data writer has nothing queued or in flight, and
@@ -436,8 +463,11 @@ pub enum PeerInput {
 /// Outputs emitted by [`PeerState::step`] for IO to execute.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PeerOutput {
-    /// Enqueue a control-stream message (`HeaderMeta`, `Want`, `StripeDone`, `BlockDone`).
+    /// Enqueue a control-stream message (`Want`, `StripeDone`, `BlockDone`).
     SendControl(Box<Bpv1Message>),
+    /// Enqueue a `HeaderMeta` on the data stream ahead of every queued item
+    /// but earlier `HeaderMeta`s, so it precedes its block's traffic (bpv1-8).
+    SendHeaderMeta(Box<Bpv1Message>),
     /// Enqueue a data-stream `Have` message behind queued data. A flagged
     /// `Have` precedes the [`PeerOutput::PushPart`]s it flags (bpv1-72).
     SendHave {
@@ -902,13 +932,70 @@ impl PeerBlockState {
     }
 }
 
+/// The late `Part`s and `Have` indices that this session still accepts, and
+/// drops, without per-block state to check them against (bpv1-21). Spending
+/// past either counter closes with row 15.
 #[derive(Copy, Clone, Debug)]
-struct RetiredCounters {
+struct LateAllowance {
     part_remaining: u32,
     have_remaining: u32,
+}
+
+impl LateAllowance {
+    /// An allowance of `parts` parts and `parts` announced indices.
+    const fn new(parts: u32) -> Self {
+        Self {
+            part_remaining: parts,
+            have_remaining: parts,
+        }
+    }
+
+    /// Adds `parts` to both counters, keeping each at most `cap`.
+    fn refill(&mut self, parts: u32, cap: u32) {
+        self.part_remaining = self.part_remaining.saturating_add(parts).min(cap);
+        self.have_remaining = self.have_remaining.saturating_add(parts).min(cap);
+    }
+
+    /// Spends one part. Returns `false` if none remained.
+    fn spend_part(&mut self) -> bool {
+        let Some(remaining) = self.part_remaining.checked_sub(1) else {
+            return false;
+        };
+        self.part_remaining = remaining;
+        true
+    }
+
+    /// Spends `count` announced indices. Returns `false` if fewer remained.
+    fn spend_have(&mut self, count: usize) -> bool {
+        let count = u32::try_from(count).unwrap_or(u32::MAX);
+        let Some(remaining) = self.have_remaining.checked_sub(count) else {
+            return false;
+        };
+        self.have_remaining = remaining;
+        true
+    }
+}
+
+/// What a session keeps for a retired block (bpv1-21).
+#[derive(Copy, Clone, Debug)]
+struct RetiredCounters {
+    /// The parts not yet received from the peer, and the indices it has not
+    /// yet announced.
+    late: LateAllowance,
     /// Whether the peer sent the block's `HeaderMeta` on this connection, so
     /// a repeat closes with row 5 while the block stays retired (bpv1-4).
     meta_received: bool,
+    /// Whether this session wrote the block's `HeaderMeta`, so the peer may
+    /// send the block's traffic without sending the metadata back (bpv1-4).
+    meta_sent: bool,
+}
+
+impl RetiredCounters {
+    /// Whether the block's `HeaderMeta` crossed this connection in either
+    /// direction, so the peer may still send the block's traffic.
+    fn meta_crossed(&self) -> bool {
+        self.meta_received || self.meta_sent
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -993,7 +1080,6 @@ enum EarlyControlKind {
 #[derive(Clone, Debug)]
 struct EarlyControlEntry {
     block_id: block::Hash,
-    received_at: Instant,
     kind: EarlyControlKind,
 }
 
@@ -1016,6 +1102,16 @@ pub struct PeerState {
     blocks: HashMap<block::Hash, PeerBlockState>,
     /// Blocks whose `HeaderMeta` this peer sent before local admission.
     meta_received_pending: HashSet<block::Hash>,
+    /// Blocks whose `HeaderMeta` crossed this connection but whose state this
+    /// session no longer keeps: the table rejected the peer's copy, or
+    /// evicted the retired block. Their parts and `Have`s spend
+    /// `dropped_allowance` and drop (bpv1-14, bpv1-21). Holds at most
+    /// `MAX_PENDING_META_COUNT`, oldest first. An honest peer sends traffic
+    /// only for blocks in its propagation window, far fewer.
+    meta_dropped: VecDeque<block::Hash>,
+    /// The traffic that every block in `meta_dropped` shares, so a peer that
+    /// gets many `HeaderMeta`s dropped gains no more (bpv1-21).
+    dropped_allowance: LateAllowance,
     /// Retired block counters kept while inside `PROPAGATION_DEPTH` (bpv1-21).
     retired: HashMap<block::Hash, RetiredCounters>,
 
@@ -1066,6 +1162,8 @@ impl PeerState {
             next_attempt: 1,
             blocks: HashMap::new(),
             meta_received_pending: HashSet::new(),
+            meta_dropped: VecDeque::new(),
+            dropped_allowance: LateAllowance::new(dropped_allowance_cap(config.profile)),
             retired: HashMap::new(),
             wants_out: HashMap::new(),
             wants_in: HashMap::new(),
@@ -1212,9 +1310,6 @@ impl PeerState {
         if let Some(front) = self.early_data.front() {
             consider(front.received_at + self.config.early_age);
         }
-        if let Some(front) = self.early_control.front() {
-            consider(front.received_at + self.config.early_age);
-        }
         for b in self.blocks.values() {
             match (b.have_held_until, b.pending_have_since) {
                 (Some(until), _) => consider(until),
@@ -1303,19 +1398,43 @@ impl PeerState {
                 self.handle_local_block_done(block_id, &mut step);
             }
             PeerInput::RecvStripeDone { block_id, stripe } => {
-                self.handle_recv_stripe_done(now, block_id, stripe, &mut step);
+                self.handle_recv_stripe_done(block_id, stripe, &mut step);
             }
             PeerInput::RecvBlockDone { block_id } => {
-                self.handle_recv_block_done(now, block_id, &mut step);
+                self.handle_recv_block_done(block_id, &mut step);
             }
             PeerInput::Retire(retire) => self.handle_retire(retire, &mut step),
+            PeerInput::TopRaised { heights } => {
+                let profile = self.config.profile;
+                self.dropped_allowance.refill(
+                    heights.saturating_mul(profile.max_total_parts()),
+                    dropped_allowance_cap(profile),
+                );
+            }
             PeerInput::MetaRejected { block_id } => {
-                self.meta_received_pending.remove(&block_id);
-                self.drop_early_for_block(block_id, &mut step);
+                if self.meta_received_pending.remove(&block_id) {
+                    self.note_meta_dropped(block_id);
+                }
+                // Another peer's copy can still admit the block, so its held
+                // `StripeDone`s and `BlockDone` stay.
+                self.drop_early_data_behind_dropped_meta(block_id, &mut step);
             }
             PeerInput::EvictRetired { block_id } => {
-                self.retired.remove(&block_id);
-                self.meta_received_pending.remove(&block_id);
+                // Traffic for a block whose metadata never crossed this
+                // connection still closes 21 once the counters leave.
+                if self
+                    .retired
+                    .remove(&block_id)
+                    .is_some_and(|retired| retired.meta_crossed())
+                {
+                    self.note_meta_dropped(block_id);
+                }
+                if self.meta_received_pending.remove(&block_id) {
+                    // The peer's metadata crossed, so its later data drops.
+                    self.note_meta_dropped(block_id);
+                    self.early_control.retain(|e| e.block_id != block_id);
+                    self.drop_early_data_behind_dropped_meta(block_id, &mut step);
+                }
                 self.flags_lost.retain(|b| *b != block_id);
             }
             PeerInput::Tick => self.handle_tick(now, &mut step),
@@ -1386,6 +1505,7 @@ impl PeerState {
             return;
         }
         let received = self.meta_received_pending.remove(&block_id);
+        self.meta_dropped.retain(|b| *b != block_id);
         let flags_lost = self.take_flags_lost(block_id);
         let first = !self.blocks.contains_key(&block_id);
         let state = self
@@ -1408,7 +1528,7 @@ impl PeerState {
         // because a peer's later session never received this copy.
         if !state.meta_received && !state.meta_sent {
             state.meta_sent = true;
-            step.outputs.push(PeerOutput::SendControl(header_meta));
+            step.outputs.push(PeerOutput::SendHeaderMeta(header_meta));
         }
 
         // bpv1-9: proposer queues BlockDone right after HeaderMeta so no peer
@@ -1438,13 +1558,10 @@ impl PeerState {
             || self.blocks.get(&block_id).is_some_and(|b| b.meta_received)
             || self.retired.get(&block_id).is_some_and(|r| r.meta_received);
         if duplicate {
-            self.close_protocol(
-                BPV1_CONTROL_KIND,
-                Bpv1CloseRow::Row5DuplicateHeaderMeta,
-                step,
-            );
+            self.close_protocol(BPV1_DATA_KIND, Bpv1CloseRow::Row5DuplicateHeaderMeta, step);
             return;
         }
+        // A dropped mark stays until admission.
         if let Some(block) = self.blocks.get_mut(&block_id) {
             block.meta_received = true;
             // Parts that waited for this `HeaderMeta` (bpv1-14) can now be accepted.
@@ -1472,14 +1589,13 @@ impl PeerState {
         let index = prefix.index;
         // 1. Retired block -> spend retired part counter without allocating/verifying (bpv1-21).
         if let Some(retired) = self.retired.get_mut(&block_id) {
-            if retired.part_remaining == 0 {
+            if !retired.late.spend_part() {
                 self.close_protocol(
                     BPV1_DATA_KIND,
                     Bpv1CloseRow::Row15RetiredCounterExhausted,
                     step,
                 );
             } else {
-                retired.part_remaining -= 1;
                 step.events.push(PeerEvent::PartDropped {
                     block_id,
                     index,
@@ -1489,9 +1605,9 @@ impl PeerState {
             return;
         }
 
-        // 2. Unknown block -> data-stream early record (bpv1-48).
+        // 2. Unadmitted block -> hold, drop, or close 21 (bpv1-14).
         let Some(block) = self.blocks.get(&block_id) else {
-            self.buffer_early_data(now, EarlyDataKind::Part(prefix), step);
+            self.recv_unadmitted(now, EarlyDataKind::Part(prefix), step);
             return;
         };
 
@@ -1860,21 +1976,18 @@ impl PeerState {
     fn handle_recv_have(&mut self, now: Instant, have: RecvHave, step: &mut PeerStep) {
         let block_id = have.block_id;
         if let Some(retired) = self.retired.get_mut(&block_id) {
-            let count = u32::try_from(have.indices.len()).unwrap_or(u32::MAX);
-            if count > retired.have_remaining {
+            if !retired.late.spend_have(have.indices.len()) {
                 self.close_protocol(
                     BPV1_DATA_KIND,
                     Bpv1CloseRow::Row15RetiredCounterExhausted,
                     step,
                 );
-            } else {
-                retired.have_remaining -= count;
             }
             return;
         }
 
         let Some(block) = self.blocks.get_mut(&block_id) else {
-            self.buffer_early_data(now, EarlyDataKind::Have(have), step);
+            self.recv_unadmitted(now, EarlyDataKind::Have(have), step);
             return;
         };
         let indices = have.indices;
@@ -2381,18 +2494,12 @@ impl PeerState {
         }
     }
 
-    fn handle_recv_stripe_done(
-        &mut self,
-        now: Instant,
-        block_id: block::Hash,
-        stripe: u32,
-        step: &mut PeerStep,
-    ) {
+    fn handle_recv_stripe_done(&mut self, block_id: block::Hash, stripe: u32, step: &mut PeerStep) {
         if self.retired.contains_key(&block_id) {
             return;
         }
         let Some(block) = self.blocks.get_mut(&block_id) else {
-            self.buffer_early_control(now, block_id, EarlyControlKind::StripeDone(stripe));
+            self.buffer_early_control(block_id, EarlyControlKind::StripeDone(stripe));
             return;
         };
         // close-10: out-of-range stripe or repeat.
@@ -2405,12 +2512,12 @@ impl PeerState {
             .push(PeerOutput::CancelQueuedStripe { block_id, stripe });
     }
 
-    fn handle_recv_block_done(&mut self, now: Instant, block_id: block::Hash, step: &mut PeerStep) {
+    fn handle_recv_block_done(&mut self, block_id: block::Hash, step: &mut PeerStep) {
         if self.retired.contains_key(&block_id) {
             return;
         }
         let Some(block) = self.blocks.get_mut(&block_id) else {
-            self.buffer_early_control(now, block_id, EarlyControlKind::BlockDone);
+            self.buffer_early_control(block_id, EarlyControlKind::BlockDone);
             return;
         };
         // close-11: repeat BlockDone.
@@ -2450,15 +2557,18 @@ impl PeerState {
         let counters = if let Some(block) = self.blocks.remove(&block_id) {
             let total_parts = block.coding.total_parts().unwrap_or(total);
             RetiredCounters {
-                part_remaining: total_parts.saturating_sub(block.recv_record.count_ones()),
-                have_remaining: total_parts.saturating_sub(block.peer_have.count_ones()),
+                late: LateAllowance {
+                    part_remaining: total_parts.saturating_sub(block.recv_record.count_ones()),
+                    have_remaining: total_parts.saturating_sub(block.peer_have.count_ones()),
+                },
                 meta_received: block.meta_received || meta_pending,
+                meta_sent: block.meta_sent,
             }
         } else {
             RetiredCounters {
-                part_remaining: total,
-                have_remaining: total,
+                late: LateAllowance::new(total),
                 meta_received: meta_pending,
+                meta_sent: false,
             }
         };
         self.retired.insert(block_id, counters);
@@ -2503,8 +2613,6 @@ impl PeerState {
             });
         }
         self.release_early(aged.iter().map(|e| e.kind.held_bytes()).sum(), step);
-        self.early_control
-            .retain(|e| now.saturating_duration_since(e.received_at) < early_age);
 
         // 2. Unpark after cooldown expires.
         if let Some(until) = self.parked_until {
@@ -2618,6 +2726,7 @@ impl PeerState {
     fn handle_session_end(&mut self) {
         self.blocks.clear();
         self.meta_received_pending.clear();
+        self.meta_dropped.clear();
         self.retired.clear();
         self.wants_out.clear();
         self.wants_in.clear();
@@ -2632,22 +2741,93 @@ impl PeerState {
         self.parked_until = None;
     }
 
-    /// Records control for a block whose `HeaderMeta` has not arrived. The
-    /// control early record never pauses control; a full record drops the
-    /// entry (bpv1-54).
-    fn buffer_early_control(
-        &mut self,
-        now: Instant,
-        block_id: block::Hash,
-        kind: EarlyControlKind,
-    ) {
-        if self.early_control.len() < EARLY_CONTROL_CAP {
-            self.early_control.push_back(EarlyControlEntry {
-                block_id,
-                received_at: now,
-                kind,
+    /// Holds a `StripeDone` or `BlockDone` for a block this session has not
+    /// admitted. It never pauses control (bpv1-54). The peer's `HeaderMeta`
+    /// for the block is ahead of its traffic on the data stream, which can
+    /// lag the control stream by any backlog, so the entry waits without an
+    /// age limit. It leaves when the block admits, when the block retires,
+    /// when the cap pushes it out, or when the session ends.
+    ///
+    /// A `BlockDone` stops everything its block's `StripeDone`s stop, so it
+    /// replaces them. At the cap the oldest `StripeDone` leaves, because a
+    /// lost `StripeDone` costs only parts the peer does not need, while a
+    /// lost `BlockDone` loses a completed holder. With no `StripeDone` held,
+    /// a new `StripeDone` drops and a new `BlockDone` replaces the oldest.
+    fn buffer_early_control(&mut self, block_id: block::Hash, kind: EarlyControlKind) {
+        let is_block_done = matches!(kind, EarlyControlKind::BlockDone);
+        if is_block_done {
+            self.early_control.retain(|e| {
+                e.block_id != block_id || matches!(e.kind, EarlyControlKind::BlockDone)
             });
         }
+        if self.early_control.len() >= EARLY_CONTROL_CAP {
+            let oldest_stripe_done = self
+                .early_control
+                .iter()
+                .position(|e| matches!(e.kind, EarlyControlKind::StripeDone(_)));
+            match oldest_stripe_done {
+                Some(index) => {
+                    self.early_control.remove(index);
+                }
+                None if is_block_done => {
+                    self.early_control.pop_front();
+                }
+                None => return,
+            }
+        }
+        self.early_control
+            .push_back(EarlyControlEntry { block_id, kind });
+    }
+
+    /// Handles a `Part` or `Have` for a block this session has not admitted
+    /// (bpv1-14). The peer's `HeaderMeta` precedes the block's traffic on the
+    /// data stream (bpv1-8), so the metadata crossed unless the peer broke
+    /// that order. Data behind metadata under local admission waits in the
+    /// early record (bpv1-48). Data behind metadata that this session dropped
+    /// spends the session's shared dropped-metadata allowance and drops
+    /// (bpv1-21). Data whose metadata never crossed closes 21.
+    fn recv_unadmitted(&mut self, now: Instant, kind: EarlyDataKind, step: &mut PeerStep) {
+        let block_id = kind.block_id();
+        if self.meta_received_pending.contains(&block_id) {
+            self.buffer_early_data(now, kind, step);
+        } else if self.meta_dropped.contains(&block_id) {
+            if !self.spend_dropped_allowance(&kind) {
+                self.close_protocol(
+                    BPV1_DATA_KIND,
+                    Bpv1CloseRow::Row15RetiredCounterExhausted,
+                    step,
+                );
+                return;
+            }
+            // A later admission still opens the push slots of a dropped
+            // flagged `Have` (bpv1-60).
+            self.note_dropped_early(&kind);
+            if let EarlyDataKind::Part(prefix) = kind {
+                step.events.push(PeerEvent::PartDropped {
+                    block_id,
+                    index: prefix.index,
+                    reason: DropReason::MetaDropped,
+                });
+            }
+        } else {
+            self.close_protocol(
+                BPV1_DATA_KIND,
+                Bpv1CloseRow::Row21DataBeforeHeaderMeta,
+                step,
+            );
+        }
+    }
+
+    /// Remembers that this session dropped the state of `block_id` after its
+    /// `HeaderMeta` crossed. The oldest mark leaves when the set is full.
+    fn note_meta_dropped(&mut self, block_id: block::Hash) {
+        if self.meta_dropped.contains(&block_id) {
+            return;
+        }
+        if self.meta_dropped.len() >= MAX_PENDING_META_COUNT {
+            self.meta_dropped.pop_front();
+        }
+        self.meta_dropped.push_back(block_id);
     }
 
     fn buffer_early_data(&mut self, now: Instant, kind: EarlyDataKind, step: &mut PeerStep) {
@@ -2726,9 +2906,9 @@ impl PeerState {
             }
             match entry.kind {
                 EarlyControlKind::StripeDone(stripe) => {
-                    self.handle_recv_stripe_done(now, block_id, stripe, step);
+                    self.handle_recv_stripe_done(block_id, stripe, step);
                 }
-                EarlyControlKind::BlockDone => self.handle_recv_block_done(now, block_id, step),
+                EarlyControlKind::BlockDone => self.handle_recv_block_done(block_id, step),
             }
         }
         for entry in data {
@@ -2745,9 +2925,53 @@ impl PeerState {
     }
 
     fn drop_early_for_block(&mut self, block_id: block::Hash, step: &mut PeerStep) {
-        let (_, data) = self.take_early_for_block(block_id, step);
+        self.early_control.retain(|e| e.block_id != block_id);
+        self.take_early_data_for_block(block_id, step);
+    }
+
+    /// Drops the held data of `block_id`, whose `HeaderMeta` this session
+    /// dropped. The data spends the dropped-metadata allowance, as data that
+    /// arrives after the drop does (bpv1-21), so a peer that resends rejected
+    /// metadata never sends free traffic behind it. Spending past the
+    /// allowance closes with row 15.
+    fn drop_early_data_behind_dropped_meta(&mut self, block_id: block::Hash, step: &mut PeerStep) {
+        let data = self.take_early_data_for_block(block_id, step);
+        if !data
+            .iter()
+            .all(|entry| self.spend_dropped_allowance(&entry.kind))
+        {
+            self.close_protocol(
+                BPV1_DATA_KIND,
+                Bpv1CloseRow::Row15RetiredCounterExhausted,
+                step,
+            );
+        }
+    }
+
+    /// Removes the held data of `block_id`, frees its bytes, remembers its
+    /// lost push flags, and returns it.
+    fn take_early_data_for_block(
+        &mut self,
+        block_id: block::Hash,
+        step: &mut PeerStep,
+    ) -> VecDeque<EarlyDataEntry> {
+        let (data, kept): (VecDeque<_>, _) = std::mem::take(&mut self.early_data)
+            .into_iter()
+            .partition(|e| e.kind.block_id() == block_id);
+        self.early_data = kept;
+        self.release_early(data.iter().map(|e| e.kind.held_bytes()).sum(), step);
         for entry in &data {
             self.note_dropped_early(&entry.kind);
+        }
+        data
+    }
+
+    /// Spends the dropped-metadata allowance for `kind`. Returns `false` if
+    /// too little remained.
+    fn spend_dropped_allowance(&mut self, kind: &EarlyDataKind) -> bool {
+        match kind {
+            EarlyDataKind::Part(_) => self.dropped_allowance.spend_part(),
+            EarlyDataKind::Have(have) => self.dropped_allowance.spend_have(have.indices.len()),
         }
     }
 

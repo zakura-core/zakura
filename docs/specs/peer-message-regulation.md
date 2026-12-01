@@ -956,10 +956,11 @@ height, which receivers do not act on. It MAY send one immediate `Status` when t
 opens. The handler MUST retain bounded latest-status state and SHOULD suppress redundant
 candidate-selection work without requiring a separate relevance snapshot.
 
-This is header sync's `Status` cadence, so a run of blocks at any pace has each new tip announced
-within a second. The receiver capacity allows 600 messages buffered over the maximum ten-minute
-transport outage at the one-second interval, plus the initial message and one message of jitter.
-The refill runs at twice the sender rate.
+This is header sync's `Status` cadence, so at any block pace the latest tip may go out within a
+second of the previous `Status`. Heights that arrive closer together share one `Status`, and a full
+outbound queue can delay it. The receiver capacity allows 600 messages buffered over the maximum
+ten-minute transport outage at the one-second interval, plus the initial message and one message
+of jitter. The refill runs at twice the sender rate.
 
 #### `GetBlocks` — Request, discriminator 2
 

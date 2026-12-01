@@ -182,6 +182,10 @@ const LEGACY_REQUEST_STREAM_RATE_DIVISOR: u32 = 2;
 /// fetch before falling back to Zakura. Without this bound, a node that upgraded
 /// all its peers to Zakura (and so has no ready legacy peer) would block every
 /// fetch on the legacy peer set forever, starving the Zakura path.
+///
+/// For a single block, this bounds only the wait for the peer set to hand the
+/// request to a legacy peer. A full block can take longer than this to transfer,
+/// so once a connection owns the request, its request timeout bounds the reply.
 const DUAL_STACK_LEGACY_INVENTORY_TIMEOUT: Duration = Duration::from_secs(3);
 const LEGACY_RESPONSE_CHUNK_BYTES: usize = 512 * 1024;
 /// Bound framing work while allowing a maximum-size item in 256-byte chunks.
@@ -2439,8 +2443,10 @@ where
                     }
                     // The legacy peer set is buffered, so it queues this fetch
                     // even when it has no ready peer (e.g. every legacy peer was
-                    // upgraded to Zakura). Bound the legacy attempt so we fall
-                    // back to the Zakura path instead of blocking forever.
+                    // upgraded to Zakura). Bound the wait for a legacy peer so we
+                    // fall back to the Zakura path instead of blocking forever. A
+                    // block request that a legacy connection already owns keeps
+                    // waiting: dropping it would abandon the transfer.
                     let (legacy_request, deadline) = match &request {
                         Request::BlockByHashPrimary { attempt, .. } => {
                             (request.clone(), Some(attempt.clone()))
@@ -2467,12 +2473,16 @@ where
                         tokio::pin!(pending);
                         let outcome =
                             timeout(DUAL_STACK_LEGACY_INVENTORY_TIMEOUT, &mut pending).await;
-                        if outcome.is_err() {
-                            if let Some(deadline) = deadline {
-                                deadline.legacy_timeout();
+                        match deadline {
+                            // After the deadline, keep waiting only for a block request that
+                            // a legacy connection already owns.
+                            Some(deadline)
+                                if outcome.is_err() && !deadline.expire_undispatched_legacy() =>
+                            {
+                                Ok(pending.await)
                             }
+                            _ => outcome,
                         }
-                        outcome
                     };
                     match legacy_attempt {
                         Ok(Ok(response)) if !all_inventory_missing(&response) => {
@@ -2488,7 +2498,7 @@ where
                             Ok(zakura) => Ok(record_source(zakura, BlockBodySource::Zakura)),
                             Err(_) => Err(legacy_error),
                         },
-                        // Legacy timed out (no ready peer): use Zakura.
+                        // No legacy peer took the request in time: use Zakura.
                         Err(_) => request_adapter
                             .call(request)
                             .await

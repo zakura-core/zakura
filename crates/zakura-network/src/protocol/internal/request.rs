@@ -41,7 +41,6 @@ struct BlockDownloadState {
     hedge: HedgeDispatch,
     satisfied: bool,
     legacy_timed_out: bool,
-    legacy_written_before_timeout: bool,
 }
 
 #[derive(Debug, Default, Eq, PartialEq)]
@@ -127,19 +126,20 @@ impl BlockHedge {
         self.started + Self::WINDOW
     }
 
-    /// Publish the dual-stack deadline before the legacy future is dropped.
-    pub(crate) fn legacy_timeout(&self) {
-        self.state().legacy_timed_out = true;
-    }
-
-    pub(crate) fn legacy_request_written(&self) {
+    /// Ends the dual-stack legacy try unless the peer set already handed the request to a
+    /// legacy peer.
+    ///
+    /// Returns `true` when the try ended: a later legacy dispatch is refused, so the caller can
+    /// drop the request. Returns `false` when a legacy connection owns the request. Its own
+    /// request timeout bounds the reply, so the caller keeps waiting instead of abandoning a
+    /// transfer in progress.
+    pub(crate) fn expire_undispatched_legacy(&self) -> bool {
         let mut state = self.state();
-        state.legacy_written_before_timeout = !state.legacy_timed_out;
-    }
-
-    pub(crate) fn timed_out_after_write(&self) -> bool {
-        let state = self.state();
-        state.legacy_timed_out && state.legacy_written_before_timeout
+        let dispatched = state.first.is_some_and(|first| first.legacy_peer.is_some());
+        if !dispatched {
+            state.legacy_timed_out = true;
+        }
+        !dispatched
     }
 
     /// Commit a primary or fallback to its selected peer, ordered against a winning reply.

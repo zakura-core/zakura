@@ -19,6 +19,8 @@ pub use fees::miner_fee_share;
 
 use std::{collections::HashMap, sync::OnceLock};
 
+use chrono::Duration;
+
 use crate::{
     amount::{self, Amount, NegativeAllowed, NonNegative, MAX_MONEY},
     block::{Height, HeightDiff},
@@ -301,6 +303,7 @@ impl ParameterSubsidy for Network {
         //
         // Regtest and configured testnets derive it, because their target
         // spacings, including the 25 second spacing after NU7, set the height.
+        // See `first_halving_height_without_nu7_1` for why NU7.1's spacing doesn't.
         match self {
             Network::Mainnet => NetworkUpgrade::Canopy
                 .activation_height(self)
@@ -309,7 +312,8 @@ impl ParameterSubsidy for Network {
                 if params.is_default_testnet() {
                     testnet::FIRST_HALVING
                 } else {
-                    height_for_halving(1, self).expect("first halving height should be available")
+                    first_halving_height_without_nu7_1(self)
+                        .expect("first halving height should be available")
                 }
             }
         }
@@ -489,21 +493,27 @@ pub fn nu7_1_adjusted_funding_stream_height(
 ///
 /// [7.8]: https://zips.z.cash/protocol/protocol.pdf#subsidies
 pub fn height_for_halving(halving: u32, network: &Network) -> Option<Height> {
+    first_height_with_halving(halving, |height| self::halving(height, network))
+}
+
+/// Returns the first height where the monotonic `halving_at` reaches `halving`, or `None`
+/// if it never does.
+fn first_height_with_halving(halving: u32, halving_at: impl Fn(Height) -> u32) -> Option<Height> {
     if halving == 0 {
         return Some(Height(0));
     }
 
-    if self::halving(Height::MAX, network) < halving {
+    if halving_at(Height::MAX) < halving {
         return None;
     }
 
-    // `halving` is monotonic. Search its complete height domain so this inverse
-    // automatically includes every target-spacing era.
+    // Search the complete height domain so this inverse automatically includes
+    // every target-spacing era.
     let mut low = Height::MIN.0;
     let mut high = Height::MAX.0;
     while low < high {
         let middle = low + (high - low) / 2;
-        if self::halving(Height(middle), network) < halving {
+        if halving_at(Height(middle)) < halving {
             low = middle + 1;
         } else {
             high = middle;
@@ -511,6 +521,27 @@ pub fn height_for_halving(halving: u32, network: &Network) -> Option<Height> {
     }
 
     Some(Height(low))
+}
+
+/// Returns `HeightForHalving(1)` on `network`'s target spacing schedule without ZIP 223's
+/// NU7.1 spacing.
+///
+/// `FirstHalvingHeight` anchors every funding stream address period. When the first halving
+/// comes after NU7.1, which only Regtest and custom networks reach, scheduling NU7.1 would
+/// otherwise move it and change address periods below NU7.1, while ZIP 223 must not change
+/// earlier rules. Leaving NU7.1 out keeps those periods, and the period still counts on from
+/// NU7.1 at 20 seconds. Founders reward heights are below Canopy, so their check doesn't
+/// change.
+fn first_halving_height_without_nu7_1(network: &Network) -> Option<Height> {
+    first_height_with_halving(1, |height| {
+        halving_over_eras(
+            height,
+            network,
+            NetworkUpgrade::target_spacing_eras(network)
+                .filter(|(upgrade, _, _)| *upgrade != NetworkUpgrade::Nu7_1)
+                .map(|(_, start, spacing)| (start, spacing)),
+        )
+    })
 }
 
 /// Returns the `fs.Value(height)` for each stream receiver
@@ -609,6 +640,16 @@ pub fn halving_divisor(height: Height, network: &Network) -> Option<u64> {
 ///
 /// [7.8]: https://zips.z.cash/protocol/protocol.pdf#subsidies
 pub fn halving(height: Height, network: &Network) -> u32 {
+    halving_over_eras(height, network, NetworkUpgrade::target_spacings(network))
+}
+
+/// Returns `Halving(height)` on `network` with target spacing `eras`, given as the heights
+/// where each spacing starts, in order.
+fn halving_over_eras(
+    height: Height,
+    network: &Network,
+    eras: impl Iterator<Item = (Height, Duration)>,
+) -> u32 {
     let slow_start_shift = network.slow_start_shift();
     if height < slow_start_shift {
         return 0;
@@ -629,7 +670,7 @@ pub fn halving(height: Height, network: &Network) -> u32 {
     let mut total_block_seconds: HeightDiff =
         -HeightDiff::from(slow_start_shift.0) * pre_blossom_spacing_seconds;
 
-    let mut eras = NetworkUpgrade::target_spacings(network)
+    let mut eras = eras
         .filter(|(era_start, _)| *era_start <= height)
         .peekable();
 

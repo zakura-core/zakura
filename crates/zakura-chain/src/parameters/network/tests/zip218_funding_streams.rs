@@ -592,6 +592,44 @@ fn nu7_1_moved_heights_keep_their_address_period() {
     }
 }
 
+/// Scheduling NU7.1 leaves every address period below it unchanged, even when the
+/// first halving comes after NU7.1, and the period doesn't skip one at NU7.1.
+#[test]
+fn nu7_1_keeps_address_periods_below_it_when_the_first_halving_follows() {
+    let _init_guard = zakura_test::init();
+
+    const NU7_1: u32 = 300;
+    let regtest = |nu7_1: Option<u32>| {
+        Network::new_regtest(testnet::RegtestParameters {
+            activation_heights: ConfiguredActivationHeights {
+                nu7: Some(2),
+                nu7_1,
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    };
+    let without_nu7_1 = regtest(None);
+    let network = regtest(Some(NU7_1));
+    assert!(
+        height_for_halving(1, &network).expect("the halving has a height") > Height(NU7_1),
+        "the first halving follows NU7.1",
+    );
+
+    let period = |height: u32| funding_stream_address_period(Height(height), &network);
+    for height in 1..NU7_1 {
+        assert_eq!(
+            period(height),
+            funding_stream_address_period(Height(height), &without_nu7_1),
+            "at {height}",
+        );
+    }
+    for height in NU7_1..NU7_1 + 2_000 {
+        let step = period(height) - period(height - 1);
+        assert!(step == 0 || step == 1, "step {step} at {height}");
+    }
+}
+
 #[test]
 fn moved_heights_keep_their_address_period() {
     let _init_guard = zakura_test::init();

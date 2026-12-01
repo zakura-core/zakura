@@ -596,6 +596,13 @@ impl NetworkUpgrade {
     pub fn target_spacings(
         network: &Network,
     ) -> impl Iterator<Item = (block::Height, Duration)> + '_ {
+        Self::target_spacing_eras(network).map(|(_, start, spacing)| (start, spacing))
+    }
+
+    /// Returns [`Self::target_spacings`] with the upgrade that starts each spacing.
+    pub(crate) fn target_spacing_eras(
+        network: &Network,
+    ) -> impl Iterator<Item = (NetworkUpgrade, block::Height, Duration)> + '_ {
         [
             (NetworkUpgrade::Genesis, PRE_BLOSSOM_POW_TARGET_SPACING),
             (
@@ -609,7 +616,7 @@ impl NetworkUpgrade {
         .filter_map(move |(upgrade, spacing_seconds)| {
             let activation_height = upgrade.activation_height(network)?;
             let target_spacing = Duration::seconds(spacing_seconds);
-            Some((activation_height, target_spacing))
+            Some((upgrade, activation_height, target_spacing))
         })
     }
 

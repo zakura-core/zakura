@@ -636,8 +636,8 @@ peer is lying. The receiver cannot yet check such a message.
     plus its decoded indices, whichever is larger, because a bitmap byte names
     up to eight indices. When a peer's record lacks room for one largest
     `Part`, the receiver pauses reading that peer's data stream until entries
-    leave the record. A part read off the stream therefore always fits, so the
-    record never drops a seed for lack of room. Pausing is not a violation.
+    leave enough room. If the configured cap is smaller than one largest
+    `Part`, the receiver pauses when the record fills. Pausing is not a violation.
     Admission is local work, so the pause ends.
   - The metadata crossed, but this node dropped it: admission rejected the
     peer's copy, or the retired block left the retired record. The message

@@ -933,11 +933,7 @@ fn scenario_early_record_refusals_emit_part_dropped() {
     assert_eq!(dropped(&full, 1), Some(DropReason::EarlyFull));
 }
 
-/// Root cause of the 8 MB `EarlyFull` seed drops: the record paused only
-/// once full, so after a flagged `Have` and two W2 parts just under the
-/// largest it still had room for neither another part nor a pause, and the
-/// shell read a third seed only to drop it. The record now pauses while it
-/// has room for one largest `Part`, so every part the shell reads fits.
+/// A flagged Have and two seeds leave too little room for a third seed.
 #[test]
 fn w2_early_record_pauses_before_a_part_it_cannot_hold() {
     let config = PeerConfig::for_profile(Profile::W2);
@@ -976,6 +972,20 @@ fn w2_early_record_pauses_before_a_part_it_cannot_hold() {
     let aged = peer.step(t0 + DEFAULT_EARLY_AGE, PeerInput::Tick);
     assert!(aged.outputs.contains(&PeerOutput::ResumeDataReads));
     assert!(!peer.is_data_paused());
+}
+
+#[test]
+fn one_part_cap_pauses_after_a_flagged_have() {
+    let mut config = PeerConfig::for_profile(Profile::W2);
+    config.early_peer_bytes_cap = config.profile.max_part_payload_bytes();
+    let mut peer = PeerState::new(config, node_id(2), 1);
+    let now = Instant::now();
+    let block_id = block::Hash([0x4F; 32]);
+    peer.step(now, recv_meta(block_id));
+    let held = peer.step(now, have_with(block_id, HaveFlags::Push, vec![0]));
+    assert!(held.outputs.contains(&PeerOutput::PauseDataReads));
+    let expired = peer.step(now + DEFAULT_EARLY_AGE, PeerInput::Tick);
+    assert!(expired.outputs.contains(&PeerOutput::ResumeDataReads));
 }
 
 /// The `Have` row's declared `send_interval` holds for the sender's real

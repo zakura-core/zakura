@@ -2875,13 +2875,16 @@ impl PeerState {
     ///
     /// The record keeps room for one largest `Part`. The shell reads a frame
     /// only while reads run, so every `Part` it reads fits, and a seed never
-    /// leaves as `EarlyFull`. A cap no larger than one largest `Part` keeps no
+    /// leaves as `EarlyFull`. A cap smaller than one largest `Part` keeps no
     /// such room and pauses only when full.
     fn early_record_full(&self) -> bool {
         let cap = self.config.early_peer_bytes_cap;
         let max_part = self.config.profile.max_part_payload_bytes();
-        let pause_at = if cap > max_part { cap - max_part } else { cap };
-        self.early_data_bytes > pause_at || self.early_data_bytes >= cap
+        if cap < max_part {
+            self.early_data_bytes >= cap
+        } else {
+            cap - self.early_data_bytes < max_part
+        }
     }
 
     /// Frees `freed` early-record bytes and resumes data reads once the record

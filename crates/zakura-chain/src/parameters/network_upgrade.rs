@@ -546,7 +546,7 @@ impl NetworkUpgrade {
             Nu7_1 => POST_NU7_1_POW_TARGET_SPACING.into(),
 
             #[cfg(zcash_unstable = "zfuture")]
-            ZFuture => POST_NU7_POW_TARGET_SPACING.into(),
+            ZFuture => POST_NU7_1_POW_TARGET_SPACING.into(),
         };
 
         Duration::seconds(spacing_seconds)
@@ -653,7 +653,7 @@ impl NetworkUpgrade {
             Nu7_1 => POST_NU7_1_POW_AVERAGING_WINDOW,
 
             #[cfg(zcash_unstable = "zfuture")]
-            ZFuture => POST_NU7_POW_AVERAGING_WINDOW,
+            ZFuture => POST_NU7_1_POW_AVERAGING_WINDOW,
         }
     }
 

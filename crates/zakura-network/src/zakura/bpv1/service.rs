@@ -331,7 +331,7 @@ impl SharedNode {
     fn apply_block_input(self: &Arc<Self>, input: BlockInput) {
         let step = {
             let mut table = self.lock_table();
-            let step = table.step(Instant::now(), input);
+            let step = step_block_table(&mut table, &*self.fallback, Instant::now(), input);
             metrics::gauge!("zakura.p2p.bpv1.pending_meta.count")
                 .set(table.pending_meta_len() as f64);
             metrics::gauge!("zakura.p2p.bpv1.path.entries").set(table.paths().len() as f64);
@@ -468,21 +468,13 @@ impl SharedNode {
                 session_gen,
                 row,
             } => {
-                // Blocks close only for `HeaderMeta` rows 3 and 4, read on control.
-                self.protocol_close(&peer, session_gen, BPV1_CONTROL_KIND, row);
+                // Blocks close only for `HeaderMeta` rows 3 and 4, read on data.
+                self.protocol_close(&peer, session_gen, BPV1_DATA_KIND, row);
             }
-            BlockOutput::ClaimBody { block_id, deadline } => {
-                let installed = self.fallback.claim(block_id, deadline);
-                tracing::debug!(target: "bpv1_stage", %block_id, installed, "body_claim_installed");
-            }
-            BlockOutput::ExtendBodyClaim { block_id, deadline } => {
-                let extended = self.fallback.extend(block_id, deadline);
-                tracing::debug!(target: "bpv1_stage", %block_id, extended, "body_claim_extended");
-            }
-            BlockOutput::ReleaseBodyClaim { block_id, reason } => {
-                let released = self.fallback.release(block_id, reason);
-                tracing::debug!(target: "bpv1_stage", %block_id, ?reason, released,
-                    "body_claim_released");
+            BlockOutput::ClaimBody { .. }
+            | BlockOutput::ExtendBodyClaim { .. }
+            | BlockOutput::ReleaseBodyClaim { .. } => {
+                unreachable!("step_block_table applies body-claim outputs under the table lock")
             }
             BlockOutput::StartStripeJob {
                 work_id,
@@ -1048,6 +1040,7 @@ impl Service for Bpv1Service {
             if let Some(prev) = sessions.insert(peer_node, live) {
                 prev.cancel.cancel();
             }
+            self.node.fallback.set_peer_live(peer_node, true);
             (session_gen, snapshot)
         };
 
@@ -1091,6 +1084,7 @@ impl Service for Bpv1Service {
             if let Some(sess) = sessions.remove(&peer_node) {
                 sess.cancel.cancel();
             }
+            self.node.fallback.set_peer_live(peer_node, false);
         }
     }
 }
@@ -1176,7 +1170,23 @@ async fn run_bpv1_driver(
             msg = rx.recv() => {
                 let Some(msg) = msg else { break };
                 match msg {
-                    DriverMsg::BlockInput(input) => node.apply_block_input(input),
+                    DriverMsg::BlockInput(input) => {
+                        // Headerchain publishes a header's snapshot before it
+                        // answers the header's admission, so a snapshot can
+                        // wait here behind the answer. Apply it first: the
+                        // sessions then hear that `top` rose before they hear
+                        // that the table rejected the header's metadata
+                        // (bpv1-21).
+                        if snapshots.has_changed().unwrap_or(false) {
+                            apply_frontiers(
+                                snapshots
+                                    .borrow_and_update()
+                                    .as_ref()
+                                    .map(|snapshot| snapshot.frontiers),
+                            );
+                        }
+                        node.apply_block_input(input)
+                    }
                     DriverMsg::ReplayActiveToPeer {
                         peer_node,
                         session_gen,
@@ -1199,7 +1209,10 @@ async fn run_bpv1_driver(
                             let sessions = node.lock_sessions();
                             let peer_states =
                                 sessions.values().map(|s| *lock(&s.snapshot)).collect();
-                            node.lock_table().step(
+                            let mut table = node.lock_table();
+                            step_block_table(
+                                &mut table,
+                                &*node.fallback,
                                 Instant::now(),
                                 BlockInput::SessionEnded {
                                     peer: peer_node,
@@ -1229,7 +1242,10 @@ async fn run_bpv1_driver(
                     for (peer, live) in sessions.iter() {
                         if let Some(load) = &live.load {
                             let estimate = conn_load_to_path_estimate(&load.borrow());
-                            out.push(table.step(
+                            // New round trips change the grace.
+                            out.push(step_block_table(
+                                &mut table,
+                                &*node.fallback,
                                 now,
                                 BlockInput::PathObserved {
                                     peer: *peer,
@@ -1430,12 +1446,13 @@ impl Session {
                 PeerRoute::Session(output) => output,
             };
         match output {
-            PeerOutput::SendControl(msg) => {
+            PeerOutput::SendControl(msg) => self.ctrl.push(msg),
+            PeerOutput::SendHeaderMeta(msg) => {
                 if let Some(block_id) = header_meta_trace_id(&msg) {
                     tracing::debug!(target: "bpv1_stage", %block_id, ?peer,
                         session_gen = self.state.session_gen(), "header_meta_send_started");
                 }
-                self.ctrl.push(msg);
+                self.data.push_header_meta(msg);
             }
             PeerOutput::SendHave {
                 block_id,
@@ -1628,6 +1645,12 @@ impl Session {
                     return false;
                 }
             }
+            Written::HeaderMeta(block_id) => {
+                if let Some(block_id) = block_id {
+                    tracing::debug!(target: "bpv1_stage", %block_id, peer = ?self.peer_node,
+                        session_gen = conn_id, "header_meta_written");
+                }
+            }
         }
         self.data.start();
         true
@@ -1651,11 +1674,16 @@ pub(super) enum Written {
         indices: Vec<u32>,
     },
     WantEnd,
+    /// The block a `HeaderMeta` names, when stage tracing is on.
+    HeaderMeta(Option<block::Hash>),
 }
 
 impl Written {
     fn of(item: DataQueueItem) -> Self {
         match item {
+            DataQueueItem::HeaderMeta(message) => {
+                Written::HeaderMeta(header_meta_trace_id(&message))
+            }
             DataQueueItem::Part {
                 block_id,
                 part,
@@ -1795,23 +1823,15 @@ fn header_meta_trace_id(msg: &Bpv1Message) -> Option<block::Hash> {
 
 /// Traces a control message the transport just queued.
 fn trace_control_written(msg: &Bpv1Message, peer: NodeId, session_gen: u64) {
-    match msg {
-        Bpv1Message::HeaderMeta { .. } => {
-            if let Some(block_id) = header_meta_trace_id(msg) {
-                tracing::debug!(target: "bpv1_stage", %block_id, ?peer, session_gen,
-                    "header_meta_written");
-            }
-        }
-        Bpv1Message::Want {
-            block_id,
-            want_id,
-            stripe,
-            requested,
-        } => {
-            tracing::debug!(target: "bpv1_stage", %block_id, ?peer, want_id, stripe,
-                ?requested, session_gen, "want_written");
-        }
-        _ => {}
+    if let Bpv1Message::Want {
+        block_id,
+        want_id,
+        stripe,
+        requested,
+    } = msg
+    {
+        tracing::debug!(target: "bpv1_stage", %block_id, ?peer, want_id, stripe,
+            ?requested, session_gen, "want_written");
     }
 }
 
@@ -1833,6 +1853,14 @@ impl DataWriter {
     /// Queues `item` behind every queued item and starts writing if idle.
     pub(super) fn push(&mut self, item: DataQueueItem) {
         self.queue.push_back(item);
+        self.start();
+    }
+
+    /// Queues a `HeaderMeta` ahead of every queued item but earlier
+    /// `HeaderMeta`s and starts writing if idle (bpv1-8). It still waits
+    /// behind the frames already handed to the transport.
+    pub(super) fn push_header_meta(&mut self, message: Box<Bpv1Message>) {
+        self.queue.push_header_meta(message);
         self.start();
     }
 
@@ -1884,13 +1912,6 @@ impl DataWriter {
 pub(super) fn control_input(frame: &Frame) -> Result<PeerInput, Bpv1CloseRow> {
     let msg = decode_frame::<Bpv1Message>(frame).map_err(|_| Bpv1CloseRow::Row2Decode)?;
     Ok(match msg {
-        Bpv1Message::HeaderMeta { ref header, .. } => {
-            let block_id = parse_header(header).ok_or(Bpv1CloseRow::Row2Decode)?.hash();
-            PeerInput::RecvHeaderMeta {
-                block_id,
-                message: Box::new(msg),
-            }
-        }
         Bpv1Message::Want {
             want_id,
             block_id,
@@ -1924,28 +1945,40 @@ pub(super) fn data_input(frame: Frame) -> Result<PeerInput, Bpv1CloseRow> {
                 payload: frame.payload,
             })
         }
-        message_type::HAVE | message_type::WANT_END => match decode_frame::<Bpv1Message>(&frame) {
-            Ok(Bpv1Message::Have {
-                block_id,
-                flags,
-                form,
-                indices,
-            }) => PeerInput::RecvHave(RecvHave {
-                block_id,
-                flags,
-                form,
-                indices,
-                frame_bytes: frame.payload.len(),
-            }),
-            Ok(Bpv1Message::WantEnd { want_id, sent, .. }) => {
-                PeerInput::RecvWantEnd(RecvWantEnd { want_id, sent })
+        message_type::HEADER_META | message_type::HAVE | message_type::WANT_END => {
+            match decode_frame::<Bpv1Message>(&frame) {
+                Ok(msg @ Bpv1Message::HeaderMeta { .. }) => {
+                    let Bpv1Message::HeaderMeta { ref header, .. } = msg else {
+                        unreachable!("matched HeaderMeta");
+                    };
+                    let block_id = parse_header(header).ok_or(Bpv1CloseRow::Row2Decode)?.hash();
+                    PeerInput::RecvHeaderMeta {
+                        block_id,
+                        message: Box::new(msg),
+                    }
+                }
+                Ok(Bpv1Message::Have {
+                    block_id,
+                    flags,
+                    form,
+                    indices,
+                }) => PeerInput::RecvHave(RecvHave {
+                    block_id,
+                    flags,
+                    form,
+                    indices,
+                    frame_bytes: frame.payload.len(),
+                }),
+                Ok(Bpv1Message::WantEnd { want_id, sent, .. }) => {
+                    PeerInput::RecvWantEnd(RecvWantEnd { want_id, sent })
+                }
+                // A `Have` flags byte other than none, push, or push and relay,
+                // each with or without the bitmap bit, is a reserved flag
+                // (decision-24, decision-33).
+                Err(WireError::ReservedFlags(_)) => return Err(Bpv1CloseRow::Row1FrameHeader),
+                _ => return Err(Bpv1CloseRow::Row2Decode),
             }
-            // A `Have` flags byte other than none, push, or push and relay,
-            // each with or without the bitmap bit, is a reserved flag
-            // (decision-24, decision-33).
-            Err(WireError::ReservedFlags(_)) => return Err(Bpv1CloseRow::Row1FrameHeader),
-            _ => return Err(Bpv1CloseRow::Row2Decode),
-        },
+        }
         _ => return Err(Bpv1CloseRow::Row1FrameHeader),
     })
 }
@@ -2025,11 +2058,6 @@ async fn run_peer_routine(
             frame = ctrl_recv.recv() => {
                 let Some(frame) = frame else { break };
                 match control_input(&frame) {
-                    Ok(input @ PeerInput::RecvHeaderMeta { block_id, .. }) => {
-                        tracing::debug!(target: "bpv1_stage", %block_id, peer = ?peer_node,
-                            session_gen, "header_meta_read");
-                        input
-                    }
                     Ok(PeerInput::RecvWant(want)) => {
                         tracing::debug!(target: "bpv1_stage", block_id = %want.block_id,
                             peer = ?peer_node, want_id = want.want_id, stripe = want.stripe,
@@ -2047,6 +2075,11 @@ async fn run_peer_routine(
             frame = data_recv.recv(), if !data_paused => {
                 let Some(frame) = frame else { break };
                 match data_input(frame) {
+                    Ok(input @ PeerInput::RecvHeaderMeta { block_id, .. }) => {
+                        tracing::debug!(target: "bpv1_stage", %block_id, peer = ?peer_node,
+                            session_gen, "header_meta_read");
+                        input
+                    }
                     Ok(PeerInput::RecvPartPrefix(part)) => {
                         tracing::debug!(target: "bpv1_stage", block_id = %part.block_id,
                             peer = ?peer_node, index = part.index, session_gen, "part_frame_read");
@@ -2128,6 +2161,7 @@ async fn run_peer_routine(
             .is_some_and(|s| s.conn_id == conn_id && s.session_gen == session_gen)
         {
             sessions.remove(&peer_node);
+            node.fallback.set_peer_live(peer_node, false);
         }
     }
     // `SessionEnded` releases every claim and pending push of this session,
@@ -2348,6 +2382,7 @@ fn record_peer_event(event: &PeerEvent, peer: &NodeId) {
                 DropReason::EarlyOversize => "early_oversize",
                 DropReason::LocalCapacity => "local_capacity",
                 DropReason::NotAdmitted => "not_admitted",
+                DropReason::MetaDropped => "meta_dropped",
             };
             metrics::counter!("zakura.p2p.bpv1.part.dropped", "reason" => label).increment(1);
         }
@@ -2530,9 +2565,108 @@ fn record_proposer_event(event: &ProposerEvent) {
     }
 }
 
+/// Runs one `table` transition at `now` and applies its effects on the
+/// shared body claims before the caller unlocks `table`.
+///
+/// Publishes the window first, because native block sync and header sync read
+/// it when they react to a header. Then applies the step's claims, extensions
+/// and releases in order, and returns the step without them. Several tasks
+/// step `table`, and each runs the rest of its outputs after unlocking. The
+/// shared claims know an entry only by its hash, so a claim or release run
+/// after unlocking could land after a later step's claim or release of the
+/// same hash.
+fn step_block_table(
+    table: &mut BlockTable,
+    fallback: &dyn BlockFallbackPort,
+    now: Instant,
+    input: BlockInput,
+) -> BlockStep {
+    let mut step = table.step(now, input);
+    if let Some(window) = table.take_window_change() {
+        fallback.publish_window(window);
+    }
+    step.outputs.retain(|output| match *output {
+        BlockOutput::ClaimBody { block_id, deadline } => {
+            let installed = fallback.claim(block_id, deadline);
+            tracing::debug!(target: "bpv1_stage", %block_id, installed, "body_claim_installed");
+            false
+        }
+        BlockOutput::ExtendBodyClaim { block_id, deadline } => {
+            let extended = fallback.extend(block_id, deadline);
+            tracing::debug!(target: "bpv1_stage", %block_id, extended, "body_claim_extended");
+            false
+        }
+        BlockOutput::ReleaseBodyClaim { block_id, reason } => {
+            let released = fallback.release(block_id, reason);
+            tracing::debug!(target: "bpv1_stage", %block_id, ?reason, released,
+                "body_claim_released");
+            false
+        }
+        _ => true,
+    });
+    step
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Several tasks step the block table and run the rest of each step's
+    /// outputs after unlocking it, in any order. The shared claims still
+    /// follow the table's step order, so a later copy of an ended admission's
+    /// metadata never takes the body back from native block sync.
+    #[test]
+    fn body_claims_follow_the_block_table_step_order() {
+        use super::super::{
+            blocks::{BlockConfig, HeaderAdmissionResult},
+            test_support::{admit_work, make_envelope, node_id, TEST_TIP_HASH},
+        };
+        use zakura_node_services::body_claims::SharedBodyClaims;
+
+        let claims = SharedBodyClaims::new();
+        let t0 = Instant::now();
+        let h = block::Hash([0xC3; 32]);
+        let coding = Profile::TINY.derive_coding(64, 2).unwrap();
+        let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+        let mut step = |input| step_block_table(&mut table, &claims, t0, input);
+        step(BlockInput::TipHeight {
+            height: 9,
+            hash: TEST_TIP_HASH,
+        });
+        let meta = |from: u8| BlockInput::MetaReceived {
+            envelope: make_envelope(h, coding, [0x5A; 32], node_id(from)),
+            from_peer: node_id(from),
+            session_gen: 1,
+        };
+
+        let first = step(meta(1));
+        assert!(claims.is_claimed(h, t0), "the claim precedes the header");
+        let ended = step(BlockInput::HeaderAdmitted {
+            work_id: admit_work(&first),
+            result: HeaderAdmissionResult::LocalError,
+        });
+        assert!(!claims.is_claimed(h, t0), "the ended admission released it");
+        let retry = step(meta(2));
+        assert!(
+            !claims.is_claimed(h, t0),
+            "native block sync keeps a released body"
+        );
+
+        // The shell runs `retry` before `ended` here, as a task that unlocked
+        // later can. Neither carries a claim output to reorder.
+        for output in retry.outputs.iter().chain(&ended.outputs) {
+            assert!(
+                !matches!(
+                    output,
+                    BlockOutput::ClaimBody { .. }
+                        | BlockOutput::ExtendBodyClaim { .. }
+                        | BlockOutput::ReleaseBodyClaim { .. }
+                ),
+                "{output:?} ran under the table lock"
+            );
+        }
+        assert!(!claims.is_claimed(h, t0));
+    }
 
     #[test]
     fn custom_service_starts_with_the_endpoint_node_id() {

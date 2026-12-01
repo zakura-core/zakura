@@ -944,13 +944,11 @@ impl Routine {
     }
 
     /// Handles one frame from the peer. Returns `false` for a frame that
-    /// does not decode, which closes the connection and ends the session.
+    /// does not decode, or a message that breaks a rule the routine checks,
+    /// which closes the connection and ends the session.
     async fn frame(&mut self, frame: &Frame) -> bool {
         match decode_frame::<TxRelayMessage>(frame) {
-            Ok(message) => {
-                self.message(message).await;
-                true
-            }
+            Ok(message) => self.message(message).await,
             Err(_) => {
                 self.io.close.close(fault(CloseRow::RELAY_CLOSE_3));
                 false
@@ -988,18 +986,29 @@ impl Routine {
                 self.io.close.close(fault(CloseRow::RELAY_CLOSE_3));
                 return false;
             };
-            self.message(message).await;
+            if !self.message(message).await {
+                return false;
+            }
         }
         true
     }
 
     /// Hands one decoded message to the machine. A `Tx` body waits for its
-    /// decode on the blocking pool first.
-    async fn message(&mut self, message: TxRelayMessage) {
+    /// decode on the blocking pool first. A `HaveCredit` touches only this
+    /// session, so it goes to the machine without the node's lock, and the
+    /// grant rule bounds how often a peer can send one. Returns `false` for
+    /// a grant outside that rule, which closes the connection.
+    async fn message(&mut self, message: TxRelayMessage) -> bool {
         count(&message, "received");
         #[cfg(zakura_sim)]
         self.report_received(&message);
         match message {
+            TxRelayMessage::HaveCredit(add) => {
+                if !self.machine.have_credit(add) {
+                    self.io.close.close(fault(CloseRow::RELAY_CLOSE_18));
+                    return false;
+                }
+            }
             TxRelayMessage::Hello {
                 serves,
                 max_tx_bytes,
@@ -1038,7 +1047,7 @@ impl Routine {
                     machine.tx_arrived(shared, pool, id, size, arrived)
                 });
                 if !read {
-                    return;
+                    return true;
                 }
                 // Decoding checks the body's curve points and `UnminedTx`
                 // hashes it, so both run on the blocking pool, outside the
@@ -1053,7 +1062,7 @@ impl Routine {
                 .await;
                 // A decode is cancelled only when the runtime shuts down.
                 let Ok(decoded) = resume_task_panic(decoded) else {
-                    return;
+                    return true;
                 };
                 match decoded {
                     Some(body) => {
@@ -1069,6 +1078,7 @@ impl Routine {
                 }
             }
         }
+        true
     }
 
     /// Hands one of this session's pool results to the machine.
@@ -1219,6 +1229,7 @@ impl Routine {
                 size: u32::try_from(body.len()).unwrap_or(u32::MAX),
             },
             TxRelayMessage::NotFound(id) => Received::NotFound(*id),
+            TxRelayMessage::HaveCredit(add) => Received::HaveCredit(*add),
         };
         observer(TxRelayEvent::Received {
             session: self.machine.session().0,
@@ -1285,6 +1296,8 @@ impl Routine {
                 serving: state.serving.len(),
                 pending: state.pending.len(),
                 waiting: state.waiting.len(),
+                slots: state.slots(),
+                granted: state.granted,
                 known: state.known.len(),
                 cooling,
             },
@@ -1303,6 +1316,9 @@ impl Routine {
             RelayEffect::Serve { id, .. } => self.serve(id),
             RelayEffect::NotFound { id, .. } => {
                 self.send(TX_RELAY_STATE_KIND, &TxRelayMessage::NotFound(id));
+            }
+            RelayEffect::Credit { add, .. } => {
+                self.send(TX_RELAY_STATE_KIND, &TxRelayMessage::HaveCredit(add));
             }
             RelayEffect::Close { session, reason } => {
                 if session == self.machine.session() {
@@ -1633,8 +1649,9 @@ fn ended_result(
     }
 }
 
-/// Counts one message `direction` ("sent" or "received"): ids for `Have`, one
-/// for each other message. `Hello` is not counted.
+/// Counts one message `direction` ("sent" or "received"): ids for `Have`,
+/// entries added for `HaveCredit`, one for each other message. `Hello` is
+/// not counted.
 fn count(message: &TxRelayMessage, direction: &'static str) {
     let (name, amount) = match message {
         TxRelayMessage::Hello { .. } => return,
@@ -1643,6 +1660,7 @@ fn count(message: &TxRelayMessage, direction: &'static str) {
         TxRelayMessage::GetTxs(_) => ("zakura.p2p.tx_relay.get_txs", 1),
         TxRelayMessage::Tx { .. } => ("zakura.p2p.tx_relay.tx", 1),
         TxRelayMessage::NotFound(_) => ("zakura.p2p.tx_relay.not_found", 1),
+        TxRelayMessage::HaveCredit(add) => ("zakura.p2p.tx_relay.have_credit", u64::from(*add)),
     };
     metrics::counter!(name, "direction" => direction).increment(amount);
 }
@@ -1700,6 +1718,7 @@ fn close_outcome(reason: CloseReason) -> CloseOutcome {
             Violation::WrongSize => fault(CloseRow::RELAY_CLOSE_10),
             Violation::WrongId => fault(CloseRow::RELAY_CLOSE_11),
             Violation::Undecodable => fault(CloseRow::RELAY_CLOSE_12),
+            Violation::CreditOverrun => fault(CloseRow::RELAY_CLOSE_17),
             Violation::RequestedTwice => {
                 CloseOutcome::neutral(ResourceRefusal, "tx-relay: id requested twice")
             }

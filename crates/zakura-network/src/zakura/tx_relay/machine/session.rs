@@ -21,8 +21,8 @@ use super::{
     wanted::{Admission, Changes},
     CallId, CloseReason, EntryGen, Granted, HaveRoom, Logged, Mail, NodeEffect, Paid, PeerKey,
     PoolView, RelayEffect, SessionId, Shared, Time, Unreserved, Verdict, Violation, WaiterId,
-    HAVE_RETRY, INITIAL_WINDOW, MAX_OUTSTANDING_BYTES, MAX_SERVES, MAX_TX_BYTES, PARK_COOLDOWN,
-    PENDING_CAP, PENDING_PER_PEER, PENDING_SHARE,
+    GRANT_INTERVAL, GRANT_MIN, HAVE_CREDIT, HAVE_RETRY, INITIAL_WINDOW, MAX_OUTSTANDING_BYTES,
+    MAX_SERVES, MAX_TX_BYTES, PARK_COOLDOWN,
 };
 use crate::zakura::tx_relay::wire::{have_payload_bound, MAX_HAVE_ENTRIES};
 
@@ -73,6 +73,10 @@ pub(crate) struct PeerMachine {
     /// No `Have` goes before this: the last try found no room for every
     /// requested body, its last `Have` unwritten, or the byte rate short.
     have_due: Option<Time>,
+    /// When it last granted its peer `Have` credit.
+    last_grant: Option<Time>,
+    /// When the next grant may go, while one waits for [`GRANT_INTERVAL`].
+    grant_due: Option<Time>,
     /// Where it reads the wanted table's ring from.
     ring_cursor: u64,
     /// Its peer's park let it in, so a stall closes its connection.
@@ -103,6 +107,8 @@ impl PeerMachine {
             held_due: None,
             timers: Timers::default(),
             have_due: None,
+            last_grant: None,
+            grant_due: None,
             ring_cursor: shared.wanted.ring_end(),
             readmitted: admission == SessionAdmission::Readmitted,
             ended: false,
@@ -132,7 +138,7 @@ impl PeerMachine {
     }
 
     /// The time of its last input.
-    #[cfg(zakura_sim)]
+    #[cfg(any(test, zakura_sim))]
     pub(crate) fn clock(&self) -> Time {
         self.now
     }
@@ -169,12 +175,7 @@ impl PeerMachine {
             self.state.window = INITIAL_WINDOW.min(hello.serves);
             // Announcements it made before can join the table now, if it
             // has the go.
-            if shared.reactor.has_go(self.state.peer, self.session) {
-                let waiting: Vec<(UnminedTxId, u32)> = std::mem::take(&mut self.state.waiting)
-                    .into_iter()
-                    .collect();
-                self.take_ids(shared, pool, &waiting);
-            }
+            self.take_waiting(shared, pool);
         }
         self.settle(shared, pool);
     }
@@ -191,34 +192,35 @@ impl PeerMachine {
         if self.ended {
             return;
         }
-        let peer = self.state.peer;
-        if shared.reactor.is_cooling(peer, self.now) {
-            // A cooling peer's ids are not taken, but it still has them, so
-            // none is announced back to it.
-            let ids = entries.iter().map(|(id, _)| (*id, shared.short(*id)));
-            self.state.mark_all_known(ids, pool.last_seq());
-            return self.settle(shared, pool);
-        }
-        let hello = self.state.hello.is_some();
-        if shared.reactor.has_go(peer, self.session) && hello {
+        // Credit comes first, whatever the session holds: this node booked
+        // every grant before sending it, so a conformant peer never passes
+        // what it was granted.
+        let Some(left) = self.state.granted.checked_sub(entries.len()) else {
+            return self.violation(shared, Violation::CreditOverrun);
+        };
+        self.state.granted = left;
+        if self.may_take(shared) {
             self.take_ids(shared, pool, entries);
         } else {
             // A session waiting for the go keeps its announcements to itself,
-            // filtered and bounded as the pending set is, so one peer never
-            // holds two shares of the table. So does one without a `Hello`,
-            // which could never be asked, so it cannot keep an entry alive.
+            // filtered as the pending set is, so one peer never holds two
+            // shares of the table. So does one without a `Hello`, which
+            // could never be asked, so it cannot keep an entry alive, and one
+            // whose peer cools, which this node grants credit but doesn't ask
+            // until the cooldown ends. Each takes a credit slot, so the
+            // credit bounds them. An id it already holds takes no second.
             let ids = entries.iter().map(|(id, _)| (*id, shared.short(*id)));
             self.state.mark_all_known(ids, pool.last_seq());
             let state = &mut self.state;
             for (id, size) in entries.iter().copied() {
-                if pool.holds(&id) || size > MAX_TX_BYTES || state.waiting.contains_key(&id) {
+                if pool.holds(&id)
+                    || size > MAX_TX_BYTES
+                    || state.pending.contains(id)
+                    || state.reannounced.contains_key(&id)
+                {
                     continue;
                 }
-                if state.waiting.len() < PENDING_PER_PEER {
-                    state.waiting.insert(id, size);
-                } else {
-                    state.overflow = state.overflow.saturating_add(1);
-                }
+                state.waiting.entry(id).or_insert(size);
             }
         }
         self.settle(shared, pool);
@@ -660,19 +662,25 @@ impl PeerMachine {
     // Outputs and observations.
 
     /// The `Have` to send now, if one may go: as [`Self::take_have`] takes
-    /// them, up to [`MAX_HAVE_ENTRIES`] of its queued announcements. One goes
-    /// only while the data writer keeps room for every body the peer may
-    /// have requested, and once `room` says the byte rate pays for the
-    /// frame and the last `Have` is written. Otherwise the session tries
-    /// again when the rate pays, or after [`HAVE_RETRY`], since a write
-    /// wakes nothing.
+    /// them, up to [`MAX_HAVE_ENTRIES`] of its queued announcements and
+    /// within the peer's credit. One goes only while the data writer keeps
+    /// room for every body the peer may have requested, and once `room`
+    /// says the byte rate pays for the frame and the last `Have` is written.
+    /// Otherwise the session tries again when the rate pays, or after
+    /// [`HAVE_RETRY`], since a write wakes nothing. With no credit it sets no
+    /// timer: the peer's grant wakes it.
     pub(crate) fn next_have(
         &mut self,
         pool: &dyn PoolView,
         room: HaveRoom<impl FnOnce(u64) -> Paid>,
         now: Time,
     ) -> Vec<(UnminedTxId, u32)> {
-        let queued = self.state.announced.queued().min(MAX_HAVE_ENTRIES);
+        let queued = self
+            .state
+            .announced
+            .queued()
+            .min(MAX_HAVE_ENTRIES)
+            .min(self.state.peer_credit);
         if self.ended || queued == 0 || self.have_due.is_some_and(|due| now < due) {
             return Vec::new();
         }
@@ -696,19 +704,39 @@ impl PeerMachine {
     }
 
     /// Takes up to `max` of its queued announcements that the pool shows
-    /// now, oldest first, with their sizes, for one `Have` frame. They count
-    /// as sent: the frame goes on the data stream ahead of any body it lets
-    /// the peer request. A child waits for a parent whose announcement has
-    /// not gone out yet, so the peer never fetches the child first and
-    /// holds it waiting for the parent.
+    /// now, oldest first, with their sizes, for one `Have` frame, within the
+    /// peer's credit, which they spend. They count as sent: the frame goes
+    /// on the data stream ahead of any body it lets the peer request. A
+    /// child waits for a parent whose announcement has not gone out yet, so
+    /// the peer never fetches the child first and holds it waiting for the
+    /// parent, and a credit that runs out leaves the child behind, never
+    /// the parent.
     pub(crate) fn take_have(&mut self, pool: &dyn PoolView, max: usize) -> Vec<(UnminedTxId, u32)> {
         let held = &self.state.held;
-        self.state.announced.take(
-            max,
+        let taken = self.state.announced.take(
+            max.min(self.state.peer_credit),
             |id| pool.holds(id).then(|| pool.size(id)).flatten(),
             |id| pool.parents(id),
             |parent| held.contains(*parent),
-        )
+        );
+        self.state.peer_credit -= taken.len();
+        taken
+    }
+
+    /// The peer granted `add` more `Have` entries. Returns whether the grant
+    /// keeps the rule: at least [`GRANT_MIN`], and never past
+    /// [`HAVE_CREDIT`] in all, which ties each grant to entries this node
+    /// sent. A grant outside it is a broken wire rule, and the IO closes
+    /// the connection. It touches only this session, so the IO applies it
+    /// without the node's lock.
+    pub(crate) fn have_credit(&mut self, add: u32) -> bool {
+        let add = usize::try_from(add).unwrap_or(usize::MAX);
+        let room = HAVE_CREDIT - self.state.peer_credit;
+        if add < GRANT_MIN || add > room {
+            return false;
+        }
+        self.state.peer_credit += add;
+        true
     }
 
     /// How many of its announcements wait for a `Have`.
@@ -779,6 +807,9 @@ impl PeerMachine {
         if let Some(at) = self.have_due.filter(|at| *at > now) {
             assert_eq!(due(Timer::Have), Some(at), "relay/have-retry-timer");
         }
+        if let Some(at) = self.grant_due.filter(|at| *at > now) {
+            assert_eq!(due(Timer::Grant), Some(at), "relay/grant-timer");
+        }
     }
 
     // The step loop.
@@ -792,17 +823,50 @@ impl PeerMachine {
         }
         shared.refresh(self.now);
         self.expire(shared);
+        // A cooldown that ended lets what its peer announced meanwhile in.
+        self.take_waiting(shared, pool);
         self.release_adverts(shared, pool);
     }
 
-    /// Files again what the wanted table's ring says changed, then claims
-    /// what it can.
+    /// Files again what the wanted table's ring says changed, claims what
+    /// it can, then grants the credit that frees.
     pub(crate) fn settle(&mut self, shared: &mut Shared, pool: &dyn PoolView) {
         if self.ended {
             return;
         }
         self.fill(shared, pool);
+        self.grant(shared);
         self.drop_stale_timers();
+    }
+
+    /// Grants the peer every free credit slot, once at least [`GRANT_MIN`]
+    /// are free and [`GRANT_INTERVAL`] passed since the last grant. The
+    /// grant is booked before it goes, so the peer never holds more credit
+    /// than this node counts. Fewer free slots wait for more to free, and
+    /// set no timer.
+    fn grant(&mut self, shared: &mut Shared) {
+        let free = self.state.free_credit();
+        if free < GRANT_MIN {
+            self.grant_due = None;
+            return;
+        }
+        let due = self
+            .last_grant
+            .map_or(self.now, |at| at.saturating_add(GRANT_INTERVAL));
+        if due > self.now {
+            if self.grant_due != Some(due) {
+                self.grant_due = Some(due);
+                self.timers.push(due, Timer::Grant);
+            }
+            return;
+        }
+        self.grant_due = None;
+        self.last_grant = Some(self.now);
+        self.state.granted += free;
+        shared.effects.push(RelayEffect::Credit {
+            session: self.session,
+            add: u32::try_from(free).expect("a grant is at most HAVE_CREDIT, which fits a u32"),
+        });
     }
 
     /// Ends this session if a charge in this step closed its peer.
@@ -834,6 +898,7 @@ impl PeerMachine {
                 .is_some_and(|request| request.gives_up_at == Some(at)),
             Timer::Held => self.state.held.has_due(at),
             Timer::Have => self.have_due == Some(at),
+            Timer::Grant => self.grant_due == Some(at),
         }
     }
 
@@ -1063,7 +1128,7 @@ impl PeerMachine {
         for pending in self.state.pending.iter() {
             shared.wanted.unhold(pending.id, pending.generation);
         }
-        self.state.pending.clear(&mut shared.pending);
+        self.state.pending.clear();
         for (waiter, submitted) in self.submitted_at.drain() {
             shared.ended_submitted.insert(waiter, submitted);
         }
@@ -1112,12 +1177,28 @@ impl PeerMachine {
         }
         // Without a `Hello` it could never be asked, so its announcements
         // wait for one.
-        if state.hello.is_some() {
-            let waiting: Vec<(UnminedTxId, u32)> = std::mem::take(&mut self.state.waiting)
-                .into_iter()
-                .collect();
-            self.take_ids(shared, pool, &waiting);
+        self.take_waiting(shared, pool);
+    }
+
+    /// Whether it takes announced ids into the table now: it has the go and
+    /// its peer's `Hello`, and its peer isn't cooling.
+    fn may_take(&self, shared: &Shared) -> bool {
+        let peer = self.state.peer;
+        self.state.hello.is_some()
+            && shared.reactor.has_go(peer, self.session)
+            && !shared.reactor.is_cooling(peer, self.now)
+    }
+
+    /// Takes the ids it kept waiting into the table, once it may. Each keeps
+    /// the credit slot it held.
+    fn take_waiting(&mut self, shared: &mut Shared, pool: &dyn PoolView) {
+        if self.state.waiting.is_empty() || !self.may_take(shared) {
+            return;
         }
+        let waiting: Vec<(UnminedTxId, u32)> = std::mem::take(&mut self.state.waiting)
+            .into_iter()
+            .collect();
+        self.take_ids(shared, pool, &waiting);
     }
 
     /// Takes announced ids into this session, which has the go: its pending
@@ -1148,11 +1229,6 @@ impl PeerMachine {
             }
             let entry = shared.wanted.entry(id);
             let current = entry.map(|entry| entry.generation);
-            // No session holds it, though a claim may: the body of a session
-            // that ended can still wait for its verdict. Such an id has no
-            // source left if that verdict leaves it undecided, so it is a
-            // first source. The claim still stops a second fetch meanwhile.
-            let first = entry.is_none_or(|entry| entry.holders == 0);
             // A peer that tried this entry is not asked again, however often
             // it announces the id, until the entry ends.
             if current.is_some_and(|generation| shared.wanted.has_tried(state.peer, id, generation))
@@ -1172,38 +1248,28 @@ impl PeerMachine {
             if already || busy || !taken.insert(id) {
                 continue;
             }
-            fresh.push((id, size, first));
+            fresh.push((id, size));
         }
-        // Each id's room is decided before the table changes, so an id that
-        // does not fit leaves no holder behind. See `PENDING_CAP` for the
-        // rule.
-        let mut dropped: u64 = 0;
-        for (id, size, first) in fresh {
-            let share = self.state.pending.len() < PENDING_SHARE;
-            let records = shared.pending;
-            let node = records < PENDING_CAP || (first && records < 2 * PENDING_CAP);
-            if self.state.room() == 0 || !(share || node) {
-                dropped = dropped.saturating_add(1);
-                continue;
-            }
+        // Credit already bounds what the session holds, so every fresh id is
+        // taken.
+        for (id, size) in fresh {
             // The set keeps one reference per id, and one it still holds
             // here names an entry that ended, which its next read of the
             // ring would drop.
             if let Some(stale) = self.state.pending.of(id) {
                 self.drop_decided(shared, id, stale.generation);
             }
+            // A cooling peer's id waiting here can be taken first by a
+            // `NotFound` that its announcement overtook, and moves its slot.
+            self.state.waiting.shift_remove(&id);
             let generation = shared.wanted.hold(id, self.now);
-            self.state.pending.push(
-                Pending {
-                    id,
-                    generation,
-                    size,
-                },
-                &mut shared.pending,
-            );
+            self.state.pending.push(Pending {
+                id,
+                generation,
+                size,
+            });
             file(&mut self.state, &shared.wanted, id);
         }
-        self.state.overflow = self.state.overflow.saturating_add(dropped);
     }
 
     /// Reconsiders announcing `id` to its peer, as a read of its admission
@@ -1285,11 +1351,7 @@ impl PeerMachine {
     /// Drops this session's pending reference to `id` in `generation`,
     /// which its peer tried.
     fn drop_tried_reference(&mut self, shared: &mut Shared, id: UnminedTxId, generation: EntryGen) {
-        if self
-            .state
-            .take_pending_of(id, generation, &mut shared.pending)
-            .is_some()
-        {
+        if self.state.take_pending_of(id, generation).is_some() {
             shared.wanted.unhold(id, generation);
         }
     }
@@ -1310,8 +1372,9 @@ impl PeerMachine {
             match timer {
                 Timer::Deadline(id) => missed.push(id),
                 Timer::GiveUp(_) => unresponsive = true,
-                // The IO looks at the adverts after every step.
-                Timer::Held | Timer::Have => {}
+                // The IO looks at the adverts after every step, and every
+                // step ends by granting what it may.
+                Timer::Held | Timer::Have | Timer::Grant => {}
             }
         }
         // In the order of a walk over the session's requests, so the effects
@@ -1635,7 +1698,7 @@ impl PeerMachine {
     /// Drops this session's references to `id` in `generation`, which was
     /// decided, and gives back a fetch of it the session still had.
     fn drop_decided(&mut self, shared: &mut Shared, id: UnminedTxId, generation: EntryGen) {
-        self.state.drop_decided(id, generation, &mut shared.pending);
+        self.state.drop_decided(id, generation);
         if let Some(reservation) = self
             .state
             .requests
@@ -1678,6 +1741,8 @@ pub(crate) enum Timer {
     Held,
     /// The session may try its next `Have` again.
     Have,
+    /// The session may grant its peer more `Have` credit.
+    Grant,
 }
 
 /// Timers in the order they come due, so the next is at the front. A timer

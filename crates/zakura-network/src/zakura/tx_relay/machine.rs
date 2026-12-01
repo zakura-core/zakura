@@ -175,14 +175,25 @@
 //!   and its pool slot goes back. A body that passes goes to the pool under
 //!   its reservation whatever happens next: a decision, a cancelled fetch,
 //!   or the session ending. The pool answers it, which frees the slot.
-//! - **Overflow is counted and is never a violation.** An announcement
-//!   that finds its session's pending set full is dropped, and so is one
-//!   [`PENDING_CAP`] turns away. That cap stops copies of ids some session
-//!   holds before it stops an id's first source, so when peers announce
-//!   the same pool, copies of its early ids never cost a later id its only
-//!   source. Ids a session keeps while it waits for the go or a `Hello` are
-//!   bounded by its own pending bound, and join the table by the same rule
-//!   once it may fetch.
+//! - **A peer announces only what this node granted.** Each session gives
+//!   its peer [`HAVE_CREDIT`] `Have` entries when it opens, on both sides,
+//!   and grants more as its ids leave. An id holds one credit slot while
+//!   it is pending, waiting for the go or a `Hello`, or announced again
+//!   beside an old request, however many of those hold it, and frees it
+//!   when none does. Unused credit and the slots stay within
+//!   [`HAVE_CREDIT`], so a session's ids are bounded by its own credit and
+//!   no other session's announcements can take its room. A cooling peer's
+//!   announcements wait, holding their slots, and join the table when the
+//!   cooldown ends, so a first cooldown loses none of them. A replacement
+//!   session gets its own credit at once, so while the old session's
+//!   routine still holds its ids, one connection holds at most twice
+//!   [`HAVE_CREDIT`]. A grant is booked
+//!   before it goes, and the streams are reliable, so a conformant peer
+//!   never sends more entries than its credit: a `Have` past it closes the
+//!   connection. A session grants only once [`GRANT_MIN`] slots are free,
+//!   at most once per [`GRANT_INTERVAL`]. The sender keeps what its credit
+//!   doesn't cover queued, and takes a grant only within the grant rule:
+//!   at least [`GRANT_MIN`], and never past [`HAVE_CREDIT`] in all.
 //! - **The skip set is bounded.** A session never tells its peer about an
 //!   id the peer still has pending or in flight, on this session or in a
 //!   body the reactor holds for it, and the supplier's sessions mark an id
@@ -207,7 +218,7 @@
 //!   routine reads the ring. A session that still held a fetch of the
 //!   decided entry gives its reservation back then.
 //! - **The table has no cap of its own.** An entry lives while a pending set
-//!   holds it or a claim covers it, so each peer fills only its own share,
+//!   holds it or a claim covers it, so each peer fills only its own credit,
 //!   plus its at most [`MAX_SERVES`] unsettled submissions.
 //! - **A full pool costs one probe per backoff.** After a `NoRoom` nobody
 //!   claims until the backoff ends or a verdict frees a slot.
@@ -273,6 +284,7 @@ use self::{
     session::Submitted,
     wanted::{Entry, WantedIds},
 };
+use super::wire::MAX_HAVE_ENTRIES;
 
 /// Time since a base the IO holds.
 pub(crate) type Time = Duration;
@@ -287,22 +299,17 @@ pub(crate) const INITIAL_WINDOW: usize = 5;
 // Both widen losslessly: `INITIAL_WINDOW` is 5 and `MAX_TX_BYTES` a `u32`.
 pub(crate) const MAX_OUTSTANDING_BYTES: u64 = INITIAL_WINDOW as u64 * MAX_TX_BYTES as u64;
 
-/// Ids one session may hold pending: a whole pool at the default size.
-pub(crate) const PENDING_PER_PEER: usize = 8_000;
+/// The `Have` entries a session lets its peer send before any grant, and
+/// the most ids the session holds for it: one full `Have`.
+pub(crate) const HAVE_CREDIT: usize = MAX_HAVE_ENTRIES;
 
-/// The node-wide pending cap, eight full pending sets (*provisional*). A
-/// session with room takes an announced id while it holds fewer than
-/// [`PENDING_SHARE`], while every session holds fewer pending records than
-/// this, or, if no session holds the id yet, fewer than twice this. So an
-/// id's first source is crowded out only by twice the cap's records, and
-/// records stay within twice the cap plus every session's share. A record
-/// counts from when its set takes it until it leaves the set, however its
-/// entry ends.
-pub(crate) const PENDING_CAP: usize = 8 * PENDING_PER_PEER;
+/// The fewest entries one grant of `Have` credit carries, so grants cost
+/// at most one message per this many entries the peer sent.
+pub(crate) const GRANT_MIN: usize = 128;
 
-/// Ids every session may hold pending however many the others hold
-/// (*provisional*).
-pub(crate) const PENDING_SHARE: usize = 256;
+/// The least time between two grants of `Have` credit on one session: the
+/// `HaveCredit` row's send interval.
+pub(crate) const GRANT_INTERVAL: Duration = Duration::from_millis(250);
 
 /// How many peers the reactor remembers as having tried one wanted entry
 /// before it forgets any. Past that it forgets the oldest peer with no
@@ -311,7 +318,7 @@ pub(crate) const PENDING_SHARE: usize = 256;
 pub(crate) const TRIED_PER_ENTRY: usize = 64;
 
 /// Ids one session remembers its peer announcing or supplying.
-pub(crate) const KNOWN_CAP: usize = 2 * 8_000 + PENDING_PER_PEER;
+pub(crate) const KNOWN_CAP: usize = 24_000;
 
 /// The fixed part of a request's deadline.
 pub(crate) const BASE_DEADLINE: Duration = Duration::from_secs(8);
@@ -576,6 +583,8 @@ pub(crate) enum Violation {
     RequestedTwice,
     /// A request past the [`MAX_SERVES`] our `Hello` serves at once. Row 8.
     TooManyRequests,
+    /// A `Have` with more entries than this node granted. Row 17.
+    CreditOverrun,
 }
 
 /// What `tx-relay` does, on the wire and at the pool.
@@ -608,6 +617,13 @@ pub(crate) enum RelayEffect {
         session: SessionId,
         /// The id.
         id: UnminedTxId,
+    },
+    /// Grant the peer `add` more `Have` entries, already booked.
+    Credit {
+        /// The session.
+        session: SessionId,
+        /// The entries added.
+        add: u32,
     },
     /// Close the session's connection.
     Close {
@@ -794,9 +810,6 @@ pub(crate) struct Shared {
     /// `tx-relay` was told the core stopped, so it claims nothing more and
     /// a slot given back is no room.
     pub(crate) stopped: bool,
-    /// The pending records every session holds, which each pending set
-    /// counts as it changes. See [`PENDING_CAP`].
-    pub(crate) pending: usize,
     /// How many sessions hear of an admission at once, and when the rest do.
     pub(crate) fan_out: FanOut,
     /// The parameters of the keyed short-id hash.
@@ -832,7 +845,6 @@ impl Shared {
             best_tip: Height(0),
             current: true,
             stopped: false,
-            pending: 0,
             fan_out: config.fan_out,
             short_id,
             log_read: 0,
@@ -1586,6 +1598,20 @@ impl RelayMachine {
             .unwrap_or_default()
     }
 
+    /// `session`'s peer granted `add` more `Have` entries. A grant outside the
+    /// rule ends the session, as the IO closes its connection. Returns
+    /// whether the grant kept the rule. See [`PeerMachine::have_credit`].
+    pub(crate) fn have_credit(&mut self, session: SessionId, add: u32, now: Time) -> bool {
+        let kept = self
+            .machines
+            .get_mut(&session)
+            .is_none_or(|machine| machine.have_credit(add));
+        if !kept {
+            self.end(session, now);
+        }
+        kept
+    }
+
     /// Takes up to `max` of `session`'s queued announcements. See
     /// [`PeerMachine::take_have`].
     pub(crate) fn take_have(&mut self, session: SessionId, max: usize) -> Vec<(UnminedTxId, u32)> {
@@ -1821,14 +1847,21 @@ impl RelayMachine {
             let fetches = go && state.hello.is_some();
             let idle = state.pending.len() == 0 && state.in_flight() == 0;
             assert!(fetches || idle, "relay/only-go-and-hello-hold-or-fetch");
+            // Its own clock: a cooldown that ended since its last step lets
+            // its waiting ids in at its next.
+            let cooling = reactor.is_cooling(state.peer, machine.clock());
             let waits = !state.waiting.is_empty();
-            assert!(!(fetches && waits), "relay/go-and-hello-take-waiting");
+            assert!(
+                !(fetches && waits) || cooling,
+                "relay/go-and-hello-take-waiting"
+            );
             let told = state.announced.iter().next().is_some() || state.held.first_due().is_some();
             assert!(go || !told, "relay/only-go-is-announced-to");
             let read = state.cursor == self.pool.last_seq;
             assert!(read || !go, "relay/go-reads-every-batch");
-            let held = state.pending.len().max(state.waiting.len());
-            assert!(held <= PENDING_PER_PEER, "relay/pending-bound");
+            let credit = state.slots().saturating_add(state.granted);
+            assert!(credit <= HAVE_CREDIT, "relay/credit-bound");
+            assert!(state.peer_credit <= HAVE_CREDIT, "relay/peer-credit-bound");
             assert!(state.known.len() <= KNOWN_CAP, "relay/known-bound");
             let asking = state.requests.len() + state.reserving.len();
             let served = state.hello.is_none_or(|hello| asking <= hello.serves);
@@ -1908,12 +1941,6 @@ impl RelayMachine {
             assert!(count <= MAX_SERVES, "relay/limit-counted-once");
         }
 
-        let pending: usize = self
-            .machines
-            .values()
-            .map(|machine| machine.state.pending.len())
-            .sum();
-        assert_eq!(self.shared.pending, pending, "relay/pending-count");
         // The table keeps nothing without a holder or a claim.
         for (id, entry) in wanted.entries() {
             let counted = references.get(&(*id, entry.generation)).copied();

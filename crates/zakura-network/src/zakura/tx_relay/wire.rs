@@ -1,11 +1,11 @@
-//! `tx-relay`'s wire: two streams behind one capability bit, and five
+//! `tx-relay`'s wire: two streams behind one capability bit, and six
 //! messages.
 //!
 //! The data stream carries `Have` and `Tx`, so a peer learns of new
 //! transactions only as fast as it drains bodies. The state stream carries
-//! `Hello`, `GetTxs` and `NotFound`, so this node's wants never wait behind
-//! its uploads. A `GetTxs` is answered on either stream: `Tx` on the data
-//! stream, `NotFound` on the state stream.
+//! `Hello`, `GetTxs`, `NotFound` and `HaveCredit`, so this node's wants and
+//! grants never wait behind its uploads. A `GetTxs` is answered on either
+//! stream: `Tx` on the data stream, `NotFound` on the state stream.
 
 use std::time::Duration;
 
@@ -20,13 +20,14 @@ use crate::zakura::{
     StreamQueueDepths,
 };
 
-/// Capability bit for `tx-relay`.
-pub const ZAKURA_CAP_TX_RELAY: u64 = 1 << 11;
+/// Capability bit for `tx-relay` (stream version 2). Bit `1 << 11`
+/// identified version 1, which had no `Have` credit. Do not reuse it.
+pub const ZAKURA_CAP_TX_RELAY: u64 = 1 << 14;
 
 /// The data stream's kind: `Have` and `Tx`.
 pub const TX_RELAY_DATA_KIND: u16 = 9;
 
-/// The state stream's kind: `Hello`, `GetTxs` and `NotFound`.
+/// The state stream's kind: `Hello`, `GetTxs`, `NotFound` and `HaveCredit`.
 pub const TX_RELAY_STATE_KIND: u16 = 10;
 
 /// The protocol's largest transaction, in bytes.
@@ -80,6 +81,7 @@ mod message_type {
     pub(super) const GET_TXS: u16 = 3;
     pub(super) const TX: u16 = 4;
     pub(super) const NOT_FOUND: u16 = 5;
+    pub(super) const HAVE_CREDIT: u16 = 6;
 }
 
 /// An exact transaction id: its mined id and its authorizing-data digest, or
@@ -225,6 +227,24 @@ const NOT_FOUND: MessageRule = MessageRule {
     },
 };
 
+/// `HaveCredit`: `Have` entries the receiver adds to the sender's credit.
+/// The cadence lets the receiver grant once per 250 ms, which a conformant
+/// receiver does at most, and records and forwards past it, since the
+/// state stream also carries unpaced `GetTxs`. What bounds a peer's grants
+/// is the grant rule, which the sender checks. *Provisional.*
+const HAVE_CREDIT: MessageRule = MessageRule {
+    name: "have-credit",
+    message_type: message_type::HAVE_CREDIT,
+    payload: PayloadLen::of::<LeU32>(),
+    role: MessageRole::Announcement {
+        cadence: Cadence {
+            capacity: Cadence::min_capacity(Duration::from_millis(250)),
+            refill_interval: Duration::from_millis(125),
+            send_interval: Duration::from_millis(250),
+        },
+    },
+};
+
 /// The data stream's frame cap: the largest `Tx` with its id, and room for
 /// the frame header.
 const DATA_FRAME_CAP: u32 = MAX_TX_BYTES + 4 * 1024;
@@ -263,7 +283,7 @@ pub(crate) const TX_RELAY_STATE_BUDGET: ReactorBudget = ReactorBudget {
 pub const TX_RELAY_STREAMS: [Stream; 2] = [
     Stream {
         kind: TX_RELAY_DATA_KIND,
-        version: 1,
+        version: 2,
         frame_cap: DATA_FRAME_CAP,
         capability: ZAKURA_CAP_TX_RELAY,
         messages: Some(&[HAVE, TX]),
@@ -277,10 +297,10 @@ pub const TX_RELAY_STREAMS: [Stream; 2] = [
     },
     Stream {
         kind: TX_RELAY_STATE_KIND,
-        version: 1,
+        version: 2,
         frame_cap: STATE_FRAME_CAP,
         capability: ZAKURA_CAP_TX_RELAY,
-        messages: Some(&[HELLO, GET_TXS, NOT_FOUND]),
+        messages: Some(&[HELLO, GET_TXS, NOT_FOUND, HAVE_CREDIT]),
         queue_depths: Some(StreamQueueDepths {
             inbound: 64,
             outbound: 64,
@@ -314,6 +334,8 @@ pub enum TxRelayMessage {
     },
     /// The requested id, which the sender cannot serve.
     NotFound(UnminedTxId),
+    /// More `Have` entries the sender may send: at least one.
+    HaveCredit(u32),
 }
 
 impl TxRelayMessage {
@@ -322,14 +344,16 @@ impl TxRelayMessage {
     pub(crate) fn stream_kind(&self) -> u16 {
         match self {
             Self::Have(_) | Self::Tx { .. } => TX_RELAY_DATA_KIND,
-            Self::Hello { .. } | Self::GetTxs(_) | Self::NotFound(_) => TX_RELAY_STATE_KIND,
+            Self::Hello { .. } | Self::GetTxs(_) | Self::NotFound(_) | Self::HaveCredit(_) => {
+                TX_RELAY_STATE_KIND
+            }
         }
     }
 }
 
 impl WireMessage for TxRelayMessage {
     type Error = WireError;
-    const RULES: &'static [MessageRule] = &[HELLO, HAVE, GET_TXS, TX, NOT_FOUND];
+    const RULES: &'static [MessageRule] = &[HELLO, HAVE, GET_TXS, TX, NOT_FOUND, HAVE_CREDIT];
 
     fn message_type(&self) -> u16 {
         match self {
@@ -338,6 +362,7 @@ impl WireMessage for TxRelayMessage {
             Self::GetTxs(_) => message_type::GET_TXS,
             Self::Tx { .. } => message_type::TX,
             Self::NotFound(_) => message_type::NOT_FOUND,
+            Self::HaveCredit(_) => message_type::HAVE_CREDIT,
         }
     }
 
@@ -353,6 +378,8 @@ impl WireMessage for TxRelayMessage {
                 TxIdItem::encode(id, out)?;
                 TxBody::encode(body, out)
             }
+            Self::HaveCredit(0) => Err(WireError::OutOfRange("have credit")),
+            Self::HaveCredit(add) => LeU32::encode(add, out),
         }
     }
 
@@ -375,6 +402,10 @@ impl WireMessage for TxRelayMessage {
                 Self::Tx { id, body }
             }
             message_type::NOT_FOUND => Self::NotFound(reader.read::<TxIdItem>()?),
+            message_type::HAVE_CREDIT => match reader.read::<LeU32>()? {
+                0 => return Err(WireError::OutOfRange("have credit")),
+                add => Self::HaveCredit(add),
+            },
             other => return Err(WireError::UnknownMessageType(other)),
         })
     }

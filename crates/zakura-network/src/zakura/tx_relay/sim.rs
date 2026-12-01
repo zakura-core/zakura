@@ -32,8 +32,12 @@ pub const MAX_SERVES: usize = machine::MAX_SERVES;
 /// A new session's request window.
 pub const INITIAL_WINDOW: usize = machine::INITIAL_WINDOW;
 
-/// Ids one session may hold pending.
-pub const PENDING_PER_PEER: usize = machine::PENDING_PER_PEER;
+/// The `Have` entries a session lets its peer send before any grant, and
+/// the most ids it holds for the peer.
+pub const HAVE_CREDIT: usize = machine::HAVE_CREDIT;
+
+/// The fewest entries one grant of `Have` credit carries.
+pub const GRANT_MIN: usize = machine::GRANT_MIN;
 
 /// Ids one session remembers its peer announcing or supplying.
 pub const KNOWN_CAP: usize = machine::KNOWN_CAP;
@@ -99,6 +103,8 @@ pub enum Received {
     },
     /// `NotFound`.
     NotFound(UnminedTxId),
+    /// `HaveCredit`, with the entries added.
+    HaveCredit(u32),
 }
 
 /// One effect of a step on its session, or a close of another.
@@ -149,6 +155,11 @@ pub struct SimState {
     pub pending: usize,
     /// Ids held for the peer while it waits for the go or a `Hello`.
     pub waiting: usize,
+    /// The `Have` credit slots the peer's ids hold: one per distinct id
+    /// pending, waiting, or announced again beside an old request.
+    pub slots: usize,
+    /// `Have` entries this node granted the peer that it has not sent.
+    pub granted: usize,
     /// Ids the session remembers the peer announcing or supplying.
     pub known: usize,
     /// Whether the peer is cooling at the step's time.

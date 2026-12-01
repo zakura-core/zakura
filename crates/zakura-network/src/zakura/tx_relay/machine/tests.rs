@@ -278,6 +278,20 @@ impl Bench {
         self.took(Cause::End(session));
     }
 
+    /// `session`'s peer grants `add` more `Have` entries. A grant outside the
+    /// rule ends the session, as its IO closes the connection. Returns
+    /// whether the grant kept the rule.
+    pub(super) fn have_credit(&mut self, session: SessionId, add: usize) -> bool {
+        let add = u32::try_from(add).expect("a test grant is small");
+        let kept = self.machine.have_credit(session, add, self.now);
+        self.took(if kept {
+            Cause::Other
+        } else {
+            Cause::End(session)
+        });
+        kept
+    }
+
     /// `session`'s IO takes up to `max` of its queued adverts into a `Have`,
     /// without the pacing [`Self::send_have`] goes through.
     pub(super) fn take_have(&mut self, session: SessionId, max: usize) -> Vec<UnminedTxId> {

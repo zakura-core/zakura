@@ -993,11 +993,6 @@ fn revision_2_funding_streams_are_required_until_the_zip_218_third_halving() -> 
 fn the_fdldf_share_is_unclaimed_from_nu7_1() -> Result<(), Report> {
     use zakura_chain::parameters::testnet::{ConfiguredActivationHeights, Parameters};
 
-    use crate::{
-        block::check::{miner_fees_are_valid, subsidy_is_valid},
-        BlockError,
-    };
-
     let _init_guard = zakura_test::init();
 
     const NU7_1: u32 = 4_500_000;
@@ -1014,33 +1009,79 @@ fn the_fdldf_share_is_unclaimed_from_nu7_1() -> Result<(), Report> {
         .to_network()
         .expect("configured network is valid");
 
+    assert_fdldf_share_is_unclaimed(&network, Height(NU7_1), 12)
+}
+
+/// A configured FDLDF stream counts wherever it's active, as `DEFERRED_POOL` does, so a block
+/// template that leaves its share unclaimed stays valid before NU7.1 too.
+#[test]
+fn a_configured_fdldf_stream_is_unclaimed_before_nu7_1() -> Result<(), Report> {
+    use zakura_chain::parameters::testnet::{
+        ConfiguredActivationHeights, ConfiguredFundingStreamRecipient, ConfiguredFundingStreams,
+        Parameters,
+    };
+
+    let _init_guard = zakura_test::init();
+
+    let mut activation_heights: ConfiguredActivationHeights = Network::new_default_testnet()
+        .parameters()
+        .expect("Testnet has parameters")
+        .activation_heights()
+        .into();
+    activation_heights.nu7 = Some(TESTNET_NU7);
+    let height = Height(TESTNET_NU7 + 10);
+    let network = Parameters::build()
+        .with_activation_heights(activation_heights)
+        .expect("activation heights are valid")
+        .with_funding_streams(vec![ConfiguredFundingStreams {
+            height_range: Some(height..Height(height.0 + 100)),
+            recipients: Some(vec![ConfiguredFundingStreamRecipient::new_for(
+                FundingStreamReceiver::Fdldf,
+            )]),
+        }])
+        .to_network()
+        .expect("configured network is valid");
+
+    assert_fdldf_share_is_unclaimed(&network, height, 0)
+}
+
+/// Checks that a coinbase at `height` paying the miner the subsidy less the 8% FDLDF share and
+/// `deferred_percent` is valid, and that one also claiming the FDLDF share isn't.
+fn assert_fdldf_share_is_unclaimed(
+    network: &Network,
+    height: Height,
+    deferred_percent: i64,
+) -> Result<(), Report> {
+    use crate::{
+        block::check::{miner_fees_are_valid, subsidy_is_valid},
+        BlockError,
+    };
+
     let miner_script = transparent::Script::new(&[0]);
     let output = |value: i64| transparent::Output {
         value: Amount::try_from(value).expect("valid amount"),
         lock_script: miner_script.clone(),
     };
 
-    let height = Height(NU7_1);
-    let subsidy = block_subsidy(height, &network, Some(Amount::zero()))?;
+    let subsidy = block_subsidy(height, network, Some(Amount::zero()))?;
     let share = |percent: i64| i64::from(subsidy) * percent / 100;
-    let lockboxes = share(8) + share(12);
     let check = |miner: i64| -> Result<(), BlockError> {
         let block = coinbase_block(height, vec![output(miner)]);
-        let deferred = subsidy_is_valid(&block, &network, subsidy)?;
-        assert_eq!(i64::from(deferred.value()), share(12));
+        let deferred = subsidy_is_valid(&block, network, subsidy)?;
+        assert_eq!(i64::from(deferred.value()), share(deferred_percent));
         miner_fees_are_valid(
             &block.transactions[0],
             height,
             Amount::zero(),
             subsidy,
             deferred,
-            &network,
+            network,
         )
     };
 
-    check(i64::from(subsidy) - lockboxes)?;
+    check(i64::from(subsidy) - share(8) - share(deferred_percent))?;
     assert_eq!(
-        check(i64::from(subsidy) - share(12)),
+        check(i64::from(subsidy) - share(deferred_percent)),
         Err(BlockError::Transaction(
             crate::error::TransactionError::Subsidy(SubsidyError::InvalidMinerFees)
         )),

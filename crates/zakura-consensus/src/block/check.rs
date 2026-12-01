@@ -449,14 +449,18 @@ pub fn miner_fees_are_valid(
 }
 
 /// Returns `totalFDLDFOutput(height)`, the FDLDF draft's lockbox share, which the coinbase total
-/// output value counts beside `totalDeferredOutput(height)`. It's zero before NU7.1, so earlier
-/// blocks skip computing the funding streams again.
+/// output value counts beside `totalDeferredOutput(height)`. It's zero where no FDLDF stream is
+/// active, so those blocks skip computing the funding streams again.
 fn expected_fdldf_output(
     height: Height,
     network: &Network,
     expected_block_subsidy: Amount<NonNegative>,
 ) -> Result<Amount<NegativeAllowed>, BlockError> {
-    if NetworkUpgrade::current(network, height) < NetworkUpgrade::Nu7_1 {
+    if network
+        .funding_streams(height)
+        .and_then(|streams| streams.recipient(FundingStreamReceiver::Fdldf))
+        .is_none()
+    {
         return Ok(Amount::zero());
     }
 

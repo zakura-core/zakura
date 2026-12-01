@@ -169,6 +169,46 @@ fn reissuance_trigger_splits_at_nu7_1_inside_the_third_halving_era() {
     );
 }
 
+/// Pins the crossing at heights an independent per-block oracle computed, with
+/// NU7.1 before the third halving on Mainnet's heights and inside the third
+/// halving era on Testnet's.
+#[test]
+fn reissuance_trigger_matches_oracle_heights() {
+    use crate::parameters::testnet::{ConfiguredActivationHeights, Parameters};
+
+    for (name, base, nu7_1, before_third_halving, expected) in [
+        ("Mainnet", Network::Mainnet, 4_000_000, true, 10_174_579),
+        (
+            "Testnet",
+            Network::new_default_testnet(),
+            5_000_000,
+            false,
+            7_881_527,
+        ),
+    ] {
+        let mut activation_heights = ConfiguredActivationHeights::from(&base.activation_list());
+        activation_heights.nu7_1 = Some(nu7_1);
+        let network = Parameters::build()
+            .with_activation_heights(activation_heights)
+            .unwrap()
+            .clear_funding_streams()
+            .to_network()
+            .unwrap();
+
+        let third_halving = height_for_halving(NSM_REISSUANCE_START_HALVING, &network).unwrap();
+        assert_eq!(
+            Height(nu7_1) < third_halving,
+            before_third_halving,
+            "NU7.1 placement on {name}'s heights",
+        );
+        assert_eq!(
+            nsm_reissuance_crossing_height(&network),
+            Ok(Some(Height(expected))),
+            "crossing on {name}'s heights with NU7.1 at {nu7_1}",
+        );
+    }
+}
+
 #[test]
 fn custom_reissuance_rounds_up_and_preserves_the_halving_interval() {
     let network = custom_network(144);

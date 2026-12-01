@@ -1107,6 +1107,11 @@ where
                         _ = tx.cancellation() => {
                             // The client receiver was dropped, so we don't need to send on `tx` here.
                             trace!(parent: &span, "client request was cancelled");
+                            let abandoned = matches!(&tx.advertised_block,
+                                Some(super::AdvertisedBlockRequest::TimedPrimary(attempt)) if attempt.abandoned_after_write());
+                            if abandoned {
+                                self.record_advertised_block_miss(Some(&super::AdvertisedBlockRequest::Primary));
+                            }
                             self.record_unanswered_block_request();
                             self.state = State::AwaitingRequest;
                             continue;
@@ -1687,6 +1692,11 @@ where
         // Update the connection state with a new handler, or fail with an error.
         match new_handler {
             Ok(handler) => {
+                if let Some(super::AdvertisedBlockRequest::TimedPrimary(attempt)) =
+                    &tx.advertised_block
+                {
+                    attempt.legacy_request_written();
+                }
                 self.state = AwaitingResponse { handler, span, tx };
                 self.request_timer = Some(Box::pin(sleep(constants::REQUEST_TIMEOUT)));
             }

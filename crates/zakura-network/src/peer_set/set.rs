@@ -1533,7 +1533,10 @@ where
                 svc,
                 req,
                 attempt.as_ref(),
-                matches!(hash, InventoryHash::Block(_)).then_some(AdvertisedBlockRequest::Primary),
+                matches!(hash, InventoryHash::Block(_)).then(|| match &attempt {
+                    Some(attempt) => AdvertisedBlockRequest::TimedPrimary(attempt.clone()),
+                    None => AdvertisedBlockRequest::Primary,
+                }),
             ) {
                 Ok(fut) => fut,
                 Err(error) => return async { Err(error) }.boxed(),

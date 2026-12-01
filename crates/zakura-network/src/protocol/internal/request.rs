@@ -41,6 +41,8 @@ struct BlockDownloadState {
     hedge: HedgeDispatch,
     satisfied: bool,
     legacy_timed_out: bool,
+    legacy_abandoned: bool,
+    legacy_written_before_abandon: bool,
 }
 
 #[derive(Debug, Default, Eq, PartialEq)]
@@ -140,6 +142,24 @@ impl BlockHedge {
             state.legacy_timed_out = true;
         }
         !dispatched
+    }
+
+    /// Records that the dual stack dropped a legacy request after a native peer delivered the
+    /// block first. Call this before dropping the legacy future.
+    pub(crate) fn abandon_legacy(&self) {
+        self.state().legacy_abandoned = true;
+    }
+
+    /// Records that a legacy connection wrote the request to its peer.
+    pub(crate) fn legacy_request_written(&self) {
+        let mut state = self.state();
+        state.legacy_written_before_abandon = !state.legacy_abandoned;
+    }
+
+    /// Whether the dual stack dropped a request that its legacy peer had already received.
+    pub(crate) fn abandoned_after_write(&self) -> bool {
+        let state = self.state();
+        state.legacy_abandoned && state.legacy_written_before_abandon
     }
 
     /// Commit a primary or fallback to its selected peer, ordered against a winning reply.

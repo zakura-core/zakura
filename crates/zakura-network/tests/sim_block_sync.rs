@@ -22,7 +22,6 @@ use zakura_chain::{
     block,
     parameters::Network,
     serialization::{ZcashDeserializeInto, ZcashSerialize},
-    transaction::Transaction,
     transparent,
 };
 use zakura_header_chain::{
@@ -648,15 +647,7 @@ fn fixture_block(height: u32) -> Arc<block::Block> {
         .zcash_deserialize_into()
         .expect("mainnet block 1 decodes");
     let coinbase = Arc::make_mut(&mut block.transactions[0]);
-    let input = match coinbase {
-        Transaction::V1 { inputs, .. }
-        | Transaction::V2 { inputs, .. }
-        | Transaction::V3 { inputs, .. }
-        | Transaction::V4 { inputs, .. }
-        | Transaction::V5 { inputs, .. }
-        | Transaction::V6 { inputs, .. }
-        | Transaction::V7 { inputs, .. } => &mut inputs[0],
-    };
+    let input = &mut coinbase.inputs_mut()[0];
     let transparent::Input::Coinbase {
         height: coinbase_height,
         ..

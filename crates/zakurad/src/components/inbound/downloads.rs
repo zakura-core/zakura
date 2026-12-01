@@ -1432,64 +1432,58 @@ where
                 }
             };
 
-            let first = candidates.first;
-            let Some(other) = candidates.other else {
-                return spawner
-                    .verify_candidate(first, hash, download_source, kind, source_lock)
+            // At most three copies: a joined push, then the download's first and second replies.
+            let mut candidates = candidates;
+            loop {
+                let first = candidates.first;
+                let Some(other) = candidates.other else {
+                    return spawner
+                        .verify_candidate(first, hash, download_source, kind, source_lock)
+                        .await;
+                };
+                let winner = first.0.clone();
+                let first_result = spawner
+                    .clone()
+                    .verify_candidate(
+                        first,
+                        hash,
+                        download_source.clone(),
+                        kind,
+                        source_lock.clone(),
+                    )
                     .await;
-            };
-            let winner = first.0.clone();
-            let first_result = spawner
-                .clone()
-                .verify_candidate(
-                    first,
-                    hash,
-                    download_source.clone(),
-                    kind,
-                    source_lock.clone(),
-                )
-                .await;
 
-            match first_result {
-                Ok(accepted) => {
-                    if let CompetingReply::Pending(task) = other {
-                        tokio::spawn(async move {
-                            if let Ok(Ok((body, _, _))) = task.await {
-                                body.record_verified_copy(&winner);
-                            }
-                        });
+                match first_result {
+                    Ok(accepted) => {
+                        other.record_verified_copies(winner);
+                        return Ok(accepted);
                     }
-                    Ok(accepted)
-                }
-                Err((error, source)) if another_copy_can_verify(&error) => {
-                    // The header can still have a valid body. Use only the copy already requested.
-                    let candidate = match other.result().await {
-                        Ok(candidate) => candidate,
-                        Err(other_error) => {
-                            let (selected, discarded) =
-                                prioritize_race_errors((error, source), other_error);
-                            if let Some((addr, score)) =
-                                super::block_misbehavior(discarded.0, discarded.1)
-                            {
-                                spawner.misbehavior.report(addr, score);
+                    Err((error, source)) if another_copy_can_verify(&error) => {
+                        // The header can still have a valid body. Use only the copies already
+                        // requested.
+                        candidates = match other.result().await {
+                            Ok(next) => next,
+                            Err(other_error) => {
+                                let (selected, discarded) =
+                                    prioritize_race_errors((error, source), other_error);
+                                if let Some((addr, score)) =
+                                    super::block_misbehavior(discarded.0, discarded.1)
+                                {
+                                    spawner.misbehavior.report(addr, score);
+                                }
+                                return Err(selected);
                             }
-                            return Err(selected);
+                        };
+                        if let Some((addr, score)) = super::block_misbehavior(error, source) {
+                            spawner.misbehavior.report(addr, score);
                         }
-                    };
-                    if let Some((addr, score)) = super::block_misbehavior(error, source) {
-                        spawner.misbehavior.report(addr, score);
                     }
-                    spawner
-                        .verify_candidate(candidate, hash, download_source, kind, source_lock)
-                        .await
-                }
-                Err(error) => {
-                    // No body for this header can verify, and `release` is about to free the
-                    // slot and source charge that cover the other exchange, so stop it.
-                    if let CompetingReply::Pending(task) = other {
-                        task.abort();
+                    Err(error) => {
+                        // No body for this header can verify, and `release` is about to free
+                        // the slot and source charge that cover the other exchanges.
+                        other.abort();
+                        return Err(error);
                     }
-                    Err(error)
                 }
             }
         }
@@ -1587,8 +1581,8 @@ fn legacy_socket_addr(source: &Option<zn::PeerSource>) -> Option<PeerSocketAddr>
 /// Waits for `download`, unless a peer pushes the same block first.
 ///
 /// A pushed body that passes its checks becomes the first candidate. The download keeps running
-/// as the other candidate, so a pushed body that fails verification cannot cancel an honest
-/// download of the same hash.
+/// as the other candidate, with its own second request's copy behind its first, so a pushed
+/// body that fails verification cannot cancel an honest download of the same hash.
 async fn download_or_pushed_copy(
     download: impl Future<Output = Result<DownloadedCandidates, DownloadError>> + Send + 'static,
     mut pushed_copy: oneshot::Receiver<PushedCopy>,
@@ -1604,7 +1598,7 @@ async fn download_or_pushed_copy(
     match pushed {
         Ok(first) => {
             metrics::counter!("gossip.pushed.block.count").increment(1);
-            let other = tokio::spawn(download.map_ok(|downloaded| downloaded.first));
+            let other = tokio::spawn(download);
             Ok(DownloadedCandidates {
                 first,
                 other: Some(CompetingReply::Pending(other)),
@@ -1672,18 +1666,56 @@ struct DownloadedCandidates {
     other: Option<CompetingReply>,
 }
 
+/// The other exchange's reply. A download that a pushed copy joined can still hold its own
+/// second request's exchange behind its first reply, so its reply is a list of candidates too.
 #[derive(Debug)]
 enum CompetingReply {
-    Pending(JoinHandle<Result<BlockCandidate, DownloadError>>),
+    Pending(JoinHandle<Result<DownloadedCandidates, DownloadError>>),
     Failed(DownloadError),
 }
 
 impl CompetingReply {
-    async fn result(self) -> Result<BlockCandidate, DownloadError> {
+    async fn result(self) -> Result<DownloadedCandidates, DownloadError> {
         match self {
             Self::Pending(task) => task.await.map_err(|error| (BoxError::from(error), None))?,
             Self::Failed(error) => Err(error),
         }
+    }
+
+    /// Lets every exchange still running finish, and records each copy it delivers as a
+    /// duplicate of `winner`.
+    fn record_verified_copies(self, winner: zn::DeliveredBlock) {
+        let Self::Pending(task) = self else {
+            return;
+        };
+        tokio::spawn(async move {
+            let mut next = Some(task);
+            while let Some(task) = next.take() {
+                let Ok(Ok(copies)) = task.await else {
+                    break;
+                };
+                copies.first.0.record_verified_copy(&winner);
+                if let Some(Self::Pending(rest)) = copies.other {
+                    next = Some(rest);
+                }
+            }
+        });
+    }
+
+    /// Stops the exchange, and any exchange it already handed on, before `release` frees the
+    /// slot and source charge that cover them.
+    fn abort(self) {
+        let Self::Pending(task) = self else {
+            return;
+        };
+        task.abort();
+        tokio::spawn(async move {
+            if let Ok(Ok(copies)) = task.await {
+                if let Some(rest) = copies.other {
+                    rest.abort();
+                }
+            }
+        });
     }
 }
 
@@ -1765,7 +1797,7 @@ where
                 return result.map(DownloadedCandidates::single);
             }
             match result {
-                Ok(first) => Ok(DownloadedCandidates { first, other: Some(CompetingReply::Pending(tokio::spawn(second))) }),
+                Ok(first) => Ok(DownloadedCandidates { first, other: Some(CompetingReply::Pending(tokio::spawn(second.map_ok(DownloadedCandidates::single)))) }),
                 Err(first_error) => match second.await {
                     Ok(block) => {
                         metrics::counter!("gossip.hedge.won.count").increment(1);
@@ -1778,7 +1810,7 @@ where
         result = &mut second => match result {
             Ok(response) => {
                 metrics::counter!("gossip.hedge.won.count").increment(1);
-                Ok(DownloadedCandidates { first: response, other: Some(CompetingReply::Pending(tokio::spawn(first))) })
+                Ok(DownloadedCandidates { first: response, other: Some(CompetingReply::Pending(tokio::spawn(first.map_ok(DownloadedCandidates::single)))) })
             }
             Err(second_error) => match first.await {
                 Ok(block) => Ok(DownloadedCandidates::after_failure(block, second_error)),

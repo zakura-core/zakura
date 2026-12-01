@@ -189,18 +189,18 @@ proptest! {
         }
     }
 
-    /// Records written before the FDLDF lockbox leg are a prefix of the current format, with
-    /// a zero FDLDF balance.
+    /// Records written before the FDLDF lockbox leg are the first 56 bytes of the current
+    /// format, and read back with every earlier pool intact and a zero FDLDF balance.
     #[test]
-    fn pre_fdldf_value_balance_deserialization(bytes in any::<[u8; 56]>()) {
+    fn pre_fdldf_value_balance_deserialization(
+        mut value_balance in any::<ValueBalance<NonNegative>>(),
+    ) {
         let _init_guard = zakura_test::init();
 
-        if let Ok(deserialized) = ValueBalance::<NonNegative>::from_bytes(&bytes) {
-            let deserialized = deserialized.to_bytes();
-            let mut extended_bytes = [0u8; 64];
-            extended_bytes[..56].copy_from_slice(&bytes);
-            prop_assert_eq!(extended_bytes, deserialized);
-        }
+        value_balance.fdldf = Amount::zero();
+        let bytes = value_balance.to_bytes();
+
+        prop_assert_eq!(ValueBalance::from_bytes(&bytes[..56])?, value_balance);
     }
 
 }

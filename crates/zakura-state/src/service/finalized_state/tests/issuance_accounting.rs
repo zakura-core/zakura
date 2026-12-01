@@ -660,7 +660,7 @@ fn migration_retry_matches_fresh_sync(network: Network) {
             .zs_get(&Height(height))
             .unwrap()
             .as_bytes();
-        bytes.drain(48..56);
+        bytes.drain(48..64);
         let _ = state
             .db
             .raw_block_info_cf()
@@ -790,7 +790,7 @@ fn legacy_migration_reopens_and_replays_across_activation() {
                     .zs_get(&Height(height))
                     .unwrap()
                     .as_bytes();
-                bytes.drain(48..56);
+                bytes.drain(48..64);
                 let _ = state
                     .db
                     .raw_block_info_cf()

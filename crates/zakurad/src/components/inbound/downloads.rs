@@ -1483,7 +1483,14 @@ where
                         .verify_candidate(candidate, hash, download_source, kind, source_lock)
                         .await
                 }
-                Err(error) => Err(error),
+                Err(error) => {
+                    // No body for this header can verify, and `release` is about to free the
+                    // slot and source charge that cover the other exchange, so stop it.
+                    if let CompetingReply::Pending(task) = other {
+                        task.abort();
+                    }
+                    Err(error)
+                }
             }
         }
         .map_ok(move |(hash, height)| {
@@ -3072,6 +3079,78 @@ mod tests {
                 "a finished download releases its pushed copy sender"
             );
         }
+
+        Ok(())
+    }
+
+    /// A pushed copy that fails verification for good aborts the download it joined, so the
+    /// request cannot outlive the queue slot and source charge that `release` frees.
+    #[tokio::test]
+    async fn rejected_pushed_copy_aborts_its_download() -> Result<(), BoxError> {
+        let block: Arc<Block> =
+            zakura_test::vectors::BLOCK_MAINNET_1_BYTES.zcash_deserialize_into()?;
+        let hash = block.hash();
+        let announcer = zn::PeerSource::LegacySocket("203.0.113.7:8233".parse()?);
+        let pusher = zn::PeerSource::LegacySocket("203.0.113.8:8233".parse()?);
+
+        let (requested_tx, mut requested_rx) = mpsc::unbounded_channel();
+        let (in_flight_tx, in_flight_rx) = oneshot::channel::<()>();
+        let in_flight_tx = Arc::new(std::sync::Mutex::new(Some(in_flight_tx)));
+        let network = BoxCloneService::new(service_fn(move |request: zn::Request| {
+            let requested_tx = requested_tx.clone();
+            let in_flight = in_flight_tx.lock().expect("lock is not poisoned").take();
+            async move {
+                requested_tx.send(request)?;
+                // Held until this request future is dropped.
+                let _in_flight = in_flight;
+                std::future::pending::<Result<zn::Response, BoxError>>().await
+            }
+        }));
+        let verifier =
+            BoxCloneService::new(service_fn(|_: zakura_consensus::Request| async move {
+                Err::<block::Hash, BoxError>("header rejected".into())
+            }));
+        let (_tip_sender, latest_chain_tip, _tip_change) =
+            zs::ChainTipSender::new(None, &Network::Mainnet);
+        let mut downloads = Downloads::new(
+            crate::components::test_misbehavior::reporter(),
+            MAX_INBOUND_CONCURRENCY,
+            false,
+            network,
+            verifier,
+            BoxCloneService::new(service_fn(|request| async move {
+                match request {
+                    zs::Request::KnownBlock(_) => Ok(zs::Response::KnownBlock(None)),
+                    request => Err(format!("unexpected state request: {request:?}").into()),
+                }
+            })),
+            latest_chain_tip,
+            Network::Mainnet,
+        );
+
+        assert_eq!(
+            downloads.download_and_verify(hash, Some(announcer)),
+            DownloadAction::AddedToQueue
+        );
+        requested_rx
+            .recv()
+            .await
+            .expect("the download is requested");
+        assert_eq!(
+            downloads.verify_pushed(block.into(), Some(pusher)),
+            DownloadAction::AlreadyQueued
+        );
+
+        let verified = tokio::time::timeout(Duration::from_secs(1), downloads.next())
+            .await
+            .expect("verification completes")
+            .expect("downloads stream is open");
+        assert!(verified.is_err(), "the verifier rejects the pushed copy");
+        assert_eq!(downloads.spawner.admission().queue_len(), 0);
+        tokio::time::timeout(Duration::from_secs(1), in_flight_rx)
+            .await
+            .expect("the download request is dropped with its task")
+            .expect_err("the request never replies");
 
         Ok(())
     }

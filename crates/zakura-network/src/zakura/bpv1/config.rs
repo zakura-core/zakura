@@ -1,8 +1,8 @@
 //! Configuration and derived resource sizing for BPv1.
 //!
-//! BPv1 is opt-in (`enabled: false` by default) until fleet runs meet its
-//! activation criteria. Every parameter has a documented default derived from
-//! the W2 2 MB block budget and the 500 ms propagation target.
+//! BPv1 runs by default on every stack that runs P2P v2. Every parameter has
+//! a documented default derived from the W2 2 MB block budget and the 500 ms
+//! propagation target.
 
 use std::time::Duration;
 
@@ -40,8 +40,14 @@ pub const DEFAULT_VERIFY_CONCURRENCY: usize = 8;
 /// Default Reed–Solomon decode/re-encode worker concurrency.
 pub const DEFAULT_DECODE_CONCURRENCY: usize = 2;
 
-/// Default maximum simultaneous BPv1 peer sessions.
-pub const DEFAULT_MAX_BPV1_SESSIONS: usize = 64;
+/// Default maximum simultaneous BPv1 peer sessions: one for every connection a
+/// default node admits, ordinary peers plus preferred gateways.
+///
+/// Sessions are granted first come, first served. A cap below the connection
+/// count would let peers that never offer parts hold every slot and leave the
+/// node's own outbound peers without BPv1.
+pub const DEFAULT_MAX_BPV1_SESSIONS: usize =
+    crate::zakura::handler::DEFAULT_ZAKURA_MAX_CONNECTIONS + crate::zakura::MAX_PREFERRED_GATEWAYS;
 
 /// `zakura-quic` `ConnLoad` poll interval.
 pub const PATH_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -110,21 +116,23 @@ impl HavePacing {
 
 /// Operator configuration for `[network.zakura.bpv1]`.
 ///
-/// Opt-in (`enabled = false` by default). When disabled, BPv1 advertises no
+/// On by default (`enabled = true`). When disabled, BPv1 advertises no
 /// capability bit, opens no streams, and adds zero bytes to `NodeEnvelope`.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ZakuraBpv1Config {
     /// Enable BPv1 block propagation on `Zakura` and `Dual` stacks.
     ///
-    /// Ignored in `Legacy` mode (no headerchain). Default: `false` (opt-in).
+    /// Ignored in `Legacy` mode (no headerchain). Default: `true`.
     pub enabled: bool,
     /// Enable experimental proposer direct copies. Default: `false`.
     ///
     /// The session writer can enqueue a full stripe per peer before feedback
     /// arrives. Leave copies off unless measuring that policy explicitly.
     pub proposer_direct_copies: bool,
-    /// Maximum simultaneous BPv1 peer sessions.
+    /// Maximum simultaneous BPv1 peer sessions. Default: 102, one for every
+    /// connection a default node admits. Keep it at or above the admitted
+    /// connection count: sessions are granted first come, first served.
     pub max_sessions: usize,
     /// Maximum concurrently active (non-retired) blocks admitted for collection.
     pub max_concurrent_blocks: usize,
@@ -143,7 +151,7 @@ pub struct ZakuraBpv1Config {
 impl Default for ZakuraBpv1Config {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             proposer_direct_copies: false,
             max_sessions: DEFAULT_MAX_BPV1_SESSIONS,
             max_concurrent_blocks: DEFAULT_MAX_CONCURRENT_BLOCKS,

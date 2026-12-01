@@ -49,9 +49,9 @@ the BPv1 implementation decisions:
   and `BlockDone`, never `Have`. `BlockDone` means the sender holds every
   part. Repair rounds, but not normal pulls, may ask any `BlockDone` peer.
 - **`Have`s to the proposer (decision-32):** Every node announces to the
-  proposer each verified part that the proposer did not send it, at once and
-  unpaced. The proposer never pulls these parts. Its trace then records when
-  each neighbour obtained each part.
+  proposer each verified part that the proposer did not send it, unpaced and
+  batched like other `Have`s. The proposer never pulls these parts. Its trace
+  then records when each neighbour obtained each part.
 - **Estimate-based repair (decision-22):** Repair starts after `SLOW_X` × one
   part's estimated arrival time without progress, doubling per round. The first
   repair round releases the body claim, so native block sync races.
@@ -1133,8 +1133,9 @@ to skip sends, and to measure lag.
 
 A node SHOULD send the block's proposer an unflagged `Have` for each part it
 verifies, received or reconstructed, unless the proposer sent it that part
-(decision-32). It sends the `Have` at once, without pacing, and also after the
-proposer's `BlockDone`. It MUST NOT push or send the proposer a part. The
+(decision-32). It sends the `Have` without decision-26's pacing, batched like
+any other announcement for at most `HAVE_FLUSH_MS` or `HAVE_FLUSH_COUNT`
+indices, and also after the proposer's `BlockDone`. It MUST NOT push or send the proposer a part. The
 proposer accepts these `Have`s under the usual cadence and retired-counter
 rules, records them for its trace, and never pulls for them.
 

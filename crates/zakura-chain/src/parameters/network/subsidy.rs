@@ -583,6 +583,9 @@ pub const LN2_SCALED: u128 = 6_931_680_000;
 /// The NU7 subsidy fraction numerator on Mainnet and default Testnet.
 pub const BLOCK_SUBSIDY_FRACTION_NUMERATOR: u128 = 1_375;
 
+/// ZIP 223's subsidy fraction numerator from NU7.1 on Mainnet and default Testnet.
+pub const POST_NU7_1_BLOCK_SUBSIDY_FRACTION_NUMERATOR: u128 = 1_100;
+
 /// Returns `floor(LN2_SCALED / HalvingInterval(height))` for `network`.
 ///
 /// Below NU7.1 the interval is NU7's, even for pre-NU7 heights. From NU7.1 it's ZIP 223's,

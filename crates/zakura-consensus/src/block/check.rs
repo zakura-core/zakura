@@ -466,7 +466,8 @@ fn expected_fdldf_output(
 
     // Can't merge yet: this keeps the miner from claiming the FDLDF share, but no chain value
     // pool holds it until the next PR adds `FDLDFBalance` with its ZIP 209 checks and a state
-    // migration. Until then, the share drops out of every pool.
+    // migration. Until then, `Block::nsm_value_balance_change` treats the unpooled share as
+    // removed from circulation and credits it to the NSM balance, raising later block rewards.
     Ok(
         funding_stream_values(height, network, expected_block_subsidy)?
             .remove(&FundingStreamReceiver::Fdldf)

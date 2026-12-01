@@ -51,6 +51,12 @@
             "chainValue": 0.0,
             "chainValueZat": 0,
             "monitored": true
+        },
+        {
+            "id": "fdldf",
+            "chainValue": 0.0,
+            "chainValueZat": 0,
+            "monitored": false
         }
     ],
     "upgrades": {

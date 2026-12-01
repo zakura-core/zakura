@@ -714,23 +714,41 @@ impl ZcashDeserialize for Amount<NonNegative> {
     }
 }
 
-/// Represents a change to the deferred pool balance from a coinbase transaction.
+/// Represents the changes a coinbase transaction makes to the lockbox pools: the deferred
+/// pool and, from NU7.1, the FDLDF lockbox pool.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
-pub struct DeferredPoolBalanceChange(Amount);
+pub struct DeferredPoolBalanceChange {
+    deferred: Amount,
+    fdldf: Amount,
+}
 
 impl DeferredPoolBalanceChange {
-    /// Creates a new [`DeferredPoolBalanceChange`]
+    /// Creates a new [`DeferredPoolBalanceChange`] with the given deferred pool change and no
+    /// FDLDF lockbox change.
     pub fn new(amount: Amount) -> Self {
-        Self(amount)
+        Self {
+            deferred: amount,
+            fdldf: Amount::zero(),
+        }
     }
 
     /// Creates a new [`DeferredPoolBalanceChange`] with a zero value.
     pub fn zero() -> Self {
-        Self(Amount::zero())
+        Self::default()
     }
 
-    /// Consumes `self` and returns the inner [`Amount`] value.
+    /// Returns `self` with the FDLDF lockbox pool's change set to `fdldf`.
+    pub fn with_fdldf(self, fdldf: Amount) -> Self {
+        Self { fdldf, ..self }
+    }
+
+    /// Consumes `self` and returns the deferred pool change.
     pub fn value(self) -> Amount {
-        self.0
+        self.deferred
+    }
+
+    /// Consumes `self` and returns the FDLDF lockbox pool change.
+    pub fn fdldf_value(self) -> Amount {
+        self.fdldf
     }
 }

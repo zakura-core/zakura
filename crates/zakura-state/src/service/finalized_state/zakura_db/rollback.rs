@@ -792,7 +792,13 @@ fn deferred_pool_balance_change(
     };
 
     let block_subsidy = block_subsidy(height, network, nsm_value_balance)?;
-    let deferred_amount = funding_stream_values(height, network, block_subsidy)?
+    let mut funding_streams = funding_stream_values(height, network, block_subsidy)?;
+    let fdldf_amount = funding_streams
+        .remove(&FundingStreamReceiver::Fdldf)
+        .unwrap_or_default()
+        .constrain()
+        .map_err(RollbackFinalizedStateError::DeferredPoolBalance)?;
+    let deferred_amount = funding_streams
         .remove(&FundingStreamReceiver::Deferred)
         .unwrap_or_default()
         .checked_sub(network.lockbox_disbursement_total_amount(height))
@@ -803,7 +809,9 @@ fn deferred_pool_balance_change(
             })
         })?;
 
-    Ok(Some(DeferredPoolBalanceChange::new(deferred_amount)))
+    Ok(Some(
+        DeferredPoolBalanceChange::new(deferred_amount).with_fdldf(fdldf_amount),
+    ))
 }
 
 /// Reverses `block`'s transparent changes: the canonical UTXO set and, unless

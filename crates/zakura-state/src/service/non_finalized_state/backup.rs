@@ -154,54 +154,81 @@ pub(super) async fn run_backup_task(
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct NonFinalizedBlockBackup {
     block: BlockHandle,
-    deferred_pool_balance_change: Amount,
+    deferred_pool_balance_change: DeferredPoolBalanceChange,
 }
 
 impl From<&ContextuallyVerifiedBlock> for NonFinalizedBlockBackup {
     fn from(cv_block: &ContextuallyVerifiedBlock) -> Self {
         Self {
             block: cv_block.block.clone(),
-            deferred_pool_balance_change: cv_block.chain_value_pool_change.deferred_amount(),
+            deferred_pool_balance_change: DeferredPoolBalanceChange::new(
+                cv_block.chain_value_pool_change.deferred_amount(),
+            )
+            .with_fdldf(cv_block.chain_value_pool_change.fdldf_amount()),
         }
     }
 }
 
 impl NonFinalizedBlockBackup {
-    /// Encodes a [`NonFinalizedBlockBackup`] as a vector of bytes.
+    /// Encodes a [`NonFinalizedBlockBackup`] as the deferred pool change, the block, and the
+    /// FDLDF lockbox pool change.
+    ///
+    /// The FDLDF change goes last so files written before it existed still decode.
     fn as_bytes(&self) -> Vec<u8> {
         let block_bytes = self
             .block
             .zcash_serialize_to_vec()
             .expect("verified block header version should be valid");
 
-        let deferred_pool_balance_change_bytes =
-            self.deferred_pool_balance_change.as_bytes().to_vec();
-
-        [deferred_pool_balance_change_bytes, block_bytes].concat()
+        [
+            self.deferred_pool_balance_change
+                .value()
+                .as_bytes()
+                .to_vec(),
+            block_bytes,
+            self.deferred_pool_balance_change
+                .fdldf_value()
+                .as_bytes()
+                .to_vec(),
+        ]
+        .concat()
     }
 
     /// Constructs a new [`NonFinalizedBlockBackup`] from a vector of bytes.
-    #[allow(clippy::unwrap_in_result)]
+    ///
+    /// A file without the trailing FDLDF change has a zero FDLDF change.
     fn from_bytes(bytes: Vec<u8>) -> Result<Self, io::Error> {
-        let (deferred_pool_balance_change_bytes, block_bytes) = bytes
+        let (deferred_pool_balance_change_bytes, mut block_bytes) = bytes
             .split_at_checked(size_of::<Amount>())
             .ok_or(io::Error::new(
                 ErrorKind::InvalidInput,
                 "input is too short",
             ))?;
 
-        Ok(Self {
-            block: Arc::new(
-                Block::zcash_deserialize_from_slice(&mut &block_bytes[..])
-                    .map_err(|err| io::Error::new(ErrorKind::InvalidData, err))?,
-            )
-            .into(),
-            deferred_pool_balance_change: Amount::from_bytes(
-                deferred_pool_balance_change_bytes
+        let block = Block::zcash_deserialize_from_slice(&mut block_bytes)
+            .map_err(|err| io::Error::new(ErrorKind::InvalidData, err))?;
+
+        let amount = |bytes: &[u8]| {
+            Amount::from_bytes(
+                bytes
                     .try_into()
-                    .expect("slice from `split_at_checked()` should fit in [u8; 8]"),
+                    .map_err(|_| io::Error::new(ErrorKind::InvalidData, "trailing bytes"))?,
             )
-            .map_err(|err| io::Error::new(ErrorKind::InvalidData, err))?,
+            .map_err(|err| io::Error::new(ErrorKind::InvalidData, err))
+        };
+
+        let fdldf = if block_bytes.is_empty() {
+            Amount::zero()
+        } else {
+            amount(block_bytes)?
+        };
+
+        Ok(Self {
+            block: Arc::new(block).into(),
+            deferred_pool_balance_change: DeferredPoolBalanceChange::new(amount(
+                deferred_pool_balance_change_bytes,
+            )?)
+            .with_fdldf(fdldf),
         })
     }
 }
@@ -234,10 +261,7 @@ pub(crate) fn write_semantically_verified_backup_block(
     let backup_block_file_path = backup_dir_path.join(backup_block_file_name);
     let non_finalized_block_backup = NonFinalizedBlockBackup {
         block: block.block.clone(),
-        deferred_pool_balance_change: block
-            .deferred_pool_balance_change
-            .map(|change| change.value())
-            .unwrap_or_default(),
+        deferred_pool_balance_change: block.deferred_pool_balance_change.unwrap_or_default(),
     };
 
     std::fs::write(
@@ -273,9 +297,7 @@ fn read_non_finalized_blocks_from_backup<'a>(
                     deferred_pool_balance_change,
                 }) if block.coinbase_height().is_some() => {
                     let block = SemanticallyVerifiedBlock::from(block)
-                        .with_deferred_pool_balance_change(Some(DeferredPoolBalanceChange::new(
-                            deferred_pool_balance_change,
-                        )));
+                        .with_deferred_pool_balance_change(Some(deferred_pool_balance_change));
                     if block.hash != expected_block_hash {
                         tracing::warn!(
                             block_hash = ?block.hash,
@@ -378,4 +400,35 @@ fn process_backup_dir_entry(entry: DirEntry) -> Option<(block::Hash, PathBuf)> {
     };
 
     Some((block_hash, entry.path()))
+}
+
+#[cfg(test)]
+mod tests {
+    use zakura_chain::block::genesis::regtest_genesis_block;
+
+    use super::*;
+
+    /// The FDLDF change round trips, and a file written before it existed reads as a zero
+    /// FDLDF change.
+    #[test]
+    fn backup_bytes_keep_the_fdldf_change_and_read_older_files() {
+        let deferred = DeferredPoolBalanceChange::new(Amount::try_from(12).unwrap());
+        let backup = NonFinalizedBlockBackup {
+            block: regtest_genesis_block().into(),
+            deferred_pool_balance_change: deferred.with_fdldf(Amount::try_from(8).unwrap()),
+        };
+        let bytes = backup.as_bytes();
+        assert_eq!(
+            NonFinalizedBlockBackup::from_bytes(bytes.clone()).unwrap(),
+            backup
+        );
+
+        let older = bytes[..bytes.len() - size_of::<Amount>()].to_vec();
+        assert_eq!(
+            NonFinalizedBlockBackup::from_bytes(older)
+                .unwrap()
+                .deferred_pool_balance_change,
+            deferred
+        );
+    }
 }

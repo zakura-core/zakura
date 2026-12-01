@@ -1069,6 +1069,7 @@ fn assert_fdldf_share_is_unclaimed(
         let block = coinbase_block(height, vec![output(miner)]);
         let deferred = subsidy_is_valid(&block, network, subsidy)?;
         assert_eq!(i64::from(deferred.value()), share(deferred_percent));
+        assert_eq!(i64::from(deferred.fdldf_value()), share(8));
         miner_fees_are_valid(
             &block.transactions[0],
             height,

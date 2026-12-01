@@ -27,6 +27,8 @@ pub struct ValueBalance<C> {
     orchard: Amount<C>,
     deferred: Amount<C>,
     ironwood: Amount<C>,
+    /// The Future Dev and Legal Defense Fund (FDLDF) lockbox, funded from NU7.1.
+    fdldf: Amount<C>,
     /// Historical unclaimed issuance plus scheduled issuance minus issued value since NU7.
     /// This accounting counter funds reissuance but holds no spendable value.
     /// Monetary totals exclude it. Contextual validation rejects negative balances from NU7.
@@ -151,6 +153,17 @@ where
         self
     }
 
+    /// Returns the FDLDF lockbox amount.
+    pub fn fdldf_amount(&self) -> Amount<C> {
+        self.fdldf
+    }
+
+    /// Sets the FDLDF lockbox amount without affecting other amounts.
+    pub fn set_fdldf_amount(&mut self, fdldf_amount: Amount<C>) -> &Self {
+        self.fdldf = fdldf_amount;
+        self
+    }
+
     /// Returns the [`ValueBalance::nsm_value_balance`] amount.
     pub fn nsm_value_balance_amount(&self) -> Amount<NegativeAllowed> {
         self.nsm_value_balance
@@ -175,6 +188,7 @@ where
             orchard: zero,
             deferred: zero,
             ironwood: zero,
+            fdldf: zero,
             nsm_value_balance: Amount::zero(),
         }
     }
@@ -194,6 +208,7 @@ where
             self.orchard,
             self.deferred,
             self.ironwood,
+            self.fdldf,
         ]
         .into_iter()
         .map(|amount| i128::from(amount.zatoshis()))
@@ -215,6 +230,7 @@ where
             orchard: self.orchard.constrain().map_err(Orchard)?,
             deferred: self.deferred.constrain().map_err(Deferred)?,
             ironwood: self.ironwood.constrain().map_err(Ironwood)?,
+            fdldf: self.fdldf.constrain().map_err(Fdldf)?,
             // The balance is signed in every `ValueBalance`, so it survives the conversion
             // unchanged.
             nsm_value_balance: self.nsm_value_balance,
@@ -444,7 +460,8 @@ impl ValueBalance<NonNegative> {
             + self.sapling
             + self.orchard
             + self.ironwood
-            + self.deferred)
+            + self.deferred
+            + self.fdldf)
             .expect("consensus rules bound the issued supply by MAX_MONEY")
     }
 
@@ -466,7 +483,7 @@ impl ValueBalance<NonNegative> {
     /// Create a fake value pool for testing purposes.
     ///
     /// The resulting [`ValueBalance`] has `MAX_MONEY / 8` on the transparent, Sprout, Sapling,
-    /// Orchard, and Ironwood pools; the deferred pool is zero. This keeps the total within the
+    /// Orchard, and Ironwood pools; the deferred and FDLDF pools are zero. This keeps the total within the
     /// valid `Amount` range (see [`ValueBalance::total`]), while leaving headroom for value pool
     /// changes that tests commit on top of it.
     #[cfg(any(test, feature = "proptest-impl"))]
@@ -496,9 +513,10 @@ impl ValueBalance<NonNegative> {
     /// To byte array
     ///
     /// Each leg is appended after the last, so that records written by earlier versions
-    /// (32 bytes without `deferred`, 40 bytes with it, 48 bytes with `ironwood`) remain
-    /// parsable by [`Self::from_bytes`]. `nsm_value_balance` is the seventh leg, at 48..56.
-    pub fn to_bytes(self) -> [u8; 56] {
+    /// (32 bytes without `deferred`, 40 bytes with it, 48 bytes with `ironwood`, 56 bytes with
+    /// `nsm_value_balance`) remain parsable by [`Self::from_bytes`]. `fdldf` is the eighth leg,
+    /// at 56..64.
+    pub fn to_bytes(self) -> [u8; 64] {
         match [
             self.transparent.to_bytes(),
             self.sprout.to_bytes(),
@@ -507,13 +525,14 @@ impl ValueBalance<NonNegative> {
             self.deferred.to_bytes(),
             self.ironwood.to_bytes(),
             self.nsm_value_balance.to_bytes(),
+            self.fdldf.to_bytes(),
         ]
         .concat()
         .try_into()
         {
             Ok(bytes) => bytes,
             _ => unreachable!(
-                "seven [u8; 8] should always concat with no error into a single [u8; 56]"
+                "eight [u8; 8] should always concat with no error into a single [u8; 64]"
             ),
         }
     }
@@ -521,7 +540,11 @@ impl ValueBalance<NonNegative> {
     /// From byte array
     ///
     /// Accepts 32-byte (pre-`deferred`), 40-byte (pre-`ironwood`), 48-byte
-    /// (pre-`nsm_value_balance`) and 56-byte records; missing trailing pools default to zero.
+    /// (pre-`nsm_value_balance`), 56-byte (pre-`fdldf`) and 64-byte records; missing trailing
+    /// pools default to zero.
+    ///
+    /// A zero `fdldf` on a shorter record is the real balance: no database written before the
+    /// leg existed has an FDLDF lockbox stream.
     ///
     /// A zero `nsm_value_balance` on a shorter record is a placeholder, not the real balance.
     /// The `nsm_value_balance_pool` database upgrade recomputes it from the halving schedule
@@ -532,7 +555,7 @@ impl ValueBalance<NonNegative> {
 
         // Return an error early if bytes don't have the right length instead of panicking later.
         match bytes_length {
-            32 | 40 | 48 | 56 => {}
+            32 | 40 | 48 | 56 | 64 => {}
             _ => return Err(Unparsable),
         };
 
@@ -566,7 +589,7 @@ impl ValueBalance<NonNegative> {
 
         let deferred = match bytes_length {
             32 => Amount::zero(),
-            40 | 48 | 56 => Amount::from_bytes(
+            40 | 48 | 56 | 64 => Amount::from_bytes(
                 bytes[32..40]
                     .try_into()
                     .expect("deferred amount should be parsable"),
@@ -577,7 +600,7 @@ impl ValueBalance<NonNegative> {
 
         let ironwood = match bytes_length {
             32 | 40 => Amount::zero(),
-            48 | 56 => Amount::from_bytes(
+            48 | 56 | 64 => Amount::from_bytes(
                 bytes[40..48]
                     .try_into()
                     .expect("ironwood amount should be parsable"),
@@ -588,12 +611,23 @@ impl ValueBalance<NonNegative> {
 
         let nsm_value_balance = match bytes_length {
             32 | 40 | 48 => Amount::zero(),
-            56 => Amount::from_bytes(
+            56 | 64 => Amount::from_bytes(
                 bytes[48..56]
                     .try_into()
                     .expect("NSM value balance amount should be parsable"),
             )
             .map_err(NsmValueBalance)?,
+            _ => return Err(Unparsable),
+        };
+
+        let fdldf = match bytes_length {
+            32 | 40 | 48 | 56 => Amount::zero(),
+            64 => Amount::from_bytes(
+                bytes[56..64]
+                    .try_into()
+                    .expect("FDLDF amount should be parsable"),
+            )
+            .map_err(Fdldf)?,
             _ => return Err(Unparsable),
         };
 
@@ -604,6 +638,7 @@ impl ValueBalance<NonNegative> {
             orchard,
             deferred,
             ironwood,
+            fdldf,
             nsm_value_balance,
         })
     }
@@ -629,6 +664,9 @@ pub enum ValueBalanceError {
 
     /// ironwood amount error {0}
     Ironwood(amount::Error),
+
+    /// FDLDF lockbox amount error {0}
+    Fdldf(amount::Error),
 
     /// NSM value balance amount error {0}
     NsmValueBalance(amount::Error),
@@ -665,6 +703,7 @@ impl<C> fmt::Debug for ValueBalance<C> {
                 &self.orchard,
                 &self.deferred,
                 &self.ironwood,
+                &self.fdldf,
                 &self.nsm_value_balance,
             ],
         )
@@ -673,8 +712,9 @@ impl<C> fmt::Debug for ValueBalance<C> {
 
 /// The body of `ValueBalance<C>`'s `Debug`, kept non-generic so it is compiled
 /// once. Matches the output `#[derive(Debug)]` would produce.
-fn debug_value_balance(f: &mut fmt::Formatter<'_>, pools: [&dyn fmt::Debug; 7]) -> fmt::Result {
-    let [transparent, sprout, sapling, orchard, deferred, ironwood, nsm_value_balance] = pools;
+fn debug_value_balance(f: &mut fmt::Formatter<'_>, pools: [&dyn fmt::Debug; 8]) -> fmt::Result {
+    let [transparent, sprout, sapling, orchard, deferred, ironwood, fdldf, nsm_value_balance] =
+        pools;
     f.debug_struct("ValueBalance")
         .field("transparent", transparent)
         .field("sprout", sprout)
@@ -682,6 +722,7 @@ fn debug_value_balance(f: &mut fmt::Formatter<'_>, pools: [&dyn fmt::Debug; 7]) 
         .field("orchard", orchard)
         .field("deferred", deferred)
         .field("ironwood", ironwood)
+        .field("fdldf", fdldf)
         .field("nsm_value_balance", nsm_value_balance)
         .finish()
 }
@@ -698,6 +739,7 @@ impl fmt::Debug for ValueBalanceError {
             Orchard(e) => f.debug_tuple("Orchard").field(e).finish(),
             Deferred(e) => f.debug_tuple("Deferred").field(e).finish(),
             Ironwood(e) => f.debug_tuple("Ironwood").field(e).finish(),
+            Fdldf(e) => f.debug_tuple("Fdldf").field(e).finish(),
             NsmValueBalance(e) => f.debug_tuple("NsmValueBalance").field(e).finish(),
             NsmSeedMismatch { derived, expected } => f
                 .debug_struct("NsmSeedMismatch")
@@ -721,6 +763,7 @@ impl fmt::Display for ValueBalanceError {
             Orchard(e) => format!("orchard amount err: {e}"),
             Deferred(e) => format!("deferred amount err: {e}"),
             Ironwood(e) => format!("ironwood amount err: {e}"),
+            Fdldf(e) => format!("FDLDF lockbox amount err: {e}"),
             NsmValueBalance(e) => format!("NSM value balance amount err: {e}"),
             NsmSeedMismatch { derived, expected } => {
                 format!("derived NSM seed {derived:?} does not match expected {expected:?}")
@@ -749,6 +792,7 @@ where
             orchard: (self.orchard + rhs.orchard).map_err(Orchard)?,
             deferred: (self.deferred + rhs.deferred).map_err(Deferred)?,
             ironwood: (self.ironwood + rhs.ironwood).map_err(Ironwood)?,
+            fdldf: (self.fdldf + rhs.fdldf).map_err(Fdldf)?,
             nsm_value_balance: (self.nsm_value_balance + rhs.nsm_value_balance)
                 .map_err(NsmValueBalance)?,
         })
@@ -801,6 +845,7 @@ where
             orchard: (self.orchard - rhs.orchard).map_err(Orchard)?,
             deferred: (self.deferred - rhs.deferred).map_err(Deferred)?,
             ironwood: (self.ironwood - rhs.ironwood).map_err(Ironwood)?,
+            fdldf: (self.fdldf - rhs.fdldf).map_err(Fdldf)?,
             nsm_value_balance: (self.nsm_value_balance - rhs.nsm_value_balance)
                 .map_err(NsmValueBalance)?,
         })
@@ -873,6 +918,7 @@ where
             orchard: self.orchard.neg(),
             deferred: self.deferred.neg(),
             ironwood: self.ironwood.neg(),
+            fdldf: self.fdldf.neg(),
             nsm_value_balance: self.nsm_value_balance.neg(),
         }
     }

@@ -5029,7 +5029,7 @@ pub struct EndOfService {
 }
 
 /// Type alias for the array of `GetBlockchainInfoBalance` objects
-pub type BlockchainValuePoolBalances = [GetBlockchainInfoBalance; 6];
+pub type BlockchainValuePoolBalances = [GetBlockchainInfoBalance; 7];
 
 fn deserialize_blockchain_value_pool_balances<'de, D>(
     deserializer: D,
@@ -5058,20 +5058,31 @@ fn blockchain_value_pool_balances_from_vec<E>(
 where
     E: serde::de::Error,
 {
+    // Servers without the Ironwood or FDLDF pools leave them off the end.
+    let missing_delta = || {
+        value_pools
+            .iter()
+            .any(|pool| pool.value_delta().is_some() || pool.value_delta_zat().is_some())
+            .then(Amount::zero)
+    };
+
     match value_pools.len() {
         5 => {
-            let ironwood_delta = value_pools
-                .iter()
-                .any(|pool| pool.value_delta().is_some() || pool.value_delta_zat().is_some())
-                .then(Amount::zero);
-
-            value_pools.push(GetBlockchainInfoBalance::ironwood(
-                Amount::zero(),
-                ironwood_delta,
-            ));
+            let delta = missing_delta();
+            value_pools.push(GetBlockchainInfoBalance::ironwood(Amount::zero(), delta));
+            value_pools.push(GetBlockchainInfoBalance::fdldf(Amount::zero(), delta));
         }
-        6 => {}
-        len => return Err(E::invalid_length(len, &"five or six value pool balances")),
+        6 => {
+            let delta = missing_delta();
+            value_pools.push(GetBlockchainInfoBalance::fdldf(Amount::zero(), delta));
+        }
+        7 => {}
+        len => {
+            return Err(E::invalid_length(
+                len,
+                &"five, six or seven value pool balances",
+            ))
+        }
     }
 
     value_pools

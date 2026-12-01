@@ -144,6 +144,9 @@ pub(super) struct Spec {
     pub(super) capacity: Capacity,
     /// The controlled transaction creating the lease, if one is.
     pub(super) leased_txn: Option<u64>,
+    /// Retained headers the acquisition walked, as state's
+    /// `RetainedPathLease::walked`.
+    pub(super) walked: u32,
 }
 
 /// A lease that ended, and why.

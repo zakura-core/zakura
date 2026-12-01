@@ -197,7 +197,7 @@ fn foreign_path(port: &ControlledPort, target: Frontier) -> RetainedHeaderPath {
         HeaderFixture::regtest().anchor(),
         target,
         HeaderWorkAuthority::for_target(&port.engine().snapshot(), target.hash),
-        true,
+        0,
     )
 }
 

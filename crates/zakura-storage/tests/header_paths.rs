@@ -476,7 +476,7 @@ fn the_continuation_cache_matches_production() {
         hits,
         "the session mismatch walked"
     );
-    assert!(wrong_session.walked);
+    assert_eq!(wrong_session.walked, 4);
     assert_eq!(
         (wrong_session.common_ancestor, wrong_session.target),
         (main[0], main[4])
@@ -521,7 +521,7 @@ fn the_continuation_cache_matches_production() {
     // the new lease.
     let old = acquired(acquire(&port, peer(1), main[4].hash, vec![main[0].hash]));
     assert_eq!(port.continuation_hits(), hits + 1, "the match continued");
-    assert!(!old.walked);
+    assert_eq!(old.walked, 0);
     assert_eq!((old.common_ancestor, old.target), (main[0], main[4]));
     page(read(&port, &old, main[0].hash, 1));
     let next = acquired(acquire(&port, peer(1), main[4].hash, vec![main[1].hash]));

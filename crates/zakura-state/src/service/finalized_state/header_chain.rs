@@ -1045,8 +1045,9 @@ struct CanonicalHeaderPathCursor {
 }
 
 impl CanonicalHeaderPathCursor {
-    /// The lease this cursor backs, reporting whether its acquisition `walked`.
-    fn lease(&self, walked: bool) -> RetainedPathLease {
+    /// The lease this cursor backs, reporting the retained headers its
+    /// acquisition `walked`.
+    fn lease(&self, walked: u32) -> RetainedPathLease {
         RetainedPathLease {
             lease_id: self.lease_id,
             peer: self.peer,
@@ -1070,8 +1071,8 @@ struct RetainedPathLeaseSpec {
     position: CanonicalHeaderPathPosition,
     retained_path: Arc<[block::Hash]>,
     capacity: RetainedPathCapacity,
-    /// Whether the path came from an ancestry walk rather than a cached cursor.
-    walked: bool,
+    /// Retained headers the acquisition walked; see [`RetainedPathLease::walked`].
+    walked: u32,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -2385,7 +2386,7 @@ impl HeaderChainReader {
                     position: cursor.position,
                     retained_path: cursor.retained_path,
                     capacity,
-                    walked: false,
+                    walked: 0,
                 },
             );
         }
@@ -2408,6 +2409,8 @@ impl HeaderChainReader {
             },
             None => Vec::new(),
         };
+        // The path holds the target and each parent the walk read.
+        let walked = u32::try_from(path.len().saturating_sub(1)).unwrap_or(u32::MAX);
         let target = match path.first().copied() {
             Some(target) => target,
             None => match read.finalized_frontier(target_tip_hash)? {
@@ -2477,7 +2480,7 @@ impl HeaderChainReader {
                 position,
                 retained_path,
                 capacity,
-                walked: true,
+                walked,
             },
         )
     }

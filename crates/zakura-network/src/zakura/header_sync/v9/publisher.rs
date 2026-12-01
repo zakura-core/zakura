@@ -29,11 +29,10 @@
 //! the selected chain still contains a header comes from
 //! [`Port::selected_chain_contains`], which walks nothing and takes no lease.
 //! Local failures wait for an update, a selected-chain change, or a capacity
-//! release, never for a timer. The one timer is the walk meter's: a job that
-//! would lease from an `Open`'s locators waits for its token. State's cache is
-//! shared by every peer, so peers that take turns can evict each other's
-//! paths. A lease that walks when it should have continued spends the meter
-//! after the walk, and a page job waits while the meter owes a token.
+//! release, never for a timer. The one timer is the walk meter's: while it
+//! owes a token, no page job starts. An `Open`'s first job spends a token as
+//! it starts, and a later job spends one after leases that walked more
+//! retained headers than its page carries, as [`OPEN_WALKS`] describes.
 //!
 //! [`PublisherState`] holds the subscription policy, which runs without a
 //! runtime and holds only values. This module holds the resources: the lock,
@@ -546,9 +545,9 @@ impl Publisher {
     }
 
     /// Start publishing on one session, and return the handle with the task
-    /// that writes pages and outcomes to `send` until `cancel` fires. Jobs
-    /// that walk from an `Open`'s locators spend `open_walks`, which the
-    /// session's connection keeps.
+    /// that writes pages and outcomes to `send` until `cancel` fires.
+    /// Ancestry walks that no page pays for spend `open_walks`, which the
+    /// session's connection keeps; see [`OPEN_WALKS`].
     ///
     /// The task re-raises a page job's panic, even one whose page it had
     /// abandoned, so the session's owner sees it through the returned handle
@@ -658,8 +657,8 @@ struct Task {
     port: Arc<dyn Port>,
     push: Push,
     owner: LeaseOwner,
-    /// The connection's walk meter, which page jobs charge for walks that
-    /// should have continued a cached path.
+    /// The connection's walk meter, which a later page job charges for walks
+    /// its page doesn't pay for.
     open_walks: SharedBucket,
     /// Page jobs report a panic here, even after their page was abandoned.
     panics: mpsc::Sender<Box<dyn Any + Send>>,
@@ -1086,13 +1085,34 @@ async fn still_selected(
 }
 
 /// Read one page, or decide the subscription's outcome, through `port`.
-/// A lease toward the path the job [`continues`](Job::continues) that walked
-/// instead charges `open_walks`, whatever the job does next.
+///
+/// When a later job's leases walked more retained headers than its page
+/// carries, the job charges `open_walks`. An `Open`'s first job paid as it
+/// started. A lease refused after a walk is not charged: the refusal either
+/// ends the subscription, so the next walk takes an `Open` that pays, or
+/// waits for the selected chain to change.
 async fn run_job<const HEADER_BYTES: usize>(
     port: &dyn Port,
     owner: LeaseOwner,
     open_walks: &SharedBucket,
     job: &Job,
+) -> Result<EncodedPage, Refusal> {
+    let mut walked = 0;
+    let output = lease_and_read::<HEADER_BYTES>(port, owner, job, &mut walked).await;
+    let carried = output.as_ref().map_or(0, |encoded| encoded.page.count);
+    if job.parent.is_some() && walked > carried {
+        open_walks.charge(Instant::now());
+    }
+    output
+}
+
+/// [`run_job`]'s work, adding to `walked` the retained headers each lease it
+/// acquired walked.
+async fn lease_and_read<const HEADER_BYTES: usize>(
+    port: &dyn Port,
+    owner: LeaseOwner,
+    job: &Job,
+    walked: &mut u32,
 ) -> Result<EncodedPage, Refusal> {
     if job.count == 0 {
         return Err(check_following(port, job).await.into());
@@ -1136,9 +1156,7 @@ async fn run_job<const HEADER_BYTES: usize>(
             Ok(AcquirePathReply::Busy) => return Err(refused(LeaseRefused::Busy)),
             Err(error) => return Err(port_failure(job.id, "acquire", &error).into()),
         };
-        if path.walked && job.continues == Some(lease_target) {
-            open_walks.charge(Instant::now());
-        }
+        *walked = walked.saturating_add(path.walked);
         if let Some(output) = on_lease_acquired(job.parent, path.common_ancestor, path.target) {
             release(port, job.id, path).await;
             return Err(output.into());

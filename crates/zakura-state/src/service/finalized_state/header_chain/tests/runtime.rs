@@ -135,7 +135,7 @@ fn continuation_cache_matches_session_target_and_first_locator() {
         else {
             panic!("a mismatched cache entry must fall back to normal acquisition");
         };
-        assert!(first.walked && next.walked, "a mismatch walks");
+        assert!(first.walked > 0 && next.walked > 0, "a mismatch walks");
         assert_eq!(next.common_ancestor.hash, ancestor);
         let fresh = runtime
             .leases
@@ -171,7 +171,7 @@ fn subscriptions_taking_turns_each_continue_their_own_path() {
         else {
             panic!("each page has capacity");
         };
-        assert_eq!(lease.walked, walks);
+        assert_eq!(lease.walked > 0, walks);
         let index = runtime
             .leases
             .lock()
@@ -250,6 +250,15 @@ fn continuation_index_survives_its_target_moving_to_finalized_storage() {
     );
     assert!(page.complete);
     assert!(runtime.leases.lock().unwrap().continuations.is_empty());
+    // Without a continuation, a finalized target comes from the finalized
+    // index, and the lease walks no retained headers.
+    let RetainedPathLeaseOutcome::Acquired(indexed) = reader
+        .acquire_retained_path(source, 8, target, &[path[3].hash], scope)
+        .unwrap()
+    else {
+        panic!("the finalized target is available");
+    };
+    assert_eq!(indexed.walked, 0);
 }
 
 #[test]
@@ -3042,7 +3051,7 @@ fn retained_path_rejects_a_target_pruned_before_lease_commit_or_page_capture() {
         position: cursor.position,
         retained_path: cursor.retained_path.clone(),
         capacity,
-        walked: false,
+        walked: 0,
     };
 
     let mut parent = path[2].clone();
@@ -3366,7 +3375,7 @@ fn reservation_commit_keeps_the_waiter_until_exact_release_or_expiry() {
                 position: CanonicalHeaderPathPosition::Complete,
                 capacity,
                 retained_path: Arc::from([]),
-                walked: true,
+                walked: 0,
             },
             now,
         ) else {

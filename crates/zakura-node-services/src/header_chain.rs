@@ -93,9 +93,11 @@ pub struct RetainedHeaderPath {
     pub target: Frontier,
     /// Original request scope, retained for correlation across local head updates.
     pub scope: HeaderWorkAuthority,
-    /// Whether the acquisition walked the target's ancestry to a locator,
-    /// instead of continuing a path the requester's last read left cached.
-    pub walked: bool,
+    /// How many retained headers the acquisition walked below the target to
+    /// reach a locator or the finalized frontier. Zero when it continued a
+    /// path the requester's last read left cached, or when the target is
+    /// finalized.
+    pub walked: u32,
 }
 
 impl RetainedHeaderPath {
@@ -110,7 +112,7 @@ impl RetainedHeaderPath {
         common_ancestor: Frontier,
         target: Frontier,
         scope: HeaderWorkAuthority,
-        walked: bool,
+        walked: u32,
     ) -> Self {
         Self {
             adapter_seal: adapter_key.0.clone(),
@@ -889,7 +891,7 @@ mod tests {
             common_ancestor,
             target,
             scope,
-            false,
+            0,
         );
 
         assert_eq!(

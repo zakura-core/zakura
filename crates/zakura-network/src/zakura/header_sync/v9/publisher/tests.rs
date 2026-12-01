@@ -108,6 +108,9 @@ struct Store {
     read_script: VecDeque<Result<ReadPathReply, PortError>>,
     /// Headers without a schema-1 record.
     no_record: HashSet<block::Hash>,
+    /// Keep no continuation after a read, as if other peers' paths evicted
+    /// each one.
+    keep_no_continuations: bool,
     reads_running: usize,
     most_reads_running: usize,
 }
@@ -140,7 +143,7 @@ impl Store {
                     && continued == target.hash
                     && request.locator_hashes == [last.hash]
             });
-        let walked = continued.is_none();
+        let mut walked = 0;
         let current = match continued {
             Some(index) => self.continuations.remove(index).2,
             None => {
@@ -148,6 +151,7 @@ impl Store {
                 let mut current = target;
                 while !request.locator_hashes.contains(&current.hash) {
                     self.walk_steps += 1;
+                    walked += 1;
                     current = match self.tree.parent(current) {
                         Some(parent) => parent,
                         None if current.height == block::Height(0) => {
@@ -255,7 +259,7 @@ impl Store {
         let count = usize::try_from(request.max_header_count).unwrap_or(usize::MAX);
         let complete = headers.len() <= count;
         headers.truncate(count);
-        if !complete {
+        if !complete && !self.keep_no_continuations {
             let height = path.common_ancestor.height.0 + u32::try_from(count).unwrap_or(0);
             let last = headers.last().expect("a partial read has a header").hash();
             let mine = |&&(cached, ..): &&(SourceId, block::Hash, Frontier)| cached == peer;
@@ -2208,8 +2212,9 @@ async fn a_capacity_stalled_follower_is_superseded_by_a_lower_tip() {
 }
 
 /// hsync-30: each job that leases from the `Open`'s locators walks the
-/// ancestry, so it spends an `OPEN_WALKS` token. With the clock at exact token
-/// boundaries, walks never exceed `capacity + elapsed / refill_interval`.
+/// ancestry, so it spends an `OPEN_WALKS` token as it starts. The last token
+/// can be owed, so with the clock at exact token boundaries, walks never
+/// exceed `capacity + 1 + elapsed / refill_interval`.
 #[test]
 fn walks_from_open_locators_spend_the_meter_at_exact_boundaries() {
     use super::state::OPEN_WALKS;
@@ -2229,19 +2234,19 @@ fn walks_from_open_locators_spend_the_meter_at_exact_boundaries() {
         owner.state.finish(job.key, Output::Retry, None);
         Some(())
     };
-    for _ in 0..OPEN_WALKS.capacity {
+    for _ in 0..=OPEN_WALKS.capacity {
         assert!(walk(&mut owner, start).is_some());
     }
     assert!(walk(&mut owner, start).is_none());
     let mut due = start + OPEN_WALKS.refill_interval;
     assert_eq!(owner.state.walk_due(), Some(due));
-    let mut walks = OPEN_WALKS.capacity;
+    let mut walks = OPEN_WALKS.capacity + 1;
     for _ in 0..10 {
         assert!(walk(&mut owner, due - Duration::from_nanos(1)).is_none());
-        assert!(walk(&mut owner, due).is_some(), "the token returns on time");
+        assert!(walk(&mut owner, due).is_some(), "the debt clears on time");
         walks += 1;
         let elapsed = (due - start).as_nanos() / OPEN_WALKS.refill_interval.as_nanos();
-        assert!(u128::from(walks) <= u128::from(OPEN_WALKS.capacity) + elapsed);
+        assert!(u128::from(walks) <= u128::from(OPEN_WALKS.capacity) + 1 + elapsed);
         assert!(walk(&mut owner, due).is_none());
         due += OPEN_WALKS.refill_interval;
         assert_eq!(owner.state.walk_due(), Some(due));
@@ -2272,7 +2277,7 @@ fn a_reopened_session_shares_its_connections_walk_meter() {
         Some(())
     };
     let mut first = session();
-    for _ in 0..OPEN_WALKS.capacity {
+    for _ in 0..=OPEN_WALKS.capacity {
         assert!(walk(&mut first).is_some());
     }
     let mut reopened = session();
@@ -2448,10 +2453,10 @@ async fn two_subscriptions_taking_turns_walk_only_at_their_opens() {
 
 /// One more connection than state caches paths for, each with one
 /// subscription on one-header pages. Each page evicts the path another
-/// connection's next page would continue, so every page walks. A walk that
-/// a page expected to continue spends its connection's walk meter, so each
-/// connection walks at most its burst, one owed walk, and a walk per refill
-/// interval, and its pages still all arrive.
+/// connection's next page would continue, so every page walks. A walk longer
+/// than its page spends its connection's walk meter, so each connection walks
+/// at most its burst, one owed walk, and a walk per refill interval, and its
+/// pages still all arrive.
 #[tokio::test(start_paused = true)]
 async fn connections_that_evict_each_others_paths_spend_the_walk_meter() {
     use super::state::OPEN_WALKS;
@@ -2517,6 +2522,103 @@ async fn connections_that_evict_each_others_paths_spend_the_walk_meter() {
     for reader in readers {
         assert_eq!(reader.await.expect("the reader ends"), PAGES);
     }
+}
+
+/// A follower whose next header has no schema-1 record reads an empty page
+/// and waits, and each `Grant` retries it. No continuation formed, so each
+/// retry walks from the selected tip down to the last header, and the empty
+/// page pays for none of those walks: they spend the walk meter. The page
+/// still goes out once the record arrives.
+#[tokio::test(start_paused = true)]
+async fn grants_retrying_an_empty_following_page_spend_the_walk_meter() {
+    use super::state::OPEN_WALKS;
+
+    const GRANTS: usize = 20;
+    let port = FakePort::new(Semaphore::MAX_PERMITS);
+    port.grow(1);
+    let mut harness = Harness::new(port.clone(), serve_limits());
+    let opened = tokio::time::Instant::now();
+    let tip = port.tip();
+    let one_page = Credit {
+        objects: 1,
+        bytes: u32::try_from(smallest_page(HB, AuxSchema::V1)).expect("fits u32"),
+    };
+    harness
+        .open(tip.hash, vec![tip], one_page, AuxSchema::V1)
+        .await;
+    let next = port.grow(40);
+    port.store().no_record.insert(next[0].hash);
+    for _ in 0..GRANTS {
+        let grant = harness.subscriber.grant(1, 0).expect("the window has room");
+        harness.apply(grant).await.expect("the Grant applies");
+    }
+    assert!(harness.deliver_all().await.is_empty());
+    // The `Open` and every following attempt each looked up a path.
+    let walks = port.store().walks;
+    let refills =
+        (tokio::time::Instant::now() - opened).as_nanos() / OPEN_WALKS.refill_interval.as_nanos();
+    let allowed = usize::try_from(u128::from(OPEN_WALKS.capacity) + 1 + refills)
+        .expect("a short test refills a few times");
+    assert!(
+        walks <= allowed,
+        "{walks} walks, over the meter's {allowed}"
+    );
+    port.store().no_record.clear();
+    port.select(port.tip());
+    tokio::time::sleep(OPEN_WALKS.refill_interval).await;
+    assert_eq!(pages(&harness.deliver_all().await).len(), 1);
+    harness.check_quiet().await;
+}
+
+/// While one subscription's pages keep walking and keep the walk meter in
+/// debt, a second `Open` on the session still gets its first page within two
+/// refill intervals: every page job waits for the same refill, and the
+/// subscriptions take turns.
+#[tokio::test(start_paused = true)]
+async fn an_open_gets_a_turn_while_another_subscription_keeps_walking() {
+    use super::state::OPEN_WALKS;
+
+    let port = FakePort::new(Semaphore::MAX_PERMITS);
+    let chain = port.grow(50);
+    port.store().keep_no_continuations = true;
+    let one_header = PageLimits {
+        max_headers: 1,
+        ..limits()
+    };
+    let mut harness = Harness::advertising(port.clone(), serve_limits(), one_header);
+    let open = |id| SubscribeHeaders {
+        operation: Operation::Open,
+        subscription_id: id,
+        update_sequence: 0,
+        initial_target_tip_hash: chain[49].hash,
+        acknowledged: Cursor {
+            height: port.genesis.height,
+            hash: port.genesis.hash,
+            headers: 0,
+            bytes: 0,
+        },
+        locator_hashes: vec![port.genesis.hash],
+        added_credit: Credit {
+            objects: 40,
+            ..credit()
+        },
+        tree_aux_schema: AuxSchema::None,
+    };
+    assert_eq!(harness.publisher.apply(&open(1)).await, Ok(Applied::Live));
+    // The first subscription's pages spend the burst and leave the meter
+    // owing a token.
+    tokio::time::sleep(OPEN_WALKS.refill_interval).await;
+    assert_eq!(harness.publisher.apply(&open(2)).await, Ok(Applied::Live));
+    let opened = tokio::time::Instant::now();
+    loop {
+        let frame = harness.recv.recv().await.expect("the session stays open");
+        if let Ok(Message::Headers(page)) = decode_frame::<RegtestMessage>(&frame) {
+            if page.subscription_id == 2 {
+                break;
+            }
+        }
+    }
+    assert!(tokio::time::Instant::now() - opened <= OPEN_WALKS.refill_interval * 2);
 }
 
 /// A capacity refusal waits for its release signal, and a lost lease is

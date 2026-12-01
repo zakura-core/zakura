@@ -2004,7 +2004,7 @@ mod tests {
                     common_ancestor,
                     scope: owner.header_authority(),
                     idle_deadline: tokio::time::Instant::now(),
-                    walked: true,
+                    walked: 0,
                 };
                 async move {
                     Ok::<_, zakura_state::BoxError>(

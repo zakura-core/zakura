@@ -399,6 +399,7 @@ impl EnginePort {
                     retained_path: cursor.retained_path,
                     capacity,
                     leased_txn: txn,
+                    walked: 0,
                 },
                 now,
                 Some(key),
@@ -419,6 +420,8 @@ impl EnginePort {
             Ancestry::BeyondReserve => return Ok(leases.beyond_reserve()),
         };
         let target = path[0];
+        // The path holds the target and each parent the walk read.
+        let walked = u32::try_from(path.len() - 1).unwrap_or(u32::MAX);
         path.reverse();
         let finalized_end = target.height.min(finalized.height);
         // The anchor is the only finalized header, so it's the only finalized
@@ -464,6 +467,7 @@ impl EnginePort {
                 retained_path,
                 capacity,
                 leased_txn: txn,
+                walked,
             },
             now,
             None,
@@ -493,13 +497,13 @@ impl EnginePort {
             }
             return AcquirePathReply::TargetNotRetained;
         }
-        let (session_id, common_ancestor, target, scope) = (
+        let (session_id, common_ancestor, target, scope, walked) = (
             spec.session_id,
             spec.common_ancestor,
             spec.target,
             spec.scope,
+            spec.walked,
         );
-        let walked = continued_from.is_none();
         match leases.commit(peer, spec, now, continued_from) {
             Some(lease_id) => {
                 AcquirePathReply::Acquired(Box::new(RetainedHeaderPath::from_adapter(

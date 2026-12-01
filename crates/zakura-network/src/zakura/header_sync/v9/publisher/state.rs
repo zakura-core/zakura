@@ -64,16 +64,18 @@ use crate::zakura::{
 /// bytes, and a deeper walk doesn't, so a peer could repeat `Open`s for walks.
 ///
 /// The token also pays for the first following run, which walks from the
-/// selected tip down to the target. A near-tip `Open` gets its token back:
-/// when its first page reaches the target in at most [`NEAR_TIP_HEADERS`]
-/// headers, and the selected tip the job read is at most that many headers
-/// above the target, the `Open`'s walk, that page, and the walk down from that
-/// tip each cover at most [`NEAR_TIP_HEADERS`] headers. That is about what a
-/// small page costs, and it doesn't depend on the page being written, so a
-/// peer that resets streams to repeat such `Open`s gets only that much work
-/// each time. Headers the chain gains later lengthen the following walk, but
-/// the peer doesn't choose them. A subscriber that reopens a few headers behind
-/// each new tip, as the reactor does, keeps its tokens.
+/// selected tip down to the target. A near-tip `Open` without auxiliary records
+/// gets its token back: when its first page reaches the target in at most
+/// [`NEAR_TIP_HEADERS`] headers, and the selected tip the job read is at most
+/// that many headers above the target, the `Open`'s walk, that page, and the
+/// walk down from that tip each cover at most [`NEAR_TIP_HEADERS`] headers.
+/// That is about what a small page costs, and it doesn't depend on the page
+/// being written, so a peer that resets streams to repeat such `Open`s gets
+/// only that much work each time. A schema-1 page stays charged, because a
+/// record below the commitment-roots index can need a block read. Headers the
+/// chain gains later lengthen the following walk, but the peer doesn't choose
+/// them. A subscriber that reopens a few headers behind each new tip, as the
+/// reactor does, asks for no records there and keeps its tokens.
 ///
 /// A session holds one live subscription, so at most one `Open` waits, for
 /// at most one refill interval: far below a subscriber's 30 s request
@@ -701,8 +703,8 @@ impl PublisherState {
     ///
     /// A page of any job but the one in progress spends nothing. Neither does
     /// a page whose subscription ended, is closing, or has its own outcome
-    /// queued. A sent first page of a near-tip `Open` returns its job's
-    /// [`OPEN_WALKS`] token; see [`NEAR_TIP_HEADERS`].
+    /// queued. A sent first page of a near-tip `Open` without auxiliary
+    /// records returns its job's [`OPEN_WALKS`] token; see there.
     pub(super) fn commit(&mut self, key: JobKey, page: &Page) -> bool {
         let Some(job) = self.settle(key) else {
             return false;
@@ -747,7 +749,12 @@ impl PublisherState {
             let tip = seen.frontiers.header_best.height.0;
             tip.saturating_sub(page.target.height.0) <= NEAR_TIP_HEADERS
         });
-        if job.walked && page.reaches_target && page.count <= NEAR_TIP_HEADERS && near_tip {
+        if job.walked
+            && page.reaches_target
+            && page.count <= NEAR_TIP_HEADERS
+            && near_tip
+            && subscription.fixed.schema == AuxSchema::None
+        {
             self.open_walks.refund();
         }
         subscription.checked_tip = None;

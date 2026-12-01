@@ -2260,12 +2260,12 @@ fn a_reopened_session_shares_its_connections_walk_meter() {
     );
 }
 
-/// A near-tip `Open` gets its walk token back once its first page is sent:
-/// the page reaches the target in at most [`NEAR_TIP_HEADERS`] headers, and the
-/// selected tip is at most that many headers above the target. Reopening one
-/// header behind each new tip never waits, even from a new session each time.
-/// A deeper walk, a tip further on, a page `Close` keeps from going, and a
-/// page that stops short all keep their tokens.
+/// A near-tip `Open` without records gets its walk token back once its first
+/// page is sent: the page reaches the target in at most [`NEAR_TIP_HEADERS`]
+/// headers, and the selected tip is at most that many headers above the
+/// target. Reopening one header behind each new tip never waits, even from a
+/// new session each time. A deeper walk, a tip further on, a schema-1 page,
+/// and a page that stops short all keep their tokens.
 ///
 /// [`NEAR_TIP_HEADERS`]: super::state::NEAR_TIP_HEADERS
 #[test]
@@ -2278,63 +2278,63 @@ fn a_near_tip_open_gets_its_walk_token_back() {
         let byte = u8::try_from(height).expect("the test stays below 256 headers");
         Frontier::new(block::Height(height), block::Hash([byte; 32]))
     }
-    /// Open one subscription in a new session on the connection's `meter` at
-    /// `now`: its only locator is `parent`, its job reads the selected tip
-    /// `tip`, and its first page carries `count` headers. `close` closes it
-    /// before the page commits. Returns whether the meter let the job start.
+    /// Open one subscription under `schema` in a new session on the
+    /// connection's `meter` at `now`: its only locator is `parent`, its job
+    /// reads the selected tip `tip`, and its first page carries `count`
+    /// headers. Returns whether the meter let the job start.
     fn open(
         meter: &SharedBucket,
         now: zakura_rt::time::Instant,
         (parent, target, tip): (u32, u32, u32),
         count: u32,
-        close: bool,
+        schema: AuxSchema,
     ) -> bool {
-        let mut owner = PublisherOwner::new(limits()).with_open_walks(meter.clone());
+        // Room for one more header than the bound, so each page fits its job.
+        let pages = PageLimits {
+            max_headers: NEAR + 1,
+            max_bytes: 1 << 20,
+            ..limits()
+        };
+        let mut owner = PublisherOwner::new(pages).with_open_walks(meter.clone());
         let mut subscriber = Subscriber::new();
-        let update = subscriber.open(
-            header(target).hash,
-            vec![header(parent)],
-            credit(),
-            AuxSchema::None,
-        );
+        let update = subscriber.open(header(target).hash, vec![header(parent)], credit(), schema);
         assert_eq!(owner.apply(&update), Ok(Applied::Live));
         let selected = snapshot(header(tip), 1, header(0));
         let Some(job) = owner.state.next_job::<HB>(Some(&selected), now) else {
             return false;
         };
-        if close {
-            let update = subscriber.close().expect("the subscription is live");
-            assert_eq!(owner.apply(&update), Ok(Applied::Live));
-        }
+        assert!(count <= job.count, "the page fits its job");
         let last = header(parent + count);
+        let entries = usize::try_from(count).expect("a small count fits usize");
         let page = Page {
             parent: header(parent),
             last,
             target: header(target),
             count,
             reaches_target: last.hash == header(target).hash,
-            payload_len: usize::try_from(p::<HB>() * count).expect("a page fits usize"),
+            payload_len: HEADERS_RESPONSE_FIXED_BYTES + entries * entry_bytes(HB, schema),
         };
-        assert_eq!(owner.state.commit(job.key, &page), !close);
+        assert!(owner.state.commit(job.key, &page));
         true
     }
 
     let meter = SharedBucket::new(OPEN_WALKS);
     let now = zakura_rt::time::Instant::now();
+    let none = AuxSchema::None;
     // Every other reopen reads a tip one header past its target.
     for target in 1..=OPEN_WALKS.capacity * 4 {
         let tip = target + target % 2;
-        let reopened = open(&meter, now, (target - 1, target, tip), 1, false);
+        let reopened = open(&meter, now, (target - 1, target, tip), 1, none);
         assert!(reopened, "reopen at {target} waits");
     }
-    assert!(open(&meter, now, (0, NEAR, 2 * NEAR), NEAR, false));
-    // A walk one header too deep, a tip one header too far, a closed
-    // subscription, and a short page.
-    assert!(open(&meter, now, (0, NEAR + 1, NEAR + 1), NEAR + 1, false));
-    assert!(open(&meter, now, (NEAR, NEAR + 1, 2 * NEAR + 2), 1, false));
-    assert!(open(&meter, now, (0, 1, 1), 1, true));
-    assert!(open(&meter, now, (0, 5, 5), 1, false));
-    let held = open(&meter, now, (0, 1, 1), 1, false);
+    assert!(open(&meter, now, (0, NEAR, 2 * NEAR), NEAR, none));
+    // A walk one header too deep, a tip one header too far, a schema-1 page,
+    // and a short page.
+    assert!(open(&meter, now, (0, NEAR + 1, NEAR + 1), NEAR + 1, none));
+    assert!(open(&meter, now, (NEAR, NEAR + 1, 2 * NEAR + 2), 1, none));
+    assert!(open(&meter, now, (0, 1, 1), 1, AuxSchema::V1));
+    assert!(open(&meter, now, (0, 5, 5), 1, none));
+    let held = open(&meter, now, (0, 1, 1), 1, none);
     assert!(!held, "spent walks keep their tokens");
 }
 

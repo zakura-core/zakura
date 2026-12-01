@@ -986,3 +986,65 @@ fn revision_2_funding_streams_are_required_until_the_zip_218_third_halving() -> 
 
     Ok(())
 }
+
+/// From NU7.1, the coinbase pays no Major Grants output, and the miner can't claim the FDLDF
+/// lockbox share, as the FDLDF draft adds it to the coinbase total output value.
+#[test]
+fn the_fdldf_share_is_unclaimed_from_nu7_1() -> Result<(), Report> {
+    use zakura_chain::parameters::testnet::{ConfiguredActivationHeights, Parameters};
+
+    use crate::{
+        block::check::{miner_fees_are_valid, subsidy_is_valid},
+        BlockError,
+    };
+
+    let _init_guard = zakura_test::init();
+
+    const NU7_1: u32 = 4_500_000;
+    let mut activation_heights: ConfiguredActivationHeights = Network::new_default_testnet()
+        .parameters()
+        .expect("Testnet has parameters")
+        .activation_heights()
+        .into();
+    activation_heights.nu7 = Some(TESTNET_NU7);
+    activation_heights.nu7_1 = Some(NU7_1);
+    let network = Parameters::build()
+        .with_activation_heights(activation_heights)
+        .expect("activation heights are valid")
+        .to_network()
+        .expect("configured network is valid");
+
+    let miner_script = transparent::Script::new(&[0]);
+    let output = |value: i64| transparent::Output {
+        value: Amount::try_from(value).expect("valid amount"),
+        lock_script: miner_script.clone(),
+    };
+
+    let height = Height(NU7_1);
+    let subsidy = block_subsidy(height, &network, Some(Amount::zero()))?;
+    let share = |percent: i64| i64::from(subsidy) * percent / 100;
+    let lockboxes = share(8) + share(12);
+    let check = |miner: i64| -> Result<(), BlockError> {
+        let block = coinbase_block(height, vec![output(miner)]);
+        let deferred = subsidy_is_valid(&block, &network, subsidy)?;
+        assert_eq!(i64::from(deferred.value()), share(12));
+        miner_fees_are_valid(
+            &block.transactions[0],
+            height,
+            Amount::zero(),
+            subsidy,
+            deferred,
+            &network,
+        )
+    };
+
+    check(i64::from(subsidy) - lockboxes)?;
+    assert_eq!(
+        check(i64::from(subsidy) - share(12)),
+        Err(BlockError::Transaction(
+            crate::error::TransactionError::Subsidy(SubsidyError::InvalidMinerFees)
+        )),
+    );
+
+    Ok(())
+}

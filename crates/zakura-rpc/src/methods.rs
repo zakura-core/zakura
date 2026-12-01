@@ -62,7 +62,7 @@ use zakura_chain::{
     parameters::{
         subsidy::{
             block_subsidy, founders_reward, funding_stream_values, is_zip234_active, miner_subsidy,
-            parent_nsm_value_balance, FundingStreamReceiver,
+            parent_nsm_value_balance,
         },
         ConsensusBranchId, Network, NetworkUpgrade, GENESIS_PREVIOUS_BLOCK_HASH,
     },
@@ -4444,8 +4444,8 @@ where
             funding_stream_values(height, &net, subsidy)
                 .map_misc_error()?
                 .into_iter()
-                // Separate the funding streams into deferred and non-deferred streams
-                .partition(|(receiver, _)| matches!(receiver, FundingStreamReceiver::Deferred));
+                // Separate the funding streams into lockbox and non-lockbox streams
+                .partition(|(receiver, _)| receiver.is_lockbox());
 
         let [lockbox_total, funding_streams_total] =
             [&lockbox_streams, &funding_streams].map(|streams| {

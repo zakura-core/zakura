@@ -548,9 +548,8 @@ fn testnet_network_with_nu7_1(nu7: u32, nu7_1: u32) -> Network {
         .expect("configured network is valid")
 }
 
-/// Heights that ZIP 223 moves keep the address period they had with NU7 alone, so
-/// the Revision 2 stream ends at the 20 second third halving with the same
-/// recipients.
+/// Heights that ZIP 223 moves keep the address period they had with NU7 alone, and
+/// the streams that ran to the third halving end at its 20 second height.
 #[test]
 fn nu7_1_moved_heights_keep_their_address_period() {
     let _init_guard = zakura_test::init();
@@ -580,15 +579,75 @@ fn nu7_1_moved_heights_keep_their_address_period() {
         assert_eq!(period(new_end - 1), old_period(old_end - 1));
         assert_eq!(period(new_end), old_period(old_end));
 
-        let built_in = network.all_funding_streams()[REVISION_2].height_range();
-        assert_eq!(built_in.end, Height(new_end));
+        // The FDLDF streams that take over at NU7.1 end at the moved third halving, and
+        // Major Grants, which ends at NU7.1, needs no more addresses than before.
+        let streams = network.all_funding_streams();
         assert_eq!(
-            required_addresses(built_in, &network),
-            required_addresses(
-                with_nu7.all_funding_streams()[REVISION_2].height_range(),
-                &with_nu7
-            ),
+            streams.last().map(|streams| streams.height_range().end),
+            Some(Height(new_end)),
         );
+        assert_eq!(streams[REVISION_2].height_range().end, Height(nu7_1));
+        assert!(
+            required_addresses(streams[REVISION_2].height_range(), &network)
+                <= required_addresses(
+                    with_nu7.all_funding_streams()[REVISION_2].height_range(),
+                    &with_nu7
+                ),
+        );
+    }
+}
+
+/// From NU7.1, the FDLDF lockbox takes the Major Grants share until the moved end of the
+/// Revision 2 streams. Before NU7.1, Major Grants keeps its addresses, and networks without
+/// NU7.1 don't change.
+#[test]
+fn fdldf_takes_the_major_grants_share_from_nu7_1() {
+    use FundingStreamReceiver::*;
+
+    let _init_guard = zakura_test::init();
+
+    let nu7_1 = 4_400_001;
+    let network = testnet_network_with_nu7_1(TESTNET_NU7, nu7_1);
+    let streams = network.all_funding_streams();
+    let end = height_for_halving(3, &network).expect("the halving has a height");
+
+    assert_eq!(streams[REVISION_2].height_range().end, Height(nu7_1));
+    assert_eq!(
+        streams[REVISION_2].recipient(MajorGrants),
+        testnet_network_with_nu7(Some(TESTNET_NU7)).all_funding_streams()[REVISION_2]
+            .recipient(MajorGrants),
+    );
+    assert_eq!(
+        streams.last().map(FundingStreams::height_range),
+        Some(&(Height(nu7_1)..end)),
+    );
+
+    let subsidy = Amount::<NonNegative>::try_from(100_000_000).expect("valid amount");
+    let pays = |height: u32, expected: &[(FundingStreamReceiver, i64)]| {
+        let expected: HashMap<_, _> = expected
+            .iter()
+            .map(|&(receiver, value)| (receiver, Amount::try_from(value).expect("valid amount")))
+            .collect();
+        assert_eq!(
+            funding_stream_values(Height(height), &network, subsidy).expect("values fit"),
+            expected,
+            "at {height}",
+        );
+    };
+    pays(
+        nu7_1 - 1,
+        &[(MajorGrants, 8_000_000), (Deferred, 12_000_000)],
+    );
+    pays(nu7_1, &[(Fdldf, 8_000_000), (Deferred, 12_000_000)]);
+    pays(end.0 - 1, &[(Fdldf, 8_000_000), (Deferred, 12_000_000)]);
+    pays(end.0, &[]);
+
+    for network in [Network::Mainnet, Network::new_default_testnet()] {
+        assert_eq!(network.all_funding_streams().len(), 3);
+        assert!(network
+            .all_funding_streams()
+            .iter()
+            .all(|streams| streams.recipient(Fdldf).is_none()));
     }
 }
 

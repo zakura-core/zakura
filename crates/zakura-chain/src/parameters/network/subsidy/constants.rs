@@ -47,6 +47,12 @@ pub(crate) const FUNDING_STREAM_SPECIFICATION: &str = "https://zips.z.cash/zip-0
 /// [ZIP-1015]: https://zips.z.cash/zip-1015
 pub(crate) const LOCKBOX_SPECIFICATION: &str = "https://zips.z.cash/zip-1015";
 
+/// The specification for the Future Dev and Legal Defense Fund Lockbox receiver.
+//
+// Placeholder: the FDLDF draft has no ZIP number yet, so this links to the draft.
+pub(crate) const FDLDF_SPECIFICATION: &str =
+    "https://github.com/zcash/zips/blob/main/zips/draft-mcgee-future-dev-legal-defense-fund.md";
+
 /// The number of blocks contained in the post-NU6 funding streams height ranges on Mainnet or Testnet, as specified
 /// in [ZIP-1015](https://zips.z.cash/zip-1015).
 pub(crate) const POST_NU6_FUNDING_STREAM_NUM_BLOCKS: u32 = 420_000;

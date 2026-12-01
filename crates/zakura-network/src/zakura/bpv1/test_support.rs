@@ -425,8 +425,9 @@ pub(super) fn admit_meta(
             rng_seed: 7,
         },
     );
+    assert_claim_precedes_admission(&s1, block_id);
     assert!(s3.events.contains(&BlockEvent::BlockAdmitted { block_id }));
-    assert_claim_precedes_publication(&s3, block_id);
+    assert_claim_extends_before_publication(&s3, block_id);
     table.assert_invariants();
     s3
 }
@@ -453,20 +454,36 @@ pub(super) fn commit_work(step: &BlockStep) -> WorkId {
         .expect("the step verifies a commitment")
 }
 
-/// 06 §6: BPv1 claims the body before it publishes `BlockAdmitted`, so native
-/// block sync never sees an admitted body unclaimed.
-fn assert_claim_precedes_publication(step: &BlockStep, block_id: block::Hash) {
+/// 06 §6: BPv1 claims the body before headerchain sees the header, so native
+/// block sync never sees an eligible header with its body unclaimed.
+pub(super) fn assert_claim_precedes_admission(step: &BlockStep, block_id: block::Hash) {
     let position = |want: fn(&BlockOutput, block::Hash) -> bool| {
         step.outputs.iter().position(|o| want(o, block_id))
     };
     let claim =
         position(|o, id| matches!(o, BlockOutput::ClaimBody { block_id, .. } if *block_id == id))
             .expect("admission claims the body");
+    let admit =
+        position(|o, id| matches!(o, BlockOutput::AdmitHeader { block_id, .. } if *block_id == id))
+            .expect("admission submits the header");
+    assert!(claim < admit, "the claim precedes header admission");
+}
+
+/// 06 §6: BPv1 extends its claim to the reconstruction deadline before it
+/// publishes `BlockAdmitted`.
+fn assert_claim_extends_before_publication(step: &BlockStep, block_id: block::Hash) {
+    let position = |want: fn(&BlockOutput, block::Hash) -> bool| {
+        step.outputs.iter().position(|o| want(o, block_id))
+    };
+    let extend = position(
+        |o, id| matches!(o, BlockOutput::ExtendBodyClaim { block_id, .. } if *block_id == id),
+    )
+    .expect("admission extends the body claim");
     let publish = position(|o, id| {
         matches!(o, BlockOutput::PublishAdmitted { admitted, .. } if admitted.block_id == id)
     })
     .expect("admission publishes BlockAdmitted");
-    assert!(claim < publish, "the claim precedes BlockAdmitted");
+    assert!(extend < publish, "the extension precedes BlockAdmitted");
 }
 
 // ============================================================================
@@ -482,6 +499,8 @@ const MESH_TICK: Duration = Duration::from_millis(50);
 #[derive(Clone, Debug)]
 enum MeshFrame {
     Control(Bpv1Message),
+    /// A `HeaderMeta`, which travels on the data stream (bpv1-8).
+    HeaderMeta(Bpv1Message),
     Part {
         block_id: block::Hash,
         part: VerifiedPart,
@@ -1078,6 +1097,9 @@ impl MachineMesh {
             PeerOutput::SendControl(msg) => {
                 self.send(node, peer, MeshFrame::Control(*msg));
             }
+            PeerOutput::SendHeaderMeta(msg) => {
+                self.send(node, peer, MeshFrame::HeaderMeta(*msg));
+            }
             PeerOutput::SendHave {
                 block_id,
                 flags,
@@ -1206,7 +1228,7 @@ impl MachineMesh {
     fn send(&mut self, from: usize, to: usize, frame: MeshFrame) {
         let table = &self.nodes[from].table;
         match &frame {
-            MeshFrame::Control(Bpv1Message::HeaderMeta { part_root, .. }) => {
+            MeshFrame::HeaderMeta(Bpv1Message::HeaderMeta { part_root, .. }) => {
                 let block_id = self.block_of_root(part_root);
                 assert!(
                     self.wire.meta.insert((from, to, block_id)),
@@ -1251,7 +1273,7 @@ impl MachineMesh {
                     "bpv1-37 BlockDone before assembly"
                 );
             }
-            MeshFrame::Control(_) => {}
+            MeshFrame::Control(_) | MeshFrame::HeaderMeta(_) => {}
             MeshFrame::Part { block_id, part } => {
                 assert!(
                     table
@@ -1352,8 +1374,12 @@ impl MachineMesh {
         };
         let is_ctrl = matches!(frame, MeshFrame::Control(_));
         if !is_ctrl {
+            // The data-frame limit counts block traffic only. A `HeaderMeta`
+            // still goes silent with its stream.
             let carried = self.wire.data_frames.entry((from, to)).or_default();
-            *carried += 1;
+            if !matches!(frame, MeshFrame::HeaderMeta(_)) {
+                *carried += 1;
+            }
             if link.data_frames.is_some_and(|limit| *carried > limit) {
                 return;
             }
@@ -1362,7 +1388,7 @@ impl MachineMesh {
             return;
         }
         let bytes: u64 = match &frame {
-            MeshFrame::Control(_) => 64,
+            MeshFrame::Control(_) | MeshFrame::HeaderMeta(_) => 64,
             MeshFrame::Part { part, .. } => part.payload().len() as u64,
             // Widening usize to u64 is lossless on supported targets.
             MeshFrame::Have { form, indices, .. } => 33 + form.indices_len(indices.len()) as u64,
@@ -1398,7 +1424,7 @@ impl MachineMesh {
             return;
         }
         let input = match frame {
-            MeshFrame::Control(msg @ Bpv1Message::HeaderMeta { part_root, .. }) => {
+            MeshFrame::HeaderMeta(msg @ Bpv1Message::HeaderMeta { part_root, .. }) => {
                 PeerInput::RecvHeaderMeta {
                     block_id: self.block_of_root(&part_root),
                     message: Box::new(msg),
@@ -1421,7 +1447,9 @@ impl MachineMesh {
             MeshFrame::Control(Bpv1Message::BlockDone { block_id }) => {
                 PeerInput::RecvBlockDone { block_id }
             }
-            MeshFrame::Control(other) => unreachable!("{other:?} travels on the data stream"),
+            MeshFrame::Control(other) | MeshFrame::HeaderMeta(other) => {
+                unreachable!("{other:?} travels on the other stream")
+            }
             MeshFrame::Part { block_id, part } => {
                 let index = part.index();
                 let payload = encode_part_frame(block_id, &part).payload;
@@ -1461,7 +1489,7 @@ impl MachineMesh {
         frame: MeshFrame,
     ) {
         match frame {
-            MeshFrame::Control(Bpv1Message::HeaderMeta { part_root, .. }) => {
+            MeshFrame::HeaderMeta(Bpv1Message::HeaderMeta { part_root, .. }) => {
                 let block_id = self.block_of_root(&part_root);
                 let total = self.envelopes[&block_id].coding.total_parts().unwrap_or(0);
                 let indices: Vec<u32> = (0..total).collect();

@@ -116,6 +116,9 @@ pub struct WireWindows {
     /// unacknowledged stream bytes it keeps in flight and buffered on one
     /// connection.
     pub mirror_send_window_bytes: u64,
+    /// Every mirror's `[network.zakura.quic] initial_window_bytes`, or
+    /// production's default when `None`.
+    pub mirror_initial_window_bytes: Option<u64>,
 }
 
 /// Holds the node's block-sync routine on the first connection a `Control`
@@ -339,6 +342,9 @@ fn configs(
     if let Some(windows) = windows {
         node.zakura.quic.receive_window_bytes = windows.node_receive_window_bytes;
         mirror.zakura.quic.send_window_bytes = windows.mirror_send_window_bytes;
+        if let Some(initial) = windows.mirror_initial_window_bytes {
+            mirror.zakura.quic.initial_window_bytes = Some(initial);
+        }
     }
     (node, mirror)
 }
@@ -714,10 +720,12 @@ pub enum SavedWire {
     /// [`SATURATED_BODY_BYTES`]-byte bodies through a QUIC send window of
     /// [`SATURATED_WINDOW_BYTES`], so each mirror's block-sync writes keep
     /// its send path full, and the node keeps a handshake share of the same
-    /// size, so its held block frames take more than that share. Once the
-    /// first range read is submitted, every mirror's chain grows by
-    /// [`STALL_GROWTH`] blocks, so the mirrors write header-sync pages while
-    /// their block-sync writes saturate.
+    /// size, so its held block frames take more than that share. Each
+    /// mirror's initial congestion window is
+    /// [`SATURATED_INITIAL_WINDOW_BYTES`]. Once the first range read is
+    /// submitted, every mirror's chain grows by [`STALL_GROWTH`] blocks, so
+    /// the mirrors write header-sync pages while their block-sync writes
+    /// saturate.
     Saturated,
     /// [`SavedWire::Replace`] with one mirror, which the node dials: the
     /// node's connection to it closes once the node has asked storage to
@@ -749,6 +757,12 @@ pub const SATURATED_STEPS: u64 = 400_000;
 /// [`SavedWire::Saturated`]: the smallest window `QuicConfig::validate`
 /// accepts.
 pub const SATURATED_WINDOW_BYTES: u32 = 64 * 1024;
+
+/// Every mirror's initial congestion window in [`SavedWire::Saturated`]:
+/// the smallest `QuicConfig::validate` accepts. Under the 512 KiB default a
+/// mirror's small block-sync writes never wait on its send window, so
+/// nothing would saturate.
+pub const SATURATED_INITIAL_WINDOW_BYTES: u64 = 14_720;
 
 /// How long [`SavedWire::StalledBlocks`] holds each mirror read, in
 /// milliseconds of virtual time: under block sync's 8-second request
@@ -844,6 +858,7 @@ impl SavedWire {
                 windows = Some(WireWindows {
                     node_receive_window_bytes: SATURATED_WINDOW_BYTES,
                     mirror_send_window_bytes: u64::from(SATURATED_WINDOW_BYTES),
+                    mirror_initial_window_bytes: Some(SATURATED_INITIAL_WINDOW_BYTES),
                 });
                 net.default_link = LinkSpec {
                     min_delay_ms: SATURATED_DELAY_MS,

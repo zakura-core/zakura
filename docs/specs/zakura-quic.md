@@ -1,6 +1,6 @@
 # Spec: `zakura-quic` transport
 
-Status: draft for review, 2026-12-01. Version 0.37.
+Status: draft for review, 2026-12-01. Version 0.38.
 This document is authoritative for the `zakura-quic` crate, its configuration,
 its wire behavior and its `quinn-proto` dependency policy.
 [Decision 0003](../decisions/zakura/0003-zakura-quic-transport.md) records the
@@ -103,6 +103,11 @@ Version 0.37 sets the default initial congestion window to 512 KiB so short
 BPv1 part bursts are not stalled by CUBIC's application-limited window growth
 on fresh connections; it changes CTRL-4, COMPAT-13 and §16, and §17ai lists
 each change.
+Version 0.38 replaces `quinn-proto`'s CUBIC with a Zakura-owned RFC 9438
+controller whose congestion-avoidance epoch skips idle time, so the first
+burst after an idle gap no longer doubles the window each round trip, and adds
+an optional loss floor for the window; it changes CTRL-3 and §16, adds CTRL-41,
+and §17aj lists each change.
 
 ## 0. Conventions
 
@@ -1121,8 +1126,9 @@ Rules for every key:
 | --- | --- | --- | --- | --- | --- | --- |
 | CTRL-1 | `recv_buffer_bytes` | u32 | 7,340,032 | 65,536 – 1 GiB | `socket2` `set_recv_buffer_size` | The Iroh backend's netwatch value |
 | CTRL-2 | `send_buffer_bytes` | u32 | 7,340,032 | 65,536 – 1 GiB | `socket2` `set_send_buffer_size` | The Iroh backend's netwatch value |
-| CTRL-3 | `congestion_controller` | enum `cubic` \| `new_reno` | `cubic` | — | `congestion_controller_factory` | MUST be set explicitly, even for the default. Changing the default needs the PLAN step 12 fleet A/B and a spec change. The driver wraps the factory per connection to observe the controller (OBS-12). |
+| CTRL-3 | `congestion_controller` | enum `cubic` \| `new_reno` | `cubic` | — | `congestion_controller_factory` | MUST be set explicitly, even for the default. Changing the default needs the PLAN step 12 fleet A/B and a spec change. The driver wraps the factory per connection to observe the controller (OBS-12). **Changed in 0.38.** `cubic` is `zakura-quic`'s RFC 9438 controller, not `quinn-proto`'s: its congestion-avoidance epoch MUST exclude the time from the last send to a send that finds nothing in flight (RFC 9438 §5.8), and one ACK MUST NOT grow the target window past 1.5 × the window (§4.2). `new_reno` stays `quinn-proto`'s. |
 | CTRL-4 | `initial_window_bytes` | optional u64 | 524,288 (512 KiB) | 14,720 – 16 MiB | `{Cubic,NewReno}Config::initial_window` | **Changed in 0.37.** Overrides `quinn-proto`'s ~12 KiB default (CTRL-0). Small per-peer BPv1 part bursts (~32–64 KiB for a 2 MiB block) leave CUBIC application-limited and trap fresh connections around 65–96 KiB for tens of minutes; starting at 512 KiB removes cold-start pacing without increasing congestion in 80-node 2 MiB fleet trials. Unset in code (`None`) keeps `quinn-proto`'s controller default. |
+| CTRL-41 | `min_window_bytes` | optional u64 | unset | 14,720 – 16 MiB | `zakura-quic`'s CUBIC | **New in 0.38.** The lowest window a loss may leave. Persistent congestion still drops to two datagrams (RFC 9002 §7.6.2). Unset keeps RFC 9002's two-datagram minimum. Startup fails when it is set with `new_reno`. |
 | CTRL-5 | `stream_receive_window_bytes` | u32 | 16 MiB | 64 KiB – 256 MiB | `stream_receive_window` | The Iroh backend's constant |
 | CTRL-6 | `receive_window_bytes` | u32 | 32 MiB | 64 KiB – 1 GiB | `receive_window` | The Iroh backend's constant; the window each connection starts with, which may be below CTRL-5 |
 | CTRL-7 | `send_window_bytes` | u64 | 32 MiB | 64 KiB – 1 GiB | `send_window` | The Iroh backend's constant |
@@ -1789,8 +1795,9 @@ this release tolerates, and keep each hard change explicit.
 | Behind a relay that makes three PTOs last seconds, a draining connection leaves the live count so a new inbound peer connects, and with the allowance full it drops its state at once | ADM-13 |
 | Happy-eyeballs dial with mixed v4/v6 addresses and one black-holed address | DIAL-1–DIAL-6 |
 | A relay that rebinds like a NAT: migration to a banned IP closes the connection at once, a ban that lands after the move closes it at the next sample, and migration to another IP keeps it with the admitted IP unchanged | PATH-3, PATH-4 |
-| Config round trip, defaults, range errors, removed keys, `nat_traversal` error | CTRL-0–CTRL-24 |
-| Congestion controller is Cubic when unset | CTRL-3 |
+| Config round trip, defaults, range errors, removed keys, `nat_traversal` error | CTRL-0–CTRL-24, CTRL-41 |
+| Congestion controller is Zakura's CUBIC when unset | CTRL-3 |
+| CUBIC: an idle gap or sparse sends that drain between them leave the epoch unchanged; one ACK grows the window by at most one datagram and one round trip by at most half; the window regrows past its last maximum without loss; losses respect `min_window_bytes` and persistent congestion drops below it | CTRL-3, CTRL-41 |
 | Initial congestion window defaults to 512 KiB for Cubic and NewReno, obeys explicit overrides, and keeps `quinn-proto`'s default when `None` | CTRL-4 |
 | Stats report the controller, driver and socket counters | OBS-4, OBS-12 |
 | Metrics presence and no per-peer labels | OBS-1, OBS-2 |
@@ -2778,3 +2785,29 @@ Changed:
   overrides, `None` falling back to `quinn-proto`'s default, and lost
   ServerHello recovery at the default window versus bounded timeout when
   unset.
+
+## 17aj. Changes in version 0.38
+
+`quinn-proto` 0.11's `Cubic` measures the congestion-avoidance epoch from the
+last congestion event in wall-clock time. Zakura's connections sit idle for
+10–75 s between blocks. By the next block, the epoch has run far past `K`, so
+`W_cubic` is many times the window and every ACK adds a full datagram: the
+window doubles each round trip inside congestion avoidance until the burst
+loses packets again. On the 80-node 8 MB fleet trials of 2026-11-30, links
+that had lost packets before lost 5–9 times more packets per MB than lossless
+links, and a 10–20 s idle gap raised their loss per MB by 41–54%. QP-4 rules
+out a fork, so `zakura-quic` implements CUBIC itself.
+
+Changed:
+
+- **CTRL-3.** `cubic` names `zakura-quic`'s RFC 9438 controller. When a
+  packet is sent with nothing in flight, it moves the epoch start forward by
+  the time since the previous send, capped at now, as Linux's `tcp_cubic`
+  does (RFC 9438 §5.8). It caps the target window at 1.5 × the window
+  (§4.2), grows the Reno-friendly estimate per ACKed byte (§4.3), applies
+  fast convergence (§4.7), and follows RFC 9002 for slow start, recovery and
+  persistent congestion.
+- **CTRL-41.** New optional `min_window_bytes`: the lowest window a
+  non-persistent loss may leave, for fleet trials of a window floor.
+- **§16.** Tests for the epoch shift, the growth caps, regrowth past the last
+  maximum and the floor.

@@ -1437,6 +1437,7 @@ where
             // At most three copies: a joined push, then the download's first and second replies.
             let mut candidates = candidates;
             loop {
+                let first_pushed = candidates.first_pushed;
                 let first = candidates.first;
                 let Some(other) = candidates.other else {
                     return spawner
@@ -1465,9 +1466,9 @@ where
                         other.record_verified_copies(winner);
                         return Ok(accepted);
                     }
-                    Err((error, source)) if another_copy_can_verify(&error) => {
-                        // The header can still have a valid body. Use only the copies already
-                        // requested.
+                    Err((error, source)) if first_pushed || another_copy_can_verify(&error) => {
+                        // The header can still have a valid body: a pushed copy's failure says
+                        // nothing about it. Use only the copies already requested.
                         candidates = match other.result().await {
                             Ok(next) => next,
                             Err(other_error) => {
@@ -1608,6 +1609,7 @@ async fn download_or_pushed_copy(
             let other = tokio::spawn(download);
             Ok(DownloadedCandidates {
                 first,
+                first_pushed: true,
                 other: Some(CompetingReply::Pending(other)),
             })
         }
@@ -1670,6 +1672,9 @@ impl CandidateChecks {
 #[derive(Debug)]
 struct DownloadedCandidates {
     first: BlockCandidate,
+    /// Whether `first` is a copy a peer pushed unsolicited. Its failure says nothing about the
+    /// header, so it never ends the download it joined.
+    first_pushed: bool,
     other: Option<CompetingReply>,
 }
 
@@ -1724,7 +1729,11 @@ impl CompetingReply {
 
 impl DownloadedCandidates {
     fn single(first: BlockCandidate) -> Self {
-        Self { first, other: None }
+        Self {
+            first,
+            first_pushed: false,
+            other: None,
+        }
     }
 
     /// A height rejection can still determine the retry if this candidate fails verification.
@@ -1733,7 +1742,11 @@ impl DownloadedCandidates {
             .0
             .is::<GossipedTipChildHeightMismatch>()
             .then_some(CompetingReply::Failed(error));
-        Self { first, other }
+        Self {
+            first,
+            first_pushed: false,
+            other,
+        }
     }
 }
 
@@ -1799,7 +1812,7 @@ where
                 return result.map(DownloadedCandidates::single);
             }
             match result {
-                Ok(first) => Ok(DownloadedCandidates { first, other: Some(CompetingReply::Pending(tokio::spawn(second.map_ok(DownloadedCandidates::single)))) }),
+                Ok(first) => Ok(DownloadedCandidates { first, first_pushed: false, other: Some(CompetingReply::Pending(tokio::spawn(second.map_ok(DownloadedCandidates::single)))) }),
                 Err(first_error) => match second.await {
                     Ok(block) => {
                         metrics::counter!("gossip.hedge.won.count").increment(1);
@@ -1812,7 +1825,7 @@ where
         result = &mut second => match result {
             Ok(response) => {
                 metrics::counter!("gossip.hedge.won.count").increment(1);
-                Ok(DownloadedCandidates { first: response, other: Some(CompetingReply::Pending(tokio::spawn(first.map_ok(DownloadedCandidates::single)))) })
+                Ok(DownloadedCandidates { first: response, first_pushed: false, other: Some(CompetingReply::Pending(tokio::spawn(first.map_ok(DownloadedCandidates::single)))) })
             }
             Err(second_error) => match first.await {
                 Ok(block) => Ok(DownloadedCandidates::after_failure(block, second_error)),
@@ -3117,10 +3130,13 @@ mod tests {
         Ok(())
     }
 
-    /// A pushed copy that fails verification for good aborts the download it joined, so the
-    /// request cannot outlive the queue slot and source charge that `release` frees.
+    /// A pushed copy that fails verification, for any reason, leaves the download it joined to
+    /// finish under the same queue slot and source charge, so a forged push can't cancel an
+    /// honest download.
     #[tokio::test]
-    async fn rejected_pushed_copy_aborts_its_download() -> Result<(), BoxError> {
+    async fn rejected_pushed_copy_falls_back_to_its_download() -> Result<(), BoxError> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         let block: Arc<Block> =
             zakura_test::vectors::BLOCK_MAINNET_1_BYTES.zcash_deserialize_into()?;
         let hash = block.hash();
@@ -3128,22 +3144,33 @@ mod tests {
         let pusher = zn::PeerSource::LegacySocket("203.0.113.8:8233".parse()?);
 
         let (requested_tx, mut requested_rx) = mpsc::unbounded_channel();
-        let (in_flight_tx, in_flight_rx) = oneshot::channel::<()>();
-        let in_flight_tx = Arc::new(std::sync::Mutex::new(Some(in_flight_tx)));
+        let reply = Arc::new(tokio::sync::Semaphore::new(0));
+        let network_reply = reply.clone();
+        let network_block = block.clone();
         let network = BoxCloneService::new(service_fn(move |request: zn::Request| {
             let requested_tx = requested_tx.clone();
-            let in_flight = in_flight_tx.lock().expect("lock is not poisoned").take();
+            let reply = network_reply.clone();
+            let block = network_block.clone();
             async move {
                 requested_tx.send(request)?;
-                // Held until this request future is dropped.
-                let _in_flight = in_flight;
-                std::future::pending::<Result<zn::Response, BoxError>>().await
+                let _permit = reply.acquire().await?;
+                Ok(zn::Response::Blocks(vec![Available((block.into(), None))]))
             }
         }));
-        let verifier =
-            BoxCloneService::new(service_fn(|_: zakura_consensus::Request| async move {
-                Err::<block::Hash, BoxError>("header rejected".into())
-            }));
+        // Rejects the first body, the pushed copy, with an error no other copy is assumed to
+        // fix, and accepts the next.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let verifier_calls = calls.clone();
+        let verifier = BoxCloneService::new(service_fn(move |_: zakura_consensus::Request| {
+            let call = verifier_calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if call == 0 {
+                    Err::<block::Hash, BoxError>("header rejected".into())
+                } else {
+                    Ok(hash)
+                }
+            }
+        }));
         let (_tip_sender, latest_chain_tip, _tip_change) =
             zs::ChainTipSender::new(None, &Network::Mainnet);
         let mut downloads = Downloads::new(
@@ -3175,16 +3202,29 @@ mod tests {
             DownloadAction::AlreadyQueued
         );
 
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while calls.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the pushed copy is verified");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), downloads.next())
+                .await
+                .is_err(),
+            "the download keeps running after the pushed copy is rejected"
+        );
+        assert_eq!(downloads.spawner.admission().queue_len(), 1);
+
+        reply.add_permits(1);
         let verified = tokio::time::timeout(Duration::from_secs(1), downloads.next())
             .await
             .expect("verification completes")
             .expect("downloads stream is open");
-        assert!(verified.is_err(), "the verifier rejects the pushed copy");
+        assert_eq!(verified.map_err(|(error, _)| error)?, hash);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(downloads.spawner.admission().queue_len(), 0);
-        tokio::time::timeout(Duration::from_secs(1), in_flight_rx)
-            .await
-            .expect("the download request is dropped with its task")
-            .expect_err("the request never replies");
 
         Ok(())
     }

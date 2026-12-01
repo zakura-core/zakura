@@ -426,12 +426,17 @@ async fn a_push_that_joins_a_hedged_download_keeps_the_second_copy() {
     assert!(!reporter.is_banned(second_peer().ip()));
 }
 
-/// A joined push that no other body can fix, rejected after the first request has answered,
-/// stops the second request before the download's slot is released.
+/// A joined push rejected with an error no other body is assumed to fix still falls back to the
+/// first request's copy. When that copy fails the same way, the second request stops before
+/// the download's slot is released.
 #[tokio::test(start_paused = true)]
-async fn a_rejected_joined_push_stops_the_second_request_before_release() {
+async fn a_final_rejection_after_a_joined_push_stops_the_second_request_before_release() {
     use futures::StreamExt;
     use zakura_consensus::{BlockError, RouterError, VerifyBlockError};
+
+    let final_error = || -> BoxError {
+        RouterError::from(VerifyBlockError::from(BlockError::NoTransactions)).into()
+    };
 
     let (network, mut sent) = network();
     let (commits, mut verification) = mpsc::unbounded_channel();
@@ -474,12 +479,13 @@ async fn a_rejected_joined_push_stops_the_second_request_before_release() {
         .expect("the pushed body is verified");
     primary.answer.send(Ok(from_first())).unwrap();
     tokio::time::sleep(SOON).await;
-    pushed
-        .send(Err(RouterError::from(VerifyBlockError::from(
-            BlockError::NoTransactions,
-        ))
-        .into()))
-        .unwrap();
+    pushed.send(Err(final_error())).unwrap();
+
+    tokio::time::sleep(SOON).await;
+    let (_, first) = verification
+        .try_recv()
+        .expect("the first request's copy is verified after the push fails");
+    first.send(Err(final_error())).unwrap();
 
     assert!(downloads.next().await.unwrap().is_err());
     assert!(

@@ -520,7 +520,8 @@ connection. The receiver's relay-flagged indices become its pushed seeds.
 The receiver holds flagged indices as pending claims: it does not pull them
 until they turn late, and it releases a late push like a late pull (section
 7). Each flagged `Have` starts its own late time from its own estimated
-arrival, so a later flag never delays an earlier one. A pending push belongs
+arrival, behind the parts the same session already owes, so a later flag
+never delays an earlier one. A pending push belongs
 to the session that flagged it. When the peer reconnects and flags it again on
 its new session, the push moves to that session and keeps its earlier late time.
 A flag from a session the node has already replaced or removed expects nothing,
@@ -1322,6 +1323,11 @@ on a `Have` when all of these hold:
 - the announcer has room in its pull window, within the node-wide pull cap;
 - the parts committed to the announcer stay within
   `max(2 parts, 2 × bw × rtt)` (decision-21).
+
+The committed parts are every pull the node planned from the announcer,
+including one the session has not yet sent, and the flagged pushes the
+announcer still owes. The announcer writes those pushes ahead of a later pull
+on the same data stream.
 
 `bw` is the windowed max of the peer's delivery-rate samples and the
 transport's `rate_in`. When a `Want` ends with parts, the node takes one sample:

@@ -25,7 +25,7 @@ use super::{
     commitment::CoinbaseBinding,
     config::HavePacing,
     paths::{arrival_duration, Arrival, PathDirection, PathEstimate, PeerPaths, RateSample},
-    peer::{PartAuth, SLOW_X},
+    peer::{PartAuth, PULL_WINDOW, SLOW_X},
     profile::{
         Coding, Profile, W2_MAX_COINBASE_BYTES, W2_MAX_COMMITMENT_PATH_DEPTH, W2_MAX_HEADER_BYTES,
     },
@@ -1335,6 +1335,21 @@ impl StripeState {
     }
 }
 
+/// Each pullable peer's working `(ahead bytes, window, session_gen)`, which
+/// the pull planner updates as it grants.
+type PullRoom = HashMap<NodeId, (u64, u32, u64)>;
+
+/// The parts one peer session owes this node, by the table's records.
+#[derive(Copy, Clone, Debug, Default)]
+struct Owed {
+    /// Slots claimed for the session's pulls.
+    claimed_parts: u32,
+    /// Bytes of those slots.
+    claimed_bytes: u64,
+    /// Bytes of the slots the session flagged and has not delivered.
+    incoming_bytes: u64,
+}
+
 /// A slot a peer sends unasked (decision-19, decision-24).
 #[derive(Copy, Clone, Debug)]
 struct Incoming {
@@ -1927,7 +1942,8 @@ impl BlockTable {
                 stripe,
                 peer_states,
             } => {
-                self.plan_stripe(now, block_id, stripe, &peer_states, &mut step);
+                let mut room = self.pull_room(&peer_states);
+                self.plan_stripe(now, block_id, stripe, &mut room, &mut step);
             }
             BlockInput::ReleaseClaims {
                 peer,
@@ -3025,8 +3041,10 @@ impl BlockTable {
         if !block.done_peers.insert(peer) || block.repair_round == 0 {
             return;
         }
-        for stripe in 0..block.meta.coding.stripes {
-            self.plan_stripe(now, block_id, stripe, peer_states, step);
+        let stripes = block.meta.coding.stripes;
+        let mut room = self.pull_room(peer_states);
+        for stripe in 0..stripes {
+            self.plan_stripe(now, block_id, stripe, &mut room, step);
         }
     }
 
@@ -3091,6 +3109,13 @@ impl BlockTable {
         block_id: block::Hash,
         indices: &[u32],
     ) {
+        // The session writes this batch behind the parts it already owes.
+        let owed = self
+            .owed_by_session()
+            .get(&(peer, session_gen))
+            .copied()
+            .unwrap_or_default();
+        let ahead = owed.claimed_bytes.saturating_add(owed.incoming_bytes);
         let Some(block) = self
             .blocks
             .get_mut(&block_id)
@@ -3125,7 +3150,7 @@ impl BlockTable {
         if batch.is_empty() {
             return;
         }
-        let arrival = self.paths.pull_arrival(&peer, 0, bytes, now);
+        let arrival = self.paths.pull_arrival(&peer, ahead, bytes, now);
         let estimate = arrival
             .at
             .saturating_duration_since(now)
@@ -3191,8 +3216,9 @@ impl BlockTable {
                 }
             }
         }
+        let mut room = self.pull_room(peer_states);
         for (block_id, stripe) in replan {
-            self.plan_stripe(now, block_id, stripe, peer_states, step);
+            self.plan_stripe(now, block_id, stripe, &mut room, step);
         }
     }
 
@@ -3228,8 +3254,9 @@ impl BlockTable {
             }
         }
         touched_stripes.sort_unstable();
+        let mut room = self.pull_room(peer_states);
         for s in touched_stripes {
-            self.plan_stripe(now, block_id, s, peer_states, step);
+            self.plan_stripe(now, block_id, s, &mut room, step);
         }
     }
 
@@ -3281,8 +3308,62 @@ impl BlockTable {
             }
         }
         if released_any {
-            self.plan_stripe(now, block_id, stripe, peer_states, step);
+            let mut room = self.pull_room(peer_states);
+            self.plan_stripe(now, block_id, stripe, &mut room, step);
         }
+    }
+
+    /// The parts each peer session owes this node, by the table's own
+    /// records: the slots it claimed for the session's pulls, and the slots
+    /// the session flagged and has not delivered.
+    fn owed_by_session(&self) -> HashMap<(NodeId, u64), Owed> {
+        let mut owed: HashMap<(NodeId, u64), Owed> = HashMap::new();
+        for block in self.blocks.values() {
+            let part_bytes = u64::from(block.meta.coding.part_bytes);
+            for st in &block.stripes {
+                for owner in st.claims.values() {
+                    let entry = owed.entry(*owner).or_default();
+                    entry.claimed_parts = entry.claimed_parts.saturating_add(1);
+                    entry.claimed_bytes = entry.claimed_bytes.saturating_add(part_bytes);
+                }
+                for pending in st.incoming.values() {
+                    let entry = owed.entry(pending.sender).or_default();
+                    entry.incoming_bytes = entry.incoming_bytes.saturating_add(part_bytes);
+                }
+            }
+        }
+        owed
+    }
+
+    /// The pull room of each pullable peer for one input's plans.
+    ///
+    /// A session's snapshot lags the table: the session counts a grant only
+    /// once it takes the `GrantPull`. The table's claims on the session are
+    /// grants it already made, so `ahead` is at least their bytes and the
+    /// window at most `PULL_WINDOW` less their parts. The peer writes the
+    /// parts it flagged ahead of any later pull on the same data stream, so
+    /// those parts add to `ahead`. The input's plans share the room, so each
+    /// plan sees the grants of the plans before it.
+    fn pull_room(&self, peer_states: &[PullPeerState]) -> PullRoom {
+        let owed = self.owed_by_session();
+        peer_states
+            .iter()
+            .filter(|ps| ps.can_pull)
+            .filter_map(|ps| {
+                let owed = owed
+                    .get(&(ps.peer, ps.session_gen))
+                    .copied()
+                    .unwrap_or_default();
+                let window = ps
+                    .window_remaining
+                    .min(PULL_WINDOW.saturating_sub(owed.claimed_parts));
+                let ahead = ps
+                    .ahead_bytes
+                    .max(owed.claimed_bytes)
+                    .saturating_add(owed.incoming_bytes);
+                (window > 0).then_some((ps.peer, (ahead, window, ps.session_gen)))
+            })
+            .collect()
     }
 
     /// Arrival-ordered pull planner (`decision-12`).
@@ -3293,12 +3374,14 @@ impl BlockTable {
     /// - Prefers source slots (`0..k`) when arrival times tie (encouraging the
     ///   all-systematic fast path, `decision-10`).
     /// - Leaves parts unclaimed if no announcer has room.
+    ///
+    /// Each grant spends its peer's `room`.
     fn plan_stripe(
         &mut self,
         now: Instant,
         block_id: block::Hash,
         stripe: u32,
-        peer_states: &[PullPeerState],
+        room: &mut PullRoom,
         step: &mut BlockStep,
     ) {
         let Some(block) = self.blocks.get_mut(&block_id) else {
@@ -3327,18 +3410,6 @@ impl BlockTable {
             return;
         }
         let mut needed = coding.k - already;
-
-        // Working `ahead` bytes and window per eligible peer, updated as this plan grants.
-        let mut room: HashMap<NodeId, (u64, u32, u64)> = peer_states
-            .iter()
-            .filter(|ps| ps.can_pull && ps.window_remaining > 0)
-            .map(|ps| {
-                (
-                    ps.peer,
-                    (ps.ahead_bytes, ps.window_remaining, ps.session_gen),
-                )
-            })
-            .collect();
         if room.is_empty() {
             return;
         }
@@ -3558,7 +3629,8 @@ impl BlockTable {
         self.maybe_assemble_and_verify(now, block_id, step);
 
         if let Some(stripe) = replan_stripe {
-            self.plan_stripe(now, block_id, stripe, peer_states, step);
+            let mut room = self.pull_room(peer_states);
+            self.plan_stripe(now, block_id, stripe, &mut room, step);
         }
     }
 
@@ -3940,8 +4012,11 @@ impl BlockTable {
                 }
             }
         }
+        // One room serves every plan of this tick, so each sees the grants
+        // of the plans before it.
+        let mut room = self.pull_room(peer_states);
         for (block_id, stripe) in late_seeds {
-            self.plan_stripe(now, block_id, stripe, peer_states, step);
+            self.plan_stripe(now, block_id, stripe, &mut room, step);
         }
 
         // 3. Repair rounds repeat on stall; the monotonic deadline alone ends them (bpv1-57, decision-17).
@@ -4003,7 +4078,7 @@ impl BlockTable {
             self.enter_fallback(block_id, FallbackReason::VerifyDeadline, step);
         }
         for (block_id, stripe) in to_repair {
-            self.plan_stripe(now, block_id, stripe, peer_states, step);
+            self.plan_stripe(now, block_id, stripe, &mut room, step);
         }
 
         // 4. Retire blocks whose height left the retention window.

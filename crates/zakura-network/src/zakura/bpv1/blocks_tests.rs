@@ -1120,6 +1120,129 @@ fn scenario_equal_height_forks_and_stale_headerchain_completion() {
 /// with a 2-part floor. With no estimate at all a peer routes on the
 /// unmeasured median: 0 RTT, so the floor. A later announcer then takes the
 /// parts a capped one left.
+/// Root cause of the multi-stripe `Want` overcommit: every stripe that one
+/// input planned read the same snapshot, so each stripe spent the peer's
+/// whole window again: two stripes took 4 parts each from a 4-part window. The planner now counts the table's own claims, so the
+/// stripes share one window.
+#[test]
+fn one_announce_plans_every_stripe_against_one_window() {
+    let now = Instant::now();
+    let block_id = block::Hash([0x61; 32]);
+    let coding = Profile::TINY.derive_coding(200, 2).unwrap();
+    assert_eq!((coding.stripes, coding.k), (2, 4));
+    let part = u64::from(coding.part_bytes);
+    let peer = node_id(10);
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    admit(&mut table, now, block_id, coding, [0x66; 32]);
+    // 2 x BDP holds 16 parts, so only the window limits the plan.
+    observe(&mut table, now, peer, 100, 80 * part);
+    let all = (0..coding.total_parts().unwrap())
+        .filter(|&i| !coding.is_padding(i))
+        .collect();
+    let s = announce(
+        &mut table,
+        now,
+        peer,
+        block_id,
+        all,
+        &[pull_window(peer, 4)],
+    );
+    assert_eq!(granted_slots(&s, peer).len(), 4);
+    table.assert_invariants();
+}
+
+/// Root cause of the stale-snapshot `Want` overcommit: a session counts a
+/// grant only once it takes the `GrantPull`, so a second input planned
+/// against a snapshot with nothing ahead and spent the 2 x BDP cap again.
+/// The planner now counts the grants the table already made.
+#[test]
+fn a_stale_snapshot_still_counts_the_tables_earlier_grants() {
+    let now = Instant::now();
+    let block_id = block::Hash([0x62; 32]);
+    let coding = Profile::W2.derive_coding(1_950_000, 100).unwrap();
+    assert_eq!((coding.stripes, coding.k), (1, 64));
+    let part = u64::from(coding.part_bytes);
+    let peer = node_id(10);
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::W2));
+    admit(&mut table, now, block_id, coding, [0x66; 32]);
+    // 2 x BDP holds 16 parts.
+    observe(&mut table, now, peer, 100, 80 * part);
+    let stale = [pull_window(peer, 32)];
+    let first = announce(&mut table, now, peer, block_id, (0..10).collect(), &stale);
+    assert_eq!(granted_slots(&first, peer).len(), 10);
+    let second = announce(&mut table, now, peer, block_id, (10..40).collect(), &stale);
+    assert_eq!(
+        granted_slots(&second, peer).len(),
+        6,
+        "the second plan fills only the rest of the cap"
+    );
+    table.assert_invariants();
+}
+
+/// A session's later push batch arrives behind the parts it already owes,
+/// so it turns late after them. Its late time once ignored them, so a
+/// holder's second batch turned late while its first still crossed the link.
+#[test]
+fn a_later_push_batch_turns_late_behind_the_parts_ahead_of_it() {
+    let coding = Profile::TINY.derive_coding(2_048, 2).unwrap();
+    assert_eq!(coding.part_bytes, 32);
+    let block_id = block::Hash([0xAB; 32]);
+    let p = node_id(2);
+    let t0 = Instant::now();
+    let target = coding.wire_index(1, 0).unwrap();
+    // Whether the push of `target` turns late 100 ms after its flag, behind
+    // flagged pushes of stripe 0's `ahead` slots.
+    let late_at_100ms = |ahead: u32| {
+        let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+        admit(&mut table, t0, block_id, coding, [0xAB; 32]);
+        // 10 ms and 1 KB/s: one 32-byte part arrives in 42 ms and turns late
+        // at 84 ms. Slow peers keep the stall interval, and so repair, far off.
+        for (peer, rtt, rate) in [
+            (p, 10, 1_000),
+            (node_id(23), 500, 1_000),
+            (node_id(24), 500, 1_000),
+        ] {
+            observe(&mut table, t0, peer, rtt, rate);
+        }
+        let flag = |table: &mut BlockTable, indices: Vec<u32>| {
+            table.step(
+                t0,
+                BlockInput::PushFlagged {
+                    peer: p,
+                    session_gen: 1,
+                    block_id,
+                    indices,
+                    relay: false,
+                    live: true,
+                },
+            );
+        };
+        if ahead > 0 {
+            flag(
+                &mut table,
+                (0..ahead)
+                    .map(|slot| coding.wire_index(0, slot).unwrap())
+                    .collect(),
+            );
+        }
+        flag(&mut table, vec![target]);
+        table.assert_invariants();
+        let s = tick(&mut table, t0 + Duration::from_millis(100), &[]);
+        assert!(!s
+            .events
+            .iter()
+            .any(|e| matches!(e, BlockEvent::RepairRound { .. })));
+        s.events.iter().any(
+            |e| matches!(e, BlockEvent::PullLate { peer, stripe: 1, slot: 0, .. } if *peer == p),
+        )
+    };
+    assert!(late_at_100ms(0), "a lone part turns late at 84 ms");
+    assert!(
+        !late_at_100ms(4),
+        "four parts ahead delay the batch past 100 ms"
+    );
+}
+
 #[test]
 fn pull_cap_is_two_bdp_with_a_two_part_floor() {
     let now = Instant::now();

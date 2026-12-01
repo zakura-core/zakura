@@ -65,13 +65,14 @@ use crate::zakura::{
 ///
 /// The token also pays for the first following run, which walks from the
 /// selected tip down to the target. When the first page reaches the target
-/// and the selected tip the job read is at most one page above it, the
-/// `Open`'s walk and the walk down from that tip each take at most one step
-/// per header of that page, so the page pays for both and the job's token
-/// comes back when the page is sent. Headers the chain gains later lengthen
-/// the following walk, but the peer doesn't choose them. A subscriber that
-/// reopens a few headers behind each new tip, as the reactor does, keeps its
-/// tokens.
+/// and the selected tip the job read is at most that page's length above it,
+/// the `Open`'s walk and the walk down from that tip each take at most one
+/// step per header of that page, so the page pays for both. The token then
+/// comes back at the session's next `Open`. A stream reset that cuts the page
+/// off retires the session first, so that page earns nothing back. Headers
+/// the chain gains later lengthen the following walk, but the peer doesn't
+/// choose them. A subscriber that reopens a few headers behind each new tip,
+/// as the reactor does, keeps its tokens.
 ///
 /// A session holds one live subscription, so at most one `Open` waits, for
 /// at most one refill interval: far below a subscriber's 30 s request
@@ -278,6 +279,9 @@ pub(super) struct PublisherState {
     open_walks: SharedBucket,
     /// When the meter next lets a job that [`Self::next_job`] held back start.
     walk_due: Option<Instant>,
+    /// Whether a sent first page earned its [`OPEN_WALKS`] token back, which
+    /// this session's next `Open` returns.
+    walk_owed: bool,
     /// Terminal outcomes to write, in order.
     terminals: VecDeque<Terminal>,
     /// The slot of the terminal outcome the task is writing.
@@ -298,6 +302,7 @@ impl PublisherState {
             jobs_started: 0,
             open_walks: SharedBucket::new(OPEN_WALKS),
             walk_due: None,
+            walk_owed: false,
             terminals: VecDeque::new(),
             writing: None,
             exit: None,
@@ -310,8 +315,9 @@ impl PublisherState {
         Self { open_walks, ..self }
     }
 
-    /// Check an `Open` and apply it to the ledger under the slot `offer`. A
-    /// refused `Open` changes nothing and leaves the offer with its owner.
+    /// Check an `Open` and apply it to the ledger under the slot `offer`, and
+    /// return the walk token a sent page earned back, if any. A refused `Open`
+    /// changes nothing and leaves the offer with its owner.
     pub(super) fn open(
         &mut self,
         update: &SubscribeHeaders,
@@ -329,6 +335,9 @@ impl PublisherState {
             update.acknowledged,
             offer,
         )?;
+        if std::mem::take(&mut self.walk_owed) {
+            self.open_walks.refund();
+        }
         self.subscriptions.insert(
             id,
             Subscription {
@@ -502,7 +511,7 @@ impl PublisherState {
     /// it.
     ///
     /// A job that leases from the `Open`'s locators spends an [`OPEN_WALKS`]
-    /// token at `now`, which [`Self::commit`] may return. Without one, its
+    /// token at `now`, which [`Self::commit`] may earn back. Without one, its
     /// subscription waits until [`Self::walk_due`], and another subscription
     /// may go first.
     pub(super) fn next_job<const HEADER_BYTES: usize>(
@@ -693,8 +702,8 @@ impl PublisherState {
     ///
     /// A page of any job but the one in progress spends nothing. Neither does
     /// a page whose subscription ended, is closing, or has its own outcome
-    /// queued. A sent page that reaches the target within a page of the
-    /// selected tip returns its job's [`OPEN_WALKS`] token.
+    /// queued. A sent page that reaches the target at most its own length
+    /// below the selected tip earns its job's [`OPEN_WALKS`] token back.
     pub(super) fn commit(&mut self, key: JobKey, page: &Page) -> bool {
         let Some(job) = self.settle(key) else {
             return false;
@@ -739,9 +748,7 @@ impl PublisherState {
             let tip = seen.frontiers.header_best.height.0;
             tip.saturating_sub(page.target.height.0) <= page.count
         });
-        if job.walked && page.reaches_target && tip_within_page {
-            self.open_walks.refund();
-        }
+        self.walk_owed |= job.walked && page.reaches_target && tip_within_page;
         subscription.checked_tip = None;
         subscription.position = if page.reaches_target || subscription.position.reached() {
             subscription.locators = Vec::new();

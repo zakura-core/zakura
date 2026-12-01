@@ -2260,27 +2260,32 @@ fn a_reopened_session_shares_its_connections_walk_meter() {
     );
 }
 
-/// A walk whose first page reaches the target within a page of the selected
-/// tip returns its token when the page is sent, so reopening one header behind
-/// each new tip never waits. A first page that stops short, reaches a target
-/// far below the tip, or that `Close` keeps from going leaves the token spent.
+/// A walk whose first page reaches the target at most its own length below
+/// the selected tip earns its token back at the session's next `Open`, so
+/// reopening one header behind each new tip never waits. A first page that
+/// stops short, a tip further on, a page `Close` keeps from going, or a
+/// session that ends before its next `Open` leaves the token spent.
 #[test]
 fn a_walk_whose_first_page_reaches_the_target_returns_its_token() {
     use super::state::{Page, OPEN_WALKS};
     use crate::zakura::regulation::SharedBucket;
 
-    let meter = SharedBucket::new(OPEN_WALKS);
-    let now = zakura_rt::time::Instant::now();
-    let header = |height: u32| {
+    /// The test chain's header at `height`.
+    fn header(height: u32) -> Frontier {
         let byte = u8::try_from(height).expect("the test stays below 256 headers");
         Frontier::new(block::Height(height), block::Hash([byte; 32]))
-    };
-    // One session per `Open`, all on one connection and at one instant. The
-    // `Open`'s only locator is `parent`, its first page carries one header,
-    // and the job reads the selected tip `tip`.
-    let open = |parent: u32, target: u32, tip: u32, close: bool| {
-        let mut owner = PublisherOwner::new(limits()).with_open_walks(meter.clone());
-        let mut subscriber = Subscriber::new();
+    }
+    /// Run one subscription on `owner` at `now`: an `Open` whose only locator
+    /// is `parent`, a job that reads the selected tip `tip`, a one-header first
+    /// page, then `Close` and its written outcome. `early` closes before the
+    /// page commits. Returns whether the meter let the job start.
+    fn reopen(
+        owner: &mut PublisherOwner,
+        subscriber: &mut Subscriber,
+        now: zakura_rt::time::Instant,
+        (parent, target, tip): (u32, u32, u32),
+        early: bool,
+    ) -> bool {
         let update = subscriber.open(
             header(target).hash,
             vec![header(parent)],
@@ -2289,10 +2294,12 @@ fn a_walk_whose_first_page_reaches_the_target_returns_its_token() {
         );
         assert_eq!(owner.apply(&update), Ok(Applied::Live));
         let selected = snapshot(header(tip), 1, header(0));
-        let job = owner.state.next_job::<HB>(Some(&selected), now)?;
-        if close {
-            let update = subscriber.close().expect("the subscription is live");
-            assert_eq!(owner.apply(&update), Ok(Applied::Live));
+        let Some(job) = owner.state.next_job::<HB>(Some(&selected), now) else {
+            return false;
+        };
+        let close = subscriber.close().expect("the subscription is live");
+        if early {
+            assert_eq!(owner.apply(&close), Ok(Applied::Live));
         }
         let page = Page {
             parent: header(parent),
@@ -2302,26 +2309,73 @@ fn a_walk_whose_first_page_reaches_the_target_returns_its_token() {
             reaches_target: parent + 1 == target,
             payload_len: usize::try_from(p::<HB>()).expect("a page fits usize"),
         };
-        assert_eq!(owner.state.commit(job.key, &page), !close);
-        Some(())
-    };
-    // Every other reopen reads a tip one header past its target.
+        assert_eq!(owner.state.commit(job.key, &page), !early);
+        if !early {
+            assert_eq!(owner.apply(&close), Ok(Applied::Live));
+        }
+        assert_eq!(owner.end_due().len(), 1);
+        let terminal = owner
+            .next_terminal::<HB>()
+            .expect("the Close ended the subscription");
+        assert_eq!(
+            owner.state.terminal_written(terminal.slot, true),
+            ControlFlow::Continue(())
+        );
+        assert_eq!(
+            subscriber.receive(&terminal.frame),
+            Received::Ended(HeadersOutcomeCode::SubscriptionClosed)
+        );
+        true
+    }
+
+    let now = zakura_rt::time::Instant::now();
+    // One session, at one instant. Every other reopen reads a tip one header
+    // past its target.
+    let mut owner = PublisherOwner::new(limits());
+    let mut subscriber = Subscriber::new();
     for target in 1..=OPEN_WALKS.capacity * 4 {
         let tip = target + target % 2;
-        assert!(
-            open(target - 1, target, tip, false).is_some(),
-            "reopen at {target} waits"
+        let reopened = reopen(
+            &mut owner,
+            &mut subscriber,
+            now,
+            (target - 1, target, tip),
+            false,
         );
+        assert!(reopened, "reopen at {target} waits");
     }
-    assert!(open(0, 1, 100, false).is_some(), "a stale target");
-    assert!(open(0, 1, 1, true).is_some(), "a closed subscription");
-    for _ in 2..OPEN_WALKS.capacity {
-        assert!(open(0, 5, 5, false).is_some(), "a short page");
+    // A tip two headers past a one-header page, a page `Close` keeps from
+    // going, and short pages all keep their tokens.
+    assert!(reopen(&mut owner, &mut subscriber, now, (0, 1, 3), false));
+    assert!(reopen(&mut owner, &mut subscriber, now, (0, 1, 1), true));
+    for _ in 0..2 {
+        assert!(reopen(&mut owner, &mut subscriber, now, (0, 5, 5), false));
     }
-    assert!(
-        open(0, 1, 1, false).is_none(),
-        "spent walks keep their tokens"
+    let held = reopen(&mut owner, &mut subscriber, now, (0, 1, 1), false);
+    assert!(!held, "spent walks keep their tokens");
+
+    // A stream reset retires each session before its next `Open`, so no page
+    // earns its token back on the connection's meter.
+    let meter = SharedBucket::new(OPEN_WALKS);
+    let session = || PublisherOwner::new(limits()).with_open_walks(meter.clone());
+    for target in 1..=OPEN_WALKS.capacity {
+        let span = (target - 1, target, target);
+        assert!(reopen(
+            &mut session(),
+            &mut Subscriber::new(),
+            now,
+            span,
+            false
+        ));
+    }
+    let held = reopen(
+        &mut session(),
+        &mut Subscriber::new(),
+        now,
+        (4, 5, 5),
+        false,
     );
+    assert!(!held, "a retired session earns nothing back");
 }
 
 /// A peer that reopens for walks soon meets the meter, and each `Open` the

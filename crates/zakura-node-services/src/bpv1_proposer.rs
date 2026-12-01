@@ -75,6 +75,17 @@ pub trait Bpv1ProposerHook: Send + Sync + fmt::Debug {
     /// prepared encoding — left cleanly to existing relay).
     fn publish_solved_block(&self, block: Arc<Block>, height: Height) -> bool;
 
+    /// Publishes a compact solution reconstructed from a server template. The caller must
+    /// supply that template's exact serialized transaction list, including its count and coinbase.
+    fn publish_prepared_server_block(
+        &self,
+        block: Arc<Block>,
+        height: Height,
+        _server_transactions: &[u8],
+    ) -> bool {
+        self.publish_solved_block(block, height)
+    }
+
     /// Stops BPv1 relay of a block that [`Self::publish_solved_block`]
     /// published before its local commit, because that commit failed.
     ///

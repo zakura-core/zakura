@@ -255,6 +255,13 @@ async fn bpv1_proposer_hook_handles_post_nu7_pre_nu7_reuse_and_pool_coinbase() {
         "committed post-NU7 block must publish via BPv1ProposerHook"
     );
 
+    let prepared = Arc::new(solved_block(&handle_a, Height(12), 9));
+    let bytes = prepared.transactions.zcash_serialize_to_vec().unwrap();
+    let mut changed = bytes.clone();
+    *changed.last_mut().unwrap() ^= 1;
+    assert!(!handle_a.publish_prepared_server_block(prepared.clone(), Height(12), &changed));
+    assert!(handle_a.publish_prepared_server_block(prepared, Height(12), &bytes));
+
     shutdown.cancel();
 }
 

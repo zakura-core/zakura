@@ -255,8 +255,12 @@ impl FundingStreamRecipient {
 
 /// Functionality specific to block subsidy-related consensus rules
 pub trait ParameterSubsidy {
-    /// Returns the minimum height after the first halving
-    /// as described in [protocol specification §7.10][7.10]
+    /// Returns `FirstHalvingHeight`, which anchors funding stream address periods,
+    /// as described in [protocol specification §7.10][7.10].
+    ///
+    /// This is the first halving height, except on configured networks whose first halving
+    /// comes after NU7.1: they leave NU7.1's spacing out, so this can be below
+    /// `height_for_halving(1, network)`.
     ///
     /// [7.10]: <https://zips.z.cash/protocol/protocol.pdf#fundingstreams>
     fn height_for_first_halving(&self) -> Height;

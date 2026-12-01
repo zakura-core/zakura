@@ -634,9 +634,11 @@ peer is lying. The receiver cannot yet check such a message.
     a node-wide byte bound, and an age bound `EARLY_AGE`. The byte bounds count
     what the receiver holds: a held `Have` costs its frame, or its block id
     plus its decoded indices, whichever is larger, because a bitmap byte names
-    up to eight indices. When a peer's record is full, the receiver pauses
-    reading that peer's data stream until entries leave the record. Pausing is
-    not a violation. Admission is local work, so the pause ends.
+    up to eight indices. When a peer's record lacks room for one largest
+    `Part`, the receiver pauses reading that peer's data stream until entries
+    leave the record. A part read off the stream therefore always fits, so the
+    record never drops a seed for lack of room. Pausing is not a violation.
+    Admission is local work, so the pause ends.
   - The metadata crossed, but this node dropped it: admission rejected the
     peer's copy, or the retired block left the retired record. The message
     spends one of two per-peer counters, parts and announced indices, and

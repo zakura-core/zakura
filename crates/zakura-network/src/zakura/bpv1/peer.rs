@@ -614,9 +614,10 @@ pub enum PeerOutput {
         /// Requested slots that never arrived before `WantEnd`.
         unreceived_slots: Vec<u32>,
     },
-    /// Pause reading this peer's data stream while early record is full (bpv1-48).
+    /// Pause reading this peer's data stream while the early record lacks room
+    /// for one largest `Part` (bpv1-48).
     PauseDataReads,
-    /// Resume reading this peer's data stream once early record has room.
+    /// Resume reading this peer's data stream once the early record has that room.
     ResumeDataReads,
     /// Close the connection due to an unambiguous protocol violation (bpv1-61).
     CloseProtocol(Bpv1CloseCause),
@@ -2863,18 +2864,31 @@ impl PeerState {
             kind,
         });
         step.events.push(PeerEvent::EarlyHeld { block_id, bytes });
-        if self.early_data_bytes >= self.config.early_peer_bytes_cap && !self.data_paused {
+        if self.early_record_full() && !self.data_paused {
             self.data_paused = true;
             step.outputs.push(PeerOutput::PauseDataReads);
         }
     }
 
+    /// Whether the early record lacks room for the next data frame, so the
+    /// session pauses data reads.
+    ///
+    /// The record keeps room for one largest `Part`. The shell reads a frame
+    /// only while reads run, so every `Part` it reads fits, and a seed never
+    /// leaves as `EarlyFull`. A cap no larger than one largest `Part` keeps no
+    /// such room and pauses only when full.
+    fn early_record_full(&self) -> bool {
+        let cap = self.config.early_peer_bytes_cap;
+        let max_part = self.config.profile.max_part_payload_bytes();
+        let pause_at = if cap > max_part { cap - max_part } else { cap };
+        self.early_data_bytes > pause_at || self.early_data_bytes >= cap
+    }
+
     /// Frees `freed` early-record bytes and resumes data reads once the record
-    /// has room again.
+    /// has room for one largest `Part` again.
     fn release_early(&mut self, freed: usize, step: &mut PeerStep) {
         self.early_data_bytes = self.early_data_bytes.saturating_sub(freed);
-        if freed > 0 && self.data_paused && self.early_data_bytes < self.config.early_peer_bytes_cap
-        {
+        if freed > 0 && self.data_paused && !self.early_record_full() {
             self.data_paused = false;
             step.outputs.push(PeerOutput::ResumeDataReads);
         }

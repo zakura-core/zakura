@@ -933,6 +933,51 @@ fn scenario_early_record_refusals_emit_part_dropped() {
     assert_eq!(dropped(&full, 1), Some(DropReason::EarlyFull));
 }
 
+/// Root cause of the 8 MB `EarlyFull` seed drops: the record paused only
+/// once full, so after a flagged `Have` and two W2 parts just under the
+/// largest it still had room for neither another part nor a pause, and the
+/// shell read a third seed only to drop it. The record now pauses while it
+/// has room for one largest `Part`, so every part the shell reads fits.
+#[test]
+fn w2_early_record_pauses_before_a_part_it_cannot_hold() {
+    let config = PeerConfig::for_profile(Profile::W2);
+    let max_part = Profile::W2.max_part_payload_bytes();
+    let mut peer = PeerState::new(config, node_id(2), 1);
+    let t0 = Instant::now();
+    let block_id = block::Hash([0x4F; 32]);
+    // An 8 MB block's parts carry a depth-8 proof and a full payload.
+    let seed = |index| {
+        PeerInput::RecvPartPrefix(RecvPartPrefix {
+            block_id,
+            index,
+            payload: vec![0; max_part - 8 * 32],
+        })
+    };
+    let dropped = |step: &PeerStep| {
+        step.events
+            .iter()
+            .any(|e| matches!(e, PeerEvent::PartDropped { .. }))
+    };
+
+    peer.step(t0, recv_meta(block_id));
+    peer.step(t0, have_with(block_id, HaveFlags::Push, vec![0, 1, 2]));
+    let first = peer.step(t0, seed(0));
+    assert!(!dropped(&first));
+    assert!(!peer.is_data_paused(), "room remains for a largest part");
+
+    let second = peer.step(t0, seed(1));
+    assert!(!dropped(&second));
+    assert!(peer.is_data_paused(), "no room remains for a largest part");
+    assert!(second.outputs.contains(&PeerOutput::PauseDataReads));
+    assert!(peer.early_data_bytes() + max_part > config.early_peer_bytes_cap);
+    peer.assert_invariants();
+
+    // Entries that leave the record free room for a largest part again.
+    let aged = peer.step(t0 + DEFAULT_EARLY_AGE, PeerInput::Tick);
+    assert!(aged.outputs.contains(&PeerOutput::ResumeDataReads));
+    assert!(!peer.is_data_paused());
+}
+
 /// The `Have` row's declared `send_interval` holds for the sender's real
 /// flush timer.
 #[test]

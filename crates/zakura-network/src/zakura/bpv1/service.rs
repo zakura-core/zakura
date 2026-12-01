@@ -5,7 +5,7 @@
 //! [`BlockTable`], [`PeerPaths`], and [`ProposerState`]. Shared state sits
 //! behind short, non-awaited [`Mutex`] locks.
 
-use std::{collections::VecDeque, fmt, sync::Arc};
+use std::{collections::VecDeque, fmt, sync::Arc, time::Duration};
 
 use futures::future::BoxFuture;
 use rand_10::RngExt;
@@ -13,14 +13,14 @@ use rand_10::RngExt;
 use zakura_chain::{
     block::{self, Block, Header, Height},
     parameters::Network,
-    serialization::ZcashSerialize,
+    serialization::{CompactSizeMessage, ZcashDeserialize, ZcashSerialize},
 };
 use zakura_header_chain::{EngineSnapshot, FrontierSet};
 use zakura_quic::{ConnLoad, NodeId};
 use zakura_rt::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc, watch, CancellationToken, Mutex, MutexGuard, PoisonError, Semaphore,
     },
     task,
@@ -55,7 +55,7 @@ use super::{
     pull_trace::{is_sampled_part, PullOutcome, PullTraceRecord},
     route::{
         charge_part, held_parts, pull_state, refused_grant, replay_admitted, route_block_output,
-        route_peer_output, BlockRoute, PeerRoute,
+        route_peer_output, BlockRoute, Broadcast, PeerRoute,
     },
     tree::{verify_part_proof, VerifiedPart},
     unknown_parent::{
@@ -115,12 +115,14 @@ struct LiveSession {
     connection: CancellationToken,
     /// The connection's path load, when the transport reports one.
     load: Option<watch::Receiver<ConnLoad>>,
+    /// Bytes currently held in the session's data early-record buffer.
+    early_data_bytes: Arc<AtomicUsize>,
     snapshot: Arc<Mutex<PullPeerState>>,
 }
 
 /// Async completion returned to the BPv1 driver task.
 enum DriverMsg {
-    BlockInput(BlockInput),
+    BlockInput(Box<BlockInput>),
     ReplayActiveToPeer {
         peer_node: NodeId,
         session_gen: u64,
@@ -237,10 +239,83 @@ impl SharedNode {
         }
     }
 
-    /// Sends the input `make` builds for each live session.
-    fn broadcast(&self, mut make: impl FnMut(&NodeId) -> PeerInput) {
+    /// Returns live sessions ordered for `broadcast`:
+    /// - `BlockAdmitted`: sessions holding buffered early data wake first
+    ///   (largest backlog first), then farthest RTT first, so buffered seed
+    ///   parts enter proof verification ahead of idle sessions.
+    /// - `Ready { push: true }` (holder push): farthest RTT first so high-RTT
+    ///   peers enter the async run queue and QUIC send queue ahead of nearby
+    ///   peers.
+    fn ordered_broadcast_targets(
+        &self,
+        broadcast: &Broadcast,
+    ) -> Vec<(NodeId, mpsc::UnboundedSender<PeerInput>)> {
+        if broadcast.admits() {
+            let mut targets: Vec<(usize, Duration, NodeId, mpsc::UnboundedSender<PeerInput>)> = {
+                let sessions = self.lock_sessions();
+                sessions
+                    .iter()
+                    .map(|(&peer, sess)| {
+                        let early = sess.early_data_bytes.load(Ordering::Acquire);
+                        let rtt = sess
+                            .load
+                            .as_ref()
+                            .and_then(|load| load.borrow().min_rtt)
+                            .unwrap_or(Duration::ZERO);
+                        (early, rtt, peer, sess.inputs.clone())
+                    })
+                    .collect()
+            };
+            targets.sort_unstable_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| b.1.cmp(&a.1))
+                    .then_with(|| a.2.as_bytes().cmp(b.2.as_bytes()))
+            });
+            return targets
+                .into_iter()
+                .map(|(_, _, peer, inputs)| (peer, inputs))
+                .collect();
+        }
+        if broadcast.is_push_ready() {
+            let mut targets: Vec<(Duration, NodeId, mpsc::UnboundedSender<PeerInput>)> = {
+                let sessions = self.lock_sessions();
+                sessions
+                    .iter()
+                    .map(|(&peer, sess)| {
+                        let rtt = sess
+                            .load
+                            .as_ref()
+                            .and_then(|load| load.borrow().min_rtt)
+                            .unwrap_or(Duration::ZERO);
+                        (rtt, peer, sess.inputs.clone())
+                    })
+                    .collect()
+            };
+            targets.sort_unstable_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| a.1.as_bytes().cmp(b.1.as_bytes()))
+            });
+            return targets
+                .into_iter()
+                .map(|(_, peer, inputs)| (peer, inputs))
+                .collect();
+        }
+        self.lock_sessions()
+            .iter()
+            .map(|(&peer, sess)| (peer, sess.inputs.clone()))
+            .collect()
+    }
+
+    /// Sends `broadcast` to every live session in its prioritized order.
+    fn broadcast(&self, broadcast: &Broadcast) {
+        if broadcast.admits() || broadcast.is_push_ready() {
+            for (peer, inputs) in self.ordered_broadcast_targets(broadcast) {
+                let _ = inputs.send(broadcast.input_for(&peer));
+            }
+            return;
+        }
         for (peer, sess) in self.lock_sessions().iter() {
-            let _ = sess.inputs.send(make(peer));
+            let _ = sess.inputs.send(broadcast.input_for(peer));
         }
     }
 
@@ -261,7 +336,7 @@ impl SharedNode {
     /// Queues `input` for the driver, the sole ordered executor of
     /// `BlockTable` transitions.
     fn drive(&self, input: BlockInput) {
-        let _ = self.driver_tx.send(DriverMsg::BlockInput(input));
+        let _ = self.driver_tx.send(DriverMsg::BlockInput(Box::new(input)));
     }
 
     fn collect_peer_states(&self) -> Vec<PullPeerState> {
@@ -377,7 +452,7 @@ impl SharedNode {
                 }
             }
             BlockRoute::Broadcast(broadcast) => {
-                self.broadcast(|peer| broadcast.input_for(peer));
+                self.broadcast(&broadcast);
                 if broadcast.admits() {
                     let _ = self.driver_tx.send(DriverMsg::WakeTick);
                 }
@@ -519,16 +594,24 @@ impl SharedNode {
             } => {
                 let node = Arc::clone(self);
                 drop(task::spawn_named("bpv1-assemble-verify", async move {
-                    let assembled = parse_header(&header_bytes).and_then(|header| {
-                        assemble_block(
-                            &node.profile,
-                            &header,
-                            &coding,
-                            &coinbase_bytes,
-                            &stripe_sources,
-                        )
-                        .ok()
-                    });
+                    let profile = node.profile;
+                    let assembled = match task::spawn_blocking(move || {
+                        parse_header(&header_bytes).and_then(|header| {
+                            assemble_block(
+                                &profile,
+                                &header,
+                                &coding,
+                                &coinbase_bytes,
+                                &stripe_sources,
+                            )
+                            .ok()
+                        })
+                    })
+                    .await
+                    {
+                        Ok(assembled) => assembled,
+                        Err(_) => return,
+                    };
                     let verdict = match assembled {
                         Some((_raw, block)) => {
                             tracing::info!(target: "bpv1_measure", %block_id, "bpv1_body_assembled");
@@ -627,6 +710,19 @@ pub struct Bpv1Handle {
     node: Arc<SharedNode>,
 }
 
+/// Returns the transaction bytes BPv1 encodes from a resolved server template.
+fn prepared_body_after_coinbase<'a>(
+    mut transactions: &'a [u8],
+    count: usize,
+    coinbase: &[u8],
+) -> Option<&'a [u8]> {
+    let stored_count = CompactSizeMessage::zcash_deserialize(&mut transactions).ok()?;
+    if usize::from(stored_count) != count {
+        return None;
+    }
+    transactions.strip_prefix(coinbase)
+}
+
 impl Bpv1Handle {
     /// Publishes a solved block over BPv1 if its v6 coinbase holds a valid
     /// prepared commitment.
@@ -634,6 +730,15 @@ impl Bpv1Handle {
     /// Returns `true` when BPv1 publication started; `false` when the block has
     /// no matching commitment (e.g., pool-built coinbase -> existing relay).
     pub fn publish_solved_block(&self, block: &Block, height: u32) -> bool {
+        self.publish_solved_block_with_transactions(block, height, None)
+    }
+
+    fn publish_solved_block_with_transactions(
+        &self,
+        block: &Block,
+        height: u32,
+        server_transactions: Option<&[u8]>,
+    ) -> bool {
         // O(1) coinbase commitment pre-check BEFORE building
         // Merkle sibling paths or serializing block transactions so pool-built
         // coinbases and non-BPv1 solves incur virtually zero overhead.
@@ -649,17 +754,34 @@ impl Bpv1Handle {
         let Ok(header_bytes) = block.header.zcash_serialize_to_vec() else {
             return false;
         };
-        let mut body_bytes = Vec::new();
-        for tx in block.transactions.iter().skip(1) {
-            if tx.zcash_serialize(&mut body_bytes).is_err() {
-                return false;
-            }
-        }
         let Ok(tx_count) = u32::try_from(block.transactions.len()) else {
             return false;
         };
-        let body_identity = compute_body_identity(tx_count, &body_bytes);
+        let mut serialized_body = Vec::new();
+        let prepared_body = server_transactions.and_then(|bytes| {
+            prepared_body_after_coinbase(bytes, block.transactions.len(), &cb_paths.coinbase)
+        });
+        let body = match prepared_body {
+            Some(body) => body,
+            None => {
+                for tx in block.transactions.iter().skip(1) {
+                    if tx.zcash_serialize(&mut serialized_body).is_err() {
+                        return false;
+                    }
+                }
+                &serialized_body
+            }
+        };
+        let body_identity = compute_body_identity(tx_count, body);
         let block_id = block.hash();
+        if let Some(body) = prepared_body {
+            tracing::debug!(
+                target: "bpv1_stage",
+                %block_id,
+                body_bytes = body.len(),
+                "prepared_server_body_reused"
+            );
+        }
         let peers: Vec<NodeId> = self.node.lock_sessions().keys().copied().collect();
         let paths = self.node.lock_table().paths().clone();
 
@@ -855,6 +977,15 @@ impl zakura_node_services::bpv1_proposer::Bpv1ProposerHook for Bpv1Handle {
         Bpv1Handle::publish_solved_block(self, &block, height.0)
     }
 
+    fn publish_prepared_server_block(
+        &self,
+        block: Arc<Block>,
+        height: Height,
+        server_transactions: &[u8],
+    ) -> bool {
+        self.publish_solved_block_with_transactions(&block, height.0, Some(server_transactions))
+    }
+
     fn retire_failed_block(&self, hash: block::Hash) {
         Bpv1Handle::retire_failed_block(self, hash);
     }
@@ -1013,7 +1144,7 @@ impl Service for Bpv1Service {
 
         // The generation is taken under the sessions lock, so a peer's
         // sessions enter the map in generation order.
-        let (session_gen, snapshot) = {
+        let (session_gen, snapshot, early_data_bytes) = {
             let mut sessions = self.node.lock_sessions();
             if sessions.len() >= self.node.config.max_sessions && !sessions.contains_key(&peer_node)
             {
@@ -1021,6 +1152,7 @@ impl Service for Bpv1Service {
                 return;
             }
             let session_gen = self.node.next_session_gen.fetch_add(1, Ordering::AcqRel);
+            let early_data_bytes = Arc::new(AtomicUsize::new(0));
             let snapshot = Arc::new(Mutex::new(PullPeerState {
                 peer: peer_node,
                 session_gen,
@@ -1035,13 +1167,14 @@ impl Service for Bpv1Service {
                 cancel: session_cancel.clone(),
                 connection: peer_cancel.clone(),
                 load: peer.load().cloned(),
+                early_data_bytes: early_data_bytes.clone(),
                 snapshot: snapshot.clone(),
             };
             if let Some(prev) = sessions.insert(peer_node, live) {
                 prev.cancel.cancel();
             }
             self.node.fallback.set_peer_live(peer_node, true);
-            (session_gen, snapshot)
+            (session_gen, snapshot, early_data_bytes)
         };
 
         let node = Arc::clone(&self.node);
@@ -1064,6 +1197,7 @@ impl Service for Bpv1Service {
                 data_send,
                 inputs_rx,
                 snapshot,
+                early_data_bytes,
                 session_cancel,
                 peer_cancel,
             ),
@@ -1185,7 +1319,7 @@ async fn run_bpv1_driver(
                                     .map(|snapshot| snapshot.frontiers),
                             );
                         }
-                        node.apply_block_input(input)
+                        node.apply_block_input(*input)
                     }
                     DriverMsg::ReplayActiveToPeer {
                         peer_node,
@@ -1284,6 +1418,7 @@ struct Session {
     verify_tx: mpsc::UnboundedSender<(PartToken, Option<VerifiedPart>)>,
     pulls: PullTelemetry,
     pushes: PushTelemetry,
+    early_data_bytes: Arc<AtomicUsize>,
     /// Cancelled once the session is replaced, removed, or ending.
     cancel: CancellationToken,
 }
@@ -1352,6 +1487,8 @@ impl Session {
             self.pulls.granted_arrival = Some(grant.arrival);
         }
         let step = self.state.step(now, input);
+        self.early_data_bytes
+            .store(self.state.early_data_bytes(), Ordering::Release);
         self.execute(now, step).await
     }
 
@@ -1802,12 +1939,14 @@ fn finish_part_proof(
 ) {
     let failed = verified.is_none();
     if session.send((token, verified)).is_err() || failed {
-        let _ = driver.send(DriverMsg::BlockInput(BlockInput::ReleasePartCharge {
-            block_id: token.block_id,
-            index: token.index,
-            from_peer: peer,
-            session_gen: token.session_gen,
-        }));
+        let _ = driver.send(DriverMsg::BlockInput(Box::new(
+            BlockInput::ReleasePartCharge {
+                block_id: token.block_id,
+                index: token.index,
+                from_peer: peer,
+                session_gen: token.session_gen,
+            },
+        )));
     }
 }
 
@@ -1995,6 +2134,7 @@ async fn run_peer_routine(
     data_send: FramedSend,
     mut inputs: mpsc::UnboundedReceiver<PeerInput>,
     snapshot: Arc<Mutex<PullPeerState>>,
+    early_data_bytes: Arc<AtomicUsize>,
     session_cancel: CancellationToken,
     peer_cancel: CancellationToken,
 ) {
@@ -2009,12 +2149,16 @@ async fn run_peer_routine(
         verify_tx,
         pulls: PullTelemetry::default(),
         pushes: PushTelemetry::default(),
+        early_data_bytes,
         cancel: session_cancel.clone(),
     };
 
     loop {
         // Update the pull-capacity snapshot `BlockTable::plan_stripe` reads.
         *lock(&snapshot) = pull_state(&session.state, Instant::now());
+        session
+            .early_data_bytes
+            .store(session.state.early_data_bytes(), Ordering::Release);
         if session.state.is_closed() || session_cancel.is_cancelled() {
             break;
         }
@@ -2611,6 +2755,26 @@ fn step_block_table(
 mod tests {
     use super::*;
 
+    #[test]
+    fn prepared_body_excludes_the_count_and_exact_coinbase() {
+        let coinbase = [4, 5];
+        let bytes = [253, 253, 0, 4, 5, 6, 7];
+        assert_eq!(
+            prepared_body_after_coinbase(&bytes, 253, &coinbase),
+            Some(&bytes[5..])
+        );
+        assert_eq!(
+            prepared_body_after_coinbase(&[1, 4, 5], 1, &coinbase),
+            Some([].as_slice())
+        );
+        assert_eq!(prepared_body_after_coinbase(&bytes, 252, &coinbase), None);
+        assert_eq!(prepared_body_after_coinbase(&bytes, 253, &[5, 4]), None);
+        assert_eq!(
+            prepared_body_after_coinbase(&[253, 0], 253, &coinbase),
+            None
+        );
+    }
+
     /// Several tasks step the block table and run the rest of each step's
     /// outputs after unlocking it, in any order. The shared claims still
     /// follow the table's step order, so a later copy of an ended admission's
@@ -2805,6 +2969,7 @@ mod tests {
                 cancel: CancellationToken::new(),
                 connection: CancellationToken::new(),
                 load: None,
+                early_data_bytes: Arc::new(AtomicUsize::new(0)),
                 snapshot: Arc::new(Mutex::new(PullPeerState {
                     peer,
                     session_gen: 1,
@@ -2847,5 +3012,166 @@ mod tests {
         assert!(commitments
             .iter()
             .all(|c| c.part_root == commitments[0].part_root));
+    }
+
+    #[test]
+    fn broadcast_orders_early_data_first_for_admit_and_farthest_rtt_first_for_hold_push() {
+        use super::super::blocks::AdmittedBlock;
+
+        let runtime = tokio::runtime::Runtime::new().expect("test runtime starts");
+        let _guard = runtime.enter();
+        let network = zakura_chain::parameters::Network::new_regtest(
+            zakura_chain::parameters::testnet::ConfiguredActivationHeights {
+                nu7: Some(1),
+                ..Default::default()
+            }
+            .into(),
+        );
+        let local = zakura_quic::NodeSecretKey::from_bytes(&[1; 32]).public();
+        let (_svc, handle) = Bpv1Service::start(
+            ZakuraBpv1Config::default(),
+            HavePacing::default(),
+            Profile::TINY,
+            network,
+            local,
+            Bpv1Ports::default(),
+            CancellationToken::new(),
+        );
+
+        let peer_near_idle = NodeId::from_bytes(&[10; 32]);
+        let peer_far_idle = NodeId::from_bytes(&[11; 32]);
+        let peer_unmeasured_idle = NodeId::from_bytes(&[12; 32]);
+        let peer_early_small = NodeId::from_bytes(&[13; 32]);
+        let peer_early_large = NodeId::from_bytes(&[14; 32]);
+
+        let mut receivers = HashMap::new();
+        let mut add_session = |peer: NodeId, early: usize, rtt_ms: Option<u64>| {
+            let (inputs, rx) = mpsc::unbounded_channel();
+            let load = rtt_ms.map(|ms| {
+                let (_tx, rx) =
+                    watch::channel(ConnLoad::with_path(Duration::from_millis(ms), 1_000, 1_000));
+                rx
+            });
+            handle.node.lock_sessions().insert(
+                peer,
+                LiveSession {
+                    conn_id: 1,
+                    session_gen: 1,
+                    inputs,
+                    cancel: CancellationToken::new(),
+                    connection: CancellationToken::new(),
+                    load,
+                    early_data_bytes: Arc::new(AtomicUsize::new(early)),
+                    snapshot: Arc::new(Mutex::new(PullPeerState {
+                        peer,
+                        session_gen: 1,
+                        ahead_bytes: 0,
+                        can_pull: true,
+                        window_remaining: PULL_WINDOW,
+                    })),
+                },
+            );
+            receivers.insert(peer, rx);
+        };
+
+        add_session(peer_near_idle, 0, Some(15));
+        add_session(peer_far_idle, 0, Some(220));
+        add_session(peer_unmeasured_idle, 0, None);
+        add_session(peer_early_small, 32_768, Some(40));
+        add_session(peer_early_large, 65_536, Some(10));
+
+        let coding = Profile::TINY.derive_coding(64, 2).unwrap();
+        let block_id = block::Hash([0x55; 32]);
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let BlockRoute::Broadcast(admit_broadcast) =
+            route_block_output(BlockOutput::PublishAdmitted {
+                admitted: AdmittedBlock {
+                    block_id,
+                    coding,
+                    proposer_node: local,
+                    header_meta: Box::new(Bpv1Message::HeaderMeta {
+                        header: vec![0u8; 140],
+                        binding: super::super::commitment::CoinbaseBinding {
+                            coinbase: vec![1u8; 16],
+                            txid_siblings: Vec::new(),
+                            auth_siblings: Vec::new(),
+                            light_client_root: [0u8; 32],
+                        },
+                        coding,
+                        part_root: [0x22; 32],
+                        proposer_node: local,
+                    }),
+                    as_proposer: false,
+                    have_deadline: Some(deadline),
+                    have_group: vec![peer_far_idle],
+                },
+            })
+        else {
+            panic!("PublishAdmitted routes as Broadcast");
+        };
+
+        let admit_order: Vec<NodeId> = handle
+            .node
+            .ordered_broadcast_targets(&admit_broadcast)
+            .into_iter()
+            .map(|(peer, _)| peer)
+            .collect();
+        assert_eq!(
+            admit_order,
+            vec![
+                peer_early_large,
+                peer_early_small,
+                peer_far_idle,
+                peer_near_idle,
+                peer_unmeasured_idle,
+            ],
+            "BlockAdmitted wakes early-data sessions first (largest backlog first), then farthest RTT first"
+        );
+
+        handle.node.broadcast(&admit_broadcast);
+        for (&peer, rx) in &mut receivers {
+            let Ok(PeerInput::BlockAdmitted(admitted)) = rx.try_recv() else {
+                panic!("every live session receives BlockAdmitted");
+            };
+            if peer == peer_far_idle {
+                assert_eq!(admitted.have_held_until, None);
+            } else {
+                assert_eq!(admitted.have_held_until, Some(deadline));
+            }
+        }
+
+        let BlockRoute::Broadcast(push_broadcast) = route_block_output(BlockOutput::PartReady {
+            block_id,
+            indices: vec![0, 1],
+            push: true,
+        }) else {
+            panic!("PartReady routes as Broadcast");
+        };
+
+        let push_order: Vec<NodeId> = handle
+            .node
+            .ordered_broadcast_targets(&push_broadcast)
+            .into_iter()
+            .map(|(peer, _)| peer)
+            .collect();
+        assert_eq!(
+            push_order,
+            vec![
+                peer_far_idle,
+                peer_early_small,
+                peer_near_idle,
+                peer_early_large,
+                peer_unmeasured_idle,
+            ],
+            "HoldPush wakes sessions strictly in descending min_rtt order (unmeasured last)"
+        );
+
+        handle.node.broadcast(&push_broadcast);
+        for rx in receivers.values_mut() {
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(PeerInput::Ready { push: true, .. })
+            ));
+        }
     }
 }

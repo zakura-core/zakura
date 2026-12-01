@@ -247,6 +247,60 @@ fn padding_part_decodes_as_zeros() {
 }
 
 #[test]
+fn decode_and_check_stripe_reuses_verified_leaf_hashes_and_rejects_mismatches() {
+    let body: Vec<u8> = (0..220u8).collect();
+    let encoded = encode_body(&Profile::TINY, &body, 3).unwrap();
+    let coding = encoded.coding;
+    let enc_id = encoded.encoding_id;
+    let n = coding.n as usize;
+    let k = coding.k as usize;
+
+    // Verified parts cache the exact leaf digest both from encoding and from proof verification.
+    for part in &encoded.parts[..n] {
+        let expected_leaf = tree::leaf_hash(&enc_id, part.index(), part.payload());
+        assert_eq!(part.leaf_hash(), expected_leaf);
+        let verified = verify_part_proof(
+            &coding,
+            &enc_id,
+            &encoded.part_root,
+            part.index(),
+            part.siblings().to_vec(),
+            part.wire_payload(),
+        )
+        .unwrap();
+        assert_eq!(verified.leaf_hash(), expected_leaf);
+        assert_eq!(verified.encoding_id(), enc_id);
+    }
+
+    // Mix k-1 source parts and 1 parity part; decode_and_check_stripe should
+    // reuse held Arc buffers (source + matching parity) and match encoded parts.
+    let mut held: Vec<Option<VerifiedPart>> = vec![None; n];
+    for (dst, part) in held.iter_mut().zip(&encoded.parts[..k - 1]) {
+        *dst = Some(part.clone());
+    }
+    held[k] = Some(encoded.parts[k].clone());
+
+    let checked = decode_and_check_stripe(&coding, &enc_id, 0, &held).unwrap();
+    assert_eq!(checked, encoded.parts[..n].to_vec());
+    assert!(Arc::ptr_eq(
+        &checked[0].payload_arc(),
+        &held[0].as_ref().unwrap().payload_arc(),
+    ));
+    assert!(Arc::ptr_eq(
+        &checked[k].payload_arc(),
+        &held[k].as_ref().unwrap().payload_arc(),
+    ));
+
+    // A mismatched encoding_id must never trust cached leaf hashes.
+    let mut wrong_enc_id = enc_id;
+    wrong_enc_id[0] ^= 0xFF;
+    assert_eq!(
+        decode_and_check_stripe(&coding, &wrong_enc_id, 0, &held),
+        Err(CodecError::CodewordCheckFailed)
+    );
+}
+
+#[test]
 fn deterministic_codec_tree_and_v6_commitment_vectors() {
     // Vector 1: TINY multi-stripe block with odd tx count (5 txs -> depth 3).
     let committed = build_committed_nu7_block(&Profile::TINY, 4);

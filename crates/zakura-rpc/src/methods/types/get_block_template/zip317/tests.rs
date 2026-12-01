@@ -289,7 +289,8 @@ mod zip218_template_limits {
         parameters::{
             testnet::{ConfiguredActivationHeights, Parameters},
             Network, NetworkUpgrade, GLOBAL_SHIELDED_BUDGET, ORCHARD_PROTOCOL_BLOCK_ACTION_LIMIT,
-            SAPLING_BLOCK_IO_LIMIT, SPROUT_BLOCK_JOINSPLIT_LIMIT,
+            POST_NU7_1_ORCHARD_PROTOCOL_BLOCK_ACTION_LIMIT, SAPLING_BLOCK_IO_LIMIT,
+            SPROUT_BLOCK_JOINSPLIT_LIMIT,
         },
         transaction::{
             arbitrary::{
@@ -306,7 +307,7 @@ mod zip218_template_limits {
 
     use super::{
         super::{BlockTemplateLimits, MinerParams},
-        Height, TransactionTemplate,
+        select_mempool_transactions, Height, TransactionDependencies, TransactionTemplate,
     };
 
     /// A transaction that fills the Orchard limit leaves no room under the
@@ -412,18 +413,7 @@ mod zip218_template_limits {
     /// one-output Sapling coinbase shrinks by 4/5.
     #[test]
     fn the_shielded_limits_scale_at_nu7_1() {
-        let network = Parameters::build()
-            .with_slow_start_interval(Height(0))
-            .with_activation_heights(ConfiguredActivationHeights {
-                nu5: Some(1),
-                nu7: Some(2),
-                nu7_1: Some(3),
-                ..Default::default()
-            })
-            .expect("activation heights are valid")
-            .clear_funding_streams()
-            .to_network()
-            .expect("configured testnet is valid");
+        let network = nu7_1_activation_testnet();
         let coinbase = ShieldedActionCounts {
             sapling_ios: 1,
             ..Default::default()
@@ -438,6 +428,46 @@ mod zip218_template_limits {
             assert_eq!(limits.sprout_joinsplits, 0, "height {height}");
             assert_eq!(limits.cost, cost, "height {height}");
         }
+    }
+
+    /// Selection uses the limits of the block being built, so an Orchard
+    /// transaction just over ZIP 223's limit fits the last pre-NU7.1 template
+    /// but not the NU7.1 activation template.
+    #[test]
+    fn selection_applies_the_nu7_1_limits_from_the_activation_block() {
+        let network = nu7_1_activation_testnet();
+        let miner_params = MinerParams::from(MinerAddress::from(
+            TransparentAddress::PublicKeyHash([0x7e; 20]),
+        ));
+        let tx = verified_unmined_tx(fake_v5_with_orchard_actions(
+            usize::try_from(POST_NU7_1_ORCHARD_PROTOCOL_BLOCK_ACTION_LIMIT + 1)
+                .expect("the limit fits in usize"),
+        ));
+
+        let selected = |next_block_height| {
+            select_mempool_transactions(
+                &network,
+                Height(next_block_height),
+                &miner_params,
+                None,
+                vec![tx.clone()],
+                TransactionDependencies::default(),
+                None,
+            )
+            .expect("test coinbase template is valid")
+            .len()
+        };
+
+        assert_eq!(
+            selected(2),
+            1,
+            "ZIP 218's limit applies to the last block before NU7.1"
+        );
+        assert_eq!(
+            selected(3),
+            0,
+            "ZIP 223's limit applies to the NU7.1 activation block, built on a pre-NU7.1 tip"
+        );
     }
 
     /// A shielded coinbase output consumes the same block capacity as a
@@ -521,6 +551,22 @@ mod zip218_template_limits {
                 // earlier upgrades from height 1.
                 nu5: Some(1),
                 nu7: Some(nu7_activation_height),
+                ..Default::default()
+            })
+            .expect("activation heights are valid")
+            .clear_funding_streams()
+            .to_network()
+            .expect("configured testnet is valid")
+    }
+
+    /// Returns a configured Testnet with NU7 at height 2 and NU7.1 at height 3.
+    fn nu7_1_activation_testnet() -> Network {
+        Parameters::build()
+            .with_slow_start_interval(Height(0))
+            .with_activation_heights(ConfiguredActivationHeights {
+                nu5: Some(1),
+                nu7: Some(2),
+                nu7_1: Some(3),
                 ..Default::default()
             })
             .expect("activation heights are valid")

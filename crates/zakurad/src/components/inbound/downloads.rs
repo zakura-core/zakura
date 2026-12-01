@@ -1412,6 +1412,8 @@ where
                 misbehavior: spawner.misbehavior.clone(),
                 kind,
             };
+            let attempt = (pushed.is_none() && second_request)
+                .then(|| zn::BlockHedge::new(tokio::time::Instant::now()));
             let candidates = match pushed {
                 Some(block) => {
                     metrics::counter!("gossip.pushed.block.count").increment(1);
@@ -1423,7 +1425,7 @@ where
                         spawner.network.clone(),
                         hash,
                         download_source.clone(),
-                        second_request,
+                        attempt.clone(),
                         checks.clone(),
                     );
                     let pushed_copy =
@@ -1455,6 +1457,11 @@ where
 
                 match first_result {
                     Ok(accepted) => {
+                        // A joined push that verifies satisfies the download too, so the peer
+                        // set sends no second request for a block that is already committed.
+                        if let Some(attempt) = &attempt {
+                            attempt.mark_satisfied();
+                        }
                         other.record_verified_copies(winner);
                         return Ok(accepted);
                     }
@@ -1732,9 +1739,9 @@ impl DownloadedCandidates {
 
 /// Downloads the block `hash` from `download_source`, or from any peer without a source.
 ///
-/// With `second_request`, another peer that announced the block may also be asked while the first
-/// request is outstanding. Only a reply carrying the requested block wins. An already-sent
-/// request can finish even after the other peer delivers the block.
+/// With a second-request `attempt`, another peer that announced the block may also be asked while
+/// the first request is outstanding. Only a reply carrying the requested block wins. An
+/// already-sent request can finish even after the other peer delivers the block.
 ///
 /// Returns the block and the address of the peer that sent it. Fails unless the peer sends
 /// exactly the block `hash`.
@@ -1742,7 +1749,7 @@ async fn download_block<ZN>(
     network: ZN,
     hash: block::Hash,
     download_source: Option<zn::PeerSource>,
-    second_request: bool,
+    attempt: Option<zn::BlockHedge>,
     checks: CandidateChecks,
 ) -> Result<DownloadedCandidates, DownloadError>
 where
@@ -1753,12 +1760,11 @@ where
         let (block, source) = requested_block(hash, result)?;
         checks.check(block, source)
     };
-    if !second_request {
+    let Some(attempt) = attempt else {
         let request = zn::Request::block_by_hash(hash, download_source);
         return validate(network.oneshot(request).await).map(DownloadedCandidates::single);
-    }
+    };
 
-    let attempt = zn::BlockHedge::new(tokio::time::Instant::now());
     let primary = zn::Request::BlockByHashPrimary {
         hash,
         source: download_source,

@@ -38,6 +38,25 @@ runs:
         done
         echo 'ROCKSDB_LIB_DIR=/usr/lib/x86_64-linux-gnu' >> "$GITHUB_ENV"
 
+    - name: Key the Ubuntu package cache
+      id: ubuntu-packages
+      if: runner.os == 'Linux' && !(vars.TEMPORARY_PR_CI == 'true' && startsWith(runner.name, 'zakura-ci-temporary-'))
+      shell: bash
+      env:
+        INSTALL_LIBCLANG: ${{ inputs.libclang }}
+        INSTALL_PROTOC: ${{ inputs.protoc }}
+      run: |
+        source "$GITHUB_ACTION_PATH/install-ubuntu-packages.sh"
+        print_cache_outputs >> "$GITHUB_OUTPUT"
+
+    - name: Restore cached Ubuntu packages
+      id: restore-ubuntu-packages
+      if: steps.ubuntu-packages.outputs.key != ''
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 #v6.1.0
+      with:
+        path: ${{ steps.ubuntu-packages.outputs.path }}
+        key: ${{ steps.ubuntu-packages.outputs.key }}
+
     - name: Install librocksdb-dev on Ubuntu
       if: runner.os == 'Linux' && !(vars.TEMPORARY_PR_CI == 'true' && startsWith(runner.name, 'zakura-ci-temporary-'))
       shell: bash
@@ -45,6 +64,13 @@ runs:
         INSTALL_LIBCLANG: ${{ inputs.libclang }}
         INSTALL_PROTOC: ${{ inputs.protoc }}
       run: bash "$GITHUB_ACTION_PATH/install-ubuntu-packages.sh"
+
+    - name: Save downloaded Ubuntu packages
+      if: steps.ubuntu-packages.outputs.key != '' && steps.restore-ubuntu-packages.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 #v6.1.0
+      with:
+        path: ${{ steps.ubuntu-packages.outputs.path }}
+        key: ${{ steps.ubuntu-packages.outputs.key }}
 
     - name: Install RocksDB on macOS
       if: runner.os == 'macOS'

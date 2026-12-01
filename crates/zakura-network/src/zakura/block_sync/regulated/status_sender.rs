@@ -393,6 +393,7 @@ mod tests {
             if sender.try_send(at(height, 0), &send).unwrap() == StatusSend::Queued {
                 recv.recv().await.unwrap();
                 assert_eq!(receiver.charge(0, rule), CadenceCharge::Admit);
+                assert!(receiver.tokens(0, rule.message_type) >= Some(TIP_RESERVE_TOKENS));
                 queued.push(Instant::now().saturating_duration_since(started));
             }
             tokio::time::advance(Duration::from_secs(1)).await;

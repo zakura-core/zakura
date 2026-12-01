@@ -26,7 +26,7 @@ use std::{
 use quinn_proto::Transmit;
 use socket2::{Domain, Protocol, Socket, Type};
 use zakura_rt::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU8, Ordering},
     watch, Mutex, PoisonError,
 };
 
@@ -35,6 +35,9 @@ use zakura_rt::sync::{
 pub(crate) const RECV_BUFFER_BYTES: usize = 1 << 16;
 /// Datagrams per segmented send (SOCK-13). Matches the `quinn` crate.
 const MAX_GSO_SEGMENTS: usize = 10;
+/// Consecutive segmented sends that fail with `EIO` before a socket stops
+/// segmenting (SOCK-13).
+const GSO_EIO_LIMIT: u8 = 3;
 
 /// The effective socket buffer sizes read back after bind (SOCK-3).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -238,14 +241,118 @@ pub trait UdpIo: fmt::Debug + Send + Sync + 'static {
     }
 }
 
+/// Whether a socket segments its sends, and how its last segmented sends
+/// went (SOCK-13).
+///
+/// An `EIO` on a segmented send means the device refused that batch, often
+/// because it can't checksum segmented sends. The batch goes out again one
+/// datagram at a time, so nothing is lost. Segmenting stops for good only
+/// after [`GSO_EIO_LIMIT`] such failures in a row, so one transient error
+/// doesn't cost the socket its offload.
+#[derive(Debug)]
+struct Gso {
+    enabled: AtomicBool,
+    /// Segmented sends in a row that failed with `EIO`.
+    eio_streak: AtomicU8,
+}
+
+impl Gso {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled: AtomicBool::new(enabled),
+            eio_streak: AtomicU8::new(0),
+        }
+    }
+
+    fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+    }
+
+    /// Sends `transmit` through `send`, which makes one system call. A
+    /// segmented batch that fails with `EIO` goes out again unsegmented
+    /// through the same `send`, so it keeps its source address and
+    /// don't-fragment option.
+    ///
+    /// A retried datagram the socket can't take now is dropped, as the
+    /// whole batch was before, and QUIC retransmits it. Only a retry that
+    /// sent nothing returns `WouldBlock`, so the caller keeps the transmit
+    /// (SOCK-6).
+    #[cfg(any(target_os = "linux", test))]
+    fn send(
+        &self,
+        transmit: &Transmit,
+        contents: &[u8],
+        mut send: impl FnMut(&Transmit, &[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let Some(segment) = transmit
+            .segment_size
+            .filter(|segment| *segment > 0 && *segment < contents.len())
+        else {
+            return send(transmit, contents);
+        };
+        let error = match send(transmit, contents) {
+            Err(error) if is_eio(&error) => error,
+            other => {
+                if other.is_ok() {
+                    self.eio_streak.store(0, Ordering::Relaxed);
+                }
+                return other;
+            }
+        };
+        metrics::counter!("zakura.quic.socket.gso_eio").increment(1);
+        let streak = self
+            .eio_streak
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        if streak >= GSO_EIO_LIMIT && self.enabled.swap(false, Ordering::Relaxed) {
+            tracing::info!(target: "zakura_quic", %error, streak, "disabling GSO after repeated EIO");
+        }
+        let mut sent = 0;
+        for datagram in contents.chunks(segment) {
+            let single = Transmit {
+                destination: transmit.destination,
+                ecn: transmit.ecn,
+                size: datagram.len(),
+                segment_size: None,
+                src_ip: transmit.src_ip,
+            };
+            match send(&single, datagram) {
+                Ok(()) => sent += 1,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock && sent == 0 => {
+                    return Err(error);
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    metrics::counter!("zakura.quic.socket.send_dropped").increment(1);
+                    return Ok(());
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether `error` is `EIO`, the error a device gives for a segmented send it
+/// can't handle.
+#[cfg(any(target_os = "linux", test))]
+fn is_eio(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        error.raw_os_error() == Some(libc::EIO)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = error;
+        false
+    }
+}
+
 /// The production socket: a tokio UDP socket and the offloads it supports
 /// (SOCK-13).
 #[derive(Debug)]
 pub(crate) struct TokioUdpIo {
     socket: tokio::net::UdpSocket,
-    /// GSO works until the first `EIO`, which means the NIC can't checksum
-    /// segmented sends.
-    gso: AtomicBool,
+    gso: Gso,
     #[cfg(target_os = "linux")]
     gro: bool,
     #[cfg(target_os = "linux")]
@@ -266,7 +373,7 @@ impl TokioUdpIo {
         };
         Ok(Self {
             socket: tokio::net::UdpSocket::from_std(socket)?,
-            gso: AtomicBool::new(caps.gso),
+            gso: Gso::new(caps.gso),
             #[cfg(target_os = "linux")]
             gro: caps.gro,
             #[cfg(target_os = "linux")]
@@ -336,27 +443,18 @@ impl UdpIo for TokioUdpIo {
         #[cfg(target_os = "linux")]
         {
             let src_ip = transmit.src_ip.filter(|_| self.pktinfo);
-            let result = self.socket.try_io(tokio::io::Interest::WRITABLE, || {
-                linux::send(&self.socket, transmit, src_ip, contents)
-            });
-            match result {
-                Err(error)
-                    if error.raw_os_error() == Some(libc::EIO)
-                        && transmit.segment_size.is_some() =>
-                {
-                    // The NIC can't checksum segmented sends; fall back for
-                    // good and let QUIC retransmit this batch.
-                    tracing::info!(target: "zakura_quic", "disabling GSO after EIO");
-                    self.gso.store(false, Ordering::Relaxed);
-                    metrics::counter!("zakura.quic.socket.send_dropped").increment(1);
-                    Ok(())
+            self.gso.send(transmit, contents, |transmit, contents| {
+                let result = self.socket.try_io(tokio::io::Interest::WRITABLE, || {
+                    linux::send(&self.socket, transmit, src_ip, contents)
+                });
+                match result {
+                    Err(error) if is_droppable(&error) => {
+                        metrics::counter!("zakura.quic.socket.send_dropped").increment(1);
+                        Ok(())
+                    }
+                    other => other,
                 }
-                Err(error) if is_droppable(&error) => {
-                    metrics::counter!("zakura.quic.socket.send_dropped").increment(1);
-                    Ok(())
-                }
-                other => other,
-            }
+            })
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -374,10 +472,11 @@ impl UdpIo for TokioUdpIo {
         }
     }
 
-    /// Whether the kernel accepted segmented sends at bind time and no send
-    /// has failed with `EIO` since.
+    /// Whether the kernel accepted segmented sends at bind time and fewer
+    /// than [`GSO_EIO_LIMIT`] segmented sends in a row have failed with
+    /// `EIO` since.
     fn gso(&self) -> bool {
-        self.gso.load(Ordering::Relaxed)
+        self.gso.enabled()
     }
 
     /// Whether `PMTUDISC_PROBE` took at bind time.
@@ -874,6 +973,129 @@ mod linux {
                 (None, None)
             );
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::net::SocketAddr;
+
+    use super::*;
+
+    const DATAGRAM: usize = 1200;
+
+    /// A batch of three full datagrams and a short one.
+    fn batch() -> (Transmit, Vec<u8>) {
+        let contents = vec![7; 3 * DATAGRAM + 500];
+        let transmit = Transmit {
+            destination: SocketAddr::from(([192, 0, 2, 1], 8233)),
+            ecn: None,
+            size: contents.len(),
+            segment_size: Some(DATAGRAM),
+            src_ip: Some([198, 51, 100, 7].into()),
+        };
+        (transmit, contents)
+    }
+
+    fn eio() -> io::Error {
+        io::Error::from_raw_os_error(libc::EIO)
+    }
+
+    /// SOCK-13: an `EIO` on a segmented send retries each datagram
+    /// unsegmented with the batch's addresses, and the socket stops
+    /// segmenting only after three such failures in a row.
+    #[test]
+    fn a_segmented_eio_retries_each_datagram_and_disables_gso_after_three() {
+        let gso = Gso::new(true);
+        let (transmit, contents) = batch();
+        for round in 1..=GSO_EIO_LIMIT {
+            let mut sends = Vec::new();
+            let result = gso.send(&transmit, &contents, |sent, data| {
+                assert_eq!(sent.size, data.len());
+                assert_eq!(sent.destination, transmit.destination);
+                assert_eq!(sent.src_ip, transmit.src_ip);
+                sends.push((sent.segment_size, data.len()));
+                match sent.segment_size {
+                    Some(_) => Err(eio()),
+                    None => Ok(()),
+                }
+            });
+            assert!(result.is_ok(), "round {round}: {result:?}");
+            assert_eq!(
+                sends,
+                [
+                    (Some(DATAGRAM), contents.len()),
+                    (None, DATAGRAM),
+                    (None, DATAGRAM),
+                    (None, DATAGRAM),
+                    (None, 500),
+                ],
+                "round {round}"
+            );
+            assert_eq!(gso.enabled(), round < GSO_EIO_LIMIT, "round {round}");
+        }
+    }
+
+    /// SOCK-13: a segmented send that succeeds resets the `EIO` count, so
+    /// scattered failures never turn segmenting off.
+    #[test]
+    fn a_successful_segmented_send_resets_the_eio_count() {
+        let gso = Gso::new(true);
+        let (transmit, contents) = batch();
+        for _ in 0..4 * GSO_EIO_LIMIT {
+            for fail in [true; GSO_EIO_LIMIT as usize - 1]
+                .into_iter()
+                .chain([false])
+            {
+                let result = gso.send(&transmit, &contents, |sent, _| {
+                    if fail && sent.segment_size.is_some() {
+                        Err(eio())
+                    } else {
+                        Ok(())
+                    }
+                });
+                assert!(result.is_ok());
+            }
+        }
+        assert!(gso.enabled());
+    }
+
+    /// SOCK-6: a retry the socket refuses before any datagram left returns
+    /// `WouldBlock`, so the connection keeps the transmit. Once some left,
+    /// the rest are dropped as loss instead of sent twice.
+    #[test]
+    fn a_blocked_retry_keeps_the_transmit_only_if_nothing_left() {
+        let gso = Gso::new(true);
+        let (transmit, contents) = batch();
+        for (accepted, expected) in [(0, Some(io::ErrorKind::WouldBlock)), (2, None)] {
+            let mut sent = 0;
+            let result = gso.send(&transmit, &contents, |transmit, _| {
+                if transmit.segment_size.is_some() {
+                    return Err(eio());
+                }
+                if sent == accepted {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                sent += 1;
+                Ok(())
+            });
+            assert_eq!(result.err().map(|error| error.kind()), expected);
+            assert_eq!(sent, accepted);
+        }
+    }
+
+    /// An unsegmented send's `EIO` isn't a segmenting failure: it reaches
+    /// the caller and leaves GSO on.
+    #[test]
+    fn an_unsegmented_eio_reaches_the_caller() {
+        let gso = Gso::new(true);
+        let (mut transmit, contents) = batch();
+        transmit.segment_size = None;
+        for _ in 0..GSO_EIO_LIMIT {
+            let result = gso.send(&transmit, &contents, |_, _| Err(eio()));
+            assert!(result.is_err_and(|error| is_eio(&error)));
+        }
+        assert!(gso.enabled());
     }
 }
 

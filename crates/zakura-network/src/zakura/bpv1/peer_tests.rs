@@ -988,6 +988,82 @@ fn one_part_cap_pauses_after_a_flagged_have() {
     assert!(expired.outputs.contains(&PeerOutput::ResumeDataReads));
 }
 
+/// A missing parent wakes the paused session while its child's early data stays charged.
+#[test]
+fn parked_child_keeps_the_data_stream_open_for_its_parent() {
+    use super::{
+        blocks::{BlockTable, HeaderAdmissionResult},
+        blocks_tests::header_result,
+        route::{route_block_output, BlockRoute},
+    };
+    let now = Instant::now();
+    let child = block::Hash([1; 32]);
+    let parent = block::Hash([2; 32]);
+    let sender = node_id(2);
+    let mut config = PeerConfig::for_profile(Profile::TINY);
+    config.early_peer_bytes_cap = config.profile.max_part_payload_bytes();
+    let mut session = PeerState::new(config, sender, 1);
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    session.step(now, recv_meta(child));
+    let received = table.step(
+        now,
+        BlockInput::MetaReceived {
+            envelope: make_envelope(child, tiny(), [0xAA; 32], node_id(1)),
+            from_peer: sender,
+            session_gen: 1,
+        },
+    );
+    session.step(now, have_with(child, HaveFlags::Push, vec![0]));
+    let held = session.early_data_bytes();
+    assert!(session.is_data_paused());
+    let checking = header_result(
+        &mut table,
+        now,
+        &received,
+        HeaderAdmissionResult::MissingParent {
+            parent_hash: parent,
+        },
+    );
+    for output in checking.outputs {
+        if let BlockRoute::Peer {
+            peer,
+            session_gen,
+            input,
+        } = route_block_output(output)
+        {
+            assert_eq!((peer, session_gen), (sender, Some(1)));
+            let resumed = session.step(now, input);
+            assert!(resumed.outputs.contains(&PeerOutput::ResumeDataReads));
+        }
+    }
+    assert!(!session.is_data_paused());
+    let overflow = session.step(
+        now,
+        PeerInput::RecvPartPrefix(RecvPartPrefix {
+            block_id: child,
+            index: 0,
+            payload: vec![0; config.early_peer_bytes_cap],
+        }),
+    );
+    assert!(overflow.events.iter().any(|event| matches!(
+        event,
+        PeerEvent::PartDropped {
+            reason: DropReason::EarlyFull,
+            ..
+        }
+    )));
+    assert_eq!(session.early_data_bytes(), held);
+    assert!(!session.is_data_paused());
+    let submitted = session.step(now, recv_meta(parent));
+    assert!(submitted.outputs.iter().any(
+        |out| matches!(out, PeerOutput::SubmitHeaderMeta { block_id, .. } if *block_id == parent)
+    ));
+    session.step(now, admitted(child, tiny(), node_id(1)));
+    assert_eq!(session.early_data_bytes(), 0);
+    session.step(now, have_with(parent, HaveFlags::Push, vec![0]));
+    assert!(session.is_data_paused());
+}
+
 /// The `Have` row's declared `send_interval` holds for the sender's real
 /// flush timer.
 #[test]

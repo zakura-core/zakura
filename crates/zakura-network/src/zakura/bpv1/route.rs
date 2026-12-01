@@ -261,6 +261,15 @@ pub(crate) fn route_block_output(output: BlockOutput) -> BlockRoute {
                 arrival,
             }),
         },
+        BlockOutput::MetaNeedsParent {
+            block_id,
+            peer,
+            session_gen,
+        } => BlockRoute::Peer {
+            peer,
+            session_gen: Some(session_gen),
+            input: PeerInput::MetaNeedsParent { block_id },
+        },
         BlockOutput::MetaRejected {
             block_id,
             peer,

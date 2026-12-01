@@ -796,6 +796,15 @@ pub enum BlockOutput {
         /// Parts per stripe (for retired counters).
         n: u32,
     },
+    /// Keep this session reading so it can deliver the missing parent header.
+    MetaNeedsParent {
+        /// Block hash.
+        block_id: block::Hash,
+        /// Peer that sent the metadata.
+        peer: NodeId,
+        /// Session generation.
+        session_gen: u64,
+    },
     /// Notify the peer that delivered a `HeaderMeta` that it was neutrally
     /// rejected/expired (clearing `meta_received_pending`).
     MetaRejected {
@@ -2125,6 +2134,11 @@ impl BlockTable {
             let charged = entry
                 .later
                 .record(&entry.envelope, envelope, sender, pending_room);
+            step.outputs.push(BlockOutput::MetaNeedsParent {
+                block_id,
+                peer: from_peer,
+                session_gen,
+            });
             self.pending_bytes += charged;
             return;
         }
@@ -2579,6 +2593,15 @@ impl BlockTable {
             MAX_PENDING_META_BYTES.saturating_sub(self.pending_bytes.saturating_add(bytes)),
         );
         self.pending_bytes = self.pending_bytes.saturating_add(entry.charged_bytes());
+        for (peer, session_gen) in
+            std::iter::once((entry.from_peer, entry.session_gen)).chain(entry.later.sessions())
+        {
+            step.outputs.push(BlockOutput::MetaNeedsParent {
+                block_id,
+                peer,
+                session_gen,
+            });
+        }
         self.pending.insert(block_id, entry);
         true
     }

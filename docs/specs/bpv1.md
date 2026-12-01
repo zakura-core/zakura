@@ -638,7 +638,9 @@ peer is lying. The receiver cannot yet check such a message.
     `Part`, the receiver pauses reading that peer's data stream until entries
     leave enough room. If the configured cap is smaller than one largest
     `Part`, the receiver pauses when the record fills. Pausing is not a violation.
-    Admission is local work, so the pause ends.
+    If admission needs an unknown parent for metadata from this session, the
+    receiver keeps reading so the parent header can arrive on the same stream.
+    The byte cap still applies. Early frames that do not fit are dropped.
   - The metadata crossed, but this node dropped it: admission rejected the
     peer's copy, or the retired block left the retired record. The message
     spends one of two per-peer counters, parts and announced indices, and

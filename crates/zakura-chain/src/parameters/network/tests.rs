@@ -736,6 +736,236 @@ fn averaging_window_changes_at_nu7_activation_height() -> Result<(), Report> {
     Ok(())
 }
 
+/// Tests ZIP 223's 20 second spacing and 128-block averaging window across the
+/// NU7.1 activation boundary.
+#[test]
+fn spacing_and_averaging_window_change_at_nu7_1_activation_height() -> Result<(), Report> {
+    use crate::parameters::{
+        testnet::{self, ConfiguredActivationHeights},
+        POST_NU7_1_POW_AVERAGING_WINDOW, POST_NU7_POW_AVERAGING_WINDOW,
+    };
+
+    let _init_guard = zakura_test::init();
+
+    let network = testnet::Parameters::build()
+        .with_activation_heights(ConfiguredActivationHeights {
+            blossom: Some(1),
+            nu7: Some(10),
+            nu7_1: Some(20),
+            ..Default::default()
+        })
+        .expect("activation heights are valid")
+        .clear_funding_streams()
+        .to_network()
+        .expect("configured testnet is valid");
+
+    for (height, spacing, window, timespan) in [
+        (19, 25, POST_NU7_POW_AVERAGING_WINDOW, 2_550),
+        (20, 20, POST_NU7_1_POW_AVERAGING_WINDOW, 2_560),
+        (21, 20, POST_NU7_1_POW_AVERAGING_WINDOW, 2_560),
+    ] {
+        let height = Height(height);
+        assert_eq!(
+            spacing,
+            NetworkUpgrade::target_spacing_for_height(&network, height).num_seconds()
+        );
+        assert_eq!(
+            window,
+            NetworkUpgrade::averaging_window_for_height(&network, height)
+        );
+        assert_eq!(
+            timespan,
+            NetworkUpgrade::averaging_window_timespan_for_height(&network, height).num_seconds()
+        );
+    }
+
+    Ok(())
+}
+
+/// Tests that the halving index and block subsidy follow ZIP 223 from NU7.1.
+///
+/// Both read the target spacing table, so the 20 second era gives ZIP 223's
+/// `Halving(h)` and `ScheduledBlockSubsidy(h)` without NU7.1-specific code.
+#[test]
+fn post_nu7_1_halving_and_subsidy() -> Result<(), Report> {
+    use crate::parameters::testnet::{self, ConfiguredActivationHeights};
+
+    let _init_guard = zakura_test::init();
+
+    // As in `post_nu7_spacing_halving_and_subsidy`, the third halving lands
+    // exactly at NU7. NU7.1 then activates halfway through the post-NU7 halving
+    // interval of 5,040,000 blocks.
+    let blossom = 1u32;
+    let canopy = blossom + u32::try_from(POST_BLOSSOM_HALVING_INTERVAL).unwrap();
+    let nu7 = canopy + u32::try_from(POST_BLOSSOM_HALVING_INTERVAL * 2).unwrap();
+    let nu7_1 = nu7 + 2_520_000;
+
+    let network = testnet::Parameters::build()
+        .with_slow_start_interval(Height(2))
+        .with_activation_heights(ConfiguredActivationHeights {
+            blossom: Some(blossom),
+            canopy: Some(canopy),
+            nu7: Some(nu7),
+            nu7_1: Some(nu7_1),
+            ..Default::default()
+        })
+        .expect("activation heights are valid")
+        .clear_funding_streams()
+        .to_network()
+        .expect("configured testnet is valid");
+
+    let nu7_1_height = Height(nu7_1);
+
+    // The block before NU7.1 keeps the 25 second subsidy at halving 3.
+    assert_eq!(3, halving((nu7_1_height - 1).unwrap(), &network));
+    assert_eq!(
+        Amount::<NonNegative>::try_from(26_041_666)?,
+        halving_block_subsidy((nu7_1_height - 1).unwrap(), &network)?,
+    );
+
+    // ZIP 223's example: floor(1_250_000_000 / (2 * 3 * 5/4 * 8)) = 20_833_333.
+    // Scaling the rounded 26_041_666 by 4/5 would give 20_833_332 instead.
+    assert_eq!(3, halving(nu7_1_height, &network));
+    assert_eq!(
+        Amount::<NonNegative>::try_from(20_833_333)?,
+        halving_block_subsidy(nu7_1_height, &network)?,
+    );
+
+    // Half of the halving interval remains at NU7.1, and it lasts half of the
+    // 6,300,000-block TwentySecondHalvingInterval. The interval doesn't restart.
+    let next_halving = (nu7_1_height + 3_150_000).unwrap();
+    assert_eq!(Some(next_halving), height_for_halving(4, &network));
+    assert_eq!(3, halving((next_halving - 1).unwrap(), &network));
+    assert_eq!(4, halving(next_halving, &network));
+    assert_eq!(
+        Amount::<NonNegative>::try_from(10_416_666)?,
+        halving_block_subsidy(next_halving, &network)?,
+    );
+
+    Ok(())
+}
+
+/// Tests the halving index, halving heights, block subsidy, and issued supply
+/// against ZIP 223's formulas on Mainnet's activation heights with NU7.1 added,
+/// next to NU7.1 and at the three halvings after it.
+#[test]
+fn zip_223_halving_subsidy_and_issuance_on_mainnet_heights() -> Result<(), Report> {
+    use crate::parameters::subsidy::expected_issued_supply;
+
+    let _init_guard = zakura_test::init();
+
+    let mainnet_height = |upgrade: NetworkUpgrade| {
+        i128::from(
+            upgrade
+                .activation_height(&Network::Mainnet)
+                .expect("Mainnet activates Blossom and NU7")
+                .0,
+        )
+    };
+    let blossom = mainnet_height(NetworkUpgrade::Blossom);
+    let nu7 = mainnet_height(NetworkUpgrade::Nu7);
+
+    // Four consecutive NU7.1 heights cover every alignment of the halving count
+    // against 20 second blocks, so a 20 second era starting one block late moves
+    // the halving heights for one of them.
+    for nu7_1 in 4_000_000..4_000_004 {
+        let mut activation_heights =
+            ConfiguredActivationHeights::from(&Network::Mainnet.activation_list());
+        activation_heights.nu7_1 = Some(nu7_1);
+        let network = testnet::Parameters::build()
+            .with_activation_heights(activation_heights)
+            .expect("activation heights are valid")
+            .clear_funding_streams()
+            .to_network()
+            .expect("configured testnet is valid");
+        let slow_start_shift = i128::from(network.slow_start_shift().0);
+
+        // ZIP 223's `Halving(height)` from NU7, as an exact fraction over
+        // 25,200,000. Every halving interval divides it: 840,000 blocks before
+        // Blossom, 1,680,000 before NU7, 5,040,000 before NU7.1, and 6,300,000
+        // from NU7.1.
+        let zip_halving = |height: Height| -> u32 {
+            let height = i128::from(height.0);
+            let nu7_1 = i128::from(nu7_1);
+            assert!(height >= nu7, "the oracle starts at NU7");
+            let numerator = (blossom - slow_start_shift) * (25_200_000 / 840_000)
+                + (nu7 - blossom) * (25_200_000 / 1_680_000)
+                + (height.min(nu7_1) - nu7) * (25_200_000 / 5_040_000)
+                + (height - nu7_1).max(0) * (25_200_000 / 6_300_000);
+            u32::try_from(numerator / 25_200_000).expect("the halving index fits in u32")
+        };
+
+        // ZIP 223's `ScheduledBlockSubsidy(height)` from NU7: MaxBlockSubsidy
+        // divided by BlossomPoWTargetSpacingRatio, NU7PoWTargetSpacingRatio, and
+        // 2^Halving(height), and by a further 5/4 from NU7.1.
+        let zip_subsidy = |height: Height| -> i64 {
+            let divisor = 2 * 3 * (1_i64 << zip_halving(height));
+            if height.0 < nu7_1 {
+                1_250_000_000 / divisor
+            } else {
+                1_250_000_000 * 4 / (divisor * 5)
+            }
+        };
+
+        let nu7_1_height = Height(nu7_1);
+        let mut heights = vec![
+            (nu7_1_height - 1).expect("NU7.1 is above genesis"),
+            nu7_1_height,
+            (nu7_1_height + 1).expect("the height is valid"),
+        ];
+        let mut halving_heights = Vec::new();
+        for halving_index in 3..=5 {
+            let halving_height =
+                height_for_halving(halving_index, &network).expect("the halving has a height");
+            let before_halving = (halving_height - 1).expect("the halving is above genesis");
+            assert_eq!(halving_index, zip_halving(halving_height));
+            assert_eq!(halving_index - 1, zip_halving(before_halving));
+            heights.extend([before_halving, halving_height]);
+            halving_heights.push(halving_height);
+        }
+        assert!(
+            nu7_1_height < halving_heights[0],
+            "the third halving comes after NU7.1"
+        );
+
+        // After NU7.1, each halving is one TwentySecondHalvingInterval later.
+        for pair in halving_heights.windows(2) {
+            assert_eq!(6_300_000, pair[1] - pair[0]);
+        }
+
+        // Between consecutive checked heights the subsidy only changes at the
+        // later one, so the issued supply grows by whole runs of its subsidy.
+        let issued = |height: Height| -> Result<i64, Report> {
+            Ok(i64::from(expected_issued_supply(height, &network)?))
+        };
+        let mut previous = (nu7_1_height - 2).expect("NU7.1 is above genesis");
+        let mut expected_issued = issued(previous)?;
+        for height in heights {
+            let subsidy = zip_subsidy(height);
+            assert_eq!(
+                zip_halving(height),
+                halving(height, &network),
+                "halving at {height:?} with NU7.1 at {nu7_1}",
+            );
+            assert_eq!(
+                subsidy,
+                i64::from(halving_block_subsidy(height, &network)?),
+                "subsidy at {height:?} with NU7.1 at {nu7_1}",
+            );
+
+            expected_issued += (height - previous) * subsidy;
+            assert_eq!(
+                expected_issued,
+                issued(height)?,
+                "issued supply at {height:?} with NU7.1 at {nu7_1}",
+            );
+            previous = height;
+        }
+    }
+
+    Ok(())
+}
+
 /// Returns the default Testnet parameters with NU7 at `nu7`.
 fn testnet_with_nu7(nu7: Option<u32>) -> testnet::ParametersBuilder {
     let mut activation_heights: ConfiguredActivationHeights = Network::new_default_testnet()

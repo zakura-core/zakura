@@ -1469,6 +1469,35 @@ The plan runs three deals:
    copies go latest `push_arrival` first; a part nobody pushes counts as latest.
    The neighbours go closest first, by their seed arrival.
 
+A proposer MAY run deal-1 source first, an experimental policy that the
+`proposer_source_first_push` setting enables. Its flags stay within the bounds
+above, so receivers need no change and nodes with either policy interoperate.
+In this policy, deal-1 pushes only the non-padding source parts, and `real` in
+the cap counts only those. deal-1 then gives all of a stripe's parity parts,
+with the push flag only, to one neighbour: the one with the fewest pushed seeds
+of the stripe, then the earliest seed arrival. deal-2 and deal-3 run
+unchanged, so bpv1-67 still holds.
+
+The policy serves the all-systematic fast path (decision-10). A node stops at
+its `k`-th part of a stripe: it sends `StripeDone` and drops later parts as
+surplus. Under the default deal-1, holders push all `n` parts in no fixed
+order, so a node's first `k` parts are all source parts with probability
+`1 / C(n, k)`, close to zero. Under the source-first policy, a node that holds
+no parity seed receives only source parts by push. Its `k`-th part completes
+the source set, and the stripe assembles without a decode. The neighbour that
+holds the parity decodes. Holders also push `n - k` fewer parts of each stripe
+to each peer.
+
+The policy gives up the withholding margin. Under the default deal-1, any
+`floor((n - k) / cap)` holders can withhold and the others still push `k`
+parts. Under the source-first policy, one holder that withholds or runs late
+leaves the stripe short at every node it serves. Such a node pulls once its
+pending push turns late. It pulls the withheld source part from a node that
+regenerated it, or a parity part, which costs it a decode. Pushing `δ` parity parts of each stripe would restore a margin of
+`floor(δ / cap)` holders, but a node's first `k` of `k + δ` pushed parts are
+all source parts with probability only `1 / C(k + δ, δ)`, which is
+`1 / (k + 1)` for `δ = 1`. The policy therefore pushes no parity.
+
 A direct copy carries the push flag only, so it never starts a second holder
 push. A direct copy can cross the holder push of the same part; the receiver
 drops the second copy as surplus.

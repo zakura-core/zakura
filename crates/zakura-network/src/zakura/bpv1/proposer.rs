@@ -46,6 +46,9 @@ pub struct ProposerConfig {
     pub local_node: NodeId,
     /// Permit the experimental deal-3 scheduler to queue direct copies.
     pub direct_copies: bool,
+    /// Push only the source parts in deal-1, and seed each stripe's parity
+    /// to one neighbour with the push flag only ([`seed_plan`]).
+    pub source_first_push: bool,
 }
 
 impl ProposerConfig {
@@ -55,6 +58,7 @@ impl ProposerConfig {
             chain_id,
             local_node,
             direct_copies: false,
+            source_first_push: false,
         }
     }
 }
@@ -438,6 +442,7 @@ impl ProposerState {
                     &peers,
                     &paths,
                     self.config.direct_copies,
+                    self.config.source_first_push,
                 );
                 step.events.push(ProposerEvent::Solved { block_id });
                 for holder in &plan.holders {
@@ -515,7 +520,8 @@ impl ProposerState {
 /// Which deal of the seed plan queued a seed.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum SeedDeal {
-    /// deal-1: every part once, pushed unless every neighbour is at its cap.
+    /// deal-1: every part once, pushed unless every neighbour is at its cap
+    /// or the part is parity under `source_first_push`.
     One,
     /// deal-2: cover copies so the loss of one neighbour costs parity only.
     Two,
@@ -666,6 +672,14 @@ impl Share {
 ///   padding). A part left once every neighbour is at its cap goes to the
 ///   earliest seed arrival as an other seed; that happens only with fewer
 ///   than `ceil(real / (n − k))` eligible neighbours.
+///
+///   With `source_first_push`, deal-1 pushes only the source parts, and
+///   `real` counts only the stripe's non-padding source parts. All of a
+///   stripe's parity parts then go as other seeds to one neighbour: the one
+///   with the fewest pushed seeds of the stripe, then the earliest seed
+///   arrival. A node whose holders all push reaches `k` with source parts
+///   only and skips the decode (decision-10). One withholding holder leaves
+///   its stripe short, and the nodes it serves must pull.
 /// - deal-2 copies a neighbour's parts to the next-earliest neighbour as
 ///   other seeds while losing it would leave a stripe below `k` distinct
 ///   parts at the others (bpv1-67). Padding counts as held.
@@ -682,6 +696,7 @@ pub fn seed_plan(
     peers: &[NodeId],
     paths: &PeerPaths,
     direct_copies: bool,
+    source_first_push: bool,
 ) -> SeedPlan {
     let mut unique: Vec<NodeId> = Vec::with_capacity(peers.len());
     for &peer in peers {
@@ -731,18 +746,23 @@ pub fn seed_plan(
             .map(|(at, _)| at)
     };
 
-    // deal-1: every part once, pushed by the holder whose push finishes
-    // first, each holder within its even share of a stripe.
+    // deal-1: every part once. The holder whose push finishes first pushes
+    // each part of the pushed set, each holder within its even share of a
+    // stripe. With `source_first_push` the pushed set is the source parts,
+    // and the parity goes out after them, unpushed.
     let parity = n - k;
-    let mut real_in: HashMap<u32, u32> = HashMap::new();
-    for &index in &parts {
-        *real_in.entry(stripe_of(index)).or_insert(0) += 1;
+    let (to_push, unpushed): (Vec<u32>, Vec<u32>) = parts.iter().partition(|&&index| {
+        !source_first_push || coding.split_index(index).is_some_and(|(_, slot)| slot < k)
+    });
+    let mut push_in: HashMap<u32, u32> = HashMap::new();
+    for &index in &to_push {
+        *push_in.entry(stripe_of(index)).or_insert(0) += 1;
     }
     // Past u32::MAX neighbours the share is one part either way.
     let eligible_count = u32::try_from(shares.len()).unwrap_or(u32::MAX);
     let cap = |stripe: u32| {
         parity.min(
-            real_in
+            push_in
                 .get(&stripe)
                 .copied()
                 .unwrap_or(0)
@@ -751,7 +771,7 @@ pub fn seed_plan(
     };
     // Each pushed part's holder, and the holder's pushed bytes through it.
     let mut pushed_by: HashMap<u32, (usize, u64)> = HashMap::new();
-    for &index in &parts {
+    for &index in &to_push {
         let stripe = stripe_of(index);
         let bytes = bytes_of(index);
         let holder = shares
@@ -786,6 +806,40 @@ pub fn seed_plan(
             pushed,
             deal: SeedDeal::One,
         });
+    }
+    // The rest of deal-1 with `source_first_push`: each stripe's parity to
+    // one neighbour, so few nodes hold parity before their last source part.
+    for stripe in 0..coding.stripes {
+        let parity_parts: Vec<u32> = unpushed
+            .iter()
+            .copied()
+            .filter(|&index| stripe_of(index) == stripe)
+            .collect();
+        if parity_parts.is_empty() {
+            continue;
+        }
+        let bytes: u64 = parity_parts.iter().map(|&index| bytes_of(index)).sum();
+        let at = shares
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, share)| {
+                (
+                    Share::count(&share.pushed_in, stripe),
+                    paths.seed_time(&share.peer, share.bytes.saturating_add(bytes)),
+                    *share.peer.as_bytes(),
+                )
+            })
+            .map(|(at, _)| at)
+            .expect("at least one neighbour is eligible");
+        for index in parity_parts {
+            shares[at].give(coding, index, false);
+            plan.covering.push(PlannedSeed {
+                peer: shares[at].peer,
+                index,
+                pushed: false,
+                deal: SeedDeal::One,
+            });
+        }
     }
 
     // deal-2: survive the loss of any one neighbour (bpv1-67).

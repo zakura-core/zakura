@@ -1867,3 +1867,48 @@ async fn byte_gauges_follow_work_and_input_owners() {
     drop(routine);
     assert_eq!(check(&[], "routine drop"), (0, 0));
 }
+
+#[tokio::test]
+async fn genesis_request_respects_advertised_inflight_limit() {
+    let first = mainnet_block(&zakura_test::vectors::BLOCK_MAINNET_1_BYTES);
+    let genesis_fetch =
+        super::super::GenesisFetch::for_network(&zakura_chain::parameters::Network::Mainnet);
+    let (routine, mut outbound, _bodies, _work, _fence) = requester_routine(first.hash());
+    let mut routine = routine.with_genesis_fetch(Some(genesis_fetch.handle()), None);
+    deliver(&mut routine, BlockSyncMessage::Status(inflight_limit(1))).await;
+
+    // Height 1 takes the peer's single advertised inflight slot.
+    routine.try_fill();
+    assert_eq!(
+        BlockSyncMessage::decode_frame(next_sent(&mut outbound).await).unwrap(),
+        BlockSyncMessage::GetBlocks {
+            start_height: block::Height(1),
+            count: 1,
+        }
+    );
+
+    // With the inflight slot full, `drive_genesis` must not exceed max_inflight_requests.
+    routine.drive_genesis(Instant::now());
+    assert!(
+        outbound.try_recv().is_err(),
+        "genesis must not exceed the peer's advertised max_inflight_requests"
+    );
+
+    // Once height 1 ends, the inflight slot opens and genesis is requested.
+    deliver(
+        &mut routine,
+        BlockSyncMessage::RangeUnavailable {
+            start_height: block::Height(1),
+            count: 1,
+        },
+    )
+    .await;
+    routine.drive_genesis(Instant::now());
+    assert_eq!(
+        BlockSyncMessage::decode_frame(next_sent(&mut outbound).await).unwrap(),
+        BlockSyncMessage::GetBlocks {
+            start_height: block::Height(0),
+            count: 1,
+        }
+    );
+}

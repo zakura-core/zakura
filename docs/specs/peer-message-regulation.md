@@ -998,16 +998,26 @@ bodies when first-received mining chooses a different equal-work tip. The respon
 first unavailable selected body rather than substituting a body from another branch at that height.
 
 A node whose state lacks genesis requests it with `GetBlocks { start_height: 0, count: 1 }`.
-It expects the network's genesis hash at height 0, so the identity check below refuses any other
-block before the node decodes its transactions. While the node waits for genesis, each session
-sends this request once, after the peer's `Status`. The node keeps the first block that passes
-the body checks and drops later ones. A session whose request fails does not send it again. The
-request fails when the peer ends the range without genesis, misses block sync's request timeout,
-or sends another block or a bad body; the last two also end the session. Another session or a
-reconnect asks again. Every 30 s without genesis, and after the node's own commit of the genesis
-block fails, every open session sends the request once more, so a peer that lacked genesis earlier
-is asked again. Scheduled ranges start above the verified tip, so they never include
-height 0. The receiver serves height 0 like any other height.
+It expects the network's genesis hash at height 0, and on networks with a fixed protocol genesis
+block (1,692 bytes on Mainnet and default Testnet; 382 bytes on Regtest) it caps the reservation's
+body-byte limit to that exact size (custom configured testnets fall back to `MAX_BLOCK_BYTES`),
+skipping peers whose advertised `max_response_bytes` cannot fit it. Frames above the reservation
+cap fail transport precheck before payload allocation, and bodies above the body-byte limit fail
+before transaction decode. Because the Zakura handshake already authenticates `chain_id`, height 0
+has no competing forks: when `GetBlocks { start_height: 0, count: 1 }` is the only live range, a
+block whose header does not hash to the genesis hash returns `Disconnect` (`bsync-close-19`) rather
+than a neutral fork reset. While the node waits for genesis, each session sends this request once
+per round, after the peer's `Status`, obeying the peer's advertised inflight limit and skipping
+while an earlier height-0 reservation is still retiring. Genesis bodies decode under a bounded
+node-wide decode concurrency limit while pausing the ending retirement clock. Even a late genesis
+body arriving after `request_timeout` is still validated (disconnecting on malformed bodies, wrong
+coinbase height, or mismatched transactions) and delivered if the fetch is still armed. The node
+keeps the first valid block per round and drops later ones; if consensus verification proves the
+delivered body tampered or invalid, the node disconnects the delivering supplier (`bsync-close-18`)
+and asks again immediately. A mid-request stream failure counts as a no-progress stall. Every 30 s
+without genesis, and after a retryable local commit failure, every open session sends the request
+once more, so a peer that lacked genesis earlier is asked again. Scheduled ranges start above the
+verified tip, so they never include height 0. The receiver serves height 0 like any other height.
 
 Repeated unavailable-range requests still consume lookup work. The receiver MUST bound that work
 even when responses are small and output backpressure does not engage. Continuous requests MUST
@@ -1035,9 +1045,11 @@ and terminal response match exactly one range despite version 2's missing reques
   [`block::check`][block-check].
 
 The receiver matches a `Block` by hashing its header and comparing that hash with the committed
-header hashes expected by live ranges. A block that does not match the next expected hash of exactly
-one live range MUST retire the connection as a local incompatibility, without a peer-fault report or
-penalty. Height-only requests do not commit the publisher to the requester's chain. The receiver
+header hashes expected by live ranges. For heights above genesis, a block that does not match the
+next expected hash of exactly one live range MUST retire the session as a local incompatibility,
+without a peer-fault report or penalty, because height-only requests do not commit the publisher to
+the requester's branch. When a height-0 genesis request is the only live range, a mismatched header
+returns `Disconnect` (`bsync-close-19`) because the handshake already fixed the chain's genesis. The receiver
 MUST retain the exchange fences until connection cleanup and requeue unreceived work. Local waits
 for decode or sequencer capacity MUST pause the ending deadline. After a range's last body, its
 ending deadline MUST first allow the floor-rate transfer time of the bodies that ready-order output

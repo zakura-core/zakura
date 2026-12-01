@@ -470,9 +470,6 @@ impl PeerRoutine {
             zakura_rt::pin!(timeout);
             let outbound_queue_poll = time::sleep(OUTBOUND_FULL_POLL_INTERVAL);
             zakura_rt::pin!(outbound_queue_poll);
-            let genesis_deadline = self.genesis_deadline();
-            let genesis_sleep = time::sleep_until(genesis_deadline.unwrap_or_else(Instant::now));
-            zakura_rt::pin!(genesis_sleep);
 
             // The routine's snapshot, once per iteration, after the deadlines
             // and the fill above have reserved or released request bytes. The
@@ -521,7 +518,6 @@ impl PeerRoutine {
                 entry = request_pool.entry(), if self.state.request_pool_waiting => { drop(entry); }
                 _ = bbr_trace_ticks.tick() => self.trace_bbr_sample(),
                 _ = &mut outbound_queue_poll, if !outbound_queue_has_capacity => {}
-                _ = &mut genesis_sleep, if genesis_deadline.is_some() => {}
                 // Arming wakes the routine, so a peer that already sent its
                 // `Status` gets the genesis request at once.
                 () = self.genesis.follow_fetch() => {}
@@ -579,7 +575,7 @@ impl PeerRoutine {
         }
         let height = match authorization {
             Authorization::Block(super::genesis::GENESIS_HEIGHT) => {
-                return self.handle_genesis_body(frame.payload);
+                return self.handle_genesis_body(frame.payload).await;
             }
             Authorization::Block(height) => height,
             Authorization::Status(status) => {
@@ -685,35 +681,53 @@ impl PeerRoutine {
     ) -> Result<(Arc<block::Block>, super::wire::DecodedBlockPayload), SinkReject> {
         let (block, raw_payload) = match super::wire::decode_block_payload(payload) {
             Ok(decoded) => decoded,
-            Err(error) => {
-                // A malformed body is `MalformedMessage` misbehavior AND a fatal
-                // protocol reject for the whole connection. Report via the shared
-                // channel, then reject; the report is best-effort and never blocks.
-                let protocol_error =
-                    std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string());
-                tracing::debug!(peer = ?self.io.peer, ?error, "malformed Zakura block-sync frame");
-                let _ = self
-                    .io
-                    .routine_to_reactor
-                    .try_send(RoutineToReactor::Misbehavior {
-                        peer: self.io.peer.clone(),
-                        reason: BlockSyncMisbehavior::MalformedMessage,
-                    });
-                return Err(SinkReject::protocol(
-                    CloseRow::BSYNC_CLOSE_15,
-                    protocol_error,
-                ));
-            }
+            Err(error) => return Err(self.reject_malformed_block(error)),
         };
+        self.check_authorized_block(&block, height)?;
+        Ok((block, raw_payload))
+    }
+
+    /// Decode and check a genesis body without retaining a `DecodedBlockPayload`
+    /// copy.
+    fn decode_authorized_genesis_body(
+        &self,
+        payload: &[u8],
+    ) -> Result<Arc<block::Block>, SinkReject> {
+        let block = super::wire::decode_block(payload)
+            .map_err(|error| self.reject_malformed_block(error))?;
+        self.check_authorized_block(&block, super::genesis::GENESIS_HEIGHT)?;
+        Ok(block)
+    }
+
+    fn reject_malformed_block(&self, error: super::BlockSyncWireError) -> SinkReject {
+        // A malformed body is `MalformedMessage` misbehavior AND a fatal
+        // protocol reject for the whole connection. Report via the shared
+        // channel, then reject; the report is best-effort and never blocks.
+        let protocol_error =
+            std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string());
+        tracing::debug!(peer = ?self.io.peer, ?error, "malformed Zakura block-sync frame");
+        let _ = self
+            .io
+            .routine_to_reactor
+            .try_send(RoutineToReactor::Misbehavior {
+                peer: self.io.peer.clone(),
+                reason: BlockSyncMisbehavior::MalformedMessage,
+            });
+        SinkReject::protocol(CloseRow::BSYNC_CLOSE_15, protocol_error)
+    }
+
+    fn check_authorized_block(
+        &self,
+        block: &block::Block,
+        height: block::Height,
+    ) -> Result<(), SinkReject> {
         self.trace_message_received("block");
-        match check_frame_body(&block, height) {
-            Ok(()) => {}
-            Err(FrameBodyReject::CoinbaseHeight) => {
-                return Err(SinkReject::protocol(
-                    CloseRow::BSYNC_CLOSE_16,
-                    "authorized block has a different coinbase height",
-                ));
-            }
+        match check_frame_body(block, height) {
+            Ok(()) => Ok(()),
+            Err(FrameBodyReject::CoinbaseHeight) => Err(SinkReject::protocol(
+                CloseRow::BSYNC_CLOSE_16,
+                "authorized block has a different coinbase height",
+            )),
             Err(FrameBodyReject::Transactions) => {
                 let _ = self
                     .io
@@ -722,13 +736,12 @@ impl PeerRoutine {
                         peer: self.io.peer.clone(),
                         reason: BlockSyncMisbehavior::InvalidBlock,
                     });
-                return Err(SinkReject::protocol(
+                Err(SinkReject::protocol(
                     CloseRow::BSYNC_CLOSE_17,
                     "authorized block's transactions do not match its header",
-                ));
+                ))
             }
         }
-        Ok((block, raw_payload))
     }
 
     /// Return only unreceived work still owned by this routine. A body already
@@ -865,6 +878,7 @@ impl PeerRoutine {
                 .io
                 .requester
                 .retirement_deadline(self.config.effective_liveness_timeout()),
+            genesis_deadline: self.genesis_deadline(),
             floor_watchdog_avoid,
             body_retry_avoid,
             retry_filter: retry_filter_deadline,
@@ -1007,7 +1021,10 @@ impl PeerRoutine {
         // for capacity. It must remain neutral when the failed stream retires.
         self.on_view_changed();
         self.gc_skipped_outstanding();
-        let Some(error) = self.state.stream_failure_stall(failure) else {
+        let Some(error) = self
+            .state
+            .stream_failure_stall(failure, self.genesis_request_live())
+        else {
             return Ok(());
         };
         self.no_progress_stall(now, error)

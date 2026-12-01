@@ -157,6 +157,24 @@ impl Requester {
         self.reservations.len()
     }
 
+    /// Whether a range starting at `start` is currently live (including an
+    /// abandoned or fully received range still awaiting its ending).
+    pub(super) fn has_live_range(&self, start: Height) -> bool {
+        self.ranges.contains_key(&start)
+    }
+
+    /// Whether the single-block genesis request (`Height(0)`, count 1) is the
+    /// only live range. On a `chain_id`-authenticated connection, height 0 has
+    /// no forks, so a mismatched header is a protocol fault rather than a fork
+    /// incompatibility.
+    pub(super) fn only_genesis_live(&self) -> bool {
+        self.ranges.len() == 1
+            && self
+                .ranges
+                .get(&Height(0))
+                .is_some_and(|pending| pending.range.count() == 1)
+    }
+
     pub(super) fn at_capacity(&self) -> bool {
         self.len() >= self.capacity
     }
@@ -240,7 +258,10 @@ impl Requester {
     /// already validated header chain, in ascending height order. The request
     /// must also fit the peer's advertised block count and download window.
     /// `max_body_bytes` must equal the peer's advertised, clamped response-byte
-    /// limit when issuing this request, not a smaller local download budget.
+    /// limit when issuing this request, not a smaller local download budget,
+    /// except for the height-0 genesis request, which may clamp to the
+    /// network's known genesis block size because no conformant peer can serve a
+    /// larger valid genesis block on that chain.
     /// On a failed publication call `retract`; after publication use `abandon`.
     pub(super) fn reserve(
         &mut self,

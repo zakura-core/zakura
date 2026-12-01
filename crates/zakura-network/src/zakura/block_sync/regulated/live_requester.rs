@@ -206,6 +206,11 @@ impl LiveRequester {
         self.shared.lock().blocks_retry(height)
     }
 
+    /// Whether a live exchange (including one retiring) currently starts at `start`.
+    pub(crate) fn has_live_range(&self, start: block::Height) -> bool {
+        self.shared.lock().has_live_range(start)
+    }
+
     pub(crate) fn open(&self) -> Option<Exchange> {
         self.fence.open()
     }
@@ -272,12 +277,18 @@ impl LiveRequester {
                 })?;
             let header = block::Header::zcash_deserialize_from_slice(&mut &frame.payload[1..])
                 .map_err(|error| SinkReject::protocol(CloseRow::BSYNC_CLOSE_13, error))?;
-            let result = self
-                .shared
-                .lock()
-                .claim_block(header.hash(), frame.payload.len());
+            let (result, only_genesis) = {
+                let mut requester = self.shared.lock();
+                let result = requester.claim_block(header.hash(), frame.payload.len());
+                let only_genesis = requester.only_genesis_live();
+                (result, only_genesis)
+            };
             return match result {
                 Ok((height, _)) => Ok(Authorization::Block(height)),
+                Err(ResponseError::Identity) if only_genesis => Err(SinkReject::protocol(
+                    CloseRow::BSYNC_CLOSE_19,
+                    ResponseError::Identity,
+                )),
                 Err(ResponseError::Identity) => {
                     self.fence.retire();
                     Ok(Authorization::IncompatibleHeader)
@@ -554,5 +565,78 @@ mod tests {
         assert_eq!(pool.held(), 2, "the reader still owns its reservations");
         drop(reader);
         assert_eq!(pool.held(), 0);
+    }
+
+    /// When the height-0 genesis request is the only live range, a mismatched
+    /// header returns `BSYNC_CLOSE_19` (protocol fault). When another height is
+    /// also live, it keeps the neutral `IncompatibleHeader` fork path.
+    #[test]
+    fn wrong_header_for_only_genesis_range_returns_bsync_close_19() {
+        use zakura_chain::serialization::ZcashSerialize;
+
+        let mainnet = zakura_test::vectors::BLOCK_MAINNET_GENESIS_BYTES.as_slice();
+        let regtest = zakura_chain::block::genesis::regtest_genesis_block()
+            .zcash_serialize_to_vec()
+            .expect("regtest genesis serializes");
+        let wrong_frame = Frame {
+            message_type: u16::from(MSG_BS_BLOCK),
+            flags: 0,
+            payload: std::iter::once(MSG_BS_BLOCK).chain(regtest).collect(),
+        };
+        let genesis_hash = zakura_chain::parameters::Network::Mainnet.genesis_hash();
+        let max_bytes = u32::try_from(mainnet.len()).unwrap();
+
+        let make_requester = |include_height_one: bool| {
+            let pool = ReservationPool::new(4).unwrap();
+            let fence = WriterFence::new(CancellationToken::new());
+            let (sender, _recv) = framed_channel(1);
+            let requester = LiveRequester {
+                shared: Arc::new(Shared {
+                    requester: Mutex::new(Requester::new(4)),
+                    _session: sender,
+                }),
+                pool: pool.clone(),
+                fence,
+                stall: StallClose::new(CancellationToken::new(), CloseCause::default()),
+                transport_admits: false,
+            };
+            let w0 = requester
+                .reserve(
+                    block::Height(0),
+                    &[genesis_hash],
+                    max_bytes,
+                    pool.try_entry().unwrap(),
+                    requester.open().unwrap(),
+                )
+                .unwrap();
+            assert!(w0.publish(|| {}));
+            assert!(w0.try_start(|| true));
+            if include_height_one {
+                let w1 = requester
+                    .reserve(
+                        block::Height(1),
+                        &[block::Hash([9; 32])],
+                        2_000_000,
+                        pool.try_entry().unwrap(),
+                        requester.open().unwrap(),
+                    )
+                    .unwrap();
+                assert!(w1.publish(|| {}));
+                assert!(w1.try_start(|| true));
+            }
+            requester
+        };
+
+        let only_genesis = make_requester(false);
+        assert!(matches!(
+            only_genesis.authorize(&wrong_frame),
+            Err(SinkReject::Protocol(CloseRow::BSYNC_CLOSE_19, _))
+        ));
+
+        let mixed = make_requester(true);
+        assert!(matches!(
+            mixed.authorize(&wrong_frame),
+            Ok(Authorization::IncompatibleHeader)
+        ));
     }
 }

@@ -130,6 +130,8 @@ impl ExpiredRequests {
 pub(in super::super) struct SharedDeadlines {
     /// When the live requester abandons an exchange that still owes its ending.
     pub(in super::super) requester_retirement: Option<Instant>,
+    /// When an unanswered native genesis request expires.
+    pub(in super::super) genesis_deadline: Option<Instant>,
     /// When the floor watchdog stops excluding this peer from a height.
     pub(in super::super) floor_watchdog_avoid: Option<Instant>,
     /// When a body retry alarm stops excluding this peer from a body.
@@ -548,6 +550,7 @@ impl PeerState {
             self.window
                 .block_liveness_deadline_owing(shared.authorized_body_bytes),
             shared.requester_retirement,
+            shared.genesis_deadline,
             self.retry_avoid_expiry(),
             shared.floor_watchdog_avoid,
             shared.body_retry_avoid,

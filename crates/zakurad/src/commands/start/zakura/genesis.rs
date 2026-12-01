@@ -62,7 +62,7 @@ where
             ?genesis_hash,
             "requesting the genesis block from native peers"
         );
-        let Ok(block) = tokio::time::timeout(GENESIS_FETCH_ROUND, fetch.fetch().boxed()).await
+        let Ok(delivered) = tokio::time::timeout(GENESIS_FETCH_ROUND, fetch.fetch().boxed()).await
         else {
             info!(
                 ?genesis_hash,
@@ -71,15 +71,16 @@ where
             fetch.ask_again();
             continue;
         };
-        if block.hash() != genesis_hash {
+        if delivered.block().hash() != genesis_hash {
             warn!(
-                fetched = ?block.hash(),
+                fetched = ?delivered.block().hash(),
                 ?genesis_hash,
-                "native genesis fetch returned another block, fetching it again"
+                "native genesis fetch returned another block, disconnecting supplier and fetching again"
             );
-            tokio::time::sleep(GENESIS_REFETCH_DELAY).await;
+            delivered.reject_tampered();
             continue;
         }
+        let block = delivered.block().clone();
         let commit = verifier
             .clone()
             .oneshot(zakura_consensus::Request::Commit(block.into()));
@@ -88,10 +89,34 @@ where
                 info!(?hash, "committed the genesis block from a native peer");
                 continue;
             }
-            Ok(Err(error)) => warn!(
-                ?error,
-                "the genesis block from a native peer did not commit, fetching it again"
-            ),
+            Ok(Err(error)) => {
+                use zakura_header_chain::BodyVerificationClass;
+
+                match super::block_verify_error_class(&error) {
+                    BodyVerificationClass::Duplicate => continue,
+                    BodyVerificationClass::PayloadMismatch(kind) if kind.proves_tampered_body() => {
+                        warn!(
+                            ?error,
+                            "a native peer served a tampered genesis body, disconnecting supplier"
+                        );
+                        delivered.reject_tampered();
+                        continue;
+                    }
+                    BodyVerificationClass::ConsensusInvalid(_) => {
+                        warn!(
+                            ?error,
+                            "a native peer served a consensus-invalid genesis body, disconnecting supplier"
+                        );
+                        delivered.reject_tampered();
+                        continue;
+                    }
+                    BodyVerificationClass::PayloadMismatch(_)
+                    | BodyVerificationClass::Retryable(_) => warn!(
+                        ?error,
+                        "the genesis block from a native peer did not commit, fetching it again"
+                    ),
+                }
+            }
             Err(_) => warn!(
                 timeout = ?GENESIS_COMMIT_TIMEOUT,
                 "committing the genesis block from a native peer timed out, fetching it again"
@@ -214,12 +239,10 @@ mod tests {
 
     #[tokio::test]
     async fn the_fetched_genesis_is_committed_once() {
+        let network = Network::new_regtest(Default::default());
         let genesis = regtest_genesis_block();
-        assert_eq!(
-            genesis.hash(),
-            Network::new_regtest(Default::default()).genesis_hash()
-        );
-        let fetch = GenesisFetch::new(genesis.hash());
+        assert_eq!(genesis.hash(), network.genesis_hash());
+        let fetch = GenesisFetch::for_network(&network);
         let peer = fetch.handle();
         let committed = Arc::new(Mutex::new(Vec::new()));
         let (verifier, _) = verifier(0, committed.clone());
@@ -241,8 +264,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_failed_commit_waits_before_fetching_again() {
+        let network = Network::new_regtest(Default::default());
         let genesis = regtest_genesis_block();
-        let fetch = GenesisFetch::new(genesis.hash());
+        let fetch = GenesisFetch::for_network(&network);
         let peer = fetch.handle();
         let committed = Arc::new(Mutex::new(Vec::new()));
         let (verifier, attempts) = verifier(1, committed.clone());
@@ -272,6 +296,67 @@ mod tests {
         assert!(
             peer.serve_as_peer(genesis.clone()),
             "a new round arms after the refetch delay"
+        );
+        tokio::time::timeout(Duration::from_secs(5), committing)
+            .await
+            .expect("the commit finishes")
+            .expect("the task does not panic")
+            .expect("the commit succeeds");
+        assert_eq!(*attempts.lock().unwrap(), 2);
+        assert_eq!(*committed.lock().unwrap(), vec![genesis.hash()]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_tampered_genesis_rejection_refetches_immediately_without_refetch_delay() {
+        let network = Network::new_regtest(Default::default());
+        let genesis = regtest_genesis_block();
+        let fetch = GenesisFetch::for_network(&network);
+        let peer = fetch.handle();
+        let committed = Arc::new(Mutex::new(Vec::new()));
+        let attempts = Arc::new(Mutex::new(0usize));
+        let verifier = service_fn({
+            let committed = committed.clone();
+            let attempts = attempts.clone();
+            move |request| {
+                let committed = committed.clone();
+                let attempts = attempts.clone();
+                async move {
+                    let zakura_consensus::Request::Commit(block) = request else {
+                        unreachable!("the genesis commit sends only Commit");
+                    };
+                    let mut attempts = attempts.lock().expect("lock is not poisoned");
+                    *attempts += 1;
+                    if *attempts == 1 {
+                        return Err::<block::Hash, zakura_consensus::BoxError>(
+                            zakura_consensus::VerifyBlockError::Block {
+                                source: zakura_consensus::BlockError::BadMerkleRoot {
+                                    actual: zakura_chain::block::merkle::Root([0; 32]),
+                                    expected: zakura_chain::block::merkle::Root([1; 32]),
+                                },
+                            }
+                            .into(),
+                        );
+                    }
+                    committed
+                        .lock()
+                        .expect("lock is not poisoned")
+                        .push(block.hash());
+                    Ok(block.hash())
+                }
+            }
+        });
+
+        let committing = tokio::spawn(commit_native_genesis(
+            fetch,
+            verifier,
+            read_state(committed.clone()),
+        ));
+        assert!(peer.serve_as_peer(genesis.clone()));
+        settle().await;
+        assert_eq!(*attempts.lock().unwrap(), 1);
+        assert!(
+            peer.serve_as_peer(genesis.clone()),
+            "a tampered body rejection arms the next round immediately without waiting GENESIS_REFETCH_DELAY"
         );
         tokio::time::timeout(Duration::from_secs(5), committing)
             .await

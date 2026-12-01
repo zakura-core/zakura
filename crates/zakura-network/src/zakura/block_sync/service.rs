@@ -1000,7 +1000,13 @@ impl Service for BlockSyncService {
                             wiring.trace,
                             wiring.decoded_pool.clone(),
                         )
-                        .with_genesis_fetch(wiring.genesis_fetch);
+                        .with_genesis_fetch(
+                            wiring.genesis_fetch,
+                            Some(super::genesis::GenesisSupplier::new(
+                                connection_cancel_token.clone(),
+                                close_cause.clone(),
+                            )),
+                        );
                         #[cfg(any(test, zakura_sim))]
                         let routine = routine.with_observer(wiring.observer);
                         zakura_rt::select! {

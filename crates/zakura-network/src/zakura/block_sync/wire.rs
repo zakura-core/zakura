@@ -256,7 +256,7 @@ pub fn decode_block_payload_for_test(
 }
 
 /// Decode a complete block after its type byte and reject trailing bytes.
-fn decode_block(payload: &[u8]) -> Result<Arc<block::Block>, BlockSyncWireError> {
+pub(super) fn decode_block(payload: &[u8]) -> Result<Arc<block::Block>, BlockSyncWireError> {
     if payload.first() != Some(&MSG_BS_BLOCK) {
         return Err(WireError::OutOfRange("a Block payload starts with its type").into());
     }

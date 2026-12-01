@@ -30,6 +30,13 @@ const MAINNET_TEMPORARY_ORCHARD_DISABLING_SOFT_FORK_HEIGHT: Height = Height(3_36
 // lands 3_500 blocks later.
 const TESTNET_TEMPORARY_ORCHARD_DISABLING_SOFT_FORK_HEIGHT: Height = Height(4_048_500);
 
+/// Exact serialized byte length of the Zcash Mainnet genesis block.
+const MAINNET_GENESIS_BLOCK_BYTES: u32 = 1_692;
+/// Exact serialized byte length of the default Zcash Testnet genesis block.
+const TESTNET_GENESIS_BLOCK_BYTES: u32 = 1_692;
+/// Exact serialized byte length of the default Zcash Regtest genesis block.
+const REGTEST_GENESIS_BLOCK_BYTES: u32 = 382;
+
 /// An enum describing the kind of network, whether it's the production mainnet or a testnet.
 // Note: The order of these variants is important for correct bincode (de)serialization
 //       of history trees in the db format.
@@ -209,6 +216,30 @@ impl Network {
         } else {
             false
         }
+    }
+
+    /// Exact serialized byte length of this network's genesis block when it is a
+    /// fixed protocol constant (Mainnet, default Testnet, or Regtest), or `None`
+    /// for custom configured testnets.
+    pub fn known_genesis_block_bytes(&self) -> Option<u32> {
+        match self {
+            Network::Mainnet => Some(MAINNET_GENESIS_BLOCK_BYTES),
+            Network::Testnet(params) if params.is_default_testnet() => {
+                Some(TESTNET_GENESIS_BLOCK_BYTES)
+            }
+            Network::Testnet(params) if params.is_regtest() => Some(REGTEST_GENESIS_BLOCK_BYTES),
+            Network::Testnet(_) => None,
+        }
+    }
+
+    /// Maximum serialized byte length of this network's genesis block: the exact
+    /// known size on Mainnet, default Testnet, and Regtest, or
+    /// [`block::MAX_BLOCK_BYTES`] on custom configured testnets.
+    pub fn genesis_block_max_bytes(&self) -> u32 {
+        self.known_genesis_block_bytes().unwrap_or(
+            // `MAX_BLOCK_BYTES` is 2,000,000, which fits losslessly in `u32`.
+            block::MAX_BLOCK_BYTES as u32,
+        )
     }
 
     /// Returns the [`NetworkKind`] for this network.

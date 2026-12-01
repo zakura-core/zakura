@@ -1513,3 +1513,35 @@ fn regtest_rejects_checkpoints_from_another_genesis() {
         Err(ParametersBuilderError::CheckpointGenesisMismatch)
     ));
 }
+
+#[test]
+fn known_genesis_block_bytes_match_serialized_genesis_blocks() {
+    use crate::serialization::ZcashSerialize;
+
+    assert_eq!(
+        Network::Mainnet.known_genesis_block_bytes(),
+        Some(u32::try_from(zakura_test::vectors::BLOCK_MAINNET_GENESIS_BYTES.len()).unwrap()),
+    );
+    assert_eq!(
+        Network::new_default_testnet().known_genesis_block_bytes(),
+        Some(u32::try_from(zakura_test::vectors::BLOCK_TESTNET_GENESIS_BYTES.len()).unwrap()),
+    );
+    let regtest_bytes = crate::block::genesis::regtest_genesis_block()
+        .zcash_serialize_to_vec()
+        .expect("regtest genesis serializes");
+    assert_eq!(
+        Network::new_regtest(Default::default()).known_genesis_block_bytes(),
+        Some(u32::try_from(regtest_bytes.len()).unwrap()),
+    );
+
+    let custom = testnet::Parameters::build()
+        .with_network_name("CustomGenesisSizeTest")
+        .unwrap()
+        .to_network()
+        .unwrap();
+    assert_eq!(custom.known_genesis_block_bytes(), None);
+    assert_eq!(
+        custom.genesis_block_max_bytes(),
+        u32::try_from(crate::block::MAX_BLOCK_BYTES).unwrap(),
+    );
+}

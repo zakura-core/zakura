@@ -86,12 +86,17 @@ impl PeerState {
 
     /// Why a failed stream stalls this session, or `None` when the session
     /// owes nothing. Request expiry can empty the window without disarming
-    /// liveness, so a pending no-progress deadline still counts.
+    /// liveness, so a pending no-progress deadline still counts, as does a live
+    /// unanswered genesis exchange.
     pub(in super::super) fn stream_failure_stall(
         &self,
         failure: OrderedStreamFailure,
+        genesis_live: bool,
     ) -> Option<&'static str> {
-        if self.window.outstanding.is_empty() && self.window.block_liveness_deadline().is_none() {
+        if !genesis_live
+            && self.window.outstanding.is_empty()
+            && self.window.block_liveness_deadline().is_none()
+        {
             return None;
         }
         Some(match failure {

@@ -64,10 +64,11 @@ pub(crate) struct Cubic {
     /// Start of the congestion-avoidance epoch, moved forward by each idle
     /// period so the epoch counts only time spent sending.
     epoch_start: Option<Instant>,
-    /// Bytes in flight as of the last send, ACK batch or loss.
-    in_flight: u64,
-    /// When the sender last sent a packet.
-    last_sent: Option<Instant>,
+    /// Send time of the newest packet ACKed in the current ACK batch.
+    newest_acked_sent: Option<Instant>,
+    /// Set when an ACK batch left nothing in flight: the send time of the
+    /// last packet before the idle period began.
+    idle_after: Option<Instant>,
     /// Window before the last reduction, in bytes.
     w_max: f64,
     /// Seconds the cubic function takes to grow back to `w_max`.
@@ -86,8 +87,8 @@ impl Cubic {
             ssthresh: u64::MAX,
             recovery_start: None,
             epoch_start: None,
-            in_flight: 0,
-            last_sent: None,
+            newest_acked_sent: None,
+            idle_after: None,
             w_max: 0.0,
             k: 0.0,
             w_est: 0.0,
@@ -142,6 +143,18 @@ impl Cubic {
     /// Handles `bytes` ACKed at `now` from packets sent at `sent`, with `rtt`
     /// the smoothed round-trip time.
     fn ack(&mut self, now: Instant, sent: Instant, bytes: u64, app_limited: bool, rtt: Duration) {
+        self.newest_acked_sent = self.newest_acked_sent.max(Some(sent));
+        // The first ACK after an idle period acknowledges a packet sent once
+        // the sender resumed. Shift the epoch by the gap between that send
+        // and the last one before the idle period, so the cubic function
+        // resumes where it paused (RFC 9438 §5.8). Linux's tcp_cubic shifts by
+        // the same gap. Only ACKed packets count: ACK-only packets never leave
+        // anything in flight.
+        if let Some(last_sent) = self.idle_after.take() {
+            if let Some(start) = self.epoch_start.as_mut() {
+                *start = (*start + sent.saturating_duration_since(last_sent)).min(now);
+            }
+        }
         if app_limited || self.in_recovery(sent) {
             return;
         }
@@ -191,19 +204,6 @@ impl Cubic {
 }
 
 impl Controller for Cubic {
-    fn on_sent(&mut self, now: Instant, bytes: u64, _last_packet_number: u64) {
-        // Sending with nothing in flight ends an idle period. Shift the epoch
-        // by the time since the last send so the cubic function resumes where
-        // it paused (RFC 9438 §5.8), as Linux's tcp_cubic does.
-        if self.in_flight == 0 {
-            if let (Some(start), Some(last_sent)) = (self.epoch_start.as_mut(), self.last_sent) {
-                *start = (*start + now.saturating_duration_since(last_sent)).min(now);
-            }
-        }
-        self.last_sent = Some(now);
-        self.in_flight = self.in_flight.saturating_add(bytes);
-    }
-
     fn on_ack(
         &mut self,
         now: Instant,
@@ -222,7 +222,10 @@ impl Controller for Cubic {
         _app_limited: bool,
         _largest_packet_num_acked: Option<u64>,
     ) {
-        self.in_flight = in_flight;
+        let newest_acked_sent = self.newest_acked_sent.take();
+        if in_flight == 0 {
+            self.idle_after = newest_acked_sent;
+        }
     }
 
     fn on_congestion_event(
@@ -230,9 +233,8 @@ impl Controller for Cubic {
         now: Instant,
         sent: Instant,
         is_persistent_congestion: bool,
-        lost_bytes: u64,
+        _lost_bytes: u64,
     ) {
-        self.in_flight = self.in_flight.saturating_sub(lost_bytes);
         if self.in_recovery(sent) {
             return;
         }
@@ -346,6 +348,21 @@ mod tests {
             "window grew from {before} to {} after an idle gap",
             cc.window()
         );
+    }
+
+    /// Packets that are never ACKed, such as ACK-only packets, don't hide an
+    /// idle period from the controller.
+    #[test]
+    fn unacked_sends_during_idle_do_not_hide_it() {
+        let t0 = Instant::now();
+        let mut cc = cubic(None);
+        lose(&mut cc, t0);
+        let t1 = round_trip(&mut cc, t0 + Duration::from_millis(1));
+        for i in 1..=25 {
+            cc.on_sent(t1 + Duration::from_secs(i), 50, 0);
+        }
+        round_trip(&mut cc, t1 + Duration::from_secs(25));
+        assert!(cc.window() < 155 * KIB, "window {}", cc.window());
     }
 
     /// Small sends that each drain before the next one leave the epoch where

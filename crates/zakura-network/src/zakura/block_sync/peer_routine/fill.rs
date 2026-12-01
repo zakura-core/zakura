@@ -144,6 +144,19 @@ pub(super) struct FillReport {
     pub(super) filtered_heights: usize,
     /// When to retry work that the retry filter returned, if it returned any.
     pub(super) retry_at: Option<Instant>,
+    /// Whether a floor probe deferred to a preferred carrier. Only a floor
+    /// ranking change can then hand this routine that work.
+    pub(super) floor_deferred: bool,
+}
+
+/// What a floor probe found.
+enum FloorProbe {
+    /// No pending height this peer serves in the floor-rescue window.
+    Empty,
+    /// A preferred carrier should serve the first such height.
+    Deferred,
+    /// This peer takes the floor lane from this height.
+    Take(block::Height),
 }
 
 /// Requester and transport capacity for one request, acquired before any work
@@ -215,6 +228,7 @@ impl PeerRoutine {
             sent: 0,
             filtered_heights: 0,
             retry_at: None,
+            floor_deferred: false,
         };
         let request_sender = self.io.session.request_sender();
         report.stop = loop {
@@ -255,7 +269,7 @@ impl PeerRoutine {
         let TakenWork {
             download_floor,
             mut request,
-        } = self.select_work(&limits, request_id, now)?;
+        } = self.select_work(&limits, request_id, now, &mut report.floor_deferred)?;
         // Retry filter: keep the first allowed contiguous run.
         self.filter_retry(&mut request, now, report)?;
         self.trace_work_taken(
@@ -353,7 +367,8 @@ impl PeerRoutine {
     }
 
     /// Take one contiguous run for `request_id`: the floor lane first, then the
-    /// above-floor lane.
+    /// above-floor lane. Sets `floor_deferred` if the floor lane deferred to a
+    /// preferred carrier.
     ///
     /// Both lanes plan against one admission snapshot, so they decide against
     /// the same memory picture.
@@ -362,10 +377,18 @@ impl PeerRoutine {
         limits: &FillLimits,
         request_id: NonZeroU64,
         now: Instant,
+        floor_deferred: &mut bool,
     ) -> Result<TakenWork, FillStop> {
         let view = *self.io.sequencer_view.borrow();
         let snapshot = self.io.admission_snapshot(&view);
-        let floor_start = self.probe_floor(limits, view.download_floor, now);
+        let floor_start = match self.probe_floor(limits, view.download_floor, now) {
+            FloorProbe::Empty => None,
+            FloorProbe::Deferred => {
+                *floor_deferred = true;
+                None
+            }
+            FloorProbe::Take(start) => Some(start),
+        };
         self.take_selected(limits, request_id, snapshot, floor_start)
     }
 
@@ -416,19 +439,26 @@ impl PeerRoutine {
         limits: &FillLimits,
         download_floor: block::Height,
         now: Instant,
-    ) -> Option<block::Height> {
+    ) -> FloorProbe {
         let floor_high = floor_rescue_high(download_floor);
-        let start = self
+        let Some(start) = self
             .io
             .work
-            .first_pending_in_range(limits.servable_low, limits.servable_high.min(floor_high))?;
+            .first_pending_in_range(limits.servable_low, limits.servable_high.min(floor_high))
+        else {
+            return FloorProbe::Empty;
+        };
         let deferred = self.io.registry.floor_has_preferred_unsaturated_server(
             start,
             &self.io.peer,
             self.state.window.bbr_rtprop_ms(now),
             limits.floor_bypass_only,
         );
-        (!deferred).then_some(start)
+        if deferred {
+            FloorProbe::Deferred
+        } else {
+            FloorProbe::Take(start)
+        }
     }
 
     /// Peer-local retry bias: if the contiguous chunk we just took leads with

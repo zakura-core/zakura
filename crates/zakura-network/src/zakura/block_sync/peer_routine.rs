@@ -425,6 +425,8 @@ impl PeerRoutine {
             // `Notify`s use `notify_waiters` (no stored permit), so a
             // release/extend that lands between the fill-check and the await
             // would be lost if we registered after — the routine would stall.
+            // Registering stores no waker, so the floor ranking wakes the
+            // routine only when the select below polls it.
             let capacity = budget.subscribe_capacity().notified();
             let available = work.subscribe_available().notified();
             let floor_ranking = registry.subscribe_floor_ranking().notified();
@@ -446,11 +448,13 @@ impl PeerRoutine {
                 self.handle_deadlines(now)?;
             }
             self.flush_pending_status();
-            let retry_filter_deadline = if self.io.session.outbound_capacity() > 0 {
-                self.try_fill().retry_at
+            let (retry_filter_deadline, floor_deferred) = if self.io.session.outbound_capacity() > 0
+            {
+                let report = self.try_fill();
+                (report.retry_at, report.floor_deferred)
             } else {
                 self.gc_skipped_outstanding();
-                None
+                (None, false)
             };
             let outbound_queue_has_capacity = self.io.session.outbound_capacity() > 0;
             self.follow_outbound_capacity(outbound_queue_has_capacity);
@@ -508,7 +512,11 @@ impl PeerRoutine {
                 _ = &mut available => {
                     self.trace_wake("work_added");
                 }
-                _ = &mut floor_ranking => {
+                // Only a pass that deferred the floor can gain work from a
+                // ranking change. Every `Status` that moves a peer's servable
+                // range changes the ranking, so waking every routine for it
+                // costs one wake per routine per status.
+                _ = &mut floor_ranking, if floor_deferred => {
                     self.trace_wake("floor_ranking_changed");
                 }
                 entry = request_pool.entry(), if self.state.request_pool_waiting => { drop(entry); }
@@ -2061,6 +2069,77 @@ mod tests {
         assert!(work.in_flight_contains(block::Height(1)));
         assert!(!work.pending_contains(block::Height(1)));
         assert_eq!(Instant::now(), before_refill);
+
+        cancel.cancel();
+        assert!(timeout(Duration::from_secs(1), running)
+            .await
+            .unwrap()
+            .is_ok());
+    }
+
+    /// Counts the wakes of a task.
+    #[derive(Default)]
+    struct WakeCount(std::sync::atomic::AtomicUsize);
+
+    impl std::task::Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// A routine whose fill deferred no floor work cannot gain work from a
+    /// floor ranking change, so a ranking change does not wake it. Every
+    /// peer `Status` that moves a servable range changes the ranking.
+    #[tokio::test(start_paused = true)]
+    async fn floor_ranking_change_does_not_wake_a_routine_that_deferred_nothing() {
+        use std::future::Future;
+
+        let (mut routine, _outbound, _reactor_events) = status_test_routine();
+        // Keep the input streams open while driving the real wait loop.
+        let (_in_send, in_recv) = framed_channel(16);
+        routine.io.recv = in_recv;
+        let (_view_tx, view_rx) = watch::channel(*routine.io.sequencer_view.borrow());
+        routine.io.sequencer_view = view_rx;
+        routine.state.received_status = true;
+        routine.state.servable_low = block::Height(1);
+        routine.state.servable_high = block::Height(10);
+        let registry = Arc::clone(&routine.io.registry);
+        let peer = routine.io.peer.clone();
+        let generation = routine.io.generation;
+        let cancel = routine.io.cancel.clone();
+        assert_eq!(routine.io.work.pending_len(), 0);
+
+        let mut running = Box::pin(routine.run());
+        assert!(futures::poll!(running.as_mut()).is_pending());
+        // Consume the initial heartbeat.
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(futures::poll!(running.as_mut()).is_pending());
+
+        let wakes = Arc::new(WakeCount::default());
+        let waker = std::task::Waker::from(Arc::clone(&wakes));
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(running.as_mut().poll(&mut cx).is_pending());
+        for high in 11..31 {
+            registry.upsert_status(
+                &peer,
+                generation,
+                BlockSyncStatus {
+                    servable_low: block::Height(0),
+                    servable_high: block::Height(high),
+                    ..BlockSyncStatus::default()
+                },
+            );
+            registry.notify_floor_ranking_changed();
+        }
+        assert_eq!(
+            wakes.0.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a ranking change must not wake a routine that deferred nothing"
+        );
 
         cancel.cancel();
         assert!(timeout(Duration::from_secs(1), running)

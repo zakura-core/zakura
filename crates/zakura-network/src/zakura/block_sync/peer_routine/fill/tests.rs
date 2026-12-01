@@ -218,7 +218,9 @@ async fn session_cancellation_before_funding_returns_the_take_without_a_charge()
     let TakenWork {
         download_floor,
         request,
-    } = routine.select_work(&limits, request_id, now).unwrap();
+    } = routine
+        .select_work(&limits, request_id, now, &mut false)
+        .unwrap();
     // The session ends after the fence opened the exchange, so only funding
     // sees the cancellation.
     routine.io.session.cancel_token().cancel();
@@ -309,7 +311,9 @@ fn publish_after(
     let TakenWork {
         download_floor,
         request,
-    } = routine.select_work(&limits, request_id, now).unwrap();
+    } = routine
+        .select_work(&limits, request_id, now, &mut false)
+        .unwrap();
     let unpublished = routine.io.fund(request, download_floor).unwrap();
     assert!(routine.io.budget.reserved() > 0, "funding took its charge");
     let request = block_range_request(&unpublished).unwrap();
@@ -402,7 +406,9 @@ async fn a_reset_after_selection_refuses_funding() {
     let now = Instant::now();
     let limits = routine.state.fill_limits(&routine.config, now).unwrap();
     let request_id = routine.state.allocate_request_id().unwrap();
-    let taken = routine.select_work(&limits, request_id, now).unwrap();
+    let taken = routine
+        .select_work(&limits, request_id, now, &mut false)
+        .unwrap();
     routine.io.work.reset_above(block::Height(0));
 
     let refusal = routine.io.fund(taken.request, taken.download_floor);
@@ -424,7 +430,9 @@ async fn refused_authorization_rolls_back_funding() {
     let limits = routine.state.fill_limits(&routine.config, now).unwrap();
     let held = routine.io.acquire_request_capacity(&sender).unwrap();
     let request_id = routine.state.allocate_request_id().unwrap();
-    let taken = routine.select_work(&limits, request_id, now).unwrap();
+    let taken = routine
+        .select_work(&limits, request_id, now, &mut false)
+        .unwrap();
     let unpublished = routine
         .io
         .fund(taken.request, taken.download_floor)

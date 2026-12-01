@@ -866,6 +866,9 @@ pub const BPV1_STREAMS: [Stream; 2] = [
             inbound: 128,
             outbound: 128,
         }),
+        // Control outranks data, so queued parts never delay a `Want` or a
+        // stop.
+        priority: 30,
         ..Stream::PERSISTENT
     },
     Stream {
@@ -880,9 +883,14 @@ pub const BPV1_STREAMS: [Stream; 2] = [
             inbound: 128,
             outbound: 128,
         }),
+        // A block in flight outranks header sync, block sync and tx relay on
+        // the same connection.
+        priority: 20,
         ..Stream::PERSISTENT
     },
 ];
+
+const _: () = assert!(BPV1_STREAMS[0].priority > BPV1_STREAMS[1].priority);
 
 /// Returns `true` if `stream` declares `message_type`.
 const fn carries(stream: &Stream, message_type: u16) -> bool {

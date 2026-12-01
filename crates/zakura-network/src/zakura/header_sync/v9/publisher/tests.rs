@@ -2260,10 +2260,10 @@ fn a_reopened_session_shares_its_connections_walk_meter() {
     );
 }
 
-/// A walk whose first page reaches the target returns its token when the
-/// page is sent, so reopening one header behind each new tip never waits. A
-/// first page that stops short, or that `Close` keeps from going, leaves the
-/// token spent.
+/// A walk whose first page reaches the target within a page of the selected
+/// tip returns its token when the page is sent, so reopening one header behind
+/// each new tip never waits. A first page that stops short, reaches a target
+/// far below the tip, or that `Close` keeps from going leaves the token spent.
 #[test]
 fn a_walk_whose_first_page_reaches_the_target_returns_its_token() {
     use super::state::{Page, OPEN_WALKS};
@@ -2276,9 +2276,9 @@ fn a_walk_whose_first_page_reaches_the_target_returns_its_token() {
         Frontier::new(block::Height(height), block::Hash([byte; 32]))
     };
     // One session per `Open`, all on one connection and at one instant. The
-    // `Open`'s only locator is `parent`, and its first page carries one
-    // header.
-    let open = |parent: u32, target: u32, close: bool| {
+    // `Open`'s only locator is `parent`, its first page carries one header,
+    // and the job reads the selected tip `tip`.
+    let open = |parent: u32, target: u32, tip: u32, close: bool| {
         let mut owner = PublisherOwner::new(limits()).with_open_walks(meter.clone());
         let mut subscriber = Subscriber::new();
         let update = subscriber.open(
@@ -2288,7 +2288,8 @@ fn a_walk_whose_first_page_reaches_the_target_returns_its_token() {
             AuxSchema::None,
         );
         assert_eq!(owner.apply(&update), Ok(Applied::Live));
-        let job = owner.state.next_job::<HB>(None, now)?;
+        let selected = snapshot(header(tip), 1, header(0));
+        let job = owner.state.next_job::<HB>(Some(&selected), now)?;
         if close {
             let update = subscriber.close().expect("the subscription is live");
             assert_eq!(owner.apply(&update), Ok(Applied::Live));
@@ -2304,14 +2305,23 @@ fn a_walk_whose_first_page_reaches_the_target_returns_its_token() {
         assert_eq!(owner.state.commit(job.key, &page), !close);
         Some(())
     };
-    for tip in 1..=OPEN_WALKS.capacity * 4 {
-        assert!(open(tip - 1, tip, false).is_some(), "reopen at {tip} waits");
+    // Every other reopen reads a tip one header past its target.
+    for target in 1..=OPEN_WALKS.capacity * 4 {
+        let tip = target + target % 2;
+        assert!(
+            open(target - 1, target, tip, false).is_some(),
+            "reopen at {target} waits"
+        );
     }
-    assert!(open(0, 1, true).is_some());
-    for _ in 1..OPEN_WALKS.capacity {
-        assert!(open(0, 5, false).is_some());
+    assert!(open(0, 1, 100, false).is_some(), "a stale target");
+    assert!(open(0, 1, 1, true).is_some(), "a closed subscription");
+    for _ in 2..OPEN_WALKS.capacity {
+        assert!(open(0, 5, 5, false).is_some(), "a short page");
     }
-    assert!(open(0, 1, false).is_none(), "spent walks keep their tokens");
+    assert!(
+        open(0, 1, 1, false).is_none(),
+        "spent walks keep their tokens"
+    );
 }
 
 /// A peer that reopens for walks soon meets the meter, and each `Open` the

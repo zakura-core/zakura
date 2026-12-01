@@ -681,11 +681,13 @@ of response jobs. Credit authorizes future responses; it does not allocate execu
 The implementation MUST preserve control progress while response output is blocked.
 
 Before its first page, an `Open` walks the initial target's ancestry down to the nearest locator.
-A page pays for itself in output bytes, but a walk deeper than its first page does not. The
-publisher MAY meter these walks per connection and hold an `Open` until the meter allows it. A walk
-whose first page reaches the initial target took one step per header of that page, so the page pays
-for it. The publisher SHOULD NOT charge that walk to the meter, so a subscriber that opens a new
-subscription a few headers behind each new tip is never held.
+After the subscription reaches its target, its first following page walks again, from the selected
+tip down to the target. A page pays for itself in output bytes, but a walk deeper than its page does
+not. The publisher MAY meter `Open` walks per connection and hold an `Open` until the meter allows
+it. When the first page reaches the initial target and the selected tip is at most that page's
+length above the target, each of the two walks takes at most one step per header of that page. The
+publisher SHOULD then return the `Open`'s charge, so a subscriber that opens a new subscription a
+few headers behind each new tip does not drain the meter.
 
 `Open` MUST carry `1..=13` unique locator hashes. Its acknowledged cursor MUST be the start
 cursor. It MUST add nonzero header and byte credit. The byte credit MUST fit the fixed response

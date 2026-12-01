@@ -63,10 +63,13 @@ use crate::zakura::{
 /// page and 27 µs for a one-header page. Pages pay for themselves in output
 /// bytes, and a deeper walk doesn't, so a peer could repeat `Open`s for walks.
 ///
-/// A walk whose first page reaches the target took one step per header of
-/// that page, so the page pays for it, and the job's token comes back when the
-/// page is sent. A subscriber that reopens a few headers behind each new tip,
-/// as the reactor does, spends no token.
+/// The token also pays for the first following run, which walks from the
+/// selected tip down to the target. When the first page reaches the target
+/// and the selected tip the job read is at most one page above it, each of
+/// those walks takes at most one step per header of that page, so the page
+/// pays for both and the job's token comes back when the page is sent. A
+/// subscriber that reopens a few headers behind each new tip, as the reactor
+/// does, keeps its tokens.
 ///
 /// A session holds one live subscription, so at most one `Open` waits, for
 /// at most one refill interval: far below a subscriber's 30 s request
@@ -497,9 +500,9 @@ impl PublisherState {
     /// it.
     ///
     /// A job that leases from the `Open`'s locators spends an [`OPEN_WALKS`]
-    /// token at `now`, which [`Self::commit`] returns if its page reaches the
-    /// target. Without one, its subscription waits until [`Self::walk_due`],
-    /// and another subscription may go first.
+    /// token at `now`, which [`Self::commit`] may return. Without one, its
+    /// subscription waits until [`Self::walk_due`], and another subscription
+    /// may go first.
     pub(super) fn next_job<const HEADER_BYTES: usize>(
         &mut self,
         selected: Option<&EngineSnapshot>,
@@ -688,8 +691,8 @@ impl PublisherState {
     ///
     /// A page of any job but the one in progress spends nothing. Neither does
     /// a page whose subscription ended, is closing, or has its own outcome
-    /// queued. A sent page that reaches the target returns its job's
-    /// [`OPEN_WALKS`] token.
+    /// queued. A sent page that reaches the target within a page of the
+    /// selected tip returns its job's [`OPEN_WALKS`] token.
     pub(super) fn commit(&mut self, key: JobKey, page: &Page) -> bool {
         let Some(job) = self.settle(key) else {
             return false;
@@ -730,7 +733,11 @@ impl PublisherState {
         {
             return false;
         }
-        if job.walked && page.reaches_target {
+        let tip_within_page = job.seen.as_ref().is_some_and(|seen| {
+            let tip = seen.frontiers.header_best.height.0;
+            tip.saturating_sub(page.target.height.0) <= page.count
+        });
+        if job.walked && page.reaches_target && tip_within_page {
             self.open_walks.refund();
         }
         subscription.checked_tip = None;

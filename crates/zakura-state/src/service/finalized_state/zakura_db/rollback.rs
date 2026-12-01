@@ -247,6 +247,10 @@ pub enum RollbackFinalizedStateError {
     #[error("failed to compute block subsidy")]
     Subsidy(#[from] SubsidyError),
 
+    /// Amount arithmetic failed while computing deferred pool balance changes.
+    #[error("failed to compute deferred pool balance change")]
+    DeferredPoolBalance(#[source] amount::Error),
+
     /// RocksDB failed while writing the rollback batch.
     #[error("failed to write rollback batch")]
     RocksDb(#[from] rocksdb::Error),

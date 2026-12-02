@@ -895,6 +895,25 @@ fn bpv1_layout_passes_frame_suite_and_matches_family() {
     check_layout_carries_family::<Bpv1Message>(&BPV1_STREAMS);
 }
 
+/// The control stream outranks the data stream (spec: "The control stream
+/// MUST have higher write priority than the data stream"), and a block in
+/// flight outranks header sync, block sync and tx relay on one connection.
+#[test]
+fn bpv1_streams_outrank_the_other_services() {
+    use crate::zakura::{
+        block_sync::BLOCK_SYNC_SERVICE_STREAMS, header_sync::v9::CommonMessage,
+        tx_relay::wire::TX_RELAY_STREAMS,
+    };
+    let [control, data] = BPV1_STREAMS;
+    assert!(control.priority > data.priority);
+    let header_sync = CommonMessage::LAYOUT[0].priority;
+    assert!(data.priority > header_sync);
+    for bulk in BLOCK_SYNC_SERVICE_STREAMS.iter().chain(&TX_RELAY_STREAMS) {
+        assert!(header_sync > bulk.priority, "kind {}", bulk.kind);
+        assert_eq!(bulk.priority, 0);
+    }
+}
+
 proptest! {
     /// Tool-5: any `k`-subset of a stripe decodes to the exact source parts and
     /// passes the re-encode check across both single-stripe and multi-stripe blocks.

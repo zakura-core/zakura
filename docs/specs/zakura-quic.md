@@ -1,6 +1,6 @@
 # Spec: `zakura-quic` transport
 
-Status: draft for review, 2026-12-02. Version 0.39.
+Status: draft for review, 2026-12-02. Version 0.40.
 This document is authoritative for the `zakura-quic` crate, its configuration,
 its wire behavior and its `quinn-proto` dependency policy.
 [Decision 0003](../decisions/zakura/0003-zakura-quic-transport.md) records the
@@ -110,6 +110,9 @@ controller whose congestion-avoidance epoch skips idle time, so the first
 burst after an idle gap no longer doubles the window each round trip, and adds
 an optional loss floor for the window; it changes CTRL-3 and §16, adds CTRL-41,
 and §17ak lists each change.
+Version 0.40 has `zakura-network` set each service stream's priority, so BPv1
+goes ahead of bulk transfer queued on the same connection; it changes CTRL-40,
+API-5 and §16, and §17al lists each change.
 
 ## 0. Conventions
 
@@ -1219,10 +1222,13 @@ These are not configurable. Changing one needs a spec change.
 
 ### 9.3 Stream priority
 
-- **CTRL-40.** `zakura-network` MAY set a stream's priority once `SendStream`
-  exposes `quinn-proto`'s `set_priority`. Block announcements and control
-  messages SHOULD run at a higher priority than bulk block-sync bodies on the
-  same connection. The P1 gate is block-propagation p99 under concurrent sync.
+- **CTRL-40.** `zakura-network` sets each service stream's priority from its
+  declaration when it admits the stream's session, on both the opening and the
+  accepting side. Block announcements and control messages MUST run at a
+  higher priority than bulk transfer on the same connection: BPv1 control
+  (30), BPv1 data (20) and header sync (10) run above block sync, discovery,
+  legacy gossip and tx relay (0). Priority is local and never on the wire.
+  **Changed in 0.40.**
 
 ## 10. Migration
 
@@ -1416,8 +1422,9 @@ The public surface of `zakura-quic`. Changing it is a semver change of the crate
   (DRV-4, DRV-5). A `SendStream` write may return before `quinn-proto` accepts
   its data, so a write error can belong to an earlier write (DRV-4):
   - `SendStream`: `write_all`, `write_chunk` (no copy), `set_priority`,
-    `finish`, `reset` and `stopped`. `set_priority` maps to `quinn-proto`'s
-    stream priority (higher first) and is ordered with the stream's writes.
+    `priority`, `finish`, `reset` and `stopped`. `set_priority` maps to
+    `quinn-proto`'s stream priority (higher first) and is ordered with the
+    stream's writes. `priority` returns the value the handle last set.
     `stopped` returns a future that doesn't borrow the handle. It resolves
     with the peer's STOP_SENDING code (DRV-9), or with the close reason once
     the connection closes. It costs no task, and a stop wakes only that
@@ -1735,6 +1742,7 @@ this release tolerates, and keep each hard change explicit.
 | Identity known-answer and key-file round trip | ID-1–ID-7, SEC-1 |
 | Key list round trip, each ID-8 refusal, byte-for-byte re-encoding of an unknown entry, and node-ID known answers | ID-8–ID-11 |
 | TLS refusal matrix | TLS-1–TLS-8, SEC-2 |
+| An admitted header-sync stream runs at its declared priority; BPv1 control outranks BPv1 data, which outranks header sync, which outranks block sync and tx relay | CTRL-40 |
 | Transport-profile snapshot: the transport, endpoint and server configs match a field-by-field snapshot; the congestion controller follows the config; the TLS configs refuse early data, tickets and SNI | WIRE-5–WIRE-10, WIRE-14, ADM-5, CTRL-3, TLS-10, TLS-11 |
 | Buffer read-back and clamp warning: bind under a lowered `rmem_max` in a user namespace | SOCK-3–SOCK-5 |
 | Busy-socket loopback run: zero `lost_packets` caused by the sender, bidirectional, 64 MiB | SOCK-6, G7 |
@@ -2829,3 +2837,22 @@ Changed:
   the window. Loss below this floor keeps the current window.
 - **§16.** Tests for the epoch shift, the growth caps, regrowth past the last
   maximum and the floor.
+
+## 17al. Changes in version 0.40
+
+`zakura-quic` exposed `set_priority`, but `zakura-network` never called it.
+Every stream ran at `quinn-proto`'s default priority 0, so BPv1 parts shared
+each congestion window round-robin with tx relay, block sync and header sync.
+On the 80-node 8 MB fleet trials of 2026-11-30, non-BPv1 traffic was 48.7% of
+QUIC bytes (54.77 GB), and 94.7% of QUIC traffic ran in intervals that
+overlapped a block's propagation. The BPv1 spec already requires control to
+outrank data.
+
+Changed:
+
+- **CTRL-40.** `zakura-network` sets each admitted stream's declared
+  priority. BPv1 control and data and header sync run above the bulk
+  services, which stay at 0.
+- **API-5.** `SendStream::priority` returns the priority the handle last set.
+- **§16.** Tests for the declared order and for the priority of an admitted
+  stream.

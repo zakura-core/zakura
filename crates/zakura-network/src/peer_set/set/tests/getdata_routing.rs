@@ -46,8 +46,6 @@ struct TestPeer {
     peer_inbound: mpsc::Sender<Result<Message, zakura_chain::serialization::SerializationError>>,
     peer_outbound: mpsc::Receiver<Message>,
     inbound_service: MockService<Request, Response, PanicAssertion>,
-    /// The connection's request slot, which records missed announcements.
-    slot: crate::peer::RequestSlot,
 }
 
 impl TestPeer {
@@ -72,7 +70,6 @@ impl TestPeer {
         if let Some(inventory) = inventory {
             client.inv_collector = inventory;
         }
-        let slot = client.request_slot.clone();
 
         TestPeer {
             addr,
@@ -80,7 +77,6 @@ impl TestPeer {
             peer_inbound,
             peer_outbound,
             inbound_service,
-            slot,
         }
     }
 

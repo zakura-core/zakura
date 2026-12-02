@@ -193,13 +193,22 @@
 //!   body, which costs that peer one advert and nobody else anything.
 //! - **An advert stands until the session answers `NotFound` for it or
 //!   reads the id's removal,** and a re-admission after either is announced
-//!   afresh. A session that falls off the change log cannot see removals,
-//!   since a snapshot cannot show whether an id left and came back, so it
-//!   keeps its adverts for visible ids and its held deadlines, and
-//!   announces what it finds with the usual window and delay. An advert's
-//!   delay counts from the first admission the session saw: one held
-//!   across a removal and re-admission it has not read yet can fire on the
-//!   earlier schedule. That moves one advert earlier, never later.
+//!   afresh. A reset's removal is no removal for the peer, which keeps what
+//!   it had: a sent advert parks, unserved, and the skip set stays. A
+//!   queued or held advert goes, so the re-admission announces it. Reading
+//!   the id back in the pool restores a parked advert without a second
+//!   advert, however many resets came first. A `NotFound` answer, or
+//!   reading the id's removal or refusal, withdraws a parked advert. The
+//!   pool drops some ids it verifies again without logging it, such as one
+//!   a block mines while it waits. Their parked adverts stay until newer
+//!   ones push them out. A session that falls off the change log cannot
+//!   see removals, since a snapshot cannot show whether an id left and came
+//!   back. So it keeps its adverts and held deadlines for visible ids,
+//!   restores its parked adverts for visible ids, and drops the other
+//!   parked ones. It announces what it finds with the usual window and delay.
+//!   An advert's delay counts from the first admission the session saw:
+//!   one held across a removal and re-admission it has not read yet can
+//!   fire on the earlier schedule. That moves one advert earlier, never later.
 //! - **A peer's own `NotFound` withdraws what it told this node.** Unless a
 //!   newer announcement contradicts it, its skip-set entry for the id goes,
 //!   so a later admission is announced to it.
@@ -1041,14 +1050,10 @@ impl Shared {
             if let Some(earlier) = last.insert(id, read.len()) {
                 read[earlier].last = false;
             }
-            let short = match change {
-                Change::Added(_) | Change::Removed { .. } => self.short(id),
-                Change::Refused(_) => 0,
-            };
             read.push(Logged {
                 seq,
                 change,
-                short,
+                short: self.short(id),
                 last: true,
             });
         }
@@ -1109,8 +1114,7 @@ pub(crate) struct Logged {
     pub(crate) seq: u64,
     /// The change.
     pub(crate) change: Change,
-    /// The id's short id, for the changes a read checks skip sets with, and
-    /// 0 for the others.
+    /// The id's short id.
     pub(crate) short: u64,
     /// Whether no later change in the batch names the same id.
     pub(crate) last: bool,
@@ -1830,6 +1834,7 @@ impl RelayMachine {
             let held = state.pending.len().max(state.waiting.len());
             assert!(held <= PENDING_PER_PEER, "relay/pending-bound");
             assert!(state.known.len() <= KNOWN_CAP, "relay/known-bound");
+            assert!(state.parked.len() <= KNOWN_CAP, "relay/parked-bound");
             let asking = state.requests.len() + state.reserving.len();
             let served = state.hello.is_none_or(|hello| asking <= hello.serves);
             assert!(served, "relay/asks-within-hello-serves");
@@ -2023,6 +2028,10 @@ impl RelayMachine {
             for (id, _) in state.announced.iter() {
                 assert!(self.pool.holds(id), "relay/advert-of-a-pooled-id");
                 assert!(!busy(id), "relay/no-advert-of-an-id-in-flight");
+            }
+            for id in self.pool.visible() {
+                let parked = state.parked.contains(self.shared.short(*id));
+                assert!(!parked, "relay/parked-advert-of-an-unpooled-id");
             }
             for (id, _) in state.held.iter() {
                 let pooled = self.pool.holds(&id) && !busy(&id);

@@ -97,7 +97,7 @@ use tower::{load_shed::LoadShed, timeout::Timeout, util::BoxService, ServiceExt}
 use tracing::Instrument;
 
 use zakura_chain::{
-    block::{self, genesis::regtest_genesis_block},
+    block::{self, genesis::bundled_genesis_block},
     chain_tip::ChainTip,
     miner_mesh::{GatewayId, MinerMeshCommitment},
 };
@@ -123,7 +123,7 @@ use crate::{
         inbound::{self, InboundSetupData, MAX_INBOUND_RESPONSE_TIME},
         mempool::{self, Mempool},
         miner_mesh,
-        sync::{self, show_block_chain_progress, VERIFICATION_PIPELINE_SCALING_MULTIPLIER},
+        sync::{self, show_block_chain_progress},
         tokio::{new_runtime, RuntimeRun},
         zcashd_compat, ChainSync, Inbound,
     },
@@ -786,8 +786,9 @@ impl StartCmd {
             state_config,
             &config.network.network,
             max_checkpoint_height,
-            config.sync.checkpoint_verify_concurrency_limit
-                * (VERIFICATION_PIPELINE_SCALING_MULTIPLIER + 1),
+            config
+                .sync
+                .checkpoint_output_lookahead(&config.network.network, max_checkpoint_height),
         )
         .boxed()
         .await
@@ -973,7 +974,7 @@ impl StartCmd {
             None
         };
 
-        // BPv1 runs only when explicitly enabled AND headerchain is attached
+        // BPv1 runs when enabled, which is the default, and headerchain is attached
         // (`Zakura` or `Dual` p2p_stack — strictly absent in `Legacy`, `dual-1`).
         let mut zakura_header_sync_driver_startup = zakura_header_sync_driver_startup;
         let bpv1_handle = if config.network.zakura.bpv1.enabled {
@@ -1006,7 +1007,9 @@ impl StartCmd {
                 custom_services.push(svc);
                 Some(handle)
             } else {
-                warn!(
+                // `enabled` is the default, so a legacy-only node reaches this
+                // branch without asking for BPv1.
+                debug!(
                     "bpv1 requires `Zakura` or `Dual` p2p_stack (headerchain attached), so it stays off"
                 );
                 None
@@ -1498,34 +1501,36 @@ impl StartCmd {
         }
 
         info!("spawning syncer task");
-        // In regtest, commit the genesis block directly (bypassing the syncer's genesis
-        // download, which requires a connected peer). Then run the syncer normally so
-        // that multi-hop block propagation works: gossiped blocks that arrive out of
-        // order (e.g. only the latest tip hash was gossiped) will be recovered by the
-        // syncer using block locators within REGTEST_SYNC_RESTART_DELAY (2 seconds).
+        // Commit the bundled genesis block directly on Mainnet, the default Testnet, and
+        // Regtest, so a fresh node never asks a peer for genesis. A configured network
+        // with its own genesis hash has no bundled block, so the syncer still fetches it.
+        // On Regtest, the syncer then runs normally so that multi-hop block propagation
+        // works: gossiped blocks that arrive out of order (e.g. only the latest tip hash
+        // was gossiped) will be recovered by the syncer using block locators within
+        // REGTEST_SYNC_RESTART_DELAY (2 seconds).
         //
-        // `debug_skip_regtest_genesis_self_seed` opts a node out of this shortcut so it
-        // downloads genesis from a peer instead, exercising the production
-        // genesis-bootstrap path (e.g. a Zakura-only node fetching genesis over Zakura).
-        if is_regtest
-            && !config.sync.debug_skip_regtest_genesis_self_seed
-            && !syncer
-                .state_contains(config.network.network.genesis_hash())
-                .await?
+        // `debug_skip_regtest_genesis_self_seed` opts a Regtest node out of this shortcut
+        // so it downloads genesis from a peer instead, exercising the genesis-fetch path.
+        let skip_bundled_genesis = is_regtest && config.sync.debug_skip_regtest_genesis_self_seed;
+        if let Some(genesis_block) =
+            bundled_genesis_block(&config.network.network).filter(|_| !skip_bundled_genesis)
         {
-            let genesis_hash = block_verifier_router
-                .clone()
-                .oneshot(zakura_consensus::Request::Commit(
-                    regtest_genesis_block().into(),
-                ))
-                .await
-                .expect("should validate Regtest genesis block");
+            let network_genesis_hash = config.network.network.genesis_hash();
+            if !syncer.state_contains(network_genesis_hash).await? {
+                let genesis_hash = block_verifier_router
+                    .clone()
+                    .oneshot(zakura_consensus::Request::Commit(genesis_block.into()))
+                    .await
+                    .map_err(|error| {
+                        eyre!("failed to commit the bundled genesis block: {error}")
+                    })?;
 
-            assert_eq!(
-                genesis_hash,
-                config.network.network.genesis_hash(),
-                "validated block hash should match network genesis hash"
-            )
+                assert_eq!(
+                    genesis_hash, network_genesis_hash,
+                    "bundled genesis block hash matches the network genesis hash by construction"
+                );
+                info!(?genesis_hash, "committed the bundled genesis block");
+            }
         }
         let syncer_task_handle = if use_zakura_block_sync(&config.network) {
             info!(

@@ -208,16 +208,26 @@ impl TakenRequest {
         &self.items
     }
 
-    /// Keep one contiguous retry-eligible run and quietly return the rest.
+    /// Keep one contiguous retry-eligible run, return the rest, and wake the
+    /// routines waiting for work if any height returned.
+    ///
+    /// While this take held the returned heights, another routine's probe saw
+    /// them as taken, so only this wake hands them to it. The caller tests its
+    /// retry filter before it takes, so its next pass does not take these
+    /// heights again, and the wake cannot start a take/return spin.
     pub(in crate::zakura::block_sync) fn retain_range(&mut self, keep: Range<usize>) {
         assert!(keep.start <= keep.end && keep.end <= self.items.len());
-        {
+        let returned = {
             let mut inner = self.work.lock();
-            inner.state.return_unpublished(&self.items[..keep.start]);
-            inner.state.return_unpublished(&self.items[keep.end..]);
-        }
+            let below = inner.state.return_unpublished(&self.items[..keep.start]);
+            let above = inner.state.return_unpublished(&self.items[keep.end..]);
+            below || above
+        };
         self.items.truncate(keep.end);
         self.items.drain(..keep.start);
+        if returned {
+            self.work.available.notify_waiters();
+        }
     }
 
     /// Admit the retained take against its queue's budget. Derive the charge and

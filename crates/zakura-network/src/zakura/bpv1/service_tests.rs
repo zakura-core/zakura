@@ -12,6 +12,7 @@ use std::{
 use zakura_chain::{
     block::{self, Header, Height},
     serialization::ZcashSerialize,
+    transaction::Transaction,
 };
 use zakura_header_chain::{
     ChainScore, EngineMode, EngineSnapshot, Frontier, FrontierSet, HeaderGeneration, StateVersion,
@@ -88,11 +89,21 @@ async fn bpv1_streams_need_the_stream_version_2_bit() {
     shutdown.cancel();
 }
 
+/// Sessions are granted first come, first served, so a cap below the admitted
+/// connections would let idle peers hold every slot (F-979).
 #[test]
-fn config_default_is_opt_in_and_disabled_adds_zero_envelope_bytes() {
+fn default_session_cap_covers_every_admitted_connection() {
+    let cfg = Config::default();
+    let limits = ZakuraLocalLimits::from_config(&cfg);
+    assert!(cfg.zakura.bpv1.max_sessions >= limits.total_connections());
+}
+
+#[test]
+fn config_default_is_on_and_disabled_adds_zero_envelope_bytes() {
     let mut cfg = Config::default();
-    assert!(!cfg.zakura.bpv1.enabled, "BPv1 must be opt-in by default");
+    assert!(cfg.zakura.bpv1.enabled, "BPv1 is on by default");
     assert!(cfg.zakura.bpv1.validate().is_ok());
+    cfg.zakura.bpv1.enabled = false;
     // Hold max_connections fixed under a generous peer memory budget so both
     // envelopes compare the exact same connection count.
     cfg.zakura.max_connections = 8;
@@ -113,7 +124,11 @@ fn config_default_is_opt_in_and_disabled_adds_zero_envelope_bytes() {
         super::config::BPV1_SESSION_HELD_OUTPUT_BYTES,
         u64::from(super::wire::CONTROL_FRAME_CAP) + u64::from(super::wire::DATA_FRAME_CAP),
     );
-    let expected_delta = u128::from(limits_enabled.max_connections as u64)
+    // One session per admitted connection, up to `max_sessions`.
+    let sessions = limits_enabled
+        .total_connections()
+        .min(cfg_enabled.zakura.bpv1.max_sessions);
+    let expected_delta = u128::try_from(sessions).expect("a session count fits in u128")
         * u128::from(super::config::BPV1_SESSION_HELD_OUTPUT_BYTES);
     assert_eq!(
         env_enabled.serve_output_bytes - env_disabled.serve_output_bytes,
@@ -167,20 +182,20 @@ async fn bpv1_proposer_hook_handles_post_nu7_pre_nu7_reuse_and_pool_coinbase() {
     // 1. Pre-NU7 height (height 5 < nu7 activation 10) gets no commitment (decision-9).
     assert!(
         handle_a
-            .prepare_template_commitment(lcr, Height(5), 2, &tx1_bytes)
+            .prepare_template_commitment(lcr, Height(5), &[tx1.unmined_id()], &tx1_bytes)
             .is_none(),
         "pre-NU7 template must not receive a BPv1 commitment"
     );
 
     // 2. Post-NU7 height produces a 35-byte `BP || 0x01 || C` null-data payload.
     let payload1 = handle_a
-        .prepare_template_commitment(lcr, Height(12), 2, &tx1_bytes)
+        .prepare_template_commitment(lcr, Height(12), &[tx1.unmined_id()], &tx1_bytes)
         .expect("post-NU7 template with live peer gets commitment");
     assert_eq!(&payload1[..3], b"BP\x01");
 
     // 3. Second call with same body (header-only template refresh) succeeds via opt-8 reuse.
     let payload2 = handle_a
-        .prepare_template_commitment(lcr, Height(12), 2, &tx1_bytes)
+        .prepare_template_commitment(lcr, Height(12), &[tx1.unmined_id()], &tx1_bytes)
         .expect("header-only refresh reuses encoding");
     assert_eq!(&payload2[..3], b"BP\x01");
 
@@ -203,6 +218,76 @@ async fn bpv1_proposer_hook_handles_post_nu7_pre_nu7_reuse_and_pool_coinbase() {
     assert!(
         Bpv1ProposerHook::publish_solved_block(&handle_a, solved, Height(12)),
         "committed post-NU7 block must publish via BPv1ProposerHook"
+    );
+
+    // A template registered under another transaction's ID has paths that miss
+    // the solved header, so publication hashes the supplied server bytes.
+    let tx9 = build_v6_tx(Height(12), 9);
+    let tx9_bytes = tx9.zcash_serialize_to_vec().unwrap();
+    let wrong_id = build_v6_tx(Height(12), 10).unmined_id();
+    let payload = handle_a
+        .prepare_template_commitment(lcr, Height(12), &[wrong_id], &tx9_bytes)
+        .expect("post-NU7 template with live peer gets commitment");
+    let cb = committed_coinbase(Height(12), &[&[0x6a, 0x23][..], &payload].concat());
+    let prepared = Arc::new(block_of(lcr, vec![Arc::new(cb), Arc::new(tx9)]));
+    let bytes = prepared.transactions.zcash_serialize_to_vec().unwrap();
+    let mut changed = bytes.clone();
+    *changed.last_mut().unwrap() ^= 1;
+    assert!(!handle_a.publish_prepared_server_block(prepared.clone(), Height(12), &changed));
+    assert!(handle_a.publish_prepared_server_block(prepared, Height(12), &bytes));
+
+    shutdown.cancel();
+}
+
+/// A solve of a prepared template takes its coinbase Merkle paths and body
+/// identity from the template, so publication hashes none of the block's
+/// transactions after the coinbase. Paths that miss the solved header fall
+/// back to hashing the block.
+#[tokio::test]
+async fn solve_reuses_template_paths_and_hashes_the_block_when_they_miss() {
+    let network = regtest_nu7_at(10);
+    let shutdown = CancellationToken::new();
+    let (id_a, id_b) = (node_id(55), node_id(56));
+    let tiny = |id| {
+        start(
+            Profile::TINY,
+            network.clone(),
+            id,
+            Bpv1Ports::default(),
+            &shutdown,
+        )
+    };
+    let ((svc_a, handle_a), (svc_b, _handle_b)) = (tiny(id_a), tiny(id_b));
+    connect(&svc_a, id_a, &svc_b, id_b, &shutdown);
+
+    let (lcr, height) = ([0x44; 32], Height(12));
+    let prepare = |after_coinbase: &[_], body: &Transaction| {
+        let body = body.zcash_serialize_to_vec().unwrap();
+        let payload = handle_a
+            .prepare_commitment(lcr, height, after_coinbase, &body)
+            .expect("post-NU7 template with live peer gets commitment");
+        Arc::new(committed_coinbase(height, &payload.script))
+    };
+
+    // The header commits to the template's transaction, but the block carries
+    // another one, whose hash no prepared body has. Consensus rejects such a
+    // block before it publishes, so only this test hands one to BPv1.
+    let tx = build_v6_tx(height, 1);
+    let coinbase = prepare(&[tx.unmined_id()], &tx);
+    let mut solved = block_of(lcr, vec![coinbase, Arc::new(tx)]);
+    solved.transactions[1] = Arc::new(build_v6_tx(height, 2));
+    assert!(
+        handle_a.publish_solved_block(&solved, height.0),
+        "the template's paths publish without hashing the block's transactions"
+    );
+
+    // IDs that are not the body's give paths that miss the header.
+    let tx = build_v6_tx(height, 3);
+    let coinbase = prepare(&[build_v6_tx(height, 4).unmined_id()], &tx);
+    let solved = block_of(lcr, vec![coinbase, Arc::new(tx)]);
+    assert!(
+        handle_a.publish_solved_block(&solved, height.0),
+        "a solve whose template paths miss its header hashes the block instead"
     );
 
     shutdown.cancel();
@@ -245,7 +330,7 @@ async fn empty_template_commitment_matches_and_keeps_issued_templates() {
             let tx = build_v6_tx(Height(12), u8::try_from(tag).unwrap());
             let tx_bytes = tx.zcash_serialize_to_vec().unwrap();
             let payload = handle_a
-                .prepare_template_commitment(lcr, Height(12), 2, &tx_bytes)
+                .prepare_template_commitment(lcr, Height(12), &[tx.unmined_id()], &tx_bytes)
                 .expect("post-NU7 template with live peer gets commitment");
             (tx, payload)
         })
@@ -267,7 +352,7 @@ async fn empty_template_commitment_matches_and_keeps_issued_templates() {
 
     // A registered empty template on another parent gets the same payload.
     assert_eq!(
-        handle_a.prepare_template_commitment([0x5a; 32], Height(12), 1, &[]),
+        handle_a.prepare_template_commitment([0x5a; 32], Height(12), &[], &[]),
         Some(precomputed)
     );
 

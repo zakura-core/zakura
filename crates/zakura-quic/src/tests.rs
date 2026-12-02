@@ -3669,17 +3669,41 @@ async fn the_largest_credential_completes_a_handshake_delivered_in_reverse() {
     .unwrap();
 }
 
-/// Dials a listener with the key `listener` on a network that loses the
-/// first full datagram the listener sends, which carries the start of its
-/// ServerHello, and delivers the others in the order sent. Returns the dial's result, how long it took, how many bytes
-/// the listener sent, and the connections each endpoint still counts.
+/// Dials a listener with the key `listener` and transport `config` on a
+/// network that loses the first full datagram the listener sends, which
+/// carries the start of its ServerHello, and delivers the others in the order
+/// sent. Returns the dial's result, how long it took, how many bytes the
+/// listener sent, and the connections each endpoint still counts.
 async fn dial_losing_the_server_hello(
     listener: NodeSecretKey,
+    config: &QuicConfig,
 ) -> (Result<(), ConnectError>, Duration, usize, [usize; 2]) {
     let net = bursty_net(1);
-    let listener = sim_endpoint_keyed(&net, sim_addr(1), listener);
+    let listener_bind = QuicBindConfig {
+        addrs: vec![sim_addr(1)],
+        ..loopback()
+    };
+    let listener = QuicEndpoint::bind_with(
+        listener,
+        &listener_bind,
+        config,
+        net.clone(),
+        crate::EndpointInputs::default(),
+    )
+    .unwrap();
     let server = serve_test_acceptor(listener, &[ALPN], |_| Admit::Accept);
-    let client = sim_endpoint(&net, sim_addr(2));
+    let client_bind = QuicBindConfig {
+        addrs: vec![sim_addr(2)],
+        ..loopback()
+    };
+    let client = QuicEndpoint::bind_with(
+        NodeSecretKey::generate(),
+        &client_bind,
+        config,
+        net.clone(),
+        crate::EndpointInputs::default(),
+    )
+    .unwrap();
     let mut lost = false;
     let drops = move |id: DatagramId, len| {
         let first_full = !lost && id.link.src == sim_addr(1) && len == 1200;
@@ -3703,28 +3727,38 @@ async fn dial_losing_the_server_hello(
     (result, elapsed, sent, counts)
 }
 
-/// ID-12: what a long credential costs under loss, today. When the datagram
-/// with the start of a listener's ServerHello is lost, the dialer can't
-/// read the rest of the flight, and the listener has to resend that
-/// datagram. A listener with this release's own credential does, and the
-/// dial completes. A listener with the largest credential doesn't: the loss
-/// shrinks its congestion window below the flight it still has unacked, so
-/// `quinn-proto` holds the resend back, and its probes carry handshake data
-/// the dialer can't read yet. The dial fails at the handshake deadline
-/// (ADM-6), no sooner or later, and both ends release the connection. It
-/// doesn't hang, and the listener sends a bounded number of bytes.
+/// ID-12, CTRL-4, COMPAT-13: losing the datagram with the start of a
+/// listener's ServerHello forces the listener to resend it before the dialer
+/// can read the rest of the flight. At the default 512 KiB initial congestion
+/// window (CTRL-4), both this release's credential and the largest credential
+/// keep enough window after loss to resend the lost Initial datagram and
+/// complete. With `initial_window_bytes: None` (`quinn-proto`'s ~12 KiB
+/// default), the loss shrinks the largest credential's window below the
+/// unacked flight, so the dial fails cleanly at the handshake deadline
+/// (ADM-6), with bounded bytes sent and both ends releasing the connection.
 #[tokio::test(start_paused = true)]
-async fn a_lost_server_hello_fails_the_largest_credentials_dial_at_the_deadline() {
+async fn a_lost_server_hello_recovers_at_default_iw_and_bounds_small_iw() {
     tokio::time::timeout(SIM_TEST_TIMEOUT, async {
+        let default_config = test_config();
         let (result, elapsed, _, counts) =
-            dial_losing_the_server_hello(NodeSecretKey::generate()).await;
+            dial_losing_the_server_hello(NodeSecretKey::generate(), &default_config).await;
         assert!(result.is_ok(), "{result:?}");
         assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
         assert_eq!(counts, [0, 0]);
 
-        let deadline = test_config().handshake_timeout().unwrap();
+        let (result, elapsed, _, counts) =
+            dial_losing_the_server_hello(largest_credential_key(), &default_config).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+        assert_eq!(counts, [0, 0]);
+
+        let small_iw = QuicConfig {
+            initial_window_bytes: None,
+            ..default_config
+        };
+        let deadline = small_iw.handshake_timeout().unwrap();
         let (result, elapsed, sent, counts) =
-            dial_losing_the_server_hello(largest_credential_key()).await;
+            dial_losing_the_server_hello(largest_credential_key(), &small_iw).await;
         assert!(
             matches!(result, Err(ConnectError::HandshakeTimeout)),
             "{result:?}"
@@ -4503,10 +4537,13 @@ async fn measure_shaped_link(
 #[tokio::test(start_paused = true)]
 async fn path_estimates_track_shaped_link_rtt_and_rates() {
     tokio::time::timeout(SIM_TEST_TIMEOUT, async {
+        // Each transfer exceeds the 512 KiB default initial congestion window
+        // (CTRL-4) so the sender becomes congestion-limited and `rate_out`
+        // samples steady-state link capacity rather than remaining app-limited.
         let (slow_client, slow_server) =
-            measure_shaped_link(Duration::from_millis(15), 300_000, 256 * 1024).await;
+            measure_shaped_link(Duration::from_millis(15), 300_000, 1024 * 1024).await;
         let (fast_client, fast_server) =
-            measure_shaped_link(Duration::from_millis(15), 2_400_000, 512 * 1024).await;
+            measure_shaped_link(Duration::from_millis(15), 2_400_000, 2 * 1024 * 1024).await;
 
         // Minimum RTT tracks the 30 ms round-trip propagation delay.
         for load in [&slow_client, &slow_server, &fast_client, &fast_server] {

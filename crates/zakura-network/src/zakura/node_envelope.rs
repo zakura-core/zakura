@@ -214,13 +214,17 @@ fn tx_relay_held_output_bytes(config: &Config, limits: &ZakuraLocalLimits) -> u1
         ))
 }
 
-/// What BPv1 holds for the transport outside its output gates on a node with
-/// `limits`' admitted connections, or nothing while it is off (`dual-6`).
+/// What BPv1 holds for the transport outside its output gates, or nothing while
+/// it is off (`dual-6`). BPv1 runs one session per admitted connection, up to
+/// its `max_sessions`.
 fn bpv1_held_output_bytes(config: &Config, limits: &ZakuraLocalLimits) -> u128 {
     if !config.zakura.bpv1.enabled {
         return 0;
     }
-    u128::try_from(limits.max_connections)
+    let sessions = limits
+        .total_connections()
+        .min(config.zakura.bpv1.max_sessions);
+    u128::try_from(sessions)
         .unwrap_or(u128::MAX)
         .saturating_mul(u128::from(
             crate::zakura::bpv1::BPV1_SESSION_HELD_OUTPUT_BYTES,

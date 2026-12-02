@@ -1,6 +1,6 @@
 # Spec: `zakura-quic` transport
 
-Status: draft for review, 2026-11-25. Version 0.35.
+Status: draft for review, 2026-12-01. Version 0.38.
 This document is authoritative for the `zakura-quic` crate, its configuration,
 its wire behavior and its `quinn-proto` dependency policy.
 [Decision 0003](../decisions/zakura/0003-zakura-quic-transport.md) records the
@@ -95,6 +95,16 @@ Version 0.35 signs every discovery record with ML-DSA-65 as well as
 Ed25519, in that room, and requires both signatures of every record; it
 changes ID-7, ID-8, ID-11, ID-13, API-1, COMPAT-10, COMPAT-13 and §16, and
 §17ag lists each change.
+Version 0.36 counts BPv1's receive shares in the default connection cost,
+because BPv1 now runs by default on v2 stacks, and raises the default
+`peer_memory_budget_bytes` to 18 GiB; it changes CTRL-26, and §17ah lists
+the change.
+Version 0.37 sets the default initial congestion window to 512 KiB so short
+BPv1 part bursts are not stalled by CUBIC's application-limited window growth
+on fresh connections; it changes CTRL-4, COMPAT-13 and §16, and §17ai lists
+each change.
+Version 0.38 counts block sync's larger `Status` capacity in the default
+connection cost; it changes CTRL-26, and §17aj lists the change.
 
 ## 0. Conventions
 
@@ -1114,7 +1124,7 @@ Rules for every key:
 | CTRL-1 | `recv_buffer_bytes` | u32 | 7,340,032 | 65,536 – 1 GiB | `socket2` `set_recv_buffer_size` | The Iroh backend's netwatch value |
 | CTRL-2 | `send_buffer_bytes` | u32 | 7,340,032 | 65,536 – 1 GiB | `socket2` `set_send_buffer_size` | The Iroh backend's netwatch value |
 | CTRL-3 | `congestion_controller` | enum `cubic` \| `new_reno` | `cubic` | — | `congestion_controller_factory` | MUST be set explicitly, even for the default. Changing the default needs the PLAN step 12 fleet A/B and a spec change. The driver wraps the factory per connection to observe the controller (OBS-12). |
-| CTRL-4 | `initial_window_bytes` | optional u64 | unset (`quinn-proto` default for the controller) | 14,720 – 16 MiB | `{Cubic,NewReno}Config::initial_window` | |
+| CTRL-4 | `initial_window_bytes` | optional u64 | 524,288 (512 KiB) | 14,720 – 16 MiB | `{Cubic,NewReno}Config::initial_window` | **Changed in 0.37.** Overrides `quinn-proto`'s ~12 KiB default (CTRL-0). Small per-peer BPv1 part bursts (~32–64 KiB for a 2 MiB block) leave CUBIC application-limited and trap fresh connections around 65–96 KiB for tens of minutes; starting at 512 KiB removes cold-start pacing without increasing congestion in 80-node 2 MiB fleet trials. Unset in code (`None`) keeps `quinn-proto`'s controller default. |
 | CTRL-5 | `stream_receive_window_bytes` | u32 | 16 MiB | 64 KiB – 256 MiB | `stream_receive_window` | The Iroh backend's constant |
 | CTRL-6 | `receive_window_bytes` | u32 | 32 MiB | 64 KiB – 1 GiB | `receive_window` | The Iroh backend's constant; the window each connection starts with, which may be below CTRL-5 |
 | CTRL-7 | `send_window_bytes` | u64 | 32 MiB | 64 KiB – 1 GiB | `send_window` | The Iroh backend's constant |
@@ -1138,7 +1148,7 @@ These keys stay in `[network.zakura]` and keep their meaning:
 IPv4 address or global IPv6 /64, ADM-3),
 `max_pending_handshakes` (32), `stream_open_rate_per_second`,
 `message_rate_per_second` and the handshake's `max_open_streams`.
-`peer_memory_budget_bytes` (17 GiB) joins them under CTRL-26.
+`peer_memory_budget_bytes` (18 GiB) joins them under CTRL-26.
 
 - **CTRL-26.** A QUIC connection in its handshake can make the node hold
   `receive_window_bytes + send_window_bytes` of flow-control credit, 64 MiB
@@ -1146,8 +1156,9 @@ IPv4 address or global IPv6 /64, ADM-3),
   negotiates its streams, the application raises its receive window once
   (API-9) by the receive share of each stream kind it negotiated, so an
   admitted connection holds that window plus `send_window_bytes`:
-  146,859,715 B at the defaults on Mainnet and Testnet with `tx-relay`
-  registered, and 142,599,875 B without it. Per-stream receive
+  155,803,351 B at the defaults on Mainnet and Testnet with `tx-relay`
+  and BPv1 registered, 151,543,511 B without `tx-relay`, and
+  146,890,455 B without BPv1. Per-stream receive
   windows sit inside the connection window and add nothing.
   `zakura_quic::connection_memory_bytes` is the only implementation of the
   handshake cost, and `ConnectionMemory` in `zakura-network` of the admitted
@@ -1159,7 +1170,7 @@ IPv4 address or global IPv6 /64, ADM-3),
   peer_memory_budget_bytes`, one socket queue per bound socket and
   `max_pending_handshakes` connections at the handshake cost. The rest
   divided by the admitted connection's cost is the number of connections it
-  can fund, 107 at Mainnet defaults with one socket. Ordinary peers take
+  can fund, 108 at Mainnet defaults with one socket. Ordinary peers take
   priority up to `max_connections` (92 by default). Up to ten more places
   can be used by preferred gateways if the remaining memory funds them. ADM-12 holds the transport to the
   admitted cap plus the handshake headroom, so every
@@ -1597,22 +1608,24 @@ this release tolerates, and keep each hard change explicit.
 
   An upgrade that needs more than any of these is a hard break (COMPAT-8).
 
-  One cost of a longer credential is known and not fixed here. With this
-  release's credential, 1,993 bytes, the listener's first flight is about
-  7.9 KB, and a dial recovers when the datagram that starts the listener's
-  ServerHello is lost. With the largest credential it doesn't: the dial
-  fails at the handshake deadline (ADM-6), bounded and clean, and a redial
-  starts over. §16 has a test for both. In a `quinn-proto` trace of the
-  failure the listener declares the datagram lost, is then blocked by
-  congestion control, since the loss shrank its window below the flight
-  still unacknowledged, and sends probes that carry handshake data the
-  dialer can't read without the ServerHello. Where the change comes was
-  measured once in the simulator and is not pinned by a test: a listener
-  credential of 2,793 bytes recovered and one of 3,193 bytes did not. One
-  more key in full passes that size, so the release that adds one has to
-  resend lost Initial data ahead of the congestion window, or accept that
-  such a loss costs a redial. This predates version 0.34: under version
-  0.31 a node could already authenticate with a credential of 7,185 bytes.
+  One cost of a longer credential under `quinn-proto`'s ~12 KiB initial
+  congestion window is known. With this release's credential, 1,993 bytes,
+  the listener's first flight is about 7.9 KB, and a dial recovers when the
+  datagram that starts the listener's ServerHello is lost. With the largest
+  credential and `initial_window_bytes` unset (`quinn-proto`'s default), it
+  doesn't: the dial fails at the handshake deadline (ADM-6), bounded and
+  clean, and a redial starts over, because the loss shrinks the congestion
+  window below the flight still unacknowledged and `quinn-proto` holds the
+  resend back while sending probes that carry handshake data the dialer can't
+  read without the ServerHello. Since version 0.37 sets CTRL-4's default to
+  512 KiB, even the largest credential keeps enough window after loss to
+  resend the lost datagram and complete; §16 tests both the 512 KiB default
+  recovery and the bounded deadline fallback when `initial_window_bytes` is
+  unset. Where the small-window threshold sits was measured once in the
+  simulator and is not pinned by a test: a listener credential of 2,793 bytes
+  recovered and one of 3,193 bytes did not. This predates version 0.34: under
+  version 0.31 a node could already authenticate with a credential of 7,185
+  bytes.
 
   A discovery record is a separate case, and a harder one. It carries an
   Ed25519 signature and an ML-DSA-65 signature with the ML-DSA-65 key in
@@ -1736,7 +1749,7 @@ this release tolerates, and keep each hard change explicit.
 | A connection reports, in both directions, the earlier IDs its peer proved: for the largest credential, its 30 shorter prefixes from the two signing keys on, shortest first, each of which a dial also reaches, and neither a list that leaves a signing key out nor one that skips an entry; a credential proves to a dialer exactly the IDs it reports, and none when a signing key is a fingerprint | TLS-7, TLS-8, API-4 |
 | A fingerprint-only entry gives the node ID of the full key, holds no key, and round-trips byte for byte under a known and an unknown tag; a marked Ed25519 entry and a marked entry that isn't 32 bytes are refused; both verifiers refuse a credential whose ML-DSA-65 key is a fingerprint | ID-12, TLS-4 |
 | The largest credential a node can authenticate with, 32 entries in 10,385 bytes, completes a handshake in both directions on loopback, and in the simulator when every burst of datagrams arrives in reverse, in two round trips where the listener's flight passes the padded allowance. With 128 bytes standing in for the transport parameters, its flights are 14,035 bytes from the listener and 13,864 from the dialer, inside the 16 KiB `quinn-proto` buffers | ID-12, DIAL-8 |
-| When the datagram that starts the listener's ServerHello is lost, a dial to a listener with this release's credential completes, and a dial to a listener with the largest credential fails at the handshake deadline, with both connections released and a bounded number of bytes sent | ID-12, ADM-6, COMPAT-13 |
+| When the datagram that starts the listener's ServerHello is lost, a dial to a listener with this release's credential or the largest credential recovers and completes at the 512 KiB default initial window, and a dial to a listener with the largest credential and `initial_window_bytes` unset (`None`) fails at the handshake deadline, with both connections released and a bounded number of bytes sent | ID-12, CTRL-4, ADM-6, COMPAT-13 |
 | A dial to a node's earlier ID registers the node once under its ID now, with the connection slot under that ID; a second such dial to a registered node ends before its control handshake and neither end's registered connection changes; an attempt follows the moved node's registration, a bootstrap supervisor and a dial round leave a registered moved node alone, and both of its book entries are credited | DIAL-9 |
 | A gateway named by its earlier ID fills its held place under its new ID with the ordinary slots full, on a dial and on a call in, and takes it again after a restart under either ID; a node that didn't prove the gateway's ID gets no place and no slot above the ordinary limit; two connected nodes that answer for one gateway hold no place, in either order, and the second is refused while that would pass the ordinary limit, on a call in and on a dial, also when it fills a place of its own; a node two gateways name fills one place; a registration carries its proven earlier IDs to the peer registry in both directions, and a pin by an earlier ID counts as connected with its address exempt | DIAL-9, DIAL-10 |
 | A composite signature verifies only whole: a tampered Ed25519 or ML-DSA half, a truncated signature, another node's key in either half, a credential without an ML-DSA-65 key, and one whose tag-3 entry isn't 1,952 bytes are refused; the ML-DSA seed derivation has a known answer | TLS-4, ID-11, ID-12, ID-13 |
@@ -1780,6 +1793,7 @@ this release tolerates, and keep each hard change explicit.
 | A relay that rebinds like a NAT: migration to a banned IP closes the connection at once, a ban that lands after the move closes it at the next sample, and migration to another IP keeps it with the admitted IP unchanged | PATH-3, PATH-4 |
 | Config round trip, defaults, range errors, removed keys, `nat_traversal` error | CTRL-0–CTRL-24 |
 | Congestion controller is Cubic when unset | CTRL-3 |
+| Initial congestion window defaults to 512 KiB for Cubic and NewReno, obeys explicit overrides, and keeps `quinn-proto`'s default when `None` | CTRL-4 |
 | Stats report the controller, driver and socket counters | OBS-4, OBS-12 |
 | Metrics presence and no per-peer labels | OBS-1, OBS-2 |
 | Each side of a loopback handshake, on its own thread and recorder, counts one `X25519MLKEM1024` key exchange and one `ed25519_mldsa65` signature and no other group or scheme; the hybrid's label is its own name, since rustls has none for a private-use group, and X25519's is rustls' name | OBS-1, TLS-4, TLS-9 |
@@ -2724,3 +2738,60 @@ Changed:
   replacing ML-DSA-65 in records is a hard break.
 - **§16.** Tests for the record signature's known answers, its refusals,
   unknown extensions and each import path.
+
+## 17ah. Changes in version 0.36
+
+BPv1 used to be opt-in, so the default connection cost left out its two
+receive shares. It now runs by default on every stack that runs v2, so a
+default connection negotiates BPv1's control share (512 KiB) and data share
+(8 MiB) as well. At 17 GiB the default budget would fund 100 connections on
+Regtest, not the default 102.
+
+Changed:
+
+- **CTRL-26.** An admitted connection holds 155,772,611 B at the defaults on
+  Mainnet and Testnet, and 157,866,221 B on Regtest. The default
+  `peer_memory_budget_bytes` is 18 GiB, Regtest's need for 102 connections
+  (18,518,273,646 B) rounded up to a whole GiB. It funds 108 connections at
+  Mainnet defaults.
+
+## 17ai. Changes in version 0.37
+
+Under `quinn-proto`'s default initial congestion window (~12 KiB), a new
+connection opens with a small CWND that CUBIC only grows when bytes in flight
+cross its application-limited threshold. BPv1 spreads a 2 MiB block across
+peers in short bursts of 1–2 parts (~31.5–63 KiB per peer), which leaves
+CUBIC application-limited once CWND reaches roughly 65–96 KiB; fresh
+connections stay stalled there for tens of minutes and serialize every 2 MiB
+hop over extra round trips. Setting the default initial congestion window to
+512 KiB eliminates this cold-start trap while staying well below the 16 MiB
+ceiling and without raising congestion events in paired 80-node 2 MiB fleet
+trials.
+
+Changed:
+
+- **CTRL-4.** `initial_window_bytes` now defaults to `524,288` (512 KiB)
+  instead of `quinn-proto`'s controller default.
+- **COMPAT-13.** At the 512 KiB default initial window, a listener with the
+  largest credential also recovers when the datagram that starts its
+  ServerHello is lost; the bounded deadline fallback still holds when
+  `initial_window_bytes` is unset (`None`).
+- **§16.** Tests for the 512 KiB default on Cubic and NewReno, explicit
+  overrides, `None` falling back to `quinn-proto`'s default, and lost
+  ServerHello recovery at the default window versus bounded timeout when
+  unset.
+
+## 17aj. Changes in version 0.38
+
+Block sync's `Status` now follows header sync's cadence, at most one a
+second with a capacity of 602, so a new tip reaches peers without waiting
+for a refill. Its receive share grows by 580 × 53 B, 30,740 B per
+connection.
+
+Changed:
+
+- **CTRL-26.** An admitted connection holds 155,803,351 B at the defaults on
+  Mainnet and Testnet, and 157,896,961 B on Regtest. The default
+  `peer_memory_budget_bytes` stays 18 GiB, which covers Regtest's need for
+  102 connections (18,521,409,126 B). It still funds 108 connections at
+  Mainnet defaults.

@@ -386,9 +386,11 @@ impl ResultIdentity {
                     refusal.expect("the adapter classifies each refusal it makes"),
                 ),
                 AcquirePathReply::Busy => ResultIdentity::Busy,
-                AcquirePathReply::TargetNotRetained => ResultIdentity::TargetNotRetained,
-                AcquirePathReply::NoLocatorIntersection => ResultIdentity::NoLocatorIntersection,
-                AcquirePathReply::HistoryPruned => ResultIdentity::HistoryPruned,
+                AcquirePathReply::TargetNotRetained { .. } => ResultIdentity::TargetNotRetained,
+                AcquirePathReply::NoLocatorIntersection { .. } => {
+                    ResultIdentity::NoLocatorIntersection
+                }
+                AcquirePathReply::HistoryPruned { .. } => ResultIdentity::HistoryPruned,
             },
             HeaderReply::ReadHeaderPath(Ok(ReadPathReply::Page(page))) => {
                 // A page holds at most `MAX_HEADER_SYNC_HEIGHT_RANGE` headers.
@@ -486,8 +488,11 @@ pub enum RetentionEnd {
     /// Together with its capability: a release, an idle expiry, an abandoned
     /// acquire, shutdown, or a read that served the last header.
     WithCapability,
-    /// The continuation cache was full when another consumed lease moved in,
-    /// and this continuation had the lowest lease ID.
+    /// A consumed lease moved into the cache, and this continuation had the
+    /// lowest lease ID among those it could replace. Those are its peer's
+    /// when the peer already held
+    /// [`MAX_PEER_CONTINUATIONS`](super::lease::MAX_PEER_CONTINUATIONS), and
+    /// otherwise all of them when the cache was full.
     Evicted,
     /// An acquire continued from this cached cursor, as lease `into`.
     Continued {

@@ -523,13 +523,46 @@ jobs:
 
   # `zakura-rt`, `zakura-scheduler`, `zakura-sim` and `zakura-quic` have a
   # simulator build behind `--cfg zakura_sim` that no other job compiles.
-  # `zakura-storage` serves the simulator, so it runs here too. Changing RUSTFLAGS
-  # rebuilds every crate, so this job uses its own target directory and cache
-  # key. `zakura-network`'s library and all its tests build under the flag
-  # too. Its suites take minutes, so it runs nightly and on manual dispatch,
-  # never on pull requests or pushes.
+  # `zakura-storage` serves the simulator, so it builds here too, as do
+  # `zakura-network`'s library and tests. Changing RUSTFLAGS rebuilds every
+  # crate, so the simulator jobs use their own target directory and cache key.
+  # This compile check takes about 2 minutes even with a cold cache, well inside
+  # the test shards' time, so pull requests run it and code that only breaks
+  # under the flag can't merge.
+  sim-check:
+    name: zakura_sim compile check
+    needs: changes
+    if: vars.TEMPORARY_PR_CI != 'true' && (needs.changes.outputs.rust == 'true' || github.event_name != 'pull_request')
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_TARGET_DIR: target/sim
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 #v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 #v2.0.1
+        with:
+          toolchain: stable
+          cache-shared-key: zakura-sim
+          cache-on-failure: true
+          cache-save-if: false
+      # Compile only. New clippy lints on the floating stable toolchain shouldn't
+      # fail this job, and this RUSTFLAGS drops the action's default `-D warnings`.
+      - name: Check the simulator build
+        run: |
+          cargo check --locked -p zakura-rt -p zakura-scheduler -p zakura-sim -p zakura-storage -p zakura-quic --all-targets
+          cargo check --locked -p zakura-network --lib --tests
+        env:
+          RUSTFLAGS: --cfg zakura_sim
+
+  # The simulator suites take minutes, so they run nightly and on manual
+  # dispatch, never on pull requests or pushes.
   sim-build:
     name: zakura_sim build
+    needs: sim-check
     if: vars.TEMPORARY_PR_CI != 'true' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
     permissions:
       contents: read
@@ -547,15 +580,6 @@ jobs:
           cache-shared-key: zakura-sim
           cache-on-failure: true
           cache-save-if: ${{ github.ref == 'refs/heads/main' }}
-      # Compile only. New clippy lints on the floating stable toolchain shouldn't
-      # fail this nightly-only job, and this RUSTFLAGS drops the action's
-      # default `-D warnings`.
-      - name: Check the simulator build
-        run: |
-          cargo check --locked -p zakura-rt -p zakura-scheduler -p zakura-sim -p zakura-storage -p zakura-quic --all-targets
-          cargo check --locked -p zakura-network --lib --tests
-        env:
-          RUSTFLAGS: --cfg zakura_sim
       - name: Test the simulator build
         # Use the simulator's optimized profile while retaining debug assertions
         # and overflow checks. Unoptimized scenario runs exceed the job budget.
@@ -759,6 +783,7 @@ jobs:
       - pruned-storage
       - check-no-git-dependencies
       - publish-graph
+      - sim-check
       - sim-build
       - sim-sanitizers
       - sim-feedback
@@ -783,12 +808,13 @@ jobs:
           # that touch no test-relevant paths (unit-tests and zakura-config
           # cascade-skip with build-tests), pruned-storage is push-main only,
           # check-no-git-dependencies is A-release-label only, publish-graph
-          # skips on PRs that do not touch Cargo manifests or this check, and
-          # sim-build, sim-sanitizers and sim-feedback run only on the nightly
-          # schedule and manual dispatch, so a nightly failure still fails
-          # this status and reaches report-nightly-result.
+          # skips on PRs that do not touch Cargo manifests or this check,
+          # sim-check skips like build-tests, and sim-build, sim-sanitizers
+          # and sim-feedback run only on the nightly schedule and manual
+          # dispatch, so a nightly failure still fails this status and reaches
+          # report-nightly-result.
           # Failed, non-skipped jobs still fail this aggregate status.
-          allowed-skips: temporary-unit-tests, check-no-git-dependencies, pruned-storage, zakura-config, build-tests, unit-tests, extended-reissuance-properties, sprout-enabled, network-dependent, publish-graph, sim-build, sim-sanitizers, sim-feedback, zakura-testkit
+          allowed-skips: temporary-unit-tests, check-no-git-dependencies, pruned-storage, zakura-config, build-tests, unit-tests, extended-reissuance-properties, sprout-enabled, network-dependent, publish-graph, sim-check, sim-build, sim-sanitizers, sim-feedback, zakura-testkit
 
   report-nightly-result:
     name: report nightly release test result

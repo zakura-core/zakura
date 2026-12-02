@@ -626,6 +626,8 @@ impl SharedNode {
                     StripeJob::Decode => "decode",
                     StripeJob::Check => "check",
                 };
+                // The `check` share is the all-systematic fast-path rate (decision-10).
+                metrics::counter!("zakura.p2p.bpv1.stripe.jobs", "kind" => label).increment(1);
                 drop(task::spawn_named("bpv1-stripe-job", async move {
                     let Ok(_permit) = node.decode_sem.clone().acquire_owned().await else {
                         return;
@@ -1219,6 +1221,7 @@ impl Bpv1Service {
             ),
             proposer: Mutex::new(memory.leased(ProposerState::new(ProposerConfig {
                 direct_copies: config.proposer_direct_copies,
+                source_first_push: config.proposer_source_first_push,
                 ..ProposerConfig::new(chain_id, local_node)
             }))),
             sessions: Mutex::new(HashMap::new()),

@@ -111,11 +111,10 @@ pub(super) fn solved_block_of(
         tx.zcash_serialize(&mut body)
             .expect("a v6 transaction serializes");
     }
-    // The coinbase is the one transaction outside the body.
-    let tx_count = u32::try_from(non_coinbase.len() + 1).expect("a test block is small");
+    let after_coinbase: Vec<_> = non_coinbase.iter().map(|tx| tx.unmined_id()).collect();
     let lcr = [0x99; 32];
     let commitment = proposer
-        .prepare_commitment(lcr, height, tx_count, &body)
+        .prepare_commitment(lcr, height, &after_coinbase, &body)
         .expect("a post-NU7 template gets a commitment");
     let mut txs = vec![Arc::new(committed_coinbase(height, &commitment.script))];
     txs.extend(non_coinbase);
@@ -752,13 +751,14 @@ impl MachineMesh {
         parts: Vec<VerifiedPart>,
     ) {
         let block_id = envelope.block_id;
+        let coding = envelope.coding;
         let peers: Vec<NodeId> = self.nodes[node]
             .peers
             .keys()
             .map(|&p| self.nodes[p].id)
             .collect();
         let plan = seed_plan(
-            &envelope.coding,
+            &coding,
             self.nodes[node].id,
             &peers,
             self.nodes[node].table.paths(),
@@ -774,7 +774,7 @@ impl MachineMesh {
                 parts: parts.clone(),
             },
         );
-        for output in queue_seeds(block_id, &plan, &parts) {
+        for output in queue_seeds(block_id, &coding, &plan, &parts) {
             let ProposerOutput::QueueSeeds {
                 peer,
                 seeds,

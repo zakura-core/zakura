@@ -1,6 +1,6 @@
 # Spec: `zakura-quic` transport
 
-Status: draft for review, 2026-12-02. Version 0.42.
+Status: draft for review, 2026-12-02. Version 0.43.
 This document is authoritative for the `zakura-quic` crate, its configuration,
 its wire behavior and its `quinn-proto` dependency policy.
 [Decision 0003](../decisions/zakura/0003-zakura-quic-transport.md) records the
@@ -119,6 +119,9 @@ changes API-10 and §16, and §17am lists each change.
 Version 0.42 retries a segmented batch one datagram at a time after `EIO`
 and turns GSO off only after three such failures in a row; it changes
 SOCK-13, OBS-1 and §16, and §17an lists each change.
+Version 0.43 receives up to 32 datagrams per system call on Linux with
+`recvmmsg`, and lets one endpoint wakeup route 64; it changes DEP-7,
+SOCK-13, DRV-8, OBS-1 and §16, and §17ao lists each change.
 
 ## 0. Conventions
 
@@ -194,7 +197,7 @@ Terms:
   | Item | Replaces | Budget |
   | --- | --- | --- |
   | `sys.rs` `unix_interface_ips` (`getifaddrs`, SOCK-10) | `nix`, `memoffset` | ~40 lines, 3 `unsafe` sites |
-  | `socket.rs` `mod linux` (SOCK-13) | `quinn-udp` | ~400 lines, ~12 `unsafe` sites |
+  | `socket.rs` `mod linux` (SOCK-13) | `quinn-udp` | ~480 lines, ~14 `unsafe` sites (**changed in 0.43**: `recvmmsg` adds one site) |
 
   Each item MUST carry `#[allow(unsafe_code)]` on the item alone, a
   `// SAFETY:` comment at each `unsafe` site and a test that runs in CI. An item
@@ -613,7 +616,10 @@ at fork tag `zakura-iroh-v1.1.0-rc.1`, and it keeps their MIT/Apache-2.0 notices
     Three segmented sends in a row that fail with `EIO` disable GSO on that
     socket for good; a segmented send that succeeds resets the count.
     **Changed in 0.42.**
-  - `recvmsg` with `UDP_GRO`, splitting each batch by the reported segment size;
+  - `recvmmsg` with `UDP_GRO`, up to 32 messages per call, splitting each
+    GRO batch by the reported segment size. Each message has its own 64 KiB
+    payload buffer, which the endpoint task keeps on the heap (2 MiB per
+    socket). **Changed in 0.43.**
   - `IP_PKTINFO` and `IPV6_RECVPKTINFO` only on unspecified binds, so a reply
     leaves from the address the peer used;
   - `IP_MTU_DISCOVER` and `IPV6_MTU_DISCOVER` set to `PMTUDISC_PROBE`. MTU
@@ -685,6 +691,8 @@ The driver follows the P2P stack's routine and reactor pattern. No lock guards a
   queue full; serving datagrams first would let a flood starve `close`,
   `set_limits` and PATH-3. The endpoint task likewise MUST serve its events,
   commands, task reaping, close deadline and counter flush before the socket.
+  One endpoint wakeup makes at most 32 receive calls and routes at most 64
+  datagrams or GRO batches. **Changed in 0.43.**
   Both tasks MUST yield to the runtime between input or transmit batches, so
   a busy peer can't hold a worker thread.
 - **DRV-9.** When the peer sends STOP_SENDING, the connection task MUST fail
@@ -1271,7 +1279,7 @@ These are not configurable. Changing one needs a spec change.
 | `zakura.quic.socket.send_buffer_bytes` | gauge | Effective `SO_SNDBUF` |
 | `zakura.quic.socket.kernel_drops` | counter | `/proc/net/udp` drops for this socket (SOCK-7) |
 | `zakura.quic.socket.rebinds` | counter | SOCK-9 rebinds |
-| `zakura.quic.socket.recv_calls` / `.datagrams_received` | counter | Receive system calls and the datagrams they returned; the ratio is the GRO batch size (OBS-12) |
+| `zakura.quic.socket.recv_calls` / `.datagrams_received` | counter | Receive system calls that returned a datagram, and the datagrams they returned; the ratio is the `recvmmsg` and GRO batch size (OBS-12) |
 | `zakura.quic.socket.transmits` / `.datagrams_sent` | counter | Send system calls and the datagrams they carried; the ratio is the GSO batch size (OBS-12) |
 | `zakura.quic.socket.recv_truncated` | counter | Datagrams dropped for `MSG_TRUNC` or `MSG_CTRUNC` (SOCK-13) |
 | `zakura.quic.socket.send_dropped` / `.send_errors` | counter | Sends dropped for a droppable error (an oversized MTU probe, a vanished source address, a retried datagram the socket refused after GSO `EIO`), and other send errors |
@@ -1770,6 +1778,7 @@ this release tolerates, and keep each hard change explicit.
 | `/proc/net/udp` drop counter with a deliberately slow receiver | SOCK-7 |
 | A changed interface list notifies connections once, each connection moves to a fresh remote connection ID, and an open connection keeps working | SOCK-12 |
 | Control-message round trip, and every truncated or lying control message parses to nothing | SOCK-13 |
+| One Linux receive call returns every queued datagram, each in its own buffer with its sender; the default batch calls `try_recv` once per buffer and fails only on the first receive | SOCK-13 |
 | A segmented send that fails with `EIO` goes out again one datagram at a time with the batch's addresses; three such failures in a row turn GSO off, and a success in between resets the count; a retry the socket blocks before any datagram left returns `WouldBlock` | SOCK-6, SOCK-13 |
 | Loopback transfer through the SOCK-13 fast path beats the plain path on the same host | SOCK-13 |
 | An endpoint on injected sockets binds, completes a handshake, rebinds and shuts down without opening an OS socket or starting the kernel drop poller, the GSO probe or the interface watcher | SOCK-3–SOCK-5, SOCK-7, SOCK-9, SOCK-13 |
@@ -2914,3 +2923,26 @@ Changed:
   with `EIO`.
 - **§16.** Tests for the retry, the three-failure limit, the reset after a
   success, and `WouldBlock` during the retry.
+
+## 17ao. Changes in version 0.43
+
+The endpoint task read each datagram or GRO batch with its own `recvmsg`
+call, at most 32 per wakeup. GRO can't merge datagrams from different
+senders, so during a block burst from 50–79 peers each call returned about
+one datagram. On the 80-node 8 MB fleet trials of 2026-11-25, a receiver
+facing 58 senders dropped to 2.6 MB/s of ingress with a 480 ms stall inside
+one data center.
+
+Changed:
+
+- **SOCK-13.** Linux receives with `recvmmsg`, up to 32 messages per call.
+  Other platforms and injected sockets keep one message per call through
+  `UdpIo::try_recv_batch`'s default.
+- **DRV-8.** One wakeup routes at most 64 messages. A `recvmmsg` call saves
+  31 of 32 system calls, which cost about as much as the routing, so a
+  wakeup of 64 takes about as long as 32 did. A socket that returns one
+  message per call still stops at 32 calls.
+- **DEP-7.** The `mod linux` budget grows to ~480 lines and ~14 `unsafe`
+  sites for the `recvmmsg` call.
+- **OBS-1.** `recv_calls` counts calls that returned a datagram.
+- **§16.** Tests for the Linux batch and the default batch.

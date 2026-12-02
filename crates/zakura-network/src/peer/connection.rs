@@ -1107,9 +1107,9 @@ where
                         _ = tx.cancellation() => {
                             // The client receiver was dropped, so we don't need to send on `tx` here.
                             trace!(parent: &span, "client request was cancelled");
-                            let timed_out = matches!(&tx.advertised_block,
-                                Some(super::AdvertisedBlockRequest::TimedPrimary(attempt)) if attempt.timed_out_after_write());
-                            if timed_out {
+                            let abandoned = matches!(&tx.advertised_block,
+                                Some(super::AdvertisedBlockRequest::TimedPrimary(attempt)) if attempt.abandoned_after_write());
+                            if abandoned {
                                 self.record_advertised_block_miss(Some(&super::AdvertisedBlockRequest::Primary));
                             }
                             self.record_unanswered_block_request();

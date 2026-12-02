@@ -2325,9 +2325,9 @@ async fn request_slot_records_unanswered_block_requests() {
     connection_task.abort();
 }
 
-/// Only a dual-stack deadline that interrupts a written advertiser request counts as a miss.
+/// Only a dual-stack drop of a written advertiser request counts as a miss.
 #[tokio::test(start_paused = true)]
-async fn legacy_deadline_charges_only_a_written_advertised_request() {
+async fn dual_stack_drop_charges_only_a_written_advertised_request() {
     for written in [false, true] {
         let (mut peer_tx, peer_rx) = mpsc::channel(4);
         let (connection, mut client_tx, _inbound, mut outbound, _error) = new_test_connection();
@@ -2344,7 +2344,7 @@ async fn legacy_deadline_charges_only_a_written_advertised_request() {
             outbound.next().await.unwrap();
             settle().await;
             tokio::time::advance(Duration::from_secs(3)).await;
-            attempt.legacy_timeout();
+            attempt.abandon_legacy();
             drop(response);
         } else {
             let (busy, busy_response) = client_request(Request::TransactionsById([tx.id()].into()));
@@ -2358,7 +2358,7 @@ async fn legacy_deadline_charges_only_a_written_advertised_request() {
                 .expect("block request fits in the queue");
             settle().await;
             tokio::time::advance(Duration::from_secs(3)).await;
-            attempt.legacy_timeout();
+            attempt.abandon_legacy();
             drop(response);
             peer_tx.send(Ok(Message::Tx(tx))).await.unwrap();
             busy_response.await.unwrap().unwrap();

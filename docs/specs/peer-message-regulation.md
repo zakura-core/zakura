@@ -679,6 +679,19 @@ work before yielding to other runnable work. Grant processing MUST NOT allocate 
 of response jobs. Credit authorizes future responses; it does not allocate executing workers.
 The implementation MUST preserve control progress while response output is blocked.
 
+Before its first page, an `Open` walks the initial target's ancestry down to the nearest locator.
+After the subscription reaches its target, its first following page walks again, from the selected
+tip down to the target. A page pays for itself in output bytes, but a walk deeper than its page does
+not. The publisher MAY meter `Open` walks per connection and hold an `Open` until the meter allows
+it. A near-tip `Open` without auxiliary records costs about as much as a small page: its first page
+reaches the initial target within a few headers, and the selected tip is within as many headers
+above the target. The meter SHOULD NOT hold a subscriber that opens a new subscription a few headers
+behind each new tip.
+
+Zakura charges an `Open` one walk token when its first page job starts, and returns it when that
+first page reaches the target within 16 headers, the selected tip is at most 16 headers above the
+target, and the `Open` asks for no auxiliary records.
+
 `Open` MUST carry `1..=13` unique locator hashes. Its acknowledged cursor MUST be the start
 cursor. It MUST add nonzero header and byte credit. The byte credit MUST fit the fixed response
 fields and one entry under the selected schema. The subscriber MUST select the target from a

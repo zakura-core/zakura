@@ -1,6 +1,6 @@
 # Spec: `zakura-quic` transport
 
-Status: draft for review, 2026-12-02. Version 0.41.
+Status: draft for review, 2026-12-02. Version 0.42.
 This document is authoritative for the `zakura-quic` crate, its configuration,
 its wire behavior and its `quinn-proto` dependency policy.
 [Decision 0003](../decisions/zakura/0003-zakura-quic-transport.md) records the
@@ -116,6 +116,9 @@ API-5 and §16, and §17al lists each change.
 Version 0.41 batches small receive-window grows, so a reader that releases a
 credit hold per frame no longer costs the peer a MAX_DATA packet per frame; it
 changes API-10 and §16, and §17am lists each change.
+Version 0.42 retries a segmented batch one datagram at a time after `EIO`
+and turns GSO off only after three such failures in a row; it changes
+SOCK-13, OBS-1 and §16, and §17an lists each change.
 
 ## 0. Conventions
 
@@ -602,7 +605,14 @@ at fork tag `zakura-iroh-v1.1.0-rc.1`, and it keeps their MIT/Apache-2.0 notices
   path (DEP-7):
   - `sendmsg` with a `UDP_SEGMENT` control message for GSO, probed once per
     process, at most 10 segments per send;
-  - an `EIO` on a segmented send disables GSO on that socket for good;
+  - an `EIO` on a segmented send retries each of its datagrams unsegmented,
+    through the same `sendmsg` path, so the batch keeps its source address
+    and don't-fragment option. A retried datagram the socket refuses with
+    `WouldBlock` is dropped as loss, unless none left yet: then the send
+    returns `WouldBlock` and the connection keeps the transmit (SOCK-6).
+    Three segmented sends in a row that fail with `EIO` disable GSO on that
+    socket for good; a segmented send that succeeds resets the count.
+    **Changed in 0.42.**
   - `recvmsg` with `UDP_GRO`, splitting each batch by the reported segment size;
   - `IP_PKTINFO` and `IPV6_RECVPKTINFO` only on unspecified binds, so a reply
     leaves from the address the peer used;
@@ -1264,7 +1274,8 @@ These are not configurable. Changing one needs a spec change.
 | `zakura.quic.socket.recv_calls` / `.datagrams_received` | counter | Receive system calls and the datagrams they returned; the ratio is the GRO batch size (OBS-12) |
 | `zakura.quic.socket.transmits` / `.datagrams_sent` | counter | Send system calls and the datagrams they carried; the ratio is the GSO batch size (OBS-12) |
 | `zakura.quic.socket.recv_truncated` | counter | Datagrams dropped for `MSG_TRUNC` or `MSG_CTRUNC` (SOCK-13) |
-| `zakura.quic.socket.send_dropped` / `.send_errors` | counter | Sends dropped for a droppable error (an oversized MTU probe, a vanished source address, GSO `EIO`), and other send errors |
+| `zakura.quic.socket.send_dropped` / `.send_errors` | counter | Sends dropped for a droppable error (an oversized MTU probe, a vanished source address, a retried datagram the socket refused after GSO `EIO`), and other send errors |
+| `zakura.quic.socket.gso_eio` | counter | Segmented sends that failed with `EIO` and went out again unsegmented (SOCK-13) |
 | `zakura.quic.endpoint.queue_drops` | counter | Datagrams dropped at a full connection queue (DRV-3) |
 | `zakura.quic.network_changes` | counter | SOCK-12 interface changes passed to connections |
 | `zakura.quic.incoming.accepted` / `.refused` / `.retried` / `.ignored` | counter | ADM-2 outcomes, one per `Incoming` (ADM-1) |
@@ -1759,6 +1770,7 @@ this release tolerates, and keep each hard change explicit.
 | `/proc/net/udp` drop counter with a deliberately slow receiver | SOCK-7 |
 | A changed interface list notifies connections once, each connection moves to a fresh remote connection ID, and an open connection keeps working | SOCK-12 |
 | Control-message round trip, and every truncated or lying control message parses to nothing | SOCK-13 |
+| A segmented send that fails with `EIO` goes out again one datagram at a time with the batch's addresses; three such failures in a row turn GSO off, and a success in between resets the count; a retry the socket blocks before any datagram left returns `WouldBlock` | SOCK-6, SOCK-13 |
 | Loopback transfer through the SOCK-13 fast path beats the plain path on the same host | SOCK-13 |
 | An endpoint on injected sockets binds, completes a handshake, rebinds and shuts down without opening an OS socket or starting the kernel drop poller, the GSO probe or the interface watcher | SOCK-3–SOCK-5, SOCK-7, SOCK-9, SOCK-13 |
 | `bind` keeps the secure inputs: each socket's endpoint config has no seed and the production keys, the TLS provider is ring's with X25519MLKEM1024 as its only key-exchange group, and the dependency graph excludes the deterministic test provider. A `bind_with` handshake uses every injected input, and an injected provider keeps ring's cipher suites | API-2, TLS-9, ADM-10 |
@@ -2885,3 +2897,20 @@ Changed:
   still apply at once, so the hold bound is unchanged.
 - **§16.** Tests that per-frame releases coalesce into one MAX_DATA frame at
   the timer, and that large grows, shrinks and new limits apply at once.
+
+## 17an. Changes in version 0.42
+
+The first `EIO` on a segmented send turned GSO off for the socket's life and
+dropped the whole batch, up to 10 datagrams. One transient device error
+therefore cost every later burst on that socket its send offload, and every
+`EIO` cost the connection a congestion event.
+
+Changed:
+
+- **SOCK-13.** An `EIO` on a segmented send retries each datagram
+  unsegmented through the same `sendmsg` path. Three such failures in a
+  row turn GSO off for good.
+- **OBS-1.** `zakura.quic.socket.gso_eio` counts segmented sends that failed
+  with `EIO`.
+- **§16.** Tests for the retry, the three-failure limit, the reset after a
+  success, and `WouldBlock` during the retry.

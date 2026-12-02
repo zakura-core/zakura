@@ -46,6 +46,8 @@ struct TestPeer {
     peer_inbound: mpsc::Sender<Result<Message, zakura_chain::serialization::SerializationError>>,
     peer_outbound: mpsc::Receiver<Message>,
     inbound_service: MockService<Request, Response, PanicAssertion>,
+    /// The connection's request slot, which records missed announcements.
+    slot: crate::peer::RequestSlot,
 }
 
 impl TestPeer {
@@ -70,6 +72,7 @@ impl TestPeer {
         if let Some(inventory) = inventory {
             client.inv_collector = inventory;
         }
+        let slot = client.request_slot.clone();
 
         TestPeer {
             addr,
@@ -77,6 +80,7 @@ impl TestPeer {
             peer_inbound,
             peer_outbound,
             inbound_service,
+            slot,
         }
     }
 
@@ -1900,46 +1904,126 @@ async fn a_later_announcer_expected_to_deliver_sooner_gets_one_second_request() 
     assert!(attempt.close(), "the downloader can still await that hedge");
 }
 
-/// The three-second fallback is visible to the connection that actually wrote the request.
+/// A full block can take longer than the dual-stack legacy deadline to transfer. Once a legacy
+/// connection owns the request, the deadline must not abandon it: no native peer may have the
+/// block, as when a Zebra miner's block reaches dual nodes only over legacy connections.
 #[tokio::test(start_paused = true)]
-async fn dual_stack_inventory_deadline_passes_over_the_silent_advertiser() -> Result<(), BoxError> {
+async fn dual_stack_deadline_keeps_a_block_request_a_legacy_peer_owns() -> Result<(), BoxError> {
     use crate::zakura::{ZakuraDualStackService, ZakuraSupervisorHandle};
-    let registry = crate::peer_registry::PeerRegistry::default();
-    let mut fast = TestPeer::spawn(1);
-    let mut slow = TestPeer::spawn(2);
-    let _scores = [
-        measured_peer(&mut fast, &registry, Some(10)),
-        measured_peer(&mut slow, &registry, Some(100)),
-    ];
-    let (mut peers, mut guard) = peer_set_with_second_requests(&mut [&mut fast, &mut slow]);
-    announce_block(&mut peers, &mut guard, &fast).await;
-    announce_hash(&mut peers, &mut guard, &fast, OTHER_BLOCK_HASH).await;
-    announce_hash(&mut peers, &mut guard, &slow, OTHER_BLOCK_HASH).await;
+    let _init_guard = zakura_test::init();
+    let block: Arc<Block> = zakura_test::vectors::BLOCK_MAINNET_1_BYTES.zcash_deserialize_into()?;
+    let hash = block.hash();
+    let mut miner = TestPeer::spawn(1);
+    let (mut peers, mut guard) = peer_set_with_peers(&mut [&mut miner], crate::Config::default());
+    announce_hash(&mut peers, &mut guard, &miner, hash).await;
     let router = ZakuraDualStackService::new(
         tower::buffer::Buffer::new(peers, 4),
         ZakuraSupervisorHandle::new(1),
         true,
     );
-    let primary = tokio::spawn(
-        router
-            .clone()
-            .oneshot(Request::block_by_hash(BLOCK_HASH, None)),
-    );
-    let limit = Duration::from_millis(100);
+
+    let mut download = tokio::spawn(router.oneshot(Request::block_by_hash(hash, None)));
     assert_eq!(
-        tokio::time::timeout(limit, fast.peer_outbound.next()).await?,
-        Some(Message::GetData(vec![BLOCK_HASH.into()]))
+        miner.written_now().await,
+        Some(Message::GetData(vec![hash.into()]))
     );
-    tokio::time::advance(Duration::from_secs(3)).await;
-    assert_eq!(fast.written_now().await, None);
-    let next = tokio::spawn(router.oneshot(Request::block_by_hash(OTHER_BLOCK_HASH, None)));
+    tokio::time::advance(Duration::from_secs(10)).await;
+    assert!(
+        futures::poll!(&mut download).is_pending(),
+        "the transfer outlives the dual-stack deadline"
+    );
+
+    miner
+        .peer_inbound
+        .send(Ok(Message::Block(block.into())))
+        .await?;
+    let Response::Blocks(blocks) = download.await?? else {
+        panic!("expected a block response");
+    };
+    assert!(
+        matches!(blocks.as_slice(), [crate::InventoryResponse::Available((block, _))] if block.hash() == hash),
+        "the legacy peer delivered the block"
+    );
+    assert_eq!(miner.written_now().await, None, "the request was sent once");
+    assert!(
+        !miner.slot.announced_block_missed(),
+        "the peer that delivered is not charged a miss"
+    );
+    Ok(())
+}
+
+/// Once a legacy connection owns the request, a native peer that has the block still gets
+/// asked, so a silent legacy announcer cannot hold the block until the caller's timeout. The
+/// silent announcer is charged a miss.
+#[tokio::test(start_paused = true)]
+async fn dual_stack_deadline_races_zakura_when_a_legacy_peer_stays_silent() -> Result<(), BoxError>
+{
+    use crate::zakura::{scripted_peer_handle, ZakuraDualStackService, ZakuraSupervisorHandle};
+    let _init_guard = zakura_test::init();
+    let block: Arc<Block> = zakura_test::vectors::BLOCK_MAINNET_1_BYTES.zcash_deserialize_into()?;
+    let hash = block.hash();
+    let mut silent = TestPeer::spawn(1);
+    let (mut peers, mut guard) = peer_set_with_peers(&mut [&mut silent], crate::Config::default());
+    announce_hash(&mut peers, &mut guard, &silent, hash).await;
+    let supervisor = ZakuraSupervisorHandle::new(1);
+    supervisor
+        .register_handle_for_tests(scripted_peer_handle(
+            Duration::ZERO,
+            Some(Response::Blocks(vec![crate::InventoryResponse::Available(
+                (block.into(), None),
+            )])),
+        ))
+        .await;
+    let router =
+        ZakuraDualStackService::new(tower::buffer::Buffer::new(peers, 4), supervisor, true);
+
+    let started = tokio::time::Instant::now();
+    let download = tokio::spawn(router.oneshot(Request::block_by_hash(hash, None)));
     assert_eq!(
-        tokio::time::timeout(limit, slow.peer_outbound.next()).await?,
-        Some(Message::GetData(vec![OTHER_BLOCK_HASH.into()]))
+        silent.written_now().await,
+        Some(Message::GetData(vec![hash.into()]))
     );
-    assert_eq!(fast.written_now().await, None);
-    primary.abort();
-    next.abort();
+    let Response::Blocks(blocks) =
+        tokio::time::timeout(crate::constants::REQUEST_TIMEOUT / 2, download).await???
+    else {
+        panic!("expected a block response");
+    };
+    assert!(
+        matches!(blocks.as_slice(), [crate::InventoryResponse::Available((block, _))] if block.hash() == hash),
+        "the native peer delivered the block"
+    );
+    assert!(started.elapsed() >= Duration::from_secs(3));
+    let _ = silent.written_now().await;
+    assert!(
+        silent.slot.announced_block_missed(),
+        "the silent announcer is charged a miss"
+    );
+    Ok(())
+}
+
+/// The dual-stack deadline still falls back to Zakura when the buffered legacy peer set holds
+/// the request without handing it to a peer.
+#[tokio::test(start_paused = true)]
+async fn dual_stack_deadline_falls_back_when_no_legacy_peer_takes_the_request(
+) -> Result<(), BoxError> {
+    use crate::zakura::{ZakuraDualStackService, ZakuraSupervisorHandle};
+    let _init_guard = zakura_test::init();
+    let waiting_for_peers =
+        tower::service_fn(|_: Request| futures::future::pending::<Result<Response, BoxError>>());
+    let router = ZakuraDualStackService::new(
+        tower::buffer::Buffer::new(waiting_for_peers, 4),
+        ZakuraSupervisorHandle::new(1),
+        true,
+    );
+
+    // The legacy wait ends at the 3 s deadline. The Zakura path then waits for a
+    // ready peer and answers well within this bound.
+    let started = tokio::time::Instant::now();
+    let download = router.oneshot(Request::block_by_hash(BLOCK_HASH, None));
+    let _ = tokio::time::timeout(Duration::from_secs(60), download)
+        .await
+        .expect("the deadline ends the legacy wait");
+    assert!(started.elapsed() >= Duration::from_secs(3));
     Ok(())
 }
 

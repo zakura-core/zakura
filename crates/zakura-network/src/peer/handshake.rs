@@ -1584,6 +1584,11 @@ where
     ///
     /// Used to limit the number of open connections in Zebra.
     pub connection_tracker: ConnectionTracker,
+
+    /// When the handshake must have finished, usually [`constants::HANDSHAKE_TIMEOUT`]
+    /// after the caller started. The outbound connector sets it before its TCP
+    /// connect, so the connect and the handshake share one budget.
+    pub deadline: Instant,
 }
 
 impl<S, PeerTransport, C> Service<HandshakeRequest<PeerTransport>> for Handshake<S, C>
@@ -1607,6 +1612,7 @@ where
             data_stream,
             connected_addr,
             connection_tracker,
+            deadline: handshake_deadline,
         } = req;
         let inbound_budget = self.inbound_budget.clone();
         let block_checksums = self.block_checksums.clone();
@@ -1651,7 +1657,6 @@ where
         // into the handshake task.
         let is_protected_peer = connected_addr.is_protected_peer(&self.protected_peer_ips);
 
-        let handshake_deadline = Instant::now() + constants::HANDSHAKE_TIMEOUT;
         let handoff_deadline = handshake_deadline - constants::ZAKURA_UPGRADE_FALLBACK_MARGIN;
 
         // # Security

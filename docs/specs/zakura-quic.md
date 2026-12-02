@@ -920,7 +920,8 @@ is today's Zakura logic.
   nothing else holds it. Legacy upgrade hand-offs carry at most 8 addresses,
   so they fit too unless the reserve is smaller than 8. Below that, a
   hand-off with more addresses than the reserve can't start while inbound
-  is full, and the legacy handshake that carried it times out. A maintained
+  is full, and the legacy handshake that carried it keeps the legacy
+  connection (COMPAT-7). A maintained
   dial that doesn't fit right now fails with `ConnectionLimit` and retries
   without counting an attempt.
 - **ADM-13.** When a connection closes, its connection task MUST release the
@@ -1521,7 +1522,11 @@ protocol.
   A dual node MUST also keep the legacy connection when the upgrade's native
   connection hasn't registered before the legacy handshake would time out,
   for example because a firewall drops UDP. Zakura gives up the hand-off
-  500 ms before its 3 s handshake timeout, on both ends.
+  200 ms before its 3 s handshake timeout on both ends, counting an outbound
+  TCP connect against that timeout. The responder registers first and can
+  close TCP just before the initiator gives up, so the initiator's dial
+  still keeps a native connection that registers within 2 s afterwards, and
+  closes one that registers later.
 
 ### 13.1 Extensibility
 
@@ -1808,7 +1813,7 @@ this release tolerates, and keep each hard change explicit.
 | The focused `zakura-network` tests and the full workspace suite with Iroh deleted | No regression |
 | Fleet throughput: one 1 GiB transfer and 64 concurrent streams match or beat the noq build in throughput, at no more CPU per GB | G7, PLAN §8 |
 | Netem matrix (PLAN §7.3): the swap branch matches or beats the current release in every cell beyond noise | PLAN §7.4 |
-| Dual-stack node falls back to legacy against the other ALPN | COMPAT-7 |
+| Dual-stack node falls back to legacy against the other ALPN, and when its native dial can't connect | COMPAT-7 |
 
 ## 17. Feature priority
 
@@ -2809,11 +2814,15 @@ A dual-stack node whose upgrade dial could never complete, for example
 because a firewall dropped UDP, waited up to 15 s for the native connection
 inside a 3 s legacy handshake. The handshake timed out and dropped the
 working TCP connection too, so two such nodes never connected. Each end's
-hand-off now gives up 500 ms before the handshake timeout and keeps the
-legacy connection.
+hand-off now gives up 200 ms before the handshake timeout, with an outbound
+TCP connect counted against it, and keeps the legacy connection. An
+initiator whose hand-off gave up still keeps a native connection that
+registers within 2 s, in case the responder closed TCP first.
 
 Changed:
 
 - **COMPAT-7.** A dual node keeps the legacy connection when the upgrade's
   native connection hasn't registered before the legacy handshake would time
   out, not only after an ALPN mismatch.
+- **ADM-12.** A hand-off that can't start while inbound is full keeps the
+  legacy connection instead of timing out its handshake.

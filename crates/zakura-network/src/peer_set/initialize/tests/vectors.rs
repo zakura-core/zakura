@@ -2718,6 +2718,7 @@ async fn listener_peer_limit_one_handshake_ok_then_drop() {
                 data_stream: tcp_stream,
                 connected_addr: _,
                 connection_tracker,
+                ..
             } = req;
 
             let (fake_client, _harness) = ClientTestHarness::build().finish();
@@ -2770,6 +2771,7 @@ async fn listener_peer_limit_one_handshake_ok_stay_open() {
                     data_stream: tcp_stream,
                     connected_addr: _,
                     connection_tracker,
+                    ..
                 } = req;
 
                 let (fake_client, _harness) = ClientTestHarness::build().finish();
@@ -2848,6 +2850,7 @@ async fn listener_reserves_one_zcashd_compat_inbound_slot() {
                     data_stream: tcp_stream,
                     connected_addr,
                     connection_tracker,
+                    ..
                 } = req;
 
                 let ConnectedAddr::InboundDirect { addr } = connected_addr else {
@@ -2958,6 +2961,7 @@ async fn listener_zcashd_compat_reconnect_bypasses_recent_ip_limit() {
                 data_stream: tcp_stream,
                 connected_addr,
                 connection_tracker,
+                ..
             } = req;
 
             let (fake_client, _harness) = ClientTestHarness::build()
@@ -3035,6 +3039,7 @@ async fn listener_unconditional_peer_reconnect_bypasses_recent_ip_limit() {
                     data_stream: tcp_stream,
                     connected_addr,
                     connection_tracker,
+                    ..
                 } = req;
 
                 let (fake_client, _harness) = ClientTestHarness::build()
@@ -3451,6 +3456,7 @@ async fn listener_zcashd_compat_accept_bypasses_success_delay() {
                     data_stream: tcp_stream,
                     connected_addr,
                     connection_tracker,
+                    ..
                 } = req;
                 let (fake_client, _harness) = ClientTestHarness::build()
                     .with_connected_addr(connected_addr)
@@ -3529,6 +3535,7 @@ async fn listener_drains_ready_accept_burst_with_short_pacing() {
                     data_stream: tcp_stream,
                     connected_addr,
                     connection_tracker,
+                    ..
                 } = req;
                 let (fake_client, _harness) = ClientTestHarness::build()
                     .with_connected_addr(connected_addr)
@@ -3690,6 +3697,7 @@ async fn listener_peer_limit_many_handshake_ok_then_drop() {
                 data_stream: tcp_stream,
                 connected_addr: _,
                 connection_tracker,
+                ..
             } = req;
 
             let (fake_client, _harness) = ClientTestHarness::build().finish();
@@ -3742,6 +3750,7 @@ async fn listener_peer_limit_many_handshake_ok_stay_open() {
                     data_stream: tcp_stream,
                     connected_addr: _,
                     connection_tracker,
+                    ..
                 } = req;
 
                 let (fake_client, _harness) = ClientTestHarness::build().finish();
@@ -4896,6 +4905,7 @@ impl UnconditionalPeerListener {
                     data_stream: tcp_stream,
                     connected_addr,
                     connection_tracker,
+                    ..
                 } = req;
 
                 let (fake_client, _harness) = ClientTestHarness::build()

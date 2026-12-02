@@ -1519,22 +1519,84 @@ fn a_reset_keeps_what_the_peer_has() {
     }
 }
 
-/// A reset drops what an earlier reset parked, so an id the pool never
-/// verified again before the next reset is announced afresh once it is
-/// back.
+/// A parked advert stands until something the peer can see withdraws it,
+/// however many resets come first: a second reset while the id still waits
+/// to be verified again, or one of an empty pool, leaves it parked, and the
+/// re-admission is not announced again.
 #[test]
-fn a_parked_advert_lasts_until_the_next_reset() {
+fn a_parked_advert_outlives_later_resets() {
     let mut bench = Bench::new();
-    let (lost, kept) = (bench.id(0), bench.id(1));
+    let (waiting, back) = (bench.id(0), bench.id(1));
     let session = bench.join(1);
-    bench.add(&[lost, kept]);
-    assert_eq!(bench.take_have(session, usize::MAX), vec![lost, kept]);
+    bench.add(&[waiting, back]);
+    assert_eq!(bench.take_have(session, usize::MAX), vec![waiting, back]);
     bench.new_tip(true);
-    bench.add(&[kept]);
+    bench.add(&[back]);
+    bench.new_tip(true);
+    bench.new_tip(true);
+    bench.add(&[waiting, back]);
     assert!(bench.adverts().is_empty());
+    for id in [waiting, back] {
+        bench.get_txs(session, id);
+        assert_eq!(bench.effects, vec![answer(session, id, true)]);
+    }
+}
+
+/// One read can hold several resets of an id and its re-admissions. Each
+/// re-admission brings the parked advert back, so the next reset parks it
+/// again, and the last re-admission is not announced again.
+#[test]
+fn a_read_of_several_resets_keeps_the_parked_advert() {
+    let mut bench = Bench::new();
+    let id = bench.id(0);
+    let session = bench.join(1);
+    bench.add(&[id]);
+    assert_eq!(bench.take_have(session, usize::MAX), vec![id]);
+    let reset = Change::Removed {
+        id,
+        reason: RemovalReason::Reset,
+    };
+    bench.publish(vec![reset, Change::Added(id), reset, Change::Added(id)]);
+    assert!(bench.adverts().is_empty());
+    bench.get_txs(session, id);
+    assert_eq!(bench.effects, vec![answer(session, id, true)]);
+}
+
+/// A refused re-admission leaves the id out of the pool, as a removal does,
+/// so it withdraws the parked advert, and a later admission is announced
+/// again.
+#[test]
+fn a_refusal_withdraws_a_parked_advert() {
+    let mut bench = Bench::new();
+    let id = bench.id(0);
+    let session = bench.join(1);
+    bench.add(&[id]);
+    assert_eq!(bench.take_have(session, usize::MAX), vec![id]);
     bench.new_tip(true);
-    bench.add(&[lost, kept]);
-    assert_eq!(bench.adverts(), vec![(session, lost)]);
+    bench.publish(vec![Change::Refused(id)]);
+    bench.add(&[id]);
+    assert_eq!(bench.adverts(), vec![(session, id)]);
+}
+
+/// A resync restores a parked advert whose id the snapshot shows, without
+/// a second advert. It drops one still out of the pool, since a snapshot
+/// cannot show whether the id left for good meanwhile, so its re-admission
+/// is announced again.
+#[test]
+fn a_resync_restores_parked_adverts_whose_ids_are_back() {
+    let mut bench = Bench::new();
+    let (back, out) = (bench.id(0), bench.id(1));
+    let session = bench.join(1);
+    bench.add(&[back, out]);
+    assert_eq!(bench.take_have(session, usize::MAX), vec![back, out]);
+    bench.new_tip(true);
+    bench.pool.insert(back, SIZE);
+    bench.resync();
+    assert!(bench.adverts().is_empty());
+    bench.get_txs(session, back);
+    assert_eq!(bench.effects, vec![answer(session, back, true)]);
+    bench.add(&[out]);
+    assert_eq!(bench.adverts(), vec![(session, out)]);
 }
 
 /// A peer's own `NotFound` withdraws what it told this node: an id it

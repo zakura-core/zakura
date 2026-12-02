@@ -99,8 +99,7 @@ pub(crate) struct PeerState {
     pub(crate) submissions: Submissions,
     /// Ids this node announced to it and has not seen leave the pool, with
     /// the change-log position it announced them at, and which of them are
-    /// still queued for a `Have`, and the sent ones a reset parked. Full
-    /// ids.
+    /// still queued for a `Have`. Full ids.
     pub(crate) announced: Announced,
     /// The short ids of what it announced to us or supplied, oldest first,
     /// with the change-log position when it did, to skip adverts. A removal
@@ -109,6 +108,15 @@ pub(crate) struct PeerState {
     /// peer: one advert skipped that should have been sent, or, after one of
     /// the colliding ids leaves the pool, one redundant advert of the other.
     pub(crate) known: Known,
+    /// The short ids of sent adverts a reset parked, with the reset's
+    /// change-log position. The peer still has each advert, but its id is
+    /// out of the pool while the pool verifies it again, so it is not
+    /// served. Reading the id back in the pool restores the advert as sent.
+    /// Reading its removal or refusal, or answering `NotFound` for it,
+    /// withdraws it. As in the skip set, the cap forgets the oldest, and a
+    /// short-id collision or a forgotten entry costs this peer at most one
+    /// advert.
+    pub(crate) parked: Known,
     /// Adverts held for the advert delay, with when they are due.
     pub(crate) held: Held,
     /// Ids announced before this session had both the go and its `Hello`,
@@ -144,6 +152,7 @@ impl PeerState {
             submissions: Submissions::default(),
             announced: Announced::default(),
             known: Known::default(),
+            parked: Known::default(),
             held: Held::default(),
             waiting: IndexMap::new(),
             cursor: 0,
@@ -254,23 +263,47 @@ impl PeerState {
             request.admission_seen = None;
         }
         self.known.forget_before(short, seq);
+        self.parked.forget(short);
         self.held.remove(id);
     }
 
-    /// `id` left the pool at change-log position `seq` for a reset, which
-    /// verifies it again. The peer still has what it had, so the reset
-    /// withdraws only what has not reached it: a sent advert parks until
-    /// the re-admission and the skip set stays, while a queued or held
-    /// advert goes. An outstanding request forgets when it saw the old
-    /// admission.
-    pub(crate) fn reset(&mut self, id: UnminedTxId, seq: u64) {
+    /// `id`, with short id `short`, left the pool at change-log position
+    /// `seq` for a reset, which verifies it again. The peer still has what
+    /// it had, so the reset withdraws only what has not reached it: a sent
+    /// advert parks and the skip set stays, while a queued or held advert
+    /// goes. An outstanding request forgets when it saw the old admission.
+    pub(crate) fn reset(&mut self, id: UnminedTxId, short: u64, seq: u64) {
         if self.announced.get(&id).is_some_and(|at| *at < seq) {
-            self.announced.park(&id);
+            if self.announced.is_sent(&id) {
+                self.parked.mark(short, seq);
+            }
+            self.announced.remove(&id);
         }
         if let Some(request) = self.requests.get_mut(&id) {
             request.admission_seen = None;
         }
         self.held.remove(id);
+    }
+
+    /// `id`, with short id `short`, is in the pool at change-log position
+    /// `seq`. If a reset parked its sent advert, the advert stands again as
+    /// sent, without a second `Have`, unless the peer now has the id
+    /// pending or in flight with this node, here or in a body the reactor
+    /// holds for it, as `held_for_peer` says.
+    pub(crate) fn unpark(
+        &mut self,
+        id: UnminedTxId,
+        short: u64,
+        seq: u64,
+        held_for_peer: impl FnOnce() -> bool,
+    ) {
+        if !self.parked.contains(short) {
+            return;
+        }
+        self.parked.forget(short);
+        if !(self.skips(id, short) || held_for_peer()) {
+            self.announced.insert_sent(id, seq);
+        }
     }
 
     /// The announced bytes of what it is asked for or reserving.
@@ -355,16 +388,10 @@ pub(crate) fn max_span() -> Duration {
 /// [`Announced::take`] puts it in a frame. Only a sent id is served. Every
 /// change to the set goes through here, so a queued id leaves the queue
 /// exactly when it stops being announced.
-///
-/// A reset parks a sent announcement while the pool verifies its id again.
-/// The id is out of the pool then, so a parked one is not served. Reading
-/// the re-admission either restores it as sent or drops it, and the next
-/// reset drops the ones that never came back.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Announced {
     at: HashMap<UnminedTxId, u64>,
     queued: IndexSet<UnminedTxId>,
-    parked: HashSet<UnminedTxId>,
 }
 
 impl Announced {
@@ -384,53 +411,20 @@ impl Announced {
         self.queued.insert(id);
     }
 
-    /// Withdraws `id`'s announcement, sent, queued or parked.
-    pub(crate) fn remove(&mut self, id: &UnminedTxId) {
-        if self.at.remove(id).is_some() {
-            self.queued.shift_remove(id);
-        }
-        self.parked.remove(id);
-    }
-
-    /// Parks `id`'s announcement if it was sent, and withdraws it if it is
-    /// still queued.
-    pub(crate) fn park(&mut self, id: &UnminedTxId) {
-        let sent = self.is_sent(id);
-        self.remove(id);
-        if sent {
-            self.parked.insert(*id);
-        }
-    }
-
-    /// Whether a reset parked `id`'s sent announcement.
-    pub(crate) fn is_parked(&self, id: &UnminedTxId) -> bool {
-        self.parked.contains(id)
-    }
-
-    /// Takes `id` out of the parked announcements, and returns whether it
-    /// was there.
-    pub(crate) fn unpark(&mut self, id: &UnminedTxId) -> bool {
-        self.parked.remove(id)
-    }
-
     /// Records `id` as announced at change-log position `seq` and already
-    /// sent, as a parked announcement is once its id is back.
+    /// sent, as a parked advert is once its id is back.
     pub(crate) fn insert_sent(&mut self, id: UnminedTxId, seq: u64) {
         self.at.insert(id, seq);
     }
 
-    /// Drops every parked announcement.
-    pub(crate) fn clear_parked(&mut self) {
-        self.parked.clear();
+    /// Withdraws `id`'s announcement, sent or not.
+    pub(crate) fn remove(&mut self, id: &UnminedTxId) {
+        if self.at.remove(id).is_some() {
+            self.queued.shift_remove(id);
+        }
     }
 
-    /// The parked announcements.
-    #[cfg(test)]
-    pub(crate) fn parked(&self) -> impl Iterator<Item = &UnminedTxId> {
-        self.parked.iter()
-    }
-
-    /// Keeps only the announcements `keep` accepts. Parked ones stay.
+    /// Keeps only the announcements `keep` accepts.
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&UnminedTxId, &mut u64) -> bool) {
         self.at.retain(|id, seq| keep(id, seq));
         let at = &self.at;
@@ -707,8 +701,9 @@ fn decrement<K: std::hash::Hash + Eq>(counts: &mut HashMap<K, usize>, key: K) {
     }
 }
 
-/// The short ids a peer announced to us or supplied, oldest first, with
-/// the change-log position when it did, indexed by short id.
+/// Short ids, oldest first, each with a change-log position, indexed by
+/// short id, at most [`KNOWN_CAP`]. A session keeps two: the ids its peer
+/// announced to us or supplied, and the sent adverts a reset parked.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Known {
     /// Short ids by when they were last recorded.

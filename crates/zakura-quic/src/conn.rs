@@ -134,7 +134,8 @@ pub struct ConnLimits {
     /// what this node has read.
     pub receive_window: Option<u64>,
     /// Connection-level send window: unacknowledged stream bytes this node
-    /// keeps in flight and buffered.
+    /// keeps in flight and buffered. With `unsent_low_watermark_bytes` set,
+    /// it caps the gated window (CTRL-42).
     pub send_window: Option<u64>,
     /// Bidirectional streams the peer may have open at once.
     pub max_bidi_streams: Option<u32>,

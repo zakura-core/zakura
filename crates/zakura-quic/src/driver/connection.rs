@@ -102,7 +102,11 @@ impl HandshakeAllowance {
 pub(crate) struct CurrentLimits {
     /// The receive window before held credit (API-10).
     pub(crate) receive_window: u64,
+    /// The most stream data quinn-proto may hold, sent or not (CTRL-7).
     pub(crate) send_window: u64,
+    /// With a value, quinn-proto holds at most this much stream data beyond
+    /// the congestion window, within `send_window` (CTRL-42).
+    pub(crate) unsent_low_watermark: Option<u64>,
     pub(crate) max_bidi_streams: u64,
 }
 
@@ -237,6 +241,11 @@ struct ConnTask<S: UdpIo> {
     credit_released: u64,
     /// When a waiting grow goes to quinn-proto even if it stays small.
     credit_flush_at: Option<Instant>,
+    /// The send window quinn-proto last got (CTRL-7, CTRL-42).
+    applied_send_window: u64,
+    /// Streams quinn-proto reported writable and that wait to be served in
+    /// priority order. Kept between calls to reuse its allocation.
+    writable: Vec<StreamId>,
     /// When the load snapshot was last published, and whether it is stale.
     load_published: Option<Instant>,
     load_stale: bool,
@@ -328,6 +337,8 @@ pub(crate) async fn run<S: UdpIo>(params: ConnTaskParams<S>) {
         credit_held: 0,
         credit_released: 0,
         credit_flush_at: None,
+        applied_send_window: limits.send_window,
+        writable: Vec::new(),
         load_published: None,
         load_stale: false,
         last_send_warning: None,
@@ -677,6 +688,8 @@ impl<S: UdpIo> ConnTask<S> {
         // quinn-proto emits no event when the peer migrates: compare. This
         // runs before transmit, so a close it causes goes out now.
         self.check_path(false);
+        // Before the events, so writers the ACKs unblocked see the new room.
+        self.apply_send_window();
         self.process_events();
         self.transmit();
         self.pad_hello();
@@ -795,6 +808,20 @@ impl<S: UdpIo> ConnTask<S> {
     }
 
     fn process_events(&mut self) {
+        let mut writable = mem::take(&mut self.writable);
+        loop {
+            self.poll_events(&mut writable);
+            if writable.is_empty() {
+                break;
+            }
+            self.serve_writable(&mut writable);
+        }
+        self.writable = writable;
+    }
+
+    /// Handles quinn-proto's events until none is left, collecting writable
+    /// streams into `writable`.
+    fn poll_events(&mut self, writable: &mut Vec<StreamId>) {
         while let Some(event) = self.conn.poll() {
             match event {
                 Event::HandshakeDataReady | Event::DatagramReceived | Event::DatagramsUnblocked => {
@@ -806,7 +833,7 @@ impl<S: UdpIo> ConnTask<S> {
                 Event::Stream(StreamEvent::Available { dir: Dir::Bi }) => self.serve_openers(),
                 Event::Stream(StreamEvent::Available { dir: Dir::Uni }) => {}
                 Event::Stream(StreamEvent::Readable { id }) => self.serve_reader(id),
-                Event::Stream(StreamEvent::Writable { id }) => self.serve_writer(id),
+                Event::Stream(StreamEvent::Writable { id }) => writable.push(id),
                 // All sent data is acknowledged, so quinn-proto holds none.
                 Event::Stream(StreamEvent::Finished { id }) => {
                     self.send_payload.remove(&id);
@@ -815,6 +842,48 @@ impl<S: UdpIo> ConnTask<S> {
                     self.on_stopped(id, error_code);
                 }
             }
+        }
+    }
+
+    /// Serves the streams in `writable`, highest stream priority first, and
+    /// empties it.
+    ///
+    /// quinn-proto reports streams blocked on the connection's send window
+    /// last-blocked first. When the window is small (CTRL-42), the first
+    /// writer served takes all of it, so that order would let a low-priority
+    /// stream go ahead of a block in flight. Equal priorities keep
+    /// quinn-proto's order.
+    fn serve_writable(&mut self, writable: &mut Vec<StreamId>) {
+        writable.sort_by_cached_key(|&id| {
+            std::cmp::Reverse(self.conn.send_stream(id).priority().unwrap_or_default())
+        });
+        for id in writable.drain(..) {
+            self.serve_writer(id);
+        }
+    }
+
+    /// Gives quinn-proto its send window: `send_window`, or with an unsent
+    /// low watermark, the congestion window plus the watermark (CTRL-42).
+    ///
+    /// quinn-proto's send window caps the stream data it holds, sent or not.
+    /// The congestion window caps what is in flight. Their difference is what
+    /// can wait unsent, which writers can no longer cancel. The bytes in
+    /// flight stand in for the congestion window when they exceed it, after
+    /// the window shrinks on a loss.
+    fn apply_send_window(&mut self) {
+        let window = match self.limits.unsent_low_watermark {
+            Some(lowat) => self
+                .conn
+                .congestion_state()
+                .window()
+                .max(self.probe.in_flight())
+                .saturating_add(lowat)
+                .min(self.limits.send_window),
+            None => self.limits.send_window,
+        };
+        if window != self.applied_send_window {
+            self.conn.set_send_window(window);
+            self.applied_send_window = window;
         }
     }
 
@@ -1034,8 +1103,8 @@ impl<S: UdpIo> ConnTask<S> {
             self.apply_receive_window(true);
         }
         if let Some(bytes) = limits.send_window {
-            self.conn.set_send_window(bytes);
             self.limits.send_window = bytes;
+            self.apply_send_window();
         }
         if let Some(streams) = limits.max_bidi_streams {
             self.conn
@@ -1584,6 +1653,7 @@ mod tests {
         let limits = CurrentLimits {
             receive_window: 1024,
             send_window: 1024,
+            unsent_low_watermark: None,
             max_bidi_streams: 16,
         };
         let task = ConnTask {
@@ -1608,6 +1678,8 @@ mod tests {
             credit_held: 0,
             credit_released: 0,
             credit_flush_at: None,
+            applied_send_window: limits.send_window,
+            writable: Vec::new(),
             load_published: None,
             load_stale: false,
             last_send_warning: None,
@@ -2235,6 +2307,145 @@ mod tests {
         task.set_limits(ConnLimits::default().with_receive_window(2048));
         assert_eq!(task.quinn_receive_window, 2048 - 335);
         assert_eq!(task.credit_flush_at, None);
+    }
+
+    /// A write far larger than a gated window, and within the peer's stream
+    /// flow control.
+    const GATED_WRITE: usize = 1024 * 1024;
+
+    /// A connected client task with an unsent low watermark (CTRL-42), its
+    /// server peer, and client streams.
+    struct GatedPair {
+        client: quinn_proto::Endpoint,
+        task: ConnTask<TokioUdpIo>,
+        server: quinn_proto::Endpoint,
+        accepted: Option<(ConnectionHandle, quinn_proto::Connection)>,
+        streams: Vec<StreamId>,
+    }
+
+    impl GatedPair {
+        fn connected(lowat: u64, streams: usize) -> Self {
+            let (client, task) = client_task();
+            let mut pair = Self {
+                client,
+                task,
+                server: server_endpoint(),
+                accepted: None,
+                streams: Vec::new(),
+            };
+            pair.pump();
+            assert!(!pair.task.conn.is_handshaking());
+            pair.task.limits.unsent_low_watermark = Some(lowat);
+            pair.task.set_limits(ConnLimits {
+                send_window: Some(32 * 1024 * 1024),
+                ..ConnLimits::default()
+            });
+            pair.streams = (0..streams)
+                .map(|_| pair.task.conn.streams().open(Dir::Bi).unwrap())
+                .collect();
+            pair
+        }
+
+        /// Delivers what quinn-proto holds and its ACKs, then runs the
+        /// task's next drive up to its events.
+        fn ack_and_resume(&mut self) {
+            self.pump();
+            self.task.apply_send_window();
+            self.task.process_events();
+        }
+
+        fn pump(&mut self) {
+            pump(
+                &mut self.client,
+                &mut self.task,
+                &mut self.server,
+                &mut self.accepted,
+            );
+        }
+
+        fn write(&mut self, id: StreamId) {
+            self.task.handle_cmd(ConnCmd::Write {
+                id,
+                data: Bytes::from(vec![5; GATED_WRITE]),
+                reply: oneshot::channel().0,
+            });
+        }
+
+        /// Bytes of the [`GATED_WRITE`] on `id` that quinn-proto took.
+        fn taken(&self, id: StreamId) -> u64 {
+            let left = self
+                .task
+                .sends
+                .get(&id)
+                .and_then(|state| state.writes.front())
+                .map_or(0, |write| write.data.len());
+            // Both fit in u64 on supported targets.
+            (GATED_WRITE - left) as u64
+        }
+    }
+
+    /// CTRL-42: quinn-proto takes the congestion window plus the unsent low
+    /// watermark of a large write, and takes more once ACKs free room.
+    #[tokio::test]
+    async fn the_unsent_gate_holds_a_write_to_the_window_plus_the_watermark() {
+        const LOWAT: u64 = 64 * 1024;
+        let mut pair = GatedPair::connected(LOWAT, 1);
+        let id = pair.streams[0];
+        pair.write(id);
+        let window = pair.task.conn.congestion_state().window();
+        assert_eq!(pair.taken(id), window + LOWAT);
+
+        pair.ack_and_resume();
+        assert!(pair.taken(id) > window + LOWAT);
+    }
+
+    /// CTRL-42 with CTRL-40's priorities: writers blocked on the gated send
+    /// window resume highest priority first, whatever order they blocked in.
+    /// CTRL-26, CTRL-42: the gate never lifts quinn-proto's send window
+    /// above the window the pool leased the connection, and a larger lease
+    /// leaves the gate in charge.
+    #[tokio::test]
+    async fn the_unsent_gate_stays_within_the_leased_send_window() {
+        const LOWAT: u64 = 16 * 1024;
+        let mut pair = GatedPair::connected(LOWAT, 1);
+        let gated = pair.task.applied_send_window;
+        assert!(gated < 32 * 1024 * 1024);
+
+        let leased = gated / 2;
+        pair.task.set_limits(ConnLimits {
+            send_window: Some(leased),
+            ..ConnLimits::default()
+        });
+        assert_eq!(pair.task.applied_send_window, leased);
+
+        pair.task.set_limits(ConnLimits {
+            send_window: Some(32 * 1024 * 1024),
+            ..ConnLimits::default()
+        });
+        assert_eq!(pair.task.applied_send_window, gated);
+    }
+
+    #[tokio::test]
+    async fn writers_blocked_on_the_send_window_resume_by_priority() {
+        let mut pair = GatedPair::connected(16 * 1024, 2);
+        let (high, low) = (pair.streams[0], pair.streams[1]);
+        pair.task.handle_cmd(ConnCmd::SetPriority {
+            id: high,
+            priority: 20,
+        });
+        pair.task.handle_cmd(ConnCmd::SetPriority {
+            id: low,
+            priority: -20,
+        });
+        // quinn-proto reports the last-blocked stream first.
+        pair.write(high);
+        pair.write(low);
+        let before = pair.taken(high);
+        assert_eq!(pair.taken(low), 0);
+
+        pair.ack_and_resume();
+        assert!(pair.taken(high) > before);
+        assert_eq!(pair.taken(low), 0);
     }
 
     /// ADM-13: closing stops every receive half that may buffer data, the

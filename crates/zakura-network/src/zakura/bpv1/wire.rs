@@ -881,9 +881,14 @@ pub const BPV1_STREAMS: [Stream; 2] = [
         // `HeaderMeta` shares the stream with the block traffic it precedes
         // (bpv1-8).
         messages: Some(&[HEADER_META_RULE, PART_RULE, HAVE_RULE, WANT_END_RULE]),
+        // Two outbound frames: one being written and one ready behind it.
+        // Frames past the transport queue can't be cancelled, so the backlog
+        // waits in `DataWriter`'s queue, where a `StripeDone` or `Have`
+        // removes the parts the peer no longer needs and a `HeaderMeta`
+        // goes to the front (bpv1-8).
         queue_depths: Some(StreamQueueDepths {
             inbound: 128,
-            outbound: 128,
+            outbound: 2,
         }),
         // A block in flight outranks header sync, block sync and tx relay on
         // the same connection.

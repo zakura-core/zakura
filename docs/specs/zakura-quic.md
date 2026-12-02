@@ -1,6 +1,6 @@
 # Spec: `zakura-quic` transport
 
-Status: draft for review, 2026-12-02. Version 0.45.
+Status: draft for review, 2026-12-02. Version 0.46.
 This document is authoritative for the `zakura-quic` crate, its configuration,
 its wire behavior and its `quinn-proto` dependency policy.
 [Decision 0003](../decisions/zakura/0003-zakura-quic-transport.md) records the
@@ -125,10 +125,14 @@ SOCK-13, DRV-8, OBS-1 and §16, and §17ao lists each change.
 Version 0.44 raises the stream read-ahead from 4 KiB to 64 KiB, so a run of
 small frames costs one request to the connection task; it changes DRV-6,
 API-10, CTRL-26 and §16, and §17ap lists each change.
-Version 0.45 replaces the per-connection memory budget with one node-wide
+Version 0.45 adds an optional unsent-bytes gate, which keeps at most a low
+watermark of stream data waiting unsent in `quinn-proto`, and resumes writers
+blocked on the send window by priority; it changes CTRL-7, CTRL-40, CTRL-42
+and §16, and §17aq lists each change.
+Version 0.46 replaces the per-connection memory budget with one node-wide
 memory pool, in which receive credit follows requests and send windows
-follow the congestion window; it changes ADM-12, CTRL-26, §9.1, API-9 and
-§16, and §17aq lists each change.
+follow the congestion window; it changes ADM-12, CTRL-26, CTRL-42, §9.1,
+API-9 and §16, and §17ar lists each change.
 
 ## 0. Conventions
 
@@ -1170,7 +1174,8 @@ Rules for every key:
 | CTRL-41 | `min_window_bytes` | optional u64 | unset | 14,720 – 16 MiB | `zakura-quic`'s CUBIC | **New in 0.39.** A loss stops reducing the window at this floor. A loss below the floor keeps the current window. Persistent congestion still drops to two datagrams (RFC 9002 §7.6.2). Unset keeps RFC 9002's two-datagram minimum. Startup fails when it is set with `new_reno`. |
 | CTRL-5 | `stream_receive_window_bytes` | u32 | 16 MiB | 64 KiB – 256 MiB | `stream_receive_window` | The Iroh backend's constant |
 | CTRL-6 | `receive_window_bytes` | optional u32 | unset (32 MiB) | 64 KiB – 1 GiB | `receive_window` | The Iroh backend's constant; the window each connection starts with, which may be below CTRL-5. Unset lets an application choose a smaller handshake window, as Zakura's control share does |
-| CTRL-7 | `send_window_bytes` | u64 | 32 MiB | 64 KiB – 1 GiB | `send_window` | The Iroh backend's constant |
+| CTRL-7 | `send_window_bytes` | u64 | 32 MiB | 64 KiB – 1 GiB | `send_window` | The Iroh backend's constant. It caps the leased send window (CTRL-26), and so the gated window (CTRL-42). |
+| CTRL-42 | `unsent_low_watermark_bytes` | optional u64 | unset | 16 KiB – CTRL-7 | `Connection::set_send_window` before each batch of events | **New in 0.45.** The connection task sets the send window to the congestion window, or the bytes in flight when larger, plus this value, capped at the send window the connection holds (CTRL-26), which CTRL-7 caps. `quinn-proto` then holds about this much stream data unsent once the congestion window is full, like Linux's `TCP_NOTSENT_LOWAT`, and the rest of a write waits in the handle's queue. Unset keeps the static CTRL-7 window. Off by default until a fleet trial measures it. |
 | CTRL-9 | `ack_frequency` | bool | `false` | — | `ack_frequency_config` | Sends ACK_FREQUENCY frames when `true` (WIRE-9) |
 | CTRL-10 | `idle_timeout_secs` | u32 | 150 | 30 – 600 | `max_idle_timeout` | The Iroh backend's constant. MUST exceed `keep_alive_interval_secs` × 3. |
 | CTRL-11 | `keep_alive_interval_secs` | u32 | 10 | 1 – 60 | `keep_alive_interval` | The Iroh backend's value |
@@ -1337,7 +1342,9 @@ These are not configurable. Changing one needs a spec change.
   higher priority than bulk transfer on the same connection: BPv1 control
   (30), BPv1 data (20) and header sync (10) run above block sync, discovery,
   legacy gossip and tx relay (0). Priority is local and never on the wire.
-  **Changed in 0.40.**
+  **Changed in 0.40.** Writers blocked on the connection's send window
+  resume highest priority first; equal priorities keep `quinn-proto`'s
+  order. **Changed in 0.45.**
 
 ## 10. Migration
 
@@ -1939,7 +1946,8 @@ this release tolerates, and keep each hard change explicit.
 | Behind a relay that makes three PTOs last seconds, a draining connection leaves the live count so a new inbound peer connects, and with the allowance full it drops its state at once | ADM-13 |
 | Happy-eyeballs dial with mixed v4/v6 addresses and one black-holed address | DIAL-1–DIAL-6 |
 | A relay that rebinds like a NAT: migration to a banned IP closes the connection at once, a ban that lands after the move closes it at the next sample, and migration to another IP keeps it with the admitted IP unchanged | PATH-3, PATH-4 |
-| Config round trip, defaults, range errors, removed keys, `nat_traversal` error | CTRL-0–CTRL-24, CTRL-41 |
+| Config round trip, defaults, range errors, removed keys, `nat_traversal` error | CTRL-0–CTRL-24, CTRL-41, CTRL-42 |
+| With an unsent low watermark, `quinn-proto` takes the congestion window plus the watermark of a large write, and more once ACKs free room; writers blocked on the send window resume highest priority first | CTRL-40, CTRL-42 |
 | Congestion controller is Zakura's CUBIC when unset | CTRL-3 |
 | CUBIC: an idle gap or sparse sends that drain between them leave the epoch unchanged; one ACK grows the window by at most one datagram and one round trip by at most half; the window regrows past its last maximum without loss; losses respect `min_window_bytes` and persistent congestion drops below it | CTRL-3, CTRL-41 |
 | Initial congestion window defaults to 512 KiB for Cubic and NewReno, obeys explicit overrides, and keeps `quinn-proto`'s default when `None` | CTRL-4 |
@@ -3069,9 +3077,35 @@ Changed:
 
 ## 17aq. Changes in version 0.45
 
+`quinn-proto` took every write up to the 32 MiB send window (CTRL-7), the
+peer's flow control permitting. The congestion window, about 280 KiB on the
+fleet, was the only limit on what left. A BPv1 sender's queued parts therefore
+left its cancellable queue within a millisecond and waited unsent in
+`quinn-proto`, where a later `StripeDone` or `Have` couldn't remove them. In
+the 2026-12-01 80-node 8 MB control run, receivers dropped 258,461 parts that
+arrived after their stripe was done, about 17 GB.
+
+Changed:
+
+- **CTRL-42.** The optional `unsent_low_watermark_bytes` sets the send window
+  to the congestion window plus the watermark before each batch of events.
+  The congestion window, not the bytes in flight, sets the base: the task
+  reads bytes in flight only after each ACK batch, so between ACKs a base of
+  bytes in flight would cap a burst's first round trip at the watermark.
+- **CTRL-7.** With CTRL-42 set, `send_window_bytes` caps the gated window.
+- **CTRL-40.** `quinn-proto` reports streams blocked on the send window
+  last-blocked first, and with a small window the first writer takes all the
+  room. The task now resumes them highest priority first.
+- **§16.** Tests for the gate and for the resume order.
+
+`quinn-proto` needs no change: `Connection::set_send_window` and the
+controller's window are public.
+
+## 17ar. Changes in version 0.46
+
 `peer_memory_budget_bytes` sized every connection for worst-case windows, so
 an idle peer held as much memory as a busy one, and the budget bounded only
-QUIC flow-control credit. Version 0.45 replaces it with one node-wide
+QUIC flow-control credit. Version 0.46 replaces it with one node-wide
 `[memory]` budget and a lease pool. An idle peer holds only its bases,
 receive credit follows the node's requests, and send windows follow the
 congestion window.
@@ -3098,3 +3132,5 @@ Changed:
   `limits_applied` and `receive_credit_excess`. `set_limits` returns its
   sequence number. The connection task absorbs shrink debt before it grows
   a window.
+- **CTRL-42.** The unsent-bytes gate caps at the connection's leased
+  send window, which CTRL-7 caps.

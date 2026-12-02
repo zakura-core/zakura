@@ -863,6 +863,48 @@ fn frontier_inputs_follow_committed_frontier_changes() {
     );
 }
 
+/// A peer that reads slowly leaves the data stream's backlog in the
+/// writer's queue, where a `StripeDone` can still cancel it. Only the frame
+/// in flight and the transport queue's declared depth leave the queue.
+#[tokio::test]
+async fn a_stalled_data_stream_keeps_its_backlog_cancellable() {
+    use super::{
+        codec::encode_body,
+        service::DataWriter,
+        wire::{DataQueueItem, BPV1_STREAMS},
+    };
+    const PARTS: usize = 10;
+
+    let depth = BPV1_STREAMS[1]
+        .queue_depths
+        .expect("the data stream declares its depths")
+        .outbound;
+    let (send, _recv) = framed_channel(depth);
+    let mut writer = DataWriter::new(send);
+    let block_id = block::Hash([4; 32]);
+    let parts = encode_body(&Profile::TINY, &[5u8; 96], 2)
+        .expect("TINY body encodes")
+        .parts;
+    for part in parts.iter().cycle().take(PARTS) {
+        writer.push(DataQueueItem::Part {
+            block_id,
+            stripe: 0,
+            part: part.clone(),
+            push: false,
+        });
+    }
+    // The writer hands frames on until the reader's queue is full.
+    while writer.is_writing()
+        && tokio::time::timeout(Duration::from_millis(50), writer.written())
+            .await
+            .is_ok()
+    {
+        writer.start();
+    }
+    // Two frames wait in the transport queue and one in flight.
+    assert_eq!(writer.queue.cancel_stripe(block_id, 0), PARTS - 3);
+}
+
 #[tokio::test]
 async fn data_writer_delays_but_never_drops_behind_a_slow_reader() {
     use super::{

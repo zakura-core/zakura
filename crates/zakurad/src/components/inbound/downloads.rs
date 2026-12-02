@@ -3233,14 +3233,15 @@ mod tests {
         // The local submission's download takes the first freed slot, and the deferred block
         // takes the next one.
         for (finished, next) in [(hash(99), block.hash()), (block.hash(), hash(98))] {
-            let mut admission = downloads.spawner.admission();
-            let (replacement, _) = oneshot::channel();
-            let (sender, _) = admission
-                .cancel_handles
-                .get_mut(&finished)
-                .expect("the peer's current download is active");
-            let _ = std::mem::replace(sender, replacement).send(());
-            drop(admission);
+            {
+                let mut admission = downloads.spawner.admission();
+                let (replacement, _) = oneshot::channel();
+                let (sender, _) = admission
+                    .cancel_handles
+                    .get_mut(&finished)
+                    .expect("the peer's current download is active");
+                let _ = std::mem::replace(sender, replacement).send(());
+            }
 
             assert_eq!(
                 tokio::time::timeout(Duration::from_millis(1), requests.recv())

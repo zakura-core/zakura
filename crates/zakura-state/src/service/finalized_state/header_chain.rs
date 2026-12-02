@@ -1045,7 +1045,9 @@ struct CanonicalHeaderPathCursor {
 }
 
 impl CanonicalHeaderPathCursor {
-    fn lease(&self) -> RetainedPathLease {
+    /// The lease this cursor backs, reporting the retained headers its
+    /// acquisition `walked`.
+    fn lease(&self, walked: u32) -> RetainedPathLease {
         RetainedPathLease {
             lease_id: self.lease_id,
             peer: self.peer,
@@ -1054,6 +1056,7 @@ impl CanonicalHeaderPathCursor {
             common_ancestor: self.common_ancestor,
             scope: self.scope,
             idle_deadline: self.idle_deadline,
+            walked,
         }
     }
 }
@@ -1068,6 +1071,8 @@ struct RetainedPathLeaseSpec {
     position: CanonicalHeaderPathPosition,
     retained_path: Arc<[block::Hash]>,
     capacity: RetainedPathCapacity,
+    /// Retained headers the acquisition walked; see [`RetainedPathLease::walked`].
+    walked: u32,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -1329,7 +1334,7 @@ impl RetainedPathLeaseRegistry {
             idle_deadline: now + RETAINED_PATH_LEASE_IDLE,
             capacity: spec.capacity,
         };
-        let lease = cursor.lease();
+        let lease = cursor.lease(spec.walked);
         self.by_peer.insert(spec.peer, cursor);
         RetainedPathLeaseOutcome::Acquired(Box::new(lease))
     }
@@ -2381,6 +2386,7 @@ impl HeaderChainReader {
                     position: cursor.position,
                     retained_path: cursor.retained_path,
                     capacity,
+                    walked: 0,
                 },
             );
         }
@@ -2403,6 +2409,8 @@ impl HeaderChainReader {
             },
             None => Vec::new(),
         };
+        // The path holds the target and each parent the walk read.
+        let walked = u32::try_from(path.len().saturating_sub(1)).unwrap_or(u32::MAX);
         let target = match path.first().copied() {
             Some(target) => target,
             None => match read.finalized_frontier(target_tip_hash)? {
@@ -2472,6 +2480,7 @@ impl HeaderChainReader {
                 position,
                 retained_path,
                 capacity,
+                walked,
             },
         )
     }

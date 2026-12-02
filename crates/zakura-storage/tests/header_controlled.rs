@@ -197,6 +197,7 @@ fn foreign_path(port: &ControlledPort, target: Frontier) -> RetainedHeaderPath {
         HeaderFixture::regtest().anchor(),
         target,
         HeaderWorkAuthority::for_target(&port.engine().snapshot(), target.hash),
+        0,
     )
 }
 
@@ -1129,6 +1130,7 @@ fn released_and_forged_handles_cannot_read() {
         live.common_ancestor,
         live.target,
         live.scope,
+        live.walked,
     );
     let (read, completion) = run(&port, port.read_header_path(forged, first_page()));
     assert!(matches!(read, Ok(ReadPathReply::Unavailable)));
@@ -1179,6 +1181,7 @@ fn records_carry_attribution_and_digests() {
                 path.common_ancestor,
                 path.target,
                 path.scope,
+                path.walked,
             );
             let mut reads = [
                 port.read_header_path(path, first_page()),

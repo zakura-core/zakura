@@ -133,7 +133,7 @@ impl Store {
             return Ok(AcquirePathReply::CapacityBusy(signal.clone()));
         }
         let Some(&(target, _)) = self.tree.nodes.get(&request.target_tip_hash) else {
-            return Ok(AcquirePathReply::TargetNotRetained);
+            return Ok(AcquirePathReply::TargetNotRetained { walked: 0 });
         };
         let continued = self
             .continuations
@@ -151,14 +151,15 @@ impl Store {
                 let mut current = target;
                 while !request.locator_hashes.contains(&current.hash) {
                     self.walk_steps += 1;
-                    walked += 1;
                     current = match self.tree.parent(current) {
                         Some(parent) => parent,
                         None if current.height == block::Height(0) => {
-                            return Ok(AcquirePathReply::NoLocatorIntersection)
+                            return Ok(AcquirePathReply::NoLocatorIntersection { walked })
                         }
-                        None => return Ok(AcquirePathReply::HistoryPruned),
+                        None => return Ok(AcquirePathReply::HistoryPruned { walked }),
                     };
+                    // As state counts it: parents read, not lookups tried.
+                    walked += 1;
                 }
                 current
             }
@@ -2006,7 +2007,7 @@ async fn a_stall_from_an_older_selected_chain_retries_at_once() {
     harness.drain().await;
     port.store()
         .acquire_script
-        .push_back(Ok(AcquirePathReply::TargetNotRetained));
+        .push_back(Ok(AcquirePathReply::TargetNotRetained { walked: 0 }));
     port.acquire_gate.add_permits(Semaphore::MAX_PERMITS);
     let h = block::Height;
     assert_eq!(pages(&harness.deliver_all().await), [(h(3), h(5), false)]);
@@ -2289,6 +2290,154 @@ fn a_reopened_session_shares_its_connections_walk_meter() {
         reopened.state.walk_due(),
         Some(start + OPEN_WALKS.refill_interval)
     );
+}
+
+/// A near-tip `Open` without records gets its walk token back once its first
+/// page is sent: the page reaches the target in at most [`NEAR_TIP_HEADERS`]
+/// headers, and the selected tip is at most that many headers above the
+/// target. Reopening one header behind each new tip never waits, even from a
+/// new session each time, even once the meter is empty. A deeper walk, a tip
+/// further on, a schema-1 page, and a page that stops short all keep their
+/// tokens.
+///
+/// [`NEAR_TIP_HEADERS`]: super::state::NEAR_TIP_HEADERS
+#[test]
+fn a_near_tip_open_gets_its_walk_token_back() {
+    use super::state::{Page, NEAR_TIP_HEADERS as NEAR, OPEN_WALKS};
+    use crate::zakura::regulation::SharedBucket;
+
+    /// The test chain's header at `height`.
+    fn header(height: u32) -> Frontier {
+        let byte = u8::try_from(height).expect("the test stays below 256 headers");
+        Frontier::new(block::Height(height), block::Hash([byte; 32]))
+    }
+    /// Open one subscription under `schema` in a new session on the
+    /// connection's `meter` at `now`: its only locator is `parent`, its job
+    /// reads the selected tip `tip`, and its first page carries `count`
+    /// headers. Returns whether the meter let the job start.
+    fn open(
+        meter: &SharedBucket,
+        now: zakura_rt::time::Instant,
+        (parent, target, tip): (u32, u32, u32),
+        count: u32,
+        schema: AuxSchema,
+    ) -> bool {
+        // Room for one more header than the bound, so each page fits its job.
+        let pages = PageLimits {
+            max_headers: NEAR + 1,
+            max_bytes: 1 << 20,
+            ..limits()
+        };
+        let mut owner = PublisherOwner::new(pages).with_open_walks(meter.clone());
+        let mut subscriber = Subscriber::new();
+        let update = subscriber.open(header(target).hash, vec![header(parent)], credit(), schema);
+        assert_eq!(owner.apply(&update), Ok(Applied::Live));
+        let selected = snapshot(header(tip), 1, header(0));
+        let Some(job) = owner.state.next_job::<HB>(Some(&selected), now) else {
+            return false;
+        };
+        assert!(count <= job.count, "the page fits its job");
+        let last = header(parent + count);
+        let entries = usize::try_from(count).expect("a small count fits usize");
+        let page = Page {
+            parent: header(parent),
+            last,
+            target: header(target),
+            count,
+            reaches_target: last.hash == header(target).hash,
+            payload_len: HEADERS_RESPONSE_FIXED_BYTES + entries * entry_bytes(HB, schema),
+        };
+        assert!(owner.state.commit(job.key, &page));
+        true
+    }
+
+    let meter = SharedBucket::new(OPEN_WALKS);
+    let now = zakura_rt::time::Instant::now();
+    let none = AuxSchema::None;
+    // Every other reopen reads a tip one header past its target.
+    for target in 1..=OPEN_WALKS.capacity * 4 {
+        let tip = target + target % 2;
+        let reopened = open(&meter, now, (target - 1, target, tip), 1, none);
+        assert!(reopened, "reopen at {target} waits");
+    }
+    assert!(open(&meter, now, (0, NEAR, 2 * NEAR), NEAR, none));
+    // A walk one header too deep, a tip one header too far, a schema-1 page,
+    // and a short page.
+    assert!(open(&meter, now, (0, NEAR + 1, NEAR + 1), NEAR + 1, none));
+    assert!(open(&meter, now, (NEAR, NEAR + 1, 2 * NEAR + 2), 1, none));
+    assert!(open(&meter, now, (0, 1, 1), 1, AuxSchema::V1));
+    assert!(open(&meter, now, (0, 5, 5), 1, none));
+    // The meter is empty. A near-tip `Open` still starts, leaves the meter
+    // owing, and pays that back, so the next one starts too.
+    for target in 1..=2 {
+        let reopened = open(&meter, now, (target - 1, target, target), 1, none);
+        assert!(reopened, "reopen at {target} on an empty meter waits");
+    }
+    // One more spent `Open` starts and leaves the meter owing.
+    assert!(open(&meter, now, (0, 5, 5), 1, none));
+    let held = open(&meter, now, (0, 1, 1), 1, none);
+    assert!(!held, "spent walks keep their tokens");
+}
+
+/// After a reorg off a follower's last header, its next lease walks the new
+/// tip's ancestry, finds no locator, and is refused. That walk spends the
+/// walk meter even though the follower's near-tip `Open` got its token back.
+/// A refusal that storage reports without a walk, as for a finalized target,
+/// spends nothing.
+#[tokio::test]
+async fn a_follow_lease_refused_after_a_walk_spends_the_walk_meter() {
+    use super::state::{Page, OPEN_WALKS};
+    use crate::zakura::regulation::SharedBucket;
+
+    let port = FakePort::new(Semaphore::MAX_PERMITS);
+    let genesis = port.genesis;
+    let target = port.grow(1)[0];
+    let meter = SharedBucket::new(OPEN_WALKS);
+    let mut owner = PublisherOwner::new(limits()).with_open_walks(meter.clone());
+    let mut subscriber = Subscriber::new();
+    let open = subscriber.open(target.hash, vec![genesis], credit(), AuxSchema::None);
+    assert_eq!(owner.apply(&open), Ok(Applied::Live));
+    let now = zakura_rt::time::Instant::now();
+    let first = owner
+        .state
+        .next_job::<HB>(Some(&snapshot(target, 1, genesis)), now)
+        .expect("the meter is full");
+    let page = Page {
+        parent: genesis,
+        last: target,
+        target,
+        count: 1,
+        reaches_target: true,
+        payload_len: HEADERS_RESPONSE_FIXED_BYTES + entry_bytes(HB, AuxSchema::None),
+    };
+    assert!(owner.state.commit(first.key, &page));
+    // A longer branch from genesis replaces the follower's last header.
+    let fork = port.store().tree.extend(genesis, 2);
+    port.select(fork[1]);
+    let follow = owner
+        .state
+        .next_job::<HB>(Some(&snapshot(fork[1], 2, genesis)), now)
+        .expect("the new tip is above the last header");
+    let lease_owner = LeaseOwner {
+        peer: SourceId::from_digest(peer(7).digest()),
+        session_id: 1,
+    };
+    port.store()
+        .acquire_script
+        .push_back(Ok(AcquirePathReply::NoLocatorIntersection { walked: 0 }));
+    for _ in 0..2 {
+        let output = super::run_job::<HB>(&*port, lease_owner, &meter, &follow).await;
+        assert!(matches!(
+            output,
+            Err(Refusal::Settled(Output::End(
+                HeadersOutcomeCode::SubscriptionSuperseded
+            )))
+        ));
+    }
+    for _ in 1..OPEN_WALKS.capacity {
+        assert!(meter.take(now).is_ok());
+    }
+    assert!(meter.take(now).is_err(), "the refused walk spent a token");
 }
 
 /// A peer that reopens for walks soon meets the meter, and each `Open` the

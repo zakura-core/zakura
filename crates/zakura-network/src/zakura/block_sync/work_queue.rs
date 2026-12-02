@@ -507,12 +507,11 @@ impl WorkQueue {
 
     /// Put back provisional heights **without** notifying waiters.
     ///
-    /// Used by a peer routine to put back a chunk it took but chose not to issue
-    /// (e.g. the heights are in its own short retry-avoid window after it just
-    /// failed them). Notifying here would re-wake the returning routine's own
-    /// freshly-registered `available` future and busy-loop the want-work arm
-    /// (a self-wake spin); other peers were already woken by the original failure
-    /// return, so suppressing the notify only affects the caller.
+    /// Used when funding or publication refuses a take. Notifying here would
+    /// re-wake the returning routine's own freshly-registered `available`
+    /// future, and its next pass would take and refuse the same run again (a
+    /// self-wake spin). A budget refusal ends with a budget release, which
+    /// wakes every routine through the capacity notification.
     fn return_unpublished(&self, items: &[(block::Height, WorkItem)]) {
         self.lock().state.return_unpublished(items);
     }
@@ -903,6 +902,19 @@ impl WorkQueue {
         self.lock()
             .state
             .first_pending_in_range(low, high, |hash| self.is_body_claimed(hash, now))
+    }
+
+    /// The item a take over `low..=high` would start with. See
+    /// [`WorkQueueState::first_pending_item_in_range`].
+    pub(super) fn first_pending_item_in_range(
+        &self,
+        low: block::Height,
+        high: block::Height,
+    ) -> Option<(block::Height, WorkItem)> {
+        let now = Instant::now();
+        self.lock()
+            .state
+            .first_pending_item_in_range(low, high, |hash| self.is_body_claimed(hash, now))
     }
 
     pub(super) fn max_in_flight(&self) -> Option<block::Height> {

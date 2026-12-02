@@ -135,8 +135,10 @@ pub(super) enum Lane {
 /// else from the first pending height above the floor.
 ///
 /// `take` takes a lane's plan from the work queue and returns the run's first
-/// height, or `None` for an empty run. `first_pending` finds the above-floor
-/// lane's start, and runs only when that lane plans.
+/// height, or `None` for an empty run. It returns a stop instead when the
+/// routine must not take the run at all, which ends the attempt.
+/// `first_pending` finds the above-floor lane's start, and runs only when that
+/// lane plans.
 ///
 /// The probe and the take run at separate synchronization points, so another
 /// routine can take `floor_start` first. The floor take then starts above the
@@ -146,11 +148,11 @@ pub(super) fn take_lanes(
     limits: &FillLimits,
     snapshot: AdmissionSnapshot,
     floor_start: Option<block::Height>,
-    mut take: impl FnMut(Lane, TakePlan) -> Option<block::Height>,
+    mut take: impl FnMut(Lane, TakePlan) -> Result<Option<block::Height>, FillStop>,
     first_pending: impl FnOnce() -> Option<block::Height>,
 ) -> Result<Lane, FillStop> {
     if let Some(plan) = plan_floor(limits, snapshot, floor_start)? {
-        if let Some(first) = take(Lane::Floor, plan) {
+        if let Some(first) = take(Lane::Floor, plan)? {
             if request_priority(snapshot.download_floor, first) == RequestPriority::AboveFloor {
                 limits.above_floor_slot()?;
             }
@@ -160,7 +162,7 @@ pub(super) fn take_lanes(
 
     limits.above_floor_slot()?;
     let plan = plan_above_floor(limits, snapshot, first_pending())?;
-    take(Lane::AboveFloor, plan)
+    take(Lane::AboveFloor, plan)?
         .map(|_| Lane::AboveFloor)
         .ok_or(FillStop::NoWork)
 }

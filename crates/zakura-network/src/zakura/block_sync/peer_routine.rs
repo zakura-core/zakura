@@ -434,12 +434,13 @@ impl PeerRoutine {
             if self.io.cancel.is_cancelled() {
                 return Ok(());
             }
-            // missed-wake safety: create every `Notified` BEFORE the fill
-            // attempt. These `Notify`s use `notify_waiters` (no stored
-            // permit), which wakes every `Notified` created before the call,
-            // polled or not. A release/extend that lands between the
-            // fill-check and the await therefore still wakes the routine; a
-            // `Notified` created after it would miss it and stall the routine.
+            // missed-wake safety: register all `Notify`s via
+            // `Notified::enable()` BEFORE the fill attempt. These
+            // `Notify`s use `notify_waiters` (no stored permit), so a
+            // release/extend that lands between the fill-check and the await
+            // would be lost if we registered after — the routine would stall.
+            // Registering stores no waker, so the floor ranking wakes the
+            // routine only when the select below polls it.
             let pool_version_before = memory_pool.capacity_version();
             let capacity = budget.subscribe_capacity().notified();
             let available = work.subscribe_available().notified();
@@ -462,11 +463,13 @@ impl PeerRoutine {
                 self.handle_deadlines(now)?;
             }
             self.flush_pending_status();
-            let retry_filter_deadline = if self.io.session.outbound_capacity() > 0 {
-                self.try_fill().retry_at
+            let (retry_filter_deadline, floor_deferred) = if self.io.session.outbound_capacity() > 0
+            {
+                let report = self.try_fill();
+                (report.retry_at, report.floor_deferred)
             } else {
                 self.gc_skipped_outstanding();
-                None
+                (None, false)
             };
             let waiting_on = self.io.pool_wait_consumer();
             let outbound_queue_has_capacity = self.io.session.outbound_capacity() > 0;
@@ -540,7 +543,11 @@ impl PeerRoutine {
                 _ = &mut available => {
                     self.trace_wake("work_added");
                 }
-                _ = &mut floor_ranking => {
+                // Only a pass that deferred the floor can gain work from a
+                // ranking change. Every `Status` that moves a peer's servable
+                // range changes the ranking, so waking every routine for it
+                // costs one wake per routine per status.
+                _ = &mut floor_ranking, if floor_deferred => {
                     self.trace_wake("floor_ranking_changed");
                 }
                 entry = request_pool.entry(), if self.state.request_pool_waiting => { drop(entry); }
@@ -850,9 +857,9 @@ impl PeerRoutine {
     /// Sleep future resolving at the earliest wake the routine schedules for
     /// itself: the soonest outstanding request deadline (own-timeout), block
     /// liveness deadline, pending status refresh, or the soonest retry-avoid expiry
-    /// (local failure bias or registry-owned floor-watchdog hard exclude), so a routine that quiet-returned
-    /// its only work re-runs want-work once the bias lifts even if no external event
-    /// arrives. Defaults to a long idle sleep when none exists.
+    /// (local failure bias or registry-owned floor-watchdog hard exclude), so a routine whose
+    /// retry filter refused its only work re-runs want-work once the bias lifts even if no
+    /// external event arrives. Defaults to a long idle sleep when none exists.
     fn earliest_deadline_sleep(&self, retry_filter_deadline: Option<Instant>) -> time::Sleep {
         let now = Instant::now();
         let floor_watchdog_avoid = self
@@ -2130,6 +2137,155 @@ mod tests {
         assert!(work.in_flight_contains(block::Height(1)));
         assert!(!work.pending_contains(block::Height(1)));
         assert_eq!(Instant::now(), before_refill);
+
+        cancel.cancel();
+        assert!(timeout(Duration::from_secs(1), running)
+            .await
+            .unwrap()
+            .is_ok());
+    }
+
+    /// Counts the wakes of a task.
+    #[derive(Default)]
+    struct WakeCount(std::sync::atomic::AtomicUsize);
+
+    impl std::task::Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// A routine whose fill deferred no floor work cannot gain work from a
+    /// floor ranking change, so a ranking change does not wake it. Every
+    /// peer `Status` that moves a servable range changes the ranking.
+    #[tokio::test(start_paused = true)]
+    async fn floor_ranking_change_does_not_wake_a_routine_that_deferred_nothing() {
+        use std::future::Future;
+
+        let (mut routine, _outbound, _reactor_events) = status_test_routine();
+        // Keep the input streams open while driving the real wait loop.
+        let (_in_send, in_recv) = framed_channel(16);
+        routine.io.recv = in_recv;
+        let (_view_tx, view_rx) = watch::channel(*routine.io.sequencer_view.borrow());
+        routine.io.sequencer_view = view_rx;
+        routine.state.received_status = true;
+        routine.state.servable_low = block::Height(1);
+        routine.state.servable_high = block::Height(10);
+        let registry = Arc::clone(&routine.io.registry);
+        let peer = routine.io.peer.clone();
+        let generation = routine.io.generation;
+        let cancel = routine.io.cancel.clone();
+        assert_eq!(routine.io.work.pending_len(), 0);
+
+        let mut running = Box::pin(routine.run());
+        assert!(futures::poll!(running.as_mut()).is_pending());
+        // Consume the initial heartbeat.
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(futures::poll!(running.as_mut()).is_pending());
+
+        let wakes = Arc::new(WakeCount::default());
+        let waker = std::task::Waker::from(Arc::clone(&wakes));
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(running.as_mut().poll(&mut cx).is_pending());
+        for high in 11..31 {
+            registry.upsert_status(
+                &peer,
+                generation,
+                BlockSyncStatus {
+                    servable_low: block::Height(0),
+                    servable_high: block::Height(high),
+                    ..BlockSyncStatus::default()
+                },
+            );
+            registry.notify_floor_ranking_changed();
+        }
+        assert_eq!(
+            wakes.0.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a ranking change must not wake a routine that deferred nothing"
+        );
+
+        cancel.cancel();
+        assert!(timeout(Duration::from_secs(1), running)
+            .await
+            .unwrap()
+            .is_ok());
+    }
+
+    /// F-152: while another routine holds a height provisionally, this
+    /// routine's fill sees no work and defers nothing, so it ignores floor
+    /// ranking changes. When the other routine's retry filter returns the
+    /// height, that return must wake this routine.
+    #[tokio::test(start_paused = true)]
+    async fn work_a_retry_filter_returns_wakes_a_routine_that_missed_it() {
+        use std::future::Future;
+
+        let (mut routine, mut outbound, _reactor_events) = status_test_routine();
+        // Keep the input streams open while driving the real wait loop.
+        let (_in_send, in_recv) = framed_channel(16);
+        routine.io.recv = in_recv;
+        let (_view_tx, view_rx) = watch::channel(*routine.io.sequencer_view.borrow());
+        routine.io.sequencer_view = view_rx;
+        routine.state.received_status = true;
+        routine.state.servable_low = block::Height(1);
+        routine.state.servable_high = block::Height(10);
+        let work = Arc::clone(&routine.io.work);
+        let cancel = routine.io.cancel.clone();
+        work.extend(
+            super::super::test_work_scope(),
+            [(
+                block::Height(1),
+                block::Hash([1; 32]),
+                BlockSizeEstimate::Advertised(1_000),
+            )],
+        );
+        // Another routine holds height 1 for an attempt it has not published.
+        let mut rival = work.take_request(
+            block::Height(1),
+            block::Height(1),
+            1,
+            u64::MAX,
+            routine.io.generation + 1,
+            std::num::NonZeroU64::new(1).unwrap(),
+        );
+        assert_eq!(rival.items().len(), 1);
+
+        let mut running = Box::pin(routine.run());
+        assert!(futures::poll!(running.as_mut()).is_pending());
+        // Consume the initial heartbeat.
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(futures::poll!(running.as_mut()).is_pending());
+        assert!(
+            outbound.try_recv().is_err(),
+            "the held height is not visible"
+        );
+
+        let wakes = Arc::new(WakeCount::default());
+        let waker = std::task::Waker::from(Arc::clone(&wakes));
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(running.as_mut().poll(&mut cx).is_pending());
+        // The rival's retry filter refuses the height and returns it.
+        rival.retain_range(0..0);
+        assert!(work.pending_contains(block::Height(1)));
+        assert!(
+            wakes.0.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "returned work must wake a routine that missed it"
+        );
+        assert!(futures::poll!(running.as_mut()).is_pending());
+        let frame = outbound
+            .try_recv()
+            .expect("the woken routine requests the returned height");
+        assert!(matches!(
+            BlockSyncMessage::decode_frame(frame).unwrap(),
+            BlockSyncMessage::GetBlocks {
+                start_height: block::Height(1),
+                count: 1
+            }
+        ));
 
         cancel.cancel();
         assert!(timeout(Duration::from_secs(1), running)

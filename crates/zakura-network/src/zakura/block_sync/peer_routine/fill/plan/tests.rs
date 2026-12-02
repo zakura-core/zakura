@@ -2,7 +2,9 @@
 //!
 //! The proptest runs one attempt's selection, retry filter, and funding through
 //! production's [`take_lanes`] against a real work queue. Another routine can
-//! take the probed floor height between the probe and the take. The checks
+//! take the probed floor height between the probe and the take. As in
+//! production, the retry filter tests a take's first height before the take,
+//! so a refused height is never taken. The checks
 //! bound each plan by the limits the test chose, and
 //! [`expected_retry_run`](super::model::expected_retry_run) recomputes the
 //! retry filter's run the slow, obvious way.
@@ -211,6 +213,8 @@ struct Attempt {
     above_floor_plan: Option<Result<TakePlan, FillStop>>,
     above_floor_start: Option<u32>,
     selected: Result<(Lane, Vec<(u32, u64)>), FillStop>,
+    /// The first height of a run the retry filter refused before the take.
+    refused_before_take: Option<u32>,
     retry: Option<RetryRun>,
     visits: Vec<u32>,
     funding: Option<Funded>,
@@ -301,14 +305,29 @@ fn attempt(config: &ZakuraBlockSyncConfig, scenario: &Scenario) -> Attempt {
         .filter(|_| scenario.floor_raced)
         .map(|height| work.take_request(height, height, 1, u64::MAX, 1, request_id(1)));
 
+    let fact = |raw: u32| {
+        scenario
+            .facts
+            .get(&raw)
+            .copied()
+            .unwrap_or(RetryFact::Allowed)
+    };
     let mut taken = None;
     let mut above_floor_start = None;
+    let mut refused_before_take = None;
     let lane = take_lanes(
         config,
         &limits,
         snapshot,
         floor_start,
         |_, plan| {
+            // `PeerRoutine::take_selected` tests the first height before the take.
+            if let Some((height, _)) = work.first_pending_item_in_range(plan.low, plan.high) {
+                if fact(scenario.raw(height)) != RetryFact::Allowed {
+                    refused_before_take = Some(scenario.raw(height));
+                    return Err(FillStop::RetryAvoid);
+                }
+            }
             let request = work.take_request(
                 plan.low,
                 plan.high,
@@ -319,7 +338,7 @@ fn attempt(config: &ZakuraBlockSyncConfig, scenario: &Scenario) -> Attempt {
             );
             let first = request.items().first().map(|(height, _)| *height);
             taken = Some(request);
-            first
+            Ok(first)
         },
         || {
             above_floor_start =
@@ -345,6 +364,7 @@ fn attempt(config: &ZakuraBlockSyncConfig, scenario: &Scenario) -> Attempt {
                 .collect();
             (lane, items)
         }),
+        refused_before_take,
         retry: None,
         visits: Vec::new(),
         funding: None,
@@ -356,11 +376,7 @@ fn attempt(config: &ZakuraBlockSyncConfig, scenario: &Scenario) -> Attempt {
     };
     let run = select_retry_run(items, |(raw, _)| {
         attempt.visits.push(*raw);
-        scenario
-            .facts
-            .get(raw)
-            .copied()
-            .unwrap_or(RetryFact::Allowed)
+        fact(*raw)
     });
     if let Some(keep) = run.keep.clone() {
         let kept = &items[keep];
@@ -447,11 +463,32 @@ fn check(scenario: &Scenario, attempt: &Attempt) {
         _ => {}
     }
 
+    let fact = |raw: &u32| {
+        scenario
+            .facts
+            .get(raw)
+            .copied()
+            .unwrap_or(RetryFact::Allowed)
+    };
+    // The attempt stops before the take exactly when the filter refused the
+    // run's first height.
+    assert_eq!(
+        attempt.selected == Err(FillStop::RetryAvoid),
+        attempt.refused_before_take.is_some()
+    );
+    if let Some(raw) = &attempt.refused_before_take {
+        assert_ne!(fact(raw), RetryFact::Allowed);
+    }
     let Ok((_, items)) = &attempt.selected else {
         assert!(attempt.retry.is_none() && attempt.funding.is_none());
         return;
     };
     assert!(!items.is_empty());
+    assert_eq!(
+        fact(&items[0].0),
+        RetryFact::Allowed,
+        "a take never starts with a height the filter refuses"
+    );
     assert!(
         items.windows(2).all(|pair| pair[1].0 == pair[0].0 + 1),
         "a take is one contiguous run"
@@ -459,16 +496,7 @@ fn check(scenario: &Scenario, attempt: &Attempt) {
 
     // The retry filter keeps the first allowed contiguous run and reads each
     // visited item once, stopping after that run.
-    let facts: Vec<_> = items
-        .iter()
-        .map(|(raw, _)| {
-            scenario
-                .facts
-                .get(raw)
-                .copied()
-                .unwrap_or(RetryFact::Allowed)
-        })
-        .collect();
+    let facts: Vec<_> = items.iter().map(|(raw, _)| fact(raw)).collect();
     let expected = expected_retry_run(&facts);
     let expected_keep = expected.keep;
     let expected_visits: Vec<_> = items[..expected.visited]
@@ -593,20 +621,34 @@ fn multi_item_a_raced_floor_probe_funds_the_run_it_actually_took() {
     assert!(!funding.overdrafts);
 }
 
-/// The retry filter removes the floor item, so the retained run starts above
-/// the floor-rescue window and funds as above-floor work.
+/// The retry filter refuses the floor item before the take, so the attempt
+/// takes nothing and the run stays visible to other routines.
 #[test]
-fn multi_item_a_retry_filter_that_removes_the_floor_item_funds_above_floor() {
+fn multi_item_a_refused_floor_item_stops_the_attempt_before_the_take() {
     let config = ZakuraBlockSyncConfig::default();
     let mut scenario = worked_scenario(&[1, 2, 3, 4]);
     scenario.facts = [(1, RetryFact::Avoided), (2, RetryFact::ProtocolBlocked)].into();
     let attempt = attempt(&config, &scenario);
     check(&scenario, &attempt);
+    assert_eq!(attempt.selected, Err(FillStop::RetryAvoid));
+    assert_eq!(attempt.refused_before_take, Some(1));
+    assert!(attempt.funding.is_none());
+}
+
+/// The retry filter removes the run's refused tail and keeps its allowed
+/// floor prefix.
+#[test]
+fn multi_item_a_retry_filter_keeps_the_allowed_prefix() {
+    let config = ZakuraBlockSyncConfig::default();
+    let mut scenario = worked_scenario(&[1, 2, 3, 4]);
+    scenario.facts = [(3, RetryFact::Avoided)].into();
+    let attempt = attempt(&config, &scenario);
+    check(&scenario, &attempt);
     let retry = attempt.retry.as_ref().unwrap();
-    assert_eq!(retry.keep, Some(2..4));
+    assert_eq!(retry.keep, Some(0..2));
     assert!(retry.timed_rejection);
     let funding = attempt.funding.unwrap();
-    assert_eq!(funding.priority, RequestPriority::AboveFloor);
+    assert_eq!(funding.priority, RequestPriority::Floor);
     assert_eq!(funding.reserved_bytes, 2_000);
 }
 

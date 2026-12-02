@@ -14,7 +14,10 @@ use thiserror::Error;
 
 use super::{
     profile::{Coding, LayoutError, Profile},
-    tree::{build_part_tree, build_stripe_verified_parts, encoding_id, ProofError, VerifiedPart},
+    tree::{
+        build_part_tree, build_stripe_verified_parts_with_leaves, encoding_id, ProofError,
+        VerifiedPart,
+    },
 };
 
 /// A fully encoded block body ready for seeding and serving by the proposer.
@@ -146,13 +149,20 @@ pub fn decode_and_check_stripe(
             recoveries.iter().take(needed).copied(),
         )?
     };
+    let zero_part: Arc<[u8]> = Arc::from(zeros);
+    let mut precomputed_leaves: Vec<Option<[u8; 32]>> = vec![None; n];
     let mut payloads = held[..k]
         .iter()
         .enumerate()
         .map(|(slot, part)| match part {
-            Some(part) => Some(part.payload_arc()),
+            Some(part) => {
+                if part.encoding_id() == *enc_id {
+                    precomputed_leaves[slot] = Some(part.leaf_hash());
+                }
+                Some(part.payload_arc())
+            }
             // Widening usize to u32 is lossless: `slot < k <= u32::MAX`.
-            None if is_padding(slot as u32) => Some(Arc::from(zeros.as_slice())),
+            None if is_padding(slot as u32) => Some(Arc::clone(&zero_part)),
             None => restored.remove(&slot).map(|mut payload| {
                 // A trimmed source part crosses the wire without its tail, and every
                 // receiver hashes the tail as zeros (decision-18). Zeroing the restored
@@ -173,10 +183,30 @@ pub fn decode_and_check_stripe(
 
     // Re-encode the parity. A held part that differs from its re-encoded
     // payload changes the stripe root, so the root check below catches it.
+    // When a held parity shard already matches the re-encoded bytes under
+    // `enc_id`, reuse its Arc buffer and precomputed leaf digest directly.
     let parity = reed_solomon_simd::encode(k, n - k, &payloads)?;
-    payloads.extend(parity.into_iter().map(Arc::from));
-    build_stripe_verified_parts(coding, enc_id, stripe, anchor, payloads)
-        .map_err(|_| CodecError::CodewordCheckFailed)
+    payloads.reserve(n - k);
+    for (offset, parity_bytes) in parity.into_iter().enumerate() {
+        let slot = k + offset;
+        if let Some(part) = held[slot].as_ref().filter(|part| {
+            part.encoding_id() == *enc_id && part.payload() == parity_bytes.as_slice()
+        }) {
+            precomputed_leaves[slot] = Some(part.leaf_hash());
+            payloads.push(part.payload_arc());
+        } else {
+            payloads.push(Arc::from(parity_bytes));
+        }
+    }
+    build_stripe_verified_parts_with_leaves(
+        coding,
+        enc_id,
+        stripe,
+        anchor,
+        payloads,
+        &precomputed_leaves,
+    )
+    .map_err(|_| CodecError::CodewordCheckFailed)
 }
 
 /// Errors produced by BPv1 stripe encoding or decoding.

@@ -24,6 +24,9 @@ use super::{
     wire::{CONTROL_FRAME_CAP, DATA_FRAME_CAP, PART_RULE},
 };
 
+// The W2 profile's largest `Part` frame payload is the wire rule's bound.
+const _: () = assert!(Profile::W2.max_part_payload_bytes() == PART_RULE.payload.max());
+
 // The machine and the operator default share one per-peer early cap, and it
 // holds exactly two maximum `Part` frames.
 const _: () = assert!(
@@ -31,7 +34,8 @@ const _: () = assert!(
         && DEFAULT_EARLY_PEER_BYTES_CAP == 2 * PART_RULE.payload.max()
 );
 
-/// Default BPv1 retained part-buffer budget (32 MiB: 4 active + ~7 retained W2 blocks).
+/// Default BPv1 retained part-buffer budget: every coded part of the default
+/// concurrent-block bound's largest W2 blocks, and at least 32 MiB.
 pub const DEFAULT_PART_RETENTION_BUDGET_BYTES: u64 = DEFAULT_PART_BUFFER_BYTES;
 
 /// Default inline BLAKE3 proof-verification concurrency (`opt-3`).

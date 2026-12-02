@@ -541,9 +541,9 @@ fn precomputed_template_does_not_wait_for_proof_capacity() {
 const BPV1_PAYLOAD: [u8; zakura_node_services::bpv1_proposer::BPV1_COMMITMENT_NULL_DATA_LEN] =
     [0x42; zakura_node_services::bpv1_proposer::BPV1_COMMITMENT_NULL_DATA_LEN];
 
-/// One `prepare_template_commitment` call: the light-client root, the height, the transaction
-/// count and the length of the body after the coinbase.
-type PreparedTemplate = ([u8; 32], Height, u32, usize);
+/// One `prepare_template_commitment` call: the light-client root, the height, the number of
+/// transactions after the coinbase and the length of their serialization.
+type PreparedTemplate = ([u8; 32], Height, usize, usize);
 
 /// A BPv1 proposer that accepts every template, commits it to [`BPV1_PAYLOAD`] and records
 /// each preparation.
@@ -563,13 +563,13 @@ impl zakura_node_services::bpv1_proposer::Bpv1ProposerHook for RecordingBpv1Prop
         &self,
         light_client_root: [u8; 32],
         height: Height,
-        tx_count: u32,
+        after_coinbase: &[zakura_chain::transaction::UnminedTxId],
         body_after_coinbase: &[u8],
     ) -> Option<[u8; zakura_node_services::bpv1_proposer::BPV1_COMMITMENT_NULL_DATA_LEN]> {
         self.prepared.lock().unwrap().push((
             light_client_root,
             height,
-            tx_count,
+            after_coinbase.len(),
             body_after_coinbase.len(),
         ));
         Some(BPV1_PAYLOAD)
@@ -647,7 +647,7 @@ fn precomputed_bpv1_template_does_not_wait_for_proof_capacity() {
         assert_eq!(template.coinbase_txn.data, expected_coinbase);
         assert_eq!(template.previous_block_hash, chain.tip_hash);
         let root: [u8; 32] = chain.chain_history_root.unwrap().into();
-        assert_eq!(proposer.prepared(), vec![(root, Height(2), 1, 0)]);
+        assert_eq!(proposer.prepared(), vec![(root, Height(2), 0, 0)]);
         gate.release().await;
         bounded(proof).await.unwrap();
     });
@@ -734,7 +734,7 @@ fn long_poll_keeps_the_precomputed_bpv1_coinbase_on_a_new_parent() {
         let old_root: [u8; 32] = old.chain_history_root.unwrap().into();
         assert_eq!(
             proposer.prepared(),
-            [(old_root, Height(1), 1, 0), ([0x5a; 32], Height(2), 1, 0)]
+            [(old_root, Height(1), 0, 0), ([0x5a; 32], Height(2), 0, 0)]
         );
     });
 }
@@ -1757,7 +1757,7 @@ fn bpv1_6_submit_block_publishes_only_after_consensus_admission_or_commit() {
             &self,
             _light_client_root: [u8; 32],
             _height: Height,
-            _tx_count: u32,
+            _after_coinbase: &[zakura_chain::transaction::UnminedTxId],
             _body_after_coinbase: &[u8],
         ) -> Option<[u8; BPV1_COMMITMENT_NULL_DATA_LEN]> {
             None
@@ -1874,7 +1874,7 @@ fn bpv1_commitment_follows_the_selection_decision() {
             &self,
             _light_client_root: [u8; 32],
             _height: Height,
-            _tx_count: u32,
+            _after_coinbase: &[zakura_chain::transaction::UnminedTxId],
             _body_after_coinbase: &[u8],
         ) -> Option<[u8; BPV1_COMMITMENT_NULL_DATA_LEN]> {
             self.prepared.fetch_add(1, Ordering::SeqCst);

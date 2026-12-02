@@ -75,17 +75,21 @@ use crate::zakura::{
 ///   carries spends a token after the walk, and so does one whose lease
 ///   storage refuses after walking.
 ///
-/// A near-tip `Open` without auxiliary records gets its token back: when its
-/// first page reaches the target in at most [`NEAR_TIP_HEADERS`] headers, and
-/// the selected tip the job read is at most that many headers above the
-/// target, the `Open`'s walk, that page, and the walk down from that tip each
-/// cover at most [`NEAR_TIP_HEADERS`] headers. That is about what a small page
-/// costs, and it doesn't depend on the page being written, so a peer that
-/// resets streams to repeat such `Open`s gets only that much work each time. A
-/// schema-1 page stays charged, because a record below the commitment-roots
-/// index can need a block read. A subscriber that reopens a few headers behind
-/// each new tip, as the reactor does, asks for no records there and keeps its
-/// tokens.
+/// The token an `Open`'s first job spends is a deposit on the one job a peer
+/// can make run and then leave unwritten, and each condition below bounds
+/// what that job and the walk after it can cost. A near-tip `Open` without
+/// auxiliary records gets its token back: when its first page reaches the
+/// target in at most [`NEAR_TIP_HEADERS`] headers, and the selected tip the
+/// job read is at most that many headers above the target, the `Open`'s walk,
+/// that page, and the walk down from that tip each cover at most
+/// [`NEAR_TIP_HEADERS`] headers. That is about what a small page costs, and
+/// it doesn't depend on the page being written, so a peer that resets streams
+/// to repeat such `Open`s gets only that much work each time. A schema-1 page
+/// stays charged, because a record below the commitment-roots index can need
+/// a block read. A subscriber that reopens a few headers behind each new tip,
+/// as the reactor does, asks for no records there and keeps its tokens. An
+/// `Open` whose locator already is its target ends without a page, so its
+/// token isn't returned.
 ///
 /// With no token left, a spend leaves the meter owing one, and no page job
 /// starts until a refill pays it. Every page job waits for the same refill

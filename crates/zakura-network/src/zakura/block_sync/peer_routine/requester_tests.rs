@@ -1133,6 +1133,65 @@ async fn authorized_block_with_another_coinbase_height_is_a_protocol_violation()
     assert!(received.try_recv().is_err());
 }
 
+/// A body large enough to decode on the blocking pool gets the verdicts the
+/// inline decode gives: another coinbase height is close-16, and a truncated
+/// body is `MalformedMessage` misbehavior and close-15.
+#[tokio::test]
+async fn a_large_body_decoded_on_the_blocking_pool_keeps_its_close_rows() {
+    // Height 1 expects this block's header, but its coinbase names 1,046,401.
+    let block = mainnet_block(&zakura_test::vectors::BLOCK_MAINNET_1046401_BYTES);
+    let encoded = block.zcash_serialize_to_vec().unwrap();
+    assert!(encoded.len() >= BLOCKING_BODY_DECODE_MIN_BYTES);
+    let truncated = {
+        let mut payload = vec![MSG_BS_BLOCK];
+        payload.extend_from_slice(&encoded[..encoded.len() - 1]);
+        crate::zakura::Frame {
+            message_type: 3,
+            flags: 0,
+            payload,
+        }
+    };
+    let whole = BlockSyncMessage::Block(block.clone())
+        .encode_frame()
+        .unwrap();
+
+    for (frame, row, misbehavior) in [
+        (whole, CloseRow::BSYNC_CLOSE_16, None),
+        (
+            truncated,
+            CloseRow::BSYNC_CLOSE_15,
+            Some(BlockSyncMisbehavior::MalformedMessage),
+        ),
+    ] {
+        let (mut routine, mut outbound, _pool, _connection, mut events) =
+            requester_routine(block.hash());
+        let (bodies, mut received) = mpsc::channel(1);
+        routine.io.sequencer_input = bodies;
+        routine.try_fill();
+        next_sent(&mut outbound).await;
+        while events.try_recv().is_ok() {}
+
+        let error = routine
+            .handle_frame(&mut block_sync_guard(), frame)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, SinkReject::Protocol(closed, _) if closed == row),
+            "{error:?}"
+        );
+        assert!(
+            received.try_recv().is_err(),
+            "no body reaches the sequencer"
+        );
+        let reported =
+            std::iter::from_fn(|| events.try_recv().ok()).find_map(|event| match event {
+                RoutineToReactor::Misbehavior { reason, .. } => Some(reason),
+                _ => None,
+            });
+        assert_eq!(reported, misbehavior);
+    }
+}
+
 /// Our requester asks for one block per `GetBlocks`, whatever an old config or the
 /// peer advertises, and keeps several of those requests outstanding at once.
 #[tokio::test]

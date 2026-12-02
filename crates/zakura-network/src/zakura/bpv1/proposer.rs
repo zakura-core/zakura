@@ -9,7 +9,7 @@
 //! and `BlockDone` to every peer, and pushes each neighbour its seeds behind
 //! flagged `Have`s (`bpv1-9`, `bpv1-17`, `bpv1-67`).
 
-use std::{cmp::Reverse, time::Duration};
+use std::{cmp::Reverse, collections::VecDeque, time::Duration};
 
 use zakura_chain::{
     block::{self, Header},
@@ -46,6 +46,9 @@ pub struct ProposerConfig {
     pub local_node: NodeId,
     /// Permit the experimental deal-3 scheduler to queue direct copies.
     pub direct_copies: bool,
+    /// Push only the source parts in deal-1, and seed each stripe's parity
+    /// to one neighbour with the push flag only ([`seed_plan`]).
+    pub source_first_push: bool,
 }
 
 impl ProposerConfig {
@@ -55,8 +58,24 @@ impl ProposerConfig {
             chain_id,
             local_node,
             direct_copies: false,
+            source_first_push: false,
         }
     }
+}
+
+/// The index-0 Merkle paths of a template body, which a solve of the body
+/// reuses instead of hashing its transactions again.
+///
+/// No sibling on a path from leaf 0 covers leaf 0, so the paths hold for every
+/// coinbase.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TemplatePaths {
+    /// The body's transaction count, including the coinbase.
+    pub tx_count: u32,
+    /// Index-0 txid Merkle siblings.
+    pub txid_siblings: Vec<[u8; 32]>,
+    /// Index-0 ZIP 244 auth-data Merkle siblings.
+    pub auth_siblings: Vec<[u8; 32]>,
 }
 
 /// Prepared commitment output ready to embed in the v6 coinbase transaction.
@@ -97,6 +116,8 @@ pub enum ProposerInput {
         work_id: WorkId,
         /// Encoded body (`coding`, `part_root`, `parts`).
         encoded: EncodedBody,
+        /// The body's Merkle paths, which the encoding keeps for a solve.
+        paths: TemplatePaths,
     },
     /// A block was solved (locally mined or externally submitted).
     Solved {
@@ -245,6 +266,8 @@ const MAX_COMMITMENTS_PER_BODY: usize = 4;
 struct PreparedEntry {
     body_identity: [u8; 32],
     encoded: EncodedBody,
+    /// The body's Merkle paths, which live and die with its encoding.
+    paths: TemplatePaths,
     /// Commitments issued for this body, newest at the back, at most
     /// [`MAX_COMMITMENTS_PER_BODY`]. They share one `C` and differ only by
     /// light-client root.
@@ -345,7 +368,11 @@ impl ProposerState {
                     step.outputs.push(ProposerOutput::StartEncode { work_id });
                 }
             }
-            ProposerInput::EncodeDone { work_id, encoded } => {
+            ProposerInput::EncodeDone {
+                work_id,
+                encoded,
+                paths,
+            } => {
                 // bpv1-63: a completion for an unknown or evicted encode is stale.
                 let Some(at) = self.pending.iter().position(|p| p.work_id == work_id) else {
                     return step;
@@ -356,6 +383,7 @@ impl ProposerState {
                     PreparedEntry {
                         body_identity: pending.body_identity,
                         encoded,
+                        paths,
                         commitments: Vec::new(),
                     },
                     MAX_PREPARED_ENCODINGS,
@@ -438,6 +466,7 @@ impl ProposerState {
                     &peers,
                     &paths,
                     self.config.direct_copies,
+                    self.config.source_first_push,
                 );
                 step.events.push(ProposerEvent::Solved { block_id });
                 for holder in &plan.holders {
@@ -460,7 +489,8 @@ impl ProposerState {
                 });
                 // 2. Each neighbour's seeds and direct copies; its session
                 //    releases the copies once its data writer is idle.
-                step.outputs.extend(queue_seeds(block_id, &plan, &parts));
+                step.outputs
+                    .extend(queue_seeds(block_id, &coding, &plan, &parts));
             }
         }
         step
@@ -476,6 +506,26 @@ impl ProposerState {
             template_id: waiter.template_id,
             commitment,
         });
+    }
+
+    /// Returns the body identity and Merkle paths of the prepared body with
+    /// `tx_count` transactions whose templates commit to `commitment_hash`.
+    ///
+    /// The paths share their encoding's lifetime, so a solve the proposer can
+    /// publish always finds them.
+    pub fn prepared_paths(
+        &self,
+        commitment_hash: [u8; 32],
+        tx_count: u32,
+    ) -> Option<([u8; 32], &TemplatePaths)> {
+        self.prepared
+            .iter()
+            .find(|entry| {
+                entry.paths.tx_count == tx_count
+                    && self.commitment_hash(entry.encoded.coding, entry.encoded.part_root)
+                        == commitment_hash
+            })
+            .map(|entry| (entry.body_identity, &entry.paths))
     }
 
     /// Returns this proposer's `C` for an encoding with `coding` and `part_root`.
@@ -515,7 +565,8 @@ impl ProposerState {
 /// Which deal of the seed plan queued a seed.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum SeedDeal {
-    /// deal-1: every part once, pushed unless every neighbour is at its cap.
+    /// deal-1: every part once, pushed unless every neighbour is at its cap
+    /// or the part is parity under `source_first_push`.
     One,
     /// deal-2: cover copies so the loss of one neighbour costs parity only.
     Two,
@@ -581,8 +632,13 @@ pub fn by_peer(seeds: &[PlannedSeed]) -> Vec<(NodeId, Vec<PlannedSeed>)> {
 /// One [`ProposerOutput::QueueSeeds`] per neighbour in `plan`: its deal-1
 /// and deal-2 seeds, then its direct copies, the neighbours in order of
 /// their first seed.
+///
+/// A neighbour's seeds take their stripes in turn, so the proposer's link
+/// never writes one stripe whole before the next one starts. The stripe that
+/// leads rotates across neighbours that hold seeds of more than one stripe.
 pub fn queue_seeds(
     block_id: block::Hash,
+    coding: &Coding,
     plan: &SeedPlan,
     parts: &[VerifiedPart],
 ) -> Vec<ProposerOutput> {
@@ -590,7 +646,9 @@ pub fn queue_seeds(
     let part = |seed: &PlannedSeed| parts[seed.index as usize].clone();
     let mut copies = by_peer(&plan.direct);
     let mut outputs = Vec::new();
+    let mut leading_stripe = 0;
     for (peer, seeds) in by_peer(&plan.covering) {
+        let seeds = interleave_stripes(coding, seeds, &mut leading_stripe);
         let copies = copies
             .iter()
             .position(|(p, _)| *p == peer)
@@ -618,6 +676,43 @@ pub fn queue_seeds(
         });
     }
     outputs
+}
+
+/// Reorders one neighbour's `seeds` to take the stripes in turn, starting
+/// at `leading_stripe`, each stripe in its planned order. When the seeds
+/// span more than one stripe, the next neighbour starts at the next stripe.
+fn interleave_stripes(
+    coding: &Coding,
+    seeds: Vec<PlannedSeed>,
+    leading_stripe: &mut u32,
+) -> Vec<PlannedSeed> {
+    if coding.stripes < 2 {
+        return seeds;
+    }
+    // Widening u32 to usize is lossless on supported targets.
+    let stripes = coding.stripes as usize;
+    let mut by_stripe: Vec<VecDeque<PlannedSeed>> = vec![VecDeque::new(); stripes];
+    for seed in seeds {
+        let stripe = coding.split_index(seed.index).map_or(0, |(s, _)| s);
+        by_stripe[stripe as usize].push_back(seed);
+    }
+    if by_stripe.iter().filter(|seeds| !seeds.is_empty()).count() < 2 {
+        return by_stripe.into_iter().flatten().collect();
+    }
+    let start = *leading_stripe as usize;
+    *leading_stripe = (*leading_stripe + 1) % coding.stripes;
+    let mut ordered = Vec::new();
+    loop {
+        let before = ordered.len();
+        for turn in 0..stripes {
+            if let Some(seed) = by_stripe[(start + turn) % stripes].pop_front() {
+                ordered.push(seed);
+            }
+        }
+        if ordered.len() == before {
+            return ordered;
+        }
+    }
 }
 
 /// One neighbour's share of the plan as the deals build it.
@@ -666,6 +761,15 @@ impl Share {
 ///   padding). A part left once every neighbour is at its cap goes to the
 ///   earliest seed arrival as an other seed; that happens only with fewer
 ///   than `ceil(real / (n − k))` eligible neighbours.
+///
+///   With `source_first_push`, deal-1 pushes only the source parts, and
+///   `real` counts only the stripe's non-padding source parts. All of a
+///   stripe's parity parts then go as other seeds to one neighbour: the one
+///   with the fewest pushed seeds of the stripe, then the earliest seed
+///   arrival. A node whose holders all push reaches `k` with source parts
+///   only and skips the decode (decision-10). One withholding holder leaves
+///   its stripe short, and the nodes it serves must pull. If the parity
+///   holder is lost too, they repair from the proposer (decision-20).
 /// - deal-2 copies a neighbour's parts to the next-earliest neighbour as
 ///   other seeds while losing it would leave a stripe below `k` distinct
 ///   parts at the others (bpv1-67). Padding counts as held.
@@ -682,6 +786,7 @@ pub fn seed_plan(
     peers: &[NodeId],
     paths: &PeerPaths,
     direct_copies: bool,
+    source_first_push: bool,
 ) -> SeedPlan {
     let mut unique: Vec<NodeId> = Vec::with_capacity(peers.len());
     for &peer in peers {
@@ -731,18 +836,23 @@ pub fn seed_plan(
             .map(|(at, _)| at)
     };
 
-    // deal-1: every part once, pushed by the holder whose push finishes
-    // first, each holder within its even share of a stripe.
+    // deal-1: every part once. The holder whose push finishes first pushes
+    // each part of the pushed set, each holder within its even share of a
+    // stripe. With `source_first_push` the pushed set is the source parts,
+    // and the parity goes out after them, unpushed.
     let parity = n - k;
-    let mut real_in: HashMap<u32, u32> = HashMap::new();
-    for &index in &parts {
-        *real_in.entry(stripe_of(index)).or_insert(0) += 1;
+    let (to_push, unpushed): (Vec<u32>, Vec<u32>) = parts.iter().partition(|&&index| {
+        !source_first_push || coding.split_index(index).is_some_and(|(_, slot)| slot < k)
+    });
+    let mut push_in: HashMap<u32, u32> = HashMap::new();
+    for &index in &to_push {
+        *push_in.entry(stripe_of(index)).or_insert(0) += 1;
     }
     // Past u32::MAX neighbours the share is one part either way.
     let eligible_count = u32::try_from(shares.len()).unwrap_or(u32::MAX);
     let cap = |stripe: u32| {
         parity.min(
-            real_in
+            push_in
                 .get(&stripe)
                 .copied()
                 .unwrap_or(0)
@@ -751,7 +861,7 @@ pub fn seed_plan(
     };
     // Each pushed part's holder, and the holder's pushed bytes through it.
     let mut pushed_by: HashMap<u32, (usize, u64)> = HashMap::new();
-    for &index in &parts {
+    for &index in &to_push {
         let stripe = stripe_of(index);
         let bytes = bytes_of(index);
         let holder = shares
@@ -786,6 +896,40 @@ pub fn seed_plan(
             pushed,
             deal: SeedDeal::One,
         });
+    }
+    // The rest of deal-1 with `source_first_push`: each stripe's parity to
+    // one neighbour, so few nodes hold parity before their last source part.
+    for stripe in 0..coding.stripes {
+        let parity_parts: Vec<u32> = unpushed
+            .iter()
+            .copied()
+            .filter(|&index| stripe_of(index) == stripe)
+            .collect();
+        if parity_parts.is_empty() {
+            continue;
+        }
+        let bytes: u64 = parity_parts.iter().map(|&index| bytes_of(index)).sum();
+        let at = shares
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, share)| {
+                (
+                    Share::count(&share.pushed_in, stripe),
+                    paths.seed_time(&share.peer, share.bytes.saturating_add(bytes)),
+                    *share.peer.as_bytes(),
+                )
+            })
+            .map(|(at, _)| at)
+            .expect("at least one neighbour is eligible");
+        for index in parity_parts {
+            shares[at].give(coding, index, false);
+            plan.covering.push(PlannedSeed {
+                peer: shares[at].peer,
+                index,
+                pushed: false,
+                deal: SeedDeal::One,
+            });
+        }
     }
 
     // deal-2: survive the loss of any one neighbour (bpv1-67).

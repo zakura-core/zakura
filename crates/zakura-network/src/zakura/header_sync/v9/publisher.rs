@@ -1087,11 +1087,9 @@ async fn still_selected(
 /// Read one page, or decide the subscription's outcome, through `port`.
 ///
 /// When a later job's leases walked more retained headers than its page
-/// carries, the job charges `open_walks`. So does a later job whose lease
-/// storage refuses after walking, for no locator intersection or pruned
-/// history: the reply doesn't say how far it walked, and a near-tip `Open`
-/// that got its token back paid for none of it. An `Open`'s first job paid
-/// as it started.
+/// carries, the job charges `open_walks`. That counts a walk before a
+/// refused lease, whose page carries nothing: a near-tip `Open` that got its
+/// token back paid for none of it. An `Open`'s first job paid as it started.
 async fn run_job<const HEADER_BYTES: usize>(
     port: &dyn Port,
     owner: LeaseOwner,
@@ -1107,9 +1105,8 @@ async fn run_job<const HEADER_BYTES: usize>(
     output
 }
 
-/// [`run_job`]'s work, adding to `walked` the retained headers each lease it
-/// acquired walked. A refusal that comes after a walk sets `walked` to
-/// `u32::MAX`, since storage doesn't report that walk's length.
+/// [`run_job`]'s work, adding to `walked` the retained headers storage
+/// reports walking for each lease, acquired or refused.
 async fn lease_and_read<const HEADER_BYTES: usize>(
     port: &dyn Port,
     owner: LeaseOwner,
@@ -1146,15 +1143,16 @@ async fn lease_and_read<const HEADER_BYTES: usize>(
             Ok(AcquirePathReply::CapacityBusy(signal)) => {
                 return Err(Refusal::CapacityBusy(signal))
             }
-            Ok(AcquirePathReply::NoLocatorIntersection) => {
-                *walked = u32::MAX;
+            Ok(AcquirePathReply::NoLocatorIntersection { walked: steps }) => {
+                *walked = walked.saturating_add(steps);
                 return Err(refused(LeaseRefused::NoLocatorIntersection));
             }
-            Ok(AcquirePathReply::TargetNotRetained) => {
-                return Err(refused(LeaseRefused::TargetNotRetained))
+            Ok(AcquirePathReply::TargetNotRetained { walked: steps }) => {
+                *walked = walked.saturating_add(steps);
+                return Err(refused(LeaseRefused::TargetNotRetained));
             }
-            Ok(AcquirePathReply::HistoryPruned) => {
-                *walked = u32::MAX;
+            Ok(AcquirePathReply::HistoryPruned { walked: steps }) => {
+                *walked = walked.saturating_add(steps);
                 return Err(refused(LeaseRefused::HistoryPruned));
             }
             Ok(AcquirePathReply::Busy) => return Err(refused(LeaseRefused::Busy)),

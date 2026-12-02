@@ -1181,14 +1181,14 @@ where
                     lease.walked,
                 ))),
             ),
-            zakura_state::RetainedPathLeaseOutcome::TargetNotRetained => {
-                Ok(port::AcquirePathReply::TargetNotRetained)
+            zakura_state::RetainedPathLeaseOutcome::TargetNotRetained { walked } => {
+                Ok(port::AcquirePathReply::TargetNotRetained { walked })
             }
-            zakura_state::RetainedPathLeaseOutcome::NoLocatorIntersection => {
-                Ok(port::AcquirePathReply::NoLocatorIntersection)
+            zakura_state::RetainedPathLeaseOutcome::NoLocatorIntersection { walked } => {
+                Ok(port::AcquirePathReply::NoLocatorIntersection { walked })
             }
-            zakura_state::RetainedPathLeaseOutcome::HistoryPruned => {
-                Ok(port::AcquirePathReply::HistoryPruned)
+            zakura_state::RetainedPathLeaseOutcome::HistoryPruned { walked } => {
+                Ok(port::AcquirePathReply::HistoryPruned { walked })
             }
             zakura_state::RetainedPathLeaseOutcome::Busy => Ok(port::AcquirePathReply::Busy),
             zakura_state::RetainedPathLeaseOutcome::CapacityBusy(signal) => {

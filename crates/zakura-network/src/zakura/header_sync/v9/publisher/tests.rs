@@ -133,7 +133,7 @@ impl Store {
             return Ok(AcquirePathReply::CapacityBusy(signal.clone()));
         }
         let Some(&(target, _)) = self.tree.nodes.get(&request.target_tip_hash) else {
-            return Ok(AcquirePathReply::TargetNotRetained);
+            return Ok(AcquirePathReply::TargetNotRetained { walked: 0 });
         };
         let continued = self
             .continuations
@@ -155,9 +155,9 @@ impl Store {
                     current = match self.tree.parent(current) {
                         Some(parent) => parent,
                         None if current.height == block::Height(0) => {
-                            return Ok(AcquirePathReply::NoLocatorIntersection)
+                            return Ok(AcquirePathReply::NoLocatorIntersection { walked })
                         }
-                        None => return Ok(AcquirePathReply::HistoryPruned),
+                        None => return Ok(AcquirePathReply::HistoryPruned { walked }),
                     };
                 }
                 current
@@ -2006,7 +2006,7 @@ async fn a_stall_from_an_older_selected_chain_retries_at_once() {
     harness.drain().await;
     port.store()
         .acquire_script
-        .push_back(Ok(AcquirePathReply::TargetNotRetained));
+        .push_back(Ok(AcquirePathReply::TargetNotRetained { walked: 0 }));
     port.acquire_gate.add_permits(Semaphore::MAX_PERMITS);
     let h = block::Height;
     assert_eq!(pages(&harness.deliver_all().await), [(h(3), h(5), false)]);
@@ -2381,6 +2381,8 @@ fn a_near_tip_open_gets_its_walk_token_back() {
 /// After a reorg off a follower's last header, its next lease walks the new
 /// tip's ancestry, finds no locator, and is refused. That walk spends the
 /// walk meter even though the follower's near-tip `Open` got its token back.
+/// A refusal that storage reports without a walk, as for a finalized target,
+/// spends nothing.
 #[tokio::test]
 async fn a_follow_lease_refused_after_a_walk_spends_the_walk_meter() {
     use super::state::{Page, OPEN_WALKS};
@@ -2419,13 +2421,18 @@ async fn a_follow_lease_refused_after_a_walk_spends_the_walk_meter() {
         peer: SourceId::from_digest(peer(7).digest()),
         session_id: 1,
     };
-    let output = super::run_job::<HB>(&*port, lease_owner, &meter, &follow).await;
-    assert!(matches!(
-        output,
-        Err(Refusal::Settled(Output::End(
-            HeadersOutcomeCode::SubscriptionSuperseded
-        )))
-    ));
+    port.store()
+        .acquire_script
+        .push_back(Ok(AcquirePathReply::NoLocatorIntersection { walked: 0 }));
+    for _ in 0..2 {
+        let output = super::run_job::<HB>(&*port, lease_owner, &meter, &follow).await;
+        assert!(matches!(
+            output,
+            Err(Refusal::Settled(Output::End(
+                HeadersOutcomeCode::SubscriptionSuperseded
+            )))
+        ));
+    }
     for _ in 1..OPEN_WALKS.capacity {
         assert!(meter.take(now).is_ok());
     }

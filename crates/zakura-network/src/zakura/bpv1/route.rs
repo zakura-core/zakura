@@ -224,6 +224,11 @@ impl Broadcast {
     pub(crate) fn admits(&self) -> bool {
         matches!(self.input, PeerInput::BlockAdmitted(_))
     }
+
+    /// Whether this triggers a holder push (`Ready { push: true }`).
+    pub(crate) fn is_push_ready(&self) -> bool {
+        matches!(self.input, PeerInput::Ready { push: true, .. })
+    }
 }
 
 /// Routes one [`BlockTable`] output.

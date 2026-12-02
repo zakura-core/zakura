@@ -823,9 +823,9 @@ impl PeerRoutine {
     /// Sleep future resolving at the earliest wake the routine schedules for
     /// itself: the soonest outstanding request deadline (own-timeout), block
     /// liveness deadline, pending status refresh, or the soonest retry-avoid expiry
-    /// (local failure bias or registry-owned floor-watchdog hard exclude), so a routine that quiet-returned
-    /// its only work re-runs want-work once the bias lifts even if no external event
-    /// arrives. Defaults to a long idle sleep when none exists.
+    /// (local failure bias or registry-owned floor-watchdog hard exclude), so a routine whose
+    /// retry filter refused its only work re-runs want-work once the bias lifts even if no
+    /// external event arrives. Defaults to a long idle sleep when none exists.
     fn earliest_deadline_sleep(&self, retry_filter_deadline: Option<Instant>) -> time::Sleep {
         let now = Instant::now();
         let floor_watchdog_avoid = self
@@ -2140,6 +2140,84 @@ mod tests {
             0,
             "a ranking change must not wake a routine that deferred nothing"
         );
+
+        cancel.cancel();
+        assert!(timeout(Duration::from_secs(1), running)
+            .await
+            .unwrap()
+            .is_ok());
+    }
+
+    /// F-152: while another routine holds a height provisionally, this
+    /// routine's fill sees no work and defers nothing, so it ignores floor
+    /// ranking changes. When the other routine's retry filter returns the
+    /// height, that return must wake this routine.
+    #[tokio::test(start_paused = true)]
+    async fn work_a_retry_filter_returns_wakes_a_routine_that_missed_it() {
+        use std::future::Future;
+
+        let (mut routine, mut outbound, _reactor_events) = status_test_routine();
+        // Keep the input streams open while driving the real wait loop.
+        let (_in_send, in_recv) = framed_channel(16);
+        routine.io.recv = in_recv;
+        let (_view_tx, view_rx) = watch::channel(*routine.io.sequencer_view.borrow());
+        routine.io.sequencer_view = view_rx;
+        routine.state.received_status = true;
+        routine.state.servable_low = block::Height(1);
+        routine.state.servable_high = block::Height(10);
+        let work = Arc::clone(&routine.io.work);
+        let cancel = routine.io.cancel.clone();
+        work.extend(
+            super::super::test_work_scope(),
+            [(
+                block::Height(1),
+                block::Hash([1; 32]),
+                BlockSizeEstimate::Advertised(1_000),
+            )],
+        );
+        // Another routine holds height 1 for an attempt it has not published.
+        let mut rival = work.take_request(
+            block::Height(1),
+            block::Height(1),
+            1,
+            u64::MAX,
+            routine.io.generation + 1,
+            std::num::NonZeroU64::new(1).unwrap(),
+        );
+        assert_eq!(rival.items().len(), 1);
+
+        let mut running = Box::pin(routine.run());
+        assert!(futures::poll!(running.as_mut()).is_pending());
+        // Consume the initial heartbeat.
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(futures::poll!(running.as_mut()).is_pending());
+        assert!(
+            outbound.try_recv().is_err(),
+            "the held height is not visible"
+        );
+
+        let wakes = Arc::new(WakeCount::default());
+        let waker = std::task::Waker::from(Arc::clone(&wakes));
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(running.as_mut().poll(&mut cx).is_pending());
+        // The rival's retry filter refuses the height and returns it.
+        rival.retain_range(0..0);
+        assert!(work.pending_contains(block::Height(1)));
+        assert!(
+            wakes.0.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "returned work must wake a routine that missed it"
+        );
+        assert!(futures::poll!(running.as_mut()).is_pending());
+        let frame = outbound
+            .try_recv()
+            .expect("the woken routine requests the returned height");
+        assert!(matches!(
+            BlockSyncMessage::decode_frame(frame).unwrap(),
+            BlockSyncMessage::GetBlocks {
+                start_height: block::Height(1),
+                count: 1
+            }
+        ));
 
         cancel.cancel();
         assert!(timeout(Duration::from_secs(1), running)

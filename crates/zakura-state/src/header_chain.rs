@@ -39,6 +39,10 @@ pub struct RetainedPathLease {
     pub scope: HeaderWorkAuthority,
     /// Bounded inactivity deadline.
     pub idle_deadline: Instant,
+    /// How many retained headers acquisition walked below the target to reach a
+    /// locator or the finalized frontier. Zero when it continued a path the peer's
+    /// last read left cached, or when the target is finalized.
+    pub walked: u32,
 }
 
 /// Result of attempting to acquire an exact retained target path.

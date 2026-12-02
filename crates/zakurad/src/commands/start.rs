@@ -97,7 +97,7 @@ use tower::{load_shed::LoadShed, timeout::Timeout, util::BoxService, ServiceExt}
 use tracing::Instrument;
 
 use zakura_chain::{
-    block::{self, genesis::regtest_genesis_block},
+    block::{self, genesis::bundled_genesis_block},
     chain_tip::ChainTip,
     miner_mesh::{GatewayId, MinerMeshCommitment},
 };
@@ -1501,34 +1501,36 @@ impl StartCmd {
         }
 
         info!("spawning syncer task");
-        // In regtest, commit the genesis block directly (bypassing the syncer's genesis
-        // download, which requires a connected peer). Then run the syncer normally so
-        // that multi-hop block propagation works: gossiped blocks that arrive out of
-        // order (e.g. only the latest tip hash was gossiped) will be recovered by the
-        // syncer using block locators within REGTEST_SYNC_RESTART_DELAY (2 seconds).
+        // Commit the bundled genesis block directly on Mainnet, the default Testnet, and
+        // Regtest, so a fresh node never asks a peer for genesis. A configured network
+        // with its own genesis hash has no bundled block, so the syncer still fetches it.
+        // On Regtest, the syncer then runs normally so that multi-hop block propagation
+        // works: gossiped blocks that arrive out of order (e.g. only the latest tip hash
+        // was gossiped) will be recovered by the syncer using block locators within
+        // REGTEST_SYNC_RESTART_DELAY (2 seconds).
         //
-        // `debug_skip_regtest_genesis_self_seed` opts a node out of this shortcut so it
-        // downloads genesis from a peer instead, exercising the production
-        // genesis-bootstrap path (e.g. a Zakura-only node fetching genesis over Zakura).
-        if is_regtest
-            && !config.sync.debug_skip_regtest_genesis_self_seed
-            && !syncer
-                .state_contains(config.network.network.genesis_hash())
-                .await?
+        // `debug_skip_regtest_genesis_self_seed` opts a Regtest node out of this shortcut
+        // so it downloads genesis from a peer instead, exercising the genesis-fetch path.
+        let skip_bundled_genesis = is_regtest && config.sync.debug_skip_regtest_genesis_self_seed;
+        if let Some(genesis_block) =
+            bundled_genesis_block(&config.network.network).filter(|_| !skip_bundled_genesis)
         {
-            let genesis_hash = block_verifier_router
-                .clone()
-                .oneshot(zakura_consensus::Request::Commit(
-                    regtest_genesis_block().into(),
-                ))
-                .await
-                .expect("should validate Regtest genesis block");
+            let network_genesis_hash = config.network.network.genesis_hash();
+            if !syncer.state_contains(network_genesis_hash).await? {
+                let genesis_hash = block_verifier_router
+                    .clone()
+                    .oneshot(zakura_consensus::Request::Commit(genesis_block.into()))
+                    .await
+                    .map_err(|error| {
+                        eyre!("failed to commit the bundled genesis block: {error}")
+                    })?;
 
-            assert_eq!(
-                genesis_hash,
-                config.network.network.genesis_hash(),
-                "validated block hash should match network genesis hash"
-            )
+                assert_eq!(
+                    genesis_hash, network_genesis_hash,
+                    "bundled genesis block hash matches the network genesis hash by construction"
+                );
+                info!(?genesis_hash, "committed the bundled genesis block");
+            }
         }
         let syncer_task_handle = if use_zakura_block_sync(&config.network) {
             info!(

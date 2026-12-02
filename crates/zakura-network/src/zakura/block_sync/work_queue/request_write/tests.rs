@@ -1283,6 +1283,43 @@ fn dropping_unfunded_take_returns_work_without_charging() {
     assert_eq!(f.budget.reserved(), 0);
 }
 
+/// Heights the retry filter returns wake the routines waiting for work, whose
+/// probes could not see them while the take held them. A refused take's
+/// return stays quiet, so the refused routine cannot wake itself.
+#[tokio::test]
+async fn a_filtered_return_wakes_waiters_but_a_refused_take_does_not() {
+    let f = Fixture::new();
+    let take = || {
+        f.work.take_request(
+            block::Height(1),
+            block::Height(2),
+            2,
+            u64::MAX,
+            7,
+            NonZeroU64::new(1).unwrap(),
+        )
+    };
+
+    let notified = f.work.subscribe_available().notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    drop(take());
+    assert_eq!(f.work.pending_len(), 2);
+    assert!(futures::poll!(notified.as_mut()).is_pending());
+
+    let mut taken = take();
+    taken.retain_range(0..1);
+    assert!(f.work.pending_contains(block::Height(2)));
+    assert!(futures::poll!(notified.as_mut()).is_ready());
+
+    // Keeping the whole take returns nothing and wakes nobody.
+    let notified = f.work.subscribe_available().notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    taken.retain_range(0..1);
+    assert!(futures::poll!(notified.as_mut()).is_pending());
+}
+
 #[test]
 fn filtered_take_derives_funding_and_priority_from_retained_items() {
     let f = Fixture::new();

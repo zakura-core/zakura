@@ -68,7 +68,8 @@ fn idle_continuation_indexes_are_bounded_and_cannot_block_new_readers() {
         assert_eq!(leases.continuations.len(), MAX_RETAINED_PATH_LEASES);
         assert!(!leases
             .continuations
-            .contains_key(&SourceId::from_digest([0; 32])));
+            .iter()
+            .any(|cached| cached.peer == SourceId::from_digest([0; 32])));
     }
     // An evicted index is only a cache miss, even when the request is a continuation.
     // Ordinary slots fill first, and the last short path uses the reserve.
@@ -134,6 +135,7 @@ fn continuation_cache_matches_session_target_and_first_locator() {
         else {
             panic!("a mismatched cache entry must fall back to normal acquisition");
         };
+        assert!(first.walked > 0 && next.walked > 0, "a mismatch walks");
         assert_eq!(next.common_ancestor.hash, ancestor);
         let fresh = runtime
             .leases
@@ -148,6 +150,49 @@ fn continuation_cache_matches_session_target_and_first_locator() {
         assert!(reader
             .release_retained_path(source, session, next.lease_id, next_scope)
             .unwrap());
+    }
+}
+
+/// Two subscriptions of one session that take turns toward one target each
+/// continue their own cached path instead of displacing the other's.
+#[test]
+fn subscriptions_taking_turns_each_continue_their_own_path() {
+    let (runtime, _db, _, path) = reconciled_store_with_finalized_prefix(6);
+    let reader = runtime.reader();
+    let source = SourceId::from_digest([0xd6; 32]);
+    let target = path[5].hash;
+    let scope = HeaderWorkAuthority::for_target(&runtime.publisher().snapshot(), target);
+    // Leases a one-header page after `after`, checks whether the lease
+    // `walks`, and returns the path index it used.
+    let page = |after: block::Hash, walks: bool| {
+        let RetainedPathLeaseOutcome::Acquired(lease) = reader
+            .acquire_retained_path(source, 7, target, &[after], scope)
+            .unwrap()
+        else {
+            panic!("each page has capacity");
+        };
+        assert_eq!(lease.walked > 0, walks);
+        let index = runtime
+            .leases
+            .lock()
+            .unwrap()
+            .get(source, 7, lease.lease_id, Instant::now())
+            .unwrap()
+            .retained_path;
+        assert!(matches!(
+            reader
+                .read_retained_path(source, 7, lease.lease_id, scope, after, 1)
+                .unwrap(),
+            RetainedPathReadOutcome::Page(_)
+        ));
+        index
+    };
+    // Both walk from one locator, so their cursors match the same request.
+    let first = page(path[2].hash, true);
+    let second = page(path[2].hash, true);
+    for after in [path[3].hash, path[4].hash] {
+        assert!(Arc::ptr_eq(&first, &page(after, false)));
+        assert!(Arc::ptr_eq(&second, &page(after, false)));
     }
 }
 
@@ -205,6 +250,15 @@ fn continuation_index_survives_its_target_moving_to_finalized_storage() {
     );
     assert!(page.complete);
     assert!(runtime.leases.lock().unwrap().continuations.is_empty());
+    // Without a continuation, a finalized target comes from the finalized
+    // index, and the lease walks no retained headers.
+    let RetainedPathLeaseOutcome::Acquired(indexed) = reader
+        .acquire_retained_path(source, 8, target, &[path[3].hash], scope)
+        .unwrap()
+    else {
+        panic!("the finalized target is available");
+    };
+    assert_eq!(indexed.walked, 0);
 }
 
 #[test]
@@ -2997,6 +3051,7 @@ fn retained_path_rejects_a_target_pruned_before_lease_commit_or_page_capture() {
         position: cursor.position,
         retained_path: cursor.retained_path.clone(),
         capacity,
+        walked: 0,
     };
 
     let mut parent = path[2].clone();
@@ -3320,6 +3375,7 @@ fn reservation_commit_keeps_the_waiter_until_exact_release_or_expiry() {
                 position: CanonicalHeaderPathPosition::Complete,
                 capacity,
                 retained_path: Arc::from([]),
+                walked: 0,
             },
             now,
         ) else {

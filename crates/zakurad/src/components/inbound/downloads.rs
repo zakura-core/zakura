@@ -1629,10 +1629,20 @@ where
                 }
             }
 
-            if let Some(deferred) = retry_advertiser
-                .and_then(|source| completion_spawner.admit_deferred(&mut admission, source))
-            {
-                let _ = completion_spawner.spawned_sender.send(deferred);
+            // A source that sent a poisoned body loses its deferred hash, as before deferral,
+            // so the slot it freed is left for `Downloads::retry_poisoned`.
+            let poisoned = matches!(
+                &result,
+                Err((error, ..)) if error.is::<GossipedTipChildHeightMismatch>()
+            );
+            if let Some(source) = retry_advertiser {
+                if poisoned {
+                    admission.deferred.remove(&source);
+                } else if let Some(deferred) =
+                    completion_spawner.admit_deferred(&mut admission, source)
+                {
+                    let _ = completion_spawner.spawned_sender.send(deferred);
+                }
             }
 
             result
@@ -3814,6 +3824,88 @@ mod tests {
             "a non-tip-child must not be reported as a height mismatch"
         );
         assert_eq!(addr, None, "the behind-tip policy is unchanged");
+    }
+
+    /// A peer that sends a poisoned body loses its deferred block, so the slot it frees is left
+    /// for the poisoned block's re-request instead of that peer's next announcement.
+    #[tokio::test]
+    async fn poisoned_download_drops_its_sources_deferred_block() {
+        let canonical: Arc<Block> = zakura_test::vectors::BLOCK_MAINNET_1687107_BYTES
+            .zcash_deserialize_into()
+            .expect("test vector deserializes");
+        let canonical_hash = canonical.hash();
+        let poisoned = poison_coinbase_height(&canonical, block::Height(1));
+        let poisoner_addr: PeerSocketAddr = "127.0.0.1:8233".parse().expect("valid peer address");
+        let poisoner = zn::PeerSource::LegacySocket(poisoner_addr);
+        let other = zn::PeerSource::LegacySocket("127.0.0.2:8233".parse().expect("valid address"));
+        let (_tip_sender, latest_chain_tip) = chain_tip_at(
+            block::Height(1_687_106),
+            canonical.header.previous_block_hash,
+        );
+
+        // Only the canonical hash is served, with the poisoned body. Other downloads stay
+        // in flight, holding their slots.
+        let mut downloads = Downloads::new(
+            crate::components::test_misbehavior::reporter(),
+            MAX_INBOUND_CONCURRENCY,
+            false,
+            BoxCloneService::new(service_fn(move |request: zn::Request| {
+                let poisoned = poisoned.clone();
+                async move {
+                    let hashes = match request {
+                        zn::Request::BlocksByHashFrom { hashes, .. }
+                        | zn::Request::BlocksByHash(hashes) => hashes,
+                        request => return Err(format!("unexpected request: {request:?}").into()),
+                    };
+                    if !hashes.contains(&canonical_hash) {
+                        return future::pending::<Result<zn::Response, BoxError>>().await;
+                    }
+                    Ok(zn::Response::Blocks(vec![Available((
+                        poisoned.into(),
+                        Some(poisoner_addr),
+                    ))]))
+                }
+            })),
+            BoxCloneService::new(service_fn(|_request| {
+                future::pending::<Result<block::Hash, BoxError>>()
+            })),
+            BoxCloneService::new(service_fn(|request| async move {
+                match request {
+                    zs::Request::KnownBlock(_) => Ok(zs::Response::KnownBlock(None)),
+                    request => Err(format!("unexpected state request: {request:?}").into()),
+                }
+            })),
+            latest_chain_tip,
+            Network::Mainnet,
+        );
+        downloads.spawner.full_verify_concurrency_limit = 2;
+
+        assert_eq!(
+            downloads.download_and_verify(canonical_hash, Some(poisoner.clone())),
+            DownloadAction::AddedToQueue
+        );
+        assert_eq!(
+            downloads.download_and_verify(hash(2), Some(poisoner)),
+            DownloadAction::Deferred
+        );
+        assert_eq!(
+            downloads.download_and_verify(hash(99), Some(other)),
+            DownloadAction::AddedToQueue,
+            "another peer's download takes the last free slot"
+        );
+
+        let (error, _) = downloads
+            .next()
+            .await
+            .expect("the poisoned download finishes")
+            .expect_err("a poisoned tip child is rejected");
+        assert!(error.is::<GossipedTipChildHeightMismatch>());
+        assert!(downloads.spawner.admission().deferred.is_empty());
+        assert_eq!(
+            downloads.retry_poisoned(canonical_hash),
+            Some(DownloadAction::AddedToQueue),
+            "the re-request takes the slot the poisoned download freed"
+        );
     }
 
     /// The poisoned-body re-request is bounded, so a second attacker cannot keep the gossip

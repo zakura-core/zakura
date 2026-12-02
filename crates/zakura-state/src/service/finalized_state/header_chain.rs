@@ -2276,7 +2276,9 @@ impl HeaderChainReader {
                 .finalized_frontier(spec.target.hash)?
                 != Some(spec.target)
         {
-            return Ok(RetainedPathLeaseOutcome::TargetNotRetained);
+            return Ok(RetainedPathLeaseOutcome::TargetNotRetained {
+                walked: spec.walked,
+            });
         }
         // Hash ancestry is immutable, but retention can evict this path before the page read.
         // Serving cursors never protect peer-selected forks from local retention policy.
@@ -2400,8 +2402,8 @@ impl HeaderChainReader {
                     .then_some(crate::constants::MAX_HEADER_SYNC_HEIGHT_RANGE),
             )? {
                 serving_snapshot::RetainedAncestry::Path(path) => path,
-                serving_snapshot::RetainedAncestry::Pruned => {
-                    return Ok(RetainedPathLeaseOutcome::HistoryPruned)
+                serving_snapshot::RetainedAncestry::Pruned { walked } => {
+                    return Ok(RetainedPathLeaseOutcome::HistoryPruned { walked })
                 }
                 serving_snapshot::RetainedAncestry::BeyondReserve => {
                     return reservation.reject_beyond_reserve()
@@ -2409,13 +2411,12 @@ impl HeaderChainReader {
             },
             None => Vec::new(),
         };
-        // The path holds the target and each parent the walk read.
-        let walked = u32::try_from(path.len().saturating_sub(1)).unwrap_or(u32::MAX);
+        let walked = serving_snapshot::walked(&path);
         let target = match path.first().copied() {
             Some(target) => target,
             None => match read.finalized_frontier(target_tip_hash)? {
                 Some(target) if target.height < snapshot.frontiers.finalized.height => target,
-                _ => return Ok(RetainedPathLeaseOutcome::TargetNotRetained),
+                _ => return Ok(RetainedPathLeaseOutcome::TargetNotRetained { walked }),
             },
         };
         path.reverse();
@@ -2442,7 +2443,7 @@ impl HeaderChainReader {
             }
         }
         let Some(common_ancestor) = common_ancestor else {
-            return Ok(RetainedPathLeaseOutcome::NoLocatorIntersection);
+            return Ok(RetainedPathLeaseOutcome::NoLocatorIntersection { walked });
         };
         if capacity == RetainedPathCapacity::Bounded
             && RetainedPathCapacity::for_range(common_ancestor, target)

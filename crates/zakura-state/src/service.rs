@@ -2965,7 +2965,7 @@ impl Service<ReadRequest> for ReadStateService {
             let Some(reader) = reader else {
                 return async {
                     Ok(ReadResponse::RetainedHeaderPathLease(
-                        crate::RetainedPathLeaseOutcome::TargetNotRetained,
+                        crate::RetainedPathLeaseOutcome::TargetNotRetained { walked: 0 },
                     ))
                 }
                 .boxed();

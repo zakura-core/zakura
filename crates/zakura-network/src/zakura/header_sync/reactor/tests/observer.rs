@@ -302,7 +302,7 @@ impl port::Port for ScriptedPort {
         &self,
         _request: port::AcquirePath,
     ) -> port::HeaderChainFuture<'_, Result<port::AcquirePathReply, port::PortError>> {
-        Box::pin(async { Ok(port::AcquirePathReply::TargetNotRetained) })
+        Box::pin(async { Ok(port::AcquirePathReply::TargetNotRetained { walked: 0 }) })
     }
 
     fn read_header_path(

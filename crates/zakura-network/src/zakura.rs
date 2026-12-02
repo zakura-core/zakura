@@ -367,9 +367,10 @@ impl ZakuraHandshakeConnector {
             }
         };
         let dial_start = endpoint.start_upgrade_native_dial(node_addr);
-        // The legacy handshake's timeout can still drop this future before it
-        // returns, as after a slow outbound connect. Cancel the dial we started
-        // from a drop guard, so that path also stops it. Otherwise a malicious
+        // The legacy handshake drops this future at its hand-off deadline if it
+        // hasn't returned, for example while it waits for the supervisor lock.
+        // Cancel the dial we started from a drop guard, so that path also stops
+        // it. Otherwise a malicious
         // legacy responder could repeat failed upgrades with distinct node ids
         // and leak a redialing task and its outbound QUIC traffic per upgrade.
         let cancel_guard = match dial_start {

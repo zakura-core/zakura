@@ -1365,14 +1365,19 @@ where
     // Dial the responder's Zakura endpoint over QUIC and wait for the local
     // supervisor to register a usable outbound handle before dropping the
     // legacy connection.
-    let handoff = connector
-        .spawn_zakura_dial_to_hints_and_wait(
+    // The deadline also covers the registration setup, which can wait for the
+    // supervisor's lock.
+    let handoff = timeout_at(
+        handoff_deadline,
+        connector.spawn_zakura_dial_to_hints_and_wait(
             &peer_id,
             &accept.iroh_node_id,
             &accept.iroh_direct_addresses,
             handoff_deadline.saturating_duration_since(Instant::now()),
-        )
-        .await;
+        ),
+    )
+    .await
+    .unwrap_or(crate::zakura::ZakuraNativeHandoff::Failed);
     match handoff {
         crate::zakura::ZakuraNativeHandoff::Registered(conn_id) => {
             Ok(ZakuraUpgradeOutcome::Upgraded { peer_id, conn_id })
@@ -1457,12 +1462,17 @@ where
     // and then never completes the native dial would make us discard a working
     // legacy connection with no Zakura replacement. This mirrors the initiator's
     // `spawn_zakura_dial_to_hints_and_wait` hand-off wait.
-    let handoff = connector
-        .wait_for_zakura_registration(
+    // The deadline also covers the registration setup, which can wait for the
+    // supervisor's lock.
+    let handoff = timeout_at(
+        handoff_deadline,
+        connector.wait_for_zakura_registration(
             &peer_id,
             handoff_deadline.saturating_duration_since(Instant::now()),
-        )
-        .await;
+        ),
+    )
+    .await
+    .unwrap_or(crate::zakura::ZakuraNativeHandoff::Failed);
     match handoff {
         crate::zakura::ZakuraNativeHandoff::Registered(conn_id) => {
             Ok(ZakuraUpgradeOutcome::Upgraded { peer_id, conn_id })
@@ -1657,7 +1667,9 @@ where
         // into the handshake task.
         let is_protected_peer = connected_addr.is_protected_peer(&self.protected_peer_ips);
 
-        let handoff_deadline = handshake_deadline - constants::ZAKURA_UPGRADE_FALLBACK_MARGIN;
+        let handoff_deadline = handshake_deadline
+            .checked_sub(constants::ZAKURA_UPGRADE_FALLBACK_MARGIN)
+            .unwrap_or(handshake_deadline);
 
         // # Security
         //

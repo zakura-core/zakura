@@ -499,6 +499,88 @@ async fn mutual_upgrade_keeps_legacy_when_native_dial_cannot_reach_the_peer() {
     remote_endpoint.shutdown().await;
 }
 
+/// The outbound connector's timeout counts its TCP connect, so the connector
+/// gives the handshake the same deadline. A dual peer whose native dial can
+/// never complete keeps the legacy connection even when a second of that
+/// timeout passed before the connect.
+#[tokio::test]
+async fn connector_keeps_legacy_when_its_connect_used_part_of_the_timeout() {
+    use tower::Layer;
+
+    let _init_guard = zakura_test::init();
+
+    if zakura_test::net::zebra_skip_ipv6_tests() {
+        return;
+    }
+
+    // An IPv4-only socket can't send to the responder's IPv6-only one, so every
+    // native dial fails while TCP works.
+    let (local_endpoint, local_peer_registry) =
+        start_test_zakura_endpoint_listening("127.0.0.1:0").await;
+    let (remote_endpoint, remote_peer_registry) =
+        start_test_zakura_endpoint_listening("[::1]:0").await;
+    let (address_book_tx, _address_book_rx) = tokio::sync::mpsc::channel(8);
+    let local_handshake = test_handshake_with_connector(
+        test_config(P2pStack::Dual),
+        address_book_tx.clone(),
+        local_endpoint.connector(),
+        local_peer_registry,
+    );
+    let remote_handshake = test_handshake_with_connector(
+        test_config(P2pStack::Dual),
+        address_book_tx,
+        remote_endpoint.connector(),
+        remote_peer_registry,
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a loopback listener binds");
+    let listen_addr = listener.local_addr().expect("the listener has an address");
+
+    // The connector under the same timeout layer as in production.
+    let mut connector = tower::timeout::TimeoutLayer::new(constants::HANDSHAKE_TIMEOUT)
+        .layer(crate::peer::Connector::new(local_handshake));
+    let mut local_counter = ActiveConnectionCounter::new_counter();
+    let connecting = connector
+        .ready()
+        .await
+        .expect("the connector is ready")
+        .call(crate::peer::OutboundConnectorRequest {
+            addr: listen_addr.into(),
+            connection_tracker: local_counter.track_connection(),
+        });
+    // A second of the timeout passes before the connect starts.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let local_task = tokio::spawn(connecting);
+
+    let (stream, addr) = listener.accept().await.expect("the dial arrives");
+    let mut remote_counter = ActiveConnectionCounter::new_counter();
+    let remote = remote_handshake
+        .oneshot(HandshakeRequest {
+            data_stream: stream,
+            connected_addr: ConnectedAddr::new_inbound_direct(addr.into()),
+            connection_tracker: remote_counter.track_connection(),
+            deadline: Instant::now() + constants::HANDSHAKE_TIMEOUT,
+        })
+        .await;
+    let local = local_task.await.expect("the connector task ends");
+    assert!(
+        local.is_ok(),
+        "the connector lost the legacy connection: {:?}",
+        local.err()
+    );
+    assert!(
+        remote.is_ok(),
+        "the responder lost the legacy connection: {:?}",
+        remote.err()
+    );
+
+    drop((local, remote));
+    local_endpoint.shutdown().await;
+    remote_endpoint.shutdown().await;
+}
+
 /// An inbound legacy peer that sends a valid upgrade `Init`, receives our
 /// `Accept`, and then never completes the native QUIC dial must not make the
 /// responder report `Upgraded` and drop the working legacy TCP connection.
@@ -787,10 +869,9 @@ async fn initiator_upgrade_disconnects_on_malformed_prelude() {
     assert!(!error.is_neutral_disconnect());
 }
 
-/// The legacy handshake's timeout can still drop an initiator upgrade whose
-/// hand-off runs past it, as after a slow outbound connect. When it does, the
-/// maintained native dial the upgrade started must stop too, once its
-/// in-flight attempt ends.
+/// The legacy handshake can drop an initiator upgrade before its hand-off
+/// returns, as at the hand-off deadline. When it does, the maintained native
+/// dial the upgrade started must stop too, once its in-flight attempt ends.
 /// Otherwise a legacy responder that advertises an unreachable Zakura address
 /// leaks one redialing task per upgrade.
 ///

@@ -51,11 +51,20 @@ pub enum RetainedPathLeaseOutcome {
     /// State acquired the exact snapshot.
     Acquired(Box<RetainedPathLease>),
     /// State did not find the target in the coherent snapshot.
-    TargetNotRetained,
+    TargetNotRetained {
+        /// Retained headers acquisition walked below the target first.
+        walked: u32,
+    },
     /// No locator hash lies on the exact target path.
-    NoLocatorIntersection,
+    NoLocatorIntersection {
+        /// Retained headers acquisition walked below the target first.
+        walked: u32,
+    },
     /// The target path cannot reach retained history.
-    HistoryPruned,
+    HistoryPruned {
+        /// Retained headers acquisition walked below the target first.
+        walked: u32,
+    },
     /// State refused the request without a capacity notification.
     Busy,
     /// A per-peer or global lease resource bound refused the request.

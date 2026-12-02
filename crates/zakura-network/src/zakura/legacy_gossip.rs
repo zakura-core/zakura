@@ -182,6 +182,11 @@ const LEGACY_REQUEST_STREAM_RATE_DIVISOR: u32 = 2;
 /// fetch before falling back to Zakura. Without this bound, a node that upgraded
 /// all its peers to Zakura (and so has no ready legacy peer) would block every
 /// fetch on the legacy peer set forever, starving the Zakura path.
+///
+/// For a single block, this bounds only the wait for the peer set to hand the
+/// request to a legacy peer. A full block can take longer than this to transfer,
+/// so once a connection owns the request, the node keeps that transfer and also
+/// asks Zakura peers. The first block to arrive wins.
 const DUAL_STACK_LEGACY_INVENTORY_TIMEOUT: Duration = Duration::from_secs(3);
 const LEGACY_RESPONSE_CHUNK_BYTES: usize = 512 * 1024;
 /// Bound framing work while allowing a maximum-size item in 256-byte chunks.
@@ -2230,8 +2235,9 @@ impl Service<Request> for LegacyRequestAdapter {
     fn call(&mut self, request: Request) -> Self::Future {
         let mut client = self.client.clone();
         if let Request::BlockByHashPrimary { attempt, .. } = &request {
-            // The primary is now using native peers. Its former legacy peer's score
-            // no longer predicts its arrival, but a hedge already sent can still win.
+            // Native peers now race the primary, whose legacy request may still be
+            // running. Its legacy peer's score no longer predicts the arrival, so no
+            // new hedge starts, but a hedge already sent can still win.
             attempt.close();
             client.block_attempt = Some(attempt.clone());
         }
@@ -2439,8 +2445,10 @@ where
                     }
                     // The legacy peer set is buffered, so it queues this fetch
                     // even when it has no ready peer (e.g. every legacy peer was
-                    // upgraded to Zakura). Bound the legacy attempt so we fall
-                    // back to the Zakura path instead of blocking forever.
+                    // upgraded to Zakura). Bound the wait for a legacy peer so we
+                    // fall back to the Zakura path instead of blocking forever. A
+                    // block request that a legacy connection already owns keeps
+                    // its transfer and races the Zakura path.
                     let (legacy_request, deadline) = match &request {
                         Request::BlockByHashPrimary { attempt, .. } => {
                             (request.clone(), Some(attempt.clone()))
@@ -2467,28 +2475,58 @@ where
                         tokio::pin!(pending);
                         let outcome =
                             timeout(DUAL_STACK_LEGACY_INVENTORY_TIMEOUT, &mut pending).await;
-                        if outcome.is_err() {
-                            if let Some(deadline) = deadline {
-                                deadline.legacy_timeout();
+                        match deadline {
+                            // A legacy connection owns the request. Dropping it would abandon
+                            // a transfer in progress, but waiting on it alone lets a silent
+                            // peer hold the block past the caller's timeout. Race the two
+                            // paths and take the first block.
+                            Some(deadline)
+                                if outcome.is_err() && !deadline.expire_undispatched_legacy() =>
+                            {
+                                let zakura = request_adapter.call(request);
+                                tokio::pin!(zakura);
+                                return tokio::select! {
+                                    biased;
+                                    legacy = &mut pending => match legacy {
+                                        Ok(response) if !all_inventory_missing(&response) => {
+                                            Ok(record_source(response, BlockBodySource::Legacy))
+                                        }
+                                        legacy => {
+                                            combine_legacy_then_zakura(
+                                                legacy,
+                                                zakura.await,
+                                                record_source,
+                                            )
+                                        }
+                                    },
+                                    zakura = &mut zakura => match zakura {
+                                        Ok(response) if !all_inventory_missing(&response) => {
+                                            deadline.abandon_legacy();
+                                            Ok(record_source(response, BlockBodySource::Zakura))
+                                        }
+                                        zakura => {
+                                            combine_legacy_then_zakura(
+                                                pending.await,
+                                                zakura,
+                                                record_source,
+                                            )
+                                        }
+                                    },
+                                };
                             }
+                            _ => outcome,
                         }
-                        outcome
                     };
                     match legacy_attempt {
                         Ok(Ok(response)) if !all_inventory_missing(&response) => {
                             Ok(record_source(response, BlockBodySource::Legacy))
                         }
-                        Ok(Ok(response)) => match request_adapter.call(request).await {
-                            Ok(zakura) if !all_inventory_missing(&zakura) => {
-                                Ok(record_source(zakura, BlockBodySource::Zakura))
-                            }
-                            _ => Ok(response),
-                        },
-                        Ok(Err(legacy_error)) => match request_adapter.call(request).await {
-                            Ok(zakura) => Ok(record_source(zakura, BlockBodySource::Zakura)),
-                            Err(_) => Err(legacy_error),
-                        },
-                        // Legacy timed out (no ready peer): use Zakura.
+                        Ok(legacy) => combine_legacy_then_zakura(
+                            legacy,
+                            request_adapter.call(request).await,
+                            record_source,
+                        ),
+                        // No legacy peer took the request in time: use Zakura.
                         Err(_) => request_adapter
                             .call(request)
                             .await
@@ -2942,6 +2980,26 @@ fn request_candidates<R: Rng + ?Sized>(
     candidates.extend(others);
     candidates.truncate(attempts);
     candidates
+}
+
+/// Picks the dual stack's answer once both paths have replied: a legacy block, else a Zakura
+/// block, else the legacy reply, except that a Zakura reply replaces a legacy error.
+fn combine_legacy_then_zakura(
+    legacy: Result<Response, BoxError>,
+    zakura: Result<Response, BoxError>,
+    record_source: impl Fn(Response, BlockBodySource) -> Response,
+) -> Result<Response, BoxError> {
+    match (legacy, zakura) {
+        (Ok(legacy), _) if !all_inventory_missing(&legacy) => {
+            Ok(record_source(legacy, BlockBodySource::Legacy))
+        }
+        (Ok(_) | Err(_), Ok(zakura)) if !all_inventory_missing(&zakura) => {
+            Ok(record_source(zakura, BlockBodySource::Zakura))
+        }
+        (Ok(legacy), _) => Ok(legacy),
+        (Err(_), Ok(zakura)) => Ok(record_source(zakura, BlockBodySource::Zakura)),
+        (Err(legacy_error), Err(_)) => Err(legacy_error),
+    }
 }
 
 fn all_inventory_missing(response: &Response) -> bool {
@@ -3965,6 +4023,55 @@ impl fmt::Display for LegacyRequestFrame {
 #[cfg(test)]
 pub(super) mod bounded_decoding;
 
+#[cfg(test)]
+/// Returns a handle that, like a connection, serves one request at a time:
+/// it starts each exchange, then answers with `answer` after `delay`, or
+/// leaves the exchange open when `answer` is `None`. As on a connection, an
+/// exchange whose requester gives up ends and frees the handle.
+pub(crate) fn scripted_peer_handle(delay: Duration, answer: Option<Response>) -> ZakuraPeerHandle {
+    let peer = ZakuraPeerId::new(vec![1; 32]).expect("32-byte node id is valid");
+    // `ZakuraPeerHandle` takes `zakura_rt`'s channel, which differs from
+    // this module's tokio one under `--cfg zakura_sim`.
+    let (sender, mut receiver) = zakura_rt::sync::mpsc::channel(8);
+    tokio::spawn(async move {
+        while let Some(frame) = receiver.recv().await {
+            let crate::zakura::ZakuraOutboundFrame::Request {
+                request_id,
+                started,
+                mut completion,
+                ..
+            } = frame;
+            if let Some(started) = started {
+                let _ = started.send(());
+            }
+            let answer = answer.clone();
+            let exchange = async move {
+                let Some(answer) = answer else {
+                    return std::future::pending().await;
+                };
+                sleep(delay).await;
+                let cap = u32::try_from(MAX_PROTOCOL_MESSAGE_LEN)
+                    .expect("the protocol message limit fits in u32");
+                match LegacyResponseCodec::encode_response(request_id, answer, cap, cap) {
+                    Ok(frames) => {
+                        Ok(super::ResponseFrames::with_zero_grant_for_tests(frames).await)
+                    }
+                    Err(error) => Err(BoxError::from(error)),
+                }
+            };
+            let frames = tokio::select! {
+                biased;
+                _ = completion.closed() => None,
+                frames = exchange => Some(frames),
+            };
+            if let Some(frames) = frames {
+                let _ = completion.send(frames);
+            }
+        }
+    });
+    ZakuraPeerHandle::new_for_tests(peer, sender)
+}
+
 #[cfg(all(test, not(zakura_sim)))]
 mod tests {
     use super::*;
@@ -4777,50 +4884,6 @@ mod tests {
         RequestStream,
         /// The requester's `CompatResponseGrant` funds it through decoding.
         ResponseExchange,
-    }
-
-    /// Returns a handle that, like a connection, serves one request at a time:
-    /// it starts each exchange, then answers with `answer` after `delay`, or
-    /// leaves the exchange open when `answer` is `None`. As on a connection, an
-    /// exchange whose requester gives up ends and frees the handle.
-    fn scripted_peer_handle(delay: Duration, answer: Option<Response>) -> ZakuraPeerHandle {
-        let peer = ZakuraPeerId::new(vec![1; 32]).expect("32-byte node id is valid");
-        let (sender, mut receiver) = mpsc::channel(8);
-        tokio::spawn(async move {
-            while let Some(frame) = receiver.recv().await {
-                let crate::zakura::ZakuraOutboundFrame::Request {
-                    request_id,
-                    started,
-                    mut completion,
-                    ..
-                } = frame;
-                if let Some(started) = started {
-                    let _ = started.send(());
-                }
-                let answer = answer.clone();
-                let exchange = async move {
-                    let Some(answer) = answer else {
-                        return std::future::pending().await;
-                    };
-                    sleep(delay).await;
-                    let cap = u32::try_from(MAX_PROTOCOL_MESSAGE_LEN)
-                        .expect("the protocol message limit fits in u32");
-                    match LegacyResponseCodec::encode_response(request_id, answer, cap, cap) {
-                        Ok(frames) => Ok(ResponseFrames::with_zero_grant_for_tests(frames).await),
-                        Err(error) => Err(BoxError::from(error)),
-                    }
-                };
-                let frames = tokio::select! {
-                    biased;
-                    _ = completion.closed() => None,
-                    frames = exchange => Some(frames),
-                };
-                if let Some(frames) = frames {
-                    let _ = completion.send(frames);
-                }
-            }
-        });
-        ZakuraPeerHandle::new_for_tests(peer, sender)
     }
 
     /// Encodes a request for the transaction `id`.

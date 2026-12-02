@@ -112,8 +112,24 @@ pub const PENDING_META_AGE: Duration = Duration::from_secs(15);
 /// Default maximum number of concurrently active collecting/decoding blocks.
 pub const DEFAULT_MAX_CONCURRENT_BLOCKS: usize = 4;
 
-/// Default budget for peer part bytes charged before proof.
-pub const DEFAULT_PART_BUFFER_BYTES: u64 = 32 * 1024 * 1024;
+/// Default budget for peer part bytes charged before proof: every coded part
+/// of [`DEFAULT_MAX_CONCURRENT_BLOCKS`] largest W2 blocks, and at least 32 MiB.
+///
+/// A completed block keeps its parts until it leaves its slot, so a smaller
+/// budget refuses the newest block's parts as `LocalCapacity` once the older
+/// blocks fill it. The budget therefore follows the profile's block bound.
+pub const DEFAULT_PART_BUFFER_BYTES: u64 = {
+    let floor = 32 * 1024 * 1024;
+    // Widening `usize` and `u32` to `u64` is lossless.
+    let largest_blocks = DEFAULT_MAX_CONCURRENT_BLOCKS as u64
+        * Profile::W2.max_total_parts() as u64
+        * Profile::W2.s_max as u64;
+    if largest_blocks > floor {
+        largest_blocks
+    } else {
+        floor
+    }
+};
 
 /// Unique monotonic work identity carried across async port/worker boundaries (`bpv1-63`).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
@@ -779,6 +795,15 @@ pub enum BlockOutput {
         stripes: u32,
         /// Parts per stripe (for retired counters).
         n: u32,
+    },
+    /// Keep this session reading so it can deliver the missing parent header.
+    MetaNeedsParent {
+        /// Block hash.
+        block_id: block::Hash,
+        /// Peer that sent the metadata.
+        peer: NodeId,
+        /// Session generation.
+        session_gen: u64,
     },
     /// Notify the peer that delivered a `HeaderMeta` that it was neutrally
     /// rejected/expired (clearing `meta_received_pending`).
@@ -2109,6 +2134,11 @@ impl BlockTable {
             let charged = entry
                 .later
                 .record(&entry.envelope, envelope, sender, pending_room);
+            step.outputs.push(BlockOutput::MetaNeedsParent {
+                block_id,
+                peer: from_peer,
+                session_gen,
+            });
             self.pending_bytes += charged;
             return;
         }
@@ -2563,6 +2593,15 @@ impl BlockTable {
             MAX_PENDING_META_BYTES.saturating_sub(self.pending_bytes.saturating_add(bytes)),
         );
         self.pending_bytes = self.pending_bytes.saturating_add(entry.charged_bytes());
+        for (peer, session_gen) in
+            std::iter::once((entry.from_peer, entry.session_gen)).chain(entry.later.sessions())
+        {
+            step.outputs.push(BlockOutput::MetaNeedsParent {
+                block_id,
+                peer,
+                session_gen,
+            });
+        }
         self.pending.insert(block_id, entry);
         true
     }

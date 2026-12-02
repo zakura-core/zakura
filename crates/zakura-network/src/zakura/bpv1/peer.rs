@@ -9,10 +9,7 @@ use std::{collections::VecDeque, time::Duration};
 
 use zakura_chain::block;
 use zakura_quic::NodeId;
-use zakura_rt::{
-    collections::{HashMap, HashSet},
-    time::Instant,
-};
+use zakura_rt::{collections::HashMap, time::Instant};
 
 use super::{
     blocks::{ReleaseReason, DEFAULT_MAX_CONCURRENT_BLOCKS, MAX_PENDING_META_COUNT},
@@ -430,6 +427,11 @@ pub enum PeerInput {
     },
     /// Local `BlockTable` retired `block_id`.
     Retire(Retire),
+    /// The parent header may arrive on this session's data stream.
+    MetaNeedsParent {
+        /// Block whose parent is missing.
+        block_id: block::Hash,
+    },
     /// Local `BlockTable` neutrally dropped or expired a pending `HeaderMeta`
     /// without admitting it, clearing `meta_received_pending`.
     MetaRejected {
@@ -614,9 +616,10 @@ pub enum PeerOutput {
         /// Requested slots that never arrived before `WantEnd`.
         unreceived_slots: Vec<u32>,
     },
-    /// Pause reading this peer's data stream while early record is full (bpv1-48).
+    /// Pause reading this peer's data stream while the early record lacks room
+    /// for one largest `Part` (bpv1-48).
     PauseDataReads,
-    /// Resume reading this peer's data stream once early record has room.
+    /// Resume reading this peer's data stream once the early record has that room.
     ResumeDataReads,
     /// Close the connection due to an unambiguous protocol violation (bpv1-61).
     CloseProtocol(Bpv1CloseCause),
@@ -1100,8 +1103,8 @@ pub struct PeerState {
     next_attempt: u64,
 
     blocks: HashMap<block::Hash, PeerBlockState>,
-    /// Blocks whose `HeaderMeta` this peer sent before local admission.
-    meta_received_pending: HashSet<block::Hash>,
+    /// Pending headers from this peer and whether admission needs a parent header.
+    meta_received_pending: HashMap<block::Hash, bool>,
     /// Blocks whose `HeaderMeta` crossed this connection but whose state this
     /// session no longer keeps: the table rejected the peer's copy, or
     /// evicted the retired block. Their parts and `Have`s spend
@@ -1126,7 +1129,7 @@ pub struct PeerState {
     early_data: VecDeque<EarlyDataEntry>,
     early_data_bytes: usize,
     early_control: VecDeque<EarlyControlEntry>,
-    data_paused: bool,
+    early_record_blocked: bool,
     /// Unadmitted blocks whose flagged `Have` from this peer the early record
     /// dropped, oldest first. Holds at most `MAX_PENDING_META_COUNT`, like
     /// pending metadata (bpv1-60).
@@ -1161,7 +1164,7 @@ impl PeerState {
             next_want_id: 1,
             next_attempt: 1,
             blocks: HashMap::new(),
-            meta_received_pending: HashSet::new(),
+            meta_received_pending: HashMap::new(),
             meta_dropped: VecDeque::new(),
             dropped_allowance: LateAllowance::new(dropped_allowance_cap(config.profile)),
             retired: HashMap::new(),
@@ -1172,7 +1175,7 @@ impl PeerState {
             early_data: VecDeque::new(),
             early_data_bytes: 0,
             early_control: VecDeque::new(),
-            data_paused: false,
+            early_record_blocked: false,
             flags_lost: VecDeque::new(),
             last_progress: None,
             stalled_once: false,
@@ -1216,7 +1219,11 @@ impl PeerState {
 
     /// Whether data-stream reads are paused due to a full early record.
     pub fn is_data_paused(&self) -> bool {
-        self.data_paused
+        self.early_record_blocked
+            && !self
+                .meta_received_pending
+                .values()
+                .any(|needs_parent| *needs_parent)
     }
 
     /// Parts a new grant may still request from this peer: [`PULL_WINDOW`]
@@ -1346,6 +1353,7 @@ impl PeerState {
             return step;
         }
 
+        let was_paused = self.is_data_paused();
         match input {
             PeerInput::BlockAdmitted(admitted) => {
                 self.handle_block_admitted(now, admitted, &mut step);
@@ -1411,8 +1419,13 @@ impl PeerState {
                     dropped_allowance_cap(profile),
                 );
             }
+            PeerInput::MetaNeedsParent { block_id } => {
+                if let Some(needs_parent) = self.meta_received_pending.get_mut(&block_id) {
+                    *needs_parent = true;
+                }
+            }
             PeerInput::MetaRejected { block_id } => {
-                if self.meta_received_pending.remove(&block_id) {
+                if self.meta_received_pending.remove(&block_id).is_some() {
                     self.note_meta_dropped(block_id);
                 }
                 // Another peer's copy can still admit the block, so its held
@@ -1429,7 +1442,7 @@ impl PeerState {
                 {
                     self.note_meta_dropped(block_id);
                 }
-                if self.meta_received_pending.remove(&block_id) {
+                if self.meta_received_pending.remove(&block_id).is_some() {
                     // The peer's metadata crossed, so its later data drops.
                     self.note_meta_dropped(block_id);
                     self.early_control.retain(|e| e.block_id != block_id);
@@ -1446,6 +1459,14 @@ impl PeerState {
                 step.outputs.push(PeerOutput::CloseNeutralStall);
             }
             PeerInput::SessionEnd => unreachable!("handled above"),
+        }
+        let paused = self.is_data_paused();
+        if paused != was_paused {
+            step.outputs.push(if paused {
+                PeerOutput::PauseDataReads
+            } else {
+                PeerOutput::ResumeDataReads
+            });
         }
         step
     }
@@ -1504,7 +1525,7 @@ impl PeerState {
         if self.retired.contains_key(&block_id) {
             return;
         }
-        let received = self.meta_received_pending.remove(&block_id);
+        let received = self.meta_received_pending.remove(&block_id).is_some();
         self.meta_dropped.retain(|b| *b != block_id);
         let flags_lost = self.take_flags_lost(block_id);
         let first = !self.blocks.contains_key(&block_id);
@@ -1554,7 +1575,7 @@ impl PeerState {
     ) {
         // bpv1-4 / close-5: a second HeaderMeta for one block on one connection
         // closes 5 while this node keeps the block pending, admitted, or retired.
-        let duplicate = self.meta_received_pending.contains(&block_id)
+        let duplicate = self.meta_received_pending.contains_key(&block_id)
             || self.blocks.get(&block_id).is_some_and(|b| b.meta_received)
             || self.retired.get(&block_id).is_some_and(|r| r.meta_received);
         if duplicate {
@@ -1569,7 +1590,7 @@ impl PeerState {
         } else if let Some(retired) = self.retired.get_mut(&block_id) {
             retired.meta_received = true;
         } else {
-            self.meta_received_pending.insert(block_id);
+            self.meta_received_pending.insert(block_id, false);
         }
         step.events.push(PeerEvent::MetaReceived(block_id));
         if !self.retired.contains_key(&block_id) {
@@ -2549,7 +2570,7 @@ impl PeerState {
             stripes,
             n,
         } = retire;
-        let meta_pending = self.meta_received_pending.remove(&block_id);
+        let meta_pending = self.meta_received_pending.remove(&block_id).is_some();
         self.inflight_verify.retain(|_, v| v.block_id != block_id);
         let total = stripes.saturating_mul(n);
 
@@ -2575,7 +2596,7 @@ impl PeerState {
 
         // Drop any held early entries for this retired block. Its retired
         // counters bound every later part, so lost flags no longer matter.
-        self.drop_early_for_block(block_id, step);
+        self.drop_early_for_block(block_id);
         self.flags_lost.retain(|b| *b != block_id);
 
         // Purge queued parts & Haves for this block (bpv1-46).
@@ -2612,7 +2633,7 @@ impl PeerState {
                 bytes: entry.kind.held_bytes(),
             });
         }
-        self.release_early(aged.iter().map(|e| e.kind.held_bytes()).sum(), step);
+        self.release_early(aged.iter().map(|e| e.kind.held_bytes()).sum());
 
         // 2. Unpark after cooldown expires.
         if let Some(until) = self.parked_until {
@@ -2735,7 +2756,7 @@ impl PeerState {
         self.early_data.clear();
         self.early_data_bytes = 0;
         self.early_control.clear();
-        self.data_paused = false;
+        self.early_record_blocked = false;
         self.flags_lost.clear();
         self.last_progress = None;
         self.parked_until = None;
@@ -2788,7 +2809,7 @@ impl PeerState {
     /// (bpv1-21). Data whose metadata never crossed closes 21.
     fn recv_unadmitted(&mut self, now: Instant, kind: EarlyDataKind, step: &mut PeerStep) {
         let block_id = kind.block_id();
-        if self.meta_received_pending.contains(&block_id) {
+        if self.meta_received_pending.contains_key(&block_id) {
             self.buffer_early_data(now, kind, step);
         } else if self.meta_dropped.contains(&block_id) {
             if !self.spend_dropped_allowance(&kind) {
@@ -2838,10 +2859,7 @@ impl PeerState {
         let refused = if bytes > self.config.early_peer_bytes_cap {
             Some(DropReason::EarlyOversize)
         } else if self.early_data_bytes.saturating_add(bytes) > self.config.early_peer_bytes_cap {
-            if !self.data_paused {
-                self.data_paused = true;
-                step.outputs.push(PeerOutput::PauseDataReads);
-            }
+            self.early_record_blocked = true;
             Some(DropReason::EarlyFull)
         } else {
             None
@@ -2863,20 +2881,31 @@ impl PeerState {
             kind,
         });
         step.events.push(PeerEvent::EarlyHeld { block_id, bytes });
-        if self.early_data_bytes >= self.config.early_peer_bytes_cap && !self.data_paused {
-            self.data_paused = true;
-            step.outputs.push(PeerOutput::PauseDataReads);
+        if self.early_record_full() {
+            self.early_record_blocked = true;
+        }
+    }
+
+    /// Whether the early record lacks room for the next data frame, so the
+    /// session pauses data reads.
+    ///
+    /// Small caps pause when full. Larger caps reserve room for a maximum-size part.
+    fn early_record_full(&self) -> bool {
+        let cap = self.config.early_peer_bytes_cap;
+        let max_part = self.config.profile.max_part_payload_bytes();
+        if cap < max_part {
+            self.early_data_bytes >= cap
+        } else {
+            cap - self.early_data_bytes < max_part
         }
     }
 
     /// Frees `freed` early-record bytes and resumes data reads once the record
-    /// has room again.
-    fn release_early(&mut self, freed: usize, step: &mut PeerStep) {
+    /// has room for one largest `Part` again.
+    fn release_early(&mut self, freed: usize) {
         self.early_data_bytes = self.early_data_bytes.saturating_sub(freed);
-        if freed > 0 && self.data_paused && self.early_data_bytes < self.config.early_peer_bytes_cap
-        {
-            self.data_paused = false;
-            step.outputs.push(PeerOutput::ResumeDataReads);
+        if freed > 0 && self.early_record_blocked && !self.early_record_full() {
+            self.early_record_blocked = false;
         }
     }
 
@@ -2884,7 +2913,6 @@ impl PeerState {
     fn take_early_for_block(
         &mut self,
         block_id: block::Hash,
-        step: &mut PeerStep,
     ) -> (VecDeque<EarlyControlEntry>, VecDeque<EarlyDataEntry>) {
         let (control, kept) = std::mem::take(&mut self.early_control)
             .into_iter()
@@ -2894,12 +2922,12 @@ impl PeerState {
             .into_iter()
             .partition(|e| e.kind.block_id() == block_id);
         self.early_data = kept;
-        self.release_early(data.iter().map(|e| e.kind.held_bytes()).sum(), step);
+        self.release_early(data.iter().map(|e| e.kind.held_bytes()).sum());
         (control, data)
     }
 
     fn replay_early_for_block(&mut self, now: Instant, block_id: block::Hash, step: &mut PeerStep) {
-        let (control, data) = self.take_early_for_block(block_id, step);
+        let (control, data) = self.take_early_for_block(block_id);
         for entry in control {
             if self.is_closed() {
                 return;
@@ -2924,9 +2952,9 @@ impl PeerState {
         }
     }
 
-    fn drop_early_for_block(&mut self, block_id: block::Hash, step: &mut PeerStep) {
+    fn drop_early_for_block(&mut self, block_id: block::Hash) {
         self.early_control.retain(|e| e.block_id != block_id);
-        self.take_early_data_for_block(block_id, step);
+        self.take_early_data_for_block(block_id);
     }
 
     /// Drops the held data of `block_id`, whose `HeaderMeta` this session
@@ -2935,7 +2963,7 @@ impl PeerState {
     /// metadata never sends free traffic behind it. Spending past the
     /// allowance closes with row 15.
     fn drop_early_data_behind_dropped_meta(&mut self, block_id: block::Hash, step: &mut PeerStep) {
-        let data = self.take_early_data_for_block(block_id, step);
+        let data = self.take_early_data_for_block(block_id);
         if !data
             .iter()
             .all(|entry| self.spend_dropped_allowance(&entry.kind))
@@ -2950,16 +2978,12 @@ impl PeerState {
 
     /// Removes the held data of `block_id`, frees its bytes, remembers its
     /// lost push flags, and returns it.
-    fn take_early_data_for_block(
-        &mut self,
-        block_id: block::Hash,
-        step: &mut PeerStep,
-    ) -> VecDeque<EarlyDataEntry> {
+    fn take_early_data_for_block(&mut self, block_id: block::Hash) -> VecDeque<EarlyDataEntry> {
         let (data, kept): (VecDeque<_>, _) = std::mem::take(&mut self.early_data)
             .into_iter()
             .partition(|e| e.kind.block_id() == block_id);
         self.early_data = kept;
-        self.release_early(data.iter().map(|e| e.kind.held_bytes()).sum(), step);
+        self.release_early(data.iter().map(|e| e.kind.held_bytes()).sum());
         for entry in &data {
             self.note_dropped_early(&entry.kind);
         }

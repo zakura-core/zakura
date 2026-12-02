@@ -2516,7 +2516,17 @@ fn record_close_metric(cause: Bpv1CloseCause) {
 
 fn record_peer_event(event: &PeerEvent, peer: &NodeId) {
     match event {
-        PeerEvent::PartDropped { reason, .. } => {
+        PeerEvent::PartDropped {
+            block_id,
+            index,
+            reason,
+        } => {
+            // Surplus parts after `k` are routine; every other drop loses a
+            // part that the block may still need.
+            if *reason != DropReason::AfterStop {
+                tracing::debug!(target: "bpv1_stage", %block_id, index, ?peer, ?reason,
+                    "part_dropped");
+            }
             let label = match reason {
                 DropReason::AfterStop => "after_stop",
                 DropReason::RetiredLate => "retired_late",

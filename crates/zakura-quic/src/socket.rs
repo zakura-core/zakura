@@ -25,8 +25,10 @@ use std::{
 
 use quinn_proto::Transmit;
 use socket2::{Domain, Protocol, Socket, Type};
+#[cfg(any(target_os = "linux", all(test, unix)))]
+use zakura_rt::sync::atomic::AtomicU8;
 use zakura_rt::sync::{
-    atomic::{AtomicBool, AtomicU8, Ordering},
+    atomic::{AtomicBool, Ordering},
     watch, Mutex, PoisonError,
 };
 
@@ -37,6 +39,7 @@ pub(crate) const RECV_BUFFER_BYTES: usize = 1 << 16;
 const MAX_GSO_SEGMENTS: usize = 10;
 /// Consecutive segmented sends that fail with `EIO` before a socket stops
 /// segmenting (SOCK-13).
+#[cfg(any(target_os = "linux", all(test, unix)))]
 const GSO_EIO_LIMIT: u8 = 3;
 
 /// The effective socket buffer sizes read back after bind (SOCK-3).
@@ -278,12 +281,13 @@ pub trait UdpIo: fmt::Debug + Send + Sync + 'static {
 /// An `EIO` on a segmented send means the device refused that batch, often
 /// because it can't checksum segmented sends. The batch goes out again one
 /// datagram at a time, so nothing is lost. Segmenting stops for good only
-/// after [`GSO_EIO_LIMIT`] such failures in a row, so one transient error
+/// after three such failures in a row, so one transient error
 /// doesn't cost the socket its offload.
 #[derive(Debug)]
 struct Gso {
     enabled: AtomicBool,
     /// Segmented sends in a row that failed with `EIO`.
+    #[cfg(any(target_os = "linux", all(test, unix)))]
     eio_streak: AtomicU8,
 }
 
@@ -291,6 +295,7 @@ impl Gso {
     fn new(enabled: bool) -> Self {
         Self {
             enabled: AtomicBool::new(enabled),
+            #[cfg(any(target_os = "linux", all(test, unix)))]
             eio_streak: AtomicU8::new(0),
         }
     }
@@ -308,7 +313,7 @@ impl Gso {
     /// whole batch was before, and QUIC retransmits it. Only a retry that
     /// sent nothing returns `WouldBlock`, so the caller keeps the transmit
     /// (SOCK-6).
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", all(test, unix)))]
     fn send(
         &self,
         transmit: &Transmit,
@@ -365,17 +370,9 @@ impl Gso {
 
 /// Whether `error` is `EIO`, the error a device gives for a segmented send it
 /// can't handle.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 fn is_eio(error: &io::Error) -> bool {
-    #[cfg(unix)]
-    {
-        error.raw_os_error() == Some(libc::EIO)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = error;
-        false
-    }
+    error.raw_os_error() == Some(libc::EIO)
 }
 
 /// The production socket: a tokio UDP socket and the offloads it supports
@@ -531,7 +528,7 @@ impl UdpIo for TokioUdpIo {
     }
 
     /// Whether the kernel accepted segmented sends at bind time and fewer
-    /// than [`GSO_EIO_LIMIT`] segmented sends in a row have failed with
+    /// than three segmented sends in a row have failed with
     /// `EIO` since.
     fn gso(&self) -> bool {
         self.gso.enabled()

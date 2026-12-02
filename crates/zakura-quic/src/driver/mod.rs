@@ -41,7 +41,7 @@ pub(crate) const READ_BATCH_BYTES: usize = 256 * 1024;
 /// Datagram bytes the endpoint queues for one connection before it drops more
 /// (SPEC §6a). The peer retransmits anything dropped, but each drop costs it a
 /// congestion event, so the budget covers the bursts one endpoint wakeup routes
-/// at 10 Gbit/s (32 receive calls of up to 64 KiB). Counting bytes rather than
+/// at 10 Gbit/s (64 datagrams or GRO batches of up to 64 KiB). Counting bytes rather than
 /// datagrams also bounds memory when a peer sends 64 KiB datagrams.
 pub(crate) const CONNECTION_QUEUE_BYTES: usize = 16 * 1024 * 1024;
 

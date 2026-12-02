@@ -92,7 +92,8 @@ where
         misbehavior: crate::components::test_misbehavior::reporter(),
         kind: DownloadKind::Advertised,
     };
-    download_block(network, hash, source, hedge, checks)
+    let attempt = hedge.then(|| zn::BlockHedge::new(tokio::time::Instant::now()));
+    download_block(network, hash, source, attempt, checks)
         .await
         .map(|candidates| candidates.first)
 }
@@ -335,6 +336,220 @@ async fn verification_can_commit_the_already_requested_copy_after_a_payload_reje
         )
         .await;
     }
+}
+
+/// A push that joins a hedged download is verified first, then the first request's copy, then
+/// the second request's copy, so two bad bodies can't hide the hedge's good one.
+#[tokio::test(start_paused = true)]
+async fn a_push_that_joins_a_hedged_download_keeps_the_second_copy() {
+    use futures::StreamExt;
+    use zakura_consensus::{BlockError, RouterError, VerifyBlockError};
+
+    let bad_root = || -> BoxError {
+        RouterError::from(VerifyBlockError::from(BlockError::BadMerkleRoot {
+            actual: block::merkle::Root([0; 32]),
+            expected: block::merkle::Root([1; 32]),
+        }))
+        .into()
+    };
+    let (network, mut sent) = network();
+    let (commits, mut verification) = mpsc::unbounded_channel();
+    let verifier = service_fn(move |request| {
+        let (reply, decision) = oneshot::channel::<Result<block::Hash, BoxError>>();
+        commits.send((request, reply)).unwrap();
+        async { decision.await.unwrap() }
+    });
+    let (_tip_sender, tip, _) = zs::ChainTipSender::new(None, &Network::Mainnet);
+    let reporter = crate::components::test_misbehavior::reporter();
+    let mut downloads = Downloads::new(
+        reporter.clone(),
+        MAX_INBOUND_CONCURRENCY,
+        false,
+        network,
+        verifier,
+        state_missing_only(hash()),
+        tip,
+        Network::Mainnet,
+    )
+    .with_second_block_request(true);
+    assert_eq!(
+        downloads.download_and_verify(hash(), None),
+        DownloadAction::AddedToQueue
+    );
+    let primary = next_sent(&mut sent).await;
+    let secondary = next_dispatched(&mut sent).await;
+
+    let bytes = &zakura_test::vectors::BLOCK_MAINNET_GENESIS_BYTES;
+    let pusher: PeerSocketAddr = "127.0.0.3:8233".parse().unwrap();
+    let (pushed_body, first_body, second_body) = (body(bytes), body(bytes), body(bytes));
+    assert_eq!(
+        downloads.verify_pushed(
+            pushed_body.clone().into(),
+            Some(zn::PeerSource::LegacySocket(pusher))
+        ),
+        DownloadAction::AlreadyQueued
+    );
+    let mut next_commit = |expected: &Arc<Block>| {
+        let (request, decision) = verification.try_recv().expect("a body is being verified");
+        assert!(
+            matches!(request, zakura_consensus::Request::Commit(BlockHandle::Shared(body))
+                if Arc::ptr_eq(&body, expected))
+        );
+        decision
+    };
+
+    tokio::time::sleep(SOON).await;
+    let pushed = next_commit(&pushed_body);
+    let reply = |block: &Arc<Block>, peer| {
+        Ok(zn::Response::Blocks(vec![
+            zn::InventoryResponse::Available((block.clone().into(), Some(peer))),
+        ]))
+    };
+    primary
+        .answer
+        .send(reply(&first_body, first_peer()))
+        .unwrap();
+    secondary
+        .answer
+        .send(reply(&second_body, second_peer()))
+        .unwrap();
+    pushed.send(Err(bad_root())).unwrap();
+
+    tokio::time::sleep(SOON).await;
+    next_commit(&first_body).send(Err(bad_root())).unwrap();
+    tokio::time::sleep(SOON).await;
+    next_commit(&second_body).send(Ok(hash())).unwrap();
+
+    assert_eq!(downloads.next().await.unwrap().unwrap(), hash());
+    assert!(reporter.is_banned(pusher.ip()));
+    assert!(reporter.is_banned(first_peer().ip()));
+    assert!(!reporter.is_banned(second_peer().ip()));
+}
+
+/// A joined push rejected with an error no other body is assumed to fix still falls back to the
+/// first request's copy. When that copy fails the same way, the second request stops before
+/// the download's slot is released.
+#[tokio::test(start_paused = true)]
+async fn a_final_rejection_after_a_joined_push_stops_the_second_request_before_release() {
+    use futures::StreamExt;
+    use zakura_consensus::{BlockError, RouterError, VerifyBlockError};
+
+    let final_error = || -> BoxError {
+        RouterError::from(VerifyBlockError::from(BlockError::NoTransactions)).into()
+    };
+
+    let (network, mut sent) = network();
+    let (commits, mut verification) = mpsc::unbounded_channel();
+    let verifier = service_fn(move |request| {
+        let (reply, decision) = oneshot::channel::<Result<block::Hash, BoxError>>();
+        commits.send((request, reply)).unwrap();
+        async { decision.await.unwrap() }
+    });
+    let (_tip_sender, tip, _) = zs::ChainTipSender::new(None, &Network::Mainnet);
+    let mut downloads = Downloads::new(
+        crate::components::test_misbehavior::reporter(),
+        MAX_INBOUND_CONCURRENCY,
+        false,
+        network,
+        verifier,
+        state_missing_only(hash()),
+        tip,
+        Network::Mainnet,
+    )
+    .with_second_block_request(true);
+    assert_eq!(
+        downloads.download_and_verify(hash(), None),
+        DownloadAction::AddedToQueue
+    );
+    let primary = next_sent(&mut sent).await;
+    let secondary = next_dispatched(&mut sent).await;
+    let pusher: PeerSocketAddr = "127.0.0.3:8233".parse().unwrap();
+    let bytes = &zakura_test::vectors::BLOCK_MAINNET_GENESIS_BYTES;
+    assert_eq!(
+        downloads.verify_pushed(
+            body(bytes).into(),
+            Some(zn::PeerSource::LegacySocket(pusher))
+        ),
+        DownloadAction::AlreadyQueued
+    );
+
+    tokio::time::sleep(SOON).await;
+    let (_, pushed) = verification
+        .try_recv()
+        .expect("the pushed body is verified");
+    primary.answer.send(Ok(from_first())).unwrap();
+    tokio::time::sleep(SOON).await;
+    pushed.send(Err(final_error())).unwrap();
+
+    tokio::time::sleep(SOON).await;
+    let (_, first) = verification
+        .try_recv()
+        .expect("the first request's copy is verified after the push fails");
+    first.send(Err(final_error())).unwrap();
+
+    assert!(downloads.next().await.unwrap().is_err());
+    assert!(
+        secondary.answer.is_closed(),
+        "the second request is dropped before the slot is released"
+    );
+    assert!(verification.try_recv().is_err());
+}
+
+/// A joined push that verifies closes the download's second-request window, so the peer set
+/// can't send the held request for a block that is already committed.
+#[tokio::test(start_paused = true)]
+async fn an_accepted_joined_push_closes_the_second_request_window() {
+    use futures::StreamExt;
+
+    let (network, mut sent) = network();
+    let (commits, mut verification) = mpsc::unbounded_channel();
+    let verifier = service_fn(move |request| {
+        let (reply, decision) = oneshot::channel::<Result<block::Hash, BoxError>>();
+        commits.send((request, reply)).unwrap();
+        async { decision.await.unwrap() }
+    });
+    let (_tip_sender, tip, _) = zs::ChainTipSender::new(None, &Network::Mainnet);
+    let mut downloads = Downloads::new(
+        crate::components::test_misbehavior::reporter(),
+        MAX_INBOUND_CONCURRENCY,
+        false,
+        network,
+        verifier,
+        state_missing_only(hash()),
+        tip,
+        Network::Mainnet,
+    )
+    .with_second_block_request(true);
+    assert_eq!(
+        downloads.download_and_verify(hash(), None),
+        DownloadAction::AddedToQueue
+    );
+    // The first request stays unanswered, and the peer set holds the second.
+    let _primary = next_sent(&mut sent).await;
+    let held = next_sent(&mut sent).await;
+    let zn::Request::BlockByHashHedge { ref attempt, .. } = held.request else {
+        panic!("expected a second request");
+    };
+    let pusher: PeerSocketAddr = "127.0.0.3:8233".parse().unwrap();
+    let bytes = &zakura_test::vectors::BLOCK_MAINNET_GENESIS_BYTES;
+    assert_eq!(
+        downloads.verify_pushed(
+            body(bytes).into(),
+            Some(zn::PeerSource::LegacySocket(pusher))
+        ),
+        DownloadAction::AlreadyQueued
+    );
+
+    tokio::time::sleep(SOON).await;
+    let (_, pushed) = verification
+        .try_recv()
+        .expect("the pushed body is verified");
+    pushed.send(Ok(hash())).unwrap();
+    assert_eq!(downloads.next().await.unwrap().unwrap(), hash());
+    assert!(
+        !attempt.claim_dispatch(),
+        "the peer set can't send a second request for a committed block"
+    );
 }
 
 /// Waits for the next request, which the download sends without waiting.
@@ -673,7 +888,13 @@ async fn a_height_rejection_leaves_the_other_dispatch_eligible() {
             kind: DownloadKind::Advertised,
         };
         let (network, mut sent) = network();
-        let mut download = tokio::spawn(download_block(network, block.hash(), None, true, checks));
+        let mut download = tokio::spawn(download_block(
+            network,
+            block.hash(),
+            None,
+            Some(zn::BlockHedge::new(tokio::time::Instant::now())),
+            checks,
+        ));
         let first = next_sent(&mut sent).await;
         let second = next_dispatched(&mut sent).await;
         let ((early, early_addr), (late, late_addr)) = if first_rejected {

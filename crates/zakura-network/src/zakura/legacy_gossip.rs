@@ -4029,7 +4029,9 @@ pub(super) mod bounded_decoding;
 /// exchange whose requester gives up ends and frees the handle.
 pub(crate) fn scripted_peer_handle(delay: Duration, answer: Option<Response>) -> ZakuraPeerHandle {
     let peer = ZakuraPeerId::new(vec![1; 32]).expect("32-byte node id is valid");
-    let (sender, mut receiver) = mpsc::channel(8);
+    // `ZakuraPeerHandle` takes `zakura_rt`'s channel, which differs from
+    // this module's tokio one under `--cfg zakura_sim`.
+    let (sender, mut receiver) = zakura_rt::sync::mpsc::channel(8);
     tokio::spawn(async move {
         while let Some(frame) = receiver.recv().await {
             let crate::zakura::ZakuraOutboundFrame::Request {

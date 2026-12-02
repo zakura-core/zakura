@@ -22,7 +22,7 @@ use std::{collections::HashMap, sync::OnceLock};
 use chrono::Duration;
 
 use crate::{
-    amount::{self, Amount, NegativeAllowed, NonNegative, MAX_MONEY},
+    amount::{self, Amount, DeferredPoolBalanceChange, NegativeAllowed, NonNegative, MAX_MONEY},
     block::{Height, HeightDiff},
     parameters::{
         Network, NetworkUpgrade, NU7_POW_TARGET_SPACING_RATIO, POST_BLOSSOM_POW_TARGET_SPACING,
@@ -629,6 +629,29 @@ pub fn funding_stream_values(
     }
 
     Ok(results)
+}
+
+/// Returns the block's change to the deferred (lockbox) chain value pool: its
+/// [`FundingStreamReceiver::Deferred`] funding stream minus any NU6.1 one-time
+/// lockbox disbursement.
+///
+/// `nsm_value_balance` is the parent block's NSM value balance, which [`block_subsidy`]
+/// needs at ZIP 234 heights.
+pub fn deferred_pool_balance_change(
+    height: Height,
+    network: &Network,
+    nsm_value_balance: Option<Amount<NonNegative>>,
+) -> Result<DeferredPoolBalanceChange, SubsidyError> {
+    funding_stream_values(
+        height,
+        network,
+        block_subsidy(height, network, nsm_value_balance)?,
+    )?
+    .remove(&FundingStreamReceiver::Deferred)
+    .unwrap_or_default()
+    .checked_sub(network.lockbox_disbursement_total_amount(height))
+    .map(DeferredPoolBalanceChange::new)
+    .ok_or(SubsidyError::Underflow)
 }
 
 /// Block subsidy errors.

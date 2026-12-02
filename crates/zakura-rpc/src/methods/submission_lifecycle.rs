@@ -75,6 +75,7 @@ pub(super) enum RelayPolicy {
         /// Publishes the block over BPv1 once, when state admission authorizes relay or, if it
         /// never does, when the block commits.
         bpv1_proposer: Option<Arc<dyn Bpv1ProposerHook>>,
+        server_transaction_bytes: Option<Arc<[u8]>>,
     },
     TrustedSubmission {
         registration: PendingBlockRegistration,
@@ -139,18 +140,22 @@ impl RelayPolicy {
     }
 
     fn publish_bpv1(&self, block: &Arc<Block>, hash: block::Hash, height: Height, stage: &str) {
-        let (Self::AfterStateAdmission {
-            bpv1_proposer: Some(bpv1),
-            ..
-        }
-        | Self::TrustedSubmission {
-            bpv1_proposer: Some(bpv1),
-            ..
-        }) = self
-        else {
-            return;
+        let published = match self {
+            Self::AfterStateAdmission {
+                bpv1_proposer: Some(bpv1),
+                server_transaction_bytes: Some(bytes),
+                ..
+            } => bpv1.publish_prepared_server_block(block.clone(), height, bytes),
+            Self::AfterStateAdmission {
+                bpv1_proposer: Some(bpv1),
+                ..
+            }
+            | Self::TrustedSubmission {
+                bpv1_proposer: Some(bpv1),
+                ..
+            } => bpv1.publish_solved_block(block.clone(), height),
+            _ => return,
         };
-        let published = bpv1.publish_solved_block(block.clone(), height);
         tracing::debug!(?hash, ?height, published, stage, "bpv1 solved-block hook");
     }
 

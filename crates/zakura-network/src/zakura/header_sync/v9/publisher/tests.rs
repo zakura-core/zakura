@@ -151,7 +151,6 @@ impl Store {
                 let mut current = target;
                 while !request.locator_hashes.contains(&current.hash) {
                     self.walk_steps += 1;
-                    walked += 1;
                     current = match self.tree.parent(current) {
                         Some(parent) => parent,
                         None if current.height == block::Height(0) => {
@@ -159,6 +158,8 @@ impl Store {
                         }
                         None => return Ok(AcquirePathReply::HistoryPruned { walked }),
                     };
+                    // As state counts it: parents read, not lookups tried.
+                    walked += 1;
                 }
                 current
             }

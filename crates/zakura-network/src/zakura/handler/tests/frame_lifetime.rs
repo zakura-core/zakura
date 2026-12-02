@@ -1441,8 +1441,15 @@ async fn received_frame_bytes_stay_inside_receive_credit_until_release() -> Resu
     const WINDOW: u32 = 64 * 1024;
     const PAYLOAD_LEN: usize = 1000;
     const FILL_FRAMES: usize = 64;
-    // Server has a 64 KiB receive window and a larger raw gate (128 KiB), so
-    // only QUIC credit withholding can stop the peer once 64 KiB are held.
+    // A stream reads up to 64 KiB ahead of its frames (DRV-6), and a frame's
+    // hold reaches the connection task after its bytes were read, so the peer
+    // can send up to one read-ahead past the window (API-10).
+    const READ_AHEAD_FRAMES: usize = 64;
+    // Frames that can only flow once held frames release their CreditHold.
+    const BLOCKED_FRAMES: usize = 32;
+    const SENT_FRAMES: usize = FILL_FRAMES + READ_AHEAD_FRAMES + BLOCKED_FRAMES;
+    // Server has a 64 KiB receive window and a larger raw gate (256 KiB), so
+    // only QUIC credit withholding can stop the peer once 128 KiB are held.
     let server = LocalEndpointFactory::new().quic_config(QuicConfig {
         stream_receive_window_bytes: WINDOW,
         receive_window_bytes: Some(WINDOW),
@@ -1450,7 +1457,7 @@ async fn received_frame_bytes_stay_inside_receive_credit_until_release() -> Resu
     });
     let mut link = Link::connect_pair(server, LocalEndpointFactory::new()).await?;
     let mut context = tabled_context(None, 256);
-    let (gate, budget) = raw_gate(u64::from(WINDOW) * 2);
+    let (gate, budget) = raw_gate(u64::from(WINDOW) * 4);
     context.resources.raw = gate;
     let first = frame_bytes(1, PAYLOAD_LEN);
     let (mut peer_send, _peer_recv, send, recv) = link.open(&first).await?;
@@ -1466,9 +1473,9 @@ async fn received_frame_bytes_stay_inside_receive_credit_until_release() -> Resu
     );
     let wire_frame = frame_bytes(1, PAYLOAD_LEN);
     let mut peer_writer = tokio::spawn(async move {
-        // Send enough frames to fill the 64 KiB window plus 32 KiB more that
-        // can only flow once held frames release their CreditHold.
-        for _ in 1..(FILL_FRAMES + 32) {
+        // Fill the window and one read-ahead, then send frames that can only
+        // flow once held frames release their CreditHold.
+        for _ in 1..SENT_FRAMES {
             peer_send.write_all(&wire_frame).await?;
         }
         Ok::<_, BoxError>(peer_send)
@@ -1477,16 +1484,16 @@ async fn received_frame_bytes_stay_inside_receive_credit_until_release() -> Resu
     // Drain every frame QUIC flow control permits while holding all admitted
     // frames. Because each held frame's `CreditHold` withholds its payload
     // credit from the single 64 KiB receive window, the peer cannot deliver
-    // all 96 KiB until held frames drop.
+    // more than the window and one read-ahead until held frames drop.
     while let Ok(Some(next)) = timeout(HELD, inbound.recv()).await {
         held.push(next);
-        if held.len() == FILL_FRAMES + 32 {
+        if held.len() == SENT_FRAMES {
             break;
         }
     }
     assert!(
-        held.len() < FILL_FRAMES + 16,
-        "held {} frames (~{} KiB) without releasing CreditHold on a 64 KiB receive window",
+        held.len() < FILL_FRAMES + READ_AHEAD_FRAMES + BLOCKED_FRAMES / 2,
+        "held {} frames (~{} KiB) without releasing CreditHold on a 64 KiB receive window and 64 KiB read-ahead",
         held.len(),
         held.len() * (PAYLOAD_LEN + FRAME_HEADER_BYTES) / 1024,
     );
@@ -1503,7 +1510,7 @@ async fn received_frame_bytes_stay_inside_receive_credit_until_release() -> Resu
     // the remaining frames flow through.
     let mut received = held.len();
     held.clear();
-    while received < FILL_FRAMES + 32 {
+    while received < SENT_FRAMES {
         let frame = timeout(TEST_TIMEOUT, inbound.recv())
             .await?
             .ok_or("missing released frame")?;

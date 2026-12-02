@@ -9,12 +9,12 @@
 //! misbehavior. The routine owns its `BlockSyncPeerSession`, outstanding requests,
 //! adaptive outbound window, timeout-recovery slots, servable caps, and fill loop.
 //!
-//! The per-peer task acquires a sequencer input permit before it decodes a body,
-//! and it waits only there. Sequencer backpressure therefore stalls only one
-//! routine. Decode, receipt settlement, and the body send then run synchronously
-//! under that permit, so no suspension point separates a request's funding from
-//! the body that replaces it. The download decision uses the byte budget and
-//! per-peer slots.
+//! The per-peer task acquires a sequencer input permit before it decodes a body.
+//! Sequencer backpressure therefore stalls only one routine. A large body then
+//! decodes on the blocking pool while the routine waits under that permit.
+//! Receipt settlement and the body send run synchronously after decode, so no
+//! suspension point separates a request's funding from the body that replaces
+//! it. The download decision uses the byte budget and per-peer slots.
 //! [`WorkQueue::take_request`] uses `servable_high` as its upper bound.
 //!
 //! The routine or shared [`PeerRegistry`] owns all per-peer download state. The
@@ -151,6 +151,33 @@ fn check_frame_body(block: &block::Block, height: block::Height) -> Result<(), F
         return Err(FrameBodyReject::Transactions);
     }
     Ok(())
+}
+
+/// Bodies at least this large decode and run their frame checks on the
+/// blocking pool. Parsing and hashing a large body holds a thread for
+/// milliseconds, which would stall the async worker's other tasks. Smaller
+/// bodies stay inline, where the thread hop costs about as much as the work.
+const BLOCKING_BODY_DECODE_MIN_BYTES: usize = 64 * 1024;
+
+/// Why a routine rejects a block frame's payload.
+#[derive(Debug)]
+enum FrameBodyDecodeReject {
+    /// The payload is not one canonical block.
+    Malformed(super::BlockSyncWireError),
+    /// The decoded body fails a frame check.
+    Checks(FrameBodyReject),
+}
+
+/// Decodes a block frame's payload and runs [`check_frame_body`] for the
+/// `height` its frame was authorized for.
+fn decode_frame_body(
+    payload: Vec<u8>,
+    height: block::Height,
+) -> Result<(Arc<block::Block>, super::wire::DecodedBlockPayload), FrameBodyDecodeReject> {
+    let (block, raw_payload) =
+        super::wire::decode_block_payload(payload).map_err(FrameBodyDecodeReject::Malformed)?;
+    check_frame_body(&block, height).map_err(FrameBodyDecodeReject::Checks)?;
+    Ok((block, raw_payload))
 }
 
 /// Whether a routine accepts a decoded body from a frame authorized for
@@ -683,9 +710,22 @@ impl PeerRoutine {
                 .saturating_sub(super::wire::BLOCK_SYNC_MESSAGE_TYPE_BYTES),
         )
         .unwrap_or(u64::MAX);
-        let (block, raw_payload) = match super::wire::decode_block_payload(frame.payload) {
-            Ok(decoded) => decoded,
-            Err(error) => {
+        let payload = frame.payload;
+        let decoded = if payload.len() < BLOCKING_BODY_DECODE_MIN_BYTES {
+            decode_frame_body(payload, height)
+        } else {
+            zakura_rt::task::spawn_blocking_named("block-sync-body-decode", move || {
+                decode_frame_body(payload, height)
+            })
+            .await
+            .map_err(|_| SinkReject::local("block-sync body decode task ended without a result"))?
+        };
+        let (block, raw_payload) = match decoded {
+            Ok(decoded) => {
+                self.trace_message_received("block");
+                decoded
+            }
+            Err(FrameBodyDecodeReject::Malformed(error)) => {
                 // A malformed body is `MalformedMessage` misbehavior AND a fatal
                 // protocol reject for the whole connection. Report via the shared
                 // channel, then reject; the report is best-effort and never blocks.
@@ -704,30 +744,31 @@ impl PeerRoutine {
                     protocol_error,
                 ));
             }
+            Err(FrameBodyDecodeReject::Checks(reject)) => {
+                self.trace_message_received("block");
+                match reject {
+                    FrameBodyReject::CoinbaseHeight => {
+                        return Err(SinkReject::protocol(
+                            CloseRow::BSYNC_CLOSE_16,
+                            "authorized block has a different coinbase height",
+                        ));
+                    }
+                    FrameBodyReject::Transactions => {
+                        let _ =
+                            self.io
+                                .routine_to_reactor
+                                .try_send(RoutineToReactor::Misbehavior {
+                                    peer: self.io.peer.clone(),
+                                    reason: BlockSyncMisbehavior::InvalidBlock,
+                                });
+                        return Err(SinkReject::protocol(
+                            CloseRow::BSYNC_CLOSE_17,
+                            "authorized block's transactions do not match its header",
+                        ));
+                    }
+                }
+            }
         };
-        self.trace_message_received("block");
-        match check_frame_body(&block, height) {
-            Ok(()) => {}
-            Err(FrameBodyReject::CoinbaseHeight) => {
-                return Err(SinkReject::protocol(
-                    CloseRow::BSYNC_CLOSE_16,
-                    "authorized block has a different coinbase height",
-                ));
-            }
-            Err(FrameBodyReject::Transactions) => {
-                let _ = self
-                    .io
-                    .routine_to_reactor
-                    .try_send(RoutineToReactor::Misbehavior {
-                        peer: self.io.peer.clone(),
-                        reason: BlockSyncMisbehavior::InvalidBlock,
-                    });
-                return Err(SinkReject::protocol(
-                    CloseRow::BSYNC_CLOSE_17,
-                    "authorized block's transactions do not match its header",
-                ));
-            }
-        }
         self.trace_wake("own_body");
         self.handle_body(ReceivedBody {
             height,

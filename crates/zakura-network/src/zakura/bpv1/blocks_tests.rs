@@ -4411,9 +4411,10 @@ fn equal_full_mesh(count: u8, silent: &[usize]) -> MachineMesh {
     mesh
 }
 
-/// Proposes a TINY two-stripe block from mesh node `proposer`.
+/// Proposes a TINY two-stripe block from mesh node `proposer`. Each
+/// `block_id` gets its own body, so two blocks never share a part root.
 fn propose_tiny_block(mesh: &mut MachineMesh, proposer: usize, block_id: block::Hash) -> Coding {
-    let encoded = encode_body(&Profile::TINY, &[0x77; 256], 5).unwrap();
+    let encoded = encode_body(&Profile::TINY, &[block_id.0[0]; 256], 5).unwrap();
     assert_eq!(encoded.coding.stripes, 2);
     let envelope = make_envelope(
         block_id,

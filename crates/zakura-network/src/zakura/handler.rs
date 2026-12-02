@@ -1292,12 +1292,14 @@ impl ZakuraEndpoint {
         // A cancelled hand-off lets the in-flight attempt run to the bound of a
         // whole dial (zakura-quic DIAL-4), so an ALPN mismatch that a slower
         // address delays still starts the floor, and a connection it registers
-        // by then is kept; see `run_upgrade_dial`.
+        // by then is kept; see `run_upgrade_dial`. An attempt registers after
+        // its connect and then its control handshake, so the bound covers both.
         let drain = native_dial_timeout(
             self.quic.config(),
             node_addr.direct.len(),
             limits.control_timeout,
-        );
+        )
+        .saturating_add(limits.control_timeout);
         let lifetime = CancellationToken::new();
         let task_lifetime = lifetime.clone();
         let task_peer_id = peer_id.clone();
@@ -6567,11 +6569,13 @@ async fn run_upgrade_dial(
         () = stop.cancelled() => {}
     }
     let kept = zakura_rt::select! {
+        biased;
         end = &mut supervised => return end,
         kept = registered.wait_for(|registered| *registered) => kept.is_ok(),
         () = zakura_rt::time::sleep(drain) => false,
     };
-    if kept {
+    // A registration reported by the time the bound ran out still wins.
+    if kept || *registered.borrow() {
         supervised.await
     } else {
         RedialEnd::Ended

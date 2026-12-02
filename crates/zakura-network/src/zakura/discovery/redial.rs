@@ -363,6 +363,17 @@ where
                 }
             };
 
+            // A stopped dial ends with the attempt it owned, without waiting on
+            // another connection's deregistration or a backoff first.
+            if self.stop.is_cancelled() {
+                return match state.record(result) {
+                    RedialNext::Stop if result == DialResult::AlpnMismatch => {
+                        RedialEnd::AlpnMismatch
+                    }
+                    _ => RedialEnd::Ended,
+                };
+            }
+
             // The connection deregistration can land after the dial future returns.
             // Wait for the watch to catch up before applying this attempt's result,
             // so the residual registration does not become a second attempt on the

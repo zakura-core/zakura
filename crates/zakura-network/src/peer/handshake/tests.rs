@@ -554,7 +554,10 @@ async fn connector_keeps_legacy_when_its_connect_used_part_of_the_timeout() {
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     let local_task = tokio::spawn(connecting);
 
-    let (stream, addr) = listener.accept().await.expect("the dial arrives");
+    let (stream, addr) = tokio::time::timeout(constants::HANDSHAKE_TIMEOUT, listener.accept())
+        .await
+        .expect("the connector dials within its timeout")
+        .expect("the dial arrives");
     let mut remote_counter = ActiveConnectionCounter::new_counter();
     let remote = remote_handshake
         .oneshot(HandshakeRequest {

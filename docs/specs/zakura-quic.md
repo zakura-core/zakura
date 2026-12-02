@@ -2828,3 +2828,5 @@ Changed:
   would time out, not only after an ALPN mismatch.
 - **ADM-12.** A hand-off that can't start while inbound is full keeps the
   legacy connection instead of timing out its handshake.
+- **§16.** The COMPAT-7 conformance row also covers a native dial that can't
+  connect.

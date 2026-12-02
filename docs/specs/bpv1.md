@@ -1327,7 +1327,14 @@ on a `Have` when all of these hold:
 The committed parts are every pull the node planned from the announcer,
 including one the session has not yet sent, and the flagged pushes the
 announcer still owes. The announcer writes those pushes ahead of a later pull
-on the same data stream.
+on the same data stream. Only a collecting block owes parts: a block that falls
+back drops its pending pulls and pushes.
+
+One announcer's room serves every active block, so a stripe can fall short of
+`k` while another block holds that room. When a part, a released or ended
+pull, or a session's end frees an announcer's room, the node plans again every
+stripe that it left short for lack of that announcer's room. A tick drops its
+late pushes and repair claims before it plans.
 
 `bw` is the windowed max of the peer's delivery-rate samples and the
 transport's `rate_in`. When a `Want` ends with parts, the node takes one sample:

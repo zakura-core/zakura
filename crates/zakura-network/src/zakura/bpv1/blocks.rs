@@ -509,6 +509,9 @@ pub enum BlockInput {
     },
     /// Explicit pull-planning pass for `(block_id, stripe)` (e.g., after `WantEnd` or part arrival).
     PlanPulls {
+        /// The peer whose `Want` ended. The room it freed also plans every
+        /// stripe that waits for it.
+        peer: NodeId,
         /// Target block.
         block_id: block::Hash,
         /// Target stripe.
@@ -1251,6 +1254,10 @@ struct StripeState {
     /// Peers that were late on or failed each slot. The planner never grants a
     /// slot to a peer in its `tried` set. Repair rounds clear it.
     tried: Vec<HashSet<NodeId>>,
+    /// Announcers the last plan could not ask for lack of pull room, while
+    /// the stripe still needed parts. Room freed on one of them plans the
+    /// stripe again (`plan_freed`).
+    waits_for_room: HashSet<NodeId>,
     /// Active decode or check worker job, if any.
     job: Option<(WorkId, StripeJob)>,
     /// True once all `k` source parts are held (directly or after decode).
@@ -1284,6 +1291,7 @@ impl StripeState {
             late_released: HashSet::new(),
             announcers: (0..len).map(|_| HashSet::new()).collect(),
             tried: (0..len).map(|_| HashSet::new()).collect(),
+            waits_for_room: HashSet::new(),
             job: None,
             assemblable: false,
         }
@@ -1331,6 +1339,7 @@ impl StripeState {
         self.incoming.clear();
         self.announcers.clear();
         self.tried.clear();
+        self.waits_for_room.clear();
         self.job = None;
     }
 }
@@ -1920,7 +1929,8 @@ impl BlockTable {
                 session_gen,
                 peer_states,
             } => {
-                self.handle_session_ended(now, (peer, session_gen), &peer_states, &mut step);
+                let own = self.handle_session_ended((peer, session_gen), &peer_states);
+                self.plan_freed(now, peer, &own, &peer_states, &mut step);
             }
             BlockInput::PeerBlockDone {
                 peer,
@@ -1938,12 +1948,12 @@ impl BlockTable {
                 self.handle_peer_announced(now, peer, block_id, &indices, &peer_states, &mut step);
             }
             BlockInput::PlanPulls {
+                peer,
                 block_id,
                 stripe,
                 peer_states,
             } => {
-                let mut room = self.pull_room(&peer_states);
-                self.plan_stripe(now, block_id, stripe, &mut room, &mut step);
+                self.plan_freed(now, peer, &[(block_id, stripe)], &peer_states, &mut step);
             }
             BlockInput::ReleaseClaims {
                 peer,
@@ -1954,16 +1964,18 @@ impl BlockTable {
                 reason,
                 peer_states,
             } => {
-                self.handle_release_claims(
-                    now,
+                // A release frees the session's room even when the table
+                // already dropped the claim, as a repair round does.
+                let released = self.handle_release_claims(
                     (peer, session_gen),
                     block_id,
                     stripe,
                     &slots,
                     reason,
-                    &peer_states,
                     &mut step,
                 );
+                let own: &[(block::Hash, u32)] = if released { &[(block_id, stripe)] } else { &[] };
+                self.plan_freed(now, peer, own, &peer_states, &mut step);
             }
             BlockInput::InsertPart {
                 block_id,
@@ -1973,15 +1985,18 @@ impl BlockTable {
                 auth,
                 peer_states,
             } => {
-                self.handle_insert_part(
-                    now,
-                    block_id,
-                    part,
-                    (from_peer, session_gen),
-                    auth,
-                    &peer_states,
-                    &mut step,
-                );
+                // A part frees its session's room whether or not it is stored.
+                let own = self
+                    .handle_insert_part(
+                        now,
+                        block_id,
+                        part,
+                        (from_peer, session_gen),
+                        auth,
+                        &mut step,
+                    )
+                    .map(|stripe| (block_id, stripe));
+                self.plan_freed(now, from_peer, own.as_slice(), &peer_states, &mut step);
             }
             BlockInput::ReleasePartCharge {
                 block_id,
@@ -3172,13 +3187,13 @@ impl BlockTable {
         }
     }
 
+    /// Drops the ended session's claims and pending pushes. Returns the
+    /// stripes that lost one, to plan again.
     fn handle_session_ended(
         &mut self,
-        now: Instant,
         (peer, session_gen): (NodeId, u64),
         peer_states: &[PullPeerState],
-        step: &mut BlockStep,
-    ) {
+    ) -> Vec<(block::Hash, u32)> {
         // bpv1-89: another live session of `peer` keeps the node's path,
         // announcements, and `BlockDone`. The table never relies on
         // generation order, so only identity counts.
@@ -3216,10 +3231,7 @@ impl BlockTable {
                 }
             }
         }
-        let mut room = self.pull_room(peer_states);
-        for (block_id, stripe) in replan {
-            self.plan_stripe(now, block_id, stripe, &mut room, step);
-        }
+        replan
     }
 
     fn handle_peer_announced(
@@ -3260,28 +3272,27 @@ impl BlockTable {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Releases the session's claims on `slots`. Returns whether it released
+    /// any.
     fn handle_release_claims(
         &mut self,
-        now: Instant,
         (peer, session_gen): (NodeId, u64),
         block_id: block::Hash,
         stripe: u32,
         slots: &[u32],
         reason: ReleaseReason,
-        peer_states: &[PullPeerState],
         step: &mut BlockStep,
-    ) {
+    ) -> bool {
         let mut released_any = false;
         {
             let Some(block) = self.blocks.get_mut(&block_id) else {
-                return;
+                return false;
             };
             if block.phase != BlockPhase::Collecting {
-                return;
+                return false;
             }
             let Some(st) = block.stripes.get_mut(stripe as usize) else {
-                return;
+                return false;
             };
             for &slot in slots {
                 // bpv1-63: only the session that holds the claim releases it.
@@ -3307,10 +3318,62 @@ impl BlockTable {
                 released_any = true;
             }
         }
-        if released_any {
-            let mut room = self.pull_room(peer_states);
+        released_any
+    }
+
+    /// Plans `own`, then every collecting stripe that waits for `peer`'s
+    /// room, against one room. A part, a release, or a session's end frees
+    /// room on `peer`, and a stripe of any block may wait for it. Only
+    /// waiting stripes plan, so the work stays within the active blocks'
+    /// stripes.
+    fn plan_freed(
+        &mut self,
+        now: Instant,
+        peer: NodeId,
+        own: &[(block::Hash, u32)],
+        peer_states: &[PullPeerState],
+        step: &mut BlockStep,
+    ) {
+        let waiting = self.waiting_for_room(Some(peer));
+        if own.is_empty() && waiting.is_empty() {
+            return;
+        }
+        let mut room = self.pull_room(peer_states);
+        for &(block_id, stripe) in own {
             self.plan_stripe(now, block_id, stripe, &mut room, step);
         }
+        if !room.get(&peer).is_some_and(|&(_, window, _)| window > 0) {
+            return;
+        }
+        for (block_id, stripe) in waiting {
+            if !own.contains(&(block_id, stripe)) {
+                self.plan_stripe(now, block_id, stripe, &mut room, step);
+            }
+        }
+    }
+
+    /// The collecting stripes that wait for `peer`'s room, or for any
+    /// peer's room when `peer` is `None`, in block and stripe order.
+    fn waiting_for_room(&self, peer: Option<NodeId>) -> Vec<(block::Hash, u32)> {
+        let mut waiting: Vec<(block::Hash, u32)> = self
+            .blocks
+            .iter()
+            .filter(|(_, block)| block.phase == BlockPhase::Collecting)
+            .flat_map(|(&block_id, block)| {
+                block
+                    .stripes
+                    .iter()
+                    .enumerate()
+                    .filter(move |(_, st)| match peer {
+                        Some(peer) => st.waits_for_room.contains(&peer),
+                        None => !st.waits_for_room.is_empty(),
+                    })
+                    // A stripe has at most `MAX_N` slots, so the index fits u32.
+                    .map(move |(s_idx, _)| (block_id, s_idx as u32))
+            })
+            .collect();
+        waiting.sort_by_key(|&(block_id, stripe)| (block_id.0, stripe));
+        waiting
     }
 
     /// The parts each peer session owes this node, by the table's own
@@ -3343,7 +3406,9 @@ impl BlockTable {
     /// window at most `PULL_WINDOW` less their parts. The peer writes the
     /// parts it flagged ahead of any later pull on the same data stream, so
     /// those parts add to `ahead`. The input's plans share the room, so each
-    /// plan sees the grants of the plans before it.
+    /// plan sees the grants of the plans before it. Each input builds it
+    /// after it drops claims and pushes, so it counts only what peers still
+    /// owe.
     fn pull_room(&self, peer_states: &[PullPeerState]) -> PullRoom {
         let owed = self.owed_by_session();
         peer_states
@@ -3402,6 +3467,7 @@ impl BlockTable {
         let Some(st) = block.stripes.get_mut(stripe as usize) else {
             return;
         };
+        st.waits_for_room.clear();
         if st.assemblable || st.decoding() {
             return;
         }
@@ -3410,13 +3476,10 @@ impl BlockTable {
             return;
         }
         let mut needed = coding.k - already;
-        if room.is_empty() {
-            return;
-        }
 
         let mut grants: HashMap<NodeId, PlannedPull> = HashMap::new();
 
-        while needed > 0 {
+        while needed > 0 && !room.is_empty() {
             // Find the best `(slot, peer)` pair across all unclaimed, unheld slots:
             // earliest arrival, then source before parity (`decision-10`), then slot and peer.
             let mut best: Option<(Arrival, bool /* is_parity */, u32, NodeId)> = None;
@@ -3481,6 +3544,27 @@ impl BlockTable {
             needed -= 1;
         }
 
+        // Short of `k`, every untried source of a free slot lacked room, or
+        // the loop would have granted it one. The stripe waits for them.
+        if needed > 0 {
+            for slot in 0..coding.n {
+                if st.has(slot, coding.k)
+                    || st.claims.contains_key(&slot)
+                    || st.incoming.contains_key(&slot)
+                {
+                    continue;
+                }
+                let tried = &st.tried[slot as usize];
+                let announcers = &st.announcers[slot as usize];
+                st.waits_for_room.extend(
+                    announcers
+                        .iter()
+                        .chain(done_peers.iter())
+                        .filter(|peer| !tried.contains(*peer)),
+                );
+            }
+        }
+
         // Emit grants in deterministic peer order.
         let mut grant_list: Vec<(NodeId, PlannedPull)> = grants.into_iter().collect();
         grant_list.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
@@ -3497,7 +3581,8 @@ impl BlockTable {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Stores a delivered part. Returns the part's stripe when it still
+    /// needs parts, to plan again.
     fn handle_insert_part(
         &mut self,
         now: Instant,
@@ -3505,33 +3590,28 @@ impl BlockTable {
         part: VerifiedPart,
         (from_peer, session_gen): (NodeId, u64),
         auth: PartAuth,
-        peer_states: &[PullPeerState],
         step: &mut BlockStep,
-    ) {
+    ) -> Option<u32> {
         let index = part.index();
         let mut replan_stripe: Option<u32> = None;
 
         {
-            let Some(block) = self.blocks.get_mut(&block_id) else {
-                return;
-            };
+            let block = self.blocks.get_mut(&block_id)?;
             // 03 §4: every peer part is charged before proof. Removing the charge
             // here releases it on every early return; storing the part keeps it.
-            let Some(charge) = block.part_charges.remove(&(index, from_peer, session_gen)) else {
-                return;
-            };
+            let charge = block
+                .part_charges
+                .remove(&(index, from_peer, session_gen))?;
             if matches!(block.phase, BlockPhase::Retired | BlockPhase::Fallback) {
-                return;
+                return None;
             }
             // Defense-in-depth check that the part was verified
             // against this block's admitted `part_root`.
             if part.part_root() != block.meta.part_root {
-                return;
+                return None;
             }
             let coding = block.meta.coding;
-            let Some((stripe, slot)) = coding.split_index(index) else {
-                return;
-            };
+            let (stripe, slot) = coding.split_index(index)?;
             let st = &mut block.stripes[stripe as usize];
             let source = match auth {
                 PartAuth::Seed if st.pushed.contains(&slot) => PartSource::Seed,
@@ -3550,7 +3630,7 @@ impl BlockTable {
                     from_peer,
                     source,
                 });
-                return;
+                return None;
             }
             st.claims.remove(&slot);
             // A part outside the stripe's claims (a seed, or a part that a
@@ -3628,10 +3708,7 @@ impl BlockTable {
         // Check if every stripe is now assemblable (e.g., all-systematic fast path).
         self.maybe_assemble_and_verify(now, block_id, step);
 
-        if let Some(stripe) = replan_stripe {
-            let mut room = self.pull_room(peer_states);
-            self.plan_stripe(now, block_id, stripe, &mut room, step);
-        }
+        replan_stripe
     }
 
     fn handle_stripe_checked(
@@ -3877,8 +3954,11 @@ impl BlockTable {
         block.phase = BlockPhase::Fallback;
         // bpv1-63: fallback ends the submission, so a later verdict is stale.
         block.verify_work_id = None;
+        // A block in fallback pulls nothing and owes nothing, so its pending
+        // pushes no longer hold their senders' pull room.
         for st in &mut block.stripes {
             st.claims.clear();
+            st.incoming.clear();
             st.job = None;
         }
         step.events
@@ -4012,13 +4092,6 @@ impl BlockTable {
                 }
             }
         }
-        // One room serves every plan of this tick, so each sees the grants
-        // of the plans before it.
-        let mut room = self.pull_room(peer_states);
-        for (block_id, stripe) in late_seeds {
-            self.plan_stripe(now, block_id, stripe, &mut room, step);
-        }
-
         // 3. Repair rounds repeat on stall; the monotonic deadline alone ends them (bpv1-57, decision-17).
         let mut to_fallback: Vec<block::Hash> = Vec::new();
         let mut to_repair: Vec<(block::Hash, u32)> = Vec::new();
@@ -4077,11 +4150,25 @@ impl BlockTable {
         for block_id in verify_expired {
             self.enter_fallback(block_id, FallbackReason::VerifyDeadline, step);
         }
-        for (block_id, stripe) in to_repair {
-            self.plan_stripe(now, block_id, stripe, &mut room, step);
+
+        // 4. Plan once every claim and push this tick drops is gone, so the
+        //    room counts only what peers still owe and no plan erases a
+        //    grant of this tick. The late and repaired stripes plan, and so
+        //    does every stripe that waits for room the drops may have freed.
+        //    One room serves every plan, so each sees the grants before it.
+        let mut to_plan = self.waiting_for_room(None);
+        to_plan.extend(late_seeds);
+        to_plan.extend(to_repair);
+        to_plan.sort_by_key(|&(block_id, stripe)| (block_id.0, stripe));
+        to_plan.dedup();
+        if !to_plan.is_empty() {
+            let mut room = self.pull_room(peer_states);
+            for (block_id, stripe) in to_plan {
+                self.plan_stripe(now, block_id, stripe, &mut room, step);
+            }
         }
 
-        // 4. Retire blocks whose height left the retention window.
+        // 5. Retire blocks whose height left the retention window.
         self.retire_out_of_window(step);
     }
 

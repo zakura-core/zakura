@@ -1116,14 +1116,11 @@ fn scenario_equal_height_forks_and_stale_headerchain_completion() {
     table.assert_invariants();
 }
 
-/// decision-21: an announcer's pull cap is twice its bandwidth-delay product,
-/// with a 2-part floor. With no estimate at all a peer routes on the
-/// unmeasured median: 0 RTT, so the floor. A later announcer then takes the
-/// parts a capped one left.
 /// Root cause of the multi-stripe `Want` overcommit: every stripe that one
 /// input planned read the same snapshot, so each stripe spent the peer's
-/// whole window again: two stripes took 4 parts each from a 4-part window. The planner now counts the table's own claims, so the
-/// stripes share one window.
+/// whole window again: two stripes took 4 parts each from a 4-part window.
+/// The planner now counts the table's own claims, so the stripes share one
+/// window.
 #[test]
 fn one_announce_plans_every_stripe_against_one_window() {
     let now = Instant::now();
@@ -1243,6 +1240,166 @@ fn a_later_push_batch_turns_late_behind_the_parts_ahead_of_it() {
     );
 }
 
+/// Every slot of `block_id` that the step grants `to`.
+fn granted_on(step: &BlockStep, to: NodeId, block: block::Hash) -> Vec<u32> {
+    step.outputs
+        .iter()
+        .filter_map(|o| match o {
+            BlockOutput::GrantPull {
+                peer,
+                block_id,
+                requested,
+                ..
+            } if *peer == to && *block_id == block => Some(requested.iter().collect::<Vec<u32>>()),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+/// F-993: blocks share a peer's pull room, so block B waits while block A
+/// holds the room. A part of A from that peer frees room, and the table
+/// plans B with it, not only A's stripe.
+#[test]
+fn room_freed_on_one_block_plans_another_that_waits_for_it() {
+    let now = Instant::now();
+    let encoded = encode_body(&Profile::TINY, &[0x55; 128], 2).unwrap();
+    let coding = encoded.coding;
+    assert_eq!(coding.stripes, 1);
+    let (a, b) = (block::Hash([0x71; 32]), block::Hash([0x72; 32]));
+    let p = node_id(10);
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    table.step(
+        now,
+        BlockInput::TipHeight {
+            height: 99,
+            hash: TEST_TIP_HASH,
+        },
+    );
+    admit_block(&mut table, now, a, 100, coding, encoded.part_root);
+    admit_block(&mut table, now, b, 101, coding, [0x72; 32]);
+    // 2 x BDP holds 16 parts, so only the window limits the plans.
+    observe(&mut table, now, p, 100, 80 * u64::from(coding.part_bytes));
+    let sources: Vec<u32> = (0..coding.k).filter(|&i| !coding.is_padding(i)).collect();
+    let need = sources.len() as u32;
+    assert!(need >= 2);
+    let s = announce(
+        &mut table,
+        now,
+        p,
+        a,
+        sources.clone(),
+        &[pull_window(p, need)],
+    );
+    assert_eq!(granted_on(&s, p, a), sources);
+    // The session took A's grants, so its window is full and B waits.
+    let s = announce(&mut table, now, p, b, sources.clone(), &[pull_window(p, 0)]);
+    assert!(granted_on(&s, p, b).is_empty());
+    // A's first part frees one part of room, and B takes it.
+    let part = &encoded.parts[sources[0] as usize];
+    let _ = table.charge_part(now, &a, part.index(), p, 1, part.payload().len() as u64);
+    let s = table.step(
+        now,
+        BlockInput::InsertPart {
+            block_id: a,
+            part: part.clone(),
+            from_peer: p,
+            session_gen: 1,
+            auth: PartAuth::Want(1),
+            peer_states: vec![pull_window(p, 1)],
+        },
+    );
+    assert!(
+        granted_on(&s, p, a).is_empty(),
+        "A has all it needs pending"
+    );
+    assert_eq!(granted_on(&s, p, b).len(), 1, "B takes the freed room");
+    table.assert_invariants();
+}
+
+/// F-992: one tick both releases a late push and starts a repair round on
+/// the same stripe. The tick clears the round's claims before it plans, so
+/// it never erases a grant it just made, and it grants each slot once.
+#[test]
+fn a_tick_with_a_late_push_and_a_repair_grants_each_slot_once() {
+    let t0 = Instant::now();
+    let coding = Profile::TINY.derive_coding(128, 2).unwrap();
+    let block_id = block::Hash([0x73; 32]);
+    let (p, q) = (node_id(10), node_id(11));
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    admit(&mut table, t0, block_id, coding, [0x73; 32]);
+    for peer in [p, q] {
+        observe(&mut table, t0, peer, 10, 10_000_000);
+    }
+    let sources: Vec<u32> = (0..coding.k).filter(|&i| !coding.is_padding(i)).collect();
+    // `p` flags every source slot, so `q`'s announcement plans nothing.
+    flag_push(&mut table, t0, p, block_id, sources.clone(), false);
+    let s = announce(
+        &mut table,
+        t0,
+        q,
+        block_id,
+        (0..coding.n).collect(),
+        &[pull_state(q)],
+    );
+    assert!(s.outputs.is_empty());
+    // By 5 s the pushes are late and the stripe has stalled.
+    let s = tick(&mut table, t0 + Duration::from_secs(5), &[pull_state(q)]);
+    assert!(s
+        .events
+        .iter()
+        .any(|e| matches!(e, BlockEvent::RepairRound { round: 1, .. })));
+    let mut granted = granted_slots(&s, q);
+    let total = granted.len();
+    granted.sort_unstable();
+    granted.dedup();
+    assert_eq!(granted.len(), total, "a slot is granted twice in one tick");
+    assert_eq!(granted, sources);
+    table.assert_invariants();
+}
+
+/// F-995: a block in fallback owes nothing, so the pushes a peer flagged for
+/// it never hold that peer's pull room on another block.
+#[test]
+fn a_fallback_blocks_pushes_hold_no_pull_room() {
+    let t0 = Instant::now();
+    let coding = Profile::TINY.derive_coding(128, 2).unwrap();
+    let (a, b) = (block::Hash([0x74; 32]), block::Hash([0x75; 32]));
+    let p = node_id(10);
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    table.step(
+        t0,
+        BlockInput::TipHeight {
+            height: 99,
+            hash: TEST_TIP_HASH,
+        },
+    );
+    admit_block(&mut table, t0, a, 100, coding, [0x74; 32]);
+    // 10 ms and 1 KB/s: the pull cap is the 2-part floor, and a flagged
+    // push turns late long after the 1 ms before A's deadline.
+    observe(&mut table, t0, p, 10, 1_000);
+    let sources: Vec<u32> = (0..coding.k).filter(|&i| !coding.is_padding(i)).collect();
+    assert!(sources.len() >= 2);
+    let deadline = t0 + RECONSTRUCTION_DEADLINE;
+    let t1 = deadline - Duration::from_millis(1);
+    flag_push(&mut table, t1, p, a, sources.clone(), false);
+    admit_block(&mut table, t1, b, 101, coding, [0x75; 32]);
+    tick(&mut table, deadline, &[]);
+    assert_eq!(table.block_phase(&a), Some(BlockPhase::Fallback));
+    assert_eq!(table.block_phase(&b), Some(BlockPhase::Collecting));
+    let s = announce(&mut table, deadline, p, b, sources, &[pull_state(p)]);
+    assert_eq!(
+        granted_on(&s, p, b).len(),
+        2,
+        "A's pushes no longer count ahead of B's pulls"
+    );
+    table.assert_invariants();
+}
+
+/// decision-21: an announcer's pull cap is twice its bandwidth-delay product,
+/// with a 2-part floor. With no estimate at all a peer routes on the
+/// unmeasured median: 0 RTT, so the floor. A later announcer then takes the
+/// parts a capped one left.
 #[test]
 fn pull_cap_is_two_bdp_with_a_two_part_floor() {
     let now = Instant::now();
@@ -2560,6 +2717,7 @@ fn released_slot_moves_to_another_announcer_unless_refused() {
         let s = table.step(
             now,
             BlockInput::PlanPulls {
+                peer: fast,
                 block_id,
                 stripe: 0,
                 peer_states: both.to_vec(),
@@ -3882,6 +4040,7 @@ fn padding_part_is_held_at_admission_and_never_pulled() {
     let job = table.step(
         now,
         BlockInput::PlanPulls {
+            peer,
             block_id,
             stripe: 1,
             peer_states: states,

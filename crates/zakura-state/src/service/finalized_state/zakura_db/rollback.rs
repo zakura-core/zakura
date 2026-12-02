@@ -14,10 +14,7 @@ use zakura_chain::{
     ironwood, orchard,
     parallel::tree::{NoteCommitmentTreeError, NoteCommitmentTrees},
     parameters::{
-        subsidy::{
-            block_subsidy, funding_stream_values, is_zip234_active, parent_nsm_value_balance,
-            FundingStreamReceiver, SubsidyError,
-        },
+        subsidy::{self, is_zip234_active, parent_nsm_value_balance, SubsidyError},
         Network, NetworkUpgrade,
     },
     sapling,
@@ -791,19 +788,11 @@ fn deferred_pool_balance_change(
         None
     };
 
-    let block_subsidy = block_subsidy(height, network, nsm_value_balance)?;
-    let deferred_amount = funding_stream_values(height, network, block_subsidy)?
-        .remove(&FundingStreamReceiver::Deferred)
-        .unwrap_or_default()
-        .checked_sub(network.lockbox_disbursement_total_amount(height))
-        .ok_or_else(|| {
-            RollbackFinalizedStateError::DeferredPoolBalance(amount::Error::Constraint {
-                value: i64::MIN,
-                range: -zakura_chain::amount::MAX_MONEY..=zakura_chain::amount::MAX_MONEY,
-            })
-        })?;
-
-    Ok(Some(DeferredPoolBalanceChange::new(deferred_amount)))
+    Ok(Some(subsidy::deferred_pool_balance_change(
+        height,
+        network,
+        nsm_value_balance,
+    )?))
 }
 
 /// Reverses `block`'s transparent changes: the canonical UTXO set and, unless

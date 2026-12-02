@@ -24,6 +24,9 @@ use super::{
     wire::{CONTROL_FRAME_CAP, DATA_FRAME_CAP, PART_RULE},
 };
 
+// The W2 profile's largest `Part` frame payload is the wire rule's bound.
+const _: () = assert!(Profile::W2.max_part_payload_bytes() == PART_RULE.payload.max());
+
 // The machine and the operator default share one per-peer early cap, and it
 // holds exactly two maximum `Part` frames.
 const _: () = assert!(
@@ -31,7 +34,8 @@ const _: () = assert!(
         && DEFAULT_EARLY_PEER_BYTES_CAP == 2 * PART_RULE.payload.max()
 );
 
-/// Default BPv1 retained part-buffer budget (32 MiB: 4 active + ~7 retained W2 blocks).
+/// Default BPv1 retained part-buffer budget: every coded part of the default
+/// concurrent-block bound's largest W2 blocks, and at least 32 MiB.
 pub const DEFAULT_PART_RETENTION_BUDGET_BYTES: u64 = DEFAULT_PART_BUFFER_BYTES;
 
 /// Default inline BLAKE3 proof-verification concurrency (`opt-3`).
@@ -130,6 +134,17 @@ pub struct ZakuraBpv1Config {
     /// The session writer can enqueue a full stripe per peer before feedback
     /// arrives. Leave copies off unless measuring that policy explicitly.
     pub proposer_direct_copies: bool,
+    /// Experimental: as proposer, push only the source parts in deal-1.
+    /// Default: `false`.
+    ///
+    /// Each stripe's parity goes to one neighbour, which pushes none of it.
+    /// A node whose holders all push then reaches `k` with source parts only
+    /// and skips the Reed–Solomon decode, and the holders push about
+    /// `(n - k) / n` fewer bytes. In exchange, one withholding or late holder
+    /// stalls its stripe until each node it serves pulls the missing part;
+    /// by default any `floor((n - k) / cap)` holders can withhold. Only the
+    /// proposer reads this setting, so nodes with either value interoperate.
+    pub proposer_source_first_push: bool,
     /// Maximum simultaneous BPv1 peer sessions. Default: 102, one for every
     /// connection a default node admits. Keep it at or above the admitted
     /// connection count: sessions are granted first come, first served.
@@ -153,6 +168,7 @@ impl Default for ZakuraBpv1Config {
         Self {
             enabled: true,
             proposer_direct_copies: false,
+            proposer_source_first_push: false,
             max_sessions: DEFAULT_MAX_BPV1_SESSIONS,
             max_concurrent_blocks: DEFAULT_MAX_CONCURRENT_BLOCKS,
             early_peer_bytes_cap: DEFAULT_EARLY_PEER_BYTES_CAP,

@@ -128,6 +128,14 @@ impl BlockTable {
                 "{BLOCK_REPLAY}: bpv1-82 a verifying block has no deadline"
             );
             for st in &block.stripes {
+                // Only a collecting block owes parts, so only its claims and
+                // pending pushes hold a peer's pull room.
+                assert!(
+                    block.phase == BlockPhase::Collecting
+                        || (st.claims.is_empty() && st.incoming.is_empty()),
+                    "{BLOCK_REPLAY}: a {:?} block holds pull claims or pending pushes",
+                    block.phase
+                );
                 // bpv1-28 budgets pulls. A decode may end with more than `k`
                 // parts held, and a `Fallback` block keeps them to serve but
                 // pulls nothing, so only a collecting stripe is bound.

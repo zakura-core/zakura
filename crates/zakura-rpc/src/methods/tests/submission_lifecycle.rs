@@ -306,7 +306,7 @@ async fn trusted_rpc_publishes_to_bpv1_only_after_commit() {
             &self,
             _light_client_root: [u8; 32],
             _height: Height,
-            _tx_count: u32,
+            _after_coinbase: &[zakura_chain::transaction::UnminedTxId],
             _body_after_coinbase: &[u8],
         ) -> Option<[u8; BPV1_COMMITMENT_NULL_DATA_LEN]> {
             None
@@ -426,7 +426,7 @@ impl zakura_node_services::bpv1_proposer::Bpv1ProposerHook for RecordingBpv1Prop
         &self,
         _light_client_root: [u8; 32],
         _height: zakura_chain::block::Height,
-        _tx_count: u32,
+        _after_coinbase: &[zakura_chain::transaction::UnminedTxId],
         _body_after_coinbase: &[u8],
     ) -> Option<[u8; zakura_node_services::bpv1_proposer::BPV1_COMMITMENT_NULL_DATA_LEN]> {
         None

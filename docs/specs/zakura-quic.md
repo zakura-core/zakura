@@ -1,6 +1,6 @@
 # Spec: `zakura-quic` transport
 
-Status: draft for review, 2026-12-01. Version 0.43.
+Status: draft for review, 2026-12-02. Version 0.44.
 This document is authoritative for the `zakura-quic` crate, its configuration,
 its wire behavior and its `quinn-proto` dependency policy.
 [Decision 0003](../decisions/zakura/0003-zakura-quic-transport.md) records the
@@ -103,26 +103,28 @@ Version 0.37 sets the default initial congestion window to 512 KiB so short
 BPv1 part bursts are not stalled by CUBIC's application-limited window growth
 on fresh connections; it changes CTRL-4, COMPAT-13 and §16, and §17ai lists
 each change.
-Version 0.38 replaces `quinn-proto`'s CUBIC with a Zakura-owned RFC 9438
+Version 0.38 counts block sync's larger `Status` capacity in the default
+connection cost; it changes CTRL-26, and §17aj lists the change.
+Version 0.39 replaces `quinn-proto`'s CUBIC with a Zakura-owned RFC 9438
 controller whose congestion-avoidance epoch skips idle time, so the first
 burst after an idle gap no longer doubles the window each round trip, and adds
 an optional loss floor for the window; it changes CTRL-3 and §16, adds CTRL-41,
-and §17aj lists each change.
-Version 0.39 has `zakura-network` set each service stream's priority, so BPv1
+and §17ak lists each change.
+Version 0.40 has `zakura-network` set each service stream's priority, so BPv1
 goes ahead of bulk transfer queued on the same connection; it changes CTRL-40,
-API-5 and §16, and §17ak lists each change.
-Version 0.40 batches small receive-window grows, so a reader that releases a
+API-5 and §16, and §17al lists each change.
+Version 0.41 batches small receive-window grows, so a reader that releases a
 credit hold per frame no longer costs the peer a MAX_DATA packet per frame; it
-changes API-10 and §16, and §17al lists each change.
-Version 0.41 retries a segmented batch one datagram at a time after `EIO`
+changes API-10 and §16, and §17am lists each change.
+Version 0.42 retries a segmented batch one datagram at a time after `EIO`
 and turns GSO off only after three such failures in a row; it changes
-SOCK-13, OBS-1 and §16, and §17am lists each change.
-Version 0.42 receives up to 32 datagrams per system call on Linux with
+SOCK-13, OBS-1 and §16, and §17an lists each change.
+Version 0.43 receives up to 32 datagrams per system call on Linux with
 `recvmmsg`, and lets one endpoint wakeup route 64; it changes DEP-7,
-SOCK-13, DRV-8, OBS-1 and §16, and §17an lists each change.
-Version 0.43 raises the stream read-ahead from 4 KiB to 64 KiB, so a run of
+SOCK-13, DRV-8, OBS-1 and §16, and §17ao lists each change.
+Version 0.44 raises the stream read-ahead from 4 KiB to 64 KiB, so a run of
 small frames costs one request to the connection task; it changes DRV-6,
-API-10, CTRL-26 and §16, and §17ao lists each change.
+API-10, CTRL-26 and §16, and §17ap lists each change.
 
 ## 0. Conventions
 
@@ -198,7 +200,7 @@ Terms:
   | Item | Replaces | Budget |
   | --- | --- | --- |
   | `sys.rs` `unix_interface_ips` (`getifaddrs`, SOCK-10) | `nix`, `memoffset` | ~40 lines, 3 `unsafe` sites |
-  | `socket.rs` `mod linux` (SOCK-13) | `quinn-udp` | ~480 lines, ~14 `unsafe` sites (**changed in 0.42**: `recvmmsg` adds one site) |
+  | `socket.rs` `mod linux` (SOCK-13) | `quinn-udp` | ~480 lines, ~14 `unsafe` sites (**changed in 0.43**: `recvmmsg` adds one site) |
 
   Each item MUST carry `#[allow(unsafe_code)]` on the item alone, a
   `// SAFETY:` comment at each `unsafe` site and a test that runs in CI. An item
@@ -616,11 +618,11 @@ at fork tag `zakura-iroh-v1.1.0-rc.1`, and it keeps their MIT/Apache-2.0 notices
     returns `WouldBlock` and the connection keeps the transmit (SOCK-6).
     Three segmented sends in a row that fail with `EIO` disable GSO on that
     socket for good; a segmented send that succeeds resets the count.
-    **Changed in 0.41.**
+    **Changed in 0.42.**
   - `recvmmsg` with `UDP_GRO`, up to 32 messages per call, splitting each
     GRO batch by the reported segment size. Each message has its own 64 KiB
     payload buffer, which the endpoint task keeps on the heap (2 MiB per
-    socket). **Changed in 0.42.**
+    socket). **Changed in 0.43.**
   - `IP_PKTINFO` and `IPV6_RECVPKTINFO` only on unspecified binds, so a reply
     leaves from the address the peer used;
   - `IP_MTU_DISCOVER` and `IPV6_MTU_DISCOVER` set to `PMTUDISC_PROBE`. MTU
@@ -683,7 +685,7 @@ The driver follows the P2P stack's routine and reactor pattern. No lock guards a
   (`READ_AHEAD_BYTES`), so a run of small frames costs one request. A
   frame-header read therefore leaves a body beyond 64 KiB in `quinn-proto`,
   under the peer's flow control, until the application asks for it.
-  **Changed in 0.43** (was 4 KiB).
+  **Changed in 0.44** (was 4 KiB).
 - **DRV-7.** Dropping the last `Conn` handle closes the connection with code 0.
   Stream handles hold the connection open. Dropping the last `QuicEndpoint`
   handle closes the endpoint (API-7).
@@ -694,7 +696,7 @@ The driver follows the P2P stack's routine and reactor pattern. No lock guards a
   `set_limits` and PATH-3. The endpoint task likewise MUST serve its events,
   commands, task reaping, close deadline and counter flush before the socket.
   One endpoint wakeup makes at most 32 receive calls and routes at most 64
-  datagrams or GRO batches. **Changed in 0.42.**
+  datagrams or GRO batches. **Changed in 0.43.**
   Both tasks MUST yield to the runtime between input or transmit batches, so
   a busy peer can't hold a worker thread.
 - **DRV-9.** When the peer sends STOP_SENDING, the connection task MUST fail
@@ -1154,9 +1156,9 @@ Rules for every key:
 | --- | --- | --- | --- | --- | --- | --- |
 | CTRL-1 | `recv_buffer_bytes` | u32 | 7,340,032 | 65,536 – 1 GiB | `socket2` `set_recv_buffer_size` | The Iroh backend's netwatch value |
 | CTRL-2 | `send_buffer_bytes` | u32 | 7,340,032 | 65,536 – 1 GiB | `socket2` `set_send_buffer_size` | The Iroh backend's netwatch value |
-| CTRL-3 | `congestion_controller` | enum `cubic` \| `new_reno` | `cubic` | — | `congestion_controller_factory` | MUST be set explicitly, even for the default. Changing the default needs the PLAN step 12 fleet A/B and a spec change. The driver wraps the factory per connection to observe the controller (OBS-12). **Changed in 0.38.** `cubic` is `zakura-quic`'s RFC 9438 controller, not `quinn-proto`'s: its congestion-avoidance epoch MUST exclude idle periods (RFC 9438 §5.8): when an ACK batch leaves nothing in flight, the next ACK moves the epoch start forward by the time from draining the path to sending the next acknowledged packet, and one ACK MUST NOT grow the target window past 1.5 × the window (§4.2). `new_reno` stays `quinn-proto`'s. |
+| CTRL-3 | `congestion_controller` | enum `cubic` \| `new_reno` | `cubic` | — | `congestion_controller_factory` | MUST be set explicitly, even for the default. Changing the default needs the PLAN step 12 fleet A/B and a spec change. The driver wraps the factory per connection to observe the controller (OBS-12). **Changed in 0.39.** `cubic` is `zakura-quic`'s RFC 9438 controller, not `quinn-proto`'s: its congestion-avoidance epoch MUST exclude idle periods (RFC 9438 §5.8): when an ACK batch leaves nothing in flight, the next ACK moves the epoch start forward by the time from draining the path to sending the next acknowledged packet, and one ACK MUST NOT grow the target window past 1.5 × the window (§4.2). `new_reno` stays `quinn-proto`'s. |
 | CTRL-4 | `initial_window_bytes` | optional u64 | 524,288 (512 KiB) | 14,720 – 16 MiB | `{Cubic,NewReno}Config::initial_window` | **Changed in 0.37.** Overrides `quinn-proto`'s ~12 KiB default (CTRL-0). Small per-peer BPv1 part bursts (~32–64 KiB for a 2 MiB block) leave CUBIC application-limited and trap fresh connections around 65–96 KiB for tens of minutes; starting at 512 KiB removes cold-start pacing without increasing congestion in 80-node 2 MiB fleet trials. Unset in code (`None`) keeps `quinn-proto`'s controller default. |
-| CTRL-41 | `min_window_bytes` | optional u64 | unset | 14,720 – 16 MiB | `zakura-quic`'s CUBIC | **New in 0.38.** A loss stops reducing the window at this floor. A loss below the floor keeps the current window. Persistent congestion still drops to two datagrams (RFC 9002 §7.6.2). Unset keeps RFC 9002's two-datagram minimum. Startup fails when it is set with `new_reno`. |
+| CTRL-41 | `min_window_bytes` | optional u64 | unset | 14,720 – 16 MiB | `zakura-quic`'s CUBIC | **New in 0.39.** A loss stops reducing the window at this floor. A loss below the floor keeps the current window. Persistent congestion still drops to two datagrams (RFC 9002 §7.6.2). Unset keeps RFC 9002's two-datagram minimum. Startup fails when it is set with `new_reno`. |
 | CTRL-5 | `stream_receive_window_bytes` | u32 | 16 MiB | 64 KiB – 256 MiB | `stream_receive_window` | The Iroh backend's constant |
 | CTRL-6 | `receive_window_bytes` | u32 | 32 MiB | 64 KiB – 1 GiB | `receive_window` | The Iroh backend's constant; the window each connection starts with, which may be below CTRL-5 |
 | CTRL-7 | `send_window_bytes` | u64 | 32 MiB | 64 KiB – 1 GiB | `send_window` | The Iroh backend's constant |
@@ -1188,9 +1190,9 @@ IPv4 address or global IPv6 /64, ADM-3),
   negotiates its streams, the application raises its receive window once
   (API-9) by the receive share of each stream kind it negotiated, so an
   admitted connection holds that window plus `send_window_bytes`:
-  155,772,611 B at the defaults on Mainnet and Testnet with `tx-relay`
-  and BPv1 registered, 151,512,771 B without `tx-relay`, and
-  146,859,715 B without BPv1. Per-stream receive
+  155,803,351 B at the defaults on Mainnet and Testnet with `tx-relay`
+  and BPv1 registered, 151,543,511 B without `tx-relay`, and
+  146,890,455 B without BPv1. Per-stream receive
   windows sit inside the connection window and add nothing.
   `zakura_quic::connection_memory_bytes` is the only implementation of the
   handshake cost, and `ConnectionMemory` in `zakura-network` of the admitted
@@ -1251,7 +1253,7 @@ These are not configurable. Changing one needs a spec change.
   higher priority than bulk transfer on the same connection: BPv1 control
   (30), BPv1 data (20) and header sync (10) run above block sync, discovery,
   legacy gossip and tx relay (0). Priority is local and never on the wire.
-  **Changed in 0.39.**
+  **Changed in 0.40.**
 
 ## 10. Migration
 
@@ -1522,7 +1524,7 @@ The public surface of `zakura-quic`. Changing it is a semver change of the crate
     `quinn-proto` has is at or below half. A smaller grow waits up to 10 ms
     (`CREDIT_FLUSH_DELAY`) for more releases, and the task's timer covers the
     wait. A shrink and a `set_limits` window apply at once. **Changed in
-    0.40.**
+    0.41.**
   - A shrink below the bytes already granted becomes `quinn-proto` debt that
     later reads repay first, so the peer never gains credit while a hold
     covers it.
@@ -2831,6 +2833,21 @@ Changed:
 
 ## 17aj. Changes in version 0.38
 
+Block sync's `Status` now follows header sync's cadence, at most one a
+second with a capacity of 602, so a new tip reaches peers without waiting
+for a refill. Its receive share grows by 580 × 53 B, 30,740 B per
+connection.
+
+Changed:
+
+- **CTRL-26.** An admitted connection holds 155,803,351 B at the defaults on
+  Mainnet and Testnet, and 157,896,961 B on Regtest. The default
+  `peer_memory_budget_bytes` stays 18 GiB, which covers Regtest's need for
+  102 connections (18,521,409,126 B). It still funds 108 connections at
+  Mainnet defaults.
+
+## 17ak. Changes in version 0.39
+
 `quinn-proto` 0.11's `Cubic` measures the congestion-avoidance epoch from the
 last congestion event in wall-clock time. Zakura's connections sit idle for
 10–75 s between blocks. By the next block, the epoch has run far past `K`, so
@@ -2856,7 +2873,7 @@ Changed:
 - **§16.** Tests for the epoch shift, the growth caps, regrowth past the last
   maximum and the floor.
 
-## 17ak. Changes in version 0.39
+## 17al. Changes in version 0.40
 
 `zakura-quic` exposed `set_priority`, but `zakura-network` never called it.
 Every stream ran at `quinn-proto`'s default priority 0, so BPv1 parts shared
@@ -2875,7 +2892,7 @@ Changed:
 - **§16.** Tests for the declared order and for the priority of an admitted
   stream.
 
-## 17al. Changes in version 0.40
+## 17am. Changes in version 0.41
 
 `zakura-network` holds the receive credit of each frame it admits until the
 service handles the frame, so each frame read ends with one release. The
@@ -2894,7 +2911,7 @@ Changed:
 - **§16.** Tests that per-frame releases coalesce into one MAX_DATA frame at
   the timer, and that large grows, shrinks and new limits apply at once.
 
-## 17am. Changes in version 0.41
+## 17an. Changes in version 0.42
 
 The first `EIO` on a segmented send turned GSO off for the socket's life and
 dropped the whole batch, up to 10 datagrams. One transient device error
@@ -2911,7 +2928,7 @@ Changed:
 - **§16.** Tests for the retry, the three-failure limit, the reset after a
   success, and `WouldBlock` during the retry.
 
-## 17an. Changes in version 0.42
+## 17ao. Changes in version 0.43
 
 The endpoint task read each datagram or GRO batch with its own `recvmsg`
 call, at most 32 per wakeup. GRO can't merge datagrams from different
@@ -2934,7 +2951,7 @@ Changed:
 - **OBS-1.** `recv_calls` counts calls that returned a datagram.
 - **§16.** Tests for the Linux batch and the default batch.
 
-## 17ao. Changes in version 0.43
+## 17ap. Changes in version 0.44
 
 `read` and `read_exact` asked the connection task for at least 4 KiB. A
 reader of small frames, such as BPv1 `Have`s, therefore sent one request to

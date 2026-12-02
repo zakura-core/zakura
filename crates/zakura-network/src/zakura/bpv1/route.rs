@@ -99,6 +99,7 @@ pub(crate) fn route_peer_output(
             unreceived_slots,
             ..
         } if unreceived_slots.is_empty() => BlockInput::PlanPulls {
+            peer,
             block_id,
             stripe,
             peer_states: peer_states(),
@@ -260,6 +261,15 @@ pub(crate) fn route_block_output(output: BlockOutput) -> BlockRoute {
                 requested,
                 arrival,
             }),
+        },
+        BlockOutput::MetaNeedsParent {
+            block_id,
+            peer,
+            session_gen,
+        } => BlockRoute::Peer {
+            peer,
+            session_gen: Some(session_gen),
+            input: PeerInput::MetaNeedsParent { block_id },
         },
         BlockOutput::MetaRejected {
             block_id,

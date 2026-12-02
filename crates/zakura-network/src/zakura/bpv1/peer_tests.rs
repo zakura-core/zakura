@@ -1064,6 +1064,78 @@ fn parked_child_keeps_the_data_stream_open_for_its_parent() {
     assert!(session.is_data_paused());
 }
 
+/// A missing parent also wakes every later sender of the child's header:
+/// one whose copy arrived during header admission, and one whose copy
+/// arrived after the child parked.
+#[test]
+fn parked_child_keeps_every_senders_data_stream_open() {
+    use super::{
+        blocks::{BlockTable, HeaderAdmissionResult},
+        blocks_tests::header_result,
+        route::{route_block_output, BlockRoute},
+    };
+    let now = Instant::now();
+    let child = block::Hash([1; 32]);
+    let parent = block::Hash([2; 32]);
+    let mut config = PeerConfig::for_profile(Profile::TINY);
+    config.early_peer_bytes_cap = config.profile.max_part_payload_bytes();
+    let senders = [node_id(2), node_id(3), node_id(4)];
+    let mut sessions: Vec<PeerState> = senders
+        .iter()
+        .map(|&sender| {
+            let mut session = PeerState::new(config, sender, 1);
+            session.step(now, recv_meta(child));
+            session.step(now, have_with(child, HaveFlags::Push, vec![0]));
+            assert!(session.is_data_paused());
+            session
+        })
+        .collect();
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    let receive = |table: &mut BlockTable, from_peer| {
+        table.step(
+            now,
+            BlockInput::MetaReceived {
+                envelope: make_envelope(child, tiny(), [0xAA; 32], node_id(1)),
+                from_peer,
+                session_gen: 1,
+            },
+        )
+    };
+    let first = receive(&mut table, senders[0]);
+    let during_admission = receive(&mut table, senders[1]);
+    let checking = header_result(
+        &mut table,
+        now,
+        &first,
+        HeaderAdmissionResult::MissingParent {
+            parent_hash: parent,
+        },
+    );
+    let after_parking = receive(&mut table, senders[2]);
+    for output in during_admission
+        .outputs
+        .into_iter()
+        .chain(checking.outputs)
+        .chain(after_parking.outputs)
+    {
+        if let BlockRoute::Peer {
+            peer,
+            session_gen: Some(1),
+            input,
+        } = route_block_output(output)
+        {
+            let index = senders
+                .iter()
+                .position(|sender| *sender == peer)
+                .expect("the table answers only the child's senders");
+            sessions[index].step(now, input);
+        }
+    }
+    for session in &sessions {
+        assert!(!session.is_data_paused());
+    }
+}
+
 /// The `Have` row's declared `send_interval` holds for the sender's real
 /// flush timer.
 #[test]

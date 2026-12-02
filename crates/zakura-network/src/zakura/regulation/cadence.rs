@@ -410,6 +410,26 @@ impl SharedBucket {
         }
     }
 
+    /// Returns a token that [`Self::take`] or [`Self::charge`] spent, up to
+    /// the capacity. An empty bucket earns its next token one interval
+    /// sooner instead, which also pays off one token of debt.
+    pub(crate) fn refund(&self) {
+        if let Some(bucket) = self
+            .bucket
+            .lock()
+            .unwrap_or_else(zakura_rt::sync::PoisonError::into_inner)
+            .as_mut()
+        {
+            if bucket.tokens == 0 {
+                if let Some(sooner) = bucket.last_refill.checked_sub(self.cadence.refill_interval) {
+                    bucket.last_refill = sooner;
+                    return;
+                }
+            }
+            bucket.refund();
+        }
+    }
+
     /// Spends a token at `now` for work that already ran. With none left,
     /// the bucket owes it: its next token pays for it, so the bucket earns
     /// that token one interval later, and until then it is in debt.

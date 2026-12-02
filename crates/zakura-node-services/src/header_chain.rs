@@ -217,11 +217,20 @@ pub enum AcquirePathReply {
     /// The adapter retains the requested target path.
     Acquired(Box<RetainedHeaderPath>),
     /// The adapter no longer retains the target.
-    TargetNotRetained,
+    TargetNotRetained {
+        /// Retained headers the acquisition walked below the target first.
+        walked: u32,
+    },
     /// No requester locator lies on the retained target path.
-    NoLocatorIntersection,
+    NoLocatorIntersection {
+        /// Retained headers the acquisition walked below the target first.
+        walked: u32,
+    },
     /// Pruning removed the required target history.
-    HistoryPruned,
+    HistoryPruned {
+        /// Retained headers the acquisition walked below the target first.
+        walked: u32,
+    },
     /// State cannot currently retain another path for a non-capacity reason.
     Busy,
     /// An occupied resource refused the request.
@@ -705,7 +714,7 @@ impl Port for UnavailablePort {
         &self,
         _request: AcquirePath,
     ) -> HeaderChainFuture<'_, Result<AcquirePathReply, PortError>> {
-        Box::pin(async { Ok(AcquirePathReply::TargetNotRetained) })
+        Box::pin(async { Ok(AcquirePathReply::TargetNotRetained { walked: 0 }) })
     }
 
     fn read_header_path(

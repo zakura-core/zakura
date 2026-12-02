@@ -2295,8 +2295,9 @@ fn a_reopened_session_shares_its_connections_walk_meter() {
 /// page is sent: the page reaches the target in at most [`NEAR_TIP_HEADERS`]
 /// headers, and the selected tip is at most that many headers above the
 /// target. Reopening one header behind each new tip never waits, even from a
-/// new session each time. A deeper walk, a tip further on, a schema-1 page,
-/// and a page that stops short all keep their tokens.
+/// new session each time, even once the meter is empty. A deeper walk, a tip
+/// further on, a schema-1 page, and a page that stops short all keep their
+/// tokens.
 ///
 /// [`NEAR_TIP_HEADERS`]: super::state::NEAR_TIP_HEADERS
 #[test]
@@ -2365,7 +2366,13 @@ fn a_near_tip_open_gets_its_walk_token_back() {
     assert!(open(&meter, now, (NEAR, NEAR + 1, 2 * NEAR + 2), 1, none));
     assert!(open(&meter, now, (0, 1, 1), 1, AuxSchema::V1));
     assert!(open(&meter, now, (0, 5, 5), 1, none));
-    // The meter is empty. One more `Open` starts and leaves it owing.
+    // The meter is empty. A near-tip `Open` still starts, leaves the meter
+    // owing, and pays that back, so the next one starts too.
+    for target in 1..=2 {
+        let reopened = open(&meter, now, (target - 1, target, target), 1, none);
+        assert!(reopened, "reopen at {target} on an empty meter waits");
+    }
+    // One more spent `Open` starts and leaves the meter owing.
     assert!(open(&meter, now, (0, 5, 5), 1, none));
     let held = open(&meter, now, (0, 1, 1), 1, none);
     assert!(!held, "spent walks keep their tokens");

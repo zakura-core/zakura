@@ -797,10 +797,8 @@ pub struct Config {
     /// On Regtest, zakurad normally commits the genesis block directly at startup
     /// (the genesis block is a known constant and there may be no peer to download
     /// it from). When this is `true`, that shortcut is skipped and genesis must be
-    /// downloaded and verified from a peer instead. This exercises the production
-    /// genesis-bootstrap path — in particular a Zakura-only node
-    /// (`p2p_stack = "zakura"`) that must fetch genesis over Zakura before native
-    /// header/body sync can advance from an empty state.
+    /// downloaded and verified from a legacy TCP peer instead. A `zakura`-only node
+    /// has no legacy peers, so with this set it never gets genesis.
     ///
     /// Defaults to `false`, so standalone Regtest nodes keep self-seeding genesis.
     ///
@@ -1358,7 +1356,7 @@ where
     /// On a dual-stack node, optionally run a legacy recovery round after a stall.
     ///
     /// The legacy downloader fetches only genesis, from legacy TCP peers.
-    /// A zakura-only node commits genesis from its native peers before this runs,
+    /// A node on a network with a bundled genesis block commits it before this runs,
     /// so the legacy downloader finds genesis in state and asks no peer.
     /// The genesis commit publishes the durable header runtime.
     /// Native Zakura owns every body apply from height 1 onward.

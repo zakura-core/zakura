@@ -1565,14 +1565,16 @@ impl StartCmd {
         info!("spawning syncer task");
         // Commit the bundled genesis block directly on Mainnet, the default Testnet, and
         // Regtest, so a fresh node never asks a peer for genesis. A configured network
-        // with its own genesis hash has no bundled block, so the syncer still fetches it.
+        // with its own genesis hash has no bundled block, so the syncer still fetches it
+        // from legacy TCP peers. A `zakura`-only node has none, so it needs `submitblock`.
         // On Regtest, the syncer then runs normally so that multi-hop block propagation
         // works: gossiped blocks that arrive out of order (e.g. only the latest tip hash
         // was gossiped) will be recovered by the syncer using block locators within
         // REGTEST_SYNC_RESTART_DELAY (2 seconds).
         //
         // `debug_skip_regtest_genesis_self_seed` opts a Regtest node out of this shortcut
-        // so it downloads genesis from a peer instead, exercising the genesis-fetch path.
+        // so it downloads genesis from a legacy TCP peer instead, exercising the
+        // genesis-fetch path.
         let skip_bundled_genesis = is_regtest && config.sync.debug_skip_regtest_genesis_self_seed;
         if let Some(genesis_block) =
             bundled_genesis_block(&config.network.network).filter(|_| !skip_bundled_genesis)

@@ -113,6 +113,14 @@ block.
    endpoint-wide spare upload estimate before they can use the shared uplink
    safely by default.
 
+The experimental `network.zakura.bpv1.proposer_source_first_push` setting
+defaults to `false`. When enabled, the pushed seeds are the source parts only,
+and one neighbour holds each stripe's parity without pushing it. A node whose
+holders all deliver then holds only source parts at `k` and skips the
+Reed–Solomon decode. Holders push about a quarter fewer bytes. In exchange,
+one withholding or late holder stalls its stripe at every node it serves until
+that node pulls the missing part or a parity part.
+
 On each neighbour's data stream, the proposer writes a `Have` with the push
 flag and then the parts it lists. The relay flag marks the pushed seeds. The
 flag travels on the same ordered stream as its parts, so it always arrives

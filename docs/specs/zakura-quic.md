@@ -1,6 +1,6 @@
 # Spec: `zakura-quic` transport
 
-Status: draft for review, 2026-12-01. Version 0.38.
+Status: draft for review, 2026-12-02. Version 0.39.
 This document is authoritative for the `zakura-quic` crate, its configuration,
 its wire behavior and its `quinn-proto` dependency policy.
 [Decision 0003](../decisions/zakura/0003-zakura-quic-transport.md) records the
@@ -103,10 +103,12 @@ Version 0.37 sets the default initial congestion window to 512 KiB so short
 BPv1 part bursts are not stalled by CUBIC's application-limited window growth
 on fresh connections; it changes CTRL-4, COMPAT-13 and §16, and §17ai lists
 each change.
-Version 0.38 replaces the per-connection memory budget with one node-wide
+Version 0.38 counts block sync's larger `Status` capacity in the default
+connection cost; it changes CTRL-26, and §17aj lists the change.
+Version 0.39 replaces the per-connection memory budget with one node-wide
 memory pool, in which receive credit follows requests and send windows
 follow the congestion window; it changes ADM-12, CTRL-26, §9.1, API-9 and
-§16, and §17aj lists each change.
+§16, and §17ak lists each change.
 
 ## 0. Conventions
 
@@ -2877,9 +2879,24 @@ Changed:
 
 ## 17aj. Changes in version 0.38
 
+Block sync's `Status` now follows header sync's cadence, at most one a
+second with a capacity of 602, so a new tip reaches peers without waiting
+for a refill. Its receive share grows by 580 × 53 B, 30,740 B per
+connection.
+
+Changed:
+
+- **CTRL-26.** An admitted connection holds 155,803,351 B at the defaults on
+  Mainnet and Testnet, and 157,896,961 B on Regtest. The default
+  `peer_memory_budget_bytes` stays 18 GiB, which covers Regtest's need for
+  102 connections (18,521,409,126 B). It still funds 108 connections at
+  Mainnet defaults.
+
+## 17ak. Changes in version 0.39
+
 `peer_memory_budget_bytes` sized every connection for worst-case windows, so
 an idle peer held as much memory as a busy one, and the budget bounded only
-QUIC flow-control credit. Version 0.38 replaces it with one node-wide
+QUIC flow-control credit. Version 0.39 replaces it with one node-wide
 `[memory]` budget and a lease pool. An idle peer holds only its bases,
 receive credit follows the node's requests, and send windows follow the
 congestion window.

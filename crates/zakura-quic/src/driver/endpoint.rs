@@ -314,6 +314,7 @@ impl<F: SocketFactory> EndpointTask<F> {
         let limits = CurrentLimits {
             receive_window: u64::from(config.receive_window_bytes),
             send_window: config.send_window_bytes,
+            unsent_low_watermark: config.unsent_low_watermark_bytes,
             max_bidi_streams: u64::from(self.shared.max_bidi_streams),
         };
         zakura_rt::task::spawn_named(

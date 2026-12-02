@@ -92,6 +92,9 @@ pub struct QuicConfig {
     pub receive_window_bytes: u32,
     /// Connection send window in bytes (CTRL-7).
     pub send_window_bytes: u64,
+    /// Most stream bytes quinn-proto may hold beyond the congestion window,
+    /// in bytes; unset keeps the static `send_window_bytes` (CTRL-42).
+    pub unsent_low_watermark_bytes: Option<u64>,
     /// Negotiate the ACK-frequency extension (CTRL-9, WIRE-9).
     pub ack_frequency: bool,
     /// Connection idle timeout in seconds (CTRL-10).
@@ -135,6 +138,7 @@ impl Default for QuicConfig {
             stream_receive_window_bytes: 16 * MIB as u32,
             receive_window_bytes: 32 * MIB as u32,
             send_window_bytes: 32 * MIB,
+            unsent_low_watermark_bytes: None,
             ack_frequency: false,
             idle_timeout_secs: 150,
             keep_alive_interval_secs: 10,
@@ -219,6 +223,14 @@ impl QuicConfig {
             GIB,
         )?;
         check("send_window_bytes", self.send_window_bytes, 64 * KIB, GIB)?;
+        if let Some(lowat) = self.unsent_low_watermark_bytes {
+            check(
+                "unsent_low_watermark_bytes",
+                lowat,
+                16 * KIB,
+                self.send_window_bytes,
+            )?;
+        }
         check("idle_timeout_secs", self.idle_timeout_secs, 30, 600)?;
         check(
             "keep_alive_interval_secs",
@@ -610,6 +622,29 @@ mod tests {
             ..QuicConfig::default()
         };
         assert_eq!(config.validate().unwrap_err().key, "min_window_bytes");
+
+        // CTRL-42: at least 16 KiB and at most the send window.
+        for (lowat, valid) in [
+            (16 * KIB - 1, false),
+            (16 * KIB, true),
+            (32 * MIB, true),
+            (32 * MIB + 1, false),
+        ] {
+            let config = QuicConfig {
+                unsent_low_watermark_bytes: Some(lowat),
+                ..QuicConfig::default()
+            };
+            assert_eq!(config.validate().is_ok(), valid, "{lowat}");
+        }
+        let config = QuicConfig {
+            send_window_bytes: 64 * KIB,
+            unsent_low_watermark_bytes: Some(128 * KIB),
+            ..QuicConfig::default()
+        };
+        assert_eq!(
+            config.validate().unwrap_err().key,
+            "unsent_low_watermark_bytes"
+        );
     }
 
     #[test]
@@ -629,6 +664,11 @@ mod tests {
         assert_eq!(floor.min_window_bytes, Some(256 * KIB));
         floor.validate().unwrap();
         assert_eq!(QuicConfig::default().min_window_bytes, None);
+
+        let gate: QuicConfig = toml::from_str("unsent_low_watermark_bytes = 196608\n").unwrap();
+        assert_eq!(gate.unsent_low_watermark_bytes, Some(192 * KIB));
+        gate.validate().unwrap();
+        assert_eq!(QuicConfig::default().unsent_low_watermark_bytes, None);
 
         assert!(toml::from_str::<QuicConfig>("transport = \"iroh\"\n").is_err());
         // Keys removed with multipath and BBR refuse to parse (SPEC §17d).

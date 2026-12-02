@@ -43,6 +43,9 @@ const MAX_TRANSMITS_PER_WAKEUP: usize = 20;
 const MAX_INPUTS_PER_WAKEUP: usize = 64;
 /// The shortest gap between two warnings about failed sends.
 const SEND_WARNING_INTERVAL: Duration = Duration::from_secs(60);
+/// The longest a small receive-window grow waits for others to join it
+/// (API-10).
+const CREDIT_FLUSH_DELAY: Duration = Duration::from_millis(10);
 
 /// The driver's clock: `zakura-rt`'s monotonic clock, which is tokio's in
 /// production, so paused-time tests drive quinn-proto, and virtual inside a
@@ -210,6 +213,11 @@ struct ConnTask<S: UdpIo> {
     /// a release that arrives before its hold from being lost.
     credit_held: u64,
     credit_released: u64,
+    /// The receive window quinn-proto last got. It trails the target while a
+    /// small grow waits for `credit_flush_at` (API-10).
+    applied_receive_window: u64,
+    /// When a waiting grow goes to quinn-proto even if it stays small.
+    credit_flush_at: Option<Instant>,
     /// When the load snapshot was last published, and whether it is stale.
     load_published: Option<Instant>,
     load_stale: bool,
@@ -297,6 +305,8 @@ pub(crate) async fn run<S: UdpIo>(params: ConnTaskParams<S>) {
         limits,
         credit_held: 0,
         credit_released: 0,
+        applied_receive_window: limits.receive_window,
+        credit_flush_at: None,
         load_published: None,
         load_stale: false,
         last_send_warning: None,
@@ -374,13 +384,7 @@ pub(crate) async fn run<S: UdpIo>(params: ConnTaskParams<S>) {
             Some(_) => {}
             None => publish_deadline = None,
         }
-        match task
-            .conn
-            .poll_timeout()
-            .into_iter()
-            .chain(closing_deadline)
-            .min()
-        {
+        match task.wakeup_deadline(closing_deadline) {
             Some(deadline) if timer_deadline != Some(deadline) => {
                 timer
                     .as_mut()
@@ -444,7 +448,8 @@ pub(crate) async fn run<S: UdpIo>(params: ConnTaskParams<S>) {
                 task.conn.local_address_changed();
             }
             Ok(()) = socket_generation.changed() => {}
-            // The next drive adds the released credit back (API-10).
+            // The next drive adds the released credit back, at once or by
+            // `credit_flush_at` (API-10).
             () = credit.credit_released() => {}
             _ = sampler.tick() => task.sample(),
             () = &mut publish, if publish_deadline.is_some() => publish_deadline = None,
@@ -998,7 +1003,7 @@ impl<S: UdpIo> ConnTask<S> {
     fn set_limits(&mut self, limits: ConnLimits) {
         if let Some(bytes) = limits.receive_window {
             self.limits.receive_window = bytes;
-            self.apply_receive_window();
+            self.apply_receive_window(true);
         }
         if let Some(bytes) = limits.send_window {
             self.conn.set_send_window(bytes);
@@ -1016,16 +1021,17 @@ impl<S: UdpIo> ConnTask<S> {
     ///
     /// quinn-proto counts a shrink as debt that later reads pay before they
     /// grant the peer more credit, so the bytes the reader takes next return
-    /// no credit until the hold drops. A grow grants the released credit at
-    /// once.
+    /// no credit until the hold drops. A grow grants the released credit, at
+    /// once or when `credit_flush_at` passes.
     fn update_credit(&mut self, hold: u64) {
         let released = self.shared.take_released_credit();
-        if hold == 0 && released == 0 {
+        let flush_due = self.credit_flush_at.is_some_and(|at| now() >= at);
+        if hold == 0 && released == 0 && !flush_due {
             return;
         }
         self.credit_held = self.credit_held.saturating_add(hold);
         self.credit_released = self.credit_released.saturating_add(released);
-        self.apply_receive_window();
+        self.apply_receive_window(flush_due);
     }
 
     /// The credit that live holds keep from the peer.
@@ -1033,13 +1039,43 @@ impl<S: UdpIo> ConnTask<S> {
         self.credit_held.saturating_sub(self.credit_released)
     }
 
-    fn apply_receive_window(&mut self) {
-        let window = self
-            .limits
-            .receive_window
-            .saturating_sub(self.outstanding_credit());
+    /// Gives quinn-proto the receive window less the outstanding credit.
+    ///
+    /// quinn-proto queues a MAX_DATA frame for every grow, and a hold is
+    /// released once per frame read, so granting each release at once costs
+    /// the peer a packet per frame. A shrink applies at once, which keeps
+    /// the hold bound. A grow applies at once when `force` is set, when it
+    /// reaches an eighth of the window (quinn-proto's own rule for read
+    /// credit), or when the window quinn-proto has is down to half.
+    /// Otherwise it waits up to [`CREDIT_FLUSH_DELAY`] for more releases.
+    fn apply_receive_window(&mut self, force: bool) {
+        let window = self.limits.receive_window;
+        let target = window.saturating_sub(self.outstanding_credit());
+        let applied = self.applied_receive_window;
+        let grow_due =
+            target.saturating_sub(applied) >= (window / 8).max(1) || applied <= window / 2;
+        if target > applied && !force && !grow_due {
+            self.credit_flush_at
+                .get_or_insert_with(|| now() + CREDIT_FLUSH_DELAY);
+            return;
+        }
+        self.credit_flush_at = None;
+        if target != applied {
+            self.conn
+                .set_receive_window(VarInt::from_u64(target).unwrap_or(VarInt::MAX));
+            self.applied_receive_window = target;
+        }
+    }
+
+    /// The task's next timer: quinn-proto's, the drain cap, or a waiting
+    /// receive-window grow.
+    fn wakeup_deadline(&mut self, closing_deadline: Option<Instant>) -> Option<Instant> {
         self.conn
-            .set_receive_window(VarInt::from_u64(window).unwrap_or(VarInt::MAX));
+            .poll_timeout()
+            .into_iter()
+            .chain(closing_deadline)
+            .chain(self.credit_flush_at)
+            .min()
     }
 
     fn stop(&mut self, id: StreamId, code: VarInt) {
@@ -1470,6 +1506,8 @@ mod tests {
             limits,
             credit_held: 0,
             credit_released: 0,
+            applied_receive_window: limits.receive_window,
+            credit_flush_at: None,
             load_published: None,
             load_stale: false,
             last_send_warning: None,
@@ -1604,6 +1642,7 @@ mod tests {
             server_transport.congestion_controller_factory(Arc::new(cubic));
             let (client, mut task) = client_task_with(client_transport);
             task.limits.receive_window = WINDOW;
+            task.applied_receive_window = WINDOW;
             let mut pair = Self {
                 client,
                 task,
@@ -1867,6 +1906,81 @@ mod tests {
         assert_eq!(task.outstanding_credit(), 0);
         task.update_credit(25);
         assert_eq!(task.outstanding_credit(), 0);
+    }
+
+    /// API-10: a hold released once per frame read must not cost the peer
+    /// a MAX_DATA frame per release. Small grows wait for the flush timer,
+    /// which the task's wakeup deadline includes, and then go out together.
+    #[tokio::test(start_paused = true)]
+    async fn small_credit_releases_coalesce_max_data_until_the_flush_timer() {
+        const FRAME: u64 = 256;
+        let mut pair = CreditPair::connected();
+        assert_eq!(pair.fill(), WINDOW);
+        let _ = pair.task.conn.streams().accept(Dir::Bi).unwrap();
+        let max_data = |pair: &CreditPair| pair.task.conn.stats().frame_tx.max_data;
+        let before = max_data(&pair);
+
+        // A reader that holds each frame until the next one arrives.
+        let cycles = 64;
+        for _ in 0..cycles {
+            pair.task.update_credit(FRAME);
+            assert_eq!(pair.read_direct(FRAME), FRAME);
+            pair.task.shared.release_credit(FRAME);
+            pair.task.update_credit(0);
+            pair.pump();
+            pair.fill();
+        }
+        // quinn-proto's own rule grants the read bytes once they reach an
+        // eighth of the window: 64 × 256 B is two such grants.
+        let during = max_data(&pair) - before;
+        assert!(
+            during <= 2,
+            "{during} MAX_DATA frames for {cycles} releases"
+        );
+        assert_eq!(pair.task.outstanding_credit(), 0);
+        assert!(pair.task.applied_receive_window < WINDOW);
+        let flush_at = pair.task.credit_flush_at.expect("a small grow waits");
+        assert!(pair
+            .task
+            .wakeup_deadline(None)
+            .is_some_and(|at| at <= flush_at));
+
+        // The timer grants the rest in one frame.
+        zakura_rt::time::sleep(CREDIT_FLUSH_DELAY).await;
+        pair.task.update_credit(0);
+        assert_eq!(pair.task.applied_receive_window, WINDOW);
+        assert_eq!(pair.task.credit_flush_at, None);
+        pair.pump();
+        assert!(max_data(&pair) - before > during);
+    }
+
+    /// API-10: a grow waits only while it is small and the peer keeps at
+    /// least half the window. A shrink and an explicit limit apply at once.
+    #[tokio::test]
+    async fn large_grows_and_shrinks_reach_quinn_at_once() {
+        let mut task = task();
+        task.limits.receive_window = 1024;
+        task.applied_receive_window = 1024;
+        // A hold applies at once.
+        task.update_credit(600);
+        assert_eq!(task.applied_receive_window, 424);
+        // At or below half the window, any grow applies at once.
+        task.shared.release_credit(10);
+        task.update_credit(0);
+        assert_eq!(task.applied_receive_window, 434);
+        // An eighth of the window applies at once.
+        task.shared.release_credit(128);
+        task.update_credit(0);
+        assert_eq!(task.applied_receive_window, 562);
+        // Less waits.
+        task.shared.release_credit(127);
+        task.update_credit(0);
+        assert_eq!(task.applied_receive_window, 562);
+        assert!(task.credit_flush_at.is_some());
+        // A new limit applies at once, the waiting grow included.
+        task.set_limits(ConnLimits::default().with_receive_window(2048));
+        assert_eq!(task.applied_receive_window, 2048 - 335);
+        assert_eq!(task.credit_flush_at, None);
     }
 
     /// ADM-13: closing stops every receive half that may buffer data, the

@@ -1,6 +1,6 @@
 # Spec: `zakura-quic` transport
 
-Status: draft for review, 2026-12-02. Version 0.40.
+Status: draft for review, 2026-12-02. Version 0.41.
 This document is authoritative for the `zakura-quic` crate, its configuration,
 its wire behavior and its `quinn-proto` dependency policy.
 [Decision 0003](../decisions/zakura/0003-zakura-quic-transport.md) records the
@@ -113,6 +113,9 @@ and §17ak lists each change.
 Version 0.40 has `zakura-network` set each service stream's priority, so BPv1
 goes ahead of bulk transfer queued on the same connection; it changes CTRL-40,
 API-5 and §16, and §17al lists each change.
+Version 0.41 batches small receive-window grows, so a reader that releases a
+credit hold per frame no longer costs the peer a MAX_DATA packet per frame; it
+changes API-10 and §16, and §17am lists each change.
 
 ## 0. Conventions
 
@@ -1490,8 +1493,15 @@ The public surface of `zakura-quic`. Changing it is a semver change of the crate
     a hold reach the task after its bytes were read, which can over-grant by
     at most the stream's read-ahead (4 KiB) per stream.
   - Dropping a `CreditHold` adds its bytes to a per-connection counter and
-    wakes the task only when the counter leaves zero. The task grows the
-    window by the released total once per drive loop.
+    wakes the task only when the counter leaves zero. The task takes the
+    released total once per drive loop.
+  - `quinn-proto` queues a MAX_DATA frame for every grow. The task gives it a
+    grow at once only when the grow reaches an eighth of the window, which
+    is `quinn-proto`'s own rule for read credit, or when the window
+    `quinn-proto` has is at or below half. A smaller grow waits up to 10 ms
+    (`CREDIT_FLUSH_DELAY`) for more releases, and the task's timer covers the
+    wait. A shrink and a `set_limits` window apply at once. **Changed in
+    0.41.**
   - A shrink below the bytes already granted becomes `quinn-proto` debt that
     later reads repay first, so the peer never gains credit while a hold
     covers it.
@@ -1785,7 +1795,7 @@ this release tolerates, and keep each hard change explicit.
 | A stopped stream returns its credit; a cancelled `accept_bi` hands its stream to the next call | DRV-9, DRV-10 |
 | `SendStream::stopped` resolves with the peer's code when the peer stops the stream, and with the close reason when the connection closes | API-5, DRV-9 |
 | Raising the stream limit admits a blocked opener; the load snapshot reports delivered bytes, open streams and the path; the final sample names the local close cause | API-9, OBS-3 |
-| A shrink below granted credit becomes debt that reads repay before a new grant (pins `quinn-proto`); a greedy sender's delivered minus released bytes never exceed the window under random holds, reads and releases; releasing a hold unblocks a sender stuck on `DATA_BLOCKED` | API-10 |
+| A shrink below granted credit becomes debt that reads repay before a new grant (pins `quinn-proto`); a greedy sender's delivered minus released bytes never exceed the window under random holds, reads and releases; releasing a hold unblocks a sender stuck on `DATA_BLOCKED`; per-frame releases send no MAX_DATA until the grows reach an eighth of the window or the 10 ms timer, and a shrink or a new limit applies at once | API-10 |
 | Admission ordering, refuse, ignore, retry, timeout | ADM-1–ADM-7, SEC-3, SEC-4 |
 | Inbound connections and handshakes stop at their share while dials still get the reserved quarter | ADM-3 |
 | The endpoint counts pending handshakes under the acceptor's `pending_group` | ADM-1, ADM-7, API-3 |
@@ -2856,3 +2866,22 @@ Changed:
 - **API-5.** `SendStream::priority` returns the priority the handle last set.
 - **§16.** Tests for the declared order and for the priority of an admitted
   stream.
+
+## 17am. Changes in version 0.41
+
+`zakura-network` holds the receive credit of each frame it admits until the
+service handles the frame, so each frame read ends with one release. The
+connection task grew `quinn-proto`'s receive window on every drive loop that
+saw a release. `quinn-proto` 0.11 queues a MAX_DATA frame for every grow, so
+the receiver sent up to one ack-eliciting packet per frame it read. On the
+80-node 8 MB fleet trials of 2026-11-30, the fleet sent 104k–267k `Have`
+frames per block, and a block's T90 latency followed its `Have` count
+(r = 0.80–0.89).
+
+Changed:
+
+- **API-10.** A grow smaller than an eighth of the window waits up to 10 ms
+  for more releases, unless `quinn-proto`'s window is down to half. Shrinks
+  still apply at once, so the hold bound is unchanged.
+- **§16.** Tests that per-frame releases coalesce into one MAX_DATA frame at
+  the timer, and that large grows, shrinks and new limits apply at once.

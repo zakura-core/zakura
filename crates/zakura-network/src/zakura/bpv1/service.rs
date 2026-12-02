@@ -51,7 +51,7 @@ use super::{
     profile::{Coding, Profile, W2_PROFILE_ID},
     proposer::{
         compute_body_identity, PreparedCommitment, ProposerConfig, ProposerEvent, ProposerInput,
-        ProposerOutput, ProposerState, SeedDeal, TemplateId, MAX_PREPARED_ENCODINGS,
+        ProposerOutput, ProposerState, SeedDeal, TemplateId, TemplatePaths,
     },
     pull_trace::{is_sampled_part, PullOutcome, PullTraceRecord},
     route::{
@@ -175,24 +175,6 @@ struct SharedNode {
     /// In-flight encodes that other templates can join, keyed by
     /// body identity.
     encodes: Mutex<HashMap<[u8; 32], EncodeResults>>,
-    /// The Merkle paths of recently prepared template bodies, oldest first.
-    template_paths: Mutex<VecDeque<TemplatePaths>>,
-}
-
-/// What a solve of a prepared template body reuses instead of hashing the
-/// body again.
-#[derive(Clone, Debug)]
-struct TemplatePaths {
-    /// The `C` that every template over this body commits.
-    commitment_hash: [u8; 32],
-    /// The body's [`compute_body_identity`].
-    body_identity: [u8; 32],
-    /// The body's transaction count, including the coinbase.
-    tx_count: u32,
-    /// Index-0 txid Merkle siblings, which hold for every coinbase.
-    txid_siblings: Vec<[u8; 32]>,
-    /// Index-0 auth-data Merkle siblings, which hold for every coinbase.
-    auth_siblings: Vec<[u8; 32]>,
 }
 
 impl fmt::Debug for SharedNode {
@@ -222,43 +204,6 @@ impl SharedNode {
         lock(&self.sessions)
     }
 
-    /// Records the Merkle paths of a prepared template body whose
-    /// transactions after the coinbase have the IDs `after_coinbase`, unless a
-    /// template over the same body recorded them.
-    fn remember_template_paths(
-        &self,
-        commitment_hash: [u8; 32],
-        body_identity: [u8; 32],
-        tx_count: u32,
-        after_coinbase: &[UnminedTxId],
-    ) {
-        let known = |cache: &VecDeque<TemplatePaths>| {
-            cache
-                .iter()
-                .any(|paths| paths.commitment_hash == commitment_hash)
-        };
-        if known(&lock(&self.template_paths)) {
-            return;
-        }
-        // A large body has thousands of leaves, so the paths build unlocked.
-        let (txid_siblings, auth_siblings) = template_paths(after_coinbase);
-        let mut cache = lock(&self.template_paths);
-        if known(&cache) {
-            return;
-        }
-        // The proposer keeps this many encodings, so older paths serve no solve.
-        if cache.len() >= MAX_PREPARED_ENCODINGS {
-            cache.pop_front();
-        }
-        cache.push_back(TemplatePaths {
-            commitment_hash,
-            body_identity,
-            tx_count,
-            txid_siblings,
-            auth_siblings,
-        });
-    }
-
     /// Returns the coinbase Merkle paths and body identity of `block` from the
     /// prepared template body its coinbase commits to.
     ///
@@ -272,10 +217,10 @@ impl SharedNode {
         commitment_hash: [u8; 32],
         tx_count: u32,
     ) -> Option<(CoinbasePaths, [u8; 32])> {
-        let paths = lock(&self.template_paths)
-            .iter()
-            .find(|paths| paths.commitment_hash == commitment_hash && paths.tx_count == tx_count)?
-            .clone();
+        let (body_identity, paths) = self
+            .lock_proposer()
+            .prepared_paths(commitment_hash, tx_count)
+            .map(|(body_identity, paths)| (body_identity, paths.clone()))?;
         let coinbase = block.transactions.first()?;
         check_txid_path(&block.header, coinbase, &paths.txid_siblings).ok()?;
         let coinbase = coinbase.zcash_serialize_to_vec().ok()?;
@@ -285,7 +230,7 @@ impl SharedNode {
                 txid_siblings: paths.txid_siblings,
                 auth_siblings: paths.auth_siblings,
             },
-            paths.body_identity,
+            body_identity,
         ))
     }
 
@@ -955,8 +900,9 @@ impl Bpv1Handle {
     /// whose transactions after the coinbase have the IDs `after_coinbase` and
     /// serialize to `body_after_coinbase`.
     ///
-    /// It also records the body's Merkle paths, so a solve of the template
-    /// skips hashing its transactions.
+    /// A template whose body is already encoding waits for that encode
+    /// instead of starting another. The encoding keeps the body's Merkle
+    /// paths, so a solve of the template skips hashing its transactions.
     pub(crate) fn prepare_commitment(
         &self,
         light_client_root: [u8; 32],
@@ -977,31 +923,6 @@ impl Bpv1Handle {
         // The coinbase is the one transaction outside the body.
         let tx_count = u32::try_from(after_coinbase.len().saturating_add(1)).ok()?;
         let body_identity = compute_body_identity(tx_count, body_after_coinbase);
-        let commitment = self.encode_template(
-            light_client_root,
-            tx_count,
-            body_identity,
-            body_after_coinbase,
-        )?;
-        self.node.remember_template_paths(
-            commitment.commitment_hash,
-            body_identity,
-            tx_count,
-            after_coinbase,
-        );
-        Some(commitment)
-    }
-
-    /// Returns the commitment for a template over the body `body_identity`.
-    /// A template whose body is already encoding
-    /// waits for that encode instead of starting another.
-    fn encode_template(
-        &self,
-        light_client_root: [u8; 32],
-        tx_count: u32,
-        body_identity: [u8; 32],
-        body_after_coinbase: &[u8],
-    ) -> Option<PreparedCommitment> {
         let template_id = TemplateId(self.node.next_template_id.fetch_add(1, Ordering::AcqRel));
 
         // Lock this call's results before the proposer step, so a template
@@ -1047,9 +968,19 @@ impl Bpv1Handle {
                 ProposerOutput::StartEncode { work_id, .. } => {
                     let encoded = encode_body(&self.node.profile, body_after_coinbase, tx_count);
                     let done_step = encoded.ok().map(|encoded| {
-                        self.node
-                            .lock_proposer()
-                            .step(ProposerInput::EncodeDone { work_id, encoded })
+                        // A large body has thousands of leaves, so the paths
+                        // build before the proposer lock.
+                        let (txid_siblings, auth_siblings) = template_paths(after_coinbase);
+                        let paths = TemplatePaths {
+                            tx_count,
+                            txid_siblings,
+                            auth_siblings,
+                        };
+                        self.node.lock_proposer().step(ProposerInput::EncodeDone {
+                            work_id,
+                            encoded,
+                            paths,
+                        })
                     });
                     lock(&self.node.encodes).remove(&body_identity);
                     // A failed encode leaves the results empty, so joined
@@ -1184,7 +1115,6 @@ impl Bpv1Service {
             shutdown,
             next_template_id: AtomicU64::new(1),
             encodes: Mutex::new(HashMap::new()),
-            template_paths: Mutex::new(VecDeque::new()),
         });
 
         let driver_node = Arc::clone(&node);

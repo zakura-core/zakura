@@ -2311,7 +2311,7 @@ async fn retained_path_leases_are_exact_bounded_session_scoped_and_expiring() {
                 ),
             )
             .expect("an absent target is a normal outcome"),
-        RetainedPathLeaseOutcome::TargetNotRetained
+        RetainedPathLeaseOutcome::TargetNotRetained { walked: 0 }
     );
     assert_eq!(
         reader
@@ -2326,7 +2326,7 @@ async fn retained_path_leases_are_exact_bounded_session_scoped_and_expiring() {
                 ),
             )
             .expect("a disjoint locator is a normal outcome"),
-        RetainedPathLeaseOutcome::NoLocatorIntersection
+        RetainedPathLeaseOutcome::NoLocatorIntersection { walked: 1 }
     );
     let RetainedPathLeaseOutcome::Acquired(target_intersection) = reader
         .acquire_retained_path(
@@ -2584,7 +2584,7 @@ async fn retained_path_serves_a_bounded_finalized_range_below_the_header_frontie
         reader
             .acquire_retained_path(above_owner, 11, target.hash, &[path[2].hash], scope)
             .expect("the locator lookup is coherent"),
-        RetainedPathLeaseOutcome::NoLocatorIntersection
+        RetainedPathLeaseOutcome::NoLocatorIntersection { .. }
     ));
 
     // An unknown target stays unservable.
@@ -2598,7 +2598,7 @@ async fn retained_path_serves_a_bounded_finalized_range_below_the_header_frontie
         reader
             .acquire_retained_path(unknown_owner, 11, unknown, &[genesis.hash], unknown_scope)
             .expect("the unknown target lookup is coherent"),
-        RetainedPathLeaseOutcome::TargetNotRetained
+        RetainedPathLeaseOutcome::TargetNotRetained { walked: 0 }
     ));
 }
 
@@ -2838,7 +2838,7 @@ fn retained_path_lookup_stops_at_the_locator_outside_commit_locks() {
                 scope,
             )
             .unwrap(),
-        RetainedPathLeaseOutcome::HistoryPruned
+        RetainedPathLeaseOutcome::HistoryPruned { .. }
     ));
 }
 
@@ -3051,7 +3051,7 @@ fn retained_path_rejects_a_target_pruned_before_lease_commit_or_page_capture() {
         position: cursor.position,
         retained_path: cursor.retained_path.clone(),
         capacity,
-        walked: 0,
+        walked: 1,
     };
 
     let mut parent = path[2].clone();
@@ -3100,7 +3100,7 @@ fn retained_path_rejects_a_target_pruned_before_lease_commit_or_page_capture() {
                 cached_scope
             )
             .unwrap(),
-        RetainedPathLeaseOutcome::TargetNotRetained,
+        RetainedPathLeaseOutcome::TargetNotRetained { walked: 0 },
         "a cached path must not resurrect a branch removed by finality"
     );
     assert!(runtime.store.header_node(target.hash).unwrap().is_none());
@@ -3139,7 +3139,7 @@ fn retained_path_rejects_a_target_pruned_before_lease_commit_or_page_capture() {
     );
     assert!(matches!(
         reader.commit_path_lease(reservation, pending).unwrap(),
-        RetainedPathLeaseOutcome::TargetNotRetained
+        RetainedPathLeaseOutcome::TargetNotRetained { walked: 1 }
     ));
     let leases = runtime.leases.lock().unwrap();
     assert!(!leases.reservations.contains_key(&pending_source));
@@ -3687,11 +3687,14 @@ async fn retained_path_requests_have_identical_rules_across_finality() {
         };
         assert!(page.headers.is_empty());
         assert!(page.complete);
+        // Storage walks only retained ancestry: down to the finalized root from
+        // a target above it, and none from a finalized target.
+        let walked = if finalized_count == 1 { 2 } else { 0 };
         assert_eq!(
             reader
                 .acquire_retained_path(owner, 1, target.hash, &[path[4].hash], scope)
                 .unwrap(),
-            RetainedPathLeaseOutcome::NoLocatorIntersection
+            RetainedPathLeaseOutcome::NoLocatorIntersection { walked }
         );
     }
 }

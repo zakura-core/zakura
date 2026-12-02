@@ -386,9 +386,11 @@ impl ResultIdentity {
                     refusal.expect("the adapter classifies each refusal it makes"),
                 ),
                 AcquirePathReply::Busy => ResultIdentity::Busy,
-                AcquirePathReply::TargetNotRetained => ResultIdentity::TargetNotRetained,
-                AcquirePathReply::NoLocatorIntersection => ResultIdentity::NoLocatorIntersection,
-                AcquirePathReply::HistoryPruned => ResultIdentity::HistoryPruned,
+                AcquirePathReply::TargetNotRetained { .. } => ResultIdentity::TargetNotRetained,
+                AcquirePathReply::NoLocatorIntersection { .. } => {
+                    ResultIdentity::NoLocatorIntersection
+                }
+                AcquirePathReply::HistoryPruned { .. } => ResultIdentity::HistoryPruned,
             },
             HeaderReply::ReadHeaderPath(Ok(ReadPathReply::Page(page))) => {
                 // A page holds at most `MAX_HEADER_SYNC_HEIGHT_RANGE` headers.

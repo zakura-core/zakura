@@ -4238,7 +4238,7 @@ fn queue_seeds_takes_stripes_in_turn_for_any_stripe_count() {
         assert_eq!(coding.stripes, stripes, "{body_bytes} bytes");
         let stripe = |index: u32| coding.split_index(index).unwrap().0;
         let peers: Vec<NodeId> = (2..5).map(node_id).collect();
-        let plan = seed_plan(&coding, local, &peers, &PeerPaths::new(), false);
+        let plan = seed_plan(&coding, local, &peers, &PeerPaths::new(), false, false);
         let outputs = queue_seeds(block::Hash([0x5A; 32]), &coding, &plan, &encoded.parts);
         let mut multi_stripe = 0u32;
         for (output, (peer, planned)) in outputs.iter().zip(by_peer(&plan.covering)) {

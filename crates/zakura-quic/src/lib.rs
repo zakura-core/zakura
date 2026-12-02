@@ -45,6 +45,7 @@ pub use tls::TlsConfigError;
 mod config;
 mod congestion;
 mod conn;
+mod cubic;
 mod driver;
 mod endpoint;
 mod error;

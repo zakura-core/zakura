@@ -1,0 +1,476 @@
+//! CUBIC congestion control per RFC 9438 (CTRL-3).
+//!
+//! `quinn-proto` 0.11's `Cubic` measures the congestion-avoidance epoch from
+//! the last congestion event in wall-clock time. Zakura's connections sit
+//! idle for seconds between blocks, so by the next burst that epoch has run
+//! far past `K` and every ACK adds a full datagram to the window: the window
+//! doubles each round trip inside congestion avoidance until the burst loses
+//! packets again. RFC 9438 §5.8 says the epoch must exclude time the sender
+//! was application-limited, and §4.2 caps growth at half the window per
+//! round trip. This controller does both. QP-4 forbids a fork, so it lives
+//! here and plugs into `quinn-proto`'s `Controller` trait.
+
+use std::{
+    any::Any,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use quinn_proto::{
+    congestion::{Controller, ControllerFactory, ControllerMetrics},
+    RttEstimator,
+};
+
+/// Multiplicative window decrease factor (RFC 9438 §4.6).
+const BETA_CUBIC: f64 = 0.7;
+
+/// Cubic scaling constant, in segments per second cubed (RFC 9438 §4.2).
+const C_CUBIC: f64 = 0.4;
+
+/// Reno-friendly additive increase while `W_est < W_max` (RFC 9438 §4.3).
+const ALPHA_CUBIC: f64 = 3.0 * (1.0 - BETA_CUBIC) / (1.0 + BETA_CUBIC);
+
+/// The most the target window may exceed the current one, as a fraction of
+/// it, so the window grows at most 1.5× per round trip (RFC 9438 §4.2).
+const MAX_TARGET_GROWTH: f64 = 1.5;
+
+/// Builds [`Cubic`] controllers.
+#[derive(Clone, Debug)]
+pub(crate) struct CubicConfig {
+    /// Congestion window a new connection starts with (CTRL-4).
+    pub(crate) initial_window: u64,
+    /// Floor for loss reductions, if set (CTRL-41). Persistent
+    /// congestion still drops to two datagrams (RFC 9002 §7.6.2).
+    pub(crate) min_window: Option<u64>,
+}
+
+impl ControllerFactory for CubicConfig {
+    fn build(self: Arc<Self>, _now: Instant, current_mtu: u16) -> Box<dyn Controller> {
+        Box::new(Cubic::new(self, current_mtu))
+    }
+}
+
+/// An RFC 9438 CUBIC controller whose epoch excludes idle time.
+#[derive(Clone, Debug)]
+pub(crate) struct Cubic {
+    config: Arc<CubicConfig>,
+    /// Bytes that may be in flight.
+    window: u64,
+    /// Slow start runs while the window is below this.
+    ssthresh: u64,
+    /// When the current recovery period began. ACKs and losses of packets sent
+    /// before it don't change the window.
+    recovery_start: Option<Instant>,
+    /// Start of the congestion-avoidance epoch, moved forward by each idle
+    /// period so the epoch counts only time spent sending.
+    epoch_start: Option<Instant>,
+    /// Time of the last congestion-controlled ACK.
+    last_ack: Option<Instant>,
+    /// Time when ACK processing first found the path drained.
+    idle_since: Option<Instant>,
+    /// Window before the last reduction, in bytes.
+    w_max: f64,
+    /// Seconds the cubic function takes to grow back to `w_max`.
+    k: f64,
+    /// The Reno-friendly window estimate, in bytes (RFC 9438 §4.3).
+    w_est: f64,
+    /// Window growth owed but not yet applied, in bytes.
+    pending_increase: f64,
+    current_mtu: u64,
+}
+
+impl Cubic {
+    fn new(config: Arc<CubicConfig>, current_mtu: u16) -> Self {
+        Self {
+            window: config.initial_window,
+            ssthresh: u64::MAX,
+            recovery_start: None,
+            epoch_start: None,
+            last_ack: None,
+            idle_since: None,
+            w_max: 0.0,
+            k: 0.0,
+            w_est: 0.0,
+            pending_increase: 0.0,
+            current_mtu: u64::from(current_mtu),
+            config,
+        }
+    }
+
+    /// The smallest window RFC 9002 allows.
+    fn minimum_window(&self) -> u64 {
+        2 * self.current_mtu
+    }
+
+    /// Floor for a non-persistent loss reduction.
+    fn loss_floor(&self) -> u64 {
+        self.config
+            .min_window
+            .unwrap_or(0)
+            .max(self.minimum_window())
+    }
+
+    fn in_recovery(&self, sent: Instant) -> bool {
+        self.recovery_start.is_some_and(|start| sent <= start)
+    }
+
+    /// `W_cubic(t)` in bytes for `t` seconds into the epoch (RFC 9438 §4.2).
+    fn w_cubic(&self, t: f64) -> f64 {
+        C_CUBIC * (t - self.k).powi(3) * self.mss() + self.w_max
+    }
+
+    fn mss(&self) -> f64 {
+        // Datagram sizes fit in 16 bits, well inside f64's exact range.
+        self.current_mtu as f64
+    }
+
+    /// Starts a congestion-avoidance epoch at `now` (RFC 9438 §4.2, §4.8).
+    fn start_epoch(&mut self, now: Instant) {
+        // Windows stay far below 2^53 bytes, where f64 holds every integer.
+        let window = self.window as f64;
+        self.epoch_start = Some(now);
+        self.w_est = window;
+        self.pending_increase = 0.0;
+        if window < self.w_max {
+            self.k = ((self.w_max - window) / self.mss() / C_CUBIC).cbrt();
+        } else {
+            self.w_max = window;
+            self.k = 0.0;
+        }
+    }
+
+    /// Handles `bytes` ACKed at `now` from packets sent at `sent`, with `rtt`
+    /// the smoothed round-trip time.
+    fn ack(&mut self, now: Instant, sent: Instant, bytes: u64, app_limited: bool, rtt: Duration) {
+        let last_ack = self.last_ack.replace(now);
+        let drained = self.idle_since.take();
+        // An application-limited ACK earns no epoch time. For a busy sender,
+        // exclude only the interval between draining the path and sending again.
+        let pause = if app_limited {
+            last_ack.map(|last| now.saturating_duration_since(last))
+        } else {
+            drained.map(|idle| sent.saturating_duration_since(idle))
+        };
+        if let (Some(start), Some(pause)) = (&mut self.epoch_start, pause) {
+            *start += pause.min(now.saturating_duration_since(*start));
+        }
+        if app_limited || self.in_recovery(sent) {
+            return;
+        }
+        if self.window < self.ssthresh {
+            self.window = self.window.saturating_add(bytes);
+        } else {
+            self.congestion_avoidance(now, bytes, rtt);
+        }
+    }
+
+    fn congestion_avoidance(&mut self, now: Instant, bytes: u64, rtt: Duration) {
+        let epoch_start = match self.epoch_start {
+            Some(start) => start,
+            None => {
+                self.start_epoch(now);
+                now
+            }
+        };
+        // Windows and ACKed byte counts stay far below 2^53.
+        let window = self.window as f64;
+        let acked = bytes as f64;
+        let t = now.saturating_duration_since(epoch_start).as_secs_f64();
+
+        let alpha = if self.w_est < self.w_max {
+            ALPHA_CUBIC
+        } else {
+            1.0
+        };
+        self.w_est += alpha * acked / window * self.mss();
+
+        if self.w_cubic(t) < self.w_est {
+            // Reno-friendly region: follow W_est, which grows by at most one
+            // datagram per window ACKed. W_est is positive and below 2^53.
+            self.window = self.window.max(self.w_est as u64);
+            return;
+        }
+        let target = self
+            .w_cubic(t + rtt.as_secs_f64())
+            .clamp(window, MAX_TARGET_GROWTH * window);
+        self.pending_increase += (target - window) / window * acked;
+        // Grow by whole datagrams, as RFC 9002 §7.3.3 counts the window.
+        while self.pending_increase >= self.mss() {
+            self.window += self.current_mtu;
+            self.pending_increase -= self.mss();
+        }
+    }
+}
+
+impl Controller for Cubic {
+    fn on_ack(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        bytes: u64,
+        app_limited: bool,
+        rtt: &RttEstimator,
+    ) {
+        self.ack(now, sent, bytes, app_limited, rtt.get());
+    }
+
+    fn on_end_acks(
+        &mut self,
+        now: Instant,
+        in_flight: u64,
+        _app_limited: bool,
+        _largest_packet_num_acked: Option<u64>,
+    ) {
+        if in_flight == 0 {
+            self.idle_since.get_or_insert(now);
+        }
+    }
+
+    fn on_congestion_event(
+        &mut self,
+        now: Instant,
+        sent: Instant,
+        is_persistent_congestion: bool,
+        _lost_bytes: u64,
+    ) {
+        if self.in_recovery(sent) {
+            return;
+        }
+        self.recovery_start = Some(now);
+        self.epoch_start = None;
+        self.pending_increase = 0.0;
+
+        // Windows stay far below 2^53 bytes, where f64 holds every integer.
+        let window = self.window as f64;
+        // Fast convergence (RFC 9438 §4.7).
+        self.w_max = if window < self.w_max {
+            window * (1.0 + BETA_CUBIC) / 2.0
+        } else {
+            window
+        };
+        // The product is below `window`, a u64, so the cast doesn't overflow.
+        self.ssthresh = ((window * BETA_CUBIC) as u64).max(self.loss_floor().min(self.window));
+        self.window = self.ssthresh;
+
+        if is_persistent_congestion {
+            // RFC 9002 §7.6.2: collapse to the minimum window and restart slow
+            // start, ignoring the configured floor.
+            self.recovery_start = None;
+            self.window = self.minimum_window();
+        }
+    }
+
+    fn on_mtu_update(&mut self, new_mtu: u16) {
+        self.current_mtu = u64::from(new_mtu);
+        self.window = self.window.max(self.minimum_window());
+    }
+
+    fn window(&self) -> u64 {
+        self.window
+    }
+
+    fn metrics(&self) -> ControllerMetrics {
+        let mut metrics = ControllerMetrics::default();
+        metrics.congestion_window = self.window;
+        metrics.ssthresh = Some(self.ssthresh);
+        metrics
+    }
+
+    fn clone_box(&self) -> Box<dyn Controller> {
+        Box::new(self.clone())
+    }
+
+    fn initial_window(&self) -> u64 {
+        self.config.initial_window
+    }
+
+    fn into_any(self: Box<Self>) -> Box<dyn Any> {
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MTU: u16 = 1452;
+    const KIB: u64 = 1024;
+    const RTT: Duration = Duration::from_millis(100);
+
+    fn cubic(min_window: Option<u64>) -> Cubic {
+        Cubic::new(
+            Arc::new(CubicConfig {
+                initial_window: 200 * KIB,
+                min_window,
+            }),
+            MTU,
+        )
+    }
+
+    /// Sends and ACKs one window's worth of datagrams over one round trip,
+    /// with the sender window-limited throughout. Returns the time it ends.
+    fn round_trip(cc: &mut Cubic, start: Instant) -> Instant {
+        let packets = cc.window() / u64::from(MTU);
+        for i in 0..packets {
+            cc.on_sent(start, u64::from(MTU), i);
+        }
+        let now = start + RTT;
+        for _ in 0..packets {
+            cc.ack(now, start, u64::from(MTU), false, RTT);
+        }
+        cc.on_end_acks(now, 0, false, None);
+        now
+    }
+
+    /// Puts `cc` into congestion avoidance after a loss at `now`.
+    fn lose(cc: &mut Cubic, now: Instant) {
+        cc.on_congestion_event(now, now, false, u64::from(MTU));
+    }
+
+    /// RFC 9438 §5.8: idle time between bursts doesn't count toward the
+    /// epoch. `quinn-proto` 0.11's `Cubic` counts it and roughly doubles
+    /// this window in the one round trip after the gap.
+    #[test]
+    fn idle_gap_does_not_advance_the_epoch() {
+        let t0 = Instant::now();
+        let mut cc = cubic(None);
+        lose(&mut cc, t0);
+        assert_eq!(cc.window(), 140 * KIB);
+        let t1 = round_trip(&mut cc, t0 + Duration::from_millis(1));
+        let before = cc.window();
+
+        // 25 seconds idle, then one window-limited round trip.
+        round_trip(&mut cc, t1 + Duration::from_secs(25));
+        assert!(
+            cc.window() < 155 * KIB,
+            "window grew from {before} to {} after an idle gap",
+            cc.window()
+        );
+    }
+
+    /// Packets that are never ACKed, such as ACK-only packets, don't hide an
+    /// idle period from the controller.
+    #[test]
+    fn unacked_sends_during_idle_do_not_hide_it() {
+        let t0 = Instant::now();
+        let mut cc = cubic(None);
+        lose(&mut cc, t0);
+        let t1 = round_trip(&mut cc, t0 + Duration::from_millis(1));
+        for i in 1..=25 {
+            cc.on_sent(t1 + Duration::from_secs(i), 50, 0);
+        }
+        round_trip(&mut cc, t1 + Duration::from_secs(25));
+        assert!(cc.window() < 155 * KIB, "window {}", cc.window());
+    }
+
+    /// Small sends that each drain before the next one leave the epoch where
+    /// it was, as a single idle gap does.
+    #[test]
+    fn sparse_sends_do_not_advance_the_epoch() {
+        let t0 = Instant::now();
+        let mut cc = cubic(None);
+        lose(&mut cc, t0);
+        let t1 = round_trip(&mut cc, t0 + Duration::from_millis(1));
+        // Ten seconds of small app-limited exchanges.
+        let mut now = t1;
+        for _ in 0..100 {
+            cc.on_sent(now, u64::from(MTU), 0);
+            now += RTT;
+            cc.ack(now, now - RTT, u64::from(MTU), true, RTT);
+            cc.on_end_acks(now, 0, true, None);
+        }
+        let window = cc.window();
+        round_trip(&mut cc, now);
+        assert!(cc.window() < window + 10 * KIB);
+    }
+
+    /// RFC 9438 §4.2: even long after the last loss, one round trip grows
+    /// the window by at most half and one ACK by at most one datagram.
+    #[test]
+    fn growth_is_capped_per_ack_and_per_round_trip() {
+        let t0 = Instant::now();
+        let mut cc = cubic(None);
+        lose(&mut cc, t0);
+        let mut now = t0 + Duration::from_millis(1);
+        // A minute of continuous window-limited sending.
+        while now < t0 + Duration::from_secs(60) {
+            now = round_trip(&mut cc, now);
+        }
+        let start = cc.window();
+        let packets = start / u64::from(MTU);
+        for _ in 0..packets {
+            let before = cc.window();
+            cc.ack(now + RTT, now, u64::from(MTU), false, RTT);
+            assert!(cc.window() - before <= u64::from(MTU));
+        }
+        assert!(cc.window() <= start + start / 2);
+    }
+
+    /// Without loss, the window still converges back to `W_max` and beyond.
+    #[test]
+    fn window_regrows_past_the_last_maximum() {
+        let t0 = Instant::now();
+        let mut cc = cubic(None);
+        lose(&mut cc, t0);
+        let mut now = t0 + Duration::from_millis(1);
+        while now < t0 + Duration::from_secs(30) {
+            now = round_trip(&mut cc, now);
+        }
+        assert!(cc.window() > 200 * KIB, "window {}", cc.window());
+    }
+
+    /// CTRL-41: losses never take the window below the floor, but persistent
+    /// congestion still collapses it to two datagrams.
+    #[test]
+    fn floor_holds_except_under_persistent_congestion() {
+        let t0 = Instant::now();
+        let mut cc = cubic(Some(160 * KIB));
+        let mut now = t0;
+        for _ in 0..10 {
+            now += RTT;
+            lose(&mut cc, now);
+            assert_eq!(cc.window(), 160 * KIB);
+        }
+        now += RTT;
+        cc.on_congestion_event(now, now, true, u64::from(MTU));
+        assert_eq!(cc.window(), 2 * u64::from(MTU));
+    }
+
+    #[test]
+    fn loss_below_the_floor_keeps_the_current_window() {
+        let mut cc = cubic(Some(256 * KIB));
+        lose(&mut cc, Instant::now());
+        assert_eq!(cc.window(), 200 * KIB);
+    }
+
+    #[test]
+    fn consecutive_busy_round_trips_keep_the_epoch_start() {
+        let mut cc = cubic(None);
+        let now = Instant::now();
+        lose(&mut cc, now);
+        let drained = round_trip(&mut cc, now + RTT);
+        let epoch = cc.epoch_start.unwrap();
+        round_trip(&mut cc, drained);
+        assert_eq!(cc.epoch_start, Some(epoch));
+    }
+
+    /// Slow start grows by the bytes ACKed, and losses of packets sent
+    /// before recovery began don't cut the window again.
+    #[test]
+    fn slow_start_and_recovery_match_rfc_9002() {
+        let t0 = Instant::now();
+        let mut cc = cubic(None);
+        cc.ack(t0 + RTT, t0, 10_000, false, RTT);
+        assert_eq!(cc.window(), 200 * KIB + 10_000);
+        cc.ack(t0 + RTT, t0, 10_000, true, RTT);
+        assert_eq!(cc.window(), 200 * KIB + 10_000);
+
+        let loss = t0 + 2 * RTT;
+        lose(&mut cc, loss);
+        let after = cc.window();
+        cc.on_congestion_event(loss + RTT, loss, false, u64::from(MTU));
+        assert_eq!(cc.window(), after);
+        cc.ack(loss + RTT, loss, 10_000, false, RTT);
+        assert_eq!(cc.window(), after);
+    }
+}

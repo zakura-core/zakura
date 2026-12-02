@@ -28,7 +28,7 @@ use zakura_rt::{
 use super::{
     blocks::{
         BlockConfig, BlockEvent, BlockInput, BlockOutput, BlockPhase, BlockStep, BlockTable,
-        HeaderAdmissionResult, MetaEnvelope, PullPeerState, VerifierVerdict, WorkId,
+        HeaderAdmissionResult, MetaEnvelope, PullPeerState, StripeJob, VerifierVerdict, WorkId,
     },
     codec::decode_and_check_stripe,
     commitment::CoinbaseBinding,
@@ -606,6 +606,10 @@ pub(super) struct MeshNode {
     /// Every batch of direct copies released: when, to which node, and how
     /// many (decision-19).
     pub(super) copy_batches: Vec<(Instant, usize, usize)>,
+    /// Every stripe job the table started: block, stripe, and kind.
+    pub(super) stripe_jobs: Vec<(block::Hash, u32, StripeJob)>,
+    /// Whether this node, as proposer, pushes only source parts in deal-1.
+    pub(super) source_first_push: bool,
     ctrl_ready_at: HashMap<usize, Instant>,
     data_ready_at: HashMap<usize, Instant>,
 }
@@ -661,6 +665,8 @@ impl MachineMesh {
                 block_events: Vec::new(),
                 grants: Vec::new(),
                 copy_batches: Vec::new(),
+                stripe_jobs: Vec::new(),
+                source_first_push: false,
                 ctrl_ready_at: HashMap::new(),
                 data_ready_at: HashMap::new(),
             })
@@ -738,6 +744,7 @@ impl MachineMesh {
             &peers,
             self.nodes[node].table.paths(),
             self.direct_copies,
+            self.nodes[node].source_first_push,
         );
         self.envelopes.insert(block_id, envelope.clone());
         self.nodes[node].verified.insert(block_id, self.now);
@@ -1056,18 +1063,22 @@ impl MachineMesh {
             }
             BlockOutput::StartStripeJob {
                 work_id,
+                kind,
                 block_id,
                 stripe,
                 coding,
                 enc_id,
                 held,
-                ..
-            } => BlockInput::StripeJobDone {
-                work_id,
-                block_id,
-                stripe,
-                result: decode_and_check_stripe(&coding, &enc_id, stripe, &held).map_err(|_| ()),
-            },
+            } => {
+                self.nodes[node].stripe_jobs.push((block_id, stripe, kind));
+                BlockInput::StripeJobDone {
+                    work_id,
+                    block_id,
+                    stripe,
+                    result: decode_and_check_stripe(&coding, &enc_id, stripe, &held)
+                        .map_err(|_| ()),
+                }
+            }
             BlockOutput::SubmitVerifier {
                 work_id, block_id, ..
             } => {

@@ -23,6 +23,7 @@ use super::{
     blocks::*,
     codec::{encode_body, EncodedBody},
     commitment::commitment_script,
+    config::ZakuraBpv1Config,
     paths::{PathDirection, PathEstimate, PeerPaths, DEFAULT_UNMEASURED_RATE_BPS},
     peer::{PartAuth, PeerConfig},
     ports::BlockFallbackPort,
@@ -4137,6 +4138,17 @@ fn solved_with_paths(
         direct_copies,
         ..ProposerConfig::new([0x19; 32], node_id(1))
     };
+    solved_with_config(config, peers, paths, body_bytes)
+}
+
+/// The `Solved` outputs of a W2 proposer with `config` that encoded a
+/// `body_bytes` body and solved it with `peers` live.
+fn solved_with_config(
+    config: ProposerConfig,
+    peers: &[NodeId],
+    paths: &PeerPaths,
+    body_bytes: usize,
+) -> Vec<ProposerOutput> {
     let body = vec![0x5A; body_bytes];
     let (mut proposer, commitment) = encoded_proposer(config, &Profile::W2, &body, [0; 32]);
     let block_id = block::Hash([0x19; 32]);
@@ -4226,7 +4238,7 @@ fn queue_seeds_takes_stripes_in_turn_for_any_stripe_count() {
         assert_eq!(coding.stripes, stripes, "{body_bytes} bytes");
         let stripe = |index: u32| coding.split_index(index).unwrap().0;
         let peers: Vec<NodeId> = (2..5).map(node_id).collect();
-        let plan = seed_plan(&coding, local, &peers, &PeerPaths::new(), false);
+        let plan = seed_plan(&coding, local, &peers, &PeerPaths::new(), false, false);
         let outputs = queue_seeds(block::Hash([0x5A; 32]), &coding, &plan, &encoded.parts);
         let mut multi_stripe = 0u32;
         for (output, (peer, planned)) in outputs.iter().zip(by_peer(&plan.covering)) {
@@ -4285,7 +4297,7 @@ fn decision19_seed_plan_pushes_every_part_once_and_survives_one_loss() {
     let enough = coding.n.div_ceil(parity) as usize;
     for count in 1..=6u8 {
         let peers: Vec<NodeId> = (2..2 + count).map(node_id).collect();
-        let plan = seed_plan(&coding, local, &peers, &PeerPaths::new(), false);
+        let plan = seed_plan(&coding, local, &peers, &PeerPaths::new(), false, false);
         assert_eq!(plan.holders.len(), peers.len());
         let deal1: Vec<u32> = plan
             .covering
@@ -4372,7 +4384,7 @@ fn decision19_a_faster_holder_takes_only_its_even_share() {
     peers.extend((3..18).map(|b| (node_id(b), 1_000_000_000, 10_000_000)));
     let paths = plan_paths(&peers, Duration::from_millis(50));
     let ids: Vec<NodeId> = peers.iter().map(|p| p.0).collect();
-    let plan = seed_plan(&coding, local, &ids, &paths, false);
+    let plan = seed_plan(&coding, local, &ids, &paths, false, false);
     assert_eq!(plan.holders.len(), ids.len());
     let pushed = pushed_seeds(&plan);
     for stripe in 0..coding.stripes {
@@ -4401,7 +4413,7 @@ fn decision19_thirty_two_neighbours_hold_at_most_three_pushed_seeds_a_stripe() {
         .collect();
     let paths = plan_paths(&peers, Duration::from_millis(50));
     let ids: Vec<NodeId> = peers.iter().map(|p| p.0).collect();
-    let plan = seed_plan(&coding, local, &ids, &paths, false);
+    let plan = seed_plan(&coding, local, &ids, &paths, false, false);
     assert_eq!(plan.holders.len(), 32, "every neighbour is eligible");
     assert!(most_pushed_in_a_stripe(&plan, &coding) <= 3);
     let real = (0..coding.total_parts().unwrap())
@@ -4429,7 +4441,7 @@ proptest! {
             .collect();
         let paths = plan_paths(&peers, Duration::from_millis(50));
         let ids: Vec<NodeId> = peers.iter().map(|p| p.0).collect();
-        let plan = seed_plan(&coding, local, &ids, &paths, false);
+        let plan = seed_plan(&coding, local, &ids, &paths, false, false);
         let eligible = plan.holders.len();
         let parity = coding.n - coding.k;
         // Widening u32 to usize is lossless on supported targets.
@@ -4476,7 +4488,7 @@ fn decision19_each_neighbour_gets_copies_up_to_k_parts_a_stripe() {
     peers.extend((3..9).map(|b| (node_id(b), 5_000_000, 5_000_000)));
     let paths = plan_paths(&peers, Duration::from_millis(40));
     let ids: Vec<NodeId> = peers.iter().map(|p| p.0).collect();
-    let plan = seed_plan(&coding, local, &ids, &paths, true);
+    let plan = seed_plan(&coding, local, &ids, &paths, true, false);
     assert_eq!(plan.direct.first().map(|seed| seed.peer), Some(fast));
     assert!(plan.direct.iter().all(|seed| !seed.pushed));
     for &peer in &ids {
@@ -4561,7 +4573,7 @@ fn decision19_small_block_reaches_nearly_every_neighbour_whole() {
         .collect();
     let paths = plan_paths(&peers, Duration::from_millis(50));
     let ids: Vec<NodeId> = peers.iter().map(|p| p.0).collect();
-    let plan = seed_plan(&coding, local, &ids, &paths, true);
+    let plan = seed_plan(&coding, local, &ids, &paths, true, false);
     let whole = seed_lists(&plan)
         .iter()
         .filter(|(_, pushed, other)| {
@@ -4577,6 +4589,505 @@ fn decision19_small_block_reaches_nearly_every_neighbour_whole() {
         })
         .count();
     assert!(whole >= 45, "{whole} of 50 neighbours get the block whole");
+}
+
+/// A stripe's non-padding source parts and its parity parts.
+fn source_and_parity(coding: &Coding, stripe: u32) -> (Vec<u32>, Vec<u32>) {
+    let index = |slot| coding.wire_index(stripe, slot).unwrap();
+    let source = (0..coding.k)
+        .map(index)
+        .filter(|&i| !coding.is_padding(i))
+        .collect();
+    let parity = (coding.k..coding.n).map(index).collect();
+    (source, parity)
+}
+
+/// Checks a `source_first_push` plan: deal-1 gives every part once and
+/// pushes only source parts within the even share, one neighbour holds each
+/// stripe's parity unpushed, and losing any one neighbour leaves every
+/// stripe `k` parts at the others (bpv1-67).
+fn assert_source_first_plan(plan: &SeedPlan, coding: &Coding) {
+    let real: Vec<u32> = (0..coding.total_parts().unwrap())
+        .filter(|&i| !coding.is_padding(i))
+        .collect();
+    let mut deal1: Vec<u32> = plan
+        .covering
+        .iter()
+        .filter(|seed| seed.deal == SeedDeal::One)
+        .map(|seed| seed.index)
+        .collect();
+    deal1.sort_unstable();
+    assert_eq!(deal1, real, "deal-1 gives every part once");
+    // A test plan has far fewer than u32::MAX neighbours.
+    let eligible = plan.holders.len() as u32;
+    let parity_count = coding.n - coding.k;
+    let pushed = pushed_seeds(plan);
+    for stripe in 0..coding.stripes {
+        let (source, parity) = source_and_parity(coding, stripe);
+        let in_stripe = |index: u32| coding.split_index(index).unwrap().0 == stripe;
+        let pushed_in: Vec<u32> = pushed
+            .iter()
+            .map(|&(_, index)| index)
+            .filter(|&index| in_stripe(index))
+            .collect();
+        assert!(
+            pushed_in.iter().all(|index| source.contains(index)),
+            "stripe {stripe}: only source parts are pushed"
+        );
+        // A stripe has at most `MAX_N` parts, so the count fits u32.
+        let source_count = source.len() as u32;
+        let cap = parity_count.min(source_count.div_ceil(eligible));
+        // Widening u32 to usize is lossless on supported targets.
+        let room = (parity_count * eligible) as usize;
+        assert_eq!(pushed_in.len(), source.len().min(room), "stripe {stripe}");
+        for holder in &plan.holders {
+            let held = pushed
+                .iter()
+                .filter(|&&(peer, index)| peer == holder.peer && in_stripe(index))
+                .count();
+            // Widening u32 to usize is lossless on supported targets.
+            assert!(held <= cap as usize, "stripe {stripe}: even share");
+        }
+        let parity_seeds: Vec<&PlannedSeed> = plan
+            .covering
+            .iter()
+            .filter(|seed| seed.deal == SeedDeal::One && parity.contains(&seed.index))
+            .collect();
+        assert_eq!(parity_seeds.len(), parity.len());
+        assert!(parity_seeds.iter().all(|seed| !seed.pushed));
+        let reserve = parity_seeds[0].peer;
+        assert!(
+            parity_seeds.iter().all(|seed| seed.peer == reserve),
+            "stripe {stripe}: one neighbour holds the parity"
+        );
+        if eligible > source_count {
+            assert!(
+                pushed
+                    .iter()
+                    .all(|&(peer, index)| peer != reserve || !in_stripe(index)),
+                "stripe {stripe}: the parity goes to a neighbour that pushes none of it"
+            );
+        }
+    }
+    if plan.holders.len() < 2 {
+        return;
+    }
+    for holder in &plan.holders {
+        for stripe in 0..coding.stripes {
+            assert!(
+                held_after_loss(plan, coding, stripe, &[holder.peer]) >= coding.k,
+                "losing one neighbour strands stripe {stripe}"
+            );
+        }
+    }
+}
+
+/// The distinct parts of `stripe` that the plan's neighbours outside `lost`
+/// hold, counting padding.
+fn held_after_loss(plan: &SeedPlan, coding: &Coding, stripe: u32, lost: &[NodeId]) -> u32 {
+    let lists = seed_lists(plan);
+    // A stripe has at most `MAX_N` parts, so the count fits u32.
+    (0..coding.n)
+        .filter(|&slot| {
+            let index = coding.wire_index(stripe, slot).unwrap();
+            coding.is_padding(index)
+                || lists.iter().any(|(peer, pushed, other)| {
+                    !lost.contains(peer) && (pushed.contains(&index) || other.contains(&index))
+                })
+        })
+        .count() as u32
+}
+
+/// The fewest distinct parts of any stripe left at the other neighbours
+/// after any two neighbours of the plan are lost.
+fn fewest_after_two_losses(plan: &SeedPlan, coding: &Coding) -> u32 {
+    let peers: Vec<NodeId> = plan.holders.iter().map(|holder| holder.peer).collect();
+    let mut fewest = u32::MAX;
+    for (at, &a) in peers.iter().enumerate() {
+        for &b in &peers[at + 1..] {
+            for stripe in 0..coding.stripes {
+                fewest = fewest.min(held_after_loss(plan, coding, stripe, &[a, b]));
+            }
+        }
+    }
+    fewest
+}
+
+/// `proposer_source_first_push`: a 2 MB W2 block over 79 neighbours pushes
+/// its 64 source parts one to a holder, and one neighbour that pushes
+/// nothing holds all 22 parity parts. The proposer flags only the source
+/// parts for relay.
+#[test]
+fn source_first_push_plan_pushes_only_source_parts() {
+    let local = node_id(1);
+    let coding = Profile::W2.derive_coding(1_989_000, 2).unwrap();
+    assert_eq!((coding.stripes, coding.k, coding.n), (1, 64, 86));
+    let peers: Vec<(NodeId, u64, u64)> = (2..81)
+        .map(|b| (node_id(b), 50_000_000, 50_000_000))
+        .collect();
+    let paths = plan_paths(&peers, Duration::from_millis(40));
+    let ids: Vec<NodeId> = peers.iter().map(|p| p.0).collect();
+    let plan = seed_plan(&coding, local, &ids, &paths, false, true);
+    assert_eq!(plan.holders.len(), 79, "every neighbour is eligible");
+    assert_source_first_plan(&plan, &coding);
+    let (source, _) = source_and_parity(&coding, 0);
+    assert_eq!(pushed_seeds(&plan).len(), source.len());
+    assert_eq!(most_pushed_in_a_stripe(&plan, &coding), 1);
+
+    // The default plan pushes every part.
+    let default = seed_plan(&coding, local, &ids, &paths, false, false);
+    assert_eq!(pushed_seeds(&default).len(), 86);
+
+    // The solve flags exactly the source parts for relay.
+    let config = ProposerConfig {
+        source_first_push: true,
+        ..ProposerConfig::new([0x19; 32], node_id(1))
+    };
+    let mut relayed: Vec<u32> = solved_with_config(config, &ids, &paths, 1_989_000)
+        .iter()
+        .flat_map(|output| match output {
+            ProposerOutput::QueueSeeds { seeds, .. } => seeds
+                .iter()
+                .filter(|seed| seed.relay)
+                .map(|seed| seed.part.index())
+                .collect(),
+            _ => Vec::new(),
+        })
+        .collect();
+    relayed.sort_unstable();
+    assert_eq!(relayed, source);
+}
+
+/// `proposer_source_first_push` keeps bpv1-67 for any neighbour count: a
+/// TINY two-stripe block pushes only source parts, and losing any one
+/// neighbour leaves every stripe recoverable.
+#[test]
+fn source_first_push_plan_survives_one_loss_for_any_neighbour_count() {
+    let local = node_id(1);
+    let coding = Profile::TINY.derive_coding(256, 5).unwrap();
+    assert_eq!(coding.stripes, 2);
+    for count in 1..=8u8 {
+        let peers: Vec<NodeId> = (2..2 + count).map(node_id).collect();
+        let plan = seed_plan(&coding, local, &peers, &PeerPaths::new(), false, true);
+        assert_eq!(plan.holders.len(), peers.len());
+        assert_source_first_plan(&plan, &coding);
+    }
+}
+
+proptest! {
+    /// `proposer_source_first_push` over random W2 bodies and neighbour
+    /// rates: only source parts are pushed, one neighbour holds each
+    /// stripe's parity, and bpv1-67 holds.
+    #[test]
+    fn source_first_push_plan_holds_for_any_body_and_rates(
+        body_bytes in 1_000u64..2_000_000,
+        rates in prop::collection::vec((1u64..=8, 1u64..=8), 1..80),
+    ) {
+        let local = node_id(1);
+        let coding = Profile::W2.derive_coding(body_bytes, 2).unwrap();
+        let peers: Vec<(NodeId, u64, u64)> = rates
+            .iter()
+            .enumerate()
+            // At most 80 neighbours, so the index fits u8 past node 1.
+            .map(|(i, &(out, push))| (node_id(2 + i as u8), out * 10_000_000, push * 5_000_000))
+            .collect();
+        let paths = plan_paths(&peers, Duration::from_millis(50));
+        let ids: Vec<NodeId> = peers.iter().map(|p| p.0).collect();
+        let plan = seed_plan(&coding, local, &ids, &paths, false, true);
+        assert_source_first_plan(&plan, &coding);
+    }
+}
+
+/// A full mesh of `count` TINY nodes on equal links, every path measured.
+/// Each node in `silent` sends nothing to any node but node 0.
+fn equal_full_mesh(count: u8, silent: &[usize]) -> MachineMesh {
+    let peer_cfg = PeerConfig::for_profile(Profile::TINY);
+    let mut mesh = MachineMesh::new(count, BlockConfig::for_profile(Profile::TINY));
+    let link = LinkProfile::new(Duration::from_millis(20), 1_000_000);
+    let estimate = Some(PathEstimate {
+        min_rtt: Some(Duration::from_millis(40)),
+        rate_in: Some(1_000_000),
+        rate_out: Some(1_000_000),
+    });
+    let out = |from: usize, to: usize| {
+        if silent.contains(&from) && to != 0 {
+            link.silent()
+        } else {
+            link
+        }
+    };
+    let count = usize::from(count);
+    for a in 0..count {
+        for b in a + 1..count {
+            mesh.connect(a, b, out(a, b), out(b, a), peer_cfg, estimate, estimate);
+        }
+    }
+    mesh
+}
+
+/// Proposes a TINY two-stripe block from mesh node `proposer`. Each
+/// `block_id` gets its own body, so two blocks never share a part root.
+fn propose_tiny_block(mesh: &mut MachineMesh, proposer: usize, block_id: block::Hash) -> Coding {
+    let encoded = encode_body(&Profile::TINY, &[block_id.0[0]; 256], 5).unwrap();
+    assert_eq!(encoded.coding.stripes, 2);
+    let envelope = make_envelope(
+        block_id,
+        encoded.coding,
+        encoded.part_root,
+        mesh.nodes[proposer].id,
+    );
+    mesh.propose(proposer, envelope, encoded.parts);
+    encoded.coding
+}
+
+/// The kinds of the stripe jobs `node` started for `block_id`, in order.
+fn stripe_job_kinds(mesh: &MachineMesh, node: usize, block_id: &block::Hash) -> Vec<StripeJob> {
+    mesh.nodes[node]
+        .stripe_jobs
+        .iter()
+        .filter(|(b, ..)| b == block_id)
+        .map(|&(.., kind)| kind)
+        .collect()
+}
+
+/// decision-10 with `proposer_source_first_push`: holders flag only source
+/// parts, and every node the proposer sent no parity reaches `k` on each
+/// stripe with its source parts and takes the systematic fast path. Under
+/// the default plan the same mesh decodes.
+#[test]
+fn source_first_push_mesh_takes_the_systematic_fast_path() {
+    let block_id = block::Hash([0x07; 32]);
+    let run = |source_first_push: bool| {
+        let mut mesh = equal_full_mesh(8, &[]);
+        mesh.nodes[0].source_first_push = source_first_push;
+        let coding = propose_tiny_block(&mut mesh, 0, block_id);
+        let start = mesh.now;
+        mesh.run_until(start + Duration::from_secs(5));
+        mesh.assert_honest_links_open();
+        for node in 0..8 {
+            assert!(mesh.verified(node, &block_id), "node {node} assembled");
+        }
+        (mesh, coding)
+    };
+
+    let (mesh, coding) = run(true);
+    let is_parity = |index: &u32| coding.split_index(*index).unwrap().1 >= coding.k;
+    let mut fast = 0;
+    for node in 1..8 {
+        for peer in (1..8).filter(|&peer| peer != node) {
+            assert!(
+                !mesh.flagged(node, peer, &block_id).iter().any(is_parity),
+                "node {node} pushed parity"
+            );
+        }
+        if mesh.sent_parts(0, node, &block_id).iter().any(is_parity) {
+            continue;
+        }
+        let kinds = stripe_job_kinds(&mesh, node, &block_id);
+        assert_eq!(kinds, [StripeJob::Check; 2], "node {node} decoded");
+        fast += 1;
+    }
+    // One neighbour holds each stripe's parity.
+    assert!(fast >= 5, "{fast} of 7 nodes took the fast path");
+
+    let (mesh, _) = run(false);
+    let decoded = (1..8)
+        .filter(|&node| stripe_job_kinds(&mesh, node, &block_id).contains(&StripeJob::Decode))
+        .count();
+    assert!(decoded > 0, "the default plan decodes");
+}
+
+/// `proposer_source_first_push` trades the withholding margin. A holder
+/// that pushes nothing costs the default plan no time, since the others
+/// push `k` parts anyway. Under the source-first plan every other node
+/// still assembles, but only after it pulls the withheld source parts,
+/// once a parity holder has decoded and announced them.
+#[test]
+fn source_first_push_mesh_recovers_from_a_withholding_holder() {
+    let block_id = block::Hash([0x08; 32]);
+    let coding = Profile::TINY.derive_coding(256, 5).unwrap();
+    // The slowest node's assembly time, with the holder of the plan's first
+    // pushed seed withholding when `withhold` is set, and the withheld parts.
+    let run = |source_first_push: bool, withhold: bool| {
+        let plan_mesh = equal_full_mesh(8, &[]);
+        let peers: Vec<NodeId> = (1..8).map(|node| plan_mesh.nodes[node].id).collect();
+        let plan = seed_plan(
+            &coding,
+            plan_mesh.nodes[0].id,
+            &peers,
+            plan_mesh.nodes[0].table.paths(),
+            false,
+            source_first_push,
+        );
+        let (holder, _) = pushed_seeds(&plan)[0];
+        let withholder = (1..8)
+            .find(|&node| plan_mesh.nodes[node].id == holder)
+            .unwrap();
+        let withheld: Vec<u32> = pushed_seeds(&plan)
+            .into_iter()
+            .filter(|&(peer, _)| peer == holder)
+            .map(|(_, index)| index)
+            .collect();
+
+        let mut mesh = equal_full_mesh(
+            8,
+            if withhold {
+                std::slice::from_ref(&withholder)
+            } else {
+                &[]
+            },
+        );
+        mesh.nodes[0].source_first_push = source_first_push;
+        propose_tiny_block(&mut mesh, 0, block_id);
+        let start = mesh.now;
+        mesh.run_until(start + Duration::from_secs(5));
+        let others: Vec<usize> = (1..8).filter(|&node| node != withholder).collect();
+        let slowest = others
+            .iter()
+            .map(|&node| {
+                let at = mesh.nodes[node].verified.get(&block_id);
+                *at.unwrap_or_else(|| panic!("node {node} assembled")) - start
+            })
+            .max()
+            .unwrap();
+        (mesh, others, withheld, slowest)
+    };
+
+    let (_, _, _, honest) = run(false, false);
+    let (_, _, _, default_withheld) = run(false, true);
+    assert_eq!(
+        default_withheld, honest,
+        "the default plan absorbs one withholder"
+    );
+
+    let (_, _, _, honest) = run(true, false);
+    let (mesh, others, withheld, slowest) = run(true, true);
+    assert!(slowest > honest, "{slowest:?} vs {honest:?}");
+    for node in others {
+        for &index in &withheld {
+            let pulled = mesh.nodes[node].block_events.iter().any(|(_, event)| {
+                matches!(
+                    event,
+                    BlockEvent::PartInserted { block_id: b, index: i, first: true, source: PartSource::Pull | PartSource::Repair, .. }
+                        if *b == block_id && *i == index
+                )
+            });
+            let decoded = stripe_job_kinds(&mesh, node, &block_id).contains(&StripeJob::Decode);
+            assert!(pulled || decoded, "node {node} recovered part {index}");
+        }
+    }
+}
+
+/// F-997: bpv1-67 promises that the other neighbours keep `k` parts of a
+/// stripe after one loss, and both plans keep it. The default deal-1 also
+/// survives two losses through its even share. The source-first plan gives
+/// that margin up: on a 2 MB W2 block over 79 neighbours, losing the parity
+/// holder and one source holder leaves the others `k - 1` parts.
+#[test]
+fn source_first_push_plan_trades_the_two_loss_margin() {
+    let local = node_id(1);
+    let coding = Profile::W2.derive_coding(1_989_000, 2).unwrap();
+    assert_eq!((coding.stripes, coding.k, coding.n), (1, 64, 86));
+    let peers: Vec<(NodeId, u64, u64)> = (2..81)
+        .map(|b| (node_id(b), 50_000_000, 50_000_000))
+        .collect();
+    let paths = plan_paths(&peers, Duration::from_millis(40));
+    let ids: Vec<NodeId> = peers.iter().map(|p| p.0).collect();
+
+    // The default cap is min(22, ceil(86 / 79)) = 2, so any 11 holders
+    // withhold at most 22 parts.
+    let default = seed_plan(&coding, local, &ids, &paths, false, false);
+    assert_eq!(most_pushed_in_a_stripe(&default, &coding), 2);
+    assert_eq!(fewest_after_two_losses(&default, &coding), coding.n - 4);
+
+    let plan = seed_plan(&coding, local, &ids, &paths, false, true);
+    assert_eq!(fewest_after_two_losses(&plan, &coding), coding.k - 1);
+}
+
+/// F-997: when the source-first plan loses a stripe's parity holder and one
+/// of its source holders before they relay, no other neighbour can reach
+/// `k` parts of the stripe. The others repair from the proposer through its
+/// `BlockDone` (decision-20) and still assemble.
+#[test]
+fn source_first_push_mesh_repairs_from_the_proposer_after_two_losses() {
+    let block_id = block::Hash([0x0B; 32]);
+    let coding = Profile::TINY.derive_coding(256, 5).unwrap();
+    let plan_mesh = equal_full_mesh(8, &[]);
+    let node_of = |peer: NodeId| {
+        (1..8)
+            .find(|&node| plan_mesh.nodes[node].id == peer)
+            .unwrap()
+    };
+    let peers: Vec<NodeId> = (1..8).map(|node| plan_mesh.nodes[node].id).collect();
+    let plan = seed_plan(
+        &coding,
+        plan_mesh.nodes[0].id,
+        &peers,
+        plan_mesh.nodes[0].table.paths(),
+        false,
+        true,
+    );
+    // A parity holder and a source holder whose loss strands a stripe.
+    let lost = peers
+        .iter()
+        .flat_map(|&a| peers.iter().map(move |&b| (a, b)))
+        .find(|&(a, b)| {
+            a < b
+                && (0..coding.stripes)
+                    .any(|stripe| held_after_loss(&plan, &coding, stripe, &[a, b]) < coding.k)
+        })
+        .expect("two losses strand a stripe");
+    let lost = [node_of(lost.0), node_of(lost.1)];
+
+    let mut mesh = equal_full_mesh(8, &lost);
+    mesh.nodes[0].source_first_push = true;
+    propose_tiny_block(&mut mesh, 0, block_id);
+    let start = mesh.now;
+    mesh.run_until(start + Duration::from_secs(5));
+    let proposer = mesh.nodes[0].id;
+    for node in (1..8).filter(|node| !lost.contains(node)) {
+        assert!(mesh.verified(node, &block_id), "node {node} assembled");
+        let repaired = mesh.nodes[node].block_events.iter().any(|(_, event)| {
+            matches!(
+                event,
+                BlockEvent::PartInserted { block_id: b, first: true, from_peer, source: PartSource::Repair, .. }
+                    if *b == block_id && *from_peer == proposer
+            )
+        });
+        assert!(repaired, "node {node} repaired from the proposer");
+    }
+}
+
+/// `proposer_source_first_push` is local to the proposer: in one mesh, a
+/// block from an opted-in proposer and a block from a default proposer both
+/// reach every node.
+#[test]
+fn source_first_push_mixed_proposers_both_deliver() {
+    let mut mesh = equal_full_mesh(8, &[]);
+    mesh.nodes[0].source_first_push = true;
+    let first = block::Hash([0x09; 32]);
+    let second = block::Hash([0x0A; 32]);
+    propose_tiny_block(&mut mesh, 0, first);
+    let start = mesh.now;
+    mesh.run_until(start + Duration::from_secs(5));
+    propose_tiny_block(&mut mesh, 1, second);
+    let start = mesh.now;
+    mesh.run_until(start + Duration::from_secs(5));
+    mesh.assert_honest_links_open();
+    for node in 0..8 {
+        for block_id in [first, second] {
+            assert!(
+                mesh.verified(node, &block_id),
+                "node {node} assembled {block_id}"
+            );
+        }
+    }
+}
+
+#[test]
+fn source_first_push_is_off_by_default() {
+    assert!(!ZakuraBpv1Config::default().proposer_source_first_push);
+    assert!(!ProposerConfig::new([0; 32], node_id(1)).source_first_push);
 }
 
 /// decision-21: `transfer = max(t_last − t_sent − min_rtt, t_last − t_first)`;

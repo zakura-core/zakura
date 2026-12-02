@@ -21,7 +21,7 @@ use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::broadcast,
     task::JoinError,
-    time::{error, timeout, Instant},
+    time::{error, timeout, timeout_at, Instant},
 };
 use tokio_stream::wrappers::IntervalStream;
 use tokio_util::{codec::Framed, task::AbortOnDropHandle};
@@ -1106,7 +1106,10 @@ where
 /// peers continue over Zakura. Any neutral problem (no local endpoint, malformed
 /// or rejected prelude) returns [`ZakuraUpgradeOutcome::Rejected`] with
 /// [`ZakuraRejectReason::TemporaryUnavailable`], so the caller keeps the legacy
-/// connection instead.
+/// connection instead. So does a native connection that hasn't registered by
+/// `handoff_deadline`, which comes before the handshake times out; see
+/// [`constants::ZAKURA_UPGRADE_FALLBACK_MARGIN`].
+#[allow(clippy::too_many_arguments)]
 async fn upgrade_to_zakura_handshake<PeerTransport>(
     peer_conn: &mut Framed<PeerTransport, Codec>,
     connection_info: &ConnectionInfo,
@@ -1115,6 +1118,7 @@ async fn upgrade_to_zakura_handshake<PeerTransport>(
     zakura_handshake_connector: Option<ZakuraHandshakeConnector>,
     peer_registry: Option<&PeerRegistry>,
     address_book_updater: &tokio::sync::mpsc::Sender<MetaAddrChange>,
+    handoff_deadline: Instant,
 ) -> Result<ZakuraUpgradeOutcome, HandshakeError>
 where
     PeerTransport: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1168,7 +1172,7 @@ where
             nonces,
             local_node_id,
             local_direct_addresses,
-            ResponderRegistrationWait::Production,
+            handoff_deadline,
         )
         .await?
     } else {
@@ -1179,6 +1183,7 @@ where
             nonces,
             local_node_id,
             local_direct_addresses,
+            handoff_deadline,
         )
         .await?
     };
@@ -1301,7 +1306,8 @@ fn neutral_upgrade_fallback() -> ZakuraUpgradeOutcome {
 /// The TCP initiator side of the legacy Zakura upgrade prelude exchange.
 ///
 /// Sends our [`P2pV2UpgradeInit`], reads the responder's [`P2pV2UpgradeAccept`],
-/// and dials the responder's advertised Zakura node address over QUIC.
+/// and dials the responder's advertised Zakura node address over QUIC. A dial
+/// that hasn't registered by `handoff_deadline` keeps the legacy connection.
 async fn run_initiator_upgrade<PeerTransport>(
     peer_conn: &mut Framed<PeerTransport, Codec>,
     connector: &ZakuraHandshakeConnector,
@@ -1309,6 +1315,7 @@ async fn run_initiator_upgrade<PeerTransport>(
     nonces: ZakuraLegacyNonces,
     local_node_id: Vec<u8>,
     local_direct_addresses: Vec<Vec<u8>>,
+    handoff_deadline: Instant,
 ) -> Result<ZakuraUpgradeOutcome, HandshakeError>
 where
     PeerTransport: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1363,6 +1370,7 @@ where
             &peer_id,
             &accept.iroh_node_id,
             &accept.iroh_direct_addresses,
+            handoff_deadline.saturating_duration_since(Instant::now()),
         )
         .await;
     match handoff {
@@ -1376,36 +1384,12 @@ where
     }
 }
 
-/// Selects the registration wait used by the responder upgrade path.
-enum ResponderRegistrationWait {
-    Production,
-    #[cfg(test)]
-    TestTimeout(Duration),
-}
-
-impl ResponderRegistrationWait {
-    async fn wait(
-        self,
-        connector: &ZakuraHandshakeConnector,
-        peer_id: &ZakuraPeerId,
-    ) -> crate::zakura::ZakuraNativeHandoff {
-        match self {
-            Self::Production => connector.wait_for_zakura_registration(peer_id).await,
-            #[cfg(test)]
-            Self::TestTimeout(timeout) => {
-                tokio::time::timeout(timeout, connector.wait_for_zakura_registration(peer_id))
-                    .await
-                    .unwrap_or(crate::zakura::ZakuraNativeHandoff::Failed)
-            }
-        }
-    }
-}
-
 /// The TCP responder side of the legacy Zakura upgrade prelude exchange.
 ///
 /// Reads the initiator's [`P2pV2UpgradeInit`] and replies with our
 /// [`P2pV2UpgradeAccept`], advertising our Zakura node address so the initiator
-/// can dial us. Our iroh router accepts that inbound dial separately.
+/// can dial us. Our iroh router accepts that inbound dial separately. A dial
+/// that hasn't registered by `handoff_deadline` keeps the legacy connection.
 async fn run_responder_upgrade<PeerTransport>(
     peer_conn: &mut Framed<PeerTransport, Codec>,
     connector: &ZakuraHandshakeConnector,
@@ -1413,7 +1397,7 @@ async fn run_responder_upgrade<PeerTransport>(
     nonces: ZakuraLegacyNonces,
     local_node_id: Vec<u8>,
     local_direct_addresses: Vec<Vec<u8>>,
-    registration_wait: ResponderRegistrationWait,
+    handoff_deadline: Instant,
 ) -> Result<ZakuraUpgradeOutcome, HandshakeError>
 where
     PeerTransport: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1473,7 +1457,13 @@ where
     // and then never completes the native dial would make us discard a working
     // legacy connection with no Zakura replacement. This mirrors the initiator's
     // `spawn_zakura_dial_to_hints_and_wait` hand-off wait.
-    match registration_wait.wait(connector, &peer_id).await {
+    let handoff = connector
+        .wait_for_zakura_registration(
+            &peer_id,
+            handoff_deadline.saturating_duration_since(Instant::now()),
+        )
+        .await;
+    match handoff {
         crate::zakura::ZakuraNativeHandoff::Registered(conn_id) => {
             Ok(ZakuraUpgradeOutcome::Upgraded { peer_id, conn_id })
         }
@@ -1661,6 +1651,9 @@ where
         // into the handshake task.
         let is_protected_peer = connected_addr.is_protected_peer(&self.protected_peer_ips);
 
+        let handshake_deadline = Instant::now() + constants::HANDSHAKE_TIMEOUT;
+        let handoff_deadline = handshake_deadline - constants::ZAKURA_UPGRADE_FALLBACK_MARGIN;
+
         // # Security
         //
         // `zakura_network::init()` implements a connection timeout on this future.
@@ -1751,6 +1744,7 @@ where
                     zakura_handshake_connector,
                     peer_registry.as_ref(),
                     &address_book_updater,
+                    handoff_deadline,
                 )
                 .boxed()
                 .await
@@ -2045,7 +2039,7 @@ where
         };
 
         // Correctness: As a defence-in-depth against hangs, wrap the entire handshake in a timeout.
-        let fut = timeout(constants::HANDSHAKE_TIMEOUT, fut);
+        let fut = timeout_at(handshake_deadline, fut);
 
         // Keep the spawned handshake owned by its caller. Dropping a timed-out
         // connector must also release the inner handshake's stream and tracker.

@@ -149,6 +149,16 @@ pub const BLOCK_GOSSIP_TIMEOUT: Duration = Duration::from_secs(90);
 /// nodes, and on testnet.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// How long before [`HANDSHAKE_TIMEOUT`] a legacy->Zakura upgrade's native
+/// hand-off gives up and keeps the legacy connection.
+///
+/// A QUIC dial that never completes, as when a firewall drops UDP, would
+/// otherwise run into the handshake timeout and lose the working TCP
+/// connection too. The margin covers an outbound TCP connect, which the
+/// connector's own timeout also counts, and the handshake's remaining local
+/// steps.
+pub const ZAKURA_UPGRADE_FALLBACK_MARGIN: Duration = Duration::from_millis(500);
+
 /// The maximum time difference for two address book changes to be considered concurrent.
 ///
 /// This prevents simultaneous or nearby important changes or connection progress

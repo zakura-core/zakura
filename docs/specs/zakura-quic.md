@@ -1,6 +1,6 @@
 # Spec: `zakura-quic` transport
 
-Status: draft for review, 2026-12-01. Version 0.38.
+Status: draft for review, 2026-12-02. Version 0.39.
 This document is authoritative for the `zakura-quic` crate, its configuration,
 its wire behavior and its `quinn-proto` dependency policy.
 [Decision 0003](../decisions/zakura/0003-zakura-quic-transport.md) records the
@@ -105,6 +105,9 @@ on fresh connections; it changes CTRL-4, COMPAT-13 and §16, and §17ai lists
 each change.
 Version 0.38 counts block sync's larger `Status` capacity in the default
 connection cost; it changes CTRL-26, and §17aj lists the change.
+Version 0.39 keeps the legacy connection when a dual-stack upgrade's native
+dial never completes, as when a firewall drops UDP; it changes COMPAT-7, and
+§17ak lists the change.
 
 ## 0. Conventions
 
@@ -1515,6 +1518,10 @@ protocol.
   to legacy for a peer on the other ALPN without a stall: the native dial
   fails within the handshake bound with an ALPN error, and DIAL-5 backs off.
   `p2p_stack = "zakura"` nodes lose peers on the other ALPN until they upgrade.
+  A dual node MUST also keep the legacy connection when the upgrade's native
+  connection hasn't registered before the legacy handshake would time out,
+  for example because a firewall drops UDP. Zakura gives up the hand-off
+  500 ms before its 3 s handshake timeout, on both ends.
 
 ### 13.1 Extensibility
 
@@ -2795,3 +2802,18 @@ Changed:
   `peer_memory_budget_bytes` stays 18 GiB, which covers Regtest's need for
   102 connections (18,521,409,126 B). It still funds 108 connections at
   Mainnet defaults.
+
+## 17ak. Changes in version 0.39
+
+A dual-stack node whose upgrade dial could never complete, for example
+because a firewall dropped UDP, waited up to 15 s for the native connection
+inside a 3 s legacy handshake. The handshake timed out and dropped the
+working TCP connection too, so two such nodes never connected. Each end's
+hand-off now gives up 500 ms before the handshake timeout and keeps the
+legacy connection.
+
+Changed:
+
+- **COMPAT-7.** A dual node keeps the legacy connection when the upgrade's
+  native connection hasn't registered before the legacy handshake would time
+  out, not only after an ALPN mismatch.

@@ -11361,7 +11361,12 @@ mod tests {
         let connector =
             crate::zakura::ZakuraHandshakeConnector::new_with_endpoint(endpoint.clone());
         let handoff = connector
-            .spawn_zakura_dial_to_hints_and_wait(&peer_id, &node_id, &direct_addresses)
+            .spawn_zakura_dial_to_hints_and_wait(
+                &peer_id,
+                &node_id,
+                &direct_addresses,
+                Duration::from_secs(15),
+            )
             .await;
 
         assert!(

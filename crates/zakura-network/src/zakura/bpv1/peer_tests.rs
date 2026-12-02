@@ -1561,9 +1561,13 @@ fn decision32_a_pushed_seed_is_announced_to_the_proposer_not_pushed() {
     let now = Instant::now();
 
     let mut to_proposer = push_session(node_id(2), block_id);
+    assert!(to_proposer
+        .step(now, ready(block_id, vec![0], true))
+        .outputs
+        .is_empty());
     assert_eq!(
         to_proposer
-            .step(now, ready(block_id, vec![0], true))
+            .step(now + super::wire::HAVE_FLUSH_INTERVAL, PeerInput::Tick)
             .outputs,
         vec![PeerOutput::SendHave {
             block_id,
@@ -1573,6 +1577,46 @@ fn decision32_a_pushed_seed_is_announced_to_the_proposer_not_pushed() {
         }]
     );
     to_proposer.assert_invariants();
+}
+
+/// decision-32: `Have`s to the proposer batch like any other `Have`, at
+/// `HAVE_FLUSH_COUNT` indices or after `HAVE_FLUSH_INTERVAL`. They once went
+/// out one frame per verified part, about 9,500 frames per 8 MB block. They
+/// skip decision-26's deadline, and the proposer's `BlockDone` drops none.
+#[test]
+fn decision32_haves_to_the_proposer_batch_without_pacing() {
+    use super::wire::HAVE_FLUSH_INTERVAL;
+    let coding = Profile::TINY.derive_coding(4096, 2).unwrap();
+    let block_id = block::Hash([0x6E; 32]);
+    let now = Instant::now();
+    let proposer = node_id(2);
+    let mut peer = session(
+        proposer,
+        now,
+        PeerInput::BlockAdmitted(BlockAdmitted {
+            have_held_until: Some(now + Duration::from_secs(1)),
+            ..block_admitted(block_id, coding, proposer)
+        }),
+    );
+    peer.step(now, PeerInput::RecvBlockDone { block_id });
+
+    // One part waits for the flush interval, not the advertisement deadline.
+    assert!(haves(&peer.step(now, ready(block_id, vec![0], false))).is_empty());
+    let flushed = peer.step(now + HAVE_FLUSH_INTERVAL, PeerInput::Tick);
+    assert_eq!(haves(&flushed), vec![vec![0]]);
+    assert!(flushed
+        .events
+        .contains(&PeerEvent::HaveSentToProposer { block_id, count: 1 }));
+
+    // `HAVE_FLUSH_COUNT` parts go out at once in one frame; a repeat does not.
+    let later = now + HAVE_FLUSH_INTERVAL;
+    // `HAVE_FLUSH_COUNT` (32) fits in a `u32`.
+    let batch: Vec<u32> = (0..=HAVE_FLUSH_COUNT as u32).collect();
+    assert_eq!(
+        haves(&peer.step(later, ready(block_id, batch.clone(), false))),
+        vec![batch[1..].to_vec()]
+    );
+    peer.assert_invariants();
 }
 
 /// 03 §5.4: when the peer announces or sends a part this node pushes to

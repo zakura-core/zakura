@@ -893,6 +893,20 @@ impl PeerBlockState {
         self.flags_lost && self.stripe_count(&self.peer_flagged, stripe) < self.push_bound(remote)
     }
 
+    /// Whether a plain `Have` may still announce verified `index` on this
+    /// connection. The block's proposer hears of every part that it did not
+    /// send here (decision-32). Any other peer hears of what it may still
+    /// want (bpv1-73).
+    fn may_announce(&self, index: u32, to_proposer: bool) -> bool {
+        // Widening u32 to usize is lossless on supported targets.
+        let i = index as usize;
+        if to_proposer {
+            !self.recv_record.get(i) && !self.local_have_sent.get(i)
+        } else {
+            !self.peer_block_done && self.peer_may_want(index, true)
+        }
+    }
+
     /// Whether the peer may still want `index`: the index is in range, the
     /// peer has not finished its stripe, announced it, or sent it, and this
     /// node has not announced it. With `or_decodable`, a stripe the peer can
@@ -1534,8 +1548,8 @@ impl PeerState {
             .entry(block_id)
             .or_insert_with(|| PeerBlockState::new(coding, proposer_node, as_proposer));
         // decision-26: the first admission fixes the pacing; a repeat changes
-        // nothing.
-        if first {
+        // nothing. The proposer's `Have`s are unpaced (decision-32).
+        if first && self.remote_node != proposer_node {
             state.have_held_until = have_held_until;
             state.have_delayed = have_held_until.is_some();
         }
@@ -1828,42 +1842,17 @@ impl PeerState {
             return;
         }
         // decision-32: the proposer hears of every part this node verifies,
-        // except the parts it sent here, at once and outside decision-26's
-        // pacing. The proposer holds every part, so it never asks for one.
-        if self.remote_node == block.proposer_node {
-            let announced: Vec<u32> = indices
-                .into_iter()
-                .filter(|&index| {
-                    // Widening u32 to usize is lossless on supported targets.
-                    let i = index as usize;
-                    !block.recv_record.get(i) && !block.local_have_sent.get(i)
-                })
-                .collect();
-            for &index in &announced {
-                block.local_have_sent.set(index as usize);
-            }
-            for chunk in announced.chunks(W2_MAX_HAVE_INDICES) {
-                let mut indices = chunk.to_vec();
-                indices.sort_unstable();
-                step.events.push(PeerEvent::HaveSentToProposer {
-                    block_id,
-                    count: indices.len(),
-                });
-                step.outputs.push(send_have(
-                    block_id,
-                    &block.coding,
-                    HaveFlags::Plain,
-                    indices,
-                ));
-            }
-            return;
-        }
-        if block.peer_block_done {
+        // except the parts it sent here, outside decision-26's pacing. The
+        // indices batch like any other `Have` (`HAVE_FLUSH_COUNT`,
+        // `HAVE_FLUSH_INTERVAL`). The proposer holds every part, so it never
+        // asks for one, and its `BlockDone` drops nothing.
+        let to_proposer = self.remote_node == block.proposer_node;
+        if block.peer_block_done && !to_proposer {
             return;
         }
 
         for index in indices {
-            if !block.peer_may_want(index, true) {
+            if !block.may_announce(index, to_proposer) {
                 continue;
             }
             if !block.pending_have.contains(&index) {
@@ -1972,17 +1961,25 @@ impl PeerState {
         batch.dedup();
         // Rerun the skip rules of `handle_ready`: the peer may have announced,
         // sent, or finished meanwhile (bpv1-73).
-        batch.retain(|&idx| !block.peer_block_done && block.peer_may_want(idx, true));
+        let to_proposer = self.remote_node == block.proposer_node;
+        batch.retain(|&idx| block.may_announce(idx, to_proposer));
         for &idx in &batch {
             block.local_have_sent.set(idx as usize);
         }
         let delayed = block.have_delayed;
         for chunk in batch.chunks(W2_MAX_HAVE_INDICES) {
             if !chunk.is_empty() {
-                step.events.push(PeerEvent::HaveSent {
-                    block_id,
-                    count: chunk.len(),
-                    delayed,
+                step.events.push(if to_proposer {
+                    PeerEvent::HaveSentToProposer {
+                        block_id,
+                        count: chunk.len(),
+                    }
+                } else {
+                    PeerEvent::HaveSent {
+                        block_id,
+                        count: chunk.len(),
+                        delayed,
+                    }
                 });
                 step.outputs.push(send_have(
                     block_id,
@@ -2551,8 +2548,10 @@ impl PeerState {
             return;
         }
         block.peer_block_done = true;
-        // A held batch stays, so the deadline counts it as skipped.
-        if block.have_held_until.is_none() {
+        // A held batch stays, so the deadline counts it as skipped. The
+        // proposer's `BlockDone` means it holds every part, which it always
+        // does, so its batch stays too (decision-32).
+        if block.have_held_until.is_none() && self.remote_node != block.proposer_node {
             block.pending_have.clear();
             block.pending_have_since = None;
         }

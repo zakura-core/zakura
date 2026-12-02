@@ -679,7 +679,8 @@ impl Share {
 ///   with the fewest pushed seeds of the stripe, then the earliest seed
 ///   arrival. A node whose holders all push reaches `k` with source parts
 ///   only and skips the decode (decision-10). One withholding holder leaves
-///   its stripe short, and the nodes it serves must pull.
+///   its stripe short, and the nodes it serves must pull. If the parity
+///   holder is lost too, they repair from the proposer (decision-20).
 /// - deal-2 copies a neighbour's parts to the next-earliest neighbour as
 ///   other seeds while losing it would leave a stripe below `k` distinct
 ///   parts at the others (bpv1-67). Padding counts as held.

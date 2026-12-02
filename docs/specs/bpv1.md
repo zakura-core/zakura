@@ -1493,10 +1493,14 @@ The policy gives up the withholding margin. Under the default deal-1, any
 parts. Under the source-first policy, one holder that withholds or runs late
 leaves the stripe short at every node it serves. Such a node pulls once its
 pending push turns late. It pulls the withheld source part from a node that
-regenerated it, or a parity part, which costs it a decode. Pushing `δ` parity parts of each stripe would restore a margin of
-`floor(δ / cap)` holders, but a node's first `k` of `k + δ` pushed parts are
-all source parts with probability only `1 / C(k + δ, δ)`, which is
-`1 / (k + 1)` for `δ = 1`. The policy therefore pushes no parity.
+regenerated it, or a parity part, which costs it a decode. deal-2 still
+guards only the loss of one neighbour (bpv1-67). If the stripe's parity
+holder is lost too, the other neighbours can hold fewer than `k` parts, so
+nobody regenerates the part. The node then repairs from the proposer through
+its `BlockDone` (decision-20). Pushing `δ` parity parts of each stripe would
+restore a margin of `floor(δ / cap)` holders, but a node's first `k` of
+`k + δ` pushed parts are all source parts with probability only
+`1 / C(k + δ, δ)`, which is `1 / (k + 1)` for `δ = 1`. The policy therefore pushes no parity.
 
 A direct copy carries the push flag only, so it never starts a second holder
 push. A direct copy can cross the holder push of the same part; the receiver

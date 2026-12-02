@@ -99,6 +99,7 @@ pub(crate) fn route_peer_output(
             unreceived_slots,
             ..
         } if unreceived_slots.is_empty() => BlockInput::PlanPulls {
+            peer,
             block_id,
             stripe,
             peer_states: peer_states(),

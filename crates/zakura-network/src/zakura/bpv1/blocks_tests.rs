@@ -1614,6 +1614,7 @@ fn scenario_proposer_reuse_recompute_entry_filter_solve_and_disconnect() {
     let stale = proposer.step(ProposerInput::EncodeDone {
         work_id: WorkId(999),
         encoded: encode_body(&Profile::TINY, &body, 2).unwrap(),
+        paths: TemplatePaths::default(),
     });
     assert!(stale.outputs.is_empty());
 
@@ -2612,9 +2613,82 @@ fn encoded_proposer(
     let done = proposer.step(ProposerInput::EncodeDone {
         work_id,
         encoded: encode_body(profile, body, 2).unwrap(),
+        paths: TemplatePaths::default(),
     });
     let commitment = set_commitment(&done.outputs);
     (proposer, commitment)
+}
+
+/// F-988: a body's Merkle paths live in its prepared encoding. Encodes that
+/// finish out of order, then evictions, keep the paths of exactly the
+/// encodings the proposer still holds.
+#[test]
+fn template_paths_live_and_die_with_their_encoding() {
+    let mut proposer = ProposerState::new(ProposerConfig::new([0x22; 32], node_id(1)));
+    let body = |tag: u8| vec![tag; 64];
+    let paths = |tag: u8| TemplatePaths {
+        tx_count: 2,
+        txid_siblings: vec![[tag; 32]],
+        auth_siblings: vec![[tag; 32]],
+    };
+    let build = |proposer: &mut ProposerState, tag: u8| {
+        let built = proposer.step(ProposerInput::TemplateBuilt {
+            template_id: TemplateId(u64::from(tag)),
+            body_identity: compute_body_identity(2, &body(tag)),
+            light_client_root: [0; 32],
+        });
+        built
+            .outputs
+            .iter()
+            .find_map(|o| match o {
+                ProposerOutput::StartEncode { work_id } => Some(*work_id),
+                _ => None,
+            })
+            .expect("a new body starts an encode")
+    };
+    let finish = |proposer: &mut ProposerState, tag: u8, work_id| {
+        let done = proposer.step(ProposerInput::EncodeDone {
+            work_id,
+            encoded: encode_body(&Profile::TINY, &body(tag), 2).unwrap(),
+            paths: paths(tag),
+        });
+        set_commitment(&done.outputs).commitment_hash
+    };
+
+    // Bodies 1 and 2 encode at once, and 2 finishes first.
+    let (work_1, work_2) = (build(&mut proposer, 1), build(&mut proposer, 2));
+    let mut commitments = vec![(2, finish(&mut proposer, 2, work_2))];
+    commitments.push((1, finish(&mut proposer, 1, work_1)));
+    // Later bodies evict the oldest encodings.
+    for tag in 3..=u8::try_from(MAX_PREPARED_ENCODINGS + 2).unwrap() {
+        let work_id = build(&mut proposer, tag);
+        commitments.push((tag, finish(&mut proposer, tag, work_id)));
+
+        for &(tag, commitment_hash) in &commitments {
+            // A header-only refresh reuses the encoding only while it is held.
+            let held = proposer
+                .clone()
+                .step(ProposerInput::TemplateBuilt {
+                    template_id: TemplateId(1_000),
+                    body_identity: compute_body_identity(2, &body(tag)),
+                    light_client_root: [0; 32],
+                })
+                .events
+                .iter()
+                .any(|e| matches!(e, ProposerEvent::EncodeReused { .. }));
+            let found = proposer
+                .prepared_paths(commitment_hash, 2)
+                .map(|(body_identity, paths)| (body_identity, paths.clone()));
+            assert_eq!(
+                found,
+                held.then(|| (compute_body_identity(2, &body(tag)), paths(tag))),
+                "body {tag}: the paths follow the encoding"
+            );
+            assert_eq!(proposer.prepared_paths(commitment_hash, 3), None);
+        }
+    }
+    // Body 2 finished first, so it went first.
+    assert_eq!(proposer.prepared_paths(commitments[0].1, 2), None);
 }
 
 /// Steps `Solved` for a block at height 100 whose coinbase commits
@@ -3343,6 +3417,7 @@ fn fix14_templates_during_one_encode_share_it_and_each_get_a_commitment() {
     let done = proposer.step(ProposerInput::EncodeDone {
         work_id: encodes[0],
         encoded: encode_body(&Profile::TINY, &body, 2).unwrap(),
+        paths: TemplatePaths::default(),
     });
     let mut committed: Vec<u64> = done
         .outputs

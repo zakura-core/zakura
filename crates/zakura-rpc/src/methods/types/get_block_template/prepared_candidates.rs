@@ -803,6 +803,11 @@ mod tests {
             &cache.lock().server.entries[0].transaction_bytes
         ));
         assert_eq!(bytes, serialized_transactions(&block));
+        // Mined-block submission sizes a resolved block from the solved header and these bytes.
+        assert_eq!(
+            solved.block.header.zcash_serialized_size() + bytes.len(),
+            solved.block.zcash_serialized_size()
+        );
         insert(&cache, &block, "client", ClientProposal);
         assert!(cache
             .resolve("client", header)

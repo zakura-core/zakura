@@ -68,7 +68,8 @@ fn idle_continuation_indexes_are_bounded_and_cannot_block_new_readers() {
         assert_eq!(leases.continuations.len(), MAX_RETAINED_PATH_LEASES);
         assert!(!leases
             .continuations
-            .contains_key(&SourceId::from_digest([0; 32])));
+            .iter()
+            .any(|cached| cached.peer == SourceId::from_digest([0; 32])));
     }
     // An evicted index is only a cache miss, even when the request is a continuation.
     // Ordinary slots fill first, and the last short path uses the reserve.
@@ -148,6 +149,47 @@ fn continuation_cache_matches_session_target_and_first_locator() {
         assert!(reader
             .release_retained_path(source, session, next.lease_id, next_scope)
             .unwrap());
+    }
+}
+
+/// Two subscriptions of one session that take turns toward one target each
+/// continue their own cached path instead of displacing the other's.
+#[test]
+fn subscriptions_taking_turns_each_continue_their_own_path() {
+    let (runtime, _db, _, path) = reconciled_store_with_finalized_prefix(6);
+    let reader = runtime.reader();
+    let source = SourceId::from_digest([0xd6; 32]);
+    let target = path[5].hash;
+    let scope = HeaderWorkAuthority::for_target(&runtime.publisher().snapshot(), target);
+    // Leases a one-header page after `after` and returns the path index it used.
+    let page = |after: block::Hash| {
+        let RetainedPathLeaseOutcome::Acquired(lease) = reader
+            .acquire_retained_path(source, 7, target, &[after], scope)
+            .unwrap()
+        else {
+            panic!("each page has capacity");
+        };
+        let index = runtime
+            .leases
+            .lock()
+            .unwrap()
+            .get(source, 7, lease.lease_id, Instant::now())
+            .unwrap()
+            .retained_path;
+        assert!(matches!(
+            reader
+                .read_retained_path(source, 7, lease.lease_id, scope, after, 1)
+                .unwrap(),
+            RetainedPathReadOutcome::Page(_)
+        ));
+        index
+    };
+    // Both walk from one locator, so their cursors match the same request.
+    let first = page(path[2].hash);
+    let second = page(path[2].hash);
+    for after in [path[3].hash, path[4].hash] {
+        assert!(Arc::ptr_eq(&first, &page(after)));
+        assert!(Arc::ptr_eq(&second, &page(after)));
     }
 }
 

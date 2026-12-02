@@ -20,7 +20,9 @@
 //! and no subscription ends because a lease expired. Each page after the first
 //! acquires with the last header sent as its only locator. State's
 //! continuation index answers that without a new ancestry walk only while the
-//! lease target stays the same. On the path, the target is the initial target.
+//! lease target stays the same. State keeps an index for each subscription a
+//! session may hold, so subscriptions that take turns don't displace each
+//! other's. On the path, the target is the initial target.
 //! After it, a run of pages pins the tip of [`Port::selected_chain`] it started
 //! toward and keeps leasing toward that tip until it reaches it, so a tip that
 //! moves every page still costs one walk per run, not one per page. Whether

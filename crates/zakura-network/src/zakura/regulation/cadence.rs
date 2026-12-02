@@ -410,6 +410,37 @@ impl SharedBucket {
         }
     }
 
+    /// Spends a token at `now` for work that already ran. With none left,
+    /// the bucket owes it: its next token pays for it, so the bucket earns
+    /// that token one interval later, and until then it is in debt.
+    pub(crate) fn charge(&self, now: Instant) {
+        let mut bucket = self
+            .bucket
+            .lock()
+            .unwrap_or_else(zakura_rt::sync::PoisonError::into_inner);
+        let bucket = bucket.get_or_insert_with(|| Bucket::new(self.cadence, now));
+        bucket.refill(now);
+        if !bucket.take() {
+            // After a refill, an empty bucket's next token is due after `now`,
+            // so the deferred refill is too.
+            bucket.last_refill += self.cadence.refill_interval;
+        }
+    }
+
+    /// Whether the bucket owes no token at `now`, or else when its debt from
+    /// [`Self::charge`] clears.
+    pub(crate) fn paid_up(&self, now: Instant) -> Result<(), Instant> {
+        match self
+            .bucket
+            .lock()
+            .unwrap_or_else(zakura_rt::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            Some(bucket) if bucket.last_refill > now => Err(bucket.last_refill),
+            _ => Ok(()),
+        }
+    }
+
     /// When the bucket earns its next token, as of its latest refill, or
     /// `None` before its first use.
     pub(crate) fn next_token_at(&self) -> Option<Instant> {

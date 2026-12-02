@@ -1,6 +1,6 @@
 # Spec: `zakura-quic` transport
 
-Status: draft for review, 2026-12-01. Version 0.39.
+Status: draft for review, 2026-12-02. Version 0.40.
 This document is authoritative for the `zakura-quic` crate, its configuration,
 its wire behavior and its `quinn-proto` dependency policy.
 [Decision 0003](../decisions/zakura/0003-zakura-quic-transport.md) records the
@@ -103,14 +103,16 @@ Version 0.37 sets the default initial congestion window to 512 KiB so short
 BPv1 part bursts are not stalled by CUBIC's application-limited window growth
 on fresh connections; it changes CTRL-4, COMPAT-13 and §16, and §17ai lists
 each change.
-Version 0.38 replaces `quinn-proto`'s CUBIC with a Zakura-owned RFC 9438
+Version 0.38 counts block sync's larger `Status` capacity in the default
+connection cost; it changes CTRL-26, and §17aj lists the change.
+Version 0.39 replaces `quinn-proto`'s CUBIC with a Zakura-owned RFC 9438
 controller whose congestion-avoidance epoch skips idle time, so the first
 burst after an idle gap no longer doubles the window each round trip, and adds
 an optional loss floor for the window; it changes CTRL-3 and §16, adds CTRL-41,
-and §17aj lists each change.
-Version 0.39 has `zakura-network` set each service stream's priority, so BPv1
+and §17ak lists each change.
+Version 0.40 has `zakura-network` set each service stream's priority, so BPv1
 goes ahead of bulk transfer queued on the same connection; it changes CTRL-40,
-API-5 and §16, and §17ak lists each change.
+API-5 and §16, and §17al lists each change.
 
 ## 0. Conventions
 
@@ -1129,9 +1131,9 @@ Rules for every key:
 | --- | --- | --- | --- | --- | --- | --- |
 | CTRL-1 | `recv_buffer_bytes` | u32 | 7,340,032 | 65,536 – 1 GiB | `socket2` `set_recv_buffer_size` | The Iroh backend's netwatch value |
 | CTRL-2 | `send_buffer_bytes` | u32 | 7,340,032 | 65,536 – 1 GiB | `socket2` `set_send_buffer_size` | The Iroh backend's netwatch value |
-| CTRL-3 | `congestion_controller` | enum `cubic` \| `new_reno` | `cubic` | — | `congestion_controller_factory` | MUST be set explicitly, even for the default. Changing the default needs the PLAN step 12 fleet A/B and a spec change. The driver wraps the factory per connection to observe the controller (OBS-12). **Changed in 0.38.** `cubic` is `zakura-quic`'s RFC 9438 controller, not `quinn-proto`'s: its congestion-avoidance epoch MUST exclude idle periods (RFC 9438 §5.8): when an ACK batch leaves nothing in flight, the next ACK moves the epoch start forward by the time from draining the path to sending the next acknowledged packet, and one ACK MUST NOT grow the target window past 1.5 × the window (§4.2). `new_reno` stays `quinn-proto`'s. |
+| CTRL-3 | `congestion_controller` | enum `cubic` \| `new_reno` | `cubic` | — | `congestion_controller_factory` | MUST be set explicitly, even for the default. Changing the default needs the PLAN step 12 fleet A/B and a spec change. The driver wraps the factory per connection to observe the controller (OBS-12). **Changed in 0.39.** `cubic` is `zakura-quic`'s RFC 9438 controller, not `quinn-proto`'s: its congestion-avoidance epoch MUST exclude idle periods (RFC 9438 §5.8): when an ACK batch leaves nothing in flight, the next ACK moves the epoch start forward by the time from draining the path to sending the next acknowledged packet, and one ACK MUST NOT grow the target window past 1.5 × the window (§4.2). `new_reno` stays `quinn-proto`'s. |
 | CTRL-4 | `initial_window_bytes` | optional u64 | 524,288 (512 KiB) | 14,720 – 16 MiB | `{Cubic,NewReno}Config::initial_window` | **Changed in 0.37.** Overrides `quinn-proto`'s ~12 KiB default (CTRL-0). Small per-peer BPv1 part bursts (~32–64 KiB for a 2 MiB block) leave CUBIC application-limited and trap fresh connections around 65–96 KiB for tens of minutes; starting at 512 KiB removes cold-start pacing without increasing congestion in 80-node 2 MiB fleet trials. Unset in code (`None`) keeps `quinn-proto`'s controller default. |
-| CTRL-41 | `min_window_bytes` | optional u64 | unset | 14,720 – 16 MiB | `zakura-quic`'s CUBIC | **New in 0.38.** A loss stops reducing the window at this floor. A loss below the floor keeps the current window. Persistent congestion still drops to two datagrams (RFC 9002 §7.6.2). Unset keeps RFC 9002's two-datagram minimum. Startup fails when it is set with `new_reno`. |
+| CTRL-41 | `min_window_bytes` | optional u64 | unset | 14,720 – 16 MiB | `zakura-quic`'s CUBIC | **New in 0.39.** A loss stops reducing the window at this floor. A loss below the floor keeps the current window. Persistent congestion still drops to two datagrams (RFC 9002 §7.6.2). Unset keeps RFC 9002's two-datagram minimum. Startup fails when it is set with `new_reno`. |
 | CTRL-5 | `stream_receive_window_bytes` | u32 | 16 MiB | 64 KiB – 256 MiB | `stream_receive_window` | The Iroh backend's constant |
 | CTRL-6 | `receive_window_bytes` | u32 | 32 MiB | 64 KiB – 1 GiB | `receive_window` | The Iroh backend's constant; the window each connection starts with, which may be below CTRL-5 |
 | CTRL-7 | `send_window_bytes` | u64 | 32 MiB | 64 KiB – 1 GiB | `send_window` | The Iroh backend's constant |
@@ -1163,9 +1165,9 @@ IPv4 address or global IPv6 /64, ADM-3),
   negotiates its streams, the application raises its receive window once
   (API-9) by the receive share of each stream kind it negotiated, so an
   admitted connection holds that window plus `send_window_bytes`:
-  155,772,611 B at the defaults on Mainnet and Testnet with `tx-relay`
-  and BPv1 registered, 151,512,771 B without `tx-relay`, and
-  146,859,715 B without BPv1. Per-stream receive
+  155,803,351 B at the defaults on Mainnet and Testnet with `tx-relay`
+  and BPv1 registered, 151,543,511 B without `tx-relay`, and
+  146,890,455 B without BPv1. Per-stream receive
   windows sit inside the connection window and add nothing.
   `zakura_quic::connection_memory_bytes` is the only implementation of the
   handshake cost, and `ConnectionMemory` in `zakura-network` of the admitted
@@ -1226,7 +1228,7 @@ These are not configurable. Changing one needs a spec change.
   higher priority than bulk transfer on the same connection: BPv1 control
   (30), BPv1 data (20) and header sync (10) run above block sync, discovery,
   legacy gossip and tx relay (0). Priority is local and never on the wire.
-  **Changed in 0.39.**
+  **Changed in 0.40.**
 
 ## 10. Migration
 
@@ -2796,6 +2798,21 @@ Changed:
 
 ## 17aj. Changes in version 0.38
 
+Block sync's `Status` now follows header sync's cadence, at most one a
+second with a capacity of 602, so a new tip reaches peers without waiting
+for a refill. Its receive share grows by 580 × 53 B, 30,740 B per
+connection.
+
+Changed:
+
+- **CTRL-26.** An admitted connection holds 155,803,351 B at the defaults on
+  Mainnet and Testnet, and 157,896,961 B on Regtest. The default
+  `peer_memory_budget_bytes` stays 18 GiB, which covers Regtest's need for
+  102 connections (18,521,409,126 B). It still funds 108 connections at
+  Mainnet defaults.
+
+## 17ak. Changes in version 0.39
+
 `quinn-proto` 0.11's `Cubic` measures the congestion-avoidance epoch from the
 last congestion event in wall-clock time. Zakura's connections sit idle for
 10–75 s between blocks. By the next block, the epoch has run far past `K`, so
@@ -2821,7 +2838,7 @@ Changed:
 - **§16.** Tests for the epoch shift, the growth caps, regrowth past the last
   maximum and the floor.
 
-## 17ak. Changes in version 0.39
+## 17al. Changes in version 0.40
 
 `zakura-quic` exposed `set_priority`, but `zakura-network` never called it.
 Every stream ran at `quinn-proto`'s default priority 0, so BPv1 parts shared

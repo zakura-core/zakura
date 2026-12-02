@@ -13,8 +13,8 @@ pub(super) struct StatusDelivery {
     last_queued: Option<BlockSyncStatus>,
     retry_at: Instant,
     /// The Status a cadence deferral held back, and when. A Status with a
-    /// higher tip is due at once, since the connection's cadence may send a
-    /// new tip early.
+    /// higher tip is due at once, since the connection's cadence sends a new
+    /// tip a second after the previous Status, not a correction's 30 s later.
     deferred: Option<(BlockSyncStatus, Instant)>,
 }
 
@@ -107,8 +107,8 @@ mod tests {
         assert_eq!(delivery.next_deadline(pruned, true), Some(cadence));
         let pruned = status(1_001, 6_001);
         assert_eq!(delivery.next_deadline(pruned, true), Some(cadence));
-        // A new tip is due at once; the connection's cadence decides whether
-        // it may go out early.
+        // A new tip is due at once; the connection's cadence decides when it
+        // may go out.
         let new_tip = status(1_000, 6_002);
         assert_eq!(delivery.next_deadline(new_tip, true), Some(now));
         delivery.queued(correction, now);

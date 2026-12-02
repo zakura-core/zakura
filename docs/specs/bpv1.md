@@ -49,9 +49,9 @@ the BPv1 implementation decisions:
   and `BlockDone`, never `Have`. `BlockDone` means the sender holds every
   part. Repair rounds, but not normal pulls, may ask any `BlockDone` peer.
 - **`Have`s to the proposer (decision-32):** Every node announces to the
-  proposer each verified part that the proposer did not send it, at once and
-  unpaced. The proposer never pulls these parts. Its trace then records when
-  each neighbour obtained each part.
+  proposer each verified part that the proposer did not send it, unpaced and
+  batched like other `Have`s. The proposer never pulls these parts. Its trace
+  then records when each neighbour obtained each part.
 - **Estimate-based repair (decision-22):** Repair starts after `SLOW_X` × one
   part's estimated arrival time without progress, doubling per round. The first
   repair round releases the body claim, so native block sync races.
@@ -520,7 +520,8 @@ connection. The receiver's relay-flagged indices become its pushed seeds.
 The receiver holds flagged indices as pending claims: it does not pull them
 until they turn late, and it releases a late push like a late pull (section
 7). Each flagged `Have` starts its own late time from its own estimated
-arrival, so a later flag never delays an earlier one. A pending push belongs
+arrival, behind the parts the same session already owes, so a later flag
+never delays an earlier one. A pending push belongs
 to the session that flagged it. When the peer reconnects and flags it again on
 its new session, the push moves to that session and keeps its earlier late time.
 A flag from a session the node has already replaced or removed expects nothing,
@@ -634,9 +635,13 @@ peer is lying. The receiver cannot yet check such a message.
     a node-wide byte bound, and an age bound `EARLY_AGE`. The byte bounds count
     what the receiver holds: a held `Have` costs its frame, or its block id
     plus its decoded indices, whichever is larger, because a bitmap byte names
-    up to eight indices. When a peer's record is full, the receiver pauses
-    reading that peer's data stream until entries leave the record. Pausing is
-    not a violation. Admission is local work, so the pause ends.
+    up to eight indices. When a peer's record lacks room for one largest
+    `Part`, the receiver pauses reading that peer's data stream until entries
+    leave enough room. If the configured cap is smaller than one largest
+    `Part`, the receiver pauses when the record fills. Pausing is not a violation.
+    If admission needs an unknown parent for metadata from this session, the
+    receiver keeps reading so the parent header can arrive on the same stream.
+    The byte cap still applies. Early frames that do not fit are dropped.
   - The metadata crossed, but this node dropped it: admission rejected the
     peer's copy, or the retired block left the retired record. The message
     spends one of two per-peer counters, parts and announced indices, and
@@ -1133,8 +1138,9 @@ to skip sends, and to measure lag.
 
 A node SHOULD send the block's proposer an unflagged `Have` for each part it
 verifies, received or reconstructed, unless the proposer sent it that part
-(decision-32). It sends the `Have` at once, without pacing, and also after the
-proposer's `BlockDone`. It MUST NOT push or send the proposer a part. The
+(decision-32). It sends the `Have` without decision-26's pacing, batched like
+any other announcement for at most `HAVE_FLUSH_MS` or `HAVE_FLUSH_COUNT`
+indices, and also after the proposer's `BlockDone`. It MUST NOT push or send the proposer a part. The
 proposer accepts these `Have`s under the usual cadence and retired-counter
 rules, records them for its trace, and never pulls for them.
 
@@ -1323,6 +1329,18 @@ on a `Have` when all of these hold:
 - the parts committed to the announcer stay within
   `max(2 parts, 2 × bw × rtt)` (decision-21).
 
+The committed parts are every pull the node planned from the announcer,
+including one the session has not yet sent, and the flagged pushes the
+announcer still owes. The announcer writes those pushes ahead of a later pull
+on the same data stream. Only a collecting block owes parts: a block that falls
+back drops its pending pulls and pushes.
+
+One announcer's room serves every active block, so a stripe can fall short of
+`k` while another block holds that room. When a part, a released or ended
+pull, or a session's end frees an announcer's room, the node plans again every
+stripe that it left short for lack of that announcer's room. A tick drops its
+late pushes and repair claims before it plans.
+
 `bw` is the windowed max of the peer's delivery-rate samples and the
 transport's `rate_in`. When a `Want` ends with parts, the node takes one sample:
 
@@ -1507,7 +1525,10 @@ push. A direct copy can cross the holder push of the same part; the receiver
 drops the second copy as surplus.
 
 The proposer queues each neighbour's deal-1 and deal-2 seeds after its
-`HeaderMeta`. It releases that neighbour's direct copies once the
+`HeaderMeta`. A neighbour's seeds take their stripes in turn, each stripe in
+plan order, so no stripe waits for another to finish on the proposer's link.
+The leading stripe rotates across the neighbours that hold seeds of more than
+one stripe. It releases that neighbour's direct copies once the
 connection's data writer has nothing queued or in flight, so they follow the
 neighbour's own seeds and wait for no other connection. Each release takes up
 to `COPY_BATCH` copies behind one push-flagged `Have`. Before each copy the

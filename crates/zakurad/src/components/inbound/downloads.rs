@@ -1835,11 +1835,20 @@ where
     }
 }
 
-/// Another body for this header can pass the local height window or correct a commitment
-/// mismatch or duplicate-transaction rejection.
+/// Another body for this header can pass the local height window, or correct a commitment
+/// mismatch, a duplicate-transaction rejection, or a rejection of data that NU5 transaction IDs
+/// do not commit to (ZIP 244): the coinbase input height, or authorizing data whose header
+/// binding is unconfirmed.
 fn another_copy_can_verify(error: &BoxError) -> bool {
+    use zakura_consensus::{RouterError, VerifyBlockError};
     use zakura_header_chain::BodyVerificationClass;
     if error.is::<GossipHeightWindowError>() {
+        return true;
+    }
+    // Matched by variant: its retryable class also covers a missing parent, which no body fixes.
+    if matches!(error.downcast_ref::<RouterError>(), Some(RouterError::Block { source })
+        if matches!(**source, VerifyBlockError::AuthDataUnconfirmed { .. }))
+    {
         return true;
     }
 
@@ -1847,7 +1856,9 @@ fn another_copy_can_verify(error: &BoxError) -> bool {
         BodyVerificationClass::PayloadMismatch(_) => true,
         BodyVerificationClass::ConsensusInvalid(rule) => matches!(
             rule.as_str(),
-            "block.duplicate_transaction" | "checkpoint.duplicate_transaction"
+            "block.duplicate_transaction"
+                | "checkpoint.duplicate_transaction"
+                | "transaction.coinbase_expiry_block_height"
         ),
         BodyVerificationClass::Duplicate | BodyVerificationClass::Retryable(_) => false,
     }

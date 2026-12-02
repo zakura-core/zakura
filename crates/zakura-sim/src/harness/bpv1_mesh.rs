@@ -660,7 +660,7 @@ impl Mesh {
             .expect("a v6 transaction serializes");
         let payload = self.mirrors[0]
             .bpv1
-            .prepare_template_commitment(LIGHT_CLIENT_ROOT, height, 2, &body)
+            .prepare_template_commitment(LIGHT_CLIENT_ROOT, height, &[tx.unmined_id()], &body)
             .expect("mirror 0 prepares a commitment for a post-NU7 template");
         let mut commitment = vec![0x6a, u8::try_from(payload.len()).expect("a short push")];
         commitment.extend_from_slice(&payload);

@@ -1109,8 +1109,7 @@ impl<S: UdpIo> ConnTask<S> {
             .saturating_add(self.quinn_shrink_debt);
         let next_window = if desired > current_credit {
             let grow = desired - current_credit;
-            let grow_due =
-                grow >= (window / 8).max(1) || self.quinn_receive_window <= window / 2;
+            let grow_due = grow >= (window / 8).max(1) || self.quinn_receive_window <= window / 2;
             if !force && !grow_due {
                 self.credit_flush_at
                     .get_or_insert_with(|| now() + CREDIT_FLUSH_DELAY);

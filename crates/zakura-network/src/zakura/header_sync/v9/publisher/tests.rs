@@ -2378,6 +2378,60 @@ fn a_near_tip_open_gets_its_walk_token_back() {
     assert!(!held, "spent walks keep their tokens");
 }
 
+/// After a reorg off a follower's last header, its next lease walks the new
+/// tip's ancestry, finds no locator, and is refused. That walk spends the
+/// walk meter even though the follower's near-tip `Open` got its token back.
+#[tokio::test]
+async fn a_follow_lease_refused_after_a_walk_spends_the_walk_meter() {
+    use super::state::{Page, OPEN_WALKS};
+    use crate::zakura::regulation::SharedBucket;
+
+    let port = FakePort::new(Semaphore::MAX_PERMITS);
+    let genesis = port.genesis;
+    let target = port.grow(1)[0];
+    let meter = SharedBucket::new(OPEN_WALKS);
+    let mut owner = PublisherOwner::new(limits()).with_open_walks(meter.clone());
+    let mut subscriber = Subscriber::new();
+    let open = subscriber.open(target.hash, vec![genesis], credit(), AuxSchema::None);
+    assert_eq!(owner.apply(&open), Ok(Applied::Live));
+    let now = zakura_rt::time::Instant::now();
+    let first = owner
+        .state
+        .next_job::<HB>(Some(&snapshot(target, 1, genesis)), now)
+        .expect("the meter is full");
+    let page = Page {
+        parent: genesis,
+        last: target,
+        target,
+        count: 1,
+        reaches_target: true,
+        payload_len: HEADERS_RESPONSE_FIXED_BYTES + entry_bytes(HB, AuxSchema::None),
+    };
+    assert!(owner.state.commit(first.key, &page));
+    // A longer branch from genesis replaces the follower's last header.
+    let fork = port.store().tree.extend(genesis, 2);
+    port.select(fork[1]);
+    let follow = owner
+        .state
+        .next_job::<HB>(Some(&snapshot(fork[1], 2, genesis)), now)
+        .expect("the new tip is above the last header");
+    let lease_owner = LeaseOwner {
+        peer: SourceId::from_digest(peer(7).digest()),
+        session_id: 1,
+    };
+    let output = super::run_job::<HB>(&*port, lease_owner, &meter, &follow).await;
+    assert!(matches!(
+        output,
+        Err(Refusal::Settled(Output::End(
+            HeadersOutcomeCode::SubscriptionSuperseded
+        )))
+    ));
+    for _ in 1..OPEN_WALKS.capacity {
+        assert!(meter.take(now).is_ok());
+    }
+    assert!(meter.take(now).is_err(), "the refused walk spent a token");
+}
+
 /// A peer that reopens for walks soon meets the meter, and each `Open` the
 /// meter holds back still ends once its token returns: within one refill
 /// interval, far below a subscriber's 30 s request timeout.

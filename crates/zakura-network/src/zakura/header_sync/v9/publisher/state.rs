@@ -72,7 +72,8 @@ use crate::zakura::{
 ///   of paths across all peers, so peers that take turns can evict each
 ///   other's, and a page with no record to send can wait and retry. Each
 ///   later job whose leases walked more retained headers than its page
-///   carries spends a token after the walk.
+///   carries spends a token after the walk, and so does one whose lease
+///   storage refuses after walking.
 ///
 /// A near-tip `Open` without auxiliary records gets its token back: when its
 /// first page reaches the target in at most [`NEAR_TIP_HEADERS`] headers, and

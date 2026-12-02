@@ -377,6 +377,7 @@ pub fn replay_bpv1_block_bytes(bytes: &[u8]) -> BlockReplaySummary {
                 peer_states,
             },
             13 => BlockInput::PlanPulls {
+                peer,
                 block_id: block.id,
                 stripe: block.stripe(b),
                 peer_states,

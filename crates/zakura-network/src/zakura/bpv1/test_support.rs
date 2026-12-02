@@ -727,13 +727,14 @@ impl MachineMesh {
         parts: Vec<VerifiedPart>,
     ) {
         let block_id = envelope.block_id;
+        let coding = envelope.coding;
         let peers: Vec<NodeId> = self.nodes[node]
             .peers
             .keys()
             .map(|&p| self.nodes[p].id)
             .collect();
         let plan = seed_plan(
-            &envelope.coding,
+            &coding,
             self.nodes[node].id,
             &peers,
             self.nodes[node].table.paths(),
@@ -749,7 +750,7 @@ impl MachineMesh {
                 parts: parts.clone(),
             },
         );
-        for output in queue_seeds(block_id, &plan, &parts) {
+        for output in queue_seeds(block_id, &coding, &plan, &parts) {
             let ProposerOutput::QueueSeeds {
                 peer,
                 seeds,

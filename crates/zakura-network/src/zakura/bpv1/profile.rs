@@ -140,6 +140,13 @@ impl Profile {
         stripe_bits + slot_bits
     }
 
+    /// Largest `Part` frame payload under this profile:
+    /// `block_id(32) || index(4) || depth(1) || siblings(32 × depth) || S_MAX`.
+    pub const fn max_part_payload_bytes(&self) -> usize {
+        // `s_max` is a `u32`, which fits in `usize` on every supported target.
+        32 + 4 + 1 + 32 * self.max_proof_depth() + self.s_max as usize
+    }
+
     /// Whether the part-size parameters are well formed: an even non-zero
     /// granule that divides `0 < s_min <= s_max`, and a non-zero `STRIPE_K`.
     const fn is_valid(&self) -> bool {

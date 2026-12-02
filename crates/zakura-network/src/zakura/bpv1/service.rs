@@ -981,11 +981,16 @@ impl Bpv1Handle {
         // that joins its encode waits until the encode ends.
         let results = EncodeResults::default();
         let mut own_results = lock(&results);
+        // The proposer lock stays held until the template has found the
+        // encode it joined, so that encode can't finish and leave first.
         let (step, joined) = {
-            let step = self.node.step_proposer(ProposerInput::TemplateBuilt {
-                template_id,
-                body_identity,
-                light_client_root,
+            let mut proposer = self.node.lock_proposer();
+            let step = proposer.change(|proposer| {
+                proposer.step(ProposerInput::TemplateBuilt {
+                    template_id,
+                    body_identity,
+                    light_client_root,
+                })
             });
             let mut encodes = lock(&self.node.encodes);
             if step
@@ -3115,12 +3120,11 @@ mod tests {
         assert_eq!(prefix.payload.as_ptr(), received);
     }
 
-    #[test]
-    fn templates_joining_an_encode_each_get_their_commitment() {
-        // A template for a body that is already encoding waits for
-        // that encode and gets its own commitment instead of `None`.
+    /// A BPv1 handle on a Regtest node with NU7 active and one live session,
+    /// which `prepare_commitment` needs before it prepares a template.
+    fn handle_with_a_session() -> (tokio::runtime::Runtime, Arc<Bpv1Service>, Bpv1Handle) {
         let runtime = tokio::runtime::Runtime::new().expect("test runtime starts");
-        let _guard = runtime.enter();
+        let guard = runtime.enter();
         let network = zakura_chain::parameters::Network::new_regtest(
             zakura_chain::parameters::testnet::ConfiguredActivationHeights {
                 nu7: Some(1),
@@ -3130,7 +3134,7 @@ mod tests {
         );
         let local = zakura_quic::NodeSecretKey::from_bytes(&[1; 32]).public();
         let peer = zakura_quic::NodeSecretKey::from_bytes(&[2; 32]).public();
-        let (_svc, handle) = super::super::test_support::start(
+        let (svc, handle) = super::super::test_support::start(
             Profile::TINY,
             network,
             local,
@@ -3157,6 +3161,16 @@ mod tests {
                 })),
             },
         );
+        drop(guard);
+        (runtime, svc, handle)
+    }
+
+    #[test]
+    fn templates_joining_an_encode_each_get_their_commitment() {
+        // A template for a body that is already encoding waits for
+        // that encode and gets its own commitment instead of `None`.
+        let (runtime, _svc, handle) = handle_with_a_session();
+        let _guard = runtime.enter();
         let body = vec![7u8; 32 * 1024];
 
         // Holding the proposer lock queues three callers behind it. The first
@@ -3194,6 +3208,40 @@ mod tests {
         assert!(commitments
             .iter()
             .all(|c| c.part_root == commitments[0].part_root));
+    }
+
+    /// A template that joins an encode finds it even when the encode finishes
+    /// right after the join: each round's callers start together on a new
+    /// body, so joins and finishes interleave.
+    #[test]
+    fn a_template_finds_the_encode_it_joined_when_the_encode_finishes_at_once() {
+        let (runtime, _svc, handle) = handle_with_a_session();
+        let _guard = runtime.enter();
+        // One placeholder ID stands for the body's one transaction.
+        let after_coinbase = [UnminedTxId::Legacy(zakura_chain::transaction::Hash(
+            [7; 32],
+        ))];
+        const CALLERS: u8 = 4;
+        for round in 0..1_000u32 {
+            let body: Arc<[u8]> = round.to_le_bytes().repeat(256).into();
+            let start = Arc::new(std::sync::Barrier::new(usize::from(CALLERS)));
+            let callers: Vec<_> = (0..CALLERS)
+                .map(|i| {
+                    let (handle, body, start) =
+                        (handle.clone(), Arc::clone(&body), Arc::clone(&start));
+                    std::thread::spawn(move || {
+                        start.wait();
+                        handle.prepare_commitment([i; 32], Height(5), &after_coinbase, &body)
+                    })
+                })
+                .collect();
+            for caller in callers {
+                assert!(
+                    caller.join().expect("caller finishes").is_some(),
+                    "round {round}: every template gets a commitment"
+                );
+            }
+        }
     }
 
     #[test]

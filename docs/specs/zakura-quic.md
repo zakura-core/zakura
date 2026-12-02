@@ -1,6 +1,6 @@
 # Spec: `zakura-quic` transport
 
-Status: draft for review, 2026-12-02. Version 0.44.
+Status: draft for review, 2026-12-02. Version 0.45.
 This document is authoritative for the `zakura-quic` crate, its configuration,
 its wire behavior and its `quinn-proto` dependency policy.
 [Decision 0003](../decisions/zakura/0003-zakura-quic-transport.md) records the
@@ -122,10 +122,13 @@ SOCK-13, OBS-1 and §16, and §17an lists each change.
 Version 0.43 receives up to 32 datagrams per system call on Linux with
 `recvmmsg`, and lets one endpoint wakeup route 64; it changes DEP-7,
 SOCK-13, DRV-8, OBS-1 and §16, and §17ao lists each change.
-Version 0.44 replaces the per-connection memory budget with one node-wide
+Version 0.44 raises the stream read-ahead from 4 KiB to 64 KiB, so a run of
+small frames costs one request to the connection task; it changes DRV-6,
+API-10, CTRL-26 and §16, and §17ap lists each change.
+Version 0.45 replaces the per-connection memory budget with one node-wide
 memory pool, in which receive credit follows requests and send windows
 follow the congestion window; it changes ADM-12, CTRL-26, §9.1, API-9 and
-§16, and §17ap lists each change.
+§16, and §17aq lists each change.
 
 ## 0. Conventions
 
@@ -684,10 +687,11 @@ The driver follows the P2P stack's routine and reactor pattern. No lock guards a
   the application consumes, and Zakura's stream queue limits reach the peer as
   flow control.
   A read takes at most the bytes it asked for, capped at 256 KiB
-  (`READ_BATCH_BYTES`). `read` and `read_exact` ask for at least 4 KiB
-  (`READ_AHEAD_BYTES`), so a small frame costs one request. A frame-header
-  read therefore leaves a large body in `quinn-proto`, under the peer's flow
-  control, until the application asks for it.
+  (`READ_BATCH_BYTES`). `read` and `read_exact` ask for at least 64 KiB
+  (`READ_AHEAD_BYTES`), so a run of small frames costs one request. A
+  frame-header read therefore leaves a body beyond 64 KiB in `quinn-proto`,
+  under the peer's flow control, until the application asks for it.
+  **Changed in 0.44** (was 4 KiB).
 - **DRV-7.** Dropping the last `Conn` handle closes the connection with code 0.
   Stream handles hold the connection open. Dropping the last `QuicEndpoint`
   handle closes the endpoint (API-7).
@@ -1302,7 +1306,9 @@ reads as unset, so those nodes also get the small handshake windows.
   Each bound socket still queues at most `SOCKET_DATAGRAM_QUEUE_BYTES`
   (256 MiB, DRV-3), and a closed connection releases its stream buffers
   under ADM-13. `base` and `ρ` cover connection and stream bookkeeping and
-  allocator overhead, which the pool doesn't lease.
+  allocator overhead, which the pool doesn't lease. The pool also doesn't
+  lease our writes still waiting for send credit (DRV-4) or each stream's
+  read-ahead (DRV-6, up to 64 KiB per stream), so they come on top of `B`.
 
 No release compiles both backends. There is no `transport` switch: the release
 that adds the direct backend deletes the Iroh backend (PLAN step 10).
@@ -1607,7 +1613,7 @@ The public surface of `zakura-quic`. Changing it is a semver change of the crate
   - The hold travels with the stream's next command (read, stop or drop), so
     the task applies it in order with the reads it covers. Read-ahead lets
     a hold reach the task after its bytes were read, which can over-grant by
-    at most the stream's read-ahead (4 KiB) per stream.
+    at most the stream's read-ahead (64 KiB) per stream.
   - Dropping a `CreditHold` adds its bytes to a per-connection counter and
     wakes the task only when the counter leaves zero. The task takes the
     released total once per drive loop.
@@ -1907,7 +1913,7 @@ this release tolerates, and keep each hard change explicit.
 | The seeded X25519MLKEM1024 completes against the production group in both roles and replays its shares for the same seed and node | TLS-9, API-2 |
 | A dialer that offers X25519MLKEM1024 sends its hello as two 1,200-byte Initial datagrams and pads it with a third (DIAL-8). A refused dial is decided and answered once per datagram, and a retried one decided once per datagram. A hello refused at its first datagram and accepted at its second keeps its charge and holds a pending handshake until the deadline. A one-datagram hello, which only a dialer with classical groups alone sends, is refused at its first datagram and cancelled, and leaves no other attempt behind past the handshake deadline; a hello with no ALPN in common, which spans two, fails as a handshake | ADM-1, ADM-3, ADM-7, API-3 |
 | On the deterministic scheduler, with no tokio runtime, two `bind_with` endpoints with the same seeded inputs, plan and UTC origin send byte-identical datagrams through a Retry handshake and an echoed stream, in one process and in fresh processes. Leaving out any seeded input, or changing the seed or the UTC origin, changes the bytes, and host time doesn't | API-2, TLS-9, ADM-10, DEP-2 |
-| Cancelled reads lose no data; cancelled writes keep their order; concurrent streams keep their data apart; a transfer larger than the receive window completes | DRV-4–DRV-6 |
+| Cancelled reads lose no data; cancelled writes keep their order; concurrent streams keep their data apart; a transfer larger than the receive window completes; a header read leaves the rest of a larger body in `quinn-proto`; a 64 KiB run of small frames comes from one request | DRV-4–DRV-6 |
 | Dropping the last `Conn` closes the connection | DRV-7 |
 | GRO segments don't share an allocation | DRV-3 |
 | A stopped stream returns its credit; a cancelled `accept_bi` hands its stream to the next call | DRV-9, DRV-10 |
@@ -3046,9 +3052,26 @@ Changed:
 
 ## 17ap. Changes in version 0.44
 
+`read` and `read_exact` asked the connection task for at least 4 KiB. A
+reader of small frames, such as BPv1 `Have`s, therefore sent one request to
+the connection task, and waited for its reply, per 4 KiB of frames. A block
+burst brings each receiver thousands of such frames.
+
+Changed:
+
+- **DRV-6.** The read-ahead is 64 KiB. A frame-header read still leaves a
+  larger body in `quinn-proto` under the peer's flow control.
+- **API-10.** A hold that reaches the task after its bytes were read can
+  over-grant by at most 64 KiB per stream, up from 4 KiB.
+- **CTRL-26.** Each stream's read-ahead is resident memory on top of the
+  budget.
+- **§16.** A test that a 64 KiB run of small frames comes from one request.
+
+## 17aq. Changes in version 0.45
+
 `peer_memory_budget_bytes` sized every connection for worst-case windows, so
 an idle peer held as much memory as a busy one, and the budget bounded only
-QUIC flow-control credit. Version 0.44 replaces it with one node-wide
+QUIC flow-control credit. Version 0.45 replaces it with one node-wide
 `[memory]` budget and a lease pool. An idle peer holds only its bases,
 receive credit follows the node's requests, and send windows follow the
 congestion window.

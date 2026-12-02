@@ -2840,6 +2840,37 @@ async fn a_header_read_takes_only_the_header_from_quinn() {
     .unwrap();
 }
 
+/// DRV-6: a 64 KiB run of small frames, such as BPv1 `Have`s or a part's
+/// tail, comes from one request. The first frame's read takes the whole run
+/// out of quinn-proto, and the frames behind it need nothing more.
+#[tokio::test]
+async fn a_run_of_small_frames_costs_one_read_request() {
+    const FRAME: usize = 64;
+    const RUN: usize = 64 * 1024;
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let (_server, _client, conn, inbound) = held_pair(8).await;
+        let (mut send, _recv) = conn.open_bi().await.unwrap();
+        send.write_all(&[9; 2 * RUN]).await.unwrap();
+        let (_send, mut recv) = inbound.accept_bi().await.unwrap();
+        // usize fits in u64 on supported targets.
+        while inbound.stats().await.unwrap().connection.udp_rx.bytes < 2 * RUN as u64 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut frame = [0; FRAME];
+        recv.read_exact(&mut frame).await.unwrap();
+        tokio::time::sleep(crate::LOAD_INTERVAL * 4).await;
+        // usize fits in u64 on supported targets.
+        assert_eq!(inbound.load().delivered_bytes, RUN as u64);
+        for _ in 1..RUN / FRAME {
+            recv.read_exact(&mut frame).await.unwrap();
+        }
+        tokio::time::sleep(crate::LOAD_INTERVAL * 4).await;
+        assert_eq!(inbound.load().delivered_bytes, RUN as u64);
+    })
+    .await
+    .unwrap();
+}
+
 /// Takes the first stream's data and then rejects the connection, the way
 /// Zakura closes a peer that fails its control handshake.
 struct ChurnAcceptor;

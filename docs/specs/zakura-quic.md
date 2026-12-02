@@ -1,6 +1,6 @@
 # Spec: `zakura-quic` transport
 
-Status: draft for review, 2026-12-02. Version 0.40.
+Status: draft for review, 2026-12-02. Version 0.42.
 This document is authoritative for the `zakura-quic` crate, its configuration,
 its wire behavior and its `quinn-proto` dependency policy.
 [Decision 0003](../decisions/zakura/0003-zakura-quic-transport.md) records the
@@ -110,10 +110,16 @@ controller whose congestion-avoidance epoch skips idle time, so the first
 burst after an idle gap no longer doubles the window each round trip, and adds
 an optional loss floor for the window; it changes CTRL-3 and §16, adds CTRL-41,
 and §17ak lists each change.
-Version 0.40 replaces the per-connection memory budget with one node-wide
+Version 0.40 has `zakura-network` set each service stream's priority, so BPv1
+goes ahead of bulk transfer queued on the same connection; it changes CTRL-40,
+API-5 and §16, and §17al lists each change.
+Version 0.41 batches small receive-window grows, so a reader that releases a
+credit hold per frame no longer costs the peer a MAX_DATA packet per frame; it
+changes API-10 and §16, and §17am lists each change.
+Version 0.42 replaces the per-connection memory budget with one node-wide
 memory pool, in which receive credit follows requests and send windows
 follow the congestion window; it changes ADM-12, CTRL-26, §9.1, API-9 and
-§16, and §17al lists each change.
+§16, and §17an lists each change.
 
 ## 0. Conventions
 
@@ -1301,10 +1307,13 @@ These are not configurable. Changing one needs a spec change.
 
 ### 9.3 Stream priority
 
-- **CTRL-40.** `zakura-network` MAY set a stream's priority once `SendStream`
-  exposes `quinn-proto`'s `set_priority`. Block announcements and control
-  messages SHOULD run at a higher priority than bulk block-sync bodies on the
-  same connection. The P1 gate is block-propagation p99 under concurrent sync.
+- **CTRL-40.** `zakura-network` sets each service stream's priority from its
+  declaration when it admits the stream's session, on both the opening and the
+  accepting side. Block announcements and control messages MUST run at a
+  higher priority than bulk transfer on the same connection: BPv1 control
+  (30), BPv1 data (20) and header sync (10) run above block sync, discovery,
+  legacy gossip and tx relay (0). Priority is local and never on the wire.
+  **Changed in 0.40.**
 
 ## 10. Migration
 
@@ -1498,8 +1507,10 @@ The public surface of `zakura-quic`. Changing it is a semver change of the crate
   (DRV-4, DRV-5). A `SendStream` write may return before `quinn-proto` accepts
   its data, so a write error can belong to an earlier write (DRV-4):
   - `SendStream`: `write_all`, `write_chunk` (no copy), `flush`,
-    `set_priority`, `finish`, `reset` and `stopped`. `set_priority` maps to `quinn-proto`'s
-    stream priority (higher first) and is ordered with the stream's writes.
+    `set_priority`, `priority`, `finish`, `reset` and `stopped`.
+    `set_priority` maps to `quinn-proto`'s stream priority (higher first) and
+    is ordered with the stream's writes. `priority` returns the value the
+    handle last set.
     `stopped` returns a future that doesn't borrow the handle. It resolves
     with the peer's STOP_SENDING code (DRV-9), or with the close reason once
     the connection closes. It costs no task, and a stop wakes only that
@@ -1579,8 +1590,15 @@ The public surface of `zakura-quic`. Changing it is a semver change of the crate
     a hold reach the task after its bytes were read, which can over-grant by
     at most the stream's read-ahead (4 KiB) per stream.
   - Dropping a `CreditHold` adds its bytes to a per-connection counter and
-    wakes the task only when the counter leaves zero. The task grows the
-    window by the released total once per drive loop.
+    wakes the task only when the counter leaves zero. The task takes the
+    released total once per drive loop.
+  - `quinn-proto` queues a MAX_DATA frame for every grow. The task gives it a
+    grow at once only when the grow reaches an eighth of the window, which
+    is `quinn-proto`'s own rule for read credit, or when the window
+    `quinn-proto` has is at or below half. A smaller grow waits up to 10 ms
+    (`CREDIT_FLUSH_DELAY`) for more releases, and the task's timer covers the
+    wait. A shrink and a `set_limits` window apply at once. **Changed in
+    0.41.**
   - A shrink below the bytes already granted becomes `quinn-proto` debt that
     later reads repay first, so the peer never gains credit while a hold
     covers it.
@@ -1831,6 +1849,7 @@ this release tolerates, and keep each hard change explicit.
 | Identity known-answer and key-file round trip | ID-1–ID-7, SEC-1 |
 | Key list round trip, each ID-8 refusal, byte-for-byte re-encoding of an unknown entry, and node-ID known answers | ID-8–ID-11 |
 | TLS refusal matrix | TLS-1–TLS-8, SEC-2 |
+| An admitted header-sync stream runs at its declared priority; BPv1 control outranks BPv1 data, which outranks header sync, which outranks block sync and tx relay | CTRL-40 |
 | Transport-profile snapshot: the transport, endpoint and server configs match a field-by-field snapshot; the congestion controller follows the config; the TLS configs refuse early data, tickets and SNI | WIRE-5–WIRE-10, WIRE-14, ADM-5, CTRL-3, TLS-10, TLS-11 |
 | Buffer read-back and clamp warning: bind under a lowered `rmem_max` in a user namespace | SOCK-3–SOCK-5 |
 | Busy-socket loopback run: zero `lost_packets` caused by the sender, bidirectional, 64 MiB | SOCK-6, G7 |
@@ -1873,7 +1892,7 @@ this release tolerates, and keep each hard change explicit.
 | A stopped stream returns its credit; a cancelled `accept_bi` hands its stream to the next call | DRV-9, DRV-10 |
 | `SendStream::stopped` resolves with the peer's code when the peer stops the stream, and with the close reason when the connection closes | API-5, DRV-9 |
 | Raising the stream limit admits a blocked opener; the load snapshot reports delivered bytes, accepted send bytes, path `cwnd`, open streams and the path; the final sample names the local close cause | API-9, OBS-3 |
-| A shrink below granted credit becomes debt that reads repay before a new grant (pins `quinn-proto`); a greedy sender's delivered minus released bytes never exceed the window under random holds, reads and releases; releasing a hold unblocks a sender stuck on `DATA_BLOCKED` | API-10 |
+| A shrink below granted credit becomes debt that reads repay before a new grant (pins `quinn-proto`); a greedy sender's delivered minus released bytes never exceed the window under random holds, reads and releases; releasing a hold unblocks a sender stuck on `DATA_BLOCKED`; per-frame releases send no MAX_DATA until the grows reach an eighth of the window or the 10 ms timer, and a shrink or a new limit applies at once | API-10 |
 | Admission ordering, refuse, ignore, retry, timeout | ADM-1–ADM-7, SEC-3, SEC-4 |
 | Inbound connections and handshakes stop at their share while dials still get the reserved quarter | ADM-3 |
 | The endpoint counts pending handshakes under the acceptor's `pending_group` | ADM-1, ADM-7, API-3 |
@@ -2928,9 +2947,47 @@ Changed:
 
 ## 17al. Changes in version 0.40
 
+`zakura-quic` exposed `set_priority`, but `zakura-network` never called it.
+Every stream ran at `quinn-proto`'s default priority 0, so BPv1 parts shared
+each congestion window round-robin with tx relay, block sync and header sync.
+On the 80-node 8 MB fleet trials of 2026-11-30, non-BPv1 traffic was 48.7% of
+QUIC bytes (54.77 GB), and 94.7% of QUIC traffic ran in intervals that
+overlapped a block's propagation. The BPv1 spec already requires control to
+outrank data.
+
+Changed:
+
+- **CTRL-40.** `zakura-network` sets each admitted stream's declared
+  priority. BPv1 control and data and header sync run above the bulk
+  services, which stay at 0.
+- **API-5.** `SendStream::priority` returns the priority the handle last set.
+- **§16.** Tests for the declared order and for the priority of an admitted
+  stream.
+
+## 17am. Changes in version 0.41
+
+`zakura-network` holds the receive credit of each frame it admits until the
+service handles the frame, so each frame read ends with one release. The
+connection task grew `quinn-proto`'s receive window on every drive loop that
+saw a release. `quinn-proto` 0.11 queues a MAX_DATA frame for every grow, so
+the receiver sent up to one ack-eliciting packet per frame it read. On the
+80-node 8 MB fleet trials of 2026-11-30, the fleet sent 104k–267k `Have`
+frames per block, and a block's T90 latency followed its `Have` count
+(r = 0.80–0.89).
+
+Changed:
+
+- **API-10.** A grow smaller than an eighth of the window waits up to 10 ms
+  for more releases, unless `quinn-proto`'s window is down to half. Shrinks
+  still apply at once, so the hold bound is unchanged.
+- **§16.** Tests that per-frame releases coalesce into one MAX_DATA frame at
+  the timer, and that large grows, shrinks and new limits apply at once.
+
+## 17an. Changes in version 0.42
+
 `peer_memory_budget_bytes` sized every connection for worst-case windows, so
 an idle peer held as much memory as a busy one, and the budget bounded only
-QUIC flow-control credit. Version 0.40 replaces it with one node-wide
+QUIC flow-control credit. Version 0.42 replaces it with one node-wide
 `[memory]` budget and a lease pool. An idle peer holds only its bases,
 receive credit follows the node's requests, and send windows follow the
 congestion window.

@@ -227,8 +227,8 @@ impl ConnShared {
     }
 
     /// Returns `bytes` of a dropped hold to the connection's window. Only the
-    /// release that finds nothing pending wakes the task, which adds back
-    /// every release since its last drive at once.
+    /// release that finds nothing pending wakes the task, which takes every
+    /// release since its last drive at once (API-10).
     pub(crate) fn release_credit(&self, bytes: u64) {
         if bytes > 0 && self.released_credit.fetch_add(bytes, Ordering::AcqRel) == 0 {
             self.credit_released.notify_one();

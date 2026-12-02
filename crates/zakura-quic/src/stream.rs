@@ -55,6 +55,8 @@ pub struct SendStream {
     /// first, with their sizes.
     pending: VecDeque<(usize, WriteReply)>,
     pending_bytes: usize,
+    /// The priority this handle last set.
+    priority: i32,
 }
 
 impl SendStream {
@@ -65,6 +67,7 @@ impl SendStream {
             state: SendState::Open,
             pending: VecDeque::new(),
             pending_bytes: 0,
+            priority: 0,
         }
     }
 
@@ -216,7 +219,15 @@ impl SendStream {
                 id: self.id,
                 priority,
             })
-            .map_err(|_| ClosedStream::new())
+            .map_err(|_| ClosedStream::new())?;
+        self.priority = priority;
+        Ok(())
+    }
+
+    /// The priority this handle last set with [`set_priority`](Self::set_priority),
+    /// or quinn-proto's default of 0.
+    pub fn priority(&self) -> i32 {
+        self.priority
     }
 
     /// Abandons the stream with an application error code.

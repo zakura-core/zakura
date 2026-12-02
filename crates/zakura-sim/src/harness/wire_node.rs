@@ -1271,6 +1271,7 @@ impl TransportTap {
                 negotiated_limits,
                 inbound_depth,
                 outbound_depth,
+                priority: _,
             } => (
                 Some(conn_id),
                 self.remote(conn_id)?,

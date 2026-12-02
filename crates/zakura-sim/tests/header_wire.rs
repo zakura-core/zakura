@@ -883,6 +883,7 @@ fn tap_run(edit: fn(Vec<Observation>) -> Vec<Observation>) -> RunReport {
             negotiated_limits: limits.clamp(&limits.initial_limits()),
             inbound_depth: 4,
             outbound_depth: 4_096,
+            priority: 10,
         });
     });
     let report = sim.run(&mut NoChecks, &mut MemorySink::default());

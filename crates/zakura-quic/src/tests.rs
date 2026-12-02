@@ -1985,10 +1985,13 @@ async fn set_priority_needs_an_open_stream() {
     tokio::time::timeout(TEST_TIMEOUT, async {
         let (_server, _client, conn, _inbound) = held_pair(8).await;
         let (mut send, _recv) = conn.open_bi().await.unwrap();
+        assert_eq!(send.priority(), 0);
         send.set_priority(5).unwrap();
+        assert_eq!(send.priority(), 5);
         send.write_all(b"x").await.unwrap();
         send.finish().unwrap();
         assert!(send.set_priority(1).is_err());
+        assert_eq!(send.priority(), 5, "a refused change keeps the priority");
     })
     .await
     .unwrap();

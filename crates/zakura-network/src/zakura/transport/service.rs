@@ -203,6 +203,13 @@ pub struct Stream {
     /// A stream that allows indefinite writes relies on its service's bounded
     /// progress policy. Cancelling the session always interrupts a pending write.
     pub write_policy: StreamWritePolicy,
+    /// The stream's local send priority on its QUIC connection.
+    ///
+    /// The transport sends a higher priority's queued data first and shares
+    /// the congestion window round-robin among streams of equal priority.
+    /// Each side sets its own priority, so it is never on the wire. Block
+    /// propagation runs above 0, and bulk transfer stays at 0.
+    pub priority: i32,
 }
 
 impl Stream {
@@ -217,6 +224,7 @@ impl Stream {
         messages: None,
         queue_depths: None,
         write_policy: StreamWritePolicy::Timeout(Duration::from_secs(10)),
+        priority: 0,
     };
 
     /// Defaults for a request/response stream.

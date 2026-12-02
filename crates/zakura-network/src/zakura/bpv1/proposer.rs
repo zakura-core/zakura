@@ -9,7 +9,7 @@
 //! and `BlockDone` to every peer, and pushes each neighbour its seeds behind
 //! flagged `Have`s (`bpv1-9`, `bpv1-17`, `bpv1-67`).
 
-use std::{cmp::Reverse, time::Duration};
+use std::{cmp::Reverse, collections::VecDeque, time::Duration};
 
 use zakura_chain::{
     block::{self, Header},
@@ -460,7 +460,8 @@ impl ProposerState {
                 });
                 // 2. Each neighbour's seeds and direct copies; its session
                 //    releases the copies once its data writer is idle.
-                step.outputs.extend(queue_seeds(block_id, &plan, &parts));
+                step.outputs
+                    .extend(queue_seeds(block_id, &coding, &plan, &parts));
             }
         }
         step
@@ -581,8 +582,13 @@ pub fn by_peer(seeds: &[PlannedSeed]) -> Vec<(NodeId, Vec<PlannedSeed>)> {
 /// One [`ProposerOutput::QueueSeeds`] per neighbour in `plan`: its deal-1
 /// and deal-2 seeds, then its direct copies, the neighbours in order of
 /// their first seed.
+///
+/// A neighbour's seeds take their stripes in turn, so the proposer's link
+/// never writes one stripe whole before the next one starts. The stripe that
+/// leads rotates across neighbours that hold seeds of more than one stripe.
 pub fn queue_seeds(
     block_id: block::Hash,
+    coding: &Coding,
     plan: &SeedPlan,
     parts: &[VerifiedPart],
 ) -> Vec<ProposerOutput> {
@@ -590,7 +596,9 @@ pub fn queue_seeds(
     let part = |seed: &PlannedSeed| parts[seed.index as usize].clone();
     let mut copies = by_peer(&plan.direct);
     let mut outputs = Vec::new();
+    let mut leading_stripe = 0;
     for (peer, seeds) in by_peer(&plan.covering) {
+        let seeds = interleave_stripes(coding, seeds, &mut leading_stripe);
         let copies = copies
             .iter()
             .position(|(p, _)| *p == peer)
@@ -618,6 +626,43 @@ pub fn queue_seeds(
         });
     }
     outputs
+}
+
+/// Reorders one neighbour's `seeds` to take the stripes in turn, starting
+/// at `leading_stripe`, each stripe in its planned order. When the seeds
+/// span more than one stripe, the next neighbour starts at the next stripe.
+fn interleave_stripes(
+    coding: &Coding,
+    seeds: Vec<PlannedSeed>,
+    leading_stripe: &mut u32,
+) -> Vec<PlannedSeed> {
+    if coding.stripes < 2 {
+        return seeds;
+    }
+    // Widening u32 to usize is lossless on supported targets.
+    let stripes = coding.stripes as usize;
+    let mut by_stripe: Vec<VecDeque<PlannedSeed>> = vec![VecDeque::new(); stripes];
+    for seed in seeds {
+        let stripe = coding.split_index(seed.index).map_or(0, |(s, _)| s);
+        by_stripe[stripe as usize].push_back(seed);
+    }
+    if by_stripe.iter().filter(|seeds| !seeds.is_empty()).count() < 2 {
+        return by_stripe.into_iter().flatten().collect();
+    }
+    let start = *leading_stripe as usize;
+    *leading_stripe = (*leading_stripe + 1) % coding.stripes;
+    let mut ordered = Vec::new();
+    loop {
+        let before = ordered.len();
+        for turn in 0..stripes {
+            if let Some(seed) = by_stripe[(start + turn) % stripes].pop_front() {
+                ordered.push(seed);
+            }
+        }
+        if ordered.len() == before {
+            return ordered;
+        }
+    }
 }
 
 /// One neighbour's share of the plan as the deals build it.

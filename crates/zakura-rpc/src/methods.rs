@@ -1982,6 +1982,7 @@ where
         block: Arc<Block>,
         submitted_at: std::time::Instant,
         submission: MinedBlockSubmission,
+        server_transaction_bytes: Option<Arc<[u8]>>,
     ) -> Result<SubmitBlockResponse> {
         let block_verifier_router = self.gbt.block_verifier_router();
         let height = block
@@ -2011,6 +2012,7 @@ where
                 pending_blocks: self.gbt.pending_blocks(),
                 optimistic_block_inventory: self.gbt.optimistic_block_inventory(),
                 bpv1_proposer: self.gbt.bpv1_proposer(),
+                server_transaction_bytes,
             },
             move |outcome| {
                 let submission_lifecycle::VerificationOutcome::Completed(result) =
@@ -4143,7 +4145,7 @@ where
                 }
             },
         };
-        self.run_mined_block_lifecycle(block, submitted_at, MinedBlockSubmission::FullBlock)
+        self.run_mined_block_lifecycle(block, submitted_at, MinedBlockSubmission::FullBlock, None)
             .await
     }
 
@@ -4167,8 +4169,8 @@ where
         }
 
         let reconstruction_start = std::time::Instant::now();
-        let block = match self.gbt.prepared_candidates().resolve(&work_id, header) {
-            Ok(block) => block,
+        let resolved = match self.gbt.prepared_candidates().resolve(&work_id, header) {
+            Ok(resolved) => resolved,
             Err(ResolvePreparedCandidateError::StaleWork) => {
                 metrics::counter!("mining.compact_submission.stale_work").increment(1);
                 return Ok(SubmitSolutionErrorResponse::StaleWork.into());
@@ -4182,7 +4184,12 @@ where
             .record(reconstruction_start.elapsed().as_secs_f64());
 
         let response = self
-            .run_mined_block_lifecycle(block, submitted_at, MinedBlockSubmission::CompactHeader)
+            .run_mined_block_lifecycle(
+                resolved.block,
+                submitted_at,
+                MinedBlockSubmission::CompactHeader,
+                resolved.server_transaction_bytes,
+            )
             .await?;
         if response == SubmitBlockResponse::Accepted {
             metrics::counter!("mining.compact_submission.accepted").increment(1);

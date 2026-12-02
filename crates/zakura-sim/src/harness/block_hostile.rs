@@ -19,9 +19,25 @@ use super::{
     block_sync::BlockScenario,
     ScenarioFamily,
 };
+use zakura_network::zakura::{block_sync_streams, MessageRole};
 
 /// The second tag byte of the first hostile scenario.
 pub const HOSTILE_TAG_BASE: u8 = 0x20;
+
+/// Statuses sent back to back to empty the receiver's `Status` bucket: the
+/// row's declared capacity plus eight.
+fn status_burst() -> u32 {
+    let status = block_sync_streams()[0]
+        .messages
+        .expect("the block-sync stream has a message table")
+        .iter()
+        .find(|rule| rule.name == "status")
+        .expect("stream 6 tables Status");
+    let MessageRole::Announcement { cadence } = status.role else {
+        unreachable!("Status is an announcement")
+    };
+    cadence.capacity + 8
+}
 
 /// One hostile scenario: its family name, the stream-6 ID suffix it reaches,
 /// and whether the probe's frame lands inside an exchange the node opened.
@@ -311,7 +327,7 @@ pub fn hostile_scenarios() -> Vec<Hostile> {
         outside(
             "status-cadence-burst",
             "status/cadence-never-closes",
-            (0..30)
+            (0..status_burst())
                 .map(|_| ProbeFrame::Status {
                     servable_low: 0,
                     servable_high: 0,

@@ -36,7 +36,7 @@ use zakura_storage::header::{
         RetentionEnd, SignalClass, Waiter,
     },
     fixture::HeaderFixture,
-    lease::{LeaseEnd, MAX_RETAINED_PATH_LEASES},
+    lease::{LeaseEnd, MAX_PEER_CONTINUATIONS, MAX_RETAINED_PATH_LEASES},
     Fault, HeaderOp, Outcome, Release,
 };
 
@@ -197,6 +197,7 @@ fn foreign_path(port: &ControlledPort, target: Frontier) -> RetainedHeaderPath {
         HeaderFixture::regtest().anchor(),
         target,
         HeaderWorkAuthority::for_target(&port.engine().snapshot(), target.hash),
+        0,
     )
 }
 
@@ -1129,6 +1130,7 @@ fn released_and_forged_handles_cannot_read() {
         live.common_ancestor,
         live.target,
         live.scope,
+        live.walked,
     );
     let (read, completion) = run(&port, port.read_header_path(forged, first_page()));
     assert!(matches!(read, Ok(ReadPathReply::Unavailable)));
@@ -1179,6 +1181,7 @@ fn records_carry_attribution_and_digests() {
                 path.common_ancestor,
                 path.target,
                 path.scope,
+                path.walked,
             );
             let mut reads = [
                 port.read_header_path(path, first_page()),
@@ -1961,13 +1964,13 @@ fn acquire_read_and_release_paths_publish_their_lease_facts() {
         }
     );
 
-    // A cached path the next acquire can't continue from is discarded.
+    // An acquire that can't continue from a cached path walks and leaves
+    // it, since the peer's other subscription may continue from it.
     let (reply, _) = run(
         &port,
         port.acquire_header_path(acquire(&port, peer(3), 1, chain[2])),
     );
     let fourth = acquired(reply);
-    let l4 = key(peer(3), 1, &fourth);
     complete(&port, port.read_header_path(fourth, page_after(anchor, 1)));
     transactions(&port);
     let (reply, _) = run(
@@ -1976,18 +1979,53 @@ fn acquire_read_and_release_paths_publish_their_lease_facts() {
     );
     let fifth = acquired(reply);
     let txns = transactions(&port);
-    assert_eq!(
-        *lease_fact(&txns[1][0]),
-        LeaseFact::RetentionEnded {
-            lease: l4,
-            why: RetentionEnd::Discarded,
-        }
-    );
     assert!(matches!(
-        lease_fact(&txns[1][1]),
+        lease_fact(&txns[1][0]),
         LeaseFact::Leased { lease, continued_from: None, .. }
             if *lease == key(peer(3), 2, &fifth)
     ));
+    assert_eq!(port.engine().continued_peers(), [peer(3)]);
+}
+
+/// A reserve-class acquire that matches a cached path longer than a page
+/// discards it, and its own walk needs an ordinary slot.
+#[test]
+fn a_reserve_acquire_discards_a_cached_path_beyond_the_reserve() {
+    let (port, chain) = long_chain(4_002);
+    let anchor = HeaderFixture::regtest().anchor();
+    let (reply, _) = run(
+        &port,
+        port.acquire_header_path(acquire(&port, peer(100), 1, chain[4_001])),
+    );
+    let first = acquired(reply);
+    let cached = key(peer(100), 1, &first);
+    complete(&port, port.read_header_path(first, page_after(anchor, 1)));
+    let _ordinary: Vec<_> = (1..u8::try_from(MAX_RETAINED_PATH_LEASES).expect("16 fits u8"))
+        .map(|n| {
+            let mut request = acquire(&port, peer(n), 1, chain[1]);
+            request.locator_hashes = vec![chain[0].hash];
+            acquired(run(&port, port.acquire_header_path(request)).0)
+        })
+        .collect();
+    transactions(&port);
+    let mut continued = acquire(&port, peer(100), 1, chain[4_001]);
+    continued.locator_hashes = vec![chain[0].hash];
+    complete(&port, port.acquire_header_path(continued));
+    let txns = transactions(&port);
+    assert_eq!(
+        txns[1][..2]
+            .iter()
+            .map(lease_fact)
+            .cloned()
+            .collect::<Vec<_>>(),
+        [
+            LeaseFact::RetentionEnded {
+                lease: cached,
+                why: RetentionEnd::Discarded,
+            },
+            LeaseFact::WaiterSet(Waiter::General),
+        ]
+    );
 }
 
 /// The idle sweep's facts come first in the sweeping acquire's
@@ -2049,6 +2087,62 @@ async fn sweeps_and_abandonment_belong_to_their_completion() {
             FactKind::Completed(done),
         ] if !done.delivered
     ));
+}
+
+/// A peer's third partial page evicts its own lowest lease ID first, then
+/// caches the new path.
+#[test]
+fn a_peer_keeps_two_continuations() {
+    let (port, chain) = chain(3);
+    let anchor = HeaderFixture::regtest().anchor();
+    let mut keys = Vec::new();
+    for n in 1..=3 {
+        let (reply, _) = run(
+            &port,
+            port.acquire_header_path(acquire(&port, peer(n), 1, chain[2])),
+        );
+        let path = acquired(reply);
+        keys.push(key(peer(n), 1, &path));
+        complete(&port, port.read_header_path(path, page_after(anchor, 1)));
+    }
+    for _ in 0..MAX_PEER_CONTINUATIONS {
+        let (reply, _) = run(
+            &port,
+            port.acquire_header_path(acquire(&port, peer(2), 1, chain[2])),
+        );
+        let path = acquired(reply);
+        keys.push(key(peer(2), 1, &path));
+        complete(&port, port.read_header_path(path, page_after(anchor, 1)));
+    }
+    let txns = transactions(&port);
+    let last_read = &txns[txns.len() - 2];
+    let newest = *keys.last().expect("five leases");
+    assert_eq!(
+        last_read[..3]
+            .iter()
+            .map(lease_fact)
+            .cloned()
+            .collect::<Vec<_>>(),
+        [
+            LeaseFact::CapabilityEnded {
+                lease: newest,
+                release: Release::LeaseConsumedByRead,
+            },
+            LeaseFact::RetentionEnded {
+                lease: keys[1],
+                why: RetentionEnd::Evicted,
+            },
+            LeaseFact::RetentionCached {
+                lease: newest,
+                last_frontier: chain[0],
+                position: PathPosition::Retained { next: 1 },
+            },
+        ]
+    );
+    assert_eq!(
+        port.engine().continued_peers(),
+        [peer(1), peer(2), peer(2), peer(3)]
+    );
 }
 
 /// A partial page into a full continuation cache evicts the lowest lease

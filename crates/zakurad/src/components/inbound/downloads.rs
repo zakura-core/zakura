@@ -420,8 +420,9 @@ struct Admission {
     /// The downloads stream has shut down and accepts no further recoveries.
     closed: bool,
 
-    /// Local submissions being awaited without reserving download or per-source capacity.
-    local_waits: HashMap<block::Hash, (oneshot::Sender<()>, Arc<()>)>,
+    /// Local submissions being awaited without reserving download or per-source capacity, with
+    /// the source each one would download from.
+    local_waits: HashMap<block::Hash, (oneshot::Sender<()>, Arc<()>, Option<AdvertiserSource>)>,
 
     /// Wakes resolved local waiters when a download releases capacity.
     capacity_changed: Arc<Notify>,
@@ -1041,14 +1042,15 @@ where
         resolution: PendingBlockResolution,
     ) -> DownloadHandle {
         let hash = download.hash;
+        let advertiser = download.advertiser.clone();
         let (cancel_tx, mut cancel_rx) = oneshot::channel();
         let token = Arc::new(());
         admission
             .local_waits
-            .insert(hash, (cancel_tx, token.clone()));
+            .insert(hash, (cancel_tx, token.clone(), advertiser.clone()));
         let changed = admission.capacity_changed.clone();
         let spawner = self.clone();
-        let wait_admission = self.admission.clone();
+        let cleanup_spawner = self.clone();
         let wait_token = token.clone();
         tokio::spawn(async move {
             let wait = async move {
@@ -1076,19 +1078,21 @@ where
                 _ = &mut cancel_rx => Err(("local submission wait cancelled".into(), hash, None)),
                 result = wait => result,
             };
-            {
-                let mut admission = wait_admission
-                    .lock()
-                    .expect("admission is only mutated by non-panicking bookkeeping code");
+            let deferred = {
+                let mut admission = cleanup_spawner.admission();
                 // A parent recovery can replace this waiter. Never remove a newer waiter
                 // for the same hash when cancellation is observed later.
                 if admission
                     .local_waits
                     .get(&hash)
-                    .is_some_and(|(_, current)| Arc::ptr_eq(current, &token))
+                    .is_some_and(|(_, current, _)| Arc::ptr_eq(current, &token))
                 {
                     admission.local_waits.remove(&hash);
                 }
+                advertiser.and_then(|source| cleanup_spawner.admit_deferred(&mut admission, source))
+            };
+            if let Some(deferred) = deferred {
+                let _ = cleanup_spawner.spawned_sender.send(deferred);
             }
             match result {
                 Ok(task) => task
@@ -1116,7 +1120,7 @@ where
         if !admission
             .local_waits
             .get(&hash)
-            .is_some_and(|(_, current)| Arc::ptr_eq(current, token))
+            .is_some_and(|(_, current, _)| Arc::ptr_eq(current, token))
         {
             return Err("local submission wait cancelled or replaced".into());
         }
@@ -1211,6 +1215,9 @@ where
     /// Spawns the download of the hash `source` announced at its in-flight limit, once `source`
     /// is below that limit again (see [`DownloadAction::Deferred`]).
     ///
+    /// The hash keeps waiting while a local-submission waiter would download from `source`, so
+    /// that waiter gets the freed slot first, and the waiter calls this again when it leaves.
+    ///
     /// The hash is dropped, as an announcement refused by the global queue bound would be, if
     /// it is already downloading or awaiting a local submission, or if the queue is full.
     fn admit_deferred(
@@ -1223,7 +1230,12 @@ where
             .get(&source)
             .copied()
             .unwrap_or_default();
-        if admission.closed || in_flight >= source.max_in_flight(self.full_verify_concurrency_limit)
+        if admission.closed
+            || in_flight >= source.max_in_flight(self.full_verify_concurrency_limit)
+            || admission
+                .local_waits
+                .values()
+                .any(|(_, _, waiter_source)| waiter_source.as_ref() == Some(&source))
         {
             return None;
         }
@@ -3181,6 +3193,65 @@ mod tests {
             }
         );
 
+        Ok(())
+    }
+
+    /// A peer's deferred block waits behind a download that was already waiting for that peer's
+    /// slot, so the peer cannot hold back this node's own failed submission by announcing others.
+    #[tokio::test(start_paused = true)]
+    async fn deferred_block_waits_behind_a_local_submission_waiting_for_its_source(
+    ) -> Result<(), BoxError> {
+        let block: Arc<block::Block> =
+            zakura_test::vectors::BLOCK_MAINNET_1_BYTES.zcash_deserialize_into()?;
+        let registry = PendingBlockRegistry::default();
+        let registration = registry.insert(block.clone()).expect("registry is empty");
+        let (mut downloads, mut requests) = downloads_reporting_requests(registry);
+        let peer = zn::PeerSource::LegacySocket(([127, 0, 0, 1], 8233).into());
+
+        assert_eq!(
+            downloads.download_and_verify(hash(99), Some(peer.clone())),
+            DownloadAction::AddedToQueue
+        );
+        tokio::time::timeout(Duration::from_millis(1), requests.recv())
+            .await?
+            .expect("the peer's first block starts");
+        assert_eq!(
+            downloads.download_and_verify(block.hash(), Some(peer.clone())),
+            DownloadAction::AddedToQueue
+        );
+        assert_eq!(
+            downloads.download_and_verify(hash(98), Some(peer.clone())),
+            DownloadAction::Deferred
+        );
+        registration.resolve(Err(()));
+        tokio::task::yield_now().await;
+        assert!(
+            requests.try_recv().is_err(),
+            "the peer's slot is still busy"
+        );
+
+        // The local submission's download takes the first freed slot, and the deferred block
+        // takes the next one.
+        for (finished, next) in [(hash(99), block.hash()), (block.hash(), hash(98))] {
+            let mut admission = downloads.spawner.admission();
+            let (replacement, _) = oneshot::channel();
+            let (sender, _) = admission
+                .cancel_handles
+                .get_mut(&finished)
+                .expect("the peer's current download is active");
+            let _ = std::mem::replace(sender, replacement).send(());
+            drop(admission);
+
+            assert_eq!(
+                tokio::time::timeout(Duration::from_millis(1), requests.recv())
+                    .await?
+                    .expect("the freed slot starts the next block"),
+                zn::Request::BlocksByHashFrom {
+                    hashes: IndexSet::from([next]),
+                    source: peer.clone(),
+                }
+            );
+        }
         Ok(())
     }
 

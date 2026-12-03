@@ -305,6 +305,37 @@ fn dial_count(calls: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> usize {
     calls.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// A dial stopped while its attempt runs ends as soon as that attempt does,
+/// without the backoff a failed attempt would otherwise wait out.
+#[tokio::test(start_paused = true)]
+async fn dial_supervisor_stopped_during_an_attempt_ends_with_it() {
+    let (_tx, registered) = tokio::sync::watch::channel(Vec::<ZakuraPeerId>::new());
+    let stop = CancellationToken::new();
+    let dial = {
+        let stop = stop.clone();
+        move || {
+            let stop = stop.clone();
+            Box::pin(async move {
+                stop.cancel();
+                DialResult::Failed
+            }) as Pin<Box<dyn Future<Output = DialResult> + Send>>
+        }
+    };
+    let started = tokio::time::Instant::now();
+    let end = run_dial_supervisor(
+        redial_test_peer_id(),
+        RegisteredPeers::new(registered, no_moves()),
+        ZakuraTrace::noop(),
+        RedialPolicy::maintain(Duration::from_secs(1), Duration::from_secs(30)),
+        stop,
+        dial,
+    )
+    .await;
+
+    assert_eq!(end, RedialEnd::Ended);
+    assert_eq!(started.elapsed(), Duration::ZERO);
+}
+
 /// A `connect_once` dial that keeps failing gives up after `max_attempts`.
 #[tokio::test]
 async fn dial_supervisor_connect_once_gives_up_after_max_attempts() {

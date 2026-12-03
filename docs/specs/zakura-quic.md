@@ -1,6 +1,6 @@
 # Spec: `zakura-quic` transport
 
-Status: draft for review, 2026-12-02. Version 0.46.
+Status: draft for review, 2026-12-03. Version 0.47.
 This document is authoritative for the `zakura-quic` crate, its configuration,
 its wire behavior and its `quinn-proto` dependency policy.
 [Decision 0003](../decisions/zakura/0003-zakura-quic-transport.md) records the
@@ -133,6 +133,9 @@ Version 0.46 drops the legacy gossip and legacy request stream kinds, so the
 default connection cost leaves out their receive shares, and lowers the
 default `peer_memory_budget_bytes` to 16 GiB; it changes CTRL-26, and §17ar
 lists the change.
+Version 0.47 keeps the legacy connection when a dual-stack upgrade's native
+dial never completes, as when a firewall drops UDP; it changes COMPAT-7,
+ADM-12 and §16, and §17as lists each change.
 
 ## 0. Conventions
 
@@ -958,7 +961,8 @@ is today's Zakura logic.
   nothing else holds it. Legacy upgrade hand-offs carry at most 8 addresses,
   so they fit too unless the reserve is smaller than 8. Below that, a
   hand-off with more addresses than the reserve can't start while inbound
-  is full, and the legacy handshake that carried it times out. A maintained
+  is full, and the legacy handshake that carried it keeps the legacy
+  connection (COMPAT-7). A maintained
   dial that doesn't fit right now fails with `ConnectionLimit` and retries
   without counting an attempt.
 - **ADM-13.** When a connection closes, its connection task MUST release the
@@ -1572,6 +1576,15 @@ protocol.
   to legacy for a peer on the other ALPN without a stall: the native dial
   fails within the handshake bound with an ALPN error, and DIAL-5 backs off.
   `p2p_stack = "zakura"` nodes lose peers on the other ALPN until they upgrade.
+  A dual node's handshake MUST also return the legacy connection when the
+  upgrade's native connection hasn't registered before the handshake would
+  time out, for example because a firewall drops UDP. The caller's identity
+  policy can still close it, as DIAL-10 does for a pinned peer. Zakura gives
+  up the hand-off 200 ms before its 3 s handshake timeout on both ends,
+  counting an outbound TCP connect against that timeout. The responder
+  registers first and can close TCP just before the initiator gives up, so
+  the initiator's upgrade dial still keeps a connection of its own that
+  registers before its in-flight attempt's bound.
 
 ### 13.1 Extensibility
 
@@ -1863,7 +1876,7 @@ this release tolerates, and keep each hard change explicit.
 | The focused `zakura-network` tests and the full workspace suite with Iroh deleted | No regression |
 | Fleet throughput: one 1 GiB transfer and 64 concurrent streams match or beat the noq build in throughput, at no more CPU per GB | G7, PLAN §8 |
 | Netem matrix (PLAN §7.3): the swap branch matches or beats the current release in every cell beyond noise | PLAN §7.4 |
-| Dual-stack node falls back to legacy against the other ALPN | COMPAT-7 |
+| Dual-stack node falls back to legacy against the other ALPN, and when its native dial can't connect | COMPAT-7 |
 
 ## 17. Feature priority
 
@@ -3021,3 +3034,25 @@ Changed:
   `peer_memory_budget_bytes` is 16 GiB, Regtest's need for 102 connections
   (16,489,268,838 B) rounded up to a whole GiB. It funds 108 connections at
   Mainnet defaults.
+
+## 17as. Changes in version 0.47
+
+A dual-stack node whose upgrade dial could never complete, for example
+because a firewall dropped UDP, waited up to 15 s for the native connection
+inside a 3 s legacy handshake. The handshake timed out and dropped the
+working TCP connection too, so two such nodes never connected. Each end's
+hand-off now gives up 200 ms before the handshake timeout, with an outbound
+TCP connect counted against it, and keeps the legacy connection. An
+initiator whose hand-off gave up still keeps a connection its upgrade dial
+registers before the in-flight attempt's bound, in case the responder closed
+TCP first.
+
+Changed:
+
+- **COMPAT-7.** A dual node's handshake returns the legacy connection when
+  the upgrade's native connection hasn't registered before the handshake
+  would time out, not only after an ALPN mismatch.
+- **ADM-12.** A hand-off that can't start while inbound is full keeps the
+  legacy connection instead of timing out its handshake.
+- **§16.** The COMPAT-7 conformance row also covers a native dial that can't
+  connect.

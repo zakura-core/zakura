@@ -789,6 +789,18 @@ async fn real_previous_outputs_and_transaction_fields_are_bound() {
             "{name}"
         );
     }
+    // Only the other input's amount changes. The v7 deltas then no longer balance, so this
+    // checks the post-quantum input's script directly.
+    let cached = |spend: &Spend| {
+        spend
+            .cached(&network(Some(ACTIVATION)), ACTIVATION)
+            .expect("one previous output per input")
+    };
+    assert!(cached(&SPEND).is_valid(1).is_ok());
+    let mut changed = SPEND.clone();
+    changed.previous_outputs[0].value = 100_001u64.try_into().unwrap();
+    assert!(cached(&changed).is_valid(1).is_err(), "other input amount");
+
     let mut changed = SPEND.clone();
     changed.previous_outputs.pop();
     assert!(matches!(

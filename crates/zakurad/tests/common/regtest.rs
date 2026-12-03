@@ -1296,9 +1296,10 @@ async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
             .send_raw_transaction(&spends[index])
             .await
             .expect_err("post-quantum spends are refused before activation");
+        // Before activation a post-quantum input is an oversized legacy scriptSig.
         assert!(
-            !error.to_string().contains("branch"),
-            "refused for the post-quantum rules, not the upgrade: {error}"
+            error.to_string().contains("scriptSig"),
+            "refused by the pre-activation scriptSig limit: {error}"
         );
     }
     pq_mine_block(&client, &net, &[], 0).await?;

@@ -549,12 +549,32 @@ impl SharedNode {
                 drop(task::spawn_named("bpv1-verify-commit", async move {
                     tracing::debug!(target: "bpv1_stage", %block_id,
                         work_id = work_id.0, "commitment_check_started");
-                    let ok = verify_envelope_commitment(
-                        &node.network,
-                        Height(height),
-                        node.chain_id,
-                        &envelope,
-                    );
+                    let envelope = Arc::new(envelope);
+                    let network = node.network.clone();
+                    let chain_id = node.chain_id;
+                    let blocking_envelope = Arc::clone(&envelope);
+                    let ok = match task::spawn_blocking(move || {
+                        verify_envelope_commitment(
+                            &network,
+                            Height(height),
+                            chain_id,
+                            &blocking_envelope,
+                        )
+                    })
+                    .await
+                    {
+                        Ok(ok) => ok,
+                        Err(error) => {
+                            // A local task error must not be attributed to the peer.
+                            tracing::warn!(%block_id, %error, "retrying BPv1 commitment check");
+                            verify_envelope_commitment(
+                                &node.network,
+                                Height(height),
+                                chain_id,
+                                &envelope,
+                            )
+                        }
+                    };
                     tracing::debug!(target: "bpv1_stage", %block_id,
                         work_id = work_id.0, ok, "commitment_check_finished");
                     // decision-26: admission picks the `Have` initial group
@@ -602,6 +622,8 @@ impl SharedNode {
                     let Ok(_permit) = node.decode_sem.clone().acquire_owned().await else {
                         return;
                     };
+                    tracing::debug!(target: "bpv1_stage", %block_id, stripe, job = label,
+                        "stripe_job_started");
                     metrics::gauge!("zakura.p2p.bpv1.work.leases", "kind" => label).increment(1.0);
                     let res = task::spawn_blocking(move || {
                         decode_and_check_stripe(&coding, &enc_id, stripe, &held).map_err(|_| ())
@@ -1778,8 +1800,18 @@ impl Session {
                     let Ok(_permit) = sem.acquire_owned().await else {
                         return;
                     };
-                    let verified =
-                        parse_and_verify_part_frame(&payload, &coding, part_root, token.index);
+                    let frame = payload.clone();
+                    let verified = match task::spawn_blocking(move || {
+                        parse_and_verify_part_frame(&frame, &coding, part_root, token.index)
+                    })
+                    .await
+                    {
+                        Ok(verified) => verified,
+                        Err(error) => {
+                            tracing::warn!(block_id = %token.block_id, %error, "retrying BPv1 part proof");
+                            parse_and_verify_part_frame(&payload, &coding, part_root, token.index)
+                        }
+                    };
                     tracing::debug!(target: "bpv1_stage", block_id = %token.block_id, ?peer,
                         index = token.index, session_gen = token.session_gen,
                         ok = verified.is_some(), "part_proof_finished");

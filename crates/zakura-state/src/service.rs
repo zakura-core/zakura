@@ -3228,6 +3228,15 @@ impl Service<ReadRequest> for ReadStateService {
                 Ok(ReadResponse::HeaderValidationLease(lease))
             }
 
+            ReadRequest::RetainedHeaderFrontier { hash } => {
+                let reader = state.header_chain_reader_receiver.borrow().clone();
+                let frontier = reader
+                    .map(|reader| reader.retained_header_frontier(hash))
+                    .transpose()?
+                    .flatten();
+                Ok(ReadResponse::RetainedHeaderFrontier(frontier))
+            }
+
             ReadRequest::VctRepairContext { owner, height } => {
                 let reader = state.header_chain_reader_receiver.borrow().clone();
                 let context = reader

@@ -1670,6 +1670,21 @@ impl HeaderChainReader {
             .map_err(HeaderChainStoreError::Store)
     }
 
+    pub(crate) fn retained_header_frontier(
+        &self,
+        hash: block::Hash,
+    ) -> Result<Option<Frontier>, HeaderChainStoreError> {
+        let _writer = self
+            .store
+            .writer
+            .lock()
+            .map_err(|_| HeaderChainStoreError::WriterPoisoned)?;
+        Ok(self
+            .store
+            .header_node(hash)?
+            .map(|node| Frontier::new(node.height, node.hash)))
+    }
+
     pub(crate) fn selected_tip(&self) -> Result<Frontier, HeaderChainStoreError> {
         let _writer = self
             .store

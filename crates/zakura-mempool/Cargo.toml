@@ -27,6 +27,7 @@ zcash_script = { workspace = true }
 
 chrono = { workspace = true }
 metrics = { workspace = true }
+serde = { workspace = true, features = ["serde_derive"] }
 thiserror = { workspace = true }
 
 # test feature proptest-impl

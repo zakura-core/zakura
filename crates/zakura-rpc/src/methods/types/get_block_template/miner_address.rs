@@ -46,6 +46,17 @@ impl MinerAddress {
         zaddr.convert_if_network(params.network_type())
     }
 
+    /// Returns the transparent receiver a coinbase can pay, if the address has one.
+    ///
+    /// A TEX address has none, because coinbases don't pay TEX addresses.
+    pub fn transparent_receiver(&self) -> Option<TransparentAddress> {
+        match self {
+            Self::Transparent(addr) => Some(*addr),
+            Self::Unified { transparent, .. } => *transparent,
+            Self::Sapling(_) | Self::Tex(_) => None,
+        }
+    }
+
     /// Decodes an encoded address, returning `None` on any error.
     #[cfg(test)]
     pub(crate) fn decode<P: consensus::Parameters>(params: &P, s: &str) -> Option<Self> {

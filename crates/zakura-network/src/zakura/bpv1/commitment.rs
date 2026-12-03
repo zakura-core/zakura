@@ -18,12 +18,12 @@
 use thiserror::Error;
 use zakura_chain::{
     block::{
-        merkle::{auth_digest_or_placeholder, hash_auth_data_pair, hash_txid_pair, AuthDataRoot},
+        merkle::{hash_auth_data_pair, hash_txid_pair, AuthDataRoot, AUTH_DIGEST_PLACEHOLDER},
         Block, ChainHistoryBlockTxAuthCommitmentHash, ChainHistoryMmrRootHash, Header, Height,
     },
     parameters::{Network, NetworkUpgrade},
     serialization::ZcashSerialize,
-    transaction::Transaction,
+    transaction::{Transaction, UnminedTxId},
     transparent::Output,
 };
 use zakura_quic::NodeId;
@@ -184,20 +184,35 @@ pub fn verify_txid_path(
     }
 
     let coinbase = decode_coinbase(&binding.coinbase)?;
-
-    let txid = coinbase.hash().0;
-    let computed_merkle_root = fold_index0(txid, &binding.txid_siblings, hash_txid_pair);
-    if computed_merkle_root != header.merkle_root.0 {
-        return Err(CommitmentError::TxidPathMismatch);
-    }
+    check_txid_path(header, &coinbase, &binding.txid_siblings)?;
     Ok(coinbase)
 }
 
-/// Decodes the coinbase a `HeaderMeta` binds: a canonical v6 coinbase
-/// transaction of at most `W2_MAX_COINBASE_BYTES` (decision-9).
+/// Checks that `coinbase`'s txid at index 0 reaches `header.merkle_root`
+/// through `txid_siblings`.
+pub fn check_txid_path(
+    header: &Header,
+    coinbase: &Transaction,
+    txid_siblings: &[[u8; 32]],
+) -> Result<(), CommitmentError> {
+    let computed_merkle_root = fold_index0(coinbase.hash().0, txid_siblings, hash_txid_pair);
+    if computed_merkle_root != header.merkle_root.0 {
+        return Err(CommitmentError::TxidPathMismatch);
+    }
+    Ok(())
+}
+
+/// Decodes the coinbase a `HeaderMeta` binds: a canonical v6 or v7 ([ZIP 248])
+/// coinbase of at most `W2_MAX_COINBASE_BYTES` (decision-9).
+///
+/// The check needs no chain context, so it accepts either version at any height
+/// [`verify_commitment`] admits. A v7 coinbase decodes only with the NU7.1 branch ID,
+/// and full block validation rejects one in a block before NU7.1.
 ///
 /// The proposer runs this check before it announces a block, so a coinbase
 /// that receivers refuse never leaves through BPv1.
+///
+/// [ZIP 248]: https://zips.z.cash/zip-0248
 pub fn decode_coinbase(bytes: &[u8]) -> Result<Transaction, CommitmentError> {
     // The byte bound also bounds the parsed coinbase's outputs and script bytes.
     if bytes.is_empty() || bytes.len() > W2_MAX_COINBASE_BYTES {
@@ -209,7 +224,9 @@ pub fn decode_coinbase(bytes: &[u8]) -> Result<Transaction, CommitmentError> {
     if !cursor.is_empty() {
         return Err(CommitmentError::TrailingCoinbaseBytes);
     }
-    if !matches!(coinbase, Transaction::V6 { .. }) {
+    // Both formats commit to the coinbase through a non-malleable txid and an auth
+    // digest, which check-2 and check-3 need.
+    if !matches!(coinbase, Transaction::V6 { .. } | Transaction::V7 { .. }) {
         return Err(CommitmentError::UnsupportedCoinbaseVersion);
     }
     if !coinbase.is_coinbase() {
@@ -297,23 +314,46 @@ pub fn coinbase_paths(block: &Block) -> Result<CoinbasePaths, CommitmentError> {
         .zcash_serialize_to_vec()
         .map_err(|_| CommitmentError::InvalidCoinbaseEncoding)?;
 
-    let txids = block.transactions.iter().map(|tx| tx.hash().0).collect();
-    let txid_siblings = index0_path(txids, hash_txid_pair);
-
-    // ZIP 244 pads the auth-data leaves with zeros to a power of two.
-    let mut auth_digests: Vec<[u8; 32]> = block
-        .transactions
-        .iter()
-        .map(|tx| auth_digest_or_placeholder(tx).0)
-        .collect();
-    auth_digests.resize(auth_digests.len().next_power_of_two(), [0; 32]);
-    let auth_siblings = index0_path(auth_digests, hash_auth_data_pair);
+    // One ZIP 244 pass per transaction gives both leaves.
+    let leaves = block.transactions.iter().map(|tx| {
+        let (txid, auth_digest) = tx.txid_and_auth_digest();
+        (txid.0, auth_digest.unwrap_or(AUTH_DIGEST_PLACEHOLDER).0)
+    });
+    let (txid_siblings, auth_siblings) = index0_paths(leaves);
 
     Ok(CoinbasePaths {
         coinbase: coinbase_bytes,
         txid_siblings,
         auth_siblings,
     })
+}
+
+/// Builds the index-0 txid and auth-data Merkle paths of a block whose
+/// transactions after the coinbase have the IDs `after_coinbase`.
+///
+/// No sibling on a path from leaf 0 covers leaf 0, so the paths hold for every
+/// coinbase. A mining template builds them before its coinbase exists.
+pub fn template_paths(after_coinbase: &[UnminedTxId]) -> (Vec<[u8; 32]>, Vec<[u8; 32]>) {
+    // Leaf 0 is a placeholder for the coinbase, which no sibling reads.
+    let coinbase = ([0; 32], [0; 32]);
+    let leaves = after_coinbase.iter().map(|id| {
+        let auth_digest = id.auth_digest().unwrap_or(AUTH_DIGEST_PLACEHOLDER);
+        (id.mined_id().0, auth_digest.0)
+    });
+    index0_paths(std::iter::once(coinbase).chain(leaves))
+}
+
+/// Builds the index-0 txid and auth-data Merkle paths from each transaction's
+/// `(txid, auth digest)` leaves, in block order.
+fn index0_paths(
+    leaves: impl Iterator<Item = ([u8; 32], [u8; 32])>,
+) -> (Vec<[u8; 32]>, Vec<[u8; 32]>) {
+    let (txids, mut auth_digests): (Vec<_>, Vec<_>) = leaves.unzip();
+    let txid_siblings = index0_path(txids, hash_txid_pair);
+    // ZIP 244 pads the auth-data leaves with zeros to a power of two.
+    auth_digests.resize(auth_digests.len().next_power_of_two(), [0; 32]);
+    let auth_siblings = index0_path(auth_digests, hash_auth_data_pair);
+    (txid_siblings, auth_siblings)
 }
 
 /// Folds leaf 0 up its sibling path, joining nodes with `node`.
@@ -366,8 +406,8 @@ pub enum CommitmentError {
     /// Trailing bytes remained after parsing the coinbase transaction.
     #[error("trailing bytes after coinbase transaction")]
     TrailingCoinbaseBytes,
-    /// Coinbase is not a v6 transaction (decision-9).
-    #[error("coinbase must be a v6 transaction")]
+    /// Coinbase is not a v6 or v7 transaction (decision-9).
+    #[error("coinbase must be a v6 or v7 transaction")]
     UnsupportedCoinbaseVersion,
     /// Supplied transaction is not a coinbase transaction.
     #[error("transaction is not a coinbase")]

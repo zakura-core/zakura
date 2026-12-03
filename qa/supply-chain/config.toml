@@ -486,9 +486,9 @@ criteria = "safe-to-deploy"
 notes = "Common v3.0.0 dependency upgrade; exact-version audit backlog entry pending dedicated package review. This exemption is not an audit certification."
 
 [[exemptions.sha2]]
-version = "0.11.1"
+version = "0.11.2"
 criteria = "safe-to-deploy"
-notes = "Common v3.0.0 dependency upgrade; exact-version audit backlog entry pending dedicated package review. This exemption is not an audit certification."
+notes = "Reached through bip32 when the ZIP 248 consensus tests enable zakura-transparent's transparent-inputs feature (Common 6.0.0-rc.1); exact-version audit backlog entry pending dedicated package review. This exemption is not an audit certification."
 
 [[exemptions.sha2-asm]]
 version = "0.6.4"

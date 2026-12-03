@@ -220,8 +220,6 @@ pub struct CancelHeartbeatTask;
 pub(crate) enum AdvertisedBlockRequest {
     /// The ordinary request to an announcer.
     Primary,
-    /// A primary whose dual-stack caller can report its legacy deadline.
-    TimedPrimary(crate::BlockHedge),
     /// The competing request to a later announcer.
     Hedge,
 }

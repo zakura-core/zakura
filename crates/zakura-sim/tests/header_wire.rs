@@ -12,9 +12,9 @@ use zakura_network::{
     zakura::{
         CloseOutcome, NeutralCause, TransportEvent, TransportObserver, ZakuraLocalLimits,
         ZAKURA_CAP_BLOCK_SYNC_REGULATED, ZAKURA_CAP_DISCOVERY, ZAKURA_CAP_HEADER_SYNC,
-        ZAKURA_CAP_LEGACY_GOSSIP, ZAKURA_DISCOVERY_STREAM_VERSION,
-        ZAKURA_HEADER_SYNC_STREAM_VERSION, ZAKURA_REGULATED_BLOCK_SYNC_STREAM_VERSION,
-        ZAKURA_STREAM_BLOCK_SYNC, ZAKURA_STREAM_DISCOVERY, ZAKURA_STREAM_HEADER_SYNC,
+        ZAKURA_DISCOVERY_STREAM_VERSION, ZAKURA_HEADER_SYNC_STREAM_VERSION,
+        ZAKURA_REGULATED_BLOCK_SYNC_STREAM_VERSION, ZAKURA_STREAM_BLOCK_SYNC,
+        ZAKURA_STREAM_DISCOVERY, ZAKURA_STREAM_HEADER_SYNC,
     },
     Config,
 };
@@ -33,10 +33,8 @@ use zakura_sim::{
 };
 
 /// Every capability bit the node's code defines.
-const EVERY_CAPABILITY: u64 = ZAKURA_CAP_LEGACY_GOSSIP
-    | ZAKURA_CAP_BLOCK_SYNC_REGULATED
-    | ZAKURA_CAP_DISCOVERY
-    | ZAKURA_CAP_HEADER_SYNC;
+const EVERY_CAPABILITY: u64 =
+    ZAKURA_CAP_BLOCK_SYNC_REGULATED | ZAKURA_CAP_DISCOVERY | ZAKURA_CAP_HEADER_SYNC;
 
 /// Header sync plus the other two native services.
 const BROAD: u64 = ZAKURA_CAP_HEADER_SYNC | ZAKURA_CAP_DISCOVERY | ZAKURA_CAP_BLOCK_SYNC_REGULATED;
@@ -883,6 +881,7 @@ fn tap_run(edit: fn(Vec<Observation>) -> Vec<Observation>) -> RunReport {
             negotiated_limits: limits.clamp(&limits.initial_limits()),
             inbound_depth: 4,
             outbound_depth: 4_096,
+            priority: 10,
         });
     });
     let report = sim.run(&mut NoChecks, &mut MemorySink::default());

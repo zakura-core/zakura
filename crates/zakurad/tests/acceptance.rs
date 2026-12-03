@@ -2691,6 +2691,33 @@ async fn regtest_coinbase_names_the_gateway() -> Result<()> {
     common::coinbase::regtest_coinbase_names_the_gateway().await
 }
 
+/// Mines through NU7.1 activation and spends, rejects, and reloads ZIP 248 v7
+/// transactions on Regtest.
+///
+/// See [`common::zip248::v7_transactions_across_nu7_1_test`] for the steps.
+#[tokio::test(flavor = "multi_thread")]
+async fn regtest_v7_transactions_across_nu7_1() -> Result<()> {
+    common::zip248::v7_transactions_across_nu7_1_test().await
+}
+
+/// Mines a ZIP 248 v7 coinbase that pays a unified miner address through Ironwood.
+#[tokio::test(flavor = "multi_thread")]
+async fn regtest_v7_coinbase_pays_ironwood() -> Result<()> {
+    common::zip248::v7_coinbase_pays_ironwood_test().await
+}
+
+/// Relays ZIP 248 v7 blocks, by BPv1, and a v7 transaction between two Regtest nodes.
+#[tokio::test(flavor = "multi_thread")]
+async fn regtest_v7_transactions_relay_between_nodes() -> Result<()> {
+    common::zip248::v7_transactions_relay_between_nodes_test().await
+}
+
+/// Shields a v7 coinbase output into Ironwood and spends it back, with real proofs.
+#[tokio::test(flavor = "multi_thread")]
+async fn regtest_v7_ironwood_round_trip() -> Result<()> {
+    common::zip248::v7_ironwood_round_trip_test().await
+}
+
 #[cfg(feature = "indexer-rpc")]
 #[tokio::test(flavor = "multi_thread")]
 async fn trusted_chain_sync_handles_forks_correctly() -> Result<()> {
@@ -3874,7 +3901,6 @@ async fn generate_with_cookie(
 #[ignore]
 #[cfg(not(target_os = "windows"))]
 async fn disconnects_from_misbehaving_peers() -> Result<()> {
-    use common::regtest::MiningRpcMethods;
     use zakura_chain::parameters::testnet::{self, ConfiguredActivationHeights};
     use zakura_rpc::client::PeerInfo;
 
@@ -3956,7 +3982,7 @@ async fn disconnects_from_misbehaving_peers() -> Result<()> {
         )?;
         Ok((p2p_addr, rpc_addr, admin_addr))
     })();
-    let (node_1_listen_addr, rpc_listen_addr, admin_rpc_listen_addr) = match node_1_listener_result
+    let (node_1_listen_addr, _rpc_listen_addr, admin_rpc_listen_addr) = match node_1_listener_result
     {
         Ok(addresses) => addresses,
         Err(error) => {
@@ -3964,7 +3990,6 @@ async fn disconnects_from_misbehaving_peers() -> Result<()> {
             return Err(error).wrap_err(format!("node 1 startup failed; cleanup: {cleanup:?}"));
         }
     };
-    let rpc_client_1 = RpcRequestClient::new_with_timeout(rpc_listen_addr, EXTENDED_LAUNCH_DELAY);
 
     let network2 = testnet::Parameters::build()
         .with_activation_heights(ConfiguredActivationHeights {
@@ -4040,18 +4065,15 @@ async fn disconnects_from_misbehaving_peers() -> Result<()> {
         .await
         .map_err(|_| eyre!("zakurad nodes did not connect before the launch timeout"))?;
 
+        // Both networks use the public Testnet genesis hash, so both nodes commit the
+        // bundled genesis block at startup.
         tracing::info!(
             ?peer_info,
-            "found peer connection, committing genesis block"
+            "found peer connection, mining blocks with invalid PoW"
         );
-
-        let genesis_block = network1.block_parsed_iter().next().unwrap();
-        rpc_client_1.submit_block(genesis_block.clone()).await?;
-        rpc_client_2.submit_block(genesis_block).await?;
 
         // The syncer drops the trailing untrusted FindBlocks hash, then needs
         // two remaining hashes to select a prospective tip.
-        tracing::info!("committed genesis block, mining blocks with invalid PoW");
         tokio::time::sleep(Duration::from_secs(2)).await;
         generate_with_cookie(admin_rpc_listen_addr, &rpc_cookie_path, 3).await?;
 

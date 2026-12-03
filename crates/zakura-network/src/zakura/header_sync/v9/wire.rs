@@ -537,6 +537,9 @@ impl<const HEADER_BYTES: usize> Message<HEADER_BYTES> {
             // the transport's depth.
             outbound: usize::MAX,
         }),
+        // Header announcements outrank bulk block sync and tx relay, and
+        // yield to BPv1.
+        priority: 10,
         ..Stream::PERSISTENT
     }];
 

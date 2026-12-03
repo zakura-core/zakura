@@ -83,6 +83,7 @@ fn zcashd_compat_flag_enables_mode() {
         filters: Vec::new(),
         zcashd_compat: true,
         unsafe_low_specs: false,
+        reject_shielded_pools: Vec::new(),
     };
     let mut config = ZakuradConfig::default();
     config.zcashd_compat.manage_zcashd = false;
@@ -100,6 +101,7 @@ fn zcashd_compat_config_enables_mode() {
         filters: Vec::new(),
         zcashd_compat: false,
         unsafe_low_specs: false,
+        reject_shielded_pools: Vec::new(),
     };
     let mut config = ZakuradConfig::default();
     config.zcashd_compat.enabled = true;
@@ -112,12 +114,84 @@ fn zcashd_compat_config_enables_mode() {
     assert!(config.zcashd_compat.enabled);
 }
 
+/// A `zakura`-only node has no legacy peers, so it refuses the classic pool,
+/// which relays only through them. Every other stack and pool starts.
+#[test]
+fn the_classic_pool_needs_legacy_peers() {
+    use crate::components::mempool::config::Implementation;
+
+    let cmd = StartCmd {
+        filters: Vec::new(),
+        zcashd_compat: false,
+        unsafe_low_specs: false,
+        reject_shielded_pools: Vec::new(),
+    };
+    for stack in [P2pStack::Legacy, P2pStack::Dual, P2pStack::Zakura] {
+        for implementation in [
+            Implementation::Default,
+            Implementation::Classic,
+            Implementation::Core,
+        ] {
+            let mut config = ZakuradConfig::default();
+            config.network.p2p_stack = stack;
+            config.mempool.implementation = implementation;
+            let result = cmd.override_config(config);
+            if stack == P2pStack::Zakura && implementation == Implementation::Classic {
+                let error = result.expect_err("a zakura-only stack refuses the classic pool");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("mempool.implementation = \"classic\" relays transactions"),
+                    "unexpected error: {error}"
+                );
+            } else {
+                result.unwrap_or_else(|error| {
+                    panic!("{stack:?} with {implementation:?} starts: {error}")
+                });
+            }
+        }
+    }
+}
+
+/// A node that runs P2P v2 without `tx-relay` warns which peers it cannot exchange
+/// transactions with: none on `zakura`, only legacy TCP peers on `dual`.
+#[test]
+fn a_node_without_tx_relay_names_its_transaction_relay_gap() {
+    use crate::components::mempool::config::Implementation;
+
+    for stack in [P2pStack::Legacy, P2pStack::Dual, P2pStack::Zakura] {
+        for pool in [Implementation::Classic, Implementation::Core] {
+            for tx_relay in [true, false] {
+                let mut config = ZakuradConfig::default();
+                config.network.p2p_stack = stack;
+                config.network.zakura.tx_relay.enabled = tx_relay;
+                let gap = StartCmd::transaction_relay_gap(&config, pool);
+                let runs_tx_relay = tx_relay && pool == Implementation::Core;
+                match (stack, runs_tx_relay) {
+                    (P2pStack::Legacy, _) | (_, true) => assert_eq!(gap, None),
+                    (P2pStack::Dual, false) => assert!(
+                        gap.as_deref()
+                            .is_some_and(|gap| gap.contains("only with legacy TCP peers")),
+                        "{stack:?}, {pool:?}, tx_relay = {tx_relay}: {gap:?}"
+                    ),
+                    (_, false) => assert!(
+                        gap.as_deref()
+                            .is_some_and(|gap| gap.contains("relays no transactions")),
+                        "{stack:?}, {pool:?}, tx_relay = {tx_relay}: {gap:?}"
+                    ),
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn blocksync_throughput_probe_requires_v2_p2p() {
     let cmd = StartCmd {
         filters: Vec::new(),
         zcashd_compat: false,
         unsafe_low_specs: false,
+        reject_shielded_pools: Vec::new(),
     };
     let mut config = ZakuradConfig::default();
     config.network.p2p_stack = P2pStack::Legacy;
@@ -141,6 +215,7 @@ fn announcing_a_gateway_requires_v2_p2p() {
         filters: Vec::new(),
         zcashd_compat: false,
         unsafe_low_specs: false,
+        reject_shielded_pools: Vec::new(),
     };
     let mut config = ZakuradConfig::default();
     config.network.p2p_stack = P2pStack::Legacy;
@@ -222,12 +297,55 @@ fn announcing_a_gateway_requires_a_key_that_survives_restarts() {
     );
 }
 
+/// `--reject-shielded-pool` adds to the configured pools without repeating one. With
+/// Ironwood listed, startup needs a miner address with a transparent receiver.
+#[test]
+fn reject_shielded_pool_flag_and_ironwood_miner_address() {
+    use zakura_chain::parameters::NetworkKind;
+    use zakura_mempool::ShieldedPool::{Ironwood, Sapling};
+    use zakura_rpc::config::mining::{default_miner_address, MinerAddressType};
+
+    let cmd = StartCmd {
+        reject_shielded_pools: vec![Sapling, Ironwood],
+        ..plain_start()
+    };
+    let mut config = ZakuradConfig::default();
+    config.mempool.reject_shielded_pools = vec![Sapling];
+    let config = cmd
+        .override_config(config)
+        .expect("a node without a miner address starts");
+    assert_eq!(
+        config.mempool.reject_shielded_pools,
+        vec![Sapling, Ironwood]
+    );
+
+    for (address_type, starts) in [
+        (MinerAddressType::Unified, true),
+        (MinerAddressType::Transparent, true),
+        (MinerAddressType::Sapling, false),
+    ] {
+        let mut config = config.clone();
+        config.mining.miner_address = Some(
+            default_miner_address(NetworkKind::Mainnet, &address_type)
+                .parse()
+                .expect("hard-coded miner addresses parse"),
+        );
+        assert_eq!(
+            plain_start().override_config(config).is_ok(),
+            starts,
+            "{}",
+            default_miner_address(NetworkKind::Mainnet, &address_type),
+        );
+    }
+}
+
 /// A start command with no flags, for checking a config the way `zakurad start` does.
 fn plain_start() -> StartCmd {
     StartCmd {
         filters: Vec::new(),
         zcashd_compat: false,
         unsafe_low_specs: false,
+        reject_shielded_pools: Vec::new(),
     }
 }
 
@@ -554,6 +672,7 @@ fn vct_fast_sync_requires_checkpoint_sync_at_startup() {
         filters: Vec::new(),
         zcashd_compat: false,
         unsafe_low_specs: false,
+        reject_shielded_pools: Vec::new(),
     };
     let mut config = ZakuradConfig::default();
     config.consensus.checkpoint_sync = false;
@@ -576,6 +695,7 @@ fn vct_fast_sync_requires_checkpoint_sync_at_startup() {
         filters: Vec::new(),
         zcashd_compat: false,
         unsafe_low_specs: false,
+        reject_shielded_pools: Vec::new(),
     };
     let mut config = ZakuradConfig::default();
     config.consensus.checkpoint_sync = false;
@@ -591,6 +711,7 @@ fn block_gossip_peer_ips_require_zcashd_compat() {
         filters: Vec::new(),
         zcashd_compat: false,
         unsafe_low_specs: false,
+        reject_shielded_pools: Vec::new(),
     };
     let mut config = ZakuradConfig::default();
     config.zcashd_compat.block_gossip_peer_ips =
@@ -614,6 +735,7 @@ fn zcashd_compat_config_rejects_disabled_legacy_p2p() {
         filters: Vec::new(),
         zcashd_compat: false,
         unsafe_low_specs: false,
+        reject_shielded_pools: Vec::new(),
     };
     let mut config = ZakuradConfig::default();
     config.zcashd_compat.enabled = true;
@@ -637,6 +759,7 @@ fn zcashd_compat_config_rejects_peer_selection_extra_args() {
         filters: Vec::new(),
         zcashd_compat: false,
         unsafe_low_specs: false,
+        reject_shielded_pools: Vec::new(),
     };
     let mut config = ZakuradConfig::default();
     config.zcashd_compat.enabled = true;
@@ -659,6 +782,7 @@ fn zcashd_compat_manage_zcashd_requires_resolvable_path() {
         filters: Vec::new(),
         zcashd_compat: true,
         unsafe_low_specs: false,
+        reject_shielded_pools: Vec::new(),
     };
     let mut config = ZakuradConfig::default();
     config.zcashd_compat.manage_zcashd = true;
@@ -682,6 +806,7 @@ fn zcashd_compat_path_source_requires_explicit_path() {
         filters: Vec::new(),
         zcashd_compat: true,
         unsafe_low_specs: false,
+        reject_shielded_pools: Vec::new(),
     };
     let mut config = ZakuradConfig::default();
     config.zcashd_compat.manage_zcashd = true;
@@ -703,6 +828,7 @@ fn zcashd_compat_embedded_source_allows_missing_local_path() {
         filters: Vec::new(),
         zcashd_compat: true,
         unsafe_low_specs: false,
+        reject_shielded_pools: Vec::new(),
     };
     let mut config = ZakuradConfig::default();
     config.zcashd_compat.manage_zcashd = true;
@@ -719,6 +845,7 @@ fn zcashd_compat_config_manage_zcashd_requires_resolvable_path() {
         filters: Vec::new(),
         zcashd_compat: false,
         unsafe_low_specs: false,
+        reject_shielded_pools: Vec::new(),
     };
     let mut config = ZakuradConfig::default();
     config.zcashd_compat.enabled = true;

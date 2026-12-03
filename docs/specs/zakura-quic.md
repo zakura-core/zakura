@@ -1,6 +1,6 @@
 # Spec: `zakura-quic` transport
 
-Status: draft for review, 2026-11-25. Version 0.35.
+Status: draft for review, 2026-12-03. Version 0.47.
 This document is authoritative for the `zakura-quic` crate, its configuration,
 its wire behavior and its `quinn-proto` dependency policy.
 [Decision 0003](../decisions/zakura/0003-zakura-quic-transport.md) records the
@@ -95,6 +95,47 @@ Version 0.35 signs every discovery record with ML-DSA-65 as well as
 Ed25519, in that room, and requires both signatures of every record; it
 changes ID-7, ID-8, ID-11, ID-13, API-1, COMPAT-10, COMPAT-13 and §16, and
 §17ag lists each change.
+Version 0.36 counts BPv1's receive shares in the default connection cost,
+because BPv1 now runs by default on v2 stacks, and raises the default
+`peer_memory_budget_bytes` to 18 GiB; it changes CTRL-26, and §17ah lists
+the change.
+Version 0.37 sets the default initial congestion window to 512 KiB so short
+BPv1 part bursts are not stalled by CUBIC's application-limited window growth
+on fresh connections; it changes CTRL-4, COMPAT-13 and §16, and §17ai lists
+each change.
+Version 0.38 counts block sync's larger `Status` capacity in the default
+connection cost; it changes CTRL-26, and §17aj lists the change.
+Version 0.39 replaces `quinn-proto`'s CUBIC with a Zakura-owned RFC 9438
+controller whose congestion-avoidance epoch skips idle time, so the first
+burst after an idle gap no longer doubles the window each round trip, and adds
+an optional loss floor for the window; it changes CTRL-3 and §16, adds CTRL-41,
+and §17ak lists each change.
+Version 0.40 has `zakura-network` set each service stream's priority, so BPv1
+goes ahead of bulk transfer queued on the same connection; it changes CTRL-40,
+API-5 and §16, and §17al lists each change.
+Version 0.41 batches small receive-window grows, so a reader that releases a
+credit hold per frame no longer costs the peer a MAX_DATA packet per frame; it
+changes API-10 and §16, and §17am lists each change.
+Version 0.42 retries a segmented batch one datagram at a time after `EIO`
+and turns GSO off only after three such failures in a row; it changes
+SOCK-13, OBS-1 and §16, and §17an lists each change.
+Version 0.43 receives up to 32 datagrams per system call on Linux with
+`recvmmsg`, and lets one endpoint wakeup route 64; it changes DEP-7,
+SOCK-13, DRV-8, OBS-1 and §16, and §17ao lists each change.
+Version 0.44 raises the stream read-ahead from 4 KiB to 64 KiB, so a run of
+small frames costs one request to the connection task; it changes DRV-6,
+API-10, CTRL-26 and §16, and §17ap lists each change.
+Version 0.45 adds an optional unsent-bytes gate, which keeps at most a low
+watermark of stream data waiting unsent in `quinn-proto`, and resumes writers
+blocked on the send window by priority; it changes CTRL-7, CTRL-40, CTRL-42
+and §16, and §17aq lists each change.
+Version 0.46 drops the legacy gossip and legacy request stream kinds, so the
+default connection cost leaves out their receive shares, and lowers the
+default `peer_memory_budget_bytes` to 16 GiB; it changes CTRL-26, and §17ar
+lists the change.
+Version 0.47 keeps the legacy connection when a dual-stack upgrade's native
+dial never completes, as when a firewall drops UDP; it changes COMPAT-7,
+ADM-12 and §16, and §17as lists each change.
 
 ## 0. Conventions
 
@@ -170,7 +211,7 @@ Terms:
   | Item | Replaces | Budget |
   | --- | --- | --- |
   | `sys.rs` `unix_interface_ips` (`getifaddrs`, SOCK-10) | `nix`, `memoffset` | ~40 lines, 3 `unsafe` sites |
-  | `socket.rs` `mod linux` (SOCK-13) | `quinn-udp` | ~400 lines, ~12 `unsafe` sites |
+  | `socket.rs` `mod linux` (SOCK-13) | `quinn-udp` | ~480 lines, ~14 `unsafe` sites (**changed in 0.43**: `recvmmsg` adds one site) |
 
   Each item MUST carry `#[allow(unsafe_code)]` on the item alone, a
   `// SAFETY:` comment at each `unsafe` site and a test that runs in CI. An item
@@ -581,8 +622,18 @@ at fork tag `zakura-iroh-v1.1.0-rc.1`, and it keeps their MIT/Apache-2.0 notices
   path (DEP-7):
   - `sendmsg` with a `UDP_SEGMENT` control message for GSO, probed once per
     process, at most 10 segments per send;
-  - an `EIO` on a segmented send disables GSO on that socket for good;
-  - `recvmsg` with `UDP_GRO`, splitting each batch by the reported segment size;
+  - an `EIO` on a segmented send retries each of its datagrams unsegmented,
+    through the same `sendmsg` path, so the batch keeps its source address
+    and don't-fragment option. A retried datagram the socket refuses with
+    `WouldBlock` is dropped as loss, unless none left yet: then the send
+    returns `WouldBlock` and the connection keeps the transmit (SOCK-6).
+    Three segmented sends in a row that fail with `EIO` disable GSO on that
+    socket for good; a segmented send that succeeds resets the count.
+    **Changed in 0.42.**
+  - `recvmmsg` with `UDP_GRO`, up to 32 messages per call, splitting each
+    GRO batch by the reported segment size. Each message has its own 64 KiB
+    payload buffer, which the endpoint task keeps on the heap (2 MiB per
+    socket). **Changed in 0.43.**
   - `IP_PKTINFO` and `IPV6_RECVPKTINFO` only on unspecified binds, so a reply
     leaves from the address the peer used;
   - `IP_MTU_DISCOVER` and `IPV6_MTU_DISCOVER` set to `PMTUDISC_PROBE`. MTU
@@ -641,10 +692,11 @@ The driver follows the P2P stack's routine and reactor pattern. No lock guards a
   the application consumes, and Zakura's stream queue limits reach the peer as
   flow control.
   A read takes at most the bytes it asked for, capped at 256 KiB
-  (`READ_BATCH_BYTES`). `read` and `read_exact` ask for at least 4 KiB
-  (`READ_AHEAD_BYTES`), so a small frame costs one request. A frame-header
-  read therefore leaves a large body in `quinn-proto`, under the peer's flow
-  control, until the application asks for it.
+  (`READ_BATCH_BYTES`). `read` and `read_exact` ask for at least 64 KiB
+  (`READ_AHEAD_BYTES`), so a run of small frames costs one request. A
+  frame-header read therefore leaves a body beyond 64 KiB in `quinn-proto`,
+  under the peer's flow control, until the application asks for it.
+  **Changed in 0.44** (was 4 KiB).
 - **DRV-7.** Dropping the last `Conn` handle closes the connection with code 0.
   Stream handles hold the connection open. Dropping the last `QuicEndpoint`
   handle closes the endpoint (API-7).
@@ -654,6 +706,8 @@ The driver follows the P2P stack's routine and reactor pattern. No lock guards a
   queue full; serving datagrams first would let a flood starve `close`,
   `set_limits` and PATH-3. The endpoint task likewise MUST serve its events,
   commands, task reaping, close deadline and counter flush before the socket.
+  One endpoint wakeup makes at most 32 receive calls and routes at most 64
+  datagrams or GRO batches. **Changed in 0.43.**
   Both tasks MUST yield to the runtime between input or transmit batches, so
   a busy peer can't hold a worker thread.
 - **DRV-9.** When the peer sends STOP_SENDING, the connection task MUST fail
@@ -907,7 +961,8 @@ is today's Zakura logic.
   nothing else holds it. Legacy upgrade hand-offs carry at most 8 addresses,
   so they fit too unless the reserve is smaller than 8. Below that, a
   hand-off with more addresses than the reserve can't start while inbound
-  is full, and the legacy handshake that carried it times out. A maintained
+  is full, and the legacy handshake that carried it keeps the legacy
+  connection (COMPAT-7). A maintained
   dial that doesn't fit right now fails with `ConnectionLimit` and retries
   without counting an attempt.
 - **ADM-13.** When a connection closes, its connection task MUST release the
@@ -1113,11 +1168,13 @@ Rules for every key:
 | --- | --- | --- | --- | --- | --- | --- |
 | CTRL-1 | `recv_buffer_bytes` | u32 | 7,340,032 | 65,536 – 1 GiB | `socket2` `set_recv_buffer_size` | The Iroh backend's netwatch value |
 | CTRL-2 | `send_buffer_bytes` | u32 | 7,340,032 | 65,536 – 1 GiB | `socket2` `set_send_buffer_size` | The Iroh backend's netwatch value |
-| CTRL-3 | `congestion_controller` | enum `cubic` \| `new_reno` | `cubic` | — | `congestion_controller_factory` | MUST be set explicitly, even for the default. Changing the default needs the PLAN step 12 fleet A/B and a spec change. The driver wraps the factory per connection to observe the controller (OBS-12). |
-| CTRL-4 | `initial_window_bytes` | optional u64 | unset (`quinn-proto` default for the controller) | 14,720 – 16 MiB | `{Cubic,NewReno}Config::initial_window` | |
+| CTRL-3 | `congestion_controller` | enum `cubic` \| `new_reno` | `cubic` | — | `congestion_controller_factory` | MUST be set explicitly, even for the default. Changing the default needs the PLAN step 12 fleet A/B and a spec change. The driver wraps the factory per connection to observe the controller (OBS-12). **Changed in 0.39.** `cubic` is `zakura-quic`'s RFC 9438 controller, not `quinn-proto`'s: its congestion-avoidance epoch MUST exclude idle periods (RFC 9438 §5.8): when an ACK batch leaves nothing in flight, the next ACK moves the epoch start forward by the time from draining the path to sending the next acknowledged packet, and one ACK MUST NOT grow the target window past 1.5 × the window (§4.2). `new_reno` stays `quinn-proto`'s. |
+| CTRL-4 | `initial_window_bytes` | optional u64 | 524,288 (512 KiB) | 14,720 – 16 MiB | `{Cubic,NewReno}Config::initial_window` | **Changed in 0.37.** Overrides `quinn-proto`'s ~12 KiB default (CTRL-0). Small per-peer BPv1 part bursts (~32–64 KiB for a 2 MiB block) leave CUBIC application-limited and trap fresh connections around 65–96 KiB for tens of minutes; starting at 512 KiB removes cold-start pacing without increasing congestion in 80-node 2 MiB fleet trials. Unset in code (`None`) keeps `quinn-proto`'s controller default. |
+| CTRL-41 | `min_window_bytes` | optional u64 | unset | 14,720 – 16 MiB | `zakura-quic`'s CUBIC | **New in 0.39.** A loss stops reducing the window at this floor. A loss below the floor keeps the current window. Persistent congestion still drops to two datagrams (RFC 9002 §7.6.2). Unset keeps RFC 9002's two-datagram minimum. Startup fails when it is set with `new_reno`. |
 | CTRL-5 | `stream_receive_window_bytes` | u32 | 16 MiB | 64 KiB – 256 MiB | `stream_receive_window` | The Iroh backend's constant |
 | CTRL-6 | `receive_window_bytes` | u32 | 32 MiB | 64 KiB – 1 GiB | `receive_window` | The Iroh backend's constant; the window each connection starts with, which may be below CTRL-5 |
-| CTRL-7 | `send_window_bytes` | u64 | 32 MiB | 64 KiB – 1 GiB | `send_window` | The Iroh backend's constant |
+| CTRL-7 | `send_window_bytes` | u64 | 32 MiB | 64 KiB – 1 GiB | `send_window` | The Iroh backend's constant. With CTRL-42 set, it caps the gated window. |
+| CTRL-42 | `unsent_low_watermark_bytes` | optional u64 | unset | 16 KiB – CTRL-7 | `Connection::set_send_window` before each batch of events | **New in 0.45.** The connection task sets the send window to the congestion window, or the bytes in flight when larger, plus this value, capped at CTRL-7. `quinn-proto` then holds about this much stream data unsent once the congestion window is full, like Linux's `TCP_NOTSENT_LOWAT`, and the rest of a write waits in the handle's queue. Unset keeps the static CTRL-7 window. Off by default until a fleet trial measures it. |
 | CTRL-9 | `ack_frequency` | bool | `false` | — | `ack_frequency_config` | Sends ACK_FREQUENCY frames when `true` (WIRE-9) |
 | CTRL-10 | `idle_timeout_secs` | u32 | 150 | 30 – 600 | `max_idle_timeout` | The Iroh backend's constant. MUST exceed `keep_alive_interval_secs` × 3. |
 | CTRL-11 | `keep_alive_interval_secs` | u32 | 10 | 1 – 60 | `keep_alive_interval` | The Iroh backend's value |
@@ -1138,7 +1195,7 @@ These keys stay in `[network.zakura]` and keep their meaning:
 IPv4 address or global IPv6 /64, ADM-3),
 `max_pending_handshakes` (32), `stream_open_rate_per_second`,
 `message_rate_per_second` and the handshake's `max_open_streams`.
-`peer_memory_budget_bytes` (17 GiB) joins them under CTRL-26.
+`peer_memory_budget_bytes` (16 GiB) joins them under CTRL-26.
 
 - **CTRL-26.** A QUIC connection in its handshake can make the node hold
   `receive_window_bytes + send_window_bytes` of flow-control credit, 64 MiB
@@ -1146,8 +1203,9 @@ IPv4 address or global IPv6 /64, ADM-3),
   negotiates its streams, the application raises its receive window once
   (API-9) by the receive share of each stream kind it negotiated, so an
   admitted connection holds that window plus `send_window_bytes`:
-  146,859,715 B at the defaults on Mainnet and Testnet with `tx-relay`
-  registered, and 142,599,875 B without it. Per-stream receive
+  135,880,407 B at the defaults on Mainnet and Testnet with `tx-relay`
+  and BPv1 registered, 131,620,567 B without `tx-relay`, and
+  126,967,511 B without BPv1. Per-stream receive
   windows sit inside the connection window and add nothing.
   `zakura_quic::connection_memory_bytes` is the only implementation of the
   handshake cost, and `ConnectionMemory` in `zakura-network` of the admitted
@@ -1159,7 +1217,7 @@ IPv4 address or global IPv6 /64, ADM-3),
   peer_memory_budget_bytes`, one socket queue per bound socket and
   `max_pending_handshakes` connections at the handshake cost. The rest
   divided by the admitted connection's cost is the number of connections it
-  can fund, 107 at Mainnet defaults with one socket. Ordinary peers take
+  can fund, 108 at Mainnet defaults with one socket. Ordinary peers take
   priority up to `max_connections` (92 by default). Up to ten more places
   can be used by preferred gateways if the remaining memory funds them. ADM-12 holds the transport to the
   admitted cap plus the handshake headroom, so every
@@ -1179,7 +1237,7 @@ IPv4 address or global IPv6 /64, ADM-3),
   resident memory. Connection and stream bookkeeping, including that of the
   closed connections ADM-13 keeps, reassembly bookkeeping and allocator
   overhead come on top, as do our writes still waiting for send credit
-  (DRV-4).
+  (DRV-4) and each stream's read-ahead (DRV-6).
 
 No release compiles both backends. There is no `transport` switch: the release
 that adds the direct backend deletes the Iroh backend (PLAN step 10).
@@ -1202,10 +1260,15 @@ These are not configurable. Changing one needs a spec change.
 
 ### 9.3 Stream priority
 
-- **CTRL-40.** `zakura-network` MAY set a stream's priority once `SendStream`
-  exposes `quinn-proto`'s `set_priority`. Block announcements and control
-  messages SHOULD run at a higher priority than bulk block-sync bodies on the
-  same connection. The P1 gate is block-propagation p99 under concurrent sync.
+- **CTRL-40.** `zakura-network` sets each service stream's priority from its
+  declaration when it admits the stream's session, on both the opening and the
+  accepting side. Block announcements and control messages MUST run at a
+  higher priority than bulk transfer on the same connection: BPv1 control
+  (30), BPv1 data (20) and header sync (10) run above block sync, discovery,
+  legacy gossip and tx relay (0). Priority is local and never on the wire.
+  **Changed in 0.40.** Writers blocked on the connection's send window
+  resume highest priority first; equal priorities keep `quinn-proto`'s
+  order. **Changed in 0.45.**
 
 ## 10. Migration
 
@@ -1235,10 +1298,11 @@ These are not configurable. Changing one needs a spec change.
 | `zakura.quic.socket.send_buffer_bytes` | gauge | Effective `SO_SNDBUF` |
 | `zakura.quic.socket.kernel_drops` | counter | `/proc/net/udp` drops for this socket (SOCK-7) |
 | `zakura.quic.socket.rebinds` | counter | SOCK-9 rebinds |
-| `zakura.quic.socket.recv_calls` / `.datagrams_received` | counter | Receive system calls and the datagrams they returned; the ratio is the GRO batch size (OBS-12) |
+| `zakura.quic.socket.recv_calls` / `.datagrams_received` | counter | Receive system calls that returned a datagram, and the datagrams they returned; the ratio is the `recvmmsg` and GRO batch size (OBS-12) |
 | `zakura.quic.socket.transmits` / `.datagrams_sent` | counter | Send system calls and the datagrams they carried; the ratio is the GSO batch size (OBS-12) |
 | `zakura.quic.socket.recv_truncated` | counter | Datagrams dropped for `MSG_TRUNC` or `MSG_CTRUNC` (SOCK-13) |
-| `zakura.quic.socket.send_dropped` / `.send_errors` | counter | Sends dropped for a droppable error (an oversized MTU probe, a vanished source address, GSO `EIO`), and other send errors |
+| `zakura.quic.socket.send_dropped` / `.send_errors` | counter | Sends dropped for a droppable error (an oversized MTU probe, a vanished source address, a retried datagram the socket refused after GSO `EIO`), and other send errors |
+| `zakura.quic.socket.gso_eio` | counter | Segmented sends that failed with `EIO` and went out again unsegmented (SOCK-13) |
 | `zakura.quic.endpoint.queue_drops` | counter | Datagrams dropped at a full connection queue (DRV-3) |
 | `zakura.quic.network_changes` | counter | SOCK-12 interface changes passed to connections |
 | `zakura.quic.incoming.accepted` / `.refused` / `.retried` / `.ignored` | counter | ADM-2 outcomes, one per `Incoming` (ADM-1) |
@@ -1399,8 +1463,9 @@ The public surface of `zakura-quic`. Changing it is a semver change of the crate
   (DRV-4, DRV-5). A `SendStream` write may return before `quinn-proto` accepts
   its data, so a write error can belong to an earlier write (DRV-4):
   - `SendStream`: `write_all`, `write_chunk` (no copy), `set_priority`,
-    `finish`, `reset` and `stopped`. `set_priority` maps to `quinn-proto`'s
-    stream priority (higher first) and is ordered with the stream's writes.
+    `priority`, `finish`, `reset` and `stopped`. `set_priority` maps to
+    `quinn-proto`'s stream priority (higher first) and is ordered with the
+    stream's writes. `priority` returns the value the handle last set.
     `stopped` returns a future that doesn't borrow the handle. It resolves
     with the peer's STOP_SENDING code (DRV-9), or with the close reason once
     the connection closes. It costs no task, and a stop wakes only that
@@ -1464,10 +1529,17 @@ The public surface of `zakura-quic`. Changing it is a semver change of the crate
   - The hold travels with the stream's next command (read, stop or drop), so
     the task applies it in order with the reads it covers. Read-ahead lets
     a hold reach the task after its bytes were read, which can over-grant by
-    at most the stream's read-ahead (4 KiB) per stream.
+    at most the stream's read-ahead (64 KiB) per stream.
   - Dropping a `CreditHold` adds its bytes to a per-connection counter and
-    wakes the task only when the counter leaves zero. The task grows the
-    window by the released total once per drive loop.
+    wakes the task only when the counter leaves zero. The task takes the
+    released total once per drive loop.
+  - `quinn-proto` queues a MAX_DATA frame for every grow. The task gives it a
+    grow at once only when the grow reaches an eighth of the window, which
+    is `quinn-proto`'s own rule for read credit, or when the window
+    `quinn-proto` has is at or below half. A smaller grow waits up to 10 ms
+    (`CREDIT_FLUSH_DELAY`) for more releases, and the task's timer covers the
+    wait. A shrink and a `set_limits` window apply at once. **Changed in
+    0.41.**
   - A shrink below the bytes already granted becomes `quinn-proto` debt that
     later reads repay first, so the peer never gains credit while a hold
     covers it.
@@ -1504,6 +1576,15 @@ protocol.
   to legacy for a peer on the other ALPN without a stall: the native dial
   fails within the handshake bound with an ALPN error, and DIAL-5 backs off.
   `p2p_stack = "zakura"` nodes lose peers on the other ALPN until they upgrade.
+  A dual node's handshake MUST also return the legacy connection when the
+  upgrade's native connection hasn't registered before the handshake would
+  time out, for example because a firewall drops UDP. The caller's identity
+  policy can still close it, as DIAL-10 does for a pinned peer. Zakura gives
+  up the hand-off 200 ms before its 3 s handshake timeout on both ends,
+  counting an outbound TCP connect against that timeout. The responder
+  registers first and can close TCP just before the initiator gives up, so
+  the initiator's upgrade dial still keeps a connection of its own that
+  registers before its in-flight attempt's bound.
 
 ### 13.1 Extensibility
 
@@ -1597,22 +1678,24 @@ this release tolerates, and keep each hard change explicit.
 
   An upgrade that needs more than any of these is a hard break (COMPAT-8).
 
-  One cost of a longer credential is known and not fixed here. With this
-  release's credential, 1,993 bytes, the listener's first flight is about
-  7.9 KB, and a dial recovers when the datagram that starts the listener's
-  ServerHello is lost. With the largest credential it doesn't: the dial
-  fails at the handshake deadline (ADM-6), bounded and clean, and a redial
-  starts over. §16 has a test for both. In a `quinn-proto` trace of the
-  failure the listener declares the datagram lost, is then blocked by
-  congestion control, since the loss shrank its window below the flight
-  still unacknowledged, and sends probes that carry handshake data the
-  dialer can't read without the ServerHello. Where the change comes was
-  measured once in the simulator and is not pinned by a test: a listener
-  credential of 2,793 bytes recovered and one of 3,193 bytes did not. One
-  more key in full passes that size, so the release that adds one has to
-  resend lost Initial data ahead of the congestion window, or accept that
-  such a loss costs a redial. This predates version 0.34: under version
-  0.31 a node could already authenticate with a credential of 7,185 bytes.
+  One cost of a longer credential under `quinn-proto`'s ~12 KiB initial
+  congestion window is known. With this release's credential, 1,993 bytes,
+  the listener's first flight is about 7.9 KB, and a dial recovers when the
+  datagram that starts the listener's ServerHello is lost. With the largest
+  credential and `initial_window_bytes` unset (`quinn-proto`'s default), it
+  doesn't: the dial fails at the handshake deadline (ADM-6), bounded and
+  clean, and a redial starts over, because the loss shrinks the congestion
+  window below the flight still unacknowledged and `quinn-proto` holds the
+  resend back while sending probes that carry handshake data the dialer can't
+  read without the ServerHello. Since version 0.37 sets CTRL-4's default to
+  512 KiB, even the largest credential keeps enough window after loss to
+  resend the lost datagram and complete; §16 tests both the 512 KiB default
+  recovery and the bounded deadline fallback when `initial_window_bytes` is
+  unset. Where the small-window threshold sits was measured once in the
+  simulator and is not pinned by a test: a listener credential of 2,793 bytes
+  recovered and one of 3,193 bytes did not. This predates version 0.34: under
+  version 0.31 a node could already authenticate with a credential of 7,185
+  bytes.
 
   A discovery record is a separate case, and a harder one. It carries an
   Ed25519 signature and an ML-DSA-65 signature with the ML-DSA-65 key in
@@ -1716,12 +1799,15 @@ this release tolerates, and keep each hard change explicit.
 | Identity known-answer and key-file round trip | ID-1–ID-7, SEC-1 |
 | Key list round trip, each ID-8 refusal, byte-for-byte re-encoding of an unknown entry, and node-ID known answers | ID-8–ID-11 |
 | TLS refusal matrix | TLS-1–TLS-8, SEC-2 |
+| An admitted header-sync stream runs at its declared priority; BPv1 control outranks BPv1 data, which outranks header sync, which outranks block sync and tx relay | CTRL-40 |
 | Transport-profile snapshot: the transport, endpoint and server configs match a field-by-field snapshot; the congestion controller follows the config; the TLS configs refuse early data, tickets and SNI | WIRE-5–WIRE-10, WIRE-14, ADM-5, CTRL-3, TLS-10, TLS-11 |
 | Buffer read-back and clamp warning: bind under a lowered `rmem_max` in a user namespace | SOCK-3–SOCK-5 |
 | Busy-socket loopback run: zero `lost_packets` caused by the sender, bidirectional, 64 MiB | SOCK-6, G7 |
 | `/proc/net/udp` drop counter with a deliberately slow receiver | SOCK-7 |
 | A changed interface list notifies connections once, each connection moves to a fresh remote connection ID, and an open connection keeps working | SOCK-12 |
 | Control-message round trip, and every truncated or lying control message parses to nothing | SOCK-13 |
+| One Linux receive call returns every queued datagram, each in its own buffer with its sender; the default batch calls `try_recv` once per buffer and fails only on the first receive | SOCK-13 |
+| A segmented send that fails with `EIO` goes out again one datagram at a time with the batch's addresses; three such failures in a row turn GSO off, and a success in between resets the count; a retry the socket blocks before any datagram left returns `WouldBlock` | SOCK-6, SOCK-13 |
 | Loopback transfer through the SOCK-13 fast path beats the plain path on the same host | SOCK-13 |
 | An endpoint on injected sockets binds, completes a handshake, rebinds and shuts down without opening an OS socket or starting the kernel drop poller, the GSO probe or the interface watcher | SOCK-3–SOCK-5, SOCK-7, SOCK-9, SOCK-13 |
 | `bind` keeps the secure inputs: each socket's endpoint config has no seed and the production keys, the TLS provider is ring's with X25519MLKEM1024 as its only key-exchange group, and the dependency graph excludes the deterministic test provider. A `bind_with` handshake uses every injected input, and an injected provider keeps ring's cipher suites | API-2, TLS-9, ADM-10 |
@@ -1736,7 +1822,7 @@ this release tolerates, and keep each hard change explicit.
 | A connection reports, in both directions, the earlier IDs its peer proved: for the largest credential, its 30 shorter prefixes from the two signing keys on, shortest first, each of which a dial also reaches, and neither a list that leaves a signing key out nor one that skips an entry; a credential proves to a dialer exactly the IDs it reports, and none when a signing key is a fingerprint | TLS-7, TLS-8, API-4 |
 | A fingerprint-only entry gives the node ID of the full key, holds no key, and round-trips byte for byte under a known and an unknown tag; a marked Ed25519 entry and a marked entry that isn't 32 bytes are refused; both verifiers refuse a credential whose ML-DSA-65 key is a fingerprint | ID-12, TLS-4 |
 | The largest credential a node can authenticate with, 32 entries in 10,385 bytes, completes a handshake in both directions on loopback, and in the simulator when every burst of datagrams arrives in reverse, in two round trips where the listener's flight passes the padded allowance. With 128 bytes standing in for the transport parameters, its flights are 14,035 bytes from the listener and 13,864 from the dialer, inside the 16 KiB `quinn-proto` buffers | ID-12, DIAL-8 |
-| When the datagram that starts the listener's ServerHello is lost, a dial to a listener with this release's credential completes, and a dial to a listener with the largest credential fails at the handshake deadline, with both connections released and a bounded number of bytes sent | ID-12, ADM-6, COMPAT-13 |
+| When the datagram that starts the listener's ServerHello is lost, a dial to a listener with this release's credential or the largest credential recovers and completes at the 512 KiB default initial window, and a dial to a listener with the largest credential and `initial_window_bytes` unset (`None`) fails at the handshake deadline, with both connections released and a bounded number of bytes sent | ID-12, CTRL-4, ADM-6, COMPAT-13 |
 | A dial to a node's earlier ID registers the node once under its ID now, with the connection slot under that ID; a second such dial to a registered node ends before its control handshake and neither end's registered connection changes; an attempt follows the moved node's registration, a bootstrap supervisor and a dial round leave a registered moved node alone, and both of its book entries are credited | DIAL-9 |
 | A gateway named by its earlier ID fills its held place under its new ID with the ordinary slots full, on a dial and on a call in, and takes it again after a restart under either ID; a node that didn't prove the gateway's ID gets no place and no slot above the ordinary limit; two connected nodes that answer for one gateway hold no place, in either order, and the second is refused while that would pass the ordinary limit, on a call in and on a dial, also when it fills a place of its own; a node two gateways name fills one place; a registration carries its proven earlier IDs to the peer registry in both directions, and a pin by an earlier ID counts as connected with its address exempt | DIAL-9, DIAL-10 |
 | A composite signature verifies only whole: a tampered Ed25519 or ML-DSA half, a truncated signature, another node's key in either half, a credential without an ML-DSA-65 key, and one whose tag-3 entry isn't 1,952 bytes are refused; the ML-DSA seed derivation has a known answer | TLS-4, ID-11, ID-12, ID-13 |
@@ -1752,13 +1838,13 @@ this release tolerates, and keep each hard change explicit.
 | The seeded X25519MLKEM1024 completes against the production group in both roles and replays its shares for the same seed and node | TLS-9, API-2 |
 | A dialer that offers X25519MLKEM1024 sends its hello as two 1,200-byte Initial datagrams and pads it with a third (DIAL-8). A refused dial is decided and answered once per datagram, and a retried one decided once per datagram. A hello refused at its first datagram and accepted at its second keeps its charge and holds a pending handshake until the deadline. A one-datagram hello, which only a dialer with classical groups alone sends, is refused at its first datagram and cancelled, and leaves no other attempt behind past the handshake deadline; a hello with no ALPN in common, which spans two, fails as a handshake | ADM-1, ADM-3, ADM-7, API-3 |
 | On the deterministic scheduler, with no tokio runtime, two `bind_with` endpoints with the same seeded inputs, plan and UTC origin send byte-identical datagrams through a Retry handshake and an echoed stream, in one process and in fresh processes. Leaving out any seeded input, or changing the seed or the UTC origin, changes the bytes, and host time doesn't | API-2, TLS-9, ADM-10, DEP-2 |
-| Cancelled reads lose no data; cancelled writes keep their order; concurrent streams keep their data apart; a transfer larger than the receive window completes | DRV-4–DRV-6 |
+| Cancelled reads lose no data; cancelled writes keep their order; concurrent streams keep their data apart; a transfer larger than the receive window completes; a header read leaves the rest of a larger body in `quinn-proto`; a 64 KiB run of small frames comes from one request | DRV-4–DRV-6 |
 | Dropping the last `Conn` closes the connection | DRV-7 |
 | GRO segments don't share an allocation | DRV-3 |
 | A stopped stream returns its credit; a cancelled `accept_bi` hands its stream to the next call | DRV-9, DRV-10 |
 | `SendStream::stopped` resolves with the peer's code when the peer stops the stream, and with the close reason when the connection closes | API-5, DRV-9 |
 | Raising the stream limit admits a blocked opener; the load snapshot reports delivered bytes, open streams and the path; the final sample names the local close cause | API-9, OBS-3 |
-| A shrink below granted credit becomes debt that reads repay before a new grant (pins `quinn-proto`); a greedy sender's delivered minus released bytes never exceed the window under random holds, reads and releases; releasing a hold unblocks a sender stuck on `DATA_BLOCKED` | API-10 |
+| A shrink below granted credit becomes debt that reads repay before a new grant (pins `quinn-proto`); a greedy sender's delivered minus released bytes never exceed the window under random holds, reads and releases; releasing a hold unblocks a sender stuck on `DATA_BLOCKED`; per-frame releases send no MAX_DATA until the grows reach an eighth of the window or the 10 ms timer, and a shrink or a new limit applies at once | API-10 |
 | Admission ordering, refuse, ignore, retry, timeout | ADM-1–ADM-7, SEC-3, SEC-4 |
 | Inbound connections and handshakes stop at their share while dials still get the reserved quarter | ADM-3 |
 | The endpoint counts pending handshakes under the acceptor's `pending_group` | ADM-1, ADM-7, API-3 |
@@ -1778,8 +1864,11 @@ this release tolerates, and keep each hard change explicit.
 | Behind a relay that makes three PTOs last seconds, a draining connection leaves the live count so a new inbound peer connects, and with the allowance full it drops its state at once | ADM-13 |
 | Happy-eyeballs dial with mixed v4/v6 addresses and one black-holed address | DIAL-1–DIAL-6 |
 | A relay that rebinds like a NAT: migration to a banned IP closes the connection at once, a ban that lands after the move closes it at the next sample, and migration to another IP keeps it with the admitted IP unchanged | PATH-3, PATH-4 |
-| Config round trip, defaults, range errors, removed keys, `nat_traversal` error | CTRL-0–CTRL-24 |
-| Congestion controller is Cubic when unset | CTRL-3 |
+| Config round trip, defaults, range errors, removed keys, `nat_traversal` error | CTRL-0–CTRL-24, CTRL-41, CTRL-42 |
+| With an unsent low watermark, `quinn-proto` takes the congestion window plus the watermark of a large write, and more once ACKs free room; writers blocked on the send window resume highest priority first | CTRL-40, CTRL-42 |
+| Congestion controller is Zakura's CUBIC when unset | CTRL-3 |
+| CUBIC: an idle gap or sparse sends that drain between them leave the epoch unchanged; one ACK grows the window by at most one datagram and one round trip by at most half; the window regrows past its last maximum without loss; losses respect `min_window_bytes` and persistent congestion drops below it | CTRL-3, CTRL-41 |
+| Initial congestion window defaults to 512 KiB for Cubic and NewReno, obeys explicit overrides, and keeps `quinn-proto`'s default when `None` | CTRL-4 |
 | Stats report the controller, driver and socket counters | OBS-4, OBS-12 |
 | Metrics presence and no per-peer labels | OBS-1, OBS-2 |
 | Each side of a loopback handshake, on its own thread and recorder, counts one `X25519MLKEM1024` key exchange and one `ed25519_mldsa65` signature and no other group or scheme; the hybrid's label is its own name, since rustls has none for a private-use group, and X25519's is rustls' name | OBS-1, TLS-4, TLS-9 |
@@ -1787,7 +1876,7 @@ this release tolerates, and keep each hard change explicit.
 | The focused `zakura-network` tests and the full workspace suite with Iroh deleted | No regression |
 | Fleet throughput: one 1 GiB transfer and 64 concurrent streams match or beat the noq build in throughput, at no more CPU per GB | G7, PLAN §8 |
 | Netem matrix (PLAN §7.3): the swap branch matches or beats the current release in every cell beyond noise | PLAN §7.4 |
-| Dual-stack node falls back to legacy against the other ALPN | COMPAT-7 |
+| Dual-stack node falls back to legacy against the other ALPN, and when its native dial can't connect | COMPAT-7 |
 
 ## 17. Feature priority
 
@@ -2724,3 +2813,246 @@ Changed:
   replacing ML-DSA-65 in records is a hard break.
 - **§16.** Tests for the record signature's known answers, its refusals,
   unknown extensions and each import path.
+
+## 17ah. Changes in version 0.36
+
+BPv1 used to be opt-in, so the default connection cost left out its two
+receive shares. It now runs by default on every stack that runs v2, so a
+default connection negotiates BPv1's control share (512 KiB) and data share
+(8 MiB) as well. At 17 GiB the default budget would fund 100 connections on
+Regtest, not the default 102.
+
+Changed:
+
+- **CTRL-26.** An admitted connection holds 155,772,611 B at the defaults on
+  Mainnet and Testnet, and 157,866,221 B on Regtest. The default
+  `peer_memory_budget_bytes` is 18 GiB, Regtest's need for 102 connections
+  (18,518,273,646 B) rounded up to a whole GiB. It funds 108 connections at
+  Mainnet defaults.
+
+## 17ai. Changes in version 0.37
+
+Under `quinn-proto`'s default initial congestion window (~12 KiB), a new
+connection opens with a small CWND that CUBIC only grows when bytes in flight
+cross its application-limited threshold. BPv1 spreads a 2 MiB block across
+peers in short bursts of 1–2 parts (~31.5–63 KiB per peer), which leaves
+CUBIC application-limited once CWND reaches roughly 65–96 KiB; fresh
+connections stay stalled there for tens of minutes and serialize every 2 MiB
+hop over extra round trips. Setting the default initial congestion window to
+512 KiB eliminates this cold-start trap while staying well below the 16 MiB
+ceiling and without raising congestion events in paired 80-node 2 MiB fleet
+trials.
+
+Changed:
+
+- **CTRL-4.** `initial_window_bytes` now defaults to `524,288` (512 KiB)
+  instead of `quinn-proto`'s controller default.
+- **COMPAT-13.** At the 512 KiB default initial window, a listener with the
+  largest credential also recovers when the datagram that starts its
+  ServerHello is lost; the bounded deadline fallback still holds when
+  `initial_window_bytes` is unset (`None`).
+- **§16.** Tests for the 512 KiB default on Cubic and NewReno, explicit
+  overrides, `None` falling back to `quinn-proto`'s default, and lost
+  ServerHello recovery at the default window versus bounded timeout when
+  unset.
+
+## 17aj. Changes in version 0.38
+
+Block sync's `Status` now follows header sync's cadence, at most one a
+second with a capacity of 602, so a new tip reaches peers without waiting
+for a refill. Its receive share grows by 580 × 53 B, 30,740 B per
+connection.
+
+Changed:
+
+- **CTRL-26.** An admitted connection holds 155,803,351 B at the defaults on
+  Mainnet and Testnet, and 157,896,961 B on Regtest. The default
+  `peer_memory_budget_bytes` stays 18 GiB, which covers Regtest's need for
+  102 connections (18,521,409,126 B). It still funds 108 connections at
+  Mainnet defaults.
+
+## 17ak. Changes in version 0.39
+
+`quinn-proto` 0.11's `Cubic` measures the congestion-avoidance epoch from the
+last congestion event in wall-clock time. Zakura's connections sit idle for
+10–75 s between blocks. By the next block, the epoch has run far past `K`, so
+`W_cubic` is many times the window and every ACK adds a full datagram: the
+window doubles each round trip inside congestion avoidance until the burst
+loses packets again. On the 80-node 8 MB fleet trials of 2026-11-30, links
+that had lost packets before lost 5–9 times more packets per MB than lossless
+links, and a 10–20 s idle gap raised their loss per MB by 41–54%. QP-4 rules
+out a fork, so `zakura-quic` implements CUBIC itself.
+
+Changed:
+
+- **CTRL-3.** `cubic` names `zakura-quic`'s RFC 9438 controller. When an
+  ACK batch leaves nothing in flight, the next ACK moves the epoch start
+  forward by the time from draining the path to sending the next acknowledged
+  packet. Application-limited ACKs also exclude the time since the last ACK
+  (RFC 9438 §5.8). It caps the target window at 1.5 × the window
+  (§4.2), grows the Reno-friendly estimate per ACKed byte (§4.3), applies
+  fast convergence (§4.7), and follows RFC 9002 for slow start, recovery and
+  persistent congestion.
+- **CTRL-41.** The optional `min_window_bytes` limits how far loss can reduce
+  the window. Loss below this floor keeps the current window.
+- **§16.** Tests for the epoch shift, the growth caps, regrowth past the last
+  maximum and the floor.
+
+## 17al. Changes in version 0.40
+
+`zakura-quic` exposed `set_priority`, but `zakura-network` never called it.
+Every stream ran at `quinn-proto`'s default priority 0, so BPv1 parts shared
+each congestion window round-robin with tx relay, block sync and header sync.
+On the 80-node 8 MB fleet trials of 2026-11-30, non-BPv1 traffic was 48.7% of
+QUIC bytes (54.77 GB), and 94.7% of QUIC traffic ran in intervals that
+overlapped a block's propagation. The BPv1 spec already requires control to
+outrank data.
+
+Changed:
+
+- **CTRL-40.** `zakura-network` sets each admitted stream's declared
+  priority. BPv1 control and data and header sync run above the bulk
+  services, which stay at 0.
+- **API-5.** `SendStream::priority` returns the priority the handle last set.
+- **§16.** Tests for the declared order and for the priority of an admitted
+  stream.
+
+## 17am. Changes in version 0.41
+
+`zakura-network` holds the receive credit of each frame it admits until the
+service handles the frame, so each frame read ends with one release. The
+connection task grew `quinn-proto`'s receive window on every drive loop that
+saw a release. `quinn-proto` 0.11 queues a MAX_DATA frame for every grow, so
+the receiver sent up to one ack-eliciting packet per frame it read. On the
+80-node 8 MB fleet trials of 2026-11-30, the fleet sent 104k–267k `Have`
+frames per block, and a block's T90 latency followed its `Have` count
+(r = 0.80–0.89).
+
+Changed:
+
+- **API-10.** A grow smaller than an eighth of the window waits up to 10 ms
+  for more releases, unless `quinn-proto`'s window is down to half. Shrinks
+  still apply at once, so the hold bound is unchanged.
+- **§16.** Tests that per-frame releases coalesce into one MAX_DATA frame at
+  the timer, and that large grows, shrinks and new limits apply at once.
+
+## 17an. Changes in version 0.42
+
+The first `EIO` on a segmented send turned GSO off for the socket's life and
+dropped the whole batch, up to 10 datagrams. One transient device error
+therefore cost every later burst on that socket its send offload, and every
+`EIO` cost the connection a congestion event.
+
+Changed:
+
+- **SOCK-13.** An `EIO` on a segmented send retries each datagram
+  unsegmented through the same `sendmsg` path. Three such failures in a
+  row turn GSO off for good.
+- **OBS-1.** `zakura.quic.socket.gso_eio` counts segmented sends that failed
+  with `EIO`.
+- **§16.** Tests for the retry, the three-failure limit, the reset after a
+  success, and `WouldBlock` during the retry.
+
+## 17ao. Changes in version 0.43
+
+The endpoint task read each datagram or GRO batch with its own `recvmsg`
+call, at most 32 per wakeup. GRO can't merge datagrams from different
+senders, so during a block burst from 50–79 peers each call returned about
+one datagram. On the 80-node 8 MB fleet trials of 2026-11-25, a receiver
+facing 58 senders dropped to 2.6 MB/s of ingress with a 480 ms stall inside
+one data center.
+
+Changed:
+
+- **SOCK-13.** Linux receives with `recvmmsg`, up to 32 messages per call.
+  Other platforms and injected sockets keep one message per call through
+  `UdpIo::try_recv_batch`'s default.
+- **DRV-8.** One wakeup routes at most 64 messages. A `recvmmsg` call saves
+  31 of 32 system calls, which cost about as much as the routing, so a
+  wakeup of 64 takes about as long as 32 did. A socket that returns one
+  message per call still stops at 32 calls.
+- **DEP-7.** The `mod linux` budget grows to ~480 lines and ~14 `unsafe`
+  sites for the `recvmmsg` call.
+- **OBS-1.** `recv_calls` counts calls that returned a datagram.
+- **§16.** Tests for the Linux batch and the default batch.
+
+## 17ap. Changes in version 0.44
+
+`read` and `read_exact` asked the connection task for at least 4 KiB. A
+reader of small frames, such as BPv1 `Have`s, therefore sent one request to
+the connection task, and waited for its reply, per 4 KiB of frames. A block
+burst brings each receiver thousands of such frames.
+
+Changed:
+
+- **DRV-6.** The read-ahead is 64 KiB. A frame-header read still leaves a
+  larger body in `quinn-proto` under the peer's flow control.
+- **API-10.** A hold that reaches the task after its bytes were read can
+  over-grant by at most 64 KiB per stream, up from 4 KiB.
+- **CTRL-26.** Each stream's read-ahead is resident memory on top of the
+  budget.
+- **§16.** A test that a 64 KiB run of small frames comes from one request.
+
+## 17aq. Changes in version 0.45
+
+`quinn-proto` took every write up to the 32 MiB send window (CTRL-7), the
+peer's flow control permitting. The congestion window, about 280 KiB on the
+fleet, was the only limit on what left. A BPv1 sender's queued parts therefore
+left its cancellable queue within a millisecond and waited unsent in
+`quinn-proto`, where a later `StripeDone` or `Have` couldn't remove them. In
+the 2026-12-01 80-node 8 MB control run, receivers dropped 258,461 parts that
+arrived after their stripe was done, about 17 GB.
+
+Changed:
+
+- **CTRL-42.** The optional `unsent_low_watermark_bytes` sets the send window
+  to the congestion window plus the watermark before each batch of events.
+  The congestion window, not the bytes in flight, sets the base: the task
+  reads bytes in flight only after each ACK batch, so between ACKs a base of
+  bytes in flight would cap a burst's first round trip at the watermark.
+- **CTRL-7.** With CTRL-42 set, `send_window_bytes` caps the gated window.
+- **CTRL-40.** `quinn-proto` reports streams blocked on the send window
+  last-blocked first, and with a small window the first writer takes all the
+  room. The task now resumes them highest priority first.
+- **§16.** Tests for the gate and for the resume order.
+
+`quinn-proto` needs no change: `Connection::set_send_window` and the
+controller's window are public.
+
+## 17ar. Changes in version 0.46
+
+Zakura nodes no longer carry legacy gossip or legacy requests over v2
+streams. A node no longer registers stream kinds 2 and 3 or advertises
+capability bit 0, so a default connection negotiates neither kind's receive
+share. Those shares were 2 MiB and 17 MiB, 19,922,944 B in all. A peer that
+opens kind 2 or 3 gets the unknown-stream reset.
+
+Changed:
+
+- **CTRL-26.** An admitted connection holds 135,880,407 B at the defaults on
+  Mainnet and Testnet, and 137,974,017 B on Regtest. The default
+  `peer_memory_budget_bytes` is 16 GiB, Regtest's need for 102 connections
+  (16,489,268,838 B) rounded up to a whole GiB. It funds 108 connections at
+  Mainnet defaults.
+
+## 17as. Changes in version 0.47
+
+A dual-stack node whose upgrade dial could never complete, for example
+because a firewall dropped UDP, waited up to 15 s for the native connection
+inside a 3 s legacy handshake. The handshake timed out and dropped the
+working TCP connection too, so two such nodes never connected. Each end's
+hand-off now gives up 200 ms before the handshake timeout, with an outbound
+TCP connect counted against it, and keeps the legacy connection. An
+initiator whose hand-off gave up still keeps a connection its upgrade dial
+registers before the in-flight attempt's bound, in case the responder closed
+TCP first.
+
+Changed:
+
+- **COMPAT-7.** A dual node's handshake returns the legacy connection when
+  the upgrade's native connection hasn't registered before the handshake
+  would time out, not only after an ALPN mismatch.
+- **ADM-12.** A hand-off that can't start while inbound is full keeps the
+  legacy connection instead of timing out its handshake.
+- **§16.** The COMPAT-7 conformance row also covers a native dial that can't
+  connect.

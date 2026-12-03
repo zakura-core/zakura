@@ -169,9 +169,7 @@ pub(crate) fn peer_source_from_queue_source(source: &QueueSource) -> Option<zn::
 /// failure to, for the mempool's peer cooldowns.
 ///
 /// Only legacy-socket peers carry a routable [`PeerSocketAddr`], whose IP address
-/// keys the cooldowns. Zakura peers yield `None`, matching the advertised-download
-/// path, which also delivers Zakura-served transactions with no advertiser address
-/// (see `legacy_gossip.rs`).
+/// keys the cooldowns. Zakura peers yield `None`.
 fn advertiser_addr_from_queue_source(source: &QueueSource) -> Option<PeerSocketAddr> {
     match source {
         QueueSource::LegacySocket(addr) => Some(PeerSocketAddr::from(*addr)),

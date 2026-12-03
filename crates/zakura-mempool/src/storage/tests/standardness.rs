@@ -12,7 +12,7 @@ use eyre::Result;
 use zakura_chain::{
     amount::Amount,
     block::Height,
-    parameters::Network,
+    parameters::{Network, NetworkUpgrade},
     transaction::{Transaction, VerifiedUnminedTx},
     transparent,
 };
@@ -105,6 +105,74 @@ fn mempool_reject_sprout_joinsplit() {
         error,
         MempoolError::NonStandardTransaction(NonStandardTransactionError::SproutJoinSplit)
     );
+}
+
+/// A transaction with a bundle in a pool the operator lists is refused, and a
+/// list without that pool lets it through.
+#[test]
+fn mempool_reject_listed_shielded_pools() {
+    use crate::ShieldedPool::{self, Ironwood, Orchard, Sapling};
+
+    let find = |is_wanted: fn(&Transaction) -> bool| {
+        Network::Mainnet
+            .unmined_transactions_in_blocks(..)
+            .find(|tx| is_wanted(tx.transaction.transaction()))
+            .expect("mainnet test vectors include Sapling-only and Orchard-only transfers")
+    };
+    let sapling = find(|tx| {
+        tx.has_sapling_shielded_data()
+            && !tx.has_orchard_shielded_data()
+            && !tx.has_sprout_joinsplit_data()
+    });
+    let orchard = find(|tx| tx.has_orchard_shielded_data() && !tx.has_sapling_shielded_data());
+
+    // An Ironwood bundle has an Orchard bundle's shape, so the Orchard bundle stands in.
+    let Transaction::V5 {
+        lock_time,
+        expiry_height,
+        inputs,
+        outputs,
+        orchard_shielded_data,
+        ..
+    } = orchard.transaction.transaction().as_ref().clone()
+    else {
+        panic!("mainnet Orchard transfers before NU6.3 are V5");
+    };
+    let mut ironwood = orchard.clone();
+    ironwood.transaction = Arc::new(Transaction::V6 {
+        network_upgrade: NetworkUpgrade::Nu6_3,
+        lock_time,
+        expiry_height,
+        inputs,
+        outputs,
+        sapling_shielded_data: None,
+        orchard_shielded_data: None,
+        ironwood_shielded_data: orchard_shielded_data.map(|data| *data),
+    })
+    .into();
+
+    let storage = |reject_shielded_pools: Vec<ShieldedPool>| -> Storage {
+        Storage::new(&config::Config {
+            reject_shielded_pools,
+            ..config::Config::default()
+        })
+    };
+    for (pool, tx) in [
+        (Sapling, &sapling),
+        (Orchard, &orchard),
+        (Ironwood, &ironwood),
+    ] {
+        assert_eq!(
+            storage(vec![pool]).standardness(tx),
+            Err(NonStandardTransactionError::RejectedShieldedPool(pool)),
+            "{pool}",
+        );
+        let others = [Sapling, Orchard, Ironwood]
+            .into_iter()
+            .filter(|other| *other != pool)
+            .collect();
+        assert_eq!(storage(others).standardness(tx), Ok(()), "{pool}");
+    }
 }
 
 /// Check that standard OP_RETURN outputs are accepted when datacarrier is enabled.

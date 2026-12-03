@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use zakura_mempool::ShieldedPool;
 
 /// Mempool configuration section.
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -58,9 +59,29 @@ pub struct Config {
     /// `default` is the node's choice. In this release that is `core` when the
     /// P2P stack runs v2 (`dual` or `zakura`), and `classic` on a legacy-only
     /// stack. What `default` means can change in a later release. `classic`
-    /// is the pool nodes have run so far, and setting it is the rollback.
+    /// is the pool nodes have run so far, and setting it is the rollback on a
+    /// `legacy` or `dual` stack. The classic pool relays transactions only
+    /// through legacy TCP peers, because it runs without `tx-relay`. So a
+    /// `dual` node with `classic` exchanges no transactions with its P2P v2
+    /// peers, and warns at startup. A `zakura` stack refuses `classic`.
     /// `core` runs the pool core on any stack.
     pub implementation: Implementation,
+
+    /// Shielded pools whose transactions this node's mempool refuses: `sapling`, `orchard` or
+    /// `ironwood`. Empty by default. `zakurad start --reject-shielded-pool <POOL>` adds to it.
+    ///
+    /// The node doesn't accept, relay or put in block templates a transaction with a bundle
+    /// in a listed pool. It still accepts blocks that contain one, so this setting can't split
+    /// the node from the chain. Miners without the setting can still put those transactions in
+    /// blocks.
+    ///
+    /// Listing `ironwood` also makes the coinbases this node builds pay the miner address's
+    /// transparent receiver instead of its Ironwood one. Startup fails if the address has no
+    /// transparent receiver.
+    ///
+    /// Written only when set, so a config that leaves it unset stays readable by older zakurad.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reject_shielded_pools: Vec<ShieldedPool>,
 }
 
 /// Which pool a node runs. See [`Config::implementation`].
@@ -70,7 +91,8 @@ pub enum Implementation {
     /// The node's choice for this release.
     #[default]
     Default,
-    /// The pool nodes have run so far.
+    /// The pool nodes have run so far. It relays transactions only through
+    /// legacy TCP peers.
     Classic,
     /// The pool core.
     Core,
@@ -120,6 +142,8 @@ impl Default for Config {
             max_datacarrier_bytes: Some(DEFAULT_MAX_DATACARRIER_BYTES),
 
             implementation: Implementation::Default,
+
+            reject_shielded_pools: Vec::new(),
         }
     }
 }

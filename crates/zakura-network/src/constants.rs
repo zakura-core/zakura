@@ -15,6 +15,7 @@ use zakura_chain::{
         Network::{self, *},
         NetworkKind,
         NetworkUpgrade::*,
+        NU7_1_HAS_BRANCH_ID,
     },
     serialization::Duration32,
 };
@@ -140,14 +141,23 @@ pub const BLOCK_GOSSIP_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// The timeout for connections and handshakes when connecting to new peers.
 ///
-/// Outbound TCP connections must complete within this timeout,
-/// then the handshake messages get an additional `HANDSHAKE_TIMEOUT` to complete.
-/// (Inbound TCP accepts can't have a timeout, because they are handled by the OS.)
+/// An outbound connection's TCP connect and its handshake share this timeout.
+/// An inbound handshake gets all of it, since the OS completes the TCP accept.
 ///
 /// This timeout should remain small, because it helps stop slow peers getting
 /// into the peer set. This is particularly important for network-constrained
 /// nodes, and on testnet.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// How long before [`HANDSHAKE_TIMEOUT`] a legacy->Zakura upgrade's native
+/// hand-off gives up and keeps the legacy connection.
+///
+/// A QUIC dial that never completes, as when a firewall drops UDP, would
+/// otherwise run into the handshake timeout and lose the working TCP
+/// connection too. The margin covers the handshake's local steps after the
+/// fallback. The deadline it counts back from already includes an outbound
+/// TCP connect; see `HandshakeRequest::deadline`.
+pub const ZAKURA_UPGRADE_FALLBACK_MARGIN: Duration = Duration::from_millis(200);
 
 /// The maximum time difference for two address book changes to be considered concurrent.
 ///
@@ -437,13 +447,21 @@ pub const MAX_ADDRS_IN_ADDRESS_BOOK: usize =
 /// messages from each of our peers.
 pub const TIMESTAMP_TRUNCATION_SECONDS: u32 = 30 * 60;
 
-// ZIP 204 assigns NU7 the protocol version 170_180 on Testnet and 170_190 on Mainnet.
-// `Version::min_specified_for_upgrade` holds the same values. Mainnet and Testnet both have
-// an NU7 height, so one binary advertises the Mainnet value, which also meets the Testnet
-// minimum.
-// Next upgrade values, set once Zakura implements every NU7.1 rule:
-//   const CURRENT_NETWORK_PROTOCOL_VERSION_VALUE: u32 = 170_210; // NU7.1 (Mainnet + Testnet).
-const CURRENT_NETWORK_PROTOCOL_VERSION_VALUE: u32 = 170_190; // NU7 (Mainnet + Testnet).
+/// The protocol version release builds advertise: ZIP 204's NU7 Mainnet version.
+///
+/// ZIP 204 assigns NU7 170_180 on Testnet and 170_190 on Mainnet, as
+/// `Version::min_specified_for_upgrade` records. Mainnet and Testnet both have an NU7 height,
+/// so one binary advertises the Mainnet value, which also meets the Testnet minimum.
+pub(crate) const NU7_PROTOCOL_VERSION: Version = Version(170_190);
+
+/// The protocol version test builds advertise: ZIP 204's NU7.1 Mainnet version.
+///
+/// ZIP 204 assigns NU7.1 170_200 on Testnet and 170_210 on Mainnet. Release builds advertise
+/// NU7.1 support only once the deployment ZIP assigns its heights and every NU7.1 rule
+/// ships. Test builds know NU7.1's placeholder branch ID, so they advertise NU7.1 to run
+/// Regtest and configured Testnets past its activation: a node whose own version is below
+/// an active upgrade's minimum stops.
+pub(crate) const NU7_1_PROTOCOL_VERSION: Version = Version(170_210);
 
 /// The Zcash network protocol version implemented by this crate, and advertised
 /// during connection setup.
@@ -456,8 +474,13 @@ const CURRENT_NETWORK_PROTOCOL_VERSION_VALUE: u32 = 170_190; // NU7 (Mainnet + T
 ///
 /// This version of Zebra draws the current network protocol version from
 /// [ZIP-255](https://zips.z.cash/zip-0255).
-pub const CURRENT_NETWORK_PROTOCOL_VERSION: Version =
-    Version(CURRENT_NETWORK_PROTOCOL_VERSION_VALUE);
+// The version follows the branch ID table, so the advertised version and the accepted
+// branch IDs cannot disagree.
+pub const CURRENT_NETWORK_PROTOCOL_VERSION: Version = if NU7_1_HAS_BRANCH_ID {
+    NU7_1_PROTOCOL_VERSION
+} else {
+    NU7_PROTOCOL_VERSION
+};
 
 /// The default RTT estimate for peer responses.
 ///

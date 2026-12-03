@@ -48,7 +48,10 @@ test_stack! {
     #[cfg(test)]
     pub(crate) use node::startup_committed_view;
     pub use node::{ZakuraTestNode, ZakuraTestNodeBuilder};
-    pub use recorder::{InboundRecorder, RecordedInbound};
+    pub use recorder::{
+        recorder_streams, InboundRecorder, RecordedInbound, TEST_RECORDER_REQUEST_STREAM,
+        TEST_RECORDER_STREAM, TEST_RECORDER_STREAM_VERSION, ZAKURA_CAP_TEST_RECORDER,
+    };
     pub use trace_capture::TraceCapture;
     pub use trace_reader::{TraceQuery, TraceReader, TraceValue};
     pub use wait::{await_until, WaitError, TEST_NET_TIMEOUT};

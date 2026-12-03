@@ -126,7 +126,11 @@ its `mempool_implementation` and `tx_relay` inputs.
 
 ### Turn a canary back
 
-1. Set the classic pool, which also turns `tx-relay` off:
+The classic pool is a rollback only on a `legacy` or `dual` node. A `zakura`
+node refuses to start with it.
+
+1. On a `legacy` or `dual` node, set the classic pool, which also turns
+   `tx-relay` off:
 
    ```toml
    [mempool]
@@ -134,8 +138,21 @@ its `mempool_implementation` and `tx_relay` inputs.
    ```
 
    On a legacy-only node, removing the `[mempool] implementation` line does
-   the same. On a `dual` or `zakura` node it does not, because the default
-   there is the core.
+   the same. On a `dual` node it does not, because the default there is the
+   core. A `dual` node with the classic pool exchanges transactions only with
+   legacy TCP peers, not with its P2P v2 peers, and warns about it at startup.
+
+   On a `zakura` node, either restore the saved config and run the binary
+   rollback below, or move the node to `dual` with the classic pool:
+
+   ```toml
+   [network]
+   p2p_stack = "dual"
+
+   [mempool]
+   implementation = "classic"
+   ```
+
 2. `systemctl restart zakurad` and check that `mempool_implementation` reads
    `classic` and `zakura_p2p_tx_relay_registered` reads 0.
 

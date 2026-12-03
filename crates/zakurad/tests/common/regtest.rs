@@ -32,6 +32,8 @@ use zakura_state::{
     PruningConfig, StorageMode, TransparentIndexesUnavailable,
 };
 use zakura_test::args;
+#[cfg(feature = "pq")]
+use zakurad::components::mempool::config::Implementation;
 
 use crate::common::{
     config::{os_assigned_rpc_port_config, read_listen_addr_from_logs, testdir},
@@ -683,22 +685,23 @@ impl MiningRpcMethods for RpcRequestClient {
     }
 }
 
-/// Exercises actual RPC admission, template selection, and mining across local PQ activation.
+/// Exercises actual RPC admission, template selection, and mining across local PQ activation,
+/// on a node running the `implementation` pool.
 #[cfg(feature = "pq")]
-pub(crate) async fn pq_mempool_test() -> Result<()> {
-    pq_spend_test(PqSpendScenario::Mempool).await
+pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()> {
+    pq_spend_test(PqSpendScenario::Mempool, implementation).await
 }
 
 /// Sends PQ authorizations over legacy P2P, then verifies the peer's mined block and RPC bytes.
 #[cfg(feature = "pq")]
 pub(crate) async fn pq_p2p_test() -> Result<()> {
-    pq_spend_test(PqSpendScenario::Peer).await
+    pq_spend_test(PqSpendScenario::Peer, Implementation::Classic).await
 }
 
 /// Revalidates PQ spending after a rollback below activation and an alternate chain.
 #[cfg(feature = "pq")]
 pub(crate) async fn pq_activation_reorg_test() -> Result<()> {
-    pq_spend_test(PqSpendScenario::Reorg).await
+    pq_spend_test(PqSpendScenario::Reorg, Implementation::Classic).await
 }
 
 #[cfg(feature = "pq")]
@@ -858,7 +861,7 @@ const ALL_SPENDS: [usize; 6] = [0, 1, 3, 4, 5, 6];
 // Both nodes' logs are printed, so a failure here can be read from the test output.
 #[allow(clippy::print_stdout)]
 #[cfg(feature = "pq")]
-async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
+async fn pq_spend_test(scenario: PqSpendScenario, implementation: Implementation) -> Result<()> {
     use zakura_chain::{
         amount::NegativeAllowed,
         parameters::{
@@ -1084,6 +1087,7 @@ async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
     ];
     let mut config = os_assigned_rpc_port_config(false, &net)?;
     config.mempool.debug_enable_at_height = Some(0);
+    config.mempool.implementation = implementation;
     config.mining.miner_address = Some(miner.to_string().parse()?);
     config.consensus.checkpoint_sync = false;
     config.network.initial_testnet_peers.clear();

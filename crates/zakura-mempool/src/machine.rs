@@ -1192,7 +1192,7 @@ impl<E: VerifyError> MempoolState<E> {
                 // non-standard, for these exact bytes. Insertion checks it
                 // again, one more pass over the scripts, which is small beside
                 // the verification this outcome came from.
-                if let Err(error) = self.storage.standardness(&tx) {
+                if let Err(error) = self.storage.standardness(&tx, Some(self.tip.height)) {
                     self.storage
                         .reject_exact(tx.transaction.id(), error.clone().into());
                     self.refuse(key, MempoolError::NonStandardTransaction(error));

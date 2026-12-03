@@ -33,6 +33,7 @@ use thiserror::Error;
 
 use zakura_chain::{
     block::Height,
+    parameters::Network,
     transaction::{self, zip317, Transaction, UnminedTx, UnminedTxId, VerifiedUnminedTx},
     transparent,
 };
@@ -338,6 +339,9 @@ pub struct Storage<E> {
     /// See [`config::Config::reject_shielded_pools`].
     reject_shielded_pools: Vec<ShieldedPool>,
 
+    /// See [`config::Config::network`].
+    network: Network,
+
     /// See [`StorageStats::eviction_cost_floor`].
     eviction_cost_floor: f64,
 
@@ -374,6 +378,7 @@ impl<E: Clone> Storage<E> {
             rejection_list_capacity,
             max_datacarrier_bytes: config.max_datacarrier_bytes,
             reject_shielded_pools: config.reject_shielded_pools.clone(),
+            network: config.network.clone(),
             verified: Default::default(),
             tip_rejected_exact: Default::default(),
             tip_rejected_same_effects: Default::default(),
@@ -469,7 +474,7 @@ impl<E: Clone> Storage<E> {
 
         // Check that the transaction is standard. The rejection is cached for
         // these exact bytes, and the caller sees which rule it broke.
-        if let Err(error) = self.standardness(&tx) {
+        if let Err(error) = self.standardness(&tx, height) {
             self.reject_exact(unmined_tx_id, error.clone().into());
             return (Err(MempoolError::NonStandardTransaction(error)), Vec::new());
         }
@@ -512,9 +517,25 @@ impl<E: Clone> Storage<E> {
     }
 
     /// Checks `tx` against the standardness rules with this storage's
-    /// data-carrier limit and refused shielded pools. See [`standardness`].
-    pub fn standardness(&self, tx: &VerifiedUnminedTx) -> Result<(), NonStandardTransactionError> {
-        standardness(tx, self.max_datacarrier_bytes, &self.reject_shielded_pools)
+    /// data-carrier limit and refused shielded pools. See [`standardness_with_pq`].
+    ///
+    /// A mempool transaction is judged by the rules of the block after `tip_height`, the
+    /// one it could go into, so that block decides whether the post-quantum rules apply.
+    /// Before the genesis block there is no tip.
+    pub fn standardness(
+        &self,
+        tx: &VerifiedUnminedTx,
+        tip_height: Option<Height>,
+    ) -> Result<(), NonStandardTransactionError> {
+        let height = tip_height
+            .and_then(|height| height + 1)
+            .unwrap_or(Height(0));
+        standardness_with_pq(
+            tx,
+            self.max_datacarrier_bytes,
+            &self.reject_shielded_pools,
+            zakura_script::pq_outputs_active(&self.network, height),
+        )
     }
 
     /// Evicts the packages that `tx` must replace to fit under the mempool cost limit.

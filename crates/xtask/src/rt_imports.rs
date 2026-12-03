@@ -75,10 +75,7 @@ use crate::BoxError;
 /// The root modules the check walks, each with the child modules under it
 /// that are not v2 production code.
 const ROOTS: [(&str, &[&str]); 3] = [
-    (
-        "crates/zakura-network/src/zakura.rs",
-        &["legacy_gossip", "testkit"],
-    ),
+    ("crates/zakura-network/src/zakura.rs", &["testkit"]),
     ("crates/zakura-quic/src/lib.rs", &[]),
     ("crates/zakura-mempool/src/lib.rs", &[]),
 ];
@@ -176,11 +173,6 @@ const ALLOWED: [(&str, &str, &str); 47] = [
         "crates/zakura-quic/src/endpoint.rs",
         "std::sync::Arc::downgrade",
         TRANSPORT_PROBE,
-    ),
-    (
-        "crates/zakura-network/src/zakura/handler.rs",
-        "tokio::sync::oneshot::Sender",
-        "legacy gossip's exchange-start signal, and legacy code stays on tokio",
     ),
     (
         "crates/zakura-network/src/zakura.rs",
@@ -349,6 +341,11 @@ const ALLOWED: [(&str, &str, &str); 47] = [
     ),
     (
         "crates/zakura-quic/src/congestion.rs",
+        "std::time::Instant",
+        QUINN_INSTANT,
+    ),
+    (
+        "crates/zakura-quic/src/cubic.rs",
         "std::time::Instant",
         QUINN_INSTANT,
     ),

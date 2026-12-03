@@ -1318,11 +1318,17 @@ impl HasView for DiscoveryComposed {
 /// bytes of choices and [`COMPOSED_SLOTS`] action slots.
 pub const COMPOSED_BYTES: usize = 4 + COMPOSED_SLOTS;
 
+/// `discovery/wire`'s step budget for one act. Its livelock limit, a tenth
+/// of the budget, leaves room for a burst of up to 64 frames: the 512 KiB
+/// default initial congestion window lets the whole burst land at one
+/// instant, at about 57 steps a frame.
+pub const ACT_BUDGET: u64 = 50_000;
+
 /// `discovery/composed`'s step budget: room for a script of
-/// [`COMPOSED_SLOTS`] acts, past [`wire_config`]'s 30,000 for one act. Its
-/// livelock limit, a tenth of the budget, leaves room for the two bursts of
-/// up to 64 frames the adversary's rate lets land at one instant, at about
-/// 40 steps a frame.
+/// [`COMPOSED_SLOTS`] acts, past [`ACT_BUDGET`] for one act. Its livelock
+/// limit, a tenth of the budget, leaves room for the two bursts of up to 64
+/// frames the adversary's rate lets land at one instant, at about 57 steps
+/// a frame.
 pub const COMPOSED_BUDGET: u64 = 80_000;
 
 impl Subsystem for DiscoveryComposed {
@@ -1656,14 +1662,14 @@ impl Subsystem for DiscoveryWire {
 
     /// [`wire_config`], with [`SPAM_BUDGET`] steps for a spammer's
     /// scenario and [`COMPOSED_BUDGET`] for a composed script's, as their
-    /// own harnesses take.
+    /// own harnesses take, and [`ACT_BUDGET`] otherwise.
     fn config(scenario: &WireScenario) -> RunConfig {
         let budget = if scenario.peers.iter().any(|peer| peer.spams) {
             SPAM_BUDGET
         } else if scenario.peers.iter().any(|peer| peer.skip_stale_acts) {
             COMPOSED_BUDGET
         } else {
-            return wire_config();
+            ACT_BUDGET
         };
         RunConfig {
             budget,

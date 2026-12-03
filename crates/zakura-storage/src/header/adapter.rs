@@ -282,9 +282,11 @@ impl EnginePort {
         self.leases().live()
     }
 
-    /// The peers whose consumed lease is cached for continuation, in peer
+    /// The peer of each consumed lease cached for continuation, in peer
     /// order. The cache holds no capacity and keeps at most
-    /// [`MAX_RETAINED_PATH_LEASES`](super::lease::MAX_RETAINED_PATH_LEASES).
+    /// [`MAX_RETAINED_PATH_LEASES`](super::lease::MAX_RETAINED_PATH_LEASES),
+    /// and [`MAX_PEER_CONTINUATIONS`](super::lease::MAX_PEER_CONTINUATIONS)
+    /// per peer.
     pub fn continued_peers(&self) -> Vec<SourceId> {
         self.leases().continued()
     }
@@ -363,15 +365,16 @@ impl EnginePort {
         {
             return Ok(AcquirePathReply::Busy);
         }
-        let continuation = match leases.take_continuation(peer) {
+        let continuation = match leases.take_continuation(peer, |cursor| {
+            cursor.session_id == session_id
+                && cursor.target.hash == target_tip_hash
+                && locator_hashes == [cursor.last_frontier.hash]
+        }) {
+            // A continuation can't extend the range its class permits.
             Some((key, cursor))
-                if cursor.session_id == session_id
-                    && cursor.target.hash == target_tip_hash
-                    && locator_hashes == [cursor.last_frontier.hash]
-                    // A continuation can't extend the range its class permits.
-                    && (capacity == Capacity::General
-                        || Capacity::for_range(cursor.last_frontier, cursor.target)
-                            == Capacity::Bounded) =>
+                if capacity == Capacity::General
+                    || Capacity::for_range(cursor.last_frontier, cursor.target)
+                        == Capacity::Bounded =>
             {
                 Some((key, cursor))
             }
@@ -396,6 +399,7 @@ impl EnginePort {
                     retained_path: cursor.retained_path,
                     capacity,
                     leased_txn: txn,
+                    walked: 0,
                 },
                 now,
                 Some(key),
@@ -408,14 +412,15 @@ impl EnginePort {
         // Nothing below the genesis anchor exists, so a target the engine
         // doesn't retain isn't retained anywhere.
         let Some(target_node) = engine.graph().header_node(target_tip_hash) else {
-            return Ok(AcquirePathReply::TargetNotRetained);
+            return Ok(AcquirePathReply::TargetNotRetained { walked: 0 });
         };
         let mut path = match ancestry(engine, target_node, finalized, locators, max_depth)? {
             Ancestry::Path(path) => path,
-            Ancestry::Pruned => return Ok(AcquirePathReply::HistoryPruned),
+            Ancestry::Pruned { walked } => return Ok(AcquirePathReply::HistoryPruned { walked }),
             Ancestry::BeyondReserve => return Ok(leases.beyond_reserve()),
         };
         let target = path[0];
+        let walked = walked(&path);
         path.reverse();
         let finalized_end = target.height.min(finalized.height);
         // The anchor is the only finalized header, so it's the only finalized
@@ -429,7 +434,7 @@ impl EnginePort {
                     .then_some(finalized)
             });
         let Some(common_ancestor) = common_ancestor else {
-            return Ok(AcquirePathReply::NoLocatorIntersection);
+            return Ok(AcquirePathReply::NoLocatorIntersection { walked });
         };
         if capacity == Capacity::Bounded
             && Capacity::for_range(common_ancestor, target) != Capacity::Bounded
@@ -461,6 +466,7 @@ impl EnginePort {
                 retained_path,
                 capacity,
                 leased_txn: txn,
+                walked,
             },
             now,
             None,
@@ -488,13 +494,16 @@ impl EnginePort {
             if let Some(continuation) = continued_from {
                 leases.discard(continuation);
             }
-            return AcquirePathReply::TargetNotRetained;
+            return AcquirePathReply::TargetNotRetained {
+                walked: spec.walked,
+            };
         }
-        let (session_id, common_ancestor, target, scope) = (
+        let (session_id, common_ancestor, target, scope, walked) = (
             spec.session_id,
             spec.common_ancestor,
             spec.target,
             spec.scope,
+            spec.walked,
         );
         match leases.commit(peer, spec, now, continued_from) {
             Some(lease_id) => {
@@ -506,6 +515,7 @@ impl EnginePort {
                     common_ancestor,
                     target,
                     scope,
+                    walked,
                 )))
             }
             None => AcquirePathReply::Busy,
@@ -1354,7 +1364,10 @@ enum Ancestry {
     /// Target first, down to the nearest locator or the finalized anchor.
     Path(Vec<zakura_header_chain::Frontier>),
     /// An ancestor is missing from the retained graph.
-    Pruned,
+    Pruned {
+        /// Parents the walk read before it found the gap.
+        walked: u32,
+    },
     /// The walk passed a bounded lease's range first.
     BeyondReserve,
 }
@@ -1380,7 +1393,9 @@ fn ancestry(
             return Ok(Ancestry::BeyondReserve);
         }
         let Some(parent) = engine.graph().header_node(current.parent_hash) else {
-            return Ok(Ancestry::Pruned);
+            return Ok(Ancestry::Pruned {
+                walked: walked(&path),
+            });
         };
         if parent.height.next().ok() != Some(current.height) {
             return Err(unavailable(StoreError::Incoherent(
@@ -1394,9 +1409,17 @@ fn ancestry(
         current = parent;
     }
     if !locators.contains(&current.hash) && path.last().copied() != Some(finalized) {
-        return Ok(Ancestry::Pruned);
+        return Ok(Ancestry::Pruned {
+            walked: walked(&path),
+        });
     }
     Ok(Ancestry::Path(path))
+}
+
+/// The parents a target-first `path` holds, as `serving_snapshot::walked`
+/// counts them.
+fn walked(path: &[zakura_header_chain::Frontier]) -> u32 {
+    u32::try_from(path.len().saturating_sub(1)).unwrap_or(u32::MAX)
 }
 
 /// Authorizes exactly one header completion, as zakura-state's

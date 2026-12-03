@@ -298,6 +298,11 @@ pub const POST_BLOSSOM_POW_TARGET_SPACING: u32 = 75;
 /// `PostNU7PoWTargetSpacing` in ZIP 218.
 pub const POST_NU7_POW_TARGET_SPACING: u32 = 25;
 
+/// The target block spacing after NU7.1 activation, in seconds.
+///
+/// `TwentySecondPoWTargetSpacing` in ZIP 223.
+pub const POST_NU7_1_POW_TARGET_SPACING: u32 = 20;
+
 /// The ratio between the post-Blossom and post-NU7 block target spacings.
 ///
 /// `NU7PoWTargetSpacingRatio` in ZIP 218:
@@ -326,15 +331,22 @@ pub const PRE_NU7_POW_AVERAGING_WINDOW: usize = 17;
 /// spacing: `17 * (150 / 25) = 102` blocks.
 pub const POST_NU7_POW_AVERAGING_WINDOW: usize = 102;
 
+/// The averaging window for difficulty threshold arithmetic mean calculations
+/// from NU7.1 onwards.
+///
+/// `TwentySecondPoWAveragingWindow` in ZIP 223. 128 blocks at 20 seconds span
+/// 2,560 seconds, close to the 2,550 seconds ZIP 218's window spans at 25 seconds.
+pub const POST_NU7_1_POW_AVERAGING_WINDOW: usize = 128;
+
 /// The largest consensus averaging window, which bounds the number of relevant
 /// blocks a difficulty adjustment can read.
 ///
 /// Every build retains enough validation context for this window. The active
 /// window remains height-dependent; see [`NetworkUpgrade::averaging_window`].
-pub const MAX_POW_AVERAGING_WINDOW: usize = POST_NU7_POW_AVERAGING_WINDOW;
+pub const MAX_POW_AVERAGING_WINDOW: usize = POST_NU7_1_POW_AVERAGING_WINDOW;
 
 /// Per-block limit on the total number of actions in each Orchard-protocol
-/// pool, applied from NU7 activation onwards.
+/// pool, applied from NU7 until NU7.1.
 ///
 /// `OrchardProtocolBlockActionLimit` in ZIP 218. It applies separately to
 /// Orchard actions and to Ironwood actions. Both pools share the single
@@ -343,7 +355,7 @@ pub const MAX_POW_AVERAGING_WINDOW: usize = POST_NU7_POW_AVERAGING_WINDOW;
 pub const ORCHARD_PROTOCOL_BLOCK_ACTION_LIMIT: u32 = 330;
 
 /// Per-block limit on the total number of Sapling spends plus outputs, applied
-/// from NU7 activation onwards.
+/// from NU7 until NU7.1.
 ///
 /// `SaplingBlockIOLimit` in ZIP 218.
 pub const SAPLING_BLOCK_IO_LIMIT: u32 = 300;
@@ -358,7 +370,7 @@ pub const SAPLING_BLOCK_IO_LIMIT: u32 = 300;
 pub const SPROUT_BLOCK_JOINSPLIT_LIMIT: u32 = 0;
 
 /// Per-block budget for the total shielded cost across all pools, applied from
-/// NU7 activation onwards.
+/// NU7 until NU7.1.
 ///
 /// `GlobalShieldedBudget` in ZIP 218. It bounds the worst-case shielded sync
 /// bandwidth per block whichever combination of pools a block uses. Orchard and
@@ -367,6 +379,39 @@ pub const SPROUT_BLOCK_JOINSPLIT_LIMIT: u32 = 0;
 /// outputs.
 pub const GLOBAL_SHIELDED_BUDGET: u32 = 330;
 
+/// Per-block limit on the total number of actions in each Orchard-protocol
+/// pool from NU7.1.
+///
+/// `TwentySecondOrchardProtocolBlockActionLimit` in ZIP 223: 4/5 of
+/// [`ORCHARD_PROTOCOL_BLOCK_ACTION_LIMIT`], so the daily maximum stays the same
+/// at 20 second spacing.
+pub const POST_NU7_1_ORCHARD_PROTOCOL_BLOCK_ACTION_LIMIT: u32 = 264;
+
+/// Per-block limit on the total number of Sapling spends plus outputs from NU7.1.
+///
+/// `TwentySecondSaplingBlockIOLimit` in ZIP 223: 4/5 of [`SAPLING_BLOCK_IO_LIMIT`].
+pub const POST_NU7_1_SAPLING_BLOCK_IO_LIMIT: u32 = 240;
+
+/// Per-block budget for the total shielded cost across all pools from NU7.1.
+///
+/// `TwentySecondGlobalShieldedBudget` in ZIP 223: 4/5 of [`GLOBAL_SHIELDED_BUDGET`].
+pub const POST_NU7_1_GLOBAL_SHIELDED_BUDGET: u32 = 264;
+
+/// The per-block shielded limits that ZIP 218 and ZIP 223 set at a height.
+///
+/// See [`NetworkUpgrade::shielded_block_limits`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct ShieldedBlockLimits {
+    /// The limit on Orchard actions, and separately on Ironwood actions.
+    pub orchard_protocol_actions: u32,
+    /// The limit on Sapling spends plus outputs.
+    pub sapling_ios: u32,
+    /// The limit on Sprout JoinSplits.
+    pub sprout_joinsplits: u32,
+    /// The budget for the total shielded cost across all pools.
+    pub global_shielded_budget: u32,
+}
+
 /// The multiplier used to derive the Testnet minimum difficulty time gap before
 /// NU7.
 ///
@@ -374,7 +419,8 @@ pub const GLOBAL_SHIELDED_BUDGET: u32 = 330;
 const PRE_NU7_TESTNET_MINIMUM_DIFFICULTY_GAP_MULTIPLIER: i32 = 6;
 
 /// The multiplier used to derive the Testnet minimum difficulty time gap from
-/// NU7 onwards, preserving the pre-NU7 gap of 450 seconds.
+/// NU7 onwards. It preserves the pre-NU7 gap of 450 seconds at NU7, and gives
+/// ZIP 223's 360 seconds at NU7.1.
 const POST_NU7_TESTNET_MINIMUM_DIFFICULTY_GAP_MULTIPLIER: i32 = 18;
 
 /// The start height for the testnet minimum difficulty consensus rule.
@@ -529,10 +575,11 @@ impl NetworkUpgrade {
             Blossom | Heartwood | Canopy | Nu5 | Nu6 | Nu6_1 | Nu6_2 | Nu6_3 => {
                 POST_BLOSSOM_POW_TARGET_SPACING.into()
             }
-            Nu7 | Nu7_1 => POST_NU7_POW_TARGET_SPACING.into(),
+            Nu7 => POST_NU7_POW_TARGET_SPACING.into(),
+            Nu7_1 => POST_NU7_1_POW_TARGET_SPACING.into(),
 
             #[cfg(zcash_unstable = "zfuture")]
-            ZFuture => POST_NU7_POW_TARGET_SPACING.into(),
+            ZFuture => POST_NU7_1_POW_TARGET_SPACING.into(),
         };
 
         Duration::seconds(spacing_seconds)
@@ -556,6 +603,7 @@ impl NetworkUpgrade {
                 POST_BLOSSOM_POW_TARGET_SPACING.into(),
             ),
             (NetworkUpgrade::Nu7, POST_NU7_POW_TARGET_SPACING.into()),
+            (NetworkUpgrade::Nu7_1, POST_NU7_1_POW_TARGET_SPACING.into()),
         ]
         .into_iter()
         .filter_map(move |(upgrade, spacing_seconds)| {
@@ -628,15 +676,17 @@ impl NetworkUpgrade {
     /// Returns the averaging window for difficulty threshold arithmetic mean
     /// calculations.
     ///
-    /// `PoWAveragingWindow` in ZIP 218, which widens the window at NU7.
+    /// `PoWAveragingWindow` in ZIP 218, which widens the window at NU7, and
+    /// ZIP 223, which widens it again at NU7.1.
     pub fn averaging_window(&self) -> usize {
         match self {
             Genesis | BeforeOverwinter | Overwinter | Sapling | Blossom | Heartwood | Canopy
             | Nu5 | Nu6 | Nu6_1 | Nu6_2 | Nu6_3 => PRE_NU7_POW_AVERAGING_WINDOW,
-            Nu7 | Nu7_1 => POST_NU7_POW_AVERAGING_WINDOW,
+            Nu7 => POST_NU7_POW_AVERAGING_WINDOW,
+            Nu7_1 => POST_NU7_1_POW_AVERAGING_WINDOW,
 
             #[cfg(zcash_unstable = "zfuture")]
-            ZFuture => POST_NU7_POW_AVERAGING_WINDOW,
+            ZFuture => POST_NU7_1_POW_AVERAGING_WINDOW,
         }
     }
 
@@ -652,6 +702,35 @@ impl NetworkUpgrade {
     /// `AveragingWindowTimespan` from the Zcash specification.
     pub fn averaging_window_timespan(&self) -> Duration {
         self.target_spacing() * self.averaging_window().try_into().expect("fits in i32")
+    }
+
+    /// Returns the per-block shielded limits at `height` on `network`, or `None`
+    /// before NU7, where no limits apply.
+    ///
+    /// ZIP 218 sets the limits at NU7, and ZIP 223 scales the action limits and
+    /// the global budget by 4/5 at NU7.1.
+    pub fn shielded_block_limits(
+        network: &Network,
+        height: block::Height,
+    ) -> Option<ShieldedBlockLimits> {
+        let upgrade = NetworkUpgrade::current(network, height);
+        if upgrade >= NetworkUpgrade::Nu7_1 {
+            Some(ShieldedBlockLimits {
+                orchard_protocol_actions: POST_NU7_1_ORCHARD_PROTOCOL_BLOCK_ACTION_LIMIT,
+                sapling_ios: POST_NU7_1_SAPLING_BLOCK_IO_LIMIT,
+                sprout_joinsplits: SPROUT_BLOCK_JOINSPLIT_LIMIT,
+                global_shielded_budget: POST_NU7_1_GLOBAL_SHIELDED_BUDGET,
+            })
+        } else if upgrade >= NetworkUpgrade::Nu7 {
+            Some(ShieldedBlockLimits {
+                orchard_protocol_actions: ORCHARD_PROTOCOL_BLOCK_ACTION_LIMIT,
+                sapling_ios: SAPLING_BLOCK_IO_LIMIT,
+                sprout_joinsplits: SPROUT_BLOCK_JOINSPLIT_LIMIT,
+                global_shielded_budget: GLOBAL_SHIELDED_BUDGET,
+            })
+        } else {
+            None
+        }
     }
 
     /// Returns `true` if NU7's consensus rules apply at `height` on `network`.

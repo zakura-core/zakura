@@ -26,7 +26,6 @@ mod handler;
 mod handshake;
 mod header_sync;
 mod ip;
-mod legacy_gossip;
 #[cfg(any(test, feature = "p2p-fuzz"))]
 pub(crate) mod machine_test;
 mod node_envelope;
@@ -50,7 +49,6 @@ pub use handler::*;
 pub use handshake::*;
 pub use header_sync::*;
 pub(crate) use ip::{admission_host, canonical_ip};
-pub use legacy_gossip::*;
 pub use peer_memory::*;
 #[cfg(any(test, feature = "p2p-fuzz"))]
 pub use regulation::{replay_cadence_bytes, CadenceReplaySummary};
@@ -61,7 +59,7 @@ pub use trace::{
     commit_state_trace, peer_label as zakura_trace_peer_label,
     reject_reason_label as zakura_trace_reject_reason_label, ZakuraTrace, ZakuraTraceEvent,
     BLOCK_SYNC_TABLE, COMMIT_STATE_TABLE, CONN_TABLE, HANDSHAKE_TABLE, HEADER_SYNC_TABLE,
-    LEGACY_REQUEST_TABLE, QUEUE_SEND_TABLE, QUIC_CONN_TABLE, RATELIMIT_TABLE, STREAM_TABLE,
+    QUEUE_SEND_TABLE, QUIC_CONN_TABLE, RATELIMIT_TABLE, STREAM_TABLE,
 };
 pub use transport::*;
 #[cfg(zakura_sim)]
@@ -79,9 +77,7 @@ use std::sync::{
     Arc,
 };
 
-/// Capability bit for the legacy gossip compatibility service.
-pub const ZAKURA_CAP_LEGACY_GOSSIP: u64 = 1 << 0;
-
+/// Capability bit 0 belonged to legacy gossip over Zakura streams and remains unused.
 /// Capability bit for the native discovery service (stream version 2).
 pub const ZAKURA_CAP_DISCOVERY: u64 = 1 << 9;
 

@@ -1305,8 +1305,7 @@ impl ParametersBuilder {
     pub fn to_network(self) -> Result<Network, ParametersBuilderError> {
         let network = self.to_network_unchecked();
         if NetworkUpgrade::Nu7.activation_height(&network).is_some() {
-            // The last upgrade has the longest halving interval and the smallest fraction.
-            super::subsidy::block_subsidy_fraction_numerator(&network, Height::MAX)
+            super::subsidy::block_subsidy_fraction_numerator(&network)
                 .map_err(|_| ParametersBuilderError::InvalidReissuanceFraction)?;
         }
 

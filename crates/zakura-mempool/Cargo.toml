@@ -16,7 +16,7 @@ categories = ["asynchronous", "cryptography::cryptocurrencies"]
 default = []
 
 # Post-quantum transparent output relay, for chains that configure an activation height for it.
-pq = ["zakura-script/pq", "dep:zcash_transparent", "zcash_transparent/pq"]
+pq = ["zakura-chain/pq", "zakura-script/pq", "dep:zcash_transparent", "zcash_transparent/pq"]
 
 # Arbitrary error values, for the property tests of crates that share these errors.
 proptest-impl = ["proptest", "proptest-derive"]

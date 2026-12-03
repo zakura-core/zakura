@@ -41,6 +41,11 @@ const SAPLING_EFFECTS_PERSONALIZATION: &[u8; 16] = b"ZTxIdSaplingH_v7";
 const ORCHARD_EFFECTS_PERSONALIZATION: &[u8; 16] = b"ZTxIdOrchardH_v7";
 /// T.3.4 `ironwood_effects_digest`.
 const IRONWOOD_EFFECTS_PERSONALIZATION: &[u8; 16] = b"ZTxIdIronwd_Hash";
+/// `pq_transparent_effects_digest`, for bundle type 7. It hashes the effecting data as it
+/// is encoded, as the coinbase digest does. The PQ transparent bundle is not in ZIP 248
+/// yet, so this personalization is this node's choice until the specification and the
+/// common library fix one.
+const PQ_TRANSPARENT_EFFECTS_PERSONALIZATION: &[u8; 16] = b"ZTxIdPqTransHash";
 /// A.1 `auth_bundles_digest`.
 const AUTH_BUNDLES_PERSONALIZATION: &[u8; 16] = b"ZTxAuthBnd__Hash";
 /// A.1.2 `sapling_auth_digest`.
@@ -49,6 +54,10 @@ const SAPLING_AUTH_PERSONALIZATION: &[u8; 16] = b"ZTxAuthSapliH_v7";
 const ORCHARD_AUTH_PERSONALIZATION: &[u8; 16] = b"ZTxAuthOrchaH_v7";
 /// A.1.4 `ironwood_auth_digest`.
 const IRONWOOD_AUTH_PERSONALIZATION: &[u8; 16] = b"ZTxAuthIrnwdHash";
+/// `pq_transparent_auth_digest`, for bundle type 7. It hashes the authorizing data as it
+/// is encoded, as A.1.0 does for the transparent bundle; the personalization is chosen
+/// as [`PQ_TRANSPARENT_EFFECTS_PERSONALIZATION`] is.
+const PQ_TRANSPARENT_AUTH_PERSONALIZATION: &[u8; 16] = b"ZTxAuthPqTrnHash";
 
 /// The `header` field of every v7 transaction.
 const V7_HEADER: u32 = header_field(true, zcash_protocol::constants::V7_TX_VERSION);
@@ -140,6 +149,14 @@ impl V7Ref<'_> {
         for (pool, data) in self.orchard_protocol_bundles() {
             digests.push((pool.kind(), orchard_effects_digest(data, pool)));
         }
+        if let Some(pq) = &self.fields.pq {
+            digests.push((
+                BundleKind::PqTransparent,
+                hash_encoding(PQ_TRANSPARENT_EFFECTS_PERSONALIZATION, |w| {
+                    codec::write_pq_effects(pq, w)
+                }),
+            ));
+        }
         digests
     }
 
@@ -166,6 +183,14 @@ impl V7Ref<'_> {
         }
         for (pool, data) in self.orchard_protocol_bundles() {
             digests.push((pool.kind(), orchard_auth_digest(data, pool)));
+        }
+        if let Some(pq) = self.fields.pq.as_ref().filter(|pq| !pq.inputs.is_empty()) {
+            digests.push((
+                BundleKind::PqTransparent,
+                hash_encoding(PQ_TRANSPARENT_AUTH_PERSONALIZATION, |w| {
+                    codec::write_pq_auth(pq, w)
+                }),
+            ));
         }
         digests
     }

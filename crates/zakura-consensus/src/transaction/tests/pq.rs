@@ -230,6 +230,7 @@ impl Spend {
                     ..ValueDeltas::default()
                 },
                 coinbase: None,
+                pq: None,
             }),
         };
         Self {

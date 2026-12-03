@@ -5,6 +5,7 @@ mod agreement;
 mod coinbase;
 mod differential;
 mod known_answers;
+mod pq;
 mod preallocate;
 mod registry;
 mod rejection;

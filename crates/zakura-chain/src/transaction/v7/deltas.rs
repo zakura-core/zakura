@@ -6,14 +6,16 @@ use super::{fields::ValueDeltas, registry::BundleKind, V7Ref};
 
 /// Every value pool delta of a v7 transaction, zero for an absent entry.
 ///
-/// A [`super::super::Transaction::V7`] keeps the Sapling, Orchard, and Ironwood deltas as
-/// those bundles' value balances, and the others in [`ValueDeltas`].
+/// A [`super::super::Transaction::V7`] keeps the Sapling, Orchard, Ironwood, and PQ
+/// transparent deltas as those bundles' value balances, and the others in
+/// [`ValueDeltas`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct PoolDeltas {
     pub(super) unbundled: ValueDeltas,
     pub(super) sapling: Amount<NegativeAllowed>,
     pub(super) orchard: Amount<NegativeAllowed>,
     pub(super) ironwood: Amount<NegativeAllowed>,
+    pub(super) pq_transparent: Amount<NegativeAllowed>,
 }
 
 impl PoolDeltas {
@@ -28,6 +30,7 @@ impl PoolDeltas {
             BundleKind::Ironwood => &mut self.ironwood,
             BundleKind::Fee => &mut self.unbundled.fee,
             BundleKind::Nsm => &mut self.unbundled.nsm,
+            BundleKind::PqTransparent => &mut self.pq_transparent,
         }
     }
 
@@ -54,6 +57,11 @@ impl V7Ref<'_> {
                 .map_or(Amount::zero(), |sapling| sapling.value_balance),
             orchard: balance(self.orchard),
             ironwood: balance(self.ironwood),
+            pq_transparent: self
+                .fields
+                .pq
+                .as_ref()
+                .map_or(Amount::zero(), |pq| pq.value_balance),
         }
     }
 }

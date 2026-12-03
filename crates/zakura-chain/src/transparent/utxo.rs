@@ -25,7 +25,20 @@ pub struct Utxo {
     pub height: block::Height,
     /// Whether the output originated in a coinbase transaction.
     pub from_coinbase: bool,
+
+    /// What a post-quantum (PQ) coin is locked to, or `None` for a legacy coin.
+    ///
+    /// A PQ coin's `output` holds its value and the [`PQ_COIN_LEGACY_SCRIPT`]
+    /// placeholder, which no legacy input can satisfy and which has no address. Only a PQ
+    /// input may spend a PQ coin, and only a legacy input a legacy coin.
+    #[cfg_attr(any(test, feature = "proptest-impl"), proptest(value = "None"))]
+    pub pq_lock: Option<transparent::PqLock>,
 }
+
+/// The lock script of the [`transparent::Output`] that stands for a post-quantum coin in
+/// code that only reads legacy coins: a lone `OP_RETURN`, which fails every legacy
+/// script check and has no address.
+pub const PQ_COIN_LEGACY_SCRIPT: [u8; 1] = [0x6a];
 
 /// A [`Utxo`], and the index of its transaction within its block.
 ///
@@ -73,7 +86,38 @@ impl Utxo {
             output,
             height,
             from_coinbase,
+            pq_lock: None,
         }
+    }
+
+    /// Create a new post-quantum UTXO from a PQ output.
+    pub fn new_pq(
+        output: transparent::PqOutput,
+        height: block::Height,
+        from_coinbase: bool,
+    ) -> Utxo {
+        Utxo {
+            output: transparent::Output::new(
+                output.value,
+                transparent::Script::new(&PQ_COIN_LEGACY_SCRIPT),
+            ),
+            height,
+            from_coinbase,
+            pq_lock: Some(output.lock),
+        }
+    }
+
+    /// Returns `true` if this is a post-quantum coin, which only a PQ input may spend.
+    pub fn is_pq(&self) -> bool {
+        self.pq_lock.is_some()
+    }
+
+    /// Returns the PQ output this coin was created from, or `None` for a legacy coin.
+    pub fn pq_output(&self) -> Option<transparent::PqOutput> {
+        self.pq_lock.map(|lock| transparent::PqOutput {
+            value: self.output.value,
+            lock,
+        })
     }
 
     /// Create a new UTXO from an output and its transaction location.
@@ -86,11 +130,7 @@ impl Utxo {
         // we check the other consensus rules separately.
         let from_coinbase = tx_index_in_block == 0;
 
-        Utxo {
-            output,
-            height,
-            from_coinbase,
-        }
+        Utxo::new(output, height, from_coinbase)
     }
 }
 
@@ -107,6 +147,18 @@ impl OrderedUtxo {
 
         OrderedUtxo {
             utxo: Utxo::new(output, height, from_coinbase),
+            tx_index_in_block,
+        }
+    }
+
+    /// Create a new ordered post-quantum UTXO from a PQ output.
+    pub fn new_pq(
+        output: transparent::PqOutput,
+        height: block::Height,
+        tx_index_in_block: usize,
+    ) -> OrderedUtxo {
+        OrderedUtxo {
+            utxo: Utxo::new_pq(output, height, tx_index_in_block == 0),
             tx_index_in_block,
         }
     }
@@ -244,17 +296,27 @@ pub fn new_transaction_ordered_outputs(
 ) -> HashMap<transparent::OutPoint, OrderedUtxo> {
     let mut new_ordered_outputs = HashMap::new();
 
-    for (output_index_in_transaction, output) in transaction.outputs().iter().cloned().enumerate() {
-        let output_index_in_transaction = output_index_in_transaction
+    let outpoint = |index: usize| transparent::OutPoint {
+        hash,
+        index: index
             .try_into()
-            .expect("unexpectedly large number of outputs");
+            .expect("unexpectedly large number of outputs"),
+    };
 
+    for (output_index_in_transaction, output) in transaction.outputs().iter().cloned().enumerate() {
         new_ordered_outputs.insert(
-            transparent::OutPoint {
-                hash,
-                index: output_index_in_transaction,
-            },
+            outpoint(output_index_in_transaction),
             OrderedUtxo::new(output, height, tx_index_in_block),
+        );
+    }
+
+    // PQ output `j` follows the legacy outputs, at index `tx_out_count + j`, so both kinds
+    // share one UTXO set without overlapping outpoints.
+    let tx_out_count = transaction.outputs().len();
+    for (pq_index, output) in transaction.pq_outputs().iter().copied().enumerate() {
+        new_ordered_outputs.insert(
+            outpoint(tx_out_count + pq_index),
+            OrderedUtxo::new_pq(output, height, tx_index_in_block),
         );
     }
 

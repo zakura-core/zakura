@@ -1,0 +1,152 @@
+//! Post-quantum (PQ) transparent outputs and inputs, as the v7 PQ transparent bundle
+//! carries them.
+//!
+//! A PQ output is not a script: it is a value, a `(format, scheme)` header that selects
+//! a signature parameter set, and a 32-byte commitment to the script that may spend it.
+//! PQ outputs live in the same UTXO set as legacy outputs. PQ output `j` of transaction
+//! `T` has the outpoint `(T, n + j)`, where `n` is the number of legacy transparent
+//! outputs of `T`, and the coin records which kind it is so that a legacy input can only
+//! spend a legacy coin and a PQ input only a PQ coin.
+
+use crate::{
+    amount::{Amount, NonNegative},
+    transparent::{OutPoint, Script},
+};
+
+#[cfg(any(test, feature = "proptest-impl"))]
+use proptest_derive::Arbitrary;
+
+/// The commitment format that every defined parameter set uses.
+const FORMAT_0: u8 = 0;
+
+/// The length of a PQ output's commitment.
+pub const PQ_COMMITMENT_BYTES: usize = 32;
+
+/// A defined `(format, scheme)` pair of a PQ output.
+///
+/// Each variant matches a parameter set of `zcash_transparent::pq::ParameterSet`, and a
+/// build with the `pq` feature checks that the two lists stay the same. A pair that no
+/// variant names does not decode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(
+    any(test, feature = "proptest-impl"),
+    derive(Arbitrary, serde::Serialize)
+)]
+pub enum PqParameters {
+    /// Bonsai (ZPQ-SHA2-160): format 0, scheme 1.
+    Bonsai,
+}
+
+impl PqParameters {
+    /// Returns the parameter set that `(format, scheme)` selects, or `None` if the pair
+    /// is not defined.
+    pub fn from_header(format: u8, scheme: u8) -> Option<Self> {
+        match (format, scheme) {
+            (FORMAT_0, 1) => Some(Self::Bonsai),
+            _ => None,
+        }
+    }
+
+    /// Returns the output's format byte.
+    pub fn format(self) -> u8 {
+        match self {
+            Self::Bonsai => FORMAT_0,
+        }
+    }
+
+    /// Returns the output's scheme byte.
+    pub fn scheme(self) -> u8 {
+        match self {
+            Self::Bonsai => 1,
+        }
+    }
+}
+
+#[cfg(feature = "pq")]
+impl From<zcash_transparent::pq::ParameterSet> for PqParameters {
+    fn from(parameters: zcash_transparent::pq::ParameterSet) -> Self {
+        // Exhaustive, so a parameter set added to the library fails to build here until
+        // it is added above.
+        match parameters {
+            zcash_transparent::pq::ParameterSet::Bonsai => Self::Bonsai,
+        }
+    }
+}
+
+#[cfg(feature = "pq")]
+impl From<PqParameters> for zcash_transparent::pq::ParameterSet {
+    fn from(parameters: PqParameters) -> Self {
+        match parameters {
+            PqParameters::Bonsai => Self::Bonsai,
+        }
+    }
+}
+
+/// What a PQ coin is locked to: a parameter set and a commitment to its spending script.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    any(test, feature = "proptest-impl"),
+    derive(Arbitrary, serde::Serialize)
+)]
+pub struct PqLock {
+    /// The parameter set the output's header selects.
+    pub parameters: PqParameters,
+    /// The commitment to the script that may spend the output.
+    #[cfg_attr(any(test, feature = "proptest-impl"), serde(with = "hex"))]
+    pub commitment: [u8; PQ_COMMITMENT_BYTES],
+}
+
+/// An output of the v7 PQ transparent bundle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    any(test, feature = "proptest-impl"),
+    derive(Arbitrary, serde::Serialize)
+)]
+pub struct PqOutput {
+    /// The output's value.
+    pub value: Amount<NonNegative>,
+    /// What the output is locked to.
+    pub lock: PqLock,
+}
+
+impl PqOutput {
+    /// Returns the output's value.
+    pub fn value(&self) -> Amount<NonNegative> {
+        self.value
+    }
+}
+
+/// An input of the v7 PQ transparent bundle: the PQ coin it spends, its sequence number,
+/// and the script arguments that its authorizing data carries.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    any(test, feature = "proptest-impl"),
+    derive(Arbitrary, serde::Serialize)
+)]
+pub struct PqInput {
+    /// The PQ coin this input spends.
+    pub outpoint: OutPoint,
+    /// The input's sequence number.
+    pub sequence: u32,
+    /// The input's script, which its authorizing data carries after its `sighashInfo`.
+    pub unlock_script: Script,
+}
+
+#[cfg(all(test, feature = "pq"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parameters_match_the_library() {
+        use zcash_transparent::pq::ParameterSet;
+        for parameters in [PqParameters::Bonsai] {
+            let library = ParameterSet::from(parameters);
+            assert_eq!(parameters.scheme(), library.scheme());
+            assert_eq!(
+                ParameterSet::from_scheme(parameters.scheme()),
+                Some(library)
+            );
+            assert_eq!(PqParameters::from(library), parameters);
+        }
+    }
+}

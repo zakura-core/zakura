@@ -7,6 +7,7 @@ use crate::{
     amount::{Amount, NegativeAllowed, NonNegative},
     block,
     memory::{vec_capacity_bytes, AttributedMemorySize},
+    transparent,
 };
 
 /// The largest `blockHeight` a coinbase bundle can carry.
@@ -49,18 +50,62 @@ pub struct V7Fields {
     pub value_deltas: ValueDeltas,
     /// The coinbase bundle, present exactly in a coinbase transaction.
     pub coinbase: Option<CoinbaseBundle>,
+    /// The post-quantum (PQ) transparent bundle, if the transaction has one.
+    pub pq: Option<PqBundle>,
 }
 
 impl AttributedMemorySize for V7Fields {
     fn attributed_memory_size_bytes(&self) -> u64 {
-        self.coinbase.as_ref().map_or(0, |coinbase| {
+        let coinbase = self.coinbase.as_ref().map_or(0, |coinbase| {
             vec_capacity_bytes(&coinbase.coinbase_data).saturating_add(
                 coinbase
                     .miner_poll
                     .as_ref()
                     .map_or(0, |poll| vec_capacity_bytes(&poll.signals)),
             )
-        })
+        });
+        coinbase.saturating_add(
+            self.pq
+                .as_ref()
+                .map_or(0, PqBundle::attributed_memory_size_bytes),
+        )
+    }
+}
+
+/// The post-quantum (PQ) transparent bundle of a v7 transaction: bundle type 7,
+/// variant 0.
+///
+/// Its inputs spend PQ coins and its outputs create them. PQ coins share the transparent
+/// UTXO set: PQ output `j` of a transaction with `n` legacy transparent outputs has the
+/// output index `n + j`. A bundle with neither inputs nor outputs is encoded by omitting
+/// it, and only a bundle with inputs has authorizing data.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "proptest-impl"), derive(Serialize))]
+pub struct PqBundle {
+    /// The PQ inputs, in encoding order.
+    pub inputs: Vec<transparent::PqInput>,
+    /// The PQ outputs, in encoding order.
+    pub outputs: Vec<transparent::PqOutput>,
+    /// The bundle's value pool delta: the value of the spent PQ coins minus the value of
+    /// the PQ outputs, as the transaction states it.
+    pub value_balance: Amount<NegativeAllowed>,
+}
+
+impl PqBundle {
+    /// Returns `true` if the bundle has neither inputs nor outputs.
+    pub fn is_empty(&self) -> bool {
+        self.inputs.is_empty() && self.outputs.is_empty()
+    }
+}
+
+impl AttributedMemorySize for PqBundle {
+    fn attributed_memory_size_bytes(&self) -> u64 {
+        self.inputs
+            .iter()
+            .fold(vec_capacity_bytes(&self.inputs), |total, input| {
+                total.saturating_add(input.unlock_script.attributed_memory_size_bytes())
+            })
+            .saturating_add(vec_capacity_bytes(&self.outputs))
     }
 }
 

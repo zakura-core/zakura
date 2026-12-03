@@ -1234,12 +1234,6 @@ async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
         );
         spends.push(tx);
     }
-    for index in PQ_SPENDS {
-        assert!(
-            client.send_raw_transaction(&spends[index]).await.is_err(),
-            "post-quantum spends are refused before activation"
-        );
-    }
     // A namespace script can also hide inside a pay-to-script-hash redeem script, where
     // neither the output nor relay policy can see it. The post-quantum rules refuse a
     // namespace script only as the output itself, so the legacy rules keep running it there,
@@ -1295,6 +1289,18 @@ async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
     })
     .await
     .wrap_err("the mined wrapped spend did not leave the pool")??;
+    // The next block is the NU7.1 activation block, so these v7 spends are valid for its
+    // upgrade and refused only because the post-quantum rules are not active yet.
+    for index in PQ_SPENDS {
+        let error = client
+            .send_raw_transaction(&spends[index])
+            .await
+            .expect_err("post-quantum spends are refused before activation");
+        assert!(
+            !error.to_string().contains("branch"),
+            "refused for the post-quantum rules, not the upgrade: {error}"
+        );
+    }
     pq_mine_block(&client, &net, &[], 0).await?;
     assert_eq!(
         client.blockchain_info().await?.blocks(),
@@ -1807,7 +1813,7 @@ async fn pq_reorg_spends(
         forbidden.transactions.push(Arc::new(spends[index].clone()));
     }
     // Preserve both commitments so rejection reaches script validation. The coinbase keeps
-    // its fee bundle, which the block checks only after every transaction passes.
+    // its unadjusted reward, which the block checks only after every transaction passes.
     let auth_root: AuthDataRoot = forbidden.transactions.iter().collect();
     let header = Arc::make_mut(&mut forbidden.header);
     header.merkle_root = forbidden.transactions.iter().collect();

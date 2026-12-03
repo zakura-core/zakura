@@ -661,6 +661,23 @@ pub enum BlockInput {
     },
 }
 
+impl BlockInput {
+    /// The live sessions' pull capacities that a session's input plans
+    /// with, or `None` for an input that plans nothing or that the driver
+    /// builds itself (`SessionEnded`, `Tick`). The driver replaces them with
+    /// the capacities it reads when it takes the input.
+    pub(crate) fn peer_states_mut(&mut self) -> Option<&mut Vec<PullPeerState>> {
+        match self {
+            Self::PeerBlockDone { peer_states, .. }
+            | Self::PeerAnnounced { peer_states, .. }
+            | Self::PlanPulls { peer_states, .. }
+            | Self::ReleaseClaims { peer_states, .. }
+            | Self::InsertPart { peer_states, .. } => Some(peer_states),
+            _ => None,
+        }
+    }
+}
+
 /// Effect emitted by [`BlockTable::step`] for IO to execute.
 #[derive(Clone, Debug)]
 pub enum BlockOutput {
@@ -3122,11 +3139,8 @@ impl BlockTable {
         if !block.done_peers.insert(peer) || block.repair_round == 0 {
             return;
         }
-        let stripes = block.meta.coding.stripes;
-        let mut room = self.pull_room(peer_states);
-        for stripe in 0..stripes {
-            self.plan_stripe(now, block_id, stripe, &mut room, step);
-        }
+        let stripes: Vec<u32> = (0..block.meta.coding.stripes).collect();
+        self.plan_stripes(now, block_id, &stripes, peer_states, step);
     }
 
     /// Handles `peer`'s push flags. `expect_incoming` records a live
@@ -3338,9 +3352,32 @@ impl BlockTable {
             }
         }
         touched_stripes.sort_unstable();
+        self.plan_stripes(now, block_id, &touched_stripes, peer_states, step);
+    }
+
+    /// Plans `stripes` of `block_id` against one room. The room is built
+    /// only when one of them can grant a pull, so a burst of `Have`s for
+    /// stripes whose parts are all held or on the way costs no room or
+    /// plan.
+    fn plan_stripes(
+        &mut self,
+        now: Instant,
+        block_id: block::Hash,
+        stripes: &[u32],
+        peer_states: &[PullPeerState],
+        step: &mut BlockStep,
+    ) {
+        let plannable: Vec<u32> = stripes
+            .iter()
+            .copied()
+            .filter(|&stripe| self.stripe_can_grant(block_id, stripe))
+            .collect();
+        if plannable.is_empty() {
+            return;
+        }
         let mut room = self.pull_room(peer_states);
-        for s in touched_stripes {
-            self.plan_stripe(now, block_id, s, &mut room, step);
+        for stripe in plannable {
+            self.plan_stripe(now, block_id, stripe, &mut room, step);
         }
     }
 
@@ -3407,11 +3444,16 @@ impl BlockTable {
         step: &mut BlockStep,
     ) {
         let waiting = self.waiting_for_room(Some(peer));
+        let own: Vec<(block::Hash, u32)> = own
+            .iter()
+            .copied()
+            .filter(|&(block_id, stripe)| self.stripe_can_grant(block_id, stripe))
+            .collect();
         if own.is_empty() && waiting.is_empty() {
             return;
         }
         let mut room = self.pull_room(peer_states);
-        for &(block_id, stripe) in own {
+        for &(block_id, stripe) in &own {
             self.plan_stripe(now, block_id, stripe, &mut room, step);
         }
         if !room.get(&peer).is_some_and(|&(_, window, _)| window > 0) {
@@ -3501,6 +3543,30 @@ impl BlockTable {
                 (window > 0).then_some((ps.peer, (ahead, window, ps.session_gen)))
             })
             .collect()
+    }
+
+    /// Whether a plan of `stripe` of `block_id` could grant a pull: the
+    /// stripe still collects and lacks `k` held or pending parts. A stripe
+    /// that can't is settled here as [`Self::plan_stripe`] would leave it:
+    /// waiting for no peer's room.
+    fn stripe_can_grant(&mut self, block_id: block::Hash, stripe: u32) -> bool {
+        let Some(block) = self
+            .blocks
+            .get_mut(&block_id)
+            .filter(|block| block.phase == BlockPhase::Collecting)
+        else {
+            return false;
+        };
+        let k = block.meta.coding.k;
+        let Some(st) = block.stripes.get_mut(stripe as usize) else {
+            return false;
+        };
+        if !st.assemblable && !st.decoding() && st.held_count.saturating_add(st.pending_count()) < k
+        {
+            return true;
+        }
+        st.waits_for_room.clear();
+        false
     }
 
     /// Arrival-ordered pull planner (`decision-12`).

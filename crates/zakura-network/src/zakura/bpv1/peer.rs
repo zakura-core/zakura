@@ -1306,6 +1306,15 @@ impl PeerState {
             .sum()
     }
 
+    /// Whether `token`'s part, in verification, is a proposer seed.
+    pub fn verifying_seed(&self, token: &PartToken) -> bool {
+        token.session_gen == self.session_gen
+            && self
+                .inflight_verify
+                .get(&token.attempt)
+                .is_some_and(|inflight| inflight.auth == PartAuth::Seed)
+    }
+
     /// Bytes currently held in the per-peer data early record.
     pub fn early_data_bytes(&self) -> usize {
         self.early_data_bytes

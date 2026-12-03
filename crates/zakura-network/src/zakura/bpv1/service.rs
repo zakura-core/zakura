@@ -167,8 +167,14 @@ struct SharedNode {
     verifier: Arc<dyn BlockVerifierPort>,
     fallback: Arc<dyn BlockFallbackPort>,
     verify_sem: Arc<Semaphore>,
+    /// Proof permits for proposer seeds, apart from `verify_sem`, so a seed
+    /// never waits behind other parts' proofs: its holder push waits on it.
+    seed_verify_sem: Arc<Semaphore>,
     decode_sem: Arc<Semaphore>,
     driver_tx: mpsc::UnboundedSender<DriverMsg>,
+    /// Inputs the driver takes before any queued on `driver_tx`: proposer
+    /// seeds' inserts, which start this node's holder pushes.
+    driver_urgent_tx: mpsc::UnboundedSender<DriverMsg>,
     shutdown: CancellationToken,
     /// Monotonic template id generator for [`Bpv1ProposerHook`].
     next_template_id: AtomicU64,
@@ -368,6 +374,13 @@ impl SharedNode {
     /// `BlockTable` transitions.
     fn drive(&self, input: BlockInput) {
         let _ = self.driver_tx.send(DriverMsg::BlockInput(Box::new(input)));
+    }
+
+    /// Queues `input` for the driver ahead of every input on `driver_tx`.
+    fn drive_urgent(&self, input: BlockInput) {
+        let _ = self
+            .driver_urgent_tx
+            .send(DriverMsg::BlockInput(Box::new(input)));
     }
 
     fn collect_peer_states(&self) -> Vec<PullPeerState> {
@@ -1116,6 +1129,7 @@ impl Bpv1Service {
     ) -> (Arc<Self>, Bpv1Handle) {
         let chain_id = network.genesis_hash().0;
         let (driver_tx, driver_rx) = mpsc::unbounded_channel();
+        let (driver_urgent_tx, driver_urgent_rx) = mpsc::unbounded_channel();
         let node = Arc::new(SharedNode {
             table: Mutex::new(BlockTable::new(config.block_config(profile, have_pacing))),
             proposer: Mutex::new(ProposerState::new(ProposerConfig {
@@ -1129,6 +1143,7 @@ impl Bpv1Service {
             verifier: ports.verifier,
             fallback: ports.fallback,
             verify_sem: Arc::new(Semaphore::new(config.verify_concurrency.max(1))),
+            seed_verify_sem: Arc::new(Semaphore::new(config.verify_concurrency.max(1))),
             decode_sem: Arc::new(Semaphore::new(config.decode_concurrency.max(1))),
             config,
             profile,
@@ -1137,6 +1152,7 @@ impl Bpv1Service {
             local_node,
             next_session_gen: AtomicU64::new(1),
             driver_tx,
+            driver_urgent_tx,
             shutdown,
             next_template_id: AtomicU64::new(1),
             encodes: Mutex::new(HashMap::new()),
@@ -1145,7 +1161,14 @@ impl Bpv1Service {
         let driver_node = Arc::clone(&node);
         drop(task::spawn_named(
             "bpv1-driver",
-            run_bpv1_driver(driver_node, driver_rx, ports.committed_snapshots),
+            run_bpv1_driver(
+                driver_node,
+                DriverQueues {
+                    normal: driver_rx,
+                    urgent: driver_urgent_rx,
+                },
+                ports.committed_snapshots,
+            ),
         ));
 
         let handle = Bpv1Handle {
@@ -1368,25 +1391,114 @@ async fn next_frontiers(
         .map(|snapshot| snapshot.frontiers)
 }
 
+/// The driver's two input queues. It takes every `urgent` input before the
+/// next `normal` one.
+struct DriverQueues {
+    normal: mpsc::UnboundedReceiver<DriverMsg>,
+    urgent: mpsc::UnboundedReceiver<DriverMsg>,
+}
+
+/// The most queued messages the driver takes in one batch before it polls
+/// its deadline, path and frontier events again.
+const DRIVER_BATCH: usize = 256;
+
+/// Applies `next` frontiers after `frontiers`, and keeps them as the last.
+fn apply_frontiers(
+    node: &Arc<SharedNode>,
+    frontiers: &mut Option<FrontierSet>,
+    next: Option<FrontierSet>,
+) {
+    let Some(next) = next else { return };
+    for input in frontier_inputs(frontiers.replace(next), next) {
+        node.apply_block_input(input);
+    }
+}
+
+/// Runs one driver message. A session's planning input plans with the pull
+/// capacities in `states`, read once per batch, instead of each session
+/// locking every session's snapshot per input.
+fn run_driver_msg(
+    node: &Arc<SharedNode>,
+    msg: DriverMsg,
+    snapshots: &mut watch::Receiver<Option<EngineSnapshot>>,
+    frontiers: &mut Option<FrontierSet>,
+    states: &mut Option<Vec<PullPeerState>>,
+) {
+    match msg {
+        DriverMsg::BlockInput(mut input) => {
+            // Headerchain publishes a header's snapshot before it
+            // answers the header's admission, so a snapshot can
+            // wait here behind the answer. Apply it first: the
+            // sessions then hear that `top` rose before they hear
+            // that the table rejected the header's metadata
+            // (bpv1-21).
+            if snapshots.has_changed().unwrap_or(false) {
+                let next = snapshots
+                    .borrow_and_update()
+                    .as_ref()
+                    .map(|snapshot| snapshot.frontiers);
+                apply_frontiers(node, frontiers, next);
+            }
+            if let Some(peer_states) = input.peer_states_mut() {
+                *peer_states = states
+                    .get_or_insert_with(|| node.collect_peer_states())
+                    .clone();
+            }
+            node.apply_block_input(*input)
+        }
+        DriverMsg::ReplayActiveToPeer {
+            peer_node,
+            session_gen,
+        } => {
+            let inputs = replay_admitted(&node.lock_table());
+            for input in inputs {
+                let _ = node.send_to(&peer_node, Some(session_gen), input);
+            }
+        }
+        DriverMsg::SessionEnded {
+            peer_node,
+            session_gen,
+        } => {
+            // The batch's capacities still list the ended session.
+            *states = None;
+            // Hold `sessions` while the table ends the session.
+            // Another session of the peer that is already live
+            // shows in `peer_states` and keeps the node's facts
+            // (bpv1-89). One that opens later registers after
+            // this end, so the end never clears what it rebuilt.
+            let step = {
+                let sessions = node.lock_sessions();
+                let peer_states = sessions.values().map(|s| *lock(&s.snapshot)).collect();
+                let mut table = node.lock_table();
+                step_block_table(
+                    &mut table,
+                    &*node.fallback,
+                    Instant::now(),
+                    BlockInput::SessionEnded {
+                        peer: peer_node,
+                        session_gen,
+                        peer_states,
+                    },
+                )
+            };
+            node.dispatch_block_step(step);
+        }
+        DriverMsg::WakeTick => {}
+    }
+}
+
 async fn run_bpv1_driver(
     node: Arc<SharedNode>,
-    mut rx: mpsc::UnboundedReceiver<DriverMsg>,
+    mut queues: DriverQueues,
     mut snapshots: watch::Receiver<Option<EngineSnapshot>>,
 ) {
     let mut path_interval = time::interval(PATH_POLL_INTERVAL);
     let mut frontiers = None;
-    let mut apply_frontiers = |next: Option<FrontierSet>| {
-        let Some(next) = next else { return };
-        for input in frontier_inputs(frontiers.replace(next), next) {
-            node.apply_block_input(input);
-        }
-    };
-    apply_frontiers(
-        snapshots
-            .borrow_and_update()
-            .as_ref()
-            .map(|snapshot| snapshot.frontiers),
-    );
+    let initial = snapshots
+        .borrow_and_update()
+        .as_ref()
+        .map(|snapshot| snapshot.frontiers);
+    apply_frontiers(&node, &mut frontiers, initial);
 
     loop {
         let next_tick_at = node.lock_table().next_deadline();
@@ -1399,67 +1511,31 @@ async fn run_bpv1_driver(
         zakura_rt::pin!(tick_sleep);
 
         zakura_rt::select! {
+            biased;
             _ = node.shutdown.cancelled() => break,
-            msg = rx.recv() => {
+            msg = queues.urgent.recv() => {
                 let Some(msg) = msg else { break };
-                match msg {
-                    DriverMsg::BlockInput(input) => {
-                        // Headerchain publishes a header's snapshot before it
-                        // answers the header's admission, so a snapshot can
-                        // wait here behind the answer. Apply it first: the
-                        // sessions then hear that `top` rose before they hear
-                        // that the table rejected the header's metadata
-                        // (bpv1-21).
-                        if snapshots.has_changed().unwrap_or(false) {
-                            apply_frontiers(
-                                snapshots
-                                    .borrow_and_update()
-                                    .as_ref()
-                                    .map(|snapshot| snapshot.frontiers),
-                            );
-                        }
-                        node.apply_block_input(*input)
+                run_driver_msg(&node, msg, &mut snapshots, &mut frontiers, &mut None);
+            }
+            msg = queues.normal.recv() => {
+                let Some(msg) = msg else { break };
+                // Take what is already queued as one batch, each urgent
+                // input first.
+                let mut states = None;
+                let mut next = Some(msg);
+                let mut taken = 0;
+                while let Some(msg) = next.take() {
+                    while let Ok(urgent) = queues.urgent.try_recv() {
+                        run_driver_msg(&node, urgent, &mut snapshots, &mut frontiers, &mut states);
                     }
-                    DriverMsg::ReplayActiveToPeer {
-                        peer_node,
-                        session_gen,
-                    } => {
-                        let inputs = replay_admitted(&node.lock_table());
-                        for input in inputs {
-                            let _ = node.send_to(&peer_node, Some(session_gen), input);
-                        }
+                    run_driver_msg(&node, msg, &mut snapshots, &mut frontiers, &mut states);
+                    taken += 1;
+                    if taken < DRIVER_BATCH {
+                        next = queues.normal.try_recv().ok();
                     }
-                    DriverMsg::SessionEnded {
-                        peer_node,
-                        session_gen,
-                    } => {
-                        // Hold `sessions` while the table ends the session.
-                        // Another session of the peer that is already live
-                        // shows in `peer_states` and keeps the node's facts
-                        // (bpv1-89). One that opens later registers after
-                        // this end, so the end never clears what it rebuilt.
-                        let step = {
-                            let sessions = node.lock_sessions();
-                            let peer_states =
-                                sessions.values().map(|s| *lock(&s.snapshot)).collect();
-                            let mut table = node.lock_table();
-                            step_block_table(
-                                &mut table,
-                                &*node.fallback,
-                                Instant::now(),
-                                BlockInput::SessionEnded {
-                                    peer: peer_node,
-                                    session_gen,
-                                    peer_states,
-                                },
-                            )
-                        };
-                        node.dispatch_block_step(step);
-                    }
-                    DriverMsg::WakeTick => {}
                 }
             }
-            next = next_frontiers(&mut snapshots) => apply_frontiers(next),
+            next = next_frontiers(&mut snapshots) => apply_frontiers(&node, &mut frontiers, next),
             _ = &mut tick_sleep => {
                 let states = node.collect_peer_states();
                 node.apply_block_input(BlockInput::Tick { peer_states: states });
@@ -1701,7 +1777,8 @@ impl Session {
         let peer = self.peer_node;
         let session_gen = self.state.session_gen();
         let output =
-            match route_peer_output(peer, session_gen, output, || node.collect_peer_states()) {
+            // The driver reads the pull capacities when it takes the input.
+            match route_peer_output(peer, session_gen, output, Vec::new) {
                 // The driver is the sole ordered executor of `BlockTable`
                 // transitions and their effects.
                 PeerRoute::Table(mut input) => {
@@ -1711,7 +1788,15 @@ impl Session {
                     if let BlockInput::PushFlagged { live, .. } = &mut input {
                         *live = !self.cancel.is_cancelled();
                     }
-                    node.drive(input);
+                    // A proposer seed's insert starts this node's holder
+                    // push, so it goes ahead of queued `Have`s and pulls.
+                    // The table skips a pushed slot it already holds, so the
+                    // insert may overtake the seed's push flag.
+                    if matches!(input, BlockInput::InsertPart { auth: PartAuth::Seed, .. }) {
+                        node.drive_urgent(input);
+                    } else {
+                        node.drive(input);
+                    }
                     return true;
                 }
                 PeerRoute::Session(output) => output,
@@ -1837,7 +1922,11 @@ impl Session {
                         return true;
                     }
                 };
-                let sem = node.verify_sem.clone();
+                let sem = if self.state.verifying_seed(&token) {
+                    node.seed_verify_sem.clone()
+                } else {
+                    node.verify_sem.clone()
+                };
                 let tx = self.verify_tx.clone();
                 let release_tx = node.driver_tx.clone();
                 drop(task::spawn_named("bpv1-verify-part", async move {

@@ -1149,6 +1149,51 @@ fn one_announce_plans_every_stripe_against_one_window() {
     table.assert_invariants();
 }
 
+/// A stripe with `k` parts held or pending plans nothing on later
+/// announcements: the table skips its room and plan, and the stripe stops
+/// waiting for the room of a peer it waited on before.
+#[test]
+fn announcements_for_a_fully_pending_stripe_grant_nothing() {
+    let now = Instant::now();
+    let block_id = block::Hash([0x63; 32]);
+    let coding = Profile::TINY.derive_coding(200, 2).unwrap();
+    let (full, free) = (node_id(10), node_id(11));
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    admit(&mut table, now, block_id, coding, [0x67; 32]);
+    for peer in [full, free] {
+        observe(
+            &mut table,
+            now,
+            peer,
+            100,
+            80 * u64::from(coding.part_bytes),
+        );
+    }
+    let all: Vec<u32> = (0..coding.total_parts().unwrap())
+        .filter(|&i| !coding.is_padding(i))
+        .collect();
+    // `full` has no room, so every stripe waits for it.
+    let s = announce(
+        &mut table,
+        now,
+        full,
+        block_id,
+        all.clone(),
+        &[pull_window(full, 0)],
+    );
+    assert!(granted_slots(&s, full).is_empty());
+    let states = [pull_window(full, 0), pull_window(free, 16)];
+    let s = announce(&mut table, now, free, block_id, all.clone(), &states);
+    // `free` takes every part each stripe lacks; the padding needs none.
+    assert!(!granted_slots(&s, free).is_empty());
+    // Room on `full` now plans nothing: every slot is pending from `free`.
+    let states = [pull_window(full, 16), pull_window(free, 0)];
+    let s = announce(&mut table, now, full, block_id, all, &states);
+    assert!(granted_slots(&s, full).is_empty());
+    assert!(granted_slots(&s, free).is_empty());
+    table.assert_invariants();
+}
+
 /// Root cause of the stale-snapshot `Want` overcommit: a session counts a
 /// grant only once it takes the `GrantPull`, so a second input planned
 /// against a snapshot with nothing ahead and spent the 2 x BDP cap again.

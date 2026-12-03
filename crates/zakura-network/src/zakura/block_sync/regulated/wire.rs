@@ -62,7 +62,8 @@ pub(in crate::zakura::block_sync) const RULES: &[MessageRule] = &[
         "block",
         MSG_BS_BLOCK,
         false,
-        PayloadLen::between(2, 2_000_001),
+        // The payload carries one message tag followed by the serialized block.
+        PayloadLen::between(2, block::MAX_BLOCK_BYTES as usize + 1),
     ),
     response(
         "blocks-done",
@@ -357,4 +358,25 @@ fn validate_status(status: &BlockSyncStatus) -> Result<(), WireError> {
         return Err(WireError::OutOfRange("block-sync status"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::zakura::wire_codec::{decode_frame, encode_frame};
+
+    #[test]
+    fn the_regulated_block_envelope_accepts_the_active_block_cap() {
+        let cap = block::MAX_BLOCK_BYTES as usize;
+        let body = vec![0x17; cap];
+        let frame =
+            encode_frame(&Message::Block(body)).expect("the active block cap fits the wire row");
+        assert_eq!(frame.payload.len(), cap + 1);
+        let decoded = decode_frame::<Message>(&frame).expect("the receiver accepts the same cap");
+        assert!(matches!(decoded, Message::Block(body) if body.len() == cap));
+        assert!(matches!(
+            encode_frame(&Message::Block(vec![0x17; cap + 1])),
+            Err(WireError::PayloadLength { actual, max, .. }) if actual == cap + 2 && max == cap + 1
+        ));
+    }
 }

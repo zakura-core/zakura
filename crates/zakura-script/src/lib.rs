@@ -351,12 +351,12 @@ impl<T: Deref<Target = zakura_chain::transaction::Transaction>> CachedFfiTransac
         // transaction can spend a legacy output and a post-quantum one side by side and
         // each is judged by its own rules.
         //
-        // Only a v5 or later transaction can spend a post-quantum output: a post-quantum
-        // signature is made over the v5 digest, which commits to the output being spent and
-        // so to the commitment in it. The v4 digest does not, and an earlier transaction
-        // spending such an output is instead refused by the namespace rule in `flags`.
+        // Only a v7 transaction can spend a post-quantum output: its signature is made over
+        // the v7 digest, which commits to the output being spent and so to the commitment in
+        // it, and names `SIGHASH_ALL` alone. An earlier transaction spending such an output
+        // is instead refused by the namespace rule in `flags`.
         #[cfg(feature = "pq")]
-        if let Some(network) = self.pq_outputs.filter(|_| self.transaction.version() >= 5) {
+        if let Some(network) = self.pq_outputs.filter(|_| self.transaction.version() >= 7) {
             let lock_code = script::Code(script_pub_key.to_vec());
             match zcash_transparent::pq::output::parse_output(&lock_code) {
                 Ok(Some(output)) => {

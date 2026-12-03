@@ -859,7 +859,20 @@ const ALL_SPENDS: [usize; 6] = [0, 1, 3, 4, 5, 6];
 #[allow(clippy::print_stdout)]
 #[cfg(feature = "pq")]
 async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
-    use zakura_chain::{parameters::testnet::RegtestParameters, transaction::HashType};
+    use zakura_chain::{
+        amount::NegativeAllowed,
+        parameters::{
+            subsidy::FundingStreamReceiver,
+            testnet::{
+                ConfiguredFundingStreamRecipient, ConfiguredFundingStreams,
+                ConfiguredLockboxDisbursement, RegtestParameters,
+            },
+        },
+        transaction::{
+            v7::{V7Fields, ValueDeltas},
+            HashType,
+        },
+    };
     use zcash_protocol::consensus::Parameters;
     use zcash_script::script::Code;
     use zcash_transparent::pq::{output, single_key, ParameterSet};
@@ -896,9 +909,10 @@ async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
         bytes.extend([0x50 + required, 0x9c]);
         Code(bytes)
     }
+    /// A v7 transaction paying all of `value` to `output`, which [`pay_fee`] then balances.
     fn transaction(outpoint: OutPoint, value: Amount<NonNegative>, output: Script) -> Transaction {
-        Transaction::V5 {
-            network_upgrade: NetworkUpgrade::Nu5,
+        Transaction::V7 {
+            network_upgrade: NetworkUpgrade::Nu7_1,
             lock_time: LockTime::unlocked(),
             expiry_height: Height(0),
             inputs: vec![Input::PrevOut {
@@ -909,7 +923,30 @@ async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
             outputs: vec![Output::new(value, output)],
             sapling_shielded_data: None,
             orchard_shielded_data: None,
+            ironwood_shielded_data: None,
+            v7_fields: Box::new(V7Fields::default()),
         }
+    }
+    /// Takes `fee` from the first output of a v7 transaction whose outputs spend all its
+    /// inputs, and states the transparent delta and fee that leaves.
+    fn pay_fee(tx: &mut Transaction, fee: Amount<NonNegative>) -> Result<()> {
+        let Transaction::V7 {
+            outputs, v7_fields, ..
+        } = tx
+        else {
+            unreachable!("the fixture's spends are v7")
+        };
+        outputs[0] = Output::new(
+            (outputs[0].value() - fee)?.constrain()?,
+            outputs[0].lock_script.clone(),
+        );
+        let fee: Amount<NegativeAllowed> = fee.constrain()?;
+        v7_fields.value_deltas = ValueDeltas {
+            transparent: fee,
+            fee: -fee,
+            ..ValueDeltas::default()
+        };
+        Ok(())
     }
     fn install(tx: &mut Transaction, index: usize, arguments: &[Vec<u8>], revealed: &Code) {
         let mut script = Vec::new();
@@ -917,7 +954,7 @@ async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
             script.extend(push(argument));
         }
         script.extend(push(&revealed.0));
-        if let Transaction::V5 { inputs, .. } = tx {
+        if let Transaction::V5 { inputs, .. } | Transaction::V7 { inputs, .. } = tx {
             if let Input::PrevOut { unlock_script, .. } = &mut inputs[index] {
                 *unlock_script = Script::new(&script);
             }
@@ -929,12 +966,31 @@ async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
     // Below activation: the maturing blocks, the funding block, a block spending the wrapped
     // namespace script, and an empty last block under the old rules.
     let activation = Height(maturity + 4);
+    // Only a v7 transaction can create or spend a post-quantum output. NU7.1 activates at
+    // that last block, so the blocks before it keep v5 coinbases whose claim the funding
+    // block can move, and the last block can still carry a v7 legacy spend.
+    let nu7_1 = Height(activation.0 - 1);
     let net = Network::new_regtest(RegtestParameters {
         pq_activation_height: Some(activation),
         activation_heights: ConfiguredActivationHeights {
             nu5: Some(1),
+            nu7_1: Some(nu7_1.0),
             ..Default::default()
         },
+        // NU7.1 is also this chain's NU6.1 activation block, whose coinbase pays a lockbox
+        // disbursement out of that block's own lockbox deposit.
+        funding_streams: Some(vec![ConfiguredFundingStreams {
+            height_range: Some(nu7_1..Height(1_000)),
+            recipients: Some(vec![ConfiguredFundingStreamRecipient {
+                receiver: FundingStreamReceiver::Deferred,
+                numerator: 1,
+                addresses: None,
+            }]),
+        }]),
+        lockbox_disbursements: Some(vec![ConfiguredLockboxDisbursement {
+            address: "t2RnBRiqrN1nW4ecZs1Fj3WWjNdnSs4kiX8".to_string(),
+            amount: Amount::new(1_000_000),
+        }]),
         ..Default::default()
     });
     let miner = Address::from_script_hash(NetworkKind::Regtest, OP_TRUE_SCRIPT_HASH);
@@ -1109,7 +1165,7 @@ async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
             miner.script(),
         );
         if let Some(second) = paired {
-            if let Transaction::V5 {
+            if let Transaction::V7 {
                 inputs, outputs, ..
             } = &mut tx
             {
@@ -1135,16 +1191,13 @@ async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
             );
         }
         let fee = zakura_chain::transaction::zip317::conventional_fee(&tx);
-        if let Transaction::V5 { outputs, .. } = &mut tx {
-            outputs[0] = Output::new((outputs[0].value() - fee)?.constrain()?, miner.script());
-        }
-        let hasher = tx.sighasher(NetworkUpgrade::Nu5, Arc::new(previous.clone()))?;
+        pay_fee(&mut tx, fee)?;
+        let hasher = tx.sighasher(NetworkUpgrade::Nu7_1, Arc::new(previous.clone()))?;
         for (input_index, &entry) in inputs.iter().enumerate() {
             let entry = &fixture[entry];
-            let digest = hasher.sighash(
-                HashType::ALL,
-                Some((input_index, entry.revealed().0.clone())),
-            );
+            let digest = hasher
+                .v7_transparent_sighash(HashType::ALL, input_index)
+                .ok_or_else(|| eyre!("the input's spent output is known"))?;
             let signatures = match entry.parameters() {
                 None => {
                     let mut signature = secret
@@ -1193,24 +1246,21 @@ async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
     // before activation and after: turning the rules on must not freeze a pay-to-script-hash
     // output whose hidden script happens to have this shape.
     let wrapped_entry = &fixture[9];
-    let mut wrapped = transaction(
+    // Mined before NU7.1, so it is a v5 transaction.
+    let mut wrapped = spend_op_true_output(
         OutPoint {
             hash: funding.hash(),
             index: 9,
         },
         funded_value,
-        miner.script(),
-    );
+        &miner,
+    )?;
     install(
         &mut wrapped,
         0,
         &wrapped_entry.arguments(Vec::new()),
         wrapped_entry.revealed(),
     );
-    let wrapped_fee = zakura_chain::transaction::zip317::conventional_fee(&wrapped);
-    if let Transaction::V5 { outputs, .. } = &mut wrapped {
-        outputs[0] = Output::new((funded_value - wrapped_fee)?.constrain()?, miner.script());
-    }
     // There is nothing to sign, so the input is already final.
     client.send_raw_transaction(&wrapped).await?;
     let pool: Vec<String> = client
@@ -1251,9 +1301,17 @@ async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
         Height(activation.0 - 1),
         "admission checks the next block height"
     );
-    // The same spend is still valid under the rules from the activation height on.
+    // The same spend is still valid under the rules from the activation height on, made
+    // for that height's upgrade. It has no signature for the branch to invalidate.
+    let mut wrapped_after = wrapped.clone();
+    if let Transaction::V5 {
+        network_upgrade, ..
+    } = &mut wrapped_after
+    {
+        *network_upgrade = NetworkUpgrade::Nu7_1;
+    }
     zakura_script::CachedFfiTransaction::new_for_network(
-        Arc::new(wrapped.clone()),
+        Arc::new(wrapped_after),
         Arc::new(vec![Output::new(funded_value, wrapped_entry.lock_script())]),
         &net,
         activation,
@@ -1274,7 +1332,7 @@ async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
         funded_value,
         miner.script(),
     );
-    if let Transaction::V5 {
+    if let Transaction::V7 {
         inputs, outputs, ..
     } = &mut oversized
     {
@@ -1303,24 +1361,18 @@ async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
         );
     }
     let large_fee = zakura_chain::transaction::zip317::conventional_fee(&oversized);
-    if let Transaction::V5 { outputs, .. } = &mut oversized {
-        outputs[0] = Output::new(
-            (outputs[0].value() - large_fee)?.constrain()?,
-            miner.script(),
-        );
-    }
+    pay_fee(&mut oversized, large_fee)?;
     let previous: Vec<Output> = oversized_entries
         .iter()
         .map(|&entry| Output::new(funded_value, fixture[entry].lock_script()))
         .collect();
-    let hasher = oversized.sighasher(NetworkUpgrade::Nu5, Arc::new(previous.clone()))?;
+    let hasher = oversized.sighasher(NetworkUpgrade::Nu7_1, Arc::new(previous.clone()))?;
     let context = output::signing_context(net.network_type(), set);
     for (input_index, &entry) in oversized_entries.iter().enumerate() {
         let entry = &fixture[entry];
-        let digest = hasher.sighash(
-            HashType::ALL,
-            Some((input_index, entry.revealed().0.clone())),
-        );
+        let digest = hasher
+            .v7_transparent_sighash(HashType::ALL, input_index)
+            .ok_or_else(|| eyre!("the input's spent output is known"))?;
         // Signing is deterministic, so each distinct signer signs once and repeats reuse it.
         let mut signed: Vec<(usize, Vec<u8>)> = Vec::new();
         let signatures = entry
@@ -1367,7 +1419,7 @@ async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
         "relay rejects the size, not the valid signatures: {error}"
     );
     let mut forged = spends[0].clone();
-    if let Transaction::V5 { inputs, .. } = &mut forged {
+    if let Transaction::V7 { inputs, .. } = &mut forged {
         if let Input::PrevOut { unlock_script, .. } = &mut inputs[0] {
             let mut bytes = unlock_script.as_raw_bytes().to_vec();
             bytes[10] ^= 1;
@@ -1458,16 +1510,14 @@ async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
         // relayable transaction, and a payment to a shape no rules define is refused at
         // the moment it is made rather than when someone tries to spend it.
         let (outpoint, value) = op_true_coinbase_output(&matured[1], &miner)?;
-        let payment = spend_op_true_output(outpoint, value, &miner)?;
-        let mut defined = payment.clone();
-        if let Transaction::V5 { outputs, .. } = &mut defined {
-            outputs[0] = Output::new(outputs[0].value(), fixture[0].lock_script());
-        }
-        client.send_raw_transaction(&defined).await?;
-        let mut undefined = payment;
-        if let Transaction::V5 { outputs, .. } = &mut undefined {
-            outputs[0] = Output::new(outputs[0].value(), fixture[2].lock_script());
-        }
+        let pay_to = |entry: &PqFunded| -> Result<Transaction> {
+            let mut payment = transaction(outpoint, value, entry.lock_script());
+            install(&mut payment, 0, &[], &Code(vec![0x51]));
+            pay_fee(&mut payment, SPEND_FEE.try_into()?)?;
+            Ok(payment)
+        };
+        client.send_raw_transaction(&pay_to(&fixture[0])?).await?;
+        let undefined = pay_to(&fixture[2])?;
         let error = client
             .send_raw_transaction(&undefined)
             .await
@@ -1647,7 +1697,7 @@ async fn wait_for_pq_tip(client: &RpcRequestClient, expected: block::Hash) -> Re
     .wrap_err("peer did not accept the expected chain tip")?
 }
 
-/// Checks the full serialized transaction, because its v5 transaction ID excludes authorization.
+/// Checks the full serialized transaction, because its v7 transaction ID excludes authorization.
 #[cfg(feature = "pq")]
 async fn assert_pq_rpc_bytes(client: &RpcRequestClient, transaction: &Transaction) -> Result<()> {
     let raw: HexData = client
@@ -1753,15 +1803,11 @@ async fn pq_reorg_spends(
         "the pre-activation control block is valid: {valid:?}"
     );
     let mut forbidden = candidate.clone();
-    let mut fees = Amount::<NonNegative>::zero();
     for index in PQ_SPENDS {
-        fees = (fees + zakura_chain::transaction::zip317::conventional_fee(&spends[index]))?;
         forbidden.transactions.push(Arc::new(spends[index].clone()));
     }
-    // Preserve the exact reward and both commitments so rejection reaches script validation.
-    if let Transaction::V5 { outputs, .. } = Arc::make_mut(&mut forbidden.transactions[0]) {
-        outputs[0] = Output::new((outputs[0].value() + fees)?, outputs[0].lock_script.clone());
-    }
+    // Preserve both commitments so rejection reaches script validation. The coinbase keeps
+    // its fee bundle, which the block checks only after every transaction passes.
     let auth_root: AuthDataRoot = forbidden.transactions.iter().collect();
     let header = Arc::make_mut(&mut forbidden.header);
     header.merkle_root = forbidden.transactions.iter().collect();

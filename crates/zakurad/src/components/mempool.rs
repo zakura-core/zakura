@@ -447,11 +447,11 @@ fn peer_action(error: &TransactionError) -> PeerAction {
         // cooldown because an honest peer can still be before activation.
         DisabledAddToSproutPool => Cooldown,
 
-        // A post-quantum output nothing can spend. Only a deliberate payment
-        // creates one, but the height the rule starts at is this chain's own
-        // setting, so a peer that has not reached it yet can relay one in good
-        // faith.
-        RestrictedPqOutput { .. } => Cooldown,
+        // A post-quantum output nothing can spend, or one paid by a transaction
+        // before v7. Only a deliberate payment creates one, but the height the rule
+        // starts at is this chain's own setting, so a peer that has not reached it
+        // yet can relay one in good faith.
+        RestrictedPqOutput { .. } | PqOutputBeforeV7 { .. } => Cooldown,
 
         // These failures already received no mempool penalty. Preserve that
         // policy when peers disagree about the tip or network upgrade.

@@ -319,6 +319,12 @@ pub enum TransactionError {
     )]
     RestrictedPqOutput { output_index: usize, reason: String },
 
+    #[error(
+        "transparent output {output_index} is a post-quantum output, which only a v7 \
+         transaction can create"
+    )]
+    PqOutputBeforeV7 { output_index: usize },
+
     #[error("transaction uses an incorrect consensus branch id")]
     WrongConsensusBranchId,
 
@@ -585,6 +591,7 @@ impl TransactionError {
                 BodyVerificationClass::Retryable(TransientBodyFailureKind::VerifierUnavailable)
             }
             Self::RestrictedPqOutput { .. } => consensus("transaction.restricted_pq_output"),
+            Self::PqOutputBeforeV7 { .. } => consensus("transaction.pq_output_before_v7"),
             Self::WrongConsensusBranchId => consensus("transaction.wrong_consensus_branch_id"),
             Self::MissingConsensusBranchId => consensus("transaction.missing_consensus_branch_id"),
             Self::OrchardActionsExceedBlockLimit { .. } => {
@@ -686,7 +693,8 @@ impl TransactionError {
             | LockedUntilAfterBlockTime(_)
             // No honest wallet pays to an output nothing can spend, and a node
             // applying these rules will not relay or mine one.
-            | RestrictedPqOutput { .. } => 100,
+            | RestrictedPqOutput { .. }
+            | PqOutputBeforeV7 { .. } => 100,
 
             // NU6.2 mempool transactions are invalid under NU6.3 rules, but
             // honest peers can relay them briefly while their chain tips converge.

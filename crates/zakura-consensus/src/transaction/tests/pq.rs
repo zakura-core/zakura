@@ -17,7 +17,10 @@ use zakura_chain::{
         Network, NetworkUpgrade,
     },
     serialization::{ZcashDeserializeInto, ZcashSerialize},
-    transaction::{Hash, HashType, LockTime, Transaction},
+    transaction::{
+        v7::{V7Fields, ValueDeltas},
+        Hash, HashType, LockTime, Transaction,
+    },
     transparent::{Input, OutPoint, Output, Script, Utxo},
 };
 use zakura_script::{CachedFfiTransaction, Error as ScriptError};
@@ -40,8 +43,7 @@ const ACTIVATION: Height = Height(10);
 const PQ_INPUT: usize = 1;
 
 static KEY: LazyLock<SigningKey> = LazyLock::new(|| SigningKey::from_seed(crypto::KeyMode::Regular, &[7; crypto::SEED_BYTES]));
-static SPEND: LazyLock<Spend> =
-    LazyLock::new(|| Spend::signed(single_signer(), HashType::ALL, context(), 1));
+static SPEND: LazyLock<Spend> = LazyLock::new(|| Spend::signed(single_signer(), context(), 1));
 
 /// The context a signature for this scheme is made under on a Regtest chain. A signature
 /// made under any other context, including the same scheme on another network, fails.
@@ -49,11 +51,13 @@ fn context() -> &'static [u8] {
     output::signing_context(NetworkType::Regtest, PARAMETERS)
 }
 
+/// A Regtest chain with NU7.1 active from height 1, so v7 transactions are valid, and the
+/// post-quantum rules from `activation`.
 fn network(activation: Option<Height>) -> Network {
     Network::new_regtest(RegtestParameters {
         pq_activation_height: activation,
         activation_heights: ConfiguredActivationHeights {
-            nu5: Some(1),
+            nu7_1: Some(1),
             ..Default::default()
         },
         ..Default::default()
@@ -168,27 +172,26 @@ struct Spend {
 }
 
 impl Spend {
-    fn signed(body: Code, mode: HashType, context: &[u8], signatures: usize) -> Self {
-        Self::signed_at_locktime(body, mode, context, signatures, LockTime::unlocked())
+    fn signed(body: Code, context: &[u8], signatures: usize) -> Self {
+        Self::signed_at_locktime(body, context, signatures, LockTime::unlocked())
     }
 
     fn signed_at_locktime(
         body: Code,
-        mode: HashType,
         context: &[u8],
         signatures: usize,
         lock_time: LockTime,
     ) -> Self {
         let mut spend = Self::unsigned(body, lock_time);
-        let signature = spend.signature(&KEY, mode, context);
+        let signature = spend.signature(&KEY, context);
         spend.install_arguments(&vec![signature; signatures]);
         spend
     }
 
     fn unsigned(body: Code, lock_time: LockTime) -> Self {
         let previous_outputs = vec![p2sh_output(&Code(vec![0x51])), pq_output(&body)];
-        let transaction = Transaction::V5 {
-            network_upgrade: NetworkUpgrade::Nu5,
+        let transaction = Transaction::V7 {
+            network_upgrade: NetworkUpgrade::Nu7_1,
             inputs: vec![
                 Input::PrevOut {
                     outpoint: OutPoint {
@@ -218,6 +221,16 @@ impl Spend {
             expiry_height: Height(100),
             sapling_shielded_data: None,
             orchard_shielded_data: None,
+            ironwood_shielded_data: None,
+            // The inputs spend 200_000 zatoshis and the outputs pay 180_000.
+            v7_fields: Box::new(V7Fields {
+                value_deltas: ValueDeltas {
+                    transparent: 20_000.try_into().unwrap(),
+                    fee: (-20_000).try_into().unwrap(),
+                    ..ValueDeltas::default()
+                },
+                coinbase: None,
+            }),
         };
         Self {
             transaction,
@@ -226,15 +239,17 @@ impl Spend {
         }
     }
 
-    /// Signs the digest the node computes for this input, over the committed body.
-    fn signature(&self, key: &SigningKey, mode: HashType, context: &[u8]) -> Vec<u8> {
+    /// Signs the v7 `SIGHASH_ALL` digest the node computes for this input, which commits to
+    /// the output it spends and so to the body.
+    fn signature(&self, key: &SigningKey, context: &[u8]) -> Vec<u8> {
         let digest = self
             .transaction
-            .sighasher(NetworkUpgrade::Nu5, Arc::new(self.previous_outputs.clone()))
+            .sighasher(NetworkUpgrade::Nu7_1, Arc::new(self.previous_outputs.clone()))
             .unwrap()
-            .sighash(mode, Some((PQ_INPUT, self.body.0.clone())));
+            .v7_transparent_sighash(HashType::ALL, PQ_INPUT)
+            .unwrap();
         let mut signature = key.sign(&digest.0, context).unwrap();
-        signature.push(u8::try_from(mode.bits()).unwrap());
+        signature.push(u8::try_from(HashType::ALL.bits()).unwrap());
         signature
     }
 
@@ -274,11 +289,8 @@ impl Spend {
     }
 
     fn input_mut(&mut self) -> &mut Script {
-        let inputs = match &mut self.transaction {
-            Transaction::V5 { inputs, .. }
-            | Transaction::V6 { inputs, .. }
-            | Transaction::V4 { inputs, .. } => inputs,
-            _ => unreachable!("the fixtures are v4 and later"),
+        let Transaction::V7 { inputs, .. } = &mut self.transaction else {
+            unreachable!("the fixtures are v7")
         };
         let Input::PrevOut { unlock_script, .. } = &mut inputs[PQ_INPUT] else {
             unreachable!()
@@ -287,11 +299,8 @@ impl Spend {
     }
 
     fn output_mut(&mut self, index: usize) -> &mut Output {
-        let outputs = match &mut self.transaction {
-            Transaction::V5 { outputs, .. }
-            | Transaction::V6 { outputs, .. }
-            | Transaction::V4 { outputs, .. } => outputs,
-            _ => unreachable!("the fixtures are v4 and later"),
+        let Transaction::V7 { outputs, .. } = &mut self.transaction else {
+            unreachable!("the fixtures are v7")
         };
         &mut outputs[index]
     }
@@ -425,6 +434,66 @@ fn paying_to(output_script: &[u8]) -> Spend {
     spend
 }
 
+/// The same transaction as a v5 or v6 one, with the inputs, outputs, and lock fields of `tx`.
+fn before_v7(tx: &Transaction, version: u32) -> Transaction {
+    let Transaction::V7 {
+        inputs,
+        outputs,
+        lock_time,
+        expiry_height,
+        ..
+    } = tx.clone()
+    else {
+        unreachable!("the fixtures are v7")
+    };
+    match version {
+        5 => Transaction::V5 {
+            network_upgrade: NetworkUpgrade::Nu7_1,
+            inputs,
+            outputs,
+            lock_time,
+            expiry_height,
+            sapling_shielded_data: None,
+            orchard_shielded_data: None,
+        },
+        6 => Transaction::V6 {
+            network_upgrade: NetworkUpgrade::Nu7_1,
+            inputs,
+            outputs,
+            lock_time,
+            expiry_height,
+            sapling_shielded_data: None,
+            orchard_shielded_data: None,
+            ironwood_shielded_data: None,
+        },
+        _ => unreachable!("only v5 and v6 come before v7 here"),
+    }
+}
+
+#[tokio::test]
+async fn only_v7_can_create_a_pq_output() {
+    let _guard = zakura_test::init();
+    let active = network(Some(ACTIVATION));
+    let mut spend = paying_to(
+        &single_key::output_script(PARAMETERS, &KEY.public_key())
+            .unwrap()
+            .0,
+    );
+    assert!(verify_block(&spend, &active, Height(11)).await.is_ok());
+
+    let v7 = spend.transaction.clone();
+    for version in [5, 6] {
+        spend.transaction = before_v7(&v7, version);
+        assert!(
+            matches!(
+                verify_block(&spend, &active, Height(11)).await,
+                Err(TransactionError::PqOutputBeforeV7 { output_index: 0 })
+            ),
+            "v{version}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn creating_an_output_no_rules_define_is_rejected_at_creation() {
     let _guard = zakura_test::init();
@@ -503,7 +572,7 @@ async fn threshold_spends_reach_transaction_validation_with_one_check_per_signer
         let mut spend = Spend::unsigned(body, LockTime::unlocked());
         let signatures: Vec<_> = keys
             .iter()
-            .map(|key| spend.signature(key, HashType::ALL, context()))
+            .map(|key| spend.signature(key, context()))
             .collect();
         for pair in [[0, 1], [0, 2], [1, 2]] {
             let chosen: Vec<_> = (0..3)
@@ -548,7 +617,7 @@ async fn copied_signatures_and_multisig_are_refused_by_transaction_validation() 
     *twice.0.last_mut().unwrap() = 0xad; // CHECKSIGVERIFY
     copied.extend(twice.0);
     copied.extend(single_signer().0);
-    let spend = Spend::signed(Code(copied), HashType::ALL, context(), 1);
+    let spend = Spend::signed(Code(copied), context(), 1);
     let error = verify_block(&spend, &network(Some(ACTIVATION)), Height(11))
         .await
         .unwrap_err();
@@ -560,7 +629,7 @@ async fn copied_signatures_and_multisig_are_refused_by_transaction_validation() 
     // A single signer with a multisig in a branch that never runs: 0 IF CHECKMULTISIG ENDIF.
     let mut body = single_signer();
     body.0.extend([0x00, 0x63, 0xae, 0x68]);
-    let spend = Spend::signed(body, HashType::ALL, context(), 1);
+    let spend = Spend::signed(body, context(), 1);
     let error = verify_block(&spend, &network(Some(ACTIVATION)), Height(11))
         .await
         .unwrap_err();
@@ -581,7 +650,7 @@ async fn more_signers_than_multisig_allowed_survive_node_parsing_and_sigop_accou
         threshold(16, &vec![KEY.public_key(); signers], false),
         LockTime::unlocked(),
     );
-    let signature = spend.signature(&KEY, HashType::ALL, context());
+    let signature = spend.signature(&KEY, context());
     // Sixteen of the twenty-five sign; the rest decline with an empty item.
     let chosen: Vec<_> = (0..signers)
         .map(|index| (index % 3 != 2 && index < 24).then_some(&signature))
@@ -629,18 +698,14 @@ fn public_networks_and_the_heightless_constructor_cannot_select_pq() {
         Network::new_default_testnet(),
         Network::new_configured_testnet(zakura_chain::parameters::testnet::Parameters::default()),
     ] {
+        // No public network activates NU7.1 yet, so no v7 spend can be checked there.
         assert_eq!(network.pq_activation_height(), None);
-        let height = NetworkUpgrade::Nu5.activation_height(&network).unwrap();
-        assert!(SPEND
-            .cached(&network, height)
-            .unwrap()
-            .is_valid(PQ_INPUT)
-            .is_err());
+        assert!(!zakura_script::pq_outputs_active(&network, Height::MAX));
     }
     assert!(CachedFfiTransaction::new(
         Arc::new(SPEND.transaction.clone()),
         Arc::new(SPEND.previous_outputs.clone()),
-        NetworkUpgrade::Nu5
+        NetworkUpgrade::Nu7_1
     )
     .unwrap()
     .is_valid(PQ_INPUT)
@@ -648,88 +713,63 @@ fn public_networks_and_the_heightless_constructor_cannot_select_pq() {
 }
 
 #[test]
-fn only_v5_and_later_can_spend_a_pq_output() {
+fn only_v7_can_spend_a_pq_output() {
     // No signature is needed here: an accidentally enabled post-quantum path would succeed
     // in any version, so a digest mismatch cannot conceal a broken version gate.
     let mut spend = SPEND.clone();
     spend.replace_body(Code(vec![0x51]), true);
-    let input = push(&spend.body.0);
-    *spend.input_mut() = Script::new(&input);
+    *spend.input_mut() = Script::new(&push(&spend.body.0));
     assert_eq!(spend.check(), Ok(()));
 
-    let v5 = spend.transaction.clone();
-    spend.transaction = Transaction::V4 {
-        inputs: v5.inputs().to_vec(),
-        outputs: v5.outputs().to_vec(),
-        lock_time: LockTime::unlocked(),
-        expiry_height: Height(100),
-        joinsplit_data: None,
-        sapling_shielded_data: None,
-    };
-    assert!(
-        matches!(spend.check(), Err(ScriptError::Interpreter { .. })),
-        "a v4 digest does not commit to the output being spent, so the namespace rule \
-         refuses the output rather than the post-quantum rules accepting it"
-    );
-
-    // A v6 transaction retains the digest the signature needs, so it can spend one.
-    spend.transaction = Transaction::V6 {
-        network_upgrade: NetworkUpgrade::Nu7,
-        inputs: v5.inputs().to_vec(),
-        outputs: v5.outputs().to_vec(),
-        lock_time: LockTime::unlocked(),
-        expiry_height: Height(100),
-        sapling_shielded_data: None,
-        orchard_shielded_data: None,
-        ironwood_shielded_data: None,
-    };
-    let nu7_network = Network::new_regtest(RegtestParameters {
-        pq_activation_height: Some(ACTIVATION),
-        activation_heights: ConfiguredActivationHeights {
-            nu7: Some(1),
-            ..Default::default()
-        },
-        ..Default::default()
-    });
-    assert_eq!(
-        spend
-            .cached(&nu7_network, ACTIVATION)
-            .unwrap()
-            .is_valid(PQ_INPUT),
-        Ok(())
-    );
+    let v7 = spend.transaction.clone();
+    for version in [5, 6] {
+        spend.transaction = before_v7(&v7, version);
+        assert!(
+            matches!(
+                spend.check(),
+                Err(ScriptError::Interpreter {
+                    error: zcash_script::script::Error::PqNamespace,
+                    ..
+                })
+            ),
+            "v{version}: the namespace rule refuses the output rather than the post-quantum \
+             rules accepting it"
+        );
+    }
 }
 
 #[tokio::test]
 async fn real_previous_outputs_and_transaction_fields_are_bound() {
     let _guard = zakura_test::init();
     for (name, mutate) in [
+        // The value moves between two inputs or two outputs, so the v7 transparent delta
+        // still balances and only the signature can catch it.
         (
-            "PQ input amount",
-            (|s: &mut Spend| s.previous_outputs[1].value = 100_001u64.try_into().unwrap())
-                as fn(&mut Spend),
+            "input amounts",
+            (|s: &mut Spend| {
+                s.previous_outputs[0].value = 99_999u64.try_into().unwrap();
+                s.previous_outputs[1].value = 100_001u64.try_into().unwrap();
+            }) as fn(&mut Spend),
         ),
-        ("other input amount", |s| {
-            s.previous_outputs[0].value = 100_001u64.try_into().unwrap()
-        }),
         ("previous output order", |s| s.previous_outputs.swap(0, 1)),
         ("outpoint", |s| {
-            if let Transaction::V5 { inputs, .. } = &mut s.transaction {
+            if let Transaction::V7 { inputs, .. } = &mut s.transaction {
                 if let Input::PrevOut { outpoint, .. } = &mut inputs[1] {
                     outpoint.index += 1;
                 }
             }
         }),
-        ("output value", |s| {
-            s.output_mut(1).value = 89_999u64.try_into().unwrap()
+        ("output values", |s| {
+            s.output_mut(0).value = 90_001u64.try_into().unwrap();
+            s.output_mut(1).value = 89_999u64.try_into().unwrap();
         }),
         ("expiry height", |s| {
-            if let Transaction::V5 { expiry_height, .. } = &mut s.transaction {
+            if let Transaction::V7 { expiry_height, .. } = &mut s.transaction {
                 *expiry_height = Height(101);
             }
         }),
         ("locktime", |s| {
-            if let Transaction::V5 { lock_time, .. } = &mut s.transaction {
+            if let Transaction::V7 { lock_time, .. } = &mut s.transaction {
                 *lock_time = LockTime::Height(Height(9));
             }
         }),
@@ -755,57 +795,31 @@ async fn real_previous_outputs_and_transaction_fields_are_bound() {
         changed.cached(&network(Some(ACTIVATION)), ACTIVATION),
         Err(ScriptError::TxIndex)
     ));
-
-    // Change both the trusted upgrade and the transaction's branch ID, so a branch
-    // mismatch check cannot conceal a missing upgrade binding in the signed digest.
-    let mut changed = SPEND.clone();
-    if let Transaction::V5 {
-        network_upgrade, ..
-    } = &mut changed.transaction
-    {
-        *network_upgrade = NetworkUpgrade::Nu6;
-    }
-    let upgraded_network = Network::new_regtest(RegtestParameters {
-        pq_activation_height: Some(ACTIVATION),
-        activation_heights: ConfiguredActivationHeights {
-            nu6: Some(1),
-            ..Default::default()
-        },
-        ..Default::default()
-    });
-    assert!(matches!(
-        verify_block(&changed, &upgraded_network, Height(11)).await,
-        Err(TransactionError::Script(error)) if is_null_fail(&error)
-    ));
 }
 
 #[tokio::test]
-async fn existing_signing_modes_use_the_node_digest() {
+async fn only_sighash_all_signs_a_pq_spend() {
     let _guard = zakura_test::init();
     for mode in [
-        HashType::ALL,
         HashType::NONE,
         HashType::SINGLE,
         HashType::ALL_ANYONECANPAY,
         HashType::NONE_ANYONECANPAY,
         HashType::SINGLE_ANYONECANPAY,
     ] {
-        let spend = Spend::signed(single_signer(), mode, context(), 1);
+        let mut spend = SPEND.clone();
+        let mut signature = spend.signature(&KEY, context());
+        *signature.last_mut().unwrap() = u8::try_from(mode.bits()).unwrap();
+        spend.install_arguments(&[signature]);
+        // A v7 transaction has no digest for any other mode, which a non-empty signature
+        // turns into a failed spend rather than a false result.
         assert!(
-            verify_block(&spend, &network(Some(ACTIVATION)), Height(11))
-                .await
-                .is_ok(),
+            matches!(
+                verify_block(&spend, &network(Some(ACTIVATION)), Height(11)).await,
+                Err(TransactionError::Script(error)) if is_null_fail(&error)
+            ),
             "{mode:?}"
         );
-        if mode == HashType::SINGLE || mode == HashType::SINGLE_ANYONECANPAY {
-            let mut changed = spend;
-            if let Transaction::V5 { outputs, .. } = &mut changed.transaction {
-                outputs.pop();
-            }
-            // No digest exists for a SINGLE signature without its output, which a
-            // non-empty signature turns into a failed spend rather than a false result.
-            assert!(is_null_fail(&changed.check().unwrap_err()));
-        }
     }
 }
 
@@ -849,11 +863,11 @@ fn the_signing_context_binds_the_network_the_scheme_and_the_protocol() {
         output::signing_context(NetworkType::Main, PARAMETERS),
         output::signing_context(NetworkType::Test, PARAMETERS),
     ] {
-        let spend = Spend::signed(single_signer(), HashType::ALL, wrong, 1);
+        let spend = Spend::signed(single_signer(), wrong, 1);
         assert!(is_null_fail(&spend.check().unwrap_err()));
     }
     assert_eq!(
-        Spend::signed(single_signer(), HashType::ALL, context(), 1).check(),
+        Spend::signed(single_signer(), context(), 1).check(),
         Ok(())
     );
 }
@@ -864,7 +878,6 @@ fn locktime_and_multiple_checks_use_the_shared_script_rules() {
     timelocked.0.extend(single_signer().0);
     let spend = Spend::signed_at_locktime(
         timelocked,
-        HashType::ALL,
         context(),
         1,
         LockTime::Height(Height(10)),
@@ -872,7 +885,7 @@ fn locktime_and_multiple_checks_use_the_shared_script_rules() {
     assert_eq!(spend.check(), Ok(()));
     for final_sequence in [false, true] {
         let mut changed = spend.clone();
-        if let Transaction::V5 {
+        if let Transaction::V7 {
             lock_time, inputs, ..
         } = &mut changed.transaction
         {
@@ -898,7 +911,7 @@ fn locktime_and_multiple_checks_use_the_shared_script_rules() {
     let mut twice = single_signer();
     *twice.0.last_mut().unwrap() = 0xad; // CHECKSIGVERIFY
     twice.0.extend(single_signer().0);
-    let spend = Spend::signed(twice, HashType::ALL, context(), 2);
+    let spend = Spend::signed(twice, context(), 2);
     assert_eq!(spend.check(), Ok(()));
     assert_eq!(
         spend
@@ -957,7 +970,7 @@ fn relay_policy_uses_the_authenticated_body_and_the_chain_activation() {
         threshold(2, &[KEY.public_key(); 3], false),
         LockTime::unlocked(),
     );
-    let signature = multiple.signature(&KEY, HashType::ALL, context());
+    let signature = multiple.signature(&KEY, context());
     multiple.install_arguments(&slots(&[Some(&signature), None, Some(&signature)]));
     assert_eq!(policy(&multiple, &active, ACTIVATION), Ok(()));
 
@@ -966,7 +979,7 @@ fn relay_policy_uses_the_authenticated_body_and_the_chain_activation() {
         threshold(2, &[KEY.public_key(); 20], false),
         LockTime::unlocked(),
     );
-    let signature = wide.signature(&KEY, HashType::ALL, context());
+    let signature = wide.signature(&KEY, context());
     let mut chosen = vec![None; 20];
     chosen[3] = Some(&signature);
     chosen[17] = Some(&signature);

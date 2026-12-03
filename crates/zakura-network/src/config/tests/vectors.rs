@@ -3213,10 +3213,17 @@ fn pq_activation_config_is_regtest_only_and_requires_support() {
     let default: Config = toml::from_str("network = 'Regtest'").unwrap();
     assert_eq!(default.network.pq_activation_height(), None);
 
-    for height in [0, 10, 100] {
+    // Only a v7 transaction can create or spend a post-quantum output, so NU7.1 is active.
+    for height in [1, 10, 100] {
         for source in [
-            format!("network = {{ params = {{ pq_activation_height = {height} }} }}"),
-            format!("network = 'Regtest'\n[testnet_parameters]\npq_activation_height = {height}"),
+            format!(
+                "network = {{ params = {{ pq_activation_height = {height}, \
+                 activation_heights = {{ \"NU7.1\" = 1 }} }} }}"
+            ),
+            format!(
+                "network = 'Regtest'\n[testnet_parameters]\npq_activation_height = {height}\n\
+                 [testnet_parameters.activation_heights]\n\"NU7.1\" = 1"
+            ),
         ] {
             let parsed = toml::from_str::<Config>(&source);
             if cfg!(feature = "pq") {

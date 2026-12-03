@@ -101,9 +101,9 @@ skip = [
     # rest of the tree is on syn 2. It runs only at build time.
     { name = "syn", version = "=3.0.10" },
 
-    # The post-quantum signature crate uses the signature 3.0 traits, while the
-    # ECDSA and Ed25519 crates still resolve 2.2. Remove when the ecosystem converges.
-    { name = "signature", version = "=2.2.0" },
+    # Bonsai, the post-quantum transparent signature crate, uses HMAC 0.12, while
+    # bip32 resolves 0.13. Remove when Bonsai moves to 0.13.
+    { name = "hmac", version = "=0.12.1" },
 ]
 
 # Similarly to `skip` allows you to skip certain crates during duplicate

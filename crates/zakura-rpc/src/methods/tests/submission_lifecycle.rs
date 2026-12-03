@@ -469,9 +469,11 @@ impl zakura_node_services::bpv1_proposer::Bpv1ProposerHook for RecordingBpv1Prop
 }
 
 /// Submits a mined block whose state admission authorizes early relay, then
-/// answers its commit with `verdict`. Returns the BPv1 hook calls.
+/// answers its commit with `verdict`. A `solution_ready` compact solve passes
+/// its early BPv1 check. Returns the BPv1 hook calls.
 async fn bpv1_calls_after_admission(
     prepared_server: bool,
+    solution_ready: bool,
     verdict: fn(zakura_chain::block::Hash) -> Result<zakura_chain::block::Hash, tower::BoxError>,
 ) -> Vec<Bpv1Call> {
     let block: Arc<Block> = zakura_test::vectors::BLOCK_MAINNET_GENESIS_BYTES
@@ -483,15 +485,23 @@ async fn bpv1_calls_after_admission(
         early: std::sync::Mutex::new(early),
         calls: Default::default(),
     });
-    let verifier = tower::service_fn(move |request: zakura_consensus::Request| async move {
-        let zakura_consensus::Request::CommitMined { admission, .. } = request else {
-            unreachable!("a mined submission commits through CommitMined");
-        };
-        admission.authorize_optimistic_relay();
-        admission.admit_for_test();
-        // The writer commits after the submission observes admission.
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        verdict(hash)
+    let calls_at_verification = bpv1.clone();
+    let verifier = tower::service_fn(move |request: zakura_consensus::Request| {
+        // A ready solution publishes before verification starts.
+        assert_eq!(
+            calls_at_verification.calls.lock().unwrap().len(),
+            if solution_ready { 2 } else { 0 },
+        );
+        async move {
+            let zakura_consensus::Request::CommitMined { admission, .. } = request else {
+                unreachable!("a mined submission commits through CommitMined");
+            };
+            admission.authorize_optimistic_relay();
+            admission.admit_for_test();
+            // The writer commits after the submission observes admission.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            verdict(hash)
+        }
     });
     Submission {
         block: block.clone(),
@@ -515,6 +525,8 @@ async fn bpv1_calls_after_admission(
             server_transaction_bytes: prepared_server
                 .then(|| block.transactions.zcash_serialize_to_vec().unwrap().into()),
             bpv1_proposer: Some(bpv1.clone()),
+            check_early_bpv1: prepared_server
+                .then(|| Box::new(move || solution_ready) as Box<dyn Fn() -> bool + Send + Sync>),
         },
         |_| (),
     )
@@ -534,8 +546,10 @@ async fn bpv1_publishes_after_the_early_announcement_and_retires_a_failed_commit
         announced_first: true,
     };
     assert_eq!(
-        bpv1_calls_after_admission(true, |_| Err("the write queue rejected the block".into()))
-            .await,
+        bpv1_calls_after_admission(true, false, |_| Err(
+            "the write queue rejected the block".into()
+        ))
+        .await,
         [
             Bpv1Call::PreparedServer,
             Bpv1Call::Publish {
@@ -544,9 +558,12 @@ async fn bpv1_publishes_after_the_early_announcement_and_retires_a_failed_commit
             Bpv1Call::Retire
         ],
     );
-    assert_eq!(bpv1_calls_after_admission(false, Ok).await, [published]);
     assert_eq!(
-        bpv1_calls_after_admission(false, |hash| Err(tower::BoxError::from(
+        bpv1_calls_after_admission(false, false, Ok).await,
+        [published]
+    );
+    assert_eq!(
+        bpv1_calls_after_admission(false, false, |hash| Err(tower::BoxError::from(
             zakura_consensus::RouterError::from(zakura_consensus::VerifyBlockError::from(
                 zakura_consensus::BlockError::AlreadyInChain(hash, KnownBlock::BestChain),
             )),
@@ -555,5 +572,35 @@ async fn bpv1_publishes_after_the_early_announcement_and_retires_a_failed_commit
         [Bpv1Call::Publish {
             announced_first: true
         }],
+    );
+}
+
+/// A compact solve whose early check passes publishes over BPv1 before state
+/// admission and before the early announcement. A failed commit retires it;
+/// a commit or a duplicate verdict keeps it relaying.
+#[tokio::test(start_paused = true)]
+async fn bpv1_publishes_before_admission_and_retires_a_failed_compact_solve() {
+    let published = || Bpv1Call::Publish {
+        announced_first: false,
+    };
+    assert_eq!(
+        bpv1_calls_after_admission(true, true, |_| Err(
+            "the write queue rejected the block".into()
+        ))
+        .await,
+        [Bpv1Call::PreparedServer, published(), Bpv1Call::Retire],
+    );
+    assert_eq!(
+        bpv1_calls_after_admission(true, true, Ok).await,
+        [Bpv1Call::PreparedServer, published()],
+    );
+    assert_eq!(
+        bpv1_calls_after_admission(true, true, |hash| Err(tower::BoxError::from(
+            zakura_consensus::RouterError::from(zakura_consensus::VerifyBlockError::from(
+                zakura_consensus::BlockError::AlreadyInChain(hash, KnownBlock::BestChain),
+            )),
+        )))
+        .await,
+        [Bpv1Call::PreparedServer, published()],
     );
 }

@@ -2003,6 +2003,26 @@ where
                 .saturating_add(transactions.len()),
             None => block.zcash_serialized_size(),
         };
+        let bpv1_proposer = self.gbt.bpv1_proposer();
+        // A compact solve of a server template may publish over BPv1 before state admission
+        // once its parent is the best tip and its proof of work holds.
+        let check_early_bpv1 = (submission == MinedBlockSubmission::CompactHeader
+            && bpv1_proposer.is_some()
+            && server_transaction_bytes.is_some())
+        .then(|| {
+            let tip = self.latest_chain_tip.clone();
+            let network = self.network.clone();
+            let header = block.header.clone();
+            Box::new(move || {
+                tip.best_tip_hash() == Some(header.previous_block_hash)
+                    && zakura_consensus::proof_of_work_is_valid(
+                        &header,
+                        &network,
+                        &height,
+                        &block_hash,
+                    )
+            }) as Box<dyn Fn() -> bool + Send + Sync>
+        });
         let lifecycle = submission_lifecycle::Submission {
             block,
             hash: block_hash,
@@ -2018,8 +2038,9 @@ where
             submission_lifecycle::RelayPolicy::AfterStateAdmission {
                 pending_blocks: self.gbt.pending_blocks(),
                 optimistic_block_inventory: self.gbt.optimistic_block_inventory(),
-                bpv1_proposer: self.gbt.bpv1_proposer(),
+                bpv1_proposer,
                 server_transaction_bytes,
+                check_early_bpv1,
             },
             move |outcome| {
                 let submission_lifecycle::VerificationOutcome::Completed(result) =

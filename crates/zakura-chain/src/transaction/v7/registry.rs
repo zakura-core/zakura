@@ -5,9 +5,14 @@ pub(super) type BundleId = (u32, u32);
 
 /// A bundle that ZIP 248 registers for v7 transactions, in bundle type order.
 ///
-/// Registration alone does not activate a bundle: consensus checks that separately.
+/// Registration alone does not activate a bundle: full validators check that each bundle
+/// a transaction contains is active in the consensus epoch of its block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(super) enum BundleKind {
+#[cfg_attr(
+    any(test, feature = "proptest-impl"),
+    derive(proptest_derive::Arbitrary)
+)]
+pub enum BundleKind {
     /// The transparent bundle.
     Transparent,
     /// The coinbase bundle.

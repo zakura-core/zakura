@@ -308,18 +308,38 @@ pub(crate) async fn v7_transactions_relay_between_nodes_test() -> Result<()> {
         assert_v7_transfer(&json, &transfer.tx, TRANSPARENT_FEE)?;
         assert_eq!(json["height"], 102);
 
-        // The consumer has committed the block, so BPv1 has logged its line if it delivered
-        // it. Kill the consumer before searching, so a missing line fails at the end of its
-        // output instead of blocking until the CI job's time limit.
-        let Node { mut child, .. } = consumer;
-        let output = child.kill_and_return_output(false)?;
-        let verified = regex::Regex::new(&format!("commitment_verified.*{}", block.hash()))?;
-        if !verified.is_match(&output) {
-            return Err(eyre!(
-                "the consumer did not verify block 102's commitment through BPv1"
-            ));
-        }
+        let Node { child, rpc } = consumer;
+        let mut consumer = Node {
+            child: child.with_timeout(RELAY_TIMEOUT),
+            rpc,
+        };
+        // Reading the consumer's output line by line keeps its log queue draining, but a
+        // read only checks the timeout when a line arrives. If BPv1 never logs the line,
+        // the idle consumer prints nothing more, so a watchdog kills it at the deadline.
+        // That ends the output and fails the wait instead of blocking until the CI job's
+        // time limit.
+        let pid = consumer
+            .child
+            .child
+            .as_ref()
+            .ok_or_else(|| eyre!("the consumer is still running"))?
+            .id();
+        let (found, deadline) = std::sync::mpsc::channel::<()>();
+        let watchdog = std::thread::spawn(move || {
+            if deadline.recv_timeout(RELAY_TIMEOUT).is_err() {
+                let _ = std::process::Command::new("kill")
+                    .args(["-KILL", &pid.to_string()])
+                    .status();
+            }
+        });
+        let verified = consumer
+            .child
+            .expect_stdout_line_matches(format!("commitment_verified.*{}", block.hash()));
+        let _ = found.send(());
+        let _ = watchdog.join();
+        verified?;
 
+        consumer.stop()?;
         producer.stop()?;
         Ok(())
     })

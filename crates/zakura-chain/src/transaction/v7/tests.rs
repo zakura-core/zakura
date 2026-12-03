@@ -70,9 +70,10 @@ fn breaks_rule_checked_at_consensus(tx: &Transaction) -> bool {
         || (!fields.value_deltas.coinbase.is_zero() && fields.coinbase.is_none())
         || (fields.coinbase.is_some() && spends)
         || !fields.value_deltas.nsm.is_zero()
-        || tx
-            .expiry_height()
-            .is_some_and(|height| height > crate::block::Height::MAX_EXPIRY_HEIGHT)
+        || (fields.coinbase.is_none()
+            && tx
+                .expiry_height()
+                .is_some_and(|height| height > crate::block::Height::MAX_EXPIRY_HEIGHT))
 }
 
 /// Returns `true` if `error` is `zcash_primitives` rejecting, when decoding, a transaction
@@ -198,7 +199,6 @@ impl Envelope {
         header.extend_from_slice(&super::V7_VERSION_GROUP_ID.to_le_bytes());
         header.extend_from_slice(&u32::from(branch_id()).to_le_bytes());
         header.extend_from_slice(&0u32.to_le_bytes());
-        header.extend_from_slice(&0u32.to_le_bytes());
         Self {
             header,
             deltas: Vec::new(),
@@ -238,7 +238,7 @@ impl Envelope {
             }
         }
         let mut cursor = Cursor(bytes);
-        let header = cursor.take(20);
+        let header = cursor.take(16);
         let deltas = (0..cursor.compact_size())
             .map(|_| {
                 let (t, v) = (cursor.compact_size(), cursor.compact_size());
@@ -304,7 +304,7 @@ impl Envelope {
 }
 
 /// The transparent effecting payload of one input spending `outpoint` with
-/// `sequence`, and one output.
+/// `sequence`, one output, and a zero lock time.
 fn transparent_effects(outpoint: [u8; 36], sequence: u32) -> Vec<u8> {
     let mut payload = compact_size(1);
     payload.extend_from_slice(&outpoint);
@@ -313,7 +313,16 @@ fn transparent_effects(outpoint: [u8; 36], sequence: u32) -> Vec<u8> {
     payload.extend_from_slice(&5000u64.to_le_bytes());
     payload.extend(compact_size(2));
     payload.extend_from_slice(&[0x51, 0x87]);
+    payload.extend_from_slice(&0u32.to_le_bytes());
     payload
+}
+
+/// Removes the one input of a [`transparent_effects`] payload, and the lock time that
+/// only a bundle with inputs encodes, leaving its output.
+fn drop_input(effects: &mut Vec<u8>) {
+    effects.drain(..41);
+    effects.insert(0, 0);
+    effects.truncate(effects.len() - 4);
 }
 
 /// The transparent authorizing payload of one input with a two-byte scriptSig.

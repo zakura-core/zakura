@@ -9,9 +9,6 @@ use crate::{
     memory::{vec_capacity_bytes, AttributedMemorySize},
 };
 
-/// The largest `blockHeight` a coinbase bundle can carry.
-const MAX_COINBASE_BLOCK_HEIGHT: u32 = 499_999_999;
-
 /// The maximum length of a coinbase bundle's `coinbaseData`.
 pub const MAX_COINBASE_DATA_LEN: usize = 94;
 
@@ -117,7 +114,7 @@ impl MinerPoll {
 /// A violation of the coinbase bundle's encoding rules.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CoinbaseError {
-    /// `blockHeight` is not in `{1 .. 499999999}`.
+    /// `blockHeight` is zero.
     BlockHeightOutOfRange,
     /// `lockboxValue` is greater than `blockSubsidy`.
     LockboxExceedsSubsidy,
@@ -179,7 +176,7 @@ impl CoinbaseBundle {
         coinbase_data: Vec<u8>,
         miner_poll: Option<MinerPoll>,
     ) -> Result<Self, CoinbaseError> {
-        if !(1..=MAX_COINBASE_BLOCK_HEIGHT).contains(&height.0) {
+        if height.0 == 0 {
             return Err(CoinbaseError::BlockHeightOutOfRange);
         }
         if lockbox_value > block_subsidy {

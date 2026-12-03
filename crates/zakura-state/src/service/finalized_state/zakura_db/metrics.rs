@@ -94,13 +94,10 @@ pub(crate) fn value_pool_metrics(value_pool: &ValueBalance<NonNegative>) {
         .set(u64::from(value_pool.ironwood_amount()) as f64);
     metrics::gauge!("state.finalized.value_pool.deferred")
         .set(u64::from(value_pool.deferred_amount()) as f64);
+    metrics::gauge!("state.finalized.value_pool.fdldf")
+        .set(u64::from(value_pool.fdldf_amount()) as f64);
 
     // Total chain supply (sum of all pools)
-    let total_supply = u64::from(value_pool.transparent_amount())
-        + u64::from(value_pool.sprout_amount())
-        + u64::from(value_pool.sapling_amount())
-        + u64::from(value_pool.orchard_amount())
-        + u64::from(value_pool.ironwood_amount())
-        + u64::from(value_pool.deferred_amount());
-    metrics::gauge!("state.finalized.chain_supply.total").set(total_supply as f64);
+    metrics::gauge!("state.finalized.chain_supply.total")
+        .set(u64::from(value_pool.issued_supply()) as f64);
 }

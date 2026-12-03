@@ -509,9 +509,9 @@ pub fn funding_stream_values(
     Ok(results)
 }
 
-/// Returns the block's change to the deferred (lockbox) chain value pool: its
+/// Returns the block's changes to the lockbox chain value pools: its
 /// [`FundingStreamReceiver::Deferred`] funding stream minus any NU6.1 one-time
-/// lockbox disbursement.
+/// lockbox disbursement, and its [`FundingStreamReceiver::Fdldf`] funding stream.
 ///
 /// `nsm_value_balance` is the parent block's NSM value balance, which [`block_subsidy`]
 /// needs at ZIP 234 heights.
@@ -520,16 +520,22 @@ pub fn deferred_pool_balance_change(
     network: &Network,
     nsm_value_balance: Option<Amount<NonNegative>>,
 ) -> Result<DeferredPoolBalanceChange, SubsidyError> {
-    funding_stream_values(
+    let mut funding_streams = funding_stream_values(
         height,
         network,
         block_subsidy(height, network, nsm_value_balance)?,
-    )?
-    .remove(&FundingStreamReceiver::Deferred)
-    .unwrap_or_default()
-    .checked_sub(network.lockbox_disbursement_total_amount(height))
-    .map(DeferredPoolBalanceChange::new)
-    .ok_or(SubsidyError::Underflow)
+    )?;
+    let fdldf = funding_streams
+        .remove(&FundingStreamReceiver::Fdldf)
+        .unwrap_or_default()
+        .constrain()?;
+
+    funding_streams
+        .remove(&FundingStreamReceiver::Deferred)
+        .unwrap_or_default()
+        .checked_sub(network.lockbox_disbursement_total_amount(height))
+        .map(|deferred| DeferredPoolBalanceChange::new(deferred).with_fdldf(fdldf))
+        .ok_or(SubsidyError::Underflow)
 }
 
 /// Block subsidy errors.

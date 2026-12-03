@@ -329,7 +329,10 @@ pub fn subsidy_is_valid(
             .constrain::<NegativeAllowed>()?;
 
         // The FDLDF lockbox share pays no output either, see `miner_fees_are_valid()`.
-        funding_streams.remove(&FundingStreamReceiver::Fdldf);
+        let fdldf_pool_balance_change = funding_streams
+            .remove(&FundingStreamReceiver::Fdldf)
+            .unwrap_or_default()
+            .constrain()?;
 
         // Check the one-time lockbox disbursements in the NU6.1 activation block's coinbase tx
         // according to [ZIP-271] and [ZIP-1016].
@@ -376,7 +379,8 @@ pub fn subsidy_is_valid(
             },
         )?;
 
-        Ok(DeferredPoolBalanceChange::new(deferred_pool_balance_change))
+        Ok(DeferredPoolBalanceChange::new(deferred_pool_balance_change)
+            .with_fdldf(fdldf_pool_balance_change))
     }
 }
 
@@ -416,6 +420,8 @@ pub fn miner_fees_are_valid(
     //
     // https://zips.z.cash/protocol/protocol.pdf#txnconsensus
     //
+    // The FDLDF draft adds `totalFDLDFOutput(height)` beside `totalDeferredOutput(height)`.
+    //
     // The expected lockbox funding stream output of the coinbase transaction is also subtracted
     // from the block subsidy value plus the transaction fees paid by transactions in this block.
     let total_output_value = (transparent_value_balance
@@ -423,7 +429,7 @@ pub fn miner_fees_are_valid(
         - orchard_value_balance
         - ironwood_value_balance
         + expected_deferred_pool_balance_change.value()
-        + expected_fdldf_output(height, network, expected_block_subsidy)?)
+        + expected_deferred_pool_balance_change.fdldf_value())
     .map_err(|_| SubsidyError::Overflow)?;
 
     // NU7 modifies ZIP 236's full-claim rule by excluding the NSM fee contribution.
@@ -447,34 +453,6 @@ pub fn miner_fees_are_valid(
     };
 
     Ok(())
-}
-
-/// Returns `totalFDLDFOutput(height)`, the FDLDF draft's lockbox share, which the coinbase total
-/// output value counts beside `totalDeferredOutput(height)`. It's zero where no FDLDF stream is
-/// active, so those blocks skip computing the funding streams again.
-fn expected_fdldf_output(
-    height: Height,
-    network: &Network,
-    expected_block_subsidy: Amount<NonNegative>,
-) -> Result<Amount<NegativeAllowed>, BlockError> {
-    if network
-        .funding_streams(height)
-        .and_then(|streams| streams.recipient(FundingStreamReceiver::Fdldf))
-        .is_none()
-    {
-        return Ok(Amount::zero());
-    }
-
-    // Can't merge yet: this keeps the miner from claiming the FDLDF share, but no chain value
-    // pool holds it until the next PR adds `FDLDFBalance` with its ZIP 209 checks and a state
-    // migration. Until then, `Block::nsm_value_balance_change` treats the unpooled share as
-    // removed from circulation and credits it to the NSM balance, raising later block rewards.
-    Ok(
-        funding_stream_values(height, network, expected_block_subsidy)?
-            .remove(&FundingStreamReceiver::Fdldf)
-            .unwrap_or_default()
-            .constrain()?,
-    )
 }
 
 /// Returns `Ok(())` if `header.time` is less than or equal to

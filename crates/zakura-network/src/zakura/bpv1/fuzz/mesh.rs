@@ -865,7 +865,8 @@ impl Mesh {
             rate_out: (b & 4 == 0).then(|| (u64::from(b) + 1) * 40_000),
         };
         let peer = self.nodes[peer].id;
-        self.step_table(node, BlockInput::PathObserved { peer, estimate });
+        let estimates = vec![(peer, estimate)];
+        self.step_table(node, BlockInput::PathsObservedBatch { estimates });
     }
 
     /// Ends the connection `a` picks.

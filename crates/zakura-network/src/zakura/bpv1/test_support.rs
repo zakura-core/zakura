@@ -708,9 +708,8 @@ impl MachineMesh {
             if let Some(estimate) = estimate {
                 self.nodes[from].table.step(
                     self.now,
-                    BlockInput::PathObserved {
-                        peer: remote,
-                        estimate,
+                    BlockInput::PathsObservedBatch {
+                        estimates: vec![(remote, estimate)],
                     },
                 );
             }

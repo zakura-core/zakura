@@ -488,12 +488,12 @@ pub enum BlockInput {
         /// no longer deliver, so its flag expects no part (bpv1-89).
         live: bool,
     },
-    /// Path estimate update from `PathSource` (`decision-12`, `bpv1-40`, `bpv1-65`).
-    PathObserved {
-        /// Live peer connection.
-        peer: NodeId,
-        /// Measured path estimate.
-        estimate: PathEstimate,
+    /// Path estimate updates from `PathSource` (`decision-12`, `bpv1-40`,
+    /// `bpv1-65`): one per live peer connection of a path poll. The table
+    /// recomputes its medians once per batch.
+    PathsObservedBatch {
+        /// Live peer connections and their measured path estimates.
+        estimates: Vec<(NodeId, PathEstimate)>,
     },
     /// A delivery-rate sample from `peer`'s answer to one `Want` (decision-21).
     RateSample {
@@ -1986,7 +1986,7 @@ impl BlockTable {
                     self.expect_incoming(now, (peer, session_gen), block_id, &indices);
                 }
             }
-            BlockInput::PathObserved { peer, estimate } => self.paths.observe(peer, estimate),
+            BlockInput::PathsObservedBatch { estimates } => self.paths.observe_batch(estimates),
             BlockInput::RateSample { peer, sample } => {
                 self.paths.record_sample(peer, sample);
             }

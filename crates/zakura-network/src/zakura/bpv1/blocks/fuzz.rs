@@ -327,14 +327,26 @@ pub fn replay_bpv1_block_bytes(bytes: &[u8]) -> BlockReplaySummary {
                 relay: b & 1 != 0,
                 live: true,
             },
-            8 => BlockInput::PathObserved {
-                peer,
-                estimate: PathEstimate {
+            // `b` bit 3 adds a second peer's estimate to the batch, as one
+            // path poll observes every live peer.
+            8 => {
+                let estimate = PathEstimate {
                     min_rtt: (b & 1 == 0).then(|| Duration::from_millis(u64::from(b) + 1)),
                     rate_in: (b & 2 == 0).then(|| (u64::from(a) + 1) * 50_000),
                     rate_out: (b & 4 == 0).then(|| (u64::from(a) + 1) * 50_000),
-                },
-            },
+                };
+                let mut estimates = vec![(peer, estimate)];
+                if b & 8 != 0 && peers[0] != peer {
+                    estimates.push((
+                        peers[0],
+                        PathEstimate {
+                            min_rtt: Some(Duration::from_millis(u64::from(a) + 1)),
+                            ..estimate
+                        },
+                    ));
+                }
+                BlockInput::PathsObservedBatch { estimates }
+            }
             9 => BlockInput::RateSample {
                 peer,
                 sample: RateSample {

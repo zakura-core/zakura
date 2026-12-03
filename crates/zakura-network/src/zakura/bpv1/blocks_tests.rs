@@ -98,13 +98,15 @@ fn admit(
 fn observe(table: &mut BlockTable, now: Instant, peer: NodeId, rtt_ms: u64, rate_in: u64) {
     table.step(
         now,
-        BlockInput::PathObserved {
-            peer,
-            estimate: PathEstimate {
-                min_rtt: Some(Duration::from_millis(rtt_ms)),
-                rate_in: Some(rate_in),
-                rate_out: None,
-            },
+        BlockInput::PathsObservedBatch {
+            estimates: vec![(
+                peer,
+                PathEstimate {
+                    min_rtt: Some(Duration::from_millis(rtt_ms)),
+                    rate_in: Some(rate_in),
+                    rate_out: None,
+                },
+            )],
         },
     );
 }
@@ -1567,13 +1569,15 @@ fn scenario_peer_paths_under_connection_churn() {
         let p = node_id(i);
         table.step(
             now,
-            BlockInput::PathObserved {
-                peer: p,
-                estimate: PathEstimate {
-                    min_rtt: Some(Duration::from_millis(u64::from(i) * 5)),
-                    rate_in: Some(u64::from(i) * 100_000),
-                    rate_out: Some(u64::from(i) * 100_000),
-                },
+            BlockInput::PathsObservedBatch {
+                estimates: vec![(
+                    p,
+                    PathEstimate {
+                        min_rtt: Some(Duration::from_millis(u64::from(i) * 5)),
+                        rate_in: Some(u64::from(i) * 100_000),
+                        rate_out: Some(u64::from(i) * 100_000),
+                    },
+                )],
             },
         );
         live.insert(p);

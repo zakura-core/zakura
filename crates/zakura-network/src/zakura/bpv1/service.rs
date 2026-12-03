@@ -1540,41 +1540,45 @@ async fn run_bpv1_driver(
                 let states = node.collect_peer_states();
                 node.apply_block_input(BlockInput::Tick { peer_states: states });
             }
-            _ = path_interval.tick() => {
-                // Hold `sessions` while updating `table` so `PathObserved` can never
-                // race past a peer's `SessionEnded` cleanup (`bpv1-65`).
-                let steps: Vec<BlockStep> = {
-                    let sessions = node.lock_sessions();
-                    let mut table = node.lock_table();
-                    let now = Instant::now();
-                    let mut out = Vec::new();
-                    for (peer, live) in sessions.iter() {
-                        if let Some(load) = &live.load {
-                            let estimate = conn_load_to_path_estimate(&load.borrow());
-                            // New round trips change the grace.
-                            out.push(step_block_table(
-                                &mut table,
-                                &*node.fallback,
-                                now,
-                                BlockInput::PathObserved {
-                                    peer: *peer,
-                                    estimate,
-                                },
-                            ));
-                        }
-                    }
-                    metrics::gauge!("zakura.p2p.bpv1.path.entries")
-                        .set(table.paths().len() as f64);
-                    metrics::gauge!("zakura.p2p.bpv1.path.unmeasured_peers")
-                        .set(table.paths().unmeasured_pull_peers() as f64);
-                    out
-                };
-                for step in steps {
-                    node.dispatch_block_step(step);
-                }
-            }
+            _ = path_interval.tick() => run_path_tick(&node),
         }
     }
+}
+
+/// Feeds every live peer's path estimate to the table in one batch, which
+/// recomputes the path medians once.
+///
+/// The tick reads the estimates under `sessions` alone and steps the table
+/// after releasing it. A session leaves `sessions` before it queues its
+/// `SessionEnded`, and only this driver runs `SessionEnded`, so the table
+/// takes the batch before the end of any session the batch saw (`bpv1-65`).
+fn run_path_tick(node: &Arc<SharedNode>) {
+    let started = Instant::now();
+    let estimates: Vec<(NodeId, PathEstimate)> = node
+        .lock_sessions()
+        .iter()
+        .filter_map(|(peer, live)| {
+            let load = live.load.as_ref()?.borrow();
+            Some((*peer, conn_load_to_path_estimate(&load)))
+        })
+        .collect();
+    // New round trips change the grace.
+    let step = {
+        let mut table = node.lock_table();
+        let step = step_block_table(
+            &mut table,
+            &*node.fallback,
+            Instant::now(),
+            BlockInput::PathsObservedBatch { estimates },
+        );
+        metrics::gauge!("zakura.p2p.bpv1.path.entries").set(table.paths().len() as f64);
+        metrics::gauge!("zakura.p2p.bpv1.path.unmeasured_peers")
+            .set(table.paths().unmeasured_pull_peers() as f64);
+        step
+    };
+    node.dispatch_block_step(step);
+    metrics::histogram!("zakura.p2p.bpv1.driver.path_tick_seconds")
+        .record(started.elapsed().as_secs_f64());
 }
 
 // ============================================================================

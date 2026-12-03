@@ -69,6 +69,10 @@ const FINALITY_WITNESS_LIMIT: usize = 2 * FINALITY_HISTORY_LIMIT + 1_000;
 const TOMBSTONE_LIMIT: usize = 65_536;
 const RECONSTRUCTION_PROGRESS_KEY: &[u8] = b"reconstruction-progress-v1";
 const RETAINED_PATH_LEASE_IDLE: Duration = Duration::from_secs(30);
+/// Most cached continuations one peer keeps, one for each of the two header sync
+/// subscriptions a session may hold at once. With one per peer, two subscriptions
+/// taking turns displace each other, and every page walks the ancestry again.
+const MAX_PEER_CONTINUATIONS: usize = 2;
 
 #[cfg(test)]
 thread_local! {
@@ -985,7 +989,7 @@ struct RetainedPathLeaseRegistry {
     general_capacity: Option<ServingCapacitySignal>,
     fallback_capacity: Option<ServingCapacitySignal>,
     // Idle hash indexes hold no serving capacity, retention roots, or disk snapshots.
-    continuations: HashMap<SourceId, CanonicalHeaderPathCursor>,
+    continuations: Vec<CanonicalHeaderPathCursor>,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -1041,7 +1045,9 @@ struct CanonicalHeaderPathCursor {
 }
 
 impl CanonicalHeaderPathCursor {
-    fn lease(&self) -> RetainedPathLease {
+    /// The lease this cursor backs, reporting the retained headers its
+    /// acquisition `walked`.
+    fn lease(&self, walked: u32) -> RetainedPathLease {
         RetainedPathLease {
             lease_id: self.lease_id,
             peer: self.peer,
@@ -1050,6 +1056,7 @@ impl CanonicalHeaderPathCursor {
             common_ancestor: self.common_ancestor,
             scope: self.scope,
             idle_deadline: self.idle_deadline,
+            walked,
         }
     }
 }
@@ -1064,6 +1071,8 @@ struct RetainedPathLeaseSpec {
     position: CanonicalHeaderPathPosition,
     retained_path: Arc<[block::Hash]>,
     capacity: RetainedPathCapacity,
+    /// Retained headers the acquisition walked; see [`RetainedPathLease::walked`].
+    walked: u32,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -1325,7 +1334,7 @@ impl RetainedPathLeaseRegistry {
             idle_deadline: now + RETAINED_PATH_LEASE_IDLE,
             capacity: spec.capacity,
         };
-        let lease = cursor.lease();
+        let lease = cursor.lease(spec.walked);
         self.by_peer.insert(spec.peer, cursor);
         RetainedPathLeaseOutcome::Acquired(Box::new(lease))
     }
@@ -1377,18 +1386,27 @@ impl RetainedPathLeaseRegistry {
             .remove_peer(peer)
             .expect("the completed lease was checked above");
         if cursor.position != CanonicalHeaderPathPosition::Complete {
-            // Bound cached indexes separately from active leases. Eviction only requires
-            // a later requester to reconstruct its path, so idle peers cannot veto it.
-            if self.continuations.len() >= MAX_RETAINED_PATH_LEASES {
+            // Bound cached indexes separately from active leases, and per peer. Eviction
+            // only requires a later requester to reconstruct its path, so idle peers
+            // cannot veto it.
+            let peer_full = self
+                .continuations
+                .iter()
+                .filter(|cached| cached.peer == peer)
+                .count()
+                >= MAX_PEER_CONTINUATIONS;
+            if peer_full || self.continuations.len() >= MAX_RETAINED_PATH_LEASES {
                 let oldest = self
                     .continuations
                     .iter()
-                    .min_by_key(|(_, cursor)| cursor.lease_id)
-                    .map(|(peer, _)| *peer)
+                    .enumerate()
+                    .filter(|(_, cached)| !peer_full || cached.peer == peer)
+                    .min_by_key(|(_, cached)| cached.lease_id)
+                    .map(|(index, _)| index)
                     .expect("a full continuation cache is nonempty");
-                self.continuations.remove(&oldest);
+                self.continuations.swap_remove(oldest);
             }
-            self.continuations.insert(peer, cursor);
+            self.continuations.push(cursor);
         }
         true
     }
@@ -2258,7 +2276,9 @@ impl HeaderChainReader {
                 .finalized_frontier(spec.target.hash)?
                 != Some(spec.target)
         {
-            return Ok(RetainedPathLeaseOutcome::TargetNotRetained);
+            return Ok(RetainedPathLeaseOutcome::TargetNotRetained {
+                walked: spec.walked,
+            });
         }
         // Hash ancestry is immutable, but retention can evict this path before the page read.
         // Serving cursors never protect peer-selected forks from local retention policy.
@@ -2331,20 +2351,31 @@ impl HeaderChainReader {
         {
             return Ok(RetainedPathLeaseOutcome::Busy);
         }
-        let continuation = self
-            .leases
-            .lock()
-            .map_err(|_| HeaderChainStoreError::WriterPoisoned)?
-            .continuations
-            .remove(&peer);
+        // A miss leaves the peer's other cursors for its other subscription.
+        let continuation = {
+            let mut leases = self
+                .leases
+                .lock()
+                .map_err(|_| HeaderChainStoreError::WriterPoisoned)?;
+            leases
+                .continuations
+                .iter()
+                .enumerate()
+                .filter(|(_, cursor)| {
+                    cursor.peer == peer
+                        && cursor.session_id == session_id
+                        && cursor.target.hash == target_tip_hash
+                        && locator_hashes == [cursor.last_frontier.hash]
+                })
+                .min_by_key(|(_, cursor)| cursor.lease_id)
+                .map(|(index, _)| index)
+                .map(|index| leases.continuations.swap_remove(index))
+        };
         if let Some(cursor) = continuation.filter(|cursor| {
-            cursor.session_id == session_id
-                && cursor.target.hash == target_tip_hash
-                && locator_hashes == [cursor.last_frontier.hash]
-                // A continuation cannot extend the range that its admitted class permits.
-                && (capacity == RetainedPathCapacity::General
-                    || RetainedPathCapacity::for_range(cursor.last_frontier, cursor.target)
-                        == RetainedPathCapacity::Bounded)
+            // A continuation cannot extend the range that its admitted class permits.
+            capacity == RetainedPathCapacity::General
+                || RetainedPathCapacity::for_range(cursor.last_frontier, cursor.target)
+                    == RetainedPathCapacity::Bounded
         }) {
             return self.commit_path_lease(
                 reservation,
@@ -2357,6 +2388,7 @@ impl HeaderChainReader {
                     position: cursor.position,
                     retained_path: cursor.retained_path,
                     capacity,
+                    walked: 0,
                 },
             );
         }
@@ -2370,8 +2402,8 @@ impl HeaderChainReader {
                     .then_some(crate::constants::MAX_HEADER_SYNC_HEIGHT_RANGE),
             )? {
                 serving_snapshot::RetainedAncestry::Path(path) => path,
-                serving_snapshot::RetainedAncestry::Pruned => {
-                    return Ok(RetainedPathLeaseOutcome::HistoryPruned)
+                serving_snapshot::RetainedAncestry::Pruned { walked } => {
+                    return Ok(RetainedPathLeaseOutcome::HistoryPruned { walked })
                 }
                 serving_snapshot::RetainedAncestry::BeyondReserve => {
                     return reservation.reject_beyond_reserve()
@@ -2379,11 +2411,12 @@ impl HeaderChainReader {
             },
             None => Vec::new(),
         };
+        let walked = serving_snapshot::walked(&path);
         let target = match path.first().copied() {
             Some(target) => target,
             None => match read.finalized_frontier(target_tip_hash)? {
                 Some(target) if target.height < snapshot.frontiers.finalized.height => target,
-                _ => return Ok(RetainedPathLeaseOutcome::TargetNotRetained),
+                _ => return Ok(RetainedPathLeaseOutcome::TargetNotRetained { walked }),
             },
         };
         path.reverse();
@@ -2410,7 +2443,7 @@ impl HeaderChainReader {
             }
         }
         let Some(common_ancestor) = common_ancestor else {
-            return Ok(RetainedPathLeaseOutcome::NoLocatorIntersection);
+            return Ok(RetainedPathLeaseOutcome::NoLocatorIntersection { walked });
         };
         if capacity == RetainedPathCapacity::Bounded
             && RetainedPathCapacity::for_range(common_ancestor, target)
@@ -2448,6 +2481,7 @@ impl HeaderChainReader {
                 position,
                 retained_path,
                 capacity,
+                walked,
             },
         )
     }

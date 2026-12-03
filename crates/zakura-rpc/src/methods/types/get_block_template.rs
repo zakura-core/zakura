@@ -630,9 +630,7 @@ impl BlockTemplateResponse {
                         proposer.as_ref(),
                         chain_info.chain_history_root,
                         height,
-                        mempool_txs
-                            .iter()
-                            .map(|tx| tx.transaction.transaction().as_ref()),
+                        &mempool_txs,
                     )
                 });
                 // ZIP 234 derives the subsidy from the money reserve after the parent, which
@@ -733,21 +731,30 @@ pub(crate) struct PrecomputedCoinbase {
 ///
 /// Returns `None` when the parent has no light-client root, a transaction does not
 /// serialize, or `proposer` declines.
-pub(crate) fn bpv1_template_commitment<'a>(
+pub(crate) fn bpv1_template_commitment(
     proposer: &dyn zakura_node_services::bpv1_proposer::Bpv1ProposerHook,
     light_client_root: Option<block::ChainHistoryMmrRootHash>,
     height: block::Height,
-    body: impl ExactSizeIterator<Item = &'a zakura_chain::transaction::Transaction>,
+    body: &[VerifiedUnminedTx],
 ) -> Option<[u8; zakura_node_services::bpv1_proposer::BPV1_COMMITMENT_NULL_DATA_LEN]> {
     use zakura_chain::serialization::ZcashSerialize;
 
     let light_client_root: [u8; 32] = light_client_root?.into();
-    let tx_count = u32::try_from(body.len().saturating_add(1)).ok()?;
+    let mut after_coinbase = Vec::with_capacity(body.len());
     let mut body_after_coinbase = Vec::new();
     for tx in body {
-        tx.zcash_serialize(&mut body_after_coinbase).ok()?;
+        after_coinbase.push(tx.transaction.id());
+        tx.transaction
+            .transaction()
+            .zcash_serialize(&mut body_after_coinbase)
+            .ok()?;
     }
-    proposer.prepare_template_commitment(light_client_root, height, tx_count, &body_after_coinbase)
+    proposer.prepare_template_commitment(
+        light_client_root,
+        height,
+        &after_coinbase,
+        &body_after_coinbase,
+    )
 }
 
 fn new_work_id() -> String {

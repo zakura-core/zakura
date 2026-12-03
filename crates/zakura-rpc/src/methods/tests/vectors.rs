@@ -5422,6 +5422,7 @@ async fn ordinary_submission_without_optimistic_relay_still_validates_and_releas
                     candidate,
                     std::time::Instant::now(),
                     MinedBlockSubmission::FullBlock,
+                    None,
                 )
                 .await
             }
@@ -5523,6 +5524,7 @@ async fn completed_mined_verification_precedes_admission() {
                 candidate.clone(),
                 std::time::Instant::now(),
                 MinedBlockSubmission::CompactHeader,
+                None,
             )
             .await
             .expect("the RPC returns its verification response")
@@ -6485,6 +6487,7 @@ async fn prepared_server_template_registers_its_rpc_work_id() {
         cache
             .resolve(template.work_id(), *candidate.header)
             .expect("successful preparation registers the RPC alias")
+            .block
             .as_ref(),
         &candidate
     );

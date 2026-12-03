@@ -6,7 +6,10 @@ use std::sync::{
 };
 
 use tokio::time::{Duration, Instant};
-use zakura_chain::{block::Block, serialization::ZcashDeserializeInto};
+use zakura_chain::{
+    block::Block,
+    serialization::{ZcashDeserializeInto, ZcashSerialize},
+};
 use zakura_state::{KnownBlock, ReadRequest, ReadResponse};
 
 use crate::methods::{
@@ -303,7 +306,7 @@ async fn trusted_rpc_publishes_to_bpv1_only_after_commit() {
             &self,
             _light_client_root: [u8; 32],
             _height: Height,
-            _tx_count: u32,
+            _after_coinbase: &[zakura_chain::transaction::UnminedTxId],
             _body_after_coinbase: &[u8],
         ) -> Option<[u8; BPV1_COMMITMENT_NULL_DATA_LEN]> {
             None
@@ -403,6 +406,8 @@ async fn trusted_rpc_publishes_to_bpv1_only_after_commit() {
 enum Bpv1Call {
     /// `publish_solved_block`, and whether the early announcement was already queued.
     Publish { announced_first: bool },
+    /// The proposer received the exact serialized server transactions.
+    PreparedServer,
     /// `retire_failed_block`.
     Retire,
 }
@@ -421,7 +426,7 @@ impl zakura_node_services::bpv1_proposer::Bpv1ProposerHook for RecordingBpv1Prop
         &self,
         _light_client_root: [u8; 32],
         _height: zakura_chain::block::Height,
-        _tx_count: u32,
+        _after_coinbase: &[zakura_chain::transaction::UnminedTxId],
         _body_after_coinbase: &[u8],
     ) -> Option<[u8; zakura_node_services::bpv1_proposer::BPV1_COMMITMENT_NULL_DATA_LEN]> {
         None
@@ -447,6 +452,17 @@ impl zakura_node_services::bpv1_proposer::Bpv1ProposerHook for RecordingBpv1Prop
         true
     }
 
+    fn publish_prepared_server_block(
+        &self,
+        block: Arc<Block>,
+        height: zakura_chain::block::Height,
+        bytes: &[u8],
+    ) -> bool {
+        assert_eq!(bytes, block.transactions.zcash_serialize_to_vec().unwrap());
+        self.calls.lock().unwrap().push(Bpv1Call::PreparedServer);
+        self.publish_solved_block(block, height)
+    }
+
     fn retire_failed_block(&self, _hash: zakura_chain::block::Hash) {
         self.calls.lock().unwrap().push(Bpv1Call::Retire);
     }
@@ -455,6 +471,7 @@ impl zakura_node_services::bpv1_proposer::Bpv1ProposerHook for RecordingBpv1Prop
 /// Submits a mined block whose state admission authorizes early relay, then
 /// answers its commit with `verdict`. Returns the BPv1 hook calls.
 async fn bpv1_calls_after_admission(
+    prepared_server: bool,
     verdict: fn(zakura_chain::block::Hash) -> Result<zakura_chain::block::Hash, tower::BoxError>,
 ) -> Vec<Bpv1Call> {
     let block: Arc<Block> = zakura_test::vectors::BLOCK_MAINNET_GENESIS_BYTES
@@ -482,7 +499,11 @@ async fn bpv1_calls_after_admission(
         height: block.coinbase_height().unwrap(),
         size: 0,
         submitted_at: std::time::Instant::now(),
-        method: MinedBlockSubmission::FullBlock,
+        method: if prepared_server {
+            MinedBlockSubmission::CompactHeader
+        } else {
+            MinedBlockSubmission::FullBlock
+        },
         reservation: MinedSubmissions::default().reserve(hash).unwrap(),
     }
     .spawn(
@@ -491,6 +512,8 @@ async fn bpv1_calls_after_admission(
         RelayPolicy::AfterStateAdmission {
             pending_blocks: PendingBlockRegistry::default(),
             optimistic_block_inventory: true,
+            server_transaction_bytes: prepared_server
+                .then(|| block.transactions.zcash_serialize_to_vec().unwrap().into()),
             bpv1_proposer: Some(bpv1.clone()),
         },
         |_| (),
@@ -511,17 +534,19 @@ async fn bpv1_publishes_after_the_early_announcement_and_retires_a_failed_commit
         announced_first: true,
     };
     assert_eq!(
-        bpv1_calls_after_admission(|_| Err("the write queue rejected the block".into())).await,
+        bpv1_calls_after_admission(true, |_| Err("the write queue rejected the block".into()))
+            .await,
         [
+            Bpv1Call::PreparedServer,
             Bpv1Call::Publish {
                 announced_first: true
             },
             Bpv1Call::Retire
         ],
     );
-    assert_eq!(bpv1_calls_after_admission(Ok).await, [published]);
+    assert_eq!(bpv1_calls_after_admission(false, Ok).await, [published]);
     assert_eq!(
-        bpv1_calls_after_admission(|hash| Err(tower::BoxError::from(
+        bpv1_calls_after_admission(false, |hash| Err(tower::BoxError::from(
             zakura_consensus::RouterError::from(zakura_consensus::VerifyBlockError::from(
                 zakura_consensus::BlockError::AlreadyInChain(hash, KnownBlock::BestChain),
             )),

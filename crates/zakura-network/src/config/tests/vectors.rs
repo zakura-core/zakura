@@ -1342,14 +1342,14 @@ fn zakura_peer_memory_budget_at_load_leaves_out_tx_relay() {
     let _init_guard = zakura_test::init();
 
     // One 256 MiB socket queue, 32 handshakes of 64 MiB, and Mainnet's floor
-    // of 17 connections of 142,599,875 bytes, which is 16 with `tx-relay`'s
-    // 4,259,840 bytes added to each.
+    // of 17 connections of 131,620,567 bytes with BPv1's shares, which is 16
+    // with `tx-relay`'s 4,259,840 bytes added to each.
     let config: Config = toml::from_str(
         r#"
         p2p_stack = "dual"
 
         [zakura]
-        peer_memory_budget_bytes = 4840116979
+        peer_memory_budget_bytes = 4653468743
         "#,
     )
     .expect("the budget funds the floor without tx-relay");
@@ -1387,12 +1387,12 @@ fn zakura_peer_memory_budget_lowers_or_refuses_at_load() {
         r#"
         [zakura]
         max_connections = 256
-        peer_memory_budget_bytes = 40012006144
+        peer_memory_budget_bytes = 37201303296
         "#,
     )
     .unwrap();
     // One 256 MiB socket queue, 32 handshakes of 64 MiB, and 256 admitted
-    // connections of 146,859,715 bytes.
+    // connections of 135,880,407 bytes.
     assert_eq!(
         config.zakura.budgeted_max_connections(&config.network),
         Ok(256)

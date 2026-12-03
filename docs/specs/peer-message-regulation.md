@@ -189,8 +189,7 @@ Cadence MUST run before expensive verification, sampling, or handler work. Stale
 unchanged messages MUST count toward cadence.
 
 - The sender MUST obey the declared minimum interval, including across configurable refreshes.
-  It MAY send one initial message where the message rules permit it, and earlier messages only
-  where a message rule says so, as block-sync `Status` does for a new tip.
+  It MAY send one initial message where the message rules permit it.
 - Receiver capacity MUST tolerate the allowed initial send, jitter, coalescing, and buffered
   arrivals after transport stalls or intentional read pauses.
 - A sender rate below half the receiver refill rate does not by itself prove burst tolerance.
@@ -680,6 +679,19 @@ work before yielding to other runnable work. Grant processing MUST NOT allocate 
 of response jobs. Credit authorizes future responses; it does not allocate executing workers.
 The implementation MUST preserve control progress while response output is blocked.
 
+Before its first page, an `Open` walks the initial target's ancestry down to the nearest locator.
+After the subscription reaches its target, its first following page walks again, from the selected
+tip down to the target. A page pays for itself in output bytes, but a walk deeper than its page does
+not. The publisher MAY meter `Open` walks per connection and hold an `Open` until the meter allows
+it. A near-tip `Open` without auxiliary records costs about as much as a small page: its first page
+reaches the initial target within a few headers, and the selected tip is within as many headers
+above the target. The meter SHOULD NOT hold a subscriber that opens a new subscription a few headers
+behind each new tip.
+
+Zakura charges an `Open` one walk token when its first page job starts, and returns it when that
+first page reaches the target within 16 headers, the selected tip is at most 16 headers above the
+target, and the `Open` asks for no auxiliary records.
+
 `Open` MUST carry `1..=13` unique locator hashes. Its acknowledged cursor MUST be the start
 cursor. It MUST add nonzero header and byte credit. The byte credit MUST fit the fixed response
 fields and one entry under the selected schema. The subscriber MUST select the target from a
@@ -945,27 +957,23 @@ there.
   - `max_response_bytes` = 1..=33,554,432
   - exact consumption
 - **Cadence**
-  - capacity = 22
-  - refill = 1 message / 15 seconds
+  - capacity = 602
+  - refill = 2 messages/s
   - on_empty = record and forward (exhaustion is not a violation)
 
-The sender MUST send at most one `Status` every 30 seconds, including range corrections, with one
-exception. A `Status` that announces a new tip, meaning a higher `servable_high`, MAY follow the
-previous `Status` after one second. A different `tip_hash` at the same height is not a new tip:
-receivers do not act on it, so it keeps the 30-second interval. It MAY do so only
-while the sender's own copy of the receiver's bucket, charged one token for every `Status` it
-queues, holds more than half the capacity. Range corrections, such as a pruned low end or a lower
-tip, keep the 30-second interval. It MAY send one immediate `Status` when the connection opens. The
-handler MUST retain bounded latest-status state and SHOULD suppress redundant candidate-selection
-work without requiring a separate relevance snapshot.
+The sender MUST NOT send two `Status` messages less than one second apart. A `Status` that
+announces a new tip, meaning a higher `servable_high`, MAY follow the previous `Status` after one
+second. Any other `Status` MUST wait at least 30 seconds after the previous one. That covers range
+corrections, such as a pruned low end or a lower tip, and a different `tip_hash` at the same
+height, which receivers do not act on. It MAY send one immediate `Status` when the connection
+opens. The handler MUST retain bounded latest-status state and SHOULD suppress redundant
+candidate-selection work without requiring a separate relevance snapshot.
 
-The receiver capacity allows 20 messages buffered over the maximum ten-minute transport outage at
-the 30-second interval, plus the initial message and one message of jitter. Early tip sends leave
-at least 11 tokens in the sender's copy, so at most 11 go out back to back one second apart, and
-later ones follow the 15-second refill. The sender spends tokens when it queues a `Status`, not
-when the receiver reads it, so a transport stall that buffers early sends can still deliver more
-than the capacity at once. The receiver records that exhaustion and does not treat it as a
-violation.
+This is header sync's `Status` cadence, so at any block pace the latest tip may go out within a
+second of the previous `Status`. Heights that arrive closer together share one `Status`, and a full
+outbound queue can delay it. The receiver capacity allows 600 messages buffered over the maximum
+ten-minute transport outage at the one-second interval, plus the initial message and one message
+of jitter. The refill runs at twice the sender rate.
 
 #### `GetBlocks` — Request, discriminator 2
 
@@ -1191,11 +1199,8 @@ charge.
   - per-connection receive and output shares: 4 MiB for the data stream and 64 KiB for the state
     stream, both provisional
 
-While a peer has a live `tx-relay` session, the legacy adapter leaves that peer's transactions to
-it. It drops the peer's transaction id adverts, answers its transaction and mempool requests as
-missing or empty, and neither advertises nor requests transactions from it. Block traffic is
-unchanged. A session counts as live once `tx-relay` holds a view of the pool, and stops when the
-session ends or the pool stops.
+`tx-relay` is the only path that moves transactions between Zakura peers. A session counts as
+live once `tx-relay` holds a view of the pool, and stops when the session ends or the pool stops.
 
 ### Block sync successor (planned)
 

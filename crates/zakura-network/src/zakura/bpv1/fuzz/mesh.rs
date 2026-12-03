@@ -88,7 +88,7 @@ use crate::zakura::{
         profile::{Coding, Profile},
         proposer::{
             compute_body_identity, PreparedCommitment, ProposerConfig, ProposerInput,
-            ProposerOutput, ProposerState, TemplateId,
+            ProposerOutput, ProposerState, TemplateId, TemplatePaths,
         },
         route::{
             admitted_input, charge_part, held_parts, pull_state, refused_grant, route_block_output,
@@ -686,7 +686,11 @@ impl Mesh {
                 let planned = &self.planned[block];
                 let encoded = encode_body(&self.profile, &planned.body, planned.tx_count)
                     .expect("a planned body fits both profiles");
-                self.step_proposer(ProposerInput::EncodeDone { work_id, encoded });
+                self.step_proposer(ProposerInput::EncodeDone {
+                    work_id,
+                    encoded,
+                    paths: TemplatePaths::default(),
+                });
             }
         }
     }
@@ -1522,6 +1526,10 @@ impl Mesh {
                 admitted.block_id
             ),
             BlockOutput::PublishRetire { block_id, .. } => n.retired.push(*block_id),
+            BlockOutput::AdmitHeader { block_id, .. } => assert!(
+                n.claimed.contains(block_id),
+                "{MESH}: 06 §6 node {node} admitted a header before its body claim"
+            ),
             BlockOutput::ClaimBody { block_id, .. } => {
                 if !n.claimed.contains(block_id) {
                     n.claimed.push(*block_id);

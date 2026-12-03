@@ -40,8 +40,6 @@ struct BlockDownloadState {
     first: Option<FirstDispatch>,
     hedge: HedgeDispatch,
     satisfied: bool,
-    legacy_timed_out: bool,
-    legacy_written_before_timeout: bool,
 }
 
 #[derive(Debug, Default, Eq, PartialEq)]
@@ -114,10 +112,6 @@ impl BlockHedge {
         self.state().satisfied = true;
     }
 
-    pub(crate) fn is_satisfied(&self) -> bool {
-        self.state().satisfied
-    }
-
     pub(crate) fn first_dispatch(&self) -> Option<FirstDispatch> {
         self.state().first
     }
@@ -125,21 +119,6 @@ impl BlockHedge {
     /// When the window for dispatching a second request ends, unless it is closed sooner.
     pub(crate) fn window_end(&self) -> Instant {
         self.started + Self::WINDOW
-    }
-
-    /// Publish the dual-stack deadline before the legacy future is dropped.
-    pub(crate) fn legacy_timeout(&self) {
-        self.state().legacy_timed_out = true;
-    }
-
-    pub(crate) fn legacy_request_written(&self) {
-        let mut state = self.state();
-        state.legacy_written_before_timeout = !state.legacy_timed_out;
-    }
-
-    pub(crate) fn timed_out_after_write(&self) -> bool {
-        let state = self.state();
-        state.legacy_timed_out && state.legacy_written_before_timeout
     }
 
     /// Commit a primary or fallback to its selected peer, ordered against a winning reply.
@@ -151,9 +130,6 @@ impl BlockHedge {
         dispatch: impl FnOnce() -> T,
     ) -> Result<T, crate::BoxError> {
         let mut state = self.state();
-        if peer.is_some() && state.legacy_timed_out {
-            return Err("legacy block request expired".into());
-        }
         if state.satisfied {
             return Err("block already delivered".into());
         }

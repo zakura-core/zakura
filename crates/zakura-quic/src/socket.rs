@@ -29,7 +29,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use zakura_rt::sync::atomic::AtomicU8;
 use zakura_rt::sync::{
     atomic::{AtomicBool, Ordering},
-    watch, Mutex, PoisonError,
+    watch, Mutex, Notify, PoisonError,
 };
 
 /// Receive buffer size: the largest UDP payload, and the largest batch GRO
@@ -575,16 +575,54 @@ struct Caps {
     mtud: bool,
 }
 
+/// A shared handle to the current socket whose last drop wakes
+/// [`SocketCell::replace`] right after closing the socket (SOCK-9).
+#[derive(Debug)]
+pub(crate) struct SocketHandle<S> {
+    io: Option<S>,
+    released: Arc<Notify>,
+}
+
+impl<S> SocketHandle<S> {
+    fn new(io: S) -> (Arc<Self>, Arc<Notify>) {
+        let released = Arc::new(Notify::new());
+        let handle = Arc::new(Self {
+            io: Some(io),
+            released: Arc::clone(&released),
+        });
+        (handle, released)
+    }
+}
+
+impl<S> std::ops::Deref for SocketHandle<S> {
+    type Target = S;
+
+    fn deref(&self) -> &S {
+        self.io
+            .as_ref()
+            .expect("a live SocketHandle always holds its socket")
+    }
+}
+
+impl<S> Drop for SocketHandle<S> {
+    fn drop(&mut self) {
+        // Close the underlying socket before waking `SocketCell::replace` so
+        // the port is unbound before the replacement binds it again.
+        self.io.take();
+        self.released.notify_one();
+    }
+}
+
 /// Holds a socket's current [`UdpIo`] and lets the endpoint swap it after a
 /// fatal error (SOCK-9). The replacement comes from the endpoint's
 /// [`SocketFactory`], so an injected socket's cell never reaches the OS.
 ///
-/// Connection tasks send through [`SocketCell::get`] and never keep the
-/// socket across a generation change, so a rebind can close the old socket
-/// before it binds the same address again.
+/// Connection tasks cache the socket handle and refresh or drop it on every
+/// generation change, so a rebind can close the old socket before it binds
+/// the same address again without locking the cell on every transmit.
 #[derive(Debug)]
 pub(crate) struct SocketCell<S> {
-    current: Mutex<Option<Arc<S>>>,
+    current: Mutex<Option<(Arc<SocketHandle<S>>, Arc<Notify>)>>,
     generation: watch::Sender<u64>,
 }
 
@@ -592,17 +630,18 @@ impl<S: UdpIo> SocketCell<S> {
     /// A cell that holds `io`.
     pub(crate) fn new(io: S) -> Self {
         Self {
-            current: Mutex::new(Some(Arc::new(io))),
+            current: Mutex::new(Some(SocketHandle::new(io))),
             generation: watch::Sender::new(0),
         }
     }
 
     /// The current socket, or `None` while a rebind runs.
-    pub(crate) fn get(&self) -> Option<Arc<S>> {
+    pub(crate) fn get(&self) -> Option<Arc<SocketHandle<S>>> {
         self.current
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+            .as_ref()
+            .map(|(handle, _)| Arc::clone(handle))
     }
 
     /// Closes the socket for good once its last in-flight user lets go.
@@ -628,18 +667,15 @@ impl<S: UdpIo> SocketCell<S> {
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         self.generation.send_modify(|generation| *generation += 1);
-        if let Some(old) = old {
+        if let Some((old, released)) = old {
             let weak = zakura_rt::sync::downgrade(&old);
             drop(old);
-            for _ in 0..1000 {
-                if weak.strong_count() == 0 {
-                    break;
-                }
-                zakura_rt::time::sleep(Duration::from_millis(1)).await;
+            if weak.strong_count() > 0 {
+                let _ = zakura_rt::time::timeout(Duration::from_secs(1), released.notified()).await;
             }
         }
         let io = rebind()?;
-        *self.current.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(io));
+        *self.current.lock().unwrap_or_else(PoisonError::into_inner) = Some(SocketHandle::new(io));
         self.generation.send_modify(|generation| *generation += 1);
         Ok(())
     }

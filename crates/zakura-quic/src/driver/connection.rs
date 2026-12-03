@@ -31,7 +31,7 @@ use crate::{
     endpoint::ConnectionSlot,
     error::{ReadError, WriteError},
     key::NodeId,
-    socket::{SocketCell, UdpIo},
+    socket::{SocketCell, SocketHandle, UdpIo},
     sys::canonical_ip,
     tls,
 };
@@ -199,6 +199,8 @@ struct ConnTask<S: UdpIo> {
     shared: Arc<ConnShared>,
     to_endpoint: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
     socket: Arc<SocketCell<S>>,
+    socket_generation: watch::Receiver<u64>,
+    cached_socket: Option<Arc<SocketHandle<S>>>,
     probe: Arc<CongestionProbe>,
     hooks: Arc<Hooks>,
     admitted: SocketAddr,
@@ -294,7 +296,8 @@ pub(crate) async fn run<S: UdpIo>(params: ConnTaskParams<S>) {
         limits,
         slot,
     } = params;
-    let mut socket_generation = socket.subscribe();
+    let socket_generation = socket.subscribe();
+    let cached_socket = socket.get();
     let credit = shared.clone();
     let mut task = ConnTask {
         handle,
@@ -302,6 +305,8 @@ pub(crate) async fn run<S: UdpIo>(params: ConnTaskParams<S>) {
         shared,
         to_endpoint,
         socket,
+        socket_generation,
+        cached_socket,
         probe,
         hooks,
         admitted,
@@ -409,11 +414,16 @@ pub(crate) async fn run<S: UdpIo>(params: ConnTaskParams<S>) {
             .blocked
             .as_ref()
             .filter(|(tx, _)| task.may_send(tx.size))
-            .and_then(|_| task.socket.get());
+            .is_some()
+            .then(|| {
+                task.refresh_socket();
+                task.cached_socket.clone()
+            })
+            .flatten();
         let more_to_send = task.more_to_send;
 
         // Local inputs come before the datagram queue: they are bounded (one
-        // read in flight and 64 KiB of write-ahead per stream) and wait on
+        // read in flight and 256 KiB of write-ahead per stream) and wait on
         // network progress themselves, while a peer can keep the queue full.
         // Datagrams first would let a flood starve close, limits, shutdown
         // and the PATH-3 check.
@@ -458,7 +468,9 @@ pub(crate) async fn run<S: UdpIo>(params: ConnTaskParams<S>) {
                 // SOCK-12: forget the local address so the kernel picks one.
                 task.conn.local_address_changed();
             }
-            Ok(()) = socket_generation.changed() => {}
+            Ok(()) = task.socket_generation.changed() => {
+                task.cached_socket = task.socket.get();
+            }
             // The next drive adds the released credit back, at once or by
             // `credit_flush_at` (API-10).
             () = credit.credit_released() => {}
@@ -676,9 +688,17 @@ impl<S: UdpIo> ConnTask<S> {
         self.load_stale = true;
     }
 
+    fn refresh_socket(&mut self) {
+        if self.socket_generation.has_changed().unwrap_or(true) {
+            let _ = self.socket_generation.borrow_and_update();
+            self.cached_socket = self.socket.get();
+        }
+    }
+
     fn transmit(&mut self) {
         self.more_to_send = false;
-        let Some(io) = self.socket.get() else {
+        self.refresh_socket();
+        let Some(io) = self.cached_socket.take() else {
             // A rebind is in progress (SOCK-9): drop what quinn-proto
             // produces; it counts as loss and gets retransmitted.
             self.blocked = None;
@@ -691,6 +711,14 @@ impl<S: UdpIo> ConnTask<S> {
             }
             return;
         };
+        self.transmit_with(&io);
+        // Drop immediately if a SOCK-9 rebind started while we were sending.
+        if !self.socket_generation.has_changed().unwrap_or(true) {
+            self.cached_socket = Some(io);
+        }
+    }
+
+    fn transmit_with(&mut self, io: &S) {
         if self
             .blocked
             .as_ref()
@@ -1549,6 +1577,8 @@ mod tests {
         let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         udp.set_nonblocking(true).unwrap();
         let socket = Arc::new(SocketCell::new(TokioUdpIo::new(udp, false).unwrap()));
+        let socket_generation = socket.subscribe();
+        let cached_socket = socket.get();
         let probe = Arc::default();
         let hooks = Arc::default();
         let handshake = oneshot::channel().0;
@@ -1564,6 +1594,8 @@ mod tests {
             shared,
             to_endpoint,
             socket,
+            socket_generation,
+            cached_socket,
             probe,
             hooks,
             admitted,

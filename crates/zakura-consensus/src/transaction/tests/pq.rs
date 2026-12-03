@@ -39,7 +39,7 @@ const ACTIVATION: Height = Height(10);
 /// fixture also exercises a transaction with both kinds of input side by side.
 const PQ_INPUT: usize = 1;
 
-static KEY: LazyLock<SigningKey> = LazyLock::new(|| SigningKey::from_seed(&[7; crypto::SEED_BYTES]));
+static KEY: LazyLock<SigningKey> = LazyLock::new(|| SigningKey::from_seed(crypto::KeyMode::Regular, &[7; crypto::SEED_BYTES]));
 static SPEND: LazyLock<Spend> =
     LazyLock::new(|| Spend::signed(single_signer(), HashType::ALL, context(), 1));
 
@@ -495,8 +495,8 @@ async fn an_output_no_rules_define_cannot_be_spent_either() {
 #[tokio::test]
 async fn threshold_spends_reach_transaction_validation_with_one_check_per_signer() {
     let _guard = zakura_test::init();
-    let bob = SigningKey::from_seed(&[8; crypto::SEED_BYTES]);
-    let carol = SigningKey::from_seed(&[9; crypto::SEED_BYTES]);
+    let bob = SigningKey::from_seed(crypto::KeyMode::Regular, &[8; crypto::SEED_BYTES]);
+    let carol = SigningKey::from_seed(crypto::KeyMode::Regular, &[9; crypto::SEED_BYTES]);
     let keys = [&*KEY, &bob, &carol];
     for verify in [false, true] {
         let body = threshold(2, &keys.map(SigningKey::public_key), verify);

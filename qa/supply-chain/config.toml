@@ -51,22 +51,22 @@ notes = "These dependencies are behind `cfg(hax)` or `cfg(valgrind_ct_test)`, wh
 [policy.zakura]
 audit-as-crates-io = false
 
-[policy."zakura-address:6.0.0-rc.1@git:4d4ac12793519f9941827d5213317022f95605d7"]
+[policy."zakura-address:6.0.0-rc.1@git:064dfcae3edbb730e619684bce504f7ac8f84d93"]
 audit-as-crates-io = false
 
-[policy."zakura-bellman:6.0.0-rc.1@git:4d4ac12793519f9941827d5213317022f95605d7"]
+[policy."zakura-bellman:6.0.0-rc.1@git:064dfcae3edbb730e619684bce504f7ac8f84d93"]
 audit-as-crates-io = false
 
-[policy."zakura-bento-core:0.1.0@git:4d4ac12793519f9941827d5213317022f95605d7"]
+[policy."zakura-bento-core:0.1.0@git:064dfcae3edbb730e619684bce504f7ac8f84d93"]
 audit-as-crates-io = false
 
-[policy."zakura-bento-macros:0.1.0@git:4d4ac12793519f9941827d5213317022f95605d7"]
+[policy."zakura-bento-macros:0.1.0@git:064dfcae3edbb730e619684bce504f7ac8f84d93"]
 audit-as-crates-io = false
 
-[policy."zakura-bento:0.1.0@git:4d4ac12793519f9941827d5213317022f95605d7"]
+[policy."zakura-bento:0.1.0@git:064dfcae3edbb730e619684bce504f7ac8f84d93"]
 audit-as-crates-io = false
 
-[policy."zakura-bls12-381:6.0.0-rc.1@git:4d4ac12793519f9941827d5213317022f95605d7"]
+[policy."zakura-bls12-381:6.0.0-rc.1@git:064dfcae3edbb730e619684bce504f7ac8f84d93"]
 audit-as-crates-io = false
 
 [policy.zakura-chain]
@@ -75,16 +75,16 @@ audit-as-crates-io = false
 [policy.zakura-consensus]
 audit-as-crates-io = false
 
-[policy."zakura-equihash:6.0.0-rc.1@git:4d4ac12793519f9941827d5213317022f95605d7"]
+[policy."zakura-equihash:6.0.0-rc.1@git:064dfcae3edbb730e619684bce504f7ac8f84d93"]
 audit-as-crates-io = false
 
-[policy."zakura-halo2-gadgets:6.0.0-rc.1@git:4d4ac12793519f9941827d5213317022f95605d7"]
+[policy."zakura-halo2-gadgets:6.0.0-rc.1@git:064dfcae3edbb730e619684bce504f7ac8f84d93"]
 audit-as-crates-io = false
 
-[policy."zakura-halo2-poseidon:6.0.0-rc.1@git:4d4ac12793519f9941827d5213317022f95605d7"]
+[policy."zakura-halo2-poseidon:6.0.0-rc.1@git:064dfcae3edbb730e619684bce504f7ac8f84d93"]
 audit-as-crates-io = false
 
-[policy."zakura-halo2-proofs:6.0.0-rc.1@git:4d4ac12793519f9941827d5213317022f95605d7"]
+[policy."zakura-halo2-proofs:6.0.0-rc.1@git:064dfcae3edbb730e619684bce504f7ac8f84d93"]
 audit-as-crates-io = false
 
 [policy.zakura-header-chain]
@@ -93,7 +93,7 @@ audit-as-crates-io = false
 [policy.zakura-jsonl-trace]
 audit-as-crates-io = false
 
-[policy."zakura-jubjub:6.0.0-rc.1@git:4d4ac12793519f9941827d5213317022f95605d7"]
+[policy."zakura-jubjub:6.0.0-rc.1@git:064dfcae3edbb730e619684bce504f7ac8f84d93"]
 audit-as-crates-io = false
 
 [policy.zakura-mempool]
@@ -108,34 +108,34 @@ audit-as-crates-io = false
 [policy.zakura-node-services]
 audit-as-crates-io = false
 
-[policy."zakura-note-encryption:6.0.0-rc.1@git:4d4ac12793519f9941827d5213317022f95605d7"]
+[policy."zakura-note-encryption:6.0.0-rc.1@git:064dfcae3edbb730e619684bce504f7ac8f84d93"]
 audit-as-crates-io = false
 
-[policy."zakura-orchard-legacy:6.0.0-rc.1@git:4d4ac12793519f9941827d5213317022f95605d7"]
+[policy."zakura-orchard-legacy:6.0.0-rc.1@git:064dfcae3edbb730e619684bce504f7ac8f84d93"]
 audit-as-crates-io = false
 
-[policy."zakura-orchard:6.0.0-rc.1@git:4d4ac12793519f9941827d5213317022f95605d7"]
+[policy."zakura-orchard:6.0.0-rc.1@git:064dfcae3edbb730e619684bce504f7ac8f84d93"]
 audit-as-crates-io = false
 
-[policy."zakura-pairing:6.0.0-rc.1@git:4d4ac12793519f9941827d5213317022f95605d7"]
+[policy."zakura-pairing:6.0.0-rc.1@git:064dfcae3edbb730e619684bce504f7ac8f84d93"]
 audit-as-crates-io = false
 
-[policy."zakura-pasta-curves:6.0.0-rc.1@git:4d4ac12793519f9941827d5213317022f95605d7"]
+[policy."zakura-pasta-curves:6.0.0-rc.1@git:064dfcae3edbb730e619684bce504f7ac8f84d93"]
 audit-as-crates-io = false
 
-[policy."zakura-primitives:6.0.0-rc.1@git:4d4ac12793519f9941827d5213317022f95605d7"]
+[policy."zakura-primitives:6.0.0-rc.1@git:064dfcae3edbb730e619684bce504f7ac8f84d93"]
 audit-as-crates-io = false
 
-[policy."zakura-protocol:6.0.0-rc.1@git:4d4ac12793519f9941827d5213317022f95605d7"]
+[policy."zakura-protocol:6.0.0-rc.1@git:064dfcae3edbb730e619684bce504f7ac8f84d93"]
 audit-as-crates-io = false
 
 [policy.zakura-quic]
 audit-as-crates-io = false
 
-[policy."zakura-reddsa:6.0.0-rc.1@git:4d4ac12793519f9941827d5213317022f95605d7"]
+[policy."zakura-reddsa:6.0.0-rc.1@git:064dfcae3edbb730e619684bce504f7ac8f84d93"]
 audit-as-crates-io = false
 
-[policy."zakura-redjubjub:6.0.0-rc.1@git:4d4ac12793519f9941827d5213317022f95605d7"]
+[policy."zakura-redjubjub:6.0.0-rc.1@git:064dfcae3edbb730e619684bce504f7ac8f84d93"]
 audit-as-crates-io = false
 
 [policy.zakura-rpc]
@@ -144,7 +144,7 @@ audit-as-crates-io = false
 [policy.zakura-rt]
 audit-as-crates-io = false
 
-[policy."zakura-sapling-crypto:6.0.0-rc.1@git:4d4ac12793519f9941827d5213317022f95605d7"]
+[policy."zakura-sapling-crypto:6.0.0-rc.1@git:064dfcae3edbb730e619684bce504f7ac8f84d93"]
 audit-as-crates-io = false
 
 [policy.zakura-scheduler]
@@ -153,22 +153,22 @@ criteria = "safe-to-run"
 [policy.zakura-script]
 audit-as-crates-io = false
 
-[policy."zakura-sensei-artifacts:0.3.0-rc.1@git:4d4ac12793519f9941827d5213317022f95605d7"]
+[policy."zakura-sensei-artifacts:0.3.0-rc.1@git:064dfcae3edbb730e619684bce504f7ac8f84d93"]
 audit-as-crates-io = false
 
-[policy."zakura-sensei-macros:0.1.2-rc.1@git:4d4ac12793519f9941827d5213317022f95605d7"]
+[policy."zakura-sensei-macros:0.1.2-rc.1@git:064dfcae3edbb730e619684bce504f7ac8f84d93"]
 audit-as-crates-io = false
 
-[policy."zakura-sensei-shared:0.3.0-rc.1@git:4d4ac12793519f9941827d5213317022f95605d7"]
+[policy."zakura-sensei-shared:0.3.0-rc.1@git:064dfcae3edbb730e619684bce504f7ac8f84d93"]
 audit-as-crates-io = false
 
-[policy."zakura-sensei:0.2.0-rc.1@git:4d4ac12793519f9941827d5213317022f95605d7"]
+[policy."zakura-sensei:0.2.0-rc.1@git:064dfcae3edbb730e619684bce504f7ac8f84d93"]
 audit-as-crates-io = false
 
 [policy.zakura-sim]
 criteria = "safe-to-run"
 
-[policy."zakura-sinsemilla:6.0.0-rc.1@git:4d4ac12793519f9941827d5213317022f95605d7"]
+[policy."zakura-sinsemilla:6.0.0-rc.1@git:064dfcae3edbb730e619684bce504f7ac8f84d93"]
 audit-as-crates-io = false
 
 [policy.zakura-state]
@@ -177,16 +177,16 @@ audit-as-crates-io = false
 [policy.zakura-test]
 audit-as-crates-io = false
 
-[policy."zakura-transparent:6.0.0-rc.1@git:4d4ac12793519f9941827d5213317022f95605d7"]
+[policy."zakura-transparent:6.0.0-rc.1@git:064dfcae3edbb730e619684bce504f7ac8f84d93"]
 audit-as-crates-io = false
 
-[policy."zakura-udon:0.4.0-rc.1@git:4d4ac12793519f9941827d5213317022f95605d7"]
+[policy."zakura-udon:0.4.0-rc.1@git:064dfcae3edbb730e619684bce504f7ac8f84d93"]
 audit-as-crates-io = false
 
 [policy.zakura-utils]
 audit-as-crates-io = false
 
-[policy."zakura-zcash-script:0.0.3-rc.1@git:4d4ac12793519f9941827d5213317022f95605d7"]
+[policy."zakura-zcash-script:0.0.3-rc.1@git:064dfcae3edbb730e619684bce504f7ac8f84d93"]
 audit-as-crates-io = false
 
 [[exemptions.addr2line]]
@@ -247,11 +247,6 @@ notes = "Common v3.0.0 dependency upgrade; exact-version audit backlog entry pen
 version = "0.15.11"
 criteria = "safe-to-deploy"
 
-[[exemptions.const-oid]]
-version = "0.10.2"
-criteria = "safe-to-deploy"
-notes = "Reached through the post-quantum signature dependency; exact-version audit backlog entry pending dedicated package review. This exemption is not an audit certification."
-
 [[exemptions.criterion]]
 version = "0.8.2"
 criteria = "safe-to-run"
@@ -266,11 +261,6 @@ notes = "Benchmark-only plotting dependency upgraded with Criterion; pending aud
 version = "0.2.2"
 criteria = "safe-to-deploy"
 notes = "Common v3.0.0 dependency upgrade; exact-version audit backlog entry pending dedicated package review. This exemption is not an audit certification. Preserve the prior audit hold for hazmat::SerializableState on [u128; N] until its status is checked against this release."
-
-[[exemptions.der]]
-version = "0.8.3"
-criteria = "safe-to-deploy"
-notes = "Reached through the post-quantum signature dependency; exact-version audit backlog entry pending dedicated package review. This exemption is not an audit certification."
 
 [[exemptions.digest]]
 version = "0.11.3"
@@ -330,11 +320,6 @@ notes = "Audit held: the generated data package embeds 249 unsafe unchecked zero
 [[exemptions.indicatif]]
 version = "0.17.11"
 criteria = "safe-to-deploy"
-
-[[exemptions.keccak]]
-version = "0.2.2"
-criteria = "safe-to-deploy"
-notes = "Reached through the post-quantum signature dependency; exact-version audit backlog entry pending dedicated package review. This exemption is not an audit certification."
 
 [[exemptions.libcrux-intrinsics]]
 version = "0.0.10"
@@ -420,11 +405,6 @@ version = "2.8.7"
 criteria = "safe-to-deploy"
 notes = "Audit hold: validator.rs explicitly notes that empty-stack PEEK_ALL is non-progressing but classifies it as progressing. Repetitions such as PEEK_ALL* can pass validation and generate a parser that hangs indefinitely. Retain the exemption pending complete progress analysis."
 
-[[exemptions.pkcs8]]
-version = "0.11.0"
-criteria = "safe-to-deploy"
-notes = "Reached through the post-quantum signature dependency; exact-version audit backlog entry pending dedicated package review. This exemption is not an audit certification."
-
 [[exemptions.poly1305]]
 version = "0.9.1"
 criteria = "safe-to-deploy"
@@ -505,26 +485,6 @@ have implicit CPU preconditions, including ARM SHA instructions and SSSE3
 for 32-bit x86 SHA-512, so this admission must be reconsidered if the target
 condition, sha2 version, or direct callers change.
 """
-
-[[exemptions.sha3]]
-version = "0.11.0"
-criteria = "safe-to-deploy"
-notes = "Reached through the post-quantum signature dependency; exact-version audit backlog entry pending dedicated package review. This exemption is not an audit certification."
-
-[[exemptions.signature]]
-version = "3.0.0"
-criteria = "safe-to-deploy"
-notes = "Reached through the post-quantum signature dependency; exact-version audit backlog entry pending dedicated package review. This exemption is not an audit certification."
-
-[[exemptions.slh-dsa]]
-version = "0.2.0-rc.5"
-criteria = "safe-to-deploy"
-notes = "Reached through the post-quantum signature dependency; exact-version audit backlog entry pending dedicated package review. This exemption is not an audit certification."
-
-[[exemptions.spki]]
-version = "0.8.1"
-criteria = "safe-to-deploy"
-notes = "Reached through the post-quantum signature dependency; exact-version audit backlog entry pending dedicated package review. This exemption is not an audit certification."
 
 [[exemptions.syn]]
 version = "3.0.10"

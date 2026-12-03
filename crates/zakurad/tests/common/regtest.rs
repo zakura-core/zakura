@@ -710,14 +710,15 @@ enum PqSpendScenario {
 
 /// A signing key of the one post-quantum parameter set.
 #[cfg(feature = "pq")]
-struct PqTestKey(zcash_transparent::pq::sha2_192s::SigningKey);
+struct PqTestKey(zcash_transparent::pq::bonsai::SigningKey);
 
 #[cfg(feature = "pq")]
 impl PqTestKey {
     fn new(seed: u8) -> Self {
-        use zcash_transparent::pq::sha2_192s;
-        Self(sha2_192s::SigningKey::from_seed(
-            &[seed; sha2_192s::SEED_BYTES],
+        use zcash_transparent::pq::bonsai;
+        Self(bonsai::SigningKey::from_seed(
+            bonsai::KeyMode::Regular,
+            &[seed; bonsai::SEED_BYTES],
         ))
     }
     fn public_key(&self) -> Vec<u8> {
@@ -806,7 +807,7 @@ impl PqFunded {
     fn parameters(&self) -> Option<zcash_transparent::pq::ParameterSet> {
         match &self.kind {
             PqFundedKind::Pq { parameters, .. } => Some(*parameters),
-            PqFundedKind::Restricted { .. } => Some(zcash_transparent::pq::ParameterSet::Sha2_192s),
+            PqFundedKind::Restricted { .. } => Some(zcash_transparent::pq::ParameterSet::Bonsai),
             PqFundedKind::Legacy { .. } | PqFundedKind::Wrapped { .. } => None,
         }
     }
@@ -937,7 +938,7 @@ async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
         ..Default::default()
     });
     let miner = Address::from_script_hash(NetworkKind::Regtest, OP_TRUE_SCRIPT_HASH);
-    let set = ParameterSet::Sha2_192s;
+    let set = ParameterSet::Bonsai;
     // Two unrelated sets of three keys, so that fixtures can be told apart by signer.
     let keys: Vec<Vec<PqTestKey>> = [1..=3, 4..=6]
         .into_iter()
@@ -975,7 +976,7 @@ async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
     let mut restricted = vec![0x00, 0x60, 0x20];
     restricted.extend([0x11; 32]);
     let fifteen: Vec<Vec<u8>> = vec![keys[0][0].public_key(); 15];
-    let large = PqFunded {
+    let large = || PqFunded {
         kind: PqFundedKind::Pq {
             parameters: set,
             body: threshold_body(&fifteen, 15),
@@ -1005,7 +1006,7 @@ async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
         two_of_three(1),
         single(0)?,
         single(1)?,
-        large,
+        large(),
         // A namespace script hidden inside a pay-to-script-hash redeem script. `OP_0`,
         // `OP_1` and a push of thirty-two bytes leave those bytes on the stack, so the
         // legacy rules accept it, and its spend needs no signature at all.
@@ -1021,8 +1022,9 @@ async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
             slots: Vec::new(),
             key_set: 0,
         },
-        // The second input of the oversized spend, which takes it past the relay size cap.
-        single(1)?,
+        // The other inputs of the oversized spend, which take it past the relay size cap.
+        large(),
+        large(),
     ];
     let mut config = os_assigned_rpc_port_config(false, &net)?;
     config.mempool.debug_enable_at_height = Some(0);
@@ -1258,12 +1260,12 @@ async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
     )?
     .is_valid(0)
     .wrap_err("a wrapped namespace script stays spendable after activation")?;
-    // A valid spend of the fifteen-signature input and one more single-key input is accepted
-    // by consensus and refused by relay, which caps how large a transaction it will forward.
-    // Fifteen is the most signature checks relay accepts in one post-quantum input, and
-    // fifteen of these signatures alone stay under the size cap, hence the second input.
-    // Every input is standard, so the size is the only reason relay has to refuse it.
-    let oversized_entries = [8usize, 10];
+    // A valid spend of three fifteen-signature inputs is accepted by consensus and refused by
+    // relay, which caps how large a transaction it will forward. Fifteen is the most signature
+    // checks relay accepts in one post-quantum input, and thirty-one of these signatures still
+    // stay under the size cap, hence the third input. Every input is standard, so the size is
+    // the only reason relay has to refuse it.
+    let oversized_entries = [8usize, 10, 11];
     let mut oversized = transaction(
         OutPoint {
             hash: funding.hash(),
@@ -1276,15 +1278,20 @@ async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
         inputs, outputs, ..
     } = &mut oversized
     {
-        inputs.push(Input::PrevOut {
-            outpoint: OutPoint {
-                hash: funding.hash(),
-                index: 10,
-            },
-            unlock_script: Script::new(&[]),
-            sequence: u32::MAX,
-        });
-        outputs[0] = Output::new((funded_value + funded_value)?, miner.script());
+        for &entry in &oversized_entries[1..] {
+            inputs.push(Input::PrevOut {
+                outpoint: OutPoint {
+                    hash: funding.hash(),
+                    index: u32::try_from(entry)?,
+                },
+                unlock_script: Script::new(&[]),
+                sequence: u32::MAX,
+            });
+        }
+        outputs[0] = Output::new(
+            ((funded_value + funded_value)? + funded_value)?,
+            miner.script(),
+        );
     }
     for (input_index, &entry) in oversized_entries.iter().enumerate() {
         let entry = &fixture[entry];

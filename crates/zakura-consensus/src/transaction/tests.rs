@@ -63,10 +63,10 @@ mod v7;
 /// against `crypto` and `PARAMETERS`, so each scheme runs every case. One is defined.
 #[cfg(feature = "pq")]
 mod pq {
-    mod sha2_192s {
-        use zcash_transparent::pq::sha2_192s as crypto;
+    mod bonsai {
+        use zcash_transparent::pq::bonsai as crypto;
         const PARAMETERS: zcash_transparent::pq::ParameterSet =
-            zcash_transparent::pq::ParameterSet::Sha2_192s;
+            zcash_transparent::pq::ParameterSet::Bonsai;
         include!("tests/pq.rs");
     }
 }

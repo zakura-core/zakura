@@ -8,7 +8,7 @@ use std::{future::Future, pin::Pin, time::Duration};
 
 use zakura_quic::NodeAddr;
 use zakura_rt::{
-    sync::{oneshot, CancellationToken},
+    sync::{oneshot, watch, CancellationToken},
     time::Instant,
 };
 
@@ -128,7 +128,7 @@ pub(crate) enum RedialEnd {
 
 /// Outcome of one dial attempt, as seen by [`run_dial_supervisor`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-enum DialResult {
+pub(super) enum DialResult {
     /// Connected and served at least [`ZAKURA_REDIAL_HEALTHY_CONNECTION`].
     Healthy,
     /// Failed to establish, or served only briefly (e.g. a duplicate was closed).
@@ -155,13 +155,15 @@ enum DialResult {
 /// supplies the real dial attempt and the supervisor's registration watch.
 ///
 /// No attempt starts once `stop` is cancelled. The caller bounds an attempt
-/// that is already in flight.
+/// that is already in flight. When `registered` is set, it turns `true` once
+/// one of this dial's own connections registers.
 pub(crate) async fn native_dial_supervised(
     endpoint: ZakuraEndpoint,
     node_addr: NodeAddr,
     limits: ZakuraLocalLimits,
     policy: RedialPolicy,
     stop: CancellationToken,
+    registered: Option<watch::Sender<bool>>,
 ) -> RedialEnd {
     let Ok(peer_id) = ZakuraPeerId::new(node_addr.id.as_bytes().to_vec()) else {
         tracing::warn!(?node_addr, "invalid Zakura bootstrap node id; not dialing");
@@ -169,21 +171,40 @@ pub(crate) async fn native_dial_supervised(
     };
 
     let shutdown = endpoint.background_shutdown_token();
-    let registered = endpoint.supervisor().registered_peers();
+    let registered_peers = endpoint.supervisor().registered_peers();
     let trace = endpoint.trace();
-    let supervised = run_dial_supervisor(peer_id, registered, trace, policy, stop, move || {
-        let endpoint = endpoint.clone();
-        let node_addr = node_addr.clone();
-        let limits = limits.clone();
-        Box::pin(async move {
-            let (registration, registered) = oneshot::channel();
-            score_dial(
-                super::dialer::native_bootstrap_dial(&endpoint, node_addr, &limits, registration),
-                registered,
-            )
-            .await
-        }) as Pin<Box<dyn Future<Output = DialResult> + Send>>
-    });
+    let supervised =
+        run_dial_supervisor(peer_id, registered_peers, trace, policy, stop, move || {
+            let endpoint = endpoint.clone();
+            let node_addr = node_addr.clone();
+            let limits = limits.clone();
+            let registered = registered.clone();
+            Box::pin(async move {
+                let (registration, report) = oneshot::channel();
+                let serve = super::dialer::native_maintained_dial(
+                    &endpoint,
+                    node_addr,
+                    &limits,
+                    registration,
+                );
+                let Some(registered) = registered else {
+                    return score_dial(serve, report).await;
+                };
+                // Pass the report on to `score_dial`, raising `registered` on the way.
+                let (forward, forwarded) = oneshot::channel();
+                let relay = async move {
+                    if let Ok(report) = report.await {
+                        if matches!(report, DialRegistration::Registered) {
+                            registered.send_replace(true);
+                        }
+                        let _ = forward.send(report);
+                    }
+                };
+                futures::future::join(score_dial(serve, forwarded), relay)
+                    .await
+                    .0
+            }) as Pin<Box<dyn Future<Output = DialResult> + Send>>
+        });
 
     // Endpoint shutdown cancels this token; stop maintaining the dial promptly
     // rather than looping on against a torn-down router. A `maintain` policy
@@ -202,7 +223,7 @@ pub(crate) async fn native_dial_supervised(
 ///
 /// Health counts from the `Registered` report, not from the dial's start, so
 /// transport and control-handshake setup earn no healthy-connection credit.
-async fn score_dial(
+pub(super) async fn score_dial(
     serve: impl Future<Output = Result<(), ZakuraHandlerError>>,
     registration: oneshot::Receiver<DialRegistration>,
 ) -> DialResult {
@@ -341,6 +362,17 @@ where
                     (DialResult::lasting(registered_for), attempt)
                 }
             };
+
+            // A stopped dial ends with the attempt it owned, without waiting on
+            // another connection's deregistration or a backoff first.
+            if self.stop.is_cancelled() {
+                return match state.record(result) {
+                    RedialNext::Stop if result == DialResult::AlpnMismatch => {
+                        RedialEnd::AlpnMismatch
+                    }
+                    _ => RedialEnd::Ended,
+                };
+            }
 
             // The connection deregistration can land after the dial future returns.
             // Wait for the watch to catch up before applying this attempt's result,

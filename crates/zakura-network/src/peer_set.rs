@@ -4,9 +4,11 @@ mod initialize;
 mod inventory_registry;
 mod legacy_peer_trace;
 mod limit;
+mod no_legacy_peers;
 mod second_request;
 mod set;
 mod stall_tracker;
+mod tx_retry;
 mod unready_service;
 
 pub(crate) use candidate_set::CandidateSet;

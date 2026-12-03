@@ -110,11 +110,41 @@ impl Profile {
         self.stripe_k + Self::parity_parts(self.stripe_k)
     }
 
+    /// Most coded parts, `stripes * n`, of any coding [`Self::derive_coding`]
+    /// gives for a block of at most `max_block_bytes`.
+    ///
+    /// A body that `S_MAX` does not clamp fits in `STRIPE_K` source parts, so
+    /// only a clamped body adds stripes, each with at most `max_n` parts.
+    pub const fn max_total_parts(&self) -> u32 {
+        // Widening u32 to u64 is lossless.
+        let clamped_source = self.max_block_bytes.div_ceil(self.s_max as u64);
+        let source = if clamped_source > self.stripe_k as u64 {
+            clamped_source
+        } else {
+            self.stripe_k as u64
+        };
+        let stripes = source.div_ceil(self.stripe_k as u64);
+        let stripes = if stripes > self.max_stripes as u64 {
+            self.max_stripes
+        } else {
+            // `stripes <= max_stripes`, a `u32`.
+            stripes as u32
+        };
+        stripes * self.max_n()
+    }
+
     /// Maximum Merkle proof depth under this profile.
     pub const fn max_proof_depth(&self) -> usize {
         let stripe_bits = self.max_stripes.next_power_of_two().trailing_zeros() as usize;
         let slot_bits = self.max_n().next_power_of_two().trailing_zeros() as usize;
         stripe_bits + slot_bits
+    }
+
+    /// Largest `Part` frame payload under this profile:
+    /// `block_id(32) || index(4) || depth(1) || siblings(32 × depth) || S_MAX`.
+    pub const fn max_part_payload_bytes(&self) -> usize {
+        // `s_max` is a `u32`, which fits in `usize` on every supported target.
+        32 + 4 + 1 + 32 * self.max_proof_depth() + self.s_max as usize
     }
 
     /// Whether the part-size parameters are well formed: an even non-zero

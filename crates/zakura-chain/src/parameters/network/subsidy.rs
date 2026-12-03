@@ -14,13 +14,15 @@
 
 pub(crate) mod constants;
 mod fees;
+mod v7_coinbase;
 
 pub use fees::miner_fee_share;
+pub use v7_coinbase::V7CoinbaseIssuance;
 
 use std::{collections::HashMap, sync::OnceLock};
 
 use crate::{
-    amount::{self, Amount, NegativeAllowed, NonNegative, MAX_MONEY},
+    amount::{self, Amount, DeferredPoolBalanceChange, NegativeAllowed, NonNegative, MAX_MONEY},
     block::{Height, HeightDiff},
     parameters::{Network, NetworkUpgrade, NU7_POW_TARGET_SPACING_RATIO},
     transparent,
@@ -466,6 +468,53 @@ pub fn funding_stream_values(
     Ok(results)
 }
 
+/// Returns the lockbox deposit of the block at `height`, `totalDeferredOutput(height)`:
+/// the value of its funding streams to the deferred development fund pool ([ZIP 1015]).
+///
+/// [ZIP 1015]: https://zips.z.cash/zip-1015
+pub fn lockbox_deposit(
+    height: Height,
+    network: &Network,
+    expected_block_subsidy: Amount<NonNegative>,
+) -> Result<Amount<NonNegative>, amount::Error> {
+    let mut funding_streams = funding_stream_values(height, network, expected_block_subsidy)?;
+    Ok(take_lockbox_deposit(&mut funding_streams))
+}
+
+/// Removes the deferred development fund stream from `funding_streams`, the
+/// [`funding_stream_values`] of a block, and returns it as that block's
+/// [`lockbox_deposit`]. The remaining streams are the ones paid by coinbase outputs.
+pub fn take_lockbox_deposit(
+    funding_streams: &mut HashMap<FundingStreamReceiver, Amount<NonNegative>>,
+) -> Amount<NonNegative> {
+    funding_streams
+        .remove(&FundingStreamReceiver::Deferred)
+        .unwrap_or_default()
+}
+
+/// Returns the block's change to the deferred (lockbox) chain value pool: its
+/// [`FundingStreamReceiver::Deferred`] funding stream minus any NU6.1 one-time
+/// lockbox disbursement.
+///
+/// `nsm_value_balance` is the parent block's NSM value balance, which [`block_subsidy`]
+/// needs at ZIP 234 heights.
+pub fn deferred_pool_balance_change(
+    height: Height,
+    network: &Network,
+    nsm_value_balance: Option<Amount<NonNegative>>,
+) -> Result<DeferredPoolBalanceChange, SubsidyError> {
+    funding_stream_values(
+        height,
+        network,
+        block_subsidy(height, network, nsm_value_balance)?,
+    )?
+    .remove(&FundingStreamReceiver::Deferred)
+    .unwrap_or_default()
+    .checked_sub(network.lockbox_disbursement_total_amount(height))
+    .map(DeferredPoolBalanceChange::new)
+    .ok_or(SubsidyError::Underflow)
+}
+
 /// Block subsidy errors.
 #[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
 #[allow(missing_docs)]
@@ -484,6 +533,26 @@ pub enum SubsidyError {
 
     #[error("miner fees are invalid")]
     InvalidMinerFees,
+
+    #[error("v7 coinbase blockHeight does not match the block height")]
+    V7CoinbaseHeightMismatch,
+
+    #[error("v7 coinbase blockSubsidy does not match the block subsidy")]
+    V7CoinbaseSubsidyMismatch,
+
+    #[error("v7 coinbase lockboxValue does not match the lockbox deposit of the block")]
+    V7CoinbaseLockboxMismatch,
+
+    #[error(
+        "v7 coinbase value pool delta does not match the block subsidy less the lockbox deposit \
+         and the ZIP 235 fee contribution"
+    )]
+    V7CoinbaseDeltaMismatch,
+
+    #[error(
+        "v7 coinbase fee bundle does not collect exactly the fees of the block's transactions"
+    )]
+    V7CoinbaseFeesMismatch,
 
     #[error("ZIP 234 block subsidy needs the NSM value balance after the parent block")]
     MissingNsmValueBalance,

@@ -13,7 +13,7 @@ use std::{collections::BTreeMap, time::Duration};
 use indexmap::{IndexMap, IndexSet};
 use zakura_chain::{block::Height, transaction::UnminedTxId};
 use zakura_node_services::mempool::port::{
-    Change, Charge, LocalFault, RejectionScope, ReservationId,
+    Change, Charge, LocalFault, RejectionScope, RemovalReason, ReservationId,
 };
 use zakura_rt::collections::HashSet;
 
@@ -70,9 +70,10 @@ pub(crate) struct Open {
     /// Whether its peer sent a `Hello`.
     pub(crate) hello: bool,
     /// Ids its peer announced or supplied, from the step after, until a
-    /// removal or its own `NotFound` withdraws them.
+    /// removal other than a reset or its own `NotFound` withdraws them.
     told: IndexSet<UnminedTxId>,
-    /// Ids that went out to it in a `Have` and still stand.
+    /// Ids that went out to it in a `Have` and still stand. A reset
+    /// withdraws none.
     pub(crate) sent: IndexSet<UnminedTxId>,
     /// Its requests the node serves, until the IO starts each answer.
     pub(crate) serving: IndexSet<UnminedTxId>,
@@ -492,12 +493,15 @@ impl Tracker {
                             self.saw("added");
                         }
                         // Reading a removal withdraws the adverts and the
-                        // skips that came before it.
+                        // skips that came before it. A reset's withdraws
+                        // neither: the peer keeps what it had.
                         Change::Removed { id, reason } => {
                             self.shown.remove(id);
-                            for open in self.open.values_mut() {
-                                open.told.shift_remove(id);
-                                open.sent.shift_remove(id);
+                            if *reason != RemovalReason::Reset {
+                                for open in self.open.values_mut() {
+                                    open.told.shift_remove(id);
+                                    open.sent.shift_remove(id);
+                                }
                             }
                             self.saw(format!("removed {reason:?}"));
                         }

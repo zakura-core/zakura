@@ -19,6 +19,7 @@ use zakura_chain::{
 use zakura_quic::{NodeId, NodeSecretKey};
 
 use super::{
+    commitment::template_paths,
     test_support::{build_v6_coinbase, build_v6_tx, node_id, regtest_nu7},
     wire::{HAVE_BITMAP_MAX_BYTES, HAVE_FLAG_BITMAP},
     *,
@@ -146,6 +147,32 @@ fn build_committed_nu7_block_with_outputs(
     }
 }
 
+/// `max_total_parts` bounds the coding of every body up to the block limit,
+/// and the largest body reaches it.
+#[test]
+fn max_total_parts_bounds_every_block() {
+    assert_eq!(Profile::W2.max_total_parts(), 86);
+    assert_eq!(Profile::TINY.max_total_parts(), 3_072);
+    for profile in [Profile::W2, Profile::TINY] {
+        let max = profile.max_total_parts();
+        let limit = profile.max_block_bytes;
+        let step = (limit / 4_000).max(1);
+        for body in (1..=limit)
+            .step_by(usize::try_from(step).unwrap())
+            .chain([limit])
+        {
+            let total = profile
+                .derive_coding(body, 2)
+                .unwrap()
+                .total_parts()
+                .unwrap();
+            assert!(total <= max, "{profile:?} body {body}: {total} > {max}");
+        }
+        let largest = profile.derive_coding(limit, 2).unwrap();
+        assert_eq!(largest.total_parts(), Some(max), "{profile:?}");
+    }
+}
+
 /// decision-18: the part size table in 01 §4, the multi-stripe switch at
 /// `STRIPE_K × S_MAX`, and `wire_len(i)` trimming at the body's end.
 #[test]
@@ -218,6 +245,60 @@ fn padding_part_decodes_as_zeros() {
     let checked = decode_and_check_stripe(&coding, &encoded.encoding_id, 1, &held)
         .expect("two real parts and the padding reach k");
     assert_eq!(checked, encoded.parts[n..2 * n].to_vec());
+}
+
+#[test]
+fn decode_and_check_stripe_reuses_verified_leaf_hashes_and_rejects_mismatches() {
+    let body: Vec<u8> = (0..220u8).collect();
+    let encoded = encode_body(&Profile::TINY, &body, 3).unwrap();
+    let coding = encoded.coding;
+    let enc_id = encoded.encoding_id;
+    let n = coding.n as usize;
+    let k = coding.k as usize;
+
+    // Verified parts cache the exact leaf digest both from encoding and from proof verification.
+    for part in &encoded.parts[..n] {
+        let expected_leaf = tree::leaf_hash(&enc_id, part.index(), part.payload());
+        assert_eq!(part.leaf_hash(), expected_leaf);
+        let verified = verify_part_proof(
+            &coding,
+            &enc_id,
+            &encoded.part_root,
+            part.index(),
+            part.siblings().to_vec(),
+            part.wire_payload(),
+        )
+        .unwrap();
+        assert_eq!(verified.leaf_hash(), expected_leaf);
+        assert_eq!(verified.encoding_id(), enc_id);
+    }
+
+    // Mix k-1 source parts and 1 parity part; decode_and_check_stripe should
+    // reuse held Arc buffers (source + matching parity) and match encoded parts.
+    let mut held: Vec<Option<VerifiedPart>> = vec![None; n];
+    for (dst, part) in held.iter_mut().zip(&encoded.parts[..k - 1]) {
+        *dst = Some(part.clone());
+    }
+    held[k] = Some(encoded.parts[k].clone());
+
+    let checked = decode_and_check_stripe(&coding, &enc_id, 0, &held).unwrap();
+    assert_eq!(checked, encoded.parts[..n].to_vec());
+    assert!(Arc::ptr_eq(
+        &checked[0].payload_arc(),
+        &held[0].as_ref().unwrap().payload_arc(),
+    ));
+    assert!(Arc::ptr_eq(
+        &checked[k].payload_arc(),
+        &held[k].as_ref().unwrap().payload_arc(),
+    ));
+
+    // A mismatched encoding_id must never trust cached leaf hashes.
+    let mut wrong_enc_id = enc_id;
+    wrong_enc_id[0] ^= 0xFF;
+    assert_eq!(
+        decode_and_check_stripe(&coding, &wrong_enc_id, 0, &held),
+        Err(CodecError::CodewordCheckFailed)
+    );
 }
 
 #[test]
@@ -307,6 +388,35 @@ fn large_coinbase_keeps_the_fast_path() {
     committed
         .verify(binding)
         .expect("a large coinbase verifies");
+}
+
+/// A template's Merkle paths hold for every coinbase: they equal the paths
+/// built from the solved block, whichever coinbase it carries.
+#[test]
+fn template_paths_match_coinbase_paths_for_every_coinbase() {
+    let height = Height(12);
+    for tx_count in [1usize, 2, 3, 5, 19, 64] {
+        let after_coinbase: Vec<_> = (1..tx_count)
+            .map(|tag| Arc::new(build_v6_tx(height, u8::try_from(tag).unwrap())))
+            .collect();
+        let ids: Vec<_> = after_coinbase.iter().map(|tx| tx.unmined_id()).collect();
+        let expected = template_paths(&ids);
+        for (script, value) in [([0x51].as_slice(), 1_000), ([0x52, 0x53].as_slice(), 7)] {
+            let coinbase = build_v6_coinbase(height, script, value, vec![], &[]);
+            let mut transactions = vec![Arc::new(coinbase)];
+            transactions.extend(after_coinbase.iter().cloned());
+            let block = Block {
+                header: Arc::clone(&zakura_chain::block::genesis::regtest_genesis_block().header),
+                transactions,
+            };
+            let paths = coinbase_paths(&block).expect("the block has a coinbase");
+            assert_eq!(
+                (paths.txid_siblings, paths.auth_siblings),
+                expected,
+                "{tx_count} transactions"
+            );
+        }
+    }
 }
 
 #[test]
@@ -475,6 +585,85 @@ fn commitment_and_miner_mesh_outputs_stay_distinct_in_one_coinbase() {
     assert_eq!(bpv1_script[0], mesh_script[0]);
     assert_eq!(&bpv1_script[2..4], b"BP");
     assert_eq!(&mesh_script[2..4], b"MR");
+}
+
+/// From NU7.1 a block's coinbase can be a ZIP 248 v7 transaction, which has no coinbase
+/// input. Its txid and auth digest bind it to the header like a v6 coinbase, and its
+/// transparent outputs carry the commitment.
+#[test]
+fn commitment_binds_a_v7_coinbase() {
+    use zakura_chain::{
+        parameters::{testnet::ConfiguredActivationHeights, NetworkUpgrade},
+        transaction::{
+            v7::{CoinbaseBundle, V7Fields, ValueDeltas},
+            LockTime, Transaction,
+        },
+    };
+
+    let network = Network::new_regtest(
+        ConfiguredActivationHeights {
+            nu7: Some(1),
+            nu7_1: Some(2),
+            ..Default::default()
+        }
+        .into(),
+    );
+    let height = Height(10);
+    let fields = build_committed_nu7_block(&Profile::TINY, 0).fields;
+    let paid = Amount::try_from(1_000_000).unwrap();
+    let v7_coinbase = |coinbase: Option<CoinbaseBundle>| Transaction::V7 {
+        network_upgrade: NetworkUpgrade::Nu7_1,
+        lock_time: LockTime::unlocked(),
+        expiry_height: height,
+        inputs: Vec::new(),
+        outputs: vec![
+            Output::new(paid.constrain().unwrap(), Script::new(&[0x51])),
+            Output::new(
+                Amount::zero(),
+                Script::new(&commitment_script(commit_hash(&fields))),
+            ),
+        ],
+        sapling_shielded_data: None,
+        orchard_shielded_data: None,
+        ironwood_shielded_data: None,
+        v7_fields: Box::new(V7Fields {
+            value_deltas: ValueDeltas {
+                transparent: -paid,
+                coinbase: paid,
+                ..ValueDeltas::default()
+            },
+            coinbase,
+        }),
+    };
+    let bundle = CoinbaseBundle::new(
+        height,
+        paid.constrain().unwrap(),
+        Amount::zero(),
+        b"miner".to_vec(),
+        None,
+    )
+    .unwrap();
+    let coinbase = v7_coinbase(Some(bundle));
+
+    let block = super::fuzz::chain::block_of([0x42; 32], vec![Arc::new(coinbase.clone())]);
+    let paths = coinbase_paths(&block).expect("the block has a coinbase");
+    let binding = CoinbaseBinding {
+        coinbase: paths.coinbase,
+        txid_siblings: paths.txid_siblings,
+        auth_siblings: paths.auth_siblings,
+        light_client_root: [0x42; 32],
+    };
+    assert_eq!(
+        verify_commitment(&network, height, &block.header, &binding, &fields),
+        Ok(coinbase)
+    );
+
+    // A v7 transaction without a coinbase bundle is not a coinbase.
+    let not_coinbase = v7_coinbase(None).zcash_serialize_to_vec().unwrap();
+    assert_eq!(
+        commitment::decode_coinbase(&not_coinbase),
+        Err(CommitmentError::NotCoinbase)
+    );
 }
 
 #[test]
@@ -783,6 +972,25 @@ fn fifo_queue_cancels_only_the_named_holder_push() {
 fn bpv1_layout_passes_frame_suite_and_matches_family() {
     check_frame_filter(&BPV1_STREAMS);
     check_layout_carries_family::<Bpv1Message>(&BPV1_STREAMS);
+}
+
+/// The control stream outranks the data stream (spec: "The control stream
+/// MUST have higher write priority than the data stream"), and a block in
+/// flight outranks header sync, block sync and tx relay on one connection.
+#[test]
+fn bpv1_streams_outrank_the_other_services() {
+    use crate::zakura::{
+        block_sync::BLOCK_SYNC_SERVICE_STREAMS, header_sync::v9::CommonMessage,
+        tx_relay::wire::TX_RELAY_STREAMS,
+    };
+    let [control, data] = BPV1_STREAMS;
+    assert!(control.priority > data.priority);
+    let header_sync = CommonMessage::LAYOUT[0].priority;
+    assert!(data.priority > header_sync);
+    for bulk in BLOCK_SYNC_SERVICE_STREAMS.iter().chain(&TX_RELAY_STREAMS) {
+        assert!(header_sync > bulk.priority, "kind {}", bulk.kind);
+        assert_eq!(bulk.priority, 0);
+    }
 }
 
 proptest! {

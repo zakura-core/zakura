@@ -1112,6 +1112,76 @@ async fn regulation_events_name_the_frames_that_caused_them() -> Result<(), BoxE
     Ok(())
 }
 
+/// An admitted stream's QUIC send stream runs at the priority its service
+/// declares, so header announcements go ahead of bulk transfer queued on the
+/// same connection.
+#[tokio::test]
+async fn an_admitted_stream_runs_at_its_declared_priority() -> Result<(), BoxError> {
+    use crate::zakura::{
+        header_sync::v9::CommonMessage, testkit::HostilePeer, Status, ZAKURA_CAP_HEADER_SYNC,
+    };
+    use zakura_chain::{parameters::Network, serialization::ZcashDeserializeInto};
+    use zakura_test::vectors::BLOCK_MAINNET_GENESIS_BYTES;
+
+    let _guard = zakura_test::init();
+    let genesis: Arc<Block> = Arc::new(BLOCK_MAINNET_GENESIS_BYTES.zcash_deserialize_into()?);
+    let anchor = (block::Height(0), genesis.hash());
+    let recorder = Arc::new(Recorder::default());
+    let node = ZakuraTestNode::builder(82)
+        .header_sync_driver(
+            Network::Mainnet,
+            anchor,
+            crate::zakura::FullStateFrontiers {
+                finalized_height: anchor.0,
+                verified_block_tip: anchor.0,
+                verified_block_hash: anchor.1,
+            },
+            Some(anchor),
+        )
+        .transport_observer(recorder.clone())
+        .spawn()
+        .await?;
+    let peer =
+        HostilePeer::connect_native_with_capabilities(&node, 83, ZAKURA_CAP_HEADER_SYNC).await?;
+    peer.send_header_sync_message(&CommonMessage::Status(Status {
+        work_anchor_height: anchor.0,
+        work_anchor_hash: anchor.1,
+        selected_tip_height: anchor.0,
+        selected_tip_hash: anchor.1,
+        suffix_cumulative_work: zakura_chain::work::difficulty::U256::from(1_u8),
+        oldest_retained_height: anchor.0,
+        max_headers_per_response: 16,
+        max_subscriptions: 1,
+        max_message_bytes: 1_000_000,
+        tree_aux_schema_mask: 0,
+    }))
+    .await?;
+
+    let admitted = |events: Vec<TransportEvent>| {
+        events.into_iter().find_map(|event| match event {
+            TransportEvent::Admitted {
+                kind: ZAKURA_STREAM_HEADER_SYNC,
+                priority,
+                ..
+            } => Some(priority),
+            _ => None,
+        })
+    };
+    let priority = timeout(TEST_TIMEOUT, async {
+        loop {
+            if let Some(priority) = admitted(recorder.events()) {
+                return priority;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    let declared = CommonMessage::LAYOUT[0].priority;
+    assert_ne!(declared, 0, "header sync outranks bulk transfer");
+    assert_eq!(priority, declared);
+    Ok(())
+}
+
 /// A lifecycle step reaches the observer with the exact identity it names.
 #[test]
 fn session_steps_report_their_exact_identities() {

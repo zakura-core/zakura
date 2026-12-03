@@ -145,6 +145,9 @@ pub struct Storage {
 
     /// Maximum allowed size of OP_RETURN scripts, in bytes.
     max_datacarrier_bytes: u32,
+
+    /// Same as [`config::Config::reject_shielded_pools`].
+    reject_shielded_pools: Vec<zakura_mempool::ShieldedPool>,
 }
 
 impl Drop for Storage {
@@ -185,6 +188,7 @@ impl Storage {
             max_datacarrier_bytes: config
                 .max_datacarrier_bytes
                 .unwrap_or(config::DEFAULT_MAX_DATACARRIER_BYTES),
+            reject_shielded_pools: config.reject_shielded_pools.clone(),
             verified: Default::default(),
             pending_outputs: Default::default(),
             tip_rejected_exact: Default::default(),
@@ -209,9 +213,12 @@ impl Storage {
             .unwrap_or(Height(0));
         let pq_active = zakura_script::pq_outputs_active(&self.network, height);
 
-        let Err(error) =
-            zakura_mempool::standardness_with_pq(tx, self.max_datacarrier_bytes, pq_active)
-        else {
+        let Err(error) = zakura_mempool::standardness_with_pq(
+            tx,
+            self.max_datacarrier_bytes,
+            &self.reject_shielded_pools,
+            pq_active,
+        ) else {
             return Ok(());
         };
         let inputs = tx.transaction.transaction().inputs().len();

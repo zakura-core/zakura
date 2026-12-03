@@ -533,16 +533,17 @@ where
         let selected_chain = self.selected_chain.clone();
         Box::pin(async move {
             let hash = header.hash();
+            let started = tokio::time::Instant::now();
             // Coalesce by hash with header sync: a header already retained on
             // the selected chain or a retained fork is admitted as known.
             if let Ok(Some(lease)) = read_validation_lease(read_state.clone(), hash).await {
                 return Ok(already_known(&lease));
             }
+            let known_read_at = tokio::time::Instant::now();
 
             let parent_hash = header.previous_block_hash;
-            let parent_frontier = match read_validation_lease(read_state.clone(), parent_hash).await
-            {
-                Ok(Some(lease)) => lease.parent(),
+            let parent_lease = match read_validation_lease(read_state.clone(), parent_hash).await {
+                Ok(Some(lease)) => lease,
                 Ok(None) => {
                     return Ok(port::ExactHeaderAdmission::MissingParent { parent_hash });
                 }
@@ -552,6 +553,8 @@ where
                     return Ok(port::ExactHeaderAdmission::LocalError);
                 }
             };
+            let parent_frontier = parent_lease.parent();
+            let parent_read_at = tokio::time::Instant::now();
 
             let request = {
                 let selected = selected_chain.borrow();
@@ -579,15 +582,17 @@ where
             };
             let height = request.target.height;
             let prepared =
-                match prepare_header_target(read_state.clone(), adapter_key.clone(), request).await
+                match prepare_header_target_with_lease(adapter_key.clone(), request, parent_lease)
+                    .await
                 {
                     Ok(prepared) => prepared,
                     Err(error) => {
                         tracing::debug!(target: "bpv1_stage", block_id = %hash, ?error,
-                            "exact_header_prepare_failed");
+                        "exact_header_prepare_failed");
                         return Ok(port::ExactHeaderAdmission::target_failure(&error));
                     }
                 };
+            let prepared_at = tokio::time::Instant::now();
 
             match apply_header_target(
                 state,
@@ -604,6 +609,13 @@ where
                         tracing::debug!(target: "bpv1_stage", block_id = %hash, ?receipt,
                             "exact_header_apply_stalled");
                     }
+                    // Each stage's wall time, so a slow admission names its stage.
+                    tracing::debug!(target: "bpv1_stage", block_id = %hash,
+                        known_read = ?known_read_at.duration_since(started),
+                        parent_read = ?parent_read_at.duration_since(known_read_at),
+                        prepare = ?prepared_at.duration_since(parent_read_at),
+                        apply = ?prepared_at.elapsed(),
+                        "exact_header_stages");
                     Ok(port::ExactHeaderAdmission::applied(outcome, height))
                 }
                 Err(error) => match port::ExactHeaderAdmission::target_failure(&error) {
@@ -775,6 +787,64 @@ where
         + 'static,
     ReadState::Future: Send + 'static,
 {
+    let lease = match tokio::time::timeout(
+        ZAKURA_HEADER_SYNC_DRIVER_TIMEOUT,
+        read_state.oneshot(zakura_state::ReadRequest::HeaderValidationLease {
+            parent_hash: request.common_ancestor.hash,
+        }),
+    )
+    .await
+    {
+        Ok(Ok(zakura_state::ReadResponse::HeaderValidationLease(Some(lease)))) => lease,
+        Ok(Ok(zakura_state::ReadResponse::HeaderValidationLease(None))) => {
+            return Err(Arc::new(
+                zakura_header_chain::HeaderChainError::stale_target(
+                    zakura_header_chain::ErrorSubject::Branch(
+                        request.owner.header_authority().branch,
+                    ),
+                ),
+            ));
+        }
+        Ok(Ok(_)) => {
+            return Err(Arc::new(
+                zakura_header_chain::HeaderChainError::local_resource(
+                    zakura_header_chain::ErrorSubject::Branch(
+                        request.owner.header_authority().branch,
+                    ),
+                    None,
+                ),
+            ));
+        }
+        Ok(Err(error)) => {
+            return Err(Arc::new(
+                zakura_header_chain::HeaderChainError::local_resource(
+                    zakura_header_chain::ErrorSubject::Branch(
+                        request.owner.header_authority().branch,
+                    ),
+                    Some(error),
+                ),
+            ));
+        }
+        Err(_) => {
+            return Err(Arc::new(
+                zakura_header_chain::HeaderChainError::local_resource(
+                    zakura_header_chain::ErrorSubject::Branch(
+                        request.owner.header_authority().branch,
+                    ),
+                    None,
+                ),
+            ));
+        }
+    };
+
+    prepare_header_target_with_lease(adapter_key, request, lease).await
+}
+
+async fn prepare_header_target_with_lease(
+    adapter_key: port::AdapterKey,
+    request: port::PrepareHeaderTarget,
+    lease: zakura_header_chain::ValidationLease,
+) -> port::PrepareHeaderTargetReply {
     let port::PrepareHeaderTarget {
         source,
         owner,
@@ -783,52 +853,14 @@ where
         entries,
         completion,
     } = request;
+    if lease.parent() != common_ancestor {
+        return Err(Arc::new(
+            zakura_header_chain::HeaderChainError::stale_target(
+                zakura_header_chain::ErrorSubject::Branch(owner.header_authority().branch),
+            ),
+        ));
+    }
     let entries = entries.into_vec();
-    let lease = match tokio::time::timeout(
-        ZAKURA_HEADER_SYNC_DRIVER_TIMEOUT,
-        read_state.oneshot(zakura_state::ReadRequest::HeaderValidationLease {
-            parent_hash: common_ancestor.hash,
-        }),
-    )
-    .await
-    {
-        Ok(Ok(zakura_state::ReadResponse::HeaderValidationLease(Some(lease))))
-            if lease.parent() == common_ancestor =>
-        {
-            lease
-        }
-        Ok(Ok(zakura_state::ReadResponse::HeaderValidationLease(_))) => {
-            return Err(Arc::new(
-                zakura_header_chain::HeaderChainError::stale_target(
-                    zakura_header_chain::ErrorSubject::Branch(owner.header_authority().branch),
-                ),
-            ));
-        }
-        Ok(Ok(_)) => {
-            return Err(Arc::new(
-                zakura_header_chain::HeaderChainError::local_resource(
-                    zakura_header_chain::ErrorSubject::Branch(owner.header_authority().branch),
-                    None,
-                ),
-            ));
-        }
-        Ok(Err(error)) => {
-            return Err(Arc::new(
-                zakura_header_chain::HeaderChainError::local_resource(
-                    zakura_header_chain::ErrorSubject::Branch(owner.header_authority().branch),
-                    Some(error),
-                ),
-            ));
-        }
-        Err(_) => {
-            return Err(Arc::new(
-                zakura_header_chain::HeaderChainError::local_resource(
-                    zakura_header_chain::ErrorSubject::Branch(owner.header_authority().branch),
-                    None,
-                ),
-            ));
-        }
-    };
 
     let prepared = tokio::task::spawn_blocking(move || {
         let rules =
@@ -1157,16 +1189,17 @@ where
                     lease.common_ancestor,
                     lease.target,
                     lease.scope,
+                    lease.walked,
                 ))),
             ),
-            zakura_state::RetainedPathLeaseOutcome::TargetNotRetained => {
-                Ok(port::AcquirePathReply::TargetNotRetained)
+            zakura_state::RetainedPathLeaseOutcome::TargetNotRetained { walked } => {
+                Ok(port::AcquirePathReply::TargetNotRetained { walked })
             }
-            zakura_state::RetainedPathLeaseOutcome::NoLocatorIntersection => {
-                Ok(port::AcquirePathReply::NoLocatorIntersection)
+            zakura_state::RetainedPathLeaseOutcome::NoLocatorIntersection { walked } => {
+                Ok(port::AcquirePathReply::NoLocatorIntersection { walked })
             }
-            zakura_state::RetainedPathLeaseOutcome::HistoryPruned => {
-                Ok(port::AcquirePathReply::HistoryPruned)
+            zakura_state::RetainedPathLeaseOutcome::HistoryPruned { walked } => {
+                Ok(port::AcquirePathReply::HistoryPruned { walked })
             }
             zakura_state::RetainedPathLeaseOutcome::Busy => Ok(port::AcquirePathReply::Busy),
             zakura_state::RetainedPathLeaseOutcome::CapacityBusy(signal) => {
@@ -1982,6 +2015,7 @@ mod tests {
                     common_ancestor,
                     scope: owner.header_authority(),
                     idle_deadline: tokio::time::Instant::now(),
+                    walked: 0,
                 };
                 async move {
                     Ok::<_, zakura_state::BoxError>(
@@ -2484,5 +2518,155 @@ mod tests {
             selected_chain_contains(wrong_reply, hash).await,
             Err(PortError::Unavailable { source: None })
         ));
+    }
+
+    #[tokio::test]
+    async fn admit_exact_header_reads_the_parent_validation_lease_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use zakura_header_chain::{
+            ChainScore, EngineMode, EngineSnapshot, Frontier, FrontierSet, HeaderContextFact,
+            HeaderGeneration, SourceId, StateVersion, SuffixWork, ValidationLease,
+            VerifiedGeneration,
+        };
+
+        let network = zakura_chain::parameters::Network::new_regtest(Default::default());
+        let genesis = regtest_genesis_block().header.clone();
+        let parent = Frontier::new(block::Height(0), genesis.hash());
+        let parent_lease = ValidationLease::new(
+            parent,
+            vec![HeaderContextFact {
+                frontier: parent,
+                header: genesis.clone(),
+            }],
+            network.clone(),
+            [0u8; 32],
+        );
+
+        let mut child = *genesis;
+        child.previous_block_hash = parent.hash;
+        child.nonce.0[0] = child.nonce.0[0].wrapping_add(1);
+        let child = Arc::new(child);
+        let child_hash = child.hash();
+
+        let snapshot = EngineSnapshot {
+            mode: EngineMode::Integrated,
+            state_version: StateVersion::new(1),
+            header_generation: HeaderGeneration::new(1),
+            verified_generation: VerifiedGeneration::new(1),
+            frontiers: FrontierSet {
+                finalized: parent,
+                header_best: parent,
+                verified_best: parent,
+            },
+            header_best_score: ChainScore::new(SuffixWork::zero(), parent.hash),
+            oldest_retained_height: parent.height,
+            alarms: Default::default(),
+        };
+        let (_selected_tx, selected_rx) = tokio::sync::watch::channel(Some(snapshot));
+
+        let parent_reads = Arc::new(AtomicUsize::new(0));
+        let parent_reads_clone = Arc::clone(&parent_reads);
+        let lease_for_read = parent_lease.clone();
+        let read_state = tower::service_fn(move |request| {
+            let parent_reads = Arc::clone(&parent_reads_clone);
+            let lease = lease_for_read.clone();
+            async move {
+                Ok::<_, zakura_state::BoxError>(match request {
+                    zakura_state::ReadRequest::HeaderValidationLease { parent_hash }
+                        if parent_hash == child_hash =>
+                    {
+                        zakura_state::ReadResponse::HeaderValidationLease(None)
+                    }
+                    zakura_state::ReadRequest::HeaderValidationLease { parent_hash }
+                        if parent_hash == parent.hash =>
+                    {
+                        parent_reads.fetch_add(1, Ordering::SeqCst);
+                        zakura_state::ReadResponse::HeaderValidationLease(Some(lease))
+                    }
+                    request => panic!("unexpected exact-header read request: {request:?}"),
+                })
+            }
+        });
+        let state = tower::service_fn(move |_: zakura_state::Request| async move {
+            Err::<zakura_state::Response, zakura_state::BoxError>("unexpected apply".into())
+        });
+
+        let port = HeaderChainServicePort::new(
+            state,
+            read_state,
+            zakura_state::HeaderChainBodyEvidenceAuthority::new_test(),
+            network,
+            selected_rx,
+            zakura_consensus::AnnouncementClaims::default(),
+        );
+
+        let _ = port
+            .admit_exact_header(
+                child,
+                SourceId::from_digest([0x5a; 32]),
+                1,
+                std::num::NonZeroU64::MIN,
+            )
+            .await
+            .expect("exact-header admission returns a structured outcome");
+        assert_eq!(
+            parent_reads.load(Ordering::SeqCst),
+            1,
+            "admit_exact_header must reuse the fetched parent validation lease instead of reading it twice"
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_header_target_with_lease_rejects_a_mismatched_parent_frontier() {
+        use zakura_header_chain::{
+            ChainScore, EngineMode, EngineSnapshot, ErrorCategory, Frontier, FrontierSet,
+            HeaderContextFact, HeaderGeneration, SourceId, StateVersion, SuffixWork,
+            ValidationLease, VerifiedGeneration,
+        };
+
+        let network = zakura_chain::parameters::Network::new_regtest(Default::default());
+        let genesis = regtest_genesis_block().header.clone();
+        let parent = Frontier::new(block::Height(0), genesis.hash());
+        let stale_parent = Frontier::new(block::Height(1), block::Hash([0x99; 32]));
+        let stale_lease = ValidationLease::new(
+            stale_parent,
+            vec![HeaderContextFact {
+                frontier: stale_parent,
+                header: genesis.clone(),
+            }],
+            network,
+            [0u8; 32],
+        );
+
+        let snapshot = EngineSnapshot {
+            mode: EngineMode::Integrated,
+            state_version: StateVersion::new(1),
+            header_generation: HeaderGeneration::new(1),
+            verified_generation: VerifiedGeneration::new(1),
+            frontiers: FrontierSet {
+                finalized: parent,
+                header_best: parent,
+                verified_best: parent,
+            },
+            header_best_score: ChainScore::new(SuffixWork::zero(), parent.hash),
+            oldest_retained_height: parent.height,
+            alarms: Default::default(),
+        };
+        let mut child = *genesis;
+        child.previous_block_hash = parent.hash;
+        let request = port::PrepareHeaderTarget::exact_header(
+            Arc::new(child),
+            parent,
+            &snapshot,
+            SourceId::from_digest([0x5a; 32]),
+            1,
+            std::num::NonZeroU64::MIN,
+        )
+        .expect("exact-header request builds");
+
+        let error = prepare_header_target_with_lease(port::AdapterKey::new(), request, stale_lease)
+            .await
+            .expect_err("a lease whose parent differs from common_ancestor must be rejected");
+        assert_eq!(error.category, ErrorCategory::StaleTargetOrGeneration);
     }
 }

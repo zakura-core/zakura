@@ -1,6 +1,6 @@
 //! Production BPv1 node wiring for `zakurad`.
 //!
-//! Attaches BPv1 as an opt-in v2 front on `Zakura` and `Dual` stacks only
+//! Attaches BPv1 as a v2 front on `Zakura` and `Dual` stacks only
 //! (strictly absent in `Legacy`, zero changes under `peer/`, `peer_set/`,
 //! `inbound/`, or `ChainSync` per `dual-1`).
 
@@ -113,11 +113,11 @@ where
     }
 }
 
-/// Builds the opt-in BPv1 [`CustomService`] and [`Bpv1Handle`] for `Zakura` / `Dual` startup,
+/// Builds the BPv1 [`CustomService`] and [`Bpv1Handle`] for `Zakura` / `Dual` startup,
 /// sharing `body_claims` with native `block_sync`.
 ///
 /// The service follows `committed_snapshots`: the verified tip moves its
-/// propagation window and ends committed fallback blocks, and the best header
+/// propagation window and ends committed collecting and fallback blocks, and the best header
 /// wakes metadata pending on its parent.
 ///
 /// Sizes `DecodedBlockPool` to cover `decoded_backend_blocks` (non-finalized

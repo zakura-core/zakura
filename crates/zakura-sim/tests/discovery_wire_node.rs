@@ -26,7 +26,7 @@ use zakura_network::{
 };
 use zakura_sim::{
     harness::{
-        discovery_service::{spawn, NodeSpec},
+        discovery_service::{spawn, NodeSpec, EXCHANGE_BUDGET_MS},
         header_sync::wire_config,
         LinkEntry, LinkSpec, NetScenario,
     },
@@ -50,9 +50,11 @@ const DISCOVERY_TASKS: [&str; 5] = [
     "discovery_source",
 ];
 
-/// Runs the node with one verification slot and `peer-1`'s address, where
-/// no peer listens, as its static candidate, and `peer-0` dialing and
-/// opening a discovery stream, under the all-defaults Plan.
+/// Runs the node with one verification slot, `peer-1`'s address as its
+/// bootstrap peer and `peer-2`'s as a book entry, where no peer listens on
+/// either, and `peer-0` dialing and opening a discovery stream, under the
+/// all-defaults Plan. Only the bootstrap dialer dials a bootstrap peer, so
+/// the book entry is what the candidate dialer dials.
 fn run() -> RunReport {
     let mut sim = Sim::new(wire_config(), Plan::from_fuzz(&[]));
     spawn(
@@ -61,6 +63,7 @@ fn run() -> RunReport {
         &NodeSpec {
             verification_slots: 1,
             static_candidates: vec![1],
+            book_candidates: vec![2],
             peer_sample_limit: None,
         },
         &[PeerSpec {
@@ -136,6 +139,7 @@ fn run_peers(static_candidates: Vec<usize>, peers: &[PeerSpec]) -> RunReport {
         &NodeSpec {
             verification_slots: 1,
             static_candidates,
+            book_candidates: Vec::new(),
             peer_sample_limit: None,
         },
         peers,
@@ -431,6 +435,7 @@ fn a_redial_the_peer_never_handled() {
                 &NodeSpec {
                     verification_slots: 1,
                     static_candidates: vec![0],
+                    book_candidates: Vec::new(),
                     peer_sample_limit: None,
                 },
                 &peers,
@@ -591,11 +596,14 @@ fn a_peer_holds_an_answer_and_asks_on_its_own() {
     assert_eq!(closes(&report), ["discovery_exchange_complete"]);
 }
 
-/// A peer that holds an answer past the node's 2 s initial wait times the
-/// exchange out, and the node closes with `discovery_exchange_timed_out`.
-/// Without its `Peers`, the node's `GetPeers` exchange is still open when
-/// the session retires its queries, so the writer fence resets only the
-/// session, and the timeout still names the close.
+/// A peer that holds an answer past the node's discovery-only exchange
+/// budget ([`EXCHANGE_BUDGET_MS`]) times the exchange out, and the node
+/// closes with `discovery_exchange_timed_out`. An answer that arrives after
+/// the 2 s initial wait but within the budget still completes the
+/// exchange, because the listening node waits out the budget for its
+/// dialer. Without its `Peers`, the node's `GetPeers` exchange is still
+/// open when the session retires its queries, so the writer fence resets
+/// only the session, and the timeout still names the close.
 #[test]
 fn a_held_answer_times_the_exchange_out() {
     for answer in [Answer::Hello, Answer::Peers] {
@@ -604,7 +612,7 @@ fn a_held_answer_times_the_exchange_out() {
             DiscoveryScript {
                 holds: vec![Hold {
                     answer,
-                    until_ms: 3_000,
+                    until_ms: EXCHANGE_BUDGET_MS + 1_000,
                 }],
                 ..DiscoveryScript::default()
             },

@@ -2,18 +2,7 @@
 
 use super::read_close_cause::Link;
 use super::*;
-use crate::zakura::{
-    legacy_gossip::{
-        LegacyRequestFrame, LegacyResponseCodec, LEGACY_REQUESTS_BUDGET, MSG_RESPONSE_PONG,
-    },
-    regulation::OutputByteBudget,
-    RequestResponseService,
-};
-use zakura_chain::{
-    block::Block,
-    serialization::{ZcashDeserializeInto as _, ZcashSerialize as _},
-    transaction::UnminedTx,
-};
+use crate::zakura::{regulation::OutputByteBudget, RequestResponseService};
 use zakura_rt::sync::counter::{AtomicUsize, Ordering};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -639,9 +628,29 @@ async fn cancelling_the_connection_ends_a_stalled_response_write() -> Result<(),
     Ok(())
 }
 
-/// A legacy request service that counts its calls, waits for the test's release, and
-/// answers with `answer`. It rejects a frame that fails legacy request decoding as a
-/// protocol fault on the call's first poll, as `LegacyGossipSink` does.
+/// The stream kind of this file's counted request service.
+const REQUEST_KIND: u16 = 914;
+/// The only request type the counted service accepts.
+const REQUEST_TYPE: u16 = 1;
+/// The only request payload length the counted service accepts.
+const REQUEST_LEN: usize = 33;
+
+/// Rejects a frame that isn't a [`REQUEST_TYPE`] request of [`REQUEST_LEN`]
+/// bytes as a protocol fault.
+fn check_counted_request(frame: &Frame) -> Result<(), SinkReject> {
+    if frame.message_type == REQUEST_TYPE && frame.payload.len() == REQUEST_LEN {
+        Ok(())
+    } else {
+        Err(SinkReject::protocol(
+            CloseRow::CONN_CLOSE_23,
+            "the test service accepts one request shape",
+        ))
+    }
+}
+
+/// A request service that counts its calls, waits for the test's release, and
+/// answers with `answer`. It rejects a malformed request as a protocol fault on
+/// the call's first poll.
 #[derive(Debug)]
 struct CountedRequests {
     streams: [Stream; 1],
@@ -675,8 +684,7 @@ impl RequestResponseService for CountedRequests {
         frame: Frame,
     ) -> BoxRunFuture<'a, Result<Vec<Frame>, SinkReject>> {
         Box::pin(async move {
-            LegacyRequestFrame::decode_frame(frame)
-                .map_err(|error| SinkReject::protocol(CloseRow::CONN_CLOSE_23, error))?;
+            check_counted_request(&frame)?;
             self.started.fetch_add(1, Ordering::Relaxed);
             let _release = self.release.acquire().await;
             Ok(self.answer.clone())
@@ -684,15 +692,13 @@ impl RequestResponseService for CountedRequests {
     }
 
     fn check_request(&self, _stream_kind: u16, frame: &Frame) -> Result<(), SinkReject> {
-        LegacyRequestFrame::decode_frame(frame.clone())
-            .map(drop)
-            .map_err(|error| SinkReject::protocol(CloseRow::CONN_CLOSE_23, error))
+        check_counted_request(frame)
     }
 }
 
-/// One link's legacy request workers, which share their kind's output gate, as a
+/// One link's request workers, which share their kind's output gate, as a
 /// connection's streams do.
-struct LegacyRequests {
+struct Requests {
     link: Link,
     output: OutputByteBudget,
     raw: FrameGate,
@@ -703,13 +709,13 @@ struct LegacyRequests {
     held: Vec<(SendStream, RecvStream)>,
 }
 
-impl LegacyRequests {
+impl Requests {
     async fn connect(output_bytes: u64, answer: Vec<Frame>) -> Result<Self, BoxError> {
         let started = Arc::new(AtomicUsize::new(0));
         let release = Arc::new(Semaphore::new(0));
         let registry = Arc::new(ServiceRegistry::new(vec![Arc::new(CountedRequests {
             streams: [Stream {
-                kind: LEGACY_REQUEST_STREAM_KIND,
+                kind: REQUEST_KIND,
                 version: 1,
                 frame_cap: 1024,
                 capability: 1 << 20,
@@ -769,7 +775,7 @@ impl LegacyRequests {
             send,
             recv,
             StreamPrelude {
-                stream_kind: LEGACY_REQUEST_STREAM_KIND,
+                stream_kind: REQUEST_KIND,
                 ..prelude(Some(7))
             },
             context,
@@ -812,55 +818,26 @@ impl LegacyRequests {
     }
 }
 
-/// A request for one block: a compact count and its hash.
-fn one_block_request() -> Vec<u8> {
-    let mut payload = vec![1];
-    payload.extend_from_slice(&[7; 32]);
-    payload
+/// A request the counted service accepts.
+fn valid_request() -> Vec<u8> {
+    vec![7; REQUEST_LEN]
 }
 
-/// The bound of `one_block_request` on this file's streams.
-fn one_block_bound() -> ResponseBound {
-    let frame = Frame {
-        message_type: LEGACY_REQUEST_BLOCKS_BY_HASH,
-        flags: 0,
-        payload: one_block_request(),
-    };
-    response_bound(
-        LEGACY_REQUEST_STREAM_KIND,
-        &frame,
-        test_connection_limits(),
-        1024,
-        u64::MAX,
-    )
-    .expect("an unlimited gate fits every bound")
-}
-
-fn pong() -> Vec<Frame> {
-    vec![Frame {
-        message_type: MSG_RESPONSE_PONG,
-        flags: 0,
-        payload: 7u64.to_le_bytes().to_vec(),
-    }]
-}
-
-/// With the connection's output saturated, a further block request reads its frame
+/// With the connection's output saturated, a further request reads its frame
 /// and stops. Its service never runs, so no result exists to retain. Returned output
 /// lets the request run under its own reservation.
 #[tokio::test]
 async fn a_saturated_output_budget_holds_a_request_before_its_service() -> Result<(), BoxError> {
     const OUTPUT: u64 = 8 << 20;
-    let mut requests = LegacyRequests::connect(OUTPUT, Vec::new()).await?;
+    let mut requests = Requests::connect(OUTPUT, Vec::new()).await?;
     let saturating = requests
         .output_gate()
         .admit(OUTPUT)
         .now_or_never()
         .ok_or("an idle budget funds the charge")?;
-    let frame_bytes = 8 + one_block_request().len() as u64;
+    let frame_bytes = 8 + valid_request().len() as u64;
 
-    let (worker, _cancel) = requests
-        .start(LEGACY_REQUEST_BLOCKS_BY_HASH, one_block_request())
-        .await?;
+    let (worker, _cancel) = requests.start(REQUEST_TYPE, valid_request()).await?;
     requests.until_raw(frame_bytes).await?;
     tokio::time::sleep(HELD).await;
     assert_eq!(requests.calls(), 0, "an unfunded request does not execute");
@@ -875,7 +852,7 @@ async fn a_saturated_output_budget_holds_a_request_before_its_service() -> Resul
     requests.until_calls(1).await?;
     assert_eq!(
         requests.output.granted(),
-        one_block_bound().bytes,
+        response_bound(OUTPUT).bytes,
         "the call runs under its whole reservation"
     );
 
@@ -887,61 +864,16 @@ async fn a_saturated_output_budget_holds_a_request_before_its_service() -> Resul
     Ok(())
 }
 
-/// A ping runs in the room a large reservation leaves, and on a full gate it waits
-/// for that room.
-#[tokio::test]
-async fn a_small_request_runs_beside_a_large_reservation() -> Result<(), BoxError> {
-    const OUTPUT: u64 = 8 << 20;
-    const LEFT: u64 = 1024;
-    let mut requests = LegacyRequests::connect(OUTPUT, pong()).await?;
-    requests.release.add_permits(2);
-
-    let large = requests
-        .output_gate()
-        .admit(OUTPUT - LEFT)
-        .now_or_never()
-        .ok_or("an idle budget funds the reservation")?;
-    let (beside, _cancel) = requests.start(LEGACY_REQUEST_PING, Vec::new()).await?;
-    timeout(TEST_TIMEOUT, beside).await??;
-    assert_eq!(requests.calls(), 1);
-    assert_eq!(requests.output.granted(), OUTPUT - LEFT);
-
-    let rest = requests
-        .output_gate()
-        .admit(LEFT)
-        .now_or_never()
-        .ok_or("the reservation left this room")?;
-    let (waiting, _cancel) = requests.start(LEGACY_REQUEST_PING, Vec::new()).await?;
-    tokio::time::sleep(HELD).await;
-    assert_eq!(
-        requests.calls(),
-        1,
-        "a full gate holds the ping before its call"
-    );
-    assert_eq!(requests.output.granted(), OUTPUT);
-
-    drop(rest);
-    timeout(TEST_TIMEOUT, waiting).await??;
-    assert_eq!(requests.calls(), 2);
-    assert_eq!(requests.output.granted(), OUTPUT - LEFT);
-
-    drop(large);
-    requests.link.close().await;
-    Ok(())
-}
-
 /// Cancelling the connection returns a reservation that funds a running call, and a
 /// cancelled wait for a reservation takes nothing.
 #[tokio::test]
 async fn cancelling_a_request_returns_its_reservation() -> Result<(), BoxError> {
     const OUTPUT: u64 = 8 << 20;
-    let mut requests = LegacyRequests::connect(OUTPUT, Vec::new()).await?;
+    let mut requests = Requests::connect(OUTPUT, Vec::new()).await?;
 
-    let (running, cancel_running) = requests
-        .start(LEGACY_REQUEST_BLOCKS_BY_HASH, one_block_request())
-        .await?;
+    let (running, cancel_running) = requests.start(REQUEST_TYPE, valid_request()).await?;
     requests.until_calls(1).await?;
-    let reserved = one_block_bound().bytes;
+    let reserved = response_bound(OUTPUT).bytes;
     assert_eq!(requests.output.granted(), reserved);
     cancel_running.cancel();
     timeout(TEST_TIMEOUT, running).await??;
@@ -953,12 +885,8 @@ async fn cancelling_a_request_returns_its_reservation() -> Result<(), BoxError> 
         .admit(OUTPUT)
         .now_or_never()
         .ok_or("cancellation returned the budget")?;
-    let (waiting, cancel_waiting) = requests
-        .start(LEGACY_REQUEST_BLOCKS_BY_HASH, one_block_request())
-        .await?;
-    requests
-        .until_raw(8 + one_block_request().len() as u64)
-        .await?;
+    let (waiting, cancel_waiting) = requests.start(REQUEST_TYPE, valid_request()).await?;
+    requests.until_raw(8 + valid_request().len() as u64).await?;
     cancel_waiting.cancel();
     timeout(TEST_TIMEOUT, waiting).await??;
     assert_eq!(requests.calls(), 1, "the cancelled wait never ran its call");
@@ -978,13 +906,11 @@ async fn cancelling_a_request_returns_its_reservation() -> Result<(), BoxError> 
 #[tokio::test]
 async fn a_stopped_response_stream_cancels_its_request() -> Result<(), BoxError> {
     const OUTPUT: u64 = 8 << 20;
-    let mut requests = LegacyRequests::connect(OUTPUT, Vec::new()).await?;
+    let mut requests = Requests::connect(OUTPUT, Vec::new()).await?;
 
-    let (running, connection) = requests
-        .start(LEGACY_REQUEST_BLOCKS_BY_HASH, one_block_request())
-        .await?;
+    let (running, connection) = requests.start(REQUEST_TYPE, valid_request()).await?;
     requests.until_calls(1).await?;
-    assert_eq!(requests.output.granted(), one_block_bound().bytes);
+    assert_eq!(requests.output.granted(), response_bound(OUTPUT).bytes);
     requests.stop_last_response()?;
     timeout(TEST_TIMEOUT, running)
         .await
@@ -998,12 +924,8 @@ async fn a_stopped_response_stream_cancels_its_request() -> Result<(), BoxError>
         .admit(OUTPUT)
         .now_or_never()
         .ok_or("the stop returned the budget")?;
-    let (waiting, connection) = requests
-        .start(LEGACY_REQUEST_BLOCKS_BY_HASH, one_block_request())
-        .await?;
-    requests
-        .until_raw(8 + one_block_request().len() as u64)
-        .await?;
+    let (waiting, connection) = requests.start(REQUEST_TYPE, valid_request()).await?;
+    requests.until_raw(8 + valid_request().len() as u64).await?;
     requests.stop_last_response()?;
     timeout(TEST_TIMEOUT, waiting)
         .await
@@ -1026,18 +948,16 @@ async fn a_stopped_response_stream_cancels_its_request() -> Result<(), BoxError>
 #[tokio::test]
 async fn a_stopped_protocol_invalid_request_still_closes_the_connection() -> Result<(), BoxError> {
     const OUTPUT: u64 = 8 << 20;
-    let mut trailing = one_block_request();
+    let mut trailing = valid_request();
     trailing.push(0);
-    let mut requests = LegacyRequests::connect(OUTPUT, Vec::new()).await?;
+    let mut requests = Requests::connect(OUTPUT, Vec::new()).await?;
 
     let saturating = requests
         .output_gate()
         .admit(OUTPUT)
         .now_or_never()
         .ok_or("the gate starts empty")?;
-    let (waiting, connection) = requests
-        .start(LEGACY_REQUEST_BLOCKS_BY_HASH, trailing.clone())
-        .await?;
+    let (waiting, connection) = requests.start(REQUEST_TYPE, trailing.clone()).await?;
     requests.until_raw(8 + trailing.len() as u64).await?;
     assert!(!connection.is_cancelled(), "the request waits on the gate");
     requests.stop_last_response()?;
@@ -1072,19 +992,19 @@ async fn a_stopped_protocol_invalid_request_still_closes_the_connection() -> Res
 /// with a stop that has already resolved.
 #[tokio::test]
 async fn an_already_stopped_call_reports_its_protocol_fault() -> Result<(), BoxError> {
-    let mut trailing = one_block_request();
+    let mut trailing = valid_request();
     trailing.push(0);
-    let requests = LegacyRequests::connect(8 << 20, Vec::new()).await?;
+    let requests = Requests::connect(8 << 20, Vec::new()).await?;
     let context = tabled_context(None, 128);
     let call = |payload: Vec<u8>| {
         requests.registry.request(
             context.peer_id.clone(),
-            LEGACY_REQUEST_STREAM_KIND,
+            REQUEST_KIND,
             7,
             1024,
             context.limits.max_message_bytes,
             Frame {
-                message_type: LEGACY_REQUEST_BLOCKS_BY_HASH,
+                message_type: REQUEST_TYPE,
                 flags: 0,
                 payload,
             },
@@ -1102,253 +1022,12 @@ async fn an_already_stopped_call_reports_its_protocol_fault() -> Result<(), BoxE
 
     let stopped = std::future::ready(());
     zakura_rt::pin!(stopped);
-    let response = call_until_stopped(
-        &context.connection_token,
-        call(one_block_request()),
-        stopped,
-    )
-    .await;
+    let response =
+        call_until_stopped(&context.connection_token, call(valid_request()), stopped).await;
     assert!(response.is_none(), "the stop ends a pending call");
     assert_eq!(requests.calls(), 1, "the call ran up to its first wait");
 
     requests.link.close().await;
-    Ok(())
-}
-
-/// A peer's small frame cap does not shrink a request's reservation. The mempool
-/// encoder builds its whole one-frame answer before any write checks the cap, so
-/// the call runs under the request's full bound, and a gate that cannot hold that
-/// bound refuses the request before its service runs.
-#[tokio::test]
-async fn a_small_frame_cap_request_funds_its_full_bound_before_the_service() -> Result<(), BoxError>
-{
-    const SMALL_CAP: u32 = 64;
-    let request = Frame {
-        message_type: LEGACY_REQUEST_MEMPOOL_TRANSACTION_IDS,
-        flags: 0,
-        payload: Vec::new(),
-    };
-    let bound = response_bound(
-        LEGACY_REQUEST_STREAM_KIND,
-        &request,
-        test_connection_limits(),
-        SMALL_CAP,
-        u64::MAX,
-    )
-    .ok_or("an unlimited gate fits every bound")?;
-    assert!(
-        bound.bytes > u64::from(SMALL_CAP),
-        "the bound ignores the cap"
-    );
-
-    let mut requests = LegacyRequests::connect(8 << 20, Vec::new()).await?;
-    let (worker, _cancel) = requests
-        .start_capped(
-            LEGACY_REQUEST_MEMPOOL_TRANSACTION_IDS,
-            Vec::new(),
-            SMALL_CAP,
-        )
-        .await?;
-    requests.until_calls(1).await?;
-    assert_eq!(
-        requests.output.granted(),
-        bound.bytes,
-        "the call runs under the full bound"
-    );
-    requests.release.add_permits(1);
-    timeout(TEST_TIMEOUT, worker).await??;
-    assert_eq!(requests.output.granted(), 0);
-    requests.link.close().await;
-
-    let mut requests = LegacyRequests::connect(bound.bytes - 1, Vec::new()).await?;
-    let (worker, _cancel) = requests
-        .start_capped(
-            LEGACY_REQUEST_MEMPOOL_TRANSACTION_IDS,
-            Vec::new(),
-            SMALL_CAP,
-        )
-        .await?;
-    timeout(TEST_TIMEOUT, worker).await??;
-    assert_eq!(
-        requests.calls(),
-        0,
-        "a gate below the bound refuses the call"
-    );
-    assert_eq!(requests.output.granted(), 0);
-    assert_eq!(requests.raw_budget.granted(), 0);
-    requests.link.close().await;
-    Ok(())
-}
-
-/// A peer's tiny frame cap would split one block into a frame per object byte. The
-/// bound counts each frame's overhead, so it exceeds the kind's output share, and
-/// the request is refused before its service runs.
-#[tokio::test]
-async fn a_tiny_frame_cap_block_request_is_refused_before_its_service() -> Result<(), BoxError> {
-    // A frame header, a response chunk header, and one object byte.
-    const TINY_CAP: u32 = 18;
-    let share = LEGACY_REQUESTS_BUDGET.output;
-    let request = Frame {
-        message_type: LEGACY_REQUEST_BLOCKS_BY_HASH,
-        flags: 0,
-        payload: one_block_request(),
-    };
-    let limits = test_connection_limits();
-    let unlimited = response_bound(
-        LEGACY_REQUEST_STREAM_KIND,
-        &request,
-        limits,
-        TINY_CAP,
-        u64::MAX,
-    )
-    .ok_or("an unlimited gate fits every bound")?;
-    assert!(
-        unlimited.bytes > share,
-        "the frames' overhead exceeds the share"
-    );
-    assert_eq!(
-        response_bound(
-            LEGACY_REQUEST_STREAM_KIND,
-            &request,
-            limits,
-            TINY_CAP,
-            share
-        ),
-        None
-    );
-
-    let mut requests = LegacyRequests::connect(share, Vec::new()).await?;
-    let (worker, _cancel) = requests
-        .start_capped(LEGACY_REQUEST_BLOCKS_BY_HASH, one_block_request(), TINY_CAP)
-        .await?;
-    timeout(TEST_TIMEOUT, worker).await??;
-    assert_eq!(requests.calls(), 0, "the service never runs");
-    assert_eq!(requests.output.granted(), 0);
-    assert_eq!(requests.raw_budget.granted(), 0);
-    requests.link.close().await;
-    Ok(())
-}
-
-/// Each kind reserves from its own limit. Small kinds stay small, and a request with
-/// no derivable limit gets the compatibility response cap.
-#[test]
-fn each_request_kind_reserves_its_own_bound() {
-    let limits = test_connection_limits();
-    const CAP: u32 = 1 << 20;
-    let bound = |kind: u16, message_type: u16, payload: Vec<u8>| {
-        let frame = Frame {
-            message_type,
-            flags: 0,
-            payload,
-        };
-        response_bound(kind, &frame, limits, CAP, u64::MAX)
-            .expect("an unlimited gate fits every bound")
-    };
-    let legacy = |message_type, payload| bound(LEGACY_REQUEST_STREAM_KIND, message_type, payload);
-    let hashes = |count: u8| {
-        let mut payload = vec![count];
-        payload.extend(std::iter::repeat_n(7, usize::from(count) * 32));
-        payload
-    };
-    let max = ResponseBound::MAX;
-
-    for small in [LEGACY_REQUEST_PING, LEGACY_REQUEST_PUSH_TRANSACTION] {
-        assert_eq!(
-            legacy(small, Vec::new()),
-            ResponseBound {
-                bytes: response_frame_bytes(8)
-            }
-        );
-    }
-    let hashes_bound = legacy(LEGACY_REQUEST_FIND_BLOCKS, Vec::new());
-    assert!(hashes_bound.bytes <= response_frame_bytes(17 + 500 * 32));
-    for one_frame in [
-        LEGACY_REQUEST_FIND_HEADERS,
-        LEGACY_REQUEST_MEMPOOL_TRANSACTION_IDS,
-    ] {
-        let bound = legacy(one_frame, Vec::new());
-        assert!(
-            bound.bytes > u64::from(CAP),
-            "a one-frame bound ignores the frame cap"
-        );
-        assert!(bound.bytes <= response_frame_bytes(8 + MAX_PROTOCOL_MESSAGE_LEN));
-    }
-
-    let one_block = legacy(LEGACY_REQUEST_BLOCKS_BY_HASH, hashes(1));
-    assert!(one_block.bytes > MAX_PROTOCOL_MESSAGE_LEN as u64);
-    assert!(one_block.bytes < 2 * MAX_PROTOCOL_MESSAGE_LEN as u64);
-    let many_blocks = legacy(LEGACY_REQUEST_BLOCKS_BY_HASH, hashes(200));
-    assert!(many_blocks.bytes > max.bytes, "headers add to the cap");
-    assert!(many_blocks.bytes < max.bytes + 64 * 1024);
-
-    assert_eq!(bound(900, LEGACY_REQUEST_PING, Vec::new()), max);
-    assert_eq!(legacy(LEGACY_REQUEST_BLOCKS_BY_HASH, vec![9; 3]), max);
-    assert_eq!(legacy(u16::MAX, Vec::new()), max);
-}
-
-/// A real block's response under a peer's small negotiated caps stays within its
-/// reservation, so a peer cannot shrink a reservation by negotiating them down.
-#[test]
-fn the_bound_covers_an_encoded_response_under_small_caps() -> Result<(), BoxError> {
-    let block: Arc<Block> =
-        Arc::new(zakura_test::vectors::BLOCK_TESTNET_141042_BYTES.zcash_deserialize_into()?);
-    let transaction = UnminedTx::from(block.transactions[0].clone());
-    for (frame_cap, message_cap) in [
-        (1 << 20, 4 << 20),
-        (1 << 20, 64),
-        (64, 1 << 20),
-        (64, 64),
-        (32, 1 << 20),
-    ] {
-        let mut limits = test_connection_limits();
-        limits.max_message_bytes = message_cap;
-        let mut transaction_request = vec![1];
-        InventoryHash::from(transaction.id()).zcash_serialize(&mut transaction_request)?;
-        let mut block_request = vec![2];
-        block_request.extend_from_slice(&[7; 64]);
-        for (message_type, payload, response) in [
-            (
-                LEGACY_REQUEST_BLOCKS_BY_HASH,
-                block_request,
-                Response::Blocks(vec![
-                    InventoryResponse::Available((block.clone().into(), None)),
-                    InventoryResponse::Missing(block.hash()),
-                ]),
-            ),
-            (
-                LEGACY_REQUEST_TRANSACTIONS_BY_ID,
-                transaction_request,
-                Response::Transactions(vec![InventoryResponse::Available((
-                    transaction.clone(),
-                    None,
-                ))]),
-            ),
-        ] {
-            let frame = Frame {
-                message_type,
-                flags: 0,
-                payload,
-            };
-            let bound = response_bound(
-                LEGACY_REQUEST_STREAM_KIND,
-                &frame,
-                limits,
-                frame_cap,
-                u64::MAX,
-            )
-            .ok_or("an unlimited gate fits every bound")?;
-            let frames = LegacyResponseCodec::encode_response(7, response, frame_cap, message_cap)?;
-            let bytes: u64 = frames
-                .iter()
-                .map(|frame| response_frame_bytes(frame.payload.len()))
-                .sum();
-            assert!(
-                bytes <= bound.bytes,
-                "{} frames of {bytes} bytes exceed {bound:?}",
-                frames.len(),
-            );
-        }
-    }
     Ok(())
 }
 

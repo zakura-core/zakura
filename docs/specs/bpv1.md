@@ -49,9 +49,9 @@ the BPv1 implementation decisions:
   and `BlockDone`, never `Have`. `BlockDone` means the sender holds every
   part. Repair rounds, but not normal pulls, may ask any `BlockDone` peer.
 - **`Have`s to the proposer (decision-32):** Every node announces to the
-  proposer each verified part that the proposer did not send it, at once and
-  unpaced. The proposer never pulls these parts. Its trace then records when
-  each neighbour obtained each part.
+  proposer each verified part that the proposer did not send it, unpaced and
+  batched like other `Have`s. The proposer never pulls these parts. Its trace
+  then records when each neighbour obtained each part.
 - **Estimate-based repair (decision-22):** Repair starts after `SLOW_X` × one
   part's estimated arrival time without progress, doubling per round. The first
   repair round releases the body claim, so native block sync races.
@@ -120,7 +120,53 @@ enter the existing consensus block-validation path.
 
 A node MUST keep at most one submission of a block in that path at a time. Its
 body claim keeps native block sync off the block from admission until the
-reconstruction deadline. Assembly extends a live claim until a verdict or the
+reconstruction deadline. The node MUST install the claim before it submits the
+header to header admission. Native block sync requests the bodies of the
+headers that header admission publishes, so a later claim can lose that race.
+Metadata that leaves admission without a block slot releases the claim, and
+native block sync then fetches the body at once. Metadata whose parent
+headerchain lacks also releases the claim while it waits, but native block
+sync cannot fetch that body either, and the retry claims it again. Metadata
+that the node refuses to keep waiting releases the claim like any other exit.
+After any other release but the block's commitment to the chain, no later copy
+claims the body while the block stays in BPv1's window, so metadata that BPv1
+keeps rejecting cannot keep native block sync off the block. BPv1 can still
+deliver the block without a claim. While BPv1's window holds no height, as
+while the node catches up, no metadata claims a body.
+
+When native block sync learns a header before BPv1 claims its body, and the
+height lies in BPv1's window (section 2) while BPv1 has a live session, native
+block sync reserves the body for the metadata grace: `2 ×` the median path RTT
+plus `META_GRACE_FLOOR`, at most `META_GRACE_MAX`. `HeaderMeta` that arrives
+in the grace turns the reservation into the claim. A reservation holds native
+block sync only while the header's height lies in the window, because header
+sync reserves at the height that a peer's status names. Asked about a height
+outside the window, the node ends the reservation. Native block sync
+reserves each block at most once, and never reserves a block that it saw
+claimed, so BPv1 delays a body by at most one grace before its claim, and never
+after a release. A release for any reason but the block's commitment to the
+chain marks the block, so a later request is never reserved. A mark stays until
+the window moves above the window's top when the node last saw the block, so a
+peer's height never ends a mark early. The node remembers at most 1,024 such
+blocks, and reserves nothing new at that cap. A block that the cap leaves
+unmarked still stops reservations at or below the window's top until the
+window moves above it. The node also remembers at most 1,024 released blocks,
+and a release that the cap leaves unrecorded stops every claim until the window
+moves above the window's top at that release. A request that native
+block sync started before any claim or reservation runs to completion. Removing
+an expired claim or reservation wakes every holder whose timer waited on it.
+Header sync and native block sync both reserve, so a new claim or reservation
+that expires before every other entry wakes every holder too.
+
+A peer with a live BPv1 session sends `HeaderMeta`, which carries the header,
+for each block it admits. So header sync MUST NOT fetch a header in BPv1's
+window from that peer while a claim or reservation on the header's hash is
+live. Header sync's first wait takes the same once-per-hash reservation as
+native block sync, so the header and its body share one grace. Header sync
+fetches the header when the claim is released or the reservation expires. It
+fetches a header from a peer without BPv1 at once.
+
+Assembly extends a live claim until a verdict or the
 verification deadline, which starts at the first submission. It never renews an
 expired claim, because block sync may already fetch the body. When the
 verification deadline passes, the node MUST use the existing block-download
@@ -327,7 +373,7 @@ the admitted header. The profile bounds coinbase bytes and path depth before
 allocation. The coinbase byte bound is the consensus bound, `MAX_BLOCK_BYTES`:
 consensus has no separate coinbase limit, so a tighter bound would send valid
 blocks to slower relay. A large coinbase travels whole in `HeaderMeta`, so its
-miner pays for it on every connection's control stream. The coinbase byte bound
+miner pays for it on every connection's data stream. The coinbase byte bound
 also bounds the coinbase's outputs and
 script bytes. Pre-NU7 blocks and pool-built coinbases
 without a commitment use existing block propagation.
@@ -412,9 +458,10 @@ that the proposer already flagged or sent on the connection, and every index of
 a stripe or block the neighbour finished. It sends no unflagged `Have`.
 
 The flag travels on the same ordered stream as the parts, so it always
-reaches the neighbour before them, even when the proposer's `HeaderMeta` is
-still in flight on the control stream. A neighbour that admitted the block from
-another peer's `HeaderMeta` therefore accepts the proposer's seeds at once.
+reaches the neighbour before them. The proposer's `HeaderMeta` leads both on
+that stream, unless the neighbour sent the block's metadata first. A neighbour
+that admitted the block from another peer's `HeaderMeta` therefore accepts the
+proposer's seeds at once.
 
 Two hops push. The proposer pushes seeds to its neighbours, and each holder
 pushes its pushed seeds to its own peers. Every later hop pulls parts that its
@@ -473,7 +520,8 @@ connection. The receiver's relay-flagged indices become its pushed seeds.
 The receiver holds flagged indices as pending claims: it does not pull them
 until they turn late, and it releases a late push like a late pull (section
 7). Each flagged `Have` starts its own late time from its own estimated
-arrival, so a later flag never delays an earlier one. A pending push belongs
+arrival, behind the parts the same session already owes, so a later flag
+never delays an earlier one. A pending push belongs
 to the session that flagged it. When the peer reconnects and flags it again on
 its new session, the push moves to that session and keeps its earlier late time.
 A flag from a session the node has already replaced or removed expects nothing,
@@ -574,29 +622,70 @@ or retired block: `Refuse` with reason `UnknownBlock` for a block subscription,
 and `WantEnd` with `sent = 0` for a `Want`.
 
 **Unknown blocks.** Another message can name a `block_id` that this node has not
-admitted: its metadata is still in flight or under admission, the peer runs more than `PROPAGATION_DEPTH` blocks behind, or
-the peer is lying. The receiver cannot yet check such a message.
+admitted: its metadata is still in flight or under admission, this node dropped
+the metadata, the peer runs more than `PROPAGATION_DEPTH` blocks behind, or the
+peer is lying. The receiver cannot yet check such a message.
 
-- On the data stream, the receiver holds `Part` and `Have` messages in a
-  per-peer early record, with a byte bound per peer, a node-wide byte bound, and
-  an age bound `EARLY_AGE`. The byte bounds count what the receiver holds: a
-  held `Have` costs its frame, or its block id plus its decoded indices,
-  whichever is larger, because a bitmap byte names up to eight indices. When a
-  peer's record is full, the receiver pauses reading that peer's data stream
-  until entries leave the record. Pausing is not a violation.
+- On the data stream, a peer's `HeaderMeta` for a block precedes its `Part`s
+  and `Have`s for the block, unless this node sent the metadata first
+  (section 4). A `Part` or `Have` for a block that this node has not admitted
+  falls in one of three cases:
+  - The peer's `HeaderMeta` arrived and admission still runs. The receiver
+    holds the message in a per-peer early record, with a byte bound per peer,
+    a node-wide byte bound, and an age bound `EARLY_AGE`. The byte bounds count
+    what the receiver holds: a held `Have` costs its frame, or its block id
+    plus its decoded indices, whichever is larger, because a bitmap byte names
+    up to eight indices. When a peer's record lacks room for one largest
+    `Part`, the receiver pauses reading that peer's data stream until entries
+    leave enough room. If the configured cap is smaller than one largest
+    `Part`, the receiver pauses when the record fills. Pausing is not a violation.
+    If admission needs an unknown parent for metadata from this session, the
+    receiver keeps reading so the parent header can arrive on the same stream.
+    The byte cap still applies. Early frames that do not fit are dropped.
+  - The metadata crossed, but this node dropped it: admission rejected the
+    peer's copy, or the retired block left the retired record. The message
+    spends one of two per-peer counters, parts and announced indices, and
+    returns `Drop`. An exhausted counter returns `Disconnect` (close-15).
+    Data that the early record held for the block when this node dropped the
+    metadata spends the counters too, so a peer cannot resend rejected
+    metadata to get free traffic behind each copy.
+    Every dropped block shares the two counters, so a peer gains nothing
+    from more dropped metadata. Each counter starts at the parts of
+    `DROPPED_META_ALLOWANCE_BLOCKS` largest blocks the profile allows, and
+    each height that `top` rises adds one largest block back, up to that
+    start. An honest peer sends traffic only for its unretired blocks, at
+    most its concurrent-block bound. A node catching up from far behind
+    retires nothing while it drops every tip block's metadata, but its `top`
+    follows the header tip, so its peers keep their allowance. The receiver
+    remembers these blocks in a per-peer set bounded like pending metadata.
+  - The metadata crossed the connection in neither direction. The message
+    returns `Disconnect` (close-21): a conformant peer queues the metadata
+    ahead of the block's traffic on the same stream.
 - On the control stream, the receiver MAY hold `StripeDone`, `BlockDone`, and
-  `Advert` in a separate small per-peer record. It MUST NOT pause the control
-  stream for this record, because the metadata that resolves the block can sit
-  behind the paused message. Messages that do not fit return `Drop`.
+  `Advert` in a separate small per-peer record. The two streams are unordered,
+  so these messages can overtake the metadata. The receiver MUST NOT pause the
+  control stream for this record, because `Want`s and stop signals for other
+  blocks travel behind the held message. The record has no age bound. The
+  peer's `HeaderMeta` for the block is ahead of its traffic on the data
+  stream, which can lag the control stream by any backlog. An entry leaves
+  when the block is admitted or retired, when the session ends, or when the
+  record is full and a newer entry arrives. A held `BlockDone` replaces its
+  block's held `StripeDone`s. A full record evicts its oldest `StripeDone`
+  first, because a lost `BlockDone` loses a completed holder. With no
+  `StripeDone` held, a new `StripeDone` returns `Drop` and a new `BlockDone`
+  evicts the oldest `BlockDone`. A rejection of the peer's
+  `HeaderMeta` keeps the entries, because another peer's copy can still admit
+  the block.
 
 When the block is admitted, the receiver replays the held messages through the
 ordinary checks. A replayed part that is no longer wanted returns `Drop`,
-because the subscription state can change between arrival and replay. Entries
-that reach `EARLY_AGE` return `Drop`.
+because the subscription state can change between arrival and replay.
+Data-stream entries that reach `EARLY_AGE` return `Drop`.
 
 A flagged `Have` that leaves the early record without replay, because the
-record was full, the entry aged out, or the metadata was rejected, leaves its
-parts behind it on the stream. The receiver remembers that it lost this
+record was full, the entry aged out, or the metadata was dropped, leaves its
+parts behind it on the stream. A flagged `Have` behind dropped metadata does
+the same. The receiver remembers that it lost this
 peer's flags for the block, in a per-peer set bounded like pending metadata.
 After admission, a part from that peer that no push slot or `Want` authorizes
 opens a push slot itself while its stripe has fewer push slots from the peer
@@ -617,14 +706,17 @@ or proof verification. A peer that exhausts either counter sent a part or index
 twice on this connection, which returns `Disconnect`. Other announcements for a
 retired block return `Drop`. A block that leaves the retired record is below
 this node's propagation window, so this node never admits it again. A peer that
-still admits it runs far behind; the early record bounds its traffic.
+still admits it runs far behind. Its traffic for the block returns `Drop` while
+this node remembers the dropped block, as above.
 
 **The bound.** Any peer, honest or not, can send at most one copy of each part
 that this node subscribed to or asked for, plus the parts the peer flagged
 within its push bound: `n` per stripe from `proposer_node` and `n - k` from any
 other peer, for each admitted block. Data-stream messages about unknown blocks
 add at most the per-peer early-record bound per
-`EARLY_AGE`. Control-stream announcements about unknown or retired blocks are
+`EARLY_AGE`, plus the dropped-metadata counters: the parts of
+`DROPPED_META_ALLOWANCE_BLOCKS` largest blocks, and one largest block per
+height that `top` rises. Control-stream announcements about unknown or retired blocks are
 small, and their cadence in section 5 records floods. Total receive bytes are
 therefore bounded by this node's own subscriptions and `Want`s over the
 retained blocks, `(n - k) × S` pushed bytes per stripe per connection (`n × S`
@@ -669,9 +761,14 @@ BPv1 is one `zakura-network` service. Its
 [service session](../design/service-sessions.md) has two persistent ordered
 streams carrying seven messages (`decision-13`):
 
-- The **control stream** carries `HeaderMeta`, `Want`, `StripeDone`, and
-  `BlockDone`.
-- The **data stream** carries `Part`, `Have`, and `WantEnd`.
+- The **control stream** carries `Want`, `StripeDone`, and `BlockDone`.
+- The **data stream** carries `HeaderMeta`, `Part`, `Have`, and `WantEnd`.
+
+Both streams are at stream version 2, which capability bit 13 offers.
+Version 1 carried `HeaderMeta` on the control stream. Capability bit 12,
+which offered version 1, is retired and MUST NOT be reused. A node offers
+only version 2, so a peer that offers only bit 12 runs no BPv1 session with it
+and keeps the connection (COMPAT-9). There is no compatibility path.
 
 `Subscribe`, `Unsubscribe`, `Refuse`, `SubscriptionEnd`, and `Advert` from
 revision 2 are omitted in BPv1 (`decision-13`).
@@ -682,6 +779,13 @@ queues MUST NOT block control traffic.
 The two streams impose no order on each other. The protocol places each message
 by the ordering it needs:
 
+- **Metadata travels ahead of its block's traffic.** A node queues `HeaderMeta`
+  on the data stream ahead of every queued message except earlier
+  `HeaderMeta`s. It queues no `Part` or `Have` for the block to the peer
+  before it queued or received the metadata. So a receiver reads a peer's
+  `HeaderMeta` before that peer's parts and `Have`s for the block. A
+  `HeaderMeta` still waits behind the frames that the writer already handed to
+  the transport.
 - **Ends travel behind parts.** `WantEnd` follows, on the FIFO data stream,
   every part its `Want` exchange authorized. No part of an ended `Want` can
   follow its `WantEnd`. The receiver closes the reservation exactly when it
@@ -694,8 +798,9 @@ by the ordering it needs:
 - **Stop signals overtake parts.** `StripeDone` and `BlockDone` travel on the
   control stream so they reach the sender before its queued parts drain.
 
-A message can arrive before the metadata of the block it names. Section 3's
-early record handles that case.
+A control message can arrive before the metadata of the block it names. A data
+message cannot, unless this node sent the metadata. Section 3 handles both
+cases.
 
 ### Message table
 
@@ -705,7 +810,7 @@ describes. Payload caps below are W2 values (`01-wire.md` §1).
 
 | Discriminator | Message | Stream | Role | Answers or ends | Payload cap |
 | --- | --- | --- | --- | --- | --- |
-| 1 | `HeaderMeta` | control | Announcement | — | 2,006,278 |
+| 1 | `HeaderMeta` | data | Announcement | — | 2,006,278 |
 | 4 | `Want` | control | Request | — | 51 |
 | 5 | `StripeDone` | control | Announcement | — | 36 |
 | 6 | `BlockDone` | control | Announcement | — | 32 |
@@ -767,82 +872,6 @@ or `u8(2)` for `Proposer`. In the subscription extension a lane encodes as a 32-
 Section 8 lists every field in transmission order.
 
 ### Control stream
-
-#### `HeaderMeta` — Announcement, discriminator 1
-
-- **Frame**
-  - payload cap = 2,006,278 bytes
-- **Decode**
-  - header length = 1..=4,096 bytes
-  - binding length = 1..=2,002,086 bytes
-  - codec = W2 codec identifier; `part_bytes = S` for `body_bytes` (section 2)
-  - exact consumption
-- **Verify**
-  - `stripes`, `k`, and `n` equal the values recomputed from `body_bytes`
-  - `stripes <= MAX_STRIPES`
-  - header plus body bytes <= `MAX_BLOCK_BYTES`, with checked arithmetic
-  - key-binding envelope within the profile's coinbase, script, output, and
-    path bounds
-- **Admission**, in this order
-  - headerchain admits the header, including proof of work and contextual
-    difficulty
-  - the binding's txid and auth-data paths match the admitted header
-  - the coinbase holds exactly one version-01 commitment, and its `C` equals
-    the recomputed hash (section 2)
-- **Cadence**
-  - at most one `HeaderMeta` per block per connection
-  - capacity = 64 messages; refill = 16 messages/s; on_empty = record and
-    forward
-  - the per-peer and node-wide pending-metadata bounds in section 1
-
-A node MUST send `HeaderMeta` for a block at most once per connection. It
-MUST forward only metadata it admitted, and only within the propagation window
-in section 2. It SHOULD forward admitted metadata promptly to every peer, including peers without subscriptions. Forwarding MUST NOT wait
-for parts or a per-hop request. It SHOULD NOT send metadata on a connection
-on which the peer already sent it the block's metadata. A peer's later
-connection never carried that copy, so it gets the metadata like any other
-connection, even when the peer sent the first copy on an earlier connection.
-The proposer SHOULD write `HeaderMeta` to every peer before it writes any part.
-
-A header that headerchain rejects returns `Disconnect` when headerchain
-classifies the failure as peer-caused. A missing parent invokes bounded
-recovery and is not a violation. With a missing parent, a height outside the
-range in section 1 or a target above the section 1 bound returns `Drop`, and a
-proof of work that fails the section 1 checks returns `Disconnect`. A layout mismatch, invalid binding, or failed
-commitment returns `Disconnect`: an honest relay forwards only admitted
-metadata. A repeat of a block's metadata from the same peer returns `Disconnect`
-while this node holds the block in admission, admitted, or retired. The sender
-keeps the block retired at least until the block leaves its own window, and it
-never admits a block outside that window, so it cannot send the metadata twice.
-
-The header commits the coinbase, and the coinbase commits `C`, so a block has
-one valid `HeaderMeta`. The consensus hash covers only the header, so other
-peers may send different copies under one hash while the first copy is in
-admission:
-
-- The node checks each copy's layout when the copy arrives.
-- A copy that fails its commitment check returns `Disconnect` for every peer
-  that sent an equal copy, first or later. The check depends only on the copy
-  and the admitted height, so an honest relay never forwards a copy that fails
-  it. With a missing parent, a copy whose binding fails the section 1 checks
-  returns `Disconnect` the same way.
-- The node keeps each differing copy while it fits the metadata budget.
-  Kept copies use only room that no first copy needs, and they give way to
-  any first copy that the node admits.
-- When the first copy fails, the node checks the kept copies one at a time,
-  in arrival order, until one passes. With a missing parent, a kept copy
-  whose senders all hold the per-peer pending limit returns `Drop`, and the
-  next kept copy takes its place.
-- A peer whose session ended gets no answer, so the node forgets it as a
-  sender of a copy.
-- Every other duplicate from another peer returns `Drop`, including each copy
-  that arrives after the block is admitted.
-
-Metadata for a retired block, or for a block outside the propagation window,
-returns `Drop`.
-
-`HeaderMeta` authorizes no parts. The proposer's flagged `Have`s on the data
-stream authorize its seeds (section 3).
 
 #### `Want` — Request, discriminator 4
 
@@ -949,6 +978,84 @@ _(Discriminators 2 `Subscribe`, 3 `Unsubscribe`, 7 `Advert`, 10 `Refuse`, and
 
 ### Data stream
 
+#### `HeaderMeta` — Announcement, discriminator 1
+
+- **Frame**
+  - payload cap = 2,006,278 bytes
+- **Decode**
+  - header length = 1..=4,096 bytes
+  - binding length = 1..=2,002,086 bytes
+  - codec = W2 codec identifier; `part_bytes = S` for `body_bytes` (section 2)
+  - exact consumption
+- **Verify**
+  - `stripes`, `k`, and `n` equal the values recomputed from `body_bytes`
+  - `stripes <= MAX_STRIPES`
+  - header plus body bytes <= `MAX_BLOCK_BYTES`, with checked arithmetic
+  - key-binding envelope within the profile's coinbase, script, output, and
+    path bounds
+- **Admission**, in this order
+  - headerchain admits the header, including proof of work and contextual
+    difficulty
+  - the binding's txid and auth-data paths match the admitted header
+  - the coinbase holds exactly one version-01 commitment, and its `C` equals
+    the recomputed hash (section 2)
+- **Cadence**
+  - at most one `HeaderMeta` per block per connection
+  - capacity = 64 messages; refill = 16 messages/s; on_empty = record and
+    forward
+  - the per-peer and node-wide pending-metadata bounds in section 1
+
+A node MUST send `HeaderMeta` for a block at most once per connection. It
+MUST forward only metadata it admitted, and only within the propagation window
+in section 2. It SHOULD forward admitted metadata promptly to every peer, including peers without subscriptions. Forwarding MUST NOT wait
+for parts or a per-hop request. It SHOULD NOT send metadata on a connection
+on which the peer already sent it the block's metadata. A peer's later
+connection never carried that copy, so it gets the metadata like any other
+connection, even when the peer sent the first copy on an earlier connection.
+A node MUST queue `HeaderMeta` on the data stream ahead of every queued message
+except earlier `HeaderMeta`s (section 4). The proposer SHOULD write
+`HeaderMeta` to every peer before it writes any part.
+
+A header that headerchain rejects returns `Disconnect` when headerchain
+classifies the failure as peer-caused. A missing parent invokes bounded
+recovery and is not a violation. With a missing parent, a height outside the
+range in section 1 or a target above the section 1 bound returns `Drop`, and a
+proof of work that fails the section 1 checks returns `Disconnect`. A layout mismatch, invalid binding, or failed
+commitment returns `Disconnect`: an honest relay forwards only admitted
+metadata. A repeat of a block's metadata from the same peer returns `Disconnect`
+while this node holds the block in admission, admitted, or retired. The sender
+keeps the block retired at least until the block leaves its own window, and it
+never admits a block outside that window, so it cannot send the metadata twice.
+
+The header commits the coinbase, and the coinbase commits `C`, so a block has
+one valid `HeaderMeta`. The consensus hash covers only the header, so other
+peers may send different copies under one hash while the first copy is in
+admission:
+
+- The node checks each copy's layout when the copy arrives.
+- A copy that fails its commitment check returns `Disconnect` for every peer
+  that sent an equal copy, first or later. The check depends only on the copy
+  and the admitted height, so an honest relay never forwards a copy that fails
+  it. With a missing parent, a copy whose binding fails the section 1 checks
+  returns `Disconnect` the same way.
+- The node keeps each differing copy while it fits the metadata budget.
+  Kept copies use only room that no first copy needs, and they give way to
+  any first copy that the node admits.
+- When the first copy fails, the node checks the kept copies one at a time,
+  in arrival order, until one passes. With a missing parent, a kept copy
+  whose senders all hold the per-peer pending limit returns `Drop`, and the
+  next kept copy takes its place.
+- A peer whose session ended gets no answer, so the node forgets it as a
+  sender of a copy.
+- Every other duplicate from another peer returns `Drop`, including each copy
+  that arrives after the block is admitted.
+
+Metadata for a retired block, or for a block outside the propagation window,
+returns `Drop`.
+
+`HeaderMeta` authorizes no parts. The proposer's flagged `Have`s behind it
+authorize its seeds (section 3).
+
 #### `Part` — Response, discriminator 8
 
 - **Frame**
@@ -958,7 +1065,11 @@ _(Discriminators 2 `Subscribe`, 3 `Unsubscribe`, 7 `Advert`, 10 `Refuse`, and
   - payload = the bytes after the siblings, at most `S_MAX`
   - exact consumption
 - **Reservation precheck**, on the fixed prefix `(block_id, index)`
-  - an unknown block goes to the data-stream early record
+  - a block this node has not admitted follows section 3: behind the peer's
+    `HeaderMeta` under admission it goes to the data-stream early record,
+    behind dropped metadata it spends the peer's dropped-metadata part counter
+    and returns `Drop`, or `Disconnect` once the counter is exhausted, and otherwise it returns
+    `Disconnect` (close-21)
   - a retired block spends the peer's retired part counter and returns `Drop`;
     an exhausted counter returns `Disconnect`
   - `index < stripes * n`
@@ -1027,8 +1138,9 @@ to skip sends, and to measure lag.
 
 A node SHOULD send the block's proposer an unflagged `Have` for each part it
 verifies, received or reconstructed, unless the proposer sent it that part
-(decision-32). It sends the `Have` at once, without pacing, and also after the
-proposer's `BlockDone`. It MUST NOT push or send the proposer a part. The
+(decision-32). It sends the `Have` without decision-26's pacing, batched like
+any other announcement for at most `HAVE_FLUSH_MS` or `HAVE_FLUSH_COUNT`
+indices, and also after the proposer's `BlockDone`. It MUST NOT push or send the proposer a part. The
 proposer accepts these `Have`s under the usual cadence and retired-counter
 rules, records them for its trace, and never pulls for them.
 
@@ -1062,8 +1174,9 @@ replay. A `Have` for a retired block spends the retired index counter by its
 index count, whatever its form. A push flag past the connection's
 push bound, a relay flag from a connection other than `proposer_node`, or a
 relay flag past `n - k` in one stripe returns `Disconnect` (close-20). A
-`Have` for an unknown block enters the data-stream early record, and a `Have`
-for a retired block spends the peer's retired index counter, under section 3. A false unflagged `Have` attracts `Want`s that the
+`Have` for a block this node has not admitted follows the same three cases as
+a `Part`, and a `Have` for a retired block spends the peer's retired index
+counter, under section 3. A false unflagged `Have` attracts `Want`s that the
 sender must still end; it cannot force the receiver to accept parts. A false
 flagged `Have` authorizes at most the connection's push bound per stripe, and
 each part must still be a distinct index that verifies against `part_root`.
@@ -1132,6 +1245,13 @@ When a stripe reaches `k` distinct verified parts, the node SHOULD send
 section 2, the node MUST stop issuing pulls for the block and SHOULD send
 `BlockDone` to every peer that knows the block. Its outstanding `Want`s stay
 live until their `WantEnd`s arrive.
+
+When the node sees its verified tip move to a block that native block sync
+committed while the node still collects it, or while its metadata is still in
+admission, the node SHOULD retire the block. It then stops issuing pulls, frees
+the block's slot, and submits no second copy to the validator. A block whose
+commit a newer tip already superseded when the node learns of it keeps its
+reconstruction deadline.
 
 After a stripe passes its re-encode check, the node MAY send the stripe's parts
 it never received to accepted subscribers of their lanes. These parts obey
@@ -1208,6 +1328,18 @@ on a `Have` when all of these hold:
 - the announcer has room in its pull window, within the node-wide pull cap;
 - the parts committed to the announcer stay within
   `max(2 parts, 2 × bw × rtt)` (decision-21).
+
+The committed parts are every pull the node planned from the announcer,
+including one the session has not yet sent, and the flagged pushes the
+announcer still owes. The announcer writes those pushes ahead of a later pull
+on the same data stream. Only a collecting block owes parts: a block that falls
+back drops its pending pulls and pushes.
+
+One announcer's room serves every active block, so a stripe can fall short of
+`k` while another block holds that room. When a part, a released or ended
+pull, or a session's end frees an announcer's room, the node plans again every
+stripe that it left short for lack of that announcer's room. A tick drops its
+late pushes and repair claims before it plans.
 
 `bw` is the windowed max of the peer's delivery-rate samples and the
 transport's `rate_in`. When a `Want` ends with parts, the node takes one sample:
@@ -1355,12 +1487,48 @@ The plan runs three deals:
    copies go latest `push_arrival` first; a part nobody pushes counts as latest.
    The neighbours go closest first, by their seed arrival.
 
+A proposer MAY run deal-1 source first, an experimental policy that the
+`proposer_source_first_push` setting enables. Its flags stay within the bounds
+above, so receivers need no change and nodes with either policy interoperate.
+In this policy, deal-1 pushes only the non-padding source parts, and `real` in
+the cap counts only those. deal-1 then gives all of a stripe's parity parts,
+with the push flag only, to one neighbour: the one with the fewest pushed seeds
+of the stripe, then the earliest seed arrival. deal-2 and deal-3 run
+unchanged, so bpv1-67 still holds.
+
+The policy serves the all-systematic fast path (decision-10). A node stops at
+its `k`-th part of a stripe: it sends `StripeDone` and drops later parts as
+surplus. Under the default deal-1, holders push all `n` parts in no fixed
+order, so a node's first `k` parts are all source parts with probability
+`1 / C(n, k)`, close to zero. Under the source-first policy, a node that holds
+no parity seed receives only source parts by push. Its `k`-th part completes
+the source set, and the stripe assembles without a decode. The neighbour that
+holds the parity decodes. Holders also push `n - k` fewer parts of each stripe
+to each peer.
+
+The policy gives up the withholding margin. Under the default deal-1, any
+`floor((n - k) / cap)` holders can withhold and the others still push `k`
+parts. Under the source-first policy, one holder that withholds or runs late
+leaves the stripe short at every node it serves. Such a node pulls once its
+pending push turns late. It pulls the withheld source part from a node that
+regenerated it, or a parity part, which costs it a decode. deal-2 still
+guards only the loss of one neighbour (bpv1-67). If the stripe's parity
+holder is lost too, the other neighbours can hold fewer than `k` parts, so
+nobody regenerates the part. The node then repairs from the proposer through
+its `BlockDone` (decision-20). Pushing `δ` parity parts of each stripe would
+restore a margin of `floor(δ / cap)` holders, but a node's first `k` of
+`k + δ` pushed parts are all source parts with probability only
+`1 / C(k + δ, δ)`, which is `1 / (k + 1)` for `δ = 1`. The policy therefore pushes no parity.
+
 A direct copy carries the push flag only, so it never starts a second holder
 push. A direct copy can cross the holder push of the same part; the receiver
 drops the second copy as surplus.
 
 The proposer queues each neighbour's deal-1 and deal-2 seeds after its
-`HeaderMeta`. It releases that neighbour's direct copies once the
+`HeaderMeta`. A neighbour's seeds take their stripes in turn, each stripe in
+plan order, so no stripe waits for another to finish on the proposer's link.
+The leading stripe rotates across the neighbours that hold seeds of more than
+one stripe. It releases that neighbour's direct copies once the
 connection's data writer has nothing queued or in flight, so they follow the
 neighbour's own seeds and wait for no other connection. Each release takes up
 to `COPY_BATCH` copies behind one push-flagged `Have`. Before each copy the
@@ -1403,7 +1571,7 @@ fields, trailing bytes, and lengths above these bounds before allocation.
 | Pushed seeds per stripe per holder; flagged indices per stripe per connection | `min(n - k, ceil(real / eligible))`; `n` from `proposer_node`, of which `n - k` relay, and `n - k` from any other peer |
 | Header bytes; key-binding bytes | 4,096; 2,002,086 |
 | Coinbase bytes; coinbase Merkle siblings | `MAX_BLOCK_BYTES` (the consensus bound); 32 |
-| Control-stream frame cap; data-stream frame cap | 2,006,286 bytes; 66,085 bytes |
+| Control-stream frame cap; data-stream frame cap | 59 bytes; 2,006,286 bytes |
 
 These are syntax limits, not assembly reservations or performance guarantees.
 The profile MUST impose lower admission bounds where consensus or node-wide work
@@ -1480,6 +1648,7 @@ registry.
 | `MAX_OPEN_SUBS` | 1,024 per connection direction | W2 limit on subscriptions outside `Idle`. The publisher acts only above twice this value. |
 | Publisher accept limit | `TBD`, at most `MAX_OPEN_SUBS` | Local capacity. The publisher refuses above it. |
 | `PROPAGATION_DEPTH` | 16 blocks | W2 window for coded propagation and the retired record. |
+| `DROPPED_META_ALLOWANCE_BLOCKS` | 4 largest blocks (W2: 86 parts each) | Per-peer traffic behind dropped metadata. It matches the default concurrent-block bound. |
 | Early record per peer; node-wide; `EARLY_AGE` | `TBD`; experiments used a 64 MiB node-wide buffer | Messages about unknown blocks. |
 | Peer-view and advert retention | `TBD`; `ADV_KEEP` = 64 blocks | Learning bounds. |
 | Concurrent blocks | `TBD`; experiments used 4 | Assembly bound. |
@@ -1509,6 +1678,7 @@ registry.
 | Parameter | Reference value | Meaning and authority |
 | --- | --- | --- |
 | Stall interval; `STALL_BACKOFF` | `SLOW_X` × one part's estimated arrival (decision-22); 2.0 | Recovery; the reconstruction deadline is the only bound (decision-17). |
+| Metadata grace; `META_GRACE_FLOOR`; `META_GRACE_MAX` | `2 ×` median path RTT + `META_GRACE_FLOOR`, at most `META_GRACE_MAX`; 250 ms; 1 s | How long native block sync reserves a body in BPv1's window for its `HeaderMeta`. One round trip for the header and one for the metadata. A peer can delay its packets to raise its measured RTT, so the grace stops at `META_GRACE_MAX`. |
 | Reconstruction deadline | 15 s | Monotonic from metadata admission. |
 | Verification deadline | 120 s | Monotonic from the first verifier submission. The verifier's wait for another delivery's pending commit. |
 | Retention after completion | 5 s, extended until every neighbour reports `BlockDone`, within a 60 s bound | Experimental. |
@@ -1560,11 +1730,13 @@ infrastructure that the
 4. The wanted set. Unsolicited parts, repeats from one peer, parts after
    `SubscriptionEnd` or `WantEnd`, parts beyond a `Want`'s count, parts of
    retired blocks, retired-block counters, and early-record overflow, pausing,
-   and replay. The control stream never pauses for the early record. Push
-   flags past the connection's push bound, relay flags from a peer other than
-   the proposer or past `n - k`, proposer seeds that arrive before the
-   proposer's `HeaderMeta`, a flagged part that never arrives, and a holder
-   push that crosses another peer's copy of the same part.
+   and replay. The control stream never pauses for the early record. Parts
+   and `Have`s whose `HeaderMeta` crossed in neither direction, and traffic
+   behind dropped metadata. Push flags past the connection's push bound,
+   relay flags from a peer other than the proposer or past `n - k`, proposer
+   seeds that arrive before this node admits the block, a flagged part that
+   never arrives, and a holder push that crosses another peer's copy of the
+   same part.
 5. Subscription crossings. A reference model of both peers generates
    interleavings of the two streams: `Subscribe` against `Refuse`, `Unsubscribe`
    against `Refuse` with reason `Shed`, re-subscription after each end, and

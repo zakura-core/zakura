@@ -8,7 +8,10 @@
 
 use std::{fmt, sync::Arc};
 
-use zakura_chain::block::{self, Block, Height};
+use zakura_chain::{
+    block::{self, Block, Height},
+    transaction::UnminedTxId,
+};
 
 /// Exact null-data push payload length for a BPv1 coinbase commitment
 /// (`ASCII("BP") || 0x01 || C`, 35 bytes -> 37-byte `OP_RETURN` script ->
@@ -36,6 +39,11 @@ pub trait Bpv1ProposerHook: Send + Sync + fmt::Debug {
     /// The commitment keeps `light_client_root`, which the block's
     /// `HeaderMeta` carries once it is solved.
     ///
+    /// `after_coinbase` holds the IDs of the template's transactions after the
+    /// coinbase, in block order, and `body_after_coinbase` their serialization.
+    /// The proposer builds the coinbase's Merkle paths from the IDs, so a solve
+    /// of the template skips hashing its transactions.
+    ///
     /// Returns `None` when:
     /// - `height` is below NU7 (`decision-9`),
     /// - no eligible BPv1 peers are connected, or
@@ -46,7 +54,7 @@ pub trait Bpv1ProposerHook: Send + Sync + fmt::Debug {
         &self,
         light_client_root: [u8; 32],
         height: Height,
-        tx_count: u32,
+        after_coinbase: &[UnminedTxId],
         body_after_coinbase: &[u8],
     ) -> Option<[u8; BPV1_COMMITMENT_NULL_DATA_LEN]>;
 
@@ -74,6 +82,17 @@ pub trait Bpv1ProposerHook: Send + Sync + fmt::Debug {
     /// (e.g. pool-built coinbases or external submissions that missed the
     /// prepared encoding — left cleanly to existing relay).
     fn publish_solved_block(&self, block: Arc<Block>, height: Height) -> bool;
+
+    /// Publishes a compact solution reconstructed from a server template. The caller must
+    /// supply that template's exact serialized transaction list, including its count and coinbase.
+    fn publish_prepared_server_block(
+        &self,
+        block: Arc<Block>,
+        height: Height,
+        _server_transactions: &[u8],
+    ) -> bool {
+        self.publish_solved_block(block, height)
+    }
 
     /// Stops BPv1 relay of a block that [`Self::publish_solved_block`]
     /// published before its local commit, because that commit failed.

@@ -444,6 +444,7 @@ async fn creating_an_output_no_rules_define_is_rejected_at_creation() {
     for (name, script) in [
         ("undefined format", namespace_script(0x51, 0x51, 32)),
         ("undefined scheme", namespace_script(0x00, 0x60, 32)),
+        ("lowest undefined scheme", namespace_script(0x00, 0x52, 32)),
         ("short commitment", namespace_script(0x00, 0x51, 20)),
     ] {
         let spend = paying_to(&script);

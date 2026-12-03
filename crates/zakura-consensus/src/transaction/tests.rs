@@ -57,17 +57,12 @@ use super::{check, Request, Verifier};
 
 #[cfg(test)]
 mod prop;
+mod v7;
 
 /// The post-quantum transparent output, once per signature scheme: the file is written
-/// against `crypto` and `PARAMETERS`, so each scheme runs every case.
+/// against `crypto` and `PARAMETERS`, so each scheme runs every case. One is defined.
 #[cfg(feature = "pq")]
 mod pq {
-    mod sha2_128f {
-        use zcash_transparent::pq::sha2_128f as crypto;
-        const PARAMETERS: zcash_transparent::pq::ParameterSet =
-            zcash_transparent::pq::ParameterSet::Sha2_128f;
-        include!("tests/pq.rs");
-    }
     mod sha2_192s {
         use zcash_transparent::pq::sha2_192s as crypto;
         const PARAMETERS: zcash_transparent::pq::ParameterSet =
@@ -3945,7 +3940,7 @@ fn v4_with_invalid_sapling_proof_returns_typed_error() {
 
         let mut verifier = sapling_crypto::BatchValidator::default();
         assert!(
-            verifier.check_bundle(synchronous_check_bundle, sighash.into()),
+            verifier.check_bundle(synchronous_check_bundle, sighash.0),
             "the corrupted proof must pass synchronous checks and fail batch validation"
         );
 
@@ -4116,7 +4111,7 @@ fn v4_with_malformed_sapling_proof_returns_typed_error() {
 
         let mut verifier = sapling_crypto::BatchValidator::default();
         assert!(
-            !verifier.check_bundle(check_bundle, sighash.into()),
+            !verifier.check_bundle(check_bundle, sighash.0),
             "the malformed proof must fail synchronous bundle checks"
         );
 
@@ -4934,6 +4929,7 @@ fn configured_network_with_nu7(nu7: Option<Height>) -> Network {
             nu6_2: Some(10),
             nu6_3: Some(11),
             nu7: nu7.map(|height| height.0),
+            nu7_1: None,
             #[cfg(zcash_unstable = "zfuture")]
             zfuture: None,
         })

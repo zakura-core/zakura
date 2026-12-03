@@ -78,9 +78,14 @@ pub struct NodeSpec {
     /// The verification slots its handle has, in place of the host's count.
     pub verification_slots: usize,
     /// The scripted peers, by distinct index, that it holds as static
-    /// bootstrap candidates and keeps dialing. An index no peer takes names
-    /// an address nobody listens on.
+    /// bootstrap candidates, which only its bootstrap dialer dials. An index
+    /// no peer takes names an address nobody listens on.
     pub static_candidates: Vec<usize>,
+    /// The scripted peers, by distinct index, that its book holds as static
+    /// entries without being bootstrap peers, so its candidate dialer dials
+    /// them. Left out of a serialized scenario when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub book_candidates: Vec<usize>,
     /// The peer limit of its `GetPeers`, in place of production's 32. Left
     /// out of a serialized scenario when unset, so saved ones keep their
     /// form.
@@ -128,6 +133,7 @@ pub fn spawn_node(
     dials: DialReporter,
     node: NodeHandle,
 ) {
+    let book_entries = bootstrap_peers(seed, &spec.book_candidates, peers);
     let bootstrap_peers = bootstrap_peers(seed, &spec.static_candidates, peers);
     let slots = spec.verification_slots;
     let peer_sample_limit = spec.peer_sample_limit;
@@ -191,8 +197,13 @@ pub fn spawn_node(
         },
         |endpoint, limits, handle| async move {
             insert_static_bootstrap_candidates(&handle, &bootstrap_peers).await;
-            let mut tasks =
-                spawn_native_bootstrap_dialer(endpoint.clone(), bootstrap_peers, limits.clone());
+            insert_static_bootstrap_candidates(&handle, &book_entries).await;
+            let mut tasks = spawn_native_bootstrap_dialer(
+                endpoint.clone(),
+                handle.clone(),
+                bootstrap_peers,
+                limits.clone(),
+            );
             // A node with no custom services seeks none.
             tasks.push(spawn_native_discovery_dialer(
                 endpoint,
@@ -330,6 +341,7 @@ impl Default for WireScenario {
             node: NodeSpec {
                 verification_slots: 1,
                 static_candidates: Vec::new(),
+                book_candidates: Vec::new(),
                 peer_sample_limit: None,
             },
             peers: vec![discovering(PeerSpec::dialing(), DiscoveryScript::default())],
@@ -356,9 +368,9 @@ pub enum SavedPlan {
     /// A peer dials the node, and both sides exchange `Hello`, `GetPeers`
     /// and `GetServices`. The peer's `Peers` relays one record.
     Exchange,
-    /// A peer dials the node and holds its `Hello` past the node's initial
-    /// exchange wait, so the node times the exchange out. It answers
-    /// `GetPeers` and `GetServices`.
+    /// A peer dials the node and holds its `Hello` past the node's
+    /// [`EXCHANGE_BUDGET_MS`], so the node times the exchange out. It
+    /// answers `GetPeers` and `GetServices`.
     TimedOut,
     /// A peer dials the node, which has one verification slot, and relays
     /// [`RELAYED`] records in its `Peers`.
@@ -421,11 +433,10 @@ impl SavedPlan {
                 relays: 1,
                 ..DiscoveryScript::default()
             }),
-            // Past the node's 2 s initial exchange wait.
             SavedPlan::TimedOut => dialed(DiscoveryScript {
                 holds: vec![Hold {
                     answer: Answer::Hello,
-                    until_ms: 3_000,
+                    until_ms: EXCHANGE_BUDGET_MS + 1_000,
                 }],
                 ..DiscoveryScript::default()
             }),
@@ -438,6 +449,7 @@ impl SavedPlan {
                 WireScenario {
                     node: NodeSpec {
                         static_candidates: vec![0],
+                        book_candidates: Vec::new(),
                         ..base.node
                     },
                     peers: vec![discovering(
@@ -473,6 +485,12 @@ fn dialed(script: DiscoveryScript) -> WireScenario {
 /// start: before the node's 2 s initial exchange wait ends, so the
 /// exchange stays open for the act.
 pub const ACT_HOLD_MS: u64 = 1_500;
+
+/// The node's `DISCOVERY_ONLY_EXCHANGE_BUDGET` in milliseconds, which
+/// `zakura-network` keeps private. A listening node waits it out for its
+/// dialer to hang up, even after the exchange completes, so only an answer
+/// held past it times the exchange out.
+pub const EXCHANGE_BUDGET_MS: u64 = 8_000;
 
 /// The scenario where `act` reaches its label: the default node, dialed by
 /// one peer whose script is `act` alone, on links of 1 to 5 ms, so the
@@ -1234,6 +1252,7 @@ pub fn composed_scenario(prefix: &[u8]) -> WireScenario {
         node: NodeSpec {
             verification_slots: 1 + usize::from(node & 3),
             static_candidates: if dials { vec![0] } else { Vec::new() },
+            book_candidates: Vec::new(),
             peer_sample_limit,
         },
         peers: vec![PeerSpec {
@@ -1299,11 +1318,17 @@ impl HasView for DiscoveryComposed {
 /// bytes of choices and [`COMPOSED_SLOTS`] action slots.
 pub const COMPOSED_BYTES: usize = 4 + COMPOSED_SLOTS;
 
+/// `discovery/wire`'s step budget for one act. Its livelock limit, a tenth
+/// of the budget, leaves room for a burst of up to 64 frames: the 512 KiB
+/// default initial congestion window lets the whole burst land at one
+/// instant, at about 57 steps a frame.
+pub const ACT_BUDGET: u64 = 50_000;
+
 /// `discovery/composed`'s step budget: room for a script of
-/// [`COMPOSED_SLOTS`] acts, past [`wire_config`]'s 30,000 for one act. Its
-/// livelock limit, a tenth of the budget, leaves room for the two bursts of
-/// up to 64 frames the adversary's rate lets land at one instant, at about
-/// 40 steps a frame.
+/// [`COMPOSED_SLOTS`] acts, past [`ACT_BUDGET`] for one act. Its livelock
+/// limit, a tenth of the budget, leaves room for the two bursts of up to 64
+/// frames the adversary's rate lets land at one instant, at about 57 steps
+/// a frame.
 pub const COMPOSED_BUDGET: u64 = 80_000;
 
 impl Subsystem for DiscoveryComposed {
@@ -1637,14 +1662,14 @@ impl Subsystem for DiscoveryWire {
 
     /// [`wire_config`], with [`SPAM_BUDGET`] steps for a spammer's
     /// scenario and [`COMPOSED_BUDGET`] for a composed script's, as their
-    /// own harnesses take.
+    /// own harnesses take, and [`ACT_BUDGET`] otherwise.
     fn config(scenario: &WireScenario) -> RunConfig {
         let budget = if scenario.peers.iter().any(|peer| peer.spams) {
             SPAM_BUDGET
         } else if scenario.peers.iter().any(|peer| peer.skip_stale_acts) {
             COMPOSED_BUDGET
         } else {
-            return wire_config();
+            ACT_BUDGET
         };
         RunConfig {
             budget,

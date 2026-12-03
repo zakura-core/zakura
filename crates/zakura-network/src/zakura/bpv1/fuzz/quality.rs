@@ -79,8 +79,10 @@ pub fn peer_input_name(input: &PeerInput) -> &'static str {
         PeerInput::RecvStripeDone { .. } => "peer-in:RecvStripeDone",
         PeerInput::RecvBlockDone { .. } => "peer-in:RecvBlockDone",
         PeerInput::Retire(_) => "peer-in:Retire",
+        PeerInput::MetaNeedsParent { .. } => "peer-in:MetaNeedsParent",
         PeerInput::MetaRejected { .. } => "peer-in:MetaRejected",
         PeerInput::EvictRetired { .. } => "peer-in:EvictRetired",
+        PeerInput::TopRaised { .. } => "peer-in:TopRaised",
         PeerInput::Tick => "peer-in:Tick",
         PeerInput::DataIdle => "peer-in:DataIdle",
         PeerInput::ControlStalled => "peer-in:ControlStalled",
@@ -89,7 +91,7 @@ pub fn peer_input_name(input: &PeerInput) -> &'static str {
 }
 
 /// Every name [`peer_input_name`] returns.
-pub const PEER_INPUTS: [&str; 26] = [
+pub const PEER_INPUTS: [&str; 27] = [
     "peer-in:BlockAdmitted",
     "peer-in:RecvHeaderMeta",
     "peer-in:RecvPartPrefix",
@@ -112,6 +114,7 @@ pub const PEER_INPUTS: [&str; 26] = [
     "peer-in:Retire",
     "peer-in:MetaRejected",
     "peer-in:EvictRetired",
+    "peer-in:TopRaised",
     "peer-in:Tick",
     "peer-in:DataIdle",
     "peer-in:ControlStalled",
@@ -122,6 +125,7 @@ pub const PEER_INPUTS: [&str; 26] = [
 pub fn peer_output_name(output: &PeerOutput) -> &'static str {
     match output {
         PeerOutput::SendControl(_) => "peer-out:SendControl",
+        PeerOutput::SendHeaderMeta(_) => "peer-out:SendHeaderMeta",
         PeerOutput::SendHave { .. } => "peer-out:SendHave",
         PeerOutput::PushPart { .. } => "peer-out:PushPart",
         PeerOutput::SendSeedPart { .. } => "peer-out:SendSeedPart",
@@ -224,8 +228,10 @@ pub fn block_output_name(output: &BlockOutput) -> &'static str {
         BlockOutput::StartStripeJob { .. } => "block-out:StartStripeJob",
         BlockOutput::SubmitVerifier { .. } => "block-out:SubmitVerifier",
         BlockOutput::PublishRetire { .. } => "block-out:PublishRetire",
+        BlockOutput::MetaNeedsParent { .. } => "block-out:MetaNeedsParent",
         BlockOutput::MetaRejected { .. } => "block-out:MetaRejected",
         BlockOutput::PublishEvictRetired { .. } => "block-out:PublishEvictRetired",
+        BlockOutput::PublishTopRaised { .. } => "block-out:PublishTopRaised",
     }
 }
 

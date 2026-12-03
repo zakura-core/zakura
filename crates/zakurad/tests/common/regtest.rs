@@ -262,11 +262,11 @@ pub(crate) async fn pruned_checkpoint_sync_mining_without_transparent_indexes_te
     }
 
     let indexed_tip = client.blockchain_info().await?.blocks();
+    wait_for_reorg_window_finalized(config.mirrored_state_config(), &net, indexed_tip).await?;
     zakurad.kill(false)?;
     let mut output = zakurad.wait_with_output()?.assert_failure()?;
     output.assert_was_killed()?;
     let test_dir = output.dir.take().expect("the indexed database is kept");
-    tokio::time::sleep(Duration::from_secs(3)).await;
     let first_skipped_height;
     {
         let state = zakura_state::FinalizedState::new(&config.mirrored_state_config(), &net)?;
@@ -341,13 +341,14 @@ pub(crate) async fn pruned_checkpoint_sync_mining_without_transparent_indexes_te
     assert_transparent_index_rpcs_fail(&client, &miner).await?;
 
     let tip_before_restart = client.blockchain_info().await?.blocks();
+    wait_for_reorg_window_finalized(config.mirrored_state_config(), &net, tip_before_restart)
+        .await?;
 
     // Restart with checkpoint sync disabled. The node keeps the database without indexes.
     zakurad.kill(false)?;
     let mut output = zakurad.wait_with_output()?.assert_failure()?;
     output.assert_was_killed()?;
     let test_dir = output.dir.take().expect("the test directory is kept");
-    tokio::time::sleep(Duration::from_secs(3)).await;
 
     config.consensus.checkpoint_sync = false;
     let mut zakurad = test_dir
@@ -380,12 +381,12 @@ pub(crate) async fn pruned_checkpoint_sync_mining_without_transparent_indexes_te
     }
     assert_transparent_index_rpcs_fail(&client, &miner).await?;
     let final_tip = client.blockchain_info().await?.blocks();
+    wait_for_reorg_window_finalized(config.mirrored_state_config(), &net, final_tip).await?;
 
     zakurad.kill(false)?;
     let mut output = zakurad.wait_with_output()?.assert_failure()?;
     output.assert_was_killed()?;
     let test_dir = output.dir.take().expect("the test directory is kept");
-    tokio::time::sleep(Duration::from_secs(3)).await;
 
     // Inspect the database offline.
     let major_version = zakura_state::state_database_format_version_in_code().major;
@@ -431,6 +432,42 @@ pub(crate) async fn pruned_checkpoint_sync_mining_without_transparent_indexes_te
     drop(test_dir);
 
     Ok(())
+}
+
+/// How long the node gets to finalize the blocks that left the reorg window.
+const FINALIZATION_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Waits until the running node has written every block more than [`MAX_BLOCK_REORG_HEIGHT`]
+/// below `tip` to its finalized state on disk.
+///
+/// The state writer answers a block submission before it finalizes the block that falls out of
+/// the reorg window, so the finalized tip on disk can still lag when the last `submitblock`
+/// returns. This reads the node's database through a read-only secondary instance, which follows
+/// the node's write-ahead log. Those writes survive the node being killed, so once this returns,
+/// the database a later reader opens has at least the finalized tip the caller asked for.
+async fn wait_for_reorg_window_finalized(
+    state_config: zakura_state::Config,
+    net: &Network,
+    tip: Height,
+) -> Result<()> {
+    let target = Height(tip.0.saturating_sub(MAX_BLOCK_REORG_HEIGHT));
+    let (_read_state, db, _sender) = zakura_state::init_read_only(state_config, net)?;
+    let deadline = tokio::time::Instant::now() + FINALIZATION_TIMEOUT;
+    loop {
+        db.spawn_try_catch_up_with_primary().await?;
+        let finalized = db.finalized_tip_height();
+        if finalized.is_some_and(|height| height >= target) {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(eyre!(
+                "the node's finalized tip on disk stayed at {finalized:?} for \
+                 {FINALIZATION_TIMEOUT:?}, below {target:?}, the height it finalizes for best \
+                 tip {tip:?}"
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// Returns the outpoint and value of `block`'s coinbase output to `miner`.
@@ -531,6 +568,8 @@ async fn assert_transparent_index_rpcs_fail(
 pub trait MiningRpcMethods {
     async fn block_from_template(&self, net: &Network) -> Result<(Block, Height)>;
     async fn submit_block(&self, block: Block) -> Result<()>;
+    async fn submit_block_response(&self, block: &Block) -> Result<SubmitBlockResponse>;
+    async fn propose(&self, block: &Block) -> Result<BlockProposalResponse>;
     async fn get_block(&self, height: i32) -> Result<Option<Arc<Block>>, BoxError>;
     async fn generate(&self, num_blocks: u32) -> Result<Vec<block::Hash>>;
     async fn blockchain_info(&self) -> Result<GetBlockchainInfoResponse>;
@@ -552,19 +591,33 @@ impl MiningRpcMethods for RpcRequestClient {
     }
 
     async fn submit_block(&self, block: Block) -> Result<()> {
-        let block_data = hex::encode(block.zcash_serialize_to_vec()?);
-
-        let submit_block_response: SubmitBlockResponse = self
-            .json_result_from_call("submitblock", format!(r#"["{block_data}"]"#))
-            .await
-            .map_err(|err| eyre!(err))?;
-
-        match submit_block_response {
+        match self.submit_block_response(&block).await? {
             SubmitBlockResponse::Accepted => Ok(()),
             SubmitBlockResponse::ErrorResponse(err) => {
                 Err(eyre!("block submission failed: {err:?}"))
             }
         }
+    }
+
+    /// Submits `block` and returns the node's response, whether or not it accepts it.
+    async fn submit_block_response(&self, block: &Block) -> Result<SubmitBlockResponse> {
+        let block_data = hex::encode(block.zcash_serialize_to_vec()?);
+
+        self.json_result_from_call("submitblock", format!(r#"["{block_data}"]"#))
+            .await
+            .map_err(|err| eyre!(err))
+    }
+
+    /// Checks `block` with `getblocktemplate` proposal mode.
+    async fn propose(&self, block: &Block) -> Result<BlockProposalResponse> {
+        let block_data = hex::encode(block.zcash_serialize_to_vec()?);
+
+        self.json_result_from_call(
+            "getblocktemplate",
+            format!(r#"[{{"mode":"proposal","data":"{block_data}"}}]"#),
+        )
+        .await
+        .map_err(|err| eyre!(err))
     }
 
     async fn get_block(&self, height: i32) -> Result<Option<Arc<Block>>, BoxError> {
@@ -606,15 +659,8 @@ impl MiningRpcMethods for RpcRequestClient {
     /// Gets a block template, checks it with `getblocktemplate` proposal mode, then submits it.
     async fn mine_proposed_block(&self, net: &Network) -> Result<Block> {
         let (block, _height) = self.block_from_template(net).await?;
-        let block_data = hex::encode(block.zcash_serialize_to_vec()?);
 
-        let proposal: BlockProposalResponse = self
-            .json_result_from_call(
-                "getblocktemplate",
-                format!(r#"[{{"mode":"proposal","data":"{block_data}"}}]"#),
-            )
-            .await
-            .map_err(|err| eyre!(err))?;
+        let proposal = self.propose(&block).await?;
         if proposal != BlockProposalResponse::Valid {
             return Err(eyre!("block proposal was rejected: {proposal:?}"));
         }
@@ -662,36 +708,23 @@ enum PqSpendScenario {
     Reorg,
 }
 
+/// A signing key of the one post-quantum parameter set.
 #[cfg(feature = "pq")]
-enum PqTestKey {
-    Fast(zcash_transparent::pq::sha2_128f::SigningKey),
-    Small(zcash_transparent::pq::sha2_192s::SigningKey),
-}
+struct PqTestKey(zcash_transparent::pq::sha2_192s::SigningKey);
 
 #[cfg(feature = "pq")]
 impl PqTestKey {
-    fn new(parameters: zcash_transparent::pq::ParameterSet, seed: u8) -> Self {
-        use zcash_transparent::pq::{self, ParameterSet};
-        match parameters {
-            ParameterSet::Sha2_128f => Self::Fast(pq::sha2_128f::SigningKey::from_seed(
-                &[seed; pq::sha2_128f::SEED_BYTES],
-            )),
-            ParameterSet::Sha2_192s => Self::Small(pq::sha2_192s::SigningKey::from_seed(
-                &[seed; pq::sha2_192s::SEED_BYTES],
-            )),
-        }
+    fn new(seed: u8) -> Self {
+        use zcash_transparent::pq::sha2_192s;
+        Self(sha2_192s::SigningKey::from_seed(
+            &[seed; sha2_192s::SEED_BYTES],
+        ))
     }
     fn public_key(&self) -> Vec<u8> {
-        match self {
-            Self::Fast(key) => key.public_key().to_vec(),
-            Self::Small(key) => key.public_key().to_vec(),
-        }
+        self.0.public_key().to_vec()
     }
     fn sign(&self, message: &[u8], context: &[u8]) -> Vec<u8> {
-        match self {
-            Self::Fast(key) => key.sign(message, context).unwrap(),
-            Self::Small(key) => key.sign(message, context).unwrap(),
-        }
+        self.0.sign(message, context).unwrap()
     }
 }
 
@@ -724,6 +757,9 @@ enum PqFundedKind {
 #[cfg(feature = "pq")]
 struct PqFunded {
     kind: PqFundedKind,
+    /// Which of the fixture's two key sets the signers come from, so that two
+    /// post-quantum inputs of one transaction can be signed by unrelated keys.
+    key_set: usize,
     /// Each key slot of the revealed script, first key first: which of this scheme's keys
     /// signs it, or `None` for a key that declines with an empty item. A threshold script
     /// gives every key a slot, so one with several keys may have declining slots.
@@ -770,7 +806,7 @@ impl PqFunded {
     fn parameters(&self) -> Option<zcash_transparent::pq::ParameterSet> {
         match &self.kind {
             PqFundedKind::Pq { parameters, .. } => Some(*parameters),
-            PqFundedKind::Restricted { .. } => Some(zcash_transparent::pq::ParameterSet::Sha2_128f),
+            PqFundedKind::Restricted { .. } => Some(zcash_transparent::pq::ParameterSet::Sha2_192s),
             PqFundedKind::Legacy { .. } | PqFundedKind::Wrapped { .. } => None,
         }
     }
@@ -807,15 +843,6 @@ impl PqFunded {
         arguments.reverse();
         arguments
     }
-}
-
-/// Which of the fixture's two key sets belongs to this scheme.
-#[cfg(feature = "pq")]
-fn pq_scheme_index(parameters: zcash_transparent::pq::ParameterSet) -> usize {
-    usize::from(matches!(
-        parameters,
-        zcash_transparent::pq::ParameterSet::Sha2_192s
-    ))
 }
 
 /// The fixture entries whose outputs only the post-quantum rules can spend.
@@ -910,29 +937,25 @@ async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
         ..Default::default()
     });
     let miner = Address::from_script_hash(NetworkKind::Regtest, OP_TRUE_SCRIPT_HASH);
-    let schemes = [ParameterSet::Sha2_128f, ParameterSet::Sha2_192s];
-    let keys: Vec<Vec<PqTestKey>> = schemes
-        .iter()
-        .map(|&set| (1..=3).map(|seed| PqTestKey::new(set, seed)).collect())
-        .collect();
-    let context: Vec<Vec<u8>> = schemes
-        .iter()
-        .map(|&set| output::signing_context(net.network_type(), set).to_vec())
+    let set = ParameterSet::Sha2_192s;
+    // Two unrelated sets of three keys, so that fixtures can be told apart by signer.
+    let keys: Vec<Vec<PqTestKey>> = [1..=3, 4..=6]
+        .into_iter()
+        .map(|seeds| seeds.map(PqTestKey::new).collect())
         .collect();
 
-    let single = |set: ParameterSet| -> Result<PqFunded> {
-        let index = pq_scheme_index(set);
+    let single = |key_set: usize| -> Result<PqFunded> {
         Ok(PqFunded {
             kind: PqFundedKind::Pq {
                 parameters: set,
-                body: single_key::body(set, &keys[index][0].public_key())?,
+                body: single_key::body(set, &keys[key_set][0].public_key())?,
             },
             slots: vec![Some(0)],
+            key_set,
         })
     };
-    let two_of_three = |set: ParameterSet| -> PqFunded {
-        let index = pq_scheme_index(set);
-        let public: Vec<Vec<u8>> = keys[index].iter().map(PqTestKey::public_key).collect();
+    let two_of_three = |key_set: usize| -> PqFunded {
+        let public: Vec<Vec<u8>> = keys[key_set].iter().map(PqTestKey::public_key).collect();
         PqFunded {
             kind: PqFundedKind::Pq {
                 parameters: set,
@@ -940,6 +963,7 @@ async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
             },
             // The middle key declines, so the input carries an empty item in its slot.
             slots: vec![Some(0), None, Some(2)],
+            key_set,
         }
     };
     let secret = secp256k1::SecretKey::from_secret_bytes([4; 32])?;
@@ -953,31 +977,34 @@ async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
     let fifteen: Vec<Vec<u8>> = vec![keys[0][0].public_key(); 15];
     let large = PqFunded {
         kind: PqFundedKind::Pq {
-            parameters: schemes[0],
+            parameters: set,
             body: threshold_body(&fifteen, 15),
         },
         slots: vec![Some(0); 15],
+        key_set: 0,
     };
     let fixture = vec![
-        single(schemes[0])?,
-        two_of_three(schemes[0]),
+        single(0)?,
+        two_of_three(0),
         PqFunded {
             kind: PqFundedKind::Restricted {
                 script: restricted,
-                revealed: single_key::body(schemes[0], &keys[0][0].public_key())?,
+                revealed: single_key::body(set, &keys[0][0].public_key())?,
             },
             slots: vec![Some(0)],
+            key_set: 0,
         },
         PqFunded {
             kind: PqFundedKind::Legacy {
                 redeem: Code(legacy),
             },
             slots: vec![Some(0)],
+            key_set: 0,
         },
-        single(schemes[1])?,
-        two_of_three(schemes[1]),
-        single(schemes[0])?,
-        single(schemes[1])?,
+        single(1)?,
+        two_of_three(1),
+        single(0)?,
+        single(1)?,
         large,
         // A namespace script hidden inside a pay-to-script-hash redeem script. `OP_0`,
         // `OP_1` and a push of thirty-two bytes leave those bytes on the stack, so the
@@ -992,7 +1019,10 @@ async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
                 ),
             },
             slots: Vec::new(),
+            key_set: 0,
         },
+        // The second input of the oversized spend, which takes it past the relay size cap.
+        single(1)?,
     ];
     let mut config = os_assigned_rpc_port_config(false, &net)?;
     config.mempool.debug_enable_at_height = Some(0);
@@ -1061,7 +1091,7 @@ async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
     let mut spends = Vec::new();
     for index in 0..7 {
         // Entry seven is spent as the second input of entry six's transaction, so one
-        // fixture also covers two post-quantum inputs of different schemes side by side.
+        // fixture also covers two post-quantum inputs of unrelated keys side by side.
         let paired = (index == 6).then_some(7);
         let inputs: Vec<usize> = std::iter::once(index).chain(paired).collect();
         let previous: Vec<Output> = inputs
@@ -1123,12 +1153,12 @@ async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
                     vec![signature]
                 }
                 Some(parameters) => {
-                    let scheme = pq_scheme_index(parameters);
+                    let context = output::signing_context(net.network_type(), parameters);
                     entry
                         .signers()
                         .map(|signer| {
                             let mut signature =
-                                keys[scheme][signer].sign(&digest.0, &context[scheme]);
+                                keys[entry.key_set][signer].sign(&digest.0, context);
                             signature.push(1);
                             signature
                         })
@@ -1152,7 +1182,7 @@ async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
     for index in PQ_SPENDS {
         assert!(
             client.send_raw_transaction(&spends[index]).await.is_err(),
-            "both post-quantum schemes are refused before activation"
+            "post-quantum spends are refused before activation"
         );
     }
     // A namespace script can also hide inside a pay-to-script-hash redeem script, where
@@ -1228,9 +1258,12 @@ async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
     )?
     .is_valid(0)
     .wrap_err("a wrapped namespace script stays spendable after activation")?;
-    // A valid fifteen-signature spend is accepted by consensus and refused by relay, which
-    // caps how large a transaction it will forward.
-    let oversized_entry = &fixture[8];
+    // A valid spend of the fifteen-signature input and one more single-key input is accepted
+    // by consensus and refused by relay, which caps how large a transaction it will forward.
+    // Fifteen is the most signature checks relay accepts in one post-quantum input, and
+    // fifteen of these signatures alone stay under the size cap, hence the second input.
+    // Every input is standard, so the size is the only reason relay has to refuse it.
+    let oversized_entries = [8usize, 10];
     let mut oversized = transaction(
         OutPoint {
             hash: funding.hash(),
@@ -1239,43 +1272,89 @@ async fn pq_spend_test(scenario: PqSpendScenario) -> Result<()> {
         funded_value,
         miner.script(),
     );
-    install(
-        &mut oversized,
-        0,
-        &oversized_entry.arguments(oversized_entry.placeholders()),
-        oversized_entry.revealed(),
-    );
+    if let Transaction::V5 {
+        inputs, outputs, ..
+    } = &mut oversized
+    {
+        inputs.push(Input::PrevOut {
+            outpoint: OutPoint {
+                hash: funding.hash(),
+                index: 10,
+            },
+            unlock_script: Script::new(&[]),
+            sequence: u32::MAX,
+        });
+        outputs[0] = Output::new((funded_value + funded_value)?, miner.script());
+    }
+    for (input_index, &entry) in oversized_entries.iter().enumerate() {
+        let entry = &fixture[entry];
+        install(
+            &mut oversized,
+            input_index,
+            &entry.arguments(entry.placeholders()),
+            entry.revealed(),
+        );
+    }
     let large_fee = zakura_chain::transaction::zip317::conventional_fee(&oversized);
     if let Transaction::V5 { outputs, .. } = &mut oversized {
-        outputs[0] = Output::new((funded_value - large_fee)?.constrain()?, miner.script());
-    }
-    let previous = Output::new(funded_value, oversized_entry.lock_script());
-    let digest = oversized
-        .sighasher(NetworkUpgrade::Nu5, Arc::new(vec![previous.clone()]))?
-        .sighash(
-            HashType::ALL,
-            Some((0, oversized_entry.revealed().0.clone())),
+        outputs[0] = Output::new(
+            (outputs[0].value() - large_fee)?.constrain()?,
+            miner.script(),
         );
-    let mut signature = keys[0][0].sign(&digest.0, &context[0]);
-    signature.push(1);
-    install(
-        &mut oversized,
-        0,
-        &oversized_entry.arguments(vec![signature; 15]),
-        oversized_entry.revealed(),
-    );
+    }
+    let previous: Vec<Output> = oversized_entries
+        .iter()
+        .map(|&entry| Output::new(funded_value, fixture[entry].lock_script()))
+        .collect();
+    let hasher = oversized.sighasher(NetworkUpgrade::Nu5, Arc::new(previous.clone()))?;
+    let context = output::signing_context(net.network_type(), set);
+    for (input_index, &entry) in oversized_entries.iter().enumerate() {
+        let entry = &fixture[entry];
+        let digest = hasher.sighash(
+            HashType::ALL,
+            Some((input_index, entry.revealed().0.clone())),
+        );
+        // Signing is deterministic, so each distinct signer signs once and repeats reuse it.
+        let mut signed: Vec<(usize, Vec<u8>)> = Vec::new();
+        let signatures = entry
+            .signers()
+            .map(|signer| {
+                if let Some((_, signature)) = signed.iter().find(|(known, _)| *known == signer) {
+                    return signature.clone();
+                }
+                let mut signature = keys[entry.key_set][signer].sign(&digest.0, context);
+                signature.push(1);
+                signed.push((signer, signature.clone()));
+                signature
+            })
+            .collect();
+        install(
+            &mut oversized,
+            input_index,
+            &entry.arguments(signatures),
+            entry.revealed(),
+        );
+    }
     assert!(oversized.zcash_serialize_to_vec()?.len() > 250_000);
-    zakura_script::CachedFfiTransaction::new_for_network(
+    // Relay refuses on size before it looks at anything else, so standardness is checked
+    // here directly rather than inferred from the error.
+    zakura_consensus::transaction::check::mempool_standard_input_scripts_for_network(
+        &oversized, &previous, &net, activation,
+    )
+    .map_err(|error| eyre!("the oversized spend is standard apart from its size: {error}"))?;
+    let verifier = zakura_script::CachedFfiTransaction::new_for_network(
         Arc::new(oversized.clone()),
-        Arc::new(vec![previous]),
+        Arc::new(previous),
         &net,
         activation,
-    )?
-    .is_valid(0)?;
+    )?;
+    for input_index in 0..oversized_entries.len() {
+        verifier.is_valid(input_index)?;
+    }
     let error = client
         .send_raw_transaction(&oversized)
         .await
-        .expect_err("valid fifteen-signature 128f spend exceeds default relay size");
+        .expect_err("a valid spend larger than the default relay size is refused");
     assert!(
         error.to_string().contains("configured mempool maximum"),
         "relay rejects the size, not the valid signatures: {error}"

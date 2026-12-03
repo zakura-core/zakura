@@ -11,6 +11,7 @@
 use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 use zakura_chain::block;
+use zakura_node_services::body_claims::Bpv1Window;
 use zakura_quic::NodeId;
 use zakura_rt::{
     collections::{HashMap, HashSet},
@@ -24,7 +25,7 @@ use super::{
     commitment::CoinbaseBinding,
     config::HavePacing,
     paths::{arrival_duration, Arrival, PathDirection, PathEstimate, PeerPaths, RateSample},
-    peer::{PartAuth, SLOW_X},
+    peer::{PartAuth, PULL_WINDOW, SLOW_X},
     profile::{
         Coding, Profile, W2_MAX_COINBASE_BYTES, W2_MAX_COMMITMENT_PATH_DEPTH, W2_MAX_HEADER_BYTES,
     },
@@ -69,6 +70,18 @@ pub const RECONSTRUCTION_DEADLINE: Duration = Duration::from_secs(15);
 /// bound.
 pub const VERIFY_DEADLINE: Duration = Duration::from_secs(120);
 
+/// The fixed part of how long native block sync waits for BPv1's
+/// `HeaderMeta` after it learns a header in BPv1's window. The grace is
+/// `2 × median RTT + META_GRACE_FLOOR`, at most [`META_GRACE_MAX`]: one round
+/// trip for the header to reach this node and one for the metadata, plus local
+/// scheduling.
+pub const META_GRACE_FLOOR: Duration = Duration::from_millis(250);
+
+/// The longest metadata grace. A peer can delay its packets to raise its
+/// measured RTT, but never lower it, so the grace needs a ceiling. Two
+/// 375 ms round trips plus [`META_GRACE_FLOOR`] reach it.
+pub const META_GRACE_MAX: Duration = Duration::from_secs(1);
+
 /// Maximum metadata entries in header admission or the commitment check.
 /// Pending metadata never counts here (`bpv1-75`).
 pub const MAX_ADMITTING_META_COUNT: usize = 64;
@@ -99,8 +112,24 @@ pub const PENDING_META_AGE: Duration = Duration::from_secs(15);
 /// Default maximum number of concurrently active collecting/decoding blocks.
 pub const DEFAULT_MAX_CONCURRENT_BLOCKS: usize = 4;
 
-/// Default budget for peer part bytes charged before proof.
-pub const DEFAULT_PART_BUFFER_BYTES: u64 = 32 * 1024 * 1024;
+/// Default budget for peer part bytes charged before proof: every coded part
+/// of [`DEFAULT_MAX_CONCURRENT_BLOCKS`] largest W2 blocks, and at least 32 MiB.
+///
+/// A completed block keeps its parts until it leaves its slot, so a smaller
+/// budget refuses the newest block's parts as `LocalCapacity` once the older
+/// blocks fill it. The budget therefore follows the profile's block bound.
+pub const DEFAULT_PART_BUFFER_BYTES: u64 = {
+    let floor = 32 * 1024 * 1024;
+    // Widening `usize` and `u32` to `u64` is lossless.
+    let largest_blocks = DEFAULT_MAX_CONCURRENT_BLOCKS as u64
+        * Profile::W2.max_total_parts() as u64
+        * Profile::W2.s_max as u64;
+    if largest_blocks > floor {
+        largest_blocks
+    } else {
+        floor
+    }
+};
 
 /// Unique monotonic work identity carried across async port/worker boundaries (`bpv1-63`).
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
@@ -246,6 +275,11 @@ pub enum ClaimRelease {
     Repair,
     /// Retired / consensus-invalid / evicted.
     Retired,
+    /// Every copy of the metadata failed its commitment check.
+    FailedCommitment,
+    /// The table keeps the metadata waiting for a parent that headerchain
+    /// lacks, and its retry claims the body again.
+    Parked,
 }
 
 /// Decoded `HeaderMeta` envelope presented to [`BlockTable`].
@@ -491,6 +525,9 @@ pub enum BlockInput {
     },
     /// Explicit pull-planning pass for `(block_id, stripe)` (e.g., after `WantEnd` or part arrival).
     PlanPulls {
+        /// The peer whose `Want` ended. The room it freed also plans every
+        /// stripe that waits for it.
+        peer: NodeId,
         /// Target block.
         block_id: block::Hash,
         /// Target stripe.
@@ -582,7 +619,8 @@ pub enum BlockInput {
         /// Consensus verdict.
         verdict: VerifierVerdict,
     },
-    /// Native block sync committed this block; ends it if it is in fallback (`bpv1-57`).
+    /// Native block sync committed this block; ends it if it is collecting or
+    /// in fallback (`bpv1-57`).
     FallbackDone {
         /// Committed block.
         block_id: block::Hash,
@@ -761,6 +799,15 @@ pub enum BlockOutput {
         /// Parts per stripe (for retired counters).
         n: u32,
     },
+    /// Keep this session reading so it can deliver the missing parent header.
+    MetaNeedsParent {
+        /// Block hash.
+        block_id: block::Hash,
+        /// Peer that sent the metadata.
+        peer: NodeId,
+        /// Session generation.
+        session_gen: u64,
+    },
     /// Notify the peer that delivered a `HeaderMeta` that it was neutrally
     /// rejected/expired (clearing `meta_received_pending`).
     MetaRejected {
@@ -776,6 +823,12 @@ pub enum BlockOutput {
     PublishEvictRetired {
         /// Evicted block hash.
         block_id: block::Hash,
+    },
+    /// Tell every live `PeerState` that `top` rose by `heights`, which paces
+    /// its dropped-metadata allowance (bpv1-21).
+    PublishTopRaised {
+        /// How many heights `top` rose.
+        heights: u32,
     },
 }
 
@@ -1226,6 +1279,10 @@ struct StripeState {
     /// Peers that were late on or failed each slot. The planner never grants a
     /// slot to a peer in its `tried` set. Repair rounds clear it.
     tried: Vec<HashSet<NodeId>>,
+    /// Announcers the last plan could not ask for lack of pull room, while
+    /// the stripe still needed parts. Room freed on one of them plans the
+    /// stripe again (`plan_freed`).
+    waits_for_room: HashSet<NodeId>,
     /// Active decode or check worker job, if any.
     job: Option<(WorkId, StripeJob)>,
     /// True once all `k` source parts are held (directly or after decode).
@@ -1259,6 +1316,7 @@ impl StripeState {
             late_released: HashSet::new(),
             announcers: (0..len).map(|_| HashSet::new()).collect(),
             tried: (0..len).map(|_| HashSet::new()).collect(),
+            waits_for_room: HashSet::new(),
             job: None,
             assemblable: false,
         }
@@ -1306,8 +1364,24 @@ impl StripeState {
         self.incoming.clear();
         self.announcers.clear();
         self.tried.clear();
+        self.waits_for_room.clear();
         self.job = None;
     }
+}
+
+/// Each pullable peer's working `(ahead bytes, window, session_gen)`, which
+/// the pull planner updates as it grants.
+type PullRoom = HashMap<NodeId, (u64, u32, u64)>;
+
+/// The parts one peer session owes this node, by the table's records.
+#[derive(Copy, Clone, Debug, Default)]
+struct Owed {
+    /// Slots claimed for the session's pulls.
+    claimed_parts: u32,
+    /// Bytes of those slots.
+    claimed_bytes: u64,
+    /// Bytes of the slots the session flagged and has not delivered.
+    incoming_bytes: u64,
 }
 
 /// A slot a peer sends unasked (decision-19, decision-24).
@@ -1449,6 +1523,20 @@ impl ActiveBlock {
         }
     }
 
+    /// Drops the parts, charges, and header bytes a retired block no longer
+    /// needs. It keeps its identity and coding.
+    fn drop_buffers(&mut self) {
+        for st in &mut self.stripes {
+            st.clear_buffers();
+        }
+        self.part_charges.clear();
+        self.stored_charge = 0;
+        self.meta.header_bytes = Vec::new();
+        self.meta.binding.coinbase = Vec::new();
+        self.meta.binding.txid_siblings = Vec::new();
+        self.meta.binding.auth_siblings = Vec::new();
+    }
+
     fn all_stripes_assemblable(&self) -> bool {
         self.stripes.iter().all(|s| s.assemblable)
     }
@@ -1466,6 +1554,14 @@ impl ActiveBlock {
             .map(|s| s.held.iter().filter(|p| p.is_some()).count())
             .sum()
     }
+}
+
+/// Releases the body claim that metadata took when it entered admission
+/// (06 §6). Every admitting entry holds one, until it becomes an admitted
+/// block or leaves admission.
+fn release_admission_claim(step: &mut BlockStep, block_id: block::Hash, reason: ClaimRelease) {
+    step.outputs
+        .push(BlockOutput::ReleaseBodyClaim { block_id, reason });
 }
 
 /// Tells the peer that delivered `block_id`'s `HeaderMeta` that it was
@@ -1572,6 +1668,8 @@ pub struct BlockTable {
     /// entry's admission or checks wakes nothing for it, so the entry retries
     /// admission instead of parking.
     best_moves: u64,
+    /// The window [`Self::take_window_change`] last returned.
+    published_window: Option<Bpv1Window>,
 }
 
 impl BlockTable {
@@ -1590,7 +1688,36 @@ impl BlockTable {
             pending_bytes: 0,
             blocks: HashMap::new(),
             best_moves: 0,
+            published_window: None,
         }
+    }
+
+    /// The heights whose bodies BPv1 may fetch, and how long native block
+    /// sync reserves a body there for BPv1's metadata.
+    pub fn window(&self) -> Bpv1Window {
+        Bpv1Window {
+            // bpv1-7: strictly above `top - PROPAGATION_DEPTH`.
+            low_exclusive: self.top.saturating_sub(PROPAGATION_DEPTH),
+            // bpv1-76: at most `PROPAGATION_DEPTH` above the verified tip.
+            high_inclusive: self.verified.saturating_add(PROPAGATION_DEPTH),
+            grace: self
+                .paths
+                .median_rtt()
+                .saturating_mul(2)
+                .saturating_add(META_GRACE_FLOOR)
+                .min(META_GRACE_MAX),
+        }
+    }
+
+    /// Returns [`Self::window`] if it changed since the last call. The IO
+    /// shell publishes it to native block sync before it runs the step's
+    /// outputs.
+    pub fn take_window_change(&mut self) -> Option<Bpv1Window> {
+        let window = self.window();
+        (self.published_window != Some(window)).then(|| {
+            self.published_window = Some(window);
+            window
+        })
     }
 
     /// Current known chain tip height.
@@ -1770,7 +1897,7 @@ impl BlockTable {
             BlockInput::ParentAdmitted { hash, height } => {
                 self.best_moves = self.best_moves.wrapping_add(1);
                 self.raise_top(height, &mut step);
-                self.wake_pending(hash, &mut step);
+                self.wake_pending(now, hash, &mut step);
             }
             BlockInput::MetaReceived {
                 envelope,
@@ -1827,7 +1954,8 @@ impl BlockTable {
                 session_gen,
                 peer_states,
             } => {
-                self.handle_session_ended(now, (peer, session_gen), &peer_states, &mut step);
+                let own = self.handle_session_ended((peer, session_gen), &peer_states);
+                self.plan_freed(now, peer, &own, &peer_states, &mut step);
             }
             BlockInput::PeerBlockDone {
                 peer,
@@ -1845,11 +1973,12 @@ impl BlockTable {
                 self.handle_peer_announced(now, peer, block_id, &indices, &peer_states, &mut step);
             }
             BlockInput::PlanPulls {
+                peer,
                 block_id,
                 stripe,
                 peer_states,
             } => {
-                self.plan_stripe(now, block_id, stripe, &peer_states, &mut step);
+                self.plan_freed(now, peer, &[(block_id, stripe)], &peer_states, &mut step);
             }
             BlockInput::ReleaseClaims {
                 peer,
@@ -1860,16 +1989,18 @@ impl BlockTable {
                 reason,
                 peer_states,
             } => {
-                self.handle_release_claims(
-                    now,
+                // A release frees the session's room even when the table
+                // already dropped the claim, as a repair round does.
+                let released = self.handle_release_claims(
                     (peer, session_gen),
                     block_id,
                     stripe,
                     &slots,
                     reason,
-                    &peer_states,
                     &mut step,
                 );
+                let own: &[(block::Hash, u32)] = if released { &[(block_id, stripe)] } else { &[] };
+                self.plan_freed(now, peer, own, &peer_states, &mut step);
             }
             BlockInput::InsertPart {
                 block_id,
@@ -1879,15 +2010,18 @@ impl BlockTable {
                 auth,
                 peer_states,
             } => {
-                self.handle_insert_part(
-                    now,
-                    block_id,
-                    part,
-                    (from_peer, session_gen),
-                    auth,
-                    &peer_states,
-                    &mut step,
-                );
+                // A part frees its session's room whether or not it is stored.
+                let own = self
+                    .handle_insert_part(
+                        now,
+                        block_id,
+                        part,
+                        (from_peer, session_gen),
+                        auth,
+                        &mut step,
+                    )
+                    .map(|stripe| (block_id, stripe));
+                self.plan_freed(now, from_peer, own.as_slice(), &peer_states, &mut step);
             }
             BlockInput::ReleasePartCharge {
                 block_id,
@@ -1939,9 +2073,13 @@ impl BlockTable {
         step
     }
 
-    /// Raises `top` to `height` and retires the blocks that leave the window.
+    /// Raises `top` to `height`, tells every session how far it rose, and
+    /// retires the blocks that leave the window.
     fn raise_top(&mut self, height: u32, step: &mut BlockStep) {
         if height > self.top {
+            step.outputs.push(BlockOutput::PublishTopRaised {
+                heights: height - self.top,
+            });
             self.top = height;
             self.retire_out_of_window(step);
         }
@@ -1964,6 +2102,13 @@ impl BlockTable {
             && height <= self.verified.saturating_add(PROPAGATION_DEPTH)
     }
 
+    /// [`Self::admissible_height`], for tests that check it against
+    /// [`Self::window`].
+    #[cfg(test)]
+    pub(super) fn would_admit_height(&self, height: u32) -> bool {
+        self.admissible_height(height)
+    }
+
     fn handle_meta_received(
         &mut self,
         arrived_at: Instant,
@@ -1973,11 +2118,6 @@ impl BlockTable {
         step: &mut BlockStep,
     ) {
         let block_id = envelope.block_id;
-        // An admitted or retired block's admission already cleared every
-        // session's received marker, and the table never uses this copy.
-        if self.blocks.contains_key(&block_id) {
-            return;
-        }
         // bpv1-10: validate the canonical coding tuple of every copy against
         // the local profile BEFORE scheduling any headerchain admission work.
         if self
@@ -1997,6 +2137,19 @@ impl BlockTable {
             });
             return;
         }
+        // An admitted block's admission reaches every session, which clears
+        // its received marker, and the table never uses this copy. A session
+        // that opened after the block retired never hears of it, so its copy
+        // is rejected: the session then drops the peer's later data for the
+        // block instead of holding it, or closing once the block is evicted.
+        // The copy's coding passed the check above, so the part count the
+        // session drops against stays within the profile's largest layout.
+        if let Some(block) = self.blocks.get(&block_id) {
+            if block.phase == BlockPhase::Retired {
+                reject_meta(step, block_id, from_peer, session_gen);
+            }
+            return;
+        }
         // A block still admitting or pending records this sender, so
         // whatever ends the entry also answers this session.
         let sender = (from_peer, session_gen);
@@ -2012,10 +2165,16 @@ impl BlockTable {
             let charged = entry
                 .later
                 .record(&entry.envelope, envelope, sender, pending_room);
+            step.outputs.push(BlockOutput::MetaNeedsParent {
+                block_id,
+                peer: from_peer,
+                session_gen,
+            });
             self.pending_bytes += charged;
             return;
         }
         self.start_admission(
+            arrived_at,
             arrived_at,
             envelope,
             sender,
@@ -2037,11 +2196,13 @@ impl BlockTable {
         }
     }
 
-    /// Queues headerchain admission for `envelope`, which `from` sent first,
-    /// with the copies `later` that other sessions sent. `parked_at` is when
-    /// a woken pending entry first parked.
+    /// Claims the body of `envelope`, which `from` sent first, and queues
+    /// headerchain admission for it, with the copies `later` that other
+    /// sessions sent. `parked_at` is when a woken pending entry first parked.
+    #[allow(clippy::too_many_arguments)]
     fn start_admission(
         &mut self,
+        now: Instant,
         arrived_at: Instant,
         envelope: Box<MetaEnvelope>,
         from: (NodeId, u64),
@@ -2102,6 +2263,16 @@ impl BlockTable {
             },
         );
         self.work_to_block.insert(work_id, block_id);
+        // 06 §6: claim the body before headerchain sees the header. Native
+        // block sync requests the bodies of the headers headerchain
+        // publishes, so a claim installed after admission loses that race.
+        // The shell runs outputs in order. The claim lasts at most the
+        // reconstruction deadline, so a stalled admission cannot pin the
+        // body.
+        step.outputs.push(BlockOutput::ClaimBody {
+            block_id,
+            deadline: now + RECONSTRUCTION_DEADLINE,
+        });
         step.outputs.push(BlockOutput::AdmitHeader {
             work_id,
             block_id,
@@ -2138,6 +2309,7 @@ impl BlockTable {
                 // the best header-valid height, and local solved blocks raise `top`.
                 if !self.admissible_height(height) {
                     if let Some(removed) = self.admitting.remove(&block_id) {
+                        release_admission_claim(step, block_id, ClaimRelease::Fallback);
                         reject_meta(step, block_id, removed.from_peer, removed.session_gen);
                         reject_later(step, block_id, &removed.later);
                     }
@@ -2164,6 +2336,10 @@ impl BlockTable {
                 });
             }
             HeaderAdmissionResult::MissingParent { parent_hash } => {
+                // Headerchain lacks the parent, so native block sync cannot
+                // fetch this body either. Metadata the table keeps waiting
+                // releases the claim as `Parked`, and its retry claims the
+                // body again. Metadata it refuses hands the body over.
                 if let Some(parked_at) = entry.parked_at {
                     let entry = self
                         .admitting
@@ -2195,6 +2371,12 @@ impl BlockTable {
                     },
                     step,
                 );
+                let reason = if held {
+                    ClaimRelease::Parked
+                } else {
+                    ClaimRelease::Fallback
+                };
+                release_admission_claim(step, block_id, reason);
                 if held {
                     self.work_to_block.insert(work_id, block_id);
                     step.outputs.push(BlockOutput::CheckUnknownParent {
@@ -2210,6 +2392,7 @@ impl BlockTable {
                     .admitting
                     .remove(&block_id)
                     .expect("admitting entry verified present");
+                release_admission_claim(step, block_id, ClaimRelease::Retired);
                 // `block_id` is the hash of the header bytes, so every later
                 // session sent this same invalid header, whatever its binding.
                 for (peer, session_gen) in std::iter::once((entry.from_peer, entry.session_gen))
@@ -2224,6 +2407,7 @@ impl BlockTable {
             }
             HeaderAdmissionResult::LocalError => {
                 if let Some(removed) = self.admitting.remove(&block_id) {
+                    release_admission_claim(step, block_id, ClaimRelease::Fallback);
                     reject_meta(step, block_id, removed.from_peer, removed.session_gen);
                     reject_later(step, block_id, &removed.later);
                 }
@@ -2257,6 +2441,7 @@ impl BlockTable {
                     .remove_pending(block_id)
                     .expect("pending entry verified present");
                 self.start_admission(
+                    now,
                     entry.arrived_at,
                     entry.envelope,
                     (entry.from_peer, entry.session_gen),
@@ -2312,7 +2497,10 @@ impl BlockTable {
         step: &mut BlockStep,
     ) {
         if retries_admission(entry.best_moves, self.best_moves, parked_at, now) {
+            // The retry claims the body again after this release.
+            release_admission_claim(step, block_id, ClaimRelease::Parked);
             self.start_admission(
+                now,
                 entry.arrived_at,
                 entry.envelope,
                 (entry.from_peer, entry.session_gen),
@@ -2322,7 +2510,7 @@ impl BlockTable {
             );
             return;
         }
-        self.insert_pending(
+        let held = self.insert_pending(
             block_id,
             PendingMetaEntry {
                 envelope: entry.envelope,
@@ -2337,6 +2525,12 @@ impl BlockTable {
             },
             step,
         );
+        let reason = if held {
+            ClaimRelease::Parked
+        } else {
+            ClaimRelease::Fallback
+        };
+        release_admission_claim(step, block_id, reason);
     }
 
     /// Bytes held in metadata in header admission, its unknown-parent checks,
@@ -2430,6 +2624,15 @@ impl BlockTable {
             MAX_PENDING_META_BYTES.saturating_sub(self.pending_bytes.saturating_add(bytes)),
         );
         self.pending_bytes = self.pending_bytes.saturating_add(entry.charged_bytes());
+        for (peer, session_gen) in
+            std::iter::once((entry.from_peer, entry.session_gen)).chain(entry.later.sessions())
+        {
+            step.outputs.push(BlockOutput::MetaNeedsParent {
+                block_id,
+                peer,
+                session_gen,
+            });
+        }
         self.pending.insert(block_id, entry);
         true
     }
@@ -2463,7 +2666,7 @@ impl BlockTable {
     /// child, so the best header can move straight past the parent to the
     /// child. The child's own entry then wakes, and its admission reports it
     /// already known.
-    fn wake_pending(&mut self, best: block::Hash, step: &mut BlockStep) {
+    fn wake_pending(&mut self, now: Instant, best: block::Hash, step: &mut BlockStep) {
         let ready: Vec<block::Hash> = self
             .pending
             .iter()
@@ -2474,6 +2677,7 @@ impl BlockTable {
         for block_id in ready {
             if let Some(pending) = self.remove_pending(block_id) {
                 self.start_admission(
+                    now,
                     pending.arrived_at,
                     pending.envelope,
                     (pending.from_peer, pending.session_gen),
@@ -2517,6 +2721,7 @@ impl BlockTable {
         // published the block to every session, so this copy ends here.
         // Admitting it again would replace the solved block's entry.
         if self.blocks.contains_key(&block_id) {
+            release_admission_claim(step, block_id, ClaimRelease::Committed);
             return;
         }
 
@@ -2524,8 +2729,29 @@ impl BlockTable {
         // Recheck the window after async commitment work
         // in case `top` advanced while commitment verification was running.
         if !self.admissible_height(height) {
+            release_admission_claim(step, block_id, ClaimRelease::Fallback);
             reject_meta(step, block_id, entry.from_peer, entry.session_gen);
             reject_later(step, block_id, &entry.later);
+            return;
+        }
+        // Block sync committed the block while its metadata was in admission,
+        // so no `FallbackDone` reaches it (bpv1-57). It goes straight to a
+        // retired record: every session then drops its later parts instead of
+        // holding them as early data, and no later copy admits it.
+        if self.verified_hash == Some(block_id) {
+            release_admission_claim(step, block_id, ClaimRelease::Committed);
+            let mut block =
+                ActiveBlock::from_envelope(entry.envelope, height, now, entry.arrived_at, false);
+            block.phase = BlockPhase::Retired;
+            block.drop_buffers();
+            let Coding { stripes, n, .. } = block.meta.coding;
+            self.blocks.insert(block_id, block);
+            step.events.push(BlockEvent::Retired { block_id });
+            step.outputs.push(BlockOutput::PublishRetire {
+                block_id,
+                stripes,
+                n,
+            });
             return;
         }
         // All concurrent slots actively collecting: drop cleanly without faulting the peer.
@@ -2533,6 +2759,7 @@ impl BlockTable {
         if !self.evict_for_slot(false, step)
             && !(next && self.displace_for_next_block(height, step))
         {
+            release_admission_claim(step, block_id, ClaimRelease::Fallback);
             reject_meta(step, block_id, entry.from_peer, entry.session_gen);
             reject_later(step, block_id, &entry.later);
             return;
@@ -2565,12 +2792,12 @@ impl BlockTable {
         step.events
             .push(BlockEvent::CommitmentVerified { block_id });
         step.events.push(BlockEvent::BlockAdmitted { block_id });
-        // 06 §6: claim the body before publishing `BlockAdmitted`. The shell
-        // runs outputs in order, so no peer sees `BlockAdmitted` first. Native
-        // block sync may have queued the height from its header already. Its
-        // selection and writer-start checks skip the claimed body.
+        // 06 §6: the claim from `start_admission` now runs to the
+        // reconstruction deadline, before any peer sees `BlockAdmitted`. If
+        // it expired during admission, it stays gone: native block sync may
+        // already own the body.
         step.outputs
-            .push(BlockOutput::ClaimBody { block_id, deadline });
+            .push(BlockOutput::ExtendBodyClaim { block_id, deadline });
         step.outputs.push(BlockOutput::PublishAdmitted { admitted });
         // An empty body has no stripes, so the block assembles from
         // `HeaderMeta` alone and no part crosses the wire for it.
@@ -2602,6 +2829,10 @@ impl BlockTable {
             &mut later,
             step,
         ) else {
+            // No copy is left to check, so block sync fetches the body. A
+            // later copy can carry another bad binding, so it claims nothing.
+            // An alternate keeps the claim while its own check runs.
+            release_admission_claim(step, block_id, ClaimRelease::FailedCommitment);
             return;
         };
         let (from_peer, session_gen) = promote_alternate(senders, &mut later);
@@ -2831,6 +3062,13 @@ impl BlockTable {
         }
         let admitted = active.admitted();
         self.blocks.insert(block_id, active);
+        // A peer's copy still in admission ends here, with its body claim.
+        // This node holds the body, so block sync needs no wake. The copy's
+        // pending work then finds no entry and does nothing (bpv1-50).
+        if let Some(copy) = self.admitting.remove(&block_id) {
+            self.work_to_block.remove(&copy.work_id);
+            release_admission_claim(step, block_id, ClaimRelease::Committed);
+        }
         step.events.push(BlockEvent::BlockAdmitted { block_id });
         step.outputs.push(BlockOutput::PublishAdmitted { admitted });
         // decision-20: the proposer announces nothing. Its `BlockDone` tells
@@ -2857,8 +3095,10 @@ impl BlockTable {
         if !block.done_peers.insert(peer) || block.repair_round == 0 {
             return;
         }
-        for stripe in 0..block.meta.coding.stripes {
-            self.plan_stripe(now, block_id, stripe, peer_states, step);
+        let stripes = block.meta.coding.stripes;
+        let mut room = self.pull_room(peer_states);
+        for stripe in 0..stripes {
+            self.plan_stripe(now, block_id, stripe, &mut room, step);
         }
     }
 
@@ -2923,6 +3163,13 @@ impl BlockTable {
         block_id: block::Hash,
         indices: &[u32],
     ) {
+        // The session writes this batch behind the parts it already owes.
+        let owed = self
+            .owed_by_session()
+            .get(&(peer, session_gen))
+            .copied()
+            .unwrap_or_default();
+        let ahead = owed.claimed_bytes.saturating_add(owed.incoming_bytes);
         let Some(block) = self
             .blocks
             .get_mut(&block_id)
@@ -2957,7 +3204,7 @@ impl BlockTable {
         if batch.is_empty() {
             return;
         }
-        let arrival = self.paths.pull_arrival(&peer, 0, bytes, now);
+        let arrival = self.paths.pull_arrival(&peer, ahead, bytes, now);
         let estimate = arrival
             .at
             .saturating_duration_since(now)
@@ -2979,13 +3226,13 @@ impl BlockTable {
         }
     }
 
+    /// Drops the ended session's claims and pending pushes. Returns the
+    /// stripes that lost one, to plan again.
     fn handle_session_ended(
         &mut self,
-        now: Instant,
         (peer, session_gen): (NodeId, u64),
         peer_states: &[PullPeerState],
-        step: &mut BlockStep,
-    ) {
+    ) -> Vec<(block::Hash, u32)> {
         // bpv1-89: another live session of `peer` keeps the node's path,
         // announcements, and `BlockDone`. The table never relies on
         // generation order, so only identity counts.
@@ -3023,9 +3270,7 @@ impl BlockTable {
                 }
             }
         }
-        for (block_id, stripe) in replan {
-            self.plan_stripe(now, block_id, stripe, peer_states, step);
-        }
+        replan
     }
 
     fn handle_peer_announced(
@@ -3060,33 +3305,33 @@ impl BlockTable {
             }
         }
         touched_stripes.sort_unstable();
+        let mut room = self.pull_room(peer_states);
         for s in touched_stripes {
-            self.plan_stripe(now, block_id, s, peer_states, step);
+            self.plan_stripe(now, block_id, s, &mut room, step);
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Releases the session's claims on `slots`. Returns whether it released
+    /// any.
     fn handle_release_claims(
         &mut self,
-        now: Instant,
         (peer, session_gen): (NodeId, u64),
         block_id: block::Hash,
         stripe: u32,
         slots: &[u32],
         reason: ReleaseReason,
-        peer_states: &[PullPeerState],
         step: &mut BlockStep,
-    ) {
+    ) -> bool {
         let mut released_any = false;
         {
             let Some(block) = self.blocks.get_mut(&block_id) else {
-                return;
+                return false;
             };
             if block.phase != BlockPhase::Collecting {
-                return;
+                return false;
             }
             let Some(st) = block.stripes.get_mut(stripe as usize) else {
-                return;
+                return false;
             };
             for &slot in slots {
                 // bpv1-63: only the session that holds the claim releases it.
@@ -3112,9 +3357,117 @@ impl BlockTable {
                 released_any = true;
             }
         }
-        if released_any {
-            self.plan_stripe(now, block_id, stripe, peer_states, step);
+        released_any
+    }
+
+    /// Plans `own`, then every collecting stripe that waits for `peer`'s
+    /// room, against one room. A part, a release, or a session's end frees
+    /// room on `peer`, and a stripe of any block may wait for it. Only
+    /// waiting stripes plan, so the work stays within the active blocks'
+    /// stripes.
+    fn plan_freed(
+        &mut self,
+        now: Instant,
+        peer: NodeId,
+        own: &[(block::Hash, u32)],
+        peer_states: &[PullPeerState],
+        step: &mut BlockStep,
+    ) {
+        let waiting = self.waiting_for_room(Some(peer));
+        if own.is_empty() && waiting.is_empty() {
+            return;
         }
+        let mut room = self.pull_room(peer_states);
+        for &(block_id, stripe) in own {
+            self.plan_stripe(now, block_id, stripe, &mut room, step);
+        }
+        if !room.get(&peer).is_some_and(|&(_, window, _)| window > 0) {
+            return;
+        }
+        for (block_id, stripe) in waiting {
+            if !own.contains(&(block_id, stripe)) {
+                self.plan_stripe(now, block_id, stripe, &mut room, step);
+            }
+        }
+    }
+
+    /// The collecting stripes that wait for `peer`'s room, or for any
+    /// peer's room when `peer` is `None`, in block and stripe order.
+    fn waiting_for_room(&self, peer: Option<NodeId>) -> Vec<(block::Hash, u32)> {
+        let mut waiting: Vec<(block::Hash, u32)> = self
+            .blocks
+            .iter()
+            .filter(|(_, block)| block.phase == BlockPhase::Collecting)
+            .flat_map(|(&block_id, block)| {
+                block
+                    .stripes
+                    .iter()
+                    .enumerate()
+                    .filter(move |(_, st)| match peer {
+                        Some(peer) => st.waits_for_room.contains(&peer),
+                        None => !st.waits_for_room.is_empty(),
+                    })
+                    // A stripe has at most `MAX_N` slots, so the index fits u32.
+                    .map(move |(s_idx, _)| (block_id, s_idx as u32))
+            })
+            .collect();
+        waiting.sort_by_key(|&(block_id, stripe)| (block_id.0, stripe));
+        waiting
+    }
+
+    /// The parts each peer session owes this node, by the table's own
+    /// records: the slots it claimed for the session's pulls, and the slots
+    /// the session flagged and has not delivered.
+    fn owed_by_session(&self) -> HashMap<(NodeId, u64), Owed> {
+        let mut owed: HashMap<(NodeId, u64), Owed> = HashMap::new();
+        for block in self.blocks.values() {
+            let part_bytes = u64::from(block.meta.coding.part_bytes);
+            for st in &block.stripes {
+                for owner in st.claims.values() {
+                    let entry = owed.entry(*owner).or_default();
+                    entry.claimed_parts = entry.claimed_parts.saturating_add(1);
+                    entry.claimed_bytes = entry.claimed_bytes.saturating_add(part_bytes);
+                }
+                for pending in st.incoming.values() {
+                    let entry = owed.entry(pending.sender).or_default();
+                    entry.incoming_bytes = entry.incoming_bytes.saturating_add(part_bytes);
+                }
+            }
+        }
+        owed
+    }
+
+    /// The pull room of each pullable peer for one input's plans.
+    ///
+    /// A session's snapshot lags the table: the session counts a grant only
+    /// once it takes the `GrantPull`. The table's claims on the session are
+    /// grants it already made, so `ahead` is at least their bytes and the
+    /// window at most `PULL_WINDOW` less their parts. The peer writes the
+    /// parts it flagged ahead of any later pull on the same data stream, so
+    /// those parts add to `ahead`. The input's plans share the room, so each
+    /// plan sees the grants of the plans before it. Each input builds it
+    /// after it drops claims and pushes, so it counts only what peers still
+    /// owe.
+    fn pull_room(&self, peer_states: &[PullPeerState]) -> PullRoom {
+        let owed = self.owed_by_session();
+        peer_states
+            .iter()
+            .filter(|ps| ps.can_pull)
+            .filter_map(|ps| {
+                let owed = owed
+                    .get(&(ps.peer, ps.session_gen))
+                    .copied()
+                    .unwrap_or_default();
+                let window = ps
+                    .window_remaining
+                    .min(PULL_WINDOW.saturating_sub(owed.claimed_parts));
+                let ahead = ps
+                    .ahead_bytes
+                    .max(owed.claimed_bytes)
+                    .saturating_add(owed.incoming_bytes);
+                (window > 0).then_some((ps.peer, (ahead, window, ps.session_gen)))
+            })
+            .collect()
     }
 
     /// Arrival-ordered pull planner (`decision-12`).
@@ -3125,12 +3478,14 @@ impl BlockTable {
     /// - Prefers source slots (`0..k`) when arrival times tie (encouraging the
     ///   all-systematic fast path, `decision-10`).
     /// - Leaves parts unclaimed if no announcer has room.
+    ///
+    /// Each grant spends its peer's `room`.
     fn plan_stripe(
         &mut self,
         now: Instant,
         block_id: block::Hash,
         stripe: u32,
-        peer_states: &[PullPeerState],
+        room: &mut PullRoom,
         step: &mut BlockStep,
     ) {
         let Some(block) = self.blocks.get_mut(&block_id) else {
@@ -3151,6 +3506,7 @@ impl BlockTable {
         let Some(st) = block.stripes.get_mut(stripe as usize) else {
             return;
         };
+        st.waits_for_room.clear();
         if st.assemblable || st.decoding() {
             return;
         }
@@ -3160,24 +3516,9 @@ impl BlockTable {
         }
         let mut needed = coding.k - already;
 
-        // Working `ahead` bytes and window per eligible peer, updated as this plan grants.
-        let mut room: HashMap<NodeId, (u64, u32, u64)> = peer_states
-            .iter()
-            .filter(|ps| ps.can_pull && ps.window_remaining > 0)
-            .map(|ps| {
-                (
-                    ps.peer,
-                    (ps.ahead_bytes, ps.window_remaining, ps.session_gen),
-                )
-            })
-            .collect();
-        if room.is_empty() {
-            return;
-        }
-
         let mut grants: HashMap<NodeId, PlannedPull> = HashMap::new();
 
-        while needed > 0 {
+        while needed > 0 && !room.is_empty() {
             // Find the best `(slot, peer)` pair across all unclaimed, unheld slots:
             // earliest arrival, then source before parity (`decision-10`), then slot and peer.
             let mut best: Option<(Arrival, bool /* is_parity */, u32, NodeId)> = None;
@@ -3242,6 +3583,27 @@ impl BlockTable {
             needed -= 1;
         }
 
+        // Short of `k`, every untried source of a free slot lacked room, or
+        // the loop would have granted it one. The stripe waits for them.
+        if needed > 0 {
+            for slot in 0..coding.n {
+                if st.has(slot, coding.k)
+                    || st.claims.contains_key(&slot)
+                    || st.incoming.contains_key(&slot)
+                {
+                    continue;
+                }
+                let tried = &st.tried[slot as usize];
+                let announcers = &st.announcers[slot as usize];
+                st.waits_for_room.extend(
+                    announcers
+                        .iter()
+                        .chain(done_peers.iter())
+                        .filter(|peer| !tried.contains(*peer)),
+                );
+            }
+        }
+
         // Emit grants in deterministic peer order.
         let mut grant_list: Vec<(NodeId, PlannedPull)> = grants.into_iter().collect();
         grant_list.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
@@ -3258,7 +3620,8 @@ impl BlockTable {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Stores a delivered part. Returns the part's stripe when it still
+    /// needs parts, to plan again.
     fn handle_insert_part(
         &mut self,
         now: Instant,
@@ -3266,33 +3629,28 @@ impl BlockTable {
         part: VerifiedPart,
         (from_peer, session_gen): (NodeId, u64),
         auth: PartAuth,
-        peer_states: &[PullPeerState],
         step: &mut BlockStep,
-    ) {
+    ) -> Option<u32> {
         let index = part.index();
         let mut replan_stripe: Option<u32> = None;
 
         {
-            let Some(block) = self.blocks.get_mut(&block_id) else {
-                return;
-            };
+            let block = self.blocks.get_mut(&block_id)?;
             // 03 §4: every peer part is charged before proof. Removing the charge
             // here releases it on every early return; storing the part keeps it.
-            let Some(charge) = block.part_charges.remove(&(index, from_peer, session_gen)) else {
-                return;
-            };
+            let charge = block
+                .part_charges
+                .remove(&(index, from_peer, session_gen))?;
             if matches!(block.phase, BlockPhase::Retired | BlockPhase::Fallback) {
-                return;
+                return None;
             }
             // Defense-in-depth check that the part was verified
             // against this block's admitted `part_root`.
             if part.part_root() != block.meta.part_root {
-                return;
+                return None;
             }
             let coding = block.meta.coding;
-            let Some((stripe, slot)) = coding.split_index(index) else {
-                return;
-            };
+            let (stripe, slot) = coding.split_index(index)?;
             let st = &mut block.stripes[stripe as usize];
             let source = match auth {
                 PartAuth::Seed if st.pushed.contains(&slot) => PartSource::Seed,
@@ -3311,7 +3669,7 @@ impl BlockTable {
                     from_peer,
                     source,
                 });
-                return;
+                return None;
             }
             st.claims.remove(&slot);
             // A part outside the stripe's claims (a seed, or a part that a
@@ -3389,9 +3747,7 @@ impl BlockTable {
         // Check if every stripe is now assemblable (e.g., all-systematic fast path).
         self.maybe_assemble_and_verify(now, block_id, step);
 
-        if let Some(stripe) = replan_stripe {
-            self.plan_stripe(now, block_id, stripe, peer_states, step);
-        }
+        replan_stripe
     }
 
     fn handle_stripe_checked(
@@ -3637,8 +3993,11 @@ impl BlockTable {
         block.phase = BlockPhase::Fallback;
         // bpv1-63: fallback ends the submission, so a later verdict is stale.
         block.verify_work_id = None;
+        // A block in fallback pulls nothing and owes nothing, so its pending
+        // pushes no longer hold their senders' pull room.
         for st in &mut block.stripes {
             st.claims.clear();
+            st.incoming.clear();
             st.job = None;
         }
         step.events
@@ -3662,12 +4021,31 @@ impl BlockTable {
         }
     }
 
-    /// Native block sync committed `block_id`. A `Fallback` block holds no
-    /// complete body to relay, so it retires at once and frees its slot.
+    /// Native block sync committed `block_id` (`bpv1-57`). A `Fallback` or
+    /// `Collecting` block holds no complete body to relay, so it retires at
+    /// once: its pulls stop and its slot frees. Block sync delivered a
+    /// collecting block, so its outcome is `Fallback`.
     fn handle_fallback_done(&mut self, block_id: block::Hash, step: &mut BlockStep) {
-        if self.block_phase(&block_id) == Some(BlockPhase::Fallback) {
-            self.retire_block(block_id, step);
+        let Some(block) = self.blocks.get_mut(&block_id) else {
+            return;
+        };
+        match block.phase {
+            BlockPhase::Fallback => {}
+            BlockPhase::Collecting => {
+                step.events.push(BlockEvent::Outcome {
+                    block_id,
+                    outcome: BlockOutcome::Fallback,
+                });
+                if std::mem::take(&mut block.body_claimed) {
+                    step.outputs.push(BlockOutput::ReleaseBodyClaim {
+                        block_id,
+                        reason: ClaimRelease::Committed,
+                    });
+                }
+            }
+            _ => return,
         }
+        self.retire_block(block_id, step);
     }
 
     fn handle_proposed_commit_failed(&mut self, block_id: block::Hash, step: &mut BlockStep) {
@@ -3753,10 +4131,6 @@ impl BlockTable {
                 }
             }
         }
-        for (block_id, stripe) in late_seeds {
-            self.plan_stripe(now, block_id, stripe, peer_states, step);
-        }
-
         // 3. Repair rounds repeat on stall; the monotonic deadline alone ends them (bpv1-57, decision-17).
         let mut to_fallback: Vec<block::Hash> = Vec::new();
         let mut to_repair: Vec<(block::Hash, u32)> = Vec::new();
@@ -3815,11 +4189,25 @@ impl BlockTable {
         for block_id in verify_expired {
             self.enter_fallback(block_id, FallbackReason::VerifyDeadline, step);
         }
-        for (block_id, stripe) in to_repair {
-            self.plan_stripe(now, block_id, stripe, peer_states, step);
+
+        // 4. Plan once every claim and push this tick drops is gone, so the
+        //    room counts only what peers still owe and no plan erases a
+        //    grant of this tick. The late and repaired stripes plan, and so
+        //    does every stripe that waits for room the drops may have freed.
+        //    One room serves every plan, so each sees the grants before it.
+        let mut to_plan = self.waiting_for_room(None);
+        to_plan.extend(late_seeds);
+        to_plan.extend(to_repair);
+        to_plan.sort_by_key(|&(block_id, stripe)| (block_id.0, stripe));
+        to_plan.dedup();
+        if !to_plan.is_empty() {
+            let mut room = self.pull_room(peer_states);
+            for (block_id, stripe) in to_plan {
+                self.plan_stripe(now, block_id, stripe, &mut room, step);
+            }
         }
 
-        // 4. Retire blocks whose height left the retention window.
+        // 5. Retire blocks whose height left the retention window.
         self.retire_out_of_window(step);
     }
 
@@ -3863,11 +4251,6 @@ impl BlockTable {
         let n = block.meta.coding.n;
         let release_claim = std::mem::take(&mut block.body_claimed);
         block.verify_work_id = None;
-        for st in &mut block.stripes {
-            st.clear_buffers();
-        }
-        block.part_charges.clear();
-        block.stored_charge = 0;
         if !block.as_proposer {
             step.events.push(BlockEvent::Uploaded {
                 block_id,
@@ -3879,11 +4262,7 @@ impl BlockTable {
                 count: block.duplicates,
             });
         }
-        // A retired block keeps its identity and coding but no longer holds header bytes.
-        block.meta.header_bytes = Vec::new();
-        block.meta.binding.coinbase = Vec::new();
-        block.meta.binding.txid_siblings = Vec::new();
-        block.meta.binding.auth_siblings = Vec::new();
+        block.drop_buffers();
 
         step.events.push(BlockEvent::Retired { block_id });
         if release_claim {

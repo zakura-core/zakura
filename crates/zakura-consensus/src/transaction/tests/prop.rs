@@ -365,7 +365,7 @@ fn sanitize_transaction_version(
             Sapling | Blossom | Heartwood | Canopy => (4, 4),
             Nu5 | Nu6 | Nu6_1 | Nu6_2 => (4, 5),
             Nu6_3 => (4, 6),
-            Nu7 => (5, 5),
+            Nu7 | Nu7_1 => (5, 5),
 
             #[cfg(zcash_unstable = "zfuture")]
             NetworkUpgrade::ZFuture => (5, u8::MAX),
@@ -529,4 +529,16 @@ fn validate(
                     .expect("error type should be TransactionError")
             })
     })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(16))]
+
+    /// v7 transactions have a verifier.
+    #[test]
+    fn v7_transactions_have_a_verifier(tx in Transaction::v7_strategy()) {
+        let _init_guard = zakura_test::init();
+
+        prop_assert_eq!(transaction::check::version_has_a_verifier(&tx), Ok(()));
+    }
 }

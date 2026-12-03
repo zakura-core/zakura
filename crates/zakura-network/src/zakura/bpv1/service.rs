@@ -29,7 +29,7 @@ use zakura_rt::{
 };
 
 use super::{
-    assemble::assemble_block,
+    assemble::assemble_for_verifier,
     blocks::{
         BlockEvent, BlockInput, BlockOutcome, BlockOutput, BlockStep, BlockTable, FallbackReason,
         MetaEnvelope, PartSource, PullPeerState, StripeJob, VerifierVerdict,
@@ -652,7 +652,7 @@ impl SharedNode {
                     let profile = node.profile;
                     let assembled = match task::spawn_blocking(move || {
                         parse_header(&header_bytes).and_then(|header| {
-                            assemble_block(
+                            assemble_for_verifier(
                                 &profile,
                                 &header,
                                 &coding,
@@ -668,11 +668,9 @@ impl SharedNode {
                         Err(_) => return,
                     };
                     let verdict = match assembled {
-                        Some((_raw, block)) => {
+                        Some(block) => {
                             tracing::info!(target: "bpv1_measure", %block_id, "bpv1_body_assembled");
-                            // Notify BlockTable ONLY after canonical
-                            // `assemble_block` succeeds so `BlockDone` is never sent
-                            // for a block that failed assembly/padding validation.
+                            // BlockTable sends BlockDone only after canonical assembly succeeds.
                             node.drive(BlockInput::BlockAssembled { work_id, block_id });
                             match node.body_store.admit_assembled(block) {
                                 Ok(owned) => {

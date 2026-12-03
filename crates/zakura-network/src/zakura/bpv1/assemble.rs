@@ -22,7 +22,7 @@ use crate::zakura::wire_codec::{compact_size_len, write_compact_size};
 /// - every padding byte after `coding.body_bytes` is `0x00`;
 /// - `header || compactsize(tx_count) || coinbase || B'[..body_bytes]` fits
 ///   within `profile.max_block_bytes` under checked arithmetic;
-/// - canonical parse via `Block::zcash_deserialize_bounded` with zero trailing
+/// - canonical bounded block parsing with zero trailing
 ///   bytes and `block.transactions.len() == coding.tx_count`.
 pub fn assemble_block(
     profile: &Profile,
@@ -31,6 +31,42 @@ pub fn assemble_block(
     coinbase_bytes: &[u8],
     stripe_sources: &[Vec<Arc<[u8]>>],
 ) -> Result<(Vec<u8>, Block), AssembleError> {
+    assemble_with(
+        profile,
+        header,
+        coding,
+        coinbase_bytes,
+        stripe_sources,
+        |block, chunks| (chunks.concat(), block),
+    )
+}
+
+/// Parses the assembled block directly from verified parts.
+pub(super) fn assemble_for_verifier(
+    profile: &Profile,
+    header: &Header,
+    coding: &Coding,
+    coinbase_bytes: &[u8],
+    stripe_sources: &[Vec<Arc<[u8]>>],
+) -> Result<Block, AssembleError> {
+    assemble_with(
+        profile,
+        header,
+        coding,
+        coinbase_bytes,
+        stripe_sources,
+        |block, _| block,
+    )
+}
+
+fn assemble_with<T>(
+    profile: &Profile,
+    header: &Header,
+    coding: &Coding,
+    coinbase_bytes: &[u8],
+    stripe_sources: &[Vec<Arc<[u8]>>],
+    finish: impl FnOnce(Block, &[&[u8]]) -> T,
+) -> Result<T, AssembleError> {
     let stripes = coding.stripes as usize;
     let k = coding.k as usize;
     let part_len = coding.part_bytes as usize;
@@ -50,7 +86,7 @@ pub fn assemble_block(
     }
 
     // Serialize header once to verify total block size before allocating the body.
-    let header_bytes = header
+    let mut header_bytes = header
         .zcash_serialize_to_vec()
         .map_err(|_| AssembleError::InvalidHeader)?;
     // Widening u32 to usize is lossless on supported targets.
@@ -69,10 +105,8 @@ pub fn assemble_block(
         });
     }
 
-    let mut raw = Vec::with_capacity(total_len);
-    raw.extend_from_slice(&header_bytes);
-    write_compact_size(u64::from(coding.tx_count), &mut raw);
-    raw.extend_from_slice(coinbase_bytes);
+    write_compact_size(u64::from(coding.tx_count), &mut header_bytes);
+    let mut chunks = vec![header_bytes.as_slice(), coinbase_bytes];
 
     let mut written_body = 0usize;
     for stripe in stripe_sources {
@@ -91,7 +125,7 @@ pub fn assemble_block(
             }
             if written_body < body_bytes {
                 let take = (body_bytes - written_body).min(part_len);
-                raw.extend_from_slice(&part[..take]);
+                chunks.push(&part[..take]);
                 written_body += take;
                 if take < part_len && part[take..].iter().any(|&b| b != 0) {
                     return Err(AssembleError::NonZeroPadding);
@@ -101,14 +135,10 @@ pub fn assemble_block(
             }
         }
     }
-    debug_assert_eq!(raw.len(), total_len);
-
-    // Canonical bounded parse (enforced by `cargo xtask check-bounded-decode`).
-    let mut cursor = raw.as_slice();
-    let block = Block::zcash_deserialize_bounded(&mut cursor)
+    let (block, trailing) = Block::zcash_deserialize_bounded_from_slices(&chunks)
         .map_err(|_| AssembleError::CanonicalParseFailed)?;
-    if !cursor.is_empty() {
-        return Err(AssembleError::TrailingBytes(cursor.len()));
+    if trailing != 0 {
+        return Err(AssembleError::TrailingBytes(trailing));
     }
     if block.transactions.len() != coding.tx_count as usize {
         return Err(AssembleError::TransactionCountMismatch {
@@ -116,7 +146,7 @@ pub fn assemble_block(
             actual: block.transactions.len(),
         });
     }
-    Ok((raw, block))
+    Ok(finish(block, &chunks))
 }
 
 /// Errors returned while assembling a block from decoded source parts.
@@ -163,7 +193,7 @@ pub enum AssembleError {
         /// Profile cap.
         max: u64,
     },
-    /// Assembled bytes failed `Block::zcash_deserialize_bounded`.
+    /// The canonical bounded block parser rejected the assembled bytes.
     #[error("assembled block failed canonical bounded parse")]
     CanonicalParseFailed,
     /// Trailing bytes remained after parsing the assembled block.

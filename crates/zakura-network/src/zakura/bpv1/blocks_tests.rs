@@ -23,14 +23,15 @@ use super::{
     blocks::*,
     codec::{encode_body, EncodedBody},
     commitment::commitment_script,
+    config::ZakuraBpv1Config,
     paths::{PathDirection, PathEstimate, PeerPaths, DEFAULT_UNMEASURED_RATE_BPS},
     peer::{PartAuth, PeerConfig},
     ports::BlockFallbackPort,
     profile::{Coding, Profile},
     proposer::*,
     test_support::{
-        admit_meta, admit_work, build_v6_coinbase, commit_work, make_envelope, node_id, Adversary,
-        LinkProfile, MachineMesh, TEST_TIP_HASH,
+        admit_meta, admit_work, assert_claim_precedes_admission, build_v6_coinbase, commit_work,
+        make_envelope, node_id, Adversary, LinkProfile, MachineMesh, TEST_TIP_HASH,
     },
     tree::VerifiedPart,
     unknown_parent::UnknownParentVerdict,
@@ -1116,6 +1117,286 @@ fn scenario_equal_height_forks_and_stale_headerchain_completion() {
     table.assert_invariants();
 }
 
+/// Root cause of the multi-stripe `Want` overcommit: every stripe that one
+/// input planned read the same snapshot, so each stripe spent the peer's
+/// whole window again: two stripes took 4 parts each from a 4-part window.
+/// The planner now counts the table's own claims, so the stripes share one
+/// window.
+#[test]
+fn one_announce_plans_every_stripe_against_one_window() {
+    let now = Instant::now();
+    let block_id = block::Hash([0x61; 32]);
+    let coding = Profile::TINY.derive_coding(200, 2).unwrap();
+    assert_eq!((coding.stripes, coding.k), (2, 4));
+    let part = u64::from(coding.part_bytes);
+    let peer = node_id(10);
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    admit(&mut table, now, block_id, coding, [0x66; 32]);
+    // 2 x BDP holds 16 parts, so only the window limits the plan.
+    observe(&mut table, now, peer, 100, 80 * part);
+    let all = (0..coding.total_parts().unwrap())
+        .filter(|&i| !coding.is_padding(i))
+        .collect();
+    let s = announce(
+        &mut table,
+        now,
+        peer,
+        block_id,
+        all,
+        &[pull_window(peer, 4)],
+    );
+    assert_eq!(granted_slots(&s, peer).len(), 4);
+    table.assert_invariants();
+}
+
+/// Root cause of the stale-snapshot `Want` overcommit: a session counts a
+/// grant only once it takes the `GrantPull`, so a second input planned
+/// against a snapshot with nothing ahead and spent the 2 x BDP cap again.
+/// The planner now counts the grants the table already made.
+#[test]
+fn a_stale_snapshot_still_counts_the_tables_earlier_grants() {
+    let now = Instant::now();
+    let block_id = block::Hash([0x62; 32]);
+    let coding = Profile::W2.derive_coding(1_950_000, 100).unwrap();
+    assert_eq!((coding.stripes, coding.k), (1, 64));
+    let part = u64::from(coding.part_bytes);
+    let peer = node_id(10);
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::W2));
+    admit(&mut table, now, block_id, coding, [0x66; 32]);
+    // 2 x BDP holds 16 parts.
+    observe(&mut table, now, peer, 100, 80 * part);
+    let stale = [pull_window(peer, 32)];
+    let first = announce(&mut table, now, peer, block_id, (0..10).collect(), &stale);
+    assert_eq!(granted_slots(&first, peer).len(), 10);
+    let second = announce(&mut table, now, peer, block_id, (10..40).collect(), &stale);
+    assert_eq!(
+        granted_slots(&second, peer).len(),
+        6,
+        "the second plan fills only the rest of the cap"
+    );
+    table.assert_invariants();
+}
+
+/// A session's later push batch arrives behind the parts it already owes,
+/// so it turns late after them. Its late time once ignored them, so a
+/// holder's second batch turned late while its first still crossed the link.
+#[test]
+fn a_later_push_batch_turns_late_behind_the_parts_ahead_of_it() {
+    let coding = Profile::TINY.derive_coding(2_048, 2).unwrap();
+    assert_eq!(coding.part_bytes, 32);
+    let block_id = block::Hash([0xAB; 32]);
+    let p = node_id(2);
+    let t0 = Instant::now();
+    let target = coding.wire_index(1, 0).unwrap();
+    // Whether the push of `target` turns late 100 ms after its flag, behind
+    // flagged pushes of stripe 0's `ahead` slots.
+    let late_at_100ms = |ahead: u32| {
+        let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+        admit(&mut table, t0, block_id, coding, [0xAB; 32]);
+        // 10 ms and 1 KB/s: one 32-byte part arrives in 42 ms and turns late
+        // at 84 ms. Slow peers keep the stall interval, and so repair, far off.
+        for (peer, rtt, rate) in [
+            (p, 10, 1_000),
+            (node_id(23), 500, 1_000),
+            (node_id(24), 500, 1_000),
+        ] {
+            observe(&mut table, t0, peer, rtt, rate);
+        }
+        let flag = |table: &mut BlockTable, indices: Vec<u32>| {
+            table.step(
+                t0,
+                BlockInput::PushFlagged {
+                    peer: p,
+                    session_gen: 1,
+                    block_id,
+                    indices,
+                    relay: false,
+                    live: true,
+                },
+            );
+        };
+        if ahead > 0 {
+            flag(
+                &mut table,
+                (0..ahead)
+                    .map(|slot| coding.wire_index(0, slot).unwrap())
+                    .collect(),
+            );
+        }
+        flag(&mut table, vec![target]);
+        table.assert_invariants();
+        let s = tick(&mut table, t0 + Duration::from_millis(100), &[]);
+        assert!(!s
+            .events
+            .iter()
+            .any(|e| matches!(e, BlockEvent::RepairRound { .. })));
+        s.events.iter().any(
+            |e| matches!(e, BlockEvent::PullLate { peer, stripe: 1, slot: 0, .. } if *peer == p),
+        )
+    };
+    assert!(late_at_100ms(0), "a lone part turns late at 84 ms");
+    assert!(
+        !late_at_100ms(4),
+        "four parts ahead delay the batch past 100 ms"
+    );
+}
+
+/// Every slot of `block_id` that the step grants `to`.
+fn granted_on(step: &BlockStep, to: NodeId, block: block::Hash) -> Vec<u32> {
+    step.outputs
+        .iter()
+        .filter_map(|o| match o {
+            BlockOutput::GrantPull {
+                peer,
+                block_id,
+                requested,
+                ..
+            } if *peer == to && *block_id == block => Some(requested.iter().collect::<Vec<u32>>()),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+/// F-993: blocks share a peer's pull room, so block B waits while block A
+/// holds the room. A part of A from that peer frees room, and the table
+/// plans B with it, not only A's stripe.
+#[test]
+fn room_freed_on_one_block_plans_another_that_waits_for_it() {
+    let now = Instant::now();
+    let encoded = encode_body(&Profile::TINY, &[0x55; 128], 2).unwrap();
+    let coding = encoded.coding;
+    assert_eq!(coding.stripes, 1);
+    let (a, b) = (block::Hash([0x71; 32]), block::Hash([0x72; 32]));
+    let p = node_id(10);
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    table.step(
+        now,
+        BlockInput::TipHeight {
+            height: 99,
+            hash: TEST_TIP_HASH,
+        },
+    );
+    admit_block(&mut table, now, a, 100, coding, encoded.part_root);
+    admit_block(&mut table, now, b, 101, coding, [0x72; 32]);
+    // 2 x BDP holds 16 parts, so only the window limits the plans.
+    observe(&mut table, now, p, 100, 80 * u64::from(coding.part_bytes));
+    let sources: Vec<u32> = (0..coding.k).filter(|&i| !coding.is_padding(i)).collect();
+    let need = sources.len() as u32;
+    assert!(need >= 2);
+    let s = announce(
+        &mut table,
+        now,
+        p,
+        a,
+        sources.clone(),
+        &[pull_window(p, need)],
+    );
+    assert_eq!(granted_on(&s, p, a), sources);
+    // The session took A's grants, so its window is full and B waits.
+    let s = announce(&mut table, now, p, b, sources.clone(), &[pull_window(p, 0)]);
+    assert!(granted_on(&s, p, b).is_empty());
+    // A's first part frees one part of room, and B takes it.
+    let part = &encoded.parts[sources[0] as usize];
+    let _ = table.charge_part(now, &a, part.index(), p, 1, part.payload().len() as u64);
+    let s = table.step(
+        now,
+        BlockInput::InsertPart {
+            block_id: a,
+            part: part.clone(),
+            from_peer: p,
+            session_gen: 1,
+            auth: PartAuth::Want(1),
+            peer_states: vec![pull_window(p, 1)],
+        },
+    );
+    assert!(
+        granted_on(&s, p, a).is_empty(),
+        "A has all it needs pending"
+    );
+    assert_eq!(granted_on(&s, p, b).len(), 1, "B takes the freed room");
+    table.assert_invariants();
+}
+
+/// F-992: one tick both releases a late push and starts a repair round on
+/// the same stripe. The tick clears the round's claims before it plans, so
+/// it never erases a grant it just made, and it grants each slot once.
+#[test]
+fn a_tick_with_a_late_push_and_a_repair_grants_each_slot_once() {
+    let t0 = Instant::now();
+    let coding = Profile::TINY.derive_coding(128, 2).unwrap();
+    let block_id = block::Hash([0x73; 32]);
+    let (p, q) = (node_id(10), node_id(11));
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    admit(&mut table, t0, block_id, coding, [0x73; 32]);
+    for peer in [p, q] {
+        observe(&mut table, t0, peer, 10, 10_000_000);
+    }
+    let sources: Vec<u32> = (0..coding.k).filter(|&i| !coding.is_padding(i)).collect();
+    // `p` flags every source slot, so `q`'s announcement plans nothing.
+    flag_push(&mut table, t0, p, block_id, sources.clone(), false);
+    let s = announce(
+        &mut table,
+        t0,
+        q,
+        block_id,
+        (0..coding.n).collect(),
+        &[pull_state(q)],
+    );
+    assert!(s.outputs.is_empty());
+    // By 5 s the pushes are late and the stripe has stalled.
+    let s = tick(&mut table, t0 + Duration::from_secs(5), &[pull_state(q)]);
+    assert!(s
+        .events
+        .iter()
+        .any(|e| matches!(e, BlockEvent::RepairRound { round: 1, .. })));
+    let mut granted = granted_slots(&s, q);
+    let total = granted.len();
+    granted.sort_unstable();
+    granted.dedup();
+    assert_eq!(granted.len(), total, "a slot is granted twice in one tick");
+    assert_eq!(granted, sources);
+    table.assert_invariants();
+}
+
+/// F-995: a block in fallback owes nothing, so the pushes a peer flagged for
+/// it never hold that peer's pull room on another block.
+#[test]
+fn a_fallback_blocks_pushes_hold_no_pull_room() {
+    let t0 = Instant::now();
+    let coding = Profile::TINY.derive_coding(128, 2).unwrap();
+    let (a, b) = (block::Hash([0x74; 32]), block::Hash([0x75; 32]));
+    let p = node_id(10);
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    table.step(
+        t0,
+        BlockInput::TipHeight {
+            height: 99,
+            hash: TEST_TIP_HASH,
+        },
+    );
+    admit_block(&mut table, t0, a, 100, coding, [0x74; 32]);
+    // 10 ms and 1 KB/s: the pull cap is the 2-part floor, and a flagged
+    // push turns late long after the 1 ms before A's deadline.
+    observe(&mut table, t0, p, 10, 1_000);
+    let sources: Vec<u32> = (0..coding.k).filter(|&i| !coding.is_padding(i)).collect();
+    assert!(sources.len() >= 2);
+    let deadline = t0 + RECONSTRUCTION_DEADLINE;
+    let t1 = deadline - Duration::from_millis(1);
+    flag_push(&mut table, t1, p, a, sources.clone(), false);
+    admit_block(&mut table, t1, b, 101, coding, [0x75; 32]);
+    tick(&mut table, deadline, &[]);
+    assert_eq!(table.block_phase(&a), Some(BlockPhase::Fallback));
+    assert_eq!(table.block_phase(&b), Some(BlockPhase::Collecting));
+    let s = announce(&mut table, deadline, p, b, sources, &[pull_state(p)]);
+    assert_eq!(
+        granted_on(&s, p, b).len(),
+        2,
+        "A's pushes no longer count ahead of B's pulls"
+    );
+    table.assert_invariants();
+}
+
 /// decision-21: an announcer's pull cap is twice its bandwidth-delay product,
 /// with a 2-part floor. With no estimate at all a peer routes on the
 /// unmeasured median: 0 RTT, so the floor. A later announcer then takes the
@@ -1334,6 +1615,7 @@ fn scenario_proposer_reuse_recompute_entry_filter_solve_and_disconnect() {
     let stale = proposer.step(ProposerInput::EncodeDone {
         work_id: WorkId(999),
         encoded: encode_body(&Profile::TINY, &body, 2).unwrap(),
+        paths: TemplatePaths::default(),
     });
     assert!(stale.outputs.is_empty());
 
@@ -2016,13 +2298,24 @@ fn local_admission_during_a_peer_copy_check_keeps_the_solved_block() {
             parent_hash: TEST_TIP_HASH,
         },
     );
-    let _ = table.step(
+    let local = table.step(
         now,
         BlockInput::BlockAdmittedLocal {
             height: 1,
             envelope: envelope(),
             parts: encoded.parts.clone(),
         },
+    );
+    assert!(
+        local.outputs.iter().any(|o| matches!(
+            o,
+            BlockOutput::ReleaseBodyClaim {
+                block_id: released,
+                reason: ClaimRelease::Committed,
+            } if *released == block_id
+        )),
+        "local admission ends the peer copy's claim: {:?}",
+        local.outputs
     );
     let late = commitment_ok(&mut table, now, &checking);
     table.assert_invariants();
@@ -2321,9 +2614,82 @@ fn encoded_proposer(
     let done = proposer.step(ProposerInput::EncodeDone {
         work_id,
         encoded: encode_body(profile, body, 2).unwrap(),
+        paths: TemplatePaths::default(),
     });
     let commitment = set_commitment(&done.outputs);
     (proposer, commitment)
+}
+
+/// F-988: a body's Merkle paths live in its prepared encoding. Encodes that
+/// finish out of order, then evictions, keep the paths of exactly the
+/// encodings the proposer still holds.
+#[test]
+fn template_paths_live_and_die_with_their_encoding() {
+    let mut proposer = ProposerState::new(ProposerConfig::new([0x22; 32], node_id(1)));
+    let body = |tag: u8| vec![tag; 64];
+    let paths = |tag: u8| TemplatePaths {
+        tx_count: 2,
+        txid_siblings: vec![[tag; 32]],
+        auth_siblings: vec![[tag; 32]],
+    };
+    let build = |proposer: &mut ProposerState, tag: u8| {
+        let built = proposer.step(ProposerInput::TemplateBuilt {
+            template_id: TemplateId(u64::from(tag)),
+            body_identity: compute_body_identity(2, &body(tag)),
+            light_client_root: [0; 32],
+        });
+        built
+            .outputs
+            .iter()
+            .find_map(|o| match o {
+                ProposerOutput::StartEncode { work_id } => Some(*work_id),
+                _ => None,
+            })
+            .expect("a new body starts an encode")
+    };
+    let finish = |proposer: &mut ProposerState, tag: u8, work_id| {
+        let done = proposer.step(ProposerInput::EncodeDone {
+            work_id,
+            encoded: encode_body(&Profile::TINY, &body(tag), 2).unwrap(),
+            paths: paths(tag),
+        });
+        set_commitment(&done.outputs).commitment_hash
+    };
+
+    // Bodies 1 and 2 encode at once, and 2 finishes first.
+    let (work_1, work_2) = (build(&mut proposer, 1), build(&mut proposer, 2));
+    let mut commitments = vec![(2, finish(&mut proposer, 2, work_2))];
+    commitments.push((1, finish(&mut proposer, 1, work_1)));
+    // Later bodies evict the oldest encodings.
+    for tag in 3..=u8::try_from(MAX_PREPARED_ENCODINGS + 2).unwrap() {
+        let work_id = build(&mut proposer, tag);
+        commitments.push((tag, finish(&mut proposer, tag, work_id)));
+
+        for &(tag, commitment_hash) in &commitments {
+            // A header-only refresh reuses the encoding only while it is held.
+            let held = proposer
+                .clone()
+                .step(ProposerInput::TemplateBuilt {
+                    template_id: TemplateId(1_000),
+                    body_identity: compute_body_identity(2, &body(tag)),
+                    light_client_root: [0; 32],
+                })
+                .events
+                .iter()
+                .any(|e| matches!(e, ProposerEvent::EncodeReused { .. }));
+            let found = proposer
+                .prepared_paths(commitment_hash, 2)
+                .map(|(body_identity, paths)| (body_identity, paths.clone()));
+            assert_eq!(
+                found,
+                held.then(|| (compute_body_identity(2, &body(tag)), paths(tag))),
+                "body {tag}: the paths follow the encoding"
+            );
+            assert_eq!(proposer.prepared_paths(commitment_hash, 3), None);
+        }
+    }
+    // Body 2 finished first, so it went first.
+    assert_eq!(proposer.prepared_paths(commitments[0].1, 2), None);
 }
 
 /// Steps `Solved` for a block at height 100 whose coinbase commits
@@ -2426,6 +2792,7 @@ fn released_slot_moves_to_another_announcer_unless_refused() {
         let s = table.step(
             now,
             BlockInput::PlanPulls {
+                peer: fast,
                 block_id,
                 stripe: 0,
                 peer_states: both.to_vec(),
@@ -3051,6 +3418,7 @@ fn fix14_templates_during_one_encode_share_it_and_each_get_a_commitment() {
     let done = proposer.step(ProposerInput::EncodeDone {
         work_id: encodes[0],
         encoded: encode_body(&Profile::TINY, &body, 2).unwrap(),
+        paths: TemplatePaths::default(),
     });
     let mut committed: Vec<u64> = done
         .outputs
@@ -3748,6 +4116,7 @@ fn padding_part_is_held_at_admission_and_never_pulled() {
     let job = table.step(
         now,
         BlockInput::PlanPulls {
+            peer,
             block_id,
             stripe: 1,
             peer_states: states,
@@ -3769,6 +4138,17 @@ fn solved_with_paths(
         direct_copies,
         ..ProposerConfig::new([0x19; 32], node_id(1))
     };
+    solved_with_config(config, peers, paths, body_bytes)
+}
+
+/// The `Solved` outputs of a W2 proposer with `config` that encoded a
+/// `body_bytes` body and solved it with `peers` live.
+fn solved_with_config(
+    config: ProposerConfig,
+    peers: &[NodeId],
+    paths: &PeerPaths,
+    body_bytes: usize,
+) -> Vec<ProposerOutput> {
     let body = vec![0x5A; body_bytes];
     let (mut proposer, commitment) = encoded_proposer(config, &Profile::W2, &body, [0; 32]);
     let block_id = block::Hash([0x19; 32]);
@@ -3845,6 +4225,63 @@ fn plan_paths(peers: &[(NodeId, u64, u64)], rtt: Duration) -> PeerPaths {
     paths
 }
 
+/// Each neighbour's seeds take their stripes in turn, for any stripe
+/// count, and the leading stripe rotates across neighbours. The proposer's
+/// link once wrote every stripe-0 seed before the first stripe-1 seed, so
+/// receivers finished stripe 0 about 100 ms before stripe 1 on 8 MB blocks.
+#[test]
+fn queue_seeds_takes_stripes_in_turn_for_any_stripe_count() {
+    let local = node_id(1);
+    for (body_bytes, stripes) in [(64, 1), (200, 2), (480, 4), (1_000, 8)] {
+        let encoded = encode_body(&Profile::TINY, &vec![0x5A; body_bytes], 2).unwrap();
+        let coding = encoded.coding;
+        assert_eq!(coding.stripes, stripes, "{body_bytes} bytes");
+        let stripe = |index: u32| coding.split_index(index).unwrap().0;
+        let peers: Vec<NodeId> = (2..5).map(node_id).collect();
+        let plan = seed_plan(&coding, local, &peers, &PeerPaths::new(), false, false);
+        let outputs = queue_seeds(block::Hash([0x5A; 32]), &coding, &plan, &encoded.parts);
+        let mut multi_stripe = 0u32;
+        for (output, (peer, planned)) in outputs.iter().zip(by_peer(&plan.covering)) {
+            let ProposerOutput::QueueSeeds {
+                peer: queued_peer,
+                seeds,
+                ..
+            } = output
+            else {
+                unreachable!("queue_seeds emits QueueSeeds only");
+            };
+            assert_eq!(*queued_peer, peer);
+            let queued: Vec<u32> = seeds.iter().map(|seed| seed.part.index()).collect();
+
+            // Each stripe keeps its planned order. The turns start at the
+            // rotating lead, or the next stripe the neighbour holds.
+            let mut by_stripe: Vec<Vec<u32>> = vec![Vec::new(); stripes as usize];
+            for seed in &planned {
+                by_stripe[stripe(seed.index) as usize].push(seed.index);
+            }
+            let held = by_stripe.iter().filter(|s| !s.is_empty()).count();
+            let lead = if held > 1 {
+                multi_stripe += 1;
+                (multi_stripe - 1) % stripes
+            } else {
+                0
+            };
+            let mut expected = Vec::new();
+            for round in 0..by_stripe.iter().map(Vec::len).max().unwrap_or(0) {
+                for turn in 0..stripes {
+                    if let Some(&index) = by_stripe[((lead + turn) % stripes) as usize].get(round) {
+                        expected.push(index);
+                    }
+                }
+            }
+            assert_eq!(queued, expected, "{stripes} stripes");
+        }
+        if stripes > 1 {
+            assert!(multi_stripe > 1, "several neighbours hold several stripes");
+        }
+    }
+}
+
 /// decision-19 seed plan: deal-1 pushes every part once within the `n − k`
 /// cap, any one neighbour's loss leaves every stripe recoverable (bpv1-67),
 /// and no neighbour gets an index twice.
@@ -3860,7 +4297,7 @@ fn decision19_seed_plan_pushes_every_part_once_and_survives_one_loss() {
     let enough = coding.n.div_ceil(parity) as usize;
     for count in 1..=6u8 {
         let peers: Vec<NodeId> = (2..2 + count).map(node_id).collect();
-        let plan = seed_plan(&coding, local, &peers, &PeerPaths::new(), false);
+        let plan = seed_plan(&coding, local, &peers, &PeerPaths::new(), false, false);
         assert_eq!(plan.holders.len(), peers.len());
         let deal1: Vec<u32> = plan
             .covering
@@ -3947,7 +4384,7 @@ fn decision19_a_faster_holder_takes_only_its_even_share() {
     peers.extend((3..18).map(|b| (node_id(b), 1_000_000_000, 10_000_000)));
     let paths = plan_paths(&peers, Duration::from_millis(50));
     let ids: Vec<NodeId> = peers.iter().map(|p| p.0).collect();
-    let plan = seed_plan(&coding, local, &ids, &paths, false);
+    let plan = seed_plan(&coding, local, &ids, &paths, false, false);
     assert_eq!(plan.holders.len(), ids.len());
     let pushed = pushed_seeds(&plan);
     for stripe in 0..coding.stripes {
@@ -3976,7 +4413,7 @@ fn decision19_thirty_two_neighbours_hold_at_most_three_pushed_seeds_a_stripe() {
         .collect();
     let paths = plan_paths(&peers, Duration::from_millis(50));
     let ids: Vec<NodeId> = peers.iter().map(|p| p.0).collect();
-    let plan = seed_plan(&coding, local, &ids, &paths, false);
+    let plan = seed_plan(&coding, local, &ids, &paths, false, false);
     assert_eq!(plan.holders.len(), 32, "every neighbour is eligible");
     assert!(most_pushed_in_a_stripe(&plan, &coding) <= 3);
     let real = (0..coding.total_parts().unwrap())
@@ -4004,7 +4441,7 @@ proptest! {
             .collect();
         let paths = plan_paths(&peers, Duration::from_millis(50));
         let ids: Vec<NodeId> = peers.iter().map(|p| p.0).collect();
-        let plan = seed_plan(&coding, local, &ids, &paths, false);
+        let plan = seed_plan(&coding, local, &ids, &paths, false, false);
         let eligible = plan.holders.len();
         let parity = coding.n - coding.k;
         // Widening u32 to usize is lossless on supported targets.
@@ -4051,7 +4488,7 @@ fn decision19_each_neighbour_gets_copies_up_to_k_parts_a_stripe() {
     peers.extend((3..9).map(|b| (node_id(b), 5_000_000, 5_000_000)));
     let paths = plan_paths(&peers, Duration::from_millis(40));
     let ids: Vec<NodeId> = peers.iter().map(|p| p.0).collect();
-    let plan = seed_plan(&coding, local, &ids, &paths, true);
+    let plan = seed_plan(&coding, local, &ids, &paths, true, false);
     assert_eq!(plan.direct.first().map(|seed| seed.peer), Some(fast));
     assert!(plan.direct.iter().all(|seed| !seed.pushed));
     for &peer in &ids {
@@ -4136,7 +4573,7 @@ fn decision19_small_block_reaches_nearly_every_neighbour_whole() {
         .collect();
     let paths = plan_paths(&peers, Duration::from_millis(50));
     let ids: Vec<NodeId> = peers.iter().map(|p| p.0).collect();
-    let plan = seed_plan(&coding, local, &ids, &paths, true);
+    let plan = seed_plan(&coding, local, &ids, &paths, true, false);
     let whole = seed_lists(&plan)
         .iter()
         .filter(|(_, pushed, other)| {
@@ -4152,6 +4589,505 @@ fn decision19_small_block_reaches_nearly_every_neighbour_whole() {
         })
         .count();
     assert!(whole >= 45, "{whole} of 50 neighbours get the block whole");
+}
+
+/// A stripe's non-padding source parts and its parity parts.
+fn source_and_parity(coding: &Coding, stripe: u32) -> (Vec<u32>, Vec<u32>) {
+    let index = |slot| coding.wire_index(stripe, slot).unwrap();
+    let source = (0..coding.k)
+        .map(index)
+        .filter(|&i| !coding.is_padding(i))
+        .collect();
+    let parity = (coding.k..coding.n).map(index).collect();
+    (source, parity)
+}
+
+/// Checks a `source_first_push` plan: deal-1 gives every part once and
+/// pushes only source parts within the even share, one neighbour holds each
+/// stripe's parity unpushed, and losing any one neighbour leaves every
+/// stripe `k` parts at the others (bpv1-67).
+fn assert_source_first_plan(plan: &SeedPlan, coding: &Coding) {
+    let real: Vec<u32> = (0..coding.total_parts().unwrap())
+        .filter(|&i| !coding.is_padding(i))
+        .collect();
+    let mut deal1: Vec<u32> = plan
+        .covering
+        .iter()
+        .filter(|seed| seed.deal == SeedDeal::One)
+        .map(|seed| seed.index)
+        .collect();
+    deal1.sort_unstable();
+    assert_eq!(deal1, real, "deal-1 gives every part once");
+    // A test plan has far fewer than u32::MAX neighbours.
+    let eligible = plan.holders.len() as u32;
+    let parity_count = coding.n - coding.k;
+    let pushed = pushed_seeds(plan);
+    for stripe in 0..coding.stripes {
+        let (source, parity) = source_and_parity(coding, stripe);
+        let in_stripe = |index: u32| coding.split_index(index).unwrap().0 == stripe;
+        let pushed_in: Vec<u32> = pushed
+            .iter()
+            .map(|&(_, index)| index)
+            .filter(|&index| in_stripe(index))
+            .collect();
+        assert!(
+            pushed_in.iter().all(|index| source.contains(index)),
+            "stripe {stripe}: only source parts are pushed"
+        );
+        // A stripe has at most `MAX_N` parts, so the count fits u32.
+        let source_count = source.len() as u32;
+        let cap = parity_count.min(source_count.div_ceil(eligible));
+        // Widening u32 to usize is lossless on supported targets.
+        let room = (parity_count * eligible) as usize;
+        assert_eq!(pushed_in.len(), source.len().min(room), "stripe {stripe}");
+        for holder in &plan.holders {
+            let held = pushed
+                .iter()
+                .filter(|&&(peer, index)| peer == holder.peer && in_stripe(index))
+                .count();
+            // Widening u32 to usize is lossless on supported targets.
+            assert!(held <= cap as usize, "stripe {stripe}: even share");
+        }
+        let parity_seeds: Vec<&PlannedSeed> = plan
+            .covering
+            .iter()
+            .filter(|seed| seed.deal == SeedDeal::One && parity.contains(&seed.index))
+            .collect();
+        assert_eq!(parity_seeds.len(), parity.len());
+        assert!(parity_seeds.iter().all(|seed| !seed.pushed));
+        let reserve = parity_seeds[0].peer;
+        assert!(
+            parity_seeds.iter().all(|seed| seed.peer == reserve),
+            "stripe {stripe}: one neighbour holds the parity"
+        );
+        if eligible > source_count {
+            assert!(
+                pushed
+                    .iter()
+                    .all(|&(peer, index)| peer != reserve || !in_stripe(index)),
+                "stripe {stripe}: the parity goes to a neighbour that pushes none of it"
+            );
+        }
+    }
+    if plan.holders.len() < 2 {
+        return;
+    }
+    for holder in &plan.holders {
+        for stripe in 0..coding.stripes {
+            assert!(
+                held_after_loss(plan, coding, stripe, &[holder.peer]) >= coding.k,
+                "losing one neighbour strands stripe {stripe}"
+            );
+        }
+    }
+}
+
+/// The distinct parts of `stripe` that the plan's neighbours outside `lost`
+/// hold, counting padding.
+fn held_after_loss(plan: &SeedPlan, coding: &Coding, stripe: u32, lost: &[NodeId]) -> u32 {
+    let lists = seed_lists(plan);
+    // A stripe has at most `MAX_N` parts, so the count fits u32.
+    (0..coding.n)
+        .filter(|&slot| {
+            let index = coding.wire_index(stripe, slot).unwrap();
+            coding.is_padding(index)
+                || lists.iter().any(|(peer, pushed, other)| {
+                    !lost.contains(peer) && (pushed.contains(&index) || other.contains(&index))
+                })
+        })
+        .count() as u32
+}
+
+/// The fewest distinct parts of any stripe left at the other neighbours
+/// after any two neighbours of the plan are lost.
+fn fewest_after_two_losses(plan: &SeedPlan, coding: &Coding) -> u32 {
+    let peers: Vec<NodeId> = plan.holders.iter().map(|holder| holder.peer).collect();
+    let mut fewest = u32::MAX;
+    for (at, &a) in peers.iter().enumerate() {
+        for &b in &peers[at + 1..] {
+            for stripe in 0..coding.stripes {
+                fewest = fewest.min(held_after_loss(plan, coding, stripe, &[a, b]));
+            }
+        }
+    }
+    fewest
+}
+
+/// `proposer_source_first_push`: a 2 MB W2 block over 79 neighbours pushes
+/// its 64 source parts one to a holder, and one neighbour that pushes
+/// nothing holds all 22 parity parts. The proposer flags only the source
+/// parts for relay.
+#[test]
+fn source_first_push_plan_pushes_only_source_parts() {
+    let local = node_id(1);
+    let coding = Profile::W2.derive_coding(1_989_000, 2).unwrap();
+    assert_eq!((coding.stripes, coding.k, coding.n), (1, 64, 86));
+    let peers: Vec<(NodeId, u64, u64)> = (2..81)
+        .map(|b| (node_id(b), 50_000_000, 50_000_000))
+        .collect();
+    let paths = plan_paths(&peers, Duration::from_millis(40));
+    let ids: Vec<NodeId> = peers.iter().map(|p| p.0).collect();
+    let plan = seed_plan(&coding, local, &ids, &paths, false, true);
+    assert_eq!(plan.holders.len(), 79, "every neighbour is eligible");
+    assert_source_first_plan(&plan, &coding);
+    let (source, _) = source_and_parity(&coding, 0);
+    assert_eq!(pushed_seeds(&plan).len(), source.len());
+    assert_eq!(most_pushed_in_a_stripe(&plan, &coding), 1);
+
+    // The default plan pushes every part.
+    let default = seed_plan(&coding, local, &ids, &paths, false, false);
+    assert_eq!(pushed_seeds(&default).len(), 86);
+
+    // The solve flags exactly the source parts for relay.
+    let config = ProposerConfig {
+        source_first_push: true,
+        ..ProposerConfig::new([0x19; 32], node_id(1))
+    };
+    let mut relayed: Vec<u32> = solved_with_config(config, &ids, &paths, 1_989_000)
+        .iter()
+        .flat_map(|output| match output {
+            ProposerOutput::QueueSeeds { seeds, .. } => seeds
+                .iter()
+                .filter(|seed| seed.relay)
+                .map(|seed| seed.part.index())
+                .collect(),
+            _ => Vec::new(),
+        })
+        .collect();
+    relayed.sort_unstable();
+    assert_eq!(relayed, source);
+}
+
+/// `proposer_source_first_push` keeps bpv1-67 for any neighbour count: a
+/// TINY two-stripe block pushes only source parts, and losing any one
+/// neighbour leaves every stripe recoverable.
+#[test]
+fn source_first_push_plan_survives_one_loss_for_any_neighbour_count() {
+    let local = node_id(1);
+    let coding = Profile::TINY.derive_coding(256, 5).unwrap();
+    assert_eq!(coding.stripes, 2);
+    for count in 1..=8u8 {
+        let peers: Vec<NodeId> = (2..2 + count).map(node_id).collect();
+        let plan = seed_plan(&coding, local, &peers, &PeerPaths::new(), false, true);
+        assert_eq!(plan.holders.len(), peers.len());
+        assert_source_first_plan(&plan, &coding);
+    }
+}
+
+proptest! {
+    /// `proposer_source_first_push` over random W2 bodies and neighbour
+    /// rates: only source parts are pushed, one neighbour holds each
+    /// stripe's parity, and bpv1-67 holds.
+    #[test]
+    fn source_first_push_plan_holds_for_any_body_and_rates(
+        body_bytes in 1_000u64..2_000_000,
+        rates in prop::collection::vec((1u64..=8, 1u64..=8), 1..80),
+    ) {
+        let local = node_id(1);
+        let coding = Profile::W2.derive_coding(body_bytes, 2).unwrap();
+        let peers: Vec<(NodeId, u64, u64)> = rates
+            .iter()
+            .enumerate()
+            // At most 80 neighbours, so the index fits u8 past node 1.
+            .map(|(i, &(out, push))| (node_id(2 + i as u8), out * 10_000_000, push * 5_000_000))
+            .collect();
+        let paths = plan_paths(&peers, Duration::from_millis(50));
+        let ids: Vec<NodeId> = peers.iter().map(|p| p.0).collect();
+        let plan = seed_plan(&coding, local, &ids, &paths, false, true);
+        assert_source_first_plan(&plan, &coding);
+    }
+}
+
+/// A full mesh of `count` TINY nodes on equal links, every path measured.
+/// Each node in `silent` sends nothing to any node but node 0.
+fn equal_full_mesh(count: u8, silent: &[usize]) -> MachineMesh {
+    let peer_cfg = PeerConfig::for_profile(Profile::TINY);
+    let mut mesh = MachineMesh::new(count, BlockConfig::for_profile(Profile::TINY));
+    let link = LinkProfile::new(Duration::from_millis(20), 1_000_000);
+    let estimate = Some(PathEstimate {
+        min_rtt: Some(Duration::from_millis(40)),
+        rate_in: Some(1_000_000),
+        rate_out: Some(1_000_000),
+    });
+    let out = |from: usize, to: usize| {
+        if silent.contains(&from) && to != 0 {
+            link.silent()
+        } else {
+            link
+        }
+    };
+    let count = usize::from(count);
+    for a in 0..count {
+        for b in a + 1..count {
+            mesh.connect(a, b, out(a, b), out(b, a), peer_cfg, estimate, estimate);
+        }
+    }
+    mesh
+}
+
+/// Proposes a TINY two-stripe block from mesh node `proposer`. Each
+/// `block_id` gets its own body, so two blocks never share a part root.
+fn propose_tiny_block(mesh: &mut MachineMesh, proposer: usize, block_id: block::Hash) -> Coding {
+    let encoded = encode_body(&Profile::TINY, &[block_id.0[0]; 256], 5).unwrap();
+    assert_eq!(encoded.coding.stripes, 2);
+    let envelope = make_envelope(
+        block_id,
+        encoded.coding,
+        encoded.part_root,
+        mesh.nodes[proposer].id,
+    );
+    mesh.propose(proposer, envelope, encoded.parts);
+    encoded.coding
+}
+
+/// The kinds of the stripe jobs `node` started for `block_id`, in order.
+fn stripe_job_kinds(mesh: &MachineMesh, node: usize, block_id: &block::Hash) -> Vec<StripeJob> {
+    mesh.nodes[node]
+        .stripe_jobs
+        .iter()
+        .filter(|(b, ..)| b == block_id)
+        .map(|&(.., kind)| kind)
+        .collect()
+}
+
+/// decision-10 with `proposer_source_first_push`: holders flag only source
+/// parts, and every node the proposer sent no parity reaches `k` on each
+/// stripe with its source parts and takes the systematic fast path. Under
+/// the default plan the same mesh decodes.
+#[test]
+fn source_first_push_mesh_takes_the_systematic_fast_path() {
+    let block_id = block::Hash([0x07; 32]);
+    let run = |source_first_push: bool| {
+        let mut mesh = equal_full_mesh(8, &[]);
+        mesh.nodes[0].source_first_push = source_first_push;
+        let coding = propose_tiny_block(&mut mesh, 0, block_id);
+        let start = mesh.now;
+        mesh.run_until(start + Duration::from_secs(5));
+        mesh.assert_honest_links_open();
+        for node in 0..8 {
+            assert!(mesh.verified(node, &block_id), "node {node} assembled");
+        }
+        (mesh, coding)
+    };
+
+    let (mesh, coding) = run(true);
+    let is_parity = |index: &u32| coding.split_index(*index).unwrap().1 >= coding.k;
+    let mut fast = 0;
+    for node in 1..8 {
+        for peer in (1..8).filter(|&peer| peer != node) {
+            assert!(
+                !mesh.flagged(node, peer, &block_id).iter().any(is_parity),
+                "node {node} pushed parity"
+            );
+        }
+        if mesh.sent_parts(0, node, &block_id).iter().any(is_parity) {
+            continue;
+        }
+        let kinds = stripe_job_kinds(&mesh, node, &block_id);
+        assert_eq!(kinds, [StripeJob::Check; 2], "node {node} decoded");
+        fast += 1;
+    }
+    // One neighbour holds each stripe's parity.
+    assert!(fast >= 5, "{fast} of 7 nodes took the fast path");
+
+    let (mesh, _) = run(false);
+    let decoded = (1..8)
+        .filter(|&node| stripe_job_kinds(&mesh, node, &block_id).contains(&StripeJob::Decode))
+        .count();
+    assert!(decoded > 0, "the default plan decodes");
+}
+
+/// `proposer_source_first_push` trades the withholding margin. A holder
+/// that pushes nothing costs the default plan no time, since the others
+/// push `k` parts anyway. Under the source-first plan every other node
+/// still assembles, but only after it pulls the withheld source parts,
+/// once a parity holder has decoded and announced them.
+#[test]
+fn source_first_push_mesh_recovers_from_a_withholding_holder() {
+    let block_id = block::Hash([0x08; 32]);
+    let coding = Profile::TINY.derive_coding(256, 5).unwrap();
+    // The slowest node's assembly time, with the holder of the plan's first
+    // pushed seed withholding when `withhold` is set, and the withheld parts.
+    let run = |source_first_push: bool, withhold: bool| {
+        let plan_mesh = equal_full_mesh(8, &[]);
+        let peers: Vec<NodeId> = (1..8).map(|node| plan_mesh.nodes[node].id).collect();
+        let plan = seed_plan(
+            &coding,
+            plan_mesh.nodes[0].id,
+            &peers,
+            plan_mesh.nodes[0].table.paths(),
+            false,
+            source_first_push,
+        );
+        let (holder, _) = pushed_seeds(&plan)[0];
+        let withholder = (1..8)
+            .find(|&node| plan_mesh.nodes[node].id == holder)
+            .unwrap();
+        let withheld: Vec<u32> = pushed_seeds(&plan)
+            .into_iter()
+            .filter(|&(peer, _)| peer == holder)
+            .map(|(_, index)| index)
+            .collect();
+
+        let mut mesh = equal_full_mesh(
+            8,
+            if withhold {
+                std::slice::from_ref(&withholder)
+            } else {
+                &[]
+            },
+        );
+        mesh.nodes[0].source_first_push = source_first_push;
+        propose_tiny_block(&mut mesh, 0, block_id);
+        let start = mesh.now;
+        mesh.run_until(start + Duration::from_secs(5));
+        let others: Vec<usize> = (1..8).filter(|&node| node != withholder).collect();
+        let slowest = others
+            .iter()
+            .map(|&node| {
+                let at = mesh.nodes[node].verified.get(&block_id);
+                *at.unwrap_or_else(|| panic!("node {node} assembled")) - start
+            })
+            .max()
+            .unwrap();
+        (mesh, others, withheld, slowest)
+    };
+
+    let (_, _, _, honest) = run(false, false);
+    let (_, _, _, default_withheld) = run(false, true);
+    assert_eq!(
+        default_withheld, honest,
+        "the default plan absorbs one withholder"
+    );
+
+    let (_, _, _, honest) = run(true, false);
+    let (mesh, others, withheld, slowest) = run(true, true);
+    assert!(slowest > honest, "{slowest:?} vs {honest:?}");
+    for node in others {
+        for &index in &withheld {
+            let pulled = mesh.nodes[node].block_events.iter().any(|(_, event)| {
+                matches!(
+                    event,
+                    BlockEvent::PartInserted { block_id: b, index: i, first: true, source: PartSource::Pull | PartSource::Repair, .. }
+                        if *b == block_id && *i == index
+                )
+            });
+            let decoded = stripe_job_kinds(&mesh, node, &block_id).contains(&StripeJob::Decode);
+            assert!(pulled || decoded, "node {node} recovered part {index}");
+        }
+    }
+}
+
+/// F-997: bpv1-67 promises that the other neighbours keep `k` parts of a
+/// stripe after one loss, and both plans keep it. The default deal-1 also
+/// survives two losses through its even share. The source-first plan gives
+/// that margin up: on a 2 MB W2 block over 79 neighbours, losing the parity
+/// holder and one source holder leaves the others `k - 1` parts.
+#[test]
+fn source_first_push_plan_trades_the_two_loss_margin() {
+    let local = node_id(1);
+    let coding = Profile::W2.derive_coding(1_989_000, 2).unwrap();
+    assert_eq!((coding.stripes, coding.k, coding.n), (1, 64, 86));
+    let peers: Vec<(NodeId, u64, u64)> = (2..81)
+        .map(|b| (node_id(b), 50_000_000, 50_000_000))
+        .collect();
+    let paths = plan_paths(&peers, Duration::from_millis(40));
+    let ids: Vec<NodeId> = peers.iter().map(|p| p.0).collect();
+
+    // The default cap is min(22, ceil(86 / 79)) = 2, so any 11 holders
+    // withhold at most 22 parts.
+    let default = seed_plan(&coding, local, &ids, &paths, false, false);
+    assert_eq!(most_pushed_in_a_stripe(&default, &coding), 2);
+    assert_eq!(fewest_after_two_losses(&default, &coding), coding.n - 4);
+
+    let plan = seed_plan(&coding, local, &ids, &paths, false, true);
+    assert_eq!(fewest_after_two_losses(&plan, &coding), coding.k - 1);
+}
+
+/// F-997: when the source-first plan loses a stripe's parity holder and one
+/// of its source holders before they relay, no other neighbour can reach
+/// `k` parts of the stripe. The others repair from the proposer through its
+/// `BlockDone` (decision-20) and still assemble.
+#[test]
+fn source_first_push_mesh_repairs_from_the_proposer_after_two_losses() {
+    let block_id = block::Hash([0x0B; 32]);
+    let coding = Profile::TINY.derive_coding(256, 5).unwrap();
+    let plan_mesh = equal_full_mesh(8, &[]);
+    let node_of = |peer: NodeId| {
+        (1..8)
+            .find(|&node| plan_mesh.nodes[node].id == peer)
+            .unwrap()
+    };
+    let peers: Vec<NodeId> = (1..8).map(|node| plan_mesh.nodes[node].id).collect();
+    let plan = seed_plan(
+        &coding,
+        plan_mesh.nodes[0].id,
+        &peers,
+        plan_mesh.nodes[0].table.paths(),
+        false,
+        true,
+    );
+    // A parity holder and a source holder whose loss strands a stripe.
+    let lost = peers
+        .iter()
+        .flat_map(|&a| peers.iter().map(move |&b| (a, b)))
+        .find(|&(a, b)| {
+            a < b
+                && (0..coding.stripes)
+                    .any(|stripe| held_after_loss(&plan, &coding, stripe, &[a, b]) < coding.k)
+        })
+        .expect("two losses strand a stripe");
+    let lost = [node_of(lost.0), node_of(lost.1)];
+
+    let mut mesh = equal_full_mesh(8, &lost);
+    mesh.nodes[0].source_first_push = true;
+    propose_tiny_block(&mut mesh, 0, block_id);
+    let start = mesh.now;
+    mesh.run_until(start + Duration::from_secs(5));
+    let proposer = mesh.nodes[0].id;
+    for node in (1..8).filter(|node| !lost.contains(node)) {
+        assert!(mesh.verified(node, &block_id), "node {node} assembled");
+        let repaired = mesh.nodes[node].block_events.iter().any(|(_, event)| {
+            matches!(
+                event,
+                BlockEvent::PartInserted { block_id: b, first: true, from_peer, source: PartSource::Repair, .. }
+                    if *b == block_id && *from_peer == proposer
+            )
+        });
+        assert!(repaired, "node {node} repaired from the proposer");
+    }
+}
+
+/// `proposer_source_first_push` is local to the proposer: in one mesh, a
+/// block from an opted-in proposer and a block from a default proposer both
+/// reach every node.
+#[test]
+fn source_first_push_mixed_proposers_both_deliver() {
+    let mut mesh = equal_full_mesh(8, &[]);
+    mesh.nodes[0].source_first_push = true;
+    let first = block::Hash([0x09; 32]);
+    let second = block::Hash([0x0A; 32]);
+    propose_tiny_block(&mut mesh, 0, first);
+    let start = mesh.now;
+    mesh.run_until(start + Duration::from_secs(5));
+    propose_tiny_block(&mut mesh, 1, second);
+    let start = mesh.now;
+    mesh.run_until(start + Duration::from_secs(5));
+    mesh.assert_honest_links_open();
+    for node in 0..8 {
+        for block_id in [first, second] {
+            assert!(
+                mesh.verified(node, &block_id),
+                "node {node} assembled {block_id}"
+            );
+        }
+    }
+}
+
+#[test]
+fn source_first_push_is_off_by_default() {
+    assert!(!ZakuraBpv1Config::default().proposer_source_first_push);
+    assert!(!ProposerConfig::new([0; 32], node_id(1)).source_first_push);
 }
 
 /// decision-21: `transfer = max(t_last − t_sent − min_rtt, t_last − t_first)`;
@@ -4649,7 +5585,8 @@ fn offer(
     )
 }
 
-/// [`offer`] for a header whose parent is `parent_hash`.
+/// [`offer`] for a header whose parent is `parent_hash`. Returns the effects
+/// of every admission step, in order.
 fn offer_child(
     table: &mut BlockTable,
     now: Instant,
@@ -4676,13 +5613,16 @@ fn offer_child(
             parent_hash,
         },
     );
+    let mut offered = received;
     let Some(work_id) = admitted.outputs.iter().find_map(|o| match o {
         BlockOutput::VerifyCommitment { work_id, .. } => Some(*work_id),
         _ => None,
     }) else {
-        return admitted;
+        merge_step(&mut offered, admitted);
+        return offered;
     };
-    table.step(
+    merge_step(&mut offered, admitted);
+    let checked = table.step(
         now,
         BlockInput::CommitmentChecked {
             work_id,
@@ -4690,7 +5630,15 @@ fn offer_child(
             peers: Vec::new(),
             rng_seed: 7,
         },
-    )
+    );
+    merge_step(&mut offered, checked);
+    offered
+}
+
+/// Appends `next`'s events and outputs to `step`, in order.
+fn merge_step(step: &mut BlockStep, next: BlockStep) {
+    step.events.extend(next.events);
+    step.outputs.extend(next.outputs);
 }
 
 fn was_admitted(step: &BlockStep, block_id: block::Hash) -> bool {
@@ -4715,7 +5663,7 @@ fn bpv1_44_the_body_claim_covers_verification() {
             hash: TEST_TIP_HASH,
         },
     );
-    let admitted = admit_block(
+    let admitted = offer(
         &mut table,
         t0,
         block_id,
@@ -5015,7 +5963,7 @@ fn bpv1_84_a_retryable_verdict_keeps_the_body_until_the_parent_commits() {
             hash: TEST_TIP_HASH,
         },
     );
-    let admitted = admit_block(
+    let admitted = offer(
         &mut table,
         t0,
         block_id,
@@ -5187,7 +6135,7 @@ fn bpv1_44_a_late_assembly_does_not_reclaim_an_expired_body() {
             hash: TEST_TIP_HASH,
         },
     );
-    let admitted = admit_block(
+    let admitted = offer(
         &mut table,
         t0,
         block_id,
@@ -5310,4 +6258,384 @@ fn bpv1_84_a_tip_on_another_branch_falls_back_a_parked_block() {
         reason: FallbackReason::LocalCapacity,
     }));
     table.assert_invariants();
+}
+
+/// 06 §6: metadata claims its body before headerchain sees the header, and
+/// every way it leaves admission without a slot releases the claim, so native
+/// block sync fetches the body at once.
+#[test]
+fn every_admission_exit_releases_the_early_claim() {
+    let t0 = Instant::now();
+    let coding = Profile::TINY.derive_coding(64, 2).unwrap();
+    let root = [0x5A; 32];
+    let release_of = |step: &BlockStep, id: block::Hash| {
+        step.outputs.iter().find_map(|o| match o {
+            BlockOutput::ReleaseBodyClaim { block_id, reason } if *block_id == id => Some(*reason),
+            _ => None,
+        })
+    };
+    let start = |table: &mut BlockTable, claims: &SharedBodyClaims, id: block::Hash| {
+        let received = receive(table, t0, make_envelope(id, coding, root, node_id(1)));
+        assert_claim_precedes_admission(&received, id);
+        apply_claims(claims, t0, &received);
+        assert!(
+            claims.is_claimed(id, t0),
+            "the claim is live during admission"
+        );
+        received
+    };
+    let admitted_at = |height| HeaderAdmissionResult::Admitted {
+        height,
+        parent_hash: TEST_TIP_HASH,
+    };
+
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    table.step(
+        t0,
+        BlockInput::TipHeight {
+            height: 9,
+            hash: TEST_TIP_HASH,
+        },
+    );
+    let claims = SharedBodyClaims::new();
+    let cases: [(u8, HeaderAdmissionResult, ClaimRelease); 4] = [
+        (
+            0xC1,
+            admitted_at(9 + PROPAGATION_DEPTH + 1),
+            ClaimRelease::Fallback,
+        ),
+        (
+            0xC2,
+            HeaderAdmissionResult::PeerInvalid,
+            ClaimRelease::Retired,
+        ),
+        (
+            0xC3,
+            HeaderAdmissionResult::LocalError,
+            ClaimRelease::Fallback,
+        ),
+        (
+            0xC4,
+            HeaderAdmissionResult::MissingParent {
+                parent_hash: block::Hash([0xEE; 32]),
+            },
+            ClaimRelease::Parked,
+        ),
+    ];
+    for (byte, result, reason) in cases {
+        let id = block::Hash([byte; 32]);
+        let received = start(&mut table, &claims, id);
+        let ended = header_result(&mut table, t0, &received, result);
+        apply_claims(&claims, t0, &ended);
+        assert_eq!(release_of(&ended, id), Some(reason), "block {byte:#x}");
+        assert!(!claims.is_claimed(id, t0), "block {byte:#x}");
+        table.assert_invariants();
+    }
+
+    // A failed commitment with no other copy releases the claim, and no later
+    // copy claims the body again.
+    let id = block::Hash([0xC5; 32]);
+    let received = start(&mut table, &claims, id);
+    let checking = header_result(&mut table, t0, &received, admitted_at(10));
+    let failed = table.step(
+        t0,
+        BlockInput::CommitmentChecked {
+            work_id: commit_work(&checking),
+            ok: false,
+            peers: Vec::new(),
+            rng_seed: 0,
+        },
+    );
+    apply_claims(&claims, t0, &failed);
+    assert_eq!(
+        release_of(&failed, id),
+        Some(ClaimRelease::FailedCommitment)
+    );
+    assert!(!claims.is_claimed(id, t0));
+
+    // Block sync committed the block while its commitment check ran.
+    let id = block::Hash([0xC7; 32]);
+    let received = start(&mut table, &claims, id);
+    let checking = header_result(&mut table, t0, &received, admitted_at(10));
+    table.step(
+        t0,
+        BlockInput::TipHeight {
+            height: 10,
+            hash: id,
+        },
+    );
+    let committed = commitment_ok(&mut table, t0, &checking);
+    apply_claims(&claims, t0, &committed);
+    assert_eq!(release_of(&committed, id), Some(ClaimRelease::Committed));
+    assert!(!claims.is_claimed(id, t0));
+    table.assert_invariants();
+
+    // The window moved past the block while its commitment check ran. The
+    // move would end the later cases' window, so it runs on its own table.
+    let mut moved = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    moved.step(
+        t0,
+        BlockInput::TipHeight {
+            height: 9,
+            hash: TEST_TIP_HASH,
+        },
+    );
+    let id = block::Hash([0xC8; 32]);
+    let received = start(&mut moved, &claims, id);
+    let checking = header_result(&mut moved, t0, &received, admitted_at(10));
+    moved.step(
+        t0,
+        BlockInput::ParentAdmitted {
+            hash: block::Hash([0xB8; 32]),
+            height: 10 + PROPAGATION_DEPTH,
+        },
+    );
+    let passed = commitment_ok(&mut moved, t0, &checking);
+    apply_claims(&claims, t0, &passed);
+    assert_eq!(release_of(&passed, id), Some(ClaimRelease::Fallback));
+    assert!(!claims.is_claimed(id, t0));
+    moved.assert_invariants();
+
+    // An admitted block keeps the claim, extended to its reconstruction
+    // deadline.
+    let id = block::Hash([0xC6; 32]);
+    let received = start(&mut table, &claims, id);
+    let checking = header_result(&mut table, t0, &received, admitted_at(10));
+    let at = t0 + Duration::from_millis(5);
+    let admitted = commitment_ok(&mut table, at, &checking);
+    apply_claims(&claims, at, &admitted);
+    assert!(was_admitted(&admitted, id));
+    assert_eq!(release_of(&admitted, id), None);
+    assert_eq!(claims.next_expiry(), Some(at + RECONSTRUCTION_DEADLINE));
+    table.assert_invariants();
+}
+
+/// 06 §6: a child whose metadata arrives before its parent's header releases
+/// its early claim while it waits, and its retry claims the body again, so
+/// native block sync skips the body once headerchain admits the child.
+#[test]
+fn a_parked_child_claims_its_body_again_on_retry() {
+    let claims = SharedBodyClaims::new();
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    let now = Instant::now();
+    let parent = block::Hash([0x01; 32]);
+    let child = block::Hash([0x02; 32]);
+    let coding = Profile::TINY.derive_coding(64, 2).unwrap();
+    // Publishes the window as the shell does, then applies the step's claims.
+    let sync = |table: &mut BlockTable, at: Instant, step: &BlockStep| {
+        if let Some(window) = table.take_window_change() {
+            claims.set_bpv1_window(Some(window));
+        }
+        apply_claims(&claims, at, step);
+    };
+    let tip = table.step(
+        now,
+        BlockInput::TipHeight {
+            height: 9,
+            hash: TEST_TIP_HASH,
+        },
+    );
+    sync(&mut table, now, &tip);
+    let received = receive(
+        &mut table,
+        now,
+        make_envelope(child, coding, [0xAA; 32], node_id(1)),
+    );
+    sync(&mut table, now, &received);
+    assert!(claims.is_claimed(child, now), "claimed before headerchain");
+
+    let parked = missing_parent(&mut table, now, &received, parent);
+    sync(&mut table, now, &parked);
+    assert_eq!(
+        table.pending_meta_len(),
+        1,
+        "the child waits for its parent"
+    );
+    assert!(!claims.is_claimed(child, now), "released while it waits");
+
+    let at = now + Duration::from_millis(50);
+    let retried = table.step(
+        at,
+        BlockInput::ParentAdmitted {
+            hash: parent,
+            height: 10,
+        },
+    );
+    sync(&mut table, at, &retried);
+    assert_claim_precedes_admission(&retried, child);
+    assert!(
+        claims.is_claimed(child, at),
+        "the retry holds native block sync off the body"
+    );
+    table.assert_invariants();
+}
+
+/// A child that the table refuses to keep waiting, here at its peer's
+/// pending cap, hands its body to native block sync, so a fresh copy can't
+/// claim it again.
+#[test]
+fn a_refused_waiting_child_hands_its_body_over() {
+    let claims = SharedBodyClaims::new();
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    let now = Instant::now();
+    let coding = Profile::TINY.derive_coding(64, 2).unwrap();
+    // Publishes the window as the shell does, then applies the step's claims.
+    let sync = |table: &mut BlockTable, step: &BlockStep| {
+        if let Some(window) = table.take_window_change() {
+            claims.set_bpv1_window(Some(window));
+        }
+        apply_claims(&claims, now, step);
+    };
+    let release_of = |step: &BlockStep, id: block::Hash| {
+        step.outputs.iter().find_map(|o| match o {
+            BlockOutput::ReleaseBodyClaim { block_id, reason } if *block_id == id => Some(*reason),
+            _ => None,
+        })
+    };
+    let tip = table.step(
+        now,
+        BlockInput::TipHeight {
+            height: 9,
+            hash: TEST_TIP_HASH,
+        },
+    );
+    sync(&mut table, &tip);
+
+    let cap = u8::try_from(MAX_PENDING_META_PER_PEER).expect("the cap fits in a byte");
+    let child = |i: u8| block::Hash([0x30 + i; 32]);
+    for i in 0..cap {
+        let parked = park_unknown_parent(&mut table, now, node_id(1), child(i));
+        sync(&mut table, &parked);
+        assert_eq!(release_of(&parked, child(i)), Some(ClaimRelease::Parked));
+    }
+    let refused = park_unknown_parent(&mut table, now, node_id(1), child(cap));
+    sync(&mut table, &refused);
+    assert_eq!(table.pending_meta_len(), MAX_PENDING_META_PER_PEER);
+    assert_eq!(
+        release_of(&refused, child(cap)),
+        Some(ClaimRelease::Fallback)
+    );
+
+    let fresh = table.step(
+        now,
+        BlockInput::MetaReceived {
+            envelope: make_envelope(child(cap), coding, [0xAA; 32], node_id(2)),
+            from_peer: node_id(2),
+            session_gen: 1,
+        },
+    );
+    assert_claim_precedes_admission(&fresh, child(cap));
+    sync(&mut table, &fresh);
+    assert!(
+        !claims.is_claimed(child(cap), now),
+        "a fresh copy can't claim the body again"
+    );
+    table.assert_invariants();
+}
+
+/// A block that passes its commitment check while every slot is busy
+/// releases its early claim, so native block sync fetches it at once.
+#[test]
+fn a_block_without_a_slot_releases_its_early_claim() {
+    let t0 = Instant::now();
+    let coding = Profile::TINY.derive_coding(64, 2).unwrap();
+    let root = [0x5A; 32];
+    let mut config = BlockConfig::for_profile(Profile::TINY);
+    config.max_concurrent_blocks = 1;
+    let mut table = BlockTable::new(config);
+    table.step(
+        t0,
+        BlockInput::TipHeight {
+            height: 9,
+            hash: TEST_TIP_HASH,
+        },
+    );
+    let claims = SharedBodyClaims::new();
+    let admitted_at = |height| HeaderAdmissionResult::Admitted {
+        height,
+        parent_hash: TEST_TIP_HASH,
+    };
+    let admit = |table: &mut BlockTable, byte: u8, height: u32| {
+        let id = block::Hash([byte; 32]);
+        let received = receive(table, t0, make_envelope(id, coding, root, node_id(1)));
+        apply_claims(&claims, t0, &received);
+        let checking = header_result(table, t0, &received, admitted_at(height));
+        let checked = commitment_ok(table, t0, &checking);
+        apply_claims(&claims, t0, &checked);
+        (id, checked)
+    };
+
+    let (first, holds_slot) = admit(&mut table, 0xD1, 10);
+    assert!(was_admitted(&holds_slot, first));
+    let (second, refused) = admit(&mut table, 0xD2, 11);
+    assert!(!was_admitted(&refused, second));
+    assert!(
+        refused.outputs.iter().any(|o| matches!(
+            o,
+            BlockOutput::ReleaseBodyClaim { block_id, reason: ClaimRelease::Fallback }
+                if *block_id == second
+        )),
+        "the refused block releases its claim"
+    );
+    assert!(!claims.is_claimed(second, t0));
+    assert!(claims.is_claimed(first, t0));
+    table.assert_invariants();
+}
+
+/// 06 §6: the window BPv1 publishes to native block sync is its admission
+/// window, `(top - PROPAGATION_DEPTH, verified + PROPAGATION_DEPTH]`, and the
+/// grace is two median round trips plus the floor, at most `META_GRACE_MAX`.
+#[test]
+fn the_published_window_is_the_admission_window() {
+    let t0 = Instant::now();
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    let first = table
+        .take_window_change()
+        .expect("the first call publishes");
+    assert_eq!(first.grace, META_GRACE_FLOOR, "no measured path yet");
+    assert_eq!(table.take_window_change(), None, "nothing changed");
+
+    table.step(
+        t0,
+        BlockInput::TipHeight {
+            height: 100,
+            hash: TEST_TIP_HASH,
+        },
+    );
+    table.step(
+        t0,
+        BlockInput::ParentAdmitted {
+            hash: block::Hash([0xB0; 32]),
+            height: 110,
+        },
+    );
+    observe(&mut table, t0, node_id(3), 80, 1_000_000);
+    let window = table.take_window_change().expect("the window moved");
+    assert_eq!(window.low_exclusive, 110 - PROPAGATION_DEPTH);
+    assert_eq!(window.high_inclusive, 100 + PROPAGATION_DEPTH);
+    assert_eq!(
+        window.grace,
+        Duration::from_millis(160) + META_GRACE_FLOOR,
+        "two median round trips plus the floor"
+    );
+    for height in [110 - PROPAGATION_DEPTH, 100 + PROPAGATION_DEPTH + 1] {
+        assert!(
+            !table.would_admit_height(height),
+            "height {height} is outside the window"
+        );
+    }
+    for height in [110 - PROPAGATION_DEPTH + 1, 100 + PROPAGATION_DEPTH] {
+        assert!(
+            table.would_admit_height(height),
+            "height {height} is inside the window"
+        );
+    }
+
+    // A peer can delay its packets to look slower, so the grace stops at its
+    // ceiling.
+    for peer in [4, 5] {
+        observe(&mut table, t0, node_id(peer), 4_000, 1_000_000);
+    }
+    let slow = table.take_window_change().expect("the grace changed");
+    assert_eq!(slow.grace, META_GRACE_MAX, "the grace has a ceiling");
 }

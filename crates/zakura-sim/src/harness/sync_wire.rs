@@ -116,6 +116,10 @@ pub struct WireWindows {
     /// unacknowledged stream bytes it keeps in flight and buffered on one
     /// connection.
     pub mirror_send_window_bytes: u64,
+    /// Every mirror's `[network.zakura.quic] initial_window_bytes`, or
+    /// production's default when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror_initial_window_bytes: Option<u64>,
 }
 
 /// Holds the node's block-sync routine on the first connection a `Control`
@@ -339,6 +343,9 @@ fn configs(
     if let Some(windows) = windows {
         node.zakura.quic.receive_window_bytes = windows.node_receive_window_bytes;
         mirror.zakura.quic.send_window_bytes = windows.mirror_send_window_bytes;
+        if let Some(initial) = windows.mirror_initial_window_bytes {
+            mirror.zakura.quic.initial_window_bytes = Some(initial);
+        }
     }
     (node, mirror)
 }
@@ -844,6 +851,7 @@ impl SavedWire {
                 windows = Some(WireWindows {
                     node_receive_window_bytes: SATURATED_WINDOW_BYTES,
                     mirror_send_window_bytes: u64::from(SATURATED_WINDOW_BYTES),
+                    mirror_initial_window_bytes: None,
                 });
                 net.default_link = LinkSpec {
                     min_delay_ms: SATURATED_DELAY_MS,

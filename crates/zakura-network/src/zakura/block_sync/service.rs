@@ -107,7 +107,7 @@ pub const fn block_sync_reactor_budget(
 
 /// [`block_sync_reactor_budget`] at the default cwnd cap
 /// (`DEFAULT_BS_BBR_MAX_CWND_BYTES`) and floor bypass
-/// (`DEFAULT_BS_FLOOR_BYPASS_SLOTS`): 43,287,718 receive bytes and
+/// (`DEFAULT_BS_FLOOR_BYPASS_SLOTS`): 43,318,458 receive bytes and
 /// 35,554,458 output bytes.
 pub const BLOCK_SYNC_REACTOR_BUDGET: ReactorBudget =
     match block_sync_reactor_budget(DEFAULT_BS_BBR_MAX_CWND_BYTES, DEFAULT_BS_FLOOR_BYPASS_SLOTS) {
@@ -1767,8 +1767,8 @@ mod regulated_frame_tests {
         let MessageRole::Announcement { cadence } = stream.messages.unwrap()[0].role else {
             panic!("Status is an announcement")
         };
-        assert_eq!(cadence.capacity, 22);
-        assert_eq!(cadence.send_interval, Duration::from_secs(30));
+        assert_eq!(cadence.capacity, 602);
+        assert_eq!(cadence.send_interval, Duration::from_secs(1));
     }
 }
 
@@ -1776,13 +1776,13 @@ mod regulated_frame_tests {
 mod reactor_budget_tests {
     use super::*;
 
-    /// The default budget, term by term: status cadence 22 × 53 B, the
+    /// The default budget, term by term: status cadence 602 × 53 B, the
     /// protocol's 32,768 in-flight GetBlocks × 9 B, the 32 MiB cwnd cap and
     /// three frames on receive; one 2 MB block response plus the cwnd cap on
     /// output.
     #[test]
     fn the_default_block_sync_budget_counts_each_term() {
-        let table = 22 * 53 + 32_768 * 9;
+        let table = 602 * 53 + 32_768 * 9;
         let frame = 3 * 1024 * 1024 + 8;
         assert_eq!(u64::from(MAX_BS_FRAME_BYTES), frame);
         let response = 2_000_000 + 1 + 9 + 2 * 8;
@@ -1793,7 +1793,7 @@ mod reactor_budget_tests {
                 output: response + 32 * 1024 * 1024,
             }
         );
-        assert_eq!(BLOCK_SYNC_REACTOR_BUDGET.receive, 43_287_718);
+        assert_eq!(BLOCK_SYNC_REACTOR_BUDGET.receive, 43_318_458);
         assert_eq!(BLOCK_SYNC_REACTOR_BUDGET.output, 35_554_458);
         let config = ZakuraBlockSyncConfig::default();
         assert_eq!(

@@ -255,15 +255,16 @@ where
     // for it here would let one slow peer hold back the next batch. The task
     // must still poll the response: dropping it could cancel a buffered
     // request before it reaches any peers.
+    // Only a broadcast that finished counts as gossiped.
     let response = broadcast_network.call(request);
     in_flight_broadcasts.spawn(async move {
-        if let Err(error) = response.await {
-            debug!(%error, "transaction broadcast did not finish");
+        match response.await {
+            Ok(_) => metrics::counter!("mempool.gossiped.transactions.total").increment(tx_count),
+            Err(error) => debug!(%error, "transaction broadcast did not finish"),
         }
     });
 
     metrics::counter!("mempool.gossip.pending.transactions.total").increment(tx_count);
-    metrics::counter!("mempool.gossiped.transactions.total").increment(tx_count);
 
     Ok(BroadcastStart::Started { tx_count })
 }

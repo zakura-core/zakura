@@ -583,15 +583,26 @@ const SMALL_BODY_BYTES: u32 = 2_000;
 /// How many times [`small_bodies`] grows the mirrors' chain by one block.
 const SMALL_BODY_GROWS: u64 = 24;
 
+/// Every mirror's initial congestion window in [`small_bodies`]: the
+/// smallest `QuicConfig::validate` accepts. Under the 512 KiB default the
+/// small bodies' writes never wait on the send window, so nothing queues.
+const SMALL_BODY_INITIAL_WINDOW_BYTES: u64 = 14_720;
+
 /// zakura#2365: [`SavedWire::Saturated`]'s windows and links, with
 /// [`SMALL_BODY_BLOCKS`] bodies of [`SMALL_BODY_BYTES`] in place of its
-/// eight large ones. Every 250 ms from the first second, the mirrors' chain
-/// grows by one block, so each mirror writes header-sync frames while its
-/// block-sync stream keeps small bodies queued.
+/// eight large ones and [`SMALL_BODY_INITIAL_WINDOW_BYTES`] as each
+/// mirror's initial congestion window. Every 250 ms from the first second,
+/// the mirrors' chain grows by one block, so each mirror writes header-sync
+/// frames while its block-sync stream keeps small bodies queued.
 fn small_bodies() -> <SyncWire as Subsystem>::Scenario {
     let mut scenario = SavedWire::Saturated.scenario();
     scenario.sync.blocks = SMALL_BODY_BLOCKS;
     scenario.sync.body_bytes = SMALL_BODY_BYTES;
+    scenario
+        .windows
+        .as_mut()
+        .expect("the saturated scenario sets QUIC windows")
+        .mirror_initial_window_bytes = Some(SMALL_BODY_INITIAL_WINDOW_BYTES);
     // Room to sync every block and then drain, with QUIC's per-datagram
     // steps for some 700 KB of bodies.
     scenario.sync.steps = Some(800_000);

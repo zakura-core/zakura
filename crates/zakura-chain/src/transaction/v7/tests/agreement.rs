@@ -14,7 +14,11 @@
 //!   `zcash_primitives` accepts up to 2^32 - 1. Consensus requires the block's own
 //!   height, so no valid block has one.
 
-use crate::{block, transaction::Transaction};
+use crate::{
+    block,
+    serialization::SerializationError,
+    transaction::{v7::CoinbaseError, Transaction},
+};
 
 use super::{
     breaks_rule_checked_at_consensus, coinbase::v7_coinbase_envelope, common_read, decode,
@@ -125,10 +129,11 @@ fn compare(bytes: &[u8]) -> Result<Outcome, String> {
         {
             Ok(Outcome::ConsensusRule)
         }
-        (Err(_), Ok(tx))
-            if tx
-                .coinbase_bundle()
-                .is_some_and(|bundle| u32::from(bundle.block_height()) > block::Height::MAX.0) =>
+        (Err(SerializationError::Parse(message)), Ok(tx))
+            if *message == CoinbaseError::BlockHeightOutOfRange.message()
+                && tx.coinbase_bundle().is_some_and(|bundle| {
+                    u32::from(bundle.block_height()) > block::Height::MAX.0
+                }) =>
         {
             Ok(Outcome::CoinbaseHeightAboveMax)
         }

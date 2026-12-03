@@ -837,19 +837,18 @@ async fn a_stalled_data_stream_keeps_its_backlog_cancellable() {
         service::DataWriter,
         wire::{DataQueueItem, BPV1_STREAMS},
     };
-    const PARTS: usize = 10;
-
     let depth = BPV1_STREAMS[1]
         .queue_depths
         .expect("the data stream declares its depths")
         .outbound;
+    let parts_queued = depth + 8;
     let (send, _recv) = framed_channel(depth);
     let mut writer = DataWriter::new(send);
     let block_id = block::Hash([4; 32]);
     let parts = encode_body(&Profile::TINY, &[5u8; 96], 2)
         .expect("TINY body encodes")
         .parts;
-    for part in parts.iter().cycle().take(PARTS) {
+    for part in parts.iter().cycle().take(parts_queued) {
         writer.push(DataQueueItem::Part {
             block_id,
             stripe: 0,
@@ -865,8 +864,11 @@ async fn a_stalled_data_stream_keeps_its_backlog_cancellable() {
     {
         writer.start();
     }
-    // Two frames wait in the transport queue and one in flight.
-    assert_eq!(writer.queue.cancel_stripe(block_id, 0), PARTS - 3);
+    // `depth` frames wait in the transport queue and one in flight.
+    assert_eq!(
+        writer.queue.cancel_stripe(block_id, 0),
+        parts_queued - depth - 1
+    );
 }
 
 #[tokio::test]

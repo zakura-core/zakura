@@ -383,10 +383,11 @@ fn nu7_1_regtest(nu7_1: u32) -> Network {
                 addresses: None,
             }]),
         }]),
-        // NU7's subsidy puts 2,083,333 zatoshis into the first block's lockbox.
+        // The first block's lockbox deposit is 1,666,666 zatoshis with NU7.1's 20 second
+        // spacing, and 2,083,333 without it.
         lockbox_disbursements: Some(vec![ConfiguredLockboxDisbursement {
             address: "t2RnBRiqrN1nW4ecZs1Fj3WWjNdnSs4kiX8".to_string(),
-            amount: Amount::new(2_000_000),
+            amount: Amount::new(1_500_000),
         }]),
         ..Default::default()
     })

@@ -208,7 +208,8 @@ pub struct Stream {
     /// The transport sends a higher priority's queued data first and shares
     /// the congestion window round-robin among streams of equal priority.
     /// Each side sets its own priority, so it is never on the wire. Block
-    /// propagation runs above 0, and bulk transfer stays at 0.
+    /// propagation runs above 0, block sync stays at 0, and tx relay runs
+    /// below 0.
     pub priority: i32,
 }
 

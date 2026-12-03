@@ -266,6 +266,7 @@ pub const TX_RELAY_STREAMS: [Stream; 2] = [
         version: 1,
         frame_cap: DATA_FRAME_CAP,
         capability: ZAKURA_CAP_TX_RELAY,
+        priority: -20,
         messages: Some(&[HAVE, TX]),
         // A small outbound queue keeps paid-for `Have` bytes close to the
         // wire.
@@ -280,6 +281,7 @@ pub const TX_RELAY_STREAMS: [Stream; 2] = [
         version: 1,
         frame_cap: STATE_FRAME_CAP,
         capability: ZAKURA_CAP_TX_RELAY,
+        priority: -10,
         messages: Some(&[HELLO, GET_TXS, NOT_FOUND]),
         queue_depths: Some(StreamQueueDepths {
             inbound: 64,

@@ -255,11 +255,19 @@ async fn start_test_zakura_endpoint() -> crate::zakura::ZakuraEndpoint {
 /// Starts a real Zakura endpoint that publishes active peers to a registry.
 async fn start_test_zakura_endpoint_with_registry() -> (crate::zakura::ZakuraEndpoint, PeerRegistry)
 {
+    start_test_zakura_endpoint_listening("127.0.0.1:0").await
+}
+
+/// [`start_test_zakura_endpoint_with_registry`], with its QUIC socket bound to
+/// `listen_addr`.
+async fn start_test_zakura_endpoint_listening(
+    listen_addr: &str,
+) -> (crate::zakura::ZakuraEndpoint, PeerRegistry) {
     let key_index = TEST_ZAKURA_SECRET_KEY_COUNTER.fetch_add(1, Ordering::Relaxed) % 255 + 1;
     let key_byte = u8::try_from(key_index).expect("key index is in 1..=255 due to modulo");
     let secret = format!("{key_byte:02x}").repeat(32);
     let mut config: Config = toml::from_str(&format!(
-        "p2p_stack = 'dual'\ncache_dir = false\nzakura_node_secret_key = '{secret}'\n[zakura]\nlisten_addr = '127.0.0.1:0'"
+        "p2p_stack = 'dual'\ncache_dir = false\nzakura_node_secret_key = '{secret}'\n[zakura]\nlisten_addr = '{listen_addr}'"
     ))
     .expect("test Zakura config with explicit identity key must parse");
     config.identity_dir = crate::config::test_identity_dir();
@@ -312,11 +320,13 @@ async fn mutual_p2p_v2_legacy_upgrade_forms_zakura_connection() {
         data_stream: local_stream,
         connected_addr: ConnectedAddr::new_outbound_direct(peer_addr(18233)),
         connection_tracker: local_counter.track_connection(),
+        deadline: Instant::now() + constants::HANDSHAKE_TIMEOUT,
     }));
     let remote_task = tokio::spawn(remote_handshake.oneshot(HandshakeRequest {
         data_stream: remote_stream,
         connected_addr: ConnectedAddr::new_inbound_direct(peer_addr(28233)),
         connection_tracker: remote_counter.track_connection(),
+        deadline: Instant::now() + constants::HANDSHAKE_TIMEOUT,
     }));
 
     let local_error = local_task.await.unwrap().unwrap_err();
@@ -381,6 +391,174 @@ async fn mutual_p2p_v2_legacy_upgrade_forms_zakura_connection() {
 
     assert!(local_peer_registry.connected_peers().is_empty());
     assert!(remote_peer_registry.connected_peers().is_empty());
+}
+
+/// Two dual-stack nodes whose native QUIC dial can never complete, as when a
+/// firewall drops UDP between them, keep their legacy connection: each side's
+/// hand-off gives up before the handshake times out, and the legacy handshake
+/// completes on both ends. That holds even when the initiator's TCP connect
+/// used up a second of the connector's timeout.
+#[tokio::test]
+async fn mutual_upgrade_keeps_legacy_when_native_dial_cannot_reach_the_peer() {
+    let _init_guard = zakura_test::init();
+
+    if zakura_test::net::zebra_skip_ipv6_tests() {
+        return;
+    }
+
+    // An IPv4-only socket can't send to the responder's IPv6-only one, so every
+    // native dial fails while the legacy stream works.
+    let (local_endpoint, local_peer_registry) =
+        start_test_zakura_endpoint_listening("127.0.0.1:0").await;
+    let (remote_endpoint, remote_peer_registry) =
+        start_test_zakura_endpoint_listening("[::1]:0").await;
+
+    let (local_stream, remote_stream) = duplex(16 * 1024);
+    let (address_book_tx, _address_book_rx) = tokio::sync::mpsc::channel(8);
+
+    let mut local_counter = ActiveConnectionCounter::new_counter();
+    let mut remote_counter = ActiveConnectionCounter::new_counter();
+
+    let local_handshake = test_handshake_with_connector(
+        test_config(P2pStack::Dual),
+        address_book_tx.clone(),
+        local_endpoint.connector(),
+        local_peer_registry,
+    );
+    let remote_handshake = test_handshake_with_connector(
+        test_config(P2pStack::Dual),
+        address_book_tx,
+        remote_endpoint.connector(),
+        remote_peer_registry,
+    );
+
+    // The connector's deadline, a second after its timeout started, as if the
+    // TCP connect took that long. The connector's timeout layer drops the
+    // handshake at the same deadline.
+    let local_deadline =
+        Instant::now() + constants::HANDSHAKE_TIMEOUT - std::time::Duration::from_secs(1);
+    let local_task = tokio::spawn(tokio::time::timeout_at(
+        local_deadline,
+        local_handshake.oneshot(HandshakeRequest {
+            data_stream: local_stream,
+            connected_addr: ConnectedAddr::new_outbound_direct(peer_addr(18233)),
+            connection_tracker: local_counter.track_connection(),
+            deadline: local_deadline,
+        }),
+    ));
+    let remote_task = tokio::spawn(remote_handshake.oneshot(HandshakeRequest {
+        data_stream: remote_stream,
+        connected_addr: ConnectedAddr::new_inbound_direct(peer_addr(28233)),
+        connection_tracker: remote_counter.track_connection(),
+        deadline: Instant::now() + constants::HANDSHAKE_TIMEOUT,
+    }));
+
+    let local = local_task
+        .await
+        .expect("the initiator handshake task ends")
+        .expect("the initiator handshake finishes before the connector's deadline");
+    let remote = remote_task
+        .await
+        .expect("the responder handshake task ends");
+    assert!(
+        local.is_ok(),
+        "the initiator lost the legacy connection: {:?}",
+        local.err()
+    );
+    assert!(
+        remote.is_ok(),
+        "the responder lost the legacy connection: {:?}",
+        remote.err()
+    );
+
+    drop((local, remote));
+    local_endpoint.shutdown().await;
+    remote_endpoint.shutdown().await;
+}
+
+/// The outbound connector's timeout counts its TCP connect, so the connector
+/// gives the handshake the same deadline. A dual peer whose native dial can
+/// never complete keeps the legacy connection even when a second of that
+/// timeout passed before the connect.
+#[tokio::test]
+async fn connector_keeps_legacy_when_its_connect_used_part_of_the_timeout() {
+    use tower::Layer;
+
+    let _init_guard = zakura_test::init();
+
+    if zakura_test::net::zebra_skip_ipv6_tests() {
+        return;
+    }
+
+    // An IPv4-only socket can't send to the responder's IPv6-only one, so every
+    // native dial fails while TCP works.
+    let (local_endpoint, local_peer_registry) =
+        start_test_zakura_endpoint_listening("127.0.0.1:0").await;
+    let (remote_endpoint, remote_peer_registry) =
+        start_test_zakura_endpoint_listening("[::1]:0").await;
+    let (address_book_tx, _address_book_rx) = tokio::sync::mpsc::channel(8);
+    let local_handshake = test_handshake_with_connector(
+        test_config(P2pStack::Dual),
+        address_book_tx.clone(),
+        local_endpoint.connector(),
+        local_peer_registry,
+    );
+    let remote_handshake = test_handshake_with_connector(
+        test_config(P2pStack::Dual),
+        address_book_tx,
+        remote_endpoint.connector(),
+        remote_peer_registry,
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a loopback listener binds");
+    let listen_addr = listener.local_addr().expect("the listener has an address");
+
+    // The connector under the same timeout layer as in production.
+    let mut connector = tower::timeout::TimeoutLayer::new(constants::HANDSHAKE_TIMEOUT)
+        .layer(crate::peer::Connector::new(local_handshake));
+    let mut local_counter = ActiveConnectionCounter::new_counter();
+    let connecting = connector
+        .ready()
+        .await
+        .expect("the connector is ready")
+        .call(crate::peer::OutboundConnectorRequest {
+            addr: listen_addr.into(),
+            connection_tracker: local_counter.track_connection(),
+        });
+    // A second of the timeout passes before the connect starts.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let local_task = tokio::spawn(connecting);
+
+    let (stream, addr) = tokio::time::timeout(constants::HANDSHAKE_TIMEOUT, listener.accept())
+        .await
+        .expect("the connector dials within its timeout")
+        .expect("the dial arrives");
+    let mut remote_counter = ActiveConnectionCounter::new_counter();
+    let remote = remote_handshake
+        .oneshot(HandshakeRequest {
+            data_stream: stream,
+            connected_addr: ConnectedAddr::new_inbound_direct(addr.into()),
+            connection_tracker: remote_counter.track_connection(),
+            deadline: Instant::now() + constants::HANDSHAKE_TIMEOUT,
+        })
+        .await;
+    let local = local_task.await.expect("the connector task ends");
+    assert!(
+        local.is_ok(),
+        "the connector lost the legacy connection: {:?}",
+        local.err()
+    );
+    assert!(
+        remote.is_ok(),
+        "the responder lost the legacy connection: {:?}",
+        remote.err()
+    );
+
+    drop((local, remote));
+    local_endpoint.shutdown().await;
+    remote_endpoint.shutdown().await;
 }
 
 /// An inbound legacy peer that sends a valid upgrade `Init`, receives our
@@ -483,7 +661,7 @@ async fn responder_upgrade_keeps_legacy_when_native_dial_never_registers() {
         nonces,
         local_node_id,
         local_direct_addresses,
-        ResponderRegistrationWait::TestTimeout(std::time::Duration::from_millis(50)),
+        Instant::now() + std::time::Duration::from_millis(50),
     );
 
     let (outcome, _held_peer_conn) = tokio::join!(
@@ -556,7 +734,7 @@ async fn responder_upgrade_disconnects_on_malformed_prelude() {
         nonces,
         vec![1u8; 32],
         vec![b"127.0.0.1:1".to_vec()],
-        ResponderRegistrationWait::Production,
+        Instant::now() + constants::HANDSHAKE_TIMEOUT,
     );
 
     let (outcome, _held_peer_conn) = tokio::join!(
@@ -652,6 +830,7 @@ async fn initiator_upgrade_disconnects_on_malformed_prelude() {
         nonces,
         vec![1u8; 32],
         vec![b"127.0.0.1:1".to_vec()],
+        Instant::now() + constants::HANDSHAKE_TIMEOUT,
     );
 
     let (outcome, _held_peer_conn) = tokio::join!(
@@ -670,10 +849,9 @@ async fn initiator_upgrade_disconnects_on_malformed_prelude() {
     assert!(!error.is_neutral_disconnect());
 }
 
-/// The legacy handshake runs the initiator upgrade inside `HANDSHAKE_TIMEOUT`,
-/// which is shorter than the native registration wait. When that timeout drops
-/// the upgrade, the maintained native dial the upgrade started must stop too,
-/// once its in-flight attempt ends.
+/// The legacy handshake can drop an initiator upgrade before its hand-off
+/// returns, as at the hand-off deadline. When it does, the maintained native
+/// dial the upgrade started must stop too, once its in-flight attempt ends.
 /// Otherwise a legacy responder that advertises an unreachable Zakura address
 /// leaks one redialing task per upgrade.
 ///
@@ -724,8 +902,9 @@ async fn timed_out_initiator_upgrade_does_not_leak_upgrade_dial() {
             .as_bytes()
             .to_vec(),
         vec![b"192.0.2.1:1".to_vec()],
-        ResponderRegistrationWait::Production,
+        Instant::now() + constants::HANDSHAKE_TIMEOUT,
     );
+    // A hand-off deadline past the handshake timeout, so the timeout drops it.
     let initiator = tokio::time::timeout(
         constants::HANDSHAKE_TIMEOUT,
         run_initiator_upgrade(
@@ -735,6 +914,7 @@ async fn timed_out_initiator_upgrade_does_not_leak_upgrade_dial() {
             nonces,
             local_node_id,
             local_direct_addresses,
+            Instant::now() + 2 * constants::HANDSHAKE_TIMEOUT,
         ),
     );
 
@@ -1000,11 +1180,13 @@ async fn remote_p2p_v2_with_local_disabled_continues_legacy() {
         data_stream: local_stream,
         connected_addr: ConnectedAddr::new_outbound_direct(peer_addr(18233)),
         connection_tracker: local_counter.track_connection(),
+        deadline: Instant::now() + constants::HANDSHAKE_TIMEOUT,
     }));
     let remote_task = tokio::spawn(remote_handshake.oneshot(HandshakeRequest {
         data_stream: remote_stream,
         connected_addr: ConnectedAddr::new_inbound_direct(peer_addr(28233)),
         connection_tracker: remote_counter.track_connection(),
+        deadline: Instant::now() + constants::HANDSHAKE_TIMEOUT,
     }));
 
     let local_client = local_task.await.unwrap().unwrap();
@@ -1047,11 +1229,13 @@ async fn each_connection_keeps_its_gossip_trace_number() {
             data_stream: local_stream,
             connected_addr: ConnectedAddr::new_outbound_direct(peer_addr(port)),
             connection_tracker: local_counter.track_connection(),
+            deadline: Instant::now() + constants::HANDSHAKE_TIMEOUT,
         }));
         let remote_task = tokio::spawn(remote_handshake.clone().oneshot(HandshakeRequest {
             data_stream: remote_stream,
             connected_addr: ConnectedAddr::new_inbound_direct(peer_addr(port + 10_000)),
             connection_tracker: remote_counter.track_connection(),
+            deadline: Instant::now() + constants::HANDSHAKE_TIMEOUT,
         }));
 
         let local_client = local_task.await.unwrap().unwrap();
@@ -1083,11 +1267,13 @@ async fn mutual_p2p_v2_without_connector_fails_closed() {
         data_stream: local_stream,
         connected_addr: ConnectedAddr::new_outbound_direct(peer_addr(18233)),
         connection_tracker: local_counter.track_connection(),
+        deadline: Instant::now() + constants::HANDSHAKE_TIMEOUT,
     }));
     let remote_task = tokio::spawn(remote_handshake.oneshot(HandshakeRequest {
         data_stream: remote_stream,
         connected_addr: ConnectedAddr::new_inbound_direct(peer_addr(28233)),
         connection_tracker: remote_counter.track_connection(),
+        deadline: Instant::now() + constants::HANDSHAKE_TIMEOUT,
     }));
 
     let local_error = local_task.await.unwrap().unwrap_err();
@@ -1144,11 +1330,13 @@ async fn mutual_p2p_v2_selected_upgrade_skips_legacy_connection() {
         data_stream: local_stream,
         connected_addr: ConnectedAddr::new_outbound_direct(peer_addr(18233)),
         connection_tracker: local_counter.track_connection(),
+        deadline: Instant::now() + constants::HANDSHAKE_TIMEOUT,
     }));
     let remote_task = tokio::spawn(remote_handshake.oneshot(HandshakeRequest {
         data_stream: remote_stream,
         connected_addr: ConnectedAddr::new_inbound_direct(peer_addr(28233)),
         connection_tracker: remote_counter.track_connection(),
+        deadline: Instant::now() + constants::HANDSHAKE_TIMEOUT,
     }));
 
     let local_error = local_task.await.unwrap().unwrap_err();
@@ -1516,6 +1704,7 @@ async fn dropping_handshake_future_releases_stream_and_tracker() {
         data_stream: local_stream,
         connected_addr: ConnectedAddr::new_outbound_direct(peer_addr(8233)),
         connection_tracker: counter.track_connection(),
+        deadline: Instant::now() + constants::HANDSHAKE_TIMEOUT,
     });
 
     // Seeing the version bytes proves the inner task is running and blocked on its peer.

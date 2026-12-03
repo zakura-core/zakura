@@ -80,6 +80,7 @@ where
             data_stream,
             connected_addr,
             connection_tracker,
+            deadline: tokio::time::Instant::now() + crate::constants::HANDSHAKE_TIMEOUT,
         },
     )
 }

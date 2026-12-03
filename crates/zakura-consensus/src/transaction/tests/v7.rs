@@ -114,11 +114,16 @@ fn balanced_transfer_deltas() -> ValueDeltas {
     }
 }
 
-/// A v7 coinbase transaction that pays 100 zatoshis of subsidy, collects no fees, and
-/// expires at its block height.
+/// A v7 coinbase transaction at [`NU7_1_HEIGHT`] that pays 100 zatoshis of subsidy,
+/// collects no fees, and expires at its block height.
 fn coinbase(value_deltas: ValueDeltas) -> Transaction {
+    coinbase_at(NU7_1_HEIGHT, value_deltas)
+}
+
+/// A v7 coinbase transaction like [`coinbase`], in the block at `height`.
+fn coinbase_at(height: Height, value_deltas: ValueDeltas) -> Transaction {
     let bundle = CoinbaseBundle::new(
-        NU7_1_HEIGHT,
+        height,
         100.try_into().expect("valid"),
         Amount::zero(),
         b"miner".to_vec(),
@@ -131,7 +136,7 @@ fn coinbase(value_deltas: ValueDeltas) -> Transaction {
     };
     with_expiry(
         v7(Vec::new(), vec![output], value_deltas, Some(bundle)),
-        NU7_1_HEIGHT,
+        height,
     )
 }
 
@@ -317,6 +322,51 @@ fn coinbase_expiry_must_be_its_bundle_height() {
             expiry_height: None,
             block_height: NU7_1_HEIGHT,
             transaction_hash: tx.hash(),
+        })
+    );
+}
+
+/// ZIP 203's 499,999,999 expiry height limit doesn't apply to a v7 coinbase, whose
+/// expiry height is its block height, but still applies to other v7 transactions.
+#[test]
+fn v7_coinbase_expiry_is_exempt_from_the_zip_203_limit() {
+    let _init_guard = zakura_test::init();
+    let network = network();
+    let height = Height(500_000_000);
+    assert!(height > Height::MAX_EXPIRY_HEIGHT);
+
+    let tx = coinbase_at(
+        height,
+        ValueDeltas {
+            transparent: amount(-100),
+            coinbase: amount(100),
+            ..ValueDeltas::default()
+        },
+    );
+    assert_eq!(
+        check::coinbase_expiry_height(&height, &tx, &network),
+        Ok(())
+    );
+    assert_eq!(check_at_nu7_1(&tx, &[]), Ok(()));
+
+    let next = Height(height.0 + 1);
+    assert_eq!(
+        check::coinbase_expiry_height(&next, &tx, &network),
+        Err(TransactionError::CoinbaseExpiryBlockHeight {
+            expiry_height: Some(height),
+            block_height: next,
+            transaction_hash: tx.hash(),
+        })
+    );
+
+    let non_coinbase = with_expiry(transfer(balanced_transfer_deltas()).0, height);
+    assert_eq!(
+        check::non_coinbase_expiry_height(&height, &non_coinbase),
+        Err(TransactionError::MaximumExpiryHeight {
+            expiry_height: height,
+            is_coinbase: false,
+            block_height: height,
+            transaction_hash: non_coinbase.hash(),
         })
     );
 }

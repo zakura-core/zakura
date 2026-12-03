@@ -28,6 +28,7 @@ use zakura_rt::{
 
 use super::{
     blocks::{BlockPhase, HeaderAdmissionResult, VerifierVerdict, WorkId, RECONSTRUCTION_DEADLINE},
+    config::HavePacing,
     ports::{BlockVerifierPort, HeaderAdmissionPort, PortFuture},
     profile::Profile,
     service::{Bpv1Handle, Bpv1Ports},
@@ -96,6 +97,18 @@ fn default_session_cap_covers_every_admitted_connection() {
     let cfg = Config::default();
     let limits = ZakuraLocalLimits::from_config(&cfg);
     assert!(cfg.zakura.bpv1.max_sessions >= limits.total_connections());
+}
+
+#[test]
+fn nearby_backup_pull_rtt_is_off_by_default_and_at_most_50_ms() {
+    let mut bpv1 = Config::default().zakura.bpv1;
+    assert_eq!(bpv1.nearby_backup_pull_rtt_ms, 0);
+    let block = bpv1.block_config(Profile::W2, HavePacing::default());
+    assert_eq!(block.nearby_backup_pull_rtt, Duration::ZERO);
+    for (ms, ok) in [(0, true), (25, true), (50, true), (51, false)] {
+        bpv1.nearby_backup_pull_rtt_ms = ms;
+        assert_eq!(bpv1.validate().is_ok(), ok, "{ms}");
+    }
 }
 
 #[test]

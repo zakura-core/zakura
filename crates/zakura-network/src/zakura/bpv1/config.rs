@@ -18,7 +18,10 @@ use crate::{
 };
 
 use super::{
-    blocks::{BlockConfig, DEFAULT_MAX_CONCURRENT_BLOCKS, DEFAULT_PART_BUFFER_BYTES},
+    blocks::{
+        BlockConfig, DEFAULT_MAX_CONCURRENT_BLOCKS, DEFAULT_PART_BUFFER_BYTES,
+        MAX_NEARBY_BACKUP_PULL_RTT,
+    },
     peer::{PeerConfig, DEFAULT_EARLY_AGE, DEFAULT_EARLY_PEER_BYTES_CAP},
     profile::Profile,
     wire::{CONTROL_FRAME_CAP, DATA_FRAME_CAP, PART_RULE},
@@ -145,6 +148,18 @@ pub struct ZakuraBpv1Config {
     /// by default any `floor((n - k) / cap)` holders can withhold. Only the
     /// proposer reads this setting, so nodes with either value interoperate.
     pub proposer_source_first_push: bool,
+    /// Experimental nearby-peer straggler rescue, in milliseconds. Default:
+    /// 0, which turns it off. Must be at most 50.
+    ///
+    /// A peer whose path RTT is at most this is nearby. With a nonzero value,
+    /// the `Have` initial group takes the nearby peers first, nearest first.
+    /// The pull planner asks a nearby `BlockDone` peer for a missing source
+    /// part without waiting for a repair round. Once a stripe needs at most
+    /// four more parts, the planner pulls a missing source part from a
+    /// nearby peer that announced it or sent `BlockDone`, even while the push
+    /// of that part from a peer more than 50 ms away is still pending. It
+    /// never asks the proposer, and it asks only peers that hold the part.
+    pub nearby_backup_pull_rtt_ms: u64,
     /// Maximum simultaneous BPv1 peer sessions. Default: 102, one for every
     /// connection a default node admits. Keep it at or above the admitted
     /// connection count: sessions are granted first come, first served.
@@ -169,6 +184,7 @@ impl Default for ZakuraBpv1Config {
             enabled: true,
             proposer_direct_copies: false,
             proposer_source_first_push: false,
+            nearby_backup_pull_rtt_ms: 0,
             max_sessions: DEFAULT_MAX_BPV1_SESSIONS,
             max_concurrent_blocks: DEFAULT_MAX_CONCURRENT_BLOCKS,
             early_peer_bytes_cap: DEFAULT_EARLY_PEER_BYTES_CAP,
@@ -185,6 +201,9 @@ impl ZakuraBpv1Config {
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.max_sessions == 0 {
             return Err("bpv1.max_sessions must be > 0");
+        }
+        if self.nearby_backup_pull_rtt_ms > MAX_NEARBY_BACKUP_PULL_RTT.as_millis() as u64 {
+            return Err("bpv1.nearby_backup_pull_rtt_ms must be at most 50");
         }
         if self.max_concurrent_blocks == 0 {
             return Err("bpv1.max_concurrent_blocks must be > 0");
@@ -218,6 +237,7 @@ impl ZakuraBpv1Config {
             max_concurrent_blocks: self.max_concurrent_blocks,
             part_buffer_bytes: self.part_retention_budget_bytes,
             have_pacing,
+            nearby_backup_pull_rtt: Duration::from_millis(self.nearby_backup_pull_rtt_ms),
         }
     }
 }

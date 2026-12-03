@@ -67,6 +67,15 @@ pub const STALL_BASE_FLOOR: Duration = Duration::from_millis(250);
 /// group, so its last copy leaves well after its first.
 pub const HOLDER_PUSH_LATE_GRACE: Duration = Duration::from_millis(150);
 
+/// The longest `nearby_backup_pull_rtt_ms`, and the RTT above which a
+/// pending push counts as distant. A nearby rescue takes over only a distant
+/// push, so no nearby peer ever preempts another nearby peer's push.
+pub const MAX_NEARBY_BACKUP_PULL_RTT: Duration = Duration::from_millis(50);
+
+/// A stripe in its tail needs at most this many more parts. There, the
+/// nearby rescue may pull a source part whose distant push is still pending.
+pub const NEARBY_RESCUE_TAIL_PARTS: u32 = 4;
+
 /// Monotonic reconstruction deadline from admission (`W2` baseline, `bpv1-57`).
 /// It is the only recovery bound (decision-17).
 pub const RECONSTRUCTION_DEADLINE: Duration = Duration::from_secs(15);
@@ -158,6 +167,9 @@ pub struct BlockConfig {
     pub part_buffer_bytes: u64,
     /// Main's advertisement pacing for unflagged `Have`s (decision-26).
     pub have_pacing: HavePacing,
+    /// Experimental: peers at most this RTT away are nearby, and serve the
+    /// nearby rescue. Zero turns the rescue off.
+    pub nearby_backup_pull_rtt: Duration,
 }
 
 impl BlockConfig {
@@ -168,6 +180,7 @@ impl BlockConfig {
             max_concurrent_blocks: DEFAULT_MAX_CONCURRENT_BLOCKS,
             part_buffer_bytes: DEFAULT_PART_BUFFER_BYTES,
             have_pacing: HavePacing::default(),
+            nearby_backup_pull_rtt: Duration::ZERO,
         }
     }
 }
@@ -1019,6 +1032,129 @@ pub enum BlockEvent {
     },
 }
 
+/// The nearby rescue's view of one block for a plan (B5 Part 2A): the
+/// nearby peers other than the proposer that sent `BlockDone`. Empty when
+/// the rescue is off.
+struct NearbyRescue {
+    nearby: Duration,
+    proposer: NodeId,
+    /// Nearby `BlockDone` peers, by id.
+    done: Vec<NodeId>,
+}
+
+impl NearbyRescue {
+    fn new(paths: &PeerPaths, block: &ActiveBlock, nearby: Duration) -> Self {
+        let proposer = block.meta.proposer_node;
+        let mut done: Vec<NodeId> = block
+            .done_peers
+            .iter()
+            .filter(|peer| **peer != proposer && is_nearby(paths, peer, nearby))
+            .copied()
+            .collect();
+        done.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+        Self {
+            nearby,
+            proposer,
+            done,
+        }
+    }
+
+    /// The nearby `BlockDone` peers that a plan may ask for `slot` before
+    /// repair: source slots only, and none that announced it.
+    fn done_sources<'a>(
+        &'a self,
+        slot: u32,
+        k: u32,
+        announcers: &'a HashSet<NodeId>,
+    ) -> impl Iterator<Item = &'a NodeId> + 'a {
+        self.done
+            .iter()
+            .filter(move |peer| slot < k && !announcers.contains(*peer))
+    }
+
+    /// In the stripe's tail, moves each source slot whose push from a
+    /// distant peer is still pending to the nearby peer that would deliver
+    /// it first among those that hold it: announcers and `BlockDone` peers.
+    /// The slot stops counting as pending from the push, which may still
+    /// arrive as a duplicate. Each grant keeps `held + claims <= k`
+    /// (bpv1-28) and spends the peer's room.
+    fn take_distant_tail(
+        &self,
+        now: Instant,
+        paths: &PeerPaths,
+        st: &mut StripeState,
+        coding: &Coding,
+        room: &mut PullRoom,
+        grants: &mut HashMap<NodeId, PlannedPull>,
+    ) {
+        if self.nearby.is_zero()
+            || st.held_count.saturating_add(NEARBY_RESCUE_TAIL_PARTS) < coding.k
+        {
+            return;
+        }
+        let part_bytes = u64::from(coding.part_bytes);
+        let mut slots: Vec<(u32, NodeId)> = st
+            .incoming
+            .iter()
+            .filter(|(&slot, pending)| slot < coding.k && is_distant(paths, &pending.sender.0))
+            .map(|(&slot, pending)| (slot, pending.sender.0))
+            .collect();
+        slots.sort_unstable_by_key(|&(slot, _)| slot);
+        for (slot, sender) in slots {
+            // A stripe has at most `MAX_N` slots, so the count fits u32.
+            if st.held_count.saturating_add(st.claims.len() as u32) >= coding.k {
+                break;
+            }
+            let tried = &st.tried[slot as usize];
+            let mut best: Option<(Arrival, NodeId)> = None;
+            for &peer in st.announcers[slot as usize].iter().chain(self.done.iter()) {
+                if peer == self.proposer
+                    || peer == sender
+                    || tried.contains(&peer)
+                    || !is_nearby(paths, &peer, self.nearby)
+                {
+                    continue;
+                }
+                let Some(&(ahead, window, _)) = room.get(&peer) else {
+                    continue;
+                };
+                if window == 0 {
+                    continue;
+                }
+                let Some(arrival) = paths.arrival_with_room(&peer, ahead, part_bytes, now) else {
+                    continue;
+                };
+                let better = best.is_none_or(|(b, b_peer)| {
+                    (arrival.at, peer.as_bytes()) < (b.at, b_peer.as_bytes())
+                });
+                if better {
+                    best = Some((arrival, peer));
+                }
+            }
+            let Some((arrival, peer)) = best else {
+                continue;
+            };
+            let Some((ahead, window, session_gen)) = room.get_mut(&peer) else {
+                continue;
+            };
+            *ahead = ahead.saturating_add(part_bytes);
+            *window = window.saturating_sub(1);
+            let session_gen = *session_gen;
+            st.incoming.remove(&slot);
+            st.claims.insert(slot, (peer, session_gen));
+            let grant = grants.entry(peer).or_insert(PlannedPull {
+                session_gen,
+                requested: WantBitmap::EMPTY,
+                arrival,
+            });
+            grant.requested.set(slot);
+            if arrival.at > grant.arrival.at {
+                grant.arrival = arrival;
+            }
+        }
+    }
+}
+
 /// One peer's grant while [`BlockTable`] plans a stripe.
 struct PlannedPull {
     /// The session of the peer that the grant goes to.
@@ -1259,13 +1395,64 @@ pub(super) fn peer_tiebreak(seed: u64, peer: &NodeId) -> u64 {
     z ^ (z >> 31)
 }
 
-/// Picks a block's `Have` initial group the way main's block gossip picks
-/// its advertisement group (`peer/block_gossip.rs` `select_peers`,
+/// Whether `peer`'s measured RTT is at most `nearby`. An unmeasured peer,
+/// or any peer when `nearby` is zero, is not nearby.
+fn is_nearby(paths: &PeerPaths, peer: &NodeId, nearby: Duration) -> bool {
+    !nearby.is_zero()
+        && paths
+            .get(peer)
+            .and_then(|path| path.min_rtt)
+            .is_some_and(|rtt| rtt <= nearby)
+}
+
+/// Whether `peer`'s measured RTT exceeds [`MAX_NEARBY_BACKUP_PULL_RTT`].
+fn is_distant(paths: &PeerPaths, peer: &NodeId) -> bool {
+    paths
+        .get(peer)
+        .and_then(|path| path.min_rtt)
+        .is_some_and(|rtt| rtt > MAX_NEARBY_BACKUP_PULL_RTT)
+}
+
+/// Picks a block's `Have` initial group (decision-26). With the nearby
+/// rescue on, the nearby peers come first, nearest first, so a peer in the
+/// same region hears of each part at once. The other slots follow main's
+/// rule ([`ranked_group`]).
+fn have_group(
+    paths: &PeerPaths,
+    peers: &[NodeId],
+    part_bytes: u64,
+    window: usize,
+    rng_seed: u64,
+    nearby: Duration,
+) -> Vec<NodeId> {
+    let mut near: Vec<(Duration, NodeId)> = peers
+        .iter()
+        .filter(|peer| is_nearby(paths, peer, nearby))
+        .filter_map(|&peer| Some((paths.get(&peer)?.min_rtt?, peer)))
+        .collect();
+    near.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.as_bytes().cmp(b.1.as_bytes()))
+    });
+    near.truncate(window);
+    let mut group: Vec<NodeId> = near.into_iter().map(|(_, peer)| peer).collect();
+    let rest: Vec<NodeId> = peers
+        .iter()
+        .filter(|peer| !group.contains(peer))
+        .copied()
+        .collect();
+    let left = window - group.len();
+    group.extend(ranked_group(paths, &rest, part_bytes, left, rng_seed));
+    group
+}
+
+/// Picks `window` of `peers` the way main's block gossip picks its
+/// advertisement group (`peer/block_gossip.rs` `select_peers`,
 /// decision-26). Peers rank by the send-direction arrival of one part,
 /// earliest first, with ties in random order. Every
 /// [`ADVERT_RANDOM_INTERVAL`]th slot takes a random remaining peer, so the
 /// group never depends only on the estimate.
-fn have_group(
+fn ranked_group(
     paths: &PeerPaths,
     peers: &[NodeId],
     part_bytes: u64,
@@ -2850,6 +3037,7 @@ impl BlockTable {
             u64::from(active.meta.coding.part_bytes),
             window,
             rng_seed,
+            self.config.nearby_backup_pull_rtt,
         );
         active.have_deadline = Some(now + pacing.delay);
         let admitted = active.admitted();
@@ -3158,7 +3346,13 @@ impl BlockTable {
         else {
             return;
         };
-        if !block.done_peers.insert(peer) || block.repair_round == 0 {
+        if !block.done_peers.insert(peer) {
+            return;
+        }
+        // B5: a nearby `BlockDone` peer serves source slots before repair.
+        let rescues = peer != block.meta.proposer_node
+            && is_nearby(&self.paths, &peer, self.config.nearby_backup_pull_rtt);
+        if block.repair_round == 0 && !rescues {
             return;
         }
         let stripes: Vec<u32> = (0..block.meta.coding.stripes).collect();
@@ -3568,10 +3762,13 @@ impl BlockTable {
     }
 
     /// Whether a plan of `stripe` of `block_id` could grant a pull: the
-    /// stripe still collects and lacks `k` held or pending parts. A stripe
+    /// stripe still collects and lacks `k` held or pending parts, or its
+    /// tail has a distant push the nearby rescue may take over. A stripe
     /// that can't is settled here as [`Self::plan_stripe`] would leave it:
     /// waiting for no peer's room.
     fn stripe_can_grant(&mut self, block_id: block::Hash, stripe: u32) -> bool {
+        let nearby = self.config.nearby_backup_pull_rtt;
+        let paths = &self.paths;
         let Some(block) = self
             .blocks
             .get_mut(&block_id)
@@ -3583,9 +3780,19 @@ impl BlockTable {
         let Some(st) = block.stripes.get_mut(stripe as usize) else {
             return false;
         };
-        if !st.assemblable && !st.decoding() && st.held_count.saturating_add(st.pending_count()) < k
-        {
-            return true;
+        if st.collecting() {
+            if st.held_count.saturating_add(st.pending_count()) < k {
+                return true;
+            }
+            let distant_tail = !nearby.is_zero()
+                && st.held_count.saturating_add(NEARBY_RESCUE_TAIL_PARTS) >= k
+                && st
+                    .incoming
+                    .iter()
+                    .any(|(&slot, pending)| slot < k && is_distant(paths, &pending.sender.0));
+            if distant_tail {
+                return true;
+            }
         }
         st.waits_for_room.clear();
         false
@@ -3624,6 +3831,8 @@ impl BlockTable {
             Vec::new()
         };
         done_peers.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+        let nearby = self.config.nearby_backup_pull_rtt;
+        let rescue = NearbyRescue::new(&self.paths, block, nearby);
         let Some(st) = block.stripes.get_mut(stripe as usize) else {
             return;
         };
@@ -3631,13 +3840,10 @@ impl BlockTable {
         if st.assemblable || st.decoding() {
             return;
         }
-        let already = st.held_count.saturating_add(st.pending_count());
-        if already >= coding.k {
-            return;
-        }
-        let mut needed = coding.k - already;
-
         let mut grants: HashMap<NodeId, PlannedPull> = HashMap::new();
+        rescue.take_distant_tail(now, &self.paths, st, &coding, room, &mut grants);
+        let already = st.held_count.saturating_add(st.pending_count());
+        let mut needed = coding.k.saturating_sub(already);
 
         while needed > 0 && !room.is_empty() {
             // Find the best `(slot, peer)` pair across all unclaimed, unheld slots:
@@ -3655,7 +3861,8 @@ impl BlockTable {
                 let announcers = &st.announcers[slot as usize];
                 let sources = announcers
                     .iter()
-                    .chain(done_peers.iter().filter(|peer| !announcers.contains(*peer)));
+                    .chain(done_peers.iter().filter(|peer| !announcers.contains(*peer)))
+                    .chain(rescue.done_sources(slot, coding.k, announcers));
                 for &peer in sources {
                     if tried.contains(&peer) {
                         continue;
@@ -3720,6 +3927,7 @@ impl BlockTable {
                     announcers
                         .iter()
                         .chain(done_peers.iter())
+                        .chain(rescue.done_sources(slot, coding.k, announcers))
                         .filter(|peer| !tried.contains(*peer)),
                 );
             }

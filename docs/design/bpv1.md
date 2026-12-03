@@ -121,6 +121,17 @@ Reed–Solomon decode. Holders push about a quarter fewer bytes. In exchange,
 one withholding or late holder stalls its stripe at every node it serves until
 that node pulls the missing part or a parity part.
 
+The experimental `network.zakura.bpv1.nearby_backup_pull_rtt_ms` setting
+defaults to 0, which turns it off. A peer whose RTT is at most this, at most
+50 ms, is nearby. When set, the `Have` initial group takes the nearby peers
+first, nearest first. A node asks a nearby peer that sent `BlockDone`, but
+never the proposer, for a missing source part without waiting for a repair
+round. Once a stripe needs at most four more parts, it pulls a missing source
+part from a nearby peer that holds it, even while the push of that part from a
+peer more than 50 ms away is still pending. Trace joins showed that a nearby
+peer already held the last missing source part about 20 ms before the distant
+push delivered it.
+
 On each neighbour's data stream, the proposer writes a `Have` with the push
 flag and then the parts it lists. The relay flag marks the pushed seeds. The
 flag travels on the same ordered stream as its parts, so it always arrives

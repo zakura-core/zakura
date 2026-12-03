@@ -6847,3 +6847,167 @@ fn per_stripe_repair_does_not_starve_stripe0_during_stripe1_trickle() {
     );
     table.assert_invariants();
 }
+
+/// Records `peer`'s path with `rtt_ms` and both directions' rates.
+fn observe_both(table: &mut BlockTable, now: Instant, peer: NodeId, rtt_ms: u64, rate: u64) {
+    table.step(
+        now,
+        BlockInput::PathsObservedBatch {
+            estimates: vec![(
+                peer,
+                PathEstimate {
+                    min_rtt: Some(Duration::from_millis(rtt_ms)),
+                    rate_in: Some(rate),
+                    rate_out: Some(rate),
+                },
+            )],
+        },
+    );
+}
+
+/// A block config with a four-peer `Have` initial group and the nearby
+/// rescue at `nearby_ms`.
+fn nearby_config(nearby_ms: u64) -> BlockConfig {
+    let mut config = BlockConfig::for_profile(Profile::TINY);
+    config.have_pacing.full_block_window = 4;
+    config.have_pacing.small_block_window = 4;
+    config.nearby_backup_pull_rtt = Duration::from_millis(nearby_ms);
+    config
+}
+
+/// B5 Part 2A: with the nearby rescue on, the `Have` initial group takes
+/// the nearby peers first, nearest first, even when slow upload estimates
+/// rank them last. Off, the group follows main's arrival ranking.
+#[test]
+fn have_group_prioritizes_lowest_rtt_peers() {
+    let now = Instant::now();
+    let coding = Profile::TINY.derive_coding(128, 2).unwrap();
+    let block_id = block::Hash([0x5D; 32]);
+    let near: Vec<NodeId> = (20..23).map(node_id).collect();
+    let far: Vec<NodeId> = (30..36).map(node_id).collect();
+    let group = |nearby_ms: u64| {
+        let mut table = BlockTable::new(nearby_config(nearby_ms));
+        // Same-region peers measure a slow upload, so main's ranking puts
+        // every far peer ahead of them.
+        for (i, &peer) in near.iter().enumerate() {
+            observe_both(&mut table, now, peer, 4 - i as u64, 100);
+        }
+        for &peer in &far {
+            observe_both(&mut table, now, peer, 90, 1_000_000_000);
+        }
+        let peers: Vec<NodeId> = far.iter().chain(near.iter()).copied().collect();
+        let envelope = make_envelope(block_id, coding, [0x5D; 32], node_id(1));
+        let s = admit_meta(&mut table, now, envelope, 1, &peers);
+        s.outputs
+            .iter()
+            .find_map(|o| match o {
+                BlockOutput::PublishAdmitted { admitted } => Some(admitted.have_group.clone()),
+                _ => None,
+            })
+            .expect("admission publishes the block")
+    };
+    let on = group(25);
+    assert_eq!(on.len(), 4);
+    assert_eq!(
+        on[..3],
+        [near[2], near[1], near[0]],
+        "nearby peers come first, nearest first"
+    );
+    assert!(far.contains(&on[3]), "a far peer takes the last slot");
+    let off = group(0);
+    assert_eq!(off.len(), 4);
+    assert!(
+        off[..3].iter().all(|peer| far.contains(peer)),
+        "off, main's ranking leads with fast uploads: {off:?}"
+    );
+}
+
+/// B5 Part 2A: in a stripe's tail, a nearby peer that announced a missing
+/// source part, or a nearby `BlockDone` peer, serves it at once, although a
+/// distant holder's push of it is still pending and its late time is
+/// 390 ms off. The proposer is never asked, and no repair round runs. Off,
+/// both parts wait for the push.
+#[test]
+fn nearby_done_or_have_peer_rescues_tail_overriding_wan_push_late() {
+    let t0 = Instant::now();
+    let ms = |ms: u64| t0 + Duration::from_millis(ms);
+    let encoded = encode_body(&Profile::TINY, &[0x5E; 128], 2).unwrap();
+    let coding = encoded.coding;
+    assert_eq!(coding.stripes, 1);
+    let block_id = block::Hash([0x5E; 32]);
+    let proposer = node_id(1);
+    let (wan, have, done, holder) = (node_id(40), node_id(41), node_id(42), node_id(43));
+    let sources = data_sources(&coding, 0);
+    assert!(sources.len() >= 2 && coding.k <= NEARBY_RESCUE_TAIL_PARTS + 2);
+    let (a, b) = (sources[sources.len() - 2], sources[sources.len() - 1]);
+    let (_, slot_a) = coding.split_index(a).unwrap();
+    let (_, slot_b) = coding.split_index(b).unwrap();
+    let states = [
+        pull_state(proposer),
+        pull_state(have),
+        pull_state(done),
+        pull_state(wan),
+    ];
+    let run = |nearby_ms: u64| {
+        let mut table = BlockTable::new(nearby_config(nearby_ms));
+        admit(&mut table, t0, block_id, coding, encoded.part_root);
+        for (peer, rtt) in [
+            (proposer, 2),
+            (have, 3),
+            (done, 4),
+            (holder, 30),
+            (wan, 120),
+        ] {
+            observe(&mut table, t0, peer, rtt, 10_000_000);
+        }
+        for &index in &sources[..sources.len() - 2] {
+            insert(
+                &mut table,
+                ms(5),
+                block_id,
+                part_at(&encoded, index),
+                holder,
+                PartAuth::Push,
+            );
+        }
+        // The distant holder flags both missing source parts.
+        flag_push(&mut table, ms(10), wan, block_id, vec![a, b], false);
+        let proposer_done = table.step(
+            ms(15),
+            BlockInput::PeerBlockDone {
+                peer: proposer,
+                block_id,
+                peer_states: states.to_vec(),
+            },
+        );
+        assert!(granted_slots(&proposer_done, proposer).is_empty());
+        let announced = announce(&mut table, ms(20), have, block_id, vec![a], &states);
+        let finished = table.step(
+            ms(25),
+            BlockInput::PeerBlockDone {
+                peer: done,
+                block_id,
+                peer_states: states.to_vec(),
+            },
+        );
+        table.assert_invariants();
+        let ticked = tick(&mut table, ms(30), &states);
+        assert!(!ticked.events.iter().any(|e| matches!(
+            e,
+            BlockEvent::RepairRound { .. } | BlockEvent::PushLate { .. }
+        )));
+        for step in [&proposer_done, &announced, &finished, &ticked] {
+            assert!(
+                granted_slots(step, proposer).is_empty(),
+                "the proposer is never asked"
+            );
+            assert!(granted_slots(step, wan).is_empty());
+        }
+        (
+            granted_slots(&announced, have),
+            granted_slots(&finished, done),
+        )
+    };
+    assert_eq!(run(25), (vec![slot_a], vec![slot_b]));
+    assert_eq!(run(0), (vec![], vec![]), "off, the pending push holds both");
+}

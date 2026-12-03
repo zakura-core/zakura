@@ -963,7 +963,8 @@ sender. `BlockDone` ends no subscription and no `Want`.
 A node SHOULD send `BlockDone` to every peer that knows the block. The proposer
 SHOULD send `BlockDone` right after `HeaderMeta`, so no neighbour forwards the
 block's parts back to it. A repair round MAY ask a `BlockDone` peer for any part;
-a normal pull asks only announcers.
+a normal pull asks only announcers, or a nearby `BlockDone` peer under the
+experimental nearby rescue (section 7).
 
 A repeat returns `Disconnect` while the receiver retains the block's peer view.
 A `BlockDone` for an unknown or retired block follows section 3: the receiver
@@ -1165,7 +1166,9 @@ verified parts to the initial group at once. Every other peer becomes eligible
 at admission plus `advert_delay`, and then receives one `Have` of the parts it
 still lacks. At both times the node skips a part that the peer announced or
 sent, and a stripe or block the peer finished. Flagged `Have`s, `Have`s to the
-proposer, seeds, and repair are not paced.
+proposer, seeds, and repair are not paced. Under the experimental nearby
+rescue (section 7), the initial group takes the nearby peers first, nearest
+first, and fills its other slots by the rule above.
 
 An out-of-range index, a repeated index, or a bitmap whose length is not
 `ceil(stripes * n / 8)` returns `Disconnect` (close-16) while the receiver
@@ -1341,6 +1344,18 @@ including one the session has not yet sent, and the flagged pushes the
 announcer still owes. The announcer writes those pushes ahead of a later pull
 on the same data stream. Only a collecting block owes parts: a block that falls
 back drops its pending pulls and pushes.
+
+A node MAY run an experimental nearby rescue, which the
+`nearby_backup_pull_rtt_ms` setting enables. A peer whose RTT is at most that
+setting, at most 50 ms, is nearby. Before repair, the node MAY then also ask a
+nearby `BlockDone` peer other than the proposer for a missing source part. Once
+a stripe needs at most four more parts, the node MAY ask a nearby announcer or
+nearby `BlockDone` peer, never the proposer, for a missing source part whose
+flagged push from a peer more than 50 ms away is still pending. The part then
+stops counting as a pending push, and the push may still deliver it as a
+duplicate. Each such pull keeps held and pulled parts within `k` and spends
+the peer's room like any pull. The rescue asks only peers that hold the part,
+so the peer never answers with fewer parts than asked.
 
 One announcer's room serves every active block, so a stripe can fall short of
 `k` while another block holds that room. When a part, a released or ended

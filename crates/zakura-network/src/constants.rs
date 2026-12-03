@@ -141,14 +141,23 @@ pub const BLOCK_GOSSIP_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// The timeout for connections and handshakes when connecting to new peers.
 ///
-/// Outbound TCP connections must complete within this timeout,
-/// then the handshake messages get an additional `HANDSHAKE_TIMEOUT` to complete.
-/// (Inbound TCP accepts can't have a timeout, because they are handled by the OS.)
+/// An outbound connection's TCP connect and its handshake share this timeout.
+/// An inbound handshake gets all of it, since the OS completes the TCP accept.
 ///
 /// This timeout should remain small, because it helps stop slow peers getting
 /// into the peer set. This is particularly important for network-constrained
 /// nodes, and on testnet.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// How long before [`HANDSHAKE_TIMEOUT`] a legacy->Zakura upgrade's native
+/// hand-off gives up and keeps the legacy connection.
+///
+/// A QUIC dial that never completes, as when a firewall drops UDP, would
+/// otherwise run into the handshake timeout and lose the working TCP
+/// connection too. The margin covers the handshake's local steps after the
+/// fallback. The deadline it counts back from already includes an outbound
+/// TCP connect; see `HandshakeRequest::deadline`.
+pub const ZAKURA_UPGRADE_FALLBACK_MARGIN: Duration = Duration::from_millis(200);
 
 /// The maximum time difference for two address book changes to be considered concurrent.
 ///

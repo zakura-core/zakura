@@ -736,6 +736,11 @@ impl Transaction {
     }
 
     /// Get the raw lock time value.
+    ///
+    /// A v7 transaction without transparent inputs has no encoded lock time, which
+    /// [ZIP 248] takes to be 0, whatever its `lock_time` field holds.
+    ///
+    /// [ZIP 248]: https://zips.z.cash/zip-0248
     pub fn raw_lock_time(&self) -> u32 {
         let lock_time = match self {
             Transaction::V1 { lock_time, .. }
@@ -743,6 +748,7 @@ impl Transaction {
             | Transaction::V3 { lock_time, .. }
             | Transaction::V4 { lock_time, .. }
             | Transaction::V5 { lock_time, .. } => *lock_time,
+            Transaction::V7 { inputs, .. } if inputs.is_empty() => LockTime::unlocked(),
             Transaction::V6 { lock_time, .. } | Transaction::V7 { lock_time, .. } => *lock_time,
         };
         let mut lock_time_bytes = Vec::new();

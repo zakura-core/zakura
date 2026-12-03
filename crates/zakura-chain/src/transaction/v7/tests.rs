@@ -1,5 +1,5 @@
 //! Tests for v7 transactions: known answers, differential tests against
-//! `zcash_primitives`, decoding rejections, and coinbase accessors.
+//! `zcash_primitives`, decoding rejections, and coinbase and lock time accessors.
 
 mod agreement;
 mod coinbase;
@@ -14,9 +14,10 @@ use std::sync::Arc;
 
 use crate::{
     amount::Amount,
+    block,
     parameters::NetworkUpgrade,
     serialization::{SerializationError, ZcashDeserializeInto, ZcashSerialize},
-    transaction::{HashType, SigHasher, Transaction},
+    transaction::{HashType, LockTime, SigHasher, Transaction},
     transparent,
 };
 
@@ -345,3 +346,29 @@ fn transparent_envelope(outpoint: [u8; 36]) -> Envelope {
 
 /// A non-null previous output.
 const OUTPOINT: [u8; 36] = [7; 36];
+
+/// A v7 transaction reports the lock time it encodes: its `lock_time` field with
+/// transparent inputs, and 0 without them, even when the field was set directly.
+#[test]
+fn raw_lock_time_matches_the_encoding() {
+    let _init_guard = zakura_test::init();
+
+    let mut outputs_only = transparent_envelope(OUTPOINT);
+    drop_input(outputs_only.effect_mut(0));
+    outputs_only.auths.clear();
+
+    for (case, envelope, expected) in [
+        ("with inputs", transparent_envelope(OUTPOINT), 5),
+        ("without inputs", outputs_only, 0),
+    ] {
+        let mut tx = decode(&envelope.encode()).expect("a valid v7 transaction");
+        let Transaction::V7 { lock_time, .. } = &mut tx else {
+            unreachable!("the envelope is v7");
+        };
+        *lock_time = LockTime::Height(block::Height(5));
+
+        assert_eq!(tx.raw_lock_time(), expected, "{case}");
+        let round_trip = decode(&encode(&tx)).expect("the transaction re-encodes");
+        assert_eq!(round_trip.raw_lock_time(), expected, "{case}");
+    }
+}

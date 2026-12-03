@@ -404,7 +404,8 @@ fn rules_checked_twice_keep_their_errors() {
 
 /// This node's decoder keeps an Ironwood action's `rk` as bytes, but `zcash_primitives`
 /// rejects one that is not a valid point when the rule check converts the transaction.
-/// That depends only on the transaction, so it is rejected as invalid, not retried.
+/// That depends only on the transaction, so it is rejected as invalid, not retried, and
+/// with an error the mempool scores the peer for.
 #[test]
 fn ironwood_rk_that_is_not_a_point_is_invalid() {
     let _init_guard = zakura_test::init();
@@ -426,9 +427,9 @@ fn ironwood_rk_that_is_not_a_point_is_invalid() {
 
     let error = zip248::check_bundles_and_deltas(&tx, NetworkUpgrade::Nu7_1)
         .expect_err("zcash_primitives rejects the rk");
-    assert_eq!(
-        error,
-        TransactionError::UnsupportedByNetworkUpgrade(tx.version(), NetworkUpgrade::Nu7_1)
+    assert!(
+        matches!(error, TransactionError::V7RuleViolated(_)),
+        "{error:?}"
     );
     assert!(matches!(
         error.body_verification_class(),

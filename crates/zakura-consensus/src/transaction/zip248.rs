@@ -153,9 +153,11 @@ fn transaction_rules_hold(
             // `zcash_primitives` also checks, when decoding, that each Orchard and Ironwood
             // action's `rk` is a valid point, which this node's decoder leaves to signature
             // verification. Whether a transaction converts depends only on its bytes, so a
-            // failure is an invalid transaction, as it is for every earlier version.
-            RuleCheckError::Unrepresentable(_) => {
-                TransactionError::UnsupportedByNetworkUpgrade(tx.version(), network_upgrade)
+            // failure is a broken rule that scores the peer. The mempool ignores
+            // `UnsupportedByNetworkUpgrade`, so mapping to it would let a peer repeat the
+            // conversion's cost for free.
+            RuleCheckError::Unrepresentable(error) => {
+                TransactionError::V7RuleViolated(error.to_string())
             }
         })
 }

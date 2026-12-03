@@ -512,7 +512,7 @@ impl<E: Clone> Storage<E> {
     }
 
     /// Checks `tx` against the standardness rules with this storage's
-    /// data-carrier limit. See [`standardness`].
+    /// data-carrier limit and refused shielded pools. See [`standardness`].
     pub fn standardness(&self, tx: &VerifiedUnminedTx) -> Result<(), NonStandardTransactionError> {
         standardness(tx, self.max_datacarrier_bytes, &self.reject_shielded_pools)
     }

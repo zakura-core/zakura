@@ -1982,8 +1982,8 @@ impl StartCmd {
             }
         }
 
-        // Coinbases then pay the transparent receiver. An address that doesn't decode is
-        // left to the mining config's own checks.
+        // Coinbases then pay the transparent receiver. An address that doesn't decode starts
+        // the node without miner parameters, as it does without this setting.
         if config
             .mempool
             .reject_shielded_pools

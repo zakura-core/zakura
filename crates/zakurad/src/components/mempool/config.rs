@@ -72,14 +72,14 @@ pub struct Config {
     ///
     /// The node doesn't accept, relay or put in block templates a transaction with a bundle
     /// in a listed pool. It still accepts blocks that contain one, so this setting can't split
-    /// the node from the chain. It keeps those transactions out of blocks only if the miners
-    /// that make most blocks set it too.
+    /// the node from the chain. Miners without the setting can still put those transactions in
+    /// blocks.
     ///
     /// Listing `ironwood` also makes the coinbases this node builds pay the miner address's
     /// transparent receiver instead of its Ironwood one. Startup fails if the address has no
     /// transparent receiver.
     ///
-    /// Written only when set, so configs from this version stay readable by older zakurad.
+    /// Written only when set, so a config that leaves it unset stays readable by older zakurad.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub reject_shielded_pools: Vec<ShieldedPool>,
 }

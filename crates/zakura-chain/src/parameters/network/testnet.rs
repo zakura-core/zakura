@@ -1401,7 +1401,8 @@ pub struct RegtestParameters {
     /// rules. Off by default, and only a Regtest chain can set it: the format is not
     /// deployed on any public network, so a height here is a local test decision rather
     /// than a network upgrade. It must be at or after NU7.1, since only a v7 transaction
-    /// can create or spend a post-quantum output. The node reads it from
+    /// can create or spend a post-quantum output, and so needs a build that has an NU7.1
+    /// consensus branch ID. The node reads it from
     /// `network.params.pq_activation_height` in its configuration file, and refuses it
     /// unless the binary was built with the `pq` feature.
     pub pq_activation_height: Option<Height>,
@@ -1607,6 +1608,9 @@ impl Parameters {
         check_derived_nsm_seed_schedule(&Network::new_configured_testnet(parameters.clone()))?;
         check_checkpoint_coverage(&Network::new_configured_testnet(parameters.clone()))?;
         if let Some(pq_activation_height) = pq_activation_height {
+            if !crate::parameters::network_upgrade::NU7_1_HAS_BRANCH_ID {
+                return Err(ParametersBuilderError::PqWithoutNu7_1BranchId);
+            }
             let nu7_1_activation_height = NetworkUpgrade::Nu7_1
                 .activation_height(&Network::new_configured_testnet(parameters.clone()));
             if nu7_1_activation_height.is_none_or(|nu7_1| pq_activation_height < nu7_1) {

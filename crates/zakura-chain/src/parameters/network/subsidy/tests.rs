@@ -2,10 +2,6 @@
 
 use super::*;
 
-/// Mainnet's NU7 height, where these NU7 reissuance vectors apply.
-const MAINNET_NU7: crate::block::Height =
-    crate::parameters::constants::activation_heights::mainnet::NU7;
-
 proptest::proptest! {
     #[test]
     fn max_money_reissuance_matches_wide_integer_oracle(balance in 0i64..=MAX_MONEY) {
@@ -13,7 +9,7 @@ proptest::proptest! {
         for balance in [0, 1, MAX_MONEY - 1, MAX_MONEY, balance] {
             let product = u128::try_from(balance).unwrap() * 1_375;
             let expected = product / 10_000_000_000 + u128::from(!product.is_multiple_of(10_000_000_000));
-            let actual = reissuance_bonus(Amount::try_from(balance).unwrap(), &Network::Mainnet, MAINNET_NU7).unwrap();
+            let actual = reissuance_bonus(Amount::try_from(balance).unwrap(), &Network::Mainnet).unwrap();
             proptest::prop_assert_eq!(u128::try_from(i64::from(actual)).unwrap(), expected);
             proptest::prop_assert!(i64::from(actual) <= balance);
         }
@@ -48,164 +44,7 @@ fn reissuance_fraction_matches_zebra_nu7_intervals() {
         (custom_network(840_000), 1_375),
         (custom_network(1_155_280_000), 1),
     ] {
-        assert_eq!(
-            block_subsidy_fraction_numerator(&network, Height::MAX),
-            Ok(expected)
-        );
-    }
-}
-
-/// Returns a network with Mainnet's halving interval, NU7 at 1 and NU7.1 at `nu7_1`.
-fn nu7_1_network(
-    interval: i64,
-    nu7_1: u32,
-) -> Result<Network, crate::parameters::network::error::ParametersBuilderError> {
-    use crate::parameters::testnet::{ConfiguredActivationHeights, Parameters};
-
-    Parameters::build()
-        .with_halving_interval(interval)?
-        .with_slow_start_interval(Height(0))
-        .with_activation_heights(ConfiguredActivationHeights {
-            nu7: Some(1),
-            nu7_1: Some(nu7_1),
-            ..Default::default()
-        })?
-        .clear_funding_streams()
-        .to_network()
-}
-
-/// ZIP 223 lowers the reissuance fraction from 1,375 to 1,100 at NU7.1, so the
-/// fraction reissued per day stays the same: 3,456 blocks of 1,375 equal 4,320
-/// blocks of 1,100.
-#[test]
-fn reissuance_fraction_changes_at_nu7_1() {
-    const NU7_1: u32 = 100;
-    let network = nu7_1_network(840_000, NU7_1).unwrap();
-    let balance = Amount::try_from(1_000_000_000_000_i64).unwrap();
-
-    for (height, numerator, bonus) in [
-        (NU7_1 - 1, BLOCK_SUBSIDY_FRACTION_NUMERATOR, 137_500),
-        (NU7_1, POST_NU7_1_BLOCK_SUBSIDY_FRACTION_NUMERATOR, 110_000),
-        (
-            NU7_1 + 1,
-            POST_NU7_1_BLOCK_SUBSIDY_FRACTION_NUMERATOR,
-            110_000,
-        ),
-    ] {
-        let height = Height(height);
-        assert_eq!(
-            block_subsidy_fraction_numerator(&network, height),
-            Ok(numerator)
-        );
-        assert_eq!(
-            i64::from(reissuance_bonus(balance, &network, height).unwrap()),
-            bonus
-        );
-    }
-
-    // This interval leaves NU7 a fraction of 1, which NU7.1's longer interval rounds to 0.
-    assert!(matches!(
-        nu7_1_network(1_155_280_000, NU7_1),
-        Err(crate::parameters::network::error::ParametersBuilderError::InvalidReissuanceFraction)
-    ));
-}
-
-/// Returns whether the reference NSM subsidy at `height` is below the scheduled
-/// subsidy, computed directly from the reserve, fraction and subsidy there.
-fn reference_below_subsidy(network: &Network, height: Height) -> bool {
-    let parent = height.previous().unwrap();
-    let reserve =
-        u128::try_from(MAX_MONEY).unwrap() - scheduled_issuance_zatoshis(parent, network).unwrap();
-    let reference = (reserve * block_subsidy_fraction_numerator(network, height).unwrap())
-        .div_ceil(BLOCK_SUBSIDY_FRACTION_DENOMINATOR);
-    reference < amount_to_u128(halving_block_subsidy(height, network).unwrap())
-}
-
-/// Checks that `crossing` is the first crossing after `after`: the reference
-/// subsidy is below the scheduled subsidy there, and not one block earlier.
-fn assert_first_crossing(network: &Network, crossing: Height, after: Height) {
-    assert!(crossing > after);
-    assert!(reference_below_subsidy(network, crossing));
-    assert!(!reference_below_subsidy(
-        network,
-        crossing.previous().unwrap()
-    ));
-}
-
-/// From NU7.1, the trigger uses ZIP 223's 20 second subsidy and fraction. With
-/// NU7 and NU7.1 both at height 1, the 1,100 fraction gives 22,409,143. NU7's
-/// 1,375 would give 24,227,324.
-#[test]
-fn reissuance_trigger_uses_the_nu7_1_fraction_from_nu7_1() {
-    let network = nu7_1_network(840_000, 1).unwrap();
-    let crossing = nsm_reissuance_crossing_height(&network).unwrap().unwrap();
-    assert_eq!(crossing, Height(22_409_143));
-    assert_first_crossing(&network, crossing, Height(1));
-}
-
-/// NU7.1 inside the third halving era splits the search, as it would on Testnet,
-/// whose third halving is past but whose reissuance hasn't started. A crossing
-/// before NU7.1 stays where NU7's rules put it.
-#[test]
-fn reissuance_trigger_splits_at_nu7_1_inside_the_third_halving_era() {
-    let nu7_only = custom_network(840_000);
-    let third_halving = height_for_halving(NSM_REISSUANCE_START_HALVING, &nu7_only).unwrap();
-    let nu7_crossing = nsm_reissuance_crossing_height(&nu7_only).unwrap().unwrap();
-
-    let nu7_1 = third_halving.0 + (nu7_crossing.0 - third_halving.0) / 2;
-    let network = nu7_1_network(840_000, nu7_1).unwrap();
-    assert_eq!(
-        height_for_halving(NSM_REISSUANCE_START_HALVING, &network),
-        Some(third_halving)
-    );
-    let crossing = nsm_reissuance_crossing_height(&network).unwrap().unwrap();
-    assert_ne!(crossing, nu7_crossing);
-    assert_first_crossing(&network, crossing, Height(nu7_1));
-
-    let late = nu7_1_network(840_000, nu7_crossing.0 + 1_000).unwrap();
-    assert_eq!(
-        nsm_reissuance_crossing_height(&late).unwrap(),
-        Some(nu7_crossing)
-    );
-}
-
-/// Pins the crossing at heights an independent per-block oracle computed, with
-/// NU7.1 before the third halving on Mainnet's heights and inside the third
-/// halving era on Testnet's.
-#[test]
-fn reissuance_trigger_matches_oracle_heights() {
-    use crate::parameters::testnet::{ConfiguredActivationHeights, Parameters};
-
-    for (name, base, nu7_1, before_third_halving, expected) in [
-        ("Mainnet", Network::Mainnet, 4_000_000, true, 10_174_579),
-        (
-            "Testnet",
-            Network::new_default_testnet(),
-            5_000_000,
-            false,
-            7_881_527,
-        ),
-    ] {
-        let mut activation_heights = ConfiguredActivationHeights::from(&base.activation_list());
-        activation_heights.nu7_1 = Some(nu7_1);
-        let network = Parameters::build()
-            .with_activation_heights(activation_heights)
-            .unwrap()
-            .clear_funding_streams()
-            .to_network()
-            .unwrap();
-
-        let third_halving = height_for_halving(NSM_REISSUANCE_START_HALVING, &network).unwrap();
-        assert_eq!(
-            Height(nu7_1) < third_halving,
-            before_third_halving,
-            "NU7.1 placement on {name}'s heights",
-        );
-        assert_eq!(
-            nsm_reissuance_crossing_height(&network),
-            Ok(Some(Height(expected))),
-            "crossing on {name}'s heights with NU7.1 at {nu7_1}",
-        );
+        assert_eq!(block_subsidy_fraction_numerator(&network), Ok(expected));
     }
 }
 
@@ -222,16 +61,14 @@ fn custom_reissuance_rounds_up_and_preserves_the_halving_interval() {
     ] {
         let product = i128::from(balance) * 8_022_777;
         let expected = (product + 9_999_999_999) / 10_000_000_000;
-        let bonus =
-            reissuance_bonus(Amount::try_from(balance).unwrap(), &network, Height::MAX).unwrap();
+        let bonus = reissuance_bonus(Amount::try_from(balance).unwrap(), &network).unwrap();
         assert_eq!(i128::from(i64::from(bonus)), expected);
         assert!(i64::from(bonus) <= balance);
     }
     let initial = Amount::try_from(10_000_000_000i64).unwrap();
     let mut remaining = initial;
     for _ in 0..864 {
-        remaining =
-            (remaining - reissuance_bonus(remaining, &network, Height::MAX).unwrap()).unwrap();
+        remaining = (remaining - reissuance_bonus(remaining, &network).unwrap()).unwrap();
     }
     assert!(i64::from(remaining).abs_diff(5_000_000_000) < 2_000_000);
 }
@@ -275,7 +112,7 @@ fn nu7_rejects_an_interval_that_rounds_the_fraction_to_zero() {
     // The legacy schedule still supports this interval without NU7.
     let network = builder.clone().to_network().unwrap();
     assert_eq!(
-        block_subsidy_fraction_numerator(&network, Height::MAX),
+        block_subsidy_fraction_numerator(&network),
         Err(SubsidyError::InvalidReissuanceFraction)
     );
     assert!(builder
@@ -311,7 +148,7 @@ fn mixed_network_height_194_reward_matches_zebra() {
     // The October 20 mixed-network run shared this parent balance at height 193.
     let balance = Amount::try_from(1_000_001_818_000i64).unwrap();
     assert_eq!(
-        i64::from(reissuance_bonus(balance, &network, Height::MAX).unwrap()),
+        i64::from(reissuance_bonus(balance, &network).unwrap()),
         802_279_159
     );
     assert_eq!(
@@ -333,7 +170,7 @@ proptest::proptest! {
         let network = custom_network(interval);
         let numerator = 6_931_680_000i128 / (i128::from(interval) * 6);
         let expected = (i128::from(balance) * numerator + 9_999_999_999) / 10_000_000_000;
-        let actual = reissuance_bonus(Amount::try_from(balance).unwrap(), &network, Height::MAX).unwrap();
+        let actual = reissuance_bonus(Amount::try_from(balance).unwrap(), &network).unwrap();
         proptest::prop_assert_eq!(i128::from(i64::from(actual)), expected);
         proptest::prop_assert!(i64::from(actual) <= balance);
         proptest::prop_assert!(balance == 0 || i64::from(actual) > 0);

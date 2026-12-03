@@ -533,11 +533,13 @@ where
         let selected_chain = self.selected_chain.clone();
         Box::pin(async move {
             let hash = header.hash();
+            let started = tokio::time::Instant::now();
             // Coalesce by hash with header sync: a header already retained on
             // the selected chain or a retained fork is admitted as known.
             if let Ok(Some(lease)) = read_validation_lease(read_state.clone(), hash).await {
                 return Ok(already_known(&lease));
             }
+            let known_read_at = tokio::time::Instant::now();
 
             let parent_hash = header.previous_block_hash;
             let parent_lease = match read_validation_lease(read_state.clone(), parent_hash).await {
@@ -552,6 +554,7 @@ where
                 }
             };
             let parent_frontier = parent_lease.parent();
+            let parent_read_at = tokio::time::Instant::now();
 
             let request = {
                 let selected = selected_chain.borrow();
@@ -589,6 +592,7 @@ where
                         return Ok(port::ExactHeaderAdmission::target_failure(&error));
                     }
                 };
+            let prepared_at = tokio::time::Instant::now();
 
             match apply_header_target(
                 state,
@@ -605,6 +609,13 @@ where
                         tracing::debug!(target: "bpv1_stage", block_id = %hash, ?receipt,
                             "exact_header_apply_stalled");
                     }
+                    // Each stage's wall time, so a slow admission names its stage.
+                    tracing::debug!(target: "bpv1_stage", block_id = %hash,
+                        known_read = ?known_read_at.duration_since(started),
+                        parent_read = ?parent_read_at.duration_since(known_read_at),
+                        prepare = ?prepared_at.duration_since(parent_read_at),
+                        apply = ?prepared_at.elapsed(),
+                        "exact_header_stages");
                     Ok(port::ExactHeaderAdmission::applied(outcome, height))
                 }
                 Err(error) => match port::ExactHeaderAdmission::target_failure(&error) {
@@ -1181,14 +1192,14 @@ where
                     lease.walked,
                 ))),
             ),
-            zakura_state::RetainedPathLeaseOutcome::TargetNotRetained => {
-                Ok(port::AcquirePathReply::TargetNotRetained)
+            zakura_state::RetainedPathLeaseOutcome::TargetNotRetained { walked } => {
+                Ok(port::AcquirePathReply::TargetNotRetained { walked })
             }
-            zakura_state::RetainedPathLeaseOutcome::NoLocatorIntersection => {
-                Ok(port::AcquirePathReply::NoLocatorIntersection)
+            zakura_state::RetainedPathLeaseOutcome::NoLocatorIntersection { walked } => {
+                Ok(port::AcquirePathReply::NoLocatorIntersection { walked })
             }
-            zakura_state::RetainedPathLeaseOutcome::HistoryPruned => {
-                Ok(port::AcquirePathReply::HistoryPruned)
+            zakura_state::RetainedPathLeaseOutcome::HistoryPruned { walked } => {
+                Ok(port::AcquirePathReply::HistoryPruned { walked })
             }
             zakura_state::RetainedPathLeaseOutcome::Busy => Ok(port::AcquirePathReply::Busy),
             zakura_state::RetainedPathLeaseOutcome::CapacityBusy(signal) => {

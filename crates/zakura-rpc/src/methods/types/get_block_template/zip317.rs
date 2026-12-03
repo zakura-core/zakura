@@ -10,7 +10,10 @@
 use zakura_chain::{
     amount::{self, Amount},
     block::{Height, MAX_BLOCK_BYTES},
-    parameters::{Network, NetworkUpgrade},
+    parameters::{
+        Network, NetworkUpgrade, GLOBAL_SHIELDED_BUDGET, ORCHARD_PROTOCOL_BLOCK_ACTION_LIMIT,
+        SAPLING_BLOCK_IO_LIMIT, SPROUT_BLOCK_JOINSPLIT_LIMIT,
+    },
     serialization::{CompactSizeMessage, TrustedPreallocate, ZcashSerialize},
     transaction::{
         self, zip317::BLOCK_UNPAID_ACTION_LIMIT, ShieldedActionCounts, VerifiedUnminedTx,
@@ -166,7 +169,7 @@ impl BlockTemplateLimits {
         height: Height,
         coinbase: ShieldedActionCounts,
     ) -> RemainingShieldedLimits {
-        let Some(limits) = NetworkUpgrade::shielded_block_limits(network, height) else {
+        if !NetworkUpgrade::is_nu7_active(network, height) {
             return RemainingShieldedLimits {
                 orchard_actions: u32::MAX,
                 ironwood_actions: u32::MAX,
@@ -174,27 +177,22 @@ impl BlockTemplateLimits {
                 sprout_joinsplits: u32::MAX,
                 cost: u32::MAX,
             };
-        };
+        }
 
         RemainingShieldedLimits {
-            orchard_actions: limits
-                .orchard_protocol_actions
+            orchard_actions: ORCHARD_PROTOCOL_BLOCK_ACTION_LIMIT
                 .checked_sub(coinbase.orchard_actions)
                 .expect("a generated coinbase satisfies the Orchard action limit"),
-            ironwood_actions: limits
-                .orchard_protocol_actions
+            ironwood_actions: ORCHARD_PROTOCOL_BLOCK_ACTION_LIMIT
                 .checked_sub(coinbase.ironwood_actions)
                 .expect("a generated coinbase satisfies the Ironwood action limit"),
-            sapling_ios: limits
-                .sapling_ios
+            sapling_ios: SAPLING_BLOCK_IO_LIMIT
                 .checked_sub(coinbase.sapling_ios)
                 .expect("a generated coinbase satisfies the Sapling I/O limit"),
-            sprout_joinsplits: limits
-                .sprout_joinsplits
+            sprout_joinsplits: SPROUT_BLOCK_JOINSPLIT_LIMIT
                 .checked_sub(coinbase.sprout_joinsplits)
                 .expect("a generated coinbase satisfies the Sprout JoinSplit limit"),
-            cost: limits
-                .global_shielded_budget
+            cost: GLOBAL_SHIELDED_BUDGET
                 .checked_sub(coinbase.cost())
                 .expect("a generated coinbase satisfies the global shielded budget"),
         }

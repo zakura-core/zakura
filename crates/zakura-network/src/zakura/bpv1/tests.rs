@@ -19,6 +19,7 @@ use zakura_chain::{
 use zakura_quic::{NodeId, NodeSecretKey};
 
 use super::{
+    commitment::template_paths,
     test_support::{build_v6_coinbase, build_v6_tx, node_id, regtest_nu7},
     wire::{HAVE_BITMAP_MAX_BYTES, HAVE_FLAG_BITMAP},
     *,
@@ -387,6 +388,35 @@ fn large_coinbase_keeps_the_fast_path() {
     committed
         .verify(binding)
         .expect("a large coinbase verifies");
+}
+
+/// A template's Merkle paths hold for every coinbase: they equal the paths
+/// built from the solved block, whichever coinbase it carries.
+#[test]
+fn template_paths_match_coinbase_paths_for_every_coinbase() {
+    let height = Height(12);
+    for tx_count in [1usize, 2, 3, 5, 19, 64] {
+        let after_coinbase: Vec<_> = (1..tx_count)
+            .map(|tag| Arc::new(build_v6_tx(height, u8::try_from(tag).unwrap())))
+            .collect();
+        let ids: Vec<_> = after_coinbase.iter().map(|tx| tx.unmined_id()).collect();
+        let expected = template_paths(&ids);
+        for (script, value) in [([0x51].as_slice(), 1_000), ([0x52, 0x53].as_slice(), 7)] {
+            let coinbase = build_v6_coinbase(height, script, value, vec![], &[]);
+            let mut transactions = vec![Arc::new(coinbase)];
+            transactions.extend(after_coinbase.iter().cloned());
+            let block = Block {
+                header: Arc::clone(&zakura_chain::block::genesis::regtest_genesis_block().header),
+                transactions,
+            };
+            let paths = coinbase_paths(&block).expect("the block has a coinbase");
+            assert_eq!(
+                (paths.txid_siblings, paths.auth_siblings),
+                expected,
+                "{tx_count} transactions"
+            );
+        }
+    }
 }
 
 #[test]
@@ -863,6 +893,25 @@ fn fifo_queue_cancels_only_the_named_holder_push() {
 fn bpv1_layout_passes_frame_suite_and_matches_family() {
     check_frame_filter(&BPV1_STREAMS);
     check_layout_carries_family::<Bpv1Message>(&BPV1_STREAMS);
+}
+
+/// The control stream outranks the data stream (spec: "The control stream
+/// MUST have higher write priority than the data stream"), and a block in
+/// flight outranks header sync, block sync and tx relay on one connection.
+#[test]
+fn bpv1_streams_outrank_the_other_services() {
+    use crate::zakura::{
+        block_sync::BLOCK_SYNC_SERVICE_STREAMS, header_sync::v9::CommonMessage,
+        tx_relay::wire::TX_RELAY_STREAMS,
+    };
+    let [control, data] = BPV1_STREAMS;
+    assert!(control.priority > data.priority);
+    let header_sync = CommonMessage::LAYOUT[0].priority;
+    assert!(data.priority > header_sync);
+    for bulk in BLOCK_SYNC_SERVICE_STREAMS.iter().chain(&TX_RELAY_STREAMS) {
+        assert!(header_sync > bulk.priority, "kind {}", bulk.kind);
+        assert_eq!(bulk.priority, 0);
+    }
 }
 
 proptest! {

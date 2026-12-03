@@ -1588,7 +1588,7 @@ where
                         proposer.as_ref(),
                         chain_info.chain_history_root,
                         height,
-                        std::iter::empty(),
+                        &[],
                     )
                 });
                 bpv1_commitment == precomputed.bpv1_commitment
@@ -1994,8 +1994,15 @@ where
             Err(response) => return Ok(response.into()),
         };
         // Block gossip sizes its advert fan-out from this. Sizing walks every transaction, so it
-        // runs only after the reservation rejects duplicate and over-capacity submissions.
-        let size = block.zcash_serialized_size();
+        // runs only after the reservation rejects duplicate and over-capacity submissions. A
+        // server template's serialized transactions already give their length.
+        let size = match &server_transaction_bytes {
+            Some(transactions) => block
+                .header
+                .zcash_serialized_size()
+                .saturating_add(transactions.len()),
+            None => block.zcash_serialized_size(),
+        };
         let lifecycle = submission_lifecycle::Submission {
             block,
             hash: block_hash,

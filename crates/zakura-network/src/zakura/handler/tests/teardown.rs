@@ -315,7 +315,6 @@ impl HoldingNode {
             owners: usage.owners,
             raw_bytes: usage.raw_bytes(),
             output_bytes: usage.output_bytes(),
-            compat_bytes: usage.compat_response_bytes,
             permits: [
                 handler.pending_handshakes.available_permits(),
                 handler.inbound_handshakes.available_permits(),
@@ -361,7 +360,6 @@ struct TransportLevel {
     owners: OwnerCounts,
     raw_bytes: u64,
     output_bytes: u64,
-    compat_bytes: u64,
     /// Available handshake and inbound handshake permits.
     permits: [usize; 2],
 }

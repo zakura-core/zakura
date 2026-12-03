@@ -13,7 +13,7 @@ pub use service_session::{replay_service_session_bytes, ServiceSessionReplaySumm
 use std::{
     collections::BTreeMap,
     future,
-    io::{Cursor, Read},
+    io::Read,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     path::PathBuf,
     sync::Arc,
@@ -26,12 +26,8 @@ use futures::{future::BoxFuture, stream::FuturesUnordered, FutureExt as _, Strea
 use rand_10::Rng;
 use thiserror::Error;
 use zakura_chain::{
-    block::{self, Block, CountedHeader},
+    block,
     parameters::{Network, NetworkKind},
-    serialization::{
-        CompactSizeMessage, ZcashDeserialize, MAX_HEADERS_PER_MESSAGE, MAX_PROTOCOL_MESSAGE_LEN,
-    },
-    transaction::Transaction,
 };
 use zakura_node_services::task::{erased, spawn_erased_named};
 use zakura_quic::{
@@ -54,7 +50,6 @@ use self::trace::ZakuraConnTrace;
 use super::discovery::{
     self, native_dial_supervised, spawn_native_bootstrap_dialer, RedialEnd, RedialPolicy,
 };
-use super::legacy_gossip::LegacyResponseItem;
 use super::peer_memory::{
     budget_admitted_connections, budgeted_max_connections, budgeted_quic_bytes, ConnectionMemory,
     PeerMemoryBudgetError, DEFAULT_ZAKURA_PEER_MEMORY_BUDGET_BYTES,
@@ -64,44 +59,36 @@ use super::regulation::{parks_on_exhaustion, CadenceBuckets, CadenceCharge, Prec
 use super::trace::{reject_reason_label, ZakuraTrace};
 use super::transport::{
     check_reactor_shares, frame_wire_bytes, sim_arg, sim_chain, transport_observe,
-    worker_framed_channel, AdmittedFrame, CloseOutcome, CloseRow, CompatResponseGrant,
-    ConnectionPlaces, ConnectionResources, FrameGate, FrameGrant, FramedWorkerRecv,
-    HandshakeCounts, HeldPlaces, IpAdmission, MovedNodeIds, NeutralCause, NodeResources,
-    OrderedStreamFailure, OrderedStreamFailureCause, OwnerBound, OwnerGuard, OwnerPhase,
-    ProvenNode, ReactorBudget, ReactorShares, RegisteredPeers, ResourceEnvelope, SessionLayout,
-    SlotClass, SlotRefusal, StreamResources, TransportLimits, COMPAT_EXCHANGE_BUDGET,
-    COMPAT_RESPONSE_MAX_AGGREGATE_BYTES,
+    worker_framed_channel, AdmittedFrame, CloseOutcome, CloseRow, ConnectionPlaces,
+    ConnectionResources, FrameGate, FrameGrant, FramedWorkerRecv, HandshakeCounts, HeldPlaces,
+    IpAdmission, MovedNodeIds, NeutralCause, NodeResources, OrderedStreamFailure,
+    OrderedStreamFailureCause, OwnerBound, OwnerGuard, OwnerPhase, ProvenNode, ReactorBudget,
+    ReactorShares, RegisteredPeers, ResourceEnvelope, SessionLayout, SlotClass, SlotRefusal,
+    StreamResources, TransportLimits, RESPONSE_MAX_AGGREGATE_BYTES,
 };
 #[cfg(any(test, feature = "zakura-testkit"))]
 use crate::zakura::drive_header_sync_actions;
 #[cfg(any(test, feature = "zakura-testkit"))]
 use crate::zakura::HeaderSyncAction;
-use crate::{
-    constants::MAX_FIND_BLOCKS_RESPONSE_HASHES, peer_registry::PeerRegistry, BoxError, Config,
-    MAX_TX_INV_IN_SENT_MESSAGE,
+use crate::zakura::{
+    admission_host, canonical_ip, frame_cap_carries_payload, spawn_block_sync_reactor,
+    spawn_header_sync_reactor, supported_p2p_v2_alpns, zakura_protocol_for_alpn,
+    AuthenticatedPeerRegistration, BlockSyncAction, BlockSyncFrontiers, BlockSyncHandle,
+    BlockSyncService, BlockSyncStartup, BoxRunFuture, Clock, CloseCause, Frame, FrameFilter,
+    FrameRejection, FramedRecv, FramedSend, FullStateFrontiers, HeaderSyncPassthroughService,
+    HeaderSyncService, HeaderSyncStartup, InboundReader, MessageRule, Peer, RealClock, Service,
+    ServicePeerDirection, ServiceRegistry, ServiceStream, SessionDemand, SessionStep, SinkReject,
+    Stream, StreamMode, StreamPrelude, StreamQueueDepths, StreamWritePolicy, ZakuraAcceptedLimits,
+    ZakuraBlockSyncConfig, ZakuraConnId, ZakuraControlAck, ZakuraControlHello, ZakuraControlRole,
+    ZakuraControlValidation, ZakuraHandshakeConfig, ZakuraHandshakePath, ZakuraHeaderSyncConfig,
+    ZakuraInitialLimits, ZakuraLimits, ZakuraPeerId, ZakuraPeerSupervisor, ZakuraProtocolError,
+    ZakuraRejectReason, ZakuraServiceId, ZakuraUpgradeDialStart, ZakuraValidationError,
+    CONTROL_ACK_MAGIC, CONTROL_HELLO_MAGIC, CONTROL_VERSION, FRAME_HEADER_BYTES,
+    MAX_CONTROL_PAYLOAD_BYTES, STREAM_PRELUDE_MAGIC, TRANSCRIPT_HASH_BYTES, ZAKURA_CAP_HEADER_SYNC,
+    ZAKURA_HEADER_SYNC_STREAM_VERSION, ZAKURA_REGULATED_BLOCK_SYNC_STREAM_VERSION,
+    ZAKURA_STREAM_BLOCK_SYNC, ZAKURA_STREAM_HEADER_SYNC,
 };
-use crate::{
-    protocol::external::InventoryHash,
-    zakura::{
-        admission_host, canonical_ip, frame_cap_carries_payload, spawn_block_sync_reactor,
-        spawn_header_sync_reactor, supported_p2p_v2_alpns, zakura_protocol_for_alpn,
-        AuthenticatedPeerRegistration, BlockSyncAction, BlockSyncFrontiers, BlockSyncHandle,
-        BlockSyncService, BlockSyncStartup, BoxRunFuture, Clock, CloseCause, Frame, FrameFilter,
-        FrameRejection, FramedRecv, FramedSend, FullStateFrontiers, HeaderSyncPassthroughService,
-        HeaderSyncService, HeaderSyncStartup, InboundReader, MessageRule, Peer, RealClock, Service,
-        ServicePeerDirection, ServiceRegistry, ServiceStream, SessionDemand, SessionStep,
-        SinkReject, Stream, StreamMode, StreamPrelude, StreamQueueDepths, StreamWritePolicy,
-        ZakuraAcceptedLimits, ZakuraBlockSyncConfig, ZakuraConnId, ZakuraControlAck,
-        ZakuraControlHello, ZakuraControlRole, ZakuraControlValidation, ZakuraHandshakeConfig,
-        ZakuraHandshakePath, ZakuraHeaderSyncConfig, ZakuraInitialLimits, ZakuraLimits,
-        ZakuraPeerId, ZakuraPeerSupervisor, ZakuraProtocolError, ZakuraRejectReason,
-        ZakuraServiceId, ZakuraUpgradeDialStart, ZakuraValidationError, CONTROL_ACK_MAGIC,
-        CONTROL_HELLO_MAGIC, CONTROL_VERSION, FRAME_HEADER_BYTES, MAX_CONTROL_PAYLOAD_BYTES,
-        STREAM_PRELUDE_MAGIC, TRANSCRIPT_HASH_BYTES, ZAKURA_CAP_HEADER_SYNC,
-        ZAKURA_HEADER_SYNC_STREAM_VERSION, ZAKURA_REGULATED_BLOCK_SYNC_STREAM_VERSION,
-        ZAKURA_STREAM_BLOCK_SYNC, ZAKURA_STREAM_HEADER_SYNC,
-    },
-};
+use crate::{peer_registry::PeerRegistry, BoxError, Config};
 
 // A legacy upgrade hand-off dials at most `MAX_IROH_DIRECT_ADDRESSES`, so the
 // QUIC dial reserve that fits one discovery record fits one hand-off too (see
@@ -229,72 +216,11 @@ const STREAM_WORKER_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 #[cfg(not(zakura_sim))]
 const TRANSPORT_USAGE_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 const OUTBOUND_STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
-const OUTBOUND_REQUEST_RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
-// Mirrors the legacy gossip compatibility protocol. Compile-time assertions
-// below keep this transport-side budget validator pinned to the codec constants.
-const LEGACY_GOSSIP_STREAM_KIND: u16 = 2;
-const LEGACY_REQUEST_STREAM_KIND: u16 = 3;
 const DISCOVERY_STREAM_KIND: u16 = 4;
 const HEADER_SYNC_STREAM_KIND: u16 = ZAKURA_STREAM_HEADER_SYNC;
-const LEGACY_REQUEST_BLOCKS_BY_HASH: u16 = 3;
-const LEGACY_REQUEST_TRANSACTIONS_BY_ID: u16 = 4;
-const LEGACY_RESPONSE_BLOCK: u16 = 5;
-const LEGACY_RESPONSE_TRANSACTION: u16 = 6;
-const LEGACY_RESPONSE_MISSING_BLOCKS: u16 = 7;
-const LEGACY_RESPONSE_MISSING_TRANSACTIONS: u16 = 8;
-const LEGACY_REQUEST_FIND_BLOCKS: u16 = 9;
-const LEGACY_REQUEST_FIND_HEADERS: u16 = 10;
-const LEGACY_REQUEST_MEMPOOL_TRANSACTION_IDS: u16 = 11;
-const LEGACY_REQUEST_PING: u16 = 12;
-const LEGACY_REQUEST_PUSH_TRANSACTION: u16 = 13;
-const LEGACY_RESPONSE_BLOCK_HASHES: u16 = 14;
-const LEGACY_RESPONSE_BLOCK_HEADERS: u16 = 15;
-const LEGACY_RESPONSE_TRANSACTION_IDS: u16 = 16;
-const LEGACY_RESPONSE_PONG: u16 = 17;
-const LEGACY_RESPONSE_NIL: u16 = 18;
-const LEGACY_RESPONSE_REQUEST_ID_BYTES: usize = 8;
-const LEGACY_RESPONSE_CHUNK_HEADER_BYTES: usize = LEGACY_RESPONSE_REQUEST_ID_BYTES + 1;
-const LEGACY_COMPACT_SIZE_PREFIX_BYTES: usize = 9;
-const LEGACY_BLOCK_HASH_BYTES: usize = 32;
-/// A witnessed transaction's inventory entry: a type code and two 32-byte hashes.
-const LEGACY_WTX_INVENTORY_BYTES: usize = 68;
-const _: () = assert!(LEGACY_GOSSIP_STREAM_KIND == super::legacy_gossip::ZAKURA_STREAM_GOSSIP);
-const _: () =
-    assert!(LEGACY_REQUEST_STREAM_KIND == super::legacy_gossip::ZAKURA_STREAM_LEGACY_REQUESTS);
 const _: () = assert!(DISCOVERY_STREAM_KIND == super::discovery::ZAKURA_STREAM_DISCOVERY);
 const _: () = assert!(HEADER_SYNC_STREAM_KIND == super::header_sync::ZAKURA_STREAM_HEADER_SYNC);
 const _: () = assert!(ZAKURA_HEADER_SYNC_STREAM_VERSION == 9);
-const _: () =
-    assert!(LEGACY_REQUEST_BLOCKS_BY_HASH == super::legacy_gossip::MSG_REQUEST_BLOCKS_BY_HASH);
-const _: () = assert!(
-    LEGACY_REQUEST_TRANSACTIONS_BY_ID == super::legacy_gossip::MSG_REQUEST_TRANSACTIONS_BY_ID
-);
-const _: () = assert!(LEGACY_RESPONSE_BLOCK == super::legacy_gossip::MSG_RESPONSE_BLOCK);
-const _: () =
-    assert!(LEGACY_RESPONSE_TRANSACTION == super::legacy_gossip::MSG_RESPONSE_TRANSACTION);
-const _: () =
-    assert!(LEGACY_RESPONSE_MISSING_BLOCKS == super::legacy_gossip::MSG_RESPONSE_MISSING_BLOCKS);
-const _: () = assert!(
-    LEGACY_RESPONSE_MISSING_TRANSACTIONS == super::legacy_gossip::MSG_RESPONSE_MISSING_TRANSACTIONS
-);
-const _: () = assert!(LEGACY_REQUEST_FIND_BLOCKS == super::legacy_gossip::MSG_REQUEST_FIND_BLOCKS);
-const _: () =
-    assert!(LEGACY_REQUEST_FIND_HEADERS == super::legacy_gossip::MSG_REQUEST_FIND_HEADERS);
-const _: () = assert!(
-    LEGACY_REQUEST_MEMPOOL_TRANSACTION_IDS
-        == super::legacy_gossip::MSG_REQUEST_MEMPOOL_TRANSACTION_IDS
-);
-const _: () = assert!(LEGACY_REQUEST_PING == super::legacy_gossip::MSG_REQUEST_PING);
-const _: () =
-    assert!(LEGACY_REQUEST_PUSH_TRANSACTION == super::legacy_gossip::MSG_REQUEST_PUSH_TRANSACTION);
-const _: () =
-    assert!(LEGACY_RESPONSE_BLOCK_HASHES == super::legacy_gossip::MSG_RESPONSE_BLOCK_HASHES);
-const _: () =
-    assert!(LEGACY_RESPONSE_BLOCK_HEADERS == super::legacy_gossip::MSG_RESPONSE_BLOCK_HEADERS);
-const _: () =
-    assert!(LEGACY_RESPONSE_TRANSACTION_IDS == super::legacy_gossip::MSG_RESPONSE_TRANSACTION_IDS);
-const _: () = assert!(LEGACY_RESPONSE_PONG == super::legacy_gossip::MSG_RESPONSE_PONG);
-const _: () = assert!(LEGACY_RESPONSE_NIL == super::legacy_gossip::MSG_RESPONSE_NIL);
 const ZAKURA_CLOSE_NEUTRAL: u32 = 0;
 const ZAKURA_CLOSE_RESOURCE: u32 = 1;
 const ZAKURA_CLOSE_BAD_PRELUDE: u32 = 2;
@@ -363,7 +289,7 @@ pub struct ZakuraConfig {
     ///
     /// An admitted QUIC connection can hold its receive window, which is the
     /// `[network.zakura.quic]` receive window plus every reactor's receive
-    /// share, and its send window: 155,803,351 bytes at the Mainnet defaults.
+    /// share, and its send window: 135,880,407 bytes at the Mainnet defaults.
     /// A connection in its handshake holds only the two QUIC windows, 64 MiB.
     /// Each bound socket can also queue 256 MiB of datagrams, however many
     /// connections it serves (zakura-quic CTRL-26 lists what this leaves out).
@@ -504,11 +430,10 @@ impl ZakuraConfig {
     /// `network`, keyed by its stream kind.
     ///
     /// The handshake share is the `[network.zakura.quic]` receive window. The
-    /// kinds are legacy gossip (2), legacy requests (3), discovery (4), header
-    /// sync (5) and block sync (6), `tx-relay`'s data (9) and state (10)
-    /// when it is enabled, and BPv1's control (11) and data (12) when it is
-    /// enabled. The compatibility exchanges and TCP ingress
-    /// have their own envelope terms, so they are not kinds. Other kinds keep
+    /// kinds are discovery (4), header sync (5) and block sync (6), `tx-relay`'s
+    /// data (9) and state (10) when it is enabled, and BPv1's control (11) and
+    /// data (12) when it is enabled. TCP ingress has its own envelope term, so it
+    /// is not a kind. Other kinds keep
     /// [`ReactorShares::from_quic`]'s share.
     pub fn reactor_shares(&self, network: &Network) -> ReactorShares {
         // A cwnd cap so large that its share overflows can't be funded, so the
@@ -522,8 +447,6 @@ impl ZakuraConfig {
             output: u64::MAX,
         });
         let mut kinds = vec![
-            (LEGACY_GOSSIP_STREAM_KIND, super::LEGACY_GOSSIP_BUDGET),
-            (LEGACY_REQUEST_STREAM_KIND, super::LEGACY_REQUESTS_BUDGET),
             (DISCOVERY_STREAM_KIND, super::DISCOVERY_BUDGET),
             (
                 HEADER_SYNC_STREAM_KIND,
@@ -874,19 +797,10 @@ impl ZakuraLocalLimits {
                 output: sum.output.saturating_add(share.output),
             }
         });
-        let compat_exchange_bytes = if kinds.contains(&LEGACY_REQUEST_STREAM_KIND) {
-            // Widening usize to u64 is lossless on supported targets.
-            COMPAT_EXCHANGE_BUDGET
-                .receive
-                .saturating_mul(super::legacy_gossip::LEGACY_CLIENT_REQUEST_SLOTS as u64)
-        } else {
-            0
-        };
         TransportLimits {
             max_open_streams: self.max_open_streams,
             control_receive_bytes: shares.control_receive_bytes,
             connection_shares,
-            compat_exchange_bytes,
             send_window: self.quic.send_window_bytes,
             max_connections: self.total_connections(),
             max_pending_handshakes: self.max_pending_handshakes,
@@ -1006,7 +920,7 @@ pub struct CustomService {
     ///
     /// The node's record carries at most
     /// [`MAX_SERVICES_PER_RECORD`](discovery::MAX_SERVICES_PER_RECORD)
-    /// services, the six built-in services included. Startup fails if the
+    /// services, the four built-in services included. Startup fails if the
     /// distinct services exceed that limit.
     pub provides: Vec<ZakuraServiceId>,
 
@@ -1014,8 +928,8 @@ pub struct CustomService {
     pub seeks: Vec<ZakuraServiceId>,
 
     /// `tx-relay`'s live-session record, set only by
-    /// [`tx_relay_service`](super::tx_relay_service). With it, the legacy
-    /// adapter leaves each peer with a live session to `tx-relay`.
+    /// [`tx_relay_service`](super::tx_relay_service). Its presence marks the
+    /// `tx-relay` service, whose stream shares the node then charges.
     pub tx_relay_sessions: Option<super::TxRelaySessions>,
 }
 
@@ -1677,7 +1591,6 @@ impl ZakuraEndpoint {
 /// Shared supervisor handle for Zakura peer registration and outbound work.
 #[derive(Clone, Debug)]
 pub struct ZakuraSupervisorHandle {
-    id: u64,
     inner: Arc<AsyncMutex<ZakuraSupervisorState>>,
     shutdown: CancellationToken,
     peer_set_tx: watch::Sender<Vec<ZakuraPeerId>>,
@@ -1691,9 +1604,6 @@ pub struct ZakuraSupervisorHandle {
     /// The same counts the supervisor state charges, read by the QUIC acceptor.
     ip_slots: IpSlots,
     max_connections_per_ip: usize,
-    /// `tx-relay`'s live-session record, or `None` when `tx-relay` is not
-    /// registered.
-    tx_relay_sessions: Option<super::TxRelaySessions>,
 }
 
 /// Connections charged to each source IP: registered connections, and inbound
@@ -1928,8 +1838,6 @@ impl Drop for ZakuraConnectionRegistrationWait {
     }
 }
 
-static NEXT_SUPERVISOR_ID: AtomicU64 = AtomicU64::new(1);
-
 #[derive(Debug)]
 struct ZakuraSupervisorState {
     supervisor: ZakuraPeerSupervisor,
@@ -1950,7 +1858,6 @@ struct ZakuraPeerConnectionEntry {
     /// Monotonic supervisor registration generation used by services to ignore
     /// stale add/remove work from a superseded connection.
     conn_id: ZakuraConnId,
-    outbound_handle: ZakuraPeerHandle,
     disconnect_token: CancellationToken,
     /// The connection's close outcome, which a tampered body records.
     close_cause: CloseCause,
@@ -2010,178 +1917,7 @@ impl ZakuraSupervisorState {
     fn debug_assert_accounting(&self) {}
 }
 
-/// Queue-backed outbound send handle for one authenticated Zakura peer.
-#[derive(Clone, Debug)]
-pub struct ZakuraPeerHandle {
-    peer_id: ZakuraPeerId,
-    sender: mpsc::Sender<ZakuraOutboundFrame>,
-}
-
-impl ZakuraPeerHandle {
-    #[cfg(test)]
-    pub(crate) fn new_for_tests(
-        peer_id: ZakuraPeerId,
-        sender: mpsc::Sender<ZakuraOutboundFrame>,
-    ) -> Self {
-        Self { peer_id, sender }
-    }
-
-    /// Authenticated peer id for this handle.
-    pub fn peer_id(&self) -> &ZakuraPeerId {
-        &self.peer_id
-    }
-
-    fn has_outbound_capacity(&self) -> bool {
-        self.sender.capacity() > 0
-    }
-
-    /// Open a request stream, write one frame, then return its validated items.
-    ///
-    /// `started` is described on [`ZakuraOutboundFrame::Request`]. The returned
-    /// value keeps its serialized-byte grant until it drops. The node's resource
-    /// envelope counts the compatibility client's requests, so another caller
-    /// bounds the values it keeps.
-    pub async fn request(
-        &self,
-        stream_kind: u16,
-        request_id: u64,
-        message_type: u16,
-        flags: u16,
-        payload: Vec<u8>,
-        started: Option<tokio::sync::oneshot::Sender<()>>,
-    ) -> Result<ResponseFrames, BoxError> {
-        self.request_frame(
-            stream_kind,
-            request_id,
-            Frame {
-                message_type,
-                flags,
-                payload,
-            },
-            started,
-            None,
-        )
-        .await
-    }
-
-    /// Hand a request to the peer once its queue has space. Reserving first lets a
-    /// competing download finish during backpressure without sending a stale request.
-    pub(super) async fn request_frame(
-        &self,
-        stream_kind: u16,
-        request_id: u64,
-        frame: Frame,
-        started: Option<tokio::sync::oneshot::Sender<()>>,
-        attempt: Option<&crate::BlockHedge>,
-    ) -> Result<ResponseFrames, BoxError> {
-        let Frame {
-            message_type,
-            flags,
-            payload,
-        } = frame;
-        let (completion, completed) = oneshot::channel();
-        let frame = ZakuraOutboundFrame::Request {
-            stream_kind,
-            request_id,
-            message_type,
-            flags,
-            payload,
-            started,
-            completion,
-        };
-        let slot = self
-            .sender
-            .reserve()
-            .await
-            .map_err(|_| -> BoxError { "Zakura outbound peer queue closed".into() })?;
-        match attempt {
-            Some(attempt) => attempt.dispatch_if_needed(None, None, || slot.send(frame))?,
-            None => slot.send(frame),
-        }
-        completed
-            .await
-            .map_err(|_| -> BoxError { "Zakura outbound completion dropped".into() })?
-    }
-}
-
-/// A compatibility response's validated items and their serialized-byte grant.
-///
-/// Completed inventory items replace their raw chunks. Decoded payloads, as in
-/// the caller's pipeline, are outside the serialized-byte grant.
-#[derive(Debug)]
-pub struct ResponseFrames {
-    items: Vec<LegacyResponseItem>,
-    grant: CompatResponseGrant,
-}
-
-impl ResponseFrames {
-    /// Split the response items from their serialized-byte grant.
-    pub(super) fn into_parts(self) -> (Vec<LegacyResponseItem>, CompatResponseGrant) {
-        (self.items, self.grant)
-    }
-
-    /// A scripted peer's frames under a real zero-byte grant.
-    #[cfg(test)]
-    pub(crate) async fn with_zero_grant_for_tests(frames: Vec<Frame>) -> Self {
-        Self {
-            items: frames.into_iter().map(Into::into).collect(),
-            grant: ConnectionResources::unconstrained(&[])
-                .admit_compat_response(0)
-                .await,
-        }
-    }
-}
-
-/// Request/response outbound work owned by a connection-serving task.
-#[derive(Debug)]
-pub enum ZakuraOutboundFrame {
-    /// Compatibility request frame expecting a response on the same stream.
-    Request {
-        /// Application stream kind to open.
-        stream_kind: u16,
-        /// Request id written into the stream prelude.
-        request_id: u64,
-        /// Application message type.
-        message_type: u16,
-        /// Message flags.
-        flags: u16,
-        /// Message payload bytes.
-        payload: Vec<u8>,
-        /// Fired when the connection takes this request off its queue and
-        /// starts the exchange, since it serves one request at a time.
-        ///
-        /// Only legacy gossip sets it, and legacy code stays on tokio, so this
-        /// is tokio's sender in both builds.
-        started: Option<tokio::sync::oneshot::Sender<()>>,
-        /// Completion sent with validated response items or an error.
-        completion: oneshot::Sender<Result<ResponseFrames, BoxError>>,
-    },
-}
-
 impl ZakuraSupervisorHandle {
-    /// Register `handle` as a connected legacy-gossip peer.
-    #[cfg(test)]
-    pub(crate) async fn register_handle_for_tests(&self, handle: ZakuraPeerHandle) {
-        let registration = self
-            .register(
-                1,
-                handle.peer_id().clone(),
-                &[],
-                Some("192.0.2.6".parse().expect("test IP parses")),
-                [6; TRANSCRIPT_HASH_BYTES],
-                handle,
-                CancellationToken::new(),
-                CloseCause::new(),
-                ServicePeerDirection::Inbound,
-                super::ZAKURA_CAP_LEGACY_GOSSIP,
-            )
-            .await;
-        assert!(matches!(
-            registration,
-            ZakuraRegistration::Registered { .. }
-        ));
-    }
-
     /// Create an empty supervisor.
     pub fn new(max_connections_per_ip: usize) -> Self {
         Self::new_inner(max_connections_per_ip, None)
@@ -2199,7 +1935,6 @@ impl ZakuraSupervisorHandle {
         let ip_slots = IpSlots::default();
         let max_connections_per_ip = max_connections_per_ip.max(1);
         Self {
-            id: NEXT_SUPERVISOR_ID.fetch_add(1, Ordering::Relaxed),
             inner: Arc::new(AsyncMutex::new(ZakuraSupervisorState {
                 supervisor: ZakuraPeerSupervisor::default(),
                 active_by_peer: HashMap::new(),
@@ -2217,24 +1952,7 @@ impl ZakuraSupervisorHandle {
             peer_registry,
             ip_slots,
             max_connections_per_ip,
-            tx_relay_sessions: None,
         }
-    }
-
-    /// This supervisor with `tx-relay`'s live-session record, which the
-    /// legacy adapters built from it read. Set it before cloning the handle.
-    pub(crate) fn with_tx_relay_sessions(
-        mut self,
-        sessions: Option<super::TxRelaySessions>,
-    ) -> Self {
-        self.tx_relay_sessions = sessions;
-        self
-    }
-
-    /// `tx-relay`'s live-session record, or `None` when `tx-relay` is not
-    /// registered.
-    pub(crate) fn tx_relay_sessions(&self) -> Option<&super::TxRelaySessions> {
-        self.tx_relay_sessions.as_ref()
     }
 
     /// Counts an inbound control handshake against `remote_ip` until the guard
@@ -2247,26 +1965,6 @@ impl ZakuraSupervisorHandle {
     pub async fn registered_ids(&self) -> Vec<ZakuraPeerId> {
         let state = self.inner.lock().await;
         state.active_by_peer.keys().cloned().collect()
-    }
-
-    pub(crate) fn id(&self) -> u64 {
-        self.id
-    }
-
-    /// Returns queue-backed handles for peers currently able to accept outbound work.
-    ///
-    /// A peer whose disconnect has been requested stays in `active_by_peer`
-    /// until its connection task deregisters it, so it is skipped here.
-    pub async fn outbound_peer_handles(&self) -> Vec<ZakuraPeerHandle> {
-        let state = self.inner.lock().await;
-        state
-            .active_by_peer
-            .values()
-            .filter(|entry| !entry.disconnect_token.is_cancelled())
-            .map(|entry| &entry.outbound_handle)
-            .filter(|handle| handle.has_outbound_capacity())
-            .cloned()
-            .collect()
     }
 
     /// Subscribe to peer-set changes for event-driven tests and diagnostics.
@@ -2433,7 +2131,6 @@ impl ZakuraSupervisorHandle {
         proven_earlier: &[NodeId],
         remote_ip: Option<IpAddr>,
         transcript_hash: [u8; TRANSCRIPT_HASH_BYTES],
-        outbound_handle: ZakuraPeerHandle,
         disconnect_token: CancellationToken,
         close_cause: CloseCause,
         direction: ServicePeerDirection,
@@ -2484,7 +2181,6 @@ impl ZakuraSupervisorHandle {
                     .remove(&peer_id);
                 let entry = ZakuraPeerConnectionEntry {
                     conn_id,
-                    outbound_handle,
                     disconnect_token,
                     close_cause,
                     direction,
@@ -3398,22 +3094,26 @@ pub(crate) fn service_registry(
     header_sync: Option<super::HeaderSyncHandle>,
     block_sync: Option<BlockSyncHandle>,
     block_sync_config: ZakuraBlockSyncConfig,
-    legacy_service: Arc<dyn Service>,
+    extra_service: Option<Arc<dyn Service>>,
     discovery_service: Arc<super::DiscoveryService>,
     service_demand: Option<
         watch::Receiver<zakura_node_services::sync_lifecycle::SyncServiceDemand>,
     >,
     custom_services: Vec<CustomService>,
 ) -> Result<Arc<ServiceRegistry>, BoxError> {
-    let mut services = vec![legacy_service.clone()];
-    let header_sync_service = if let Some(header_sync) = &header_sync {
-        Arc::new(
+    let mut services: Vec<Arc<dyn Service>> = extra_service.iter().cloned().collect();
+    let header_sync_service = match (&header_sync, &extra_service) {
+        (Some(header_sync), _) => Arc::new(
             HeaderSyncService::new(header_sync.clone()).with_service_demand(service_demand.clone()),
-        ) as Arc<dyn Service>
-    } else {
-        Arc::new(HeaderSyncPassthroughService::new(legacy_service.clone())) as Arc<dyn Service>
+        ) as Arc<dyn Service>,
+        (None, Some(extra_service)) => {
+            Arc::new(HeaderSyncPassthroughService::new(extra_service.clone())) as Arc<dyn Service>
+        }
+        (None, None) => {
+            return Err("a service registry needs header sync or a service for its frames".into())
+        }
     };
-    services.push(header_sync_service.clone());
+    services.push(header_sync_service);
     let block_sync = match block_sync {
         Some(block_sync) => BlockSyncService::new_with_handle(block_sync),
         None => match header_sync.as_ref() {
@@ -3429,7 +3129,9 @@ pub(crate) fn service_registry(
         .into_iter()
         .map(Into::into)
         .collect::<Vec<_>>();
-    let mut connection_owners = vec![legacy_service, header_sync_service, block_sync.clone()];
+    // `services` holds the extra service, if any, and header sync.
+    let mut connection_owners = services.clone();
+    connection_owners.push(block_sync.clone());
     connection_owners.extend(custom_services.iter().cloned());
     discovery_service.set_connection_owners(connection_owners);
     services.push(discovery_service as Arc<dyn Service>);
@@ -4311,7 +4013,6 @@ impl ZakuraProtocolHandler {
         connection: Connection,
         peer_id: ZakuraPeerId,
         remote_ip: Option<IpAddr>,
-        mut outbound_rx: mpsc::Receiver<ZakuraOutboundFrame>,
         context: RegisteredConnectionServeContext,
         mut cleanup_guard: RegisteredPeerCleanupGuard,
     ) -> Result<(), ZakuraHandlerError> {
@@ -4824,75 +4525,6 @@ impl ZakuraProtocolHandler {
                                 "accept_failed",
                             ));
                             break;
-                        }
-                    }
-                }
-                outbound = outbound_rx.recv() => {
-                    let Some(outbound) = outbound else {
-                        close_cause.record(CloseOutcome::neutral(
-                            NeutralCause::LocalCancellation,
-                            "outbound_closed",
-                        ));
-                        break;
-                    };
-                    match outbound {
-                        ZakuraOutboundFrame::Request {
-                            stream_kind,
-                            request_id,
-                            message_type,
-                            flags,
-                            payload,
-                            started,
-                            mut completion,
-                        } => {
-                            let Some(stream) = self.registry.stream_for_kind(stream_kind) else {
-                                let _ = completion.send(Err(format!(
-                                    "Zakura outbound request stream kind {stream_kind} is not registered"
-                                )
-                                .into()));
-                                continue;
-                            };
-                            if let Some(started) = started {
-                                let _ = started.send(());
-                            }
-                            let result = zakura_rt::select! {
-                                biased;
-                                _ = completion.closed() => {
-                                    Err(OutboundRequestError::Local(
-                                        "Zakura outbound request receiver dropped".into(),
-                                    ))
-                                }
-                                result = write_outbound_request_frame(
-                                    &connection,
-                                    &connection_resources,
-                                    limits,
-                                    stream,
-                                    request_id,
-                                    message_type,
-                                    flags,
-                                    payload,
-                                ) => result,
-                            };
-                            match result {
-                                Ok(frames) => {
-                                    let _ = completion.send(Ok(frames));
-                                }
-                                Err(OutboundRequestError::Local(error)) => {
-                                    let _ = completion.send(Err(error));
-                                }
-                                Err(OutboundRequestError::Fatal(error)) => {
-                                    connection.close(
-                                        VarInt::from_u32(ZAKURA_CLOSE_BAD_PRELUDE),
-                                        b"malformed response",
-                                    );
-                                    close_cause.record(CloseOutcome::neutral(
-                                        NeutralCause::IoFailure,
-                                        "bad_response",
-                                    ));
-                                    connection_token.cancel();
-                                    let _ = completion.send(Err(error));
-                                }
-                            }
                         }
                     }
                 }
@@ -5440,15 +5072,9 @@ impl ZakuraProtocolHandler {
             return Ok(());
         }
 
-        let (outbound_tx, outbound_rx) =
-            mpsc::channel(usize::from(context.limits.max_inbound_queue_depth));
         let close_cause = CloseCause::new();
         #[cfg(any(test, zakura_sim))]
         self.observe_close(&close_cause, &connection);
-        let outbound_handle = ZakuraPeerHandle {
-            peer_id: peer_id.clone(),
-            sender: outbound_tx,
-        };
         let connection_token = context
             .connection_token
             .take()
@@ -5465,7 +5091,6 @@ impl ZakuraProtocolHandler {
                 &connection.remote_earlier_ids(),
                 remote_ip,
                 context.transcript_hash,
-                outbound_handle,
                 connection_token.clone(),
                 close_cause.clone(),
                 context.direction,
@@ -5578,7 +5203,6 @@ impl ZakuraProtocolHandler {
                     connection,
                     peer_id,
                     remote_ip,
-                    outbound_rx,
                     RegisteredConnectionServeContext {
                         limits: context.limits,
                         metered_epoch: context.metered_epoch,
@@ -5984,38 +5608,26 @@ fn sought_services_with_custom(custom_services: &[CustomService]) -> Vec<ZakuraS
 
 /// Start a Zakura endpoint and router when P2P v2 is enabled.
 #[cfg(test)]
-pub async fn spawn_zakura_endpoint(
-    config: &Config,
-    sink_factory: impl FnOnce(ZakuraSupervisorHandle, ZakuraTrace) -> Arc<dyn Service> + Send + 'static,
-) -> Result<Option<ZakuraEndpoint>, BoxError> {
-    spawn_zakura_endpoint_with_header_sync_driver(config, sink_factory, None).await
+pub async fn spawn_zakura_endpoint(config: &Config) -> Result<Option<ZakuraEndpoint>, BoxError> {
+    spawn_zakura_endpoint_with_header_sync_driver(config, None).await
 }
 
 /// Start a Zakura endpoint with an externally driven header-sync reactor.
 pub async fn spawn_zakura_endpoint_with_header_sync_driver(
     config: &Config,
-    sink_factory: impl FnOnce(ZakuraSupervisorHandle, ZakuraTrace) -> Arc<dyn Service> + Send + 'static,
     header_sync_driver_startup: Option<ZakuraHeaderSyncDriverStartup>,
 ) -> Result<Option<ZakuraEndpoint>, BoxError> {
-    spawn_zakura_endpoint_with_services(
-        config,
-        sink_factory,
-        header_sync_driver_startup,
-        Vec::new(),
-    )
-    .await
+    spawn_zakura_endpoint_with_services(config, header_sync_driver_startup, Vec::new()).await
 }
 
 /// Start a Zakura endpoint with optional runtime services.
 pub async fn spawn_zakura_endpoint_with_services(
     config: &Config,
-    sink_factory: impl FnOnce(ZakuraSupervisorHandle, ZakuraTrace) -> Arc<dyn Service> + Send + 'static,
     header_sync_driver_startup: Option<ZakuraHeaderSyncDriverStartup>,
     custom_services: Vec<CustomService>,
 ) -> Result<Option<ZakuraEndpoint>, BoxError> {
     spawn_zakura_endpoint_inner(
         config,
-        Box::new(sink_factory),
         header_sync_driver_startup,
         custom_services,
         None,
@@ -6029,7 +5641,6 @@ pub async fn spawn_zakura_endpoint_with_services(
 /// it.
 pub(crate) async fn spawn_zakura_endpoint_with_peer_registry(
     config: &Config,
-    sink_factory: impl FnOnce(ZakuraSupervisorHandle, ZakuraTrace) -> Arc<dyn Service> + Send + 'static,
     header_sync_driver_startup: Option<ZakuraHeaderSyncDriverStartup>,
     custom_services: Vec<CustomService>,
     peer_registry: PeerRegistry,
@@ -6037,7 +5648,6 @@ pub(crate) async fn spawn_zakura_endpoint_with_peer_registry(
 ) -> Result<Option<ZakuraEndpoint>, BoxError> {
     spawn_zakura_endpoint_inner(
         config,
-        Box::new(sink_factory),
         header_sync_driver_startup,
         custom_services,
         Some(peer_registry),
@@ -6075,11 +5685,9 @@ fn unfunded_always_preferred_warning(
     }
 }
 
-/// Starts the endpoint. `sink_factory` is boxed so this large function is compiled once for
-/// every caller's factory type.
+/// Starts the endpoint.
 async fn spawn_zakura_endpoint_inner(
     config: &Config,
-    sink_factory: Box<dyn FnOnce(ZakuraSupervisorHandle, ZakuraTrace) -> Arc<dyn Service> + Send>,
     header_sync_driver_startup: Option<ZakuraHeaderSyncDriverStartup>,
     custom_services: Vec<CustomService>,
     peer_registry: Option<PeerRegistry>,
@@ -6172,12 +5780,7 @@ async fn spawn_zakura_endpoint_inner(
             peer_registry,
         ),
         None => ZakuraSupervisorHandle::new(config.zakura.max_connections_per_ip()),
-    }
-    .with_tx_relay_sessions(
-        custom_services
-            .iter()
-            .find_map(|custom| custom.tx_relay_sessions.clone()),
-    );
+    };
     let tracer = config
         .zakura
         .trace_dir
@@ -6305,7 +5908,6 @@ async fn spawn_zakura_endpoint_inner(
         trace.clone(),
         limits.total_connections(),
     ));
-    let legacy_service = sink_factory(supervisor.clone(), trace.clone());
     let service_demand = header_sync_driver_startup
         .as_ref()
         .map(|startup| startup.service_demand.clone());
@@ -6318,7 +5920,7 @@ async fn spawn_zakura_endpoint_inner(
             .block_sync
             .clone()
             .for_node_connections(limits.total_connections()),
-        legacy_service,
+        None,
         discovery_service,
         service_demand.clone(),
         custom_services,
@@ -7595,20 +7197,7 @@ async fn request_stream_worker(
     // Fund the whole response before the service runs, so a full output gate stops
     // the request here and no result waits unfunded. The stream's permit and
     // the raw frame's grant stay held during this wait.
-    let Some(bound) = response_bound(
-        prelude.stream_kind,
-        &frame,
-        context.limits,
-        response_frame_cap,
-        context.resources.output.capacity(),
-    ) else {
-        debug!(
-            response_frame_cap,
-            "Zakura request needs more output than its kind's gate holds"
-        );
-        let _ = send.reset(VarInt::from_u32(ZAKURA_CLOSE_RESOURCE));
-        return;
-    };
+    let bound = response_bound(context.resources.output.capacity());
     // A requester that gives up stops the response stream. The stop ends the
     // output wait and the service's call, so the abandoned request releases
     // its funding and no longer runs its backend work. The connection task
@@ -7852,6 +7441,7 @@ async fn read_stream_prelude(
 /// genuinely dead connection is still torn down promptly. Passing `Some(_)` is
 /// for one-shot streams (a request/response stream where the request, or a
 /// response frame, is expected promptly).
+#[cfg(test)]
 async fn read_frame(
     recv: &mut RecvStream,
     max_frame_bytes: u32,
@@ -8153,360 +7743,6 @@ async fn write_encoded_ordered_frame(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn write_outbound_request_frame(
-    connection: &Connection,
-    resources: &ConnectionResources,
-    limits: ZakuraConnectionLimits,
-    stream: Stream,
-    request_id: u64,
-    message_type: u16,
-    flags: u16,
-    payload: Vec<u8>,
-) -> Result<ResponseFrames, OutboundRequestError> {
-    timeout(
-        OUTBOUND_REQUEST_RESPONSE_TIMEOUT,
-        write_outbound_request_frame_inner(
-            connection,
-            resources,
-            limits,
-            stream,
-            request_id,
-            message_type,
-            flags,
-            payload,
-        ),
-    )
-    .await
-    .map_err(|_| OutboundRequestError::Local("Zakura outbound request/response timed out".into()))?
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn write_outbound_request_frame_inner(
-    connection: &Connection,
-    resources: &ConnectionResources,
-    limits: ZakuraConnectionLimits,
-    stream: Stream,
-    request_id: u64,
-    message_type: u16,
-    flags: u16,
-    payload: Vec<u8>,
-) -> Result<ResponseFrames, OutboundRequestError> {
-    let inbound_frame_cap = inbound_frame_cap_for_stream(&limits, stream);
-    // The legacy request stream validates responses with a legacy-message-specific budget.
-    let budget =
-        LegacyResponseBudget::from_request(message_type, &payload, limits, inbound_frame_cap)?;
-    // Fund the whole response before the stream opens. The read state's precheck
-    // keeps each frame within this budget before the reader allocates its payload.
-    let grant = resources
-        .admit_compat_response(budget.retained_bytes())
-        .await;
-    let mut legacy_state = LegacyResponseReadState::new(budget);
-    let (mut send, mut recv) = timeout(OUTBOUND_STREAM_WRITE_TIMEOUT, connection.open_bi())
-        .await
-        .map_err(|_| -> BoxError { "Zakura outbound request stream open timed out".into() })
-        .map_err(OutboundRequestError::Local)?
-        .map_err(|error| OutboundRequestError::Local(Box::new(error)))?;
-    let outbound_frame_cap = application_frame_cap(&limits, stream);
-    let prelude = StreamPrelude {
-        magic: STREAM_PRELUDE_MAGIC,
-        stream_kind: stream.kind,
-        stream_version: stream.version,
-        request_id: Some(request_id),
-        max_frame_bytes: inbound_frame_cap,
-    };
-    let frame = Frame {
-        message_type,
-        flags,
-        payload,
-    };
-    let prelude = prelude.encode().map_err(|error| {
-        OutboundRequestError::Local(BoxError::from(format!("failed to encode prelude: {error}")))
-    })?;
-    let frame = frame
-        .encode(outbound_frame_cap)
-        .map_err(|error| OutboundRequestError::Local(Box::new(error)))?;
-    timeout(OUTBOUND_STREAM_WRITE_TIMEOUT, send.write_all(&prelude))
-        .await
-        .map_err(|_| -> BoxError { "Zakura outbound request prelude write timed out".into() })
-        .map_err(OutboundRequestError::Local)?
-        .map_err(|error| OutboundRequestError::Local(Box::new(error)))?;
-    timeout(
-        OUTBOUND_STREAM_WRITE_TIMEOUT,
-        send.write_chunk(Bytes::from(frame)),
-    )
-    .await
-    .map_err(|_| -> BoxError { "Zakura outbound request frame write timed out".into() })
-    .map_err(OutboundRequestError::Local)?
-    .map_err(|error| OutboundRequestError::Local(Box::new(error)))?;
-    let _ = send.finish();
-
-    let mut items = Vec::new();
-    loop {
-        match read_frame(
-            &mut recv,
-            inbound_frame_cap,
-            FrameFilter::new(stream.messages, InboundReader::Requester)
-                .with_precheck(Some(&legacy_state)),
-            limits.idle_timeout,
-            // This is the requester side of a one-shot legacy request/response:
-            // the responder streams its frames promptly, so a silent gap before
-            // the next response frame is bounded by the idle timeout.
-            Some(limits.idle_timeout),
-        )
-        .await
-        {
-            Ok(frame) => {
-                if let Some(item) = legacy_state.validate_frame(request_id, frame)? {
-                    items.push(item);
-                    if legacy_state.singleton_inventory_complete() {
-                        legacy_state.finish()?;
-                        // The response codec checks the requested hash or ID
-                        // immediately after this handoff. Do not let a peer
-                        // retain the decoded item by withholding stream FIN.
-                        let _ = recv.stop(VarInt::from_u32(ZAKURA_CLOSE_NEUTRAL));
-                        return Ok(ResponseFrames { items, grant });
-                    }
-                }
-            }
-            Err(ZakuraHandlerError::Closed) => {
-                legacy_state.finish()?;
-                return Ok(ResponseFrames { items, grant });
-            }
-            Err(ZakuraHandlerError::Timeout(_)) => {
-                return Err(OutboundRequestError::Local(Box::new(
-                    ZakuraHandlerError::Timeout("outbound response"),
-                )));
-            }
-            Err(error @ ZakuraHandlerError::OversizeFrame { .. })
-            | Err(error @ ZakuraHandlerError::Oversize) => {
-                return Err(OutboundRequestError::Fatal(Box::new(error)));
-            }
-            Err(error) => return Err(OutboundRequestError::Fatal(Box::new(error))),
-        }
-    }
-}
-
-#[derive(Debug)]
-enum OutboundRequestError {
-    Local(BoxError),
-    Fatal(BoxError),
-}
-
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-enum LegacyResponseKind {
-    Blocks,
-    Transactions,
-    BlockHashes,
-    BlockHeaders,
-    TransactionIds,
-    Pong,
-    Nil,
-}
-
-#[derive(Copy, Clone, Debug)]
-struct LegacyResponseBudget {
-    kind: LegacyResponseKind,
-    max_items: usize,
-    max_frames: usize,
-    max_bytes: usize,
-    max_message_bytes: usize,
-}
-
-impl LegacyResponseBudget {
-    /// The budget for the response to a `message_type` request carrying
-    /// `payload`, under `limits`. `max_frame_bytes` is the frame cap the
-    /// responder chunks inventory under, which is the cap the requester
-    /// advertised in its prelude.
-    fn from_request(
-        message_type: u16,
-        payload: &[u8],
-        limits: ZakuraConnectionLimits,
-        max_frame_bytes: u32,
-    ) -> Result<Self, OutboundRequestError> {
-        let kind = match message_type {
-            LEGACY_REQUEST_BLOCKS_BY_HASH => LegacyResponseKind::Blocks,
-            LEGACY_REQUEST_TRANSACTIONS_BY_ID => LegacyResponseKind::Transactions,
-            LEGACY_REQUEST_FIND_BLOCKS => LegacyResponseKind::BlockHashes,
-            LEGACY_REQUEST_FIND_HEADERS => LegacyResponseKind::BlockHeaders,
-            LEGACY_REQUEST_MEMPOOL_TRANSACTION_IDS => LegacyResponseKind::TransactionIds,
-            LEGACY_REQUEST_PING => LegacyResponseKind::Pong,
-            LEGACY_REQUEST_PUSH_TRANSACTION => LegacyResponseKind::Nil,
-            _ => {
-                return Err(OutboundRequestError::Local(
-                    format!("unsupported legacy request message type: {message_type}").into(),
-                ));
-            }
-        };
-        let max_message_bytes = usize::try_from(limits.max_message_bytes)
-            .map_err(|error| OutboundRequestError::Local(Box::new(error)))?;
-        let max_inventory_items = usize::try_from(MAX_TX_INV_IN_SENT_MESSAGE)
-            .map_err(|error| OutboundRequestError::Local(Box::new(error)))?;
-        let (max_items, max_frames, max_bytes) = match kind {
-            LegacyResponseKind::Blocks | LegacyResponseKind::Transactions => {
-                let item_count = legacy_inventory_count(payload, kind)?;
-                // The responder splits each item into chunks that fit its frame cap,
-                // and one more frame can end the response.
-                let chunks_per_item = super::legacy_gossip::response_chunk_bytes(
-                    max_frame_bytes,
-                    limits.max_message_bytes,
-                )
-                .map_or(1, |chunk_bytes| max_message_bytes.div_ceil(chunk_bytes));
-                let max_frames = item_count
-                    .saturating_mul(chunks_per_item)
-                    .saturating_add(1)
-                    .min(super::legacy_gossip::LEGACY_RESPONSE_MAX_FRAMES);
-                let item_bytes = match kind {
-                    LegacyResponseKind::Blocks => LEGACY_BLOCK_HASH_BYTES,
-                    LegacyResponseKind::Transactions => LEGACY_WTX_INVENTORY_BYTES,
-                    _ => unreachable!("matched inventory response kind"),
-                };
-                let missing_bytes = LEGACY_RESPONSE_REQUEST_ID_BYTES
-                    .saturating_add(LEGACY_COMPACT_SIZE_PREFIX_BYTES)
-                    .saturating_add(item_count.saturating_mul(item_bytes));
-                // Chunks retain their own headers in addition to each assembled item.
-                let chunk_headers = max_frames.saturating_mul(LEGACY_RESPONSE_CHUNK_HEADER_BYTES);
-                let max_bytes = item_count
-                    .saturating_mul(max_message_bytes)
-                    .saturating_add(chunk_headers)
-                    .saturating_add(missing_bytes)
-                    .max(LEGACY_RESPONSE_CHUNK_HEADER_BYTES);
-                (item_count, max_frames, max_bytes)
-            }
-            LegacyResponseKind::BlockHashes => {
-                let max_bytes = LEGACY_RESPONSE_REQUEST_ID_BYTES
-                    .saturating_add(LEGACY_COMPACT_SIZE_PREFIX_BYTES)
-                    .saturating_add(
-                        MAX_FIND_BLOCKS_RESPONSE_HASHES.saturating_mul(LEGACY_BLOCK_HASH_BYTES),
-                    );
-                (MAX_FIND_BLOCKS_RESPONSE_HASHES, 1, max_bytes)
-            }
-            LegacyResponseKind::BlockHeaders => (
-                MAX_HEADERS_PER_MESSAGE,
-                1,
-                LEGACY_RESPONSE_REQUEST_ID_BYTES.saturating_add(max_message_bytes),
-            ),
-            LegacyResponseKind::TransactionIds => {
-                let max_bytes = LEGACY_RESPONSE_REQUEST_ID_BYTES
-                    .saturating_add(LEGACY_COMPACT_SIZE_PREFIX_BYTES)
-                    .saturating_add(max_inventory_items.saturating_mul(LEGACY_WTX_INVENTORY_BYTES));
-                (max_inventory_items, 1, max_bytes)
-            }
-            LegacyResponseKind::Pong | LegacyResponseKind::Nil => {
-                (1, 1, LEGACY_RESPONSE_REQUEST_ID_BYTES)
-            }
-        };
-
-        // Clamp the retained-frame byte budget to a fixed operational aggregate
-        // cap. For Blocks/Transactions the derived `max_bytes` scales with the
-        // requested inventory count (`item_count * max_message_bytes`), so a
-        // request naming the protocol-max inventory count would otherwise let a
-        // hostile responder accumulate tens of GiB of validated frames in the
-        // accepted-frame `Vec` before `decode_response` runs. The inbound
-        // responder already bounds a single response to the same aggregate, so
-        // this only rejects responses an honest peer would never send.
-        let max_bytes = max_bytes.min(COMPAT_RESPONSE_MAX_AGGREGATE_BYTES);
-
-        Ok(Self {
-            kind,
-            max_items,
-            max_frames,
-            max_bytes,
-            max_message_bytes,
-        })
-    }
-
-    /// The output the local responder can need for this request.
-    ///
-    /// This differs from the budget's own byte limit, which checks a peer's
-    /// response. A peer negotiates the caps here, so this limit charges every
-    /// frame's overhead and never trusts a small cap to make a response small. A
-    /// one-frame response's encoder builds its whole payload before any write
-    /// checks the frame cap, so its bound ignores that cap.
-    fn response_bound(&self, max_frame_bytes: u32) -> ResponseBound {
-        let one_frame = |payload_bytes: usize| ResponseBound {
-            bytes: response_frame_bytes(payload_bytes),
-        };
-        match self.kind {
-            LegacyResponseKind::Blocks | LegacyResponseKind::Transactions => {
-                let message_cap = u32::try_from(self.max_message_bytes).unwrap_or(u32::MAX);
-                let Some(chunk_bytes) =
-                    super::legacy_gossip::response_chunk_bytes(max_frame_bytes, message_cap)
-                else {
-                    return ResponseBound::MAX;
-                };
-                self.inventory_bound(chunk_bytes)
-            }
-            LegacyResponseKind::TransactionIds => one_frame(
-                LEGACY_RESPONSE_REQUEST_ID_BYTES
-                    .saturating_add(LEGACY_COMPACT_SIZE_PREFIX_BYTES)
-                    .saturating_add(self.max_items.saturating_mul(LEGACY_WTX_INVENTORY_BYTES)),
-            ),
-            LegacyResponseKind::BlockHashes
-            | LegacyResponseKind::BlockHeaders
-            | LegacyResponseKind::Pong
-            | LegacyResponseKind::Nil => one_frame(self.max_bytes),
-        }
-    }
-
-    /// The output of a block or transaction response that splits each object into
-    /// frames carrying `chunk_bytes` object bytes.
-    ///
-    /// Each item is either one object of up to a protocol message, or a missing-item
-    /// entry that is smaller than that. All missing entries share one more frame.
-    /// The encoder refuses a response above the aggregate cap, and each frame it
-    /// emits within that cap carries at least one object byte after its chunk header.
-    /// An object's last frame can be partial, so the objects within the cap fill at
-    /// most one frame per `chunk_bytes`, plus one partial frame per item.
-    fn inventory_bound(&self, chunk_bytes: usize) -> ResponseBound {
-        let chunks_per_item = MAX_PROTOCOL_MESSAGE_LEN.div_ceil(chunk_bytes);
-        let item_payload_bytes = MAX_PROTOCOL_MESSAGE_LEN
-            .saturating_add(chunks_per_item.saturating_mul(LEGACY_RESPONSE_CHUNK_HEADER_BYTES));
-        let payload_bytes = self
-            .max_items
-            .saturating_mul(item_payload_bytes)
-            .saturating_add(LEGACY_RESPONSE_REQUEST_ID_BYTES)
-            .saturating_add(LEGACY_COMPACT_SIZE_PREFIX_BYTES)
-            .min(COMPAT_RESPONSE_MAX_AGGREGATE_BYTES);
-        let filled_frames =
-            (COMPAT_RESPONSE_MAX_AGGREGATE_BYTES / chunk_bytes).saturating_add(self.max_items);
-        // The encoder stops at `LEGACY_RESPONSE_MAX_FRAMES`, however small the chunks.
-        let frames = self
-            .max_items
-            .saturating_mul(chunks_per_item)
-            .min(filled_frames)
-            .saturating_add(1)
-            .min(super::legacy_gossip::LEGACY_RESPONSE_MAX_FRAMES);
-        ResponseBound {
-            // Widening usize to u64 is lossless on supported targets.
-            bytes: payload_bytes
-                .saturating_add(frames.saturating_mul(RESPONSE_FRAME_OVERHEAD_BYTES))
-                as u64,
-        }
-    }
-
-    /// A conservative serialized-byte charge: the whole wire response plus
-    /// two item-sized working buffers for chunk reassembly.
-    ///
-    /// Completed inventory items replace their chunks. The charge lasts until
-    /// the requester hands the decoded response to its caller; decoded payloads
-    /// are outside it.
-    fn retained_bytes(&self) -> u64 {
-        let copies = match self.kind {
-            LegacyResponseKind::Blocks | LegacyResponseKind::Transactions => {
-                self.max_bytes.min(self.max_message_bytes).saturating_mul(2)
-            }
-            LegacyResponseKind::BlockHashes
-            | LegacyResponseKind::BlockHeaders
-            | LegacyResponseKind::TransactionIds
-            | LegacyResponseKind::Pong
-            | LegacyResponseKind::Nil => 0,
-        };
-        // Widening usize to u64 is lossless on supported targets.
-        self.max_bytes.saturating_add(copies) as u64
-    }
-}
-
 /// The memory one queued response frame holds beyond its payload: its wire header,
 /// plus two slots in the response's `Vec<Frame>`, each of which owns a payload's
 /// vector. A growing vector can hold as many spare slots as filled ones.
@@ -8530,542 +7766,21 @@ struct ResponseBound {
 
 impl ResponseBound {
     /// The bound of a request whose response has no derivable limit: any number of
-    /// frames, up to the compatibility response cap.
+    /// frames, up to the response cap.
     const MAX: Self = Self {
         // Widening usize to u64 is lossless on supported targets.
-        bytes: COMPAT_RESPONSE_MAX_AGGREGATE_BYTES as u64,
+        bytes: RESPONSE_MAX_AGGREGATE_BYTES as u64,
     };
 }
 
-/// The most output this service's response to `frame` can need under these caps,
-/// or `None` if that exceeds its kind's output gate of `gate_bytes`.
-///
-/// A response with no derivable limit gets [`ResponseBound::MAX`], or the whole gate
-/// if that is smaller, so the worker refuses a larger result instead of charging it
-/// less than it holds. A request that the legacy budget cannot parse gets that bound
-/// too, so the service stays the one owner that rejects it.
-fn response_bound(
-    stream_kind: u16,
-    frame: &Frame,
-    limits: ZakuraConnectionLimits,
-    max_frame_bytes: u32,
-    gate_bytes: u64,
-) -> Option<ResponseBound> {
-    let underived = ResponseBound {
+/// The most output this service's response to a request can need: any number
+/// of frames, up to the response cap, or the whole output gate of
+/// `gate_bytes` if that is smaller, so the worker refuses a larger result instead
+/// of charging it less than it holds.
+fn response_bound(gate_bytes: u64) -> ResponseBound {
+    ResponseBound {
         bytes: ResponseBound::MAX.bytes.min(gate_bytes),
-    };
-    if stream_kind != LEGACY_REQUEST_STREAM_KIND {
-        return Some(underived);
     }
-    let Ok(budget) = LegacyResponseBudget::from_request(
-        frame.message_type,
-        &frame.payload,
-        limits,
-        max_frame_bytes,
-    ) else {
-        return Some(underived);
-    };
-    Some(budget.response_bound(max_frame_bytes)).filter(|bound| bound.bytes <= gate_bytes)
-}
-
-#[derive(Debug)]
-struct LegacyResponseReadState {
-    budget: LegacyResponseBudget,
-    frames: usize,
-    bytes: usize,
-    items: usize,
-    active_chunk_type: Option<u16>,
-    active_chunk: Vec<u8>,
-    /// A NIL answered an inventory request; see `validate_nil`.
-    inventory_nil: bool,
-}
-
-impl super::regulation::ResponsePrecheck for LegacyResponseReadState {
-    fn check(&self, _message_type: u16, payload_len: usize) -> Result<(), FrameRejection> {
-        if self.frames >= self.budget.max_frames {
-            return Err(FrameRejection::Unsolicited);
-        }
-        let remaining = self.budget.max_bytes.saturating_sub(self.bytes);
-        if payload_len > remaining {
-            return Err(FrameRejection::AboveReservation {
-                // The aggregate response cap keeps this value below u64::MAX.
-                bytes: remaining as u64,
-            });
-        }
-        Ok(())
-    }
-}
-
-impl LegacyResponseReadState {
-    fn new(budget: LegacyResponseBudget) -> Self {
-        Self {
-            budget,
-            frames: 0,
-            bytes: 0,
-            items: 0,
-            active_chunk_type: None,
-            active_chunk: Vec::new(),
-            inventory_nil: false,
-        }
-    }
-
-    fn validate_frame(
-        &mut self,
-        request_id: u64,
-        frame: Frame,
-    ) -> Result<Option<LegacyResponseItem>, OutboundRequestError> {
-        if frame.flags != 0 {
-            return Err(OutboundRequestError::Fatal(
-                format!("unsupported legacy response flags: {}", frame.flags).into(),
-            ));
-        }
-        if self.inventory_nil {
-            return Err(OutboundRequestError::Fatal(
-                "legacy response frame after inventory nil".into(),
-            ));
-        }
-
-        self.frames = self.frames.saturating_add(1);
-        if self.frames > self.budget.max_frames {
-            return Err(OutboundRequestError::Fatal(
-                "too many legacy response frames".into(),
-            ));
-        }
-
-        self.bytes = self.bytes.saturating_add(frame.payload.len());
-        if self.bytes > self.budget.max_bytes {
-            return Err(OutboundRequestError::Fatal(
-                "legacy response exceeded cumulative byte budget".into(),
-            ));
-        }
-
-        match frame.message_type {
-            LEGACY_RESPONSE_BLOCK => {
-                return self.validate_available_chunk(
-                    request_id,
-                    &frame,
-                    LegacyResponseKind::Blocks,
-                );
-            }
-            LEGACY_RESPONSE_TRANSACTION => {
-                return self.validate_available_chunk(
-                    request_id,
-                    &frame,
-                    LegacyResponseKind::Transactions,
-                );
-            }
-            LEGACY_RESPONSE_MISSING_BLOCKS => {
-                self.validate_missing(request_id, &frame.payload, LegacyResponseKind::Blocks)
-            }
-            LEGACY_RESPONSE_MISSING_TRANSACTIONS => {
-                self.validate_missing(request_id, &frame.payload, LegacyResponseKind::Transactions)
-            }
-            LEGACY_RESPONSE_BLOCK_HASHES => self.validate_id_prefixed_hashes(
-                request_id,
-                &frame.payload,
-                LegacyResponseKind::BlockHashes,
-            ),
-            LEGACY_RESPONSE_BLOCK_HEADERS => self.validate_headers(request_id, &frame.payload),
-            LEGACY_RESPONSE_TRANSACTION_IDS => self.validate_id_prefixed_hashes(
-                request_id,
-                &frame.payload,
-                LegacyResponseKind::TransactionIds,
-            ),
-            LEGACY_RESPONSE_PONG => {
-                self.validate_id_only(request_id, &frame.payload, LegacyResponseKind::Pong)
-            }
-            LEGACY_RESPONSE_NIL => self.validate_nil(request_id, &frame.payload),
-            message_type => Err(OutboundRequestError::Fatal(
-                format!("unknown legacy response message type: {message_type}").into(),
-            )),
-        }?;
-        Ok(Some(LegacyResponseItem::Frame(frame)))
-    }
-
-    /// A singleton inventory response is complete after its available item or
-    /// missing-item record. Other requests still use stream EOF as their end.
-    fn singleton_inventory_complete(&self) -> bool {
-        matches!(
-            self.budget.kind,
-            LegacyResponseKind::Blocks | LegacyResponseKind::Transactions
-        ) && self.budget.max_items == 1
-            && self.items == 1
-            && !self.inventory_nil
-            && self.active_chunk_type.is_none()
-    }
-
-    /// Checks the response once its stream has ended or its singleton inventory
-    /// item is complete.
-    ///
-    /// Ending mid-item is `Local`: an honest responder resets the stream when a
-    /// frame write times out, and the requester sees that the same way as a
-    /// peer that stops early. A peer can already decline with an empty
-    /// response, so failing closed here would only disconnect slow honest peers.
-    fn finish(self) -> Result<(), OutboundRequestError> {
-        if self.inventory_nil {
-            return Err(OutboundRequestError::Local(
-                "legacy nil response to inventory request".into(),
-            ));
-        }
-        if self.active_chunk_type.is_some() {
-            return Err(OutboundRequestError::Local(
-                "incomplete legacy response chunk".into(),
-            ));
-        }
-        Ok(())
-    }
-
-    fn validate_available_chunk(
-        &mut self,
-        request_id: u64,
-        frame: &Frame,
-        kind: LegacyResponseKind,
-    ) -> Result<Option<LegacyResponseItem>, OutboundRequestError> {
-        if self.budget.kind != kind {
-            return Err(OutboundRequestError::Fatal(
-                "legacy response kind does not match request".into(),
-            ));
-        }
-
-        let (response_id, is_last, bytes) = legacy_response_chunk_header(&frame.payload)?;
-        if response_id != request_id {
-            return Err(OutboundRequestError::Fatal(
-                format!(
-                    "wrong legacy response request id: expected {request_id}, got {response_id}"
-                )
-                .into(),
-            ));
-        }
-
-        match self.active_chunk_type {
-            Some(active) if active != frame.message_type => {
-                return Err(OutboundRequestError::Fatal(
-                    "interleaved legacy response chunks".into(),
-                ));
-            }
-            None => self.active_chunk_type = Some(frame.message_type),
-            _ => {}
-        }
-
-        let new_len = self.active_chunk.len().saturating_add(bytes.len());
-        if new_len > self.budget.max_message_bytes {
-            return Err(OutboundRequestError::Fatal(
-                "legacy response item exceeded message byte cap".into(),
-            ));
-        }
-        self.active_chunk.extend_from_slice(bytes);
-
-        if is_last {
-            let item = self.decode_completed_item(kind)?;
-            self.active_chunk_type = None;
-            self.active_chunk.clear();
-            self.add_items(1)?;
-            Ok(Some(item))
-        } else {
-            Ok(None)
-        }
-    }
-
-    fn decode_completed_item(
-        &self,
-        kind: LegacyResponseKind,
-    ) -> Result<LegacyResponseItem, OutboundRequestError> {
-        let mut remaining = self.active_chunk.as_slice();
-        let item = match kind {
-            LegacyResponseKind::Blocks => Block::zcash_deserialize_bounded(&mut remaining)
-                .map(|block| LegacyResponseItem::Block(Arc::new(block))),
-            LegacyResponseKind::Transactions => {
-                Transaction::zcash_deserialize_bounded(&mut remaining)
-                    .map(|transaction| LegacyResponseItem::Transaction(transaction.into()))
-            }
-            LegacyResponseKind::BlockHashes
-            | LegacyResponseKind::BlockHeaders
-            | LegacyResponseKind::TransactionIds
-            | LegacyResponseKind::Pong
-            | LegacyResponseKind::Nil => unreachable!("non-chunk legacy response kind"),
-        }
-        .map_err(|error| OutboundRequestError::Fatal(Box::new(error)))?;
-        // A valid item padded with junk must not pass as a completed item.
-        if !remaining.is_empty() {
-            return Err(OutboundRequestError::Fatal(
-                "legacy response item has trailing bytes".into(),
-            ));
-        }
-        Ok(item)
-    }
-
-    fn validate_missing(
-        &mut self,
-        request_id: u64,
-        payload: &[u8],
-        kind: LegacyResponseKind,
-    ) -> Result<(), OutboundRequestError> {
-        let payload = self.begin_id_prefixed_response(kind, request_id, payload, "missing")?;
-        let count = legacy_inventory_count(payload, kind)?;
-        self.add_items(count)
-    }
-
-    fn validate_id_prefixed_hashes(
-        &mut self,
-        request_id: u64,
-        payload: &[u8],
-        kind: LegacyResponseKind,
-    ) -> Result<(), OutboundRequestError> {
-        let payload = self.begin_id_prefixed_response(kind, request_id, payload, "list")?;
-        let count = legacy_inventory_count(payload, kind)?;
-        self.add_items(count)?;
-        if kind == LegacyResponseKind::BlockHashes {
-            // An honest responder lists distinct chain hashes. Rejecting a repeat
-            // here, rather than only when decoding, also catches a peer that
-            // never finishes the stream.
-            let hashes = &payload[payload
-                .len()
-                .saturating_sub(count.saturating_mul(LEGACY_BLOCK_HASH_BYTES))..];
-            let mut seen = HashSet::with_capacity(count);
-            let (hashes, _) = hashes.as_chunks::<LEGACY_BLOCK_HASH_BYTES>();
-            if !hashes.iter().all(|hash| seen.insert(hash)) {
-                return Err(OutboundRequestError::Fatal(
-                    "legacy block hash response repeated a hash".into(),
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    fn validate_headers(
-        &mut self,
-        request_id: u64,
-        payload: &[u8],
-    ) -> Result<(), OutboundRequestError> {
-        let payload = self.begin_id_prefixed_response(
-            LegacyResponseKind::BlockHeaders,
-            request_id,
-            payload,
-            "headers",
-        )?;
-        let count = legacy_header_count(payload)?;
-        self.add_items(count)
-    }
-
-    fn validate_id_only(
-        &mut self,
-        request_id: u64,
-        payload: &[u8],
-        kind: LegacyResponseKind,
-    ) -> Result<(), OutboundRequestError> {
-        let payload =
-            self.begin_id_prefixed_response(kind, request_id, payload, "acknowledgement")?;
-        if !payload.is_empty() {
-            return Err(OutboundRequestError::Fatal(
-                "legacy acknowledgement response has trailing bytes".into(),
-            ));
-        }
-        self.add_items(1)
-    }
-
-    /// Validate a `MSG_RESPONSE_NIL` empty-result sentinel against the request kind.
-    ///
-    /// NIL is the empty result for chain-discovery and mempool queries (and the
-    /// acknowledgement of a queued `PushTransaction`); `decode_response` turns it
-    /// into that kind's empty `Response`. A malformed NIL, or NIL to a `Ping`
-    /// (always answered locally), is `Fatal`.
-    ///
-    /// A lone NIL to `BlocksByHash` / `TransactionsById` is `Local`: an honest
-    /// inbound service still in setup answers every request with NIL. Failing
-    /// closed would disconnect it and buys nothing, since a peer can already
-    /// decline with an empty response. The encoder never mixes NIL with
-    /// inventory frames, so NIL is recorded here, any later frame is `Fatal`,
-    /// and `finish` reports the `Local` error only once the stream ends.
-    fn validate_nil(
-        &mut self,
-        request_id: u64,
-        payload: &[u8],
-    ) -> Result<(), OutboundRequestError> {
-        if self.active_chunk_type.is_some() {
-            return Err(OutboundRequestError::Fatal(
-                "legacy nil response interleaved with response chunk".into(),
-            ));
-        }
-        let (response_id, payload) = legacy_response_id(payload)?;
-        if response_id != request_id {
-            return Err(OutboundRequestError::Fatal(
-                format!(
-                    "wrong legacy nil response request id: expected {request_id}, got {response_id}"
-                )
-                .into(),
-            ));
-        }
-        if !payload.is_empty() {
-            return Err(OutboundRequestError::Fatal(
-                "legacy nil response has trailing bytes".into(),
-            ));
-        }
-        match self.budget.kind {
-            LegacyResponseKind::BlockHashes
-            | LegacyResponseKind::BlockHeaders
-            | LegacyResponseKind::TransactionIds
-            | LegacyResponseKind::Nil => {}
-            // `validate_frame` has already counted this frame.
-            LegacyResponseKind::Blocks | LegacyResponseKind::Transactions if self.frames == 1 => {
-                self.inventory_nil = true;
-                return Ok(());
-            }
-            LegacyResponseKind::Blocks | LegacyResponseKind::Transactions => {
-                return Err(OutboundRequestError::Fatal(
-                    "legacy nil response after inventory frames".into(),
-                ));
-            }
-            LegacyResponseKind::Pong => {
-                return Err(OutboundRequestError::Fatal(
-                    "unexpected legacy nil response for ping request".into(),
-                ));
-            }
-        }
-        self.add_items(1)
-    }
-
-    fn begin_id_prefixed_response<'a>(
-        &self,
-        kind: LegacyResponseKind,
-        request_id: u64,
-        payload: &'a [u8],
-        label: &'static str,
-    ) -> Result<&'a [u8], OutboundRequestError> {
-        if self.budget.kind != kind {
-            return Err(OutboundRequestError::Fatal(
-                format!("legacy {label} response kind does not match request").into(),
-            ));
-        }
-        if self.active_chunk_type.is_some() {
-            return Err(OutboundRequestError::Fatal(
-                format!("legacy {label} response interleaved with response chunk").into(),
-            ));
-        }
-        let (response_id, payload) = legacy_response_id(payload)?;
-        if response_id != request_id {
-            return Err(OutboundRequestError::Fatal(
-                format!(
-                    "wrong legacy {label} response request id: expected {request_id}, got {response_id}"
-                )
-                    .into(),
-            ));
-        }
-        Ok(payload)
-    }
-
-    fn add_items(&mut self, count: usize) -> Result<(), OutboundRequestError> {
-        self.items = self.items.saturating_add(count);
-        if self.items > self.budget.max_items {
-            return Err(OutboundRequestError::Fatal(
-                "legacy response contained more items than requested".into(),
-            ));
-        }
-        Ok(())
-    }
-}
-
-fn legacy_inventory_count(
-    payload: &[u8],
-    kind: LegacyResponseKind,
-) -> Result<usize, OutboundRequestError> {
-    let mut reader = Cursor::new(payload);
-    let count = usize::from(
-        CompactSizeMessage::zcash_deserialize(&mut reader)
-            .map_err(|error| OutboundRequestError::Fatal(Box::new(error)))?,
-    );
-
-    match kind {
-        LegacyResponseKind::Blocks | LegacyResponseKind::BlockHashes => {
-            let consumed = usize::try_from(reader.position())
-                .map_err(|error| OutboundRequestError::Fatal(Box::new(error)))?;
-            let expected_len =
-                consumed.saturating_add(count.saturating_mul(LEGACY_BLOCK_HASH_BYTES));
-            if expected_len != payload.len() {
-                return Err(OutboundRequestError::Fatal(
-                    "legacy block inventory has trailing or truncated bytes".into(),
-                ));
-            }
-        }
-        LegacyResponseKind::Transactions | LegacyResponseKind::TransactionIds => {
-            for _ in 0..count {
-                let inventory = InventoryHash::zcash_deserialize(&mut reader)
-                    .map_err(|error| OutboundRequestError::Fatal(Box::new(error)))?;
-                if inventory.unmined_tx_id().is_none() {
-                    return Err(OutboundRequestError::Fatal(
-                        "legacy transaction inventory contained a non-transaction item".into(),
-                    ));
-                }
-            }
-            reject_legacy_inventory_trailing(payload, &reader)?;
-        }
-        LegacyResponseKind::BlockHeaders | LegacyResponseKind::Pong | LegacyResponseKind::Nil => {
-            return Err(OutboundRequestError::Local(
-                "legacy response kind does not use inventory counts".into(),
-            ));
-        }
-    }
-
-    Ok(count)
-}
-
-fn legacy_header_count(payload: &[u8]) -> Result<usize, OutboundRequestError> {
-    let mut reader = Cursor::new(payload);
-    let count = usize::from(
-        CompactSizeMessage::zcash_deserialize(&mut reader)
-            .map_err(|error| OutboundRequestError::Fatal(Box::new(error)))?,
-    );
-    if count > MAX_HEADERS_PER_MESSAGE {
-        return Err(OutboundRequestError::Fatal(
-            "legacy headers response exceeded header count cap".into(),
-        ));
-    }
-    for _ in 0..count {
-        CountedHeader::zcash_deserialize(&mut reader)
-            .map_err(|error| OutboundRequestError::Fatal(Box::new(error)))?;
-    }
-    reject_legacy_inventory_trailing(payload, &reader)?;
-    Ok(count)
-}
-
-fn reject_legacy_inventory_trailing(
-    payload: &[u8],
-    reader: &Cursor<&[u8]>,
-) -> Result<(), OutboundRequestError> {
-    if usize::try_from(reader.position())
-        .map_err(|error| OutboundRequestError::Fatal(Box::new(error)))?
-        != payload.len()
-    {
-        return Err(OutboundRequestError::Fatal(
-            "legacy transaction inventory has trailing bytes".into(),
-        ));
-    }
-    Ok(())
-}
-
-fn legacy_response_id(payload: &[u8]) -> Result<(u64, &[u8]), OutboundRequestError> {
-    if payload.len() < LEGACY_RESPONSE_REQUEST_ID_BYTES {
-        return Err(OutboundRequestError::Fatal(
-            "truncated legacy response id".into(),
-        ));
-    }
-    let mut id = [0; LEGACY_RESPONSE_REQUEST_ID_BYTES];
-    id.copy_from_slice(&payload[..LEGACY_RESPONSE_REQUEST_ID_BYTES]);
-    Ok((
-        u64::from_le_bytes(id),
-        &payload[LEGACY_RESPONSE_REQUEST_ID_BYTES..],
-    ))
-}
-
-fn legacy_response_chunk_header(
-    payload: &[u8],
-) -> Result<(u64, bool, &[u8]), OutboundRequestError> {
-    if payload.len() < LEGACY_RESPONSE_CHUNK_HEADER_BYTES {
-        return Err(OutboundRequestError::Fatal(
-            "truncated legacy response chunk".into(),
-        ));
-    }
-    let (request_id, payload) = legacy_response_id(payload)?;
-    Ok((request_id, payload[0] != 0, &payload[1..]))
 }
 
 async fn write_response_frame(
@@ -9112,8 +7827,6 @@ fn stream_kind_label(stream_kind: u16) -> &'static str {
     match stream_kind {
         0 => "control",
         1 => "request",
-        LEGACY_GOSSIP_STREAM_KIND => "gossip",
-        LEGACY_REQUEST_STREAM_KIND => "legacy_request",
         DISCOVERY_STREAM_KIND => "discovery",
         HEADER_SYNC_STREAM_KIND => "header_sync",
         ZAKURA_STREAM_BLOCK_SYNC => "block_sync",
@@ -9488,7 +8201,6 @@ impl ZakuraHandlerError {
 mod tests {
     mod admission_rate;
     mod bootstrap_dial;
-    mod bounded_decoding;
     mod cadence_park;
     pub(super) mod connection;
     mod frame_lifetime;
@@ -9503,17 +8215,15 @@ mod tests {
     use super::*;
     use crate::zakura::P2P_V2_ALPN;
     use crate::{
-        protocol::internal::{InventoryResponse, Response},
         zakura::{
-            legacy_gossip::{
-                LegacyGossipError, LegacyRequestFrame, LegacyRequestKind, LegacyResponseCodec,
-                RequestedInventory,
+            testkit::{
+                await_until, LocalEndpointFactory, ZakuraTestNode, TEST_RECORDER_REQUEST_STREAM,
+                TEST_RECORDER_STREAM, ZAKURA_CAP_TEST_RECORDER,
             },
-            testkit::{await_until, LocalEndpointFactory, ZakuraTestNode},
             Event, HeaderSyncMisbehavior, PeerSession, ServicePeerLimits,
             LOCAL_MAX_CONTROL_FRAME_BYTES, LOCAL_MAX_MESSAGE_BYTES, MAX_BS_FRAME_BYTES,
             MAX_HS_MESSAGE_BYTES, ZAKURA_CAP_BLOCK_SYNC_REGULATED, ZAKURA_CAP_DISCOVERY,
-            ZAKURA_CAP_HEADER_SYNC, ZAKURA_CAP_LEGACY_GOSSIP, ZAKURA_HEADER_SYNC_STREAM_VERSION,
+            ZAKURA_CAP_HEADER_SYNC, ZAKURA_HEADER_SYNC_STREAM_VERSION,
             ZAKURA_REGULATED_BLOCK_SYNC_STREAM_VERSION,
         },
         P2pStack,
@@ -9521,9 +8231,8 @@ mod tests {
     use zakura_chain::{
         block::{self, Block},
         serialization::{ZcashDeserialize, MAX_PROTOCOL_MESSAGE_LEN},
-        transaction::{self, UnminedTxId},
     };
-    use zakura_test::vectors::{BLOCK_MAINNET_GENESIS_BYTES, BLOCK_TESTNET_141042_BYTES};
+    use zakura_test::vectors::BLOCK_MAINNET_GENESIS_BYTES;
 
     /// The stream window check compares against block sync's frame cap, so no
     /// other native stream kind may carry a larger frame.
@@ -9531,9 +8240,8 @@ mod tests {
     fn block_sync_carries_the_largest_native_frame() {
         use crate::zakura::header_sync::v9::{CommonMessage, RegtestMessage};
 
-        let streams: Vec<Stream> = super::super::legacy_gossip::legacy_gossip_streams()
+        let streams: Vec<Stream> = CommonMessage::LAYOUT
             .iter()
-            .chain(&CommonMessage::LAYOUT)
             .chain(&RegtestMessage::LAYOUT)
             .copied()
             .collect();
@@ -9951,23 +8659,6 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct NoopService;
-
-    impl Service for NoopService {
-        fn name(&self) -> &'static str {
-            "noop"
-        }
-
-        fn streams(&self) -> &[Stream] {
-            &[]
-        }
-
-        fn add_peer(&self, _peer: Peer) {}
-
-        fn remove_peer(&self, _peer: &ZakuraPeerId, _conn_id: ZakuraConnId) {}
-    }
-
-    #[derive(Debug)]
     struct DeclaredStreamService {
         streams: Vec<Stream>,
     }
@@ -10122,7 +8813,6 @@ mod tests {
             let supervisor = supervisor.clone();
             async move {
                 let peer = test_peer(byte);
-                let (outbound_tx, _outbound_rx) = mpsc::channel(1);
                 let token = CancellationToken::new();
                 supervisor
                     .register(
@@ -10131,7 +8821,6 @@ mod tests {
                         &[],
                         Some(IpAddr::from([203, 0, 113, byte])),
                         [byte; TRANSCRIPT_HASH_BYTES],
-                        ZakuraPeerHandle::new_for_tests(peer.clone(), outbound_tx),
                         token.clone(),
                         CloseCause::new(),
                         direction,
@@ -10183,7 +8872,6 @@ mod tests {
             "a concurrent handoff cannot share one connection registration",
         );
 
-        let (outbound_tx, _outbound_rx) = mpsc::channel(1);
         let registration = supervisor
             .register(
                 test_conn_id(),
@@ -10191,11 +8879,10 @@ mod tests {
                 &[],
                 Some("192.0.2.6".parse().expect("test IP parses")),
                 [6; TRANSCRIPT_HASH_BYTES],
-                ZakuraPeerHandle::new_for_tests(peer_id.clone(), outbound_tx),
                 CancellationToken::new(),
                 CloseCause::new(),
                 ServicePeerDirection::Inbound,
-                ZAKURA_CAP_LEGACY_GOSSIP,
+                ZAKURA_CAP_TEST_RECORDER,
             )
             .await;
         let conn_id = registered_conn_id(registration);
@@ -10269,34 +8956,6 @@ mod tests {
     /// A disconnected peer leaves request selection at once, before its
     /// connection task deregisters it.
     #[tokio::test]
-    async fn disconnected_peer_leaves_outbound_selection_before_cleanup() {
-        let supervisor = ZakuraSupervisorHandle::new(1);
-        let peer = test_peer(12);
-        let (outbound_tx, _outbound_rx) = mpsc::channel(1);
-        registered_conn_id(
-            supervisor
-                .register(
-                    test_conn_id(),
-                    peer.clone(),
-                    &[],
-                    Some("203.0.113.12".parse().expect("test ip parses")),
-                    [0; TRANSCRIPT_HASH_BYTES],
-                    ZakuraPeerHandle::new_for_tests(peer.clone(), outbound_tx),
-                    CancellationToken::new(),
-                    CloseCause::new(),
-                    ServicePeerDirection::Inbound,
-                    ZAKURA_CAP_LEGACY_GOSSIP,
-                )
-                .await,
-        );
-        assert_eq!(supervisor.outbound_peer_handles().await.len(), 1);
-
-        assert!(supervisor.disconnect_peer(&peer).await);
-        assert_eq!(supervisor.registered_ids().await, vec![peer]);
-        assert!(supervisor.outbound_peer_handles().await.is_empty());
-    }
-
-    #[tokio::test]
     async fn upgraded_winner_registers_second_loser_cleanup_is_generation_guarded() {
         let supervisor = ZakuraSupervisorHandle::new(1);
         let peer = test_peer(11);
@@ -10316,8 +8975,6 @@ mod tests {
             transcript_hash: [u8; TRANSCRIPT_HASH_BYTES],
             token: CancellationToken,
         ) -> ZakuraRegistration {
-            let (outbound_tx, _outbound_rx) = mpsc::channel(1);
-            let outbound_handle = ZakuraPeerHandle::new_for_tests(peer.clone(), outbound_tx);
             supervisor
                 .register(
                     conn_id,
@@ -10325,11 +8982,10 @@ mod tests {
                     &[],
                     Some(remote_ip),
                     transcript_hash,
-                    outbound_handle,
                     token,
                     CloseCause::new(),
                     ServicePeerDirection::Inbound,
-                    ZAKURA_CAP_LEGACY_GOSSIP | ZAKURA_CAP_HEADER_SYNC,
+                    ZAKURA_CAP_HEADER_SYNC,
                 )
                 .await
         }
@@ -10388,7 +9044,7 @@ mod tests {
             state.debug_assert_accounting();
         }
         assert_eq!(supervisor.registered_ids().await, vec![peer.clone()]);
-        assert_eq!(supervisor.outbound_peer_handles().await.len(), 1);
+        assert_eq!(supervisor.registered_ids().await.len(), 1);
 
         supervisor.deregister(&peer, winning_conn).await;
         let state = supervisor.inner.lock().await;
@@ -10531,7 +9187,7 @@ mod tests {
             kind: 61,
             version: 1,
             frame_cap: 1024,
-            capability: ZAKURA_CAP_LEGACY_GOSSIP,
+            capability: ZAKURA_CAP_TEST_RECORDER,
             ..Stream::PERSISTENT
         };
         let service = GenerationGuardedRecordingService::new(vec![stream]);
@@ -10548,7 +9204,7 @@ mod tests {
             winning_conn,
             peer.clone(),
             Some(remote_ip),
-            ZAKURA_CAP_LEGACY_GOSSIP,
+            ZAKURA_CAP_TEST_RECORDER,
             ServicePeerDirection::Inbound,
             streams,
             winning_service_token.clone(),
@@ -10563,7 +9219,7 @@ mod tests {
             losing_conn,
             peer.clone(),
             Some(remote_ip),
-            ZAKURA_CAP_LEGACY_GOSSIP,
+            ZAKURA_CAP_TEST_RECORDER,
             ServicePeerDirection::Inbound,
             stale_streams,
             stale_service_token.clone(),
@@ -10578,7 +9234,7 @@ mod tests {
             "stale loser add must not cancel the winner's service token",
         );
 
-        registry.remove_peer(&peer, losing_conn, ZAKURA_CAP_LEGACY_GOSSIP);
+        registry.remove_peer(&peer, losing_conn, ZAKURA_CAP_TEST_RECORDER);
         supervisor.deregister(&peer, losing_conn).await;
 
         assert_eq!(
@@ -10606,7 +9262,7 @@ mod tests {
             state.debug_assert_accounting();
         }
 
-        registry.remove_peer(&peer, winning_conn, ZAKURA_CAP_LEGACY_GOSSIP);
+        registry.remove_peer(&peer, winning_conn, ZAKURA_CAP_TEST_RECORDER);
         supervisor.deregister(&peer, winning_conn).await;
     }
 
@@ -10646,7 +9302,7 @@ mod tests {
             kind: 62,
             version: 1,
             frame_cap: 1024,
-            capability: ZAKURA_CAP_LEGACY_GOSSIP,
+            capability: ZAKURA_CAP_TEST_RECORDER,
             ..Stream::PERSISTENT
         };
         let service = GenerationGuardedRecordingService::new(vec![stream]);
@@ -10660,7 +9316,7 @@ mod tests {
             conn_id,
             peer.clone(),
             None,
-            ZAKURA_CAP_LEGACY_GOSSIP,
+            ZAKURA_CAP_TEST_RECORDER,
             ServicePeerDirection::Inbound,
             HashMap::from([(stream.kind, (inbound_rx, outbound_tx))]),
             disconnect_token.clone(),
@@ -10674,7 +9330,7 @@ mod tests {
             conn_id,
             disconnect_token.clone(),
         );
-        cleanup_guard.add_admitted_capabilities(ZAKURA_CAP_LEGACY_GOSSIP);
+        cleanup_guard.add_admitted_capabilities(ZAKURA_CAP_TEST_RECORDER);
         drop(cleanup_guard);
 
         assert!(
@@ -10817,8 +9473,6 @@ mod tests {
         peer: ZakuraPeerId,
         disconnect_token: CancellationToken,
     ) -> ZakuraConnId {
-        let (outbound_tx, _outbound_rx) = mpsc::channel(1);
-        let outbound_handle = ZakuraPeerHandle::new_for_tests(peer.clone(), outbound_tx);
         let registration = supervisor
             .register(
                 test_conn_id(),
@@ -10826,11 +9480,10 @@ mod tests {
                 &[],
                 None,
                 [peer.as_bytes()[0]; TRANSCRIPT_HASH_BYTES],
-                outbound_handle,
                 disconnect_token,
                 CloseCause::new(),
                 ServicePeerDirection::Inbound,
-                ZAKURA_CAP_LEGACY_GOSSIP | ZAKURA_CAP_HEADER_SYNC,
+                ZAKURA_CAP_HEADER_SYNC,
             )
             .await;
 
@@ -10845,8 +9498,6 @@ mod tests {
         transcript_hash: [u8; TRANSCRIPT_HASH_BYTES],
         disconnect_token: CancellationToken,
     ) -> ZakuraRegistration {
-        let (outbound_tx, _outbound_rx) = mpsc::channel(1);
-        let outbound_handle = ZakuraPeerHandle::new_for_tests(peer.clone(), outbound_tx);
         supervisor
             .register(
                 conn_id,
@@ -10854,11 +9505,10 @@ mod tests {
                 &[],
                 remote_ip,
                 transcript_hash,
-                outbound_handle,
                 disconnect_token,
                 CloseCause::new(),
                 ServicePeerDirection::Inbound,
-                ZAKURA_CAP_LEGACY_GOSSIP | ZAKURA_CAP_HEADER_SYNC,
+                ZAKURA_CAP_HEADER_SYNC,
             )
             .await
     }
@@ -10962,10 +9612,7 @@ mod tests {
         let _guard = zakura_test::init();
         let config = Config::for_test(P2pStack::Legacy);
 
-        let endpoint = spawn_zakura_endpoint(&config, |_supervisor, _trace| {
-            Arc::new(NoopService) as Arc<dyn Service>
-        })
-        .await?;
+        let endpoint = spawn_zakura_endpoint(&config).await?;
 
         assert!(endpoint.is_none());
         Ok(())
@@ -10993,10 +9640,7 @@ mod tests {
             .budgeted_max_connections(&config.network)
             .is_err());
 
-        let endpoint = spawn_zakura_endpoint(&config, |_supervisor, _trace| {
-            Arc::new(NoopService) as Arc<dyn Service>
-        })
-        .await?;
+        let endpoint = spawn_zakura_endpoint(&config).await?;
 
         assert!(endpoint.is_some());
         Ok(())
@@ -11009,11 +9653,9 @@ mod tests {
         config.zakura.block_sync.peer_limits.max_inbound_peers = 3_000;
         config.zakura.block_sync.peer_limits.max_outbound_peers = 634;
 
-        let error = spawn_zakura_endpoint(&config, |_supervisor, _trace| {
-            Arc::new(NoopService) as Arc<dyn Service>
-        })
-        .await
-        .expect_err("an unfundable block-sync config must not start the endpoint");
+        let error = spawn_zakura_endpoint(&config)
+            .await
+            .expect_err("an unfundable block-sync config must not start the endpoint");
         assert!(
             error
                 .to_string()
@@ -11037,11 +9679,9 @@ mod tests {
             u64::from(limits.quic.stream_receive_window_bytes),
             limits.reactor_shares().stream_receive_window()
         );
-        let endpoint = spawn_zakura_endpoint(&config, |_supervisor, _trace| {
-            Arc::new(NoopService) as Arc<dyn Service>
-        })
-        .await
-        .expect("the reactor shares fund every native frame");
+        let endpoint = spawn_zakura_endpoint(&config)
+            .await
+            .expect("the reactor shares fund every native frame");
         drop(endpoint);
     }
 
@@ -11062,12 +9702,7 @@ mod tests {
         };
         let v4 = |port: u16| format!("127.0.0.1:{port}");
         let mapped = |port: u16| format!("[::ffff:127.0.0.1]:{port}");
-        let spawn = |config: Config| async move {
-            spawn_zakura_endpoint(&config, |_supervisor, _trace| {
-                Arc::new(NoopService) as Arc<dyn Service>
-            })
-            .await
-        };
+        let spawn = |config: Config| async move { spawn_zakura_endpoint(&config).await };
 
         let nine = (8233..8242).map(v4).collect::<Vec<_>>();
         let error = spawn(config_with(&nine))
@@ -11112,7 +9747,6 @@ mod tests {
 
         let error = spawn_zakura_endpoint_with_services(
             &config,
-            |_supervisor, _trace| Arc::new(NoopService),
             None,
             vec![CustomService {
                 service: Arc::new(OrderedStreamService {
@@ -11137,11 +9771,9 @@ mod tests {
         let _guard = zakura_test::init();
         let config = Config::for_test(P2pStack::Dual);
 
-        let endpoint = spawn_zakura_endpoint(&config, |_supervisor, _trace| {
-            Arc::new(NoopService) as Arc<dyn Service>
-        })
-        .await?
-        .expect("v2_p2p is enabled in test config");
+        let endpoint = spawn_zakura_endpoint(&config)
+            .await?
+            .expect("v2_p2p is enabled in test config");
 
         assert!(endpoint.header_sync().is_some());
         endpoint.shutdown().await;
@@ -11161,11 +9793,9 @@ mod tests {
         config.zakura.max_pending_handshakes = 1;
         config.zakura.peer_memory_budget_bytes =
             u64::try_from(config.zakura.quic_memory_bytes(&config.network, 2, &[]))?;
-        let endpoint = spawn_zakura_endpoint(&config, |_supervisor, _trace| {
-            Arc::new(NoopService) as Arc<dyn Service>
-        })
-        .await?
-        .expect("v2_p2p is enabled in test config");
+        let endpoint = spawn_zakura_endpoint(&config)
+            .await?
+            .expect("v2_p2p is enabled in test config");
         assert!(endpoint.discovery_admission_capacity() > 0);
 
         // Three dials to a socket that never answers hold every live slot.
@@ -11209,11 +9839,9 @@ mod tests {
     async fn endpoint_shutdown_stops_header_sync_task() -> Result<(), BoxError> {
         let _guard = zakura_test::init();
         let config = Config::for_test(P2pStack::Dual);
-        let endpoint = spawn_zakura_endpoint(&config, |_supervisor, _trace| {
-            Arc::new(NoopService) as Arc<dyn Service>
-        })
-        .await?
-        .expect("v2_p2p is enabled in test config");
+        let endpoint = spawn_zakura_endpoint(&config)
+            .await?
+            .expect("v2_p2p is enabled in test config");
         let header_sync = endpoint
             .header_sync()
             .expect("header sync handle exists for a v2 endpoint");
@@ -11245,11 +9873,9 @@ mod tests {
     async fn endpoint_shutdown_stops_maintained_native_dial_loop() -> Result<(), BoxError> {
         let _guard = zakura_test::init();
         let config = Config::for_test(P2pStack::Dual);
-        let endpoint = spawn_zakura_endpoint(&config, |_supervisor, _trace| {
-            Arc::new(NoopService) as Arc<dyn Service>
-        })
-        .await?
-        .expect("v2_p2p is enabled in test config");
+        let endpoint = spawn_zakura_endpoint(&config)
+            .await?
+            .expect("v2_p2p is enabled in test config");
 
         // 192.0.2.0/24 is TEST-NET-1 (RFC 5737): guaranteed unreachable, so the
         // maintained loop stays in connect/backoff and never finishes on its own.
@@ -11285,11 +9911,9 @@ mod tests {
     async fn endpoint_shutdown_stops_discovery_candidate_dialer() -> Result<(), BoxError> {
         let _guard = zakura_test::init();
         let config = Config::for_test(P2pStack::Dual);
-        let endpoint = spawn_zakura_endpoint(&config, |_supervisor, _trace| {
-            Arc::new(NoopService) as Arc<dyn Service>
-        })
-        .await?
-        .expect("v2_p2p is enabled in test config");
+        let endpoint = spawn_zakura_endpoint(&config)
+            .await?
+            .expect("v2_p2p is enabled in test config");
 
         let limits = ZakuraLocalLimits::from_config(&config);
         let handshake = ZakuraHandshakeConfig::for_network(&config.network);
@@ -11342,11 +9966,9 @@ mod tests {
     async fn failed_legacy_upgrade_does_not_leak_maintained_dial() -> Result<(), BoxError> {
         let _guard = zakura_test::init();
         let config = Config::for_test(P2pStack::Dual);
-        let endpoint = spawn_zakura_endpoint(&config, |_supervisor, _trace| {
-            Arc::new(NoopService) as Arc<dyn Service>
-        })
-        .await?
-        .expect("v2_p2p is enabled in test config");
+        let endpoint = spawn_zakura_endpoint(&config)
+            .await?
+            .expect("v2_p2p is enabled in test config");
 
         // The Accept the attacker would advertise: a real 32-byte node id
         // (so `node_addr_from_hints` builds a `NodeAddr` and the dial spawns)
@@ -11380,11 +10002,9 @@ mod tests {
     async fn maintained_upgrade_dial_keeps_its_original_handoff_owner() -> Result<(), BoxError> {
         let _guard = zakura_test::init();
         let config = Config::for_test(P2pStack::Dual);
-        let endpoint = spawn_zakura_endpoint(&config, |_supervisor, _trace| {
-            Arc::new(NoopService) as Arc<dyn Service>
-        })
-        .await?
-        .expect("v2_p2p is enabled in test config");
+        let endpoint = spawn_zakura_endpoint(&config)
+            .await?
+            .expect("v2_p2p is enabled in test config");
         let node_id = LocalEndpointFactory::secret_key(0x0BAD_CAFE).public();
         let peer_id = ZakuraPeerId::new(node_id.as_bytes().to_vec())?;
         let node_addr = NodeAddr::with_addrs(
@@ -11412,11 +10032,9 @@ mod tests {
         config: Config,
         seed: u64,
     ) -> Result<(ZakuraEndpoint, QuicEndpoint, NodeAddr), BoxError> {
-        let endpoint = spawn_zakura_endpoint(&config, |_supervisor, _trace| {
-            Arc::new(NoopService) as Arc<dyn Service>
-        })
-        .await?
-        .expect("v2_p2p is enabled in test config");
+        let endpoint = spawn_zakura_endpoint(&config)
+            .await?
+            .expect("v2_p2p is enabled in test config");
         let other_cohort = LocalEndpointFactory::new().endpoint(seed).await?;
         let (connection_tx, _connection_rx) = mpsc::channel(1);
         let (stream_tx, _stream_rx) = mpsc::channel(1);
@@ -11553,7 +10171,6 @@ mod tests {
         server_config.zakura.bootstrap_peers.clear();
         let server = spawn_zakura_endpoint_with_services(
             &server_config,
-            |_supervisor, _trace| Arc::new(NoopService),
             None,
             vec![CustomService {
                 service: Arc::new(OrderedStreamService {
@@ -11581,7 +10198,6 @@ mod tests {
         client_config.zakura.bootstrap_peers = vec![format!("{}@{server_direct}", server_addr.id)];
         let client = spawn_zakura_endpoint_with_services(
             &client_config,
-            |_supervisor, _trace| Arc::new(NoopService),
             None,
             vec![CustomService {
                 service: Arc::new(OrderedStreamService {
@@ -11930,8 +10546,6 @@ mod tests {
             peer: &ZakuraPeerId,
             token: CancellationToken,
         ) -> ZakuraRegistration {
-            let (outbound_tx, _outbound_rx) = mpsc::channel(1);
-            let outbound_handle = ZakuraPeerHandle::new_for_tests(peer.clone(), outbound_tx);
             supervisor
                 .register(
                     test_conn_id(),
@@ -11939,11 +10553,10 @@ mod tests {
                     &[],
                     None,
                     [peer.as_bytes()[0]; TRANSCRIPT_HASH_BYTES],
-                    outbound_handle,
                     token,
                     CloseCause::new(),
                     ServicePeerDirection::Inbound,
-                    ZAKURA_CAP_LEGACY_GOSSIP | ZAKURA_CAP_HEADER_SYNC,
+                    ZAKURA_CAP_HEADER_SYNC,
                 )
                 .await
         }
@@ -12003,8 +10616,6 @@ mod tests {
             ip: IpAddr,
             token: CancellationToken,
         ) -> ZakuraRegistration {
-            let (outbound_tx, _outbound_rx) = mpsc::channel(1);
-            let outbound_handle = ZakuraPeerHandle::new_for_tests(peer.clone(), outbound_tx);
             supervisor
                 .register(
                     test_conn_id(),
@@ -12012,11 +10623,10 @@ mod tests {
                     &[],
                     Some(ip),
                     [peer.as_bytes()[0]; TRANSCRIPT_HASH_BYTES],
-                    outbound_handle,
                     token,
                     CloseCause::new(),
                     ServicePeerDirection::Inbound,
-                    ZAKURA_CAP_LEGACY_GOSSIP | ZAKURA_CAP_HEADER_SYNC,
+                    ZAKURA_CAP_HEADER_SYNC,
                 )
                 .await
         }
@@ -12068,8 +10678,6 @@ mod tests {
             peer: ZakuraPeerId,
             ip: IpAddr,
         ) -> ZakuraRegistration {
-            let (outbound_tx, _outbound_rx) = mpsc::channel(1);
-            let outbound_handle = ZakuraPeerHandle::new_for_tests(peer.clone(), outbound_tx);
             supervisor
                 .register(
                     test_conn_id(),
@@ -12077,7 +10685,6 @@ mod tests {
                     &[],
                     Some(ip),
                     [peer.as_bytes()[0]; TRANSCRIPT_HASH_BYTES],
-                    outbound_handle,
                     CancellationToken::new(),
                     CloseCause::new(),
                     ServicePeerDirection::Inbound,
@@ -12138,8 +10745,6 @@ mod tests {
             ip: Option<IpAddr>,
             token: CancellationToken,
         ) -> ZakuraRegistration {
-            let (outbound_tx, _outbound_rx) = mpsc::channel(1);
-            let outbound_handle = ZakuraPeerHandle::new_for_tests(peer.clone(), outbound_tx);
             supervisor
                 .register(
                     test_conn_id(),
@@ -12147,11 +10752,10 @@ mod tests {
                     &[],
                     ip,
                     [peer.as_bytes()[0]; TRANSCRIPT_HASH_BYTES],
-                    outbound_handle,
                     token,
                     CloseCause::new(),
                     ServicePeerDirection::Inbound,
-                    ZAKURA_CAP_LEGACY_GOSSIP | ZAKURA_CAP_HEADER_SYNC,
+                    ZAKURA_CAP_HEADER_SYNC,
                 )
                 .await
         }
@@ -12351,7 +10955,6 @@ mod tests {
 
         let replacement_cancel = CancellationToken::new();
         let replacement_cause = CloseCause::new();
-        let (outbound, _outbound_recv) = mpsc::channel(1);
         let replacement = registered_conn_id(
             supervisor
                 .register(
@@ -12360,7 +10963,6 @@ mod tests {
                     &[],
                     None,
                     [0; TRANSCRIPT_HASH_BYTES],
-                    ZakuraPeerHandle::new_for_tests(peer.clone(), outbound),
                     replacement_cancel.clone(),
                     replacement_cause.clone(),
                     ServicePeerDirection::Inbound,
@@ -12376,7 +10978,7 @@ mod tests {
         );
         assert!(!replacement_cancel.is_cancelled());
         assert_eq!(replacement_cause.get(), None);
-        assert_eq!(supervisor.outbound_peer_handles().await.len(), 1);
+        assert_eq!(supervisor.registered_ids().await.len(), 1);
 
         assert!(
             supervisor
@@ -12870,7 +11472,7 @@ mod tests {
         let idle_timeout = Duration::from_millis(250);
         let mut limits = test_connection_limits();
         limits.idle_timeout = idle_timeout;
-        let stream_kind = LEGACY_GOSSIP_STREAM_KIND;
+        let stream_kind = TEST_RECORDER_STREAM;
         let connection_token = CancellationToken::new();
         let (freshness_tx, freshness_rx) = watch::channel(Instant::now());
 
@@ -12882,7 +11484,7 @@ mod tests {
                 kind: stream_kind,
                 version: ZAKURA_STREAM_VERSION_1,
                 frame_cap: LOCAL_MAX_CONTROL_FRAME_BYTES,
-                capability: ZAKURA_CAP_LEGACY_GOSSIP,
+                capability: ZAKURA_CAP_TEST_RECORDER,
                 ..Stream::PERSISTENT
             };
             let context = StreamWorkerContext {
@@ -13725,52 +12327,6 @@ mod tests {
             .expect("the attached precheck rejects the first header without its payload");
         timeout(Duration::from_secs(1), workers.join_next()).await?;
 
-        // Legacy streams have no rows, but their request budget still rejects
-        // a header before the peer supplies any payload bytes.
-        let mut legacy = LegacyResponseReadState::new(
-            LegacyResponseBudget::from_request(
-                LEGACY_REQUEST_PING,
-                &[],
-                test_connection_limits(),
-                test_connection_limits().max_frame_bytes,
-            )
-            .unwrap(),
-        );
-        for (payload_len, expected) in [
-            (9, FrameRejection::AboveReservation { bytes: 8 }),
-            (0, FrameRejection::Unsolicited),
-        ] {
-            let _open = read_header(LEGACY_RESPONSE_PONG, payload_len).await?;
-            let (_, mut recv) = timeout(Duration::from_secs(2), stream_rx.recv())
-                .await?
-                .unwrap();
-            let result = timeout(
-                Duration::from_secs(1),
-                read_frame(
-                    &mut recv,
-                    stream.frame_cap,
-                    FrameFilter::new(None, InboundReader::Requester).with_precheck(Some(&legacy)),
-                    Duration::from_secs(5),
-                    Some(Duration::from_secs(5)),
-                ),
-            )
-            .await
-            .expect("the legacy budget rejects a header without reading its payload");
-            assert_eq!(rejected(result), Some(expected));
-            if legacy.frames == 0 {
-                legacy
-                    .validate_frame(
-                        1,
-                        Frame {
-                            message_type: LEGACY_RESPONSE_PONG,
-                            flags: 0,
-                            payload: 1u64.to_le_bytes().to_vec(),
-                        },
-                    )
-                    .expect("the first pong fits its request budget");
-            }
-        }
-
         // Requests are not responses: the precheck does not apply.
         let (_connection, mut send) = read_header(message_type::GET, 4).await?;
         timeout(Duration::from_secs(2), send.write_all(&[0; 4])).await??;
@@ -14121,10 +12677,10 @@ mod tests {
         // would reject it, but only after read_frame allocated and read it.
         const OVER_MESSAGE_PAYLOAD_LEN: u32 = 2048;
         let stream = Stream {
-            kind: LEGACY_GOSSIP_STREAM_KIND,
+            kind: TEST_RECORDER_STREAM,
             version: ZAKURA_STREAM_VERSION_1,
             frame_cap: LOCAL_MAX_CONTROL_FRAME_BYTES,
-            capability: ZAKURA_CAP_LEGACY_GOSSIP,
+            capability: ZAKURA_CAP_TEST_RECORDER,
             ..Stream::PERSISTENT
         };
 
@@ -14527,17 +13083,17 @@ mod tests {
     fn supported_stream_accepts_registered_kinds_at_declared_version_only() {
         let streams = vec![
             Stream {
-                kind: LEGACY_GOSSIP_STREAM_KIND,
+                kind: TEST_RECORDER_STREAM,
                 version: ZAKURA_STREAM_VERSION_1,
                 frame_cap: 1024,
-                capability: ZAKURA_CAP_LEGACY_GOSSIP,
+                capability: ZAKURA_CAP_TEST_RECORDER,
                 ..Stream::PERSISTENT
             },
             Stream {
-                kind: LEGACY_REQUEST_STREAM_KIND,
+                kind: TEST_RECORDER_REQUEST_STREAM,
                 version: ZAKURA_STREAM_VERSION_1,
                 frame_cap: 1024,
-                capability: ZAKURA_CAP_LEGACY_GOSSIP,
+                capability: ZAKURA_CAP_TEST_RECORDER,
                 ..Stream::REQUEST_RESPONSE
             },
             Stream {
@@ -14574,8 +13130,8 @@ mod tests {
             ServiceRegistry::new(services).expect("test registry declares unique stream kinds");
 
         for (kind, version) in [
-            (LEGACY_GOSSIP_STREAM_KIND, ZAKURA_STREAM_VERSION_1),
-            (LEGACY_REQUEST_STREAM_KIND, ZAKURA_STREAM_VERSION_1),
+            (TEST_RECORDER_STREAM, ZAKURA_STREAM_VERSION_1),
+            (TEST_RECORDER_REQUEST_STREAM, ZAKURA_STREAM_VERSION_1),
             (DISCOVERY_STREAM_KIND, ZAKURA_STREAM_VERSION_1),
             (HEADER_SYNC_STREAM_KIND, ZAKURA_HEADER_SYNC_STREAM_VERSION),
             (ZAKURA_STREAM_BLOCK_SYNC, ZAKURA_STREAM_VERSION_1),
@@ -14615,432 +13171,21 @@ mod tests {
             );
         }
 
-        assert_eq!(stream_kind_label(2), "gossip");
-        assert_eq!(stream_kind_label(3), "legacy_request");
         assert_eq!(stream_kind_label(4), "discovery");
         assert_eq!(stream_kind_label(5), "header_sync");
         assert_eq!(stream_kind_label(6), "block_sync");
 
-        for kind in [0u16, 1, 7, 255, u16::MAX] {
+        // Kinds 2 and 3 carried legacy gossip and requests, which Zakura retired.
+        for kind in [0u16, 1, 2, 3, 7, 255, u16::MAX] {
             assert!(
                 !is_supported_stream(&registry, kind, ZAKURA_STREAM_VERSION_1),
                 "unknown kind {kind} must be rejected even at version 1"
             );
         }
 
-        for kind in [7u16, 255, u16::MAX] {
+        for kind in [2u16, 3, 7, 255, u16::MAX] {
             assert_eq!(stream_kind_label(kind), "unknown");
         }
-    }
-
-    #[test]
-    fn legacy_transport_response_validator_accepts_codec_frames() -> Result<(), BoxError> {
-        let block = Arc::new(Block::zcash_deserialize(
-            BLOCK_TESTNET_141042_BYTES.as_slice(),
-        )?);
-        let header = block::CountedHeader {
-            header: block.header.clone(),
-        };
-        let tx_id = legacy_tx_id(7);
-
-        assert_codec_frames_validate_at_transport(
-            LegacyRequestFrame::BlocksByHash(vec![block.hash()]),
-            LegacyRequestKind::Blocks,
-            Response::Blocks(vec![InventoryResponse::Available((block.into(), None))]),
-        )?;
-        assert_codec_frames_validate_at_transport(
-            LegacyRequestFrame::TransactionsById(vec![tx_id]),
-            LegacyRequestKind::Transactions,
-            Response::Transactions(vec![InventoryResponse::Missing(tx_id)]),
-        )?;
-        assert_codec_frames_validate_at_transport(
-            LegacyRequestFrame::FindBlocks {
-                known_blocks: vec![block_hash(1)],
-                stop: None,
-            },
-            LegacyRequestKind::FindBlocks,
-            Response::BlockHashes(vec![block_hash(2)]),
-        )?;
-        assert_codec_frames_validate_at_transport(
-            LegacyRequestFrame::FindHeaders {
-                known_blocks: vec![block_hash(1)],
-                stop: None,
-            },
-            LegacyRequestKind::FindHeaders,
-            Response::BlockHeaders(vec![header.header.clone().into()]),
-        )?;
-        assert_codec_frames_validate_at_transport(
-            LegacyRequestFrame::MempoolTransactionIds,
-            LegacyRequestKind::MempoolTransactionIds,
-            Response::TransactionIds(vec![tx_id]),
-        )?;
-        assert_codec_frames_validate_at_transport(
-            LegacyRequestFrame::Ping,
-            LegacyRequestKind::Ping,
-            Response::Pong(Duration::ZERO),
-        )?;
-        assert_codec_frames_validate_at_transport(
-            LegacyRequestFrame::PushTransaction(empty_v5_transaction(8).into()),
-            LegacyRequestKind::PushTransaction,
-            Response::Nil,
-        )?;
-
-        // The inbound service answers an empty FindBlocks/FindHeaders/
-        // MempoolTransactionIds with `Response::Nil`, so a lone nil frame must
-        // round-trip (encode -> transport validate -> decode) for those data
-        // request kinds too, not only PushTransaction.
-        assert_codec_frames_validate_at_transport(
-            LegacyRequestFrame::FindBlocks {
-                known_blocks: vec![block_hash(1)],
-                stop: None,
-            },
-            LegacyRequestKind::FindBlocks,
-            Response::Nil,
-        )?;
-        assert_codec_frames_validate_at_transport(
-            LegacyRequestFrame::FindHeaders {
-                known_blocks: vec![block_hash(1)],
-                stop: None,
-            },
-            LegacyRequestKind::FindHeaders,
-            Response::Nil,
-        )?;
-        assert_codec_frames_validate_at_transport(
-            LegacyRequestFrame::MempoolTransactionIds,
-            LegacyRequestKind::MempoolTransactionIds,
-            Response::Nil,
-        )?;
-
-        Ok(())
-    }
-
-    /// Completed chunks hand their decoded allocation to the response codec,
-    /// while requested-inventory binding still runs at response assembly.
-    #[test]
-    fn legacy_transport_reuses_decoded_inventory() -> Result<(), BoxError> {
-        use zakura_node_services::block_memory::BlockHandle;
-
-        let limits = test_connection_limits();
-        let request_id = 99;
-        let block = Arc::new(Block::zcash_deserialize(
-            BLOCK_TESTNET_141042_BYTES.as_slice(),
-        )?);
-        let transaction = transaction::UnminedTx::from(block.transactions[0].clone());
-        let missing_hash = block_hash(99);
-        let missing_id = legacy_tx_id(99);
-        let cases = [
-            (
-                LegacyRequestFrame::BlocksByHash(vec![block.hash(), missing_hash]),
-                LegacyRequestKind::Blocks,
-                Response::Blocks(vec![
-                    InventoryResponse::Available((block.clone().into(), None)),
-                    InventoryResponse::Missing(missing_hash),
-                ]),
-                RequestedInventory::Blocks([block.hash(), missing_hash].into_iter().collect()),
-            ),
-            (
-                LegacyRequestFrame::TransactionsById(vec![transaction.id(), missing_id]),
-                LegacyRequestKind::Transactions,
-                Response::Transactions(vec![
-                    InventoryResponse::Available((transaction.clone(), None)),
-                    InventoryResponse::Missing(missing_id),
-                ]),
-                RequestedInventory::Transactions(
-                    [transaction.id(), missing_id].into_iter().collect(),
-                ),
-            ),
-        ];
-
-        for (request, kind, response, requested) in cases {
-            let request = request.encode_frame()?;
-            let budget = LegacyResponseBudget::from_request(
-                request.message_type,
-                &request.payload,
-                limits,
-                limits.max_frame_bytes,
-            )
-            .map_err(|error| -> BoxError { format!("{error:?}").into() })?;
-            let item_bytes = match kind {
-                LegacyRequestKind::Blocks => BLOCK_TESTNET_141042_BYTES.len(),
-                LegacyRequestKind::Transactions => transaction.size(),
-                _ => unreachable!("the cases only fetch inventory"),
-            };
-            let frame_cap = u32::try_from(
-                FRAME_HEADER_BYTES + LEGACY_RESPONSE_CHUNK_HEADER_BYTES + item_bytes.div_ceil(2),
-            )?;
-            let frames = LegacyResponseCodec::encode_response(
-                request_id,
-                response.clone(),
-                frame_cap,
-                limits.max_message_bytes,
-            )?;
-            assert!(frames.len() > 2, "the available item spans multiple chunks");
-            let mut state = LegacyResponseReadState::new(budget);
-            let mut items = Vec::new();
-            for frame in frames {
-                if let Some(item) = state
-                    .validate_frame(request_id, frame)
-                    .map_err(|error| -> BoxError { format!("{error:?}").into() })?
-                {
-                    items.push(item);
-                }
-            }
-            state
-                .finish()
-                .map_err(|error| -> BoxError { format!("{error:?}").into() })?;
-            assert_eq!(
-                items.len(),
-                2,
-                "raw chunks are replaced by one decoded item"
-            );
-
-            let decoded = match &items[0] {
-                LegacyResponseItem::Block(block) => LegacyResponseItem::Block(block.clone()),
-                LegacyResponseItem::Transaction(transaction) => {
-                    LegacyResponseItem::Transaction(transaction.clone())
-                }
-                LegacyResponseItem::Frame(_) => panic!("the reader decoded the available item"),
-            };
-            let unrelated = match kind {
-                LegacyRequestKind::Blocks => RequestedInventory::Blocks(Default::default()),
-                LegacyRequestKind::Transactions => {
-                    RequestedInventory::Transactions(Default::default())
-                }
-                _ => unreachable!("the cases only fetch inventory"),
-            };
-            assert!(matches!(
-                LegacyResponseCodec::decode_response(request_id, kind, [decoded], Some(&unrelated),),
-                Err(LegacyGossipError::UnsolicitedBlock(_)
-                    | LegacyGossipError::UnsolicitedTransaction(_))
-            ));
-
-            // Keep a handle only to verify that assembly reuses the allocation.
-            let (decoded_block, decoded_transaction) = match &items[0] {
-                LegacyResponseItem::Block(block) => (Some(block.clone()), None),
-                LegacyResponseItem::Transaction(transaction) => {
-                    (None, Some(transaction.transaction().clone()))
-                }
-                LegacyResponseItem::Frame(_) => unreachable!("the item is decoded"),
-            };
-            let assembled =
-                LegacyResponseCodec::decode_response(request_id, kind, items, Some(&requested))?;
-            assert_eq!(assembled, response);
-            match assembled {
-                Response::Blocks(blocks) => {
-                    let InventoryResponse::Available((block, None)) = &blocks[0] else {
-                        panic!("the available block remains shared");
-                    };
-                    let BlockHandle::Shared(block) = &**block else {
-                        panic!("decoded block is shared");
-                    };
-                    assert!(Arc::ptr_eq(block, &decoded_block.unwrap()));
-                }
-                Response::Transactions(transactions) => {
-                    let InventoryResponse::Available((transaction, None)) = &transactions[0] else {
-                        panic!("the first transaction is available");
-                    };
-                    assert!(Arc::ptr_eq(
-                        transaction.transaction(),
-                        &decoded_transaction.unwrap(),
-                    ));
-                }
-                _ => unreachable!("the cases only fetch inventory"),
-            }
-        }
-        Ok(())
-    }
-
-    /// A block response whose stream ends mid-item is request-local, but a list
-    /// frame interleaved into the unfinished item stays connection-fatal.
-    #[test]
-    fn stream_ending_mid_item_is_local_and_interleaving_is_fatal() {
-        let request_id: u64 = 7;
-        let state = || {
-            LegacyResponseReadState::new(LegacyResponseBudget {
-                kind: LegacyResponseKind::Blocks,
-                max_items: 1,
-                max_frames: 4,
-                max_bytes: MAX_PROTOCOL_MESSAGE_LEN,
-                max_message_bytes: MAX_PROTOCOL_MESSAGE_LEN,
-            })
-        };
-        let mut payload = request_id.to_le_bytes().to_vec();
-        payload.push(0);
-        payload.extend_from_slice(&[0; 16]);
-        let first_chunk = Frame {
-            message_type: LEGACY_RESPONSE_BLOCK,
-            flags: 0,
-            payload,
-        };
-
-        let mut ended = state();
-        ended
-            .validate_frame(request_id, first_chunk.clone())
-            .expect("a non-final chunk is accepted");
-        let finished = ended.finish();
-        assert!(
-            matches!(finished, Err(OutboundRequestError::Local(_))),
-            "a stream ending mid-item must be Local; got {finished:?}"
-        );
-
-        let mut interleaved = state();
-        interleaved
-            .validate_frame(request_id, first_chunk.clone())
-            .expect("a non-final chunk is accepted");
-        let mut missing = request_id.to_le_bytes().to_vec();
-        missing.push(0);
-        let missing = Frame {
-            message_type: LEGACY_RESPONSE_MISSING_BLOCKS,
-            flags: 0,
-            payload: missing,
-        };
-        let result = interleaved.validate_frame(request_id, missing.clone());
-        assert!(
-            matches!(result, Err(OutboundRequestError::Fatal(_))),
-            "a frame interleaved into an unfinished item must stay Fatal; got {result:?}"
-        );
-    }
-
-    #[test]
-    fn legacy_header_precheck_tracks_remaining_bytes_across_frames() {
-        let mut state = LegacyResponseReadState::new(LegacyResponseBudget {
-            kind: LegacyResponseKind::Blocks,
-            max_items: 1,
-            max_frames: 10,
-            max_bytes: 18,
-            max_message_bytes: 1024,
-        });
-        let mut payload = 1u64.to_le_bytes().to_vec();
-        payload.push(0); // An empty missing-block inventory.
-        let frame = Frame {
-            message_type: LEGACY_RESPONSE_MISSING_BLOCKS,
-            flags: 0,
-            payload,
-        };
-        for remaining in [18, 9, 0] {
-            let filter =
-                FrameFilter::new(None, InboundReader::Requester).with_precheck(Some(&state));
-            assert_eq!(
-                filter.check_header(frame.message_type, 0, remaining, 1024),
-                Ok(1024),
-            );
-            assert_eq!(
-                filter.check_header(frame.message_type, 0, remaining + 1, 1024),
-                Err(FrameRejection::AboveReservation {
-                    bytes: u64::try_from(remaining).unwrap(),
-                }),
-            );
-            if remaining != 0 {
-                state.validate_frame(1, frame.clone()).unwrap();
-            }
-        }
-    }
-
-    /// The reader rejects trailing bytes before handing off decoded inventory.
-    #[test]
-    fn legacy_completed_item_rejects_trailing_bytes() -> Result<(), BoxError> {
-        let limits = test_connection_limits();
-        let request_id = 99;
-        let transaction = transaction::UnminedTx::from(empty_v5_transaction(24));
-        let block = Arc::new(Block::zcash_deserialize(
-            BLOCK_MAINNET_GENESIS_BYTES.as_slice(),
-        )?);
-        let cases = [
-            (
-                LegacyRequestFrame::TransactionsById(vec![transaction.id()]),
-                Response::Transactions(vec![InventoryResponse::Available((transaction, None))]),
-            ),
-            (
-                LegacyRequestFrame::BlocksByHash(vec![block.hash()]),
-                Response::Blocks(vec![InventoryResponse::Available((block.into(), None))]),
-            ),
-        ];
-        for (request, response) in cases {
-            let request = request.encode_frame()?;
-            let budget = LegacyResponseBudget::from_request(
-                request.message_type,
-                &request.payload,
-                limits,
-                limits.max_frame_bytes,
-            )
-            .map_err(|error| -> BoxError { format!("{error:?}").into() })?;
-            let mut frames = LegacyResponseCodec::encode_response(
-                request_id,
-                response,
-                limits.max_frame_bytes,
-                limits.max_message_bytes,
-            )?;
-            let [frame] = frames.as_mut_slice() else {
-                panic!("a small inventory item encodes as one frame");
-            };
-
-            let mut state = LegacyResponseReadState::new(budget);
-            state
-                .validate_frame(request_id, frame.clone())
-                .map_err(|error| -> BoxError { format!("{error:?}").into() })?;
-
-            frame.payload.extend_from_slice(&[0; 16]);
-            let mut state = LegacyResponseReadState::new(budget);
-            assert!(matches!(
-                state.validate_frame(request_id, frame.clone()),
-                Err(OutboundRequestError::Fatal(_)),
-            ));
-        }
-
-        Ok(())
-    }
-
-    fn assert_codec_frames_validate_at_transport(
-        request: LegacyRequestFrame,
-        request_kind: LegacyRequestKind,
-        response: Response,
-    ) -> Result<(), BoxError> {
-        let limits = test_connection_limits();
-        let request_id = 99;
-        let request_frame = request.encode_frame()?;
-        let budget = LegacyResponseBudget::from_request(
-            request_frame.message_type,
-            &request_frame.payload,
-            limits,
-            limits.max_frame_bytes,
-        )
-        .map_err(|error| -> BoxError { format!("{error:?}").into() })?;
-        let frames = LegacyResponseCodec::encode_response(
-            request_id,
-            response,
-            limits.max_frame_bytes,
-            limits.max_message_bytes,
-        )?;
-        let expected =
-            LegacyResponseCodec::decode_response(request_id, request_kind, frames.clone(), None)?;
-
-        let mut state = LegacyResponseReadState::new(budget);
-        let mut items = Vec::new();
-        for frame in &frames {
-            FrameFilter::new(None, InboundReader::Requester)
-                .with_precheck(Some(&state))
-                .check_header(
-                    frame.message_type,
-                    frame.flags,
-                    frame.payload.len(),
-                    usize::MAX,
-                )?;
-            if let Some(item) = state
-                .validate_frame(request_id, frame.clone())
-                .map_err(|error| -> BoxError { format!("{error:?}").into() })?
-            {
-                items.push(item);
-            }
-        }
-        state
-            .finish()
-            .map_err(|error| -> BoxError { format!("{error:?}").into() })?;
-        assert_eq!(
-            LegacyResponseCodec::decode_response(request_id, request_kind, items, None)?,
-            expected,
-        );
-
-        Ok(())
     }
 
     fn test_connection_limits() -> ZakuraConnectionLimits {
@@ -15057,26 +13202,6 @@ mod tests {
             control_timeout: Duration::from_secs(1),
             stream_open_rate_per_second: 16,
             message_rate_per_second: 128,
-        }
-    }
-
-    fn block_hash(byte: u8) -> block::Hash {
-        block::Hash([byte; 32])
-    }
-
-    fn legacy_tx_id(byte: u8) -> UnminedTxId {
-        UnminedTxId::from_legacy_id(transaction::Hash([byte; 32]))
-    }
-
-    fn empty_v5_transaction(byte: u8) -> transaction::Transaction {
-        transaction::Transaction::V5 {
-            network_upgrade: zakura_chain::parameters::NetworkUpgrade::Nu5,
-            lock_time: transaction::LockTime::min_lock_time_timestamp(),
-            expiry_height: block::Height(u32::from(byte)),
-            inputs: Vec::new(),
-            outputs: Vec::new(),
-            sapling_shielded_data: None,
-            orchard_shielded_data: None,
         }
     }
 
@@ -15185,287 +13310,11 @@ mod tests {
         );
     }
 
-    // SECURITY AUDIT (candidate claude-legacy-requester-response-frame-growth /
-    // trace-gossip-response-reassembler-frame-vector-growth): SR-4 amplification.
-    //
-    // `write_outbound_request_frame_inner` accumulates every validated response
-    // Frame into a `Vec<Frame>` until the responder closes the stream, then hands
-    // the whole vector to `decode_response`. The only thing bounding how much it
-    // retains is `LegacyResponseBudget::max_bytes`, which `validate_frame` checks
-    // as a cumulative byte budget. For Blocks/Transactions that budget was
-    // derived as `item_count * max_message_bytes`, so a request naming the
-    // protocol-max inventory count (`MAX_TX_INV_IN_SENT_MESSAGE` = 25_000) handed
-    // a hostile responder a ~50 GiB retained-frame budget before any decode.
-    //
-    // The inbound responder already caps a single response's cumulative payload
-    // at `COMPAT_RESPONSE_MAX_AGGREGATE_BYTES` (8 * MAX_PROTOCOL_MESSAGE_LEN), so
-    // an honest peer never sends more than that. The requester must clamp its
-    // retained-frame budget to the same operational aggregate. This test asserts
-    // the budget is bounded regardless of requested item count; it FAILS before
-    // the fix (budget ~= 50 GiB) and passes after. Do not weaken it to pass.
-    #[test]
-    fn requester_response_budget_is_capped_for_large_inventory_request() {
-        let limits = test_connection_limits();
-        assert_eq!(
-            limits.max_message_bytes as usize, MAX_PROTOCOL_MESSAGE_LEN,
-            "fixture should negotiate the protocol-max message cap so the unclamped \
-             budget is maximal",
-        );
-
-        let max_items =
-            usize::try_from(MAX_TX_INV_IN_SENT_MESSAGE).expect("inventory cap fits in usize");
-
-        // A BlocksByHash request naming the protocol-max inventory count must not
-        // grant a retained-frame byte budget above the operational aggregate cap.
-        let blocks = LegacyRequestFrame::BlocksByHash(vec![block_hash(7); max_items])
-            .encode_frame()
-            .expect("max-inventory blocks request encodes");
-        let blocks_budget = LegacyResponseBudget::from_request(
-            blocks.message_type,
-            &blocks.payload,
-            limits,
-            limits.max_frame_bytes,
-        )
-        .expect("budget derives from a max-inventory blocks request");
-        assert!(
-            blocks_budget.max_bytes <= COMPAT_RESPONSE_MAX_AGGREGATE_BYTES,
-            "BlocksByHash retained-frame budget {} must be clamped to the aggregate cap {}",
-            blocks_budget.max_bytes,
-            COMPAT_RESPONSE_MAX_AGGREGATE_BYTES,
-        );
-
-        // The transaction-fetch path scales identically and must be clamped too.
-        let txs = LegacyRequestFrame::TransactionsById(vec![legacy_tx_id(7); max_items])
-            .encode_frame()
-            .expect("max-inventory transactions request encodes");
-        let txs_budget = LegacyResponseBudget::from_request(
-            txs.message_type,
-            &txs.payload,
-            limits,
-            limits.max_frame_bytes,
-        )
-        .expect("budget derives from a max-inventory transactions request");
-        assert!(
-            txs_budget.max_bytes <= COMPAT_RESPONSE_MAX_AGGREGATE_BYTES,
-            "TransactionsById retained-frame budget {} must be clamped to the aggregate cap {}",
-            txs_budget.max_bytes,
-            COMPAT_RESPONSE_MAX_AGGREGATE_BYTES,
-        );
-
-        // The clamp must only remove the unbounded tail: a modest request still
-        // has to accept at least one full negotiated message, otherwise we would
-        // wrongly reject honest single-item responses.
-        let small = LegacyRequestFrame::BlocksByHash(vec![block_hash(1)])
-            .encode_frame()
-            .expect("single-item blocks request encodes");
-        let small_budget = LegacyResponseBudget::from_request(
-            small.message_type,
-            &small.payload,
-            limits,
-            limits.max_frame_bytes,
-        )
-        .expect("budget derives from a single-item blocks request");
-        assert!(
-            small_budget.max_bytes >= limits.max_message_bytes as usize,
-            "a single-item request must still permit one full response message; budget was {}",
-            small_budget.max_bytes,
-        );
-        assert!(
-            small_budget.max_bytes <= COMPAT_RESPONSE_MAX_AGGREGATE_BYTES,
-            "even a single-item budget stays within the aggregate cap",
-        );
-    }
-
-    /// A lone, well-formed NIL answer to an inventory fetch is request-local, so
-    /// the peer stays connected and the caller falls back; NIL to a Ping, NIL
-    /// with the wrong request id, and NIL mixed with other frames in either
-    /// order stay connection-fatal.
-    /// A `FindBlocks` response may carry the responder's 500-hash limit, and
-    /// one more hash is connection-fatal.
-    #[test]
-    fn find_blocks_response_is_bounded_by_responder_limit() {
-        let limits = test_connection_limits();
-        let request_id = 5;
-        let request = LegacyRequestFrame::FindBlocks {
-            known_blocks: vec![block_hash(1)],
-            stop: None,
-        }
-        .encode_frame()
-        .expect("a one-hash locator is within the request limits");
-
-        for (count, fatal) in [
-            (MAX_FIND_BLOCKS_RESPONSE_HASHES, false),
-            (MAX_FIND_BLOCKS_RESPONSE_HASHES + 1, true),
-        ] {
-            let hashes = (0..count)
-                .map(|index| {
-                    let mut hash = [0; 32];
-                    hash[..8].copy_from_slice(
-                        &u64::try_from(index)
-                            .expect("at most 501 hashes, so the index fits u64")
-                            .to_le_bytes(),
-                    );
-                    block::Hash(hash)
-                })
-                .collect();
-            let frame = LegacyResponseCodec::encode_response(
-                request_id,
-                Response::BlockHashes(hashes),
-                limits.max_frame_bytes,
-                limits.max_message_bytes,
-            )
-            .expect("501 hashes are within the 25,000-item encoding cap")
-            .pop()
-            .expect("a 501-hash list fits in one frame under the test limits");
-            let mut state = LegacyResponseReadState::new(
-                LegacyResponseBudget::from_request(
-                    request.message_type,
-                    &request.payload,
-                    limits,
-                    limits.max_frame_bytes,
-                )
-                .expect("a FindBlocks request has a known response kind"),
-            );
-
-            let result = state.validate_frame(request_id, frame.clone());
-            if fatal {
-                assert!(
-                    matches!(result, Err(OutboundRequestError::Fatal(_))),
-                    "{count} hashes must be Fatal; got {result:?}"
-                );
-            } else {
-                assert!(result.is_ok(), "{count} hashes must pass; got {result:?}");
-            }
-        }
-
-        // A repeated hash is rejected as the frame arrives, before the stream
-        // ends, so a peer cannot avoid it by holding the stream open.
-        let frame = LegacyResponseCodec::encode_response(
-            request_id,
-            Response::BlockHashes(vec![block_hash(1), block_hash(2), block_hash(1)]),
-            limits.max_frame_bytes,
-            limits.max_message_bytes,
-        )
-        .expect("three hashes are within the 25,000-item encoding cap")
-        .pop()
-        .expect("a three-hash list fits in one frame under the test limits");
-        let mut state = LegacyResponseReadState::new(
-            LegacyResponseBudget::from_request(
-                request.message_type,
-                &request.payload,
-                limits,
-                limits.max_frame_bytes,
-            )
-            .expect("a FindBlocks request has a known response kind"),
-        );
-        let result = state.validate_frame(request_id, frame.clone());
-        assert!(
-            matches!(result, Err(OutboundRequestError::Fatal(_))),
-            "a repeated hash must be Fatal; got {result:?}"
-        );
-    }
-
-    #[test]
-    fn nil_response_is_local_for_inventory_and_fatal_for_ping() {
-        let limits = test_connection_limits();
-        let request_id = 99;
-
-        let cases = [
-            (LegacyRequestFrame::BlocksByHash(vec![block_hash(1)]), false),
-            (
-                LegacyRequestFrame::TransactionsById(vec![legacy_tx_id(2)]),
-                false,
-            ),
-            (LegacyRequestFrame::Ping, true),
-        ];
-
-        for (request, fatal) in cases {
-            let request_frame = request.encode_frame().expect("request frame encodes");
-            let budget = || {
-                LegacyResponseBudget::from_request(
-                    request_frame.message_type,
-                    &request_frame.payload,
-                    limits,
-                    limits.max_frame_bytes,
-                )
-                .expect("budget derives from request")
-            };
-            let nil = |id| {
-                LegacyResponseCodec::encode_response(
-                    id,
-                    Response::Nil,
-                    limits.max_frame_bytes,
-                    limits.max_message_bytes,
-                )
-                .expect("nil response encodes")
-                .pop()
-                .expect("nil encodes to one frame")
-            };
-
-            let mut lone = LegacyResponseReadState::new(budget());
-            let result = lone
-                .validate_frame(request_id, nil(request_id))
-                .and_then(|_| lone.finish());
-            if fatal {
-                assert!(
-                    matches!(result, Err(OutboundRequestError::Fatal(_))),
-                    "NIL to {request:?} must be Fatal; got {result:?}",
-                );
-            } else {
-                assert!(
-                    matches!(result, Err(OutboundRequestError::Local(_))),
-                    "a lone NIL to {request:?} must be Local; got {result:?}",
-                );
-            }
-
-            let wrong_id = LegacyResponseReadState::new(budget())
-                .validate_frame(request_id, nil(request_id + 1));
-            assert!(
-                matches!(wrong_id, Err(OutboundRequestError::Fatal(_))),
-                "a wrong-id NIL to {request:?} must stay Fatal; got {wrong_id:?}",
-            );
-
-            if let LegacyRequestFrame::BlocksByHash(hashes) = &request {
-                let missing = || {
-                    LegacyResponseCodec::encode_response(
-                        request_id,
-                        Response::Blocks(vec![InventoryResponse::Missing(hashes[0])]),
-                        limits.max_frame_bytes,
-                        limits.max_message_bytes,
-                    )
-                    .expect("missing response encodes")
-                    .pop()
-                    .expect("a missing entry encodes to one frame")
-                };
-
-                let mut after_items = LegacyResponseReadState::new(budget());
-                after_items
-                    .validate_frame(request_id, missing())
-                    .expect("a missing entry is accepted");
-                let result = after_items.validate_frame(request_id, nil(request_id));
-                assert!(
-                    matches!(result, Err(OutboundRequestError::Fatal(_))),
-                    "NIL after inventory frames must stay Fatal; got {result:?}",
-                );
-
-                let mut before_items = LegacyResponseReadState::new(budget());
-                before_items
-                    .validate_frame(request_id, nil(request_id))
-                    .expect("a first NIL is held until the stream ends");
-                let result = before_items.validate_frame(request_id, missing());
-                assert!(
-                    matches!(result, Err(OutboundRequestError::Fatal(_))),
-                    "inventory frames after NIL must stay Fatal; got {result:?}",
-                );
-            }
-        }
-    }
-
     #[tokio::test]
     async fn nat_traversal_fails_startup_and_names_the_spec() {
         let mut config = Config::for_test(P2pStack::Zakura);
         config.zakura.nat_traversal = true;
-        let error = spawn_zakura_endpoint(&config, |_, _| Arc::new(NoopService))
+        let error = spawn_zakura_endpoint(&config)
             .await
             .expect_err("nat_traversal = true must fail at startup");
         let message = error.to_string();
@@ -15654,8 +13503,6 @@ mod tests {
             peer: &ZakuraPeerId,
             remote_ip: Option<IpAddr>,
         ) -> ZakuraRegistration {
-            let (outbound_tx, _outbound_rx) = mpsc::channel(1);
-            let outbound_handle = ZakuraPeerHandle::new_for_tests(peer.clone(), outbound_tx);
             supervisor
                 .register(
                     test_conn_id(),
@@ -15663,11 +13510,10 @@ mod tests {
                     &[],
                     remote_ip,
                     [peer.as_bytes()[0]; TRANSCRIPT_HASH_BYTES],
-                    outbound_handle,
                     CancellationToken::new(),
                     CloseCause::new(),
                     ServicePeerDirection::Inbound,
-                    ZAKURA_CAP_LEGACY_GOSSIP | ZAKURA_CAP_HEADER_SYNC,
+                    ZAKURA_CAP_HEADER_SYNC,
                 )
                 .await
         }
@@ -15838,7 +13684,6 @@ mod tests {
             limits.clone(),
         );
         let peer = test_peer(1);
-        let (outbound_tx, _outbound_rx) = mpsc::channel(1);
         let registered = supervisor
             .register(
                 test_conn_id(),
@@ -15846,11 +13691,10 @@ mod tests {
                 &[],
                 Some(ip),
                 [1; TRANSCRIPT_HASH_BYTES],
-                ZakuraPeerHandle::new_for_tests(peer, outbound_tx),
                 CancellationToken::new(),
                 CloseCause::new(),
                 ServicePeerDirection::Inbound,
-                ZAKURA_CAP_LEGACY_GOSSIP,
+                ZAKURA_CAP_TEST_RECORDER,
             )
             .await;
         assert!(matches!(registered, ZakuraRegistration::Registered { .. }));
@@ -16000,7 +13844,6 @@ mod tests {
         ip: &str,
         token: CancellationToken,
     ) -> ZakuraRegistration {
-        let (outbound_tx, _outbound_rx) = mpsc::channel(1);
         supervisor
             .register(
                 test_conn_id(),
@@ -16008,11 +13851,10 @@ mod tests {
                 &[],
                 Some(ip.parse().expect("test ip parses")),
                 [peer.as_bytes()[0]; TRANSCRIPT_HASH_BYTES],
-                ZakuraPeerHandle::new_for_tests(peer.clone(), outbound_tx),
                 token,
                 CloseCause::new(),
                 ServicePeerDirection::Inbound,
-                ZAKURA_CAP_LEGACY_GOSSIP,
+                ZAKURA_CAP_TEST_RECORDER,
             )
             .await
     }
@@ -16601,103 +14443,6 @@ mod tests {
         .await?;
 
         server_ep.shutdown().await;
-        Ok(())
-    }
-    /// A peer with a small negotiated frame cap can return a full-size block.
-    #[test]
-    fn small_frame_caps_accept_full_block_responses() -> Result<(), BoxError> {
-        use zakura_chain::serialization::ZcashSerialize;
-        let mut block = Block::zcash_deserialize(BLOCK_TESTNET_141042_BYTES.as_slice())?;
-        let size = block.zcash_serialize_to_vec()?.len();
-        let output = &mut Arc::make_mut(&mut block.transactions[0]).outputs_mut()[0];
-        let script_size = output.lock_script.as_raw_bytes().len() + 2_000_000 - size - 4;
-        output.lock_script = zakura_chain::transparent::Script::new(&vec![0; script_size]);
-        let block = Arc::new(block);
-        let request = LegacyRequestFrame::BlocksByHash(vec![block.hash()]).encode_frame()?;
-        let mut limits = test_connection_limits();
-        limits.max_frame_bytes = 64 * 1024;
-        limits.max_message_bytes = u32::try_from(block.zcash_serialize_to_vec()?.len())?;
-        assert_eq!(limits.max_message_bytes, 2_000_000);
-        let budget = LegacyResponseBudget::from_request(
-            request.message_type,
-            &request.payload,
-            limits,
-            limits.max_frame_bytes,
-        )
-        .map_err(|error| format!("{error:?}"))?;
-        let mut state = LegacyResponseReadState::new(budget);
-        let frames = LegacyResponseCodec::encode_response(
-            1,
-            Response::Blocks(vec![InventoryResponse::Available((block.into(), None))]),
-            limits.max_frame_bytes,
-            limits.max_message_bytes,
-        )?;
-        assert!(frames.len() > 9);
-        for frame in frames {
-            state
-                .validate_frame(1, frame)
-                .map_err(|error| format!("{error:?}"))?;
-        }
-        state.finish().map_err(|error| format!("{error:?}"))?;
-        Ok(())
-    }
-
-    /// An inventory response may take as many frames as the responder's chunks
-    /// for its items need, plus one, so an empty request allows a single frame.
-    #[test]
-    fn inventory_frame_allowance_follows_the_responder_chunking() -> Result<(), BoxError> {
-        let limits = test_connection_limits();
-        let allowance = |count: usize, frame_cap: u32| -> Result<usize, BoxError> {
-            let hashes = (0..count)
-                .map(|_| zakura_chain::block::Hash([7; 32]))
-                .collect();
-            let request = LegacyRequestFrame::BlocksByHash(hashes).encode_frame()?;
-            let budget = LegacyResponseBudget::from_request(
-                request.message_type,
-                &request.payload,
-                limits,
-                frame_cap,
-            )
-            .map_err(|error| format!("{error:?}"))?;
-            Ok(budget.max_frames)
-        };
-        assert_eq!(allowance(0, limits.max_frame_bytes)?, 1);
-        // A 2,000,000-byte block across 64 KiB frames needs 31 chunks.
-        assert!(allowance(1, 64 * 1024)? > 31);
-        assert_eq!(
-            allowance(
-                usize::try_from(MAX_TX_INV_IN_SENT_MESSAGE)?,
-                limits.max_frame_bytes
-            )?,
-            super::super::legacy_gossip::LEGACY_RESPONSE_MAX_FRAMES
-        );
-        Ok(())
-    }
-
-    /// The responder reserves output for no more frames than its encoder can
-    /// build, so a tiny negotiated frame cap doesn't inflate the reservation.
-    #[test]
-    fn tiny_frame_caps_reserve_at_most_the_encoder_frame_ceiling() -> Result<(), BoxError> {
-        let limits = test_connection_limits();
-        let request = LegacyRequestFrame::BlocksByHash(vec![zakura_chain::block::Hash([7; 32])])
-            .encode_frame()?;
-        let budget = LegacyResponseBudget::from_request(
-            request.message_type,
-            &request.payload,
-            limits,
-            limits.max_frame_bytes,
-        )
-        .map_err(|error| format!("{error:?}"))?;
-        // A 20-byte frame cap leaves three object bytes per chunk.
-        let reserved = budget.response_bound(20).bytes;
-        let most = COMPAT_RESPONSE_MAX_AGGREGATE_BYTES.saturating_add(
-            super::super::legacy_gossip::LEGACY_RESPONSE_MAX_FRAMES
-                .saturating_mul(RESPONSE_FRAME_OVERHEAD_BYTES),
-        );
-        assert!(
-            reserved <= u64::try_from(most)?,
-            "reserved {reserved} bytes"
-        );
         Ok(())
     }
 }

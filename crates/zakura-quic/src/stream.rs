@@ -28,10 +28,11 @@ use crate::{
 /// round trip to the connection task and its own packet.
 pub(crate) const WRITE_AHEAD_BYTES: usize = 64 * 1024;
 
-/// The least `read` and `read_exact` ask the connection task for (DRV-4).
-/// A small frame then costs one request, and a stream pins at most this much
-/// data its application hasn't asked for.
-pub(crate) const READ_AHEAD_BYTES: usize = 4 * 1024;
+/// The least `read` and `read_exact` ask the connection task for (DRV-6).
+/// Every small frame that fits costs no request of its own, and a stream pins
+/// at most this much data its application hasn't asked for. 64 KiB holds a
+/// run of `Have` frames or the tail of a BPv1 part.
+pub(crate) const READ_AHEAD_BYTES: usize = 64 * 1024;
 
 type WriteReply = oneshot::Receiver<Result<(), WriteError>>;
 
@@ -55,6 +56,8 @@ pub struct SendStream {
     /// first, with their sizes.
     pending: VecDeque<(usize, WriteReply)>,
     pending_bytes: usize,
+    /// The priority this handle last set.
+    priority: i32,
 }
 
 impl SendStream {
@@ -65,6 +68,7 @@ impl SendStream {
             state: SendState::Open,
             pending: VecDeque::new(),
             pending_bytes: 0,
+            priority: 0,
         }
     }
 
@@ -204,7 +208,15 @@ impl SendStream {
                 id: self.id,
                 priority,
             })
-            .map_err(|_| ClosedStream::new())
+            .map_err(|_| ClosedStream::new())?;
+        self.priority = priority;
+        Ok(())
+    }
+
+    /// The priority this handle last set with [`set_priority`](Self::set_priority),
+    /// or quinn-proto's default of 0.
+    pub fn priority(&self) -> i32 {
+        self.priority
     }
 
     /// Abandons the stream with an application error code.

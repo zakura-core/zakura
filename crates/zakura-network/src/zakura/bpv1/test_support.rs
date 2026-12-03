@@ -28,7 +28,7 @@ use zakura_rt::{
 use super::{
     blocks::{
         BlockConfig, BlockEvent, BlockInput, BlockOutput, BlockPhase, BlockStep, BlockTable,
-        HeaderAdmissionResult, MetaEnvelope, PullPeerState, VerifierVerdict, WorkId,
+        HeaderAdmissionResult, MetaEnvelope, PullPeerState, StripeJob, VerifierVerdict, WorkId,
     },
     codec::decode_and_check_stripe,
     commitment::CoinbaseBinding,
@@ -109,11 +109,10 @@ pub(super) fn solved_block_of(
         tx.zcash_serialize(&mut body)
             .expect("a v6 transaction serializes");
     }
-    // The coinbase is the one transaction outside the body.
-    let tx_count = u32::try_from(non_coinbase.len() + 1).expect("a test block is small");
+    let after_coinbase: Vec<_> = non_coinbase.iter().map(|tx| tx.unmined_id()).collect();
     let lcr = [0x99; 32];
     let commitment = proposer
-        .prepare_commitment(lcr, height, tx_count, &body)
+        .prepare_commitment(lcr, height, &after_coinbase, &body)
         .expect("a post-NU7 template gets a commitment");
     let mut txs = vec![Arc::new(committed_coinbase(height, &commitment.script))];
     txs.extend(non_coinbase);
@@ -607,6 +606,10 @@ pub(super) struct MeshNode {
     /// Every batch of direct copies released: when, to which node, and how
     /// many (decision-19).
     pub(super) copy_batches: Vec<(Instant, usize, usize)>,
+    /// Every stripe job the table started: block, stripe, and kind.
+    pub(super) stripe_jobs: Vec<(block::Hash, u32, StripeJob)>,
+    /// Whether this node, as proposer, pushes only source parts in deal-1.
+    pub(super) source_first_push: bool,
     ctrl_ready_at: HashMap<usize, Instant>,
     data_ready_at: HashMap<usize, Instant>,
 }
@@ -662,6 +665,8 @@ impl MachineMesh {
                 block_events: Vec::new(),
                 grants: Vec::new(),
                 copy_batches: Vec::new(),
+                stripe_jobs: Vec::new(),
+                source_first_push: false,
                 ctrl_ready_at: HashMap::new(),
                 data_ready_at: HashMap::new(),
             })
@@ -739,6 +744,7 @@ impl MachineMesh {
             &peers,
             self.nodes[node].table.paths(),
             self.direct_copies,
+            self.nodes[node].source_first_push,
         );
         self.envelopes.insert(block_id, envelope.clone());
         self.nodes[node].verified.insert(block_id, self.now);
@@ -1057,18 +1063,22 @@ impl MachineMesh {
             }
             BlockOutput::StartStripeJob {
                 work_id,
+                kind,
                 block_id,
                 stripe,
                 coding,
                 enc_id,
                 held,
-                ..
-            } => BlockInput::StripeJobDone {
-                work_id,
-                block_id,
-                stripe,
-                result: decode_and_check_stripe(&coding, &enc_id, stripe, &held).map_err(|_| ()),
-            },
+            } => {
+                self.nodes[node].stripe_jobs.push((block_id, stripe, kind));
+                BlockInput::StripeJobDone {
+                    work_id,
+                    block_id,
+                    stripe,
+                    result: decode_and_check_stripe(&coding, &enc_id, stripe, &held)
+                        .map_err(|_| ()),
+                }
+            }
             BlockOutput::SubmitVerifier {
                 work_id, block_id, ..
             } => {

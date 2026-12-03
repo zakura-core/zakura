@@ -197,11 +197,11 @@ fn bad_requests_are_refused() {
     let (port, main, _) = chain();
     assert_eq!(
         acquire(&port, peer(1), block::Hash([0xee; 32]), vec![main[0].hash]).expect("runs"),
-        AcquirePathReply::TargetNotRetained
+        AcquirePathReply::TargetNotRetained { walked: 0 }
     );
     assert_eq!(
         acquire(&port, peer(1), main[4].hash, vec![block::Hash([0xee; 32])]).expect("runs"),
-        AcquirePathReply::NoLocatorIntersection
+        AcquirePathReply::NoLocatorIntersection { walked: 5 }
     );
     let mut scoped = AcquirePath {
         source: peer(1),

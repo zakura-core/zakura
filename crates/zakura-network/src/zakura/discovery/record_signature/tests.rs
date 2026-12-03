@@ -821,8 +821,8 @@ fn the_record_known_answer_is_reproduced() {
 /// node's record with and without the ML-DSA-65 key and signature, a full
 /// `Peers` answer of such records, and a full book file of them.
 ///
-/// A default node lists its two keys, one IPv4 address and seven services:
-/// the six every node advertises and `tx-relay`.
+/// A default node lists its two keys, one IPv4 address and five services:
+/// the four every node advertises and `tx-relay`.
 #[test]
 fn a_default_nodes_record_grows_by_the_key_and_signature() {
     use super::super::{
@@ -852,8 +852,8 @@ fn a_default_nodes_record_grows_by_the_key_and_signature() {
         (before, after)
     };
     let (before, after) = typical(1);
-    assert_eq!(record_len(&before), 361);
-    assert_eq!(record_len(&after), 5_630);
+    assert_eq!(record_len(&before), 309);
+    assert_eq!(record_len(&after), 5_578);
     assert_eq!(record_len(&after) - record_len(&before), 5_269);
 
     // A `Hello` payload is the record. A frame adds an 8-byte header.
@@ -865,7 +865,7 @@ fn a_default_nodes_record_grows_by_the_key_and_signature() {
         .payload
         .len()
     };
-    assert_eq!((hello(&before), hello(&after)), (361, 5_630));
+    assert_eq!((hello(&before), hello(&after)), (309, 5_578));
 
     // A full `Peers` answer: a count and 32 records.
     let records = |after: bool| -> Vec<ZakuraNodeRecord> {
@@ -886,18 +886,18 @@ fn a_default_nodes_record_grows_by_the_key_and_signature() {
             .payload
             .len()
     };
-    assert_eq!(peers(records(false)), 2 + 32 * 361);
-    assert_eq!(peers(records(true)), 2 + 32 * 5_630);
-    assert_eq!(2 + 32 * 5_630, 180_162);
+    assert_eq!(peers(records(false)), 2 + 32 * 309);
+    assert_eq!(peers(records(true)), 2 + 32 * 5_578);
+    assert_eq!(2 + 32 * 5_578, 178_498);
 
     // A node accepts that answer and does not send it: what it serves stops
-    // at 67,562 bytes, which is 12 of these records where it was all 32.
+    // at 67,562 bytes, which holds 12 of these records where it was all 32.
     let served = |records: Vec<ZakuraNodeRecord>| {
         let served = records_within(records, served_peers_cap(32).bytes);
         (served.len(), peers(served))
     };
-    assert_eq!(served(records(false)), (32, 11_554));
-    assert_eq!(served(records(true)), (12, 67_562));
+    assert_eq!(served(records(false)), (32, 9_890));
+    assert_eq!(served(records(true)), (12, 66_938));
 
     // A full book file: 256 entries, each a record and the dial history of
     // a peer this node dialed once at the record's one address.
@@ -918,9 +918,9 @@ fn a_default_nodes_record_grows_by_the_key_and_signature() {
             .unwrap()
             .len()
     };
-    assert_eq!(file(&before), 10 + 256 * (361 + 81));
-    assert_eq!(file(&after), 10 + 256 * (5_630 + 81));
-    assert_eq!(10 + 256 * (5_630 + 81), 1_462_026);
+    assert_eq!(file(&before), 10 + 256 * (309 + 81));
+    assert_eq!(file(&after), 10 + 256 * (5_578 + 81));
+    assert_eq!(10 + 256 * (5_578 + 81), 1_448_714);
     // The largest file a node reads is unchanged.
     assert_eq!(MAX_BOOK_FILE_BYTES, 2_585_610);
 }

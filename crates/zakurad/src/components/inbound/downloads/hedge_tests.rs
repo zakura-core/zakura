@@ -144,7 +144,9 @@ fn from_second() -> zn::Response {
 #[tokio::test(start_paused = true)]
 async fn verification_can_commit_the_already_requested_copy_after_a_payload_rejection() {
     use futures::StreamExt;
-    use zakura_consensus::{BlockError, RouterError, VerifyBlockError, VerifyCheckpointError};
+    use zakura_consensus::{
+        error::TransactionError, BlockError, RouterError, VerifyBlockError, VerifyCheckpointError,
+    };
 
     let bad_root = || {
         RouterError::from(VerifyBlockError::from(BlockError::BadMerkleRoot {
@@ -155,20 +157,39 @@ async fn verification_can_commit_the_already_requested_copy_after_a_payload_reje
     let semantic_duplicate =
         RouterError::from(VerifyBlockError::from(BlockError::DuplicateTransaction));
     let checkpoint_duplicate = RouterError::from(VerifyCheckpointError::DuplicateTransaction);
+    // Both reject data that NU5 transaction IDs do not commit to (ZIP 244).
+    let rewritten_coinbase_height = RouterError::from(VerifyBlockError::from(
+        TransactionError::CoinbaseExpiryBlockHeight {
+            expiry_height: Some(block::Height(1)),
+            block_height: block::Height(2),
+            transaction_hash: zakura_chain::transaction::Hash([0; 32]),
+        },
+    ));
+    let auth_data_unconfirmed = RouterError::from(VerifyBlockError::AuthDataUnconfirmed {
+        parent: block::Hash([0; 32]),
+        source: Box::new(VerifyBlockError::from(BlockError::NoTransactions)),
+    });
     let unrelated = RouterError::from(VerifyBlockError::from(BlockError::NoTransactions));
+    // Shares its retryable class with `AuthDataUnconfirmed`, but no other body has the parent.
+    let parent_unavailable = RouterError::from(VerifyBlockError::ParentUnavailable {
+        parent: block::Hash([0; 32]),
+    });
     enum Expected {
         CommitOther,
         ReturnFirst,
         RetryHeight { arrived_first: bool },
     }
     use Expected::*;
-    let cases: [(bool, BoxError, Expected); 9] = [
+    let cases: [(bool, BoxError, Expected); 12] = [
         (false, bad_root().into(), CommitOther),
         (true, bad_root().into(), CommitOther),
         (false, semantic_duplicate.into(), CommitOther),
         (true, checkpoint_duplicate.into(), CommitOther),
+        (false, rewritten_coinbase_height.into(), CommitOther),
+        (true, auth_data_unconfirmed.into(), CommitOther),
         (false, unrelated.into(), ReturnFirst),
         (true, "verifier unavailable".into(), ReturnFirst),
+        (false, parent_unavailable.into(), ReturnFirst),
         (
             false,
             bad_root().into(),
@@ -973,95 +994,4 @@ async fn two_failed_replies_preserve_the_first_peers_hash_error() {
         assert!(error.to_string().contains("peer returned block"));
         assert_eq!(source, Some(first_peer()));
     }
-}
-
-/// Drive the downloader through a buffered dual-stack router. Wait for its original
-/// composite request to finish before counting what the native peer actually received.
-#[tokio::test]
-async fn native_fallback_only_runs_while_the_download_needs_a_body() -> Result<(), BoxError> {
-    use zn::zakura::{
-        testkit::{ZakuraTestNode, TEST_NET_TIMEOUT},
-        LegacyGossipSink,
-    };
-    let (observed, mut native_requests) = mpsc::unbounded_channel();
-    let native = ZakuraTestNode::builder(2191)
-        .service_from_supervisor(move |supervisor| {
-            Arc::new(LegacyGossipSink::spawn(
-                service_fn(move |req: zn::Request| {
-                    observed.send(req).unwrap();
-                    std::future::ready(Ok::<_, BoxError>(from_first()))
-                }),
-                supervisor,
-            ))
-        })
-        .spawn()
-        .await?;
-    let node = ZakuraTestNode::builder(2192).spawn().await?;
-    node.connect_native(&native, TEST_NET_TIMEOUT).await?;
-
-    for outcome in ["fallback needed", "missing", "error", "timeout"] {
-        let (legacy, mut requests) = network();
-        let composite = node.dual_stack_inventory(legacy);
-        let (finished, mut completions) = mpsc::unbounded_channel();
-        let service = service_fn(move |req| {
-            let primary = !matches!(req, zn::Request::BlockByHashHedge { .. });
-            let response = composite.clone().oneshot(req);
-            let finished = finished.clone();
-            async move {
-                let result = response.await;
-                if primary {
-                    finished.send(()).unwrap();
-                }
-                result
-            }
-        });
-        let buffered = tower::buffer::Buffer::new(service, 4);
-        let download = tokio::spawn(test_download(buffered, hash(), None, true));
-        let first = tokio::time::timeout(TEST_NET_TIMEOUT, requests.recv())
-            .await?
-            .unwrap();
-        let mut download = Some(download);
-        if outcome != "fallback needed" {
-            let later = tokio::time::timeout(TEST_NET_TIMEOUT, requests.recv())
-                .await?
-                .unwrap();
-            let zn::Request::BlockByHashHedge { ref attempt, .. } = later.request else {
-                panic!("expected a second request");
-            };
-            assert!(attempt.claim_dispatch());
-            later.answer.send(Ok(from_second())).unwrap();
-            let result = tokio::time::timeout(TEST_NET_TIMEOUT, download.take().unwrap())
-                .await??
-                .map_err(|(error, _)| error)?;
-            assert_copy(result, second_peer());
-        }
-        match outcome {
-            "error" => first.answer.send(Err("peer disconnected".into())).unwrap(),
-            "timeout" => {}
-            _ => first
-                .answer
-                .send(Ok(zn::Response::Blocks(vec![
-                    zn::InventoryResponse::Missing(hash()),
-                ])))
-                .unwrap(),
-        }
-        if let Some(download) = download {
-            let (body, _, _) = tokio::time::timeout(TEST_NET_TIMEOUT, download)
-                .await??
-                .map_err(|(error, _)| error)?;
-            assert_eq!(body.hash(), hash());
-        }
-        tokio::time::timeout(TEST_NET_TIMEOUT, completions.recv())
-            .await?
-            .unwrap();
-        assert_eq!(
-            native_requests.try_recv().is_ok(),
-            outcome == "fallback needed",
-            "{outcome}"
-        );
-        assert!(native_requests.try_recv().is_err());
-    }
-    node.shutdown().await;
-    native.shutdown().await;
-    Ok(())
 }

@@ -296,64 +296,6 @@ proptest::proptest! {
     }
 }
 
-/// Checks that each block's bonus across NU7.1 uses the fraction at that block's own
-/// height, and that the NSM balance carries across NU7.1 with no reseed.
-#[test]
-fn nsm_balance_carries_across_nu7_1() {
-    use zakura_chain::parameters::subsidy::{block_subsidy, halving_block_subsidy};
-
-    const NU7_1: Height = Height(START.0 + 2);
-
-    let _init_guard = zakura_test::init();
-    let network = Network::new_regtest(RegtestParameters {
-        activation_heights: ConfiguredActivationHeights {
-            nu7: Some(2),
-            nu7_1: Some(NU7_1.0),
-            ..Default::default()
-        },
-        test_nsm_reissuance_height: Some(START),
-        initial_nsm_value_balance: Some(Amount::zero()),
-        ..Default::default()
-    });
-    let (mut state, mut parent) = state_below_start(&network);
-    let address = Address::from_script_hash(NetworkKind::Regtest, [0x42; 20]);
-
-    for height in START.0..=NU7_1.0 + 1 {
-        let height = Height(height);
-        let balance = i64::from(state.db.finalized_value_pool().nsm_value_balance_amount());
-        assert!(balance > 0, "the balance must be positive at {height:?}");
-
-        // Regtest's halving interval gives these in place of Mainnet's 1,375 and 1,100.
-        let numerator = if height < NU7_1 { 8_022_777 } else { 6_418_222 };
-        let bonus =
-            i64::try_from((i128::from(balance) * numerator + 9_999_999_999) / 10_000_000_000)
-                .unwrap();
-        let scheduled = i64::from(halving_block_subsidy(height, &network).unwrap());
-        let allowed =
-            block_subsidy(height, &network, Some(Amount::try_from(balance).unwrap())).unwrap();
-        assert_eq!(
-            i64::from(allowed),
-            scheduled + bonus,
-            "the bonus must use the fraction at {height:?}",
-        );
-
-        // Claiming the full subsidy draws the balance down by exactly the bonus.
-        let block = child_block_with_history_commitment(
-            &parent,
-            vec![coinbase_tx(height, allowed, &address)],
-            &network,
-            &state.db.history_tree(),
-        );
-        commit(&mut state, &block).unwrap();
-        assert_eq!(
-            i64::from(state.db.finalized_value_pool().nsm_value_balance_amount()),
-            balance - bonus,
-            "the balance must carry from the parent at {height:?}",
-        );
-        parent = block;
-    }
-}
-
 /// Construct an accounting fixture with the exact permitted subsidy.
 /// Semantic subsidy validation lives in zakura-consensus block tests.
 pub(super) fn permitted_start_block(

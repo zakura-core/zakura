@@ -60,7 +60,6 @@ fn limits() -> TransportLimits {
             receive: 3 * WINDOW,
             output: 3 * WINDOW,
         },
-        compat_exchange_bytes: 0,
         send_window: WINDOW,
         max_connections: MAX_CONNECTIONS,
         max_pending_handshakes: 1,
@@ -155,8 +154,6 @@ fn the_default_envelope_sums_the_reactor_shares() {
     let limits = ZakuraLocalLimits::from_config(&config);
     let shares = limits.reactor_shares();
     let share = |kind| shares.share(kind);
-    assert_eq!(share(2), crate::zakura::LEGACY_GOSSIP_BUDGET);
-    assert_eq!(share(3), crate::zakura::LEGACY_REQUESTS_BUDGET);
     assert_eq!(share(4), crate::zakura::DISCOVERY_BUDGET);
     assert_eq!(share(5), crate::zakura::HEADER_SYNC_BUDGET);
     assert_eq!(share(6), crate::zakura::BLOCK_SYNC_REACTOR_BUDGET);
@@ -180,7 +177,7 @@ fn the_default_envelope_sums_the_reactor_shares() {
     // The connection window and the stream window that carry the shares.
     assert_eq!(
         shares.receive_window(shares.kinds.iter().map(|(kind, _)| *kind)),
-        32 * MIB + 88_694_487
+        32 * MIB + 68_771_543
     );
     assert_eq!(
         u64::from(limits.quic.stream_receive_window_bytes),
@@ -193,17 +190,15 @@ fn the_default_envelope_sums_the_reactor_shares() {
     let transport = ResourceEnvelope::new(
         limits.transport_limits_for_kinds(shares.kinds.iter().map(|(kind, _)| *kind)),
     );
-    // Per connection: 88,694,487 B of receive shares and 194,049,531 B of output shares.
-    assert_eq!(transport.connection_raw_bytes, 88_694_487);
-    assert_eq!(transport.connection_output_bytes, 194_049_531);
-    // The shared compatibility client holds at most 288 exchanges at once.
-    assert_eq!(transport.compat_response_bytes, 288 * 20 * MIB);
+    // Per connection: 68,771,543 B of receive shares and 59,831,803 B of output shares.
+    assert_eq!(transport.connection_raw_bytes, 68_771_543);
+    assert_eq!(transport.connection_output_bytes, 59_831_803);
     assert_eq!(
         envelope.transport_bytes,
-        102 * u128::from(88_694_487_u64 + 194_049_531) + u128::from(288 * 20 * MIB)
+        102 * u128::from(68_771_543_u64 + 59_831_803)
     );
-    // 102 × 155,803,351 + 32 × 64 MiB + 256 MiB.
-    assert_eq!(envelope.quic_bytes, 18_307_860_906);
+    // 102 × 135,880,407 + 32 × 64 MiB + 256 MiB.
+    assert_eq!(envelope.quic_bytes, 16_275_720_618);
 }
 
 /// A custom stream kind takes the `other` share on a live connection, so the peer
@@ -491,24 +486,13 @@ async fn mixed_family_saturation_leaves_every_other_owner_available() {
         let other_blocks = stream(&second, BLOCKS).raw.try_admit(WINDOW);
         assert!(header_frame.is_some() && discovery_frame.is_some() && other_blocks.is_some());
 
-        let compat = first
-            .admit_compat_response(1)
-            .now_or_never()
-            .expect("the compatibility gate is separate from every kind's gates");
-
         let usage = node.report_usage(bound());
         assert!(bound().admits(&usage.owners));
         assert_eq!(usage.raw_bytes(), 3 * WINDOW);
         assert_eq!(usage.output_bytes(), 2 * WINDOW);
-        assert_eq!(usage.compat_response_bytes, 1);
         assert!(
-            u128::from(usage.raw_bytes())
-                + u128::from(usage.output_bytes())
-                + u128::from(usage.compat_response_bytes)
-                <= retained_bound()
+            u128::from(usage.raw_bytes()) + u128::from(usage.output_bytes()) <= retained_bound()
         );
-
-        drop(compat);
     })
     .await
     .expect("the composition never waits on a saturated owner");

@@ -639,14 +639,14 @@ impl WorkQueueState {
 
     /// Put back an unpublished claim. Only heights that `owner` still holds
     /// provisionally move back to `pending`, so a stale claim cannot return a
-    /// replacement owner's work. Returns no wake: the returning routine would
-    /// otherwise wake itself, and the failure that freed the work already woke
-    /// other routines. Releases no ledger charge: the attempt's own funding
-    /// still holds its bytes.
+    /// replacement owner's work. Returns whether any height moved, so the
+    /// caller decides whether to wake other routines. Releases no ledger
+    /// charge: the attempt's own funding still holds its bytes.
     pub(in crate::zakura::block_sync) fn return_unpublished(
         &mut self,
         items: &[(block::Height, WorkItem)],
-    ) {
+    ) -> bool {
+        let mut returned = false;
         for (height, taken) in items {
             if !self.in_flight.get(height).is_some_and(|item| {
                 item.owner == taken.owner && item.owner.is_some() && item.provisional
@@ -661,8 +661,10 @@ impl WorkQueueState {
                 }
                 item.provisional = false;
                 self.pending.insert(*height, item);
+                returned = true;
             }
         }
+        returned
     }
 
     /// Whether `owner` still holds every item of this nonempty claim provisionally,
@@ -1208,6 +1210,29 @@ impl WorkQueueState {
             .range(low..=high)
             .find(|(_, item)| !is_body_claimed(item.hash))
             .map(|(height, _)| *height)
+    }
+
+    /// The item a take over `low..=high` would start with, as the take would
+    /// bind it: the first pending height whose body `is_body_claimed` does not
+    /// skip, under the current authority.
+    pub(in crate::zakura::block_sync) fn first_pending_item_in_range(
+        &self,
+        low: block::Height,
+        high: block::Height,
+        is_body_claimed: impl Fn(block::Hash) -> bool,
+    ) -> Option<(block::Height, WorkItem)> {
+        if low > high {
+            return None;
+        }
+        let (height, item) = self
+            .pending
+            .range(low..=high)
+            .find(|(_, item)| !is_body_claimed(item.hash))?;
+        let mut item = *item;
+        if let Some(authority) = self.current_authority {
+            item.scope = authority;
+        }
+        Some((*height, item))
     }
 
     pub(in crate::zakura::block_sync) fn max_in_flight(&self) -> Option<block::Height> {

@@ -53,8 +53,8 @@ the BPv1 implementation decisions:
   batched like other `Have`s. The proposer never pulls these parts. Its trace
   then records when each neighbour obtained each part.
 - **Estimate-based repair (decision-22):** Repair starts after `SLOW_X` × one
-  part's estimated arrival time without progress, at least 250 ms, doubling per
-  round. The first
+  part's estimated arrival time without progress on a stripe, at least 250 ms,
+  doubling per round. The first
   repair round releases the body claim, so native block sync races.
 - **Arrival-ordered pull planning & liveness (decision-3, decision-12):** Pulls
   and seed plans compare estimated arrival time `now + rtt + (ahead + bytes) / bw`
@@ -1278,11 +1278,15 @@ Recovery follows a fixed ladder. A block's recovery state never moves backward.
    pull. A pull turns late no sooner than one RTT plus 50 ms after its grant,
    and a holder's flagged push no sooner than twice the holder's RTT plus
    150 ms after its flag.
-2. **Repair.** After the stall interval without a new verified part of the
-   block, the node enters repair. The stall interval is `SLOW_X` times one
+2. **Repair.** After the stall interval without a new verified part of a
+   stripe that still collects parts, the node enters repair. Each stripe
+   counts from its own last verified part, or from the block's last part
+   before it stores one, so parts of one stripe never delay the repair of
+   another. The stall interval is `SLOW_X` times one
    part's estimated arrival through the median path, at least 250 ms
    (decision-22). The first repair round releases the body claim once, so
-   native block sync races the block; the first commit wins. For each undecoded stripe it sends `Want`s for
+   native block sync races the block; the first commit wins. For each stalled
+   stripe it sends `Want`s for
    `k - held - pending` parts, with the missing indices split disjointly across
    peers. A repair round plans over the peers that announced the indices and
    every peer that sent `BlockDone`, by earliest estimated arrival

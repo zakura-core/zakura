@@ -204,7 +204,9 @@ Recovery proceeds in one direction:
 1. **Normal delivery:** seeds, holder pushes, and pulls collect `k` parts per
    stripe. A late push or pull is released to other announcers.
 2. **Repair:** after an interval scaled from one part's estimated arrival
-   without a new part, request missing parts in rounds that double their wait.
+   without a new part of a stripe, request that stripe's missing parts in
+   rounds that double their wait. Each stripe keeps its own clock, so a
+   stripe one part short repairs while another stripe still fills.
    Repair also asks peers that reported `BlockDone`, including the proposer.
    The first repair round lets native block sync race for the body; the first
    commit wins.

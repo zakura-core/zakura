@@ -6729,3 +6729,121 @@ fn the_published_window_is_the_admission_window() {
     let slow = table.take_window_change().expect("the grace changed");
     assert_eq!(slow.grace, META_GRACE_MAX, "the grace has a ceiling");
 }
+
+/// The source slots of `stripe` that carry data, as wire indices.
+fn data_sources(coding: &Coding, stripe: u32) -> Vec<u32> {
+    (0..coding.k)
+        .filter_map(|slot| coding.wire_index(stripe, slot))
+        .filter(|&index| !coding.is_padding(index))
+        .collect()
+}
+
+/// The part of `encoded` at wire `index`.
+fn part_at(encoded: &EncodedBody, index: u32) -> &VerifiedPart {
+    encoded
+        .parts
+        .iter()
+        .find(|part| part.index() == index)
+        .expect("the body has a part at every wire index")
+}
+
+/// Every `(stripe, slot)` that the step grants `to`.
+fn granted_stripe_slots(step: &BlockStep, to: NodeId) -> Vec<(u32, u32)> {
+    step.outputs
+        .iter()
+        .filter_map(|o| match o {
+            BlockOutput::GrantPull {
+                peer,
+                stripe,
+                requested,
+                ..
+            } if *peer == to => Some(
+                requested
+                    .iter()
+                    .map(|slot| (*stripe, slot))
+                    .collect::<Vec<_>>(),
+            ),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+/// B5: a stripe one part short repairs on its own clock while another
+/// stripe still trickles in. With one block-wide clock, each part of
+/// stripe 1 restarted the stall interval, so stripe 0 waited at `k - 1`
+/// until stripe 1 stopped.
+#[test]
+fn per_stripe_repair_does_not_starve_stripe0_during_stripe1_trickle() {
+    let t0 = Instant::now();
+    let ms = |ms: u64| t0 + Duration::from_millis(ms);
+    let encoded = encode_body(&Profile::TINY, &[0x5B; 200], 2).unwrap();
+    let coding = encoded.coding;
+    assert_eq!(coding.stripes, 2);
+    let block_id = block::Hash([0x5B; 32]);
+    let (holder, done) = (node_id(10), node_id(30));
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    admit(&mut table, t0, block_id, coding, encoded.part_root);
+    // Fast paths keep the stall interval at its 250 ms floor.
+    for peer in [holder, done] {
+        observe(&mut table, t0, peer, 10, 10_000_000);
+    }
+    let states = [pull_state(done)];
+    table.step(
+        t0,
+        BlockInput::PeerBlockDone {
+            peer: done,
+            block_id,
+            peer_states: states.to_vec(),
+        },
+    );
+    // Stripe 0 stops one source part short at 10 ms.
+    let stripe0 = data_sources(&coding, 0);
+    let (&missing, held) = stripe0.split_last().unwrap();
+    for &index in held {
+        insert(
+            &mut table,
+            ms(10),
+            block_id,
+            part_at(&encoded, index),
+            holder,
+            PartAuth::Push,
+        );
+    }
+    // Stripe 1 gets a part every 100 ms and stays short of `k`.
+    let stripe1 = data_sources(&coding, 1);
+    assert!(stripe1.len() >= 3);
+    for (i, &index) in stripe1.iter().take(2).enumerate() {
+        let at = ms(100 * (i as u64 + 1));
+        insert(
+            &mut table,
+            at,
+            block_id,
+            part_at(&encoded, index),
+            holder,
+            PartAuth::Push,
+        );
+        assert!(!tick(&mut table, at, &states)
+            .events
+            .iter()
+            .any(|e| matches!(e, BlockEvent::RepairRound { .. })));
+    }
+    table.assert_invariants();
+
+    // 260 ms after stripe 0's last part, it repairs although stripe 1 got a
+    // part 70 ms ago.
+    let s = tick(&mut table, ms(270), &states);
+    assert!(
+        s.events
+            .iter()
+            .any(|e| matches!(e, BlockEvent::RepairRound { round: 1, .. })),
+        "stripe 0 stalled on its own clock"
+    );
+    let (_, missing_slot) = coding.split_index(missing).unwrap();
+    assert_eq!(
+        granted_stripe_slots(&s, done),
+        vec![(0, missing_slot)],
+        "repair asks the BlockDone peer for stripe 0's part only"
+    );
+    table.assert_invariants();
+}

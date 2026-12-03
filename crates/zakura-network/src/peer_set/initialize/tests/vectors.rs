@@ -5356,3 +5356,65 @@ where
 
     (add_task_handle, peerset_rx, address_book_updater_guard)
 }
+
+/// A `zakura`-only node has no legacy TCP peers, so its peer set and its block advertiser stay
+/// ready and fail every request at once. Before, the legacy peer set stopped once startup
+/// dropped the last address book updater sender, and its readiness failed. The mempool
+/// crawler ends on a readiness error, which stops the node.
+#[tokio::test]
+async fn zakura_only_peer_set_fails_requests_at_once() {
+    let _init_guard = zakura_test::init();
+
+    let mut config = Config::for_test(crate::P2pStack::Zakura);
+    config.network = Network::new_regtest(Default::default());
+    config.zakura.bootstrap_peers = Vec::new();
+    let inbound = tower::util::BoxCloneSyncService::new(service_fn(|_: Request| async {
+        Ok::<Response, BoxError>(Response::Nil)
+    }));
+
+    let (peer_set, _address_book, _misbehavior, endpoint, block_adverts) = crate::init_with_zakura(
+        config,
+        inbound,
+        NoChainTip,
+        "Test user agent".to_string(),
+        PeerServices::NODE_NETWORK,
+        Vec::new(),
+        None,
+        Vec::new(),
+        peer::BlockAnnouncementHook::default(),
+        None,
+    )
+    .await
+    .expect("the Zakura endpoint starts on a loopback address");
+
+    // Let the background tasks that startup leaves behind settle.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let prompt = Duration::from_secs(5);
+    let fetch = tokio::time::timeout(prompt, peer_set.oneshot(Request::MempoolTransactionIds))
+        .await
+        .expect("a zakura-only peer set answers at once");
+    let advert = tokio::time::timeout(
+        prompt,
+        block_adverts.oneshot(Request::AdvertiseMinedBlock(crate::AdvertisedBlock::new(
+            block::Hash([7; 32]),
+            1_000,
+        ))),
+    )
+    .await
+    .expect("a zakura-only block advertiser answers at once");
+
+    for result in [fetch, advert] {
+        let error = result.expect_err("a zakura-only node has no legacy peer to ask");
+        assert!(
+            error
+                .downcast_ref::<crate::peer_set::no_legacy_peers::NoLegacyPeersError>()
+                .is_some(),
+            "unexpected error: {error}",
+        );
+    }
+
+    if let Some(endpoint) = endpoint {
+        endpoint.shutdown().await;
+    }
+}

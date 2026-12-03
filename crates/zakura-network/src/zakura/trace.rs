@@ -124,10 +124,6 @@ pub(crate) mod header_sync_trace {
     pub(crate) const HEADER_CACHED_OFFER_PASS: &str = "header_cached_offer_pass";
 }
 
-/// Legacy compatibility request/response events.
-pub const LEGACY_REQUEST_TABLE: ZakuraTraceTable =
-    ZakuraTraceTable::new("legacy_request", "legacy_request.jsonl");
-
 /// Block-sync (stream-6) scheduling, download, submit, and commit events.
 pub const BLOCK_SYNC_TABLE: ZakuraTraceTable =
     ZakuraTraceTable::new("block_sync", "block_sync.jsonl");

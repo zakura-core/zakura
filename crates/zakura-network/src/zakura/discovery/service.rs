@@ -1017,8 +1017,8 @@ mod tests {
         ServicePeerLimits, ZakuraBlockSyncConfig, ZakuraDiscoveryConfig,
         ZakuraDiscoveryLocalConfig, ZakuraHandshakeConfig, ZakuraHeaderSyncConfig,
         LOCAL_MAX_MESSAGE_BYTES, MAX_BS_RESPONSE_BYTES, ZAKURA_CAP_BLOCK_SYNC_REGULATED,
-        ZAKURA_CAP_DISCOVERY, ZAKURA_CAP_HEADER_SYNC, ZAKURA_CAP_LEGACY_GOSSIP,
-        ZAKURA_HEADER_SYNC_STREAM_VERSION, ZAKURA_STREAM_HEADER_SYNC,
+        ZAKURA_CAP_DISCOVERY, ZAKURA_CAP_HEADER_SYNC, ZAKURA_HEADER_SYNC_STREAM_VERSION,
+        ZAKURA_STREAM_HEADER_SYNC,
     };
     use crate::zakura::{wire_codec::decode_frame, Frame};
     use zakura_chain::{block, parameters::Network};
@@ -3904,7 +3904,7 @@ mod tests {
         service.add_peer(Peer::new(
             peer_id.clone(),
             None,
-            ZAKURA_CAP_DISCOVERY | ZAKURA_CAP_LEGACY_GOSSIP,
+            ZAKURA_CAP_DISCOVERY | ZAKURA_CAP_HEADER_SYNC,
             HashMap::from([(ZAKURA_STREAM_DISCOVERY, (service_recv, service_send))]),
             connection_cancel.clone(),
         ));
@@ -3921,7 +3921,7 @@ mod tests {
         service.add_peer(Peer::new(
             peer_id.clone(),
             None,
-            ZAKURA_CAP_DISCOVERY | ZAKURA_CAP_LEGACY_GOSSIP,
+            ZAKURA_CAP_DISCOVERY | ZAKURA_CAP_HEADER_SYNC,
             HashMap::from([(ZAKURA_STREAM_DISCOVERY, (service_recv, service_send))]),
             connection_cancel.clone(),
         ));
@@ -3938,7 +3938,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn admitted_legacy_gossip_keeps_discovery_connection_alive() -> Result<(), crate::BoxError>
+    async fn admitted_header_sync_keeps_discovery_connection_alive() -> Result<(), crate::BoxError>
     {
         let (connected_tx, connected_rx) = watch::channel(Vec::new());
         let handshake = ZakuraHandshakeConfig::for_network(&Network::Mainnet);
@@ -3972,7 +3972,7 @@ mod tests {
         service.add_peer(Peer::new(
             peer_id,
             None,
-            ZAKURA_CAP_DISCOVERY | ZAKURA_CAP_LEGACY_GOSSIP,
+            ZAKURA_CAP_DISCOVERY | ZAKURA_CAP_HEADER_SYNC,
             HashMap::from([(ZAKURA_STREAM_DISCOVERY, (service_recv, service_send))]),
             connection_cancel.clone(),
         ));
@@ -3986,7 +3986,7 @@ mod tests {
             tokio::time::timeout(Duration::from_millis(100), connection_cancel.cancelled())
                 .await
                 .is_err(),
-            "an admitted legacy-gossip service owns the shared connection"
+            "an admitted header-sync service owns the shared connection"
         );
         assert_eq!(handle.peer_snapshot().inbound_peers, 1);
 

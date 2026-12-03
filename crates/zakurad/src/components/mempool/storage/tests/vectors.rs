@@ -136,6 +136,34 @@ fn sprout_joinsplits_are_rejected_before_eviction_and_cached() {
     storage.verified.assert_dependency_groups_are_bounded();
 }
 
+/// Today's pool refuses a transaction with a bundle in a listed pool, and caches the refusal.
+#[test]
+fn listed_shielded_pool_is_rejected_and_cached() {
+    let _init_guard = zakura_test::init();
+    let mut storage = Storage::new(&config::Config {
+        reject_shielded_pools: vec![zakura_mempool::ShieldedPool::Sapling],
+        ..Default::default()
+    });
+    let sapling = Network::Mainnet
+        .unmined_transactions_in_blocks(..)
+        .find(|tx| tx.transaction.transaction().has_sapling_shielded_data())
+        .expect("mainnet test vectors include Sapling transfers");
+    let sapling_id = sapling.transaction.id();
+    let refused =
+        NonStandardTransactionError::RejectedShieldedPool(zakura_mempool::ShieldedPool::Sapling);
+
+    assert_eq!(
+        storage.insert(sapling, Vec::new(), None),
+        Err(MempoolError::NonStandardTransaction(refused.clone())),
+    );
+    assert_eq!(
+        storage.rejection_error(&sapling_id),
+        Some(MempoolError::StorageExactTip(
+            ExactTipRejectionError::FailedStandard(refused)
+        )),
+    );
+}
+
 #[test]
 fn oversized_policy_rejection_is_cached_by_exact_id() {
     let mut storage = Storage::new(&config::Config::default());

@@ -659,6 +659,52 @@ fn coinbase_addresses_without_sapling() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// With Ironwood rewards disabled, a NU6.3 coinbase pays the unified address's
+/// transparent receiver without a proof, and an address without one fails.
+#[test]
+fn disabled_ironwood_rewards_pay_the_transparent_receiver() -> anyhow::Result<()> {
+    let net = shielded_coinbase_testnet();
+    let height = NetworkUpgrade::Nu6_3
+        .activation_height(&net)
+        .expect("NU6.3 activation height is configured");
+    let mut params = MinerParams::from(
+        MinerAddress::decode(
+            &net,
+            default_miner_address(net.kind(), &MinerAddressType::Unified),
+        )
+        .expect("hard-coded unified miner address is valid"),
+    );
+    assert!(super::coinbase_needs_proof(&net, height, &params));
+
+    params.disable_ironwood_rewards();
+    assert!(!super::coinbase_needs_proof(&net, height, &params));
+    let tx = coinbase_transaction(&net, height, &params)?;
+    assert_coinbase_resource_usage(&net, height, &params, &tx)?;
+    assert!(tx.ironwood_shielded_data().is_none());
+    let script = params
+        .addr()
+        .transparent_receiver()
+        .expect("the hard-coded unified address has a transparent receiver")
+        .script()
+        .to_bytes();
+    assert!(tx
+        .outputs()
+        .iter()
+        .any(|output| output.lock_script.as_raw_bytes() == script));
+
+    let MinerAddress::Unified { orchard, .. } = params.addr() else {
+        unreachable!("the hard-coded unified address decodes as unified");
+    };
+    let mut orchard_only = MinerParams::from(MinerAddress::Unified {
+        orchard: *orchard,
+        sapling: None,
+        transparent: None,
+    });
+    orchard_only.disable_ironwood_rewards();
+    assert!(coinbase_transaction(&net, height, &orchard_only).is_err());
+    Ok(())
+}
+
 /// Tests Ironwood coinbase construction with a real proof.
 ///
 /// Run with `--release` because it generates a shielded proof.

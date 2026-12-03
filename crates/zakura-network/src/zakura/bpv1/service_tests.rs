@@ -945,6 +945,56 @@ async fn data_writer_delays_but_never_drops_behind_a_slow_reader() {
     );
 }
 
+/// Plan 15 Fix 3.3: a `Want` reply queued behind a holder push goes first.
+#[tokio::test]
+async fn a_reply_overtakes_a_holder_push_without_waves() {
+    use super::{
+        codec::encode_body,
+        service::{DataWriter, Written},
+        wire::{DataQueueItem, HaveFlags, HaveForm, WantEndReason},
+    };
+    use crate::zakura::transport::worker_framed_channel;
+
+    let (sender, mut receiver) = worker_framed_channel(8);
+    let mut writer = DataWriter::new(sender);
+    let body = encode_body(&Profile::TINY, &[0x2a; 128], 2).unwrap();
+    let block_id = zakura_chain::block::Hash([0x36; 32]);
+    let push = |index: usize| DataQueueItem::FlaggedPart {
+        block_id,
+        stripe: 0,
+        part: body.parts[index].clone(),
+        flags: HaveFlags::Push,
+        form: HaveForm::List,
+        holder_push: true,
+    };
+    // The first push starts writing; the second waits behind it with a reply.
+    writer.push(push(0));
+    writer.push(push(1));
+    writer.push(DataQueueItem::WantEnd {
+        want_id: 7,
+        sent: 0,
+        reason: WantEndReason::Served,
+    });
+    tokio::spawn(async move {
+        while let Some(queued) = receiver.recv().await {
+            queued
+                .write_with(|_| async { Ok::<_, ()>(()) })
+                .await
+                .unwrap();
+        }
+    });
+    let mut order = Vec::new();
+    for _ in 0..3 {
+        order.push(match writer.written().await {
+            Some(Written::FlaggedPart { .. }) => "push",
+            Some(Written::WantEnd { .. }) => "reply",
+            other => panic!("unexpected write {other:?}"),
+        });
+        writer.start();
+    }
+    assert_eq!(order, ["push", "reply", "push"]);
+}
+
 #[tokio::test]
 async fn cancelling_a_queued_push_removes_its_flag() {
     use super::{

@@ -1398,6 +1398,37 @@ impl Bpv1FifoQueue {
         }
     }
 
+    /// Moves the first queued `Want` reply, an unflagged `Part` or a
+    /// `WantEnd`, to the head. Replies keep their order, so a `WantEnd`
+    /// still follows the parts it answered. Returns whether one moved.
+    pub(super) fn promote_reply(&mut self) -> bool {
+        let Some(at) = self.items.iter().position(|item| {
+            matches!(
+                item,
+                DataQueueItem::Part { push: false, .. } | DataQueueItem::WantEnd { .. }
+            )
+        }) else {
+            return false;
+        };
+        if at == 0 {
+            return false;
+        }
+        let item = self.items.remove(at).expect("the position is in the queue");
+        self.items.push_front(item);
+        true
+    }
+
+    /// Whether the head is a holder push.
+    pub(super) fn next_is_holder_push(&self) -> bool {
+        matches!(
+            self.items.front(),
+            Some(DataQueueItem::FlaggedPart {
+                holder_push: true,
+                ..
+            })
+        )
+    }
+
     /// Pops the next item in strict FIFO order.
     pub fn pop_front(&mut self) -> Option<DataQueueItem> {
         let item = self.items.pop_front()?;

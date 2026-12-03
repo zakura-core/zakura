@@ -2537,7 +2537,13 @@ impl DataWriter {
         if self.in_flight.is_some() {
             return;
         }
-        while let Some(item) = self.queue.pop_front() {
+        while !self.queue.is_empty() {
+            // A `Want` reply behind a holder push goes first, so pushes never
+            // delay a pull's reply (Plan 15 Fix 3.3).
+            if self.queue.next_is_holder_push() && self.queue.promote_reply() {
+                continue;
+            }
+            let item = self.queue.pop_front().expect("the BPv1 queue has a head");
             if tracing::enabled!(target: "bpv1_stage", tracing::Level::DEBUG) {
                 self.trace_holder_push(&item);
             }

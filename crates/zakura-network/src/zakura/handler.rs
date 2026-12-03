@@ -274,6 +274,7 @@ pub const DEFAULT_ZAKURA_REDIAL_MAX_BACKOFF: Duration = Duration::from_secs(30);
 /// mismatch ends it at once. The legacy crawler then re-upgrades the peer if it
 /// is still reachable.
 const ZAKURA_UPGRADE_REDIAL_MAX_ATTEMPTS: usize = 6;
+
 const CONTROL_LENGTH_BYTES: usize = 4;
 const STREAM_PRELUDE_FIXED_BYTES: usize = 4 + 2 + 2 + 1;
 const STREAM_PRELUDE_REQUEST_ID_FLAG_OFFSET: usize = STREAM_PRELUDE_FIXED_BYTES - 1;
@@ -1227,6 +1228,7 @@ impl ZakuraEndpoint {
                 limits,
                 policy,
                 CancellationToken::new(),
+                None,
             )
             .await;
         })
@@ -1273,27 +1275,31 @@ impl ZakuraEndpoint {
         );
         // A cancelled hand-off lets the in-flight attempt run to the bound of a
         // whole dial (zakura-quic DIAL-4), so an ALPN mismatch that a slower
-        // address delays still starts the floor.
+        // address delays still starts the floor, and a connection it registers
+        // by then is kept; see `run_upgrade_dial`. An attempt registers after
+        // its connect and then its control handshake, so the bound covers both.
         let drain = native_dial_timeout(
             self.quic.config(),
             node_addr.direct.len(),
             limits.control_timeout,
-        );
+        )
+        .saturating_add(limits.control_timeout);
         let lifetime = CancellationToken::new();
         let task_lifetime = lifetime.clone();
         let task_peer_id = peer_id.clone();
         spawn_erased_named("upgrade_dial", async move {
             let stop = task_lifetime.clone();
             let _lifetime_guard = task_lifetime.drop_guard();
-            let supervised =
-                native_dial_supervised(endpoint.clone(), node_addr, limits, policy, stop.clone());
-            let end = zakura_rt::select! {
-                end = supervised => end,
-                () = async {
-                    stop.cancelled().await;
-                    zakura_rt::time::sleep(drain).await;
-                } => RedialEnd::Ended,
-            };
+            let (registered, registered_rx) = watch::channel(false);
+            let supervised = native_dial_supervised(
+                endpoint.clone(),
+                node_addr,
+                limits,
+                policy,
+                stop.clone(),
+                Some(registered),
+            );
+            let end = run_upgrade_dial(supervised, &stop, registered_rx, drain).await;
             if end == RedialEnd::AlpnMismatch {
                 endpoint.hold_upgrade_alpn_floor(hint);
             }
@@ -1401,8 +1407,9 @@ impl ZakuraEndpoint {
     /// unreachable address until its attempt limit, and repeating the failed
     /// upgrade with distinct node ids would grow dial tasks and outbound QUIC
     /// traffic. The dial starts no new attempt, and its in-flight attempt ends
-    /// within the bound of one whole dial. The dial then forgets the peer. A
-    /// no-op if the dial already ended.
+    /// within the bound of one whole dial, unless it registers soon enough to be
+    /// kept; see [`run_upgrade_dial`]. The dial then forgets the peer. A no-op if
+    /// the dial already ended.
     pub(crate) fn cancel_upgrade_native_dial(&self, peer_id: &ZakuraPeerId) {
         if let Some(ownership) = self
             .upgrade_dials
@@ -6549,6 +6556,39 @@ async fn spawn_zakura_endpoint_inner(
     Ok(Some(endpoint))
 }
 
+/// Runs a legacy upgrade's maintained dial, `supervised`, until it ends or `stop`
+/// is cancelled, and then decides what its in-flight attempt may keep.
+///
+/// After cancellation the dial starts no new attempt. A connection it registers
+/// before `drain` runs out, which `registered` reports, is served to its end:
+/// the responder registers first and closes TCP once it does, so it may have
+/// committed to that connection just before this node's hand-off gave up. An
+/// attempt that hasn't registered by then is dropped.
+async fn run_upgrade_dial(
+    supervised: impl std::future::Future<Output = RedialEnd>,
+    stop: &CancellationToken,
+    mut registered: watch::Receiver<bool>,
+    drain: Duration,
+) -> RedialEnd {
+    zakura_rt::pin!(supervised);
+    zakura_rt::select! {
+        end = &mut supervised => return end,
+        () = stop.cancelled() => {}
+    }
+    let kept = zakura_rt::select! {
+        biased;
+        end = &mut supervised => return end,
+        kept = registered.wait_for(|registered| *registered) => kept.is_ok(),
+        () = zakura_rt::time::sleep(drain) => false,
+    };
+    // A registration reported by the time the bound ran out still wins.
+    if kept || *registered.borrow() {
+        supervised.await
+    } else {
+        RedialEnd::Ended
+    }
+}
+
 /// The key of an upgrade dial's ALPN-mismatch floor: the hint's node ID and its
 /// sorted, deduplicated addresses.
 ///
@@ -10438,7 +10478,12 @@ mod tests {
         let connector =
             crate::zakura::ZakuraHandshakeConnector::new_with_endpoint(endpoint.clone());
         let handoff = connector
-            .spawn_zakura_dial_to_hints_and_wait(&peer_id, &node_id, &direct_addresses)
+            .spawn_zakura_dial_to_hints_and_wait(
+                &peer_id,
+                &node_id,
+                &direct_addresses,
+                Duration::from_secs(15),
+            )
             .await;
 
         assert!(
@@ -10512,6 +10557,55 @@ mod tests {
         })
         .await
         .expect("the upgrade dial ends within one bounded attempt");
+    }
+
+    /// After a legacy upgrade's hand-off gives up, its dial keeps a connection it
+    /// registers before the drain bound and serves it to its end, and drops an
+    /// attempt that hasn't registered by then.
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_upgrade_dial_keeps_its_own_registration_until_the_drain_bound() {
+        let _guard = zakura_test::init();
+        let drain = Duration::from_secs(10);
+
+        let kept = cancelled_upgrade_dial(drain, Some(Duration::from_secs(5))).await;
+        assert_eq!(kept, (Duration::from_secs(30), true));
+        let never = cancelled_upgrade_dial(drain, None).await;
+        assert_eq!(never, (drain, false));
+    }
+
+    /// Runs [`run_upgrade_dial`] on a dial that serves for 30 s, cancelled at
+    /// once, which reports its own registration `registers_after` the
+    /// cancellation if at all. Returns how long the run took and whether the
+    /// dial finished on its own.
+    async fn cancelled_upgrade_dial(
+        drain: Duration,
+        registers_after: Option<Duration>,
+    ) -> (Duration, bool) {
+        let (registered, registered_rx) = watch::channel(false);
+        if let Some(after) = registers_after {
+            tokio::spawn(async move {
+                tokio::time::sleep(after).await;
+                registered.send_replace(true);
+                std::future::pending::<()>().await;
+            });
+        }
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let supervised = {
+            let finished = finished.clone();
+            async move {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                finished.store(true, std::sync::atomic::Ordering::SeqCst);
+                RedialEnd::Ended
+            }
+        };
+        let stop = CancellationToken::new();
+        stop.cancel();
+        let started = tokio::time::Instant::now();
+        run_upgrade_dial(supervised, &stop, registered_rx, drain).await;
+        (
+            started.elapsed(),
+            finished.load(std::sync::atomic::Ordering::SeqCst),
+        )
     }
 
     /// An upgrade dial to a peer-supplied address that speaks another ALPN

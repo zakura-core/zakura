@@ -1081,6 +1081,7 @@ where
         data_stream: tcp_stream,
         connected_addr,
         connection_tracker,
+        deadline: Instant::now() + constants::HANDSHAKE_TIMEOUT,
     });
     // ... instead, spawn a new task to handle this connection
     let mut peerset_tx = peerset_tx.clone();

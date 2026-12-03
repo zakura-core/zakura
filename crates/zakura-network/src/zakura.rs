@@ -270,15 +270,6 @@ impl Default for ServicePeerSnapshot {
     }
 }
 
-/// How long the legacy->Zakura liveness keeper waits for the upgraded QUIC
-/// connection to register with the supervisor before giving up.
-///
-/// The native dial spawned by the upgrade is asynchronous, so the peer only
-/// appears in the supervisor's registered set a little later. If it never
-/// registers (the dial failed), the keeper exits without marking the peer live,
-/// so the outbound crawler reconnects to it normally.
-const ZAKURA_LIVENESS_APPEAR_TIMEOUT: Duration = Duration::from_secs(15);
-
 /// How often the keeper refreshes an upgraded peer's legacy address-book entry.
 ///
 /// Must stay below [`constants::MIN_PEER_RECONNECTION_DELAY`](crate::constants::MIN_PEER_RECONNECTION_DELAY)
@@ -411,12 +402,14 @@ impl ZakuraHandshakeConnector {
     ///
     /// The legacy side drops its TCP connection once the upgrade is selected, so
     /// the Zakura request adapter must have a usable outbound handle before the
-    /// handoff reports success.
+    /// handoff reports success. A connection that hasn't registered within
+    /// `handoff_timeout` fails the handoff and cancels the dial.
     pub(crate) async fn spawn_zakura_dial_to_hints_and_wait(
         &self,
         peer_id: &ZakuraPeerId,
         node_id: &[u8],
         direct_addresses: &[Vec<u8>],
+        handoff_timeout: Duration,
     ) -> ZakuraNativeHandoff {
         let Some(endpoint) = self.endpoint.as_ref() else {
             return ZakuraNativeHandoff::Failed;
@@ -438,12 +431,12 @@ impl ZakuraHandshakeConnector {
             }
         };
         let dial_start = endpoint.start_upgrade_native_dial(node_addr);
-        // The legacy handshake runs this hand-off inside `HANDSHAKE_TIMEOUT`,
-        // which is shorter than the registration wait, so the timeout can drop
-        // this future before it returns. Cancel the dial we started from a drop
-        // guard, so that path also stops it. Otherwise a malicious legacy
-        // responder could repeat failed upgrades with distinct node ids and
-        // leak a redialing task and its outbound QUIC traffic per upgrade.
+        // The legacy handshake drops this future at its hand-off deadline if it
+        // hasn't returned, for example while it waits for the supervisor lock.
+        // Cancel the dial we started from a drop guard, so that path also stops
+        // it. Otherwise a malicious
+        // legacy responder could repeat failed upgrades with distinct node ids
+        // and leak a redialing task and its outbound QUIC traffic per upgrade.
         let cancel_guard = match dial_start {
             ZakuraUpgradeDialStart::Started => Some(UpgradeDialCancelGuard { endpoint, peer_id }),
             ZakuraUpgradeDialStart::AlreadyRunning => None,
@@ -451,7 +444,7 @@ impl ZakuraHandshakeConnector {
                 return ZakuraNativeHandoff::Failed;
             }
         };
-        let conn_id = registration_wait.wait(ZAKURA_LIVENESS_APPEAR_TIMEOUT).await;
+        let conn_id = registration_wait.wait(handoff_timeout).await;
         match (cancel_guard, conn_id) {
             // The peer registered, so the dial now owns a live connection.
             (Some(cancel_guard), Some(conn_id)) => {
@@ -472,13 +465,13 @@ impl ZakuraHandshakeConnector {
     /// endpoint, and our iroh router registers that connection separately. The
     /// outer handshake drops the legacy TCP connection once the upgrade is
     /// reported, so the responder must confirm a usable Zakura replacement
-    /// exists first. Returns [`ZakuraNativeHandoff::Failed`] if the peer never
-    /// registers within [`ZAKURA_LIVENESS_APPEAR_TIMEOUT`] or this node has no
-    /// live endpoint. The caller retains the legacy connection after a failed
-    /// handoff.
+    /// exists first. Returns [`ZakuraNativeHandoff::Failed`] if the peer doesn't
+    /// register within `handoff_timeout` or this node has no live endpoint. The
+    /// caller retains the legacy connection after a failed handoff.
     pub(crate) async fn wait_for_zakura_registration(
         &self,
         peer_id: &ZakuraPeerId,
+        handoff_timeout: Duration,
     ) -> ZakuraNativeHandoff {
         let Some(endpoint) = self.endpoint.as_ref() else {
             return ZakuraNativeHandoff::Failed;
@@ -497,7 +490,7 @@ impl ZakuraHandshakeConnector {
             }
         };
         registration_wait
-            .wait(ZAKURA_LIVENESS_APPEAR_TIMEOUT)
+            .wait(handoff_timeout)
             .await
             .map_or(ZakuraNativeHandoff::Failed, ZakuraNativeHandoff::Registered)
     }

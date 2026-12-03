@@ -70,7 +70,14 @@ pub(super) fn project_verified_chain_change(
                 },
             )?;
         } else {
-            validate_full_state_header(projected.graph(), parent, header, facts, context)?;
+            validate_full_state_header(
+                projected.graph(),
+                event_context.engine.finalized_context(),
+                parent,
+                header,
+                facts,
+                context,
+            )?;
             projected.insert_header(
                 header.header.clone(),
                 HeaderValidationState::Valid,
@@ -156,7 +163,14 @@ pub(super) fn project_verified_block_acceptance(
                 },
             )?;
         } else {
-            validate_full_state_header(projected.graph(), parent, header, facts, context)?;
+            validate_full_state_header(
+                projected.graph(),
+                event_context.engine.finalized_context(),
+                parent,
+                header,
+                facts,
+                context,
+            )?;
             projected.insert_header(
                 header.header.clone(),
                 HeaderValidationState::Valid,

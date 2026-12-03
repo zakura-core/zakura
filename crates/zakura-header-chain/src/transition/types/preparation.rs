@@ -168,8 +168,15 @@ impl ValidationLease {
         {
             return false;
         }
+        let mut hasher = Sha256::new();
+        hasher.update(b"zakura-header-chain-validation-lease-v1");
+        hasher.update(self.parent.height.0.to_le_bytes());
+        hasher.update(self.parent.hash.0);
+        hasher.update(self.trust_anchor_digest);
+        hash_network_policy(&mut hasher, &self.network);
         for (index, fact) in self.predecessors.iter().enumerate() {
-            if fact.header.hash() != fact.frontier.hash {
+            let computed_hash = fact.header.hash();
+            if computed_hash != fact.frontier.hash {
                 return false;
             }
             if let Some(newer) = index
@@ -182,15 +189,11 @@ impl ValidationLease {
                     return false;
                 }
             }
+            hasher.update(fact.frontier.height.0.to_le_bytes());
+            hasher.update(fact.frontier.hash.0);
+            hasher.update(computed_hash.0);
         }
-        Self::new(
-            self.parent,
-            self.predecessors.clone(),
-            self.network.clone(),
-            self.trust_anchor_digest,
-        )
-        .context_digest
-            == self.context_digest
+        <[u8; 32]>::from(hasher.finalize()) == self.context_digest
     }
 }
 

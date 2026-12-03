@@ -136,6 +136,58 @@ enum DriverMsg {
     WakeTick,
 }
 
+/// The driver queue that carries an input.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum DriverLane {
+    /// Taken before any queued `Normal` input.
+    Urgent,
+    /// Taken in arrival order after every queued `Urgent` input.
+    Normal,
+}
+
+impl DriverLane {
+    /// The lane of `input` (Plan 15 Fix 4.3). Inputs that finish verified
+    /// work go first: a stripe job's result gates the block's assembly, and
+    /// a verified part's insert can complete a stripe or start this node's
+    /// holder push. Announcements, pull plans and push flags wait behind
+    /// them. Every input of one lane keeps its queued order.
+    fn of(input: &BlockInput) -> Self {
+        match input {
+            BlockInput::InsertPart { .. } | BlockInput::StripeJobDone { .. } => Self::Urgent,
+            _ => Self::Normal,
+        }
+    }
+
+    /// The lane's metric label.
+    fn label(self) -> &'static str {
+        match self {
+            Self::Urgent => "urgent",
+            Self::Normal => "normal",
+        }
+    }
+}
+
+/// A driver message and when it was queued.
+struct Queued {
+    msg: DriverMsg,
+    at: Instant,
+}
+
+/// One driver queue's sender. It stamps each message with the time it was
+/// queued, for `driver.queue_wait_seconds`.
+#[derive(Clone)]
+struct DriverTx(mpsc::UnboundedSender<Queued>);
+
+impl DriverTx {
+    /// Queues `msg`. A driver that stopped drops it.
+    fn send(&self, msg: DriverMsg) {
+        let _ = self.0.send(Queued {
+            msg,
+            at: Instant::now(),
+        });
+    }
+}
+
 /// Active pull timing state for `arrival_error.seconds` and [`PullTraceRecord`].
 #[derive(Copy, Clone, Debug)]
 struct ActivePullTelemetry {
@@ -171,10 +223,10 @@ struct SharedNode {
     /// never waits behind other parts' proofs: its holder push waits on it.
     seed_verify_sem: Arc<Semaphore>,
     decode_sem: Arc<Semaphore>,
-    driver_tx: mpsc::UnboundedSender<DriverMsg>,
-    /// Inputs the driver takes before any queued on `driver_tx`: proposer
-    /// seeds' inserts, which start this node's holder pushes.
-    driver_urgent_tx: mpsc::UnboundedSender<DriverMsg>,
+    driver_tx: DriverTx,
+    /// Inputs the driver takes before any queued on `driver_tx`: the
+    /// [`DriverLane::Urgent`] inputs.
+    driver_urgent_tx: DriverTx,
     shutdown: CancellationToken,
     /// Monotonic template id generator for [`Bpv1ProposerHook`].
     next_template_id: AtomicU64,
@@ -423,17 +475,14 @@ impl SharedNode {
         }
     }
 
-    /// Queues `input` for the driver, the sole ordered executor of
-    /// `BlockTable` transitions.
+    /// Queues `input` on its [`DriverLane`] for the driver, the sole
+    /// ordered executor of `BlockTable` transitions.
     fn drive(&self, input: BlockInput) {
-        let _ = self.driver_tx.send(DriverMsg::BlockInput(Box::new(input)));
-    }
-
-    /// Queues `input` for the driver ahead of every input on `driver_tx`.
-    fn drive_urgent(&self, input: BlockInput) {
-        let _ = self
-            .driver_urgent_tx
-            .send(DriverMsg::BlockInput(Box::new(input)));
+        let tx = match DriverLane::of(&input) {
+            DriverLane::Urgent => &self.driver_urgent_tx,
+            DriverLane::Normal => &self.driver_tx,
+        };
+        tx.send(DriverMsg::BlockInput(Box::new(input)));
     }
 
     fn collect_peer_states(&self) -> Vec<PullPeerState> {
@@ -563,7 +612,7 @@ impl SharedNode {
             BlockRoute::Broadcast(broadcast) => {
                 self.broadcast(&broadcast);
                 if broadcast.admits() {
-                    let _ = self.driver_tx.send(DriverMsg::WakeTick);
+                    self.driver_tx.send(DriverMsg::WakeTick);
                 }
             }
             BlockRoute::Shell(output) => self.run_shell_output(output),
@@ -713,6 +762,7 @@ impl SharedNode {
                     tracing::debug!(target: "bpv1_stage", %block_id, stripe, job = label,
                         ok = res.is_ok(), duration_ms = started.elapsed().as_millis(),
                         "stripe_job_finished");
+                    // An urgent input: the result gates the block's assembly.
                     node.drive(BlockInput::StripeJobDone {
                         work_id,
                         block_id,
@@ -1216,8 +1266,8 @@ impl Bpv1Service {
             chain_id,
             local_node,
             next_session_gen: AtomicU64::new(1),
-            driver_tx,
-            driver_urgent_tx,
+            driver_tx: DriverTx(driver_tx),
+            driver_urgent_tx: DriverTx(driver_urgent_tx),
             shutdown,
             next_template_id: AtomicU64::new(1),
             encodes: Mutex::new(HashMap::new()),
@@ -1368,7 +1418,7 @@ impl Service for Bpv1Service {
         let node = Arc::clone(&self.node);
         // Audit crossing #5: replay currently active admitted blocks so a newly joined
         // or reconnected session learns in-flight blocks immediately.
-        let _ = self.node.driver_tx.send(DriverMsg::ReplayActiveToPeer {
+        self.node.driver_tx.send(DriverMsg::ReplayActiveToPeer {
             peer_node,
             session_gen,
         });
@@ -1460,8 +1510,58 @@ async fn next_frontiers(
 /// The driver's two input queues. It takes every `urgent` input before the
 /// next `normal` one.
 struct DriverQueues {
-    normal: mpsc::UnboundedReceiver<DriverMsg>,
-    urgent: mpsc::UnboundedReceiver<DriverMsg>,
+    normal: mpsc::UnboundedReceiver<Queued>,
+    urgent: mpsc::UnboundedReceiver<Queued>,
+}
+
+impl DriverQueues {
+    /// Runs `first`, an `urgent` message, and the `urgent` messages already
+    /// queued behind it, up to [`DRIVER_BATCH`], as one batch.
+    fn run_urgent_batch(&mut self, first: Queued, mut run: impl FnMut(Queued, DriverLane)) {
+        run(first, DriverLane::Urgent);
+        for _ in 1..DRIVER_BATCH {
+            let Ok(msg) = self.urgent.try_recv() else {
+                break;
+            };
+            run(msg, DriverLane::Urgent);
+        }
+    }
+
+    /// Runs `first`, a `normal` message, and the `normal` messages already
+    /// queued behind it, up to [`DRIVER_BATCH`], as one batch. Before each
+    /// `normal` message it runs every queued `urgent` one.
+    fn run_batch(&mut self, first: Queued, mut run: impl FnMut(Queued, DriverLane)) {
+        let mut next = Some(first);
+        let mut taken = 0;
+        while let Some(msg) = next.take() {
+            while let Ok(urgent) = self.urgent.try_recv() {
+                run(urgent, DriverLane::Urgent);
+            }
+            run(msg, DriverLane::Normal);
+            taken += 1;
+            if taken < DRIVER_BATCH {
+                next = self.normal.try_recv().ok();
+            }
+        }
+    }
+}
+
+/// Runs one queued driver message and records how long it waited in its
+/// lane and how long it ran.
+fn run_queued(
+    node: &Arc<SharedNode>,
+    queued: Queued,
+    lane: DriverLane,
+    snapshots: &mut watch::Receiver<Option<EngineSnapshot>>,
+    frontiers: &mut Option<FrontierSet>,
+    states: &mut Option<Vec<PullPeerState>>,
+) {
+    let started = Instant::now();
+    metrics::histogram!("zakura.p2p.bpv1.driver.queue_wait_seconds", "lane" => lane.label())
+        .record(started.saturating_duration_since(queued.at).as_secs_f64());
+    run_driver_msg(node, queued.msg, snapshots, frontiers, states);
+    metrics::histogram!("zakura.p2p.bpv1.driver.step_duration_seconds", "lane" => lane.label())
+        .record(started.elapsed().as_secs_f64());
 }
 
 /// The most queued messages the driver takes in one batch before it polls
@@ -1581,25 +1681,19 @@ async fn run_bpv1_driver(
             _ = node.shutdown.cancelled() => break,
             msg = queues.urgent.recv() => {
                 let Some(msg) = msg else { break };
-                run_driver_msg(&node, msg, &mut snapshots, &mut frontiers, &mut None);
+                let mut states = None;
+                queues.run_urgent_batch(msg, |msg, lane| {
+                    run_queued(&node, msg, lane, &mut snapshots, &mut frontiers, &mut states);
+                });
             }
             msg = queues.normal.recv() => {
                 let Some(msg) = msg else { break };
                 // Take what is already queued as one batch, each urgent
                 // input first.
                 let mut states = None;
-                let mut next = Some(msg);
-                let mut taken = 0;
-                while let Some(msg) = next.take() {
-                    while let Ok(urgent) = queues.urgent.try_recv() {
-                        run_driver_msg(&node, urgent, &mut snapshots, &mut frontiers, &mut states);
-                    }
-                    run_driver_msg(&node, msg, &mut snapshots, &mut frontiers, &mut states);
-                    taken += 1;
-                    if taken < DRIVER_BATCH {
-                        next = queues.normal.try_recv().ok();
-                    }
-                }
+                queues.run_batch(msg, |msg, lane| {
+                    run_queued(&node, msg, lane, &mut snapshots, &mut frontiers, &mut states);
+                });
             }
             next = next_frontiers(&mut snapshots) => apply_frontiers(&node, &mut frontiers, next),
             _ = &mut tick_sleep => {
@@ -1858,15 +1952,11 @@ impl Session {
                     if let BlockInput::PushFlagged { live, .. } = &mut input {
                         *live = !self.cancel.is_cancelled();
                     }
-                    // A proposer seed's insert starts this node's holder
-                    // push, so it goes ahead of queued `Have`s and pulls.
-                    // The table skips a pushed slot it already holds, so the
-                    // insert may overtake the seed's push flag.
-                    if matches!(input, BlockInput::InsertPart { auth: PartAuth::Seed, .. }) {
-                        node.drive_urgent(input);
-                    } else {
-                        node.drive(input);
-                    }
+                    // A verified part's insert goes ahead of queued `Have`s
+                    // and pulls (`DriverLane::of`). The table skips a flagged
+                    // or announced slot it already holds, so the insert may
+                    // overtake the flag or `Have` that preceded its part.
+                    node.drive(input);
                     return true;
                 }
                 PeerRoute::Session(output) => output,
@@ -2323,14 +2413,14 @@ impl ControlWriter {
 /// takes the charge instead.
 fn finish_part_proof(
     session: &mpsc::UnboundedSender<(PartToken, Option<VerifiedPart>)>,
-    driver: &mpsc::UnboundedSender<DriverMsg>,
+    driver: &DriverTx,
     peer: NodeId,
     token: PartToken,
     verified: Option<VerifiedPart>,
 ) {
     let failed = verified.is_none();
     if session.send((token, verified)).is_err() || failed {
-        let _ = driver.send(DriverMsg::BlockInput(Box::new(
+        driver.send(DriverMsg::BlockInput(Box::new(
             BlockInput::ReleasePartCharge {
                 block_id: token.block_id,
                 index: token.index,
@@ -2742,7 +2832,7 @@ async fn run_peer_routine(
     }
     // `SessionEnded` releases every claim and pending push of this session,
     // including the claims of grants still queued in its inbox.
-    let _ = node.driver_tx.send(DriverMsg::SessionEnded {
+    node.driver_tx.send(DriverMsg::SessionEnded {
         peer_node,
         session_gen,
     });
@@ -3217,6 +3307,133 @@ fn step_block_table(
 mod tests {
     use super::*;
 
+    /// One driver message for the lane tests: its input's variant and the
+    /// part index or stripe that tells it apart.
+    fn lane_label(msg: &DriverMsg) -> String {
+        let DriverMsg::BlockInput(input) = msg else {
+            return "other".to_string();
+        };
+        match &**input {
+            BlockInput::InsertPart { part, .. } => format!("insert:{}", part.index()),
+            BlockInput::StripeJobDone { stripe, .. } => format!("stripe_done:{stripe}"),
+            BlockInput::PeerAnnounced { indices, .. } => format!("announced:{}", indices[0]),
+            BlockInput::PlanPulls { stripe, .. } => format!("plan:{stripe}"),
+            BlockInput::PushFlagged { indices, .. } => format!("flagged:{}", indices[0]),
+            _ => "other".to_string(),
+        }
+    }
+
+    /// Plan 15 Fix 4.3: stripe results and verified parts take the urgent
+    /// lane, and announcements, pull plans and push flags the normal one.
+    /// The driver runs every queued urgent input first and keeps each
+    /// lane's order, so one block's inserts and stripe results reach the
+    /// table in the order the sessions and stripe jobs queued them.
+    #[test]
+    fn urgent_lane_keeps_each_blocks_order_ahead_of_normal_inputs() {
+        let encoded = super::super::codec::encode_body(&Profile::W2, &[7u8; 4_096], 1)
+            .expect("a small body encodes");
+        let block_id = block::Hash([9; 32]);
+        let peer = super::super::test_support::node_id(1);
+        let insert = |index: usize| BlockInput::InsertPart {
+            block_id,
+            part: encoded.parts[index].clone(),
+            from_peer: peer,
+            session_gen: 1,
+            auth: PartAuth::Want(1),
+            peer_states: Vec::new(),
+        };
+        let stripe_done = |stripe| BlockInput::StripeJobDone {
+            work_id: super::super::blocks::WorkId(1),
+            block_id,
+            stripe,
+            result: Err(()),
+        };
+        let inputs = vec![
+            BlockInput::PeerAnnounced {
+                peer,
+                block_id,
+                indices: vec![5],
+                peer_states: Vec::new(),
+            },
+            insert(0),
+            BlockInput::PlanPulls {
+                peer,
+                block_id,
+                stripe: 0,
+                peer_states: Vec::new(),
+            },
+            stripe_done(0),
+            BlockInput::PushFlagged {
+                peer,
+                session_gen: 1,
+                block_id,
+                indices: vec![6],
+                relay: false,
+                live: true,
+            },
+            insert(1),
+            stripe_done(1),
+        ];
+        let (normal_tx, normal) = mpsc::unbounded_channel();
+        let (urgent_tx, urgent) = mpsc::unbounded_channel();
+        let (normal_tx, urgent_tx) = (DriverTx(normal_tx), DriverTx(urgent_tx));
+        for input in inputs {
+            let tx = match DriverLane::of(&input) {
+                DriverLane::Urgent => &urgent_tx,
+                DriverLane::Normal => &normal_tx,
+            };
+            tx.send(DriverMsg::BlockInput(Box::new(input)));
+        }
+        let mut queues = DriverQueues { normal, urgent };
+        let first = queues.normal.try_recv().expect("a normal input is queued");
+        let mut ran = Vec::new();
+        queues.run_batch(first, |queued, lane| {
+            ran.push((lane, lane_label(&queued.msg)));
+        });
+        let urgent = DriverLane::Urgent;
+        let normal = DriverLane::Normal;
+        assert_eq!(
+            ran,
+            [
+                (urgent, "insert:0".to_string()),
+                (urgent, "stripe_done:0".to_string()),
+                (urgent, "insert:1".to_string()),
+                (urgent, "stripe_done:1".to_string()),
+                (normal, "announced:5".to_string()),
+                (normal, "plan:0".to_string()),
+                (normal, "flagged:6".to_string()),
+            ]
+        );
+    }
+
+    /// An urgent batch takes every queued urgent input in order and leaves
+    /// the normal queue alone.
+    #[test]
+    fn urgent_batch_runs_only_urgent_inputs_in_order() {
+        let (normal_tx, normal) = mpsc::unbounded_channel();
+        let (urgent_tx, urgent) = mpsc::unbounded_channel();
+        let (normal_tx, urgent_tx) = (DriverTx(normal_tx), DriverTx(urgent_tx));
+        let replay = |session_gen| DriverMsg::ReplayActiveToPeer {
+            peer_node: super::super::test_support::node_id(2),
+            session_gen,
+        };
+        normal_tx.send(replay(10));
+        for session_gen in 1..=3 {
+            urgent_tx.send(replay(session_gen));
+        }
+        let mut queues = DriverQueues { normal, urgent };
+        let first = queues.urgent.try_recv().expect("an urgent input is queued");
+        let mut ran = Vec::new();
+        queues.run_urgent_batch(first, |queued, lane| {
+            if let DriverMsg::ReplayActiveToPeer { session_gen, .. } = queued.msg {
+                ran.push((lane, session_gen));
+            }
+        });
+        let urgent = DriverLane::Urgent;
+        assert_eq!(ran, [(urgent, 1), (urgent, 2), (urgent, 3)]);
+        assert!(queues.normal.try_recv().is_ok());
+    }
+
     /// Plan 15 Fix 4.2: part writes add to the block's count without a
     /// driver input, and the count reaches `upload.bytes_over_body` once,
     /// when the block retires.
@@ -3429,7 +3646,8 @@ mod tests {
         };
         let peer = NodeId::from_bytes(&[5; 32]);
         let (driver, mut released) = mpsc::unbounded_channel();
-        let releases = |released: &mut mpsc::UnboundedReceiver<DriverMsg>| {
+        let driver = DriverTx(driver);
+        let releases = |released: &mut mpsc::UnboundedReceiver<Queued>| {
             std::iter::from_fn(|| released.try_recv().ok()).count()
         };
 

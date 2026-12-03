@@ -281,7 +281,7 @@ pub trait UdpIo: fmt::Debug + Send + Sync + 'static {
 /// An `EIO` on a segmented send means the device refused that batch, often
 /// because it can't checksum segmented sends. The batch goes out again one
 /// datagram at a time, so nothing is lost. Segmenting stops for good only
-/// after [`GSO_EIO_LIMIT`] such failures in a row, so one transient error
+/// after three such failures in a row, so one transient error
 /// doesn't cost the socket its offload.
 #[derive(Debug)]
 struct Gso {
@@ -528,7 +528,7 @@ impl UdpIo for TokioUdpIo {
     }
 
     /// Whether the kernel accepted segmented sends at bind time and fewer
-    /// than [`GSO_EIO_LIMIT`] segmented sends in a row have failed with
+    /// than three segmented sends in a row have failed with
     /// `EIO` since.
     fn gso(&self) -> bool {
         self.gso.enabled()

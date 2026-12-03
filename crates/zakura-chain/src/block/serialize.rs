@@ -222,7 +222,9 @@ impl Block {
             remaining: slices,
             current: &[],
         };
-        let mut reader = ZcashReader::from_stream(&mut input as &mut dyn io::Read);
+        // The parser reads `BlockSlices` directly, with no dynamic dispatch
+        // per field.
+        let mut reader = ZcashReader::from_stream(&mut input);
         reader.with_byte_limit(len, |reader| {
             let block = Self::zcash_deserialize_from(reader)?;
             Ok((

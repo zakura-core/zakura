@@ -31,9 +31,12 @@ pub fn assemble_block(
     coinbase_bytes: &[u8],
     stripe_sources: &[Vec<Arc<[u8]>>],
 ) -> Result<(Vec<u8>, Block), AssembleError> {
+    let header_bytes = header
+        .zcash_serialize_to_vec()
+        .map_err(|_| AssembleError::InvalidHeader)?;
     assemble_with(
         profile,
-        header,
+        &header_bytes,
         coding,
         coinbase_bytes,
         stripe_sources,
@@ -41,17 +44,20 @@ pub fn assemble_block(
     )
 }
 
-/// Parses the assembled block directly from verified parts.
-pub(super) fn assemble_for_verifier(
+/// Parses the assembled block directly from the admitted `header_bytes`,
+/// `coinbase_bytes` and verified parts, with the checks of
+/// [`assemble_block`]. The header bytes pass through as they are, so the
+/// caller need not parse and re-serialize them.
+pub fn assemble_for_verifier(
     profile: &Profile,
-    header: &Header,
+    header_bytes: &[u8],
     coding: &Coding,
     coinbase_bytes: &[u8],
     stripe_sources: &[Vec<Arc<[u8]>>],
 ) -> Result<Block, AssembleError> {
     assemble_with(
         profile,
-        header,
+        header_bytes,
         coding,
         coinbase_bytes,
         stripe_sources,
@@ -61,7 +67,7 @@ pub(super) fn assemble_for_verifier(
 
 fn assemble_with<T>(
     profile: &Profile,
-    header: &Header,
+    header_bytes: &[u8],
     coding: &Coding,
     coinbase_bytes: &[u8],
     stripe_sources: &[Vec<Arc<[u8]>>],
@@ -85,10 +91,7 @@ fn assemble_with<T>(
         return Err(AssembleError::SizeOverflow);
     }
 
-    // Serialize header once to verify total block size before allocating the body.
-    let mut header_bytes = header
-        .zcash_serialize_to_vec()
-        .map_err(|_| AssembleError::InvalidHeader)?;
+    // Check the total block size before parsing the body.
     // Widening u32 to usize is lossless on supported targets.
     let count_len = compact_size_len(coding.tx_count as usize);
     let total_len = header_bytes
@@ -105,8 +108,9 @@ fn assemble_with<T>(
         });
     }
 
-    write_compact_size(u64::from(coding.tx_count), &mut header_bytes);
-    let mut chunks = vec![header_bytes.as_slice(), coinbase_bytes];
+    let mut tx_count = Vec::with_capacity(count_len);
+    write_compact_size(u64::from(coding.tx_count), &mut tx_count);
+    let mut chunks = vec![header_bytes, tx_count.as_slice(), coinbase_bytes];
 
     let mut written_body = 0usize;
     for stripe in stripe_sources {

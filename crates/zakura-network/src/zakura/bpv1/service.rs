@@ -651,16 +651,14 @@ impl SharedNode {
                 drop(task::spawn_named("bpv1-assemble-verify", async move {
                     let profile = node.profile;
                     let assembled = match task::spawn_blocking(move || {
-                        parse_header(&header_bytes).and_then(|header| {
-                            assemble_for_verifier(
-                                &profile,
-                                &header,
-                                &coding,
-                                &coinbase_bytes,
-                                &stripe_sources,
-                            )
-                            .ok()
-                        })
+                        assemble_for_verifier(
+                            &profile,
+                            &header_bytes,
+                            &coding,
+                            &coinbase_bytes,
+                            &stripe_sources,
+                        )
+                        .ok()
                     })
                     .await
                     {

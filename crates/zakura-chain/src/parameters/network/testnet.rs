@@ -1280,9 +1280,8 @@ impl ParametersBuilder {
         };
 
         // ZIP 218 moves the third halving, and ZIP 214 Revision 3 moves the end of the
-        // Revision 2 streams there. ZIP 223 moves it again at NU7.1, where the FDLDF draft
-        // moves the Major Grants share to its lockbox. Explicitly configured height ranges
-        // stay as configured.
+        // Revision 2 streams there. At NU7.1, the FDLDF draft moves the Major Grants share to
+        // its lockbox. Explicitly configured height ranges stay as configured.
         let configured = Network::new_configured_testnet(parameters.clone());
         let nu7_activation = NetworkUpgrade::Nu7.activation_height(&configured);
         let nu7_1_activation = NetworkUpgrade::Nu7_1.activation_height(&configured);
@@ -1300,7 +1299,6 @@ impl ParametersBuilder {
             (revision_2, fdldf_streams) = funding_streams
                 .clone()
                 .with_nu7_adjusted_end_height(nu7_activation)
-                .with_nu7_1_adjusted_end_height(nu7_1_activation)
                 .with_fdldf_split(nu7_1_activation);
             *funding_streams = revision_2;
         }
@@ -1320,8 +1318,7 @@ impl ParametersBuilder {
     pub fn to_network(self) -> Result<Network, ParametersBuilderError> {
         let network = self.to_network_unchecked();
         if NetworkUpgrade::Nu7.activation_height(&network).is_some() {
-            // The last upgrade has the longest halving interval and the smallest fraction.
-            super::subsidy::block_subsidy_fraction_numerator(&network, Height::MAX)
+            super::subsidy::block_subsidy_fraction_numerator(&network)
                 .map_err(|_| ParametersBuilderError::InvalidReissuanceFraction)?;
         }
 

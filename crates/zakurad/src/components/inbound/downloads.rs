@@ -36,7 +36,7 @@ use zakura_state as zs;
 use crate::components::{
     auth_download_height::tip_child_mismatch,
     download_work::has_sufficient_work,
-    sync::{LookaheadScale, MIN_CONCURRENCY_LIMIT},
+    sync::{lookahead_limit_multiplier, MIN_CONCURRENCY_LIMIT},
 };
 
 type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
@@ -294,7 +294,7 @@ pub(crate) fn max_lookahead_height(
 ) -> block::Height {
     if let Some(tip_height) = tip_height {
         let lookahead = HeightDiff::try_from(
-            LookaheadScale::at(network, tip_height).scale(full_verify_concurrency_limit),
+            full_verify_concurrency_limit * lookahead_limit_multiplier(network, tip_height),
         )
         .expect("fits in HeightDiff");
         (tip_height + lookahead).expect("tip is much lower than Height::MAX")
@@ -322,6 +322,15 @@ pub enum DownloadAction {
     /// The sync service should discover this block later, when we are closer
     /// to the tip. The queue's capacity is [`Downloads::full_verify_concurrency_limit`].
     FullQueue,
+
+    /// The advertiser already has its maximum downloads in flight, so the hash waits until one
+    /// of them finishes, replacing any hash that advertiser already had waiting.
+    ///
+    /// A peer often announces a block while its previous block still verifies. Dropping that
+    /// announcement left the block to the syncer's next round. Keeping only the newest hash
+    /// costs no queue capacity, and a skipped block in between is the newest block's missing
+    /// parent, which its download recovers.
+    Deferred,
 }
 
 /// Per-hash re-request budgets for gossiped blocks rejected as poisoned, scoped to one tip.
@@ -411,8 +420,9 @@ struct Admission {
     /// The downloads stream has shut down and accepts no further recoveries.
     closed: bool,
 
-    /// Local submissions being awaited without reserving download or per-source capacity.
-    local_waits: HashMap<block::Hash, (oneshot::Sender<()>, Arc<()>)>,
+    /// Local submissions being awaited without reserving download or per-source capacity, with
+    /// the source each one would download from.
+    local_waits: HashMap<block::Hash, (oneshot::Sender<()>, Arc<()>, Option<AdvertiserSource>)>,
 
     /// Wakes resolved local waiters when a download releases capacity.
     capacity_changed: Arc<Notify>,
@@ -439,6 +449,10 @@ struct Admission {
 
     /// Number of admitted tasks, active or waiting, per source.
     source_counts: HashMap<AdvertiserSource, usize>,
+
+    /// The newest hash each source announced at its in-flight limit, with the peer to fetch it
+    /// from. See [`DownloadAction::Deferred`].
+    deferred: HashMap<AdvertiserSource, (block::Hash, Option<zn::PeerSource>)>,
 
     /// Parent recovery downloads in flight, keyed by parent hash, with the advertiser of the
     /// child that requested each one.
@@ -602,6 +616,7 @@ where
         admission.closed = true;
         admission.cancel_handles.clear();
         admission.local_waits.clear();
+        admission.deferred.clear();
         admission.capacity_changed.notify_waiters();
     }
 }
@@ -804,7 +819,9 @@ where
                 );
                 metrics::counter!("gossip.poisoned.block.requeued.count").increment(1);
             }
-            DownloadAction::AlreadyQueued | DownloadAction::FullQueue => {
+            DownloadAction::AlreadyQueued
+            | DownloadAction::FullQueue
+            | DownloadAction::Deferred => {
                 warn!(
                     ?hash,
                     ?action,
@@ -952,19 +969,22 @@ where
                 .unwrap_or_default();
             let source_limit = source.max_in_flight(full_verify_concurrency_limit);
             if source_count >= source_limit {
+                admission
+                    .deferred
+                    .insert(source.clone(), (hash, download_source));
                 debug!(
                     ?hash,
                     source_count,
                     source_limit,
                     queue_len,
                     concurrency_limit = full_verify_concurrency_limit,
-                    "too many blocks queued for inbound download from one source: ignored block",
+                    "source is at its block download limit: deferred block until one finishes",
                 );
 
                 metrics::gauge!("gossip.queued.block.count").set(queue_len as f64);
-                metrics::counter!("gossip.source.queue.dropped.block.hash.count").increment(1);
+                metrics::counter!("gossip.source.queue.deferred.block.hash.count").increment(1);
 
-                return DownloadAction::FullQueue;
+                return DownloadAction::Deferred;
             }
         }
 
@@ -1022,14 +1042,15 @@ where
         resolution: PendingBlockResolution,
     ) -> DownloadHandle {
         let hash = download.hash;
+        let advertiser = download.advertiser.clone();
         let (cancel_tx, mut cancel_rx) = oneshot::channel();
         let token = Arc::new(());
         admission
             .local_waits
-            .insert(hash, (cancel_tx, token.clone()));
+            .insert(hash, (cancel_tx, token.clone(), advertiser.clone()));
         let changed = admission.capacity_changed.clone();
         let spawner = self.clone();
-        let wait_admission = self.admission.clone();
+        let cleanup_spawner = self.clone();
         let wait_token = token.clone();
         tokio::spawn(async move {
             let wait = async move {
@@ -1057,19 +1078,21 @@ where
                 _ = &mut cancel_rx => Err(("local submission wait cancelled".into(), hash, None)),
                 result = wait => result,
             };
-            {
-                let mut admission = wait_admission
-                    .lock()
-                    .expect("admission is only mutated by non-panicking bookkeeping code");
+            let deferred = {
+                let mut admission = cleanup_spawner.admission();
                 // A parent recovery can replace this waiter. Never remove a newer waiter
                 // for the same hash when cancellation is observed later.
                 if admission
                     .local_waits
                     .get(&hash)
-                    .is_some_and(|(_, current)| Arc::ptr_eq(current, &token))
+                    .is_some_and(|(_, current, _)| Arc::ptr_eq(current, &token))
                 {
                     admission.local_waits.remove(&hash);
                 }
+                advertiser.and_then(|source| cleanup_spawner.admit_deferred(&mut admission, source))
+            };
+            if let Some(deferred) = deferred {
+                let _ = cleanup_spawner.spawned_sender.send(deferred);
             }
             match result {
                 Ok(task) => task
@@ -1097,7 +1120,7 @@ where
         if !admission
             .local_waits
             .get(&hash)
-            .is_some_and(|(_, current)| Arc::ptr_eq(current, token))
+            .is_some_and(|(_, current, _)| Arc::ptr_eq(current, token))
         {
             return Err("local submission wait cancelled or replaced".into());
         }
@@ -1187,6 +1210,55 @@ where
         let _ = self.spawned_sender.send(task);
 
         ParentRecovery::Requested
+    }
+
+    /// Spawns the download of the hash `source` announced at its in-flight limit, once `source`
+    /// is below that limit again (see [`DownloadAction::Deferred`]).
+    ///
+    /// The hash keeps waiting while a local-submission waiter would download from `source`, so
+    /// that waiter gets the freed slot first, and the waiter calls this again when it leaves.
+    ///
+    /// The hash is dropped, as an announcement refused by the global queue bound would be, if
+    /// it is already downloading or awaiting a local submission, or if the queue is full.
+    fn admit_deferred(
+        &self,
+        admission: &mut Admission,
+        source: AdvertiserSource,
+    ) -> Option<DownloadHandle> {
+        let in_flight = admission
+            .source_counts
+            .get(&source)
+            .copied()
+            .unwrap_or_default();
+        if admission.closed
+            || in_flight >= source.max_in_flight(self.full_verify_concurrency_limit)
+            || admission
+                .local_waits
+                .values()
+                .any(|(_, _, waiter_source)| waiter_source.as_ref() == Some(&source))
+        {
+            return None;
+        }
+
+        let (hash, download_source) = admission.deferred.remove(&source)?;
+        if admission.cancel_handles.contains_key(&hash)
+            || admission.local_waits.contains_key(&hash)
+            || admission.queue_len() >= self.full_verify_concurrency_limit
+        {
+            return None;
+        }
+
+        debug!(?hash, "queued deferred hash for download");
+        Some(self.spawn_download_task(
+            admission,
+            DownloadTask {
+                hash,
+                download_source,
+                advertiser: Some(source),
+                kind: DownloadKind::Advertised,
+                pushed: None,
+            },
+        ))
     }
 
     /// Applies gossip admission and submits one candidate to the verifier. A successful commit
@@ -1548,12 +1620,28 @@ where
                         DownloadTask {
                             hash,
                             download_source,
-                            advertiser: retry_advertiser,
+                            advertiser: retry_advertiser.clone(),
                             kind,
                             pushed: None,
                         },
                     );
                     let _ = completion_spawner.spawned_sender.send(replacement);
+                }
+            }
+
+            // A source that sent a poisoned body loses its deferred hash, as before deferral,
+            // so the slot it freed is left for `Downloads::retry_poisoned`.
+            let poisoned = matches!(
+                &result,
+                Err((error, ..)) if error.is::<GossipedTipChildHeightMismatch>()
+            );
+            if let Some(source) = retry_advertiser {
+                if poisoned {
+                    admission.deferred.remove(&source);
+                } else if let Some(deferred) =
+                    completion_spawner.admit_deferred(&mut admission, source)
+                {
+                    let _ = completion_spawner.spawned_sender.send(deferred);
                 }
             }
 
@@ -1835,11 +1923,20 @@ where
     }
 }
 
-/// Another body for this header can pass the local height window or correct a commitment
-/// mismatch or duplicate-transaction rejection.
+/// Another body for this header can pass the local height window, or correct a commitment
+/// mismatch, a duplicate-transaction rejection, or a rejection of data that NU5 transaction IDs
+/// do not commit to (ZIP 244): the coinbase input height, or authorizing data whose header
+/// binding is unconfirmed.
 fn another_copy_can_verify(error: &BoxError) -> bool {
+    use zakura_consensus::{RouterError, VerifyBlockError};
     use zakura_header_chain::BodyVerificationClass;
     if error.is::<GossipHeightWindowError>() {
+        return true;
+    }
+    // Matched by variant: its retryable class also covers a missing parent, which no body fixes.
+    if matches!(error.downcast_ref::<RouterError>(), Some(RouterError::Block { source })
+        if matches!(**source, VerifyBlockError::AuthDataUnconfirmed { .. }))
+    {
         return true;
     }
 
@@ -1847,7 +1944,9 @@ fn another_copy_can_verify(error: &BoxError) -> bool {
         BodyVerificationClass::PayloadMismatch(_) => true,
         BodyVerificationClass::ConsensusInvalid(rule) => matches!(
             rule.as_str(),
-            "block.duplicate_transaction" | "checkpoint.duplicate_transaction"
+            "block.duplicate_transaction"
+                | "checkpoint.duplicate_transaction"
+                | "transaction.coinbase_expiry_block_height"
         ),
         BodyVerificationClass::Duplicate | BodyVerificationClass::Retryable(_) => false,
     }
@@ -1999,7 +2098,7 @@ mod tests {
         assert_eq!(downloads.pending.len(), 1);
         assert_eq!(
             downloads.download_and_verify(hash(2), Some(legacy_same_ip)),
-            DownloadAction::FullQueue
+            DownloadAction::Deferred
         );
         assert_eq!(downloads.pending.len(), 1);
         assert_eq!(
@@ -2054,14 +2153,14 @@ mod tests {
             MAX_INBOUND_BLOCK_CONCURRENCY_PER_PEER
         );
 
-        // The next distinct hash from the same source is rejected: one Zakura peer
-        // cannot keep advertising until it owns the whole global gossip queue.
+        // The next distinct hash from the same source waits without taking a slot: one Zakura
+        // peer cannot keep advertising until it owns the whole global gossip queue.
         let over_cap = hash(
             u8::try_from(MAX_INBOUND_BLOCK_CONCURRENCY_PER_PEER).expect("per-peer cap fits in u8"),
         );
         assert_eq!(
             downloads.download_and_verify(over_cap, Some(zakura_a)),
-            DownloadAction::FullQueue
+            DownloadAction::Deferred
         );
         assert_eq!(
             downloads.pending.len(),
@@ -2561,7 +2660,7 @@ mod tests {
             .expect("registry has capacity");
         assert_eq!(
             downloads.download_and_verify(overflow.hash(), Some(peer)),
-            DownloadAction::FullQueue
+            DownloadAction::Deferred
         );
         assert_eq!(
             downloads.spawner.admission().local_waits.len(),
@@ -3023,6 +3122,147 @@ mod tests {
             "a successful push needs no replacement"
         );
 
+        Ok(())
+    }
+
+    /// A legacy peer's block announced while its previous block still verifies is requested
+    /// from that peer as soon as the previous block finishes, instead of waiting for the syncer.
+    #[tokio::test]
+    async fn advert_from_a_busy_source_downloads_when_its_slot_frees() -> Result<(), BoxError> {
+        let parent: Arc<block::Block> =
+            zakura_test::vectors::BLOCK_MAINNET_1_BYTES.zcash_deserialize_into()?;
+        let parent_hash = parent.hash();
+        let follower = hash(2);
+        let relay = zn::PeerSource::LegacySocket("203.0.113.7:8233".parse()?);
+
+        let (network_tx, mut network_rx) = tokio::sync::mpsc::unbounded_channel();
+        let release_verifier = Arc::new(tokio::sync::Notify::new());
+        let verifier_gate = release_verifier.clone();
+        let (_tip_sender, latest_chain_tip, _tip_change) =
+            zs::ChainTipSender::new(None, &Network::Mainnet);
+        let mut downloads = Downloads::new(
+            crate::components::test_misbehavior::reporter(),
+            MAX_INBOUND_CONCURRENCY,
+            false,
+            BoxCloneService::new(service_fn(move |request| {
+                let network_tx = network_tx.clone();
+                async move {
+                    network_tx.send(request)?;
+                    future::pending::<Result<zn::Response, BoxError>>().await
+                }
+            })),
+            BoxCloneService::new(service_fn(move |request: zakura_consensus::Request| {
+                let verifier_gate = verifier_gate.clone();
+                async move {
+                    let zakura_consensus::Request::Commit(block) = request else {
+                        return Err("unexpected verifier request".into());
+                    };
+                    verifier_gate.notified().await;
+                    Ok(block.hash())
+                }
+            })),
+            BoxCloneService::new(service_fn(|request| async move {
+                match request {
+                    zs::Request::KnownBlock(_) => Ok(zs::Response::KnownBlock(None)),
+                    request => Err(format!("unexpected state request: {request:?}").into()),
+                }
+            })),
+            latest_chain_tip,
+            Network::Mainnet,
+        );
+
+        assert_eq!(
+            downloads.verify_pushed(parent.into(), Some(relay.clone())),
+            DownloadAction::AddedToQueue
+        );
+        assert_eq!(
+            downloads.download_and_verify(follower, Some(relay.clone())),
+            DownloadAction::Deferred
+        );
+        assert!(
+            network_rx.try_recv().is_err(),
+            "the follower waits for the relay's slot"
+        );
+
+        release_verifier.notify_one();
+        let verified = tokio::time::timeout(Duration::from_secs(1), downloads.next())
+            .await
+            .expect("the pushed block verifies")
+            .expect("downloads stream is open");
+        assert_eq!(verified.map_err(|(error, _)| error)?, parent_hash);
+
+        let request = tokio::time::timeout(Duration::from_secs(1), network_rx.recv())
+            .await
+            .expect("the follower is requested once the relay's slot frees")
+            .expect("network request channel is open");
+        assert_eq!(
+            request,
+            zn::Request::BlocksByHashFrom {
+                hashes: IndexSet::from([follower]),
+                source: relay,
+            }
+        );
+
+        Ok(())
+    }
+
+    /// A peer's deferred block waits behind a download that was already waiting for that peer's
+    /// slot, so the peer cannot hold back this node's own failed submission by announcing others.
+    #[tokio::test(start_paused = true)]
+    async fn deferred_block_waits_behind_a_local_submission_waiting_for_its_source(
+    ) -> Result<(), BoxError> {
+        let block: Arc<block::Block> =
+            zakura_test::vectors::BLOCK_MAINNET_1_BYTES.zcash_deserialize_into()?;
+        let registry = PendingBlockRegistry::default();
+        let registration = registry.insert(block.clone()).expect("registry is empty");
+        let (mut downloads, mut requests) = downloads_reporting_requests(registry);
+        let peer = zn::PeerSource::LegacySocket(([127, 0, 0, 1], 8233).into());
+
+        assert_eq!(
+            downloads.download_and_verify(hash(99), Some(peer.clone())),
+            DownloadAction::AddedToQueue
+        );
+        tokio::time::timeout(Duration::from_millis(1), requests.recv())
+            .await?
+            .expect("the peer's first block starts");
+        assert_eq!(
+            downloads.download_and_verify(block.hash(), Some(peer.clone())),
+            DownloadAction::AddedToQueue
+        );
+        assert_eq!(
+            downloads.download_and_verify(hash(98), Some(peer.clone())),
+            DownloadAction::Deferred
+        );
+        registration.resolve(Err(()));
+        tokio::task::yield_now().await;
+        assert!(
+            requests.try_recv().is_err(),
+            "the peer's slot is still busy"
+        );
+
+        // The local submission's download takes the first freed slot, and the deferred block
+        // takes the next one.
+        for (finished, next) in [(hash(99), block.hash()), (block.hash(), hash(98))] {
+            {
+                let mut admission = downloads.spawner.admission();
+                let (replacement, _) = oneshot::channel();
+                let (sender, _) = admission
+                    .cancel_handles
+                    .get_mut(&finished)
+                    .expect("the peer's current download is active");
+                let _ = std::mem::replace(sender, replacement).send(());
+            }
+
+            assert_eq!(
+                tokio::time::timeout(Duration::from_millis(1), requests.recv())
+                    .await?
+                    .expect("the freed slot starts the next block"),
+                zn::Request::BlocksByHashFrom {
+                    hashes: IndexSet::from([next]),
+                    source: peer.clone(),
+                }
+            );
+        }
         Ok(())
     }
 
@@ -3584,6 +3824,88 @@ mod tests {
             "a non-tip-child must not be reported as a height mismatch"
         );
         assert_eq!(addr, None, "the behind-tip policy is unchanged");
+    }
+
+    /// A peer that sends a poisoned body loses its deferred block, so the slot it frees is left
+    /// for the poisoned block's re-request instead of that peer's next announcement.
+    #[tokio::test]
+    async fn poisoned_download_drops_its_sources_deferred_block() {
+        let canonical: Arc<Block> = zakura_test::vectors::BLOCK_MAINNET_1687107_BYTES
+            .zcash_deserialize_into()
+            .expect("test vector deserializes");
+        let canonical_hash = canonical.hash();
+        let poisoned = poison_coinbase_height(&canonical, block::Height(1));
+        let poisoner_addr: PeerSocketAddr = "127.0.0.1:8233".parse().expect("valid peer address");
+        let poisoner = zn::PeerSource::LegacySocket(poisoner_addr);
+        let other = zn::PeerSource::LegacySocket("127.0.0.2:8233".parse().expect("valid address"));
+        let (_tip_sender, latest_chain_tip) = chain_tip_at(
+            block::Height(1_687_106),
+            canonical.header.previous_block_hash,
+        );
+
+        // Only the canonical hash is served, with the poisoned body. Other downloads stay
+        // in flight, holding their slots.
+        let mut downloads = Downloads::new(
+            crate::components::test_misbehavior::reporter(),
+            MAX_INBOUND_CONCURRENCY,
+            false,
+            BoxCloneService::new(service_fn(move |request: zn::Request| {
+                let poisoned = poisoned.clone();
+                async move {
+                    let hashes = match request {
+                        zn::Request::BlocksByHashFrom { hashes, .. }
+                        | zn::Request::BlocksByHash(hashes) => hashes,
+                        request => return Err(format!("unexpected request: {request:?}").into()),
+                    };
+                    if !hashes.contains(&canonical_hash) {
+                        return future::pending::<Result<zn::Response, BoxError>>().await;
+                    }
+                    Ok(zn::Response::Blocks(vec![Available((
+                        poisoned.into(),
+                        Some(poisoner_addr),
+                    ))]))
+                }
+            })),
+            BoxCloneService::new(service_fn(|_request| {
+                future::pending::<Result<block::Hash, BoxError>>()
+            })),
+            BoxCloneService::new(service_fn(|request| async move {
+                match request {
+                    zs::Request::KnownBlock(_) => Ok(zs::Response::KnownBlock(None)),
+                    request => Err(format!("unexpected state request: {request:?}").into()),
+                }
+            })),
+            latest_chain_tip,
+            Network::Mainnet,
+        );
+        downloads.spawner.full_verify_concurrency_limit = 2;
+
+        assert_eq!(
+            downloads.download_and_verify(canonical_hash, Some(poisoner.clone())),
+            DownloadAction::AddedToQueue
+        );
+        assert_eq!(
+            downloads.download_and_verify(hash(2), Some(poisoner)),
+            DownloadAction::Deferred
+        );
+        assert_eq!(
+            downloads.download_and_verify(hash(99), Some(other)),
+            DownloadAction::AddedToQueue,
+            "another peer's download takes the last free slot"
+        );
+
+        let (error, _) = downloads
+            .next()
+            .await
+            .expect("the poisoned download finishes")
+            .expect_err("a poisoned tip child is rejected");
+        assert!(error.is::<GossipedTipChildHeightMismatch>());
+        assert!(downloads.spawner.admission().deferred.is_empty());
+        assert_eq!(
+            downloads.retry_poisoned(canonical_hash),
+            Some(DownloadAction::AddedToQueue),
+            "the re-request takes the slot the poisoned download freed"
+        );
     }
 
     /// The poisoned-body re-request is bounded, so a second attacker cannot keep the gossip

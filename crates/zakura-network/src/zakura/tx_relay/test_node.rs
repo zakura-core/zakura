@@ -1,22 +1,13 @@
 //! Test nodes for `tx-relay`'s cluster tests: a real v2 node with the real
-//! `tx-relay` service over a stand-in for the pool core, and the real legacy
-//! adapter over an inbound stub the test reads.
+//! `tx-relay` service over a stand-in for the pool core.
 //!
 //! The stand-in core runs on the real pool port. It grants reservations,
 //! admits or rejects every body it is handed as the test scripts, and
 //! publishes what it holds.
 
-use std::{
-    collections::HashMap,
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc, Weak,
-    },
-    task::{Context, Poll},
-};
+use std::sync::{Arc, Weak};
 
-use tokio::sync::{mpsc, Notify};
-use tower::Service;
+use tokio::sync::Notify;
 use zakura_chain::{
     amount::Amount,
     block,
@@ -33,11 +24,8 @@ use zakura_rt::sync::{oneshot, CancellationToken, Mutex};
 
 use super::{tx_relay_service, MayCool, TxRelaySessions};
 use crate::{
-    zakura::{
-        testkit::{ZakuraTestNode, ZakuraTestNodeBuilder},
-        LegacyGossipSink, TransportObserver,
-    },
-    BoxError, Request, Response,
+    zakura::testkit::{ZakuraTestNode, ZakuraTestNodeBuilder},
+    BoxError,
 };
 
 /// The stand-in core's state: what it holds, how it answers, and what it was
@@ -279,35 +267,11 @@ fn publish(inbox: &PoolInbox, held: &Mutex<Held>, changes: Vec<Change>) {
     });
 }
 
-/// The legacy adapter's inbound stub: it records every request and answers
-/// it with nothing.
-#[derive(Clone)]
-pub(super) struct InboundStub {
-    requests: mpsc::UnboundedSender<Request>,
-}
-
-impl Service<Request> for InboundStub {
-    type Response = Response;
-    type Error = BoxError;
-    type Future = std::future::Ready<Result<Response, BoxError>>;
-
-    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn call(&mut self, request: Request) -> Self::Future {
-        let _ = self.requests.send(request);
-        std::future::ready(Ok(Response::Nil))
-    }
-}
-
-/// A test node with the legacy adapter and, if `pool` is given, `tx-relay`.
+/// A test node with, if `pool` is given, `tx-relay`.
 pub(super) struct RelayNode {
     pub(super) node: ZakuraTestNode,
     pub(super) pool: Option<TestPool>,
     pub(super) sessions: Option<TxRelaySessions>,
-    /// Every request the legacy adapter handed its inbound service.
-    pub(super) inbound: mpsc::UnboundedReceiver<Request>,
 }
 
 impl RelayNode {
@@ -336,14 +300,7 @@ impl RelayNode {
         may_cool: MayCool,
         configure: impl FnOnce(ZakuraTestNodeBuilder) -> ZakuraTestNodeBuilder,
     ) -> Result<Self, BoxError> {
-        let (requests, inbound) = mpsc::unbounded_channel();
-        let mut builder =
-            configure(ZakuraTestNode::builder(seed)).service_from_supervisor(move |supervisor| {
-                Arc::new(LegacyGossipSink::spawn(
-                    InboundStub { requests },
-                    supervisor,
-                ))
-            });
+        let mut builder = configure(ZakuraTestNode::builder(seed));
         let mut sessions = None;
         if let Some(pool) = &pool {
             let relay = tx_relay_service(
@@ -359,127 +316,6 @@ impl RelayNode {
             node: builder.spawn().await?,
             pool,
             sessions,
-            inbound,
         })
-    }
-
-    /// Spawns node `seed` with `node` as its legacy adapter's inbound
-    /// service, `tx-relay` over `pool` if one is given, `observer` seeing
-    /// its transport if one is given, and `configure` applied to its builder
-    /// first, for limits. Its `pool` and `inbound` are empty: the test holds
-    /// the pool and reads `node` itself.
-    pub(super) async fn spawn_loaded<Node>(
-        seed: u64,
-        pool: Option<PoolHandle>,
-        node: Node,
-        observer: Option<Arc<dyn TransportObserver>>,
-        configure: impl FnOnce(ZakuraTestNodeBuilder) -> ZakuraTestNodeBuilder,
-    ) -> Result<Self, BoxError>
-    where
-        Node: Service<Request, Response = Response, Error = BoxError> + Send + Clone + 'static,
-        Node::Future: Send + 'static,
-    {
-        let mut builder =
-            configure(ZakuraTestNode::builder(seed)).service_from_supervisor(move |supervisor| {
-                Arc::new(LegacyGossipSink::spawn(node, supervisor))
-            });
-        if let Some(observer) = observer {
-            builder = builder.transport_observer(observer);
-        }
-        let mut sessions = None;
-        if let Some(pool) = pool {
-            let relay = tx_relay_service(
-                pool,
-                Arc::new(|_| true),
-                &Default::default(),
-                Default::default(),
-            );
-            sessions = relay.tx_relay_sessions.clone();
-            builder = builder.custom_service(relay);
-        }
-        Ok(Self {
-            node: builder.spawn().await?,
-            pool: None,
-            sessions,
-            inbound: mpsc::unbounded_channel().1,
-        })
-    }
-}
-
-/// A metrics recorder that keeps every counter it is handed, by name and
-/// labels, and drops gauges and histograms.
-///
-/// `metrics` reads the recorder of the thread a metric is recorded on, so a
-/// test installs this on the threads of the node it measures and no other,
-/// with `metrics::set_default_local_recorder` on a single-threaded test.
-#[derive(Clone, Debug, Default)]
-pub(super) struct Counters(Arc<Mutex<HashMap<metrics::Key, Arc<AtomicU64>>>>);
-
-impl Counters {
-    /// The total of every `name` counter whose labels include each of
-    /// `labels`.
-    pub(super) fn get(&self, name: &str, labels: &[(&str, &str)]) -> u64 {
-        self.0
-            .lock()
-            .expect("the test never poisons the lock")
-            .iter()
-            .filter(|(key, _)| {
-                key.name() == name
-                    && labels.iter().all(|(label, value)| {
-                        key.labels()
-                            .any(|have| have.key() == *label && have.value() == *value)
-                    })
-            })
-            .map(|(_, count)| count.load(Ordering::Relaxed))
-            .sum()
-    }
-}
-
-impl metrics::Recorder for Counters {
-    fn describe_counter(
-        &self,
-        _: metrics::KeyName,
-        _: Option<metrics::Unit>,
-        _: metrics::SharedString,
-    ) {
-    }
-
-    fn describe_gauge(
-        &self,
-        _: metrics::KeyName,
-        _: Option<metrics::Unit>,
-        _: metrics::SharedString,
-    ) {
-    }
-
-    fn describe_histogram(
-        &self,
-        _: metrics::KeyName,
-        _: Option<metrics::Unit>,
-        _: metrics::SharedString,
-    ) {
-    }
-
-    fn register_counter(&self, key: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Counter {
-        let count = self
-            .0
-            .lock()
-            .expect("the test never poisons the lock")
-            .entry(key.clone())
-            .or_default()
-            .clone();
-        metrics::Counter::from_arc(count)
-    }
-
-    fn register_gauge(&self, _: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
-        metrics::Gauge::noop()
-    }
-
-    fn register_histogram(
-        &self,
-        _: &metrics::Key,
-        _: &metrics::Metadata<'_>,
-    ) -> metrics::Histogram {
-        metrics::Histogram::noop()
     }
 }

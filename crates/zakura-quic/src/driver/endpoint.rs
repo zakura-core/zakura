@@ -33,7 +33,7 @@ use crate::{
         decide, inbound_handshake, Acceptor, Admit, ConnectionSlot, IncomingInfo, Shared,
         SocketSlot,
     },
-    socket::{SocketCell, SocketFactory, UdpIo, RECV_BUFFER_BYTES},
+    socket::{RecvMeta, SocketCell, SocketFactory, UdpIo, RECV_BUFFER_BYTES},
     sys::canonical_addr,
 };
 
@@ -43,6 +43,12 @@ pub(crate) const SHUTDOWN_DRAIN: Duration = Duration::from_secs(3);
 const REBIND_WINDOW: Duration = Duration::from_secs(60);
 /// Receive calls per wakeup before the task serves its other inputs.
 const MAX_RECVS_PER_WAKEUP: usize = 32;
+/// Datagrams or GRO batches per wakeup before the task serves its other
+/// inputs. A socket that returns one per call reaches
+/// [`MAX_RECVS_PER_WAKEUP`] first. One `recvmmsg` call returns up to 32 and
+/// saves the other 31 system calls, which cost about as much as routing the
+/// datagrams, so a wakeup routes twice as many in about the same time.
+const MAX_RECV_MESSAGES_PER_WAKEUP: usize = 64;
 /// Endpoint events handled per wakeup.
 const MAX_EVENTS_PER_WAKEUP: usize = 64;
 /// How often the task exports its receive counters.
@@ -108,7 +114,9 @@ pub(crate) struct EndpointTask<F: SocketFactory> {
     last_rebind: Option<Instant>,
     socket_failed: bool,
     more_to_recv: bool,
-    recv_buf: Vec<u8>,
+    /// One buffer per message a receive call can return (`UdpIo::RECV_BATCH`).
+    recv_bufs: Vec<Vec<u8>>,
+    recv_metas: Vec<Option<RecvMeta>>,
     response_buf: Vec<u8>,
     counters: RecvCounters,
     /// The queued datagram bytes across this socket's connections.
@@ -154,7 +162,8 @@ impl<F: SocketFactory> EndpointTask<F> {
             last_rebind: None,
             socket_failed: false,
             more_to_recv: false,
-            recv_buf: vec![0; RECV_BUFFER_BYTES],
+            recv_bufs: vec![vec![0; RECV_BUFFER_BYTES]; F::Socket::RECV_BATCH.max(1)],
+            recv_metas: vec![None; F::Socket::RECV_BATCH.max(1)],
             response_buf: Vec::new(),
             counters: RecvCounters::default(),
             queued_total: Arc::new(AtomicUsize::new(0)),
@@ -305,6 +314,7 @@ impl<F: SocketFactory> EndpointTask<F> {
         let limits = CurrentLimits {
             receive_window: u64::from(config.receive_window_bytes),
             send_window: config.send_window_bytes,
+            unsent_low_watermark: config.unsent_low_watermark_bytes,
             max_bidi_streams: u64::from(self.shared.max_bidi_streams),
         };
         zakura_rt::task::spawn_named(
@@ -364,19 +374,36 @@ impl<F: SocketFactory> EndpointTask<F> {
         };
         self.more_to_recv = false;
         let mut failure = None;
+        let mut messages = 0;
         for _ in 0..MAX_RECVS_PER_WAKEUP {
-            let mut buf = std::mem::take(&mut self.recv_buf);
-            let result = io.try_recv(&mut buf);
+            if messages >= MAX_RECV_MESSAGES_PER_WAKEUP {
+                break;
+            }
+            let mut bufs = std::mem::take(&mut self.recv_bufs);
+            let mut metas = std::mem::take(&mut self.recv_metas);
+            let result = io.try_recv_batch(&mut bufs, &mut metas);
             match result {
-                Ok(Some(meta)) => {
-                    self.counters.calls += 1;
-                    self.on_datagrams(meta.remote, meta.dst_ip, meta.stride, &buf[..meta.len], &io);
-                    self.recv_buf = buf;
-                    continue;
+                Ok(filled) => {
+                    messages += filled.max(1);
+                    let mut counted = false;
+                    for (buf, meta) in bufs.iter().zip(&metas).take(filled) {
+                        let Some(meta) = meta else { continue };
+                        if !counted {
+                            self.counters.calls += 1;
+                            counted = true;
+                        }
+                        self.on_datagrams(
+                            meta.remote,
+                            meta.dst_ip,
+                            meta.stride,
+                            &buf[..meta.len],
+                            &io,
+                        );
+                    }
                 }
-                Ok(None) => {}
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    self.recv_buf = buf;
+                    self.recv_bufs = bufs;
+                    self.recv_metas = metas;
                     return;
                 }
                 // 6pp4: each call consumes one ICMP-reported error, so retrying
@@ -388,7 +415,8 @@ impl<F: SocketFactory> EndpointTask<F> {
                     ) => {}
                 Err(error) => failure = Some(error),
             }
-            self.recv_buf = buf;
+            self.recv_bufs = bufs;
+            self.recv_metas = metas;
             if failure.is_some() {
                 break;
             }

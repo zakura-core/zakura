@@ -14,6 +14,7 @@ use zakura_chain::{
     block::{self, Block, Header, Height},
     parameters::Network,
     serialization::{CompactSizeMessage, ZcashDeserialize, ZcashSerialize},
+    transaction::UnminedTxId,
 };
 use zakura_header_chain::{EngineSnapshot, FrontierSet};
 use zakura_quic::{ConnLoad, NodeId};
@@ -36,8 +37,8 @@ use super::{
     close::{Bpv1CloseCause, Bpv1CloseRow},
     codec::{decode_and_check_stripe, encode_body},
     commitment::{
-        coinbase_paths, commitment_payload, extract_single_commitment, verify_commitment,
-        CommitmentFields, COMMITMENT_PAYLOAD_LEN,
+        check_txid_path, coinbase_paths, commitment_payload, extract_single_commitment,
+        template_paths, verify_commitment, CoinbasePaths, CommitmentFields, COMMITMENT_PAYLOAD_LEN,
     },
     config::{HavePacing, ZakuraBpv1Config, PATH_POLL_INTERVAL},
     paths::{Arrival, PathEstimate},
@@ -50,7 +51,7 @@ use super::{
     profile::{Coding, Profile, W2_PROFILE_ID},
     proposer::{
         compute_body_identity, PreparedCommitment, ProposerConfig, ProposerEvent, ProposerInput,
-        ProposerOutput, ProposerState, SeedDeal, TemplateId,
+        ProposerOutput, ProposerState, SeedDeal, TemplateId, TemplatePaths,
     },
     pull_trace::{is_sampled_part, PullOutcome, PullTraceRecord},
     route::{
@@ -201,6 +202,36 @@ impl SharedNode {
 
     fn lock_sessions(&self) -> MutexGuard<'_, HashMap<NodeId, LiveSession>> {
         lock(&self.sessions)
+    }
+
+    /// Returns the coinbase Merkle paths and body identity of `block` from the
+    /// prepared template body its coinbase commits to.
+    ///
+    /// Returns `None` unless the template's txid path joins `block`'s coinbase
+    /// to its header's Merkle root. The header then commits to the template's
+    /// transactions, which BPv1 sends. The proposer checks the auth-data path
+    /// against the header's block commitments.
+    fn reuse_template_paths(
+        &self,
+        block: &Block,
+        commitment_hash: [u8; 32],
+        tx_count: u32,
+    ) -> Option<(CoinbasePaths, [u8; 32])> {
+        let (body_identity, paths) = self
+            .lock_proposer()
+            .prepared_paths(commitment_hash, tx_count)
+            .map(|(body_identity, paths)| (body_identity, paths.clone()))?;
+        let coinbase = block.transactions.first()?;
+        check_txid_path(&block.header, coinbase, &paths.txid_siblings).ok()?;
+        let coinbase = coinbase.zcash_serialize_to_vec().ok()?;
+        Some((
+            CoinbasePaths {
+                coinbase,
+                txid_siblings: paths.txid_siblings,
+                auth_siblings: paths.auth_siblings,
+            },
+            body_identity,
+        ))
     }
 
     fn record_pull_trace(&self, rec: PullTraceRecord) {
@@ -565,6 +596,8 @@ impl SharedNode {
                     StripeJob::Decode => "decode",
                     StripeJob::Check => "check",
                 };
+                // The `check` share is the all-systematic fast-path rate (decision-10).
+                metrics::counter!("zakura.p2p.bpv1.stripe.jobs", "kind" => label).increment(1);
                 drop(task::spawn_named("bpv1-stripe-job", async move {
                     let Ok(_permit) = node.decode_sem.clone().acquire_owned().await else {
                         return;
@@ -710,6 +743,44 @@ pub struct Bpv1Handle {
     node: Arc<SharedNode>,
 }
 
+/// Builds `block`'s coinbase Merkle paths and the identity of its body after
+/// the coinbase by hashing every transaction.
+///
+/// `server_transactions` holds the serialized transactions of the server
+/// template that `block` came from, if any, so the body is not serialized
+/// again.
+fn hash_solved_body(
+    block: &Block,
+    block_id: block::Hash,
+    tx_count: u32,
+    server_transactions: Option<&[u8]>,
+) -> Option<(CoinbasePaths, [u8; 32])> {
+    let cb_paths = coinbase_paths(block).ok()?;
+    let mut serialized_body = Vec::new();
+    let prepared_body = server_transactions.and_then(|bytes| {
+        prepared_body_after_coinbase(bytes, block.transactions.len(), &cb_paths.coinbase)
+    });
+    let body = match prepared_body {
+        Some(body) => {
+            tracing::debug!(
+                target: "bpv1_stage",
+                %block_id,
+                body_bytes = body.len(),
+                "prepared_server_body_reused"
+            );
+            body
+        }
+        None => {
+            for tx in block.transactions.iter().skip(1) {
+                tx.zcash_serialize(&mut serialized_body).ok()?;
+            }
+            &serialized_body
+        }
+    };
+    let body_identity = compute_body_identity(tx_count, body);
+    Some((cb_paths, body_identity))
+}
+
 /// Returns the transaction bytes BPv1 encodes from a resolved server template.
 fn prepared_body_after_coinbase<'a>(
     mut transactions: &'a [u8],
@@ -745,10 +816,7 @@ impl Bpv1Handle {
         let Some(coinbase) = block.transactions.first() else {
             return false;
         };
-        if extract_single_commitment(coinbase).is_err() {
-            return false;
-        }
-        let Ok(cb_paths) = coinbase_paths(block) else {
+        let Ok(commitment_hash) = extract_single_commitment(coinbase) else {
             return false;
         };
         let Ok(header_bytes) = block.header.zcash_serialize_to_vec() else {
@@ -757,31 +825,18 @@ impl Bpv1Handle {
         let Ok(tx_count) = u32::try_from(block.transactions.len()) else {
             return false;
         };
-        let mut serialized_body = Vec::new();
-        let prepared_body = server_transactions.and_then(|bytes| {
-            prepared_body_after_coinbase(bytes, block.transactions.len(), &cb_paths.coinbase)
-        });
-        let body = match prepared_body {
-            Some(body) => body,
-            None => {
-                for tx in block.transactions.iter().skip(1) {
-                    if tx.zcash_serialize(&mut serialized_body).is_err() {
-                        return false;
-                    }
-                }
-                &serialized_body
-            }
-        };
-        let body_identity = compute_body_identity(tx_count, body);
         let block_id = block.hash();
-        if let Some(body) = prepared_body {
-            tracing::debug!(
-                target: "bpv1_stage",
-                %block_id,
-                body_bytes = body.len(),
-                "prepared_server_body_reused"
-            );
+        let reused = self
+            .node
+            .reuse_template_paths(block, commitment_hash, tx_count);
+        if reused.is_some() {
+            tracing::debug!(target: "bpv1_stage", %block_id, "template_paths_reused");
         }
+        let Some((cb_paths, body_identity)) =
+            reused.or_else(|| hash_solved_body(block, block_id, tx_count, server_transactions))
+        else {
+            return false;
+        };
         let peers: Vec<NodeId> = self.node.lock_sessions().keys().copied().collect();
         let paths = self.node.lock_table().paths().clone();
 
@@ -843,14 +898,18 @@ impl Bpv1Handle {
         self.node.lock_table().part_buffer_bytes()
     }
 
-    /// Prepares the commitment for a post-NU7 mining template (`decision-1`).
-    /// A template whose body is already encoding
-    /// waits for that encode instead of starting another.
+    /// Prepares the commitment for a post-NU7 mining template (`decision-1`)
+    /// whose transactions after the coinbase have the IDs `after_coinbase` and
+    /// serialize to `body_after_coinbase`.
+    ///
+    /// A template whose body is already encoding waits for that encode
+    /// instead of starting another. The encoding keeps the body's Merkle
+    /// paths, so a solve of the template skips hashing its transactions.
     pub(crate) fn prepare_commitment(
         &self,
         light_client_root: [u8; 32],
         height: Height,
-        tx_count: u32,
+        after_coinbase: &[UnminedTxId],
         body_after_coinbase: &[u8],
     ) -> Option<PreparedCommitment> {
         use zakura_chain::parameters::NetworkUpgrade;
@@ -863,8 +922,10 @@ impl Bpv1Handle {
             return None;
         }
 
-        let template_id = TemplateId(self.node.next_template_id.fetch_add(1, Ordering::AcqRel));
+        // The coinbase is the one transaction outside the body.
+        let tx_count = u32::try_from(after_coinbase.len().saturating_add(1)).ok()?;
         let body_identity = compute_body_identity(tx_count, body_after_coinbase);
+        let template_id = TemplateId(self.node.next_template_id.fetch_add(1, Ordering::AcqRel));
 
         // Lock this call's results before the proposer step, so a template
         // that joins its encode waits until the encode ends.
@@ -909,9 +970,19 @@ impl Bpv1Handle {
                 ProposerOutput::StartEncode { work_id, .. } => {
                     let encoded = encode_body(&self.node.profile, body_after_coinbase, tx_count);
                     let done_step = encoded.ok().map(|encoded| {
-                        self.node
-                            .lock_proposer()
-                            .step(ProposerInput::EncodeDone { work_id, encoded })
+                        // A large body has thousands of leaves, so the paths
+                        // build before the proposer lock.
+                        let (txid_siblings, auth_siblings) = template_paths(after_coinbase);
+                        let paths = TemplatePaths {
+                            tx_count,
+                            txid_siblings,
+                            auth_siblings,
+                        };
+                        self.node.lock_proposer().step(ProposerInput::EncodeDone {
+                            work_id,
+                            encoded,
+                            paths,
+                        })
                     });
                     lock(&self.node.encodes).remove(&body_identity);
                     // A failed encode leaves the results empty, so joined
@@ -953,11 +1024,16 @@ impl zakura_node_services::bpv1_proposer::Bpv1ProposerHook for Bpv1Handle {
         &self,
         light_client_root: [u8; 32],
         height: Height,
-        tx_count: u32,
+        after_coinbase: &[UnminedTxId],
         body_after_coinbase: &[u8],
     ) -> Option<[u8; COMMITMENT_PAYLOAD_LEN]> {
-        self.prepare_commitment(light_client_root, height, tx_count, body_after_coinbase)
-            .map(|commitment| commitment_payload(commitment.commitment_hash))
+        self.prepare_commitment(
+            light_client_root,
+            height,
+            after_coinbase,
+            body_after_coinbase,
+        )
+        .map(|commitment| commitment_payload(commitment.commitment_hash))
     }
 
     fn empty_template_commitment(&self, height: Height) -> Option<[u8; COMMITMENT_PAYLOAD_LEN]> {
@@ -1022,6 +1098,7 @@ impl Bpv1Service {
             table: Mutex::new(BlockTable::new(config.block_config(profile, have_pacing))),
             proposer: Mutex::new(ProposerState::new(ProposerConfig {
                 direct_copies: config.proposer_direct_copies,
+                source_first_push: config.proposer_source_first_push,
                 ..ProposerConfig::new(chain_id, local_node)
             })),
             sessions: Mutex::new(HashMap::new()),
@@ -3000,7 +3077,11 @@ mod tests {
                     let handle = handle.clone();
                     let body = body.clone();
                     std::thread::spawn(move || {
-                        handle.prepare_commitment([i; 32], Height(5), 2, &body)
+                        // One placeholder ID stands for the body's one transaction.
+                        let after_coinbase = [UnminedTxId::Legacy(
+                            zakura_chain::transaction::Hash([7; 32]),
+                        )];
+                        handle.prepare_commitment([i; 32], Height(5), &after_coinbase, &body)
                     })
                 })
                 .collect();

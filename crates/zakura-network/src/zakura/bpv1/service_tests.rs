@@ -12,6 +12,7 @@ use std::{
 use zakura_chain::{
     block::{self, Header, Height},
     serialization::ZcashSerialize,
+    transaction::Transaction,
 };
 use zakura_header_chain::{
     ChainScore, EngineMode, EngineSnapshot, Frontier, FrontierSet, HeaderGeneration, StateVersion,
@@ -181,20 +182,20 @@ async fn bpv1_proposer_hook_handles_post_nu7_pre_nu7_reuse_and_pool_coinbase() {
     // 1. Pre-NU7 height (height 5 < nu7 activation 10) gets no commitment (decision-9).
     assert!(
         handle_a
-            .prepare_template_commitment(lcr, Height(5), 2, &tx1_bytes)
+            .prepare_template_commitment(lcr, Height(5), &[tx1.unmined_id()], &tx1_bytes)
             .is_none(),
         "pre-NU7 template must not receive a BPv1 commitment"
     );
 
     // 2. Post-NU7 height produces a 35-byte `BP || 0x01 || C` null-data payload.
     let payload1 = handle_a
-        .prepare_template_commitment(lcr, Height(12), 2, &tx1_bytes)
+        .prepare_template_commitment(lcr, Height(12), &[tx1.unmined_id()], &tx1_bytes)
         .expect("post-NU7 template with live peer gets commitment");
     assert_eq!(&payload1[..3], b"BP\x01");
 
     // 3. Second call with same body (header-only template refresh) succeeds via opt-8 reuse.
     let payload2 = handle_a
-        .prepare_template_commitment(lcr, Height(12), 2, &tx1_bytes)
+        .prepare_template_commitment(lcr, Height(12), &[tx1.unmined_id()], &tx1_bytes)
         .expect("header-only refresh reuses encoding");
     assert_eq!(&payload2[..3], b"BP\x01");
 
@@ -219,12 +220,75 @@ async fn bpv1_proposer_hook_handles_post_nu7_pre_nu7_reuse_and_pool_coinbase() {
         "committed post-NU7 block must publish via BPv1ProposerHook"
     );
 
-    let prepared = Arc::new(solved_block(&handle_a, Height(12), 9));
+    // A template registered under another transaction's ID has paths that miss
+    // the solved header, so publication hashes the supplied server bytes.
+    let tx9 = build_v6_tx(Height(12), 9);
+    let tx9_bytes = tx9.zcash_serialize_to_vec().unwrap();
+    let wrong_id = build_v6_tx(Height(12), 10).unmined_id();
+    let payload = handle_a
+        .prepare_template_commitment(lcr, Height(12), &[wrong_id], &tx9_bytes)
+        .expect("post-NU7 template with live peer gets commitment");
+    let cb = committed_coinbase(Height(12), &[&[0x6a, 0x23][..], &payload].concat());
+    let prepared = Arc::new(block_of(lcr, vec![Arc::new(cb), Arc::new(tx9)]));
     let bytes = prepared.transactions.zcash_serialize_to_vec().unwrap();
     let mut changed = bytes.clone();
     *changed.last_mut().unwrap() ^= 1;
     assert!(!handle_a.publish_prepared_server_block(prepared.clone(), Height(12), &changed));
     assert!(handle_a.publish_prepared_server_block(prepared, Height(12), &bytes));
+
+    shutdown.cancel();
+}
+
+/// A solve of a prepared template takes its coinbase Merkle paths and body
+/// identity from the template, so publication hashes none of the block's
+/// transactions after the coinbase. Paths that miss the solved header fall
+/// back to hashing the block.
+#[tokio::test]
+async fn solve_reuses_template_paths_and_hashes_the_block_when_they_miss() {
+    let network = regtest_nu7_at(10);
+    let shutdown = CancellationToken::new();
+    let (id_a, id_b) = (node_id(55), node_id(56));
+    let tiny = |id| {
+        start(
+            Profile::TINY,
+            network.clone(),
+            id,
+            Bpv1Ports::default(),
+            &shutdown,
+        )
+    };
+    let ((svc_a, handle_a), (svc_b, _handle_b)) = (tiny(id_a), tiny(id_b));
+    connect(&svc_a, id_a, &svc_b, id_b, &shutdown);
+
+    let (lcr, height) = ([0x44; 32], Height(12));
+    let prepare = |after_coinbase: &[_], body: &Transaction| {
+        let body = body.zcash_serialize_to_vec().unwrap();
+        let payload = handle_a
+            .prepare_commitment(lcr, height, after_coinbase, &body)
+            .expect("post-NU7 template with live peer gets commitment");
+        Arc::new(committed_coinbase(height, &payload.script))
+    };
+
+    // The header commits to the template's transaction, but the block carries
+    // another one, whose hash no prepared body has. Consensus rejects such a
+    // block before it publishes, so only this test hands one to BPv1.
+    let tx = build_v6_tx(height, 1);
+    let coinbase = prepare(&[tx.unmined_id()], &tx);
+    let mut solved = block_of(lcr, vec![coinbase, Arc::new(tx)]);
+    solved.transactions[1] = Arc::new(build_v6_tx(height, 2));
+    assert!(
+        handle_a.publish_solved_block(&solved, height.0),
+        "the template's paths publish without hashing the block's transactions"
+    );
+
+    // IDs that are not the body's give paths that miss the header.
+    let tx = build_v6_tx(height, 3);
+    let coinbase = prepare(&[build_v6_tx(height, 4).unmined_id()], &tx);
+    let solved = block_of(lcr, vec![coinbase, Arc::new(tx)]);
+    assert!(
+        handle_a.publish_solved_block(&solved, height.0),
+        "a solve whose template paths miss its header hashes the block instead"
+    );
 
     shutdown.cancel();
 }
@@ -266,7 +330,7 @@ async fn empty_template_commitment_matches_and_keeps_issued_templates() {
             let tx = build_v6_tx(Height(12), u8::try_from(tag).unwrap());
             let tx_bytes = tx.zcash_serialize_to_vec().unwrap();
             let payload = handle_a
-                .prepare_template_commitment(lcr, Height(12), 2, &tx_bytes)
+                .prepare_template_commitment(lcr, Height(12), &[tx.unmined_id()], &tx_bytes)
                 .expect("post-NU7 template with live peer gets commitment");
             (tx, payload)
         })
@@ -288,7 +352,7 @@ async fn empty_template_commitment_matches_and_keeps_issued_templates() {
 
     // A registered empty template on another parent gets the same payload.
     assert_eq!(
-        handle_a.prepare_template_commitment([0x5a; 32], Height(12), 1, &[]),
+        handle_a.prepare_template_commitment([0x5a; 32], Height(12), &[], &[]),
         Some(precomputed)
     );
 
@@ -761,6 +825,48 @@ fn frontier_inputs_follow_committed_frontier_changes() {
         summary(frontier_inputs(Some(only_header), only_verified)),
         ["tip 19", "done 25"]
     );
+}
+
+/// A peer that reads slowly leaves the data stream's backlog in the
+/// writer's queue, where a `StripeDone` can still cancel it. Only the frame
+/// in flight and the transport queue's declared depth leave the queue.
+#[tokio::test]
+async fn a_stalled_data_stream_keeps_its_backlog_cancellable() {
+    use super::{
+        codec::encode_body,
+        service::DataWriter,
+        wire::{DataQueueItem, BPV1_STREAMS},
+    };
+    const PARTS: usize = 10;
+
+    let depth = BPV1_STREAMS[1]
+        .queue_depths
+        .expect("the data stream declares its depths")
+        .outbound;
+    let (send, _recv) = framed_channel(depth);
+    let mut writer = DataWriter::new(send);
+    let block_id = block::Hash([4; 32]);
+    let parts = encode_body(&Profile::TINY, &[5u8; 96], 2)
+        .expect("TINY body encodes")
+        .parts;
+    for part in parts.iter().cycle().take(PARTS) {
+        writer.push(DataQueueItem::Part {
+            block_id,
+            stripe: 0,
+            part: part.clone(),
+            push: false,
+        });
+    }
+    // The writer hands frames on until the reader's queue is full.
+    while writer.is_writing()
+        && tokio::time::timeout(Duration::from_millis(50), writer.written())
+            .await
+            .is_ok()
+    {
+        writer.start();
+    }
+    // Two frames wait in the transport queue and one in flight.
+    assert_eq!(writer.queue.cancel_stripe(block_id, 0), PARTS - 3);
 }
 
 #[tokio::test]

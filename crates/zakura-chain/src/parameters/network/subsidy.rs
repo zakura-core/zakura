@@ -19,15 +19,10 @@ pub use fees::miner_fee_share;
 
 use std::{collections::HashMap, sync::OnceLock};
 
-use chrono::Duration;
-
 use crate::{
     amount::{self, Amount, DeferredPoolBalanceChange, NegativeAllowed, NonNegative, MAX_MONEY},
     block::{Height, HeightDiff},
-    parameters::{
-        Network, NetworkUpgrade, NU7_POW_TARGET_SPACING_RATIO, POST_BLOSSOM_POW_TARGET_SPACING,
-        POST_NU7_1_POW_TARGET_SPACING, POST_NU7_POW_TARGET_SPACING,
-    },
+    parameters::{Network, NetworkUpgrade, NU7_POW_TARGET_SPACING_RATIO},
     transparent,
 };
 
@@ -148,27 +143,9 @@ impl FundingStreams {
         self
     }
 
-    /// Moves an end height above NU7.1 so the stream ends at the same time with ZIP 223's
-    /// 20 second spacing. Apply it after [`Self::with_nu7_adjusted_end_height`].
-    ///
-    /// See [`nu7_1_adjusted_funding_stream_height`].
-    ///
-    /// # Panics
-    ///
-    /// If the moved end height is above [`Height::MAX`], which built-in heights can't reach.
-    pub(crate) fn with_nu7_1_adjusted_end_height(
-        mut self,
-        nu7_1_activation: Option<Height>,
-    ) -> Self {
-        self.height_range.end =
-            nu7_1_adjusted_funding_stream_height(self.height_range.end, nu7_1_activation)
-                .expect("built-in funding stream end heights stay below Height::MAX after NU7.1");
-        self
-    }
-
     /// Applies the FDLDF draft at NU7.1 activation `A`: the Major Grants share ends at `A`, and
     /// from `A` to the end of this range the same share goes to [`FundingStreamReceiver::Fdldf`].
-    /// The other recipients don't change. Apply it after [`Self::with_nu7_1_adjusted_end_height`].
+    /// The other recipients don't change. Apply it after [`Self::with_nu7_adjusted_end_height`].
     ///
     /// Returns these streams, ending at `A` if they span it, and the FDLDF streams from `A` if
     /// they're separate. Without NU7.1 or a Major Grants recipient, or with `A` at or after the
@@ -193,10 +170,8 @@ impl FundingStreams {
             return (Self::new(self.height_range, fdldf_recipients), None);
         }
 
-        // Open decision: the FDLDF draft ends this stream at E, the third halving under 25 second
-        // blocks (6,132,390 on Mainnet), and ZIP 223 hasn't said how funding stream ends move at
-        // NU7.1. This keeps the end that `with_nu7_1_adjusted_end_height` moved, rounding up, so
-        // the FDLDF stream ends on the same date as the Major Grants stream it replaces.
+        // The FDLDF draft ends this stream at E, the third halving (6,132,390 on Mainnet), which
+        // is the end `with_nu7_adjusted_end_height` already set.
         let fdldf = Self::new(nu7_1_activation..self.height_range.end, fdldf_recipients);
         let mut grants = self;
         grants.height_range.end = nu7_1_activation;
@@ -300,12 +275,8 @@ impl FundingStreamRecipient {
 
 /// Functionality specific to block subsidy-related consensus rules
 pub trait ParameterSubsidy {
-    /// Returns `FirstHalvingHeight`, which anchors funding stream address periods,
-    /// as described in [protocol specification §7.10][7.10].
-    ///
-    /// This is the first halving height, except on configured networks whose first halving
-    /// comes after NU7.1: they leave NU7.1's spacing out, so this can be below
-    /// `height_for_halving(1, network)`.
+    /// Returns the minimum height after the first halving
+    /// as described in [protocol specification §7.10][7.10]
     ///
     /// [7.10]: <https://zips.z.cash/protocol/protocol.pdf#fundingstreams>
     fn height_for_first_halving(&self) -> Height;
@@ -331,13 +302,6 @@ pub trait ParameterSubsidy {
         None
     }
 
-    /// Returns the NU7.1 activation height, where ZIP 223's 20 second target spacing starts.
-    ///
-    /// Returns `None` when the network has no NU7.1 activation height.
-    fn nu7_1_activation_height(&self) -> Option<Height> {
-        None
-    }
-
     /// Returns the expected public seed or configured override, or zero when unset.
     /// State derives the actual seed from monetary pools unless a configured override applies.
     fn initial_nsm_value_balance(&self) -> Amount<NonNegative>;
@@ -352,7 +316,6 @@ impl ParameterSubsidy for Network {
         //
         // Regtest and configured testnets derive it, because their target
         // spacings, including the 25 second spacing after NU7, set the height.
-        // See `first_halving_height_without_nu7_1` for why NU7.1's spacing doesn't.
         match self {
             Network::Mainnet => NetworkUpgrade::Canopy
                 .activation_height(self)
@@ -361,8 +324,7 @@ impl ParameterSubsidy for Network {
                 if params.is_default_testnet() {
                     testnet::FIRST_HALVING
                 } else {
-                    first_halving_height_without_nu7_1(self)
-                        .expect("first halving height should be available")
+                    height_for_halving(1, self).expect("first halving height should be available")
                 }
             }
         }
@@ -392,10 +354,6 @@ impl ParameterSubsidy for Network {
         NetworkUpgrade::Nu7.activation_height(self)
     }
 
-    fn nu7_1_activation_height(&self) -> Option<Height> {
-        NetworkUpgrade::Nu7_1.activation_height(self)
-    }
-
     fn initial_nsm_value_balance(&self) -> Amount<NonNegative> {
         match self {
             Network::Mainnet => mainnet::INITIAL_NSM_VALUE_BALANCE,
@@ -423,15 +381,6 @@ impl ParameterSubsidy for Network {
 /// [`nu7_adjusted_funding_stream_height`] moves keeps its old address period, so a stream
 /// needs the same number of recipient addresses after ZIP 218 as before it.
 ///
-/// From NU7.1 activation `A20`, the period advances with elapsed target time at ZIP 223's
-/// 20 second spacing, keeping its progress at `A20`. In seconds of target time:
-///
-/// > AddressPeriod(height) := floor((75 · (A + PostBlossomHalvingInterval − FirstHalvingHeight)
-/// > + 25 · (A20 − A) + 20 · (height − A20)) / (75 · FSRecipientChangeInterval))
-///
-/// A boundary that [`nu7_1_adjusted_funding_stream_height`] moves keeps its old address
-/// period too.
-///
 /// [7.10]: https://zips.z.cash/protocol/protocol.pdf#fundingstreams
 pub fn funding_stream_address_period<N: ParameterSubsidy>(
     height: Height,
@@ -453,20 +402,8 @@ pub fn funding_stream_address_period<N: ParameterSubsidy>(
     // positive. The regression test uses a height one block before the
     // address-period anchor: its numerator is -1, so `/` would truncate it
     // to 0 rather than floor it to -1.
-    match (
-        network.nu7_activation_height(),
-        network.nu7_1_activation_height(),
-    ) {
-        (Some(nu7_activation), Some(nu7_1_activation)) if height >= nu7_1_activation => {
-            let blossom = HeightDiff::from(POST_BLOSSOM_POW_TARGET_SPACING);
-            let nu7 = HeightDiff::from(POST_NU7_POW_TARGET_SPACING);
-            let nu7_1 = HeightDiff::from(POST_NU7_1_POW_TARGET_SPACING);
-            (blossom * period_offset(nu7_activation)
-                + nu7 * (nu7_1_activation - nu7_activation)
-                + nu7_1 * (height - nu7_1_activation))
-                .div_euclid(blossom * change_interval)
-        }
-        (Some(nu7_activation), _) if height >= nu7_activation => {
+    match network.nu7_activation_height() {
+        Some(nu7_activation) if height >= nu7_activation => {
             let ratio = HeightDiff::from(NU7_POW_TARGET_SPACING_RATIO);
             (ratio * period_offset(nu7_activation) + (height - nu7_activation))
                 .div_euclid(ratio * change_interval)
@@ -507,62 +444,27 @@ pub fn nu7_adjusted_funding_stream_height(
         .filter(|height| *height <= Height::MAX)
 }
 
-/// Returns the height that a funding stream end height moves to under ZIP 223.
-///
-/// ZIP 223 shortens the target spacing at NU7.1 activation `A20` from 25 to 20 seconds, so
-/// an end height above `A20`, already moved by [`nu7_adjusted_funding_stream_height`], moves
-/// to `A20 + 5/4 · (height − A20)` to keep its date. ZIP 223 doesn't say how to round that
-/// yet. This rounds up, so a stream that ends at the third halving still ends at
-/// `HeightForHalving(3)`. End heights at or below `A20`, and all end heights on a network
-/// without NU7.1, stay where they are.
-///
-/// Returns `None` if the moved height is above [`Height::MAX`].
-pub fn nu7_1_adjusted_funding_stream_height(
-    height: Height,
-    nu7_1_activation: Option<Height>,
-) -> Option<Height> {
-    let Some(nu7_1_activation) =
-        nu7_1_activation.filter(|nu7_1_activation| *nu7_1_activation < height)
-    else {
-        return Some(height);
-    };
-
-    let blocks = u64::from(height.0 - nu7_1_activation.0) * u64::from(POST_NU7_POW_TARGET_SPACING);
-    let moved =
-        u64::from(nu7_1_activation.0) + blocks.div_ceil(u64::from(POST_NU7_1_POW_TARGET_SPACING));
-    u32::try_from(moved)
-        .ok()
-        .map(Height)
-        .filter(|height| *height <= Height::MAX)
-}
-
 /// The first block height of the halving at the provided halving index for a network.
 ///
 /// See `Halving(height)`, as described in [protocol specification §7.8][7.8]
 ///
 /// [7.8]: https://zips.z.cash/protocol/protocol.pdf#subsidies
 pub fn height_for_halving(halving: u32, network: &Network) -> Option<Height> {
-    first_height_with_halving(halving, |height| self::halving(height, network))
-}
-
-/// Returns the first height where the monotonic `halving_at` reaches `halving`, or `None`
-/// if it never does.
-fn first_height_with_halving(halving: u32, halving_at: impl Fn(Height) -> u32) -> Option<Height> {
     if halving == 0 {
         return Some(Height(0));
     }
 
-    if halving_at(Height::MAX) < halving {
+    if self::halving(Height::MAX, network) < halving {
         return None;
     }
 
-    // Search the complete height domain so this inverse automatically includes
-    // every target-spacing era.
+    // `halving` is monotonic. Search its complete height domain so this inverse
+    // automatically includes every target-spacing era.
     let mut low = Height::MIN.0;
     let mut high = Height::MAX.0;
     while low < high {
         let middle = low + (high - low) / 2;
-        if halving_at(Height(middle)) < halving {
+        if self::halving(Height(middle), network) < halving {
             low = middle + 1;
         } else {
             high = middle;
@@ -570,30 +472,6 @@ fn first_height_with_halving(halving: u32, halving_at: impl Fn(Height) -> u32) -
     }
 
     Some(Height(low))
-}
-
-/// Returns `HeightForHalving(1)` on `network`'s target spacing schedule without ZIP 223's
-/// NU7.1 spacing.
-///
-/// `FirstHalvingHeight` anchors every funding stream address period. When the first halving
-/// comes after NU7.1, which only Regtest and custom networks reach, scheduling NU7.1 would
-/// otherwise move it and change address periods below NU7.1, while ZIP 223 must not change
-/// earlier rules. Leaving NU7.1 out keeps those periods, and the period still counts on from
-/// NU7.1 at 20 seconds. Founders reward heights are below Canopy, so their check doesn't
-/// change.
-///
-/// ZIP 223 doesn't define `FirstHalvingHeight` for this case yet, so this is a placeholder.
-/// The alternative is ZIP 207's `HeightForHalving(1)` on the whole schedule.
-fn first_halving_height_without_nu7_1(network: &Network) -> Option<Height> {
-    first_height_with_halving(1, |height| {
-        halving_over_eras(
-            height,
-            network,
-            NetworkUpgrade::target_spacing_eras(network)
-                .filter(|(upgrade, _, _)| *upgrade != NetworkUpgrade::Nu7_1)
-                .map(|(_, start, spacing)| (start, spacing)),
-        )
-    })
 }
 
 /// Returns the `fs.Value(height)` for each stream receiver
@@ -715,16 +593,6 @@ pub fn halving_divisor(height: Height, network: &Network) -> Option<u64> {
 ///
 /// [7.8]: https://zips.z.cash/protocol/protocol.pdf#subsidies
 pub fn halving(height: Height, network: &Network) -> u32 {
-    halving_over_eras(height, network, NetworkUpgrade::target_spacings(network))
-}
-
-/// Returns `Halving(height)` on `network` with target spacing `eras`, given as the heights
-/// where each spacing starts, in order.
-fn halving_over_eras(
-    height: Height,
-    network: &Network,
-    eras: impl Iterator<Item = (Height, Duration)>,
-) -> u32 {
     let slow_start_shift = network.slow_start_shift();
     if height < slow_start_shift {
         return 0;
@@ -745,7 +613,7 @@ fn halving_over_eras(
     let mut total_block_seconds: HeightDiff =
         -HeightDiff::from(slow_start_shift.0) * pre_blossom_spacing_seconds;
 
-    let mut eras = eras
+    let mut eras = NetworkUpgrade::target_spacings(network)
         .filter(|(era_start, _)| *era_start <= height)
         .peekable();
 
@@ -778,33 +646,15 @@ pub const LN2_SCALED: u128 = 6_931_680_000;
 /// The NU7 subsidy fraction numerator on Mainnet and default Testnet.
 pub const BLOCK_SUBSIDY_FRACTION_NUMERATOR: u128 = 1_375;
 
-/// ZIP 223's subsidy fraction numerator from NU7.1 on Mainnet and default Testnet.
-pub const POST_NU7_1_BLOCK_SUBSIDY_FRACTION_NUMERATOR: u128 = 1_100;
-
-/// Returns `floor(LN2_SCALED / HalvingInterval(height))` for `network`.
-///
-/// Below NU7.1 the interval is NU7's, even for pre-NU7 heights. From NU7.1 it's ZIP 223's,
-/// `5/4` of NU7's, which gives 1,100 instead of 1,375 on Mainnet. That keeps the
-/// fraction reissued per day the same at 20 second spacing, apart from per-block
-/// rounding.
+/// Returns `floor(LN2_SCALED / H)`, where `H` is the network's NU7 halving interval.
 ///
 /// Returns an error if the interval would round the numerator to zero.
-pub fn block_subsidy_fraction_numerator(
-    network: &Network,
-    height: Height,
-) -> Result<u128, SubsidyError> {
-    let spacing = if NetworkUpgrade::current(network, height) >= NetworkUpgrade::Nu7_1 {
-        POST_NU7_1_POW_TARGET_SPACING
-    } else {
-        POST_NU7_POW_TARGET_SPACING
-    };
-    // `LN2_SCALED * spacing / (PostBlossomHalvingInterval * 75)` keeps the interval exact
-    // for any configured post-Blossom interval.
-    let interval_blocks_times_spacing = u128::try_from(network.post_blossom_halving_interval())
+pub fn block_subsidy_fraction_numerator(network: &Network) -> Result<u128, SubsidyError> {
+    let interval = u128::try_from(network.post_blossom_halving_interval())
         .map_err(|_| SubsidyError::InvalidReissuanceFraction)?
-        * u128::from(POST_BLOSSOM_POW_TARGET_SPACING);
-    (LN2_SCALED * u128::from(spacing))
-        .checked_div(interval_blocks_times_spacing)
+        * u128::from(NU7_POW_TARGET_SPACING_RATIO);
+    LN2_SCALED
+        .checked_div(interval)
         .filter(|numerator| *numerator > 0)
         .ok_or(SubsidyError::InvalidReissuanceFraction)
 }
@@ -824,9 +674,7 @@ const NSM_REISSUANCE_START_HALVING: u32 = 3;
 /// The crossing is the first height after the third halving where the reference
 /// NSM subsidy, assuming no funds were removed from circulation, is less than the
 /// scheduled block subsidy. ZIP 218's 25-second spacing, its effect on halving
-/// heights, and per-block subsidy rounding are included through `network`. From
-/// NU7.1, ZIP 223's 20 second subsidy and reissuance fraction apply, so a crossing
-/// before NU7.1 stays where NU7's rules put it.
+/// heights, and per-block subsidy rounding are included through `network`.
 ///
 /// Searches through [`Height::MAX`] if the fourth halving is beyond the supported
 /// height range. Returns `None` when NU7 is not configured or the third halving era
@@ -858,38 +706,22 @@ pub(crate) fn nsm_reissuance_crossing_height(
         return Ok(None);
     }
 
+    let parent = first_candidate
+        .previous()
+        .map_err(|_| SubsidyError::UnsupportedHeight)?;
+    let supply_before_first = scheduled_issuance_zatoshis(parent, network)?;
+    let subsidy = amount_to_u128(halving_block_subsidy(first_candidate, network)?);
     let max_money = u128::try_from(MAX_MONEY).map_err(|_| SubsidyError::Overflow)?;
 
-    // ZIP 223 leaves the trigger's rule text open for a second spacing change. This
-    // follows its stated intent: each height uses its own scheduled subsidy and
-    // reissuance fraction, and the reference reserve keeps every era's rounding.
-    // Within the third halving era, both only change at NU7.1, so search each part
-    // with its own values.
-    let mut start = first_candidate;
-    loop {
-        let end = next_subsidy_boundary(start, network)
-            .and_then(|boundary| boundary.previous().ok())
-            .map_or(run_end, |end| end.min(run_end));
-        let parent = start
-            .previous()
-            .map_err(|_| SubsidyError::UnsupportedHeight)?;
-
-        if let Some(crossing) = first_nsm_crossing_in_subsidy_run(
-            start.0,
-            end.0,
-            scheduled_issuance_zatoshis(parent, network)?,
-            amount_to_u128(halving_block_subsidy(start, network)?),
-            max_money,
-            block_subsidy_fraction_numerator(network, start)?,
-        )? {
-            return Ok(Some(Height(crossing)));
-        }
-
-        if end >= run_end {
-            return Ok(None);
-        }
-        start = end.next().map_err(|_| SubsidyError::UnsupportedHeight)?;
-    }
+    Ok(first_nsm_crossing_in_subsidy_run(
+        first_candidate.0,
+        run_end.0,
+        supply_before_first,
+        subsidy,
+        max_money,
+        block_subsidy_fraction_numerator(network)?,
+    )?
+    .map(Height))
 }
 
 /// Returns the first reference NSM crossing in a constant-subsidy run.
@@ -992,10 +824,9 @@ pub fn parent_nsm_value_balance(
 fn reissuance_amount(
     amount: Amount<NonNegative>,
     network: &Network,
-    height: Height,
 ) -> Result<Amount<NonNegative>, SubsidyError> {
     let subsidy = amount_to_u128(amount)
-        .checked_mul(block_subsidy_fraction_numerator(network, height)?)
+        .checked_mul(block_subsidy_fraction_numerator(network)?)
         .ok_or(SubsidyError::Overflow)?
         .div_ceil(BLOCK_SUBSIDY_FRACTION_DENOMINATOR);
 
@@ -1011,7 +842,7 @@ fn reissuance_amount(
 /// The halving schedule keeps issuing new ZEC. The bonus reissues value removed from
 /// circulation. This helper does not check the reissuance activation height;
 /// callers must gate its use and supply the balance from the actual parent.
-/// It uses the reissuance fraction at `height`, see [`block_subsidy_fraction_numerator`].
+/// It uses the network's NU7 halving interval, even for a pre-activation balance.
 /// A zero balance pays zero; a positive balance pays at least one zatoshi and
 /// never more than that balance.
 ///
@@ -1022,9 +853,8 @@ fn reissuance_amount(
 pub fn reissuance_bonus(
     nsm_value_balance: Amount<NonNegative>,
     network: &Network,
-    height: Height,
 ) -> Result<Amount<NonNegative>, SubsidyError> {
-    reissuance_amount(nsm_value_balance, network, height)
+    reissuance_amount(nsm_value_balance, network)
 }
 
 /// Returns `ExpectedIssuedSupply(height)` from zips#1354: the total block subsidy the
@@ -1185,7 +1015,7 @@ pub fn block_subsidy(
         let nsm_value_balance = nsm_value_balance.ok_or(SubsidyError::MissingNsmValueBalance)?;
 
         let halving_subsidy = halving_block_subsidy(height, net)?;
-        let bonus = reissuance_bonus(nsm_value_balance, net, height)?;
+        let bonus = reissuance_bonus(nsm_value_balance, net)?;
 
         return Ok((halving_subsidy + bonus)?);
     }

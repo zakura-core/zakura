@@ -1162,8 +1162,7 @@ impl Routine {
     }
 
     /// The core is gone. Its receiver stays ready, so this routine stops
-    /// watching it, and hands its peer's transactions back to the legacy
-    /// adapter.
+    /// watching it, and leaves the live-session record.
     fn pool_stopped(&mut self) {
         self.pool_open = false;
         self.io.live = None;

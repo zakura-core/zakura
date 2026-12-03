@@ -5,11 +5,10 @@ the receiving node finishes its own validation. It uses the existing
 announcement-and-fetch peer protocol. The block enters the node's chain only
 after normal local consensus validation and commitment succeed.
 
-Legacy TCP peers fetch announced blocks normally. The v2 legacy-gossip
-compatibility adapter announces and serves pending blocks on explicit requests.
-Current Zakura receivers ignore compatibility block announcements because native
-block sync owns their automatic downloads; early announcements do not make an
-unvalidated block available through native block sync.
+Legacy TCP peers fetch announced blocks normally. Zakura peers get no early
+announcement, because native block sync owns their downloads; early
+announcements do not make an unvalidated block available through native block
+sync.
 
 ## Enable the endpoint
 
@@ -84,7 +83,7 @@ while the upload is still in progress.
    is still pending. The confirmation is an assertion by the authorized caller.
 
 The relay requires the complete body, matching solved header and current parent
-for either release path. An observing legacy or compatibility peer can request
+for either release path. An observing legacy TCP peer can request
 the exact bytes from memory while local consensus verification and commitment
 proceed. A failed commit withdraws outstanding permission to send that copy.
 
@@ -234,9 +233,7 @@ invalid bytes before any full validator approves them. The relay still validates
 afterward, but peers may already have disconnected or banned its IP. A local
 rejection or timeout removes its pending body and withdraws queued legacy TCP
 announcements and body responses, including responses that fetched the body
-before withdrawal; those peers receive "not found" instead. The v2 compatibility
-adapter withdraws body responses the same way, checked when it encodes the
-response; its announcements are not withdrawn. The final permission check is
+before withdrawal; those peers receive "not found" instead. The final permission check is
 ordered against withdrawal at the start of each local write. Writes already
 started may finish; bytes already sent cannot be recalled. A corrected-body
 retry has independent permission even when its header hash matches the rejected
@@ -318,5 +315,5 @@ counts duplicate verdicts by whether the body was `identical`, `differs` or
 `unconfirmed`, and `rpc.trusted_submission.early_relay_skipped` counts skipped
 early relay by reason. Upstream
 validation reduces ban risk but cannot eliminate validator bugs or consensus
-disagreements. Legacy peer penalties, v2 compatibility gossip, and native v2
+disagreements. Legacy peer penalties and native v2
 block-sync policies are distinct; the endpoint does not change any of them.

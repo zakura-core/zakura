@@ -14,10 +14,11 @@ use crate::zakura::{
 };
 use crate::{
     zakura::{
-        legacy_gossip::ZAKURA_STREAM_GOSSIP, run_native_initiator_handshake, Frame, StreamPrelude,
-        ZakuraHandshakeConfig, ZakuraLocalLimits, ZakuraPeerId, FRAME_HEADER_BYTES,
-        LEGACY_GOSSIP_VERSION, P2P_V2_ALPN, STREAM_PRELUDE_MAGIC, ZAKURA_CAP_HEADER_SYNC,
-        ZAKURA_CAP_LEGACY_GOSSIP, ZAKURA_DISCOVERY_STREAM_VERSION,
+        run_native_initiator_handshake,
+        testkit::{TEST_RECORDER_STREAM, TEST_RECORDER_STREAM_VERSION, ZAKURA_CAP_TEST_RECORDER},
+        Frame, StreamPrelude, ZakuraHandshakeConfig, ZakuraLocalLimits, ZakuraPeerId,
+        FRAME_HEADER_BYTES, P2P_V2_ALPN, STREAM_PRELUDE_MAGIC, ZAKURA_CAP_HEADER_SYNC,
+        ZAKURA_DISCOVERY_STREAM_VERSION,
         ZAKURA_HEADER_SYNC_STREAM_VERSION, ZAKURA_REGULATED_BLOCK_SYNC_STREAM_VERSION,
         ZAKURA_STREAM_BLOCK_SYNC, ZAKURA_STREAM_DISCOVERY, ZAKURA_STREAM_HEADER_SYNC,
     },
@@ -40,7 +41,7 @@ impl HostilePeer {
         Self::connect_native_with_capabilities(
             victim,
             seed,
-            ZAKURA_CAP_LEGACY_GOSSIP | ZAKURA_CAP_HEADER_SYNC,
+            ZAKURA_CAP_TEST_RECORDER | ZAKURA_CAP_HEADER_SYNC,
         )
         .await
     }
@@ -143,7 +144,7 @@ impl HostilePeer {
     pub async fn send_raw_frame(&self, stream_kind: u16, frame: Frame) -> Result<(), BoxError> {
         if matches!(
             stream_kind,
-            ZAKURA_STREAM_GOSSIP
+            TEST_RECORDER_STREAM
                 | ZAKURA_STREAM_DISCOVERY
                 | ZAKURA_STREAM_HEADER_SYNC
                 | ZAKURA_STREAM_BLOCK_SYNC
@@ -476,7 +477,7 @@ impl HostilePeer {
 
     fn stream_version(stream_kind: u16) -> u16 {
         match stream_kind {
-            ZAKURA_STREAM_GOSSIP => LEGACY_GOSSIP_VERSION,
+            TEST_RECORDER_STREAM => TEST_RECORDER_STREAM_VERSION,
             ZAKURA_STREAM_DISCOVERY => ZAKURA_DISCOVERY_STREAM_VERSION,
             ZAKURA_STREAM_HEADER_SYNC => ZAKURA_HEADER_SYNC_STREAM_VERSION,
             ZAKURA_STREAM_BLOCK_SYNC => ZAKURA_REGULATED_BLOCK_SYNC_STREAM_VERSION,

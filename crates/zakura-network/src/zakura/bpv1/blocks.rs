@@ -1112,6 +1112,7 @@ impl NearbyRescue {
             }
             let tried = &st.tried[slot as usize];
             let mut best: Option<(Arrival, NodeId)> = None;
+            let mut room_waiters: Vec<NodeId> = Vec::new();
             for &peer in st.announcers[slot as usize].iter().chain(self.done.iter()) {
                 if peer == self.proposer
                     || peer == sender
@@ -1124,9 +1125,11 @@ impl NearbyRescue {
                     continue;
                 };
                 if window == 0 {
+                    room_waiters.push(peer);
                     continue;
                 }
                 let Some(arrival) = paths.arrival_with_room(&peer, ahead, part_bytes, now) else {
+                    room_waiters.push(peer);
                     continue;
                 };
                 let better = best.is_none_or(|(b, b_peer)| {
@@ -1137,6 +1140,7 @@ impl NearbyRescue {
                 }
             }
             let Some((arrival, peer)) = best else {
+                st.waits_for_room.extend(room_waiters);
                 continue;
             };
             let Some((ahead, window, session_gen)) = room.get_mut(&peer) else {
@@ -1787,6 +1791,14 @@ impl ActiveBlock {
         self.stripes.iter().all(|s| s.assemblable)
     }
 
+    /// When the block was admitted: the reconstruction deadline never moves
+    /// (`bpv1-57`).
+    fn admitted_at(&self) -> Instant {
+        self.reconstruction_deadline
+            .checked_sub(RECONSTRUCTION_DEADLINE)
+            .unwrap_or(self.reconstruction_deadline)
+    }
+
     /// `base × 2^r` after repair round `r`; `base` before the first round.
     fn stall_interval(&self, base: Duration) -> Duration {
         let shift = u32::from(self.repair_round);
@@ -1795,22 +1807,21 @@ impl ActiveBlock {
     }
 
     /// When `st` stalls: the stall interval after the stripe's own clock,
-    /// or after the block's clock before the stripe stored a part. Parts of
-    /// another stripe never move a started stripe's clock, so a stripe one
-    /// part short repairs while another stripe still fills.
+    /// or after admission before the stripe stored a part or repaired. Parts
+    /// of another stripe never move an unstarted or started stripe's clock.
     fn stripe_stall_at(&self, st: &StripeState, base: Duration) -> Instant {
-        st.last_part_at.unwrap_or(self.last_part_at) + self.stall_interval(base)
+        st.last_part_at.unwrap_or_else(|| self.admitted_at()) + self.stall_interval(base)
     }
 
     /// When the next repair round starts: the earliest stall among the
-    /// stripes that still collect, or the block's clock when none does.
-    fn stall_at(&self, base: Duration) -> Instant {
+    /// stripes that still collect, or `None` once every stripe is decoding or
+    /// assemblable.
+    fn stall_at(&self, base: Duration) -> Option<Instant> {
         self.stripes
             .iter()
             .filter(|st| st.collecting())
             .map(|st| self.stripe_stall_at(st, base))
             .min()
-            .unwrap_or_else(|| self.last_part_at + self.stall_interval(base))
     }
 
     fn retained_part_count(&self) -> usize {
@@ -2139,7 +2150,7 @@ impl BlockTable {
             .flat_map(|b| {
                 [
                     Some(b.reconstruction_deadline),
-                    Some(b.stall_at(stall_base(&self.paths, &b.meta.coding))),
+                    b.stall_at(stall_base(&self.paths, &b.meta.coding)),
                     b.stripes
                         .iter()
                         .flat_map(|st| st.incoming.values().map(|p| p.late_at))
@@ -4503,7 +4514,7 @@ impl BlockTable {
                 continue;
             }
             let base = stall_base(&self.paths, &block.meta.coding);
-            if now >= block.stall_at(base) {
+            if block.stall_at(base).is_some_and(|at| now >= at) {
                 // Only the stalled stripes repair. A stripe that still gets
                 // parts keeps its claims and its clock.
                 let stalled: Vec<bool> = block

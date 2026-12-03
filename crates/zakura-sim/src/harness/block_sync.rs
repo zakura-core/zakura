@@ -332,16 +332,14 @@ impl BlockScenario {
     /// floor's other churn (properties.md, P5.3): every mirror withholds
     /// height 7, so each request for it times out; `mirror-3`'s link closes
     /// once the node has asked storage to admit four bodies, which retires
-    /// its routine; and the chain resets to a fork from height 12 at 12 s of
-    /// virtual time, after the 8 s request timeout.
+    /// its routine; and the chain resets to a fork from height 12 at 20 s of
+    /// virtual time, after the first request for height 7 expires.
     ///
-    /// The pause starts at height 6, not 5. From height 6, the routine that
-    /// delivered height 5 stays free and measured, so its request for
-    /// height 7 has a floor rescue deadline of about 2 s and times out
-    /// before the reset. From height 5, some plans leave free only a
-    /// routine that never completed a request. That routine asks for height
-    /// 7 (#1812), but its request has no delivery measurement, so its
-    /// deadline of about 15.6 s passes the reset.
+    /// Which routine asks for height 7 first depends on how the routines
+    /// split the earlier heights, so the reset waits out either deadline.
+    /// A routine that has completed a request gets the 2 s floor rescue
+    /// deadline. One that has not gets the 8 s request timeout plus the
+    /// estimate's transfer time, about 15.6 s in all.
     pub fn floor_churn() -> Self {
         let after = |submissions| {
             Some(policy::Trigger::Count(
@@ -371,7 +369,7 @@ impl BlockScenario {
                         node_first: false,
                         apply_when: None,
                     },
-                    when: Some(policy::Trigger::VirtualTime(12_000)),
+                    when: Some(policy::Trigger::VirtualTime(20_000)),
                 },
             ],
             handoff_pause: Some(HandoffPause {

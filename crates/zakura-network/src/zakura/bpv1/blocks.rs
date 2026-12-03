@@ -608,13 +608,6 @@ pub enum BlockInput {
         /// Generation of the session that accepted the part.
         session_gen: u64,
     },
-    /// This node uploaded `bytes` of `block_id` part payloads to a peer (`upload.bytes_over_body`).
-    PartUploaded {
-        /// Block hash.
-        block_id: block::Hash,
-        /// Uploaded part bytes.
-        bytes: u64,
-    },
     /// Completion of a stripe decode or re-encode check (`bpv1-41`, `bpv1-63`).
     StripeJobDone {
         /// Work identity from `StartStripeJob`.
@@ -950,12 +943,12 @@ pub enum BlockEvent {
         /// How the block ended.
         outcome: BlockOutcome,
     },
-    /// Upload total of a retired block this node did not propose (`upload.bytes_over_body`).
+    /// A block this node did not propose retired: the IO shell records the
+    /// part bytes it uploaded to peers over `body_bytes`
+    /// (`upload.bytes_over_body`).
     Uploaded {
         /// Block hash.
         block_id: block::Hash,
-        /// Part bytes uploaded to peers.
-        uploaded_bytes: u64,
         /// The block's `body_bytes`.
         body_bytes: u64,
     },
@@ -1481,8 +1474,6 @@ struct ActiveBlock {
     first_part_at: Option<Instant>,
     /// True once the first peer part was stored.
     first_part_stored: bool,
-    /// Part bytes this node uploaded to peers.
-    uploaded_bytes: u64,
     /// Peers that hear of each verified part at once (decision-26).
     have_group: Vec<NodeId>,
     /// When every other peer may hear of parts (decision-26).
@@ -1524,7 +1515,6 @@ impl ActiveBlock {
             meta_arrived_at,
             first_part_at: None,
             first_part_stored: false,
-            uploaded_bytes: 0,
             have_group: Vec::new(),
             have_deadline: None,
             duplicates: 0,
@@ -2075,15 +2065,6 @@ impl BlockTable {
             } => {
                 if let Some(block) = self.blocks.get_mut(&block_id) {
                     block.part_charges.remove(&(index, from_peer, session_gen));
-                }
-            }
-            BlockInput::PartUploaded { block_id, bytes } => {
-                if let Some(block) = self
-                    .blocks
-                    .get_mut(&block_id)
-                    .filter(|b| b.phase != BlockPhase::Retired)
-                {
-                    block.uploaded_bytes = block.uploaded_bytes.saturating_add(bytes);
                 }
             }
             BlockInput::StripeJobDone {
@@ -4353,7 +4334,6 @@ impl BlockTable {
         if !block.as_proposer {
             step.events.push(BlockEvent::Uploaded {
                 block_id,
-                uploaded_bytes: block.uploaded_bytes,
                 body_bytes: block.meta.coding.body_bytes,
             });
             step.events.push(BlockEvent::PartDuplicates {

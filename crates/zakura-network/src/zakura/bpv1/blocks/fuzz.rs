@@ -327,26 +327,9 @@ pub fn replay_bpv1_block_bytes(bytes: &[u8]) -> BlockReplaySummary {
                 relay: b & 1 != 0,
                 live: true,
             },
-            // `b` bit 3 adds a second peer's estimate to the batch, as one
-            // path poll observes every live peer.
-            8 => {
-                let estimate = PathEstimate {
-                    min_rtt: (b & 1 == 0).then(|| Duration::from_millis(u64::from(b) + 1)),
-                    rate_in: (b & 2 == 0).then(|| (u64::from(a) + 1) * 50_000),
-                    rate_out: (b & 4 == 0).then(|| (u64::from(a) + 1) * 50_000),
-                };
-                let mut estimates = vec![(peer, estimate)];
-                if b & 8 != 0 && peers[0] != peer {
-                    estimates.push((
-                        peers[0],
-                        PathEstimate {
-                            min_rtt: Some(Duration::from_millis(u64::from(a) + 1)),
-                            ..estimate
-                        },
-                    ));
-                }
-                BlockInput::PathsObservedBatch { estimates }
-            }
+            8 => BlockInput::PathsObservedBatch {
+                estimates: vec![(peer, path_estimate(a, b))],
+            },
             9 => BlockInput::RateSample {
                 peer,
                 sample: RateSample {
@@ -450,9 +433,18 @@ pub fn replay_bpv1_block_bytes(bytes: &[u8]) -> BlockReplaySummary {
                     session_gen: 1,
                 }
             }
-            17 => BlockInput::PartUploaded {
-                block_id: block.id,
-                bytes: u64::from(b) * 64,
+            // One path poll of every peer, each with its own estimate.
+            17 => BlockInput::PathsObservedBatch {
+                estimates: peers
+                    .iter()
+                    .zip(0u8..)
+                    .map(|(&p, i)| {
+                        (
+                            p,
+                            path_estimate(a.wrapping_add(i), b.rotate_left(u32::from(i))),
+                        )
+                    })
+                    .collect(),
             },
             // The decoder's answer, or a failure when `a` bit 6 is set, as a
             // canceled or panicked job reports.
@@ -535,6 +527,16 @@ pub fn replay_bpv1_block_bytes(bytes: &[u8]) -> BlockReplaySummary {
     summary.pending_meta = table.pending_meta_len();
     summary.retained_parts = table.retained_part_count();
     summary
+}
+
+/// A peer's path estimate from the op's bytes: `b` bits 0–2 leave out the
+/// RTT and the rates.
+fn path_estimate(a: u8, b: u8) -> PathEstimate {
+    PathEstimate {
+        min_rtt: (b & 1 == 0).then(|| Duration::from_millis(u64::from(b) + 1)),
+        rate_in: (b & 2 == 0).then(|| (u64::from(a) + 1) * 50_000),
+        rate_out: (b & 4 == 0).then(|| (u64::from(a) + 1) * 50_000),
+    }
 }
 
 /// A work id the table never issued: its ids count up from one.

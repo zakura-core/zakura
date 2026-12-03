@@ -522,8 +522,6 @@ impl Mesh {
         let Some(frame) = item.encode() else {
             return;
         };
-        // usize -> u64 widens on every supported target.
-        let bytes = frame.payload.len() as u64;
         let link = self.links.entry((node, peer)).or_default();
         let Ok(prefix) = item.encode_prefix() else {
             return;
@@ -537,7 +535,6 @@ impl Mesh {
             }
             DataQueueItem::Part { block_id, .. } | DataQueueItem::FlaggedPart { block_id, .. } => {
                 self.assert_meta_crossed(node, peer, block_id);
-                self.step_table(node, BlockInput::PartUploaded { block_id, bytes });
             }
             DataQueueItem::WantEnd { .. } => self.step_peer(node, peer, PeerInput::WantEndWritten),
             DataQueueItem::Have { block_id, .. } => self.assert_meta_crossed(node, peer, block_id),

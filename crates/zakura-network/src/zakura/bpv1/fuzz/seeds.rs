@@ -273,7 +273,7 @@ const BLOCK_PLAN: u8 = 13;
 const BLOCK_RELEASE: u8 = 14;
 const BLOCK_INSERT: u8 = 15;
 const BLOCK_RELEASE_CHARGE: u8 = 16;
-const BLOCK_UPLOADED: u8 = 17;
+const BLOCK_PATHS: u8 = 17;
 const BLOCK_STRIPE_DONE: u8 = 18;
 const BLOCK_ASSEMBLED: u8 = 19;
 const BLOCK_VERDICT: u8 = 20;
@@ -309,7 +309,7 @@ fn block_seeds() -> Vec<Bpv1Seed> {
         (BLOCK_STRIPE_DONE, 0, 0),
         (BLOCK_ASSEMBLED, 0, 0),
         (BLOCK_VERDICT, 0, 0),
-        (BLOCK_UPLOADED, 0, 4),
+        (BLOCK_PATHS, 0, 4),
         (BLOCK_RATE, 1, 8),
         (BLOCK_PEER_DONE, 1, 0),
         (BLOCK_ASSEMBLED, 0, 0),

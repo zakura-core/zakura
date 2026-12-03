@@ -181,6 +181,9 @@ struct SharedNode {
     /// In-flight encodes that other templates can join, keyed by
     /// body identity.
     encodes: Mutex<HashMap<[u8; 32], EncodeResults>>,
+    /// Part bytes this node wrote to peers, per block
+    /// (`upload.bytes_over_body`).
+    uploads: UploadCounts,
 }
 
 impl fmt::Debug for SharedNode {
@@ -189,6 +192,56 @@ impl fmt::Debug for SharedNode {
             .field("local_node", &self.local_node)
             .field("profile", &self.profile)
             .finish_non_exhaustive()
+    }
+}
+
+/// Part bytes this node wrote to peers, per admitted block that has not
+/// retired. Sessions add to a block's count as they write its parts, so a
+/// part write queues no driver input.
+#[derive(Debug, Default)]
+struct UploadCounts {
+    blocks: Mutex<HashMap<block::Hash, u64>>,
+}
+
+impl UploadCounts {
+    /// Counts `bytes` of `block_id` parts written to a peer. A block that is
+    /// not admitted or already retired counts nothing.
+    fn add(&self, block_id: block::Hash, bytes: u64) {
+        if let Some(uploaded) = lock(&self.blocks).get_mut(&block_id) {
+            *uploaded = uploaded.saturating_add(bytes);
+        }
+    }
+
+    /// Opens a block's count at its admission and drops it when the block
+    /// retires. For `Uploaded`, returns the block's uploaded bytes and its
+    /// `body_bytes`.
+    ///
+    /// Admission's event runs before the step's `BlockAdmitted` broadcast,
+    /// so the count opens before any session can write a part of the block.
+    fn on_event(&self, event: &BlockEvent) -> Option<(u64, u64)> {
+        match event {
+            BlockEvent::BlockAdmitted { block_id } => {
+                lock(&self.blocks).insert(*block_id, 0);
+                None
+            }
+            BlockEvent::Uploaded {
+                block_id,
+                body_bytes,
+            } => {
+                let uploaded = lock(&self.blocks).remove(block_id).unwrap_or(0);
+                Some((uploaded, *body_bytes))
+            }
+            BlockEvent::Retired { block_id } => {
+                lock(&self.blocks).remove(block_id);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn open_blocks(&self) -> usize {
+        lock(&self.blocks).len()
     }
 }
 
@@ -465,10 +518,22 @@ impl SharedNode {
 
     fn dispatch_block_step(self: &Arc<Self>, step: BlockStep) {
         for event in step.events {
+            self.track_uploads(&event);
             record_block_event(&event);
         }
         for output in step.outputs {
             self.execute_block_output(output);
+        }
+    }
+
+    /// Records a retired block's uploaded part bytes over its body size.
+    fn track_uploads(&self, event: &BlockEvent) {
+        if let Some((uploaded, body_bytes)) = self.uploads.on_event(event) {
+            if body_bytes > 0 {
+                // Byte counts stay far below 2^53, so the f64 ratio is exact enough.
+                let ratio = uploaded as f64 / body_bytes as f64;
+                metrics::histogram!("zakura.p2p.bpv1.upload.bytes_over_body").record(ratio);
+            }
         }
     }
 
@@ -1156,6 +1221,7 @@ impl Bpv1Service {
             shutdown,
             next_template_id: AtomicU64::new(1),
             encodes: Mutex::new(HashMap::new()),
+            uploads: UploadCounts::default(),
         });
 
         let driver_node = Arc::clone(&node);
@@ -2073,8 +2139,7 @@ impl Session {
         tracing::debug!(target: "bpv1_stage", %block_id, peer = ?self.peer_node,
             stripe, index, bytes, push, holder_push, session_gen = self.state.session_gen(),
             "part_written");
-        self.node
-            .drive(BlockInput::PartUploaded { block_id, bytes });
+        self.node.uploads.add(block_id, bytes);
         if push {
             self.pushes
                 .written(block_id, &self.peer_node, Instant::now());
@@ -3073,15 +3138,6 @@ fn record_block_event(event: &BlockEvent) {
             };
             metrics::counter!("zakura.p2p.bpv1.ladder.outcome", "outcome" => label).increment(1);
         }
-        BlockEvent::Uploaded {
-            uploaded_bytes,
-            body_bytes,
-            ..
-        } if *body_bytes > 0 => {
-            // Byte counts stay far below 2^53, so the f64 ratio is exact enough.
-            let ratio = *uploaded_bytes as f64 / *body_bytes as f64;
-            metrics::histogram!("zakura.p2p.bpv1.upload.bytes_over_body").record(ratio);
-        }
         _ => {}
     }
 }
@@ -3160,6 +3216,43 @@ fn step_block_table(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Plan 15 Fix 4.2: part writes add to the block's count without a
+    /// driver input, and the count reaches `upload.bytes_over_body` once,
+    /// when the block retires.
+    #[test]
+    fn upload_counts_sum_part_writes_from_admission_to_retirement() {
+        let counts = UploadCounts::default();
+        let block_id = block::Hash([7; 32]);
+        let other = block::Hash([8; 32]);
+        // Writes before admission and of unknown blocks count nothing.
+        counts.add(block_id, 100);
+        counts.add(other, 100);
+        assert_eq!(
+            counts.on_event(&BlockEvent::BlockAdmitted { block_id }),
+            None
+        );
+        counts.add(block_id, 65_536);
+        counts.add(block_id, 65_536);
+        counts.add(other, 1);
+        counts.add(block_id, 1_000);
+        assert_eq!(
+            counts.on_event(&BlockEvent::Uploaded {
+                block_id,
+                body_bytes: 7_902_865,
+            }),
+            Some((132_072, 7_902_865))
+        );
+        assert_eq!(counts.on_event(&BlockEvent::Retired { block_id }), None);
+        // Writes after retirement count nothing and leave no entry behind.
+        counts.add(block_id, 65_536);
+        assert_eq!(counts.open_blocks(), 0);
+        // A proposed block retires without `Uploaded`; its count still closes.
+        counts.on_event(&BlockEvent::BlockAdmitted { block_id: other });
+        counts.add(other, 10);
+        counts.on_event(&BlockEvent::Retired { block_id: other });
+        assert_eq!(counts.open_blocks(), 0);
+    }
 
     #[test]
     fn prepared_body_excludes_the_count_and_exact_coinbase() {

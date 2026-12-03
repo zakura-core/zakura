@@ -153,6 +153,8 @@ struct Session {
     peer: Option<usize>,
     /// Its peer's park let it in.
     readmitted: bool,
+    /// The node reported that a park ended this session.
+    parked: bool,
     /// The peer's `Hello` reached the routine.
     hello: bool,
     /// The ids the node asked for on it.
@@ -433,14 +435,18 @@ impl RelayEvidence {
                 self.peak.parks += 1;
                 let state = self.session(session);
                 let (readmitted, peer) = (state.readmitted, state.peer);
+                let already_parked = std::mem::replace(&mut state.parked, true);
+                let parked_before = peer.is_some_and(|peer| self.parked.contains(&peer));
                 self.parked.extend(peer);
                 self.apply(STALLED_PEERS_PARKED);
-                if readmitted {
+                if already_parked || (readmitted && !parked_before) {
                     self.violate(
                         STALLED_PEERS_PARKED,
-                        "a stall in the session a park readmitted closes the connection",
-                        format!("session {session}, readmitted, was parked again"),
+                        "a park ends each session once and a readmitted peer has a prior park",
+                        format!("session {session}: parked twice={already_parked}, readmitted={readmitted}, prior peer park={parked_before}"),
                     );
+                } else if readmitted {
+                    self.trigger(STALLED_PEERS_PARKED);
                 }
             }
             SimEffect::Close { session, outcome } => self.machine_closed(session, outcome),
@@ -493,19 +499,11 @@ impl RelayEvidence {
         else {
             return;
         };
-        let state = self.session(session);
-        let (readmitted, peer) = (state.readmitted, state.peer);
-        let parked_before = peer.is_some_and(|peer| self.parked.contains(&peer));
-        self.apply(STALLED_PEERS_PARKED);
-        if readmitted && parked_before {
-            self.trigger(STALLED_PEERS_PARKED);
-        } else {
-            self.violate(
-                STALLED_PEERS_PARKED,
-                "only a stall in the session a park readmitted closes the connection",
-                format!("session {session} closed with {outcome} on its peer's first stall"),
-            );
-        }
+        self.violate(
+            STALLED_PEERS_PARKED,
+            "a relay stall ends its session and preserves the connection",
+            format!("session {session} closed its connection with {outcome}"),
+        );
     }
 
     /// `session` holds `state` after a step.

@@ -50,11 +50,16 @@ pub(crate) enum Recorded {
 pub(crate) enum SessionAdmission {
     /// The peer's park runs: the session ends before it begins.
     Parked,
-    /// The peer's park ended, and this is the session it lets in. Its own
-    /// stall closes the connection.
-    Readmitted,
+    /// The peer's park ended. Carries the duration of its last park.
+    Readmitted(Duration),
     /// No park of the peer.
     Fresh,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct Park {
+    until: Time,
+    duration: Duration,
 }
 
 /// The reactor's state.
@@ -64,7 +69,7 @@ pub(crate) struct Reactor {
     /// Peers whose session stalled, with when the park ends. A park ends
     /// in the next session of the peer it lets in, or is dropped once over
     /// when the table needs room.
-    parks: HashMap<PeerKey, Time>,
+    parks: HashMap<PeerKey, Park>,
     /// Every session, by peer, oldest first.
     sessions: BTreeMap<PeerKey, BTreeSet<SessionId>>,
     /// The one session of each peer that may announce and fetch.
@@ -95,28 +100,31 @@ impl Reactor {
     /// How a new session of `peer` is let in at `now`. An ended park lets
     /// in this session and is gone.
     pub(crate) fn admit(&mut self, peer: PeerKey, now: Time) -> SessionAdmission {
-        match self.parks.get(&peer) {
-            Some(until) if now < *until => SessionAdmission::Parked,
-            Some(_) => {
+        match self.parks.get(&peer).copied() {
+            Some(park) if now < park.until => SessionAdmission::Parked,
+            Some(park) => {
                 self.parks.remove(&peer);
-                SessionAdmission::Readmitted
+                SessionAdmission::Readmitted(park.duration)
             }
             None => SessionAdmission::Fresh,
         }
     }
 
-    /// Parks `peer` until `until`: its sessions are refused until then.
-    /// Returns false, parking nothing, when the table holds
-    /// [`MAX_COOLDOWN_PEERS`] parks still running.
-    pub(crate) fn park(&mut self, peer: PeerKey, until: Time, now: Time) -> bool {
+    /// Refuses new sessions for the duration of the park while the table has room.
+    pub(crate) fn park(&mut self, peer: PeerKey, duration: Duration, now: Time) {
         if !self.parks.contains_key(&peer) && self.parks.len() >= MAX_COOLDOWN_PEERS {
-            self.parks.retain(|_, park| now < *park);
+            self.parks.retain(|_, park| now < park.until);
             if self.parks.len() >= MAX_COOLDOWN_PEERS {
-                return false;
+                return;
             }
         }
-        self.parks.insert(peer, until);
-        true
+        self.parks.insert(
+            peer,
+            Park {
+                until: now.saturating_add(duration),
+                duration,
+            },
+        );
     }
 
     /// A new session of `peer`. Returns whether it has the go at once,

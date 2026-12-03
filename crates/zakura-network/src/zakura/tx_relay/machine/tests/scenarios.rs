@@ -539,13 +539,9 @@ fn a_cancelled_fetch_drops_its_body_but_its_deadline_still_runs() {
     }
 }
 
-/// A stall parks the session, not its connection. The first stall, a
-/// request left unanswered past one more deadline or a writer its peer
-/// stopped reading, ends the session, and the peer's next sessions are
-/// refused until the park ends. The session the park lets in then closes
-/// its connection on its own stall. Neither is a charge.
+/// Repeated stalls park the relay session for longer.
 #[test]
-fn a_stall_parks_the_session_and_a_repeat_closes_the_connection() {
+fn a_stall_parks_the_session_and_a_repeat_doubles_the_cooldown() {
     let mut bench = Bench::new();
     let stalled = bench.join(1);
     bench.stopped_reading(stalled);
@@ -560,8 +556,14 @@ fn a_stall_parks_the_session_and_a_repeat_closes_the_connection() {
     bench.have(readmitted, &[id]);
     assert!(bench.reserved(id), "uncharged, it is asked");
     bench.stopped_reading(readmitted);
-    let closed = (readmitted, CloseReason::StoppedReading);
-    assert_eq!(bench.closes(), vec![closed], "its stall closes");
+    assert_eq!(bench.parks(), vec![readmitted]);
+    assert!(bench.closes().is_empty());
+    bench.tick(PARK_COOLDOWN);
+    let refused = bench.connect(1, false);
+    assert_eq!(bench.parks(), vec![refused], "the second park lasts longer");
+    bench.tick(PARK_COOLDOWN);
+    bench.connect(1, false);
+    assert!(bench.parks().is_empty());
 }
 
 /// Honest ids get fetched despite hostile announcers: with `K` announcers

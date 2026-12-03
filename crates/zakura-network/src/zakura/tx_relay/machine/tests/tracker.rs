@@ -79,8 +79,8 @@ pub(crate) struct Open {
     pub(crate) serving: IndexSet<UnminedTxId>,
     /// Its peer's park ran when it opened, so it is refused at once.
     refused: bool,
-    /// Its peer's park let it in, so its stall closes the connection.
-    readmitted: bool,
+    opened: Duration,
+    previous_park: Option<Duration>,
 }
 
 /// What a granted reservation is used for.
@@ -129,7 +129,7 @@ pub(crate) struct Tracker {
     /// when it may end at the latest. See [`Tracker::charged`].
     cooling: BTreeMap<PeerKey, (Duration, Duration)>,
     /// For each peer whose session stalled, when its park ends.
-    parks: BTreeMap<PeerKey, Duration>,
+    parks: BTreeMap<PeerKey, (Duration, Duration)>,
     /// How often each kind of effect, answer and change happened.
     pub(crate) seen: BTreeMap<String, usize>,
 }
@@ -159,7 +159,7 @@ impl Tracker {
         let told = self.unsettled(peer).collect();
         let (hello, sent, serving) = (false, IndexSet::new(), IndexSet::new());
         let parked = self.parks.get(&peer).copied();
-        let refused = parked.is_some_and(|until| now < until);
+        let refused = parked.is_some_and(|(until, _)| now < until);
         let readmitted = parked.is_some() && !refused;
         if readmitted {
             self.parks.remove(&peer);
@@ -174,7 +174,8 @@ impl Tracker {
                 sent,
                 serving,
                 refused,
-                readmitted,
+                opened: now,
+                previous_park: parked.filter(|_| readmitted).map(|(_, duration)| duration),
             },
         );
         let peers: IndexSet<PeerKey> = self.open.values().map(|open| open.peer).collect();
@@ -373,11 +374,16 @@ impl Tracker {
                         parked = true;
                         self.saw("park refused");
                     } else {
-                        let first = !open.refused && !open.readmitted;
-                        assert!(first, "a park is a first stall");
+                        assert!(!open.refused, "a stall belongs to an admitted session");
                         let peer = open.peer;
+                        let cooldown = match open.previous_park {
+                            Some(duration) if now - open.opened < PARK_COOLDOWN => {
+                                (duration * 2).min(PARK_COOLDOWN * 8)
+                            }
+                            _ => PARK_COOLDOWN,
+                        };
                         self.check_stall(cause, *session);
-                        self.parks.insert(peer, now + PARK_COOLDOWN);
+                        self.parks.insert(peer, (now + cooldown, cooldown));
                         self.saw("park");
                     }
                     self.close(*session);
@@ -561,13 +567,6 @@ impl Tracker {
                 assert!(decoded, "an undecodable body's close");
             }
             CloseReason::Violation(_) => assert_eq!(sender, Some(&session), "a violation's sender"),
-            CloseReason::Unresponsive | CloseReason::StoppedReading => {
-                assert!(
-                    open.readmitted,
-                    "a stall closes only the session a park let in"
-                );
-                self.check_stall(cause, session);
-            }
             CloseReason::Ban | CloseReason::RepeatedCooldown | CloseReason::CooldownsFull => {
                 let Cause::Verdict(_, Verdict::Rejected { charge, .. }) = cause else {
                     panic!("a charge comes with a rejection");

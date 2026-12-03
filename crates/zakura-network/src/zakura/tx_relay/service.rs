@@ -1689,7 +1689,7 @@ fn fault(row: CloseRow) -> CloseOutcome {
 /// which no peer sees, so those closes stay neutral. So do the pool's
 /// verdicts on a body, which a conformant peer can relay.
 fn close_outcome(reason: CloseReason) -> CloseOutcome {
-    use NeutralCause::{LocalCancellation, ResourceRefusal, StallPolicy};
+    use NeutralCause::{LocalCancellation, ResourceRefusal};
     match reason {
         CloseReason::Violation(violation) => match violation {
             Violation::HelloTwice => fault(CloseRow::RELAY_CLOSE_4),
@@ -1714,10 +1714,6 @@ fn close_outcome(reason: CloseReason) -> CloseOutcome {
         }
         CloseReason::CooldownsFull => {
             CloseOutcome::neutral(ResourceRefusal, "tx-relay: cooldown table full")
-        }
-        CloseReason::Unresponsive => CloseOutcome::stall_policy("tx-relay: unanswered request"),
-        CloseReason::StoppedReading => {
-            CloseOutcome::neutral(StallPolicy, "tx-relay: peer stopped reading")
         }
     }
 }

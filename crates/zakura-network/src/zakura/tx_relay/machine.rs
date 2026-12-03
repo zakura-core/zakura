@@ -556,12 +556,6 @@ pub(crate) enum CloseReason {
     /// A body it supplied earned a cooldown, and the full cooldown table had
     /// no room for the peer. Row 15.
     CooldownsFull,
-    /// It left a request unanswered for one more deadline after missing it,
-    /// in the session its park let in. Row 16.
-    Unresponsive,
-    /// It stopped reading what this node writes, in the session its park
-    /// let in. Row 16.
-    StoppedReading,
 }
 
 /// A broken wire rule, with its row of the close table. See [`CloseReason`].

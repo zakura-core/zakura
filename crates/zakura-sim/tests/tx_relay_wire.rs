@@ -404,12 +404,18 @@ fn cooling_bodies_dropped_breaks_in_its_bypass() {
 
 #[test]
 fn stalled_peers_parked_breaks_in_its_bypass() {
-    // The session a park readmitted stalls, and the node parks it again.
+    // The node closes the connection when the readmitted relay session stalls.
     breaks_in_its_bypass(
         STALLED_PEERS_PARKED,
         vec![
             opened(true),
-            stepped(vec![SimEffect::Park], SimState::default()),
+            stepped(
+                vec![SimEffect::Close {
+                    session: 1,
+                    outcome: CloseOutcome::stall_policy("tx-relay: unanswered request"),
+                }],
+                SimState::default(),
+            ),
         ],
     );
 }

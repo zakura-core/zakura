@@ -58,6 +58,7 @@ use super::{
         charge_part, held_parts, pull_state, refused_grant, replay_admitted, route_block_output,
         route_peer_output, BlockRoute, Broadcast, PeerRoute,
     },
+    stripe_gate::StripeJobGate,
     tree::{verify_part_proof, VerifiedPart},
     unknown_parent::{
         check_binding_and_height, check_proof_of_work, check_target_bound, target_bound_applies,
@@ -222,7 +223,8 @@ struct SharedNode {
     /// Proof permits for proposer seeds, apart from `verify_sem`, so a seed
     /// never waits behind other parts' proofs: its holder push waits on it.
     seed_verify_sem: Arc<Semaphore>,
-    decode_sem: Arc<Semaphore>,
+    /// Stripe job permits: decodes go before checks.
+    stripe_jobs: Arc<StripeJobGate>,
     driver_tx: DriverTx,
     /// Inputs the driver takes before any queued on `driver_tx`: the
     /// [`DriverLane::Urgent`] inputs.
@@ -746,9 +748,7 @@ impl SharedNode {
                 // The `check` share is the all-systematic fast-path rate (decision-10).
                 metrics::counter!("zakura.p2p.bpv1.stripe.jobs", "kind" => label).increment(1);
                 drop(task::spawn_named("bpv1-stripe-job", async move {
-                    let Ok(_permit) = node.decode_sem.clone().acquire_owned().await else {
-                        return;
-                    };
+                    let _permit = node.stripe_jobs.acquire(kind).await;
                     tracing::debug!(target: "bpv1_stage", %block_id, stripe, job = label,
                         "stripe_job_started");
                     let started = Instant::now();
@@ -1259,7 +1259,7 @@ impl Bpv1Service {
             fallback: ports.fallback,
             verify_sem: Arc::new(Semaphore::new(config.verify_concurrency.max(1))),
             seed_verify_sem: Arc::new(Semaphore::new(config.verify_concurrency.max(1))),
-            decode_sem: Arc::new(Semaphore::new(config.decode_concurrency.max(1))),
+            stripe_jobs: StripeJobGate::new(config.decode_concurrency),
             config,
             profile,
             network,

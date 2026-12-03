@@ -128,7 +128,7 @@ const THREAD_ITEMS: [&str; 7] = [
 /// interface watcher reads the host's interfaces through `getifaddrs`, but it
 /// starts only for a wildcard socket, and `bind_with` refuses one inside a
 /// simulated run.
-const ALLOWED: [(&str, &str, &str); 46] = [
+const ALLOWED: [(&str, &str, &str); 47] = [
     (
         "crates/zakura-network/src/zakura/regulation/session_capacity.rs",
         "Arc::downgrade",
@@ -341,6 +341,11 @@ const ALLOWED: [(&str, &str, &str); 46] = [
     ),
     (
         "crates/zakura-quic/src/congestion.rs",
+        "std::time::Instant",
+        QUINN_INSTANT,
+    ),
+    (
+        "crates/zakura-quic/src/cubic.rs",
         "std::time::Instant",
         QUINN_INSTANT,
     ),

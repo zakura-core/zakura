@@ -15,6 +15,7 @@ use zakura_chain::{
     block::{self, Header},
     serialization::ZcashDeserialize,
 };
+use zakura_node_services::bpv1_proposer::Bpv1PublishSkip;
 use zakura_quic::NodeId;
 use zakura_rt::collections::{HashMap, HashSet};
 
@@ -31,7 +32,17 @@ use super::{
 };
 
 /// Maximum prepared encodings, and maximum in-flight encodes, keyed by `body_identity`.
-pub const MAX_PREPARED_ENCODINGS: usize = 4;
+///
+/// A miner can solve a template many refreshes old while the mempool
+/// fills, so the bound holds more than the last few bodies. A solve whose
+/// encoding was evicted anyway encodes its body again
+/// ([`ProposerState::restore_encoding`]).
+pub const MAX_PREPARED_ENCODINGS: usize = 16;
+
+/// Maximum issued commitments the proposer remembers across every body, so
+/// a solve whose encoding was evicted can still be recognized as this
+/// node's and encoded again. Each entry is about 200 bytes.
+pub const MAX_RECENT_COMMITMENTS: usize = 1024;
 
 /// Opaque mining template identifier.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
@@ -215,6 +226,14 @@ pub enum ProposerEvent {
         /// Block hash.
         block_id: block::Hash,
     },
+    /// A solved block did not start BPv1 publication; existing relay
+    /// carries it.
+    PublishSkipped {
+        /// Block hash.
+        block_id: block::Hash,
+        /// Why BPv1 skipped it.
+        reason: Bpv1PublishSkip,
+    },
     /// One seeded neighbour's share of a solved block's seed plan
     /// (decision-19).
     SeedPlanned {
@@ -305,6 +324,9 @@ pub struct ProposerState {
     pending: Vec<PendingEncode>,
     /// Prepared encodings keyed by body, oldest first, at most [`MAX_PREPARED_ENCODINGS`].
     prepared: Vec<PreparedEntry>,
+    /// Commitments issued to templates, oldest first, at most
+    /// [`MAX_RECENT_COMMITMENTS`]. They outlive the encodings they came from.
+    recent: VecDeque<PreparedCommitment>,
 }
 
 impl ProposerState {
@@ -315,7 +337,60 @@ impl ProposerState {
             next_work_id: 1,
             pending: Vec::new(),
             prepared: Vec::new(),
+            recent: VecDeque::new(),
         }
+    }
+
+    /// Whether a solve of `body_identity` whose coinbase commits to
+    /// `commitment_hash` has lost its prepared encoding, though this node
+    /// issued that commitment to a recent template. The caller then encodes
+    /// the body again and passes it to [`Self::restore_encoding`].
+    pub fn needs_encoding(&self, body_identity: [u8; 32], commitment_hash: [u8; 32]) -> bool {
+        !self
+            .prepared
+            .iter()
+            .any(|entry| entry.body_identity == body_identity)
+            && self
+                .recent
+                .iter()
+                .any(|commitment| commitment.commitment_hash == commitment_hash)
+    }
+
+    /// Prepares `encoded` again for `body_identity` after its encoding was
+    /// evicted, with every recent commitment issued for it. Returns `false`,
+    /// and keeps nothing, when this node issued no recent commitment to the
+    /// encoding.
+    pub fn restore_encoding(
+        &mut self,
+        body_identity: [u8; 32],
+        encoded: EncodedBody,
+        paths: TemplatePaths,
+    ) -> bool {
+        let commitment_hash = self.commitment_hash(encoded.coding, encoded.part_root);
+        let mut commitments: Vec<PreparedCommitment> = self
+            .recent
+            .iter()
+            .filter(|commitment| commitment.commitment_hash == commitment_hash)
+            .cloned()
+            .collect();
+        if commitments.is_empty() {
+            return false;
+        }
+        let excess = commitments.len().saturating_sub(MAX_COMMITMENTS_PER_BODY);
+        commitments.drain(..excess);
+        self.prepared
+            .retain(|entry| entry.body_identity != body_identity);
+        push_bounded(
+            &mut self.prepared,
+            PreparedEntry {
+                body_identity,
+                encoded,
+                paths,
+                commitments,
+            },
+            MAX_PREPARED_ENCODINGS,
+        );
+        true
     }
 
     /// Executes one synchronous proposer transition.
@@ -404,26 +479,31 @@ impl ProposerState {
                 peers,
                 paths,
             } => {
+                let skip = |mut step: ProposerStep, reason| {
+                    step.events
+                        .push(ProposerEvent::PublishSkipped { block_id, reason });
+                    step
+                };
                 let Some(entry) = self
                     .prepared
                     .iter()
                     .find(|e| e.body_identity == body_identity)
                 else {
                     // No prepared encoding (e.g., external submission miss) -> existing relay.
-                    return step;
+                    return skip(step, Bpv1PublishSkip::NotPrepared);
                 };
                 // bpv1-9 & 06 §1: verify coinbase holds a committed hash C from this prepared entry.
                 // A pool may rebuild the coinbase in a form receivers refuse,
                 // such as v5; that block goes out through existing relay.
                 let Ok(coinbase_tx) = decode_coinbase(&coinbase_bytes) else {
-                    return step;
+                    return skip(step, Bpv1PublishSkip::CoinbaseDecode);
                 };
                 let Ok(found_commit) = extract_single_commitment(&coinbase_tx) else {
-                    return step;
+                    return skip(step, Bpv1PublishSkip::NoCommitment);
                 };
                 let mut hdr_slice = header_bytes.as_slice();
                 let Ok(header) = Header::zcash_deserialize(&mut hdr_slice) else {
-                    return step;
+                    return skip(step, Bpv1PublishSkip::HeaderDecode);
                 };
                 // Templates for one body on different parents share `C`; the
                 // header's `hashBlockCommitments` picks the light-client root
@@ -438,7 +518,7 @@ impl ProposerState {
                         )
                         .is_ok()
                 }) else {
-                    return step;
+                    return skip(step, Bpv1PublishSkip::CommitmentMismatch);
                 };
 
                 let coding = entry.encoded.coding;
@@ -502,6 +582,12 @@ impl ProposerState {
         let part_root = self.prepared[at].encoded.part_root;
         let commitment = self.build_commitment(coding, part_root, waiter);
         self.prepared[at].remember(&commitment);
+        if !self.recent.contains(&commitment) {
+            if self.recent.len() == MAX_RECENT_COMMITMENTS {
+                self.recent.pop_front();
+            }
+            self.recent.push_back(commitment.clone());
+        }
         step.outputs.push(ProposerOutput::SetCommitment {
             template_id: waiter.template_id,
             commitment,

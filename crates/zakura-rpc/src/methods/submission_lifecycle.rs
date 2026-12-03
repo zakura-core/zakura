@@ -175,9 +175,13 @@ impl RelayPolicy {
             } => bpv1.publish_solved_block(block.clone(), height),
             _ => return false,
         };
-        tracing::debug!(target: "bpv1_stage", block_id = %hash, ?height, published, stage,
-            "publish_rpc");
-        published
+        match published {
+            Ok(()) => tracing::debug!(target: "bpv1_stage", block_id = %hash, ?height,
+                published = true, stage, "publish_rpc"),
+            Err(skip) => tracing::debug!(target: "bpv1_stage", block_id = %hash, ?height,
+                published = false, stage, reason = skip.label(), "publish_rpc"),
+        }
+        published.is_ok()
     }
 
     fn retire_bpv1(&self, hash: block::Hash) {

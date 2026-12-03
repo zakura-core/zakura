@@ -319,9 +319,13 @@ async fn trusted_rpc_publishes_to_bpv1_only_after_commit() {
             None
         }
 
-        fn publish_solved_block(&self, _block: Arc<Block>, _height: Height) -> bool {
+        fn publish_solved_block(
+            &self,
+            _block: Arc<Block>,
+            _height: Height,
+        ) -> std::result::Result<(), zakura_node_services::bpv1_proposer::Bpv1PublishSkip> {
             self.published.fetch_add(1, Ordering::AcqRel);
-            true
+            Ok(())
         }
 
         fn retire_failed_block(&self, _hash: zakura_chain::block::Hash) {}
@@ -443,13 +447,13 @@ impl zakura_node_services::bpv1_proposer::Bpv1ProposerHook for RecordingBpv1Prop
         &self,
         _block: Arc<Block>,
         _height: zakura_chain::block::Height,
-    ) -> bool {
+    ) -> std::result::Result<(), zakura_node_services::bpv1_proposer::Bpv1PublishSkip> {
         let announced_first = self.early.lock().unwrap().try_recv().is_ok();
         self.calls
             .lock()
             .unwrap()
             .push(Bpv1Call::Publish { announced_first });
-        true
+        Ok(())
     }
 
     fn publish_prepared_server_block(
@@ -457,7 +461,7 @@ impl zakura_node_services::bpv1_proposer::Bpv1ProposerHook for RecordingBpv1Prop
         block: Arc<Block>,
         height: zakura_chain::block::Height,
         bytes: &[u8],
-    ) -> bool {
+    ) -> std::result::Result<(), zakura_node_services::bpv1_proposer::Bpv1PublishSkip> {
         assert_eq!(bytes, block.transactions.zcash_serialize_to_vec().unwrap());
         self.calls.lock().unwrap().push(Bpv1Call::PreparedServer);
         self.publish_solved_block(block, height)

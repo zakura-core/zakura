@@ -20,13 +20,33 @@ use zakura_consensus::PreparedCandidateSource;
 
 const SERVER_MAX_ENTRIES: usize = 24;
 const SERVER_MAX_WORK_IDS: usize = 3_072;
-const SERVER_MAX_BYTES: usize = 48 * 1024 * 1024;
+const SERVER_MAX_BYTES: usize = server_max_bytes(MAX_BLOCK_BYTES);
 const PROPOSAL_MAX_ENTRIES: usize = 8;
 const PROPOSAL_MAX_WORK_IDS: usize = 1_024;
 const PROPOSAL_MAX_BYTES: usize = 16 * 1024 * 1024;
 const ENTRY_TTL: Duration = Duration::from_secs(10 * 60);
 
 type EntryId = u64;
+
+/// The server templates' byte bound for a block size cap of `max_block_bytes`.
+///
+/// The bound holds 48 MiB at the 2 MB cap. A larger cap gets 32 MiB per MB,
+/// so a private 8 MB network keeps 256 MiB. A miner can solve a template
+/// many refreshes old, and the resolver cannot rebuild the compact
+/// submission of an evicted template.
+const fn server_max_bytes(max_block_bytes: u64) -> usize {
+    const MIB: u64 = 1024 * 1024;
+    let bytes = if max_block_bytes <= 2_000_000 {
+        48 * MIB
+    } else {
+        max_block_bytes.div_ceil(1_000_000).saturating_mul(32 * MIB)
+    };
+    if bytes > usize::MAX as u64 {
+        usize::MAX
+    } else {
+        bytes as usize
+    }
+}
 
 /// Resolves compact submissions using canonical blocks and independently bounded work-ID aliases.
 #[derive(Clone, Default)]
@@ -1216,12 +1236,23 @@ mod tests {
     }
 
     #[test]
+    fn server_bytes_scale_with_the_block_size_cap() {
+        const MIB: usize = 1024 * 1024;
+        assert_eq!(server_max_bytes(2_000_000), 48 * MIB);
+        assert!(server_max_bytes(8_000_000) >= 256 * MIB);
+        assert!(server_max_bytes(32_000_000) >= 512 * MIB);
+    }
+
+    #[test]
     fn production_limits_bound_both_sources_independently() {
         let cache = PreparedCandidateResolver::default();
         let inner = cache.lock();
         assert_eq!(inner.server.limits.max_entries, 24);
         assert_eq!(inner.server.limits.max_work_ids, 3_072);
-        assert_eq!(inner.server.limits.max_bytes, 48 * 1024 * 1024);
+        assert_eq!(
+            inner.server.limits.max_bytes,
+            server_max_bytes(MAX_BLOCK_BYTES)
+        );
         assert_eq!(inner.proposals.limits.max_entries, 8);
         assert_eq!(inner.proposals.limits.max_work_ids, 1_024);
         assert_eq!(inner.proposals.limits.max_bytes, 16 * 1024 * 1024);

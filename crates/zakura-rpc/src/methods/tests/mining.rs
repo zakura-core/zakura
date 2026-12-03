@@ -586,8 +586,8 @@ impl zakura_node_services::bpv1_proposer::Bpv1ProposerHook for RecordingBpv1Prop
         &self,
         _block: Arc<zakura_chain::block::Block>,
         _height: Height,
-    ) -> bool {
-        false
+    ) -> std::result::Result<(), zakura_node_services::bpv1_proposer::Bpv1PublishSkip> {
+        Err(zakura_node_services::bpv1_proposer::Bpv1PublishSkip::NotPrepared)
     }
 
     fn retire_failed_block(&self, _hash: zakura_chain::block::Hash) {}
@@ -1770,9 +1770,13 @@ fn bpv1_6_submit_block_publishes_only_after_consensus_admission_or_commit() {
             None
         }
 
-        fn publish_solved_block(&self, _block: Arc<Block>, _height: Height) -> bool {
+        fn publish_solved_block(
+            &self,
+            _block: Arc<Block>,
+            _height: Height,
+        ) -> std::result::Result<(), zakura_node_services::bpv1_proposer::Bpv1PublishSkip> {
             self.published.fetch_add(1, Ordering::AcqRel);
-            true
+            Ok(())
         }
 
         fn retire_failed_block(&self, _hash: zakura_chain::block::Hash) {}
@@ -1888,8 +1892,12 @@ fn bpv1_commitment_follows_the_selection_decision() {
             Some(PAYLOAD)
         }
 
-        fn publish_solved_block(&self, _block: Arc<Block>, _height: Height) -> bool {
-            false
+        fn publish_solved_block(
+            &self,
+            _block: Arc<Block>,
+            _height: Height,
+        ) -> std::result::Result<(), zakura_node_services::bpv1_proposer::Bpv1PublishSkip> {
+            Err(zakura_node_services::bpv1_proposer::Bpv1PublishSkip::NotPrepared)
         }
 
         fn retire_failed_block(&self, _hash: zakura_chain::block::Hash) {}

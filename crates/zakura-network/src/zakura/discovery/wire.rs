@@ -89,7 +89,9 @@ const fn peers_bytes(records: usize) -> usize {
 }
 
 /// Outgoing payload budget for the two-byte count and twelve default signed
-/// records (one IPv4 address and seven services). The byte budget also bounds
+/// records of a v1.9.0 node (one IPv4 address and seven services), which a
+/// mixed network still serves. A record of this release lists five services and
+/// is smaller. The byte budget also bounds
 /// replies containing larger records. Incoming frames and serving pools use
 /// [`PEERS_MAX_BYTES`], the protocol limit for 32 maximum-sized records.
 pub(crate) const SERVED_PEERS_MAX_BYTES: usize = 2 + 12 * 5_630;

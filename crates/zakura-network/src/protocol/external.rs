@@ -22,7 +22,6 @@ pub use codec::Codec;
 pub(crate) use codec::{
     BlockChecksums, BlockHeaderHook, MAX_INCOMPLETE_MESSAGE_BYTES, MIN_SHARED_CHECKSUM_BODY_LEN,
 };
-pub(crate) use inv::MIN_INV_HASH_SIZE;
 pub use inv::{InventoryHash, MAX_TX_INV_IN_SENT_MESSAGE};
 pub use message::{HashedBlock, Message, VersionMessage};
 pub use types::{Nonce, Version};

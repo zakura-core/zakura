@@ -1010,8 +1010,7 @@ impl Shared {
                 }
                 // The charge was earned against the tip the pool decided at,
                 // which a verdict kept for a later reservation carries. An
-                // unconditional peer is never charged, as the legacy adapter
-                // never charges it.
+                // unconditional peer is never charged.
                 if !submitted.exempt {
                     self.charge(peer, charge, tip, now);
                 }
@@ -1031,7 +1030,7 @@ impl Shared {
     /// The changes a read of the pool's log found, as each session reads
     /// them: each with its log position, its id's short id, and whether no
     /// later change in the read names the same id. A refusal ends a retry
-    /// that waited for another caller, such as the legacy adapter.
+    /// that waited for another caller.
     pub(crate) fn log(
         &mut self,
         changes: impl IntoIterator<Item = (u64, Change)>,
@@ -1074,7 +1073,8 @@ impl Shared {
         match charge {
             Charge::None => {}
             Charge::Cooldown => {
-                // The legacy adapter's two conditions.
+                // A cooldown needs a current node and the tip the verdict
+                // was decided at.
                 if !self.current || self.best_tip != decided_at {
                     return;
                 }

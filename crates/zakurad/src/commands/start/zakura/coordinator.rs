@@ -115,8 +115,7 @@ impl SyncCoordinator {
         })
     }
 
-    /// Start with the genesis bootstrap authorized until native handoff: the legacy
-    /// TCP fetch on a dual-stack node, or the native fetch on a zakura-only node.
+    /// Start with the legacy TCP genesis fetch authorized until native handoff.
     pub(crate) fn new_legacy_bootstrap() -> Arc<Self> {
         Self::new_with_phase(ApplyPhase::LegacyBootstrap {
             epoch: LifecycleEpoch::INITIAL,

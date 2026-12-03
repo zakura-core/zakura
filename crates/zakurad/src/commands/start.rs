@@ -1566,7 +1566,8 @@ impl StartCmd {
         // Commit the bundled genesis block directly on Mainnet, the default Testnet, and
         // Regtest, so a fresh node never asks a peer for genesis. A configured network
         // with its own genesis hash has no bundled block, so the syncer still fetches it
-        // from legacy TCP peers. A `zakura`-only node has none, so it needs `submitblock`.
+        // from legacy TCP peers. A node without one, such as a `zakura`-only node, needs
+        // `submitblock`.
         // On Regtest, the syncer then runs normally so that multi-hop block propagation
         // works: gossiped blocks that arrive out of order (e.g. only the latest tip hash
         // was gossiped) will be recovered by the syncer using block locators within
@@ -1598,7 +1599,7 @@ impl StartCmd {
         }
         let syncer_task_handle = if use_zakura_block_sync(&config.network) {
             info!(
-                "legacy TCP genesis fetch will complete before Zakura block sync takes \
+                "genesis bootstrap will complete before Zakura block sync takes \
                  ownership at height 1"
             );
             // Only dual-stack nodes (Zakura + legacy peers) fall back to legacy ChainSync on a

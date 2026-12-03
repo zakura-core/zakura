@@ -145,9 +145,9 @@ mod tests {
             DiscoveryMessage, Event, Frame, FramedSend, FullStateFrontiers, GetPeers, HeaderEntry,
             HeaderSyncAction, Headers, Peer, Service, ServicePeerLimits, Status, Stream,
             ZakuraBlockSyncConfig, ZakuraConnId, ZakuraLocalLimits, FRAME_HEADER_BYTES,
+            testkit::{TEST_RECORDER_STREAM, ZAKURA_CAP_TEST_RECORDER},
             MAX_BS_RESPONSE_BYTES, ZAKURA_CAP_DISCOVERY, ZAKURA_CAP_HEADER_SYNC,
-            ZAKURA_CAP_LEGACY_GOSSIP, ZAKURA_STREAM_DISCOVERY, ZAKURA_STREAM_GOSSIP,
-            ZAKURA_STREAM_HEADER_SYNC,
+            ZAKURA_STREAM_DISCOVERY, ZAKURA_STREAM_HEADER_SYNC,
         },
         Config,
     };
@@ -887,12 +887,12 @@ mod tests {
         }
 
         fn streams(&self) -> &[Stream] {
-            crate::zakura::legacy_gossip_streams()
+            crate::zakura::testkit::recorder_streams()
         }
 
         fn add_peer(&self, mut peer: Peer) {
             let peer_id = peer.id.clone();
-            let Some((mut recv, send)) = peer.take_stream(ZAKURA_STREAM_GOSSIP) else {
+            let Some((mut recv, send)) = peer.take_stream(TEST_RECORDER_STREAM) else {
                 return;
             };
             let cancel_token = peer.cancel_token();
@@ -1055,13 +1055,13 @@ mod tests {
         }
 
         fn streams(&self) -> &[Stream] {
-            crate::zakura::legacy_gossip_streams()
+            crate::zakura::testkit::recorder_streams()
         }
 
         fn add_peer(&self, mut peer: Peer) {
             let peer_id = peer.id.clone();
             let _ = self.events.send(TaskExitProbeEvent::Added(peer_id.clone()));
-            let Some((mut recv, send)) = peer.take_stream(ZAKURA_STREAM_GOSSIP) else {
+            let Some((mut recv, send)) = peer.take_stream(TEST_RECORDER_STREAM) else {
                 return;
             };
 
@@ -1315,11 +1315,11 @@ mod tests {
         let victim_idx = cluster.spawn_traced_node(1, &mut capture).await?;
         let victim = cluster.node(victim_idx);
         let hostile =
-            HostilePeer::connect_native_with_capabilities(victim, 2, ZAKURA_CAP_LEGACY_GOSSIP)
+            HostilePeer::connect_native_with_capabilities(victim, 2, ZAKURA_CAP_TEST_RECORDER)
                 .await?;
 
         tokio::time::sleep(Duration::from_millis(200)).await;
-        hostile.oversize_frame_declared_len(2).await?;
+        hostile.oversize_frame_declared_len(TEST_RECORDER_STREAM).await?;
         tokio::time::sleep(Duration::from_millis(300)).await;
         hostile.shutdown().await;
         cluster.shutdown().await;
@@ -2346,18 +2346,18 @@ mod tests {
         let victim = cluster.node(victim_idx);
         let recorder = victim.recorder();
         let hostile =
-            HostilePeer::connect_native_with_capabilities(victim, 2, ZAKURA_CAP_LEGACY_GOSSIP)
+            HostilePeer::connect_native_with_capabilities(victim, 2, ZAKURA_CAP_TEST_RECORDER)
                 .await?;
 
         let known_payload = b"known-kind-frame".to_vec();
         let unknown_payload = b"unknown-kind-frame".to_vec();
         // Reset and drop unknown kind 9.
         hostile.send_frame(9, unknown_payload.clone()).await?;
-        // Deliver known gossip kind 2.
-        hostile.send_frame(2, known_payload.clone()).await?;
+        // Deliver the known recorder kind.
+        hostile.send_frame(TEST_RECORDER_STREAM, known_payload.clone()).await?;
 
         await_until("known-kind frame delivered", Duration::from_secs(5), || {
-            recorder.contains_payload(2, &known_payload)
+            recorder.contains_payload(TEST_RECORDER_STREAM, &known_payload)
         })
         .await?;
 
@@ -2367,12 +2367,54 @@ mod tests {
         assert!(
             delivered
                 .iter()
-                .any(|m| m.stream_kind == 2 && m.frame.payload == known_payload),
+                .any(|m| m.stream_kind == TEST_RECORDER_STREAM && m.frame.payload == known_payload),
             "known-kind frame must be delivered"
         );
         assert!(
             !delivered.iter().any(|m| m.frame.payload == unknown_payload),
             "unknown-kind frame must be reset before delivery, got {delivered:?}"
+        );
+
+        hostile.shutdown().await;
+        cluster.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn retired_legacy_kinds_are_reset_and_the_connection_survives() -> Result<(), BoxError> {
+        // A v1.9.0 peer still opens kind 3, and could open kind 2. This node no longer
+        // registers either, so it resets those streams and keeps the connection: frames of a
+        // known kind sent before and after them are still delivered.
+        let _guard = zakura_test::init();
+        let mut cluster = ZakuraTestCluster::new();
+        let victim_idx = cluster.spawn_node(1).await?;
+        let victim = cluster.node(victim_idx);
+        let recorder = victim.recorder();
+        let hostile =
+            HostilePeer::connect_native_with_capabilities(victim, 2, ZAKURA_CAP_TEST_RECORDER)
+                .await?;
+
+        let legacy_payload = b"legacy-kind-frame".to_vec();
+        for (index, kind) in [2, 3].into_iter().enumerate() {
+            hostile.send_frame(kind, legacy_payload.clone()).await?;
+            let known_payload = format!("known-kind-frame-{index}").into_bytes();
+            hostile
+                .send_frame(TEST_RECORDER_STREAM, known_payload.clone())
+                .await?;
+            await_until(
+                "known-kind frame delivered after a legacy-kind stream",
+                Duration::from_secs(5),
+                || recorder.contains_payload(TEST_RECORDER_STREAM, &known_payload),
+            )
+            .await?;
+        }
+
+        assert!(
+            !recorder
+                .drain()
+                .iter()
+                .any(|m| m.frame.payload == legacy_payload),
+            "a legacy-kind frame must be reset before delivery"
         );
 
         hostile.shutdown().await;
@@ -2469,18 +2511,18 @@ mod tests {
         let victim = cluster.node(victim_idx);
         let recorder = victim.recorder();
         let hostile =
-            HostilePeer::connect_native_with_capabilities(victim, 4, ZAKURA_CAP_LEGACY_GOSSIP)
+            HostilePeer::connect_native_with_capabilities(victim, 4, ZAKURA_CAP_TEST_RECORDER)
                 .await?;
 
         let bad_version = b"kind-2-version-99".to_vec();
         let good = b"kind-2-version-1".to_vec();
         hostile
-            .send_frame_with_version(2, 99, bad_version.clone())
+            .send_frame_with_version(TEST_RECORDER_STREAM, 99, bad_version.clone())
             .await?;
-        hostile.send_frame(2, good.clone()).await?;
+        hostile.send_frame(TEST_RECORDER_STREAM, good.clone()).await?;
 
         await_until("version-1 frame delivered", Duration::from_secs(5), || {
-            recorder.contains_payload(2, &good)
+            recorder.contains_payload(TEST_RECORDER_STREAM, &good)
         })
         .await?;
 
@@ -2500,7 +2542,7 @@ mod tests {
         let hostile = HostilePeer::connect_native_with_capabilities(
             victim,
             5,
-            ZAKURA_CAP_HEADER_SYNC | ZAKURA_CAP_LEGACY_GOSSIP,
+            ZAKURA_CAP_HEADER_SYNC | ZAKURA_CAP_TEST_RECORDER,
         )
         .await?;
 
@@ -2564,18 +2606,18 @@ mod tests {
         hostile
             .send_frame(ZAKURA_STREAM_HEADER_SYNC, bad_header_sync_payload.clone())
             .await?;
-        hostile.send_frame(2, before.clone()).await?;
+        hostile.send_frame(TEST_RECORDER_STREAM, before.clone()).await?;
         await_until("pre-error gossip delivered", Duration::from_secs(5), || {
-            recorder.contains_payload(2, &before)
+            recorder.contains_payload(TEST_RECORDER_STREAM, &before)
         })
         .await?;
 
         let after = b"after-header-sync-error".to_vec();
-        hostile.send_frame(2, after.clone()).await?;
+        hostile.send_frame(TEST_RECORDER_STREAM, after.clone()).await?;
         await_until(
             "post-header-sync gossip delivered",
             Duration::from_secs(5),
-            || recorder.contains_payload(2, &after),
+            || recorder.contains_payload(TEST_RECORDER_STREAM, &after),
         )
         .await?;
 
@@ -2583,7 +2625,7 @@ mod tests {
         assert!(
             delivered
                 .iter()
-                .any(|m| m.stream_kind == 2 && m.frame.payload == before),
+                .any(|m| m.stream_kind == TEST_RECORDER_STREAM && m.frame.payload == before),
             "pre-error gossip frame must be delivered"
         );
         assert!(
@@ -2656,7 +2698,7 @@ mod tests {
         let v8_peer = HostilePeer::connect_native_with_capabilities(
             victim,
             11,
-            (1 << 5) | ZAKURA_CAP_LEGACY_GOSSIP,
+            (1 << 5) | ZAKURA_CAP_TEST_RECORDER,
         )
         .await?;
 
@@ -2666,12 +2708,12 @@ mod tests {
             .await?;
         let gossip = b"gossip-after-header-sync-version-8".to_vec();
         v8_peer
-            .send_frame(ZAKURA_STREAM_GOSSIP, gossip.clone())
+            .send_frame(TEST_RECORDER_STREAM, gossip.clone())
             .await?;
         await_until(
             "the version 8 peer's gossip is delivered",
             Duration::from_secs(5),
-            || recorder.contains_payload(ZAKURA_STREAM_GOSSIP, &gossip),
+            || recorder.contains_payload(TEST_RECORDER_STREAM, &gossip),
         )
         .await?;
         assert!(
@@ -2956,7 +2998,7 @@ mod tests {
             .await?;
         let recorder = victim.recorder();
         let hostile =
-            HostilePeer::connect_native_with_capabilities(&victim, 6, ZAKURA_CAP_LEGACY_GOSSIP)
+            HostilePeer::connect_native_with_capabilities(&victim, 6, ZAKURA_CAP_TEST_RECORDER)
                 .await?;
 
         let sent = message_budget * 8;
@@ -2964,7 +3006,7 @@ mod tests {
             // The victim disconnects after the sender exceeds the budget.
             // Later sends can race the teardown and return an error.
             if hostile
-                .send_frame(2, format!("a-{index}").into_bytes())
+                .send_frame(TEST_RECORDER_STREAM, format!("a-{index}").into_bytes())
                 .await
                 .is_err()
             {
@@ -2984,8 +3026,9 @@ mod tests {
                     .any(|row| {
                         row.get("event").and_then(serde_json::Value::as_str)
                             == Some("message.throttled")
+                            // Traces label test kinds "unknown".
                             && row.get("stream_kind").and_then(serde_json::Value::as_str)
-                                == Some("gossip")
+                                == Some("unknown")
                     })
             })
         })
@@ -3017,7 +3060,7 @@ mod tests {
         let victim = ZakuraTestNode::builder(16).spawn().await?;
         let recorder = victim.recorder();
         let hostile =
-            HostilePeer::connect_native_with_capabilities(&victim, 17, ZAKURA_CAP_LEGACY_GOSSIP)
+            HostilePeer::connect_native_with_capabilities(&victim, 17, ZAKURA_CAP_TEST_RECORDER)
                 .await?;
         let payloads: Vec<Vec<u8>> = (0..4)
             .map(|index| format!("ordered-{index}").into_bytes())
@@ -3025,7 +3068,7 @@ mod tests {
 
         for payload in &payloads {
             hostile
-                .send_frame(ZAKURA_STREAM_GOSSIP, payload.clone())
+                .send_frame(TEST_RECORDER_STREAM, payload.clone())
                 .await?;
         }
 
@@ -3038,7 +3081,7 @@ mod tests {
         let delivered: Vec<_> = recorder
             .drain()
             .into_iter()
-            .filter(|message| message.stream_kind == ZAKURA_STREAM_GOSSIP)
+            .filter(|message| message.stream_kind == TEST_RECORDER_STREAM)
             .map(|message| message.frame.payload)
             .collect();
 
@@ -3058,12 +3101,12 @@ mod tests {
             .spawn()
             .await?;
         let hostile =
-            HostilePeer::connect_native_with_capabilities(&victim, 25, ZAKURA_CAP_LEGACY_GOSSIP)
+            HostilePeer::connect_native_with_capabilities(&victim, 25, ZAKURA_CAP_TEST_RECORDER)
                 .await?;
         let peer_id = hostile.id()?;
 
         hostile
-            .send_frame(ZAKURA_STREAM_GOSSIP, b"open-source-stream".to_vec())
+            .send_frame(TEST_RECORDER_STREAM, b"open-source-stream".to_vec())
             .await?;
         tokio::time::timeout(Duration::from_secs(5), async {
             while !service.contains_peer(&peer_id).await {
@@ -3080,12 +3123,12 @@ mod tests {
 
         let received_first = tokio::time::timeout(
             Duration::from_secs(5),
-            hostile.recv_ordered_frame(ZAKURA_STREAM_GOSSIP),
+            hostile.recv_ordered_frame(TEST_RECORDER_STREAM),
         )
         .await??;
         let received_second = tokio::time::timeout(
             Duration::from_secs(5),
-            hostile.recv_ordered_frame(ZAKURA_STREAM_GOSSIP),
+            hostile.recv_ordered_frame(TEST_RECORDER_STREAM),
         )
         .await??;
 
@@ -3106,12 +3149,12 @@ mod tests {
             .spawn()
             .await?;
         let hostile =
-            HostilePeer::connect_native_with_capabilities(&victim, 22, ZAKURA_CAP_LEGACY_GOSSIP)
+            HostilePeer::connect_native_with_capabilities(&victim, 22, ZAKURA_CAP_TEST_RECORDER)
                 .await?;
         let peer_id = hostile.id()?;
 
         hostile
-            .send_frame(ZAKURA_STREAM_GOSSIP, b"start-probe".to_vec())
+            .send_frame(TEST_RECORDER_STREAM, b"start-probe".to_vec())
             .await?;
         wait_for_probe_event(
             &mut events_rx,
@@ -3148,7 +3191,7 @@ mod tests {
         }
 
         let second =
-            HostilePeer::connect_native_with_capabilities(&victim, 23, ZAKURA_CAP_LEGACY_GOSSIP)
+            HostilePeer::connect_native_with_capabilities(&victim, 23, ZAKURA_CAP_TEST_RECORDER)
                 .await?;
         second.shutdown().await;
         hostile.shutdown().await;

@@ -1,5 +1,5 @@
-//! `tx-relay` on a cluster of real v2 nodes, each with the legacy adapter
-//! beside it: the cases the rollout names and the ones review added.
+//! `tx-relay` on a cluster of real v2 nodes: the cases the rollout names and
+//! the ones review added.
 //!
 //! Most cases face a node with a raw peer: a real QUIC connection and
 //! handshake, with `tx-relay`'s two streams opened by hand, so a case can
@@ -40,12 +40,11 @@ use crate::{
     zakura::{
         testkit::{await_until, stream_conformance::RawLayoutPeer, HostilePeer, TEST_NET_TIMEOUT},
         wire_codec::{decode_frame, encode_frame},
-        CloseOutcome, CloseRow, LegacyGossipFrame, SessionStep, TransportEvent, TransportObserver,
-        ZakuraConnId, ZakuraLocalLimits, ZakuraPeerId, ZAKURA_CAP_DISCOVERY,
-        ZAKURA_DISCOVERY_STREAM_VERSION, ZAKURA_SAME_IP_DUPLICATE_EVICT_MIN_AGE,
-        ZAKURA_STREAM_DISCOVERY, ZAKURA_STREAM_GOSSIP,
+        CloseOutcome, CloseRow, SessionStep, TransportEvent, TransportObserver, ZakuraConnId,
+        ZakuraLocalLimits, ZakuraPeerId, ZAKURA_CAP_DISCOVERY, ZAKURA_DISCOVERY_STREAM_VERSION,
+        ZAKURA_SAME_IP_DUPLICATE_EVICT_MIN_AGE, ZAKURA_STREAM_DISCOVERY,
     },
-    BoxError, Config, Request,
+    BoxError, Config,
 };
 
 /// A fault of `row` on the `tx-relay` session's first stream.
@@ -647,11 +646,10 @@ async fn next(rx: &mut mpsc::UnboundedReceiver<Got>) -> Result<TxRelayMessage, B
     }
 }
 
-/// With the adapter running beside `tx-relay` on both nodes, a transaction
-/// still moves on `tx-relay`, and the session is published as live, which
-/// takes the peer's transactions off the adapter.
+/// A transaction moves on `tx-relay` between two nodes, and the session is
+/// published as live.
 #[tokio::test]
-async fn a_transaction_moves_with_the_adapter_on_both_nodes() -> Result<(), BoxError> {
+async fn a_transaction_moves_between_two_relay_nodes() -> Result<(), BoxError> {
     let _guard = zakura_test::init();
     let tx = transaction();
     let id = tx.transaction.id();
@@ -681,10 +679,10 @@ async fn a_transaction_moves_with_the_adapter_on_both_nodes() -> Result<(), BoxE
     Ok(())
 }
 
-/// One side without `tx-relay`: no session opens, the adapter keeps the
-/// peer's transactions, and the connection stays up.
+/// One side without `tx-relay`: no session opens, and the connection stays
+/// up.
 #[tokio::test]
-async fn a_peer_without_tx_relay_keeps_the_adapter() -> Result<(), BoxError> {
+async fn a_peer_without_tx_relay_opens_no_session() -> Result<(), BoxError> {
     let _guard = zakura_test::init();
     let a = RelayNode::spawn(83, Some(TestPool::new(Held::default()))).await?;
     let b = RelayNode::spawn(84, None).await?;
@@ -965,66 +963,8 @@ async fn discovery_keeps_a_tx_relay_connection_while_the_pool_attaches_and_betwe
     Ok(())
 }
 
-/// A peer that restarts on a build without `tx-relay` leaves the live
-/// record when it goes. Its new connection opens no session, and the
-/// adapter carries the transactions it advertises.
-///
-/// The restarted build is a raw peer with the same identity that speaks
-/// only legacy gossip, so the case can make it advertise a transaction.
-#[tokio::test]
-async fn a_peer_that_restarts_without_tx_relay_falls_back_to_the_adapter() -> Result<(), BoxError> {
-    let _guard = zakura_test::init();
-    let mut a = RelayNode::spawn(105, Some(TestPool::new(Held::default()))).await?;
-    let b = RelayNode::spawn(106, Some(TestPool::new(Held::default()))).await?;
-    let sessions = a.sessions.clone().expect("A runs tx-relay");
-    let b_id = peer_id(&b).await?;
-    a.node.connect_native(&b.node, NET).await?;
-    await_until("B is live at A", NET, || sessions.is_live(&b_id)).await?;
-
-    b.node.shutdown().await;
-    drop(b);
-    await_until("B leaves A's record", NET, || !sessions.is_live(&b_id)).await?;
-    let supervisor = a.node.supervisor();
-    tokio::time::timeout(NET, async {
-        while supervisor.registered_ids().await.contains(&b_id) {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .map_err(|_| "B's old connection stays registered")?;
-
-    let restarted = HostilePeer::connect_native(&a.node, 106).await?;
-    assert_eq!(restarted.id()?, b_id);
-    let tx = transaction();
-    restarted
-        .send_raw_frame(
-            ZAKURA_STREAM_GOSSIP,
-            LegacyGossipFrame::AdvertiseTransactionIds(vec![id(&tx)]).encode_frame()?,
-        )
-        .await?;
-    let advertised = tokio::time::timeout(NET, async {
-        while let Some(request) = a.inbound.recv().await {
-            if let Request::AdvertiseTransactionIds(ids, _) = request {
-                return ids.contains(&id(&tx));
-            }
-        }
-        false
-    })
-    .await
-    .map_err(|_| "the adapter never handed on the advert")?;
-    assert!(
-        advertised,
-        "the adapter carries the restarted peer's advert"
-    );
-    assert!(!sessions.is_live(&b_id));
-
-    restarted.shutdown().await;
-    a.node.shutdown().await;
-    Ok(())
-}
-
-/// A peer that connects before the pool attaches keeps the adapter until
-/// it does: its session is not live, and nothing is fetched from it. Once
+/// A peer that connects before the pool attaches waits until it does: its
+/// session is not live, and nothing is fetched from it. Once
 /// the pool attaches, the session goes live and the peer's transaction
 /// moves on `tx-relay`.
 #[tokio::test]

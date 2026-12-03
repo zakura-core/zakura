@@ -1,6 +1,6 @@
 # Spec: `zakura-quic` transport
 
-Status: draft for review, 2026-12-02. Version 0.46.
+Status: draft for review, 2026-12-02. Version 0.47.
 This document is authoritative for the `zakura-quic` crate, its configuration,
 its wire behavior and its `quinn-proto` dependency policy.
 [Decision 0003](../decisions/zakura/0003-zakura-quic-transport.md) records the
@@ -129,10 +129,14 @@ Version 0.45 adds an optional unsent-bytes gate, which keeps at most a low
 watermark of stream data waiting unsent in `quinn-proto`, and resumes writers
 blocked on the send window by priority; it changes CTRL-7, CTRL-40, CTRL-42
 and §16, and §17aq lists each change.
-Version 0.46 replaces the per-connection memory budget with one node-wide
+Version 0.46 drops the legacy gossip and legacy request stream kinds, so the
+default connection cost leaves out their receive shares, and lowers the
+default `peer_memory_budget_bytes` to 16 GiB; it changes CTRL-26, and §17ar
+lists the change.
+Version 0.47 replaces the per-connection memory budget with one node-wide
 memory pool, in which receive credit follows requests and send windows
 follow the congestion window; it changes ADM-12, CTRL-26, CTRL-42, §9.1,
-API-9 and §16, and §17ar lists each change.
+API-9 and §16, and §17as lists each change.
 
 ## 0. Conventions
 
@@ -1255,11 +1259,8 @@ reads as unset, so those nodes also get the small handshake windows.
   - **Startup plan.** At startup the node checks that its fixed terms, its
     reserves and the bulk consumers' floors fit in `B`. Fixed terms are the
     socket datagram queues, incoming buffers, pending handshakes, the header
-    chain, discovery tables, `tx-relay` maps, state reads, the mempool, the
-    decoded legacy compatibility work that the node's one compatibility sink
-    holds (128 MiB), the node-wide allowance for queued compatibility output
-    and outbound compatibility exchanges (128 MiB) and, in `Dual` mode,
-    legacy TCP ingress. State reads are
+    chain, discovery tables, `tx-relay` maps, state reads, the mempool and,
+    in `Dual` mode, legacy TCP ingress. State reads are
     the state's read limit, which the node derives from its read
     concurrency, plus the state's parser allowance. The reserves fund `Control`, `Propagation` and
     `Consensus`. The `Consensus` reserve holds block sync's commit window at
@@ -1267,10 +1268,9 @@ reads as unset, so those nodes also get the small handshake windows.
     byte rule bounds at about 170 MiB, or the 512 MiB semantic window above
     the last checkpoint, whichever is larger. The `Sessions` floor funds 19
     full connections on Mainnet. With the draft values, BPv1 on and
-    `p2p_stack = "zakura"`, Mainnet and Testnet need a host of about 10.6 GiB
-    and Regtest about 10.7 GiB. In `Dual` mode, legacy TCP ingress and one
-    legacy read add 1.2 GiB of fixed terms, and Mainnet needs about
-    12.1 GiB. Below its minimum, the node starts with no shared space and
+    `p2p_stack = "zakura"`, Mainnet, Testnet and Regtest need a host of
+    about 10.3 GiB. In `Dual` mode, legacy TCP ingress and one legacy read
+    add 1.2 GiB of fixed terms, and Mainnet needs about 11.8 GiB. Below its minimum, the node starts with no shared space and
     logs one warning that lists every term and each raised setting that adds
     to them. It refuses only once the draft constants are measured.
   - **BPv1.** BPv1 runs by default on v2 stacks. While it runs, the
@@ -1287,9 +1287,9 @@ reads as unset, so those nodes also get the small handshake windows.
     BPv1 session funds its base `b_bpv1` from `Sessions` when BPv1 admits the
     peer: its unsolicited receive credit, its output gates, its held frames
     and its early records. BPv1 adds 19.0 MiB to a full connection, so a
-    16 GiB Mainnet host funds 50 full connections, not the 78 it funds with
-    `enabled = false`, and the smallest Mainnet host is about 10.6 GiB, not
-    9.9 GiB.
+    16 GiB Mainnet host funds 54 full connections, not the 89 it funds with
+    `enabled = false`, and the smallest Mainnet host is about 10.3 GiB, not
+    9.6 GiB.
   - **Preferred gateways.** A mining node holds up to ten connection places
     above `max_connections` for the mining gateways it ranks highest. While
     places are held, ordinary connections leave one full connection's bases
@@ -3103,9 +3103,25 @@ controller's window are public.
 
 ## 17ar. Changes in version 0.46
 
+Zakura nodes no longer carry legacy gossip or legacy requests over v2
+streams. A node no longer registers stream kinds 2 and 3 or advertises
+capability bit 0, so a default connection negotiates neither kind's receive
+share. Those shares were 2 MiB and 17 MiB, 19,922,944 B in all. A peer that
+opens kind 2 or 3 gets the unknown-stream reset.
+
+Changed:
+
+- **CTRL-26.** An admitted connection holds 135,880,407 B at the defaults on
+  Mainnet and Testnet, and 137,974,017 B on Regtest. The default
+  `peer_memory_budget_bytes` is 16 GiB, Regtest's need for 102 connections
+  (16,489,268,838 B) rounded up to a whole GiB. It funds 108 connections at
+  Mainnet defaults.
+
+## 17as. Changes in version 0.47
+
 `peer_memory_budget_bytes` sized every connection for worst-case windows, so
 an idle peer held as much memory as a busy one, and the budget bounded only
-QUIC flow-control credit. Version 0.46 replaces it with one node-wide
+QUIC flow-control credit. Version 0.47 replaces it with one node-wide
 `[memory]` budget and a lease pool. An idle peer holds only its bases,
 receive credit follows the node's requests, and send windows follow the
 congestion window.

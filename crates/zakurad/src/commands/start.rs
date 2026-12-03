@@ -359,6 +359,54 @@ impl StartCmd {
             .map_err(|error| eyre!("invalid consensus configuration: {error}"))
     }
 
+    /// Refuses the classic pool on a `zakura`-only stack. The classic pool relays
+    /// transactions only through legacy peers, and a `zakura`-only node has none.
+    fn validate_mempool_config(config: &ZakuradConfig) -> Result<(), Report> {
+        if config.mempool.implementation == mempool::config::Implementation::Classic
+            && !config.network.legacy_p2p()
+        {
+            return Err(eyre!(
+                "mempool.implementation = \"classic\" relays transactions only through legacy \
+                 peers, and network.p2p_stack = \"zakura\" has none; set \
+                 mempool.implementation to \"core\" or \"default\", or network.p2p_stack to \
+                 \"dual\""
+            ));
+        }
+        Ok(())
+    }
+
+    /// Says which peers this node cannot exchange transactions with, when it runs P2P v2
+    /// without `tx-relay`. Over P2P v2 only `tx-relay` carries transactions.
+    ///
+    /// The node still starts, because the operator chose the config. `validate_mempool_config`
+    /// refuses the classic pool on a `zakura`-only stack.
+    fn transaction_relay_gap(
+        config: &ZakuradConfig,
+        pool: mempool::config::Implementation,
+    ) -> Option<String> {
+        let network = &config.network;
+        let runs_tx_relay =
+            network.zakura.tx_relay.enabled && pool == mempool::config::Implementation::Core;
+        if !network.v2_p2p() || runs_tx_relay {
+            return None;
+        }
+        let reason = if pool == mempool::config::Implementation::Classic {
+            "mempool.implementation = \"classic\" runs without tx-relay"
+        } else {
+            "network.zakura.tx_relay.enabled = false"
+        };
+        Some(if network.legacy_p2p() {
+            format!(
+                "{reason}, so this node exchanges transactions only with legacy TCP peers; \
+                 its P2P v2 peers get none from it and send it none"
+            )
+        } else {
+            format!(
+                "{reason} on network.p2p_stack = \"zakura\", so this node relays no transactions"
+            )
+        })
+    }
+
     /// Refuses miner mesh settings that cannot work together, and warns when the gateway
     /// would be of no use to other miners.
     ///
@@ -753,6 +801,7 @@ impl StartCmd {
 
         Self::validate_consensus_config(&config)?;
         Self::validate_debug_blocksync_throughput_config(&config)?;
+        Self::validate_mempool_config(&config)?;
         Self::validate_miner_mesh_config(&config)?;
         let mut network_config = Self::network_config_for_start(&config)?;
         config.rpc.validate().map_err(|error| eyre!(error))?;
@@ -1040,7 +1089,7 @@ impl StartCmd {
         let pool_implementation = config.mempool.implementation.resolve(v2_p2p);
         let mut tx_relay = None;
         // The service is registered on the v2 endpoint, which a legacy-only
-        // stack never starts, so a legacy-only core keeps the adapter path.
+        // stack never starts.
         let tx_relay_port = if config.network.zakura.tx_relay.enabled && v2_p2p {
             if pool_implementation == mempool::config::Implementation::Core {
                 let port = mempool::core::TxRelayPort::new();
@@ -1059,6 +1108,9 @@ impl StartCmd {
         } else {
             None
         };
+        if let Some(gap) = Self::transaction_relay_gap(&config, pool_implementation) {
+            warn!("{gap}");
+        }
 
         // BPv1 runs when enabled, which is the default, and headerchain is attached
         // (`Zakura` or `Dual` p2p_stack — strictly absent in `Legacy`, `dual-1`).
@@ -1304,23 +1356,27 @@ impl StartCmd {
             warn!("error setting up the transaction verifier with a handle to the mempool service");
         };
 
-        info!("fully initializing inbound peer request handler");
-        // Fully start the inbound service as soon as possible
-        let setup_data = InboundSetupData {
-            address_book: address_book.clone(),
-            block_download_peer_set: peer_set.clone(),
-            block_verifier: block_verifier_router.clone(),
-            mempool: mempool.clone(),
-            state: state.clone(),
-            latest_chain_tip: latest_chain_tip.clone(),
-            network: config.network.network.clone(),
-            misbehavior,
-        };
-        setup_tx
-            .send(setup_data)
-            .map_err(|_| eyre!("could not send setup data to inbound service"))?;
-        // And give it time to clear its queue
-        tokio::task::yield_now().await;
+        // Only legacy TCP peers send requests to the inbound service. A `zakura`-only node
+        // has none, so the network drops the service and nothing receives its setup data.
+        if config.network.legacy_p2p() {
+            info!("fully initializing inbound peer request handler");
+            // Fully start the inbound service as soon as possible
+            let setup_data = InboundSetupData {
+                address_book: address_book.clone(),
+                block_download_peer_set: peer_set.clone(),
+                block_verifier: block_verifier_router.clone(),
+                mempool: mempool.clone(),
+                state: state.clone(),
+                latest_chain_tip: latest_chain_tip.clone(),
+                network: config.network.network.clone(),
+                misbehavior,
+            };
+            setup_tx
+                .send(setup_data)
+                .map_err(|_| eyre!("could not send setup data to inbound service"))?;
+            // And give it time to clear its queue
+            tokio::task::yield_now().await;
+        }
 
         // Create a channel to send mined blocks to the gossip task
         let submit_block_channel = EarlyMinedBlockChannel::new();
@@ -1459,23 +1515,32 @@ impl StartCmd {
         }
 
         // Start concurrent tasks which don't add load to other tasks
-        info!("spawning block gossip task");
-        let block_gossip_task_handle = spawn_erased(
-            sync::gossip_best_tip_block_hashes(
-                sync_status.clone(),
-                latest_chain_tip.clone(),
-                block_announcements,
-                block_adverts,
-                read_only_state_service.clone(),
-                Some(submit_block_channel.receiver()),
-            )
-            .in_current_span(),
-        );
-        node_tasks.supervise(
-            "chain tip block gossip",
-            block_gossip_task_handle,
-            error_exit_status,
-        );
+        //
+        // Block gossip advertises to legacy TCP peers only; BPv1 and header sync carry new
+        // blocks over v2. A `zakura`-only node has no legacy peers, so it runs no gossip task.
+        // It drops the state's announcement feed and the mined-block channel, so neither
+        // queues events, and a submission withdraws its early relay at once.
+        if config.network.legacy_p2p() {
+            info!("spawning block gossip task");
+            let block_gossip_task_handle = spawn_erased(
+                sync::gossip_best_tip_block_hashes(
+                    sync_status.clone(),
+                    latest_chain_tip.clone(),
+                    block_announcements,
+                    block_adverts,
+                    read_only_state_service.clone(),
+                    Some(submit_block_channel.receiver()),
+                )
+                .in_current_span(),
+            );
+            node_tasks.supervise(
+                "chain tip block gossip",
+                block_gossip_task_handle,
+                error_exit_status,
+            );
+        } else {
+            drop((block_announcements, block_adverts, submit_block_channel));
+        }
 
         // The pool core decides and announces in its own tasks, so it runs
         // them in the queue checker's and the gossip task's places.
@@ -1593,14 +1658,17 @@ impl StartCmd {
         info!("spawning syncer task");
         // Commit the bundled genesis block directly on Mainnet, the default Testnet, and
         // Regtest, so a fresh node never asks a peer for genesis. A configured network
-        // with its own genesis hash has no bundled block, so the syncer still fetches it.
+        // with its own genesis hash has no bundled block, so the syncer still fetches it
+        // from legacy TCP peers. A node without one, such as a `zakura`-only node, needs
+        // `submitblock`.
         // On Regtest, the syncer then runs normally so that multi-hop block propagation
         // works: gossiped blocks that arrive out of order (e.g. only the latest tip hash
         // was gossiped) will be recovered by the syncer using block locators within
         // REGTEST_SYNC_RESTART_DELAY (2 seconds).
         //
         // `debug_skip_regtest_genesis_self_seed` opts a Regtest node out of this shortcut
-        // so it downloads genesis from a peer instead, exercising the genesis-fetch path.
+        // so it downloads genesis from a legacy TCP peer instead, exercising the
+        // genesis-fetch path.
         let skip_bundled_genesis = is_regtest && config.sync.debug_skip_regtest_genesis_self_seed;
         if let Some(genesis_block) =
             bundled_genesis_block(&config.network.network).filter(|_| !skip_bundled_genesis)
@@ -1624,13 +1692,14 @@ impl StartCmd {
         }
         let syncer_task_handle = if use_zakura_block_sync(&config.network) {
             info!(
-                "legacy-compatible genesis fetch will complete before Zakura block sync takes \
+                "genesis bootstrap will complete before Zakura block sync takes \
                  ownership at height 1"
             );
             // Only dual-stack nodes (Zakura + legacy peers) fall back to legacy ChainSync on a
             // Zakura stall; a Zakura-only node has no legacy peers to drive body sync. The
-            // fallback resumes legacy ChainSync as the body-sync driver while the Zakura
-            // reactors stay alive as a serving/advertising bridge for zakura-only peers.
+            // fallback resumes legacy ChainSync over legacy TCP peers only, so it helps only
+            // when this node has TCP peers that do not upgrade to P2P v2. The Zakura reactors
+            // stay alive meanwhile and keep serving v2 peers.
             let legacy_fallback = config.network.v2_p2p() && config.network.legacy_p2p();
             spawn_erased(
                 syncer
@@ -2017,6 +2086,7 @@ impl StartCmd {
 
         Self::validate_consensus_config(&config).map_err(config_error)?;
         Self::validate_debug_blocksync_throughput_config(&config).map_err(config_error)?;
+        Self::validate_mempool_config(&config).map_err(config_error)?;
         Self::validate_miner_mesh_config(&config).map_err(config_error)?;
         config.rpc.validate().map_err(config_error)?;
 

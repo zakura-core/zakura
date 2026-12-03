@@ -19,15 +19,6 @@
 //! - An [`OwnerGuard`] counts one handshake or stream in one [`OwnerPhase`], so
 //!   a reader of [`OwnerLedger`] sees setup, installed, and retiring owners
 //!   together across reconnects.
-//! - A [`CompatResponseGrant`] funds one outbound compatibility exchange from
-//!   its connection's exchange gate. The requester holds it from before it
-//!   opens the stream until its decoder finishes, so a response's frames and
-//!   reassembly copies never wait on the gates of the connection's stream kinds.
-//!   The grant can outlive its connection, but not its requester's client slot.
-//! - Compatibility frames (legacy gossip and legacy request output, and
-//!   outbound compatibility exchanges) also take each grant from a node-wide
-//!   allowance ([`COMPAT_NODE_BYTES`]), so their total doesn't grow with the
-//!   connection count. A full allowance delays or drops compatibility traffic.
 //!
 //! One connection's QUIC receive window is the handshake share plus the
 //! receive share of every kind it negotiated. Unread QUIC bytes and held raw
@@ -60,64 +51,30 @@ use zakura_rt::{
 
 use crate::zakura::{
     regulation::{OutputByteBudget, OutputGrant, WeakOutputByteBudget},
-    ReactorBudget, ReceiveBudget, Stream, FRAME_HEADER_BYTES, ZAKURA_CAP_LEGACY_GOSSIP,
+    ReactorBudget, ReceiveBudget, Stream, FRAME_HEADER_BYTES,
 };
 use zakura_chain::serialization::MAX_PROTOCOL_MESSAGE_LEN;
 
-/// The most response frame bytes one compatibility exchange may retain, on either
-/// side.
+/// The most response frame bytes one request-response exchange may retain.
 ///
-/// A request can name up to `MAX_TX_INV_IN_SENT_MESSAGE` hashes. Without this cap,
-/// `encode_response` would retain a whole multi-frame response before its first write,
-/// and a hostile responder could fill a requester with tens of GiB of accepted frames
-/// before any decode. The local service emits far less, because `zakurad` caps
-/// `getdata` at about 1 MiB, so an honest peer never exceeds it.
-pub(crate) const COMPAT_RESPONSE_MAX_AGGREGATE_BYTES: usize = 8 * MAX_PROTOCOL_MESSAGE_LEN;
+/// Without this cap, `encode_response` would retain a whole multi-frame response before
+/// its first write, and a hostile responder could fill a requester with accepted frames
+/// before any decode. No production service uses the request-response mode.
+pub(crate) const RESPONSE_MAX_AGGREGATE_BYTES: usize = 8 * MAX_PROTOCOL_MESSAGE_LEN;
 
-/// The most bytes one compatibility exchange may charge: its whole serialized
-/// response plus two item-sized working buffers for chunk reassembly.
+/// One legacy TCP connection's ingress: the decoder holds at most one incomplete
+/// message of `MAX_INCOMPLETE_MESSAGE_BYTES`, a header and a protocol-maximum body.
 ///
-/// The charge lasts until the requester hands the decoded response to its caller.
-/// Completed inventory items replace their chunks. This conservative charge
-/// counts serialized bytes, so decoded payloads are outside it.
-pub(crate) const COMPAT_EXCHANGE_MAX_BYTES: u64 =
-    (COMPAT_RESPONSE_MAX_AGGREGATE_BYTES + 2 * MAX_PROTOCOL_MESSAGE_LEN) as u64;
-
-/// The outbound compatibility exchanges one connection may hold: one exchange
-/// at [`COMPAT_EXCHANGE_MAX_BYTES`].
-///
-/// A connection's serving loop runs one exchange at a time, so one exchange is
-/// on the wire while earlier ones finish decoding. A one-object exchange at the
-/// protocol's message limit charges three message lengths, so a connection can
-/// decode two of those while it fetches a third. A request writes its one frame
-/// straight to its stream, so the exchange queues no output.
-///
-/// A grant can outlive its connection while its requester decodes, so a
-/// replacement connection's gate runs beside it. The node bound therefore comes
-/// from the compatibility client's concurrent requests, which each hold at most
-/// one grant, not from the connection count.
-pub const COMPAT_EXCHANGE_BUDGET: ReactorBudget = ReactorBudget {
-    receive: ReceiveBudget::unsolicited_only(COMPAT_EXCHANGE_MAX_BYTES),
+/// TCP is not a Zakura stream kind, so this budget never enters
+/// [`ReactorShares`]. [`crate::config::Config::tcp_ingress_bound_bytes`] multiplies
+/// it by the TCP connection limit. TCP output is outside this budget.
+pub const TCP_INGRESS_BUDGET: ReactorBudget = ReactorBudget {
+    // Widening usize to u64 is lossless on supported targets.
+    receive: ReceiveBudget::unsolicited_only(
+        crate::protocol::external::MAX_INCOMPLETE_MESSAGE_BYTES as u64,
+    ),
     output: 0,
 };
-
-/// The queued legacy gossip and legacy request output that the whole node may
-/// hold, over every connection: about three maximal responses.
-pub(crate) const COMPAT_NODE_OUTPUT_BYTES: u64 = 64 * 1024 * 1024;
-
-/// The outbound compatibility exchange bytes that the whole node may hold, over
-/// every connection: three exchanges at [`COMPAT_EXCHANGE_MAX_BYTES`], or ten
-/// single-object fetches.
-///
-/// It is separate from [`COMPAT_NODE_OUTPUT_BYTES`] so this node's exchanges,
-/// which wait on peers' answers, never hold the output its own answers need.
-/// Two nodes fetching from each other therefore can't stall each other until a
-/// timeout.
-pub(crate) const COMPAT_NODE_EXCHANGE_BYTES: u64 = 64 * 1024 * 1024;
-
-/// The compatibility frame bytes the whole node may hold, which the memory
-/// plan counts as one fixed term.
-pub(crate) const COMPAT_NODE_BYTES: u64 = COMPAT_NODE_OUTPUT_BYTES + COMPAT_NODE_EXCHANGE_BYTES;
 
 #[cfg(test)]
 mod tests;
@@ -204,14 +161,6 @@ pub(crate) struct TransportLimits {
     pub(crate) control_receive_bytes: u64,
     /// The shares of one connection that negotiated every registered kind.
     pub(crate) connection_shares: ReactorBudget,
-    /// The part of `connection_shares.output` that the compatibility kinds
-    /// hold, which [`COMPAT_NODE_OUTPUT_BYTES`] also bounds across the node.
-    pub(crate) compat_output: u64,
-    /// The outbound compatibility exchange bytes the node's client could hold:
-    /// [`COMPAT_EXCHANGE_BUDGET`]'s receive share per concurrent request of its
-    /// compatibility client on a node that registers the legacy request kind, and
-    /// zero otherwise. [`COMPAT_NODE_EXCHANGE_BYTES`] also bounds it.
-    pub(crate) compat_exchange_bytes: u64,
     /// The QUIC send window of one admitted connection.
     pub(crate) send_window: u64,
     /// The QUIC send window of one pending handshake connection.
@@ -238,8 +187,6 @@ pub(crate) struct ResourceEnvelope {
     pub(crate) connection_output_bytes: u64,
     /// Queued unguarded frame bytes that the node may retain.
     pub(crate) node_output_bytes: u64,
-    /// Outbound compatibility exchange bytes that the node may retain.
-    pub(crate) compat_response_bytes: u64,
     /// Request-stream executions that open streams allow at once across the node.
     pub(crate) request_executions: usize,
     /// The QUIC windows of every live connection, in bytes.
@@ -250,10 +197,8 @@ impl ResourceEnvelope {
     /// Bounds for a node with these transport limits.
     ///
     /// A connection's budgets are the sums of its kinds' shares, and the node's
-    /// are the connections' sums, except compatibility frames: the node-wide
-    /// allowances cap their output, and the limits give the exchange bytes for
-    /// the whole node. Admitted connections hold the full window, and pending
-    /// handshakes hold the handshake window.
+    /// are the connections' sums. Admitted connections hold the full
+    /// window, and pending handshakes hold the handshake window.
     pub(crate) fn new(limits: TransportLimits) -> Self {
         let connections = limits.max_connections.max(1);
         // Widening usize to u64 or u128 is lossless on supported targets.
@@ -266,13 +211,10 @@ impl ResourceEnvelope {
                 + u128::from(limits.send_window);
         let handshake_window =
             u128::from(limits.control_receive_bytes) + u128::from(limits.handshake_send_window);
-        let compat_output = node_bytes(limits.compat_output).min(COMPAT_NODE_OUTPUT_BYTES);
         Self {
             connection_raw_bytes: receive_total,
             connection_output_bytes: shares.output,
-            node_output_bytes: node_bytes(shares.output.saturating_sub(limits.compat_output))
-                .saturating_add(compat_output),
-            compat_response_bytes: limits.compat_exchange_bytes.min(COMPAT_NODE_EXCHANGE_BYTES),
+            node_output_bytes: node_bytes(shares.output),
             request_executions: connections.saturating_mul(usize::from(limits.max_open_streams)),
             transport_credit_bytes: connections as u128 * admitted_window
                 + limits.max_pending_handshakes as u128 * handshake_window,
@@ -280,18 +222,16 @@ impl ResourceEnvelope {
     }
 
     /// The most frame bytes these bounds allow this module's owners to retain
-    /// outside QUIC receive credit: unguarded output gates and compatibility
-    /// exchange gates.
+    /// outside QUIC receive credit: the kinds' output gates.
     ///
     /// Held raw frames sit inside [`Self::transport_credit_bytes`] via API-10
     /// `CreditHold`, so they are counted once there.
     pub(crate) fn retained_frame_bytes(&self) -> u128 {
-        u128::from(self.node_output_bytes) + u128::from(self.compat_response_bytes)
+        u128::from(self.node_output_bytes)
     }
 
-    /// The most transport memory these bounds allow: unguarded retained output
-    /// and compatibility exchange frames, plus the QUIC credit windows that also
-    /// cover held raw frames.
+    /// The most transport memory these bounds allow: unguarded retained output,
+    /// plus the QUIC credit windows that also cover held raw frames.
     pub(crate) fn transport_memory_bytes(&self) -> u128 {
         self.retained_frame_bytes() + self.transport_credit_bytes
     }
@@ -373,10 +313,6 @@ pub(crate) struct NodeResources {
     owners: OwnerLedger,
     /// Every connection's gates since the last usage report, for the report.
     live: Arc<Mutex<Vec<LiveConnection>>>,
-    /// The node-wide allowance of the compatibility kinds' output gates.
-    compat_output: OutputByteBudget,
-    /// The node-wide allowance of the compatibility exchange gates.
-    compat_exchanges: OutputByteBudget,
 }
 
 impl NodeResources {
@@ -402,8 +338,6 @@ impl NodeResources {
             kinds: kinds.into(),
             owners: OwnerLedger::default(),
             live: Arc::default(),
-            compat_output: byte_budget(COMPAT_NODE_OUTPUT_BYTES),
-            compat_exchanges: byte_budget(COMPAT_NODE_EXCHANGE_BYTES),
         }
     }
 
@@ -426,14 +360,9 @@ impl NodeResources {
                 ..KindUsage::default()
             })
             .collect();
-        let mut compat_response_bytes = 0;
         let mut live = self.live.lock().expect("no usage report panics");
         live.retain(|connection| {
             let mut alive = false;
-            if let Some(compat) = connection.compat_exchanges.upgrade() {
-                compat_response_bytes += compat.granted();
-                alive = true;
-            }
             for (kind, raw, output) in &connection.gates {
                 let Some(usage) = kinds.iter_mut().find(|usage| usage.kind == *kind) else {
                     continue;
@@ -455,7 +384,6 @@ impl NodeResources {
         NodeUsage {
             owners: self.owners.counts(),
             kinds,
-            compat_response_bytes,
         }
     }
 
@@ -480,23 +408,14 @@ impl NodeResources {
     }
 
     /// Fresh gates for a connection that negotiated `capabilities`, one pair
-    /// per kind it may carry. The compatibility kinds' output gates and the
-    /// exchange gate also take from the node's compatibility allowances.
+    /// per kind it may carry.
     pub(crate) fn connection(&self, capabilities: u64) -> ConnectionResources {
         let gates: Vec<_> = self
             .kinds
             .iter()
             .filter(|(_, kind_capabilities, _)| capabilities & kind_capabilities != 0)
-            .map(|(kind, kind_capabilities, _)| {
-                let mut gates = KindGates::new(self.shares.share(*kind));
-                if kind_capabilities & ZAKURA_CAP_LEGACY_GOSSIP != 0 {
-                    gates.output.node = Some(self.compat_output.clone());
-                }
-                (*kind, gates)
-            })
+            .map(|(kind, ..)| (*kind, KindGates::new(self.shares.share(*kind))))
             .collect();
-        let mut compat_exchanges = FrameGate::new(COMPAT_EXCHANGE_BUDGET.receive_total());
-        compat_exchanges.node = Some(self.compat_exchanges.clone());
         self.live
             .lock()
             .expect("no usage report panics")
@@ -511,7 +430,6 @@ impl NodeResources {
                         )
                     })
                     .collect(),
-                compat_exchanges: compat_exchanges.budget.downgrade(),
             });
         ConnectionResources {
             owners: self.owners.clone(),
@@ -524,7 +442,6 @@ impl NodeResources {
                 .shares
                 .base_receive_window(gates.iter().map(|(kind, _)| *kind)),
             gates: gates.into(),
-            compat_exchanges,
         }
     }
 }
@@ -535,7 +452,6 @@ impl NodeResources {
 struct LiveConnection {
     /// Each kind's raw and output gate.
     gates: Vec<(u16, WeakOutputByteBudget, WeakOutputByteBudget)>,
-    compat_exchanges: WeakOutputByteBudget,
 }
 
 /// One kind's gates on one connection.
@@ -570,8 +486,6 @@ pub(crate) struct ConnectionResources {
     gates: Arc<[(u16, KindGates)]>,
     receive_window: u64,
     base_receive_window: u64,
-    /// Funds this connection's outbound compatibility exchanges.
-    compat_exchanges: FrameGate,
 }
 
 impl ConnectionResources {
@@ -634,41 +548,6 @@ impl ConnectionResources {
             owner,
         })
     }
-
-    /// Fund one outbound compatibility exchange of at most `bytes` from this
-    /// connection's exchange gate and the node's exchange allowance. Cancelling
-    /// the wait takes nothing.
-    ///
-    /// The exchange counts as an installed stream until its grant drops. A response
-    /// cannot wait for bytes that it already holds, because this single grant covers
-    /// the whole response before the stream opens. An exchange above the gate takes
-    /// the whole gate, so it waits for the connection's earlier exchanges to finish
-    /// decoding.
-    pub(crate) async fn admit_compat_response(&self, bytes: u64) -> CompatResponseGrant {
-        CompatResponseGrant {
-            _bytes: self.compat_exchanges.admit(bytes).await,
-            _owner: self.owners.enter(OwnerPhase::Installed),
-        }
-    }
-
-    /// The budget of this connection's compatibility exchange gate.
-    #[cfg(test)]
-    pub(crate) fn compat_exchanges(&self) -> &OutputByteBudget {
-        &self.compat_exchanges.budget
-    }
-}
-
-/// The funding of one outbound compatibility exchange. Dropping it returns the
-/// exchange's bytes and ends its owner count.
-///
-/// The connection's exchange ends when its requester gives up, and the requester
-/// drops the grant once it decodes, so each grant lives within one request of the
-/// compatibility client, even after its connection closes.
-#[derive(Debug)]
-#[must_use = "dropping a compatibility grant releases its capacity"]
-pub(crate) struct CompatResponseGrant {
-    _bytes: FrameGrant,
-    _owner: OwnerGuard,
 }
 
 /// One stream's admission gates and its place in the owner count.
@@ -701,7 +580,6 @@ impl ConnectionResources {
                 .collect(),
             receive_window: u64::MAX,
             base_receive_window: u64::MAX,
-            compat_exchanges: FrameGate::new(COMPAT_EXCHANGE_BUDGET.receive_total()),
         }
     }
 }
@@ -710,7 +588,7 @@ impl ConnectionResources {
 impl FrameGate {
     /// A gate over `budget`, for tests that read the budget.
     pub(crate) fn over(budget: OutputByteBudget) -> Self {
-        Self { budget, node: None }
+        Self { budget }
     }
 }
 
@@ -729,8 +607,6 @@ impl StreamResources {
 #[derive(Clone, Debug)]
 pub(crate) struct FrameGate {
     budget: OutputByteBudget,
-    /// A node-wide allowance that each grant also takes its charge from.
-    node: Option<OutputByteBudget>,
 }
 
 impl FrameGate {
@@ -738,53 +614,34 @@ impl FrameGate {
     fn new(bytes: u64) -> Self {
         Self {
             budget: byte_budget(bytes),
-            node: None,
         }
     }
 
     /// The bytes this gate can grant at once.
     pub(crate) fn capacity(&self) -> u64 {
-        self.node
-            .as_ref()
-            .map_or(u64::MAX, OutputByteBudget::capacity)
-            .min(self.budget.capacity())
-    }
-
-    /// The charge of a frame of `bytes`: the frame, or the whole gate if the
-    /// frame is larger.
-    fn charge(&self, bytes: u64) -> u32 {
-        self.budget.clamp(bytes.min(self.capacity()))
+        self.budget.capacity()
     }
 
     /// Admit a frame of `bytes` without waiting, if the gate has room.
     pub(crate) fn try_admit(&self, bytes: u64) -> Option<FrameGrant> {
-        let charge = self.charge(bytes);
-        let granted = self.budget.try_grant(charge)?;
-        let node = match &self.node {
-            Some(node) => Some(node.try_grant(charge)?),
-            None => None,
-        };
-        Some(FrameGrant::new(granted, node, charge, Duration::ZERO))
+        let charge = self.budget.clamp(bytes);
+        self.budget
+            .try_grant(charge)
+            .map(|grant| FrameGrant::new(grant, charge, Duration::ZERO))
     }
 
     /// Wait for room for a frame of `bytes`. Cancelling the wait takes nothing.
     ///
     /// A frame above the gate takes the whole gate, so it waits for every
-    /// other frame of its kind instead of waiting forever. A gate with a node
-    /// allowance takes its own share first, so one connection waits on the
-    /// node with at most one grant.
+    /// other frame of its kind instead of waiting forever.
     pub(crate) async fn admit(&self, bytes: u64) -> FrameGrant {
         if let Some(grant) = self.try_admit(bytes) {
             return grant;
         }
         let started = Instant::now();
-        let charge = self.charge(bytes);
-        let granted = self.budget.grant(charge).await;
-        let node = match &self.node {
-            Some(node) => Some(node.grant(charge).await),
-            None => None,
-        };
-        FrameGrant::new(granted, node, charge, started.elapsed())
+        let charge = self.budget.clamp(bytes);
+        let grant = self.budget.grant(charge).await;
+        FrameGrant::new(grant, charge, started.elapsed())
     }
 }
 
@@ -802,18 +659,15 @@ pub(crate) struct FrameGrant {
     /// Field order is drop order: the credit returns first.
     credit: Option<CreditHold>,
     granted: OutputGrant,
-    /// The same charge, from the gate's node-wide allowance.
-    node: Option<OutputGrant>,
     charge: u32,
     waited: Duration,
 }
 
 impl FrameGrant {
-    fn new(granted: OutputGrant, node: Option<OutputGrant>, bytes: u32, waited: Duration) -> Self {
+    fn new(charge: OutputGrant, bytes: u32, waited: Duration) -> Self {
         Self {
             credit: None,
-            granted,
-            node,
+            granted: charge,
             charge: bytes,
             waited,
         }
@@ -828,9 +682,6 @@ impl FrameGrant {
     /// A smaller grant stays as it is.
     pub(crate) fn shrink_to(&mut self, bytes: u64) {
         self.granted.shrink_to(bytes);
-        if let Some(node) = &mut self.node {
-            node.shrink_to(bytes);
-        }
         self.charge = self.charge.min(u32::try_from(bytes).unwrap_or(u32::MAX));
     }
 
@@ -906,8 +757,7 @@ impl OwnerCounts {
 pub(crate) struct OwnerBound {
     /// Control handshakes, which each hold a pending-handshake permit.
     pub(crate) handshakes: usize,
-    /// Stream owners: each connection's stream permits, plus its one outbound
-    /// compatibility exchange.
+    /// Stream owners: each connection's stream permits.
     pub(crate) streams: usize,
 }
 
@@ -920,7 +770,7 @@ impl OwnerBound {
     ) -> Option<Self> {
         Some(Self {
             handshakes: max_pending_handshakes,
-            streams: max_connections.checked_mul(usize::from(max_open_streams) + 1)?,
+            streams: max_connections.checked_mul(usize::from(max_open_streams))?,
         })
     }
 
@@ -939,8 +789,6 @@ pub(crate) struct NodeUsage {
     pub(crate) owners: OwnerCounts,
     /// Each registered kind's gates, summed over every live connection.
     pub(crate) kinds: Vec<KindUsage>,
-    /// Bytes the outbound compatibility exchanges hold, over every connection.
-    pub(crate) compat_response_bytes: u64,
 }
 
 impl NodeUsage {
@@ -959,9 +807,6 @@ impl NodeUsage {
     /// Set the held and bound gauges of every kind.
     #[cfg_attr(zakura_sim, allow(dead_code))]
     pub(crate) fn record(&self) {
-        let compat = self.compat_response_bytes;
-        // Byte counts stay far below 2^53, so f64 represents them exactly.
-        metrics::gauge!("zakura.p2p.compat_exchange.held_bytes").set(compat as f64);
         for kind in &self.kinds {
             let label = kind.kind.to_string();
             for (gate, held, bound) in [

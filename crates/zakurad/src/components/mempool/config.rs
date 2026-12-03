@@ -58,7 +58,11 @@ pub struct Config {
     /// `default` is the node's choice. In this release that is `core` when the
     /// P2P stack runs v2 (`dual` or `zakura`), and `classic` on a legacy-only
     /// stack. What `default` means can change in a later release. `classic`
-    /// is the pool nodes have run so far, and setting it is the rollback.
+    /// is the pool nodes have run so far, and setting it is the rollback on a
+    /// `legacy` or `dual` stack. The classic pool relays transactions only
+    /// through legacy TCP peers, because it runs without `tx-relay`. So a
+    /// `dual` node with `classic` exchanges no transactions with its P2P v2
+    /// peers, and warns at startup. A `zakura` stack refuses `classic`.
     /// `core` runs the pool core on any stack.
     pub implementation: Implementation,
 }
@@ -70,7 +74,8 @@ pub enum Implementation {
     /// The node's choice for this release.
     #[default]
     Default,
-    /// The pool nodes have run so far.
+    /// The pool nodes have run so far. It relays transactions only through
+    /// legacy TCP peers.
     Classic,
     /// The pool core.
     Core,

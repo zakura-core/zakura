@@ -115,6 +115,11 @@ async fn native_invalid_body(tampered: bool) {
     let endpoint = receiver.endpoint.as_ref().unwrap().clone();
     let dial_endpoint = endpoint.clone();
     let addr = supplier.node_addr().await;
+    let supplier_ip = addr
+        .direct
+        .first()
+        .expect("a spawned test node listens on a direct address")
+        .ip();
     let limits = supplier.limits().clone();
     let dial = tokio::spawn(async move { dial_endpoint.dial(addr, &limits).await });
     let mut peers = endpoint.supervisor().subscribe();
@@ -167,7 +172,10 @@ async fn native_invalid_body(tampered: bool) {
         dial.abort();
     }
     assert_eq!(receiver.tip.best_tip_height(), Some(Height(0)));
-    assert!(!receiver.bans.is_banned(receiver.p2p.ip()));
+    assert!(
+        !receiver.bans.is_banned(supplier_ip),
+        "a native body fault never bans the supplier's IP"
+    );
     supplier.shutdown().await;
     endpoint.shutdown().await;
 }

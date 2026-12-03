@@ -208,10 +208,6 @@ pub const SERVICE_ID_HEADER_SYNC: &str = "zakura.header_sync.v2";
 pub const SERVICE_ID_HEADER_SYNC_RETIRED: &str = "zakura.header_sync.v1";
 /// Native block-sync service id.
 pub const SERVICE_ID_BLOCK_SYNC: &str = "zakura.block_sync.v1";
-/// Native legacy gossip service id.
-pub const SERVICE_ID_LEGACY_GOSSIP: &str = "zakura.legacy_gossip.v1";
-/// Native legacy requests service id.
-pub const SERVICE_ID_LEGACY_REQUESTS: &str = "zakura.legacy_requests.v1";
 /// Native service discovery service id.
 pub const SERVICE_ID_SERVICE_DISCOVERY: &str = "zakura.service_discovery.v1";
 /// Retired header-sync summary tag, bound to [`SERVICE_ID_HEADER_SYNC_RETIRED`].
@@ -282,18 +278,6 @@ impl ZakuraServiceId {
     pub fn block_sync() -> Self {
         Self::new(SERVICE_ID_BLOCK_SYNC)
             .expect("built-in Zakura block-sync service id is non-empty bounded ASCII")
-    }
-
-    /// Returns the native legacy gossip service id.
-    pub fn legacy_gossip() -> Self {
-        Self::new(SERVICE_ID_LEGACY_GOSSIP)
-            .expect("built-in Zakura legacy gossip service id is non-empty bounded ASCII")
-    }
-
-    /// Returns the native legacy requests service id.
-    pub fn legacy_requests() -> Self {
-        Self::new(SERVICE_ID_LEGACY_REQUESTS)
-            .expect("built-in Zakura legacy requests service id is non-empty bounded ASCII")
     }
 
     /// Returns the native service discovery service id.
@@ -4949,8 +4933,8 @@ mod tests {
             ],
             services: vec![
                 ZakuraServiceId::discovery(),
-                ZakuraServiceId::legacy_gossip(),
-                ZakuraServiceId::legacy_requests(),
+                ZakuraServiceId::header_sync(),
+                ZakuraServiceId::block_sync(),
             ],
             zakura_protocol_min: crate::zakura::ZAKURA_PROTOCOL_VERSION_CURRENT,
             zakura_protocol_max: crate::zakura::ZAKURA_PROTOCOL_VERSION_CURRENT,
@@ -8564,7 +8548,7 @@ mod tests {
                 secret,
                 vec![test_addr(42)],
                 vec![
-                    ZakuraServiceId::legacy_requests(),
+                    ZakuraServiceId::service_discovery(),
                     ZakuraServiceId::discovery(),
                 ],
             ),
@@ -8581,7 +8565,7 @@ mod tests {
             record.body.services,
             vec![
                 ZakuraServiceId::discovery(),
-                ZakuraServiceId::legacy_requests()
+                ZakuraServiceId::service_discovery()
             ]
         );
         record.verify(&context()).expect("self-record verifies");
@@ -10823,7 +10807,7 @@ mod tests {
         let matching = runtime_record_with(1, wanted.clone(), test_addr(1));
         let excluded = runtime_record_with(2, wanted.clone(), test_addr(2));
         let excluded_id = excluded.body.node_id();
-        let other = runtime_record_with(3, ZakuraServiceId::legacy_gossip(), test_addr(3));
+        let other = runtime_record_with(3, ZakuraServiceId::header_sync(), test_addr(3));
         for record in [matching.clone(), excluded, other] {
             import_hello_record(&handle, record).await;
         }

@@ -741,7 +741,6 @@ impl RegtestNet {
         self.next_filler_seed += 1;
         let filler = ZakuraTestNode::builder(seed)
             .handshake_network(self.network.clone())
-            .service_from_supervisor(serve_nothing)
             .spawn()
             .await
             .map_err(|error| eyre!("filler {seed} could not start: {error}"))?;
@@ -1018,25 +1017,6 @@ fn named_gateway(block: &Block) -> Option<GatewayId> {
     let coinbase = block.transactions.first()?;
     MinerMeshCommitment::from_coinbase_outputs(coinbase.outputs())
         .map(|marker| *marker.gateway_id().as_bytes())
-}
-
-/// A filler's answer to every request: nothing, as a node with no blocks or
-/// transactions answers.
-///
-/// Without a service that answers requests, the filler's own v2 stack closes
-/// the connection the first time the child sends it one.
-#[cfg(feature = "prometheus")]
-fn serve_nothing(
-    supervisor: zakura_network::zakura::ZakuraSupervisorHandle,
-) -> Arc<dyn zakura_network::zakura::Service> {
-    use std::future;
-    use tower::{service_fn, BoxError};
-    use zakura_network::{self as zn, zakura::LegacyGossipSink};
-
-    Arc::new(LegacyGossipSink::spawn(
-        service_fn(|_request: zn::Request| future::ready(Ok::<_, BoxError>(zn::Response::Nil))),
-        supervisor,
-    ))
 }
 
 /// Sets what makes a test config a node of this net with `spec`.

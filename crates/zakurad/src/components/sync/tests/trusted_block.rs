@@ -103,7 +103,6 @@ struct Node {
     advertisements: mpsc::UnboundedReceiver<zakura_chain::block::Hash>,
     pushed_blocks: mpsc::UnboundedReceiver<Vec<u8>>,
     state: State,
-    verifier: Verifier,
     tip: zakura_state::LatestChainTip,
     pending: PendingBlockRegistry,
     bans: zakura_network::MisbehaviorReporter,
@@ -535,7 +534,6 @@ impl Node {
             advertisements,
             pushed_blocks,
             state,
-            verifier: gated,
             tip,
             pending,
             bans,
@@ -1020,87 +1018,6 @@ async fn recommended_sequence(separate_validator: bool, faulty: bool) {
 #[tokio::test(flavor = "multi_thread")]
 async fn trusted_relay_after_gbt_validation() {
     recommended_sequence(false, false).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn faulty_trusted_block_over_v2_compatibility_is_rejected_without_legacy_ip_ban() {
-    let _init = zakura_test::init();
-    let mut relay = Node::with_stack(None, P2pStack::Dual, PeerServices::NODE_NETWORK).await;
-    let mut receiver = Node::with_stack(None, P2pStack::Dual, PeerServices::NODE_NETWORK).await;
-    let relay_endpoint = relay.endpoint.as_ref().unwrap();
-    let receiver_endpoint = receiver.endpoint.as_ref().unwrap();
-    let dial = relay_endpoint.spawn_native_dial(receiver_endpoint.node_addr().await);
-    relay.connected().await;
-    receiver.connected().await;
-    let valid = relay.template().await;
-    let invalid = faulty_body(&valid);
-    relay.gate.hold();
-    let submission = tokio::spawn(submit(
-        relay.rpc,
-        relay.auth.clone(),
-        invalid.zcash_serialize_to_vec().unwrap(),
-        true,
-    ));
-    relay.gate.entered().await;
-    let peer_id = timeout(Duration::from_secs(20), async {
-        loop {
-            if let Some(id) = receiver_endpoint
-                .supervisor()
-                .registered_ids()
-                .await
-                .first()
-            {
-                break id.clone();
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    // Production ignores compatibility advertisements: native sync owns automatic
-    // downloads. An explicit compatibility request still serves the pending body.
-    let response = timeout(
-        Duration::from_secs(20),
-        receiver.peers.clone().oneshot(Request::BlocksByHashFrom {
-            hashes: [invalid.hash()].into_iter().collect(),
-            source: zakura_network::PeerSource::Zakura(peer_id),
-        }),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    let Response::Blocks(blocks) = response else {
-        panic!("expected block response")
-    };
-    let zakura_network::InventoryResponse::Available((fetched, _)) = &blocks[0] else {
-        panic!("pending body must be available")
-    };
-    assert_eq!(
-        fetched.zcash_serialize_to_vec().unwrap(),
-        invalid.zcash_serialize_to_vec().unwrap()
-    );
-    assert!(receiver
-        .verifier
-        .clone()
-        .oneshot(VerifyRequest::Commit(fetched.clone().into_block()))
-        .await
-        .is_err());
-    let verified = timeout(Duration::from_secs(20), receiver.gate.finished.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(verified, (invalid.hash(), false));
-    assert!(!receiver.bans.is_banned(relay.p2p.ip()));
-    assert_eq!(
-        receiver_endpoint.supervisor().registered_ids().await.len(),
-        1
-    );
-    assert_eq!(receiver.tip.best_tip_height(), Some(Height(0)));
-    relay.gate.release();
-    assert_eq!(submission.await.unwrap(), "rejected");
-    relay_endpoint.shutdown().await;
-    receiver_endpoint.shutdown().await;
-    dial.abort();
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -60,8 +60,6 @@ fn limits() -> TransportLimits {
             receive: ReceiveBudget::unsolicited_only(3 * WINDOW),
             output: 3 * WINDOW,
         },
-        compat_output: 0,
-        compat_exchange_bytes: 0,
         send_window: WINDOW,
         handshake_send_window: WINDOW,
         max_connections: MAX_CONNECTIONS,
@@ -159,8 +157,6 @@ fn the_default_envelope_sums_the_reactor_shares() {
     let limits = ZakuraLocalLimits::from_config(&config);
     let shares = limits.reactor_shares();
     let share = |kind| shares.share(kind);
-    assert_eq!(share(2), crate::zakura::LEGACY_GOSSIP_BUDGET);
-    assert_eq!(share(3), crate::zakura::LEGACY_REQUESTS_BUDGET);
     assert_eq!(share(4), crate::zakura::DISCOVERY_BUDGET);
     assert_eq!(share(5), crate::zakura::HEADER_SYNC_BUDGET);
     assert_eq!(share(6), crate::zakura::BLOCK_SYNC_REACTOR_BUDGET);
@@ -187,7 +183,7 @@ fn the_default_envelope_sums_the_reactor_shares() {
     // The connection window and the stream window that carry the shares.
     assert_eq!(
         shares.receive_window(shares.kinds.iter().map(|(kind, _)| *kind)),
-        crate::zakura::CONTROL_RECEIVE_BYTES + 88_694_495
+        crate::zakura::CONTROL_RECEIVE_BYTES + 68_771_551
     );
     assert_eq!(
         u64::from(limits.quic.stream_receive_window_bytes),
@@ -207,30 +203,19 @@ fn the_default_envelope_sums_the_reactor_shares() {
     let transport = ResourceEnvelope::new(
         limits.transport_limits_for_kinds(shares.kinds.iter().map(|(kind, _)| *kind)),
     );
-    // Per connection: 88,694,495 B of receive shares with `tx-relay` and BPv1 on
+    // Per connection: 68,771,551 B of receive shares with `tx-relay` and BPv1 on
     // (counted inside QUIC receive credit via CreditHold), and unguarded output
-    // shares: 24 MiB for legacy gossip and legacy requests, `tx-relay`'s
-    // 4,259,840 B and BPv1's 8,912,896 B. Discovery, header sync and block
-    // sync use guarded Serve/Push output counted in `serve_output_bytes`.
-    assert_eq!(transport.connection_raw_bytes, 88_694_495);
-    assert_eq!(
-        transport.connection_output_bytes,
-        24 * MIB + 4_259_840 + 8_912_896
-    );
-    // The node's exchange allowance caps the client's 288 exchanges.
-    assert_eq!(transport.compat_response_bytes, 64 * MIB);
+    // shares: `tx-relay`'s 4,259,840 B and BPv1's 8,912,896 B. Discovery, header
+    // sync and block sync use guarded Serve/Push output counted in
+    // `serve_output_bytes`.
+    assert_eq!(transport.connection_raw_bytes, 68_771_551);
+    assert_eq!(transport.connection_output_bytes, 4_259_840 + 8_912_896);
     let conns = limits.total_connections() as u128;
-    // F-900: the compatibility output and exchanges stop at the node's 128 MiB
-    // allowance instead of growing by 128 MiB per connection.
-    assert_eq!(
-        envelope.transport_bytes,
-        conns * (4_259_840 + 8_912_896) + u128::from(crate::zakura::transport::COMPAT_NODE_BYTES)
-    );
-    assert_eq!(crate::zakura::transport::COMPAT_NODE_BYTES, 128 * MIB);
-    // `conns` × 122,314,463 + 32 × 128 KiB + 256 MiB.
+    assert_eq!(envelope.transport_bytes, conns * (4_259_840 + 8_912_896));
+    // `conns` × 102,391,519 + 32 × 128 KiB + 256 MiB.
     assert_eq!(
         envelope.quic_bytes,
-        conns * 122_314_463 + 32 * u128::from(128u64 << 10) + u128::from(256 * MIB)
+        conns * 102_391_519 + 32 * u128::from(128u64 << 10) + u128::from(256 * MIB)
     );
 }
 
@@ -522,26 +507,15 @@ async fn mixed_family_saturation_leaves_every_other_owner_available() {
         let other_blocks = stream(&second, BLOCKS).raw.try_admit(WINDOW);
         assert!(header_frame.is_some() && discovery_frame.is_some() && other_blocks.is_some());
 
-        let compat = first
-            .admit_compat_response(1)
-            .now_or_never()
-            .expect("the compatibility gate is separate from every kind's gates");
-
         let usage = node.report_usage(bound());
         assert!(bound().admits(&usage.owners));
         assert_eq!(usage.raw_bytes(), 3 * WINDOW);
         assert_eq!(usage.output_bytes(), 2 * WINDOW);
-        assert_eq!(usage.compat_response_bytes, 1);
         assert!(
             u128::from(usage.raw_bytes())
                 <= u128::from(transport().connection_raw_bytes) * MAX_CONNECTIONS as u128
         );
-        assert!(
-            u128::from(usage.output_bytes()) + u128::from(usage.compat_response_bytes)
-                <= retained_bound()
-        );
-
-        drop(compat);
+        assert!(u128::from(usage.output_bytes()) <= retained_bound());
     })
     .await
     .expect("the composition never waits on a saturated owner");

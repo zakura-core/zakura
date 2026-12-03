@@ -15,10 +15,7 @@ use super::*;
 use crate::{
     peer::BlockAnnouncements,
     peer_set::ActiveConnectionCounter,
-    zakura::{
-        Peer as ZakuraServicePeer, Service as ZakuraService, Stream, ZakuraPeerId,
-        ZakuraUpgradeOutcome,
-    },
+    zakura::{ZakuraPeerId, ZakuraUpgradeOutcome},
     P2pStack,
 };
 use tokio::io::duplex;
@@ -246,25 +243,6 @@ fn test_handshake_with_connector(
         .unwrap()
 }
 
-/// A no-op service used to start a real Zakura
-/// endpoint in tests without wiring an application service.
-#[derive(Debug)]
-struct DropSink;
-
-impl ZakuraService for DropSink {
-    fn name(&self) -> &'static str {
-        "drop"
-    }
-
-    fn streams(&self) -> &[Stream] {
-        &[]
-    }
-
-    fn add_peer(&self, _peer: ZakuraServicePeer) {}
-
-    fn remove_peer(&self, _peer: &ZakuraPeerId, _conn_id: crate::zakura::ZakuraConnId) {}
-}
-
 /// Starts a real Zakura endpoint over loopback QUIC for an upgrade test.
 ///
 /// Each endpoint gets an explicit test-only iroh identity and a temporary
@@ -289,7 +267,6 @@ async fn start_test_zakura_endpoint_with_registry() -> (crate::zakura::ZakuraEnd
     let peer_registry = PeerRegistry::default();
     let endpoint = crate::zakura::spawn_zakura_endpoint_with_peer_registry(
         &config,
-        |_supervisor, _trace| Arc::new(DropSink) as Arc<dyn ZakuraService>,
         None,
         Vec::new(),
         None,

@@ -42,17 +42,13 @@ use crate::{
         header_sync::v9::{
             self as header_sync_v9, HEADER_SYNC_SERVE_NODE_EXECUTION, SERVE_PEER_OUTPUT_BYTES,
         },
-        legacy_gossip::{
-            LEGACY_GOSSIP_BUDGET, LEGACY_INBOUND_RETAINED_BYTES, LEGACY_REQUESTS_BUDGET,
-        },
         peer_memory::min_budgeted_connections,
-        transport::COMPAT_NODE_BYTES,
         tx_relay::wire::{
             MAX_TX_BYTES, SESSION_HELD_OUTPUT_BYTES, TX_RELAY_DATA_BUDGET, TX_RELAY_STATE_BUDGET,
             ZAKURA_CAP_TX_RELAY,
         },
         ServicePeerDirection, ZakuraLocalLimits, MAX_BS_FRAME_BYTES,
-        ZAKURA_CAP_BLOCK_SYNC_REGULATED, ZAKURA_CAP_HEADER_SYNC, ZAKURA_CAP_LEGACY_GOSSIP,
+        ZAKURA_CAP_BLOCK_SYNC_REGULATED, ZAKURA_CAP_HEADER_SYNC,
     },
 };
 
@@ -140,20 +136,11 @@ pub struct FixedTerms {
     pub mempool_pool: u64,
     /// Legacy TCP ingress buffers (`Dual` mode only; 0 in `Zakura`-only mode).
     pub legacy_tcp_ingress: u64,
-    /// Decoded legacy compatibility work that the node's one compatibility sink
-    /// retains after it drops each frame (`LEGACY_INBOUND_RETAINED_BYTES`).
-    /// Every v2 connection negotiates the compatibility streams, in `Zakura`
-    /// and `Dual` mode alike.
-    pub legacy_inbound: u64,
-    /// Compatibility output and outbound exchange frames, which every
-    /// connection's compatibility gates also take from one node-wide
-    /// allowance (`COMPAT_NODE_BYTES`).
-    pub legacy_frames: u64,
 }
 
 impl FixedTerms {
     /// Every fixed term by its metric and trace label (`03 §5`).
-    pub const fn entries(&self) -> [(&'static str, u64); 11] {
+    pub const fn entries(&self) -> [(&'static str, u64); 9] {
         [
             ("socket_queues", self.socket_queues),
             ("incoming_buffers", self.incoming_buffers),
@@ -164,8 +151,6 @@ impl FixedTerms {
             ("state_reads", self.state_reads),
             ("mempool_pool", self.mempool_pool),
             ("legacy_tcp_ingress", self.legacy_tcp_ingress),
-            ("legacy_inbound", self.legacy_inbound),
-            ("legacy_frames", self.legacy_frames),
         ]
     }
 
@@ -211,8 +196,6 @@ pub struct SessionBases {
     /// `tx-relay` session base `b_tx_relay` (0 when disabled): data and state
     /// unsolicited receive, plus `SESSION_HELD_OUTPUT_BYTES`.
     pub tx_relay: ReactorBase,
-    /// Legacy compatibility streams base `b_legacy_compat` (kinds 2 and 3 unsolicited receive).
-    pub legacy_compat: ReactorBase,
     /// BPv1 session base `b_bpv1` (0 when disabled): control and data
     /// unsolicited receive, plus the output gates, held frames and early
     /// records of one session ([`Bpv1SessionBase`]).
@@ -230,7 +213,7 @@ impl SessionBases {
     /// bit (0 for [`CUSTOM_KINDS`]). Sizing, admission, metrics, traces and
     /// refusals read the bases from this one table, so a new reactor joins
     /// them here (BP-pt-3).
-    pub const fn entries(&self) -> [(&'static str, u64, ReactorBase); 6] {
+    pub const fn entries(&self) -> [(&'static str, u64, ReactorBase); 5] {
         [
             ("header_sync", ZAKURA_CAP_HEADER_SYNC, self.header_sync),
             (
@@ -239,11 +222,6 @@ impl SessionBases {
                 self.block_sync,
             ),
             ("tx_relay", ZAKURA_CAP_TX_RELAY, self.tx_relay),
-            (
-                "legacy_compat",
-                ZAKURA_CAP_LEGACY_GOSSIP,
-                self.legacy_compat,
-            ),
             ("bpv1", ZAKURA_CAP_BPV1, self.bpv1),
             (CUSTOM_KINDS, 0, self.custom_kinds),
         ]
@@ -277,7 +255,7 @@ impl SessionBases {
         negotiated: u64,
         custom_kinds_negotiated: bool,
     ) -> ConnectionSessionCost {
-        let [header_sync, block_sync, tx_relay, legacy_compat, bpv1, _] =
+        let [header_sync, block_sync, tx_relay, bpv1, _] =
             self.entries().map(|(_, capability, base)| {
                 if negotiated & capability != 0 {
                     base.total()
@@ -290,7 +268,6 @@ impl SessionBases {
             header_sync,
             block_sync,
             tx_relay,
-            legacy_compat,
             bpv1,
             custom_kinds: if custom_kinds_negotiated {
                 self.custom_kinds.total()
@@ -313,8 +290,6 @@ pub struct ConnectionSessionCost {
     pub block_sync: u64,
     /// `tx-relay` base (0 if not negotiated or disabled).
     pub tx_relay: u64,
-    /// Legacy compatibility base (0 if not negotiated).
-    pub legacy_compat: u64,
     /// BPv1 base (0 if not negotiated or disabled).
     pub bpv1: u64,
     /// Embedder custom kinds base (0 if none negotiated).
@@ -329,7 +304,6 @@ impl ConnectionSessionCost {
             .saturating_add(self.header_sync)
             .saturating_add(self.block_sync)
             .saturating_add(self.tx_relay)
-            .saturating_add(self.legacy_compat)
             .saturating_add(self.bpv1)
             .saturating_add(self.custom_kinds)
     }
@@ -885,8 +859,6 @@ impl PlanTerms {
             state_reads,
             mempool_pool: memory.mempool_tx_cost_limit,
             legacy_tcp_ingress,
-            legacy_inbound: LEGACY_INBOUND_RETAINED_BYTES,
-            legacy_frames: COMPAT_NODE_BYTES,
         };
 
         // Per-connection transport base `t` and per-reactor session bases `b_r` (`02 §8`).
@@ -927,13 +899,6 @@ impl PlanTerms {
                 }
             } else {
                 ReactorBase::default()
-            },
-            legacy_compat: ReactorBase {
-                receive: LEGACY_GOSSIP_BUDGET
-                    .receive
-                    .unsolicited
-                    .saturating_add(LEGACY_REQUESTS_BUDGET.receive.unsolicited),
-                session: 0,
             },
             bpv1: if config.zakura.bpv1.enabled {
                 let base = Bpv1SessionBase::new(&config.zakura.bpv1);
@@ -1185,8 +1150,7 @@ fn validate_reactor_unsolicited_frame_caps(
 ) -> Result<(), MemoryPlanError> {
     use crate::zakura::{
         block_sync::BLOCK_SYNC_SERVICE_STREAMS, discovery::DISCOVERY_SERVICE_STREAMS,
-        header_sync::v9 as hs_v9, legacy_gossip::LEGACY_GOSSIP_SERVICE_STREAMS,
-        tx_relay::wire::TX_RELAY_STREAMS,
+        header_sync::v9 as hs_v9, tx_relay::wire::TX_RELAY_STREAMS,
     };
 
     let check_streams = |streams: &[crate::zakura::Stream]| -> Result<(), MemoryPlanError> {
@@ -1202,7 +1166,6 @@ fn validate_reactor_unsolicited_frame_caps(
         Ok(())
     };
 
-    check_streams(&LEGACY_GOSSIP_SERVICE_STREAMS)?;
     check_streams(&DISCOVERY_SERVICE_STREAMS)?;
     check_streams(hs_v9::layout(network))?;
     check_streams(&BLOCK_SYNC_SERVICE_STREAMS)?;
@@ -1226,7 +1189,6 @@ mod tests {
             header_sync: base(256 * KIB, 256 * KIB),
             block_sync: base(MIB, 4 * KIB),
             tx_relay: base(64 * KIB, 32 * KIB),
-            legacy_compat: base(128 * KIB, 0),
             bpv1: base(512 * KIB, 96 * KIB),
             custom_kinds: base(256 * KIB, 0),
         }
@@ -1507,46 +1469,6 @@ mod tests {
             plan_for(P2pStack::Dual) - plan_for(P2pStack::Zakura),
             READ_RESULT_BLOCKS_PER_PEER * MAX_DECODED_BLOCK_BYTES
         );
-    }
-
-    /// F-904: the compatibility sink's decoded work outlives its frames, so
-    /// neither receive credit nor a lease holds it. The plan counts the sink's
-    /// whole budget as a fixed term on every v2 stack.
-    #[test]
-    fn legacy_inbound_counts_the_compatibility_sink_budget() {
-        for stack in [P2pStack::Zakura, P2pStack::Dual] {
-            let config = Config {
-                network: Network::Mainnet,
-                p2p_stack: stack,
-                ..Config::default()
-            };
-            let plan = MemoryPlan::size(256 * GIB, &config, &Network::Mainnet).expect("fits");
-            assert_eq!(plan.fixed.legacy_inbound, LEGACY_INBOUND_RETAINED_BYTES);
-            assert!(plan
-                .fixed
-                .entries()
-                .contains(&("legacy_inbound", LEGACY_INBOUND_RETAINED_BYTES)));
-        }
-    }
-
-    /// F-900: compatibility output and exchange frames take every grant from
-    /// one node-wide allowance, so the plan counts that allowance once, on every
-    /// v2 stack, instead of nothing.
-    #[test]
-    fn legacy_frames_count_the_compatibility_allowance() {
-        for stack in [P2pStack::Zakura, P2pStack::Dual] {
-            let config = Config {
-                network: Network::Mainnet,
-                p2p_stack: stack,
-                ..Config::default()
-            };
-            let plan = MemoryPlan::size(256 * GIB, &config, &Network::Mainnet).expect("fits");
-            assert_eq!(plan.fixed.legacy_frames, 128 * MIB);
-            assert!(plan
-                .fixed
-                .entries()
-                .contains(&("legacy_frames", COMPAT_NODE_BYTES)));
-        }
     }
 
     /// fix-63: an operator-set read limit above the derived one is named once

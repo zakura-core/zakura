@@ -5,11 +5,8 @@
 //! its rules, and [`service`] the IO that drives it against the pool and the
 //! wire.
 
-// The adapter, cluster, conformance and service tests and their node
-// stand-ins need the testkit's QUIC nodes, which the simulator's build
-// leaves out.
-#[cfg(all(test, not(zakura_sim)))]
-mod adapter_tests;
+// The cluster, conformance and service tests and their node stand-ins need
+// the testkit's QUIC nodes, which the simulator's build leaves out.
 #[cfg(all(test, not(zakura_sim)))]
 mod cluster_tests;
 pub(crate) mod config;
@@ -65,9 +62,7 @@ impl TxRelayStartup {
     /// [`Self::unconditional`] is never charged for a body, as
     /// `network.unconditional_peers` promises.
     ///
-    /// The service carries its live-session record, so the legacy adapter
-    /// stops moving transactions for each peer that has a live `tx-relay`
-    /// session.
+    /// The service carries its live-session record.
     pub(crate) fn start(self, memory_pool: MemoryPool) -> CustomService {
         let sessions = TxRelaySessions::default();
         let service: Arc<TxRelayService> =

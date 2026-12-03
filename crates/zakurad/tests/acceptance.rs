@@ -4514,7 +4514,27 @@ fn retired_seed_ids_never_stop_startup() -> Result<()> {
 #[cfg(feature = "pq")]
 #[tokio::test(flavor = "multi_thread")]
 async fn regtest_pq_mempool_and_template() -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(300), common::regtest::pq_mempool_test()).await??;
+    tokio::time::timeout(
+        Duration::from_secs(300),
+        common::regtest::pq_mempool_test(
+            zakurad::components::mempool::config::Implementation::Classic,
+        ),
+    )
+    .await??;
+    Ok(())
+}
+
+/// The same admission and template selection on the pool core, which v2 nodes run.
+#[cfg(feature = "pq")]
+#[tokio::test(flavor = "multi_thread")]
+async fn regtest_pq_core_mempool_and_template() -> Result<()> {
+    tokio::time::timeout(
+        Duration::from_secs(300),
+        common::regtest::pq_mempool_test(
+            zakurad::components::mempool::config::Implementation::Core,
+        ),
+    )
+    .await??;
     Ok(())
 }
 

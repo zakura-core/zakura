@@ -423,8 +423,11 @@ pub fn disabled_add_to_orchard_pool(
 /// as well, while the sender still has the coins — which is the whole reason the format and
 /// scheme sit in the output rather than in a script revealed only at spend time.
 ///
-/// This bans nothing that was possible before: an output of a defined format and scheme is
-/// accepted, and so is every ordinary output, coinbase outputs included.
+/// Only a v7 transaction can create a post-quantum output, even a defined one, because only
+/// a v7 transaction can spend one; an earlier version paying one is refused here.
+///
+/// Otherwise this bans nothing that was possible before: a v7 output of a defined format and
+/// scheme is accepted, and so is every ordinary output, coinbase outputs included.
 #[cfg(feature = "pq")]
 pub fn pq_outputs_are_defined(
     tx: &Transaction,
@@ -439,11 +442,17 @@ pub fn pq_outputs_are_defined(
 
     for (output_index, output) in tx.outputs().iter().enumerate() {
         let script = script::Code(output.lock_script.as_raw_bytes().to_vec());
-        if let CreatedOutput::Malformed(error) = classify_created_output(&script) {
-            return Err(TransactionError::RestrictedPqOutput {
-                output_index,
-                reason: error.to_string(),
-            });
+        match classify_created_output(&script) {
+            CreatedOutput::Malformed(error) => {
+                return Err(TransactionError::RestrictedPqOutput {
+                    output_index,
+                    reason: error.to_string(),
+                });
+            }
+            CreatedOutput::Pq(_) if tx.version() < 7 => {
+                return Err(TransactionError::PqOutputBeforeV7 { output_index });
+            }
+            _ => {}
         }
     }
 

@@ -6,7 +6,11 @@ use futures::FutureExt;
 use zakura_chain::{
     block,
     chain_tip::{ChainTip, NoChainTip},
-    parameters::{testnet::RegtestParameters, Network, Network::*},
+    parameters::{
+        testnet::{ConfiguredActivationHeights, RegtestParameters},
+        Network,
+        Network::*,
+    },
 };
 
 use super::super::{ChainTipBlock, ChainTipSender, TipAction};
@@ -143,6 +147,10 @@ fn post_quantum_activation_resets_the_chain_tip() {
     )]
     let network = Network::new_regtest(RegtestParameters {
         pq_activation_height: Some(block::Height(activation)),
+        activation_heights: ConfiguredActivationHeights {
+            nu7_1: Some(1),
+            ..Default::default()
+        },
         ..Default::default()
     });
 

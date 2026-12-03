@@ -35,8 +35,8 @@ when = "2026-04-17"
 trusted-publisher = "github:bytecodealliance/wit-bindgen"
 
 [[publisher.zakura-assets]]
-version = "0.3611446.0"
-when = "2026-11-26"
+version = "0.3621846.0"
+when = "2026-11-29"
 trusted-publisher = "github:zakura-core/zakura"
 
 [[audits.bytecode-alliance.wildcard-audits.bumpalo]]
@@ -1422,6 +1422,11 @@ delta = "0.3.3 -> 0.3.4"
 who = "David Cook <dcook@divviup.org>"
 criteria = "safe-to-deploy"
 version = "0.5.0"
+
+[[audits.isrg.audits.hmac]]
+who = "David Cook <dcook@divviup.org>"
+criteria = "safe-to-deploy"
+version = "0.12.1"
 
 [[audits.isrg.audits.inout]]
 who = "David Cook <dcook@divviup.org>"

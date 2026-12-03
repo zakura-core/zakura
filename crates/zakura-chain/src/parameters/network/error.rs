@@ -93,6 +93,23 @@ pub enum ParametersBuilderError {
         scheduled_issuance: u128,
     },
 
+    #[error(
+        "post-quantum outputs activate at {pq_activation_height:?}, before NU7.1 \
+         ({nu7_1_activation_height:?}): only a v7 transaction can create or spend one"
+    )]
+    #[non_exhaustive]
+    PqBeforeV7 {
+        pq_activation_height: Height,
+        nu7_1_activation_height: Option<Height>,
+    },
+
+    #[error(
+        "post-quantum outputs need v7 transactions, which need an NU7.1 consensus branch \
+         ID, and only builds with the `zakura-chain/zakura-test` feature have one"
+    )]
+    #[non_exhaustive]
+    PqWithoutNu7_1BranchId,
+
     #[error("checkpoints file format must be valid")]
     #[non_exhaustive]
     InvalidCheckpointsFormat,

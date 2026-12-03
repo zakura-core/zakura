@@ -24,6 +24,7 @@ use tower::{buffer::Buffer, timeout::Timeout, util::BoxService};
 use zakura_chain::{
     block::{self, Height},
     chain_tip::ChainTip,
+    parameters::Network,
 };
 use zakura_jsonl_trace::JsonlEventEmitter;
 use zakura_mempool::io::{ChainFeed, MempoolIO};
@@ -138,8 +139,8 @@ impl TxRelayPort {
 }
 
 /// The pool core's settings, from the node's `[mempool]` section, read as
-/// today's pool reads them.
-pub(crate) fn core_config(config: &Config) -> zakura_mempool::Config {
+/// today's pool reads them, for a pool on `network`.
+pub(crate) fn core_config(config: &Config, network: &Network) -> zakura_mempool::Config {
     zakura_mempool::Config {
         tx_cost_limit: config.tx_cost_limit,
         eviction_memory_time: config.eviction_memory_time,
@@ -147,6 +148,7 @@ pub(crate) fn core_config(config: &Config) -> zakura_mempool::Config {
             .max_datacarrier_bytes
             .unwrap_or(super::config::DEFAULT_MAX_DATACARRIER_BYTES),
         reject_shielded_pools: config.reject_shielded_pools.clone(),
+        network: network.clone(),
     }
 }
 
@@ -294,7 +296,7 @@ pub(crate) fn assemble(
         chain_tip_change.network().clone(),
     );
     let core = MempoolIO::new(
-        &core_config(config),
+        &core_config(config, chain_tip_change.network()),
         // A clone starts behind the tip, so its first action is a reset
         // that names it.
         Box::new(TipFeed(chain_tip_change.clone())),

@@ -823,12 +823,11 @@ async fn only_sighash_all_signs_a_pq_spend() {
         let mut signature = spend.signature(&KEY, context());
         *signature.last_mut().unwrap() = u8::try_from(mode.bits()).unwrap();
         spend.install_arguments(&[signature]);
-        // A v7 transaction has no digest for any other mode, which a non-empty signature
-        // turns into a failed spend rather than a false result.
+        // The PQ checker rejects the selector before requesting a transaction digest.
         assert!(
             matches!(
                 verify_block(&spend, &network(Some(ACTIVATION)), Height(11)).await,
-                Err(TransactionError::Script(error)) if is_null_fail(&error)
+                Err(TransactionError::Script(error)) if script_error(&error) == Some(&zcash_script::interpreter::Error::SigHashNotAll)
             ),
             "{mode:?}"
         );

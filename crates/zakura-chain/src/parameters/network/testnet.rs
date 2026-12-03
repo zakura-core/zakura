@@ -110,6 +110,11 @@ impl ConfiguredFundingStreamRecipient {
                 numerator: 0,
                 addresses: None,
             },
+            Fdldf => Self {
+                receiver,
+                numerator: 8,
+                addresses: None,
+            },
         }
     }
 
@@ -342,8 +347,8 @@ fn check_funding_stream_address_period(funding_streams: &FundingStreams, network
     );
 
     for (&receiver, recipient) in funding_streams.recipients() {
-        if receiver == FundingStreamReceiver::Deferred {
-            // The `Deferred` receiver doesn't need any addresses.
+        if receiver.is_lockbox() {
+            // Lockbox receivers don't need any addresses.
             continue;
         }
 
@@ -400,8 +405,8 @@ fn check_funding_stream_address_types(
     funding_streams: &FundingStreams,
 ) -> Result<(), ParametersBuilderError> {
     for (&receiver, recipient) in funding_streams.recipients() {
-        if receiver == FundingStreamReceiver::Deferred {
-            // The `Deferred` receiver has no addresses, and pays no outputs.
+        if receiver.is_lockbox() {
+            // Lockbox receivers have no addresses, and pay no outputs.
             continue;
         }
 
@@ -1275,9 +1280,12 @@ impl ParametersBuilder {
         };
 
         // ZIP 218 moves the third halving, and ZIP 214 Revision 3 moves the end of the
-        // Revision 2 streams there. Explicitly configured height ranges stay as configured.
-        let nu7_activation = NetworkUpgrade::Nu7
-            .activation_height(&Network::new_configured_testnet(parameters.clone()));
+        // Revision 2 streams there. At NU7.1, the FDLDF draft moves the Major Grants share to
+        // its lockbox. Explicitly configured height ranges stay as configured.
+        let configured = Network::new_configured_testnet(parameters.clone());
+        let nu7_activation = NetworkUpgrade::Nu7.activation_height(&configured);
+        let nu7_1_activation = NetworkUpgrade::Nu7_1.activation_height(&configured);
+        let mut fdldf_streams = None;
         if let Some(funding_streams) = parameters
             .funding_streams
             .get_mut(REVISION_2_FUNDING_STREAMS_INDEX)
@@ -1287,10 +1295,15 @@ impl ParametersBuilder {
                     .is_some_and(|is_range_inherited| *is_range_inherited)
             })
         {
-            *funding_streams = funding_streams
+            let revision_2;
+            (revision_2, fdldf_streams) = funding_streams
                 .clone()
-                .with_nu7_adjusted_end_height(nu7_activation);
+                .with_nu7_adjusted_end_height(nu7_activation)
+                .with_fdldf_split(nu7_1_activation);
+            *funding_streams = revision_2;
         }
+        // Appending keeps the configured streams at their indexes.
+        parameters.funding_streams.extend(fdldf_streams);
 
         parameters
     }

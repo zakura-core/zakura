@@ -62,7 +62,7 @@ use zakura_chain::{
     parameters::{
         subsidy::{
             block_subsidy, founders_reward, funding_stream_values, is_zip234_active, miner_subsidy,
-            parent_nsm_value_balance, FundingStreamReceiver,
+            parent_nsm_value_balance,
         },
         ConsensusBranchId, Network, NetworkUpgrade, GENESIS_PREVIOUS_BLOCK_HASH,
     },
@@ -4454,12 +4454,12 @@ where
 
         let subsidy = block_subsidy(height, &net, nsm_value_balance).map_misc_error()?;
 
-        let (lockbox_streams, mut funding_streams): (Vec<_>, Vec<_>) =
+        let (mut lockbox_streams, mut funding_streams): (Vec<_>, Vec<_>) =
             funding_stream_values(height, &net, subsidy)
                 .map_misc_error()?
                 .into_iter()
-                // Separate the funding streams into deferred and non-deferred streams
-                .partition(|(receiver, _)| matches!(receiver, FundingStreamReceiver::Deferred));
+                // Separate the funding streams into lockbox and non-lockbox streams
+                .partition(|(receiver, _)| receiver.is_lockbox());
 
         let [lockbox_total, funding_streams_total] =
             [&lockbox_streams, &funding_streams].map(|streams| {
@@ -4470,6 +4470,9 @@ where
                     .map(Zec::from)
                     .map_misc_error()
             });
+
+        // List the NU6 lockbox before the FDLDF lockbox, so the order doesn't depend on hashing.
+        lockbox_streams.sort_unstable_by_key(|(receiver, _)| !receiver.is_deferred());
 
         // Use the same funding stream order as zcashd
         funding_streams.sort_unstable_by_key(|(receiver, _funding_stream)| {

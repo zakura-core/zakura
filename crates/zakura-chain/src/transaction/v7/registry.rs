@@ -67,7 +67,7 @@ impl BundleKind {
     ];
 
     /// Returns the `(bundleType, bundleVariant)` pair that identifies this bundle.
-    pub(super) fn id(self) -> BundleId {
+    pub fn id(self) -> (u32, u32) {
         match self {
             BundleKind::Transparent => (0, 0),
             BundleKind::Coinbase => (1, 0),

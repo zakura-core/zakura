@@ -349,7 +349,7 @@ fn checks_coinbase_fields() {
         ),
         (
             "the highest height",
-            coinbase_payload(u32::MAX, 10, 0, &[], &[], None),
+            coinbase_payload(crate::block::Height::MAX.0, 10, 0, &[], &[], None),
         ),
         (
             "94 bytes of coinbaseData",

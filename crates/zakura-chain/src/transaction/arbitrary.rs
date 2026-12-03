@@ -978,7 +978,7 @@ fn v7_fields_strategy() -> BoxedStrategy<v7::V7Fields> {
         },
     );
     let coinbase = (
-        1..=u32::MAX,
+        1..=block::Height::MAX.0,
         any::<Amount<NonNegative>>(),
         any::<u64>(),
         vec(any::<u8>(), 0..=v7::MAX_COINBASE_DATA_LEN),

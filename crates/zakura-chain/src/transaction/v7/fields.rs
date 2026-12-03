@@ -114,7 +114,7 @@ impl MinerPoll {
 /// A violation of the coinbase bundle's encoding rules.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CoinbaseError {
-    /// `blockHeight` is zero.
+    /// `blockHeight` is zero or above [`block::Height::MAX`].
     BlockHeightOutOfRange,
     /// `lockboxValue` is greater than `blockSubsidy`.
     LockboxExceedsSubsidy,
@@ -176,7 +176,10 @@ impl CoinbaseBundle {
         coinbase_data: Vec<u8>,
         miner_poll: Option<MinerPoll>,
     ) -> Result<Self, CoinbaseError> {
-        if height.0 == 0 {
+        // ZIP 248 allows any nonzero `u32`, but consensus requires the block's own height,
+        // which is at most `Height::MAX`. Rejecting more here, as the legacy coinbase
+        // parser does, keeps that invariant and rejects no valid block.
+        if height.0 == 0 || height > block::Height::MAX {
             return Err(CoinbaseError::BlockHeightOutOfRange);
         }
         if lockbox_value > block_subsidy {

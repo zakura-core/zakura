@@ -51,22 +51,22 @@ notes = "These dependencies are behind `cfg(hax)` or `cfg(valgrind_ct_test)`, wh
 [policy.zakura]
 audit-as-crates-io = false
 
-[policy."zakura-address:6.0.0-rc.1@git:fde3d07b1e95dc9a60584d94b2aa52ae4b56bf6d"]
+[policy."zakura-address:6.0.0-rc.1@git:5021ba6ac69af1b324d0436687cb643af085b312"]
 audit-as-crates-io = false
 
-[policy."zakura-bellman:6.0.0-rc.1@git:fde3d07b1e95dc9a60584d94b2aa52ae4b56bf6d"]
+[policy."zakura-bellman:6.0.0-rc.1@git:5021ba6ac69af1b324d0436687cb643af085b312"]
 audit-as-crates-io = false
 
-[policy."zakura-bento-core:0.1.0@git:fde3d07b1e95dc9a60584d94b2aa52ae4b56bf6d"]
+[policy."zakura-bento-core:0.1.0@git:5021ba6ac69af1b324d0436687cb643af085b312"]
 audit-as-crates-io = false
 
-[policy."zakura-bento-macros:0.1.0@git:fde3d07b1e95dc9a60584d94b2aa52ae4b56bf6d"]
+[policy."zakura-bento-macros:0.1.0@git:5021ba6ac69af1b324d0436687cb643af085b312"]
 audit-as-crates-io = false
 
-[policy."zakura-bento:0.1.0@git:fde3d07b1e95dc9a60584d94b2aa52ae4b56bf6d"]
+[policy."zakura-bento:0.1.0@git:5021ba6ac69af1b324d0436687cb643af085b312"]
 audit-as-crates-io = false
 
-[policy."zakura-bls12-381:6.0.0-rc.1@git:fde3d07b1e95dc9a60584d94b2aa52ae4b56bf6d"]
+[policy."zakura-bls12-381:6.0.0-rc.1@git:5021ba6ac69af1b324d0436687cb643af085b312"]
 audit-as-crates-io = false
 
 [policy.zakura-chain]
@@ -75,16 +75,16 @@ audit-as-crates-io = false
 [policy.zakura-consensus]
 audit-as-crates-io = false
 
-[policy."zakura-equihash:6.0.0-rc.1@git:fde3d07b1e95dc9a60584d94b2aa52ae4b56bf6d"]
+[policy."zakura-equihash:6.0.0-rc.1@git:5021ba6ac69af1b324d0436687cb643af085b312"]
 audit-as-crates-io = false
 
-[policy."zakura-halo2-gadgets:6.0.0-rc.1@git:fde3d07b1e95dc9a60584d94b2aa52ae4b56bf6d"]
+[policy."zakura-halo2-gadgets:6.0.0-rc.1@git:5021ba6ac69af1b324d0436687cb643af085b312"]
 audit-as-crates-io = false
 
-[policy."zakura-halo2-poseidon:6.0.0-rc.1@git:fde3d07b1e95dc9a60584d94b2aa52ae4b56bf6d"]
+[policy."zakura-halo2-poseidon:6.0.0-rc.1@git:5021ba6ac69af1b324d0436687cb643af085b312"]
 audit-as-crates-io = false
 
-[policy."zakura-halo2-proofs:6.0.0-rc.1@git:fde3d07b1e95dc9a60584d94b2aa52ae4b56bf6d"]
+[policy."zakura-halo2-proofs:6.0.0-rc.1@git:5021ba6ac69af1b324d0436687cb643af085b312"]
 audit-as-crates-io = false
 
 [policy.zakura-header-chain]
@@ -93,7 +93,7 @@ audit-as-crates-io = false
 [policy.zakura-jsonl-trace]
 audit-as-crates-io = false
 
-[policy."zakura-jubjub:6.0.0-rc.1@git:fde3d07b1e95dc9a60584d94b2aa52ae4b56bf6d"]
+[policy."zakura-jubjub:6.0.0-rc.1@git:5021ba6ac69af1b324d0436687cb643af085b312"]
 audit-as-crates-io = false
 
 [policy.zakura-mempool]
@@ -108,34 +108,34 @@ audit-as-crates-io = false
 [policy.zakura-node-services]
 audit-as-crates-io = false
 
-[policy."zakura-note-encryption:6.0.0-rc.1@git:fde3d07b1e95dc9a60584d94b2aa52ae4b56bf6d"]
+[policy."zakura-note-encryption:6.0.0-rc.1@git:5021ba6ac69af1b324d0436687cb643af085b312"]
 audit-as-crates-io = false
 
-[policy."zakura-orchard-legacy:6.0.0-rc.1@git:fde3d07b1e95dc9a60584d94b2aa52ae4b56bf6d"]
+[policy."zakura-orchard-legacy:6.0.0-rc.1@git:5021ba6ac69af1b324d0436687cb643af085b312"]
 audit-as-crates-io = false
 
-[policy."zakura-orchard:6.0.0-rc.1@git:fde3d07b1e95dc9a60584d94b2aa52ae4b56bf6d"]
+[policy."zakura-orchard:6.0.0-rc.1@git:5021ba6ac69af1b324d0436687cb643af085b312"]
 audit-as-crates-io = false
 
-[policy."zakura-pairing:6.0.0-rc.1@git:fde3d07b1e95dc9a60584d94b2aa52ae4b56bf6d"]
+[policy."zakura-pairing:6.0.0-rc.1@git:5021ba6ac69af1b324d0436687cb643af085b312"]
 audit-as-crates-io = false
 
-[policy."zakura-pasta-curves:6.0.0-rc.1@git:fde3d07b1e95dc9a60584d94b2aa52ae4b56bf6d"]
+[policy."zakura-pasta-curves:6.0.0-rc.1@git:5021ba6ac69af1b324d0436687cb643af085b312"]
 audit-as-crates-io = false
 
-[policy."zakura-primitives:6.0.0-rc.1@git:fde3d07b1e95dc9a60584d94b2aa52ae4b56bf6d"]
+[policy."zakura-primitives:6.0.0-rc.1@git:5021ba6ac69af1b324d0436687cb643af085b312"]
 audit-as-crates-io = false
 
-[policy."zakura-protocol:6.0.0-rc.1@git:fde3d07b1e95dc9a60584d94b2aa52ae4b56bf6d"]
+[policy."zakura-protocol:6.0.0-rc.1@git:5021ba6ac69af1b324d0436687cb643af085b312"]
 audit-as-crates-io = false
 
 [policy.zakura-quic]
 audit-as-crates-io = false
 
-[policy."zakura-reddsa:6.0.0-rc.1@git:fde3d07b1e95dc9a60584d94b2aa52ae4b56bf6d"]
+[policy."zakura-reddsa:6.0.0-rc.1@git:5021ba6ac69af1b324d0436687cb643af085b312"]
 audit-as-crates-io = false
 
-[policy."zakura-redjubjub:6.0.0-rc.1@git:fde3d07b1e95dc9a60584d94b2aa52ae4b56bf6d"]
+[policy."zakura-redjubjub:6.0.0-rc.1@git:5021ba6ac69af1b324d0436687cb643af085b312"]
 audit-as-crates-io = false
 
 [policy.zakura-rpc]
@@ -144,7 +144,7 @@ audit-as-crates-io = false
 [policy.zakura-rt]
 audit-as-crates-io = false
 
-[policy."zakura-sapling-crypto:6.0.0-rc.1@git:fde3d07b1e95dc9a60584d94b2aa52ae4b56bf6d"]
+[policy."zakura-sapling-crypto:6.0.0-rc.1@git:5021ba6ac69af1b324d0436687cb643af085b312"]
 audit-as-crates-io = false
 
 [policy.zakura-scheduler]
@@ -153,22 +153,22 @@ criteria = "safe-to-run"
 [policy.zakura-script]
 audit-as-crates-io = false
 
-[policy."zakura-sensei-artifacts:0.3.0-rc.1@git:fde3d07b1e95dc9a60584d94b2aa52ae4b56bf6d"]
+[policy."zakura-sensei-artifacts:0.3.0-rc.1@git:5021ba6ac69af1b324d0436687cb643af085b312"]
 audit-as-crates-io = false
 
-[policy."zakura-sensei-macros:0.1.2-rc.1@git:fde3d07b1e95dc9a60584d94b2aa52ae4b56bf6d"]
+[policy."zakura-sensei-macros:0.1.2-rc.1@git:5021ba6ac69af1b324d0436687cb643af085b312"]
 audit-as-crates-io = false
 
-[policy."zakura-sensei-shared:0.3.0-rc.1@git:fde3d07b1e95dc9a60584d94b2aa52ae4b56bf6d"]
+[policy."zakura-sensei-shared:0.3.0-rc.1@git:5021ba6ac69af1b324d0436687cb643af085b312"]
 audit-as-crates-io = false
 
-[policy."zakura-sensei:0.2.0-rc.1@git:fde3d07b1e95dc9a60584d94b2aa52ae4b56bf6d"]
+[policy."zakura-sensei:0.2.0-rc.1@git:5021ba6ac69af1b324d0436687cb643af085b312"]
 audit-as-crates-io = false
 
 [policy.zakura-sim]
 criteria = "safe-to-run"
 
-[policy."zakura-sinsemilla:6.0.0-rc.1@git:fde3d07b1e95dc9a60584d94b2aa52ae4b56bf6d"]
+[policy."zakura-sinsemilla:6.0.0-rc.1@git:5021ba6ac69af1b324d0436687cb643af085b312"]
 audit-as-crates-io = false
 
 [policy.zakura-state]
@@ -177,16 +177,16 @@ audit-as-crates-io = false
 [policy.zakura-test]
 audit-as-crates-io = false
 
-[policy."zakura-transparent:6.0.0-rc.1@git:fde3d07b1e95dc9a60584d94b2aa52ae4b56bf6d"]
+[policy."zakura-transparent:6.0.0-rc.1@git:5021ba6ac69af1b324d0436687cb643af085b312"]
 audit-as-crates-io = false
 
-[policy."zakura-udon:0.4.0-rc.1@git:fde3d07b1e95dc9a60584d94b2aa52ae4b56bf6d"]
+[policy."zakura-udon:0.4.0-rc.1@git:5021ba6ac69af1b324d0436687cb643af085b312"]
 audit-as-crates-io = false
 
 [policy.zakura-utils]
 audit-as-crates-io = false
 
-[policy."zakura-zcash-script:0.0.3-rc.1@git:fde3d07b1e95dc9a60584d94b2aa52ae4b56bf6d"]
+[policy."zakura-zcash-script:0.0.3-rc.1@git:5021ba6ac69af1b324d0436687cb643af085b312"]
 audit-as-crates-io = false
 
 [[exemptions.addr2line]]

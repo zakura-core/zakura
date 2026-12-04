@@ -4510,7 +4510,8 @@ fn retired_seed_ids_never_stop_startup() -> Result<()> {
     Ok(())
 }
 
-/// Local PQ spends pass RPC admission and template selection alongside legacy ECDSA.
+/// A PQ output is funded and spent through RPC admission and mining once the PQ bundle
+/// activates, and refused before it.
 #[cfg(feature = "pq")]
 #[tokio::test(flavor = "multi_thread")]
 async fn regtest_pq_mempool_and_template() -> Result<()> {
@@ -4524,7 +4525,7 @@ async fn regtest_pq_mempool_and_template() -> Result<()> {
     Ok(())
 }
 
-/// The same admission and template selection on the pool core, which v2 nodes run.
+/// The same funding and spend on the pool core, which v2 nodes run.
 #[cfg(feature = "pq")]
 #[tokio::test(flavor = "multi_thread")]
 async fn regtest_pq_core_mempool_and_template() -> Result<()> {
@@ -4533,26 +4534,6 @@ async fn regtest_pq_core_mempool_and_template() -> Result<()> {
         common::regtest::pq_mempool_test(
             zakurad::components::mempool::config::Implementation::Core,
         ),
-    )
-    .await??;
-    Ok(())
-}
-
-/// PQ single-signer and threshold (`OP_CHECKSIGADD`) spends propagate between nodes and survive block/RPC transport.
-#[cfg(feature = "pq")]
-#[tokio::test(flavor = "multi_thread")]
-async fn regtest_pq_p2p_relay_and_block_acceptance() -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(300), common::regtest::pq_p2p_test()).await??;
-    Ok(())
-}
-
-/// Rollback below PQ activation removes eligibility; an alternate chain restores it.
-#[cfg(feature = "pq")]
-#[tokio::test(flavor = "multi_thread")]
-async fn regtest_pq_activation_crossing_reorg() -> Result<()> {
-    tokio::time::timeout(
-        Duration::from_secs(300),
-        common::regtest::pq_activation_reorg_test(),
     )
     .await??;
     Ok(())

@@ -121,21 +121,18 @@ pub fn conventional_fee_weight_ratio(
     miner_fee / conventional_fee
 }
 
-/// The size of a post-quantum input apart from its script: a 36-byte previous output
-/// and a 4-byte sequence number.
-const PQ_INPUT_FIXED_SIZE: usize = 36 + 4;
-
-/// The size of a post-quantum output: an 8-byte value, a format byte, a scheme byte, and
-/// a 32-byte commitment.
-const PQ_OUTPUT_SIZE: usize = 8 + 1 + 1 + crate::transparent::PQ_COMMITMENT_BYTES;
+/// The size of a post-quantum input apart from its script: a 36-byte previous output, a
+/// 4-byte sequence number, and its authorizing record's `sighashInfo`, as the common
+/// library counts it.
+const PQ_INPUT_FIXED_SIZE: usize = 36 + 4 + crate::transaction::v7::SIGHASH_INFO_V0.len();
 
 /// Returns the conventional actions for `transaction`, `max(logical_actions, GRACE_ACTIONS)`,
 /// as defined by [ZIP-317].
 ///
 /// [ZIP-317]: https://zips.z.cash/zip-0317#fee-calculation
 pub fn conventional_actions(transaction: &Transaction) -> u32 {
-    // Post-quantum inputs and outputs count at their transparent sizes: an input as an
-    // outpoint, its script and its sequence number, and an output as its 42 bytes.
+    // Post-quantum inputs and outputs count at their encoded sizes: an input as its
+    // outpoint, sequence number, `sighashInfo` and script, and an output as its 42 bytes.
     let tx_in_total_size: usize = transaction
         .inputs()
         .iter()
@@ -152,7 +149,12 @@ pub fn conventional_actions(transaction: &Transaction) -> u32 {
         .outputs()
         .iter()
         .map(|output| output.zcash_serialized_size())
-        .chain(transaction.pq_outputs().iter().map(|_| PQ_OUTPUT_SIZE))
+        .chain(
+            transaction
+                .pq_outputs()
+                .iter()
+                .map(|_| crate::transparent::PQ_OUTPUT_BYTES),
+        )
         .sum();
 
     let n_join_split = transaction.joinsplit_count();

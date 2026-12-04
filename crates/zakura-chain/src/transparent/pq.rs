@@ -22,6 +22,10 @@ const FORMAT_0: u8 = 0;
 /// The length of a PQ output's commitment.
 pub const PQ_COMMITMENT_BYTES: usize = 32;
 
+/// The encoded size of a PQ output: an 8-byte value, a format byte, a scheme byte, and
+/// the commitment.
+pub const PQ_OUTPUT_BYTES: usize = 8 + 1 + 1 + PQ_COMMITMENT_BYTES;
+
 /// A defined `(format, scheme)` pair of a PQ output.
 ///
 /// Each variant matches a parameter set of `zcash_transparent::pq::ParameterSet`, and a

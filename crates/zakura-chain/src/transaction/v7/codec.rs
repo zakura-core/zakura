@@ -49,7 +49,7 @@ pub(super) const SIGHASH_VARIANT_0: u8 = 0;
 
 /// The field encoding of a `sighashInfo` selecting sighash variant 0, which has no
 /// associated data: `sizeSighashInfo = 1` followed by `sighashVariant = 0`.
-pub(super) const SIGHASH_INFO_V0: [u8; 2] = [0x01, SIGHASH_VARIANT_0];
+pub(crate) const SIGHASH_INFO_V0: [u8; 2] = [0x01, SIGHASH_VARIANT_0];
 
 fn parse(message: &'static str) -> SerializationError {
     SerializationError::Parse(message)
@@ -468,9 +468,9 @@ fn read_pq_output<R: io::Read>(
     })
 }
 
-/// A PQ output is an 8-byte value, a 1-byte format, a 1-byte scheme, and a 32-byte
-/// commitment.
-const PQ_OUTPUT_BYTES: u64 = 8 + 1 + 1 + transparent::PQ_COMMITMENT_BYTES as u64;
+/// The encoded size of a PQ output, for bounding the output count.
+// `usize` to `u64` is lossless on every target Zakura builds for.
+const PQ_OUTPUT_BYTES: u64 = transparent::PQ_OUTPUT_BYTES as u64;
 
 /// Decodes the PQ transparent bundle, which is encoded as the transparent bundle is:
 /// the same input effecting data and per-input authorizing records, with PQ outputs in

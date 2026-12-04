@@ -560,14 +560,14 @@ impl Transaction {
 
     // other properties
 
-    /// Does this transaction have transparent inputs?
+    /// Does this transaction have transparent inputs, legacy or post-quantum?
     pub fn has_transparent_inputs(&self) -> bool {
-        !self.inputs().is_empty()
+        !self.inputs().is_empty() || !self.pq_inputs().is_empty()
     }
 
-    /// Does this transaction have transparent outputs?
+    /// Does this transaction have transparent outputs, legacy or post-quantum?
     pub fn has_transparent_outputs(&self) -> bool {
-        !self.outputs().is_empty()
+        !self.outputs().is_empty() || !self.pq_outputs().is_empty()
     }
 
     /// Does this transaction have transparent or shielded inputs?
@@ -645,8 +645,7 @@ impl Transaction {
         spend_height: block::Height,
     ) -> CoinbaseSpendRestriction {
         // Post-quantum outputs are transparent, so they count as transparent outputs here.
-        let has_transparent_outputs = !self.outputs().is_empty() || !self.pq_outputs().is_empty();
-        if !has_transparent_outputs || network.should_allow_unshielded_coinbase_spends() {
+        if !self.has_transparent_outputs() || network.should_allow_unshielded_coinbase_spends() {
             // we know this transaction must have shielded outputs if it has no
             // transparent outputs, because of other consensus rules.
             CheckCoinbaseMaturity { spend_height }

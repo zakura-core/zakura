@@ -15,7 +15,7 @@ use quinn_proto::{
 use zakura_rt::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc, oneshot, watch,
     },
     task::{JoinSet, JoinSetExt},
@@ -121,6 +121,9 @@ pub(crate) struct EndpointTask<F: SocketFactory> {
     counters: RecvCounters,
     /// The queued datagram bytes across this socket's connections.
     queued_total: Arc<AtomicUsize>,
+    /// The most datagrams one of this socket's connections handed it in one
+    /// transmit pass since the last metrics flush.
+    max_burst_datagrams: Arc<AtomicU64>,
 }
 
 impl<F: SocketFactory> Drop for EndpointTask<F> {
@@ -167,6 +170,7 @@ impl<F: SocketFactory> EndpointTask<F> {
             response_buf: Vec::new(),
             counters: RecvCounters::default(),
             queued_total: Arc::new(AtomicUsize::new(0)),
+            max_burst_datagrams: Arc::default(),
         }
     }
 
@@ -337,7 +341,7 @@ impl<F: SocketFactory> EndpointTask<F> {
                 handshake: handshake_tx,
                 limits,
                 slot,
-                max_burst_datagrams: self.shared.max_burst_datagrams.clone(),
+                max_burst_datagrams: self.max_burst_datagrams.clone(),
             }),
         );
         Connecting {
@@ -688,9 +692,10 @@ impl<F: SocketFactory> EndpointTask<F> {
     fn flush_counters(&mut self) {
         let counters = std::mem::take(&mut self.counters);
         // A gauge: the most datagrams one connection handed the socket in
-        // one transmit pass since the endpoint started. Counts fit in f64.
+        // one transmit pass since the last flush, so a later smaller peak
+        // shows. Counts fit in f64.
         #[allow(clippy::cast_precision_loss)]
-        let max_burst = self.shared.max_burst_datagrams.load(Ordering::Relaxed) as f64;
+        let max_burst = self.max_burst_datagrams.swap(0, Ordering::Relaxed) as f64;
         metrics::gauge!("zakura.quic.socket.max_burst_datagrams").set(max_burst);
         metrics::counter!("zakura.quic.socket.recv_calls").increment(counters.calls);
         metrics::counter!("zakura.quic.socket.datagrams_received").increment(counters.datagrams);
@@ -747,10 +752,8 @@ mod tests {
         NodeSecretKey, QuicConfig,
     };
 
-    /// SOCK-9: the window starts once the replacement is installed, so time
-    /// spent waiting for the old socket's last user doesn't shorten it.
-    #[tokio::test(start_paused = true)]
-    async fn the_rebind_window_starts_when_the_replacement_is_installed() {
+    /// An endpoint task on one simulated socket, and its command sender.
+    fn sim_task() -> (EndpointTask<SimNet>, mpsc::UnboundedSender<EndpointCmd>) {
         let secret = NodeSecretKey::generate();
         let shared = Arc::new(Shared {
             id: secret.public(),
@@ -767,7 +770,6 @@ mod tests {
             network: watch::Sender::new(0),
             network_changes: counter::AtomicU64::new(0),
             inputs: crate::EndpointInputs::default(),
-            max_burst_datagrams: Arc::default(),
         });
         let addr: SocketAddr = "10.0.0.1:4000".parse().unwrap();
         let slot = Arc::new(SocketSlot {
@@ -784,8 +786,18 @@ mod tests {
         });
         let net = SimNet::new(LinkModel::default());
         let io = net.bind(addr).unwrap();
-        let (_cmds, cmds_rx) = mpsc::unbounded_channel();
-        let mut task = EndpointTask::new(shared, slot, Arc::new(net), io, cmds_rx);
+        let (cmds, cmds_rx) = mpsc::unbounded_channel();
+        (
+            EndpointTask::new(shared, slot, Arc::new(net), io, cmds_rx),
+            cmds,
+        )
+    }
+
+    /// SOCK-9: the window starts once the replacement is installed, so time
+    /// spent waiting for the old socket's last user doesn't shorten it.
+    #[tokio::test(start_paused = true)]
+    async fn the_rebind_window_starts_when_the_replacement_is_installed() {
+        let (mut task, _cmds) = sim_task();
 
         // An in-flight user holds the old socket for 500 ms.
         let held = task.socket.get().unwrap();
@@ -799,5 +811,15 @@ mod tests {
         assert_eq!(task.slot.rebinds.load(Ordering::Relaxed), 1);
         let rebound_at = task.last_rebind.expect("the rebind succeeded");
         assert!(rebound_at >= started + Duration::from_millis(500));
+    }
+
+    /// OBS-1: each flush reports the largest burst since the last one and
+    /// starts the next interval from zero, so a later smaller peak shows.
+    #[tokio::test]
+    async fn the_burst_gauge_restarts_each_flush() {
+        let (mut task, _cmds) = sim_task();
+        task.max_burst_datagrams.fetch_max(10, Ordering::Relaxed);
+        task.flush_counters();
+        assert_eq!(task.max_burst_datagrams.load(Ordering::Relaxed), 0);
     }
 }

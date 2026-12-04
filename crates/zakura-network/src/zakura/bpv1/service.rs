@@ -67,7 +67,7 @@ use super::{
     },
     wire::{
         message_type, read_part_prefix, Bpv1FifoQueue, Bpv1Message, DataQueueItem, HaveFlags,
-        WantEndReason, BPV1_CONTROL_KIND, BPV1_DATA_KIND, BPV1_STREAMS,
+        PushPrefix, WantEndReason, BPV1_CONTROL_KIND, BPV1_DATA_KIND, BPV1_STREAMS,
     },
 };
 use crate::zakura::{
@@ -82,6 +82,14 @@ fn local_rotation_seed(local: &NodeId) -> u64 {
     let mut word = [0u8; 8];
     word.copy_from_slice(&local.as_bytes()[..8]);
     u64::from_le_bytes(word)
+}
+
+/// The first stripe of `peer`'s holder push rotation at node `local`, for
+/// [`Bpv1FifoQueue::push_holder_interleaved`].
+pub(super) fn holder_push_offset(local: &NodeId, peer: &NodeId, stripes: u32) -> u32 {
+    let offset = peer_tiebreak(local_rotation_seed(local), peer);
+    // The remainder of a `u32` stripe count fits u32.
+    (offset % u64::from(stripes.max(1))) as u32
 }
 
 /// Converts a `zakura-quic` [`ConnLoad`] snapshot into a routing [`PathEstimate`].
@@ -264,6 +272,10 @@ enum DriverMsg {
         session_gen: u64,
     },
     WakeTick,
+    /// Runs a test's check in the driver at the message's place in its
+    /// queue.
+    #[cfg(test)]
+    Probe(Box<dyn FnOnce(&Arc<SharedNode>) + Send>),
 }
 
 /// The driver queue that carries an input.
@@ -349,8 +361,10 @@ struct SharedNode {
     verifier: Arc<dyn BlockVerifierPort>,
     fallback: Arc<dyn BlockFallbackPort>,
     verify_sem: Arc<Semaphore>,
-    /// Proof permits for proposer seeds, apart from `verify_sem`, so a seed
-    /// never waits behind other parts' proofs: its holder push waits on it.
+    /// Proof permits for proposer seeds (`PartAuth::Seed`: relay seeds,
+    /// direct copies and covers), apart from `verify_sem`, so a seed never
+    /// waits behind pulled or pushed parts' proofs: its holder push waits on
+    /// it. A relay seed can still wait behind other seeds' proofs.
     seed_verify_sem: Arc<Semaphore>,
     /// Stripe job permits: decodes go before checks.
     stripe_jobs: Arc<StripeJobGate>,
@@ -734,8 +748,9 @@ impl SharedNode {
                 input,
             } => {
                 if let Err(input) = self.send_to(&peer, session_gen, input) {
-                    let states = || self.collect_peer_states();
-                    if let Some(release) = refused_grant(peer, session_gen, input, states) {
+                    // The driver reads the pull capacities when it takes the
+                    // release.
+                    if let Some(release) = refused_grant(peer, session_gen, input, Vec::new) {
                         self.drive(release);
                     }
                 }
@@ -807,30 +822,21 @@ impl SharedNode {
                 drop(task::spawn_named("bpv1-verify-commit", async move {
                     tracing::debug!(target: "bpv1_stage", %block_id,
                         work_id = work_id.0, "commitment_check_started");
-                    let envelope = Arc::new(envelope);
                     let network = node.network.clone();
                     let chain_id = node.chain_id;
-                    let blocking_envelope = Arc::clone(&envelope);
                     let ok = match task::spawn_blocking(move || {
-                        verify_envelope_commitment(
-                            &network,
-                            Height(height),
-                            chain_id,
-                            &blocking_envelope,
-                        )
+                        verify_envelope_commitment(&network, Height(height), chain_id, &envelope)
                     })
                     .await
                     {
                         Ok(ok) => ok,
+                        // The check ends early only by panicking on the
+                        // peer's envelope or at shutdown. A rerun on the
+                        // runtime worker would panic there too, so the
+                        // envelope fails.
                         Err(error) => {
-                            // A local task error must not be attributed to the peer.
-                            tracing::warn!(%block_id, %error, "retrying BPv1 commitment check");
-                            verify_envelope_commitment(
-                                &node.network,
-                                Height(height),
-                                chain_id,
-                                &envelope,
-                            )
+                            tracing::warn!(%block_id, %error, "BPv1 commitment check did not finish");
+                            false
                         }
                     };
                     tracing::debug!(target: "bpv1_stage", %block_id,
@@ -1696,8 +1702,8 @@ fn run_queued(
         .record(started.elapsed().as_secs_f64());
 }
 
-/// The most queued messages the driver takes in one batch before it polls
-/// its deadline, path and frontier events again.
+/// The most queued messages the driver takes in one batch before it runs
+/// its due timers and polls its queues again.
 const DRIVER_BATCH: usize = 256;
 
 /// Applies `next` frontiers after `frontiers`, and keeps them as the last.
@@ -1782,6 +1788,8 @@ fn run_driver_msg(
             node.dispatch_block_step(step);
         }
         DriverMsg::WakeTick => {}
+        #[cfg(test)]
+        DriverMsg::Probe(probe) => probe(node),
     }
 }
 
@@ -1790,7 +1798,7 @@ async fn run_bpv1_driver(
     mut queues: DriverQueues,
     mut snapshots: watch::Receiver<Option<EngineSnapshot>>,
 ) {
-    let mut path_interval = time::interval(PATH_POLL_INTERVAL);
+    let mut next_path_at = Instant::now();
     let mut frontiers = None;
     let initial = snapshots
         .borrow_and_update()
@@ -1799,15 +1807,10 @@ async fn run_bpv1_driver(
     apply_frontiers(&node, &mut frontiers, initial);
 
     loop {
-        let next_tick_at = node.lock_table().next_deadline();
-        let tick_sleep = async move {
-            match next_tick_at {
-                Some(deadline) => time::sleep_until(deadline).await,
-                None => std::future::pending().await,
-            }
-        };
-        zakura_rt::pin!(tick_sleep);
-
+        // The select takes a ready queue before it polls a timer, so a
+        // steady backlog would starve a timer arm. The driver instead runs
+        // its due timers here, between any two batches (F-1008).
+        let wake_at = run_due_timers(&node, &mut next_path_at);
         zakura_rt::select! {
             biased;
             _ = node.shutdown.cancelled() => break,
@@ -1828,13 +1831,28 @@ async fn run_bpv1_driver(
                 });
             }
             next = next_frontiers(&mut snapshots) => apply_frontiers(&node, &mut frontiers, next),
-            _ = &mut tick_sleep => {
-                let states = node.collect_peer_states();
-                node.apply_block_input(BlockInput::Tick { peer_states: states });
-            }
-            _ = path_interval.tick() => run_path_tick(&node),
+            _ = time::sleep_until(wake_at) => {}
         }
     }
+}
+
+/// Steps the table's `Tick` once its earliest deadline has passed, and the
+/// path tick once `next_path_at` has. Returns when the next of them is due.
+fn run_due_timers(node: &Arc<SharedNode>, next_path_at: &mut Instant) -> Instant {
+    let now = Instant::now();
+    let mut deadline = node.lock_table().next_deadline();
+    if deadline.is_some_and(|at| at <= now) {
+        let states = node.collect_peer_states();
+        node.apply_block_input(BlockInput::Tick {
+            peer_states: states,
+        });
+        deadline = node.lock_table().next_deadline();
+    }
+    if *next_path_at <= now {
+        run_path_tick(node);
+        *next_path_at = now + PATH_POLL_INTERVAL;
+    }
+    deadline.map_or(*next_path_at, |at| at.min(*next_path_at))
 }
 
 /// Feeds every live peer's path estimate to the table in one batch, which
@@ -1954,19 +1972,6 @@ struct PullTelemetry {
     granted_arrival: Option<Arrival>,
 }
 
-struct FlaggedHave {
-    block_id: block::Hash,
-    flags: HaveFlags,
-    form: super::wire::HaveForm,
-    indices: Vec<u32>,
-}
-
-impl FlaggedHave {
-    fn covers(&self, block_id: block::Hash, index: u32) -> bool {
-        self.block_id == block_id && self.indices.binary_search(&index).is_ok()
-    }
-}
-
 impl Session {
     /// Steps the machine with `input` and runs its outputs. Returns `false`
     /// once the session must end.
@@ -2015,17 +2020,7 @@ impl Session {
                     form,
                     indices,
                 } if flags.push() => {
-                    use super::wire::HaveForm;
-                    let form = match form {
-                        HaveForm::Bitmap { len } if len < 4 => form,
-                        _ => HaveForm::List,
-                    };
-                    flagged = Some(FlaggedHave {
-                        block_id,
-                        flags,
-                        form,
-                        indices,
-                    });
+                    flagged = Some(PushPrefix::new(block_id, flags, form, indices));
                 }
                 other => {
                     if !self.run(other, flagged.as_ref()).await {
@@ -2055,7 +2050,6 @@ impl Session {
                 block_id,
                 stripe,
                 part,
-                push: false,
             });
             // A queued part only marks the send-once record; it emits nothing.
             let _ = self.state.step(
@@ -2072,7 +2066,7 @@ impl Session {
 
     /// Runs one machine output other than `ServeWant`. Returns `false` once
     /// the session must end.
-    async fn run(&mut self, output: PeerOutput, flagged: Option<&FlaggedHave>) -> bool {
+    async fn run(&mut self, output: PeerOutput, flagged: Option<&PushPrefix>) -> bool {
         let node = &self.node;
         let peer = self.peer_node;
         let session_gen = self.state.session_gen();
@@ -2091,7 +2085,9 @@ impl Session {
                     // A verified part's insert goes ahead of queued `Have`s
                     // and pulls (`DriverLane::of`). The table skips a flagged
                     // or announced slot it already holds, so the insert may
-                    // overtake the flag or `Have` that preceded its part.
+                    // overtake the flag or `Have` that preceded its part. A
+                    // relay flag that arrives after the block left
+                    // `Collecting` still relays the held seeds.
                     node.drive(input);
                     return true;
                 }
@@ -2120,10 +2116,6 @@ impl Session {
                 });
             }
             PeerOutput::PushPart { block_id, index } => {
-                let Some(prefix) = flagged.filter(|have| have.covers(block_id, index)) else {
-                    debug_assert!(false, "holder push has no flagged announcement");
-                    return true;
-                };
                 let held = {
                     let table = node.lock_table();
                     table
@@ -2142,43 +2134,30 @@ impl Session {
                         tracing::debug!(target: "bpv1_stage", %block_id, ?peer, index, ?path,
                             "holder_push_queued");
                     }
-                    let offset = peer_tiebreak(local_rotation_seed(&node.local_node), &peer);
-                    // The remainder of a `u32` stripe count fits u32.
-                    let offset = (offset % u64::from(stripes.max(1))) as u32;
-                    self.data.push_holder(
-                        DataQueueItem::FlaggedPart {
-                            holder_push: true,
-                            block_id,
-                            stripe,
-                            part,
-                            flags: prefix.flags,
-                            form: prefix.form,
-                        },
-                        offset,
-                        stripes,
-                    );
+                    let Some(item) =
+                        flagged.and_then(|f| f.flagged_part(block_id, stripe, part, true))
+                    else {
+                        debug_assert!(false, "holder push has no flagged announcement");
+                        return true;
+                    };
+                    let offset = holder_push_offset(&node.local_node, &peer, stripes);
+                    self.data.push_holder(item, offset, stripes);
                 }
             }
             PeerOutput::SendSeedPart { block_id, part } => {
-                let Some(prefix) = flagged.filter(|have| have.covers(block_id, part.index()))
-                else {
-                    debug_assert!(false, "proposer seed has no flagged announcement");
-                    return true;
-                };
                 let stripe = node
                     .lock_table()
                     .admitted_descriptor(&block_id)
                     .and_then(|(c, _)| c.split_index(part.index()))
                     .map(|(s, _)| s)
                     .unwrap_or(0);
-                self.data.push(DataQueueItem::FlaggedPart {
-                    holder_push: false,
-                    block_id,
-                    stripe,
-                    part,
-                    flags: prefix.flags,
-                    form: prefix.form,
-                });
+                let Some(item) =
+                    flagged.and_then(|f| f.flagged_part(block_id, stripe, part, false))
+                else {
+                    debug_assert!(false, "proposer seed has no flagged announcement");
+                    return true;
+                };
+                self.data.push(item);
             }
             PeerOutput::SendWantEnd {
                 want_id,
@@ -2240,19 +2219,18 @@ impl Session {
                     tracing::debug!(target: "bpv1_stage", block_id = %token.block_id, ?peer,
                         index = token.index, session_gen = token.session_gen,
                         "part_proof_started");
-                    // The blocking task shares the frame, so a retry after a
-                    // local task error needs no copy of it.
-                    let payload = Arc::new(payload);
-                    let frame = Arc::clone(&payload);
                     let verified = match task::spawn_blocking(move || {
-                        parse_and_verify_part_frame(&frame, &key, token.index)
+                        parse_and_verify_part_frame(&payload, &key, token.index)
                     })
                     .await
                     {
                         Ok(verified) => verified,
+                        // The proof ends early only by panicking on the
+                        // peer's frame or at shutdown. A rerun on the runtime
+                        // worker would panic there too, so the part fails.
                         Err(error) => {
-                            tracing::warn!(block_id = %token.block_id, %error, "retrying BPv1 part proof");
-                            parse_and_verify_part_frame(&payload, &key, token.index)
+                            tracing::warn!(block_id = %token.block_id, %error, "BPv1 part proof did not finish");
+                            None
                         }
                     };
                     tracing::debug!(target: "bpv1_stage", block_id = %token.block_id, ?peer,
@@ -2337,8 +2315,7 @@ impl Session {
                 stripe,
                 index,
                 bytes,
-                push,
-            } => self.part_written(block_id, stripe, index, bytes, push, false),
+            } => self.part_written(block_id, stripe, index, bytes, false, false),
             Written::FlaggedPart {
                 block_id,
                 stripe,
@@ -2416,9 +2393,6 @@ pub(super) enum Written {
         stripe: u32,
         index: u32,
         bytes: u64,
-        /// A part behind a flagged `Have`: a holder push or a proposer seed
-        /// (decision-24).
-        push: bool,
     },
     FlaggedPart {
         block_id: block::Hash,
@@ -2453,14 +2427,12 @@ impl Written {
                 block_id,
                 stripe,
                 part,
-                push,
             } => Written::Part {
                 block_id,
                 stripe,
                 index: part.index(),
                 // usize -> u64 widens on every supported target.
                 bytes: part.wire_payload().len() as u64,
-                push,
             },
             DataQueueItem::FlaggedPart {
                 block_id,
@@ -2473,6 +2445,7 @@ impl Written {
                 block_id,
                 stripe,
                 index: part.index(),
+                // usize -> u64 widens on every supported target.
                 bytes: part.wire_payload().len() as u64,
                 flags,
                 holder_push,
@@ -2693,13 +2666,7 @@ impl DataWriter {
         if self.in_flight.is_some() {
             return;
         }
-        while !self.queue.is_empty() {
-            // A `Want` reply behind a holder push goes first, so pushes never
-            // delay a pull's reply (Plan 15 Fix 3.3).
-            if self.queue.next_is_holder_push() && self.queue.promote_reply() {
-                continue;
-            }
-            let item = self.queue.pop_front().expect("the BPv1 queue has a head");
+        while let Some(item) = self.queue.pop_for_write() {
             if tracing::enabled!(target: "bpv1_stage", tracing::Level::DEBUG) {
                 self.trace_holder_push(&item);
             }
@@ -3635,6 +3602,70 @@ mod tests {
         let urgent = DriverLane::Urgent;
         assert_eq!(ran, [(urgent, 1), (urgent, 2), (urgent, 3)]);
         assert!(queues.normal.try_recv().is_ok());
+    }
+
+    /// F-1008: a table deadline that passes while the driver works through
+    /// a backlog runs after the batch in flight, ahead of the batches queued
+    /// behind it.
+    #[tokio::test(start_paused = true)]
+    async fn a_due_deadline_runs_between_backlogged_batches() {
+        use super::super::{
+            blocks::PENDING_META_AGE,
+            blocks_tests::missing_parent,
+            test_support::{make_envelope, node_id},
+        };
+        let shutdown = CancellationToken::new();
+        let (_service, handle) = Bpv1Service::start(
+            ZakuraBpv1Config::default(),
+            HavePacing::default(),
+            Profile::TINY,
+            zakura_chain::parameters::Network::new_regtest(Default::default()),
+            node_id(1),
+            Bpv1Ports::default(),
+            shutdown.clone(),
+        );
+        let node = &handle.node;
+        // Let the driver reach its select.
+        tokio::task::yield_now().await;
+
+        // Metadata whose parent is missing waits until `PENDING_META_AGE`.
+        {
+            let mut table = node.lock_table();
+            let now = Instant::now();
+            let coding = Profile::TINY.derive_coding(64, 2).unwrap();
+            let received = table.step(
+                now,
+                BlockInput::MetaReceived {
+                    envelope: make_envelope(
+                        block::Hash([0x62; 32]),
+                        coding,
+                        [0xAA; 32],
+                        node_id(2),
+                    ),
+                    from_peer: node_id(2),
+                    session_gen: 1,
+                },
+            );
+            missing_parent(&mut table, now, &received, block::Hash([0x61; 32]));
+            assert_eq!(table.pending_meta_len(), 1);
+        }
+
+        // A full batch, then a probe in the next one.
+        for _ in 0..DRIVER_BATCH {
+            node.driver_tx.send(DriverMsg::WakeTick);
+        }
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        node.driver_tx.send(DriverMsg::Probe(Box::new(move |node| {
+            let _ = seen_tx.send(node.lock_table().pending_meta_len());
+        })));
+        // The deadline passes before the driver takes the first batch.
+        tokio::time::advance(PENDING_META_AGE).await;
+        assert_eq!(
+            seen_rx.await.expect("the driver runs the probe"),
+            0,
+            "the entry ages out before the second batch"
+        );
+        shutdown.cancel();
     }
 
     /// Plan 15 Fix 4.2: part writes add to the block's count without a

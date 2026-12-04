@@ -42,7 +42,7 @@ const _: () = assert!(
 /// concurrent-block bound's largest W2 blocks, and at least 32 MiB.
 pub const DEFAULT_PART_RETENTION_BUDGET_BYTES: u64 = DEFAULT_PART_BUFFER_BYTES;
 
-/// Default inline BLAKE3 proof-verification concurrency (`opt-3`).
+/// Default BLAKE3 proof-verification concurrency per lane (`opt-3`).
 pub const DEFAULT_VERIFY_CONCURRENCY: usize = 8;
 
 /// Default Reed–Solomon decode/re-encode worker concurrency.
@@ -235,9 +235,15 @@ pub struct ZakuraBpv1Config {
     pub early_age_ms: u64,
     /// BPv1 retained part-buffer byte budget (`part_buffer.bytes` cap).
     pub part_retention_budget_bytes: u64,
-    /// Maximum concurrent inline BLAKE3 part-proof verifications (`opt-3`).
+    /// Maximum concurrent BLAKE3 part-proof verifications per lane
+    /// (`opt-3`). Proposer seeds and all other parts each take up to this
+    /// many blocking threads, so the node runs at most twice this many
+    /// proofs at once.
     pub verify_concurrency: usize,
     /// Maximum concurrent Reed–Solomon stripe decode / re-encode check jobs.
+    /// It bounds the jobs in flight, not their CPU use: a long stripe codes
+    /// its columns on rayon's global pool, so one job can use every rayon
+    /// worker.
     pub decode_concurrency: usize,
 }
 

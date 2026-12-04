@@ -1459,7 +1459,9 @@ fn shed_alternates<E>(
     freed
 }
 
-/// A per-block, per-peer pseudorandom rank from this node's block `seed`.
+/// A per-peer pseudorandom rank from `seed`. The holder push rotation seeds
+/// it with this node's id, so a peer's first stripe differs from holder to
+/// holder but stays the same from block to block.
 pub(super) fn peer_tiebreak(seed: u64, peer: &NodeId) -> u64 {
     let bytes = peer.as_bytes();
     let mut word = [0u8; 8];
@@ -3618,11 +3620,16 @@ impl BlockTable {
         relay: bool,
         step: &mut BlockStep,
     ) {
-        let Some(block) = self
-            .blocks
-            .get_mut(&block_id)
-            .filter(|b| b.phase == BlockPhase::Collecting)
-        else {
+        // A relay flag can reach the table after the block's other parts
+        // made it assemblable: the urgent lane runs inserts ahead of it. The
+        // block still holds its parts, and this holder still owes its relay
+        // seeds, so the flag counts in every phase that keeps parts.
+        let Some(block) = self.blocks.get_mut(&block_id).filter(|b| {
+            matches!(
+                b.phase,
+                BlockPhase::Collecting | BlockPhase::Verifying | BlockPhase::Done
+            )
+        }) else {
             return;
         };
         let mut held: Vec<u32> = Vec::new();
@@ -4060,6 +4067,7 @@ impl BlockTable {
             return false;
         };
         let k = block.meta.coding.k;
+        // Widening u32 to usize is lossless on supported targets.
         let Some(st) = block.stripes.get_mut(stripe as usize) else {
             return false;
         };

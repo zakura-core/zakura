@@ -49,8 +49,8 @@ use super::{
     tree::VerifiedPart,
     unknown_parent::UnknownParentVerdict,
     wire::{
-        encode_part_frame, part_payload_len, Bpv1Message, HaveFlags, HaveForm, WantBitmap,
-        WantEndReason, BPV1_CONTROL_KIND, BPV1_DATA_KIND, ZAKURA_CAP_BPV1,
+        encode_part_frame, part_payload_len, Bpv1Message, DataQueueItem, HaveFlags, HaveForm,
+        PushPrefix, WantBitmap, WantEndReason, BPV1_CONTROL_KIND, BPV1_DATA_KIND, ZAKURA_CAP_BPV1,
     },
 };
 use crate::zakura::{
@@ -991,13 +991,68 @@ impl MachineMesh {
             }
         }
         let peer_id = self.nodes[peer].id;
+        // As `Session::execute` does, a push-flagged `Have` sends nothing:
+        // each flagged part behind it goes out behind its own copy of the flag.
+        let mut flagged = None;
         for output in step.outputs {
+            if let PeerOutput::SendHave {
+                block_id,
+                flags,
+                form,
+                indices,
+            } = &output
+            {
+                if flags.push() {
+                    flagged = Some(PushPrefix::new(*block_id, *flags, *form, indices.clone()));
+                    continue;
+                }
+            }
             let states = || self.peer_states_for(node);
             match route_peer_output(peer_id, session_gen, output, states) {
                 PeerRoute::Table(input) => self.step_table(node, input),
-                PeerRoute::Session(output) => self.session_output(node, peer, output),
+                PeerRoute::Session(output) => {
+                    self.session_output(node, peer, output, flagged.as_ref());
+                }
             }
         }
+    }
+
+    /// Sends the flagged part `part` of `block_id` behind its one-index
+    /// flagged `Have`, as the data writer writes a
+    /// [`DataQueueItem::FlaggedPart`].
+    fn send_flagged_part(
+        &mut self,
+        node: usize,
+        peer: usize,
+        flagged: Option<&PushPrefix>,
+        block_id: block::Hash,
+        part: VerifiedPart,
+        holder_push: bool,
+    ) {
+        let index = part.index();
+        let stripe = self.nodes[node]
+            .table
+            .admitted_descriptor(&block_id)
+            .and_then(|(c, _)| c.split_index(index))
+            .map_or(0, |(s, _)| s);
+        // bpv1-72: every pushed part follows its flag on the link.
+        let Some(DataQueueItem::FlaggedPart {
+            flags, form, part, ..
+        }) = flagged.and_then(|f| f.flagged_part(block_id, stripe, part, holder_push))
+        else {
+            panic!("bpv1-72 pushed part {index} without its flag");
+        };
+        self.send(
+            node,
+            peer,
+            MeshFrame::Have {
+                block_id,
+                flags,
+                form,
+                indices: vec![index],
+            },
+        );
+        self.send(node, peer, MeshFrame::Part { block_id, part });
     }
 
     fn apply_block_step(&mut self, node: usize, step: BlockStep) {
@@ -1115,7 +1170,13 @@ impl MachineMesh {
 
     /// Runs one session output: writes go to the wire, serving reads the
     /// table, and proof work completes at once with the part that arrived.
-    fn session_output(&mut self, node: usize, peer: usize, output: PeerOutput) {
+    fn session_output(
+        &mut self,
+        node: usize,
+        peer: usize,
+        output: PeerOutput,
+        flagged: Option<&PushPrefix>,
+    ) {
         match output {
             PeerOutput::SendControl(msg) => {
                 self.send(node, peer, MeshFrame::Control(*msg));
@@ -1123,6 +1184,7 @@ impl MachineMesh {
             PeerOutput::SendHeaderMeta(msg) => {
                 self.send(node, peer, MeshFrame::HeaderMeta(*msg));
             }
+            // `apply_peer_step` keeps each push-flagged `Have` for its parts.
             PeerOutput::SendHave {
                 block_id,
                 flags,
@@ -1141,11 +1203,6 @@ impl MachineMesh {
                 );
             }
             PeerOutput::PushPart { block_id, index } => {
-                // bpv1-72: every pushed part follows its flag on the link.
-                assert!(
-                    self.wire.flagged.contains(&(node, peer, block_id, index)),
-                    "bpv1-72 pushed part {index} without its flag"
-                );
                 assert_ne!(
                     self.envelopes[&block_id].proposer_node, self.nodes[peer].id,
                     "bpv1-71 pushed a part to the proposer"
@@ -1155,18 +1212,10 @@ impl MachineMesh {
                     .get_part(&block_id, index)
                     .cloned()
                     .expect("bpv1-71 a holder pushes only a part it holds");
-                self.send(node, peer, MeshFrame::Part { block_id, part });
+                self.send_flagged_part(node, peer, flagged, block_id, part, true);
             }
             PeerOutput::SendSeedPart { block_id, part, .. } => {
-                // bpv1-72: every seed follows its flag on the link.
-                assert!(
-                    self.wire
-                        .flagged
-                        .contains(&(node, peer, block_id, part.index())),
-                    "bpv1-72 seed {} without its flag",
-                    part.index()
-                );
-                self.send(node, peer, MeshFrame::Part { block_id, part });
+                self.send_flagged_part(node, peer, flagged, block_id, part, false);
             }
             PeerOutput::SendWantEnd {
                 want_id,

@@ -95,12 +95,13 @@ use crate::zakura::{
             route_peer_output, BlockRoute, PeerRoute,
         },
         service::{
-            control_input, data_input, parse_and_verify_part_frame, verify_envelope_commitment,
+            control_input, data_input, holder_push_offset, parse_and_verify_part_frame,
+            verify_envelope_commitment,
         },
         unknown_parent::UnknownParentVerdict,
         wire::{
             encode_part_frame, message_type, Bpv1FifoQueue, Bpv1Message, DataQueueItem, HaveFlags,
-            HaveForm, WantBitmap, WantEndReason, PROPAGATION_DEPTH,
+            HaveForm, PushPrefix, WantBitmap, WantEndReason, PROPAGATION_DEPTH,
         },
     },
     wire_codec::encode_frame,
@@ -514,7 +515,7 @@ impl Mesh {
             .sessions
             .get_mut(&peer)
             .expect("candidates have sessions");
-        let Some(item) = session.writer.pop_front() else {
+        let Some(item) = session.writer.pop_for_write() else {
             // The proposer's direct copies keep an idle upload busy.
             self.step_peer(node, peer, PeerInput::DataIdle);
             return;
@@ -1236,7 +1237,33 @@ impl Mesh {
         hit_peer_step(&mut self.summary.reached, &input, &step.outputs);
         let session_gen = session.state.session_gen();
         let mut work: VecDeque<PeerOutput> = step.outputs.into();
+        // As `Session::execute` does, a push-flagged `Have` queues nothing:
+        // each flagged part behind it carries its own copy of the flag.
+        let mut flagged = None;
         while let Some(output) = work.pop_front() {
+            if let PeerOutput::SendHave {
+                block_id,
+                flags,
+                form,
+                indices,
+            } = output
+            {
+                if flags.push() {
+                    flagged = Some(PushPrefix::new(block_id, flags, form, indices));
+                } else {
+                    self.push_data(
+                        node,
+                        peer,
+                        DataQueueItem::Have {
+                            block_id,
+                            flags,
+                            form,
+                            indices,
+                        },
+                    );
+                }
+                continue;
+            }
             if let PeerOutput::ServeWant {
                 want_id,
                 block_id,
@@ -1265,7 +1292,9 @@ impl Mesh {
             let states = || self.peer_states(node);
             match route_peer_output(remote, session_gen, output, states) {
                 PeerRoute::Table(input) => self.step_table(node, input),
-                PeerRoute::Session(output) => self.session_output(node, peer, output),
+                PeerRoute::Session(output) => {
+                    self.session_output(node, peer, output, flagged.as_ref());
+                }
             }
         }
         if self.nodes[node]
@@ -1300,7 +1329,6 @@ impl Mesh {
                 block_id,
                 stripe,
                 part,
-                push: false,
             });
             let queued = PeerInput::ServePartQueued(ServePartQueued {
                 want_id,
@@ -1316,7 +1344,13 @@ impl Mesh {
     }
 
     /// Runs one session output that stays with the session.
-    fn session_output(&mut self, node: usize, peer: usize, output: PeerOutput) {
+    fn session_output(
+        &mut self,
+        node: usize,
+        peer: usize,
+        output: PeerOutput,
+        flagged: Option<&PushPrefix>,
+    ) {
         let session_gen = match self.nodes[node].sessions.get(&peer) {
             Some(s) => s.state.session_gen(),
             None => return,
@@ -1337,56 +1371,38 @@ impl Mesh {
                     s.writer.push_header_meta(message);
                 }
             }
-            PeerOutput::SendHave {
-                block_id,
-                flags,
-                form,
-                indices,
-            } => self.push_data(
-                node,
-                peer,
-                DataQueueItem::Have {
-                    block_id,
-                    flags,
-                    form,
-                    indices,
-                },
-            ),
             PeerOutput::PushPart { block_id, index } => {
                 let table = &self.nodes[node].table;
                 let held = table
                     .admitted_descriptor(&block_id)
-                    .and_then(|(c, _)| c.split_index(index))
+                    .and_then(|(c, _)| Some((c.split_index(index)?, c.stripes)))
                     .zip(table.get_part(&block_id, index).cloned());
-                if let Some(((stripe, _), part)) = held {
-                    self.push_data(
-                        node,
-                        peer,
-                        DataQueueItem::Part {
-                            block_id,
-                            stripe,
-                            part,
-                            push: true,
-                        },
-                    );
+                if let Some((((stripe, _), stripes), part)) = held {
+                    let item = flagged
+                        .and_then(|f| f.flagged_part(block_id, stripe, part, true))
+                        .unwrap_or_else(|| {
+                            panic!("{MESH}: node {node} pushed part {index} without its flag")
+                        });
+                    let offset =
+                        holder_push_offset(&self.nodes[node].id, &self.nodes[peer].id, stripes);
+                    if let Some(s) = self.nodes[node].sessions.get_mut(&peer) {
+                        s.writer.push_holder_interleaved(item, offset, stripes);
+                    }
                 }
             }
             PeerOutput::SendSeedPart { block_id, part } => {
+                let index = part.index();
                 let stripe = self.nodes[node]
                     .table
                     .admitted_descriptor(&block_id)
-                    .and_then(|(c, _)| c.split_index(part.index()))
+                    .and_then(|(c, _)| c.split_index(index))
                     .map_or(0, |(s, _)| s);
-                self.push_data(
-                    node,
-                    peer,
-                    DataQueueItem::Part {
-                        block_id,
-                        stripe,
-                        part,
-                        push: true,
-                    },
-                );
+                let item = flagged
+                    .and_then(|f| f.flagged_part(block_id, stripe, part, false))
+                    .unwrap_or_else(|| {
+                        panic!("{MESH}: node {node} sent seed {index} without its flag")
+                    });
+                self.push_data(node, peer, item);
             }
             PeerOutput::SendWantEnd {
                 want_id,

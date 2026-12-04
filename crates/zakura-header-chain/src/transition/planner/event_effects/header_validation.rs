@@ -1,5 +1,7 @@
 //! Shared retained-context and contextual header checks for event handlers.
 
+use std::collections::VecDeque;
+
 use chrono::{DateTime, Utc};
 use zakura_chain::{block, parameters::Network, work::difficulty::CompactDifficulty};
 
@@ -8,6 +10,7 @@ use super::super::{
     TransitionFailure,
 };
 use crate::graph::{HeaderGraphView, HeaderNode};
+use crate::transition::engine::FinalizedContextEntry;
 use crate::{
     EligibilityReason, Frontier, HeaderValidationFacts, HeaderValidationState, StoreError,
     TransitionContext,
@@ -62,30 +65,79 @@ fn retained_graph_context<G: HeaderGraphView>(
     context
 }
 
-/// Returns whether the retained graph alone supplies the difficulty/time context for `parent`.
+/// Returns whether the retained graph plus the engine's bounded finalized context supply the
+/// difficulty/time context for `parent`.
 ///
 /// When it does, [`retained_header_context`] never reads a durable lease for a walk that starts
 /// at `parent` or passes through it. A `parent` the graph does not retain returns `false`.
 pub(in crate::transition::planner) fn graph_retains_header_context<G: HeaderGraphView>(
     graph: &G,
+    finalized_context: &VecDeque<FinalizedContextEntry>,
     parent: block::Hash,
 ) -> bool {
     let Some(node) = graph.view_header_node(parent) else {
         return false;
     };
-    required_context_len(Frontier::new(node.height, node.hash))
-        .is_ok_and(|required| retained_graph_walk(graph, parent).take(required).count() == required)
+    let Ok(required) = required_context_len(Frontier::new(node.height, node.hash)) else {
+        return false;
+    };
+    let mut walked = 0usize;
+    let mut last_node = None;
+    for current in retained_graph_walk(graph, parent).take(required) {
+        walked += 1;
+        last_node = Some(current);
+    }
+    if walked == required {
+        return true;
+    }
+    let remaining = required - walked;
+    let Some(tail) = last_node else {
+        return false;
+    };
+    let finalized = graph.view_finalized_frontier();
+    tail.hash == finalized.hash
+        && tail.height == finalized.height
+        && finalized_context.len() >= remaining
+        && finalized_context
+            .front()
+            .is_some_and(|first| first.frontier.hash == tail.parent_hash)
 }
 
-/// Reconstruct difficulty/time context for a retained parent, splicing durable leases when needed.
+/// Reconstruct difficulty/time context for a retained parent, using the engine's finalized
+/// context first and splicing durable leases only when that still runs short.
 pub(in crate::transition::planner) fn retained_header_context<G: HeaderGraphView>(
     graph: &G,
+    finalized_context: &VecDeque<FinalizedContextEntry>,
     parent: Frontier,
     facts: Option<&crate::HeaderValidationFacts>,
     transition: &TransitionContext<'_>,
 ) -> Result<Vec<(CompactDifficulty, DateTime<Utc>)>, TransitionFailure> {
     let required = required_context_len(parent)?;
     let mut context = retained_graph_context(graph, parent, required);
+    if context.len() < required {
+        let remaining = required - context.len();
+        let finalized = graph.view_finalized_frontier();
+        if context
+            .last()
+            .is_some_and(|(_, _, frontier)| *frontier == finalized)
+            && finalized_context.len() >= remaining
+        {
+            let tail_parent = graph
+                .view_header_node(finalized.hash)
+                .map(|node| node.parent_hash);
+            if finalized_context
+                .front()
+                .is_some_and(|first| Some(first.frontier.hash) == tail_parent)
+            {
+                context.extend(
+                    finalized_context
+                        .iter()
+                        .take(remaining)
+                        .map(|entry| (entry.difficulty_threshold, entry.time, entry.frontier)),
+                );
+            }
+        }
+    }
     if context.len() < required {
         splice_durable_lease(&mut context, parent, required, facts, transition)?;
     }
@@ -200,6 +252,7 @@ pub(in crate::transition::planner) fn check_contextual_difficulty_and_time(
 /// Validate a full-state header against observable and retained contextual rules.
 pub(super) fn validate_full_state_header<G: HeaderGraphView>(
     graph: &G,
+    finalized_context: &VecDeque<FinalizedContextEntry>,
     parent: Frontier,
     header: &crate::VerifiedHeaderRef,
     facts: Option<&HeaderValidationFacts>,
@@ -233,7 +286,7 @@ pub(super) fn validate_full_state_header<G: HeaderGraphView>(
         )
         .into());
     }
-    let contextual = retained_header_context(graph, parent, facts, context)?;
+    let contextual = retained_header_context(graph, finalized_context, parent, facts, context)?;
     check_contextual_difficulty_and_time(
         header.header.time,
         header.header.difficulty_threshold,

@@ -112,8 +112,11 @@ pub(super) fn needs_validation_lease(
     lease_root: zakura_chain::block::Hash,
     context: &TransitionContext<'_>,
 ) -> bool {
-    !event_effects::header_validation::graph_retains_header_context(engine.graph(), walk_from)
-        || admission::retention_reference_needs_lease(lease_root, context)
+    !event_effects::header_validation::graph_retains_header_context(
+        engine.graph(),
+        engine.finalized_context(),
+        walk_from,
+    ) || admission::retention_reference_needs_lease(lease_root, context)
 }
 
 /// Derive one atomic transition without mutating the engine.

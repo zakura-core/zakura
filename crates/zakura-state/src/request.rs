@@ -2150,6 +2150,12 @@ pub enum ReadRequest {
         parent_hash: block::Hash,
     },
 
+    /// Get the frontier of a retained header without reading its predecessors.
+    RetainedHeaderFrontier {
+        /// Hash on the selected chain or a retained fork.
+        hash: block::Hash,
+    },
+
     /// Resolve one current branch-owned VCT repair to its exact selected request context.
     VctRepairContext {
         /// Complete owner that the scheduler captured when it scheduled the repair.
@@ -2497,6 +2503,7 @@ impl ReadRequest {
             ReadRequest::HeaderChainSnapshot => "header_chain_snapshot",
             ReadRequest::HeaderLocator { .. } => "header_locator",
             ReadRequest::HeaderValidationLease { .. } => "header_validation_lease",
+            ReadRequest::RetainedHeaderFrontier { .. } => "retained_header_frontier",
             ReadRequest::VctRepairContext { .. } => "vct_repair_context",
             ReadRequest::AcquireRetainedHeaderPath { .. } => "acquire_retained_header_path",
             ReadRequest::ReadRetainedHeaderPath { .. } => "read_retained_header_path",

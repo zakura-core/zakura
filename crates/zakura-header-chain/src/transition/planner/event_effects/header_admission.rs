@@ -61,8 +61,13 @@ pub(super) fn admit_prepared_headers(
             .into(),
         );
     }
-    let mut contextual =
-        retained_header_context(projected.graph(), parent_frontier, facts, context)?;
+    let mut contextual = retained_header_context(
+        projected.graph(),
+        engine.finalized_context(),
+        parent_frontier,
+        facts,
+        context,
+    )?;
     let mut parent = parent_frontier;
     let admission_now = context.clock.now();
     let future_limit = admission_now.checked_add_signed(Duration::hours(2)).ok_or(

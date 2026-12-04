@@ -6,13 +6,19 @@
 //! so it can wait (`decision-10`). The gate grants at most
 //! `decode_concurrency` permits at once, as the shared semaphore before
 //! it did. A freed permit goes to the oldest waiting decode, and to the
-//! oldest waiting check only when no decode waits.
+//! oldest waiting check when no decode waits. A check still waits for at
+//! most [`DECODES_PER_CHECK`] decodes, because a regenerated pushed seed
+//! goes out only after its stripe's check, and new blocks' decodes could
+//! otherwise hold it back for as long as they keep coming.
 
 use std::{collections::VecDeque, sync::Arc};
 
 use zakura_rt::sync::{oneshot, Mutex, MutexGuard, PoisonError};
 
 use super::blocks::StripeJob;
+
+/// The most decodes that take a freed permit ahead of a waiting check.
+pub const DECODES_PER_CHECK: usize = 4;
 
 /// Permits for stripe jobs. Decodes take a freed permit before checks.
 #[derive(Debug)]
@@ -28,6 +34,8 @@ struct GateState {
     decodes: VecDeque<oneshot::Sender<StripeJobPermit>>,
     /// Waiting checks, oldest first.
     checks: VecDeque<oneshot::Sender<StripeJobPermit>>,
+    /// Decodes that took a permit while the oldest check waited.
+    decodes_ahead: usize,
 }
 
 /// One stripe job's permit. Dropping it hands the permit to the next
@@ -46,6 +54,7 @@ impl StripeJobGate {
                 free: permits.max(1),
                 decodes: VecDeque::new(),
                 checks: VecDeque::new(),
+                decodes_ahead: 0,
             }),
         })
     }
@@ -85,16 +94,29 @@ impl StripeJobGate {
     }
 
     /// Passes a released permit to the oldest waiting decode, else to the
-    /// oldest waiting check, else frees it. A waiter that stopped waiting
-    /// is skipped.
+    /// oldest waiting check, else frees it. The oldest check goes first once
+    /// [`DECODES_PER_CHECK`] decodes went ahead of it. A waiter that stopped
+    /// waiting is skipped.
     fn release(self: &Arc<Self>) {
         loop {
             let next = {
                 let mut state = self.lock();
-                let next = state
-                    .decodes
-                    .pop_front()
-                    .or_else(|| state.checks.pop_front());
+                let check_due = state.decodes_ahead >= DECODES_PER_CHECK;
+                let next = match state.decodes.pop_front() {
+                    Some(decode) if !check_due || state.checks.is_empty() => {
+                        if !state.checks.is_empty() {
+                            state.decodes_ahead += 1;
+                        }
+                        Some(decode)
+                    }
+                    decode => {
+                        if let Some(decode) = decode {
+                            state.decodes.push_front(decode);
+                        }
+                        state.decodes_ahead = 0;
+                        state.checks.pop_front()
+                    }
+                };
                 let Some(next) = next else {
                     state.free += 1;
                     return;
@@ -210,5 +232,34 @@ mod tests {
             poll(&mut acquire(&gate, StripeJob::Decode)).is_some(),
             "the permit is free again"
         );
+    }
+
+    /// A steady stream of decodes delays a waiting check by at most
+    /// `DECODES_PER_CHECK` grants; the decodes then go on.
+    #[test]
+    fn a_check_waits_behind_at_most_decodes_per_check_decodes() {
+        use super::DECODES_PER_CHECK;
+        let gate = StripeJobGate::new(1);
+        let mut running = poll(&mut acquire(&gate, StripeJob::Decode)).expect("a permit is free");
+        let mut check = acquire(&gate, StripeJob::Check);
+        assert!(poll(&mut check).is_none());
+        for _ in 0..DECODES_PER_CHECK {
+            // A new decode arrives behind each running one.
+            let mut decode = acquire(&gate, StripeJob::Decode);
+            assert!(poll(&mut decode).is_none());
+            drop(running);
+            running = poll(&mut decode).expect("the waiting decode goes first");
+            assert!(poll(&mut check).is_none(), "the check yields to decodes");
+        }
+        let mut decode = acquire(&gate, StripeJob::Decode);
+        assert!(poll(&mut decode).is_none());
+        drop(running);
+        let checking = poll(&mut check).expect("the check's turn came");
+        assert!(
+            poll(&mut decode).is_none(),
+            "the decode waits for the check"
+        );
+        drop(checking);
+        assert!(poll(&mut decode).is_some(), "decodes go on after the check");
     }
 }

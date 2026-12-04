@@ -7794,3 +7794,97 @@ fn proposer_degraded_exclusion_is_capped_at_the_worst_fifth() {
         .count();
     assert_eq!(audit.active_holders, active, "{audit:?}");
 }
+
+/// Plan 14 stress (tool-4): a 12-node mesh where three nodes are throttled
+/// (slow, lossy outgoing links) and hold some of the proposer's source
+/// parts. Every node, the throttled ones included, reconstructs the block.
+/// Healthy receivers fill the gaps by pulling from healthy suppliers, ask
+/// the throttled nodes for almost nothing, and see no `WantLate` storm.
+#[test]
+fn plan14_throttled_nodes_stay_out_of_pulls_without_late_storm() {
+    let mut block_cfg = BlockConfig::for_profile(Profile::TINY);
+    block_cfg.nearby_backup_pull_rtt = Duration::from_millis(25);
+    block_cfg.pipeline_pulls = true;
+    let peer_cfg = PeerConfig::for_profile(Profile::TINY);
+    let count = 12;
+    let mut mesh = MachineMesh::new(count, block_cfg);
+    let throttled = [9usize, 10, 11];
+    let fast = LinkProfile::new(Duration::from_millis(5), 2_000_000);
+    let slow = LinkProfile::new(Duration::from_millis(1_500), 50);
+    let estimate = |to: usize| {
+        let lossy = throttled.contains(&to);
+        Some(PathEstimate {
+            min_rtt: Some(Duration::from_millis(10)),
+            rate_in: Some(2_000_000),
+            rate_out: Some(2_000_000),
+            // Throttled hosts lost 6–12% in B6-2.
+            loss_ppm: Some(if lossy { 80_000 } else { 1_000 }),
+        })
+    };
+    // The proposer links only to nodes 1..=4 and the throttled nodes, so
+    // receivers 5..=8 get every part from those holders.
+    for a in 0..count as usize {
+        for b in a + 1..count as usize {
+            if a == 0 && (5..=8).contains(&b) {
+                continue;
+            }
+            let link = |from: usize| {
+                if throttled.contains(&from) {
+                    slow
+                } else {
+                    fast
+                }
+            };
+            mesh.connect(a, b, link(a), link(b), peer_cfg, estimate(b), estimate(a));
+        }
+    }
+    // The proposer pushes source parts only, so a stripe whose source part
+    // sits on a throttled holder needs a pull or a decode.
+    mesh.nodes[0].source_first_push = true;
+    let block_id = propose_two_stripe_block(&mut mesh);
+    let deadline = mesh.now + Duration::from_secs(10);
+    mesh.run_until(deadline);
+    mesh.assert_honest_links_open();
+    for idx in 0..count as usize {
+        assert!(
+            mesh.verified(idx, &block_id),
+            "node {idx} reconstructs; phase={:?}",
+            mesh.nodes[idx].table.block_phase(&block_id)
+        );
+    }
+    let healthy: Vec<usize> = (1..count as usize)
+        .filter(|idx| !throttled.contains(idx))
+        .collect();
+    let id_of = |idx: usize| mesh.nodes[idx].id;
+    let mut to_throttled = 0usize;
+    // Pulls from the healthy suppliers, by supplier.
+    let mut to_tied: std::collections::HashMap<NodeId, usize> = Default::default();
+    let mut late = 0usize;
+    for &idx in &healthy {
+        let node = &mesh.nodes[idx];
+        for (_, peer, _, _, slots) in &node.grants {
+            let parts = slots.iter().count();
+            if throttled.iter().any(|&t| id_of(t) == *peer) {
+                to_throttled += parts;
+            }
+            if !throttled.iter().any(|&t| id_of(t) == *peer) {
+                *to_tied.entry(*peer).or_default() += parts;
+            }
+        }
+        late += node
+            .block_events
+            .iter()
+            .filter(|(_, event)| matches!(event, BlockEvent::PullLate { .. }))
+            .count();
+    }
+    let pulled: usize = to_tied.values().sum();
+    assert!(pulled > 0, "the gaps need pulls");
+    assert!(
+        to_throttled * 10 <= pulled,
+        "healthy receivers rarely pull from throttled nodes: {to_throttled} vs {pulled}"
+    );
+    assert!(
+        late <= healthy.len(),
+        "no WantLate storm: {late} late pulls"
+    );
+}

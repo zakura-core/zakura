@@ -15,9 +15,9 @@ use zakura_chain::block;
 use zakura_header_chain::Frontier;
 use zakura_network::zakura::bpv1::{
     encode_body, encode_part_frame, Arrival, BlockAdmitted, BlockPhase, Bpv1Message,
-    CoinbaseBinding, PeerConfig, PeerEvent, PeerInput, PeerOutput, PeerState, PeerStep, Profile,
-    PullGranted, RecvPartPrefix, RecvWantEnd, VerifiedPart, WantBitmap, WantEndReason,
-    LIVENESS_COOLDOWN, PROPAGATION_DEPTH,
+    CoinbaseBinding, HolderPolicy, PeerConfig, PeerEvent, PeerInput, PeerOutput, PeerState,
+    PeerStep, Profile, PullGranted, RecvPartPrefix, RecvWantEnd, VerifiedPart, WantBitmap,
+    WantEndReason, ZakuraBpv1Config, LIVENESS_COOLDOWN, PROPAGATION_DEPTH,
 };
 use zakura_quic::{NodeId, NodeSecretKey};
 use zakura_rt::{
@@ -477,6 +477,8 @@ fn bpv1_76_82_a_node_far_behind_catches_up_and_hands_off_to_bpv1() {
         mirrors: 2,
         body_bytes: 2_000,
         verify_delay: Duration::from_millis(20),
+        bpv1: ZakuraBpv1Config::default(),
+        data_delays: Vec::new(),
     };
     let seen = run_mesh(scenario, |director| async move {
         let mesh = &director.mesh;
@@ -544,6 +546,8 @@ fn at_tip() -> MeshScenario {
         mirrors: 2,
         body_bytes: 2_000,
         verify_delay: Duration::from_millis(20),
+        bpv1: ZakuraBpv1Config::default(),
+        data_delays: Vec::new(),
     }
 }
 
@@ -745,4 +749,45 @@ fn bpv1_57_a_repair_round_race_commits_once() {
         [Answer::Committed, Answer::Duplicate],
         "the first delivery commits and the other is a duplicate\n{summary}"
     );
+}
+
+/// Plan 14 stress: every BPv1 data frame from the proposing mirror waits
+/// 40 ms, as from a CPU-starved host, while the node runs the B8-0
+/// settings: pipelined pulls, the nearby rescue, and the spread holder
+/// policy. Three blocks each commit once through BPv1, with no block-sync
+/// fetch, so the backlog guard and the late-supplier penalty never strand a
+/// stripe.
+#[test]
+fn plan14_a_throttled_proposer_link_still_commits_through_bpv1() {
+    let bpv1 = ZakuraBpv1Config {
+        holder_policy: HolderPolicy::Spread,
+        pipeline_pulls: true,
+        nearby_backup_pull_rtt_ms: 25,
+        decode_concurrency: 4,
+        ..ZakuraBpv1Config::default()
+    };
+    let scenario = MeshScenario {
+        mirrors: 3,
+        bpv1,
+        data_delays: vec![Duration::from_millis(40)],
+        ..at_tip()
+    };
+    let seen = run_mesh(scenario, |director| async move {
+        for _ in 0..3 {
+            let block = director.mine().await;
+            director.committed(block).await?;
+        }
+        Ok(())
+    });
+    let summary = summary(&seen);
+    assert_clean(&seen);
+    for block in &seen.mined {
+        assert_eq!(
+            seen.tally.committed.get(&block.hash),
+            Some(&Via::Bpv1),
+            "BPv1 commits h{}\n{summary}",
+            block.height.0
+        );
+        assert_eq!(seen.tally.fetches(block.height), 0, "no fetch\n{summary}");
+    }
 }

@@ -1008,6 +1008,82 @@ fn fifo_queue_cancels_only_the_named_holder_push() {
     ));
 }
 
+/// Plan 14: a `Want` reply overtakes queued holder pushes, and replies
+/// keep their order, so the `WantEnd` still follows its part.
+#[test]
+fn fifo_queue_promotes_want_replies_in_order() {
+    let block = zakura_chain::block::Hash([1u8; 32]);
+    let encoded = encode_body(&Profile::TINY, &[7u8; 64], 2).expect("TINY body encodes");
+    let part = |index: usize| encoded.parts[index].clone();
+    let holder = |index: usize| DataQueueItem::FlaggedPart {
+        block_id: block,
+        stripe: 0,
+        part: part(index),
+        flags: HaveFlags::Plain,
+        form: HaveForm::List,
+        holder_push: true,
+    };
+    let mut queue = Bpv1FifoQueue::default();
+    queue.push_back(holder(0));
+    queue.push_back(holder(1));
+    queue.push_back(DataQueueItem::Part {
+        block_id: block,
+        stripe: 0,
+        part: part(2),
+        push: false,
+    });
+    queue.push_back(DataQueueItem::WantEnd {
+        want_id: 3,
+        sent: 1,
+        reason: WantEndReason::Served,
+    });
+    let bytes = queue.part_bytes();
+    assert!(queue.promote_reply());
+    assert!(!queue.promote_reply(), "the head is already a reply");
+    assert!(matches!(
+        queue.pop_front(),
+        Some(DataQueueItem::Part { push: false, ref part, .. }) if part.index() == 2
+    ));
+    assert!(queue.promote_reply());
+    assert!(matches!(
+        queue.pop_front(),
+        Some(DataQueueItem::WantEnd { want_id: 3, .. })
+    ));
+    assert!(!queue.promote_reply(), "only holder pushes remain");
+    assert_eq!(queue.part_bytes(), bytes - part(2).wire_payload().len());
+}
+
+/// Plan 14: a holder queues its pushes to one peer in the peer's stripe
+/// rotation, so peers with different offsets get different first stripes.
+#[test]
+fn fifo_queue_rotates_holder_push_stripes_per_peer() {
+    let block = zakura_chain::block::Hash([1u8; 32]);
+    let encoded = encode_body(&Profile::TINY, &[7u8; 64], 2).expect("TINY body encodes");
+    let push = |stripe: u32| DataQueueItem::FlaggedPart {
+        block_id: block,
+        stripe,
+        part: encoded.parts[0].clone(),
+        flags: HaveFlags::Plain,
+        form: HaveForm::List,
+        holder_push: true,
+    };
+    let order = |offset: u32| {
+        let mut queue = Bpv1FifoQueue::default();
+        for stripe in [0, 1, 2] {
+            queue.push_holder_interleaved(push(stripe), offset, 3);
+        }
+        std::iter::from_fn(|| queue.pop_front())
+            .map(|item| match item {
+                DataQueueItem::FlaggedPart { stripe, .. } => stripe,
+                _ => unreachable!("only pushes were queued"),
+            })
+            .collect::<Vec<u32>>()
+    };
+    assert_eq!(order(0), [0, 1, 2]);
+    assert_eq!(order(1), [2, 0, 1]);
+    assert_eq!(order(2), [1, 2, 0]);
+}
+
 #[test]
 fn bpv1_layout_passes_frame_suite_and_matches_family() {
     check_frame_filter(&BPV1_STREAMS);

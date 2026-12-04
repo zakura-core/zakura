@@ -430,9 +430,6 @@ pub fn verify_part_proof(
             actual: wire_payload.len(),
         });
     }
-    let mut padded = vec![0u8; coding.part_bytes as usize];
-    padded[..wire_payload.len()].copy_from_slice(wire_payload);
-    let payload: Arc<[u8]> = padded.into();
     let expected_depth = coding.tree_depth();
     if siblings.len() != expected_depth {
         return Err(ProofError::WrongProofDepth {
@@ -440,6 +437,8 @@ pub fn verify_part_proof(
             actual: siblings.len(),
         });
     }
+    // Widening u32 to usize is lossless on supported targets.
+    let payload = padded_payload(wire_payload, coding.part_bytes as usize);
 
     let stripe_depth = coding.stripe_tree_depth();
     let leaf = leaf_hash(enc_id, index, &payload);
@@ -458,6 +457,20 @@ pub fn verify_part_proof(
         stripe_root,
         part_root: *part_root,
     })
+}
+
+/// `wire_payload` padded with zeros to `part_bytes`, written once into its
+/// `Arc` with no intermediate buffer.
+fn padded_payload(wire_payload: &[u8], part_bytes: usize) -> Arc<[u8]> {
+    let padding = part_bytes.saturating_sub(wire_payload.len());
+    if padding == 0 {
+        return Arc::from(wire_payload);
+    }
+    wire_payload
+        .iter()
+        .copied()
+        .chain(std::iter::repeat_n(0, padding))
+        .collect()
 }
 
 /// Errors returned by part-tree construction or Merkle proof verification.

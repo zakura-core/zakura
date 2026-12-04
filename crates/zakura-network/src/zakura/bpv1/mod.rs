@@ -60,8 +60,8 @@ pub use blocks::{replay_bpv1_block_bytes, BlockReplaySummary};
 pub use blocks::{
     AdmittedBlock, BlockConfig, BlockEvent, BlockInput, BlockOutcome, BlockOutput, BlockPhase,
     BlockStep, BlockTable, ClaimRelease, FallbackReason, HeaderAdmissionResult, MetaEnvelope,
-    PartRefusal, PartSource, PullPeerState, ReleaseReason, StripeJob, VerifierVerdict, WorkId,
-    VERIFY_DEADLINE,
+    PartProofKey, PartRefusal, PartSource, PullPeerState, ReleaseReason, StripeJob,
+    VerifierVerdict, WorkId, VERIFY_DEADLINE,
 };
 pub use close::{Bpv1CloseCause, Bpv1CloseRow};
 pub use codec::{decode_and_check_stripe, encode_body, CodecError, EncodedBody};

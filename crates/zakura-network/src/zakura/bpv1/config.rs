@@ -141,7 +141,7 @@ pub enum HolderPolicy {
 ///
 /// On by default (`enabled = true`). When disabled, BPv1 advertises no
 /// capability bit, opens no streams, and adds zero bytes to `NodeEnvelope`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ZakuraBpv1Config {
     /// Enable BPv1 block propagation on `Zakura` and `Dual` stacks.
@@ -253,8 +253,46 @@ impl Default for ZakuraBpv1Config {
     }
 }
 
-// `validate` keeps `max_degraded_holder_fraction` finite and in `0..=1`,
-// so equality on a valid config is reflexive.
+/// Compares `max_degraded_holder_fraction` by its bits, so equality stays
+/// reflexive for any parsed value, NaN included, before `validate` runs.
+impl PartialEq for ZakuraBpv1Config {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            enabled,
+            proposer_direct_copies,
+            proposer_source_first_push,
+            holder_policy,
+            holder_max_loss_ppm,
+            max_degraded_holder_fraction,
+            nearby_backup_pull_rtt_ms,
+            pipeline_pulls,
+            max_sessions,
+            max_concurrent_blocks,
+            early_peer_bytes_cap,
+            early_age_ms,
+            part_retention_budget_bytes,
+            verify_concurrency,
+            decode_concurrency,
+        } = self;
+        *enabled == other.enabled
+            && *proposer_direct_copies == other.proposer_direct_copies
+            && *proposer_source_first_push == other.proposer_source_first_push
+            && *holder_policy == other.holder_policy
+            && *holder_max_loss_ppm == other.holder_max_loss_ppm
+            && max_degraded_holder_fraction.to_bits()
+                == other.max_degraded_holder_fraction.to_bits()
+            && *nearby_backup_pull_rtt_ms == other.nearby_backup_pull_rtt_ms
+            && *pipeline_pulls == other.pipeline_pulls
+            && *max_sessions == other.max_sessions
+            && *max_concurrent_blocks == other.max_concurrent_blocks
+            && *early_peer_bytes_cap == other.early_peer_bytes_cap
+            && *early_age_ms == other.early_age_ms
+            && *part_retention_budget_bytes == other.part_retention_budget_bytes
+            && *verify_concurrency == other.verify_concurrency
+            && *decode_concurrency == other.decode_concurrency
+    }
+}
+
 impl Eq for ZakuraBpv1Config {}
 
 impl ZakuraBpv1Config {
@@ -276,6 +314,7 @@ impl ZakuraBpv1Config {
         if !(0.0..=1.0).contains(&self.max_degraded_holder_fraction) {
             return Err("bpv1.max_degraded_holder_fraction must be between 0 and 1");
         }
+        // The 50 ms constant fits u64.
         if self.nearby_backup_pull_rtt_ms > MAX_NEARBY_BACKUP_PULL_RTT.as_millis() as u64 {
             return Err("bpv1.nearby_backup_pull_rtt_ms must be at most 50");
         }

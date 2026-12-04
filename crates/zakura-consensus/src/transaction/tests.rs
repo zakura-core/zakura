@@ -305,7 +305,7 @@ async fn block_utxo_lookups_are_bounded_and_preserve_input_order() {
                 }
             }
 
-            let (utxos, outputs, mempool_outpoints) =
+            let (utxos, outputs, _pq_outputs, mempool_outpoints) =
                 timeout(test_timeout(), lookup).await.unwrap().unwrap();
             assert_eq!(utxos, expected);
             assert_eq!(outputs, expected_outputs);
@@ -638,7 +638,7 @@ async fn mempool_utxo_lookups_remain_serial_and_preserve_input_order() {
             )))
             .unwrap();
     }
-    let (utxos, outputs, mempool_outpoints) =
+    let (utxos, outputs, _pq_outputs, mempool_outpoints) =
         timeout(test_timeout(), lookup).await.unwrap().unwrap();
     assert_eq!(outputs, expected_outputs);
     assert_eq!(mempool_outpoints, vec![outpoints[0], outpoints[2]]);

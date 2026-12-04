@@ -717,6 +717,30 @@ impl BlockVerifierPort for ParentWaitingVerifier {
     }
 }
 
+/// Header admission that admits every header at one height and counts its
+/// calls.
+struct CountingHeaderAdmission {
+    height: u32,
+    calls: Arc<AtomicUsize>,
+}
+
+impl HeaderAdmissionPort for CountingHeaderAdmission {
+    fn admit(
+        &self,
+        header: Arc<Header>,
+        _source_peer: NodeId,
+        _session_gen: u64,
+        _work_id: WorkId,
+    ) -> PortFuture<'_, HeaderAdmissionResult> {
+        self.calls.fetch_add(1, Ordering::AcqRel);
+        let result = HeaderAdmissionResult::Admitted {
+            height: self.height,
+            parent_hash: header.previous_block_hash,
+        };
+        Box::pin(async move { result })
+    }
+}
+
 /// The catch-up handoff (bpv1-76, bpv1-44, bpv1-82): while B's verified tip is
 /// more than `PROPAGATION_DEPTH` below a tip block, B leaves the block to block
 /// sync. Once block sync brings the verified tip close, B admits the next tip
@@ -737,7 +761,12 @@ async fn bpv1_82_a_caught_up_node_verifies_the_next_tip_block_once() {
         seen: Arc::default(),
     };
     let claims_b = SharedBodyClaims::new();
+    let admissions = Arc::new(AtomicUsize::new(0));
     let ports_b = Bpv1Ports {
+        header_admission: Arc::new(CountingHeaderAdmission {
+            height,
+            calls: admissions.clone(),
+        }),
         committed_snapshots,
         ..ports(height, verifier_b.clone(), claims_b.clone())
     };
@@ -751,7 +780,16 @@ async fn bpv1_82_a_caught_up_node_verifies_the_next_tip_block_once() {
 
     let early = solved_block(&handle_a, Height(height), 21);
     assert!(handle_a.publish_solved_block(&early, height));
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // B claims the body before it asks headerchain, and releases the claim
+    // once the answer puts the block outside its window.
+    wait_until("B asks headerchain about the early block", || {
+        admissions.load(Ordering::Acquire) > 0
+    })
+    .await;
+    wait_until("B leaves the early block to block sync", || {
+        !claims_b.is_claimed(early.hash(), Instant::now())
+    })
+    .await;
     assert_eq!(
         handle_b.block_phase(&early.hash()),
         None,

@@ -43,9 +43,9 @@ mod invariants;
 pub use fuzz::{replay_bpv1_block_bytes, BlockReplaySummary};
 
 /// The stall interval before the first repair round: `SLOW_X` × one part's
-/// estimated arrival through the median path, at least 1 ms (decision-22).
-/// Round `r` waits this × `2^r` after the previous one; rounds repeat until
-/// the deadline (decision-17).
+/// estimated arrival through the median path, at least [`STALL_BASE_FLOOR`]
+/// (decision-22). Round `r` waits this × `2^r` after the previous one;
+/// rounds repeat until the deadline (decision-17).
 pub fn stall_base(paths: &PeerPaths, coding: &Coding) -> Duration {
     arrival_duration(
         paths.median_rtt(),
@@ -54,7 +54,13 @@ pub fn stall_base(paths: &PeerPaths, coding: &Coding) -> Duration {
     )
     .max(Duration::from_millis(1))
     .saturating_mul(SLOW_X)
+    .max(STALL_BASE_FLOOR)
 }
+
+/// The shortest stall interval before the first repair round. Part proofs
+/// wait for the blocking pool, so on a near link a shorter first round
+/// releases the body claim and pulls parts that are already in proof.
+pub const STALL_BASE_FLOOR: Duration = Duration::from_millis(250);
 
 /// Monotonic reconstruction deadline from admission (`W2` baseline, `bpv1-57`).
 /// It is the only recovery bound (decision-17).

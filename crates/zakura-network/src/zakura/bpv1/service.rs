@@ -691,30 +691,21 @@ impl SharedNode {
                 drop(task::spawn_named("bpv1-verify-commit", async move {
                     tracing::debug!(target: "bpv1_stage", %block_id,
                         work_id = work_id.0, "commitment_check_started");
-                    let envelope = Arc::new(envelope);
                     let network = node.network.clone();
                     let chain_id = node.chain_id;
-                    let blocking_envelope = Arc::clone(&envelope);
                     let ok = match task::spawn_blocking(move || {
-                        verify_envelope_commitment(
-                            &network,
-                            Height(height),
-                            chain_id,
-                            &blocking_envelope,
-                        )
+                        verify_envelope_commitment(&network, Height(height), chain_id, &envelope)
                     })
                     .await
                     {
                         Ok(ok) => ok,
+                        // The check ends early only by panicking on the
+                        // peer's envelope or at shutdown. A rerun on the
+                        // runtime worker would panic there too, so the
+                        // envelope fails.
                         Err(error) => {
-                            // A local task error must not be attributed to the peer.
-                            tracing::warn!(%block_id, %error, "retrying BPv1 commitment check");
-                            verify_envelope_commitment(
-                                &node.network,
-                                Height(height),
-                                chain_id,
-                                &envelope,
-                            )
+                            tracing::warn!(%block_id, %error, "BPv1 commitment check did not finish");
+                            false
                         }
                     };
                     tracing::debug!(target: "bpv1_stage", %block_id,
@@ -2130,19 +2121,18 @@ impl Session {
                     tracing::debug!(target: "bpv1_stage", block_id = %token.block_id, ?peer,
                         index = token.index, session_gen = token.session_gen,
                         "part_proof_started");
-                    // The blocking task shares the frame, so a retry after a
-                    // local task error needs no copy of it.
-                    let payload = Arc::new(payload);
-                    let frame = Arc::clone(&payload);
                     let verified = match task::spawn_blocking(move || {
-                        parse_and_verify_part_frame(&frame, &key, token.index)
+                        parse_and_verify_part_frame(&payload, &key, token.index)
                     })
                     .await
                     {
                         Ok(verified) => verified,
+                        // The proof ends early only by panicking on the
+                        // peer's frame or at shutdown. A rerun on the runtime
+                        // worker would panic there too, so the part fails.
                         Err(error) => {
-                            tracing::warn!(block_id = %token.block_id, %error, "retrying BPv1 part proof");
-                            parse_and_verify_part_frame(&payload, &key, token.index)
+                            tracing::warn!(block_id = %token.block_id, %error, "BPv1 part proof did not finish");
+                            None
                         }
                     };
                     tracing::debug!(target: "bpv1_stage", block_id = %token.block_id, ?peer,

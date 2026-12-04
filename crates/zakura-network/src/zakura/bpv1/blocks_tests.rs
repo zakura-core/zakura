@@ -7128,6 +7128,47 @@ fn have_group_prioritizes_lowest_rtt_peers() {
     );
 }
 
+/// F-1016: nearby peers take the ranked slots of the `Have` initial group,
+/// but every `ADVERT_RANDOM_INTERVAL`th slot stays random, so more nearby
+/// peers than the window never fill the whole group.
+#[test]
+fn nearby_peers_never_take_the_random_have_group_slot() {
+    let now = Instant::now();
+    let coding = Profile::TINY.derive_coding(128, 2).unwrap();
+    let block_id = block::Hash([0x62; 32]);
+    let near: Vec<NodeId> = (20..26).map(node_id).collect();
+    let far: Vec<NodeId> = (30..36).map(node_id).collect();
+    let peers: Vec<NodeId> = far.iter().chain(near.iter()).copied().collect();
+    let mut far_picks = 0;
+    for seed in 0..32 {
+        let mut table = BlockTable::new(nearby_config(25));
+        for (i, &peer) in near.iter().enumerate() {
+            observe_both(&mut table, now, peer, 2 + 3 * i as u64, 1_000_000);
+        }
+        for &peer in &far {
+            observe_both(&mut table, now, peer, 90, 1_000_000_000);
+        }
+        let envelope = make_envelope(block_id, coding, [0x62; 32], node_id(1));
+        let s = admit_meta_seeded(&mut table, now, envelope, 1, &peers, seed);
+        let group = s
+            .outputs
+            .iter()
+            .find_map(|o| match o {
+                BlockOutput::PublishAdmitted { admitted } => Some(admitted.have_group.clone()),
+                _ => None,
+            })
+            .expect("admission publishes the block");
+        assert_eq!(group.len(), 4);
+        assert_eq!(group[..3], near[..3], "the nearest peers take ranked slots");
+        assert!(!near[..3].contains(&group[3]));
+        far_picks += usize::from(far.contains(&group[3]));
+    }
+    assert!(
+        far_picks > 0,
+        "the fourth slot is random over every peer left"
+    );
+}
+
 /// B5 Part 2A: in a stripe's tail, a nearby peer that announced a missing
 /// source part, or a nearby `BlockDone` peer, serves it at once, although a
 /// distant holder's push of it is still pending and its late time is

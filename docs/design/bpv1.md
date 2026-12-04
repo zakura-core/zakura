@@ -154,7 +154,7 @@ outside repair.
 The experimental `network.zakura.bpv1.nearby_backup_pull_rtt_ms` setting
 defaults to 0, which turns it off. A peer whose RTT is at most this, at most
 50 ms, is nearby. When set, the `Have` initial group takes the nearby peers
-first, nearest first. A node asks a nearby peer that sent `BlockDone`, but
+first, nearest first, but every fourth slot stays random. A node asks a nearby peer that sent `BlockDone`, but
 never the proposer, for a missing source part without waiting for a repair
 round. Once a stripe needs at most four more parts, it pulls a missing source
 part from a nearby peer that holds it, even while the push of that part from a

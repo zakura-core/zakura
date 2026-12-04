@@ -1511,9 +1511,10 @@ impl SupplierRank {
 }
 
 /// Picks a block's `Have` initial group (decision-26). With the nearby
-/// rescue on, the nearby peers come first, nearest first, so a peer in the
-/// same region hears of each part at once. The other slots follow main's
-/// rule ([`ranked_group`]).
+/// rescue on, the nearby peers take the ranked slots first, nearest first,
+/// so a peer in the same region hears of each part at once. Every
+/// [`ADVERT_RANDOM_INTERVAL`]th slot stays random, as in main's rule
+/// ([`ranked_group`]), so nearby peers never fill the whole group.
 fn have_group(
     paths: &PeerPaths,
     peers: &[NodeId],
@@ -1539,27 +1540,20 @@ fn have_group(
         })
         .collect();
     near.sort_by_key(|&(key, _)| key);
-    near.truncate(window);
-    let mut group: Vec<NodeId> = near.into_iter().map(|(_, peer)| peer).collect();
-    let rest: Vec<NodeId> = peers
-        .iter()
-        .filter(|peer| !group.contains(peer))
-        .copied()
-        .collect();
-    let left = window - group.len();
-    group.extend(ranked_group(paths, &rest, part_bytes, left, rng_seed));
-    group
+    let near: Vec<NodeId> = near.into_iter().map(|(_, peer)| peer).collect();
+    ranked_group(paths, peers, &near, part_bytes, window, rng_seed)
 }
 
 /// Picks `window` of `peers` the way main's block gossip picks its
 /// advertisement group (`peer/block_gossip.rs` `select_peers`,
 /// decision-26). Peers rank by the send-direction arrival of one part,
-/// earliest first, with ties in random order. Every
-/// [`ADVERT_RANDOM_INTERVAL`]th slot takes a random remaining peer, so the
-/// group never depends only on the estimate.
+/// earliest first, with ties in random order, after the remaining peers of
+/// `first` in their order. Every [`ADVERT_RANDOM_INTERVAL`]th slot takes a
+/// random remaining peer, so the group never depends only on the estimate.
 fn ranked_group(
     paths: &PeerPaths,
     peers: &[NodeId],
+    first: &[NodeId],
     part_bytes: u64,
     window: usize,
     rng_seed: u64,
@@ -1572,12 +1566,16 @@ fn ranked_group(
         .collect();
     ranked.shuffle(&mut rng);
     ranked.sort_by_key(|(arrival, _)| *arrival);
+    let mut first = first.iter();
     let mut group = Vec::with_capacity(window.min(ranked.len()));
     for position in 1..=window.min(ranked.len()) {
         let index = if position % ADVERT_RANDOM_INTERVAL == 0 {
             rng.random_range(0..ranked.len())
         } else {
-            0
+            first
+                .by_ref()
+                .find_map(|peer| ranked.iter().position(|(_, p)| p == peer))
+                .unwrap_or(0)
         };
         group.push(ranked.remove(index).1);
     }

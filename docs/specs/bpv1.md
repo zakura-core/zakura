@@ -1167,8 +1167,9 @@ at admission plus `advert_delay`, and then receives one `Have` of the parts it
 still lacks. At both times the node skips a part that the peer announced or
 sent, and a stripe or block the peer finished. Flagged `Have`s, `Have`s to the
 proposer, seeds, and repair are not paced. Under the experimental nearby
-rescue (section 7), the initial group takes the nearby peers first, nearest
-first, and fills its other slots by the rule above.
+rescue (section 7), the nearby peers take the ranked slots first, nearest
+first. Every fourth slot stays random, and the other slots follow the rule
+above.
 
 An out-of-range index, a repeated index, or a bitmap whose length is not
 `ceil(stripes * n / 8)` returns `Disconnect` (close-16) while the receiver

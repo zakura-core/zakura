@@ -5440,7 +5440,7 @@ fn unclaimed_arrival_drops_excess_claims() {
 
 /// decision-24: flagged pushes are pending claims held by the holder, so no
 /// one is asked for them until they turn late; the late rule then releases
-/// each once and names the holder.
+/// each once and names the holder. The late batch is one miss (F-1011).
 #[test]
 fn decision24_flagged_pushes_wait_for_late_then_release_once() {
     let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
@@ -5472,6 +5472,7 @@ fn decision24_flagged_pushes_wait_for_late_then_release_once() {
     // Repair rounds re-plan on their own, so count grants until the first one.
     let mut late = Vec::new();
     let mut push_late = 0;
+    let mut misses_at_late = None;
     let mut granted = Vec::new();
     for ms in (10..1_000).step_by(10) {
         let s = tick(&mut table, now + Duration::from_millis(ms), &states);
@@ -5484,7 +5485,10 @@ fn decision24_flagged_pushes_wait_for_late_then_release_once() {
         for e in &s.events {
             match e {
                 BlockEvent::PullLate { peer, slot, .. } if *peer == holder => late.push(*slot),
-                BlockEvent::PushLate { peer, .. } if *peer == holder => push_late += 1,
+                BlockEvent::PushLate { peer, .. } if *peer == holder => {
+                    push_late += 1;
+                    misses_at_late = Some(table.paths().decayed_misses_milli(&holder));
+                }
                 _ => {}
             }
         }
@@ -5497,6 +5501,11 @@ fn decision24_flagged_pushes_wait_for_late_then_release_once() {
     }
     assert_eq!(late, vec![0, 1], "each push turns late once");
     assert_eq!(push_late, 1, "one PushLate per late holder");
+    assert_eq!(
+        misses_at_late,
+        Some(1_000),
+        "two late slots and their PushLate count as one miss"
+    );
     // The pull cap may hold the second slot until the first arrives.
     assert!(!granted.is_empty() && granted.iter().all(|s| *s <= 1));
     let mut once = granted.clone();

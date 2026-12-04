@@ -136,8 +136,9 @@ deadline-miss score reaches three, is degraded. Each path's loss is an
 average of samples of at least 64 packets, weighted 1/4 per sample, that
 halves every 60 s while the path is idle. Counting loss from the median
 keeps a proposer that drops its own outbound packets from blaming its
-peers. A late pull or push adds one to the peer's score, which halves
-every 90 s, and halves the peer's recent delivery rate. The pull planner
+peers. Each late pull or push deadline adds one to the peer's score, however
+many parts it covers. The score halves every 90 s, and each miss halves the
+peer's recent delivery rate. The pull planner
 divides each peer's rate by `1 + 8 × loss + 0.5 × misses`, ranks arrivals in
 2 ms steps, prefers healthy peers within a step, and breaks the remaining
 ties in each node's own random order, so nearby receivers spread over equal

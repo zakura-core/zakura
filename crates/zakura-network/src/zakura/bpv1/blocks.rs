@@ -2329,11 +2329,23 @@ impl BlockTable {
         let mut step = BlockStep::default();
         self.paths.tick(now);
         self.step_input(now, input, &mut step);
-        // A late pull or push demotes its supplier at once (Plan 14).
-        for event in &step.events {
-            if let BlockEvent::PullLate { peer, .. } | BlockEvent::PushLate { peer, .. } = event {
-                self.paths.record_miss(*peer, now);
-            }
+        // A late pull or push demotes its supplier at once (Plan 14). One
+        // deadline is one miss: the slots of one late `Want` or push batch,
+        // and the batch's `PushLate`, count once per peer.
+        let mut late: Vec<NodeId> = step
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                BlockEvent::PullLate { peer, .. } | BlockEvent::PushLate { peer, .. } => {
+                    Some(*peer)
+                }
+                _ => None,
+            })
+            .collect();
+        late.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+        late.dedup();
+        for peer in late {
+            self.paths.record_miss(peer, now);
         }
         step
     }

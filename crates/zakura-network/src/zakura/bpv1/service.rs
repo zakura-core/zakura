@@ -620,8 +620,9 @@ impl SharedNode {
                 input,
             } => {
                 if let Err(input) = self.send_to(&peer, session_gen, input) {
-                    let states = || self.collect_peer_states();
-                    if let Some(release) = refused_grant(peer, session_gen, input, states) {
+                    // The driver reads the pull capacities when it takes the
+                    // release.
+                    if let Some(release) = refused_grant(peer, session_gen, input, Vec::new) {
                         self.drive(release);
                     }
                 }
@@ -2328,6 +2329,7 @@ impl Written {
                 block_id,
                 stripe,
                 index: part.index(),
+                // usize -> u64 widens on every supported target.
                 bytes: part.wire_payload().len() as u64,
                 flags,
                 holder_push,

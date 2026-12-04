@@ -915,9 +915,10 @@ requester keeps the `Want` live until it reads that `WantEnd`, so it cannot
 reuse an id or a set that the server still holds.
 
 A requester that no longer needs the parts keeps the reservation live until
-`WantEnd` or session retirement. A local pull timeout (`SLOW_X * estimated` or
-hard deadline `8 s + outstanding_bytes / 100 KB/s`) MAY send another `Want` to
-another server; it MUST NOT revoke the first reservation.
+`WantEnd` or session retirement. A local pull timeout (`SLOW_X * estimated`,
+at least the path RTT plus `PULL_LATE_GRACE` = 50 ms, or hard deadline
+`8 s + outstanding_bytes / 100 KB/s`) MAY send another `Want` to another
+server; it MUST NOT revoke the first reservation.
 
 #### `StripeDone` — Announcement, discriminator 5
 

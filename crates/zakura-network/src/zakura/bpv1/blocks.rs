@@ -1247,7 +1247,9 @@ fn shed_alternates<E>(
     freed
 }
 
-/// A per-block, per-peer pseudorandom rank from this node's block `seed`.
+/// A per-peer pseudorandom rank from `seed`. The holder push rotation seeds
+/// it with this node's id, so a peer's first stripe differs from holder to
+/// holder but stays the same from block to block.
 pub(super) fn peer_tiebreak(seed: u64, peer: &NodeId) -> u64 {
     let bytes = peer.as_bytes();
     let mut word = [0u8; 8];
@@ -3556,6 +3558,7 @@ impl BlockTable {
             return false;
         };
         let k = block.meta.coding.k;
+        // Widening u32 to usize is lossless on supported targets.
         let Some(st) = block.stripes.get_mut(stripe as usize) else {
             return false;
         };

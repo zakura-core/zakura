@@ -1,4 +1,4 @@
-// Post-quantum (PQ) transparent payments in the v7 PQ bundle, through the node's real
+// Post-quantum (PQ) transparent payments in the v7 transparent bundle, through the node's real
 // UTXO-bound transaction verifier. Included once per signature scheme; `crypto` and
 // `PARAMETERS` name the scheme under test.
 use self::crypto::SigningKey;
@@ -18,7 +18,7 @@ use zakura_chain::{
     },
     serialization::{ZcashDeserializeInto, ZcashSerialize},
     transaction::{
-        v7::{BundleKind, PqBundle, V7Fields, ValueDeltas},
+        v7::{BundleKind, V7Fields, ValueDeltas},
         Hash, HashType, LockTime, Transaction,
     },
     transparent::{
@@ -46,8 +46,8 @@ fn context() -> &'static [u8] {
     output::signing_context(NetworkType::Regtest, PARAMETERS)
 }
 
-/// A Regtest chain with NU7.1 active from height 1, so v7 transactions are valid, and the
-/// PQ bundle from `activation`.
+/// A Regtest chain with NU7.1 active from height 1, so v7 transactions are valid, and PQ
+/// inputs and outputs from `activation`.
 fn network(activation: Option<Height>) -> Network {
     Network::new_regtest(RegtestParameters {
         pq_activation_height: activation,
@@ -144,24 +144,21 @@ impl Spend {
             sapling_shielded_data: None,
             orchard_shielded_data: None,
             ironwood_shielded_data: None,
-            // The inputs spend 200_000 zatoshis, the outputs pay 180_000, and the fee is
-            // the 20_000 left.
+            // The legacy and PQ inputs spend 200_000 zatoshis, the legacy and PQ outputs
+            // pay 180_000, and the fee is the 20_000 left.
             v7_fields: Box::new(V7Fields {
                 value_deltas: ValueDeltas {
-                    transparent: (-70_000).try_into().unwrap(),
+                    transparent: 20_000.try_into().unwrap(),
                     fee: (-20_000).try_into().unwrap(),
                     ..ValueDeltas::default()
                 },
                 coinbase: None,
-                pq: Some(PqBundle {
-                    inputs: vec![PqInput {
-                        outpoint: PQ_OUTPOINT,
-                        sequence: 0,
-                        unlock_script: Script::new(&[]),
-                    }],
-                    outputs: vec![pq_coin(10_000)],
-                    value_balance: 90_000.try_into().unwrap(),
-                }),
+                pq_inputs: vec![PqInput {
+                    outpoint: PQ_OUTPOINT,
+                    sequence: 0,
+                    unlock_script: Script::new(&[]),
+                }],
+                pq_outputs: vec![pq_coin(10_000)],
             }),
         };
         Self {
@@ -191,7 +188,7 @@ impl Spend {
     fn install(&mut self, signature: &[u8]) {
         let mut script = push(signature);
         script.extend(push(&single_signer().0));
-        self.pq_bundle_mut().inputs[0].unlock_script = Script::new(&script);
+        self.fields_mut().pq_inputs[0].unlock_script = Script::new(&script);
         self.round_trip();
     }
 
@@ -206,11 +203,11 @@ impl Spend {
             .unwrap();
     }
 
-    fn pq_bundle_mut(&mut self) -> &mut PqBundle {
+    fn fields_mut(&mut self) -> &mut V7Fields {
         let Transaction::V7 { v7_fields, .. } = &mut self.transaction else {
             unreachable!("the fixtures are v7")
         };
-        v7_fields.pq.as_mut().unwrap()
+        v7_fields
     }
 
     fn cached(&self, height: Height) -> CachedFfiTransaction {
@@ -295,7 +292,7 @@ async fn a_pq_spend_beside_a_legacy_spend_verifies_once_active() {
 }
 
 #[tokio::test]
-async fn the_bundle_is_rejected_before_activation_and_without_one() {
+async fn pq_entries_are_rejected_before_activation_and_without_one() {
     let _init_guard = zakura_test::init();
     let spend = Spend::signed();
     for (network, height) in [
@@ -304,21 +301,25 @@ async fn the_bundle_is_rejected_before_activation_and_without_one() {
     ] {
         assert_eq!(
             verify_block(&spend, &network, height).await,
-            Err(TransactionError::V7BundleNotActive(BundleKind::PqTransparent)),
+            Err(TransactionError::V7PqNotActive),
+        );
+        // The check runs before any spent coin is looked up, so the state holding none
+        // of them makes no difference.
+        assert_eq!(
+            verify_block_with(&spend, HashMap::new(), &network, height, DateTime::<Utc>::MAX_UTC)
+                .await,
+            Err(TransactionError::V7PqNotActive),
         );
     }
 }
 
 #[test]
-fn public_networks_never_activate_the_bundle() {
+fn public_networks_never_activate_pq_entries() {
     for network in [Network::Mainnet, Network::new_default_testnet()] {
         assert!(network.pq_activation_height().is_none());
-        assert!(!zakura_script::pq_bundle_active(&network, Height(u32::MAX / 2)));
+        assert!(!zakura_script::pq_active(&network, Height(u32::MAX / 2)));
     }
-    assert!(zakura_script::pq_bundle_active(
-        &network(Some(ACTIVATION)),
-        ACTIVATION
-    ));
+    assert!(zakura_script::pq_active(&network(Some(ACTIVATION)), ACTIVATION));
 }
 
 #[tokio::test]
@@ -333,7 +334,7 @@ async fn a_signature_for_another_network_or_digest_fails() {
 
     let mut other_digest = Spend::unsigned();
     let signature = other_digest.signature(&KEY, context());
-    other_digest.pq_bundle_mut().inputs[0].sequence = 1;
+    other_digest.fields_mut().pq_inputs[0].sequence = 1;
     other_digest.install(&signature);
 
     for spend in [other_network, other_digest] {
@@ -385,21 +386,36 @@ async fn coins_are_spent_only_by_inputs_of_their_kind() {
 }
 
 #[tokio::test]
-async fn the_pq_delta_must_match_the_spent_pq_coins() {
+async fn the_transparent_delta_must_count_the_spent_pq_coins() {
     let _init_guard = zakura_test::init();
     let mut spend = Spend::unsigned();
-    // Move value from the PQ delta to the fee: the deltas still balance, but the PQ delta
-    // no longer matches the coins the PQ inputs spend.
-    spend.pq_bundle_mut().value_balance = 80_000.try_into().unwrap();
-    let Transaction::V7 { v7_fields, .. } = &mut spend.transaction else {
-        unreachable!()
-    };
-    v7_fields.value_deltas.fee = (-10_000).try_into().unwrap();
+    // Move value from the transparent delta to the fee: the deltas still balance, but the
+    // transparent delta no longer matches the legacy and PQ coins the inputs spend.
+    let fields = spend.fields_mut();
+    fields.value_deltas.transparent = 10_000.try_into().unwrap();
+    fields.value_deltas.fee = (-10_000).try_into().unwrap();
     let signature = spend.signature(&KEY, context());
     spend.install(&signature);
     assert_eq!(
         verify_block(&spend, &network(Some(ACTIVATION)), ACTIVATION).await,
-        Err(TransactionError::V7PqTransparentDeltaMismatch),
+        Err(TransactionError::V7TransparentDeltaMismatch),
+    );
+}
+
+#[tokio::test]
+async fn a_transparent_delta_above_the_legacy_and_pq_coins_spent_is_rejected() {
+    let _init_guard = zakura_test::init();
+    let mut spend = Spend::unsigned();
+    // The legacy and PQ coins are worth 200_000 and the outputs 180_000, so the delta is
+    // 20_000. Claiming 30_000, balanced by a larger fee, would create 10_000 from nothing.
+    let fields = spend.fields_mut();
+    fields.value_deltas.transparent = 30_000.try_into().unwrap();
+    fields.value_deltas.fee = (-30_000).try_into().unwrap();
+    let signature = spend.signature(&KEY, context());
+    spend.install(&signature);
+    assert_eq!(
+        verify_block(&spend, &network(Some(ACTIVATION)), ACTIVATION).await,
+        Err(TransactionError::V7TransparentDeltaMismatch),
     );
 }
 
@@ -417,7 +433,7 @@ fn locked_spend(pq_sequence: u32, lock_time: LockTime) -> Spend {
     };
     inputs[0].set_sequence(u32::MAX);
     *spend_lock_time = lock_time;
-    spend.pq_bundle_mut().inputs[0].sequence = pq_sequence;
+    spend.fields_mut().pq_inputs[0].sequence = pq_sequence;
     let signature = spend.signature(&KEY, context());
     spend.install(&signature);
     spend
@@ -505,7 +521,7 @@ fn pq_inputs_count_their_signature_checks_and_are_standard() {
 
     // An input that does not reveal the committed script is not standard.
     let mut unrevealed = Spend::unsigned();
-    unrevealed.pq_bundle_mut().inputs[0].unlock_script = Script::new(&push(&[0x51; 4]));
+    unrevealed.fields_mut().pq_inputs[0].unlock_script = Script::new(&push(&[0x51; 4]));
     assert_eq!(
         check::mempool_standard_pq_inputs(&unrevealed.transaction, &[unrevealed.pq_previous]),
         Err(TransactionError::NonStandardInputs),
@@ -513,16 +529,21 @@ fn pq_inputs_count_their_signature_checks_and_are_standard() {
 }
 
 #[test]
-fn a_transparent_delta_needs_legacy_inputs_or_outputs_not_a_pq_bundle() {
+fn a_transparent_delta_needs_a_legacy_or_pq_input_or_output() {
     let mut spend = Spend::unsigned();
     let Transaction::V7 {
-        inputs, outputs, ..
+        inputs,
+        outputs,
+        v7_fields,
+        ..
     } = &mut spend.transaction
     else {
         unreachable!()
     };
     inputs.clear();
     outputs.clear();
+    v7_fields.pq_inputs.clear();
+    v7_fields.pq_outputs.clear();
     assert_eq!(
         crate::transaction::zip248::check_bundles_and_deltas(
             &spend.transaction,

@@ -30,7 +30,7 @@ const _: () =
 #[cfg_attr(any(test, feature = "proptest-impl"), derive(Serialize))]
 pub struct ValueDeltas {
     /// The transparent bundle's delta: the value of the spent outputs minus the value of
-    /// the created outputs.
+    /// the created outputs, counting legacy and post-quantum (PQ) ones alike.
     pub transparent: Amount<NegativeAllowed>,
     /// The coinbase bundle's delta: the block subsidy less the lockbox deposit and the
     /// ZIP 235 fee contribution.
@@ -50,8 +50,25 @@ pub struct V7Fields {
     pub value_deltas: ValueDeltas,
     /// The coinbase bundle, present exactly in a coinbase transaction.
     pub coinbase: Option<CoinbaseBundle>,
-    /// The post-quantum (PQ) transparent bundle, if the transaction has one.
-    pub pq: Option<PqBundle>,
+    /// The post-quantum (PQ) inputs of the transparent bundle, in encoding order. They
+    /// follow the legacy inputs and outputs in the bundle's effecting data, and their
+    /// scripts follow the legacy scripts in its authorizing data.
+    ///
+    /// Only a build with the `pq` feature decodes a transaction that has any.
+    pub pq_inputs: Vec<transparent::PqInput>,
+    /// The post-quantum (PQ) outputs of the transparent bundle, in encoding order.
+    ///
+    /// PQ coins share the transparent UTXO set: PQ output `j` of a transaction with `n`
+    /// legacy transparent outputs has the output index `n + j`. Only a build with the
+    /// `pq` feature decodes a transaction that has any.
+    pub pq_outputs: Vec<transparent::PqOutput>,
+}
+
+impl V7Fields {
+    /// Returns `true` if the transaction has a PQ input or output.
+    pub fn has_pq(&self) -> bool {
+        !(self.pq_inputs.is_empty() && self.pq_outputs.is_empty())
+    }
 }
 
 impl AttributedMemorySize for V7Fields {
@@ -64,48 +81,15 @@ impl AttributedMemorySize for V7Fields {
                     .map_or(0, |poll| vec_capacity_bytes(&poll.signals)),
             )
         });
-        coinbase.saturating_add(
-            self.pq
-                .as_ref()
-                .map_or(0, PqBundle::attributed_memory_size_bytes),
-        )
-    }
-}
-
-/// The post-quantum (PQ) transparent bundle of a v7 transaction: bundle type 7,
-/// variant 0.
-///
-/// Its inputs spend PQ coins and its outputs create them. PQ coins share the transparent
-/// UTXO set: PQ output `j` of a transaction with `n` legacy transparent outputs has the
-/// output index `n + j`. A bundle with neither inputs nor outputs is encoded by omitting
-/// it, and only a bundle with inputs has authorizing data.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(any(test, feature = "proptest-impl"), derive(Serialize))]
-pub struct PqBundle {
-    /// The PQ inputs, in encoding order.
-    pub inputs: Vec<transparent::PqInput>,
-    /// The PQ outputs, in encoding order.
-    pub outputs: Vec<transparent::PqOutput>,
-    /// The bundle's value pool delta: the value of the spent PQ coins minus the value of
-    /// the PQ outputs, as the transaction states it.
-    pub value_balance: Amount<NegativeAllowed>,
-}
-
-impl PqBundle {
-    /// Returns `true` if the bundle has neither inputs nor outputs.
-    pub fn is_empty(&self) -> bool {
-        self.inputs.is_empty() && self.outputs.is_empty()
-    }
-}
-
-impl AttributedMemorySize for PqBundle {
-    fn attributed_memory_size_bytes(&self) -> u64 {
-        self.inputs
+        let pq_inputs = self
+            .pq_inputs
             .iter()
-            .fold(vec_capacity_bytes(&self.inputs), |total, input| {
+            .fold(vec_capacity_bytes(&self.pq_inputs), |total, input| {
                 total.saturating_add(input.unlock_script.attributed_memory_size_bytes())
-            })
-            .saturating_add(vec_capacity_bytes(&self.outputs))
+            });
+        coinbase
+            .saturating_add(pq_inputs)
+            .saturating_add(vec_capacity_bytes(&self.pq_outputs))
     }
 }
 

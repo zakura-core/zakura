@@ -845,23 +845,20 @@ impl Transaction {
             .chain(self.pq_inputs().iter().map(|input| input.outpoint))
     }
 
-    /// Access the post-quantum (PQ) inputs of a v7 transaction's PQ transparent bundle,
-    /// or nothing for other transactions.
+    /// Access the post-quantum (PQ) inputs of a v7 transaction's transparent bundle, or
+    /// nothing for other transactions.
     pub fn pq_inputs(&self) -> &[transparent::PqInput] {
-        self.pq_bundle().map_or(&[], |pq| &pq.inputs)
+        self.v7_fields()
+            .map_or(&[], |fields| fields.pq_inputs.as_slice())
     }
 
-    /// Access the post-quantum (PQ) outputs of a v7 transaction's PQ transparent bundle,
-    /// or nothing for other transactions.
+    /// Access the post-quantum (PQ) outputs of a v7 transaction's transparent bundle, or
+    /// nothing for other transactions.
     ///
     /// PQ output `j` has the output index `self.outputs().len() + j`.
     pub fn pq_outputs(&self) -> &[transparent::PqOutput] {
-        self.pq_bundle().map_or(&[], |pq| &pq.outputs)
-    }
-
-    /// Returns the PQ transparent bundle of a v7 transaction, if it has one.
-    pub fn pq_bundle(&self) -> Option<&v7::PqBundle> {
-        self.v7_fields()?.pq.as_ref()
+        self.v7_fields()
+            .map_or(&[], |fields| fields.pq_outputs.as_slice())
     }
 
     /// Returns the digest that the signature on the PQ input at `input_index` of a v7
@@ -2188,7 +2185,7 @@ impl Transaction {
 
     /// Returns `nu`'s consensus branch ID, if this transaction can belong to `nu`.
     ///
-    /// A transaction with a post-quantum (PQ) transparent bundle converts only when
+    /// A transaction with post-quantum (PQ) inputs or outputs converts only when
     /// `zcash_primitives` is built with its `pq` feature, which this crate's `pq` feature
     /// enables; without it the conversion fails at parsing.
     fn librustzcash_branch_id(

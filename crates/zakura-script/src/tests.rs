@@ -371,7 +371,8 @@ fn build_and_verify_zip244_p2pkh(
                     ..ValueDeltas::default()
                 },
                 coinbase: None,
-                pq: None,
+                pq_inputs: Vec::new(),
+                pq_outputs: Vec::new(),
             }),
         },
         _ => unreachable!("fixture starts from V5"),
@@ -2064,7 +2065,8 @@ fn verify_spend(
                     ..ValueDeltas::default()
                 },
                 coinbase: None,
-                pq: None,
+                pq_inputs: Vec::new(),
+                pq_outputs: Vec::new(),
             }),
         }
     };

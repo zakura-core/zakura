@@ -606,7 +606,7 @@ where
             zip248::check_bundles_and_deltas(
                 &tx,
                 nu,
-                zakura_script::pq_bundle_active(&network, req.height()),
+                zakura_script::pq_active(&network, req.height()),
             )?;
 
             tracing::trace!(?tx_id, "passed quick checks");

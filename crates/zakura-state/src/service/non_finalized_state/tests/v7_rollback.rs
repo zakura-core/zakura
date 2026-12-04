@@ -116,7 +116,8 @@ fn v7_coinbase(height: Height) -> Transaction {
                 ..Default::default()
             },
             coinbase: Some(coinbase),
-            pq: None,
+            pq_inputs: Vec::new(),
+            pq_outputs: Vec::new(),
         },
     )
 }

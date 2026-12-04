@@ -1823,7 +1823,7 @@ impl Network {
     ///
     /// The mempool clears what it holds at this height, as it does at every rule change, so
     /// nothing admitted under the earlier rules reaches a block template without being checked
-    /// again under the new ones. The verifier refuses the PQ bundle before this height, so
+    /// again under the new ones. The verifier refuses PQ inputs and outputs before this height, so
     /// the reset is a second line of defence rather than the only one.
     pub fn is_pq_activation_height(&self, height: Height) -> bool {
         self.pq_activation_height() == Some(height)

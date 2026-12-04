@@ -87,12 +87,12 @@ impl<T: Deref<Target = Transaction> + Send + Sync + 'static> tower::Service<Requ
 }
 
 /// A request to verify the post-quantum (PQ) input at `pq_input_index` of a transaction's
-/// PQ transparent bundle, with the rules that `zcash_primitives` defines.
+/// transparent bundle, with the rules that `zcash_primitives` defines.
 #[derive(Debug)]
 pub struct PqRequest<T = Arc<Transaction>> {
     /// A cached transaction, prepared with the PQ coins its PQ inputs spend.
     pub cached_ffi_transaction: Arc<CachedFfiTransaction<T>>,
-    /// The index of the PQ input to verify, within the PQ bundle.
+    /// The index of the PQ input to verify, among the transaction's PQ inputs.
     pub pq_input_index: usize,
 }
 

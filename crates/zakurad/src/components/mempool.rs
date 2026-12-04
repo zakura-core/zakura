@@ -393,7 +393,7 @@ fn peer_action(error: &TransactionError) -> PeerAction {
         | V7FeeAddsValue
         | V7RuleViolated(_)
         | V7TransparentDeltaMismatch
-        | V7PqTransparentDeltaMismatch => Ban,
+        | V7PqNotActive => Ban,
 
         // Spends that repeat inside one transaction, and an expiry height above
         // the maximum. Spends that conflict with the chain or the mempool fail

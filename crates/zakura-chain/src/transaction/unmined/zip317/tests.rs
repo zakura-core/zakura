@@ -140,13 +140,10 @@ fn zip317_counts_ironwood_actions() {
     );
 }
 
-/// A v7 transaction whose only transparent parts are a PQ bundle with `inputs` inputs,
-/// each with a `script_len`-byte script, and `outputs` outputs.
+/// A v7 transaction whose only transparent parts are `inputs` PQ inputs, each with a
+/// `script_len`-byte script, and `outputs` PQ outputs.
 fn pq_only_transaction(inputs: usize, script_len: usize, outputs: usize) -> Transaction {
-    use crate::{
-        transaction::v7::{PqBundle, V7Fields},
-        transparent,
-    };
+    use crate::{transaction::v7::V7Fields, transparent};
 
     let input = transparent::PqInput {
         outpoint: transparent::OutPoint {
@@ -173,11 +170,8 @@ fn pq_only_transaction(inputs: usize, script_len: usize, outputs: usize) -> Tran
         orchard_shielded_data: None,
         ironwood_shielded_data: None,
         v7_fields: Box::new(V7Fields {
-            pq: Some(PqBundle {
-                inputs: vec![input; inputs],
-                outputs: vec![output; outputs],
-                value_balance: Amount::zero(),
-            }),
+            pq_inputs: vec![input; inputs],
+            pq_outputs: vec![output; outputs],
             ..V7Fields::default()
         }),
     }

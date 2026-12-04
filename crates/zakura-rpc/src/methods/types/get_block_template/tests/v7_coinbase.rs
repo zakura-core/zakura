@@ -110,7 +110,8 @@ fn v7_transfer(fee: i64) -> VerifiedUnminedTx {
                 ..ValueDeltas::default()
             },
             coinbase: None,
-            pq: None,
+            pq_inputs: Vec::new(),
+            pq_outputs: Vec::new(),
         }),
     };
     VerifiedUnminedTx::new(

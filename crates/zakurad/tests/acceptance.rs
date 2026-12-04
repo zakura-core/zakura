@@ -4510,8 +4510,8 @@ fn retired_seed_ids_never_stop_startup() -> Result<()> {
     Ok(())
 }
 
-/// A PQ output is funded and spent through RPC admission and mining once the PQ bundle
-/// activates, and refused before it.
+/// A PQ output is funded and spent through RPC admission and mining once PQ inputs and
+/// outputs activate, and refused before that.
 #[cfg(feature = "pq")]
 #[tokio::test(flavor = "multi_thread")]
 async fn regtest_pq_mempool_and_template() -> Result<()> {

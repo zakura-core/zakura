@@ -6,14 +6,8 @@ use super::super::{deltas::PoolDeltas, registry::BundleKind};
 #[test]
 fn registered_pairs_round_trip_in_type_order() {
     for kind in BundleKind::ALL {
-        let expected = kind.is_registered().then_some(kind);
-        assert_eq!(BundleKind::of(kind.id()), expected, "{kind:?}");
+        assert_eq!(BundleKind::of(kind.id()), Some(kind), "{kind:?}");
     }
-    assert_eq!(
-        BundleKind::PqTransparent.is_registered(),
-        cfg!(feature = "pq"),
-        "the PQ transparent bundle decodes exactly with the `pq` feature"
-    );
     // The map entry cap counts bundle types, so it relies on one pair per type.
     assert!(
         BundleKind::ALL
@@ -21,7 +15,9 @@ fn registered_pairs_round_trip_in_type_order() {
             .all(|pair| pair[0].id().0 < pair[1].id().0),
         "the registry has one pair per type, in type order"
     );
-    for unregistered in [(8, 0), (7, 1), (0, 1), (5, 1), (u32::MAX, 0)] {
+    // Type 7 carried post-quantum (PQ) inputs and outputs before they moved into the
+    // transparent bundle. It is unregistered in every build.
+    for unregistered in [(7, 0), (8, 0), (7, 1), (0, 1), (5, 1), (u32::MAX, 0)] {
         assert_eq!(BundleKind::of(unregistered), None, "{unregistered:?}");
     }
 }

@@ -97,7 +97,8 @@ fn v7_transparent_transaction_object() {
                 ..ValueDeltas::default()
             },
             coinbase: None,
-            pq: None,
+            pq_inputs: Vec::new(),
+            pq_outputs: Vec::new(),
         },
     );
 
@@ -147,7 +148,8 @@ fn v7_coinbase_transaction_object() {
                 ..ValueDeltas::default()
             },
             coinbase: Some(coinbase),
-            pq: None,
+            pq_inputs: Vec::new(),
+            pq_outputs: Vec::new(),
         },
     );
 
@@ -187,7 +189,8 @@ fn v7_shielded_transaction_object() {
                 ..ValueDeltas::default()
             },
             coinbase: None,
-            pq: None,
+            pq_inputs: Vec::new(),
+            pq_outputs: Vec::new(),
         },
     );
 

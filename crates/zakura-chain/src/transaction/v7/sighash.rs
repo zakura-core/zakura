@@ -1,8 +1,8 @@
 //! The sighash variant 0 signature digest of [ZIP 248].
 //!
 //! Every v7 signature commits to the transaction identifier, to the amounts and script
-//! public keys of all spent transparent outputs, to the bundle that contains it, and to
-//! its position in that bundle. The shared prefix is hashed once per transaction, and
+//! public keys of all spent legacy transparent outputs, to the bundle that contains it,
+//! and to its position in that bundle. The shared prefix is hashed once per transaction, and
 //! each signature continues a copy of that hash state.
 //!
 //! [ZIP 248]: https://zips.z.cash/zip-0248
@@ -27,8 +27,12 @@ use super::{
 
 /// `signature_digest` personalization.
 const SIGHASH_V7_PERSONALIZATION: &[u8; 16] = b"ZcashSigHash_v7_";
+/// The tag that each post-quantum (PQ) input signature commits to right after the
+/// transparent bundle's identifier. Legacy and PQ inputs both sign under that identifier,
+/// and the tag keeps their digests apart. It matches the common library's.
+const PQ_SIGNATURE_TAG: &[u8; 16] = b"ZTxPqSigContext_";
 /// The digest of every PQ coin a transaction spends, which each PQ input signature
-/// commits to after the bundle identifier.
+/// commits to after the tag.
 const PQ_SPENT_OUTPUTS_PERSONALIZATION: &[u8; 16] = b"ZTxPqSpentOutHsh";
 
 /// A v7 bundle whose signatures are Sapling or Orchard-protocol signatures.
@@ -167,10 +171,7 @@ impl V7SighashCache {
         tx: &Transaction,
         previous_pq_outputs: &[transparent::PqOutput],
     ) -> Self {
-        let inputs = tx
-            .v7_fields()
-            .and_then(|fields| fields.pq.as_ref())
-            .map_or(&[][..], |pq| &pq.inputs);
+        let inputs = tx.pq_inputs();
         let matches = inputs.len() == previous_pq_outputs.len();
         self.pq_spent_outputs = matches.then(|| {
             let mut h = hasher(PQ_SPENT_OUTPUTS_PERSONALIZATION);
@@ -206,7 +207,8 @@ impl V7SighashCache {
         }
         let context = self.pq_contexts.get(input_index)?.as_ref()?;
         let mut h = self.prefix.clone()?;
-        write_bundle_id(&mut h, BundleKind::PqTransparent);
+        write_bundle_id(&mut h, BundleKind::Transparent);
+        h.update(PQ_SIGNATURE_TAG);
         h.update(&self.pq_spent_outputs?);
         h.update(context);
         Some(SigHash(finalize_node_hash(h)))
@@ -254,10 +256,10 @@ fn transparent_context(
 }
 
 /// The signature context of a PQ input: its previous output, the spent coin's value,
-/// format, scheme and commitment, its sequence number, and its two-byte position in the
-/// PQ bundle. Its digest is the shared v7 prefix, the PQ transparent bundle's identifier,
-/// the digest of every spent PQ coin, then this context, as the common library computes
-/// it, so it never equals a transparent input's.
+/// format, scheme and commitment, its sequence number, and its two-byte position among the
+/// PQ inputs. Its digest is the shared v7 prefix, the transparent bundle's identifier,
+/// the PQ signature tag, the digest of every spent PQ coin, then this context, as the
+/// common library computes it. The tag keeps it from ever equalling a legacy input's.
 fn pq_context(
     input: &transparent::PqInput,
     previous_output: &transparent::PqOutput,

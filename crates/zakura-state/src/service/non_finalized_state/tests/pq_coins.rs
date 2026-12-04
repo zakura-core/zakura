@@ -1,8 +1,8 @@
 //! Post-quantum (PQ) coins in the one transparent UTXO set: creating, spending and
 //! reorging them, and the rule that each input kind spends only its own coin kind.
 //!
-//! The blocks hold v7 transactions built directly, with a PQ transparent bundle where the
-//! test needs one, and are added through [`Chain::push`] like the other fixtures here.
+//! The blocks hold v7 transactions built directly, with PQ inputs and outputs where the
+//! test needs them, and are added through [`Chain::push`] like the other fixtures here.
 
 use std::sync::Arc;
 
@@ -11,7 +11,7 @@ use zakura_chain::{
     block::{Block, Height},
     parameters::{Network, NetworkUpgrade},
     transaction::{
-        v7::{CoinbaseBundle, PqBundle, V7Fields, ValueDeltas},
+        v7::{CoinbaseBundle, V7Fields, ValueDeltas},
         LockTime, Transaction,
     },
     transparent,
@@ -34,7 +34,8 @@ fn v7_transaction(
     height: Height,
     inputs: Vec<transparent::Input>,
     outputs: Vec<transparent::Output>,
-    pq: Option<PqBundle>,
+    pq_inputs: Vec<transparent::PqInput>,
+    pq_outputs: Vec<transparent::PqOutput>,
 ) -> Transaction {
     Transaction::V7 {
         network_upgrade: NetworkUpgrade::Nu7_1,
@@ -46,7 +47,8 @@ fn v7_transaction(
         orchard_shielded_data: None,
         ironwood_shielded_data: None,
         v7_fields: Box::new(V7Fields {
-            pq,
+            pq_inputs,
+            pq_outputs,
             ..V7Fields::default()
         }),
     }
@@ -59,7 +61,8 @@ fn v7_coinbase(height: Height) -> Transaction {
         height,
         Vec::new(),
         vec![transparent::Output::new(value, address_script(2, 9))],
-        None,
+        Vec::new(),
+        Vec::new(),
     );
     let Transaction::V7 { v7_fields, .. } = &mut coinbase else {
         unreachable!("v7_transaction builds a V7 transaction");
@@ -150,11 +153,8 @@ fn pq_coins_are_created_spent_and_reorged_by_kind() {
             height,
             Vec::new(),
             Vec::new(),
-            Some(PqBundle {
-                inputs: vec![pq_input(legacy_coin)],
-                outputs: vec![pq_output()],
-                value_balance: Amount::zero(),
-            }),
+            vec![pq_input(legacy_coin)],
+            vec![pq_output()],
         ),
     );
     assert!(matches!(
@@ -168,11 +168,8 @@ fn pq_coins_are_created_spent_and_reorged_by_kind() {
         height,
         vec![legacy_input(legacy_coin)],
         Vec::new(),
-        Some(PqBundle {
-            inputs: Vec::new(),
-            outputs: vec![pq_output()],
-            value_balance: (-TRANSFER_VALUE).try_into().unwrap(),
-        }),
+        Vec::new(),
+        vec![pq_output()],
     );
     let block_a = child_with(&parent, &parent, create);
     let contextual_a = contextual(block_a.clone(), &before, &finalized).unwrap();
@@ -195,7 +192,8 @@ fn pq_coins_are_created_spent_and_reorged_by_kind() {
             Amount::try_from(TRANSFER_VALUE).unwrap(),
             address_script(2, 10),
         )],
-        None,
+        Vec::new(),
+        Vec::new(),
     );
     let after_legacy = before
         .clone()
@@ -224,7 +222,8 @@ fn pq_coins_are_created_spent_and_reorged_by_kind() {
                 Amount::try_from(TRANSFER_VALUE).unwrap(),
                 address_script(2, 11),
             )],
-            None,
+            Vec::new(),
+            Vec::new(),
         ),
     );
     assert!(matches!(
@@ -247,14 +246,11 @@ fn pq_coins_are_created_spent_and_reorged_by_kind() {
             next_height,
             vec![legacy_input(coinbase_coin)],
             Vec::new(),
-            Some(PqBundle {
-                inputs: Vec::new(),
-                outputs: vec![transparent::PqOutput {
-                    value: Amount::try_from(COINBASE_VALUE).unwrap(),
-                    ..pq_output()
-                }],
-                value_balance: (-COINBASE_VALUE).try_into().unwrap(),
-            }),
+            Vec::new(),
+            vec![transparent::PqOutput {
+                value: Amount::try_from(COINBASE_VALUE).unwrap(),
+                ..pq_output()
+            }],
         ),
     );
     assert!(matches!(
@@ -273,11 +269,8 @@ fn pq_coins_are_created_spent_and_reorged_by_kind() {
                 Amount::try_from(TRANSFER_VALUE).unwrap(),
                 address_script(2, 12),
             )],
-            Some(PqBundle {
-                inputs: vec![pq_input(pq_coin)],
-                outputs: Vec::new(),
-                value_balance: TRANSFER_VALUE.try_into().unwrap(),
-            }),
+            vec![pq_input(pq_coin)],
+            Vec::new(),
         ),
     );
     let contextual_b = contextual(pq_spend, &after_a, &finalized).unwrap();

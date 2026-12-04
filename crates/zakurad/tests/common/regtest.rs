@@ -685,7 +685,7 @@ impl MiningRpcMethods for RpcRequestClient {
     }
 }
 
-/// Funds a post-quantum (PQ) output through RPC admission once the PQ bundle is active,
+/// Funds a post-quantum (PQ) output through RPC admission once PQ outputs are active,
 /// spends it with a single-key PQ input, and mines both, on a node running the
 /// `implementation` pool. Before activation, and for an input of the wrong kind, the pool
 /// refuses the transaction.
@@ -703,7 +703,7 @@ pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()
             },
         },
         transaction::{
-            v7::{PqBundle, V7Fields, ValueDeltas},
+            v7::{V7Fields, ValueDeltas},
             HashType,
         },
         transparent::{PqInput, PqLock, PqOutput, PqParameters},
@@ -726,13 +726,14 @@ pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()
         encoded.extend(bytes);
         encoded
     }
-    /// A v7 transaction with these legacy inputs and outputs and PQ bundle, whose deltas
-    /// say it pays `fee`.
+    /// A v7 transaction with these legacy and PQ inputs and outputs, whose deltas say it
+    /// pays `fee`. Its transparent delta counts legacy and PQ entries alike, so it is the
+    /// fee for a transaction with no shielded parts.
     fn v7(
         inputs: Vec<Input>,
         outputs: Vec<Output>,
-        pq: Option<PqBundle>,
-        transparent_delta: i64,
+        pq_inputs: Vec<PqInput>,
+        pq_outputs: Vec<PqOutput>,
         fee: i64,
     ) -> Result<Transaction> {
         Ok(Transaction::V7 {
@@ -746,20 +747,21 @@ pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()
             ironwood_shielded_data: None,
             v7_fields: Box::new(V7Fields {
                 value_deltas: ValueDeltas {
-                    transparent: Amount::<NegativeAllowed>::try_from(transparent_delta)?,
+                    transparent: Amount::<NegativeAllowed>::try_from(fee)?,
                     fee: Amount::<NegativeAllowed>::try_from(-fee)?,
                     ..ValueDeltas::default()
                 },
                 coinbase: None,
-                pq,
+                pq_inputs,
+                pq_outputs,
             }),
         })
     }
 
     let _guard = zakura_test::init();
     let maturity = transparent::MIN_TRANSPARENT_COINBASE_MATURITY;
-    // The PQ bundle activates a few blocks after the first coinbase output matures, so the
-    // pool can refuse it first. NU7.1, which v7 transactions need, activates just before.
+    // PQ inputs and outputs activate a few blocks after the first coinbase output matures,
+    // so the pool can refuse them first. NU7.1, which v7 transactions need, activates just before.
     let activation = Height(maturity + 4);
     let nu7_1 = Height(activation.0 - 1);
     let net = Network::new_regtest(RegtestParameters {
@@ -836,23 +838,19 @@ pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()
             sequence: u32::MAX,
         }],
         vec![Output::new(change.try_into()?, miner.script())],
-        Some(PqBundle {
-            inputs: Vec::new(),
-            outputs: vec![PqOutput {
-                value: pq_value.try_into()?,
-                lock,
-            }],
-            value_balance: (-pq_value).try_into()?,
-        }),
-        i64::from(value) - change,
+        Vec::new(),
+        vec![PqOutput {
+            value: pq_value.try_into()?,
+            lock,
+        }],
         fee,
     )?;
 
-    // The tip is below the block before activation, so the next block cannot carry the
-    // bundle and the pool refuses it.
+    // The tip is below the block before activation, so the next block cannot carry PQ
+    // outputs and the pool refuses them.
     assert!(
         client.send_raw_transaction(&funding).await.is_err(),
-        "the PQ bundle is refused before activation"
+        "PQ outputs are refused before activation"
     );
     while client.mine_proposed_block(&net).await?.coinbase_height() < Some(Height(activation.0 - 1))
     {
@@ -879,8 +877,8 @@ pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()
             sequence: u32::MAX,
         }],
         vec![Output::new((pq_value - fee).try_into()?, miner.script())],
-        None,
-        fee,
+        Vec::new(),
+        Vec::new(),
         fee,
     )?;
     assert!(
@@ -896,16 +894,12 @@ pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()
     let mut spend = v7(
         Vec::new(),
         vec![Output::new((pq_value - fee).try_into()?, miner.script())],
-        Some(PqBundle {
-            inputs: vec![PqInput {
-                outpoint: pq_outpoint,
-                sequence: u32::MAX,
-                unlock_script: Script::new(&[]),
-            }],
-            outputs: Vec::new(),
-            value_balance: pq_value.try_into()?,
-        }),
-        -(pq_value - fee),
+        vec![PqInput {
+            outpoint: pq_outpoint,
+            sequence: u32::MAX,
+            unlock_script: Script::new(&[]),
+        }],
+        Vec::new(),
         fee,
     )?;
     let digest = spend
@@ -919,9 +913,7 @@ pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()
     let mut unlock = push(&signature);
     unlock.extend(push(&body.0));
     if let Transaction::V7 { v7_fields, .. } = &mut spend {
-        if let Some(pq) = v7_fields.pq.as_mut() {
-            pq.inputs[0].unlock_script = Script::new(&unlock);
-        }
+        v7_fields.pq_inputs[0].unlock_script = Script::new(&unlock);
     }
     client.send_raw_transaction(&spend).await?;
     let block = client.mine_proposed_block(&net).await?;

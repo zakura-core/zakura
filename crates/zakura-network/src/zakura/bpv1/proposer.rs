@@ -59,7 +59,11 @@ pub struct ProposerConfig {
 }
 
 impl ProposerConfig {
-    /// Creates the configuration for `chain_id` and `local_node`.
+    /// Creates the configuration for `chain_id` and `local_node`, with every
+    /// policy at its base behaviour: no direct copies, no source-first push
+    /// and `legacy` holders. A node takes its policies from
+    /// [`super::config::ZakuraBpv1Config`], whose default holder policy is
+    /// `spread`.
     pub const fn new(chain_id: [u8; 32], local_node: NodeId) -> Self {
         Self {
             chain_id,

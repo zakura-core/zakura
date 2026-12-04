@@ -100,11 +100,11 @@ fn default_session_cap_covers_every_admitted_connection() {
 }
 
 #[test]
-fn nearby_backup_pull_rtt_is_off_by_default_and_at_most_50_ms() {
+fn nearby_backup_pull_rtt_defaults_to_25_ms_and_is_at_most_50_ms() {
     let mut bpv1 = Config::default().zakura.bpv1;
-    assert_eq!(bpv1.nearby_backup_pull_rtt_ms, 0);
+    assert_eq!(bpv1.nearby_backup_pull_rtt_ms, 25);
     let block = bpv1.block_config(Profile::W2, HavePacing::default());
-    assert_eq!(block.nearby_backup_pull_rtt, Duration::ZERO);
+    assert_eq!(block.nearby_backup_pull_rtt, Duration::from_millis(25));
     for (ms, ok) in [(0, true), (25, true), (50, true), (51, false)] {
         bpv1.nearby_backup_pull_rtt_ms = ms;
         assert_eq!(bpv1.validate().is_ok(), ok, "{ms}");
@@ -112,15 +112,35 @@ fn nearby_backup_pull_rtt_is_off_by_default_and_at_most_50_ms() {
 }
 
 #[test]
-fn pipeline_pulls_is_off_by_default_and_reaches_the_block_config() {
+fn pipeline_pulls_is_on_by_default_and_reaches_the_block_config() {
     let mut bpv1 = Config::default().zakura.bpv1;
-    assert!(!bpv1.pipeline_pulls);
-    let block = bpv1.block_config(Profile::W2, HavePacing::default());
-    assert!(!block.pipeline_pulls);
-    bpv1.pipeline_pulls = true;
-    assert!(bpv1.validate().is_ok());
+    assert!(bpv1.pipeline_pulls);
     let block = bpv1.block_config(Profile::W2, HavePacing::default());
     assert!(block.pipeline_pulls);
+    bpv1.pipeline_pulls = false;
+    assert!(bpv1.validate().is_ok());
+    let block = bpv1.block_config(Profile::W2, HavePacing::default());
+    assert!(!block.pipeline_pulls);
+}
+
+/// The defaults are the B8-0 fleet settings: `spread` holders and four
+/// decode workers. An old config that sets the previous values still parses.
+#[test]
+fn holder_policy_defaults_to_spread_with_four_decode_workers() {
+    use super::config::{HolderPolicy, ZakuraBpv1Config, DEFAULT_DECODE_CONCURRENCY};
+    let bpv1 = Config::default().zakura.bpv1;
+    assert_eq!(bpv1.holder_policy, HolderPolicy::Spread);
+    assert_eq!(bpv1.decode_concurrency, 4);
+    assert_eq!(DEFAULT_DECODE_CONCURRENCY, 4);
+    let old: ZakuraBpv1Config = toml::from_str(
+        "holder_policy = \"legacy\"\n\
+         nearby_backup_pull_rtt_ms = 0\n\
+         pipeline_pulls = false\n\
+         decode_concurrency = 2\n",
+    )
+    .unwrap();
+    assert_eq!(old.holder_policy, HolderPolicy::Legacy);
+    assert!(old.validate().is_ok());
 }
 
 /// `max_degraded_holder_fraction` parses from TOML, defaults to

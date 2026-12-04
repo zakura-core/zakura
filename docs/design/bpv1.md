@@ -121,14 +121,15 @@ Reed–Solomon decode. Holders push about a quarter fewer bytes. In exchange,
 one withholding or late holder stalls its stripe at every node it serves until
 that node pulls the missing part or a parity part.
 
-The experimental `network.zakura.bpv1.holder_policy` setting defaults to
-`legacy`, the median seed-arrival rule. The `spread` policy admits near,
-low-loss neighbours first, one per pushed part. It gives each holder at most
-its even share of a stripe's pushed parts, at most two at 2 MB over 79
-neighbours or one with source-first push, and prices each holder's fanout with its path loss at no more than 80 MB/s. It
-deals the pushed parts slot by slot across the stripes and starts the seeds of
-the longest links first. B5 found that a holder with three pushed parts of a
-2 MB block delivered its third part about 60 ms after its first.
+The `network.zakura.bpv1.holder_policy` setting defaults to `spread`. The
+`legacy` policy uses the median seed-arrival rule. The `spread` policy admits
+near, low-loss neighbours first, one per pushed part. It gives each holder at
+most its even share of a stripe's pushed parts, at most two at 2 MB over 79
+neighbours or one with source-first push, and prices each holder's fanout with
+its path loss at no more than 80 MB/s. It deals the pushed parts slot by slot
+across the stripes and starts the seeds of the longest links first. B5 found
+that a holder with three pushed parts of a 2 MB block delivered its third part
+about 60 ms after its first.
 
 `network.zakura.bpv1.holder_max_loss_ppm` defaults to 25,000 (2.5%). A peer
 whose path loss exceeds the median peer loss by more than it, or whose
@@ -151,21 +152,22 @@ part owed while the node holds four times `verify_concurrency` unverified
 parts, which also pauses the nearby rescue's takeover of distant pushes
 outside repair.
 
-The experimental `network.zakura.bpv1.nearby_backup_pull_rtt_ms` setting
-defaults to 0, which turns it off. A peer whose RTT is at most this, at most
-50 ms, is nearby. When set, the `Have` initial group takes the nearby peers
-first, nearest first, but every fourth slot stays random. A node asks a nearby peer that sent `BlockDone`, but
-never the proposer, for a missing source part without waiting for a repair
-round. Once a stripe needs at most four more parts, it pulls a missing source
-part from a nearby peer that holds it, even while the push of that part from a
-peer more than 50 ms away is still pending, or while such a peer's pull of it
-is still open. Only nearby pulls count toward the stripe's `k` there, so open
-distant `Want`s no longer block the rescue; the distant `Want` stays live.
-Trace joins showed that a nearby peer already held the last missing source
-part about 20 ms before the distant push delivered it.
+The `network.zakura.bpv1.nearby_backup_pull_rtt_ms` setting defaults to 25 ms.
+Zero turns the rescue off. A peer whose RTT is at most this, at most 50 ms, is
+nearby. When set, the `Have` initial group takes the nearby peers first,
+nearest first, but every fourth slot stays random. A node asks a nearby peer
+that sent `BlockDone`, but never the proposer, for a missing source part
+without waiting for a repair round. Once a stripe needs at most four more
+parts, it pulls a missing source part from a nearby peer that holds it, even
+while the push of that part from a peer more than 50 ms away is still pending,
+or while such a peer's pull of it is still open. Only nearby pulls count
+toward the stripe's `k` there, so open distant `Want`s no longer block the
+rescue; the distant `Want` stays live. Trace joins showed that a nearby peer
+already held the last missing source part about 20 ms before the distant push
+delivered it.
 
-The experimental `network.zakura.bpv1.pipeline_pulls` setting defaults to
-`false`. When set, a pulled part frees its room when it arrives, before its
+The `network.zakura.bpv1.pipeline_pulls` setting defaults to `true`. When
+set, a pulled part frees its room when it arrives, before its
 proof finishes. If the peer then owes less than one bandwidth-delay product,
 the node plans its next pull at once, so a second `Want` is in flight while
 the first part verifies. The pull cap stays `max(2 parts, 2 × bw × rtt)`.

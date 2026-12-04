@@ -967,7 +967,7 @@ A node SHOULD send `BlockDone` to every peer that knows the block. The proposer
 SHOULD send `BlockDone` right after `HeaderMeta`, so no neighbour forwards the
 block's parts back to it. A repair round MAY ask a `BlockDone` peer for any part;
 a normal pull asks only announcers, or a nearby `BlockDone` peer under the
-experimental nearby rescue (section 7).
+nearby rescue (section 7).
 
 A repeat returns `Disconnect` while the receiver retains the block's peer view.
 A `BlockDone` for an unknown or retired block follows section 3: the receiver
@@ -1169,8 +1169,8 @@ verified parts to the initial group at once. Every other peer becomes eligible
 at admission plus `advert_delay`, and then receives one `Have` of the parts it
 still lacks. At both times the node skips a part that the peer announced or
 sent, and a stripe or block the peer finished. Flagged `Have`s, `Have`s to the
-proposer, seeds, and repair are not paced. Under the experimental nearby
-rescue (section 7), the nearby peers take the ranked slots first, nearest
+proposer, seeds, and repair are not paced. Under the nearby rescue
+(section 7), the nearby peers take the ranked slots first, nearest
 first. Every fourth slot stays random, and the other slots follow the rule
 above.
 
@@ -1359,14 +1359,14 @@ queued but not yet written. The node has not seen their flags, so it counts
 none of them. Only a collecting block owes parts: a block that falls
 back drops its pending pulls and pushes.
 
-A node MAY pipeline pulls, an experimental policy that the `pipeline_pulls`
-setting enables. A pulled part that arrived and waits for its proof then no
+A node MAY pipeline pulls, a policy that the `pipeline_pulls` setting
+enables by default. A pulled part that arrived and waits for its proof then no
 longer counts as committed. When the announcer then owes less than one
 `bw × rtt`, the node plans its pulls at once, so its next `Want` overlaps the
 proof work instead of following it.
 
-A node MAY run an experimental nearby rescue, which the
-`nearby_backup_pull_rtt_ms` setting enables. A peer whose RTT is at most that
+A node MAY run a nearby rescue, which the `nearby_backup_pull_rtt_ms`
+setting enables, at 25 ms by default. A peer whose RTT is at most that
 setting, at most 50 ms, is nearby. Before repair, the node MAY then also ask a
 nearby `BlockDone` peer other than the proposer for a missing source part. Once
 a stripe needs at most four more parts, the node MAY ask a nearby announcer or
@@ -1568,7 +1568,7 @@ restore a margin of `floor(δ / cap)` holders, but a node's first `k` of
 `k + δ` pushed parts are all source parts with probability only
 `1 / C(k + δ, δ)`, which is `1 / (k + 1)` for `δ = 1`. The policy therefore pushes no parity.
 
-A proposer MAY also choose holders under an experimental holder policy. The
+A proposer MAY also choose holders under a holder policy. The default
 `holder_policy = "spread"` setting admits near, low-loss neighbours first, as
 many as there are pushed parts. It prices each holder's fanout to every
 expected recipient with the locally observed path loss, at no more than a

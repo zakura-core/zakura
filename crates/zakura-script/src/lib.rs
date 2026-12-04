@@ -211,23 +211,26 @@ impl PqVerification {
 }
 
 impl<T: Deref<Target = zakura_chain::transaction::Transaction>> CachedFfiTransaction<T> {
-    /// Construct a `CachedFfiTransaction` from a `Transaction` and the outputs
-    /// from previous transactions that match each input in the transaction
-    /// being verified.
+    /// Prepares a transaction from its legacy previous outputs.
+    ///
+    /// Returns [`Error::PqIndex`] if the transaction spends a post-quantum coin.
+    /// Use [`Self::new_for_network`] to supply the coins spent by its PQ inputs.
     pub fn new(
         transaction: T,
         all_previous_outputs: Arc<Vec<transparent::Output>>,
         nu: NetworkUpgrade,
     ) -> Result<Self, Error> {
-        let sighasher = transaction.sighasher(nu, all_previous_outputs.clone())?;
-        Ok(Self {
+        if !transaction.pq_inputs().is_empty() {
+            return Err(Error::PqIndex);
+        }
+        Self::from_previous_outputs(
             transaction,
             all_previous_outputs,
-            sighasher,
-            pq_previous_outputs: Arc::new(Vec::new()),
+            Arc::new(Vec::new()),
+            nu,
             #[cfg(feature = "pq")]
-            pq: None,
-        })
+            None,
+        )
     }
 
     /// Prepares the verification of every input, legacy and post-quantum (PQ), of a
@@ -265,12 +268,31 @@ impl<T: Deref<Target = zakura_chain::transaction::Transaction>> CachedFfiTransac
                 nu,
             )?)
         };
-        let cached = Self::new(transaction, all_previous_outputs, nu)?;
+        Self::from_previous_outputs(
+            transaction,
+            all_previous_outputs,
+            pq_previous_outputs,
+            nu,
+            #[cfg(feature = "pq")]
+            pq,
+        )
+    }
+
+    fn from_previous_outputs(
+        transaction: T,
+        all_previous_outputs: Arc<Vec<transparent::Output>>,
+        pq_previous_outputs: Arc<Vec<transparent::PqOutput>>,
+        nu: NetworkUpgrade,
+        #[cfg(feature = "pq")] pq: Option<PqVerification>,
+    ) -> Result<Self, Error> {
+        let sighasher = transaction.sighasher(nu, all_previous_outputs.clone())?;
         Ok(Self {
+            transaction,
+            all_previous_outputs,
+            sighasher,
             pq_previous_outputs,
             #[cfg(feature = "pq")]
             pq,
-            ..cached
         })
     }
 

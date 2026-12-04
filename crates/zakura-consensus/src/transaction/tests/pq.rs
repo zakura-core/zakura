@@ -479,6 +479,18 @@ async fn a_pq_input_enforces_a_lock_time() {
 }
 
 #[test]
+fn legacy_constructor_rejects_a_transaction_that_spends_a_pq_coin() {
+    let spend = Spend::signed();
+    let error = CachedFfiTransaction::new(
+        Arc::new(spend.transaction),
+        Arc::new(vec![spend.legacy_previous]),
+        NetworkUpgrade::Nu7_1,
+    )
+    .expect_err("a PQ spend requires its previous PQ output");
+    assert_eq!(error, zakura_script::Error::PqIndex);
+}
+
+#[test]
 fn pq_inputs_count_their_signature_checks_and_are_standard() {
     let spend = Spend::signed();
     let cached = spend.cached(ACTIVATION);

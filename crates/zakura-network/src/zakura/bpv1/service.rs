@@ -5,7 +5,7 @@
 //! [`BlockTable`], [`PeerPaths`], and [`ProposerState`]. Shared state sits
 //! behind short, non-awaited [`Mutex`] locks.
 
-use std::{collections::VecDeque, fmt, sync::Arc, time::Duration};
+use std::{collections::VecDeque, fmt, net::SocketAddr, sync::Arc, time::Duration};
 
 use futures::future::BoxFuture;
 use rand_10::RngExt;
@@ -90,6 +90,7 @@ fn conn_load_to_path_estimate(load: &ConnLoad) -> PathEstimate {
         min_rtt: load.min_rtt,
         rate_in: load.rate_in,
         rate_out: load.rate_out,
+        loss_ppm: None,
     }
 }
 
@@ -113,6 +114,56 @@ pub struct Bpv1Ports {
 /// caller's `lock` returns once the commitments are in.
 type EncodeResults = Arc<Mutex<HashMap<TemplateId, PreparedCommitment>>>;
 
+/// A connection path's recent loss, from the transport's packet counters.
+#[derive(Clone, Default)]
+struct PathLoss {
+    previous: Option<(SocketAddr, u64, u64)>,
+    loss_ppm: Option<u32>,
+}
+
+impl PathLoss {
+    fn sample(&mut self, load: &ConnLoad) -> Option<u32> {
+        let sent = load.path_sent_packets;
+        let lost = load.path_lost_packets;
+        match self.previous {
+            Some((remote, old_sent, old_lost))
+                if remote == load.remote && sent >= old_sent && lost >= old_lost =>
+            {
+                let sent_delta = sent - old_sent;
+                // A few packets cannot distinguish an isolated loss from a poor path.
+                if sent_delta < 32 {
+                    return self.loss_ppm;
+                }
+                let lost_delta = (lost - old_lost).min(sent_delta);
+                self.loss_ppm =
+                    Some((u128::from(lost_delta) * 1_000_000 / u128::from(sent_delta)) as u32);
+            }
+            _ => self.loss_ppm = None,
+        }
+        self.previous = Some((load.remote, sent, lost));
+        self.loss_ppm
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn path_loss_ignores_small_samples_and_resets_on_migration() {
+    let mut sampler = PathLoss::default();
+    let mut load = ConnLoad::with_path(Duration::from_millis(25), 1_000, 1_000);
+    assert_eq!(sampler.sample(&load), None);
+    load.path_sent_packets = 20;
+    load.path_lost_packets = 2;
+    assert_eq!(sampler.sample(&load), None);
+    load.path_sent_packets = 40;
+    load.path_lost_packets = 4;
+    assert_eq!(sampler.sample(&load), Some(100_000));
+    load.path_sent_packets = 45;
+    load.path_lost_packets = 5;
+    assert_eq!(sampler.sample(&load), Some(100_000));
+    load.remote.set_port(load.remote.port() + 1);
+    assert_eq!(sampler.sample(&load), None);
+}
+
 /// One peer's current session as the node driver sees it. The driver sends
 /// [`PeerInput`]s straight to the session's routine.
 #[derive(Clone)]
@@ -126,6 +177,7 @@ struct LiveSession {
     connection: CancellationToken,
     /// The connection's path load, when the transport reports one.
     load: Option<watch::Receiver<ConnLoad>>,
+    path_loss: PathLoss,
     /// Bytes currently held in the session's data early-record buffer.
     early_data_bytes: Arc<AtomicUsize>,
     snapshot: Arc<Mutex<PullPeerState>>,
@@ -1408,6 +1460,7 @@ impl Service for Bpv1Service {
                 window_remaining: PULL_WINDOW,
             }));
             let live = LiveSession {
+                path_loss: PathLoss::default(),
                 conn_id,
                 session_gen,
                 inputs,
@@ -1725,10 +1778,12 @@ fn run_path_tick(node: &Arc<SharedNode>) {
     let started = Instant::now();
     let estimates: Vec<(NodeId, PathEstimate)> = node
         .lock_sessions()
-        .iter()
+        .iter_mut()
         .filter_map(|(peer, live)| {
             let load = live.load.as_ref()?.borrow();
-            Some((*peer, conn_load_to_path_estimate(&load)))
+            let mut estimate = conn_load_to_path_estimate(&load);
+            estimate.loss_ppm = live.path_loss.sample(&load);
+            Some((*peer, estimate))
         })
         .collect();
     // New round trips change the grace.
@@ -3771,6 +3826,7 @@ mod tests {
         handle.node.lock_sessions().insert(
             peer,
             LiveSession {
+                path_loss: PathLoss::default(),
                 conn_id: 1,
                 session_gen: 1,
                 inputs,
@@ -3867,6 +3923,7 @@ mod tests {
             handle.node.lock_sessions().insert(
                 peer,
                 LiveSession {
+                    path_loss: PathLoss::default(),
                     conn_id: 1,
                     session_gen: 1,
                     inputs,

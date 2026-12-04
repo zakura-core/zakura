@@ -34,6 +34,8 @@ pub struct PathEstimate {
     pub rate_in: Option<u64>,
     /// Bytes per second this node delivers to this peer.
     pub rate_out: Option<u64>,
+    /// Recent transport loss in parts per million. Absence leaves the estimate unpenalized.
+    pub loss_ppm: Option<u32>,
 }
 
 /// Which direction of a path an estimate describes.
@@ -166,6 +168,7 @@ impl PeerPaths {
                 min_rtt: estimate.min_rtt,
                 rate_in: estimate.rate_in.filter(|&r| r > 0),
                 rate_out: estimate.rate_out.filter(|&r| r > 0),
+                loss_ppm: estimate.loss_ppm.map(|loss| loss.min(1_000_000)),
             };
             self.entries.insert(peer, normalized);
             observed = true;

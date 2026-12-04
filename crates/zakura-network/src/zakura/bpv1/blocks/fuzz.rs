@@ -536,6 +536,7 @@ fn path_estimate(a: u8, b: u8) -> PathEstimate {
         min_rtt: (b & 1 == 0).then(|| Duration::from_millis(u64::from(b) + 1)),
         rate_in: (b & 2 == 0).then(|| (u64::from(a) + 1) * 50_000),
         rate_out: (b & 4 == 0).then(|| (u64::from(a) + 1) * 50_000),
+        loss_ppm: None,
     }
 }
 

@@ -105,6 +105,7 @@ fn observe(table: &mut BlockTable, now: Instant, peer: NodeId, rtt_ms: u64, rate
                     min_rtt: Some(Duration::from_millis(rtt_ms)),
                     rate_in: Some(rate_in),
                     rate_out: None,
+                    loss_ppm: None,
                 },
             )],
         },
@@ -1576,6 +1577,7 @@ fn scenario_peer_paths_under_connection_churn() {
                         min_rtt: Some(Duration::from_millis(u64::from(i) * 5)),
                         rate_in: Some(u64::from(i) * 100_000),
                         rate_out: Some(u64::from(i) * 100_000),
+                        loss_ppm: None,
                     },
                 )],
             },
@@ -1672,6 +1674,7 @@ fn scenario_proposer_reuse_recompute_entry_filter_solve_and_disconnect() {
             min_rtt: Some(Duration::from_millis(rtt)),
             rate_in: None,
             rate_out: Some(rate_out),
+            loss_ppm: None,
         };
         paths.observe(peer, estimate);
     }
@@ -1763,6 +1766,7 @@ fn proposer_does_not_publish_a_v5_coinbase_that_receivers_refuse() {
                 min_rtt: Some(Duration::from_millis(20)),
                 rate_in: None,
                 rate_out: Some(10_000_000),
+                loss_ppm: None,
             },
         );
     }
@@ -1818,11 +1822,13 @@ fn tool4_sixteen_node_mesh_seeded_pull_converges_with_adversary_and_wrong_estima
         min_rtt: Some(Duration::from_millis(30)),
         rate_in: Some(1_000_000),
         rate_out: Some(1_000_000),
+        loss_ppm: None,
     };
     let wrong_fast_est = PathEstimate {
         min_rtt: Some(Duration::from_millis(10)),
         rate_in: Some(5_000_000),
         rate_out: Some(5_000_000),
+        loss_ppm: None,
     };
     let est = Some(fast_est);
 
@@ -1914,11 +1920,13 @@ fn bpv1_59_lying_and_empty_announcers_cannot_stop_honest_fetches() {
         min_rtt: Some(Duration::from_millis(60)),
         rate_in: Some(500_000),
         rate_out: Some(500_000),
+        loss_ppm: None,
     });
     let lying_est = Some(PathEstimate {
         min_rtt: Some(Duration::from_millis(5)),
         rate_in: Some(50_000_000),
         rate_out: Some(50_000_000),
+        loss_ppm: None,
     });
     for e in [1, 2] {
         mesh.connect(0, e, honest, honest, peer_cfg, honest_est, honest_est);
@@ -4299,6 +4307,7 @@ fn plan_paths(peers: &[(NodeId, u64, u64)], rtt: Duration) -> PeerPaths {
                 min_rtt: Some(rtt),
                 rate_in: Some(rate_in),
                 rate_out: Some(rate_out),
+                loss_ppm: None,
             },
         );
     }
@@ -4888,6 +4897,7 @@ fn equal_full_mesh(count: u8, silent: &[usize]) -> MachineMesh {
         min_rtt: Some(Duration::from_millis(40)),
         rate_in: Some(1_000_000),
         rate_out: Some(1_000_000),
+        loss_ppm: None,
     });
     let out = |from: usize, to: usize| {
         if silent.contains(&from) && to != 0 {
@@ -5196,6 +5206,7 @@ fn decision21_rate_samples_set_bw_and_lift_the_pull_cap() {
             min_rtt: Some(Duration::from_millis(100)),
             rate_in: Some(100_000),
             rate_out: None,
+            loss_ppm: None,
         },
     );
     // 1 MB over 200 ms after one RTT: 1 MB / 100 ms = 10 MB/s.
@@ -6859,6 +6870,7 @@ fn observe_both(table: &mut BlockTable, now: Instant, peer: NodeId, rtt_ms: u64,
                     min_rtt: Some(Duration::from_millis(rtt_ms)),
                     rate_in: Some(rate),
                     rate_out: Some(rate),
+                    loss_ppm: None,
                 },
             )],
         },

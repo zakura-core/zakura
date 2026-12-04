@@ -30,6 +30,7 @@ proptest! {
             min_rtt: Some(rtt),
             rate_in: Some(rate_in),
             rate_out: Some(rate_out),
+            loss_ppm: None,
         });
         let now = Instant::now();
         let ahead = u64::from(ahead_bytes);
@@ -57,6 +58,7 @@ proptest! {
             min_rtt: Some(Duration::from_millis(rtt_ms)),
             rate_in: Some(rate_in),
             rate_out: None,
+            loss_ppm: None,
         });
         let cap = 2 * part.max(rate_in * rtt_ms / 1_000);
         let now = Instant::now();
@@ -91,14 +93,15 @@ proptest! {
     }
 }
 
-/// One path poll's estimate of a peer: optional RTT and rates.
-type PolledEstimate = (Option<u64>, Option<u64>, Option<u64>);
+/// One path poll's estimate of a peer: optional RTT, rates and loss.
+type PolledEstimate = (Option<u64>, Option<u64>, Option<u64>, Option<u32>);
 
 fn polled_estimate() -> impl Strategy<Value = PolledEstimate> {
     (
         proptest::option::of(0..=500u64),
         proptest::option::of(0..=1_000_000_000u64),
         proptest::option::of(0..=1_000_000_000u64),
+        proptest::option::of(0..=2_000_000u32),
     )
 }
 
@@ -124,11 +127,12 @@ proptest! {
         let estimates: Vec<_> = polled
             .iter()
             .zip(0u8..)
-            .map(|(&(rtt, rate_in, rate_out), peer)| {
+            .map(|(&(rtt, rate_in, rate_out, loss_ppm), peer)| {
                 (node_id(peer), PathEstimate {
                     min_rtt: rtt.map(Duration::from_millis),
                     rate_in,
                     rate_out,
+                    loss_ppm,
                 })
             })
             .collect();

@@ -3080,6 +3080,7 @@ fn copies_start_before_a_slower_neighbours_seeds_finish() {
             min_rtt: Some(Duration::from_millis(20)),
             rate_in: Some(rate),
             rate_out: Some(rate),
+            loss_ppm: None,
         })
     };
     mesh.connect(

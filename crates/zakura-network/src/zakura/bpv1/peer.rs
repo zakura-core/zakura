@@ -71,6 +71,10 @@ pub const LIVENESS_COOLDOWN: Duration = Duration::from_secs(30);
 /// Fixed late-pull multiplier (`SLOW_X = 2`, decision-12).
 pub const SLOW_X: u32 = 2;
 
+/// The grace a granted pull gets past one RTT before it turns late, so a
+/// short pull on a near link is not asked again within a few milliseconds.
+pub const PULL_LATE_GRACE: Duration = Duration::from_millis(50);
+
 /// Direct copies the proposer releases to an idle data writer at once, each
 /// batch behind its own flagged `Have` (decision-19). Small, so the recheck
 /// before each batch sees the peer's latest `Have`s and `StripeDone`s.
@@ -2155,12 +2159,16 @@ impl PeerState {
         let deadline_dur = REQUEST_BASE_TIMEOUT.saturating_add(Duration::from_millis(transfer_ms));
         let deadline_at = now + deadline_dur;
 
-        // decision-12: late = SLOW_X * estimated_time (clamped below by 1 ms).
+        // decision-12: late = SLOW_X * estimated_time (clamped below by 1 ms),
+        // at least one RTT plus [`PULL_LATE_GRACE`].
         let est_dur = arrival
             .at
             .saturating_duration_since(now)
             .max(Duration::from_millis(1));
-        let late_at = now + est_dur.saturating_mul(SLOW_X);
+        let late = est_dur
+            .saturating_mul(SLOW_X)
+            .max(arrival.rtt + PULL_LATE_GRACE);
+        let late_at = now + late;
 
         if self.wants_out.is_empty() {
             self.last_progress = Some(now);

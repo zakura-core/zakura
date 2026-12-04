@@ -942,3 +942,59 @@ async fn data_writer_delays_but_never_drops_behind_a_slow_reader() {
         "every frame arrives, in order, with the Have and WantEnd behind the parts"
     );
 }
+
+#[tokio::test]
+async fn cancelling_a_queued_push_removes_its_flag() {
+    use super::{
+        codec::encode_body,
+        service::{DataWriter, Written},
+        wire::{message_type, Bpv1Message, DataQueueItem, HaveFlags, HaveForm, WantEndReason},
+    };
+    use crate::zakura::wire_codec::decode_frame;
+
+    let (send, mut recv) = framed_channel(1);
+    let mut writer = DataWriter::new(send);
+    let block_id = block::Hash([4; 32]);
+    let encoded = encode_body(&Profile::TINY, &[5u8; 256], 2).unwrap();
+    let n = encoded.coding.n;
+    writer.push(DataQueueItem::WantEnd {
+        want_id: 1,
+        sent: 0,
+        reason: WantEndReason::Served,
+    });
+    for index in [0, 1, n, n + 1] {
+        writer.push(DataQueueItem::FlaggedPart {
+            block_id,
+            stripe: index / n,
+            part: encoded.parts[index as usize].clone(),
+            flags: HaveFlags::Push,
+            form: HaveForm::List,
+        });
+    }
+    assert_eq!(writer.queue.cancel_push(block_id, 1), 1);
+    assert_eq!(writer.queue.cancel_stripe(block_id, 1), 2);
+    assert_eq!(writer.queue.len(), 1);
+
+    assert!(matches!(writer.written().await, Some(Written::WantEnd)));
+    writer.start();
+    let reader = tokio::spawn(async move {
+        assert_eq!(
+            recv.recv().await.unwrap().message_type,
+            message_type::WANT_END
+        );
+        let flag = recv.recv().await.unwrap();
+        assert!(matches!(decode_frame::<Bpv1Message>(&flag).unwrap(),
+            Bpv1Message::Have { block_id: named, flags: HaveFlags::Push, indices, .. }
+                if named == block_id && indices == vec![0]));
+        let part = recv.recv().await.unwrap();
+        assert_eq!(part.message_type, message_type::PART);
+        assert_eq!(&part.payload[32..36], &0u32.to_le_bytes());
+    });
+    assert!(matches!(
+        writer.written().await,
+        Some(Written::FlaggedPart { index: 0, .. })
+    ));
+    writer.start();
+    assert!(!writer.is_writing());
+    reader.await.unwrap();
+}

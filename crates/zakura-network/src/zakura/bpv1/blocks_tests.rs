@@ -1188,13 +1188,14 @@ fn a_later_push_batch_turns_late_behind_the_parts_ahead_of_it() {
     let p = node_id(2);
     let t0 = Instant::now();
     let target = coding.wire_index(1, 0).unwrap();
-    // Whether the push of `target` turns late 100 ms after its flag, behind
+    // Whether the push of `target` turns late 200 ms after its flag, behind
     // flagged pushes of stripe 0's `ahead` slots.
-    let late_at_100ms = |ahead: u32| {
+    let late_at_200ms = |ahead: u32| {
         let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
         admit(&mut table, t0, block_id, coding, [0xAB; 32]);
-        // 10 ms and 1 KB/s: one 32-byte part arrives in 42 ms and turns late
-        // at 84 ms. Slow peers keep the stall interval, and so repair, far off.
+        // 10 ms and 1 KB/s: one 32-byte part arrives in 42 ms. A holder push
+        // turns late at the later of 84 ms and the 170 ms holder deadline.
+        // Slow peers keep the stall interval, and so repair, far off.
         for (peer, rtt, rate) in [
             (p, 10, 1_000),
             (node_id(23), 500, 1_000),
@@ -1225,7 +1226,7 @@ fn a_later_push_batch_turns_late_behind_the_parts_ahead_of_it() {
         }
         flag(&mut table, vec![target]);
         table.assert_invariants();
-        let s = tick(&mut table, t0 + Duration::from_millis(100), &[]);
+        let s = tick(&mut table, t0 + Duration::from_millis(200), &[]);
         assert!(!s
             .events
             .iter()
@@ -1234,10 +1235,10 @@ fn a_later_push_batch_turns_late_behind_the_parts_ahead_of_it() {
             |e| matches!(e, BlockEvent::PullLate { peer, stripe: 1, slot: 0, .. } if *peer == p),
         )
     };
-    assert!(late_at_100ms(0), "a lone part turns late at 84 ms");
+    assert!(late_at_200ms(0), "a lone part turns late at 170 ms");
     assert!(
-        !late_at_100ms(4),
-        "four parts ahead delay the batch past 100 ms"
+        !late_at_200ms(4),
+        "four parts ahead delay the batch past 200 ms"
     );
 }
 
@@ -1478,6 +1479,36 @@ fn pull_cap_is_two_bdp_with_a_two_part_floor() {
         8,
         "the later announcer gets the rest"
     );
+    table.assert_invariants();
+}
+
+/// A holder's pushes count against its pull room, and a holder push turns
+/// late only after twice the holder's RTT plus the fanout grace.
+#[test]
+fn holder_pushes_count_against_pulls_and_keep_the_fanout_deadline() {
+    let now = Instant::now();
+    let block_id = block::Hash([0x63; 32]);
+    let coding = Profile::TINY.derive_coding(160, 2).unwrap();
+    let peer = node_id(20);
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    admit(&mut table, now, block_id, coding, [0x6a; 32]);
+    observe(&mut table, now, peer, 5, 1_000);
+    flag_push(&mut table, now, peer, block_id, vec![0, 1], false);
+    let snapshot = [pull_window(peer, super::peer::PULL_WINDOW)];
+    let step = announce(&mut table, now, peer, block_id, vec![coding.k], &snapshot);
+    assert!(granted_slots(&step, peer).is_empty());
+    let early = tick(&mut table, now + Duration::from_millis(25), &snapshot);
+    assert!(!early
+        .events
+        .iter()
+        .any(|event| matches!(event, BlockEvent::PushLate { .. })));
+    let late = table.next_deadline().unwrap();
+    assert!(late >= now + 2 * Duration::from_millis(5) + super::blocks::HOLDER_PUSH_LATE_GRACE);
+    let step = tick(&mut table, late, &snapshot);
+    assert!(step
+        .events
+        .iter()
+        .any(|event| matches!(event, BlockEvent::PushLate { .. })));
     table.assert_invariants();
 }
 
@@ -5045,17 +5076,29 @@ fn source_first_push_mesh_repairs_from_the_proposer_after_two_losses() {
     let start = mesh.now;
     mesh.run_until(start + Duration::from_secs(5));
     let proposer = mesh.nodes[0].id;
+    let mut from_proposer = 0;
     for node in (1..8).filter(|node| !lost.contains(node)) {
         assert!(mesh.verified(node, &block_id), "node {node} assembled");
-        let repaired = mesh.nodes[node].block_events.iter().any(|(_, event)| {
-            matches!(
-                event,
-                BlockEvent::PartInserted { block_id: b, first: true, from_peer, source: PartSource::Repair, .. }
-                    if *b == block_id && *from_peer == proposer
-            )
-        });
-        assert!(repaired, "node {node} repaired from the proposer");
+        let repairs: Vec<NodeId> = mesh.nodes[node]
+            .block_events
+            .iter()
+            .filter_map(|(_, event)| match event {
+                BlockEvent::PartInserted {
+                    block_id: b,
+                    first: true,
+                    from_peer,
+                    source: PartSource::Repair,
+                    ..
+                } if *b == block_id => Some(*from_peer),
+                _ => None,
+            })
+            .collect();
+        assert!(!repairs.is_empty(), "node {node} repaired");
+        from_proposer += usize::from(repairs.contains(&proposer));
     }
+    // A node whose repair round runs later may repair from a node that the
+    // proposer already repaired.
+    assert!(from_proposer > 0, "a node repaired from the proposer");
 }
 
 /// `proposer_source_first_push` is local to the proposer: in one mesh, a
@@ -5233,8 +5276,8 @@ fn decision24_flagged_pushes_wait_for_late_then_release_once() {
     let holder = node_id(21);
     let other = node_id(22);
     let states = vec![pull_state(holder), pull_state(other)];
-    // Two slow neighbours lift the median, so the pushes turn late (about
-    // 20 ms) well before the stall interval starts repair (about 510 ms).
+    // Two slow neighbours lift the median, so the 170 ms holder deadline
+    // still expires before repair starts at about 510 ms.
     for (peer, rtt) in [
         (holder, 10),
         (other, 10),
@@ -5335,11 +5378,9 @@ fn decision24_later_flags_never_delay_a_withheld_push() {
         }
         table.assert_invariants();
     }
-    // Its estimate is about 10 ms, so it turns late near 20 ms.
-    assert!(
-        released_at.is_some_and(|ms| ms <= 50),
-        "the withheld push turned late at {released_at:?} ms"
-    );
+    // The original flag's 10 ms RTT sets its 170 ms holder deadline.
+    // Later flags leave that deadline unchanged.
+    assert_eq!(released_at, Some(2 * 10 + 150));
 }
 
 /// bpv1-71: a pushed seed goes on from whichever source delivered it first:

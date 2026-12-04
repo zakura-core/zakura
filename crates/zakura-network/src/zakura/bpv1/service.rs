@@ -1574,6 +1574,19 @@ struct PullTelemetry {
     granted_arrival: Option<Arrival>,
 }
 
+struct FlaggedHave {
+    block_id: block::Hash,
+    flags: HaveFlags,
+    form: super::wire::HaveForm,
+    indices: Vec<u32>,
+}
+
+impl FlaggedHave {
+    fn covers(&self, block_id: block::Hash, index: u32) -> bool {
+        self.block_id == block_id && self.indices.binary_search(&index).is_ok()
+    }
+}
+
 impl Session {
     /// Steps the machine with `input` and runs its outputs. Returns `false`
     /// once the session must end.
@@ -1592,6 +1605,7 @@ impl Session {
     async fn execute(&mut self, now: Instant, step: PeerStep) -> bool {
         self.observe(now, &step);
         let mut work: VecDeque<PeerOutput> = step.outputs.into();
+        let mut flagged = None;
         while let Some(output) = work.pop_front() {
             match output {
                 PeerOutput::ServeWant {
@@ -1612,8 +1626,26 @@ impl Session {
                     self.observe(now, &done);
                     work.extend(done.outputs);
                 }
+                PeerOutput::SendHave {
+                    block_id,
+                    flags,
+                    form,
+                    indices,
+                } if flags.push() => {
+                    use super::wire::HaveForm;
+                    let form = match form {
+                        HaveForm::Bitmap { len } if len < 4 => form,
+                        _ => HaveForm::List,
+                    };
+                    flagged = Some(FlaggedHave {
+                        block_id,
+                        flags,
+                        form,
+                        indices,
+                    });
+                }
                 other => {
-                    if !self.run(other).await {
+                    if !self.run(other, flagged.as_ref()).await {
                         return false;
                     }
                 }
@@ -1657,7 +1689,7 @@ impl Session {
 
     /// Runs one machine output other than `ServeWant`. Returns `false` once
     /// the session must end.
-    async fn run(&mut self, output: PeerOutput) -> bool {
+    async fn run(&mut self, output: PeerOutput, flagged: Option<&FlaggedHave>) -> bool {
         let node = &self.node;
         let peer = self.peer_node;
         let session_gen = self.state.session_gen();
@@ -1700,8 +1732,10 @@ impl Session {
                 });
             }
             PeerOutput::PushPart { block_id, index } => {
-                // The flagged `Have` is already queued, so the part follows it
-                // (bpv1-72).
+                let Some(prefix) = flagged.filter(|have| have.covers(block_id, index)) else {
+                    debug_assert!(false, "holder push has no flagged announcement");
+                    return true;
+                };
                 let held = {
                     let table = node.lock_table();
                     table
@@ -1720,28 +1754,33 @@ impl Session {
                         tracing::debug!(target: "bpv1_stage", %block_id, ?peer, index, ?path,
                             "holder_push_queued");
                     }
-                    self.data.push(DataQueueItem::Part {
+                    self.data.push(DataQueueItem::FlaggedPart {
                         block_id,
                         stripe,
                         part,
-                        push: true,
+                        flags: prefix.flags,
+                        form: prefix.form,
                     });
                 }
             }
             PeerOutput::SendSeedPart { block_id, part } => {
+                let Some(prefix) = flagged.filter(|have| have.covers(block_id, part.index()))
+                else {
+                    debug_assert!(false, "proposer seed has no flagged announcement");
+                    return true;
+                };
                 let stripe = node
                     .lock_table()
                     .admitted_descriptor(&block_id)
                     .and_then(|(c, _)| c.split_index(part.index()))
                     .map(|(s, _)| s)
                     .unwrap_or(0);
-                // The flagged `Have` is already queued, so the seed follows
-                // it (bpv1-72).
-                self.data.push(DataQueueItem::Part {
+                self.data.push(DataQueueItem::FlaggedPart {
                     block_id,
                     stripe,
                     part,
-                    push: true,
+                    flags: prefix.flags,
+                    form: prefix.form,
                 });
             }
             PeerOutput::SendWantEnd {
@@ -1866,25 +1905,21 @@ impl Session {
                 index,
                 bytes,
                 push,
+            } => self.part_written(block_id, index, bytes, push),
+            Written::FlaggedPart {
+                block_id,
+                index,
+                bytes,
+                flags,
             } => {
-                tracing::debug!(target: "bpv1_stage", %block_id, peer = ?self.peer_node,
-                    index, bytes, push, session_gen = conn_id, "part_written");
-                self.node
-                    .drive(BlockInput::PartUploaded { block_id, bytes });
-                if push {
-                    self.pushes
-                        .written(block_id, &self.peer_node, Instant::now());
-                }
+                self.have_written(block_id, flags, &[index]);
+                self.part_written(block_id, index, bytes, true);
             }
             Written::Have {
                 block_id,
                 flags,
                 indices,
-            } => {
-                tracing::debug!(target: "bpv1_stage", %block_id, peer = ?self.peer_node,
-                    push = flags.push(), relay = flags.relay(), ?indices,
-                    session_gen = conn_id, "have_written");
-            }
+            } => self.have_written(block_id, flags, &indices),
             Written::WantEnd => {
                 if !self.apply(Instant::now(), PeerInput::WantEndWritten).await {
                     return false;
@@ -1900,6 +1935,23 @@ impl Session {
         self.data.start();
         true
     }
+
+    fn have_written(&self, block_id: block::Hash, flags: HaveFlags, indices: &[u32]) {
+        tracing::debug!(target: "bpv1_stage", %block_id, peer = ?self.peer_node,
+            push = flags.push(), relay = flags.relay(), ?indices,
+            session_gen = self.state.session_gen(), "have_written");
+    }
+
+    fn part_written(&mut self, block_id: block::Hash, index: u32, bytes: u64, push: bool) {
+        tracing::debug!(target: "bpv1_stage", %block_id, peer = ?self.peer_node,
+            index, bytes, push, session_gen = self.state.session_gen(), "part_written");
+        self.node
+            .drive(BlockInput::PartUploaded { block_id, bytes });
+        if push {
+            self.pushes
+                .written(block_id, &self.peer_node, Instant::now());
+        }
+    }
 }
 
 /// What the data writer just handed to the transport.
@@ -1912,6 +1964,12 @@ pub(super) enum Written {
         /// A part behind a flagged `Have`: a holder push or a proposer seed
         /// (decision-24).
         push: bool,
+    },
+    FlaggedPart {
+        block_id: block::Hash,
+        index: u32,
+        bytes: u64,
+        flags: HaveFlags,
     },
     Have {
         block_id: block::Hash,
@@ -1940,6 +1998,17 @@ impl Written {
                 // usize -> u64 widens on every supported target.
                 bytes: part.wire_payload().len() as u64,
                 push,
+            },
+            DataQueueItem::FlaggedPart {
+                block_id,
+                part,
+                flags,
+                ..
+            } => Written::FlaggedPart {
+                block_id,
+                index: part.index(),
+                bytes: part.wire_payload().len() as u64,
+                flags,
             },
             DataQueueItem::Have {
                 block_id,
@@ -2120,19 +2189,26 @@ impl DataWriter {
             let Some(frame) = item.encode() else {
                 continue;
             };
+            let Ok(prefix) = item.encode_prefix() else {
+                continue;
+            };
             let written = Written::of(item);
             let send = self.send.clone();
             let write = async move {
-                match send.try_send(frame) {
-                    Ok(()) => true,
-                    Err(mpsc::error::TrySendError::Closed(_)) => false,
-                    Err(mpsc::error::TrySendError::Full(frame)) => {
-                        // The output gate is full: wait for it, never drop.
-                        metrics::counter!("zakura.p2p.bpv1.data.write.waits").increment(1);
-                        tracing::trace!("bpv1 data writer waits for the output gate");
-                        send.send(frame).await.is_ok()
+                for frame in prefix.into_iter().chain([frame]) {
+                    match send.try_send(frame) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Closed(_)) => return false,
+                        Err(mpsc::error::TrySendError::Full(frame)) => {
+                            metrics::counter!("zakura.p2p.bpv1.data.write.waits").increment(1);
+                            tracing::trace!("bpv1 data writer waits for the output gate");
+                            if send.send(frame).await.is_err() {
+                                return false;
+                            }
+                        }
                     }
                 }
+                true
             };
             self.in_flight = Some((written, Box::pin(write)));
             return;

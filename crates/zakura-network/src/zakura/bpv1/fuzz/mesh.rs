@@ -524,18 +524,18 @@ impl Mesh {
         };
         // usize -> u64 widens on every supported target.
         let bytes = frame.payload.len() as u64;
-        self.links
-            .entry((node, peer))
-            .or_default()
-            .data
-            .push_back(frame);
+        let link = self.links.entry((node, peer)).or_default();
+        let Ok(prefix) = item.encode_prefix() else {
+            return;
+        };
+        link.data.extend(prefix.into_iter().chain([frame]));
         match item {
             DataQueueItem::HeaderMeta(message) => {
                 let block_id = header_meta_block(&message);
                 self.meta_crossed
                     .insert((node.min(peer), node.max(peer), block_id));
             }
-            DataQueueItem::Part { block_id, .. } => {
+            DataQueueItem::Part { block_id, .. } | DataQueueItem::FlaggedPart { block_id, .. } => {
                 self.assert_meta_crossed(node, peer, block_id);
                 self.step_table(node, BlockInput::PartUploaded { block_id, bytes });
             }

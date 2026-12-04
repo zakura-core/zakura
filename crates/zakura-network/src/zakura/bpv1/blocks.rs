@@ -43,9 +43,9 @@ mod invariants;
 pub use fuzz::{replay_bpv1_block_bytes, BlockReplaySummary};
 
 /// The stall interval before the first repair round: `SLOW_X` × one part's
-/// estimated arrival through the median path, at least 1 ms (decision-22).
-/// Round `r` waits this × `2^r` after the previous one; rounds repeat until
-/// the deadline (decision-17).
+/// estimated arrival through the median path, at least [`STALL_BASE_FLOOR`]
+/// (decision-22). Round `r` waits this × `2^r` after the previous one;
+/// rounds repeat until the deadline (decision-17).
 pub fn stall_base(paths: &PeerPaths, coding: &Coding) -> Duration {
     arrival_duration(
         paths.median_rtt(),
@@ -54,7 +54,18 @@ pub fn stall_base(paths: &PeerPaths, coding: &Coding) -> Duration {
     )
     .max(Duration::from_millis(1))
     .saturating_mul(SLOW_X)
+    .max(STALL_BASE_FLOOR)
 }
+
+/// The shortest stall interval before the first repair round. Holder pushes
+/// arrive in bursts, and a shorter first round releases the body claim and
+/// pulls parts that are still in flight.
+pub const STALL_BASE_FLOOR: Duration = Duration::from_millis(250);
+
+/// The extra grace a holder's push gets past twice the holder's RTT before it
+/// turns late. A holder writes each pushed part to every node in its push
+/// group, so its last copy leaves well after its first.
+pub const HOLDER_PUSH_LATE_GRACE: Duration = Duration::from_millis(150);
 
 /// Monotonic reconstruction deadline from admission (`W2` baseline, `bpv1-57`).
 /// It is the only recovery bound (decision-17).
@@ -3167,7 +3178,8 @@ impl BlockTable {
     /// Marks each of `indices` that the block lacks and that no claim or
     /// other peer's push covers as pending from session `session_gen` of
     /// `peer`. They turn late at `SLOW_X` × the estimated arrival of this
-    /// batch. A later batch from the same session keeps its own late time,
+    /// batch, or for a holder's push at least twice its RTT plus
+    /// [`HOLDER_PUSH_LATE_GRACE`]. A later batch from the same session keeps its own late time,
     /// so it never delays this one (bpv1-64). A slot pending from another
     /// session of `peer` moves to this live session, so the other session's
     /// end can't drop the live push (bpv1-89). It keeps the earlier of its
@@ -3225,7 +3237,12 @@ impl BlockTable {
             .at
             .saturating_duration_since(now)
             .max(Duration::from_millis(1));
-        let late_at = now + estimate.saturating_mul(SLOW_X);
+        let mut late = estimate.saturating_mul(SLOW_X);
+        if peer != block.meta.proposer_node {
+            // A holder sends a copy to each node in its push group.
+            late = late.max(arrival.rtt.saturating_mul(2) + HOLDER_PUSH_LATE_GRACE);
+        }
+        let late_at = now + late;
         for (stripe, slot) in batch {
             let incoming = &mut block.stripes[stripe as usize].incoming;
             // Only another session of `peer` can hold a slot in the batch.

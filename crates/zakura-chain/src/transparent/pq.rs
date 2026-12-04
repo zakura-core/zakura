@@ -153,6 +153,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pq_outputs_below_the_dust_threshold_are_dust() {
+        // 3 * (100 * (42 + 148) / 1000) = 57 zatoshis.
+        let output = |value: u64| PqOutput {
+            value: value.try_into().expect("valid"),
+            lock: PqLock {
+                parameters: PqParameters::Bonsai,
+                commitment: [0; PQ_COMMITMENT_BYTES],
+            },
+        };
+        assert!(output(56).is_dust());
+        assert!(!output(57).is_dust());
+    }
+
+    #[test]
     fn parameters_match_the_library() {
         use zcash_transparent::pq::ParameterSet;
         for parameters in [PqParameters::Bonsai] {

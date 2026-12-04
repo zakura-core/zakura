@@ -442,3 +442,35 @@ fn a_transparent_delta_needs_legacy_inputs_or_outputs_not_a_pq_bundle() {
         Err(TransactionError::V7DeltaWithoutBundle(BundleKind::Transparent)),
     );
 }
+
+#[test]
+fn a_threshold_pq_spend_counts_one_check_per_key() {
+    let other = SigningKey::from_seed(crypto::KeyMode::Regular, &[8; crypto::SEED_BYTES]);
+    // `<K1> CHECKPQSIG <K2> CHECKPQSIGADD 2 NUMEQUAL`: a 2-of-2.
+    let mut body = push(&KEY.public_key());
+    body.push(zcash_script::pq::OP_CHECKPQSIG);
+    body.extend(push(&other.public_key()));
+    body.push(zcash_script::pq::OP_CHECKPQSIGADD);
+    body.extend([0x52, 0x9c]);
+    let body = Code(body);
+    let coin = PqOutput {
+        value: 100_000u64.try_into().unwrap(),
+        lock: PqLock {
+            parameters: PqParameters::from(PARAMETERS),
+            commitment: *output::PqOutput::committing_to(PARAMETERS, &body)
+                .unwrap()
+                .commitment(),
+        },
+    };
+    // Signature-sized arguments pay for both checks; counting does not verify them.
+    let signature = vec![0x01; PARAMETERS.signature_bytes() + 1];
+    let mut script = push(&signature);
+    script.extend(push(&signature));
+    script.extend(push(&body.0));
+    let input = PqInput {
+        outpoint: PQ_OUTPOINT,
+        sequence: 0,
+        unlock_script: Script::new(&script),
+    };
+    assert_eq!(zakura_script::pq_input_sigop_count(&input, &coin), 2);
+}

@@ -40,3 +40,19 @@ pub(super) fn p2pkh_lock_script(hash: &[u8; 20]) -> transparent::Script {
     s.push(0xac);
     transparent::Script::new(&s)
 }
+
+#[cfg(all(test, feature = "pq"))]
+mod pq_tests {
+    use zcash_transparent::pq::ParameterSet;
+
+    #[test]
+    fn a_single_key_pq_input_fits_the_standard_size() {
+        // A signature with its hash type byte and a single-key script, each with its
+        // longest push prefix.
+        let parameters = ParameterSet::Bonsai;
+        let single_key =
+            3 + (parameters.signature_bytes() + 1) + 3 + (parameters.public_key_bytes() + 2);
+        assert!(single_key <= super::MAX_STANDARD_PQ_SCRIPTSIG_SIZE);
+        assert!(super::MAX_STANDARD_PQ_SCRIPTSIG_SIZE < zcash_script::pq::MAX_INPUT_BYTES);
+    }
+}

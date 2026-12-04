@@ -25,8 +25,8 @@ use crate::zakura::{
         encode_frame, BlockHash, BoundedReader, LeU16, LeU32, List, Wire, WireError, WireMessage,
         U8,
     },
-    Cadence, Frame, MessageRole, MessageRule, PayloadLen, ReactorBudget, Stream, StreamQueueDepths,
-    FRAME_HEADER_BYTES,
+    Cadence, Frame, MessageRole, MessageRule, PayloadLen, ReactorBudget, ReceiveBudget, Stream,
+    StreamQueueDepths, FRAME_HEADER_BYTES,
 };
 
 /// Capability bit for BPv1 block propagation (stream version 2).
@@ -834,7 +834,8 @@ pub const DATA_FRAME_CAP: u32 =
 
 /// Per-connection budget for the BPv1 control stream's small messages.
 pub const BPV1_CONTROL_BUDGET: ReactorBudget = ReactorBudget {
-    receive: 512 * 1024,
+    // Peers announce unasked.
+    receive: ReceiveBudget::unsolicited_only(512 * 1024),
     output: 512 * 1024,
 }
 .assert_frame_cap(CONTROL_FRAME_CAP);
@@ -842,7 +843,8 @@ pub const BPV1_CONTROL_BUDGET: ReactorBudget = ReactorBudget {
 /// Per-connection budget for the BPv1 data stream: one maximum `HeaderMeta`
 /// frame plus `PULL_WINDOW = 64` maximum `Part` frames.
 pub const BPV1_DATA_BUDGET: ReactorBudget = ReactorBudget {
-    receive: 8 * 1024 * 1024,
+    // Holders and proposers may push parts unasked.
+    receive: ReceiveBudget::unsolicited_only(8 * 1024 * 1024),
     output: 8 * 1024 * 1024,
 }
 .assert_frame_cap(DATA_FRAME_CAP);
@@ -851,7 +853,7 @@ const _: () = assert!(
     HEADER_META_RULE.payload.max()
         + 64 * (PART_RULE.payload.max() + FRAME_HEADER_BYTES)
         + FRAME_HEADER_BYTES
-        <= BPV1_DATA_BUDGET.receive as usize
+        <= BPV1_DATA_BUDGET.receive.unsolicited as usize
 );
 
 /// BPv1's two persistent ordered streams, admitted together as one session.

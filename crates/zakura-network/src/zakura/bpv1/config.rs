@@ -44,15 +44,6 @@ pub const DEFAULT_VERIFY_CONCURRENCY: usize = 8;
 /// Default Reed–Solomon decode/re-encode worker concurrency.
 pub const DEFAULT_DECODE_CONCURRENCY: usize = 2;
 
-/// Default maximum simultaneous BPv1 peer sessions: one for every connection a
-/// default node admits, ordinary peers plus preferred gateways.
-///
-/// Sessions are granted first come, first served. A cap below the connection
-/// count would let peers that never offer parts hold every slot and leave the
-/// node's own outbound peers without BPv1.
-pub const DEFAULT_MAX_BPV1_SESSIONS: usize =
-    crate::zakura::handler::DEFAULT_ZAKURA_MAX_CONNECTIONS + crate::zakura::MAX_PREFERRED_GATEWAYS;
-
 /// `zakura-quic` `ConnLoad` poll interval.
 pub const PATH_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -145,10 +136,11 @@ pub struct ZakuraBpv1Config {
     /// by default any `floor((n - k) / cap)` holders can withhold. Only the
     /// proposer reads this setting, so nodes with either value interoperate.
     pub proposer_source_first_push: bool,
-    /// Maximum simultaneous BPv1 peer sessions. Default: 102, one for every
-    /// connection a default node admits. Keep it at or above the admitted
-    /// connection count: sessions are granted first come, first served.
-    pub max_sessions: usize,
+    /// Most simultaneous BPv1 peer sessions, a reactor cap. Unset by default:
+    /// the connection cap and the `[memory]` budget's sessions share bound
+    /// the sessions, and each session funds its own base. A set value warns
+    /// at startup if its worst case can exceed the budget.
+    pub max_sessions: Option<usize>,
     /// Maximum concurrently active (non-retired) blocks admitted for collection.
     pub max_concurrent_blocks: usize,
     /// Per-peer data early-record byte cap (default: two maximum W2 `Part` frames).
@@ -169,7 +161,7 @@ impl Default for ZakuraBpv1Config {
             enabled: true,
             proposer_direct_copies: false,
             proposer_source_first_push: false,
-            max_sessions: DEFAULT_MAX_BPV1_SESSIONS,
+            max_sessions: None,
             max_concurrent_blocks: DEFAULT_MAX_CONCURRENT_BLOCKS,
             early_peer_bytes_cap: DEFAULT_EARLY_PEER_BYTES_CAP,
             early_age_ms: DEFAULT_EARLY_AGE.as_millis() as u64,
@@ -183,7 +175,7 @@ impl Default for ZakuraBpv1Config {
 impl ZakuraBpv1Config {
     /// Validates that configured bounds are non-zero and self-consistent.
     pub fn validate(&self) -> Result<(), &'static str> {
-        if self.max_sessions == 0 {
+        if self.max_sessions == Some(0) {
             return Err("bpv1.max_sessions must be > 0");
         }
         if self.max_concurrent_blocks == 0 {
@@ -199,6 +191,19 @@ impl ZakuraBpv1Config {
             return Err("bpv1.part_retention_budget_bytes must be > 0");
         }
         Ok(())
+    }
+
+    /// Whether a node already running `live` sessions may admit another.
+    pub fn admits_session(&self, live: usize) -> bool {
+        self.max_sessions.is_none_or(|max| live < max)
+    }
+
+    /// The most early-record bytes `sessions` sessions hold together: each
+    /// session's data records stay within `early_peer_bytes_cap`, so the node
+    /// cap is `sessions × early_peer_bytes_cap` (`02 §7` item 6).
+    pub fn early_node_bytes_cap(&self, sessions: usize) -> u64 {
+        // Widening usize to u64 is lossless on supported targets.
+        (sessions as u64).saturating_mul(self.early_peer_bytes_cap as u64)
     }
 
     /// Derives [`PeerConfig`] for `profile` from this operator config.

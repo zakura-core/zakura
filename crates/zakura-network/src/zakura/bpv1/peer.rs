@@ -75,9 +75,10 @@ pub const SLOW_X: u32 = 2;
 /// short pull on a near link is not asked again within a few milliseconds.
 pub const PULL_LATE_GRACE: Duration = Duration::from_millis(50);
 
-/// Direct copies the proposer releases to an idle data writer at once, each
-/// batch behind its own flagged `Have` (decision-19). Small, so the recheck
-/// before each batch sees the peer's latest `Have`s and `StripeDone`s.
+/// Direct copies the proposer releases to an idle data writer at once
+/// (decision-19). The session writes each copy behind its own one-index
+/// flagged `Have`. Small, so the recheck before each batch sees the peer's
+/// latest `Have`s and `StripeDone`s.
 pub const COPY_BATCH: usize = 8;
 
 /// Compact growable bitset allocated strictly from admitted layout dimensions.
@@ -1927,9 +1928,10 @@ impl PeerState {
     }
 
     /// Pushes this node's verified pushed seeds `indices` to the peer
-    /// (decision-24, bpv1-71). One flagged `Have` per `W2_MAX_HAVE_INDICES`
-    /// goes first, then each of its parts behind it on the data stream
-    /// (bpv1-72). The proposer, a peer that
+    /// (decision-24, bpv1-71). One flagged `Have` output per
+    /// `W2_MAX_HAVE_INDICES` goes first, then each of its parts. The session
+    /// writes each part behind its own one-index flagged `Have` (bpv1-72).
+    /// The proposer, a peer that
     /// announced or sent a part, and a peer that finished its stripe or the
     /// block get nothing. The flagged `Have` is the only `Have` for those
     /// indices on this connection.
@@ -1961,8 +1963,9 @@ impl PeerState {
             .pending_have
             .retain(|&i| !block.local_flagged.get(i as usize));
         flagged.sort_unstable();
-        // A `Have` lists at most `W2_MAX_HAVE_INDICES`, so each chunk goes
-        // out as its own flagged `Have` ahead of its parts.
+        // A `Have` lists at most `W2_MAX_HAVE_INDICES`. The session writes
+        // each part behind its own one-index flagged `Have`, so the chunks
+        // only bound each output's index list.
         for chunk in flagged.chunks(W2_MAX_HAVE_INDICES) {
             step.outputs.push(send_have(
                 block_id,
@@ -2227,8 +2230,9 @@ impl PeerState {
 
     /// Queues the proposer's `seeds` of its own block to the peer
     /// (decision-19, decision-24). The relay seeds go first: one flagged
-    /// `Have` with push and relay per `W2_MAX_HAVE_INDICES`, then its parts.
-    /// The other seeds follow the same way with push only. A seed the peer
+    /// `Have` output with push and relay per `W2_MAX_HAVE_INDICES`, then its
+    /// parts. The session writes each part behind its own one-index flagged
+    /// `Have`. The other seeds follow the same way with push only. A seed the peer
     /// announced, sent, or no longer needs, or one already flagged or
     /// announced on this connection, is skipped, so no index is announced
     /// twice (bpv1-25).

@@ -1365,12 +1365,13 @@ impl Bpv1FifoQueue {
         self.items.insert(at, DataQueueItem::HeaderMeta(message));
     }
 
-    /// Queues the holder push `item` behind every queued item except this
-    /// peer's queued holder pushes of the same block that come later in the
-    /// peer's stripe rotation: stripe `s` ranks `(s + offset) % stripes`.
-    /// Holders give each peer a different first stripe, so every stripe
-    /// reaches each peer at an even pace (Plan 14). Any other item queues as
-    /// [`Self::push_back`] does.
+    /// Queues the holder push `item` in the peer's stripe rotation: stripe
+    /// `s` ranks `(s + offset) % stripes`. The item goes ahead of the first
+    /// queued holder push of the same block with a later rank, and so ahead
+    /// of every item queued behind that push, `Have`s and seeds included.
+    /// With no such push it queues last. Holders give each peer a different
+    /// first stripe, so every stripe reaches each peer at an even pace
+    /// (Plan 14). Any other item queues as [`Self::push_back`] does.
     pub fn push_holder_interleaved(&mut self, item: DataQueueItem, offset: u32, stripes: u32) {
         let DataQueueItem::FlaggedPart {
             block_id,

@@ -874,7 +874,7 @@ pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()
         .coinbase_height()
         .ok_or_else(|| eyre!("mined blocks have a coinbase height"))?;
     let pq_address = PqAddress::new(NetworkKind::Regtest, lock).to_string();
-    assert!(pq_address.starts_with("tpqregtest1"));
+    assert!(pq_address.starts_with("turegtest1"));
     let address_call = |method: &'static str, addresses: Vec<String>| {
         let client = &client;
         async move {

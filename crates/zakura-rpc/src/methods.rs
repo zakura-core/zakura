@@ -5630,19 +5630,18 @@ impl ValidAddresses {
 }
 
 /// Returns the lock that the PQ address `address` names on `network`, or `None` if `address`
-/// does not look like a PQ address.
+/// does not have a `tu` prefix.
 ///
 /// # Errors
 ///
-/// Returns [`server::error::LegacyCode::InvalidAddressOrKey`] for a string with a PQ address
-/// prefix that is not a valid PQ address on `network`.
+/// Returns [`server::error::LegacyCode::InvalidAddressOrKey`] for a `tu` string that is not a
+/// PQ address on `network`: another network's, one with another receiver, or an invalid
+/// encoding.
 #[cfg(feature = "pq")]
 fn parse_pq_address(address: &str, network: &Network) -> Option<Result<transparent::PqLock>> {
     match transparent::PqAddress::parse(address, network.kind()) {
         Ok(address) => Some(Ok(address.lock())),
-        Err(
-            transparent::PqAddressError::Encoding | transparent::PqAddressError::UnknownPrefix(_),
-        ) => None,
+        Err(transparent::PqAddressError::NotPqPrefix) => None,
         Err(error) => Some(Err(ErrorObject::new(
             server::error::LegacyCode::InvalidAddressOrKey,
             format!("invalid PQ address {address:?}: {error}"),
@@ -6341,7 +6340,7 @@ pub struct GetAddressUtxosResponseObject {
 pub enum UtxoAddress {
     /// A transparent address, base58check or TEX encoded.
     Transparent(transparent::Address),
-    /// A post-quantum (PQ) address, Bech32m encoded.
+    /// A post-quantum (PQ) address: the canonical Revision 2 `tu` Unified Address of its lock.
     Pq(transparent::PqAddress),
 }
 

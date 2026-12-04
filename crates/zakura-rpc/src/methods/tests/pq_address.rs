@@ -39,6 +39,13 @@ use zakura_state::{
 };
 
 #[cfg(feature = "pq")]
+use zcash_address::unified::{
+    Address, Encoding, MetadataItem, PqScheme, Receiver, Revision, Uitem,
+};
+#[cfg(feature = "pq")]
+use zcash_protocol::consensus::NetworkType;
+
+#[cfg(feature = "pq")]
 use crate::methods::{
     GetAddressBalanceResponse, GetAddressTxIdsRequest, GetAddressUtxosResponse,
     GetAddressUtxosResponseObject, Utxo, UtxoAddress,
@@ -54,6 +61,32 @@ fn key(seed: u8) -> transparent::PqLock {
 /// Returns the Mainnet PQ address of [`key`]`(seed)`.
 fn pq_address(seed: u8) -> transparent::PqAddress {
     transparent::PqAddress::new(NetworkKind::Mainnet, key(seed))
+}
+
+/// Encodes `items` as a Mainnet Revision 2 Unified Address.
+#[cfg(feature = "pq")]
+fn mainnet_r2(items: Vec<Uitem<Receiver>>) -> String {
+    Address::try_from_items(Revision::R2, items)
+        .expect("the items form a valid Revision 2 address")
+        .encode(&NetworkType::Main)
+}
+
+/// Returns a spelling of [`pq_address`]`(seed)` with an Address Expiry item. It names the
+/// same key, so a server answers it under the canonical string.
+#[cfg(feature = "pq")]
+fn pq_address_with_expiry(seed: u8) -> String {
+    mainnet_r2(vec![
+        Uitem::Data(pq_receiver(seed)),
+        Uitem::Metadata(MetadataItem::ExpiryHeight(1_000_000)),
+    ])
+}
+
+#[cfg(feature = "pq")]
+fn pq_receiver(seed: u8) -> Receiver {
+    Receiver::PqTransparent {
+        scheme: PqScheme::Bonsai,
+        commitment: key(seed).commitment,
+    }
 }
 
 #[cfg(feature = "pq")]
@@ -142,13 +175,17 @@ async fn getaddressutxos_merges_pq_coins_in_chain_order() {
         ]),
     );
 
-    // The addresses repeat key A, once in upper case.
+    // The addresses spell key A three ways: bare, in upper case, and with an expiry item.
+    // The reply names each of its coins once, by the canonical string.
+    let with_expiry = pq_address_with_expiry(0xa);
+    assert_ne!(with_expiry, pq_address(0xa).to_string());
     let request = GetAddressUtxosRequest::new(
         vec![
             pq_address(0xb).to_string(),
             t_address().to_string(),
             pq_address(0xa).to_string(),
             pq_address(0xa).to_string().to_uppercase(),
+            with_expiry,
         ],
         true,
     );
@@ -407,8 +444,8 @@ async fn address_methods_reread_when_the_best_chain_changes() {
     read_state.expect_no_requests().await;
 }
 
-/// A string with a PQ address prefix that is not a valid PQ address for the node's network
-/// makes every method fail with `InvalidAddressOrKey`, before it asks the state.
+/// A Unified Address that is not a PQ address for the node's network makes every method fail
+/// with `InvalidAddressOrKey`, before it asks the state.
 #[cfg(feature = "pq")]
 #[tokio::test(flavor = "multi_thread")]
 async fn address_methods_refuse_invalid_pq_addresses() {
@@ -440,8 +477,11 @@ async fn address_methods_refuse_invalid_pq_addresses() {
         transparent::PqAddress::new(NetworkKind::Regtest, key(0xa)).to_string(),
         changed,
         mainnet[..mainnet.len() - 10].to_string(),
-        // The earlier layout, which regrouped the whole 34-byte lookup key.
-        "tpq1qqqjqgfzyvjz2f389q5j52ev95hz7vp3xgengdfkxuurjw3m8s7nu0c56lcwg".to_string(),
+        // A second receiver: one string must name one key.
+        mainnet_r2(vec![
+            Uitem::Data(Receiver::P2pkh([7; 20])),
+            Uitem::Data(pq_receiver(0xa)),
+        ]),
     ];
 
     for bad_address in bad_addresses {

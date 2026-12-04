@@ -187,13 +187,13 @@ impl V7Ref<'_> {
 
     /// `pq_effects_digest`: the PQ part of the transparent effecting data, as it is
     /// encoded.
-    fn pq_effects_digest(&self) -> [u8; 32] {
+    pub(super) fn pq_effects_digest(&self) -> [u8; 32] {
         hash_encoding(PQ_EFFECTS_PERSONALIZATION, |w| self.write_pq_effects(w))
     }
 
     /// `pq_auth_digest`: the PQ part of the transparent authorizing data, as it is
     /// encoded.
-    fn pq_auth_digest(&self) -> [u8; 32] {
+    pub(super) fn pq_auth_digest(&self) -> [u8; 32] {
         hash_encoding(PQ_AUTH_PERSONALIZATION, |w| self.write_pq_auth(w))
     }
 

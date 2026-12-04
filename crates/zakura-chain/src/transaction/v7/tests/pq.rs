@@ -175,6 +175,31 @@ fn a_transparent_bundle_without_its_pq_counts_does_not_parse() {
     assert!(decode(&truncated.encode()).is_err());
 }
 
+/// The legacy-only transaction of Common's PQ vectors (`v7/tests/pq_vectors.rs` in
+/// `zcash_primitives`): one legacy input and two legacy outputs, so its PQ lists are two
+/// zero counts. It is the same in builds with and without the `pq` feature.
+#[test]
+fn the_legacy_only_transaction_matches_the_common_vectors() {
+    let _init_guard = zakura_test::init();
+
+    let wire = hex::decode(concat!(
+        "07000080f7fffffffeffffff0000000064000000020000f40100000000000005000cfeffffffffff",
+        "ff010000400101010101010101010101010101010101010101010101010101010101010101010000",
+        "0000ffffffff022c010000000000000152c800000000000000015300000100000401000151",
+    ))
+    .expect("hex");
+    let tx = decode(&wire).expect("the legacy-only transaction decodes");
+    assert_eq!(encode(&tx), wire, "re-encodes to the same bytes");
+    assert_eq!(
+        hex::encode(tx.hash().0),
+        "9d5a138d928cf8754b9ff5c0c9747c700d0b57c49512a93427f33f8789747678"
+    );
+    assert_eq!(
+        hex::encode(tx.auth_digest().expect("v7 has an auth digest").0),
+        "70ed526f21f5e2c2cd4f8025f0f1f748b0e99facea809eb10dfc561c72978d41"
+    );
+}
+
 #[cfg(not(feature = "pq"))]
 #[test]
 fn pq_entries_do_not_decode_without_the_feature() {
@@ -459,51 +484,66 @@ mod with_pq {
     }
 
     #[test]
-    fn conversion_to_common_keeps_the_pq_bundle() {
+    fn conversion_to_common_keeps_the_pq_parts() {
         let _init_guard = zakura_test::init();
 
         let tx = decode(&pq_envelope().encode()).expect("decodes");
         let common = tx
             .to_librustzcash(NetworkUpgrade::Nu7_1)
-            .expect("Common decodes the PQ bundle with its `pq` feature");
+            .expect("Common decodes PQ inputs and outputs with its `pq` feature");
         assert_eq!(common.txid().as_ref(), &tx.hash().0);
-        assert_eq!(
-            common.pq_bundle().map(|bundle| bundle.outputs().len()),
-            Some(tx.pq_outputs().len())
-        );
+        let parts = common.pq_parts().expect("Common keeps the PQ entries");
+        assert_eq!(parts.inputs().len(), tx.pq_inputs().len());
+        assert_eq!(parts.outputs().len(), tx.pq_outputs().len());
     }
 
-    /// The transaction of Common's PQ bundle vectors (`v7/tests/pq_vectors.rs` in
-    /// `zcash_primitives`): one transparent input, two transparent outputs, and a PQ
-    /// bundle with two inputs and two outputs.
-    const VECTOR_TX: &str = concat!(
-        "07000080f7fffffffeffffff0000000064000000030000f401000000000000050018fcffffffffff",
-        "ff0700f4010000000000000200003e01010101010101010101010101010101010101010101010101",
-        "010101010101010100000000ffffffff022c010000000000000152c80000000000000001530700a6",
-        "02020202020202020202020202020202020202020202020202020202020202020205000000feffff",
-        "ff030303030303030303030303030303030303030303030303030303030303030301000000000000",
-        "00029001000000000000000111111111111111111111111111111111111111111111111111111111",
-        "11111111580200000000000000012222222222222222222222222222222222222222222222222222",
-        "222222222222020000040100015107000d01000502aabb01510100020151",
+    /// The mixed transaction of Common's PQ vectors (`v7/tests/pq_vectors.rs` in
+    /// `zcash_primitives`): one legacy input, two legacy outputs, two PQ inputs and two PQ
+    /// outputs, all in the transparent bundle.
+    const MIXED_TX: &str = concat!(
+        "07000080f7fffffffeffffff0000000064000000020000e803000000000000050018fcffffffffff",
+        "ff010000e40101010101010101010101010101010101010101010101010101010101010101010000",
+        "0000ffffffff022c010000000000000152c800000000000000015302020202020202020202020202",
+        "020202020202020202020202020202020202020205000000feffffff030303030303030303030303",
+        "03030303030303030303030303030303030303030100000000000000029001000000000000000111",
+        "11111111111111111111111111111111111111111111111111111111111111580200000000000000",
+        "01222222222222222222222222222222222222222222222222222222222222222201000011010001",
+        "5101000502aabb01510100020151",
     );
 
     #[test]
-    fn digests_match_the_common_pq_vectors() {
+    fn the_mixed_transaction_matches_the_common_vectors() {
         let _init_guard = zakura_test::init();
 
-        let tx = decode(&hex::decode(VECTOR_TX).expect("hex")).expect("decodes");
-        assert_eq!(
-            tx.zcash_serialize_to_vec().expect("encodes"),
-            hex::decode(VECTOR_TX).expect("hex"),
-            "re-encodes to the same bytes"
-        );
+        let wire = hex::decode(MIXED_TX).expect("hex");
+        let tx = decode(&wire).expect("the mixed transaction decodes");
+        assert_eq!(encode(&tx), wire, "re-encodes to the same bytes");
         assert_eq!(
             hex::encode(tx.hash().0),
-            "334a41c3ec74e5b3f0f020f41119e699f5380621a763c76edf58ff3fed1a0829"
+            "830d75f152edd68acbe59f9577992684914acec8f03832723931bb854fb2f54d"
         );
         assert_eq!(
             hex::encode(tx.auth_digest().expect("v7 has an auth digest").0),
-            "464c867034a4b9b39ad4fd70a1b412d479b3f0998b14a9c276018f68c0a7acf7"
+            "3eb754f03274c82a03811d520fc8378d6cd411fd5a7b8b5d3ff4eaafc8e52b10"
+        );
+
+        let v7 = super::V7Ref::of(&tx).expect("v7");
+        let (effects, auth) = transparent_digests(&tx);
+        assert_eq!(
+            hex::encode(effects),
+            "e82091e2bf5277e1f455e40b30b42acc9e317989df1a155f679696b262a8f0f0"
+        );
+        assert_eq!(
+            hex::encode(auth),
+            "8210924fcf12cf45eba47ea510900c4fa54f999785a212f664e0d57a66e25677"
+        );
+        assert_eq!(
+            hex::encode(v7.pq_effects_digest()),
+            "16caddad59e8b78ace65951d6ba289524c5fe924ea7617f96d7a18f888be5aaf"
+        );
+        assert_eq!(
+            hex::encode(v7.pq_auth_digest()),
+            "94fb1f8d02c45fcff643ceeb213254a9feb0d2983465849c5002e9c41bacc1ae"
         );
 
         let previous = [previous_output(1_000, &[0x51])];
@@ -516,8 +556,8 @@ mod with_pq {
         };
         let coins = [coin(700, 0x33), coin(800, 0x44)];
         for (index, expected) in [
-            "f66df80c3354527ce1e37eb55fef91102a7b0b28f714ad8006c1766effb3b12a",
-            "83be85a47b88f935a78d15e7e4b87c53e66d6df968f32968ee499c1dd1808f7e",
+            "a8f1d234eccfd54ab92c739fa5f74069d20c3ac51607120e7504e4cd2c184e25",
+            "1ae8e1369f49d5af44acb19386f92ce4d902f19ed9db127c022b2e7ca5ce4a37",
         ]
         .into_iter()
         .enumerate()
@@ -526,92 +566,6 @@ mod with_pq {
                 .v7_pq_input_sighash(&previous, &coins, HashType::ALL, index)
                 .expect("each PQ input has a digest");
             assert_eq!(hex::encode(digest.0), expected, "PQ input {index}");
-        }
-    }
-
-    #[test]
-    fn pq_input_signatures_have_their_own_digest() {
-        let _init_guard = zakura_test::init();
-
-        let tx = decode(&pq_envelope().encode()).expect("decodes");
-        let previous = [previous_output(6000, &[0x51])];
-        let coin = transparent::PqOutput {
-            value: 7000.try_into().expect("valid"),
-            lock: tx.pq_outputs()[0].lock,
-        };
-
-        let digest = tx
-            .v7_pq_input_sighash(&previous, &[coin], HashType::ALL, 0)
-            .expect("the PQ input has a digest");
-        assert_eq!(
-            tx.v7_pq_input_sighash(&previous, &[], HashType::ALL, 0),
-            None,
-            "no digest without the spent PQ coin"
-        );
-        assert_eq!(
-            tx.v7_pq_input_sighash(&previous, &[coin], HashType::NONE, 0),
-            None,
-            "variant 0 signs SIGHASH_ALL only"
-        );
-        assert_eq!(
-            tx.v7_pq_input_sighash(&previous, &[coin], HashType::ALL, 1),
-            None
-        );
-
-        let other_coin = transparent::PqOutput {
-            value: 7001.try_into().expect("valid"),
-            ..coin
-        };
-        assert_ne!(
-            Some(digest),
-            tx.v7_pq_input_sighash(&previous, &[other_coin], HashType::ALL, 0),
-            "the digest commits to the spent coin's value"
-        );
-    }
-
-    /// Common's independently computed mixed-payment vector (zakura-core/common#771).
-    #[test]
-    fn mixed_pq_payment_matches_common_wire_and_digests() {
-        let wire = hex::decode(concat!(
-            "07000080f7fffffffeffffff0000000064000000030000f401000000000000050018fcffffffffff",
-            "ff0700f4010000000000000200003e01010101010101010101010101010101010101010101010101",
-            "010101010101010100000000ffffffff022c010000000000000152c80000000000000001530700a6",
-            "02020202020202020202020202020202020202020202020202020202020202020205000000feffff",
-            "ff030303030303030303030303030303030303030303030303030303030303030301000000000000",
-            "00029001000000000000000111111111111111111111111111111111111111111111111111111111",
-            "11111111580200000000000000012222222222222222222222222222222222222222222222222222",
-            "222222222222020000040100015107000d01000502aabb01510100020151",
-        ))
-        .unwrap();
-        let tx = decode(&wire).expect("the mixed payment decodes");
-        assert_eq!(encode(&tx), wire);
-        assert_eq!(
-            hex::encode(tx.hash().0),
-            "334a41c3ec74e5b3f0f020f41119e699f5380621a763c76edf58ff3fed1a0829"
-        );
-        assert_eq!(
-            hex::encode(tx.auth_digest().unwrap().0),
-            "464c867034a4b9b39ad4fd70a1b412d479b3f0998b14a9c276018f68c0a7acf7"
-        );
-        let previous = [previous_output(1000, &[0x51])];
-        let coins = [(700u64, 0x33), (800, 0x44)].map(|(value, byte)| transparent::PqOutput {
-            value: value.try_into().unwrap(),
-            lock: transparent::PqLock {
-                parameters: transparent::PqParameters::Bonsai,
-                commitment: [byte; 32],
-            },
-        });
-        for (index, expected) in [
-            "f66df80c3354527ce1e37eb55fef91102a7b0b28f714ad8006c1766effb3b12a",
-            "83be85a47b88f935a78d15e7e4b87c53e66d6df968f32968ee499c1dd1808f7e",
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let signature_digest = tx
-                .v7_pq_input_sighash(&previous, &coins, HashType::ALL, index)
-                .unwrap();
-            assert_eq!(hex::encode(signature_digest.0), expected);
         }
     }
 

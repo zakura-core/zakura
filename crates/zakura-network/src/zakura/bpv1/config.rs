@@ -45,8 +45,9 @@ pub const DEFAULT_PART_RETENTION_BUDGET_BYTES: u64 = DEFAULT_PART_BUFFER_BYTES;
 /// Default inline BLAKE3 proof-verification concurrency (`opt-3`).
 pub const DEFAULT_VERIFY_CONCURRENCY: usize = 8;
 
-/// Default Reed–Solomon decode/re-encode worker concurrency.
-pub const DEFAULT_DECODE_CONCURRENCY: usize = 2;
+/// Default Reed–Solomon decode/re-encode worker concurrency. Every B5–B8
+/// fleet run used 4.
+pub const DEFAULT_DECODE_CONCURRENCY: usize = 4;
 
 /// Default maximum simultaneous BPv1 peer sessions: one for every connection a
 /// default node admits, ordinary peers plus preferred gateways.
@@ -127,13 +128,13 @@ impl HavePacing {
 #[serde(rename_all = "snake_case")]
 pub enum HolderPolicy {
     /// Admit holders by the median seed-arrival rule.
-    #[default]
     Legacy,
     /// Admit near, low-loss holders first, one per pushed part, and give
     /// each holder at most its even share of a stripe's pushed parts. Each
     /// holder's fanout is priced with its path loss at no more than
     /// [`super::paths::HOLDER_EGRESS_BYTES_PER_SEC`], so a holder's push
     /// drains in about one part's fanout time, not two or three.
+    #[default]
     Spread,
 }
 
@@ -164,8 +165,7 @@ pub struct ZakuraBpv1Config {
     /// by default any `floor((n - k) / cap)` holders can withhold. Only the
     /// proposer reads this setting, so nodes with either value interoperate.
     pub proposer_source_first_push: bool,
-    /// Experimental: how the proposer chooses holders for pushed parts.
-    /// Default: `legacy`.
+    /// How the proposer chooses holders for pushed parts. Default: `spread`.
     ///
     /// `spread` admits near, low-loss neighbours first, one per pushed part,
     /// and gives each holder at most its even share of a stripe's pushed
@@ -193,8 +193,8 @@ pub struct ZakuraBpv1Config {
     /// by excess loss and then by recent misses. With 79 neighbours at most
     /// 15 drop out, so the pushes never collapse onto a few holders.
     pub max_degraded_holder_fraction: f64,
-    /// Experimental nearby-peer straggler rescue, in milliseconds. Default:
-    /// 0, which turns it off. Must be at most 50.
+    /// Nearby-peer straggler rescue, in milliseconds. Default: 25. Zero
+    /// turns it off. Must be at most 50.
     ///
     /// A peer whose path RTT is at most this is nearby. With a nonzero value,
     /// the `Have` initial group takes the nearby peers first, nearest first.
@@ -205,7 +205,7 @@ pub struct ZakuraBpv1Config {
     /// of that part from a peer more than 50 ms away is still pending. It
     /// never asks the proposer, and it asks only peers that hold the part.
     pub nearby_backup_pull_rtt_ms: u64,
-    /// Experimental pull pipelining. Default: `false`.
+    /// Pull pipelining. Default: `true`.
     ///
     /// When set, a part that arrives under a `Want` frees its peer's pull
     /// room before its proof finishes. When the peer then owes less than one
@@ -237,11 +237,11 @@ impl Default for ZakuraBpv1Config {
             enabled: true,
             proposer_direct_copies: false,
             proposer_source_first_push: false,
-            holder_policy: HolderPolicy::Legacy,
+            holder_policy: HolderPolicy::Spread,
             holder_max_loss_ppm: DEFAULT_HOLDER_MAX_LOSS_PPM,
             max_degraded_holder_fraction: f64::from(DEFAULT_MAX_DEGRADED_HOLDER_PPM) / 1e6,
-            nearby_backup_pull_rtt_ms: 0,
-            pipeline_pulls: false,
+            nearby_backup_pull_rtt_ms: 25,
+            pipeline_pulls: true,
             max_sessions: DEFAULT_MAX_BPV1_SESSIONS,
             max_concurrent_blocks: DEFAULT_MAX_CONCURRENT_BLOCKS,
             early_peer_bytes_cap: DEFAULT_EARLY_PEER_BYTES_CAP,

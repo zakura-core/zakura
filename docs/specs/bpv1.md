@@ -1345,14 +1345,14 @@ announcer still owes. The announcer writes those pushes ahead of a later pull
 on the same data stream. Only a collecting block owes parts: a block that falls
 back drops its pending pulls and pushes.
 
-A node MAY pipeline pulls, an experimental policy that the `pipeline_pulls`
-setting enables. A pulled part that arrived and waits for its proof then no
+A node MAY pipeline pulls, a policy that the `pipeline_pulls` setting
+enables by default. A pulled part that arrived and waits for its proof then no
 longer counts as committed. When the announcer then owes less than one
 `bw × rtt`, the node plans its pulls at once, so its next `Want` overlaps the
 proof work instead of following it.
 
-A node MAY run an experimental nearby rescue, which the
-`nearby_backup_pull_rtt_ms` setting enables. A peer whose RTT is at most that
+A node MAY run a nearby rescue, which the `nearby_backup_pull_rtt_ms`
+setting enables, at 25 ms by default. A peer whose RTT is at most that
 setting, at most 50 ms, is nearby. Before repair, the node MAY then also ask a
 nearby `BlockDone` peer other than the proposer for a missing source part. Once
 a stripe needs at most four more parts, the node MAY ask a nearby announcer or
@@ -1550,7 +1550,7 @@ restore a margin of `floor(δ / cap)` holders, but a node's first `k` of
 `k + δ` pushed parts are all source parts with probability only
 `1 / C(k + δ, δ)`, which is `1 / (k + 1)` for `δ = 1`. The policy therefore pushes no parity.
 
-A proposer MAY also choose holders under an experimental holder policy. The
+A proposer MAY also choose holders under a holder policy. The default
 `holder_policy = "spread"` setting admits near, low-loss neighbours first, as
 many as there are pushed parts. It prices each holder's fanout to every
 expected recipient with the locally observed path loss, at no more than a

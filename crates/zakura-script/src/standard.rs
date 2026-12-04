@@ -98,19 +98,10 @@ pub fn count_script_push_ops(script_bytes: &[u8]) -> usize {
 ///
 /// Callers must ensure `spent_outputs.len()` matches the number of transparent inputs.
 /// If the lengths differ, `false` is returned.
-pub fn are_inputs_standard(tx: &Transaction, spent_outputs: &[transparent::Output]) -> bool {
-    are_inputs_standard_with_pq(tx, spent_outputs, false)
-}
-
-/// [`are_inputs_standard`], with the post-quantum rules in force or not.
 ///
-/// A post-quantum input is counted by the script its output commits to, since the solver
-/// has no template for it and the stack-depth rules below describe the legacy templates.
-pub fn are_inputs_standard_with_pq(
-    tx: &Transaction,
-    spent_outputs: &[transparent::Output],
-    pq_active: bool,
-) -> bool {
+/// These rules cover the legacy transparent inputs only: the inputs of the post-quantum
+/// (PQ) bundle have their own, see [`are_pq_inputs_standard`].
+pub fn are_inputs_standard(tx: &Transaction, spent_outputs: &[transparent::Output]) -> bool {
     if tx.inputs().len() != spent_outputs.len() {
         return false;
     }
@@ -119,28 +110,6 @@ pub fn are_inputs_standard_with_pq(
             transparent::Input::PrevOut { unlock_script, .. } => unlock_script,
             transparent::Input::Coinbase { .. } => continue,
         };
-
-        #[cfg(feature = "pq")]
-        if pq_active {
-            if let Some(sig_ops) =
-                authenticated_pq_sig_ops(unlock_script, &spent_output.lock_script)
-            {
-                if sig_ops > MAX_P2SH_SIGOPS {
-                    return false;
-                }
-                continue;
-            }
-        }
-        #[cfg(not(feature = "pq"))]
-        let _ = pq_active;
-
-        // Until the post-quantum rules apply, the legacy rules satisfy a script in their
-        // namespace with an empty scriptSig, so a spend of one may be taking a payment that
-        // was never the spender's. It is non-standard by name, not only because no template
-        // happens to match it. Once the rules apply, a valid spend was accepted above.
-        if script::is_pq_namespace(spent_output.lock_script.as_raw_bytes()) {
-            return false;
-        }
 
         // Step 1: Classify the spent output's scriptPubKey via the zcash_script solver.
         let script_kind = match standard_script_kind(&spent_output.lock_script) {
@@ -207,27 +176,35 @@ pub fn are_inputs_standard_with_pq(
     true
 }
 
-/// The most signature checks a post-quantum spend can run, when this input reveals exactly
-/// the script its output commits to: the checking opcodes in that script, or what the
-/// input's size pays for, whichever is fewer.
+/// Returns `true` if every input of the transaction's post-quantum (PQ) bundle is
+/// standard, given the PQ coins they spend in PQ input order.
 ///
-/// Authentication happens before the script is used, so an input that names the wrong
-/// script gets no policy exemption from it. The legacy counter must not be used on that
-/// script instead: it reads `OP_CHECKSIGADD` as an unknown opcode worth nothing.
-#[cfg(feature = "pq")]
-pub fn authenticated_pq_sig_ops(
-    unlock: &transparent::Script,
-    lock: &transparent::Script,
-) -> Option<u32> {
-    let lock = script::Code(lock.as_raw_bytes().to_vec());
-    let output = zcash_transparent::pq::output::parse_output(&lock).ok()??;
-    let spend = output.authenticate_spend(unlock.as_raw_bytes()).ok()?;
-    Some(spend.sig_op_count())
-}
-
-/// Whether this input reveals exactly the script its post-quantum output commits to, so the
-/// spend's own bounds apply to it instead of the legacy input rules.
-#[cfg(feature = "pq")]
-pub fn is_authenticated_pq_input(unlock: &transparent::Script, lock: &transparent::Script) -> bool {
-    authenticated_pq_sig_ops(unlock, lock).is_some()
+/// A PQ input is standard when it reveals the script its coin commits to and that
+/// script runs at most [`MAX_P2SH_SIGOPS`] signature checks, the bound a legacy P2SH
+/// redeem script has. Consensus bounds the input's size.
+pub fn are_pq_inputs_standard(
+    tx: &Transaction,
+    spent_pq_outputs: &[transparent::PqOutput],
+) -> bool {
+    let inputs = tx.pq_inputs();
+    if inputs.len() != spent_pq_outputs.len() {
+        return false;
+    }
+    #[cfg(feature = "pq")]
+    {
+        inputs.iter().zip(spent_pq_outputs).all(|(input, output)| {
+            zcash_transparent::pq::output::PqOutput::new(
+                output.lock.parameters.into(),
+                output.lock.commitment,
+            )
+            .authenticate_spend(input.unlock_script.as_raw_bytes())
+            .is_ok_and(|spend| spend.sig_op_count() <= MAX_P2SH_SIGOPS)
+        })
+    }
+    #[cfg(not(feature = "pq"))]
+    {
+        // Without the `pq` feature no chain activates the PQ bundle, so there is nothing
+        // to check a PQ input against.
+        inputs.is_empty()
+    }
 }

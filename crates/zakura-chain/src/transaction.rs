@@ -723,10 +723,15 @@ impl Transaction {
         // transparent input sequence number that is not `u32::MAX`.
         //
         // https://developer.bitcoin.org/devguide/transactions.html#non-standard-transactions
+        //
+        // The inputs of a v7 post-quantum (PQ) transparent bundle carry sequence numbers too,
+        // and any one of them that is not `u32::MAX` turns the lock time on, as a legacy
+        // input's does.
         let has_sequence_number_enabling_lock_time = self
             .inputs()
             .iter()
             .map(transparent::Input::sequence)
+            .chain(self.pq_inputs().iter().map(|input| input.sequence))
             .any(|sequence_number| sequence_number != u32::MAX);
 
         if has_sequence_number_enabling_lock_time {
@@ -759,7 +764,7 @@ impl Transaction {
 
     /// Returns `true` if this transaction's `lock_time` is a [`LockTime::Time`].
     /// Returns `false` if it is a [`LockTime::Height`] (locked or unlocked), is unlocked,
-    /// or if the transparent input sequence numbers have disabled lock times.
+    /// or if the input sequence numbers (legacy and PQ) have disabled lock times.
     pub fn lock_time_is_time(&self) -> bool {
         if let Some(lock_time) = self.lock_time() {
             return lock_time.is_time();
@@ -2167,7 +2172,7 @@ impl Transaction {
     /// [`zcash_primitives::transaction::Transaction`], without computing its transaction ID.
     ///
     /// Checks `nu` as [`Self::to_librustzcash`] does.
-    pub(crate) fn to_librustzcash_data(
+    pub fn to_librustzcash_data(
         &self,
         nu: NetworkUpgrade,
     ) -> Result<
@@ -2183,19 +2188,13 @@ impl Transaction {
 
     /// Returns `nu`'s consensus branch ID, if this transaction can belong to `nu`.
     ///
-    /// The pinned `zcash_primitives` has no post-quantum (PQ) transparent bundle, so a
-    /// transaction with one cannot be converted yet, and its conversion fails explicitly
-    /// rather than at parsing.
+    /// A transaction with a post-quantum (PQ) transparent bundle converts only when
+    /// `zcash_primitives` is built with its `pq` feature, which this crate's `pq` feature
+    /// enables; without it the conversion fails at parsing.
     fn librustzcash_branch_id(
         &self,
         nu: NetworkUpgrade,
     ) -> Result<consensus::BranchId, crate::Error> {
-        if self.pq_bundle().is_some() {
-            return Err(crate::Error::Conversion(
-                "zcash_primitives does not represent the v7 PQ transparent bundle yet".into(),
-            ));
-        }
-
         if self.network_upgrade().is_some_and(|tx_nu| tx_nu != nu) {
             return Err(crate::Error::InvalidConsensusBranchId);
         }

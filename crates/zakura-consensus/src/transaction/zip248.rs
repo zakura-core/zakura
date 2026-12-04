@@ -23,6 +23,9 @@ use crate::error::TransactionError;
 /// Returns the network upgrade that activates `bundle` in v7 transactions, or `None` if
 /// no upgrade this node knows activates it.
 ///
+/// The post-quantum (PQ) transparent bundle has no network upgrade: see
+/// [`is_active`], which activates it on Regtest alone.
+///
 /// # Consensus
 ///
 /// > For every `(bundleType, bundleVariant)` pair appearing in any of
@@ -44,9 +47,27 @@ pub(crate) fn activation(bundle: BundleKind) -> Option<NetworkUpgrade> {
         // `check_v7_transaction_rules`, and its output rule to count a ZIP 233 amount as
         // an output, as `check::has_inputs_and_outputs` does.
         BundleKind::Nsm => None,
-        // No network upgrade activates the post-quantum transparent bundle yet, so every
-        // transaction that carries it is rejected.
+        // No network upgrade activates the post-quantum transparent bundle. Regtest can
+        // activate it at a configured height, see `is_active`.
         BundleKind::PqTransparent => None,
+    }
+}
+
+/// Returns `true` if `bundle` is active in v7 transactions of a block whose network
+/// upgrade is `network_upgrade`.
+///
+/// `pq_active` says whether the post-quantum (PQ) transparent bundle is active at the
+/// block's height, see [`zakura_script::pq_bundle_active`]: never on a public network,
+/// and on Regtest from the configured PQ activation height, which the network
+/// configuration requires to be at or after NU7.1.
+pub(crate) fn is_active(
+    bundle: BundleKind,
+    network_upgrade: NetworkUpgrade,
+    pq_active: bool,
+) -> bool {
+    match bundle {
+        BundleKind::PqTransparent => pq_active,
+        bundle => activation(bundle).is_some_and(|upgrade| network_upgrade >= upgrade),
     }
 }
 
@@ -56,9 +77,12 @@ pub(crate) fn activation(bundle: BundleKind) -> Option<NetworkUpgrade> {
 ///
 /// These run before the spent outputs are loaded, so a transaction that fails them costs
 /// no state lookups. The transaction verifier checks the expiry height range before them.
+///
+/// `pq_active` says whether the PQ transparent bundle is active, see [`is_active`].
 pub(crate) fn check_bundles_and_deltas(
     tx: &Transaction,
     network_upgrade: NetworkUpgrade,
+    pq_active: bool,
 ) -> Result<(), TransactionError> {
     let Some(fields) = tx.v7_fields() else {
         return Ok(());
@@ -66,26 +90,56 @@ pub(crate) fn check_bundles_and_deltas(
 
     // `zcash_primitives` checks these when decoding, so they run before
     // `transaction_rules_hold` converts the transaction, and their errors name the rule.
-    bundles_are_active(tx, network_upgrade)?;
+    bundles_are_active(tx, network_upgrade, pq_active)?;
     deltas_have_bundles(tx, &fields.value_deltas)?;
     transaction_rules_hold(tx, network_upgrade)
 }
 
-/// Checks the ZIP 248 rule that relates a v7 transaction's transparent delta to the
-/// outputs its transparent inputs spend, given in input order. Earlier transaction
-/// versions pass.
+/// Checks the ZIP 248 rules that relate a v7 transaction's transparent delta to the
+/// outputs its transparent inputs spend, given in input order, and its post-quantum (PQ)
+/// transparent delta to the PQ coins its PQ inputs spend, given in PQ input order.
+/// Earlier transaction versions pass.
 ///
 /// [`check_bundles_and_deltas`] runs first, so once this passes, the deltas balance and
 /// the stated fee is the value the transaction leaves.
 pub(crate) fn check_spent_outputs(
     tx: &Transaction,
     spent_outputs: &[transparent::Output],
+    spent_pq_outputs: &[transparent::PqOutput],
 ) -> Result<(), TransactionError> {
     match tx.v7_fields() {
         Some(fields) => {
-            transparent_delta_matches_spent_outputs(tx, &fields.value_deltas, spent_outputs)
+            transparent_delta_matches_spent_outputs(tx, &fields.value_deltas, spent_outputs)?;
+            pq_delta_matches_spent_outputs(tx, spent_pq_outputs)
         }
         None => Ok(()),
+    }
+}
+
+/// Checks that the post-quantum (PQ) transparent delta is the value of the spent PQ coins
+/// minus the value of the PQ outputs. A transaction without a PQ bundle has no PQ delta.
+fn pq_delta_matches_spent_outputs(
+    tx: &Transaction,
+    spent_pq_outputs: &[transparent::PqOutput],
+) -> Result<(), TransactionError> {
+    let Some(bundle) = tx.pq_bundle() else {
+        return Ok(());
+    };
+    // Each value is within MAX_MONEY and a block bounds their count, so the sums fit
+    // in an i128.
+    let total = |outputs: &[transparent::PqOutput]| -> i128 {
+        outputs
+            .iter()
+            .map(|output| i128::from(i64::from(output.value())))
+            .sum()
+    };
+    if spent_pq_outputs.len() == bundle.inputs.len()
+        && i128::from(i64::from(bundle.value_balance))
+            == total(spent_pq_outputs) - total(&bundle.outputs)
+    {
+        Ok(())
+    } else {
+        Err(TransactionError::V7PqTransparentDeltaMismatch)
     }
 }
 
@@ -93,11 +147,12 @@ pub(crate) fn check_spent_outputs(
 fn bundles_are_active(
     tx: &Transaction,
     network_upgrade: NetworkUpgrade,
+    pq_active: bool,
 ) -> Result<(), TransactionError> {
     match tx
         .v7_bundles()
         .into_iter()
-        .find(|bundle| activation(*bundle).is_none_or(|upgrade| network_upgrade < upgrade))
+        .find(|bundle| !is_active(*bundle, network_upgrade, pq_active))
     {
         Some(inactive) => Err(TransactionError::V7BundleNotActive(inactive)),
         None => Ok(()),
@@ -115,6 +170,8 @@ fn bundles_are_active(
 /// A Sapling, Orchard, or Ironwood delta is its bundle's value balance, so decoding
 /// already rejects one without its bundle.
 fn deltas_have_bundles(tx: &Transaction, deltas: &ValueDeltas) -> Result<(), TransactionError> {
+    // The legacy transparent bundle alone: a PQ bundle carries its own delta, which the
+    // bundle's encoding always pairs with it.
     if !deltas.transparent.is_zero() && tx.inputs().is_empty() && tx.outputs().is_empty() {
         return Err(TransactionError::V7DeltaWithoutBundle(
             BundleKind::Transparent,

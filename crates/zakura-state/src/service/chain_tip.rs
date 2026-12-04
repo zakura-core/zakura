@@ -711,10 +711,10 @@ impl ChainTipChange {
         // reaches its activation height, the mempool must drop any transactions
         // that are no longer valid under the new rule. So we also reset there.
         //
-        // The post-quantum transparent output rules are the same kind of boundary: from that
-        // height a payment to the namespace is validated differently, so the pool is checked
-        // again under the new rules rather than carried across. Relay policy already keeps the
-        // namespace out of the pool before the height, so this is a second line of defence.
+        // The post-quantum (PQ) bundle's activation is the same kind of boundary: from that
+        // height transactions may carry the PQ bundle, so the pool is checked again under the
+        // new rules rather than carried across. The verifier refuses the bundle before the
+        // height, so this is a second line of defence.
         // The next height is what the mempool verifies against; it always exists because the
         // chain tip height is far below `Height::MAX`.
         // TODO: confirm whether resetting at `activation_height - 1` (the `.next()` semantics

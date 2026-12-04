@@ -100,9 +100,10 @@ impl RemovedTransactionIds {
 
 /// Hold mempool verified and rejected mempool transactions.
 pub struct Storage {
-    /// The chain this mempool belongs to, which decides what its relay policy counts as
-    /// standard: on a chain that has activated the post-quantum transparent outputs, one
-    /// of those is an ordinary payment, and before that it is not.
+    /// The chain this mempool belongs to. No standardness rule depends on it now that the
+    /// post-quantum bundle's activation is a consensus rule, but the pool keeps it for
+    /// network-specific policy.
+    #[allow(dead_code)]
     network: zakura_chain::parameters::Network,
 
     /// The set of verified transactions in the mempool.
@@ -200,24 +201,11 @@ impl Storage {
     /// Checks `tx` against the standardness rules both pools share, and
     /// caches the rejection if it breaks one. See [`zakura_mempool::standardness`].
     ///
-    /// A mempool transaction is judged by the rules of the block it could go into, which
-    /// is the one after the tip, so `tip_height` decides whether the post-quantum rules
-    /// apply. An empty mempool before the genesis block has no tip.
-    fn reject_if_non_standard_tx(
-        &mut self,
-        tx: &VerifiedUnminedTx,
-        tip_height: Option<Height>,
-    ) -> Result<(), MempoolError> {
-        let height = tip_height
-            .and_then(|height| height + 1)
-            .unwrap_or(Height(0));
-        let pq_active = zakura_script::pq_outputs_active(&self.network, height);
-
-        let Err(error) = zakura_mempool::standardness_with_pq(
+    fn reject_if_non_standard_tx(&mut self, tx: &VerifiedUnminedTx) -> Result<(), MempoolError> {
+        let Err(error) = zakura_mempool::standardness(
             tx,
             self.max_datacarrier_bytes,
             &self.reject_shielded_pools,
-            pq_active,
         ) else {
             return Ok(());
         };
@@ -340,7 +328,7 @@ impl Storage {
         }
 
         // Check that the transaction is standard.
-        if let Err(error) = self.reject_if_non_standard_tx(&tx, height) {
+        if let Err(error) = self.reject_if_non_standard_tx(&tx) {
             return (Err(error), HashSet::new());
         }
 

@@ -35,7 +35,7 @@ internal-miner = ["equihash/solver"]
 
 # Decode the v7 post-quantum (PQ) transparent bundle (type 7). Without it, a transaction
 # that contains the bundle does not parse.
-pq = ["zcash_transparent/pq"]
+pq = ["zcash_transparent/pq", "zcash_primitives/pq"]
 
 # Test-only features
 

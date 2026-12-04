@@ -33,7 +33,6 @@ use thiserror::Error;
 
 use zakura_chain::{
     block::Height,
-    parameters::Network,
     transaction::{self, zip317, Transaction, UnminedTx, UnminedTxId, VerifiedUnminedTx},
     transparent,
 };
@@ -339,9 +338,6 @@ pub struct Storage<E> {
     /// See [`config::Config::reject_shielded_pools`].
     reject_shielded_pools: Vec<ShieldedPool>,
 
-    /// See [`config::Config::network`].
-    network: Network,
-
     /// See [`StorageStats::eviction_cost_floor`].
     eviction_cost_floor: f64,
 
@@ -378,7 +374,6 @@ impl<E: Clone> Storage<E> {
             rejection_list_capacity,
             max_datacarrier_bytes: config.max_datacarrier_bytes,
             reject_shielded_pools: config.reject_shielded_pools.clone(),
-            network: config.network.clone(),
             verified: Default::default(),
             tip_rejected_exact: Default::default(),
             tip_rejected_same_effects: Default::default(),
@@ -474,7 +469,7 @@ impl<E: Clone> Storage<E> {
 
         // Check that the transaction is standard. The rejection is cached for
         // these exact bytes, and the caller sees which rule it broke.
-        if let Err(error) = self.standardness(&tx, height) {
+        if let Err(error) = self.standardness(&tx) {
             self.reject_exact(unmined_tx_id, error.clone().into());
             return (Err(MempoolError::NonStandardTransaction(error)), Vec::new());
         }
@@ -517,25 +512,9 @@ impl<E: Clone> Storage<E> {
     }
 
     /// Checks `tx` against the standardness rules with this storage's
-    /// data-carrier limit and refused shielded pools. See [`standardness_with_pq`].
-    ///
-    /// A mempool transaction is judged by the rules of the block after `tip_height`, the
-    /// one it could go into, so that block decides whether the post-quantum rules apply.
-    /// Before the genesis block there is no tip.
-    pub fn standardness(
-        &self,
-        tx: &VerifiedUnminedTx,
-        tip_height: Option<Height>,
-    ) -> Result<(), NonStandardTransactionError> {
-        let height = tip_height
-            .and_then(|height| height + 1)
-            .unwrap_or(Height(0));
-        standardness_with_pq(
-            tx,
-            self.max_datacarrier_bytes,
-            &self.reject_shielded_pools,
-            zakura_script::pq_outputs_active(&self.network, height),
-        )
+    /// data-carrier limit and refused shielded pools. See [`standardness`].
+    pub fn standardness(&self, tx: &VerifiedUnminedTx) -> Result<(), NonStandardTransactionError> {
+        standardness(tx, self.max_datacarrier_bytes, &self.reject_shielded_pools)
     }
 
     /// Evicts the packages that `tx` must replace to fit under the mempool cost limit.
@@ -957,21 +936,6 @@ pub fn standardness(
     max_datacarrier_bytes: u32,
     reject_shielded_pools: &[ShieldedPool],
 ) -> Result<(), NonStandardTransactionError> {
-    standardness_with_pq(tx, max_datacarrier_bytes, reject_shielded_pools, false)
-}
-
-/// [`standardness`], with the post-quantum rules in force or not.
-///
-/// Once they are, an authenticated post-quantum input is exempt from the scriptSig size and
-/// push-only rules, which are written for signatures a few dozen bytes long, and a
-/// post-quantum output of a defined format and scheme counts as standard. `pq_active` is
-/// always false in a build without the `pq` feature, where no chain can activate those rules.
-pub fn standardness_with_pq(
-    tx: &VerifiedUnminedTx,
-    max_datacarrier_bytes: u32,
-    reject_shielded_pools: &[ShieldedPool],
-    pq_active: bool,
-) -> Result<(), NonStandardTransactionError> {
     use zcash_script::script::{self, Evaluable as _};
 
     let transaction = tx.transaction.transaction().as_ref();
@@ -991,25 +955,14 @@ pub fn standardness_with_pq(
         return Err(NonStandardTransactionError::RejectedShieldedPool(pool));
     }
 
-    for (input_index, input) in transaction.inputs().iter().enumerate() {
+    // The scriptSig rules apply to the legacy transparent inputs. The inputs of the
+    // post-quantum (PQ) bundle carry one PQ signature each, larger than the standard
+    // scriptSig limit, and are held to the PQ bounds below instead.
+    for input in transaction.inputs() {
         let unlock_script = match input {
             transparent::Input::PrevOut { unlock_script, .. } => unlock_script,
             transparent::Input::Coinbase { .. } => continue,
         };
-
-        // A post-quantum signature alone is larger than the standard scriptSig limit, so an
-        // input that reveals the script its output commits to is held to that spend's own
-        // bounds instead. Without the spent outputs there is no way to tell a post-quantum
-        // input from any other, so those callers keep the envelope rules below.
-        #[cfg(feature = "pq")]
-        if pq_active && spent_outputs.len() == transaction.inputs().len() {
-            let lock_script = &spent_outputs[input_index].lock_script;
-            if policy::is_authenticated_pq_input(unlock_script, lock_script) {
-                continue;
-            }
-        }
-        #[cfg(not(feature = "pq"))]
-        let _ = input_index;
 
         // Rule: scriptSig size must be within the standard limit.
         if unlock_script.as_raw_bytes().len() > policy::MAX_STANDARD_SCRIPTSIG_SIZE {
@@ -1031,22 +984,36 @@ pub fn standardness_with_pq(
 
         // Rule: all transparent inputs must pass `AreInputsStandard()` checks:
         // https://github.com/zcash/zcash/blob/v6.11.0/src/policy/policy.cpp#L137
-        if !policy::are_inputs_standard_with_pq(transaction, spent_outputs, pq_active) {
+        if !policy::are_inputs_standard(transaction, spent_outputs) {
             return Err(NonStandardTransactionError::NonStandardInputs);
         }
+    }
 
-        // Rule: per-transaction sigops (legacy + P2SH) must not exceed the limit.
-        // zcashd sums GetLegacySigOpCount + GetP2SHSigOpCount for AcceptToMemoryPool:
-        // https://github.com/zcash/zcash/blob/v6.11.0/src/main.cpp#L1819
-        if tx.block_sigop_count() > policy::MAX_STANDARD_TX_SIGOPS {
-            return Err(NonStandardTransactionError::TooManySigops);
-        }
-    } else {
-        // No spent outputs available (e.g. shielded-only transaction).
-        // Only check legacy sigops.
-        if tx.legacy_sigop_count > policy::MAX_STANDARD_TX_SIGOPS {
-            return Err(NonStandardTransactionError::TooManySigops);
-        }
+    // Rule: per-transaction sigops (legacy + P2SH) must not exceed the limit.
+    // zcashd sums GetLegacySigOpCount + GetP2SHSigOpCount for AcceptToMemoryPool:
+    // https://github.com/zcash/zcash/blob/v6.11.0/src/main.cpp#L1819
+    // The P2SH count also holds the signature checks of post-quantum (PQ) inputs, so this
+    // applies to a transaction whose inputs are all PQ, which spends no legacy outputs.
+    if tx.block_sigop_count() > policy::MAX_STANDARD_TX_SIGOPS {
+        return Err(NonStandardTransactionError::TooManySigops);
+    }
+
+    // Rule: each post-quantum (PQ) input's script stays within the size of one PQ
+    // signature and one committed script. Without the `pq` feature no PQ bundle decodes.
+    #[cfg(feature = "pq")]
+    if transaction.pq_inputs().iter().any(|input| {
+        input.unlock_script.as_raw_bytes().len() > policy::MAX_STANDARD_PQ_SCRIPTSIG_SIZE
+    }) {
+        return Err(NonStandardTransactionError::ScriptSigTooLarge);
+    }
+
+    // Rule: a PQ output must not be dust.
+    if transaction
+        .pq_outputs()
+        .iter()
+        .any(transparent::PqOutput::is_dust)
+    {
+        return Err(NonStandardTransactionError::IsDust);
     }
 
     // Rule: outputs must be standard script kinds, with special handling for OP_RETURN.
@@ -1055,38 +1022,6 @@ pub fn standardness_with_pq(
     for output in transaction.outputs() {
         let lock_script = &output.lock_script;
         let script_len = lock_script.as_raw_bytes().len();
-
-        // A post-quantum output is not one of the templates the solver knows, so once
-        // the chain applies those rules it has to be recognized here or every
-        // post-quantum payment would be turned away as non-standard. One whose format
-        // or scheme nothing defines stays non-standard, as consensus rejects it too.
-        #[cfg(feature = "pq")]
-        if pq_active {
-            use zcash_transparent::pq::output::{classify_created_output, CreatedOutput};
-
-            let code = script::Code(lock_script.as_raw_bytes().to_vec());
-            match classify_created_output(&code) {
-                CreatedOutput::Pq(_) => {
-                    // Rule: a payment output must not be dust, post-quantum or not.
-                    if output.is_dust() {
-                        return Err(NonStandardTransactionError::IsDust);
-                    }
-                    continue;
-                }
-                CreatedOutput::Malformed(_) => {
-                    return Err(NonStandardTransactionError::ScriptPubKeyNonStandard);
-                }
-                CreatedOutput::Legacy => {}
-            }
-        }
-
-        // Rule: until the post-quantum rules apply, the legacy rules satisfy a script in
-        // their namespace with an empty scriptSig, so anyone could take a payment to one.
-        // It is non-standard by name, not only because no template happens to match it.
-        // Once the rules apply, every namespace script was settled above.
-        if script::is_pq_namespace(lock_script.as_raw_bytes()) {
-            return Err(NonStandardTransactionError::ScriptPubKeyNonStandard);
-        }
 
         let script_kind = policy::standard_script_kind(lock_script);
 

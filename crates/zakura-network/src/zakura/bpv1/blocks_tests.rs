@@ -5551,6 +5551,65 @@ fn decision24_pushed_seeds_go_on_from_any_source() {
     table.assert_invariants();
 }
 
+/// A relay flag that reaches the table after the block's other parts made it
+/// assemblable still relays the seeds this holder holds. The urgent lane
+/// lets inserts overtake the flag, so the block can be `Verifying` by then.
+#[test]
+fn a_relay_flag_after_assembly_still_relays_the_held_seeds() {
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    let t0 = Instant::now();
+    let block_id = block::Hash([0xD7; 32]);
+    let encoded = encode_body(&Profile::TINY, &[0x47; 128], 2).unwrap();
+    let coding = encoded.coding;
+    let proposer = node_id(1);
+    admit(&mut table, t0, block_id, coding, encoded.part_root);
+    let wire = |stripe: u32, slot: u32| coding.wire_index(stripe, slot).unwrap();
+    // Every stripe's source parts arrive by pull, and each check passes.
+    for stripe in 0..coding.stripes {
+        let mut work = None;
+        for slot in 0..coding.k {
+            let s = insert(
+                &mut table,
+                t0,
+                block_id,
+                &encoded.parts[wire(stripe, slot) as usize],
+                node_id(5),
+                PartAuth::Want(slot),
+            );
+            work = work.or(s.outputs.iter().find_map(|o| match o {
+                BlockOutput::StartStripeJob { work_id, .. } => Some(*work_id),
+                _ => None,
+            }));
+        }
+        table.step(
+            t0,
+            BlockInput::StripeJobDone {
+                work_id: work.expect("the stripe reached k"),
+                block_id,
+                stripe,
+                result: Ok((0..coding.n)
+                    .map(|slot| encoded.parts[wire(stripe, slot) as usize].clone())
+                    .collect()),
+            },
+        );
+    }
+    assert_eq!(table.block_phase(&block_id), Some(BlockPhase::Verifying));
+
+    // The proposer's relay flag for a source and a parity slot comes last.
+    let seeds = vec![wire(0, 0), wire(0, coding.n - 1)];
+    let listed = flag_push(&mut table, t0, proposer, block_id, seeds.clone(), true);
+    let ready: Vec<(Vec<u32>, bool)> = listed
+        .outputs
+        .iter()
+        .filter_map(|o| match o {
+            BlockOutput::PartReady { indices, push, .. } => Some((indices.clone(), *push)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ready, vec![(seeds, true)]);
+    table.assert_invariants();
+}
+
 /// 05 §3 "A holder push crosses a pull response or a direct copy of the same
 /// index": the second copy drops as surplus, nothing closes, and retirement
 /// counts it for `part.duplicates`.

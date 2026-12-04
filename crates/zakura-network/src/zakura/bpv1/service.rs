@@ -1980,7 +1980,9 @@ impl Session {
                     // A verified part's insert goes ahead of queued `Have`s
                     // and pulls (`DriverLane::of`). The table skips a flagged
                     // or announced slot it already holds, so the insert may
-                    // overtake the flag or `Have` that preceded its part.
+                    // overtake the flag or `Have` that preceded its part. A
+                    // relay flag that arrives after the block left
+                    // `Collecting` still relays the held seeds.
                     node.drive(input);
                     return true;
                 }

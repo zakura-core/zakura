@@ -3154,11 +3154,16 @@ impl BlockTable {
         relay: bool,
         step: &mut BlockStep,
     ) {
-        let Some(block) = self
-            .blocks
-            .get_mut(&block_id)
-            .filter(|b| b.phase == BlockPhase::Collecting)
-        else {
+        // A relay flag can reach the table after the block's other parts
+        // made it assemblable: the urgent lane runs inserts ahead of it. The
+        // block still holds its parts, and this holder still owes its relay
+        // seeds, so the flag counts in every phase that keeps parts.
+        let Some(block) = self.blocks.get_mut(&block_id).filter(|b| {
+            matches!(
+                b.phase,
+                BlockPhase::Collecting | BlockPhase::Verifying | BlockPhase::Done
+            )
+        }) else {
             return;
         };
         let mut held: Vec<u32> = Vec::new();

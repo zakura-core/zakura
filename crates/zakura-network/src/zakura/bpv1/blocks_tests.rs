@@ -7379,7 +7379,126 @@ fn nearby_rescue_races_distant_pull_claims_in_the_tail() {
     );
 }
 
-/// B5 Part 2A: with `pipeline_pulls`, a part that arrived under a `Want`
+/// A push the nearby rescue takes over still has its deadline. The distant
+/// holder counts as tried for the slot, so a late nearby pull reopens the
+/// slot to other peers only. If the holder's copy is still missing at its
+/// late time, the holder takes its `PushLate` and its miss, as it would
+/// unrescued. A copy that arrives in time clears it.
+#[test]
+fn a_rescued_distant_push_still_turns_late_and_stays_tried() {
+    let t0 = Instant::now();
+    let ms = |ms: u64| t0 + Duration::from_millis(ms);
+    let encoded = encode_body(&Profile::TINY, &[0x63; 128], 2).unwrap();
+    let coding = encoded.coding;
+    assert_eq!(coding.stripes, 1);
+    let block_id = block::Hash([0x63; 32]);
+    let (wan, have, holder) = (node_id(40), node_id(41), node_id(43));
+    let sources = data_sources(&coding, 0);
+    assert!(sources.len() >= 2 && coding.k <= NEARBY_RESCUE_TAIL_PARTS + 2);
+    // `a` is pushed by `wan`; nobody holds `b`, so the stripe keeps
+    // collecting after `a` arrives.
+    let a = sources[sources.len() - 2];
+    let (_, slot_a) = coding.split_index(a).unwrap();
+    let states = [pull_state(have), pull_state(wan)];
+    let run = |wan_delivers: bool| {
+        let mut table = BlockTable::new(nearby_config(25));
+        admit(&mut table, t0, block_id, coding, encoded.part_root);
+        for (peer, rtt) in [(have, 3), (holder, 30), (wan, 120)] {
+            observe(&mut table, t0, peer, rtt, 10_000_000);
+        }
+        for &index in &sources[..sources.len() - 2] {
+            let part = part_at(&encoded, index);
+            insert(&mut table, ms(5), block_id, part, holder, PartAuth::Push);
+        }
+        flag_push(&mut table, ms(10), wan, block_id, vec![a], false);
+        announce(&mut table, ms(10), wan, block_id, vec![a], &states);
+        let rescued = announce(&mut table, ms(20), have, block_id, vec![a], &states);
+        assert_eq!(granted_slots(&rescued, have), vec![slot_a]);
+        // The nearby pull turns late: the slot reopens, but not to `wan`.
+        let reopened = release(
+            &mut table,
+            ms(60),
+            have,
+            block_id,
+            vec![slot_a],
+            ReleaseReason::Late,
+            &states,
+        );
+        assert!(
+            granted_slots(&reopened, wan).is_empty(),
+            "the rescued holder counts as tried"
+        );
+        table.assert_invariants();
+        if wan_delivers {
+            let part = part_at(&encoded, a);
+            insert(&mut table, ms(100), block_id, part, wan, PartAuth::Push);
+        }
+        let mut late_misses = None;
+        for at in (110..2_000).step_by(10) {
+            let s = tick(&mut table, ms(at), &states);
+            if s.events
+                .iter()
+                .any(|e| matches!(e, BlockEvent::PushLate { peer, .. } if *peer == wan))
+            {
+                late_misses = Some(table.paths().decayed_misses_milli(&wan));
+                break;
+            }
+            table.assert_invariants();
+        }
+        late_misses
+    };
+    assert_eq!(run(false), Some(1_000), "the missing push is one miss");
+    assert_eq!(run(true), None, "a copy in time clears the deadline");
+}
+
+/// A distant `Want` the nearby rescue races stays live. When its session
+/// reports it late, the distant peer takes the `PullLate` and the miss it
+/// would have taken unraced, although the claim moved to the nearby peer.
+#[test]
+fn a_raced_distant_want_still_counts_late() {
+    let t0 = Instant::now();
+    let ms = |ms: u64| t0 + Duration::from_millis(ms);
+    let encoded = encode_body(&Profile::TINY, &[0x64; 128], 2).unwrap();
+    let coding = encoded.coding;
+    assert_eq!(coding.stripes, 1);
+    let block_id = block::Hash([0x64; 32]);
+    let (wan, have, holder) = (node_id(40), node_id(41), node_id(43));
+    let sources = data_sources(&coding, 0);
+    assert!(sources.len() >= 2 && coding.k <= NEARBY_RESCUE_TAIL_PARTS + 2);
+    let (a, b) = (sources[sources.len() - 2], sources[sources.len() - 1]);
+    let (_, slot_a) = coding.split_index(a).unwrap();
+    let states = [pull_state(have), pull_state(wan)];
+    let mut table = BlockTable::new(nearby_config(25));
+    admit(&mut table, t0, block_id, coding, encoded.part_root);
+    for (peer, rtt) in [(have, 3), (holder, 30), (wan, 120)] {
+        observe(&mut table, t0, peer, rtt, 10_000_000);
+    }
+    for &index in &sources[..sources.len() - 2] {
+        let part = part_at(&encoded, index);
+        insert(&mut table, ms(5), block_id, part, holder, PartAuth::Push);
+    }
+    let claimed = announce(&mut table, ms(10), wan, block_id, vec![a, b], &states);
+    assert!(granted_slots(&claimed, wan).contains(&slot_a));
+    let raced = announce(&mut table, ms(20), have, block_id, vec![a], &states);
+    assert_eq!(granted_slots(&raced, have), vec![slot_a]);
+    let late = release(
+        &mut table,
+        ms(200),
+        wan,
+        block_id,
+        vec![slot_a],
+        ReleaseReason::Late,
+        &states,
+    );
+    assert!(late.events.iter().any(|e| matches!(
+        e,
+        BlockEvent::PullLate { peer, slot, .. } if *peer == wan && *slot == slot_a
+    )));
+    assert_eq!(table.paths().decayed_misses_milli(&wan), 1_000);
+    table.assert_invariants();
+}
+
+/// With `pipeline_pulls`, a part that arrived under a `Want`
 /// frees its peer's room before its proof finishes, so the plan its arrival
 /// triggers pipelines the next `Want` within the 2-part cold-start cap. Off,
 /// the arrived part still holds the room until it is inserted.

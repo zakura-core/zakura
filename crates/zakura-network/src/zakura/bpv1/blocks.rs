@@ -1107,10 +1107,12 @@ impl NearbyRescue {
     /// to the nearby peer that would deliver it first among those that hold
     /// it: announcers and `BlockDone` peers. The slot stops counting as
     /// pending from the push or the distant claim, which may still deliver
-    /// it as a duplicate. The distant peer counts as tried for the slot.
+    /// it as a duplicate. The distant peer counts as tried for the slot, and
+    /// its deadline still counts: the slot keeps it in `rescued` until its
+    /// copy arrives or it turns late.
     ///
     /// Only nearby claims stop the rescue: a stripe whose open distant
-    /// `Want`s fill `k` still races them (Plan 15), at most
+    /// `Want`s fill `k` still races them, at most
     /// [`NEARBY_RESCUE_TAIL_PARTS`] per plan. A raced claim moves, so
     /// `held + claims` stays the same, and taking a push's slot adds a claim
     /// only while `held + claims < k` (bpv1-28). Each grant spends the
@@ -1198,13 +1200,23 @@ impl NearbyRescue {
             *ahead = ahead.saturating_add(part_bytes);
             *window = window.saturating_sub(1);
             let session_gen = *session_gen;
-            if claimed {
-                // The distant `Want` stays live and may still deliver.
+            // The distant `Want` or push stays live and may still deliver.
+            let rescued = if claimed {
                 raced += 1;
-                st.tried[slot as usize].insert(sender);
+                st.claims.get(&slot).map(|&owner| Rescued {
+                    sender: owner,
+                    late_at: None,
+                })
             } else {
-                st.incoming.remove(&slot);
+                st.incoming.remove(&slot).map(|pending| Rescued {
+                    sender: pending.sender,
+                    late_at: Some(pending.late_at),
+                })
+            };
+            if let Some(rescued) = rescued {
+                st.rescued.insert(slot, rescued);
             }
+            st.tried[slot as usize].insert(sender);
             st.claims.insert(slot, (peer, session_gen));
             let grant = grants.entry(peer).or_insert(PlannedPull {
                 session_gen,
@@ -1603,6 +1615,11 @@ struct StripeState {
     /// pending, apart from `claims`, so a neighbour seeded beyond `k` keeps
     /// `held + claims <= k` for pulls.
     incoming: HashMap<u32, Incoming>,
+    /// Slots the nearby rescue took from a distant push or `Want`, with that
+    /// supplier. The rescue does not wait for it, but its deadline still
+    /// counts, so a slow distant supplier still takes its miss. Its copy
+    /// arriving, its session ending, or its `Want` failing drops the entry.
+    rescued: HashMap<u32, Rescued>,
     /// Slots the proposer flagged for relay: this node's pushed seeds
     /// (decision-24).
     pushed: HashSet<u32>,
@@ -1664,6 +1681,7 @@ impl StripeState {
             source_held_count: padding,
             claims: HashMap::new(),
             incoming: HashMap::new(),
+            rescued: HashMap::new(),
             pushed: HashSet::new(),
             late_released: HashSet::new(),
             announcers: (0..len).map(|_| HashSet::new()).collect(),
@@ -1741,6 +1759,7 @@ impl StripeState {
         self.held.clear();
         self.claims.clear();
         self.incoming.clear();
+        self.rescued.clear();
         self.announcers.clear();
         self.tried.clear();
         self.waits_for_room.clear();
@@ -1773,6 +1792,16 @@ struct Incoming {
     /// batch that listed or flagged it (bpv1-64). No later batch moves it
     /// later, including one from another session of the same peer.
     late_at: Instant,
+}
+
+/// A distant supplier the nearby rescue raced or took a slot from.
+#[derive(Clone, Copy, Debug)]
+struct Rescued {
+    /// The peer and the generation of the session that owes the slot.
+    sender: (NodeId, u64),
+    /// The taken push's late time. `None` for a raced `Want`, whose session
+    /// reports it late.
+    late_at: Option<Instant>,
 }
 
 #[derive(Clone, Debug)]
@@ -1882,6 +1911,14 @@ impl ActiveBlock {
         if let Some((stripe, slot)) = self.meta.coding.split_index(charge.0) {
             if let Some(st) = self.stripes.get_mut(stripe as usize) {
                 *st.verifying.entry(slot).or_default() += 1;
+                // The rescued supplier delivered: its copy crossed the link.
+                if st
+                    .rescued
+                    .get(&slot)
+                    .is_some_and(|r| r.sender.0 == charge.1)
+                {
+                    st.rescued.remove(&slot);
+                }
             }
         }
     }
@@ -2319,7 +2356,13 @@ impl BlockTable {
                 .into_iter()
                 .flatten()
             });
-        pending.chain(verifying).chain(blocks).min()
+        let rescued = self
+            .blocks
+            .values()
+            .filter(|b| matches!(b.phase, BlockPhase::Collecting | BlockPhase::Verifying))
+            .flat_map(|b| &b.stripes)
+            .flat_map(|st| st.rescued.values().filter_map(|r| r.late_at));
+        pending.chain(verifying).chain(blocks).chain(rescued).min()
     }
 
     /// Executes one synchronous state transition.
@@ -3729,6 +3772,7 @@ impl BlockTable {
                 let before = stripe.pending_count();
                 stripe.claims.retain(|_, &mut owner| !ended(owner));
                 stripe.incoming.retain(|_, pending| !ended(pending.sender));
+                stripe.rescued.retain(|_, rescued| !ended(rescued.sender));
                 if stripe.pending_count() < before {
                     replan.push((block_id, s_idx as u32));
                 }
@@ -3823,6 +3867,23 @@ impl BlockTable {
             for &slot in slots {
                 // bpv1-63: only the session that holds the claim releases it.
                 if st.claims.get(&slot) != Some(&(peer, session_gen)) {
+                    // A `Want` the nearby rescue raced ends here. Late, it
+                    // counts as it would have unraced.
+                    let raced = st
+                        .rescued
+                        .get(&slot)
+                        .is_some_and(|r| r.sender == (peer, session_gen) && r.late_at.is_none());
+                    if raced {
+                        st.rescued.remove(&slot);
+                        if reason == ReleaseReason::Late {
+                            step.events.push(BlockEvent::PullLate {
+                                peer,
+                                block_id,
+                                stripe,
+                                slot,
+                            });
+                        }
+                    }
                     continue;
                 }
                 if reason == ReleaseReason::Late {
@@ -4267,6 +4328,17 @@ impl BlockTable {
             if st.held_count == coding.k && st.job.is_none() {
                 st.claims.clear();
                 st.incoming.clear();
+                // `StripeDone` stops a supplier's unsent parts (bpv1-38), so
+                // a rescued supplier stays judged only when a copy it had
+                // not written by then could not have arrived in time anyway.
+                let paths = &self.paths;
+                st.rescued.retain(|_, rescued| {
+                    let rtt = paths
+                        .get(&rescued.sender.0)
+                        .and_then(|e| e.min_rtt)
+                        .unwrap_or_default();
+                    rescued.late_at.is_some_and(|at| at <= now + rtt)
+                });
                 step.events
                     .push(BlockEvent::StripeReachedK { block_id, stripe });
                 step.outputs
@@ -4550,6 +4622,7 @@ impl BlockTable {
         for st in &mut block.stripes {
             st.claims.clear();
             st.incoming.clear();
+            st.rescued.clear();
             st.job = None;
         }
         step.events
@@ -4679,6 +4752,41 @@ impl BlockTable {
                     late_seeds.push((block_id, stripe));
                 }
                 if released && peer != block.meta.proposer_node {
+                    step.events.push(BlockEvent::PushLate { peer, block_id });
+                }
+            }
+        }
+        // A push the nearby rescue took turns late at its own time too, but
+        // releases nothing: the rescue already pulls the slot.
+        for (&block_id, block) in &mut self.blocks {
+            if !matches!(block.phase, BlockPhase::Collecting | BlockPhase::Verifying) {
+                continue;
+            }
+            let mut late: Vec<NodeId> = Vec::new();
+            for (s_idx, st) in block.stripes.iter_mut().enumerate() {
+                let mut slots: Vec<(u32, NodeId)> = st
+                    .rescued
+                    .iter()
+                    .filter(|(_, r)| r.late_at.is_some_and(|at| now >= at))
+                    .map(|(&slot, r)| (slot, r.sender.0))
+                    .collect();
+                slots.sort_unstable_by_key(|&(slot, _)| slot);
+                for (slot, peer) in slots {
+                    st.rescued.remove(&slot);
+                    step.events.push(BlockEvent::PullLate {
+                        peer,
+                        block_id,
+                        // A stripe index fits u32.
+                        stripe: s_idx as u32,
+                        slot,
+                    });
+                    late.push(peer);
+                }
+            }
+            late.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+            late.dedup();
+            for peer in late {
+                if peer != block.meta.proposer_node {
                     step.events.push(BlockEvent::PushLate { peer, block_id });
                 }
             }

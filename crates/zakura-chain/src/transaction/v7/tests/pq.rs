@@ -76,7 +76,7 @@ mod with_pq {
         block,
         parameters::NetworkUpgrade,
         serialization::ZcashSerialize,
-        transaction::{v7, HashType, Transaction},
+        transaction::{HashType, Transaction},
         transparent,
     };
 

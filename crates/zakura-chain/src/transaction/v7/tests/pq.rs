@@ -323,6 +323,52 @@ mod with_pq {
         );
     }
 
+    /// Common's independently computed mixed-payment vector (zakura-core/common#771).
+    #[test]
+    fn mixed_pq_payment_matches_common_wire_and_digests() {
+        let wire = hex::decode(concat!(
+            "07000080f7fffffffeffffff0000000064000000030000f401000000000000050018fcffffffffff",
+            "ff0700f4010000000000000200003e01010101010101010101010101010101010101010101010101",
+            "010101010101010100000000ffffffff022c010000000000000152c80000000000000001530700a6",
+            "02020202020202020202020202020202020202020202020202020202020202020205000000feffff",
+            "ff030303030303030303030303030303030303030303030303030303030303030301000000000000",
+            "00029001000000000000000111111111111111111111111111111111111111111111111111111111",
+            "11111111580200000000000000012222222222222222222222222222222222222222222222222222",
+            "222222222222020000040100015107000d01000502aabb01510100020151",
+        ))
+        .unwrap();
+        let tx = decode(&wire).expect("the mixed payment decodes");
+        assert_eq!(encode(&tx), wire);
+        assert_eq!(
+            hex::encode(tx.hash().0),
+            "334a41c3ec74e5b3f0f020f41119e699f5380621a763c76edf58ff3fed1a0829"
+        );
+        assert_eq!(
+            hex::encode(tx.auth_digest().unwrap().0),
+            "464c867034a4b9b39ad4fd70a1b412d479b3f0998b14a9c276018f68c0a7acf7"
+        );
+        let previous = [previous_output(1000, &[0x51])];
+        let coins = [(700u64, 0x33), (800, 0x44)].map(|(value, byte)| transparent::PqOutput {
+            value: value.try_into().unwrap(),
+            lock: transparent::PqLock {
+                parameters: transparent::PqParameters::Bonsai,
+                commitment: [byte; 32],
+            },
+        });
+        for (index, expected) in [
+            "f66df80c3354527ce1e37eb55fef91102a7b0b28f714ad8006c1766effb3b12a",
+            "83be85a47b88f935a78d15e7e4b87c53e66d6df968f32968ee499c1dd1808f7e",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let signature_digest = tx
+                .v7_pq_input_sighash(&previous, &coins, HashType::ALL, index)
+                .unwrap();
+            assert_eq!(hex::encode(signature_digest.0), expected);
+        }
+    }
+
     fn pq_bundle_strategy() -> impl Strategy<Value = PqBundle> {
         (
             vec(any::<transparent::PqInput>(), 0..4),

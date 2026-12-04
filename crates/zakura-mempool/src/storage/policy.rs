@@ -53,6 +53,9 @@ mod pq_tests {
         let single_key =
             3 + (parameters.signature_bytes() + 1) + 3 + (parameters.public_key_bytes() + 2);
         assert!(single_key <= super::MAX_STANDARD_PQ_SCRIPTSIG_SIZE);
-        assert!(super::MAX_STANDARD_PQ_SCRIPTSIG_SIZE < zcash_script::pq::MAX_INPUT_BYTES);
     }
+
+    // The standard bound is tighter than the consensus bound on a PQ input.
+    const _: () =
+        assert!(super::MAX_STANDARD_PQ_SCRIPTSIG_SIZE < zcash_script::pq::MAX_INPUT_BYTES);
 }

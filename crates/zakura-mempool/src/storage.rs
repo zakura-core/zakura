@@ -987,19 +987,15 @@ pub fn standardness(
         if !policy::are_inputs_standard(transaction, spent_outputs) {
             return Err(NonStandardTransactionError::NonStandardInputs);
         }
+    }
 
-        // Rule: per-transaction sigops (legacy + P2SH) must not exceed the limit.
-        // zcashd sums GetLegacySigOpCount + GetP2SHSigOpCount for AcceptToMemoryPool:
-        // https://github.com/zcash/zcash/blob/v6.11.0/src/main.cpp#L1819
-        if tx.block_sigop_count() > policy::MAX_STANDARD_TX_SIGOPS {
-            return Err(NonStandardTransactionError::TooManySigops);
-        }
-    } else {
-        // No spent outputs available (e.g. shielded-only transaction).
-        // Only check legacy sigops.
-        if tx.legacy_sigop_count > policy::MAX_STANDARD_TX_SIGOPS {
-            return Err(NonStandardTransactionError::TooManySigops);
-        }
+    // Rule: per-transaction sigops (legacy + P2SH) must not exceed the limit.
+    // zcashd sums GetLegacySigOpCount + GetP2SHSigOpCount for AcceptToMemoryPool:
+    // https://github.com/zcash/zcash/blob/v6.11.0/src/main.cpp#L1819
+    // The P2SH count also holds the signature checks of post-quantum (PQ) inputs, so this
+    // applies to a transaction whose inputs are all PQ, which spends no legacy outputs.
+    if tx.block_sigop_count() > policy::MAX_STANDARD_TX_SIGOPS {
+        return Err(NonStandardTransactionError::TooManySigops);
     }
 
     // Rule: each post-quantum (PQ) input's script stays within the size of one PQ

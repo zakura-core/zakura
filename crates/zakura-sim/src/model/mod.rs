@@ -21,7 +21,7 @@ mod label;
 mod subscription;
 
 pub use cadence::{CadenceModel, Charge};
-pub use consequence::{consequence, is_fault_cause, Consequence, FAULT_CAUSES};
+pub use consequence::{consequence, Consequence};
 pub use exchange::{ExchangeModel, Owed};
 pub use frame::{FrameHeader, FrameModel, ReaderEnd};
 pub use label::{Direction, Label, LabelOutcome, LabelledFrame, Labels};

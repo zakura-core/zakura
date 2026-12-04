@@ -2,8 +2,6 @@
 
 #![allow(clippy::unwrap_in_result)]
 
-use rand_10::{rngs::StdRng, SeedableRng};
-
 use zcash_transparent::address::TransparentAddress;
 
 use zakura_chain::{
@@ -22,88 +20,7 @@ use crate::methods::types::{
     transaction::TransactionTemplate,
 };
 
-use super::{block_template_overhead_bytes, fee_weighted_order, select_mempool_transactions};
-
-#[test]
-fn weighted_order_preserves_every_candidate_exactly_once() {
-    let mut rng = StdRng::seed_from_u64(317);
-    assert_eq!(fee_weighted_order(Vec::new(), &mut rng).count(), 0);
-
-    let mut transactions: Vec<_> = Network::Mainnet
-        .unmined_transactions_in_blocks(..)
-        .take(3)
-        .collect();
-    for (tx, weight) in transactions.iter_mut().zip([0.000_001, 1.1, 13.0]) {
-        tx.fee_weight_ratio = weight;
-    }
-    let expected: std::collections::HashSet<_> =
-        transactions.iter().map(|tx| tx.transaction.id()).collect();
-    assert_eq!(expected.len(), 3);
-
-    for _ in 0..100 {
-        let selected: Vec<_> = fee_weighted_order(transactions.clone(), &mut rng).collect();
-        assert_eq!(selected.len(), expected.len());
-        assert_eq!(
-            selected
-                .iter()
-                .map(|tx| tx.transaction.id())
-                .collect::<std::collections::HashSet<_>>(),
-            expected,
-        );
-    }
-
-    let single = transactions.pop().expect("three test candidates exist");
-    assert_eq!(
-        fee_weighted_order(vec![single.clone()], &mut rng).collect::<Vec<_>>(),
-        vec![single],
-    );
-}
-
-#[test]
-fn weighted_order_draws_proportionally_from_remaining_candidates() {
-    let mut rng = StdRng::seed_from_u64(317);
-    let mut transactions: Vec<_> = Network::Mainnet
-        .unmined_transactions_in_blocks(..)
-        .take(3)
-        .collect();
-    for (tx, weight) in transactions.iter_mut().zip([1.0, 3.0, 6.0]) {
-        tx.fee_weight_ratio = weight;
-    }
-    let ids: Vec<_> = transactions.iter().map(|tx| tx.transaction.id()).collect();
-    let mut first_counts = [0_i32; 3];
-    let mut first_two_counts = [0_i32; 3];
-
-    for _ in 0..10_000 {
-        let mut ordered = fee_weighted_order(transactions.clone(), &mut rng);
-        let first = ordered.next().expect("three test candidates exist");
-        let first_index = ids
-            .iter()
-            .position(|id| *id == first.transaction.id())
-            .unwrap();
-        first_counts[first_index] += 1;
-
-        if first_index == 2 {
-            let second = ordered.next().expect("two candidates remain");
-            let second_index = ids
-                .iter()
-                .position(|id| *id == second.transaction.id())
-                .unwrap();
-            first_two_counts[second_index] += 1;
-        }
-    }
-
-    // Check the first draw's 1:3:6 weights and the remaining 1:3 weights
-    // after the heaviest candidate is removed. Tolerances are deliberately
-    // broad; the fixed seed also makes failures reproducible.
-    for (count, expected) in first_counts.into_iter().zip([1_000, 3_000, 6_000]) {
-        assert!((count - expected).abs() < 250, "{first_counts:?}");
-    }
-    assert_eq!(first_two_counts[2], 0);
-    assert!(
-        (4 * first_two_counts[0] - first_counts[2]).abs() < 500,
-        "{first_two_counts:?}",
-    );
-}
+use super::{block_template_overhead_bytes, select_mempool_transactions};
 
 /// Replaces `transaction`'s inner transaction with one that has exactly
 /// `target_size` serialized bytes.
@@ -180,6 +97,7 @@ fn selects_transaction_at_400_zatoshis_per_action() {
         None,
         vec![verified_tx],
         TransactionDependencies::default(),
+        None,
     )
     .expect("block template is valid");
 
@@ -194,11 +112,17 @@ fn reserves_serialized_block_and_pool_tag_overhead() {
         [0x7e; 20],
     )));
     let coinbase_resources =
-        TransactionTemplate::coinbase_resource_usage(&network, height, &miner_params, None)
+        TransactionTemplate::coinbase_resource_usage(&network, height, &miner_params, None, None)
             .expect("test coinbase resource usage is valid");
-    let coinbase =
-        TransactionTemplate::new_coinbase(&network, height, &miner_params, Amount::zero(), None)
-            .expect("test coinbase template is valid");
+    let coinbase = TransactionTemplate::new_coinbase(
+        &network,
+        height,
+        &miner_params,
+        Amount::zero(),
+        None,
+        None,
+    )
+    .expect("test coinbase template is valid");
     let transaction: transaction::Transaction = coinbase
         .data
         .as_ref()
@@ -238,6 +162,7 @@ fn reserves_serialized_block_and_pool_tag_overhead() {
             None,
             vec![transaction],
             TransactionDependencies::default(),
+            None,
         )
         .expect("test coinbase template is valid")
     };
@@ -278,6 +203,7 @@ fn excludes_tx_with_unselected_dependencies() {
             None,
             vec![unmined_tx],
             mempool_tx_deps,
+            None,
         )
         .expect("test coinbase template is valid"),
         vec![],
@@ -321,6 +247,7 @@ fn includes_tx_with_selected_dependencies() {
         None,
         unmined_txs.clone(),
         mempool_tx_deps.clone(),
+        None,
     )
     .expect("test coinbase template is valid");
 
@@ -528,9 +455,14 @@ mod zip218_template_limits {
         let miner_params = MinerParams::from(MinerAddress::from(
             TransparentAddress::PublicKeyHash([0x7e; 20]),
         ));
-        let coinbase_resources =
-            TransactionTemplate::coinbase_resource_usage(network, height, &miner_params, None)
-                .expect("valid coinbase resource usage");
+        let coinbase_resources = TransactionTemplate::coinbase_resource_usage(
+            network,
+            height,
+            &miner_params,
+            None,
+            None,
+        )
+        .expect("valid coinbase resource usage");
 
         BlockTemplateLimits::initial(network, height, coinbase_resources)
     }
@@ -572,4 +504,98 @@ mod zip218_template_limits {
         VerifiedUnminedTx::new(unmined_tx, miner_fee, 0, 0, Arc::new(Vec::new()))
             .expect("the fake transaction pays the conventional fee")
     }
+}
+
+#[test]
+fn reserves_exact_46_bytes_for_bpv1_coinbase_null_data_at_block_limit() {
+    use zakura_node_services::bpv1_proposer::BPV1_COMMITMENT_NULL_DATA_LEN;
+
+    let network = Network::Mainnet;
+    let height = Height(1_000_000);
+    let miner_params = MinerParams::from(MinerAddress::from(TransparentAddress::PublicKeyHash(
+        [0x7e; 20],
+    )));
+
+    let base_resources =
+        TransactionTemplate::coinbase_resource_usage(&network, height, &miner_params, None, None)
+            .expect("base coinbase resource usage");
+    let bpv1_resources = TransactionTemplate::coinbase_resource_usage(
+        &network,
+        height,
+        &miner_params,
+        None,
+        Some(BPV1_COMMITMENT_NULL_DATA_LEN),
+    )
+    .expect("bpv1 coinbase resource usage");
+
+    assert_eq!(
+        bpv1_resources.max_serialized_size - base_resources.max_serialized_size,
+        46,
+        "second audit #2: 35-byte OP_RETURN BP 01 C output adds exactly 46 serialized bytes"
+    );
+
+    // Compare actual serialized coinbase with 35-byte null data against the reservation!
+    let dummy_payload = [0x42u8; BPV1_COMMITMENT_NULL_DATA_LEN];
+    let coinbase_with_bpv1 = TransactionTemplate::new_coinbase(
+        &network,
+        height,
+        &miner_params,
+        Amount::zero(),
+        None,
+        Some(&dummy_payload),
+    )
+    .expect("coinbase with bpv1 null data");
+    let tx: transaction::Transaction = coinbase_with_bpv1
+        .data
+        .as_ref()
+        .zcash_deserialize_into()
+        .expect("valid coinbase");
+    let coinbase_script_len = tx.inputs()[0].coinbase_script().unwrap().len();
+    assert_eq!(
+        bpv1_resources.max_serialized_size,
+        coinbase_with_bpv1.data.as_ref().len() + MAX_COINBASE_SCRIPT_LEN - coinbase_script_len,
+        "exact byte reservation matches serialized coinbase + max miner tag headroom"
+    );
+
+    // Boundary check: a tx that fits WITHOUT BPv1 reservation (leaving 0 bytes spare)
+    // MUST be excluded when BPv1's 46-byte reservation is active!
+    let max_block_bytes = usize::try_from(MAX_BLOCK_BYTES).expect("fits in memory");
+    let max_tx_with_bpv1 = max_block_bytes
+        - block_template_overhead_bytes(&network)
+        - bpv1_resources.max_serialized_size;
+    let base_tx = network
+        .unmined_transactions_in_blocks(..)
+        .next()
+        .expect("unmined tx");
+
+    let fits_exact = select_mempool_transactions(
+        &network,
+        height,
+        &miner_params,
+        None,
+        vec![with_serialized_size(base_tx.clone(), max_tx_with_bpv1)],
+        TransactionDependencies::default(),
+        Some(BPV1_COMMITMENT_NULL_DATA_LEN),
+    )
+    .expect("selection succeeds");
+    assert_eq!(
+        fits_exact.len(),
+        1,
+        "tx matching exact BPv1-reserved limit fits"
+    );
+
+    let exceeds_by_one = select_mempool_transactions(
+        &network,
+        height,
+        &miner_params,
+        None,
+        vec![with_serialized_size(base_tx, max_tx_with_bpv1 + 1)],
+        TransactionDependencies::default(),
+        Some(BPV1_COMMITMENT_NULL_DATA_LEN),
+    )
+    .expect("selection succeeds");
+    assert!(
+        exceeds_by_one.is_empty(),
+        "second audit #2: tx exceeding MAX_BLOCK_BYTES once 46-byte BPv1 output is added must not be selected"
+    );
 }

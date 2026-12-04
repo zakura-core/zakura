@@ -1,8 +1,8 @@
 # The full property suite (campaign.md, C1): what the suite runs beyond the
 # harness registry. `cargo xtask sim-suite` joins this file with the
 # registered harnesses and their properties, the coverage manifest, the
-# planted cases under qa/planted/, the committed seeds, the test and fuzz
-# targets `cargo metadata` reports and their sources, and fails if any of
+# QA store's planted cases and seeds when $ZAKURA_QA_STORE names one, the
+# test and fuzz targets `cargo metadata` reports and their sources, and fails if any of
 # them is missing here. A new harness, fuzz target or ignored test fails
 # the check until this file runs it, excludes it with a reason, or lists it
 # as missing.
@@ -75,12 +75,6 @@ run = true
 timeout-secs = 3600
 
 [[ignored]]
-file = "crates/zakura-sim/tests/block_semantic_properties.rs"
-test = "the_reply_first_input_holds_capacity_release_wakes"
-run = true
-timeout-secs = 3600
-
-[[ignored]]
 file = "crates/zakura-sim/tests/block_resource_properties.rs"
 test = "the_stuck_floor_fills_the_commit_window_within_retained_byte_bound"
 run = true
@@ -120,28 +114,22 @@ run = true
 timeout-secs = 1800
 
 [[ignored]]
-file = "crates/zakura-sim/tests/discovery.rs"
-test = "regenerate_wait_complete_input"
+file = "crates/zakura-sim/tests/header_wire_witness.rs"
+test = "regenerate_planted_scenarios"
 run = false
-reason = "a tool, not a test: it rewrites the committed input from the fixed build, where the source wakes"
+reason = "a tool, not a test: it rewrites the QA store's planted scenarios from their builders"
 
 [[ignored]]
-file = "crates/zakura-sim/tests/header_wire_lifecycle.rs"
-test = "regenerate_saved_plans"
+file = "crates/zakura-sim/tests/discovery_wire_planted.rs"
+test = "regenerate_planted_reader_scenarios"
 run = false
-reason = "a tool, not a test: it rewrites the committed saved Plans"
+reason = "a tool, not a test: it rewrites the QA store's planted scenarios"
 
 [[ignored]]
-file = "crates/zakura-sim/tests/header_storage_seeds.rs"
-test = "regenerate_storage_seeds"
+file = "crates/zakura-sim/tests/discovery_wire_planted_guards.rs"
+test = "regenerate_planted_guard_scenarios"
 run = false
-reason = "a tool, not a test: it rewrites the committed seeds"
-
-[[ignored]]
-file = "crates/zakura-sim/tests/block_semantic_properties.rs"
-test = "regenerate_reset_mid_flight_input"
-run = false
-reason = "a tool, not a test: it rewrites the committed reset-mid-flight input"
+reason = "a tool, not a test: it rewrites the QA store's planted scenarios"
 
 # Commands the package rows don't cover: the doc tests, and the release and
 # AddressSanitizer runs of the scheduler and runtime that CI's
@@ -163,6 +151,22 @@ timeout-secs = 2700
 id = "sim-asan/zakura-rt-zakura-scheduler"
 build = "sim-asan"
 args = "test --locked -p zakura-rt -p zakura-scheduler --features zakura-scheduler/sanitizer --target x86_64-unknown-linux-gnu --tests"
+timeout-secs = 2700
+
+# zakura-sim's own release and AddressSanitizer runs (sim-7.2): the
+# library's unit tests and the scheduler, race and replay test targets.
+# `cli` spawns the `zakura-sim` binary, which Cargo builds with the same
+# flags.
+[[lane]]
+id = "sim-release/zakura-sim"
+build = "sim-release"
+args = "test --locked -p zakura-sim --release --lib --test draws --test race_fixtures --test discovery --test witness --test cli --test replay_exact --test idle --test time --test race_schedules"
+timeout-secs = 2700
+
+[[lane]]
+id = "sim-asan/zakura-sim"
+build = "sim-asan"
+args = "test --locked -p zakura-sim --features zakura-scheduler/sanitizer --target x86_64-unknown-linux-gnu --lib --test draws --test race_fixtures --test discovery --test witness --test cli --test race_schedules"
 timeout-secs = 2700
 
 # Fuzz targets. A `sim` target runs the one harness that
@@ -187,6 +191,112 @@ package = "sim"
 name = "header_sync_storage"
 smoke-secs = 60
 args = ["-max_len=4096", "-len_control=0"]
+timeout-secs = 1800
+
+# `sync/storage`'s two-byte prefix picks a saved scenario or the default
+# one, so the target fuzzes the schedule of each.
+[[target]]
+package = "sim"
+name = "sync_storage"
+smoke-secs = 60
+args = ["-len_control=0"]
+timeout-secs = 1800
+
+# `sync/wire`'s two-byte prefix picks a saved scenario, fuzz-13's combined
+# actions (a chain change at a pipeline stage, a connection replacement and
+# a read stall), or the honest scenario. The target fuzzes the schedule of
+# each.
+[[target]]
+package = "sim"
+name = "sync_wire"
+smoke-secs = 60
+args = ["-len_control=0"]
+timeout-secs = 1800
+
+# `sync/composed` runs `sync/wire`'s node and mirrors with the topology,
+# chain, closes, growths, reorgs, block holds and teardown its 27-byte
+# prefix composes, so the target fuzzes how many of each a run takes and in
+# what order.
+[[target]]
+package = "sim"
+name = "sync_composed"
+smoke-secs = 60
+args = ["-max_len=4096", "-len_control=0"]
+timeout-secs = 1800
+
+# `block-sync/storage`'s two-byte prefix picks a saved scenario or the
+# default one. A generated run takes about 96 s and needs about 7 GB, so the
+# row raises the RSS limit to 8 GiB, and its smoke and scheduled campaign run
+# the admitted seeds alone. libFuzzer runs the whole corpus before it checks
+# `-max_total_time`, and one second has passed by then, so it generates no
+# input, and the cached corpus never grows past the seeds. Long campaigns on a
+# remote host search the harness, as qa/fuzz/sim's README says under Long runs.
+[[target]]
+package = "sim"
+name = "block_sync_storage"
+smoke-secs = 1
+campaign-seconds = 1
+campaign-weekly-seconds = 1
+args = ["-rss_limit_mb=8192", "-len_control=0"]
+timeout-secs = 3600
+
+# `discovery/wire` runs the discovery node behind its real transport on
+# simulated QUIC. Its two-byte prefix picks a saved Plan's scenario or the
+# default one, so the target fuzzes the schedule of each.
+[[target]]
+package = "sim"
+name = "discovery_wire"
+smoke-secs = 60
+args = ["-len_control=0"]
+timeout-secs = 1800
+
+# `discovery/composed` runs `discovery/wire`'s node with one peer whose
+# script, holds, links and node limits its 17-byte prefix composes, so the
+# target fuzzes the order, count and mix of the peer's exchanges.
+[[target]]
+package = "sim"
+name = "discovery_composed"
+smoke-secs = 60
+args = ["-max_len=4096", "-len_control=0"]
+timeout-secs = 1800
+
+# `discovery/spam` runs `discovery/wire`'s node with one to three
+# spammers, which act without a rate limit and dial again after every
+# close, beside an honest peer whose requests must never close it.
+[[target]]
+package = "sim"
+name = "discovery_spam"
+smoke-secs = 60
+args = ["-max_len=4096", "-len_control=0"]
+timeout-secs = 1800
+
+# `header-sync/wire` runs the header-sync node behind its real transport on
+# simulated QUIC. Its two-byte prefix picks a saved Plan's scenario or the
+# default one, so the target fuzzes the schedule of each.
+[[target]]
+package = "sim"
+name = "header_sync_wire"
+smoke-secs = 60
+args = ["-len_control=0"]
+timeout-secs = 1800
+
+# `handshake/wire` runs the node's control handshake behind its real
+# transport on simulated QUIC. Its 32-byte prefix picks one of fifteen
+# scenario families, and the rest of the input picks the schedule.
+[[target]]
+package = "sim"
+name = "handshake_wire"
+smoke-secs = 60
+args = ["-max_len=4096", "-len_control=0"]
+timeout-secs = 1800
+
+# `handshake/counts` drives the production admission machine. Each
+# three-byte operation picks an action, an owner slot and an address.
+[[target]]
+package = "sim"
+name = "handshake_counts"
+smoke-secs = 60
+args = ["-max_len=512"]
 timeout-secs = 1800
 
 # `fixtures/all` picks any race fixture in any variant, so the target's runs
@@ -289,237 +399,30 @@ package = "sim"
 name = "feedback_probe"
 reason = "runs no registered harness; `cargo xtask sim-feedback` builds it to check that libFuzzer keeps an input for a semantic feature alone"
 
-# Harnesses no target runs yet. Each stays in the report as unimplemented.
-[[missing-target]]
+# Harnesses no target runs by design (phase F of the property wrap-up).
+# Each is a fixed fixture whose input picks among a handful of scenarios,
+# so a target would fuzz only its schedule. Its tests still run in the
+# suite. The reach report (`scripts/suite_fuzz_run.py reach`) lists any
+# property that only these fixtures apply as a reach finding.
+[[excluded-harness]]
 harness = "header-sync/smoke"
-owner = "E5a"
-reason = "no target: the harness has a fixed scenario, and no plan maps it to a target"
+reason = "no peers and no storage scenario: it checks only the sim/* properties, which every harness checks"
 
-[[missing-target]]
-harness = "block-sync/storage"
-owner = "E5a"
-reason = "no target yet; `cargo xtask sim-targets` checks one once its table entry, suite row and seeds land"
+[[excluded-harness]]
+harness = "header-sync/flood"
+reason = "two fixed flood fixtures: header-sync/storage's grammar can't express 17 mirrors, Flood, Churn, Commit or an All trigger, so watch-observed-under-flood and watch-observed-under-lifecycle-flood stay witness-only; its storage properties are header-sync/storage's, which that grammar searches"
 
-[[missing-target]]
-harness = "header-sync/wire"
-owner = "E5a"
-reason = "no target yet; `cargo xtask sim-targets` checks one once its table entry, suite row and seeds land"
+[[excluded-harness]]
+harness = "header-sync/release-wake"
+reason = "two fixed wake fixtures: the grammar can't express their long chains, the HeadroomWait trigger or the Settle source, and capacity-release-wakes needs the WakeFixture evidence its prepare arms; its storage properties are header-sync/storage's"
 
-# Planned rows from campaign.md's requirement map and the P4 plan. Each
-# stays in the report as unimplemented until its chunk registers it, and
-# then the check fails until its row here goes.
-[[pending]]
-id = "header-sync/stale-completion-inert"
-kind = "property"
-owner = "P4a"
-plan = "https://valargroup.getoutline.com/doc/cbd7a07a-99da-4ae7-9bdd-d4a15e950f51"
+[[excluded-harness]]
+harness = "header-sync/repair"
+reason = "four fixed repair fixtures: the grammar can't express RepairStatus, SessionEnded or Retired, or the checkpoint ceiling its prepare sets; it registers only header-sync/storage's properties, which that grammar searches"
 
-[[pending]]
-id = "header-sync/capacity-release-wakes"
-kind = "property"
-owner = "P4b"
-plan = "https://valargroup.getoutline.com/doc/cbd7a07a-99da-4ae7-9bdd-d4a15e950f51"
-
-[[pending]]
-id = "header-sync/watch-observed-under-flood"
-kind = "property"
-owner = "P4b"
-plan = "https://valargroup.getoutline.com/doc/cbd7a07a-99da-4ae7-9bdd-d4a15e950f51"
-
-[[pending]]
-id = "header-sync/watch-observed-under-lifecycle-flood"
-kind = "property"
-owner = "P4b"
-plan = "https://valargroup.getoutline.com/doc/cbd7a07a-99da-4ae7-9bdd-d4a15e950f51"
-
-[[pending]]
-id = "header-sync/committed-state-adopted-under-flood"
-kind = "property"
-owner = "P4b"
-plan = "https://valargroup.getoutline.com/doc/cbd7a07a-99da-4ae7-9bdd-d4a15e950f51"
-
-[[pending]]
-id = "header-sync/honest-progress"
-kind = "property"
-owner = "P4c"
-plan = "https://valargroup.getoutline.com/doc/cbd7a07a-99da-4ae7-9bdd-d4a15e950f51"
-
-[[pending]]
-id = "header-sync/commit-only-authorized"
-kind = "property"
-owner = "H1"
-plan = "https://valargroup.getoutline.com/doc/ec275c3b-a5ae-427b-898a-197cdd6d15db"
-
-[[pending]]
-id = "header-sync/stale-chain-effect-inert"
-kind = "property"
-owner = "H1"
-plan = "https://valargroup.getoutline.com/doc/ec275c3b-a5ae-427b-898a-197cdd6d15db"
-
-[[pending]]
-id = "header-sync/reset-invalidates-work"
-kind = "property"
-owner = "H1"
-plan = "https://valargroup.getoutline.com/doc/ec275c3b-a5ae-427b-898a-197cdd6d15db"
-
-[[pending]]
-id = "header-sync/outstanding-work-bounded"
-kind = "property"
-owner = "H1"
-plan = "https://valargroup.getoutline.com/doc/ec275c3b-a5ae-427b-898a-197cdd6d15db"
-
-[[pending]]
-id = "header-sync/hold-release-wakes"
-kind = "property"
-owner = "H2"
-plan = "https://valargroup.getoutline.com/doc/ec275c3b-a5ae-427b-898a-197cdd6d15db"
-
-[[pending]]
-id = "header-sync/peer-retirement-progress"
-kind = "property"
-owner = "H2"
-plan = "https://valargroup.getoutline.com/doc/ec275c3b-a5ae-427b-898a-197cdd6d15db"
-
-[[pending]]
-id = "header-sync/expected-chain-selected"
-kind = "property"
-owner = "H4"
-plan = "https://valargroup.getoutline.com/doc/ec275c3b-a5ae-427b-898a-197cdd6d15db"
-
-[[pending]]
-id = "header-sync/state-publication-consistent"
-kind = "property"
-owner = "H4"
-plan = "https://valargroup.getoutline.com/doc/ec275c3b-a5ae-427b-898a-197cdd6d15db"
-
-[[pending]]
-id = "header-sync/bounded-adversary-progress"
-kind = "property"
-owner = "H5"
-plan = "https://valargroup.getoutline.com/doc/ec275c3b-a5ae-427b-898a-197cdd6d15db"
-
-[[pending]]
-id = "sync/storage"
-kind = "harness"
-owner = "P8a"
-plan = "https://valargroup.getoutline.com/doc/46ef78e4-cbeb-4349-aa6e-c75f55a96911"
-
-[[pending]]
-id = "sync/block-requests-follow-headers"
-kind = "property"
-owner = "P8b"
-plan = "https://valargroup.getoutline.com/doc/46ef78e4-cbeb-4349-aa6e-c75f55a96911"
-
-[[pending]]
-id = "block-sync/query-work-authorized"
-kind = "property"
-owner = "P8b"
-plan = "https://valargroup.getoutline.com/doc/46ef78e4-cbeb-4349-aa6e-c75f55a96911"
-
-[[pending]]
-id = "sync/header-reorg-retires-block-work"
-kind = "property"
-owner = "P8b"
-plan = "https://valargroup.getoutline.com/doc/46ef78e4-cbeb-4349-aa6e-c75f55a96911"
-
-[[pending]]
-id = "block-sync/frontier-work-consistent"
-kind = "property"
-owner = "P8b"
-plan = "https://valargroup.getoutline.com/doc/46ef78e4-cbeb-4349-aa6e-c75f55a96911"
-
-[[pending]]
-id = "sync/stale-block-completion-inert"
-kind = "property"
-owner = "P8b"
-plan = "https://valargroup.getoutline.com/doc/46ef78e4-cbeb-4349-aa6e-c75f55a96911"
-
-[[pending]]
-id = "sync/tips-consistent"
-kind = "property"
-owner = "P8b"
-plan = "https://valargroup.getoutline.com/doc/46ef78e4-cbeb-4349-aa6e-c75f55a96911"
-
-[[pending]]
-id = "sync/wire"
-kind = "harness"
-owner = "P8c"
-plan = "https://valargroup.getoutline.com/doc/46ef78e4-cbeb-4349-aa6e-c75f55a96911"
-
-[[pending]]
-id = "session/replacement-preserves-authorization"
-kind = "property"
-owner = "P8c"
-plan = "https://valargroup.getoutline.com/doc/46ef78e4-cbeb-4349-aa6e-c75f55a96911"
-
-[[pending]]
-id = "sync/teardown-returns-baseline"
-kind = "property"
-owner = "P8d"
-plan = "https://valargroup.getoutline.com/doc/46ef78e4-cbeb-4349-aa6e-c75f55a96911"
-
-# The protocol-state features of the G1–G3 plan's feature table, whose
-# first eight rows campaign.md's generator coverage map repeats. G2a and G2b
-# add the actions that reach them, and E2b collects them as fuzzer feedback.
-[[pending]]
-id = "feature/request-reset"
-kind = "feature"
-owner = "G2a/E2b"
-plan = "https://valargroup.getoutline.com/doc/ddf09ddc-0577-4872-82af-fb522cbd4776"
-
-[[pending]]
-id = "feature/completion-cancellation"
-kind = "feature"
-owner = "G2a/E2b"
-plan = "https://valargroup.getoutline.com/doc/ddf09ddc-0577-4872-82af-fb522cbd4776"
-
-[[pending]]
-id = "feature/competing-forks"
-kind = "feature"
-owner = "G2a/E2b"
-plan = "https://valargroup.getoutline.com/doc/ddf09ddc-0577-4872-82af-fb522cbd4776"
-
-[[pending]]
-id = "feature/replacement"
-kind = "feature"
-owner = "G2b/E2b"
-plan = "https://valargroup.getoutline.com/doc/ddf09ddc-0577-4872-82af-fb522cbd4776"
-
-[[pending]]
-id = "feature/budget"
-kind = "feature"
-owner = "G2a/E2b"
-plan = "https://valargroup.getoutline.com/doc/ddf09ddc-0577-4872-82af-fb522cbd4776"
-
-[[pending]]
-id = "feature/regulation"
-kind = "feature"
-owner = "G2b/E2b"
-plan = "https://valargroup.getoutline.com/doc/ddf09ddc-0577-4872-82af-fb522cbd4776"
-
-[[pending]]
-id = "feature/hold"
-kind = "feature"
-owner = "G2a/E2b"
-plan = "https://valargroup.getoutline.com/doc/ddf09ddc-0577-4872-82af-fb522cbd4776"
-
-[[pending]]
-id = "feature/reorg-stage"
-kind = "feature"
-owner = "G2b/E2b"
-plan = "https://valargroup.getoutline.com/doc/ddf09ddc-0577-4872-82af-fb522cbd4776"
-
-[[pending]]
-id = "feature/recovery"
-kind = "feature"
-owner = "G2a/E2b"
-plan = "https://valargroup.getoutline.com/doc/ddf09ddc-0577-4872-82af-fb522cbd4776"
-
-[[pending]]
-id = "feature/teardown"
-kind = "feature"
-owner = "G2b/E2b"
-plan = "https://valargroup.getoutline.com/doc/ddf09ddc-0577-4872-82af-fb522cbd4776"
+[[excluded-harness]]
+harness = "header-sync/liveness"
+reason = "42 fixed liveness fixtures: the grammar can't express an All trigger, hold deadlines, or the evidence and sources its prepare and build add, so hold-release-wakes stays witness-only; bounded-adversary-progress and the storage properties are header-sync/storage's"
 
 # Preserved machine drivers run without the simulator. The semantic work
 # target uses the shared artifact pipeline without starting Sim or QUIC.
@@ -591,6 +494,40 @@ package = "p2p"
 name = "discovery_candidate"
 smoke-secs = 60
 args = ["-max_len=512"]
+timeout-secs = 1800
+
+# The handshake parsers' targets read peer-chosen bytes, not machine
+# histories. The longest credential's SPKI is 10,418 bytes, the longest key
+# list is 1,089, and a raw composite input with an honest signature is about
+# 3,900.
+[[target]]
+package = "p2p"
+name = "credential_parse"
+smoke-secs = 60
+args = ["-max_len=10500"]
+timeout-secs = 1800
+
+[[target]]
+package = "p2p"
+name = "key_list_decode"
+smoke-secs = 60
+args = ["-max_len=2048"]
+timeout-secs = 1800
+
+[[target]]
+package = "p2p"
+name = "composite_verify"
+smoke-secs = 60
+args = ["-max_len=4096"]
+timeout-secs = 1800
+
+# A record's extension area is at most 8,486 bytes: the body cap less the
+# shortest fields.
+[[target]]
+package = "p2p"
+name = "record_signature"
+smoke-secs = 60
+args = ["-max_len=9001"]
 timeout-secs = 1800
 
 [[target]]
@@ -674,4 +611,51 @@ package = "sim"
 name = "header_publisher_policy"
 smoke-secs = 60
 args = ["-max_len=512"]
+timeout-secs = 1800
+
+[[target]]
+package = "p2p"
+name = "bpv1_peer"
+smoke-secs = 60
+args = ["-max_len=512"]
+timeout-secs = 1800
+
+[[target]]
+package = "p2p"
+name = "bpv1_block"
+smoke-secs = 60
+args = ["-max_len=512"]
+timeout-secs = 1800
+
+[[target]]
+package = "p2p"
+name = "bpv1_mesh"
+smoke-secs = 60
+args = ["-max_len=1024"]
+timeout-secs = 1800
+
+[[target]]
+package = "p2p"
+name = "bpv1_wire"
+smoke-secs = 60
+args = ["-max_len=8229"]
+timeout-secs = 1800
+
+[[target]]
+package = "p2p"
+name = "bpv1_codec"
+smoke-secs = 60
+args = ["-max_len=16384"]
+timeout-secs = 1800
+
+# `tx-relay/wire` runs production `tx-relay` behind its real transport on
+# simulated QUIC, with a test pool. Its 24-byte prefix composes the pool's
+# verdicts, the node's own bodies, the links, and each peer's answers and
+# steps from `tx-relay`'s whole message alphabet, so the target fuzzes the
+# order, count and mix of the peers' messages.
+[[target]]
+package = "sim"
+name = "tx_relay_wire"
+smoke-secs = 60
+args = ["-max_len=4096", "-len_control=0"]
 timeout-secs = 1800

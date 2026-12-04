@@ -31,6 +31,7 @@ use zakura_chain::{
 use zakura_db::{
     block::{RetentionPlan, ZAKURA_HEADER_BODY_SIZE_BY_HEIGHT},
     chain::BLOCK_INFO,
+    static_file::StaticFileMover,
     transparent::{BALANCE_BY_TRANSPARENT_ADDR, TX_LOC_BY_SPENT_OUT_LOC},
 };
 
@@ -82,11 +83,14 @@ pub(crate) mod commitment_aux_verify;
 mod disk_db;
 mod disk_format;
 pub(super) mod header_chain;
+pub(crate) mod static_file;
 pub mod treestate_artifact;
 pub mod treestate_export;
 mod vct;
 pub mod vct_treestate_audit;
 mod zakura_db;
+
+pub(crate) use zakura_db::shielded::{update_note_commitment_trees, MAINTAINS_SPROUT_TREE};
 
 pub(crate) use vct::embedded_last_checkpoint_leaf_counts;
 use vct::{VctCommitState, VctState, VctWriteData};
@@ -263,6 +267,10 @@ pub const HEADER_ENGINE_META: &str = "header_engine_meta_v1";
 /// `()`, mapping to the next block height managed by online pruning. The
 /// presence of this entry marks the database as pruned, which is a one-way state:
 /// a pruned database cannot be reopened in archive mode.
+///
+/// It also holds one-way storage markers under their own keys: the first height
+/// committed without transparent indexes, and the first height committed without
+/// its Sprout note commitments (`ZakuraDb::sprout_tree_skipped_from`).
 pub const PRUNING_METADATA: &str = "pruning_metadata";
 
 /// The name of the column family that marks a verified-commitment-trees
@@ -317,6 +325,12 @@ pub struct FinalizedState {
     //
     // Everything contained in this state must be shared by all clones, or read-only.
     //
+    /// Moves finalized transaction bodies into static files after commits.
+    ///
+    /// Declared before `db`, so dropping the last clone stops the mover before
+    /// this clone's database handle closes.
+    static_file_mover: Arc<StaticFileMover>,
+
     /// The underlying database.
     ///
     /// `rocksdb` allows reads and writes via a shared reference,
@@ -327,6 +341,19 @@ pub struct FinalizedState {
     /// Commit-time verified-commitment-trees state.
     vct: VctCommitState,
 }
+
+/// Durably writes a prepared block's batch, given the block's VCT authentication proof.
+///
+/// The block commit code is large, so it takes this boxed callback rather than a generic one,
+/// which would compile a copy of that code for each caller.
+type CommitBatch<'a> = Box<
+    dyn FnOnce(
+            &mut ZakuraDb,
+            DiskWriteBatch,
+            VctAuthenticationProof,
+        ) -> Result<(), CommitCheckpointVerifiedError>
+        + 'a,
+>;
 
 impl FinalizedState {
     /// Returns an on-disk database instance for `config` and `network`.
@@ -419,6 +446,7 @@ impl FinalizedState {
             debug_stop_at_height: config.debug_stop_at_height.map(block::Height),
             checkpoint_raw_tx_retention_start: None,
             checkpoint_raw_tx_archive_backlog: Arc::new(AtomicBool::new(false)),
+            static_file_mover: Arc::default(),
             db,
             vct: VctCommitState::new(vct, is_vct_sync_below_last_checkpoint),
         };
@@ -488,6 +516,12 @@ impl FinalizedState {
                 // TODO: Call ZakuradApp.shutdown or drop its Tracing component before calling exit_process to flush logs to stdout
                 Self::exit_process();
             }
+        }
+
+        // Resume moves an earlier run left waiting, such as an upgraded
+        // database's history, without waiting for the next block commit.
+        if !read_only {
+            new_state.static_file_mover.notify(&new_state.db);
         }
 
         Ok(new_state)
@@ -720,7 +754,7 @@ impl FinalizedState {
             vct_successor_witness,
             vct_auxiliary_window,
             "commit checkpoint-verified request",
-            commit,
+            Box::new(commit),
         );
 
         if result.is_ok() {
@@ -797,12 +831,12 @@ impl FinalizedState {
             vct_successor_witness,
             Some(vct_auxiliary_window),
             source,
-            |db, batch, _proof| {
+            Box::new(|db, batch, _proof| {
                 db.header_chain_disk_db()
                     .write(batch)
                     .expect("unexpected rocksdb error while writing block");
                 Ok(())
-            },
+            }),
         )
     }
 
@@ -828,27 +862,20 @@ impl FinalizedState {
             vct_successor_witness,
             None,
             source,
-            commit,
+            Box::new(commit),
         )
     }
 
     /// Prepare a finalized block with exact auxiliary provenance and delegate its durable batch.
-    fn commit_finalized_direct_with_aux<C>(
+    fn commit_finalized_direct_with_aux(
         &mut self,
         finalizable_block: FinalizableBlock,
         prev_note_commitment_trees: Option<NoteCommitmentTrees>,
         vct_successor_witness: Option<VctSuccessorWitness>,
         vct_auxiliary_window: Option<VctAuxiliaryWindow>,
         source: &str,
-        commit: C,
-    ) -> Result<(block::Hash, NoteCommitmentTrees), CommitCheckpointVerifiedError>
-    where
-        C: FnOnce(
-            &mut ZakuraDb,
-            DiskWriteBatch,
-            VctAuthenticationProof,
-        ) -> Result<(), CommitCheckpointVerifiedError>,
-    {
+        commit: CommitBatch<'_>,
+    ) -> Result<(block::Hash, NoteCommitmentTrees), CommitCheckpointVerifiedError> {
         let mut vct_authentication = VctAuthenticationProof::NotAuthenticated;
         let (height, hash, finalized, prev_note_commitment_trees, retention, fast_write) =
             match finalizable_block {
@@ -1118,10 +1145,13 @@ impl FinalizedState {
                         // Sprout roots are not supplied by VCT or committed to the modern
                         // history-tree payload. Reconstruct Sprout locally, but only after all
                         // retryable supplied-root and successor checks have succeeded so a
-                        // deferred retry cannot append the same commitments twice.
-                        note_commitment_trees
-                            .update_sprout_tree(&block)
-                            .map_err(ValidateContextError::from)?;
+                        // deferred retry cannot append the same commitments twice. A build that
+                        // does not maintain the Sprout tree leaves it unchanged.
+                        if MAINTAINS_SPROUT_TREE {
+                            note_commitment_trees
+                                .update_sprout_tree(&block)
+                                .map_err(ValidateContextError::from)?;
+                        }
 
                         history_tree = Arc::new(candidate);
                         if let Some(v) = self.vct.source() {
@@ -1156,9 +1186,11 @@ impl FinalizedState {
                                 &ironwood_root,
                             )?;
 
+                            // Without the Sprout tree there is nothing to check the embedded
+                            // Sprout frontier against, and nothing that reads it.
                             let expected_sprout_root = sprout_frontier.root();
                             let actual_sprout_root = note_commitment_trees.sprout.root();
-                            if actual_sprout_root != expected_sprout_root {
+                            if MAINTAINS_SPROUT_TREE && actual_sprout_root != expected_sprout_root {
                                 self.vct.clear_prevalidated_next();
                                 return Err(ValidateContextError::VctSproutHandoffRootMismatch {
                                     height,
@@ -1252,7 +1284,10 @@ impl FinalizedState {
 
                                 timed_commit_phase!(
                                     "zakura.state.write.update_trees.duration_seconds",
-                                    note_commitment_trees.update_trees_parallel(&block)
+                                    update_note_commitment_trees(
+                                        &mut note_commitment_trees,
+                                        &block
+                                    )
                                 )
                             })
                         });
@@ -1379,6 +1414,8 @@ impl FinalizedState {
                 self.checkpoint_raw_tx_archive_backlog
                     .store(false, Ordering::Relaxed);
             }
+
+            self.static_file_mover.notify(&self.db);
 
             // TODO: move the stop height check to the syncer (#3442)
             if self.is_at_stop_height(height) {
@@ -1613,11 +1650,7 @@ impl FinalizedState {
             None => return false,
         };
 
-        if block_height < debug_stop_at_height {
-            return false;
-        }
-
-        true
+        block_height >= debug_stop_at_height
     }
 
     /// Exit the host process.

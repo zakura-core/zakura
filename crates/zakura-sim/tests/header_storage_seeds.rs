@@ -1,102 +1,91 @@
-//! `header-sync/storage`'s committed seeds, `tests/fixtures/header-storage-*`.
-//! Each is a scenario's canonical prefix and 1,024 Plan bytes, so a fuzz
-//! campaign starts from inputs that use the whole action grammar instead
-//! of a unit that never reaches it.
+//! `header-sync/storage`'s named scenarios, each built in code as its
+//! canonical prefix, then 1,024 Plan bytes, so a run uses the whole action
+//! grammar instead of a unit that never reaches it.
+//!
+//! Most of these scenarios were first built for generator 2, and generator 3
+//! encodes each as generator 2 did. So a generator-2 input differs from its
+//! generator-3 input only in the version byte, and [`grammar::migrate`]
+//! carries it over with its meaning kept.
 #![cfg(zakura_sim)]
 
 mod support;
 
-use std::{fs, path::PathBuf};
-
-use support::byte_inputs;
+use support::header_inputs::{storage_input, storage_plans};
 use zakura_sim::{
     explore::{classify, ExploreOutcome},
     harness::{
         self,
-        header_sync::{grammar, Storage, StorageScenario},
+        header_sync::{grammar, storage_witnesses, Storage, StorageScenario},
         Subsystem,
     },
-    seed, NullSink, Outcome,
+    NullSink, Outcome,
 };
 
-/// The Plan bytes after each seed's prefix.
-const PLAN_BYTES: usize = 1_024;
+/// The generator before generator 3.
+const OLD_GENERATOR: u8 = 2;
 
-/// A seed's file stem and scenario.
-type Seed = (&'static str, fn() -> StorageScenario);
+/// How many Plans of [`storage_plans`] each scenario runs under.
+const PLANS: usize = 2;
 
-/// The witness each seed carries, by stem: a property its run holds, which a
-/// planted case's patch on the same input violates.
-const WITNESSES: [(&str, &str); 2] = [
-    (
-        "header-storage-close-relink",
-        "header-sync/chunk-budget-bound",
-    ),
-    (
-        "header-storage-close-relink",
-        "header-sync/teardown-returns-baseline",
-    ),
-];
-
-/// Every seed.
-const SEEDS: [Seed; 5] = [
-    ("header-storage-default", StorageScenario::default),
-    ("header-storage-close-relink", StorageScenario::close_relink),
-    ("header-storage-grow", StorageScenario::grow),
-    ("header-storage-holds", StorageScenario::holds),
-    ("header-storage-triggers", StorageScenario::triggers),
-];
-
-/// The committed fixture directory.
-fn fixtures() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
+/// The scenarios generator 2 could encode, by name.
+fn migrated() -> [(&'static str, StorageScenario); 5] {
+    [
+        ("default", StorageScenario::default()),
+        ("close-relink", StorageScenario::close_relink()),
+        ("grow", StorageScenario::grow()),
+        ("holds", StorageScenario::holds()),
+        ("triggers", StorageScenario::triggers()),
+    ]
 }
 
-/// Seed `index`'s full fuzz input: its scenario's canonical prefix, then
-/// its own slice of [`byte_inputs`].
-fn input(index: usize, scenario: &StorageScenario) -> Vec<u8> {
-    let stream = byte_inputs(64, 1_024).concat();
-    let plan = stream
-        .get(index * PLAN_BYTES..(index + 1) * PLAN_BYTES)
-        .expect("64 inputs of up to 1,024 bytes hold every seed's Plan");
-    grammar::input(scenario, plan).unwrap_or_else(|error| panic!("{scenario:?}: {error}"))
+/// Every named scenario outside the fuzz-12 witnesses, which
+/// `tests/header_storage_witness_seeds.rs` runs.
+fn scenarios() -> Vec<(&'static str, StorageScenario)> {
+    let mut scenarios = migrated().to_vec();
+    scenarios.extend([
+        ("competing-mirrors", storage_witnesses::competing_mirrors()),
+        ("locator-dropped", storage_witnesses::dropped_locator()),
+        ("apply-at-close", storage_witnesses::apply_at_close()),
+    ]);
+    scenarios
 }
 
-/// Each committed seed is its scenario's input, longer than the prefix, and
-/// runs to a defined end that the explorer classifies clean. A seed with
-/// control steps takes some.
+/// Each named scenario, under each of the first [`PLANS`] Plans, runs to a
+/// defined end that the explorer classifies clean, and a scenario with
+/// control steps takes some. The default scenario's bare prefix runs the
+/// default Plan to the same kind of end.
 #[test]
-fn committed_seeds_are_their_scenarios_and_run_clean() {
+fn scenario_seeds_run_clean() {
     let entry = harness::find(Storage::NAME).unwrap();
-    for (index, (stem, scenario)) in SEEDS.iter().enumerate() {
-        let scenario = scenario();
-        let committed = fs::read(fixtures().join(format!("{stem}.bin")))
-            .unwrap_or_else(|error| panic!("{stem}: {error}"));
-        assert_eq!(
-            committed,
-            input(index, &scenario),
-            "{stem}: the committed seed changed; regenerate the seeds if that's intended"
-        );
-        assert!(committed.len() > Storage::SCENARIO_BYTES, "{stem}");
-        assert_eq!(
-            Storage::draw(&committed[..Storage::SCENARIO_BYTES]),
-            scenario,
-            "{stem}"
-        );
-        let run = (entry.run_bytes)(&committed, &mut NullSink, None);
+    let plans = storage_plans();
+    let bare = storage_input(&StorageScenario::default(), &[]);
+    let inputs = scenarios()
+        .into_iter()
+        .flat_map(|(name, scenario)| {
+            plans[..PLANS].iter().enumerate().map(move |(index, plan)| {
+                (
+                    format!("{name} under Plan {index}"),
+                    storage_input(&scenario, plan),
+                )
+            })
+        })
+        .chain([("the bare default prefix".to_owned(), bare)]);
+    for (name, input) in inputs {
+        let scenario = Storage::draw(&input[..Storage::SCENARIO_BYTES]);
+        let run = (entry.run_bytes)(&input, &mut NullSink, None);
         let report = run
             .report()
-            .unwrap_or_else(|| panic!("{stem}: {:?}", run.result));
+            .unwrap_or_else(|| panic!("{name}: {:?}", run.result));
         assert!(
             matches!(report.end.outcome, Outcome::Budget | Outcome::Idle { .. }),
-            "{stem}: {:?}",
+            "{name}: {:?}",
             report.end
         );
-        assert_eq!(run.leaked(), 0, "{stem}");
+        assert_eq!(run.leaked(), 0, "{name}");
         assert_eq!(
             classify(entry, &run).outcome,
             ExploreOutcome::Clean,
-            "{stem}"
+            "{name}"
         );
         let controls = report
             .picks
@@ -106,43 +95,40 @@ fn committed_seeds_are_their_scenarios_and_run_clean() {
         assert_eq!(
             controls > 0,
             !scenario.controls.is_empty(),
-            "{stem}: took {controls} control steps"
+            "{name}: took {controls} control steps"
         );
     }
 }
 
-/// Rewrites every seed and its sidecar. Run it with `RUSTFLAGS="--cfg
-/// zakura_sim" cargo test -p zakura-sim --test header_storage_seeds --
-/// --ignored regenerate_storage_seeds`.
+/// Each scenario generator 2 could encode, under version byte 2, is a
+/// generator-2 input that migrates to the generator-3 input, Plan bytes
+/// and all. Generator 2 decodes it to the scenario generator 3 decodes the
+/// generator-3 input to, and generator 3 rejects its version byte and runs
+/// the default scenario.
 #[test]
-#[ignore = "rewrites the committed seeds"]
-fn regenerate_storage_seeds() {
-    for (index, (stem, scenario)) in SEEDS.iter().enumerate() {
-        let scenario = scenario();
-        let input = input(index, &scenario);
-        let base = fixtures().join(stem);
-        fs::write(base.with_extension("bin"), &input).expect("the fixture directory exists");
-        let mut sidecar = format!(
-            "# The committed fuzz input `{stem}.bin`: the harness that runs it, the\n\
-             # generator version it was built for, and its SHA-256. Its 344-byte\n\
-             # prefix is the scenario's canonical encoding, then 1,024 Plan bytes.\n\
-             harness = \"{harness}\"\n\
-             generator = {generator}\n\
-             sha256 = \"{digest}\"\n\
-             scenario_sha256 = \"{scenario}\"\n\
-             source = \"crates/zakura-sim/tests/header_storage_seeds.rs\"\n",
-            harness = Storage::NAME,
-            generator = Storage::GENERATOR,
-            digest = seed::sha256(&input),
-            scenario = seed::scenario_sha256(
-                &serde_json::to_value(&scenario).expect("scenarios serialize")
-            ),
+fn generator_2_inputs_migrate_to_their_seeds() {
+    let prefix = Storage::SCENARIO_BYTES;
+    let plan = &storage_plans()[0];
+    let named = migrated()
+        .into_iter()
+        .map(|(name, scenario)| (name, storage_input(&scenario, plan)));
+    let bare = (
+        "bare default",
+        storage_input(&StorageScenario::default(), &[]),
+    );
+    for (name, input) in named.chain([bare]) {
+        let mut old = input.clone();
+        old[0] = OLD_GENERATOR;
+        assert_eq!(
+            grammar::v2::decode(&old[..prefix]).unwrap(),
+            Storage::draw(&input[..prefix]),
+            "{name}"
         );
-        for (_, property) in WITNESSES.iter().filter(|(seed, _)| seed == stem) {
-            sidecar.push_str(&format!(
-                "\n[[witness]]\nproperty = \"{property}\"\nexpect = \"holds\"\n"
-            ));
-        }
-        fs::write(base.with_extension("toml"), sidecar).expect("the fixture directory exists");
+        assert_eq!(grammar::migrate(&old).unwrap(), input, "{name}");
+        assert_eq!(
+            Storage::draw(&old[..prefix]),
+            StorageScenario::default(),
+            "{name}"
+        );
     }
 }

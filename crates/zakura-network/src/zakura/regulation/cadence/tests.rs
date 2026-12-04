@@ -1,5 +1,6 @@
 //! Cadence: bucket arithmetic, exemptions, the conformant-sender guarantee,
-//! and the sender's one-frame bound.
+//! and the sender's one-frame bound. Named tests pin each rule; one proptest
+//! compares the ledger with a naive interval-stepping bucket.
 
 use std::time::Duration;
 
@@ -48,6 +49,34 @@ fn one_token_returns_per_refill_interval_up_to_capacity() {
         buckets.tokens(LAYOUT, STATUS.message_type),
         Some(EVERY_30_SECONDS.capacity - 1)
     );
+}
+
+/// A dispatch bucket that refills while full drops the partial interval, so
+/// any window holds at most `capacity` plus its whole intervals of dispatches.
+#[test]
+fn a_capped_refill_keeps_no_partial_token_while_full() {
+    let start = Instant::now();
+    let interval = EVERY_30_SECONDS.refill_interval;
+    let mut capped = Bucket::new(EVERY_30_SECONDS, start);
+    let mut uncapped = Bucket::new(EVERY_30_SECONDS, start);
+    let burst = start + interval.mul_f64(1.9);
+    capped.refill_capped(burst);
+    uncapped.refill(burst);
+    for bucket in [&mut capped, &mut uncapped] {
+        for _ in 0..EVERY_30_SECONDS.capacity {
+            assert!(bucket.take());
+        }
+    }
+    // The uncapped bucket earns a token 0.1 interval after the burst spent
+    // its capacity.
+    let soon = start + interval * 2;
+    uncapped.refill(soon);
+    assert!(uncapped.take());
+    capped.refill_capped(soon);
+    assert!(!capped.take());
+    assert_eq!(capped.next_token_at(), burst + interval);
+    capped.refill_capped(burst + interval);
+    assert!(capped.take());
 }
 
 #[test]
@@ -113,7 +142,9 @@ fn a_sender_faster_than_the_refill_exhausts_only_after_its_capacity() {
         match buckets.charge(LAYOUT, &STATUS) {
             CadenceCharge::Admit => admitted += 1,
             CadenceCharge::Exhausted => break,
-            CadenceCharge::Exempt => unreachable!("STATUS declares a cadence"),
+            CadenceCharge::Exempt | CadenceCharge::Overrun => {
+                unreachable!("STATUS declares a cadence")
+            }
         }
         assert!(admitted < 1000, "a fast sender must exhaust the bucket");
         clock.advance(Duration::from_millis(13_500));
@@ -353,11 +384,7 @@ fn a_row_reports_why_it_did_not_send() {
 fn a_minimum_interval_only_slows_a_row() {
     let clock = TestClock::new();
     let slower = EVERY_30_SECONDS.send_interval * 2;
-    let mut sender = CadenceSender::<Probe, _>::with_clock(clock.clone())
-        .with_min_interval(STATUS.message_type, Duration::from_secs(1))
-        .unwrap()
-        .with_min_interval(PING.message_type, slower)
-        .unwrap();
+    let mut sender = CadenceSender::<Probe, _>::with_clock(clock.clone());
     let (send, mut output) = framed_channel(8);
     sender.update(Probe::Status(1)).unwrap();
     sender.update(Probe::Ping(1)).unwrap();
@@ -367,13 +394,13 @@ fn a_minimum_interval_only_slows_a_row() {
     sender.update(Probe::Status(2)).unwrap();
     sender.update(Probe::Ping(2)).unwrap();
     assert_eq!(
-        sender.send_row(STATUS.message_type, &send),
+        sender.send_row_after(STATUS.message_type, &send, Duration::from_secs(1)),
         Ok(RowSend::DeferredUntil(
             start + EVERY_30_SECONDS.send_interval
         ))
     );
     assert_eq!(
-        sender.send_row(PING.message_type, &send),
+        sender.send_row_after(PING.message_type, &send, slower),
         Ok(RowSend::DeferredUntil(start + slower))
     );
 }
@@ -397,7 +424,9 @@ fn ledger_op() -> impl Strategy<Value = LedgerOp> {
     ]
 }
 
-/// An independent bucket that steps one refill interval at a time.
+/// A naive bucket that steps one refill interval at a time, where the ledger
+/// divides. It tracks only the token count; the low-bucket threshold is pinned
+/// by `a_charge_reports_a_low_bucket_below_a_quarter_of_capacity`.
 struct BucketModel {
     cadence: Cadence,
     tokens: u32,
@@ -419,7 +448,7 @@ impl BucketModel {
 proptest! {
     /// The ledger, charged at explicit instants, matches a bucket that steps
     /// one refill interval at a time: refills cap at capacity, pause credit
-    /// exceeds it, and each charge reports exhaustion and low buckets.
+    /// exceeds it, and a charge is admitted exactly when a token remains.
     #[test]
     fn the_ledger_matches_an_interval_stepping_bucket(
         capacity in 1u32..8,
@@ -449,13 +478,11 @@ proptest! {
             bucket.refill(now);
             match op {
                 LedgerOp::Charge { .. } => {
-                    let expected = if bucket.tokens == 0 {
-                        Charged::Exhausted
-                    } else {
+                    let admitted = matches!(ledger.charge(key, cadence, now, false), Charged::Admit { .. });
+                    prop_assert_eq!(admitted, bucket.tokens > 0);
+                    if admitted {
                         bucket.tokens -= 1;
-                        Charged::Admit { low: bucket.tokens < capacity / 4 }
-                    };
-                    prop_assert_eq!(ledger.charge(key, cadence, now), expected);
+                    }
                 }
                 LedgerOp::Pause { paused, .. } => {
                     ledger.credit_pause(key, cadence, paused, now);
@@ -466,10 +493,310 @@ proptest! {
                     }
                 }
             }
-            prop_assert_eq!(
-                ledger.buckets.get(&key).map(|bucket| bucket.tokens),
-                Some(bucket.tokens)
-            );
+            let actual = ledger.buckets.get(&key).expect("the first input created the bucket");
+            actual.assert_invariants(now);
+            prop_assert_eq!(actual.tokens, bucket.tokens);
         }
     }
+}
+
+/// A metered row: 10,000 bytes a second, a 50,000 byte opening allowance and
+/// 20,000 bytes the sender may hold unwritten.
+const METERED_RATE: ByteRate = ByteRate {
+    bytes_per_second: 10_000,
+    opening_allowance: 50_000,
+    sender_allowance: 20_000,
+};
+
+const METERED: MessageRule = MessageRule {
+    name: "metered",
+    message_type: 40,
+    payload: crate::zakura::PayloadLen::between(1, 10_000),
+    role: MessageRole::Metered { rate: METERED_RATE },
+};
+
+/// The stream receive window the metered tests grant.
+const WINDOW: u64 = 30_000;
+
+#[test]
+fn a_byte_bucket_pays_its_depth_then_refills_at_its_rate() {
+    let start = Instant::now();
+    let mut bucket = ByteBucket::sender(METERED_RATE, start);
+    assert!(bucket.try_pay(50_000, start));
+    assert!(!bucket.try_pay(1, start));
+    assert_eq!(bucket.ready_at(1_000, start), Some(start + secs(1) / 10));
+    assert_eq!(bucket.ready_at(50_001, start), None);
+
+    // A tenth of a second earns 1,000 bytes, in ten steps or in one.
+    let mut stepped = bucket.clone();
+    for step in 1..=10 {
+        stepped.refill(start + Duration::from_millis(10 * step));
+    }
+    bucket.refill(start + secs(1) / 10);
+    assert_eq!(bucket.tokens(), 1_000);
+    assert_eq!(stepped.tokens(), 1_000);
+
+    // It refills to its depth and no further.
+    assert!(!bucket.try_pay(50_001, start + secs(60)));
+    assert!(bucket.try_pay(50_000, start + secs(60)));
+}
+
+/// A metered sender pays its connection's bucket before a frame goes, so
+/// two senders on one connection share its allowance, and each keeps at
+/// most one of its frames unwritten.
+#[test]
+fn a_metered_sender_pays_first_and_keeps_one_frame_unwritten() {
+    let start = Instant::now();
+    let bucket = Arc::new(Mutex::new(ByteBucket::sender(METERED_RATE, start)));
+    let (mut first, mut second) = (
+        MeteredSender::new(bucket.clone()),
+        MeteredSender::new(bucket),
+    );
+    assert_eq!(first.ready(30_000, start), MeteredReady::Now);
+    let written = first.pay(30_000, start).expect("the bucket holds it");
+    assert_eq!(first.ready(1, start), MeteredReady::Unwritten);
+    assert!(first.pay(1, start).is_none(), "one frame unwritten at most");
+
+    // The other sender finds what the first left.
+    let at = start + secs(1);
+    assert_eq!(second.ready(30_000, start), MeteredReady::At(at));
+    assert!(second.pay(30_000, start).is_none());
+    assert!(second.pay(30_000, at).is_some());
+
+    // Once the transport writes the first frame, the next may go.
+    drop(written);
+    assert_eq!(first.ready(1, at), MeteredReady::At(at + secs(1) / 10_000));
+}
+
+#[test]
+fn a_metered_row_overruns_only_past_the_receivers_depth() {
+    let (buckets, clock) = buckets();
+    let mut buckets = buckets.with_receive_window(WINDOW);
+    let depth = METERED_RATE.receiver_depth(WINDOW);
+    assert_eq!(depth, 100_000);
+    // Long enough after its epoch, the bucket holds its whole depth.
+    clock.advance(secs(60));
+    for _ in 0..depth / 10_000 {
+        assert_eq!(
+            buckets.charge_frame(LAYOUT, &METERED, 10_000),
+            CadenceCharge::Admit
+        );
+    }
+    assert_eq!(
+        buckets.charge_frame(LAYOUT, &METERED, 1),
+        CadenceCharge::Overrun
+    );
+    // The receiver refills an eighth faster than the sender's rate.
+    clock.advance(secs(1));
+    assert_eq!(
+        buckets.charge_frame(LAYOUT, &METERED, 11_250),
+        CadenceCharge::Admit
+    );
+    assert_eq!(
+        buckets.charge_frame(LAYOUT, &METERED, 1),
+        CadenceCharge::Overrun
+    );
+}
+
+/// A sender that pays its own bucket and keeps at most its sender allowance
+/// plus the stream window unread, through a stall of `stall` that starts at
+/// `stall_at`, after which the receiver reads everything at once. Returns
+/// the bytes the receiver read.
+fn stall_and_resume(stall_at: Duration, stall: Duration, frame: u64) -> u64 {
+    let (receiver, clock) = buckets();
+    // The sender's bucket starts at the receiver's epoch, the earliest a
+    // conformant sender's can.
+    let start = clock.now();
+    let mut receiver = receiver.with_receive_window(WINDOW);
+    let mut sender = ByteBucket::sender(METERED_RATE, start);
+    let limit = u64::from(METERED_RATE.sender_allowance) + WINDOW;
+    let step = Duration::from_millis(10);
+    let mut unread: Vec<u64> = Vec::new();
+    let mut read = 0;
+    let mut at = Duration::ZERO;
+    while at < stall_at + stall + secs(120) {
+        let now = start + at;
+        let buffered: u64 = unread.iter().sum();
+        if buffered + frame <= limit && sender.try_pay(frame, now) {
+            unread.push(frame);
+        }
+        let stalled = at >= stall_at && at < stall_at + stall;
+        if !stalled {
+            for bytes in unread.drain(..) {
+                let charge = receiver.charge_frame(
+                    LAYOUT,
+                    &METERED,
+                    usize::try_from(bytes).expect("test frames fit usize"),
+                );
+                assert_eq!(charge, CadenceCharge::Admit, "at {at:?}");
+                read += bytes;
+            }
+        }
+        at += step;
+        clock.advance(step);
+    }
+    read
+}
+
+#[test]
+fn a_sender_that_stalls_and_resumes_never_overruns_the_receiver() {
+    // Stalls short and long, at the start and later, fill the window and the
+    // sender's buffers and let its bucket refill before the resume. The
+    // short ones end before the receiver's bucket first fills.
+    for (stall_at, stall) in [
+        (secs(0), secs(2)),
+        (secs(1), secs(2)),
+        (secs(0), secs(5)),
+        (secs(3), secs(60)),
+        (secs(30), secs(600)),
+    ] {
+        for frame in [1, 700, 10_000] {
+            assert!(stall_and_resume(stall_at, stall, frame) > 0);
+        }
+    }
+}
+
+proptest! {
+    /// A peer that sends a burst, ends its session and reopens it, twenty
+    /// times, on one connection. The connection's bucket outlives each
+    /// session, so the bytes admitted stay within the opening allowance it
+    /// started with plus the rate times the time elapsed.
+    #[test]
+    fn reopening_sessions_on_one_connection_buys_no_bytes(
+        gaps in proptest::collection::vec(0u64..2_000, 20),
+    ) {
+        let (buckets, clock) = buckets();
+        let mut buckets = buckets.with_receive_window(WINDOW);
+        let mut admitted = 0u64;
+        let mut elapsed = Duration::ZERO;
+        for gap in gaps {
+            // A burst until the bucket refuses it.
+            while buckets.charge_frame(LAYOUT, &METERED, 1_000) == CadenceCharge::Admit {
+                admitted += 1_000;
+            }
+            // The session ends and reopens after `gap` milliseconds.
+            clock.advance(Duration::from_millis(gap));
+            elapsed += Duration::from_millis(gap);
+        }
+        let earned = elapsed.as_millis() * u128::from(METERED_RATE.receiver_bytes_per_second()) / 1_000;
+        prop_assert!(
+            u128::from(admitted) <= u128::from(METERED_RATE.opening_allowance) + earned
+        );
+    }
+}
+
+/// A fresh connection's byte bucket holds the opening allowance, plus what
+/// the time since its epoch earned, up to its depth. So a reconnect buys no
+/// more than the allowance a conformant sender starts with.
+#[test]
+fn a_receivers_byte_bucket_starts_at_the_opening_allowance() {
+    let charge_all = |buckets: &mut CadenceBuckets<TestClock>| {
+        let mut admitted = 0;
+        while buckets.charge_frame(LAYOUT, &METERED, 1_000) == CadenceCharge::Admit {
+            admitted += 1_000;
+        }
+        admitted
+    };
+    // At its epoch: the allowance.
+    let (fresh, _clock) = buckets();
+    let mut fresh = fresh.with_receive_window(WINDOW);
+    assert_eq!(charge_all(&mut fresh), 50_000);
+
+    // First used two seconds after its epoch: the allowance and 22,500 bytes
+    // earned, charged in 1,000 byte frames.
+    let (late, clock) = buckets();
+    let epoch = clock.now();
+    clock.advance(secs(2));
+    let mut late = late.with_receive_window(WINDOW).with_metered_epoch(epoch);
+    assert_eq!(charge_all(&mut late), 72_000);
+
+    // Long after its epoch: no more than its depth.
+    let (old, clock) = buckets();
+    clock.advance(secs(600));
+    let mut old = old.with_receive_window(WINDOW);
+    assert_eq!(charge_all(&mut old), 100_000);
+}
+
+#[test]
+fn a_charge_reports_a_low_bucket_below_a_quarter_of_capacity() {
+    let cadence = Cadence {
+        capacity: 8,
+        refill_interval: secs(15),
+        send_interval: secs(30),
+    };
+    let key = CadenceKey {
+        layout: LAYOUT,
+        message_type: STATUS.message_type,
+    };
+    let now = Instant::now();
+    let mut ledger = CadenceLedger::default();
+    // Tokens left after each charge: 7, 6, 5, 4, 3, 2, 1, 0.
+    for (charge, low) in [false, false, false, false, false, false, true, true]
+        .into_iter()
+        .enumerate()
+    {
+        assert_eq!(
+            ledger.charge(key, cadence, now, false),
+            Charged::Admit { low },
+            "charge {charge}"
+        );
+    }
+    assert_eq!(ledger.charge(key, cadence, now, false), Charged::Exhausted);
+}
+
+#[test]
+fn a_parked_frame_takes_the_next_token_at_its_exact_instant() {
+    let (mut buckets, clock) = buckets();
+    for _ in 0..EVERY_30_SECONDS.capacity {
+        buckets.charge(LAYOUT, &STATUS);
+    }
+    assert_eq!(buckets.charge(LAYOUT, &STATUS), CadenceCharge::Exhausted);
+    // The exhausted charge took nothing.
+    assert_eq!(buckets.tokens(LAYOUT, STATUS.message_type), Some(0));
+    let due = clock.now() + EVERY_30_SECONDS.refill_interval;
+    assert_eq!(buckets.take_parked(LAYOUT, &STATUS), Err(due));
+    clock.advance(EVERY_30_SECONDS.refill_interval - Duration::from_nanos(1));
+    assert_eq!(buckets.take_parked(LAYOUT, &STATUS), Err(due));
+    clock.advance(Duration::from_nanos(1));
+    assert_eq!(buckets.take_parked(LAYOUT, &STATUS), Ok(()));
+    assert_eq!(buckets.tokens(LAYOUT, STATUS.message_type), Some(0));
+    // The next parked frame waits a whole interval more.
+    assert_eq!(
+        buckets.take_parked(LAYOUT, &STATUS),
+        Err(due + EVERY_30_SECONDS.refill_interval)
+    );
+    // A row without a cadence never waits.
+    assert_eq!(buckets.take_parked(LAYOUT, &GET), Ok(()));
+}
+
+/// The production layouts: discovery parks; header sync, block sync and
+/// transaction relay carry unpaced traffic beside their cadence rows.
+#[test]
+fn only_streams_whose_every_row_is_paced_park() {
+    use crate::zakura::{
+        block_sync::BLOCK_SYNC_SERVICE_STREAMS,
+        discovery::wire::RULES as DISCOVERY,
+        header_sync::v9::{CommonMessage, RegtestMessage},
+        regulation::test_family::RULES as TEST_FAMILY,
+        tx_relay::wire::TX_RELAY_STREAMS,
+    };
+
+    assert!(parks_on_exhaustion(DISCOVERY));
+    // Header sync's Status shares its stream with subscription updates and
+    // pages.
+    assert!(!parks_on_exhaustion(&CommonMessage::ROWS));
+    assert!(!parks_on_exhaustion(&RegtestMessage::ROWS));
+    // Block sync's Status shares its stream with GetBlocks and bodies, and
+    // transaction relay's Hello shares its stream with GetTxs.
+    for stream in BLOCK_SYNC_SERVICE_STREAMS.iter().chain(&TX_RELAY_STREAMS) {
+        let rules = stream
+            .messages
+            .expect("every production stream has a table");
+        assert!(!parks_on_exhaustion(rules), "stream {}", stream.kind);
+    }
+    assert!(!parks_on_exhaustion(TEST_FAMILY));
+    assert!(parks_on_exhaustion(&[STATUS, PING, PONG]));
+    // A response whose request is not on the same stream isn't paced there.
+    assert!(!parks_on_exhaustion(&[STATUS, PONG]));
+    assert!(!parks_on_exhaustion(&[STATUS, GET, PART, DONE]));
 }

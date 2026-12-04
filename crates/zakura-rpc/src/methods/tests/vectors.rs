@@ -283,6 +283,34 @@ async fn rpc_getinfo() {
     assert!(rpc_tx_queue_task_result.is_none());
 }
 
+/// `getnetworkinfo` reports the services the node sends in its handshake, such as the pruned hint.
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_getnetworkinfo_reports_configured_local_services() {
+    let _init_guard = zakura_test::init();
+
+    let mempool: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let state: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let read_state: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    let (rpc, _rpc_tx_queue) = mock_rpc(
+        Mainnet,
+        Buffer::new(mempool.clone(), 1),
+        Buffer::new(state.clone(), 1),
+        Buffer::new(read_state.clone(), 1),
+        NoChainTip,
+        rx,
+    );
+
+    let rpc = rpc.with_local_services(PeerServices::NODE_NETWORK | PeerServices::NODE_PRUNED);
+    let network_info = rpc
+        .get_network_info()
+        .await
+        .expect("getnetworkinfo should succeed");
+
+    assert_eq!(network_info.local_services, "0000000002000001");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn rpc_getdeprecationinfo_uses_latest_checkpoint_without_tip() {
     let _init_guard = zakura_test::init();
@@ -558,6 +586,26 @@ async fn get_block_data(
     )
 }
 
+/// Returns the `nsmValueBalance` entry that verbose `getblock` reports for the Mainnet test block
+/// at `height`, with its stored balances and change from [`get_block_data`].
+fn expected_nsm_value_balance(
+    height: usize,
+    block_info: &Option<BlockInfo>,
+    delta: Option<ValueBalance<NegativeAllowed>>,
+) -> Option<GetBlockchainInfoBalance> {
+    block_info.as_ref().map(|d| {
+        GetBlockchainInfoBalance::nsm(
+            &Mainnet,
+            Height(height.try_into().expect("valid u32")),
+            d.value_pools()
+                .nsm_value_balance_amount()
+                .constrain()
+                .expect("the test blocks are before NU7, so their NSM value balance is zero"),
+            delta.map(|delta| delta.nsm_value_balance_amount()),
+        )
+    })
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn rpc_getblock() {
     let _init_guard = zakura_test::init();
@@ -701,6 +749,7 @@ async fn rpc_getblock() {
                 value_pools: block_info
                     .as_ref()
                     .map(|d| GetBlockchainInfoBalance::value_pools(*d.value_pools(), delta)),
+                nsm_value_balance: expected_nsm_value_balance(i, &block_info, delta),
             }))
         );
     }
@@ -756,6 +805,7 @@ async fn rpc_getblock() {
                 chain_supply: block_info
                     .as_ref()
                     .map(|d| GetBlockchainInfoBalance::chain_supply(*d.value_pools())),
+                nsm_value_balance: expected_nsm_value_balance(i, &block_info, delta),
                 value_pools: block_info
                     .map(|d| GetBlockchainInfoBalance::value_pools(*d.value_pools(), delta)),
             }))
@@ -803,6 +853,7 @@ async fn rpc_getblock() {
                 solution,
                 chain_supply,
                 value_pools,
+                nsm_value_balance,
             } = &**obj;
             assert_eq!(hash, &block.hash());
             assert_eq!(confirmations, &((blocks.len() - i) as i64));
@@ -834,6 +885,10 @@ async fn rpc_getblock() {
                 block_info
                     .as_ref()
                     .map(|d| GetBlockchainInfoBalance::chain_supply(*d.value_pools()))
+            );
+            assert_eq!(
+                *nsm_value_balance,
+                expected_nsm_value_balance(i, &block_info, delta)
             );
             assert_eq!(
                 *value_pools,
@@ -902,6 +957,7 @@ async fn rpc_getblock() {
                 solution,
                 chain_supply,
                 value_pools,
+                nsm_value_balance,
             } = &**obj;
             assert_eq!(hash, &block.hash());
             assert_eq!(confirmations, &((blocks.len() - i) as i64));
@@ -933,6 +989,10 @@ async fn rpc_getblock() {
                 block_info
                     .as_ref()
                     .map(|d| GetBlockchainInfoBalance::chain_supply(*d.value_pools()))
+            );
+            assert_eq!(
+                *nsm_value_balance,
+                expected_nsm_value_balance(i, &block_info, delta)
             );
             assert_eq!(
                 *value_pools,
@@ -1011,6 +1071,7 @@ async fn rpc_getblock() {
                 chain_supply: block_info
                     .as_ref()
                     .map(|d| GetBlockchainInfoBalance::chain_supply(*d.value_pools())),
+                nsm_value_balance: expected_nsm_value_balance(i, &block_info, delta),
                 value_pools: block_info
                     .map(|d| GetBlockchainInfoBalance::value_pools(*d.value_pools(), delta)),
             }))
@@ -1068,6 +1129,7 @@ async fn rpc_getblock() {
                 chain_supply: block_info
                     .as_ref()
                     .map(|d| GetBlockchainInfoBalance::chain_supply(*d.value_pools())),
+                nsm_value_balance: expected_nsm_value_balance(i, &block_info, delta),
                 value_pools: block_info
                     .map(|d| GetBlockchainInfoBalance::value_pools(*d.value_pools(), delta)),
             }))
@@ -1082,7 +1144,7 @@ async fn rpc_getblock() {
 }
 
 /// A header read refused for lack of capacity reports a retryable error, not a missing
-/// block. Other state errors keep the `zcashd` missing-block error.
+/// block. A block that is not in the best chain keeps the `zcashd` missing-block error.
 #[tokio::test(flavor = "multi_thread")]
 async fn rpc_getblockheader_reports_read_capacity_refusal_as_retryable() {
     let _init_guard = zakura_test::init();
@@ -1106,7 +1168,9 @@ async fn rpc_getblockheader_reports_read_capacity_refusal_as_retryable() {
             crate::server::error::LegacyCode::OutOfMemory,
         ),
         (
-            BoxError::from("block is missing"),
+            BoxError::from(zakura_state::BlockHeaderNotFound {
+                hash_or_height: Height(1).into(),
+            }),
             crate::server::error::LegacyCode::InvalidParameter,
         ),
     ] {
@@ -1318,9 +1382,9 @@ async fn rpc_getblock_missing_error() {
 
     // Make the mock service respond with no block
     let response_handler = read_state
-        .expect_request(zakura_state::ReadRequest::Block(Height(0).into()))
+        .expect_request(zakura_state::ReadRequest::RawBlock(Height(0).into()))
         .await;
-    response_handler.respond(zakura_state::ReadResponse::Block(None));
+    response_handler.respond(zakura_state::ReadResponse::RawBlock(None));
 
     let block_response = block_future.await.expect("block future should not panic");
     let block_response =
@@ -1509,6 +1573,174 @@ async fn rpc_getblock_serves_pre_activation_empty_trees() {
 
     read_state.expect_no_requests().await;
     assert!(rpc_tx_queue.now_or_never().is_none());
+}
+
+/// Returns block balances with an NSM value balance of `nsm_zat` zatoshis.
+fn block_info_with_nsm(nsm_zat: i64) -> BlockInfo {
+    let mut value_pools = ValueBalance::zero();
+    value_pools.set_nsm_value_balance_amount(Amount::try_from(nsm_zat).expect("valid amount"));
+    BlockInfo::new(value_pools, 0)
+}
+
+/// Calls verbose `getblock` for `block` on Mainnet, with a mock state that reports it at `height`
+/// in the best chain, and the parent and block balances as `prev_block_info` and `block_info`.
+async fn getblock_with_block_info(
+    block: Arc<Block>,
+    height: Height,
+    prev_block_info: Option<BlockInfo>,
+    block_info: BlockInfo,
+) -> BlockObject {
+    let hash = block.hash();
+    let tx_hashes = block
+        .transactions
+        .iter()
+        .map(|transaction| transaction.hash())
+        .collect::<Vec<_>>();
+
+    let mempool: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let state: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let mut read_state: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    let (rpc, _rpc_tx_queue) = mock_rpc(
+        Mainnet,
+        Buffer::new(mempool, 1),
+        Buffer::new(state, 1),
+        Buffer::new(read_state.clone(), 8),
+        NoChainTip,
+        rx,
+    );
+
+    let block_future = tokio::spawn(async move { rpc.get_block(hash.to_string(), Some(1)).await });
+
+    read_state
+        .expect_request(ReadRequest::BlockHeader(hash.into()))
+        .await
+        .respond(ReadResponse::BlockHeader {
+            header: HeaderHandle::Shared(block.header.clone()),
+            hash,
+            height,
+            next_block_hash: None,
+        });
+    read_state
+        .expect_request(ReadRequest::SaplingTree(hash.into()))
+        .await
+        .respond(ReadResponse::SaplingTree(Some(Arc::new(
+            zakura_chain::sapling::tree::NoteCommitmentTree::default(),
+        ))));
+    read_state
+        .expect_request(ReadRequest::Depth(hash))
+        .await
+        .respond(ReadResponse::Depth(Some(0)));
+    read_state
+        .expect_request(ReadRequest::TransactionIdsForBlock(hash.into()))
+        .await
+        .respond(ReadResponse::TransactionIdsForBlock(Some(Arc::from(
+            tx_hashes.into_boxed_slice(),
+        ))));
+    read_state
+        .expect_request(ReadRequest::OrchardTree(hash.into()))
+        .await
+        .respond(ReadResponse::OrchardTree(Some(Arc::new(
+            zakura_chain::orchard::tree::NoteCommitmentTree::default(),
+        ))));
+    if NetworkUpgrade::Nu6_3
+        .activation_height(&Mainnet)
+        .is_some_and(|activation_height| height >= activation_height)
+    {
+        read_state
+            .expect_request(ReadRequest::IronwoodTree(hash.into()))
+            .await
+            .respond(ReadResponse::IronwoodTree(Some(Arc::new(
+                zakura_chain::ironwood::tree::NoteCommitmentTree::default(),
+            ))));
+    }
+    read_state
+        .expect_request(ReadRequest::BlockInfo(
+            block.header.previous_block_hash.into(),
+        ))
+        .await
+        .respond(ReadResponse::BlockInfo(prev_block_info));
+    read_state
+        .expect_request(ReadRequest::BlockInfo(hash.into()))
+        .await
+        .respond(ReadResponse::BlockInfo(Some(block_info)));
+
+    let response = block_future
+        .await
+        .expect("getblock future should not panic")
+        .expect("getblock should succeed");
+    let GetBlockResponse::Object(block_object) = response else {
+        panic!("verbosity 1 returns a block object");
+    };
+    *block_object
+}
+
+/// The NSM value balance is monitored from the block before NU7 activation, also when it is zero.
+#[test]
+fn nsm_value_balance_is_monitored_from_the_block_before_nu7_activation() {
+    let nu7 = NetworkUpgrade::Nu7
+        .activation_height(&Mainnet)
+        .expect("NU7 is scheduled");
+    let monitored = |height: Height| {
+        GetBlockchainInfoBalance::nsm(&Mainnet, height, Amount::zero(), None).monitored()
+    };
+
+    assert!(!monitored((nu7 - 2).expect("valid height")));
+    assert!(monitored((nu7 - 1).expect("valid height")));
+    assert!(monitored(nu7));
+}
+
+/// Verbose `getblock` reports the NSM value balance and the block's change to it, and omits the
+/// change when the parent's balances are missing.
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_getblock_reports_nsm_value_balance_changes() {
+    let _init_guard = zakura_test::init();
+
+    let block: Arc<Block> = zakura_test::vectors::BLOCK_MAINNET_1_BYTES
+        .zcash_deserialize_into()
+        .unwrap();
+    let nu7 = NetworkUpgrade::Nu7
+        .activation_height(&Mainnet)
+        .expect("NU7 is scheduled");
+    let initial = 36_858_445_520;
+
+    // (height, parent NSM, block NSM, expected change), in zatoshis.
+    let cases = [
+        // ZIP 237 sets the balance after the block before NU7 activation to the initial balance.
+        (
+            (nu7 - 1).expect("valid height"),
+            Some(0),
+            initial,
+            Some(initial),
+        ),
+        // The NU7 activation block's change is its own, not the initial balance.
+        (nu7, Some(initial), initial - 12_500_000, Some(-12_500_000)),
+        // A parent missing after a reorg leaves the change unknown.
+        (Height(1), None, 200, None),
+    ];
+
+    for (height, parent_nsm, nsm, change) in cases {
+        let obj = getblock_with_block_info(
+            block.clone(),
+            height,
+            parent_nsm.map(block_info_with_nsm),
+            block_info_with_nsm(nsm),
+        )
+        .await;
+
+        let nsm_balance = obj
+            .nsm_value_balance()
+            .as_ref()
+            .expect("has the NSM balance");
+        assert_eq!(nsm_balance.chain_value_zat().zatoshis(), nsm);
+        assert_eq!(nsm_balance.value_delta_zat().map(|d| d.zatoshis()), change);
+        assert!(obj
+            .value_pools()
+            .as_ref()
+            .expect("has value pools")
+            .iter()
+            .all(|pool| pool.value_delta_zat().is_none() == change.is_none()));
+    }
 }
 
 /// Verbose `getblock` must preserve the typed Orchard-tree error from state.
@@ -2005,6 +2237,220 @@ async fn rpc_z_get_treestate_state_failure_is_misc_error() {
     // The queue tasks must continue to run without errors or panics.
     assert!(rpc_tx_queue.now_or_never().is_none());
     assert!(closed_rpc_tx_queue.now_or_never().is_none());
+}
+
+/// A `getblockheader` for a block that is not in the best chain must return the `zcashd` codes.
+///
+/// The header read returns [`zakura_state::BlockHeaderNotFound`] for this block. The RPC maps
+/// only this error to a not-found code: `-5` for a hash and `-8` for a height.
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_get_block_header_missing_block_is_not_found() {
+    let _init_guard = zakura_test::init();
+
+    let hash = Hash([0x01; 32]);
+    let height = Height(1_000_000);
+
+    let mut mempool: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let mut state: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let mut read_state: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    let (rpc, rpc_tx_queue) = mock_rpc(
+        Mainnet,
+        Buffer::new(mempool.clone(), 1),
+        Buffer::new(state.clone(), 1),
+        Buffer::new(read_state.clone(), 1),
+        NoChainTip,
+        rx,
+    );
+
+    for (parameter, hash_or_height, expected_code) in [
+        (hash.to_string(), HashOrHeight::from(hash), -5),
+        (height.0.to_string(), HashOrHeight::from(height), -8),
+    ] {
+        let header_rpc = rpc.clone();
+        let header_future =
+            tokio::spawn(async move { header_rpc.get_block_header(parameter, Some(true)).await });
+
+        read_state
+            .expect_request(ReadRequest::BlockHeader(hash_or_height))
+            .await
+            .respond_error(Box::new(zakura_state::BlockHeaderNotFound {
+                hash_or_height,
+            }));
+
+        let header_response = header_future
+            .await
+            .expect("block header future should not panic")
+            .expect_err("a missing block must be an error");
+
+        assert_eq!(
+            header_response.code(),
+            ErrorCode::ServerError(expected_code).code()
+        );
+        assert_eq!(header_response.message(), "block height not in best chain");
+    }
+
+    mempool.expect_no_requests().await;
+    state.expect_no_requests().await;
+    read_state.expect_no_requests().await;
+
+    // The queue task must continue to run without errors or panics.
+    assert!(rpc_tx_queue.now_or_never().is_none());
+}
+
+/// A `getblockheader` must not report a failure of the state service as a missing block.
+///
+/// Only [`zakura_state::BlockHeaderNotFound`] tells that the block is missing. All other errors
+/// from the header read are failures of the state service. The RPC returns them as `-1` with
+/// the original message. Thus the client knows that it can try the request again.
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_get_block_header_state_failure_is_misc_error() {
+    let _init_guard = zakura_test::init();
+
+    let height = Height(1_000_000);
+
+    let mut mempool: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let mut state: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let mut read_state: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    let (rpc, rpc_tx_queue) = mock_rpc(
+        Mainnet,
+        Buffer::new(mempool.clone(), 1),
+        Buffer::new(state.clone(), 1),
+        Buffer::new(read_state.clone(), 1),
+        NoChainTip,
+        rx.clone(),
+    );
+
+    // The state service returns an error that is not `BlockHeaderNotFound`.
+    let header_future =
+        tokio::spawn(async move { rpc.get_block_header(height.0.to_string(), Some(true)).await });
+
+    read_state
+        .expect_request(ReadRequest::BlockHeader(height.into()))
+        .await
+        .respond_error(BoxError::from("state read failed"));
+
+    let header_response = header_future
+        .await
+        .expect("block header future should not panic")
+        .expect_err("a failed state read must be an error");
+
+    assert_eq!(header_response.code(), ErrorCode::ServerError(-1).code());
+    assert_eq!(header_response.message(), "state read failed");
+
+    // The buffer worker of the state service is closed, thus the request does not get to the
+    // state service.
+    let closed_read_state: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let (closed_read_state, worker) = Buffer::pair(closed_read_state, 1);
+    drop(worker);
+
+    let (closed_rpc, closed_rpc_tx_queue) = mock_rpc(
+        Mainnet,
+        Buffer::new(mempool.clone(), 1),
+        Buffer::new(state.clone(), 1),
+        closed_read_state,
+        NoChainTip,
+        rx,
+    );
+
+    let header_response = closed_rpc
+        .get_block_header(height.0.to_string(), Some(true))
+        .await
+        .expect_err("a closed state service must be an error");
+
+    assert_eq!(header_response.code(), ErrorCode::ServerError(-1).code());
+    assert_eq!(
+        header_response.message(),
+        "buffer's worker closed unexpectedly"
+    );
+
+    mempool.expect_no_requests().await;
+    state.expect_no_requests().await;
+    read_state.expect_no_requests().await;
+
+    // The queue tasks must continue to run without errors or panics.
+    assert!(rpc_tx_queue.now_or_never().is_none());
+    assert!(closed_rpc_tx_queue.now_or_never().is_none());
+}
+
+/// A `getblock` must not report a failure of the state service as a missing block.
+///
+/// With verbosity 1 or 2, `getblock` reads the header through `getblockheader`. Thus a state
+/// error that is not [`zakura_state::BlockHeaderNotFound`] must give `-1` with the original
+/// message, and a missing block must give `-5` for a hash.
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_get_block_state_failure_is_misc_error() {
+    let _init_guard = zakura_test::init();
+
+    let hash = Hash([0x01; 32]);
+
+    let mut mempool: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let mut state: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let mut read_state: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    let (rpc, rpc_tx_queue) = mock_rpc(
+        Mainnet,
+        Buffer::new(mempool.clone(), 1),
+        Buffer::new(state.clone(), 1),
+        Buffer::new(read_state.clone(), 1),
+        NoChainTip,
+        rx,
+    );
+
+    for verbosity in [1, 2] {
+        // The state service returns an error that is not `BlockHeaderNotFound`.
+        let block_rpc = rpc.clone();
+        let block_future =
+            tokio::spawn(
+                async move { block_rpc.get_block(hash.to_string(), Some(verbosity)).await },
+            );
+
+        read_state
+            .expect_request(ReadRequest::BlockHeader(hash.into()))
+            .await
+            .respond_error(BoxError::from("state read failed"));
+
+        let block_response = block_future
+            .await
+            .expect("block future should not panic")
+            .expect_err("a failed state read must be an error");
+
+        assert_eq!(block_response.code(), ErrorCode::ServerError(-1).code());
+        assert_eq!(block_response.message(), "state read failed");
+
+        // The state service returns `BlockHeaderNotFound`.
+        let block_rpc = rpc.clone();
+        let block_future =
+            tokio::spawn(
+                async move { block_rpc.get_block(hash.to_string(), Some(verbosity)).await },
+            );
+
+        read_state
+            .expect_request(ReadRequest::BlockHeader(hash.into()))
+            .await
+            .respond_error(Box::new(zakura_state::BlockHeaderNotFound {
+                hash_or_height: hash.into(),
+            }));
+
+        let block_response = block_future
+            .await
+            .expect("block future should not panic")
+            .expect_err("a missing block must be an error");
+
+        assert_eq!(block_response.code(), ErrorCode::ServerError(-5).code());
+        assert_eq!(block_response.message(), "block height not in best chain");
+    }
+
+    mempool.expect_no_requests().await;
+    state.expect_no_requests().await;
+    read_state.expect_no_requests().await;
+
+    // The queue task must continue to run without errors or panics.
+    assert!(rpc_tx_queue.now_or_never().is_none());
 }
 
 /// A `z_getsubtreesbyindex` inside a fast-synced node's absent band must fail loudly.
@@ -3454,9 +3900,9 @@ async fn zip234_mining_rpcs_include_the_reissuance_bonus() {
 
     const BALANCE: i64 = 400_000_000;
 
-    // Compute the fixed NU7 ceiling payout independently of the production helper.
+    // Compute the Regtest NU7 ceiling payout independently of the production helper.
     let bonus = |balance: i64| {
-        i64::try_from((i128::from(balance.max(0)) * 1_375 + 9_999_999_999) / 10_000_000_000)
+        i64::try_from((i128::from(balance.max(0)) * 8_022_777 + 9_999_999_999) / 10_000_000_000)
             .expect("the bonus fits in i64")
     };
 
@@ -3571,6 +4017,9 @@ async fn zip234_mining_rpcs_include_the_reissuance_bonus() {
                     miner_memo: None,
                     internal_miner: true,
                     optimistic_block_inventory: true,
+                    miner_mesh: false,
+                    miner_mesh_gateways: Vec::new(),
+                    miner_mesh_template_nodes: Vec::new(),
                 },
                 Default::default(),
                 "0.0.1",
@@ -3776,6 +4225,174 @@ async fn long_poll_from_old_tip_does_not_wait_for_mempool() {
     );
     assert_eq!(new_template.submit_old, Some(false));
     drop(mempool_tip);
+}
+
+/// The `mining_template` trace records each returned template and each new tip a request sees,
+/// under that request's ID.
+#[tokio::test]
+async fn template_trace_records_the_tip_to_template_path() {
+    let _init_guard = zakura_test::init();
+    let old_tip = Hash([1; 32]);
+    let new_tip = Hash([2; 32]);
+    let old_height = NetworkUpgrade::Nu5.activation_height(&Mainnet).unwrap();
+    let new_height = old_height.next().unwrap();
+
+    let (tip, tip_sender) = MockChainTip::new();
+    tip_sender.send_best_tip_height(old_height);
+    tip_sender.send_best_tip_hash(old_tip);
+    tip_sender.send_estimated_distance_to_network_chain_tip(Some(0));
+    tip_sender.send_best_tip_block_time(chrono::Utc::now());
+    let mut sync = MockSyncStatus::default();
+    sync.set_is_close_to_tip(true);
+
+    // The mempool stays at the old tip, and counts its requests.
+    let (mempool_calls, mut calls) = tokio::sync::watch::channel(0);
+    let mempool = tower::service_fn(move |_| {
+        mempool_calls.send_modify(|calls| *calls += 1);
+        async move {
+            Ok::<_, BoxError>(mempool::Response::FullTransactions {
+                transactions: vec![],
+                transaction_dependencies: Default::default(),
+                last_seen_tip_hash: old_tip,
+            })
+        }
+    });
+    let old_chain_info = GetBlockTemplateChainInfo {
+        value_pools: Default::default(),
+        expected_difficulty: CompactDifficulty::from(ExpandedDifficulty::from(U256::one())),
+        tip_height: old_height,
+        tip_hash: old_tip,
+        cur_time: 1654008617.into(),
+        min_time: 1654008606.into(),
+        max_time: 1654008728.into(),
+        chain_history_root: fake_history_tree(&Mainnet).hash(),
+    };
+    let (chain_info, chain_info_rx) = tokio::sync::watch::channel(old_chain_info);
+    let read_state = tower::service_fn(move |request| {
+        let chain_info = chain_info_rx.borrow().clone();
+        async move {
+            Ok::<_, BoxError>(match request {
+                ReadRequest::ChainInfo => ReadResponse::ChainInfo(chain_info),
+                other => unreachable!("unexpected read request: {other:?}"),
+            })
+        }
+    });
+    let state: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    // Background preparation is not under test: answer it without rejecting the template.
+    let verifier = tower::service_fn(|_| async {
+        Err::<Hash, BoxError>("verifier unavailable in this test".into())
+    });
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    let (rpc, _queue) = TestRpcImpl::new_for_tests(
+        Mainnet,
+        mining::Config {
+            miner_address: Some(ZcashAddress::from_transparent_p2pkh(
+                NetworkType::Main,
+                [0x7e; 20],
+            )),
+            ..Default::default()
+        },
+        false,
+        "0.0.1",
+        "template trace test",
+        Buffer::new(mempool, 1),
+        Buffer::new(state, 1),
+        Buffer::new(read_state, 1),
+        Buffer::new(verifier, 1),
+        sync,
+        tip,
+        MockAddressBookPeers::default(),
+        rx,
+        None,
+    );
+    let (trace_tx, mut trace_rx) = tokio::sync::mpsc::channel(16);
+    let rpc = rpc.with_template_trace(zakura_jsonl_trace::JsonlEventEmitter::new(
+        zakura_jsonl_trace::JsonlTracer::new(trace_tx),
+        "test",
+    ));
+    let long_poll_params = |template: &BlockTemplateResponse| {
+        Some(GetBlockTemplateParameters::new(
+            GetBlockTemplateRequestMode::Template,
+            None,
+            vec![],
+            Some(template.long_poll_id),
+            None,
+        ))
+    };
+
+    let initial = rpc
+        .get_block_template(None)
+        .await
+        .unwrap()
+        .try_into_template()
+        .unwrap();
+
+    // A long poll waits on the old tip until a block lands.
+    let long_poll = tokio::spawn({
+        let rpc = rpc.clone();
+        let params = long_poll_params(&initial);
+        async move { rpc.get_block_template(params).await }
+    });
+    tokio::time::timeout(Duration::from_secs(1), calls.wait_for(|calls| *calls >= 2))
+        .await
+        .expect("the long poll fetches the mempool before it waits")
+        .unwrap();
+    chain_info.send_modify(|info| {
+        info.tip_height = new_height;
+        info.tip_hash = new_tip;
+    });
+    tip_sender.send_best_tip_height(new_height);
+    tip_sender.send_best_tip_hash(new_tip);
+    let woken = tokio::time::timeout(Duration::from_secs(2), long_poll)
+        .await
+        .expect("the new tip wakes the long poll")
+        .unwrap()
+        .unwrap()
+        .try_into_template()
+        .unwrap();
+
+    // A long poll that names the old tip answers at once.
+    let stale = rpc
+        .get_block_template(long_poll_params(&initial))
+        .await
+        .unwrap()
+        .try_into_template()
+        .unwrap();
+
+    let mut rows = Vec::new();
+    while let Ok(written) = trace_rx.try_recv() {
+        assert_eq!(written.file_name, "mining_template.jsonl");
+        let row: serde_json::Value =
+            serde_json::from_slice(&written.line).expect("each trace row is JSON");
+        rows.push(row);
+    }
+    assert_eq!(rows.len(), 5, "{rows:#?}");
+
+    let full = &rows[0];
+    assert_eq!(full["event"], "gbt_full_returned");
+    assert_eq!(full["tip_hash"], old_tip.to_string());
+    assert_eq!(full["work_id"], initial.work_id.as_str());
+    assert_eq!(full["tx_count"], 0);
+    assert_eq!(full["wait_reason"], "immediate");
+    for field in ["selection_us", "permit_wait_us", "build_us", "total_us"] {
+        assert!(full[field].is_u64(), "{field}: {full}");
+    }
+
+    for (rows, template) in [(&rows[1..3], &woken), (&rows[3..5], &stale)] {
+        let (woke, empty) = (&rows[0], &rows[1]);
+        assert_eq!(woke["event"], "gbt_tip_woke");
+        assert_eq!(woke["tip_height"], new_height.0);
+        assert_eq!(woke["tip_hash"], new_tip.to_string());
+        assert_eq!(empty["event"], "gbt_empty_returned");
+        assert_eq!(empty["request_id"], woke["request_id"]);
+        assert_ne!(empty["request_id"], full["request_id"]);
+        assert_eq!(empty["tip_hash"], new_tip.to_string());
+        assert_eq!(empty["work_id"], template.work_id.as_str());
+        assert!(empty["permit_wait_us"].is_u64(), "{empty}");
+        assert!(empty["build_us"].is_u64(), "{empty}");
+        assert!(template.transactions.is_empty());
+    }
+    assert_ne!(rows[1]["request_id"], rows[3]["request_id"]);
 }
 
 #[tokio::test]
@@ -3991,6 +4608,9 @@ async fn gbt_with(net: Network, addr: ZcashAddress) {
         miner_memo: None,
         internal_miner: true,
         optimistic_block_inventory: true,
+        miner_mesh: false,
+        miner_mesh_gateways: Vec::new(),
+        miner_mesh_template_nodes: Vec::new(),
     };
 
     // nu5 block height
@@ -4735,9 +5355,17 @@ async fn rpc_client_proposal_can_submit_solution() {
         "the event carries the submitted block's size"
     );
     assert_eq!(submission_method, MinedBlockSubmission::CompactHeader);
-    assert_eq!(
-        pending_blocks.get(candidate_hash).map(|block| block.hash()),
-        Some(candidate_hash),
+    let served = pending_blocks
+        .get_for_peer(candidate_hash)
+        .expect("state admitted this body for early relay");
+    assert_eq!(served.hash(), candidate_hash);
+    let permit = served
+        .pending_send
+        .expect("pending writes remain revocable");
+    assert_eq!(permit, pending.send_permit());
+    assert!(
+        permit.attempt_checksum().is_none(),
+        "the admitted body can use its shared checksum"
     );
     assert!(pending.is_valid());
 
@@ -4753,6 +5381,92 @@ async fn rpc_client_proposal_can_submit_solution() {
     );
 }
 
+/// Disabling optimistic relay keeps admitted ordinary submissions out of temporary serving,
+/// while preserving verification, response mapping, and reservation cleanup on either outcome.
+#[tokio::test(start_paused = true)]
+async fn ordinary_submission_without_optimistic_relay_still_validates_and_releases_capacity() {
+    let _init_guard = zakura_test::init();
+    let candidate: Arc<Block> = zakura_test::vectors::BLOCK_MAINNET_GENESIS_BYTES
+        .zcash_deserialize_into()
+        .unwrap();
+    let mut verifier: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let channel = types::submit_block::EarlyMinedBlockChannel::new();
+    let sender = channel.sender();
+    let mut events = channel.receiver();
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    let (rpc, queue) = TestRpcImpl::new_for_tests(
+        Mainnet,
+        crate::config::mining::Config {
+            optimistic_block_inventory: false,
+            ..Default::default()
+        },
+        false,
+        "0.0.1",
+        "disabled early relay test",
+        MockService::build().for_unit_tests(),
+        MockService::build().for_unit_tests(),
+        MockService::build().for_unit_tests(),
+        verifier.clone(),
+        MockSyncStatus::default(),
+        NoChainTip,
+        MockAddressBookPeers::default(),
+        rx,
+        Some(sender),
+    );
+    for accepted in [false, true] {
+        let submission = tokio::spawn({
+            let rpc = rpc.clone();
+            let candidate = candidate.clone();
+            async move {
+                rpc.run_mined_block_lifecycle(
+                    candidate,
+                    std::time::Instant::now(),
+                    MinedBlockSubmission::FullBlock,
+                    None,
+                )
+                .await
+            }
+        });
+        let response = verifier
+            .expect_request_that(|request| {
+                matches!(request, zakura_consensus::Request::CommitMined { .. })
+            })
+            .await;
+        let zakura_consensus::Request::CommitMined { admission, .. } = response.request() else {
+            unreachable!("the matcher requires normal mined verification")
+        };
+        admission.authorize_optimistic_relay();
+        admission.admit_for_test();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), events.recv())
+                .await
+                .is_err(),
+            "authorization and admission cannot bypass the disabled relay setting"
+        );
+        assert!(rpc.gbt.pending_blocks().get(candidate.hash()).is_none());
+        assert!(
+            !submission.is_finished(),
+            "ordinary submission still waits for verification"
+        );
+        if accepted {
+            response.respond(candidate.hash());
+        } else {
+            response.respond_error("contextual verification rejected the block".into());
+        }
+        assert_eq!(
+            submission.await.unwrap().unwrap(),
+            if accepted {
+                SubmitBlockResponse::Accepted
+            } else {
+                SubmitBlockErrorResponse::Rejected.into()
+            }
+        );
+        assert!(rpc.gbt.pending_blocks().get(candidate.hash()).is_none());
+        assert!(events.try_recv().is_err());
+    }
+    queue.abort();
+}
+
 /// A verifier that completes in the same poll as admission must never advertise a pending body.
 #[tokio::test]
 async fn completed_mined_verification_precedes_admission() {
@@ -4760,7 +5474,7 @@ async fn completed_mined_verification_precedes_admission() {
     let candidate: Arc<Block> = zakura_test::vectors::BLOCK_MAINNET_GENESIS_BYTES
         .zcash_deserialize_into()
         .expect("the genesis block is valid");
-    for committed in [true, false] {
+    for (trusted, committed) in [(false, true), (false, false), (true, true), (true, false)] {
         let verifier = tower::service_fn(move |request: zakura_consensus::Request| async move {
             let zakura_consensus::Request::CommitMined {
                 block, admission, ..
@@ -4773,7 +5487,10 @@ async fn completed_mined_verification_precedes_admission() {
             if committed {
                 Ok::<_, BoxError>(block.hash())
             } else {
-                Err("contextual verification rejected the block".into())
+                Err(RouterError::from(zakura_consensus::VerifyBlockError::from(
+                    zakura_consensus::BlockError::DuplicateTransaction,
+                ))
+                .into())
             }
         });
         let channel = types::submit_block::EarlyMinedBlockChannel::new();
@@ -4796,14 +5513,22 @@ async fn completed_mined_verification_precedes_admission() {
             rx,
             Some(sender),
         );
-        let result = rpc
-            .run_mined_block_lifecycle(
+        let result = if trusted {
+            rpc.submit_trusted_block(&candidate.zcash_serialize_to_vec().unwrap())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("the fixture is structurally valid and capacity is available")
+                })
+        } else {
+            rpc.run_mined_block_lifecycle(
                 candidate.clone(),
                 std::time::Instant::now(),
                 MinedBlockSubmission::CompactHeader,
+                None,
             )
             .await
-            .expect("the RPC returns its verification response");
+            .expect("the RPC returns its verification response")
+        };
         if committed {
             assert_eq!(result, SubmitBlockResponse::Accepted);
         } else {
@@ -5125,6 +5850,9 @@ async fn rpc_getdifficulty() {
         miner_memo: None,
         internal_miner: true,
         optimistic_block_inventory: true,
+        miner_mesh: false,
+        miner_mesh_gateways: Vec::new(),
+        miner_mesh_template_nodes: Vec::new(),
     };
 
     // nu5 block height
@@ -5703,6 +6431,7 @@ fn speculative_test_template(parent: Hash) -> BlockTemplateResponse {
         long_poll_id,
         vec![],
         None,
+        None,
     )
     .expect("the test template is valid")
 }
@@ -5758,6 +6487,7 @@ async fn prepared_server_template_registers_its_rpc_work_id() {
         cache
             .resolve(template.work_id(), *candidate.header)
             .expect("successful preparation registers the RPC alias")
+            .block
             .as_ref(),
         &candidate
     );

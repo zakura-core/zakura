@@ -10,11 +10,17 @@ use std::{
 
 use bytes::Bytes;
 use quinn_proto::{ConnectionError, ConnectionStats, StreamId, VarInt};
-use zakura_rt::sync::{oneshot, Mutex, PoisonError};
+use zakura_rt::{
+    sync::{oneshot, Mutex, PoisonError},
+    time::Instant,
+};
 
 use crate::{
-    driver::{ConnCmd, ConnRef},
-    key::NodeId,
+    composite::COMPOSITE_KEY_TAGS,
+    credential::NodeCredential,
+    driver::{ConnCmd, ConnRef, ConnShared},
+    key::{NodeId, NodeKey},
+    key_list::NodeKeyList,
     stream::{RecvStream, SendStream},
 };
 
@@ -128,7 +134,8 @@ pub struct ConnLimits {
     /// what this node has read.
     pub receive_window: Option<u64>,
     /// Connection-level send window: unacknowledged stream bytes this node
-    /// keeps in flight and buffered.
+    /// keeps in flight and buffered. With `unsent_low_watermark_bytes` set,
+    /// it caps the gated window (CTRL-42).
     pub send_window: Option<u64>,
     /// Bidirectional streams the peer may have open at once.
     pub max_bidi_streams: Option<u32>,
@@ -190,6 +197,14 @@ pub struct ConnLoad {
     pub frame_rx: quinn_proto::FrameStats,
     /// Sends that failed with an error other than `WouldBlock`.
     pub send_errors: u64,
+    /// Minimum RTT observed on the current path, if any ACK has arrived.
+    pub min_rtt: Option<Duration>,
+    /// Windowed-max stream receive rate in bytes/sec from this peer, if measured.
+    pub rate_in: Option<u64>,
+    /// Windowed-max outbound delivery rate in bytes/sec to this peer, if measured.
+    pub rate_out: Option<u64>,
+    /// Smoothed round-trip time, which [`RttReader`] reads.
+    pub(crate) rtt: Duration,
 }
 
 /// The longest a [`ConnLoad`] snapshot lags while the connection is active.
@@ -211,7 +226,39 @@ impl ConnLoad {
             udp_rx: quinn_proto::UdpStats::default(),
             frame_rx: quinn_proto::FrameStats::default(),
             send_errors: 0,
+            min_rtt: None,
+            rate_in: None,
+            rate_out: None,
+            rtt: Duration::ZERO,
         }
+    }
+
+    /// A load that reports only a path estimate, for other crates' tests.
+    #[cfg(any(test, zakura_sim, feature = "test-support"))]
+    pub fn with_path(min_rtt: Duration, rate_in: u64, rate_out: u64) -> Self {
+        Self {
+            min_rtt: Some(min_rtt),
+            rate_in: Some(rate_in),
+            rate_out: Some(rate_out),
+            ..Self::new(SocketAddr::from(([127, 0, 0, 1], 0)))
+        }
+    }
+}
+
+/// Reads one connection's smoothed round-trip time from its latest
+/// [`ConnLoad`] without keeping the connection open, so a service can hold
+/// it for as long as its session runs.
+#[derive(Clone, Debug)]
+pub struct RttReader(zakura_rt::sync::Weak<ConnShared>);
+
+impl RttReader {
+    /// The smoothed round-trip time in the connection's latest snapshot,
+    /// which lags by at most [`LOAD_INTERVAL`] while the connection is
+    /// active. `None` once the connection is gone.
+    pub fn rtt(&self) -> Option<Duration> {
+        let shared = self.0.upgrade()?;
+        let rtt = shared.load.borrow().rtt;
+        Some(rtt)
     }
 }
 
@@ -255,16 +302,25 @@ impl Hooks {
 #[derive(Clone)]
 pub struct Conn {
     inner: ConnRef,
-    remote_id: NodeId,
+    /// The credential the peer proved in TLS. The verifier accepted it only
+    /// with an Ed25519 key (TLS-4).
+    remote: Arc<NodeCredential>,
+    /// The node ID this endpoint dialed. `None` on an accepted connection.
+    dialed_id: Option<NodeId>,
     admitted_addr: SocketAddr,
+    admitted_at: Instant,
+    source_validated: bool,
     alpn: Arc<[u8]>,
 }
 
 impl fmt::Debug for Conn {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Conn")
-            .field("remote_id", &self.remote_id)
+            .field("remote_id", &self.remote_id())
+            .field("dialed_id", &self.dialed_id)
             .field("admitted_addr", &self.admitted_addr)
+            .field("admitted_at", &self.admitted_at)
+            .field("source_validated", &self.source_validated)
             .field("alpn", &String::from_utf8_lossy(&self.alpn))
             .finish()
     }
@@ -273,21 +329,74 @@ impl fmt::Debug for Conn {
 impl Conn {
     pub(crate) fn new(
         inner: ConnRef,
-        remote_id: NodeId,
+        remote: Arc<NodeCredential>,
+        dialed_id: Option<NodeId>,
         admitted_addr: SocketAddr,
+        admitted_at: Instant,
+        source_validated: bool,
         alpn: Vec<u8>,
     ) -> Self {
         Self {
             inner,
-            remote_id,
+            remote,
+            dialed_id,
             admitted_addr,
+            admitted_at,
+            source_validated,
             alpn: alpn.into(),
         }
     }
 
-    /// The peer's node ID, proven by the TLS handshake (TLS-8).
+    /// The peer's node ID, derived from the credential it proved in the TLS
+    /// handshake (TLS-8).
+    ///
+    /// On a dial this can differ from [`Self::dialed_id`]: the peer has
+    /// added keys since the dialer learned its ID, and this is its ID now.
     pub fn remote_id(&self) -> NodeId {
-        self.remote_id
+        self.remote.node_id()
+    }
+
+    /// The node ID this endpoint dialed to open the connection, which the
+    /// peer proved it also answers to (TLS-7). `None` on a connection this
+    /// endpoint accepted.
+    pub fn dialed_id(&self) -> Option<NodeId> {
+        self.dialed_id
+    }
+
+    /// The earlier node IDs this handshake proves for the peer (TLS-7):
+    /// each ID, other than [`Self::remote_id`], that names a prefix of the
+    /// peer's key list which includes the keys the handshake was signed
+    /// with, held in full. At most [`crate::MAX_EARLIER_NODE_IDS`], shortest
+    /// list first.
+    ///
+    /// Every ID the peer had before it added keys is among them, as long as
+    /// it still signs with the keys that ID names. A peer adds keys only at
+    /// the end of its list (ID-8), so these are exactly those IDs, and only
+    /// the holder of the signing keys can prove any of them. The peer is the
+    /// node each of these IDs names, on a connection it opened as much as on
+    /// one it accepted. On a dial, the dialed ID is [`Self::remote_id`] or
+    /// one of these. An ID that the peer's key list only hashes to proves
+    /// nothing: it is listed only when the peer signed with the keys it
+    /// names.
+    pub fn remote_earlier_ids(&self) -> Vec<NodeId> {
+        let current = self.remote_id();
+        self.remote
+            .proven_ids(&COMPOSITE_KEY_TAGS)
+            .filter(|id| *id != current)
+            .collect()
+    }
+
+    /// The key list the peer proved in the TLS handshake: the list its node
+    /// ID is the hash of (TLS-8).
+    pub fn remote_key_list(&self) -> &NodeKeyList {
+        self.remote.key_list()
+    }
+
+    /// The Ed25519 key the peer proved in the TLS handshake (TLS-8).
+    pub fn remote_key(&self) -> NodeKey {
+        self.remote
+            .ed25519()
+            .expect("the TLS verifiers accept only a credential with an Ed25519 key")
     }
 
     /// The IP admitted at accept or dial time. It never changes (PATH-4).
@@ -298,6 +407,22 @@ impl Conn {
     /// The socket address admitted at accept or dial time.
     pub fn admitted_addr(&self) -> SocketAddr {
         self.admitted_addr
+    }
+
+    /// When the endpoint admitted the attempt: its `Accept` for an inbound
+    /// connection, and the start of the winning attempt for an outbound one.
+    /// An acceptor measures a whole-handshake deadline from here.
+    pub fn admitted_at(&self) -> Instant {
+        self.admitted_at
+    }
+
+    /// Whether the source address was validated before TLS started: by a
+    /// Retry token for an inbound connection ([`IncomingInfo::validated`]),
+    /// and always for an outbound one, whose address this node dialed.
+    ///
+    /// [`IncomingInfo::validated`]: crate::IncomingInfo::validated
+    pub fn source_validated(&self) -> bool {
+        self.source_validated
     }
 
     /// The negotiated ALPN.
@@ -361,6 +486,37 @@ impl Conn {
         *self.inner.shared.load.borrow()
     }
 
+    /// Returns a cloneable watch receiver for [`ConnLoad`] snapshots
+    /// (`min_rtt`, `rate_in`, `rate_out`, updated every [`LOAD_INTERVAL`])
+    /// without keeping the connection open.
+    pub fn subscribe_load(&self) -> zakura_rt::sync::watch::Receiver<ConnLoad> {
+        self.inner.shared.load.subscribe()
+    }
+
+    /// A reader of this connection's smoothed round-trip time that does not
+    /// hold the connection open.
+    pub fn rtt_reader(&self) -> RttReader {
+        RttReader(zakura_rt::sync::downgrade(&self.inner.shared))
+    }
+
+    /// A probe that reads [`Self::load`]'s snapshot without holding the
+    /// connection open, for the simulator's transport taps.
+    #[cfg(zakura_sim)]
+    pub fn load_probe(&self) -> crate::LoadProbe {
+        crate::LoadProbe::of(&self.inner.shared)
+    }
+
+    /// Observes the release of this connection's admission slot after shutdown drain.
+    #[cfg(zakura_sim)]
+    pub fn slot_probe(&self) -> crate::SlotProbe {
+        self.inner
+            .shared
+            .slot_release
+            .get()
+            .expect("the endpoint installs the slot probe before spawning the connection")
+            .clone()
+    }
+
     /// Changes this connection's runtime limits (API-9). Returns the close
     /// reason if the connection has closed.
     pub fn set_limits(&self, limits: ConnLimits) -> Result<(), ConnectionError> {
@@ -378,6 +534,19 @@ impl Conn {
     /// A process-unique ID for this connection.
     pub fn stable_id(&self) -> usize {
         self.inner.shared.stable_id
+    }
+
+    /// An ID both ends of this connection derive from its TLS handshake, so
+    /// a test or the simulator can join what each end saw of it. Another
+    /// handshake gives another ID.
+    #[cfg(any(test, zakura_sim, feature = "test-support"))]
+    pub fn shared_id(&self) -> [u8; 16] {
+        *self
+            .inner
+            .shared
+            .shared_id
+            .get()
+            .expect("a Conn exists only once its handshake completed, which sets the ID")
     }
 
     async fn request(

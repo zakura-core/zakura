@@ -138,7 +138,6 @@ fn limits(shares: &ReactorShares, peers: usize) -> TransportLimits {
             receive: 2 * shares.other.receive,
             output: 2 * shares.other.output,
         },
-        compat_exchange_bytes: 0,
         send_window: u64::from(DEFAULT_ZAKURA_RECEIVE_WINDOW),
         max_connections: peers,
         max_pending_handshakes: 1,

@@ -20,14 +20,19 @@
 //! and no subscription ends because a lease expired. Each page after the first
 //! acquires with the last header sent as its only locator. State's
 //! continuation index answers that without a new ancestry walk only while the
-//! lease target stays the same. On the path, the target is the initial target.
+//! lease target stays the same. State keeps an index for each subscription a
+//! session may hold, so subscriptions that take turns don't displace each
+//! other's. On the path, the target is the initial target.
 //! After it, a run of pages pins the tip of [`Port::selected_chain`] it started
 //! toward and keeps leasing toward that tip until it reaches it, so a tip that
 //! moves every page still costs one walk per run, not one per page. Whether
 //! the selected chain still contains a header comes from
 //! [`Port::selected_chain_contains`], which walks nothing and takes no lease.
 //! Local failures wait for an update, a selected-chain change, or a capacity
-//! release, never for a timer.
+//! release, never for a timer. The one timer is the walk meter's: while it
+//! owes a token, no page job starts. An `Open`'s first job spends a token as
+//! it starts, and a later job spends one after leases that walked more
+//! retained headers than its page carries, as [`OPEN_WALKS`] describes.
 //!
 //! [`PublisherState`] holds the subscription policy, which runs without a
 //! runtime and holds only values. This module holds the resources: the lock,
@@ -55,6 +60,8 @@ use std::{
 
 use futures::FutureExt;
 use thiserror::Error;
+
+use crate::zakura::CloseRow;
 use zakura_chain::block;
 use zakura_header_chain::{
     BranchId, EngineSnapshot, Frontier, HeaderGeneration, HeaderWorkAuthority, SourceId,
@@ -67,6 +74,7 @@ use zakura_node_services::task::spawn_erased_named;
 use zakura_rt::{
     sync::{mpsc, watch, CancellationToken, Mutex, MutexGuard, Notify, PoisonError},
     task::JoinHandle,
+    time::Instant,
 };
 
 use super::{
@@ -80,7 +88,7 @@ use crate::zakura::{
     },
     regulation::{
         Applied, ExecutionSlots, PublicationReporter, PublicationSlots, Push, PushPermit, PushSend,
-        SlotId, SubscriptionFault, SubscriptionLimits, TerminalPermit,
+        SharedBucket, SlotId, SubscriptionFault, SubscriptionLimits, TerminalPermit,
     },
     transport::sim_chain,
     wire_codec::encode_frame,
@@ -88,24 +96,28 @@ use crate::zakura::{
 };
 
 #[cfg(any(test, feature = "p2p-fuzz"))]
-mod model;
+mod machine;
 mod state;
 
+#[cfg(any(test, zakura_sim))]
+use super::super::observe::{PublicationChange, PublisherSite};
+#[cfg(any(test, zakura_sim))]
+use crate::zakura::regulation::ServeInUse;
 #[cfg(any(test, feature = "p2p-fuzz"))]
-pub use model::{
+pub use machine::{
     trace_header_publisher_bytes, HeaderPublisherHistory, HeaderPublisherStep,
     HeaderPublisherSubscriptionView, HeaderPublisherView,
 };
-pub(crate) use state::is_legal;
+pub(crate) use state::{is_legal, OPEN_WALKS};
 use state::{
     on_empty_page, on_following_check, on_lease_acquired, on_lease_refused, on_probe,
     reaches_target, recheck, CapacityWait, Exit, Job, JobKey, LeaseRefused, Output, Page,
     PublisherState, Recheck, Stall,
 };
 
-#[cfg(test)]
+#[cfg(all(test, not(zakura_sim)))]
 mod tests;
-#[cfg(test)]
+#[cfg(all(test, not(zakura_sim)))]
 pub(crate) use tests::FakePort;
 
 /// Lease attempts one page makes before it waits for a wake.
@@ -147,6 +159,17 @@ pub(crate) enum PublisherFault {
     UnadvertisedSchema,
 }
 
+impl PublisherFault {
+    /// The close-spec row this fault breaks.
+    pub(crate) fn close_row(self) -> CloseRow {
+        match self {
+            Self::Subscription(fault) => fault.close_row(),
+            Self::ChangedFields => CloseRow::HSYNC_CLOSE_31,
+            Self::UnadvertisedSchema => CloseRow::HSYNC_CLOSE_32,
+        }
+    }
+}
+
 /// One session's publisher: the handle the session reader applies updates
 /// through.
 #[derive(Debug)]
@@ -163,6 +186,10 @@ struct PublisherOwner {
     slots: PublicationSlots,
     waits: CapacityWaits,
     reporter: PublicationReporter<u64>,
+    /// Where the owner reports its ledger's transitions and its containers,
+    /// in test and simulator builds.
+    #[cfg(any(test, zakura_sim))]
+    life: Option<super::CreditTap>,
 }
 
 impl PublisherOwner {
@@ -175,14 +202,31 @@ impl PublisherOwner {
             slots: PublicationSlots::new(&limits),
             waits: CapacityWaits::default(),
             reporter: PublicationReporter::new(limits),
+            #[cfg(any(test, zakura_sim))]
+            life: None,
         }
     }
 
-    /// This owner, reporting its subscription transitions through `tap` if
-    /// there is one.
+    /// This owner, metering its `Open` walks with its connection's
+    /// `open_walks`.
+    fn with_open_walks(mut self, open_walks: SharedBucket) -> Self {
+        self.state = self.state.with_open_walks(open_walks);
+        self
+    }
+
+    /// This owner, reporting its subscription transitions through `tap`'s
+    /// regulation tap, and its ledger's transitions and containers through
+    /// its credit tap, where there are any.
     #[cfg(any(test, zakura_sim))]
-    fn observed_by(mut self, tap: Option<crate::zakura::RegulationTap<u64>>) -> Self {
-        self.reporter = self.reporter.observed_by(tap);
+    fn observed_by(
+        mut self,
+        tap: (
+            Option<crate::zakura::RegulationTap<u64>>,
+            Option<super::CreditTap>,
+        ),
+    ) -> Self {
+        self.reporter = self.reporter.observed_by(tap.0);
+        self.life = tap.1;
         self
     }
 
@@ -199,6 +243,11 @@ impl PublisherOwner {
                 }
                 opened.map(|opened| {
                     self.reporter.opened(&id, update.added_credit, opened);
+                    #[cfg(any(test, zakura_sim))]
+                    {
+                        self.report_change(id, PublicationChange::Opened);
+                        self.report_serving(PublisherSite::Open, None);
+                    }
                     Applied::Live
                 })
             }
@@ -215,17 +264,30 @@ impl PublisherOwner {
         })
     }
 
+    /// Check state's invariants, and that the owner holds exactly the slots
+    /// state owes.
+    #[cfg(any(test, feature = "p2p-fuzz"))]
+    fn assert_invariants(&self) {
+        self.state.assert_invariants();
+        assert_eq!(
+            self.slots.held(),
+            self.state.slots_owed(),
+            "one slot per live subscription and unwritten terminal outcome"
+        );
+    }
+
     /// End every subscription state says is due, report each end, and return
-    /// the outcomes in order.
-    fn end_due(&mut self) -> Vec<HeadersOutcomeCode> {
-        self.state
-            .end_due()
-            .into_iter()
-            .map(|(id, outcome)| {
-                self.reporter.ended(&id);
-                outcome
-            })
-            .collect()
+    /// each ended subscription's ID and outcome, in the order they are sent.
+    fn end_due(&mut self) -> Vec<(u64, HeadersOutcomeCode)> {
+        let ended = self.state.end_due();
+        for &(id, _) in &ended {
+            self.reporter.ended(&id);
+            #[cfg(any(test, zakura_sim))]
+            self.report_change(id, PublicationChange::Ended);
+        }
+        #[cfg(any(test, zakura_sim))]
+        self.report_serving(PublisherSite::EndDue, None);
+        ended
     }
 
     /// Take the next terminal outcome state lets the task write, and bind it
@@ -264,6 +326,68 @@ impl PublisherOwner {
             Output::Stall(Stall::Capacity(wait), "capacity"),
             latest,
         );
+    }
+
+    /// Commits `page` for job `key`, as [`PublisherState::commit`] does,
+    /// and reports the containers right after a commit, since it grows the
+    /// subscription's sent-cursor ring ([`PublisherSite::Commit`]).
+    #[cfg(any(test, zakura_sim))]
+    fn commit_reported(&mut self, key: JobKey, page: &Page) -> bool {
+        let committed = self.state.commit(key, page);
+        if committed {
+            self.report_serving(PublisherSite::Commit, None);
+        }
+        committed
+    }
+
+    /// Reports the ledger's `change` of `subscription` to the credit tap's
+    /// observer ([`ReactorEvent::PublicationChanged`]).
+    #[cfg(any(test, zakura_sim))]
+    fn report_change(&self, subscription: u64, change: PublicationChange) {
+        if let Some(life) = &self.life {
+            life.observer
+                .observe(super::super::observe::ReactorEvent::PublicationChanged {
+                    peer: life.peer.clone(),
+                    session_id: life.session_id,
+                    subscription,
+                    change,
+                });
+        }
+    }
+
+    /// Reports this owner's containers at `site`, and at a pass the serving
+    /// budgets `in_use`, to the credit tap's observer
+    /// ([`ReactorEvent::PublisherServing`]).
+    #[cfg(any(test, zakura_sim))]
+    fn report_serving(&self, site: PublisherSite, in_use: Option<ServeInUse>) {
+        let Some(life) = &self.life else {
+            return;
+        };
+        let (live, tombstones, job, subscriptions) = self.state.serving();
+        let mut waits: Vec<u64> = self.waits.signals.iter().map(|(wait, _)| wait.0).collect();
+        waits.sort_unstable();
+        let mut stalls: Vec<u64> = self
+            .state
+            .capacity_waits()
+            .into_iter()
+            .map(|wait| wait.0)
+            .collect();
+        stalls.sort_unstable();
+        life.observer
+            .observe(super::super::observe::ReactorEvent::PublisherServing {
+                peer: life.peer.clone(),
+                session_id: life.session_id,
+                site,
+                live,
+                subscriptions,
+                tombstones,
+                terminals: self.state.queued_terminals(),
+                job,
+                slots: self.slots.peek_held(),
+                waits,
+                stalls,
+                in_use,
+            });
     }
 
     /// The signals stalled subscriptions wait on. It forgets every other.
@@ -335,6 +459,48 @@ struct OwnedTerminal {
 struct EncodedPage {
     page: Page,
     frame: Frame,
+    #[cfg(any(test, zakura_sim))]
+    queued: QueuedPage,
+}
+
+/// What [`ReactorEvent::PageQueued`] reports of an encoded page, and where.
+/// The frame took its entries, so the page keeps their header hashes here.
+#[cfg(any(test, zakura_sim))]
+#[derive(Debug)]
+struct QueuedPage {
+    subscription_id: u64,
+    common_ancestor: Frontier,
+    headers: Vec<block::Hash>,
+    initial_target: block::Hash,
+    reaches_target: bool,
+    /// The handle of the retained-path lease the page's read used, which
+    /// [`run_job`] attaches once the read returns the page.
+    lease: Option<u64>,
+    /// The publisher's tap, which [`start_page`] attaches once its job
+    /// returns the page, if the publisher has one.
+    tap: Option<super::CreditTap>,
+}
+
+#[cfg(any(test, zakura_sim))]
+impl QueuedPage {
+    /// Reports the page to its tap, if it has one.
+    fn report(self) {
+        if let Some(tap) = self.tap {
+            tap.observer
+                .observe(super::super::observe::ReactorEvent::PageQueued {
+                    peer: tap.peer,
+                    session_id: tap.session_id,
+                    lease: self
+                        .lease
+                        .expect("run_job names every page's read lease before returning it"),
+                    subscription_id: self.subscription_id,
+                    common_ancestor: self.common_ancestor,
+                    headers: self.headers,
+                    initial_target: self.initial_target,
+                    reaches_target: self.reaches_target,
+                });
+        }
+    }
 }
 
 /// What a page job found instead of a page.
@@ -352,16 +518,8 @@ impl From<Output> for Refusal {
 }
 
 impl Publisher {
-    /// Start publishing on one session, and return the handle with the task
-    /// that writes pages and outcomes to `send` until `cancel` fires.
-    ///
-    /// The task re-raises a page job's panic, even one whose page it had
-    /// abandoned, so the session's owner sees it through the returned handle
-    /// and can close the session.
-    ///
-    /// `HEADER_BYTES` is the network's encoded header size, which selects the
-    /// version 9 codec. In test and simulator builds, `tap` reports the
-    /// subscription transitions.
+    /// [`Self::spawn_metered`] with a meter of its own, for tests.
+    #[cfg(test)]
     pub(crate) fn spawn<const HEADER_BYTES: usize>(
         port: Arc<dyn Port>,
         push: Push,
@@ -369,10 +527,62 @@ impl Publisher {
         owner: LeaseOwner,
         limits: PageLimits,
         cancel: CancellationToken,
-        #[cfg(any(test, zakura_sim))] tap: Option<crate::zakura::RegulationTap<u64>>,
+        tap: (
+            Option<crate::zakura::RegulationTap<u64>>,
+            Option<super::CreditTap>,
+        ),
     ) -> (Self, JoinHandle<()>) {
+        Self::spawn_metered::<HEADER_BYTES>(
+            port,
+            push,
+            send,
+            owner,
+            limits,
+            cancel,
+            SharedBucket::new(OPEN_WALKS),
+            tap,
+        )
+    }
+
+    /// Start publishing on one session, and return the handle with the task
+    /// that writes pages and outcomes to `send` until `cancel` fires.
+    /// Ancestry walks that no page pays for spend `open_walks`, which the
+    /// session's connection keeps; see [`OPEN_WALKS`].
+    ///
+    /// The task re-raises a page job's panic, even one whose page it had
+    /// abandoned, so the session's owner sees it through the returned handle
+    /// and can close the session.
+    ///
+    /// `HEADER_BYTES` is the network's encoded header size, which selects the
+    /// version 9 codec. In test and simulator builds, `tap`'s regulation
+    /// tap reports the subscription transitions, and its credit tap the
+    /// task's start and end ([`PublisherLife`]).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_metered<const HEADER_BYTES: usize>(
+        port: Arc<dyn Port>,
+        push: Push,
+        send: FramedSend,
+        owner: LeaseOwner,
+        limits: PageLimits,
+        cancel: CancellationToken,
+        open_walks: SharedBucket,
+        #[cfg(any(test, zakura_sim))] tap: (
+            Option<crate::zakura::RegulationTap<u64>>,
+            Option<super::CreditTap>,
+        ),
+    ) -> (Self, JoinHandle<()>) {
+        #[cfg(any(test, zakura_sim))]
+        let (tap, life) = tap;
+        // The token goes to the observer before the task exists, and so
+        // before the service queues the session's admission, so the session
+        // can't end before its token is known.
+        #[cfg(any(test, zakura_sim))]
+        if let Some(life) = &life {
+            life.observer
+                .session_cancel(&life.peer, life.session_id, cancel.clone());
+        }
         let shared = Arc::new(Mutex::new(sim_chain!(
-            PublisherOwner::new(limits) => observed_by(tap)
+            PublisherOwner::new(limits).with_open_walks(open_walks.clone()) => observed_by((tap, life.clone()))
         )));
         let wake = Arc::new(Notify::new());
         // One panic ends the task, so the channel never needs more room.
@@ -386,7 +596,10 @@ impl Publisher {
                     port,
                     push,
                     owner,
+                    open_walks,
                     panics,
+                    #[cfg(any(test, zakura_sim))]
+                    life,
                 },
                 send,
                 panicked,
@@ -444,8 +657,45 @@ struct Task {
     port: Arc<dyn Port>,
     push: Push,
     owner: LeaseOwner,
+    /// The connection's walk meter, which a later page job charges for walks
+    /// its page doesn't pay for.
+    open_walks: SharedBucket,
     /// Page jobs report a panic here, even after their page was abandoned.
     panics: mpsc::Sender<Box<dyn Any + Send>>,
+    /// Where the task reports its start and end, if anywhere.
+    #[cfg(any(test, zakura_sim))]
+    life: Option<super::CreditTap>,
+}
+
+/// Reports a publisher task's start as it's made and its end as it drops,
+/// so every way the task ends reports, including an unwind.
+#[cfg(any(test, zakura_sim))]
+struct PublisherLife(super::CreditTap);
+
+#[cfg(any(test, zakura_sim))]
+impl PublisherLife {
+    /// Reports `tap`'s session's publisher started.
+    fn start(tap: super::CreditTap) -> Self {
+        tap.observer
+            .observe(super::super::observe::ReactorEvent::PublisherStarted {
+                peer: tap.peer.clone(),
+                session_id: tap.session_id,
+            });
+        PublisherLife(tap)
+    }
+}
+
+#[cfg(any(test, zakura_sim))]
+impl Drop for PublisherLife {
+    /// Reports the session's publisher ended.
+    fn drop(&mut self) {
+        self.0
+            .observer
+            .observe(super::super::observe::ReactorEvent::PublisherEnded {
+                peer: self.0.peer.clone(),
+                session_id: self.0.session_id,
+            });
+    }
 }
 
 /// A page in progress: its permit wait, its job, and its transport slot.
@@ -482,11 +732,21 @@ async fn publish<const HEADER_BYTES: usize>(
     mut panicked: mpsc::Receiver<Box<dyn Any + Send>>,
     cancel: CancellationToken,
 ) {
+    #[cfg(any(test, zakura_sim))]
+    let _life = task.life.as_ref().map(|tap| {
+        PublisherLife::start(super::CreditTap {
+            observer: tap.observer.clone(),
+            peer: tap.peer.clone(),
+            session_id: tap.session_id,
+        })
+    });
     let mut selected = task.port.selected_chain();
     let mut selected_open = true;
     // The page in progress, under the key state recorded for its job.
     let mut work: Option<(JobKey, Work<'_>)> = None;
     loop {
+        // When the walk meter lets a job it held back start, if it did.
+        let mut walk_due = None;
         let (outcomes, abandoned) = {
             let mut shared = lock(&task.shared);
             let outcomes = shared.end_due();
@@ -495,7 +755,7 @@ async fn publish<const HEADER_BYTES: usize>(
                 .is_some_and(|(key, _)| !shared.state.is_current(*key));
             (outcomes, abandoned)
         };
-        for outcome in outcomes {
+        for (_, outcome) in outcomes {
             metrics::counter!(
                 "sync.header.v9.publisher.outcome",
                 "outcome" => outcome_label(outcome),
@@ -527,7 +787,10 @@ async fn publish<const HEADER_BYTES: usize>(
         if work.is_none() {
             let snapshot = selected.borrow().clone();
             let mut shared = lock(&task.shared);
-            let job = shared.state.next_job::<HEADER_BYTES>(snapshot.as_ref());
+            let job = shared
+                .state
+                .next_job::<HEADER_BYTES>(snapshot.as_ref(), Instant::now());
+            walk_due = shared.state.walk_due();
             let ending = shared.state.end_queued();
             drop(shared);
             if let Some(job) = job {
@@ -539,7 +802,19 @@ async fn publish<const HEADER_BYTES: usize>(
                 continue;
             }
         }
+        #[cfg(not(any(test, zakura_sim)))]
         let capacity = lock(&task.shared).capacity_signals();
+        // The same pruning, reported under the same lock, since a simulated
+        // lock is a scheduling point.
+        #[cfg(any(test, zakura_sim))]
+        let capacity = {
+            let mut owner = lock(&task.shared);
+            let capacity = owner.capacity_signals();
+            if task.life.is_some() {
+                owner.report_serving(PublisherSite::Pass, Some(task.push.in_use()));
+            }
+            capacity
+        };
         // The page in progress goes first, so a stream of wakes cannot starve
         // it. Each wake still reaches `end_due` on the next pass.
         zakura_rt::select! {
@@ -559,6 +834,8 @@ async fn publish<const HEADER_BYTES: usize>(
                 }
             }
             () = task.wake.notified() => {}
+            () = zakura_rt::time::sleep_until(walk_due.unwrap_or_else(Instant::now)),
+                if walk_due.is_some() => {}
             changed = selected.changed(), if selected_open => {
                 if changed.is_ok() {
                     lock(&task.shared).state.selected_changed();
@@ -617,8 +894,17 @@ fn settle(
         // A page whose subscription closed meanwhile spends nothing and drops
         // its slot.
         Progress::Page(encoded, slot) => {
+            #[cfg(not(any(test, zakura_sim)))]
             if lock(shared).state.commit(key, &encoded.page) {
                 slot.send(encoded.frame);
+            }
+            // The same commit, reported under the same lock, since it grows
+            // the subscription's sent-cursor ring, and the same send, which
+            // reports the queued page. Release keeps the statement above
+            // unchanged.
+            #[cfg(any(test, zakura_sim))]
+            if lock(shared).commit_reported(key, &encoded.page) {
+                queue_page(slot, encoded);
             }
             ControlFlow::Continue(())
         }
@@ -652,6 +938,17 @@ fn settle(
     }
 }
 
+/// Queues committed `encoded`'s frame on its transport `slot`, the page's
+/// hand-off to the writer, then reports the page
+/// ([`ReactorEvent::PageQueued`]) if the queue took it, so a page whose
+/// frame isn't queued, such as one sent to a closed queue, reports nothing.
+#[cfg(any(test, zakura_sim))]
+fn queue_page(slot: PushSend<'_>, encoded: EncodedPage) {
+    if slot.send(encoded.frame) {
+        encoded.queued.report();
+    }
+}
+
 /// Wait until any of `signals` is released, or forever if there are none.
 async fn any_released(signals: Vec<ServingCapacitySignal>) {
     if signals.is_empty() {
@@ -678,12 +975,19 @@ fn start_page<'a, const HEADER_BYTES: usize>(
     let port = task.port.clone();
     let check_port = task.port.clone();
     let panics = task.panics.clone();
+    let open_walks = task.open_walks.clone();
     let owner = task.owner;
     let id = job.id;
     let following = job.following;
     let seen = job.selected.clone();
     let bytes = page_bytes(job.count, job.schema, HEADER_BYTES);
     let check = job.count == 0;
+    #[cfg(any(test, zakura_sim))]
+    let tap = task.life.as_ref().map(|life| super::CreditTap {
+        observer: life.observer.clone(),
+        peer: life.peer.clone(),
+        session_id: life.session_id,
+    });
     Box::pin(async move {
         let permit = if check {
             Admission::Check {
@@ -693,7 +997,7 @@ fn start_page<'a, const HEADER_BYTES: usize>(
             Admission::Page(push.acquire(bytes).await)
         };
         let running = zakura_rt::task::spawn_named("header_sync_page_job", async move {
-            let job = AssertUnwindSafe(run_job::<HEADER_BYTES>(&*port, owner, &job));
+            let job = AssertUnwindSafe(run_job::<HEADER_BYTES>(&*port, owner, &open_walks, &job));
             match job.catch_unwind().await {
                 Ok(output) => Some((output, permit)),
                 // The permit drops once the job has ended, panic or not.
@@ -721,6 +1025,14 @@ fn start_page<'a, const HEADER_BYTES: usize>(
                 unreachable!("a check runs `check_following`, which reads no page")
             }
             (Err(refusal), _) => return Progress::Refused(refusal),
+        };
+        #[cfg(any(test, zakura_sim))]
+        let encoded = EncodedPage {
+            queued: QueuedPage {
+                tap,
+                ..encoded.queued
+            },
+            ..encoded
         };
         let Ok(slot) = permit.reserve_send(send).await else {
             return Progress::Closed;
@@ -773,10 +1085,33 @@ async fn still_selected(
 }
 
 /// Read one page, or decide the subscription's outcome, through `port`.
+///
+/// When a later job's leases walked more retained headers than its page
+/// carries, the job charges `open_walks`. That counts a walk before a
+/// refused lease, whose page carries nothing: a near-tip `Open` that got its
+/// token back paid for none of it. An `Open`'s first job paid as it started.
 async fn run_job<const HEADER_BYTES: usize>(
     port: &dyn Port,
     owner: LeaseOwner,
+    open_walks: &SharedBucket,
     job: &Job,
+) -> Result<EncodedPage, Refusal> {
+    let mut walked = 0;
+    let output = lease_and_read::<HEADER_BYTES>(port, owner, job, &mut walked).await;
+    let carried = output.as_ref().map_or(0, |encoded| encoded.page.count);
+    if job.parent.is_some() && walked > carried {
+        open_walks.charge(Instant::now());
+    }
+    output
+}
+
+/// [`run_job`]'s work, adding to `walked` the retained headers storage
+/// reports walking for each lease, acquired or refused.
+async fn lease_and_read<const HEADER_BYTES: usize>(
+    port: &dyn Port,
+    owner: LeaseOwner,
+    job: &Job,
+    walked: &mut u32,
 ) -> Result<EncodedPage, Refusal> {
     if job.count == 0 {
         return Err(check_following(port, job).await.into());
@@ -808,18 +1143,22 @@ async fn run_job<const HEADER_BYTES: usize>(
             Ok(AcquirePathReply::CapacityBusy(signal)) => {
                 return Err(Refusal::CapacityBusy(signal))
             }
-            Ok(AcquirePathReply::NoLocatorIntersection) => {
-                return Err(refused(LeaseRefused::NoLocatorIntersection))
+            Ok(AcquirePathReply::NoLocatorIntersection { walked: steps }) => {
+                *walked = walked.saturating_add(steps);
+                return Err(refused(LeaseRefused::NoLocatorIntersection));
             }
-            Ok(AcquirePathReply::TargetNotRetained) => {
-                return Err(refused(LeaseRefused::TargetNotRetained))
+            Ok(AcquirePathReply::TargetNotRetained { walked: steps }) => {
+                *walked = walked.saturating_add(steps);
+                return Err(refused(LeaseRefused::TargetNotRetained));
             }
-            Ok(AcquirePathReply::HistoryPruned) => {
-                return Err(refused(LeaseRefused::HistoryPruned))
+            Ok(AcquirePathReply::HistoryPruned { walked: steps }) => {
+                *walked = walked.saturating_add(steps);
+                return Err(refused(LeaseRefused::HistoryPruned));
             }
             Ok(AcquirePathReply::Busy) => return Err(refused(LeaseRefused::Busy)),
             Err(error) => return Err(port_failure(job.id, "acquire", &error).into()),
         };
+        *walked = walked.saturating_add(path.walked);
         if let Some(output) = on_lease_acquired(job.parent, path.common_ancestor, path.target) {
             release(port, job.id, path).await;
             return Err(output.into());
@@ -830,7 +1169,17 @@ async fn run_job<const HEADER_BYTES: usize>(
             want_tree_aux: job.schema == AuxSchema::V1,
         };
         match port.read_header_path(path.clone(), read).await {
+            #[cfg(not(any(test, zakura_sim)))]
             Ok(ReadPathReply::Page(page)) => return page_output::<HEADER_BYTES>(job, *page),
+            // The same page, naming the lease its read used.
+            #[cfg(any(test, zakura_sim))]
+            Ok(ReadPathReply::Page(page)) => {
+                let lease = path.handle_id();
+                return page_output::<HEADER_BYTES>(job, *page).map(|mut encoded| {
+                    encoded.queued.lease = Some(lease);
+                    encoded
+                });
+            }
             // The lease expired or state evicted it. Acquire it again from
             // the last header sent.
             Ok(ReadPathReply::Unavailable) => release(port, job.id, path).await,
@@ -975,6 +1324,16 @@ fn page_output<const HEADER_BYTES: usize>(
     };
     let last = Frontier::new(block::Height(height), last.header.hash());
     let reaches_target = reaches_target(job.following, last.hash, job.initial_target);
+    #[cfg(any(test, zakura_sim))]
+    let queued = QueuedPage {
+        subscription_id: job.id,
+        common_ancestor: page.common_ancestor,
+        headers: entries.iter().map(|entry| entry.header.hash()).collect(),
+        initial_target: job.initial_target,
+        reaches_target,
+        lease: None,
+        tap: None,
+    };
     let frame = encode_frame(&Message::<HEADER_BYTES>::Headers(Headers {
         subscription_id: job.id,
         initial_target_tip_hash: job.initial_target,
@@ -996,6 +1355,8 @@ fn page_output<const HEADER_BYTES: usize>(
                     payload_len: frame.payload.len(),
                 },
                 frame,
+                #[cfg(any(test, zakura_sim))]
+                queued,
             })
         }
         _ => Err(Output::Stall(Stall::Local, "encode").into()),

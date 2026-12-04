@@ -31,9 +31,10 @@ pub use address::{
     utxo::{address_utxos, AddressUtxos},
 };
 pub use block::{
-    any_block, any_transaction, any_utxo, block, block_and_size, block_header, block_header_result,
-    block_info, block_info_by_hash_or_best_chain_height, mined_transaction, parent_inputs,
-    transaction_hashes_for_any_block, transaction_hashes_for_block, unspent_utxo,
+    any_block, any_raw_transaction, any_transaction, any_utxo, block, block_and_size, block_header,
+    block_header_result, block_info, block_info_by_hash_or_best_chain_height, mined_transaction,
+    mined_transaction_ids, parent_inputs, raw_block, transaction_hashes_for_any_block,
+    transaction_hashes_for_block, unspent_utxo,
 };
 
 #[cfg(feature = "indexer")]
@@ -60,7 +61,7 @@ pub use tree::{
     sapling_tree,
 };
 
-#[cfg(any(test, feature = "proptest-impl"))]
+#[cfg(test)]
 #[allow(unused_imports)]
 pub use address::utxo::ADDRESS_HEIGHTS_FULL_RANGE;
 

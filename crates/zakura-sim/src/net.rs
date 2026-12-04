@@ -10,6 +10,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     net::SocketAddr,
     rc::Rc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 
@@ -18,12 +22,32 @@ use zakura_scheduler::{hooks, SimInstant};
 
 use crate::{
     observe::DatagramOutcome, ActionSource, Boundary, Identity, Observation, ObservationLog,
+    RecoveryOffer,
 };
 
 /// A [`SimNet`] as an action source. Clones share it, so a harness can keep
 /// one to open the loss gate while the run holds another.
 #[derive(Clone, Debug)]
 pub struct Net(Rc<RefCell<State>>);
+
+/// The run's order of wire events, shared by everything on one [`Net`]: a
+/// transport tap stamps each frame write its endpoint finishes, and a
+/// scripted peer each frame read and write it finishes, with the next value
+/// as the event happens. Log position can't order them, since a peer's
+/// records are placed late and a read is logged when the peer's main task
+/// handles it. Taking a value is one atomic add, so it adds no scheduling
+/// point.
+#[derive(Clone, Debug, Default)]
+pub struct WireOrder(Arc<AtomicU64>);
+
+impl WireOrder {
+    /// The next stamp: 1 for the run's first event, then one more per call.
+    pub fn next(&self) -> u64 {
+        // `Relaxed` is enough: only the order of calls matters, and a run's
+        // tasks take turns on one thread.
+        self.0.fetch_add(1, Ordering::Relaxed) + 1
+    }
+}
 
 #[derive(Debug)]
 struct State {
@@ -38,8 +62,11 @@ struct State {
     admitted: BTreeSet<Link>,
     /// How many of the network's events have been logged.
     seen: usize,
-    /// Each datagram sent and not yet gone: its length and send time.
-    in_flight: BTreeMap<DatagramId, (u64, u64)>,
+    /// Each datagram sent and not yet gone: its length, send time and
+    /// payload digest.
+    in_flight: BTreeMap<DatagramId, (u64, u64, Option<String>)>,
+    /// The run's wire-event stamps.
+    order: WireOrder,
 }
 
 impl Net {
@@ -56,6 +83,9 @@ impl Net {
     /// time the source can't know.
     pub fn new(sim: SimNet, loss_after_admission: bool) -> Self {
         let sim_origin = hooks::now().expect("a Net is made inside a run, after Sim::new");
+        // Set before setup can send, so a send during setup is hashed when,
+        // and only when, the run records its steps.
+        sim.set_payload_digests(RECORDS_STEPS.with(std::cell::Cell::get));
         let std_origin = zakura_rt::time::Instant::now().into_std();
         assert!(
             !sim.events()
@@ -71,7 +101,14 @@ impl Net {
             admitted: BTreeSet::new(),
             seen: 0,
             in_flight: BTreeMap::new(),
+            order: WireOrder::default(),
         })))
+    }
+
+    /// The run's wire-event stamps, which every clone of this network
+    /// shares.
+    pub fn order(&self) -> WireOrder {
+        self.0.borrow().order.clone()
     }
 
     /// The network, for binding endpoints on it.
@@ -210,9 +247,10 @@ impl ActionSource for Net {
         let now = nanos(hooks::now().expect("a run observes its sources inside the run"));
         for event in events {
             let (id, outcome) = match event {
-                NetEvent::Sent { id, len } => {
+                NetEvent::Sent { id, len, digest } => {
+                    let digest = digest.map(|digest| crate::trace::meta::hex(&digest));
                     // usize always fits in u64 on supported targets.
-                    state.in_flight.insert(id, (len as u64, now));
+                    state.in_flight.insert(id, (len as u64, now, digest));
                     (id, DatagramOutcome::Sent)
                 }
                 NetEvent::Delivered { id } => (id, DatagramOutcome::Delivered),
@@ -226,8 +264,8 @@ impl ActionSource for Net {
                 } => (id, DatagramOutcome::Unbound),
                 NetEvent::Bound { .. } | NetEvent::Unbound { .. } => continue,
             };
-            let (len, sent_at) = match outcome {
-                DatagramOutcome::Sent => state.in_flight[&id],
+            let (len, sent_at, digest) = match outcome {
+                DatagramOutcome::Sent => state.in_flight[&id].clone(),
                 _ => state.in_flight.remove(&id).ok_or_else(|| {
                     format!("datagram {id:?} left the network without a send the source saw")
                 })?,
@@ -238,8 +276,63 @@ impl ActionSource for Net {
                 len,
                 outcome,
                 sent_at,
+                digest,
             });
         }
         Ok(())
+    }
+
+    /// `enabled`'s `deliver` for each datagram the network may deliver at
+    /// `now`, never a `drop`, and where the next delivery window opens.
+    fn recovery(&self, now: SimInstant, out: &mut RecoveryOffer) {
+        let state = self.0.borrow();
+        let at = state.std_of(now);
+        for (index, id) in (0..).zip(state.sim.deliverable_at(at)) {
+            out.actions
+                .push((Identity::deliver(&link_name(id.link), id.seq), 2 * index));
+        }
+        if let Some(opens) = state.sim.next_eligible_after(at) {
+            out.boundaries.push(state.sim_of(opens));
+        }
+    }
+
+    /// Hashes each payload at its send while the run records its steps.
+    fn record_contents(&mut self, on: bool) {
+        self.0.borrow().sim.set_payload_digests(on);
+    }
+
+    /// Nothing: the network has no holds.
+    fn enter_drain(&mut self, _log: &mut ObservationLog) {}
+
+    /// None: a datagram in flight is delivered once its window opens, and
+    /// `recovery` reports that window.
+    fn holds_work(&self) -> Option<String> {
+        None
+    }
+}
+
+std::thread_local! {
+    /// Whether the run being set up on this thread records its steps, so
+    /// [`Net::new`] can turn payload hashing on or off before setup sends.
+    /// True outside a [`RecordsSteps`], for a run built by hand.
+    static RECORDS_STEPS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// While alive, has [`Net::new`] hash payloads only if the run being set
+/// up on this thread records its steps. Dropping it restores the previous
+/// setting, even on a panic.
+pub(crate) struct RecordsSteps(bool);
+
+impl RecordsSteps {
+    /// Sets the setting to `records_steps` until the guard drops.
+    pub(crate) fn set(records_steps: bool) -> Self {
+        RecordsSteps(RECORDS_STEPS.with(|cell| cell.replace(records_steps)))
+    }
+}
+
+impl Drop for RecordsSteps {
+    /// Puts the previous setting back.
+    fn drop(&mut self) {
+        RECORDS_STEPS.with(|cell| cell.set(self.0));
     }
 }

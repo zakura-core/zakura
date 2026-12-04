@@ -17,10 +17,12 @@
 //! no frame until the node's service attaches its response precheck, checks
 //! each header against the stream's table and that precheck before it
 //! forwards the frame, and holds the precheck until the connection closes.
-//! A refused header closes the connection with `ordered_read_rejected`, as
+//! A refused header closes the connection with its fault row, as
 //! the QUIC reader does, and the relay records that the node judged the
-//! frame. Once a connection closes, its relays forward
-//! nothing more.
+//! frame. The relay then runs the QUIC worker's admission step on each
+//! admitted frame, which charges the connection's cadence buckets, and
+//! closes with the worker's cause for a frame that step refuses. Once a
+//! connection closes, its relays forward nothing more.
 //!
 //! Each record carries the number of block-sync events the node's tap had
 //! recorded by then, so [`super::identity`] can place it among those
@@ -60,9 +62,10 @@ use std::{
 use zakura_chain::block::{self, merkle, MAX_BLOCK_BYTES};
 use zakura_network::zakura::{
     block_sync_streams, framed_channel, read_framed_channel, BlockSyncMessage, BlockSyncStatus,
-    CloseCauseReader, Frame, FramedRecv, FramedSend, MessageRole, MessageRule, StreamReader,
-    MSG_BS_BLOCK, MSG_BS_GET_BLOCKS,
+    CloseCauseReader, CloseOutcome, Frame, FramedRecv, FramedSend, MessageRole, MessageRule,
+    StreamReader, MSG_BS_BLOCK, MSG_BS_GET_BLOCKS,
 };
+use zakura_rt::time::Instant;
 use zakura_scheduler::{hooks, SimInstant};
 
 use super::tap::TapClock;
@@ -352,6 +355,7 @@ impl Labeller {
                 rule_stream: stream(),
                 label,
                 exhausted: extra.exhausted,
+                exchange: None,
             },
         };
         (obs, extra)
@@ -1063,7 +1067,7 @@ impl Wire {
 
     /// Each connection that closed since the last call, with its cause.
     /// Its exchanges end.
-    pub(crate) fn closes(&self) -> Vec<(u64, &'static str)> {
+    pub(crate) fn closes(&self) -> Vec<(u64, CloseOutcome)> {
         let mut state = self.0.borrow_mut();
         let state = &mut *state;
         let mut closed = Vec::new();
@@ -1126,8 +1130,10 @@ fn node_output(
 
 /// Labels and forwards every frame from `from` to `to`, sent `way` on
 /// `connection`, until either end goes away or the connection closes.
-/// Into the node, `reader` admits each frame as a QUIC stream's reader
-/// would, from when the node's service chooses its precheck.
+/// Into the node, `reader` and its admission step admit each frame as a
+/// QUIC stream's reader and worker would, from when the node's service
+/// chooses its precheck. The admission step's cadence buckets gain the
+/// pauses in which the relay waited for the node, as the worker's do.
 async fn forward(
     wire: Wire,
     connection: u64,
@@ -1146,11 +1152,14 @@ async fn forward(
     };
     let closed = std::pin::pin!(reader.closed());
     let mut closed = closed;
+    let waiting_since = Instant::now();
     zakura_rt::select! {
         biased;
         _ = &mut closed => return,
         _ = reader.ready() => {}
     }
+    let mut admission = reader.admission();
+    admission.credit_pause(waiting_since.elapsed());
     loop {
         let frame = zakura_rt::select! {
             biased;
@@ -1167,14 +1176,21 @@ async fn forward(
             // Record the judgment before the close, which the tap can see
             // as soon as the reader refuses.
             wire.refused(connection, seq);
-            reader.refuse();
+            reader.refuse(&frame);
             return;
         }
+        if let Err(cause) = admission.admit(&frame) {
+            wire.refused(connection, seq);
+            reader.close(cause);
+            return;
+        }
+        let waiting_since = Instant::now();
         let sent = zakura_rt::select! {
             biased;
             _ = &mut closed => return,
             sent = to.send(frame) => sent,
         };
+        admission.credit_pause(waiting_since.elapsed());
         if sent.is_err() {
             return;
         }

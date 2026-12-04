@@ -34,8 +34,66 @@ use crate::zakura::{FrameRejection, ZakuraConnId, ZakuraConnectionLimits};
 /// implementation must not block, yield, take a `zakura_rt` lock, or call
 /// into the transport.
 pub trait TransportObserver: Send + Sync + fmt::Debug {
+    /// Supplies explicit pauses for a handshake race witness.
+    #[cfg(zakura_sim)]
+    fn handshake_pause(&self) -> Option<HandshakePause> {
+        None
+    }
+    /// Receives the admission probe before the handler starts serving connections.
+    #[cfg(zakura_sim)]
+    fn handshakes(&self, _probe: super::HandshakeProbe) {}
+
+    /// Receives the QUIC slot probe before a connection can fail its control handshake.
+    #[cfg(zakura_sim)]
+    fn handshake_slot(
+        &self,
+        _remote: std::net::SocketAddr,
+        _shared_id: [u8; 16],
+        _probe: zakura_quic::SlotProbe,
+    ) {
+    }
+
+    /// Receives the endpoint's independent admission counters.
+    #[cfg(zakura_sim)]
+    fn quic_admission(&self, _probe: zakura_quic::AdmissionProbe) {}
     /// Records one event.
     fn observe(&self, event: TransportEvent);
+
+    /// Receives a probe of connection `conn_id`'s transport resources, once
+    /// its gates exist, right after its registration. The default drops it.
+    #[cfg(zakura_sim)]
+    fn connection(&self, _conn_id: ZakuraConnId, _probe: super::ConnectionProbe) {}
+}
+
+/// A handshake boundary a simulator witness can hold.
+#[cfg(zakura_sim)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum HandshakePhase {
+    /// No boundary has been reached.
+    #[default]
+    Waiting,
+    /// The handler captured its control-handshake configuration.
+    Snapshot,
+    /// The supervisor accepted the connection's registration.
+    Registered,
+}
+
+/// A witness publishes each reached boundary and explicitly releases it.
+#[cfg(zakura_sim)]
+#[derive(Clone, Debug)]
+pub struct HandshakePause {
+    /// The phase reached by the production handler.
+    pub reached: zakura_rt::sync::watch::Sender<HandshakePhase>,
+    /// The last phase the witness permits to continue.
+    pub resume: zakura_rt::sync::watch::Receiver<HandshakePhase>,
+}
+
+#[cfg(zakura_sim)]
+impl HandshakePause {
+    pub(crate) async fn at(mut self, phase: HandshakePhase) {
+        self.reached.send_replace(phase);
+        let _ = self.resume.wait_for(|released| *released >= phase).await;
+    }
 }
 
 /// One transport event.
@@ -47,6 +105,72 @@ pub trait TransportObserver: Send + Sync + fmt::Debug {
 #[derive(Clone, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum TransportEvent {
+    /// The handler created an inbound stream setup after concurrency and rate admission.
+    StreamSetupStarted {
+        /// The registered connection.
+        conn_id: ZakuraConnId,
+        /// The QUIC stream being read.
+        quic_stream: u64,
+        /// The configured burst and refill per second.
+        rate: u32,
+    },
+    /// Admission charged or refunded the source address's handshake cadence.
+    HandshakeCadence {
+        /// The source address, including its connection's port.
+        remote: SocketAddr,
+        /// Whether the source address was validated before TLS, which picks
+        /// the ledger charged or refunded.
+        validated: bool,
+        /// Admitted, exhausted, node-exhausted, capacity, refused, or
+        /// cancelled.
+        action: &'static str,
+        /// Tokens in a full bucket.
+        capacity: u32,
+        /// Time needed to refill one token.
+        refill_interval: std::time::Duration,
+        /// Current address entries.
+        hosts: usize,
+        /// Maximum address entries.
+        host_limit: usize,
+    },
+    /// The handshake captured its local capability mask.
+    HandshakeCapabilities {
+        /// The remote endpoint.
+        remote: SocketAddr,
+        /// The TLS connection identity.
+        shared_id: [u8; 16],
+        /// The supported capabilities at the snapshot.
+        supported: u64,
+    },
+    /// Runtime service demand changed the local capability mask.
+    CapabilitiesChanged {
+        /// The enabled capabilities after the change.
+        supported: u64,
+    },
+    /// The production stream setup path judged a prelude.
+    PreludeJudged {
+        /// The registered connection.
+        conn_id: ZakuraConnId,
+        /// The QUIC stream, whether or not it becomes a session.
+        quic_stream: u64,
+        /// The refusal, or `None` after every prelude check passed.
+        rejection: Option<crate::zakura::handshake::PreludeRejection>,
+    },
+    /// A control-handshake boundary, including connections that never register.
+    Handshake {
+        /// The address charged by admission.
+        remote: SocketAddr,
+        /// The TLS-derived connection identity.
+        shared_id: [u8; 16],
+        /// Started, hello, ack, registered, or released.
+        stage: &'static str,
+        /// The production validation error, if validation rejected the payload.
+        validation: Option<crate::zakura::ZakuraValidationError>,
+        /// A read, write, codec, or capacity failure.
+        error: Option<String>,
+        /// Time since inbound handling began, on release.
+        elapsed: Option<std::time::Duration>,
+    },
     /// The control handshake succeeded.
     Negotiated {
         /// The remote address the connection was admitted from.
@@ -65,6 +189,9 @@ pub enum TransportEvent {
     HandshakeRefused {
         /// The remote address the connection was admitted from.
         remote: SocketAddr,
+        /// The ID both ends derive from the connection's TLS handshake
+        /// ([`zakura_quic::Conn::shared_id`]).
+        shared_id: [u8; 16],
         /// The handshake error, or the refusal's trace label.
         reason: String,
     },
@@ -74,6 +201,9 @@ pub enum TransportEvent {
         conn_id: ZakuraConnId,
         /// The remote address the connection was admitted from.
         remote: SocketAddr,
+        /// The ID both ends derive from the connection's TLS handshake
+        /// ([`zakura_quic::Conn::shared_id`]).
+        shared_id: [u8; 16],
     },
     /// A service session's stream started, with the limits and queue depths
     /// its worker installed.
@@ -94,6 +224,8 @@ pub enum TransportEvent {
         inbound_depth: usize,
         /// Frames the service may queue for the writer.
         outbound_depth: usize,
+        /// The QUIC stream's local send priority.
+        priority: i32,
     },
     /// A service session lifecycle moved one step, with its exact identities.
     SessionLifecycle {
@@ -121,6 +253,29 @@ pub enum TransportEvent {
     },
     /// The reader has the frame's whole payload.
     FrameRead {
+        /// The connection.
+        conn_id: ZakuraConnId,
+        /// The QUIC stream.
+        quic_stream: u64,
+        /// The frame's position among this stream's reads.
+        seq: u64,
+    },
+    /// The service's receive handle returned the frame, which stays funded
+    /// until the handle releases it.
+    FrameHeld {
+        /// The connection.
+        conn_id: ZakuraConnId,
+        /// The QUIC stream.
+        quic_stream: u64,
+        /// The frame's position among this stream's reads.
+        seq: u64,
+        /// The frame's wire bytes, header included, before its gate clamps
+        /// them.
+        bytes: u64,
+    },
+    /// The service's receive handle released the frame it returned last: its
+    /// next receive started, or the handle dropped.
+    FrameReleased {
         /// The connection.
         conn_id: ZakuraConnId,
         /// The QUIC stream.
@@ -184,8 +339,8 @@ pub enum TransportEvent {
         remote: SocketAddr,
         /// The connection, once registered.
         conn_id: Option<ZakuraConnId>,
-        /// The first recorded cause.
-        cause: Option<&'static str>,
+        /// The first recorded outcome.
+        cause: Option<super::CloseOutcome>,
     },
     /// The connection's workers drained and its peer was unregistered. A
     /// drain that times out with a worker still running reports no
@@ -278,6 +433,23 @@ pub enum Transition {
         /// Bytes the grant adds.
         bytes: u32,
     },
+    /// Serving counted the commitment of a request it admits, before it
+    /// checked the count against the margin. It's reported right after the
+    /// count changes, with no preemption point between.
+    CommitmentCounted {
+        /// The request's position among the stream's reads, or `None` if it
+        /// didn't come through a tagged reader.
+        seq: Option<u64>,
+        /// The request row's message type.
+        message_type: u16,
+    },
+    /// Serving released one commitment of a request row: the request's
+    /// ending entered the output, or the request was dropped. It's reported
+    /// right after the count changes, with no preemption point between.
+    CommitmentReleased {
+        /// The request row's message type.
+        message_type: u16,
+    },
 }
 
 /// The subscriber precheck's verdict on a response header.
@@ -367,7 +539,7 @@ impl ConnTap {
 
     /// Reports `CloseDecided` with `cause`, unless a decision was already
     /// reported.
-    pub(crate) fn decide(&self, cause: Option<&'static str>) {
+    pub(crate) fn decide(&self, cause: Option<super::CloseOutcome>) {
         if self.decided.swap(1, Ordering::AcqRel) == 0 {
             self.emit(TransportEvent::CloseDecided {
                 remote: self.remote,
@@ -436,6 +608,26 @@ impl StreamTap {
             conn_id: self.conn.conn_id(),
             quic_stream: self.quic_stream,
             seq: self.reading(),
+        });
+    }
+
+    /// Reports `FrameHeld` for the frame numbered `seq`, of `bytes` wire
+    /// bytes.
+    pub(crate) fn frame_held(&self, seq: u64, bytes: u64) {
+        self.conn.emit(TransportEvent::FrameHeld {
+            conn_id: self.conn.conn_id(),
+            quic_stream: self.quic_stream,
+            seq,
+            bytes,
+        });
+    }
+
+    /// Reports `FrameReleased` for the frame numbered `seq`.
+    pub(crate) fn frame_released(&self, seq: u64) {
+        self.conn.emit(TransportEvent::FrameReleased {
+            conn_id: self.conn.conn_id(),
+            quic_stream: self.quic_stream,
+            seq,
         });
     }
 

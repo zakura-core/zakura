@@ -8,10 +8,11 @@ use super::{
     wire::*, *,
 };
 use crate::zakura::{
-    handle_pipe_exit, spawn_supervised_pipe, BudgetError, FramedRecv, FramedSend, LocalRole,
-    OrderedSendError, Peer, PeerStreamSession, ReactorBudget, Service, ServicePeerSnapshot,
-    SessionDemand, SessionOpening, SessionPolicy, SinkReject, Stream, StreamQueueDepths,
-    ZakuraBlockSyncCandidateState, ZakuraConnId, ZakuraPeerId, FRAME_HEADER_BYTES,
+    handle_pipe_exit, spawn_supervised_pipe, BudgetError, CloseOutcome, FramedRecv, FramedSend,
+    LocalRole, NeutralCause, OrderedSendError, Peer, PeerStreamSession, ReactorBudget, Service,
+    ServicePeerSnapshot, SessionDemand, SessionOpening, SessionPolicy, SinkReject, Stream,
+    StreamQueueDepths, ZakuraBlockSyncCandidateState, ZakuraConnId, ZakuraPeerId,
+    FRAME_HEADER_BYTES,
 };
 
 /// Maximum frame bytes for one stream-6 body frame plus protocol framing.
@@ -106,7 +107,7 @@ pub const fn block_sync_reactor_budget(
 
 /// [`block_sync_reactor_budget`] at the default cwnd cap
 /// (`DEFAULT_BS_BBR_MAX_CWND_BYTES`) and floor bypass
-/// (`DEFAULT_BS_FLOOR_BYPASS_SLOTS`): 43,287,718 receive bytes and
+/// (`DEFAULT_BS_FLOOR_BYPASS_SLOTS`): 43,318,458 receive bytes and
 /// 35,554,458 output bytes.
 pub const BLOCK_SYNC_REACTOR_BUDGET: ReactorBudget =
     match block_sync_reactor_budget(DEFAULT_BS_BBR_MAX_CWND_BYTES, DEFAULT_BS_FLOOR_BYPASS_SLOTS) {
@@ -735,7 +736,10 @@ impl Service for BlockSyncService {
                 && (peer.negotiated & ZAKURA_CAP_BLOCK_SYNC_REGULATED == 0
                     || send.max_capacity() < 2))
         {
-            peer.close_cause().record("block_sync_regulation_contract");
+            peer.close_cause().record(CloseOutcome::neutral(
+                NeutralCause::IncompatibleConfiguration,
+                "block_sync_regulation_contract",
+            ));
             peer.cancel_token().cancel();
             return;
         }
@@ -841,36 +845,26 @@ impl Service for BlockSyncService {
                         SessionAdmission::Readmitted { generation } => (generation, true),
                         SessionAdmission::Fresh { generation } => (generation, false),
                     };
-                    let fence = crate::zakura::regulation::WriterFence::new(
-                        connection_cancel_token.clone(),
-                        close_cause.clone(),
-                    );
+                    let fence =
+                        crate::zakura::regulation::WriterFence::new(service_cancel_token.clone());
                     (Some((wiring, generation, fence)), readmitted)
                 }
                 None => (None, false),
             };
-            if let Some((wiring, generation, fence)) = &routine {
-                use crate::zakura::regulation::{Current, Replacement, SessionKey};
-                if matches!(
-                    self.inner.requester_sessions.replace(
-                        peer_id.clone(),
-                        Current {
-                            key: SessionKey {
-                                conn_id,
-                                session_id
-                            },
-                            cancel: service_cancel_token.clone(),
-                            fence: fence.clone(),
-                            session: (),
-                        }
-                    ),
-                    Replacement::Refused
-                ) {
-                    // No session owns this admission. The kept session's
-                    // disconnect removes the closed entry.
-                    wiring.registry.close_session(&peer_id, *generation);
-                    return;
-                }
+            if let Some((_, _, fence)) = &routine {
+                use crate::zakura::regulation::{Current, SessionKey};
+                self.inner.requester_sessions.replace(
+                    peer_id.clone(),
+                    Current {
+                        key: SessionKey {
+                            conn_id,
+                            session_id,
+                        },
+                        cancel: service_cancel_token.clone(),
+                        fence: fence.clone(),
+                        session: (),
+                    },
+                );
                 block_sync_session.status_sender = Some(
                     self.inner
                         .status_senders
@@ -942,7 +936,7 @@ impl Service for BlockSyncService {
             let connection_cancel_token = connection_cancel_token.clone();
             let close_cause = close_cause.clone();
             move || {
-                close_cause.record("service_panic");
+                close_cause.record(CloseOutcome::SERVICE_PANIC);
                 connection_cancel_token.cancel();
             }
         };
@@ -977,6 +971,10 @@ impl Service for BlockSyncService {
                         let requester = super::regulated::live_requester::LiveRequester::new(
                             wiring.request_pool,
                             fence,
+                            crate::zakura::regulation::StallClose::new(
+                                connection_cancel_token.clone(),
+                                close_cause.clone(),
+                            ),
                             &recv,
                             block_sync_session.request_sender(),
                         );
@@ -1012,7 +1010,16 @@ impl Service for BlockSyncService {
                     }
                     None => drain_inbound(recv, run_cancel).await,
                 };
-                handle_pipe_exit("block-sync", &connection_cancel_token, &close_cause, result);
+                handle_pipe_exit(
+                    "block-sync",
+                    (
+                        ZAKURA_STREAM_BLOCK_SYNC,
+                        ZAKURA_REGULATED_BLOCK_SYNC_STREAM_VERSION,
+                    ),
+                    &connection_cancel_token,
+                    &close_cause,
+                    result,
+                );
             }
         };
         // Let the returned handle drop to detach the supervised task (like
@@ -1158,13 +1165,19 @@ async fn drain_inbound(mut recv: FramedRecv, cancel: CancellationToken) -> Resul
     }
 }
 
-#[cfg(test)]
+#[cfg(zakura_sim)]
+impl BlockSyncService {
+    /// A probe of the session slots this service reserves, for the
+    /// simulator's teardown check.
+    pub fn session_slots(&self) -> crate::zakura::SessionSlotsProbe {
+        self.inner.sessions.probe()
+    }
+}
+
+#[cfg(all(test, not(zakura_sim)))]
 mod requester_session_tests {
     use super::*;
-    use crate::zakura::{
-        regulation::{Current, SessionKey, WriterFence},
-        CloseCause,
-    };
+    use crate::zakura::regulation::{Current, SessionKey, WriterFence};
 
     fn with_session_slots(inbound: usize, outbound: usize) -> ZakuraBlockSyncConfig {
         let mut config = ZakuraBlockSyncConfig::default();
@@ -1233,8 +1246,8 @@ mod requester_session_tests {
             .expect("valid block-sync config");
         let peer = ZakuraPeerId::new(vec![41; 32]).unwrap();
         let connection = CancellationToken::new();
-        let cancel = CancellationToken::new();
-        let fence = WriterFence::new(connection.clone(), CloseCause::default());
+        let cancel = connection.child_token();
+        let fence = WriterFence::new(cancel.clone());
         let exchange = fence.open().unwrap();
         let writer = exchange.writer();
         assert!(writer.publish(|| {}));
@@ -1264,16 +1277,16 @@ mod requester_session_tests {
         service.remove_peer(&peer, 6);
         assert!(service.inner.requester_sessions.get(&peer).is_some());
         assert!(
-            !connection.is_cancelled(),
+            !cancel.is_cancelled(),
             "stale removal leaves the current fence open"
         );
         service.remove_peer(&peer, 7);
         assert!(service.inner.requester_sessions.get(&peer).is_none());
         assert!(
-            connection.is_cancelled(),
-            "removal fences the unanswered written exchange"
+            cancel.is_cancelled(),
+            "removal resets the session with the unanswered written exchange"
         );
-        assert!(cancel.is_cancelled());
+        assert!(!connection.is_cancelled(), "the reset keeps the connection");
         assert!(fence.open().is_none());
     }
 
@@ -1329,81 +1342,6 @@ mod requester_session_tests {
             next_event(&mut events).await,
             BlockSyncEvent::PeerConnected(session) if session.peer_id() == &peer
         ));
-    }
-
-    /// A same-connection replacement refused because the old session has a
-    /// started exchange closes the connection and keeps the old record. The
-    /// replacement's unused registry generation must not outlive the old
-    /// session's disconnect.
-    #[tokio::test]
-    async fn a_refused_replacement_leaves_no_registry_entry_after_the_old_session_ends() {
-        let mut relayed =
-            super::super::tests::RelayedBlockSync::spawn(ZakuraBlockSyncConfig::default());
-        let service = &relayed.service;
-        let wiring = service.inner.routine_wiring.as_ref().unwrap();
-        let peer = ZakuraPeerId::new(vec![44; 32]).unwrap();
-        let (conn_id, session_id) = (7, 3);
-        let generation = wiring
-            .registry
-            .admit_session(
-                &peer,
-                ServicePeerDirection::Outbound,
-                &wiring.config,
-                conn_id,
-                Instant::now(),
-            )
-            .generation();
-        let connection = CancellationToken::new();
-        let fence = WriterFence::new(connection.clone(), CloseCause::default());
-        let exchange = fence.open().unwrap();
-        let writer = exchange.writer();
-        assert!(writer.publish(|| {}));
-        assert!(writer.try_start(|| true));
-        let cancel = CancellationToken::new();
-        service.inner.requester_sessions.replace(
-            peer.clone(),
-            Current {
-                key: SessionKey {
-                    conn_id,
-                    session_id,
-                },
-                cancel: cancel.clone(),
-                fence,
-                session: (),
-            },
-        );
-        service.inner.active_peers.lock().unwrap().insert(
-            peer.clone(),
-            BlockSyncPeerRecord {
-                conn_id,
-                session_id,
-                direction: ServicePeerDirection::Outbound,
-                cancel_token: cancel,
-                generation: Some(generation),
-            },
-        );
-
-        let _stream = relayed.add_outbound(conn_id, &peer);
-        assert!(
-            connection.is_cancelled(),
-            "the started exchange closes the connection"
-        );
-        assert_eq!(
-            service.inner.active_peers.lock().unwrap()[&peer].session_id,
-            session_id,
-            "the old record stays until its teardown",
-        );
-
-        // The old session's teardown queues the first lifecycle event, since the
-        // refused replacement queued no connect.
-        service.inner.finish_session(&peer, conn_id, session_id);
-        let disconnect = relayed.next_event().await;
-        assert!(matches!(&disconnect, BlockSyncEvent::PeerDisconnected(gone) if gone == &peer));
-        assert_eq!(relayed.relay(disconnect).await, 0);
-        assert!(
-            !relayed.has_entry(&peer),
-            "the refused replacement's generation must not outlive the old session",
-        );
     }
 }
 
@@ -1829,8 +1767,8 @@ mod regulated_frame_tests {
         let MessageRole::Announcement { cadence } = stream.messages.unwrap()[0].role else {
             panic!("Status is an announcement")
         };
-        assert_eq!(cadence.capacity, 22);
-        assert_eq!(cadence.send_interval, Duration::from_secs(30));
+        assert_eq!(cadence.capacity, 602);
+        assert_eq!(cadence.send_interval, Duration::from_secs(1));
     }
 }
 
@@ -1838,13 +1776,13 @@ mod regulated_frame_tests {
 mod reactor_budget_tests {
     use super::*;
 
-    /// The default budget, term by term: status cadence 22 × 53 B, the
+    /// The default budget, term by term: status cadence 602 × 53 B, the
     /// protocol's 32,768 in-flight GetBlocks × 9 B, the 32 MiB cwnd cap and
     /// three frames on receive; one 2 MB block response plus the cwnd cap on
     /// output.
     #[test]
     fn the_default_block_sync_budget_counts_each_term() {
-        let table = 22 * 53 + 32_768 * 9;
+        let table = 602 * 53 + 32_768 * 9;
         let frame = 3 * 1024 * 1024 + 8;
         assert_eq!(u64::from(MAX_BS_FRAME_BYTES), frame);
         let response = 2_000_000 + 1 + 9 + 2 * 8;
@@ -1855,7 +1793,7 @@ mod reactor_budget_tests {
                 output: response + 32 * 1024 * 1024,
             }
         );
-        assert_eq!(BLOCK_SYNC_REACTOR_BUDGET.receive, 43_287_718);
+        assert_eq!(BLOCK_SYNC_REACTOR_BUDGET.receive, 43_318_458);
         assert_eq!(BLOCK_SYNC_REACTOR_BUDGET.output, 35_554_458);
         let config = ZakuraBlockSyncConfig::default();
         assert_eq!(

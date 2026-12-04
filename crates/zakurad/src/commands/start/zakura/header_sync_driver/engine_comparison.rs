@@ -54,6 +54,8 @@ pub(crate) struct ProductionState {
     pub(crate) authority: zakura_state::HeaderChainBodyEvidenceAuthority,
     /// Regtest.
     pub(crate) network: zakura_chain::parameters::Network,
+    /// The claim table every port over this state writes to.
+    pub(crate) announcement_claims: zakura_consensus::AnnouncementClaims,
 }
 
 impl ProductionState {
@@ -104,6 +106,7 @@ impl ProductionState {
             read_state,
             authority,
             network,
+            announcement_claims: Default::default(),
         }
     }
 
@@ -137,6 +140,7 @@ impl ProductionState {
             self.authority.clone(),
             self.network.clone(),
             snapshots,
+            self.announcement_claims.clone(),
         ))
     }
 }
@@ -171,7 +175,7 @@ async fn both() -> [Arc<dyn Port>; 2] {
 }
 
 /// `port`'s latest committed snapshot.
-fn snapshot(port: &dyn Port) -> zakura_header_chain::EngineSnapshot {
+pub(crate) fn snapshot(port: &dyn Port) -> zakura_header_chain::EngineSnapshot {
     port.selected_chain()
         .borrow()
         .clone()
@@ -180,7 +184,7 @@ fn snapshot(port: &dyn Port) -> zakura_header_chain::EngineSnapshot {
 
 /// Prepares and applies `headers` on `parent` through `port`. Returns their
 /// frontiers.
-async fn admit(
+pub(crate) async fn admit(
     port: &dyn Port,
     parent: Frontier,
     headers: &[Arc<block::Header>],
@@ -756,13 +760,14 @@ async fn adapter_deadlines_match_the_contract() {
         network: HeaderFixture::regtest().network().clone(),
         adapter_key: key.clone(),
         selected_chain: tokio::sync::watch::channel(None).1,
+        announcement_claims: Default::default(),
     };
     let anchor = HeaderFixture::regtest().anchor();
     let scope = HeaderWorkAuthority {
         header_generation: zakura_header_chain::HeaderGeneration::new(1),
         branch: zakura_header_chain::BranchId::new(anchor.hash, anchor.hash),
     };
-    let path = RetainedHeaderPath::from_adapter(&key, 1, peer(1), 1, anchor, anchor, scope);
+    let path = RetainedHeaderPath::from_adapter(&key, 1, peer(1), 1, anchor, anchor, scope, 0);
     let permit = LocatorReadPermit::new(
         Arc::new(tokio::sync::Semaphore::new(1))
             .try_acquire_owned()
@@ -840,12 +845,10 @@ async fn adapter_deadlines_match_the_contract() {
         .any(|outcome| outcome == Outcome::Fault(zakura_storage::header::Fault::LocalResource)));
 }
 
-/// `vct_repair_context` agrees: both answer `Stale`. The simulator always
-/// does. Production refuses any repair above the checkpoint ceiling, which
-/// `zakurad` sets to height 0 on Regtest, so on Regtest it always does too.
-/// Expected difference: on a network with checkpoints, production can
-/// resolve a repair that the simulator still answers `Stale`. Fixtures are
-/// Regtest only.
+/// `vct_repair_context` agrees: both answer `Stale`. Each refuses any
+/// repair above its checkpoint ceiling, which `zakurad` sets to height 0 on
+/// Regtest and the simulator keeps at 0 unless a fixture raises it, so on
+/// Regtest both always do.
 #[tokio::test]
 async fn vct_repair_context_matches_on_regtest() {
     let network = HeaderFixture::regtest().network().clone();

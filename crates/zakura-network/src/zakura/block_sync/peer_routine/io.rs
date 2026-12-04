@@ -26,6 +26,7 @@ use super::super::{
     reorder::BufferedBlockBody,
     sequencer_task::{charge_decoded_handoff, DecodedHandoffCharge, SequencedBody, SequencerView},
     state::{OutstandingBlockRange, RequestKey, ThroughputMeter, WriteOutcome},
+    wire::DecodedBlockPayload,
     work_queue::{RequestWriteStatus, WorkQueue},
     BlockSyncMisbehavior, BlockSyncPeerSession, ZakuraPeerId, ZakuraTrace,
 };
@@ -359,7 +360,10 @@ impl PeerIO {
             body,
             serialized_bytes,
             admitted_estimate_bytes,
-            self.peer.clone(),
+            super::super::events::BlockSupplier {
+                peer: self.peer.clone(),
+                conn_id: self.conn_id,
+            },
             received_at,
             self.sequencer_input_bytes.clone(),
             self.sequencer_input_decoded_attributed_memory_bytes.clone(),
@@ -436,7 +440,7 @@ pub(super) struct ReceivedBody<B = Arc<block::Block>> {
     pub(super) previous_block_hash: block::Hash,
     pub(super) block: B,
     /// The frame payload `block` was decoded from.
-    pub(super) raw_payload: Arc<[u8]>,
+    pub(super) raw_payload: DecodedBlockPayload,
     /// The length of `raw_payload`, measured on the per-peer task.
     pub(super) serialized_bytes: u64,
     pub(super) permit: mpsc::OwnedPermit<SequencedBody>,

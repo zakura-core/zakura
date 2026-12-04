@@ -30,7 +30,7 @@ use zakura_sim::{
         header_sync::{HeaderWire, WirePorts, WireScenario},
         run_prepared, HarnessError, LinkEntry, LinkSpec, NetScenario, Subsystem,
     },
-    model::{is_fault_cause, Label},
+    model::Label,
     observe::{DatagramOutcome, Entry, TransportFact},
     peer::{
         honest::{CreditSpec, GrantPolicy, HonestSpec, SubscribeSpec},
@@ -150,6 +150,7 @@ fn datagrams(report: &RunReport) -> Vec<Datagram> {
                 len,
                 outcome,
                 sent_at,
+                ..
             } => Some(Datagram {
                 at,
                 id: *id,
@@ -214,7 +215,7 @@ fn assert_conformant(report: &RunReport, ports: &WirePorts, tip: u32) {
             Observation::Transport {
                 event: TransportFact::CloseDecided { cause: Some(cause) },
                 ..
-            } => assert!(!is_fault_cause(cause), "a fault close: {cause}"),
+            } => assert!(!cause.is_fault(), "a fault close: {cause}"),
             Observation::Misbehavior { .. } => panic!("misbehavior: {:?}", entry.obs),
             _ => {}
         }
@@ -279,6 +280,7 @@ fn conformant_peers_survive_loss_and_reordering() {
             honest(PeerSpec::listening(), 120, None),
         ],
         policy: Policy::converging(),
+        budget: None,
     };
     let (mut lost, mut out_of_order) = (0, 0);
     for plan in inputs(64, 16_384) {
@@ -316,13 +318,15 @@ fn conformant_peers_survive_loss_and_reordering() {
 
 /// A focused Plan drops `peer-0`'s first QUIC Initial: datagram 0 on the
 /// fresh link from its first address to the node, sent before the node
-/// sent anything to it, so it can only be the client's first Initial. That
-/// link may lose one datagram and no other may lose any. The client then
-/// retransmits: a later datagram on that link, sent before the node sent
-/// anything, so an Initial too, reaches the node. The node admits the
-/// session within the production 10 s handshake timeout of the first send,
-/// every frame after admission is `Conformant`, no close has a fault cause,
-/// and the node syncs.
+/// sent anything to it, so it can only be the client's first Initial. The
+/// client's hello spans Initial datagrams 0 and 1, and datagram 2 adds
+/// padding. The node receives only part of the hello and can only
+/// acknowledge it. That link may lose one datagram and no other may lose
+/// any. The client's first datagram after the padded flight retransmits
+/// the missing Initial. The node admits the session within the
+/// production 10 s handshake timeout of the first send, every frame after
+/// admission is `Conformant`, no close has a fault cause, and the node
+/// syncs.
 ///
 /// This fails if the drop or the retransmission never happened, or if the
 /// admission waited past the handshake timeout.
@@ -337,6 +341,7 @@ fn a_lost_initial_is_retransmitted() {
         node: Chain::main(PRELOAD),
         peers: vec![honest(PeerSpec::dialing(), 120, None)],
         policy: Policy::converging(),
+        budget: None,
     };
     let to_node = link(peer, NODE_ADDR);
     let first = format!("drop:{to_node}:0");
@@ -359,21 +364,25 @@ fn a_lost_initial_is_retransmitted() {
         .iter()
         .filter(|d| d.link == to_node && d.outcome == DatagramOutcome::Sent)
         .collect();
-    let initial = sent.first().expect("the peer sent an Initial");
-    assert_eq!(initial.id, 0);
-    assert!(initial.at < node_first_sent, "sent before the node sent");
+    let [initial, second_half, padding, retransmitted, ..] = sent.as_slice() else {
+        panic!("the padded first flight and retransmission were sent: {sent:?}");
+    };
+    assert_eq!((initial.id, second_half.id, padding.id), (0, 1, 2));
+    assert!(
+        padding.at < node_first_sent,
+        "the whole first flight preceded the node's first send"
+    );
+    assert!(initial.len >= 1_200, "{initial:?}");
+    assert!(second_half.len >= 1_200, "{second_half:?}");
+    assert!(padding.len >= 1_200, "{padding:?}");
     let lost: Vec<&Datagram> = datagrams
         .iter()
         .filter(|d| d.outcome == DatagramOutcome::Lost)
         .collect();
     assert_eq!(lost.len(), 1, "one drop: {lost:?}");
     assert_eq!((lost[0].link.as_str(), lost[0].id), (to_node.as_str(), 0));
-    // A client Initial is padded to at least 1,200 bytes.
-    assert!(initial.len >= 1_200, "{initial:?}");
-    let retransmitted = sent
-        .iter()
-        .find(|d| d.at > lost[0].at && d.at < node_first_sent)
-        .expect("the client retransmitted before the node sent anything");
+    assert!(retransmitted.at > lost[0].at, "{retransmitted:?}");
+    assert!(retransmitted.sent_at > padding.sent_at, "{retransmitted:?}");
     assert!(retransmitted.len >= 1_200, "{retransmitted:?}");
     assert!(
         datagrams.iter().any(|d| d.link == to_node
@@ -428,6 +437,7 @@ fn a_handshake_timeout_is_neutral() {
             honest(PeerSpec::listening(), 120, None),
         ],
         policy: Policy::converging(),
+        budget: None,
     };
     let to_peer = link(NODE_ADDR, listener);
     let prefix = format!("drop:{to_peer}:");
@@ -527,7 +537,7 @@ struct Named {
 /// sits.
 fn peer_written(entries: &[Entry], connection: u64, frame: Named) -> Option<usize> {
     find(entries, |obs| {
-        matches!(obs, Observation::PeerWritten { connection: c, quic_stream, seq }
+        matches!(obs, Observation::PeerWritten { connection: c, quic_stream, seq, .. }
             if (*c, *quic_stream, *seq) == (connection, frame.quic_stream, frame.seq))
     })
 }

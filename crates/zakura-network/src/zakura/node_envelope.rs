@@ -25,7 +25,9 @@
 //! before producing it, and hold it until the last frame is written. Their frames
 //! are guarded, so they skip the transport output gate, and the retained bound adds
 //! the serving bound once. Each family's budget funds one session per connection
-//! that can serve at once, not per configured session slot.
+//! that can serve at once, not per configured session slot. `tx-relay`, while it
+//! is registered, builds a served body before it waits for its output grant and
+//! keeps one guarded `Inv` unwritten, so the bound adds both for each connection.
 
 use std::num::NonZeroU64;
 
@@ -127,10 +129,11 @@ impl NodeEnvelope {
         decoded_backend_blocks: u64,
     ) -> Result<Self, NodeEnvelopeError> {
         let block_sync = &config.zakura.block_sync;
-        let quic_bytes =
-            config
-                .zakura
-                .quic_memory_bytes(&config.network, limits.max_connections, custom_kinds);
+        let quic_bytes = config.zakura.quic_memory_bytes(
+            &config.network,
+            limits.total_connections(),
+            custom_kinds,
+        );
         let budget_bytes = config.zakura.peer_memory_budget_bytes;
         if quic_bytes > u128::from(budget_bytes) {
             return Err(NodeEnvelopeError::PeerMemoryBudget {
@@ -169,7 +172,7 @@ impl NodeEnvelope {
 /// The node output budgets of every serving family on a node with this
 /// configuration and `limits`' admitted connections, summed.
 fn serve_output_bytes(config: &Config, limits: &ZakuraLocalLimits) -> u128 {
-    let connections = limits.max_connections;
+    let connections = limits.total_connections();
     let block_sync = config
         .zakura
         .block_sync
@@ -188,9 +191,42 @@ fn serve_output_bytes(config: &Config, limits: &ZakuraLocalLimits) -> u128 {
             headers.node_serve_output_bytes,
         )
         .node_output_bytes,
-        discovery_serving_output_bytes(limits.max_connections),
+        discovery_serving_output_bytes(limits.total_connections()),
     ]
     .into_iter()
     .map(u128::from)
-    .sum()
+    .sum::<u128>()
+        + tx_relay_held_output_bytes(config, limits)
+        + bpv1_held_output_bytes(config, limits)
+}
+
+/// What `tx-relay` holds for the transport outside its output gates on a node
+/// with `limits`' admitted connections, or nothing while it is off. See
+/// [`SESSION_HELD_OUTPUT_BYTES`](crate::zakura::tx_relay::wire::SESSION_HELD_OUTPUT_BYTES).
+fn tx_relay_held_output_bytes(config: &Config, limits: &ZakuraLocalLimits) -> u128 {
+    if !config.zakura.tx_relay.enabled {
+        return 0;
+    }
+    u128::try_from(limits.total_connections())
+        .unwrap_or(u128::MAX)
+        .saturating_mul(u128::from(
+            crate::zakura::tx_relay::wire::SESSION_HELD_OUTPUT_BYTES,
+        ))
+}
+
+/// What BPv1 holds for the transport outside its output gates, or nothing while
+/// it is off (`dual-6`). BPv1 runs one session per admitted connection, up to
+/// its `max_sessions`.
+fn bpv1_held_output_bytes(config: &Config, limits: &ZakuraLocalLimits) -> u128 {
+    if !config.zakura.bpv1.enabled {
+        return 0;
+    }
+    let sessions = limits
+        .total_connections()
+        .min(config.zakura.bpv1.max_sessions);
+    u128::try_from(sessions)
+        .unwrap_or(u128::MAX)
+        .saturating_mul(u128::from(
+            crate::zakura::bpv1::BPV1_SESSION_HELD_OUTPUT_BYTES,
+        ))
 }

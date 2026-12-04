@@ -6,23 +6,25 @@ use std::{
 };
 
 use thiserror::Error;
-use zakura_quic::NodeId;
+use zakura_chain::miner_mesh::GatewayId;
+use zakura_quic::{NodeId, NodeKeyList};
 use zakura_rt::collections::{HashMap, HashSet};
 
 use super::protocol::{
     advertised_services, entry_is_expired, hello_verdict, normalize_direct_addrs,
-    normalize_services, push_unique_service, BookChange, DialAdmission, DialCandidateExclusions,
-    DisclosureKey, DiscoveryBookError, DiscoveryRecordValidationContext, DiscoveryWireError,
-    ImportBatchOutcome, ImportOutcome, RecordVerdict, Services, ZakuraCachedLiveServiceSummary,
+    normalize_services, push_unique_service, AddressScope, BookChange, DialAdmission,
+    DialCandidateExclusions, DialTarget, DisclosureKey, DiscoveryBookError, DiscoveryRecordError,
+    DiscoveryRecordValidationContext, DiscoveryWireError, ImportBatchOutcome, ImportOutcome,
+    RecordVerdict, Services, VerifiedPersistedEntry, ZakuraCachedLiveServiceSummary,
     ZakuraDiscoveryBook, ZakuraDiscoveryConfig, ZakuraDiscoveryDialCandidate, ZakuraDiscoveryEntry,
-    ZakuraDiscoveryLocalConfig, ZakuraDiscoveryPersistedEntry, ZakuraNodeRecord,
-    ZakuraNodeRecordBody, ZakuraServiceId, DEFAULT_LIVE_SERVICE_SUMMARY_TTL,
-    MAX_DISCOVERY_EXCLUDED_NODE_IDS, MAX_SERVICE_SUMMARIES_PER_RESPONSE,
+    ZakuraDiscoveryLocalConfig, ZakuraNodeRecord, ZakuraNodeRecordBody, ZakuraServiceId,
+    DEFAULT_LIVE_SERVICE_SUMMARY_TTL, MAX_DISCOVERY_EXCLUDED_NODE_IDS,
+    MAX_SERVICE_SUMMARIES_PER_RESPONSE,
 };
 use super::verified::VerifiedRecord;
 use crate::zakura::{
-    ServiceAdmissionDecision, ServicePeerDirection, ServicePeerSnapshot, ZakuraConnId,
-    ZakuraNetworkId, ZakuraPeerId,
+    CloseRow, GatewayMatch, ServiceAdmissionDecision, ServicePeerDirection, ServicePeerSnapshot,
+    ZakuraConnId, ZakuraNetworkId, ZakuraPeerId,
 };
 
 /// The identity of one discovery stream session: its peer, its connection,
@@ -73,6 +75,20 @@ impl SessionRecordError {
             Self::Import(error) => hello_verdict(error),
         }
     }
+
+    /// The close-spec row a `Hello` breaks when its [`Self::verdict`] is
+    /// `Disconnect`.
+    pub(super) fn close_row(&self) -> CloseRow {
+        match self {
+            Self::Import(DiscoveryBookError::MismatchedConnectedPeerRecord) => {
+                CloseRow::DISCO_CLOSE_6
+            }
+            Self::Import(DiscoveryBookError::Record(
+                DiscoveryRecordError::Wire(_) | DiscoveryRecordError::MalformedNodeId,
+            )) => CloseRow::DISCO_CLOSE_5,
+            Self::Superseded | Self::Import(_) => CloseRow::DISCO_CLOSE_7,
+        }
+    }
 }
 
 /// Discovery's shared logical state: the record book, the connected peers'
@@ -94,6 +110,7 @@ impl SessionRecordError {
 /// their relay's node id as provenance, not a session.
 #[derive(Debug)]
 pub(super) struct DiscoveryState {
+    pub(super) peer_query_reserve: Option<super::protocol::PeerQueryReserve>,
     book: ZakuraDiscoveryBook,
     active_services: HashMap<NodeId, ZakuraActiveServiceEntry>,
     admitted_peers: HashMap<ZakuraPeerId, ZakuraDiscoveryAdmittedPeer>,
@@ -195,7 +212,7 @@ impl ZakuraActiveServiceEntry {
 /// proposes.
 #[derive(Clone, Debug)]
 pub(super) struct LocalRecordState {
-    node_id: NodeId,
+    keys: NodeKeyList,
     direct_addrs: Vec<SocketAddr>,
     services: Vec<ZakuraServiceId>,
     zakura_protocol_min: u16,
@@ -219,8 +236,11 @@ impl LocalRecordState {
             .map(|sequence| sequence.saturating_add(1))
             .unwrap_or(0);
         Ok(Self {
-            node_id: config.secret_key.public(),
-            direct_addrs: normalize_direct_addrs(config.direct_addrs.clone()),
+            keys: config.secret_key.key_list().clone(),
+            direct_addrs: normalize_direct_addrs(
+                config.direct_addrs.clone(),
+                AddressScope::for_network(config.network_id),
+            ),
             services: advertised_services(config.services.clone())?,
             zakura_protocol_min: config.zakura_protocol_min,
             zakura_protocol_max: config.zakura_protocol_max,
@@ -243,7 +263,7 @@ impl LocalRecordState {
         let sequence = self.next_sequence.max(wall_clock_sequence);
         self.next_sequence = sequence.saturating_add(1);
         ZakuraNodeRecordBody {
-            node_id: self.node_id,
+            keys: self.keys.clone(),
             direct_addrs: self.direct_addrs.clone(),
             services: self.services.clone(),
             zakura_protocol_min: self.zakura_protocol_min,
@@ -268,9 +288,11 @@ impl DiscoveryState {
         Self {
             book: ZakuraDiscoveryBook::with_disclosure_key(
                 config.book_limits,
-                Some(local.node_id),
+                Some(local.keys.node_id()),
                 disclosure_key,
-            ),
+            )
+            .with_address_scope(AddressScope::for_network(local.network_id)),
+            peer_query_reserve: None,
             active_services: HashMap::new(),
             admitted_peers: HashMap::new(),
             local,
@@ -397,6 +419,30 @@ impl DiscoveryState {
         )
     }
 
+    /// Checks the state's invariants: the admitted sessions of each direction
+    /// fit its cap, each retained hint holds its record or a live summary, and
+    /// the book keeps its own invariants.
+    #[cfg(any(test, feature = "p2p-fuzz"))]
+    pub(super) fn assert_invariants(&self) {
+        const PROPERTY: &str = "discovery/session-installation";
+        let limits = &self.config.peer_limits;
+        let (inbound, outbound) = (
+            self.admitted_in(ServicePeerDirection::Inbound),
+            self.admitted_in(ServicePeerDirection::Outbound),
+        );
+        assert!(
+            inbound <= limits.max_inbound_peers && outbound <= limits.max_outbound_peers,
+            "{PROPERTY}: {inbound} inbound and {outbound} outbound sessions exceed a direction cap"
+        );
+        assert!(
+            self.active_services
+                .values()
+                .all(|entry| entry.record.is_some() || !entry.live_summaries.is_empty()),
+            "{PROPERTY}: a retained hint holds nothing"
+        );
+        self.book.assert_invariants();
+    }
+
     fn admitted_in(&self, direction: ServicePeerDirection) -> usize {
         self.admitted_peers
             .values()
@@ -415,7 +461,7 @@ impl DiscoveryState {
             .max_excluded_node_ids
             .min(MAX_DISCOVERY_EXCLUDED_NODE_IDS);
         let mut excluded = Vec::with_capacity(max);
-        push_excluded_node_id(&mut excluded, self.local.node_id, max);
+        push_excluded_node_id(&mut excluded, self.local.keys.node_id(), max);
         for node_id in connected {
             push_excluded_node_id(&mut excluded, *node_id, max);
         }
@@ -439,7 +485,7 @@ impl DiscoveryState {
         &self,
         record: ZakuraNodeRecord,
     ) -> Result<VerifiedRecord, ZakuraNodeRecord> {
-        let node_id = record.body.node_id;
+        let node_id = record.body.node_id();
         let record = match self.book.get(&node_id) {
             Some(entry) => match entry.verified_record().covering(record) {
                 Ok(verified) => return Ok(verified),
@@ -537,7 +583,7 @@ impl DiscoveryState {
             });
         }
 
-        let peer_node_id = record.body.node_id;
+        let peer_node_id = record.body.node_id();
         let services = normalize_services(record.body.services.clone());
         let context = self.validation_context(now);
         let import_result = self.book.import_verified_record(
@@ -675,16 +721,18 @@ impl DiscoveryState {
             .import_static_record_tracked(record, now, &context, changes)
     }
 
-    /// Re-validates and imports entries loaded from persistent storage.
-    pub(super) fn import_persisted_entries(
+    /// Stores book file entries whose records passed their author checks,
+    /// and counts each in `outcome`.
+    pub(super) fn install_persisted_entries(
         &mut self,
-        entries: impl IntoIterator<Item = ZakuraDiscoveryPersistedEntry>,
+        entries: Vec<VerifiedPersistedEntry>,
         now: u64,
+        outcome: &mut ImportBatchOutcome,
         changes: &mut Vec<BookChange>,
-    ) -> ImportBatchOutcome {
+    ) {
         let context = self.validation_context(now);
         self.book
-            .import_persisted_entries_tracked(entries, now, &context, changes)
+            .install_persisted_entries(entries, now, &context, outcome, changes);
     }
 
     /// Returns a bounded peer sample for `requester`, at most the configured
@@ -709,11 +757,12 @@ impl DiscoveryState {
         )
     }
 
-    /// Returns how many discovery dials may start with `connected` connections
-    /// and `in_flight` dials.
-    pub(super) fn dial_slot_limit(&self, connected: usize, in_flight: usize) -> usize {
+    /// Returns how many ordinary discovery dials may start with
+    /// `ordinary_occupied` registered peers and in-flight dials outside the
+    /// preferred set, `in_flight` dials in all.
+    pub(super) fn dial_slot_limit(&self, ordinary_occupied: usize, in_flight: usize) -> usize {
         super::protocol::discovery_dial_slot_limit(
-            connected,
+            ordinary_occupied,
             in_flight,
             self.config.max_zakura_connections,
             self.config.discovery_connection_headroom,
@@ -752,6 +801,21 @@ impl DiscoveryState {
             rng,
             admit,
         );
+    }
+
+    /// What the book knows about the node `gateway` names and dialing it at
+    /// `now`, under the configured dial backoff, as
+    /// [`ZakuraDiscoveryBook::gateway_target`] says.
+    pub(super) fn gateway_target(
+        &self,
+        gateway: &GatewayId,
+        now: u64,
+    ) -> GatewayMatch<(NodeId, DialTarget)> {
+        self.book.gateway_target(
+            gateway,
+            now,
+            (self.config.dial_backoff_base, self.config.dial_backoff_max),
+        )
     }
 
     /// Returns the admitted sessions by node id: connection, session, and whether outbound.

@@ -17,6 +17,8 @@ use crate::zakura::{
 const TEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a test waits for a worker that should have ended.
 const END_WAIT: Duration = Duration::from_secs(3);
+/// The idle timeout of the cases that stall.
+const STALL: Duration = Duration::from_millis(300);
 /// The connection ID the tests register.
 const CONN: ZakuraConnId = 7;
 /// The remote address of the tests' connection.
@@ -120,9 +122,47 @@ async fn run_worker(
     subscription: bool,
     outbound: Option<Frame>,
 ) -> Result<Run, BoxError> {
+    run_worker_with(
+        bytes,
+        Setup {
+            subscription,
+            outbound,
+            ..Setup::default()
+        },
+    )
+    .await
+}
+
+/// How [`run_worker_with`] sets up the worker.
+#[derive(Default)]
+struct Setup {
+    /// The reader's precheck holds one subscription with the row's whole
+    /// credit.
+    subscription: bool,
+    /// The node sends `Close` for that subscription before the peer's bytes
+    /// arrive.
+    closed: bool,
+    /// The frame the service sends after the peer's bytes.
+    outbound: Option<Frame>,
+    /// The connection's idle timeout, which bounds a frame read once its
+    /// first byte arrives.
+    idle_timeout: Option<Duration>,
+}
+
+/// [`run_worker`] with the whole [`Setup`].
+async fn run_worker_with(bytes: &[u8], setup: Setup) -> Result<Run, BoxError> {
+    let Setup {
+        subscription,
+        closed,
+        outbound,
+        idle_timeout,
+    } = setup;
     let mut link = Link::connect().await?;
     let mut context = tabled_context(Some(rows()), 128);
     context.inbound_frame_cap = RegtestMessage::LAYOUT[0].frame_cap;
+    if let Some(idle_timeout) = idle_timeout {
+        context.limits.idle_timeout = idle_timeout;
+    }
     let recorder = Arc::new(Recorder::default());
     let conn = registered_tap(recorder.clone());
     context.close_cause.observe_with(conn.clone());
@@ -134,6 +174,9 @@ async fn run_worker(
     context.precheck.observe_with(tap.clone());
     if subscription {
         let tools = subscribed(Some(RegulationTap::new(tap.clone(), |id| *id)));
+        if closed {
+            tools.lock().close(&1).expect("the subscription is open");
+        }
         context.precheck.attach(Arc::new(tools.admitting()));
     }
     let prelude = StreamPrelude {
@@ -177,6 +220,81 @@ async fn run_worker(
         ended,
         quic_stream,
     })
+}
+
+/// The close outcomes the observer saw, in order.
+fn decided(events: &[TransportEvent]) -> Vec<Option<CloseOutcome>> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            TransportEvent::CloseDecided { cause, .. } => Some(*cause),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A slow link retires its session without a connection close decision.
+/// The reader can still admit a full page within credit after the node sent `Close`.
+#[tokio::test]
+async fn a_crossing_and_a_slow_link_retire_only_the_session() -> Result<(), BoxError> {
+    let _guard = zakura_test::init();
+    let len = largest_page();
+    let page = [header(v9::message_type::HEADERS, len), vec![0; len]].concat();
+    let stall = header(v9::message_type::STATUS, 4)[..3].to_vec();
+    for (crossing, bytes) in [(true, [page, stall.clone()].concat()), (false, stall)] {
+        let run = run_worker_with(
+            &bytes,
+            Setup {
+                subscription: true,
+                closed: true,
+                idle_timeout: Some(STALL),
+                ..Setup::default()
+            },
+        )
+        .await?;
+        assert!(run.ended, "crossing {crossing}: {:?}", run.events);
+        let reserved = run.events.iter().any(|event| {
+            matches!(
+                event,
+                TransportEvent::Regulated {
+                    transition: Transition::HeaderChecked {
+                        seq: 0,
+                        outcome: HeaderCheck::Reserved { .. },
+                    },
+                    ..
+                }
+            )
+        });
+        assert_eq!(reserved, crossing, "{:?}", run.events);
+        assert!(decided(&run.events).is_empty(), "crossing {crossing}");
+    }
+    Ok(())
+}
+
+/// A local failure reaches the final connection observer as a neutral close:
+/// a supervised service pipe that panics records the service-panic outcome,
+/// as every service's panic hook does.
+#[tokio::test]
+async fn a_local_failure_closes_neutral() {
+    let recorder = Arc::new(Recorder::default());
+    let cause = CloseCause::new();
+    cause.observe_with(registered_tap(recorder.clone()));
+    let hook_cause = cause.clone();
+    let pipe = crate::zakura::spawn_supervised_pipe(
+        "failing_pipe",
+        test_peer(53),
+        CancellationToken::new(),
+        || {},
+        move || hook_cause.record(CloseOutcome::SERVICE_PANIC),
+        async { panic!("local port failure") },
+    );
+    let error = pipe.await.expect_err("the panic ends the pipe");
+    assert!(error.is_panic());
+    assert_eq!(
+        decided(&recorder.events()),
+        [Some(CloseOutcome::SERVICE_PANIC)]
+    );
+    assert!(!CloseOutcome::SERVICE_PANIC.is_fault());
 }
 
 /// A page one byte over the row's maximum is refused by the row's length
@@ -231,7 +349,8 @@ async fn the_length_guard_alone_closes_an_oversize_page() -> Result<(), BoxError
             TransportEvent::CloseDecided {
                 remote: REMOTE,
                 conn_id: Some(CONN),
-                cause: Some("ordered_read_rejected"),
+                // The length guard caps the frame at the row's maximum.
+                cause: Some(CloseOutcome::fault(900, 1, CloseRow::REG_CLOSE_1)),
             },
         ]
     );
@@ -261,7 +380,7 @@ async fn oversize_header_is_read_then_closed() -> Result<(), BoxError> {
             TransportEvent::CloseDecided {
                 remote: REMOTE,
                 conn_id: Some(CONN),
-                cause: Some("ordered_read_rejected"),
+                cause: Some(CloseOutcome::fault(900, 1, CloseRow::REG_CLOSE_1)),
             },
         ]
     );
@@ -340,8 +459,9 @@ fn close_is_decided_once() {
     let recorder = Arc::new(Recorder::default());
     let cause = CloseCause::new();
     cause.observe_with(registered_tap(recorder.clone()));
-    cause.record("first");
-    cause.record("second");
+    let first = CloseOutcome::neutral(NeutralCause::Timeout, "first");
+    cause.record(first);
+    cause.record(CloseOutcome::SERVICE_PANIC);
     cause.cancelled_without_cause();
     cause.torn_down();
     assert_eq!(
@@ -350,7 +470,7 @@ fn close_is_decided_once() {
             TransportEvent::CloseDecided {
                 remote: REMOTE,
                 conn_id: Some(CONN),
-                cause: Some("first"),
+                cause: Some(first),
             },
             TransportEvent::TornDown { conn_id: CONN },
         ]
@@ -428,7 +548,7 @@ fn observer_panic_unwinds_with_its_own_payload() {
     let cause = CloseCause::new();
     cause.observe_with(registered_tap(Arc::new(Panics)));
     let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        cause.record("fault");
+        cause.record(CloseOutcome::fault(900, 1, CloseRow::REG_CLOSE_2));
     }))
     .expect_err("the observer panics");
     assert_eq!(payload.downcast_ref::<&str>(), Some(&"observer boom"));
@@ -647,8 +767,7 @@ impl TransportObserver for EndWatcher {
 fn end_claimed_precedes_the_exchange_end() {
     let watcher = Arc::new(EndWatcher::default());
     let tap = Arc::new(StreamTap::new(registered_tap(watcher.clone()), 4));
-    let fence =
-        crate::zakura::regulation::WriterFence::new(CancellationToken::new(), CloseCause::new());
+    let fence = crate::zakura::regulation::WriterFence::new(CancellationToken::new());
     let exchange = fence.open().expect("a fresh fence opens");
     *watcher.writer.lock().expect("no test panics holding it") = Some(exchange.writer());
     let limits = SubscriptionLimits::from_rule(&v9::SUBSCRIBE_HEADERS)
@@ -683,8 +802,7 @@ fn end_claimed_precedes_the_exchange_end() {
 fn open_retracted_precedes_the_exchange_drop() {
     let watcher = Arc::new(EndWatcher::default());
     let tap = Arc::new(StreamTap::new(registered_tap(watcher.clone()), 4));
-    let fence =
-        crate::zakura::regulation::WriterFence::new(CancellationToken::new(), CloseCause::new());
+    let fence = crate::zakura::regulation::WriterFence::new(CancellationToken::new());
     let exchange = fence.open().expect("a fresh fence opens");
     *watcher.writer.lock().expect("no test panics holding it") = Some(exchange.writer());
     let limits = SubscriptionLimits::from_rule(&v9::SUBSCRIBE_HEADERS)
@@ -737,7 +855,7 @@ async fn an_observer_panic_in_a_pipe_unwinds_once() {
         test_peer(52),
         CancellationToken::new(),
         || {},
-        move || hook_cause.record("service_panic"),
+        move || hook_cause.record(CloseOutcome::SERVICE_PANIC),
         async move {
             conn.emit(TransportEvent::TornDown { conn_id: CONN });
         },
@@ -746,35 +864,55 @@ async fn an_observer_panic_in_a_pipe_unwinds_once() {
     assert!(error.is_panic());
     let payload = error.into_panic();
     assert_eq!(payload.downcast_ref::<&str>(), Some(&"observer boom"));
-    assert_eq!(cause.get_or("unset"), "service_panic");
+    assert_eq!(cause.get(), Some(CloseOutcome::SERVICE_PANIC));
 }
 
-/// An inbound connection that finds no admission permit left when the
-/// handler takes it over is refused before registration, keyed by its
-/// remote address.
+/// An inbound connection whose claim finds a budget full is refused before
+/// registration, keyed by its remote address and named by that budget.
 #[tokio::test]
 async fn an_inbound_connection_without_a_permit_is_refused() -> Result<(), BoxError> {
     let _guard = zakura_test::init();
-    let link = Link::connect().await?;
-    let config = crate::Config::default();
-    let recorder = Arc::new(Recorder::default());
-    let handler = ZakuraProtocolHandler::new(
-        ZakuraSupervisorHandle::new(8),
-        config.network.clone(),
-        ZakuraHandshakeConfig::for_network(&config.network),
-        ZakuraLocalLimits::from_config(&config),
-    )
-    .with_transport_observer(recorder.clone());
-    let connection = link.connection.clone();
-    handler.serve_inbound(connection.clone(), None).await;
-    assert_eq!(
-        recorder.events(),
-        vec![TransportEvent::HandshakeRefused {
-            remote: connection.admitted_addr(),
-            reason: "admission".to_owned(),
-        }]
-    );
-    link.close().await;
+    for (refusal, reason) in [
+        (InboundRefusal::Admission, "admission"),
+        (
+            InboundRefusal::PendingHandshake,
+            "Zakura resource limit exceeded: pending handshake",
+        ),
+    ] {
+        let link = Link::connect().await?;
+        let config = crate::Config::default();
+        let recorder = Arc::new(Recorder::default());
+        let handler = ZakuraProtocolHandler::new(
+            ZakuraSupervisorHandle::new(8),
+            config.network.clone(),
+            ZakuraHandshakeConfig::for_network(&config.network),
+            ZakuraLocalLimits::from_config(&config),
+        )
+        .with_transport_observer(recorder.clone());
+        let connection = link.connection.clone();
+        handler
+            .serve_inbound(connection.clone(), Err(refusal))
+            .await;
+        assert_eq!(
+            recorder.events(),
+            vec![
+                TransportEvent::HandshakeRefused {
+                    remote: connection.admitted_addr(),
+                    shared_id: connection.shared_id(),
+                    reason: reason.to_owned(),
+                },
+                TransportEvent::Handshake {
+                    remote: connection.admitted_addr(),
+                    shared_id: connection.shared_id(),
+                    stage: "released",
+                    validation: None,
+                    error: None,
+                    elapsed: None,
+                },
+            ]
+        );
+        link.close().await;
+    }
     Ok(())
 }
 
@@ -971,6 +1109,76 @@ async fn regulation_events_name_the_frames_that_caused_them() -> Result<(), BoxE
         })
         .collect();
     assert_eq!(tagged, [Some(1), Some(3)]);
+    Ok(())
+}
+
+/// An admitted stream's QUIC send stream runs at the priority its service
+/// declares, so header announcements go ahead of bulk transfer queued on the
+/// same connection.
+#[tokio::test]
+async fn an_admitted_stream_runs_at_its_declared_priority() -> Result<(), BoxError> {
+    use crate::zakura::{
+        header_sync::v9::CommonMessage, testkit::HostilePeer, Status, ZAKURA_CAP_HEADER_SYNC,
+    };
+    use zakura_chain::{parameters::Network, serialization::ZcashDeserializeInto};
+    use zakura_test::vectors::BLOCK_MAINNET_GENESIS_BYTES;
+
+    let _guard = zakura_test::init();
+    let genesis: Arc<Block> = Arc::new(BLOCK_MAINNET_GENESIS_BYTES.zcash_deserialize_into()?);
+    let anchor = (block::Height(0), genesis.hash());
+    let recorder = Arc::new(Recorder::default());
+    let node = ZakuraTestNode::builder(82)
+        .header_sync_driver(
+            Network::Mainnet,
+            anchor,
+            crate::zakura::FullStateFrontiers {
+                finalized_height: anchor.0,
+                verified_block_tip: anchor.0,
+                verified_block_hash: anchor.1,
+            },
+            Some(anchor),
+        )
+        .transport_observer(recorder.clone())
+        .spawn()
+        .await?;
+    let peer =
+        HostilePeer::connect_native_with_capabilities(&node, 83, ZAKURA_CAP_HEADER_SYNC).await?;
+    peer.send_header_sync_message(&CommonMessage::Status(Status {
+        work_anchor_height: anchor.0,
+        work_anchor_hash: anchor.1,
+        selected_tip_height: anchor.0,
+        selected_tip_hash: anchor.1,
+        suffix_cumulative_work: zakura_chain::work::difficulty::U256::from(1_u8),
+        oldest_retained_height: anchor.0,
+        max_headers_per_response: 16,
+        max_subscriptions: 1,
+        max_message_bytes: 1_000_000,
+        tree_aux_schema_mask: 0,
+    }))
+    .await?;
+
+    let admitted = |events: Vec<TransportEvent>| {
+        events.into_iter().find_map(|event| match event {
+            TransportEvent::Admitted {
+                kind: ZAKURA_STREAM_HEADER_SYNC,
+                priority,
+                ..
+            } => Some(priority),
+            _ => None,
+        })
+    };
+    let priority = timeout(TEST_TIMEOUT, async {
+        loop {
+            if let Some(priority) = admitted(recorder.events()) {
+                return priority;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    let declared = CommonMessage::LAYOUT[0].priority;
+    assert_ne!(declared, 0, "header sync outranks bulk transfer");
+    assert_eq!(priority, declared);
     Ok(())
 }
 

@@ -30,7 +30,7 @@ use std::{
 };
 
 use futures::{future::FutureExt, stream::Stream};
-use tokio::sync::{broadcast, mpsc, oneshot, Notify};
+use tokio::sync::{broadcast, oneshot, Notify};
 use tower::{
     buffer::Buffer,
     timeout::Timeout,
@@ -46,6 +46,7 @@ use zakura_chain::{
     transaction::UnminedTxId,
 };
 use zakura_consensus::{error::TransactionError, transaction};
+use zakura_jsonl_trace::JsonlEventEmitter;
 use zakura_network::{self as zn, PeerSocketAddr};
 use zakura_node_services::mempool::{
     CreatedOrSpent, Gossip, MempoolChange, MempoolDisabledError, MempoolTxSubscriber, QueueSource,
@@ -56,8 +57,10 @@ use zakura_state as zs;
 use zakura_state::{ChainTipChange, TipAction};
 
 use crate::components::sync::SyncStatus;
+use trace::{MempoolTrace, TipProcessing};
 
 pub mod config;
+pub(crate) mod core;
 mod crawler;
 pub mod downloads;
 mod error;
@@ -66,6 +69,7 @@ mod peer_cooldown;
 mod pending_outputs;
 mod queue_checker;
 mod storage;
+mod trace;
 
 /// Supplies named, timed storage operations to a benchmark harness.
 #[cfg(feature = "mempool-bench")]
@@ -171,13 +175,75 @@ fn transaction_ban_peer(error: &TransactionDownloadVerifyError) -> Option<PeerSo
         return None;
     };
 
-    let bans = match peer_action(error) {
-        PeerAction::Ban => true,
-        PeerAction::BanV5AndLater => *transaction_version >= 5,
-        PeerAction::Cooldown | PeerAction::Ignore => false,
-    };
+    failure_bans(error, *transaction_version).then_some(*advertiser_addr)
+}
 
-    bans.then_some(*advertiser_addr)
+/// Whether `error` is a failure on this node that says nothing about the
+/// transaction: a failed state lookup, or an internal error. The lock-time
+/// check turns a failed median-time lookup into its own error. Neither pool
+/// caches these as rejections, so the same transaction can be tried again at
+/// the same tip.
+pub(crate) fn is_local_failure(error: &TransactionError) -> bool {
+    matches!(
+        error,
+        TransactionError::StateUnavailable(_)
+            | TransactionError::ValidateMempoolLockTimeError(_)
+            | TransactionError::InternalDowncastError(_)
+    )
+}
+
+/// Whether a verification failure with `error` bans the peer that relayed a
+/// transaction of `transaction_version`. Both pools use this. See
+/// [`peer_action`].
+pub(crate) fn failure_bans(error: &TransactionError, transaction_version: u32) -> bool {
+    match peer_action(error) {
+        PeerAction::Ban => true,
+        PeerAction::BanV5AndLater => transaction_version >= 5,
+        PeerAction::Cooldown | PeerAction::Ignore => false,
+    }
+}
+
+/// Whether a verification failure with `error` starts a cooldown for the
+/// peer that relayed a transaction of `transaction_version` declaring
+/// `transaction_network_upgrade`. The transaction was verified for the block
+/// whose upgrade is `tip_upgrade`, and `grace_period_upgrade` is the upgrade
+/// before it if that block is in the upgrade's grace period. Both pools use
+/// this. [`transaction_cooldown_peer`] adds today's pool's checks of the
+/// peer and the tip.
+pub(crate) fn failure_cools_down(
+    error: &TransactionError,
+    transaction_version: u32,
+    transaction_network_upgrade: Option<NetworkUpgrade>,
+    tip_upgrade: NetworkUpgrade,
+    grace_period_upgrade: Option<NetworkUpgrade>,
+) -> bool {
+    let cools_down = match peer_action(error) {
+        PeerAction::Cooldown => true,
+        PeerAction::BanV5AndLater => transaction_version < 5,
+        PeerAction::Ban | PeerAction::Ignore => false,
+    };
+    if !cools_down {
+        return false;
+    }
+
+    // Tip timestamps can be up to two hours in the future, so this node can
+    // pass the tip distance check while its tip is before an upgrade that the
+    // network has activated. A transaction that declares a later upgrade than
+    // the tip's shows that this node can be behind, so it starts no cooldown.
+    // Below NU5, the verifier does not check branch IDs, so such a transaction
+    // can fail with other errors.
+    if transaction_network_upgrade.is_some_and(|upgrade| upgrade > tip_upgrade) {
+        return false;
+    }
+
+    // A peer whose tip lags an upgrade activation relays transactions built
+    // for the previous upgrade. Those transactions can fail with signature or
+    // pool rule errors. So shortly after an activation,
+    // a transaction that declares the previous upgrade, or declares no
+    // upgrade, starts no cooldown.
+    !grace_period_upgrade.is_some_and(|previous_upgrade| {
+        transaction_network_upgrade.is_none_or(|upgrade| upgrade == previous_upgrade)
+    })
 }
 
 /// The number of blocks after a network upgrade activates during which a
@@ -236,34 +302,17 @@ fn transaction_cooldown_peer(
         return None;
     }
 
-    let cools_down = match peer_action(error) {
-        PeerAction::Cooldown => true,
-        PeerAction::BanV5AndLater => *transaction_version < 5,
-        PeerAction::Ban | PeerAction::Ignore => false,
-    };
-
-    if !cools_down || tip_height.is_none() || *tip_height != best_tip_height {
+    if tip_height.is_none() || *tip_height != best_tip_height {
         return None;
     }
 
-    // Tip timestamps can be up to two hours in the future, so this node can
-    // pass the tip distance check while its tip is before an upgrade that the
-    // network has activated. A transaction that declares a later upgrade than
-    // the tip's shows that this node can be behind, so it starts no cooldown.
-    // Below NU5, the verifier does not check branch IDs, so such a transaction
-    // can fail with other errors.
-    if transaction_network_upgrade.is_some_and(|upgrade| upgrade > tip_upgrade) {
-        return None;
-    }
-
-    // A peer whose tip lags an upgrade activation relays transactions built
-    // for the previous upgrade. Those transactions can fail with signature or
-    // pool rule errors. So shortly after an activation,
-    // a transaction that declares the previous upgrade, or declares no
-    // upgrade, starts no cooldown.
-    if grace_period_upgrade.is_some_and(|previous_upgrade| {
-        transaction_network_upgrade.is_none_or(|upgrade| upgrade == previous_upgrade)
-    }) {
+    if !failure_cools_down(
+        error,
+        *transaction_version,
+        *transaction_network_upgrade,
+        tip_upgrade,
+        grace_period_upgrade,
+    ) {
         return None;
     }
 
@@ -331,7 +380,19 @@ fn peer_action(error: &TransactionError) -> PeerAction {
         | OrchardProofSize
         | IronwoodProofSize
         | CoinbaseInMempool
-        | NonCoinbaseHasCoinbaseInput => Ban,
+        | NonCoinbaseHasCoinbaseInput
+        | NonCoinbaseHasNullPrevout => Ban,
+
+        // ZIP 248 rules on a v7 transaction's bundles and value pool deltas. A v7
+        // transaction commits to its branch ID, which must match this node's, so these
+        // do not depend on the peer's upgrade; the spent outputs that the transparent
+        // delta is checked against are fixed by their outpoints.
+        V7BundleNotActive(_)
+        | V7DeltaWithoutBundle(_)
+        | V7UnbalancedValuePoolDeltas
+        | V7FeeAddsValue
+        | V7RuleViolated(_)
+        | V7TransparentDeltaMismatch => Ban,
 
         // Spends that repeat inside one transaction, and an expiry height above
         // the maximum. Spends that conflict with the chain or the mempool fail
@@ -405,6 +466,10 @@ fn peer_action(error: &TransactionError) -> PeerAction {
         // can fail.
         TransparentInputNotFound | ValidateMempoolLockTimeError(_) => Ignore,
 
+        // This build has no Sprout verifier, so it cannot tell whether the
+        // peer's JoinSplit is valid.
+        SproutVerifierNotBuilt => Ignore,
+
         // Policy rejections: blocks can contain these transactions.
         Zip317(_)
         | NonStandardScriptSigSize { .. }
@@ -421,14 +486,18 @@ fn peer_action(error: &TransactionError) -> PeerAction {
         | CoinbaseHasEnableSpendsOrchard
         | CoinbaseHasEnableSpendsIronwood
         | CoinbaseHasOrchardShieldedData
+        | CoinbaseHasTransparentInput
+        | V7CoinbaseFeeRemovesValue
         | CoinbaseOutputsNotDecryptable
         | NotCoinbase
         | CoinbaseExpiryBlockHeight { .. }
         | CoinbaseConstruction(_)
         | Subsidy(_) => Ignore,
 
-        // The verifier failed, or the error does not name the rule that failed.
-        Script(_)
+        // The verifier failed, or the error does not name the rule that failed. Missing
+        // v7 shielded digests mean this node's spent output lookup broke an invariant.
+        V7ShieldedSighashesUnavailable
+        | Script(_)
         | InternalDowncastError(_)
         | StateUnavailable(_)
         | Io(_)
@@ -621,7 +690,7 @@ pub struct Mempool {
 
     /// Bans peers that relay transactions whose verification failures do not
     /// depend on this node's tip.
-    misbehavior_sender: mpsc::Sender<(PeerSocketAddr, u32)>,
+    misbehavior: zn::MisbehaviorReporter,
 
     /// The canonical IPs of zcashd-compat sidecars. The mempool never bans,
     /// cools down, or disconnects these peers.
@@ -632,6 +701,9 @@ pub struct Mempool {
     /// Signalled after each transaction download and verify task finishes.
     /// Shared with every downloader, and kept across mempool resets.
     verification_finished: Arc<Notify>,
+
+    /// Records how the mempool applies each best tip change.
+    trace: MempoolTrace,
 }
 
 impl Mempool {
@@ -646,7 +718,7 @@ impl Mempool {
         sync_status: SyncStatus,
         latest_chain_tip: zs::LatestChainTip,
         chain_tip_change: ChainTipChange,
-        misbehavior_sender: mpsc::Sender<(PeerSocketAddr, u32)>,
+        misbehavior: zn::MisbehaviorReporter,
         zcashd_compat_peer_ips: Vec<IpAddr>,
         unconditional_peers: zn::UnconditionalPeers,
     ) -> (Self, MempoolTxSubscriber) {
@@ -668,13 +740,14 @@ impl Mempool {
             tx_verifier,
             transaction_sender,
             peer_cooldowns: peer_cooldown::PeerCooldowns::default(),
-            misbehavior_sender,
+            misbehavior,
             unconditional_peers,
             zcashd_compat_peer_ips: zcashd_compat_peer_ips
                 .into_iter()
                 .map(|ip| ip.to_canonical())
                 .collect(),
             verification_finished: Arc::new(Notify::new()),
+            trace: MempoolTrace::default(),
         };
 
         // Make sure `is_enabled` is accurate.
@@ -682,6 +755,12 @@ impl Mempool {
         service.update_state(None, service.is_caught_up_to_start());
 
         (service, transaction_subscriber)
+    }
+
+    /// Writes a `mempool.jsonl` row to `trace` each time the mempool applies a best tip change.
+    pub(crate) fn with_trace(mut self, trace: JsonlEventEmitter) -> Self {
+        self.trace = MempoolTrace(trace);
+        self
     }
 
     /// Returns the signal that fires after each transaction verification finishes.
@@ -754,10 +833,8 @@ impl Mempool {
 
     /// Replaces the active state with a freshly-initialised [`ActiveState::Enabled`],
     /// using `tip_action`'s best tip hash as the `last_seen_tip_hash`.
-    fn enable_at_tip(&mut self, tip_action: &TipAction, reason: &'static str) {
-        let (last_seen_tip_hash, tip_height) = tip_action.best_tip_hash_and_height();
-
-        info!(?tip_height, reason, "activating mempool");
+    fn enable_at_tip(&mut self, tip_action: &TipAction) {
+        let last_seen_tip_hash = tip_action.best_tip_hash();
 
         let tx_downloads = Box::pin(TxDownloads::new(
             Timeout::new(self.outbound.clone(), TRANSACTION_DOWNLOAD_TIMEOUT),
@@ -802,14 +879,22 @@ impl Mempool {
 
             // Enable state - there should be a chain tip when Zakura is close
             // to the network tip.
-            (true, _, false, Some(tip_action)) => self.enable_at_tip(
-                tip_action,
-                if self.is_enabled_by_debug() {
+            (true, _, false, Some(tip_action)) => {
+                let reason = if self.is_enabled_by_debug() {
                     "debug height reached"
                 } else {
                     "estimated close to the network tip"
-                },
-            ),
+                };
+                info!(
+                    tip_height = ?tip_action.best_tip_height(),
+                    reason,
+                    "activating mempool"
+                );
+                self.enable_at_tip(tip_action);
+                // What tests wait for before using the pool. See
+                // `log_activations` in `core/follower.rs`.
+                info!("mempool activated");
+            }
 
             // Disable once the same clock estimate used for activation falls
             // outside the rollback window.
@@ -875,13 +960,15 @@ impl Service<Request> for Mempool {
         // But if the mempool was just freshly enabled,
         // skip resetting and removing mined transactions for this tip.
         if !is_state_changed && matches!(tip_action, Some(TipAction::Reset { .. })) {
-            info!(
-                tip_height = ?tip_action.as_ref().unwrap().best_tip_height(),
-                "resetting mempool: switched best chain, skipped blocks, or activated network upgrade"
-            );
+            let reset_started = Instant::now();
 
             let previous_state = self.active_state.take();
             let tx_retries = previous_state.transaction_retry_requests();
+            info!(
+                tip_height = ?tip_action.as_ref().unwrap().best_tip_height(),
+                requeued_transactions = tx_retries.len(),
+                "resetting mempool: switched best chain, skipped blocks, or activated network upgrade"
+            );
 
             // Use the same code for dropping and resetting the mempool,
             // to avoid subtle bugs.
@@ -894,26 +981,33 @@ impl Service<Request> for Mempool {
             // Re-initialise an empty state. `update_state()` has already applied
             // the distance-based disable gate, so an active mempool can safely
             // reset at the current tip.
-            self.enable_at_tip(
-                tip_action
-                    .as_ref()
-                    .expect("this branch only matches when tip_action is a Reset"),
-                "chain tip reset",
-            );
+            let tip_action = tip_action
+                .as_ref()
+                .expect("this branch only matches when tip_action is a Reset");
+            self.enable_at_tip(tip_action);
 
             // Re-verify the transactions that were pending or valid at the previous tip.
             // This saves us the time and data needed to re-download them.
-            if let ActiveState::Enabled { tx_downloads, .. } = &mut self.active_state {
-                info!(
-                    transactions = tx_retries.len(),
-                    "re-verifying mempool transactions after a chain fork"
-                );
-
+            if let ActiveState::Enabled {
+                storage,
+                tx_downloads,
+                ..
+            } = &mut self.active_state
+            {
+                let requeued = tx_retries.len();
                 for (tx, source) in tx_retries {
                     // This is just an efficiency optimisation, so we don't care if queueing
                     // transaction requests fails.
                     let _result = tx_downloads.retry_after_tip_reset(tx, source);
                 }
+
+                self.trace.tip_processed(
+                    TipProcessing::Reset,
+                    tip_action.best_tip_hash_and_height(),
+                    storage.transaction_count(),
+                    requeued,
+                    reset_started.elapsed(),
+                );
             }
 
             return Poll::Ready(Ok(()));
@@ -1003,9 +1097,8 @@ impl Service<Request> for Mempool {
                                 && !self.unconditional_peers.contains(peer.ip())
                         });
                         if let Some(peer) = ban_peer {
-                            let _ = self
-                                .misbehavior_sender
-                                .try_send((peer, zn::constants::MAX_PEER_MISBEHAVIOR_SCORE));
+                            self.misbehavior
+                                .report(peer, zn::constants::MAX_PEER_MISBEHAVIOR_SCORE);
                         }
 
                         // Only start cooldowns while this node's validation context is
@@ -1060,7 +1153,7 @@ impl Service<Request> for Mempool {
                             .increment(1),
                             _ => metrics::counter!(
                                 "mempool.failed.verify.tasks.total",
-                                "reason" => error.to_string()
+                                "reason" => error.metric_label()
                             )
                             .increment(1),
                         }
@@ -1084,13 +1177,14 @@ impl Service<Request> for Mempool {
             // Handle best chain tip changes
             if let Some(TipAction::Grow { block }) = tip_action {
                 tracing::trace!(block_height = ?block.height, "handling blocks added to tip");
+                let grow_started = Instant::now();
+                let tip = (block.hash, block.height);
                 *last_seen_tip_hash = block.hash;
 
                 // Cancel downloads/verifications/storage of transactions
                 // with the same mined IDs as recently mined transactions.
                 let mined_ids = block.transaction_hashes.iter().cloned().collect();
                 tx_downloads.cancel(&mined_ids);
-                storage.clear_mined_dependencies(&mined_ids);
 
                 let storage::RemovedTransactionIds { mined, invalidated } =
                     storage.reject_and_remove_same_effects(&mined_ids, block.transactions);
@@ -1116,6 +1210,14 @@ impl Service<Request> for Mempool {
 
                     invalidated_ids.extend(expired_transactions);
                 }
+
+                self.trace.tip_processed(
+                    TipProcessing::Grow,
+                    tip,
+                    storage.transaction_count(),
+                    0,
+                    grow_started.elapsed(),
+                );
             }
 
             // Send transactions that were not rejected nor expired to peers and RPC listeners.
@@ -1136,10 +1238,10 @@ impl Service<Request> for Mempool {
             // This runs after the pending set is extended, so it also covers
             // transactions that were inserted and then invalidated or mined
             // within this same `poll_ready` call.
-            if !invalidated_ids.is_empty() || !mined_mempool_ids.is_empty() {
-                pending_gossip_tx_ids.retain(|tx_id| {
-                    !invalidated_ids.contains(tx_id) && !mined_mempool_ids.contains(tx_id)
-                });
+            // Remove changed IDs directly, so a stalled gossip backlog is not
+            // scanned whenever a transaction leaves the mempool.
+            for tx_id in invalidated_ids.iter().chain(&mined_mempool_ids) {
+                pending_gossip_tx_ids.remove(tx_id);
             }
 
             // Send transactions that were rejected to RPC listeners.
@@ -1272,7 +1374,7 @@ impl Service<Request> for Mempool {
                 Request::FullTransactions => {
                     trace!(?req, "got mempool request");
 
-                    let transactions: Vec<_> = storage.transactions().values().cloned().collect();
+                    let transactions: Vec<_> = storage.mining_transactions().cloned().collect();
                     let transaction_dependencies = storage.transaction_dependencies().clone();
 
                     trace!(?req, transactions_count = ?transactions.len(), "answered mempool request");

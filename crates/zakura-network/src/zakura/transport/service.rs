@@ -3,9 +3,14 @@
 use std::{fmt, future::Future, net::IpAddr, pin::Pin, time::Duration};
 
 use thiserror::Error;
-use zakura_rt::{collections::HashMap, sync::CancellationToken, time::Instant};
+use zakura_quic::ConnLoad;
+use zakura_rt::{
+    collections::HashMap,
+    sync::{watch, CancellationToken},
+    time::Instant,
+};
 
-use super::{CloseCause, FramedRecv, FramedSend, MessageRule};
+use super::{CloseCause, CloseRow, FramedRecv, FramedSend, MessageRule};
 use crate::{
     zakura::{ServicePeerDirection, ZakuraConnId, ZakuraPeerId},
     BoxError,
@@ -198,6 +203,13 @@ pub struct Stream {
     /// A stream that allows indefinite writes relies on its service's bounded
     /// progress policy. Cancelling the session always interrupts a pending write.
     pub write_policy: StreamWritePolicy,
+    /// The stream's local send priority on its QUIC connection.
+    ///
+    /// The transport sends a higher priority's queued data first and shares
+    /// the congestion window round-robin among streams of equal priority.
+    /// Each side sets its own priority, so it is never on the wire. Block
+    /// propagation runs above 0, and bulk transfer stays at 0.
+    pub priority: i32,
 }
 
 impl Stream {
@@ -212,6 +224,7 @@ impl Stream {
         messages: None,
         queue_depths: None,
         write_policy: StreamWritePolicy::Timeout(Duration::from_secs(10)),
+        priority: 0,
     };
 
     /// Defaults for a request/response stream.
@@ -285,16 +298,15 @@ impl ServiceStream {
     }
 }
 
-/// Reads the first cause recorded for a connection's close, such as
-/// `service_protocol_reject`.
+/// Reads the first outcome recorded for a connection's close.
 #[cfg(any(test, zakura_sim))]
 #[derive(Clone, Debug)]
 pub struct CloseCauseReader(CloseCause);
 
 #[cfg(any(test, zakura_sim))]
 impl CloseCauseReader {
-    /// The first recorded cause, or `None` while no path recorded one.
-    pub fn get(&self) -> Option<&'static str> {
+    /// The first recorded outcome, or `None` while no path recorded one.
+    pub fn get(&self) -> Option<super::CloseOutcome> {
         self.0.get()
     }
 }
@@ -330,6 +342,10 @@ pub struct Peer {
     cancel_token: CancellationToken,
     service_cancel_token: CancellationToken,
     close_cause: CloseCause,
+    load: Option<watch::Receiver<ConnLoad>>,
+    /// Reads the connection's smoothed round-trip time, when the transport
+    /// has a QUIC connection to read it from.
+    rtt: Option<zakura_quic::RttReader>,
 }
 
 impl Peer {
@@ -523,7 +539,32 @@ impl Peer {
             cancel_token,
             service_cancel_token,
             close_cause,
+            load: None,
+            rtt: None,
         }
+    }
+
+    /// This peer, reporting its connection's path load through `load`.
+    pub fn with_load(mut self, load: watch::Receiver<ConnLoad>) -> Self {
+        self.load = Some(load);
+        self
+    }
+
+    /// The connection's path load, when the transport reports one.
+    pub fn load(&self) -> Option<&watch::Receiver<ConnLoad>> {
+        self.load.as_ref()
+    }
+
+    /// This peer, reading its connection's round-trip time from `rtt`.
+    pub(crate) fn with_rtt_reader(mut self, rtt: Option<zakura_quic::RttReader>) -> Self {
+        self.rtt = rtt;
+        self
+    }
+
+    /// The reader of this peer's connection round-trip time, if the
+    /// transport gave one.
+    pub(crate) fn rtt_reader(&self) -> Option<zakura_quic::RttReader> {
+        self.rtt.clone()
     }
 
     /// This peer, with every stream it carries reporting `origin` as where
@@ -742,6 +783,7 @@ pub trait Service: fmt::Debug + Send + Sync + 'static {
         _frame: Frame,
     ) -> Result<(), SinkReject> {
         Err(SinkReject::protocol(
+            CloseRow::CONN_CLOSE_24,
             "service does not accept inbound frames",
         ))
     }
@@ -814,9 +856,9 @@ pub trait Source: Send + 'static {
 /// Reason a service sink rejected a decoded frame stream.
 #[derive(Debug, Error)]
 pub enum SinkReject {
-    /// The peer sent protocol-invalid data, so the connection should close.
-    #[error("inbound sink rejected protocol-invalid frame: {0}")]
-    Protocol(#[source] BoxError),
+    /// The peer broke the close-spec row, so the connection should close.
+    #[error("inbound sink rejected protocol-invalid frame ({0}): {1}")]
+    Protocol(CloseRow, #[source] BoxError),
 
     /// Local sink state prevented delivery; the peer is not at fault.
     #[error("inbound sink could not accept frame locally: {0}")]
@@ -824,29 +866,13 @@ pub enum SinkReject {
 }
 
 impl SinkReject {
-    /// Build a fatal peer-protocol rejection.
-    pub fn protocol(error: impl Into<BoxError>) -> Self {
-        Self::Protocol(error.into())
+    /// Build a fatal peer-protocol rejection for breaking `row`.
+    pub fn protocol(row: CloseRow, error: impl Into<BoxError>) -> Self {
+        Self::Protocol(row, error.into())
     }
 
     /// Build a non-fatal local-delivery rejection.
     pub fn local(error: impl Into<BoxError>) -> Self {
         Self::Local(error.into())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sink_reject_constructors_preserve_protocol_and_local_contract() {
-        let protocol = SinkReject::protocol("bad frame");
-        let local = SinkReject::local("closed queue");
-
-        assert!(matches!(protocol, SinkReject::Protocol(_)));
-        assert!(matches!(local, SinkReject::Local(_)));
-        assert!(protocol.to_string().contains("protocol-invalid"));
-        assert!(local.to_string().contains("locally"));
     }
 }

@@ -8,11 +8,14 @@ use std::{collections::BTreeSet, fs, path::Path, process::Command};
 use serde_json::Value;
 use tempfile::TempDir;
 use zakura_sim::{
-    harness::{coverage::COVERAGE, HARNESSES},
+    harness::{
+        coverage::{Bypass, COVERAGE},
+        HARNESSES,
+    },
     seed,
     suite::{
-        self, ExcludedTarget, Expect, Ignored, MissingTarget, Pending, PendingKind, SimPackage,
-        SuiteFile, Target, NIGHTLY, SUITE_FILE,
+        self, ExcludedHarness, ExcludedTarget, Expect, Ignored, MissingTarget, Pending,
+        PendingKind, SimPackage, SuiteFile, Target, NIGHTLY, SUITE_FILE,
     },
 };
 
@@ -23,12 +26,24 @@ fn committed() -> SuiteFile {
 }
 
 /// The problems the manifest of this checkout has with `suite` as its
-/// `qa/suite.toml`.
+/// `qa/suite.toml`, with no QA store: a repository test reads none.
 fn problems(suite: &SuiteFile) -> Vec<String> {
-    match suite::manifest_of(&seed::repo_root(), suite, String::new()) {
+    problems_in(None, suite)
+}
+
+/// The problems the manifest of this checkout has with `suite` and the QA
+/// store at `store`.
+fn problems_in(store: Option<&Path>, suite: &SuiteFile) -> Vec<String> {
+    match suite::manifest_in(&seed::repo_root(), store, suite, String::new()) {
         Ok(_) => Vec::new(),
         Err(problems) => problems.0,
     }
+}
+
+/// The manifest of this checkout and its committed `qa/suite.toml`, with no
+/// QA store.
+fn committed_manifest() -> Result<suite::Manifest, suite::Problems> {
+    suite::manifest_in(&seed::repo_root(), None, &committed(), String::new())
 }
 
 /// Removes the one entry of `entries` that `matches`.
@@ -147,6 +162,7 @@ fn scratch_suite(tests: Option<&[&str]>, ignored: &[&str]) -> SuiteFile {
             .collect(),
         excluded_target: Vec::new(),
         missing_target: Vec::new(),
+        excluded_harness: Vec::new(),
         pending: Vec::new(),
     }
 }
@@ -169,7 +185,7 @@ fn assert_problem(problems: &[String], text: &str) {
 
 #[test]
 fn the_committed_suite_covers_the_registry() {
-    let manifest = suite::manifest(&seed::repo_root()).unwrap_or_else(|problems| {
+    let manifest = committed_manifest().unwrap_or_else(|problems| {
         panic!("{problems}");
     });
     assert_eq!(manifest.harnesses.len(), HARNESSES.len());
@@ -179,11 +195,19 @@ fn the_committed_suite_covers_the_registry() {
         .sum();
     assert_eq!(manifest.properties.len(), pairs);
     assert_eq!(manifest.witnesses.len(), 2 * COVERAGE.len());
-    // Each harness has a seed set, and each one a target or a missing-target
-    // row.
+    // Each harness has a seed set, and each one a target, a missing-target
+    // row or an excluded-harness row.
     for row in &manifest.harnesses {
         assert!(manifest.seed_sets.iter().any(|set| set.id == row.seed_set));
-        assert_ne!(row.targets.is_empty(), row.missing_target.is_none());
+        assert_eq!(
+            row.targets.is_empty(),
+            row.missing_target.is_some() || row.excluded.is_some(),
+            "{row:?}"
+        );
+        assert!(
+            row.missing_target.is_none() || row.excluded.is_none(),
+            "{row:?}"
+        );
     }
     // Each row a command decides names one that exists.
     let mut ids = BTreeSet::new();
@@ -196,6 +220,11 @@ fn the_committed_suite_covers_the_registry() {
                 "{row:?}"
             ),
             Expect::Unimplemented => assert!(row.pending.is_some(), "{row:?}"),
+            // A native bypass runs in the droplet mutation campaign, not
+            // here, and a planted one needs the QA store, which a
+            // repository test doesn't read. Each row names its patch and
+            // the reason.
+            Expect::Excluded => assert!(row.pending.is_some() && row.patch.is_some(), "{row:?}"),
             other => panic!("{}: {other:?}", row.id),
         }
     }
@@ -236,12 +265,12 @@ fn the_committed_suite_covers_the_registry() {
 #[test]
 fn a_harness_without_a_target_fails() {
     let mut suite = committed();
-    remove(&mut suite.missing_target, |row| {
-        row.harness == "header-sync/wire"
+    remove(&mut suite.excluded_harness, |row| {
+        row.harness == "header-sync/repair"
     });
     assert_problem(
         &problems(&suite),
-        "no target runs the harness `header-sync/wire`",
+        "no target runs the harness `header-sync/repair`",
     );
 }
 
@@ -257,12 +286,50 @@ fn a_harness_both_run_and_missing_fails() {
 }
 
 #[test]
+fn an_excluded_harness_a_target_runs_or_lists_as_missing_fails() {
+    let mut suite = committed();
+    for (harness, owner) in [
+        ("discovery/wait-complete", None),
+        ("header-sync/smoke", Some("none")),
+    ] {
+        suite.excluded_harness.push(ExcludedHarness {
+            harness: harness.to_owned(),
+            reason: "none".to_owned(),
+        });
+        if let Some(owner) = owner {
+            suite.missing_target.push(MissingTarget {
+                harness: harness.to_owned(),
+                owner: owner.to_owned(),
+                reason: "none".to_owned(),
+            });
+        }
+    }
+    suite.excluded_harness.push(ExcludedHarness {
+        harness: "no/such-harness".to_owned(),
+        reason: "none".to_owned(),
+    });
+    let problems = problems(&suite);
+    assert_problem(
+        &problems,
+        "a target runs the harness `discovery/wait-complete`, and qa/suite.toml still excludes it",
+    );
+    assert_problem(
+        &problems,
+        "both excludes the harness `header-sync/smoke` and lists it as a missing target",
+    );
+    assert_problem(
+        &problems,
+        "excludes the harness `no/such-harness`, which isn't registered",
+    );
+}
+
+#[test]
 fn a_target_covering_a_harness_its_harness_doesnt_compose_fails() {
     // `header-sync/smoke` reports no property, so no property check rejects
-    // it, and `fixtures/all` checks none of `header-sync/wire`'s.
+    // it, and `fixtures/all` checks none of `header-sync/repair`'s.
     let mut suite = committed();
-    for harness in ["header-sync/smoke", "header-sync/wire"] {
-        remove(&mut suite.missing_target, |row| row.harness == harness);
+    for harness in ["header-sync/smoke", "header-sync/repair"] {
+        remove(&mut suite.excluded_harness, |row| row.harness == harness);
         for target in &mut suite.target {
             if target.name == "race_fixtures" {
                 target.covers.push(harness.to_owned());
@@ -270,7 +337,7 @@ fn a_target_covering_a_harness_its_harness_doesnt_compose_fails() {
         }
     }
     let problems = problems(&suite);
-    for harness in ["header-sync/smoke", "header-sync/wire"] {
+    for harness in ["header-sync/smoke", "header-sync/repair"] {
         assert_problem(
             &problems,
             &format!(
@@ -283,7 +350,7 @@ fn a_target_covering_a_harness_its_harness_doesnt_compose_fails() {
 
 #[test]
 fn planted_fixture_properties_expect_a_violation() {
-    let manifest = suite::manifest(&seed::repo_root()).unwrap_or_else(|problems| {
+    let manifest = committed_manifest().unwrap_or_else(|problems| {
         panic!("{problems}");
     });
     let expect = |id: &str| {
@@ -342,7 +409,7 @@ fn a_sim_library_without_unit_tests_fails() {
 
 #[test]
 fn a_simulator_target_takes_its_harness_from_its_cargo_toml() {
-    let manifest = suite::manifest(&seed::repo_root()).unwrap_or_else(|problems| {
+    let manifest = committed_manifest().unwrap_or_else(|problems| {
         panic!("{problems}");
     });
     for (name, harness) in [
@@ -481,7 +548,7 @@ fn an_unmapped_fuzz_target_fails() {
 /// reaches a target or names the harness whose missing-target row explains it.
 #[test]
 fn the_generated_coverage_joins_harnesses_and_machines() {
-    let manifest = suite::manifest(&seed::repo_root()).unwrap_or_else(|problems| {
+    let manifest = committed_manifest().unwrap_or_else(|problems| {
         panic!("{problems}");
     });
     let property_ids: BTreeSet<_> = manifest
@@ -506,10 +573,10 @@ fn the_generated_coverage_joins_harnesses_and_machines() {
     );
     for row in &manifest.coverage {
         let missing = row.harnesses.iter().any(|harness| {
-            manifest
-                .harnesses
-                .iter()
-                .any(|entry| entry.harness == *harness && entry.missing_target.is_some())
+            manifest.harnesses.iter().any(|entry| {
+                entry.harness == *harness
+                    && (entry.missing_target.is_some() || entry.excluded.is_some())
+            })
         });
         assert!(missing || !row.targets.is_empty(), "{row:?}");
     }
@@ -571,11 +638,12 @@ fn a_simulator_target_neither_excluded_nor_mapped_fails() {
 fn an_ignored_test_the_suite_doesnt_list_fails() {
     let mut suite = committed();
     remove(&mut suite.ignored, |row| {
-        row.test == "regenerate_saved_plans"
+        row.file == "crates/zakura-sim/tests/header_wire_witness.rs"
+            && row.test == "regenerate_planted_scenarios"
     });
     assert_problem(
         &problems(&suite),
-        "crates/zakura-sim/tests/header_wire_lifecycle.rs::regenerate_saved_plans is ignored",
+        "crates/zakura-sim/tests/header_wire_witness.rs::regenerate_planted_scenarios is ignored",
     );
 }
 
@@ -594,7 +662,7 @@ fn an_ignored_test_in_a_suites_child_module_fails() {
 
 #[test]
 fn library_tests_run_by_their_full_path() {
-    let manifest = suite::manifest(&seed::repo_root()).unwrap_or_else(|problems| {
+    let manifest = committed_manifest().unwrap_or_else(|problems| {
         panic!("{problems}");
     });
     let row = manifest
@@ -615,7 +683,7 @@ fn library_tests_run_by_their_full_path() {
 
 #[test]
 fn a_target_runs_with_its_environment() {
-    let manifest = suite::manifest(&seed::repo_root()).unwrap_or_else(|problems| {
+    let manifest = committed_manifest().unwrap_or_else(|problems| {
         panic!("{problems}");
     });
     let row = manifest
@@ -693,19 +761,33 @@ fn a_registered_pending_row_fails() {
     );
 }
 
+/// A feature family none of whose required states waits leaves the
+/// pending rows.
+#[test]
+fn a_settled_pending_feature_fails() {
+    let mut suite = committed();
+    suite
+        .pending
+        .push(pending("feature/reorg-stage", PendingKind::Feature));
+    assert_problem(
+        &problems(&suite),
+        "lists `feature/reorg-stage` as pending, and no required state of it waits",
+    );
+}
+
 #[test]
 fn every_problem_is_reported_at_once() {
     let mut suite = committed();
-    remove(&mut suite.missing_target, |row| {
-        row.harness == "block-sync/storage"
+    remove(&mut suite.excluded_harness, |row| {
+        row.harness == "header-sync/flood"
     });
     remove(&mut suite.ignored, |row| {
-        row.test == "regenerate_wait_complete_input"
+        row.test == "regenerate_planted_reader_scenarios"
     });
     remove(&mut suite.target, |row| row.name == "race_fixtures");
     let problems = problems(&suite);
-    assert_problem(&problems, "no target runs the harness `block-sync/storage`");
-    assert_problem(&problems, "regenerate_wait_complete_input is ignored");
+    assert_problem(&problems, "no target runs the harness `header-sync/flood`");
+    assert_problem(&problems, "regenerate_planted_reader_scenarios is ignored");
     assert_problem(&problems, "defines the target `race_fixtures`");
     assert_problem(&problems, "no target runs the harness `race/ab-ba`");
 }
@@ -820,4 +902,42 @@ fn the_manifest_doesnt_depend_on_the_executable() {
         manifests.push(std::fs::read(&out).unwrap());
     }
     assert!(manifests[0] == manifests[1], "the two manifests differ");
+}
+
+/// Without a QA store, a coverage row's planted bypass is excluded with the
+/// reason. With one, each planted bypass must name a case in the store: an
+/// empty store's manifest names every missing case, and storing one
+/// case's patch clears its problem.
+#[test]
+fn planted_bypasses_need_the_store_only_when_it_is_present() {
+    let manifest = committed_manifest().unwrap_or_else(|problems| panic!("{problems}"));
+    let (property, name) = COVERAGE
+        .iter()
+        .find_map(|row| match row.bypass {
+            Bypass::Planted(name) => Some((row.property, name)),
+            _ => None,
+        })
+        .expect("a coverage row's bypass is a planted case");
+    let row = manifest
+        .witnesses
+        .iter()
+        .find(|row| row.property == property && row.role == "bypass")
+        .expect("the bypass has a witness row");
+    assert_eq!(row.expect, Expect::Excluded);
+    assert_eq!(row.pending, Some(suite::NO_STORE));
+    assert!(manifest.planted.is_empty());
+
+    let store = TempDir::new().unwrap();
+    let missing = format!("`{property}`'s bypass is qa/planted/{property}/{name}.patch");
+    let empty = problems_in(Some(store.path()), &committed());
+    assert_problem(&empty, &missing);
+    let case = store.path().join("qa/planted").join(property);
+    fs::create_dir_all(&case).unwrap();
+    fs::write(case.join(format!("{name}.patch")), "").unwrap();
+    let stored = problems_in(Some(store.path()), &committed());
+    assert!(
+        !stored.iter().any(|problem| problem.contains(&missing)),
+        "{stored:#?}"
+    );
+    assert!(stored.len() < empty.len());
 }

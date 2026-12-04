@@ -69,6 +69,10 @@ const FINALITY_WITNESS_LIMIT: usize = 2 * FINALITY_HISTORY_LIMIT + 1_000;
 const TOMBSTONE_LIMIT: usize = 65_536;
 const RECONSTRUCTION_PROGRESS_KEY: &[u8] = b"reconstruction-progress-v1";
 const RETAINED_PATH_LEASE_IDLE: Duration = Duration::from_secs(30);
+/// Most cached continuations one peer keeps, one for each of the two header sync
+/// subscriptions a session may hold at once. With one per peer, two subscriptions
+/// taking turns displace each other, and every page walks the ancestry again.
+const MAX_PEER_CONTINUATIONS: usize = 2;
 
 #[cfg(test)]
 thread_local! {
@@ -640,13 +644,10 @@ pub struct Publisher {
 }
 
 impl Publisher {
-    fn new(snapshot: EngineSnapshot) -> Self {
-        record_published_snapshot(&snapshot);
-        let (sender, _) = watch::channel(snapshot.clone());
-        let (views, _) = watch::channel(CommittedHeaderChainView::new(
-            snapshot,
-            zakura_header_chain::BodyWorkEpoch::default(),
-        ));
+    fn new(view: CommittedHeaderChainView) -> Self {
+        record_published_snapshot(&view.snapshot);
+        let (sender, _) = watch::channel(view.snapshot.clone());
+        let (views, _) = watch::channel(view);
         Self {
             sender,
             views,
@@ -693,13 +694,13 @@ impl Publisher {
             .push(sender);
     }
 
-    fn publish(&self, snapshot: EngineSnapshot, effect: TransitionEffect) {
-        self.publish_with_hint_changes(snapshot, effect, Vec::new());
+    fn publish(&self, view: CommittedHeaderChainView, effect: TransitionEffect) {
+        self.publish_with_hint_changes(view, effect, Vec::new());
     }
 
     fn publish_with_hint_changes(
         &self,
-        snapshot: EngineSnapshot,
+        mut view: CommittedHeaderChainView,
         effect: TransitionEffect,
         updates: Vec<(
             block::Height,
@@ -709,14 +710,13 @@ impl Publisher {
     ) {
         let previous_hint_revision = self.views.borrow().body_size_hint_revision;
         let previous_epoch = self.views.borrow().body_work_epoch;
-        let body_work_epoch = if effect.invalidates_body_work() {
+        view.body_work_epoch = if effect.invalidates_body_work() {
             previous_epoch
                 .checked_next()
                 .expect("a process cannot commit u64::MAX body-work invalidations")
         } else {
             previous_epoch
         };
-        let mut view = CommittedHeaderChainView::new(snapshot.clone(), body_work_epoch);
         view.body_size_hint_batches = self.views.borrow().body_size_hint_batches.clone();
         view.body_size_hint_revision = if !updates.is_empty() {
             previous_hint_revision
@@ -742,7 +742,8 @@ impl Publisher {
             });
             view.body_size_hint_batches = Some(batches.into());
         }
-        record_published_snapshot(&snapshot);
+        let snapshot = &view.snapshot;
+        record_published_snapshot(snapshot);
         self.sender.send_replace(snapshot.clone());
         self.views.send_replace(view.clone());
         self.mirrors
@@ -988,7 +989,7 @@ struct RetainedPathLeaseRegistry {
     general_capacity: Option<ServingCapacitySignal>,
     fallback_capacity: Option<ServingCapacitySignal>,
     // Idle hash indexes hold no serving capacity, retention roots, or disk snapshots.
-    continuations: HashMap<SourceId, CanonicalHeaderPathCursor>,
+    continuations: Vec<CanonicalHeaderPathCursor>,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -1044,7 +1045,9 @@ struct CanonicalHeaderPathCursor {
 }
 
 impl CanonicalHeaderPathCursor {
-    fn lease(&self) -> RetainedPathLease {
+    /// The lease this cursor backs, reporting the retained headers its
+    /// acquisition `walked`.
+    fn lease(&self, walked: u32) -> RetainedPathLease {
         RetainedPathLease {
             lease_id: self.lease_id,
             peer: self.peer,
@@ -1053,6 +1056,7 @@ impl CanonicalHeaderPathCursor {
             common_ancestor: self.common_ancestor,
             scope: self.scope,
             idle_deadline: self.idle_deadline,
+            walked,
         }
     }
 }
@@ -1067,6 +1071,8 @@ struct RetainedPathLeaseSpec {
     position: CanonicalHeaderPathPosition,
     retained_path: Arc<[block::Hash]>,
     capacity: RetainedPathCapacity,
+    /// Retained headers the acquisition walked; see [`RetainedPathLease::walked`].
+    walked: u32,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -1328,7 +1334,7 @@ impl RetainedPathLeaseRegistry {
             idle_deadline: now + RETAINED_PATH_LEASE_IDLE,
             capacity: spec.capacity,
         };
-        let lease = cursor.lease();
+        let lease = cursor.lease(spec.walked);
         self.by_peer.insert(spec.peer, cursor);
         RetainedPathLeaseOutcome::Acquired(Box::new(lease))
     }
@@ -1380,18 +1386,27 @@ impl RetainedPathLeaseRegistry {
             .remove_peer(peer)
             .expect("the completed lease was checked above");
         if cursor.position != CanonicalHeaderPathPosition::Complete {
-            // Bound cached indexes separately from active leases. Eviction only requires
-            // a later requester to reconstruct its path, so idle peers cannot veto it.
-            if self.continuations.len() >= MAX_RETAINED_PATH_LEASES {
+            // Bound cached indexes separately from active leases, and per peer. Eviction
+            // only requires a later requester to reconstruct its path, so idle peers
+            // cannot veto it.
+            let peer_full = self
+                .continuations
+                .iter()
+                .filter(|cached| cached.peer == peer)
+                .count()
+                >= MAX_PEER_CONTINUATIONS;
+            if peer_full || self.continuations.len() >= MAX_RETAINED_PATH_LEASES {
                 let oldest = self
                     .continuations
                     .iter()
-                    .min_by_key(|(_, cursor)| cursor.lease_id)
-                    .map(|(peer, _)| *peer)
+                    .enumerate()
+                    .filter(|(_, cached)| !peer_full || cached.peer == peer)
+                    .min_by_key(|(_, cached)| cached.lease_id)
+                    .map(|(index, _)| index)
                     .expect("a full continuation cache is nonempty");
-                self.continuations.remove(&oldest);
+                self.continuations.swap_remove(oldest);
             }
-            self.continuations.insert(peer, cursor);
+            self.continuations.push(cursor);
         }
         true
     }
@@ -2261,7 +2276,9 @@ impl HeaderChainReader {
                 .finalized_frontier(spec.target.hash)?
                 != Some(spec.target)
         {
-            return Ok(RetainedPathLeaseOutcome::TargetNotRetained);
+            return Ok(RetainedPathLeaseOutcome::TargetNotRetained {
+                walked: spec.walked,
+            });
         }
         // Hash ancestry is immutable, but retention can evict this path before the page read.
         // Serving cursors never protect peer-selected forks from local retention policy.
@@ -2334,20 +2351,31 @@ impl HeaderChainReader {
         {
             return Ok(RetainedPathLeaseOutcome::Busy);
         }
-        let continuation = self
-            .leases
-            .lock()
-            .map_err(|_| HeaderChainStoreError::WriterPoisoned)?
-            .continuations
-            .remove(&peer);
+        // A miss leaves the peer's other cursors for its other subscription.
+        let continuation = {
+            let mut leases = self
+                .leases
+                .lock()
+                .map_err(|_| HeaderChainStoreError::WriterPoisoned)?;
+            leases
+                .continuations
+                .iter()
+                .enumerate()
+                .filter(|(_, cursor)| {
+                    cursor.peer == peer
+                        && cursor.session_id == session_id
+                        && cursor.target.hash == target_tip_hash
+                        && locator_hashes == [cursor.last_frontier.hash]
+                })
+                .min_by_key(|(_, cursor)| cursor.lease_id)
+                .map(|(index, _)| index)
+                .map(|index| leases.continuations.swap_remove(index))
+        };
         if let Some(cursor) = continuation.filter(|cursor| {
-            cursor.session_id == session_id
-                && cursor.target.hash == target_tip_hash
-                && locator_hashes == [cursor.last_frontier.hash]
-                // A continuation cannot extend the range that its admitted class permits.
-                && (capacity == RetainedPathCapacity::General
-                    || RetainedPathCapacity::for_range(cursor.last_frontier, cursor.target)
-                        == RetainedPathCapacity::Bounded)
+            // A continuation cannot extend the range that its admitted class permits.
+            capacity == RetainedPathCapacity::General
+                || RetainedPathCapacity::for_range(cursor.last_frontier, cursor.target)
+                    == RetainedPathCapacity::Bounded
         }) {
             return self.commit_path_lease(
                 reservation,
@@ -2360,6 +2388,7 @@ impl HeaderChainReader {
                     position: cursor.position,
                     retained_path: cursor.retained_path,
                     capacity,
+                    walked: 0,
                 },
             );
         }
@@ -2373,8 +2402,8 @@ impl HeaderChainReader {
                     .then_some(crate::constants::MAX_HEADER_SYNC_HEIGHT_RANGE),
             )? {
                 serving_snapshot::RetainedAncestry::Path(path) => path,
-                serving_snapshot::RetainedAncestry::Pruned => {
-                    return Ok(RetainedPathLeaseOutcome::HistoryPruned)
+                serving_snapshot::RetainedAncestry::Pruned { walked } => {
+                    return Ok(RetainedPathLeaseOutcome::HistoryPruned { walked })
                 }
                 serving_snapshot::RetainedAncestry::BeyondReserve => {
                     return reservation.reject_beyond_reserve()
@@ -2382,11 +2411,12 @@ impl HeaderChainReader {
             },
             None => Vec::new(),
         };
+        let walked = serving_snapshot::walked(&path);
         let target = match path.first().copied() {
             Some(target) => target,
             None => match read.finalized_frontier(target_tip_hash)? {
                 Some(target) if target.height < snapshot.frontiers.finalized.height => target,
-                _ => return Ok(RetainedPathLeaseOutcome::TargetNotRetained),
+                _ => return Ok(RetainedPathLeaseOutcome::TargetNotRetained { walked }),
             },
         };
         path.reverse();
@@ -2413,7 +2443,7 @@ impl HeaderChainReader {
             }
         }
         let Some(common_ancestor) = common_ancestor else {
-            return Ok(RetainedPathLeaseOutcome::NoLocatorIntersection);
+            return Ok(RetainedPathLeaseOutcome::NoLocatorIntersection { walked });
         };
         if capacity == RetainedPathCapacity::Bounded
             && RetainedPathCapacity::for_range(common_ancestor, target)
@@ -2451,6 +2481,7 @@ impl HeaderChainReader {
                 position,
                 retained_path,
                 capacity,
+                walked,
             },
         )
     }
@@ -3018,7 +3049,6 @@ impl HeaderChainRuntime {
         }
         let checkpoint_effect = checkpoint.effect();
 
-        let current = checkpoint.snapshot_after_commit();
         let batch = match self
             .store
             .batch_for_combined(checkpoint.change_set(), batch)
@@ -3050,7 +3080,8 @@ impl HeaderChainRuntime {
             return Err(error);
         }
         memory_swap();
-        self.publisher.publish(current, checkpoint_effect);
+        self.publisher
+            .publish(transition_engine.committed_view(), checkpoint_effect);
         Ok(ApplyResult::Committed)
     }
 
@@ -3077,12 +3108,34 @@ impl HeaderChainRuntime {
         )
     }
 
+    /// Load the durable validation lease rooted at `parent`, unless planning cannot read it.
+    ///
+    /// A lease the planner cannot read is left on disk: `engine` already retains every header
+    /// the lease would supply. `engine` is the engine the transition will be planned on, and
+    /// `context` is the context it will be planned under.
+    fn validation_lease_if_needed(
+        &self,
+        engine: &HeaderChainEngine,
+        parent: block::Hash,
+        context: &TransitionContext<'_>,
+    ) -> Result<Option<ValidationLease>, StoreError> {
+        if !engine.needs_validation_lease(parent, context) {
+            return Ok(None);
+        }
+        self.store
+            .validation_context(parent, context.config.network())
+            .map(Some)
+    }
+
     /// Bind a state-service request to the exact durable facts its event may consume.
+    ///
+    /// `engine` and `context` are the ones the request will be planned with. The authority in
+    /// `context` need not authorize any lease yet: no lease decision depends on that.
     fn build_transition_input(
         &self,
         request: TransitionRequest,
         before: &EngineSnapshot,
-        network: &Network,
+        context: &TransitionContext<'_>,
         engine: &HeaderChainEngine,
     ) -> Result<TransitionInput, HeaderChainStoreError> {
         let retained_checkpoint = retained_checkpoint_headers(engine, &request.event);
@@ -3092,15 +3145,29 @@ impl HeaderChainRuntime {
                 let anchor_changed = event.owner.header_authority().branch.anchor_hash
                     != before.frontiers.finalized.hash;
                 let mut validation_leases = Vec::new();
-                if self.store.header_node(event.parent_hash)?.is_some() {
-                    validation_leases
-                        .push(self.store.validation_context(event.parent_hash, network)?);
-                }
-                if anchor_changed && event.parent_hash != before.frontiers.finalized.hash {
+                // A parent this store does not hold has no lease; the planner rejects its headers.
+                if engine.needs_validation_lease(event.parent_hash, context)
+                    && self.store.header_node(event.parent_hash)?.is_some()
+                {
                     validation_leases.push(
                         self.store
-                            .validation_context(before.frontiers.finalized.hash, network)?,
+                            .validation_context(event.parent_hash, context.config.network())?,
                     );
+                }
+                // Header admission walks only from the batch's parent, so it reads the finalized
+                // header's lease only when that walk runs out of retained headers.
+                if anchor_changed
+                    && event.parent_hash != before.frontiers.finalized.hash
+                    && engine.needs_validation_lease_for_walk(
+                        event.parent_hash,
+                        before.frontiers.finalized.hash,
+                        context,
+                    )
+                {
+                    validation_leases.push(self.store.validation_context(
+                        before.frontiers.finalized.hash,
+                        context.config.network(),
+                    )?);
                 }
                 validation_leases.dedup_by_key(|lease| lease.parent());
                 let finality_rebase_history = self.store.finality_rebase_history(
@@ -3133,7 +3200,9 @@ impl HeaderChainRuntime {
                         validation_leases: if retained_checkpoint {
                             Vec::new()
                         } else {
-                            vec![self.store.validation_context(parent.hash, network)?]
+                            self.validation_lease_if_needed(engine, parent.hash, context)?
+                                .into_iter()
+                                .collect()
                         },
                     },
                 }
@@ -3143,9 +3212,14 @@ impl HeaderChainRuntime {
                     expected_version,
                     event,
                     facts: HeaderValidationFacts {
-                        validation_leases: vec![self
-                            .store
-                            .validation_context(before.frontiers.finalized.hash, network)?],
+                        validation_leases: self
+                            .validation_lease_if_needed(
+                                engine,
+                                before.frontiers.finalized.hash,
+                                context,
+                            )?
+                            .into_iter()
+                            .collect(),
                     },
                 }
             }
@@ -3540,10 +3614,23 @@ impl HeaderChainRuntime {
                 }
             }
         }
+        // Which leases to load depends on the retention references this authority vouches for,
+        // never on the leases it authorizes, so the decision uses it before any lease is loaded.
+        let lease_free_authority = StateIssuedAuthority {
+            inner: base_context.full_state_authority,
+            validation_leases: &[],
+            active_retention_references: &active_retention_references,
+            full_state_authorization_version: Some(before.state_version),
+        };
         let input = self.build_transition_input(
             request,
             &before,
-            base_context.config.network(),
+            &TransitionContext {
+                config: base_context.config,
+                clock: base_context.clock,
+                full_state_authority: Some(&lease_free_authority),
+                retention_references: base_context.retention_references,
+            },
             &transition_engine,
         )?;
         let validation_leases = input
@@ -3551,10 +3638,8 @@ impl HeaderChainRuntime {
             .map(|facts| facts.validation_leases.clone())
             .unwrap_or_default();
         let state_authority = StateIssuedAuthority {
-            inner: base_context.full_state_authority,
             validation_leases: &validation_leases,
-            active_retention_references: &active_retention_references,
-            full_state_authorization_version: Some(before.state_version),
+            ..lease_free_authority
         };
         let transition_context = TransitionContext {
             config: base_context.config,
@@ -3597,7 +3682,6 @@ impl HeaderChainRuntime {
             if transition.is_no_change() {
                 return Ok(ApplyResult::ResourceStalled(receipt));
             }
-            let current = transition.snapshot_after_commit();
             let batch = self.store.batch_for(transition.change_set())?;
             #[cfg(test)]
             fault(FaultPoint::BeforeCommit)?;
@@ -3605,7 +3689,8 @@ impl HeaderChainRuntime {
             transition_engine.install_committed_transition(transition)?;
             #[cfg(test)]
             fault(FaultPoint::AfterCommit)?;
-            self.publisher.publish(current, transition_effect);
+            self.publisher
+                .publish(transition_engine.committed_view(), transition_effect);
             #[cfg(test)]
             fault(FaultPoint::AfterPublish)?;
             return Ok(ApplyResult::ResourceStalled(receipt));
@@ -3670,7 +3755,6 @@ impl HeaderChainRuntime {
             }));
         }
 
-        let current = transition.snapshot_after_commit();
         let hint_hashes: std::collections::HashSet<_> = transition
             .change_set()
             .aux_changes
@@ -3724,8 +3808,11 @@ impl HeaderChainRuntime {
                 ))
             })
             .collect();
-        self.publisher
-            .publish_with_hint_changes(current, transition_effect, updates);
+        self.publisher.publish_with_hint_changes(
+            transition_engine.committed_view(),
+            transition_effect,
+            updates,
+        );
         #[cfg(test)]
         fault(FaultPoint::AfterPublish)?;
         Ok(ApplyResult::Committed)
@@ -4253,15 +4340,14 @@ impl HeaderChainStore {
         let has_due_deferred = any_deferral_is_due(&plan);
         let transition_engine =
             settle_deferred_before_publication(&self, config, has_due_deferred)?;
-        let current = transition_engine.snapshot();
+        let publisher = Publisher::new(transition_engine.committed_view());
         let transition_engine = Arc::new(Mutex::new(transition_engine));
         let report = StartupReport {
             previous,
-            current: current.clone(),
+            current: publisher.snapshot(),
             repairs,
             publication_allowed: true,
         };
-        let publisher = Publisher::new(current);
         #[cfg(test)]
         fault(FaultPoint::AfterPublish)?;
         drop(writer);
@@ -4339,15 +4425,14 @@ impl HeaderChainStore {
         let has_due_deferred = any_deferral_is_due(&target);
         let transition_engine =
             settle_deferred_before_publication(&self, integrated_config, has_due_deferred)?;
-        let current = transition_engine.snapshot();
+        let publisher = Publisher::new(transition_engine.committed_view());
         let transition_engine = Arc::new(Mutex::new(transition_engine));
         let report = StartupReport {
             previous,
-            current: current.clone(),
+            current: publisher.snapshot(),
             repairs,
             publication_allowed: true,
         };
-        let publisher = Publisher::new(current);
         drop(writer);
         Ok((
             HeaderChainRuntime {
@@ -4418,15 +4503,14 @@ impl HeaderChainStore {
         let has_due_deferred = any_deferral_is_due(&final_audit);
         let transition_engine =
             settle_deferred_before_publication(&self, config, has_due_deferred)?;
-        let current = transition_engine.snapshot();
+        let publisher = Publisher::new(transition_engine.committed_view());
         let transition_engine = Arc::new(Mutex::new(transition_engine));
         let report = StartupReport {
             previous,
-            current: current.clone(),
+            current: publisher.snapshot(),
             repairs,
             publication_allowed: true,
         };
-        let publisher = Publisher::new(current);
         drop(writer);
         Ok((
             HeaderChainRuntime {
@@ -4635,15 +4719,14 @@ impl HeaderChainStore {
         let has_due_deferred = any_deferral_is_due(&final_audit);
         let transition_engine =
             settle_deferred_before_publication(&self, config, has_due_deferred)?;
-        let current = transition_engine.snapshot();
+        let publisher = Publisher::new(transition_engine.committed_view());
         let transition_engine = Arc::new(Mutex::new(transition_engine));
         let report = StartupReport {
             previous,
-            current: current.clone(),
+            current: publisher.snapshot(),
             repairs,
             publication_allowed: true,
         };
-        let publisher = Publisher::new(current);
         drop(writer);
         Ok((
             HeaderChainRuntime {

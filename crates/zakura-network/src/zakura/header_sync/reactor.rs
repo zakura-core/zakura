@@ -7,7 +7,7 @@ use zakura_quic::NodeId;
 use zakura_rt::{
     collections::{HashMap, HashSet},
     sync::{mpsc, watch, Semaphore},
-    task::JoinHandle,
+    task::{coop, JoinHandle},
     time::{self, Instant},
 };
 
@@ -33,7 +33,7 @@ use crate::zakura::{
         header_sync_trace as hs_trace, peer_label as trace_peer_label,
         queue_send_trace as qs_trace, HEADER_SYNC_TABLE, QUEUE_SEND_TABLE,
     },
-    transport::sim_arg,
+    transport::{sim_arg, sim_chain},
     OrderedSendError, ServicePeerDirection, ServicePeerSnapshot, ZakuraHeaderSyncCandidateState,
     ZakuraPeerId,
 };
@@ -41,6 +41,8 @@ use crate::zakura::{
 mod state;
 
 pub use super::scheduler::peer_work::StorageCallKind;
+#[cfg(any(test, zakura_sim))]
+pub(super) use state::CACHED_PASS_REFILL;
 
 #[cfg(any(test, zakura_sim))]
 use super::observe::{self, ReactorCause, ReactorEvent};
@@ -74,14 +76,15 @@ macro_rules! observe {
 }
 
 /// Evaluates `$body` as the reactor's unit of work `$cause`: reports
-/// `$cause` as the body starts and the cause before it as the body ends,
-/// through [`HeaderSyncReactor::set_cause`]. The body must not leave early.
+/// `$cause` as the body starts, through [`HeaderSyncReactor::set_cause`],
+/// and the reactor's sizes and the cause before it as the body ends,
+/// through [`HeaderSyncReactor::end_cause`]. The body must not leave early.
 #[cfg(any(test, zakura_sim))]
 macro_rules! caused {
     ($reactor:expr, $cause:expr, $body:expr) => {{
         let outer = $reactor.set_cause($cause);
         let result = $body;
-        $reactor.set_cause(outer);
+        $reactor.end_cause(outer);
         result
     }};
 }
@@ -98,13 +101,18 @@ mod dispatch;
 mod repair;
 mod trace;
 
-use dispatch::{end_retained, PendingPortOperation, StorageCompletion, StorageOutcome};
+use dispatch::{end_retained, PortOperations, StorageCompletion, StorageOutcome};
 use repair::vct_repair_predecessor;
 use trace::{header_direction_label, ordered_send_error_label};
 
 const INTERNAL_VCT_REPAIR_SESSION_ID: u64 = u64::MAX;
 
 const VCT_REPAIR_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The fewest peer identities whose state outlives a session that the reactor
+/// keeps, so a node with very few connection slots still remembers its last
+/// few offenders.
+const MIN_PEER_IDENTITY_STATE: usize = 8;
 
 /// Minimum interval between unchanged header-snapshot refresh trace rows.
 ///
@@ -211,13 +219,10 @@ fn build_header_sync_reactor(
     }
 
     let (events_tx, events_rx) = mpsc::channel(128);
-    let (lifecycle_tx, lifecycle_rx) = super::events::LifecycleSender::channel(
-        startup
-            .config
-            .peer_limits
-            .max_inbound_peers
-            .saturating_add(startup.config.peer_limits.max_outbound_peers),
-    );
+    // Both are sized for the header-sync peers this node can actually admit,
+    // not the configured limits alone or the default connection count.
+    let header_peers = startup.config.serving_sessions(startup.max_connections);
+    let (lifecycle_tx, lifecycle_rx) = super::events::LifecycleSender::channel(header_peers);
     let (actions_tx, actions_rx) = mpsc::channel(128);
     let initial_tip = startup.best_header_tip.unwrap_or(startup.anchor);
     let (tip_tx, tip_rx) = watch::channel(initial_tip);
@@ -257,12 +262,34 @@ fn build_header_sync_reactor(
         network: startup.network.clone(),
         layout: v9::layout(&startup.network),
         port: startup.header_chain_port.clone(),
-        serving: v9::serving_capacity(
-            startup
-                .config
-                .serving_sessions(crate::zakura::DEFAULT_ZAKURA_MAX_CONNECTIONS),
+        serving: sim_chain!(v9::serving_capacity(
+            header_peers,
             startup.config.node_serve_output_bytes,
-        ),
+        ) => with_reports(
+            startup
+                .observer
+                .0
+                .as_ref()
+                .and_then(|observer| observer.capacity_observer())
+                .map(|observer| {
+                    let acquired = observer.clone();
+                    crate::zakura::regulation::ServeReports::new(
+                        move |expired, removed, removed_live| {
+                            observer.observe(super::observe::ReactorEvent::ServingPeers {
+                                expired,
+                                removed,
+                                removed_live,
+                            });
+                        },
+                        move |peer, in_use| {
+                            acquired.observe(super::observe::ReactorEvent::ServingAcquired {
+                                peer: peer.clone(),
+                                in_use,
+                            });
+                        },
+                    )
+                })
+        )),
         page_limits,
         #[cfg(any(test, zakura_sim))]
         credit_observer: startup
@@ -277,11 +304,12 @@ fn build_header_sync_reactor(
         events: events_rx,
         lifecycle: lifecycle_rx,
         actions: actions_tx,
-        pending_port_operations: FuturesUnordered::new(),
+        pending_port_operations: PortOperations::default(),
         locator_capacity: std::sync::Arc::new(Semaphore::new(
             zakura_header_chain::MAX_STAGED_TARGETS_V1,
         )),
         locator_capacity_waiting: false,
+        bpv1_hold: false,
         tip: tip_tx,
         peers: peers_tx,
         candidates: candidates_tx,
@@ -303,6 +331,8 @@ fn build_header_sync_reactor(
     caused!(reactor, ReactorCause::Startup, {
         if let Some(snapshot) = reactor.committed_snapshot.as_ref() {
             observe!(reactor, ReactorEvent::adopted(snapshot));
+            // The startup adoption is the stored copy itself.
+            observe!(reactor, ReactorEvent::stored(Some(snapshot)));
             reactor.emit_snapshot_observed(None, snapshot);
         }
         // The returned handle holds the watch's only receiver, so it sees this value.
@@ -333,10 +363,13 @@ struct HeaderSyncReactor {
     lifecycle: mpsc::Receiver<super::events::LifecycleEvent>,
     #[cfg_attr(not(any(test, feature = "zakura-testkit")), allow(dead_code))]
     actions: mpsc::Sender<HeaderPortOperation>,
-    pending_port_operations: FuturesUnordered<PendingPortOperation>,
+    pending_port_operations: PortOperations,
     // Unlike queue ownership, this capacity survives eviction and caller timeouts.
     locator_capacity: std::sync::Arc<Semaphore>,
     locator_capacity_waiting: bool,
+    /// Whether an ordinary offer waits for a BPv1 peer's `HeaderMeta`. A
+    /// body-claim release or expiry then reruns the cached pass.
+    bpv1_hold: bool,
     tip: watch::Sender<(block::Height, block::Hash)>,
     peers: watch::Sender<ServicePeerSnapshot>,
     candidates: watch::Sender<ZakuraHeaderSyncCandidateState>,
@@ -493,6 +526,12 @@ impl HeaderSyncReactor {
         let mut committed_snapshots = self.startup.committed_snapshots.clone();
         let mut vct_root_repairs = self.startup.vct_root_repairs.clone();
         let mut capacity_releases = self.peer_work_queue.capacity_releases();
+        let mut body_claim_generation = self
+            .startup
+            .body_claims
+            .as_ref()
+            .map(|claims| claims.subscribe());
+        let mut maintenance = self.next_maintenance_deadline();
         let terminal_outcome = loop {
             if self
                 .state
@@ -506,61 +545,40 @@ impl HeaderSyncReactor {
             if self.startup.shutdown.is_cancelled() {
                 break HeaderRequestTerminal::Shutdown;
             }
-            // Retire already-ready state operations before any event can enforce
-            // their hard deadlines. Bound this pass to the current operation set.
-            for _ in 0..self.pending_port_operations.len() {
-                let Some(Some(completion)) = self.pending_port_operations.next().now_or_never()
-                else {
-                    break;
-                };
-                self.handle_port_completion(completion);
-            }
             // Inspect watches on every turn, even when peer queues never become empty.
-            // `changed` delivers a final unseen value before reporting channel closure.
-            if let Some(snapshots) = committed_snapshots.as_mut() {
-                match snapshots.changed().now_or_never() {
-                    Some(Ok(())) => {
-                        let snapshot = snapshots.borrow_and_update().clone();
-                        if let Some(snapshot) = snapshot {
-                            caused!(
-                                self,
-                                ReactorCause::Watch,
-                                self.observe_latest_committed_snapshot(snapshot)
-                            );
-                        }
-                    }
-                    Some(Err(_)) => committed_snapshots = None,
-                    None => {}
-                }
-            }
-            if let Some(repairs) = vct_root_repairs.as_mut() {
-                match repairs.changed().now_or_never() {
-                    Some(Ok(())) => {
-                        let status = *repairs.borrow_and_update();
-                        caused!(
-                            self,
-                            ReactorCause::Watch,
-                            self.observe_vct_root_repair(status)
-                        );
-                    }
-                    Some(Err(_)) => vct_root_repairs = None,
-                    None => {}
-                }
-            }
+            self.settle_ready_inputs(&mut committed_snapshots, &mut vct_root_repairs);
             // One item from each queue per turn prevents either queue monopolizing the loop.
             // Session readers wait for connection acknowledgement before publishing peer events.
             let mut handled_event = false;
             if let Ok(event) = self.lifecycle.try_recv() {
+                observe!(
+                    self,
+                    ReactorEvent::EventTaken {
+                        queue: observe::EventQueue::Lifecycle,
+                        point: observe::TakePoint::TurnStart,
+                        queued: self.lifecycle.len(),
+                    }
+                );
                 caused!(self, ReactorCause::Event, self.handle_lifecycle(event));
                 handled_event = true;
             }
             if let Ok(event) = self.events.try_recv() {
+                observe!(
+                    self,
+                    ReactorEvent::EventTaken {
+                        queue: observe::EventQueue::Wire,
+                        point: observe::TakePoint::TurnStart,
+                        queued: self.events.len(),
+                    }
+                );
                 caused!(self, ReactorCause::Event, self.handle_event(event));
                 handled_event = true;
             }
-            let maintenance = self.next_maintenance_deadline();
+            self.run_due_maintenance(&mut vct_root_repairs, maintenance);
+            maintenance = self.next_maintenance_deadline();
             metrics::counter!("sync.header.reactor.iterations").increment(1);
             let locator_capacity = self.locator_capacity.clone();
+            let bpv1_hold_until = self.bpv1_hold_until();
             zakura_rt::select! {
                 biased;
                 _ = self.startup.shutdown.cancelled() => break HeaderRequestTerminal::Shutdown,
@@ -582,15 +600,53 @@ impl HeaderSyncReactor {
                     });
                 },
                 _ = capacity_releases.changed() => {},
-                _ = time::sleep_until(maintenance) => {
-                    caused!(self, ReactorCause::Maintenance, self.refresh_statuses());
-                },
+                // A held offer's reservation or claim expired, or BPv1
+                // released a claim: the cached pass decides again.
+                () = async {
+                    match bpv1_hold_until {
+                        Some(deadline) => time::sleep_until(deadline).await,
+                        None => std::future::pending().await,
+                    }
+                } => self.end_bpv1_hold(),
+                changed = async {
+                    match body_claim_generation.as_mut() {
+                        Some(generation) => generation.changed().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if changed.is_err() {
+                        body_claim_generation = None;
+                    }
+                    self.end_bpv1_hold();
+                }
+                // Wakes the loop. The next turn runs the due maintenance.
+                _ = time::sleep_until(maintenance) => {},
                 event = self.lifecycle.recv() => match event {
-                    Some(event) => caused!(self, ReactorCause::Event, self.handle_lifecycle(event)),
+                    Some(event) => {
+                        observe!(
+                            self,
+                            ReactorEvent::EventTaken {
+                                queue: observe::EventQueue::Lifecycle,
+                                point: observe::TakePoint::Select,
+                                queued: self.lifecycle.len(),
+                            }
+                        );
+                        caused!(self, ReactorCause::Event, self.handle_lifecycle(event))
+                    }
                     None => break HeaderRequestTerminal::Shutdown,
                 },
                 event = self.events.recv() => match event {
-                    Some(event) => caused!(self, ReactorCause::Event, self.handle_event(event)),
+                    Some(event) => {
+                        observe!(
+                            self,
+                            ReactorEvent::EventTaken {
+                                queue: observe::EventQueue::Wire,
+                                point: observe::TakePoint::Select,
+                                queued: self.events.len(),
+                            }
+                        );
+                        caused!(self, ReactorCause::Event, self.handle_event(event))
+                    }
                     None => break HeaderRequestTerminal::Shutdown,
                 },
                 _ = zakura_rt::task::yield_now(), if handled_event => {},
@@ -605,6 +661,12 @@ impl HeaderSyncReactor {
                             .as_ref()
                             .and_then(|snapshots| snapshots.borrow().clone())
                         {
+                            observe!(
+                                self,
+                                ReactorEvent::WatchObserved {
+                                    state_version: snapshot.state_version,
+                                }
+                            );
                             caused!(
                                 self,
                                 ReactorCause::Watch,
@@ -645,6 +707,86 @@ impl HeaderSyncReactor {
         );
     }
 
+    /// Handles the storage completions that are ready now, then reads both
+    /// watches, so a deadline checked afterward can't win over a result that
+    /// was ready when the turn started. Of the inputs that become ready while
+    /// the turn handles its events, only the VCT local operation and the
+    /// repair watch are checked again before deadlines, by
+    /// [`Self::run_due_maintenance`]. The rest wait for the next turn.
+    ///
+    /// The VCT local operation, whose deadline is fatal, is polled directly,
+    /// so its result never waits on the shared ready queue. See
+    /// [`PortOperations`]. It's polled before each other completion and once
+    /// at the end, since a handler can start its successor. Only the other
+    /// calls count toward the drain's bound, so that successor can't take an
+    /// older completion's turn.
+    fn settle_ready_inputs(
+        &mut self,
+        committed_snapshots: &mut Option<
+            watch::Receiver<Option<zakura_header_chain::EngineSnapshot>>,
+        >,
+        vct_root_repairs: &mut Option<watch::Receiver<zakura_header_chain::VctRootRepairStatus>>,
+    ) {
+        for _ in 0..self.pending_port_operations.others_len() {
+            if let Some(completion) = self.pending_port_operations.ready_vct_local() {
+                self.handle_port_completion(completion);
+            }
+            let Some(completion) = self.pending_port_operations.ready_other() else {
+                break;
+            };
+            self.handle_port_completion(completion);
+        }
+        if let Some(completion) = self.pending_port_operations.ready_vct_local() {
+            self.handle_port_completion(completion);
+        }
+        // `changed` delivers a final unseen value before reporting channel closure.
+        // A spent coop budget mustn't hide a change. See the `a_spent_budget_hides_no_*` tests.
+        if let Some(snapshots) = committed_snapshots.as_mut() {
+            match coop::unconstrained(snapshots.changed()).now_or_never() {
+                Some(Ok(())) => {
+                    let snapshot = snapshots.borrow_and_update().clone();
+                    if let Some(snapshot) = snapshot {
+                        observe!(
+                            self,
+                            ReactorEvent::WatchObserved {
+                                state_version: snapshot.state_version,
+                            }
+                        );
+                        caused!(
+                            self,
+                            ReactorCause::Watch,
+                            self.observe_latest_committed_snapshot(snapshot)
+                        );
+                    }
+                }
+                Some(Err(_)) => *committed_snapshots = None,
+                None => {}
+            }
+        }
+        self.probe_vct_root_repairs(vct_root_repairs);
+    }
+
+    /// Reads the VCT root repair watch if it changed.
+    fn probe_vct_root_repairs(
+        &mut self,
+        vct_root_repairs: &mut Option<watch::Receiver<zakura_header_chain::VctRootRepairStatus>>,
+    ) {
+        if let Some(repairs) = vct_root_repairs.as_mut() {
+            match coop::unconstrained(repairs.changed()).now_or_never() {
+                Some(Ok(())) => {
+                    let status = *repairs.borrow_and_update();
+                    caused!(
+                        self,
+                        ReactorCause::Watch,
+                        self.observe_vct_root_repair(status)
+                    );
+                }
+                Some(Err(_)) => *vct_root_repairs = None,
+                None => {}
+            }
+        }
+    }
+
     /// Makes `cause` the reactor's unit of work, reports it, and returns the
     /// one before. Only `caused!` calls it.
     #[cfg(any(test, zakura_sim))]
@@ -652,6 +794,91 @@ impl HeaderSyncReactor {
         let outer = std::mem::replace(&mut self.cause, cause);
         observe!(self, ReactorEvent::CauseSet { cause });
         outer
+    }
+
+    /// Ends the unit of work in progress: reports the reactor's growable
+    /// containers ([`ReactorEvent::Sizes`]), then makes `outer` its unit of
+    /// work again. Only `caused!` calls it.
+    #[cfg(any(test, zakura_sim))]
+    fn end_cause(&mut self, outer: ReactorCause) {
+        if self.startup.observer.0.is_some() {
+            observe!(
+                self,
+                ReactorEvent::Sizes {
+                    sizes: self.sizes()
+                }
+            );
+        }
+        self.set_cause(outer);
+    }
+
+    /// The reactor's growable containers, as [`ReactorEvent::Sizes`]
+    /// reports them.
+    #[cfg(any(test, zakura_sim))]
+    fn sizes(&self) -> super::observe::ReactorSizes {
+        fn sorted<'p>(peers: impl Iterator<Item = &'p ZakuraPeerId>) -> Vec<ZakuraPeerId> {
+            let mut peers: Vec<ZakuraPeerId> = peers.cloned().collect();
+            peers.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
+            peers
+        }
+        fn sessions<'p>(
+            closes: impl Iterator<Item = (&'p ZakuraPeerId, &'p (u64, Instant))>,
+        ) -> Vec<(ZakuraPeerId, u64)> {
+            let mut closes: Vec<(ZakuraPeerId, u64)> = closes
+                .map(|(peer, (session_id, _))| (peer.clone(), *session_id))
+                .collect();
+            closes.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+            closes
+        }
+        let state = &self.state;
+        let now = Instant::now();
+        let (reservations, staged_capacity, staged_entries, repair_episodes) =
+            self.peer_work_queue.sizes();
+        super::observe::ReactorSizes {
+            sessions: sorted(self.sessions.keys()),
+            scheduled: sorted(state.peers.keys()),
+            cached_offers: sorted(
+                state
+                    .peers
+                    .iter()
+                    .filter(|(_, schedule)| schedule.last_status.is_some())
+                    .map(|(peer, _)| peer),
+            ),
+            reservations,
+            staged_capacity,
+            staged_entries,
+            repair_episodes,
+            request_deadlines: sorted(state.request_deadlines.keys()),
+            close_deadlines: sessions(state.close_deadlines.iter()),
+            pending_closes: sessions(state.pending_closes.iter()),
+            locator_reads: state.locators.pending_calls(),
+            storage_calls: state.calls.pending_numbers(),
+            port_futures: self.pending_port_operations.len(),
+            supplier_order: state.vct_supplier_order.iter().cloned().collect(),
+            departed_strikes: {
+                let mut strikes: Vec<(ZakuraPeerId, u32, std::time::Duration)> = state
+                    .departed_strikes
+                    .iter()
+                    .map(|(peer, (strikes, until))| {
+                        (peer.clone(), *strikes, until.saturating_duration_since(now))
+                    })
+                    .collect();
+                strikes.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+                strikes
+            },
+            cooldowns: {
+                let mut cooldowns: Vec<(ZakuraPeerId, std::time::Duration)> = state
+                    .unproductive_peer_cooldowns
+                    .iter()
+                    .map(|(peer, until)| (peer.clone(), until.saturating_duration_since(now)))
+                    .collect();
+                cooldowns.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+                cooldowns
+            },
+            pruned_peers: sorted(state.pruned_peers.keys()),
+            completed_targets: state.completed_targets.keys(),
+            repair_sources: state.vct_repair.sources(),
+        }
     }
 
     /// Acknowledge admission only after the reactor has installed or refused the session.
@@ -673,6 +900,9 @@ impl HeaderSyncReactor {
                 session_id,
                 reason,
             } => self.handle_peer_disconnected(&peer, session_id, reason),
+            Event::PeerReadTimedOut { peer, session_id } => {
+                self.stall_session(&peer, session_id, "frame_read_timeout");
+            }
             Event::AdvisorySummary { .. } => {}
             Event::Status {
                 peer,
@@ -885,6 +1115,13 @@ impl HeaderSyncReactor {
                     }
                 };
         if at_capacity {
+            observe!(
+                self,
+                ReactorEvent::SessionAtCapacity {
+                    peer: peer.clone(),
+                    session_id: session.session_id(),
+                }
+            );
             session.cancel_token().cancel();
             return;
         }
@@ -897,10 +1134,24 @@ impl HeaderSyncReactor {
             )
         });
         let replaces_existing_peer = self.sessions.contains_key(&peer);
+        let mut unanswered_budget = None;
         if replaces_existing_peer && !owns_local_repair_operation {
+            // A receiving request's deadline is reset by each page, so it
+            // still measures how long the peer has left the request unanswered.
+            let now = Instant::now();
+            unanswered_budget = self
+                .peer_work_queue
+                .active(&peer)
+                .is_some_and(|active| active.phase == HeaderTargetPhase::Receiving)
+                .then(|| self.state.request_deadlines.get(&peer).copied())
+                .flatten()
+                .map(|deadline| deadline.saturating_duration_since(now));
             self.retire_peer_work(&peer, HeaderRequestTerminal::SessionReplaced);
         }
         let replaced_schedule = self.state.admit_session(&peer, Instant::now());
+        if let Some(budget) = unanswered_budget {
+            self.state.carry_replaced_request_budget(&peer, budget);
+        }
         let previous = self.sessions.insert(
             peer.clone(),
             SessionHandles {
@@ -1007,14 +1258,11 @@ impl HeaderSyncReactor {
                 reason,
             }
         );
-        let limits = self.startup.config.peer_limits;
         self.state.remove_session(
             peer,
             Instant::now(),
             self.startup.config.unproductive_peer_cooldown,
-            limits
-                .max_inbound_peers
-                .saturating_add(limits.max_outbound_peers),
+            self.admitted_peer_limit(),
         );
         if let Some((owner, source, HeaderTargetPhase::Receiving)) = abandoned_repair {
             self.retry_vct_repair(
@@ -1050,10 +1298,48 @@ impl HeaderSyncReactor {
         }
         self.request_vct_repair_context();
         self.try_assign_vct_repair();
+        if self.waits_for_owed_pass(&peer, &status) {
+            // The new status supersedes the peer's unstarted target, as when
+            // header room holds the status back.
+            self.peer_work_queue.remove_unstarted(&peer);
+            return;
+        }
         // This offer is considered synchronously. If it remains blocked, changing
         // its payload cannot make another peer eligible. Shared ownership and
         // effective locator claims below invalidate the global pass when needed.
         self.consider_advertised_header_target(peer, session_id, status);
+    }
+
+    /// Whether `peer`'s fresh `status` waits for the owed cached pass,
+    /// because staging it now would overtake an offer that the pass owes a
+    /// turn first.
+    ///
+    /// A pass is owed when it waits for its refill, or when an eligibility
+    /// input changed since the last pass. The second case covers a release
+    /// earlier in the same reactor turn: the pass at the turn's end runs
+    /// after this status, so without the guard the status would take the
+    /// freed target or slot first.
+    ///
+    /// Started work can't take a new target. Unstarted work takes it in its
+    /// own slot, so it can overtake only an offer that waits for that target.
+    fn waits_for_owed_pass(&self, peer: &ZakuraPeerId, status: &Status) -> bool {
+        if !self.cached_pass_owed() || self.peer_work_queue.active(peer).is_some() {
+            return false;
+        }
+        let Some(local) = self.committed_snapshot.as_ref() else {
+            return false;
+        };
+        let priority = PeerWorkPriority::of_status(status, local);
+        let target = status.selected_tip_hash;
+        match self.peer_work_queue.awaiting_target(peer) {
+            Some(current) => {
+                current.status.selected_tip_hash != target
+                    && self
+                        .state
+                        .overtakes_waiting_for_target(peer, priority, target)
+            }
+            None => self.state.overtakes_waiting(peer, priority, target),
+        }
     }
 
     /// Stage ordinary work for `peer`'s latest status.
@@ -1077,6 +1363,7 @@ impl HeaderSyncReactor {
             status,
         };
         let work_order = target.claimed_work_order(local);
+        let priority = PeerWorkPriority::from_work_order(work_order);
         let decision = decide_offer(
             OfferFacts {
                 pruned_pause: self.state.pruned_pause_holds(
@@ -1138,9 +1425,83 @@ impl HeaderSyncReactor {
                 }
                 metrics::counter!("sync.header.target.already_active").increment(1);
             }
-            OfferDecision::HeldBack => self.peer_work_queue.remove_unstarted(&peer),
+            OfferDecision::HeldBack => {
+                // `HeldBack` also covers a paused discovery, which isn't a
+                // wait for room.
+                #[cfg(any(test, zakura_sim))]
+                if !self.ordinary_discovery_paused() {
+                    observe!(
+                        self,
+                        ReactorEvent::HeadroomWait {
+                            peer: peer.clone(),
+                            session_id,
+                            target_tip_hash,
+                            target_height: target.status.selected_tip_height,
+                        }
+                    );
+                }
+                // Header room is shared like a staging slot, so the offer
+                // keeps its turn for the room.
+                if !self.ordinary_discovery_paused() {
+                    self.state.note_waiting_for_slot(&peer, priority);
+                }
+                self.peer_work_queue.remove_unstarted(&peer)
+            }
             OfferDecision::AwaitSubscription => self.close_subscription(&peer),
-            OfferDecision::Stage => self.stage_offer(peer, target, work_order),
+            OfferDecision::Stage => {
+                if self.holds_for_bpv1(&peer, &target.status) {
+                    // The held status supersedes the peer's unstarted target.
+                    self.peer_work_queue.remove_unstarted(&peer);
+                    return;
+                }
+                self.stage_offer(peer, target, priority)
+            }
+        }
+    }
+
+    /// Whether `peer`'s offer waits for BPv1, leaving its status unspent.
+    ///
+    /// A BPv1 peer sends `HeaderMeta`, which carries the header, for each
+    /// block it admits. So within BPv1's window, header sync fetches no
+    /// header from such a peer while a BPv1 claim or reservation on the
+    /// target is live. The first wait reserves the target for BPv1's
+    /// metadata grace, the same reservation that native block sync takes for
+    /// the body, and each hash is reserved once. A header the grace passes
+    /// over is fetched at once, and its body is too.
+    fn holds_for_bpv1(&mut self, peer: &ZakuraPeerId, status: &Status) -> bool {
+        let Some(claims) = self.startup.body_claims.as_ref() else {
+            return false;
+        };
+        let held = peer
+            .node_id()
+            .is_some_and(|node| claims.is_bpv1_peer(node.as_bytes()))
+            && claims.defer_to_bpv1(
+                status.selected_tip_hash,
+                status.selected_tip_height.0,
+                Instant::now(),
+            );
+        if held {
+            metrics::counter!("sync.header.target.bpv1_held").increment(1);
+            self.bpv1_hold = true;
+        }
+        held
+    }
+
+    /// When a held offer's claim or reservation can next expire.
+    fn bpv1_hold_until(&self) -> Option<Instant> {
+        if !self.bpv1_hold {
+            return None;
+        }
+        self.startup
+            .body_claims
+            .as_ref()?
+            .next_live_expiry(Instant::now())
+    }
+
+    /// Lets the cached pass reconsider the offers held for BPv1.
+    fn end_bpv1_hold(&mut self) {
+        if std::mem::take(&mut self.bpv1_hold) {
+            self.state.bump_scheduling_revision();
         }
     }
 
@@ -1149,7 +1510,7 @@ impl HeaderSyncReactor {
         &mut self,
         peer: ZakuraPeerId,
         target: AdvertisedHeaderTarget,
-        work_order: Option<std::cmp::Ordering>,
+        priority: PeerWorkPriority,
     ) {
         let session_id = target.session_id;
         let target_tip_hash = target.status.selected_tip_hash;
@@ -1159,16 +1520,16 @@ impl HeaderSyncReactor {
             .awaiting_target(&peer)
             .map(|target| self.pending_locator_header_count(&target.status));
         let next_claim = self.pending_locator_header_count(&target.status);
-        match self.peer_work_queue.stage_distinct_target(
-            peer.clone(),
-            target,
-            PeerWorkPriority::from_work_order(work_order),
-        ) {
+        match self
+            .peer_work_queue
+            .stage_distinct_target(peer.clone(), target, priority)
+        {
             QueueWorkResult::NeedsLocator => {
                 if previous_claim.is_some_and(|claimed| claimed != next_claim) {
                     self.state.bump_scheduling_revision();
                 }
                 self.state.spend_status(&peer);
+                self.state.take_turn(&peer);
                 if self
                     .dispatch_action(HeaderPortOperation::QueryHeaderLocator {
                         peer: peer.clone(),
@@ -1185,9 +1546,12 @@ impl HeaderSyncReactor {
                 metrics::counter!("sync.header.target.already_active").increment(1);
             }
             QueueWorkResult::TargetAlreadyAssigned => {
+                self.state
+                    .note_waiting_for_target(&peer, priority, target_tip_hash);
                 metrics::counter!("sync.header.target.duplicate_suppressed").increment(1);
             }
             QueueWorkResult::AtCapacity => {
+                self.state.note_waiting_for_slot(&peer, priority);
                 metrics::counter!("sync.header.target.capacity_refused").increment(1);
                 observe!(
                     self,
@@ -1213,6 +1577,14 @@ impl HeaderSyncReactor {
         }
     }
 
+    /// Whether a cached pass is owed: it waits for its refill, or an
+    /// eligibility input changed since the last pass, so the pass at the end
+    /// of this reactor turn runs.
+    fn cached_pass_owed(&self) -> bool {
+        self.state.cached_pass_deferred
+            || self.state.last_scheduling_opportunity != Some(self.scheduling_opportunity())
+    }
+
     /// Stage idle unspent offers only after an eligibility input changes.
     fn schedule_cached_statuses(&mut self) {
         let opportunity = self.scheduling_opportunity();
@@ -1234,6 +1606,16 @@ impl HeaderSyncReactor {
             return;
         }
         if !self.state.take_cached_pass(Instant::now()) {
+            observe!(
+                self,
+                ReactorEvent::CachedPassDeferred {
+                    refill_in: self
+                        .state
+                        .cached_pass_budget
+                        .next_refill()
+                        .saturating_duration_since(Instant::now()),
+                }
+            );
             return;
         }
         let peers = self.sessions.len();
@@ -1244,6 +1626,7 @@ impl HeaderSyncReactor {
             );
             row.insert(hs_trace::PEERS_CONSIDERED.into(), peers.into());
         });
+        self.state.clear_waiting();
         let offers = self.state.cached_offers(
             local,
             |peer| self.peer_work_queue.has_work(peer),
@@ -1255,16 +1638,28 @@ impl HeaderSyncReactor {
                     .session_id()
             },
         );
-        for (peer, target) in offers {
+        for (peer, priority, target) in offers {
             if self.peer_work_queue.len() >= zakura_header_chain::MAX_STAGED_TARGETS_V1 {
+                // The pass would serve this offer next. Every later offer
+                // comes after it in the pass, so its place covers theirs.
+                self.state.note_waiting_for_slot(&peer, priority);
                 break;
             }
             // Leave a held-back status unspent without counting it as refused on every event.
             if self
                 .peer_work_queue
                 .is_target_assigned(target.status.selected_tip_hash)
-                || self.ordinary_headroom(&peer, &target.status) == 0
             {
+                self.state.note_waiting_for_target(
+                    &peer,
+                    priority,
+                    target.status.selected_tip_hash,
+                );
+                continue;
+            }
+            if self.ordinary_headroom(&peer, &target.status) == 0 {
+                // Header room is shared like a staging slot.
+                self.state.note_waiting_for_slot(&peer, priority);
                 continue;
             }
             self.consider_advertised_header_target(peer, target.session_id, target.status);
@@ -1331,9 +1726,10 @@ impl HeaderSyncReactor {
             .committed_snapshot
             .as_ref()
             .map(|snapshot| snapshot.frontiers.header_best);
+        let max_pruned_peers = self.admitted_peer_limit();
         if self
             .state
-            .note_history_pruned(peer, schema, tip, Instant::now())
+            .note_history_pruned(peer, schema, tip, Instant::now(), max_pruned_peers)
         {
             metrics::counter!("sync.header.target.aux_fallback").increment(1);
         }
@@ -1431,10 +1827,10 @@ impl HeaderSyncReactor {
             self.reject_page(peer, session_id);
             return;
         }
-        self.reset_unproductive_requests(&peer, session_id);
-        self.state
-            .arm_request_deadline(peer.clone(), Instant::now(), self.startup.request_timeout);
-
+        // A staged page is not progress yet (#2248): a peer could drip one
+        // header per deadline and hold its reservation. Progress is a
+        // prepared target, or a round that staged a fair share of headers
+        // since its last progress.
         let active = self
             .peer_work_queue
             .active(&peer)
@@ -1456,10 +1852,30 @@ impl HeaderSyncReactor {
                 if bounded_prefix && facts.checkpoint_prefix_ready {
                     metrics::counter!("sync.header.checkpoint_prefix.prepared.total").increment(1);
                 }
+                // The peer delivered the round. Its own deadline must not
+                // retire a prepare still running near it.
+                self.state.arm_request_deadline(
+                    peer.clone(),
+                    Instant::now(),
+                    self.startup.request_timeout,
+                );
                 self.prepare_staged_work(&peer, bounded_prefix);
             }
-            PageNext::Continue { staged_tip } => self.continue_round(&peer, staged_tip),
+            PageNext::Continue { staged_tip } => {
+                if self.peer_work_queue.credit_staged_share(&peer) {
+                    self.note_request_progress(&peer, session_id);
+                }
+                self.continue_round(&peer, staged_tip);
+            }
         }
+    }
+
+    /// Count progress on `peer`'s request from `session_id`: clear its
+    /// strikes and give the request a full timeout.
+    fn note_request_progress(&mut self, peer: &ZakuraPeerId, session_id: u64) {
+        self.reset_unproductive_requests(peer, session_id);
+        self.state
+            .arm_request_deadline(peer.clone(), Instant::now(), self.startup.request_timeout);
     }
 
     /// Judge a page for `peer`'s selected-range repair, and retry the repair
@@ -1962,6 +2378,14 @@ impl HeaderSyncReactor {
                     completion_authority.header_generation,
                     completion_authority.branch,
                 );
+                observe!(
+                    self,
+                    ReactorEvent::TargetCompleted {
+                        header_generation: completion_authority.header_generation,
+                        branch: completion_authority.branch,
+                        already_known: false,
+                    }
+                );
                 metrics::counter!("sync.header.target.admitted").increment(1);
             }
             HeaderTargetAdmissionResult::Failed(error) => {
@@ -2045,11 +2469,7 @@ impl HeaderSyncReactor {
                         return;
                     }
                 }
-                self.state.arm_request_deadline(
-                    peer.clone(),
-                    Instant::now(),
-                    self.startup.request_timeout,
-                );
+                self.note_request_progress(&peer, active.owner.session_id());
                 assert!(
                     self.peer_work_queue.begin_apply(&peer),
                     "the exact preparing request passed the completion gate"
@@ -2208,6 +2628,14 @@ impl HeaderSyncReactor {
             self.state
                 .completed_targets
                 .mark(target.scope.header_generation, target.scope.branch);
+            observe!(
+                self,
+                ReactorEvent::TargetCompleted {
+                    header_generation: target.scope.header_generation,
+                    branch: target.scope.branch,
+                    already_known: true,
+                }
+            );
             self.peer_work_queue.remove_unstarted(&peer);
             metrics::counter!("sync.header.target.already_known.total").increment(1);
             return;
@@ -2264,6 +2692,15 @@ impl HeaderSyncReactor {
                 .peer_work_queue
                 .reserve_request(&peer, max_header_count)
         {
+            observe!(
+                self,
+                ReactorEvent::HeadroomWait {
+                    peer: peer.clone(),
+                    session_id,
+                    target_tip_hash,
+                    target_height: target.status.selected_tip_height,
+                }
+            );
             self.defer_ordinary_target(&peer);
             return;
         }
@@ -2334,7 +2771,7 @@ impl HeaderSyncReactor {
                                 .expect("the request was just started")
                         )
                     );
-                    self.state.arm_request_deadline(
+                    self.state.arm_started_request_deadline(
                         peer.clone(),
                         Instant::now(),
                         self.startup.request_timeout,
@@ -2455,6 +2892,7 @@ impl HeaderSyncReactor {
         let status = Status::from_snapshot(&snapshot, self.page_limits);
         let now = Instant::now();
         self.committed_snapshot = Some(snapshot);
+        observe!(self, ReactorEvent::stored(self.committed_snapshot.as_ref()));
         self.schedule_current_vct_repair();
         self.request_vct_repair_context();
         for handles in self.sessions.values_mut() {
@@ -2577,6 +3015,44 @@ impl HeaderSyncReactor {
         }
     }
 
+    /// Runs maintenance if `maintenance`, the deadline the last turn computed,
+    /// has passed.
+    ///
+    /// Each turn calls this after it settles the ready inputs and takes its
+    /// queued events, rather than from the maintenance `select!` arm, so
+    /// inputs that keep winning the biased `select!` can't starve it. The VCT
+    /// local operation and the repair watch can become ready while the turn
+    /// handles its events, so both are checked again first.
+    fn run_due_maintenance(
+        &mut self,
+        vct_root_repairs: &mut Option<watch::Receiver<zakura_header_chain::VctRootRepairStatus>>,
+        maintenance: Instant,
+    ) {
+        if maintenance <= Instant::now() {
+            if let Some(completion) = self.pending_port_operations.ready_vct_local() {
+                self.handle_port_completion(completion);
+            }
+            self.probe_vct_root_repairs(vct_root_repairs);
+            caused!(self, ReactorCause::Maintenance, self.run_maintenance());
+        }
+    }
+
+    /// Enforces the deadlines that a ready completion or repair status could
+    /// retire for free, then refreshes statuses.
+    ///
+    /// Only [`Self::run_due_maintenance`] calls this.
+    fn run_maintenance(&mut self) {
+        let now = Instant::now();
+        if !self.report_fatal_vct_local_operation(now) {
+            self.refresh_vct_repair_stall(now);
+            self.retire_timed_out_requests(now);
+        }
+        self.refresh_statuses();
+    }
+
+    /// Refreshes statuses and the other work that no ready input can retire.
+    ///
+    /// Request and local-operation deadlines are left to `run_maintenance`.
     fn refresh_statuses(&mut self) {
         let now = Instant::now();
         // Pruned before the fatal check, since the cooldowns are maintenance
@@ -2584,11 +3060,9 @@ impl HeaderSyncReactor {
         if self.state.prune_readmission_cooldowns(now) {
             self.publish_peer_state();
         }
-        if self.report_fatal_vct_local_operation(now) {
+        if self.state.local_operation_fatal() {
             return;
         }
-        self.refresh_vct_repair_stall(now);
-        self.retire_timed_out_requests(now);
         self.state.prune_pruned_peers(now);
         self.retry_pending_closes(now);
         self.retire_unanswered_closes(now);
@@ -2656,10 +3130,12 @@ impl HeaderSyncReactor {
                             .peer_work_queue
                             .active(&peer)
                             .map(|active| active.owner.session_id());
-                        self.retry_vct_repair(
-                            owner,
-                            VctRepairRetry::supplier(source, HeaderRequestTerminal::TimedOut),
-                        );
+                        let retry = if self.state.request_deadline_is_carried(&peer) {
+                            VctRepairRetry::carried_timeout(source)
+                        } else {
+                            VctRepairRetry::supplier(source, HeaderRequestTerminal::TimedOut)
+                        };
+                        self.retry_vct_repair(owner, retry);
                         // A repair reserves aggregate header budget that ordinary staging cannot
                         // use, so a supplier that withholds its response until the deadline must
                         // be charged like any other unresponsive peer.
@@ -2709,9 +3185,14 @@ impl HeaderSyncReactor {
                     }
                 }
             } else {
+                // A peer whose answer our own prepare or apply is still
+                // handling already answered, so the timeout isn't its fault.
+                // Charging it would also let a finished apply that the drain
+                // hasn't seen yet cost its peer a strike.
                 let session_id = self
                     .peer_work_queue
                     .active(&peer)
+                    .filter(|active| active.phase == HeaderTargetPhase::Receiving)
                     .map(|active| active.owner.session_id());
                 self.retire_peer_work(&peer, HeaderRequestTerminal::TimedOut);
                 metrics::counter!("sync.header.target.timed_out.total").increment(1);
@@ -2727,6 +3208,17 @@ impl HeaderSyncReactor {
             .values()
             .filter(|handles| handles.session.direction() == direction)
             .count()
+    }
+
+    /// How many header-sync peers this node can hold at once: the inbound
+    /// plus outbound `peer_limits`, clamped to the node's admitted
+    /// connections, and at least [`MIN_PEER_IDENTITY_STATE`]. It bounds the
+    /// per-identity state that outlives a session.
+    fn admitted_peer_limit(&self) -> usize {
+        self.startup
+            .config
+            .serving_sessions(self.startup.max_connections)
+            .max(MIN_PEER_IDENTITY_STATE)
     }
 
     fn publish_peer_state(&self) {
@@ -2867,8 +3359,23 @@ impl HeaderSyncReactor {
         if !self.state.charge_unproductive_request(peer, limit) {
             return false;
         }
-        self.drop_unproductive_peer(peer, session_id, reason);
+        self.stall_session(peer, session_id, reason);
         true
+    }
+
+    /// Apply the shared stall rule (`regulation::stall`) to `peer`'s exact
+    /// session: drop it and start the readmission cooldown, and close its
+    /// connection if that connection stalled before.
+    fn stall_session(&mut self, peer: &ZakuraPeerId, session_id: u64, reason: &'static str) {
+        let Some(handles) = self.sessions.get(peer) else {
+            return;
+        };
+        if handles.session.session_id() != session_id {
+            return;
+        }
+        let session = handles.session.clone();
+        session.note_stall();
+        self.drop_unproductive_peer(peer, session_id, reason);
     }
 
     /// Clears `peer`'s strike count after its session supplies usable work.
@@ -2885,7 +3392,9 @@ impl HeaderSyncReactor {
             .is_some_and(|handles| handles.session.session_id() == session_id)
     }
 
-    /// Closes one exact unproductive session and blocks its readmission for the cooldown.
+    /// Ends one exact unproductive session and blocks its readmission for the
+    /// cooldown. The session's fence resets any open subscription's streams;
+    /// the connection stays.
     fn drop_unproductive_peer(
         &mut self,
         peer: &ZakuraPeerId,
@@ -2904,6 +3413,7 @@ impl HeaderSyncReactor {
             peer,
             Instant::now(),
             self.startup.config.unproductive_peer_cooldown,
+            self.admitted_peer_limit(),
         );
         metrics::counter!("sync.header.peer.dropped.total", "reason" => reason).increment(1);
         let _ = self.dispatch_action(HeaderPortOperation::DropPeer {
@@ -2954,8 +3464,8 @@ impl HeaderSyncReactor {
     /// its target after a committed prefix.
     ///
     /// A subscription kept for the next round still holds its `Open`'s
-    /// started exchange, so retiring the session while it is open closes the
-    /// connection, as during a round. The next round resumes it, or the peer's
+    /// started exchange, so retiring the session while it is open resets the
+    /// session, as during a round. The next round resumes it, or the peer's
     /// next status that cannot closes it; see
     /// [`Self::consider_advertised_header_target`].
     fn cancel_active_request(&mut self, active: &ActiveHeaderRequest) {
@@ -2982,13 +3492,10 @@ impl HeaderSyncReactor {
             return;
         };
         let session_id = handles.session.session_id();
-        let refused = matches!(handles.session.try_close(), Err(OrderedSendError::Full));
-        let attempt = if refused {
-            CloseAttempt::Refused
-        } else {
-            CloseAttempt::Sent {
-                live: handles.session.subscriber().live().is_some(),
-            }
+        let attempt = match handles.session.try_close() {
+            Err(OrderedSendError::Full) => CloseAttempt::Refused,
+            Ok(queued) => CloseAttempt::Sent { live: queued },
+            Err(_) => CloseAttempt::Sent { live: false },
         };
         self.state.record_close_attempt(
             peer,
@@ -3017,13 +3524,30 @@ impl HeaderSyncReactor {
     /// by its deadline.
     fn retire_unanswered_closes(&mut self, now: Instant) {
         for (peer, session_id) in self.state.take_expired_closes(now) {
-            let unanswered = self.sessions.get(&peer).is_some_and(|handles| {
+            let Some(handles) = self.sessions.get(&peer).filter(|handles| {
                 handles.session.session_id() == session_id
                     && handles.session.subscriber().live().is_some()
-            });
-            if unanswered {
-                metrics::counter!("sync.header.subscription.close_timed_out.total").increment(1);
-                self.drop_unproductive_peer(&peer, session_id, "unresponsive");
+            }) else {
+                continue;
+            };
+            // A queued Close does not start the peer's response time. Wait until
+            // the transport has accepted the whole frame before charging a stall.
+            let deadline = handles
+                .session
+                .close_written_at()
+                .map(|written_at| written_at + self.startup.request_timeout);
+            match deadline {
+                Some(deadline) if deadline <= now => {
+                    metrics::counter!("sync.header.subscription.close_timed_out.total")
+                        .increment(1);
+                    self.stall_session(&peer, session_id, "unresponsive");
+                }
+                _ => {
+                    let check_at = deadline.unwrap_or(now + state::CLOSE_RETRY_INTERVAL);
+                    self.state
+                        .close_deadlines
+                        .insert(peer, (session_id, check_at));
+                }
             }
         }
     }
@@ -3180,6 +3704,7 @@ impl HeaderSyncReactor {
                 &peer,
                 now,
                 self.startup.config.unproductive_peer_cooldown,
+                self.admitted_peer_limit(),
             );
             #[cfg(any(test, zakura_sim))]
             if let Some(owner) = owner.filter(|_| self.state.cooldowns_installed != installed) {
@@ -3216,8 +3741,7 @@ fn next_height(height: block::Height) -> block::Height {
 }
 
 fn node_id_from_peer(peer: &ZakuraPeerId) -> Option<NodeId> {
-    let bytes: [u8; 32] = peer.as_bytes().try_into().ok()?;
-    NodeId::from_bytes(&bytes).ok()
+    peer.node_id()
 }
 
 fn source_id_from_peer(peer: &ZakuraPeerId) -> zakura_header_chain::SourceId {
@@ -3233,5 +3757,5 @@ pub use machine_tests::{
     HeaderReactorView,
 };
 
-#[cfg(test)]
+#[cfg(all(test, not(zakura_sim)))]
 mod tests;

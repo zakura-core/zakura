@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use zakura_mempool::ShieldedPool;
 
 /// Mempool configuration section.
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -52,6 +53,72 @@ pub struct Config {
     /// If unset, defaults to [`DEFAULT_MAX_DATACARRIER_BYTES`]. This size includes the OP_RETURN
     /// opcode and pushdata overhead. Matches zcashd's `-datacarriersize` default behavior.
     pub max_datacarrier_bytes: Option<u32>,
+
+    /// Which pool the node runs.
+    ///
+    /// `default` is the node's choice. In this release that is `core` when the
+    /// P2P stack runs v2 (`dual` or `zakura`), and `classic` on a legacy-only
+    /// stack. What `default` means can change in a later release. `classic`
+    /// is the pool nodes have run so far, and setting it is the rollback on a
+    /// `legacy` or `dual` stack. The classic pool relays transactions only
+    /// through legacy TCP peers, because it runs without `tx-relay`. So a
+    /// `dual` node with `classic` exchanges no transactions with its P2P v2
+    /// peers, and warns at startup. A `zakura` stack refuses `classic`.
+    /// `core` runs the pool core on any stack.
+    pub implementation: Implementation,
+
+    /// Shielded pools whose transactions this node's mempool refuses: `sapling`, `orchard` or
+    /// `ironwood`. Empty by default. `zakurad start --reject-shielded-pool <POOL>` adds to it.
+    ///
+    /// The node doesn't accept, relay or put in block templates a transaction with a bundle
+    /// in a listed pool. It still accepts blocks that contain one, so this setting can't split
+    /// the node from the chain. Miners without the setting can still put those transactions in
+    /// blocks.
+    ///
+    /// Listing `ironwood` also makes the coinbases this node builds pay the miner address's
+    /// transparent receiver instead of its Ironwood one. Startup fails if the address has no
+    /// transparent receiver.
+    ///
+    /// Written only when set, so a config that leaves it unset stays readable by older zakurad.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reject_shielded_pools: Vec<ShieldedPool>,
+}
+
+/// Which pool a node runs. See [`Config::implementation`].
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Implementation {
+    /// The node's choice for this release.
+    #[default]
+    Default,
+    /// The pool nodes have run so far. It relays transactions only through
+    /// legacy TCP peers.
+    Classic,
+    /// The pool core.
+    Core,
+}
+
+impl Implementation {
+    /// The pool this setting runs on a node whose P2P stack runs v2 exactly
+    /// when `v2_p2p` is true. `Default` resolves to `Core` on a v2 stack,
+    /// where `tx-relay` can carry the pool's transactions, and to `Classic`
+    /// on a legacy-only one.
+    pub fn resolve(self, v2_p2p: bool) -> Self {
+        match self {
+            Self::Default if v2_p2p => Self::Core,
+            Self::Default | Self::Classic => Self::Classic,
+            Self::Core => Self::Core,
+        }
+    }
+
+    /// The setting's name in the config file.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Classic => "classic",
+            Self::Core => "core",
+        }
+    }
 }
 
 impl Default for Config {
@@ -73,6 +140,10 @@ impl Default for Config {
             debug_enable_at_height: None,
 
             max_datacarrier_bytes: Some(DEFAULT_MAX_DATACARRIER_BYTES),
+
+            implementation: Implementation::Default,
+
+            reject_shielded_pools: Vec::new(),
         }
     }
 }
@@ -85,3 +156,56 @@ pub const DEFAULT_MAX_TRANSACTION_BYTES: u64 = 250_000;
 /// Equivalent to zcashd's `MAX_OP_RETURN_RELAY`:
 /// <https://github.com/zcash/zcash/blob/v6.10.0/src/script/standard.h#L22-L26>
 pub const DEFAULT_MAX_DATACARRIER_BYTES: u32 = 83;
+
+#[cfg(test)]
+mod tests {
+    use zakura_chain::parameters::Network;
+    use zakura_network::{Config as NetworkConfig, P2pStack};
+
+    use super::Implementation;
+
+    /// The pool each setting runs, with each network's default stack and with
+    /// each stack set explicitly.
+    #[test]
+    fn default_runs_the_core_exactly_where_v2_runs() {
+        let networks = [
+            Network::Mainnet,
+            Network::new_default_testnet(),
+            Network::new_regtest(Default::default()),
+        ];
+        for network in networks {
+            for stack in [
+                P2pStack::Default,
+                P2pStack::Legacy,
+                P2pStack::Dual,
+                P2pStack::Zakura,
+            ] {
+                let v2_p2p = NetworkConfig {
+                    network: network.clone(),
+                    p2p_stack: stack,
+                    ..NetworkConfig::default()
+                }
+                .v2_p2p();
+                let legacy_only = matches!(stack, P2pStack::Legacy)
+                    || (matches!(stack, P2pStack::Default) && network == Network::Mainnet);
+                let expected_default = if legacy_only {
+                    Implementation::Classic
+                } else {
+                    Implementation::Core
+                };
+
+                for (setting, expected) in [
+                    (Implementation::Default, expected_default),
+                    (Implementation::Classic, Implementation::Classic),
+                    (Implementation::Core, Implementation::Core),
+                ] {
+                    assert_eq!(
+                        setting.resolve(v2_p2p),
+                        expected,
+                        "{setting:?} on {network:?} with {stack:?}",
+                    );
+                }
+            }
+        }
+    }
+}

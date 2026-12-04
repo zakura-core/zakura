@@ -1,7 +1,7 @@
 //! Endpoint conformance tests (SPEC §16).
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 
 use crate::{
     endpoint::watch_interfaces,
-    sim::{LinkModel, NetEvent, SeededInputs, SimNet, Source},
+    sim::{DatagramId, LinkModel, NetEvent, SeededInputs, SimNet, Source},
     Acceptor, Admit, Conn, ConnectError, ConnectionError, IncomingInfo, NodeAddr, NodeSecretKey,
     QuicBindConfig, QuicConfig, QuicEndpoint, SocketBuffers, SocketStats, VarInt,
 };
@@ -30,12 +30,31 @@ struct TestAcceptor {
     seen: Arc<Mutex<Vec<IncomingInfo>>>,
     banned: Arc<Mutex<HashSet<IpAddr>>>,
     handled: mpsc::UnboundedSender<Conn>,
+    /// Counts `cancel_admission` and unhanded `finish_admission` calls.
+    returned: Arc<Returned>,
+}
+
+/// The admissions an acceptor got back without a connection.
+#[derive(Default)]
+struct Returned {
+    cancelled: AtomicUsize,
+    finished: AtomicUsize,
 }
 
 impl Acceptor for TestAcceptor {
     fn admit(&self, incoming: &IncomingInfo) -> Admit {
         self.seen.lock().unwrap().push(*incoming);
         (self.decide)(incoming)
+    }
+
+    fn cancel_admission(&self, _: &IncomingInfo) {
+        self.returned.cancelled.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn finish_admission(&self, handed_off: bool) {
+        if !handed_off {
+            self.returned.finished.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     fn alpns(&self) -> Vec<Vec<u8>> {
@@ -69,6 +88,7 @@ struct Server {
     #[cfg(target_os = "linux")]
     banned: Arc<Mutex<HashSet<IpAddr>>>,
     handled: mpsc::UnboundedReceiver<Conn>,
+    returned: Arc<Returned>,
 }
 
 impl Server {
@@ -83,6 +103,7 @@ fn loopback() -> QuicBindConfig {
         max_bidi_streams: 64,
         max_connections: 1024,
         dial_reserve: 0,
+        max_inbound_connections: None,
         max_closing_connections: 1024,
     }
 }
@@ -93,6 +114,7 @@ fn wildcard() -> QuicBindConfig {
         max_bidi_streams: 64,
         max_connections: 1024,
         dial_reserve: 0,
+        max_inbound_connections: None,
         max_closing_connections: 1024,
     }
 }
@@ -126,6 +148,7 @@ fn serve_test_acceptor(
     let seen = Arc::new(Mutex::new(Vec::new()));
     let banned = Arc::new(Mutex::new(HashSet::new()));
     let (handled_tx, handled) = mpsc::unbounded_channel();
+    let returned = Arc::new(Returned::default());
     endpoint
         .serve(TestAcceptor {
             decide: Box::new(decide),
@@ -133,6 +156,7 @@ fn serve_test_acceptor(
             seen: seen.clone(),
             banned: banned.clone(),
             handled: handled_tx,
+            returned: returned.clone(),
         })
         .unwrap();
     Server {
@@ -141,6 +165,7 @@ fn serve_test_acceptor(
         #[cfg(target_os = "linux")]
         banned,
         handled,
+        returned,
     }
 }
 
@@ -152,15 +177,21 @@ fn client() -> QuicEndpoint {
     QuicEndpoint::bind(NodeSecretKey::generate(), &loopback(), &test_config()).unwrap()
 }
 
-/// A handshake that never finishes: one client Initial sent from a socket
-/// nobody reads. The server's replies, including any Retry, go nowhere. This
-/// is what a spoofed source looks like to the server.
+/// A handshake that never finishes: a client's whole first flight, the
+/// hello in two Initial datagrams, sent from a socket nobody reads. The
+/// server's replies, including any Retry, go nowhere. This is what a spoofed
+/// source looks like to the server.
 struct StalledHandshake {
     _socket: std::net::UdpSocket,
 }
 
 fn stalled_handshake(server: &Server) -> StalledHandshake {
-    let target = server.endpoint.local_addrs()[0];
+    stalled_handshake_to(&server.endpoint)
+}
+
+/// Starts a [`StalledHandshake`] from 127.0.0.1 to `server`'s first address.
+fn stalled_handshake_to(server: &QuicEndpoint) -> StalledHandshake {
+    let target = server.local_addrs()[0];
     let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let mut endpoint = quinn_proto::Endpoint::new(
         Arc::new(quinn_proto::EndpointConfig::default()),
@@ -169,7 +200,7 @@ fn stalled_handshake(server: &Server) -> StalledHandshake {
         None,
     );
     let tls = crate::tls::TlsConfig::new(&NodeSecretKey::generate())
-        .client_config(server.endpoint.local_id(), &[ALPN])
+        .client_config(server.local_id(), &[ALPN])
         .unwrap();
     let now = std::time::Instant::now();
     let (_, mut conn) = endpoint
@@ -180,11 +211,16 @@ fn stalled_handshake(server: &Server) -> StalledHandshake {
             crate::tls::UNSENT_SERVER_NAME,
         )
         .unwrap();
-    let mut buf = Vec::new();
-    let transmit = conn
-        .poll_transmit(now, 1, &mut buf)
-        .expect("a new connection sends its Initial at once");
-    socket.send_to(&buf[..transmit.size], target).unwrap();
+    let mut sent = 0;
+    loop {
+        let mut buf = Vec::new();
+        let Some(transmit) = conn.poll_transmit(now, 1, &mut buf) else {
+            break;
+        };
+        socket.send_to(&buf[..transmit.size], target).unwrap();
+        sent += 1;
+    }
+    assert_eq!(sent, 2, "the hybrid hello spans two Initial datagrams");
     StalledHandshake { _socket: socket }
 }
 
@@ -214,8 +250,10 @@ async fn dial_authenticates_both_sides_and_echoes() {
         let client = client();
         let conn = client.connect(server.addr(), &[ALPN]).await.unwrap();
         assert_eq!(conn.remote_id(), server.endpoint.local_id());
+        assert_eq!(conn.remote_key_list().node_id(), conn.remote_id());
         assert_eq!(conn.alpn(), ALPN);
         assert_eq!(conn.admitted_ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert!(conn.source_validated(), "this node dialed the address");
 
         // Larger than the stream receive window, so flow control has to
         // extend credit as the reader consumes.
@@ -224,11 +262,198 @@ async fn dial_authenticates_both_sides_and_echoes() {
 
         let inbound = server.handled.recv().await.unwrap();
         assert_eq!(inbound.remote_id(), client.local_id());
+        assert_eq!(inbound.remote_key_list().node_id(), inbound.remote_id());
+        assert!(!inbound.source_validated(), "no Retry validated the source");
         let seen = server.seen.lock().unwrap().clone();
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].remote.ip(), IpAddr::V4(Ipv4Addr::LOCALHOST));
         assert!(!seen[0].validated);
         assert_eq!(seen[0].pending_total, 0);
+    })
+    .await
+    .unwrap();
+}
+
+/// The counters one thread wrote, by name and labels.
+#[derive(Clone, Default)]
+struct Counters(Arc<Mutex<BTreeMap<String, u64>>>);
+
+impl Counters {
+    /// Every series of counter `name`, keyed `name{label="value",...}`.
+    fn series(&self, name: &str) -> BTreeMap<String, u64> {
+        let prefix = format!("{name}{{");
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(key, _)| key.starts_with(&prefix))
+            .map(|(key, value)| (key.clone(), *value))
+            .collect()
+    }
+}
+
+/// One counter series in [`Counters`].
+struct CounterSeries {
+    key: String,
+    values: Arc<Mutex<BTreeMap<String, u64>>>,
+}
+
+impl metrics::CounterFn for CounterSeries {
+    fn increment(&self, value: u64) {
+        *self
+            .values
+            .lock()
+            .unwrap()
+            .entry(self.key.clone())
+            .or_default() += value;
+    }
+
+    fn absolute(&self, value: u64) {
+        self.values.lock().unwrap().insert(self.key.clone(), value);
+    }
+}
+
+impl metrics::Recorder for Counters {
+    fn describe_counter(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+
+    fn describe_gauge(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+
+    fn describe_histogram(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+
+    fn register_counter(&self, key: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Counter {
+        let labels: Vec<String> = key
+            .labels()
+            .map(|label| format!("{}=\"{}\"", label.key(), label.value()))
+            .collect();
+        metrics::Counter::from_arc(Arc::new(CounterSeries {
+            key: format!("{}{{{}}}", key.name(), labels.join(",")),
+            values: self.0.clone(),
+        }))
+    }
+
+    fn register_gauge(&self, _: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
+        metrics::Gauge::noop()
+    }
+
+    fn register_histogram(
+        &self,
+        _: &metrics::Key,
+        _: &metrics::Metadata<'_>,
+    ) -> metrics::Histogram {
+        metrics::Histogram::noop()
+    }
+}
+
+/// Asserts that one side of a handshake counted exactly one hybrid key
+/// exchange and one composite signature, and no other group or scheme.
+fn assert_counted_one_post_quantum_handshake(side: &str, counters: &Counters) {
+    assert_eq!(
+        counters.series("zakura.quic.tls.key_exchange"),
+        BTreeMap::from([(
+            r#"zakura.quic.tls.key_exchange{group="X25519MLKEM1024"}"#.to_string(),
+            1
+        )]),
+        "{side} key exchanges"
+    );
+    assert_verified_signatures(side, counters, 1);
+}
+
+/// Checks the total for the composite scheme and that no other scheme was counted.
+fn assert_verified_signatures(side: &str, counters: &Counters, expected: u64) {
+    assert_eq!(
+        counters.series("zakura.quic.tls.signature_verified"),
+        BTreeMap::from([(
+            r#"zakura.quic.tls.signature_verified{scheme="ed25519_mldsa65"}"#.to_string(),
+            expected
+        )]),
+        "{side} verified signatures"
+    );
+}
+
+/// OBS-1, TLS-4, TLS-9: each side of a handshake counts its hybrid key
+/// exchange and the peer's composite signature it verified. The listener
+/// runs on its own thread and runtime, so each side's thread-local recorder
+/// sees only that side.
+#[tokio::test]
+async fn each_side_counts_its_key_exchange_group_and_verified_signature_scheme() {
+    let dialer = Counters::default();
+    let _recording = metrics::set_default_local_recorder(&dialer);
+    let listener = Counters::default();
+    let (addr_tx, addr_rx) = tokio::sync::oneshot::channel();
+    let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let listener_thread = std::thread::spawn({
+        let listener = listener.clone();
+        move || {
+            let _recording = metrics::set_default_local_recorder(&listener);
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let mut server = server();
+                addr_tx.send(server.addr()).unwrap();
+                let inbound = tokio::time::timeout(TEST_TIMEOUT, server.handled.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                accepted_tx.send(()).unwrap();
+                // Keep the connection until the dialer has read its counters.
+                let _ = tokio::time::timeout(TEST_TIMEOUT, done_rx).await;
+                drop(inbound);
+            });
+        }
+    });
+
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let client = client();
+        let conn = client
+            .connect(addr_rx.await.unwrap(), &[ALPN])
+            .await
+            .unwrap();
+        accepted_rx.await.unwrap();
+        assert_counted_one_post_quantum_handshake("dialer", &dialer);
+        assert_counted_one_post_quantum_handshake("listener", &listener);
+        drop(conn);
+    })
+    .await
+    .unwrap();
+    let _ = done_tx.send(());
+    listener_thread.join().unwrap();
+}
+
+/// Both ends of a connection read the same shared ID, and a second
+/// connection between the same endpoints reads another.
+#[tokio::test]
+async fn both_ends_of_a_connection_share_its_id() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let mut server = server();
+        let client = client();
+        let first = client.connect(server.addr(), &[ALPN]).await.unwrap();
+        let first_inbound = server.handled.recv().await.unwrap();
+        let second = client.connect(server.addr(), &[ALPN]).await.unwrap();
+        let second_inbound = server.handled.recv().await.unwrap();
+        assert_eq!(first.shared_id(), first_inbound.shared_id());
+        assert_eq!(second.shared_id(), second_inbound.shared_id());
+        assert_ne!(first.shared_id(), second.shared_id());
     })
     .await
     .unwrap();
@@ -426,6 +651,30 @@ async fn self_dial_is_refused_before_any_packet() {
     ));
 }
 
+/// DIAL-1, TLS-7: a node that added a key to its credential also answers to
+/// the ID it had before, so a dial to that ID is a self-dial too. A stale
+/// record or config entry naming this node can't make it connect to itself.
+#[tokio::test]
+async fn a_dial_to_this_nodes_earlier_id_is_a_self_dial() {
+    let secret = NodeSecretKey::generate();
+    let earlier = secret.public();
+    let own = [crate::ED25519_KEY_TAG, crate::ML_DSA_65_KEY_TAG]
+        .map(|tag| (tag, secret.credential().key(tag).unwrap().to_vec()));
+    let added = (0x0102, vec![0x5a; 64]);
+    let credential = crate::NodeCredential::from_entries(own.into_iter().chain([added])).unwrap();
+    let secret = secret.with_credential(credential).unwrap();
+    let endpoint = QuicEndpoint::bind(secret, &loopback(), &test_config()).unwrap();
+    assert_ne!(endpoint.local_id(), earlier);
+
+    for id in [earlier, endpoint.local_id()] {
+        let own = NodeAddr::with_addrs(id, endpoint.local_addrs());
+        assert!(matches!(
+            endpoint.connect(own, &[ALPN]).await,
+            Err(ConnectError::SelfDial)
+        ));
+    }
+}
+
 #[tokio::test]
 async fn dial_without_a_matching_family_fails_fast() {
     let server = server();
@@ -435,6 +684,307 @@ async fn dial_without_a_matching_family_fails_fast() {
         client.connect(v6_only, &[ALPN]).await,
         Err(ConnectError::NoUsableAddress)
     ));
+}
+
+/// A dial's attempt count drops families with no socket and folds an
+/// IPv4-mapped address into its IPv4 form, as the dial itself does.
+#[tokio::test]
+async fn dial_attempts_count_only_addresses_the_dial_would_try() {
+    let client = client();
+    let peer = NodeAddr::with_addrs(
+        NodeSecretKey::generate().public(),
+        [
+            "127.0.0.1:8233".parse().unwrap(),
+            "[::ffff:127.0.0.1]:8233".parse().unwrap(),
+            "127.0.0.1:8234".parse().unwrap(),
+            "[::1]:8233".parse().unwrap(),
+            "[::1]:8234".parse().unwrap(),
+        ],
+    );
+    assert_eq!(client.dial_attempt_count(&peer), 2);
+
+    // A dial can't claim more slots than the whole table holds.
+    let two_slots = QuicEndpoint::bind(
+        NodeSecretKey::generate(),
+        &QuicBindConfig {
+            max_connections: 2,
+            ..loopback()
+        },
+        &test_config(),
+    )
+    .unwrap();
+    let wide = NodeAddr::with_addrs(
+        peer.id,
+        (8233..8236).map(|port| SocketAddr::from((Ipv4Addr::LOCALHOST, port))),
+    );
+    assert_eq!(two_slots.dial_attempt_count(&wide), 2);
+}
+
+#[tokio::test]
+async fn a_quic_connection_authenticates_the_full_extended_credential() {
+    // Append an opaque key to the listener's normal credential. The wire
+    // entry has tag 0x0102, a little-endian length, and the full public key.
+    let secret = NodeSecretKey::generate();
+    let original_id = secret.public();
+    let mut bytes = secret.credential().encode();
+    bytes[0] += 1;
+    bytes.extend_from_slice(&0x0102u16.to_le_bytes());
+    bytes.extend_from_slice(&1312u16.to_le_bytes());
+    bytes.extend_from_slice(&[0x5a; 1312]);
+    let credential = crate::NodeCredential::decode(&bytes).unwrap();
+    let listener_keys = credential.key_list().clone();
+    // The ID of the listener's Ed25519 key and the added key alone.
+    let unsigned_id = crate::NodeCredential::from_entries([
+        (
+            crate::ED25519_KEY_TAG,
+            secret.public_key().as_bytes().to_vec(),
+        ),
+        (0x0102, vec![0x5a; 1312]),
+    ])
+    .unwrap()
+    .node_id();
+    let secret = secret.with_credential(credential).unwrap();
+
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let endpoint = QuicEndpoint::bind(secret, &loopback(), &test_config()).unwrap();
+        let mut server = serve_test_acceptor(endpoint, &[ALPN], |_| Admit::Accept);
+        let client = client();
+
+        // TLS-7: the ID the listener had before it added the key still
+        // reaches it, and the connection reports the ID it has now.
+        let earlier = NodeAddr::with_addrs(original_id, server.endpoint.local_addrs());
+        let moved = client.connect(earlier, &[ALPN]).await.unwrap();
+        let inbound = server.handled.recv().await.unwrap();
+        assert_eq!(moved.dialed_id(), Some(original_id));
+        assert_eq!(moved.remote_id(), listener_keys.node_id());
+        assert_eq!(moved.remote_key_list(), &listener_keys);
+        // The one earlier ID the listener's signing keys prove. The ID of
+        // its Ed25519 key and the added key alone is not one of them.
+        assert_eq!(moved.remote_earlier_ids(), [original_id]);
+        assert_eq!(inbound.dialed_id(), None);
+        assert_eq!(inbound.remote_earlier_ids(), []);
+        assert_eq!(echo(&moved, b"hello").await, b"hello");
+
+        let conn = client.connect(server.addr(), &[ALPN]).await.unwrap();
+        let inbound = server.handled.recv().await.unwrap();
+        assert_eq!(conn.dialed_id(), Some(listener_keys.node_id()));
+        assert_eq!(conn.remote_key_list(), &listener_keys);
+        assert_eq!(conn.remote_id(), listener_keys.node_id());
+        assert_eq!(conn.remote_earlier_ids(), [original_id]);
+        assert_eq!(inbound.remote_id(), client.local_id());
+        assert_eq!(echo(&conn, b"hello").await, b"hello");
+
+        // An ID that names the added key but not the ML-DSA-65 key the
+        // listener signs with is not proven by the handshake.
+        let unsigned = NodeAddr::with_addrs(unsigned_id, server.endpoint.local_addrs());
+        assert!(matches!(
+            client.connect(unsigned, &[ALPN]).await,
+            Err(ConnectError::WrongIdentity)
+        ));
+    })
+    .await
+    .unwrap();
+}
+
+/// The key list entries a credential gives after its two signing keys when
+/// it is the largest a node can authenticate with: 27 retired keys as
+/// fingerprints, two keys of the greatest length and one of 2,224 bytes.
+/// With the signing keys that is 32 entries (ID-8) in exactly
+/// [`crate::MAX_CREDENTIAL_BYTES`] (ID-12).
+fn largest_credential_additions() -> Vec<(u16, crate::CredentialKey)> {
+    use crate::CredentialKey::{Fingerprint, Full};
+    let retired = (4u8..31).map(|tag| (u16::from(tag), Fingerprint([tag; 32])));
+    let longest = [31u8, 32].map(|tag| {
+        let key = vec![tag; crate::MAX_CREDENTIAL_KEY_BYTES];
+        (u16::from(tag), Full(key))
+    });
+    retired
+        .chain(longest)
+        .chain([(33, Full(vec![33; 2_224]))])
+        .collect()
+}
+
+/// `secret` presenting its two signing keys and then `additions`.
+fn with_additions(
+    secret: NodeSecretKey,
+    additions: impl IntoIterator<Item = (u16, crate::CredentialKey)>,
+) -> NodeSecretKey {
+    let own = [crate::ED25519_KEY_TAG, crate::ML_DSA_65_KEY_TAG].map(|tag| {
+        let key = secret.credential().key(tag).unwrap().to_vec();
+        (tag, crate::CredentialKey::Full(key))
+    });
+    let credential = crate::NodeCredential::from_entries(own.into_iter().chain(additions)).unwrap();
+    secret.with_credential(credential).unwrap()
+}
+
+/// A new node presenting the largest credential it can authenticate with:
+/// the most entries in the most bytes (ID-8, ID-12).
+pub(crate) fn largest_credential_key() -> NodeSecretKey {
+    let secret = with_additions(NodeSecretKey::generate(), largest_credential_additions());
+    assert_eq!(
+        secret.key_list().encoded_len(),
+        crate::MAX_NODE_KEY_LIST_BYTES
+    );
+    assert_eq!(
+        secret.credential().encode().len(),
+        crate::MAX_CREDENTIAL_BYTES
+    );
+    secret
+}
+
+/// ID-12: the largest credential completes a handshake in both directions.
+#[tokio::test]
+async fn the_largest_credential_completes_a_handshake() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let endpoint =
+            QuicEndpoint::bind(largest_credential_key(), &loopback(), &test_config()).unwrap();
+        let mut server = serve_test_acceptor(endpoint, &[ALPN], |_| Admit::Accept);
+        let client =
+            QuicEndpoint::bind(largest_credential_key(), &loopback(), &test_config()).unwrap();
+
+        let conn = client.connect(server.addr(), &[ALPN]).await.unwrap();
+        let inbound = server.handled.recv().await.unwrap();
+        assert_eq!(conn.remote_id(), server.addr().id);
+        assert_eq!(inbound.remote_id(), client.local_id());
+        assert_eq!(echo(&conn, b"hello").await, b"hello");
+    })
+    .await
+    .unwrap();
+}
+
+/// TLS-7 through whole QUIC handshakes with a 32-entry credential: the node
+/// answers a dial to each ID it has had since its two signing keys, which
+/// are the prefixes of its key list from those two entries on, and to no
+/// other list of its entries.
+#[tokio::test]
+async fn a_node_with_32_keys_answers_to_each_earlier_id_and_no_other_list() {
+    let original = NodeSecretKey::generate();
+    let additions = largest_credential_additions();
+    // The ID the node had after each key it added.
+    let earlier_ids: Vec<_> = (0..additions.len())
+        .map(|added| with_additions(original.clone(), additions[..added].to_vec()).public())
+        .collect();
+    assert_eq!(earlier_ids[0], original.public());
+    // Lists of the node's entries that keep both signing keys and are not
+    // prefixes: one skips the first key the node added, one keeps only the
+    // last. The rule before spec version 0.34 accepted both.
+    let skipping = with_additions(original.clone(), additions[1..].to_vec()).public();
+    let last_only = with_additions(original.clone(), additions[29..].to_vec()).public();
+    // A prefix that leaves a signing key out: the Ed25519 key alone.
+    let ed25519_only = crate::NodeCredential::single(original.public_key()).node_id();
+    let secret = with_additions(original, additions);
+    assert_eq!(
+        secret.key_list().encoded_len(),
+        crate::MAX_NODE_KEY_LIST_BYTES
+    );
+    let current = secret.public();
+
+    tokio::time::timeout(3 * TEST_TIMEOUT, async {
+        let endpoint = QuicEndpoint::bind(secret, &loopback(), &test_config()).unwrap();
+        let mut server = serve_test_acceptor(endpoint, &[ALPN], |_| Admit::Accept);
+        let client = client();
+        let addrs = server.endpoint.local_addrs();
+
+        for dialed in earlier_ids.into_iter().chain([current]) {
+            let addr = NodeAddr::with_addrs(dialed, addrs.clone());
+            let conn = client.connect(addr, &[ALPN]).await.unwrap();
+            server.handled.recv().await.unwrap();
+            assert_eq!(conn.dialed_id(), Some(dialed));
+            assert_eq!(conn.remote_id(), current);
+            conn.close(VarInt::from_u32(0), b"done");
+        }
+        for refused in [skipping, last_only, ed25519_only] {
+            let addr = NodeAddr::with_addrs(refused, addrs.clone());
+            assert!(matches!(
+                client.connect(addr, &[ALPN]).await,
+                Err(ConnectError::WrongIdentity)
+            ));
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// TLS-7, API-4: a connection reports the earlier IDs its peer proves in
+/// both directions. The largest credential proves the most: the ID of each
+/// prefix of its key list from its two signing keys on, short of the whole,
+/// shortest first. An accepted connection reports them for the dialer as a
+/// dial reports them for the listener, and a dial to any of them reaches
+/// the node.
+#[tokio::test]
+async fn a_connection_reports_the_earlier_ids_its_peer_proves() {
+    // A node with the largest credential, and the IDs its handshake proves
+    // and doesn't.
+    let largest = || {
+        let original = NodeSecretKey::generate();
+        let additions = largest_credential_additions();
+        let earlier: Vec<_> = (0..additions.len())
+            .map(|added| with_additions(original.clone(), additions[..added].to_vec()).public())
+            .collect();
+        assert_eq!(earlier.len(), crate::MAX_EARLIER_NODE_IDS);
+        // Lists of the node's entries the handshake can't prove: one that
+        // leaves out the ML-DSA-65 key, and one that skips the first key the
+        // node added.
+        let ed25519 = original.credential().key(crate::ED25519_KEY_TAG).unwrap();
+        let without_ml_dsa = crate::NodeCredential::from_entries(
+            [(
+                crate::ED25519_KEY_TAG,
+                crate::CredentialKey::Full(ed25519.to_vec()),
+            )]
+            .into_iter()
+            .chain(additions.iter().cloned()),
+        )
+        .unwrap()
+        .node_id();
+        let skipping = with_additions(original.clone(), additions[1..].to_vec()).public();
+        let secret = with_additions(original, additions);
+        (secret, earlier, [without_ml_dsa, skipping])
+    };
+
+    tokio::time::timeout(3 * TEST_TIMEOUT, async {
+        let (listener_key, listener_earlier, listener_unproven) = largest();
+        let (dialer_key, dialer_earlier, dialer_unproven) = largest();
+        let endpoint = QuicEndpoint::bind(listener_key, &loopback(), &test_config()).unwrap();
+        let mut server = serve_test_acceptor(endpoint, &[ALPN], |_| Admit::Accept);
+        let client = QuicEndpoint::bind(dialer_key, &loopback(), &test_config()).unwrap();
+
+        let conn = client.connect(server.addr(), &[ALPN]).await.unwrap();
+        let inbound = server.handled.recv().await.unwrap();
+        assert_eq!(conn.remote_earlier_ids(), listener_earlier);
+        assert_eq!(inbound.remote_earlier_ids(), dialer_earlier);
+        assert!(!conn.remote_earlier_ids().contains(&conn.remote_id()));
+        for (connection, unproven) in [(&conn, listener_unproven), (&inbound, dialer_unproven)] {
+            for id in unproven {
+                assert!(!connection.remote_earlier_ids().contains(&id));
+            }
+        }
+
+        // What a connection reports is what a dial accepts.
+        for earlier in &listener_earlier {
+            let addr = NodeAddr::with_addrs(*earlier, server.endpoint.local_addrs());
+            let moved = client.connect(addr, &[ALPN]).await.unwrap();
+            server.handled.recv().await.unwrap();
+            assert_eq!(moved.dialed_id(), Some(*earlier));
+            assert_eq!(moved.remote_id(), server.addr().id);
+            assert!(moved.remote_earlier_ids().contains(earlier));
+        }
+        for unproven in listener_unproven {
+            let addr = NodeAddr::with_addrs(unproven, server.endpoint.local_addrs());
+            assert!(matches!(
+                client.connect(addr, &[ALPN]).await,
+                Err(ConnectError::WrongIdentity)
+            ));
+        }
+
+        // A node with only its two signing keys has no earlier ID.
+        let plain = self::client();
+        let conn = plain.connect(server.addr(), &[ALPN]).await.unwrap();
+        let inbound = server.handled.recv().await.unwrap();
+        assert_eq!(conn.remote_earlier_ids(), listener_earlier);
+        assert_eq!(inbound.remote_earlier_ids(), []);
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -455,8 +1005,40 @@ async fn wrong_identity_is_refused() {
     .unwrap();
 }
 
+/// A hello that fits one datagram, here from a dialer with ring's classical
+/// groups only, as a release before the hybrid group sends it. It shares no
+/// group with the listener (TLS-9), so the server rejects the first packet
+/// and the acceptor gets its admission back through `cancel_admission`
+/// alone: a spoofed source pays no charge.
 #[tokio::test]
-async fn alpn_mismatch_is_classified() {
+async fn a_classical_one_datagram_hello_is_refused_and_cancelled() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let server = server();
+        let rpk = crate::tls::resolver::ResolveRawPublicKeyCert::new(
+            &NodeSecretKey::generate(),
+            crate::tls::production_provider().secure_random,
+        );
+        let mut crypto = raw_client_builder_with(&server, rustls::crypto::ring::default_provider())
+            .with_client_cert_resolver(Arc::new(rpk));
+        crypto.alpn_protocols = vec![ALPN.to_vec()];
+        assert!(dial_raw(&server, crypto).await.is_err());
+        // Past the 3 s handshake deadline: an unpadded hello leaves no
+        // stray attempt behind to fail late.
+        tokio::time::sleep(Duration::from_millis(3500)).await;
+        assert_eq!(server.seen.lock().unwrap().len(), 1);
+        assert_eq!(server.returned.cancelled.load(Ordering::Relaxed), 1);
+        assert_eq!(server.returned.finished.load(Ordering::Relaxed), 0);
+    })
+    .await
+    .unwrap();
+}
+
+/// A production dialer's hello carries the hybrid key share and spans two
+/// datagrams, so the server has accepted the attempt before it can read the
+/// hello. The mismatch then fails the handshake, and the acceptor gets its
+/// admission back once, through `finish_admission` (ADM-3, ADM-7).
+#[tokio::test]
+async fn an_alpn_mismatch_in_a_two_datagram_hello_fails_the_handshake() {
     tokio::time::timeout(TEST_TIMEOUT, async {
         let server = server();
         let client = client();
@@ -464,6 +1046,13 @@ async fn alpn_mismatch_is_classified() {
             client.connect(server.addr(), &[b"p2p-v2/2"]).await,
             Err(ConnectError::AlpnMismatch)
         ));
+        // The pending slot is returned when the connection has closed.
+        while server.returned.finished.load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(server.seen.lock().unwrap().len(), 1);
+        assert_eq!(server.returned.finished.load(Ordering::Relaxed), 1);
+        assert_eq!(server.returned.cancelled.load(Ordering::Relaxed), 0);
     })
     .await
     .unwrap();
@@ -516,7 +1105,13 @@ async fn refused_attempt_creates_no_connection() {
         ));
         // SEC-3: the acceptor never saw a connection.
         assert!(server.handled.try_recv().is_err());
-        assert_eq!(server.seen.lock().unwrap().len(), 1);
+        // The hello spans two datagrams and the dialer pads it with a third.
+        // The endpoint decides each one it doesn't accept on its own (ADM-1),
+        // so the dial is refused three times.
+        wait_for_attempts(&server, 3).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(server.seen.lock().unwrap().len(), 3);
+        assert!(server.handled.try_recv().is_err());
     })
     .await
     .unwrap();
@@ -547,11 +1142,19 @@ async fn retry_threshold_validates_before_accepting() {
         let mut server = server_with(&config, &loopback(), &[ALPN], |_| Admit::Accept);
         let client = client();
         client.connect(server.addr(), &[ALPN]).await.unwrap();
-        server.handled.recv().await.unwrap();
+        let inbound = server.handled.recv().await.unwrap();
+        assert!(inbound.source_validated(), "the Retry token validated it");
+        // The hello spans two datagrams and the dialer pads it with a third.
+        // Each unvalidated one gets its own Retry (ADM-1). The dialer answers
+        // the first and discards the rest, as RFC 9000 section 17.2.5.2
+        // requires. Its retried hello carries the token, so it needs no
+        // padding datagram.
         let seen = server.seen.lock().unwrap().clone();
-        assert_eq!(seen.len(), 2, "one Retry, then the validated attempt");
-        assert!(!seen[0].validated);
-        assert!(seen[1].validated);
+        assert_eq!(
+            seen.iter().map(|info| info.validated).collect::<Vec<_>>(),
+            [false, false, false, true],
+            "one Retry per datagram of the first flight, then the validated attempt"
+        );
     })
     .await
     .unwrap();
@@ -587,32 +1190,6 @@ async fn spoofed_handshakes_cannot_fill_the_pending_budget() {
         server.handled.recv().await.unwrap();
         assert!(server.seen.lock().unwrap().last().unwrap().validated);
         drop(stalled);
-    })
-    .await
-    .unwrap();
-}
-
-#[tokio::test]
-async fn max_pending_per_ip_refuses_concurrent_handshakes() {
-    tokio::time::timeout(TEST_TIMEOUT, async {
-        let config = QuicConfig {
-            max_pending_per_ip: Some(1),
-            ..test_config()
-        };
-        let server = server_with(&config, &loopback(), &[ALPN], |_| Admit::Accept);
-        // Two clients from the same IP racing their handshakes: at least one
-        // succeeds, and any refusal is a clean `Refused`.
-        let (a, b) = (client(), client());
-        let (first, second) = tokio::join!(
-            a.connect(server.addr(), &[ALPN]),
-            b.connect(server.addr(), &[ALPN])
-        );
-        assert!(first.is_ok() || second.is_ok());
-        for result in [first, second] {
-            if let Err(error) = result {
-                assert!(matches!(error, ConnectError::Refused), "{error:?}");
-            }
-        }
     })
     .await
     .unwrap();
@@ -995,10 +1572,19 @@ async fn dial_raw(server: &Server, crypto: rustls::ClientConfig) -> Result<(), C
     }
 }
 
+/// A hand-built client on the production provider, which verifies `server`.
 fn raw_client_builder(
     server: &Server,
 ) -> rustls::ConfigBuilder<rustls::ClientConfig, rustls::client::WantsClientCert> {
-    rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+    raw_client_builder_with(server, crate::tls::production_provider())
+}
+
+/// A hand-built client on `provider`, which verifies `server`.
+fn raw_client_builder_with(
+    server: &Server,
+    provider: rustls::crypto::CryptoProvider,
+) -> rustls::ConfigBuilder<rustls::ClientConfig, rustls::client::WantsClientCert> {
+    rustls::ClientConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(crate::tls::verifier::PROTOCOL_VERSIONS)
         .unwrap()
         .dangerous()
@@ -1047,7 +1633,10 @@ async fn client_with_an_x509_style_certificate_is_refused() {
     tokio::time::timeout(TEST_TIMEOUT, async {
         let mut server = server();
         // Borrow the RPK resolver's key, but present it as an X.509 chain.
-        let rpk = crate::tls::resolver::ResolveRawPublicKeyCert::new(&NodeSecretKey::generate());
+        let rpk = crate::tls::resolver::ResolveRawPublicKeyCert::new(
+            &NodeSecretKey::generate(),
+            crate::tls::production_provider().secure_random,
+        );
         let key = rustls::client::ResolvesClientCert::resolve(&rpk, &[], &[]).unwrap();
         let mut crypto =
             raw_client_builder(&server).with_client_cert_resolver(Arc::new(NotRawPublicKey(key)));
@@ -1071,10 +1660,14 @@ fn profile_is_tls13_only() {
 
 #[tokio::test]
 async fn raw_client_with_the_profile_is_accepted() {
-    // Control for the refusal tests: the same raw dial with an RPK key succeeds.
+    // Control for the refusal tests: the same raw dial with the node's
+    // credential succeeds.
     tokio::time::timeout(TEST_TIMEOUT, async {
         let mut server = server();
-        let rpk = crate::tls::resolver::ResolveRawPublicKeyCert::new(&NodeSecretKey::generate());
+        let rpk = crate::tls::resolver::ResolveRawPublicKeyCert::new(
+            &NodeSecretKey::generate(),
+            crate::tls::production_provider().secure_random,
+        );
         let mut crypto = raw_client_builder(&server).with_client_cert_resolver(Arc::new(rpk));
         crypto.alpn_protocols = vec![ALPN.to_vec()];
         dial_raw(&server, crypto).await.unwrap();
@@ -1358,7 +1951,8 @@ async fn set_limits_raises_the_stream_limit() {
 }
 
 /// API-9: the load snapshot counts delivered stream bytes and the peer's
-/// open streams without a round trip to the connection task.
+/// open streams without a round trip to the connection task, and carries
+/// the smoothed round-trip time an `RttReader` reads.
 #[tokio::test]
 async fn load_reports_delivered_bytes_and_open_streams() {
     tokio::time::timeout(TEST_TIMEOUT, async {
@@ -1375,6 +1969,8 @@ async fn load_reports_delivered_bytes_and_open_streams() {
                 assert!(load.frame_rx.stream > 0);
                 assert_eq!(load.queue_drops, 0);
                 assert_eq!(load.queued_datagram_bytes, 0);
+                let rtt = inbound.rtt_reader().rtt().expect("the connection is open");
+                assert!(!rtt.is_zero());
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1389,10 +1985,13 @@ async fn set_priority_needs_an_open_stream() {
     tokio::time::timeout(TEST_TIMEOUT, async {
         let (_server, _client, conn, _inbound) = held_pair(8).await;
         let (mut send, _recv) = conn.open_bi().await.unwrap();
+        assert_eq!(send.priority(), 0);
         send.set_priority(5).unwrap();
+        assert_eq!(send.priority(), 5);
         send.write_all(b"x").await.unwrap();
         send.finish().unwrap();
         assert!(send.set_priority(1).is_err());
+        assert_eq!(send.priority(), 5, "a refused change keeps the priority");
     })
     .await
     .unwrap();
@@ -1753,9 +2352,19 @@ async fn driver_send_counters_match_quinn_proto() {
     .unwrap();
 }
 
-/// A key that presents a victim's public key but signs with another key.
-#[derive(Debug)]
-struct Impostor(NodeSecretKey);
+/// How an [`Impostor`] signs a handshake message.
+type ImpostorSign = Arc<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>;
+
+/// A key that presents a victim's credential and signs under the composite
+/// scheme however its `sign` says.
+#[derive(Clone)]
+struct Impostor(ImpostorSign);
+
+impl std::fmt::Debug for Impostor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Impostor")
+    }
+}
 
 impl rustls::sign::SigningKey for Impostor {
     fn choose_scheme(
@@ -1763,25 +2372,22 @@ impl rustls::sign::SigningKey for Impostor {
         offered: &[rustls::SignatureScheme],
     ) -> Option<Box<dyn rustls::sign::Signer>> {
         offered
-            .contains(&rustls::SignatureScheme::ED25519)
-            .then(|| Box::new(ImpostorSigner(self.0.clone())) as Box<dyn rustls::sign::Signer>)
+            .contains(&crate::composite::COMPOSITE_SCHEME)
+            .then(|| Box::new(self.clone()) as Box<dyn rustls::sign::Signer>)
     }
 
     fn algorithm(&self) -> rustls::SignatureAlgorithm {
-        rustls::SignatureAlgorithm::ED25519
+        rustls::SignatureAlgorithm::Unknown(0x65)
     }
 }
 
-#[derive(Debug)]
-struct ImpostorSigner(NodeSecretKey);
-
-impl rustls::sign::Signer for ImpostorSigner {
+impl rustls::sign::Signer for Impostor {
     fn sign(&self, message: &[u8]) -> Result<Vec<u8>, rustls::Error> {
-        Ok(self.0.sign(message).to_vec())
+        Ok((self.0)(message))
     }
 
     fn scheme(&self) -> rustls::SignatureScheme {
-        rustls::SignatureScheme::ED25519
+        crate::composite::COMPOSITE_SCHEME
     }
 }
 
@@ -1806,24 +2412,96 @@ impl rustls::client::ResolvesClientCert for ImpostorResolver {
     }
 }
 
-/// TLS-8, SEC-2: a client that presents another node's key without its
-/// secret is refused, so `remote_id()` can't name the victim.
+/// Dials `server` presenting `victim`'s credential and signing with `sign`.
+async fn dial_as(
+    server: &Server,
+    victim: &NodeSecretKey,
+    sign: impl Fn(&[u8]) -> Vec<u8> + Send + Sync + 'static,
+) -> Result<(), ConnectError> {
+    let cert = rustls_pki_types::CertificateDer::from(victim.credential().to_spki().to_vec());
+    let key = Arc::new(rustls::sign::CertifiedKey::new(
+        vec![cert],
+        Arc::new(Impostor(Arc::new(sign))),
+    ));
+    let mut crypto =
+        raw_client_builder(server).with_client_cert_resolver(Arc::new(ImpostorResolver(key)));
+    crypto.alpn_protocols = vec![ALPN.to_vec()];
+    dial_raw(server, crypto).await
+}
+
+/// Checks that the dial fails and the listener finishes admission without a handoff.
+async fn assert_dial_refused(
+    server: &mut Server,
+    victim: &NodeSecretKey,
+    sign: impl Fn(&[u8]) -> Vec<u8> + Send + Sync + 'static,
+) {
+    let finished = server.returned.finished.load(Ordering::Relaxed);
+    assert!(dial_as(server, victim, sign).await.is_err());
+    while server.returned.finished.load(Ordering::Relaxed) == finished {
+        tokio::task::yield_now().await;
+    }
+    assert!(matches!(
+        server.handled.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+}
+
+/// TLS-4, TLS-8, SEC-2: a client that presents another node's credential
+/// without both of its secrets is refused, so `remote_id()` can't name the
+/// victim. Each half of the composite is checked on its own: a signature
+/// with either half from another key, or one byte short, fails. The control
+/// dial, signed with the victim's own keys, shows the refusals come from
+/// the signature.
 #[tokio::test]
 async fn client_presenting_a_key_it_cannot_sign_for_is_refused() {
+    let counters = Counters::default();
+    let _recording = metrics::set_default_local_recorder(&counters);
     tokio::time::timeout(TEST_TIMEOUT, async {
         let mut server = server();
-        let victim = NodeSecretKey::generate().public();
-        let cert =
-            rustls_pki_types::CertificateDer::from(crate::tls::ed25519_spki(&victim).to_vec());
-        let key = Arc::new(rustls::sign::CertifiedKey::new(
-            vec![cert],
-            Arc::new(Impostor(NodeSecretKey::generate())),
-        ));
-        let mut crypto =
-            raw_client_builder(&server).with_client_cert_resolver(Arc::new(ImpostorResolver(key)));
-        crypto.alpn_protocols = vec![ALPN.to_vec()];
-        assert!(dial_raw(&server, crypto).await.is_err());
-        assert!(server.handled.try_recv().is_err());
+        let victim = Arc::new(NodeSecretKey::generate());
+        let other = Arc::new(NodeSecretKey::generate());
+        const ED25519: usize = 64;
+
+        let o = other.clone();
+        let foreign_both = move |m: &[u8]| o.sign_composite(m, [1; 32]).unwrap();
+        let (v2, o2) = (victim.clone(), other.clone());
+        let foreign_ml_dsa = move |m: &[u8]| {
+            let mut signature = v2.sign(m).to_vec();
+            signature.extend_from_slice(&o2.sign_composite(m, [1; 32]).unwrap()[ED25519..]);
+            signature
+        };
+        let (v3, o3) = (victim.clone(), other.clone());
+        let foreign_ed25519 = move |m: &[u8]| {
+            let mut signature = o3.sign(m).to_vec();
+            signature.extend_from_slice(&v3.sign_composite(m, [1; 32]).unwrap()[ED25519..]);
+            signature
+        };
+        let v4 = victim.clone();
+        let truncated = move |m: &[u8]| {
+            let mut signature = v4.sign_composite(m, [1; 32]).unwrap();
+            signature.pop();
+            signature
+        };
+
+        assert_dial_refused(&mut server, &victim, foreign_both).await;
+        assert_dial_refused(&mut server, &victim, foreign_ml_dsa).await;
+        assert_dial_refused(&mut server, &victim, foreign_ed25519).await;
+        assert_dial_refused(&mut server, &victim, truncated).await;
+
+        // Both endpoints run on this thread. On each refused dial, only the
+        // client verified its peer's signature.
+        assert_verified_signatures("after four refused dials", &counters, 4);
+
+        let v5 = victim.clone();
+        dial_as(&server, &victim, move |m| {
+            v5.sign_composite(m, [1; 32]).unwrap()
+        })
+        .await
+        .unwrap();
+        let inbound = server.handled.recv().await.unwrap();
+        assert_eq!(inbound.remote_id(), victim.public());
+        // On the successful dial both endpoints verified their peer.
+        assert_verified_signatures("after the successful dial", &counters, 6);
     })
     .await
     .unwrap();
@@ -1967,6 +2645,80 @@ async fn handle_runs_before_the_pending_count_drops() {
     .unwrap();
 }
 
+/// Counts every pending handshake under `group`, and records what `admit`
+/// sees and, when `handle` runs, the pending count under the group, under the
+/// raw source IP and in total.
+struct GroupProbe {
+    pending: crate::endpoint::PendingTable,
+    group: IpAddr,
+    admitted: Arc<Mutex<Vec<IncomingInfo>>>,
+    handled: mpsc::UnboundedSender<(usize, usize, usize)>,
+}
+
+impl Acceptor for GroupProbe {
+    fn admit(&self, incoming: &IncomingInfo) -> Admit {
+        self.admitted.lock().unwrap().push(*incoming);
+        Admit::Accept
+    }
+
+    fn alpns(&self) -> Vec<Vec<u8>> {
+        vec![ALPN.to_vec()]
+    }
+
+    fn handle(&self, conn: Conn) -> BoxFuture<'static, ()> {
+        let source = conn.admitted_ip();
+        let _ = self.handled.send((
+            self.pending.for_ip(self.group),
+            self.pending.for_ip(source),
+            self.pending.total(),
+        ));
+        Box::pin(async move {
+            conn.closed().await;
+        })
+    }
+
+    fn pending_group(&self, _ip: IpAddr) -> IpAddr {
+        self.group
+    }
+}
+
+/// ADM-7: the endpoint counts an attempt's pending handshake under the group
+/// `Acceptor::pending_group` returns, and reports that group's count to the
+/// next attempt's `admit` as `pending_from_ip`. Using the raw source IP for
+/// either the count or the lookup would report zero.
+#[tokio::test]
+async fn pending_handshakes_count_under_the_acceptor_group() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let server =
+            QuicEndpoint::bind(NodeSecretKey::generate(), &loopback(), &test_config()).unwrap();
+        let group = IpAddr::from([192, 0, 2, 1]);
+        let admitted = Arc::new(Mutex::new(Vec::new()));
+        let (handled, mut counts_at_handle) = mpsc::unbounded_channel();
+        server
+            .serve(GroupProbe {
+                pending: server.shared().pending.clone(),
+                group,
+                admitted: admitted.clone(),
+                handled,
+            })
+            .unwrap();
+        let _stalled = stalled_handshake_to(&server);
+        while admitted.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let client = client();
+        let addr = NodeAddr::with_addrs(server.local_id(), server.local_addrs());
+        let _conn = client.connect(addr, &[ALPN]).await.unwrap();
+        let seen = admitted.lock().unwrap().clone();
+        assert_eq!(seen[0].pending_from_ip, 0);
+        assert_eq!(seen[1].pending_from_ip, 1);
+        assert_eq!(counts_at_handle.recv().await, Some((2, 0, 2)));
+    })
+    .await
+    .unwrap();
+}
+
 // The three stream-lifecycle regressions from the PR 1354 audit
 // (art/inbox/iroh-deps/quinn-re-write), with a one-stream limit so a lost
 // stream shows up as a stall.
@@ -2088,6 +2840,37 @@ async fn a_header_read_takes_only_the_header_from_quinn() {
     .unwrap();
 }
 
+/// DRV-6: a 64 KiB run of small frames, such as BPv1 `Have`s or a part's
+/// tail, comes from one request. The first frame's read takes the whole run
+/// out of quinn-proto, and the frames behind it need nothing more.
+#[tokio::test]
+async fn a_run_of_small_frames_costs_one_read_request() {
+    const FRAME: usize = 64;
+    const RUN: usize = 64 * 1024;
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let (_server, _client, conn, inbound) = held_pair(8).await;
+        let (mut send, _recv) = conn.open_bi().await.unwrap();
+        send.write_all(&[9; 2 * RUN]).await.unwrap();
+        let (_send, mut recv) = inbound.accept_bi().await.unwrap();
+        // usize fits in u64 on supported targets.
+        while inbound.stats().await.unwrap().connection.udp_rx.bytes < 2 * RUN as u64 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut frame = [0; FRAME];
+        recv.read_exact(&mut frame).await.unwrap();
+        tokio::time::sleep(crate::LOAD_INTERVAL * 4).await;
+        // usize fits in u64 on supported targets.
+        assert_eq!(inbound.load().delivered_bytes, RUN as u64);
+        for _ in 1..RUN / FRAME {
+            recv.read_exact(&mut frame).await.unwrap();
+        }
+        tokio::time::sleep(crate::LOAD_INTERVAL * 4).await;
+        assert_eq!(inbound.load().delivered_bytes, RUN as u64);
+    })
+    .await
+    .unwrap();
+}
+
 /// Takes the first stream's data and then rejects the connection, the way
 /// Zakura closes a peer that fails its control handshake.
 struct ChurnAcceptor;
@@ -2118,13 +2901,42 @@ async fn churned_connections_stay_within_both_allowances() {
     const CAP: usize = 6;
     const RESERVE: usize = 2;
     const CLOSING: usize = 3;
+    let (peak_live, peak_closing) = churn(QuicBindConfig {
+        max_connections: CAP,
+        dial_reserve: RESERVE,
+        max_closing_connections: CLOSING,
+        ..loopback()
+    })
+    .await;
+    // Inbound attempts stop short of the dial reserve.
+    assert!((1..=CAP - RESERVE).contains(&peak_live), "{peak_live}");
+    assert!(peak_closing <= CLOSING);
+}
+
+/// ADM-12: an acceptor that closes each connection right after its TLS
+/// handshake, as Zakura does for a bad control hello, frees its own
+/// accounting while the connection is still live. The inbound cap keeps
+/// counting those connections until they close, so the churn stays within it
+/// even with room left below the dial reserve.
+#[tokio::test]
+async fn churned_connections_stay_within_the_inbound_cap() {
+    const INBOUND: usize = 3;
+    let (peak_live, _) = churn(QuicBindConfig {
+        max_connections: 12,
+        dial_reserve: 1,
+        max_inbound_connections: Some(INBOUND),
+        max_closing_connections: 24,
+        ..loopback()
+    })
+    .await;
+    assert!((1..=INBOUND).contains(&peak_live), "{peak_live}");
+}
+
+/// Runs twelve peers that each connect eight times to a [`ChurnAcceptor`]
+/// bound with `bind`, waits until every slot frees, and returns the most live
+/// and closing connections the server held.
+async fn churn(bind: QuicBindConfig) -> (usize, usize) {
     tokio::time::timeout(TEST_TIMEOUT, async {
-        let bind = QuicBindConfig {
-            max_connections: CAP,
-            dial_reserve: RESERVE,
-            max_closing_connections: CLOSING,
-            ..loopback()
-        };
         let server = QuicEndpoint::bind(NodeSecretKey::generate(), &bind, &test_config()).unwrap();
         server.serve(ChurnAcceptor).unwrap();
         let addr = NodeAddr::with_addrs(server.local_id(), server.local_addrs());
@@ -2167,20 +2979,23 @@ async fn churned_connections_stay_within_both_allowances() {
         stop.store(true, Ordering::Relaxed);
         sampler.await.unwrap();
 
-        // Inbound attempts stop short of the dial reserve.
-        let peak_live = peaks.0.load(Ordering::Relaxed);
-        assert!((1..=CAP - RESERVE).contains(&peak_live), "{peak_live}");
-        assert!(peaks.1.load(Ordering::Relaxed) <= CLOSING);
-        tokio::time::timeout(Duration::from_secs(5), async {
+        // A later Initial can be admitted after the start of its hello was
+        // refused. That slot waits for its handshake deadline before draining.
+        let drain_timeout = test_config().handshake_timeout().unwrap() + Duration::from_secs(5);
+        tokio::time::timeout(drain_timeout, async {
             while server.connection_count() + server.closing_connection_count() > 0 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
         .expect("every slot frees once its connection drains");
+        (
+            peaks.0.load(Ordering::Relaxed),
+            peaks.1.load(Ordering::Relaxed),
+        )
     })
     .await
-    .unwrap();
+    .unwrap()
 }
 
 /// ADM-12: inbound connections can't take the dial reserve, and a dial at the
@@ -2578,14 +3393,19 @@ async fn cancelled_discovery_dials_restore_every_slot() {
     .unwrap();
 }
 
-/// An endpoint on one simulated socket at `addr`.
+/// An endpoint with a new key on one simulated socket at `addr`.
 fn sim_endpoint(net: &SimNet, addr: SocketAddr) -> QuicEndpoint {
+    sim_endpoint_keyed(net, addr, NodeSecretKey::generate())
+}
+
+/// An endpoint with the key `secret` on one simulated socket at `addr`.
+fn sim_endpoint_keyed(net: &SimNet, addr: SocketAddr, secret: NodeSecretKey) -> QuicEndpoint {
     let bind = QuicBindConfig {
         addrs: vec![addr],
         ..loopback()
     };
     QuicEndpoint::bind_with(
-        NodeSecretKey::generate(),
+        secret,
         &bind,
         &test_config(),
         net.clone(),
@@ -2615,6 +3435,540 @@ async fn pump(net: SimNet) {
         assert!(net.can_advance(), "a datagram passed its deadline");
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
+}
+
+/// The dialer's hello carries the hybrid key share, 1,600 bytes, so it spans
+/// two full Initial datagrams where a hello with ring's groups needed one
+/// (TLS-9), and the dialer pads its first flight with a third (ADM-1). All
+/// three leave before any reply. The server accepts the first, the others
+/// join that connection, and the handshake completes.
+#[tokio::test(start_paused = true)]
+async fn the_hybrid_hello_leaves_as_three_initial_datagrams() {
+    tokio::time::timeout(SIM_TEST_TIMEOUT, async {
+        let net = sim_net();
+        let mut server =
+            serve_test_acceptor(sim_endpoint(&net, sim_addr(1)), &[ALPN], |_| Admit::Accept);
+        let client = sim_endpoint(&net, sim_addr(2));
+        let target = server.addr();
+        let dial = tokio::spawn(async move {
+            let result = client.connect(target, &[ALPN]).await;
+            (client, result)
+        });
+
+        // Nothing is delivered yet, so the client has sent its first flight
+        // and nothing else.
+        for _ in 0..10_000 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(sent_lengths(&net, sim_addr(2)), [1200, 1200, 1200]);
+
+        let pump = tokio::spawn(pump(net.clone()));
+        let (_client, result) = dial.await.unwrap();
+        result.unwrap();
+        server.handled.recv().await.unwrap();
+        assert_eq!(server.seen.lock().unwrap().len(), 1);
+        pump.abort();
+    })
+    .await
+    .unwrap();
+}
+
+/// TLS-4, TLS-9, ADM-1: the listener's whole first flight, about 7.9 KB with
+/// its ML-KEM-1024 ciphertext, ML-DSA-65 credential and composite signature,
+/// is larger than three times the 2,400-byte hello, QUIC's allowance before
+/// the dialer's address is validated. The dialer's padding datagram raises
+/// the allowance to three times 3,600 bytes, the flight fits, and the dialer
+/// completes its handshake on it alone, in one round trip.
+#[tokio::test(start_paused = true)]
+async fn the_listeners_first_flight_fits_the_padded_allowance() {
+    check_listener_first_flight(false).await;
+}
+
+/// Until the padding arrives, only the first 2,400 bytes can fund a reply.
+#[tokio::test(start_paused = true)]
+async fn the_listener_stays_within_the_byte_limit_until_padding_arrives() {
+    check_listener_first_flight(true).await;
+}
+
+async fn check_listener_first_flight(delay_padding: bool) {
+    tokio::time::timeout(SIM_TEST_TIMEOUT, async {
+        let net = sim_net();
+        let _server =
+            serve_test_acceptor(sim_endpoint(&net, sim_addr(1)), &[ALPN], |_| Admit::Accept);
+        let client = sim_endpoint(&net, sim_addr(2));
+        let target = _server.addr();
+        let dial = tokio::spawn(async move {
+            let result = client.connect(target, &[ALPN]).await;
+            (client, result)
+        });
+        let settle = || async {
+            for _ in 0..10_000 {
+                tokio::task::yield_now().await;
+            }
+        };
+        let deliver_from = |src: SocketAddr| {
+            for id in net.deliverable() {
+                if id.link.src == src {
+                    net.deliver(id).unwrap();
+                }
+            }
+        };
+        let sent = |src: SocketAddr| -> usize { sent_lengths(&net, src).iter().sum() };
+
+        settle().await;
+        let first_flight = sent(sim_addr(2));
+        assert_eq!(
+            first_flight, 3_600,
+            "the hello's two datagrams and the padding datagram"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        if delay_padding {
+            let mut hello = net.deliverable();
+            hello.sort_by_key(|id| id.seq);
+            let [first, second, padding] = hello.as_slice() else {
+                panic!("expected the dialer's two hello datagrams and its padding");
+            };
+            net.deliver(*first).unwrap();
+            net.deliver(*second).unwrap();
+            settle().await;
+            let reply = sent(sim_addr(1));
+            assert!(reply > 0, "the listener can start replying to the hello");
+            assert!(
+                reply <= 3 * 2_400,
+                "sent {reply} bytes before padding arrived"
+            );
+            net.deliver(*padding).unwrap();
+        } else {
+            deliver_from(sim_addr(2));
+        }
+        settle().await;
+
+        let flight = sent(sim_addr(1));
+        assert!(
+            flight > 3 * 2_400,
+            "the {flight}-byte flight needs the padding datagram"
+        );
+        assert!(
+            flight <= 3 * first_flight,
+            "the listener sent {flight} bytes before validation"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        deliver_from(sim_addr(1));
+        settle().await;
+        assert!(
+            dial.is_finished(),
+            "the dialer completed on the listener's first flight of {flight} bytes"
+        );
+        let (_client, result) = dial.await.unwrap();
+        result.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+/// ID-12, DIAL-8: a listener with the largest credential has a first flight
+/// of about 16 KB, beyond the padded allowance of 10,800 bytes. The dial
+/// takes a second round trip and completes. It doesn't fail.
+#[tokio::test(start_paused = true)]
+async fn the_largest_credential_takes_a_second_round_trip() {
+    tokio::time::timeout(SIM_TEST_TIMEOUT, async {
+        let net = sim_net();
+        let listener = sim_endpoint_keyed(&net, sim_addr(1), largest_credential_key());
+        let _server = serve_test_acceptor(listener, &[ALPN], |_| Admit::Accept);
+        let client = sim_endpoint(&net, sim_addr(2));
+        let target = _server.addr();
+        let dial = tokio::spawn(async move {
+            let result = client.connect(target, &[ALPN]).await;
+            (client, result)
+        });
+        // Waits out the longest link delay, then delivers what `src` sent.
+        let deliver_from = |src: SocketAddr| {
+            let net = net.clone();
+            async move {
+                for _ in 0..10_000 {
+                    tokio::task::yield_now().await;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                for id in net.deliverable() {
+                    if id.link.src == src {
+                        net.deliver(id).unwrap();
+                    }
+                }
+                for _ in 0..10_000 {
+                    tokio::task::yield_now().await;
+                }
+            }
+        };
+
+        deliver_from(sim_addr(2)).await;
+        let flight: usize = sent_lengths(&net, sim_addr(1)).iter().sum();
+        assert!(
+            flight <= 3 * 3_600,
+            "the listener sent {flight} bytes before validation"
+        );
+        deliver_from(sim_addr(1)).await;
+        assert!(
+            !dial.is_finished(),
+            "the allowance can't carry the largest credential in one flight"
+        );
+        deliver_from(sim_addr(2)).await;
+        deliver_from(sim_addr(1)).await;
+        assert!(
+            dial.is_finished(),
+            "the dial completes on the second flight"
+        );
+        let (_client, result) = dial.await.unwrap();
+        assert_eq!(result.unwrap().remote_id(), _server.addr().id);
+    })
+    .await
+    .unwrap();
+}
+
+/// The order [`pump_bursts`] delivers the datagrams of one burst in.
+#[derive(Clone, Copy)]
+enum BurstOrder {
+    /// As they were sent.
+    Sent,
+    /// The datagram sent last first.
+    Reversed,
+}
+
+/// Delivers what is eligible once per simulated millisecond, in `order`.
+/// `drops` is asked about each datagram, with its length, and the ones it
+/// claims are lost.
+async fn pump_bursts(
+    net: SimNet,
+    order: BurstOrder,
+    mut drops: impl FnMut(DatagramId, usize) -> bool,
+) {
+    let mut seen = 0;
+    let mut lengths = HashMap::new();
+    loop {
+        for event in net.events_since(seen) {
+            seen += 1;
+            if let NetEvent::Sent { id, len, .. } = event {
+                lengths.insert(id, len);
+            }
+        }
+        let mut eligible = net.deliverable();
+        eligible.sort_by_key(|id| id.seq);
+        if matches!(order, BurstOrder::Reversed) {
+            eligible.reverse();
+        }
+        for id in eligible {
+            if drops(id, lengths[&id]) {
+                net.drop_datagram(id).unwrap();
+            } else {
+                net.deliver(id).unwrap();
+            }
+        }
+        assert!(net.can_advance(), "a datagram passed its deadline");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// A simulated network whose links take 5 ms, so the datagrams of one burst
+/// become eligible together and [`pump_bursts`] can reorder them, and may
+/// lose `loss_budget` datagrams each.
+fn bursty_net(loss_budget: u64) -> SimNet {
+    SimNet::new(LinkModel {
+        min_delay: Duration::from_millis(5),
+        max_delay: Duration::from_millis(5),
+        reorder: true,
+        loss_budget,
+    })
+}
+
+/// ID-12: two nodes with the largest credential complete a handshake when
+/// every burst of datagrams arrives in reverse. The flight that carries the
+/// credential, about 14 KB, fits the 16 KiB of handshake data `quinn-proto`
+/// buffers, so no arrival order makes a peer refuse it.
+#[tokio::test(start_paused = true)]
+async fn the_largest_credential_completes_a_handshake_delivered_in_reverse() {
+    tokio::time::timeout(SIM_TEST_TIMEOUT, async {
+        let net = bursty_net(0);
+        let listener = sim_endpoint_keyed(&net, sim_addr(1), largest_credential_key());
+        let mut server = serve_test_acceptor(listener, &[ALPN], |_| Admit::Accept);
+        let client = sim_endpoint_keyed(&net, sim_addr(2), largest_credential_key());
+        let pump = tokio::spawn(pump_bursts(net.clone(), BurstOrder::Reversed, |_, _| false));
+
+        let conn = client.connect(server.addr(), &[ALPN]).await.unwrap();
+        let inbound = server.handled.recv().await.unwrap();
+        assert_eq!(conn.remote_id(), server.addr().id);
+        assert_eq!(inbound.remote_id(), client.local_id());
+        assert_eq!(echo(&conn, b"hello").await, b"hello");
+        pump.abort();
+    })
+    .await
+    .unwrap();
+}
+
+/// Dials a listener with the key `listener` and transport `config` on a
+/// network that loses the first full datagram the listener sends, which
+/// carries the start of its ServerHello, and delivers the others in the order
+/// sent. Returns the dial's result, how long it took, how many bytes the
+/// listener sent, and the connections each endpoint still counts.
+async fn dial_losing_the_server_hello(
+    listener: NodeSecretKey,
+    config: &QuicConfig,
+) -> (Result<(), ConnectError>, Duration, usize, [usize; 2]) {
+    let net = bursty_net(1);
+    let listener_bind = QuicBindConfig {
+        addrs: vec![sim_addr(1)],
+        ..loopback()
+    };
+    let listener = QuicEndpoint::bind_with(
+        listener,
+        &listener_bind,
+        config,
+        net.clone(),
+        crate::EndpointInputs::default(),
+    )
+    .unwrap();
+    let server = serve_test_acceptor(listener, &[ALPN], |_| Admit::Accept);
+    let client_bind = QuicBindConfig {
+        addrs: vec![sim_addr(2)],
+        ..loopback()
+    };
+    let client = QuicEndpoint::bind_with(
+        NodeSecretKey::generate(),
+        &client_bind,
+        config,
+        net.clone(),
+        crate::EndpointInputs::default(),
+    )
+    .unwrap();
+    let mut lost = false;
+    let drops = move |id: DatagramId, len| {
+        let first_full = !lost && id.link.src == sim_addr(1) && len == 1200;
+        lost |= first_full;
+        first_full
+    };
+    let pump = tokio::spawn(pump_bursts(net.clone(), BurstOrder::Sent, drops));
+
+    let started = tokio::time::Instant::now();
+    let result = client.connect(server.addr(), &[ALPN]).await;
+    let elapsed = started.elapsed();
+    let sent = sent_lengths(&net, sim_addr(1)).iter().sum();
+    let result = result.map(|conn| conn.close(VarInt::from_u32(0), b"done"));
+    // Leaves time for both ends to release a failed or closed connection.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let counts = [
+        server.endpoint.connection_count(),
+        client.connection_count(),
+    ];
+    pump.abort();
+    (result, elapsed, sent, counts)
+}
+
+/// ID-12, CTRL-4, COMPAT-13: losing the datagram with the start of a
+/// listener's ServerHello forces the listener to resend it before the dialer
+/// can read the rest of the flight. At the default 512 KiB initial congestion
+/// window (CTRL-4), both this release's credential and the largest credential
+/// keep enough window after loss to resend the lost Initial datagram and
+/// complete. With `initial_window_bytes: None` (`quinn-proto`'s ~12 KiB
+/// default), the loss shrinks the largest credential's window below the
+/// unacked flight, so the dial fails cleanly at the handshake deadline
+/// (ADM-6), with bounded bytes sent and both ends releasing the connection.
+#[tokio::test(start_paused = true)]
+async fn a_lost_server_hello_recovers_at_default_iw_and_bounds_small_iw() {
+    tokio::time::timeout(SIM_TEST_TIMEOUT, async {
+        let default_config = test_config();
+        let (result, elapsed, _, counts) =
+            dial_losing_the_server_hello(NodeSecretKey::generate(), &default_config).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+        assert_eq!(counts, [0, 0]);
+
+        let (result, elapsed, _, counts) =
+            dial_losing_the_server_hello(largest_credential_key(), &default_config).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+        assert_eq!(counts, [0, 0]);
+
+        let small_iw = QuicConfig {
+            initial_window_bytes: None,
+            ..default_config
+        };
+        let deadline = small_iw.handshake_timeout().unwrap();
+        let (result, elapsed, sent, counts) =
+            dial_losing_the_server_hello(largest_credential_key(), &small_iw).await;
+        assert!(
+            matches!(result, Err(ConnectError::HandshakeTimeout)),
+            "{result:?}"
+        );
+        assert_eq!(elapsed, deadline);
+        assert!(sent < 64 * 1024, "the listener sent {sent} bytes");
+        assert_eq!(counts, [0, 0]);
+    })
+    .await
+    .unwrap();
+}
+
+/// DIAL-8: a hello whose first datagram meets a full send buffer is still
+/// padded. The driver parks that datagram before quinn-proto builds the
+/// second, waits for the socket, and only then adds the padding datagram,
+/// so the dial still completes in one round trip.
+#[tokio::test(start_paused = true)]
+async fn a_hello_that_meets_a_full_send_buffer_is_still_padded() {
+    tokio::time::timeout(SIM_TEST_TIMEOUT, async {
+        let net = sim_net();
+        let server =
+            serve_test_acceptor(sim_endpoint(&net, sim_addr(1)), &[ALPN], |_| Admit::Accept);
+        let client = sim_endpoint(&net, sim_addr(2));
+        assert!(net.fail_next_send(sim_addr(2), std::io::ErrorKind::WouldBlock));
+        let target = server.addr();
+        let dial = tokio::spawn(async move {
+            let result = client.connect(target, &[ALPN]).await;
+            (client, result)
+        });
+        let settle = || async {
+            for _ in 0..10_000 {
+                tokio::task::yield_now().await;
+            }
+        };
+        let deliver_from = |src: SocketAddr| {
+            for id in net.deliverable() {
+                if id.link.src == src {
+                    net.deliver(id).unwrap();
+                }
+            }
+        };
+
+        settle().await;
+        assert_eq!(sent_lengths(&net, sim_addr(2)), [1200, 1200, 1200]);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        deliver_from(sim_addr(2));
+        settle().await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        deliver_from(sim_addr(1));
+        settle().await;
+        assert!(
+            dial.is_finished(),
+            "the dialer completed on the listener's first flight"
+        );
+        let (_client, result) = dial.await.unwrap();
+        result.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+/// A listener from before the hybrid group, with ring's groups only, shares
+/// no group with a production dialer (TLS-9), so the dial fails.
+#[tokio::test(start_paused = true)]
+async fn a_production_dialer_is_refused_by_a_listener_without_the_hybrid_group() {
+    tokio::time::timeout(SIM_TEST_TIMEOUT, async {
+        let net = sim_net();
+        let pump = tokio::spawn(pump(net.clone()));
+        let bind = QuicBindConfig {
+            addrs: vec![sim_addr(1)],
+            ..loopback()
+        };
+        let rings_groups = rustls::crypto::ring::default_provider().kx_groups;
+        let listener = QuicEndpoint::bind_with(
+            NodeSecretKey::generate(),
+            &bind,
+            &test_config(),
+            net.clone(),
+            crate::EndpointInputs::default().kx_groups(rings_groups),
+        )
+        .unwrap();
+        let mut server = serve_test_acceptor(listener, &[ALPN], |_| Admit::Accept);
+        let client = sim_endpoint(&net, sim_addr(2));
+
+        assert!(client.connect(server.addr(), &[ALPN]).await.is_err());
+        assert!(server.handled.try_recv().is_err());
+        // The hello it refused was the hybrid one, in two datagrams.
+        assert_eq!(sent_lengths(&net, sim_addr(2))[..2], [1200, 1200]);
+        pump.abort();
+    })
+    .await
+    .unwrap();
+}
+
+/// A refused dial is answered once per datagram of its first flight: the
+/// endpoint keeps no record of the attempt it refused, so the hello's second
+/// datagram and the padding datagram are new attempts, each with its own
+/// refusal (ADM-1).
+#[tokio::test(start_paused = true)]
+async fn a_refused_hello_is_answered_once_per_datagram() {
+    tokio::time::timeout(SIM_TEST_TIMEOUT, async {
+        let net = sim_net();
+        let pump = tokio::spawn(pump(net.clone()));
+        let mut server =
+            serve_test_acceptor(sim_endpoint(&net, sim_addr(1)), &[ALPN], |_| Admit::Refuse);
+        let client = sim_endpoint(&net, sim_addr(2));
+
+        assert!(matches!(
+            client.connect(server.addr(), &[ALPN]).await,
+            Err(ConnectError::Refused)
+        ));
+        // Long enough for the later datagrams and their answers to arrive.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(server.seen.lock().unwrap().len(), 3);
+        assert_eq!(sent_lengths(&net, sim_addr(1)).len(), 3);
+        assert!(server.handled.try_recv().is_err());
+        assert_eq!(server.returned.cancelled.load(Ordering::Relaxed), 0);
+        assert_eq!(server.returned.finished.load(Ordering::Relaxed), 0);
+        pump.abort();
+    })
+    .await
+    .unwrap();
+}
+
+/// The outcome changes between a hello's two datagrams: the first is
+/// refused and the second accepted. The second alone starts TLS, so the
+/// attempt isn't cancelled. It holds its pending slot until the handshake
+/// deadline and then fails, keeping its admission charge (ADM-1, ADM-7).
+#[tokio::test(start_paused = true)]
+async fn a_hello_accepted_at_its_second_datagram_stalls_until_the_deadline() {
+    tokio::time::timeout(SIM_TEST_TIMEOUT, async {
+        let net = sim_net();
+        let pump = tokio::spawn(pump(net.clone()));
+        let decided = AtomicUsize::new(0);
+        let mut server = serve_test_acceptor(sim_endpoint(&net, sim_addr(1)), &[ALPN], move |_| {
+            if decided.fetch_add(1, Ordering::Relaxed) == 0 {
+                Admit::Refuse
+            } else {
+                Admit::Accept
+            }
+        });
+        let client = sim_endpoint(&net, sim_addr(2));
+
+        let dialed = tokio::time::Instant::now();
+        assert!(matches!(
+            client.connect(server.addr(), &[ALPN]).await,
+            Err(ConnectError::Refused)
+        ));
+        // Half the 3 s handshake deadline: the stranded attempt still holds
+        // its slot.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(server.seen.lock().unwrap().len(), 2);
+        assert_eq!(server.returned.finished.load(Ordering::Relaxed), 0);
+
+        while server.returned.finished.load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(dialed.elapsed() >= Duration::from_secs(3));
+        assert_eq!(server.returned.finished.load(Ordering::Relaxed), 1);
+        assert_eq!(server.returned.cancelled.load(Ordering::Relaxed), 0);
+        assert!(server.handled.try_recv().is_err());
+        pump.abort();
+    })
+    .await
+    .unwrap();
+}
+
+/// The lengths of the datagrams `src` has sent on `net`, in order.
+fn sent_lengths(net: &SimNet, src: SocketAddr) -> Vec<usize> {
+    net.events()
+        .into_iter()
+        .filter_map(|event| match event {
+            NetEvent::Sent { id, len, .. } if id.link.src == src => Some(len),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Bounds a simulation test in virtual time. It leaves room for the 91 s the
@@ -3049,8 +4403,8 @@ async fn unusable_kx_groups_fail_at_bind() {
 }
 
 /// M3.6: `bind` injects nothing. Each socket's endpoint config is the
-/// production one, with no seed, and the TLS provider is rustls' ring
-/// default.
+/// production one, with no seed, and the TLS provider is the production
+/// one: rustls' ring provider with the hybrid group first.
 #[tokio::test]
 async fn bind_keeps_the_production_inputs() {
     let endpoint =
@@ -3067,7 +4421,7 @@ async fn bind_keeps_the_production_inputs() {
         format!("{:?}", shared.config.endpoint_config())
     );
     assert!(socket_config.contains("rng_seed: None"), "{socket_config}");
-    assert!(shared.tls.uses_default_provider());
+    assert!(shared.tls.uses_production_provider());
     endpoint.shutdown().await;
 }
 
@@ -3140,4 +4494,115 @@ fn a_simulated_run_refuses_a_wildcard_socket() {
             unread: 0
         })
     );
+}
+
+/// Pumps `net` while enforcing a per-link token bucket of `bytes_per_sec` on
+/// delivered datagrams. Every datagram waits at least `min_delay` in `net`,
+/// and delivery pace on each directed link is bounded by `bytes_per_sec`.
+async fn pump_shaped(net: SimNet, bytes_per_sec: u64) {
+    let mut tokens_by_link: std::collections::HashMap<crate::sim::Link, f64> =
+        std::collections::HashMap::new();
+    let max_burst: f64 = 4_800.0;
+    let tick = Duration::from_millis(1);
+    let refill_per_tick = bytes_per_sec as f64 / 1_000.0;
+    loop {
+        for tokens in tokens_by_link.values_mut() {
+            *tokens = (*tokens + refill_per_tick).min(max_burst);
+        }
+        for id in net.deliverable() {
+            let tokens = tokens_by_link.entry(id.link).or_insert(max_burst);
+            let cost = 1_200.0;
+            if *tokens < cost {
+                continue;
+            }
+            if net.deliver(id).is_ok() {
+                *tokens -= cost;
+            }
+        }
+        tokio::time::sleep(tick).await;
+    }
+}
+
+/// Measures `ConnLoad`'s `min_rtt`, `rate_out` and `rate_in` over a `SimNet`
+/// link with fixed propagation delay and rate shaping.
+async fn measure_shaped_link(
+    one_way_delay: Duration,
+    bytes_per_sec: u64,
+    payload_bytes: usize,
+) -> (crate::ConnLoad, crate::ConnLoad) {
+    let net = SimNet::new(LinkModel {
+        min_delay: one_way_delay,
+        max_delay: one_way_delay + Duration::from_secs(10),
+        reorder: false,
+        loss_budget: 0,
+    });
+    let pumper = tokio::spawn(pump_shaped(net.clone(), bytes_per_sec));
+
+    let server_addr = sim_addr(21);
+    let client_addr = sim_addr(22);
+    let server_ep = sim_endpoint(&net, server_addr);
+    let client_ep = sim_endpoint(&net, client_addr);
+
+    let mut server = serve_test_acceptor(server_ep, &[ALPN], |_| Admit::Accept);
+
+    let server_node = NodeAddr::with_addrs(server.endpoint.local_id(), vec![server_addr]);
+    let client_conn = client_ep.connect(server_node, &[ALPN]).await.unwrap();
+    let server_conn = server.handled.recv().await.unwrap();
+
+    // Send a bulk payload from client to server and receive the echo so both
+    // sides observe sustained outbound and inbound stream traffic.
+    let payload = vec![0xABu8; payload_bytes];
+    assert_eq!(echo(&client_conn, &payload).await, payload);
+
+    // Let the 50 ms load publisher publish the idle snapshot with finalized
+    // receive-rate windows.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let client_load = client_conn.load();
+    let server_load = server_conn.load();
+
+    drop(client_conn);
+    drop(server_conn);
+    pumper.abort();
+    client_ep.shutdown().await;
+    server.endpoint.shutdown().await;
+    (client_load, server_load)
+}
+
+#[tokio::test(start_paused = true)]
+async fn path_estimates_track_shaped_link_rtt_and_rates() {
+    tokio::time::timeout(SIM_TEST_TIMEOUT, async {
+        // Each transfer exceeds the 512 KiB default initial congestion window
+        // (CTRL-4) so the sender becomes congestion-limited and `rate_out`
+        // samples steady-state link capacity rather than remaining app-limited.
+        let (slow_client, slow_server) =
+            measure_shaped_link(Duration::from_millis(15), 300_000, 1024 * 1024).await;
+        let (fast_client, fast_server) =
+            measure_shaped_link(Duration::from_millis(15), 2_400_000, 2 * 1024 * 1024).await;
+
+        // Minimum RTT tracks the 30 ms round-trip propagation delay.
+        for load in [&slow_client, &slow_server, &fast_client, &fast_server] {
+            let min_rtt = load.min_rtt.expect("min_rtt observed after transfer");
+            assert!(
+                min_rtt >= Duration::from_millis(25) && min_rtt <= Duration::from_millis(80),
+                "unexpected min_rtt: {min_rtt:?}"
+            );
+        }
+
+        // Both rate_out and rate_in are populated and distinguish slow vs fast links.
+        let slow_out = slow_client.rate_out.expect("slow rate_out measured");
+        let fast_out = fast_client.rate_out.expect("fast rate_out measured");
+        let slow_in = slow_server.rate_in.expect("slow rate_in measured");
+        let fast_in = fast_server.rate_in.expect("fast rate_in measured");
+
+        assert!(
+            fast_out > slow_out * 3,
+            "fast rate_out ({fast_out}) should significantly exceed slow rate_out ({slow_out})"
+        );
+        assert!(
+            fast_in > slow_in * 3,
+            "fast rate_in ({fast_in}) should significantly exceed slow rate_in ({slow_in})"
+        );
+    })
+    .await
+    .expect("shaped-link path estimate test finished within timeout");
 }

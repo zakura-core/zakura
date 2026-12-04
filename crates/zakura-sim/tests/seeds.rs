@@ -1,468 +1,280 @@
-//! The committed fuzz seeds and their validation against the current
-//! generators (explorer implementation plan, E3a-1).
+//! The QA store's seed loader (explorer implementation plan, E3a-1): a
+//! store's index and inputs read back as the seeds written, and the seed
+//! check rejects a seed that doesn't fit its harness, witnesses or set.
+//! These seeds are built in code and written to a temporary store: the real
+//! seeds live in the Space, which repository tests don't read. With
+//! `ZAKURA_QA_STORE` set, two more tests check the store's seeds and
+//! planted cases.
 #![cfg(zakura_sim)]
 
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeSet, fs};
 
-use serde::Serialize;
-use tempfile::TempDir;
 use zakura_sim::{
-    harness::{
-        block_sync::BlockScenario,
-        discovery,
-        fixtures::{PickScenario, Variant, Which},
-        header_sync::StorageScenario,
-        wire_plans::SavedPlan,
-    },
-    seed::{self, SeedError, SeedKind, SeedReport},
+    harness::HARNESSES,
+    planted,
+    seed::{self, Index, Seed, SeedError, SeedSet},
+    witness::Expect,
 };
 
-/// The committed fixture directory.
-fn fixtures() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
-}
-
-/// [`seed::load`] on `dirs`, which list.
-fn load(dirs: &[PathBuf], harness: Option<&str>) -> SeedReport {
-    seed::load(dirs, harness).expect("the directories list")
-}
-
-/// Every committed seed passes validation, and none is left out.
+/// With `ZAKURA_QA_STORE` set, every stored seed in every set validates,
+/// and no two share a name. The corpus holds seeds, since fuzz campaigns
+/// and target checks start from it.
 #[test]
-fn committed_seeds_validate() {
-    let report = load(&[fixtures()], None);
-    let failures: Vec<String> = report
-        .rejected
-        .iter()
-        .chain(&report.quarantined)
-        .map(|failed| format!("{}: {}", failed.path.display(), failed.error))
-        .collect();
-    assert!(failures.is_empty(), "{failures:#?}");
-    let inputs = fs::read_dir(fixtures())
-        .expect("the fixture directory lists")
-        .filter(|entry| {
-            entry
-                .as_ref()
-                .expect("the directory lists")
-                .path()
-                .extension()
-                .is_some_and(|e| e == seed::SEED_EXTENSION)
-        })
-        .count();
-    assert_eq!(report.admitted.len(), inputs);
-    assert!(inputs > 0, "the S4.7 input is committed");
-    assert!(report.admitted.iter().all(|seed| seed.sidecar.required));
-}
-
-/// The scenario each committed seed is meant to run, by its file's stem,
-/// built with the scenario's own constructor rather than the generator.
-fn intended(stem: &str) -> Option<serde_json::Value> {
-    fn value(scenario: impl Serialize) -> Option<serde_json::Value> {
-        Some(serde_json::to_value(scenario).expect("scenarios serialize"))
+fn every_stored_seed_validates() {
+    if planted::store_root().is_none() {
+        return;
     }
-    if let Some(plan) = SavedPlan::ALL
-        .into_iter()
-        .find(|plan| stem == format!("header-wire-{}", plan.name()))
-    {
-        return value(plan.scenario());
+    for set in [SeedSet::Corpus, SeedSet::KnownFailure, SeedSet::Slow] {
+        let report = seed::load(set, None);
+        let failures: Vec<String> = report
+            .rejected
+            .iter()
+            .map(|failed| format!("{}: {}", failed.seed.name, failed.error))
+            .collect();
+        assert!(failures.is_empty(), "{set:?}: {failures:#?}");
     }
-    if let Some(fixture) = Which::ALL.into_iter().find(|fixture| {
-        stem == format!(
-            "race-fixtures-{}-fixed",
-            fixture.property().trim_start_matches("race/")
-        )
-    }) {
-        return value(PickScenario {
-            fixture,
-            variant: Variant::Fixed,
-            workers: 1,
-        });
-    }
-    match stem {
-        "header-sync-storage-default" => value(StorageScenario::default()),
-        "block-reactor-identity" => value(zakura_sim::record::machine::MachineScenario {
-            input: vec![0, 0, 1, 200, 1, 0, 1, 0, 4, 0, 30, 0, 0, 9, 1, 200],
-        }),
-        "block-reactor-policy" => value(zakura_sim::record::machine::MachineScenario {
-            input: vec![
-                0, 0, 1, 200, 0, 8, 2, 200, 7, 0, 200, 0, 3, 0, 0, 0, 1, 0, 0, 1, 6, 2, 1, 0, 6, 3,
-                0, 0, 5, 0, 1, 0, 1, 0, 0, 0, 0, 0, 1, 200, 2, 0, 1, 0, 7, 0, 200, 0, 3, 0, 0, 0,
-                4, 0, 30, 0, 6, 0, 3, 0,
-            ],
-        }),
-        "block-work-ownership" => value(zakura_sim::record::machine::MachineScenario {
-            input: vec![
-                0, 0, 0, 9, 1, 0, 0, 1, 2, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 9, 1, 0, 0, 1, 2, 1, 0, 0,
-                5, 0, 0, 0, 4, 1, 0, 0, 5, 1, 0, 0,
-            ],
-        }),
-        "header-reactor-policy" => value(zakura_sim::record::machine::MachineScenario {
-            input: include_bytes!("fixtures/header-reactor-policy.bin").to_vec(),
-        }),
-        "header-publisher-policy" => value(zakura_sim::record::machine::MachineScenario {
-            input: include_bytes!("fixtures/header-publisher-policy.bin").to_vec(),
-        }),
-        "block-work-funding" => value(zakura_sim::record::machine::MachineScenario {
-            input: include_bytes!("fixtures/block-work-funding.bin").to_vec(),
-        }),
-        "block-decoded-retention" => value(zakura_sim::record::machine::MachineScenario {
-            input: include_bytes!("fixtures/block-decoded-retention.bin").to_vec(),
-        }),
-        "block-work-owner-cap" => value(zakura_sim::record::machine::MachineScenario {
-            input: include_bytes!("fixtures/block-work-owner-cap.bin").to_vec(),
-        }),
-        "discovery-wait-complete" => value(discovery::Scenario::default()),
-        "discovery-verification-capacity" => value(discovery::CapacityScenario::default()),
-        "discovery-record-book" => value(zakura_sim::record::machine::MachineScenario {
-            input: include_bytes!("fixtures/discovery-record-book.bin").to_vec(),
-        }),
-        "discovery-session-installation" => value(zakura_sim::record::machine::MachineScenario {
-            input: include_bytes!("fixtures/discovery-session-installation.bin").to_vec(),
-        }),
-        "block-sync-handoff" => value(BlockScenario::default()),
-        "block-sync-stuck-floor" => value(BlockScenario::stuck_floor()),
-        "block-sync-paused-handoffs" => value(BlockScenario::paused_handoffs()),
-        "block-sync-above-window" => value(BlockScenario::above_window()),
-        "block-sync-peers-leave" => value(BlockScenario::peers_leave()),
-        "block-sync-reset-mid-flight" => value(BlockScenario::reset_mid_flight()),
-        "block-sync-stale-beside-current" => value(BlockScenario::stale_beside_current()),
-        "block-sync-stalled-reset" => value(BlockScenario::stalled_reset()),
-        "block-sync-decoded-input-stall" => value(BlockScenario::decoded_input_stall()),
-        "block-sync-capacity-frontier-first" | "block-sync-capacity-reply-first" => {
-            value(BlockScenario::capacity_release())
-        }
-        "header-storage-default" => value(StorageScenario::default()),
-        "header-storage-close-relink" => value(StorageScenario::close_relink()),
-        "header-storage-grow" => value(StorageScenario::grow()),
-        "header-storage-holds" => value(StorageScenario::holds()),
-        "header-storage-triggers" => value(StorageScenario::triggers()),
-        _ => None,
-    }
-}
-
-/// Each committed seed's sidecar records its intended scenario, so a seed
-/// that passes validation decodes to that scenario. A new seed needs a row
-/// in [`intended`].
-#[test]
-fn committed_seeds_record_their_intended_scenarios() {
-    let report = load(&[fixtures()], None);
-    for seed in &report.admitted {
-        let stem = seed.path.file_stem().and_then(|s| s.to_str()).unwrap();
-        let scenario = intended(stem).unwrap_or_else(|| panic!("{stem} has no intended scenario"));
-        assert_eq!(
-            seed.sidecar.scenario_sha256,
-            seed::scenario_sha256(&scenario),
-            "{stem}"
+    assert!(!seed::load(SeedSet::Corpus, None).admitted.is_empty());
+    let mut names = BTreeSet::new();
+    for seed in seed::all() {
+        assert!(
+            names.insert(seed.name.clone()),
+            "two seeds are named {}",
+            seed.name
         );
     }
 }
 
-/// Each planted case's committed input is a seed whose sidecar carries a
-/// witness of the case's property expecting `holds`, as `cargo xtask
-/// planted` checks it unpatched.
+/// With `ZAKURA_QA_STORE` set, as the joint-run droplet's suite step sets
+/// it, each case under the store's `qa/planted/` sits beside its patch and names a property
+/// a harness reports. A seed case names a seed of any set that carries a
+/// `holds` witness of the case's property, as `cargo xtask planted` checks
+/// it unpatched. A typed case names a stored scenario, and a Plan file if
+/// it gives one. A search case names a harness that reports the case's
+/// property, and commits no input.
 #[test]
-fn planted_inputs_carry_their_witnesses() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let report = load(&[fixtures()], None);
-    let mut cases = 0;
-    for family in fs::read_dir(root.join("qa/planted")).unwrap() {
-        let family = family.unwrap().path();
-        if !family.is_dir() {
+fn planted_cases_name_their_witnesses() {
+    let Some(root) = planted::store_root() else {
+        return;
+    };
+    let catalogue = root.join(planted::PLANTED_DIR);
+    let seeds = seed::all();
+    let reported: BTreeSet<String> = HARNESSES
+        .iter()
+        .flat_map(|entry| (entry.properties)())
+        .map(|property| property.id.to_string())
+        .collect();
+    let patches = planted::files(&catalogue, "patch").unwrap();
+    let cases = planted::files(&catalogue, "toml").unwrap();
+    assert_eq!(
+        cases.len(),
+        patches.len(),
+        "each case file has a patch, and each patch a case file"
+    );
+    for case in &cases {
+        assert!(
+            patches.contains(&case.with_extension("patch")),
+            "{}: the runner finds no patch beside it",
+            case.display()
+        );
+        let id = planted::property_id(&catalogue, case)
+            .unwrap_or_else(|| panic!("{}: no property", case.display()));
+        assert!(
+            reported.contains(&id),
+            "{}: no harness reports {id}",
+            case.display()
+        );
+        let table: toml::Table = toml::from_str(&fs::read_to_string(case).unwrap())
+            .unwrap_or_else(|error| panic!("{}: {error}", case.display()));
+        // A typed case runs a stored scenario under Plan bytes, a
+        // scripted Plan or the empty Plan, not a seed.
+        if let Some(typed) = table.get("typed").and_then(toml::Value::as_table) {
+            assert!(
+                !(typed.contains_key("plan") && typed.contains_key("script")),
+                "{}: both a plan and a script",
+                case.display()
+            );
+            for file in ["scenario", "plan", "script"] {
+                let Some(path) = typed.get(file).and_then(toml::Value::as_str) else {
+                    assert_ne!(file, "scenario", "{}: no scenario", case.display());
+                    continue;
+                };
+                assert!(root.join(path).is_file(), "{}: no {path}", case.display());
+            }
             continue;
         }
-        for property in fs::read_dir(&family).unwrap() {
-            let property = property.unwrap().path();
-            for case in fs::read_dir(&property).unwrap() {
-                let case = case.unwrap().path();
-                if case.extension().is_none_or(|e| e != "toml") {
-                    continue;
-                }
-                cases += 1;
-                let id = format!(
-                    "{}/{}",
-                    family.file_name().unwrap().to_str().unwrap(),
-                    property.file_name().unwrap().to_str().unwrap()
-                );
-                let table: toml::Table = toml::from_str(&fs::read_to_string(&case).unwrap())
-                    .unwrap_or_else(|error| panic!("{}: {error}", case.display()));
-                let input = root.join(table["input"].as_str().unwrap());
-                let seed = report
-                    .admitted
+        if let Some(search) = table.get("search").and_then(toml::Value::as_table) {
+            let harness = search
+                .get("harness")
+                .and_then(toml::Value::as_str)
+                .unwrap_or_else(|| panic!("{}: the search names no harness", case.display()));
+            let entry = HARNESSES
+                .iter()
+                .find(|entry| entry.name == harness)
+                .unwrap_or_else(|| panic!("{}: no harness is named {harness}", case.display()));
+            assert!(
+                (entry.properties)()
                     .iter()
-                    .find(|seed| seed.path == fixtures().join(input.file_name().unwrap()))
-                    .unwrap_or_else(|| panic!("{}: its input is no seed", case.display()));
-                assert!(
-                    seed.sidecar
-                        .witness
-                        .iter()
-                        .any(|witness| witness.property == id && witness.expect == "holds"),
-                    "{}: {} carries no `holds` witness of {id}",
-                    case.display(),
-                    seed.path.display()
-                );
-            }
+                    .any(|property| property.id == id),
+                "{}: {harness} doesn't report {id}",
+                case.display()
+            );
+            assert!(
+                !table.contains_key("seed") && !table.contains_key("typed"),
+                "{}: a search case names no other witness",
+                case.display()
+            );
+            continue;
         }
+        let name = table["seed"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{}: `seed` isn't a name", case.display()));
+        let seed = seeds
+            .iter()
+            .find(|seed| seed.name == name)
+            .unwrap_or_else(|| panic!("{}: no seed is named {name}", case.display()));
+        assert!(
+            seed.witness
+                .iter()
+                .any(|witness| witness.property == id && witness.expect == "holds"),
+            "{}: {name} carries no `holds` witness of {id}",
+            case.display()
+        );
     }
-    assert!(cases > 0, "the planted cases are committed");
+    assert!(!cases.is_empty(), "the store holds the planted cases");
 }
 
-/// A directory holding one seed, `seed.bin`, built from a committed seed.
-struct Scratch {
-    dir: TempDir,
+/// A corpus seed that passes [`seed::check`], to break one field at a time:
+/// the verification-capacity harness's default Plan.
+fn good() -> Seed {
+    let seed = Seed::new(
+        "discovery-verification-capacity",
+        "discovery/verification-capacity",
+        "crates/zakura-sim/tests/seeds.rs",
+        vec![0],
+    )
+    .witness("discovery/verification-capacity", Expect::Holds);
+    assert_eq!(seed::check(&seed), Ok(()));
+    seed
 }
 
-impl Scratch {
-    /// Copies the committed seed `stem` and its sidecar, rewritten by
-    /// `edit`.
-    fn copy(stem: &str, edit: impl FnOnce(String) -> String) -> Scratch {
-        let scratch = Scratch {
-            dir: TempDir::new().unwrap(),
-        };
-        let bytes = fs::read(fixtures().join(format!("{stem}.bin"))).unwrap();
-        let sidecar = fs::read_to_string(fixtures().join(format!("{stem}.toml"))).unwrap();
-        scratch.write(&bytes, Some(&edit(sidecar)));
-        scratch
-    }
-
-    /// Writes `seed.bin`, and `seed.toml` if given.
-    fn write(&self, bytes: &[u8], sidecar: Option<&str>) {
-        fs::write(self.dir.path().join("seed.bin"), bytes).unwrap();
-        if let Some(sidecar) = sidecar {
-            fs::write(self.dir.path().join("seed.toml"), sidecar).unwrap();
-        }
-    }
-
-    /// [`load`] on the directory.
-    fn load(&self, harness: Option<&str>) -> SeedReport {
-        load(&[self.dir.path().to_owned()], harness)
-    }
-
-    /// The one seed's failure, which must be a rejection.
-    fn rejected(&self) -> SeedError {
-        let report = self.load(None);
-        assert!(report.admitted.is_empty() && report.quarantined.is_empty());
-        let [failed] = <[_; 1]>::try_from(report.rejected).expect("one seed is rejected");
-        failed.error
-    }
-}
-
-/// The sidecar of the committed seed `stem`, with `from` replaced by `to`.
-fn replace(from: &'static str, to: &'static str) -> impl FnOnce(String) -> String {
-    move |sidecar: String| {
-        assert!(sidecar.contains(from), "{from}");
-        sidecar.replacen(from, to, 1)
-    }
-}
-
-/// A seed built for another generator is rejected with both versions.
+/// A store's seeds read back with their harness, set, source, witnesses and
+/// input, sorted by name, and load in their set.
 #[test]
-fn another_generator_is_rejected() {
-    let scratch = Scratch::copy(
-        "discovery-wait-complete",
-        replace("generator = 1", "generator = 7"),
-    );
+fn a_written_store_reads_back() {
+    let store = tempfile::tempdir().expect("a temporary store");
+    let slow = Seed::new("a-slow", "discovery/verification-capacity", "s.rs", vec![1])
+        .in_set(SeedSet::Slow);
+    Index::write(store.path(), &[good(), slow.clone()]).expect("the store is written");
+    let seeds = seed::read(store.path()).expect("the store reads");
+    let names: Vec<&str> = seeds.iter().map(|seed| seed.name.as_str()).collect();
+    assert_eq!(names, ["a-slow", "discovery-verification-capacity"]);
+    assert_eq!(seeds[0].set, SeedSet::Slow);
+    assert_eq!(seeds[0].input(), slow.input());
+    assert_eq!(seeds[1].witness, good().witness);
+    assert_eq!(seeds[1].source, good().source);
+
+    let corpus = seed::load_in(seeds.clone(), SeedSet::Corpus, None);
+    assert_eq!(corpus.admitted.len(), 1, "{:?}", corpus.rejected);
+    assert!(corpus.rejected.is_empty());
+    let other = seed::load_in(seeds, SeedSet::Corpus, Some("discovery/wire"));
+    assert!(other.admitted.is_empty());
+    assert_eq!(other.other_harnesses, 1);
+}
+
+/// An input that isn't the one the index names fails the seed's check, and
+/// a name that leaves the seed directory fails the read.
+#[test]
+fn a_changed_input_or_a_path_name_is_rejected() {
+    let store = tempfile::tempdir().expect("a temporary store");
+    Index::write(store.path(), &[good()]).expect("the store is written");
+    let input = store
+        .path()
+        .join("seeds/discovery-verification-capacity.bin");
+    fs::write(&input, [1]).expect("the input is rewritten");
+    let seeds = seed::read(store.path()).expect("the store reads");
+    assert!(matches!(
+        seed::check(&seeds[0]),
+        Err(SeedError::InputChanged { .. })
+    ));
+    let report = seed::load_in(seeds, SeedSet::Corpus, None);
+    assert_eq!(report.rejected.len(), 1);
+
+    let index = store.path().join("seeds/index.json");
+    let text = fs::read_to_string(&index).expect("the index reads");
+    fs::write(
+        &index,
+        text.replace("discovery-verification-capacity", "../escape"),
+    )
+    .expect("the index is rewritten");
+    assert!(seed::read(store.path()).is_err());
+}
+
+/// Two seeds with one name are both rejected.
+#[test]
+fn a_duplicate_name_is_rejected() {
+    let report = seed::load_in(vec![good(), good()], SeedSet::Corpus, None);
+    assert!(report.admitted.is_empty());
+    assert!(report
+        .rejected
+        .iter()
+        .all(|failed| failed.error == SeedError::DuplicateName));
+}
+
+/// A seed for an unregistered harness, or with input for another generator,
+/// is rejected.
+#[test]
+fn a_seed_must_fit_its_harness() {
+    let mut seed = good();
+    seed.harness = "no/such-harness".to_owned();
     assert_eq!(
-        scratch.rejected(),
-        SeedError::Generator {
-            seed: 7,
-            harness: 1
-        }
+        seed::check(&seed),
+        Err(SeedError::UnknownHarness("no/such-harness".to_owned()))
     );
+    // Generator 2's prefix, which the current header-storage generator
+    // decodes as its fallback scenario.
+    let seed = Seed::new("old", "header-sync/storage", "s.rs", vec![2]);
+    assert_eq!(seed::check(&seed), Err(SeedError::OtherGenerator));
 }
 
-/// A seed whose bytes changed is rejected with both digests.
-#[test]
-fn changed_bytes_are_rejected() {
-    let scratch = Scratch::copy("discovery-wait-complete", |sidecar| sidecar);
-    let mut bytes = fs::read(fixtures().join("discovery-wait-complete.bin")).unwrap();
-    bytes.push(0);
-    scratch.write(&bytes, None);
-    assert!(
-        matches!(scratch.rejected(), SeedError::Digest { actual, .. } if actual == seed::sha256(&bytes))
-    );
-}
-
-/// A seed without a sidecar, and a sidecar without a seed, are rejected.
-#[test]
-fn missing_halves_are_rejected() {
-    let scratch = Scratch::copy("discovery-wait-complete", |sidecar| sidecar);
-    fs::remove_file(scratch.dir.path().join("seed.toml")).unwrap();
-    assert_eq!(scratch.rejected(), SeedError::NoSidecar);
-    let scratch = Scratch::copy("discovery-wait-complete", |sidecar| sidecar);
-    fs::remove_file(scratch.dir.path().join("seed.bin")).unwrap();
-    assert_eq!(scratch.rejected(), SeedError::NoInput);
-}
-
-/// A sidecar with an unknown field, or one naming no harness, is rejected
-/// even when the caller asks for another harness's seeds.
-#[test]
-fn unreadable_sidecars_are_rejected_for_every_harness() {
-    let scratch = Scratch::copy(
-        "discovery-wait-complete",
-        replace("source =", "sauce = \"x\"\nsource ="),
-    );
-    assert!(matches!(scratch.rejected(), SeedError::Sidecar(_)));
-    let scratch = Scratch::copy(
-        "discovery-wait-complete",
-        replace("\"discovery/wait-complete\"", "\"discovery/nowhere\""),
-    );
-    let report = scratch.load(Some("block-sync/storage"));
-    assert_eq!(report.other_harnesses, 0);
-    assert_eq!(
-        report.rejected[0].error,
-        SeedError::UnknownHarness("discovery/nowhere".to_owned())
-    );
-}
-
-/// A seed whose prefix decodes to another scenario than its sidecar records
-/// is rejected with the decoded scenario's digest.
-#[test]
-fn another_scenario_is_rejected() {
-    let reset = fs::read_to_string(fixtures().join("block-sync-reset-mid-flight.toml")).unwrap();
-    let reset_digest = toml::from_str::<seed::Sidecar>(&reset)
-        .unwrap()
-        .scenario_sha256;
-    let scratch = Scratch::copy("block-sync-stale-beside-current", |sidecar| {
-        let stale = toml::from_str::<seed::Sidecar>(&sidecar).unwrap();
-        sidecar.replace(&stale.scenario_sha256, &reset_digest)
-    });
-    let stale = load(&[fixtures()], Some("block-sync/storage"))
-        .admitted
-        .into_iter()
-        .find(|seed| seed.path.ends_with("block-sync-stale-beside-current.bin"))
-        .unwrap();
-    assert_eq!(
-        scratch.rejected(),
-        SeedError::Scenario {
-            recorded: reset_digest,
-            decoded: stale.sidecar.scenario_sha256,
-        }
-    );
-}
-
-/// A witness must name a registered property, once, with an expectation.
+/// A witness must name a registered property, once, and a seed must name
+/// its source.
 #[test]
 fn bad_witnesses_are_rejected() {
-    let scratch = Scratch::copy(
-        "discovery-wait-complete",
-        replace(
-            "discovery/wait-complete-wakes",
-            "discovery/no-such-property",
-        ),
-    );
+    let seed = good().witness("discovery/no-such-property", Expect::Holds);
     assert_eq!(
-        scratch.rejected(),
-        SeedError::Unregistered("discovery/no-such-property".to_owned())
+        seed::check(&seed),
+        Err(SeedError::Unregistered(
+            "discovery/no-such-property".to_owned()
+        ))
     );
-    let scratch = Scratch::copy(
-        "discovery-wait-complete",
-        replace("expect = \"holds\"", "expect = \"maybe\""),
-    );
-    assert!(matches!(scratch.rejected(), SeedError::Expect { .. }));
-    let scratch = Scratch::copy("discovery-wait-complete", |sidecar| {
-        format!(
-            "{sidecar}\n[[witness]]\nproperty = \"discovery/wait-complete-wakes\"\n\
-             expect = \"violated\"\n"
-        )
-    });
+    let property = good().witness[0].property.clone();
+    let seed = good().witness(&property, Expect::Applicable);
     assert_eq!(
-        scratch.rejected(),
-        SeedError::DuplicateWitness("discovery/wait-complete-wakes".to_owned())
+        seed::check(&seed),
+        Err(SeedError::DuplicateWitness(property))
     );
-    let scratch = Scratch::copy(
-        "discovery-wait-complete",
-        replace(
-            "source = \"crates/zakura-sim/tests/witness.rs\"",
-            "source = \" \"",
-        ),
-    );
-    assert_eq!(scratch.rejected(), SeedError::NoSource);
+    let mut seed = good();
+    seed.source = " ".to_owned();
+    assert_eq!(seed::check(&seed), Err(SeedError::NoSource));
 }
 
-/// The committed stale-beside-current seed as a `plan` seed: its Plan bytes
-/// alone, with `prefix` as the given sidecar text.
-fn plan_seed(prefix: &str) -> Scratch {
-    let scratch = Scratch {
-        dir: TempDir::new().unwrap(),
-    };
-    let input = fs::read(fixtures().join("block-sync-stale-beside-current.bin")).unwrap();
-    let plan = &input[2..];
-    let sidecar = fs::read_to_string(fixtures().join("block-sync-stale-beside-current.toml"))
-        .unwrap()
-        .replace(&seed::sha256(&input), &seed::sha256(plan))
-        .replacen("source =", &format!("kind = \"plan\"\n{prefix}source ="), 1);
-    scratch.write(plan, Some(&sidecar));
-    scratch
-}
-
-/// A `plan` seed joins its prefix to its Plan bytes. Its prefix must decode
-/// to the recorded scenario, and it can't be left out.
+/// A seed's witnesses fit its set: only a known failure expects a violation,
+/// and a known failure must.
 #[test]
-fn plan_seeds_take_their_scenario_from_the_prefix() {
-    let report = plan_seed("prefix = \"ff06\"\n").load(None);
-    let [admitted] = <[_; 1]>::try_from(report.admitted).expect("the plan seed is admitted");
-    assert_eq!(admitted.sidecar.kind, SeedKind::Plan);
+fn witnesses_fit_the_set() {
+    let mut violated = good();
+    let property = violated.witness.remove(0).property;
+    assert!(violated.witness.is_empty());
+    let violated = violated.witness(&property, Expect::Violated);
+    for set in [SeedSet::Corpus, SeedSet::Slow] {
+        assert_eq!(
+            seed::check(&violated.clone().in_set(set)),
+            Err(SeedError::WrongSet(set))
+        );
+    }
+    assert_eq!(seed::check(&violated.in_set(SeedSet::KnownFailure)), Ok(()));
     assert_eq!(
-        admitted.input,
-        fs::read(fixtures().join("block-sync-stale-beside-current.bin")).unwrap()
-    );
-    // `ff 0c` is reset-mid-flight's tag.
-    assert!(matches!(
-        plan_seed("prefix = \"ff0c\"\n").rejected(),
-        SeedError::Scenario { .. }
-    ));
-    assert_eq!(plan_seed("").rejected(), SeedError::NoPrefix);
-    assert_eq!(
-        plan_seed("prefix = \"ff\"\n").rejected(),
-        SeedError::Prefix {
-            prefix: "ff".to_owned(),
-            scenario_bytes: 2
-        }
-    );
-    let scratch = Scratch::copy(
-        "block-sync-stale-beside-current",
-        replace("source =", "prefix = \"ff06\"\nsource ="),
-    );
-    assert_eq!(scratch.rejected(), SeedError::PrefixOnInput);
-}
-
-/// An optional seed that fails is quarantined with its reason, and a seed
-/// of another harness than the one asked for is only counted. An optional
-/// seed naming no registered harness is quarantined whichever harness is
-/// asked for.
-#[test]
-fn optional_seeds_are_quarantined_and_other_harnesses_counted() {
-    let scratch = Scratch::copy(
-        "discovery-wait-complete",
-        replace("generator = 1", "generator = 7\nrequired = false"),
-    );
-    let report = scratch.load(None);
-    assert!(report.admitted.is_empty() && report.rejected.is_empty());
-    assert_eq!(
-        report.quarantined[0].error,
-        SeedError::Generator {
-            seed: 7,
-            harness: 1
-        }
-    );
-    let report = scratch.load(Some("block-sync/storage"));
-    assert_eq!(report.other_harnesses, 1);
-    assert!(report.quarantined.is_empty());
-    let scratch = Scratch::copy(
-        "discovery-wait-complete",
-        replace(
-            "\"discovery/wait-complete\"",
-            "\"discovery/retired\"\nrequired = false",
-        ),
-    );
-    let report = scratch.load(Some("block-sync/storage"));
-    assert!(report.admitted.is_empty() && report.rejected.is_empty());
-    assert_eq!(report.other_harnesses, 0);
-    assert_eq!(
-        report.quarantined[0].error,
-        SeedError::UnknownHarness("discovery/retired".to_owned())
+        seed::check(&good().in_set(SeedSet::KnownFailure)),
+        Err(SeedError::WrongSet(SeedSet::KnownFailure))
     );
 }

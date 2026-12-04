@@ -1,8 +1,8 @@
 # Zakura peer message regulation: specification
 
 > **Status: first draft.** This specification defines the rules introduced by
-> the [peer message regulation design](../design/peer-message-regulation.md). It covers the 14 native
-> application messages in discovery, header sync, and block sync.
+> the [peer message regulation design](../design/peer-message-regulation.md). It covers the 19 native
+> application messages in discovery, header sync, block sync, and transaction relay.
 
 ## Regulation model
 
@@ -29,6 +29,7 @@ which eligible peers receive service within those bounds.
 | Role | Required bounds |
 | --- | --- |
 | Announcement | Frame and allocation bounds; protocol cadence |
+| Metered announcement | Frame and allocation bounds; a per-connection byte rate |
 | Request | Bounded execution and output capacity; message-specific limits and cadence where declared |
 | Response | Frame and allocation bounds; a receiver-created one-shot, range, or subscription reservation |
 
@@ -199,6 +200,27 @@ unchanged messages MUST count toward cadence.
   validate. Reopening a stream MUST NOT permit unbounded resets of initial-message allowances
   within an admitted connection.
 
+## Byte rate
+
+A metered announcement row is charged by payload bytes in place of a message cadence. Its bucket
+belongs to the connection, as the cadence buckets do, so a session that ends and reopens on the
+same connection finds it as the last session left it. Memory and burst are separate numbers: the
+stream's receive share bounds the bytes held, and a bucket's depth is a count of tokens.
+
+- The sender MUST pay its own bucket for each frame before handing the frame on. Its bucket holds
+  at most the row's opening allowance and starts full.
+- The sender MUST NOT hold more than the row's sender allowance of paid bytes that are not yet
+  written into the stream.
+- The receiver's depth is the opening allowance, plus the sender allowance, plus the stream receive
+  window it granted on that connection. It refills an eighth faster than the sender's rate. Every
+  paid byte not yet read sits in the sender's buffers or in the stream window, which flow control
+  caps, so a conformant sender never empties it.
+- An overrun is a violation. The receiver closes the connection with the cause
+  `ordered_byte_rate_overrun`.
+- A byte-rate row is the only row whose exhaustion closes the connection. A cadence row records
+  and forwards on exhaustion, because buffered arrivals after a stall cannot prove a violation. The
+  receiver depth above counts every byte such a stall can buffer, so an overrun does.
+
 ## Capacity admission
 
 The receiver MUST start response work only when worker capacity and bounded output capacity are
@@ -236,7 +258,7 @@ resume eligible processing. Local capacity exhaustion is not a peer violation.
 
 Discovery MUST carry discriminators `1..=5` in the frame header. It MUST remove the payload
 discriminator used by version 1. The remaining field order and integer encodings stay unchanged.
-`Hello`, `GetPeers`, and `GetServices` share one cadence. A capacity of 42 covers the 15-second
+`Hello`, `GetPeers`, and `GetServices` share a minimum send interval. A capacity of 42 covers the 15-second
 sender interval across a 600-second connection-wide outage, plus the initial message and one more.
 The buffered arrivals after such an outage cannot prove a sender violation, so exhaustion is
 recorded and the message proceeds. The outstanding-request limit, verification slots, and the
@@ -252,39 +274,137 @@ MAX_DISCOVERY_RECORDS        = 32
 MAX_EXCLUDED_NODE_IDS        = 256
 MAX_SERVICE_SUMMARIES        = 8
 MAX_SERVICE_SUMMARY_BYTES    = 256
-NODE_RECORD_MAX              = 648 bytes
+MAX_NODE_KEYS                = 32
+NODE_RECORD_FIELDS_MAX       = 1,637 bytes
+RECORD_SIGNATURE_ROOM        = 7,896 bytes
+NODE_RECORD_BODY_MAX         = 9,533 bytes
+NODE_RECORD_MAX              = 9,601 bytes
 SERVICE_ENVELOPE_MAX         = 294 bytes
 ```
+
+A record body is its fields and then an extension area of TLVs: a `u16` type, a `u16` length and
+a value, all little-endian. `NODE_RECORD_FIELDS_MAX` is the longest key list with the most and
+largest addresses and services. `NODE_RECORD_BODY_MAX` adds `RECORD_SIGNATURE_ROOM` to it, and
+`NODE_RECORD_MAX` adds the 4-byte body length and the 64-byte Ed25519 signature.
+
+A record carries its author's whole key list, so `MAX_NODE_KEYS` sizes the fields. A key list is a
+count byte and 34 bytes per entry (zakura-quic ID-8): 1,089 bytes for 32 entries, where 4 entries
+took 137. The other 548 bytes of `NODE_RECORD_FIELDS_MAX` are unchanged: the protocol range,
+network, chain, sequence, expiry and counts, 8 IPv6 addresses and 8 service ids of 32 bytes. A
+record of a node with the two keys of this release is no longer than before.
+
+`RECORD_SIGNATURE_ROOM` is kept free for a second record signature. It is two extensions, each a
+`u16` type, a `u16` length and a value: a public key and its signature. This release signs a
+record with Ed25519 alone and neither reads nor writes a second signature. The room is reserved
+now because it can't be added later:
+
+A record is signed twice, with Ed25519 and with ML-DSA-65 (zakura-quic ID-7). The ML-DSA-65
+signature and the author's ML-DSA-65 public key are the last two TLVs of the extension area, and
+use 5,269 bytes of `RECORD_SIGNATURE_ROOM`:
+
+```text
+record          = body length (u32) | body | Ed25519 signature (64 bytes)
+body            = fields | extension area
+extension area  = other TLVs | key TLV | signature TLV
+key TLV         = type 0x0001 | length 1,952 | ML-DSA-65 public key
+signature TLV   = type 0x0002 | length 3,309 | ML-DSA-65 signature
+
+Ed25519 signs   "zakura-node-record-v1" | format version (u16) | body
+ML-DSA-65 signs "zakura-node-record-v1" | format version (u16) | fields | other TLVs | key TLV
+                under the FIPS 204 context "Zakura node record ML-DSA-65 v1"
+```
+
+- The key travels in full because a record's key list carries every key but the Ed25519 one as a
+  32-byte fingerprint, and a reader verifies a relayed record without asking its author for
+  anything. The reader checks the key against the list's fingerprint before it uses it.
+- The ML-DSA-65 signature covers everything in the body but itself. The Ed25519 signature covers
+  the whole body, so it also fixes which ML-DSA-65 signature the record carries.
+- The encoding is canonical: the area is whole TLVs, types 1 and 2 each appear exactly once, as
+  the last two and in that order, with exactly these lengths. Nothing follows the signature TLV.
+- A TLV of any other type is the author's to define. A receiver keeps it byte for byte, relays the
+  record unchanged, and checks both signatures over it. Such TLVs may sit in any order before the
+  key TLV and may repeat.
+
+`RECORD_SIGNATURE_ROOM` was sized before a record carried a signature in it, and it can't grow
+later: a receiver MUST refuse a record body above `NODE_RECORD_BODY_MAX`, so a release that needed
+a larger body would have every node of this release drop its records. The size is that of an
+SLH-DSA-128s key and signature (FIPS 205): 32 and 7,856 bytes, 7,896 with the two headers.
+
+| Scheme | Key | Signature | With headers | Fits alone | Fits beside ML-DSA-65 |
+| --- | --- | --- | --- | --- | --- |
+| ML-DSA-65 (FIPS 204), the handshake's level and this release's record signature | 1,952 | 3,309 | 5,269 | yes | - |
+| ML-DSA-87 | 2,592 | 4,627 | 7,227 | yes | no, 12,496 together |
+| SLH-DSA-128s | 32 | 7,856 | 7,896 | yes, sets the size | no, 13,165 together |
+| SLH-DSA-192s, the next smallest SLH-DSA signature | 48 | 16,224 | 16,280 | no | no |
+
+- A record with the largest fields has 2,627 bytes left for other TLVs. A record with shorter
+  fields may use the difference too, because the bound is on the whole body.
+- A second post-quantum key and signature do not fit beside the ML-DSA-65 pair. A release that
+  replaces ML-DSA-65 while nodes of this release still require it needs a larger body, which is a
+  hard break (zakura-quic COMPAT-13).
+
+Any node can fill the extension area of its own records, so every bound that scales with a record
+uses `NODE_RECORD_MAX`, whatever a typical record holds.
+
+What a node accepts and what it sends differ for `Peers`. A node MUST accept a `Peers` up to the
+row's cap, 307,234 bytes. It MUST NOT send one above `SERVED_PEERS_MAX`:
+
+```text
+SERVED_PEERS_MAX             = 67,562 bytes
+```
+
+The budget includes the two-byte count and twelve default signed records of 5,630 bytes each.
+Seven maximum-sized records fit. The responder sends the longest prefix of the sample that fits
+both the request and this byte budget. A discovery-only connection can return that sample in
+one exchange. On shared connections, a requester can ask again after 15 seconds and exclude
+records it has stored.
 
 #### `Hello` — Announcement, discriminator 1
 
 - **Frame**
-  - payload cap = 648 bytes
+  - payload cap = 9,601 bytes
 - **Decode** — [`validate_record_body_bounds`][record-bounds], [`validate_service_id`][service-id]
   - addresses <= 8
   - services <= 8
   - service ID length = 1..=32 ASCII bytes
   - `protocol_min <= protocol_max`
-  - record body <= 580 bytes
+  - key list = 1..=32 entries of a `u16` tag and 32 bytes, tags nonzero and strictly increasing
+  - an Ed25519 entry (tag 1) holds a valid key; an entry with any other tag is kept as it is
+  - record body <= 9,533 bytes, extension area included
   - exact consumption
+  - the extension area is not parsed at decode: it is kept as bytes
 - **Verify** — [`ZakuraNodeRecord::verify`][record-verify], with time-varying import policy split
   from [`validate_record_body_for_import`][record-import]
-  - record signature
+  - the key list has an Ed25519 entry and an ML-DSA-65 entry
+  - Ed25519 signature, by the Ed25519 key in the record's key list
+  - extension area is whole TLVs that end in one key TLV and one signature TLV, in that order,
+    with exact lengths and no other TLV of either type
+  - the key TLV's key has the fingerprint in the key list's ML-DSA-65 entry
+  - ML-DSA-65 signature, by that key
   - network and chain IDs
   - protocol overlap
-  - record author == authenticated peer
+  - record author (the hash of its key list) == authenticated peer
 - **Cadence**
   - capacity = 42
   - refill = 1 message / 7 seconds
   - on_empty = record and forward (exhaustion is not a violation)
 
 The sender MAY send one initial `Hello`. It MUST send later `Hello` messages at least 15 seconds
-apart. A long-lived shared connection MAY carry periodic `Hello` messages, including an unchanged
-signed record. A discovery-only connection can finish after one exchange; this does not impose a
-lifetime limit of one or two messages on shared connections. The handler MUST apply sequence and
+apart. Zakura queues its current signed record once per discovery stream and again when it
+changes. Peer and live-service queries continue at their normal cadence. Receivers still accept
+a repeated valid record. On a discovery-only connection the dialer normally closes after its
+first exchange, once it has processed the received records and written its admitted answers.
+Both ends use one eight-second budget from the start of the discovery-only exchange. The dialer
+waits for its requested peer list, including an empty reply, and closes once its admitted work
+has settled. The listener allows the dialer the remaining time to finish and close.
+Shared connections continue refreshing. The handler MUST apply sequence and
 expiry policy. It need not maintain a separate relevance snapshot. A repeated valid record MUST
 still satisfy initial-exchange progress when the receiver already knows that record.
-Verify MUST run before the discovery book lock. Expiry and sequence checks MUST return `Drop`
+A failed extension, key or ML-DSA-65 check MUST disconnect the sender, as a failed Ed25519
+signature does. The Ed25519 check runs first, as it did when it was the only one. The order
+changes no verdict.
+Verify MUST run before the discovery book lock and off the async runtime, in a blocking task that
+holds one of the node's verification slots. A record identical to the stored one skips it. Expiry and sequence checks MUST return `Drop`
 for obsolete records because clock passage and local record
 state can make an otherwise valid record obsolete. The handler MUST NOT store an address that is
 not globally routable unless local policy allows that address class. A stored record's sequence
@@ -312,7 +432,14 @@ expiry.
 
 The sender MAY send one initial `GetPeers`. It MUST send later requests at least 15 seconds apart
 and wait for the previous response before sending the next request. Configurable refresh intervals
-MUST obey this minimum. The handler MUST bound sampling work independently of discovery-book size.
+MUST obey this minimum. Zakura asks on each new stream. On shared streams it checks every 15 seconds:
+when the ordinary connection target is met and the book has at least two distinct, unconnected
+peers eligible for ordinary dials, it waits 60 seconds between peer queries. The candidate dialer
+checks both thresholds each round, accounting for preferred places, identity moves and route
+admission. A registration change or an assessment two seconds old clears the backoff.
+Otherwise it asks on this refresh.
+Live-service queries keep their 15-second interval.
+The handler MUST bound sampling work independently of discovery-book size.
 It MUST apply `wanted_services` when it samples the discovery book. It MUST sample
 qualifying records at random. It MAY apply the excluded node IDs on a best-effort basis: exclusion
 improves sampling efficiency and does not entitle the sender to enumerate the book. The handler
@@ -321,8 +448,8 @@ MUST send exactly one `Peers` response for every admitted request.
 #### `Peers` — Response, discriminator 3
 
 - **Frame**
-  - absolute payload cap = 20,738 bytes
-  - reservation payload cap = 2 + reserved_limit * 648 bytes
+  - absolute payload cap = 307,234 bytes
+  - reservation payload cap = 2 + reserved_limit * 9,601 bytes
 - **Decode** — [`validate_record_body_bounds`][record-bounds]
   - count = 0..=reserved_limit
   - records <= 32
@@ -334,14 +461,25 @@ MUST send exactly one `Peers` response for every admitted request.
   - consumed by this message
 - **Verify** — the signature and immutable import checks from
   [`ZakuraNodeRecord::verify`][record-verify] for each record, before the discovery book lock
-  - record signature
+  - the key list has an Ed25519 entry and an ML-DSA-65 entry
+  - Ed25519 signature
+  - extension area, key fingerprint and ML-DSA-65 signature, as for `Hello`
   - record body bounds
   - network ID and chain ID
   - structurally valid protocol range
 
-A malformed record, invalid signature, wrong network, or wrong chain MUST disconnect the relaying
-peer. The handler MUST discard an otherwise valid record whose protocol range does not overlap
+A malformed record, an invalid Ed25519 signature, a missing, misplaced or invalid ML-DSA-65 key or
+signature, wrong network, or wrong chain MUST disconnect the relaying peer. A conformant relay
+verified both signatures before it stored the record, so it never sends one that fails either.
+The handler MUST discard an otherwise valid record whose protocol range does not overlap
 local support. A relaying peer can legitimately know nodes with different protocol compatibility.
+The handler MUST likewise discard, and MUST NOT disconnect the relaying peer for, a record whose
+key list is well formed but lacks the Ed25519 entry or the ML-DSA-65 entry (zakura-quic ID-11).
+The handler decides this from the key list alone, before it checks a signature. A relay passes
+on key lists it cannot read, byte for byte, so such a record is never the relay's fault.
+One blocking task verifies a whole `Peers` under one verification slot: at most 32 records of two
+signatures each. Records identical to stored ones skip it. A record that verifies and is then
+discarded is not stored, so it is verified again each time it arrives.
 Expiry MUST remain a handler policy check because a record can expire in transit.
 The handler MUST discard an otherwise valid record when local staleness, expiry,
 address, or storage policy rejects it. The handler MUST NOT store an address that is not globally
@@ -540,6 +678,19 @@ The publisher MUST process updates atomically in stream order. It MUST bound con
 work before yielding to other runnable work. Grant processing MUST NOT allocate an unbounded queue
 of response jobs. Credit authorizes future responses; it does not allocate executing workers.
 The implementation MUST preserve control progress while response output is blocked.
+
+Before its first page, an `Open` walks the initial target's ancestry down to the nearest locator.
+After the subscription reaches its target, its first following page walks again, from the selected
+tip down to the target. A page pays for itself in output bytes, but a walk deeper than its page does
+not. The publisher MAY meter `Open` walks per connection and hold an `Open` until the meter allows
+it. A near-tip `Open` without auxiliary records costs about as much as a small page: its first page
+reaches the initial target within a few headers, and the selected tip is within as many headers
+above the target. The meter SHOULD NOT hold a subscriber that opens a new subscription a few headers
+behind each new tip.
+
+Zakura charges an `Open` one walk token when its first page job starts, and returns it when that
+first page reaches the target within 16 headers, the selected tip is at most 16 headers above the
+target, and the `Open` asks for no auxiliary records.
 
 `Open` MUST carry `1..=13` unique locator hashes. Its acknowledged cursor MUST be the start
 cursor. It MUST add nonzero header and byte credit. The byte credit MUST fit the fixed response
@@ -806,17 +957,23 @@ there.
   - `max_response_bytes` = 1..=33,554,432
   - exact consumption
 - **Cadence**
-  - capacity = 22
-  - refill = 1 message / 15 seconds
+  - capacity = 602
+  - refill = 2 messages/s
   - on_empty = record and forward (exhaustion is not a violation)
 
-The sender MUST send at most one `Status` every 30 seconds, including range corrections. It MAY
-send one immediate `Status` when the connection opens. The handler MUST retain bounded latest-status
-state and SHOULD suppress redundant candidate-selection work without requiring a separate relevance
-snapshot.
+The sender MUST NOT send two `Status` messages less than one second apart. A `Status` that
+announces a new tip, meaning a higher `servable_high`, MAY follow the previous `Status` after one
+second. Any other `Status` MUST wait at least 30 seconds after the previous one. That covers range
+corrections, such as a pruned low end or a lower tip, and a different `tip_hash` at the same
+height, which receivers do not act on. It MAY send one immediate `Status` when the connection
+opens. The handler MUST retain bounded latest-status state and SHOULD suppress redundant
+candidate-selection work without requiring a separate relevance snapshot.
 
-The receiver capacity allows 20 messages buffered over the maximum ten-minute transport outage,
-plus the initial message and one message of jitter. The sender interval remains 30 seconds.
+This is header sync's `Status` cadence, so at any block pace the latest tip may go out within a
+second of the previous `Status`. Heights that arrive closer together share one `Status`, and a full
+outbound queue can delay it. The receiver capacity allows 600 messages buffered over the maximum
+ten-minute transport outage at the one-second interval, plus the initial message and one message
+of jitter. The refill runs at twice the sender rate.
 
 #### `GetBlocks` — Request, discriminator 2
 
@@ -878,7 +1035,10 @@ header hashes expected by live ranges. A block that does not match the next expe
 one live range MUST retire the connection as a local incompatibility, without a peer-fault report or
 penalty. Height-only requests do not commit the publisher to the requester's chain. The receiver
 MUST retain the exchange fences until connection cleanup and requeue unreceived work. Local waits
-for decode or sequencer capacity MUST pause the ending deadline. Crediting local waits MUST NOT
+for decode or sequencer capacity MUST pause the ending deadline. After a range's last body, its
+ending deadline MUST first allow the floor-rate transfer time of the bodies that ready-order output
+can put before the ending: one per other running job, from ranges that still owe a body, at most
+`PEER_EXECUTION - 1` maximum-size bodies. Crediting local waits MUST NOT
 release reservations or excuse a withheld ending while the reader remains active. It SHOULD briefly
 avoid this supplier for the still-wanted unreceived bodies in every live exchange, including across
 reconnects, without delaying other suppliers. Invalid framing, excess response bytes, and invalid
@@ -930,6 +1090,117 @@ A sender can report a smaller count after clamping a request to its available he
 The ending closes the entire original range. The handler MUST requeue every unreceived height in
 that original range, not just the reported count. A retry policy MAY avoid this peer for the
 immediate retry.
+
+### Transaction relay — streams 9 and 10, version 1 (experimental)
+
+`tx-relay` uses capability bit 11 and two stream kinds negotiated together as one session. It is
+off by default. A node runs it only with the v2 stack and the pool core. The source is
+`crates/zakura-network/src/zakura/tx_relay/`, and its contract is the module docs of
+`tx_relay/machine.rs`.
+
+| Stream | Kind | Carries | Frame cap |
+|--------|------|---------|-----------|
+| Data | 9 | `Have` (2) and `Tx` (4) | 2,000,000 bytes plus 4 KiB |
+| State | 10 | `Hello` (1), `GetTxs` (3) and `NotFound` (5) | 4 KiB |
+
+Haves sit behind data in one flow control, so a peer learns of new transactions only as fast as it
+drains bodies. Wants never wait behind uploads. A `GetTxs` is answered on either stream: `Tx` on
+the data stream, `NotFound` on the state stream. The two streams are not ordered with each other,
+so a `Have` may arrive before the peer's `Hello`, and it is accepted.
+
+An exact transaction id is 64 bytes: the mined id, then the authorizing-data digest. A transaction
+before v5 carries 32 bytes of `0xFF` as its digest, as ZIP 239 defines for inventory.
+
+```text
+MAX_TX_BYTES      = 2,000,000 bytes
+MAX_HAVE_ENTRIES   = 1,024
+MAX_SERVES        = 16        requests this node serves at once, sent in its Hello, and the
+                              most it asks of one peer at once
+```
+
+| Message | Stream | Payload | Rule | Breach |
+|---------|--------|---------|------|--------|
+| `Hello` | State | requests served at once (`u16`), largest transaction accepted (`u32`) | First on the state stream, once. Served requests 1 to the table's maximum. Size at most `MAX_TX_BYTES`. | Close rows 4 and 5 |
+| `Have` | Data | 1 to 1,024 entries, each an exact id and the serialized size (`u32`) | Well formed. Within the connection's `Have` byte rate. | Close rows 2 and 3 |
+| `GetTxs` | State | one exact id | Sent only after the receiver's `Hello`. Within the requests that `Hello` serves. No id outstanding twice. The receiver counts a request it serves until it starts writing the `Tx`. One it answers `NotFound` takes no place, since that answer is queued at once. | Close rows 6 to 8 |
+| `Tx` | Data | the requested id, then the body | Answers a request outstanding to that peer, once. Exactly the announced size, at most the requester's limit, hashes to the id, and decodes as one transaction. | Close rows 9 to 12 |
+| `NotFound` | State | the requested id | Answers a request outstanding to that peer | Close row 9 |
+
+The sender serves an id only once it has queued a `Have` carrying it on the data stream. The body
+then follows that `Have` on the same ordered stream, so the peer always reads the `Have` first. It
+answers `NotFound` for an id it never announced to that peer, or one its pool no longer holds. It
+never answers `NotFound`, and never closes a peer, because of its own load: a full queue makes it
+wait.
+
+The receiver judges a `Tx` by its id and length before it decodes the body. It drops a late answer,
+or one from a peer that started cooling, unread and without penalty.
+
+#### Closes
+
+Each way `tx-relay` ends a peer's connection or session has one row and one owner, and the code
+that closes names its row. Failures every ordered stream shares, such as a frame that stops arriving
+partway, follow the [common requirements](#common-requirements) and are not listed. A stall is the
+one breach that ends the session before the connection.
+
+| Row | Breach | Owner | Ends | Recorded cause |
+|-----|--------|-------|------|----------------|
+| 1 | A frame the stream's table rejects: a message type the stream does not carry, reserved flags, or a payload outside its row's sizes or past the frame cap | Transport frame filter | Connection | `ordered_read_rejected` |
+| 2 | `Have` bytes past the connection's byte rate | Transport byte bucket | Connection | `ordered_byte_rate_overrun` |
+| 3 | A payload that does not decode as its message | Session routine | Connection | `tx-relay: malformed frame` |
+| 4 | A second `Hello` in a session | Machine, `HelloTwice` | Connection | `tx-relay: protocol violation` |
+| 5 | A `Hello` outside the table's limits | Machine, `BadHello` | Connection | `tx-relay: protocol violation` |
+| 6 | A `GetTxs` before the peer's `Hello` | Machine, `NoHelloFirst` | Connection | `tx-relay: protocol violation` |
+| 7 | A `GetTxs` for an id this node is still serving the peer | Machine, `RequestedTwice` | Connection | `tx-relay: id requested twice` |
+| 8 | A `GetTxs` past the requests this node's `Hello` serves, counted as the `GetTxs` rule says | Machine, `TooManyRequests` | Connection | `tx-relay: too many requests` |
+| 9 | A `Tx` or `NotFound` that answers no outstanding request | Machine, `Unrequested` | Connection | `tx-relay: protocol violation` |
+| 10 | A `Tx` of another size than announced | Machine, `WrongSize` | Connection | `tx-relay: protocol violation` |
+| 11 | A `Tx` that does not hash to the requested id | Machine, `WrongId` | Connection | `tx-relay: protocol violation` |
+| 12 | A `Tx` body that does not decode as one transaction | Machine, `Undecodable` | Connection | `tx-relay: undecodable transaction` |
+| 13 | A body that earned a ban | Machine, `Ban` | Every session of the supplier | `tx-relay: banned transaction` |
+| 14 | A body that earned a second cooldown | Machine, `RepeatedCooldown` | Every session of the supplier | `tx-relay: repeated cooldown` |
+| 15 | A body that earned a cooldown while the cooldown table is full | Machine, `CooldownsFull` | Every session of the supplier | `tx-relay: cooldown table full` |
+| 16 | A stall: a request left unanswered for a deadline past the one it missed, or a peer that stopped reading until one of this node's writer queues filled or a write passed the transport's write deadline | Machine | The session, and the peer's next sessions are refused for 180 seconds, block sync's no-progress cooldown. The connection, in the session that park lets in afterwards or when the park table is full. | None for the session. `tx-relay: unanswered request` or `tx-relay: peer stopped reading` for the connection. |
+
+Three rules are also stated where they bound without closing. The `Hello` row's cadence records an
+overrun and forwards the frame, so row 4 alone closes a second `Hello`. The `GetTxs` row's
+`max_in_flight` of 16 sizes the stream's budget, and no transport check counts the requests, so
+row 8 alone closes one past it. No response precheck runs on these streams, so the transport admits
+every `Tx` and `NotFound` header, and row 9 alone closes an answer to nothing. A stall is not a
+charge.
+
+- **Cadence**
+  - `Hello`: capacity = 3, refill = 1 message / 300 seconds
+  - on_empty = record and forward (exhaustion is not a violation)
+- **Byte rate**
+  - `Have`: 256,000 payload bytes a second, an opening allowance of 544,000 bytes (8,000
+    entries) and a sender allowance of 512 KiB, all provisional. The receiver's depth adds the
+    stream receive window this node granted on the connection.
+  - The sender sends new ids at once and folds new ones into the frame it holds only while it
+    waits for the rate, so it batches only under load. It keeps one `Have` unwritten at most,
+    about 70 KB, which with 64 KiB of write-ahead keeps it within the allowance.
+  - on_empty = close the connection (`ordered_byte_rate_overrun`), row 2
+- **Capacity**
+  - requester: ids requested or awaiting a verdict per peer within a window that starts at 5,
+    grows by one on each admitted body while full, up to what the peer's `Hello` serves, and
+    halves when requests miss their deadlines. A `NotFound` for a fetch that still holds its
+    reservation, or any verdict but an admission, takes one off a window above 5, so each slot a
+    peer holds above 5 costs an admitted body. Its requests also stay within 10,000,000 announced
+    bytes, five of the largest, so a deadline never stretches past what 5 requests allow. Then
+    the node-wide 500 undecided transactions the pool core holds
+  - requester's pending ids: at most 8,000 per session. Past 256 in a session, an id is taken
+    while sessions hold fewer than 64,000 pending records, or, if no session holds it yet, fewer
+    than 128,000, all provisional. A record counts until its session drops it. Ids a session
+    keeps before its `Hello` or the go count only against its own 8,000. The rest is dropped,
+    never a violation
+  - receiver: at most the requests its `Hello` serves, and one more closes, as row 8 says. Each
+    request waits on its data writer as an id, and the writer builds the body from the pool as it
+    is when it reaches it, so the data stream's output share bounds the bytes queued to the peer,
+    plus one body being built.
+  - per-connection receive and output shares: 4 MiB for the data stream and 64 KiB for the state
+    stream, both provisional
+
+`tx-relay` is the only path that moves transactions between Zakura peers. A session counts as
+live once `tx-relay` holds a view of the pool, and stops when the session ends or the pool stops.
 
 ### Block sync successor (planned)
 

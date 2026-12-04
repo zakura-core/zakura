@@ -22,6 +22,11 @@
 //! labelled by the same models and by the content labeller, and the node's
 //! evidence judges each at the reader stage that decides it ([`stage`]).
 //!
+//! A peer with a [`DiscoveryScript`] runs it on a negotiated discovery
+//! stream (disc-2.2, [`discovery`]). Its frames there are labelled by
+//! discovery's role models and logged as on a header stream, and the frames
+//! it reads as `PeerReceived`s, with no `NodeFrame`.
+//!
 //! Actions follow M4's `Control` pattern. [`PeerControl`] offers a peer's
 //! next action as `peer:<name>:<action>` only while the peer is settled and
 //! idle, so the `Plan` picks when it happens, `execute` only queues it, and
@@ -31,20 +36,25 @@
 pub mod adapter;
 pub mod adversary;
 mod content;
+pub mod discovery;
 mod evidence;
-pub(crate) mod handshake;
+pub mod handshake;
 pub mod honest;
 pub mod limit;
 mod stage;
+pub mod tx_relay;
 
 use std::{
-    cell::Cell,
-    collections::BTreeMap,
+    cell::{Cell, RefCell},
+    collections::{BTreeMap, BTreeSet},
     future::Future,
     net::{Ipv4Addr, SocketAddr},
     pin::Pin,
     rc::Rc,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex, PoisonError,
+    },
     time::Duration,
 };
 
@@ -52,8 +62,8 @@ use serde::{Deserialize, Serialize};
 use zakura_network::zakura::{
     v9::{Cursor, Headers, Message, Operation, RegtestMessage},
     wire_codec::{decode_frame, encode_frame},
-    Frame, P2P_V2_ALPN, ZAKURA_CAP_HEADER_SYNC, ZAKURA_HEADER_SYNC_STREAM_VERSION,
-    ZAKURA_STREAM_HEADER_SYNC,
+    DiscoveryMessage, Frame, Stream, P2P_V2_ALPN, ZAKURA_CAP_DISCOVERY, ZAKURA_CAP_HEADER_SYNC,
+    ZAKURA_HEADER_SYNC_STREAM_VERSION, ZAKURA_STREAM_HEADER_SYNC,
 };
 use zakura_quic::{
     sim::{SeededInputs, SimNet},
@@ -66,22 +76,26 @@ use zakura_rt::{
 };
 use zakura_scheduler::SimInstant;
 
-pub(crate) use self::evidence::{PeerRecord, PeerRecords, RecordBody};
+use self::evidence::PeerFeed;
+pub(crate) use self::evidence::{PeerRecord, PeerRecords, RecordBody, Remote, SharedIds};
 use self::{
     adversary::{Act, Adversary, AdversarySpec},
     content::ContentLabeller,
+    discovery::{DiscoveryAct, DiscoveryPeer, DiscoveryScript, Request},
     evidence::WireEvidence,
     handshake::{Echo, Local},
     honest::{Honest, HonestChain, HonestSpec},
     limit::{RateLimit, ADVERSARY_RATE},
 };
 use crate::{
+    evidence::{Checkpoint, EvidenceId, EvidenceKind, LiveEvidence},
     model::{
         CadenceModel, Charge, FrameHeader, FrameModel, Label, Labels, ReaderEnd, SubscriptionModel,
     },
+    net::WireOrder,
     observe::{PeerCredit, StreamId},
     table::rule_row,
-    ActionSource, Boundary, Identity, ObservationLog,
+    ActionSource, Boundary, Identity, ObservationLog, Sim,
 };
 
 /// The node's address on the run's network.
@@ -95,6 +109,12 @@ const REDIAL_SETTLE: Duration = Duration::from_secs(10);
 
 /// How long an [`PeerAction::Open`] waits for the node to refuse the stream.
 const REFUSAL_WAIT: Duration = Duration::from_secs(10);
+
+/// How long a dialing peer whose control handshake failed waits for the
+/// node's connection close to land before it reads the close's code. The
+/// refusal can end the peer's control-stream read before the peer's
+/// endpoint takes the close, which a later datagram carries.
+const CLOSE_WAIT: Duration = Duration::from_secs(1);
 
 /// The address peer `index` binds for its `dial`-th connection, from 0:
 /// `10.<index + 1>.0.<dial + 1>:4000`. A listening peer binds its first.
@@ -113,14 +133,42 @@ pub fn peer_addr(index: usize, dial: usize) -> SocketAddr {
     SocketAddr::from((Ipv4Addr::new(10, octet(index), 0, octet(dial)), 4000))
 }
 
-/// The peer that binds `addr`, by index, if [`peer_addr`] gives it.
+/// The globally routable address a [`PeerSpec::public`] peer `index` binds
+/// for its `dial`-th connection: `11.<index + 1>.0.<dial + 1>:4000`.
+/// Production's discovery dials and samples a record only if each of its
+/// addresses is globally routable, which [`peer_addr`]'s RFC 1918 range
+/// isn't (#2267).
+///
+/// # Panics
+///
+/// If `index` or `dial` is past 253, which no scenario reaches.
+pub fn public_peer_addr(index: usize, dial: usize) -> SocketAddr {
+    let SocketAddr::V4(private) = peer_addr(index, dial) else {
+        unreachable!("peer_addr gives IPv4 addresses")
+    };
+    let [_, index, zero, dial] = private.ip().octets();
+    SocketAddr::from((Ipv4Addr::new(PUBLIC_OCTET, index, zero, dial), 4000))
+}
+
+/// The first octet of [`public_peer_addr`]'s range.
+const PUBLIC_OCTET: u8 = 11;
+
+/// The peer that binds `addr`, by index, if [`peer_addr`] or
+/// [`public_peer_addr`] gives it.
 pub fn peer_of(addr: SocketAddr) -> Option<usize> {
+    if addr.port() >= 4001 {
+        return Some(usize::from((addr.port() - 4001) % 256));
+    }
     let SocketAddr::V4(v4) = addr else {
         return None;
     };
-    let [ten, index, zero, dial] = v4.ip().octets();
+    let [first, index, zero, dial] = v4.ip().octets();
     let given = |octet: u8| (1..255).contains(&octet);
-    (ten == 10 && zero == 0 && given(index) && given(dial) && v4.port() == 4000)
+    ((first == 10 || first == PUBLIC_OCTET)
+        && zero == 0
+        && given(index)
+        && given(dial)
+        && v4.port() == 4000)
         .then(|| usize::from(index - 1))
 }
 
@@ -159,6 +207,9 @@ pub struct PeerSpec {
     /// Whether, as the responder, it echoes the node's nonce wrongly.
     #[serde(default)]
     pub bad_nonce_echo: bool,
+    /// Per-connection control, prelude, address and timing inputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handshake: Option<handshake::options::HandshakeSpec>,
     /// Its actions, in order.
     #[serde(default)]
     pub script: Vec<PeerAction>,
@@ -177,19 +228,85 @@ pub struct PeerSpec {
     /// serialized scenario when false, so saved ones keep their form.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub invalid_tip: bool,
+    /// If set, it runs this script on the discovery stream its handshake
+    /// negotiates. Left out of a serialized scenario when unset, so saved
+    /// ones keep their form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovery: Option<DiscoveryScript>,
+    /// Whether a discovery act that isn't ready within [`STALE_ACT_WAIT`]
+    /// of becoming the script's next action is offered anyway, and skipped
+    /// once picked if it still isn't ready, as is one whose precondition
+    /// ended after its offer or that its state can't build. A skip logs
+    /// `ActSkipped` on the discovery stream. An act whose frame the models
+    /// label otherwise than the act's own label still sends, with the
+    /// models' labels. The script also ends with its connection, unless a
+    /// `Redial` comes next. Without it, such an act stalls the script or
+    /// fails the run, as does any step after a close but a `Redial`. A
+    /// composed script sets it, since its acts aren't tuned to their
+    /// scenario. Left out of a serialized scenario when false, so saved
+    /// ones keep their form.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_stale_acts: bool,
+    /// Whether the peer spams: as a dialer it dials again after any close
+    /// while its script has steps left, so it keeps going after the node
+    /// refuses it, and a discovery scenario runs its actions as fast as the
+    /// schedule lets them, with no [`ADVERSARY_RATE`] limit and no
+    /// `BoundedAdversary` declared. Left out of a serialized scenario when
+    /// false, so saved ones keep their form.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spams: bool,
+    /// Whether the peer binds [`public_peer_addr`] in place of
+    /// [`peer_addr`], and its discovery `Hello` record names that address.
+    /// A discovery node then dials and samples its record. Left out of a
+    /// serialized scenario when false, so saved ones keep their form.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub public: bool,
 }
 
+/// How long a discovery act may wait to become ready before a peer with
+/// [`PeerSpec::skip_stale_acts`] offers it anyway.
+pub const STALE_ACT_WAIT: Duration = Duration::from_secs(1);
+
 impl PeerSpec {
+    /// The endpoint address, with a distinct port when peers share an IP.
+    /// Mapped IPv4 aliases bind the IPv4 socket that production dialing selects.
+    pub fn address(&self, index: usize, dial: usize) -> SocketAddr {
+        match self.handshake.as_ref().and_then(|spec| spec.bind_ip) {
+            Some(ip) => SocketAddr::new(
+                ip.to_canonical(),
+                u16::try_from(4001 + index + 256 * dial)
+                    .expect("a handshake scenario has bounded peers and retries"),
+            ),
+            None => self.listen_addr(index, dial),
+        }
+    }
+
+    /// The address peer `index` listens on for its `dial`-th connection
+    /// and names in its discovery `Hello` record: [`public_peer_addr`] if
+    /// it's [`public`](Self::public), else [`peer_addr`].
+    pub fn listen_addr(&self, index: usize, dial: usize) -> SocketAddr {
+        if self.public {
+            public_peer_addr(index, dial)
+        } else {
+            peer_addr(index, dial)
+        }
+    }
+
     /// A peer that dials and offers header sync alone.
     pub fn dialing() -> Self {
         PeerSpec {
             dialer: Dialer::Peer,
             capabilities: ZAKURA_CAP_HEADER_SYNC,
             bad_nonce_echo: false,
+            handshake: None,
             script: Vec::new(),
             honest: None,
             adversary: None,
             invalid_tip: false,
+            discovery: None,
+            skip_stale_acts: false,
+            spams: false,
+            public: false,
         }
     }
 
@@ -201,6 +318,14 @@ impl PeerSpec {
         }
     }
 
+    /// True if the peer's script holds a discovery act, so it's an
+    /// adversary on its discovery stream.
+    pub fn discovers_adversarially(&self) -> bool {
+        self.script
+            .iter()
+            .any(|action| matches!(action, PeerAction::Discover { .. }))
+    }
+
     /// True if the peer is `HonestPeer`: it runs the honest script on a
     /// valid chain, takes no adversarial act, echoes the node's nonce rightly, and opens no
     /// stream outside the honest script.
@@ -209,10 +334,15 @@ impl PeerSpec {
             && self.adversary.is_none()
             && !self.invalid_tip
             && !self.bad_nonce_echo
+            && self.handshake.as_ref().is_none_or(|spec| {
+                spec.control == handshake::options::ControlFault::None
+                    && spec.prelude == handshake::options::PreludeFault::None
+                    && spec.abandon_after.is_none()
+            })
             && !self
                 .script
                 .iter()
-                .any(|action| matches!(action, PeerAction::Open { .. }))
+                .any(|action| matches!(action, PeerAction::Open { .. } | PeerAction::Offer { .. }))
     }
 }
 
@@ -228,6 +358,15 @@ pub enum PeerAction {
         kind: u16,
         /// The stream version.
         version: u16,
+    },
+    /// Offers one member of a multi-stream session and waits for refusal or expiry.
+    Offer {
+        /// The stream kind.
+        kind: u16,
+        /// The stream version.
+        version: u16,
+        /// The generation identifier shared by the layout's members.
+        wire_id: u64,
     },
     /// Finishes the peer's side of its header stream. As the responder it
     /// then waits for the node to open the next one.
@@ -249,6 +388,17 @@ pub enum PeerAction {
         /// The act.
         act: Act,
     },
+    /// Sends `request` on the peer's discovery stream.
+    Ask {
+        /// The request.
+        request: Request,
+    },
+    /// A discovery act on the peer's discovery stream, offered once the
+    /// stream holds the state it needs.
+    Discover {
+        /// The act.
+        act: DiscoveryAct,
+    },
 }
 
 impl PeerAction {
@@ -256,12 +406,15 @@ impl PeerAction {
     pub fn name(self) -> &'static str {
         match self {
             PeerAction::Open { .. } => "open",
+            PeerAction::Offer { .. } => "offer",
             PeerAction::FinishHeader => "finish-header",
             PeerAction::Close => "close",
             PeerAction::Disconnect => "disconnect",
             PeerAction::Redial => "redial",
             PeerAction::Grant => "grant",
             PeerAction::Act { act } => act.name(),
+            PeerAction::Ask { request } => request.name(),
+            PeerAction::Discover { act } => act.name(),
         }
     }
 }
@@ -277,7 +430,7 @@ pub struct PeerFailure(Arc<Mutex<Option<String>>>);
 impl PeerFailure {
     /// Records `why`, unless a failure is already recorded. The lock is
     /// never held across another call.
-    fn record(&self, why: String) {
+    pub(crate) fn record(&self, why: String) {
         self.0
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -361,34 +514,104 @@ impl Slot {
 
 /// Offers each peer's next scripted action, as `peer:<name>:<action>`,
 /// while that peer is ready for it.
+///
+/// It's the peers' evidence source too: what [`WireEvidence`] logs
+/// from their records is checked through a checkpoint, as the taps' events
+/// are, so a record the run never placed, or a placed observation that
+/// didn't reach the run's log, fails the run.
 pub struct PeerControl {
     slots: Vec<Slot>,
+    /// Whether it logged the scripts' acts yet.
+    acts_logged: bool,
     failure: PeerFailure,
     /// What the peers' tasks recorded, until the identity map places it.
     records: PeerRecords,
     evidence: WireEvidence,
+    /// The peers' records as the checkpoint reads them live.
+    feed: Arc<PeerFeed>,
+    /// Where it records what it delivered at each observation.
+    checkpoint: Checkpoint,
+    /// Binds it to the run that holds its checkpoint.
+    id: EvidenceId,
 }
 
 impl PeerControl {
-    /// No peers yet. Failures land in `failure`, and the peers' tasks
-    /// record into `records`.
-    pub(crate) fn new(failure: PeerFailure, records: PeerRecords) -> Self {
+    /// No peers yet, for the node named `node` on `sim`, which holds its
+    /// checkpoint from now on. Failures land in `failure`, the peers' tasks
+    /// record into `records`, and the transport tap hands over each
+    /// connection's shared ID in `shared_ids`.
+    ///
+    /// # Panics
+    ///
+    /// If `sim` already holds a peer checkpoint: a run's peers share one.
+    pub(crate) fn new(
+        sim: &mut Sim,
+        node: &str,
+        failure: PeerFailure,
+        records: PeerRecords,
+        shared_ids: SharedIds,
+    ) -> Self {
+        // `Checkpoint` reads every publisher through an `Arc`'s `Weak`, and
+        // the run holds this one on its own thread.
+        #[allow(clippy::arc_with_non_send_sync)]
+        let feed = Arc::new(PeerFeed::new(records.clone()));
+        let live: std::sync::Weak<dyn LiveEvidence> = Arc::<PeerFeed>::downgrade(&feed);
+        let checkpoint = Checkpoint::new(
+            EvidenceKind::Peer {
+                node: node.to_owned(),
+            },
+            live,
+        );
+        let id = sim.register(checkpoint.clone());
+        assert_eq!(id.index, 0, "a run's peers share one evidence source");
         PeerControl {
             slots: Vec::new(),
+            acts_logged: false,
             failure,
             records,
-            evidence: WireEvidence::default(),
+            evidence: WireEvidence::new(shared_ids),
+            feed,
+            checkpoint,
+            id,
         }
     }
 
+    /// Also logs the peers' frames on `stream`, discovery's, which the
+    /// evidence judges none of.
+    pub(crate) fn with_discovery(mut self, stream: &Stream) -> Self {
+        let evidence = std::mem::take(&mut self.evidence);
+        self.evidence = evidence.with_discovery(StreamId {
+            kind: stream.kind,
+            version: stream.version,
+        });
+        self
+    }
+
+    /// Also logs the peers' frames on tx-relay's `streams`, which the
+    /// evidence judges at their label's stage.
+    pub(crate) fn with_tx_relay(mut self, streams: &[Stream]) -> Self {
+        let evidence = std::mem::take(&mut self.evidence);
+        self.evidence = evidence.with_tx_relay(
+            streams
+                .iter()
+                .map(|stream| StreamId {
+                    kind: stream.kind,
+                    version: stream.version,
+                })
+                .collect(),
+        );
+        self
+    }
+
     /// Adds peer `name`'s script, limited to [`ADVERSARY_RATE`] actions
-    /// per virtual second if it's an `adversary`. Returns the readiness its
-    /// task keeps, and the receiver it takes actions from, which holds one.
+    /// per virtual second if `limited`, as an adversary that doesn't spam
+    /// is. Returns the readiness its task keeps, and the receiver it takes
+    /// actions from, which holds one.
     pub(crate) fn add(
         &mut self,
         name: &str,
         script: Vec<PeerAction>,
-        adversary: bool,
+        limited: bool,
     ) -> (Readiness, mpsc::Receiver<PeerAction>) {
         let (to_task, commands) = mpsc::channel(1);
         let readiness = Readiness::default();
@@ -398,7 +621,7 @@ impl PeerControl {
             next: 0,
             readiness: readiness.clone(),
             to_task,
-            limit: adversary.then(|| RateLimit::new(ADVERSARY_RATE)),
+            limit: limited.then(|| RateLimit::new(ADVERSARY_RATE)),
         });
         (readiness, commands)
     }
@@ -448,12 +671,62 @@ impl ActionSource for PeerControl {
     /// that stopped its peer is logged with its `NodeFrame` first. This
     /// source is added after the transport tap, so the identity rows it
     /// reads are logged first.
+    ///
+    /// What it logged and every record seen so far go to its checkpoint,
+    /// which the run checks against its own log.
     fn observe(&mut self, log: &mut ObservationLog) -> Result<(), String> {
+        // Only the run holding the checkpoint checks what this delivers.
+        if log.run() != self.id.run {
+            return Err("ForeignRun: peer evidence registered with another run".to_owned());
+        }
+        if !std::mem::replace(&mut self.acts_logged, true) {
+            let acts: Vec<String> = self
+                .slots
+                .iter()
+                .flat_map(|slot| &slot.script)
+                .filter_map(|action| match action {
+                    PeerAction::Act { act } => Some(act.name().to_owned()),
+                    _ => None,
+                })
+                .collect();
+            if !acts.is_empty() {
+                log.push(crate::Observation::ActsScripted { acts });
+            }
+        }
+        let queued = self.records.borrow().len();
         let observed = self.evidence.observe(&self.records, log);
+        // `WireEvidence::observe` only takes records off the queue, and a
+        // usize always fits in a u64 on supported targets.
+        let taken = queued.saturating_sub(self.records.borrow().len()) as u64;
+        self.feed.took(taken, self.evidence.withheld());
+        // The run checks its own log against what the evidence says it
+        // logged, as it does a tap's.
+        if let Ok(delivered) = &observed {
+            self.checkpoint
+                .record(log.step(), delivered, self.feed.last_seq());
+        }
         if let Some(failure) = self.failure.get() {
             return Err(format!("PeerActionFailed: {failure}"));
         }
-        observed
+        observed.map(drop)
+    }
+
+    /// Nothing: it finishes no submitted work.
+    fn recovery(&self, _now: SimInstant, _out: &mut crate::RecoveryOffer) {}
+
+    /// Nothing: it has no holds.
+    fn enter_drain(&mut self, _log: &mut ObservationLog) {}
+
+    /// None: it holds no submitted work.
+    fn holds_work(&self) -> Option<String> {
+        None
+    }
+}
+
+impl Drop for PeerControl {
+    /// Fails a run that's still live, since later records go unplaced.
+    fn drop(&mut self) {
+        self.checkpoint.dropped();
     }
 }
 
@@ -478,10 +751,22 @@ pub(crate) struct PeerTask {
     pub(crate) chain: Option<Arc<HonestChain>>,
     /// Where it records its frames.
     pub(crate) records: PeerRecords,
+    /// The run's wire-event stamps, which its readers take as each read
+    /// finishes and it takes as each write does.
+    pub(crate) order: WireOrder,
+    /// The peers that closed their own connection, by index, which this one
+    /// joins when it takes a scripted close.
+    pub(crate) closed: PeerCloses,
     /// How many scripted actions it has taken, so its next is
     /// `spec.script[taken]`.
     pub(crate) taken: usize,
 }
+
+/// The peers that closed their own connection with a scripted
+/// [`PeerAction::Close`] or [`PeerAction::Disconnect`], by index. Shared by
+/// the peers' tasks and the harness, which reads it as the environment's
+/// end of a peer's membership.
+pub(crate) type PeerCloses = Rc<RefCell<BTreeSet<usize>>>;
 
 /// How a connection's service ended.
 enum Ended {
@@ -493,11 +778,21 @@ enum Ended {
 
 /// What a stream task tells its peer.
 enum StreamEvent {
+    /// The node reset a stream, including one it refused before session installation.
+    Reset { id: u64, code: u64 },
     /// The node opened a header stream: the peer's half to write on.
     Header { id: u64, send: SendStream },
-    /// A whole frame from the node arrived on header stream `id`, read at
-    /// `at` since the run's start.
-    Frame { id: u64, frame: Frame, at: Duration },
+    /// The node opened a discovery stream: the peer's half to write on.
+    Discovery { id: u64, send: SendStream },
+    /// A whole frame from the node arrived on header or discovery stream
+    /// `id`, read at `at` since the run's start, with the [`WireOrder`]
+    /// stamp its read took.
+    Frame {
+        id: u64,
+        frame: Frame,
+        at: Duration,
+        order: u64,
+    },
 }
 
 /// The bytes of a plain `Headers` page's fixed fields: the subscription ID,
@@ -599,15 +894,20 @@ impl Crafted {
 
     /// The header and payload bytes, as written.
     fn bytes(&self) -> Vec<u8> {
-        // Crafted lengths stay far below 4 GiB.
-        let len = u32::try_from(self.header.payload_len).expect("a crafted payload fits u32");
-        let mut bytes = Vec::with_capacity(8 + self.payload.len());
-        bytes.extend(self.header.message_type.to_le_bytes());
-        bytes.extend(self.header.flags.to_le_bytes());
-        bytes.extend(len.to_le_bytes());
-        bytes.extend(&self.payload);
-        bytes
+        frame_bytes(&self.header, &self.payload)
     }
+}
+
+/// `header`'s 8 bytes, then `payload`, as a peer writes them.
+pub(crate) fn frame_bytes(header: &FrameHeader, payload: &[u8]) -> Vec<u8> {
+    // Written lengths stay far below 4 GiB.
+    let len = u32::try_from(header.payload_len).expect("a written payload fits u32");
+    let mut bytes = Vec::with_capacity(8 + payload.len());
+    bytes.extend(header.message_type.to_le_bytes());
+    bytes.extend(header.flags.to_le_bytes());
+    bytes.extend(len.to_le_bytes());
+    bytes.extend(payload);
+    bytes
 }
 
 /// One header stream's role models, which label each frame a peer sends
@@ -772,6 +1072,7 @@ impl StreamModels {
                 // A frame's declared length is under 4 GiB.
                 payload: header.payload_len as u64,
                 prepares,
+                asks: None,
             }],
         }
     }
@@ -938,42 +1239,66 @@ fn credit(message: &RegtestMessage) -> Option<PeerCredit> {
     }
 }
 
-/// The header stream a peer writes on.
+/// A header or discovery stream a peer writes on.
 struct HeaderStream {
     id: u64,
     send: SendStream,
 }
 
 /// One socket at `addr`, with room for the streams a scenario opens.
-fn bind_config(addr: SocketAddr) -> QuicBindConfig {
+pub(crate) fn bind_config(addr: SocketAddr) -> QuicBindConfig {
     QuicBindConfig {
         addrs: vec![addr],
         max_bidi_streams: 16,
         max_connections: 16,
         dial_reserve: 0,
+        max_inbound_connections: None,
         max_closing_connections: 16,
     }
 }
 
 /// Hands each connection the node opens to the peer's task, and holds it
-/// until it closes.
-struct Forward(mpsc::Sender<Conn>);
+/// until it closes. It holds one at a time.
+struct Forward {
+    alpn: Vec<u8>,
+    to_task: mpsc::Sender<Conn>,
+    /// Connections handed over and not closed yet.
+    live: Arc<AtomicUsize>,
+}
+
+/// Counts one live connection of a [`Forward`] until dropped.
+struct Live(Arc<AtomicUsize>);
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 impl Acceptor for Forward {
-    /// Accepts every attempt.
-    fn admit(&self, _: &IncomingInfo) -> Admit {
+    /// Accepts an attempt while no other is in its handshake or live, and
+    /// refuses it otherwise. So the connections the node opens reach the
+    /// peer's task one after another, since it serves one at a time.
+    fn admit(&self, incoming: &IncomingInfo) -> Admit {
+        if incoming.pending_total > 0 || self.live.load(Ordering::SeqCst) > 0 {
+            return Admit::Refuse;
+        }
         Admit::Accept
     }
 
-    /// Zakura's ALPN.
+    /// The scripted peer's configured ALPN.
     fn alpns(&self) -> Vec<Vec<u8>> {
-        vec![P2P_V2_ALPN.to_vec()]
+        vec![self.alpn.clone()]
     }
 
-    /// Forwards the connection, then holds it until it closes.
+    /// Counts the connection live before the endpoint drops its pending
+    /// handshake, forwards it, then holds it until it closes.
     fn handle(&self, conn: Conn) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-        let forward = self.0.clone();
+        let forward = self.to_task.clone();
+        self.live.fetch_add(1, Ordering::SeqCst);
+        let live = Live(self.live.clone());
         Box::pin(async move {
+            let _live = live;
             if forward.send(conn.clone()).await.is_ok() {
                 conn.closed().await;
             }
@@ -981,14 +1306,29 @@ impl Acceptor for Forward {
     }
 }
 
-/// Reads frames from the node on header stream `id` until it ends, and
-/// forwards each whole one. Every read is drained, so the node's writer
-/// never stalls on this peer.
-async fn read_frames(id: u64, mut recv: RecvStream, events: mpsc::UnboundedSender<StreamEvent>) {
-    let cap = usize::try_from(RegtestMessage::LAYOUT[0].frame_cap).unwrap_or(usize::MAX);
+/// Reads frames of at most `cap` bytes from the node on stream `id` until
+/// it ends, and forwards each whole one with the `order` stamp its read
+/// took. Every read is drained, so the node's writer never stalls on this
+/// peer.
+async fn read_frames(
+    id: u64,
+    mut recv: RecvStream,
+    cap: u32,
+    events: mpsc::UnboundedSender<StreamEvent>,
+    order: WireOrder,
+) {
+    let cap = usize::try_from(cap).unwrap_or(usize::MAX);
     loop {
         let mut header = [0; 8];
-        if recv.read_exact(&mut header).await.is_err() {
+        if let Err(error) = recv.read_exact(&mut header).await {
+            if let zakura_quic::ReadExactError::ReadError(zakura_quic::ReadError::Reset(code)) =
+                error
+            {
+                let _ = events.send(StreamEvent::Reset {
+                    id,
+                    code: code.into_inner(),
+                });
+            }
             return;
         }
         let len = usize::try_from(u32::from_le_bytes([
@@ -1012,28 +1352,52 @@ async fn read_frames(id: u64, mut recv: RecvStream, events: mpsc::UnboundedSende
         let at = zakura_scheduler::hooks::now()
             .expect("a peer reads inside a run")
             .since_start();
-        if events.send(StreamEvent::Frame { id, frame, at }).is_err() {
+        let order = order.next();
+        if events
+            .send(StreamEvent::Frame {
+                id,
+                frame,
+                at,
+                order,
+            })
+            .is_err()
+        {
             return;
         }
     }
 }
 
 /// Serves one stream the node opened on peer `name`'s connection: a header
-/// stream goes to the peer and is read, and any other is held and drained
-/// until it ends. A header stream at a version the peer doesn't speak fails
-/// the run through `failure` instead, since the node only opens the version
-/// it negotiated.
+/// stream goes to the peer and is read, and so does a `discovery` stream,
+/// if the peer runs a discovery script. Any other is held and drained until it ends. A header or
+/// discovery stream at a version the peer doesn't speak fails the run
+/// through `failure` instead, since the node only opens the version it
+/// negotiated.
 async fn serve_stream(
     send: SendStream,
     mut recv: RecvStream,
     events: mpsc::UnboundedSender<StreamEvent>,
+    discovery: Option<Stream>,
     name: String,
     failure: PeerFailure,
+    order: WireOrder,
 ) {
     let Ok(prelude) = handshake::read_prelude(&mut recv).await else {
         return;
     };
-    if prelude.stream_kind == ZAKURA_STREAM_HEADER_SYNC {
+    if let Some(stream) = discovery.filter(|stream| prelude.stream_kind == stream.kind) {
+        let id = recv.id();
+        if prelude.stream_version != stream.version {
+            failure.record(format!(
+                "{name}: the node opened discovery stream {id} at version {}, not {}",
+                prelude.stream_version, stream.version
+            ));
+            return;
+        }
+        if events.send(StreamEvent::Discovery { id, send }).is_ok() {
+            read_frames(id, recv, stream.frame_cap, events, order).await;
+        }
+    } else if prelude.stream_kind == ZAKURA_STREAM_HEADER_SYNC {
         let id = recv.id();
         if prelude.stream_version != ZAKURA_HEADER_SYNC_STREAM_VERSION {
             failure.record(format!(
@@ -1044,7 +1408,7 @@ async fn serve_stream(
             return;
         }
         if events.send(StreamEvent::Header { id, send }).is_ok() {
-            read_frames(id, recv, events).await;
+            read_frames(id, recv, RegtestMessage::LAYOUT[0].frame_cap, events, order).await;
         }
     } else {
         let _held = send;
@@ -1053,23 +1417,35 @@ async fn serve_stream(
 }
 
 /// Accepts every stream the node opens on peer `name`'s `conn`, each in its
-/// own task, with failures going to `failure`.
+/// own task, with failures going to `failure`. A `discovery` stream goes to
+/// the peer as [`serve_stream`] says.
 async fn accept_streams(
     conn: Conn,
     events: mpsc::UnboundedSender<StreamEvent>,
+    discovery: Option<Stream>,
     name: String,
     failure: PeerFailure,
+    order: WireOrder,
 ) {
     while let Ok((send, recv)) = conn.accept_bi().await {
-        let stream = serve_stream(send, recv, events.clone(), name.clone(), failure.clone());
+        let stream = serve_stream(
+            send,
+            recv,
+            events.clone(),
+            discovery,
+            name.clone(),
+            failure.clone(),
+            order.clone(),
+        );
         zakura_rt::task::spawn_named("peer_stream", stream);
     }
 }
 
-/// The scripts a peer runs on its header streams.
+/// The scripts a peer runs on its header and discovery streams.
 struct Scripts {
     honest: Option<Honest>,
     adversary: Option<Adversary>,
+    discovery: Option<DiscoveryPeer>,
 }
 
 impl Scripts {
@@ -1087,8 +1463,14 @@ impl Scripts {
 
 impl PeerTask {
     /// Runs the peer until the run ends.
-    pub(crate) async fn run(mut self) {
-        let local = Local::regtest();
+    pub(crate) async fn run(self) {
+        self.run_with(None).await;
+    }
+
+    /// Runs the peer until the run ends, with `discovery`'s stream, the one
+    /// `DiscoveryService::streams()` declares, for its discovery script.
+    pub(crate) async fn run_with(mut self, discovery: Option<Stream>) {
+        let local = Local::regtest(self.spec.handshake.as_ref(), self.records.clone());
         let adversary = self.spec.adversary.clone().map(Adversary::new);
         let (announce, serve) = adversary.as_ref().map_or((true, true), |adversary| {
             (adversary.announces(), adversary.serves())
@@ -1103,7 +1485,36 @@ impl PeerTask {
             .script
             .iter()
             .any(|action| matches!(action, PeerAction::Act { .. }));
-        let mut scripts = Scripts { honest, adversary };
+        let discovery = match (self.spec.discovery.clone(), discovery) {
+            (Some(script), Some(stream)) => {
+                let secret = SeededInputs::node_key(self.seed, key_index(self.index));
+                match DiscoveryPeer::new(
+                    stream,
+                    script,
+                    secret,
+                    self.spec.listen_addr(self.index, 0),
+                ) {
+                    Ok(mut peer) => {
+                        peer.lenient = self.spec.skip_stale_acts;
+                        Some(peer)
+                    }
+                    Err(why) => {
+                        self.fail(why);
+                        return std::future::pending().await;
+                    }
+                }
+            }
+            (Some(_), None) => {
+                self.fail("a discovery script needs discovery's stream");
+                return std::future::pending().await;
+            }
+            (None, _) => None,
+        };
+        let mut scripts = Scripts {
+            honest,
+            adversary,
+            discovery,
+        };
         match self.spec.dialer {
             _ if scripts.adversary.is_some() && scripts.honest.is_none() => {
                 self.fail("an adversary needs an honest chain");
@@ -1127,17 +1538,39 @@ impl PeerTask {
         Ended::Failed
     }
 
+    fn address(&self, dial: usize) -> SocketAddr {
+        self.spec.address(self.index, dial)
+    }
+
     /// Binds the endpoint for the `dial`-th connection.
     fn bind(&self, dial: usize) -> QuicEndpoint {
+        let mut quic = QuicConfig::default();
+        if let Some(timeout) = self
+            .spec
+            .handshake
+            .as_ref()
+            .and_then(|spec| spec.tls_timeout_secs)
+        {
+            quic.handshake_timeout_secs = Some(timeout);
+        }
         let inputs = u32::try_from(dial)
             .ok()
             .and_then(|dial| dial.checked_mul(256))
             .and_then(|base| base.checked_add(key_index(self.index)))
             .expect("a peer dials fewer than 2^24 times");
         QuicEndpoint::bind_with(
-            SeededInputs::node_key(self.seed, key_index(self.index)),
-            &bind_config(peer_addr(self.index, dial)),
-            &QuicConfig::default(),
+            SeededInputs::node_key(
+                self.seed,
+                key_index(
+                    self.spec
+                        .handshake
+                        .as_ref()
+                        .and_then(|spec| spec.identity)
+                        .unwrap_or(self.index),
+                ),
+            ),
+            &bind_config(self.address(dial)),
+            &quic,
             self.net.clone(),
             SeededInputs::new(self.seed, inputs).endpoint_inputs(),
         )
@@ -1147,36 +1580,104 @@ impl PeerTask {
     /// Dials the node, from a fresh address each time, until a connection
     /// ends without a [`PeerAction::Redial`] after it.
     async fn dial(&mut self, local: &Local, scripts: &mut Scripts) {
+        if let Some(script) = &self.spec.handshake {
+            handshake::options::delay(script.dial_delay_ms).await;
+        }
         let mut dial = 0;
         loop {
             let quic = self.bind(dial);
-            let Ok(conn) = quic.connect(self.node.clone(), &[P2P_V2_ALPN]).await else {
-                return;
+            let alpn = self
+                .spec
+                .handshake
+                .as_ref()
+                .and_then(|spec| spec.alpn.as_deref())
+                .unwrap_or(P2P_V2_ALPN);
+            let conn = match quic.connect(self.node.clone(), &[alpn]).await {
+                Ok(conn) => conn,
+                Err(_) => {
+                    drop(quic);
+                    if let Some(script) = &self.spec.handshake {
+                        if dial < usize::from(script.retries) {
+                            handshake::options::delay(script.retry_delay_ms).await;
+                            dial += 1;
+                            continue;
+                        }
+                    }
+                    return;
+                }
             };
-            let Ok(negotiated) =
-                handshake::initiate(&conn, quic.local_id(), self.spec.capabilities, local).await
+            let Ok(negotiated) = handshake::initiate(
+                &conn,
+                quic.local_id(),
+                self.spec.capabilities,
+                local,
+                Remote {
+                    addr: self.address(dial),
+                    shared_id: conn.shared_id(),
+                },
+            )
+            .await
             else {
+                // As the responder waits for the close before it records
+                // one, bounded so a node that never closes still fails.
+                if conn.close_reason().is_none() {
+                    let _ = zakura_rt::time::timeout(CLOSE_WAIT, conn.closed()).await;
+                }
+                self.record_connection_close(
+                    &conn,
+                    Remote {
+                        addr: self.address(dial),
+                        shared_id: conn.shared_id(),
+                    },
+                );
+                if let Some(script) = &self.spec.handshake {
+                    if dial < usize::from(script.retries) {
+                        // Dropping starts the drain without delaying the next hostile attempt.
+                        drop(conn);
+                        drop(quic);
+                        handshake::options::delay(script.retry_delay_ms).await;
+                        dial += 1;
+                        continue;
+                    }
+                }
                 return;
             };
-            let remote = peer_addr(self.index, dial);
+            let remote = Remote {
+                addr: self.address(dial),
+                shared_id: conn.shared_id(),
+            };
             if let Ended::Failed = self.serve(&conn, negotiated, remote, scripts).await {
                 return;
             }
-            // Only a redial may follow a closed connection.
-            self.readiness.set(true);
-            let next = self.commands.recv().await;
-            self.readiness.taken();
-            self.taken += 1;
-            match next {
-                Some(PeerAction::Redial) => {}
-                Some(action) => {
-                    self.fail(format!(
-                        "can't {} after its connection closed",
-                        action.name()
-                    ));
+            // Only a redial may follow a closed connection, but a spammer
+            // dials again while it has steps left. A script that skips
+            // stale acts ends with its connection instead, since its steps
+            // aren't tuned to the connection's lifetime.
+            if self.spec.spams {
+                if self.taken >= self.spec.script.len() {
                     return;
                 }
-                None => return,
+            } else {
+                if self.spec.skip_stale_acts
+                    && !matches!(self.spec.script.get(self.taken), Some(PeerAction::Redial))
+                {
+                    return;
+                }
+                self.readiness.set(true);
+                let next = self.commands.recv().await;
+                self.readiness.taken();
+                self.taken += 1;
+                match next {
+                    Some(PeerAction::Redial) => {}
+                    Some(action) => {
+                        self.fail(format!(
+                            "can't {} after its connection closed",
+                            action.name()
+                        ));
+                        return;
+                    }
+                    None => return,
+                }
             }
             quic.shutdown().await;
             zakura_rt::time::sleep(REDIAL_SETTLE).await;
@@ -1187,9 +1688,18 @@ impl PeerTask {
     /// Listens for the node's dials, and answers each one's handshake.
     async fn listen(&mut self, local: &Local, scripts: &mut Scripts) {
         let quic = self.bind(0);
-        let (forward, mut incoming) = mpsc::channel(4);
-        quic.serve(Forward(forward))
-            .expect("a peer's endpoint serves");
+        let (to_task, mut incoming) = mpsc::channel(4);
+        quic.serve(Forward {
+            alpn: self
+                .spec
+                .handshake
+                .as_ref()
+                .and_then(|spec| spec.alpn.clone())
+                .unwrap_or_else(|| P2P_V2_ALPN.to_vec()),
+            to_task,
+            live: Arc::default(),
+        })
+        .expect("a peer's endpoint serves");
         self.listening.send_replace(true);
         let echo = if self.spec.bad_nonce_echo {
             Echo::Wrong
@@ -1197,20 +1707,33 @@ impl PeerTask {
             Echo::Faithful
         };
         while let Some(conn) = incoming.recv().await {
-            let answered =
-                handshake::respond(&conn, conn.remote_id(), self.spec.capabilities, echo, local)
-                    .await;
+            let remote = Remote {
+                addr: self.address(0),
+                shared_id: conn.shared_id(),
+            };
+            let answered = handshake::respond(
+                &conn,
+                conn.remote_id(),
+                self.spec.capabilities,
+                echo,
+                local,
+                remote,
+            )
+            .await;
             let ended = match answered {
-                Ok(negotiated) => {
-                    self.serve(&conn, negotiated, peer_addr(self.index, 0), scripts)
-                        .await
-                }
+                Ok(negotiated) => self.serve(&conn, negotiated, remote, scripts).await,
                 Err(_) => {
                     conn.closed().await;
+                    self.record_connection_close(&conn, remote);
                     Ended::Closed
                 }
             };
+            // A script that skips stale acts ends with its connection, as a
+            // dialer's does, so it takes no steps on the node's redials.
             if let Ended::Failed = ended {
+                return;
+            }
+            if self.spec.skip_stale_acts {
                 return;
             }
         }
@@ -1218,7 +1741,7 @@ impl PeerTask {
 
     /// Records `body` on `remote`'s QUIC stream `quic_stream`, for
     /// [`PeerControl`] to place.
-    fn record(&self, remote: SocketAddr, quic_stream: u64, body: RecordBody) {
+    fn record(&self, remote: Remote, quic_stream: u64, body: RecordBody) {
         self.records.borrow_mut().push_back(PeerRecord {
             remote,
             quic_stream,
@@ -1226,12 +1749,24 @@ impl PeerTask {
         });
     }
 
+    fn record_connection_close(&self, conn: &Conn, remote: Remote) {
+        if let Some(zakura_quic::ConnectionError::ApplicationClosed(close)) = conn.close_reason() {
+            self.record(
+                remote,
+                0,
+                RecordBody::ConnectionClosed {
+                    code: close.error_code.into_inner(),
+                },
+            );
+        }
+    }
+
     /// Writes `frames` on `stream` in order, recording the `PeerFrame` of
     /// each frame of a write before it and their `PeerWritten`s after.
     /// False once a write fails, which leaves the rest unwritten.
     async fn write(
         &self,
-        remote: SocketAddr,
+        remote: Remote,
         stream: &mut HeaderStream,
         frames: Vec<Outgoing>,
     ) -> bool {
@@ -1247,8 +1782,9 @@ impl PeerTask {
             if stream.send.write_all(&frame.bytes).await.is_err() {
                 return false;
             }
+            let order = self.order.next();
             for seq in written {
-                self.record(remote, stream.id, RecordBody::Written { seq });
+                self.record(remote, stream.id, RecordBody::Written { seq, order });
             }
         }
         true
@@ -1259,20 +1795,25 @@ impl PeerTask {
     /// it's idle and settled: no header stream is expected, or the node's
     /// first frame has arrived on it, which the node sends once it admits
     /// the session, and the honest script, if it runs one, is settled too.
+    /// The same holds for a discovery stream, if the peer runs a discovery
+    /// script and the handshake negotiated discovery.
     async fn serve(
         &mut self,
         conn: &Conn,
         negotiated: u64,
-        remote: SocketAddr,
+        remote: Remote,
         scripts: &mut Scripts,
     ) -> Ended {
         let header_sync = negotiated & ZAKURA_CAP_HEADER_SYNC != 0;
+        let discovers = negotiated & ZAKURA_CAP_DISCOVERY != 0 && scripts.discovery.is_some();
         let (events, mut stream_events) = mpsc::unbounded_channel();
         let accept = accept_streams(
             conn.clone(),
             events.clone(),
+            scripts.discovery.as_ref().map(DiscoveryPeer::stream),
             self.name.clone(),
             self.failure.clone(),
+            self.order.clone(),
         );
         zakura_rt::task::spawn_named("peer_accept", accept);
         // The header stream the peer writes on, and whether it's settled.
@@ -1280,21 +1821,43 @@ impl PeerTask {
         // Frames read so far on each header stream, the next one's `seq`.
         let mut reads = BTreeMap::new();
         let mut settled = !header_sync;
-        if header_sync && self.spec.dialer == Dialer::Peer {
+        if header_sync
+            && (self.spec.dialer == Dialer::Peer
+                || self.spec.handshake.as_ref().is_some_and(|script| {
+                    script.prelude == handshake::options::PreludeFault::IneligibleOpener
+                }))
+        {
             let Ok((mut send, recv)) = conn.open_bi().await else {
                 return Ended::Closed;
             };
-            let opened = handshake::write_prelude(
+            self.record(
+                remote,
+                send.id(),
+                RecordBody::Handshake {
+                    row: "prelude",
+                    label: self
+                        .spec
+                        .handshake
+                        .as_ref()
+                        .map_or("conformant", |script| script.prelude_label()),
+                },
+            );
+            let opened = handshake::write_prelude_with(
                 &mut send,
                 ZAKURA_STREAM_HEADER_SYNC,
                 ZAKURA_HEADER_SYNC_STREAM_VERSION,
+                self.spec.handshake.as_ref(),
             )
             .await;
             if opened.is_err() {
                 return Ended::Closed;
             }
             let id = send.id();
-            zakura_rt::task::spawn_named("peer_header", read_frames(id, recv, events.clone()));
+            let cap = RegtestMessage::LAYOUT[0].frame_cap;
+            zakura_rt::task::spawn_named(
+                "peer_header",
+                read_frames(id, recv, cap, events.clone(), self.order.clone()),
+            );
             reads.insert(id, 0);
             let mut stream = HeaderStream { id, send };
             if let Some(honest) = scripts.honest.as_mut() {
@@ -1305,22 +1868,128 @@ impl PeerTask {
             }
             header = Some(stream);
         }
+        // The discovery stream the peer writes on, and whether it's settled.
+        let mut discovery: Option<HeaderStream> = None;
+        let mut discovery_settled = !discovers;
+        if discovers && self.spec.dialer == Dialer::Peer {
+            let script = scripts
+                .discovery
+                .as_mut()
+                .expect("the peer runs a discovery script");
+            let layout = script.stream();
+            let Ok((mut send, recv)) = conn.open_bi().await else {
+                return Ended::Closed;
+            };
+            self.record(
+                remote,
+                send.id(),
+                RecordBody::Handshake {
+                    row: "prelude",
+                    label: self
+                        .spec
+                        .handshake
+                        .as_ref()
+                        .map_or("conformant", |script| script.prelude_label()),
+                },
+            );
+            if handshake::write_prelude_with(
+                &mut send,
+                layout.kind,
+                layout.version,
+                self.spec.handshake.as_ref(),
+            )
+            .await
+            .is_err()
+            {
+                return Ended::Closed;
+            }
+            let id = send.id();
+            zakura_rt::task::spawn_named(
+                "peer_discovery",
+                read_frames(
+                    id,
+                    recv,
+                    layout.frame_cap,
+                    events.clone(),
+                    self.order.clone(),
+                ),
+            );
+            reads.insert(id, 0);
+            let mut stream = HeaderStream { id, send };
+            let frames = script.start();
+            if !self.write(remote, &mut stream, frames).await {
+                return Ended::Closed;
+            }
+            discovery = Some(stream);
+        }
+        // Every discovery stream the node opened or the peer opened, so
+        // their frames are read as discovery's.
+        let mut discovery_ids = BTreeSet::new();
+        discovery_ids.extend(discovery.as_ref().map(|stream| stream.id));
+        // The script index whose discovery act waits to become ready, and
+        // when its wait ends ([`PeerSpec::skip_stale_acts`]).
+        let mut stale_wait: Option<(usize, Instant)> = None;
         loop {
             let now = Instant::now();
             let next = self.spec.script.get(self.taken).copied();
             let wake = scripts.wake(next);
-            let ready =
-                settled && (scripts.honest.is_none() || wake.is_some_and(|wake| now >= wake));
+            let discovery_ready = match next {
+                Some(PeerAction::Discover { act }) => {
+                    scripts.discovery.as_ref().is_some_and(|script| {
+                        if discovery.is_none() {
+                            return false;
+                        }
+                        if script.ready(act) || !self.spec.skip_stale_acts {
+                            return script.ready(act);
+                        }
+                        let until = match stale_wait {
+                            Some((index, until)) if index == self.taken => until,
+                            _ => {
+                                let until = now + STALE_ACT_WAIT;
+                                stale_wait = Some((self.taken, until));
+                                until
+                            }
+                        };
+                        now >= until
+                    })
+                }
+                _ => true,
+            };
+            // The wait still to run out, which the peer's one timer serves.
+            let stale_deadline = stale_wait
+                .filter(|(index, until)| *index == self.taken && *until > now && !discovery_ready)
+                .map(|(_, until)| until);
+            let ready = settled
+                && discovery_settled
+                && discovery_ready
+                && (scripts.honest.is_none() || wake.is_some_and(|wake| now >= wake));
             self.readiness.set(ready);
             // The honest script's next timer: its refresh, or when it may
-            // become settled, which makes the peer ready.
-            let deadline = scripts.honest.as_ref().map(|honest| {
+            // become settled, which makes the peer ready. Then the
+            // discovery script's next held answer. One timer serves both, so
+            // a peer's `select!` keeps its branches, and its draws, as they
+            // were before discovery.
+            let honest_deadline = scripts.honest.as_ref().map(|honest| {
                 wake.filter(|wake| *wake > now)
                     .map_or(honest.deadline(), |wake| wake.min(honest.deadline()))
             });
+            let held = scripts.discovery.as_ref().and_then(DiscoveryPeer::deadline);
+            let held = match (held, stale_deadline) {
+                (Some(held), Some(stale)) => Some(held.min(stale)),
+                (deadline, None) | (None, deadline) => deadline,
+            };
+            let deadline = match (honest_deadline, held) {
+                (Some(honest), Some(held)) => Some(honest.min(held)),
+                (deadline, None) | (None, deadline) => deadline,
+            };
             let mut frames = Vec::new();
+            let mut ran = None;
+            let mut answers = Vec::new();
             zakura_rt::select! {
                 Some(event) = stream_events.recv() => match event {
+                    StreamEvent::Reset { id, code } => {
+                        self.record(remote, id, RecordBody::Reset { code });
+                    }
                     StreamEvent::Header { id, send } => {
                         reads.insert(id, 0);
                         header = Some(HeaderStream { id, send });
@@ -1328,7 +1997,40 @@ impl PeerTask {
                             frames = honest.start_stream();
                         }
                     }
-                    StreamEvent::Frame { id, frame, at } => {
+                    StreamEvent::Discovery { id, send } => {
+                        reads.insert(id, 0);
+                        discovery_ids.insert(id);
+                        discovery = Some(HeaderStream { id, send });
+                        if let Some(script) = scripts.discovery.as_mut() {
+                            answers = script.start();
+                        }
+                    }
+                    StreamEvent::Frame { id, frame, at, order } if discovery_ids.contains(&id) => {
+                        let read = reads.get_mut(&id).expect("a discovery stream's reader is known");
+                        let seq = *read;
+                        *read += 1;
+                        let current = discovery.as_ref().is_some_and(|stream| stream.id == id);
+                        discovery_settled |= current;
+                        self.record(remote, id, RecordBody::Received {
+                            seq,
+                            message_type: frame.message_type,
+                            // A frame's payload is under its stream's cap.
+                            payload: frame.payload.len() as u64,
+                            credit: None,
+                            frame: frame.clone(),
+                            at,
+                            order,
+                        });
+                        let Ok(message) = decode_frame::<DiscoveryMessage>(&frame) else {
+                            return self.fail(format!(
+                                "the node's frame {seq} on discovery stream {id} doesn't decode"
+                            ));
+                        };
+                        if let Some(script) = scripts.discovery.as_mut().filter(|_| current) {
+                            answers = script.receive(&message);
+                        }
+                    }
+                    StreamEvent::Frame { id, frame, at, order } => {
                         // Every header stream's reads are recorded, a
                         // finished or replaced one's included, since the
                         // node can still write on it.
@@ -1348,6 +2050,7 @@ impl PeerTask {
                             credit: decoded.as_ref().ok().and_then(credit),
                             frame: frame.clone(),
                             at,
+                            order,
                         });
                         let Ok(message) = decoded else {
                             return self.fail(format!(
@@ -1366,7 +2069,18 @@ impl PeerTask {
                     self.readiness.taken();
                     self.taken += 1;
                     match action {
-                        PeerAction::Open { kind, version } => open(conn, kind, version).await,
+                        PeerAction::Open { kind, version } => {
+                            if let Some((id, code)) = open(conn, kind, version, None).await {
+                                if self.spec.handshake.is_some() {
+                                    self.record(remote, id, RecordBody::Reset { code });
+                                }
+                            }
+                        }
+                        PeerAction::Offer { kind, version, wire_id } => {
+                            if let Some((id, code)) = open(conn, kind, version, Some(wire_id)).await {
+                                self.record(remote, id, RecordBody::Reset { code });
+                            }
+                        }
                         PeerAction::FinishHeader => {
                             let Some(mut stream) = header.take() else {
                                 return self.fail("can't finish-header without a header stream");
@@ -1376,6 +2090,7 @@ impl PeerTask {
                             settled = self.spec.dialer == Dialer::Peer;
                         }
                         PeerAction::Close | PeerAction::Disconnect => {
+                            self.closed.borrow_mut().insert(self.index);
                             conn.close(VarInt::from_u32(0), b"close");
                             if let Some(stream) = &header {
                                 self.record(remote, stream.id, RecordBody::Closed);
@@ -1398,24 +2113,99 @@ impl PeerTask {
                                 return self.fail("only an adversary can act");
                             };
                             match adversary.act(act, honest) {
-                                Ok(acted) => frames = acted,
+                                Ok(Some(acted)) => {
+                                    frames = acted;
+                                    ran = Some(act.name());
+                                }
+                                // Its precondition expired after it was
+                                // offered. The skip is logged on the
+                                // header stream, so a witness test can see
+                                // the act never ran.
+                                Ok(None) => match &header {
+                                    Some(stream) => self.record(
+                                        remote,
+                                        stream.id,
+                                        RecordBody::ActSkipped { act: act.name() },
+                                    ),
+                                    None => {
+                                        return self.fail(format!(
+                                            "{} was skipped with no header stream to log it on",
+                                            act.name()
+                                        ))
+                                    }
+                                },
                                 Err(why) => return self.fail(why),
+                            }
+                        }
+                        PeerAction::Ask { request } => {
+                            let script =
+                                scripts.discovery.as_mut().filter(|_| discovery.is_some());
+                            let Some(script) = script else {
+                                return self.fail(format!(
+                                    "can't {} without a discovery stream",
+                                    request.name()
+                                ));
+                            };
+                            answers = vec![script.ask(request)];
+                        }
+                        PeerAction::Discover { act } => {
+                            let script =
+                                scripts.discovery.as_mut().filter(|_| discovery.is_some());
+                            let Some(script) = script else {
+                                return self.fail(format!(
+                                    "can't {} without a discovery stream",
+                                    act.name()
+                                ));
+                            };
+                            let stream = discovery
+                                .as_ref()
+                                .expect("the act's script runs on a discovery stream")
+                                .id;
+                            let skip = RecordBody::ActSkipped { act: act.name() };
+                            if self.spec.skip_stale_acts && !script.ready(act) {
+                                self.record(remote, stream, skip);
+                            } else {
+                                match script.act(act) {
+                                    Ok(acted) => answers = acted,
+                                    // An act its state can't build sends
+                                    // nothing, so a composed script skips it.
+                                    Err(_) if self.spec.skip_stale_acts => {
+                                        self.record(remote, stream, skip);
+                                    }
+                                    Err(why) => return self.fail(why),
+                                }
                             }
                         }
                     }
                 }
                 () = zakura_rt::time::sleep_until(deadline.unwrap_or(now)), if deadline.is_some() => {
-                    if let Some(honest) = scripts.honest.as_mut() {
-                        frames = honest.tick();
+                    if honest_deadline.is_some_and(|honest| honest <= Instant::now()) {
+                        if let Some(honest) = scripts.honest.as_mut() {
+                            frames = honest.tick();
+                        }
+                    }
+                    if let Some(script) = scripts.discovery.as_mut() {
+                        answers = script.tick();
                     }
                 }
                 _ = conn.closed() => {
+                    self.record_connection_close(conn, remote);
                     self.readiness.set(false);
                     return Ended::Closed;
                 }
             }
             if let Some(stream) = header.as_mut() {
                 if !frames.is_empty() && !self.write(remote, stream, frames).await {
+                    return Ended::Closed;
+                }
+                // Only once its frames are written, so "ran" means they
+                // went out.
+                if let Some(act) = ran.take() {
+                    self.record(remote, stream.id, RecordBody::ActRan { act });
+                }
+            }
+            if let Some(stream) = discovery.as_mut() {
+                if !answers.is_empty() && !self.write(remote, stream, answers).await {
                     return Ended::Closed;
                 }
             }
@@ -1426,16 +2216,255 @@ impl PeerTask {
 /// Opens a `kind` stream at `version` on `conn` and waits, for at most
 /// [`REFUSAL_WAIT`], for the node to reset it, finish it, or close the
 /// connection.
-async fn open(conn: &Conn, kind: u16, version: u16) {
-    let Ok((mut send, mut recv)) = conn.open_bi().await else {
-        return;
-    };
-    if handshake::write_prelude(&mut send, kind, version)
+async fn open(conn: &Conn, kind: u16, version: u16, wire_id: Option<u64>) -> Option<(u64, u64)> {
+    let (mut send, mut recv) = conn.open_bi().await.ok()?;
+    handshake::write_prelude(&mut send, kind, version)
         .await
-        .is_err()
-    {
-        return;
+        .ok()?;
+    if let Some(wire_id) = wire_id {
+        send.write_all(&wire_id.to_le_bytes()).await.ok()?;
     }
-    let refused = async { while matches!(recv.read_chunk(64 * 1024).await, Ok(Some(_))) {} };
-    let _ = zakura_rt::time::timeout(REFUSAL_WAIT, refused).await;
+    let id = recv.id();
+    let refused = async {
+        loop {
+            match recv.read_chunk(64 * 1024).await {
+                Ok(Some(_)) => {}
+                Err(zakura_quic::ReadError::Reset(code)) => return Some((id, code.into_inner())),
+                _ => return None,
+            }
+        }
+    };
+    zakura_rt::time::timeout(REFUSAL_WAIT, refused)
+        .await
+        .ok()
+        .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        check::{Checker, NoChecks, PropertyReport, StepCtx},
+        HarnessFailure, MemorySink, Plan, RunConfig, RunEnd, Violation,
+    };
+
+    /// A record of the peer's write `seq` on a connection no registration
+    /// names yet, so it waits on the queue.
+    fn written(seq: u64) -> PeerRecord {
+        PeerRecord {
+            remote: Remote {
+                addr: NODE_ADDR,
+                shared_id: [0; 16],
+            },
+            quic_stream: 0,
+            body: RecordBody::Written {
+                seq,
+                order: seq + 1,
+            },
+        }
+    }
+
+    /// Pushes a record when the run ends, after its last observation.
+    struct LateRecord(PeerRecords);
+
+    impl Checker for LateRecord {
+        /// Nothing.
+        fn after_step(&mut self, _: &StepCtx<'_>) -> Option<Violation> {
+            None
+        }
+
+        /// Pushes the late record.
+        fn at_end(&mut self, _: &RunEnd, _: &ObservationLog) -> Vec<PropertyReport> {
+            self.0.borrow_mut().push_back(written(1));
+            Vec::new()
+        }
+
+        /// Nothing: it keeps no obligations.
+        fn unfinished(&self) -> crate::Unfinished {
+            crate::Unfinished::default()
+        }
+    }
+
+    /// The peers' evidence sits behind a checkpoint. A run whose peers
+    /// recorded nothing ends cleanly. A record still waiting for its
+    /// connection's registration when the run ends idle can never be placed,
+    /// so it fails the run as `UnplacedRecords`. A record pushed after the
+    /// last observation is one the run never saw, and it fails the run as
+    /// `Unobserved`. Both name the peers' checkpoint.
+    #[test]
+    fn peer_records_the_run_never_logs_fail_it() {
+        let run = |queued: bool, late: bool| {
+            let mut sim = Sim::new(RunConfig::default(), Plan::from_fuzz(&[]));
+            let records = PeerRecords::default();
+            let control = PeerControl::new(
+                &mut sim,
+                "node",
+                PeerFailure::default(),
+                records.clone(),
+                SharedIds::default(),
+            );
+            sim.add_source(Box::new(control));
+            if queued {
+                records.borrow_mut().push_back(written(0));
+            }
+            let mut sink = MemorySink::default();
+            if late {
+                sim.run(&mut LateRecord(records), &mut sink).end
+            } else {
+                sim.run(&mut NoChecks, &mut sink).end
+            }
+        };
+        let failed = |end: RunEnd| match end.harness {
+            Some(HarnessFailure::SourceEvidence { source, detail }) => {
+                assert_eq!(source, "peer:node#0");
+                detail
+            }
+            other => panic!("expected the peers' evidence to fail, got {other:?}"),
+        };
+        assert_eq!(run(false, false).harness, None);
+        let detail = failed(run(true, false));
+        assert!(detail.starts_with("UnplacedRecords: "), "{detail}");
+        let detail = failed(run(false, true));
+        assert!(
+            detail.starts_with("Unobserved: the peers published records 1..=1"),
+            "{detail}"
+        );
+    }
+
+    /// A record still queued when the run ends after its budget and a dry
+    /// drain fails it too: the log freezes before the record can be placed.
+    /// So does a placed frame the evidence still holds back, such as a
+    /// discovery request waiting for the node's count.
+    #[test]
+    fn evidence_still_unlogged_at_the_budget_fails_the_run() {
+        let mut sim = Sim::new(
+            RunConfig {
+                budget: 3,
+                ..RunConfig::default()
+            },
+            Plan::from_fuzz(&[]),
+        );
+        let records = PeerRecords::default();
+        let control = PeerControl::new(
+            &mut sim,
+            "node",
+            PeerFailure::default(),
+            records.clone(),
+            SharedIds::default(),
+        );
+        sim.add_source(Box::new(control));
+        // Busy past the budget, then done, so the drain runs dry.
+        sim.scheduler().spawn_root("spin", async {
+            for _ in 0..20 {
+                zakura_rt::task::yield_now().await;
+            }
+        });
+        records.borrow_mut().push_back(written(0));
+        let end = sim.run(&mut NoChecks, &mut MemorySink::default()).end;
+        assert!(
+            matches!(
+                &end.harness,
+                Some(HarnessFailure::SourceEvidence { detail, .. })
+                    if detail.starts_with("UnplacedRecords: ")
+            ),
+            "{end:?}"
+        );
+
+        let feed = PeerFeed::new(PeerRecords::default());
+        assert_eq!(feed.unfinished(&end), None);
+        feed.took(1, 1);
+        assert!(feed
+            .unfinished(&end)
+            .is_some_and(|why| why.starts_with("WithheldFrames: ")));
+    }
+
+    /// A violation stops the run early, but a record the peers had already
+    /// produced and that is still queued then fails the run as
+    /// `UnplacedRecords`, since the run's whole report never judged it.
+    #[test]
+    fn evidence_still_unlogged_at_a_violation_fails_the_run() {
+        let mut sim = Sim::new(RunConfig::default(), Plan::from_fuzz(&[]));
+        let records = PeerRecords::default();
+        let control = PeerControl::new(
+            &mut sim,
+            "node",
+            PeerFailure::default(),
+            records.clone(),
+            SharedIds::default(),
+        );
+        sim.add_source(Box::new(control));
+        sim.scheduler().spawn_root("spin", async {
+            loop {
+                zakura_rt::task::yield_now().await;
+            }
+        });
+        records.borrow_mut().push_back(written(0));
+        let mut stops = crate::check::after_step(|cx: &StepCtx<'_>| {
+            Some(Violation {
+                property: "test/stops".to_owned(),
+                step: cx.step,
+                witness: vec![cx.step],
+                expected: "no step".to_owned(),
+                actual: "a step".to_owned(),
+            })
+        });
+        let end = sim.run(&mut stops, &mut MemorySink::default()).end;
+        assert!(
+            matches!(
+                &end.harness,
+                Some(HarnessFailure::SourceEvidence { detail, .. })
+                    if detail.starts_with("UnplacedRecords: ")
+            ),
+            "{end:?}"
+        );
+    }
+
+    /// A run's peers share one checkpoint, so a second is refused.
+    #[test]
+    #[should_panic(expected = "a run's peers share one evidence source")]
+    fn a_run_holds_one_peer_checkpoint() {
+        let mut sim = Sim::new(RunConfig::default(), Plan::from_fuzz(&[]));
+        let first = PeerControl::new(
+            &mut sim,
+            "node",
+            PeerFailure::default(),
+            PeerRecords::default(),
+            SharedIds::default(),
+        );
+        let _second = PeerControl::new(
+            &mut sim,
+            "node",
+            PeerFailure::default(),
+            PeerRecords::default(),
+            SharedIds::default(),
+        );
+        drop(first);
+    }
+
+    /// A listening peer's acceptor admits an attempt only while no other is
+    /// in its QUIC handshake or live, so the node's connections reach the
+    /// peer's task one after another.
+    #[test]
+    fn a_listening_peer_admits_one_connection_at_a_time() {
+        let (to_task, _incoming) = mpsc::channel(1);
+        let forward = Forward {
+            alpn: P2P_V2_ALPN.to_vec(),
+            to_task,
+            live: Arc::default(),
+        };
+        let attempt = |pending_total| IncomingInfo {
+            remote: NODE_ADDR,
+            validated: true,
+            pending_total,
+            pending_from_ip: pending_total,
+        };
+        assert!(matches!(forward.admit(&attempt(0)), Admit::Accept));
+        assert!(matches!(forward.admit(&attempt(1)), Admit::Refuse));
+        // `handle` counts a connection live until its future ends.
+        forward.live.fetch_add(1, Ordering::SeqCst);
+        let live = Live(forward.live.clone());
+        assert!(matches!(forward.admit(&attempt(0)), Admit::Refuse));
+        drop(live);
+        assert!(matches!(forward.admit(&attempt(0)), Admit::Accept));
+    }
 }

@@ -65,6 +65,12 @@ pub enum NetworkUpgrade {
     /// The Zcash protocol after the NU7 upgrade.
     #[serde(rename = "NU7")]
     Nu7,
+    /// The Zcash protocol after the NU7.1 upgrade.
+    ///
+    /// Its rules are being prepared ahead of the NU7.1 coinholder poll and will
+    /// change to match the result. It has no Mainnet or Testnet activation height.
+    #[serde(rename = "NU7.1")]
+    Nu7_1,
 
     #[cfg(zcash_unstable = "zfuture")]
     ZFuture,
@@ -85,6 +91,7 @@ const NETWORK_UPGRADES: &[NetworkUpgrade] = &[
     Nu6_2,
     Nu6_3,
     Nu7,
+    Nu7_1,
     #[cfg(zcash_unstable = "zfuture")]
     ZFuture,
 ];
@@ -128,7 +135,6 @@ impl fmt::Display for NetworkUpgrade {
 ///
 /// Don't use this directly; use NetworkUpgrade::activation_list() so that
 /// we can switch to fake activation heights for some tests.
-#[allow(unused)]
 pub(super) const MAINNET_ACTIVATION_HEIGHTS: &[(block::Height, NetworkUpgrade)] = {
     use super::constants::activation_heights::mainnet::*;
     &[
@@ -156,7 +162,6 @@ pub(super) const MAINNET_ACTIVATION_HEIGHTS: &[(block::Height, NetworkUpgrade)] 
 ///
 /// Don't use this directly; use NetworkUpgrade::activation_list() so that
 /// we can switch to fake activation heights for some tests.
-#[allow(unused)]
 pub(super) const TESTNET_ACTIVATION_HEIGHTS: &[(block::Height, NetworkUpgrade)] = {
     use super::constants::activation_heights::testnet::*;
     &[
@@ -270,9 +275,28 @@ pub(crate) const CONSENSUS_BRANCH_IDS: &[(NetworkUpgrade, ConsensusBranchId)] = 
     (Nu6_3, ConsensusBranchId(0x37a5165b)),
     // The NU7 consensus branch ID from ZIP 259, matching zcash_protocol's `BranchId::Nu7`.
     (Nu7, ConsensusBranchId(0x77190ad9)),
+    // Placeholder until the NU7.1 deployment ZIP assigns a branch ID. Test builds only, so
+    // release builds reject NU7.1 blocks on networks that configure it.
+    #[cfg(any(test, feature = "zakura-test"))]
+    (Nu7_1, ConsensusBranchId(0xfffffffe)),
     #[cfg(zcash_unstable = "zfuture")]
     (ZFuture, ConsensusBranchId(0xfffffffd)),
 ];
+
+/// Whether this build knows a consensus branch ID for NU7.1, and so can validate NU7.1
+/// blocks.
+///
+/// Only test builds do, through the placeholder in [`CONSENSUS_BRANCH_IDS`]. This reads that
+/// table, so it always agrees with the branch IDs the build accepts.
+pub const NU7_1_HAS_BRANCH_ID: bool = {
+    let mut index = 0;
+    let mut found = false;
+    while index < CONSENSUS_BRANCH_IDS.len() {
+        found |= matches!(CONSENSUS_BRANCH_IDS[index].0, Nu7_1);
+        index += 1;
+    }
+    found
+};
 
 /// Mainnet activation heights as a map, built once instead of on every lookup.
 static MAINNET_ACTIVATION_MAP: LazyLock<BTreeMap<block::Height, NetworkUpgrade>> =
@@ -520,7 +544,7 @@ impl NetworkUpgrade {
             Blossom | Heartwood | Canopy | Nu5 | Nu6 | Nu6_1 | Nu6_2 | Nu6_3 => {
                 POST_BLOSSOM_POW_TARGET_SPACING.into()
             }
-            Nu7 => POST_NU7_POW_TARGET_SPACING.into(),
+            Nu7 | Nu7_1 => POST_NU7_POW_TARGET_SPACING.into(),
 
             #[cfg(zcash_unstable = "zfuture")]
             ZFuture => POST_NU7_POW_TARGET_SPACING.into(),
@@ -624,7 +648,7 @@ impl NetworkUpgrade {
         match self {
             Genesis | BeforeOverwinter | Overwinter | Sapling | Blossom | Heartwood | Canopy
             | Nu5 | Nu6 | Nu6_1 | Nu6_2 | Nu6_3 => PRE_NU7_POW_AVERAGING_WINDOW,
-            Nu7 => POST_NU7_POW_AVERAGING_WINDOW,
+            Nu7 | Nu7_1 => POST_NU7_POW_AVERAGING_WINDOW,
 
             #[cfg(zcash_unstable = "zfuture")]
             ZFuture => POST_NU7_POW_AVERAGING_WINDOW,
@@ -685,6 +709,7 @@ impl From<zcash_protocol::consensus::NetworkUpgrade> for NetworkUpgrade {
             zcash_protocol::consensus::NetworkUpgrade::Nu6_2 => Self::Nu6_2,
             zcash_protocol::consensus::NetworkUpgrade::Nu6_3 => Self::Nu6_3,
             zcash_protocol::consensus::NetworkUpgrade::Nu7 => Self::Nu7,
+            zcash_protocol::consensus::NetworkUpgrade::Nu7_1 => Self::Nu7_1,
             #[cfg(zcash_unstable = "zfuture")]
             zcash_protocol::consensus::NetworkUpgrade::ZFuture => Self::ZFuture,
         }

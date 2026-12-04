@@ -60,7 +60,6 @@ fn limits() -> TransportLimits {
             receive: 3 * WINDOW,
             output: 3 * WINDOW,
         },
-        compat_exchange_bytes: 0,
         send_window: WINDOW,
         max_connections: MAX_CONNECTIONS,
         max_pending_handshakes: 1,
@@ -125,16 +124,16 @@ fn the_default_node_config_composes() {
             .expect("the default allowance fits")
             .get()
     );
-    // Block sync and header sync each fund 92 sessions × 64 MiB; discovery adds its
+    // Block sync and header sync each fund 102 sessions × 64 MiB; discovery adds its
     // answers.
-    assert!(envelope.serve_output_bytes >= 2 * 92 * (64 << 20));
-    assert!(envelope.serve_output_bytes < 2 * 92 * (64 << 20) + (1 << 30));
+    assert!(envelope.serve_output_bytes >= 2 * 102 * (64 << 20));
+    assert!(envelope.serve_output_bytes < 2 * 102 * (64 << 20) + (1 << 30));
     // The QUIC term is the derived one, within the peer memory budget.
     assert_eq!(
         envelope.quic_bytes,
         config
             .zakura
-            .quic_memory_bytes(&config.network, limits.max_connections, &[])
+            .quic_memory_bytes(&config.network, limits.total_connections(), &[])
     );
     assert!(envelope.quic_bytes <= u128::from(config.zakura.peer_memory_budget_bytes));
     assert_eq!(
@@ -146,7 +145,7 @@ fn the_default_node_config_composes() {
     );
 }
 
-/// The default node's envelope, term by term: 92 connections at every reactor's
+/// The default node's envelope, term by term: 102 connections at every reactor's
 /// share on Mainnet.
 #[test]
 fn the_default_envelope_sums_the_reactor_shares() {
@@ -155,16 +154,30 @@ fn the_default_envelope_sums_the_reactor_shares() {
     let limits = ZakuraLocalLimits::from_config(&config);
     let shares = limits.reactor_shares();
     let share = |kind| shares.share(kind);
-    assert_eq!(share(2), crate::zakura::LEGACY_GOSSIP_BUDGET);
-    assert_eq!(share(3), crate::zakura::LEGACY_REQUESTS_BUDGET);
     assert_eq!(share(4), crate::zakura::DISCOVERY_BUDGET);
     assert_eq!(share(5), crate::zakura::HEADER_SYNC_BUDGET);
     assert_eq!(share(6), crate::zakura::BLOCK_SYNC_REACTOR_BUDGET);
+    assert_eq!(
+        share(9),
+        crate::zakura::tx_relay::wire::TX_RELAY_DATA_BUDGET
+    );
+    assert_eq!(
+        share(10),
+        crate::zakura::tx_relay::wire::TX_RELAY_STATE_BUDGET
+    );
+    assert_eq!(
+        share(crate::zakura::bpv1::wire::BPV1_CONTROL_KIND),
+        crate::zakura::bpv1::wire::BPV1_CONTROL_BUDGET
+    );
+    assert_eq!(
+        share(crate::zakura::bpv1::wire::BPV1_DATA_KIND),
+        crate::zakura::bpv1::wire::BPV1_DATA_BUDGET
+    );
     assert_eq!(shares.control_receive_bytes, 32 * MIB);
     // The connection window and the stream window that carry the shares.
     assert_eq!(
         shares.receive_window(shares.kinds.iter().map(|(kind, _)| *kind)),
-        32 * MIB + 74_828_489
+        32 * MIB + 68_771_543
     );
     assert_eq!(
         u64::from(limits.quic.stream_receive_window_bytes),
@@ -177,17 +190,15 @@ fn the_default_envelope_sums_the_reactor_shares() {
     let transport = ResourceEnvelope::new(
         limits.transport_limits_for_kinds(shares.kinds.iter().map(|(kind, _)| *kind)),
     );
-    // Per connection: 74,828,489 B of receive shares and 180,303,803 B of output shares.
-    assert_eq!(transport.connection_raw_bytes, 74_828_489);
-    assert_eq!(transport.connection_output_bytes, 180_303_803);
-    // The shared compatibility client holds at most 288 exchanges at once.
-    assert_eq!(transport.compat_response_bytes, 288 * 20 * MIB);
+    // Per connection: 68,771,543 B of receive shares and 59,831,803 B of output shares.
+    assert_eq!(transport.connection_raw_bytes, 68_771_543);
+    assert_eq!(transport.connection_output_bytes, 59_831_803);
     assert_eq!(
         envelope.transport_bytes,
-        92 * u128::from(74_828_489_u64 + 180_303_803) + u128::from(288 * 20 * MIB)
+        102 * u128::from(68_771_543_u64 + 59_831_803)
     );
-    // 92 × 141,937,353 + 32 × 64 MiB + 256 MiB.
-    assert_eq!(envelope.quic_bytes, 15_474_155_580);
+    // 102 × 135,880,407 + 32 × 64 MiB + 256 MiB.
+    assert_eq!(envelope.quic_bytes, 16_275_720_618);
 }
 
 /// A custom stream kind takes the `other` share on a live connection, so the peer
@@ -284,7 +295,31 @@ fn configured_serving_budgets_set_the_serve_output_bound() {
     let configured = NodeEnvelope::for_node(&config, &limits, &[], 16)
         .expect("the configured budgets fit")
         .serve_output_bytes;
-    assert_eq!(derived - configured, 2 * (92 * (64 << 20) - (1 << 30)));
+    assert_eq!(derived - configured, 2 * (102 * (64 << 20) - (1 << 30)));
+}
+
+/// With `tx-relay` on, the serve output bound adds, for each admitted connection,
+/// the built `Tx` and the unwritten `Inv` a session holds outside its output gate.
+/// The default config still fits, and the admitted connections are unchanged.
+#[test]
+fn tx_relay_counts_what_it_holds_outside_its_output_gate() {
+    let mut config = Config::default();
+    // Keep both runs at the same funded capacity even with the extra reactor.
+    config.zakura.peer_memory_budget_bytes = 18 << 30;
+    config.zakura.tx_relay.enabled = false;
+    let off_limits = ZakuraLocalLimits::from_config(&config);
+    let off = NodeEnvelope::for_node(&config, &off_limits, &[], 16)
+        .expect("the default config fits")
+        .serve_output_bytes;
+    config.zakura.tx_relay.enabled = true;
+    let limits = ZakuraLocalLimits::from_config(&config);
+    assert_eq!(limits.total_connections(), off_limits.total_connections());
+    let on = NodeEnvelope::for_node(&config, &limits, &[], 16)
+        .expect("the default config fits with tx-relay on")
+        .serve_output_bytes;
+    let per_session = u128::from(crate::zakura::tx_relay::wire::SESSION_HELD_OUTPUT_BYTES);
+    let connections = u128::try_from(limits.total_connections()).expect("a connection count fits");
+    assert_eq!(on - off, connections * per_session);
 }
 
 /// Each serving family funds one session per connection that can serve at once: the
@@ -296,7 +331,7 @@ fn serving_output_counts_admitted_sessions() {
     const SESSION: u64 = 64 << 20;
     let mut config = Config::default();
     let limits = ZakuraLocalLimits::from_config(&config);
-    let connections = limits.max_connections;
+    let connections = limits.total_connections();
     // Widening usize to u64 and u128 is lossless on supported targets.
     let (sessions, discovery) = (
         connections as u64,
@@ -323,9 +358,19 @@ fn serving_output_counts_admitted_sessions() {
 
     let envelope =
         NodeEnvelope::for_node(&config, &limits, &[], 16).expect("the default config fits");
+    // `tx-relay` and BPv1 are on by default, so each connection adds what
+    // they hold outside their output gates.
+    let tx_relay =
+        u128::from(sessions) * u128::from(crate::zakura::tx_relay::wire::SESSION_HELD_OUTPUT_BYTES);
+    // BPv1 runs at most `max_sessions` sessions.
+    let bpv1_sessions = u64::try_from(config.zakura.bpv1.max_sessions)
+        .expect("the session cap fits in u64")
+        .min(sessions);
+    let bpv1 =
+        u128::from(bpv1_sessions) * u128::from(crate::zakura::bpv1::BPV1_SESSION_HELD_OUTPUT_BYTES);
     assert_eq!(
         envelope.serve_output_bytes,
-        2 * u128::from(sessions * SESSION) + discovery
+        2 * u128::from(sessions * SESSION) + discovery + tx_relay + bpv1
     );
     assert_eq!(
         envelope.retained_bytes_bound(),
@@ -347,7 +392,7 @@ fn serving_output_counts_admitted_sessions() {
         NodeEnvelope::for_node(&config, &limits, &[], 16).expect("the smaller pools fit");
     assert_eq!(
         envelope.serve_output_bytes,
-        2 * u128::from(5 * SESSION) + discovery
+        2 * u128::from(5 * SESSION) + discovery + tx_relay + bpv1
     );
 }
 
@@ -441,24 +486,13 @@ async fn mixed_family_saturation_leaves_every_other_owner_available() {
         let other_blocks = stream(&second, BLOCKS).raw.try_admit(WINDOW);
         assert!(header_frame.is_some() && discovery_frame.is_some() && other_blocks.is_some());
 
-        let compat = first
-            .admit_compat_response(1)
-            .now_or_never()
-            .expect("the compatibility gate is separate from every kind's gates");
-
         let usage = node.report_usage(bound());
         assert!(bound().admits(&usage.owners));
         assert_eq!(usage.raw_bytes(), 3 * WINDOW);
         assert_eq!(usage.output_bytes(), 2 * WINDOW);
-        assert_eq!(usage.compat_response_bytes, 1);
         assert!(
-            u128::from(usage.raw_bytes())
-                + u128::from(usage.output_bytes())
-                + u128::from(usage.compat_response_bytes)
-                <= retained_bound()
+            u128::from(usage.raw_bytes()) + u128::from(usage.output_bytes()) <= retained_bound()
         );
-
-        drop(compat);
     })
     .await
     .expect("the composition never waits on a saturated owner");

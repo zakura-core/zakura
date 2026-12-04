@@ -6,7 +6,8 @@ use thiserror::Error;
 use zakura_rt::collections::{HashMap, HashSet};
 
 use super::{
-    Frame, LayoutError, Peer, Service, SessionDemand, SessionPolicy, SinkReject, Stream, StreamMode,
+    CloseRow, Frame, LayoutError, Peer, Service, SessionDemand, SessionPolicy, SinkReject, Stream,
+    StreamMode,
 };
 use crate::zakura::{ServicePeerDirection, ZakuraConnId, ZakuraPeerId};
 
@@ -387,6 +388,7 @@ impl ServiceRegistry {
     }
 
     /// Return true when the service owning `kind` still wants this peer.
+    #[cfg(test)]
     pub fn wants_session(
         &self,
         kind: u16,
@@ -480,11 +482,13 @@ impl ServiceRegistry {
     ) -> Result<Vec<Frame>, SinkReject> {
         let Some(service) = self.service_for_kind(stream_kind) else {
             return Err(SinkReject::protocol(
+                CloseRow::CONN_CLOSE_23,
                 "request stream kind is not registered",
             ));
         };
         let Some(handler) = service.as_request_response() else {
             return Err(SinkReject::protocol(
+                CloseRow::CONN_CLOSE_23,
                 "service does not accept request frames",
             ));
         };
@@ -506,11 +510,13 @@ impl ServiceRegistry {
     pub fn check_request(&self, stream_kind: u16, frame: &Frame) -> Result<(), SinkReject> {
         let Some(service) = self.service_for_kind(stream_kind) else {
             return Err(SinkReject::protocol(
+                CloseRow::CONN_CLOSE_23,
                 "request stream kind is not registered",
             ));
         };
         let Some(handler) = service.as_request_response() else {
             return Err(SinkReject::protocol(
+                CloseRow::CONN_CLOSE_23,
                 "service does not accept request frames",
             ));
         };
@@ -519,6 +525,7 @@ impl ServiceRegistry {
 
     /// Fan a newly connected peer out to every service enabled by its negotiated capabilities.
     pub fn add_peer(&self, peer: Peer) {
+        let load = peer.load().cloned();
         let (
             peer_id,
             conn_id,
@@ -546,7 +553,7 @@ impl ServiceRegistry {
                 .map(|stream| stream.cancel_token.clone())
                 .unwrap_or_else(|| cancel_token.child_token());
 
-            service.add_peer(Peer::new_with_service_cancel_token(
+            let mut service_peer = Peer::new_with_service_cancel_token(
                 conn_id,
                 peer_id.clone(),
                 remote_ip,
@@ -556,7 +563,11 @@ impl ServiceRegistry {
                 cancel_token.clone(),
                 service_cancel_token,
                 close_cause.clone(),
-            ));
+            );
+            if let Some(load) = &load {
+                service_peer = service_peer.with_load(load.clone());
+            }
+            service.add_peer(service_peer);
         }
     }
 
@@ -565,6 +576,8 @@ impl ServiceRegistry {
     /// Returns the capability mask for services that received a peer session, so
     /// disconnect fanout can be limited to reactors that were actually reached.
     pub fn add_escalated_peer(&self, peer: Peer) -> u64 {
+        let load = peer.load().cloned();
+        let rtt = peer.rtt_reader();
         let (
             peer_id,
             conn_id,
@@ -599,7 +612,7 @@ impl ServiceRegistry {
                 .map(|stream| stream.cancel_token.clone())
                 .unwrap_or_else(|| cancel_token.child_token());
 
-            service.add_peer(Peer::new_with_service_cancel_token(
+            let mut service_peer = Peer::new_with_service_cancel_token(
                 conn_id,
                 peer_id.clone(),
                 remote_ip,
@@ -609,7 +622,12 @@ impl ServiceRegistry {
                 cancel_token.clone(),
                 service_cancel_token,
                 close_cause.clone(),
-            ));
+            )
+            .with_rtt_reader(rtt.clone());
+            if let Some(load) = &load {
+                service_peer = service_peer.with_load(load.clone());
+            }
+            service.add_peer(service_peer);
         }
 
         admitted_capabilities
@@ -650,7 +668,7 @@ fn selected_streams(service: &dyn Service, negotiated: u64, mode: StreamMode) ->
     selected
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(zakura_sim)))]
 mod tests {
     use std::sync::Mutex;
 

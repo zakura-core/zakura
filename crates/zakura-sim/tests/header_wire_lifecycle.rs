@@ -1,22 +1,28 @@
 //! M5-F: connection lifecycle on `header-sync/wire`, and the saved Plans.
 //! A replacement while storage is pending follows M4's ordering over real
-//! connections, a disconnect with pages in flight ends cleanly, and the
-//! committed Plans replay to their pinned end records: the spec's
-//! completion evidence. A history a test needs that never happened fails
+//! connections, a disconnect with pages in flight ends cleanly, and each
+//! saved Plan's input reaches its history with no property violated: the
+//! spec's completion evidence. A history a test needs that never happened fails
 //! it: a missing observation is a harness failure, never evidence.
 #![cfg(zakura_sim)]
 
 mod support;
 
-use std::{cell::Cell, fs, path::PathBuf, time::Duration};
+use std::{cell::Cell, path::PathBuf, process::Command, time::Duration};
+
+use tempfile::TempDir;
+
+use zakura_network::zakura::ZAKURA_STREAM_HEADER_SYNC;
 
 use support::{
+    header_inputs::wire_input,
     inputs,
     steer::{before, steer, Steer},
 };
 use zakura_sim::{
-    domain::session::HONEST_NEVER_PUNISHED,
+    domain::{header_sync_progress::HONEST_PROGRESS, session::HONEST_NEVER_PUNISHED},
     harness::{
+        self,
         header_node::{
             policy::{Allow, Hold, OpKind, Select, Trigger},
             Chain, Policy,
@@ -24,16 +30,17 @@ use zakura_sim::{
         header_sync::{HeaderWire, WirePorts, WireScenario},
         run_prepared,
         wire_plans::SavedPlan,
-        HarnessError, Subsystem,
+        HarnessError, RecordInput, Subsystem,
     },
-    model::{is_fault_cause, Label},
+    model::Label,
     observe::{
         DatagramOutcome, Entry, ReactorCall, ReactorFact, StorageFact, StorageRequest,
         StorageResult, TransportFact,
     },
     peer::{adversary::Act, honest::HonestSpec, peer_addr, PeerAction, PeerSpec, NODE_ADDR},
-    seed, Checker, MemorySink, NoChecks, Observation, Plan, PlanInput, PropertyOutcome, RunReport,
-    StepCtx,
+    trace::{replay_with, ReplayOptions, TraceReader},
+    Checker, MemorySink, NoChecks, Observation, Outcome, Plan, PlanInput, PropertyOutcome,
+    RunReport, StepCtx,
 };
 
 /// The node's chain at the start of most runs.
@@ -633,12 +640,12 @@ fn disconnect_while_pages_are_in_flight() {
                 Observation::Transport {
                     event: TransportFact::CloseDecided { cause },
                     ..
-                } => Some(cause.clone()),
+                } => Some(*cause),
                 _ => None,
             });
         let cause = cause.expect("the node decided the close");
         assert!(
-            cause.as_deref().is_none_or(|cause| !is_fault_cause(cause)),
+            cause.is_none_or(|cause| !cause.is_fault()),
             "a neutral cause: {cause:?}"
         );
         assert!(
@@ -756,30 +763,13 @@ impl Marks {
     }
 }
 
-/// The committed fixture directory.
-fn fixtures() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
-}
-
-/// Saved Plan `plan`'s committed input and pinned end record.
-fn committed(plan: SavedPlan) -> (Vec<u8>, String) {
-    let base = fixtures().join(format!("header-wire-{}", plan.name()));
-    let input = fs::read(base.with_extension("bin"))
-        .unwrap_or_else(|error| panic!("{}: {error}", plan.name()));
-    let end = fs::read_to_string(base.with_extension("end.json"))
-        .unwrap_or_else(|error| panic!("{}: {error}", plan.name()));
-    (input, end.trim_end().to_owned())
-}
-
-/// Runs a committed input as `zakura-sim record --input` does: its prefix
-/// picks the scenario, and the rest is the Plan. Returns the report with
-/// its end record's line.
-fn replay(input: &[u8]) -> (RunReport, String, WirePorts) {
+/// Runs an input as `zakura-sim record --input` does: its prefix picks the
+/// scenario, and the rest is the Plan. Returns the report with the ports.
+fn replay(input: &[u8]) -> (RunReport, WirePorts) {
     let (prefix, plan) = input.split_at(HeaderWire::SCENARIO_BYTES);
     let scenario = HeaderWire::draw(prefix);
-    let (report, lines, ports) = run_with(&scenario, Plan::from_fuzz(plan), &mut NoChecks);
-    let end = lines.last().expect("a run writes its end record").clone();
-    (report, end, ports)
+    let (report, _, ports) = run_with(&scenario, Plan::from_fuzz(plan), &mut NoChecks);
+    (report, ports)
 }
 
 /// The generated property that judges a frame labelled `label` on `row`.
@@ -791,26 +781,25 @@ fn judging(label: Label, row: &str) -> String {
     }
 }
 
-/// Each saved Plan, committed under `tests/fixtures/header-wire-*.bin`
-/// with its sidecar, replays to its pinned end record,
-/// `header-wire-*.end.json`. Its prefix picks the saved scenario. The
-/// honest sync reaches the 120-header tip with `conformant-never-closes`
-/// and `session/honest-never-punished` held, and each act's frame gets its
-/// label with the matching `<label>-closes` held, applied. No run fails.
-///
-/// This fails if a saved Plan's end record changes. After a deliberate
-/// change, regenerate them with `regenerate_saved_plans`.
+/// Each saved Plan's input ([`wire_input`]) runs to its step budget
+/// with no property violated, no task panicked and none leaked. Its prefix
+/// picks the saved scenario. The honest sync reaches the 120-header tip
+/// with `conformant-never-closes` and `session/honest-never-punished`
+/// held, each act's frame gets its label with the matching
+/// `<label>-closes` held, applied, and the progress fixture reaches its one
+/// successor with `header-sync/honest-progress` held.
 #[test]
-fn saved_plans_replay_their_end_records() {
+fn saved_plans_reach_their_histories() {
     for plan in SavedPlan::ALL {
-        let (input, pinned) = committed(plan);
+        let input = wire_input(plan);
         assert_eq!(
             HeaderWire::draw(&input[..2]),
             plan.scenario(),
             "{}",
             plan.name()
         );
-        let (report, end, ports) = replay(&input);
+        let (report, ports) = replay(&input);
+        assert_eq!(report.end.outcome, Outcome::Budget, "{}", plan.name());
         assert_eq!(
             report.end.harness,
             None,
@@ -855,14 +844,243 @@ fn saved_plans_replay_their_end_records() {
                 assert!(labelled, "{}: no frame got {:?}", plan.name(), act.label());
                 held(&judging(act.label(), row));
             }
+            SavedPlan::HonestProgress => {
+                held(HONEST_PROGRESS);
+                held(HONEST_NEVER_PUNISHED);
+                assert_eq!(ports.selected_tip(), Chain::main(51).tip(&ports.fixture));
+            }
+            SavedPlan::Reopen => {
+                held(HONEST_NEVER_PUNISHED);
+                let [(_, first, _), (_, second, _), ..] = header_sessions(&report)[..] else {
+                    panic!("{}: two header sessions", plan.name());
+                };
+                assert_eq!(first.0, second.0, "{}: one connection", plan.name());
+                assert_ne!(first.1, second.1, "{}: two QUIC streams", plan.name());
+            }
+            SavedPlan::OldPageAfterReopen => old_page_judged_after_reopen(&report),
         }
+        for reported in &report.properties {
+            assert!(
+                matches!(
+                    reported.outcome,
+                    PropertyOutcome::Held { .. } | PropertyOutcome::NotApplicable { .. }
+                ),
+                "{}: {} is {:?}",
+                plan.name(),
+                reported.property,
+                reported.outcome
+            );
+        }
+        let cleanup = &report.cleanup;
         assert_eq!(
-            end,
-            pinned,
-            "{}: the saved Plan's end record changed; regenerate the saved Plans if that's intended",
+            (cleanup.panicked, cleanup.leaked),
+            (0, 0),
+            "{}: {cleanup:?}",
             plan.name()
         );
     }
+}
+
+/// The old-page history, from `report`'s logged facts. The node admits a
+/// second header session on the first one's connection. The first session's
+/// first preparation is submitted before that admission and completes after
+/// it. And at that completion the node judges, on the first session's stream,
+/// a `headers` page of the preparation's own subscription that it hadn't
+/// judged before: the page the preparation was for, since the wire evidence
+/// judges an invalid page only when its preparation completes.
+fn old_page_judged_after_reopen(report: &RunReport) {
+    let entries = report.log.entries();
+    let sessions = header_sessions(report);
+    let [(_, first, first_id), (reopened, second, _), ..] = sessions[..] else {
+        panic!("old-page-after-reopen: two header sessions");
+    };
+    assert_eq!(first.0, second.0, "one connection");
+    let (submitted, prepare, subscription) = entries
+        .iter()
+        .enumerate()
+        .find_map(|(at, entry)| match &entry.obs {
+            Observation::Storage {
+                instance: 0,
+                fact:
+                    StorageFact::Submitted {
+                        id,
+                        request: StorageRequest::PrepareHeaderTarget { owner, .. },
+                        ..
+                    },
+                ..
+            } if owner.session_id == first_id => Some((at, *id, owner.request_id)),
+            _ => None,
+        })
+        .expect("the first session submits a preparation");
+    let completed = entries
+        .iter()
+        .position(|entry| {
+            matches!(
+                &entry.obs,
+                Observation::Storage {
+                    instance: 0,
+                    fact: StorageFact::Completed { id, .. },
+                    ..
+                } if *id == prepare
+            )
+        })
+        .expect("the held preparation completes");
+    assert!(
+        submitted < reopened && reopened < completed,
+        "the first preparation spans the reopen: submitted {submitted}, reopened {reopened}, \
+         completed {completed}"
+    );
+    // The first session's pages of the preparation's subscription.
+    let pages: Vec<u64> = entries
+        .iter()
+        .filter_map(|entry| match &entry.obs {
+            Observation::PeerFrame {
+                connection,
+                quic_stream: Some(quic_stream),
+                seq,
+                row: Some(row),
+                exchange: Some(exchange),
+                ..
+            } if (*connection, *quic_stream) == first
+                && row == "headers"
+                && *exchange == subscription =>
+            {
+                Some(*seq)
+            }
+            _ => None,
+        })
+        .collect();
+    let judged_at = |page: u64| {
+        entries.iter().position(|entry| {
+            matches!(
+                entry.obs,
+                Observation::FrameJudged {
+                    connection,
+                    quic_stream: Some(quic_stream),
+                    seq,
+                    ..
+                } if (connection, quic_stream) == first && seq == page
+            )
+        })
+    };
+    let late = pages
+        .iter()
+        .any(|&page| judged_at(page).is_some_and(|at| at > completed));
+    assert!(
+        late,
+        "no page of the preparation's subscription was first judged at its completion, after \
+         the reopen"
+    );
+}
+
+/// fuzz-13's saved Plans.
+const FUZZ_13: [SavedPlan; 3] = [
+    SavedPlan::Reopen,
+    SavedPlan::OldPageAfterReopen,
+    SavedPlan::Act(Act::OutcomeCrossing),
+];
+
+/// Every record a run of input `input` writes, observations and
+/// their stamps included.
+fn records(input: &[u8]) -> Vec<String> {
+    let entry = harness::find(HeaderWire::NAME).expect("the wire harness is registered");
+    let mut sink = MemorySink::default();
+    let run = (entry.run_bytes)(input, &mut sink, None);
+    match run.result {
+        Ok(_) | Err(HarnessError::Run { .. }) => {}
+        Err(error) => panic!("{error}"),
+    }
+    sink.lines()
+}
+
+/// Each of fuzz-13's saved Plans writes the same records every time: A
+/// twice, then another plan B, then A again, in one process.
+#[test]
+fn fuzz_13_saved_plans_repeat_a_a_and_a_b_a() {
+    for (index, plan) in FUZZ_13.into_iter().enumerate() {
+        let other = FUZZ_13[(index + 1) % FUZZ_13.len()];
+        let a = wire_input(plan);
+        let b = wire_input(other);
+        let first = records(&a);
+        assert_eq!(records(&a), first, "{}: A/A", plan.name());
+        assert_ne!(records(&b), first, "{}: B differs", plan.name());
+        assert_eq!(records(&a), first, "{}: A/B/A", plan.name());
+    }
+}
+
+/// The variable naming the traces a fresh-process replay child reads.
+const FUZZ_13_CHILD: &str = "ZAKURA_SIM_FUZZ_13_TRACES";
+
+/// Each of fuzz-13's saved Plans, recorded from its input,
+/// replays Exact in a fresh process: every pick, draw and observation,
+/// stamps included.
+#[test]
+fn fuzz_13_saved_plans_replay_exact_in_a_fresh_process() {
+    let entry = harness::find(HeaderWire::NAME).expect("the wire harness is registered");
+    if let Some(dir) = std::env::var_os(FUZZ_13_CHILD) {
+        for plan in FUZZ_13 {
+            let trace = TraceReader::open(&PathBuf::from(&dir).join(plan.name()))
+                .expect("the parent recorded the trace");
+            replay_with(&trace, entry, ReplayOptions::default())
+                .unwrap_or_else(|error| panic!("{}: {error}", plan.name()));
+        }
+        return;
+    }
+    let dir = TempDir::new().expect("a temporary directory");
+    for plan in FUZZ_13 {
+        let input = wire_input(plan);
+        harness::record(
+            entry,
+            RecordInput::Input(&input),
+            &dir.path().join(plan.name()),
+        )
+        .unwrap_or_else(|error| panic!("{}: {error}", plan.name()));
+    }
+    let child = Command::new(std::env::current_exe().expect("the test binary has a path"))
+        .args([
+            "--exact",
+            "fuzz_13_saved_plans_replay_exact_in_a_fresh_process",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(FUZZ_13_CHILD, dir.path())
+        .output()
+        .expect("the test binary runs");
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    assert!(
+        child.status.success(),
+        "{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    // A renamed test would match nothing and still exit cleanly.
+    assert!(
+        stdout.contains("1 passed"),
+        "the child ran the replay: {stdout}"
+    );
+}
+
+/// Each header-sync session the node admitted in `report`, in log order:
+/// where its `Session` row is, its connection and QUIC stream, and its
+/// session ID.
+fn header_sessions(report: &RunReport) -> Vec<(usize, (u64, u64), u64)> {
+    report
+        .log
+        .entries()
+        .iter()
+        .enumerate()
+        .filter_map(|(at, entry)| match entry.obs {
+            Observation::Session {
+                connection,
+                quic_stream,
+                kind,
+                session_id,
+                ..
+            } if kind == ZAKURA_STREAM_HEADER_SYNC => {
+                Some((at, (connection, quic_stream), session_id))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// `over-credit-objects` under eager delivery holds `sim/no-livelock`.
@@ -879,50 +1097,7 @@ fn over_credit_objects_eager_delivery_holds_no_livelock() {
         .into_iter()
         .chain([0; 8192])
         .collect();
-    let (report, _, _) = replay(&input);
+    let (report, _) = replay(&input);
     assert_eq!(report.end.harness, None, "{:?}", report.end);
     assert_eq!(report.end.violation, None, "{:?}", report.end);
-}
-
-/// Rewrites every saved Plan: its input, its sidecar and its end record.
-/// The honest sync's Plan is the first of M5.1's 64 inputs, and each act's
-/// is the default Plan, the one M5-E1's action test runs. Run it with
-/// `RUSTFLAGS="--cfg zakura_sim" cargo test -p zakura-sim --test
-/// header_wire_lifecycle -- --ignored regenerate_saved_plans`.
-#[test]
-#[ignore = "rewrites the committed saved Plans"]
-fn regenerate_saved_plans() {
-    for plan in SavedPlan::ALL {
-        let bytes = match plan {
-            SavedPlan::HonestSync => match inputs(1, 16_384).remove(0) {
-                PlanInput::Bytes(bytes) => bytes,
-                _ => unreachable!("inputs are bytes"),
-            },
-            SavedPlan::Act(_) => Vec::new(),
-        };
-        let input: Vec<u8> = plan.tag().into_iter().chain(bytes).collect();
-        let (_, end, _) = replay(&input);
-        let base = fixtures().join(format!("header-wire-{}", plan.name()));
-        fs::write(base.with_extension("bin"), &input).expect("the fixture directory exists");
-        let scenario = serde_json::to_value(plan.scenario()).expect("scenarios serialize");
-        let sidecar = format!(
-            "# The committed fuzz input `header-wire-{name}.bin`: the harness that\n\
-             # runs it, the generator version it was built for, and its SHA-256. Its\n\
-             # first two bytes pick the saved `{name}` scenario, and\n\
-             # `header-wire-{name}.end.json` is its pinned end record.\n\
-             harness = \"{harness}\"\n\
-             generator = {generator}\n\
-             sha256 = \"{digest}\"\n\
-             scenario_sha256 = \"{scenario}\"\n\
-             source = \"crates/zakura-sim/tests/header_wire_lifecycle.rs\"\n",
-            name = plan.name(),
-            harness = HeaderWire::NAME,
-            generator = HeaderWire::GENERATOR,
-            digest = seed::sha256(&input),
-            scenario = seed::scenario_sha256(&scenario),
-        );
-        fs::write(base.with_extension("toml"), sidecar).expect("the fixture directory exists");
-        fs::write(base.with_extension("end.json"), format!("{end}\n"))
-            .expect("the fixture directory exists");
-    }
 }

@@ -3,9 +3,12 @@
 use std::{ops::Range, sync::Arc};
 
 use zakura_header_chain::BodyWorkOwner;
-use zakura_rt::sync::{
-    atomic::{AtomicU8, Ordering},
-    downgrade, CancellationToken, Weak,
+use zakura_rt::{
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        downgrade, CancellationToken, Weak,
+    },
+    time::Instant,
 };
 
 use super::super::admission::{request_priority, RequestPriority};
@@ -28,7 +31,7 @@ macro_rules! report {
     };
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(zakura_sim)))]
 mod tests;
 
 /// Observes whether transport skipped an attempt without retaining its work or
@@ -205,16 +208,26 @@ impl TakenRequest {
         &self.items
     }
 
-    /// Keep one contiguous retry-eligible run and quietly return the rest.
+    /// Keep one contiguous retry-eligible run, return the rest, and wake the
+    /// routines waiting for work if any height returned.
+    ///
+    /// While this take held the returned heights, another routine's probe saw
+    /// them as taken, so only this wake hands them to it. The caller tests its
+    /// retry filter before it takes, so its next pass does not take these
+    /// heights again, and the wake cannot start a take/return spin.
     pub(in crate::zakura::block_sync) fn retain_range(&mut self, keep: Range<usize>) {
         assert!(keep.start <= keep.end && keep.end <= self.items.len());
-        {
+        let returned = {
             let mut inner = self.work.lock();
-            inner.state.return_unpublished(&self.items[..keep.start]);
-            inner.state.return_unpublished(&self.items[keep.end..]);
-        }
+            let below = inner.state.return_unpublished(&self.items[..keep.start]);
+            let above = inner.state.return_unpublished(&self.items[keep.end..]);
+            below || above
+        };
         self.items.truncate(keep.end);
         self.items.drain(..keep.start);
+        if returned {
+            self.work.available.notify_waiters();
+        }
     }
 
     /// Admit the retained take against its queue's budget. Derive the charge and
@@ -411,7 +424,7 @@ impl RequestWrite {
     }
 
     pub(super) fn has_height_above(&self, floor: block::Height) -> bool {
-        #[cfg(test)]
+        #[cfg(all(test, not(zakura_sim)))]
         tests::before_reset_height_check();
         self.items.last().is_some_and(|(height, _)| *height > floor)
     }
@@ -445,10 +458,25 @@ impl FrameWriteClaim for RequestWrite {
             self.expire_unwritten();
             return false;
         }
-        let started = self
-            .state
-            .compare_exchange(QUEUED, STARTED, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok();
+        let start = || {
+            self.state
+                .compare_exchange(QUEUED, STARTED, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        };
+        let started = match &self.work.body_claims {
+            // The claims lock orders the start against a BPv1 claim. A request
+            // published before the claim skips the claimed body if its frame
+            // has not started. A started frame keeps its place on the stream.
+            Some(claims) => {
+                let hashes = self.items.iter().map(|(_, item)| &item.hash);
+                let Some(started) = claims.if_all_unclaimed(hashes, Instant::now(), start) else {
+                    self.expire_unwritten();
+                    return false;
+                };
+                started
+            }
+            None => start(),
+        };
         if started {
             report!(self.reporter, RequestStep::Started);
         }
@@ -471,7 +499,7 @@ impl Drop for RequestWrite {
             }
             WRITTEN => {}
             state => {
-                #[cfg(test)]
+                #[cfg(all(test, not(zakura_sim)))]
                 tests::before_drop_cleanup();
                 self.expire_unwritten();
                 if state == STARTED {

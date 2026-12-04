@@ -15,6 +15,57 @@ All automation runs on GitHub Actions. It falls into four domains:
 > No workflow uses GCP. Node-fleet automation targets DigitalOcean and a fixed set of
 > SSH-reachable hosts instead.
 
+## Python dependencies
+
+All Python packages are declared in `scripts/pyproject.toml` and resolved into
+one `scripts/uv.lock`. Virtual environments live in `scripts/.venv`, keeping
+Python tooling artifacts out of the repository root. Use uv 0.11.8 and Python
+3.12. The `release` group contains the
+storage client; `test` includes it and the YAML test parser; `docs` contains
+codespell. Standard-library-only services still run with their system Python.
+
+From the repository root:
+
+```bash
+# Install a complete, locked test environment, without building source packages.
+uv sync --project scripts --locked --no-build --only-group test
+source scripts/.venv/bin/activate
+
+# Add a direct dependency to its owning group, then review both changed files.
+uv add --project scripts --group test 'package-name==reviewed-version'
+
+# Update a transitive package without upgrading unrelated packages.
+uv lock --project scripts --upgrade-package package-name
+
+# Audit every group for Linux and macOS on both supported architectures.
+bash scripts/check-python-dependencies.sh
+```
+
+For a pinned direct dependency, update its version with `uv add --group` rather
+than only updating the lock. Use `--only-group release` or `--only-group docs`
+for those consumers. Switching groups removes packages outside the selection.
+Do not add separate requirements files, inline script dependencies, or unpinned
+installation commands. Dependabot maintains the uv project under `scripts/` weekly, with a
+seven-day cooldown for routine updates and at most two open update PRs.
+
+The required `test success` check includes Python dependency security on every
+PR and merge-queue entry, on Python or dependency changes pushed to `main`, and
+nightly. The audit and policy tests remain required in temporary CI mode.
+Python-only changes do not enable Rust builds through the unit workflow's change
+detector. Existing CI alerts cover failures on `main` and nightly runs.
+Release-state promotion also requires an audit of the same workflow commit,
+without exposing storage credentials to that job.
+
+The audit fails on vulnerabilities, stale locks, or advisory-service errors and
+uploads its console report even on failure. No advisories are ignored. uv's
+audit command is experimental in the pinned version; dependency-policy tests
+exercise its real OSV interface against a local service, including transitive
+vulnerabilities, platform markers, and service outages. This version conservatively
+audits all reachable locked packages even when target selectors are supplied.
+Tool upgrades must keep
+those tests passing. Hashes and known-vulnerability checks do not establish that
+a package is free of undiscovered bugs or malicious behavior.
+
 ## Merge-gating CI
 
 These workflows run on pull requests, pushes to `main` / `feat/**` / `release/**`, and (where noted) in the merge queue. `merge_group` triggers ignore path filters, so queued merges are always revalidated against the latest `main`.
@@ -22,17 +73,18 @@ These workflows run on pull requests, pushes to `main` / `feat/**` / `release/**
 | Workflow | What it does | Triggers |
 | --- | --- | --- |
 | `lint.yml` | Clippy, rustfmt, `cargo deny`, feature checks. A nightly scheduled run adds the expensive non-gating unused-deps lint. | PR/push on lint-relevant paths; merge queue; nightly; manual |
-| `tests-unit.yml` | Unit-test suite via `cargo nextest` on an OS matrix. Nightly run covers release mode. Also runs `scripts/check-crate-publish-graph.sh` so a skipped dependent whose crates.io index manifest still pins an old major cannot merge, and, nightly and on manual dispatch only, lints and tests `zakura-rt`, `zakura-scheduler`, `zakura-sim` and `zakura-network`'s header-sync scheduler tests under `--cfg zakura_sim`, checks the planted bypass patches under `qa/planted/`, and runs the `zakura-rt` and `zakura-scheduler` sim tests in release mode and under AddressSanitizer. No simulator job runs on pull requests or pushes. | Every PR (self-gated by a `changes` job); push on Rust-relevant paths; merge queue; nightly; manual |
+| `tests-unit.yml` | Unit-test suite via `cargo nextest` on an OS matrix. Nightly run covers release mode. Also runs `scripts/check-crate-publish-graph.sh` so a skipped dependent whose crates.io index manifest still pins an old major cannot merge, and, nightly and on manual dispatch only, lints and tests `zakura-rt`, `zakura-scheduler`, `zakura-sim` and `zakura-network`'s header-sync scheduler tests under `--cfg zakura_sim`, and runs the `zakura-rt` and `zakura-scheduler` sim tests in release mode and under AddressSanitizer. Pull requests with Rust changes, pushes and the merge queue only compile-check the simulator build (`sim-check`, about 2 minutes). The simulator suites never run there. The planted bypass patches and the fuzz targets' seeds live in the QA store, so the joint-run droplet checks them (`deploy/mutation-joint/README.md`). | Every PR (self-gated by a `changes` job); push on Rust/Python/dependency paths; merge queue; nightly; manual |
 | `test-crates.yml` | Builds each workspace crate standalone under its feature combinations. | PR/push on crate-relevant paths; merge queue; manual |
-| `semver-checks.yml` | Runs semver checks for affected publishable crates. | PR/push on semver-relevant paths; merge queue; manual |
+| `semver-checks.yml` | Runs semver checks for affected publishable crates. | Every PR; push on semver-relevant paths; merge queue; manual |
 | `test-docker.yml` | Builds the production runtime image once, then smoke-tests its packaged binaries, privilege drop, default startup, and combined config overrides. | PR/push on Cargo, Docker, `zakurad`, or runtime-config paths; weekly; manual |
 | `zakura-e2e.yml` | The heaviest PR-path job, isolated in its own workflow: regtest docker-compose end-to-end gate, multi-node testkit test, block-sync fuzz on every push to `main`, and long four-node modes nightly. PR runs are gated by a `changes` job or the `run-zakura-e2e` label. | PR/push (self-gated), merge queue, nightly, manual |
-| `docs-check.yml` | markdownlint, codespell, and lychee link checking over all Markdown. | PR/push on Markdown paths |
+| `docs-check.yml` | markdownlint, codespell, and lychee checking of links between repository files over all Markdown. External links are left to `external-links.yml`. | PR/push on Markdown paths |
+| `external-links.yml` | Checks external Markdown links with lychee and fails only for a link that has been broken on every daily run for 7 days, so short outages of linked sites never alert. The failure history is kept in the Actions cache. | Daily, manual |
 | `legacy-pages.yml` | Validates the legacy Pages redirect to the canonical download page. Publishing requires a manual run from `main`. | PR/push on redirect paths, manual |
 | `changelog.yml` | Requires one fragment for Rust/Cargo.toml PRs and tests release assembly. | Every PR/push/merge group |
 | `coverage.yml` | llvm-cov + nextest coverage uploaded to Codecov. A 120-minute instrumented build, kept off the PR path. | Push to `main`/`release/**`, nightly, manual |
 | `benchmarks.yml` | Criterion benchmarks. Runs on PRs carrying the `C-benchmark` label; results publish to the dashboard data on `gh-pages/dev/bench`. | Labeled PRs, manual |
-| `zcashd-compat-regtest.yml` | zcashd interoperability regtest suite (spawns fresh `zakurad` + `zcashd`, no external infrastructure). Runs for changes to the compatibility code, tests, or manifest. | PR on relevant paths, nightly, manual |
+| `zcashd-compat-regtest.yml` | zcashd interoperability regtest suite (spawns fresh `zakurad` + `zcashd`, no external infrastructure), once with today's pool and once with the pool core. Runs for changes to the compatibility code, tests, manifest, or pool core. | PR on relevant paths, nightly, manual |
 
 ## Release pipeline
 
@@ -46,6 +98,7 @@ These workflows run on pull requests, pushes to `main` / `feat/**` / `release/**
   the protected release gate.
 - **`prepare-release-pr.yml`** — manual: mechanically prepares a release PR for a given tag (crate bumps chosen by `cargo-semver-checks` against the base tag, zakura version, lockfile, config fixture, end-of-support floor, changelog assembly via `scripts/prepare-release.sh`), verifies with `make pre-release`, and opens a draft PR through the release GitHub App. Judgment items (bump-level review, end-of-support halt height via `#zakura-collab` or Dev/Sean, changelog curation) stay with the reviewer and are gated by `release-pr-readiness.yml`; a `dry_run` input uploads the diff as an artifact instead of opening a PR.
 - **`update-release-state.yml`** — manual + weekly: imports the newest Mainnet release-state bundle from the release-state publisher — checkpoint list, VCT frontier, subtree roots, and historical frontier grid, digest-verified and append-only over the committed files — and opens a draft PR for human review. End-of-support changes belong to release preparation. Release creation itself never fetches from R2; `make pre-release` validates only the committed state.
+- **`update-testnet-checkpoints.yml`** — manual + weekly: generates new Testnet checkpoints with `zakura-checkpoints` RPC mode on the `zakura-testnet-deployer` runner, cross-checks each hash against the other Testnet fleet nodes, and opens or refreshes one draft PR (branch `release/testnet-checkpoint-update`) from a GitHub-hosted job through the release GitHub App. Exits green with no PR when there are no new checkpoints; a `dry_run` input skips the PR.
 
 ## Fleet operations (DigitalOcean)
 
@@ -97,7 +150,7 @@ For handoff runs, artifacts include `samples.jsonl`, the last successful `metric
 ## Conventions
 
 - **Merge queue, not Mergify.** PRs land through GitHub's native merge queue; `lint.yml`, `tests-unit.yml`, `test-crates.yml`, `semver-checks.yml`, and `zakura-e2e.yml` re-run on every queued entry via `merge_group`.
-- **Required unit-test check.** Only `test success` is intended to be globally required. `tests-unit.yml` therefore triggers on every PR: its lightweight `changes` job detects test-relevant paths, the heavy jobs skip on irrelevant PRs, and its always-running `re-actors/alls-green` summary reports exactly once. `lint.yml`, `test-crates.yml`, and `semver-checks.yml` retain workflow-level PR path filters and are advisory checks, avoiding any runner use when they are irrelevant. `zakura-e2e.yml` remains independently self-gated. When changing the unit workflow's relevant paths, update both its `push.paths` globs and its `changes` filter. Keep `allowed-skips` limited to jobs whose documented `if:` conditions deliberately skip them; update the detector, job conditions, and summary together. There is no separate patch workflow to keep in sync. The `crates.io publish graph` job is in this workflow for that reason: semver-checks cannot see a dependency major underneath unchanged type names, and an advisory workflow would not keep `main` publishable.
+- **Required PR checks.** `test success` and `semver-checks` are required. `tests-unit.yml` therefore triggers on every PR: its lightweight `changes` job detects test-relevant paths, the heavy jobs skip on irrelevant PRs, and its always-running `re-actors/alls-green` summary reports exactly once. `semver-checks.yml` also triggers on every PR, selecting affected publishable crates and reporting success without heavy package jobs when none are affected. Keep its summary required in the repository ruleset, and keep the workflow enabled in temporary CI mode. `lint.yml` and `test-crates.yml` retain workflow-level PR path filters and are advisory checks. `zakura-e2e.yml` remains independently self-gated. When changing the unit workflow's relevant paths, update both its `push.paths` globs and its `changes` filter. Keep `allowed-skips` limited to jobs whose documented `if:` conditions deliberately skip them; update the detector, job conditions, and summary together. There is no separate patch workflow to keep in sync. The `crates.io publish graph` job is in this workflow for that reason: semver-checks cannot see a dependency major underneath unchanged type names, and an advisory workflow would not keep `main` publishable.
 - **Crate inputs are broader than Rust source.** Keep `crates/**` in the lint, unit-test, and crate-build relevant-path sets. Crates consume non-Rust build and test inputs including verifying keys, protobufs, snapshots, checkpoints, and test vectors; narrowing this to `*.rs` and Cargo manifests would let those inputs change without running the affected checks. Keep `rust-toolchain.toml` in the lint paths as well because the supply-chain job's Rust setup consumes the repository toolchain file.
 - **Label-gated heavy jobs.** `C-benchmark` runs benchmarks on a PR; `run-zakura-e2e` forces the e2e suite on a PR that wouldn't otherwise trigger it.
 - **Failure alerts.** `ci-alerts.yml` posts to `#zakura-alerts` each time a watched workflow fails on `main`, naming the failed jobs and, for a push, the commit. A passing run posts nothing, so check CI to see a fix land. Every scheduled or branch-push workflow must appear in the watch list or have a documented exception in `scripts/test_ci_alert.py`. The coverage test parses all workflow files and runs when any workflow changes. Tag-only release pushes, PRs, and manual runs are outside the central alert policy. The bake and VCT canary have their own failure alerts. Continuous-sync failures alert unless the audit is the sole failure and confirms that its notifications were delivered or intentionally suppressed. Its existing incident cache and reminder interval still control repeated fleet alerts. The upstream triage pilot remains explicitly muted. The reaper is watched because its separate stale-image alerts do not report failed cleanup runs. Steps marked `continue-on-error` cannot trigger an alert, because their run still passes. Dispatch the workflow manually to post a test message.

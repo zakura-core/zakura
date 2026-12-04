@@ -44,7 +44,7 @@ pub(super) enum SequencerEvidence {
         invalid: zakura_header_chain::ConsensusBodyInvalid,
     },
     Misbehavior {
-        peer: ZakuraPeerId,
+        supplier: BlockSupplier,
         reason: BlockSyncMisbehavior,
     },
 }
@@ -128,7 +128,7 @@ pub(super) struct ReceivedBody {
     pub(super) body: super::super::reorder::BodyFacts,
     pub(super) bytes: u64,
     pub(super) admitted_estimate_bytes: Option<u64>,
-    pub(super) peer: ZakuraPeerId,
+    pub(super) supplier: BlockSupplier,
 }
 
 /// How a chain-tip reset was classified.
@@ -348,6 +348,25 @@ impl SequencerState {
         self.pending_evidence.len()
     }
 
+    /// Check the sequencer's maintained totals and the retry episode: a
+    /// scheduled retry belongs to an episode, and an episode exactly when it
+    /// has counted a refusal.
+    #[cfg(any(test, feature = "p2p-fuzz"))]
+    pub(super) fn assert_invariants(&self) {
+        self.sequencer.assert_invariants();
+        if self.submission_retry.at.is_some() {
+            assert!(
+                self.submission_retry.started_at.is_some(),
+                "a submission retry is scheduled outside a retry episode"
+            );
+        }
+        assert_eq!(
+            self.submission_retry.attempt > 0,
+            self.submission_retry.started_at.is_some(),
+            "a retry episode counts its refusals"
+        );
+    }
+
     /// Build the progress view from this state and IO's observations.
     pub(super) fn view(
         &self,
@@ -446,7 +465,7 @@ impl SequencerState {
             body.body,
             body.bytes,
             body.admitted_estimate_bytes,
-            body.peer,
+            body.supplier,
         ) {
             AcceptOutcome::Buffered { .. } => BodyAcceptance::Buffered,
             AcceptOutcome::Redundant { .. } => BodyAcceptance::Redundant,
@@ -963,7 +982,7 @@ impl SequencerState {
                     };
                     let disconnects = reason.proves_tampered_body();
                     let action = SequencerEvidence::Misbehavior {
-                        peer: applying.source_peer.clone(),
+                        supplier: applying.supplier.clone(),
                         reason,
                     };
                     // The driver disconnects a proven tampering supplier, so that

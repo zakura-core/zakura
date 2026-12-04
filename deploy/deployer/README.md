@@ -99,12 +99,23 @@ The workflow is manual (`workflow_dispatch`). Inputs:
 - `no_restart` — stage binary/config/unit without restarting, default `false`.
 - `p2p_stack` — optionally override the selected node with `dual`, `zakura`, or
   `legacy`. The default `auto` preserves the fleet's dual-stack role.
+- `mempool_implementation` — optionally put the selected node on `default`,
+  `classic` or `core`. The default `auto` leaves it on zakurad's default.
+- `tx_relay` — turn on `[network.zakura.tx_relay]` for the selected node. The
+  deployer refuses it unless the node runs the `core` pool on a `dual` or
+  `zakura` stack, since zakurad would otherwise leave it off without saying so.
+- `setup` — optionally put the selected node on `legacy` (legacy P2P and the
+  classic pool) or `v2` (dual P2P, the pool core and tx-relay), for comparing
+  pools on real peers. The default `auto` keeps the fleet's setup, and
+  deploying a node with `auto` again restores it. It can't be combined with
+  `p2p_stack`, `mempool_implementation` or `tx_relay`.
 - `header_sync_trace` — write structured canary traces under
   `/mnt/data/traces/header-chain-canary`; defaults to `false`.
 - `node` — optional deployer node name; blank deploys the whole fleet.
 
-Explicit `p2p_stack` overrides and `header_sync_trace = true` require an
-explicit `node`, preventing canary settings from being applied fleet-wide.
+Explicit `p2p_stack`, `mempool_implementation` or `setup` overrides,
+`tx_relay = true` and `header_sync_trace = true` require an explicit `node`,
+preventing canary settings from being applied fleet-wide.
 
 The generated CI config uses Testnet ports, public RPC at `0.0.0.0:18232`, and
 explicitly sets `vct_fast_sync = false`, which keeps checkpoint sync available
@@ -205,6 +216,8 @@ and deploys it to:
 - `asia-pacific-0` — `root@168.144.173.250`
 - `zakura-compat` — `root@159.203.113.196`
 - `archive-vct-off` — `root@104.131.174.28`
+- `asia-hedged` — `root@68.183.178.89`
+- `asia-scored` — `root@206.189.45.15`
 
 The first nine run a hand-provisioned `zakurad` systemd service.
 `zakura-compat` runs `zakurad-compat` alongside a native `zcashd` sidecar on the
@@ -221,6 +234,18 @@ lifecycle is failed`. The fleet is binary-only, so that setting lives in the
 node's own config; flipping this host to config-managed without carrying it
 across would silently reintroduce the stall.
 
+Mainnet Linux nodes use the selected deployment ref except for `asia-scored`,
+which stays pinned to the build that supports its experiment config. The default
+deployment template enables scoring and hedging when it renders a Mainnet node
+config. Set `manage_config = true` on a new fleet entry if the deployer will
+install its config and service. For a hand-provisioned node, include the same
+setting in its initial config, as on the Mac verifier:
+
+```toml
+[network.block_download_score_and_hedge]
+enabled = true
+```
+
 One fleet entry buys three things, because the dashboard and the alerting both
 derive from the same config. `zakura-mainnet-deploy.yml` copies the generated
 `nodes.ci.toml` into `/opt/zakura-mainnet-dashboard/nodes.toml`, so a node added
@@ -234,8 +259,9 @@ A node only becomes deployable once the deployer runner can reach it. The fleet'
 deploy key is `zakura-mainnet-deployer@us-east-0`; it must be in the node's
 `~/.ssh/authorized_keys`, and the node's address must be in the workflow's
 host-key pin list. A host that is missing the key fails the deploy with
-`Permission denied (publickey)` at the scp step, after a successful build. One-time runner bootstrap from an operator machine with SSH access
-and CI credentials in `~/agents-env`:
+`Permission denied (publickey)` at the scp step, after a successful build.
+One-time runner bootstrap from an operator machine with SSH access and CI
+credentials in `~/agents-env`:
 
 ```bash
 cd deploy/deployer
@@ -244,6 +270,9 @@ cd deploy/deployer
 
 The workflow is manual (`workflow_dispatch`) with the same inputs as testnet
 (`ref` defaults to `main`, plus `force_rebuild`, `no_restart`, `node`).
+Use `operation=dashboard` to refresh the status site and profiler tunnels from
+the selected workflow branch. The dashboard operation ignores binary deployment
+inputs.
 
 **Binary-only deploy (`manage_config = false`).** The mainnet nodes were
 provisioned by hand with rich, per-node configs — `external_addr`, custom peers,
@@ -264,8 +293,22 @@ is separate future work.
 The workflow refreshes a fleet status dashboard on `us-east-0`:
 
 - service: `zakura-mainnet-dashboard.service`
-- URL: `http://159.65.183.89:8090/`
+- URL: `https://status.mainnet.zakura.valargroup.dev/` (Caddy; the server
+  listens on `127.0.0.1:8090` only)
 - install dir: `/opt/zakura-mainnet-dashboard`
+
+The fleet pages (`/`, `/node/*`, `/profile/*`) and their data (`/data*`) need a
+shared password: visitors sign in at a login page and get a one-week cookie
+(`/logout` clears it). The public APIs (`/ironwood-status.json`, `/v1/*`) and
+`/healthz` stay open, and processes on the host reading `127.0.0.1:8090`
+directly (the fleet watchdog) need no login. The password is the repository
+secret `ZAKURA_STATUS_DASHBOARD_PASSWORD`; each deploy writes only its hash to
+`/etc/zakura-mainnet-dashboard/dashboard.env` (root, mode 600). Login cookies
+are signed with a key the server makes at startup and never stores, so every
+dashboard restart (each deploy) signs everyone out. To change the password,
+update the secret and redeploy. Without the secret the deploy fails rather than
+serving the pages openly. Logins are accepted only through the HTTPS hostnames;
+the server listens on loopback.
 
 It also installs the public broadcast-only JSON-RPC gateway on the same host
 (see `deploy/gateway/`):
@@ -318,18 +361,20 @@ unreachable, malformed, or serves a stale collector snapshot for at least 10
 minutes. It posts one recovery message when a node or dashboard recovers.
 Persistent failures do not post on every poll cycle.
 
-Restart deploys write a 20-minute suppression marker before touching the fleet.
-The mainnet workflow writes it locally on `us-east-0`; the testnet workflow
-refreshes it on `us-east-0` over SSH on a best-effort basis. While the marker is
-in the future, new failure alerts are logged but not posted to Slack.
+Mainnet restart deploys write a 20-minute fleet mute on `us-east-0` after build
+and profiler preparation. A systemd drop-in preserves the marker through the
+workflow's watchdog restart. Deploys that restart `zakura-compat` also write
+`/run/zakura-watchdog/deployment-suppressed-until` on that node to mute the
+dedicated compatibility check. Both checks continue collecting observations.
 
-Restart deploys that include `zakura-compat` also refresh that host's node-local
-compatibility marker (`/run/zakura-watchdog/deployment-suppressed-until`) before
-`zakurad-compat` restarts. The compatibility checker reports it with every probe,
-and only the fleet watchdog's compatibility lane honors it, for at most 20
-minutes. It stays in the workflow so rollback refs whose deployer predates the
-marker remain covered. See `deploy/runner/README.md` for compatibility
-monitoring and its `operation=monitoring` stages.
+After deploying `zakura-compat`, the workflow waits up to 10 minutes for peering,
+RPC and height checks to pass, then waits up to one minute for a fresh, healthy
+sidecar observation on the fleet dashboard. The workflow fails if readiness
+times out.
+Cleanup clears both markers after the watchdog refresh and readiness check,
+including on failure or cancellation when the runner remains available. Any
+marker left behind expires 20 minutes after it was written. See
+`deploy/runner/README.md` for the compatibility checks and alert behavior.
 
 Manual dry run from `us-east-0`:
 

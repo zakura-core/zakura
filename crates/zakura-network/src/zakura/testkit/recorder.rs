@@ -11,8 +11,47 @@ use std::{
 use tracing::debug;
 
 use crate::zakura::{
-    legacy_gossip_streams, Frame, Peer, Service, SinkReject, Stream, ZakuraConnId, ZakuraPeerId,
+    Frame, Peer, Service, SinkReject, Stream, ZakuraConnId, ZakuraPeerId,
+    LOCAL_MAX_CONTROL_FRAME_BYTES,
 };
+
+/// The capability bit of the recorder's test streams. No production service
+/// declares it.
+pub const ZAKURA_CAP_TEST_RECORDER: u64 = 1 << 30;
+
+/// The recorder's persistent test stream kind. No production service
+/// registers it.
+pub const TEST_RECORDER_STREAM: u16 = 40;
+
+/// The recorder's request-response test stream kind. No production service
+/// registers it.
+pub const TEST_RECORDER_REQUEST_STREAM: u16 = 41;
+
+/// The version of both recorder test streams.
+pub const TEST_RECORDER_STREAM_VERSION: u16 = 1;
+
+const TEST_RECORDER_STREAMS: [Stream; 2] = [
+    Stream {
+        kind: TEST_RECORDER_STREAM,
+        version: TEST_RECORDER_STREAM_VERSION,
+        frame_cap: LOCAL_MAX_CONTROL_FRAME_BYTES,
+        capability: ZAKURA_CAP_TEST_RECORDER,
+        ..Stream::PERSISTENT
+    },
+    Stream {
+        kind: TEST_RECORDER_REQUEST_STREAM,
+        version: TEST_RECORDER_STREAM_VERSION,
+        frame_cap: LOCAL_MAX_CONTROL_FRAME_BYTES,
+        capability: ZAKURA_CAP_TEST_RECORDER,
+        ..Stream::REQUEST_RESPONSE
+    },
+];
+
+/// The streams an [`InboundRecorder`] declares: one persistent and one
+/// request-response test kind.
+pub fn recorder_streams() -> &'static [Stream] {
+    &TEST_RECORDER_STREAMS
+}
 
 /// One frame delivered to an [`InboundRecorder`].
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -127,7 +166,7 @@ impl Service for InboundRecorder {
     }
 
     fn streams(&self) -> &[Stream] {
-        legacy_gossip_streams()
+        recorder_streams()
     }
 
     fn owns_connection_for_peer(&self, peer: &ZakuraPeerId, conn_id: ZakuraConnId) -> bool {
@@ -218,9 +257,9 @@ mod tests {
             conn_id,
             peer_id,
             None,
-            crate::zakura::ZAKURA_CAP_LEGACY_GOSSIP,
+            ZAKURA_CAP_TEST_RECORDER,
             crate::zakura::ServicePeerDirection::Outbound,
-            HashMap::from([(crate::zakura::ZAKURA_STREAM_GOSSIP, stream)]),
+            HashMap::from([(TEST_RECORDER_STREAM, stream)]),
             cancel_token,
             crate::zakura::CloseCause::new(),
         );

@@ -14,17 +14,17 @@ use zakura_rt::{
 
 use super::trace::{DialOwner, DialPhase, DiscoveryDialPhaseEvent};
 use crate::zakura::{
-    handler::DialRegistration, ZakuraEndpoint, ZakuraHandlerError, ZakuraLocalLimits, ZakuraPeerId,
-    ZakuraTrace,
+    handler::DialRegistration, transport::RegisteredPeers, ZakuraEndpoint, ZakuraHandlerError,
+    ZakuraLocalLimits, ZakuraPeerId, ZakuraTrace,
 };
 
 #[cfg(any(test, feature = "p2p-fuzz"))]
-mod model;
+mod replay;
 mod state;
-#[cfg(test)]
+#[cfg(all(test, not(zakura_sim)))]
 mod tests;
 #[cfg(any(test, feature = "p2p-fuzz"))]
-pub use model::{replay_redial_bytes, RedialReplaySummary};
+pub use replay::{replay_redial_bytes, RedialReplaySummary};
 
 use state::{RedialNext, RedialStart, RedialState};
 
@@ -128,7 +128,7 @@ pub(crate) enum RedialEnd {
 
 /// Outcome of one dial attempt, as seen by [`run_dial_supervisor`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-enum DialResult {
+pub(super) enum DialResult {
     /// Connected and served at least [`ZAKURA_REDIAL_HEALTHY_CONNECTION`].
     Healthy,
     /// Failed to establish, or served only briefly (e.g. a duplicate was closed).
@@ -155,13 +155,15 @@ enum DialResult {
 /// supplies the real dial attempt and the supervisor's registration watch.
 ///
 /// No attempt starts once `stop` is cancelled. The caller bounds an attempt
-/// that is already in flight.
+/// that is already in flight. When `registered` is set, it turns `true` once
+/// one of this dial's own connections registers.
 pub(crate) async fn native_dial_supervised(
     endpoint: ZakuraEndpoint,
     node_addr: NodeAddr,
     limits: ZakuraLocalLimits,
     policy: RedialPolicy,
     stop: CancellationToken,
+    registered: Option<watch::Sender<bool>>,
 ) -> RedialEnd {
     let Ok(peer_id) = ZakuraPeerId::new(node_addr.id.as_bytes().to_vec()) else {
         tracing::warn!(?node_addr, "invalid Zakura bootstrap node id; not dialing");
@@ -169,21 +171,40 @@ pub(crate) async fn native_dial_supervised(
     };
 
     let shutdown = endpoint.background_shutdown_token();
-    let registered = endpoint.supervisor().subscribe();
+    let registered_peers = endpoint.supervisor().registered_peers();
     let trace = endpoint.trace();
-    let supervised = run_dial_supervisor(peer_id, registered, trace, policy, stop, move || {
-        let endpoint = endpoint.clone();
-        let node_addr = node_addr.clone();
-        let limits = limits.clone();
-        Box::pin(async move {
-            let (registration, registered) = oneshot::channel();
-            score_dial(
-                super::dialer::native_bootstrap_dial(&endpoint, node_addr, &limits, registration),
-                registered,
-            )
-            .await
-        }) as Pin<Box<dyn Future<Output = DialResult> + Send>>
-    });
+    let supervised =
+        run_dial_supervisor(peer_id, registered_peers, trace, policy, stop, move || {
+            let endpoint = endpoint.clone();
+            let node_addr = node_addr.clone();
+            let limits = limits.clone();
+            let registered = registered.clone();
+            Box::pin(async move {
+                let (registration, report) = oneshot::channel();
+                let serve = super::dialer::native_maintained_dial(
+                    &endpoint,
+                    node_addr,
+                    &limits,
+                    registration,
+                );
+                let Some(registered) = registered else {
+                    return score_dial(serve, report).await;
+                };
+                // Pass the report on to `score_dial`, raising `registered` on the way.
+                let (forward, forwarded) = oneshot::channel();
+                let relay = async move {
+                    if let Ok(report) = report.await {
+                        if matches!(report, DialRegistration::Registered) {
+                            registered.send_replace(true);
+                        }
+                        let _ = forward.send(report);
+                    }
+                };
+                futures::future::join(score_dial(serve, forwarded), relay)
+                    .await
+                    .0
+            }) as Pin<Box<dyn Future<Output = DialResult> + Send>>
+        });
 
     // Endpoint shutdown cancels this token; stop maintaining the dial promptly
     // rather than looping on against a torn-down router. A `maintain` policy
@@ -202,7 +223,7 @@ pub(crate) async fn native_dial_supervised(
 ///
 /// Health counts from the `Registered` report, not from the dial's start, so
 /// transport and control-handshake setup earn no healthy-connection credit.
-async fn score_dial(
+pub(super) async fn score_dial(
     serve: impl Future<Output = Result<(), ZakuraHandlerError>>,
     registration: oneshot::Receiver<DialRegistration>,
 ) -> DialResult {
@@ -246,7 +267,7 @@ async fn score_dial(
 /// so the loop is unit-testable without real network I/O.
 async fn run_dial_supervisor<F>(
     peer_id: ZakuraPeerId,
-    registered: watch::Receiver<Vec<ZakuraPeerId>>,
+    registered: RegisteredPeers,
     trace: ZakuraTrace,
     policy: RedialPolicy,
     stop: CancellationToken,
@@ -271,7 +292,7 @@ where
 /// supervisor's registration watch. [`RedialState`] decides what they do.
 struct RedialIO<F> {
     peer_id: ZakuraPeerId,
-    registered: watch::Receiver<Vec<ZakuraPeerId>>,
+    registered: RegisteredPeers,
     dial: F,
     trace: ZakuraTrace,
     /// Once cancelled, no attempt starts.
@@ -341,6 +362,17 @@ where
                     (DialResult::lasting(registered_for), attempt)
                 }
             };
+
+            // A stopped dial ends with the attempt it owned, without waiting on
+            // another connection's deregistration or a backoff first.
+            if self.stop.is_cancelled() {
+                return match state.record(result) {
+                    RedialNext::Stop if result == DialResult::AlpnMismatch => {
+                        RedialEnd::AlpnMismatch
+                    }
+                    _ => RedialEnd::Ended,
+                };
+            }
 
             // The connection deregistration can land after the dial future returns.
             // Wait for the watch to catch up before applying this attempt's result,
@@ -421,18 +453,18 @@ where
                 changed = registrations.changed(), if watching => {
                     watching = changed.is_ok();
                     if watching {
-                        attempt.observe_registration(registrations.borrow().contains(&self.peer_id));
+                        attempt.observe_registration(registrations.names(&self.peer_id));
                     }
                 }
             }
         };
-        attempt.observe_registration(self.registered.borrow().contains(&self.peer_id));
+        attempt.observe_registration(self.registered.names(&self.peer_id));
         result
     }
 
     /// Whether the peer is registered now, marking the watch seen.
     fn peer_is_registered(&mut self) -> bool {
-        self.registered.borrow_and_update().contains(&self.peer_id)
+        self.registered.names_and_mark_seen(&self.peer_id)
     }
 }
 
@@ -498,7 +530,7 @@ impl Drop for TracedAttempt {
 /// unrelated peer-set changes always. Returns `false` when the registration
 /// watch closes (node shutdown).
 async fn sleep_unless_registered(
-    registered: &mut watch::Receiver<Vec<ZakuraPeerId>>,
+    registered: &mut RegisteredPeers,
     wake_for: Option<&ZakuraPeerId>,
     wait: Duration,
 ) -> bool {
@@ -510,7 +542,7 @@ async fn sleep_unless_registered(
                 if changed.is_err() {
                     return false;
                 }
-                if wake_for.is_some_and(|peer_id| registered.borrow().contains(peer_id)) {
+                if wake_for.is_some_and(|peer_id| registered.names(peer_id)) {
                     return true;
                 }
             }
@@ -524,13 +556,13 @@ async fn sleep_unless_registered(
 /// Returns how long the peer remained registered after this observer first saw
 /// it, or `None` when the sender closes while the peer remains registered.
 async fn wait_for_peer_deregistration(
-    registered: &mut watch::Receiver<Vec<ZakuraPeerId>>,
+    registered: &mut RegisteredPeers,
     peer_id: &ZakuraPeerId,
 ) -> Option<Duration> {
     let registered_at = Instant::now();
     loop {
         registered.changed().await.ok()?;
-        if !registered.borrow_and_update().contains(peer_id) {
+        if !registered.names_and_mark_seen(peer_id) {
             return Some(registered_at.elapsed());
         }
     }

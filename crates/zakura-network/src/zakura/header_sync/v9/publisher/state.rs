@@ -15,6 +15,11 @@
 //! keeps settling. Cancellation, a closed stream, or a refused terminal write
 //! stops the publisher: state records the [`Exit`] and starts nothing more.
 //!
+//! A job that leases from an `Open`'s locators walks the target's ancestry
+//! in storage, and output bytes don't pay for that walk. [`OPEN_WALKS`]
+//! meters those walks, and while the meter owes a token, no page job starts
+//! before [`PublisherState::walk_due`].
+//!
 //! State holds values only. The runtime owner holds each permit, frame, and
 //! capacity signal, and tells state about them by identity: a [`SlotOffer`]
 //! for an `Open`, a [`CapacityWait`] for a capacity refusal, and a [`Page`]'s
@@ -25,11 +30,13 @@
 use std::{
     collections::{BTreeMap, VecDeque},
     ops::{Bound, ControlFlow},
+    time::Duration,
 };
 
 use zakura_chain::block;
 use zakura_header_chain::{EngineSnapshot, Frontier};
 use zakura_node_services::header_chain::SelectedChainMembership;
+use zakura_rt::time::Instant;
 
 use super::{
     super::{
@@ -41,10 +48,65 @@ use super::{
 use crate::zakura::{
     header_sync::wire::{AuxSchema, MAX_HS_RANGE},
     regulation::{
-        Applied, PublicationLedger, PublicationOpened, SlotId, SlotOffer, SubscriptionLimits,
-        Totals,
+        Applied, PublicationLedger, PublicationOpened, SharedBucket, SlotId, SlotOffer,
+        SubscriptionLimits, Totals,
     },
+    Cadence,
 };
+
+/// The meter on retained ancestry walks that no page pays for: four back to
+/// back, then one every five seconds per connection. The connection keeps
+/// it, so a reopened session gets no fresh burst (F-801).
+///
+/// A lease walks the target's retained ancestry down to the nearest
+/// locator. At a locator below the retained headers (at most 65,536), that
+/// walk took 143 ms in release, against 13 ms to read a full 4,000-header
+/// page and 27 µs for a one-header page. Pages pay for themselves in output
+/// bytes, and a walk no longer than its page costs no more than the page.
+///
+/// - An `Open`'s first job spends a token when it starts. A peer could close
+///   the subscription before its page is written and open again, so nothing
+///   that job writes pays for it.
+/// - A later job leases from the last header sent and usually continues the
+///   path state cached for it, without a walk. State caches a bounded number
+///   of paths across all peers, so peers that take turns can evict each
+///   other's, and a page with no record to send can wait and retry. Each
+///   later job whose leases walked more retained headers than its page
+///   carries spends a token after the walk, and so does one whose lease
+///   storage refuses after walking.
+///
+/// The token an `Open`'s first job spends is a deposit on the one job a peer
+/// can make run and then leave unwritten, and each condition below bounds
+/// what that job and the walk after it can cost. A near-tip `Open` without
+/// auxiliary records gets its token back: when its first page reaches the
+/// target in at most [`NEAR_TIP_HEADERS`] headers, and the selected tip the
+/// job read is at most that many headers above the target, the `Open`'s walk,
+/// that page, and the walk down from that tip each cover at most
+/// [`NEAR_TIP_HEADERS`] headers. That is about what a small page costs, and
+/// it doesn't depend on the page being written, so a peer that resets streams
+/// to repeat such `Open`s gets only that much work each time. A schema-1 page
+/// stays charged, because a record below the commitment-roots index can need
+/// a block read. A subscriber that reopens a few headers behind each new tip,
+/// as the reactor does, asks for no records there and keeps its tokens. An
+/// `Open` whose locator already is its target ends without a page, so its
+/// token isn't returned.
+///
+/// With no token left, a spend leaves the meter owing one, and no page job
+/// starts until a refill pays it. Every page job waits for the same refill
+/// and the subscriptions take turns, so a waiting `Open` waits at most about
+/// two refill intervals: far below a subscriber's 30 s request timeout. A
+/// subscriber that opens once per refill interval never waits.
+pub(crate) const OPEN_WALKS: Cadence = Cadence {
+    capacity: 4,
+    refill_interval: Duration::from_secs(5),
+    send_interval: Duration::from_secs(5),
+};
+
+/// The most headers a near-tip `Open` walks, sends in its first page, and
+/// follows to the selected tip while its [`OPEN_WALKS`] token comes back; see
+/// there. At the walk rate measured for `OPEN_WALKS`, 16 steps take about
+/// 35 µs (estimated, not measured).
+pub(super) const NEAR_TIP_HEADERS: u32 = 16;
 
 /// The fields an update must repeat from its `Open`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -133,6 +195,8 @@ struct InProgress {
     subscription: u64,
     /// The selected chain the job read.
     seen: Option<EngineSnapshot>,
+    /// Whether the job spent an [`OPEN_WALKS`] token.
+    walked: bool,
 }
 
 /// One page's work: the lease to take and the page it may produce.
@@ -221,19 +285,6 @@ pub(super) enum Recheck {
     Query,
 }
 
-/// What state is doing now, for a model to compare with its own view.
-#[cfg(any(test, feature = "p2p-fuzz"))]
-#[derive(Clone, Debug)]
-pub(super) struct Activity {
-    /// The subscription of the job in progress.
-    pub(super) job: Option<u64>,
-    /// Subscriptions whose terminal outcome waits to be written, in order.
-    pub(super) terminals: Vec<u64>,
-    /// Whether a terminal outcome is being written.
-    pub(super) writing: bool,
-    pub(super) exit: Option<Exit>,
-}
-
 /// The state shared between [`Publisher::apply`](super::Publisher::apply)
 /// and the publisher task.
 #[derive(Debug)]
@@ -249,6 +300,10 @@ pub(super) struct PublisherState {
     in_progress: Option<InProgress>,
     /// Jobs started, which numbers the next [`JobKey`].
     jobs_started: u64,
+    /// The connection's [`OPEN_WALKS`] meter.
+    open_walks: SharedBucket,
+    /// When the meter next lets a job that [`Self::next_job`] held back start.
+    walk_due: Option<Instant>,
     /// Terminal outcomes to write, in order.
     terminals: VecDeque<Terminal>,
     /// The slot of the terminal outcome the task is writing.
@@ -267,10 +322,18 @@ impl PublisherState {
             last_served: None,
             in_progress: None,
             jobs_started: 0,
+            open_walks: SharedBucket::new(OPEN_WALKS),
+            walk_due: None,
             terminals: VecDeque::new(),
             writing: None,
             exit: None,
         }
+    }
+
+    /// This publisher, metering its `Open` walks with its connection's
+    /// `open_walks`.
+    pub(super) fn with_open_walks(self, open_walks: SharedBucket) -> Self {
+        Self { open_walks, ..self }
     }
 
     /// Check an `Open` and apply it to the ledger under the slot `offer`. A
@@ -463,10 +526,16 @@ impl PublisherState {
     /// it ends here, without a state read and even while it is stalled, when
     /// the selected tip is no higher than its last header and differs from
     /// it.
+    ///
+    /// While the [`OPEN_WALKS`] meter owes a token at `now`, no page job
+    /// starts before [`Self::walk_due`]. An `Open`'s first job spends a token
+    /// when it starts, which [`Self::commit`] may return.
     pub(super) fn next_job<const HEADER_BYTES: usize>(
         &mut self,
         selected: Option<&EngineSnapshot>,
+        now: Instant,
     ) -> Option<Job> {
+        self.walk_due = None;
         if self.in_progress.is_some()
             || self.writing.is_some()
             || !self.terminals.is_empty()
@@ -509,6 +578,7 @@ impl PublisherState {
                 continue;
             }
             let key = JobKey(self.jobs_started);
+            let mut walked = false;
             let job = if let Position::Following(last) = subscription.position {
                 let Some(selected) = selected else {
                     continue;
@@ -565,16 +635,35 @@ impl PublisherState {
                     selected: selected.cloned(),
                 }
             };
+            // A check leases nothing.
+            if job.count > 0 {
+                if let Err(due) = self.open_walks.paid_up(now) {
+                    self.walk_due = Some(self.walk_due.map_or(due, |held| held.min(due)));
+                    continue;
+                }
+                // Only an `Open`'s first job has no parent.
+                if job.parent.is_none() {
+                    self.open_walks.charge(now);
+                    walked = true;
+                }
+            }
             self.last_served = Some(id);
             self.jobs_started = self.jobs_started.wrapping_add(1);
             self.in_progress = Some(InProgress {
                 key,
                 subscription: id,
                 seen: job.selected.clone(),
+                walked,
             });
             return Some(job);
         }
         None
+    }
+
+    /// When a job that the [`OPEN_WALKS`] meter held back at the last
+    /// [`Self::next_job`] may start, if one was.
+    pub(super) fn walk_due(&self) -> Option<Instant> {
+        self.walk_due
     }
 
     /// Whether job `key` is the job in progress. After [`Self::end_due`], a job
@@ -634,7 +723,8 @@ impl PublisherState {
     ///
     /// A page of any job but the one in progress spends nothing. Neither does
     /// a page whose subscription ended, is closing, or has its own outcome
-    /// queued.
+    /// queued. A sent first page of a near-tip `Open` without auxiliary
+    /// records returns its job's [`OPEN_WALKS`] token; see there.
     pub(super) fn commit(&mut self, key: JobKey, page: &Page) -> bool {
         let Some(job) = self.settle(key) else {
             return false;
@@ -675,6 +765,18 @@ impl PublisherState {
         {
             return false;
         }
+        let near_tip = job.seen.as_ref().is_some_and(|seen| {
+            let tip = seen.frontiers.header_best.height.0;
+            tip.saturating_sub(page.target.height.0) <= NEAR_TIP_HEADERS
+        });
+        if job.walked
+            && page.reaches_target
+            && page.count <= NEAR_TIP_HEADERS
+            && near_tip
+            && subscription.fixed.schema == AuxSchema::None
+        {
+            self.open_walks.refund();
+        }
         subscription.checked_tip = None;
         subscription.position = if page.reaches_target || subscription.position.reached() {
             subscription.locators = Vec::new();
@@ -709,22 +811,104 @@ impl PublisherState {
         &self.publications
     }
 
-    /// End `id` in the ledger alone, which plants lost credit for the model's
-    /// `publisher_witness_rejects_lost_credit`.
-    #[cfg(test)]
-    pub(super) fn lose_publication(&mut self, id: u64) {
-        self.publications.end(&id);
+    /// Slots this state's subscriptions and terminal outcomes hold: one per
+    /// live subscription, per queued terminal outcome, and for the one being
+    /// written.
+    #[cfg(any(test, feature = "p2p-fuzz"))]
+    pub(super) fn slots_owed(&self) -> usize {
+        self.subscriptions.len() + self.terminals.len() + usize::from(self.writing.is_some())
     }
 
-    /// What state is doing now.
+    /// Check the invariants that hold between any two calls, and panic with
+    /// the one that breaks:
+    ///
+    /// - state and the ledger hold the same live subscriptions;
+    /// - no subscription spent more credit than it was granted;
+    /// - a subscription that sent a page extends that page's last header;
+    /// - only a follower holds a checked tip or a pin, and a follower holds no
+    ///   `Open` locators;
+    /// - a queued outcome lies in its window;
+    /// - the job in progress serves a live subscription with no outcome
+    ///   queued.
     #[cfg(any(test, feature = "p2p-fuzz"))]
-    pub(super) fn activity(&self) -> Activity {
-        Activity {
-            job: self.in_progress.as_ref().map(|job| job.subscription),
-            terminals: self.terminals.iter().map(|terminal| terminal.id).collect(),
-            writing: self.writing.is_some(),
-            exit: self.exit,
+    pub(super) fn assert_invariants(&self) {
+        let mut ledger: Vec<u64> = self.publications.keys().copied().collect();
+        ledger.sort_unstable();
+        assert!(
+            ledger.iter().eq(self.subscriptions.keys()),
+            "state and the ledger hold the same subscriptions"
+        );
+        for (id, subscription) in &self.subscriptions {
+            let credit = self.publications.credit(id).expect("a live subscription");
+            let (granted, consumed) = (credit.granted(), credit.consumed());
+            assert!(
+                consumed.objects <= granted.objects && consumed.bytes <= granted.bytes,
+                "subscription {id} spent {consumed:?} of {granted:?}"
+            );
+            let pages_sent = self.pages_sent(id);
+            if pages_sent {
+                let last = self
+                    .publications
+                    .last_sent(id)
+                    .expect("a live subscription");
+                assert_eq!(
+                    subscription.position.last(),
+                    Some(Frontier::new(last.height, last.hash)),
+                    "subscription {id} extends its last page"
+                );
+            }
+            if !subscription.position.reached() {
+                assert!(
+                    subscription.checked_tip.is_none() && subscription.pin.is_none(),
+                    "subscription {id} checks a tip before it follows"
+                );
+            } else {
+                assert!(
+                    subscription.locators.is_empty(),
+                    "follower {id} keeps its Open locators"
+                );
+            }
+            if let Some(outcome) = subscription.end {
+                assert!(
+                    is_legal(outcome, pages_sent, subscription.reached(), false),
+                    "subscription {id} queued {outcome:?} outside its window"
+                );
+            }
         }
+        if let Some(job) = &self.in_progress {
+            assert!(
+                self.subscriptions
+                    .get(&job.subscription)
+                    .is_some_and(|subscription| subscription.end.is_none()),
+                "the job in progress serves subscription {} with no outcome queued",
+                job.subscription
+            );
+        }
+    }
+
+    /// The publication ledger's live and closing subscriptions, each with
+    /// its unacknowledged sent pages, sorted, its tombstones, whether a page
+    /// job is in progress, and the subscriptions this state tracks, sorted.
+    #[cfg(any(test, zakura_sim, feature = "p2p-fuzz"))]
+    pub(super) fn serving(&self) -> (Vec<(u64, usize)>, usize, bool, Vec<u64>) {
+        let mut live: Vec<(u64, usize)> = self
+            .publications
+            .keys()
+            .map(|key| (*key, self.publications.unacknowledged(key).unwrap_or(0)))
+            .collect();
+        live.sort_unstable();
+        (
+            live,
+            self.publications.tombstones(),
+            self.in_progress.is_some(),
+            self.subscriptions.keys().copied().collect(),
+        )
+    }
+
+    /// The terminal outcomes queued and not yet taken to write.
+    #[cfg(any(test, zakura_sim))]
+    pub(super) fn queued_terminals(&self) -> usize {
+        self.terminals.len()
     }
 
     /// The capacity releases stalled subscriptions wait for.

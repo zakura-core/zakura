@@ -60,9 +60,9 @@ on:
         type: string
         default: ""
       operation:
-        description: "deploy builds and deploys nodes; monitoring only stages compatibility monitoring (node=zakura-compat, ref=full tested SHA)"
+        description: "deploy updates nodes; dashboard refreshes the status site and profiler tunnels; monitoring stages compatibility monitoring"
         type: choice
-        options: [deploy, monitoring]
+        options: [deploy, dashboard, monitoring]
         default: deploy
       monitoring_stage:
         description: "fleet-deploy refreshes active monitoring; initial cutover uses install, validate, cutover, soak, finalize"
@@ -74,7 +74,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ inputs.node == 'zakura-mac-os' && inputs.mac_operation == 'status' && format('zakura-mac-status-{0}', github.run_id) || 'zakura-mainnet-deploy' }}
+  group: ${{ inputs.operation == 'deploy' && inputs.node == 'zakura-mac-os' && inputs.mac_operation == 'status' && format('zakura-mac-status-{0}', github.run_id) || 'zakura-mainnet-deploy' }}
   cancel-in-progress: false
 
 jobs:
@@ -157,6 +157,7 @@ jobs:
           ZAKURA_MAC_CRANELIFT_REFERENCE_SSH_KEY: ${{ secrets.MAC_VERIFIER_REFERENCE_SSH_KEY }}
           ZAKURA_MAC_CRANELIFT_REFERENCE_KNOWN_HOSTS: ${{ secrets.MAC_VERIFIER_REFERENCE_KNOWN_HOSTS }}
           ZAKURA_MAC_CRANELIFT_ID: ${{ secrets.MAC_VERIFIER_ID }}
+          ZAKURA_STATUS_DASHBOARD_PASSWORD: ${{ secrets.ZAKURA_STATUS_DASHBOARD_PASSWORD }}
         run: python3 deploy/deployer/zakura-mac-cranelift-manager.py "$MAC_OPERATION"
 
   # Compatibility monitoring only: installs the same commit's monitoring package on
@@ -257,8 +258,8 @@ jobs:
           retention-days: 90
 
   deploy:
-    if: inputs.node != 'zakura-mac-os' && inputs.operation != 'monitoring'
-    name: "Deploy Zakura mainnet ${{ inputs.ref }}"
+    if: inputs.operation == 'dashboard' || (inputs.operation == 'deploy' && inputs.node != 'zakura-mac-os')
+    name: "${{ inputs.operation == 'dashboard' && 'Deploy Zakura mainnet dashboard' || format('Deploy Zakura mainnet {0}', inputs.ref) }}"
     runs-on: [self-hosted, "${{ vars.ZAKURA_MAINNET_RUNNER_LABEL || 'zakura-mainnet-deployer' }}"]
     timeout-minutes: 600
     environment: zakura-mainnet
@@ -274,6 +275,7 @@ jobs:
 
     steps:
       - name: Validate deploy inputs
+        if: inputs.operation == 'deploy'
         env:
           REF: ${{ inputs.ref }}
           NODE: ${{ inputs.node }}
@@ -308,6 +310,7 @@ jobs:
       # Keep orchestration from this workflow revision even when deploying an old
       # release. Only the binaries come from the requested ref.
       - name: Resolve deployment commit
+        if: inputs.operation == 'deploy'
         env:
           REF: ${{ inputs.ref }}
           NODE: ${{ inputs.node }}
@@ -322,12 +325,14 @@ jobs:
           echo "DEPLOY_COMMIT=$(git rev-parse 'FETCH_HEAD^{commit}')" >> "$GITHUB_ENV"
 
       - name: Set up Rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+        if: inputs.operation == 'deploy'
+        uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
         with:
           toolchain: stable
           cache: false
 
       - name: Install build dependencies
+        if: inputs.operation == 'deploy'
         run: |
           set -euo pipefail
           sudo apt-get -qq update
@@ -374,23 +379,23 @@ jobs:
             139.59.64.115 \
             168.144.173.250 \
             159.203.113.196 \
-            104.131.174.28; do
+            104.131.174.28 \
+            68.183.178.89 \
+            206.189.45.15; do
             ssh-keyscan -T 30 -H "$host" >> ~/.ssh/known_hosts
           done
           chmod 600 ~/.ssh/known_hosts
 
       - name: Generate deployer fleet config
         working-directory: deploy/deployer
-        env:
-          REF: ${{ inputs.ref }}
         run: |
           set -euo pipefail
 
-          REF="$DEPLOY_COMMIT"
+          # Dashboard-only runs use the tooling checkout and never resolve a binary ref.
+          REF="${DEPLOY_COMMIT:-$GITHUB_SHA}"
           cat > nodes.ci.toml <<EOF
           [defaults]
-          # Binary-only: swap the binary and restart the existing service; leave
-          # the hand-tuned config, unit, and /root/.cache/zebra state untouched.
+          # Keep the hand-written configs and restart the existing services.
           deploy_kind     = "systemd"
           manage_config   = false
           service_name    = "zakurad"
@@ -408,64 +413,78 @@ jobs:
           # compat host does not. Used only for the dashboard's disk probe.
           state_cache_dir = "/mnt/data/zakura-cache"
 
+          # Each node's monitor.profiler_url is where the dashboard reaches that node's
+          # continuous profiler (deploy/profiler/): us-east-0, the dashboard host, on the
+          # profiler's own port, every other node through an SSH tunnel on the port named.
+          # deploy.py ignores it.
+
           # Public mainnet node ids (crates/zakura-network/src/zakura/handler.rs). Used by
           # the dashboard to label each host; not deployed to the nodes.
           [defaults.zakura]
           bootstrap_peers = [
-              "1398f62c6d1a457c51ba6a4b5f3dbd2f69fca93216218dc8997e416bd17d93ca@165.22.54.66:8234",
-              "fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618@104.131.184.123:8234",
-              "9ec67ad6834bc2ca0d659c240e042d3446c37cabcc092b527d459c87d938b4a4@159.65.183.89:8234",
-              "bd3dc5d2a3d44c6bf90e364bf446231dbf9737e38a562ccf9e91ea631ea59b22@143.244.184.176:8234",
-              "14ab98fa0c4b07d40119e1dbc9f3c36d20c8f226ae5ba4216218a2034f148e57@159.203.38.10:8234",
-              "681d21b18644cd82ec13256a97f92bec1fff815683ef6f65dc7c993f098a4fe5@64.227.44.93:8234",
-              "058b3f20dc9bef7bb447f94d7663d793cfbc036720f97e52d7f13661b21818e1@161.35.156.226:8234",
-              "291323d78eb7186c3fa225ef5e305e95363e0ef06d42dca91bd4ef0254aed1ae@139.59.64.115:8234",
-              "85e425233a68697d4be91dd5d542305a8a327cd06d992d53c0913cef2fa75084@168.144.173.250:8234",
+              "078a60720f0d474743a51674b152f49f575704a77905c16475683cff9d18f246@165.22.54.66:8234",
+              "1bb8f2f70bdbf9d44ef2ccc3de1a5cbbba56cea2cf371e227d501ce19a8bdeb9@104.131.184.123:8234",
+              "a98d73e0114f9f8ae3d5a0b4ec0b8cef20b51d715de6898a39fc3f23948196b7@159.65.183.89:8234",
+              "02ef9b05d81ad2f6176a68fd047bda5e4e277d69ac51b3b2536d43ea8f38de1c@143.244.184.176:8234",
+              "0018a0f4fc1f3cc3b4a84e8ebcb77008343c9e54fb80f77fd03271c7a33063b7@159.203.38.10:8234",
+              "4607c5353e2c07ecd10d73c6c19d0b0de092939328f33e8f04d5ced382fadf7b@64.227.44.93:8234",
+              "8ac35544d02141e7a3cc3c8b8661a3e726985a266673b60cf45f5b33c3f36e73@161.35.156.226:8234",
+              "42623a00c2632e0cf99d1c10cec024b0217d12d5fecc91947a3a040f142df06b@139.59.64.115:8234",
+              "ba06d75332e3a430d4e838b5838a2356338124cf2930bb0f8e2962e01223ed95@168.144.173.250:8234",
           ]
 
           [[nodes]]
           name       = "asia-0"
           ssh_string = "root@165.22.54.66"
+          monitor    = { profiler_url = "http://127.0.0.1:8099" }
           commit     = "${REF}"
 
           [[nodes]]
           name       = "us-0"
           ssh_string = "root@104.131.184.123"
+          monitor    = { profiler_url = "http://127.0.0.1:8100" }
           commit     = "${REF}"
 
           [[nodes]]
           name       = "us-east-0"
           ssh_string = "root@159.65.183.89"
+          monitor    = { profiler_url = "http://127.0.0.1:8097" }
           commit     = "${REF}"
 
           [[nodes]]
           name       = "us-west-0"
           ssh_string = "root@143.244.184.176"
+          monitor    = { profiler_url = "http://127.0.0.1:8101" }
           commit     = "${REF}"
 
           [[nodes]]
           name       = "canada-0"
           ssh_string = "root@159.203.38.10"
+          monitor    = { profiler_url = "http://127.0.0.1:8102" }
           commit     = "${REF}"
 
           [[nodes]]
           name       = "europe-west-0"
           ssh_string = "root@64.227.44.93"
+          monitor    = { profiler_url = "http://127.0.0.1:8103" }
           commit     = "${REF}"
 
           [[nodes]]
           name       = "europe-central-0"
           ssh_string = "root@161.35.156.226"
+          monitor    = { profiler_url = "http://127.0.0.1:8104" }
           commit     = "${REF}"
 
           [[nodes]]
           name       = "asia-south-0"
           ssh_string = "root@139.59.64.115"
+          monitor    = { profiler_url = "http://127.0.0.1:8105" }
           commit     = "${REF}"
 
           [[nodes]]
           name       = "asia-pacific-0"
           ssh_string = "root@168.144.173.250"
+          monitor    = { profiler_url = "http://127.0.0.1:8106" }
           commit     = "${REF}"
 
           [[nodes]]
@@ -477,29 +496,48 @@ jobs:
           rpc_listen_addr = "127.0.0.1:8232"
           state_cache_dir = "/mnt/data/import-zebra"
 
-          # Legacy archive node: `vct_fast_sync = false`, so it holds per-height
+          # Archive node: vct_fast_sync = false, so it holds per-height
           # commitment trees everywhere and never fast-synced. That is what makes it
           # the supported generator for the release-state historical frontier grid —
           # entries come from reads instead of replaying an absent band. Binary-only
-          # like the rest of the fleet, so its `vct_fast_sync = false` config is not
+          # like the rest of the fleet, so its vct_fast_sync = false config is not
           # rewritten by a deploy; that setting is the whole point of the node.
           [[nodes]]
           name       = "archive-vct-off"
           release_state_publisher = true
           ssh_string = "root@104.131.174.28"
+          monitor    = { profiler_url = "http://127.0.0.1:8098" }
           commit     = "${REF}"
           rpc_listen_addr = "127.0.0.1:8232"
           log_file   = "/var/log/zakura/zakura.log"
           # Metadata only under manage_config = false, but it records why this node
-          # differs. On `dual` its body tip wedged: the v2 coordinator logged
-          # `accepted block apply lost terminal observation; apply lifecycle is
-          # failed` and the header chain ran ~6,000 blocks ahead of the verified
-          # tip. Switching the node to `legacy` cleared it immediately. Do not flip
+          # differs. On dual its body tip wedged: the v2 coordinator logged
+          # "accepted block apply lost terminal observation; apply lifecycle is
+          # failed" and the header chain ran ~6,000 blocks ahead of the verified
+          # tip. Using the configured P2P stack cleared the stall. Do not flip
           # this host to config-managed without carrying that setting across.
+          p2p_stack  = "legacy"
+
+          [[nodes]]
+          name       = "asia-hedged"
+          ssh_string = "root@68.183.178.89"
+          monitor    = { profiler_url = "http://127.0.0.1:8107" }
+          commit     = "${REF}"
+          rpc_listen_addr = "127.0.0.1:8232"
+          p2p_stack  = "legacy"
+
+          [[nodes]]
+          name       = "asia-scored"
+          ssh_string = "root@206.189.45.15"
+          monitor    = { profiler_url = "http://127.0.0.1:8108" }
+          # Keep the build that supports this node's hand-written experiment config.
+          commit     = "2063d360d69ce2ffdced871c6e06bf7b0c2bf394"
+          rpc_listen_addr = "127.0.0.1:8232"
           p2p_stack  = "legacy"
           EOF
 
       - name: Build deployer binary
+        if: inputs.operation == 'deploy'
         working-directory: deploy/deployer
         env:
           FORCE_REBUILD: ${{ inputs.force_rebuild }}
@@ -517,62 +555,65 @@ jobs:
 
           python3 deploy.py build "${args[@]}"
 
-      - name: Suppress fleet watchdog alerts during deploy
-        if: ${{ !inputs.no_restart }}
+      - name: Install profiler and prepare trace files
+        if: inputs.operation == 'deploy'
+        # Verify retention before adding trace_dir. If installation fails, a node
+        # without trace files keeps its original config; deployment can continue.
+        # It also adds `expose_peer_addresses = true` to a config that does not set
+        # it, so the trace rows of a block download name the peer that served it. The
+        # addresses stay on the node: the dashboard host reads them through its tunnel
+        # and drops the private ones before the cluster view is served.
+        env:
+          NODE: ${{ inputs.node }}
         run: |
           set -euo pipefail
 
-          sudo install -d -m 755 /run/zakura-fleet-watchdog
-          printf '%s\n' "$(( $(date +%s) + 1200 ))" \
-            | sudo tee /run/zakura-fleet-watchdog/deploy-suppressed-until >/dev/null
-
-      - name: Suppress compatibility watchdog alerts during deploy
-        # This stays in workflow-owned code so rollback refs whose deployer
-        # predates suppression are still covered. The compatibility checker reports
-        # this marker with every probe and the fleet watchdog's compatibility lane
-        # honors it for at most 20 minutes; no service restart is needed.
-        if: ${{ !inputs.no_restart && (inputs.node == '' || inputs.node == 'zakura-compat') }}
-        run: |
-          set -euo pipefail
-
-          if ! timeout --signal=TERM --kill-after=5s 60s \
-            ssh \
-              -o BatchMode=yes \
-              -o ConnectTimeout=20 \
-              -o ServerAliveInterval=10 \
-              -o ServerAliveCountMax=3 \
-              -o StrictHostKeyChecking=yes \
-              -- root@159.203.113.196 bash -s <<'REMOTE'; then
-          set -euo pipefail
-
-          marker=/run/zakura-watchdog/deployment-suppressed-until
-          mkdir -p -m 755 "$(dirname "$marker")"
-          marker_tmp="$(mktemp "${marker}.tmp.XXXXXX")"
-          cleanup() {
-            rm -f "$marker_tmp"
-          }
-          trap cleanup EXIT
-          printf '%s\n' "$(( $(date +%s) + 1200 ))" > "$marker_tmp"
-          chmod 644 "$marker_tmp"
-          mv -f "$marker_tmp" "$marker"
-          trap - EXIT
-          REMOTE
-            echo "::warning::failed to suppress compatibility watchdog alerts; continuing deploy" >&2
+          args=(--config deploy/deployer/nodes.ci.toml)
+          if [ -n "${NODE}" ]; then
+            args+=(--node "${NODE}")
           fi
 
+          sudo -n cat /etc/zakura-mainnet-dashboard/private/addresses.json \
+            | python3 deploy/profiler/fleet.py ensure-trace-config --private-addresses - "${args[@]}" \
+            || echo "::warning::profiling could not be prepared on every node; see the step log" >&2
+
+          # Each node is also told the names of the other nodes, by address, so its
+          # trace files say which of them a block was announced to or served to. The
+          # block propagation page joins the nodes on those names. The names land in a
+          # file anyone on the node can read, so a node on this host's private address
+          # list is named to no node; without the list, no names are written.
+          sudo -n cat /etc/zakura-mainnet-dashboard/private/addresses.json \
+            | python3 deploy/profiler/fleet.py peer-names --private-addresses - "${args[@]}" \
+            || echo "::warning::fleet peer names could not be set on every node; see the step log" >&2
+
+      - name: Suppress fleet watchdog alerts during deploy
+        id: mute_fleet
+        if: ${{ inputs.operation == 'deploy' && !inputs.no_restart }}
+        timeout-minutes: 2
+        run: |
+          expires_at=$(bash deploy/deployer/mainnet/watchdog-mute.sh arm-fleet)
+          [[ "$expires_at" =~ ^[0-9]+$ ]]
+          echo "expires_at=$expires_at" >> "$GITHUB_OUTPUT"
+
+      - name: Suppress compatibility watchdog alerts during deploy
+        id: mute_compat
+        if: ${{ inputs.operation == 'deploy' && !inputs.no_restart && (inputs.node == '' || inputs.node == 'zakura-compat') }}
+        timeout-minutes: 2
+        run: |
+          expires_at=$(bash deploy/deployer/mainnet/watchdog-mute.sh arm-compat)
+          [[ "$expires_at" =~ ^[0-9]+$ ]]
+          echo "expires_at=$expires_at" >> "$GITHUB_OUTPUT"
+
       - name: Deploy fleet
+        if: inputs.operation == 'deploy'
         working-directory: deploy/deployer
         env:
-          FORCE_REBUILD: ${{ inputs.force_rebuild }}
           NO_RESTART: ${{ inputs.no_restart }}
           NODE: ${{ inputs.node }}
         run: |
           set -euo pipefail
 
           args=(--config nodes.ci.toml)
-          if [ "${FORCE_REBUILD}" = "true" ]; then
-            args+=(--force)
-          fi
           if [ "${NO_RESTART}" = "true" ]; then
             args+=(--no-restart)
           fi
@@ -583,7 +624,7 @@ jobs:
           python3 deploy.py deploy "${args[@]}"
 
       - name: Show fleet status
-        if: always()
+        if: inputs.operation == 'deploy' && always()
         working-directory: deploy/deployer
         env:
           NODE: ${{ inputs.node }}
@@ -598,7 +639,7 @@ jobs:
           python3 deploy.py status "${args[@]}"
 
       - name: Validate deployed node startup
-        if: ${{ inputs.validate_start && inputs.node != '' && inputs.node != 'archive-vct-off' && !inputs.no_restart }}
+        if: ${{ inputs.operation == 'deploy' && inputs.validate_start && inputs.node != '' && inputs.node != 'archive-vct-off' && !inputs.no_restart }}
         env:
           NODE: ${{ inputs.node }}
         run: |
@@ -623,6 +664,7 @@ jobs:
               raise SystemExit(f"unknown node: {node_name}")
 
           values = {
+              "EXPECTED_COMMIT": node["commit"],
               "SSH_TARGET": node["ssh_string"],
               "SERVICE_NAME": node.get("service_name", defaults["service_name"]),
               "BIN_PATH": node.get("bin_path", defaults["bin_path"]),
@@ -641,11 +683,10 @@ jobs:
           PY
           )"
 
-          expected_commit="$DEPLOY_COMMIT"
           ssh -o BatchMode=yes -o ConnectTimeout=20 -- "$SSH_TARGET" \
             "SERVICE_NAME='$SERVICE_NAME' BIN_PATH='$BIN_PATH' \
              RPC_LISTEN_ADDR='$RPC_LISTEN_ADDR' RPC_AUTH='$RPC_AUTH' \
-             RPC_CONFIG_PATH='$RPC_CONFIG_PATH' EXPECTED_COMMIT='$expected_commit' bash -s" <<'EOF'
+             RPC_CONFIG_PATH='$RPC_CONFIG_PATH' EXPECTED_COMMIT='$EXPECTED_COMMIT' bash -s" <<'EOF'
           set -euo pipefail
 
           # How long the node may take to answer RPC after the restart, and the
@@ -793,13 +834,36 @@ jobs:
           EOF
 
       - name: Install cluster status dashboard
-        if: always()
+        if: (inputs.operation == 'deploy' && always()) || (inputs.operation == 'dashboard' && success())
+        env:
+          DASHBOARD_PASSWORD: ${{ secrets.ZAKURA_STATUS_DASHBOARD_PASSWORD }}
         run: |
           set -euo pipefail
+
+          # The fleet pages need a shared password. Refuse to install without
+          # it rather than serve them publicly. The host keeps only its hash.
+          if [ -z "${DASHBOARD_PASSWORD:-}" ]; then
+            echo "secret ZAKURA_STATUS_DASHBOARD_PASSWORD is not set; not serving the dashboard without a password" >&2
+            exit 1
+          fi
+          sudo mkdir -p /etc/zakura-mainnet-dashboard
+          password_hash="$(printf '%s\n' "$DASHBOARD_PASSWORD" | python3 deploy/runner/zakura-cluster-status.py --print-password-hash)"
+          printf 'ZAKURA_DASHBOARD_PASSWORD_HASH=%s\n' "$password_hash" \
+            | sudo install -m 600 -o root -g root /dev/stdin /etc/zakura-mainnet-dashboard/dashboard.env
 
           dashboard_dir="/opt/zakura-mainnet-dashboard"
           sudo install -d -m 755 "$dashboard_dir"
           sudo install -m 755 deploy/runner/zakura-cluster-status.py "$dashboard_dir/zakura-cluster-status.py"
+          # The block propagation page and the module that joins the nodes' reports for it.
+          sudo install -m 644 deploy/runner/propagation.py deploy/runner/propagation.html \
+            deploy/runner/peer_location.py deploy/profiler/peer_addresses.py "$dashboard_dir/"
+          # Where outside peers are, looked up on this host: DB-IP's free City Lite
+          # database, refreshed until the installed copy is this month's. Locations
+          # are optional, so a failure here only warns and the page shows none.
+          dpkg -s python3-maxminddb >/dev/null 2>&1 \
+            || { sudo apt-get -qq update && sudo apt-get -qq install -y --no-install-recommends python3-maxminddb; } \
+            || echo "::warning::python3-maxminddb could not be installed; peers will have no location" >&2
+          sudo python3 deploy/runner/refresh_peer_location_db.py /var/lib/zakura-mainnet-dashboard/geo
           cp deploy/deployer/nodes.ci.toml "$RUNNER_TEMP/dashboard.nodes.toml"
           # Dashboard-only: deploy.py rejects these fields, so add cookie RPC
           # auth for the compatibility node into this copy (not the deploy config).
@@ -844,7 +908,8 @@ jobs:
           [Service]
           Type=simple
           WorkingDirectory=/opt/zakura-mainnet-dashboard
-          ExecStart=/usr/bin/python3 /opt/zakura-mainnet-dashboard/zakura-cluster-status.py --config /opt/zakura-mainnet-dashboard/nodes.toml --host 0.0.0.0 --port 8090 --network mainnet --interval 10 --stale-after 300 --state-file /var/lib/zakura-mainnet-dashboard/orphan-pairs.json
+          EnvironmentFile=/etc/zakura-mainnet-dashboard/dashboard.env
+          ExecStart=/usr/bin/python3 /opt/zakura-mainnet-dashboard/zakura-cluster-status.py --config /opt/zakura-mainnet-dashboard/nodes.toml --host 127.0.0.1 --port 8090 --network mainnet --interval 10 --stale-after 300 --state-file /var/lib/zakura-mainnet-dashboard/orphan-pairs.json --geo-db /var/lib/zakura-mainnet-dashboard/geo/dbip-city-lite.mmdb
           Restart=always
           RestartSec=5
 
@@ -857,8 +922,15 @@ jobs:
           sudo systemctl restart zakura-mainnet-dashboard.service
           sudo systemctl --no-pager --full status zakura-mainnet-dashboard.service || true
 
+      - name: Install profiler tunnels
+        if: (inputs.operation == 'deploy' && always()) || (inputs.operation == 'dashboard' && success())
+        run: |
+          set -euo pipefail
+          python3 deploy/profiler/fleet.py tunnels --config deploy/deployer/nodes.ci.toml \
+            || echo "::warning::profiler tunnels could not be installed; see the step log" >&2
+
       - name: Install public broadcast gateway
-        if: always()
+        if: inputs.operation == 'deploy' && always()
         run: |
           set -euo pipefail
 
@@ -900,11 +972,12 @@ jobs:
           echo
 
       - name: Install fleet watchdog
-        if: always()
+        if: inputs.operation == 'deploy' && always()
         env:
           SLACK_WEB_HOOK: ${{ secrets.SLACK_WEB_HOOK }}
           SHA: ${{ github.sha }}
           PAGERDUTY_ROUTING_KEY: ${{ secrets.PAGERDUTY_ROUTING_KEY }}
+          ENSURE_COMPAT_CHECKER: ${{ steps.mute_compat.outputs.expires_at != '' }}
         run: |
           set -euo pipefail
 
@@ -922,21 +995,44 @@ jobs:
           # and its zakura_monitoring package, activated through symlinks. The live
           # unit and its drop-ins, the state file and every non-Slack env setting are
           # preserved; the webhook (env mode 600) is replaced only when the secret is set.
-          # Once compatibility monitoring is enabled this also refreshes the checker on
-          # zakura-compat. Only zakura-fleet-watchdog restarts.
+          # A compatibility node restart needs the checker even when the compatibility
+          # monitoring lane is disabled. Only zakura-fleet-watchdog restarts here.
           mkdir -p "$RUNNER_TEMP/monitoring"
-          python3 deploy/runner/zakura-monitoring-deploy.py fleet-deploy \
-            --sha "${SHA}" \
-            --known-hosts "$HOME/.ssh/known_hosts" \
-            --deploy-config deploy/deployer/nodes.ci.toml \
-            --work "$RUNNER_TEMP/monitoring"
+          args=(--sha "$SHA" --known-hosts "$HOME/.ssh/known_hosts"
+                --deploy-config deploy/deployer/nodes.ci.toml --work "$RUNNER_TEMP/monitoring")
+          if [[ "$ENSURE_COMPAT_CHECKER" == true ]]; then
+            args+=(--ensure-compat-checker)
+          fi
+          python3 deploy/runner/zakura-monitoring-deploy.py fleet-deploy "${args[@]}"
           if ! sudo grep -qE '^(SLACK_WEB_HOOK|SLACK_WEBHOOK_URL|SLACK_WEBHOOK)=' /etc/zakura-fleet-watchdog/env; then
             echo "::warning::SLACK_WEB_HOOK is not set; fleet watchdog cannot post to Slack"
           fi
           sudo systemctl --no-pager --full status zakura-fleet-watchdog.service || true
 
+      - name: Wait for the compatibility sidecar to sync
+        if: ${{ inputs.operation == 'deploy' && !inputs.no_restart && (inputs.node == '' || inputs.node == 'zakura-compat') }}
+        timeout-minutes: 12
+        run: |
+          python3 deploy/runner/zakura-monitoring-deploy.py check-compat-readiness \
+            --sha "$GITHUB_SHA" --known-hosts "$HOME/.ssh/known_hosts" \
+            --deploy-config deploy/deployer/nodes.ci.toml
+
+      - name: Restore compatibility watchdog alerts
+        if: ${{ always() && steps.mute_compat.outputs.expires_at != '' }}
+        timeout-minutes: 2
+        env:
+          EXPIRES_AT: ${{ steps.mute_compat.outputs.expires_at }}
+        run: bash deploy/deployer/mainnet/watchdog-mute.sh clear-compat "$EXPIRES_AT"
+
+      - name: Restore fleet watchdog alerts
+        if: ${{ always() && steps.mute_fleet.outputs.expires_at != '' }}
+        timeout-minutes: 2
+        env:
+          EXPIRES_AT: ${{ steps.mute_fleet.outputs.expires_at }}
+        run: bash deploy/deployer/mainnet/watchdog-mute.sh clear-fleet "$EXPIRES_AT"
+
       - name: Fetch recent logs on failure
-        if: failure()
+        if: inputs.operation == 'deploy' && failure()
         working-directory: deploy/deployer
         env:
           NODE: ${{ inputs.node }}
@@ -951,7 +1047,7 @@ jobs:
           python3 deploy.py logs fetch "${args[@]}" || true
 
       - name: Upload failure logs
-        if: failure()
+        if: inputs.operation == 'deploy' && failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 #v7.0.2
         with:
           name: zakura-mainnet-deploy-logs-${{ github.run_id }}

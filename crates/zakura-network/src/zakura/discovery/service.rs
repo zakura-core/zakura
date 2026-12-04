@@ -18,8 +18,8 @@ use zakura_rt::{
 
 use crate::zakura::{
     handle_pipe_exit, spawn_supervised_peer_task, spawn_supervised_pipe, BlockSyncHandle,
-    CloseCause, Flow, Frame, FramedRecv, FramedSend, HeaderSyncHandle, LocalRole, Peer,
-    PeerStreamSession, Pipe, ReactorBudget, Service, ServiceAdmissionDecision,
+    CloseCause, CloseOutcome, CloseRow, Flow, Frame, FramedRecv, FramedSend, HeaderSyncHandle,
+    LocalRole, Peer, PeerStreamSession, Pipe, ReactorBudget, Service, ServiceAdmissionDecision,
     ServicePeerDirection, SessionDemand, SessionOpening, SessionPolicy, SinkReject, Stream,
     ZakuraConnId, ZakuraPeerId, ZakuraTrace, DEFAULT_ZAKURA_MAX_CONNECTIONS, FRAME_HEADER_BYTES,
     ZAKURA_CAP_DISCOVERY,
@@ -32,7 +32,7 @@ use super::protocol::{
     DiscoveryMessage, RecordVerdict, Services, ZakuraDiscoveryHandle, ZakuraNodeRecord,
     ZAKURA_DISCOVERY_STREAM_VERSION, ZAKURA_STREAM_DISCOVERY,
 };
-use super::requester::{reservation_pool, ClaimedAnswer, Queries};
+use super::requester::{reservation_pool, ClaimedAnswer, Queries, SettlingHold, Unclaimed};
 use super::serving::{PeerSampler, ServiceReporter, Serving, ServingCapacity, OUTPUT_BYTES};
 use super::state::DiscoverySessionKey;
 use super::trace::{AnswerPhase, DiscoveryAnswerEvent, DiscoveryViolationEvent, ViolationStage};
@@ -146,9 +146,15 @@ struct DiscoverySessionRecord {
 }
 
 /// Consecutive failed sessions on one `(peer, connection)` before discovery
-/// retires it. Generous: an honest peer completes the exchange on the first
-/// session, and a fresh connection always starts a fresh record.
-const MAX_DISCOVERY_SESSION_FAILURES: u32 = 3;
+/// retires it, as the shared stall rule (`regulation::stall`) counts: the
+/// first failed session ends alone, and the second seals discovery on the
+/// connection. An honest peer completes the exchange on the first session,
+/// and a fresh connection always starts a fresh record.
+///
+/// Discovery seals rather than closes: a session also fails when this node
+/// cancels it, so its failures are not the peer's alone. Ending a failed
+/// session resets its streams and keeps the connection.
+const MAX_DISCOVERY_SESSION_FAILURES: u32 = 2;
 
 /// Discovery's session records, one per `(peer, connection)`.
 ///
@@ -176,6 +182,22 @@ enum SessionFailure {
 }
 
 impl DiscoverySessionStates {
+    /// Checks the records' invariant: a record counts fewer failures than the
+    /// bound while active, and exactly the bound or fewer once retired.
+    #[cfg(test)]
+    fn assert_invariants(&self) {
+        for record in self.records.values() {
+            assert!(
+                record.failed_attempts < MAX_DISCOVERY_SESSION_FAILURES
+                    || (record.failed_attempts == MAX_DISCOVERY_SESSION_FAILURES
+                        && record.state == DiscoverySessionState::Retired),
+                "discovery/session-records: {} failures on a {:?} record",
+                record.failed_attempts,
+                record.state
+            );
+        }
+    }
+
     /// Whether the record for `peer` on `conn_id` is retired.
     fn is_retired(&self, peer: &ZakuraPeerId, conn_id: ZakuraConnId) -> bool {
         self.records
@@ -418,7 +440,7 @@ impl Service for DiscoveryService {
         else {
             return;
         };
-        let Some(peer_node_id) = node_id_from_peer_id(&peer.id) else {
+        let Some(peer_node_id) = peer.id.node_id() else {
             // A peer id that is not a 32-byte node id cannot be a discovery
             // author; drop the stream without registering an exchange.
             return;
@@ -471,7 +493,7 @@ impl Service for DiscoveryService {
             admit_peer_id,
             || {},
             move || {
-                panic_close_cause.record("service_panic");
+                panic_close_cause.record(CloseOutcome::SERVICE_PANIC);
                 panic_service_cancel.cancel();
                 panic_connection_cancel.cancel();
             },
@@ -583,10 +605,13 @@ fn spawn_discovery_exchange(start: DiscoveryExchangeStart) {
         connection_cancel.clone(),
         close_cause.clone(),
     );
+    // Before the queries attach their precheck, which lets the reader read.
+    #[cfg(any(test, zakura_sim))]
+    serving.observe(&recv);
     let answers = serving.answers_written();
     let queries = Queries::new(
         query_pool,
-        WriterFence::new(connection_cancel.clone(), close_cause.clone()),
+        WriterFence::new(service_cancel.clone()),
         &recv,
         discovery_session.send.clone(),
         service_cancel.clone(),
@@ -613,15 +638,19 @@ fn spawn_discovery_exchange(start: DiscoveryExchangeStart) {
     // owns the peer (below). Panic teardown is in `on_panic`.
     let pipe = async move {
         let mut pipe = discovery_pipe(sink_peer_id);
+        let mut reading = None;
+        let read = run_discovery_pipe(&mut pipe, recv, sink, &mut reading).await;
         handle_pipe_exit(
             "discovery",
+            (ZAKURA_STREAM_DISCOVERY, ZAKURA_DISCOVERY_STREAM_VERSION),
             &reject_connection_cancel,
             &reject_close_cause,
-            run_discovery_pipe(&mut pipe, recv, sink).await,
+            read,
         );
+        drop(reading);
     };
     let on_panic = move || {
-        panic_close_cause.record("service_panic");
+        panic_close_cause.record(CloseOutcome::SERVICE_PANIC);
         panic_connection_cancel.cancel();
     };
     // Let the returned handle drop to detach the supervised reader task; the
@@ -641,6 +670,8 @@ fn spawn_discovery_exchange(start: DiscoveryExchangeStart) {
         slot,
         state,
         hello: CadenceSender::new(),
+        last_hello_signature: None,
+        last_peer_query: None,
         queries,
         answers,
         connection_owners,
@@ -659,7 +690,7 @@ fn spawn_discovery_exchange(start: DiscoveryExchangeStart) {
         peer_id,
         || {},
         move || {
-            close_cause.record("service_panic");
+            close_cause.record(CloseOutcome::SERVICE_PANIC);
             service_cancel.cancel();
             connection_cancel.cancel();
         },
@@ -687,10 +718,18 @@ struct DiscoverySink {
     trace: ZakuraTrace,
 }
 
+/// Reads the session's frames until the stream ends, the session ends, or a
+/// frame is rejected.
+///
+/// `reading` holds a closing session's answer wait while the reader has
+/// frames it hasn't judged ([`next_frame`]). The caller drops it only after
+/// it records the result, so a close can't settle and record its own cause
+/// before a reject's.
 async fn run_discovery_pipe(
     pipe: &mut Pipe<DsLocal, DsEnv>,
     recv: FramedRecv,
     sink: DiscoverySink,
+    reading: &mut Option<SettlingHold>,
 ) -> Result<(), SinkReject> {
     let cancel = sink.session.cancel_token();
     // A cancelled session drops its pending work, including a wait for a
@@ -699,7 +738,7 @@ async fn run_discovery_pipe(
     zakura_rt::select! {
         biased;
         _ = cancel.cancelled() => Ok(()),
-        read = read_discovery_messages(pipe, recv, &sink) => read,
+        read = read_discovery_messages(pipe, recv, &sink, reading) => read,
     }
 }
 
@@ -709,17 +748,45 @@ async fn read_discovery_messages(
     pipe: &mut Pipe<DsLocal, DsEnv>,
     mut recv: FramedRecv,
     sink: &DiscoverySink,
+    reading: &mut Option<SettlingHold>,
 ) -> Result<(), SinkReject> {
-    while let Some(frame) = recv.recv().await {
+    while let Some(frame) = next_frame(&mut recv, reading, &sink.queries).await {
         let message_type = frame.message_type;
         if let Err((stage, reject)) = read_frame(pipe, frame, sink).await {
-            if let SinkReject::Protocol(error) = &reject {
+            if let SinkReject::Protocol(_, error) = &reject {
                 sink.trace_violation(message_type, stage, error);
             }
             return Err(reject);
         }
     }
     Ok(())
+}
+
+/// Takes the next frame from `recv`, waiting only when none is queued.
+///
+/// `reading` holds a closing session's answer wait from the first frame the
+/// reader takes until it finds `recv` empty. A graceful close therefore judges
+/// every frame the reader already received, and answers each request among
+/// them. The queue holds at most the session's receive credit, and the close's
+/// answer deadline still bounds the wait.
+///
+/// A frame that arrives after the reader found `recv` empty holds nothing
+/// until the reader takes it. If the close settles first, for example when an
+/// earlier answer finishes writing, the close drops it.
+async fn next_frame(
+    recv: &mut FramedRecv,
+    reading: &mut Option<SettlingHold>,
+    queries: &Queries,
+) -> Option<Frame> {
+    let frame = match recv.try_recv() {
+        Ok(frame) => frame,
+        Err(_) => {
+            *reading = None;
+            recv.recv().await?
+        }
+    };
+    reading.get_or_insert_with(|| queries.reading());
+    Some(frame)
 }
 
 /// Runs one frame through the pipe and handles its decoded message. An error
@@ -733,8 +800,18 @@ async fn read_frame(
     let answer = sink
         .queries
         .claim(frame.message_type, frame.payload.len())
-        .map_err(|error| (ViolationStage::Claim, SinkReject::protocol(error)))?
-        .map(|claimed| TracedAnswer::claimed(claimed, sink));
+        .map(|answer| answer.map(|claimed| TracedAnswer::claimed(claimed, sink)));
+    let answer = match answer {
+        Ok(answer) => answer,
+        Err(Unclaimed::Refused(error)) => {
+            return Err((
+                ViolationStage::Claim,
+                SinkReject::protocol(error.close_row(), error),
+            ))
+        }
+        // The session ended, so the reader drops the answer unjudged.
+        Err(Unclaimed::Retired) => return Ok(()),
+    };
     if let Flow::Reject(reject) = pipe.run_one(frame) {
         return Err((ViolationStage::Decode, reject));
     }
@@ -742,11 +819,13 @@ async fn read_frame(
         return Ok(());
     };
     if let Some(answer) = &answer {
-        answer
-            .claimed
-            .admitted()
-            .check(&message)
-            .map_err(|error| (ViolationStage::Answer, SinkReject::protocol(error)))?;
+        answer.claimed.admitted().check(&message).map_err(|error| {
+            let row = match message {
+                DiscoveryMessage::Peers { .. } => CloseRow::DISCO_CLOSE_13,
+                _ => CloseRow::DISCO_CLOSE_15,
+            };
+            (ViolationStage::Answer, SinkReject::protocol(row, error))
+        })?;
     }
     sink.handle_message(message, answer)
         .await
@@ -836,18 +915,18 @@ impl DiscoverySink {
                 .serving
                 .get_peers
                 .admit(query)
-                .map_err(SinkReject::protocol)?,
+                .map_err(|error| SinkReject::protocol(error.close_row(), error))?,
             DiscoveryMessage::Peers { records } => {
                 self.handle
                     .import_session_peer_records(&self.key, records, self.peer_node_id)
                     .await
-                    .map_err(SinkReject::protocol)?;
+                    .map_err(|error| SinkReject::protocol(CloseRow::DISCO_CLOSE_17, error))?;
             }
             DiscoveryMessage::GetServices(query) => self
                 .serving
                 .get_services
                 .admit(query)
-                .map_err(SinkReject::protocol)?,
+                .map_err(|error| SinkReject::protocol(error.close_row(), error))?,
             DiscoveryMessage::Services(services) => self.handle_services(services).await?,
         }
         if let Some(mut answer) = answer {
@@ -860,13 +939,14 @@ impl DiscoverySink {
     async fn handle_services(&self, services: Services) -> Result<(), SinkReject> {
         if services.node_id != self.peer_node_id {
             return Err(SinkReject::protocol(
+                CloseRow::DISCO_CLOSE_16,
                 "Zakura discovery SERVICES authored by a different node id",
             ));
         }
         self.handle
             .import_session_services(&self.key, services, self.peer_node_id)
             .await
-            .map_err(SinkReject::protocol)?;
+            .map_err(|error| SinkReject::protocol(CloseRow::DISCO_CLOSE_16, error))?;
         Ok(())
     }
 
@@ -883,7 +963,9 @@ impl DiscoverySink {
                 RecordVerdict::Drop => {
                     tracing::debug!(?error, "dropped Zakura discovery hello");
                 }
-                RecordVerdict::Disconnect => return Err(SinkReject::protocol(error)),
+                RecordVerdict::Disconnect => {
+                    return Err(SinkReject::protocol(error.close_row(), error))
+                }
             }
         }
         self.state.record_hello();
@@ -891,14 +973,18 @@ impl DiscoverySink {
     }
 }
 
-/// Returns the node id encoded by a discovery peer id, if it is a 32-byte
-/// node id.
-fn node_id_from_peer_id(peer_id: &ZakuraPeerId) -> Option<NodeId> {
-    let bytes: [u8; 32] = peer_id.as_bytes().try_into().ok()?;
-    NodeId::from_bytes(&bytes).ok()
+#[cfg(zakura_sim)]
+impl DiscoveryService {
+    /// Names the services whose sessions keep a connection open, as
+    /// zakurad's registry does, for a simulator node that builds its own
+    /// registry.
+    pub fn with_connection_owners(self, owners: Vec<Arc<dyn Service>>) -> Self {
+        self.set_connection_owners(owners);
+        self
+    }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(zakura_sim)))]
 mod tests {
     use std::{
         collections::HashMap,
@@ -913,8 +999,8 @@ mod tests {
     use super::*;
     use crate::zakura::block_sync::BlockSyncService;
     use crate::zakura::discovery::peer::{
-        peer_has_other_service_owner, DISCOVERY_ANSWER_WRITE_DEADLINE,
-        DISCOVERY_INITIAL_EXCHANGE_TIMEOUT,
+        peer_has_other_service_owner, DISCOVERY_INITIAL_EXCHANGE_TIMEOUT,
+        DISCOVERY_ONLY_EXCHANGE_BUDGET,
     };
     use crate::zakura::discovery::protocol::{
         DiscoveryServiceSummary, GetPeers, GetServices, ServiceSummaryEnvelope,
@@ -931,31 +1017,31 @@ mod tests {
         ServicePeerLimits, ZakuraBlockSyncConfig, ZakuraDiscoveryConfig,
         ZakuraDiscoveryLocalConfig, ZakuraHandshakeConfig, ZakuraHeaderSyncConfig,
         LOCAL_MAX_MESSAGE_BYTES, MAX_BS_RESPONSE_BYTES, ZAKURA_CAP_BLOCK_SYNC_REGULATED,
-        ZAKURA_CAP_DISCOVERY, ZAKURA_CAP_HEADER_SYNC, ZAKURA_CAP_LEGACY_GOSSIP,
-        ZAKURA_HEADER_SYNC_STREAM_VERSION, ZAKURA_STREAM_HEADER_SYNC,
+        ZAKURA_CAP_DISCOVERY, ZAKURA_CAP_HEADER_SYNC, ZAKURA_HEADER_SYNC_STREAM_VERSION,
+        ZAKURA_STREAM_HEADER_SYNC,
     };
     use crate::zakura::{wire_codec::decode_frame, Frame};
     use zakura_chain::{block, parameters::Network};
 
     /// The discovery budget holds each row's term exactly.
     ///
-    /// Receive: 42 `Hello`s of 648 bytes (the bucket for a 15-second sender),
+    /// Receive: 42 `Hello`s of 9,601 bytes (the bucket for a 15-second sender),
     /// one `GetPeers` of 8,470 bytes and one `GetServices` of 1,090 bytes
-    /// from the peer, and one `Peers` of 20,738 bytes and one `Services` of
+    /// from the peer, and one `Peers` of 307,234 bytes and one `Services` of
     /// 2,394 bytes answering this node. Output: two of each largest answer,
     /// frame headers included.
     #[test]
     fn the_discovery_budget_holds_each_row() {
-        let receive = 42 * 648 + 8_470 + 1_090 + 20_738 + 2_394;
-        let output = 2 * (20_738 + 8) + 2 * (2_394 + 8);
+        let receive = 42 * 9_601 + 8_470 + 1_090 + 307_234 + 2_394;
+        let output = 2 * (307_234 + 8) + 2 * (2_394 + 8);
         assert_eq!(
             DISCOVERY_BUDGET,
             ReactorBudget {
-                receive: 59_908,
-                output: 46_296,
+                receive: 722_430,
+                output: 619_288,
             }
         );
-        assert_eq!((receive, output), (59_908, 46_296));
+        assert_eq!((receive, output), (722_430, 619_288));
     }
 
     #[test]
@@ -1022,6 +1108,7 @@ mod tests {
             Some(anchor),
             ZakuraHeaderSyncConfig::default(),
             LOCAL_MAX_MESSAGE_BYTES,
+            crate::zakura::DEFAULT_ZAKURA_MAX_CONNECTIONS,
         );
         spawn_header_sync_reactor(startup).map_err(Into::into)
     }
@@ -1035,7 +1122,7 @@ mod tests {
         handshake: &ZakuraHandshakeConfig,
     ) -> Result<ZakuraNodeRecord, crate::BoxError> {
         let body = ZakuraNodeRecordBody {
-            node_id: secret_key.public(),
+            keys: secret_key.key_list().clone(),
             direct_addrs: vec![SocketAddr::new(
                 IpAddr::V4(Ipv4Addr::new(45, 33, 30, 45)),
                 8233,
@@ -1416,8 +1503,8 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn discovery_only_short_lived_exchange_closes_connection_and_backs_off(
+    #[tokio::test(start_paused = true)]
+    async fn discovery_listener_gives_the_dialer_time_to_import_then_backs_off(
     ) -> Result<(), crate::BoxError> {
         let (connected_tx, connected_rx) = watch::channel(Vec::new());
         let handshake = ZakuraHandshakeConfig::for_network(&Network::Mainnet);
@@ -1458,9 +1545,21 @@ mod tests {
         wait_for_discovery_inbound_peers(&handle, 1).await;
         complete_peer_side_discovery_exchange(&peer_send, &mut peer_recv, &peer_secret, &handshake)
             .await?;
-        tokio::time::timeout(Duration::from_secs(2), connection_cancel.cancelled())
+        assert!(
+            tokio::time::timeout(
+                DISCOVERY_ONLY_EXCHANGE_BUDGET / 2,
+                connection_cancel.cancelled()
+            )
             .await
-            .expect("discovery-only exchange closes the shared connection");
+            .is_err(),
+            "finishing the listener’s own exchange must leave the dialer time to import"
+        );
+        tokio::time::timeout(
+            DISCOVERY_ONLY_EXCHANGE_BUDGET,
+            connection_cancel.cancelled(),
+        )
+        .await
+        .expect("the listener closes when the dialer stays connected");
         wait_for_discovery_inbound_peers(&handle, 0).await;
 
         connected_tx.send_replace(Vec::new());
@@ -1478,6 +1577,7 @@ mod tests {
     async fn discovery_only_peer_awaiting_services(
         seed: u8,
         capacity: usize,
+        reply_delay: Duration,
     ) -> Result<(CancellationToken, FramedSend, FramedRecv), crate::BoxError> {
         let (connected_tx, connected_rx) = watch::channel(Vec::new());
         let handshake = ZakuraHandshakeConfig::for_network(&Network::Mainnet);
@@ -1505,14 +1605,14 @@ mod tests {
         let (service_send, peer_recv) = framed_channel(capacity);
         let local_output = service_send.clone();
         let streams = HashMap::from([(ZAKURA_STREAM_DISCOVERY, (service_recv, service_send))]);
-        service.add_peer(Peer::new(
+        service.add_peer(Peer::new_with_direction(
             peer_id,
             None,
             ZAKURA_CAP_DISCOVERY,
+            ServicePeerDirection::Outbound,
             streams,
             connection_cancel.clone(),
         ));
-        wait_for_discovery_inbound_peers(&handle, 1).await;
         // The local Hello, GetPeers and GetServices fill the stream, so the
         // answer below cannot be written until the peer reads.
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -1529,6 +1629,7 @@ mod tests {
                 },
             ))?)
             .await?;
+        tokio::time::sleep(reply_delay).await;
         answer_discovery_exchange(&peer_send, &peer_secret, &handshake).await?;
         Ok((connection_cancel, peer_send, peer_recv))
     }
@@ -1536,9 +1637,10 @@ mod tests {
     /// A completed exchange closes its discovery-only connection only after
     /// the peer's admitted `Services` answer is written.
     #[tokio::test]
-    async fn discovery_only_close_waits_for_an_unwritten_answer() -> Result<(), crate::BoxError> {
+    async fn a_late_empty_peer_list_closes_as_soon_as_the_local_answer_is_written(
+    ) -> Result<(), crate::BoxError> {
         let (connection_cancel, _peer_send, mut peer_recv) =
-            discovery_only_peer_awaiting_services(44, 3).await?;
+            discovery_only_peer_awaiting_services(44, 3, Duration::from_secs(4)).await?;
         assert!(
             tokio::time::timeout(Duration::from_millis(200), connection_cancel.cancelled())
                 .await
@@ -1568,15 +1670,15 @@ mod tests {
     async fn discovery_only_close_waits_at_most_the_answer_deadline() -> Result<(), crate::BoxError>
     {
         let (connection_cancel, _peer_send, _peer_recv) =
-            discovery_only_peer_awaiting_services(46, 3).await?;
+            discovery_only_peer_awaiting_services(46, 3, Duration::ZERO).await?;
         let waiting = tokio::time::Instant::now();
         tokio::time::timeout(
-            DISCOVERY_ANSWER_WRITE_DEADLINE + Duration::from_secs(1),
+            DISCOVERY_ONLY_EXCHANGE_BUDGET + Duration::from_secs(1),
             connection_cancel.cancelled(),
         )
         .await
         .expect("the deadline closes the connection");
-        assert!(waiting.elapsed() >= DISCOVERY_ANSWER_WRITE_DEADLINE - Duration::from_millis(100));
+        assert!(waiting.elapsed() >= DISCOVERY_ONLY_EXCHANGE_BUDGET - Duration::from_millis(100));
         Ok(())
     }
 
@@ -1679,7 +1781,7 @@ mod tests {
         let (_unused, recv) = framed_channel(1);
         Queries::new(
             reservation_pool(),
-            WriterFence::new(CancellationToken::new(), CloseCause::new()),
+            WriterFence::new(CancellationToken::new()),
             &recv,
             send.clone(),
             cancel.clone(),
@@ -1696,7 +1798,7 @@ mod tests {
         let cancel = CancellationToken::new();
         let connection_cancel = CancellationToken::new();
         let close_cause = CloseCause::new();
-        let peer_node_id = node_id_from_peer_id(&peer_id).expect("test peer ids are node ids");
+        let peer_node_id = peer_id.node_id().expect("test peer ids are node ids");
         let states = Arc::new(StdMutex::new(DiscoverySessionStates::default()));
         let slot = SessionSlot {
             states: states.clone(),
@@ -1731,6 +1833,8 @@ mod tests {
             slot,
             state: SharedPeerState::default(),
             hello: CadenceSender::new(),
+            last_hello_signature: None,
+            last_peer_query: None,
             answers: serving.answers_written(),
             connection_owners: Vec::new(),
             peer_node_id,
@@ -1832,7 +1936,7 @@ mod tests {
 
         assert!(matches!(
             sink.handle_hello(forged).await,
-            Err(SinkReject::Protocol(_))
+            Err(SinkReject::Protocol(..))
         ));
         assert!(!sink.state.progress().hello);
 
@@ -1892,9 +1996,92 @@ mod tests {
         let entries = handle.persisted_entries().await;
         let entry = entries
             .iter()
-            .find(|entry| entry.record.body.node_id == peer_node_id)
+            .find(|entry| entry.record.body.node_id() == peer_node_id)
             .expect("the hello's record is stored");
         assert_eq!(entry.confirmed_addrs, vec![listen]);
+        Ok(())
+    }
+
+    /// The service returns the longest prefix of the sample that fits its byte budget.
+    #[tokio::test]
+    async fn a_peers_answer_stays_within_the_served_size() -> Result<(), crate::BoxError> {
+        use crate::zakura::discovery::{
+            protocol::RECORD_SIGNATURE_EXTENSION_BYTES, wire::SERVED_PEERS_MAX_BYTES,
+            RECORD_ML_DSA_65_EXTENSION_BYTES,
+        };
+
+        let (_connected_tx, connected_rx) = watch::channel(Vec::new());
+        let handshake = ZakuraHandshakeConfig::for_network(&Network::Mainnet);
+        let handle = ZakuraDiscoveryHandle::new(
+            ZakuraDiscoveryLocalConfig {
+                secret_key: NodeSecretKey::from_bytes(&[54u8; 32]),
+                direct_addrs: Vec::new(),
+                services: vec![ZakuraServiceId::discovery()],
+                zakura_protocol_min: handshake.zakura_protocol_min,
+                zakura_protocol_max: handshake.zakura_protocol_max,
+                network_id: handshake.network_id,
+                chain_id: handshake.chain_id,
+                last_authored_sequence: None,
+            },
+            ZakuraDiscoveryConfig::default(),
+            connected_rx,
+        )?;
+        let relay = NodeSecretKey::from_bytes(&[59u8; 32]).public();
+        let mut record_bytes = 0;
+        for seed in 60..72u8 {
+            let author = NodeSecretKey::from_bytes(&[seed; 32]);
+            let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(45, 33, 30, seed)), 8233);
+            let mut body = signed_discovery_record(&author, &handshake)?.body;
+            body.direct_addrs = vec![addr];
+            // One unknown extension fills the room the record's own key
+            // and signature leave.
+            let unknown = RECORD_SIGNATURE_EXTENSION_BYTES - RECORD_ML_DSA_65_EXTENSION_BYTES;
+            body.extensions = 0x7001u16.to_le_bytes().to_vec();
+            body.extensions
+                .extend_from_slice(&u16::try_from(unknown - 4)?.to_le_bytes());
+            body.extensions.resize(unknown, 0);
+            let record = ZakuraNodeRecord::sign(body, &author)?;
+            record_bytes = encode_frame(&DiscoveryMessage::Hello {
+                record: record.clone(),
+            })?
+            .payload
+            .len();
+            let node_id = record.body.node_id();
+            handle.import_peer_records([record], Some(relay)).await?;
+            handle.mark_dial_success(&node_id, Some(addr)).await;
+        }
+        let expected = (SERVED_PEERS_MAX_BYTES - 2) / record_bytes;
+        assert!(expected < 12, "the full sample must exceed the byte budget");
+
+        let peer_node_id = NodeSecretKey::from_bytes(&[55u8; 32]).public();
+        let peer_id = ZakuraPeerId::new(peer_node_id.as_bytes().to_vec())?;
+        assert_eq!(
+            handle
+                .admit_peer_session(
+                    DiscoverySessionKey::new(peer_id.clone(), 0, 1),
+                    ServicePeerDirection::Inbound
+                )
+                .await,
+            ServiceAdmissionDecision::Admit
+        );
+        let (sink, mut recv) = discovery_sink_for_session(&handle, &peer_id, peer_node_id, 0, 1);
+        sink.handle_message(
+            DiscoveryMessage::GetPeers(GetPeers {
+                limit: 32,
+                wanted_services: Vec::new(),
+                exclude_node_ids: Vec::new(),
+            }),
+            None,
+        )
+        .await?;
+        let frame = tokio::time::timeout(Duration::from_secs(2), recv.recv())
+            .await?
+            .expect("the session stays open");
+        assert!(frame.payload.len() <= SERVED_PEERS_MAX_BYTES);
+        let DiscoveryMessage::Peers { records } = decode_frame::<DiscoveryMessage>(&frame)? else {
+            panic!("a GetPeers is answered with a Peers");
+        };
+        assert_eq!(records.len(), expected);
         Ok(())
     }
 
@@ -2104,11 +2291,11 @@ mod tests {
         let (to_sink, recv) = framed_channel(4);
         let reader = tokio::spawn(async move {
             let mut pipe = discovery_pipe(peer_id);
-            run_discovery_pipe(&mut pipe, recv, sink).await
+            run_discovery_pipe(&mut pipe, recv, sink, &mut None).await
         });
         to_sink.send(empty_peers()?).await?;
         let rejected = tokio::time::timeout(Duration::from_secs(2), reader).await??;
-        assert!(matches!(rejected, Err(SinkReject::Protocol(_))));
+        assert!(matches!(rejected, Err(SinkReject::Protocol(..))));
 
         // The answer to a `GetPeers` with limit 1 carries two records.
         let peer_id = ZakuraPeerId::new(peer_node_id.as_bytes().to_vec())?;
@@ -2129,13 +2316,13 @@ mod tests {
         let (to_sink, recv) = framed_channel(4);
         let reader = tokio::spawn(async move {
             let mut pipe = discovery_pipe(peer_id);
-            run_discovery_pipe(&mut pipe, recv, sink).await
+            run_discovery_pipe(&mut pipe, recv, sink, &mut None).await
         });
         to_sink
             .send(discovery_frame(DiscoveryMessage::Peers { records })?)
             .await?;
         let rejected = tokio::time::timeout(Duration::from_secs(2), reader).await??;
-        assert!(matches!(rejected, Err(SinkReject::Protocol(_))));
+        assert!(matches!(rejected, Err(SinkReject::Protocol(..))));
         for seed in [58u8, 59] {
             let node_id = NodeSecretKey::from_bytes(&[seed; 32]).public();
             assert_eq!(handle.record_for(node_id).await, None, "nothing imports");
@@ -2187,7 +2374,7 @@ mod tests {
             let peer_id = peer_id.clone();
             async move {
                 let mut pipe = discovery_pipe(peer_id);
-                run_discovery_pipe(&mut pipe, recv, sink).await
+                run_discovery_pipe(&mut pipe, recv, sink, &mut None).await
             }
         });
         to_sink
@@ -2196,7 +2383,7 @@ mod tests {
             })?)
             .await?;
         let rejected = tokio::time::timeout(Duration::from_secs(2), reader).await??;
-        assert!(matches!(rejected, Err(SinkReject::Protocol(_))));
+        assert!(matches!(rejected, Err(SinkReject::Protocol(..))));
 
         capture.flush().await;
         let reader = capture.reader()?;
@@ -2266,7 +2453,7 @@ mod tests {
             let (to_sink, recv) = framed_channel(4);
             let reader = tokio::spawn(async move {
                 let mut pipe = discovery_pipe(peer_id);
-                run_discovery_pipe(&mut pipe, recv, sink).await
+                run_discovery_pipe(&mut pipe, recv, sink, &mut None).await
             });
             (to_sink, reader)
         };
@@ -2276,7 +2463,7 @@ mod tests {
         let (to_sink, reader) = spawn_reader(sink);
         to_sink.send(discovery_frame(services(Vec::new()))?).await?;
         let rejected = tokio::time::timeout(Duration::from_secs(2), reader).await??;
-        assert!(matches!(rejected, Err(SinkReject::Protocol(_))));
+        assert!(matches!(rejected, Err(SinkReject::Protocol(..))));
 
         // Answered once, then a second answer.
         let (sink, mut sent) = discovery_sink_for_session(&handle, &peer_id, peer_node_id, 0, 1);
@@ -2293,7 +2480,7 @@ mod tests {
             .await?;
         to_sink.send(discovery_frame(services(Vec::new()))?).await?;
         let rejected = tokio::time::timeout(Duration::from_secs(2), reader).await??;
-        assert!(matches!(rejected, Err(SinkReject::Protocol(_))));
+        assert!(matches!(rejected, Err(SinkReject::Protocol(..))));
 
         // A summary the wanted list does not name.
         let (sink, mut sent) = discovery_sink_for_session(&handle, &peer_id, peer_node_id, 0, 1);
@@ -2309,7 +2496,7 @@ mod tests {
             .send(discovery_frame(services(vec![discovery_summary]))?)
             .await?;
         let rejected = tokio::time::timeout(Duration::from_secs(2), reader).await??;
-        assert!(matches!(rejected, Err(SinkReject::Protocol(_))));
+        assert!(matches!(rejected, Err(SinkReject::Protocol(..))));
         Ok(())
     }
 
@@ -2402,7 +2589,8 @@ mod tests {
 
         let held = handle.hold_verify_slots();
         let mut pipe = discovery_pipe(peer_id.clone());
-        let reader = tokio::spawn(async move { run_discovery_pipe(&mut pipe, recv, sink).await });
+        let reader =
+            tokio::spawn(async move { run_discovery_pipe(&mut pipe, recv, sink, &mut None).await });
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(!reader.is_finished(), "the hello waits for a slot");
 
@@ -2419,6 +2607,242 @@ mod tests {
             "the cancelled hello took no verification slot"
         );
         assert_eq!(handle.record_for(peer_node_id).await, None);
+        Ok(())
+    }
+
+    /// How a drained discovery session ends.
+    #[derive(Clone, Copy, Debug)]
+    enum SessionExit {
+        /// The remote closes the connection, so the transport cancels its token.
+        PeerDisconnect,
+        /// The session's writer panics in its connection-owner check.
+        WriterPanic,
+        /// The local node parks the session, and the connection ends later.
+        LocalCancel,
+    }
+
+    /// Every node-wide discovery resource the drain test reads.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    struct DiscoveryLevels {
+        session_records: usize,
+        admitted_inbound: usize,
+        query_entries: usize,
+        /// Node output bytes, node execution slots, and running and waiting
+        /// jobs, for `GetPeers` then `GetServices`.
+        serve: [(u64, usize, (usize, usize)); 2],
+        free_verify_slots: usize,
+    }
+
+    fn discovery_levels(service: &DiscoveryService) -> DiscoveryLevels {
+        DiscoveryLevels {
+            session_records: service
+                .session_states
+                .lock()
+                .expect("discovery session-state mutex is never poisoned")
+                .records
+                .len(),
+            admitted_inbound: service.handle.peer_snapshot().inbound_peers,
+            query_entries: service.query_pool.held(),
+            serve: service.serving.rows().map(|row| {
+                (
+                    row.node_output_held(),
+                    row.node_execution_held(),
+                    row.active_and_waiting(),
+                )
+            }),
+            free_verify_slots: service.handle.free_verification_slots(),
+        }
+    }
+
+    /// Waits up to five seconds for `service` to reach `expected`, and
+    /// returns the levels it reached.
+    async fn settled_levels(
+        service: &DiscoveryService,
+        expected: DiscoveryLevels,
+    ) -> DiscoveryLevels {
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            while discovery_levels(service) != expected {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        discovery_levels(service)
+    }
+
+    /// An owner check that panics for one peer and owns no other connection.
+    #[derive(Debug)]
+    struct PanickingOwner {
+        peer: ZakuraPeerId,
+    }
+
+    impl Service for PanickingOwner {
+        fn name(&self) -> &'static str {
+            "test-panicking-owner"
+        }
+
+        fn streams(&self) -> &[Stream] {
+            &[]
+        }
+
+        fn owns_connection_for_peer(&self, peer: &ZakuraPeerId, _: ZakuraConnId) -> bool {
+            assert_ne!(peer, &self.peer, "the owner check panics for this peer");
+            false
+        }
+
+        fn add_peer(&self, _peer: Peer) {}
+
+        fn remove_peer(&self, _peer: &ZakuraPeerId, _conn_id: ZakuraConnId) {}
+    }
+
+    /// disco-17 `teardown-releases`: after a session ends by peer disconnect,
+    /// writer panic or local cancellation, and its connection ends, every
+    /// node-wide discovery resource returns to its pre-session baseline.
+    ///
+    /// Each session holds one session record, one admitted inbound slot, two
+    /// query-pool entries for its unanswered `GetPeers` and `GetServices`, and
+    /// the output bytes of one unwritten `Services` answer. Its peer's `Hello`
+    /// waits for a verification slot. The baseline is zero of each and every
+    /// verification slot free. A local cancellation drains everything but the
+    /// session record, which keeps the connection's failure count until the
+    /// connection ends.
+    #[tokio::test(start_paused = true)]
+    async fn every_discovery_resource_returns_to_baseline_after_each_exit(
+    ) -> Result<(), crate::BoxError> {
+        let (connected_tx, connected_rx) = watch::channel(Vec::new());
+        let handshake = ZakuraHandshakeConfig::for_network(&Network::Mainnet);
+        let handle = ZakuraDiscoveryHandle::new(
+            ZakuraDiscoveryLocalConfig {
+                secret_key: NodeSecretKey::from_bytes(&[80u8; 32]),
+                direct_addrs: Vec::new(),
+                services: vec![ZakuraServiceId::discovery()],
+                zakura_protocol_min: handshake.zakura_protocol_min,
+                zakura_protocol_max: handshake.zakura_protocol_max,
+                network_id: handshake.network_id,
+                chain_id: handshake.chain_id,
+                last_authored_sequence: None,
+            },
+            ZakuraDiscoveryConfig::default(),
+            connected_rx,
+        )?;
+        let service = DiscoveryService::new(handle.clone());
+        let panicking_secret = NodeSecretKey::from_bytes(&[82u8; 32]);
+        service.set_connection_owners(vec![Arc::new(PanickingOwner {
+            peer: ZakuraPeerId::new(panicking_secret.public().as_bytes().to_vec())?,
+        })]);
+        let baseline = discovery_levels(&service);
+        assert_eq!(baseline.session_records, 0);
+        assert_eq!(baseline.query_entries, 0);
+        assert!(baseline.free_verify_slots > 0);
+
+        for (seed, exit) in [
+            (81u8, SessionExit::PeerDisconnect),
+            (82, SessionExit::WriterPanic),
+            (83, SessionExit::LocalCancel),
+        ] {
+            let peer_secret = NodeSecretKey::from_bytes(&[seed; 32]);
+            let peer_id = ZakuraPeerId::new(peer_secret.public().as_bytes().to_vec())?;
+            connected_tx.send_replace(vec![peer_id.clone()]);
+
+            // The local Hello, GetPeers and GetServices fill the stream, so
+            // the peer's queries stay unanswered and the local answer unwritten.
+            let connection_cancel = CancellationToken::new();
+            let (peer_send, service_recv) = framed_channel(16);
+            let (service_send, peer_recv) = framed_channel(3);
+            let local_output = service_send.clone();
+            let streams = HashMap::from([(ZAKURA_STREAM_DISCOVERY, (service_recv, service_send))]);
+            let peer = Peer::new(
+                peer_id.clone(),
+                None,
+                ZAKURA_CAP_DISCOVERY,
+                streams,
+                connection_cancel.clone(),
+            );
+            let service_cancel = peer.service_cancel_token();
+            let close_cause = peer.close_cause_reader();
+            service.add_peer(peer);
+            wait_for_discovery_inbound_peers(&handle, 1).await;
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while local_output.capacity() > 0 || service.query_pool.held() < 2 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the local exchange fills the stream with two live queries");
+
+            let held = handle.hold_verify_slots();
+            peer_send
+                .send(discovery_frame(DiscoveryMessage::GetServices(
+                    GetServices {
+                        wanted_services: Vec::new(),
+                    },
+                ))?)
+                .await?;
+            peer_send
+                .send(discovery_frame(DiscoveryMessage::Hello {
+                    record: signed_discovery_record(&peer_secret, &handshake)?,
+                })?)
+                .await?;
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while service.serving.rows()[1].node_output_held() == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the unwritten Services answer holds node output");
+            let live = discovery_levels(&service);
+            assert_eq!(
+                (
+                    live.session_records,
+                    live.admitted_inbound,
+                    live.query_entries
+                ),
+                (1, 1, 2),
+                "{exit:?}: the live session holds its record, slot and queries"
+            );
+
+            match exit {
+                SessionExit::PeerDisconnect => {
+                    drop((peer_send, peer_recv));
+                    connection_cancel.cancel();
+                }
+                SessionExit::WriterPanic => {
+                    tokio::time::timeout(
+                        DISCOVERY_INITIAL_EXCHANGE_TIMEOUT + Duration::from_secs(1),
+                        connection_cancel.cancelled(),
+                    )
+                    .await
+                    .expect("the writer panics at its owner check after the initial timeout");
+                    assert_eq!(close_cause.get(), Some(CloseOutcome::SERVICE_PANIC));
+                    drop((peer_send, peer_recv));
+                }
+                SessionExit::LocalCancel => {
+                    service_cancel.cancel();
+                    let parked = DiscoveryLevels {
+                        session_records: 1,
+                        free_verify_slots: 0,
+                        ..baseline
+                    };
+                    assert_eq!(
+                        settled_levels(&service, parked).await,
+                        parked,
+                        "a parked session releases all but its record"
+                    );
+                    assert!(!connection_cancel.is_cancelled());
+                    drop((peer_send, peer_recv));
+                    connection_cancel.cancel();
+                }
+            }
+            // The registry removes the peer from each service once its
+            // connection ends.
+            service.remove_peer(&peer_id, 0);
+            drop(held);
+            connected_tx.send_replace(Vec::new());
+            assert_eq!(
+                settled_levels(&service, baseline).await,
+                baseline,
+                "{exit:?}: every discovery resource returns to its baseline"
+            );
+        }
         Ok(())
     }
 
@@ -2673,21 +3097,24 @@ mod tests {
         ]
     }
 
-    /// The model's view of one connection's record.
+    /// What the test sent one connection's record and what the record
+    /// reported.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    struct SessionModel {
+    struct Opened {
         session_id: u64,
         retired: bool,
+        /// Failures the record counted since the last success its session
+        /// reported.
         failures: u32,
     }
 
     proptest::proptest! {
-        /// After every step the session records match an independent model: a
-        /// session acts only on the record it owns, a retired record never
+        /// After every step each record holds the session that opened it last,
+        /// a session acts only on the record it owns, a retired record never
         /// reopens before its connection ends, and the failure count survives
         /// reopens until a success resets it or the bound retires the record.
         #[test]
-        fn session_records_match_independent_model(
+        fn session_records_keep_their_owner_and_failures(
             ops in proptest::collection::vec(session_op(), 1..96),
         ) {
             let peers = [
@@ -2695,16 +3122,20 @@ mod tests {
                 ZakuraPeerId::new(vec![81; 32]).expect("test peer id is within bounds"),
             ];
             let mut states = DiscoverySessionStates::default();
-            let mut model: HashMap<(usize, ZakuraConnId), SessionModel> = HashMap::new();
+            let mut opened: HashMap<(usize, ZakuraConnId), Opened> = HashMap::new();
             for op in ops {
                 match op {
                     SessionOp::Open(peer, conn_id, session_id) => {
                         let key = DiscoverySessionKey::new(peers[peer].clone(), conn_id, session_id);
-                        let previous = model.get(&(peer, conn_id)).copied();
-                        let expected = !previous.is_some_and(|record| record.retired);
-                        proptest::prop_assert_eq!(states.open(&key), expected);
-                        if expected {
-                            model.insert((peer, conn_id), SessionModel {
+                        let previous = opened.get(&(peer, conn_id)).copied();
+                        let reopened = states.open(&key);
+                        // Only a retired record refuses a session.
+                        proptest::prop_assert_eq!(
+                            reopened,
+                            !previous.is_some_and(|record| record.retired)
+                        );
+                        if reopened {
+                            opened.insert((peer, conn_id), Opened {
                                 session_id,
                                 retired: false,
                                 failures: previous.map_or(0, |record| record.failures),
@@ -2713,24 +3144,27 @@ mod tests {
                     }
                     SessionOp::Fail(peer, conn_id, session_id) => {
                         let key = DiscoverySessionKey::new(peers[peer].clone(), conn_id, session_id);
-                        let expected = match model.get_mut(&(peer, conn_id)) {
-                            Some(record) if record.session_id == session_id && !record.retired => {
+                        let owned = opened
+                            .get_mut(&(peer, conn_id))
+                            .filter(|record| record.session_id == session_id && !record.retired);
+                        match (states.record_failure(&key), owned) {
+                            (SessionFailure::Stale, None) => {}
+                            (SessionFailure::Counted, Some(record)) => record.failures += 1,
+                            (SessionFailure::Retired { attempts }, Some(record)) => {
                                 record.failures += 1;
-                                if record.failures >= MAX_DISCOVERY_SESSION_FAILURES {
-                                    record.retired = true;
-                                    SessionFailure::Retired { attempts: record.failures }
-                                } else {
-                                    SessionFailure::Counted
-                                }
+                                record.retired = true;
+                                proptest::prop_assert_eq!(attempts, record.failures);
                             }
-                            _ => SessionFailure::Stale,
-                        };
-                        proptest::prop_assert_eq!(states.record_failure(&key), expected);
+                            (failure, owned) => proptest::prop_assert!(
+                                false,
+                                "{failure:?} for a session that owns {owned:?}"
+                            ),
+                        }
                     }
                     SessionOp::Succeed(peer, conn_id, session_id) => {
                         let key = DiscoverySessionKey::new(peers[peer].clone(), conn_id, session_id);
                         states.record_success(&key);
-                        if let Some(record) = model
+                        if let Some(record) = opened
                             .get_mut(&(peer, conn_id))
                             .filter(|record| record.session_id == session_id)
                         {
@@ -2739,37 +3173,57 @@ mod tests {
                     }
                     SessionOp::Retire(peer, conn_id, session_id) => {
                         let key = DiscoverySessionKey::new(peers[peer].clone(), conn_id, session_id);
-                        let owned = model
+                        let owned = opened
                             .get_mut(&(peer, conn_id))
                             .filter(|record| record.session_id == session_id);
-                        let expected = owned.is_some();
+                        proptest::prop_assert_eq!(states.retire(&key), owned.is_some());
                         if let Some(record) = owned {
                             record.retired = true;
                         }
-                        proptest::prop_assert_eq!(states.retire(&key), expected);
                     }
                     SessionOp::RemoveConnection(peer, conn_id) => {
                         states.remove_connection(&peers[peer], conn_id);
-                        model.remove(&(peer, conn_id));
+                        opened.remove(&(peer, conn_id));
                     }
                 }
 
-                proptest::prop_assert_eq!(states.records.len(), model.len());
-                for ((peer, conn_id), expected) in &model {
+                states.assert_invariants();
+                proptest::prop_assert_eq!(states.records.len(), opened.len());
+                for ((peer, conn_id), opened) in &opened {
                     let record = record_for(&states, &peers[*peer], *conn_id);
-                    proptest::prop_assert_eq!(record.session_id, expected.session_id);
+                    proptest::prop_assert_eq!(record.session_id, opened.session_id);
                     proptest::prop_assert_eq!(
                         record.state == DiscoverySessionState::Retired,
-                        expected.retired
+                        opened.retired
                     );
-                    proptest::prop_assert_eq!(record.failed_attempts, expected.failures);
+                    proptest::prop_assert_eq!(record.failed_attempts, opened.failures);
                     proptest::prop_assert_eq!(
                         states.is_retired(&peers[*peer], *conn_id),
-                        expected.retired
+                        opened.retired
                     );
                 }
             }
         }
+    }
+
+    /// A record retires at its second failure, as the stall rule counts, and
+    /// only its connection's end lets the peer open a session there again.
+    #[test]
+    fn the_bound_failure_retires_a_record_until_its_connection_ends() {
+        let peer = ZakuraPeerId::new(vec![82; 32]).expect("test peer id is within bounds");
+        let mut states = DiscoverySessionStates::default();
+        let key = |session_id| DiscoverySessionKey::new(peer.clone(), 4, session_id);
+        assert!(states.open(&key(1)));
+        assert_eq!(states.record_failure(&key(1)), SessionFailure::Counted);
+        assert!(states.open(&key(2)));
+        assert_eq!(
+            states.record_failure(&key(2)),
+            SessionFailure::Retired { attempts: 2 }
+        );
+        assert!(!states.open(&key(3)));
+        states.remove_connection(&peer, 4);
+        assert!(states.open(&key(3)));
+        assert_eq!(record_for(&states, &peer, 4).failed_attempts, 0);
     }
 
     #[tokio::test]
@@ -2928,17 +3382,16 @@ mod tests {
             if let DiscoveryMessage::Hello { record } =
                 decode_frame::<DiscoveryMessage>(&frame).expect("the source encodes valid frames")
             {
-                authors.push(record.body.node_id);
+                authors.push(record.body.node_id());
             }
         }
         authors
     }
 
-    /// The source sends `Hello` once per send interval: an exchange inside the
-    /// interval sends none, and the first exchange after it sends the current
-    /// self-record.
+    /// Each stream sends the current record once and retries changed records after deferral.
     #[tokio::test(start_paused = true)]
-    async fn exchange_resends_hello_once_its_interval_passes() -> Result<(), crate::BoxError> {
+    async fn exchange_sends_only_changed_hello_after_its_interval_passes(
+    ) -> Result<(), crate::BoxError> {
         let (_connected_tx, connected_rx) = watch::channel(Vec::new());
         let handshake = ZakuraHandshakeConfig::for_network(&Network::Mainnet);
         let local_secret = NodeSecretKey::from_bytes(&[52u8; 32]);
@@ -2981,6 +3434,29 @@ mod tests {
             "an exchange inside the interval sends no Hello"
         );
 
+        tokio::time::advance(SEND_INTERVAL).await;
+        source.exchange().await.expect("the session is current");
+        assert!(drain_hello_authors(&mut recv).is_empty());
+
+        let previous = handle.current_self_record();
+        let updated = handle
+            .current_self_record_for_gossip_at(
+                previous.body.expires_at_unix_secs,
+                previous.body.sequence + 1,
+            )
+            .await?;
+        assert_ne!(previous.signature, updated.signature);
+        source.exchange().await.expect("the session is current");
+        assert_eq!(drain_hello_authors(&mut recv), vec![local_node_id]);
+
+        handle
+            .current_self_record_for_gossip_at(
+                updated.body.expires_at_unix_secs,
+                updated.body.sequence + 1,
+            )
+            .await?;
+        source.exchange().await.expect("the session is current");
+        assert!(drain_hello_authors(&mut recv).is_empty());
         tokio::time::advance(SEND_INTERVAL).await;
         source.exchange().await.expect("the session is current");
         assert_eq!(drain_hello_authors(&mut recv), vec![local_node_id]);
@@ -3147,9 +3623,14 @@ mod tests {
         );
 
         let (send, _recv) = framed_channel(4);
-        let (source, states) = test_peer_io(handle, peer_id.clone(), send);
+        let key = DiscoverySessionKey::new(peer_id.clone(), 2, 1);
+        let (source, states) = test_peer_io(handle.clone(), peer_id.clone(), send);
         let close_cause = source.close_cause.clone();
+        let started = tokio::time::Instant::now();
         source.run().await;
+        assert_eq!(started.elapsed(), DISCOVERY_ONLY_EXCHANGE_BUDGET);
+        assert!(!handle.is_current_session(&key).await);
+        assert_eq!(handle.peer_snapshot().inbound_peers, 0);
 
         assert_eq!(
             close_cause.get_or("none"),
@@ -3206,26 +3687,31 @@ mod tests {
         )
     }
 
-    /// Waits for the source's next refresh, a `GetPeers`, and checks that it
-    /// comes no sooner than the rows' send interval after `since`.
+    /// Both queries refresh after the send interval while the self-record stays unchanged.
     async fn wait_for_next_discovery_refresh(
         peer_recv: &mut FramedRecv,
         since: tokio::time::Instant,
     ) -> Result<(), crate::BoxError> {
         tokio::time::timeout(2 * SEND_INTERVAL, async {
-            loop {
+            let mut peers = false;
+            let mut services = false;
+            while !(peers && services) {
                 let frame = peer_recv
                     .recv()
                     .await
                     .expect("discovery refresh stream remains open");
-                if let DiscoveryMessage::GetPeers(_) = decode_frame::<DiscoveryMessage>(&frame)? {
-                    assert!(
-                        since.elapsed() >= SEND_INTERVAL,
-                        "a refresh waits for the send interval"
-                    );
-                    return Ok(());
+                match decode_frame::<DiscoveryMessage>(&frame)? {
+                    DiscoveryMessage::GetPeers(_) => peers = true,
+                    DiscoveryMessage::GetServices(_) => services = true,
+                    DiscoveryMessage::Hello { .. } => panic!("an unchanged record was resent"),
+                    _ => continue,
                 }
+                assert!(
+                    since.elapsed() >= SEND_INTERVAL,
+                    "a refresh waits for the send interval"
+                );
             }
+            Ok(())
         })
         .await?
     }
@@ -3272,9 +3758,12 @@ mod tests {
         wait_for_discovery_inbound_peers(&handle, 1).await;
         complete_peer_side_discovery_exchange(&peer_send, &mut peer_recv, &peer_secret, &handshake)
             .await?;
-        tokio::time::timeout(Duration::from_secs(2), connection_cancel.cancelled())
-            .await
-            .expect("unadmitted block sync does not keep the shared connection alive");
+        tokio::time::timeout(
+            DISCOVERY_ONLY_EXCHANGE_BUDGET + Duration::from_secs(1),
+            connection_cancel.cancelled(),
+        )
+        .await
+        .expect("unadmitted block sync does not keep the shared connection alive");
         // A finished discovery-only exchange retires the session so the handler
         // cannot reopen the stream while the connection tears down.
         assert!(matches!(
@@ -3340,7 +3829,7 @@ mod tests {
         ));
 
         tokio::time::timeout(
-            2 * DISCOVERY_INITIAL_EXCHANGE_TIMEOUT,
+            DISCOVERY_ONLY_EXCHANGE_BUDGET + Duration::from_secs(1),
             connection_cancel.cancelled(),
         )
         .await
@@ -3415,7 +3904,7 @@ mod tests {
         service.add_peer(Peer::new(
             peer_id.clone(),
             None,
-            ZAKURA_CAP_DISCOVERY | ZAKURA_CAP_LEGACY_GOSSIP,
+            ZAKURA_CAP_DISCOVERY | ZAKURA_CAP_HEADER_SYNC,
             HashMap::from([(ZAKURA_STREAM_DISCOVERY, (service_recv, service_send))]),
             connection_cancel.clone(),
         ));
@@ -3432,7 +3921,7 @@ mod tests {
         service.add_peer(Peer::new(
             peer_id.clone(),
             None,
-            ZAKURA_CAP_DISCOVERY | ZAKURA_CAP_LEGACY_GOSSIP,
+            ZAKURA_CAP_DISCOVERY | ZAKURA_CAP_HEADER_SYNC,
             HashMap::from([(ZAKURA_STREAM_DISCOVERY, (service_recv, service_send))]),
             connection_cancel.clone(),
         ));
@@ -3449,7 +3938,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn admitted_legacy_gossip_keeps_discovery_connection_alive() -> Result<(), crate::BoxError>
+    async fn admitted_header_sync_keeps_discovery_connection_alive() -> Result<(), crate::BoxError>
     {
         let (connected_tx, connected_rx) = watch::channel(Vec::new());
         let handshake = ZakuraHandshakeConfig::for_network(&Network::Mainnet);
@@ -3483,7 +3972,7 @@ mod tests {
         service.add_peer(Peer::new(
             peer_id,
             None,
-            ZAKURA_CAP_DISCOVERY | ZAKURA_CAP_LEGACY_GOSSIP,
+            ZAKURA_CAP_DISCOVERY | ZAKURA_CAP_HEADER_SYNC,
             HashMap::from([(ZAKURA_STREAM_DISCOVERY, (service_recv, service_send))]),
             connection_cancel.clone(),
         ));
@@ -3497,7 +3986,7 @@ mod tests {
             tokio::time::timeout(Duration::from_millis(100), connection_cancel.cancelled())
                 .await
                 .is_err(),
-            "an admitted legacy-gossip service owns the shared connection"
+            "an admitted header-sync service owns the shared connection"
         );
         assert_eq!(handle.peer_snapshot().inbound_peers, 1);
 
@@ -3716,6 +4205,71 @@ mod tests {
         Ok((handle, peer_id, peer_secret))
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn listener_wait_ends_when_the_dialer_disconnects() -> Result<(), crate::BoxError> {
+        let (handle, peer_id, _) = handle_with_session(61, 2).await?;
+        let (send, _peer_recv) = framed_channel(16);
+        let (io, _states) = test_peer_io(handle, peer_id, send);
+        let cancel = io.session.cancel_token();
+        let mut session = tokio::spawn(io.run());
+        assert!(
+            tokio::time::timeout(DISCOVERY_ONLY_EXCHANGE_BUDGET / 2, &mut session)
+                .await
+                .is_err(),
+            "the listener stays open even when it has no pending local work"
+        );
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_millis(1), session)
+            .await
+            .expect("a disconnect releases the listener before its deadline")?;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dialer_waits_for_an_empty_peer_list_then_closes_promptly(
+    ) -> Result<(), crate::BoxError> {
+        let (handle, peer_id, _) = handle_with_session(90, 2).await?;
+        let (send, _peer_recv) = framed_channel(16);
+        let (mut io, _) = test_peer_io(handle, peer_id, send);
+        io.session.direction = ServicePeerDirection::Outbound;
+        let queries = io.queries.clone();
+        let connection = io.connection_cancel.clone();
+        let session = tokio::spawn(io.run());
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(
+            !connection.is_cancelled(),
+            "a peer list still in transit keeps the dialer open"
+        );
+        let reply = queries
+            .claim(u16::from(MSG_DISCOVERY_PEERS), 2)
+            .expect("an empty peer list fits")
+            .expect("the peer query is pending");
+        reply.admitted().check(&DiscoveryMessage::Peers {
+            records: Vec::new(),
+        })?;
+        drop(reply);
+        tokio::time::timeout(Duration::from_millis(100), session).await??;
+        assert!(connection.is_cancelled());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn blocked_initial_writes_release_the_discovery_slot_at_eight_seconds(
+    ) -> Result<(), crate::BoxError> {
+        let (handle, peer_id, _) = handle_with_session(91, 2).await?;
+        let key = DiscoverySessionKey::new(peer_id.clone(), 2, 1);
+        let (send, _peer_recv) = framed_channel(1);
+        let (mut io, _) = test_peer_io(handle.clone(), peer_id, send);
+        io.session.direction = ServicePeerDirection::Outbound;
+        let connection = io.connection_cancel.clone();
+        let started = tokio::time::Instant::now();
+        io.run().await;
+        assert_eq!(started.elapsed(), Duration::from_secs(8));
+        assert!(connection.is_cancelled());
+        assert!(!handle.is_current_session(&key).await);
+        Ok(())
+    }
+
     /// Claims the answer to a `GetPeers` that `queries` sends.
     async fn claimed_peers_answer(queries: &Queries) -> ClaimedAnswer {
         let query = GetPeers {
@@ -3743,10 +4297,7 @@ mod tests {
         let started = tokio::time::Instant::now();
         let session = tokio::spawn(io.run());
 
-        tokio::time::sleep(
-            DISCOVERY_INITIAL_EXCHANGE_TIMEOUT + DISCOVERY_ANSWER_WRITE_DEADLINE / 2,
-        )
-        .await;
+        tokio::time::sleep(DISCOVERY_ONLY_EXCHANGE_BUDGET / 2).await;
         assert!(
             !connection.is_cancelled(),
             "the timeout does not revoke what the session holds"
@@ -3756,10 +4307,7 @@ mod tests {
         tokio::time::timeout(Duration::from_millis(100), connection.cancelled())
             .await
             .expect("settlement lets the connection close");
-        assert!(
-            started.elapsed()
-                < DISCOVERY_INITIAL_EXCHANGE_TIMEOUT + DISCOVERY_ANSWER_WRITE_DEADLINE
-        );
+        assert!(started.elapsed() < DISCOVERY_ONLY_EXCHANGE_BUDGET);
         session.await?;
         Ok(())
     }
@@ -3771,9 +4319,7 @@ mod tests {
         let session = tokio::spawn(io.run());
 
         tokio::time::timeout(
-            DISCOVERY_INITIAL_EXCHANGE_TIMEOUT
-                + DISCOVERY_ANSWER_WRITE_DEADLINE
-                + Duration::from_secs(1),
+            DISCOVERY_ONLY_EXCHANGE_BUDGET + Duration::from_secs(1),
             connection.cancelled(),
         )
         .await
@@ -3787,14 +4333,22 @@ mod tests {
     {
         let (handle, peer_id, _) = handle_with_session(60, 2).await?;
         let (send, _peer_recv) = framed_channel(16);
-        let (io, _states) = test_peer_io(handle, peer_id, send);
+        let (mut io, _states) = test_peer_io(handle, peer_id, send);
+        io.session.direction = ServicePeerDirection::Outbound;
         let answer = claimed_peers_answer(&io.queries).await;
         assert_close_held_until_settled(io, answer).await?;
 
         let (handle, peer_id, _) = handle_with_session(72, 2).await?;
         let (send, _peer_recv) = framed_channel(16);
-        let (io, _states) = test_peer_io(handle, peer_id, send);
+        let (mut io, _states) = test_peer_io(handle, peer_id, send);
+        io.session.direction = ServicePeerDirection::Outbound;
         let hello = io.queries.verifying_hello();
+        // The late Hello is the only remaining work once the peer list is claimed.
+        let peers = claimed_peers_answer(&io.queries).await;
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            drop(peers);
+        });
         assert_close_held_until_settled(io, hello).await
     }
 
@@ -3830,7 +4384,7 @@ mod tests {
         let reader_peer = peer_id.clone();
         let reader = tokio::spawn(async move {
             let mut pipe = discovery_pipe(reader_peer);
-            run_discovery_pipe(&mut pipe, recv, sink).await
+            run_discovery_pipe(&mut pipe, recv, sink, &mut None).await
         });
         to_sink
             .send(discovery_frame(DiscoveryMessage::Hello {
@@ -3839,7 +4393,7 @@ mod tests {
             .await?;
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(
-            tokio::time::timeout(Duration::from_millis(50), queries.answers_settled())
+            tokio::time::timeout(Duration::from_millis(50), queries.answers_settled(false))
                 .await
                 .is_err(),
             "the Hello waits for a verification slot"
@@ -3847,7 +4401,7 @@ mod tests {
         assert!(!state.progress().hello);
 
         drop(held);
-        tokio::time::timeout(Duration::from_secs(5), queries.answers_settled())
+        tokio::time::timeout(Duration::from_secs(5), queries.answers_settled(false))
             .await
             .expect("the Hello settles after its verification");
         assert!(
@@ -3914,13 +4468,10 @@ mod tests {
         let answer = claimed_peers_answer(&io.queries).await;
         let session = tokio::spawn(io.run());
 
-        tokio::time::sleep(
-            DISCOVERY_INITIAL_EXCHANGE_TIMEOUT + DISCOVERY_ANSWER_WRITE_DEADLINE / 2,
-        )
-        .await;
+        tokio::time::sleep(DISCOVERY_ONLY_EXCHANGE_BUDGET / 2).await;
         owner.owns.store(true, Ordering::SeqCst);
         drop(answer);
-        tokio::time::sleep(DISCOVERY_ANSWER_WRITE_DEADLINE).await;
+        tokio::time::sleep(DISCOVERY_ONLY_EXCHANGE_BUDGET).await;
         assert!(!connection.is_cancelled(), "the new owner keeps it open");
         assert!(
             !session.is_finished(),
@@ -3949,7 +4500,7 @@ mod tests {
         let (_unused, recv) = framed_channel(1);
         io.queries = Queries::new(
             reservation_pool(),
-            WriterFence::new(io.connection_cancel.clone(), io.close_cause.clone()),
+            WriterFence::new(io.connection_cancel.clone()),
             &recv,
             io.session.send.clone(),
             io.session.cancel_token(),
@@ -3962,10 +4513,7 @@ mod tests {
         let hello = io.queries.verifying_hello();
         let session = tokio::spawn(io.run());
 
-        tokio::time::sleep(
-            DISCOVERY_INITIAL_EXCHANGE_TIMEOUT + DISCOVERY_ANSWER_WRITE_DEADLINE / 2,
-        )
-        .await;
+        tokio::time::sleep(DISCOVERY_ONLY_EXCHANGE_BUDGET / 2).await;
         let state = handle.lock_for_test().await;
         drop(hello);
         // The session blocks on the discovery lock after its answer wait.
@@ -4010,7 +4558,7 @@ mod tests {
         let reader_peer = peer_id.clone();
         let reader = tokio::spawn(async move {
             let mut pipe = discovery_pipe(reader_peer);
-            run_discovery_pipe(&mut pipe, recv, sink).await
+            run_discovery_pipe(&mut pipe, recv, sink, &mut None).await
         });
         to_sink
             .send(discovery_frame(DiscoveryMessage::Peers {
@@ -4019,7 +4567,7 @@ mod tests {
             .await?;
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(
-            tokio::time::timeout(Duration::from_millis(50), queries.answers_settled())
+            tokio::time::timeout(Duration::from_millis(50), queries.answers_settled(false))
                 .await
                 .is_err(),
             "the answer waits for a verification slot"
@@ -4035,7 +4583,7 @@ mod tests {
             ServiceAdmissionDecision::Admit
         );
         drop(held);
-        tokio::time::timeout(Duration::from_secs(5), queries.answers_settled())
+        tokio::time::timeout(Duration::from_secs(5), queries.answers_settled(false))
             .await
             .expect("the answer settles after its verification");
         drop(to_sink);
@@ -4043,6 +4591,311 @@ mod tests {
             .await??
             .expect("a replaced session's answer rejects nothing");
         assert_eq!(handle.record_for(relayed.public()).await, None);
+        Ok(())
+    }
+
+    /// The reader of `io`'s session: it shares the session's queries and
+    /// progress, and its serving writes the answers `io` waits for.
+    fn test_sink(io: &mut PeerIO) -> DiscoverySink {
+        let serving = ServingCapacity::new(DEFAULT_ZAKURA_MAX_CONNECTIONS).session(
+            PeerSampler {
+                handle: io.handle.clone(),
+                requester: io.peer_node_id,
+            },
+            ServiceReporter {
+                handle: io.handle.clone(),
+                header_sync: None,
+                block_sync: None,
+            },
+            io.session.peer_id(),
+            io.session.send.clone(),
+            io.session.cancel_token(),
+            io.connection_cancel.clone(),
+            io.close_cause.clone(),
+        );
+        io.answers = serving.answers_written();
+        DiscoverySink {
+            handle: io.handle.clone(),
+            serving,
+            queries: io.queries.clone(),
+            peer_node_id: io.peer_node_id,
+            remote_ip: None,
+            session: io.session.clone(),
+            key: io.slot.key.clone(),
+            state: io.state.clone(),
+            trace: ZakuraTrace::default(),
+        }
+    }
+
+    /// The `Hello`s the peer queues after its exchange's answers.
+    const HELLO_BURST: usize = 8;
+
+    /// A discovery-only session whose peer completes the exchange, then
+    /// queues a burst of `Hello`s and `last`, with a `GetServices` first if
+    /// `services_first`. The reader stalls on the discovery lock at the first
+    /// queued frame while the close waits, so the close finds every queued
+    /// frame unread. A `GetServices` answer the reader admits holds the close
+    /// to its deadline if the reader then rejects a frame.
+    ///
+    /// Returns the reader's result, and whether the connection had closed a
+    /// while after the reader returned, before its hold drops. The production
+    /// caller records a reject in that gap. Also returns the writer, the frames
+    /// the node wrote to the peer, and the connection's token.
+    async fn burst_at_exchange_end(
+        seed: u8,
+        services_first: bool,
+        last: Frame,
+    ) -> Result<
+        (
+            JoinHandle<(Result<(), SinkReject>, bool)>,
+            JoinHandle<()>,
+            FramedRecv,
+            CancellationToken,
+        ),
+        crate::BoxError,
+    > {
+        let (handle, peer_id, peer_secret) = handle_with_session(seed, 2).await?;
+        let handshake = ZakuraHandshakeConfig::for_network(&Network::Mainnet);
+        let (send, mut peer_recv) = framed_channel(64);
+        let (mut io, _states) = test_peer_io(handle.clone(), peer_id.clone(), send);
+        io.session.direction = ServicePeerDirection::Outbound;
+        let sink = test_sink(&mut io);
+        let progress = io.state.clone();
+        let connection = io.connection_cancel.clone();
+        // Keeps the close waiting until the queued frames are in place.
+        let held = io.queries.verifying_hello();
+
+        let (to_reader, recv) = framed_channel(64);
+        let writer = tokio::spawn(io.run());
+        let reader = tokio::spawn({
+            let connection = connection.clone();
+            async move {
+                let mut pipe = discovery_pipe(peer_id);
+                let mut reading = None;
+                let read = run_discovery_pipe(&mut pipe, recv, sink, &mut reading).await;
+                // Long enough for the close to settle if nothing held it.
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let closed = connection.is_cancelled();
+                drop(reading);
+                (read, closed)
+            }
+        });
+        complete_peer_side_discovery_exchange(&to_reader, &mut peer_recv, &peer_secret, &handshake)
+            .await?;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let exchange = progress.progress();
+        assert!(exchange.hello && exchange.peers && exchange.services);
+
+        let lock = handle.lock_for_test().await;
+        if services_first {
+            to_reader
+                .send(discovery_frame(DiscoveryMessage::GetServices(
+                    GetServices {
+                        wanted_services: Vec::new(),
+                    },
+                ))?)
+                .await?;
+        }
+        let record = signed_discovery_record(&peer_secret, &handshake)?;
+        for _ in 0..HELLO_BURST {
+            to_reader
+                .send(discovery_frame(DiscoveryMessage::Hello {
+                    record: record.clone(),
+                })?)
+                .await?;
+        }
+        to_reader.send(last).await?;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        drop(held);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        drop(lock);
+        Ok((reader, writer, peer_recv, connection))
+    }
+
+    fn get_peers_frame() -> Result<Frame, crate::BoxError> {
+        discovery_frame(DiscoveryMessage::GetPeers(GetPeers {
+            limit: 1,
+            wanted_services: Vec::new(),
+            exclude_node_ids: Vec::new(),
+        }))
+    }
+
+    /// A bad `GetPeers` queued behind a `Hello` burst at the exchange's end
+    /// gets its protocol reject before the exchange's graceful close.
+    #[tokio::test(start_paused = true)]
+    async fn a_graceful_close_rejects_a_bad_frame_it_already_received(
+    ) -> Result<(), crate::BoxError> {
+        let mut bad = get_peers_frame()?;
+        // The limit is the payload's first field, and 0 fails its decode.
+        bad.payload[..2].copy_from_slice(&0u16.to_le_bytes());
+        let (reader, writer, _peer_recv, _connection) =
+            burst_at_exchange_end(78, true, bad).await?;
+
+        let (read, closed) = tokio::time::timeout(Duration::from_secs(5), reader).await??;
+        assert!(
+            matches!(read, Err(SinkReject::Protocol(..))),
+            "the reader judges the bad frame: {read:?}"
+        );
+        assert!(!closed, "the graceful close waits for the reject");
+        tokio::time::timeout(
+            DISCOVERY_ONLY_EXCHANGE_BUDGET + Duration::from_secs(1),
+            writer,
+        )
+        .await??;
+        Ok(())
+    }
+
+    /// With no answer left to write, only the reader's hold keeps the close
+    /// waiting after the reader rejects a frame. The hold outlasts the reader
+    /// until its caller records the reject.
+    #[tokio::test(start_paused = true)]
+    async fn a_rejecting_reader_holds_the_close_until_its_caller_records_the_reject(
+    ) -> Result<(), crate::BoxError> {
+        let mut bad = get_peers_frame()?;
+        bad.payload[..2].copy_from_slice(&0u16.to_le_bytes());
+        let (reader, writer, _peer_recv, _connection) =
+            burst_at_exchange_end(82, false, bad).await?;
+
+        let (read, closed) = tokio::time::timeout(Duration::from_secs(5), reader).await??;
+        assert!(matches!(read, Err(SinkReject::Protocol(..))), "{read:?}");
+        assert!(!closed, "the close waits while the caller holds the hold");
+        tokio::time::timeout(
+            DISCOVERY_ONLY_EXCHANGE_BUDGET + Duration::from_secs(1),
+            writer,
+        )
+        .await??;
+        Ok(())
+    }
+
+    /// An honest `GetPeers` queued behind a `Hello` burst at the exchange's end
+    /// gets its answer before the exchange's graceful close.
+    #[tokio::test(start_paused = true)]
+    async fn a_graceful_close_answers_a_request_it_already_received() -> Result<(), crate::BoxError>
+    {
+        let (reader, writer, mut peer_recv, connection) =
+            burst_at_exchange_end(80, true, get_peers_frame()?).await?;
+
+        tokio::time::timeout(
+            DISCOVERY_ONLY_EXCHANGE_BUDGET + Duration::from_secs(1),
+            connection.cancelled(),
+        )
+        .await
+        .expect("the exchange closes its discovery-only connection");
+        tokio::time::timeout(
+            DISCOVERY_ONLY_EXCHANGE_BUDGET + Duration::from_secs(1),
+            writer,
+        )
+        .await??;
+        let (read, _) = tokio::time::timeout(Duration::from_secs(5), reader).await??;
+        assert!(read.is_ok(), "an honest peer rejects nothing: {read:?}");
+        let mut answered = false;
+        while let Ok(frame) = peer_recv.try_recv() {
+            answered |= matches!(
+                decode_frame::<DiscoveryMessage>(&frame)?,
+                DiscoveryMessage::Peers { .. }
+            );
+        }
+        assert!(answered, "the node answers the GetPeers before it closes");
+        Ok(())
+    }
+
+    /// A node's discovery book survives a restart: the saver writes it when the
+    /// endpoint shuts down, and the next start imports it before dialing.
+    #[tokio::test]
+    async fn discovery_book_saved_at_shutdown_reloads_on_the_next_start(
+    ) -> Result<(), crate::BoxError> {
+        use crate::{
+            config::CacheDir,
+            zakura::discovery::{start_discovery_book_cache, ZakuraDiscoveryPersistedEntry},
+            Config, P2pStack,
+        };
+
+        let handshake = ZakuraHandshakeConfig::for_network(&Network::Mainnet);
+        let local_secret = NodeSecretKey::generate();
+        let new_handle = || {
+            let (_connected_tx, connected_rx) = watch::channel(Vec::new());
+            ZakuraDiscoveryHandle::new(
+                ZakuraDiscoveryLocalConfig {
+                    secret_key: local_secret.clone(),
+                    direct_addrs: Vec::new(),
+                    services: vec![ZakuraServiceId::discovery()],
+                    zakura_protocol_min: handshake.zakura_protocol_min,
+                    zakura_protocol_max: handshake.zakura_protocol_max,
+                    network_id: handshake.network_id,
+                    chain_id: handshake.chain_id,
+                    last_authored_sequence: None,
+                },
+                ZakuraDiscoveryConfig::default(),
+                connected_rx,
+            )
+        };
+
+        let peer_record = signed_discovery_record(&NodeSecretKey::generate(), &handshake)?;
+        let peer_node_id = peer_record.body.node_id();
+        let now = current_test_unix_secs();
+        let first_run = new_handle()?;
+        let outcome = first_run
+            .import_persisted_entries([ZakuraDiscoveryPersistedEntry {
+                record: peer_record.clone(),
+                source: None,
+                is_static: false,
+                last_seen: now,
+                last_dial_attempt: Some(now),
+                last_success: Some(now),
+                confirmed_addrs: peer_record.body.direct_addrs.clone(),
+                dialed_addrs: peer_record.body.direct_addrs.clone(),
+                failure_count: 0,
+            }])
+            .await;
+        assert_eq!(outcome.added, 1, "the first run knows the peer");
+
+        let dir = tempfile::tempdir()?;
+        let mut config = Config {
+            cache_dir: CacheDir::custom_path(dir.path()),
+            ..Config::for_test(P2pStack::Zakura)
+        };
+        let shutdown = CancellationToken::new();
+        let saver = start_discovery_book_cache(&first_run, &config, shutdown.clone())
+            .await
+            .expect("an enabled cache starts its saver");
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(5), saver)
+            .await
+            .expect("the saver finishes promptly after shutdown")?;
+
+        let filename = format!("mainnet.{}.zakura-discovery-book", local_secret.public());
+        let path = dir.path().join("network").join(&filename);
+        let saved = std::fs::read(&path)?;
+        assert!(!saved.is_empty());
+        assert!(!config.identity_dir.join(&filename).exists());
+
+        let second_run = new_handle()?;
+        let shutdown = CancellationToken::new();
+        let saver = start_discovery_book_cache(&second_run, &config, shutdown.clone())
+            .await
+            .expect("the enabled cache is restored");
+        assert_eq!(
+            second_run.record_for(peer_node_id).await,
+            Some(peer_record),
+            "the restarted node knows the peer before it dials"
+        );
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(5), saver).await??;
+
+        config.cache_dir = CacheDir::disabled();
+        let disabled_run = new_handle()?;
+        assert!(
+            start_discovery_book_cache(&disabled_run, &config, CancellationToken::new())
+                .await
+                .is_none(),
+            "disabled caching starts no writer"
+        );
+        assert_eq!(
+            disabled_run.record_for(peer_node_id).await,
+            None,
+            "disabled caching does not import the existing file"
+        );
+        assert!(!config.identity_dir.join(filename).exists());
         Ok(())
     }
 }

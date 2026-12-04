@@ -25,20 +25,27 @@ use super::super::{
 use super::{state::in_window, *};
 use crate::zakura::{
     framed_channel,
-    header_sync::config::REGTEST_HEADER_BYTES,
+    header_sync::{
+        config::REGTEST_HEADER_BYTES,
+        observe::{HeaderSyncObserver, PublisherSite, ReactorEvent},
+    },
     regulation::{ServeCapacity, ServeLimits, SubscriptionLimits, Subscriptions},
     wire_codec::decode_frame,
     Credit, Frame, FramedRecv, ZakuraPeerId,
 };
 
 mod load;
-use super::model::snapshot;
+use super::machine::snapshot;
 
 /// Regtest header bytes, so pages stay small.
 const HB: usize = REGTEST_HEADER_BYTES;
 
 /// How long the paused clock runs before a receive counts as quiet.
 const QUIET: Duration = Duration::from_secs(1);
+
+/// The most continuations [`Store`] keeps, as state's
+/// `MAX_RETAINED_PATH_LEASES`.
+const MAX_CONTINUATIONS: usize = 16;
 
 /// Three headers per page, and bytes for two schema-1 entries, so pages
 /// split by count without records and by bytes with them.
@@ -66,11 +73,14 @@ fn serve_limits() -> ServeLimits {
 /// A header tree, the leases issued on it, and scripted replies.
 ///
 /// Like state, it holds one lease per peer, refuses a second for capacity
-/// until the first ends, and keeps a peer's continuation after each partial
-/// read, which a later lease toward the same target from the last header
-/// read reuses without walking the ancestry. It indexes the selected chain by
-/// height, as state's selected projection and finalized index do, so a
-/// membership query walks nothing and outlives a header removed from the tree.
+/// until the first ends, and keeps a continuation after each partial read,
+/// which a later lease toward the same target from the last header read
+/// reuses without walking the ancestry. A peer keeps at most two, one per
+/// subscription, and a third evicts its oldest. The store keeps at most
+/// [`MAX_CONTINUATIONS`], and one more evicts the oldest. It indexes the
+/// selected chain by height, as state's selected projection and finalized
+/// index do, so a membership query walks nothing and outlives a header
+/// removed from the tree.
 #[derive(Default)]
 struct Store {
     tree: HeaderTree,
@@ -82,8 +92,9 @@ struct Store {
     next_lease: u64,
     /// Each live lease's peer and the signal its end releases.
     leases: HashMap<u64, (SourceId, ServingCapacitySignal)>,
-    /// Each peer's target and last header read, after a partial read.
-    continuations: HashMap<SourceId, (block::Hash, Frontier)>,
+    /// Each peer's target and last header read after a partial read, oldest
+    /// first.
+    continuations: Vec<(SourceId, block::Hash, Frontier)>,
     /// Leases that walked the ancestry instead of reusing a continuation.
     walks: usize,
     /// Parent steps those walks took.
@@ -97,6 +108,9 @@ struct Store {
     read_script: VecDeque<Result<ReadPathReply, PortError>>,
     /// Headers without a schema-1 record.
     no_record: HashSet<block::Hash>,
+    /// Keep no continuation after a read, as if other peers' paths evicted
+    /// each one.
+    keep_no_continuations: bool,
     reads_running: usize,
     most_reads_running: usize,
 }
@@ -119,15 +133,20 @@ impl Store {
             return Ok(AcquirePathReply::CapacityBusy(signal.clone()));
         }
         let Some(&(target, _)) = self.tree.nodes.get(&request.target_tip_hash) else {
-            return Ok(AcquirePathReply::TargetNotRetained);
+            return Ok(AcquirePathReply::TargetNotRetained { walked: 0 });
         };
-        let current = match self.continuations.remove(&request.source) {
-            Some((continued, last))
-                if continued == target.hash && request.locator_hashes == [last.hash] =>
-            {
-                last
-            }
-            _ => {
+        let continued = self
+            .continuations
+            .iter()
+            .position(|&(peer, continued, last)| {
+                peer == request.source
+                    && continued == target.hash
+                    && request.locator_hashes == [last.hash]
+            });
+        let mut walked = 0;
+        let current = match continued {
+            Some(index) => self.continuations.remove(index).2,
+            None => {
                 self.walks += 1;
                 let mut current = target;
                 while !request.locator_hashes.contains(&current.hash) {
@@ -135,10 +154,12 @@ impl Store {
                     current = match self.tree.parent(current) {
                         Some(parent) => parent,
                         None if current.height == block::Height(0) => {
-                            return Ok(AcquirePathReply::NoLocatorIntersection)
+                            return Ok(AcquirePathReply::NoLocatorIntersection { walked })
                         }
-                        None => return Ok(AcquirePathReply::HistoryPruned),
+                        None => return Ok(AcquirePathReply::HistoryPruned { walked }),
                     };
+                    // As state counts it: parents read, not lookups tried.
+                    walked += 1;
                 }
                 current
             }
@@ -157,6 +178,7 @@ impl Store {
                 current,
                 target,
                 request.scope,
+                walked,
             ),
         )))
     }
@@ -238,13 +260,25 @@ impl Store {
         let count = usize::try_from(request.max_header_count).unwrap_or(usize::MAX);
         let complete = headers.len() <= count;
         headers.truncate(count);
-        if !complete {
+        if !complete && !self.keep_no_continuations {
             let height = path.common_ancestor.height.0 + u32::try_from(count).unwrap_or(0);
             let last = headers.last().expect("a partial read has a header").hash();
-            self.continuations.insert(
+            let mine = |&&(cached, ..): &&(SourceId, block::Hash, Frontier)| cached == peer;
+            if self.continuations.iter().filter(mine).count() >= 2 {
+                let oldest = self
+                    .continuations
+                    .iter()
+                    .position(|&(cached, ..)| cached == peer)
+                    .expect("the peer holds two");
+                self.continuations.remove(oldest);
+            } else if self.continuations.len() >= MAX_CONTINUATIONS {
+                self.continuations.remove(0);
+            }
+            self.continuations.push((
                 peer,
-                (path.target.hash, Frontier::new(block::Height(height), last)),
-            );
+                path.target.hash,
+                Frontier::new(block::Height(height), last),
+            ));
         }
         let finalized_tree_aux = headers
             .iter()
@@ -743,7 +777,7 @@ fn session_advertising(
         },
         pages,
         cancel.clone(),
-        None,
+        (None, None),
     );
     (publisher, recv, cancel, task)
 }
@@ -918,6 +952,210 @@ async fn path_pages_carry_one_marker_then_follow_the_tip() {
     // reuse state's continuation.
     assert_eq!(port.store().walks, 2);
     harness.check_quiet().await;
+}
+
+/// Records the pages a publisher reports queued.
+#[derive(Debug, Default)]
+struct Queued(std::sync::Mutex<Vec<ReactorEvent>>);
+
+impl HeaderSyncObserver for Queued {
+    /// Keeps each `PageQueued`, and leaves the task's other reports out.
+    fn observe(&self, event: ReactorEvent) {
+        if matches!(event, ReactorEvent::PageQueued { .. }) {
+            self.0
+                .lock()
+                .expect("no test panics holding it")
+                .push(event);
+        }
+    }
+}
+
+/// An observed publisher reports each page it hands to its writer, with its
+/// session, the lease its read used, its subscription, the ancestor it
+/// declares, every entry's header hash, the subscription's initial target
+/// and its marker, as the subscriber then receives it. Each page's job
+/// leases its own path, so the two pages name leases 1 and 2.
+#[tokio::test(start_paused = true)]
+async fn each_queued_page_reports_its_entries() {
+    let port = FakePort::new(Semaphore::MAX_PERMITS);
+    let chain = port.grow(6);
+    let capacity = ServeCapacity::new("header_sync_v9", &SUBSCRIBE_HEADERS, serve_limits())
+        .expect("the test budgets are valid");
+    let recorded = Arc::new(Queued::default());
+    let observer: Arc<dyn HeaderSyncObserver> = recorded.clone();
+    let (send, recv) = framed_channel(64);
+    let cancel = CancellationToken::new();
+    let (publisher, _task) = Publisher::spawn::<HB>(
+        port.clone(),
+        capacity.push(&peer(7)),
+        send,
+        LeaseOwner {
+            peer: SourceId::from_digest(peer(7).digest()),
+            session_id: 1,
+        },
+        limits(),
+        cancel.clone(),
+        (
+            None,
+            Some(super::super::CreditTap {
+                observer,
+                peer: peer(7),
+                session_id: 1,
+            }),
+        ),
+    );
+    let mut harness = Harness {
+        port,
+        capacity,
+        publisher,
+        recv,
+        cancel,
+        inbox: VecDeque::new(),
+        subscriber: Subscriber::new(),
+    };
+    let id = harness
+        .open(chain[5].hash, vec![chain[1]], credit(), AuxSchema::None)
+        .await;
+    let received = harness.deliver_all().await;
+    let h = block::Height;
+    assert_eq!(
+        pages(&received),
+        [(h(2), h(5), false), (h(5), h(6), true)],
+        "{received:?}"
+    );
+    let hashes = |frontiers: &[Frontier]| -> Vec<block::Hash> {
+        frontiers.iter().map(|frontier| frontier.hash).collect()
+    };
+    let queued: Vec<_> = recorded
+        .0
+        .lock()
+        .expect("no test panics holding it")
+        .iter()
+        .map(|event| match event {
+            ReactorEvent::PageQueued {
+                peer,
+                session_id,
+                lease,
+                subscription_id,
+                common_ancestor,
+                headers,
+                initial_target,
+                reaches_target,
+            } => (
+                peer.clone(),
+                *session_id,
+                *lease,
+                *subscription_id,
+                *common_ancestor,
+                headers.clone(),
+                *initial_target,
+                *reaches_target,
+            ),
+            _ => unreachable!("the recorder keeps only queued pages"),
+        })
+        .collect();
+    assert_eq!(
+        queued,
+        [
+            (
+                peer(7),
+                1,
+                1,
+                id,
+                chain[1],
+                hashes(&chain[2..5]),
+                chain[5].hash,
+                false
+            ),
+            (
+                peer(7),
+                1,
+                2,
+                id,
+                chain[4],
+                hashes(&chain[5..6]),
+                chain[5].hash,
+                true
+            ),
+        ]
+    );
+    harness.check_quiet().await;
+}
+
+/// Counts the pages a publisher commits and the ones it reports queued.
+#[derive(Debug, Default)]
+struct Handoffs {
+    committed: std::sync::atomic::AtomicUsize,
+    queued: std::sync::atomic::AtomicUsize,
+}
+
+impl HeaderSyncObserver for Handoffs {
+    /// Counts each commit's container report and each `PageQueued`.
+    fn observe(&self, event: ReactorEvent) {
+        let counter = match event {
+            ReactorEvent::PublisherServing {
+                site: PublisherSite::Commit,
+                ..
+            } => &self.committed,
+            ReactorEvent::PageQueued { .. } => &self.queued,
+            _ => return,
+        };
+        counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// A page committed after its writer's queue closed isn't queued, so the
+/// publisher reports no `PageQueued` for it. A following page reserves its
+/// slot before the recheck's query, so the queue closes while that query
+/// waits in state.
+#[tokio::test(start_paused = true)]
+async fn a_page_sent_to_a_closed_queue_isnt_reported_queued() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let port = FakePort::new(0);
+    let chain = port.grow(3);
+    let capacity = ServeCapacity::new("header_sync_v9", &SUBSCRIBE_HEADERS, serve_limits())
+        .expect("the test budgets are valid");
+    let recorded = Arc::new(Handoffs::default());
+    let observer: Arc<dyn HeaderSyncObserver> = recorded.clone();
+    let (send, recv) = framed_channel(64);
+    let cancel = CancellationToken::new();
+    let (publisher, _task) = Publisher::spawn::<HB>(
+        port.clone(),
+        capacity.push(&peer(7)),
+        send,
+        LeaseOwner {
+            peer: SourceId::from_digest(peer(7).digest()),
+            session_id: 1,
+        },
+        limits(),
+        cancel,
+        (
+            None,
+            Some(super::super::CreditTap {
+                observer,
+                peer: peer(7),
+                session_id: 1,
+            }),
+        ),
+    );
+    let mut subscriber = Subscriber::new();
+    let open = subscriber.open(chain[2].hash, vec![chain[2]], credit(), AuxSchema::None);
+    publisher.apply(&open).await.expect("the Open applies");
+    tokio::time::sleep(QUIET).await;
+    // The page for heights 4 and 5 waits in its read, then the chain grows
+    // past it, so its recheck queries state, which blocks.
+    let main = port.grow(2);
+    tokio::time::sleep(QUIET).await;
+    let grown = port.store().tree.extend(main[1], 1);
+    port.select(grown[0]);
+    port.membership_gate.forget_permits(Semaphore::MAX_PERMITS);
+    port.gate.add_permits(1);
+    tokio::time::sleep(QUIET).await;
+    drop(recv);
+    port.membership_gate.add_permits(Semaphore::MAX_PERMITS);
+    tokio::time::sleep(QUIET).await;
+    assert_eq!(recorded.committed.load(Relaxed), 1, "the page commits");
+    assert_eq!(recorded.queued.load(Relaxed), 0, "but isn't queued");
 }
 
 /// An `Open` whose locator is the target sends no path page and no marker.
@@ -1262,7 +1500,7 @@ async fn a_queued_outcome_wins_over_a_later_close() {
             .queue_end(id, HeadersOutcomeCode::SubscriptionSuperseded);
         assert_eq!(shared.apply(&close), Ok(Applied::Live));
         let ended = shared.end_due();
-        assert_eq!(ended, [HeadersOutcomeCode::SubscriptionSuperseded]);
+        assert_eq!(ended, [(id, HeadersOutcomeCode::SubscriptionSuperseded)]);
         let terminal = shared.next_terminal::<HB>().expect("one subscription ends");
         assert!(
             shared.next_terminal::<HB>().is_none(),
@@ -1388,7 +1626,7 @@ async fn a_page_job_panic_ends_a_terminal_wait_on_a_full_queue() {
         },
         limits(),
         CancellationToken::new(),
-        None,
+        (None, None),
     );
     let mut subscriber = Subscriber::new();
     let open = subscriber.open(chain[1].hash, vec![port.genesis], credit(), AuxSchema::None);
@@ -1440,7 +1678,7 @@ async fn a_terminal_wait_keeps_the_other_page_moving() {
         },
         limits(),
         CancellationToken::new(),
-        None,
+        (None, None),
     );
     // The first subscription's page waits in its read, holding the slot.
     let mut first = Subscriber::new();
@@ -1769,7 +2007,7 @@ async fn a_stall_from_an_older_selected_chain_retries_at_once() {
     harness.drain().await;
     port.store()
         .acquire_script
-        .push_back(Ok(AcquirePathReply::TargetNotRetained));
+        .push_back(Ok(AcquirePathReply::TargetNotRetained { walked: 0 }));
     port.acquire_gate.add_permits(Semaphore::MAX_PERMITS);
     let h = block::Height;
     assert_eq!(pages(&harness.deliver_all().await), [(h(3), h(5), false)]);
@@ -1974,6 +2212,269 @@ async fn a_capacity_stalled_follower_is_superseded_by_a_lower_tip() {
     harness.check_quiet().await;
 }
 
+/// hsync-30: each job that leases from the `Open`'s locators walks the
+/// ancestry, so it spends an `OPEN_WALKS` token as it starts. The last token
+/// can be owed, so with the clock at exact token boundaries, walks never
+/// exceed `capacity + 1 + elapsed / refill_interval`.
+#[test]
+fn walks_from_open_locators_spend_the_meter_at_exact_boundaries() {
+    use super::state::OPEN_WALKS;
+
+    let genesis = Frontier::new(block::Height(0), block::Hash([1; 32]));
+    let target = Frontier::new(block::Height(2), block::Hash([2; 32]));
+    let mut owner = PublisherOwner::new(limits());
+    let mut subscriber = Subscriber::new();
+    let open = subscriber.open(target.hash, vec![genesis], credit(), AuxSchema::None);
+    assert_eq!(owner.apply(&open), Ok(Applied::Live));
+    let start = zakura_rt::time::Instant::now();
+    // A retry leases from the `Open`'s locators again, as a peer that keeps
+    // the first page from going would make it.
+    let walk = |owner: &mut PublisherOwner, now| {
+        let job = owner.state.next_job::<HB>(None, now)?;
+        assert_eq!(job.locators, [genesis.hash], "the job walks from the Open");
+        owner.state.finish(job.key, Output::Retry, None);
+        Some(())
+    };
+    for _ in 0..=OPEN_WALKS.capacity {
+        assert!(walk(&mut owner, start).is_some());
+    }
+    assert!(walk(&mut owner, start).is_none());
+    let mut due = start + OPEN_WALKS.refill_interval;
+    assert_eq!(owner.state.walk_due(), Some(due));
+    let mut walks = OPEN_WALKS.capacity + 1;
+    for _ in 0..10 {
+        assert!(walk(&mut owner, due - Duration::from_nanos(1)).is_none());
+        assert!(walk(&mut owner, due).is_some(), "the debt clears on time");
+        walks += 1;
+        let elapsed = (due - start).as_nanos() / OPEN_WALKS.refill_interval.as_nanos();
+        assert!(u128::from(walks) <= u128::from(OPEN_WALKS.capacity) + 1 + elapsed);
+        assert!(walk(&mut owner, due).is_none());
+        due += OPEN_WALKS.refill_interval;
+        assert_eq!(owner.state.walk_due(), Some(due));
+    }
+}
+
+/// F-801: the meter belongs to the connection. A session reopened on the
+/// same connection shares it, so the reopen gets no fresh burst of walks.
+#[test]
+fn a_reopened_session_shares_its_connections_walk_meter() {
+    use super::state::OPEN_WALKS;
+    use crate::zakura::regulation::SharedBucket;
+
+    let genesis = Frontier::new(block::Height(0), block::Hash([1; 32]));
+    let target = Frontier::new(block::Height(2), block::Hash([2; 32]));
+    let meter = SharedBucket::new(OPEN_WALKS);
+    let start = zakura_rt::time::Instant::now();
+    let session = || {
+        let mut owner = PublisherOwner::new(limits()).with_open_walks(meter.clone());
+        let mut subscriber = Subscriber::new();
+        let open = subscriber.open(target.hash, vec![genesis], credit(), AuxSchema::None);
+        assert_eq!(owner.apply(&open), Ok(Applied::Live));
+        owner
+    };
+    let walk = |owner: &mut PublisherOwner| {
+        let job = owner.state.next_job::<HB>(None, start)?;
+        owner.state.finish(job.key, Output::Retry, None);
+        Some(())
+    };
+    let mut first = session();
+    for _ in 0..=OPEN_WALKS.capacity {
+        assert!(walk(&mut first).is_some());
+    }
+    let mut reopened = session();
+    assert!(
+        walk(&mut reopened).is_none(),
+        "the reopen gets no fresh burst"
+    );
+    assert_eq!(
+        reopened.state.walk_due(),
+        Some(start + OPEN_WALKS.refill_interval)
+    );
+}
+
+/// A near-tip `Open` without records gets its walk token back once its first
+/// page is sent: the page reaches the target in at most [`NEAR_TIP_HEADERS`]
+/// headers, and the selected tip is at most that many headers above the
+/// target. Reopening one header behind each new tip never waits, even from a
+/// new session each time, even once the meter is empty. A deeper walk, a tip
+/// further on, a schema-1 page, and a page that stops short all keep their
+/// tokens.
+///
+/// [`NEAR_TIP_HEADERS`]: super::state::NEAR_TIP_HEADERS
+#[test]
+fn a_near_tip_open_gets_its_walk_token_back() {
+    use super::state::{Page, NEAR_TIP_HEADERS as NEAR, OPEN_WALKS};
+    use crate::zakura::regulation::SharedBucket;
+
+    /// The test chain's header at `height`.
+    fn header(height: u32) -> Frontier {
+        let byte = u8::try_from(height).expect("the test stays below 256 headers");
+        Frontier::new(block::Height(height), block::Hash([byte; 32]))
+    }
+    /// Open one subscription under `schema` in a new session on the
+    /// connection's `meter` at `now`: its only locator is `parent`, its job
+    /// reads the selected tip `tip`, and its first page carries `count`
+    /// headers. Returns whether the meter let the job start.
+    fn open(
+        meter: &SharedBucket,
+        now: zakura_rt::time::Instant,
+        (parent, target, tip): (u32, u32, u32),
+        count: u32,
+        schema: AuxSchema,
+    ) -> bool {
+        // Room for one more header than the bound, so each page fits its job.
+        let pages = PageLimits {
+            max_headers: NEAR + 1,
+            max_bytes: 1 << 20,
+            ..limits()
+        };
+        let mut owner = PublisherOwner::new(pages).with_open_walks(meter.clone());
+        let mut subscriber = Subscriber::new();
+        let update = subscriber.open(header(target).hash, vec![header(parent)], credit(), schema);
+        assert_eq!(owner.apply(&update), Ok(Applied::Live));
+        let selected = snapshot(header(tip), 1, header(0));
+        let Some(job) = owner.state.next_job::<HB>(Some(&selected), now) else {
+            return false;
+        };
+        assert!(count <= job.count, "the page fits its job");
+        let last = header(parent + count);
+        let entries = usize::try_from(count).expect("a small count fits usize");
+        let page = Page {
+            parent: header(parent),
+            last,
+            target: header(target),
+            count,
+            reaches_target: last.hash == header(target).hash,
+            payload_len: HEADERS_RESPONSE_FIXED_BYTES + entries * entry_bytes(HB, schema),
+        };
+        assert!(owner.state.commit(job.key, &page));
+        true
+    }
+
+    let meter = SharedBucket::new(OPEN_WALKS);
+    let now = zakura_rt::time::Instant::now();
+    let none = AuxSchema::None;
+    // Every other reopen reads a tip one header past its target.
+    for target in 1..=OPEN_WALKS.capacity * 4 {
+        let tip = target + target % 2;
+        let reopened = open(&meter, now, (target - 1, target, tip), 1, none);
+        assert!(reopened, "reopen at {target} waits");
+    }
+    assert!(open(&meter, now, (0, NEAR, 2 * NEAR), NEAR, none));
+    // A walk one header too deep, a tip one header too far, a schema-1 page,
+    // and a short page.
+    assert!(open(&meter, now, (0, NEAR + 1, NEAR + 1), NEAR + 1, none));
+    assert!(open(&meter, now, (NEAR, NEAR + 1, 2 * NEAR + 2), 1, none));
+    assert!(open(&meter, now, (0, 1, 1), 1, AuxSchema::V1));
+    assert!(open(&meter, now, (0, 5, 5), 1, none));
+    // The meter is empty. A near-tip `Open` still starts, leaves the meter
+    // owing, and pays that back, so the next one starts too.
+    for target in 1..=2 {
+        let reopened = open(&meter, now, (target - 1, target, target), 1, none);
+        assert!(reopened, "reopen at {target} on an empty meter waits");
+    }
+    // One more spent `Open` starts and leaves the meter owing.
+    assert!(open(&meter, now, (0, 5, 5), 1, none));
+    let held = open(&meter, now, (0, 1, 1), 1, none);
+    assert!(!held, "spent walks keep their tokens");
+}
+
+/// After a reorg off a follower's last header, its next lease walks the new
+/// tip's ancestry, finds no locator, and is refused. That walk spends the
+/// walk meter even though the follower's near-tip `Open` got its token back.
+/// A refusal that storage reports without a walk, as for a finalized target,
+/// spends nothing.
+#[tokio::test]
+async fn a_follow_lease_refused_after_a_walk_spends_the_walk_meter() {
+    use super::state::{Page, OPEN_WALKS};
+    use crate::zakura::regulation::SharedBucket;
+
+    let port = FakePort::new(Semaphore::MAX_PERMITS);
+    let genesis = port.genesis;
+    let target = port.grow(1)[0];
+    let meter = SharedBucket::new(OPEN_WALKS);
+    let mut owner = PublisherOwner::new(limits()).with_open_walks(meter.clone());
+    let mut subscriber = Subscriber::new();
+    let open = subscriber.open(target.hash, vec![genesis], credit(), AuxSchema::None);
+    assert_eq!(owner.apply(&open), Ok(Applied::Live));
+    let now = zakura_rt::time::Instant::now();
+    let first = owner
+        .state
+        .next_job::<HB>(Some(&snapshot(target, 1, genesis)), now)
+        .expect("the meter is full");
+    let page = Page {
+        parent: genesis,
+        last: target,
+        target,
+        count: 1,
+        reaches_target: true,
+        payload_len: HEADERS_RESPONSE_FIXED_BYTES + entry_bytes(HB, AuxSchema::None),
+    };
+    assert!(owner.state.commit(first.key, &page));
+    // A longer branch from genesis replaces the follower's last header.
+    let fork = port.store().tree.extend(genesis, 2);
+    port.select(fork[1]);
+    let follow = owner
+        .state
+        .next_job::<HB>(Some(&snapshot(fork[1], 2, genesis)), now)
+        .expect("the new tip is above the last header");
+    let lease_owner = LeaseOwner {
+        peer: SourceId::from_digest(peer(7).digest()),
+        session_id: 1,
+    };
+    port.store()
+        .acquire_script
+        .push_back(Ok(AcquirePathReply::NoLocatorIntersection { walked: 0 }));
+    for _ in 0..2 {
+        let output = super::run_job::<HB>(&*port, lease_owner, &meter, &follow).await;
+        assert!(matches!(
+            output,
+            Err(Refusal::Settled(Output::End(
+                HeadersOutcomeCode::SubscriptionSuperseded
+            )))
+        ));
+    }
+    for _ in 1..OPEN_WALKS.capacity {
+        assert!(meter.take(now).is_ok());
+    }
+    assert!(meter.take(now).is_err(), "the refused walk spent a token");
+}
+
+/// A peer that reopens for walks soon meets the meter, and each `Open` the
+/// meter holds back still ends once its token returns: within one refill
+/// interval, far below a subscriber's 30 s request timeout.
+#[tokio::test(start_paused = true)]
+async fn a_held_open_is_served_when_its_walk_token_returns() {
+    use super::state::OPEN_WALKS;
+
+    let port = FakePort::new(Semaphore::MAX_PERMITS);
+    let chain = port.grow(2);
+    let mut harness = Harness::new(port.clone(), serve_limits());
+    let elsewhere = Frontier::new(block::Height(1), block::Hash([6; 32]));
+    let mut held = 0;
+    for walks in 1..=10 {
+        harness
+            .open(chain[1].hash, vec![elsewhere], credit(), AuxSchema::None)
+            .await;
+        let opened = tokio::time::Instant::now();
+        let mut received = harness.deliver_all().await;
+        if received.is_empty() {
+            held += 1;
+        }
+        while received.is_empty() {
+            received = harness.deliver_all().await;
+        }
+        assert!(tokio::time::Instant::now() - opened <= OPEN_WALKS.refill_interval + QUIET * 2);
+        assert_eq!(
+            received,
+            [Received::Ended(HeadersOutcomeCode::NoLocatorIntersection)]
+        );
+        assert_eq!(port.store().walks, walks);
+    }
+    assert!(held > 0, "the meter held back some Open");
+    harness.check_quiet().await;
+}
+
 /// An outcome a job finds after `Close` arrived gives way to
 /// `SubscriptionClosed`.
 #[test]
@@ -1986,13 +2487,16 @@ fn close_wins_over_an_outcome_found_after_it() {
     assert_eq!(owner.apply(&open), Ok(Applied::Live));
     let job = owner
         .state
-        .next_job::<HB>(None)
+        .next_job::<HB>(None, zakura_rt::time::Instant::now())
         .expect("the path has a page to read");
     let close = subscriber.close().expect("the subscription is live");
     assert_eq!(owner.apply(&close), Ok(Applied::Live));
     let found = Output::End(HeadersOutcomeCode::SubscriptionSuperseded);
     owner.state.finish(job.key, found, None);
-    assert_eq!(owner.end_due(), [HeadersOutcomeCode::SubscriptionClosed]);
+    assert_eq!(
+        owner.end_due(),
+        [(1, HeadersOutcomeCode::SubscriptionClosed)]
+    );
     let OwnedTerminal { frame, .. } = owner.next_terminal::<HB>().expect("one subscription ends");
     assert!(matches!(
         decode_frame::<RegtestMessage>(&frame),
@@ -2054,6 +2558,216 @@ async fn a_second_open_is_admitted_and_a_third_faults() {
         PublisherOwner::new(without_records).apply(&records),
         Err(PublisherFault::UnadvertisedSchema)
     );
+}
+
+/// Two subscriptions taking turns on one session each keep their own
+/// continuation. Only the `Open`s walk, so the second subscription can't
+/// make every later page walk the ancestry without spending the walk meter.
+#[tokio::test(start_paused = true)]
+async fn two_subscriptions_taking_turns_walk_only_at_their_opens() {
+    let port = FakePort::new(Semaphore::MAX_PERMITS);
+    let chain = port.grow(50);
+    let one_header = PageLimits {
+        max_headers: 1,
+        ..limits()
+    };
+    let mut harness = Harness::advertising(port.clone(), serve_limits(), one_header);
+    let open = |id| SubscribeHeaders {
+        operation: Operation::Open,
+        subscription_id: id,
+        update_sequence: 0,
+        initial_target_tip_hash: chain[49].hash,
+        acknowledged: Cursor {
+            height: port.genesis.height,
+            hash: port.genesis.hash,
+            headers: 0,
+            bytes: 0,
+        },
+        locator_hashes: vec![port.genesis.hash],
+        added_credit: Credit {
+            objects: 10,
+            ..credit()
+        },
+        tree_aux_schema: AuxSchema::None,
+    };
+    for id in [1, 2] {
+        assert_eq!(harness.publisher.apply(&open(id)).await, Ok(Applied::Live));
+    }
+    harness.drain().await;
+    assert_eq!(harness.inbox.len(), 20, "each subscription sends 10 pages");
+    let store = port.store();
+    // Each `Open` walks the 50 headers below the target once.
+    assert_eq!((store.walks, store.walk_steps), (2, 100));
+}
+
+/// One more connection than state caches paths for, each with one
+/// subscription on one-header pages. Each page evicts the path another
+/// connection's next page would continue, so every page walks. A walk longer
+/// than its page spends its connection's walk meter, so each connection walks
+/// at most its burst, one owed walk, and a walk per refill interval, and its
+/// pages still all arrive.
+#[tokio::test(start_paused = true)]
+async fn connections_that_evict_each_others_paths_spend_the_walk_meter() {
+    use super::state::OPEN_WALKS;
+
+    const CONNECTIONS: u8 = 17;
+    const PAGES: u32 = 20;
+    const REFILLS: u32 = 4;
+    let port = FakePort::new(Semaphore::MAX_PERMITS);
+    let chain = port.grow(50);
+    let capacity = ServeCapacity::new("header_sync_v9", &SUBSCRIBE_HEADERS, serve_limits())
+        .expect("the test budgets are valid");
+    let one_header = PageLimits {
+        max_headers: 1,
+        ..limits()
+    };
+    let open = SubscribeHeaders {
+        operation: Operation::Open,
+        subscription_id: 1,
+        update_sequence: 0,
+        initial_target_tip_hash: chain[49].hash,
+        acknowledged: Cursor {
+            height: port.genesis.height,
+            hash: port.genesis.hash,
+            headers: 0,
+            bytes: 0,
+        },
+        locator_hashes: vec![port.genesis.hash],
+        added_credit: Credit {
+            objects: PAGES,
+            ..credit()
+        },
+        tree_aux_schema: AuxSchema::None,
+    };
+    let mut sessions = Vec::new();
+    let mut readers = Vec::new();
+    for n in 1..=CONNECTIONS {
+        let (publisher, mut recv, cancel, _task) =
+            session_advertising(&port, &capacity, &peer(n), 1, 64, one_header);
+        assert_eq!(publisher.apply(&open).await, Ok(Applied::Live));
+        readers.push(tokio::spawn(async move {
+            let mut pages = 0;
+            while recv.recv().await.is_some() {
+                pages += 1;
+            }
+            pages
+        }));
+        sessions.push((publisher, cancel));
+    }
+    tokio::time::sleep(OPEN_WALKS.refill_interval * REFILLS).await;
+    let walks = port.store().walks;
+    let allowed = usize::from(CONNECTIONS)
+        * usize::try_from(OPEN_WALKS.capacity + 1 + REFILLS).expect("a small count fits");
+    assert!(
+        walks <= allowed,
+        "{walks} walks, over the meter's {allowed}"
+    );
+    // The meter delays the pages, and they all still arrive.
+    tokio::time::sleep(OPEN_WALKS.refill_interval * PAGES).await;
+    for (_, cancel) in &sessions {
+        cancel.cancel();
+    }
+    drop(sessions);
+    for reader in readers {
+        assert_eq!(reader.await.expect("the reader ends"), PAGES);
+    }
+}
+
+/// A follower whose next header has no schema-1 record reads an empty page
+/// and waits, and each `Grant` retries it. No continuation formed, so each
+/// retry walks from the selected tip down to the last header, and the empty
+/// page pays for none of those walks: they spend the walk meter. The page
+/// still goes out once the record arrives.
+#[tokio::test(start_paused = true)]
+async fn grants_retrying_an_empty_following_page_spend_the_walk_meter() {
+    use super::state::OPEN_WALKS;
+
+    const GRANTS: usize = 20;
+    let port = FakePort::new(Semaphore::MAX_PERMITS);
+    port.grow(1);
+    let mut harness = Harness::new(port.clone(), serve_limits());
+    let opened = tokio::time::Instant::now();
+    let tip = port.tip();
+    let one_page = Credit {
+        objects: 1,
+        bytes: u32::try_from(smallest_page(HB, AuxSchema::V1)).expect("fits u32"),
+    };
+    harness
+        .open(tip.hash, vec![tip], one_page, AuxSchema::V1)
+        .await;
+    let next = port.grow(40);
+    port.store().no_record.insert(next[0].hash);
+    for _ in 0..GRANTS {
+        let grant = harness.subscriber.grant(1, 0).expect("the window has room");
+        harness.apply(grant).await.expect("the Grant applies");
+    }
+    assert!(harness.deliver_all().await.is_empty());
+    // The `Open` and every following attempt each looked up a path.
+    let walks = port.store().walks;
+    let refills =
+        (tokio::time::Instant::now() - opened).as_nanos() / OPEN_WALKS.refill_interval.as_nanos();
+    let allowed = usize::try_from(u128::from(OPEN_WALKS.capacity) + 1 + refills)
+        .expect("a short test refills a few times");
+    assert!(
+        walks <= allowed,
+        "{walks} walks, over the meter's {allowed}"
+    );
+    port.store().no_record.clear();
+    port.select(port.tip());
+    tokio::time::sleep(OPEN_WALKS.refill_interval).await;
+    assert_eq!(pages(&harness.deliver_all().await).len(), 1);
+    harness.check_quiet().await;
+}
+
+/// While one subscription's pages keep walking and keep the walk meter in
+/// debt, a second `Open` on the session still gets its first page within two
+/// refill intervals: every page job waits for the same refill, and the
+/// subscriptions take turns.
+#[tokio::test(start_paused = true)]
+async fn an_open_gets_a_turn_while_another_subscription_keeps_walking() {
+    use super::state::OPEN_WALKS;
+
+    let port = FakePort::new(Semaphore::MAX_PERMITS);
+    let chain = port.grow(50);
+    port.store().keep_no_continuations = true;
+    let one_header = PageLimits {
+        max_headers: 1,
+        ..limits()
+    };
+    let mut harness = Harness::advertising(port.clone(), serve_limits(), one_header);
+    let open = |id| SubscribeHeaders {
+        operation: Operation::Open,
+        subscription_id: id,
+        update_sequence: 0,
+        initial_target_tip_hash: chain[49].hash,
+        acknowledged: Cursor {
+            height: port.genesis.height,
+            hash: port.genesis.hash,
+            headers: 0,
+            bytes: 0,
+        },
+        locator_hashes: vec![port.genesis.hash],
+        added_credit: Credit {
+            objects: 40,
+            ..credit()
+        },
+        tree_aux_schema: AuxSchema::None,
+    };
+    assert_eq!(harness.publisher.apply(&open(1)).await, Ok(Applied::Live));
+    // The first subscription's pages spend the burst and leave the meter
+    // owing a token.
+    tokio::time::sleep(OPEN_WALKS.refill_interval).await;
+    assert_eq!(harness.publisher.apply(&open(2)).await, Ok(Applied::Live));
+    let opened = tokio::time::Instant::now();
+    loop {
+        let frame = harness.recv.recv().await.expect("the session stays open");
+        if let Ok(Message::Headers(page)) = decode_frame::<RegtestMessage>(&frame) {
+            if page.subscription_id == 2 {
+                break;
+            }
+        }
+    }
+    assert!(tokio::time::Instant::now() - opened <= OPEN_WALKS.refill_interval * 2);
 }
 
 /// A capacity refusal waits for its release signal, and a lost lease is
@@ -2576,10 +3290,10 @@ proptest! {
 
 /// The real subscriber, on an in-process session.
 fn real_subscriber() -> super::super::subscriber::Subscriber {
-    use crate::zakura::{regulation::WriterFence, CloseCause};
+    use crate::zakura::regulation::WriterFence;
     super::super::subscriber::Subscriber::new(
         HB,
-        WriterFence::new(CancellationToken::new(), CloseCause::default()),
+        WriterFence::new(CancellationToken::new()),
         &framed_channel(1).1,
     )
 }

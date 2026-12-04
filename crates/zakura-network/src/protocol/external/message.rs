@@ -27,6 +27,52 @@ use proptest_derive::Arbitrary;
 #[cfg(any(test, feature = "proptest-impl"))]
 use zakura_chain::serialization::arbitrary::datetime_full;
 
+/// A block in a `block` message, with its hash computed once when the message is made.
+///
+/// Sending a block uses its hash several times (tracking the upload, finding its checksum),
+/// and so does receiving one (matching it to a request, logging it). A block's hash is not
+/// stored in the block, so each use would otherwise hash the header again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HashedBlock {
+    hash: block::Hash,
+    block: BlockHandle,
+}
+
+impl HashedBlock {
+    /// The hash of this block.
+    pub fn hash(&self) -> block::Hash {
+        self.hash
+    }
+
+    /// Returns the block, dropping its hash.
+    pub fn into_block(self) -> BlockHandle {
+        self.block
+    }
+}
+
+impl From<BlockHandle> for HashedBlock {
+    fn from(block: BlockHandle) -> Self {
+        Self {
+            hash: block.hash(),
+            block,
+        }
+    }
+}
+
+impl From<std::sync::Arc<zakura_chain::block::Block>> for HashedBlock {
+    fn from(block: std::sync::Arc<zakura_chain::block::Block>) -> Self {
+        BlockHandle::from(block).into()
+    }
+}
+
+impl std::ops::Deref for HashedBlock {
+    type Target = BlockHandle;
+
+    fn deref(&self) -> &BlockHandle {
+        &self.block
+    }
+}
+
 /// A Bitcoin-like network message for the Zcash protocol.
 ///
 /// The Zcash network protocol is mostly inherited from Bitcoin, and a list of
@@ -67,6 +113,19 @@ pub enum Message {
         /// A nonce unique to this [`Self::Ping`] message.
         Nonce,
     ),
+
+    /// A `ping` message whose body carries `padding` zero bytes after its nonce.
+    ///
+    /// It encodes as the `ping` command. Receivers ignore a ping body's trailing bytes and
+    /// answer with an ordinary `pong`. The decoder drops those bytes, so a received padded ping
+    /// is a [`Self::Ping`], and this variant is only ever sent.
+    #[cfg_attr(any(test, feature = "proptest-impl"), proptest(skip))]
+    PaddedPing {
+        /// A nonce unique to this ping, echoed by the peer's `pong`.
+        nonce: Nonce,
+        /// The number of zero bytes after the nonce.
+        padding: u32,
+    },
 
     /// A `pong` message.
     ///
@@ -218,7 +277,20 @@ pub enum Message {
             any(test, feature = "proptest-impl"),
             proptest(strategy = "any::<Arc<Block>>().prop_map(Into::into)")
         )]
-        BlockHandle,
+        HashedBlock,
+    ),
+
+    /// A temporary local block whose checksum must be computed from its exact bytes.
+    ///
+    /// Encodes as the ordinary `block` command and decodes as [`Self::Block`]. Pending
+    /// bodies can differ under the same header hash, so they must neither read nor populate
+    /// the shared checksum cache. Sends of one submission attempt share its checksum instead.
+    /// An attempt that carries its exact serialized body is written from those bytes, without
+    /// serializing the block. Only outbound serving constructs this variant.
+    #[cfg_attr(any(test, feature = "proptest-impl"), proptest(skip))]
+    UncachedBlock(
+        HashedBlock,
+        zakura_node_services::block_relay::AttemptChecksum,
     ),
 
     /// A `tx` message.
@@ -440,6 +512,7 @@ impl fmt::Display for Message {
             Message::Verack => "verack".to_string(),
 
             Message::Ping(_) => "ping".to_string(),
+            Message::PaddedPing { padding, .. } => format!("ping {{ padding: {padding} }}"),
             Message::Pong(_) => "pong".to_string(),
 
             Message::Reject {
@@ -475,7 +548,7 @@ impl fmt::Display for Message {
             Message::Headers(headers) => format!("headers {{ headers: {} }}", headers.len()),
 
             Message::GetData(invs) => format!("getdata {{ invs: {} }}", invs.len()),
-            Message::Block(block) => format!(
+            Message::Block(block) | Message::UncachedBlock(block, _) => format!(
                 "block {{ height: {}, hash: {} }}",
                 block
                     .coinbase_height()
@@ -498,7 +571,7 @@ impl Message {
         match self {
             Message::Version(_) => "version",
             Message::Verack => "verack",
-            Message::Ping(_) => "ping",
+            Message::Ping(_) | Message::PaddedPing { .. } => "ping",
             Message::Pong(_) => "pong",
             Message::Reject { .. } => "reject",
             Message::P2pV2Upgrade(_) => "p2pv2up",
@@ -509,7 +582,7 @@ impl Message {
             Message::GetHeaders { .. } => "getheaders",
             Message::Headers(_) => "headers",
             Message::GetData(_) => "getdata",
-            Message::Block(_) => "block",
+            Message::Block(_) | Message::UncachedBlock(..) => "block",
             Message::Tx(_) => "tx",
             Message::NotFound(_) => "notfound",
             Message::Mempool => "mempool",

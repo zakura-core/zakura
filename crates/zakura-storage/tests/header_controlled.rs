@@ -36,7 +36,7 @@ use zakura_storage::header::{
         RetentionEnd, SignalClass, Waiter,
     },
     fixture::HeaderFixture,
-    lease::{LeaseEnd, MAX_RETAINED_PATH_LEASES},
+    lease::{LeaseEnd, MAX_PEER_CONTINUATIONS, MAX_RETAINED_PATH_LEASES},
     Fault, HeaderOp, Outcome, Release,
 };
 
@@ -197,6 +197,7 @@ fn foreign_path(port: &ControlledPort, target: Frontier) -> RetainedHeaderPath {
         HeaderFixture::regtest().anchor(),
         target,
         HeaderWorkAuthority::for_target(&port.engine().snapshot(), target.hash),
+        0,
     )
 }
 
@@ -634,19 +635,25 @@ fn a_commit_publishes_before_its_reply_is_delivered() {
             caller_waiting: true
         }
     ));
-    assert_eq!(
-        port.take_facts()
-            .into_iter()
-            .map(|fact| (fact.txn, fact.kind))
-            .collect::<Vec<_>>(),
-        [(
-            txn,
-            FactKind::Committed {
-                id: OpId(1),
-                generation,
-                state_digest,
-            }
-        )]
+    let facts: Vec<_> = port
+        .take_facts()
+        .into_iter()
+        .map(|fact| (fact.txn, fact.kind))
+        .collect();
+    assert!(
+        matches!(
+            &facts[..],
+            [(
+                at,
+                FactKind::Committed {
+                    id: OpId(1),
+                    generation: committed,
+                    state_digest: digest,
+                    ..
+                }
+            )] if *at == txn && *committed == generation && *digest == state_digest
+        ),
+        "{facts:?}"
     );
 
     // Another apply completes between the commit and the delivery.
@@ -812,13 +819,17 @@ fn a_reset_invalidates_and_reconsiders_the_tip() {
     assert!(watch
         .has_changed()
         .expect("the engine port holds the sender"));
-    assert_eq!(
-        invalidated,
-        FactKind::Reset {
-            kind: ResetKind::Invalidate,
-            target: chain[2].hash,
-            generation: after.header_generation,
-        }
+    assert!(
+        matches!(
+            invalidated,
+            FactKind::Reset {
+                kind: ResetKind::Invalidate,
+                target,
+                generation,
+                ..
+            } if target == chain[2].hash && generation == after.header_generation
+        ),
+        "{invalidated:?}"
     );
 
     let reconsidered = port
@@ -985,6 +996,35 @@ fn a_repeated_release_ends_the_lease_once() {
     assert!(completion.lease_ends.is_empty());
 }
 
+/// A handle whose scope isn't its lease's neither releases nor reads that
+/// lease: the release succeeds and ends nothing, the read is unavailable,
+/// and the handle with the lease's own scope still releases it.
+#[test]
+fn a_handle_with_another_scope_leaves_the_lease() {
+    let (port, chain) = chain(2);
+    let (reply, _) = run(
+        &port,
+        port.acquire_header_path(acquire(&port, peer(1), 1, chain[0])),
+    );
+    let path = acquired(reply);
+    let mut rescoped = path.clone();
+    rescoped.scope = HeaderWorkAuthority::for_target(&port.engine().snapshot(), chain[1].hash);
+    assert_ne!(rescoped.scope, path.scope);
+    let (released, completion) = run(&port, port.release_header_path(rescoped.clone()));
+    released.expect("the release succeeds");
+    assert!(completion.lease_ends.is_empty());
+    let (read, completion) = run(&port, port.read_header_path(rescoped, first_page()));
+    assert!(matches!(read, Ok(ReadPathReply::Unavailable)), "{read:?}");
+    assert!(completion.lease_ends.is_empty());
+    assert_eq!(port.owner_state().leases.len(), 1);
+    let (released, completion) = run(&port, port.release_header_path(path.clone()));
+    released.expect("the release succeeds");
+    assert_eq!(
+        completion.lease_ends,
+        [ended(peer(1), &path, Release::LeaseReleased)]
+    );
+}
+
 /// ST3.4 and D3: an `Acquired` reply nobody takes ends its lease, whether
 /// the caller left before the completion or dropped the reply unread. The
 /// peer can then acquire again instead of waiting on itself.
@@ -1090,6 +1130,7 @@ fn released_and_forged_handles_cannot_read() {
         live.common_ancestor,
         live.target,
         live.scope,
+        live.walked,
     );
     let (read, completion) = run(&port, port.read_header_path(forged, first_page()));
     assert!(matches!(read, Ok(ReadPathReply::Unavailable)));
@@ -1140,6 +1181,7 @@ fn records_carry_attribution_and_digests() {
                 path.common_ancestor,
                 path.target,
                 path.scope,
+                path.walked,
             );
             let mut reads = [
                 port.read_header_path(path, first_page()),
@@ -1434,6 +1476,12 @@ fn completions_carry_typed_identities() {
         locator.result,
         ResultIdentity::Locator {
             tip: chain[2],
+            hashes: chain[..=2]
+                .iter()
+                .rev()
+                .chain([&anchor])
+                .map(|entry| entry.hash)
+                .collect(),
             header_generation: snapshot.header_generation,
             finalized: anchor,
         }
@@ -1487,6 +1535,7 @@ fn completions_carry_typed_identities() {
             last: chain[1],
             count: 2,
             complete: false,
+            links: vec![(chain[0].hash, anchor.hash), (chain[1].hash, chain[0].hash)],
         }
     );
     let mut continued = acquire(&port, peer(1), 5, chain[2]);
@@ -1503,6 +1552,7 @@ fn completions_carry_typed_identities() {
             last: chain[2],
             count: 1,
             complete: true,
+            links: vec![(chain[2].hash, chain[1].hash)],
         }
     );
     let (_, release) = run(&port, port.release_header_path(rest.clone()));
@@ -1540,6 +1590,7 @@ fn completions_carry_typed_identities() {
                 .to_work()
                 .map(Into::into),
             first: Some(Frontier::new(block::Height(4), next[0].hash())),
+            hashes: vec![next[0].hash()],
         }
     );
     assert_eq!(prepare.result, ResultIdentity::Prepared);
@@ -1913,13 +1964,13 @@ fn acquire_read_and_release_paths_publish_their_lease_facts() {
         }
     );
 
-    // A cached path the next acquire can't continue from is discarded.
+    // An acquire that can't continue from a cached path walks and leaves
+    // it, since the peer's other subscription may continue from it.
     let (reply, _) = run(
         &port,
         port.acquire_header_path(acquire(&port, peer(3), 1, chain[2])),
     );
     let fourth = acquired(reply);
-    let l4 = key(peer(3), 1, &fourth);
     complete(&port, port.read_header_path(fourth, page_after(anchor, 1)));
     transactions(&port);
     let (reply, _) = run(
@@ -1928,18 +1979,53 @@ fn acquire_read_and_release_paths_publish_their_lease_facts() {
     );
     let fifth = acquired(reply);
     let txns = transactions(&port);
-    assert_eq!(
-        *lease_fact(&txns[1][0]),
-        LeaseFact::RetentionEnded {
-            lease: l4,
-            why: RetentionEnd::Discarded,
-        }
-    );
     assert!(matches!(
-        lease_fact(&txns[1][1]),
+        lease_fact(&txns[1][0]),
         LeaseFact::Leased { lease, continued_from: None, .. }
             if *lease == key(peer(3), 2, &fifth)
     ));
+    assert_eq!(port.engine().continued_peers(), [peer(3)]);
+}
+
+/// A reserve-class acquire that matches a cached path longer than a page
+/// discards it, and its own walk needs an ordinary slot.
+#[test]
+fn a_reserve_acquire_discards_a_cached_path_beyond_the_reserve() {
+    let (port, chain) = long_chain(4_002);
+    let anchor = HeaderFixture::regtest().anchor();
+    let (reply, _) = run(
+        &port,
+        port.acquire_header_path(acquire(&port, peer(100), 1, chain[4_001])),
+    );
+    let first = acquired(reply);
+    let cached = key(peer(100), 1, &first);
+    complete(&port, port.read_header_path(first, page_after(anchor, 1)));
+    let _ordinary: Vec<_> = (1..u8::try_from(MAX_RETAINED_PATH_LEASES).expect("16 fits u8"))
+        .map(|n| {
+            let mut request = acquire(&port, peer(n), 1, chain[1]);
+            request.locator_hashes = vec![chain[0].hash];
+            acquired(run(&port, port.acquire_header_path(request)).0)
+        })
+        .collect();
+    transactions(&port);
+    let mut continued = acquire(&port, peer(100), 1, chain[4_001]);
+    continued.locator_hashes = vec![chain[0].hash];
+    complete(&port, port.acquire_header_path(continued));
+    let txns = transactions(&port);
+    assert_eq!(
+        txns[1][..2]
+            .iter()
+            .map(lease_fact)
+            .cloned()
+            .collect::<Vec<_>>(),
+        [
+            LeaseFact::RetentionEnded {
+                lease: cached,
+                why: RetentionEnd::Discarded,
+            },
+            LeaseFact::WaiterSet(Waiter::General),
+        ]
+    );
 }
 
 /// The idle sweep's facts come first in the sweeping acquire's
@@ -2001,6 +2087,62 @@ async fn sweeps_and_abandonment_belong_to_their_completion() {
             FactKind::Completed(done),
         ] if !done.delivered
     ));
+}
+
+/// A peer's third partial page evicts its own lowest lease ID first, then
+/// caches the new path.
+#[test]
+fn a_peer_keeps_two_continuations() {
+    let (port, chain) = chain(3);
+    let anchor = HeaderFixture::regtest().anchor();
+    let mut keys = Vec::new();
+    for n in 1..=3 {
+        let (reply, _) = run(
+            &port,
+            port.acquire_header_path(acquire(&port, peer(n), 1, chain[2])),
+        );
+        let path = acquired(reply);
+        keys.push(key(peer(n), 1, &path));
+        complete(&port, port.read_header_path(path, page_after(anchor, 1)));
+    }
+    for _ in 0..MAX_PEER_CONTINUATIONS {
+        let (reply, _) = run(
+            &port,
+            port.acquire_header_path(acquire(&port, peer(2), 1, chain[2])),
+        );
+        let path = acquired(reply);
+        keys.push(key(peer(2), 1, &path));
+        complete(&port, port.read_header_path(path, page_after(anchor, 1)));
+    }
+    let txns = transactions(&port);
+    let last_read = &txns[txns.len() - 2];
+    let newest = *keys.last().expect("five leases");
+    assert_eq!(
+        last_read[..3]
+            .iter()
+            .map(lease_fact)
+            .cloned()
+            .collect::<Vec<_>>(),
+        [
+            LeaseFact::CapabilityEnded {
+                lease: newest,
+                release: Release::LeaseConsumedByRead,
+            },
+            LeaseFact::RetentionEnded {
+                lease: keys[1],
+                why: RetentionEnd::Evicted,
+            },
+            LeaseFact::RetentionCached {
+                lease: newest,
+                last_frontier: chain[0],
+                position: PathPosition::Retained { next: 1 },
+            },
+        ]
+    );
+    assert_eq!(
+        port.engine().continued_peers(),
+        [peer(1), peer(2), peer(2), peer(3)]
+    );
 }
 
 /// A partial page into a full continuation cache evicts the lowest lease

@@ -3,16 +3,17 @@
 use std::{
     cmp::min,
     io::{self, Cursor, Read, Write},
-    time::Duration,
 };
 
 use blake2b_simd::Params as Blake2bParams;
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use thiserror::Error;
-use zakura_rt::{collections::HashMap, time::Instant};
+use zakura_quic::{NodeId, KEY_LENGTH};
+use zakura_rt::collections::HashMap;
 
 use zakura_chain::{parameters::Network, serialization::ZcashSerialize};
 
+use super::transport::{CloseOutcome, CloseRow, NeutralCause};
 use crate::{protocol::external::types::Nonce, VersionMessage};
 
 /// The Zcash command used for Zakura upgrade prelude messages.
@@ -24,9 +25,11 @@ pub const P2P_V2_UPGRADE_COMMAND_BYTES: &[u8; 12] = b"p2pv2up\0\0\0\0\0";
 /// The ALPN for the zakura-quic transport (SPEC WIRE-2).
 ///
 /// Its suffix is [`ZAKURA_PROTOCOL_VERSION_CURRENT`]. Version 3 replaced the
-/// Iroh 1.x wire profile of `p2p-v2/2`, so nodes on different versions reach
-/// each other only over the legacy protocol.
-pub const P2P_V2_ALPN: &[u8] = b"p2p-v2/3";
+/// Iroh 1.x wire profile of `p2p-v2/2`, version 4 changed what a node ID is
+/// and requires the hybrid key exchange, and version 5 moved the handshake to
+/// ML-KEM-1024 and ML-DSA-65, so nodes on different versions reach each other
+/// only over the legacy protocol.
+pub const P2P_V2_ALPN: &[u8] = b"p2p-v2/5";
 
 /// Magic bytes for Zakura legacy upgrade prelude messages.
 pub const PRELUDE_MAGIC: [u8; 8] = *b"ZAKURA1\0";
@@ -61,7 +64,13 @@ pub const ZAKURA_PROTOCOL_VERSION_1: u16 = 1;
 /// down to this one, and the negotiated ALPN selects the version. A release
 /// that adds version N+1 while it still speaks N keeps this at N, so the two
 /// cohorts keep connecting natively; a hard break raises it.
-pub const ZAKURA_PROTOCOL_VERSION_MIN_NATIVE: u16 = 3;
+///
+/// Versions 4 and 5 are hard breaks. From version 4 on, a node's ID is the
+/// hash of the key list in its TLS credential, and its Ed25519 key before
+/// it. Version 5 replaces the list's ML-DSA-44 key with an ML-DSA-65 key, so
+/// every ID changed again. A node that spoke both versions would be two
+/// different nodes to its peers.
+pub const ZAKURA_PROTOCOL_VERSION_MIN_NATIVE: u16 = 5;
 
 /// Returns the ALPN that selects a native Zakura protocol version.
 pub fn p2p_v2_alpn(version: u16) -> Vec<u8> {
@@ -93,8 +102,11 @@ pub fn zakura_protocol_for_alpn(alpn: &[u8]) -> Option<u16> {
 ///
 /// The legacy upgrade prelude advertises it, so a node on another native
 /// transport version stays on the legacy protocol instead of dialing a QUIC
-/// profile it can't speak. Version 2 was Iroh 1.x; version 3 is zakura-quic.
-pub const ZAKURA_PROTOCOL_VERSION_CURRENT: u16 = 3;
+/// profile it can't speak. Version 2 was Iroh 1.x; version 3 is zakura-quic
+/// with Ed25519 node IDs; version 4 derives the node ID from a key list and
+/// requires the hybrid key exchange; version 5 moves the handshake to
+/// X25519MLKEM1024 and the Ed25519 + ML-DSA-65 composite.
+pub const ZAKURA_PROTOCOL_VERSION_CURRENT: u16 = 5;
 
 /// Hard cap for any legacy TCP upgrade prelude payload.
 pub const MAX_PRELUDE_PAYLOAD_BYTES: usize = 4 * 1024;
@@ -146,38 +158,93 @@ pub(crate) fn frame_cap_carries_payload(max_frame_bytes: u32) -> bool {
 }
 
 /// A bounded authenticated Zakura peer identity.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+///
+/// Equality and hashing look only at the encoded bytes, so a peer id built
+/// from a [`NodeId`] equals one built from the same bytes.
+#[derive(Clone)]
 #[cfg_attr(
     any(test, feature = "proptest-impl"),
     derive(proptest_derive::Arbitrary)
 )]
-pub struct ZakuraPeerId(Vec<u8>);
+pub struct ZakuraPeerId {
+    bytes: Vec<u8>,
+    /// The node ID the bytes encode, kept when the peer id was built from an
+    /// already validated [`NodeId`], so [`Self::node_id`] doesn't check the
+    /// key again.
+    #[cfg_attr(any(test, feature = "proptest-impl"), proptest(value = "None"))]
+    node_id: Option<NodeId>,
+}
 
 impl ZakuraPeerId {
     /// Creates a peer id after applying the Zakura node-id bound.
     pub fn new(bytes: impl Into<Vec<u8>>) -> Result<Self, ZakuraProtocolError> {
         let bytes = bytes.into();
         validate_bounded_bytes(&bytes, MAX_IROH_NODE_ID_BYTES, "iroh node id")?;
-        Ok(Self(bytes))
+        Ok(Self {
+            bytes,
+            node_id: None,
+        })
+    }
+
+    /// Creates the peer id of a native peer from its node ID, such as the one
+    /// the TLS handshake proved for a connection.
+    ///
+    /// The peer id keeps `node_id`, so [`Self::node_id`] returns it without
+    /// checking the key again.
+    pub fn from_node_id(node_id: NodeId) -> Self {
+        Self {
+            bytes: node_id.as_bytes().to_vec(),
+            node_id: Some(node_id),
+        }
     }
 
     /// Returns the encoded peer id bytes.
     pub fn as_bytes(&self) -> &[u8] {
-        &self.0
+        &self.bytes
+    }
+
+    /// Returns the node ID these bytes are, or `None` when they aren't 32
+    /// bytes, such as a legacy peer's address-derived id.
+    pub fn node_id(&self) -> Option<NodeId> {
+        if let Some(node_id) = self.node_id {
+            return Some(node_id);
+        }
+        let bytes: &[u8; KEY_LENGTH] = self.bytes.as_slice().try_into().ok()?;
+        Some(NodeId::from_bytes(bytes))
     }
 
     /// Returns a stable fixed-width identity for scheduler and state ownership.
     pub fn digest(&self) -> [u8; 32] {
-        if let Ok(digest) = <[u8; 32]>::try_from(self.0.as_slice()) {
+        if let Ok(digest) = <[u8; 32]>::try_from(self.bytes.as_slice()) {
             return digest;
         }
         let hash = Blake2bParams::new()
             .hash_length(32)
             .personal(b"ZakuraPeerId-v1")
-            .hash(&self.0);
+            .hash(&self.bytes);
         hash.as_bytes()
             .try_into()
             .expect("the peer identity digest has the configured 32-byte length")
+    }
+}
+
+impl PartialEq for ZakuraPeerId {
+    fn eq(&self, other: &Self) -> bool {
+        self.bytes == other.bytes
+    }
+}
+
+impl Eq for ZakuraPeerId {}
+
+impl std::hash::Hash for ZakuraPeerId {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.bytes.hash(state);
+    }
+}
+
+impl std::fmt::Debug for ZakuraPeerId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("ZakuraPeerId").field(&self.bytes).finish()
     }
 }
 
@@ -1233,6 +1300,65 @@ impl ZakuraControlAck {
     }
 }
 
+/// A stream-setup refusal before the handler installs a service session.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PreludeRejection {
+    /// The prelude codec or read deadline rejected the stream.
+    BadPrelude,
+    /// The registry has no matching kind and version.
+    UnknownKind,
+    /// The connection did not negotiate the stream's capability.
+    UnnegotiatedCapability,
+    /// A newer negotiated layout supersedes this version.
+    UnselectedVersion,
+    /// A persistent stream carried a request ID.
+    UnexpectedRequestId,
+    /// A request stream omitted its request ID.
+    RequestWithoutId,
+    /// The opener's frame cap cannot carry the declared message table.
+    UndersizedFrameCap,
+    /// The service's session policy excludes this opener.
+    IneligibleOpener,
+}
+
+impl PreludeRejection {
+    /// The existing trace and close-cause label for this refusal.
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::BadPrelude => "bad_prelude",
+            Self::UnknownKind => "unknown_kind",
+            Self::UnnegotiatedCapability => "unnegotiated_capability",
+            Self::UnselectedVersion => "unselected_version",
+            Self::UnexpectedRequestId => "unexpected_request_id",
+            Self::RequestWithoutId => "request_without_id",
+            Self::UndersizedFrameCap => "undersized_frame_cap",
+            Self::IneligibleOpener => "unexpected_stream",
+        }
+    }
+
+    /// The close outcome for a refusal of `prelude` that closes the connection.
+    ///
+    /// A request ID on a persistent stream, a request stream without one and a
+    /// frame cap with no room for a payload are faults. An ineligible opener
+    /// is neutral: the layouts disagree on who opens the stream. The other
+    /// refusals reset the stream and close nothing.
+    pub(crate) fn close_outcome(self, prelude: &StreamPrelude) -> CloseOutcome {
+        let fault = |row| CloseOutcome::fault(prelude.stream_kind, prelude.stream_version, row);
+        match self {
+            Self::UnexpectedRequestId => fault(CloseRow::CONN_CLOSE_14),
+            Self::RequestWithoutId => fault(CloseRow::CONN_CLOSE_15),
+            Self::UndersizedFrameCap => fault(CloseRow::CONN_CLOSE_16),
+            Self::BadPrelude
+            | Self::UnknownKind
+            | Self::UnnegotiatedCapability
+            | Self::UnselectedVersion
+            | Self::IneligibleOpener => {
+                CloseOutcome::neutral(NeutralCause::IncompatibleConfiguration, self.reason())
+            }
+        }
+    }
+}
+
 /// Prelude written immediately after opening each Zakura stream.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct StreamPrelude {
@@ -1351,88 +1477,6 @@ impl Frame {
     }
 }
 
-/// A pending inbound Iroh upgrade that must match a legacy prelude.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PendingUpgrade {
-    /// Expected initiator peer id.
-    pub expected_peer_id: ZakuraPeerId,
-    /// Selected Zakura protocol.
-    pub selected_zakura_protocol: u16,
-    /// Initiator upgrade nonce.
-    pub initiator_upgrade_nonce: [u8; 32],
-    /// Responder upgrade nonce.
-    pub responder_upgrade_nonce: [u8; 32],
-    /// Legacy upgrade transcript hash.
-    pub legacy_upgrade_transcript: [u8; 32],
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct PendingUpgradeEntry {
-    pending: PendingUpgrade,
-    expires_at: Instant,
-}
-
-/// A small bounded pending-upgrade registry keyed by authenticated Iroh id.
-#[derive(Debug)]
-pub struct PendingUpgradeRegistry {
-    entries: HashMap<ZakuraPeerId, PendingUpgradeEntry>,
-    max_entries: usize,
-    ttl: Duration,
-}
-
-impl PendingUpgradeRegistry {
-    /// Creates a bounded pending-upgrade registry.
-    pub fn new(max_entries: usize, ttl: Duration) -> Self {
-        Self {
-            entries: HashMap::new(),
-            max_entries,
-            ttl,
-        }
-    }
-
-    /// Inserts an expected pending upgrade.
-    pub fn insert(
-        &mut self,
-        now: Instant,
-        pending: PendingUpgrade,
-    ) -> Result<(), ZakuraRejectReason> {
-        self.prune_expired(now);
-        if self.entries.len() >= self.max_entries
-            && !self.entries.contains_key(&pending.expected_peer_id)
-        {
-            return Err(ZakuraRejectReason::ResourceLimit);
-        }
-        self.entries.insert(
-            pending.expected_peer_id.clone(),
-            PendingUpgradeEntry {
-                pending,
-                expires_at: now + self.ttl,
-            },
-        );
-        Ok(())
-    }
-
-    /// Takes and consumes a matching pending upgrade, if one exists and has not expired.
-    pub fn take(&mut self, now: Instant, peer_id: &ZakuraPeerId) -> Option<PendingUpgrade> {
-        self.prune_expired(now);
-        self.entries.remove(peer_id).map(|entry| entry.pending)
-    }
-
-    /// Returns the number of live pending entries.
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    /// Returns true if there are no live pending entries.
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    fn prune_expired(&mut self, now: Instant) {
-        self.entries.retain(|_, entry| entry.expires_at > now);
-    }
-}
-
 /// A tiny authenticated-peer registry used by the Zakura supervisor.
 #[derive(Debug, Default)]
 pub struct ZakuraPeerSupervisor {
@@ -1471,25 +1515,6 @@ impl ZakuraPeerSupervisor {
     /// Removes an authenticated peer registration.
     pub fn deregister_authenticated(&mut self, peer_id: &ZakuraPeerId) {
         self.peers.remove(peer_id);
-    }
-}
-
-impl PendingUpgrade {
-    /// Creates a pending upgrade with an unset expiration.
-    pub fn new(
-        expected_peer_id: ZakuraPeerId,
-        selected_zakura_protocol: u16,
-        initiator_upgrade_nonce: [u8; 32],
-        responder_upgrade_nonce: [u8; 32],
-        legacy_upgrade_transcript: [u8; 32],
-    ) -> Self {
-        Self {
-            expected_peer_id,
-            selected_zakura_protocol,
-            initiator_upgrade_nonce,
-            responder_upgrade_nonce,
-            legacy_upgrade_transcript,
-        }
     }
 }
 
@@ -1956,32 +1981,6 @@ mod tests {
     }
 
     #[test]
-    fn prelude_roundtrip_and_rejects_trailing() {
-        let upgrade = P2pV2Upgrade::Init(init());
-        let encoded = upgrade.encode().expect("valid init encodes");
-        assert_eq!(
-            P2pV2Upgrade::decode(&encoded).expect("valid init decodes"),
-            upgrade
-        );
-
-        let mut with_trailing = encoded;
-        with_trailing.push(0);
-        assert!(matches!(
-            P2pV2Upgrade::decode(&with_trailing),
-            Err(ZakuraProtocolError::TrailingBytes)
-        ));
-    }
-
-    #[test]
-    fn prelude_rejects_oversized_inputs_before_decoding() {
-        let oversized = vec![0; MAX_PRELUDE_PAYLOAD_BYTES + 1];
-        assert!(matches!(
-            P2pV2Upgrade::decode(&oversized),
-            Err(ZakuraProtocolError::OversizedPayload { .. })
-        ));
-    }
-
-    #[test]
     fn alpn_carries_the_current_protocol_version() {
         assert_eq!(P2P_V2_ALPN, p2p_v2_alpn(ZAKURA_PROTOCOL_VERSION_CURRENT));
         assert_eq!(supported_p2p_v2_alpns()[0], P2P_V2_ALPN);
@@ -1991,7 +1990,10 @@ mod tests {
         );
         for unsupported in [
             &b"p2p-v2/2"[..],
-            b"p2p-v2/03",
+            b"p2p-v2/3",
+            b"p2p-v2/4",
+            b"p2p-v2/04",
+            b"p2p-v2/05",
             b"p2p-v2/",
             b"p2p-v2/99999999",
             b"zakura-wallet/1",
@@ -2535,10 +2537,10 @@ mod tests {
         assert!(oversized.encode(16).is_err());
     }
 
-    /// T.upgrade.init: the prelude cap applies before any decode, an identity list
-    /// has its own cap, and pending slots refuse a new peer without growing.
+    /// T.upgrade.init: the prelude cap applies before any decode, and an identity list
+    /// has its own cap.
     #[test]
-    fn row_upgrade_init_bounds_its_pending_slot_and_prelude() {
+    fn row_upgrade_init_bounds_its_prelude() {
         assert!(matches!(
             P2pV2Upgrade::decode(&vec![INIT_DISCRIMINATOR; MAX_PRELUDE_PAYLOAD_BYTES + 1]),
             Err(ZakuraProtocolError::OversizedPayload { .. })
@@ -2546,29 +2548,11 @@ mod tests {
         let mut too_long = init();
         too_long.iroh_relay_hint = Some(vec![1; MAX_IROH_RELAY_HINT_BYTES + 1]);
         assert!(P2pV2Upgrade::Init(too_long).encode().is_err());
-
-        let now = Instant::now();
-        let pending = |byte| {
-            let peer_id = ZakuraPeerId::new(vec![byte; 32]).unwrap();
-            PendingUpgrade::new(peer_id, 1, [1; 32], [2; 32], [3; 32])
-        };
-        let mut registry = PendingUpgradeRegistry::new(1, Duration::from_secs(1));
-        registry.insert(now, pending(7)).expect("under cap");
-        registry
-            .insert(now, pending(7))
-            .expect("the same peer replaces its own slot");
-        assert_eq!(registry.len(), 1);
-        assert_eq!(
-            registry.insert(now, pending(8)),
-            Err(ZakuraRejectReason::ResourceLimit)
-        );
-        assert_eq!(registry.len(), 1);
     }
 
-    /// T.upgrade.reject: a reject is fixed-size, and settling its attempt consumes the
-    /// pending slot once.
+    /// T.upgrade.reject: a reject is fixed-size.
     #[test]
-    fn row_upgrade_reject_settles_its_attempt_once() {
+    fn row_upgrade_reject_is_fixed_size() {
         let reject = P2pV2Upgrade::Reject(P2pV2UpgradeReject {
             magic: init().magic,
             prelude_version: init().prelude_version,
@@ -2578,19 +2562,6 @@ mod tests {
         assert_eq!(P2pV2Upgrade::decode(&encoded).unwrap(), reject);
         encoded.push(0);
         assert!(P2pV2Upgrade::decode(&encoded).is_err());
-
-        let now = Instant::now();
-        let peer_id = ZakuraPeerId::new(vec![7; 32]).unwrap();
-        let mut registry = PendingUpgradeRegistry::new(1, Duration::from_secs(1));
-        registry
-            .insert(
-                now,
-                PendingUpgrade::new(peer_id.clone(), 1, [1; 32], [2; 32], [3; 32]),
-            )
-            .expect("under cap");
-        assert!(registry.take(now, &peer_id).is_some());
-        assert!(registry.take(now, &peer_id).is_none());
-        assert!(registry.is_empty());
     }
 
     /// T.control.hello: the control cap applies before any decode, and an identity
@@ -2672,27 +2643,6 @@ mod tests {
         assert!(Frame::decode(&short, 16).is_err());
 
         assert!(Frame::decode(&frame_sample().encode(1024).unwrap(), 1024).is_ok());
-    }
-
-    #[test]
-    fn pending_upgrade_registry_matches_and_expires_by_peer_id() {
-        let now = Instant::now();
-        let peer_id = ZakuraPeerId::new(vec![7; 32]).unwrap();
-        let pending = PendingUpgrade::new(peer_id.clone(), 1, [1; 32], [2; 32], [3; 32]);
-        let mut registry = PendingUpgradeRegistry::new(1, Duration::from_secs(1));
-
-        registry.insert(now, pending).expect("under cap");
-        assert_eq!(registry.len(), 1);
-        assert!(registry
-            .take(now + Duration::from_millis(500), &peer_id)
-            .is_some());
-        assert!(registry.is_empty());
-
-        let pending = PendingUpgrade::new(peer_id.clone(), 1, [1; 32], [2; 32], [3; 32]);
-        registry.insert(now, pending).expect("under cap");
-        assert!(registry
-            .take(now + Duration::from_secs(2), &peer_id)
-            .is_none());
     }
 
     #[test]
@@ -3116,13 +3066,23 @@ mod tests {
         ));
     }
 
+    /// A peer id built from a node ID is the same peer as one built from the
+    /// node ID's bytes, and both hand back that node ID.
     #[test]
-    fn compat_i3_unknown_service_bits_are_truncated_without_selecting_zakura() {
-        let unknown_high_bit = 1 << 63;
-        let services =
-            PeerServices::from_bits_truncate(PeerServices::NODE_NETWORK.bits() | unknown_high_bit);
+    fn peer_id_from_node_id_matches_peer_id_from_its_bytes() {
+        use std::hash::{BuildHasher, RandomState};
 
-        assert_eq!(services, PeerServices::NODE_NETWORK);
-        assert!(!services.contains(PeerServices::NODE_P2P_V2));
+        let node_id = zakura_quic::NodeSecretKey::generate().public();
+        let from_node_id = ZakuraPeerId::from_node_id(node_id);
+        let from_bytes =
+            ZakuraPeerId::new(node_id.as_bytes().to_vec()).expect("32 bytes is a valid peer id");
+
+        assert_eq!(from_node_id, from_bytes);
+        let hasher = RandomState::new();
+        assert_eq!(hasher.hash_one(&from_node_id), hasher.hash_one(&from_bytes));
+        assert_eq!(format!("{from_node_id:?}"), format!("{from_bytes:?}"));
+        assert_eq!(from_node_id.as_bytes(), node_id.as_bytes());
+        assert_eq!(from_node_id.node_id(), Some(node_id));
+        assert_eq!(from_bytes.node_id(), Some(node_id));
     }
 }

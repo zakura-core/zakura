@@ -15,6 +15,7 @@ use crate::BoxError;
 
 mod gossip;
 mod mempool_change;
+pub mod port;
 mod service_trait;
 mod transaction_dependencies;
 
@@ -37,18 +38,23 @@ impl fmt::Display for MempoolDisabledError {
 
 impl std::error::Error for MempoolDisabledError {}
 
-#[cfg(test)]
-mod tests {
-    use super::MempoolDisabledError;
+/// The pool core does not hold the output asked for in
+/// [`Request::AwaitOutput`].
+///
+/// The pool core answers the transaction verifier's output requests at once,
+/// from the pool it published before it started the verification, instead
+/// of waiting. The verifier treats this error as it treats a timeout today:
+/// the input is missing.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct OutputNotInPool;
 
-    #[test]
-    fn mempool_disabled_error_uses_zakura_branding() {
-        assert_eq!(
-            MempoolDisabledError.to_string(),
-            "mempool is not active: wait for Zakura to sync to the tip"
-        );
+impl fmt::Display for OutputNotInPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("no transaction in the mempool creates this output")
     }
 }
+
+impl std::error::Error for OutputNotInPool {}
 
 /// A peer source for per-peer mempool download accounting.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]

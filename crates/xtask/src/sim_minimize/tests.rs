@@ -72,7 +72,7 @@ confirm)
   [ "$status" = confirmed ] || exit 1
   exit 0;;
 replay)
-  case "$1" in *bad*) echo "1 records differed" >&2; exit 1;; esac
+  case "$1" in */traces/bad) echo "1 records differed" >&2; exit 1;; esac
   exit 0;;
 esac
 exit 2
@@ -164,6 +164,7 @@ impl Fake {
             harness: "fixtures/all".to_owned(),
             input,
             property: "race/lost-update".to_owned(),
+            also_violates: Vec::new(),
             out: dir.path().join("out"),
             budget: Budget {
                 runs: 1,
@@ -863,10 +864,13 @@ fn arguments_need_explicit_budgets_and_a_known_target() {
         (
             full.replace("race_fixtures", "header_pursuit"),
             "unknown simulation fuzz target `header_pursuit`; expected one of \
-             block_decoded_retention, block_reactor_policy, block_work_funding, \
-             block_work_ownership, discovery_record_book, discovery_session_installation, \
-             discovery_verification_capacity, discovery_wait_complete, header_publisher_policy, \
-             header_reactor_policy, header_sync_storage, race_fixtures",
+             block_decoded_retention, block_reactor_policy, block_sync_storage, \
+             block_work_funding, block_work_ownership, discovery_composed, \
+             discovery_record_book, discovery_session_installation, discovery_spam, \
+             discovery_verification_capacity, discovery_wait_complete, discovery_wire, \
+             handshake_counts, handshake_wire, header_publisher_policy, \
+             header_reactor_policy, header_sync_storage, header_sync_wire, race_fixtures, \
+             sync_composed, sync_storage, sync_wire, tx_relay_wire",
         ),
         (format!("{full} --runs 1"), "--runs given twice"),
         (
@@ -1176,4 +1180,26 @@ fn an_exited_child_leaves_no_descendant() {
         gone(),
         "descendant {pid} still runs after run_child returned"
     );
+}
+
+/// Both builds of a confirmation warn rather than fail on warnings, so a
+/// bypass patch that leaves code unused still builds where the environment
+/// sets `CARGO_BUILD_WARNINGS=deny`.
+#[test]
+fn confirmation_builds_override_denied_warnings() {
+    let warnings = |command: &Command| {
+        command
+            .get_envs()
+            .find(|(name, _)| *name == "CARGO_BUILD_WARNINGS")
+            .and_then(|(_, value)| value)
+            .map(OsStr::to_owned)
+    };
+    let sim = sim_build(OsStr::new("cargo"), Path::new("repo"), Path::new("target"));
+    assert_eq!(warnings(&sim), Some("warn".into()));
+    let fuzz = FuzzBuild {
+        fuzz_dir: PathBuf::from("fuzz"),
+        target_dir: PathBuf::from("target"),
+        sanitizer: Sanitizer::Address,
+    };
+    assert_eq!(warnings(&fuzz.command("build")), Some("warn".into()));
 }

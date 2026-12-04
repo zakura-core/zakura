@@ -111,6 +111,26 @@ impl ReactorState {
         self.committed_view.as_ref()
     }
 
+    /// Panic if the state breaks a rule it keeps: the query state keeps its
+    /// own invariants, the pending query carries the current body-work
+    /// epoch, and the needed heights are sorted and distinct.
+    #[cfg(any(test, feature = "p2p-fuzz"))]
+    pub(super) fn assert_invariants(&self) {
+        self.queries.assert_invariants();
+        if let Some(pending) = self.queries.pending() {
+            assert_eq!(
+                Some(pending.scope.body_work_epoch),
+                self.committed_view().map(|view| view.body_work_epoch),
+                "the pending query belongs to the current body-work epoch"
+            );
+        }
+        assert!(
+            self.needed_heights.windows(2).all(|pair| pair[0] < pair[1]),
+            "needed heights are sorted and distinct: {:?}",
+            self.needed_heights
+        );
+    }
+
     /// The body-work authority of the latest committed view.
     /// `None` until the reactor has a committed view.
     pub(super) fn body_work_scope(&self) -> Option<BodyWorkAuthority> {
@@ -185,14 +205,12 @@ impl ReactorState {
     /// Whether the committed verified tip lies off the selected chain at or
     /// above its tip.
     ///
-    /// Such a tip leaves no selected height above the floor, yet only state's
-    /// answer names the common ancestor block sync must reset to.
+    /// Allow a scheduling refresh even when the last missing height is already claimed.
     fn verified_tip_diverged(&self) -> bool {
         self.committed_view.as_ref().is_some_and(|view| {
             let frontiers = view.frontiers;
-            frontiers.verified_best.height > frontiers.header_best.height
-                || (frontiers.verified_best.height == frontiers.header_best.height
-                    && frontiers.verified_best.hash != frontiers.header_best.hash)
+            view.body_download_anchor.height < frontiers.header_best.height
+                && frontiers.verified_best.height >= frontiers.header_best.height
         })
     }
 
@@ -582,6 +600,44 @@ impl QueryState {
         self.pending
     }
 
+    /// Panic if the state breaks a rule it keeps: the pending query consumed
+    /// an ID below the next one, asks for between one and
+    /// [`NEEDED_BLOCK_REFILL_LIMIT`] heights, and, as a refill, stays within
+    /// the header tip it asked about. A hint refresh covers at least one
+    /// height.
+    #[cfg(any(test, feature = "p2p-fuzz"))]
+    pub(super) fn assert_invariants(&self) {
+        if let Some(pending) = self.pending {
+            assert!(
+                self.next_id.is_none_or(|next| pending.query_id < next),
+                "the pending query {} consumed an ID below {:?}",
+                pending.query_id,
+                self.next_id
+            );
+            assert!(
+                (1..=NEEDED_BLOCK_REFILL_LIMIT).contains(&pending.limit),
+                "a query asks for {} heights",
+                pending.limit
+            );
+            if pending.hint_revision.is_none() {
+                assert!(
+                    pending.from <= pending.best_header_tip
+                        && pending.limit - 1 <= pending.best_header_tip.0 - pending.from.0,
+                    "a refill from {:?} for {} heights passes the header tip {:?}",
+                    pending.from,
+                    pending.limit,
+                    pending.best_header_tip
+                );
+            }
+        }
+        if let Some(refresh) = self.hint_refresh {
+            assert!(
+                refresh.from <= refresh.through,
+                "an empty hint refresh {refresh:?}"
+            );
+        }
+    }
+
     /// The pending query, the retry gate, and the owed force.
     fn gate(&self) -> (Option<PendingNeededQuery>, Option<Instant>, bool) {
         (self.pending, self.retry_at, self.retry_forced)
@@ -897,9 +953,6 @@ pub(super) struct ReactorProgress {
     /// Mirror of the Sequencer's verified tip.
     pub(super) verified_block_tip: block::Height,
     pub(super) verified_block_hash: block::Hash,
-    /// Highest height this node advertises as servable.
-    pub(super) servable_high: block::Height,
-    pub(super) servable_hash: block::Hash,
     /// Scheduler and query lower bound. It follows the Sequencer's download
     /// floor, but it is not verified state and never reaches status.
     pub(super) request_floor: block::Height,
@@ -925,8 +978,6 @@ impl ReactorProgress {
             finalized_height: frontiers.finalized_height,
             verified_block_tip: frontiers.verified_block_tip,
             verified_block_hash: frontiers.verified_block_hash,
-            servable_high: frontiers.verified_block_tip,
-            servable_hash: frontiers.verified_block_hash,
             request_floor: frontiers.verified_block_tip,
             best_header_tip: best_header_tip.0,
             best_header_hash: best_header_tip.1,
@@ -960,8 +1011,6 @@ impl ReactorProgress {
         self.verified_block_tip = view.verified_tip;
         self.request_floor = view.download_floor;
         self.verified_block_hash = view.verified_hash;
-        self.servable_high = view.verified_tip;
-        self.servable_hash = view.verified_hash;
     }
 
     /// The height whose expired claims the floor watchdog cancels.
@@ -970,11 +1019,23 @@ impl ReactorProgress {
     }
 
     /// The status this node advertises before body retention applies.
-    pub(super) fn local_status(&self, config: &ZakuraBlockSyncConfig) -> BlockSyncStatus {
+    pub(super) fn local_status(
+        &self,
+        config: &ZakuraBlockSyncConfig,
+        committed: Option<&CommittedHeaderChainView>,
+    ) -> BlockSyncStatus {
+        // Range reads follow the selected headers. While full state is on a rival
+        // branch, only advertise through the block both chains share.
+        let tip = committed
+            .filter(|view| view.frontiers.verified_best != view.body_download_anchor)
+            .map_or(
+                Frontier::new(self.verified_block_tip, self.verified_block_hash),
+                |view| view.body_download_anchor,
+            );
         BlockSyncStatus {
             servable_low: block::Height::MIN,
-            servable_high: self.servable_high,
-            tip_hash: self.servable_hash,
+            servable_high: tip.height,
+            tip_hash: tip.hash,
             max_blocks_per_response: config.advertised_max_blocks_per_response(),
             max_inflight_requests: config.advertised_max_inflight_requests(),
             max_response_bytes: config.advertised_max_response_bytes(),
@@ -1043,12 +1104,12 @@ impl BootstrapGate {
 
 // ---- committed authority ----
 
-/// The verified and finalized frontiers a committed snapshot carries.
-pub(super) fn block_sync_frontiers(snapshot: &EngineSnapshot) -> BlockSyncFrontiers {
+/// Committed progress along the selected path used for scheduling downloads.
+pub(super) fn block_sync_frontiers(view: &CommittedHeaderChainView) -> BlockSyncFrontiers {
     BlockSyncFrontiers {
-        finalized_height: snapshot.frontiers.finalized.height,
-        verified_block_tip: snapshot.frontiers.verified_best.height,
-        verified_block_hash: snapshot.frontiers.verified_best.hash,
+        finalized_height: view.frontiers.finalized.height,
+        verified_block_tip: view.body_download_anchor.height,
+        verified_block_hash: view.body_download_anchor.hash,
     }
 }
 
@@ -1224,17 +1285,17 @@ impl ReactorState {
             None => FrontierUpdate::Initial(frontiers),
             Some(_) if body_work_epoch_changed => FrontierUpdate::Unchanged,
             Some(old)
-                if old.frontiers.verified_best != view.frontiers.verified_best
+                if old.body_download_anchor != view.body_download_anchor
                     || old.frontiers.finalized != view.frontiers.finalized =>
             {
                 debug_assert!(
-                    view.frontiers.verified_best.height >= old.frontiers.verified_best.height,
-                    "same-epoch verified authority cannot retreat"
+                    view.body_download_anchor.height >= old.body_download_anchor.height,
+                    "same-epoch body download anchor cannot retreat"
                 );
                 debug_assert!(
-                    view.frontiers.verified_best.height != old.frontiers.verified_best.height
-                        || view.frontiers.verified_best.hash == old.frontiers.verified_best.hash,
-                    "same-epoch verified authority cannot replace a hash at the same height"
+                    view.body_download_anchor.height != old.body_download_anchor.height
+                        || view.body_download_anchor.hash == old.body_download_anchor.hash,
+                    "same-epoch body download anchor cannot replace a hash at the same height"
                 );
                 FrontierUpdate::Advanced(frontiers)
             }
@@ -1379,7 +1440,8 @@ impl ReactorState {
     }
 
     /// Propose restarting the alarmed body search because `eligible_sources`
-    /// for the alarmed header holds a supplier the alarm has not tried.
+    /// for the alarmed header holds a supplier the alarm has not tried: more
+    /// suppliers than the alarm recorded, or as many under another set digest.
     ///
     /// Returns `None` without an alarm, without a new supplier, or when the
     /// channel already accepted the same restart.

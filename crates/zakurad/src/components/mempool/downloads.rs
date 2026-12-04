@@ -58,7 +58,7 @@ use tracing::Instrument;
 use zakura_chain::{
     block::Height,
     parameters::NetworkUpgrade,
-    transaction::{self, UnminedTxId, VerifiedUnminedTx},
+    transaction::{self, UnminedTx, UnminedTxId, VerifiedUnminedTx},
     transparent,
 };
 use zakura_consensus::transaction as tx;
@@ -92,9 +92,73 @@ type TaskResult = Result<
     (UnminedTxId, tokio::time::error::Elapsed),
 >;
 
-fn peer_source_from_queue_source(source: &QueueSource) -> Option<zn::PeerSource> {
+/// Fetches the transaction `txid` through `network`, from `source` if one is
+/// named or from any peer that advertised it. Returns the body and the legacy
+/// address that served it, if the peer set knows one. Both pools fetch with
+/// this.
+///
+/// A response that is missing, empty, or holds another transaction is a
+/// failed download. The caller bounds the wait.
+pub(crate) async fn fetch_transaction<ZN>(
+    network: ZN,
+    txid: UnminedTxId,
+    source: Option<zn::PeerSource>,
+) -> Result<(UnminedTx, Option<PeerSocketAddr>), TransactionDownloadVerifyError>
+where
+    ZN: Service<zn::Request, Response = zn::Response, Error = BoxError>,
+{
+    let request_ids = std::iter::once(txid).collect();
+    let req = match source {
+        Some(source) => zn::Request::TransactionsByIdFrom {
+            ids: request_ids,
+            source,
+        },
+        None => zn::Request::TransactionsById(request_ids),
+    };
+
+    let tx = match network
+        .oneshot(req)
+        .await
+        .map_err(CloneError::from)
+        .map_err(TransactionDownloadVerifyError::DownloadFailed)?
+    {
+        zn::Response::Transactions(mut txs) => txs.pop().ok_or_else(|| {
+            TransactionDownloadVerifyError::DownloadFailed(
+                BoxError::from("no transactions returned").into(),
+            )
+        })?,
+        _ => unreachable!("wrong response to transaction request"),
+    };
+
+    let (tx, advertiser_addr) = match tx {
+        zn::InventoryResponse::Available(tx) => tx,
+        zn::InventoryResponse::Missing(_) => {
+            return Err(TransactionDownloadVerifyError::DownloadFailed(
+                BoxError::from("transaction was missing from peer response").into(),
+            ));
+        }
+    };
+
+    // The Zakura codec does not check that a response only holds requested
+    // transactions. A caller keys its bookkeeping by the requested ID, so a
+    // substituted transaction would leak it.
+    if tx.id() != txid {
+        return Err(TransactionDownloadVerifyError::DownloadFailed(
+            BoxError::from("peer responded with an unrequested transaction").into(),
+        ));
+    }
+
+    metrics::counter!(
+        "mempool.downloaded.transactions.total",
+        "version" => format!("{}", tx.transaction().version()),
+    )
+    .increment(1);
+    Ok((tx, advertiser_addr))
+}
+
+pub(crate) fn peer_source_from_queue_source(source: &QueueSource) -> Option<zn::PeerSource> {
     match source {
-        QueueSource::LegacySocket(_) => None,
+        QueueSource::LegacySocket(addr) => Some(zn::PeerSource::LegacySocket((*addr).into())),
         QueueSource::Zakura(peer_id) => zn::zakura::ZakuraPeerId::new(peer_id.clone())
             .ok()
             .map(zn::PeerSource::Zakura),
@@ -105,9 +169,7 @@ fn peer_source_from_queue_source(source: &QueueSource) -> Option<zn::PeerSource>
 /// failure to, for the mempool's peer cooldowns.
 ///
 /// Only legacy-socket peers carry a routable [`PeerSocketAddr`], whose IP address
-/// keys the cooldowns. Zakura peers yield `None`, matching the advertised-download
-/// path, which also delivers Zakura-served transactions with no advertiser address
-/// (see `legacy_gossip.rs`).
+/// keys the cooldowns. Zakura peers yield `None`.
 fn advertiser_addr_from_queue_source(source: &QueueSource) -> Option<PeerSocketAddr> {
     match source {
         QueueSource::LegacySocket(addr) => Some(PeerSocketAddr::from(*addr)),
@@ -206,6 +268,21 @@ pub enum TransactionDownloadVerifyError {
 
     #[error("transaction was served by a peer in a transaction cooldown")]
     PeerCoolingDown,
+}
+
+impl TransactionDownloadVerifyError {
+    /// Returns a bounded metric label, excluding nested errors and transaction details.
+    pub(super) fn metric_label(&self) -> &'static str {
+        match self {
+            Self::InState => "in_state",
+            Self::StateError(_) => "state_error",
+            Self::DownloadFailed(_) => "download_failed",
+            Self::Cancelled => "cancelled",
+            Self::PolicyRejected(_) => "policy_rejected",
+            Self::Invalid { .. } => "invalid",
+            Self::PeerCoolingDown => "peer_cooling_down",
+        }
+    }
 }
 
 /// Represents a [`Stream`] of download and verification tasks.
@@ -554,52 +631,8 @@ where
 
             let (tx, advertiser_addr) = match gossiped_tx {
                 Gossip::Id(txid) => {
-                    let request_ids = std::iter::once(txid).collect();
-                    let req = match download_source {
-                        Some(source) => zn::Request::TransactionsByIdFrom {
-                            ids: request_ids,
-                            source,
-                        },
-                        None => zn::Request::TransactionsById(request_ids),
-                    };
-
-                    let tx = match network
-                        .oneshot(req)
-                        .await
-                        .map_err(CloneError::from)
-                        .map_err(TransactionDownloadVerifyError::DownloadFailed)?
-                    {
-                        zn::Response::Transactions(mut txs) => txs.pop().ok_or_else(|| {
-                            TransactionDownloadVerifyError::DownloadFailed(
-                                BoxError::from("no transactions returned").into(),
-                            )
-                        })?,
-                        _ => unreachable!("wrong response to transaction request"),
-                    };
-
-                    let (tx, advertiser_addr) = match tx {
-                        zn::InventoryResponse::Available(tx) => tx,
-                        zn::InventoryResponse::Missing(_) => {
-                            return Err(TransactionDownloadVerifyError::DownloadFailed(
-                                BoxError::from("transaction was missing from peer response").into(),
-                            ));
-                        }
-                    };
-
-                    // The Zakura codec does not check that a response only holds
-                    // requested transactions. `poll_next` releases this task's
-                    // cancel handle and peer slot under the verified transaction's
-                    // ID, so a substituted transaction would leak them.
-                    if tx.id() != txid {
-                        return Err(TransactionDownloadVerifyError::DownloadFailed(
-                            BoxError::from("peer responded with an unrequested transaction").into(),
-                        ));
-                    }
-
-                    metrics::counter!(
-                        "mempool.downloaded.transactions.total",
-                        "version" => format!("{}",tx.transaction().version()),
-                    ).increment(1);
+                    let (tx, advertiser_addr) =
+                        fetch_transaction(network, txid, download_source).await?;
                     Self::check_transaction_size(&tx, max_transaction_bytes)?;
                     (tx, advertiser_addr)
                 }
@@ -642,9 +675,9 @@ where
             trace!(?txid, result = ?result.as_ref().map(|_tx| ()), "verified transaction for the mempool");
 
             result.map_err(|e| match zakura_consensus::error::TransactionError::from(e) {
-                // The state could not answer a lookup. The rejected cache must not
-                // remember this transaction, so a later relay retries it.
-                zakura_consensus::error::TransactionError::StateUnavailable(error) => {
+                // The rejected cache must not remember a failure on this node,
+                // so a later relay retries the transaction.
+                error if super::is_local_failure(&error) => {
                     TransactionDownloadVerifyError::StateError(CloneError::from(BoxError::from(
                         error,
                     )))
@@ -806,7 +839,7 @@ where
     }
 
     /// Get the number of currently in-flight download tasks.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn in_flight(&self) -> usize {
         self.in_flight
     }
@@ -842,23 +875,30 @@ where
         state: &mut ZS,
         txid: UnminedTxId,
     ) -> Result<(), TransactionDownloadVerifyError> {
-        match state
-            .ready()
-            .await
-            .map_err(CloneError::from)
-            .map_err(TransactionDownloadVerifyError::StateError)?
-            .call(zs::ReadRequest::Transaction(txid.mined_id()))
-            .await
-        {
-            Ok(zs::ReadResponse::Transaction(None)) => Ok(()),
-            Ok(zs::ReadResponse::Transaction(Some(_))) => {
-                Err(TransactionDownloadVerifyError::InState)
-            }
-            Ok(_) => unreachable!("wrong response"),
-            Err(e) => Err(TransactionDownloadVerifyError::StateError(e.into())),
-        }?;
+        // A `&mut` service is a service, so today's pool keeps its borrow and
+        // clones nothing.
+        transaction_in_best_chain(&mut *state, txid).await
+    }
+}
 
-        Ok(())
+/// Fails with [`TransactionDownloadVerifyError::InState`] if the best chain
+/// already holds a transaction with `txid`'s effects. Both pools check this
+/// before they fetch a body.
+pub(crate) async fn transaction_in_best_chain<ZS>(
+    state: ZS,
+    txid: UnminedTxId,
+) -> Result<(), TransactionDownloadVerifyError>
+where
+    ZS: Service<zs::ReadRequest, Response = zs::ReadResponse, Error = BoxError>,
+{
+    match state
+        .oneshot(zs::ReadRequest::Transaction(txid.mined_id()))
+        .await
+    {
+        Ok(zs::ReadResponse::Transaction(None)) => Ok(()),
+        Ok(zs::ReadResponse::Transaction(Some(_))) => Err(TransactionDownloadVerifyError::InState),
+        Ok(_) => unreachable!("wrong response"),
+        Err(e) => Err(TransactionDownloadVerifyError::StateError(e.into())),
     }
 }
 
@@ -898,6 +938,39 @@ mod tests {
     type PendingNetwork = BoxCloneService<zn::Request, zn::Response, BoxError>;
     type PendingVerifier = BoxCloneService<tx::Request, tx::Response, BoxError>;
     type PendingState = BoxCloneService<zs::ReadRequest, zs::ReadResponse, BoxError>;
+
+    #[test]
+    fn download_verify_error_metric_labels_ignore_details() {
+        use zakura_consensus::error::TransactionError;
+
+        use TransactionDownloadVerifyError::*;
+
+        for detail in ["first error detail", "second error detail"] {
+            assert_eq!(
+                StateError(BoxError::from(detail).into()).metric_label(),
+                "state_error",
+            );
+            assert_eq!(
+                DownloadFailed(BoxError::from(detail).into()).metric_label(),
+                "download_failed",
+            );
+        }
+
+        for error in [
+            TransactionError::WrongVersion,
+            TransactionError::WrongConsensusBranchId,
+        ] {
+            let error = Invalid {
+                error,
+                advertiser_addr: None,
+                tip_height: None,
+                transaction_version: 5,
+                transaction_network_upgrade: None,
+                retried_after_tip_reset: false,
+            };
+            assert_eq!(error.metric_label(), "invalid");
+        }
+    }
 
     fn tx_id(index: u64) -> UnminedTxId {
         let mut bytes = [0; 32];

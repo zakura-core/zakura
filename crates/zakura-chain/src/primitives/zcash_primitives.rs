@@ -3,7 +3,7 @@
 
 use std::{io, sync::Arc};
 
-use zcash_primitives::transaction::{self as zp_tx, TxDigests};
+use zcash_primitives::transaction as zp_tx;
 use zcash_protocol::value::{BalanceError, ZatBalance, Zatoshis};
 use zcash_script::script;
 
@@ -211,9 +211,6 @@ impl From<Script> for zcash_transparent::address::Script {
 #[derive(Debug)]
 pub(crate) struct PrecomputedTxData {
     tx_data: zp_tx::TransactionData<PrecomputedAuth>,
-    /// The ZIP-244 digests that v5 and later signature hashes commit to. Earlier versions use
-    /// the ZIP-243 signature hash, which does not read them, so they are not computed.
-    txid_parts: Option<TxDigests<blake2b_simd::Hash>>,
     all_previous_outputs: Arc<Vec<transparent::Output>>,
 }
 
@@ -258,13 +255,6 @@ impl PrecomputedTxData {
     ) -> Result<PrecomputedTxData, Error> {
         let tx = tx.to_librustzcash_data(nu)?;
 
-        let txid_parts = match tx.version() {
-            zp_tx::TxVersion::Sprout(_) | zp_tx::TxVersion::V3 | zp_tx::TxVersion::V4 => None,
-            zp_tx::TxVersion::V5 | zp_tx::TxVersion::V6 => {
-                Some(tx.digest(zp_tx::txid::TxIdDigester))
-            }
-        };
-
         let f_transparent = MapTransparent {
             auth: TransparentAuth {
                 all_prev_outputs: all_previous_outputs.clone(),
@@ -281,7 +271,6 @@ impl PrecomputedTxData {
 
         Ok(PrecomputedTxData {
             tx_data,
-            txid_parts,
             all_previous_outputs,
         })
     }
@@ -345,6 +334,9 @@ enum SighashError {
     /// Reaching this branch means the caller passed an output whose amount
     /// was not validated by the consensus rules before sighash computation.
     InvalidPreviousOutputAmount,
+    /// `zcash_primitives` refused to compute the signature hash, as it does for a v7
+    /// signature that does not use `SIGHASH_ALL`.
+    Common(zp_tx::sighash::SighashError),
 }
 
 impl std::fmt::Display for SighashError {
@@ -378,11 +370,19 @@ impl std::fmt::Display for SighashError {
                  the amount should have been validated before sighash \
                  computation",
             ),
+            Self::Common(error) => error.fmt(f),
         }
     }
 }
 
-impl std::error::Error for SighashError {}
+impl std::error::Error for SighashError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Common(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 /// Compute a signature hash using librustzcash.
 ///
@@ -444,6 +444,40 @@ pub(crate) fn sighash_v4_raw(
          input_index when computing a transparent sighash, and the transaction \
          must contain the transparent input being signed",
     )
+}
+
+/// Computes the digest of a v7 Sapling, Orchard, or Ironwood signature with
+/// `librustzcash`, so tests can compare it with the native digest.
+///
+/// `bundle_type` is the bundle's ZIP 248 type, and `spend_index` is the position of a
+/// spend authorization signature, or `None` for the binding signature. Returns `None` if
+/// `librustzcash` refuses to compute the digest.
+#[cfg(test)]
+pub(crate) fn v7_shielded_sighash_via_librustzcash(
+    precomputed_tx_data: &PrecomputedTxData,
+    bundle_type: u32,
+    spend_index: Option<usize>,
+) -> Option<SigHash> {
+    use zp_tx::v7::{ShieldedBundleType, ShieldedSignature};
+
+    let bundle_type = match bundle_type {
+        2 => ShieldedBundleType::Sapling,
+        3 => ShieldedBundleType::Orchard,
+        4 => ShieldedBundleType::Ironwood,
+        _ => panic!("bundle type {bundle_type} has no shielded signatures"),
+    };
+    let signature = match spend_index {
+        Some(index) => ShieldedSignature::SpendAuth { index },
+        None => ShieldedSignature::Binding,
+    };
+    let tx_data = &precomputed_tx_data.tx_data;
+    let txid_parts = tx_data.digest(zp_tx::txid::TxIdDigester);
+    let signable_input = zp_tx::sighash::SignableInput::V7Shielded {
+        bundle_type,
+        signature,
+    };
+    let sighash = zp_tx::sighash::signature_hash(tx_data, &signable_input, &txid_parts).ok()?;
+    Some(SigHash(*sighash.as_ref()))
 }
 
 /// Internal sighash computation that surfaces precondition violations through
@@ -509,15 +543,21 @@ fn sighash_inner(
         None => zp_tx::sighash::SignableInput::Shielded,
     };
 
-    let sighash: [u8; 32] = match &precomputed_tx_data.txid_parts {
-        Some(txid_parts) => *zp_tx::sighash::signature_hash(
-            &precomputed_tx_data.tx_data,
-            &signable_input,
-            txid_parts,
-        )
-        .as_ref(),
+    let tx_data = &precomputed_tx_data.tx_data;
+    let sighash: [u8; 32] = match tx_data.version() {
+        // `SigHasher` answers v5 and later signature hashes from its native ZIP-244 cache, so
+        // only the tests that compare against librustzcash reach this arm. It hashes the
+        // transaction's effecting data on every call rather than caching it.
+        zp_tx::TxVersion::V5 | zp_tx::TxVersion::V6 | zp_tx::TxVersion::V7 => {
+            let txid_parts = tx_data.digest(zp_tx::txid::TxIdDigester);
+            *zp_tx::sighash::signature_hash(tx_data, &signable_input, &txid_parts)
+                .map_err(SighashError::Common)?
+                .as_ref()
+        }
         // `signature_hash` sends these versions to the same function, without the digests.
-        None => v4_signature_hash(&precomputed_tx_data.tx_data, &signable_input),
+        zp_tx::TxVersion::Sprout(_) | zp_tx::TxVersion::V3 | zp_tx::TxVersion::V4 => {
+            v4_signature_hash(tx_data, &signable_input)
+        }
     };
     Ok(SigHash(sighash))
 }
@@ -541,6 +581,11 @@ fn v4_signature_hash(
 ///
 /// [ZIP-244]: https://zips.z.cash/zip-0244
 pub(crate) fn auth_digest(tx: &Transaction) -> AuthDigest {
+    // ZIP 248 v7 digests are always native.
+    if let Some(v7) = crate::transaction::v7::V7Ref::of(tx) {
+        return v7.authorizing_digest();
+    }
+
     // Compute the v5/v6 ZIP-244 authorizing-data digest natively, avoiding the
     // `librustzcash` reparse (see `crate::transaction::zip244`). Unsupported
     // versions fall back to `librustzcash`.
@@ -568,6 +613,11 @@ pub(crate) fn auth_digest(tx: &Transaction) -> AuthDigest {
 ///
 /// If passed a pre-v5 transaction.
 pub(crate) fn txid_and_auth_digest(tx: &Transaction) -> (Hash, AuthDigest) {
+    // ZIP 248 v7 digests are always native.
+    if let Some(v7) = crate::transaction::v7::V7Ref::of(tx) {
+        return (v7.txid(), v7.authorizing_digest());
+    }
+
     // Compute the v5/v6 ZIP-244 txid and authorizing-data digest natively,
     // avoiding the `librustzcash` reparse (see `crate::transaction::zip244`).
     // Unsupported versions fall back to `librustzcash`.

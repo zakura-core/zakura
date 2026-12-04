@@ -12,17 +12,17 @@ use std::{
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use rand_10::seq::SliceRandom;
 use thiserror::Error;
-use zakura_chain::{
-    block,
-    primitives::ed25519::{Signature, SigningKey},
-};
-use zakura_quic::{NodeAddr, NodeId, NodeSecretKey};
+use zakura_chain::{block, miner_mesh::GatewayId};
+use zakura_quic::{NodeAddr, NodeId, NodeKeyList, NodeSecretKey, ML_DSA_65_KEY_TAG};
 use zakura_rt::{
     collections::{hash_map, HashMap, HashSet},
     sync::{watch, AsyncMutex},
     time::utc_now,
 };
 
+use super::record_signature::{
+    self, RecordSignatureError, RECORD_EXTENSION_HEADER_BYTES, RECORD_ML_DSA_65_EXTENSION_BYTES,
+};
 use super::sequence_file::AuthoredSequenceFile;
 use super::state::{DiscoverySessionKey, DiscoveryState, LocalRecordState, SessionRecordError};
 use super::verified::VerifiedRecord;
@@ -30,10 +30,16 @@ use super::wire::{record_len, write_record_body, NODE_ID_BYTES, SIGNATURE_BYTES}
 use crate::zakura::{
     canonical_ip,
     regulation::{SlotBudget, SlotPermit},
-    BlockSyncStatus, ServiceAdmissionDecision, ServicePeerDirection, ServicePeerLimits,
-    ServicePeerSnapshot, ZakuraConnId, ZakuraNetworkId, ZakuraPeerId, MAX_BS_BLOCKS_PER_REQUEST,
-    MAX_BS_RESPONSE_BYTES, ZAKURA_ALPN_MISMATCH_BACKOFF,
+    BlockSyncStatus, GatewayMatch, HeldPlaces, ServiceAdmissionDecision, ServicePeerDirection,
+    ServicePeerLimits, ServicePeerSnapshot, ZakuraConnId, ZakuraNetworkId, ZakuraPeerId,
+    MAX_BS_BLOCKS_PER_REQUEST, MAX_BS_RESPONSE_BYTES, ZAKURA_ALPN_MISMATCH_BACKOFF,
 };
+
+mod eviction;
+mod gateway_index;
+
+use eviction::EvictionIndex;
+use gateway_index::GatewayIndex;
 
 /// Native discovery stream kind.
 pub const ZAKURA_STREAM_DISCOVERY: u16 = 4;
@@ -54,11 +60,89 @@ pub const MSG_DISCOVERY_GET_SERVICES: u8 = 4;
 /// First-party live service summary response.
 pub const MSG_DISCOVERY_SERVICES: u8 = 5;
 
-/// Maximum bytes in an encoded node record body, its extension area included.
+/// The largest fields of a node record body: the longest key list, the
+/// protocol range, network, chain, sequence and expiry, and
+/// [`MAX_DIRECT_ADDRS_PER_RECORD`] IPv6 addresses and
+/// [`MAX_SERVICES_PER_RECORD`] maximal service ids.
 ///
-/// The fixed fields with [`MAX_DIRECT_ADDRS_PER_RECORD`] IPv6 addresses and
-/// [`MAX_SERVICES_PER_RECORD`] maximal service ids fill it exactly.
-pub const MAX_NODE_RECORD_BODY_BYTES: usize = 580;
+/// The key list is 1,089 of these bytes: a record carries all 32 entries a
+/// node's list may hold (zakura-quic ID-8), so a reader can derive the
+/// author's node ID. The wire module asserts the sum.
+pub const MAX_NODE_RECORD_FIELDS_BYTES: usize = 1_637;
+
+/// An ML-DSA-87 public key and signature (FIPS 204, table 2), the largest
+/// of the three ML-DSA parameter sets.
+const ML_DSA_87_KEY_BYTES: usize = 2_592;
+const ML_DSA_87_SIGNATURE_BYTES: usize = 4_627;
+
+/// An SLH-DSA-128s public key and signature (FIPS 205, table 2), the
+/// parameter sets with the smallest SLH-DSA signature.
+const SLH_DSA_128S_KEY_BYTES: usize = 32;
+const SLH_DSA_128S_SIGNATURE_BYTES: usize = 7_856;
+
+/// Room in a record's extension area for record signatures: two extensions,
+/// one whose value is a public key and one whose value is its signature,
+/// sized for SLH-DSA-128s. An ML-DSA-87 key and signature fit in the same
+/// room.
+///
+/// This release uses 5,269 bytes of the room: every record carries its
+/// author's ML-DSA-65 key and signature there
+/// ([`RECORD_ML_DSA_65_EXTENSION_BYTES`]), beside the Ed25519 signature, and
+/// a reader refuses a record without them. The rest, 2,627 bytes beside the
+/// largest fields, stays free for extensions a later release defines. A node
+/// of this release keeps those byte for byte, checks both signatures over
+/// them, and relays the record unchanged.
+///
+/// The room was sized before records carried a signature in it, and can't
+/// grow later: a node refuses a record body above
+/// [`MAX_NODE_RECORD_BODY_BYTES`], so a release that needed a larger body
+/// would have every node of this release drop its records.
+///
+/// Why the key as well: a record's key list holds every key but the Ed25519
+/// one as a 32-byte fingerprint, and a reader has to verify a relayed record
+/// without asking its author for anything. A signature it can't check
+/// against a full key would protect nothing, so the room holds both.
+///
+/// Why this size:
+/// - It fits ML-DSA at every level. An ML-DSA-87 key and signature take
+///   7,227 bytes with their headers, and the ML-DSA-65 pair that matches the
+///   handshake's key takes 5,269.
+/// - It fits SLH-DSA-128s, which takes 7,896 bytes and sets the size.
+///   SLH-DSA rests on hash functions alone. The likeliest reason to replace
+///   a record signature is a break of the lattice schemes, and room that fit
+///   only ML-DSA would not cover it. This costs 669 bytes over ML-DSA-87.
+/// - It does not fit the larger SLH-DSA parameter sets. Their smallest
+///   signature after 128s is 16,224 bytes, which would double the room.
+///
+/// What the room does not fit is a second key and signature beside the
+/// ML-DSA-65 pair. A release that replaces ML-DSA-65 has to carry both pairs
+/// while nodes of this release still require the old one: 12,496 bytes with
+/// ML-DSA-87 and 13,165 with SLH-DSA-128s. Neither fits in 7,896, so that
+/// replacement is a hard break (zakura-quic COMPAT-13).
+///
+/// What it costs: any node may fill the area in its own records, so every
+/// bound that scales with a record uses the largest record: 9,601 bytes, and
+/// 307,234 for a full `Peers` answer. The row for this limit in
+/// `docs/changelog/params.md` lists the memory bounds that follow.
+pub const RECORD_SIGNATURE_EXTENSION_BYTES: usize =
+    2 * RECORD_EXTENSION_HEADER_BYTES + SLH_DSA_128S_KEY_BYTES + SLH_DSA_128S_SIGNATURE_BYTES;
+
+const _: () = assert!(
+    2 * RECORD_EXTENSION_HEADER_BYTES + ML_DSA_87_KEY_BYTES + ML_DSA_87_SIGNATURE_BYTES
+        <= RECORD_SIGNATURE_EXTENSION_BYTES
+);
+
+// A record with the largest fields has room for the ML-DSA-65 key and
+// signature every record carries.
+const _: () = assert!(RECORD_ML_DSA_65_EXTENSION_BYTES <= RECORD_SIGNATURE_EXTENSION_BYTES);
+
+/// Maximum bytes in an encoded node record body, its extension area included:
+/// the largest fields and the room of [`RECORD_SIGNATURE_EXTENSION_BYTES`].
+///
+/// The bound is on the whole body. A record with shorter fields may use the
+/// difference for other extensions.
+pub const MAX_NODE_RECORD_BODY_BYTES: usize =
+    MAX_NODE_RECORD_FIELDS_BYTES + RECORD_SIGNATURE_EXTENSION_BYTES;
 /// Maximum bytes in an encoded node record: its length, body, and signature.
 pub const MAX_NODE_RECORD_BYTES: usize = 4 + MAX_NODE_RECORD_BODY_BYTES + SIGNATURE_BYTES;
 /// Maximum direct addresses in a node record.
@@ -85,6 +169,11 @@ pub const DEFAULT_DISCOVERY_RECORD_TTL: Duration = Duration::from_secs(24 * 60 *
 pub const DEFAULT_DISCOVERY_REFRESH_INTERVAL: Duration = Duration::from_secs(10 * 60);
 /// Default peer sample size requested by active discovery.
 pub const DEFAULT_DISCOVERY_PEER_SAMPLE_LIMIT: usize = 32;
+/// Peer query interval while the ordinary connection target and spare reserve are met.
+pub(super) const HEALTHY_PEER_QUERY_INTERVAL: Duration = Duration::from_secs(60);
+/// Minimum distinct unconnected, dial-ready peers needed to slow peer queries.
+const MIN_SPARE_DIAL_CANDIDATES: usize = 2;
+
 /// Default maximum accepted future TTL on imported records.
 pub const DEFAULT_DISCOVERY_MAX_RECORD_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 /// Default expiry clock-skew tolerance for imported records.
@@ -119,10 +208,6 @@ pub const SERVICE_ID_HEADER_SYNC: &str = "zakura.header_sync.v2";
 pub const SERVICE_ID_HEADER_SYNC_RETIRED: &str = "zakura.header_sync.v1";
 /// Native block-sync service id.
 pub const SERVICE_ID_BLOCK_SYNC: &str = "zakura.block_sync.v1";
-/// Native legacy gossip service id.
-pub const SERVICE_ID_LEGACY_GOSSIP: &str = "zakura.legacy_gossip.v1";
-/// Native legacy requests service id.
-pub const SERVICE_ID_LEGACY_REQUESTS: &str = "zakura.legacy_requests.v1";
 /// Native service discovery service id.
 pub const SERVICE_ID_SERVICE_DISCOVERY: &str = "zakura.service_discovery.v1";
 /// Retired header-sync summary tag, bound to [`SERVICE_ID_HEADER_SYNC_RETIRED`].
@@ -150,7 +235,7 @@ const ZAKURA_NODE_RECORD_SIG_DOMAIN: &[u8] = b"zakura-node-record-v1";
 /// Records are relayed third-party data, so this version is not negotiated per hop.
 /// Version 2 added [`ZakuraNodeRecordBody::extensions`]. Future soft changes go in that
 /// extension area and keep this version; only a change to the fixed fields bumps it.
-const ZAKURA_NODE_RECORD_FORMAT_VERSION: u16 = 2;
+const ZAKURA_NODE_RECORD_FORMAT_VERSION: u16 = 3;
 
 /// A bounded ASCII Zakura service identifier.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -195,18 +280,6 @@ impl ZakuraServiceId {
             .expect("built-in Zakura block-sync service id is non-empty bounded ASCII")
     }
 
-    /// Returns the native legacy gossip service id.
-    pub fn legacy_gossip() -> Self {
-        Self::new(SERVICE_ID_LEGACY_GOSSIP)
-            .expect("built-in Zakura legacy gossip service id is non-empty bounded ASCII")
-    }
-
-    /// Returns the native legacy requests service id.
-    pub fn legacy_requests() -> Self {
-        Self::new(SERVICE_ID_LEGACY_REQUESTS)
-            .expect("built-in Zakura legacy requests service id is non-empty bounded ASCII")
-    }
-
     /// Returns the native service discovery service id.
     pub fn service_discovery() -> Self {
         Self::new(SERVICE_ID_SERVICE_DISCOVERY)
@@ -239,8 +312,9 @@ impl TryFrom<String> for ZakuraServiceId {
 /// The signed fields in a Zakura node record.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ZakuraNodeRecordBody {
-    /// The authoring node id.
-    pub node_id: NodeId,
+    /// The author's keys. Their hash is the author's node id, and the
+    /// record is signed with the Ed25519 key among them.
+    pub keys: NodeKeyList,
     /// Direct dial addresses advertised by the author.
     pub direct_addrs: Vec<SocketAddr>,
     /// Native services advertised by the author.
@@ -257,14 +331,19 @@ pub struct ZakuraNodeRecordBody {
     pub sequence: u64,
     /// Unix timestamp when this record expires.
     pub expires_at_unix_secs: u64,
-    /// Opaque signed extension area: every body byte after the fixed fields.
+    /// Signed extension area: every body byte after the fixed fields.
     ///
-    /// Future record fields go here as TLVs (`u16` type, `u16` length, value bytes), so a
-    /// release can add record contents, such as a new address kind, without a hard break.
-    /// A reader ignores TLVs it does not know. This release does not parse the area: it
-    /// keeps the bytes verbatim, so the signature still verifies and a relayed record
-    /// reaches the next hop unchanged. [`MAX_NODE_RECORD_BODY_BYTES`] bounds the whole
-    /// body, extension area included.
+    /// The area is TLVs (`u16` type, `u16` length, value bytes). Its last two hold the
+    /// author's ML-DSA-65 public key and record signature, which
+    /// [`ZakuraNodeRecord::sign`] writes and [`ZakuraNodeRecord::verify`] requires; the
+    /// `record_signature` module gives their encoding.
+    ///
+    /// Future record fields go before them as TLVs of other types, so a release can add
+    /// record contents, such as a new address kind, without a hard break. A reader ignores
+    /// TLVs it does not know. This release reads only the two it defines and keeps every
+    /// byte verbatim, so both signatures still verify and a relayed record reaches the next
+    /// hop unchanged. [`MAX_NODE_RECORD_BODY_BYTES`] bounds the whole body, extension area
+    /// included.
     ///
     /// A new address kind MUST NOT appear as a new family byte in `direct_addrs`: a release
     /// that does not know the family skips the whole record.
@@ -272,8 +351,21 @@ pub struct ZakuraNodeRecordBody {
 }
 
 impl ZakuraNodeRecordBody {
+    /// The authoring node's id: the hash of [`Self::keys`].
+    pub fn node_id(&self) -> NodeId {
+        self.keys.node_id()
+    }
+
     /// Encodes this body into canonical bytes for signing and verification.
     pub fn encode_for_signature(&self) -> Result<Vec<u8>, DiscoveryWireError> {
+        self.encode_for_signature_with_room(0)
+    }
+
+    /// Encodes only the current body, counting any trailing signature TLV against the final cap.
+    fn encode_for_signature_with_room(
+        &self,
+        trailing_bytes: usize,
+    ) -> Result<Vec<u8>, DiscoveryWireError> {
         validate_record_body_bounds(self)?;
 
         let mut bytes = Vec::new();
@@ -282,7 +374,7 @@ impl ZakuraNodeRecordBody {
         let body_start = bytes.len();
         write_record_body(self, &mut bytes);
         // Bound the body, not the pre-image, so every body that decodes also verifies.
-        let body_len = bytes.len() - body_start;
+        let body_len = (bytes.len() - body_start).saturating_add(trailing_bytes);
         if body_len > MAX_NODE_RECORD_BODY_BYTES {
             return Err(DiscoveryWireError::OversizedPayload {
                 actual: body_len,
@@ -296,27 +388,61 @@ impl ZakuraNodeRecordBody {
 /// A self-signed Zakura node record.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ZakuraNodeRecord {
-    /// Signed record body.
+    /// Signed record body. Its extension area ends in the author's ML-DSA-65 key and
+    /// signature.
     pub body: ZakuraNodeRecordBody,
-    /// Ed25519 signature over [`ZakuraNodeRecordBody::encode_for_signature`].
-    pub signature: Signature,
+    /// Ed25519 signature over [`ZakuraNodeRecordBody::encode_for_signature`], by the key
+    /// behind [`ZakuraNodeRecordBody::node_id`].
+    pub signature: [u8; 64],
 }
 
 impl ZakuraNodeRecord {
-    /// Signs `body` with the node secret key matching `body.node_id`.
+    /// Signs `body` with both of the signer's keys, when its full author key
+    /// list matches the signer's credential.
+    ///
+    /// `body.extensions` holds the author's other extensions. The returned
+    /// record's area is those, then the signer's ML-DSA-65 key and its
+    /// ML-DSA-65 signature over the body up to there, and the Ed25519
+    /// signature covers the whole body. A body taken from an earlier record
+    /// of the signer still ends in that record's key and signature, and they
+    /// are replaced.
+    ///
+    /// The ML-DSA-65 signature is hedged with fresh randomness, so signing
+    /// one body twice gives two records that differ in their signatures.
     pub fn sign(
         body: ZakuraNodeRecordBody,
         secret_key: &NodeSecretKey,
     ) -> Result<Self, DiscoveryWireError> {
-        if body.node_id != secret_key.public() {
+        use rand_10::Rng;
+
+        let mut randomness = [0; 32];
+        zakura_rt::rand::rng().fill_bytes(&mut randomness);
+        Self::sign_with_randomness(body, secret_key, randomness)
+    }
+
+    /// Signs `body` as [`Self::sign`] does, hedging the ML-DSA-65 signature
+    /// with `randomness`. The same inputs give the same record, which a
+    /// known-answer test needs. A caller that publishes the record draws
+    /// `randomness` fresh for each signature.
+    pub fn sign_with_randomness(
+        mut body: ZakuraNodeRecordBody,
+        secret_key: &NodeSecretKey,
+        randomness: [u8; 32],
+    ) -> Result<Self, DiscoveryWireError> {
+        if &body.keys != secret_key.key_list() {
             return Err(DiscoveryWireError::SigningKeyMismatch);
         }
-        let signing_key = SigningKey::from(secret_key.to_bytes());
-        let signature = signing_key.sign(&body.encode_for_signature()?);
+        record_signature::write_key(&mut body.extensions, secret_key)?;
+        let prefix = body.encode_for_signature_with_room(record_signature::SIGNATURE_TLV_BYTES)?;
+        let ml_dsa_signature = secret_key
+            .sign_record_ml_dsa_65(&prefix, randomness)
+            .map_err(|_| DiscoveryWireError::RecordSigning)?;
+        record_signature::write_signature(&mut body.extensions, &ml_dsa_signature);
+        let signature = secret_key.sign(&body.encode_for_signature()?);
         Ok(Self { body, signature })
     }
 
-    /// Verifies this record signature and advisory import context.
+    /// Verifies this record's signatures and advisory import context.
     ///
     /// The author's checks run first, so an expired record with a bad
     /// signature fails as [`DiscoveryRecordError::InvalidSignature`].
@@ -328,25 +454,41 @@ impl ZakuraNodeRecord {
         validate_record_expiry(&self.body, context)
     }
 
-    /// Verifies what only the record's author controls: bounds, signature,
-    /// network, chain, and protocol overlap. Expiry depends on the local clock,
-    /// so [`validate_record_expiry`] checks it separately.
+    /// Verifies what only the record's author controls: bounds, both
+    /// signatures, network, chain, and protocol overlap. Expiry depends on
+    /// the local clock, so [`validate_record_expiry`] checks it separately.
+    ///
+    /// A record is authentic only if its Ed25519 signature and its ML-DSA-65
+    /// signature both verify, so forging one takes a break of both schemes.
+    /// A key list that lacks the Ed25519 entry or the ML-DSA-65 entry is
+    /// unverifiable, not forged (zakura-quic ID-11).
     pub(super) fn verify_authentic(
         &self,
         context: &DiscoveryRecordValidationContext,
     ) -> Result<(), DiscoveryRecordError> {
         validate_record_body_bounds(&self.body)?;
-        let body_bytes = self
+        let keys = &self.body.keys;
+        // Decided from the key list alone, before any signature, so a record
+        // this release can't verify is never held against its relay.
+        let ed25519 = keys
+            .ed25519()
+            .filter(|_| keys.contains_tag(ML_DSA_65_KEY_TAG))
+            .ok_or(DiscoveryRecordError::NoSupportedKey)?;
+        let pre_image = self
             .body
             .encode_for_signature()
             .map_err(DiscoveryRecordError::Wire)?;
         // The TLS handshake verifies with the same strict policy. A key with a
         // torsion component passes the cofactored equation alone, but it can
         // never authenticate a dial, so its record is useless to the book.
-        self.body
-            .node_id
-            .verify_strict(&body_bytes, &self.signature.to_bytes())
+        //
+        // Ed25519 goes first, as it did when it was the only check, so a
+        // record it refuses fails as it always has. The order changes no
+        // verdict: either failure refuses the record with the same severity.
+        ed25519
+            .verify_strict(&pre_image, &self.signature)
             .map_err(|_| DiscoveryRecordError::InvalidSignature)?;
+        record_signature::verify(keys, &self.body.extensions, &pre_image)?;
         validate_record_context(&self.body, context)
     }
 }
@@ -673,9 +815,18 @@ pub enum DiscoveryWireError {
     #[error("numeric overflow while encoding Zakura discovery {0}")]
     NumericOverflow(&'static str),
 
-    /// The signing key does not match the record author.
-    #[error("Zakura discovery signing key does not match record node id")]
+    /// The signer's credential and the record name different nodes.
+    #[error("Zakura discovery record author differs from the signer's node ID")]
     SigningKeyMismatch,
+
+    /// The body's extension area can't take the record's ML-DSA-65 key and
+    /// signature: its other extensions are not whole, or already hold one.
+    #[error("Zakura discovery record can't take its ML-DSA-65 signature: {0}")]
+    RecordSignature(#[from] RecordSignatureError),
+
+    /// ML-DSA-65 signing gave up, which no honest input causes in practice.
+    #[error("ML-DSA-65 could not sign the Zakura discovery record")]
+    RecordSigning,
 
     /// The record has an invalid protocol range.
     #[error("invalid Zakura discovery protocol range")]
@@ -702,9 +853,24 @@ pub enum DiscoveryRecordError {
     #[error("malformed Zakura discovery node id")]
     MalformedNodeId,
 
-    /// The record signature does not verify.
+    /// The record's Ed25519 signature does not verify.
     #[error("invalid Zakura discovery record signature")]
     InvalidSignature,
+
+    /// The record's key list names an ML-DSA-65 key, and the record does not
+    /// carry that key and a valid signature by it.
+    #[error("invalid Zakura discovery record ML-DSA-65 signature: {0}")]
+    InvalidMlDsaSignature(#[from] RecordSignatureError),
+
+    /// The author's key list is well formed but lacks a key this release
+    /// verifies a record with, the Ed25519 or the ML-DSA-65 one, so the
+    /// record can't be verified.
+    ///
+    /// This is not the sender's fault: a node relays key lists it can't read
+    /// byte for byte. It MUST only drop the record, in this and every later
+    /// release, or a newer node would disconnect older relays.
+    #[error("Zakura discovery record has no supported key")]
+    NoSupportedKey,
 
     /// The record is expired beyond clock skew tolerance.
     #[error("expired Zakura discovery record")]
@@ -954,10 +1120,25 @@ pub(crate) enum DialAdmission {
     Exhausted,
 }
 
+/// What the discovery book knows about dialing one node.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum DialTarget {
+    /// The book has no usable record or static candidate for the node, or the
+    /// node is this one.
+    Unknown,
+    /// The node can be dialed once its backoff ends.
+    InBackoff,
+    /// The node can be dialed now, at these addresses.
+    Dialable(ZakuraDiscoveryDialCandidate),
+}
+
 impl ZakuraDiscoveryDialCandidate {
     /// Converts this candidate into a dial address.
     pub fn node_addr(&self) -> NodeAddr {
-        NodeAddr::with_addrs(self.node_id, self.direct_addrs.clone())
+        NodeAddr {
+            id: self.node_id,
+            direct: self.direct_addrs.clone(),
+        }
     }
 }
 
@@ -1098,12 +1279,13 @@ pub(super) fn hello_verdict(error: &DiscoveryBookError) -> RecordVerdict {
             DiscoveryRecordError::Wire(_)
             | DiscoveryRecordError::MalformedNodeId
             | DiscoveryRecordError::InvalidSignature
+            | DiscoveryRecordError::InvalidMlDsaSignature(_)
             | DiscoveryRecordError::WrongNetwork
             | DiscoveryRecordError::WrongChain
             | DiscoveryRecordError::IncompatibleProtocol => RecordVerdict::Disconnect,
-            DiscoveryRecordError::Expired | DiscoveryRecordError::FarFutureExpiry => {
-                RecordVerdict::Drop
-            }
+            DiscoveryRecordError::NoSupportedKey
+            | DiscoveryRecordError::Expired
+            | DiscoveryRecordError::FarFutureExpiry => RecordVerdict::Drop,
         },
         DiscoveryBookError::MismatchedConnectedPeerRecord => RecordVerdict::Disconnect,
         DiscoveryBookError::SelfRecord
@@ -1123,11 +1305,13 @@ pub(super) fn hello_verdict(error: &DiscoveryBookError) -> RecordVerdict {
 fn relay_verdict(error: &DiscoveryRecordError) -> RecordVerdict {
     match error {
         DiscoveryRecordError::IncompatibleProtocol
+        | DiscoveryRecordError::NoSupportedKey
         | DiscoveryRecordError::Expired
         | DiscoveryRecordError::FarFutureExpiry => RecordVerdict::Drop,
         DiscoveryRecordError::Wire(_)
         | DiscoveryRecordError::MalformedNodeId
         | DiscoveryRecordError::InvalidSignature
+        | DiscoveryRecordError::InvalidMlDsaSignature(_)
         | DiscoveryRecordError::WrongNetwork
         | DiscoveryRecordError::WrongChain => RecordVerdict::Disconnect,
     }
@@ -1151,6 +1335,42 @@ fn verify_relayed(
         }
     }
     Ok((authentic, dropped))
+}
+
+/// A book file entry whose record passed its author checks, with the dial
+/// history the file kept for it.
+#[derive(Debug)]
+pub(super) struct VerifiedPersistedEntry {
+    record: VerifiedRecord,
+    metadata: DiscoveryEntryMetadata,
+}
+
+/// Runs the author checks of book file entries. Returns the authentic
+/// entries and the number refused. The file is local, so a refused record
+/// costs nobody a connection.
+fn verify_persisted(
+    entries: impl IntoIterator<Item = ZakuraDiscoveryPersistedEntry>,
+    context: &DiscoveryRecordValidationContext,
+) -> (Vec<VerifiedPersistedEntry>, usize) {
+    let mut authentic = Vec::new();
+    let mut refused = 0;
+    for entry in entries {
+        let metadata = DiscoveryEntryMetadata {
+            source: entry.source,
+            is_static: entry.is_static,
+            last_seen: entry.last_seen,
+            last_dial_attempt: entry.last_dial_attempt,
+            last_success: entry.last_success,
+            confirmed_addrs: entry.confirmed_addrs,
+            dialed_addrs: entry.dialed_addrs,
+            failure_count: entry.failure_count,
+        };
+        match VerifiedRecord::verify(entry.record, context) {
+            Ok(record) => authentic.push(VerifiedPersistedEntry { record, metadata }),
+            Err(_) => refused += 1,
+        }
+    }
+    (authentic, refused)
 }
 
 /// The secret key for a requester's disclosure window.
@@ -1266,6 +1486,14 @@ pub struct ZakuraDiscoveryBook {
     /// Third-party entries attributed to each relay. A relay with no entries
     /// has no key.
     relayed: HashMap<NodeId, usize>,
+    /// The non-static entries in eviction order. Every change to an entry
+    /// updates it.
+    eviction: EvictionIndex,
+    /// Every node in `entries` or `static_candidates`, so a gateway ID finds
+    /// its nodes without a scan.
+    gateways: GatewayIndex,
+    /// Which addresses records learned from peers may carry.
+    address_scope: AddressScope,
 }
 
 /// One disclosure epoch's peer-sample candidates, in random order.
@@ -1373,6 +1601,30 @@ impl fmt::Debug for ZakuraDiscoveryLocalConfig {
     }
 }
 
+/// Evidence from the last ordinary dial round that peer queries may slow down.
+#[derive(Debug)]
+pub(super) struct PeerQueryReserve {
+    registrations: watch::Receiver<Vec<ZakuraPeerId>>,
+    candidates: [NodeId; MIN_SPARE_DIAL_CANDIDATES],
+    checked: zakura_rt::time::Instant,
+}
+
+impl PeerQueryReserve {
+    fn still_usable(&self, state: &DiscoveryState) -> bool {
+        let config = state.config();
+        let backoff = (config.dial_backoff_base, config.dial_backoff_max);
+        let now = current_unix_secs();
+        matches!(self.registrations.has_changed(), Ok(false))
+            && self.checked.elapsed() < super::candidate_dialer::QUERY_RESERVE_VALIDITY
+            && self.candidates.iter().all(|id| {
+                matches!(
+                    state.book().dial_target(id, now, backoff),
+                    DialTarget::Dialable(_)
+                )
+            })
+    }
+}
+
 /// Cloneable passive runtime handle for native Zakura discovery state.
 ///
 /// The handle is discovery's IO. It holds the logical [`DiscoveryState`] under
@@ -1381,6 +1633,11 @@ impl fmt::Debug for ZakuraDiscoveryLocalConfig {
 /// publishes.
 #[derive(Clone)]
 pub struct ZakuraDiscoveryHandle {
+    /// Ordinary slot budget shared by discovery scheduling and connection admission.
+    pub(crate) ordinary_connection_cap: usize,
+    /// Ordinary outbound connections discovery dials up to. See
+    /// [`discovery_outbound_target`].
+    pub(crate) ordinary_outbound_target: usize,
     inner: Arc<AsyncMutex<DiscoveryState>>,
     connected: watch::Receiver<Vec<ZakuraPeerId>>,
     self_record: watch::Receiver<Arc<ZakuraNodeRecord>>,
@@ -1415,7 +1672,7 @@ impl fmt::Debug for ZakuraDiscoveryHandle {
             .debug_struct("ZakuraDiscoveryHandle")
             .field(
                 "self_record_node_id",
-                &self.self_record.borrow().body.node_id,
+                &self.self_record.borrow().body.node_id(),
             )
             .finish_non_exhaustive()
     }
@@ -1503,12 +1760,22 @@ impl ZakuraDiscoveryHandle {
             local.next_body(now_unix_secs, wall_clock_sequence, config.record_ttl),
             &signing_key,
         )?);
+        let ordinary_outbound_target = discovery_outbound_target(
+            config.max_zakura_connections,
+            config.discovery_connection_headroom,
+        );
         let (self_record_tx, self_record_rx) = watch::channel(self_record);
         let (peer_snapshot_tx, peer_snapshot_rx) =
             watch::channel(ServicePeerSnapshot::new(0, 0, config.peer_limits));
+        let ordinary_connection_cap = discovery_ordinary_cap(
+            config.max_zakura_connections,
+            config.discovery_connection_headroom,
+        );
         let state = DiscoveryState::new(local, config, DisclosureKey::random());
         let verification_context = state.validation_context(now_unix_secs);
         Ok(Self {
+            ordinary_connection_cap,
+            ordinary_outbound_target,
             inner: Arc::new(AsyncMutex::new(state)),
             connected,
             self_record: self_record_rx,
@@ -1551,7 +1818,7 @@ impl ZakuraDiscoveryHandle {
             .await
     }
 
-    async fn current_self_record_for_gossip_at(
+    pub(super) async fn current_self_record_for_gossip_at(
         &self,
         now_unix_secs: u64,
         wall_clock_sequence: u64,
@@ -1587,7 +1854,7 @@ impl ZakuraDiscoveryHandle {
 
     /// Returns the local node id used in authored self-records.
     pub fn local_node_id(&self) -> NodeId {
-        self.self_record.borrow().body.node_id
+        self.self_record.borrow().body.node_id()
     }
 
     /// Returns the configured peer sample limit for active exchanges.
@@ -1667,6 +1934,100 @@ impl ZakuraDiscoveryHandle {
 
     fn publish_peer_snapshot_locked(&self, state: &DiscoveryState) {
         let _ = self.peer_snapshot_tx.send(state.peer_snapshot());
+    }
+
+    /// Builds the next peer query unless this stream queried recently and the
+    /// node holds its outbound target in registered peers with a reserve of
+    /// dialable peers (see [`Self::update_peer_query_reserve`]).
+    pub(super) async fn next_peer_query(
+        &self,
+        last_sent: Option<zakura_rt::time::Instant>,
+    ) -> Option<GetPeers> {
+        let state = self.inner.lock().await;
+        if last_sent.is_some_and(|sent| sent.elapsed() < HEALTHY_PEER_QUERY_INTERVAL)
+            && state
+                .peer_query_reserve
+                .as_ref()
+                .is_some_and(|reserve| reserve.still_usable(&state))
+        {
+            return None;
+        }
+        let connected = connected_peer_node_ids(&self.connected.borrow());
+        let config = state.config();
+        Some(GetPeers {
+            limit: u16::try_from(
+                config
+                    .peer_sample_limit
+                    .clamp(1, MAX_DISCOVERY_RECORDS_PER_RESPONSE),
+            )
+            .expect("the largest wire limit fits u16"),
+            wanted_services: Vec::new(),
+            exclude_node_ids: state.peer_sample_exclusions(&connected),
+        })
+    }
+
+    /// Records two replacement candidates that pass the ordinary dialer's live
+    /// route and identity checks once the registered ordinary peers reach
+    /// [`Self::ordinary_outbound_target`]. No outbound connection is started
+    /// or reserved.
+    ///
+    /// Peers count in either direction. A node that holds that many, with two
+    /// spares to dial, needs no new addresses soon. A node still short of
+    /// outbound peers dials the spares, and queries resume once they run out.
+    pub(super) async fn update_peer_query_reserve(
+        &self,
+        held: &HeldPlaces,
+        mut usable: impl FnMut(ZakuraDiscoveryDialCandidate) -> bool,
+    ) {
+        let mut registrations = self.connected.clone();
+        let ordinary = registrations
+            .borrow_and_update()
+            .iter()
+            .filter(|peer| !held.contains_bytes(peer.as_bytes()))
+            .count();
+        let mut state = self.inner.lock().await;
+        let previous = state.peer_query_reserve.take();
+        if ordinary < self.ordinary_outbound_target {
+            return;
+        }
+
+        let now = current_unix_secs();
+        let backoff = (
+            state.config().dial_backoff_base,
+            state.config().dial_backoff_max,
+        );
+        let book = state.book();
+        let mut candidates = Vec::with_capacity(MIN_SPARE_DIAL_CANDIDATES);
+        // Recheck the previous witnesses first so a stable, full node normally
+        // checks only two book entries per round.
+        if let Some(previous) = previous {
+            for id in previous.candidates {
+                if let DialTarget::Dialable(candidate) = book.dial_target(&id, now, backoff) {
+                    if usable(candidate) {
+                        candidates.push(id);
+                    }
+                }
+            }
+        }
+        if candidates.len() < MIN_SPARE_DIAL_CANDIDATES {
+            for candidate in book.dial_candidate_refs() {
+                if book.dial_readiness(&candidate, now, backoff) == DialReadiness::Ready
+                    && usable(candidate.into_candidate())
+                {
+                    candidates.push(candidate.node_id());
+                    if candidates.len() == MIN_SPARE_DIAL_CANDIDATES {
+                        break;
+                    }
+                }
+            }
+        }
+        if let Ok(candidates) = candidates.try_into() {
+            state.peer_query_reserve = Some(PeerQueryReserve {
+                registrations,
+                candidates,
+                checked: zakura_rt::time::Instant::now(),
+            });
+        }
     }
 
     /// Returns bounded node ids to exclude from a peer-sample request.
@@ -1900,14 +2261,21 @@ impl ZakuraDiscoveryHandle {
     }
 
     /// Checks that `record` is `peer_node_id`'s own and verifies it unless it is already stored.
+    ///
+    /// The bounds, network, chain, and protocol checks run before the
+    /// signature. Each failure disconnects a `Hello`, as a bad signature does,
+    /// so the order changes no verdict. A relayed record keeps the signature
+    /// first, since its context failures only drop it.
     async fn verify_connected_peer_record(
         &self,
         record: ZakuraNodeRecord,
         peer_node_id: NodeId,
     ) -> Result<VerifiedHold<VerifiedRecord>, DiscoveryBookError> {
-        if record.body.node_id != peer_node_id {
+        if record.body.node_id() != peer_node_id {
             return Err(DiscoveryBookError::MismatchedConnectedPeerRecord);
         }
+        validate_record_body_bounds(&record.body).map_err(DiscoveryRecordError::Wire)?;
+        validate_record_context(&record.body, &self.verification_context)?;
         self.verify_unless_stored(record).await
     }
 
@@ -1962,17 +2330,45 @@ impl ZakuraDiscoveryHandle {
     }
 
     /// Imports records loaded from persistent storage through the validation path.
+    ///
+    /// The whole file verifies in one blocking task, under one node-wide
+    /// verification slot, before a short lock hold installs the authentic
+    /// entries. A full file is 256 records with two signatures each, which
+    /// is too much work for the async runtime or the book lock.
     pub async fn import_persisted_entries(
         &self,
         entries: impl IntoIterator<Item = ZakuraDiscoveryPersistedEntry>,
     ) -> ImportBatchOutcome {
+        let entries: Vec<_> = entries.into_iter().collect();
+        let mut outcome = ImportBatchOutcome::default();
+        if entries.is_empty() {
+            return outcome;
+        }
+        let entries_len = entries.len();
+        let Some(VerifiedHold {
+            result: (verified, refused),
+            slot,
+        }) = self
+            .verify_off_lock(move |context| verify_persisted(entries, context))
+            .await
+        else {
+            // Shutdown cancelled the task.
+            outcome.attempted = entries_len;
+            outcome.rejected = entries_len;
+            return outcome;
+        };
+        outcome.attempted = refused;
+        outcome.rejected = refused;
+
         let now = current_unix_secs();
         let mut changes = Vec::new();
-        let outcome = self
-            .inner
-            .lock()
-            .await
-            .import_persisted_entries(entries, now, &mut changes);
+        self.inner.lock().await.install_persisted_entries(
+            verified,
+            now,
+            &mut outcome,
+            &mut changes,
+        );
+        drop(slot);
         log_book_changes(&changes);
         outcome
     }
@@ -2020,29 +2416,63 @@ impl ZakuraDiscoveryHandle {
         in_flight_node_ids: &[NodeId],
     ) -> Vec<ZakuraDiscoveryDialCandidate> {
         let mut selected = Vec::new();
-        self.admit_dial_candidates_with(wanted_services, &[], in_flight_node_ids, |candidate| {
-            selected.push(candidate);
-            DialAdmission::Admitted
-        })
+        self.admit_dial_candidates_with(
+            wanted_services,
+            &[],
+            in_flight_node_ids,
+            &HeldPlaces::default(),
+            |candidate| {
+                selected.push(candidate);
+                DialAdmission::Admitted
+            },
+        )
         .await;
         selected
     }
 
+    /// Returns what the book knows about the node each of `gateways` names,
+    /// in the same order, and about dialing it by the checks the ordinary
+    /// dial candidates pass.
+    ///
+    /// It looks at the book only: the caller accounts for registered peers
+    /// and dials in flight. The book stays locked for the whole list.
+    pub(crate) async fn gateway_targets(
+        &self,
+        gateways: &[GatewayId],
+    ) -> Vec<GatewayMatch<(NodeId, DialTarget)>> {
+        let now = current_unix_secs();
+        let state = self.inner.lock().await;
+        gateways
+            .iter()
+            .map(|gateway| state.gateway_target(gateway, now))
+            .collect()
+    }
+
     /// Offers service-matching candidates to `admit` first, followed by
-    /// general candidates, until it admits the free dial slots' worth.
+    /// general candidates, until it admits the free dial slots' worth. The
+    /// places in `held_places` stay free of these dials.
     pub(crate) async fn admit_dial_candidates_preferring_any_service(
         &self,
         preferred_services: &[ZakuraServiceId],
         in_flight_node_ids: &[NodeId],
+        held_places: &HeldPlaces,
         admit: impl FnMut(ZakuraDiscoveryDialCandidate) -> DialAdmission,
     ) {
-        self.admit_dial_candidates_with(&[], preferred_services, in_flight_node_ids, admit)
-            .await
+        self.admit_dial_candidates_with(
+            &[],
+            preferred_services,
+            in_flight_node_ids,
+            held_places,
+            admit,
+        )
+        .await
     }
 
     /// Offers dial candidates that advertise every `required_services` entry
     /// to `admit`, those advertising any `preferred_services` entry first,
-    /// until it admits the free dial slots' worth.
+    /// until it admits the free dial slots' worth. Registered peers and
+    /// in-flight dials outside `held_places`' members take those slots,
+    /// and its held places are never among them.
     ///
     /// The book stays locked while `admit` runs, so `admit` must not wait.
     async fn admit_dial_candidates_with(
@@ -2050,21 +2480,28 @@ impl ZakuraDiscoveryHandle {
         required_services: &[ZakuraServiceId],
         preferred_services: &[ZakuraServiceId],
         in_flight_node_ids: &[NodeId],
+        held_places: &HeldPlaces,
         admit: impl FnMut(ZakuraDiscoveryDialCandidate) -> DialAdmission,
     ) {
         let connected = self.connected.borrow().clone();
+        let preferred = |id: &[u8]| held_places.contains_bytes(id);
         // An attempt stays in flight after its peer registers, until the
         // attempt settles. Such a peer counts once, as in flight.
-        let registered_in_flight = in_flight_node_ids
+        let ordinary_in_flight = in_flight_node_ids
             .iter()
-            .filter(|node_id| {
-                connected
-                    .iter()
-                    .any(|peer_id| peer_id.as_bytes() == node_id.as_bytes())
+            .filter(|node_id| !preferred(node_id.as_bytes()))
+            .count();
+        let ordinary_registered = connected
+            .iter()
+            .filter(|peer_id| {
+                !preferred(peer_id.as_bytes())
+                    && !in_flight_node_ids
+                        .iter()
+                        .any(|node_id| peer_id.as_bytes() == node_id.as_bytes())
             })
             .count();
         let limit = self.inner.lock().await.dial_slot_limit(
-            connected.len().saturating_sub(registered_in_flight),
+            ordinary_registered.saturating_add(ordinary_in_flight),
             in_flight_node_ids.len(),
         );
         if limit == 0 {
@@ -2088,12 +2525,39 @@ impl ZakuraDiscoveryHandle {
         );
     }
 
+    /// The addresses the book's signed records advertise for each of
+    /// `node_ids` in turn, as [`ZakuraDiscoveryBook::record_addrs`] gives
+    /// them, without repeats.
+    pub(crate) async fn record_addrs(&self, node_ids: &[NodeId]) -> Vec<SocketAddr> {
+        let now = current_unix_secs();
+        let state = self.inner.lock().await;
+        let mut addrs = Vec::new();
+        for addr in node_ids
+            .iter()
+            .flat_map(|id| state.book().record_addrs(id, now))
+        {
+            if !addrs.contains(&addr) {
+                addrs.push(addr);
+            }
+        }
+        addrs
+    }
+
     pub(crate) async fn dial_backoff(&self) -> (Duration, Duration) {
         let state = self.inner.lock().await;
         (
             state.config().dial_backoff_base,
             state.config().dial_backoff_max,
         )
+    }
+
+    /// The most discovery dials that may be in flight at once.
+    pub(crate) async fn max_concurrent_dials(&self) -> usize {
+        self.inner
+            .lock()
+            .await
+            .config()
+            .max_concurrent_discovery_dials
     }
 
     /// Marks a discovery dial attempt for `node_id`.
@@ -2213,10 +2677,21 @@ impl ZakuraDiscoveryHandle {
             .map(|entry| entry.record().clone())
     }
 
-    /// Returns owned entries suitable for a future Zakura-specific persistent cache writer.
+    /// Returns owned entries for the native discovery cache.
     pub async fn persisted_entries(&self) -> Vec<ZakuraDiscoveryPersistedEntry> {
         let state = self.inner.lock().await;
         state.book().persisted_entries()
+    }
+
+    /// Returns the at most `max` entries the book file keeps at `now`; see
+    /// [`ZakuraDiscoveryBook::entries_to_persist`].
+    pub(super) async fn entries_to_persist(
+        &self,
+        now: u64,
+        max: usize,
+    ) -> Vec<ZakuraDiscoveryPersistedEntry> {
+        let state = self.inner.lock().await;
+        state.book().entries_to_persist(now, max)
     }
 }
 impl Default for ZakuraDiscoveryBook {
@@ -2253,7 +2728,16 @@ impl ZakuraDiscoveryBook {
             sample_snapshot: None,
             generation: 0,
             relayed: HashMap::new(),
+            eviction: EvictionIndex::default(),
+            gateways: GatewayIndex::default(),
+            address_scope: AddressScope::default(),
         }
+    }
+
+    /// Lets records learned from peers carry the addresses `scope` allows.
+    pub(super) fn with_address_scope(mut self, scope: AddressScope) -> Self {
+        self.address_scope = scope;
+        self
     }
 
     /// Returns how many node ids the current sample snapshot retains.
@@ -2262,6 +2746,93 @@ impl ZakuraDiscoveryBook {
         self.sample_snapshot
             .as_ref()
             .map_or(0, |snapshot| snapshot.node_ids.len())
+    }
+
+    /// Checks the book's invariants:
+    /// - each entry sits under its record's author;
+    /// - each relay's attribution counts exactly its third-party entries, and
+    ///   stays within the per-relay quota;
+    /// - the eviction index holds exactly the entries, and the gateway index
+    ///   exactly the entries and static candidates;
+    /// - the discovered entries stay within the record limit;
+    /// - an entry's confirmed addresses are ones its record lists, and its
+    ///   dialed addresses are confirmed;
+    /// - the sample snapshot repeats no id, and grows past one window only
+    ///   when its epoch starts.
+    #[cfg(any(test, feature = "p2p-fuzz"))]
+    pub(super) fn assert_invariants(&self) {
+        const PROPERTY: &str = "discovery/record-book";
+        let mut relayed: HashMap<NodeId, usize> = HashMap::new();
+        let mut eviction = EvictionIndex::default();
+        let mut statics = 0;
+        for (node_id, entry) in &self.entries {
+            eviction.insert(*node_id, entry);
+            assert_eq!(
+                entry.record.body.node_id(),
+                *node_id,
+                "{PROPERTY}: an entry under another node id"
+            );
+            if let Some(relay) = relay_of(entry.source, *node_id) {
+                *relayed.entry(relay).or_default() += 1;
+            }
+            statics += usize::from(entry.is_static);
+            assert!(
+                entry
+                    .confirmed_addrs
+                    .iter()
+                    .all(|addr| lists_addr(&entry.record, canonical_addr(*addr))),
+                "{PROPERTY}: a confirmed address the record does not list"
+            );
+            assert!(
+                entry.dialed_addrs.iter().all(|addr| entry
+                    .confirmed_addrs
+                    .iter()
+                    .any(|confirmed| canonical_addr(*confirmed) == *addr)),
+                "{PROPERTY}: a dialed address that is not confirmed"
+            );
+        }
+        // Not `assert_eq!`: a map's `Debug` order varies between runs, and the
+        // simulator's replay compares failure messages exactly.
+        assert!(
+            self.relayed == relayed,
+            "{PROPERTY}: relay attribution disagrees with the entries"
+        );
+        assert!(
+            self.eviction == eviction,
+            "{PROPERTY}: the eviction index disagrees with the entries"
+        );
+        let mut gateways = GatewayIndex::default();
+        for node_id in self.entries.keys().chain(self.static_candidates.keys()) {
+            gateways.insert(*node_id);
+        }
+        assert!(
+            self.gateways == gateways,
+            "{PROPERTY}: the gateway index disagrees with the entries and static candidates"
+        );
+        let busiest = relayed.values().copied().max().unwrap_or(0);
+        assert!(
+            busiest <= self.limits.max_records_per_source,
+            "{PROPERTY}: a relay holds {busiest} records, above its quota of {}",
+            self.limits.max_records_per_source
+        );
+        assert!(
+            self.discovered_len() <= self.limits.max_records,
+            "{PROPERTY}: {} discovered records above the limit",
+            self.discovered_len()
+        );
+        if let Some(snapshot) = &self.sample_snapshot {
+            let unique: HashSet<_> = snapshot.node_ids.iter().collect();
+            assert_eq!(
+                unique.len(),
+                snapshot.node_ids.len(),
+                "{PROPERTY}: the sample snapshot repeats an id"
+            );
+            assert!(
+                snapshot.node_ids.len()
+                    <= self.limits.max_records.max(self.sample_window()) + statics,
+                "{PROPERTY}: the sample snapshot exceeds the book"
+            );
+        }
     }
 
     /// Returns each relay's attributed entries, in node id order.
@@ -2294,10 +2865,7 @@ impl ZakuraDiscoveryBook {
 
     /// Returns the number of non-static records learned from peers.
     pub fn discovered_len(&self) -> usize {
-        self.entries
-            .values()
-            .filter(|entry| !entry.is_static)
-            .count()
+        self.eviction.len()
     }
 
     /// Returns the entry for `node_id`, if present.
@@ -2330,6 +2898,7 @@ impl ZakuraDiscoveryBook {
             }
         }
 
+        self.gateways.insert(node_addr.id);
         let candidate = self
             .static_candidates
             .entry(node_addr.id)
@@ -2392,8 +2961,8 @@ impl ZakuraDiscoveryBook {
     ///
     /// Static records are trusted-by-operator configuration, so this import path permits loopback
     /// and other local direct addresses needed by single-host regtest deployments. Untrusted
-    /// peer/gossip imports through [`Self::import_record`] keep requiring globally dialable
-    /// addresses.
+    /// peer/gossip imports through [`Self::import_record`] keep the book's [`AddressScope`]:
+    /// globally dialable addresses, plus loopback and private ones on Regtest.
     pub fn import_static_record(
         &mut self,
         record: ZakuraNodeRecord,
@@ -2521,10 +3090,10 @@ impl ZakuraDiscoveryBook {
 
     /// Whether `entry` may appear in a peer sample now.
     fn is_sample_eligible(&self, entry: &ZakuraDiscoveryEntry, now: u64) -> bool {
-        self.local_node_id != Some(entry.record.body.node_id)
+        self.local_node_id != Some(entry.record.body.node_id())
             && !entry_is_expired(entry, now)
             && entry.is_confirmed()
-            && has_discovery_dialable_direct_addrs(&entry.record)
+            && has_discovery_dialable_direct_addrs(&entry.record, self.address_scope)
     }
 
     /// Starts a new snapshot for a new epoch, and adds the book's new
@@ -2627,50 +3196,14 @@ impl ZakuraDiscoveryBook {
         let in_flight_node_ids: HashSet<_> =
             exclusions.in_flight_node_ids.iter().copied().collect();
         let candidates: Vec<_> = self
-            .entries
-            .values()
-            .filter(|entry| {
-                !connected_node_ids.contains(&entry.record.body.node_id)
-                    && !in_flight_node_ids.contains(&entry.record.body.node_id)
-                    && self.local_node_id != Some(entry.record.body.node_id)
-                    && !entry_is_expired(entry, now)
-                    && !entry_in_dial_backoff(entry, now, dial_backoff.0, dial_backoff.1)
-                    && !in_alpn_backoff(entry.alpn_backoff_until, now)
-                    && !entry_in_short_lived_exchange_backoff(
-                        entry,
-                        now,
-                        dial_backoff.0,
-                        dial_backoff.1,
-                    )
-                    && advertises_all_services(&entry.record, required_services)
-                    && has_discovery_usable_direct_addrs(entry)
+            .dial_candidate_refs()
+            .filter(|candidate| {
+                let node_id = candidate.node_id();
+                !connected_node_ids.contains(&node_id)
+                    && !in_flight_node_ids.contains(&node_id)
+                    && candidate.advertises_all_services(required_services)
+                    && self.dial_readiness(candidate, now, dial_backoff) == DialReadiness::Ready
             })
-            .map(DialCandidateRef::SignedRecord)
-            .chain(self.static_candidates.values().filter_map(|candidate| {
-                if !required_services.is_empty()
-                    || connected_node_ids.contains(&candidate.node_id)
-                    || in_flight_node_ids.contains(&candidate.node_id)
-                    || self.local_node_id == Some(candidate.node_id)
-                    || self.entries.contains_key(&candidate.node_id)
-                    || in_alpn_backoff(candidate.alpn_backoff_until, now)
-                    || entry_metadata_in_dial_backoff(
-                        candidate.last_dial_attempt,
-                        candidate.failure_count,
-                        now,
-                        dial_backoff.0,
-                        dial_backoff.1,
-                    )
-                    || entry_metadata_in_short_lived_exchange_backoff(
-                        candidate.last_short_lived_exchange,
-                        now,
-                        dial_backoff.0,
-                        dial_backoff.1,
-                    )
-                {
-                    return None;
-                }
-                Some(DialCandidateRef::StaticConfigured(candidate))
-            }))
             .collect();
 
         // Bounded top-k selection instead of a full sort. The book can hold `max_records`
@@ -2718,6 +3251,95 @@ impl ZakuraDiscoveryBook {
         }
     }
 
+    /// Offers each identity once, preferring its signed record over a static address.
+    fn dial_candidate_refs(&self) -> impl Iterator<Item = DialCandidateRef<'_>> {
+        self.entries
+            .values()
+            .map(DialCandidateRef::SignedRecord)
+            .chain(
+                self.static_candidates
+                    .values()
+                    .filter(|candidate| !self.entries.contains_key(&candidate.node_id))
+                    .map(DialCandidateRef::StaticConfigured),
+            )
+    }
+
+    /// Whether the book could dial `candidate` at `now`, before the caller's
+    /// own exclusions such as connected peers and dials in flight.
+    ///
+    /// This node's own ID, an expired record and a record with an address
+    /// discovery must not dial are unusable. A candidate inside its dial,
+    /// short-lived-exchange or ALPN backoff waits for it to end.
+    fn dial_readiness(
+        &self,
+        candidate: &DialCandidateRef<'_>,
+        now: u64,
+        dial_backoff: (Duration, Duration),
+    ) -> DialReadiness {
+        if self.local_node_id == Some(candidate.node_id())
+            || !candidate.is_usable(now, self.address_scope)
+        {
+            DialReadiness::Unusable
+        } else if candidate.in_backoff(now, dial_backoff) {
+            DialReadiness::InBackoff
+        } else {
+            DialReadiness::Ready
+        }
+    }
+
+    /// What the book knows about dialing `node_id` at `now`, by the same
+    /// checks [`Self::admit_dial_candidates`] applies. Like that method, it
+    /// offers a node through its signed record when it has one. It requires
+    /// no services and does not know about connections or dials in flight.
+    pub(crate) fn dial_target(
+        &self,
+        node_id: &NodeId,
+        now: u64,
+        dial_backoff: (Duration, Duration),
+    ) -> DialTarget {
+        let candidate = match self.entries.get(node_id) {
+            Some(entry) => DialCandidateRef::SignedRecord(entry),
+            None => match self.static_candidates.get(node_id) {
+                Some(candidate) => DialCandidateRef::StaticConfigured(candidate),
+                None => return DialTarget::Unknown,
+            },
+        };
+        match self.dial_readiness(&candidate, now, dial_backoff) {
+            DialReadiness::Unusable => DialTarget::Unknown,
+            DialReadiness::InBackoff => DialTarget::InBackoff,
+            DialReadiness::Ready => DialTarget::Dialable(candidate.into_candidate()),
+        }
+    }
+
+    /// The addresses `node_id`'s signed record advertises, dialed and
+    /// confirmed ones first, or none when the book holds no record for it
+    /// that [`Self::dial_target`] would offer at `now`. It ignores dial
+    /// backoff.
+    pub(crate) fn record_addrs(&self, node_id: &NodeId, now: u64) -> Vec<SocketAddr> {
+        match self.entries.get(node_id) {
+            Some(entry)
+                if DialCandidateRef::SignedRecord(entry).is_usable(now, self.address_scope) =>
+            {
+                confirmed_first(entry)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The nodes the book holds whose IDs start with `gateway`: none,
+    /// several, or exactly one, with what [`Self::dial_target`] says about
+    /// dialing it at `now`.
+    pub(crate) fn gateway_target(
+        &self,
+        gateway: &GatewayId,
+        now: u64,
+        dial_backoff: (Duration, Duration),
+    ) -> GatewayMatch<(NodeId, DialTarget)> {
+        self.gateways
+            .find(gateway)
+            .map(|node_id| (node_id, self.dial_target(&node_id, now, dial_backoff)))
+    }
+
     /// Marks a dial attempt for `node_id`.
     pub fn mark_dial_attempt(&mut self, node_id: &NodeId, now: u64) {
         if let Some(entry) = self.entries.get_mut(node_id) {
@@ -2739,12 +3361,13 @@ impl ZakuraDiscoveryBook {
         authenticated_addr: Option<SocketAddr>,
         now: u64,
     ) {
-        if let Some(entry) = self.entries.get_mut(node_id) {
+        let newly_confirmed = self.update_entry(node_id, |entry| {
             entry.last_success = Some(now);
-            if entry.confirm(&[], authenticated_addr.as_slice()) {
-                self.generation += 1;
-            }
             entry.failure_count = 0;
+            entry.confirm(&[], authenticated_addr.as_slice())
+        });
+        if newly_confirmed == Some(true) {
+            self.generation += 1;
         }
         if let Some(candidate) = self.static_candidates.get_mut(node_id) {
             candidate.last_success = Some(now);
@@ -2754,9 +3377,9 @@ impl ZakuraDiscoveryBook {
 
     /// Marks a failed dial for `node_id` without blacklisting it.
     pub fn mark_dial_failure(&mut self, node_id: &NodeId, _now: u64) {
-        if let Some(entry) = self.entries.get_mut(node_id) {
+        self.update_entry(node_id, |entry| {
             entry.failure_count = entry.failure_count.saturating_add(1);
-        }
+        });
         if let Some(candidate) = self.static_candidates.get_mut(node_id) {
             candidate.failure_count = candidate.failure_count.saturating_add(1);
         }
@@ -2791,86 +3414,91 @@ impl ZakuraDiscoveryBook {
         entries.sort_unstable_by_key(|entry| {
             (
                 Reverse(entry.last_seen),
-                node_id_sort_key(&entry.record.body.node_id),
+                node_id_sort_key(&entry.record.body.node_id()),
             )
         });
         entries
             .into_iter()
             .take(limit)
-            .map(|entry| entry.record.body.node_id)
+            .map(|entry| entry.record.body.node_id())
             .collect()
     }
 
     /// Returns entries suitable for a Zakura-specific persistent cache.
     pub fn persisted_entries(&self) -> Vec<ZakuraDiscoveryPersistedEntry> {
-        let mut entries: Vec<_> = self
-            .entries
-            .values()
-            .map(|entry| ZakuraDiscoveryPersistedEntry {
-                record: entry.record().clone(),
-                source: entry.source,
-                is_static: entry.is_static,
-                last_seen: entry.last_seen,
-                last_dial_attempt: entry.last_dial_attempt,
-                last_success: entry.last_success,
-                confirmed_addrs: entry.confirmed_addrs.clone(),
-                dialed_addrs: entry.dialed_addrs.clone(),
-                failure_count: entry.failure_count,
-            })
-            .collect();
-        entries.sort_by_key(|entry| node_id_sort_key(&entry.record.body.node_id));
+        let mut entries: Vec<_> = self.entries.values().map(persisted).collect();
+        entries.sort_by_key(|entry| node_id_sort_key(&entry.record.body.node_id()));
         entries
     }
 
+    /// Returns the at most `max` entries most worth keeping across a restart:
+    /// the ones [`persist_order`] puts first among those live at `now`.
+    ///
+    /// It ranks the book's entries where they are and copies only the ones it
+    /// keeps. A record may fill its extension area, so a copy of a full book
+    /// would be tens of megabytes made under the book's lock.
+    pub(super) fn entries_to_persist(
+        &self,
+        now: u64,
+        max: usize,
+    ) -> Vec<ZakuraDiscoveryPersistedEntry> {
+        let mut live: Vec<_> = self
+            .entries
+            .values()
+            .filter(|entry| entry.record.body.expires_at_unix_secs >= now)
+            .map(|entry| (node_id_sort_key(&entry.record.body.node_id()), entry))
+            .collect();
+        // Entries that rank alike keep node ID order, whatever order the map
+        // yields them in.
+        live.sort_by_key(|(node_id, entry)| {
+            (persist_order(entry.last_success, entry.last_seen), *node_id)
+        });
+        live.into_iter()
+            .take(max)
+            .map(|(_, entry)| persisted(entry))
+            .collect()
+    }
+
     /// Re-validates and imports entries loaded from a persistent cache.
+    ///
+    /// Each record's signatures are verified here, on the caller's thread.
+    /// The node's own reload verifies off the async runtime instead:
+    /// [`ZakuraDiscoveryHandle::import_persisted_entries`].
     pub fn import_persisted_entries(
         &mut self,
         entries: impl IntoIterator<Item = ZakuraDiscoveryPersistedEntry>,
         now: u64,
         context: &DiscoveryRecordValidationContext,
     ) -> ImportBatchOutcome {
-        self.import_persisted_entries_tracked(entries, now, context, &mut Vec::new())
+        let (verified, refused) = verify_persisted(entries, context);
+        let mut outcome = ImportBatchOutcome {
+            attempted: refused,
+            rejected: refused,
+            ..ImportBatchOutcome::default()
+        };
+        self.install_persisted_entries(verified, now, context, &mut outcome, &mut Vec::new());
+        outcome
     }
 
-    /// Imports entries as [`Self::import_persisted_entries`] does, and appends each
-    /// resulting change to `changes`.
-    pub(super) fn import_persisted_entries_tracked(
+    /// Stores book file entries whose records passed their author checks,
+    /// counts each in `outcome`, and appends each resulting change to
+    /// `changes`. Expiry, address and storage policy still run here, and
+    /// each only rejects its entry.
+    pub(super) fn install_persisted_entries(
         &mut self,
-        entries: impl IntoIterator<Item = ZakuraDiscoveryPersistedEntry>,
+        entries: Vec<VerifiedPersistedEntry>,
         now: u64,
         context: &DiscoveryRecordValidationContext,
+        outcome: &mut ImportBatchOutcome,
         changes: &mut Vec<BookChange>,
-    ) -> ImportBatchOutcome {
-        let mut outcome = ImportBatchOutcome::default();
-        for entry in entries {
+    ) {
+        for VerifiedPersistedEntry { record, metadata } in entries {
             outcome.attempted += 1;
-            match self.import_persisted_entry(entry, now, context, changes) {
+            match self.install_record(record, metadata, now, context, changes) {
                 Ok(import_outcome) => outcome.record_success(import_outcome),
                 Err(_) => outcome.rejected += 1,
             }
         }
-        outcome
-    }
-
-    fn import_persisted_entry(
-        &mut self,
-        entry: ZakuraDiscoveryPersistedEntry,
-        now: u64,
-        context: &DiscoveryRecordValidationContext,
-        changes: &mut Vec<BookChange>,
-    ) -> Result<ImportOutcome, DiscoveryBookError> {
-        let metadata = DiscoveryEntryMetadata {
-            source: entry.source,
-            is_static: entry.is_static,
-            last_seen: entry.last_seen,
-            last_dial_attempt: entry.last_dial_attempt,
-            last_success: entry.last_success,
-            confirmed_addrs: entry.confirmed_addrs,
-            dialed_addrs: entry.dialed_addrs,
-            failure_count: entry.failure_count,
-        };
-        let record = self.verify_foreign(entry.record, context)?;
-        self.install_record(record, metadata, now, context, changes)
     }
 
     fn import_record_inner(
@@ -2896,7 +3524,7 @@ impl ZakuraDiscoveryBook {
         record: ZakuraNodeRecord,
         context: &DiscoveryRecordValidationContext,
     ) -> Result<VerifiedRecord, DiscoveryBookError> {
-        if self.local_node_id == Some(record.body.node_id) {
+        if self.local_node_id == Some(record.body.node_id()) {
             return Err(DiscoveryBookError::SelfRecord);
         }
         Ok(VerifiedRecord::verify(record, context)?)
@@ -2914,7 +3542,7 @@ impl ZakuraDiscoveryBook {
         context: &DiscoveryRecordValidationContext,
         changes: &mut Vec<BookChange>,
     ) -> Result<ImportOutcome, DiscoveryBookError> {
-        if self.local_node_id == Some(record.body.node_id) {
+        if self.local_node_id == Some(record.body.node_id()) {
             return Err(DiscoveryBookError::SelfRecord);
         }
 
@@ -2923,11 +3551,11 @@ impl ZakuraDiscoveryBook {
         let direct_addr_policy = if metadata.is_static {
             DiscoveryDirectAddrPolicy::StaticConfigured
         } else {
-            DiscoveryDirectAddrPolicy::UntrustedPeer
+            DiscoveryDirectAddrPolicy::UntrustedPeer(self.address_scope)
         };
         validate_discovery_direct_addrs(&record, direct_addr_policy)?;
 
-        let node_id = record.body.node_id;
+        let node_id = record.body.node_id();
         let sequence = record.body.sequence;
         // A relay may hold only so many third-party entries.
         let full_relay = relay_of(metadata.source, node_id).filter(|relay| {
@@ -2943,7 +3571,9 @@ impl ZakuraDiscoveryBook {
             }
             let old_relay = relay_of(entry.source, node_id);
             let previous_sequence = entry.record.body.sequence;
+            self.eviction.remove(node_id, entry);
             let (outcome, newly_confirmed) = update_existing_entry(entry, record, metadata, now);
+            self.eviction.insert(node_id, entry);
             if outcome == ImportOutcome::Updated {
                 changes.push(BookChange::Replaced {
                     node_id,
@@ -2994,6 +3624,8 @@ impl ZakuraDiscoveryBook {
         if entry.confirm(&metadata.confirmed_addrs, &metadata.dialed_addrs) {
             self.generation += 1;
         }
+        self.eviction.insert(node_id, &entry);
+        self.gateways.insert(node_id);
         self.entries.insert(node_id, entry);
         self.evict_to_limits(now, changes);
         if !self.entries.contains_key(&node_id) {
@@ -3040,7 +3672,7 @@ impl ZakuraDiscoveryBook {
 
     fn evict_to_limits(&mut self, now: u64, changes: &mut Vec<BookChange>) {
         while self.discovered_len() > self.limits.max_records {
-            let Some(node_id) = self.next_eviction_candidate(now) else {
+            let Some(node_id) = self.eviction.candidate(now) else {
                 break;
             };
             self.remove_entry(&node_id, EvictionCause::BookLimit, changes);
@@ -3055,6 +3687,10 @@ impl ZakuraDiscoveryBook {
         changes: &mut Vec<BookChange>,
     ) {
         if let Some(entry) = self.entries.remove(node_id) {
+            self.eviction.remove(*node_id, &entry);
+            if !self.static_candidates.contains_key(node_id) {
+                self.gateways.remove(node_id);
+            }
             self.unattribute(relay_of(entry.source, *node_id));
             changes.push(BookChange::Evicted {
                 node_id: *node_id,
@@ -3110,50 +3746,18 @@ impl ZakuraDiscoveryBook {
         }
     }
 
-    fn next_eviction_candidate(&self, now: u64) -> Option<NodeId> {
-        self.entries
-            .iter()
-            .filter(|(_, entry)| !entry.is_static && entry_is_expired(entry, now))
-            .min_by_key(|(node_id, entry)| {
-                (
-                    entry.record.body.expires_at_unix_secs,
-                    node_id_sort_key(node_id),
-                )
-            })
-            .map(|(node_id, _)| *node_id)
-            .or_else(|| {
-                self.entries
-                    .iter()
-                    .filter(|(_, entry)| {
-                        !entry.is_static
-                            && entry.last_success.is_none()
-                            && entry.failure_count >= HIGH_DIAL_FAILURE_COUNT
-                    })
-                    .max_by_key(|(node_id, entry)| {
-                        (
-                            entry.failure_count,
-                            Reverse(entry.last_seen),
-                            Reverse(node_id_sort_key(node_id)),
-                        )
-                    })
-                    .map(|(node_id, _)| *node_id)
-            })
-            .or_else(|| {
-                // Unconfirmed relayed records go first, so relays cannot
-                // evict the confirmed entries that peer samples disclose.
-                self.entries
-                    .iter()
-                    .filter(|(_, entry)| !entry.is_static)
-                    .min_by_key(|(node_id, entry)| {
-                        (
-                            entry.is_confirmed(),
-                            entry.last_success.unwrap_or(0),
-                            entry.last_seen,
-                            node_id_sort_key(node_id),
-                        )
-                    })
-                    .map(|(node_id, _)| *node_id)
-            })
+    /// Applies `update` to `node_id`'s entry, if the book has one, and keeps
+    /// the eviction index in step. Returns what `update` returned.
+    fn update_entry<R>(
+        &mut self,
+        node_id: &NodeId,
+        update: impl FnOnce(&mut ZakuraDiscoveryEntry) -> R,
+    ) -> Option<R> {
+        let entry = self.entries.get_mut(node_id)?;
+        self.eviction.remove(*node_id, entry);
+        let result = update(entry);
+        self.eviction.insert(*node_id, entry);
+        Some(result)
     }
 }
 
@@ -3194,8 +3798,21 @@ pub(crate) struct DialCandidateExclusions<'a> {
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum DiscoveryDirectAddrPolicy {
-    UntrustedPeer,
+    /// A record learned from a peer, checked against the book's scope.
+    UntrustedPeer(AddressScope),
     StaticConfigured,
+}
+
+/// Whether the book could dial a candidate now, before the caller's own
+/// exclusions.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum DialReadiness {
+    /// The candidate can never be dialed as it stands.
+    Unusable,
+    /// The candidate can be dialed once its backoff ends.
+    InBackoff,
+    /// The candidate can be dialed now.
+    Ready,
 }
 
 #[derive(Clone, Copy)]
@@ -3207,7 +3824,7 @@ enum DialCandidateRef<'a> {
 impl DialCandidateRef<'_> {
     fn node_id(&self) -> NodeId {
         match self {
-            Self::SignedRecord(entry) => entry.record.body.node_id,
+            Self::SignedRecord(entry) => entry.record.body.node_id(),
             Self::StaticConfigured(candidate) => candidate.node_id,
         }
     }
@@ -3240,10 +3857,63 @@ impl DialCandidateRef<'_> {
         }
     }
 
+    /// Whether the candidate advertises every `required_services` entry. A
+    /// static candidate has no signed list of services, so it only fits when
+    /// none are required.
+    fn advertises_all_services(&self, required_services: &[ZakuraServiceId]) -> bool {
+        match self {
+            Self::SignedRecord(entry) => advertises_all_services(&entry.record, required_services),
+            Self::StaticConfigured(_) => required_services.is_empty(),
+        }
+    }
+
+    /// Whether the candidate's record is unexpired at `now` and lists only
+    /// addresses discovery may dial in `scope`. A static candidate's addresses come from
+    /// the operator, so it is always usable.
+    fn is_usable(&self, now: u64, scope: AddressScope) -> bool {
+        match self {
+            Self::SignedRecord(entry) => {
+                !entry_is_expired(entry, now) && has_discovery_usable_direct_addrs(entry, scope)
+            }
+            Self::StaticConfigured(_) => true,
+        }
+    }
+
+    /// Whether the candidate is inside its ALPN, dial or short-lived-exchange
+    /// backoff at `now`.
+    fn in_backoff(&self, now: u64, (base, max): (Duration, Duration)) -> bool {
+        let (alpn_backoff_until, last_dial_attempt, last_short_lived_exchange) = match self {
+            Self::SignedRecord(entry) => (
+                entry.alpn_backoff_until,
+                entry.last_dial_attempt,
+                entry.last_short_lived_exchange,
+            ),
+            Self::StaticConfigured(candidate) => (
+                candidate.alpn_backoff_until,
+                candidate.last_dial_attempt,
+                candidate.last_short_lived_exchange,
+            ),
+        };
+        in_alpn_backoff(alpn_backoff_until, now)
+            || entry_metadata_in_dial_backoff(
+                last_dial_attempt,
+                self.failure_count(),
+                now,
+                base,
+                max,
+            )
+            || entry_metadata_in_short_lived_exchange_backoff(
+                last_short_lived_exchange,
+                now,
+                base,
+                max,
+            )
+    }
+
     fn into_candidate(self) -> ZakuraDiscoveryDialCandidate {
         match self {
             Self::SignedRecord(entry) => ZakuraDiscoveryDialCandidate {
-                node_id: entry.record.body.node_id,
+                node_id: entry.record.body.node_id(),
                 direct_addrs: confirmed_first(entry),
                 is_static: entry.is_static,
             },
@@ -3320,7 +3990,7 @@ fn import_metadata(
 ) -> DiscoveryEntryMetadata {
     let confirmed_addrs = if is_static {
         record.body.direct_addrs.clone()
-    } else if let Some(ip) = authenticated_ip.filter(|_| source == Some(record.body.node_id)) {
+    } else if let Some(ip) = authenticated_ip.filter(|_| source == Some(record.body.node_id())) {
         record
             .body
             .direct_addrs
@@ -3409,14 +4079,18 @@ fn update_existing_entry(
     let same_sequence = stored_orders && incoming_sequence == stored_sequence;
 
     let preserve_first_party_source = same_sequence
-        && entry.source == Some(entry.record.body.node_id)
-        && metadata.source != Some(entry.record.body.node_id);
+        && entry.source == Some(entry.record.body.node_id())
+        && metadata.source != Some(entry.record.body.node_id());
 
     if !preserve_first_party_source {
         entry.source = metadata.source;
     }
     entry.is_static |= metadata.is_static;
-    entry.last_seen = metadata.last_seen;
+    entry.last_seen = if same_sequence {
+        entry.last_seen.max(metadata.last_seen)
+    } else {
+        metadata.last_seen
+    };
 
     // Confirmation attaches to addresses, not to the node identity: a later
     // record keeps the confirmed addresses it still lists, and an import adds
@@ -3438,7 +4112,7 @@ fn update_existing_entry(
     (outcome, newly_confirmed)
 }
 
-fn current_unix_secs() -> u64 {
+pub(super) fn current_unix_secs() -> u64 {
     utc_now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
@@ -3456,10 +4130,15 @@ fn current_sequence_tick() -> u64 {
         .unwrap_or(0)
 }
 
-pub(super) fn normalize_direct_addrs(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+/// Keeps the addresses `scope` allows in this node's own record, sorted and
+/// without duplicates, up to the per-record limit.
+pub(super) fn normalize_direct_addrs(
+    addrs: Vec<SocketAddr>,
+    scope: AddressScope,
+) -> Vec<SocketAddr> {
     let mut addrs: Vec<_> = addrs
         .into_iter()
-        .filter(is_discovery_dialable_addr)
+        .filter(|addr| scope.allows(addr))
         .collect();
     addrs.sort_unstable();
     addrs.dedup();
@@ -3500,32 +4179,53 @@ pub(super) fn push_unique_service(services: &mut Vec<ZakuraServiceId>, service: 
     }
 }
 
+/// Returns the node IDs of the connected peers, skipping peer ids that aren't
+/// node IDs.
+///
+/// Runs on every discovery message, so it relies on the peer ids of
+/// authenticated connections carrying their already checked node IDs.
 fn connected_peer_node_ids(connected: &[ZakuraPeerId]) -> Vec<NodeId> {
-    connected
-        .iter()
-        .filter_map(|peer_id| {
-            let bytes: [u8; NODE_ID_BYTES] = peer_id.as_bytes().try_into().ok()?;
-            NodeId::from_bytes(&bytes).ok()
-        })
-        .collect()
+    connected.iter().filter_map(ZakuraPeerId::node_id).collect()
 }
 
-/// Returns how many discovery dials may start.
+fn discovery_ordinary_cap(max_connections: usize, connection_headroom: usize) -> usize {
+    max_connections.saturating_sub(connection_headroom)
+}
+
+/// Returns the ordinary outbound connections discovery dials up to: the
+/// transport's outbound reserve, 23 of the default 92, within the soft cap of
+/// [`discovery_dial_slot_limit`].
 ///
-/// Connected peers and in-flight dials both take slots under the soft cap,
-/// `max_connections - connection_headroom`. The headroom stays free for
-/// maintained peers. `connected_count` excludes peers that an in-flight dial
-/// already registered, so no connection counts twice.
+/// Each dial takes an inbound slot on the peer it reaches. Without the
+/// target, reachable nodes fill each other's slots up to the soft cap and
+/// leave only the few above it for nodes whose records carry no address,
+/// which can only dial.
+/// The target stays above the headroom, so at the connection budget floor a
+/// node that holds only its bootstrap peers, such as a seed holding every
+/// other seed, still has a discovery dial left (see `min_budgeted_connections`).
+fn discovery_outbound_target(max_connections: usize, connection_headroom: usize) -> usize {
+    let soft_cap = discovery_ordinary_cap(max_connections, connection_headroom);
+    let outbound_reserve =
+        max_connections - crate::zakura::transport::inbound_share(max_connections);
+    soft_cap.min(outbound_reserve.max(connection_headroom.saturating_add(1)))
+}
+
+/// Returns how many ordinary discovery dials may start.
+///
+/// Registered peers and in-flight dials outside the preferred set,
+/// `ordinary_occupied`, take slots under the soft cap,
+/// `max_connections - connection_headroom`. The headroom stays free
+/// for maintained peers. Preferred connections have their own allowance. Every in-flight
+/// dial, `in_flight_count`, counts against the concurrent-dial cap.
 pub(crate) fn discovery_dial_slot_limit(
-    connected_count: usize,
+    ordinary_occupied: usize,
     in_flight_count: usize,
     max_connections: usize,
     connection_headroom: usize,
     max_concurrent_dials: usize,
 ) -> usize {
-    let soft_cap = max_connections.saturating_sub(connection_headroom);
-    let available_connection_slots =
-        soft_cap.saturating_sub(connected_count.saturating_add(in_flight_count));
+    let soft_cap = discovery_ordinary_cap(max_connections, connection_headroom);
+    let available_connection_slots = soft_cap.saturating_sub(ordinary_occupied);
     let available_dial_slots = max_concurrent_dials.saturating_sub(in_flight_count);
     available_connection_slots.min(available_dial_slots)
 }
@@ -3542,14 +4242,51 @@ fn advertises_any_service(record: &ZakuraNodeRecord, wanted_services: &[ZakuraSe
         .any(|wanted| record.body.services.contains(wanted))
 }
 
+/// Which addresses the records this node learns from peers, and its own record,
+/// may carry.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub(super) enum AddressScope {
+    /// Only globally routable addresses. Every network except Regtest.
+    #[default]
+    Public,
+    /// Also loopback, RFC 1918 private and IPv6 unique-local addresses.
+    ///
+    /// Only Regtest, whose nodes share one host or a private network and
+    /// have no public addresses to exchange. Link-local targets such as
+    /// 169.254.169.254, and other special ranges, stay refused.
+    Local,
+}
+
+impl AddressScope {
+    /// Returns the scope for the network `network_id` names.
+    pub(super) fn for_network(network_id: ZakuraNetworkId) -> Self {
+        match network_id {
+            ZakuraNetworkId::Regtest => Self::Local,
+            ZakuraNetworkId::Mainnet | ZakuraNetworkId::Testnet | ZakuraNetworkId::Configured => {
+                Self::Public
+            }
+        }
+    }
+
+    /// Whether `addr` may appear in a record in this scope.
+    fn allows(self, addr: &SocketAddr) -> bool {
+        match self {
+            Self::Public => is_discovery_dialable_addr(addr),
+            Self::Local => is_discovery_dialable_addr(addr) || is_local_network_addr(addr),
+        }
+    }
+}
+
 /// Validates direct addresses for discovery-book storage.
 ///
-/// Untrusted peer/gossip records must only contain globally routable addresses, preserving the
-/// discovery security rule that gossiped records cannot inject loopback, link-local, multicast,
-/// broadcast, RFC 1918 private, RFC 6598 shared (CGNAT), or RFC 4193 unique-local targets. Static
-/// records are trusted-by-configuration bootstrap records, so they may use
-/// local addresses for regtest and single-host deployments, but still reject empty, unspecified, and
-/// port-0 targets that cannot be dialed as configured peers.
+/// Outside Regtest, untrusted peer/gossip records must only contain globally routable
+/// addresses, preserving the discovery security rule that gossiped records cannot inject
+/// loopback, link-local, multicast, broadcast, RFC 1918 private, RFC 6598 shared (CGNAT), or
+/// RFC 4193 unique-local targets. On Regtest they may also carry loopback, RFC 1918 private
+/// and unique-local addresses (see [`AddressScope`]). Static records are
+/// trusted-by-configuration bootstrap records, so they may use local addresses for regtest and
+/// single-host deployments, but still reject empty, unspecified, and port-0 targets that
+/// cannot be dialed as configured peers.
 fn validate_discovery_direct_addrs(
     record: &ZakuraNodeRecord,
     policy: DiscoveryDirectAddrPolicy,
@@ -3560,7 +4297,7 @@ fn validate_discovery_direct_addrs(
 
     for addr in &record.body.direct_addrs {
         let is_valid = match policy {
-            DiscoveryDirectAddrPolicy::UntrustedPeer => is_discovery_dialable_addr(addr),
+            DiscoveryDirectAddrPolicy::UntrustedPeer(scope) => scope.allows(addr),
             DiscoveryDirectAddrPolicy::StaticConfigured => {
                 is_static_discovery_configured_addr_usable(addr)
             }
@@ -3573,27 +4310,28 @@ fn validate_discovery_direct_addrs(
     Ok(())
 }
 
-fn has_discovery_dialable_direct_addrs(record: &ZakuraNodeRecord) -> bool {
+fn has_discovery_dialable_direct_addrs(record: &ZakuraNodeRecord, scope: AddressScope) -> bool {
     !record.body.direct_addrs.is_empty()
         && record
             .body
             .direct_addrs
             .iter()
-            .all(is_discovery_dialable_addr)
+            .all(|addr| scope.allows(addr))
 }
 
-fn has_discovery_usable_direct_addrs(entry: &ZakuraDiscoveryEntry) -> bool {
+fn has_discovery_usable_direct_addrs(entry: &ZakuraDiscoveryEntry, scope: AddressScope) -> bool {
     !entry.record.body.direct_addrs.is_empty()
         && entry.record.body.direct_addrs.iter().all(|addr| {
             if entry.is_static {
                 is_static_discovery_configured_addr_usable(addr)
             } else {
-                is_discovery_dialable_addr(addr)
+                scope.allows(addr)
             }
         })
 }
 
-/// Returns true only for addresses that are safe to dial from untrusted discovery gossip.
+/// Returns true only for addresses that are safe to dial from untrusted discovery gossip
+/// outside Regtest (see [`AddressScope`]).
 ///
 /// A signed `ZakuraNodeRecord` proves control of the node key, not ownership of the advertised
 /// `direct_addrs`. To stop an authenticated discovery peer from steering the candidate dialer at
@@ -3634,6 +4372,18 @@ fn is_discovery_dialable_ipv4(ip: &Ipv4Addr) -> bool {
         && !is_ipv4_documentation(ip)
         && !is_ipv4_benchmarking(ip)
         && !is_ipv4_reserved(ip)
+}
+
+/// Returns true for a loopback, RFC 1918 private or IPv6 unique-local address
+/// with a port: the local addresses Regtest nodes exchange.
+fn is_local_network_addr(addr: &SocketAddr) -> bool {
+    // Only the IPv4-mapped form is unwrapped: 6to4, Teredo and NAT64
+    // addresses embed an IPv4 address but do not reach it locally.
+    addr.port() != 0
+        && match addr.ip().to_canonical() {
+            IpAddr::V4(ip) => ip.is_loopback() || ip.is_private(),
+            IpAddr::V6(ip) => ip.is_loopback() || is_ipv6_unique_local(&ip),
+        }
 }
 
 fn is_static_discovery_configured_addr_usable(addr: &SocketAddr) -> bool {
@@ -3713,21 +4463,6 @@ pub(super) fn entry_is_expired(entry: &ZakuraDiscoveryEntry, now: u64) -> bool {
     entry.record.body.expires_at_unix_secs < now
 }
 
-fn entry_in_dial_backoff(
-    entry: &ZakuraDiscoveryEntry,
-    now: u64,
-    dial_backoff_base: Duration,
-    dial_backoff_max: Duration,
-) -> bool {
-    entry_metadata_in_dial_backoff(
-        entry.last_dial_attempt,
-        entry.failure_count,
-        now,
-        dial_backoff_base,
-        dial_backoff_max,
-    )
-}
-
 fn entry_metadata_in_dial_backoff(
     last_dial_attempt: Option<u64>,
     failure_count: u32,
@@ -3748,20 +4483,6 @@ fn entry_metadata_in_dial_backoff(
 
 fn in_alpn_backoff(alpn_backoff_until: Option<u64>, now: u64) -> bool {
     alpn_backoff_until.is_some_and(|until| now < until)
-}
-
-fn entry_in_short_lived_exchange_backoff(
-    entry: &ZakuraDiscoveryEntry,
-    now: u64,
-    dial_backoff_base: Duration,
-    dial_backoff_max: Duration,
-) -> bool {
-    entry_metadata_in_short_lived_exchange_backoff(
-        entry.last_short_lived_exchange,
-        now,
-        dial_backoff_base,
-        dial_backoff_max,
-    )
 }
 
 fn entry_metadata_in_short_lived_exchange_backoff(
@@ -3788,6 +4509,27 @@ fn dial_backoff_secs(failure_count: u32, base_secs: u64, max_secs: u64) -> u64 {
 
 fn node_id_sort_key(node_id: &NodeId) -> [u8; NODE_ID_BYTES] {
     *node_id.as_bytes()
+}
+
+/// The order in which the book file keeps entries: the most recent
+/// successful dial first, then the most recent sighting.
+pub(super) fn persist_order(last_success: Option<u64>, last_seen: u64) -> impl Ord {
+    (Reverse(last_success), Reverse(last_seen))
+}
+
+/// The form of `entry` that the book file stores.
+fn persisted(entry: &ZakuraDiscoveryEntry) -> ZakuraDiscoveryPersistedEntry {
+    ZakuraDiscoveryPersistedEntry {
+        record: entry.record().clone(),
+        source: entry.source,
+        is_static: entry.is_static,
+        last_seen: entry.last_seen,
+        last_dial_attempt: entry.last_dial_attempt,
+        last_success: entry.last_success,
+        confirmed_addrs: entry.confirmed_addrs.clone(),
+        dialed_addrs: entry.dialed_addrs.clone(),
+        failure_count: entry.failure_count,
+    }
 }
 
 /// Check the record's network, chain, and protocol range against ours.
@@ -4119,7 +4861,9 @@ mod tests {
     use std::{net::IpAddr, time::Duration};
 
     use rand_10::{rngs::StdRng, SeedableRng};
-    use zakura_quic::NodeSecretKey;
+    use zakura_quic::{
+        CredentialKey, NodeCredential, NodeSecretKey, ED25519_KEY_TAG, ML_DSA_65_KEY_TAG,
+    };
 
     use super::*;
     use crate::zakura::{
@@ -4132,7 +4876,11 @@ mod tests {
 
     #[test]
     fn disclosure_key_uses_stable_keyed_hash_vectors() {
-        let requester = NodeSecretKey::from_bytes(&[0; 32]).public();
+        let requester = NodeId::from_bytes(&[
+            0x3b, 0x6a, 0x27, 0xbc, 0xce, 0xb6, 0xa4, 0x2d, 0x62, 0xa3, 0xa8, 0xd0, 0x2a, 0x6f,
+            0x0d, 0x73, 0x65, 0x32, 0x15, 0x77, 0x1d, 0xe2, 0x43, 0xa6, 0x3a, 0xc0, 0x48, 0xa1,
+            0x8b, 0x59, 0xda, 0x29,
+        ]);
         // Python hashlib.blake2b independently generated these eight-byte vectors.
         for (key, epoch, expected) in [
             (7, 123, 6_598_621_294_292_466_246),
@@ -4149,6 +4897,9 @@ mod tests {
             "DisclosureKey { .. }"
         );
     }
+
+    /// A key tag this release does not know.
+    const UNREADABLE_KEY_TAG: u16 = 0x7f00;
 
     fn secret_key() -> NodeSecretKey {
         NodeSecretKey::generate()
@@ -4172,7 +4923,7 @@ mod tests {
 
     fn body(secret_key: &NodeSecretKey) -> ZakuraNodeRecordBody {
         ZakuraNodeRecordBody {
-            node_id: secret_key.public(),
+            keys: secret_key.key_list().clone(),
             direct_addrs: vec![
                 SocketAddr::new(IpAddr::V4(Ipv4Addr::new(45, 33, 30, 10)), 8233),
                 SocketAddr::new(
@@ -4182,8 +4933,8 @@ mod tests {
             ],
             services: vec![
                 ZakuraServiceId::discovery(),
-                ZakuraServiceId::legacy_gossip(),
-                ZakuraServiceId::legacy_requests(),
+                ZakuraServiceId::header_sync(),
+                ZakuraServiceId::block_sync(),
             ],
             zakura_protocol_min: crate::zakura::ZAKURA_PROTOCOL_VERSION_CURRENT,
             zakura_protocol_max: crate::zakura::ZAKURA_PROTOCOL_VERSION_CURRENT,
@@ -4213,8 +4964,7 @@ mod tests {
             .expect("test record format version writes");
         write_record_body(&body, &mut bytes);
 
-        let signing_key = SigningKey::from(secret_key.to_bytes());
-        let signature = signing_key.sign(&bytes);
+        let signature = secret_key.sign(&bytes);
         ZakuraNodeRecord { body, signature }
     }
 
@@ -4274,7 +5024,7 @@ mod tests {
 
     fn candidate_for(record: &ZakuraNodeRecord, is_static: bool) -> ZakuraDiscoveryDialCandidate {
         ZakuraDiscoveryDialCandidate {
-            node_id: record.body.node_id,
+            node_id: record.body.node_id(),
             direct_addrs: record.body.direct_addrs.clone(),
             is_static,
         }
@@ -4308,7 +5058,7 @@ mod tests {
         authenticated_ip: Option<IpAddr>,
         now: u64,
     ) -> Result<ImportOutcome, DiscoveryBookError> {
-        let source = record.body.node_id;
+        let source = record.body.node_id();
         let context = DiscoveryRecordValidationContext {
             current_unix_secs: now,
             ..context()
@@ -4418,7 +5168,7 @@ mod tests {
     /// Imports `record` as its author's own `Hello` over a connection from the
     /// IP of the record's first address, which the import confirms.
     async fn import_hello_record(handle: &ZakuraDiscoveryHandle, record: ZakuraNodeRecord) {
-        let author = record.body.node_id;
+        let author = record.body.node_id();
         let authenticated_ip = record.body.direct_addrs.first().map(SocketAddr::ip);
         handle
             .import_connected_peer_record(record, author, authenticated_ip)
@@ -4648,8 +5398,8 @@ mod tests {
         let other = signed_record();
         let services = vec![ZakuraServiceId::discovery(), service(1)];
         let mut excluded = [
-            *record.body.node_id.as_bytes(),
-            *other.body.node_id.as_bytes(),
+            *record.body.node_id().as_bytes(),
+            *other.body.node_id().as_bytes(),
         ];
         excluded.sort_unstable();
         let header_envelope =
@@ -4840,6 +5590,21 @@ mod tests {
     }
 
     #[test]
+    fn signing_refuses_another_identity_with_the_same_ed25519_key() {
+        let signer = secret_key();
+        let mut record = body(&signer);
+        record.keys = NodeKeyList::from_entries([
+            (ED25519_KEY_TAG, *signer.public_key().as_bytes()),
+            (UNREADABLE_KEY_TAG, [0x55; 32]),
+        ])
+        .expect("the two entries have distinct increasing tags");
+        assert!(matches!(
+            ZakuraNodeRecord::sign(record, &signer),
+            Err(DiscoveryWireError::SigningKeyMismatch)
+        ));
+    }
+
+    #[test]
     fn signature_verifies_for_author_and_fails_after_mutation() {
         let record = signed_record();
         record.verify(&context()).expect("record verifies");
@@ -4885,22 +5650,22 @@ mod tests {
 
         let other_secret = secret_key();
         let mut mutated = record;
-        mutated.body.node_id = other_secret.public();
+        mutated.body.keys = other_secret.key_list().clone();
         assert!(matches!(
             mutated.verify(&context()),
             Err(DiscoveryRecordError::InvalidSignature)
         ));
     }
 
-    /// F-61: a node id with a torsion component signs a record that the
-    /// cofactored equation accepts, but TLS can never authenticate that node id.
+    /// F-61: a key with a torsion component signs a record that the
+    /// cofactored equation accepts, but TLS can never authenticate that key.
     #[test]
     fn record_from_mixed_order_node_id_is_rejected() {
         use curve25519_dalek::{
-            constants::ED25519_BASEPOINT_POINT, edwards::CompressedEdwardsY, Scalar,
+            constants::ED25519_BASEPOINT_POINT, edwards::CompressedEdwardsY,
+            traits::IsIdentity as _, Scalar,
         };
         use sha2::{Digest as _, Sha512};
-        use zakura_chain::primitives::ed25519::VerificationKey;
 
         /// A point of order 8.
         const ORDER_8: [u8; 32] = [
@@ -4923,15 +5688,22 @@ mod tests {
         let torsion = CompressedEdwardsY(ORDER_8)
             .decompress()
             .expect("the order-8 constant is a curve point");
-        let mixed_bytes = (a * ED25519_BASEPOINT_POINT + torsion)
-            .compress()
-            .to_bytes();
-        let mixed = NodeId::from_bytes(&mixed_bytes).expect("a mixed-order key parses");
+        let mixed_point = a * ED25519_BASEPOINT_POINT + torsion;
+        let mixed_bytes = mixed_point.compress().to_bytes();
+        let mixed =
+            zakura_quic::NodeKey::from_bytes(&mixed_bytes).expect("a mixed-order key parses");
 
         let honest =
             ZakuraNodeRecord::sign(body(&secret_key), &secret_key).expect("test record signs");
         let mut body = body(&secret_key);
-        body.node_id = mixed;
+        // The list also needs an ML-DSA-65 entry, or the record is
+        // unverifiable before any signature is checked. The Ed25519 check
+        // fails first, so the entry's value does not matter here.
+        body.keys = NodeKeyList::from_entries([
+            (ED25519_KEY_TAG, *mixed.as_bytes()),
+            (ML_DSA_65_KEY_TAG, [0x33; 32]),
+        ])
+        .expect("two entries in increasing tag order form a list");
         let message = body
             .encode_for_signature()
             .expect("test record body encodes");
@@ -4946,16 +5718,19 @@ mod tests {
             .chain_update(&message)
             .finalize()
             .into();
-        let s = r + Scalar::from_bytes_mod_order_wide(&challenge) * a;
-        let mut signature_bytes = [0u8; 64];
-        signature_bytes[..32].copy_from_slice(&r_point);
-        signature_bytes[32..].copy_from_slice(s.as_bytes());
-        let signature = Signature::from_bytes(&signature_bytes);
+        let k = Scalar::from_bytes_mod_order_wide(&challenge);
+        let s = r + k * a;
+        let mut signature = [0u8; 64];
+        signature[..32].copy_from_slice(&r_point);
+        signature[32..].copy_from_slice(s.as_bytes());
 
-        VerificationKey::try_from(mixed_bytes)
-            .expect("a mixed-order key is a valid cofactored verification key")
-            .verify(&signature, &message)
-            .expect("the cofactored equation accepts the mixed-order signature");
+        // The cofactored equation [8](sB - R - kA') = 0 accepts it.
+        assert!(
+            (s * ED25519_BASEPOINT_POINT - r * ED25519_BASEPOINT_POINT - k * mixed_point)
+                .mul_by_cofactor()
+                .is_identity(),
+            "the cofactored equation accepts the mixed-order signature"
+        );
 
         let record = ZakuraNodeRecord { body, signature };
         assert!(matches!(
@@ -4963,7 +5738,7 @@ mod tests {
             Err(DiscoveryRecordError::InvalidSignature)
         ));
 
-        // Control: the same secret key signs a record for its honest node id,
+        // Control: the same secret key signs a record for its honest key,
         // and that record verifies.
         assert!(honest.verify(&context()).is_ok());
     }
@@ -5443,7 +6218,7 @@ mod tests {
     #[test]
     fn decode_rejects_malformed_record_body_counts_before_allocation() {
         fn hello_with_body(mut body_bytes: Vec<u8>, record: &ZakuraNodeRecord) -> Vec<u8> {
-            body_bytes.resize(super::super::wire::RECORD_BODY_FIXED_BYTES, 0);
+            body_bytes.resize(super::super::wire::RECORD_BODY_MIN_BYTES, 0);
             let mut encoded = vec![MSG_DISCOVERY_HELLO];
             encoded
                 .write_u32::<LittleEndian>(
@@ -5451,15 +6226,13 @@ mod tests {
                 )
                 .unwrap();
             encoded.write_all(&body_bytes).unwrap();
-            encoded.write_all(&record.signature.to_bytes()).unwrap();
+            encoded.write_all(&record.signature).unwrap();
             encoded
         }
 
         let record = signed_record();
         let mut body_bytes = Vec::new();
-        body_bytes
-            .write_all(record.body.node_id.as_bytes())
-            .unwrap();
+        body_bytes.write_all(&record.body.keys.encode()).unwrap();
         body_bytes
             .write_u16::<LittleEndian>(
                 u16::try_from(MAX_DIRECT_ADDRS_PER_RECORD + 1)
@@ -5472,9 +6245,7 @@ mod tests {
         ));
 
         let mut body_bytes = Vec::new();
-        body_bytes
-            .write_all(record.body.node_id.as_bytes())
-            .unwrap();
+        body_bytes.write_all(&record.body.keys.encode()).unwrap();
         body_bytes.write_u16::<LittleEndian>(0).unwrap();
         body_bytes
             .write_u16::<LittleEndian>(
@@ -5533,7 +6304,7 @@ mod tests {
         let signing_secret = secret_key();
         record = ZakuraNodeRecord::sign(
             ZakuraNodeRecordBody {
-                node_id: signing_secret.public(),
+                keys: signing_secret.key_list().clone(),
                 ..record.body
             },
             &signing_secret,
@@ -5605,6 +6376,146 @@ mod tests {
         ));
     }
 
+    /// The body cap holds the largest fields, the ML-DSA-65 key and
+    /// signature every record carries, and 2,627 bytes of extensions this
+    /// release does not know. A record that uses all of it is exactly as
+    /// long as a record may be. The node verifies both signatures over the
+    /// unknown extensions, relays the record byte for byte, serves it from
+    /// the book and restores it from the book file. One byte more is
+    /// refused.
+    #[test]
+    fn a_key_and_signature_fit_beside_the_largest_fields() {
+        use super::super::book_file::DiscoveryBookFile;
+
+        // The longest key list: the signer's two keys and 30 entries this
+        // release cannot read, each a key given as its fingerprint.
+        let signer = secret_key();
+        let own = |tag| {
+            let key = signer.credential().key(tag).unwrap().to_vec();
+            (tag, CredentialKey::Full(key))
+        };
+        let unreadable = (0..30u8).map(|index| {
+            let fingerprint = CredentialKey::Fingerprint([index; 32]);
+            (UNREADABLE_KEY_TAG + u16::from(index), fingerprint)
+        });
+        let credential = NodeCredential::from_entries(
+            [own(ED25519_KEY_TAG), own(ML_DSA_65_KEY_TAG)]
+                .into_iter()
+                .chain(unreadable),
+        )
+        .expect("32 entries in increasing tag order are a valid credential");
+        assert_eq!(
+            credential.key_list().encoded_len(),
+            zakura_quic::MAX_NODE_KEY_LIST_BYTES
+        );
+        let signer = signer
+            .with_credential(credential)
+            .expect("the credential holds the signer's own keys");
+
+        let mut body = body(&signer);
+        body.direct_addrs = (1..=MAX_DIRECT_ADDRS_PER_RECORD)
+            .map(|index| {
+                let host = u16::try_from(index).expect("a record holds a few addresses");
+                SocketAddr::new(
+                    IpAddr::V6(Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, host)),
+                    8233,
+                )
+            })
+            .collect();
+        body.services = (0..MAX_SERVICES_PER_RECORD)
+            .map(|index| {
+                ZakuraServiceId::new(format!("zakura.test.{index:017}.v1"))
+                    .expect("a 32-byte service id is valid")
+            })
+            .collect();
+        let mut fields = Vec::new();
+        write_record_body(&body, &mut fields);
+        assert_eq!(fields.len(), MAX_NODE_RECORD_FIELDS_BYTES);
+
+        // The room is sized for an SLH-DSA-128s key and signature, and an
+        // ML-DSA-87 pair needs less. FIPS 204 and 205 give the lengths,
+        // restated here so the test does not take them from the constants
+        // it checks.
+        const { assert!(4 + 32 + 4 + 7_856 == RECORD_SIGNATURE_EXTENSION_BYTES) };
+        const { assert!(4 + 2_592 + 4 + 4_627 <= RECORD_SIGNATURE_EXTENSION_BYTES) };
+        // The ML-DSA-65 key and signature take 5,269 bytes of it, so two
+        // extensions this release does not know, types 0x7002 and 0x7003,
+        // fill the other 2,627.
+        let unknown_extension = |value_len: usize| {
+            let mut extension = 0x7002u16.to_le_bytes().to_vec();
+            extension.extend_from_slice(&32u16.to_le_bytes());
+            extension.extend_from_slice(&[0xbc; 32]);
+            extension.extend_from_slice(&0x7003u16.to_le_bytes());
+            extension.extend_from_slice(&u16::try_from(value_len).unwrap().to_le_bytes());
+            extension.resize(extension.len() + value_len, 0xcd);
+            extension
+        };
+        let unknown = unknown_extension(2_587);
+        assert_eq!(
+            unknown.len() + 4 + 1_952 + 4 + 3_309,
+            RECORD_SIGNATURE_EXTENSION_BYTES
+        );
+
+        let mut too_long = body.clone();
+        too_long.extensions = unknown_extension(2_588);
+        assert!(matches!(
+            ZakuraNodeRecord::sign(too_long, &signer),
+            Err(DiscoveryWireError::OversizedPayload { .. })
+        ));
+
+        body.extensions = unknown.clone();
+        let record = ZakuraNodeRecord::sign(body, &signer).expect("the largest record signs");
+        assert_eq!(record_len(&record), MAX_NODE_RECORD_BYTES);
+        record
+            .verify(&context())
+            .expect("both signatures cover the unknown extensions");
+        let extension = record.body.extensions.clone();
+        assert!(extension.starts_with(&unknown));
+        assert_eq!(extension.len(), RECORD_SIGNATURE_EXTENSION_BYTES);
+
+        let encoded = DiscoveryMessage::Hello {
+            record: record.clone(),
+        }
+        .encode()
+        .expect("the largest record encodes");
+        let DiscoveryMessage::Hello { record: relayed } =
+            DiscoveryMessage::decode(&encoded).expect("the largest record decodes")
+        else {
+            panic!("expected a hello message");
+        };
+        assert_eq!(relayed.body.extensions, extension);
+        assert_eq!(
+            DiscoveryMessage::Hello { record: relayed }
+                .encode()
+                .expect("the relayed record encodes"),
+            encoded,
+            "a relayed record is byte-identical"
+        );
+
+        let node_id = record.body.node_id();
+        let mut book = ZakuraDiscoveryBook::default();
+        import_confirmed_record(&mut book, record.clone()).expect("the largest record imports");
+        assert_eq!(
+            book.sample_peers(1, &[], &[], NOW, test_requester()),
+            std::slice::from_ref(&record),
+            "a `Peers` answer serves the stored record unchanged"
+        );
+        book.mark_dial_success(&node_id, None, NOW);
+        let dir = tempfile::tempdir().unwrap();
+        let file = DiscoveryBookFile::new(dir.path().join("book"));
+        file.store(book.persisted_entries(), NOW).unwrap();
+        let mut reloaded = ZakuraDiscoveryBook::default();
+        let outcome = reloaded.import_persisted_entries(file.load(), NOW, &context());
+        assert_eq!((outcome.added, outcome.rejected), (1, 0));
+        assert_eq!(
+            reloaded
+                .get(&node_id)
+                .expect("the saved record reloads")
+                .record(),
+            &record
+        );
+    }
+
     /// A record body this release cannot decode fails the whole `Peers`
     /// message. New record contents go only in the extension area, so a
     /// conformant relay never sends such a body.
@@ -5616,7 +6527,7 @@ mod tests {
             out.write_u32::<LittleEndian>(u32::try_from(body.len()).unwrap())
                 .unwrap();
             out.write_all(&body).unwrap();
-            out.write_all(&record.signature.to_bytes()).unwrap();
+            out.write_all(&record.signature).unwrap();
         }
 
         let first = signed_record_with(1, service(1), test_addr(1));
@@ -5634,7 +6545,7 @@ mod tests {
         let unknown_family = signed_record_with(3, service(3), test_addr(3));
         let mut unknown_body = Vec::new();
         write_record_body(&unknown_family.body, &mut unknown_body);
-        let family_offset = NODE_ID_BYTES + 2;
+        let family_offset = unknown_family.body.keys.encoded_len() + 2;
         assert_eq!(unknown_body[family_offset], 4);
         unknown_body[family_offset] = 9;
 
@@ -5645,9 +6556,7 @@ mod tests {
             .write_u32::<LittleEndian>(u32::try_from(unknown_body.len()).unwrap())
             .unwrap();
         encoded.write_all(&unknown_body).unwrap();
-        encoded
-            .write_all(&unknown_family.signature.to_bytes())
-            .unwrap();
+        encoded.write_all(&unknown_family.signature).unwrap();
         assert!(matches!(
             DiscoveryMessage::decode(&encoded),
             Err(WireError::OutOfRange("address family"))
@@ -5684,7 +6593,16 @@ mod tests {
             body.direct_addrs = vec![test_addr(index)];
             let mut body_bytes = Vec::new();
             write_record_body(&body, &mut body_bytes);
-            body.extensions = vec![index; MAX_NODE_RECORD_BODY_BYTES - body_bytes.len()];
+            // One unknown TLV fills what the key and signature leave.
+            let room = MAX_NODE_RECORD_BODY_BYTES
+                - body_bytes.len()
+                - RECORD_ML_DSA_65_EXTENSION_BYTES
+                - RECORD_EXTENSION_HEADER_BYTES;
+            body.extensions = 0x7001u16.to_le_bytes().to_vec();
+            body.extensions
+                .extend_from_slice(&u16::try_from(room).unwrap().to_le_bytes());
+            body.extensions
+                .resize(RECORD_EXTENSION_HEADER_BYTES + room, index);
             let record = ZakuraNodeRecord::sign(body, &secret_key).expect("record signs");
             assert_eq!(record_len(&record), MAX_NODE_RECORD_BYTES);
             import_confirmed_record(&mut book, record).expect("first-party record imports");
@@ -5698,10 +6616,55 @@ mod tests {
             test_requester(),
         );
         assert_eq!(sample.len(), MAX_DISCOVERY_RECORDS_PER_RESPONSE);
-        let encoded = DiscoveryMessage::Peers { records: sample }
-            .encode()
-            .expect("the sample fits one Peers message");
+        let encoded = DiscoveryMessage::Peers {
+            records: sample.clone(),
+        }
+        .encode()
+        .expect("the sample fits one Peers message");
         assert_eq!(encoded.len() - 1, super::super::wire::PEERS_MAX_BYTES);
+
+        // Seven maximum-sized records fit within the outgoing byte budget.
+        use super::super::wire::{records_within, served_peers_cap, SERVED_PEERS_MAX_BYTES};
+        assert_eq!(SERVED_PEERS_MAX_BYTES, 67_562);
+        let cap = served_peers_cap(32);
+        assert_eq!(cap.bytes, 67_562);
+        let served = records_within(sample.clone(), cap.bytes);
+        assert_eq!(served, sample[..7], "seven of the largest records fit");
+        let encoded = DiscoveryMessage::Peers { records: served }
+            .encode()
+            .expect("the served answer encodes");
+        assert_eq!(encoded.len() - 1, 2 + 7 * MAX_NODE_RECORD_BYTES);
+        // A request for one record is owed one, and no cap leaves room for
+        // a record that doesn't fit.
+        assert_eq!(served_peers_cap(1).bytes, 2 + MAX_NODE_RECORD_BYTES as u64);
+        assert_eq!(
+            records_within(sample.clone(), served_peers_cap(1).bytes).len(),
+            1
+        );
+        assert!(records_within(sample, 2 + MAX_NODE_RECORD_BYTES as u64 - 1).is_empty());
+    }
+
+    /// Every record carries an ML-DSA-65 key and signature, so a full
+    /// sample of records with no other extension is past the served cap,
+    /// and an answer carries the first twelve.
+    #[test]
+    fn a_full_sample_of_signed_records_is_served_twelve_at_a_time() {
+        use super::super::wire::{records_within, served_peers_cap, SERVED_PEERS_MAX_BYTES};
+
+        let records: Vec<_> = (1..=32u8)
+            .map(|index| signed_record_with(1, service(1), test_addr(index)))
+            .collect();
+        let record_bytes = record_len(&records[0]);
+        assert_eq!((SERVED_PEERS_MAX_BYTES - 2) / record_bytes, 12);
+        assert_eq!(
+            records_within(records.clone(), served_peers_cap(32).bytes),
+            records[..12]
+        );
+        // Without the key and signature all 32 fit, as they did before
+        // records were signed with ML-DSA-65.
+        assert!(
+            2 + 32 * (record_bytes - RECORD_ML_DSA_65_EXTENSION_BYTES) <= SERVED_PEERS_MAX_BYTES
+        );
     }
 
     #[test]
@@ -5745,12 +6708,48 @@ mod tests {
         .expect("the local exclusion list encodes");
     }
 
+    /// Only connected peers whose ids are node IDs join the exclusion list,
+    /// whether the id kept its node ID from the connection or is plain
+    /// bytes. Short legacy ids are skipped.
+    #[tokio::test]
+    async fn peer_sample_exclusions_skip_connected_ids_that_are_not_node_ids() {
+        let from_connection = secret_key().public();
+        let from_bytes = secret_key().public();
+        let connected = vec![
+            ZakuraPeerId::from_node_id(from_connection),
+            peer_id_for(from_bytes),
+            ZakuraPeerId::new(vec![1, 2, 3]).expect("a short legacy id is a valid peer id"),
+        ];
+        let local = secret_key();
+        let local_node_id = local.public();
+        let (_connected_tx, connected_rx) = watch::channel(connected);
+        let handle = discovery_handle_at(
+            local_config_with(
+                local,
+                vec![test_addr(200)],
+                vec![ZakuraServiceId::discovery()],
+            ),
+            ZakuraDiscoveryConfig::default(),
+            connected_rx,
+            NOW,
+        );
+
+        // The local node always excludes itself as well.
+        let mut expected = vec![
+            *local_node_id.as_bytes(),
+            *from_connection.as_bytes(),
+            *from_bytes.as_bytes(),
+        ];
+        expected.sort_unstable();
+        assert_eq!(handle.peer_sample_exclusions().await, expected);
+    }
+
     #[test]
     fn discovery_book_imports_valid_record() {
         let mut book = ZakuraDiscoveryBook::default();
         let source = secret_key().public();
         let record = signed_record();
-        let node_id = record.body.node_id;
+        let node_id = record.body.node_id();
 
         assert_eq!(
             book.import_record(record.clone(), Some(source), NOW, &context())
@@ -5996,7 +6995,7 @@ mod tests {
                 8233,
             )],
         );
-        let target_id = public_target.body.node_id;
+        let target_id = public_target.body.node_id();
 
         assert_eq!(
             book.import_record(public_target.clone(), Some(gossip_source), NOW, &context())
@@ -6073,7 +7072,7 @@ mod tests {
         let mut book = ZakuraDiscoveryBook::default();
         let loopback_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8233);
         let record = signed_record_with_addrs(1, service(1), vec![loopback_addr]);
-        let node_id = record.body.node_id;
+        let node_id = record.body.node_id();
 
         assert_eq!(
             book.import_static_record(record.clone(), NOW, &context())
@@ -6099,6 +7098,131 @@ mod tests {
             Err(DiscoveryBookError::NonDialableDirectAddress { addr }) if addr == loopback_addr
         ));
         assert!(book.is_empty());
+    }
+
+    #[test]
+    fn only_regtest_records_may_carry_local_addresses() {
+        assert_eq!(
+            AddressScope::for_network(ZakuraNetworkId::Regtest),
+            AddressScope::Local
+        );
+        for network_id in [
+            ZakuraNetworkId::Mainnet,
+            ZakuraNetworkId::Testnet,
+            ZakuraNetworkId::Configured,
+        ] {
+            assert_eq!(AddressScope::for_network(network_id), AddressScope::Public);
+        }
+    }
+
+    #[test]
+    fn discovery_book_peer_import_accepts_local_addresses_on_regtest() {
+        let mut book = ZakuraDiscoveryBook::default().with_address_scope(AddressScope::Local);
+        let record = signed_record_with_addrs(
+            1,
+            service(1),
+            vec![
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8233),
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7)), 8233),
+            ],
+        );
+
+        assert_eq!(
+            book.import_record(record.clone(), Some(secret_key().public()), NOW, &context())
+                .expect("a Regtest book stores gossiped local addresses"),
+            ImportOutcome::Added
+        );
+        assert_eq!(
+            book.dial_candidates(
+                10,
+                &[service(1)],
+                &[],
+                DialCandidateExclusions {
+                    connected_node_ids: &[],
+                    in_flight_node_ids: &[],
+                },
+                NOW,
+                (
+                    DEFAULT_DISCOVERY_DIAL_BACKOFF_BASE,
+                    DEFAULT_DISCOVERY_DIAL_BACKOFF_MAX,
+                ),
+                &mut StdRng::seed_from_u64(7),
+            ),
+            vec![candidate_for(&record, false)],
+            "a Regtest book dials gossiped local addresses"
+        );
+    }
+
+    #[test]
+    fn discovery_book_peer_import_on_regtest_accepts_every_local_range() {
+        for addr in [
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(172, 16, 3, 4)), 8233),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2)), 8233),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 8233),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0xfd12, 0, 0, 0, 0, 0, 0, 1)), 8233),
+            SocketAddr::new(IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()), 8233),
+        ] {
+            let mut book = ZakuraDiscoveryBook::default().with_address_scope(AddressScope::Local);
+            let record = signed_record_with_addrs(1, service(1), vec![addr]);
+
+            assert!(
+                matches!(
+                    book.import_record(record, Some(secret_key().public()), NOW, &context()),
+                    Ok(ImportOutcome::Added)
+                ),
+                "{addr}"
+            );
+        }
+    }
+
+    /// Peer exchange on Regtest works only if a node passes on the local
+    /// records it has confirmed.
+    #[test]
+    fn a_regtest_book_shares_a_confirmed_loopback_record() {
+        let mut book = ZakuraDiscoveryBook::default().with_address_scope(AddressScope::Local);
+        let record = signed_record_with_addrs(
+            1,
+            service(1),
+            vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8233)],
+        );
+
+        import_hello(&mut book, record.clone(), NOW).expect("a Regtest book stores the hello");
+
+        assert_eq!(
+            book.sample_peers(10, &[], &[], NOW, test_requester()),
+            vec![record]
+        );
+    }
+
+    #[test]
+    fn discovery_book_peer_import_on_regtest_still_rejects_undialable_addresses() {
+        for addr in [
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8233),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 8233),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1)), 8233),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1)), 8233),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), 8233),
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            // Link-local, such as a cloud metadata address.
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)), 80),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)), 8233),
+            // RFC 6598 shared address space.
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)), 8233),
+            // Deprecated site-local, and 6to4 wrapping a private address.
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 1)), 8233),
+            SocketAddr::new(
+                IpAddr::V6(Ipv6Addr::new(0x2002, 0x0a00, 0x0001, 0, 0, 0, 0, 0)),
+                8233,
+            ),
+        ] {
+            let mut book = ZakuraDiscoveryBook::default().with_address_scope(AddressScope::Local);
+            let record = signed_record_with_addrs(1, service(1), vec![addr]);
+
+            assert!(matches!(
+                book.import_record(record, Some(secret_key().public()), NOW, &context()),
+                Err(DiscoveryBookError::NonDialableDirectAddress { addr: rejected }) if rejected == addr
+            ));
+        }
     }
 
     #[test]
@@ -6199,7 +7323,7 @@ mod tests {
         let newer = record_with_secret(&secret, 10, service(1));
         let older = record_with_secret(&secret, 9, service(2));
         let equal = record_with_secret(&secret, 10, service(3));
-        let node_id = newer.body.node_id;
+        let node_id = newer.body.node_id();
 
         assert_eq!(
             book.import_record(newer.clone(), None, NOW, &context())
@@ -6249,7 +7373,7 @@ mod tests {
             ..context()
         };
         let expired = ZakuraNodeRecord::sign(expired_body, &expired_secret).expect("record signs");
-        let expired_id = expired.body.node_id;
+        let expired_id = expired.body.node_id();
         book.import_record(
             expired,
             None,
@@ -6259,14 +7383,14 @@ mod tests {
         .expect("expired-later record imports before eviction time");
 
         let failed = signed_record_with(2, service(2), test_addr(2));
-        let failed_id = failed.body.node_id;
+        let failed_id = failed.body.node_id();
         book.import_record(failed, None, NOW, &context()).unwrap();
         for _ in 0..HIGH_DIAL_FAILURE_COUNT {
             book.mark_dial_failure(&failed_id, NOW);
         }
 
         let survivor = signed_record_with(3, service(3), test_addr(3));
-        let survivor_id = survivor.body.node_id;
+        let survivor_id = survivor.body.node_id();
         book.import_record(survivor, None, NOW, &context()).unwrap();
 
         assert!(book.get(&expired_id).is_none());
@@ -6274,7 +7398,7 @@ mod tests {
         assert!(book.get(&survivor_id).is_some());
 
         let replacement = signed_record_with(4, service(4), test_addr(4));
-        let replacement_id = replacement.body.node_id;
+        let replacement_id = replacement.body.node_id();
         book.import_record(replacement, None, NOW, &context())
             .unwrap();
 
@@ -6288,7 +7412,7 @@ mod tests {
     fn discovery_book_static_entries_survive_eviction_storm() {
         let mut book = small_book(1);
         let static_record = signed_record_with(1, service(1), test_addr(1));
-        let static_id = static_record.body.node_id;
+        let static_id = static_record.body.node_id();
         book.import_static_record(static_record, NOW, &context())
             .expect("static record imports");
 
@@ -6320,9 +7444,9 @@ mod tests {
         let older_success = signed_record_with(1, service(1), test_addr(1));
         let recent_success = signed_record_with(2, service(2), test_addr(2));
         let replacement = signed_record_with(3, service(3), test_addr(3));
-        let older_success_id = older_success.body.node_id;
-        let recent_success_id = recent_success.body.node_id;
-        let replacement_id = replacement.body.node_id;
+        let older_success_id = older_success.body.node_id();
+        let recent_success_id = recent_success.body.node_id();
+        let replacement_id = replacement.body.node_id();
 
         let persisted = [older_success, recent_success, replacement]
             .into_iter()
@@ -6348,6 +7472,260 @@ mod tests {
         assert!(book.get(&recent_success_id).is_some());
         assert!(book.get(&replacement_id).is_some());
         assert_eq!(book.discovered_len(), 2);
+    }
+
+    /// One fixture entry: its record's key seed and expiry, and its dial
+    /// metadata.
+    struct EvictionFixture {
+        seed: u8,
+        expires_at: u64,
+        last_seen: u64,
+        last_success: Option<u64>,
+        failure_count: u32,
+        confirmed: bool,
+        is_static: bool,
+    }
+
+    impl EvictionFixture {
+        fn new(seed: u8, last_seen: u64) -> Self {
+            Self {
+                seed,
+                expires_at: NOW + 3_600,
+                last_seen,
+                last_success: None,
+                failure_count: 0,
+                confirmed: false,
+                is_static: false,
+            }
+        }
+
+        fn record(&self, sequence: u64, expires_at: u64) -> ZakuraNodeRecord {
+            let secret = NodeSecretKey::from_bytes(&[self.seed; 32]);
+            let mut body = body(&secret);
+            body.sequence = sequence;
+            body.direct_addrs = vec![test_addr(self.seed)];
+            body.services = vec![service(self.seed.into())];
+            body.expires_at_unix_secs = expires_at;
+            ZakuraNodeRecord::sign(body, &secret).expect("test record signs")
+        }
+
+        fn node_id(&self) -> NodeId {
+            NodeSecretKey::from_bytes(&[self.seed; 32]).public()
+        }
+
+        fn persisted(&self) -> ZakuraDiscoveryPersistedEntry {
+            ZakuraDiscoveryPersistedEntry {
+                record: self.record(1, self.expires_at),
+                source: None,
+                is_static: self.is_static,
+                last_seen: self.last_seen,
+                last_dial_attempt: None,
+                last_success: self.last_success,
+                confirmed_addrs: if self.confirmed {
+                    vec![test_addr(self.seed)]
+                } else {
+                    Vec::new()
+                },
+                dialed_addrs: Vec::new(),
+                failure_count: self.failure_count,
+            }
+        }
+    }
+
+    /// Returns `a` and `b` lowest node ID first, the tie order of every
+    /// eviction rule.
+    fn by_node_id(a: NodeId, b: NodeId) -> [NodeId; 2] {
+        if node_id_sort_key(&a) < node_id_sort_key(&b) {
+            [a, b]
+        } else {
+            [b, a]
+        }
+    }
+
+    /// Pins the eviction order on a literal book: expired records first,
+    /// earliest expiry first; then never-successful records with at least
+    /// `HIGH_DIAL_FAILURE_COUNT` failures, most failures and then least
+    /// recently seen first; then the rest, unconfirmed before confirmed,
+    /// least recently successful and then least recently seen first. Ties go
+    /// to the lowest node ID, and static entries stay. Dial outcomes and a
+    /// newer record move entries between those groups.
+    #[test]
+    fn discovery_book_eviction_order_matches_fixture() {
+        let expiring = |seed, expires_at| EvictionFixture {
+            expires_at,
+            ..EvictionFixture::new(seed, NOW - 1)
+        };
+        let failing = |seed, failure_count, last_seen| EvictionFixture {
+            failure_count,
+            ..EvictionFixture::new(seed, last_seen)
+        };
+        let fixture = [
+            expiring(1, NOW + 20),
+            expiring(2, NOW + 10),
+            expiring(3, NOW + 20),
+            failing(4, 7, NOW),
+            failing(5, 5, NOW - 50),
+            // A success below takes it out of the failing group.
+            failing(6, 5, NOW - 10),
+            EvictionFixture {
+                last_success: Some(NOW - 5),
+                ..failing(7, 5, NOW - 60)
+            },
+            // Three failures below put it in the failing group.
+            EvictionFixture::new(8, NOW - 30),
+            EvictionFixture {
+                confirmed: true,
+                ..EvictionFixture::new(9, NOW - 90)
+            },
+            EvictionFixture {
+                is_static: true,
+                ..EvictionFixture::new(10, NOW - 100)
+            },
+            // A newer record below takes it out of the expired group.
+            expiring(11, NOW + 20),
+            EvictionFixture::new(12, NOW - 40),
+            EvictionFixture::new(13, NOW - 40),
+            failing(14, 5, NOW - 50),
+        ];
+        let id = |seed: u8| fixture[usize::from(seed) - 1].node_id();
+        let mut book = ZakuraDiscoveryBook::default();
+        let outcome = book.import_persisted_entries(
+            fixture.iter().map(|entry| entry.persisted()),
+            NOW,
+            &context(),
+        );
+        assert_eq!(outcome.added, fixture.len());
+        book.mark_dial_success(&id(6), Some(test_addr(6)), NOW + 1);
+        for _ in 0..HIGH_DIAL_FAILURE_COUNT {
+            book.mark_dial_failure(&id(8), NOW + 1);
+        }
+        assert_eq!(
+            book.import_record(
+                fixture[10].record(2, NOW + 3_600),
+                None,
+                NOW + 2,
+                &context()
+            )
+            .expect("the newer record imports"),
+            ImportOutcome::Updated
+        );
+
+        book.limits.max_records = 0;
+        let mut changes = Vec::new();
+        book.evict_to_limits(NOW + 100, &mut changes);
+        let evicted: Vec<NodeId> = changes
+            .iter()
+            .map(|change| match change {
+                BookChange::Evicted {
+                    node_id,
+                    cause: EvictionCause::BookLimit,
+                    ..
+                } => *node_id,
+                other => panic!("expected only book-limit evictions, got {other:?}"),
+            })
+            .collect();
+
+        let mut expected = vec![id(2)];
+        expected.extend(by_node_id(id(1), id(3)));
+        expected.push(id(4));
+        expected.extend(by_node_id(id(5), id(14)));
+        expected.push(id(8));
+        expected.extend(by_node_id(id(12), id(13)));
+        expected.extend([id(11), id(7), id(9), id(6)]);
+        assert_eq!(evicted, expected);
+        assert_eq!(book.discovered_len(), 0);
+        assert!(book
+            .get(&id(10))
+            .is_some_and(ZakuraDiscoveryEntry::is_static));
+    }
+
+    /// disco-24 `book-work-per-answer`: the record count and the next
+    /// eviction victim read a number of index keys that doesn't grow with the
+    /// book. Each eviction group reads one key, so an answer reads at most
+    /// three, at 1,000 records and at 10,000 alike.
+    ///
+    /// The book keeps its index equal to one built from its entries (see
+    /// `assert_invariants`), so this builds the index from entries directly.
+    /// Each entry clones one of two verified records: record verification
+    /// dominates the cost of a 10,000-record book in a debug build.
+    #[test]
+    fn book_answers_read_no_more_keys_as_the_book_grows() {
+        /// Returns how many group heads the eviction answer at `now` read, and
+        /// the answer.
+        fn answer(index: &EvictionIndex, now: u64) -> (usize, Option<NodeId>) {
+            let heads: Vec<_> = index.group_heads(now).collect();
+            let read = heads
+                .iter()
+                .position(Option::is_some)
+                .map_or(heads.len(), |head| head + 1);
+            let candidate = index.candidate(now);
+            assert_eq!(candidate, heads.into_iter().flatten().next());
+            (read, candidate)
+        }
+
+        let template = |expires_at| {
+            let secret = secret_key();
+            let mut body = body(&secret);
+            body.expires_at_unix_secs = expires_at;
+            let record = ZakuraNodeRecord::sign(body, &secret).expect("test record signs");
+            let node_id = record.body.node_id();
+            let mut book = ZakuraDiscoveryBook::default();
+            book.import_record(record, None, NOW, &context())
+                .expect("the template record imports");
+            book.entries
+                .remove(&node_id)
+                .expect("the book holds the template entry")
+        };
+        let early = template(NOW + 10);
+        let late = template(NOW + 3_600);
+
+        let mut reads = Vec::new();
+        for size in [1_000_u32, 10_000] {
+            let ids: Vec<NodeId> = (0..size)
+                .map(|index| {
+                    let mut seed = [0x5a; 32];
+                    seed[..4].copy_from_slice(&index.to_le_bytes());
+                    NodeSecretKey::from_bytes(&seed).public()
+                })
+                .collect();
+            let last = ids.len() - 1;
+            // Entry 0 expires early, entry 1 fails, and the last entry is
+            // the least recently seen.
+            let entry = |index: usize, failure_count: u32| {
+                let mut entry = if index == 0 {
+                    early.clone()
+                } else {
+                    late.clone()
+                };
+                entry.last_seen = NOW - u64::try_from(index).expect("the index fits u64");
+                entry.failure_count = failure_count;
+                entry
+            };
+            let mut eviction = EvictionIndex::default();
+            for (index, node_id) in ids.iter().enumerate() {
+                let failures = if index == 1 {
+                    HIGH_DIAL_FAILURE_COUNT
+                } else {
+                    0
+                };
+                eviction.insert(*node_id, &entry(index, failures));
+            }
+            assert_eq!(eviction.len(), ids.len());
+
+            let expired = answer(&eviction, NOW + 100);
+            let failing = answer(&eviction, NOW + 5);
+            eviction.remove(ids[1], &entry(1, HIGH_DIAL_FAILURE_COUNT));
+            eviction.insert(ids[1], &entry(1, 0));
+            let ranked = answer(&eviction, NOW + 5);
+            assert_eq!(expired, (1, Some(ids[0])));
+            assert_eq!(failing, (2, Some(ids[1])));
+            assert_eq!(ranked, (3, Some(ids[last])));
+            reads.push([expired.0, failing.0, ranked.0]);
+        }
+        assert_eq!(
+            reads[0], reads[1],
+            "the reads per answer grew with the book"
+        );
     }
 
     /// A full book evicts unconfirmed relayed records before confirmed ones,
@@ -6389,12 +7767,74 @@ mod tests {
         let mut full = small_book(1);
         import_confirmed_record(&mut full, confirmed).expect("a first-party record imports");
         let relayed = signed_record_with(6, service(6), test_addr(6));
-        let relayed_node_id = relayed.body.node_id;
+        let relayed_node_id = relayed.body.node_id();
         assert!(matches!(
             full.import_record(relayed, Some(relay), NOW, &context()),
             Err(DiscoveryBookError::Limit { .. })
         ));
         assert!(full.get(&relayed_node_id).is_none());
+    }
+
+    /// disco-18: relayed records never evict confirmed entries. Sybil relays,
+    /// each at its quota, send more records than a full production book holds.
+    /// Every confirmed entry stays, even the least recently seen, and the book
+    /// stays at its limit.
+    #[test]
+    fn sybil_relays_cannot_evict_confirmed_entries_from_a_full_book() {
+        use rayon::prelude::*;
+
+        const CONFIRMED: u8 = 64;
+        let mut book = ZakuraDiscoveryBook::default();
+        let limits = book.limits;
+        let confirmed: Vec<_> = (1..=CONFIRMED)
+            .map(|index| {
+                let record = long_lived_record_with(1, service(index.into()), test_addr(index));
+                import_hello(&mut book, record.clone(), NOW - 1)
+                    .expect("a first-party record imports");
+                record.body.node_id()
+            })
+            .collect();
+
+        // Enough relays at quota to replace every entry in the book. Each
+        // record is verified before the book takes it, as a relayed batch
+        // is, and in parallel, because signatures dominate a debug build.
+        let relays = limits.max_records / limits.max_records_per_source + 1;
+        let records: Vec<_> = (0..relays * limits.max_records_per_source)
+            .into_par_iter()
+            .map(|index| {
+                let octet = u8::try_from(index % 250 + 1).expect("the octet fits in u8");
+                let record = long_lived_record_with(1, service(index), test_addr(octet));
+                VerifiedRecord::verify(record, &context()).expect("a sybil record is authentic")
+            })
+            .collect();
+        let mut refused = 0;
+        for batch in records.chunks(limits.max_records_per_source) {
+            let relay = secret_key().public();
+            for record in batch {
+                match book.import_verified_record(
+                    record.clone(),
+                    Some(relay),
+                    None,
+                    NOW,
+                    &context(),
+                    &mut Vec::new(),
+                ) {
+                    Ok(ImportOutcome::Added) => {}
+                    Err(DiscoveryBookError::Limit { .. }) => refused += 1,
+                    other => panic!("a new relayed record adds or is refused: {other:?}"),
+                }
+            }
+        }
+
+        assert!(refused > 0, "the relays overfilled the book");
+        assert_eq!(book.discovered_len(), limits.max_records);
+        for node_id in &confirmed {
+            assert!(
+                book.get(node_id)
+                    .is_some_and(ZakuraDiscoveryEntry::is_confirmed),
+                "a relayed record evicted a confirmed entry"
+            );
+        }
     }
 
     /// A small snapshot is rebuilt when an entry it left out for expiry gets a
@@ -6450,7 +7890,7 @@ mod tests {
                 let mut window: Vec<NodeId> = book
                     .sample_peers(32, &[], &[], NOW, test_requester())
                     .into_iter()
-                    .map(|record| record.body.node_id)
+                    .map(|record| record.body.node_id())
                     .collect();
                 window.sort_by_key(|node_id| *node_id.as_bytes());
                 window
@@ -6479,7 +7919,7 @@ mod tests {
         assert_eq!(first.len(), MAX_DISCOVERY_RECORDS_PER_RESPONSE);
         let mut exclude: Vec<[u8; 32]> = first
             .iter()
-            .map(|record| *record.body.node_id.as_bytes())
+            .map(|record| *record.body.node_id().as_bytes())
             .collect();
         exclude.sort_unstable();
         assert!(book
@@ -6502,7 +7942,7 @@ mod tests {
         let matching_b = signed_record_with(2, wanted.clone(), test_addr(2));
         let matching_c = signed_record_with(3, wanted.clone(), test_addr(3));
         let non_matching = signed_record_with(4, other, test_addr(4));
-        let excluded = matching_a.body.node_id;
+        let excluded = matching_a.body.node_id();
         import_confirmed_record(&mut book, matching_a).unwrap();
         import_confirmed_record(&mut book, matching_b).unwrap();
         import_confirmed_record(&mut book, matching_c).unwrap();
@@ -6515,7 +7955,7 @@ mod tests {
             NOW,
             test_requester(),
         );
-        let sample_ids: HashSet<_> = sample.iter().map(|record| record.body.node_id).collect();
+        let sample_ids: HashSet<_> = sample.iter().map(|record| record.body.node_id()).collect();
 
         assert_eq!(sample.len(), 1);
         assert!(!sample_ids.contains(&excluded));
@@ -6540,8 +7980,8 @@ mod tests {
         let mut book = ZakuraDiscoveryBook::default();
         let preferred = signed_record_with(1, service(1), test_addr(1));
         let failed = signed_record_with(2, service(1), test_addr(2));
-        let failed_id = failed.body.node_id;
-        let preferred_id = preferred.body.node_id;
+        let failed_id = failed.body.node_id();
+        let preferred_id = preferred.body.node_id();
 
         import_confirmed_record(&mut book, failed.clone()).unwrap();
         import_confirmed_record(&mut book, preferred.clone()).unwrap();
@@ -6659,7 +8099,7 @@ mod tests {
     fn discovery_book_dial_backoff_uses_configured_bounds() {
         let mut book = ZakuraDiscoveryBook::default();
         let failed = signed_record_with(1, service(1), test_addr(1));
-        let failed_id = failed.body.node_id;
+        let failed_id = failed.body.node_id();
 
         import_confirmed_record(&mut book, failed.clone()).unwrap();
         book.mark_dial_attempt(&failed_id, NOW);
@@ -6697,6 +8137,70 @@ mod tests {
         );
     }
 
+    #[test]
+    fn dial_target_follows_a_record_through_backoff_and_expiry() {
+        let dial_backoff = (Duration::from_secs(30), Duration::from_secs(300));
+        let mut book = ZakuraDiscoveryBook::default();
+        let record = signed_record_with(1, service(1), test_addr(1));
+        let node_id = record.body.node_id();
+        assert_eq!(
+            book.dial_target(&node_id, NOW, dial_backoff),
+            DialTarget::Unknown
+        );
+
+        import_confirmed_record(&mut book, record.clone()).unwrap();
+        let dialable = DialTarget::Dialable(candidate_for(&record, false));
+        assert_eq!(book.dial_target(&node_id, NOW, dial_backoff), dialable);
+
+        book.mark_dial_attempt(&node_id, NOW);
+        book.mark_dial_failure(&node_id, NOW);
+        assert_eq!(
+            book.dial_target(&node_id, NOW + 29, dial_backoff),
+            DialTarget::InBackoff
+        );
+        assert_eq!(book.dial_target(&node_id, NOW + 30, dial_backoff), dialable);
+
+        let expired = record.body.expires_at_unix_secs + 1;
+        assert_eq!(
+            book.dial_target(&node_id, expired, dial_backoff),
+            DialTarget::Unknown
+        );
+    }
+
+    #[test]
+    fn dial_target_offers_a_static_candidate_unless_a_record_supersedes_it() {
+        let dial_backoff = (Duration::from_secs(30), Duration::from_secs(300));
+        let mut book = ZakuraDiscoveryBook::default();
+        let static_id = NodeSecretKey::generate().public();
+        book.insert_static_candidate(NodeAddr::with_addrs(static_id, vec![test_addr(2)]), NOW)
+            .unwrap();
+        assert_eq!(
+            book.dial_target(&static_id, NOW, dial_backoff),
+            DialTarget::Dialable(ZakuraDiscoveryDialCandidate {
+                node_id: static_id,
+                direct_addrs: vec![test_addr(2)],
+                is_static: true,
+            })
+        );
+        book.mark_dial_attempt(&static_id, NOW);
+        book.mark_alpn_mismatch(&static_id, NOW);
+        assert_eq!(
+            book.dial_target(&static_id, NOW + 1, dial_backoff),
+            DialTarget::InBackoff
+        );
+
+        let record = signed_record_with(1, service(1), test_addr(1));
+        let record_id = record.body.node_id();
+        book.insert_static_candidate(NodeAddr::with_addrs(record_id, vec![test_addr(3)]), NOW)
+            .unwrap();
+        import_confirmed_record(&mut book, record).unwrap();
+        let DialTarget::Dialable(candidate) = book.dial_target(&record_id, NOW, dial_backoff)
+        else {
+            panic!("a fresh confirmed record is dialable");
+        };
+        assert_eq!(candidate.direct_addrs, vec![test_addr(1)]);
+    }
+
     // V12 F-305594: an ALPN mismatch used to count as an ordinary failure on
     // the node, so a record rotated to a fresh address became dialable after
     // 60 s. The node now waits out the ten-minute floor whatever it advertises.
@@ -6713,7 +8217,7 @@ mod tests {
             ZakuraNodeRecord::sign(body, &secret_key).expect("test record signs")
         };
         let first = record_at(1, test_addr(1));
-        let node_id = first.body.node_id;
+        let node_id = first.body.node_id();
         import_confirmed_record(&mut book, first).unwrap();
         book.mark_dial_attempt(&node_id, NOW);
         book.mark_alpn_mismatch(&node_id, NOW);
@@ -6751,7 +8255,7 @@ mod tests {
     fn discovery_book_short_lived_exchange_backoff_is_non_punitive() {
         let mut book = ZakuraDiscoveryBook::default();
         let exchanged = signed_record_with(1, service(1), test_addr(1));
-        let exchanged_id = exchanged.body.node_id;
+        let exchanged_id = exchanged.body.node_id();
 
         import_confirmed_record(&mut book, exchanged.clone()).unwrap();
         book.mark_dial_success(&exchanged_id, Some(test_addr(1)), NOW);
@@ -6796,7 +8300,7 @@ mod tests {
     fn discovery_book_services_and_persistence_hooks_revalidate_records() {
         let mut book = ZakuraDiscoveryBook::default();
         let record = signed_record_with(1, service(9), test_addr(9));
-        let node_id = record.body.node_id;
+        let node_id = record.body.node_id();
         import_confirmed_record(&mut book, record.clone()).unwrap();
         book.mark_dial_success(&node_id, Some(test_addr(9)), NOW);
         book.mark_dial_attempt(&node_id, NOW + 1);
@@ -6842,6 +8346,198 @@ mod tests {
         );
     }
 
+    /// A book saved to its file reloads with its dial history, and the reload
+    /// still re-verifies every record.
+    #[test]
+    fn discovery_book_file_round_trip_restores_dial_history() {
+        use super::super::book_file::DiscoveryBookFile;
+
+        let mut book = ZakuraDiscoveryBook::default();
+        let record = signed_record_with(1, service(9), test_addr(9));
+        let node_id = record.body.node_id();
+        import_confirmed_record(&mut book, record.clone()).unwrap();
+        book.mark_dial_success(&node_id, Some(test_addr(9)), NOW);
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = DiscoveryBookFile::new(dir.path().join("book"));
+        assert!(file.load().is_empty(), "a missing file loads as empty");
+        file.store(book.persisted_entries(), NOW).unwrap();
+
+        let mut reloaded = ZakuraDiscoveryBook::default();
+        let outcome = reloaded.import_persisted_entries(file.load(), NOW, &context());
+        assert_eq!(outcome.added, 1);
+        let entry = reloaded.get(&node_id).expect("the saved peer reloads");
+        assert_eq!(entry.record(), &record);
+        assert_eq!(entry.last_success(), Some(NOW));
+        assert_eq!(entry.dialed_addrs(), &[test_addr(9)]);
+
+        // A record altered on disk fails its signature check on reload.
+        let mut tampered = book.persisted_entries();
+        tampered[0].record.body.sequence += 1;
+        file.store(tampered, NOW).unwrap();
+        let mut reloaded = ZakuraDiscoveryBook::default();
+        let outcome = reloaded.import_persisted_entries(file.load(), NOW, &context());
+        assert_eq!((outcome.added, outcome.rejected), (0, 1));
+    }
+
+    #[test]
+    fn restoring_a_saved_peer_preserves_a_newer_live_sighting() {
+        let mut book = ZakuraDiscoveryBook::default();
+        let record = signed_record_with(1, service(9), test_addr(9));
+        let node_id = record.body.node_id();
+        import_hello(&mut book, record.clone(), NOW).unwrap();
+        let saved = book.persisted_entries();
+
+        let later = NOW + 1;
+        let mut reloaded = ZakuraDiscoveryBook::default();
+        import_hello(&mut reloaded, record, later).unwrap();
+        let outcome = reloaded.import_persisted_entries(saved, later, &context());
+
+        assert_eq!(outcome.metadata_updated, 1);
+        assert_eq!(reloaded.get(&node_id).unwrap().last_seen(), later);
+    }
+
+    /// The saver asks the book for only the entries the file keeps. That
+    /// selection is the one the file makes from a copy of the whole book:
+    /// live entries, the most recent successful dial first, then node ID
+    /// order, cut to the limit.
+    #[test]
+    fn the_book_selects_the_entries_its_file_keeps() {
+        use super::super::book_file::DiscoveryBookFile;
+
+        let mut book = ZakuraDiscoveryBook::default();
+        let mut ids = Vec::new();
+        for index in 1..=6u8 {
+            let record = signed_record_with(1, service(1), test_addr(index));
+            ids.push(record.body.node_id());
+            import_confirmed_record(&mut book, record).unwrap();
+        }
+        book.mark_dial_success(&ids[2], None, NOW - 10);
+        book.mark_dial_success(&ids[4], None, NOW - 5);
+        // An expired record is not kept, however recent its success.
+        let mut expiring = body(&secret_key());
+        expiring.direct_addrs = vec![test_addr(7)];
+        expiring.expires_at_unix_secs = NOW + 1;
+        let secret = secret_key();
+        expiring.keys = secret.key_list().clone();
+        let expiring = ZakuraNodeRecord::sign(expiring, &secret).unwrap();
+        let expired_id = expiring.body.node_id();
+        import_confirmed_record(&mut book, expiring).unwrap();
+        book.mark_dial_success(&expired_id, None, NOW);
+        let later = NOW + 2;
+
+        let node_ids = |entries: &[ZakuraDiscoveryPersistedEntry]| -> Vec<NodeId> {
+            entries
+                .iter()
+                .map(|entry| entry.record.body.node_id())
+                .collect()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let file = DiscoveryBookFile::new(dir.path().join("book"));
+        file.store(book.persisted_entries(), later).unwrap();
+        let from_file = node_ids(&file.load());
+        assert_eq!(from_file.len(), 6);
+        assert_eq!(from_file[..2], [ids[4], ids[2]]);
+        assert!(!from_file.contains(&expired_id));
+
+        assert_eq!(node_ids(&book.entries_to_persist(later, 6)), from_file);
+        assert_eq!(
+            node_ids(&book.entries_to_persist(later, 3)),
+            from_file[..3],
+            "a smaller limit keeps the first of the same order"
+        );
+        assert!(book.entries_to_persist(later, 0).is_empty());
+    }
+
+    /// The file keeps the most recently successful peers, stores static peers as
+    /// ordinary peers, and a run with nothing to save keeps the previous file.
+    #[test]
+    fn discovery_book_file_keeps_useful_entries_and_the_previous_file() {
+        use super::super::{book_file::DiscoveryBookFile, wire::MAX_PERSISTED_DISCOVERY_ENTRIES};
+
+        let entry =
+            |index: u8, last_success: Option<u64>, is_static: bool| ZakuraDiscoveryPersistedEntry {
+                record: signed_record_with(1, service(1), test_addr(index)),
+                source: None,
+                is_static,
+                last_seen: NOW,
+                last_dial_attempt: None,
+                last_success,
+                confirmed_addrs: Vec::new(),
+                dialed_addrs: Vec::new(),
+                failure_count: 0,
+            };
+        let dir = tempfile::tempdir().unwrap();
+        let file = DiscoveryBookFile::new(dir.path().join("book"));
+
+        let mut entries: Vec<_> = (0..MAX_PERSISTED_DISCOVERY_ENTRIES)
+            .map(|_| entry(1, None, false))
+            .collect();
+        let recent = entry(2, Some(NOW), false);
+        let bootstrap = entry(3, Some(NOW + 1), true);
+        entries.push(recent.clone());
+        entries.push(bootstrap.clone());
+        // These historical successes must not displace live, never-dialed peers.
+        let mut expired = entry(4, Some(NOW + 2), false);
+        expired.record.body.expires_at_unix_secs = NOW - 1;
+        entries.extend(vec![expired; MAX_PERSISTED_DISCOVERY_ENTRIES]);
+        file.store(entries, NOW).unwrap();
+
+        let saved = file.load();
+        assert_eq!(saved.len(), MAX_PERSISTED_DISCOVERY_ENTRIES);
+        assert_eq!(
+            saved[0],
+            ZakuraDiscoveryPersistedEntry {
+                is_static: false,
+                ..bootstrap
+            },
+            "the most recent success is kept first, as an ordinary entry"
+        );
+        assert_eq!(saved[1], recent);
+
+        file.store(Vec::new(), NOW).unwrap();
+        assert_eq!(
+            file.load().len(),
+            MAX_PERSISTED_DISCOVERY_ENTRIES,
+            "a run with nothing to save keeps the previous file"
+        );
+
+        std::fs::write(dir.path().join("book"), b"not a discovery book").unwrap();
+        assert!(file.load().is_empty(), "an undecodable file loads as empty");
+    }
+
+    /// Decoding a book file enforces its entry cap and rejects trailing bytes.
+    #[test]
+    fn discovery_book_file_decoding_is_bounded() {
+        use super::super::wire::{decode_persisted_entries, encode_persisted_entries};
+
+        let mut book = ZakuraDiscoveryBook::default();
+        for index in 1..=2 {
+            import_confirmed_record(
+                &mut book,
+                signed_record_with(1, service(1), test_addr(index)),
+            )
+            .unwrap();
+        }
+        let entries = book.persisted_entries();
+        assert!(encode_persisted_entries(&entries, 1).is_err());
+
+        let bytes = encode_persisted_entries(&entries, 2).unwrap();
+        assert_eq!(decode_persisted_entries(&bytes, 2).unwrap(), entries);
+        let mut configured = entries.clone();
+        configured[0].is_static = true;
+        assert_eq!(
+            encode_persisted_entries(&configured, 2).unwrap(),
+            bytes,
+            "the file format cannot convey static trust"
+        );
+        assert!(decode_persisted_entries(&bytes, 1).is_err());
+
+        let mut trailing = bytes;
+        trailing.push(0);
+        assert!(decode_persisted_entries(&trailing, 2).is_err());
+    }
+
     #[test]
     fn self_record_includes_local_node_addresses_services_and_verifies() {
         let secret = secret_key();
@@ -6852,7 +8548,7 @@ mod tests {
                 secret,
                 vec![test_addr(42)],
                 vec![
-                    ZakuraServiceId::legacy_requests(),
+                    ZakuraServiceId::service_discovery(),
                     ZakuraServiceId::discovery(),
                 ],
             ),
@@ -6863,13 +8559,13 @@ mod tests {
 
         let record = handle.current_self_record();
 
-        assert_eq!(record.body.node_id, node_id);
+        assert_eq!(record.body.node_id(), node_id);
         assert_eq!(record.body.direct_addrs, vec![test_addr(42)]);
         assert_eq!(
             record.body.services,
             vec![
                 ZakuraServiceId::discovery(),
-                ZakuraServiceId::legacy_requests()
+                ZakuraServiceId::service_discovery()
             ]
         );
         record.verify(&context()).expect("self-record verifies");
@@ -6971,8 +8667,8 @@ mod tests {
                 > first.current_self_record().body.sequence
         );
         assert_eq!(
-            restarted.current_self_record().body.node_id,
-            first.current_self_record().body.node_id
+            restarted.current_self_record().body.node_id(),
+            first.current_self_record().body.node_id()
         );
     }
 
@@ -7042,36 +8738,56 @@ mod tests {
         );
         let restarted_record = restarted.current_self_record();
 
-        assert_eq!(restarted_record.body.node_id, first_record.body.node_id);
+        assert_eq!(restarted_record.body.node_id(), first_record.body.node_id());
         assert!(restarted_record.body.sequence > first_record.body.sequence);
         assert_eq!(restarted_record.body.direct_addrs, vec![test_addr(45)]);
         assert_eq!(restarted_record.body.services, vec![service(2)]);
     }
 
-    #[test]
-    fn self_record_filters_non_routable_direct_addresses() {
+    /// The addresses a node lists, as its self-record carries them on the
+    /// network `network_id` names.
+    fn self_record_addrs(network_id: ZakuraNetworkId) -> Vec<SocketAddr> {
         let (_connected_tx, connected_rx) = watch::channel(Vec::new());
         let handle = discovery_handle_at(
-            local_config_with(
-                secret_key(),
-                vec![
-                    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8233),
-                    SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 8233),
-                    SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8233),
-                    SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 8233),
-                    test_addr(45),
-                ],
-                vec![service(1)],
-            ),
+            ZakuraDiscoveryLocalConfig {
+                network_id,
+                ..local_config_with(
+                    secret_key(),
+                    vec![
+                        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8233),
+                        SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 8233),
+                        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8233),
+                        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 8233),
+                        test_addr(45),
+                    ],
+                    vec![service(1)],
+                )
+            },
             ZakuraDiscoveryConfig::default(),
             connected_rx,
             NOW,
         );
+        handle.current_self_record().body.direct_addrs.clone()
+    }
 
+    #[test]
+    fn self_record_filters_non_routable_direct_addresses() {
         assert_eq!(
-            handle.current_self_record().body.direct_addrs,
+            self_record_addrs(ZakuraNetworkId::Mainnet),
             vec![test_addr(45)]
         );
+    }
+
+    #[test]
+    fn regtest_self_record_keeps_local_direct_addresses() {
+        let mut expected = vec![
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8233),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 8233),
+            test_addr(45),
+        ];
+        expected.sort_unstable();
+
+        assert_eq!(self_record_addrs(ZakuraNetworkId::Regtest), expected);
     }
 
     #[tokio::test]
@@ -7079,7 +8795,7 @@ mod tests {
         let (connected_tx, connected_rx) = watch::channel(Vec::new());
         let handle = discovery_handle_with_connected(connected_rx);
         let record = runtime_record_with(1, service(9), test_addr(9));
-        let node_id = record.body.node_id;
+        let node_id = record.body.node_id();
         connected_tx.send_replace(vec![peer_id_for(node_id)]);
         handle
             .import_connected_peer_record(record, node_id, None)
@@ -7100,7 +8816,7 @@ mod tests {
         let (connected_tx, connected_rx) = watch::channel(Vec::new());
         let handle = discovery_handle_with_connected(connected_rx);
         let record = runtime_record_with(1, service(9), test_addr(9));
-        let node_id = record.body.node_id;
+        let node_id = record.body.node_id();
         handle
             .import_connected_peer_record(record, node_id, None)
             .await
@@ -7116,7 +8832,7 @@ mod tests {
         let (connected_tx, connected_rx) = watch::channel(Vec::new());
         let handle = discovery_handle_with_connected(connected_rx);
         let record = runtime_record_with(1, service(9), test_addr(9));
-        let node_id = record.body.node_id;
+        let node_id = record.body.node_id();
 
         handle
             .import_peer_records([record], None)
@@ -7294,7 +9010,7 @@ mod tests {
         let (connected_tx, connected_rx) = watch::channel(Vec::new());
         let handle = discovery_handle_with_connected(connected_rx);
         let record = runtime_record_with(1, service(9), test_addr(9));
-        let node_id = record.body.node_id;
+        let node_id = record.body.node_id();
         let message = DiscoveryMessage::Peers {
             records: vec![record],
         };
@@ -7323,7 +9039,7 @@ mod tests {
         let secret = secret_key();
         let active_record = runtime_record_with_secret(&secret, 1, service(1), test_addr(1));
         let stale_book_record = runtime_record_with_secret(&secret, 2, service(2), test_addr(2));
-        let node_id = active_record.body.node_id;
+        let node_id = active_record.body.node_id();
 
         handle
             .import_connected_peer_record(active_record, node_id, None)
@@ -7348,11 +9064,11 @@ mod tests {
         let secret = secret_key();
         let stored = runtime_record_with_secret(&secret, 1, service(1), test_addr(1));
         let newer = runtime_record_with_secret(&secret, 2, service(1), test_addr(1));
-        let node_id = stored.body.node_id;
+        let node_id = stored.body.node_id();
         let addressless_secret = secret_key();
         let addressless =
             runtime_record_with_secret_and_addrs(&addressless_secret, 1, service(2), Vec::new());
-        let addressless_node_id = addressless.body.node_id;
+        let addressless_node_id = addressless.body.node_id();
         connected_tx.send_replace(vec![peer_id_for(node_id), peer_id_for(addressless_node_id)]);
         handle
             .import_connected_peer_record(stored.clone(), node_id, None)
@@ -7415,6 +9131,63 @@ mod tests {
         );
     }
 
+    /// disco-7: a `Hello` with an oversized body or the wrong network, chain,
+    /// or protocol fails before its signature. The signature check runs only
+    /// under a verification slot, so with every slot held each `Hello` must
+    /// finish with zero signature checks. A tampered signature changes no
+    /// verdict, and each verdict disconnects as `InvalidSignature` does.
+    #[tokio::test]
+    async fn hello_context_checks_run_before_the_signature() {
+        let (_connected_tx, connected_rx) = watch::channel(Vec::new());
+        let handle = discovery_handle_with_connected(connected_rx);
+        let secret = secret_key();
+        let hello = |edit: fn(&mut ZakuraNodeRecordBody)| {
+            let mut record = runtime_record_with_secret(&secret, 1, service(1), test_addr(1));
+            edit(&mut record.body);
+            let mut record = ZakuraNodeRecord::sign(record.body, &secret)
+                .expect("the bounds hold on every signed body");
+            // Tampering after signing leaves only the signature check to fail.
+            record.signature[0] ^= 1;
+            record
+        };
+        let wrong_network = hello(|body| body.network_id = ZakuraNetworkId::Mainnet);
+        let wrong_chain = hello(|body| body.chain_id[0] ^= 1);
+        let incompatible = hello(|body| {
+            body.zakura_protocol_min = u16::MAX;
+            body.zakura_protocol_max = u16::MAX;
+        });
+        let mut oversized = hello(|_| {});
+        oversized.body.services = vec![service(1); MAX_SERVICES_PER_RECORD + 1];
+        let cases = [
+            (wrong_network, DiscoveryRecordError::WrongNetwork),
+            (wrong_chain, DiscoveryRecordError::WrongChain),
+            (incompatible, DiscoveryRecordError::IncompatibleProtocol),
+            (
+                oversized,
+                DiscoveryRecordError::Wire(DiscoveryWireError::OversizedPayload {
+                    actual: MAX_SERVICES_PER_RECORD + 1,
+                    max: MAX_SERVICES_PER_RECORD,
+                }),
+            ),
+        ];
+
+        let held = handle.hold_verify_slots();
+        for (record, expected) in cases {
+            let node_id = record.body.node_id();
+            let error = tokio::time::timeout(
+                Duration::from_secs(5),
+                handle.import_connected_peer_record(record, node_id, None),
+            )
+            .await
+            .expect("a hello that fails a context check needs no verification slot")
+            .expect_err("a hello that fails a context check never imports");
+            // The error types have no `PartialEq`, and each variant has its own message.
+            assert_eq!(error.to_string(), expected.to_string());
+            assert_eq!(hello_verdict(&error), RecordVerdict::Disconnect);
+        }
+        drop(held);
+    }
+
     #[tokio::test]
     async fn active_services_ignore_stale_and_equal_sequence_conflicting_hellos() {
         let (connected_tx, connected_rx) = watch::channel(Vec::new());
@@ -7425,7 +9198,7 @@ mod tests {
         let equal_conflicting = runtime_record_with_secret(&secret, 2, service(3), test_addr(3));
         let stored_newer = runtime_record_with_secret(&secret, 4, service(4), test_addr(4));
         let older_than_stored = runtime_record_with_secret(&secret, 3, service(3), test_addr(3));
-        let node_id = newer.body.node_id;
+        let node_id = newer.body.node_id();
         connected_tx.send_replace(vec![peer_id_for(node_id)]);
 
         handle
@@ -7470,7 +9243,7 @@ mod tests {
         let older = runtime_record_with_secret_and_addrs(&secret, 1, service(1), Vec::new());
         let equal_conflicting =
             runtime_record_with_secret_and_addrs(&secret, 2, service(3), Vec::new());
-        let node_id = newer.body.node_id;
+        let node_id = newer.body.node_id();
         connected_tx.send_replace(vec![peer_id_for(node_id)]);
 
         assert!(matches!(
@@ -7542,7 +9315,7 @@ mod tests {
             .saturating_sub(DEFAULT_DISCOVERY_CLOCK_SKEW_TOLERANCE.as_secs())
             .saturating_sub(1);
         let expired = ZakuraNodeRecord::sign(body, &secret).expect("expired record signs");
-        let node_id = expired.body.node_id;
+        let node_id = expired.body.node_id();
         connected_tx.send_replace(vec![peer_id_for(node_id)]);
 
         assert!(matches!(
@@ -7593,7 +9366,7 @@ mod tests {
         );
 
         let record = runtime_record_with(10, ZakuraServiceId::block_sync(), test_addr(10));
-        let node_id = record.body.node_id;
+        let node_id = record.body.node_id();
         let message = DiscoveryMessage::Peers {
             records: vec![record],
         };
@@ -7619,7 +9392,7 @@ mod tests {
         let (connected_tx, connected_rx) = watch::channel(Vec::new());
         let handle = discovery_handle_with_connected(connected_rx);
         let record = runtime_record_with(1, ZakuraServiceId::discovery(), test_addr(1));
-        let node_id = record.body.node_id;
+        let node_id = record.body.node_id();
         connected_tx.send_replace(vec![peer_id_for(node_id)]);
 
         handle
@@ -7666,7 +9439,7 @@ mod tests {
         let service = service(42);
         let live_only_node_id = secret_key().public();
         let record_backed = runtime_record_with(1, service.clone(), test_addr(42));
-        let record_backed_node_id = record_backed.body.node_id;
+        let record_backed_node_id = record_backed.body.node_id();
         let now = current_unix_secs();
         connected_tx.send_replace(vec![
             peer_id_for(live_only_node_id),
@@ -7736,7 +9509,7 @@ mod tests {
         let (connected_tx, connected_rx) = watch::channel(Vec::new());
         let handle = discovery_handle_with_connected(connected_rx);
         let record = runtime_record_with(1, service(43), test_addr(43));
-        let node_id = record.body.node_id;
+        let node_id = record.body.node_id();
         let expires_at = record.body.expires_at_unix_secs;
         connected_tx.send_replace(vec![peer_id_for(node_id)]);
 
@@ -7812,7 +9585,7 @@ mod tests {
 
         let record = runtime_record_with(1, service(1), test_addr(1));
         let verified = handle
-            .verify_connected_peer_record(record.clone(), record.body.node_id)
+            .verify_connected_peer_record(record.clone(), record.body.node_id())
             .await
             .unwrap();
         assert!(verified.slot.is_some());
@@ -7926,6 +9699,84 @@ mod tests {
         ));
     }
 
+    /// A node on Regtest stores a relayed record that lists only a loopback
+    /// address, and offers it to the dialer.
+    #[tokio::test]
+    async fn a_regtest_node_dials_a_relayed_loopback_record() {
+        let (_connected_tx, connected_rx) = watch::channel(Vec::new());
+        let handle = discovery_handle_at(
+            ZakuraDiscoveryLocalConfig {
+                network_id: ZakuraNetworkId::Regtest,
+                ..local_config_with(
+                    secret_key(),
+                    vec![test_addr(200)],
+                    vec![ZakuraServiceId::discovery()],
+                )
+            },
+            ZakuraDiscoveryConfig::default(),
+            connected_rx,
+            NOW,
+        );
+        let loopback = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8233);
+        let record = runtime_record_with(1, service(1), loopback);
+
+        handle
+            .import_peer_records([record.clone()], Some(secret_key().public()))
+            .await
+            .expect("a Regtest node keeps a relayed loopback record");
+
+        let candidates = handle.dial_candidates(&[], &[]).await;
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].direct_addrs, vec![loopback]);
+    }
+
+    /// A node on any other network refuses a relayed record that lists a
+    /// loopback address.
+    #[tokio::test]
+    async fn a_mainnet_node_refuses_a_relayed_loopback_record() {
+        let (_connected_tx, connected_rx) = watch::channel(Vec::new());
+        let handle = discovery_handle_at(
+            ZakuraDiscoveryLocalConfig {
+                network_id: ZakuraNetworkId::Mainnet,
+                ..local_config_with(
+                    secret_key(),
+                    vec![test_addr(200)],
+                    vec![ZakuraServiceId::discovery()],
+                )
+            },
+            ZakuraDiscoveryConfig::default(),
+            connected_rx,
+            NOW,
+        );
+        let mainnet_record = |addr| {
+            let peer_key = secret_key();
+            ZakuraNodeRecord::sign(
+                ZakuraNodeRecordBody {
+                    network_id: ZakuraNetworkId::Mainnet,
+                    direct_addrs: vec![addr],
+                    services: vec![service(1)],
+                    expires_at_unix_secs: current_unix_secs()
+                        + DEFAULT_DISCOVERY_RECORD_TTL.as_secs(),
+                    ..body(&peer_key)
+                },
+                &peer_key,
+            )
+            .expect("test record signs")
+        };
+        let public = mainnet_record(test_addr(1));
+        let loopback = mainnet_record(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8233));
+
+        let _ = handle
+            .import_peer_records([public.clone(), loopback], Some(secret_key().public()))
+            .await;
+
+        // The public record shows the batch was otherwise acceptable.
+        let candidates = handle.dial_candidates(&[], &[]).await;
+        assert_eq!(handle.inner.lock().await.book().len(), 1);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].node_id, public.body.node_id());
+    }
+
     /// Relayed records follow the relay verdict table: a forged record anywhere in the
     /// batch, even past the import limit, disconnects the relay before any record is
     /// imported, and records that only fail local or compatibility checks drop alone.
@@ -7991,12 +9842,53 @@ mod tests {
         let mut expired = body(&signer);
         expired.expires_at_unix_secs = now - 3_600;
         let expired = ZakuraNodeRecord::sign(expired, &signer).expect("record signs");
+        // A relay passes on key lists it cannot read, so a record with no key
+        // this release can verify with is never the relay's fault.
+        let signer = secret_key();
+        let mut unverifiable = body(&signer);
+        unverifiable.keys = NodeKeyList::from_entries([(UNREADABLE_KEY_TAG, [0x44; 32])])
+            .expect("a list of one unreadable entry is well formed");
+        unverifiable.expires_at_unix_secs = now + DEFAULT_DISCOVERY_RECORD_TTL.as_secs();
+        let unverifiable = ZakuraNodeRecord {
+            body: unverifiable,
+            signature: [0; 64],
+        };
+        // An author whose list also holds an unreadable entry signs with its
+        // Ed25519 key, and its record is kept under the ID of the whole list.
+        let signer = secret_key();
+        let own = |tag| (tag, signer.credential().key(tag).unwrap().to_vec());
+        let credential = NodeCredential::from_entries([
+            own(ED25519_KEY_TAG),
+            own(ML_DSA_65_KEY_TAG),
+            (UNREADABLE_KEY_TAG, vec![0x55; 1_312]),
+        ])
+        .expect("two entries in increasing tag order are a valid credential");
+        let longer_list = credential.key_list().clone();
+        let signer = signer
+            .with_credential(credential)
+            .expect("the credential holds the signer's own key");
+        let mut two_keys = body(&signer);
+        two_keys.expires_at_unix_secs = now + DEFAULT_DISCOVERY_RECORD_TTL.as_secs();
+        let two_keys = ZakuraNodeRecord::sign(two_keys, &signer).expect("record signs");
         let outcome = handle
-            .import_peer_records([incompatible, expired, valid()], Some(relay))
+            .import_peer_records(
+                [incompatible, expired, unverifiable, valid(), two_keys],
+                Some(relay),
+            )
             .await
-            .expect("incompatible and expired records only drop");
-        assert_eq!(outcome.added, 1);
-        assert_eq!(outcome.rejected, 2);
+            .expect("incompatible, expired and unverifiable records only drop");
+        assert_eq!(outcome.added, 2);
+        assert_eq!(outcome.rejected, 3);
+        assert!(
+            handle
+                .inner
+                .lock()
+                .await
+                .book()
+                .get(&longer_list.node_id())
+                .is_some(),
+            "the record is stored under the ID of its whole key list"
+        );
 
         // An expired record with a bad signature is forged, not stale.
         let signer = secret_key();
@@ -8119,7 +10011,7 @@ mod tests {
         book.import_record(records[0].clone(), Some(other_relay), NOW, &context())
             .expect("an update adds no entry");
         assert_eq!(
-            book.get(&records[0].body.node_id)
+            book.get(&records[0].body.node_id())
                 .expect("the entry is stored")
                 .source,
             Some(relay)
@@ -8167,7 +10059,7 @@ mod tests {
         let later = short_lived.body.expires_at_unix_secs + 1;
         book.import_record(fresh(), Some(relay), later, &context())
             .expect("the expired entry makes room");
-        assert!(book.get(&short_lived.body.node_id).is_none());
+        assert!(book.get(&short_lived.body.node_id()).is_none());
         assert_eq!(book.relayed.get(&relay), Some(&QUOTA));
         assert_eq!(book.relayed, recount_relayed(&book));
     }
@@ -8296,7 +10188,9 @@ mod tests {
             import_hello(&mut book, record.clone(), NOW + 1).expect("the hello imports"),
             ImportOutcome::MetadataUpdated
         );
-        let relay = signed_record_with(9, service(9), test_addr(9)).body.node_id;
+        let relay = signed_record_with(9, service(9), test_addr(9))
+            .body
+            .node_id();
         assert_eq!(
             book.import_record(record, Some(relay), NOW + 2, &context())
                 .expect("the relayed copy imports"),
@@ -8498,7 +10392,7 @@ mod tests {
     fn discovery_book_third_party_records_require_confirmation_before_sampling() {
         let mut book = ZakuraDiscoveryBook::default();
         let gossiped = signed_record_with(1, service(1), test_addr(1));
-        let gossiped_id = gossiped.body.node_id;
+        let gossiped_id = gossiped.body.node_id();
         book.import_record(
             gossiped.clone(),
             Some(secret_key().public()),
@@ -8561,7 +10455,7 @@ mod tests {
 
         // Identical queries return the same records, in random order.
         let node_ids = |records: Vec<ZakuraNodeRecord>| -> HashSet<NodeId> {
-            records.iter().map(|record| record.body.node_id).collect()
+            records.iter().map(|record| record.body.node_id()).collect()
         };
         let first = book.sample_peers(DISCLOSURE_LIMIT, &[], &[], NOW, requester);
         assert_eq!(first.len(), DISCLOSURE_LIMIT);
@@ -8577,13 +10471,13 @@ mod tests {
         let mut excluded: Vec<_> = seen.iter().map(|id| *id.as_bytes()).collect();
         excluded.sort_unstable();
         for record in book.sample_peers(DISCLOSURE_LIMIT, &[], &excluded, NOW, requester) {
-            seen.insert(record.body.node_id);
+            seen.insert(record.body.node_id());
         }
         for index in 0..BOOK_SIZE {
             for record in
                 book.sample_peers(DISCLOSURE_LIMIT, &[service(index)], &[], NOW, requester)
             {
-                seen.insert(record.body.node_id);
+                seen.insert(record.body.node_id());
             }
         }
         assert_eq!(
@@ -8599,7 +10493,7 @@ mod tests {
         for _ in 0..48 {
             now = next_epoch(now);
             for record in book.sample_peers(DISCLOSURE_LIMIT, &[], &[], now, requester) {
-                across_epochs.insert(record.body.node_id);
+                across_epochs.insert(record.body.node_id());
             }
         }
         assert!(
@@ -8613,7 +10507,7 @@ mod tests {
         let requester = NodeSecretKey::from_bytes(&[7; 32]).public();
         book.sample_peers(usize::MAX, &[], &[], now, requester)
             .iter()
-            .map(|record| record.body.node_id)
+            .map(|record| record.body.node_id())
             .collect()
     }
 
@@ -8630,7 +10524,7 @@ mod tests {
 
         // A gossiped record is unconfirmed until a dial confirms it.
         let gossiped = long_lived_record_with(1, service(0), test_addr(1));
-        let gossiped_id = gossiped.body.node_id;
+        let gossiped_id = gossiped.body.node_id();
         book.import_record(gossiped, Some(test_requester()), NOW, &context())
             .expect("test record imports");
         assert!(sampled_node_ids(&mut book, NOW).is_empty());
@@ -8656,7 +10550,7 @@ mod tests {
         );
 
         let late = long_lived_record_with(1, service(9), test_addr(50));
-        let late_id = late.body.node_id;
+        let late_id = late.body.node_id();
         import_confirmed_record(&mut book, late).expect("test record imports");
         assert_eq!(sampled_node_ids(&mut book, NOW), window);
 
@@ -8714,9 +10608,9 @@ mod tests {
     fn sample_rechecks_snapshot_entries() {
         let mut book = ZakuraDiscoveryBook::new(ZakuraDiscoveryBookLimits::default());
         let short_lived = signed_record_with_addrs(1, service(0), vec![test_addr(1)]);
-        let short_lived_id = short_lived.body.node_id;
+        let short_lived_id = short_lived.body.node_id();
         let long_lived = long_lived_record_with(1, service(1), test_addr(2));
-        let long_lived_id = long_lived.body.node_id;
+        let long_lived_id = long_lived.body.node_id();
         import_confirmed_record(&mut book, short_lived).expect("test record imports");
         import_confirmed_record(&mut book, long_lived).expect("test record imports");
         assert_eq!(
@@ -8756,13 +10650,13 @@ mod tests {
 
         // Three candidates get strictly increasing last-success times, so dial priority is
         // deterministic (most recent success first); the remaining seven have no successful dial.
-        book.mark_dial_success(&records[5].body.node_id, Some(test_addr(6)), NOW + 1);
-        book.mark_dial_success(&records[3].body.node_id, Some(test_addr(4)), NOW + 2);
-        book.mark_dial_success(&records[7].body.node_id, Some(test_addr(8)), NOW + 3);
+        book.mark_dial_success(&records[5].body.node_id(), Some(test_addr(6)), NOW + 1);
+        book.mark_dial_success(&records[3].body.node_id(), Some(test_addr(4)), NOW + 2);
+        book.mark_dial_success(&records[7].body.node_id(), Some(test_addr(8)), NOW + 3);
         let expected_top = vec![
-            records[7].body.node_id,
-            records[3].body.node_id,
-            records[5].body.node_id,
+            records[7].body.node_id(),
+            records[3].body.node_id(),
+            records[5].body.node_id(),
         ];
 
         let mut rng = StdRng::seed_from_u64(99);
@@ -8807,7 +10701,7 @@ mod tests {
         // no failure backs a record off.
         for (failures, record) in records.iter().enumerate() {
             for _ in 0..failures {
-                book.mark_dial_failure(&record.body.node_id, NOW);
+                book.mark_dial_failure(&record.body.node_id(), NOW);
             }
         }
         let offer = |skip: usize, exhaust_after: Option<usize>| {
@@ -8841,7 +10735,7 @@ mod tests {
         };
         let dial_order = records
             .iter()
-            .map(|record| record.body.node_id)
+            .map(|record| record.body.node_id())
             .collect::<Vec<_>>();
 
         assert_eq!(offer(0, None), dial_order[..3]);
@@ -8870,7 +10764,7 @@ mod tests {
         // deterministic: fewer failures first.
         for (failures, record) in records.iter().enumerate() {
             for _ in 0..failures {
-                book.mark_dial_failure(&record.body.node_id, NOW);
+                book.mark_dial_failure(&record.body.node_id(), NOW);
             }
         }
 
@@ -8899,7 +10793,7 @@ mod tests {
             offered,
             records
                 .iter()
-                .map(|record| record.body.node_id)
+                .map(|record| record.body.node_id())
                 .collect::<Vec<_>>(),
             "skips draw the rest of the book in dial order"
         );
@@ -8912,8 +10806,8 @@ mod tests {
         let wanted = ZakuraServiceId::block_sync();
         let matching = runtime_record_with(1, wanted.clone(), test_addr(1));
         let excluded = runtime_record_with(2, wanted.clone(), test_addr(2));
-        let excluded_id = excluded.body.node_id;
-        let other = runtime_record_with(3, ZakuraServiceId::legacy_gossip(), test_addr(3));
+        let excluded_id = excluded.body.node_id();
+        let other = runtime_record_with(3, ZakuraServiceId::header_sync(), test_addr(3));
         for record in [matching.clone(), excluded, other] {
             import_hello_record(&handle, record).await;
         }
@@ -9081,6 +10975,127 @@ mod tests {
         );
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn peer_query_backoff_requires_full_connections_and_two_dialable_spares() {
+        use zakura_rt::time::Instant;
+        let (connected_tx, connected_rx) = watch::channel(Vec::new());
+        let handle = discovery_handle_at(
+            local_config_with(secret_key(), vec![test_addr(47)], vec![service(1)]),
+            ZakuraDiscoveryConfig {
+                max_zakura_connections: 2,
+                discovery_connection_headroom: 1,
+                ..ZakuraDiscoveryConfig::default()
+            },
+            connected_rx,
+            NOW,
+        );
+        let mut ids = Vec::new();
+        for i in 1..=3 {
+            let record = runtime_record_with(i.into(), service(1), test_addr(i));
+            ids.push(record.body.node_id());
+            import_hello_record(&handle, record).await;
+        }
+        let assess = || async {
+            let mut unavailable: HashSet<_> = connected_peer_node_ids(&connected_tx.borrow())
+                .into_iter()
+                .collect();
+            handle
+                .update_peer_query_reserve(&HeldPlaces::default(), |c| {
+                    unavailable.insert(c.node_id)
+                })
+                .await;
+        };
+        connected_tx.send_replace(vec![peer_id_for(ids[0])]);
+        assert!(
+            handle.next_peer_query(None).await.is_some(),
+            "initial query"
+        );
+        let sent = Some(Instant::now());
+        tokio::time::advance(Duration::from_secs(15)).await;
+        assess().await;
+        assert!(handle.next_peer_query(sent).await.is_none());
+        tokio::time::advance(super::super::candidate_dialer::QUERY_RESERVE_VALIDITY).await;
+        assert!(
+            handle.next_peer_query(sent).await.is_some(),
+            "a stopped dialer cannot keep delaying queries"
+        );
+        assess().await;
+        connected_tx.send_replace(Vec::new());
+        assert!(
+            handle.next_peer_query(sent).await.is_some(),
+            "connection lost"
+        );
+        connected_tx.send_replace(vec![peer_id_for(ids[0]), peer_id_for(ids[1])]);
+        assess().await;
+        assert!(
+            handle.next_peer_query(sent).await.is_some(),
+            "only one spare"
+        );
+        connected_tx.send_replace(vec![peer_id_for(ids[0])]);
+        tokio::time::advance(Duration::from_secs(42)).await;
+        assess().await;
+        assert!(handle.next_peer_query(sent).await.is_none());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(
+            handle.next_peer_query(sent).await.is_some(),
+            "healthy refresh due"
+        );
+        handle.mark_dial_attempt(&ids[1]).await;
+        handle.mark_dial_failure(&ids[1]).await;
+        assert!(
+            handle.next_peer_query(Some(Instant::now())).await.is_some(),
+            "a peer in backoff is not a spare"
+        );
+    }
+
+    /// Issue 2805: discovery stops dialing at its outbound target, so
+    /// reaching that target with two spares slows peer queries, as a full
+    /// connection set does.
+    #[tokio::test]
+    async fn peer_query_backoff_starts_at_the_outbound_target() {
+        use zakura_rt::time::Instant;
+        let (connected_tx, connected_rx) = watch::channel(Vec::new());
+        let handle = discovery_handle_at(
+            local_config_with(secret_key(), vec![test_addr(48)], vec![service(1)]),
+            ZakuraDiscoveryConfig {
+                max_zakura_connections: 92,
+                discovery_connection_headroom: 9,
+                ..ZakuraDiscoveryConfig::default()
+            },
+            connected_rx,
+            NOW,
+        );
+        assert_eq!(handle.ordinary_outbound_target, 23);
+        for i in 1..=2 {
+            import_hello_record(
+                &handle,
+                runtime_record_with(i.into(), service(1), test_addr(i)),
+            )
+            .await;
+        }
+        let peers: Vec<_> = (0..23)
+            .map(|_| peer_id_for(secret_key().public()))
+            .collect();
+        let sent = Some(Instant::now());
+
+        connected_tx.send_replace(peers[..22].to_vec());
+        handle
+            .update_peer_query_reserve(&HeldPlaces::default(), |_| true)
+            .await;
+        assert!(
+            handle.next_peer_query(sent).await.is_some(),
+            "below the target"
+        );
+        connected_tx.send_replace(peers);
+        handle
+            .update_peer_query_reserve(&HeldPlaces::default(), |_| true)
+            .await;
+        assert!(
+            handle.next_peer_query(sent).await.is_none(),
+            "at the target with two spares"
+        );
+    }
+
     #[tokio::test]
     async fn dial_candidates_exclude_connected_peers_and_respect_soft_cap() {
         let (connected_tx, connected_rx) = watch::channel(Vec::new());
@@ -9096,8 +11111,8 @@ mod tests {
         );
         let candidate = runtime_record_with(1, service(1), test_addr(1));
         let connected = runtime_record_with(2, service(1), test_addr(2));
-        let connected_id = connected.body.node_id;
-        let candidate_id = candidate.body.node_id;
+        let connected_id = connected.body.node_id();
+        let candidate_id = candidate.body.node_id();
         import_one_peer_record(&handle, candidate.clone(), Some(candidate_id)).await;
         handle
             .import_connected_peer_record(connected, connected_id, None)
@@ -9119,8 +11134,8 @@ mod tests {
             NOW,
         );
         let connected = runtime_record_with(2, service(1), test_addr(2));
-        let connected_id = connected.body.node_id;
-        let candidate_id = candidate.body.node_id;
+        let connected_id = connected.body.node_id();
+        let candidate_id = candidate.body.node_id();
         import_one_peer_record(&handle, candidate.clone(), Some(candidate_id)).await;
         handle
             .import_connected_peer_record(connected, connected_id, None)
@@ -9139,7 +11154,7 @@ mod tests {
         let (_connected_tx, connected_rx) = watch::channel(Vec::new());
         let handle = discovery_handle_with_connected(connected_rx);
         let candidate = runtime_record_with(1, service(1), test_addr(1));
-        let candidate_id = candidate.body.node_id;
+        let candidate_id = candidate.body.node_id();
         import_one_peer_record(&handle, candidate, Some(secret_key().public())).await;
 
         assert!(handle
@@ -9155,10 +11170,15 @@ mod tests {
     ) -> Vec<ZakuraDiscoveryDialCandidate> {
         let mut offered = Vec::new();
         handle
-            .admit_dial_candidates_preferring_any_service(services, &[], |candidate| {
-                offered.push(candidate);
-                DialAdmission::Admitted
-            })
+            .admit_dial_candidates_preferring_any_service(
+                services,
+                &[],
+                &HeldPlaces::default(),
+                |candidate| {
+                    offered.push(candidate);
+                    DialAdmission::Admitted
+                },
+            )
             .await;
         offered
     }
@@ -9174,7 +11194,7 @@ mod tests {
         let neither = runtime_record_with(3, service(3), test_addr(3));
 
         for record in [&matching_a, &matching_b, &neither] {
-            import_one_peer_record(&handle, record.clone(), Some(record.body.node_id)).await;
+            import_one_peer_record(&handle, record.clone(), Some(record.body.node_id())).await;
         }
 
         assert!(handle
@@ -9190,9 +11210,9 @@ mod tests {
                 .iter()
                 .map(|candidate| candidate.node_id)
                 .collect::<HashSet<_>>(),
-            HashSet::from([matching_a.body.node_id, matching_b.body.node_id])
+            HashSet::from([matching_a.body.node_id(), matching_b.body.node_id()])
         );
-        assert_eq!(prioritized[2].node_id, neither.body.node_id);
+        assert_eq!(prioritized[2].node_id, neither.body.node_id());
 
         let general = candidates_preferring_any_service(&handle, &[]).await;
         assert_eq!(
@@ -9201,9 +11221,9 @@ mod tests {
                 .map(|candidate| candidate.node_id)
                 .collect::<HashSet<_>>(),
             HashSet::from([
-                matching_a.body.node_id,
-                matching_b.body.node_id,
-                neither.body.node_id,
+                matching_a.body.node_id(),
+                matching_b.body.node_id(),
+                neither.body.node_id(),
             ])
         );
     }
@@ -9212,10 +11232,33 @@ mod tests {
     fn discovery_dial_slot_limit_reserves_headroom_and_concurrent_cap() {
         assert_eq!(discovery_dial_slot_limit(0, 0, 8, 2, 4), 4);
         assert_eq!(discovery_dial_slot_limit(5, 0, 8, 2, 4), 1);
-        assert_eq!(discovery_dial_slot_limit(5, 1, 8, 2, 4), 0);
-        assert_eq!(discovery_dial_slot_limit(4, 1, 8, 2, 4), 1);
-        assert_eq!(discovery_dial_slot_limit(2, 4, 8, 2, 4), 0);
+        assert_eq!(discovery_dial_slot_limit(6, 1, 8, 2, 4), 0);
+        assert_eq!(discovery_dial_slot_limit(5, 1, 8, 2, 4), 1);
+        assert_eq!(discovery_dial_slot_limit(6, 4, 8, 2, 4), 0);
         assert_eq!(discovery_dial_slot_limit(2, 0, 2, 4, 4), 0);
+    }
+
+    /// Discovery dials up to the outbound reserve, and at the connection
+    /// budget floor a node that holds only its bootstrap peers still has a
+    /// dial left.
+    #[test]
+    fn the_outbound_target_is_the_reserve_above_the_bootstrap_headroom() {
+        use crate::zakura::{
+            discovery::effective_discovery_connection_headroom, min_budgeted_connections,
+        };
+
+        assert_eq!(discovery_outbound_target(92, 9), 23);
+        assert_eq!(discovery_outbound_target(92, 4), 23);
+        assert_eq!(discovery_outbound_target(16, 4), 5);
+        assert_eq!(discovery_outbound_target(6, 4), 2);
+        for bootstrap_peers in [0, 3, 9, 20, 100] {
+            let floor = min_budgeted_connections(bootstrap_peers);
+            let headroom = effective_discovery_connection_headroom(bootstrap_peers);
+            assert!(
+                discovery_outbound_target(floor, headroom) > bootstrap_peers,
+                "{bootstrap_peers} bootstrap peers"
+            );
+        }
     }
 
     proptest::proptest! {
@@ -9229,10 +11272,15 @@ mod tests {
             headroom in 0usize..16,
             max_concurrent in 0usize..16,
         ) {
-            let limit =
-                discovery_dial_slot_limit(connected, in_flight, max_connections, headroom, max_concurrent);
-            let soft_cap = max_connections.saturating_sub(headroom);
             let occupied = connected + in_flight;
+            let limit = discovery_dial_slot_limit(
+                occupied,
+                in_flight,
+                max_connections,
+                headroom,
+                max_concurrent,
+            );
+            let soft_cap = max_connections.saturating_sub(headroom);
             proptest::prop_assert!(occupied + limit <= soft_cap.max(occupied));
             proptest::prop_assert!(in_flight + limit <= max_concurrent.max(in_flight));
             proptest::prop_assert_eq!(
@@ -9248,7 +11296,7 @@ mod tests {
         let local = secret_key();
         let candidate_secret = NodeSecretKey::from_bytes(&[91; 32]);
         let candidate = runtime_record_with_secret(&candidate_secret, 1, service(1), test_addr(1));
-        let candidate_id = candidate.body.node_id;
+        let candidate_id = candidate.body.node_id();
         let [connected_id, in_flight_a, in_flight_b] =
             [92, 93, 94].map(|byte| NodeSecretKey::from_bytes(&[byte; 32]).public());
         let (connected_tx, connected_rx) = watch::channel(vec![peer_id_for(connected_id)]);
@@ -9334,6 +11382,7 @@ mod tests {
         }
 
         let drop = [
+            DiscoveryBookError::Record(DiscoveryRecordError::NoSupportedKey),
             DiscoveryBookError::Record(DiscoveryRecordError::Expired),
             DiscoveryBookError::Record(DiscoveryRecordError::FarFutureExpiry),
             DiscoveryBookError::SelfRecord,

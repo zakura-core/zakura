@@ -1,5 +1,10 @@
 //! The owner model's failures (storage.md ST3-B+2): each committed row of
 //! the plan's mutation table, with the exact failure it must give.
+//!
+//! The owner model replays each fact's recorded effect onto a copy of the
+//! owner state. It never decides what the port should have done, so each row
+//! forges the facts or the state and expects the replay to notice that they
+//! no longer explain each other.
 
 use std::{
     future::Future,
@@ -162,8 +167,8 @@ fn a_stolen_last_batch_is_stale() {
 }
 
 /// A required lease fact deleted and the later facts renumbered, so the
-/// numbering alone can't tell, is the fact the acquire's transaction
-/// lacks.
+/// numbering alone can't tell, leaves the acquire's result naming a lease
+/// its transaction never created.
 #[test]
 fn a_deleted_fact_is_a_missing_effect() {
     let (port, chain) = chain(1);
@@ -173,11 +178,37 @@ fn a_deleted_fact_is_a_missing_effect() {
         .position(|fact| matches!(fact.kind, FactKind::Lease(LeaseFact::Leased { .. })))
         .expect("the acquire records its lease");
     let removed = facts.remove(leased);
+    let FactKind::Lease(LeaseFact::Leased { lease, .. }) = removed.kind else {
+        unreachable!("the fact was matched above");
+    };
     assert_eq!(
         OwnerModel::new().apply(&renumbered(facts)),
         Err(ModelFailure::MissingEffect {
             txn: removed.txn,
-            expected: removed.kind,
+            owner: Owner::Lease(lease),
+        })
+    );
+}
+
+/// A release whose path end is deleted ends the lease's capability but
+/// leaves its retained path unaccounted for.
+#[test]
+fn a_capability_end_without_its_path_end_is_a_missing_effect() {
+    let (port, chain) = chain(1);
+    let mut facts = lease_and_release(&port, chain[0]);
+    let path_end = facts
+        .iter()
+        .position(|fact| matches!(fact.kind, FactKind::Lease(LeaseFact::RetentionEnded { .. })))
+        .expect("the release ends the path");
+    let removed = facts.remove(path_end);
+    let FactKind::Lease(LeaseFact::RetentionEnded { lease, .. }) = removed.kind else {
+        unreachable!("the fact was matched above");
+    };
+    assert_eq!(
+        OwnerModel::new().apply(&renumbered(facts)),
+        Err(ModelFailure::MissingEffect {
+            txn: removed.txn,
+            owner: Owner::Lease(lease),
         })
     );
 }
@@ -477,6 +508,83 @@ fn each_changed_state_field_is_a_mismatch() {
     }
 }
 
+/// An acquire whose path starts at a header that isn't one of its locators,
+/// here the target where the anchor was the only locator, is a head the
+/// model doesn't allow.
+#[test]
+fn an_acquire_off_its_locators_is_unexpected() {
+    let (port, chain) = chain(2);
+    let mut model = OwnerModel::new();
+    run(&port, port.acquire_header_path(acquire(&port, chain[1]))).expect("the acquire runs");
+    let mut facts = port.take_facts();
+    let head = facts
+        .iter()
+        .rposition(|fact| {
+            matches!(&fact.kind, FactKind::Completed(c) if matches!(c.result, ResultIdentity::Acquired { .. }))
+        })
+        .expect("the acquire completes with a path");
+    let FactKind::Completed(completion) = &mut facts[head].kind else {
+        unreachable!("the head was matched above");
+    };
+    let ResultIdentity::Acquired {
+        common_ancestor, ..
+    } = &mut completion.result
+    else {
+        unreachable!("the head was matched above");
+    };
+    assert_eq!(
+        *common_ancestor,
+        HeaderFixture::regtest().anchor(),
+        "the path starts at the anchor"
+    );
+    *common_ancestor = chain[0];
+    assert_eq!(
+        model.apply(&facts),
+        Err(ModelFailure::UnexpectedEffect {
+            txn: facts[head].txn,
+            found: facts[head].kind.clone(),
+        })
+    );
+}
+
+/// A page read whose result isn't a path from its start, here its two
+/// headers in reverse with the count it read, is a head the model doesn't
+/// allow.
+#[test]
+fn a_page_that_isnt_a_path_is_unexpected() {
+    let (port, chain) = chain(2);
+    let mut model = OwnerModel::new();
+    let path = acquired(run(
+        &port,
+        port.acquire_header_path(acquire(&port, chain[1])),
+    ));
+    checked(&port, &mut model);
+    let anchor = HeaderFixture::regtest().anchor();
+    run(&port, port.read_header_path(path, page_after(anchor, 2))).expect("the page reads");
+    let mut facts = port.take_facts();
+    let head = facts
+        .iter()
+        .rposition(|fact| {
+            matches!(&fact.kind, FactKind::Completed(c) if matches!(c.result, ResultIdentity::Page { .. }))
+        })
+        .expect("the read completes with a page");
+    let FactKind::Completed(completion) = &mut facts[head].kind else {
+        unreachable!("the head was matched above");
+    };
+    let ResultIdentity::Page { links, .. } = &mut completion.result else {
+        unreachable!("the head was matched above");
+    };
+    assert_eq!(links.len(), 2, "the read served both headers");
+    links.reverse();
+    assert_eq!(
+        model.apply(&facts),
+        Err(ModelFailure::UnexpectedEffect {
+            txn: facts[head].txn,
+            found: facts[head].kind.clone(),
+        })
+    );
+}
+
 /// Only an apply commits, so a `Committed` head for a membership read is an
 /// effect the model doesn't allow.
 #[test]
@@ -496,6 +604,14 @@ fn a_commit_of_a_read_is_unexpected() {
         id: OpId(1),
         generation: port.engine().snapshot().header_generation,
         state_digest: port.engine().state_digest(),
+        #[cfg(zakura_sim)]
+        executed: std::sync::Arc::new(zakura_storage::header::controlled::EngineRun {
+            kind: zakura_storage::header::controlled::RunKind::Reset,
+            clock: zakura_rt::time::utc_now().into(),
+            before: port.engine().durable_state(),
+            after: port.engine().durable_state(),
+            snapshot: port.engine().snapshot(),
+        }),
     };
     assert_eq!(
         model.apply(std::slice::from_ref(&forged)),
@@ -557,6 +673,14 @@ fn a_reset_after_shutdown_is_unexpected() {
         kind: ResetKind::Invalidate,
         target: chain[0].hash,
         generation: port.engine().snapshot().header_generation,
+        #[cfg(zakura_sim)]
+        executed: std::sync::Arc::new(zakura_storage::header::controlled::EngineRun {
+            kind: zakura_storage::header::controlled::RunKind::Reset,
+            clock: zakura_rt::time::utc_now().into(),
+            before: port.engine().durable_state(),
+            after: port.engine().durable_state(),
+            snapshot: port.engine().snapshot(),
+        }),
     };
     assert_eq!(
         model.apply(std::slice::from_ref(&forged)),

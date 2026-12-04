@@ -439,6 +439,66 @@ fn config_zakura_network_expose_peer_addresses_env() {
 }
 
 #[test]
+fn config_zakura_network_tcp_warmup_env() {
+    let env = EnvGuard::new();
+
+    env.set_var("ZAKURA_NETWORK__TCP_WARMUP__ENABLED", "true");
+    env.set_var("ZAKURA_NETWORK__TCP_WARMUP__PEER_COOLDOWN", "6h");
+    env.set_var("ZAKURA_NETWORK__TCP_WARMUP__MAX_CONCURRENT", "4");
+
+    let config = ZakuradConfig::load(None).expect("load config with TCP warm-up overrides");
+    let warmup = &config.network.tcp_warmup;
+    assert!(warmup.enabled);
+    assert_eq!(
+        warmup.peer_cooldown,
+        std::time::Duration::from_secs(6 * 60 * 60)
+    );
+    assert_eq!(warmup.max_concurrent, 4);
+
+    env.set_var("ZAKURA_NETWORK__TCP_WARMUP__MAX_CHUNK_BYTES", "2097145");
+    ZakuradConfig::load(None).expect_err("reject padding over the message limit");
+}
+
+#[test]
+fn config_tcp_warmup_keeps_legacy_defaults_for_a_single_ping_size() {
+    let _env = EnvGuard::new();
+    let temp_dir = TempDir::new().expect("create temp dir");
+    let path = temp_dir.path().join("warmup.toml");
+
+    for (settings, first, max) in [
+        ("max_chunk_bytes = 500000", 14_000, 500_000),
+        ("first_chunk_bytes = 1800000", 1_800_000, 2_097_144),
+        ("enabled = true", 800_000, 1_600_000),
+        (
+            "first_chunk_bytes = 1000\nmax_chunk_bytes = 3000",
+            1000,
+            3000,
+        ),
+    ] {
+        fs::write(&path, format!("[network.tcp_warmup]\n{settings}\n"))
+            .expect("write warm-up config");
+        let warmup = ZakuradConfig::load(Some(path.clone()))
+            .expect("load warm-up config")
+            .network
+            .tcp_warmup;
+        assert_eq!(
+            (warmup.first_chunk_bytes, warmup.max_chunk_bytes),
+            (first, max)
+        );
+    }
+
+    fs::write(
+        &path,
+        "[network.tcp_warmup]\nfirst_chunk_bytes = 2000\nmax_chunk_bytes = 1000\n",
+    )
+    .expect("write an invalid warm-up config");
+    let error = ZakuradConfig::load(Some(path)).expect_err("reject an invalid size range");
+    assert!(error
+        .to_string()
+        .contains("first_chunk_bytes must not exceed max_chunk_bytes"));
+}
+
+#[test]
 fn config_zakura_tracing_log_file_env() {
     let env = EnvGuard::new();
 
@@ -559,6 +619,26 @@ fn config_preserves_file_scalar_conversions_and_bom() {
     assert!(config.tracing.use_color);
     assert_eq!(config.tracing.buffer_limit, 23);
     assert_eq!(config.rpc.cookie_file_name, "123");
+}
+
+/// A v1.8.5 generated config sets `advert_delay_max`. Overriding the delay through the
+/// environment's new name must apply instead of failing as a duplicate field.
+#[test]
+fn config_env_advert_delay_overrides_previous_file_name() {
+    let env = EnvGuard::new();
+    let dir = TempDir::new().expect("create temp dir");
+    let path = dir.path().join("config.toml");
+    fs::write(
+        &path,
+        "[network]\nadvert_delay_min = \"0s\"\nadvert_delay_max = \"0s\"\n",
+    )
+    .expect("write config");
+    env.set_var("ZAKURA_NETWORK__ADVERT_DELAY", "250ms");
+    let config = ZakuradConfig::load(Some(path)).expect("load merged config");
+    assert_eq!(
+        config.network.advert_delay,
+        std::time::Duration::from_millis(250)
+    );
 }
 
 #[test]

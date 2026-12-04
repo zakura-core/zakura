@@ -12,6 +12,9 @@ use zakura_rpc::config::mining::{default_miner_address, MinerAddressType};
 use crate::{components::With, BoxError};
 
 mod loader;
+mod retired_seed_ids;
+
+pub(crate) use retired_seed_ids::replace_retired_seed_ids;
 
 /// Centralized, case-insensitive suffix-based deny-list to ban setting config fields with
 /// environment variables if those config field names end with any of these suffixes.
@@ -104,6 +107,7 @@ impl ZakuradConfig {
         state_config.enable_zakura_header_seed_from_committed_blocks = self.network.v2_p2p();
         state_config.checkpoint_sync = self.consensus.checkpoint_sync;
         state_config.vct_fast_sync = self.consensus.vct_fast_sync_enabled();
+        state_config.trace_dir = self.network.zakura.trace_dir.clone();
         // An unset read result limit serves every inbound peer's largest block request,
         // up to its own 8 GiB ceiling. The peer memory budget funds QUIC windows, so a
         // larger budget does not raise this limit.

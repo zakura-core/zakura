@@ -291,9 +291,10 @@ pub struct ZakuraBlockSyncConfig {
     /// past it the peer gets no more work until it makes progress or the liveness
     /// deadline parks its block-sync session.
     pub max_requests_without_block_progress: u32,
-    /// The minimum interval between `Status` messages this node sends on one connection.
-    /// The protocol's 30 s `Status` cadence applies first, so only a longer value slows
-    /// sends. The same interval also limits how often an inbound `Status` triggers a reply.
+    /// The minimum interval between `Status` range corrections this node sends on one
+    /// connection. Corrections wait at least 30 s anyway, so only a longer value slows them,
+    /// and a new tip always follows the protocol's one-second `Status` cadence. The same
+    /// interval also limits how often an inbound `Status` triggers a reply.
     #[serde(with = "zakura_chain::serialization::serde_adapters::duration")]
     pub status_refresh_interval: Duration,
     /// Percentage deviation from advertised body-size hints tolerated before soft scoring.
@@ -572,6 +573,7 @@ impl ZakuraBlockSyncConfig {
 
     /// The most request bytes one session may have reserved:
     /// `C + (floor_bypass_slots + 1)·k·B`. The default is 32 MiB + 3 × 2 MB.
+    #[cfg(test)]
     pub fn owner_reservation_ceiling(&self) -> u64 {
         self.owner_reservation_cap().floor
     }

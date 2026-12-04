@@ -25,6 +25,7 @@ use crate::{
             block::MAX_ON_DISK_HEIGHT,
             upgrade::{DbFormatChange, DbFormatChangeThreadHandle},
         },
+        static_file::{blocks_per_file, StaticFiles, STATIC_FILE_DIR},
     },
     write_database_format_version_to_disk, BoxError, Config, StateInitError,
 };
@@ -60,6 +61,7 @@ pub(crate) const PARALLEL_BLOCK_READ_THRESHOLD: usize = 16;
 pub mod prune;
 pub mod rollback;
 pub mod shielded;
+pub(crate) mod static_file;
 pub mod transparent;
 
 #[cfg(any(test, feature = "proptest-impl"))]
@@ -149,6 +151,9 @@ pub struct ZakuraDb {
 
     /// The inner low-level database wrapper for the RocksDB database.
     db: DiskDb,
+
+    /// Finalized transaction bodies moved out of `tx_by_loc`, see [`static_file`].
+    static_files: Arc<StaticFiles>,
 }
 
 impl ZakuraDb {
@@ -256,13 +261,31 @@ impl ZakuraDb {
             read_only,
         )?;
 
+        let static_file_dir = disk_db.path().join(STATIC_FILE_DIR);
+        let static_files = StaticFiles::open(
+            static_file_dir.clone(),
+            !read_only,
+            blocks_per_file(config.pruning_config().map(|pruning| pruning.tx_retention)),
+        )
+        .map_err(|source| StateInitError::StaticFiles {
+            path: static_file_dir,
+            source: Box::new(source),
+        })?;
+
         let mut db = ZakuraDb {
             config: Arc::new(config.clone()),
             read_capacity: ReadCapacity::new(config),
             debug_skip_format_upgrades,
             format_change_handle: None,
             db: disk_db,
+            static_files: Arc::new(static_files),
         };
+
+        // Like reth, check the static files against the database before anything
+        // reads them. A read-only secondary leaves that to the primary.
+        if !read_only {
+            db.heal_static_files()?;
+        }
 
         // Reject stale address-query state before any upgrade can modify it. This also
         // applies to read-only and offline utility opens, which skip format upgrades.
@@ -278,6 +301,20 @@ impl ZakuraDb {
         // longer be made safe: refuse to expose it at all, in every open mode.
         if is_unrepairable_vct_database(&db, disk_version_before_open.as_ref()) {
             return Err(StateInitError::VctSproutHistoryUnrepairable);
+        }
+
+        // A build without the `sprout` feature may have stopped maintaining the Sprout tree. A
+        // build with it would check pre-NU7 JoinSplits against that incomplete tree, so it
+        // refuses the database until nothing reads the Sprout tree again.
+        if shielded::MAINTAINS_SPROUT_TREE {
+            if let Some(skipped_from) = db.sprout_tree_skipped_from() {
+                if !db.sprout_tree_is_no_longer_read(network) {
+                    return Err(StateInitError::SproutTreeNotMaintained {
+                        path: db.path().to_owned(),
+                        skipped_from,
+                    });
+                }
+            }
         }
 
         // A test build can persist NU7 history snapshots that this build cannot read.
@@ -350,6 +387,22 @@ impl ZakuraDb {
     /// Return the admission pool that bulk reads cannot occupy.
     pub(crate) fn control_read_worker_capacity(&self) -> crate::request::ReadWorkerPool {
         self.read_capacity.control_workers.clone()
+    }
+
+    /// Charge `bytes` serialized from a non-finalized block to the read memory
+    /// budget, so they share its limit with serialized disk results.
+    ///
+    /// The bytes already exist, like a read worker's transient parser memory, so
+    /// a refusal drops them and returns an error.
+    pub(crate) fn retain_serialized_bytes(
+        &self,
+        bytes: Vec<u8>,
+    ) -> Result<
+        zakura_node_services::block_memory::OwnedPayload<Vec<u8>>,
+        zakura_node_services::block_memory::ReadMemoryExhausted,
+    > {
+        let charge = u64::try_from(bytes.capacity()).unwrap_or(u64::MAX);
+        self.read_capacity.memory.try_reserve(charge)?.retain(bytes)
     }
 
     /// Returns config for this database.
@@ -494,7 +547,12 @@ impl ZakuraDb {
 
                 // We block here because the checks are quick and database validity is
                 // consensus-critical.
-                if disk_version >= self.db.format_version_in_code() {
+                // Several instances shut the database down. The block write task shuts it down
+                // after its last commit, and the read service waits for that task first, so the
+                // first instance to claim the check sees the final database.
+                if disk_version >= self.db.format_version_in_code()
+                    && self.db.claim_shutdown_format_check()
+                {
                     DbFormatChange::check_new_blocks(self)
                         .run_format_change_or_check(
                             self,
@@ -549,21 +607,49 @@ impl ZakuraDb {
     /// Call this periodically (e.g., every 30 seconds) from a background task.
     pub(crate) fn export_metrics(&self) {
         self.db.export_metrics();
+        // Static file sizes stay far below `f64`'s exact integer range of 2^53 bytes.
+        ::metrics::gauge!("zakura.state.static_files.total_disk_size_bytes")
+            .set(self.static_files.committed_bytes() as f64);
     }
 
-    /// Returns the estimated total disk space usage of the database.
+    /// Returns the estimated total disk space usage of the database and its
+    /// transaction static files.
     pub fn size(&self) -> u64 {
-        self.db.size()
+        self.db.size() + self.static_files.committed_bytes()
     }
 
-    /// Returns the most recently cached disk space estimate.
+    /// Returns the most recently cached disk space estimate, including static files.
     pub(crate) fn cached_size(&self) -> u64 {
-        self.db.cached_size()
+        self.db.cached_size() + self.static_files.committed_bytes()
     }
 }
 
 #[cfg(test)]
 impl ZakuraDb {
+    /// Appends `blocks` to the static files without recording them, like a move
+    /// whose database write failed.
+    pub(crate) fn append_static_file_blocks_for_test(
+        &self,
+        blocks: &[(
+            zakura_chain::block::Height,
+            Vec<super::disk_format::RawBytes>,
+        )],
+    ) {
+        self.static_files
+            .append_blocks(blocks)
+            .expect("test blocks append above the static file tip");
+    }
+
+    /// Returns the bytes of the current SST files of the column family named `cf_name`.
+    pub(crate) fn live_sst_bytes_for_test(&self, cf_name: &str) -> u64 {
+        self.db.live_sst_bytes_for_test(cf_name)
+    }
+
+    /// Returns the paths of the current SST files of the column family named `cf_name`.
+    pub(crate) fn live_sst_paths_for_test(&self, cf_name: &str) -> Vec<std::path::PathBuf> {
+        self.db.live_sst_paths_for_test(cf_name)
+    }
+
     /// Returns every raw key and value in the column family named `cf_name`, in key order.
     pub(crate) fn raw_column_family_entries_for_test(
         &self,
@@ -689,6 +775,24 @@ mod tests {
             .expect("fixture version write succeeds");
     }
 
+    /// Every instance that shuts the database down used to rerun the full format check,
+    /// so a node shutdown ran it up to three times. Only the first shutdown runs it now.
+    #[test]
+    fn shutdown_format_check_runs_once_per_database() {
+        let _init_guard = zakura_test::init();
+        let (_cache, config) = persistent_config();
+        let network = Network::Mainnet;
+        let db = open(&config, &network, false).expect("a new database opens");
+        let mut first_owner = db.clone();
+
+        first_owner.shutdown(true);
+
+        assert!(
+            !db.db.claim_shutdown_format_check(),
+            "the first shutdown claims the format check for every clone of the database"
+        );
+    }
+
     /// A Mainnet database written by the original VCT fast path is missing historical Sprout
     /// anchors and can no longer be repaired, so it must be refused in every open mode.
     #[test]
@@ -708,6 +812,28 @@ mod tests {
                 "read_only = {read_only} startup must refuse an unrepairable VCT database"
             );
         }
+    }
+
+    /// A database still waiting for a format upgrade is not checked at shutdown, so its
+    /// shutdown must not stop a later shutdown in the current format from running the check.
+    #[test]
+    fn shutdown_of_an_older_format_does_not_claim_the_format_check() {
+        let _init_guard = zakura_test::init();
+        let (_cache, config) = persistent_config();
+        let network = Network::Mainnet;
+        let db = open(&config, &network, false).expect("a new database opens");
+        let mut first_owner = db.clone();
+        // Any version below the code version means the upgrade has not finished.
+        let older = Version::new(state_database_format_version_in_code().major - 1, 0, 0);
+        db.update_format_version_on_disk(&older)
+            .expect("the test can write the version file");
+
+        first_owner.shutdown(true);
+
+        assert!(
+            db.db.claim_shutdown_format_check(),
+            "a skipped check leaves the claim for a later shutdown"
+        );
     }
 
     /// The guard is narrow: it must not reject databases that are not missing Sprout history.

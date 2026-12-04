@@ -50,8 +50,11 @@ pub use commitment::{
     CHAIN_HISTORY_ACTIVATION_RESERVED,
 };
 pub use hash::Hash;
-pub use header::{BlockTimeError, CountedHeader, Header, ZCASH_BLOCK_VERSION};
+pub use header::{
+    BlockTimeError, CountedHeader, Header, MAX_SERIALIZED_HEADER_BYTES, ZCASH_BLOCK_VERSION,
+};
 pub use height::{Height, HeightDiff, TryIntoHeight};
+pub(crate) use serialize::check_max_block_bytes;
 pub use serialize::{SerializedBlock, MAX_BLOCK_BYTES};
 
 /// Re-assert the signed Zcash block-header version rule on an in-memory header.
@@ -162,6 +165,12 @@ impl BlockRef {
         self.0.transactions.iter().map(Arc::as_ref)
     }
 
+    /// Borrow a transaction by its block-order index in constant time, without
+    /// cloning its shared handle. Returns `None` if the index is out of bounds.
+    pub fn transaction_at(&self, index: usize) -> Option<&Transaction> {
+        self.0.transactions.get(index).map(Arc::as_ref)
+    }
+
     /// Number of allocated slots in the transaction vector.
     pub fn transaction_capacity(&self) -> usize {
         self.0.transactions.capacity()
@@ -212,11 +221,7 @@ impl BlockRef {
         self.0
             .transactions
             .first()
-            .and_then(|tx| tx.inputs().first())
-            .and_then(|input| match input {
-                transparent::Input::Coinbase { ref height, .. } => Some(*height),
-                _ => None,
-            })
+            .and_then(|tx| tx.coinbase_height())
     }
 
     /// Compute the hash of this block.

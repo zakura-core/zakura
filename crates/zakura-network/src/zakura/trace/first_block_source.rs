@@ -10,18 +10,14 @@ const DEFAULT_CAPACITY: usize = 50_000;
 /// The transport that delivered a complete block body.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum BlockBodySource {
-    /// Zakura native block sync or the Zakura inventory adapter.
+    /// Zakura native block sync.
     Zakura,
-
-    /// The legacy TCP peer set.
-    Legacy,
 }
 
 impl BlockBodySource {
     pub(super) const fn as_str(self) -> &'static str {
         match self {
             Self::Zakura => "zakura",
-            Self::Legacy => "legacy",
         }
     }
 }
@@ -103,20 +99,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn first_source_wins() {
+    fn a_hash_is_recorded_once() {
         let tracker = FirstBlockSourceTracker::with_capacity(2);
-        let legacy_first = block::Hash([1; 32]);
-        let zakura_first = block::Hash([2; 32]);
+        let hash = block::Hash([1; 32]);
 
-        assert!(tracker.record(legacy_first, BlockBodySource::Legacy));
-        assert!(!tracker.record(legacy_first, BlockBodySource::Zakura));
-        assert_eq!(tracker.source(legacy_first), Some(BlockBodySource::Legacy));
-
-        assert!(tracker.record(zakura_first, BlockBodySource::Zakura));
-        assert!(!tracker.record(zakura_first, BlockBodySource::Legacy));
-        assert_eq!(tracker.source(zakura_first), Some(BlockBodySource::Zakura));
+        assert!(tracker.record(hash, BlockBodySource::Zakura));
+        assert!(!tracker.record(hash, BlockBodySource::Zakura));
+        assert_eq!(tracker.source(hash), Some(BlockBodySource::Zakura));
         assert_eq!(BlockBodySource::Zakura.as_str(), "zakura");
-        assert_eq!(BlockBodySource::Legacy.as_str(), "legacy");
     }
 
     #[test]
@@ -126,7 +116,7 @@ mod tests {
         let second = block::Hash([2; 32]);
         let third = block::Hash([3; 32]);
 
-        assert!(tracker.record(first, BlockBodySource::Legacy));
+        assert!(tracker.record(first, BlockBodySource::Zakura));
         assert!(tracker.record(second, BlockBodySource::Zakura));
         assert!(tracker.record(third, BlockBodySource::Zakura));
 

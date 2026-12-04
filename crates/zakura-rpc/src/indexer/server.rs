@@ -40,6 +40,14 @@ const MAX_CONNECTIONS: usize = 64;
 /// Maximum number of concurrent HTTP/2 streams on each connection.
 const MAX_CONCURRENT_STREAMS_PER_CONNECTION: u32 = 64;
 
+/// Maximum encoded size of a request message, in bytes.
+///
+/// tonic rejects a longer message from its length prefix, before buffering or decoding it, so a
+/// caller cannot make the server allocate an oversized field that a handler would only reject
+/// afterwards. The largest valid request names every non-finalized chain tip and a receipt
+/// session, which takes under 400 bytes; tonic's default would admit 4 MiB.
+pub(crate) const MAX_REQUEST_MESSAGE_BYTES: usize = 4096;
+
 /// Maximum time an unauthenticated connection may spend negotiating TLS.
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -139,9 +147,9 @@ where
     let server_task: JoinHandle<Result<(), BoxError>> = spawn_erased(async move {
         // The generated service dispatches on the method path itself, and answers unknown
         // methods with `Unimplemented`, so a single service needs no tonic router.
-        server
-            .serve_with_incoming(IndexerServer::new(indexer_service), incoming)
-            .await?;
+        let indexer_server = IndexerServer::new(indexer_service)
+            .max_decoding_message_size(MAX_REQUEST_MESSAGE_BYTES);
+        server.serve_with_incoming(indexer_server, incoming).await?;
 
         Ok(())
     });
@@ -154,7 +162,7 @@ fn limited_tcp_incoming(
     listener: TcpListener,
     max_connections: usize,
 ) -> impl Stream<Item = io::Result<LimitedTcpStream>> {
-    let incoming = TcpIncoming::from(listener);
+    let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
     let connection_permits = Arc::new(Semaphore::new(max_connections));
 
     stream::unfold(
@@ -233,6 +241,35 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     use super::{limited_tcp_incoming, validate_transport};
+
+    #[tokio::test]
+    async fn enables_nodelay_on_accepted_connections() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("test listener should bind");
+            let listen_addr = listener
+                .local_addr()
+                .expect("bound listener should have an address");
+            let mut incoming = Box::pin(limited_tcp_incoming(listener, 1));
+
+            let _client = TcpStream::connect(listen_addr)
+                .await
+                .expect("test client should connect");
+            let server = incoming
+                .next()
+                .await
+                .expect("listener should remain open")
+                .expect("listener should accept the connection");
+
+            assert!(server
+                .inner
+                .nodelay()
+                .expect("TCP_NODELAY should be readable"));
+        })
+        .await
+        .expect("accepting a local test connection should finish within five seconds");
+    }
 
     #[tokio::test]
     async fn limits_accepted_connections() {

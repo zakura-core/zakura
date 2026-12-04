@@ -1,15 +1,23 @@
-//! Machine tests for [`RedialState`]: worked scenarios and a proptest against
-//! an independent model.
+//! Machine tests for [`RedialState`]: named scenarios, the `discovery_redial`
+//! machine target, and the real redial loop.
 //!
-//! The model restates the documented rules. It never calls the code it
-//! checks.
+//! [`replay_redial_bytes`] drives the production state and checks its
+//! invariants after every attempt (see `replay.rs`). The scenarios pin each
+//! rule with literal inputs and outputs.
 
-use proptest::prelude::*;
+use zakura_rt::sync::watch;
 
-use super::model::*;
+use super::replay::*;
 use super::state::{RedialNext, RedialStart, RedialState};
 use super::*;
-use crate::zakura::{trace::peer_label, ZAKURA_ALPN_MISMATCH_BACKOFF};
+use crate::zakura::{
+    machine_test::machine_target_tests,
+    trace::peer_label,
+    transport::{no_moves, MovedNodeIds, RegisteredPeers},
+    ZAKURA_ALPN_MISMATCH_BACKOFF,
+};
+
+const HEALTHY: Duration = ZAKURA_REDIAL_HEALTHY_CONNECTION;
 
 // Worked scenario: local limits retry at the initial backoff and leave the
 // remote-failure budget and the backoff growth untouched.
@@ -40,6 +48,33 @@ fn repeated_local_limits_keep_the_remote_failure_budget() {
     );
     // The second counted failure exhausts the budget of two.
     assert_eq!(state.record(DialResult::Failed), RedialNext::Stop);
+}
+
+/// A completed TLS handshake costs one attempt even when the authenticated
+/// peer cannot keep the slot.
+#[tokio::test]
+async fn authenticated_slot_refusals_count_toward_redial_backoff() {
+    use crate::zakura::handler::AUTHENTICATED_SLOT_LIMIT;
+
+    let initial = Duration::from_secs(1);
+    let mut state = RedialState::new(RedialPolicy::maintain_bounded(initial, 8 * initial, 3));
+    for (limit, expected) in [
+        (AUTHENTICATED_SLOT_LIMIT, RedialNext::RetryAfter(initial)),
+        (
+            AUTHENTICATED_SLOT_LIMIT,
+            RedialNext::RetryAfter(2 * initial),
+        ),
+        (AUTHENTICATED_SLOT_LIMIT, RedialNext::Stop),
+    ] {
+        let (registration, registered) = oneshot::channel();
+        drop(registration);
+        let result = score_dial(
+            async { Err(ZakuraHandlerError::ResourceLimit(limit)) },
+            registered,
+        )
+        .await;
+        assert_eq!(state.record(result), expected);
+    }
 }
 
 // A healthy connection keeps its outcome while its deregistration lags, and a
@@ -124,75 +159,39 @@ async fn score_dial_times_health_from_the_registered_report() {
     );
 }
 
-fn model_policy() -> impl Strategy<Value = ModelPolicy> {
-    let mode = prop_oneof![
-        (1usize..5, 1u64..120).prop_map(|(attempts, settle)| ModelMode::ConnectOnce {
-            attempts,
-            settle: Duration::from_secs(settle),
-        }),
-        Just(ModelMode::Maintain),
-        (1usize..5).prop_map(|attempts| ModelMode::MaintainBounded { attempts }),
-    ];
-    (mode, 1u64..30, 1u64..120).prop_map(|(mode, initial, max)| ModelPolicy {
-        mode,
-        initial: Duration::from_secs(initial),
-        max: Duration::from_secs(max),
-    })
+/// Maintained, initial backoff 1s, maximum 30s: a failure, a local limit, two
+/// failures, the last upgraded by a 60s lagging registration, then an ALPN
+/// mismatch.
+const WITNESS: &[u8] = &[0, 0, 29, 3, 0, 0, 7, 0, 0, 3, 0, 0, 3, 1, 60, 5, 0, 0];
+
+machine_target_tests! {
+    replay: replay_redial_bytes,
+    target: "discovery_redial",
+    decoder: 2,
+    witness: WITNESS => RedialReplaySummary {
+        scored: 5,
+        local_limits: 1,
+        resets: 1,
+        lagging_upgrades: 1,
+        stops: 0,
+    },
 }
 
-fn redial_op() -> impl Strategy<Value = RedialOp> {
-    let result = prop_oneof![
-        Just(DialResult::Healthy),
-        Just(DialResult::Failed),
-        Just(DialResult::AlpnMismatch),
-        Just(DialResult::LocalLimit),
-    ];
-    let lasted = prop::option::of(0u64..120);
-    prop_oneof![
-        (any::<bool>(), lasted.clone())
-            .prop_map(|(registered, lasted)| RedialOp::Start { registered, lasted }),
-        (result, lasted).prop_map(|(result, lagging)| RedialOp::Dial { result, lagging }),
-    ]
-}
-
-proptest! {
-    #![proptest_config(ProptestConfig::with_cases(256))]
-
-    #[test]
-    fn redial_state_matches_independent_model(
-        policy in model_policy(),
-        ops in prop::collection::vec(redial_op(), 1..64),
-    ) {
-        run(policy, ops, |_, _| {});
-    }
-
-    #[test]
-    fn redial_bytes_match_the_same_model(bytes in prop::collection::vec(any::<u8>(), 0..=512)) {
-        replay_redial_bytes(&bytes);
-    }
-}
-
+/// A bounded policy of three attempts scores a registration that lasted 70s
+/// as healthy, and stops at its first ALPN mismatch.
 #[test]
-#[allow(
-    clippy::print_stdout,
-    reason = "CI retains these applicability counters"
-)]
-fn redial_witness_exercises_limits_resets_and_lagging_registration() {
-    let summary = replay_redial_bytes(&[1, 0, 29, 3, 0, 0, 7, 0, 0, 3, 0, 0, 3, 1, 60, 5, 0, 0]);
+fn bounded_witness_scores_a_registration_and_stops() {
+    let summary = replay_redial_bytes(&[5, 0, 29, 3, 0, 0, 2, 1, 70, 5, 0, 0]);
     assert_eq!(
         summary,
         RedialReplaySummary {
-            scored: 5,
-            local_limits: 1,
+            scored: 3,
+            local_limits: 0,
             resets: 1,
-            lagging_upgrades: 1,
-            stops: 0
+            lagging_upgrades: 0,
+            stops: 1,
         }
     );
-    assert_eq!(replay_redial_bytes(&[0, 0, 29, 3, 0, 0]).stops, 1);
-    assert_eq!(replay_redial_bytes(&[0, 0, 29, 2, 0, 0]).resets, 1);
-    assert_eq!(replay_redial_bytes(&[]), RedialReplaySummary::default());
-    println!("tier=Machine target=discovery_redial decoder=1 {summary:?}");
 }
 
 fn failure_sequence() -> impl Iterator<Item = RedialOp> {
@@ -208,9 +207,9 @@ fn failure_sequence() -> impl Iterator<Item = RedialOp> {
     })
 }
 
-fn maintained_policy() -> ModelPolicy {
-    ModelPolicy {
-        mode: ModelMode::Maintain,
+fn policy(attempts: Option<usize>) -> Policy {
+    Policy {
+        attempts,
         initial: Duration::from_secs(1),
         max: Duration::from_secs(30),
     }
@@ -219,7 +218,7 @@ fn maintained_policy() -> ModelPolicy {
 #[test]
 #[should_panic(expected = "discovery/redial-policy")]
 fn redial_witness_rejects_resetting_after_failure() {
-    run(maintained_policy(), failure_sequence(), |state, _| {
+    run(policy(None), failure_sequence(), |state, _| {
         state.registration_changed()
     });
 }
@@ -227,11 +226,43 @@ fn redial_witness_rejects_resetting_after_failure() {
 #[test]
 #[should_panic(expected = "discovery/redial-policy")]
 fn redial_witness_rejects_charging_local_limits() {
-    run(maintained_policy(), failure_sequence(), |state, result| {
+    run(policy(Some(3)), failure_sequence(), |state, result| {
         if result == DialResult::LocalLimit {
             let _ = state.record(DialResult::Failed);
         }
     });
+}
+
+/// A maintained policy dials an unregistered peer, and scores a registered
+/// one's registration instead of dialing it again.
+#[test]
+fn a_maintained_policy_scores_a_registered_peer() {
+    let (initial, max) = (Duration::from_secs(1), Duration::from_secs(30));
+    for policy in [
+        RedialPolicy::maintain(initial, max),
+        RedialPolicy::maintain_bounded(initial, max, 3),
+    ] {
+        let state = RedialState::new(policy);
+        assert_eq!(state.start(false), RedialStart::Dial);
+        assert_eq!(state.start(true), RedialStart::ScoreRegistration);
+    }
+}
+
+/// A healthy attempt resets a bounded policy's failure budget and its backoff.
+#[test]
+fn a_healthy_attempt_restores_the_failure_budget() {
+    let (initial, max) = (Duration::from_secs(1), Duration::from_secs(30));
+    let mut state = RedialState::new(RedialPolicy::maintain_bounded(initial, max, 2));
+    assert_eq!(
+        state.record(DialResult::Failed),
+        RedialNext::RetryAfter(initial)
+    );
+    assert_eq!(state.record(DialResult::Healthy), RedialNext::RedialNow);
+    assert_eq!(
+        state.record(DialResult::Failed),
+        RedialNext::RetryAfter(initial)
+    );
+    assert_eq!(state.record(DialResult::Failed), RedialNext::Stop);
 }
 
 fn redial_test_peer_id() -> ZakuraPeerId {
@@ -250,7 +281,7 @@ where
 {
     run_dial_supervisor(
         peer_id,
-        registered,
+        RegisteredPeers::new(registered, no_moves()),
         ZakuraTrace::noop(),
         policy,
         CancellationToken::new(),
@@ -272,6 +303,37 @@ fn count_dial(
 
 fn dial_count(calls: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> usize {
     calls.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// A dial stopped while its attempt runs ends as soon as that attempt does,
+/// without the backoff a failed attempt would otherwise wait out.
+#[tokio::test(start_paused = true)]
+async fn dial_supervisor_stopped_during_an_attempt_ends_with_it() {
+    let (_tx, registered) = tokio::sync::watch::channel(Vec::<ZakuraPeerId>::new());
+    let stop = CancellationToken::new();
+    let dial = {
+        let stop = stop.clone();
+        move || {
+            let stop = stop.clone();
+            Box::pin(async move {
+                stop.cancel();
+                DialResult::Failed
+            }) as Pin<Box<dyn Future<Output = DialResult> + Send>>
+        }
+    };
+    let started = tokio::time::Instant::now();
+    let end = run_dial_supervisor(
+        redial_test_peer_id(),
+        RegisteredPeers::new(registered, no_moves()),
+        ZakuraTrace::noop(),
+        RedialPolicy::maintain(Duration::from_secs(1), Duration::from_secs(30)),
+        stop,
+        dial,
+    )
+    .await;
+
+    assert_eq!(end, RedialEnd::Ended);
+    assert_eq!(started.elapsed(), Duration::ZERO);
 }
 
 /// A `connect_once` dial that keeps failing gives up after `max_attempts`.
@@ -345,6 +407,50 @@ async fn dial_supervisor_connect_once_skips_stably_registered_peer() {
     .expect("an already-connected connect-once peer returns immediately");
 
     assert_eq!(dial_count(&calls), 0);
+}
+
+/// A supervisor that maintains a peer by an earlier node ID leaves it alone
+/// while the node is registered under the ID it moved to, and dials again
+/// once that registration ends.
+#[tokio::test]
+async fn dial_supervisor_follows_a_peer_to_the_id_it_moved_to() {
+    let earlier = redial_test_peer_id();
+    let now = ZakuraPeerId::new(vec![10u8; 32]).expect("32-byte node id is valid");
+    let node_id = |peer: &ZakuraPeerId| peer.node_id().expect("32 bytes are a node ID");
+    let mut moves = MovedNodeIds::default();
+    moves.learn(node_id(&earlier), node_id(&now));
+    let (_moved_tx, moved) = watch::channel(moves);
+    let (registered_tx, registered) = watch::channel(vec![now.clone()]);
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    // The policy of a configured bootstrap peer.
+    let policy = RedialPolicy::maintain(Duration::from_millis(1), Duration::from_millis(1));
+
+    let supervisor = tokio::spawn(run_dial_supervisor(
+        earlier,
+        RegisteredPeers::new(registered, moved),
+        ZakuraTrace::noop(),
+        policy,
+        CancellationToken::new(),
+        count_dial(&calls, DialResult::Failed),
+    ));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        dial_count(&calls),
+        0,
+        "the node is registered under the ID it moved to"
+    );
+
+    registered_tx
+        .send(Vec::new())
+        .expect("dial supervisor still watches registrations");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while dial_count(&calls) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the supervisor dials once the registration ends");
+    supervisor.abort();
 }
 
 /// A connect-once upgrade hand-off must not give up just because the peer
@@ -745,7 +851,7 @@ async fn a_stopped_supervisor_starts_no_new_attempt() {
         Duration::from_secs(60),
         run_dial_supervisor(
             redial_test_peer_id(),
-            registered,
+            RegisteredPeers::new(registered, no_moves()),
             ZakuraTrace::noop(),
             RedialPolicy::maintain(Duration::from_secs(1), Duration::from_secs(30)),
             stop,
@@ -836,7 +942,7 @@ async fn redial_attempts_trace_their_registration_phases() {
         Duration::from_secs(5),
         run_dial_supervisor(
             peer_id,
-            registered,
+            RegisteredPeers::new(registered, no_moves()),
             trace,
             RedialPolicy::connect_once(Duration::from_millis(1), Duration::from_millis(1), 2),
             CancellationToken::new(),
@@ -870,7 +976,7 @@ async fn a_scored_registration_traces_no_dial() {
     let (trace, mut rows) = captured_trace();
     let supervisor = tokio::spawn(run_dial_supervisor(
         peer_id,
-        registered,
+        RegisteredPeers::new(registered, no_moves()),
         trace,
         RedialPolicy::maintain_bounded(Duration::from_secs(1), Duration::from_secs(1), 1),
         CancellationToken::new(),
@@ -900,7 +1006,7 @@ async fn a_dropped_supervisor_traces_a_cancelled_dial() {
         || Box::pin(std::future::pending()) as Pin<Box<dyn Future<Output = DialResult> + Send>>;
     let supervised = run_dial_supervisor(
         redial_test_peer_id(),
-        registered,
+        RegisteredPeers::new(registered, no_moves()),
         trace,
         RedialPolicy::maintain(Duration::from_secs(1), Duration::from_secs(1)),
         CancellationToken::new(),
@@ -928,7 +1034,7 @@ async fn a_panicking_dial_traces_its_end() {
     };
     let supervisor = tokio::spawn(run_dial_supervisor(
         redial_test_peer_id(),
-        registered,
+        RegisteredPeers::new(registered, no_moves()),
         trace,
         RedialPolicy::maintain(Duration::from_secs(1), Duration::from_secs(1)),
         CancellationToken::new(),
@@ -941,4 +1047,41 @@ async fn a_panicking_dial_traces_its_end() {
 
     let phases: Vec<_> = rows().into_iter().map(|row| row.2).collect();
     assert_eq!(phases, ["recorded", "worker_panicked"]);
+}
+
+#[test]
+fn sixteen_failed_redialers_fit_the_handshake_cadence() {
+    use crate::zakura::{
+        handshake_cadence, HandshakeCadenceAdmission, HandshakeCounts,
+        DEFAULT_ZAKURA_MAX_CONNS_PER_IP, DEFAULT_ZAKURA_REDIAL_INITIAL_BACKOFF,
+        DEFAULT_ZAKURA_REDIAL_MAX_BACKOFF,
+    };
+    let cap = DEFAULT_ZAKURA_MAX_CONNS_PER_IP;
+    let cadence = handshake_cadence(cap);
+    let mut dialers: Vec<_> = (0..cap)
+        .map(|_| {
+            RedialState::new(RedialPolicy::maintain(
+                DEFAULT_ZAKURA_REDIAL_INITIAL_BACKOFF,
+                DEFAULT_ZAKURA_REDIAL_MAX_BACKOFF,
+            ))
+        })
+        .collect();
+    let mut counts = HandshakeCounts::default();
+    let host = "192.0.2.1".parse().unwrap();
+    let mut now = Instant::now();
+    for _ in 0..8 {
+        let mut next = None;
+        for dialer in &mut dialers {
+            assert_eq!(
+                counts.admit_cadence(host, true, cap, 1, now),
+                HandshakeCadenceAdmission::Admit
+            );
+            let RedialNext::RetryAfter(delay) = dialer.record(DialResult::Failed) else {
+                panic!("failed production dials must back off");
+            };
+            assert!(delay >= cadence.send_interval);
+            next = Some(next.map_or(delay, |earlier: Duration| earlier.min(delay)));
+        }
+        now += next.unwrap();
+    }
 }

@@ -1,6 +1,8 @@
 pub(super) mod gauge_recorder;
+mod progress;
 mod query_lifecycle;
 mod retention;
+mod rival_commit;
 
 use std::{
     collections::{BTreeSet, HashMap},
@@ -10,6 +12,7 @@ use zakura_node_services::block_memory::BlockHandle;
 
 use proptest::{prop_assert, prop_assert_eq};
 
+use super::wire::DecodedBlockPayload;
 use super::*;
 use super::{
     config::{
@@ -22,7 +25,7 @@ use super::{
     },
     peer_registry::{OutstandingMeta, PeerRegistry},
     reactor::{
-        node_id_from_block_peer_id, BS_ACTION_CONTROL_RESERVE, EMPTY_STATE_HEADER_QUIET_MIN_LAG,
+        BS_ACTION_CONTROL_RESERVE, EMPTY_STATE_HEADER_QUIET_MIN_LAG,
         EMPTY_STATE_HEADER_QUIET_PERIOD, NEEDED_BLOCK_QUERY_RETRY_DELAY,
     },
     reorder::*,
@@ -67,12 +70,8 @@ fn mainnet_blocks_1_to_3() -> Vec<Arc<block::Block>> {
     ]
 }
 
-fn raw_block_payload(block: &Arc<block::Block>) -> Arc<[u8]> {
-    let frame = BlockSyncMessage::Block(block.clone())
-        .encode_frame()
-        .expect("test block frame encodes");
-
-    Arc::from(frame.payload.into_boxed_slice())
+fn raw_block_payload(block: &Arc<block::Block>) -> DecodedBlockPayload {
+    DecodedBlockPayload::of_block(block)
 }
 
 fn forked_block(block: &Arc<block::Block>, nonce_tag: u8) -> Arc<block::Block> {
@@ -119,6 +118,7 @@ pub(super) fn fake_block_at_height(
         | Transaction::V4 { inputs, .. }
         | Transaction::V5 { inputs, .. } => &mut inputs[0],
         Transaction::V6 { inputs, .. } => &mut inputs[0],
+        Transaction::V7 { .. } => unreachable!("template blocks are pre-v7"),
     };
     match input {
         transparent::Input::Coinbase {
@@ -364,6 +364,7 @@ fn committed_view(
     epoch: u64,
 ) -> zakura_header_chain::CommittedHeaderChainView {
     zakura_header_chain::CommittedHeaderChainView::new(
+        snapshot.frontiers.verified_best,
         snapshot,
         zakura_header_chain::BodyWorkEpoch::new(epoch),
     )
@@ -795,8 +796,8 @@ fn state_is_only_frontier_publisher() {
 
     assert!(
         STATE_PUBLISHER.contains("pub struct Publisher")
-            && STATE_PUBLISHER
-                .contains("fn publish(&self, snapshot: EngineSnapshot, effect: TransitionEffect)"),
+            && STATE_PUBLISHER.contains("views: watch::Sender<CommittedHeaderChainView>")
+            && STATE_PUBLISHER.contains("self.views.send_replace("),
         "state must retain the sole committed-snapshot publisher"
     );
 }
@@ -1123,7 +1124,7 @@ fn persistent_body_alarm_metrics_expose_every_required_dimension() {
         .split_once("fn publish_body_unavailable_metrics")
         .expect("the body-unavailable metric publisher exists")
         .1
-        .split_once("fn node_id_from_block_peer_id")
+        .split_once("fn local_status")
         .expect("the metric publisher remains a focused function")
         .0;
     for required in [
@@ -1334,6 +1335,7 @@ fn window_request(height: u32) -> OutstandingBlockRange {
         queued_at: now,
         deadline: now,
         delivery_snapshot: test_delivery_snapshot(now),
+        max_response_bytes: 1,
         delivered_bytes: 0,
         received: ReceivedBlockTracker::default(),
     }
@@ -1360,6 +1362,7 @@ fn window_request_range(start: u32, count: u32) -> OutstandingBlockRange {
         queued_at: now,
         deadline: now,
         delivery_snapshot: test_delivery_snapshot(now),
+        max_response_bytes: 1,
         delivered_bytes: 0,
         received: ReceivedBlockTracker::default(),
     }
@@ -1469,12 +1472,13 @@ fn block_liveness_disconnects_silent_active_peer_after_default_timeout() {
     let mut window = download_window();
     window.outstanding.push(window_request(1));
     window.arm_liveness(now, timeout);
+    let deadline = window.block_liveness_deadline().unwrap();
 
     assert_eq!(
-        window.check_liveness(now + timeout - Duration::from_millis(1)),
+        window.check_liveness(deadline - Duration::from_millis(1)),
         LivenessOutcome::Ok
     );
-    assert_eq!(window.check_liveness(now + timeout), LivenessOutcome::Park);
+    assert_eq!(window.check_liveness(deadline), LivenessOutcome::Park);
 }
 
 /// The defensive `Disarm` arm in `check_liveness`: a block-liveness deadline that exists
@@ -1489,10 +1493,10 @@ fn block_liveness_disarms_a_deadline_set_without_a_request() {
 
     assert_eq!(window.check_liveness(now), LivenessOutcome::Ok);
 
-    window.block_liveness_deadline = Some(now);
+    window.liveness_base_deadline = Some(now);
     assert_eq!(window.check_liveness(now), LivenessOutcome::Disarm);
     window.clear_liveness_if_idle();
-    assert_eq!(window.block_liveness_deadline, None);
+    assert_eq!(window.block_liveness_deadline(), None);
     assert_eq!(window.check_liveness(now), LivenessOutcome::Ok);
 }
 
@@ -1527,6 +1531,152 @@ fn short_response_charges_one_reliability_failure_per_request_not_per_height() {
     );
 }
 
+/// The liveness deadline is the 32 s allowance plus the outstanding bytes'
+/// transfer time at 256 KiB/s. A 2 MB body adds 7.629 s, so a peer that
+/// delivers one every 39.6 s keeps its session.
+#[test]
+fn block_liveness_deadline_adds_transfer_time_at_the_minimum_rate() {
+    let allowance = ZakuraBlockSyncConfig::default().effective_liveness_timeout();
+    assert_eq!(allowance, Duration::from_secs(32));
+    let body = |height| {
+        let mut request = window_request(height);
+        request.max_response_bytes = 2_000_000;
+        assert_eq!(request.request.estimated_bytes, 1);
+        request
+    };
+    let transfer = admission::min_rate_transfer_time(2_000_000);
+    let mut now = Instant::now();
+    let mut window = download_window();
+    window.outstanding.push(body(1));
+    window.arm_liveness(now, allowance);
+    assert_eq!(
+        window.block_liveness_deadline(),
+        Some(now + allowance + transfer)
+    );
+
+    // A second request in the same episode adds no time: the next accepted
+    // body is at most one maximum body away on the ordered stream.
+    window.outstanding.push(body(2));
+    window.arm_liveness(now, allowance);
+    assert_eq!(
+        window.block_liveness_deadline(),
+        Some(now + allowance + transfer)
+    );
+
+    // Slow, continuous progress: one body just inside each deadline.
+    for height in 3..8 {
+        let deadline = window.block_liveness_deadline().unwrap();
+        now = deadline - Duration::from_millis(1);
+        assert_eq!(window.check_liveness(now), LivenessOutcome::Ok);
+        let key = window.outstanding.first_key().unwrap();
+        window.outstanding.remove(key);
+        window.outstanding.push(body(height));
+        window.note_block_progress(now, allowance);
+        assert_eq!(
+            window.block_liveness_deadline(),
+            Some(now + allowance + transfer)
+        );
+    }
+}
+
+/// Re-issuing one returned body without delivering it keeps the episode's
+/// deadline. The scheduler estimate equals the authorization here, so only
+/// the episode anchor separates this rule from charging each issue again.
+#[test]
+fn recycling_one_authorization_cannot_move_the_liveness_deadline() {
+    let start = Instant::now();
+    let base = Duration::from_secs(32);
+    let deadline = start + base + admission::min_rate_transfer_time(2_000_000);
+    let body = || {
+        let mut request = window_request(1);
+        request.request.estimated_bytes = 2_000_000;
+        request.request.expected_blocks[0].estimated_bytes = 2_000_000;
+        request.max_response_bytes = 2_000_000;
+        request
+    };
+    let mut window = download_window();
+    let mut key = window.outstanding.push(body());
+    window.arm_liveness(start, base);
+    assert_eq!(window.block_liveness_deadline(), Some(deadline));
+    for second in 1..=8 {
+        window.outstanding.remove(key).unwrap();
+        key = window.outstanding.push(body());
+        window.arm_liveness(start + Duration::from_secs(second), base);
+        assert_eq!(window.block_liveness_deadline(), Some(deadline));
+    }
+    assert_eq!(window.check_liveness(deadline), LivenessOutcome::Park);
+}
+
+/// A silent peer that keeps taking new requests still parks one maximum body
+/// after its episode's base: each new authorization adds no time.
+#[test]
+fn a_silent_peer_cannot_extend_liveness_with_new_requests() {
+    let start = Instant::now();
+    let base = Duration::from_secs(32);
+    let deadline = start + base + admission::min_rate_transfer_time(block::MAX_BLOCK_BYTES);
+    let range = |height| {
+        let mut range = window_request_range(height, 16);
+        range.max_response_bytes = MAX_BS_RESPONSE_BYTES;
+        range
+    };
+    let mut window = download_window();
+    let mut key = window.outstanding.push(range(1));
+    window.arm_liveness(start, base);
+    assert_eq!(window.block_liveness_deadline(), Some(deadline));
+    // The peer takes a replacement before each earlier request expires, so
+    // two 32 MiB authorizations are always live.
+    for issue in 1..5 {
+        let next = window.outstanding.push(range(1 + 16 * issue));
+        window.arm_liveness(start + Duration::from_secs(8 * u64::from(issue)), base);
+        window.outstanding.remove(key).unwrap();
+        key = next;
+        assert_eq!(window.block_liveness_deadline(), Some(deadline));
+    }
+    assert_eq!(window.check_liveness(deadline), LivenessOutcome::Park);
+}
+
+#[test]
+fn replacing_a_returned_range_cannot_carry_forward_its_transfer_time() {
+    let start = Instant::now();
+    let base = Duration::from_secs(32);
+    let transfer = admission::min_rate_transfer_time(2_000_000);
+    let mut window = download_window();
+    let range = |height| {
+        let mut range = window_request_range(height, 2);
+        range.max_response_bytes = 2_000_000;
+        range
+    };
+    let mut key = window.outstanding.push(range(1));
+    window.arm_liveness(start, base);
+    for second in 1..=4 {
+        // Remove the range the peer returned unavailable, then replace its
+        // still-wanted work. The old authorization adds no time to the new one.
+        window.outstanding.remove(key).unwrap();
+        assert_eq!(window.block_liveness_deadline(), Some(start + base));
+        key = window.outstanding.push(range(1));
+        window.arm_liveness(start + Duration::from_secs(second), base);
+        assert_eq!(
+            window.block_liveness_deadline(),
+            Some(start + base + transfer)
+        );
+    }
+
+    // A second range can be live concurrently. A received body consumes the
+    // first range's byte allowance even when its scheduler estimate was tiny.
+    let mut second = window_request_range(3, 2);
+    second.max_response_bytes = 1_000_000;
+    window.outstanding.push(second);
+    window.arm_liveness(start + Duration::from_secs(5), base);
+    let accepted_at = start + transfer;
+    window.outstanding.record_body_bytes(key, 1_500_000);
+    assert!(window.outstanding.mark_received(key, block::Height(1)));
+    window.note_block_progress(accepted_at, base);
+    assert_eq!(
+        window.block_liveness_deadline(),
+        Some(accepted_at + base + admission::min_rate_transfer_time(1_500_000))
+    );
+}
+
 #[test]
 fn block_liveness_progress_before_deadline_keeps_peer_alive() {
     let timeout = ZakuraBlockSyncConfig::default().effective_liveness_timeout();
@@ -1539,7 +1689,10 @@ fn block_liveness_progress_before_deadline_keeps_peer_alive() {
         now += timeout - Duration::from_millis(1);
         assert_eq!(window.check_liveness(now), LivenessOutcome::Ok);
         window.note_block_progress(now, timeout);
-        assert_eq!(window.block_liveness_deadline, Some(now + timeout));
+        assert_eq!(
+            window.block_liveness_deadline(),
+            Some(now + timeout + admission::min_rate_transfer_time(1))
+        );
     }
 }
 
@@ -1554,7 +1707,7 @@ fn block_liveness_disconnects_silent_peer_after_outstanding_drains() {
     window.outstanding.drain();
     window.disarm_liveness_after_progress_if_idle();
 
-    assert_eq!(window.block_liveness_deadline, Some(now + timeout));
+    assert_eq!(window.block_liveness_deadline(), Some(now + timeout));
     assert_eq!(window.check_liveness(now + timeout), LivenessOutcome::Park);
 }
 
@@ -1569,7 +1722,7 @@ fn block_liveness_disarms_when_satisfied_request_drains() {
     window.outstanding.drain();
     window.disarm_liveness_after_progress_if_idle();
 
-    assert_eq!(window.block_liveness_deadline, None);
+    assert_eq!(window.block_liveness_deadline(), None);
     assert_eq!(window.check_liveness(now + timeout), LivenessOutcome::Ok);
 }
 
@@ -1615,30 +1768,10 @@ fn block_liveness_resuming_after_idle_gets_fresh_deadline() {
     window.outstanding.push(window_request(2));
     window.arm_liveness(resumed, timeout);
 
-    assert_eq!(window.block_liveness_deadline, Some(resumed + timeout));
-}
-
-#[test]
-fn block_liveness_multi_block_range_progress_resets_each_body() {
-    let timeout = ZakuraBlockSyncConfig::default().effective_liveness_timeout();
-    let start = Instant::now();
-    let mut window = download_window();
-    window.outstanding.push(window_request_range(1, 3));
-    window.arm_liveness(start, timeout);
-
-    let first = start + Duration::from_secs(4);
-    window.note_block_progress(first, timeout);
-    assert_eq!(window.block_liveness_deadline, Some(first + timeout));
-
-    let second = first + Duration::from_secs(4);
-    assert_eq!(window.check_liveness(second), LivenessOutcome::Ok);
-    window.note_block_progress(second, timeout);
-    assert_eq!(window.block_liveness_deadline, Some(second + timeout));
-
-    let third = second + Duration::from_secs(4);
-    assert_eq!(window.check_liveness(third), LivenessOutcome::Ok);
-    window.note_block_progress(third, timeout);
-    assert_eq!(window.block_liveness_deadline, Some(third + timeout));
+    assert_eq!(
+        window.block_liveness_deadline(),
+        Some(resumed + timeout + admission::min_rate_transfer_time(1))
+    );
 }
 
 #[test]
@@ -1729,15 +1862,16 @@ fn backpressure_extends_liveness_instead_of_disconnecting() {
 
     window.outstanding.push(window_request(1));
     window.arm_liveness(now, timeout);
+    let deadline = window.block_liveness_deadline().unwrap();
     assert_eq!(
-        window.check_liveness(now + timeout),
+        window.check_liveness(deadline),
         LivenessOutcome::Park,
         "the deadline has expired: without backpressure this disconnects",
     );
 
     // Under local backpressure the routine extends instead of disconnecting.
-    let extended_at = now + timeout;
-    window.extend_liveness_deadline(extended_at, timeout);
+    let extended_at = deadline;
+    window.extend_liveness_deadline(timeout);
     assert_eq!(window.check_liveness(extended_at), LivenessOutcome::Ok);
 
     // The extension is bounded: once it too expires (congestion did not clear and no
@@ -2274,6 +2408,20 @@ fn codec_rejects_oversized_frame_and_oversized_block() {
 }
 
 #[test]
+fn codec_rejects_oversized_block_before_parsing() {
+    let max = usize::try_from(block::MAX_BLOCK_BYTES).expect("max block bytes fits in usize");
+    let mut payload = vec![0; 1 + max + 1];
+    payload[0] = MSG_BS_BLOCK;
+
+    assert!(payload.len() <= MAX_BS_MESSAGE_BYTES);
+    assert!(matches!(
+        BlockSyncMessage::decode(&payload),
+        Err(BlockSyncWireError::OversizedBlock { actual, max: limit })
+            if actual == max + 1 && limit == max
+    ));
+}
+
+#[test]
 fn codec_rejects_count_and_returned_over_cap() {
     let over_cap = MAX_BS_BLOCKS_PER_REQUEST + 1;
 
@@ -2456,41 +2604,6 @@ fn aggregate_response_cap_is_not_the_per_frame_cap() {
 // Those are now exercised end-to-end by the reactor integration tests below
 // (`reactor_fill_loop_*`, `reactor_keeps_issuing_*`); the WorkQueue itself only
 // owns dedup / servable-range eligibility, asserted here.
-
-#[test]
-fn work_queue_take_dedups_a_height_across_peers() {
-    // fanout = 1: a height taken by one peer leaves `pending`, so a second peer
-    // querying the same range cannot also take it.
-    let queue = work_queue_with(
-        0,
-        [
-            needed(1, BlockSizeEstimate::Advertised(10_000)),
-            needed(2, BlockSizeEstimate::Advertised(10_000)),
-            needed(3, BlockSizeEstimate::Advertised(10_000)),
-        ],
-    );
-
-    let first = queue.take_in_range(
-        block::Height(1),
-        block::Height(3),
-        MAX_BS_BLOCKS_PER_REQUEST as usize,
-    );
-    assert_eq!(
-        first.iter().map(|(height, _)| height.0).collect::<Vec<_>>(),
-        vec![1, 2, 3]
-    );
-    assert_eq!(queue.in_flight_len(), 3);
-
-    let second = queue.take_in_range(
-        block::Height(1),
-        block::Height(3),
-        MAX_BS_BLOCKS_PER_REQUEST as usize,
-    );
-    assert!(
-        second.is_empty(),
-        "a height taken by one peer must not be re-takable by another (dedup)"
-    );
-}
 
 #[test]
 fn work_queue_extend_dedups_against_pending_in_flight_and_floor() {
@@ -2720,48 +2833,24 @@ fn work_queue_first_unclaimed_above_is_floor_anchored_not_frontier_anchored() {
 }
 
 #[test]
-fn work_queue_first_unclaimed_above_ignores_entries_retained_at_or_below_a_forward_reset() {
-    // A *forward* destructive reset pins the floor and pops only the `> floor`
-    // suffix, so the whole `(old_floor, new_floor]` prefix stays claimed at or
-    // below the new floor. Those entries must not count toward the contiguity
-    // check, or they inflate it until a sparse range above the floor reads as
-    // gap-free and the cursor skips the very holes it exists to find.
+fn work_queue_first_unclaimed_above_ignores_entries_at_or_below_a_leading_caller_floor() {
+    // A caller floor ahead of the queue's own floor sits above some entries.
+    // Those entries must not count toward the contiguity check, or they
+    // inflate it until a sparse range above the caller floor reads as gap-free
+    // and the cursor skips the very holes it exists to find.
     let queue = work_queue_with(
         5,
-        (6..=20).map(|height| needed(height, BlockSizeEstimate::Advertised(100))),
+        [11, 12, 15, 16].map(|height| needed(height, BlockSizeEstimate::Advertised(100))),
     );
-    queue.reset_above(block::Height(12));
-    queue.extend(
-        test_work_scope(),
-        [
-            needed(15, BlockSizeEstimate::Advertised(100)),
-            needed(16, BlockSizeEstimate::Advertised(100)),
-        ],
-    );
+    // Keep one entry at or below the caller floor in each map.
+    queue.take_in_range(block::Height(12), block::Height(12), 1);
     assert_eq!(
         queue.first_unclaimed_above(block::Height(12)),
         Some(block::Height(13)),
-        "13 is unclaimed; the retained 6..=12 prefix must not hide it",
+        "13 is unclaimed; the entries at 11 and 12 must not hide it",
     );
 
-    // The same holds once the retained prefix is in flight rather than pending.
-    let queue = work_queue_with(
-        5,
-        (6..=20).map(|height| needed(height, BlockSizeEstimate::Advertised(100))),
-    );
-    queue.take_in_range(block::Height(6), block::Height(12), 7);
-    queue.reset_above(block::Height(12));
-    queue.extend(
-        test_work_scope(),
-        [needed(15, BlockSizeEstimate::Advertised(100))],
-    );
-    assert_eq!(
-        queue.first_unclaimed_above(block::Height(12)),
-        Some(block::Height(13)),
-    );
-
-    // With the hole filled, the fast path still reports the forward cursor even
-    // though the retained prefix is present.
+    // With the holes filled, the walk still reports the forward cursor.
     queue.extend(
         test_work_scope(),
         [
@@ -2771,53 +2860,7 @@ fn work_queue_first_unclaimed_above_ignores_entries_retained_at_or_below_a_forwa
     );
     assert_eq!(
         queue.first_unclaimed_above(block::Height(12)),
-        Some(block::Height(16)),
-    );
-}
-
-#[test]
-fn work_queue_take_respects_servable_range_contiguity_and_max() {
-    // Heights 10,11,12 then a gap then 20,21.
-    let queue = work_queue_with(
-        0,
-        [
-            needed(10, BlockSizeEstimate::Advertised(100)),
-            needed(11, BlockSizeEstimate::Advertised(100)),
-            needed(12, BlockSizeEstimate::Advertised(100)),
-            needed(20, BlockSizeEstimate::Advertised(100)),
-            needed(21, BlockSizeEstimate::Advertised(100)),
-        ],
-    );
-
-    // `max` bounds the chunk.
-    let chunk = queue.take_in_range(block::Height(10), block::Height(30), 2);
-    assert_eq!(
-        chunk.iter().map(|(height, _)| height.0).collect::<Vec<_>>(),
-        vec![10, 11]
-    );
-
-    // The chunk stops at the gap (12 then nothing until 20): a take over the full
-    // range returns only the contiguous run 12, not 12,20,21.
-    let run = queue.take_in_range(
-        block::Height(12),
-        block::Height(30),
-        MAX_BS_BLOCKS_PER_REQUEST as usize,
-    );
-    assert_eq!(
-        run.iter().map(|(height, _)| height.0).collect::<Vec<_>>(),
-        vec![12],
-        "take must stop at the first gap so the chunk is one contiguous request"
-    );
-
-    // `low` excludes lower heights; the next contiguous run is 20,21.
-    let high = queue.take_in_range(
-        block::Height(20),
-        block::Height(30),
-        MAX_BS_BLOCKS_PER_REQUEST as usize,
-    );
-    assert_eq!(
-        high.iter().map(|(height, _)| height.0).collect::<Vec<_>>(),
-        vec![20, 21]
+        Some(block::Height(17)),
     );
 }
 
@@ -3901,29 +3944,6 @@ fn release_reserved_heights_skips_received_body_owned_by_sequencer() {
 }
 
 #[test]
-fn work_queue_take_does_not_clamp_high_to_floor() {
-    // The download floor is NOT an upper bound on a take: a peer fetches as far
-    // above the floor as its servable range allows.
-    let queue = work_queue_with(
-        0,
-        (100..=104)
-            .map(|height| needed(height, BlockSizeEstimate::Advertised(100)))
-            .collect::<Vec<_>>(),
-    );
-    // Floor stays at 0; heights are far above it.
-    let taken = queue.take_in_range(
-        block::Height(100),
-        block::Height(104),
-        MAX_BS_BLOCKS_PER_REQUEST as usize,
-    );
-    assert_eq!(
-        taken.iter().map(|(height, _)| height.0).collect::<Vec<_>>(),
-        vec![100, 101, 102, 103, 104],
-        "heights far above the floor are takable; the floor never clamps the take"
-    );
-}
-
-#[test]
 fn work_queue_preserves_work_item_estimate_through_take_and_return() {
     // The size estimate (feeds the size-hint tolerance check) is preserved as
     // a height moves pending → in_flight → pending. Estimator overridden so the
@@ -3964,9 +3984,10 @@ fn work_queue_advance_floor_and_reset_above_gc_both_maps() {
     assert!(queue.pending_contains(block::Height(4)));
 
     // reset_above drops > floor from both maps (reset dropped their buffers).
+    // Raising the floor also drops the committed h4, as advance_floor would.
     queue.take_in_range(block::Height(4), block::Height(4), 1); // h4 → in flight
     queue.reset_above(block::Height(4));
-    assert!(queue.in_flight_contains(block::Height(4)));
+    assert!(!queue.in_flight_contains(block::Height(4)));
     assert!(!queue.pending_contains(block::Height(5)));
     assert!(!queue.pending_contains(block::Height(6)));
     assert_eq!(queue.pending_len(), 0);
@@ -4555,7 +4576,8 @@ async fn reactor_timeout_recovery_is_local_and_healthy_peer_keeps_filling() {
 #[tokio::test]
 async fn block_liveness_parks_silent_peer_and_traces_reason() {
     // The first no-progress deadline parks the peer for its cooldown. Its
-    // unended request then closes the connection (see `WriterFence`).
+    // unended request resets the session and keeps the connection (see
+    // `regulation::stall`).
     let mut capture = TraceCapture::for_test("block_liveness_parks_silent_peer_and_traces_reason")
         .expect("trace capture initializes");
     let mut config = immediate_body_download_config();
@@ -4633,8 +4655,8 @@ async fn block_liveness_parks_silent_peer_and_traces_reason() {
     .await
     .expect("silent active peer is parked by block-progress liveness");
     assert!(
-        connection_cancel.is_cancelled(),
-        "parking a session with an unended request closes the connection",
+        !connection_cancel.is_cancelled(),
+        "a first stall resets the session and keeps the connection",
     );
 
     capture.flush().await;
@@ -4776,8 +4798,8 @@ async fn check_cold_probe_deadline(expired: bool) {
     .await
     .expect("an unproven peer is still parked at its liveness deadline");
     assert!(
-        connection_cancel.is_cancelled(),
-        "parking a session with an unended request closes the connection",
+        !connection_cancel.is_cancelled(),
+        "a first stall resets the session and keeps the connection",
     );
 
     reactor_task.abort();
@@ -4952,28 +4974,6 @@ fn work_queue_diagnostics_report_runs_min_and_max() {
 }
 
 #[test]
-fn work_queue_keeps_pending_ordered_by_height() {
-    // A BTreeMap keeps the lowest needed height first regardless of extend order,
-    // so a newly-needed lower height never sits behind later queued work.
-    let queue = super::work_queue::WorkQueue::new(block::Height(0), ByteBudget::new(u64::MAX));
-    queue.extend(
-        test_work_scope(),
-        [needed(20, BlockSizeEstimate::Advertised(100))],
-    );
-    queue.extend(
-        test_work_scope(),
-        [needed(10, BlockSizeEstimate::Advertised(100))],
-    );
-    assert_eq!(queue.min_pending(), Some(block::Height(10)));
-    let taken = queue.take_in_range(block::Height(1), block::Height(30), 1);
-    assert_eq!(
-        taken[0].0,
-        block::Height(10),
-        "lower work must be taken before higher work"
-    );
-}
-
-#[test]
 fn reorder_drains_only_contiguous_prefix_and_reports_dropped_bytes() {
     // The reorder buffer never touches the byte budget: it maintains only the
     // retained-size accounting (`buffered_bytes`) the resident gate reads, and
@@ -5137,7 +5137,15 @@ impl TestSequencer {
     ) -> AcceptOutcome {
         let facts = self.payloads.insert(body);
         let result = self.policy.accept_buffered_body(
-            owner, source, height, hash, previous, facts, bytes, estimate, peer,
+            owner,
+            source,
+            height,
+            hash,
+            previous,
+            facts,
+            bytes,
+            estimate,
+            super::events::BlockSupplier { peer, conn_id: 0 },
         );
         if matches!(result, AcceptOutcome::Redundant { .. }) {
             self.payloads.release(facts.id);
@@ -7505,6 +7513,7 @@ fn outstanding_three_block_range() -> OutstandingBlockRange {
         queued_at: now,
         deadline: now,
         delivery_snapshot: test_delivery_snapshot(now),
+        max_response_bytes: 1,
         delivered_bytes: 0,
         received: ReceivedBlockTracker::default(),
     }
@@ -7882,6 +7891,7 @@ fn underestimated_body_is_buffered_and_releases_only_its_estimate() {
         queued_at: now,
         deadline: now,
         delivery_snapshot: test_delivery_snapshot(now),
+        max_response_bytes: 1,
         delivered_bytes: 0,
         received: ReceivedBlockTracker::default(),
     };
@@ -10876,6 +10886,7 @@ async fn reactor_accepts_blocks_done_after_completed_range() {
         if let BlockSyncAction::Misbehavior {
             peer: action_peer,
             reason,
+            ..
         } = action
         {
             assert_ne!(
@@ -10894,7 +10905,7 @@ async fn reactor_accepts_blocks_done_after_completed_range() {
 // Fanout > 1 is removed in WorkQueue (a height is taken by exactly one peer), so the
 // "in flight on another peer" scenario no longer exists. The structural property
 // — a taken (in_flight) height is not re-takable — is now covered by the
-// WorkQueue unit test `work_queue_take_dedups_a_height_across_peers`.
+// work-queue state test `adjacent_takes_by_two_peers_stay_disjoint`.
 
 #[tokio::test]
 async fn checkpoint_hole_disconnect_retries_first_missing_height_with_fresh_peer() {
@@ -12172,15 +12183,11 @@ async fn reactor_fast_forward_reset_releases_abandoned_budget_and_keeps_peer() {
 #[tokio::test]
 async fn reactor_competing_fork_download_switches_to_current_header_hashes() {
     let blocks = mainnet_blocks_1_to_3();
-    let (tip_tx, tip_rx) = watch::channel((block::Height(1), blocks[0].hash()));
-    let startup = header_tip_startup(
-        BlockSyncFrontiers {
-            finalized_height: block::Height(0),
-            verified_block_tip: block::Height(1),
-            verified_block_hash: blocks[0].hash(),
-        },
-        (block::Height(1), blocks[0].hash()),
-        tip_rx,
+    let finalized =
+        zakura_header_chain::Frontier::new(block::Height(0), blocks[0].header.previous_block_hash);
+    let parent = zakura_header_chain::Frontier::new(block::Height(1), blocks[0].hash());
+    let (snapshots, startup) = committed_block_sync_startup(
+        committed_snapshot(1, 1, 1, finalized, parent, parent),
         immediate_body_download_config(),
     );
     let (handle, mut actions, reactor_task) =
@@ -12200,9 +12207,11 @@ async fn reactor_competing_fork_download_switches_to_current_header_hashes() {
     )
     .await;
 
-    tip_tx
-        .send((block::Height(3), blocks[2].hash()))
-        .expect("tip watch is live");
+    let old_tip = zakura_header_chain::Frontier::new(block::Height(3), blocks[2].hash());
+    snapshots.send_replace(Some(committed_view(
+        committed_snapshot(2, 2, 1, finalized, parent, old_tip),
+        0,
+    )));
     while !matches!(
         next_action(&mut actions).await,
         BlockSyncAction::QueryNeededBlocks { .. }
@@ -12219,14 +12228,21 @@ async fn reactor_competing_fork_download_switches_to_current_header_hashes() {
         (block::Height(2), 1)
     );
 
-    handle
-        .send(BlockSyncEvent::ChainTipReset(BlockSyncFrontiers {
-            finalized_height: block::Height(0),
-            verified_block_tip: block::Height(1),
-            verified_block_hash: blocks[0].hash(),
-        }))
-        .await
-        .expect("reset event queues");
+    // Both publications happen before this current-thread reactor can poll the watch.
+    // The switch invalidated the request even though the latest transition only extended headers.
+    let replacement = forked_block(&blocks[1], 42);
+    let replacement_tip = zakura_header_chain::Frontier::new(block::Height(2), replacement.hash());
+    let mut child = (*blocks[2]).clone();
+    Arc::make_mut(&mut child.header).previous_block_hash = replacement.hash();
+    let extended_tip = zakura_header_chain::Frontier::new(block::Height(3), child.hash());
+    snapshots.send_replace(Some(committed_view(
+        committed_snapshot(3, 3, 1, finalized, parent, replacement_tip),
+        1,
+    )));
+    snapshots.send_replace(Some(committed_view(
+        committed_snapshot(4, 4, 1, finalized, parent, extended_tip),
+        1,
+    )));
     // The old range stays live until its ending, so the peer ends it before the
     // new fork's height 2 can be requested without overlap.
     send_inbound(
@@ -12239,11 +12255,7 @@ async fn reactor_competing_fork_download_switches_to_current_header_hashes() {
     .await;
     // reset (`reset_above`) and the producer are decoupled, so re-supply the
     // new-fork metadata on every query until the height-2 re-fetch appears.
-    let new_fork_meta = vec![BlockSyncBlockMeta {
-        height: block::Height(2),
-        hash: block::Hash([222; 32]),
-        size: BlockSizeEstimate::Advertised(block_size(&blocks[1])),
-    }];
+    let new_fork_meta = vec![block_meta(&replacement)];
     loop {
         tokio::select! {
             biased;
@@ -12376,115 +12388,7 @@ async fn reactor_legacy_commit_dedups_inflight_request_and_reuses_budget() {
 }
 
 #[tokio::test]
-async fn reactor_accepts_rapid_status_growth_without_spam_score() {
-    let config = ZakuraBlockSyncConfig::default();
-    let (tip_tx, tip_rx) = genesis_tip_channel();
-    drop(tip_tx);
-    let startup = genesis_startup(tip_rx, config.clone());
-    let (handle, mut actions, reactor_task) =
-        spawn_block_sync_reactor(startup).expect("valid block-sync config");
-    let service = BlockSyncService::new_with_handle_for_test(config, handle);
-    let peer_id = peer(46);
-    let (inbound_tx, inbound_rx) = framed_channel(8);
-    let (outbound_tx, mut outbound_rx) = framed_channel(8);
-    let streams = HashMap::from([(ZAKURA_STREAM_BLOCK_SYNC, (inbound_rx, outbound_tx))]);
-    service.add_peer(Peer::new_with_direction(
-        peer_id.clone(),
-        None,
-        ZAKURA_CAP_BLOCK_SYNC_REGULATED,
-        ServicePeerDirection::Outbound,
-        streams,
-        CancellationToken::new(),
-    ));
-    wait_for_outbound_status(&mut outbound_rx).await;
-
-    for servable_high in [block::Height(1), block::Height(2)] {
-        let hash_byte = u8::try_from(servable_high.0).expect("test height fits in u8");
-        inbound_tx
-            .send(
-                BlockSyncMessage::Status(BlockSyncStatus {
-                    servable_low: block::Height(1),
-                    servable_high,
-                    tip_hash: block::Hash([hash_byte; 32]),
-                    max_blocks_per_response: 4,
-                    max_inflight_requests: 1,
-                    max_response_bytes: MAX_BS_RESPONSE_BYTES,
-                })
-                .encode_frame()
-                .expect("status encodes"),
-            )
-            .await
-            .expect("status frame queues");
-    }
-
-    let quiet = tokio::time::timeout(Duration::from_millis(100), async {
-        while let Some(action) = actions.recv().await {
-            if let BlockSyncAction::Misbehavior { reason, .. } = action {
-                panic!("rapid status growth was misclassified: {reason:?}");
-            }
-        }
-    })
-    .await;
-    assert!(quiet.is_err());
-
-    reactor_task.abort();
-}
-
-#[tokio::test]
-async fn reactor_ignores_redundant_status_burst_without_spam_score() {
-    let config = ZakuraBlockSyncConfig::default();
-    let (tip_tx, tip_rx) = genesis_tip_channel();
-    drop(tip_tx);
-    let startup = genesis_startup(tip_rx, config.clone());
-    let (handle, mut actions, reactor_task) =
-        spawn_block_sync_reactor(startup).expect("valid block-sync config");
-    let service = BlockSyncService::new_with_handle_for_test(config, handle);
-    let peer_id = peer(47);
-    let (inbound_tx, inbound_rx) = framed_channel(8);
-    let (outbound_tx, mut outbound_rx) = framed_channel(8);
-    let streams = HashMap::from([(ZAKURA_STREAM_BLOCK_SYNC, (inbound_rx, outbound_tx))]);
-    service.add_peer(Peer::new_with_direction(
-        peer_id.clone(),
-        None,
-        ZAKURA_CAP_BLOCK_SYNC_REGULATED,
-        ServicePeerDirection::Outbound,
-        streams,
-        CancellationToken::new(),
-    ));
-    wait_for_outbound_status(&mut outbound_rx).await;
-
-    let status = BlockSyncMessage::Status(BlockSyncStatus {
-        servable_low: block::Height(1),
-        servable_high: block::Height(1),
-        tip_hash: block::Hash([1; 32]),
-        max_blocks_per_response: 4,
-        max_inflight_requests: 1,
-        max_response_bytes: MAX_BS_RESPONSE_BYTES,
-    })
-    .encode_frame()
-    .expect("status encodes");
-    for _ in 0..3 {
-        inbound_tx
-            .send(status.clone())
-            .await
-            .expect("redundant status queues");
-    }
-
-    let quiet = tokio::time::timeout(Duration::from_millis(100), async {
-        while let Some(action) = actions.recv().await {
-            if let BlockSyncAction::Misbehavior { reason, .. } = action {
-                panic!("redundant status burst was misclassified: {reason:?}");
-            }
-        }
-    })
-    .await;
-    assert!(quiet.is_err());
-
-    reactor_task.abort();
-}
-
-#[tokio::test]
-async fn mismatched_header_retires_the_connection_without_a_fault_report() {
+async fn mismatched_header_retires_the_session_without_a_fault_report() {
     let (tip_tx, handle, mut actions, reactor_task) =
         spawn_genesis_reactor(immediate_body_download_config());
     let service = BlockSyncService::new_with_handle_for_test(
@@ -12558,9 +12462,17 @@ async fn mismatched_header_retires_the_connection_without_a_fault_report() {
 
     // Height-only requests do not commit the supplier to our chain, so this is
     // a local incompatibility rather than a peer fault.
-    tokio::time::timeout(Duration::from_secs(1), connection_cancel.cancelled())
-        .await
-        .expect("a header that does not match the next expected hash retires the connection");
+    await_until(
+        "a mismatched header retires the session",
+        Duration::from_secs(1),
+        || handle.peer_snapshot().outbound_peers == 0,
+    )
+    .await
+    .expect("a header that does not match the next expected hash retires the session");
+    assert!(
+        !connection_cancel.is_cancelled(),
+        "retiring the session keeps the connection"
+    );
     while let Ok(action) = actions.try_recv() {
         assert!(
             !matches!(action, BlockSyncAction::Misbehavior { .. }),
@@ -12758,8 +12670,16 @@ async fn reactor_scores_exact_supplier_for_commitment_matching_consensus_invalid
     // and wait for the misbehavior; if it never arrives the `next_action` timeout
     // fails the test (the peer was not scored).
     let scored = loop {
-        if let BlockSyncAction::Misbehavior { peer, reason } = next_action(&mut actions).await {
+        if let BlockSyncAction::Misbehavior {
+            peer,
+            conn_id,
+            reason,
+        } = next_action(&mut actions).await
+        {
             assert_eq!(peer, bad_peer);
+            // The verdict names the supplying registration, which the helper
+            // gives connection ID 0.
+            assert_eq!(conn_id, Some(0));
             assert_eq!(
                 reason,
                 BlockSyncMisbehavior::ConsensusBodyInvalid(invalid.clone())
@@ -13268,88 +13188,6 @@ async fn committed_reanchor_requeries_while_downloads_in_flight() {
         )))
         .expect("the committed snapshot receiver is live");
     wait_for_query_needed_blocks(&mut actions, block::Height(0), block::Height(3)).await;
-
-    reactor_task.abort();
-}
-
-/// A late commit can move the verified tip off the selected chain to the
-/// selected tip's height, as when a fork with more work replaces the
-/// committed block's height. The body-work epoch changes, and block sync
-/// resets its floor to the replaced block. Only storage's needed-blocks
-/// answer names the common ancestor, so block sync must still ask once its
-/// floor reaches the selected tip, and then reset to the ancestor.
-#[tokio::test]
-async fn off_selected_commit_at_the_selected_height_requeries_the_anchor() {
-    let ancestor = (2, block::Hash([0x02; 32]));
-    let replaced = (3, block::Hash([0x33; 32]));
-    let fork_tip = (3, block::Hash([0x43; 32]));
-    let initial = test_committed_snapshot(1, 1, 1, (0, block::Hash([0; 32])), ancestor, fork_tip);
-    let (snapshots, startup) =
-        committed_block_sync_startup(initial, immediate_body_download_config());
-    let (handle, mut actions, reactor_task) =
-        spawn_block_sync_reactor(startup).expect("valid block-sync config");
-    let sequencer_view = handle
-        .routine_wiring
-        .as_ref()
-        .expect("the test reactor exposes routine wiring")
-        .view
-        .clone();
-    let answer = |query_id, scope| BlockSyncEvent::ScopedNeededBlocks {
-        query_id,
-        scope,
-        body_anchor: zakura_header_chain::Frontier::new(block::Height(ancestor.0), ancestor.1),
-        blocks: vec![BlockSyncBlockMeta {
-            height: block::Height(fork_tip.0),
-            hash: fork_tip.1,
-            size: BlockSizeEstimate::Unknown,
-        }],
-    };
-    let BlockSyncAction::QueryNeededBlocks {
-        query_id, scope, ..
-    } = next_action(&mut actions).await
-    else {
-        panic!("startup queries the needed blocks");
-    };
-    handle
-        .send(answer(query_id, scope))
-        .await
-        .expect("the startup answer queues");
-
-    // The replaced block commits after the fork took its height.
-    snapshots
-        .send(Some(committed_view(
-            test_committed_snapshot(2, 1, 2, (0, block::Hash([0; 32])), replaced, fork_tip),
-            1,
-        )))
-        .expect("the committed snapshot receiver is live");
-    await_until(
-        "the epoch change resets the floor to the replaced block",
-        Duration::from_secs(1),
-        || sequencer_view.borrow().verified_tip == block::Height(replaced.0),
-    )
-    .await
-    .expect("the epoch change resets block sync");
-
-    // Storage answers every query with the common ancestor.
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while sequencer_view.borrow().verified_tip != block::Height(ancestor.0)
-        && Instant::now() < deadline
-    {
-        if let Ok(Some(BlockSyncAction::QueryNeededBlocks {
-            query_id, scope, ..
-        })) = tokio::time::timeout(Duration::from_millis(50), actions.recv()).await
-        {
-            handle
-                .send(answer(query_id, scope))
-                .await
-                .expect("the answer queues");
-        }
-    }
-    assert_eq!(
-        sequencer_view.borrow().verified_tip,
-        block::Height(ancestor.0),
-        "block sync resets to the common ancestor"
-    );
 
     reactor_task.abort();
 }
@@ -14158,16 +13996,15 @@ async fn stale_needed_block_completion_cannot_clear_a_newer_query() {
     let BlockSyncAction::QueryNeededBlocks {
         query_id: first_query_id,
         scope: first_scope,
+        best_header_tip: block::Height(10),
         ..
     } = next_action(&mut actions).await
     else {
         panic!("startup must query needed blocks");
     };
 
-    handle
-        .send(BlockSyncEvent::NeededBlocks(Vec::new()))
-        .await
-        .expect("test fixture clears the first pending query");
+    // Keep the first query pending until the new tip supersedes it. Clearing it
+    // early lets the refill timer issue another query for the old tip.
     handle
         .send(BlockSyncEvent::HeaderTipChanged {
             height: block::Height(11),
@@ -14179,6 +14016,7 @@ async fn stale_needed_block_completion_cannot_clear_a_newer_query() {
     let BlockSyncAction::QueryNeededBlocks {
         query_id: second_query_id,
         scope: second_scope,
+        best_header_tip: block::Height(11),
         ..
     } = next_action(&mut actions).await
     else {
@@ -14319,6 +14157,7 @@ async fn failed_needed_block_query_keeps_retrying_when_action_queue_is_full() {
     while action_sender.capacity() > 0 {
         action_sender
             .try_send(BlockSyncAction::Misbehavior {
+                conn_id: None,
                 peer: peer(0xfe),
                 reason: BlockSyncMisbehavior::InvalidBlock,
             })
@@ -14771,6 +14610,7 @@ async fn serving_flood_cannot_consume_needed_query_retry() {
         wiring
             .actions
             .try_send(BlockSyncAction::Misbehavior {
+                conn_id: None,
                 peer: peer(0xfe),
                 reason: BlockSyncMisbehavior::InvalidBlock,
             })
@@ -14900,6 +14740,7 @@ async fn misbehavior_flood_cannot_consume_needed_query_capacity() {
         wiring
             .actions
             .try_send(BlockSyncAction::Misbehavior {
+                conn_id: None,
                 peer: peer(0xfe),
                 reason: BlockSyncMisbehavior::InvalidBlock,
             })
@@ -15038,8 +14879,7 @@ async fn reactor_publishes_block_sync_candidate_gap() {
         .await
         .expect("status queues");
 
-    let peer_node_id =
-        node_id_from_block_peer_id(&peer_id).expect("test peer id is a valid node id");
+    let peer_node_id = peer_id.node_id().expect("test peer id is a valid node id");
     tokio::time::timeout(Duration::from_secs(1), async {
         loop {
             candidates
@@ -15166,92 +15006,6 @@ async fn testnet_fork_body_keeps_selected_body_despite_wrong_branch_hint() {
     }
 }
 
-#[tokio::test]
-async fn oversize_body_hint_keeps_the_body_without_scoring_the_supplier() {
-    let mut config = ZakuraBlockSyncConfig {
-        size_deviation_tolerance: 100,
-        ..immediate_body_download_config()
-    };
-    config.peer_limits.outbound_queue_depth = 8;
-    let (tip_tx, handle, mut actions, reactor_task, service) = spawn_genesis_service(config);
-    let peer = peer(42);
-    let (inbound_tx, inbound_rx) = framed_channel(8);
-    let (outbound_tx, mut outbound_rx) = framed_channel(8);
-    let streams = HashMap::from([(ZAKURA_STREAM_BLOCK_SYNC, (inbound_rx, outbound_tx))]);
-    service.add_peer(Peer::new_with_direction(
-        peer,
-        None,
-        ZAKURA_CAP_BLOCK_SYNC_REGULATED,
-        ServicePeerDirection::Outbound,
-        streams,
-        CancellationToken::new(),
-    ));
-
-    inbound_tx
-        .send(
-            BlockSyncMessage::Status(BlockSyncStatus {
-                servable_low: block::Height(1),
-                servable_high: block::Height(1),
-                tip_hash: block::Hash([1; 32]),
-                max_blocks_per_response: 4,
-                max_inflight_requests: 1,
-                max_response_bytes: MAX_BS_RESPONSE_BYTES,
-            })
-            .encode_frame()
-            .expect("status encodes"),
-        )
-        .await
-        .expect("status queues");
-    let block = mainnet_block(&BLOCK_MAINNET_1_BYTES);
-    tip_tx
-        .send((block::Height(1), block.hash()))
-        .expect("tip watch is live");
-    while !matches!(
-        next_action(&mut actions).await,
-        BlockSyncAction::QueryNeededBlocks { .. }
-    ) {}
-    handle
-        .send(BlockSyncEvent::NeededBlocks(vec![BlockSyncBlockMeta {
-            height: block::Height(1),
-            hash: block.hash(),
-            size: BlockSizeEstimate::Advertised(1),
-        }]))
-        .await
-        .expect("needed metadata queues");
-    // The node's GetBlocks lands on this peer's real outbound.
-    while !matches!(
-        BlockSyncMessage::decode_frame(
-            tokio::time::timeout(Duration::from_secs(1), outbound_rx.recv())
-                .await
-                .expect("outbound frame arrives")
-                .expect("outbound channel is live")
-        )
-        .expect("frame decodes"),
-        BlockSyncMessage::GetBlocks { .. }
-    ) {}
-
-    inbound_tx
-        .send(
-            BlockSyncMessage::Block(block.clone())
-                .encode_frame()
-                .expect("block encodes"),
-        )
-        .await
-        .expect("block queues");
-
-    // The reservation bounds the body's bytes, so a wrong size hint does not
-    // implicate the supplier.
-    loop {
-        match next_action(&mut actions).await {
-            BlockSyncAction::SubmitBlock { .. } => break,
-            BlockSyncAction::QueryNeededBlocks { .. } => {}
-            action => panic!("unexpected action during size mismatch test: {action:?}"),
-        }
-    }
-
-    reactor_task.abort();
-}
-
 /// An ending without a live request is a protocol violation that closes the connection.
 #[tokio::test]
 async fn unsolicited_terminator_closes_the_connection() {
@@ -15350,7 +15104,9 @@ async fn repeated_misbehavior_is_recorded_without_disconnecting_the_peer() {
     // The violation is still recorded as a best-effort `Misbehavior` action.
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            if let BlockSyncAction::Misbehavior { peer, reason } = next_action(&mut actions).await {
+            if let BlockSyncAction::Misbehavior { peer, reason, .. } =
+                next_action(&mut actions).await
+            {
                 if peer == probe && reason == BlockSyncMisbehavior::InvalidBlock {
                     break;
                 }

@@ -1,19 +1,28 @@
-//! Machine tests for [`CandidateDialerState`]: worked scenarios, the backoff
-//! rules, and a proptest against an independent model.
+//! Machine tests for [`CandidateDialerState`]: named scenarios for the
+//! backoff and round rules, the `discovery_candidate` machine target, and the
+//! real dialer loop.
 //!
-//! The model restates the documented rules. It never calls the code it
-//! checks.
+//! [`replay_candidate_dial_bytes`] drives the production state and checks its
+//! invariants after every operation (see `replay.rs`). The scenarios pin each
+//! rule with literal inputs and outputs.
 
 use std::net::{IpAddr, SocketAddr};
 
-use proptest::prelude::*;
 use zakura_quic::NodeId;
 
-use super::model::*;
+use super::replay::*;
 use super::state::{classify_dial, DialFinish, DialObservation, PeerRegistration};
-use super::state::{CandidateAddress, CandidateDialerState};
+use super::state::{CandidateAddress, CandidateDialerState, MAX_DIAL_BACKOFF_ENTRIES};
 use super::*;
-use crate::zakura::canonical_ip;
+use crate::zakura::{
+    canonical_ip,
+    discovery::DEFAULT_MAX_CONCURRENT_DISCOVERY_DIALS,
+    machine_test::machine_target_tests,
+    transport::{no_moves, MovedNodeIds},
+};
+
+mod preferred_loopback;
+mod preferred_round;
 
 const DIAL_BACKOFF: (Duration, Duration) = (Duration::from_secs(60), Duration::from_secs(3_600));
 
@@ -271,6 +280,70 @@ async fn failed_dials_back_off_only_the_failing_node_for_that_ip() {
     assert!(!state.is_backed_off(failing_node, ip, second_attempt + Duration::from_secs(60)));
 }
 
+/// disco-23: a failure past the cap evicts the entry with the earliest
+/// `retry_at`, ties broken by node and then IP, and keeps the rest.
+#[tokio::test(start_paused = true)]
+async fn a_full_dial_history_evicts_the_earliest_retry() {
+    let node = node_id(1);
+    let start = Instant::now();
+    let mut state = CandidateDialerState::new(DIAL_BACKOFF);
+    let ips_per_attempt = 8;
+    let ip = |index: usize| {
+        IpAddr::from(std::net::Ipv4Addr::from(
+            u32::try_from(index).expect("the test index fits u32"),
+        ))
+    };
+    // Each attempt fails a millisecond after the last, so earlier attempts
+    // retry earlier.
+    let attempts = MAX_DIAL_BACKOFF_ENTRIES / ips_per_attempt;
+    for attempt in 0..attempts {
+        let ips: Vec<_> = (0..ips_per_attempt)
+            .map(|offset| ip(attempt * ips_per_attempt + offset))
+            .collect();
+        let failed_at = start + Duration::from_millis(u64::try_from(attempt).expect("fits u64"));
+        settle(
+            &mut state,
+            node,
+            &ips,
+            None,
+            DiscoveryDialResult::Failed,
+            failed_at,
+        );
+    }
+    assert_eq!(state.backoff_len(), MAX_DIAL_BACKOFF_ENTRIES);
+
+    let late = start + Duration::from_secs(1);
+    let newest = ip(MAX_DIAL_BACKOFF_ENTRIES);
+    settle(
+        &mut state,
+        node,
+        &[newest],
+        None,
+        DiscoveryDialResult::Failed,
+        late,
+    );
+    state.assert_invariants();
+    assert_eq!(state.backoff_len(), MAX_DIAL_BACKOFF_ENTRIES);
+    assert!(state.is_backed_off(node, newest, late));
+    assert!(
+        !state.is_backed_off(node, ip(0), late),
+        "the earliest retry left"
+    );
+    assert!(state.is_backed_off(node, ip(1), late));
+
+    // A repeat failure updates its entry in place and evicts nothing.
+    settle(
+        &mut state,
+        node,
+        &[newest],
+        None,
+        DiscoveryDialResult::Failed,
+        late,
+    );
+    assert_eq!(state.backoff_len(), MAX_DIAL_BACKOFF_ENTRIES);
+    assert!(state.is_backed_off(node, ip(1), late));
+}
+
 // V12 F-305587: an ALPN mismatch from one stale address used to put every
 // address of the record into the ten-minute floor. The floor now lives on
 // the node in the discovery book, and each address gets the ordinary backoff.
@@ -355,94 +428,39 @@ async fn success_clears_backoff_only_for_the_admitted_ip() {
     assert!(state.is_backed_off(node, decoy, now));
 }
 
-fn dial_result() -> impl Strategy<Value = DiscoveryDialResult> {
-    prop_oneof![
-        Just(DiscoveryDialResult::Registered),
-        Just(DiscoveryDialResult::ConnectedElsewhere),
-        Just(DiscoveryDialResult::ShortLivedRegistered),
-        Just(DiscoveryDialResult::Failed),
-        Just(DiscoveryDialResult::AlpnMismatch),
-        Just(DiscoveryDialResult::LocalResourceLimit),
-    ]
-}
-
-fn dialer_op() -> impl Strategy<Value = DialerOp> {
-    prop_oneof![
-        2 => (0u64..25_000).prop_map(DialerOp::Advance),
-        2 => Just(DialerOp::Round),
-        4 => (
-            0..MODEL_NODES,
-            prop::collection::vec(0..MODEL_ADDRESSES.len(), 0..6),
-            prop::array::uniform3(prop::bool::weighted(0.2)),
-        )
-            .prop_map(|(node, addresses, refused)| DialerOp::Dial {
-                node,
-                addresses,
-                refused,
-            }),
-        4 => (
-            any::<usize>(),
-            dial_result(),
-            prop::option::of(0..MODEL_ADDRESSES.len()),
-        )
-            .prop_map(|(pick, result, admitted)| DialerOp::Complete {
-                pick,
-                result,
-                admitted,
-            }),
-        1 => (any::<usize>(), dial_result())
-            .prop_map(|(pick, result)| DialerOp::Duplicate { pick, result }),
-    ]
-}
-
-proptest! {
-    #![proptest_config(ProptestConfig::with_cases(256))]
-    #[test]
-    fn candidate_dialer_matches_independent_model(ops in prop::collection::vec(dialer_op(), 1..80)) {
-        run(ops, |_, _, _| {});
-    }
-
-    #[test]
-    fn candidate_bytes_match_the_same_model(bytes in prop::collection::vec(any::<u8>(), 0..=512)) {
-        replay_candidate_dial_bytes(&bytes);
-    }
-}
-
+/// A dial of one node fails and its completion repeats. Three seconds later a
+/// round opens and the node's next dial hits a local limit, which holds the
+/// next round for one dial interval. Then a ranking holds two places, for the
+/// first two nodes. The preferred pass dials the second at once and defers
+/// the first, whose ID is below this node's; a ranking five seconds later
+/// dials it.
 const WITNESS: &[u8] = &[
-    2, 7, 0, 3, 0, 3, 4, 0, 3, 0, 30, 0, 1, 0, 0, 2, 7, 0, 3, 0, 5, 1, 0, 0, 0, 10, 0, 1, 0, 0,
+    2, 7, 0, 3, 0, 3, 4, 0, 3, 0, 30, 0, 1, 0, 0, 2, 7, 0, 3, 0, 5, 1, 0, 0, 0, 10, 0, 1, 0, 0, 11,
+    35, 56, 0, 50, 0, 11, 35, 56,
 ];
 
-#[test]
-#[allow(
-    clippy::print_stdout,
-    reason = "CI retains these applicability counters"
-)]
-fn candidate_witness_exercises_identity_backoff_and_local_limits() {
-    let summary = replay_candidate_dial_bytes(WITNESS);
-    assert_eq!(
-        summary,
-        CandidateDialReplaySummary {
-            attempts: 2,
-            completions: 2,
-            duplicates: 1,
-            local_limits: 1,
-            failures: 1,
-            rounds: 3,
-        }
-    );
-    assert_eq!(
-        replay_candidate_dial_bytes(&[]),
-        CandidateDialReplaySummary::default()
-    );
-    println!("tier=Machine target=discovery_candidate decoder=1 {summary:?}");
+machine_target_tests! {
+    replay: replay_candidate_dial_bytes,
+    target: "discovery_candidate",
+    decoder: 2,
+    witness: WITNESS => CandidateDialReplaySummary {
+        attempts: 2,
+        completions: 2,
+        duplicates: 1,
+        local_limits: 1,
+        failures: 1,
+        rounds: 3,
+        rankings: 2,
+        preferred_dials: 2,
+    },
 }
 
 #[test]
 #[should_panic(expected = "discovery/dial-attempts")]
 fn candidate_witness_rejects_premature_reservation_release() {
-    run(decode(WITNESS), |state, model, now| {
-        if let Some(attempt) = model.in_flight.first() {
-            state.complete(attempt.key, DiscoveryDialResult::Registered, None, now);
+    run(decode(WITNESS), |state, sent| {
+        if let Some(attempt) = sent.in_flight.first() {
+            state.complete(attempt.key, DiscoveryDialResult::Registered, None, sent.now);
         }
     });
 }
@@ -450,8 +468,8 @@ fn candidate_witness_rejects_premature_reservation_release() {
 #[test]
 #[should_panic(expected = "discovery/dial-attempts")]
 fn candidate_witness_rejects_lost_backoff() {
-    run(decode(WITNESS), |state, _, now| {
-        state.begin_round(now + Duration::from_secs(120));
+    run(decode(WITNESS), |state, sent| {
+        state.begin_round(sent.now + Duration::from_secs(120));
     });
 }
 
@@ -575,7 +593,7 @@ async fn connected_elsewhere_leaves_the_record_unconfirmed() -> Result<(), crate
         connected,
     )?;
     let record = (*candidate.current_self_record()).clone();
-    let node = record.body.node_id;
+    let node = record.body.node_id();
     let dialed = record.body.direct_addrs.first().copied();
     handle
         .import_peer_records([record], Some(node_id(82)))
@@ -585,7 +603,10 @@ async fn connected_elsewhere_leaves_the_record_unconfirmed() -> Result<(), crate
 
     apply_discovery_dial_result(
         &handle,
-        &node,
+        DialedNode {
+            dialed: node,
+            connected: node,
+        },
         DiscoveryDialResult::ConnectedElsewhere,
         dialed,
         &trace,
@@ -595,7 +616,10 @@ async fn connected_elsewhere_leaves_the_record_unconfirmed() -> Result<(), crate
 
     apply_discovery_dial_result(
         &handle,
-        &node,
+        DialedNode {
+            dialed: node,
+            connected: node,
+        },
         DiscoveryDialResult::Registered,
         dialed,
         &trace,
@@ -605,6 +629,36 @@ async fn connected_elsewhere_leaves_the_record_unconfirmed() -> Result<(), crate
         sampled().await.len(),
         1,
         "the attempt's own registration confirms it"
+    );
+
+    // The node answered a dial to its earlier ID under the ID it has now.
+    // The registration confirms the book's records of both.
+    let moved = ZakuraDiscoveryHandle::new(
+        local(84, vec![SocketAddr::from(([93, 184, 216, 34], 8233))]),
+        ZakuraDiscoveryConfig::default(),
+        watch::channel(Vec::new()).1,
+    )?;
+    let moved_record = (*moved.current_self_record()).clone();
+    let moved_node = moved_record.body.node_id();
+    handle
+        .import_peer_records([moved_record], Some(node_id(82)))
+        .await?;
+    assert_eq!(sampled().await.len(), 1, "the new record is unconfirmed");
+    apply_discovery_dial_result(
+        &handle,
+        DialedNode {
+            dialed: node,
+            connected: moved_node,
+        },
+        DiscoveryDialResult::Registered,
+        dialed,
+        &trace,
+    )
+    .await;
+    assert_eq!(
+        sampled().await.len(),
+        2,
+        "a registration confirms both records of a moved node"
     );
     Ok(())
 }
@@ -649,7 +703,7 @@ async fn cancelled_unpolled_worker_settles_only_its_attempt() {
     assert!(state.complete(
         attempt,
         outcome.result,
-        outcome.admitted_addr.map(|addr| addr.ip()),
+        outcome.admitted_ip(),
         Instant::now()
     ));
     assert_eq!(state.in_flight_dials_to(ip), 1);
@@ -658,7 +712,7 @@ async fn cancelled_unpolled_worker_settles_only_its_attempt() {
     assert!(!state.complete(
         attempt,
         outcome.result,
-        outcome.admitted_addr.map(|addr| addr.ip()),
+        outcome.admitted_ip(),
         Instant::now()
     ));
     assert_eq!(state.in_flight_dials_to(ip), 2);
@@ -682,6 +736,11 @@ async fn shutdown_joins_started_and_unpolled_workers_before_discarding_reservati
         discovery: node.discovery(),
         limits: node.limits().clone(),
         sought_services: Vec::new(),
+        preferred: PreferredPass::new(
+            None,
+            node.endpoint().local_node_id(),
+            DEFAULT_MAX_CONCURRENT_DISCOVERY_DIALS,
+        ),
         trace: node.endpoint().trace(),
         workers: FuturesUnordered::new(),
     };
@@ -719,11 +778,78 @@ async fn shutdown_joins_started_and_unpolled_workers_before_discarding_reservati
     node.shutdown().await;
 }
 
+// A preferred dial reserves its address attempts under discovery's transport
+// ceiling, so a dial to an unresponsive gateway leaves the dial reserve that
+// bootstrap and maintained dials rely on.
+#[tokio::test]
+async fn preferred_dials_leave_the_maintained_dial_reserve() {
+    zakura_rt::time::timeout(Duration::from_secs(15), async {
+        let limits = ZakuraLocalLimits {
+            max_connections: 2,
+            max_preferred_connections: 0,
+            max_pending_handshakes: 1,
+            ..ZakuraLocalLimits::from_config(&crate::Config::default())
+        };
+        let node = crate::zakura::testkit::ZakuraTestNode::builder(9222)
+            .limits(limits.clone())
+            .quic_config(zakura_quic::QuicConfig {
+                handshake_timeout_secs: Some(30),
+                ..Default::default()
+            })
+            .spawn()
+            .await
+            .unwrap();
+        let peer = crate::zakura::testkit::ZakuraTestNode::builder(9223)
+            .spawn()
+            .await
+            .unwrap();
+        let endpoint = node.endpoint();
+        let mut state =
+            CandidateDialerState::new((Duration::from_secs(60), Duration::from_secs(3_600)));
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = node_id(6);
+        let attempt = state
+            .record_attempt(target, vec![IpAddr::from([127, 0, 0, 1])])
+            .unwrap();
+        let worker = DiscoveryDialWorker::spawn(
+            attempt,
+            run_discovery_dial_once(
+                endpoint.clone(),
+                NodeAddr::with_addrs(target, [silent.local_addr().unwrap()]),
+                limits.clone(),
+                limits.max_connections,
+                attempt,
+            ),
+        );
+        let mut packet = [0; 2048];
+        silent.recv_from(&mut packet).await.unwrap();
+
+        // The unanswered dial holds the only slot under discovery's
+        // ceiling. A connection slot is still free, but a preferred dial
+        // gets no address attempt.
+        assert_eq!(endpoint.discovery_admission_capacity(), 0);
+        assert!(endpoint.preferred_dial_permits() > 0);
+        assert_eq!(endpoint.preferred_dial_capacity(), 0);
+        // The dial reserve stays free for a maintained dial.
+        node.connect_native(&peer, Duration::from_secs(5))
+            .await
+            .expect("a maintained dial still gets a slot");
+
+        worker.task.abort();
+        let _ = worker.await;
+        node.shutdown().await;
+        peer.shutdown().await;
+    })
+    .await
+    .expect("the test finishes in time");
+}
+
 #[tokio::test]
 async fn cancelled_worker_releases_its_real_quic_dial_capacity() {
     zakura_rt::time::timeout(Duration::from_secs(15), async {
         let limits = ZakuraLocalLimits {
             max_connections: 2,
+            max_preferred_connections: 0,
             max_pending_handshakes: 1,
             ..ZakuraLocalLimits::from_config(&crate::Config::default())
         };
@@ -751,6 +877,7 @@ async fn cancelled_worker_releases_its_real_quic_dial_capacity() {
                     endpoint.clone(),
                     NodeAddr::with_addrs(target, [silent.local_addr().unwrap()]),
                     limits.clone(),
+                    limits.max_connections,
                     attempt,
                 ),
             );
@@ -767,7 +894,7 @@ async fn cancelled_worker_releases_its_real_quic_dial_capacity() {
             assert!(state.complete(
                 completed,
                 outcome.result,
-                outcome.admitted_addr.map(|addr| addr.ip()),
+                outcome.admitted_ip(),
                 Instant::now()
             ));
             zakura_rt::time::timeout(Duration::from_secs(2), async {
@@ -800,11 +927,40 @@ async fn panicked_worker_returns_metadata_needed_to_release_reservations() {
     assert!(state.complete(
         completed,
         outcome.result,
-        outcome.admitted_addr.map(|addr| addr.ip()),
+        outcome.admitted_ip(),
         Instant::now()
     ));
     assert!(state.in_flight_node_ids().is_empty());
     assert_eq!(state.in_flight_dials_to(ip), 0);
+}
+
+/// An attempt's node is the one its own handshake authenticated, so two
+/// dials to one earlier ID that reach different nodes each credit their own.
+/// An attempt that authenticated nothing speaks for the dialed ID alone.
+#[test]
+fn an_attempt_speaks_for_the_node_its_own_handshake_authenticated() {
+    let mut state =
+        CandidateDialerState::new((Duration::from_secs(60), Duration::from_secs(3_600)));
+    let attempt = state.record_attempt(node_id(7), vec![DIAL_IP]).unwrap();
+    let outcome = |authenticated| DiscoveryDialOutcome {
+        authenticated,
+        result: DiscoveryDialResult::Registered,
+        phase: DialPhase::WorkerFinished,
+    };
+    for answered in [8, 9] {
+        let node = DialedNode::of(attempt, &outcome(Some(answered_as(answered))));
+        assert_eq!(
+            node.entries().copied().collect::<Vec<_>>(),
+            [node_id(7), answered_as(answered).node_id]
+        );
+    }
+    assert_eq!(
+        DialedNode::of(attempt, &outcome(None)),
+        DialedNode {
+            dialed: node_id(7),
+            connected: node_id(7),
+        }
+    );
 }
 
 const DIAL_IP: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 216, 34));
@@ -818,8 +974,18 @@ fn dial_watch(
     registered: Vec<ZakuraPeerId>,
     dial: impl Future<Output = Result<(), ZakuraHandlerError>> + Send + 'static,
 ) -> (DialWatch, watch::Sender<Vec<ZakuraPeerId>>, DialReport) {
+    dial_watch_with_moves(byte, registered, no_moves(), dial)
+}
+
+/// [`dial_watch`] for a dialer whose earlier dials learned `moved`.
+fn dial_watch_with_moves(
+    byte: u8,
+    registered: Vec<ZakuraPeerId>,
+    moved: watch::Receiver<MovedNodeIds>,
+    dial: impl Future<Output = Result<(), ZakuraHandlerError>> + Send + 'static,
+) -> (DialWatch, watch::Sender<Vec<ZakuraPeerId>>, DialReport) {
     let (registered_tx, registered_rx) = watch::channel(registered);
-    let (admitted_tx, admitted_addr_rx) = oneshot::channel();
+    let (authenticated_tx, authenticated_rx) = oneshot::channel();
     let (registration_tx, registration_rx) = oneshot::channel();
     let mut state =
         CandidateDialerState::new((Duration::from_secs(60), Duration::from_secs(3_600)));
@@ -828,27 +994,127 @@ fn dial_watch(
             .record_attempt(node_id(byte), vec![DIAL_IP])
             .expect("a fresh dialer records the attempt"),
         peer_id: peer_id(byte),
-        registered: registered_rx,
+        registered: RegisteredPeers::new(registered_rx, moved),
         dial: AbortOnDropHandle::new(zakura_rt::task::spawn(dial)),
-        admitted_addr_rx,
-        admitted_addr: None,
+        authenticated_rx,
+        authenticated: None,
         registration_rx,
         own_registration: None,
         registration: PeerRegistration::Absent,
         trace: ZakuraTrace::default(),
     };
     let report = DialReport {
-        admitted_addr: admitted_tx,
+        authenticated: authenticated_tx,
         registration: registration_tx,
     };
     (watch, registered_tx, report)
+}
+
+/// What a dial reports when TLS authenticated the node of
+/// [`peer_id`]`(byte)` at [`DIAL_ADDR`].
+fn answered_as(byte: u8) -> DialAuthenticated {
+    DialAuthenticated {
+        addr: DIAL_ADDR,
+        node_id: NodeId::from_bytes(&[byte; 32]),
+    }
+}
+
+/// A moves watch whose dialer found the node of [`peer_id`]`(dialed)` under
+/// the ID of `peer_id(connected)`.
+fn moved_to(dialed: u8, connected: u8) -> watch::Receiver<MovedNodeIds> {
+    let id = |byte| NodeId::from_bytes(&[byte; 32]);
+    let mut moves = MovedNodeIds::default();
+    moves.learn(id(dialed), id(connected));
+    watch::channel(moves).1
+}
+
+/// The node dialed as 7 answers as 8. The attempt's own dial registered it,
+/// under 8, so the attempt follows that registration and ends as registered
+/// once it is healthy, even if another dial changes the remembered ID.
+#[tokio::test(start_paused = true)]
+async fn an_attempt_follows_a_moved_node_to_its_registration() {
+    let (moves, moved) = watch::channel(MovedNodeIds::default());
+    moves.send_modify(|moves| {
+        moves.learn(answered_as(7).node_id, answered_as(8).node_id);
+    });
+    let (watch, registered_tx, report) =
+        dial_watch_with_moves(7, Vec::new(), moved, std::future::pending());
+    report.authenticated.send(answered_as(8)).unwrap();
+    report
+        .registration
+        .send(DialRegistration::Registered)
+        .unwrap();
+
+    let settled = tokio::spawn(watch.run());
+    registered_tx.send_replace(vec![peer_id(8)]);
+    tokio::time::sleep(ZAKURA_REDIAL_HEALTHY_CONNECTION - Duration::from_secs(1)).await;
+    assert!(
+        !settled.is_finished(),
+        "the registration is not yet healthy"
+    );
+
+    moves.send_modify(|moves| {
+        moves.learn(answered_as(7).node_id, answered_as(9).node_id);
+    });
+    registered_tx.send_replace(vec![peer_id(8), peer_id(10)]);
+    let outcome = settled.await.unwrap();
+    assert_eq!(outcome.result, DiscoveryDialResult::Registered);
+    assert_eq!(outcome.authenticated, Some(answered_as(8)));
+}
+
+/// The node dialed as 7 answers as 8, which is already registered from
+/// another connection. The handler closed this dial's connection without
+/// registering it, so the attempt earns no success, no failure and no backoff.
+#[tokio::test(start_paused = true)]
+async fn a_redundant_dial_to_a_moved_node_is_connected_elsewhere() {
+    let (watch, registered_tx, report) = dial_watch_with_moves(
+        7,
+        vec![peer_id(8)],
+        moved_to(7, 8),
+        std::future::ready(Ok(())),
+    );
+    report.authenticated.send(answered_as(8)).unwrap();
+    report
+        .registration
+        .send(DialRegistration::AlreadyConnected)
+        .unwrap();
+    // The existing peer leaves before the worker consumes its own dial report.
+    registered_tx.send_replace(Vec::new());
+
+    let outcome = watch.run().await;
+    assert_eq!(outcome.result, DiscoveryDialResult::ConnectedElsewhere);
+
+    let mut state =
+        CandidateDialerState::new((Duration::from_secs(60), Duration::from_secs(3_600)));
+    let now = Instant::now();
+    let attempt = state
+        .record_attempt(node_id(7), vec![DIAL_IP])
+        .expect("a fresh dialer records the attempt");
+    let (node, mut io, _ranking) = preferred_round::dialer(9344).await;
+    io.discovery
+        .insert_static_candidate(NodeAddr::with_addrs(attempt.node_id, [DIAL_ADDR]))
+        .await
+        .unwrap();
+    io.settle(&mut state, attempt, outcome).await;
+    assert_eq!(state.in_flight_count(), 0);
+    assert_eq!(state.in_flight_dials_to(DIAL_IP), 0);
+    assert!(!state.is_backed_off(attempt.node_id, DIAL_IP, now));
+    assert!(
+        io.discovery
+            .dial_candidates(&[], &[])
+            .await
+            .iter()
+            .any(|candidate| candidate.node_id == attempt.node_id),
+        "the discovery book can immediately dial the earlier ID again"
+    );
+    node.shutdown().await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn registration_drop_before_healthy_threshold_is_short_lived() {
     let peer = peer_id(7);
     let (watch, registered_tx, report) = dial_watch(7, vec![peer], std::future::pending());
-    report.admitted_addr.send(DIAL_ADDR).unwrap();
+    report.authenticated.send(answered_as(7)).unwrap();
     report
         .registration
         .send(DialRegistration::Registered)
@@ -861,7 +1127,7 @@ async fn registration_drop_before_healthy_threshold_is_short_lived() {
     registered_tx.send_replace(Vec::new());
     let outcome = settled.await.unwrap();
     assert_eq!(outcome.result, DiscoveryDialResult::ShortLivedRegistered);
-    assert_eq!(outcome.admitted_addr, Some(DIAL_ADDR));
+    assert_eq!(outcome.admitted_addr(), Some(DIAL_ADDR));
 }
 
 #[tokio::test(start_paused = true)]
@@ -885,7 +1151,7 @@ async fn another_connections_registration_end_does_not_credit_an_unregistered_di
         let _ = refuse_rx.await;
         Ok(())
     });
-    report.admitted_addr.send(DIAL_ADDR).unwrap();
+    report.authenticated.send(answered_as(11)).unwrap();
 
     let settled = tokio::spawn(watch.run());
     tokio::task::yield_now().await;
@@ -907,14 +1173,14 @@ async fn another_connections_registration_end_does_not_credit_an_unregistered_di
 #[tokio::test(start_paused = true)]
 async fn a_served_dial_with_a_delayed_registration_is_short_lived() {
     let (watch, _registered_tx, report) = dial_watch(10, Vec::new(), std::future::ready(Ok(())));
-    report.admitted_addr.send(DIAL_ADDR).unwrap();
+    report.authenticated.send(answered_as(10)).unwrap();
     report
         .registration
         .send(DialRegistration::Registered)
         .unwrap();
     let outcome = watch.run().await;
     assert_eq!(outcome.result, DiscoveryDialResult::ShortLivedRegistered);
-    assert_eq!(outcome.admitted_addr, Some(DIAL_ADDR));
+    assert_eq!(outcome.admitted_addr(), Some(DIAL_ADDR));
 }
 
 /// A dial that authenticated its peer and was refused before registration
@@ -923,14 +1189,14 @@ async fn a_served_dial_with_a_delayed_registration_is_short_lived() {
 #[tokio::test(start_paused = true)]
 async fn a_dial_refused_before_registration_fails_the_attempt() {
     let (watch, _registered_tx, report) = dial_watch(14, Vec::new(), std::future::ready(Ok(())));
-    report.admitted_addr.send(DIAL_ADDR).unwrap();
+    report.authenticated.send(answered_as(14)).unwrap();
     drop(report.registration);
     let outcome = watch.run().await;
     assert_eq!(outcome.result, DiscoveryDialResult::Failed);
-    assert_eq!(outcome.admitted_addr, Some(DIAL_ADDR));
+    assert_eq!(outcome.admitted_addr(), Some(DIAL_ADDR));
 
     let (watch, _registered_tx, report) = dial_watch(15, Vec::new(), std::future::ready(Ok(())));
-    report.admitted_addr.send(DIAL_ADDR).unwrap();
+    report.authenticated.send(answered_as(15)).unwrap();
     report
         .registration
         .send(DialRegistration::LocalLimit)
@@ -962,7 +1228,7 @@ async fn another_connections_registration_ending_keeps_the_attempt_waiting() {
     fail_tx.send(()).unwrap();
     let outcome = settled.await.unwrap();
     assert_eq!(outcome.result, DiscoveryDialResult::LocalResourceLimit);
-    assert_eq!(outcome.admitted_addr, None);
+    assert_eq!(outcome.admitted_addr(), None);
 }
 
 /// A registration that lasts on another connection does not credit this
@@ -977,7 +1243,7 @@ async fn another_connections_healthy_registration_ends_the_unfinished_dial() {
     });
     let outcome = watch.run().await;
     assert_eq!(outcome.result, DiscoveryDialResult::ConnectedElsewhere);
-    assert_eq!(outcome.admitted_addr, None);
+    assert_eq!(outcome.admitted_addr(), None);
     for _ in 0..8 {
         tokio::task::yield_now().await;
     }
@@ -993,18 +1259,89 @@ async fn an_authenticated_healthy_registration_hands_the_dial_to_its_connection(
         let _retained = retained;
         std::future::pending().await
     });
-    report.admitted_addr.send(DIAL_ADDR).unwrap();
+    report.authenticated.send(answered_as(13)).unwrap();
     report
         .registration
         .send(DialRegistration::Registered)
         .unwrap();
     let outcome = watch.run().await;
     assert_eq!(outcome.result, DiscoveryDialResult::Registered);
-    assert_eq!(outcome.admitted_addr, Some(DIAL_ADDR));
+    assert_eq!(outcome.admitted_addr(), Some(DIAL_ADDR));
     for _ in 0..8 {
         tokio::task::yield_now().await;
     }
     assert!(observed.upgrade().is_some(), "the dial keeps serving");
+}
+
+/// The book lists a node that added a key under both of its IDs: relays
+/// still carry the record of its earlier ID, and its own record names the ID
+/// it has now. A dial to the earlier ID found the node under the current one.
+///
+/// While the node is registered, a round dials neither ID. Once it is gone, a
+/// round dials it once, not once per ID.
+#[tokio::test]
+async fn a_round_dials_a_moved_node_once() {
+    use crate::zakura::testkit::{ZakuraTestNode, TEST_NET_TIMEOUT};
+
+    let listener = ZakuraTestNode::builder(9305)
+        .extended_credential()
+        .spawn()
+        .await
+        .expect("listener spawns");
+    let dialer = ZakuraTestNode::builder(9306)
+        .max_connections_per_ip(4)
+        .spawn()
+        .await
+        .expect("dialer spawns");
+    let earlier = listener.earlier_node_addr().await;
+    let current = listener.node_addr().await;
+    for node_addr in [earlier.clone(), current.clone()] {
+        dialer
+            .discovery()
+            .insert_static_candidate(node_addr)
+            .await
+            .expect("the static candidate is valid");
+    }
+    dialer
+        .connect_native_to_addr(earlier.clone(), TEST_NET_TIMEOUT)
+        .await
+        .expect("a dial to the earlier ID connects");
+    let round = || async {
+        let mut state = CandidateDialerState::new(DIAL_BACKOFF);
+        admit_dial_round(
+            &dialer.endpoint(),
+            &dialer.discovery(),
+            &[],
+            &mut state,
+            RoundClaims::default(),
+            Instant::now(),
+        )
+        .await
+    };
+
+    let admitted: Vec<_> = round().await;
+    assert!(
+        admitted
+            .iter()
+            .all(|(attempt, _)| { attempt.node_id != earlier.id && attempt.node_id != current.id }),
+        "the node is registered under the ID it has now"
+    );
+
+    listener.shutdown().await;
+    let mut registered = dialer.supervisor().subscribe();
+    zakura_rt::time::timeout(TEST_NET_TIMEOUT, registered.wait_for(Vec::is_empty))
+        .await
+        .expect("the connection ends before the timeout")
+        .expect("the supervisor outlives the test");
+    let dialed: Vec<_> = round()
+        .await
+        .into_iter()
+        .map(|(attempt, _)| attempt.node_id)
+        .filter(|node| *node == earlier.id || *node == current.id)
+        .collect();
+    assert_eq!(dialed.len(), 1, "one dial reaches the node under either ID");
+
+    dialer.shutdown().await;
 }
 
 /// A cancelled worker reports its identity and its end.
@@ -1036,10 +1373,11 @@ async fn dial_keeps_the_first_address_of_each_ip() {
         is_static: false,
     };
 
+    let supervisor = node.supervisor();
     let (node_addr, reserved_ips) = discovery_node_addr_with_reserved_ip_capacity(
-        &node.supervisor(),
         &CandidateDialerState::new((Duration::from_secs(60), Duration::from_secs(3_600))),
         &candidate,
+        |ip, in_flight| supervisor.can_accept_remote_ip_with_in_flight(ip, in_flight),
         Instant::now(),
     )
     .expect("both IPs have capacity");
@@ -1069,6 +1407,81 @@ async fn insert_ranked_static_candidates(
             .expect("a static candidate inserts");
     }
     node_ids
+}
+
+/// A full node needs two usable ordinary replacements to slow peer queries.
+#[tokio::test]
+async fn peer_queries_follow_ordinary_occupancy_and_admissible_replacements() {
+    use crate::zakura::{
+        testkit::{ZakuraTestNode, TEST_NET_TIMEOUT},
+        GatewayStanding, RankedGateway,
+    };
+    let mut limits = ZakuraLocalLimits::from_config(&crate::Config::default());
+    limits.max_connections = 5; // Four slots are reserved for maintained dials.
+    limits.max_preferred_connections = 1;
+    let node = ZakuraTestNode::builder(9370)
+        .limits(limits)
+        .max_connections_per_ip(1)
+        .spawn()
+        .await
+        .expect("node spawns");
+    let live = ZakuraTestNode::builder(9371)
+        .spawn()
+        .await
+        .expect("peer spawns");
+    node.connect_native(&live, TEST_NET_TIMEOUT)
+        .await
+        .expect("ordinary peer registers");
+    let endpoint = node.endpoint();
+    let discovery = node.discovery();
+    assert_eq!(discovery.ordinary_connection_cap, 1);
+    let open = SocketAddr::from(([198, 51, 100, 12], 8233));
+    let full = SocketAddr::from(([127, 0, 0, 1], 8233));
+    let ids =
+        insert_ranked_static_candidates(&discovery, 10, vec![vec![open], vec![open], vec![full]])
+            .await;
+    endpoint.supervisor().learn_move(ids[0], ids[1]);
+    let check = || async {
+        let mut state = CandidateDialerState::new(DIAL_BACKOFF);
+        admit_dial_round(
+            &endpoint,
+            &discovery,
+            &[],
+            &mut state,
+            RoundClaims::default(),
+            Instant::now(),
+        )
+        .await;
+        discovery
+            .next_peer_query(Some(Instant::now()))
+            .await
+            .is_some()
+    };
+    assert!(
+        check().await,
+        "the two aliases are one spare and the loopback IP is full"
+    );
+    insert_ranked_static_candidates(&discovery, 20, vec![vec![open]]).await;
+    assert!(
+        !check().await,
+        "two distinct destinations can each fill the ordinary slot"
+    );
+    let gateway = live.endpoint().local_node_id();
+    endpoint.publish_discovery_gateway_ranking(
+        vec![RankedGateway::resolved(
+            gateway,
+            1,
+            GatewayStanding::Connected,
+        )],
+        1,
+    );
+    assert!(endpoint.held_places().members.contains(&gateway));
+    assert!(
+        check().await,
+        "a preferred registration cannot fill the ordinary target"
+    );
+    live.shutdown().await;
+    node.shutdown().await;
 }
 
 // V12 F-521: the book used to return only its best candidates, and the round
@@ -1108,6 +1521,7 @@ async fn honest_candidates_fill_the_round_when_the_best_share_a_full_ip() {
         &node.discovery(),
         &[],
         &mut state,
+        RoundClaims::default(),
         Instant::now(),
     )
     .await;
@@ -1124,6 +1538,51 @@ async fn honest_candidates_fill_the_round_when_the_best_share_a_full_ip() {
     node.shutdown().await;
 }
 
+/// The round leaves seeds to the bootstrap dialer, even when the book ranks
+/// them first, and also skips a seed under the ID a dial to its configured
+/// one answered with, as its own record names it.
+#[tokio::test]
+async fn the_round_never_dials_seeds() {
+    let node = crate::zakura::testkit::ZakuraTestNode::builder(9216)
+        .spawn()
+        .await
+        .expect("dialer spawns");
+    let ranked = insert_ranked_static_candidates(
+        &node.discovery(),
+        1,
+        (1..=3)
+            .map(|host| vec![SocketAddr::new(IpAddr::from([198, 51, 100, host]), 8233)])
+            .collect(),
+    )
+    .await;
+    // The second seed is configured under an ID it had before it added keys,
+    // and a dial to that ID found it under the ID its book entry has.
+    let configured = node_id(9);
+    node.supervisor().learn_move(configured, ranked[1]);
+    node.endpoint()
+        .set_seed_ids([ranked[0], configured].into_iter().collect());
+
+    let mut state = CandidateDialerState::new(DIAL_BACKOFF);
+    let admitted = admit_dial_round(
+        &node.endpoint(),
+        &node.discovery(),
+        &[],
+        &mut state,
+        RoundClaims::default(),
+        Instant::now(),
+    )
+    .await;
+
+    assert_eq!(
+        admitted
+            .iter()
+            .map(|(attempt, _)| attempt.node_id)
+            .collect::<Vec<_>>(),
+        ranked[2..],
+    );
+    node.shutdown().await;
+}
+
 // V12 F-518: the transport claims a slot for every address of a dial or
 // fails the whole dial as a local limit. A candidate with more addresses than
 // the free slots used to take the round's slot, fail, and pause dialing. It
@@ -1134,6 +1593,7 @@ async fn a_candidate_larger_than_the_free_slots_yields_to_one_that_fits() {
     // five transport discovery slots.
     let limits = ZakuraLocalLimits {
         max_connections: 6,
+        max_preferred_connections: 0,
         max_pending_handshakes: 1,
         ..ZakuraLocalLimits::from_config(&crate::Config::default())
     };
@@ -1186,6 +1646,7 @@ async fn a_candidate_larger_than_the_free_slots_yields_to_one_that_fits() {
         &node.discovery(),
         &[],
         &mut state,
+        RoundClaims::default(),
         Instant::now(),
     )
     .await;
@@ -1213,6 +1674,7 @@ async fn a_round_counts_down_one_free_slot_per_admitted_address() {
     // five transport discovery slots.
     let limits = ZakuraLocalLimits {
         max_connections: 6,
+        max_preferred_connections: 0,
         max_pending_handshakes: 1,
         ..ZakuraLocalLimits::from_config(&crate::Config::default())
     };
@@ -1268,6 +1730,7 @@ async fn a_round_counts_down_one_free_slot_per_admitted_address() {
         &node.discovery(),
         &[],
         &mut state,
+        RoundClaims::default(),
         Instant::now(),
     )
     .await;
@@ -1355,11 +1818,11 @@ async fn the_dialer_loop_sleeps_until_the_round_deadline_after_a_completion() {
         .await
         .expect("dialer spawns");
     let discovery = node.discovery();
-    // Two silent IPs: the second address starts one dial stagger after the
+    // Two silent addresses: the second starts one dial stagger after the
     // round, so the dial fails one stagger past a round deadline.
     let mut silent = Vec::new();
-    for ip in ["127.0.0.1:0", "127.0.0.2:0"] {
-        silent.push(tokio::net::UdpSocket::bind(ip).await.unwrap());
+    for _ in 0..2 {
+        silent.push(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
     }
     discovery
         .insert_static_candidate(NodeAddr::with_addrs(
@@ -1399,10 +1862,65 @@ async fn the_dialer_loop_sleeps_until_the_round_deadline_after_a_completion() {
     node.shutdown().await;
 }
 
-// V12 F-583: each dial holds one of the handler's admission permits from its
+/// The discovery dials `node` may start now.
+fn dial_permits(node: &crate::zakura::testkit::ZakuraTestNode) -> usize {
+    let discovery = node.discovery();
+    node.endpoint().discovery_dial_permits(
+        discovery.ordinary_connection_cap,
+        discovery.ordinary_outbound_target,
+    )
+}
+
+/// Issue 2805: discovery dials only up to the outbound reserve, 23 of 92
+/// slots, whether or not the node advertises an address, so reachable nodes
+/// leave inbound room for nodes that can only dial. Inbound slots don't use up
+/// the target, but the soft cap still counts them.
+#[tokio::test]
+async fn discovery_dials_only_to_the_outbound_target() {
+    use crate::zakura::testkit::ZakuraTestNode;
+    let mut limits = ZakuraLocalLimits::from_config(&crate::Config::default());
+    limits.max_connections = 92;
+    let hidden = ZakuraTestNode::builder(9380)
+        .limits(limits.clone())
+        .spawn()
+        .await
+        .expect("node spawns");
+    let advertised = ZakuraTestNode::builder(9381)
+        .limits(limits)
+        .discovery_direct_addrs(vec![SocketAddr::from(([93, 184, 216, 34], 8234))])
+        .spawn()
+        .await
+        .expect("node spawns");
+    assert_eq!(dial_permits(&hidden), 23);
+    assert_eq!(dial_permits(&advertised), 23);
+
+    // With no bootstrap peers the headroom is 4, so the soft cap is 88.
+    let endpoint = advertised.endpoint();
+    let inbound = endpoint.hold_connection_slots(40, true);
+    assert_eq!(
+        dial_permits(&advertised),
+        23,
+        "inbound slots leave the target"
+    );
+    let outbound = endpoint.hold_connection_slots(23, false);
+    assert_eq!(dial_permits(&advertised), 0);
+    drop(outbound);
+    let more_inbound = endpoint.hold_connection_slots(29, true);
+    assert_eq!(
+        dial_permits(&advertised),
+        88 - 69,
+        "the soft cap still counts inbound slots"
+    );
+    drop((inbound, more_inbound));
+
+    hidden.shutdown().await;
+    advertised.shutdown().await;
+}
+
+// V12 F-583: each dial holds one of the handler's connection slots from its
 // start. A round that counted only the transport's free slots could admit
-// more dials than free permits, and the extra workers then failed as local
-// limits. The round now admits at most one candidate per free permit.
+// more dials than free slots, and the extra workers then failed as local
+// limits. The round now admits at most one candidate per free slot.
 #[tokio::test]
 async fn a_round_admits_no_more_dials_than_free_admission_permits() {
     let node = crate::zakura::testkit::ZakuraTestNode::builder(9217)
@@ -1410,10 +1928,10 @@ async fn a_round_admits_no_more_dials_than_free_admission_permits() {
         .await
         .expect("dialer spawns");
     let endpoint = node.endpoint();
-    let permits = endpoint.discovery_dial_permits();
-    let held = endpoint
-        .hold_admission_permits(u32::try_from(permits - 1).expect("the test node has few permits"));
-    assert_eq!(endpoint.discovery_dial_permits(), 1);
+    // Inbound slots leave the outbound target alone, so only the ordinary cap
+    // limits this round.
+    let held = endpoint.hold_connection_slots(node.discovery().ordinary_connection_cap - 1, true);
+    assert_eq!(dial_permits(&node), 1);
     assert!(
         endpoint.discovery_admission_capacity() >= 3,
         "the transport has a slot for each candidate"
@@ -1434,6 +1952,7 @@ async fn a_round_admits_no_more_dials_than_free_admission_permits() {
         &node.discovery(),
         &[],
         &mut state,
+        RoundClaims::default(),
         Instant::now(),
     )
     .await;
@@ -1464,6 +1983,11 @@ async fn finished_workers_settle_before_the_round_starts() {
         discovery: node.discovery(),
         limits: ZakuraLocalLimits::from_config(&crate::Config::default()),
         sought_services: Vec::new(),
+        preferred: PreferredPass::new(
+            None,
+            node.endpoint().local_node_id(),
+            DEFAULT_MAX_CONCURRENT_DISCOVERY_DIALS,
+        ),
         trace: endpoint.trace(),
         workers: FuturesUnordered::new(),
     };
@@ -1477,7 +2001,7 @@ async fn finished_workers_settle_before_the_round_starts() {
         finished.push(attempt.node_id);
         io.workers.push(DiscoveryDialWorker::spawn(attempt, async {
             DiscoveryDialOutcome {
-                admitted_addr: None,
+                authenticated: None,
                 result: DiscoveryDialResult::Failed,
                 phase: DialPhase::WorkerFinished,
             }
@@ -1511,4 +2035,217 @@ async fn finished_workers_settle_before_the_round_starts() {
     // A shutdown would wait out the drain of the silent attempts, so the
     // runtime's end drops the node instead.
     drop(io);
+}
+
+// #645: an attempt dials every IP a record lists in one IPv6 /64, so an
+// unreachable one doesn't hide the rest, but reserves the /64 once: the key
+// the supervisor's per-IP cap counts, and at most one registration.
+#[tokio::test(start_paused = true)]
+async fn addresses_in_one_ipv6_slash_64_reserve_one_host() {
+    let addr = |ip: &str| SocketAddr::new(ip.parse().expect("test address parses"), 8233);
+    let ip = |ip: &str| -> IpAddr { ip.parse().expect("test address parses") };
+    let mut state = CandidateDialerState::new(DIAL_BACKOFF);
+    let record = candidate(
+        node_id(1),
+        vec![
+            addr("2001:db8:a:b::1"),
+            addr("2001:db8:a:b::2"),
+            addr("2001:db8:a:c::1"),
+        ],
+    );
+    let addresses = state.candidate_addresses(&record, Instant::now());
+    assert_eq!(
+        addresses
+            .iter()
+            .map(|address| address.ip)
+            .collect::<Vec<_>>(),
+        vec![
+            ip("2001:db8:a:b::1"),
+            ip("2001:db8:a:b::2"),
+            ip("2001:db8:a:c::1")
+        ]
+    );
+    let attempt = state
+        .record_attempt(
+            node_id(1),
+            addresses.iter().map(|address| address.ip).collect(),
+        )
+        .expect("an idle dialer records the attempt");
+    assert_eq!(state.in_flight_dials_to(ip("2001:db8:a:b::ffff")), 1);
+    assert_eq!(state.in_flight_dials_to(ip("2001:db8:a:c::ffff")), 1);
+    assert_eq!(state.in_flight_dials_to(ip("2001:db8:a:d::1")), 0);
+    assert!(state.complete(attempt, DiscoveryDialResult::Failed, None, Instant::now()));
+    assert_eq!(state.in_flight_dials_to(ip("2001:db8:a:b::1")), 0);
+}
+
+// A failed address backs off only itself, so the next round tries the next
+// address in the same /64 instead of skipping the whole host.
+#[tokio::test(start_paused = true)]
+async fn a_failed_address_leaves_the_rest_of_its_slash_64_dialable() {
+    let addr = |ip: &str| SocketAddr::new(ip.parse().expect("test address parses"), 8233);
+    let ip = |ip: &str| -> IpAddr { ip.parse().expect("test address parses") };
+    let node = node_id(1);
+    let now = Instant::now();
+    let mut state = CandidateDialerState::new(DIAL_BACKOFF);
+    let record = candidate(node, vec![addr("2001:db8:a:b::1"), addr("2001:db8:a:b::2")]);
+
+    settle(
+        &mut state,
+        node,
+        &[ip("2001:db8:a:b::1")],
+        None,
+        DiscoveryDialResult::Failed,
+        now,
+    );
+    assert_eq!(
+        state.candidate_addresses(&record, now),
+        vec![CandidateAddress {
+            addr: addr("2001:db8:a:b::2"),
+            ip: ip("2001:db8:a:b::2"),
+        }]
+    );
+
+    // Once both fail, the host yields nothing until a backoff expires.
+    settle(
+        &mut state,
+        node,
+        &[ip("2001:db8:a:b::2")],
+        None,
+        DiscoveryDialResult::Failed,
+        now,
+    );
+    assert!(state.candidate_addresses(&record, now).is_empty());
+}
+
+// The dial a round builds for that record holds both addresses of the /64,
+// and its reservation names each IP so the attempt can back each one off.
+#[tokio::test(start_paused = true)]
+async fn a_round_dials_every_ip_of_a_slash_64() {
+    let addr = |ip: &str| SocketAddr::new(ip.parse().expect("test address parses"), 8233);
+    let supervisor = crate::zakura::ZakuraSupervisorHandle::new(16);
+    let state = CandidateDialerState::new(DIAL_BACKOFF);
+    let record = candidate(
+        node_id(1),
+        vec![addr("2001:db8:a:b::1"), addr("2001:db8:a:b::2")],
+    );
+    let (node_addr, reserved) = discovery_node_addr_with_reserved_ip_capacity(
+        &state,
+        &record,
+        |ip, in_flight| supervisor.can_accept_remote_ip_with_in_flight(ip, in_flight),
+        Instant::now(),
+    )
+    .expect("an empty supervisor accepts the host");
+    assert_eq!(
+        node_addr.direct.to_vec(),
+        vec![addr("2001:db8:a:b::1"), addr("2001:db8:a:b::2")]
+    );
+    assert_eq!(
+        reserved,
+        vec![
+            "2001:db8:a:b::1"
+                .parse::<IpAddr>()
+                .expect("test address parses"),
+            "2001:db8:a:b::2".parse().expect("test address parses"),
+        ]
+    );
+}
+
+/// disco-17 `teardown-releases`: after a dial attempt ends by peer
+/// disconnect, worker panic or local cancellation, the dialer holds no
+/// attempt and no per-IP reservation.
+///
+/// Each attempt reserves one count on `DIAL_IP`. The baseline is no attempt
+/// in flight and no reservation; `assert_invariants` checks that the per-IP
+/// map holds exactly the in-flight attempts' reservations, so it is empty.
+#[tokio::test]
+async fn every_dial_reservation_returns_to_baseline_after_each_exit() {
+    let node = crate::zakura::testkit::ZakuraTestNode::builder(9221)
+        .spawn()
+        .await
+        .unwrap();
+    let mut io = CandidateDialerIO {
+        endpoint: node.endpoint(),
+        discovery: node.discovery(),
+        limits: node.limits().clone(),
+        sought_services: Vec::new(),
+        preferred: PreferredPass::new(
+            None,
+            node.endpoint().local_node_id(),
+            DEFAULT_MAX_CONCURRENT_DISCOVERY_DIALS,
+        ),
+        trace: node.endpoint().trace(),
+        workers: FuturesUnordered::new(),
+    };
+    let mut state = CandidateDialerState::new(DIAL_BACKOFF);
+    let reserved = |state: &CandidateDialerState| {
+        state.assert_invariants();
+        (
+            state.in_flight_node_ids().len(),
+            state.in_flight_dials_to(DIAL_IP),
+        )
+    };
+    assert_eq!(reserved(&state), (0, 0));
+
+    // Peer disconnect: the attempt's peer registers on its own dial, then
+    // leaves before the registration turns healthy.
+    let attempt = state.record_attempt(node_id(21), vec![DIAL_IP]).unwrap();
+    let (registered_tx, registered_rx) = watch::channel(vec![peer_id(21)]);
+    let (_authenticated_tx, authenticated_rx) = oneshot::channel();
+    let (registration_tx, registration_rx) = oneshot::channel();
+    registration_tx.send(DialRegistration::Registered).unwrap();
+    let dial = AbortOnDropHandle::new(zakura_rt::task::spawn(std::future::pending()));
+    io.workers.push(DiscoveryDialWorker::spawn(
+        attempt,
+        DialWatch {
+            attempt,
+            peer_id: peer_id(21),
+            registered: RegisteredPeers::new(registered_rx, no_moves()),
+            dial,
+            authenticated_rx,
+            authenticated: None,
+            registration_rx,
+            own_registration: None,
+            registration: PeerRegistration::Absent,
+            trace: ZakuraTrace::default(),
+        }
+        .run(),
+    ));
+    assert_eq!(reserved(&state), (1, 1));
+    // The worker must see the registration before it ends.
+    zakura_rt::time::sleep(Duration::from_millis(50)).await;
+    registered_tx.send_replace(Vec::new());
+    let (completed, outcome) = zakura_rt::time::timeout(Duration::from_secs(5), io.workers.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome.result, DiscoveryDialResult::ShortLivedRegistered);
+    io.settle(&mut state, completed, outcome).await;
+    assert_eq!(reserved(&state), (0, 0), "a disconnected peer's attempt");
+
+    // Worker panic: the join owner settles the attempt as a failure.
+    let attempt = state.record_attempt(node_id(22), vec![DIAL_IP]).unwrap();
+    io.workers.push(DiscoveryDialWorker::spawn(attempt, async {
+        panic!("test dial worker panic")
+    }));
+    assert_eq!(reserved(&state), (1, 1));
+    let (completed, outcome) = zakura_rt::time::timeout(Duration::from_secs(5), io.workers.next())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(outcome.phase, DialPhase::WorkerPanicked);
+    io.settle(&mut state, completed, outcome).await;
+    assert_eq!(reserved(&state), (0, 0), "a panicked worker's attempt");
+
+    // Local cancellation: dialer shutdown aborts and joins the worker.
+    let attempt = state.record_attempt(node_id(23), vec![DIAL_IP]).unwrap();
+    io.workers
+        .push(DiscoveryDialWorker::spawn(attempt, std::future::pending()));
+    assert_eq!(reserved(&state), (1, 1));
+    zakura_rt::time::timeout(Duration::from_secs(5), io.shutdown(&mut state))
+        .await
+        .unwrap();
+    assert_eq!(reserved(&state), (0, 0), "a cancelled worker's attempt");
+
+    drop(io);
+    node.shutdown().await;
 }

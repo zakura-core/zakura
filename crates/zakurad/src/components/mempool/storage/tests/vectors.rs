@@ -17,7 +17,7 @@ use zakura_chain::transparent;
 
 use crate::components::mempool::storage::*;
 
-use super::super::{config::Config, fixtures::TxFactory};
+use super::super::{config::Config, fixtures::TxFactory, verified_set::MAX_MEMPOOL_ANCESTORS};
 use zakura_chain::transaction::MEMPOOL_TRANSACTION_COST_THRESHOLD;
 
 /// Eviction memory time used for tests. Most tests won't care about this
@@ -89,6 +89,79 @@ fn verified_ironwood_v6_tx(
         std::sync::Arc::new(vec![]),
     )
     .expect("test transaction has a valid mempool fee")
+}
+
+#[test]
+fn sprout_joinsplits_are_rejected_before_eviction_and_cached() {
+    let _init_guard = zakura_test::init();
+    let mut factory = TxFactory::new();
+    let incumbent = factory.tx(10_000);
+    let incumbent_id = incumbent.transaction.id();
+    let incumbent_cost = incumbent.cost();
+    let mut storage = Storage::new(&config::Config {
+        tx_cost_limit: incumbent_cost,
+        ..Default::default()
+    });
+    storage.insert(incumbent, Vec::new(), None).unwrap();
+    let sprout = Network::Mainnet
+        .unmined_transactions_in_blocks(..)
+        .find(|tx| {
+            matches!(
+                tx.transaction.transaction().as_ref(),
+                Transaction::V4 {
+                    joinsplit_data: Some(_),
+                    ..
+                }
+            )
+        })
+        .expect("mainnet test vectors include V4 Sprout transfers");
+    let sprout_id = sprout.transaction.id();
+
+    assert_eq!(
+        storage.insert(sprout.clone(), Vec::new(), None),
+        Err(MempoolError::NonStandardTransaction(
+            NonStandardTransactionError::SproutJoinSplit,
+        )),
+    );
+    let cached = MempoolError::StorageExactTip(ExactTipRejectionError::FailedStandard(
+        NonStandardTransactionError::SproutJoinSplit,
+    ));
+    assert_eq!(storage.rejection_error(&sprout_id), Some(cached.clone()));
+    assert_eq!(storage.insert(sprout, Vec::new(), None), Err(cached));
+    assert_eq!(
+        storage.tx_ids().collect::<HashSet<_>>(),
+        HashSet::from([incumbent_id])
+    );
+    assert_eq!(storage.total_cost(), incumbent_cost);
+    storage.verified.assert_dependency_groups_are_bounded();
+}
+
+/// Today's pool refuses a transaction with a bundle in a listed pool, and caches the refusal.
+#[test]
+fn listed_shielded_pool_is_rejected_and_cached() {
+    let _init_guard = zakura_test::init();
+    let mut storage = Storage::new(&config::Config {
+        reject_shielded_pools: vec![zakura_mempool::ShieldedPool::Sapling],
+        ..Default::default()
+    });
+    let sapling = Network::Mainnet
+        .unmined_transactions_in_blocks(..)
+        .find(|tx| tx.transaction.transaction().has_sapling_shielded_data())
+        .expect("mainnet test vectors include Sapling transfers");
+    let sapling_id = sapling.transaction.id();
+    let refused =
+        NonStandardTransactionError::RejectedShieldedPool(zakura_mempool::ShieldedPool::Sapling);
+
+    assert_eq!(
+        storage.insert(sapling, Vec::new(), None),
+        Err(MempoolError::NonStandardTransaction(refused.clone())),
+    );
+    assert_eq!(
+        storage.rejection_error(&sapling_id),
+        Some(MempoolError::StorageExactTip(
+            ExactTipRejectionError::FailedStandard(refused)
+        )),
+    );
 }
 
 #[test]
@@ -337,13 +410,11 @@ fn mempool_storage_crud_same_effects_mainnet() {
     let unmined_tx_2 = network
         .unmined_transactions_in_blocks(1..)
         .find(|tx| {
-            tx.transaction
-                .transaction()
-                .spent_outpoints()
-                .next()
-                .is_some()
+            let transaction = tx.transaction.transaction();
+            !transaction.has_sprout_joinsplit_data()
+                && transaction.spent_outpoints().next().is_some()
         })
-        .expect("at least one unmined transaction with at least 1 spent outpoint");
+        .expect("test vectors contain a non-Sprout transaction spending a transparent outpoint");
 
     // Insert unmined tx into the mempool.
     assert_eq!(
@@ -445,6 +516,134 @@ fn mempool_rejects_ironwood_conflict_on_insert() {
     assert_eq!(
         storage.rejection_error(&second_mempool_id),
         Some(SameEffectsTipRejectionError::SpendConflict.into())
+    );
+}
+
+/// A v7 transaction with one Ironwood action, and one transparent input spending
+/// `spent` when it is set, stating a 1_000_000 zatoshi fee.
+fn verified_v7_tx(
+    action: zakura_chain::ironwood::Action,
+    spent: Option<OutPoint>,
+) -> zakura_chain::transaction::VerifiedUnminedTx {
+    use zakura_chain::{
+        at_least_one, ironwood,
+        orchard::{self, tree},
+        parameters::NetworkUpgrade,
+        primitives::Halo2Proof,
+        transaction::{
+            v7::{V7Fields, ValueDeltas},
+            LockTime, Transaction,
+        },
+    };
+
+    let fee = Amount::try_from(1_000_000).expect("valid test fee");
+    let inputs: Vec<_> = spent
+        .into_iter()
+        .map(|outpoint| transparent::Input::PrevOut {
+            outpoint,
+            // A signature and a public key, as a standard P2PKH spend pushes.
+            unlock_script: transparent::Script::new(&[0x01, 0x00, 0x01, 0x00]),
+            sequence: u32::MAX,
+        })
+        .collect();
+    let spent_outputs = inputs
+        .iter()
+        .map(|_| transparent::Output {
+            value: fee,
+            lock_script: super::super::policy::p2pkh_lock_script(&[0; 20]),
+        })
+        .collect();
+    let transparent_delta = if inputs.is_empty() {
+        Amount::zero()
+    } else {
+        fee.constrain().unwrap()
+    };
+    let ironwood_delta = if inputs.is_empty() {
+        fee.constrain().unwrap()
+    } else {
+        Amount::zero()
+    };
+    let tx = Transaction::V7 {
+        network_upgrade: NetworkUpgrade::Nu7_1,
+        lock_time: LockTime::unlocked(),
+        expiry_height: Height(1_000),
+        inputs,
+        outputs: Vec::new(),
+        sapling_shielded_data: None,
+        orchard_shielded_data: None,
+        ironwood_shielded_data: Some(Box::new(ironwood::ShieldedData {
+            flags: orchard::Flags::ENABLE_SPENDS,
+            value_balance: ironwood_delta,
+            shared_anchor: tree::Root::default(),
+            proof: Halo2Proof(vec![0; 4992]),
+            actions: at_least_one![ironwood::AuthorizedAction {
+                action,
+                spend_auth_sig: [0u8; 64].into(),
+            }],
+            binding_sig: [0u8; 64].into(),
+        })),
+        v7_fields: Box::new(V7Fields {
+            value_deltas: ValueDeltas {
+                transparent: transparent_delta,
+                fee: -fee
+                    .constrain::<zakura_chain::amount::NegativeAllowed>()
+                    .unwrap(),
+                ..ValueDeltas::default()
+            },
+            coinbase: None,
+        }),
+    };
+
+    zakura_chain::transaction::VerifiedUnminedTx::new(
+        std::sync::Arc::new(tx).into(),
+        fee,
+        0,
+        0,
+        std::sync::Arc::new(spent_outputs),
+    )
+    .expect("test transaction has a valid mempool fee")
+}
+
+/// The mempool tracks the nullifiers and transparent spends of v7 transactions like
+/// those of earlier versions, so conflicts across versions are rejected.
+#[test]
+fn mempool_rejects_v7_spend_conflicts() {
+    let _init_guard = zakura_test::init();
+    let mut storage: Storage = Storage::new(&config::Config {
+        tx_cost_limit: 160_000_000,
+        eviction_memory_time: EVICTION_MEMORY_TIME,
+        ..Default::default()
+    });
+    let outpoint = OutPoint {
+        hash: zakura_chain::transaction::Hash([3; 32]),
+        index: 0,
+    };
+
+    let action = ironwood_action();
+    let v6 = verified_ironwood_v6_tx(Height(1), action.clone());
+    let v6_id = v6.transaction.id();
+    assert_eq!(storage.insert(v6, Vec::new(), None), Ok(v6_id));
+
+    let same_nullifier = verified_v7_tx(action, None);
+    let same_nullifier_id = same_nullifier.transaction.id();
+    assert_eq!(
+        storage.insert(same_nullifier, Vec::new(), None),
+        Err(SameEffectsTipRejectionError::SpendConflict.into())
+    );
+    assert_eq!(
+        storage.rejection_error(&same_nullifier_id),
+        Some(SameEffectsTipRejectionError::SpendConflict.into())
+    );
+
+    let spender = verified_v7_tx(ironwood_action(), Some(outpoint));
+    let spender_id = spender.transaction.id();
+    assert_eq!(storage.insert(spender, Vec::new(), None), Ok(spender_id));
+    assert!(storage.contains_transaction_exact(&spender_id.mined_id()));
+
+    let double_spender = verified_v7_tx(ironwood_action(), Some(outpoint));
+    assert_eq!(
+        storage.insert(double_spender, Vec::new(), None),
+        Err(SameEffectsTipRejectionError::SpendConflict.into())
     );
 }
 
@@ -658,79 +857,6 @@ fn mempool_removes_dependent_transactions() -> Result<()> {
     );
 
     Ok(())
-}
-
-// ---- Policy function unit tests ----
-
-use super::super::policy::{p2pk_lock_script, p2pkh_lock_script, p2sh_lock_script};
-
-#[test]
-fn standard_script_kind_classifies_p2pkh() {
-    let _init_guard = zakura_test::init();
-    let script = p2pkh_lock_script(&[0xaa; 20]);
-    let kind = super::super::policy::standard_script_kind(&script);
-    assert!(
-        matches!(
-            kind,
-            Some(zcash_script::solver::ScriptKind::PubKeyHash { .. })
-        ),
-        "P2PKH script should be classified as PubKeyHash"
-    );
-}
-
-#[test]
-fn standard_script_kind_classifies_p2sh() {
-    let _init_guard = zakura_test::init();
-    let script = p2sh_lock_script(&[0xbb; 20]);
-    let kind = super::super::policy::standard_script_kind(&script);
-    assert!(
-        matches!(
-            kind,
-            Some(zcash_script::solver::ScriptKind::ScriptHash { .. })
-        ),
-        "P2SH script should be classified as ScriptHash"
-    );
-}
-
-#[test]
-fn standard_script_kind_classifies_op_return() {
-    let _init_guard = zakura_test::init();
-    // OP_RETURN followed by data
-    let script = transparent::Script::new(&[0x6a, 0x04, 0xde, 0xad, 0xbe, 0xef]);
-    let kind = super::super::policy::standard_script_kind(&script);
-    assert!(
-        matches!(
-            kind,
-            Some(zcash_script::solver::ScriptKind::NullData { .. })
-        ),
-        "OP_RETURN script should be classified as NullData"
-    );
-}
-
-#[test]
-fn standard_script_kind_classifies_p2pk() {
-    let _init_guard = zakura_test::init();
-    // Compressed pubkey starts with 0x02 or 0x03
-    let mut pubkey = [0x02; 33];
-    pubkey[1..].fill(0xaa);
-    let script = p2pk_lock_script(&pubkey);
-    let kind = super::super::policy::standard_script_kind(&script);
-    assert!(
-        matches!(kind, Some(zcash_script::solver::ScriptKind::PubKey { .. })),
-        "P2PK script should be classified as PubKey"
-    );
-}
-
-#[test]
-fn standard_script_kind_rejects_nonstandard() {
-    let _init_guard = zakura_test::init();
-    // Random garbage bytes should not be a standard script
-    let script = transparent::Script::new(&[0xff, 0xfe, 0xfd]);
-    let kind = super::super::policy::standard_script_kind(&script);
-    assert!(
-        kind.is_none(),
-        "non-standard script should be classified as None"
-    );
 }
 
 #[test]

@@ -15,17 +15,24 @@ use support::{
     inputs,
     script::{run_scripted, run_under, Node, OBSERVED},
 };
-use zakura_network::zakura::v9::RegtestMessage;
+use zakura_network::zakura::{v9::RegtestMessage, CloseOutcome, CloseRow, NeutralCause};
+use zakura_sim::NaReason;
 use zakura_sim::{
-    domain::session::{honest_never_punished, HonestPeers, HONEST_NEVER_PUNISHED},
+    domain::{
+        header_sync::OUTSTANDING_WORK_BOUNDED,
+        header_sync_progress::HONEST_PROGRESS,
+        session::{honest_never_punished, HonestPeers, HONEST_NEVER_PUNISHED},
+    },
     harness::{
         header_node::{Chain, Policy},
-        header_sync::{HeaderWire, WireScenario, FAMILY, HEADER_FAULT_PENALIZED},
+        header_sync::{
+            storage_properties, HeaderWire, WireScenario, FAMILY, HEADER_FAULT_PENALIZED,
+        },
         run_prepared,
         wire_plans::{act_scenario, SavedPlan},
         HarnessError, LinkSpec, NetScenario, Subsystem,
     },
-    model::{is_fault_cause, Label},
+    model::Label,
     observe::{StreamId, TransportFact},
     peer::{
         adversary::{Act, ContentRule, CursorField, Row},
@@ -35,7 +42,7 @@ use zakura_sim::{
     property::{Assume, AssumeRecord, Assumptions, HasView, Property, Source},
     table::{sender_properties, table_properties, GeneratedId, Template},
     witness::{judge_report, Expect},
-    MemorySink, Observation, Plan, PlanInput, PropertyOutcome, RunReport,
+    MemorySink, Observation, Plan, PlanInput, PropertyOutcome, RunReport, Violation,
 };
 
 /// Header sync's stream at the version it tables.
@@ -43,6 +50,12 @@ const STREAM: StreamId = StreamId {
     kind: 5,
     version: 9,
 };
+
+/// A header-sync reader's fault close of an undeclared message type.
+const FAULT: CloseOutcome = CloseOutcome::fault(STREAM.kind, STREAM.version, CloseRow::REG_CLOSE_2);
+
+/// A neutral idle-timeout close.
+const IDLE_TIMEOUT: CloseOutcome = CloseOutcome::neutral(NeutralCause::Timeout, "idle_timeout");
 
 /// The node's chain at the start of most witnesses.
 const PRELOAD: u32 = 50;
@@ -222,6 +235,18 @@ fn applies(report: &RunReport, id: &str, what: impl std::fmt::Debug) {
     }
 }
 
+/// Requires `session/honest-never-punished` to apply and hold in `report`.
+/// Its trigger history reads the harness's view, which a finished report
+/// doesn't carry, so this reads the property's outcome. The trigger itself
+/// is judged where the view is, as its planted case records it.
+fn honest_holds(report: &RunReport, what: impl std::fmt::Debug) {
+    let outcome = outcome(report, HONEST_NEVER_PUNISHED);
+    assert!(
+        matches!(outcome, PropertyOutcome::Held { applicable } if *applicable > 0),
+        "{what:?}: {HONEST_NEVER_PUNISHED}: {outcome:?}"
+    );
+}
+
 /// Every generated ID `header-sync/wire` registers, in order.
 fn generated() -> Vec<String> {
     HeaderWire::properties()
@@ -232,7 +257,9 @@ fn generated() -> Vec<String> {
 }
 
 /// The harness registers header sync's generated receiver and sender IDs,
-/// then `session/honest-never-punished`, after the storage properties and
+/// then `session/honest-never-punished` and `header-sync/honest-progress`,
+/// after the storage properties, less `header-sync/outstanding-work-bounded`,
+/// whose tap only the storage harness watches, and
 /// `header-sync/header-fault-penalized`.
 /// No downstream template is registered, since the adapter observes none
 /// of their effects.
@@ -252,8 +279,20 @@ fn the_harness_registers_the_generated_header_ids() {
         .map(|property| property.id.to_string())
         .collect();
     expected.push(HONEST_NEVER_PUNISHED.to_owned());
-    assert_eq!(registered[4], HEADER_FAULT_PENALIZED);
-    assert_eq!(registered[5..], expected[..]);
+    expected.push(HONEST_PROGRESS.to_owned());
+    // The storage harness's properties but one come first, then the fault
+    // property, then the generated ones.
+    let storage: Vec<String> = storage_properties::<HeaderWire>()
+        .into_iter()
+        .map(|property| property.id.to_string())
+        .filter(|id| id != OUTSTANDING_WORK_BOUNDED)
+        .collect();
+    let fault = registered
+        .iter()
+        .position(|id| id == HEADER_FAULT_PENALIZED)
+        .expect("the wire harness registers the fault property");
+    assert_eq!(registered[..fault], storage[..], "{registered:?}");
+    assert_eq!(registered[fault + 1..], expected[..]);
 }
 
 /// Requires `ids` to apply and hold in `report`, the run of `witness`,
@@ -266,11 +305,11 @@ fn witnessed(report: &RunReport, witness: impl std::fmt::Debug, ids: &[String]) 
         applies(report, covered, &witness);
     }
     applies(report, &id("conformant-never-closes"), &witness);
-    applies(report, HONEST_NEVER_PUNISHED, &witness);
+    honest_holds(report, &witness);
     for suffix in UNREACHED {
         assert_eq!(
             *outcome(report, &id(suffix)),
-            PropertyOutcome::NotApplicable,
+            PropertyOutcome::not_applicable(NaReason::NeverApplied),
             "{witness:?}: {suffix}"
         );
     }
@@ -430,7 +469,7 @@ fn each_invalid_label_witness_has_a_conformant_control() {
                 Observation::ConnectionClosed {
                     connection: c,
                     cause,
-                } if *c == connection && is_fault_cause(cause) => Some(cause.clone()),
+                } if *c == connection && cause.is_fault() => Some(*cause),
                 _ => None,
             });
         assert_eq!(faulted, None, "{control:?}: the node punished the frame");
@@ -493,6 +532,7 @@ fn honest_peer_never_punished() {
             honest(PeerSpec::listening(), 120, None),
         ],
         policy: Policy::converging(),
+        budget: None,
     };
     let redial = WireScenario {
         peers: vec![PeerSpec {
@@ -513,7 +553,7 @@ fn honest_peer_never_punished() {
             let report = run_plan(&scenario, plan);
             assert_eq!(report.end.harness, None, "{name}: {:?}", report.end);
             assert_eq!(report.end.violation, None, "{name}: {:?}", report.end);
-            applies(&report, HONEST_NEVER_PUNISHED, name);
+            honest_holds(&report, name);
             let honest = honest_connections(&report, &scenario);
             assert!(!honest.is_empty(), "{name}: no honest peer connected");
             for entry in report.log.entries() {
@@ -521,7 +561,7 @@ fn honest_peer_never_punished() {
                     Observation::ConnectionClosed { connection, cause }
                         if honest.contains(connection) =>
                     {
-                        assert!(!is_fault_cause(cause), "{name}: closed with {cause}");
+                        assert!(!cause.is_fault(), "{name}: closed with {cause}");
                     }
                     Observation::Misbehavior { connection } => {
                         assert!(!honest.contains(connection), "{name}: Misbehavior");
@@ -535,7 +575,7 @@ fn honest_peer_never_punished() {
             if name == "bystander" {
                 let faulted = report.log.entries().iter().any(|entry| {
                     matches!(&entry.obs, Observation::ConnectionClosed { connection, cause }
-                        if !honest.contains(connection) && is_fault_cause(cause))
+                        if !honest.contains(connection) && cause.is_fault())
                 });
                 assert!(faulted, "the node closed the adversary's connection");
             }
@@ -618,6 +658,7 @@ fn bypass(id: &GeneratedId<'_>) -> Vec<Vec<Observation>> {
             rule_stream: STREAM,
             label,
             exhausted,
+            exchange: None,
         }]]
     };
     let judged = Observation::FrameJudged {
@@ -628,7 +669,7 @@ fn bypass(id: &GeneratedId<'_>) -> Vec<Vec<Observation>> {
     };
     let fault_close = Observation::ConnectionClosed {
         connection: 1,
-        cause: "service_protocol_reject".to_owned(),
+        cause: FAULT,
     };
     match id.template {
         Template::Closes(label) => vec![vec![peer(label, false)], vec![judged]],
@@ -754,11 +795,60 @@ fn labelled(label: Label) -> [Observation; 2] {
 }
 
 /// A close of connection 1 with `cause`.
-fn closed(cause: &str) -> Observation {
+fn closed(cause: CloseOutcome) -> Observation {
     Observation::ConnectionClosed {
         connection: 1,
-        cause: cause.to_owned(),
+        cause,
     }
+}
+
+/// Two punishments of an honest peer at one step, a fault close of its
+/// connection 1 and a `Misbehavior` against its connection 2, are two
+/// violations, and the report keeps both.
+#[test]
+fn every_punishment_of_an_honest_peer_at_a_step_is_reported() {
+    let second = Observation::Transport {
+        instance: 0,
+        seq: 2,
+        node: "node".to_owned(),
+        connection: Some(2),
+        remote: peer_addr(0, 1).to_string(),
+        event: TransportFact::Registered,
+    };
+    let report = run_marked(
+        true,
+        false,
+        vec![
+            vec![registered(), second],
+            vec![closed(FAULT), Observation::Misbehavior { connection: 2 }],
+        ],
+    );
+    assert_eq!(report.end.harness, None, "{:?}", report.end);
+    let honest = report
+        .properties
+        .iter()
+        .find(|property| property.property == HONEST_NEVER_PUNISHED)
+        .expect("registered");
+    let found = |expected: &str, actual: &str| Violation {
+        property: "session/honest-never-punished".to_owned(),
+        step: 2,
+        witness: vec![2],
+        expected: expected.to_owned(),
+        actual: actual.to_owned(),
+    };
+    assert_eq!(
+        honest.violations,
+        [
+            found(
+                "honest peer-0's connection 1 is never punished",
+                &format!("a close with cause {FAULT}")
+            ),
+            found(
+                "honest peer-0's connection 2 is never punished",
+                "a Misbehavior"
+            ),
+        ]
+    );
 }
 
 /// Scripted punishments of an honest peer violate
@@ -772,11 +862,7 @@ fn scripted_punishments_of_an_honest_peer_violate_honest_never_punished() {
     let [frame, judged] = labelled(Label::ShortPayload);
     // `status/short-payload-closes` holds: the fault close discharges it.
     // `conformant-never-closes` holds: the label excuses the close.
-    let excused = vec![
-        vec![registered()],
-        vec![frame],
-        vec![judged, closed("ordered_read_rejected")],
-    ];
+    let excused = vec![vec![registered()], vec![frame], vec![judged, closed(FAULT)]];
     let misbehavior = vec![
         vec![registered()],
         vec![Observation::Misbehavior { connection: 1 }],
@@ -795,11 +881,11 @@ fn scripted_punishments_of_an_honest_peer_violate_honest_never_punished() {
         let unmarked = run_marked(false, true, script);
         assert_eq!(
             *outcome(&unmarked, HONEST_NEVER_PUNISHED),
-            PropertyOutcome::NotApplicable,
+            PropertyOutcome::not_applicable(NaReason::NeverApplied),
             "{name}"
         );
     }
-    let neutral = vec![vec![registered()], vec![closed("ordered_read_timeout")]];
+    let neutral = vec![vec![registered()], vec![closed(IDLE_TIMEOUT)]];
     let report = run_marked(true, true, neutral);
     assert!(
         matches!(
@@ -811,12 +897,264 @@ fn scripted_punishments_of_an_honest_peer_violate_honest_never_punished() {
     );
     assert_eq!(
         *outcome(&report, &id("conformant-never-closes")),
-        PropertyOutcome::NotApplicable
+        PropertyOutcome::not_applicable(NaReason::NeverApplied)
     );
-    let report = run_marked(true, false, vec![vec![closed("ordered_read_rejected")]]);
+    let report = run_marked(true, false, vec![vec![closed(FAULT)]]);
     assert!(
         report.end.harness.is_some(),
         "a punishment with no transport row is missing evidence: {:?}",
         report.end
     );
+}
+
+/// A scripted history as a harness, with peer 0 marked `HonestPeer`, so a
+/// witness test judges `session/honest-never-punished`, whose trigger reads
+/// the view, on it.
+struct HonestScript;
+
+/// [`HonestScript`]'s histories.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+enum Punished {
+    /// The node reports a `Misbehavior` against honest peer 0's connection
+    /// before it judges any frame there.
+    BeforeJudging,
+    /// The node fault-closes honest peer 0's connection before it judges any
+    /// frame there.
+    ClosedBeforeJudging,
+    /// The node judges peer 0's conformant frame, and punishes no one.
+    Judged,
+}
+
+impl Punished {
+    /// The history, one batch per step.
+    fn script(self) -> Vec<Vec<Observation>> {
+        match self {
+            Punished::BeforeJudging => vec![
+                vec![registered()],
+                vec![Observation::Misbehavior { connection: 1 }],
+            ],
+            Punished::ClosedBeforeJudging => {
+                vec![vec![registered()], vec![closed(FAULT)]]
+            }
+            Punished::Judged => {
+                let [frame, judged] = labelled(Label::Conformant);
+                vec![vec![registered()], vec![frame], vec![judged]]
+            }
+        }
+    }
+}
+
+impl HasView for HonestScript {
+    type View = MarkedView;
+
+    /// Peer 0, the one honest peer.
+    fn view(&self) -> MarkedView {
+        MarkedView([0].into())
+    }
+}
+
+impl Subsystem for HonestScript {
+    const NAME: &'static str = "test/honest-script";
+    const GENERATOR: u32 = 1;
+    const SCENARIO_BYTES: usize = 0;
+    type Scenario = Punished;
+    type Prepared = ();
+
+    fn config(_: &Punished) -> zakura_sim::RunConfig {
+        support::config(1, 1_000)
+    }
+
+    /// Nothing to set up.
+    fn prepare(_: &Punished) {}
+
+    fn build(sim: &mut zakura_sim::Sim, history: &Punished, (): ()) -> Self {
+        support::script::feed(sim, history.script());
+        HonestScript
+    }
+
+    fn sources() -> zakura_sim::property::Sources {
+        let mut observed = OBSERVED.to_vec();
+        observed.push(Source::View);
+        zakura_sim::property::Sources::observed(&observed)
+    }
+
+    fn assumptions(_: &Punished) -> Assumptions<Self> {
+        Assumptions::declare(vec![AssumeRecord {
+            assume: Assume::HonestPeer,
+            params: serde_json::json!({ "peers": ["peer-0"] }),
+        }])
+    }
+
+    fn properties() -> Vec<Property<Self>> {
+        vec![honest_never_punished()]
+    }
+
+    fn draw(_: &[u8]) -> Punished {
+        Punished::Judged
+    }
+}
+
+/// The witness judge counts a punishment of an honest peer before the node
+/// judged any frame on its connection as `session/honest-never-punished`'s
+/// trigger history, so that catch isn't lost: a `Misbehavior` and a fault
+/// close, each before any `FrameJudged`. A judged frame with no punishment
+/// still reaches it on a holding history.
+#[test]
+fn a_punishment_before_any_judgement_reaches_the_honest_trigger() {
+    let judged = |history, expect| {
+        zakura_sim::witness::witness::<HonestScript>(
+            zakura_sim::witness::WitnessScenario {
+                scenario: history,
+                input: Plan::from_fuzz(&[1; 64]),
+            },
+            HONEST_NEVER_PUNISHED,
+            expect,
+        )
+    };
+    for history in [Punished::BeforeJudging, Punished::ClosedBeforeJudging] {
+        assert_eq!(judged(history, Expect::Violated), Ok(()), "{history:?}");
+    }
+    assert_eq!(judged(Punished::Judged, Expect::Holds), Ok(()));
+}
+
+/// The scenarios of the generated IDs' typed planted cases (hdr-14.5), by
+/// their QA store name `fixtures/header-wire-planted-<name>.json`: an act's
+/// focused scenario ([`act_scenario`]) for each act no saved Plan takes,
+/// the status bursts' cut at the 20th, an adversary serving the node its
+/// chain and the held subscription, both with no act, and the node serving
+/// an honest subscriber. The saved Plans' inputs serve the other cases.
+fn planted_scenarios() -> Vec<(&'static str, WireScenario)> {
+    let act = |name, act| (name, act_scenario(act));
+    let mut held = act_scenario(Act::MinPayload {
+        row: Row::SubscribeHeaders,
+    });
+    held.peers[0].script.clear();
+    let mut serving = act_scenario(Act::ExtraEnding);
+    serving.peers[0].script.clear();
+    // The 20th burst's frame is the first to find the `Status` bucket
+    // empty, so `exhausted-cadence-throttled`'s script ends there, leaving
+    // its patched close no burst to try on the closed connection.
+    let mut burst = act_scenario(Act::StatusBurst);
+    burst.peers[0].script.truncate(20);
+    vec![
+        act(
+            "status-bad-content",
+            Act::BadContent {
+                rule: ContentRule::StatusAnchor,
+            },
+        ),
+        ("status-burst", burst),
+        act(
+            "subscribe-headers-reserved-flags",
+            Act::ReservedFlags {
+                row: Row::SubscribeHeaders,
+                bit: 0,
+            },
+        ),
+        act(
+            "subscribe-headers-short-payload",
+            Act::ShortPayload {
+                row: Row::SubscribeHeaders,
+            },
+        ),
+        act(
+            "subscribe-headers-long-payload",
+            Act::LongPayload {
+                row: Row::SubscribeHeaders,
+            },
+        ),
+        act(
+            "subscribe-headers-bad-content",
+            Act::BadContent {
+                rule: ContentRule::OpenLocators,
+            },
+        ),
+        act(
+            "headers-reserved-flags",
+            Act::ReservedFlags {
+                row: Row::Headers,
+                bit: 0,
+            },
+        ),
+        act(
+            "headers-short-payload",
+            Act::ShortPayload { row: Row::Headers },
+        ),
+        act(
+            "headers-outcome-reserved-flags",
+            Act::ReservedFlags {
+                row: Row::HeadersOutcome,
+                bit: 0,
+            },
+        ),
+        act(
+            "headers-outcome-short-payload",
+            Act::ShortPayload {
+                row: Row::HeadersOutcome,
+            },
+        ),
+        act(
+            "headers-outcome-long-payload",
+            Act::LongPayload {
+                row: Row::HeadersOutcome,
+            },
+        ),
+        act(
+            "headers-outcome-unsolicited",
+            Act::Unsolicited {
+                row: Row::HeadersOutcome,
+            },
+        ),
+        act(
+            "headers-outcome-bad-content",
+            Act::BadContent {
+                rule: ContentRule::OutcomeWindow,
+            },
+        ),
+        ("serving-adversary", serving),
+        ("held-subscription", held),
+        ("served-subscription", served_subscription()),
+    ]
+}
+
+/// The node at 120 serving an honest peer at 50, which dials it and
+/// subscribes from genesis with its grants sent at once. The node never
+/// subscribes, so every frame of its subscription rows is its publisher's.
+fn served_subscription() -> WireScenario {
+    WireScenario {
+        node: Chain::main(120),
+        peers: vec![honest(
+            PeerSpec::dialing(),
+            PRELOAD,
+            Some(SubscribeSpec {
+                start: 0,
+                open: CreditSpec {
+                    objects: 250,
+                    bytes: 65_750,
+                },
+                grants: GrantPolicy::Immediate,
+            }),
+        )],
+        policy: Policy::converging(),
+        ..WireScenario::default()
+    }
+}
+
+/// `scenario` as the QA store holds it.
+fn scenario_json(scenario: &WireScenario) -> String {
+    serde_json::to_string_pretty(scenario).expect("scenarios serialize") + "\n"
+}
+
+/// Rewrites the typed planted inputs in the QA store, which
+/// `ZAKURA_QA_STORE` names. Run it with `RUSTFLAGS="--cfg zakura_sim" cargo
+/// test -p zakura-sim --test header_wire_witness -- --ignored
+/// regenerate_planted_scenarios`.
+#[test]
+#[ignore = "rewrites the typed planted scenarios in the QA store"]
+fn regenerate_planted_scenarios() {
+    for (name, scenario) in planted_scenarios() {
+        let path = support::qa_store::fixture(&format!("header-wire-planted-{name}.json"));
+        std::fs::write(&path, scenario_json(&scenario))
+            .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    }
 }

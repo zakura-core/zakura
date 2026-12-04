@@ -18,9 +18,10 @@
 //! The transport caps those live connections, admitted or not (ADM-12).
 //! `max_pending_handshakes` of them are headroom for handshakes not yet
 //! admitted and extra address attempts of one dial, and the node admits the
-//! rest. Half the headroom, rounded up, is a dial reserve that inbound attempts
-//! can't take, so peers that churn inbound connections can't stop this node's
-//! own dials. A closed connection releases its stream buffers and moves to a
+//! rest. Inbound attempts may hold only their connection and handshake shares
+//! of those slots, and a dial reserve sized for one full discovery record stays
+//! out of their reach, so peers that churn inbound connections can't stop this
+//! node's own dials (see `ZakuraLocalLimits::quic_bind_config`). A closed connection releases its stream buffers and moves to a
 //! separate closing allowance of [`ZAKURA_CLOSING_CONNECTIONS_PER_LIVE`] per
 //! live slot (ADM-13). Its queued datagrams count against its socket's queue,
 //! so the budget charges closing slots nothing more.
@@ -34,29 +35,31 @@ use thiserror::Error;
 use zakura_quic::SOCKET_DATAGRAM_QUEUE_BYTES;
 
 use super::{
+    bpv1::wire::{BPV1_CONTROL_BUDGET, BPV1_DATA_BUDGET},
     discovery::effective_discovery_connection_headroom,
     header_sync::v9::{CommonMessage, RegtestMessage},
+    tx_relay::wire::{TX_RELAY_DATA_BUDGET, TX_RELAY_STATE_BUDGET},
     ReactorBudget, BLOCK_SYNC_REACTOR_BUDGET, DEFAULT_ZAKURA_MAX_CONNECTIONS,
     DEFAULT_ZAKURA_MAX_PENDING_HANDSHAKES, DEFAULT_ZAKURA_RECEIVE_WINDOW,
-    DEFAULT_ZAKURA_SEND_WINDOW, DISCOVERY_BUDGET, LEGACY_GOSSIP_BUDGET, LEGACY_REQUESTS_BUDGET,
+    DEFAULT_ZAKURA_SEND_WINDOW, DISCOVERY_BUDGET,
 };
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
 /// Default budget for native QUIC connections' flow-control credit and the
-/// bound sockets' datagram queues: 15 GiB. CTRL-26 in the zakura-quic spec
+/// bound sockets' datagram queues: 16 GiB. CTRL-26 in the zakura-quic spec
 /// lists what it leaves out.
 ///
-/// It is what admission charges for [`DEFAULT_ZAKURA_MAX_CONNECTIONS`] at the
-/// default windows and reactor shares on the one socket the default
-/// `listen_addr` binds, rounded up to a whole GiB. Regtest's larger header
-/// share needs the most: 256 MiB + 32 × 64 MiB + 92 × 144,030,963 B =
-/// 15,666,767,700 B.
+/// It funds the default ordinary connections and ten preferred gateways at the
+/// default windows and reactor shares, `tx-relay`'s and BPv1's included, on
+/// the one socket the default `listen_addr` binds, rounded up to a whole GiB.
+/// Regtest's larger header share needs the most: 256 MiB + 32 × 64 MiB +
+/// 102 × 137,974,017 B = 16,489,268,838 B.
 pub const DEFAULT_ZAKURA_PEER_MEMORY_BUDGET_BYTES: u64 = {
     let mainnet = default_budget_need(default_connection_memory(CommonMessage::BUDGET));
     let regtest = default_budget_need(default_connection_memory(RegtestMessage::BUDGET));
     let need = if mainnet > regtest { mainnet } else { regtest };
-    // Widening u64 to u128 is lossless. The need is about 15 GiB, so its GiB
+    // Widening u64 to u128 is lossless. The need is about 16 GiB, so its GiB
     // count fits in u64.
     need.div_ceil(GIB as u128) as u64 * GIB
 };
@@ -67,7 +70,7 @@ const fn default_budget_need(memory: ConnectionMemory) -> u128 {
     budgeted_quic_bytes(
         1,
         memory,
-        DEFAULT_ZAKURA_MAX_CONNECTIONS,
+        DEFAULT_ZAKURA_MAX_CONNECTIONS + super::MAX_PREFERRED_GATEWAYS,
         DEFAULT_ZAKURA_MAX_PENDING_HANDSHAKES,
     )
 }
@@ -126,23 +129,26 @@ impl ConnectionMemory {
 }
 
 /// The cost of one connection at the default windows and reactor shares,
-/// with `header_sync` as the header sync share: 141,937,353 B on Mainnet and
-/// Testnet, and 144,030,963 B on Regtest.
+/// with `header_sync` as the header sync share and `tx-relay` and BPv1 on, as
+/// they are by default: 135,880,407 B on Mainnet and Testnet, and
+/// 137,974,017 B on Regtest.
 pub const fn default_connection_memory(header_sync: ReactorBudget) -> ConnectionMemory {
     // Widening u32 to u64 is lossless.
     ConnectionMemory::new(
         DEFAULT_ZAKURA_RECEIVE_WINDOW as u64,
-        LEGACY_GOSSIP_BUDGET.receive
-            + LEGACY_REQUESTS_BUDGET.receive
-            + DISCOVERY_BUDGET.receive
+        DISCOVERY_BUDGET.receive
             + header_sync.receive
-            + BLOCK_SYNC_REACTOR_BUDGET.receive,
+            + BLOCK_SYNC_REACTOR_BUDGET.receive
+            + TX_RELAY_DATA_BUDGET.receive
+            + TX_RELAY_STATE_BUDGET.receive
+            + BPV1_CONTROL_BUDGET.receive
+            + BPV1_DATA_BUDGET.receive,
         DEFAULT_ZAKURA_SEND_WINDOW,
     )
 }
 
 /// Connections the default budget admits at the default windows and shares,
-/// with the one socket the default `listen_addr` binds: 96 on Mainnet.
+/// with the one socket the default `listen_addr` binds: 108 on Mainnet.
 pub const DEFAULT_ZAKURA_BUDGETED_CONNECTIONS: usize = budget_admitted_connections(
     DEFAULT_ZAKURA_PEER_MEMORY_BUDGET_BYTES,
     1,
@@ -152,13 +158,14 @@ pub const DEFAULT_ZAKURA_BUDGETED_CONNECTIONS: usize = budget_admitted_connectio
 
 // The default budget funds the default connection count on every network.
 const _: () = assert!(
-    DEFAULT_ZAKURA_BUDGETED_CONNECTIONS >= DEFAULT_ZAKURA_MAX_CONNECTIONS
+    DEFAULT_ZAKURA_BUDGETED_CONNECTIONS
+        >= DEFAULT_ZAKURA_MAX_CONNECTIONS + super::MAX_PREFERRED_GATEWAYS
         && budget_admitted_connections(
             DEFAULT_ZAKURA_PEER_MEMORY_BUDGET_BYTES,
             1,
             default_connection_memory(RegtestMessage::BUDGET),
             DEFAULT_ZAKURA_MAX_PENDING_HANDSHAKES,
-        ) >= DEFAULT_ZAKURA_MAX_CONNECTIONS,
+        ) >= DEFAULT_ZAKURA_MAX_CONNECTIONS + super::MAX_PREFERRED_GATEWAYS,
     "the default peer memory budget funds the default connection count"
 );
 
@@ -271,14 +278,18 @@ mod tests {
 
     use super::*;
     use crate::zakura::{
-        discovery::discovery_dial_slot_limit, ZakuraConfig, DEFAULT_MAINNET_ZAKURA_BOOTSTRAP_PEERS,
-        DEFAULT_ZAKURA_MAX_CONNECTIONS, HEADER_SYNC_BUDGET,
+        discovery::{discovery_dial_slot_limit, MAX_DIRECT_ADDRS_PER_RECORD},
+        ZakuraConfig, DEFAULT_MAINNET_ZAKURA_BOOTSTRAP_PEERS, DEFAULT_ZAKURA_MAX_CONNECTIONS,
+        HEADER_SYNC_BUDGET,
     };
     use crate::{zakura::ZakuraLocalLimits, Config};
 
     const MIB: u64 = 1024 * 1024;
-    /// One admitted Mainnet connection at the default windows and shares.
-    const CONNECTION: u64 = 141_937_353;
+    /// One admitted Mainnet connection at the default windows and shares,
+    /// `tx-relay`'s and BPv1's included.
+    const CONNECTION: u64 = 135_880_407;
+    /// `tx-relay`'s two kinds' receive shares: data and state.
+    const TX_RELAY_SHARES: u64 = 4 * MIB + 64 * 1024;
     /// One handshake at the default windows.
     const HANDSHAKE: u64 = 64 * MIB;
 
@@ -293,6 +304,30 @@ mod tests {
     }
 
     #[test]
+    fn the_default_budget_funds_the_default_connection_count_with_tx_relay_off() {
+        let mut config = ZakuraConfig::default();
+        config.tx_relay.enabled = false;
+        for network in [
+            mainnet(),
+            Network::new_default_testnet(),
+            Network::new_regtest(Default::default()),
+        ] {
+            assert!(
+                config
+                    .budgeted_max_connections(&network)
+                    .expect("the default budget funds connections")
+                    >= DEFAULT_ZAKURA_MAX_CONNECTIONS,
+                "{network:?}"
+            );
+        }
+        // The two kinds add their own shares, not a stream window each.
+        assert_eq!(
+            config.connection_memory(&mainnet(), &[]).admitted_bytes,
+            CONNECTION - TX_RELAY_SHARES
+        );
+    }
+
+    #[test]
     fn the_default_budget_funds_the_default_connection_count() {
         let mainnet_memory = default_connection_memory(HEADER_SYNC_BUDGET);
         assert_eq!(
@@ -304,16 +339,16 @@ mod tests {
         );
         assert_eq!(
             default_connection_memory(RegtestMessage::BUDGET).admitted_bytes,
-            144_030_963
+            137_974_017
         );
         let config = ZakuraConfig::default();
         assert_eq!(config.connection_memory(&mainnet(), &[]), mainnet_memory);
         assert_eq!(QuicConfig::default().connection_memory_bytes(), HANDSHAKE);
 
         assert_eq!(DEFAULT_ZAKURA_MAX_CONNECTIONS, 92);
-        // Regtest's need, 15,666,767,700 B, rounded up to a whole GiB.
-        assert_eq!(DEFAULT_ZAKURA_PEER_MEMORY_BUDGET_BYTES, 16_106_127_360);
-        assert_eq!(DEFAULT_ZAKURA_BUDGETED_CONNECTIONS, 96);
+        // Regtest's need for 102 connections, rounded up to a whole GiB.
+        assert_eq!(DEFAULT_ZAKURA_PEER_MEMORY_BUDGET_BYTES, 17_179_869_184);
+        assert_eq!(DEFAULT_ZAKURA_BUDGETED_CONNECTIONS, 108);
         // Every admitted connection at its full window, every handshake, and the
         // one socket the default `listen_addr` binds fit on every network.
         for network in [
@@ -321,7 +356,8 @@ mod tests {
             Network::new_default_testnet(),
             Network::new_regtest(Default::default()),
         ] {
-            let quic = config.quic_memory_bytes(&network, DEFAULT_ZAKURA_MAX_CONNECTIONS, &[]);
+            let total = DEFAULT_ZAKURA_MAX_CONNECTIONS + super::super::MAX_PREFERRED_GATEWAYS;
+            let quic = config.quic_memory_bytes(&network, total, &[]);
             assert!(
                 quic <= u128::from(DEFAULT_ZAKURA_PEER_MEMORY_BUDGET_BYTES),
                 "{network:?}"
@@ -334,7 +370,7 @@ mod tests {
         }
         assert_eq!(
             config.quic_memory_bytes(&mainnet(), DEFAULT_ZAKURA_MAX_CONNECTIONS, &[]),
-            15_474_155_580
+            14_916_916_548
         );
         assert_eq!(
             config.quic_memory_bytes(
@@ -342,7 +378,7 @@ mod tests {
                 DEFAULT_ZAKURA_MAX_CONNECTIONS,
                 &[],
             ),
-            15_666_767_700
+            15_109_528_668
         );
     }
 
@@ -351,43 +387,48 @@ mod tests {
         // A config generated before the budget existed still says 256.
         let config = ZakuraConfig {
             max_connections: 256,
+            peer_memory_budget_bytes: 15 * GIB,
             ..ZakuraConfig::default()
         };
-        assert_eq!(config.budgeted_max_connections(&mainnet()), Ok(96));
+        assert_eq!(config.budgeted_max_connections(&mainnet()), Ok(100));
 
         // Without `listen_addr` the endpoint binds IPv4 and IPv6 loopback, so it
-        // reserves two socket queues: (15 GiB - 512 MiB - 32 × 64 MiB) / 141,937,353.
+        // reserves two socket queues: (15 GiB - 512 MiB - 32 × 64 MiB) / 135,880,407.
         let config = ZakuraConfig {
             max_connections: 256,
+            peer_memory_budget_bytes: 15 * GIB,
             listen_addr: None,
             ..ZakuraConfig::default()
         };
-        assert_eq!(config.budgeted_max_connections(&mainnet()), Ok(94));
+        assert_eq!(config.budgeted_max_connections(&mainnet()), Ok(98));
 
         // Raising the windows lowers the cap instead of the throughput:
-        // (15 GiB - 256 MiB - 32 × 96 MiB) / (141,937,353 + 32 MiB).
+        // (15 GiB - 256 MiB - 32 × 96 MiB) / (135,880,407 + 32 MiB).
         let config = ZakuraConfig {
             max_connections: 256,
+            peer_memory_budget_bytes: 15 * GIB,
             quic: QuicConfig {
                 receive_window_bytes: 64 << 20,
                 ..QuicConfig::default()
             },
             ..ZakuraConfig::default()
         };
-        assert_eq!(config.budgeted_max_connections(&mainnet()), Ok(71));
+        assert_eq!(config.budgeted_max_connections(&mainnet()), Ok(74));
 
         // So does raising the handshake headroom:
-        // (15 GiB - 256 MiB - 64 × 64 MiB) / 141,937,353.
+        // (15 GiB - 256 MiB - 64 × 64 MiB) / 135,880,407.
         let config = ZakuraConfig {
             max_connections: 256,
+            peer_memory_budget_bytes: 15 * GIB,
             max_pending_handshakes: 64,
             ..ZakuraConfig::default()
         };
-        assert_eq!(config.budgeted_max_connections(&mainnet()), Ok(81));
+        assert_eq!(config.budgeted_max_connections(&mainnet()), Ok(84));
 
         // So does a larger reactor share: a 64 MiB cwnd cap adds 32 MiB.
         let mut config = ZakuraConfig {
             max_connections: 256,
+            peer_memory_budget_bytes: 15 * GIB,
             ..ZakuraConfig::default()
         };
         config.block_sync.bbr_max_cwnd_bytes = 64 << 20;
@@ -395,7 +436,7 @@ mod tests {
             config.connection_memory(&mainnet(), &[]).admitted_bytes,
             CONNECTION + (32 << 20)
         );
-        assert!(config.budgeted_max_connections(&mainnet()).unwrap() < 96);
+        assert!(config.budgeted_max_connections(&mainnet()).unwrap() < 100);
 
         // A smaller cap stays as configured.
         let config = ZakuraConfig {
@@ -472,21 +513,81 @@ mod tests {
         assert_eq!(config.budgeted_max_connections(&mainnet()), Ok(30));
     }
 
-    /// A single handshake of headroom still keeps one slot for dials, so
-    /// inbound attempts on several sockets can't take every live slot.
+    /// The dial reserve fits one dial of a full discovery record whenever
+    /// the slots inbound can't hold allow it, and is always at least one slot
+    /// so inbound attempts on several sockets can't take every live slot.
     #[test]
-    fn the_dial_reserve_is_at_least_one_slot() {
-        for (pending, reserve) in [(1, 1), (2, 1), (3, 2), (32, 16)] {
+    fn the_dial_reserve_fits_one_full_record() {
+        for (connections, pending, reserve) in [
+            (92, 32, 8),
+            (92, 1, 8),
+            (92, 0, 8),
+            (8, 4, 3),
+            (4, 1, 1),
+            (1, 1, 1),
+        ] {
             let mut config = Config::default();
+            config.zakura.max_connections = connections;
             config.zakura.max_pending_handshakes = pending;
             let bind = ZakuraLocalLimits::from_config(&config).quic_bind_config(Vec::new());
-            assert_eq!(bind.dial_reserve, reserve, "{pending} pending handshakes");
+            assert_eq!(
+                bind.dial_reserve, reserve,
+                "{connections} connections, {pending} pending handshakes"
+            );
         }
-        // Zero is treated as one.
-        let mut config = Config::default();
-        config.zakura.max_pending_handshakes = 0;
-        let bind = ZakuraLocalLimits::from_config(&config).quic_bind_config(Vec::new());
-        assert_eq!(bind.dial_reserve, 1);
+    }
+
+    /// #2254: the transport counts inbound peers' live slots up to their
+    /// connection and handshake shares, so with inbound full, discovery still
+    /// has room for every outbound connection the connection slots leave,
+    /// once the dial reserve has its full record. Before, inbound could hold
+    /// 92 of the default 107 discovery slots and leave discovery 15 of its 23.
+    #[test]
+    fn discovery_keeps_the_outbound_share_with_inbound_full() {
+        for max_connections in 1..=160 {
+            for max_pending_handshakes in 1..=64 {
+                let mut config = Config::default();
+                config.zakura.max_connections = max_connections;
+                config.zakura.max_pending_handshakes = max_pending_handshakes;
+                let limits = ZakuraLocalLimits::from_config(&config);
+                let bind = limits.quic_bind_config(Vec::new());
+                let label =
+                    format!("{max_connections} connections, {max_pending_handshakes} handshakes");
+                let inbound_full = bind.max_inbound_connections.expect("Zakura caps inbound");
+                assert_eq!(
+                    inbound_full,
+                    limits.max_inbound_connections()
+                        + limits.max_preferred_connections
+                        + limits.max_inbound_handshakes(),
+                    "{label}"
+                );
+                // With inbound at its cap, discovery stops only at the reserve.
+                let discovery =
+                    (bind.max_connections - bind.dial_reserve).saturating_sub(inbound_full);
+                let outbound_share = limits.max_connections - limits.max_inbound_connections();
+                let handshake_reserve =
+                    limits.max_pending_handshakes - limits.max_inbound_handshakes();
+                if handshake_reserve >= MAX_DIRECT_ADDRS_PER_RECORD {
+                    assert!(discovery >= outbound_share, "{label}");
+                }
+                let outbound_slots = bind.max_connections - inbound_full;
+                assert_eq!(
+                    bind.dial_reserve,
+                    outbound_slots.clamp(1, MAX_DIRECT_ADDRS_PER_RECORD),
+                    "{label}"
+                );
+            }
+        }
+        let limits = ZakuraLocalLimits::from_config(&Config::default());
+        let bind = limits.quic_bind_config(Vec::new());
+        assert_eq!(
+            (
+                bind.max_connections,
+                bind.dial_reserve,
+                bind.max_inbound_connections
+            ),
+            (134, 8, Some(103))
+        );
     }
 
     #[test]
@@ -529,7 +630,7 @@ mod tests {
             ..ZakuraConfig::default()
         };
         let error = config.budgeted_max_connections(&mainnet()).unwrap_err();
-        // 32 handshakes of (1024 + 32) MiB alone exceed the 15 GiB budget.
+        // 32 handshakes of (1024 + 32) MiB alone exceed the 16 GiB budget.
         assert_eq!((error.headroom, error.admitted), (32, 0));
         assert_eq!(error.handshake_bytes, (1024 + 32) * MIB);
         // Mainnet's 9 bootstrap peers, counting one as possibly this node.

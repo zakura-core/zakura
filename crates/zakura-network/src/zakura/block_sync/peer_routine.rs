@@ -9,12 +9,12 @@
 //! misbehavior. The routine owns its `BlockSyncPeerSession`, outstanding requests,
 //! adaptive outbound window, timeout-recovery slots, servable caps, and fill loop.
 //!
-//! The per-peer task acquires a sequencer input permit before it decodes a body,
-//! and it waits only there. Sequencer backpressure therefore stalls only one
-//! routine. Decode, receipt settlement, and the body send then run synchronously
-//! under that permit, so no suspension point separates a request's funding from
-//! the body that replaces it. The download decision uses the byte budget and
-//! per-peer slots.
+//! The per-peer task acquires a sequencer input permit before it decodes a body.
+//! Sequencer backpressure therefore stalls only one routine. A large body then
+//! decodes on the blocking pool while the routine waits under that permit.
+//! Receipt settlement and the body send run synchronously after decode, so no
+//! suspension point separates a request's funding from the body that replaces
+//! it. The download decision uses the byte budget and per-peer slots.
 //! [`WorkQueue::take_request`] uses `servable_high` as its upper bound.
 //!
 //! The routine or shared [`PeerRegistry`] owns all per-peer download state. The
@@ -43,7 +43,9 @@ use super::{
     ZakuraPeerId, ZakuraTrace,
 };
 use crate::zakura::transport::OrderedStreamFailure;
-use crate::zakura::{trace::BlockBodySource, Admit, FramedRecv, SinkReject, ZakuraConnId};
+use crate::zakura::{
+    trace::BlockBodySource, Admit, CloseRow, FramedRecv, SinkReject, ZakuraConnId,
+};
 use std::{sync::Arc, time::Duration};
 use zakura_chain::block;
 
@@ -51,11 +53,11 @@ mod fill;
 #[cfg(any(test, feature = "p2p-fuzz"))]
 pub use fill::{replay_block_fill_bytes, BlockFillReplaySummary};
 mod io;
-#[cfg(test)]
+#[cfg(all(test, not(zakura_sim)))]
 mod lifecycle_tests;
-#[cfg(test)]
+#[cfg(all(test, not(zakura_sim)))]
 mod requester_tests;
-#[cfg(test)]
+#[cfg(all(test, not(zakura_sim)))]
 mod scaling_tests;
 mod state;
 #[cfg(any(test, feature = "p2p-fuzz"))]
@@ -149,6 +151,33 @@ fn check_frame_body(block: &block::Block, height: block::Height) -> Result<(), F
         return Err(FrameBodyReject::Transactions);
     }
     Ok(())
+}
+
+/// Bodies at least this large decode and run their frame checks on the
+/// blocking pool. Parsing and hashing a large body holds a thread for
+/// milliseconds, which would stall the async worker's other tasks. Smaller
+/// bodies stay inline, where the thread hop costs about as much as the work.
+const BLOCKING_BODY_DECODE_MIN_BYTES: usize = 64 * 1024;
+
+/// Why a routine rejects a block frame's payload.
+#[derive(Debug)]
+enum FrameBodyDecodeReject {
+    /// The payload is not one canonical block.
+    Malformed(super::BlockSyncWireError),
+    /// The decoded body fails a frame check.
+    Checks(FrameBodyReject),
+}
+
+/// Decodes a block frame's payload and runs [`check_frame_body`] for the
+/// `height` its frame was authorized for.
+fn decode_frame_body(
+    payload: Vec<u8>,
+    height: block::Height,
+) -> Result<(Arc<block::Block>, super::wire::DecodedBlockPayload), FrameBodyDecodeReject> {
+    let (block, raw_payload) =
+        super::wire::decode_block_payload(payload).map_err(FrameBodyDecodeReject::Malformed)?;
+    check_frame_body(&block, height).map_err(FrameBodyDecodeReject::Checks)?;
+    Ok((block, raw_payload))
 }
 
 /// Whether a routine accepts a decoded body from a frame authorized for
@@ -300,11 +329,13 @@ impl PeerRoutine {
     /// observer is installed. `ended` marks the routine's last snapshot.
     ///
     /// Each request lists its received heights and the unreceived heights
-    /// the work queue still assigns to it. Another actor's revocation
+    /// the work queue still charges to it. Another actor's revocation
     /// releases a height's charge at once, but the routine drops the height
     /// only at its next fill (`gc_obsolete_outstanding`), which a full
-    /// outbound queue skips. The snapshot applies the same check now, so it
-    /// lists only heights the budget still counts.
+    /// outbound queue skips. Another peer's body for a height ends the
+    /// request's charge too, and the request keeps the height, because its
+    /// peer still owes the body. The snapshot omits both, so it lists only
+    /// heights the budget still counts.
     #[cfg(any(test, zakura_sim))]
     fn observe_owners(&self, ended: bool) {
         use super::block_sync_observe::{BlockEvent, RegistryClaim, RoutineSnapshot};
@@ -320,11 +351,11 @@ impl PeerRoutine {
             })
             .collect();
         if !unreceived.is_empty() {
-            let disowned = self.io.work.disowned(&unreceived, |owner| *owner);
+            let uncharged = self.io.work.uncharged(&unreceived, |owner| *owner);
             for request in &mut requests {
                 request
                     .heights
-                    .retain(|height| !disowned.contains(&(height.height, request.owner)));
+                    .retain(|height| !uncharged.contains(&(height.height, request.owner)));
             }
         }
         observe!(
@@ -421,6 +452,8 @@ impl PeerRoutine {
             // `Notify`s use `notify_waiters` (no stored permit), so a
             // release/extend that lands between the fill-check and the await
             // would be lost if we registered after — the routine would stall.
+            // Registering stores no waker, so the floor ranking wakes the
+            // routine only when the select below polls it.
             let capacity = budget.subscribe_capacity().notified();
             let available = work.subscribe_available().notified();
             let floor_ranking = registry.subscribe_floor_ranking().notified();
@@ -435,15 +468,20 @@ impl PeerRoutine {
             // keep abandoned authorization alive or postpone request timeouts.
             let now = Instant::now();
             self.check_request_liveness(now)?;
-            if self.state.deadlines_due(now) {
+            if self
+                .state
+                .deadlines_due(now, self.io.requester.owed_body_bytes())
+            {
                 self.handle_deadlines(now)?;
             }
             self.flush_pending_status();
-            let retry_filter_deadline = if self.io.session.outbound_capacity() > 0 {
-                self.try_fill().retry_at
+            let (retry_filter_deadline, floor_deferred) = if self.io.session.outbound_capacity() > 0
+            {
+                let report = self.try_fill();
+                (report.retry_at, report.floor_deferred)
             } else {
                 self.gc_skipped_outstanding();
-                None
+                (None, false)
             };
             let outbound_queue_has_capacity = self.io.session.outbound_capacity() > 0;
             self.follow_outbound_capacity(outbound_queue_has_capacity);
@@ -501,7 +539,11 @@ impl PeerRoutine {
                 _ = &mut available => {
                     self.trace_wake("work_added");
                 }
-                _ = &mut floor_ranking => {
+                // Only a pass that deferred the floor can gain work from a
+                // ranking change. Every `Status` that moves a peer's servable
+                // range changes the ranking, so waking every routine for it
+                // costs one wake per routine per status.
+                _ = &mut floor_ranking, if floor_deferred => {
                     self.trace_wake("floor_ranking_changed");
                 }
                 entry = request_pool.entry(), if self.state.request_pool_waiting => { drop(entry); }
@@ -546,11 +588,8 @@ impl PeerRoutine {
                     "block-sync guard unexpectedly throttled an inbound frame",
                 ));
             }
-            Admit::Reject(reason) => {
-                return Err(SinkReject::protocol(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    reason,
-                )));
+            Admit::Reject(row) => {
+                return Err(SinkReject::protocol(row, row.id()));
             }
         }
 
@@ -585,6 +624,8 @@ impl PeerRoutine {
                 // Height-only requests cannot identify which live range the
                 // unexpected header belongs to. Defer each still-wanted
                 // body for this supplier without delaying other suppliers.
+                // The session ends without a fault, and its heights return
+                // to scheduling when the routine drops.
                 let bodies = self
                     .io
                     .requester
@@ -635,9 +676,22 @@ impl PeerRoutine {
                 .saturating_sub(super::wire::BLOCK_SYNC_MESSAGE_TYPE_BYTES),
         )
         .unwrap_or(u64::MAX);
-        let (block, raw_payload) = match super::wire::decode_block_payload(frame.payload) {
-            Ok(decoded) => decoded,
-            Err(error) => {
+        let payload = frame.payload;
+        let decoded = if payload.len() < BLOCKING_BODY_DECODE_MIN_BYTES {
+            decode_frame_body(payload, height)
+        } else {
+            zakura_rt::task::spawn_blocking_named("block-sync-body-decode", move || {
+                decode_frame_body(payload, height)
+            })
+            .await
+            .map_err(|_| SinkReject::local("block-sync body decode task ended without a result"))?
+        };
+        let (block, raw_payload) = match decoded {
+            Ok(decoded) => {
+                self.trace_message_received("block");
+                decoded
+            }
+            Err(FrameBodyDecodeReject::Malformed(error)) => {
                 // A malformed body is `MalformedMessage` misbehavior AND a fatal
                 // protocol reject for the whole connection. Report via the shared
                 // channel, then reject; the report is best-effort and never blocks.
@@ -651,30 +705,36 @@ impl PeerRoutine {
                         peer: self.io.peer.clone(),
                         reason: BlockSyncMisbehavior::MalformedMessage,
                     });
-                return Err(SinkReject::protocol(protocol_error));
+                return Err(SinkReject::protocol(
+                    CloseRow::BSYNC_CLOSE_15,
+                    protocol_error,
+                ));
+            }
+            Err(FrameBodyDecodeReject::Checks(reject)) => {
+                self.trace_message_received("block");
+                match reject {
+                    FrameBodyReject::CoinbaseHeight => {
+                        return Err(SinkReject::protocol(
+                            CloseRow::BSYNC_CLOSE_16,
+                            "authorized block has a different coinbase height",
+                        ));
+                    }
+                    FrameBodyReject::Transactions => {
+                        let _ =
+                            self.io
+                                .routine_to_reactor
+                                .try_send(RoutineToReactor::Misbehavior {
+                                    peer: self.io.peer.clone(),
+                                    reason: BlockSyncMisbehavior::InvalidBlock,
+                                });
+                        return Err(SinkReject::protocol(
+                            CloseRow::BSYNC_CLOSE_17,
+                            "authorized block's transactions do not match its header",
+                        ));
+                    }
+                }
             }
         };
-        self.trace_message_received("block");
-        match check_frame_body(&block, height) {
-            Ok(()) => {}
-            Err(FrameBodyReject::CoinbaseHeight) => {
-                return Err(SinkReject::protocol(
-                    "authorized block has a different coinbase height",
-                ));
-            }
-            Err(FrameBodyReject::Transactions) => {
-                let _ = self
-                    .io
-                    .routine_to_reactor
-                    .try_send(RoutineToReactor::Misbehavior {
-                        peer: self.io.peer.clone(),
-                        reason: BlockSyncMisbehavior::InvalidBlock,
-                    });
-                return Err(SinkReject::protocol(
-                    "authorized block's transactions do not match its header",
-                ));
-            }
-        }
         self.trace_wake("own_body");
         self.handle_body(ReceivedBody {
             height,
@@ -804,9 +864,9 @@ impl PeerRoutine {
     /// Sleep future resolving at the earliest wake the routine schedules for
     /// itself: the soonest outstanding request deadline (own-timeout), block
     /// liveness deadline, pending status refresh, or the soonest retry-avoid expiry
-    /// (local failure bias or registry-owned floor-watchdog hard exclude), so a routine that quiet-returned
-    /// its only work re-runs want-work once the bias lifts even if no external event
-    /// arrives. Defaults to a long idle sleep when none exists.
+    /// (local failure bias or registry-owned floor-watchdog hard exclude), so a routine whose
+    /// retry filter refused its only work re-runs want-work once the bias lifts even if no
+    /// external event arrives. Defaults to a long idle sleep when none exists.
     fn earliest_deadline_sleep(&self, retry_filter_deadline: Option<Instant>) -> time::Sleep {
         let now = Instant::now();
         let floor_watchdog_avoid = self
@@ -825,6 +885,7 @@ impl PeerRoutine {
             floor_watchdog_avoid,
             body_retry_avoid,
             retry_filter: retry_filter_deadline,
+            authorized_body_bytes: self.io.requester.owed_body_bytes(),
         });
         match earliest {
             // Floor the wait at the deadline so a far-future request still wakes
@@ -842,10 +903,17 @@ impl PeerRoutine {
         self.state.avoid_retry(heights, until);
     }
 
-    fn check_request_liveness(&self, now: Instant) -> Result<(), SinkReject> {
-        self.io
+    /// A peer that withholds endings stalls even while its bodies arrive
+    /// (#1438): an overdue ending is a stall under the shared rule.
+    fn check_request_liveness(&mut self, now: Instant) -> Result<(), SinkReject> {
+        if self
+            .io
             .requester
-            .check_liveness(now, self.config.effective_liveness_timeout())
+            .endings_overdue(now, self.config.effective_liveness_timeout())
+        {
+            return self.no_progress_stall(now, "GetBlocks exchanges did not finish");
+        }
+        Ok(())
     }
 
     fn handle_deadlines(&mut self, now: Instant) -> Result<(), SinkReject> {
@@ -903,6 +971,7 @@ impl PeerRoutine {
     fn check_block_liveness(&mut self, now: Instant) -> Result<(), SinkReject> {
         match self.state.check_block_liveness(
             now,
+            self.io.requester.owed_body_bytes(),
             self.io.session.outbound_capacity() == 0,
             self.config.request_timeout,
         ) {
@@ -914,9 +983,10 @@ impl PeerRoutine {
         }
     }
 
-    /// Apply the no-progress stall protocol: disconnect on a repeated stall,
-    /// otherwise park the session for the cooldown and exit locally. An unended
-    /// request still closes the connection (see `WriterFence`).
+    /// Apply the shared stall rule (`regulation::stall`): close the
+    /// connection on a repeated stall, otherwise park the session for the
+    /// cooldown and exit locally. Either way the session ends, and its fence
+    /// resets any unended exchange's streams without closing the connection.
     fn no_progress_stall(&mut self, now: Instant, error: &'static str) -> Result<(), SinkReject> {
         if self.state.no_progress_response() == NoProgressResponse::Disconnect {
             tracing::debug!(
@@ -924,6 +994,7 @@ impl PeerRoutine {
                 outstanding = self.state.outstanding_len(),
                 "disconnecting Zakura block-sync peer after repeated no-progress stall"
             );
+            self.io.requester.close_after_repeated_stall();
             return Err(SinkReject::local(error));
         }
         self.io.registry.park_session(
@@ -1174,7 +1245,7 @@ impl PeerRoutine {
                 serialized_bytes,
                 "block-sync body already settled by another peer; marking received"
             );
-            self.accept_already_settled_height(key, outstanding_owner, height);
+            self.accept_already_settled_height(key, outstanding_owner, height, serialized_bytes);
             return;
         };
         let Ok((body, decoded_attributed_memory_size_bytes)) = self.io.admit_decoded_body(body)
@@ -1427,10 +1498,12 @@ impl PeerRoutine {
         key: RequestKey,
         owner: zakura_header_chain::BodyWorkOwner,
         height: block::Height,
+        serialized_bytes: u64,
     ) {
         let Some(complete) = self.state.record_settled_body(
             key,
             height,
+            serialized_bytes,
             Instant::now(),
             self.config.effective_liveness_timeout(),
         ) else {
@@ -1552,7 +1625,7 @@ impl Drop for PeerRoutine {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(zakura_sim)))]
 mod tests {
     use std::collections::BTreeMap;
     use std::sync::atomic::AtomicU64;
@@ -1586,7 +1659,7 @@ mod tests {
     use super::PeerRoutine;
     use super::RoutineToReactor;
     use crate::zakura::framed_channel;
-    use crate::zakura::regulation::{ReservationPool, WriterFence};
+    use crate::zakura::regulation::{ReservationPool, StallClose, WriterFence};
     use crate::zakura::trace::ZakuraTrace;
     use crate::zakura::CloseCause;
     use crate::zakura::ZakuraPeerId;
@@ -1597,7 +1670,8 @@ mod tests {
     }
 
     /// Production response authorization and serving for a test routine. Both
-    /// write through `session`, and the requester's fence closes `connection`.
+    /// write through `session`. The requester's fence resets `session`, and a
+    /// repeated stall closes `connection`.
     pub(super) fn test_authorization(
         session: &BlockSyncPeerSession,
         recv: &crate::zakura::FramedRecv,
@@ -1608,7 +1682,8 @@ mod tests {
         let close_cause = CloseCause::default();
         let requester = LiveRequester::new(
             pool,
-            WriterFence::new(connection.clone(), close_cause.clone()),
+            WriterFence::new(session.cancel_token()),
+            StallClose::new(connection.clone(), close_cause.clone()),
             recv,
             session.request_sender(),
         );
@@ -1662,6 +1737,7 @@ mod tests {
         /// An admitted routine for peer `[7; 32]` with default config, a private
         /// pool and connection, writing its requests to `out_send`.
         pub(super) fn new(out_send: crate::zakura::FramedSend) -> Self {
+            let connection = CancellationToken::new();
             Self {
                 config: ZakuraBlockSyncConfig::default(),
                 peer: ZakuraPeerId::new(vec![7u8; 32]).expect("test peer id is within bounds"),
@@ -1671,8 +1747,8 @@ mod tests {
                 work: None,
                 registry: Arc::new(PeerRegistry::new()),
                 pool: test_request_pool(),
-                connection: CancellationToken::new(),
-                cancel: CancellationToken::new(),
+                cancel: connection.child_token(),
+                connection,
                 out_send,
                 failure_cause: None,
                 channels: 16,
@@ -1776,6 +1852,7 @@ mod tests {
         let (routine, ends) = TestRoutine {
             pool,
             connection: connection.clone(),
+            cancel: connection.child_token(),
             ..TestRoutine::new(out_send)
         }
         .build();
@@ -2033,6 +2110,155 @@ mod tests {
         assert!(work.in_flight_contains(block::Height(1)));
         assert!(!work.pending_contains(block::Height(1)));
         assert_eq!(Instant::now(), before_refill);
+
+        cancel.cancel();
+        assert!(timeout(Duration::from_secs(1), running)
+            .await
+            .unwrap()
+            .is_ok());
+    }
+
+    /// Counts the wakes of a task.
+    #[derive(Default)]
+    struct WakeCount(std::sync::atomic::AtomicUsize);
+
+    impl std::task::Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// A routine whose fill deferred no floor work cannot gain work from a
+    /// floor ranking change, so a ranking change does not wake it. Every
+    /// peer `Status` that moves a servable range changes the ranking.
+    #[tokio::test(start_paused = true)]
+    async fn floor_ranking_change_does_not_wake_a_routine_that_deferred_nothing() {
+        use std::future::Future;
+
+        let (mut routine, _outbound, _reactor_events) = status_test_routine();
+        // Keep the input streams open while driving the real wait loop.
+        let (_in_send, in_recv) = framed_channel(16);
+        routine.io.recv = in_recv;
+        let (_view_tx, view_rx) = watch::channel(*routine.io.sequencer_view.borrow());
+        routine.io.sequencer_view = view_rx;
+        routine.state.received_status = true;
+        routine.state.servable_low = block::Height(1);
+        routine.state.servable_high = block::Height(10);
+        let registry = Arc::clone(&routine.io.registry);
+        let peer = routine.io.peer.clone();
+        let generation = routine.io.generation;
+        let cancel = routine.io.cancel.clone();
+        assert_eq!(routine.io.work.pending_len(), 0);
+
+        let mut running = Box::pin(routine.run());
+        assert!(futures::poll!(running.as_mut()).is_pending());
+        // Consume the initial heartbeat.
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(futures::poll!(running.as_mut()).is_pending());
+
+        let wakes = Arc::new(WakeCount::default());
+        let waker = std::task::Waker::from(Arc::clone(&wakes));
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(running.as_mut().poll(&mut cx).is_pending());
+        for high in 11..31 {
+            registry.upsert_status(
+                &peer,
+                generation,
+                BlockSyncStatus {
+                    servable_low: block::Height(0),
+                    servable_high: block::Height(high),
+                    ..BlockSyncStatus::default()
+                },
+            );
+            registry.notify_floor_ranking_changed();
+        }
+        assert_eq!(
+            wakes.0.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a ranking change must not wake a routine that deferred nothing"
+        );
+
+        cancel.cancel();
+        assert!(timeout(Duration::from_secs(1), running)
+            .await
+            .unwrap()
+            .is_ok());
+    }
+
+    /// F-152: while another routine holds a height provisionally, this
+    /// routine's fill sees no work and defers nothing, so it ignores floor
+    /// ranking changes. When the other routine's retry filter returns the
+    /// height, that return must wake this routine.
+    #[tokio::test(start_paused = true)]
+    async fn work_a_retry_filter_returns_wakes_a_routine_that_missed_it() {
+        use std::future::Future;
+
+        let (mut routine, mut outbound, _reactor_events) = status_test_routine();
+        // Keep the input streams open while driving the real wait loop.
+        let (_in_send, in_recv) = framed_channel(16);
+        routine.io.recv = in_recv;
+        let (_view_tx, view_rx) = watch::channel(*routine.io.sequencer_view.borrow());
+        routine.io.sequencer_view = view_rx;
+        routine.state.received_status = true;
+        routine.state.servable_low = block::Height(1);
+        routine.state.servable_high = block::Height(10);
+        let work = Arc::clone(&routine.io.work);
+        let cancel = routine.io.cancel.clone();
+        work.extend(
+            super::super::test_work_scope(),
+            [(
+                block::Height(1),
+                block::Hash([1; 32]),
+                BlockSizeEstimate::Advertised(1_000),
+            )],
+        );
+        // Another routine holds height 1 for an attempt it has not published.
+        let mut rival = work.take_request(
+            block::Height(1),
+            block::Height(1),
+            1,
+            u64::MAX,
+            routine.io.generation + 1,
+            std::num::NonZeroU64::new(1).unwrap(),
+        );
+        assert_eq!(rival.items().len(), 1);
+
+        let mut running = Box::pin(routine.run());
+        assert!(futures::poll!(running.as_mut()).is_pending());
+        // Consume the initial heartbeat.
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(futures::poll!(running.as_mut()).is_pending());
+        assert!(
+            outbound.try_recv().is_err(),
+            "the held height is not visible"
+        );
+
+        let wakes = Arc::new(WakeCount::default());
+        let waker = std::task::Waker::from(Arc::clone(&wakes));
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(running.as_mut().poll(&mut cx).is_pending());
+        // The rival's retry filter refuses the height and returns it.
+        rival.retain_range(0..0);
+        assert!(work.pending_contains(block::Height(1)));
+        assert!(
+            wakes.0.load(std::sync::atomic::Ordering::SeqCst) > 0,
+            "returned work must wake a routine that missed it"
+        );
+        assert!(futures::poll!(running.as_mut()).is_pending());
+        let frame = outbound
+            .try_recv()
+            .expect("the woken routine requests the returned height");
+        assert!(matches!(
+            BlockSyncMessage::decode_frame(frame).unwrap(),
+            BlockSyncMessage::GetBlocks {
+                start_height: block::Height(1),
+                count: 1
+            }
+        ));
 
         cancel.cancel();
         assert!(timeout(Duration::from_secs(1), running)
@@ -2883,7 +3109,7 @@ mod tests {
             .unwrap()
             .request
             .owner;
-        let liveness_deadline = routine.state.window.block_liveness_deadline.unwrap();
+        let liveness_deadline = routine.state.window.block_liveness_deadline().unwrap();
         let deadline = routine
             .state
             .window
@@ -3111,11 +3337,17 @@ mod tests {
         );
         match order {
             ReceiptCleanup::BeforeWriter => {
-                let liveness_deadline = routine.state.window.block_liveness_deadline.unwrap();
-                assert!(
-                    liveness_deadline < deadline,
-                    "transfer allowance outlasts liveness"
-                );
+                let liveness_deadline = routine.state.window.block_liveness_deadline().unwrap();
+                // The liveness deadline covers the request's transfer time, so
+                // it never precedes the request's own deadline. Move the request
+                // deadline past it, so only liveness is due.
+                assert!(liveness_deadline >= deadline);
+                let key = routine.state.window.outstanding.first_key().unwrap();
+                routine
+                    .state
+                    .window
+                    .outstanding
+                    .set_deadline(key, liveness_deadline + Duration::from_secs(1));
                 assert_eq!(work.owner_for_height(block::Height(2)), Some(owner));
                 assert_eq!(budget.reserved(), 0);
                 routine.gc_obsolete_outstanding();
@@ -3177,7 +3409,7 @@ mod tests {
             assert_eq!(routine.state.window.outstanding.len(), 1);
             assert_eq!(routine.state.window.requests_without_block_progress, 1);
             assert!(registry.peer_has_outstanding_height(&peer, block::Height(3)));
-            let liveness_deadline = routine.state.window.block_liveness_deadline.unwrap();
+            let liveness_deadline = routine.state.window.block_liveness_deadline().unwrap();
             assert_eq!(
                 routine.state.window.check_liveness(liveness_deadline),
                 super::super::state::LivenessOutcome::Park
@@ -3186,7 +3418,7 @@ mod tests {
         } else {
             assert!(routine.state.window.outstanding.is_empty());
             assert_eq!(routine.state.window.requests_without_block_progress, 0);
-            assert!(routine.state.window.block_liveness_deadline.is_none());
+            assert!(routine.state.window.block_liveness_deadline().is_none());
             routine
                 .handle_deadlines(deadline + liveness_timeout)
                 .unwrap();
@@ -3335,6 +3567,7 @@ mod tests {
     async fn cancelled_session_settles_peer_failures_before_reopening() {
         for failure in [
             super::OrderedStreamFailure::RemoteClose,
+            super::OrderedStreamFailure::ReadTimeout,
             super::OrderedStreamFailure::WriteTimeout,
         ] {
             check_cancelled_session_policy(Some(failure), true, false, false).await;
@@ -3565,7 +3798,7 @@ mod tests {
                     + Duration::from_millis(1);
                 routine.expire_due_timeouts(after_deadline);
                 assert!(routine.state.window.outstanding.is_empty());
-                assert!(routine.state.window.block_liveness_deadline.is_some());
+                assert!(routine.state.window.block_liveness_deadline().is_some());
             }
         }
         match buffered {
@@ -3687,7 +3920,10 @@ mod tests {
                 | BufferedResponse::MalformedBlockBackpressured
                 | BufferedResponse::MalformedBlockAlreadyProcessing
         ) {
-            assert!(matches!(result, Err(SinkReject::Protocol(_))), "{result:?}");
+            assert!(
+                matches!(result, Err(SinkReject::Protocol(..))),
+                "{result:?}"
+            );
             assert!(!registry.is_peer_parked(&peer, Instant::now()));
         } else if failure.is_some()
             && unanswered
@@ -4475,18 +4711,6 @@ mod tests {
         {
             assert!(std::ptr::eq(submitted, received));
         }
-    }
-
-    #[test]
-    fn repeated_no_progress_stall_disconnects_instead_of_parking_again() {
-        assert_eq!(
-            super::state::no_progress_response(true),
-            super::NoProgressResponse::Park
-        );
-        assert_eq!(
-            super::state::no_progress_response(false),
-            super::NoProgressResponse::Disconnect
-        );
     }
 
     #[tokio::test]

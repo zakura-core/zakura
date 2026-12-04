@@ -11,9 +11,9 @@
 //!
 //! Each operation runs when its future is first polled, atomically under the
 //! engine and lease locks. [`super::controlled`] runs the same operations
-//! when the run completes them instead. `vct_repair_context` is
-//! narrower than production: it always answers `Stale`, since a simulation
-//! has no repair to resolve. Retained paths follow [`super::lease`].
+//! when the run completes them instead. A VCT repair's context and its
+//! apply-time checks follow production's, in [`repair`]. Retained paths
+//! follow [`super::lease`].
 //!
 //! The port also holds full state, the committed blocks, and publishes a
 //! `CommittedHeaderChainView` after every engine commit, as zakura-state
@@ -39,9 +39,8 @@ use zakura_header_chain::{
     HeaderGeneration, HeaderId, HeaderInsertionFacts, HeaderLocator, HeaderRule, HeaderRules,
     HeaderSyncWorkOwner, HeaderValidationCheck, HeaderValidationFacts, HeaderValidationSource,
     HeaderViolation, InsertHeaders, InvalidTransitionEvidence, MemHeaderStore, RuleId, SourceId,
-    StateVersion, StoreError, TargetCompletion, TransitionContext, TransitionEffect,
-    TransitionEvent, TransitionFailure, TransitionInput, TrustedAnchor, ValidationLease,
-    VerifiedGeneration,
+    StateVersion, StoreError, TransitionContext, TransitionEffect, TransitionEvent,
+    TransitionFailure, TransitionInput, TrustedAnchor, ValidationLease, VerifiedGeneration,
 };
 use zakura_node_services::header_chain::{
     AcquirePath, AcquirePathReply, AdapterKey, ApplyHeaderTargetOutcome, ApplyHeaderTargetReply,
@@ -60,6 +59,7 @@ use crate::full_state::{
 
 mod full_state;
 pub use full_state::{Applied, Installed};
+mod repair;
 
 use super::{
     evidence::{LeaseFact, LeaseKey, ResultIdentity, SignalClass},
@@ -94,6 +94,14 @@ pub struct EnginePort {
     /// [`Self::preload_blocks`]. Set once, and never across a run's
     /// scheduling points, so a plain atomic suffices.
     block_service: AtomicBool,
+    /// The highest checkpoint's height, which no VCT repair passes, as
+    /// zakura-state's `max_checkpoint_height`.
+    checkpoint_ceiling: block::Height,
+    /// Each snapshot sent on the selected-chain watch since the last
+    /// [`Self::take_publications`], in order, for the simulator's
+    /// publication rule. A std lock, held only to push or take.
+    #[cfg(zakura_sim)]
+    publications: StdMutex<Vec<EngineSnapshot>>,
 }
 
 impl EnginePort {
@@ -151,8 +159,9 @@ impl EnginePort {
             HeaderChainEngine::from_audited_state(graph, metadata, vec![anchor], vec![anchor], [])
                 .expect("a one-node engine is coherent");
         // Production mirrors the current snapshot as soon as it attaches.
-        let (selected, _) = watch::channel(Some(engine.snapshot()));
-        let views = ViewPublisher::new(engine.snapshot());
+        let view = engine.committed_view();
+        let (selected, _) = watch::channel(Some(view.snapshot.clone()));
+        let views = ViewPublisher::new(view);
         EnginePort {
             key: AdapterKey::new(),
             config,
@@ -162,6 +171,10 @@ impl EnginePort {
             full_state: StdMutex::new(VerifiedChain::new(fixture.genesis_block())),
             views: StdMutex::new(views),
             block_service: AtomicBool::new(false),
+            // `zakurad` sets it to 0 on Regtest, so no repair resolves.
+            checkpoint_ceiling: block::Height(0),
+            #[cfg(zakura_sim)]
+            publications: StdMutex::default(),
         }
     }
 
@@ -192,6 +205,14 @@ impl EnginePort {
         self
     }
 
+    /// The port, resolving VCT repairs up to `ceiling`, as a node whose
+    /// highest checkpoint is there does. A new port's ceiling is 0, as
+    /// `zakurad` sets it on Regtest, so it resolves none.
+    pub fn with_checkpoint_ceiling(mut self, ceiling: block::Height) -> Self {
+        self.checkpoint_ceiling = ceiling;
+        self
+    }
+
     /// The key that seals this port's targets and path handles. The
     /// operation lifecycle checks requests against it.
     pub fn adapter_key(&self) -> &AdapterKey {
@@ -203,6 +224,18 @@ impl EnginePort {
         self.engine().snapshot()
     }
 
+    /// The engine's whole durable state, for the simulator to judge an
+    /// execution against.
+    #[cfg(zakura_sim)]
+    pub fn durable_state(&self) -> zakura_header_chain::DurableState {
+        self.engine().durable_state()
+    }
+
+    /// The selected chain, from the finalized anchor to the selected tip.
+    pub fn selected_path(&self) -> Vec<zakura_header_chain::Frontier> {
+        self.engine().selected_projection().to_vec()
+    }
+
     /// Locks the engine. A panic while it was held can't leave it half
     /// changed, since installing a transition is its only mutation and
     /// leaves the engine unchanged on error.
@@ -211,6 +244,12 @@ impl EnginePort {
     }
 
     /// Locks full state. Only a holder of the engine lock may take it.
+    ///
+    /// Bind the guard to a local declared after the engine guard, so it
+    /// drops first. Left as a block's tail temporary, it outlives the engine
+    /// guard, whose drop is a preemption point. A task the scheduler runs
+    /// there takes the engine lock and blocks the run's only thread on this
+    /// std lock. [`Self::views`] has the same rule.
     fn full_state(&self) -> StdMutexGuard<'_, VerifiedChain> {
         self.full_state
             .lock()
@@ -243,9 +282,11 @@ impl EnginePort {
         self.leases().live()
     }
 
-    /// The peers whose consumed lease is cached for continuation, in peer
+    /// The peer of each consumed lease cached for continuation, in peer
     /// order. The cache holds no capacity and keeps at most
-    /// [`MAX_RETAINED_PATH_LEASES`](super::lease::MAX_RETAINED_PATH_LEASES).
+    /// [`MAX_RETAINED_PATH_LEASES`](super::lease::MAX_RETAINED_PATH_LEASES),
+    /// and [`MAX_PEER_CONTINUATIONS`](super::lease::MAX_PEER_CONTINUATIONS)
+    /// per peer.
     pub fn continued_peers(&self) -> Vec<SourceId> {
         self.leases().continued()
     }
@@ -324,15 +365,16 @@ impl EnginePort {
         {
             return Ok(AcquirePathReply::Busy);
         }
-        let continuation = match leases.take_continuation(peer) {
+        let continuation = match leases.take_continuation(peer, |cursor| {
+            cursor.session_id == session_id
+                && cursor.target.hash == target_tip_hash
+                && locator_hashes == [cursor.last_frontier.hash]
+        }) {
+            // A continuation can't extend the range its class permits.
             Some((key, cursor))
-                if cursor.session_id == session_id
-                    && cursor.target.hash == target_tip_hash
-                    && locator_hashes == [cursor.last_frontier.hash]
-                    // A continuation can't extend the range its class permits.
-                    && (capacity == Capacity::General
-                        || Capacity::for_range(cursor.last_frontier, cursor.target)
-                            == Capacity::Bounded) =>
+                if capacity == Capacity::General
+                    || Capacity::for_range(cursor.last_frontier, cursor.target)
+                        == Capacity::Bounded =>
             {
                 Some((key, cursor))
             }
@@ -357,6 +399,7 @@ impl EnginePort {
                     retained_path: cursor.retained_path,
                     capacity,
                     leased_txn: txn,
+                    walked: 0,
                 },
                 now,
                 Some(key),
@@ -369,14 +412,15 @@ impl EnginePort {
         // Nothing below the genesis anchor exists, so a target the engine
         // doesn't retain isn't retained anywhere.
         let Some(target_node) = engine.graph().header_node(target_tip_hash) else {
-            return Ok(AcquirePathReply::TargetNotRetained);
+            return Ok(AcquirePathReply::TargetNotRetained { walked: 0 });
         };
         let mut path = match ancestry(engine, target_node, finalized, locators, max_depth)? {
             Ancestry::Path(path) => path,
-            Ancestry::Pruned => return Ok(AcquirePathReply::HistoryPruned),
+            Ancestry::Pruned { walked } => return Ok(AcquirePathReply::HistoryPruned { walked }),
             Ancestry::BeyondReserve => return Ok(leases.beyond_reserve()),
         };
         let target = path[0];
+        let walked = walked(&path);
         path.reverse();
         let finalized_end = target.height.min(finalized.height);
         // The anchor is the only finalized header, so it's the only finalized
@@ -390,7 +434,7 @@ impl EnginePort {
                     .then_some(finalized)
             });
         let Some(common_ancestor) = common_ancestor else {
-            return Ok(AcquirePathReply::NoLocatorIntersection);
+            return Ok(AcquirePathReply::NoLocatorIntersection { walked });
         };
         if capacity == Capacity::Bounded
             && Capacity::for_range(common_ancestor, target) != Capacity::Bounded
@@ -422,6 +466,7 @@ impl EnginePort {
                 retained_path,
                 capacity,
                 leased_txn: txn,
+                walked,
             },
             now,
             None,
@@ -449,13 +494,16 @@ impl EnginePort {
             if let Some(continuation) = continued_from {
                 leases.discard(continuation);
             }
-            return AcquirePathReply::TargetNotRetained;
+            return AcquirePathReply::TargetNotRetained {
+                walked: spec.walked,
+            };
         }
-        let (session_id, common_ancestor, target, scope) = (
+        let (session_id, common_ancestor, target, scope, walked) = (
             spec.session_id,
             spec.common_ancestor,
             spec.target,
             spec.scope,
+            spec.walked,
         );
         match leases.commit(peer, spec, now, continued_from) {
             Some(lease_id) => {
@@ -467,6 +515,7 @@ impl EnginePort {
                     common_ancestor,
                     target,
                     scope,
+                    walked,
                 )))
             }
             None => AcquirePathReply::Busy,
@@ -780,16 +829,23 @@ impl EnginePort {
         let branch = owner.header_authority().branch;
         let stale = || Arc::new(HeaderChainError::stale_target(ErrorSubject::Branch(branch)));
         let insert = target.into_insert(&self.key).map_err(|_| stale())?;
-        // A repair completion needs a resolved repair context, which this
-        // adapter never gives, so production's re-derivation would mismatch.
-        if matches!(
-            insert.completion,
-            TargetCompletion::SelectedAuxiliaryRepair { .. }
-        ) {
-            return Err(stale());
-        }
         let (source, target_tip_hash) = (insert.source, insert.target_tip_hash);
         let mut engine = self.engine();
+        match repair::check_insert(&engine, self.config.limits, &insert) {
+            Ok(()) => {}
+            Err(repair::Refusal::Stale) => return Err(stale()),
+            Err(repair::Refusal::Failure(failure)) => {
+                return Err(classify_apply_failure(
+                    failure,
+                    source,
+                    owner,
+                    target_tip_hash,
+                ))
+            }
+            Err(repair::Refusal::Store(error)) => {
+                return Err(local_resource(owner, Some(Box::new(error))))
+            }
+        }
         let before = engine.snapshot();
         let mut parents = vec![insert.parent_hash];
         if branch.anchor_hash != before.frontiers.finalized.hash
@@ -856,7 +912,6 @@ impl EnginePort {
                 None => ApplyHeaderTargetOutcome::Applied,
             });
         }
-        let after = transition.snapshot_after_commit().clone();
         // A stalled transition publishes no hint changes.
         let hints = if stalled.is_none() {
             hint_hashes(&engine, transition.change_set())
@@ -867,7 +922,7 @@ impl EnginePort {
             .install_committed_transition(transition)
             .map_err(|error| local_resource(owner, Some(Box::new(error))))?;
         let updates = hint_updates(&engine, hints);
-        self.publish_locked(after, effect, updates);
+        self.publish_locked(engine.committed_view(), effect, updates);
         drop(engine);
         Ok(match stalled {
             Some(receipt) => ApplyHeaderTargetOutcome::ResourceStalled(receipt),
@@ -906,6 +961,35 @@ impl EnginePort {
 }
 
 impl EnginePort {
+    /// The repair context for `owner` at `height`, as zakura-state resolves
+    /// it ([`repair::context`]). An incoherent engine is unavailable, as
+    /// production's read error is.
+    fn repair_context(
+        &self,
+        owner: BodyWorkOwner,
+        height: block::Height,
+    ) -> Result<VctRepairContextReply, PortError> {
+        // A repair past the ceiling, or at genesis, which is always
+        // finalized, is stale whatever the engine holds, so it answers
+        // without the lock, whose taking is a scheduling point in a run, and
+        // a port at the default ceiling schedules as before.
+        if height > self.checkpoint_ceiling || height == block::Height(0) {
+            return Ok(VctRepairContextReply::Stale);
+        }
+        let engine = self.engine();
+        match repair::context(
+            &engine,
+            self.config.limits,
+            owner,
+            height,
+            self.checkpoint_ceiling,
+        ) {
+            Ok(Some(context)) => Ok(VctRepairContextReply::Resolved(context)),
+            Ok(None) => Ok(VctRepairContextReply::Stale),
+            Err(error) => Err(unavailable(error)),
+        }
+    }
+
     /// Runs `request` against the engine now and returns its reply, the
     /// lease registry's effects for the caller to fire once it holds no
     /// lock, and the reply's typed identity. Both this port and
@@ -921,8 +1005,8 @@ impl EnginePort {
                     Some(locator)
                 }),
             ),
-            HeaderRequest::VctRepairContext { .. } => {
-                HeaderReply::VctRepairContext(Ok(VctRepairContextReply::Stale))
+            HeaderRequest::VctRepairContext { owner, height } => {
+                HeaderReply::VctRepairContext(self.repair_context(owner, height))
             }
             HeaderRequest::AcquireHeaderPath(request) => {
                 let reply;
@@ -1023,24 +1107,50 @@ impl EnginePort {
     /// meet only each other here, and park.
     fn publish_locked(
         &self,
-        snapshot: EngineSnapshot,
+        view: CommittedHeaderChainView,
         effect: TransitionEffect,
         updates: Vec<(block::Height, block::Hash, BodySizeHint)>,
     ) -> CommittedHeaderChainView {
         let (view, views) = {
             let mut publisher = self.views();
-            (
-                publisher.next(snapshot.clone(), effect, updates),
-                publisher.sender(),
-            )
+            (publisher.next(view, effect, updates), publisher.sender())
         };
         if let Some(selected) = self.selected_sender() {
-            selected.send_replace(Some(snapshot));
+            selected.send_replace(Some(self.published(view.snapshot.clone())));
         }
         if let Some(views) = views {
             views.send_replace(Some(view.clone()));
         }
         view
+    }
+
+    /// Hands back `snapshot`, which the caller sends on the selected-chain
+    /// watch, and in a simulator build records it for `take_publications`
+    /// first. The record is the sent value
+    /// itself, so a send that's skipped or sends something else can't leave
+    /// a record that says otherwise. Reading the watch back would add a
+    /// scheduling point.
+    fn published(&self, snapshot: EngineSnapshot) -> EngineSnapshot {
+        #[cfg(zakura_sim)]
+        self.publications
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(snapshot.clone());
+        snapshot
+    }
+
+    /// Every snapshot this port sent on its selected-chain watch since the
+    /// last call, oldest first: what each committed transition published,
+    /// as the simulator's publication rule judges it. A shut-down watch
+    /// sends nothing, so it records nothing.
+    #[cfg(zakura_sim)]
+    pub fn take_publications(&self) -> Vec<EngineSnapshot> {
+        std::mem::take(
+            &mut *self
+                .publications
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
     /// A clone of the selected-chain watch's sender, or `None` once
@@ -1153,6 +1263,90 @@ impl Port for EnginePort {
     ) -> HeaderChainFuture<'_, Result<SelectedChainMembership, PortError>> {
         self.run_on_poll(HeaderRequest::SelectedChainContains { hash })
     }
+
+    fn header_validation_lease(
+        &self,
+        parent_hash: block::Hash,
+    ) -> HeaderChainFuture<'_, Result<Option<ValidationLease>, PortError>> {
+        Box::pin(async move {
+            let engine = self.engine();
+            self.validation_lease(&engine, parent_hash)
+                .map_err(unavailable)
+        })
+    }
+
+    fn admit_exact_header(
+        &self,
+        header: Arc<block::Header>,
+        source: SourceId,
+        session_id: u64,
+        request_id: std::num::NonZeroU64,
+    ) -> HeaderChainFuture<
+        '_,
+        Result<zakura_node_services::header_chain::ExactHeaderAdmission, PortError>,
+    > {
+        Box::pin(async move {
+            use zakura_node_services::header_chain::ExactHeaderAdmission;
+
+            let hash = header.hash();
+            // Coalesce by hash with header sync: already-retained headers (selected
+            // chain OR retained fork) succeed without re-validating.
+            let (parent_frontier, snapshot) = {
+                let engine = self.engine();
+                if let Some(node) = engine.graph().header_node(hash) {
+                    return Ok(ExactHeaderAdmission::Admitted {
+                        height: node.height,
+                        already_known: true,
+                    });
+                }
+                let Some(parent) = engine.graph().header_node(header.previous_block_hash) else {
+                    return Ok(ExactHeaderAdmission::MissingParent {
+                        parent_hash: header.previous_block_hash,
+                    });
+                };
+                (
+                    zakura_header_chain::Frontier::new(parent.height, parent.hash),
+                    engine.snapshot(),
+                )
+            };
+
+            let request = match PrepareHeaderTarget::exact_header(
+                header,
+                parent_frontier,
+                &snapshot,
+                source,
+                session_id,
+                request_id,
+            ) {
+                Ok(request) => request,
+                Err(admission) => return Ok(admission),
+            };
+            let height = request.target.height;
+            let prepared = match self.prepare(request) {
+                Ok(prepared) => prepared,
+                Err(error) => return Ok(ExactHeaderAdmission::target_failure(&error)),
+            };
+
+            match self.apply(prepared) {
+                Ok(outcome) => Ok(ExactHeaderAdmission::applied(outcome, height)),
+                Err(error) => match ExactHeaderAdmission::target_failure(&error) {
+                    // Re-check whether a concurrent admission retained `hash`.
+                    ExactHeaderAdmission::LocalError => {
+                        let engine = self.engine();
+                        if let Some(node) = engine.graph().header_node(hash) {
+                            Ok(ExactHeaderAdmission::Admitted {
+                                height: node.height,
+                                already_known: true,
+                            })
+                        } else {
+                            Ok(ExactHeaderAdmission::LocalError)
+                        }
+                    }
+                    admission => Ok(admission),
+                },
+            }
+        })
+    }
 }
 
 /// What [`EnginePort::execute`] did.
@@ -1170,7 +1364,10 @@ enum Ancestry {
     /// Target first, down to the nearest locator or the finalized anchor.
     Path(Vec<zakura_header_chain::Frontier>),
     /// An ancestor is missing from the retained graph.
-    Pruned,
+    Pruned {
+        /// Parents the walk read before it found the gap.
+        walked: u32,
+    },
     /// The walk passed a bounded lease's range first.
     BeyondReserve,
 }
@@ -1196,7 +1393,9 @@ fn ancestry(
             return Ok(Ancestry::BeyondReserve);
         }
         let Some(parent) = engine.graph().header_node(current.parent_hash) else {
-            return Ok(Ancestry::Pruned);
+            return Ok(Ancestry::Pruned {
+                walked: walked(&path),
+            });
         };
         if parent.height.next().ok() != Some(current.height) {
             return Err(unavailable(StoreError::Incoherent(
@@ -1210,9 +1409,17 @@ fn ancestry(
         current = parent;
     }
     if !locators.contains(&current.hash) && path.last().copied() != Some(finalized) {
-        return Ok(Ancestry::Pruned);
+        return Ok(Ancestry::Pruned {
+            walked: walked(&path),
+        });
     }
     Ok(Ancestry::Path(path))
+}
+
+/// The parents a target-first `path` holds, as `serving_snapshot::walked`
+/// counts them.
+fn walked(path: &[zakura_header_chain::Frontier]) -> u32 {
+    u32::try_from(path.len().saturating_sub(1)).unwrap_or(u32::MAX)
 }
 
 /// Authorizes exactly one header completion, as zakura-state's

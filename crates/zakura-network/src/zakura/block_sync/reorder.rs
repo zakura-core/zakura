@@ -1,4 +1,6 @@
-use super::{state::*, wire::BLOCK_SYNC_MESSAGE_TYPE_BYTES, *};
+use super::events::BlockSupplier;
+
+use super::{state::*, wire::DecodedBlockPayload, *};
 use zakura_node_services::block_memory::{
     Admission, AdmissionFailure, BlockHandle, DecodedBlockPool, OwnedBlock,
 };
@@ -99,7 +101,7 @@ impl ReorderBuffer {
         height: block::Height,
         block: Arc<block::Block>,
         bytes: u64,
-        source_peer: ZakuraPeerId,
+        peer: ZakuraPeerId,
     ) -> ReorderInsertResult {
         let previous_block_hash = block.header.previous_block_hash;
         self.insert_body(
@@ -115,7 +117,7 @@ impl ReorderBuffer {
             },
             bytes,
             None,
-            source_peer,
+            BlockSupplier { peer, conn_id: 0 },
         )
     }
 
@@ -132,7 +134,7 @@ impl ReorderBuffer {
         body: BodyFacts,
         bytes: u64,
         admitted_estimate_bytes: Option<u64>,
-        source_peer: ZakuraPeerId,
+        supplier: BlockSupplier,
     ) -> ReorderInsertResult {
         if self.blocks.contains_key(&height) {
             return ReorderInsertResult::Duplicate;
@@ -149,7 +151,7 @@ impl ReorderBuffer {
                 body,
                 bytes,
                 admitted_estimate_bytes,
-                source_peer,
+                supplier,
             },
         );
         self.set_buffered_bytes(self.buffered_bytes.saturating_add(bytes));
@@ -183,7 +185,7 @@ impl ReorderBuffer {
                 body: buffered.body,
                 bytes: buffered.bytes,
                 admitted_estimate_bytes: buffered.admitted_estimate_bytes,
-                source_peer: buffered.source_peer,
+                supplier: buffered.supplier,
             });
             let Some(after) = next_height(next) else {
                 break;
@@ -262,7 +264,7 @@ pub(super) struct DrainedBlock {
     pub(super) body: BodyFacts,
     pub(super) bytes: u64,
     pub(super) admitted_estimate_bytes: Option<u64>,
-    pub(super) source_peer: ZakuraPeerId,
+    pub(super) supplier: BlockSupplier,
 }
 
 /// One retained body, as the owner snapshots read it.
@@ -305,7 +307,7 @@ struct BufferedBlock {
     admitted_estimate_bytes: Option<u64>,
     /// The peer that delivered this body, so an apply rejection can be attributed
     /// back to it for misbehavior scoring.
-    source_peer: ZakuraPeerId,
+    supplier: BlockSupplier,
 }
 
 /// Identity of one payload retained by sequencer IO.
@@ -349,7 +351,7 @@ pub(super) enum PayloadChange {
 
 #[derive(Clone, Debug)]
 pub(super) enum BufferedBlockBody {
-    RawFramePayload(Arc<[u8]>),
+    RawFramePayload(DecodedBlockPayload),
     // Only tests hand the sequencer a decoded body without its raw bytes.
     #[cfg_attr(not(test), allow(dead_code))]
     Decoded {
@@ -358,7 +360,7 @@ pub(super) enum BufferedBlockBody {
     },
     DecodedWithRawFramePayload {
         block: BlockHandle,
-        raw_frame_payload: Arc<[u8]>,
+        raw_frame_payload: DecodedBlockPayload,
         decoded_attributed_memory_size_bytes: u64,
     },
 }
@@ -367,7 +369,7 @@ impl BufferedBlockBody {
     #[cfg(test)]
     pub(super) fn from_decoded_block(
         block: Arc<block::Block>,
-        raw_frame_payload: Option<Arc<[u8]>>,
+        raw_frame_payload: Option<DecodedBlockPayload>,
     ) -> Self {
         let decoded_attributed_memory_size_bytes = block.attributed_memory_size_bytes();
         let block = block.into();
@@ -393,7 +395,7 @@ impl BufferedBlockBody {
     ///
     /// One cap holds at every height, because the input queue is not the
     /// checkpoint window.
-    pub(super) fn for_handoff(block: OwnedBlock, raw_frame_payload: Arc<[u8]>) -> Self {
+    pub(super) fn for_handoff(block: OwnedBlock, raw_frame_payload: DecodedBlockPayload) -> Self {
         let decoded_attributed_memory_size_bytes = block.decoded_bytes();
         BufferedBlockBody::DecodedWithRawFramePayload {
             block: BlockHandle::Owned(block),
@@ -436,7 +438,7 @@ impl BufferedBlockBody {
             BufferedBlockBody::RawFramePayload(raw_frame_payload)
             | BufferedBlockBody::DecodedWithRawFramePayload {
                 raw_frame_payload, ..
-            } => Arc::as_ptr(raw_frame_payload).cast::<u8>().addr(),
+            } => raw_frame_payload.allocation(),
             BufferedBlockBody::Decoded { block, .. } => match block {
                 BlockHandle::Shared(block) => Arc::as_ptr(block).addr(),
                 BlockHandle::Owned(_) => std::ptr::from_ref(block.header()).addr(),
@@ -476,12 +478,12 @@ impl BufferedBlockBody {
             BufferedBlockBody::Decoded { block, .. }
             | BufferedBlockBody::DecodedWithRawFramePayload { block, .. } => Ok(block.clone()),
             BufferedBlockBody::RawFramePayload(payload) => {
-                let block = pool
-                    .try_admit(decode_raw_frame_payload(payload), admission)
-                    .map_err(|rejected| DecodeRefusal {
-                        reason: rejected.reason,
-                        decoded_bytes: rejected.decoded_bytes,
-                    })?;
+                let block =
+                    pool.try_admit(payload.decode_block(), admission)
+                        .map_err(|rejected| DecodeRefusal {
+                            reason: rejected.reason,
+                            decoded_bytes: rejected.decoded_bytes,
+                        })?;
                 let decoded_attributed_memory_size_bytes = block.decoded_bytes();
                 let block = BlockHandle::Owned(block);
                 *self = BufferedBlockBody::DecodedWithRawFramePayload {
@@ -501,11 +503,4 @@ pub(super) struct DecodeRefusal {
     pub(super) reason: AdmissionFailure,
     /// Attributed bytes of the refused decoded block.
     pub(super) decoded_bytes: u64,
-}
-
-fn decode_raw_frame_payload(payload: &Arc<[u8]>) -> block::Block {
-    let mut reader = &payload[BLOCK_SYNC_MESSAGE_TYPE_BYTES..];
-    block::Block::zcash_deserialize_from_slice(&mut reader).expect(
-        "raw block bytes deserialize because the peer routine decoded them before buffering",
-    )
 }

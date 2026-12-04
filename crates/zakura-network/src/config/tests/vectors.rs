@@ -1,9 +1,13 @@
 //! Fixed test vectors for zakura-network configuration.
 
 use std::{
-    collections::HashSet,
     fs,
     net::{IpAddr, SocketAddr},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 
@@ -19,16 +23,447 @@ use zakura_chain::{
 use crate::{
     config::zakura_listens_on_loopback_with_non_loopback_bootstrap_peers,
     config::zakura_secret_key_file_path,
+    config::{UnstableZakuraIdentityError, ZakuraSecretKeyError},
     constants::{
         INBOUND_PEER_LIMIT_MULTIPLIER, OUTBOUND_PEER_LIMIT_DIVISOR, OUTBOUND_PEER_LIMIT_MULTIPLIER,
     },
     zakura::{
-        ZakuraLocalLimits, DEFAULT_HS_RANGE, DEFAULT_TESTNET_ZAKURA_BOOTSTRAP_PEERS,
+        retired_seed_replacements, ZakuraConfig, ZakuraLocalLimits, DEFAULT_HS_RANGE,
+        DEFAULT_MAINNET_ZAKURA_BOOTSTRAP_PEERS, DEFAULT_TESTNET_ZAKURA_BOOTSTRAP_PEERS,
         DEFAULT_ZAKURA_BOOTSTRAP_PEERS, DEFAULT_ZAKURA_BUDGETED_CONNECTIONS,
         DEFAULT_ZAKURA_LISTEN_ADDR, DEFAULT_ZAKURA_MAX_CONNS_PER_IP,
     },
-    CacheDir, Config, P2pStack, UnconditionalPeers,
+    CacheDir, Config, P2pStack, PeerSocketAddr, UnconditionalPeers,
 };
+
+/// Cache line order survives parsing, deduplication, and fallback peer discovery.
+#[tokio::test]
+async fn peer_cache_preserves_order_and_alternates_with_seeds() {
+    let _init_guard = zakura_test::init();
+    let cache_dir = tempfile::tempdir().unwrap();
+    let mut config = Config {
+        cache_dir: CacheDir::custom_path(cache_dir.path()),
+        initial_mainnet_peers: ["127.0.0.1:8233".to_owned(), "127.0.0.2:8233".to_owned()]
+            .into_iter()
+            .collect(),
+        ..Config::default()
+    };
+    let ordered: indexmap::IndexSet<crate::PeerSocketAddr> = ["127.0.0.9:9000", "127.0.0.1:8233"]
+        .into_iter()
+        .map(|addr| addr.parse().unwrap())
+        .collect();
+    config.update_peer_cache(ordered.clone()).await.unwrap();
+    let file = config
+        .cache_dir
+        .peer_cache_file_path(&config.network)
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        "127.0.0.9:9000\n127.0.0.1:8233"
+    );
+    fs::write(
+        &file,
+        "127.0.0.9:9000\ninvalid\n127.0.0.1:8233\n127.0.0.9:9000\n",
+    )
+    .unwrap();
+    assert_eq!(
+        config
+            .load_peer_cache()
+            .await
+            .unwrap()
+            .into_iter()
+            .collect::<Vec<_>>(),
+        ordered.iter().copied().collect::<Vec<_>>()
+    );
+    let expected: Vec<crate::PeerSocketAddr> =
+        ["127.0.0.9:9000", "127.0.0.2:8233", "127.0.0.1:8233"]
+            .into_iter()
+            .map(|addr| addr.parse().unwrap())
+            .collect();
+    assert_eq!(
+        config.initial_peers().await.into_iter().collect::<Vec<_>>(),
+        expected
+    );
+    fs::remove_file(file).unwrap();
+    assert_eq!(config.initial_peers().await.len(), 2);
+    config.cache_dir = CacheDir::disabled();
+    assert_eq!(config.initial_peers().await.len(), 2);
+    assert!(config.load_peer_cache().await.unwrap().is_empty());
+}
+
+/// Records each counter's key and total, so tests can check metric labels.
+#[derive(Default)]
+struct CounterTotals(Mutex<Vec<(metrics::Key, Arc<AtomicU64>)>>);
+
+impl metrics::Recorder for CounterTotals {
+    fn describe_counter(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+
+    fn describe_gauge(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+
+    fn describe_histogram(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+
+    fn register_counter(&self, key: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Counter {
+        let mut counters = self.0.lock().expect("the test recorder is never poisoned");
+        let total = match counters.iter().find(|(registered, _)| registered == key) {
+            Some((_, total)) => total.clone(),
+            None => {
+                let total = Arc::new(AtomicU64::new(0));
+                counters.push((key.clone(), total.clone()));
+                total
+            }
+        };
+        metrics::Counter::from_arc(total)
+    }
+
+    fn register_gauge(&self, _: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
+        metrics::Gauge::noop()
+    }
+
+    fn register_histogram(
+        &self,
+        _: &metrics::Key,
+        _: &metrics::Metadata<'_>,
+    ) -> metrics::Histogram {
+        metrics::Histogram::noop()
+    }
+}
+
+/// Peer cache writes count their peers in one series per cache file. Caching different peers
+/// over time must not add a series per peer address, since the exporter never removes series.
+#[tokio::test]
+async fn peer_cache_metric_has_one_series_per_cache_file() {
+    const CACHE_METRIC: &str = "zcash.net.peers.cache";
+    let _init_guard = zakura_test::init();
+    let cache_dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        cache_dir: CacheDir::custom_path(cache_dir.path()),
+        ..Config::default()
+    };
+    // Distinct ports too: the default address redaction keeps only the port.
+    let peers = |first: u16| -> indexmap::IndexSet<PeerSocketAddr> {
+        (first..first + 3)
+            .map(|host| format!("127.0.0.{host}:{}", 18_000 + host).parse().unwrap())
+            .collect()
+    };
+
+    let recorder = CounterTotals::default();
+    {
+        let _recorder_guard = metrics::set_default_local_recorder(&recorder);
+        config.update_peer_cache(peers(1)).await.unwrap();
+        config.update_peer_cache(peers(4)).await.unwrap();
+    }
+
+    let counters = recorder
+        .0
+        .lock()
+        .expect("the test recorder is never poisoned");
+    let cache_series: Vec<_> = counters
+        .iter()
+        .filter(|(key, _)| key.name() == CACHE_METRIC)
+        .collect();
+    assert_eq!(cache_series.len(), 1, "one series for the one cache file");
+    let (key, total) = cache_series[0];
+    assert_eq!(
+        key.labels().map(|label| label.key()).collect::<Vec<_>>(),
+        vec!["cache"]
+    );
+    assert_eq!(
+        total.load(Ordering::Relaxed),
+        6,
+        "both writes count their 3 peers"
+    );
+}
+
+/// A one-slot startup uses a fresh seed when available and cached peers as fallback.
+#[tokio::test]
+async fn single_startup_slot_prefers_seed_over_cached_peer() {
+    let _init_guard = zakura_test::init();
+    let cache_dir = tempfile::tempdir().unwrap();
+    let cached: crate::PeerSocketAddr = "127.0.0.9:9000".parse().unwrap();
+    let seed: crate::PeerSocketAddr = "127.0.0.1:8233".parse().unwrap();
+    let mut config = Config {
+        cache_dir: CacheDir::custom_path(cache_dir.path()),
+        peerset_initial_target_size: 1,
+        initial_mainnet_peers: [seed.remove_socket_addr_privacy().to_string()]
+            .into_iter()
+            .collect(),
+        ..Config::default()
+    };
+    config
+        .update_peer_cache([cached].into_iter().collect())
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), config.initial_peers())
+            .await
+            .expect("loopback seed lookup finishes within the test deadline")
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec![seed, cached]
+    );
+
+    // Seeds retain their source priority even behind a faster peer in the cache.
+    config
+        .update_peer_cache([cached, seed].into_iter().collect())
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), config.initial_peers())
+            .await
+            .expect("loopback seed lookup finishes within the test deadline")
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec![seed, cached]
+    );
+    config
+        .update_peer_cache([cached].into_iter().collect())
+        .await
+        .unwrap();
+
+    // A seed already in the cache is deduplicated and the cache remains usable.
+    config.initial_mainnet_peers = [cached.remove_socket_addr_privacy().to_string()]
+        .into_iter()
+        .collect();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), config.initial_peers())
+            .await
+            .expect("loopback seed lookup finishes within the test deadline")
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec![cached]
+    );
+    config.initial_mainnet_peers.clear();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), config.initial_peers())
+            .await
+            .expect("loopback seed lookup finishes within the test deadline")
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec![cached]
+    );
+    config.initial_mainnet_peers = [seed.remove_socket_addr_privacy().to_string()]
+        .into_iter()
+        .collect();
+    config.cache_dir = CacheDir::disabled();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), config.initial_peers())
+            .await
+            .expect("loopback seed lookup finishes within the test deadline")
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec![seed]
+    );
+}
+
+/// A restart with cached peers dials them even when every seed lookup fails,
+/// instead of retrying DNS until a seed resolves.
+#[tokio::test]
+async fn cached_peers_are_returned_when_seed_dns_fails() {
+    let _init_guard = zakura_test::init();
+    let cache_dir = tempfile::tempdir().unwrap();
+    let cached: crate::PeerSocketAddr = "127.0.0.9:9000".parse().unwrap();
+    let config = Config {
+        cache_dir: CacheDir::custom_path(cache_dir.path()),
+        // The reserved `.invalid` TLD never resolves (RFC 6761).
+        initial_mainnet_peers: ["seed.zakura-test.invalid:8233".to_string()]
+            .into_iter()
+            .collect(),
+        ..Config::default()
+    };
+    config
+        .update_peer_cache([cached].into_iter().collect())
+        .await
+        .unwrap();
+
+    // One failed lookup round takes at most one DNS timeout.
+    let initial_peers = tokio::time::timeout(
+        crate::constants::DNS_LOOKUP_TIMEOUT * 3,
+        config.initial_peers(),
+    )
+    .await
+    .expect("cached peers are returned after one failed seed lookup round");
+    assert_eq!(initial_peers.into_iter().collect::<Vec<_>>(), vec![cached]);
+}
+
+/// Cached peers retain their turns, and seed membership does not depend on the port.
+#[tokio::test]
+async fn peer_cache_alternates_with_seeds_on_any_network_port() {
+    let _init_guard = zakura_test::init();
+    let cache_dir = tempfile::tempdir().unwrap();
+    for network in [Network::Mainnet, Network::new_default_testnet()] {
+        let seed_addresses = ["127.0.0.2:8233", "127.0.0.3:18233", "127.0.0.4:9000"];
+        let seeds = seed_addresses
+            .iter()
+            .map(|addr| (*addr).to_owned())
+            .collect();
+        let mut config = Config {
+            network,
+            cache_dir: CacheDir::custom_path(cache_dir.path()),
+            ..Config::default()
+        };
+        if config.network == Network::Mainnet {
+            config.initial_mainnet_peers = seeds;
+        } else {
+            config.initial_testnet_peers = seeds;
+        }
+        let cached = "127.0.0.9:9000";
+        config
+            .update_peer_cache([cached.parse().unwrap()].into_iter().collect())
+            .await
+            .unwrap();
+        let actual: Vec<_> = config.initial_peers().await.into_iter().collect();
+        assert_eq!(actual[0], cached.parse().unwrap());
+        let expected: std::collections::HashSet<crate::PeerSocketAddr> = seed_addresses
+            .into_iter()
+            .map(|addr| addr.parse().unwrap())
+            .collect();
+        assert_eq!(
+            actual[1..]
+                .iter()
+                .copied()
+                .collect::<std::collections::HashSet<_>>(),
+            expected
+        );
+        assert_eq!(actual.len(), 4);
+    }
+}
+
+/// Invalid addresses do not consume turns, and either source can exhaust first.
+#[tokio::test]
+async fn peer_cache_alternation_handles_exhaustion_and_invalid_addresses() {
+    let _init_guard = zakura_test::init();
+    let cache_dir = tempfile::tempdir().unwrap();
+    let cached: Vec<crate::PeerSocketAddr> = ["127.0.0.9:9000", "127.0.0.8:9000"]
+        .into_iter()
+        .map(|addr| addr.parse().unwrap())
+        .collect();
+    for seed_count in 0..=4 {
+        let seeds: indexmap::IndexSet<String> = (1..=seed_count)
+            .map(|ip| format!("127.0.0.{ip}:8233"))
+            .collect();
+        let config = Config {
+            initial_mainnet_peers: seeds.clone(),
+            cache_dir: CacheDir::custom_path(cache_dir.path()),
+            ..Config::default()
+        };
+        config
+            .update_peer_cache(
+                ["0.0.0.0:8233".parse().unwrap()]
+                    .into_iter()
+                    .chain(cached.iter().copied())
+                    .collect(),
+            )
+            .await
+            .unwrap();
+        let actual: Vec<_> = config.initial_peers().await.into_iter().collect();
+        assert_eq!(actual.len(), cached.len() + seeds.len());
+        assert_eq!(actual[0], cached[0]);
+        assert_eq!(actual[if seed_count == 0 { 1 } else { 2 }], cached[1]);
+        let actual_seeds: std::collections::HashSet<_> = actual
+            .into_iter()
+            .filter(|addr| !cached.contains(addr))
+            .collect();
+        let expected_seeds = seeds.iter().map(|addr| addr.parse().unwrap()).collect();
+        assert_eq!(actual_seeds, expected_seeds);
+    }
+}
+
+/// Truncation retains the first addresses, rather than an arbitrary set subset.
+#[tokio::test]
+async fn peer_cache_truncates_in_preference_order() {
+    let _init_guard = zakura_test::init();
+    let cache_dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        cache_dir: CacheDir::custom_path(cache_dir.path()),
+        ..Config::default()
+    };
+    let peers: indexmap::IndexSet<crate::PeerSocketAddr> = (10000..10310)
+        .rev()
+        .map(|ip| SocketAddr::from((std::net::Ipv4Addr::from(0x7f00_0000_u32 + ip), 9000)).into())
+        .collect();
+    config.update_peer_cache(peers.clone()).await.unwrap();
+    let saved = config.load_peer_cache().await.unwrap();
+    assert_eq!(
+        saved.into_iter().collect::<Vec<_>>(),
+        peers
+            .into_iter()
+            .take(crate::constants::MAX_PEER_DISK_CACHE_SIZE)
+            .collect::<Vec<_>>()
+    );
+}
+
+/// Many ports on one IP cannot crowd independent peers out of the saved cache.
+#[tokio::test]
+async fn peer_cache_limits_ports_per_ip_before_truncation() {
+    let _init_guard = zakura_test::init();
+    let cache_dir = tempfile::tempdir().unwrap();
+    for max_connections_per_ip in [1, 2] {
+        let config = Config {
+            cache_dir: CacheDir::custom_path(cache_dir.path()),
+            max_connections_per_ip,
+            ..Config::default()
+        };
+        let peers: indexmap::IndexSet<crate::PeerSocketAddr> = (10000..10310)
+            .map(|port| SocketAddr::from(([127, 0, 0, 1], port)).into())
+            .chain(["127.0.0.2:9000".parse().unwrap()])
+            .collect();
+        config.update_peer_cache(peers.clone()).await.unwrap();
+        let saved: Vec<_> = config
+            .load_peer_cache()
+            .await
+            .unwrap()
+            .into_iter()
+            .collect();
+        let expected: Vec<_> = peers
+            .iter()
+            .take(max_connections_per_ip)
+            .copied()
+            .chain(["127.0.0.2:9000".parse().unwrap()])
+            .collect();
+        assert_eq!(saved, expected);
+    }
+}
+
+/// Regtest never imports cache entries or non-local seed addresses.
+#[tokio::test]
+async fn peer_cache_is_ignored_on_regtest() {
+    let _init_guard = zakura_test::init();
+    let cache_dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        network: Network::new_regtest(Default::default()),
+        cache_dir: CacheDir::custom_path(cache_dir.path()),
+        initial_testnet_peers: ["127.0.0.1:18244".to_owned(), "192.0.2.1:18244".to_owned()]
+            .into_iter()
+            .collect(),
+        ..Config::default()
+    };
+    config
+        .update_peer_cache(["127.0.0.9:18244".parse().unwrap()].into_iter().collect())
+        .await
+        .unwrap();
+    assert_eq!(
+        config.initial_peers().await.into_iter().collect::<Vec<_>>(),
+        vec!["127.0.0.1:18244".parse().unwrap()]
+    );
+}
 
 use super::super::load_or_generate_zakura_secret_key;
 
@@ -124,7 +559,7 @@ async fn empty_peer_cache_update_preserves_existing_cache() {
     fs::write(&peer_cache_file, cached_peers).expect("pre-seeded peer cache should be writable");
 
     config
-        .update_peer_cache(HashSet::new())
+        .update_peer_cache(indexmap::IndexSet::new())
         .await
         .expect("an empty peer cache update should succeed");
 
@@ -899,6 +1334,32 @@ fn zakura_bootstrap_peers_parse_in_nested_config() {
     assert_eq!(config.zakura.message_rate_per_second, 5);
 }
 
+/// Config load checks the budget without `tx-relay`, which zakurad turns off
+/// with the classic pool, so a budget that funds the floor only without it
+/// still loads.
+#[test]
+fn zakura_peer_memory_budget_at_load_leaves_out_tx_relay() {
+    let _init_guard = zakura_test::init();
+
+    // One 256 MiB socket queue, 32 handshakes of 64 MiB, and Mainnet's floor
+    // of 17 connections of 131,620,567 bytes with BPv1's shares, which is 16
+    // with `tx-relay`'s 4,259,840 bytes added to each.
+    let config: Config = toml::from_str(
+        r#"
+        p2p_stack = "dual"
+
+        [zakura]
+        peer_memory_budget_bytes = 4653468743
+        "#,
+    )
+    .expect("the budget funds the floor without tx-relay");
+    assert!(config.zakura.tx_relay.enabled);
+    assert!(config
+        .zakura
+        .budgeted_max_connections(&config.network)
+        .is_err());
+}
+
 #[test]
 fn zakura_peer_memory_budget_lowers_or_refuses_at_load() {
     let _init_guard = zakura_test::init();
@@ -926,37 +1387,40 @@ fn zakura_peer_memory_budget_lowers_or_refuses_at_load() {
         r#"
         [zakura]
         max_connections = 256
-        peer_memory_budget_bytes = 38751881472
+        peer_memory_budget_bytes = 37201303296
         "#,
     )
     .unwrap();
     // One 256 MiB socket queue, 32 handshakes of 64 MiB, and 256 admitted
-    // connections of 141,937,353 bytes.
+    // connections of 135,880,407 bytes.
     assert_eq!(
         config.zakura.budgeted_max_connections(&config.network),
         Ok(256)
     );
 
-    // The transport holds the admitted connections and the headroom, half of
-    // it kept for dials (zakura-quic ADM-12), and two closing connections per
-    // live slot (ADM-13).
+    // The transport holds the admitted connections and the headroom, keeps
+    // one discovery record's 8 addresses for dials, lets inbound hold its
+    // connection and handshake shares (zakura-quic ADM-12), and keeps two
+    // closing connections per live slot (ADM-13).
     let bind = ZakuraLocalLimits::from_config(&config).quic_bind_config(Vec::new());
     assert_eq!(
         (
             bind.max_connections,
             bind.dial_reserve,
+            bind.max_inbound_connections,
             bind.max_closing_connections
         ),
-        (288, 16, 576)
+        (288, 8, Some(216), 576)
     );
     let bind = ZakuraLocalLimits::from_config(&Config::default()).quic_bind_config(Vec::new());
     assert_eq!(
         (
             bind.max_connections,
             bind.dial_reserve,
+            bind.max_inbound_connections,
             bind.max_closing_connections
         ),
-        (124, 16, 248)
+        (134, 8, Some(103), 268)
     );
 
     // With a 1 GiB receive window, the handshake headroom alone exceeds the
@@ -1351,7 +1815,9 @@ fn zakura_secret_key_text_forms_keep_their_node_id() {
     // RFC 8032 §7.1 test 1: the seed and the public key it derives.
     const SEED_HEX: &str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
     const SEED_BASE32: &str = "TVQ3DHPP7VNGBOUEJL2JF3BMYRCETRLJPMZGSGLQHOWAGHFOP5QA";
-    const NODE_ID: &str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+    // The node ID of the key list that holds that public key, `d75a98...511a`,
+    // and the fingerprint of the ML-DSA-65 key the same seed derives.
+    const NODE_ID: &str = "12ffc5e1bb88a852797a9b981b411a1b6a87f73aa3758e967d3c0d2bada0cddd";
 
     let key_dir = tempfile::tempdir().expect("failed to create temp key dir");
     let key_file = key_dir.path().join("mainnet.zakura-iroh-secret-key");
@@ -1385,6 +1851,150 @@ fn zakura_secret_key_text_forms_keep_their_node_id() {
         load_or_generate_zakura_secret_key(&fresh_file).public(),
         fresh.public()
     );
+}
+
+/// A config whose key file is under `identity_dir`, and that key file's path.
+fn config_with_identity_dir(identity_dir: &Path) -> (Config, PathBuf) {
+    let config = Config {
+        identity_dir: identity_dir.to_path_buf(),
+        zakura_node_secret_key: None,
+        ..Config::default()
+    };
+    let key_file = zakura_secret_key_file_path(&config.identity_dir, &config.network);
+    (config, key_file)
+}
+
+/// A node with no key file yet gets one, and then starts with that key.
+#[test]
+fn stable_identity_check_saves_a_first_key() {
+    let _init_guard = zakura_test::init();
+    let dir = tempfile::tempdir().expect("failed to create temp key dir");
+    let (mut config, key_file) = config_with_identity_dir(dir.path());
+
+    config
+        .pin_stable_zakura_identity()
+        .expect("a new key can be saved to an empty directory");
+
+    let saved = fs::read_to_string(&key_file).expect("the check wrote the key file");
+    let started_with = config.zakura_secret_key().expect("the saved key loads");
+    assert_eq!(started_with.to_hex(), saved);
+
+    // A fresh startup loads the same file.
+    let (mut config, _) = config_with_identity_dir(dir.path());
+    config
+        .pin_stable_zakura_identity()
+        .expect("an existing key file is stable");
+    assert_eq!(fs::read_to_string(&key_file).expect("read key file"), saved);
+}
+
+/// Two initializers that both observed a missing key must use the first installed key.
+#[test]
+fn first_key_creation_preserves_a_concurrent_winner() {
+    let dir = tempfile::tempdir().expect("create identity directory");
+    let (_, path) = config_with_identity_dir(dir.path());
+    let first =
+        crate::config::create_zakura_secret_key(&path, crate::config::FirstKeyWrite::NoReplace)
+            .expect("first key is installed");
+    let second =
+        crate::config::create_zakura_secret_key(&path, crate::config::FirstKeyWrite::NoReplace)
+            .expect("existing key is loaded");
+    assert_eq!(first.public(), second.public());
+}
+
+/// A key file that cannot be parsed or read is an error, and is left as it is.
+#[test]
+fn stable_identity_check_refuses_a_broken_key_file_and_keeps_it() {
+    let _init_guard = zakura_test::init();
+
+    let dir = tempfile::tempdir().expect("failed to create temp key dir");
+    let (mut config, key_file) = config_with_identity_dir(dir.path());
+    fs::write(&key_file, "not a key").expect("write a broken key file");
+    assert!(matches!(
+        config.pin_stable_zakura_identity(),
+        Err(UnstableZakuraIdentityError::Unparsable { path }) if path == key_file,
+    ));
+    assert_eq!(
+        fs::read_to_string(&key_file).expect("read key file"),
+        "not a key",
+    );
+
+    // A directory in the key file's place cannot be read as a key.
+    let dir = tempfile::tempdir().expect("failed to create temp key dir");
+    let (mut config, key_file) = config_with_identity_dir(dir.path());
+    fs::create_dir(&key_file).expect("create a directory in the key file's place");
+    assert!(matches!(
+        config.pin_stable_zakura_identity(),
+        Err(UnstableZakuraIdentityError::Unreadable { path, .. }) if path == key_file,
+    ));
+    assert!(key_file.is_dir());
+}
+
+/// A node that cannot save its first key would change identity on every start.
+#[cfg(unix)]
+#[test]
+fn stable_identity_check_refuses_a_key_it_cannot_save() {
+    let _init_guard = zakura_test::init();
+    let dir = tempfile::tempdir().expect("failed to create temp key dir");
+    // The identity directory is a link to nowhere: it holds no key file, and
+    // it cannot be created.
+    let blocked = dir.path().join("identity");
+    std::os::unix::fs::symlink(dir.path().join("missing"), &blocked)
+        .expect("create the dangling link");
+    let (mut config, key_file) = config_with_identity_dir(&blocked);
+
+    assert!(matches!(
+        config.pin_stable_zakura_identity(),
+        Err(UnstableZakuraIdentityError::NotSaved { path, .. }) if path == key_file,
+    ));
+}
+
+/// A key file that is a link to a missing file is not replaced with a new key.
+#[cfg(unix)]
+#[test]
+fn stable_identity_check_refuses_a_key_file_link_with_no_target() {
+    let _init_guard = zakura_test::init();
+    let dir = tempfile::tempdir().expect("failed to create temp key dir");
+    let (mut config, key_file) = config_with_identity_dir(dir.path());
+    std::os::unix::fs::symlink(dir.path().join("missing"), &key_file)
+        .expect("create the dangling link");
+
+    assert!(matches!(
+        config.pin_stable_zakura_identity(),
+        Err(UnstableZakuraIdentityError::Unreadable { path, .. }) if path == key_file,
+    ));
+    assert!(key_file.is_symlink());
+    assert!(!dir.path().join("missing").exists());
+}
+
+/// A configured key is stable when it parses, and no key file is written for it.
+#[test]
+fn stable_identity_check_accepts_a_configured_key() {
+    let _init_guard = zakura_test::init();
+    let dir = tempfile::tempdir().expect("failed to create temp key dir");
+    let (file_config, key_file) = config_with_identity_dir(dir.path());
+
+    let configured = "01".repeat(32);
+    let mut config = Config {
+        identity_dir: file_config.identity_dir.clone(),
+        ..toml::from_str(&format!("zakura_node_secret_key = '{configured}'"))
+            .expect("valid configured key parses")
+    };
+    config
+        .pin_stable_zakura_identity()
+        .expect("a valid configured key is stable");
+    assert!(!key_file.exists());
+
+    let mut config = Config {
+        identity_dir: file_config.identity_dir,
+        ..toml::from_str("zakura_node_secret_key = 'not a key'")
+            .expect("the key is only parsed when it is used")
+    };
+    assert!(matches!(
+        config.pin_stable_zakura_identity(),
+        Err(UnstableZakuraIdentityError::Configured(
+            ZakuraSecretKeyError::InvalidConfigured
+        )),
+    ));
 }
 
 #[test]
@@ -1537,12 +2147,395 @@ fn unconditional_peers_parse_ips_and_cidr_ranges_and_roundtrip() {
     assert_eq!(roundtrip.unconditional_peers, config.unconditional_peers);
 }
 
+/// An entry can give the port to dial, and keeps it across a config round trip.
+#[test]
+fn unconditional_peers_parse_ports_and_roundtrip() {
+    let config: Config = toml::from_str(
+        "unconditional_peers = ['192.0.2.1:8233', '[2001:db8::1]:18233', '192.0.2.1']",
+    )
+    .expect("IP addresses with ports parse");
+
+    assert_eq!(config.unconditional_peers.len(), 3);
+
+    let serialized = toml::to_string(&config).expect("config serializes");
+    assert!(
+        serialized.contains(
+            r#"unconditional_peers = ["192.0.2.1:8233", "[2001:db8::1]:18233", "192.0.2.1"]"#
+        ),
+        "entries keep their ports and their order:\n{serialized}"
+    );
+
+    let roundtrip: Config = toml::from_str(&serialized).expect("serialized config parses");
+    assert_eq!(roundtrip.unconditional_peers, config.unconditional_peers);
+
+    // A port only chooses where to dial. The exemption still covers the whole IP.
+    let ip = |ip: &str| ip.parse::<IpAddr>().unwrap();
+    assert!(config.unconditional_peers.contains(ip("192.0.2.1")));
+    assert!(config.unconditional_peers.contains(ip("2001:db8::1")));
+    assert!(!config.unconditional_peers.contains(ip("192.0.2.2")));
+}
+
+/// A DNS name with a port is a dialed entry. It round-trips, after the addresses and
+/// ranges, and matches no address until it resolves.
+#[test]
+fn unconditional_peers_parse_dns_names_and_roundtrip() {
+    let config: Config = toml::from_str(
+        "unconditional_peers = ['peer.example.com:8233', '192.0.2.1', 'localhost:18233', 'a.b.:1']",
+    )
+    .expect("unconditional peers parse");
+    let peers = &config.unconditional_peers;
+
+    assert_eq!(peers.len(), 4);
+    assert_eq!(
+        peers
+            .dial_names()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        vec!["peer.example.com:8233", "localhost:18233", "a.b.:1"],
+    );
+    assert!(peers.dial_names().all(|name| name.node_id.is_none()));
+    assert_eq!(peers.dial_limit(), 4);
+    assert_eq!(config.unconditional_peer_connection_limit(), 4);
+    assert_eq!(peers.dial_addrs(8233).len(), 1);
+
+    let serialized = toml::to_string(&config).expect("config serializes");
+    assert!(
+        serialized.contains(
+            r#"unconditional_peers = ["192.0.2.1", "peer.example.com:8233", "localhost:18233", "a.b.:1"]"#
+        ),
+        "serialized config should include unconditional peers:\n{serialized}"
+    );
+    let roundtrip: Config = toml::from_str(&serialized).expect("serialized config parses");
+    assert_eq!(roundtrip.unconditional_peers, config.unconditional_peers);
+
+    let only_names: Config =
+        toml::from_str("unconditional_peers = ['peer.example.com:8233']").unwrap();
+    assert!(!only_names.unconditional_peers.is_empty());
+    assert_ne!(only_names.unconditional_peers, config.unconditional_peers);
+}
+
+/// A DNS name can be pinned to a node ID. The pin round-trips, makes the entry differ
+/// from the same name without a pin, and needs a node that runs both P2P stacks.
+#[test]
+fn unconditional_peers_parse_pinned_dns_names_and_roundtrip() {
+    let (node_id, _addr) = DEFAULT_ZAKURA_BOOTSTRAP_PEERS[0]
+        .split_once('@')
+        .expect("a bootstrap peer starts with its node ID");
+    let pinned = format!("{node_id}@peer.example.com:8233");
+
+    let config: Config = toml::from_str(&format!(
+        "p2p_stack = 'dual'\nunconditional_peers = ['{pinned}', 'other.example.com:8233']"
+    ))
+    .expect("a pinned DNS name parses on a node that runs both stacks");
+    let peers = &config.unconditional_peers;
+
+    assert_eq!(peers.len(), 2);
+    assert_eq!(peers.dial_limit(), 2);
+    let names: Vec<_> = peers.dial_names().collect();
+    assert_eq!(names[0].to_string(), pinned);
+    assert_eq!(
+        names[0]
+            .node_id
+            .map(|node_id| node_id.to_string())
+            .as_deref(),
+        Some(node_id),
+    );
+    assert_eq!(names[1].node_id, None);
+
+    let serialized = toml::to_string(&config).expect("config serializes");
+    assert!(
+        serialized.contains(&format!(
+            r#"unconditional_peers = ["{pinned}", "other.example.com:8233"]"#
+        )),
+        "the pin is kept:\n{serialized}"
+    );
+    let roundtrip: Config = toml::from_str(&serialized).expect("serialized config parses");
+    assert_eq!(roundtrip.unconditional_peers, config.unconditional_peers);
+
+    let unpinned: Config = toml::from_str(
+        "p2p_stack = 'dual'\nunconditional_peers = ['peer.example.com:8233', 'other.example.com:8233']",
+    )
+    .unwrap();
+    assert_ne!(unpinned.unconditional_peers, config.unconditional_peers);
+
+    for p2p_stack in ["legacy", "zakura"] {
+        let error = toml::from_str::<Config>(&format!(
+            "p2p_stack = '{p2p_stack}'\nunconditional_peers = ['{pinned}']"
+        ))
+        .expect_err("a pin needs both stacks");
+        assert!(error.to_string().contains("dual"), "{error}");
+    }
+    // Mainnet runs only the legacy stack by default.
+    toml::from_str::<Config>(&format!("unconditional_peers = ['{pinned}']"))
+        .expect_err("a pin needs both stacks");
+}
+
+/// The discovery sequence file a release from before key lists wrote, named
+/// after the node's key, is renamed to the node ID's name once.
+#[test]
+fn legacy_discovery_sequence_file_moves_to_the_node_id_name_once() {
+    let _init_guard = zakura_test::init();
+
+    let identity_dir = tempfile::tempdir().expect("failed to create temp identity dir");
+    let config = Config {
+        identity_dir: identity_dir.path().to_owned(),
+        ..Config::default()
+    };
+    let secret_key = zakura_quic::NodeSecretKey::from_bytes(&[7; 32]);
+    let (key, node_id) = (secret_key.public_key(), secret_key.public());
+    let legacy = identity_dir.path().join(format!(
+        "{}.{key}.zakura-discovery-sequence",
+        config.network.lowercase_name()
+    ));
+    let current = config.zakura_discovery_sequence_file(&node_id);
+    assert_ne!(legacy, current);
+
+    // A node that never wrote a sequence file has nothing to move.
+    config.move_legacy_zakura_discovery_sequence_file(&key, &node_id);
+    assert!(!current.exists());
+
+    fs::write(&legacy, "41\n").expect("write the older release's file");
+    config.move_legacy_zakura_discovery_sequence_file(&key, &node_id);
+    assert!(!legacy.exists());
+    assert_eq!(
+        fs::read_to_string(&current).expect("read moved file"),
+        "41\n"
+    );
+
+    // A file under the old name never replaces the one the node now writes.
+    fs::write(&legacy, "7\n").expect("write a stale file under the old name");
+    config.move_legacy_zakura_discovery_sequence_file(&key, &node_id);
+    assert_eq!(
+        fs::read_to_string(&current).expect("read kept file"),
+        "41\n"
+    );
+    assert!(legacy.exists());
+}
+
+/// A node ID can only pin a DNS name with a port, and must be a valid node ID.
+#[test]
+fn unconditional_peers_reject_invalid_pins() {
+    let (node_id, _addr) = DEFAULT_ZAKURA_BOOTSTRAP_PEERS[0]
+        .split_once('@')
+        .expect("a bootstrap peer starts with its node ID");
+
+    for (entry, reason) in [
+        (format!("{node_id}@192.0.2.1:8233"), "only pins a DNS name"),
+        (format!("{node_id}@2001:db8::/32"), "only pins a DNS name"),
+        (format!("{node_id}@peer.example.com"), "needs a port"),
+        (format!("{node_id}@"), "needs a name"),
+        ("abcd@peer.example.com:8233".to_string(), "not a node ID"),
+        (
+            format!("{node_id}@{node_id}@peer.example.com:8233"),
+            "has one pin",
+        ),
+    ] {
+        let error = toml::from_str::<Config>(&format!(
+            "p2p_stack = 'dual'\nunconditional_peers = ['{entry}']"
+        ))
+        .expect_err(reason);
+        assert!(
+            error.to_string().contains("network.unconditional_peers"),
+            "{entry} {reason}: {error}"
+        );
+    }
+}
+
+/// The address that a DNS name last resolved to is treated like a listed address, in
+/// every copy of the list. A new address replaces it.
+#[test]
+fn unconditional_peers_follow_the_resolved_addresses_of_dns_names() {
+    let peers = toml::from_str::<Config>(
+        "unconditional_peers = ['a.example.com:8233', '198.51.100.0/24', 'b.example.com:8233']",
+    )
+    .unwrap()
+    .unconditional_peers;
+    // The copies that the address book, the listener and the mempool hold.
+    let copy = peers.clone();
+    let filtered_copy = peers.leave_out_undialable(8233, |_addr| true);
+    let ip = |ip: &str| ip.parse::<IpAddr>().unwrap();
+
+    assert!(!peers.contains(ip("192.0.2.1")));
+
+    peers.set_resolved_ip(0, Some(ip("192.0.2.1")));
+    peers.set_resolved_ip(1, Some(ip("::ffff:192.0.2.2")));
+    for peers in [&peers, &copy, &filtered_copy] {
+        for resolved in ["192.0.2.1", "::ffff:192.0.2.1", "192.0.2.2"] {
+            assert!(peers.contains(ip(resolved)), "{resolved} is exempt");
+            assert!(peers.is_dial_address(ip(resolved)), "{resolved} is dialed");
+        }
+        assert!(!peers.contains(ip("192.0.2.3")));
+        assert!(peers.contains(ip("198.51.100.7")), "ranges still match");
+        assert!(!peers.is_dial_address(ip("198.51.100.7")));
+    }
+
+    peers.set_resolved_ip(0, Some(ip("192.0.2.3")));
+    assert!(copy.contains(ip("192.0.2.3")));
+    assert!(
+        !copy.contains(ip("192.0.2.1")),
+        "the old address is replaced"
+    );
+    assert!(
+        copy.contains(ip("192.0.2.2")),
+        "the other name is unchanged"
+    );
+
+    assert!(peers.set_resolved_ip(0, None), "the address changed");
+    assert!(!peers.set_resolved_ip(0, None), "the address is unchanged");
+    assert!(
+        !copy.contains(ip("192.0.2.3")),
+        "a name can stand for no address"
+    );
+    assert!(copy.contains(ip("192.0.2.2")));
+
+    assert_eq!(peers, copy, "resolved addresses are not part of the config");
+}
+
+/// An entry that this node cannot dial stays exempt, but is no longer a dial address,
+/// is not dialed and adds no slots. The config still serializes as written.
+#[test]
+fn unconditional_peers_leave_out_undialable_entries() {
+    let config: Config =
+        toml::from_str("unconditional_peers = ['192.0.2.1', '192.0.2.2:9000', '192.0.2.4/30']")
+            .expect("unconditional peers parse");
+    let undialable: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+    let dialed: std::net::IpAddr = "192.0.2.2".parse().unwrap();
+
+    let peers = config
+        .unconditional_peers
+        .leave_out_undialable(8233, |addr| addr.ip() != undialable);
+
+    assert!(peers.contains(undialable), "the entry stays exempt");
+    assert!(!peers.is_dial_address(undialable));
+    assert!(peers.is_dial_address(dialed));
+    assert_eq!(
+        peers.dial_addrs(8233),
+        vec!["192.0.2.2:9000".parse::<PeerSocketAddr>().unwrap()],
+    );
+    assert_eq!(peers.dial_limit(), 1);
+
+    let serialized = toml::to_string(&Config {
+        unconditional_peers: peers,
+        ..config
+    })
+    .expect("config serializes");
+    assert!(
+        serialized
+            .contains(r#"unconditional_peers = ["192.0.2.1", "192.0.2.2:9000", "192.0.2.4/30"]"#),
+        "the config serializes as written:\n{serialized}"
+    );
+}
+
+/// Every entry that names one address is dialed, on the default port unless it gives
+/// one. Ranges are never dialed.
+#[test]
+fn unconditional_peers_dial_single_addresses() {
+    let peers = toml::from_str::<Config>(
+        "unconditional_peers = [
+            '192.0.2.1',
+            '192.0.2.2:18233',
+            '198.51.100.0/24',
+            '198.51.100.7/32',
+            '[2001:db8::1]:8233',
+            '::ffff:192.0.2.3',
+            '192.0.2.1:8233',
+        ]",
+    )
+    .unwrap()
+    .unconditional_peers;
+
+    let addr = |addr: &str| PeerSocketAddr::from(addr.parse::<SocketAddr>().unwrap());
+
+    assert_eq!(
+        peers.dial_addrs(8233),
+        vec![
+            addr("192.0.2.1:8233"),
+            addr("192.0.2.2:18233"),
+            // A full-length range is one address.
+            addr("198.51.100.7:8233"),
+            addr("[2001:db8::1]:8233"),
+            // An IPv4-mapped entry is dialed over IPv4.
+            addr("192.0.2.3:8233"),
+            // `192.0.2.1:8233` repeats the first entry on this default port.
+        ],
+    );
+
+    // The limit counts entries, so it also covers the repeated address.
+    assert_eq!(peers.dial_limit(), 6);
+    assert_eq!(peers.dial_addrs(18233).len(), 6);
+
+    // The dialed addresses, in their IPv4 and IPv4-mapped forms. An address that is
+    // only in a range is not one.
+    let ip = |ip: &str| ip.parse::<IpAddr>().unwrap();
+    for dialed in [
+        "192.0.2.1",
+        "::ffff:192.0.2.1",
+        "192.0.2.2",
+        "198.51.100.7",
+        "2001:db8::1",
+        "192.0.2.3",
+    ] {
+        assert!(peers.is_dial_address(ip(dialed)), "{dialed} is dialed");
+    }
+    for not_dialed in ["198.51.100.8", "::ffff:198.51.100.8", "192.0.2.4"] {
+        assert!(
+            !peers.is_dial_address(ip(not_dialed)),
+            "{not_dialed} is not dialed"
+        );
+    }
+    assert!(
+        peers.contains(ip("198.51.100.8")),
+        "the range still matches"
+    );
+}
+
+/// Each dialed unconditional peer gets an outbound slot and an inbound slot on top of
+/// the outbound and inbound limits, so the peer set's connection limit check allows
+/// them.
+#[test]
+fn unconditional_peer_dials_raise_the_total_connection_limit() {
+    let default_config: Config = toml::from_str("").unwrap();
+    let config: Config =
+        toml::from_str("unconditional_peers = ['192.0.2.1', '192.0.2.2:8233', '198.51.100.0/24']")
+            .unwrap();
+
+    assert_eq!(default_config.unconditional_peer_connection_limit(), 0);
+    assert_eq!(config.unconditional_peer_connection_limit(), 2);
+
+    assert_eq!(
+        config.peerset_outbound_connection_limit(),
+        default_config.peerset_outbound_connection_limit(),
+    );
+    assert_eq!(
+        config.peerset_inbound_connection_limit(),
+        default_config.peerset_inbound_connection_limit(),
+    );
+    assert_eq!(
+        config.peerset_total_connection_limit(),
+        default_config.peerset_total_connection_limit() + 2 * 2,
+    );
+}
+
 #[test]
 fn unconditional_peers_reject_invalid_entries() {
     for entry in [
         "not an ip",
+        // A DNS name needs a port, and a mistyped IP address is not a name.
         "zakura.example.com",
-        "192.0.2.1:8233",
+        "zakura.example.com:0",
+        "zakura.example.com:65536",
+        "192.0.2.300:8233",
+        "192.0.2.1.:8233",
+        "zakura..example.com:8233",
+        "-zakura.example.com:8233",
+        "zakura_1.example.com:8233",
+        "http://zakura.example.com:8233",
+        ":8233",
+        "2001:db8::zz",
+        "192.0.2.1:0",
+        "192.0.2.1:65536",
+        "192.0.2.0/24:8233",
+        "[2001:db8::1]",
         "192.0.2.0/33",
         "192.0.2.5/24",
         "2001:db8::1/32",
@@ -1820,20 +2813,20 @@ fn advert_fanout_config_parses_with_defaults_and_roundtrips() {
     let _init_guard = zakura_test::init();
 
     let config: Config = toml::from_str("").expect("empty config parses");
-    assert_eq!(config.advert_window_min, 32);
-    assert_eq!(config.advert_window_max, 64);
+    assert_eq!(config.advert_window_full_block, 32);
+    assert_eq!(config.advert_window_small_block, 64);
     assert_eq!(config.advert_window_small_size_bytes, 102_400);
     assert_eq!(config.advert_window_full_size_bytes, 1_572_864);
 
     let config: Config = toml::from_str(
-        "advert_window_min = 2\n\
-         advert_window_max = 16\n\
+        "advert_window_full_block = 2\n\
+         advert_window_small_block = 16\n\
          advert_window_small_size_bytes = 100\n\
          advert_window_full_size_bytes = 1000\n",
     )
     .expect("configured fan-out parses");
-    assert_eq!(config.advert_window_min, 2);
-    assert_eq!(config.advert_window_max, 16);
+    assert_eq!(config.advert_window_full_block, 2);
+    assert_eq!(config.advert_window_small_block, 16);
     assert_eq!(config.advert_window_small_size_bytes, 100);
     assert_eq!(config.advert_window_full_size_bytes, 1000);
 
@@ -1842,9 +2835,13 @@ fn advert_fanout_config_parses_with_defaults_and_roundtrips() {
     assert_eq!(roundtrip, config);
 
     // Equal bounds are a fixed window.
-    let config: Config = toml::from_str("advert_window_min = 50\nadvert_window_max = 50")
-        .expect("equal bounds parse");
-    assert_eq!(config.advert_window_min, config.advert_window_max);
+    let config: Config =
+        toml::from_str("advert_window_full_block = 50\nadvert_window_small_block = 50")
+            .expect("equal bounds parse");
+    assert_eq!(
+        config.advert_window_full_block,
+        config.advert_window_small_block
+    );
 
     let config: Config = toml::from_str("advert_window_small_size_bytes = 0")
         .expect("a zero small-size boundary parses");
@@ -1857,42 +2854,102 @@ fn advert_windows_preserve_explicit_values() {
     let _init_guard = zakura_test::init();
     for (text, expected) in [
         ("", (32, 64)),
-        ("advert_window_min = 32\nadvert_window_max = 64", (32, 64)),
         (
-            "advert_window_min = 1000\nadvert_window_max = 1000",
+            "advert_window_full_block = 32\nadvert_window_small_block = 64",
+            (32, 64),
+        ),
+        (
+            "advert_window_full_block = 1000\nadvert_window_small_block = 1000",
             (1000, 1000),
         ),
-        ("advert_window_min = 16\nadvert_window_max = 64", (16, 64)),
-        ("advert_window_max = 16", (16, 16)),
-        ("advert_window_min = 1001", (1001, 1001)),
+        (
+            "advert_window_full_block = 16\nadvert_window_small_block = 64",
+            (16, 64),
+        ),
+        ("advert_window_small_block = 16", (16, 16)),
+        ("advert_window_full_block = 1001", (1001, 1001)),
     ] {
         let config: Config = toml::from_str(text).unwrap();
         assert_eq!(
-            (config.advert_window_min, config.advert_window_max),
+            (
+                config.advert_window_full_block,
+                config.advert_window_small_block
+            ),
             expected
         );
     }
 }
 
+/// The previous names `advert_window_min` and `advert_window_max` still load, and resolve
+/// omitted windows the same way as the new names.
 #[test]
-fn advert_delays_roundtrip_and_validate() {
+fn previous_advert_window_names_still_load() {
     let _init_guard = zakura_test::init();
-    let config: Config =
-        toml::from_str("advert_delay_min = '25ms'\nadvert_delay_max = '500ms'").unwrap();
-    assert_eq!(config.advert_delay_min, Duration::from_millis(25));
-    assert_eq!(config.advert_delay_max, Duration::from_millis(500));
+    for (text, expected) in [
+        ("advert_window_min = 16\nadvert_window_max = 48", (16, 48)),
+        ("advert_window_min = 32\nadvert_window_max = 64", (32, 64)),
+        ("advert_window_max = 16", (16, 16)),
+        ("advert_window_min = 1001", (1001, 1001)),
+    ] {
+        let config: Config = toml::from_str(text).unwrap();
+        assert_eq!(
+            (
+                config.advert_window_full_block,
+                config.advert_window_small_block
+            ),
+            expected,
+            "{text}"
+        );
+    }
+    assert!(
+        toml::from_str::<Config>("advert_window_min = 10\nadvert_window_max = 9").is_err(),
+        "the previous names keep the same validation"
+    );
+}
+
+#[test]
+fn advert_delay_roundtrips_and_validates() {
+    let _init_guard = zakura_test::init();
+    let config: Config = toml::from_str("advert_delay = '250ms'").unwrap();
+    assert_eq!(config.advert_delay, Duration::from_millis(250));
     let roundtrip: Config = toml::from_str(&toml::to_string(&config).unwrap()).unwrap();
     assert_eq!(config, roundtrip);
     let default: Config = toml::from_str("").unwrap();
-    assert_eq!(default.advert_delay_min, Duration::ZERO);
-    assert_eq!(default.advert_delay_max, Duration::ZERO);
-    for text in [
-        "advert_delay_min = '1s'\nadvert_delay_max = '500ms'",
-        "advert_delay_min = '-1s'",
-        "advert_delay_max = '-1s'",
-    ] {
-        assert!(toml::from_str::<Config>(text).is_err(), "{text}");
-    }
+    assert_eq!(default.advert_delay, Duration::from_millis(500));
+    assert!(toml::from_str::<Config>("advert_delay = '-1s'").is_err());
+}
+
+#[test]
+fn push_relayed_blocks_defaults_off_and_roundtrips() {
+    let _init_guard = zakura_test::init();
+    let default: Config = toml::from_str("").unwrap();
+    assert!(!default.push_relayed_blocks);
+    let config: Config = toml::from_str("push_relayed_blocks = true").unwrap();
+    assert!(config.push_relayed_blocks);
+    let serialized = toml::to_string(&config).unwrap();
+    let reloaded: Config = toml::from_str(&serialized).unwrap();
+    assert!(reloaded.push_relayed_blocks, "{serialized}");
+}
+
+/// Configs written by v1.8.5 set `advert_delay_min` and `advert_delay_max`. They still load:
+/// the maximum becomes the delay, and the minimum is ignored.
+#[test]
+fn previous_advert_delay_names_load() {
+    let _init_guard = zakura_test::init();
+    let config: Config =
+        toml::from_str("advert_delay_min = '0s'\nadvert_delay_max = '500ms'").unwrap();
+    assert_eq!(config.advert_delay, Duration::from_millis(500));
+    let config: Config = toml::from_str("advert_delay_max = '0s'\nadvert_delay = '250ms'").unwrap();
+    assert_eq!(
+        config.advert_delay,
+        Duration::from_millis(250),
+        "the new name wins over the previous name"
+    );
+    let config: Config = toml::from_str("advert_delay_min = '25ms'").unwrap();
+    assert_eq!(config.advert_delay, Duration::from_millis(500));
+    let serialized = toml::to_string(&config).unwrap();
+    assert!(serialized.contains("advert_delay = "), "{serialized}");
+    assert!(!serialized.contains("advert_delay_m"), "{serialized}");
 }
 
 #[test]
@@ -1900,10 +2957,10 @@ fn invalid_advert_fanout_config_is_rejected() {
     let _init_guard = zakura_test::init();
 
     for (config, field) in [
-        ("advert_window_min = 0", "advert_window_min"),
+        ("advert_window_full_block = 0", "advert_window_full_block"),
         (
-            "advert_window_min = 10\nadvert_window_max = 9",
-            "advert_window_min",
+            "advert_window_full_block = 10\nadvert_window_small_block = 9",
+            "advert_window_full_block",
         ),
         (
             "advert_window_full_size_bytes = 0",
@@ -1931,4 +2988,222 @@ fn invalid_advert_fanout_config_is_rejected() {
             .to_string();
         assert!(error.contains(field), "{config:?} gave {error}");
     }
+}
+
+/// Trace labels deserialize as typed IP addresses and survive config serialization.
+#[test]
+fn trace_peer_names_are_typed_and_optional() {
+    let config: Config = toml::from_str(
+        r#"[zakura]
+trace_peer_names = { "192.0.2.1" = "us-0", "2001:db8::9" = "asia-0" }
+"#,
+    )
+    .expect("valid peer addresses");
+    assert_eq!(
+        config.zakura.trace_peer_names[&"192.0.2.1".parse::<IpAddr>().unwrap()],
+        "us-0"
+    );
+    assert_eq!(
+        config.zakura.trace_peer_names[&"2001:db8::9".parse::<IpAddr>().unwrap()],
+        "asia-0"
+    );
+    let encoded = toml::to_string(&config).expect("serialize config");
+    let decoded: Config = toml::from_str(&encoded).expect("read serialized config");
+    assert_eq!(
+        config.zakura.trace_peer_names,
+        decoded.zakura.trace_peer_names
+    );
+    assert!(Config::default().zakura.trace_peer_names.is_empty());
+}
+
+/// Invalid peer addresses fail at the configuration boundary.
+#[test]
+fn trace_peer_names_reject_invalid_addresses() {
+    assert!(toml::from_str::<Config>(
+        r#"[zakura]
+trace_peer_names = { "not-an-ip" = "us-0" }
+"#,
+    )
+    .is_err());
+}
+
+#[test]
+fn block_download_score_and_hedge_is_off_by_default_and_rejects_unknown_keys() {
+    let _init_guard = zakura_test::init();
+
+    assert!(!Config::default().block_download_score_and_hedge.enabled);
+    let config: Config = toml::from_str("").expect("an empty config parses");
+    assert!(!config.block_download_score_and_hedge.enabled);
+
+    let config: Config = toml::from_str("[block_download_score_and_hedge]\nenabled = true")
+        .expect("the setting parses");
+    assert!(config.block_download_score_and_hedge.enabled);
+    let roundtrip: Config = toml::from_str(&toml::to_string(&config).expect("config serializes"))
+        .expect("serialized config parses");
+    assert_eq!(
+        roundtrip.block_download_score_and_hedge,
+        config.block_download_score_and_hedge
+    );
+
+    assert!(
+        toml::from_str::<Config>("[block_download_score_and_hedge]\nenabeld = true").is_err(),
+        "a misspelled key is rejected"
+    );
+}
+
+/// The p2p-v2/3 Mainnet defaults, as configs written then spell them out.
+const RETIRED_MAINNET_DEFAULTS: [&str; 9] = [
+    "1398f62c6d1a457c51ba6a4b5f3dbd2f69fca93216218dc8997e416bd17d93ca@165.22.54.66:8234",
+    "fd1724385aa0c75b64fb78cd602fa1d991fdebf76b13c58ed702eac835e9f618@104.131.184.123:8234",
+    "9ec67ad6834bc2ca0d659c240e042d3446c37cabcc092b527d459c87d938b4a4@159.65.183.89:8234",
+    "bd3dc5d2a3d44c6bf90e364bf446231dbf9737e38a562ccf9e91ea631ea59b22@143.244.184.176:8234",
+    "14ab98fa0c4b07d40119e1dbc9f3c36d20c8f226ae5ba4216218a2034f148e57@159.203.38.10:8234",
+    "681d21b18644cd82ec13256a97f92bec1fff815683ef6f65dc7c993f098a4fe5@64.227.44.93:8234",
+    "058b3f20dc9bef7bb447f94d7663d793cfbc036720f97e52d7f13661b21818e1@161.35.156.226:8234",
+    "291323d78eb7186c3fa225ef5e305e95363e0ef06d42dca91bd4ef0254aed1ae@139.59.64.115:8234",
+    "85e425233a68697d4be91dd5d542305a8a327cd06d992d53c0913cef2fa75084@168.144.173.250:8234",
+];
+
+/// The p2p-v2/3 Testnet defaults.
+const RETIRED_TESTNET_DEFAULTS: [&str; 3] = [
+    "57ad39fad4f0bca46cf1ea831772a99d5027b372fef2be5a0ea68e1b5bb4da49@167.99.103.111:8234",
+    "2bbb907b5d90598ef49f2e637066586b311a64587479be6ed43e8388587fcd2a@164.92.209.78:8234",
+    "50999835f48f4a048c0e9042e5332844c9673943d7fab1f7e993bae698c27ea3@206.189.148.0:8234",
+];
+
+/// Replaces `entry` as the only entry of a list.
+fn replace_one(entry: &str) -> Option<String> {
+    retired_seed_replacements(&[entry]).remove(0)
+}
+
+/// Each seed's old default entry becomes its current default entry, on both networks,
+/// and a current entry is left alone.
+#[test]
+fn retired_default_entries_map_onto_the_current_defaults() {
+    let old = RETIRED_MAINNET_DEFAULTS
+        .iter()
+        .chain(&RETIRED_TESTNET_DEFAULTS);
+    let current = DEFAULT_MAINNET_ZAKURA_BOOTSTRAP_PEERS
+        .iter()
+        .chain(DEFAULT_TESTNET_ZAKURA_BOOTSTRAP_PEERS);
+
+    for (old, current) in old.zip(current) {
+        assert_eq!(replace_one(old).as_deref(), Some(*current), "{old}");
+        assert_eq!(replace_one(current), None, "{current}");
+    }
+}
+
+#[test]
+fn only_the_version_3_seed_pin_is_migrated() {
+    let protocol_4_seed =
+        "a5f148b592404c5fcdc27f06919681c1dceddb274336abf5c91e70780471bc12@165.22.54.66:8234";
+    assert_eq!(replace_one(protocol_4_seed), None);
+}
+
+#[test]
+fn replace_retired_seed_node_id_keeps_the_written_address() {
+    let (retired, _) = RETIRED_MAINNET_DEFAULTS[0].split_once('@').unwrap();
+    let (current, _) = DEFAULT_MAINNET_ZAKURA_BOOTSTRAP_PEERS[0]
+        .split_once('@')
+        .unwrap();
+
+    assert_eq!(
+        replace_one(&format!("{retired}@192.0.2.7:9000")),
+        Some(format!("{current}@192.0.2.7:9000")),
+    );
+    assert_eq!(
+        replace_one(&format!("{}@192.0.2.7:9000", retired.to_uppercase())),
+        Some(format!("{current}@192.0.2.7:9000")),
+        "node IDs compare as values, not as text",
+    );
+
+    for untouched in [
+        format!("{}@192.0.2.7:9000", "ab".repeat(32)),
+        retired.to_string(),
+        "not-a-node-id@192.0.2.7:9000".to_string(),
+    ] {
+        assert_eq!(replace_one(&untouched), None, "{untouched}");
+    }
+}
+
+#[test]
+fn replace_retired_seed_node_ids_reports_each_replacement() {
+    let other = format!("{}@192.0.2.9:8234", "cd".repeat(32));
+    let mut zakura = ZakuraConfig {
+        bootstrap_peers: vec![
+            RETIRED_MAINNET_DEFAULTS[2].to_string(),
+            other.clone(),
+            RETIRED_TESTNET_DEFAULTS[1].to_string(),
+        ],
+        ..ZakuraConfig::default()
+    };
+
+    let replaced = zakura.replace_retired_seed_node_ids();
+
+    let expected = vec![
+        DEFAULT_MAINNET_ZAKURA_BOOTSTRAP_PEERS[2].to_string(),
+        other,
+        DEFAULT_TESTNET_ZAKURA_BOOTSTRAP_PEERS[1].to_string(),
+    ];
+    assert_eq!(zakura.bootstrap_peers, expected);
+    assert_eq!(
+        replaced,
+        vec![
+            (RETIRED_MAINNET_DEFAULTS[2].to_string(), expected[0].clone()),
+            (RETIRED_TESTNET_DEFAULTS[1].to_string(), expected[2].clone()),
+        ]
+    );
+    assert!(
+        zakura.replace_retired_seed_node_ids().is_empty(),
+        "a second pass finds nothing"
+    );
+}
+
+/// A generated config spells out the Mainnet defaults, possibly by their retired IDs. On
+/// Testnet that list still counts as the implicit default, so the node gets the Testnet
+/// seeds. On Mainnet it is kept as written, so the startup replacement reports it.
+#[test]
+fn retired_mainnet_defaults_follow_the_network() {
+    let peers = RETIRED_MAINNET_DEFAULTS
+        .iter()
+        .map(|entry| format!("'{entry}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let parse = |network: &str| -> Config {
+        toml::from_str(&format!(
+            "network = '{network}'\n[zakura]\nbootstrap_peers = [{peers}]"
+        ))
+        .expect("config with retired default seeds parses")
+    };
+
+    assert_eq!(
+        parse("Testnet").zakura.bootstrap_peers,
+        default_testnet_zakura_bootstrap_peers()
+    );
+    assert_eq!(
+        parse("Mainnet").zakura.bootstrap_peers,
+        RETIRED_MAINNET_DEFAULTS.map(String::from)
+    );
+}
+
+/// A list that already names a seed by its current ID keeps the seed's retired entry, so
+/// the two never join into one wider bootstrap dial.
+#[test]
+fn retired_entry_is_kept_when_the_current_id_is_listed() {
+    let (retired, _) = RETIRED_MAINNET_DEFAULTS[0].split_once('@').unwrap();
+    let (current, _) = DEFAULT_MAINNET_ZAKURA_BOOTSTRAP_PEERS[0]
+        .split_once('@')
+        .unwrap();
+    let other_seed = RETIRED_MAINNET_DEFAULTS[1];
+    let retired_entry = format!("{retired}@192.0.2.1:8234");
+    let current_entry = format!("{current}@192.0.2.2:8234");
+
+    assert_eq!(
+        retired_seed_replacements(&[&retired_entry, &current_entry, other_seed]),
+        vec![
+            None,
+            None,
+            Some(DEFAULT_MAINNET_ZAKURA_BOOTSTRAP_PEERS[1].to_string())
+        ],
+    );
 }

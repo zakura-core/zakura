@@ -74,7 +74,7 @@ pub(super) struct SequencedBody {
     /// The size estimate this body's request reserved at admission. `None` for
     /// a body admitted on its wire size with no request estimate.
     pub(super) admitted_estimate_bytes: Option<u64>,
-    pub(super) peer: ZakuraPeerId,
+    pub(super) supplier: BlockSupplier,
     pub(super) received_at: Instant,
     queue_accounting: SequencerInputAccounting,
 }
@@ -166,7 +166,7 @@ impl SequencedBody {
             body,
             bytes,
             admitted_estimate_bytes,
-            peer,
+            BlockSupplier { peer, conn_id: 0 },
             received_at,
             input_bytes,
             input_decoded_attributed_memory_bytes,
@@ -185,7 +185,7 @@ impl SequencedBody {
         body: BufferedBlockBody,
         bytes: u64,
         admitted_estimate_bytes: Option<u64>,
-        peer: ZakuraPeerId,
+        supplier: BlockSupplier,
         received_at: Instant,
         input_bytes: Arc<AtomicU64>,
         input_decoded_attributed_memory_bytes: Arc<AtomicU64>,
@@ -200,7 +200,7 @@ impl SequencedBody {
             body,
             bytes,
             admitted_estimate_bytes,
-            peer,
+            supplier,
             received_at,
             queue_accounting: SequencerInputAccounting::new(
                 input_bytes,
@@ -460,7 +460,11 @@ impl state::SequencerEvidence {
                 expected_version,
                 invalid,
             },
-            Self::Misbehavior { peer, reason } => BlockSyncAction::Misbehavior { peer, reason },
+            Self::Misbehavior { supplier, reason } => BlockSyncAction::Misbehavior {
+                peer: supplier.peer,
+                conn_id: Some(supplier.conn_id),
+                reason,
+            },
         }
     }
 }
@@ -500,10 +504,7 @@ impl SequencerPayloads {
             | BufferedBlockBody::DecodedWithRawFramePayload {
                 raw_frame_payload: raw,
                 ..
-            } => Some(
-                raw.len()
-                    .saturating_sub(super::wire::BLOCK_SYNC_MESSAGE_TYPE_BYTES),
-            ),
+            } => Some(raw.block_len()),
             BufferedBlockBody::Decoded { .. } => None,
         };
         let facts = BodyFacts {
@@ -554,10 +555,7 @@ impl SequencerPayloads {
             .get_mut(&id)
             .expect("policy names a retained payload");
         let newly_decoded_wire_bytes = match body {
-            BufferedBlockBody::RawFramePayload(raw) => Some(
-                raw.len()
-                    .saturating_sub(super::wire::BLOCK_SYNC_MESSAGE_TYPE_BYTES),
-            ),
+            BufferedBlockBody::RawFramePayload(raw) => Some(raw.block_len()),
             _ => None,
         };
         if let Some((refused, refused_admission, decoded_bytes)) = self.capacity_refused {
@@ -878,8 +876,24 @@ impl SequencerIO {
     /// whether the input needs the reactor's query and scheduling reaction.
     async fn handle_control_input(&mut self, input: SequencerControlInput) -> bool {
         let wall_now = self.retry_clock.now();
+        #[cfg(any(test, zakura_sim))]
+        let applied = match &input {
+            SequencerControlInput::BodyWorkEpochChanged {
+                authority,
+                frontiers,
+            } => Some(super::block_sync_observe::BlockEvent::EpochApplied {
+                epoch: authority.body_work_epoch,
+                verified_tip: frontiers.verified_block_tip,
+            }),
+            _ => None,
+        };
         let outputs = self.state.on_control_input(input, wall_now);
-        self.apply_control_outputs(outputs).await
+        let needs_reaction = self.apply_control_outputs(outputs).await;
+        #[cfg(any(test, zakura_sim))]
+        if let Some(event) = applied {
+            observe!(self.observer, event);
+        }
+        needs_reaction
     }
 
     /// Record one control transition's diagnostics and run its operations.
@@ -924,7 +938,7 @@ impl SequencerIO {
             body: facts,
             bytes: body.bytes,
             admitted_estimate_bytes: body.admitted_estimate_bytes,
-            peer: body.peer,
+            supplier: body.supplier,
         });
         self.payloads.apply(payload_changes);
         #[cfg(any(test, zakura_sim))]
@@ -1399,7 +1413,7 @@ fn send_reserved(
         .send(action);
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(zakura_sim)))]
 mod tests {
     mod commit_metrics;
     mod ownership;
@@ -1407,7 +1421,9 @@ mod tests {
     use zakura_chain::serialization::ZcashDeserializeInto;
     use zakura_test::vectors::BLOCK_MAINNET_1_BYTES;
 
-    use super::super::{reactor::BS_ACTION_CONTROL_RESERVE, tests::genesis_frontiers};
+    use super::super::{
+        reactor::BS_ACTION_CONTROL_RESERVE, tests::genesis_frontiers, wire::DecodedBlockPayload,
+    };
     use super::*;
 
     fn test_view() -> SequencerView {
@@ -1622,26 +1638,25 @@ mod tests {
         .with_retained_body_limit(limit)
     }
 
-    fn received_test_block() -> (Arc<block::Block>, Arc<[u8]>) {
-        use zakura_chain::serialization::ZcashSerialize;
+    fn received_test_block() -> (Arc<block::Block>, DecodedBlockPayload) {
         let block: Arc<block::Block> = Arc::new(
             zakura_test::vectors::BLOCK_MAINNET_982681_BYTES
                 .zcash_deserialize_into()
                 .unwrap(),
         );
-        let raw: Arc<[u8]> = block.zcash_serialize_to_vec().unwrap().into();
+        let raw = DecodedBlockPayload::of_block(&block);
         (block, raw)
     }
 
     /// Wire size of every body [`received_test_body`] builds.
     fn received_test_body_bytes() -> u64 {
-        u64::try_from(received_test_block().1.len()).unwrap()
+        u64::try_from(received_test_block().1.block_len()).unwrap()
     }
 
     // Use a real serialized block. Only the scheduling height is synthetic.
     fn received_test_body(task: &mut SequencerIO, height: u32, estimate: u64) -> SequencedBody {
         let (block, raw) = received_test_block();
-        let bytes = u64::try_from(raw.len()).unwrap();
+        let bytes = u64::try_from(raw.block_len()).unwrap();
         let height = block::Height(height);
         task.work.extend(
             super::test_work_scope(),
@@ -2145,6 +2160,7 @@ mod tests {
         for _ in 0..action_sender.max_capacity() {
             action_sender
                 .send(BlockSyncAction::Misbehavior {
+                    conn_id: None,
                     peer: ZakuraPeerId::new(vec![0xee; 32])
                         .expect("the filler peer ID has the required length"),
                     reason: BlockSyncMisbehavior::InvalidBlock,
@@ -2263,6 +2279,7 @@ mod tests {
 
         action_sender
             .send(BlockSyncAction::Misbehavior {
+                conn_id: None,
                 peer: ZakuraPeerId::new(vec![0xee; 32])
                     .expect("the filler peer ID has the required length"),
                 reason: BlockSyncMisbehavior::InvalidBlock,
@@ -2607,6 +2624,7 @@ mod tests {
                         Some(BlockSyncAction::Misbehavior {
                             peer,
                             reason: BlockSyncMisbehavior::BodyPayloadMismatch(actual),
+                            ..
                         }) if peer == ZakuraPeerId::new(vec![1; 32])
                             .expect("test peer ID is valid")
                             && actual == mismatch
@@ -2763,6 +2781,7 @@ mod tests {
             );
 
             let mut body = queued_test_body(input_bytes, input_decoded_bytes);
+            body.supplier.conn_id = 19;
             body.leave_queue();
             task.handle_accept_body(body);
             task.submit_pending_blocks().await;
@@ -2782,6 +2801,7 @@ mod tests {
             for _ in 0..2 {
                 actions
                     .try_send(BlockSyncAction::Misbehavior {
+                        conn_id: None,
                         peer: busy_peer.clone(),
                         reason: BlockSyncMisbehavior::StatusSpam,
                     })
@@ -2847,7 +2867,9 @@ mod tests {
                     actions_rx.recv().await,
                     Some(BlockSyncAction::Misbehavior {
                         peer,
+                        conn_id: Some(19),
                         reason: BlockSyncMisbehavior::BodyPayloadMismatch(actual),
+                        ..
                     }) if peer == ZakuraPeerId::new(vec![1; 32]).expect("test peer ID is valid")
                         && actual == mismatch
                 ));
@@ -2971,6 +2993,7 @@ mod tests {
                     Some(BlockSyncAction::Misbehavior {
                         peer,
                         reason: BlockSyncMisbehavior::ConsensusBodyInvalid(actual),
+                        ..
                     }) if peer == ZakuraPeerId::new(vec![1; 32]).expect("test peer ID is valid")
                         && actual == invalid
                 ));

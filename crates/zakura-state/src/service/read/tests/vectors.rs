@@ -1,6 +1,6 @@
 //! Fixed test vectors for the ReadStateService.
 
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 use zakura_node_services::block_memory::TransactionHandle;
 
 use tower::ServiceExt;
@@ -9,12 +9,12 @@ use zakura_chain::{
     block::{Block, Height},
     ironwood, orchard,
     parameters::{Network, Network::*},
-    serialization::ZcashDeserializeInto,
+    serialization::{ZcashDeserializeInto, ZcashSerialize},
     subtree::{
         NoteCommitmentSubtree, NoteCommitmentSubtreeData, NoteCommitmentSubtreeIndex,
         TRACKED_SUBTREE_HEIGHT,
     },
-    transaction,
+    transaction, transparent,
     value_balance::ValueBalance,
 };
 use zakura_header_chain::Frontier;
@@ -49,7 +49,7 @@ use crate::{
     },
     tests::FakeChainHelper,
     Config, HistoricalSubtreeUnavailable, HistoricalSubtreeUnavailableReason, ReadRequest,
-    ReadResponse,
+    ReadResponse, TransactionLocation,
 };
 
 /// Test that ReadStateService responds correctly when empty.
@@ -91,6 +91,21 @@ async fn populated_read_state_responds_correctly() -> Result<()> {
     let empty_cases = Transcript::from(empty_state_test_cases());
     empty_cases.check(read_state.clone()).await?;
 
+    // Every indexed transaction is mined, and an unknown ID is not.
+    // Spec: transactions in the genesis block are ignored.
+    let mined: HashSet<transaction::Hash> = blocks
+        .iter()
+        .skip(1)
+        .flat_map(|block| block.transactions.iter().map(|tx| tx.hash()))
+        .collect();
+    let mut requested = mined.clone();
+    requested.insert(transaction::Hash([0xff; 32]));
+    let transcript = Transcript::from(vec![(
+        ReadRequest::MinedTransactionIds(requested),
+        Ok(ReadResponse::MinedTransactionIds(mined)),
+    )]);
+    transcript.check(read_state.clone()).await?;
+
     for block in blocks {
         let block_cases = vec![
             (
@@ -106,9 +121,37 @@ async fn populated_read_state_responds_correctly() -> Result<()> {
         let block_cases = Transcript::from(block_cases);
         block_cases.check(read_state.clone()).await?;
 
+        // The raw read returns exactly the block's consensus serialization.
+        let serialized = block.zcash_serialize_to_vec()?;
+        for hash_or_height in [block.hash().into(), block.coinbase_height().unwrap().into()] {
+            match read_state
+                .clone()
+                .oneshot(ReadRequest::RawBlock(hash_or_height))
+                .await
+                .expect("raw block read succeeds")
+            {
+                ReadResponse::RawBlock(Some(raw)) => assert_eq!(*raw, serialized),
+                response => panic!("unexpected raw block response: {response:?}"),
+            }
+        }
+
         // Spec: transactions in the genesis block are ignored.
         if block.coinbase_height().unwrap().0 == 0 {
             continue;
+        }
+
+        for transaction in &block.transactions {
+            match read_state
+                .clone()
+                .oneshot(ReadRequest::AnyChainRawTransaction(transaction.hash()))
+                .await
+                .expect("raw transaction read succeeds")
+            {
+                ReadResponse::RawTransaction(Some(raw)) => {
+                    assert_eq!(*raw, transaction.zcash_serialize_to_vec()?)
+                }
+                response => panic!("unexpected raw transaction response: {response:?}"),
+            }
         }
 
         for transaction in &block.transactions {
@@ -459,6 +502,18 @@ fn empty_state_test_cases() -> Vec<(ReadRequest, Result<ReadResponse, ExpectedTr
             ReadRequest::Block(block.coinbase_height().unwrap().into()),
             Ok(ReadResponse::Block(None)),
         ),
+        (
+            ReadRequest::RawBlock(block.hash().into()),
+            Ok(ReadResponse::RawBlock(None)),
+        ),
+        (
+            ReadRequest::RawBlock(block.coinbase_height().unwrap().into()),
+            Ok(ReadResponse::RawBlock(None)),
+        ),
+        (
+            ReadRequest::AnyChainRawTransaction(transaction::Hash([0; 32])),
+            Ok(ReadResponse::RawTransaction(None)),
+        ),
     ]
 }
 
@@ -738,6 +793,85 @@ async fn any_chain_block_finds_side_chain_blocks() -> Result<()> {
         "block should find best chain block by hash"
     );
     assert_eq!(found.unwrap().hash(), best_hash);
+
+    // Mined transaction IDs come from the best chain's index only.
+    use crate::service::read::block::mined_transaction_ids;
+
+    let best_txid = best_chain_block.transactions[0].hash();
+    let unknown_txid = transaction::Hash([0xff; 32]);
+    let mined = mined_transaction_ids(
+        non_finalized_state.best_chain(),
+        &finalized_state.db,
+        &[best_txid, unknown_txid].into(),
+    );
+    assert_eq!(mined, [best_txid].into());
+
+    let side_only: HashSet<_> = side_chain_block
+        .transactions
+        .iter()
+        .map(|tx| tx.hash())
+        .filter(|hash| {
+            !non_finalized_state
+                .best_chain()
+                .unwrap()
+                .contains_transaction(hash)
+        })
+        .collect();
+    assert!(
+        mined_transaction_ids(
+            non_finalized_state.best_chain(),
+            &finalized_state.db,
+            &side_only,
+        )
+        .is_empty(),
+        "side chain transactions are not mined in the best chain"
+    );
+
+    // Raw reads serialize non-finalized blocks and transactions from memory.
+    use crate::service::read::block::{any_raw_transaction, raw_block};
+
+    let raw = raw_block(
+        non_finalized_state.best_chain(),
+        &finalized_state.db,
+        best_hash.into(),
+    )?
+    .expect("raw_block should find the best chain block by hash");
+    assert_eq!(*raw, best_chain_block.zcash_serialize_to_vec()?);
+
+    assert!(
+        raw_block(
+            non_finalized_state.best_chain(),
+            &finalized_state.db,
+            side_hash.into(),
+        )?
+        .is_none(),
+        "raw_block should NOT find the side chain block by hash"
+    );
+
+    // `any_transaction` returns each in-memory transaction with its bytes.
+    let (any_tx, raw) = crate::service::read::block::any_transaction(
+        non_finalized_state.chain_iter(),
+        &finalized_state.db,
+        best_chain_block.transactions[0].hash(),
+    )?
+    .expect("any_transaction should find the best chain transaction");
+    let tx: TransactionHandle = any_tx.into();
+    assert_eq!(*tx, *best_chain_block.transactions[0]);
+    assert_eq!(
+        *raw,
+        best_chain_block.transactions[0].zcash_serialize_to_vec()?
+    );
+
+    for block in [&best_chain_block, &side_chain_block] {
+        let transaction = &block.transactions[0];
+        let raw = any_raw_transaction(
+            non_finalized_state.chain_iter(),
+            &finalized_state.db,
+            transaction.hash(),
+        )?
+        .expect("any_raw_transaction should find transactions in every chain");
+        assert_eq!(*raw, transaction.zcash_serialize_to_vec()?);
+    }
 
     Ok(())
 }
@@ -2202,4 +2336,95 @@ async fn block_sizes_by_hash_report_committed_sizes_and_none_for_unknown_hashes(
         "size queries above the header range cap are rejected"
     );
     Ok(())
+}
+
+/// A UTXO read from the finalized state gets its transaction ID from the finalized state, even
+/// when the query still holds a chain whose block at that height lost to the finalized block.
+#[test]
+fn address_utxo_transaction_ids_ignore_a_stale_chain_at_finalized_heights() {
+    use crate::{service::read::address_utxos, CheckpointVerifiedBlock};
+
+    let _init_guard = zakura_test::init();
+
+    let network = Mainnet;
+    let genesis: Arc<Block> = zakura_test::vectors::BLOCK_MAINNET_GENESIS_BYTES
+        .zcash_deserialize_into()
+        .expect("the genesis block vector deserializes");
+    let finalized_block: Arc<Block> = zakura_test::vectors::BLOCK_MAINNET_1_BYTES
+        .zcash_deserialize_into()
+        .expect("the block 1 vector deserializes");
+
+    // The non-finalized chain only accepts transaction versions from after the mandatory
+    // checkpoint, so the competing block at height 1 takes its coinbase from a later block.
+    let mut stale_block: Arc<Block> = zakura_test::vectors::BLOCK_MAINNET_434873_BYTES
+        .zcash_deserialize_into()
+        .expect("the historical block vector deserializes");
+    let stale_transactions = &mut Arc::make_mut(&mut stale_block).transactions;
+    stale_transactions.truncate(1);
+    match &mut Arc::make_mut(&mut stale_transactions[0]).inputs_mut()[0] {
+        transparent::Input::Coinbase { height, .. } => *height = Height(1),
+        transparent::Input::PrevOut { .. } => panic!("the first transaction is a coinbase"),
+    }
+
+    let mut finalized_state = FinalizedState::new(&Config::ephemeral(), &network)
+        .expect("opening an ephemeral database should succeed");
+    for block in [&genesis, &finalized_block] {
+        finalized_state
+            .commit_finalized_direct(
+                CheckpointVerifiedBlock::from(block.clone()).into(),
+                None,
+                None,
+                "stale chain test",
+            )
+            .expect("the block vectors are a valid chain");
+    }
+
+    // The chain the query cloned before a competing block was finalized at its only height.
+    let stale_chain = Chain::new(
+        &network,
+        Height(0),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        ValueBalance::fake_populated_pool(),
+    )
+    .push(stale_block.clone().prepare().test_with_zero_spent_utxos())
+    .expect("the fake block is a valid chain update");
+
+    let location = TransactionLocation::from_usize(Height(1), 0);
+    let finalized_hash = finalized_block.transactions[0].hash();
+    let stale_hash = stale_block.transactions[0].hash();
+    assert_ne!(finalized_hash, stale_hash);
+    assert_eq!(
+        stale_chain.transaction_hash_by_loc(location),
+        Some(stale_hash)
+    );
+
+    let addresses: HashSet<_> = finalized_block.transactions[0]
+        .outputs()
+        .iter()
+        .filter_map(|output| output.address(&network))
+        .collect();
+    assert!(!addresses.is_empty());
+
+    let utxos = address_utxos(
+        &network,
+        Some(Arc::new(stale_chain)),
+        &finalized_state.db,
+        addresses,
+    )
+    .expect("the transparent indexes are available");
+
+    let transaction_ids: Vec<_> = utxos
+        .utxos()
+        .map(|(_address, hash, output_location, _output)| {
+            (output_location.transaction_location(), *hash)
+        })
+        .collect();
+    assert!(!transaction_ids.is_empty());
+    assert!(transaction_ids
+        .iter()
+        .all(|transaction_id| *transaction_id == (location, finalized_hash)));
 }

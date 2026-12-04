@@ -3,7 +3,6 @@
 //! Exchange `e` asks for wanted service `x{e}`. Its `Peers` answer carries one
 //! record with sequence `e`, and its `Services` answer expires at `e`.
 
-use zakura_chain::primitives::ed25519::Signature;
 use zakura_quic::NodeSecretKey;
 
 use super::{
@@ -40,7 +39,7 @@ fn record(exchange: u32) -> ZakuraNodeRecord {
     // The codec does not verify signatures.
     ZakuraNodeRecord {
         body: ZakuraNodeRecordBody {
-            node_id: NodeSecretKey::from_bytes(&[4; 32]).public(),
+            keys: NodeSecretKey::from_bytes(&[4; 32]).key_list().clone(),
             direct_addrs: Vec::new(),
             services: Vec::new(),
             zakura_protocol_min: 1,
@@ -51,7 +50,7 @@ fn record(exchange: u32) -> ZakuraNodeRecord {
             expires_at_unix_secs: 0,
             extensions: Vec::new(),
         },
-        signature: Signature::from([0xab; 64]),
+        signature: [0xab; 64],
     }
 }
 
@@ -82,7 +81,7 @@ impl StreamConformance for DiscoveryConformance {
                 wanted_services: wanted(exchange),
             }),
             MSG_DISCOVERY_SERVICES => DiscoveryMessage::Services(Services {
-                node_id: record(exchange).body.node_id,
+                node_id: record(exchange).body.node_id(),
                 expires_at_unix_secs: u64::from(exchange),
                 summaries: Vec::new(),
             }),

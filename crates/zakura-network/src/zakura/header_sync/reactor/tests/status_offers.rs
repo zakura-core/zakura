@@ -394,11 +394,9 @@ fn status_held_back_at_capacity_is_staged_when_a_slot_frees() {
                 status: status_for(&snapshot, target),
             };
             assert_eq!(
-                reactor.peer_work_queue.stage(
-                    peer.clone(),
-                    staged,
-                    PeerWorkPriority::HigherComparableWork
-                ),
+                reactor
+                    .peer_work_queue
+                    .stage(peer.clone(), staged, PeerWorkPriority::Normal),
                 QueueWorkResult::NeedsLocator
             );
             peer
@@ -607,6 +605,140 @@ fn headroom_counts_pending_locator_reads_at_their_negotiated_size() {
         "two pending one-header reads use all remaining headroom"
     );
     assert!(!reactor.state.peers[&third].status_spent);
+}
+
+/// Records every event it's handed.
+#[derive(Debug, Default)]
+struct Recorded(std::sync::Mutex<Vec<observe::ReactorEvent>>);
+
+impl observe::HeaderSyncObserver for Recorded {
+    fn observe(&self, event: observe::ReactorEvent) {
+        self.0
+            .lock()
+            .expect("no test panics holding it")
+            .push(event);
+    }
+}
+
+impl Recorded {
+    /// The `EventTaken` events recorded so far.
+    fn taken(&self) -> Vec<observe::ReactorEvent> {
+        self.0
+            .lock()
+            .expect("no test panics holding it")
+            .iter()
+            .filter(|event| matches!(event, observe::ReactorEvent::EventTaken { .. }))
+            .cloned()
+            .collect()
+    }
+
+    /// The `HeadroomWait` and `CachedPassDeferred` events recorded so far.
+    fn waits(&self) -> Vec<observe::ReactorEvent> {
+        self.0
+            .lock()
+            .expect("no test panics holding it")
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    observe::ReactorEvent::HeadroomWait { .. }
+                        | observe::ReactorEvent::CachedPassDeferred { .. }
+                )
+            })
+            .cloned()
+            .collect()
+    }
+}
+
+/// An offer held back with no header room left reports a `HeadroomWait`
+/// for its peer, session and target.
+#[test]
+fn a_held_back_offer_reports_its_headroom_wait() {
+    let (mut reactor, mut actions, snapshot) = offers_reactor();
+    let recorder = Arc::new(Recorded::default());
+    reactor.startup.observer.0 = Some(recorder.clone());
+    let (owner, _owner_outbound) = connect(&mut reactor, 0x71);
+    seed_applying_request(&mut reactor, &snapshot, owner.clone(), 0);
+    reactor
+        .peer_work_queue
+        .set_capacity_for_test(&owner, 4000, 0);
+    let (waiting, _outbound) = connect(&mut reactor, 0x72);
+    let target = block::Hash([0x42; 32]);
+    let status = status_for(&snapshot, target);
+    let height = status.selected_tip_height;
+    reactor.handle_status(waiting.clone(), 0, status);
+    assert!(actions.try_recv().is_err(), "no room, so no locator read");
+    assert_eq!(
+        recorder.waits(),
+        [observe::ReactorEvent::HeadroomWait {
+            peer: waiting,
+            session_id: 0,
+            target_tip_hash: target,
+            target_height: height,
+        }]
+    );
+}
+
+/// A locator that finds no room to reserve reports a `HeadroomWait`.
+#[test]
+fn a_locator_with_no_room_reports_its_headroom_wait() {
+    let (mut reactor, mut actions, mut snapshot) = offers_reactor();
+    let recorder = Arc::new(Recorded::default());
+    reactor.startup.observer.0 = Some(recorder.clone());
+    reactor.startup.committed_snapshots = None;
+    snapshot.frontiers.header_best = zakura_header_chain::Frontier::new(
+        block::Height(INTEGRATED_HEADER_BODY_WINDOW_V1 - 401),
+        block::Hash([0x40; 32]),
+    );
+    reactor.observe_latest_committed_snapshot(snapshot.clone());
+    let (owner, _owner_outbound) = connect(&mut reactor, 0x71);
+    seed_applying_request(&mut reactor, &snapshot, owner.clone(), 0);
+    let (waiting, _outbound) = connect(&mut reactor, 0x72);
+    let target = block::Hash([0x42; 32]);
+    let mut status = status_for(&snapshot, target);
+    status.selected_tip_height = block::Height(INTEGRATED_HEADER_BODY_WINDOW_V1 + 1);
+    reactor.handle_status(waiting.clone(), 0, status);
+    let scope = expect_locator_query(&mut actions, &waiting, target);
+    reactor
+        .peer_work_queue
+        .set_capacity_for_test(&owner, 151, 250);
+    complete_locator(&mut reactor, &snapshot, &waiting, scope, target, true);
+    assert_eq!(
+        recorder.waits(),
+        [observe::ReactorEvent::HeadroomWait {
+            peer: waiting,
+            session_id: 0,
+            target_tip_hash: target,
+            target_height: block::Height(INTEGRATED_HEADER_BODY_WINDOW_V1 + 1),
+        }]
+    );
+}
+
+/// A wanted cached-offer pass the pass budget refuses reports
+/// `CachedPassDeferred` with the time left to the budget's next refill, a
+/// whole interval just after a refill and less once part of it has passed.
+#[tokio::test(start_paused = true)]
+async fn a_refused_cached_pass_reports_its_refill() {
+    let (mut reactor, _actions, _snapshot) = offers_reactor();
+    let recorder = Arc::new(Recorded::default());
+    reactor.startup.observer.0 = Some(recorder.clone());
+    reactor.state.cached_pass_budget.passes = 0;
+    reactor.state.cached_pass_budget.refilled_at = Instant::now();
+    reactor.schedule_cached_statuses();
+    let elapsed = state::CACHED_PASS_REFILL / 4;
+    time::advance(elapsed).await;
+    reactor.schedule_cached_statuses();
+    assert_eq!(
+        recorder.waits(),
+        [
+            observe::ReactorEvent::CachedPassDeferred {
+                refill_in: state::CACHED_PASS_REFILL,
+            },
+            observe::ReactorEvent::CachedPassDeferred {
+                refill_in: state::CACHED_PASS_REFILL - elapsed,
+            },
+        ]
+    );
 }
 
 #[test]
@@ -1015,7 +1147,7 @@ impl port::Port for DelayedLocatorPort {
         &self,
         _: port::AcquirePath,
     ) -> port::HeaderChainFuture<'_, Result<port::AcquirePathReply, port::PortError>> {
-        Box::pin(async { Ok(port::AcquirePathReply::TargetNotRetained) })
+        Box::pin(async { Ok(port::AcquirePathReply::TargetNotRetained { walked: 0 }) })
     }
     fn read_header_path(
         &self,
@@ -1611,6 +1743,360 @@ async fn a_slow_pass_earns_no_refill_while_it_runs() {
     assert!(budget.try_take(end + CACHED_PASS_REFILL));
 }
 
+/// The run loop reports each event it takes, from which queue, where in the
+/// turn, and how many are left. Three queued `Status` events go: the first
+/// at the turn's start with two left, so the queue is ready for the turn's
+/// `select!`, which takes the second with one left, and the next turn's
+/// start takes the last.
+#[tokio::test]
+async fn the_run_loop_reports_each_event_it_takes() {
+    let shutdown = CancellationToken::new();
+    let mut startup = startup(shutdown.clone());
+    let snapshot = committed_snapshot(zakura_header_chain::Frontier::new(
+        startup.anchor.0,
+        startup.anchor.1,
+    ));
+    let (_snapshots, snapshots_rx) = watch::channel(Some(snapshot.clone()));
+    startup.committed_snapshots = Some(snapshots_rx);
+    let (handle, _actions, mut reactor) =
+        build_header_sync_reactor(startup).expect("the reactor builds");
+    let recorder = Arc::new(Recorded::default());
+    reactor.startup.observer.0 = Some(recorder.clone());
+    let (peer, _outbound) = connect(&mut reactor, 1);
+    for byte in 1..=3 {
+        handle
+            .try_send(Event::Status {
+                peer: peer.clone(),
+                session_id: 0,
+                status: status_for(&snapshot, block::Hash([byte; 32])),
+            })
+            .expect("the events queue has room");
+    }
+    let task = tokio::spawn(reactor.run());
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    shutdown.cancel();
+    task.await
+        .expect("the reactor stops through normal shutdown");
+    let taken = |point, queued| observe::ReactorEvent::EventTaken {
+        queue: observe::EventQueue::Wire,
+        point,
+        queued,
+    };
+    assert_eq!(
+        recorder.taken(),
+        [
+            taken(observe::TakePoint::TurnStart, 2),
+            taken(observe::TakePoint::Select, 1),
+            taken(observe::TakePoint::TurnStart, 0),
+        ]
+    );
+}
+
+/// Runs a reactor whose committed watch starts at a snapshot, and publishes
+/// the next state version on it before the run loop starts if `early`, or
+/// once the loop waits in its `select!` otherwise. Returns the
+/// `WatchObserved` events it reported and the new version.
+async fn watch_reads(
+    early: bool,
+) -> (
+    Vec<observe::ReactorEvent>,
+    zakura_header_chain::StateVersion,
+) {
+    let shutdown = CancellationToken::new();
+    let mut startup = startup(shutdown.clone());
+    let snapshot = committed_snapshot(zakura_header_chain::Frontier::new(
+        startup.anchor.0,
+        startup.anchor.1,
+    ));
+    let (snapshots, snapshots_rx) = watch::channel(Some(snapshot.clone()));
+    startup.committed_snapshots = Some(snapshots_rx);
+    let (_handle, _actions, mut reactor) =
+        build_header_sync_reactor(startup).expect("the reactor builds");
+    let recorder = Arc::new(Recorded::default());
+    reactor.startup.observer.0 = Some(recorder.clone());
+    let mut next = snapshot;
+    next.state_version = next.state_version.checked_next().unwrap();
+    if early {
+        snapshots.send_replace(Some(next.clone()));
+    }
+    let task = tokio::spawn(reactor.run());
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    if !early {
+        snapshots.send_replace(Some(next.clone()));
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+    }
+    shutdown.cancel();
+    task.await
+        .expect("the reactor stops through normal shutdown");
+    let reads = recorder
+        .0
+        .lock()
+        .expect("no test panics holding it")
+        .iter()
+        .filter(|event| matches!(event, observe::ReactorEvent::WatchObserved { .. }))
+        .cloned()
+        .collect();
+    (reads, next.state_version)
+}
+
+/// A snapshot published before the run loop starts is read by the first
+/// turn's watch check, which reports it once.
+#[tokio::test]
+async fn the_turn_start_watch_check_reports_its_read() {
+    let (reads, version) = watch_reads(true).await;
+    assert_eq!(
+        reads,
+        [observe::ReactorEvent::WatchObserved {
+            state_version: version
+        }]
+    );
+}
+
+/// A snapshot published while the run loop waits in its `select!` is read
+/// by the committed watch's arm, which reports it once.
+#[tokio::test]
+async fn the_select_watch_arm_reports_its_read() {
+    let (reads, version) = watch_reads(false).await;
+    assert_eq!(
+        reads,
+        [observe::ReactorEvent::WatchObserved {
+            state_version: version
+        }]
+    );
+}
+
+/// One step of a flooded run, in the order the run loop took it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FloodStep {
+    /// The loop took a wire event. `budget_spent` says the task's Tokio
+    /// cooperative budget was used up once it had.
+    Taken { budget_spent: bool },
+    /// The test changed the watch.
+    Published,
+    /// The loop started handling a watch read.
+    Read,
+}
+
+/// The watch a flooded run changes.
+#[derive(Clone, Copy, Debug)]
+enum FloodedWatch {
+    CommittedSnapshots,
+    VctRootRepairs,
+}
+
+/// Keeps the wire queue full from inside the run loop, and changes a watch
+/// at the first wire take of about half the turns, until `left` runs out.
+/// Running inside the loop's own task lets it see that task's cooperative
+/// budget.
+///
+/// Which turns change the watch decides where in a turn the budget runs out.
+/// A turn spends one unit on its `select!` take, and without the fix one
+/// more when its probe reads a change. A fixed pattern can keep the budget
+/// running out at the same point: changing the watch every turn spends two
+/// units a turn, so Tokio's even budget always runs out on the read itself.
+/// A hashed bit per turn (Fibonacci hashing) makes it run out at every
+/// point, with or without the fix.
+struct FloodPublisher {
+    steps: std::sync::Mutex<Vec<FloodStep>>,
+    turns: std::sync::atomic::AtomicU64,
+    left: std::sync::atomic::AtomicUsize,
+    refill: Box<dyn Fn() + Send + Sync>,
+    publish: Box<dyn Fn() + Send + Sync>,
+}
+
+impl std::fmt::Debug for FloodPublisher {
+    /// Names the publisher, since its closures have no `Debug`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FloodPublisher")
+    }
+}
+
+impl observe::HeaderSyncObserver for FloodPublisher {
+    /// Records wire takes and watch reads. While publications are left, it
+    /// replaces each taken event, and changes the watch at a turn's first
+    /// take when the turn's hashed bit is clear.
+    fn observe(&self, event: observe::ReactorEvent) {
+        use std::sync::atomic::Ordering;
+        let mut steps = self.steps.lock().expect("no test panics holding it");
+        match event {
+            observe::ReactorEvent::EventTaken {
+                queue: observe::EventQueue::Wire,
+                point,
+                ..
+            } => {
+                steps.push(FloodStep::Taken {
+                    budget_spent: !zakura_rt::task::coop::has_budget_remaining(),
+                });
+                if self.left.load(Ordering::Relaxed) == 0 {
+                    return;
+                }
+                (self.refill)();
+                if point != observe::TakePoint::TurnStart {
+                    return;
+                }
+                let turn = self.turns.fetch_add(1, Ordering::Relaxed);
+                if (turn.wrapping_mul(2_654_435_761) >> 16) & 1 == 0 {
+                    self.left.fetch_sub(1, Ordering::Relaxed);
+                    (self.publish)();
+                    steps.push(FloodStep::Published);
+                }
+            }
+            observe::ReactorEvent::CauseSet {
+                cause: observe::ReactorCause::Watch,
+            } => steps.push(FloodStep::Read),
+            _ => {}
+        }
+    }
+}
+
+/// Runs a reactor on the test's Tokio runtime with its wire queue kept full
+/// until [`FloodPublisher`] has changed `watched` `publications` times and
+/// the loop has read the last change, and returns the steps in order.
+async fn flooded_watch_steps(watched: FloodedWatch, publications: usize) -> Vec<FloodStep> {
+    let shutdown = CancellationToken::new();
+    let mut startup = startup(shutdown.clone());
+    let snapshot = committed_snapshot(zakura_header_chain::Frontier::new(
+        startup.anchor.0,
+        startup.anchor.1,
+    ));
+    let (snapshots, snapshots_rx) = watch::channel(Some(snapshot.clone()));
+    let (repairs, repairs_rx) = watch::channel(Default::default());
+    startup.committed_snapshots = Some(snapshots_rx);
+    startup.vct_root_repairs = Some(repairs_rx);
+    let (handle, _actions, mut reactor) =
+        build_header_sync_reactor(startup).expect("the reactor builds");
+    let (peer, _outbound) = connect(&mut reactor, 1);
+    let status = status_for(&snapshot, block::Hash([1; 32]));
+    let message = move || Event::Status {
+        peer: peer.clone(),
+        session_id: 0,
+        status: status.clone(),
+    };
+    while handle.try_send(message()).is_ok() {}
+    let refill = Box::new(move || {
+        let _ = handle.try_send(message());
+    });
+    let publish: Box<dyn Fn() + Send + Sync> = match watched {
+        FloodedWatch::CommittedSnapshots => Box::new(move || {
+            snapshots.send_modify(|snapshot| {
+                let snapshot = snapshot.as_mut().expect("the test publishes a snapshot");
+                snapshot.state_version = snapshot.state_version.checked_next().unwrap();
+            });
+        }),
+        FloodedWatch::VctRootRepairs => {
+            Box::new(move || repairs.send_modify(|status| status.generation += 1))
+        }
+    };
+    let publisher = Arc::new(FloodPublisher {
+        steps: Default::default(),
+        turns: Default::default(),
+        left: publications.into(),
+        refill,
+        publish,
+    });
+    reactor.startup.observer.0 = Some(publisher.clone());
+    let task = tokio::spawn(reactor.run());
+    for _ in 0..100_000 {
+        if publisher.left.load(std::sync::atomic::Ordering::Relaxed) == 0
+            && every_change_read(&publisher.steps.lock().expect("no test panics holding it"))
+        {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    shutdown.cancel();
+    task.await
+        .expect("the reactor stops through normal shutdown");
+    let steps = publisher
+        .steps
+        .lock()
+        .expect("no test panics holding it")
+        .clone();
+    assert_eq!(
+        steps
+            .iter()
+            .filter(|step| **step == FloodStep::Published)
+            .count(),
+        publications,
+        "every publication ran before shutdown"
+    );
+    assert!(every_change_read(&steps), "the last change was read");
+    assert!(
+        spent_with_a_change_unread(&steps),
+        "the flood used up the loop's cooperative budget with a change unread"
+    );
+    steps
+}
+
+/// Whether a watch read follows the last watch change.
+fn every_change_read(steps: &[FloodStep]) -> bool {
+    steps
+        .iter()
+        .rev()
+        .find(|step| matches!(step, FloodStep::Published | FloodStep::Read))
+        .is_none_or(|step| *step == FloodStep::Read)
+}
+
+/// Whether the budget ran out on a wire take that came after some watch
+/// change and before its read, which is when a budgeted probe would miss it.
+fn spent_with_a_change_unread(steps: &[FloodStep]) -> bool {
+    let mut unread = false;
+    steps.iter().any(|step| {
+        match step {
+            FloodStep::Published => unread = true,
+            FloodStep::Read => unread = false,
+            FloodStep::Taken { budget_spent } => return unread && *budget_spent,
+        }
+        false
+    })
+}
+
+/// The most wire events the loop took after any watch change and before its
+/// next watch read.
+fn most_taken_before_a_read(steps: &[FloodStep]) -> usize {
+    steps
+        .iter()
+        .enumerate()
+        .filter(|(_, step)| **step == FloodStep::Published)
+        .map(|(at, _)| {
+            steps[at + 1..]
+                .iter()
+                .take_while(|step| **step != FloodStep::Read)
+                .filter(|step| matches!(step, FloodStep::Taken { .. }))
+                .count()
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// A flooded wire queue spends the run loop's Tokio cooperative budget, and
+/// a spent budget makes a watch's `changed` report pending. The loop must
+/// still read a committed snapshot within two wire events of its change,
+/// as each turn's start checks the watch, takes one event, and its
+/// `select!` takes one more. The simulator polls with no Tokio budget, so
+/// only these native tests guard the turn start's budget-free probes.
+#[tokio::test]
+async fn a_spent_budget_hides_no_snapshot() {
+    let steps = flooded_watch_steps(FloodedWatch::CommittedSnapshots, 1_000).await;
+    let most = most_taken_before_a_read(&steps);
+    assert!(most <= 2, "a change waited through {most} wire events");
+}
+
+/// The same bound for the VCT root repair watch, which the turn start also
+/// checks.
+#[tokio::test]
+async fn a_spent_budget_hides_no_repair_status() {
+    let steps = flooded_watch_steps(FloodedWatch::VctRootRepairs, 1_000).await;
+    let most = most_taken_before_a_read(&steps);
+    assert!(most <= 2, "a change waited through {most} wire events");
+}
+
 /// A continuously ready Status queue cannot hide the snapshot that releases a resource stall.
 #[tokio::test]
 async fn saturated_status_queue_observes_snapshot_and_resumes_discovery() {
@@ -1996,7 +2482,10 @@ async fn production_ingress_status_flood_observes_snapshots() -> Result<(), crat
         outbound.push(other);
     }
     let mut peers = Vec::new();
+    let handshake_refill = crate::zakura::transport::node_handshake_cadence().refill_interval;
     for index in 0..64_u64 {
+        // Wait for an inbound handshake token before dialing the next loopback peer.
+        tokio::time::sleep(handshake_refill).await;
         peers.push(Arc::new(
             HostilePeer::connect_native_with_capabilities(
                 &node,
@@ -2094,4 +2583,715 @@ async fn production_ingress_status_flood_observes_snapshots() -> Result<(), crat
         other.shutdown().await;
     }
     Ok(())
+}
+
+/// Counts the wire events the run loop takes, and notes the count when the
+/// ready peer's `Status` turns out handled: its locator query is on the
+/// action queue by the next take.
+#[derive(Debug)]
+struct ReadyServed {
+    ready: ZakuraPeerId,
+    actions: std::sync::Mutex<mpsc::Receiver<HeaderPortOperation>>,
+    /// Wire events taken so far, and the take that showed the ready peer's
+    /// query, if any.
+    taken: std::sync::Mutex<(usize, Option<usize>)>,
+}
+
+impl observe::HeaderSyncObserver for ReadyServed {
+    fn observe(&self, event: observe::ReactorEvent) {
+        if !matches!(
+            event,
+            observe::ReactorEvent::EventTaken {
+                queue: observe::EventQueue::Wire,
+                ..
+            }
+        ) {
+            return;
+        }
+        let mut taken = self.taken.lock().expect("no test panics holding it");
+        let mut actions = self.actions.lock().expect("no test panics holding it");
+        while let Ok(action) = actions.try_recv() {
+            if matches!(
+                &action,
+                HeaderPortOperation::QueryHeaderLocator { peer, .. } if *peer == self.ready
+            ) && taken.1.is_none()
+            {
+                // The take that handled the ready peer's event was the last one.
+                taken.1 = Some(taken.0);
+            }
+        }
+        taken.0 += 1;
+    }
+}
+
+/// hsync-29 `ready-peer-served`: each peer routine awaits one send at a time
+/// on the reactor's event queue, which grants queue slots to waiting senders
+/// in FIFO order. So a ready peer's routine gets its slot within the queue's
+/// capacity plus one take per other peer and per worker completion. It
+/// pushes its event only when the scheduler next polls it, and until then
+/// other routines can fill the slots the reactor frees: a scheduler term R.
+/// On this single-threaded runtime R stays within one capacity, so at most
+/// two capacities plus one event per other peer go first. Seven peers flood
+/// the queue, and the ready peer sends one `Status` once they wait on it.
+/// Nothing in this reactor sends worker completions on the queue, so the
+/// worker term is zero.
+#[tokio::test]
+async fn a_ready_peer_waits_behind_at_most_two_queues_and_one_event_per_peer() {
+    const FLOODERS: u8 = 7;
+    let shutdown = CancellationToken::new();
+    let mut startup = startup(shutdown.clone());
+    let snapshot = committed_snapshot(zakura_header_chain::Frontier::new(
+        startup.anchor.0,
+        startup.anchor.1,
+    ));
+    let (_snapshots, snapshots_rx) = watch::channel(Some(snapshot.clone()));
+    startup.committed_snapshots = Some(snapshots_rx);
+    let (handle, actions, mut reactor) =
+        build_header_sync_reactor(startup).expect("the reactor builds");
+    let capacity = handle.events.max_capacity();
+    let (ready, _outbound) = connect(&mut reactor, 1);
+    let recorder = Arc::new(ReadyServed {
+        ready: ready.clone(),
+        actions: std::sync::Mutex::new(actions),
+        taken: std::sync::Mutex::new((0, None)),
+    });
+    reactor.startup.observer.0 = Some(recorder.clone());
+
+    let flooders: Vec<_> = (0..FLOODERS)
+        .map(|index| {
+            let handle = handle.clone();
+            let byte = 0x80 + index;
+            let peer = ZakuraPeerId::new(vec![byte; 32]).expect("the test peer ID is valid");
+            let status = status_for(&snapshot, block::Hash([byte; 32]));
+            tokio::spawn(async move {
+                loop {
+                    let event = Event::Status {
+                        peer: peer.clone(),
+                        session_id: 0,
+                        status: status.clone(),
+                    };
+                    if handle.send(event).await.is_err() {
+                        break;
+                    }
+                }
+            })
+        })
+        .collect();
+    // The flooders fill the queue, and then each waits on it.
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(handle.events.capacity(), 0, "the flooders fill the queue");
+    let ready_send = tokio::spawn({
+        let handle = handle.clone();
+        let status = status_for(&snapshot, block::Hash([0x42; 32]));
+        async move {
+            handle
+                .send(Event::Status {
+                    peer: ready,
+                    session_id: 0,
+                    status,
+                })
+                .await
+        }
+    });
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+
+    let task = tokio::spawn(reactor.run());
+    let mut served = None;
+    for _ in 0..100_000 {
+        served = recorder.taken.lock().expect("no test panics holding it").1;
+        if served.is_some() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    shutdown.cancel();
+    task.await
+        .expect("the reactor stops through normal shutdown");
+    for flooder in flooders {
+        flooder.abort();
+    }
+    ready_send
+        .await
+        .expect("the ready peer's send task ends")
+        .expect("the reactor took the ready peer's event");
+
+    let served = served.expect("the reactor handled the ready peer's status");
+    let before = served - 1;
+    let bound = 2 * capacity + usize::from(FLOODERS);
+    assert!(
+        before <= bound,
+        "{before} events went before the ready peer's, above 2 × {capacity} + {FLOODERS}"
+    );
+    // The flood keeps the queue full, so the bound is nearly tight.
+    assert!(before >= capacity, "only {before} events went first");
+}
+
+/// D3: offers of one target take turns in the order their peers last took
+/// one, not by peer key. A peer that arrives under a fresh low key after the
+/// honest one waits behind it, even when it sends its status just after the
+/// target frees, while the cached pass waits for its refill.
+#[tokio::test(start_paused = true)]
+async fn a_later_peer_with_a_lower_key_waits_behind_an_earlier_offer() {
+    let (mut reactor, mut actions, snapshot) = offers_reactor();
+    let target = block::Hash([0x42; 32]);
+    let (owner, _owner_outbound) = connect(&mut reactor, 0x30);
+    let (honest, _honest_outbound) = connect(&mut reactor, 0xF0);
+    reactor.handle_status(owner.clone(), 0, status_for(&snapshot, target));
+    reactor.schedule_cached_statuses();
+    expect_locator_query(&mut actions, &owner, target);
+    reactor.handle_status(honest.clone(), 0, status_for(&snapshot, target));
+    reactor.schedule_cached_statuses();
+    assert!(actions.try_recv().is_err(), "the owner holds the target");
+
+    // A fresh key that sorts below the honest one arrives later. With the
+    // pass budget spent, the owner leaves, and the late status arrives
+    // before the deferred pass runs.
+    let (late, _late_outbound) = connect(&mut reactor, 0x10);
+    reactor.state.cached_pass_budget.passes = 0;
+    reactor.state.cached_pass_budget.refilled_at = Instant::now();
+    reactor.handle_peer_disconnected(&owner, 0, "the owner stalled");
+    reactor.schedule_cached_statuses();
+    assert!(
+        reactor.state.cached_pass_deferred,
+        "the pass waits for its refill"
+    );
+    reactor.handle_status(late.clone(), 0, status_for(&snapshot, target));
+    reactor.schedule_cached_statuses();
+    assert!(
+        actions.try_recv().is_err(),
+        "the late offer doesn't overtake the honest one"
+    );
+
+    time::advance(CACHED_PASS_REFILL).await;
+    reactor.schedule_cached_statuses();
+    expect_locator_query(&mut actions, &honest, target);
+}
+
+/// F-830: an offer held back for header room keeps its turn for the room.
+/// When the room frees while the cached pass waits for its refill, a later
+/// peer's fresh status for another target waits for that pass instead of
+/// taking the room first.
+///
+/// This fails if a headroom wait leaves no record for the deferred pass's
+/// guard.
+#[tokio::test(start_paused = true)]
+async fn a_later_offer_waits_behind_an_earlier_offer_held_for_header_room() {
+    let (mut reactor, mut actions, snapshot) = offers_reactor();
+    let (owner, _owner_outbound) = connect(&mut reactor, 0x71);
+    seed_applying_request(&mut reactor, &snapshot, owner.clone(), 0);
+    reactor
+        .peer_work_queue
+        .set_capacity_for_test(&owner, 4000, 0);
+    let (honest, _honest_outbound) = connect(&mut reactor, 0xF0);
+    let honest_target = block::Hash([0x42; 32]);
+    reactor.handle_status(honest.clone(), 0, status_for(&snapshot, honest_target));
+    reactor.schedule_cached_statuses();
+    assert!(actions.try_recv().is_err(), "no room, so no locator read");
+
+    // The owner leaves with the pass budget spent, which frees the room,
+    // and a later peer's status arrives before the deferred pass runs.
+    let (late, _late_outbound) = connect(&mut reactor, 0x10);
+    reactor.state.cached_pass_budget.passes = 0;
+    reactor.state.cached_pass_budget.refilled_at = Instant::now();
+    reactor.handle_peer_disconnected(&owner, 0, "the owner stalled");
+    reactor.schedule_cached_statuses();
+    assert!(
+        reactor.state.cached_pass_deferred,
+        "the pass waits for its refill"
+    );
+    reactor.handle_status(
+        late.clone(),
+        0,
+        status_for(&snapshot, block::Hash([0x43; 32])),
+    );
+    reactor.schedule_cached_statuses();
+    assert!(
+        actions.try_recv().is_err(),
+        "the late offer doesn't take the room ahead of the honest one"
+    );
+
+    time::advance(CACHED_PASS_REFILL).await;
+    reactor.schedule_cached_statuses();
+    expect_locator_query(&mut actions, &honest, honest_target);
+}
+
+/// F-832: unstarted work takes a peer's new target in place, so it can stage
+/// that target ahead of an earlier offer as an idle peer's offer can. While
+/// the cached pass waits for its refill, a later peer whose unstarted work
+/// would take a freed target waits for that pass, and its new status
+/// supersedes the unstarted work.
+///
+/// This fails if the deferred pass's guard skips peers with unstarted work.
+#[tokio::test(start_paused = true)]
+async fn later_unstarted_work_does_not_take_a_freed_target_ahead_of_an_earlier_offer() {
+    let (mut reactor, mut actions, snapshot) = offers_reactor();
+    let target = block::Hash([0x42; 32]);
+    let (owner, _owner_outbound) = connect(&mut reactor, 0x30);
+    let (honest, _honest_outbound) = connect(&mut reactor, 0xF0);
+    reactor.handle_status(owner.clone(), 0, status_for(&snapshot, target));
+    reactor.schedule_cached_statuses();
+    expect_locator_query(&mut actions, &owner, target);
+    reactor.handle_status(honest.clone(), 0, status_for(&snapshot, target));
+    reactor.schedule_cached_statuses();
+    assert!(actions.try_recv().is_err(), "the owner holds the target");
+
+    // A later peer stages another target, and its locator read stays open.
+    let (late, _late_outbound) = connect(&mut reactor, 0x10);
+    let alternate = block::Hash([0x43; 32]);
+    reactor.handle_status(late.clone(), 0, status_for(&snapshot, alternate));
+    expect_locator_query(&mut actions, &late, alternate);
+
+    // The owner leaves with the pass budget spent, and the later peer moves
+    // to the freed target before the deferred pass runs.
+    reactor.state.cached_pass_budget.passes = 0;
+    reactor.state.cached_pass_budget.refilled_at = Instant::now();
+    reactor.handle_peer_disconnected(&owner, 0, "the owner stalled");
+    reactor.schedule_cached_statuses();
+    assert!(
+        reactor.state.cached_pass_deferred,
+        "the pass waits for its refill"
+    );
+    reactor.handle_status(late.clone(), 0, status_for(&snapshot, target));
+    reactor.schedule_cached_statuses();
+    assert!(
+        actions.try_recv().is_err(),
+        "the later peer's unstarted work doesn't take the target ahead of the honest offer"
+    );
+    assert!(
+        reactor.peer_work_queue.awaiting_target(&late).is_none(),
+        "the new status supersedes the unstarted work"
+    );
+
+    time::advance(CACHED_PASS_REFILL).await;
+    reactor.schedule_cached_statuses();
+    expect_locator_query(&mut actions, &honest, target);
+}
+
+/// A release and a later peer's status can land in one reactor turn, before
+/// the turn's cached pass runs. The pass isn't waiting for its refill, but it
+/// is owed, so the later status still waits behind the earlier offer.
+///
+/// This fails if the guard covers only a pass that waits for its refill.
+#[tokio::test(start_paused = true)]
+async fn a_later_offer_waits_behind_an_earlier_offer_when_the_target_frees_in_the_same_turn() {
+    let (mut reactor, mut actions, snapshot) = offers_reactor();
+    let target = block::Hash([0x42; 32]);
+    let (owner, _owner_outbound) = connect(&mut reactor, 0x30);
+    let (honest, _honest_outbound) = connect(&mut reactor, 0xF0);
+    reactor.handle_status(owner.clone(), 0, status_for(&snapshot, target));
+    reactor.schedule_cached_statuses();
+    expect_locator_query(&mut actions, &owner, target);
+    reactor.handle_status(honest.clone(), 0, status_for(&snapshot, target));
+    reactor.schedule_cached_statuses();
+    assert!(actions.try_recv().is_err(), "the owner holds the target");
+
+    // In one turn, the owner leaves and a later peer's status arrives. The
+    // turn's pass runs after both.
+    let (late, _late_outbound) = connect(&mut reactor, 0x10);
+    reactor.handle_peer_disconnected(&owner, 0, "the owner stalled");
+    assert!(
+        !reactor.state.cached_pass_deferred,
+        "the pass doesn't wait for its refill"
+    );
+    reactor.handle_status(late.clone(), 0, status_for(&snapshot, target));
+    assert!(
+        actions.try_recv().is_err(),
+        "the late offer doesn't take the target before the turn's pass"
+    );
+    reactor.schedule_cached_statuses();
+    expect_locator_query(&mut actions, &honest, target);
+    assert!(actions.try_recv().is_err(), "the late offer waits");
+}
+
+/// The same-turn order for header room: room that frees earlier in the
+/// turn goes to the earlier offer the turn's pass serves first.
+///
+/// This fails if a release earlier in the turn leaves the guard off.
+#[tokio::test(start_paused = true)]
+async fn a_later_offer_waits_behind_an_earlier_offer_when_header_room_frees_in_the_same_turn() {
+    let (mut reactor, mut actions, snapshot) = offers_reactor();
+    let (owner, _owner_outbound) = connect(&mut reactor, 0x71);
+    seed_applying_request(&mut reactor, &snapshot, owner.clone(), 0);
+    reactor
+        .peer_work_queue
+        .set_capacity_for_test(&owner, 4000, 0);
+    let (honest, _honest_outbound) = connect(&mut reactor, 0xF0);
+    let honest_target = block::Hash([0x42; 32]);
+    reactor.handle_status(honest.clone(), 0, status_for(&snapshot, honest_target));
+    reactor.schedule_cached_statuses();
+    assert!(actions.try_recv().is_err(), "no room, so no locator read");
+
+    let (late, _late_outbound) = connect(&mut reactor, 0x10);
+    reactor.handle_peer_disconnected(&owner, 0, "the owner stalled");
+    reactor.handle_status(
+        late.clone(),
+        0,
+        status_for(&snapshot, block::Hash([0x43; 32])),
+    );
+    assert!(
+        actions.try_recv().is_err(),
+        "the late offer doesn't take the room before the turn's pass"
+    );
+    reactor.schedule_cached_statuses();
+    expect_locator_query(&mut actions, &honest, honest_target);
+}
+
+/// The same-turn order for unstarted work: a later peer whose unstarted
+/// work would move to a target freed earlier in the turn waits for the
+/// turn's pass.
+///
+/// This fails if a release earlier in the turn leaves the guard off for
+/// unstarted work.
+#[tokio::test(start_paused = true)]
+async fn later_unstarted_work_does_not_take_a_target_freed_in_the_same_turn() {
+    let (mut reactor, mut actions, snapshot) = offers_reactor();
+    let target = block::Hash([0x42; 32]);
+    let (owner, _owner_outbound) = connect(&mut reactor, 0x30);
+    let (honest, _honest_outbound) = connect(&mut reactor, 0xF0);
+    reactor.handle_status(owner.clone(), 0, status_for(&snapshot, target));
+    reactor.schedule_cached_statuses();
+    expect_locator_query(&mut actions, &owner, target);
+    reactor.handle_status(honest.clone(), 0, status_for(&snapshot, target));
+    reactor.schedule_cached_statuses();
+    assert!(actions.try_recv().is_err(), "the owner holds the target");
+
+    let (late, _late_outbound) = connect(&mut reactor, 0x10);
+    let alternate = block::Hash([0x43; 32]);
+    reactor.handle_status(late.clone(), 0, status_for(&snapshot, alternate));
+    expect_locator_query(&mut actions, &late, alternate);
+    reactor.schedule_cached_statuses();
+
+    reactor.handle_peer_disconnected(&owner, 0, "the owner stalled");
+    reactor.handle_status(late.clone(), 0, status_for(&snapshot, target));
+    assert!(
+        actions.try_recv().is_err(),
+        "the later peer's unstarted work doesn't take the target before the turn's pass"
+    );
+    assert!(
+        reactor.peer_work_queue.awaiting_target(&late).is_none(),
+        "the new status supersedes the unstarted work"
+    );
+    reactor.schedule_cached_statuses();
+    expect_locator_query(&mut actions, &honest, target);
+}
+
+/// F-839: an owner's unstarted work can move to a new target in place, and
+/// another peer's offer of each new target leaves a wait. With no cached pass
+/// clearing them, the waits stay bounded by the admitted peers, not by the
+/// targets ever named.
+///
+/// This fails if waits are kept per target.
+#[tokio::test(start_paused = true)]
+async fn retargeted_unstarted_work_keeps_target_waits_bounded_by_peers() {
+    let (mut reactor, mut actions, snapshot) = offers_reactor();
+    let (owner, _owner_outbound) = connect(&mut reactor, 0x30);
+    let (waiter, _waiter_outbound) = connect(&mut reactor, 0xF0);
+    let first = block::Hash([0x42; 32]);
+    reactor.handle_status(owner.clone(), 0, status_for(&snapshot, first));
+    expect_locator_query(&mut actions, &owner, first);
+    for byte in 0x42..0x42 + 100_u8 {
+        let target = block::Hash([byte; 32]);
+        reactor.handle_status(owner.clone(), 0, status_for(&snapshot, target));
+        assert_eq!(
+            reactor
+                .peer_work_queue
+                .awaiting_target(&owner)
+                .map(|work| work.status.selected_tip_hash),
+            Some(target),
+            "the owner's unstarted work moves to the new target"
+        );
+        reactor.handle_status(waiter.clone(), 0, status_for(&snapshot, target));
+    }
+    reactor.state.assert_invariants();
+    assert!(
+        reactor.state.target_waits() <= reactor.sessions.len(),
+        "{} target waits for {} peers",
+        reactor.state.target_waits(),
+        reactor.sessions.len()
+    );
+}
+
+/// F-831: the cached pass serves offers that claim less work than the node's
+/// own after the rest, so a wait record keeps the waiting offer's priority
+/// with its turn. While the pass waits for its refill, an earlier peer's
+/// fresh offer that claims less work waits behind a later offer that
+/// doesn't.
+///
+/// This fails if a wait record compares turns alone.
+#[tokio::test(start_paused = true)]
+async fn an_earlier_lower_work_offer_waits_behind_a_later_offer_the_pass_serves_first() {
+    let mut startup = startup(CancellationToken::new());
+    let mut snapshot = committed_snapshot(zakura_header_chain::Frontier::new(
+        startup.anchor.0,
+        startup.anchor.1,
+    ));
+    // The node's own work sits between the two claims.
+    snapshot.header_best_score = zakura_header_chain::ChainScore::new(
+        zakura_header_chain::SuffixWork::new(zakura_chain::work::difficulty::U256::from(5_u8)),
+        snapshot.frontiers.header_best.hash,
+    );
+    let (_snapshots, snapshots_rx) = watch::channel(Some(snapshot.clone()));
+    startup.committed_snapshots = Some(snapshots_rx);
+    let (_, mut actions, mut reactor) =
+        build_header_sync_reactor(startup).expect("the reactor builds");
+    let target = block::Hash([0x42; 32]);
+    let normal = Status {
+        suffix_cumulative_work: zakura_chain::work::difficulty::U256::from(10_u8),
+        ..status_for(&snapshot, target)
+    };
+    let (owner, _owner_outbound) = connect(&mut reactor, 0x30);
+    let (lower, _lower_outbound) = connect(&mut reactor, 0x20);
+    let (honest, _honest_outbound) = connect(&mut reactor, 0xF0);
+    reactor.handle_status(owner.clone(), 0, normal.clone());
+    reactor.schedule_cached_statuses();
+    expect_locator_query(&mut actions, &owner, target);
+    reactor.handle_status(honest.clone(), 0, normal);
+    reactor.schedule_cached_statuses();
+    assert!(actions.try_recv().is_err(), "the owner holds the target");
+
+    // The owner leaves with the pass budget spent, and the earlier peer's
+    // lower claim arrives before the deferred pass runs.
+    reactor.state.cached_pass_budget.passes = 0;
+    reactor.state.cached_pass_budget.refilled_at = Instant::now();
+    reactor.handle_peer_disconnected(&owner, 0, "the owner stalled");
+    reactor.schedule_cached_statuses();
+    assert!(
+        reactor.state.cached_pass_deferred,
+        "the pass waits for its refill"
+    );
+    reactor.handle_status(lower.clone(), 0, status_for(&snapshot, target));
+    reactor.schedule_cached_statuses();
+    assert!(
+        actions.try_recv().is_err(),
+        "the lower claim doesn't stage ahead of the offer the pass serves first"
+    );
+
+    time::advance(CACHED_PASS_REFILL).await;
+    reactor.schedule_cached_statuses();
+    expect_locator_query(&mut actions, &honest, target);
+}
+
+/// Header sync fetches no header in BPv1's window from a BPv1 peer while it
+/// waits for that peer's `HeaderMeta`. A peer without BPv1 is served at
+/// once, and the held offer is staged when its reservation expires.
+#[tokio::test(start_paused = true)]
+async fn a_bpv1_peers_status_waits_for_its_header_meta() {
+    use zakura_node_services::body_claims::{Bpv1Window, SharedBodyClaims};
+
+    let (mut reactor, mut actions, snapshot) = offers_reactor();
+    let claims = SharedBodyClaims::new();
+    let grace = std::time::Duration::from_millis(300);
+    claims.set_bpv1_window(Some(Bpv1Window {
+        low_exclusive: 0,
+        high_inclusive: 16,
+        grace,
+    }));
+    reactor.startup.body_claims = Some(claims.clone());
+    let (bpv1_peer, _bpv1_outbound) = connect(&mut reactor, 0x31);
+    let (plain_peer, _plain_outbound) = connect(&mut reactor, 0x32);
+    claims.set_bpv1_peer([0x31; 32], true);
+    let held = block::Hash([0x41; 32]);
+    let served = block::Hash([0x42; 32]);
+
+    reactor.handle_status(bpv1_peer.clone(), 0, status_for(&snapshot, held));
+    reactor.schedule_cached_statuses();
+    assert!(
+        actions.try_recv().is_err(),
+        "the BPv1 peer's header waits for its HeaderMeta"
+    );
+    assert!(
+        claims.is_claimed(held, Instant::now()),
+        "the wait reserves the body too"
+    );
+    let deadline = reactor
+        .bpv1_hold_until()
+        .expect("a held offer wakes at the reservation's expiry");
+
+    reactor.handle_status(plain_peer.clone(), 0, status_for(&snapshot, served));
+    expect_locator_query(&mut actions, &plain_peer, served);
+
+    time::advance(deadline - Instant::now()).await;
+    reactor.end_bpv1_hold();
+    reactor.schedule_cached_statuses();
+    expect_locator_query(&mut actions, &bpv1_peer, held);
+    assert_eq!(
+        reactor.bpv1_hold_until(),
+        None,
+        "a hash is reserved once, so nothing is held after the grace"
+    );
+}
+
+/// A peer without BPv1, or a target outside BPv1's window, is never held.
+#[test]
+fn header_sync_holds_only_a_bpv1_peer_inside_the_window() {
+    use zakura_node_services::body_claims::{Bpv1Window, SharedBodyClaims};
+
+    let (mut reactor, mut actions, snapshot) = offers_reactor();
+    let claims = SharedBodyClaims::new();
+    claims.set_bpv1_window(Some(Bpv1Window {
+        low_exclusive: 5,
+        high_inclusive: 16,
+        grace: std::time::Duration::from_secs(1),
+    }));
+    reactor.startup.body_claims = Some(claims.clone());
+    let (bpv1_peer, _bpv1_outbound) = connect(&mut reactor, 0x33);
+    claims.set_bpv1_peer([0x33; 32], true);
+    let below = block::Hash([0x43; 32]);
+
+    // `status_for` advertises height 2, below the window.
+    reactor.handle_status(bpv1_peer.clone(), 0, status_for(&snapshot, below));
+    expect_locator_query(&mut actions, &bpv1_peer, below);
+    assert!(!claims.is_claimed(below, Instant::now()));
+}
+
+/// A held status supersedes the peer's unstarted target, as every other
+/// offer outcome does, so header sync never answers the stale target.
+#[test]
+fn a_held_status_drops_the_peers_unstarted_target() {
+    use zakura_node_services::body_claims::{Bpv1Window, SharedBodyClaims};
+
+    let (mut reactor, mut actions, snapshot) = offers_reactor();
+    let claims = SharedBodyClaims::new();
+    let window = |low_exclusive| {
+        Some(Bpv1Window {
+            low_exclusive,
+            high_inclusive: 16,
+            grace: std::time::Duration::from_secs(1),
+        })
+    };
+    reactor.startup.body_claims = Some(claims.clone());
+    let (peer, _outbound) = connect(&mut reactor, 0x34);
+    claims.set_bpv1_peer([0x34; 32], true);
+
+    // `status_for` advertises height 2: below the first window, inside the
+    // second.
+    claims.set_bpv1_window(window(5));
+    let first = block::Hash([0x44; 32]);
+    reactor.handle_status(peer.clone(), 0, status_for(&snapshot, first));
+    expect_locator_query(&mut actions, &peer, first);
+    assert!(reactor.peer_work_queue.awaiting_target(&peer).is_some());
+
+    claims.set_bpv1_window(window(0));
+    let held = block::Hash([0x45; 32]);
+    reactor.handle_status(peer.clone(), 0, status_for(&snapshot, held));
+    assert!(claims.is_claimed(held, Instant::now()));
+    assert!(
+        reactor.peer_work_queue.awaiting_target(&peer).is_none(),
+        "the held status superseded the unstarted target"
+    );
+}
+
+/// The running reactor ends a BPv1 hold on its own: when BPv1 releases the
+/// claim, and when the reservation expires.
+#[tokio::test(start_paused = true)]
+async fn the_running_reactor_wakes_a_bpv1_hold_on_release_and_on_expiry() {
+    use zakura_node_services::body_claims::{BodyClaimRelease, Bpv1Window, SharedBodyClaims};
+
+    let mut startup = startup(CancellationToken::new());
+    let anchor = zakura_header_chain::Frontier::new(startup.anchor.0, startup.anchor.1);
+    let snapshot = committed_snapshot(anchor);
+    let (_snapshots_tx, snapshots_rx) = watch::channel(Some(snapshot.clone()));
+    startup.committed_snapshots = Some(snapshots_rx);
+    let claims = SharedBodyClaims::new();
+    let grace = std::time::Duration::from_secs(10);
+    claims.set_bpv1_window(Some(Bpv1Window {
+        low_exclusive: 0,
+        high_inclusive: 16,
+        grace,
+    }));
+    startup.body_claims = Some(claims.clone());
+    let (handle, mut actions, _task) =
+        spawn_header_sync_reactor(startup).expect("the reactor starts");
+    let mut sessions = Vec::new();
+    let mut connect = |byte: u8| {
+        let peer =
+            ZakuraPeerId::new(vec![byte; 32]).expect("the test peer ID has the required length");
+        claims.set_bpv1_peer([byte; 32], true);
+        let (send, outbound) = framed_channel(8);
+        sessions.push(outbound);
+        (
+            peer.clone(),
+            PeerSession::from_parts(peer, send, CancellationToken::new()),
+        )
+    };
+    let settle = || async {
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+    };
+
+    // BPv1 releases the claim on the held target: header sync fetches it at once.
+    let (released_peer, session) = connect(0x34);
+    handle
+        .send(Event::PeerConnected(session))
+        .await
+        .expect("the peer connects");
+    let released = block::Hash([0x44; 32]);
+    let start = Instant::now();
+    handle
+        .send(Event::Status {
+            peer: released_peer.clone(),
+            session_id: 0,
+            status: status_for(&snapshot, released),
+        })
+        .await
+        .expect("the status reaches the reactor");
+    settle().await;
+    assert!(
+        actions.try_recv().is_err(),
+        "the header waits for HeaderMeta"
+    );
+    assert!(claims.claim_at(released, start + grace, Instant::now()));
+    claims.release(released, BodyClaimRelease::Fallback);
+    match actions.recv().await {
+        Some(HeaderPortOperation::QueryHeaderLocator {
+            peer,
+            target_tip_hash,
+            ..
+        }) => {
+            assert_eq!((peer, target_tip_hash), (released_peer, released));
+        }
+        other => panic!("expected the released target's locator query, got {other:?}"),
+    }
+    assert!(
+        Instant::now() < start + grace,
+        "the release, not the grace, woke it"
+    );
+
+    // No HeaderMeta arrives: header sync fetches the header when the grace ends.
+    let (expired_peer, session) = connect(0x35);
+    handle
+        .send(Event::PeerConnected(session))
+        .await
+        .expect("the peer connects");
+    let expired = block::Hash([0x45; 32]);
+    let start = Instant::now();
+    handle
+        .send(Event::Status {
+            peer: expired_peer.clone(),
+            session_id: 0,
+            status: status_for(&snapshot, expired),
+        })
+        .await
+        .expect("the status reaches the reactor");
+    settle().await;
+    assert!(
+        actions.try_recv().is_err(),
+        "the header waits for HeaderMeta"
+    );
+    match actions.recv().await {
+        Some(HeaderPortOperation::QueryHeaderLocator {
+            peer,
+            target_tip_hash,
+            ..
+        }) => {
+            assert_eq!((peer, target_tip_hash), (expired_peer, expired));
+        }
+        other => panic!("expected the expired target's locator query, got {other:?}"),
+    }
+    assert!(Instant::now() >= start + grace, "the grace ended the hold");
 }

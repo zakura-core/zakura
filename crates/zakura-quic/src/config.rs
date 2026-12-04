@@ -5,17 +5,24 @@
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 use quinn_proto::{
-    congestion::{ControllerFactory, CubicConfig, NewRenoConfig},
+    congestion::{ControllerFactory, NewRenoConfig},
     AckFrequencyConfig, IdleTimeout, MtuDiscoveryConfig, ValidationTokenConfig, VarInt,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::driver::SOCKET_QUEUE_BYTES;
+use crate::{cubic::CubicConfig, driver::SOCKET_QUEUE_BYTES};
 
 const KIB: u64 = 1024;
 const MIB: u64 = 1024 * KIB;
 const GIB: u64 = 1024 * MIB;
 
+/// Default initial congestion window in bytes (CTRL-4).
+pub const DEFAULT_INITIAL_WINDOW_BYTES: u64 = 512 * KIB;
+
+/// `quinn-proto`'s default initial window, RFC 9002's
+/// `min(10 × 1200, max(2 × 1200, 14,720))`, which CUBIC keeps when
+/// `initial_window_bytes` is unset (CTRL-4).
+const QUINN_DEFAULT_INITIAL_WINDOW_BYTES: u64 = 12_000;
 /// Default handshake deadline in seconds (CTRL-17).
 pub const DEFAULT_HANDSHAKE_TIMEOUT_SECS: u32 = 10;
 /// Default pending handshakes above which unvalidated sources get a Retry (CTRL-22).
@@ -52,7 +59,7 @@ pub const MAX_STREAM_RECEIVE_WINDOW_BYTES: u64 = 256 * MIB;
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CongestionController {
-    /// CUBIC, quinn-proto's and today's default.
+    /// CUBIC per RFC 9438, implemented in this crate, and the default.
     #[default]
     Cubic,
     /// NewReno.
@@ -61,8 +68,9 @@ pub enum CongestionController {
 
 /// `[network.zakura.quic]`: every QUIC setting Zakura controls (SPEC §9.1).
 ///
-/// Defaults reproduce the Iroh backend's behavior, except the handshake
-/// deadline (CTRL-17) and the Retry threshold (CTRL-22) (CTRL-0).
+/// Defaults reproduce the Iroh backend's behavior, except the initial
+/// congestion window (CTRL-4), the handshake deadline (CTRL-17), and the Retry
+/// threshold (CTRL-22) (CTRL-0).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct QuicConfig {
@@ -72,14 +80,21 @@ pub struct QuicConfig {
     pub send_buffer_bytes: u32,
     /// Congestion controller (CTRL-3).
     pub congestion_controller: CongestionController,
-    /// Initial congestion window in bytes; unset keeps the controller's default (CTRL-4).
+    /// Initial congestion window in bytes, 512 KiB by default; unset keeps the
+    /// controller's default (CTRL-4).
     pub initial_window_bytes: Option<u64>,
+    /// Floor for loss reductions, in bytes. Loss below the floor keeps the current window. Unset keeps
+    /// RFC 9002's two datagrams. CUBIC only (CTRL-41).
+    pub min_window_bytes: Option<u64>,
     /// Per-stream receive window in bytes (CTRL-5).
     pub stream_receive_window_bytes: u32,
     /// Connection receive window in bytes (CTRL-6).
     pub receive_window_bytes: u32,
     /// Connection send window in bytes (CTRL-7).
     pub send_window_bytes: u64,
+    /// Most stream bytes quinn-proto may hold beyond the congestion window,
+    /// in bytes; unset keeps the static `send_window_bytes` (CTRL-42).
+    pub unsent_low_watermark_bytes: Option<u64>,
     /// Negotiate the ACK-frequency extension (CTRL-9, WIRE-9).
     pub ack_frequency: bool,
     /// Connection idle timeout in seconds (CTRL-10).
@@ -118,10 +133,12 @@ impl Default for QuicConfig {
             recv_buffer_bytes: 7 * MIB as u32,
             send_buffer_bytes: 7 * MIB as u32,
             congestion_controller: CongestionController::Cubic,
-            initial_window_bytes: None,
+            initial_window_bytes: Some(DEFAULT_INITIAL_WINDOW_BYTES),
+            min_window_bytes: None,
             stream_receive_window_bytes: 16 * MIB as u32,
             receive_window_bytes: 32 * MIB as u32,
             send_window_bytes: 32 * MIB,
+            unsent_low_watermark_bytes: None,
             ack_frequency: false,
             idle_timeout_secs: 150,
             keep_alive_interval_secs: 10,
@@ -184,6 +201,15 @@ impl QuicConfig {
         if let Some(window) = self.initial_window_bytes {
             check("initial_window_bytes", window, 14_720, 16 * MIB)?;
         }
+        if let Some(window) = self.min_window_bytes {
+            check("min_window_bytes", window, 14_720, 16 * MIB)?;
+            if self.congestion_controller != CongestionController::Cubic {
+                return Err(ConfigError {
+                    key: "min_window_bytes",
+                    reason: "applies only to congestion_controller = \"cubic\"".into(),
+                });
+            }
+        }
         check(
             "stream_receive_window_bytes",
             u64::from(self.stream_receive_window_bytes),
@@ -197,6 +223,14 @@ impl QuicConfig {
             GIB,
         )?;
         check("send_window_bytes", self.send_window_bytes, 64 * KIB, GIB)?;
+        if let Some(lowat) = self.unsent_low_watermark_bytes {
+            check(
+                "unsent_low_watermark_bytes",
+                lowat,
+                16 * KIB,
+                self.send_window_bytes,
+            )?;
+        }
         check("idle_timeout_secs", self.idle_timeout_secs, 30, 600)?;
         check(
             "keep_alive_interval_secs",
@@ -315,13 +349,10 @@ impl QuicConfig {
     pub(crate) fn congestion_factory(&self) -> Arc<dyn ControllerFactory + Send + Sync> {
         let initial_window = self.initial_window_bytes;
         match self.congestion_controller {
-            CongestionController::Cubic => {
-                let mut cc = CubicConfig::default();
-                if let Some(window) = initial_window {
-                    cc.initial_window(window);
-                }
-                Arc::new(cc)
-            }
+            CongestionController::Cubic => Arc::new(CubicConfig {
+                initial_window: initial_window.unwrap_or(QUINN_DEFAULT_INITIAL_WINDOW_BYTES),
+                min_window: self.min_window_bytes,
+            }),
             CongestionController::NewReno => {
                 let mut cc = NewRenoConfig::default();
                 if let Some(window) = initial_window {
@@ -370,6 +401,10 @@ pub struct QuicBindConfig {
     /// Slots of `max_connections` that only dials may take, so inbound
     /// attempts can't block this node's own dials (ADM-12).
     pub dial_reserve: usize,
+    /// Live inbound connections the endpoint holds, counted from accept until
+    /// each one closes (ADM-12). `None` leaves inbound attempts limited only
+    /// by the dial reserve.
+    pub max_inbound_connections: Option<usize>,
     /// Closed connections the endpoint keeps, with their stream buffers
     /// released, until `quinn-proto` drains them (ADM-13).
     pub max_closing_connections: usize,
@@ -434,7 +469,7 @@ mod tests {
                 .into_any()
         };
         assert!(build(&QuicConfig::default())
-            .downcast::<quinn_proto::congestion::Cubic>()
+            .downcast::<crate::cubic::Cubic>()
             .is_ok());
         let new_reno = QuicConfig {
             congestion_controller: CongestionController::NewReno,
@@ -445,11 +480,59 @@ mod tests {
             .is_ok());
     }
 
+    /// CTRL-4: default initial window is 512 KiB for every controller; an
+    /// explicit setting overrides it and `None` keeps `quinn-proto`'s default.
+    #[test]
+    fn initial_window_follows_the_config() {
+        let now = std::time::Instant::now();
+        let initial_window = |config: &QuicConfig| {
+            config
+                .congestion_factory()
+                .build(now, 1200)
+                .initial_window()
+        };
+
+        assert_eq!(initial_window(&QuicConfig::default()), 512 * KIB);
+
+        let new_reno_default = QuicConfig {
+            congestion_controller: CongestionController::NewReno,
+            ..QuicConfig::default()
+        };
+        assert_eq!(initial_window(&new_reno_default), 512 * KIB);
+
+        let custom = QuicConfig {
+            initial_window_bytes: Some(64 * KIB),
+            ..QuicConfig::default()
+        };
+        assert_eq!(initial_window(&custom), 64 * KIB);
+
+        let unset_cubic = QuicConfig {
+            initial_window_bytes: None,
+            ..QuicConfig::default()
+        };
+        let quinn_cubic_default = Arc::new(quinn_proto::congestion::CubicConfig::default())
+            .build(now, 1200)
+            .initial_window();
+        assert_eq!(initial_window(&unset_cubic), quinn_cubic_default);
+        assert!(quinn_cubic_default < 512 * KIB);
+
+        let unset_new_reno = QuicConfig {
+            congestion_controller: CongestionController::NewReno,
+            initial_window_bytes: None,
+            ..QuicConfig::default()
+        };
+        let quinn_new_reno_default = Arc::new(NewRenoConfig::default())
+            .build(now, 1200)
+            .initial_window();
+        assert_eq!(initial_window(&unset_new_reno), quinn_new_reno_default);
+    }
+
     #[test]
     fn defaults_are_valid_and_match_today() {
         let config = QuicConfig::default();
         config.validate().unwrap();
         assert_eq!(config.recv_buffer_bytes, 7_340_032);
+        assert_eq!(config.initial_window_bytes, Some(512 * KIB));
         assert_eq!(config.max_incoming, 65_536);
         assert_eq!(config.incoming_buffer_bytes, 10 * MIB);
         assert_eq!(config.incoming_buffer_total_bytes, 100 * MIB);
@@ -504,6 +587,64 @@ mod tests {
             ..QuicConfig::default()
         };
         assert_eq!(config.validate().unwrap_err().key, "retry_threshold");
+
+        let config = QuicConfig {
+            initial_window_bytes: Some(14_719),
+            ..QuicConfig::default()
+        };
+        assert_eq!(config.validate().unwrap_err().key, "initial_window_bytes");
+
+        let config = QuicConfig {
+            initial_window_bytes: Some(16 * MIB + 1),
+            ..QuicConfig::default()
+        };
+        assert_eq!(config.validate().unwrap_err().key, "initial_window_bytes");
+
+        for bound in [14_720, 16 * MIB] {
+            let config = QuicConfig {
+                initial_window_bytes: Some(bound),
+                ..QuicConfig::default()
+            };
+            assert!(config.validate().is_ok());
+        }
+
+        for (min_window, valid) in [(14_719, false), (14_720, true), (16 * MIB, true)] {
+            let config = QuicConfig {
+                min_window_bytes: Some(min_window),
+                ..QuicConfig::default()
+            };
+            assert_eq!(config.validate().is_ok(), valid, "{min_window}");
+        }
+        // NewReno is `quinn-proto`'s and has no floor (CTRL-41).
+        let config = QuicConfig {
+            congestion_controller: CongestionController::NewReno,
+            min_window_bytes: Some(256 * KIB),
+            ..QuicConfig::default()
+        };
+        assert_eq!(config.validate().unwrap_err().key, "min_window_bytes");
+
+        // CTRL-42: at least 16 KiB and at most the send window.
+        for (lowat, valid) in [
+            (16 * KIB - 1, false),
+            (16 * KIB, true),
+            (32 * MIB, true),
+            (32 * MIB + 1, false),
+        ] {
+            let config = QuicConfig {
+                unsent_low_watermark_bytes: Some(lowat),
+                ..QuicConfig::default()
+            };
+            assert_eq!(config.validate().is_ok(), valid, "{lowat}");
+        }
+        let config = QuicConfig {
+            send_window_bytes: 64 * KIB,
+            unsent_low_watermark_bytes: Some(128 * KIB),
+            ..QuicConfig::default()
+        };
+        assert_eq!(
+            config.validate().unwrap_err().key,
+            "unsent_low_watermark_bytes"
+        );
     }
 
     #[test]
@@ -511,8 +652,23 @@ mod tests {
         let config: QuicConfig =
             toml::from_str("congestion_controller = \"new_reno\"\nretry_threshold = 0\n").unwrap();
         assert_eq!(config.congestion_controller, CongestionController::NewReno);
+        assert_eq!(config.initial_window_bytes, Some(512 * KIB));
         assert_eq!(config.retry_threshold, Some(0));
         config.validate().unwrap();
+
+        let custom_iw: QuicConfig = toml::from_str("initial_window_bytes = 65536\n").unwrap();
+        assert_eq!(custom_iw.initial_window_bytes, Some(65_536));
+        custom_iw.validate().unwrap();
+
+        let floor: QuicConfig = toml::from_str("min_window_bytes = 262144\n").unwrap();
+        assert_eq!(floor.min_window_bytes, Some(256 * KIB));
+        floor.validate().unwrap();
+        assert_eq!(QuicConfig::default().min_window_bytes, None);
+
+        let gate: QuicConfig = toml::from_str("unsent_low_watermark_bytes = 196608\n").unwrap();
+        assert_eq!(gate.unsent_low_watermark_bytes, Some(192 * KIB));
+        gate.validate().unwrap();
+        assert_eq!(QuicConfig::default().unsent_low_watermark_bytes, None);
 
         assert!(toml::from_str::<QuicConfig>("transport = \"iroh\"\n").is_err());
         // Keys removed with multipath and BBR refuse to parse (SPEC §17d).

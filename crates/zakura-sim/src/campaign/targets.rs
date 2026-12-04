@@ -8,15 +8,19 @@
 //!
 //! 1. resolves the target to its harness through the fuzz package's
 //!    `[package.metadata.zakura-sim.targets]` table and [`HARNESSES`];
-//! 2. loads the harness's committed seeds ([`seed::load`]), and runs each
-//!    admitted seed in this process on a [`Worker`], counting which of the
-//!    harness's properties applied;
+//! 2. reads the harness's corpus seeds from the QA store ([`seed::load`]);
 //! 3. builds the target with [`build_fuzzer`];
 //! 4. runs the built target once on the admitted seeds, as libFuzzer runs a
 //!    list of files, with the suite row's libFuzzer arguments and variables
 //!    and [`STATS_VAR`] set;
 //! 5. reads the process's stats file, which must name the mapped harness,
-//!    be complete, and count at least one run per seed.
+//!    be complete, and count at least one run per seed, and takes the
+//!    harness's properties that applied from its counts.
+//!
+//! The checker runs no seed itself. libFuzzer's `-rss_limit_mb` reads the
+//! process's peak resident size, and Linux carries a process's peak across
+//! `exec`, so a target spawned from a checker that grew past the limit
+//! fails its first input out of memory.
 //!
 //! Each target gets one [`TargetStatus`], and each status means one thing.
 //! A target is ready only if every step passed and at least one of its
@@ -25,11 +29,16 @@
 //! that the target builds and runs its harness. It says nothing about how
 //! well the target searches.
 //!
-//! Each row also lists the retained production bypasses under
-//! `qa/planted/` whose committed input runs on the target's harness. `cargo
+//! Each row also lists the retained production bypasses under the QA
+//! store's `qa/planted/` whose seed runs on the target's harness. `cargo
 //! xtask planted --targets` runs each one through its target.
+//!
+//! The report also lists each harness no target runs, with its
+//! `[[missing-target]]` or `[[excluded-harness]]` row, so it accounts for
+//! every harness.
 
 use std::{
+    collections::BTreeSet,
     fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
@@ -47,20 +56,23 @@ use super::{
 use crate::{
     explore::{
         stats::{Counts, ProcessStats, STATS_VAR},
-        ProcessExit, ProcessFailure, Worker, ABANDON_LIMIT_VAR, EXPECT_VAR,
+        ProcessExit, ProcessFailure, ABANDON_LIMIT_VAR, EXPECT_VAR,
     },
     harness::{HarnessEntry, HARNESSES, NO_TASK_PANIC},
-    seed::{self, sha256, Seed},
+    planted::{self, PLANTED_DIR},
+    seed::{self, sha256, Seed, SeedSet},
     sim::NO_LIVELOCK,
-    suite::{SuiteFile, PLANTED_DIR, SIM_FUZZ_PACKAGE, SUITE_FILE},
+    suite::{ExcludedHarness, MissingTarget, SuiteFile, SIM_FUZZ_PACKAGE, SUITE_FILE},
     trace::ARTIFACTS_VAR,
 };
 
 /// The report's file in the output directory.
 pub const READINESS_FILE: &str = "readiness.json";
 
-/// The report's format version.
-pub const READINESS_VERSION: u32 = 1;
+/// The report's format version. Version 2 adds the missing targets.
+/// Version 3 takes the applied properties from the target's stats file and
+/// drops each seed's run in the checker.
+pub const READINESS_VERSION: u32 = 3;
 
 /// The properties every harness checks. A target whose seeds apply only
 /// these runs no property of its own harness.
@@ -87,8 +99,6 @@ pub struct TargetsOptions {
     pub sanitizer: String,
     /// cargo-fuzz's target directory.
     pub target_dir: PathBuf,
-    /// The seed directories.
-    pub fixtures: Vec<PathBuf>,
     /// libFuzzer's `-timeout` for one input.
     pub child: Duration,
 }
@@ -108,9 +118,9 @@ pub enum TargetStatus {
     /// The fuzz package maps the target to no harness, or to a harness
     /// that isn't registered.
     Unresolved,
-    /// A required seed of the harness failed validation, or a seed whose
-    /// sidecar doesn't parse or names no registered harness did, since
-    /// [`seed::load`] can't tell that such a seed isn't the harness's.
+    /// A seed of the harness failed validation, or a seed that names no
+    /// registered harness did, since [`seed::load`] can't tell that such a
+    /// seed isn't the harness's.
     SeedsRejected,
     /// The harness has no admitted seed.
     NoSeeds,
@@ -146,26 +156,21 @@ impl TargetStatus {
     }
 }
 
-/// One seed's run in this process.
+/// One admitted seed the target runs.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SeedRun {
-    /// The seed's file, relative to the repository's root.
-    pub file: PathBuf,
+pub struct SeedFile {
+    /// The seed's name.
+    pub name: String,
     /// The SHA-256 of its full fuzz input.
     pub sha256: String,
-    /// What the explorer did with its run, such as `clean`.
-    pub outcome: String,
-    /// The properties whose evaluation applied in its run.
-    pub applied: Vec<String>,
 }
 
-/// A retained production bypass whose committed input runs on the target's
-/// harness.
+/// A retained production bypass whose seed runs on the target's harness.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BypassCase {
     /// The property the patch violates.
     pub property: String,
-    /// The patch, relative to the repository's root.
+    /// The patch, relative to the QA store's root.
     pub patch: PathBuf,
 }
 
@@ -181,15 +186,12 @@ pub struct TargetReadiness {
     /// What the status is about, for every status but
     /// [`TargetStatus::Ready`].
     pub detail: Option<String>,
-    /// Each admitted seed's run in this process.
-    pub seeds: Vec<SeedRun>,
-    /// The optional seeds that failed validation, which no run includes,
-    /// relative to the repository's root: the harness's, and those whose
-    /// sidecar names no registered harness.
-    pub quarantined: Vec<PathBuf>,
-    /// The harness's own properties that applied in some seed's run.
+    /// Each admitted seed the target runs.
+    pub seeds: Vec<SeedFile>,
+    /// The harness's own properties that applied in the target's run of
+    /// the seeds.
     pub applied: Vec<String>,
-    /// The harness's own properties that applied in no seed's run.
+    /// The harness's own properties that applied in no run of the target's.
     pub unapplied: Vec<String>,
     /// The built target's identity, with its commit and whether the
     /// checkout was dirty, so a copy of the report names what it checked.
@@ -210,6 +212,15 @@ pub struct Readiness {
     pub sanitizer: String,
     /// One row per target, in `qa/suite.toml`'s order.
     pub targets: Vec<TargetReadiness>,
+    /// Each harness no target runs, with its `[[missing-target]]` row, in
+    /// `qa/suite.toml`'s order. [`Readiness::not_ready`] doesn't count
+    /// them, since the suite accounts for each.
+    pub missing_targets: Vec<MissingTarget>,
+    /// Each harness no target runs by design, with its
+    /// `[[excluded-harness]]` row, in `qa/suite.toml`'s order. Reports from
+    /// before the row existed have none.
+    #[serde(default)]
+    pub excluded_harnesses: Vec<ExcludedHarness>,
 }
 
 impl Readiness {
@@ -262,47 +273,34 @@ pub fn resolve(manifest: &str, target: &str) -> Result<&'static HarnessEntry, St
         .ok_or_else(|| format!("`{target}` maps to `{name}`, which no harness registers"))
 }
 
-/// Runs `input` on `entry`'s harness on `worker`, and returns what the
-/// explorer did with it and the properties whose evaluation applied.
-pub fn run_seed(
-    worker: &mut Worker,
-    entry: &'static HarnessEntry,
-    input: &[u8],
-) -> (String, Vec<String>) {
-    worker.explore(entry, input, move |_, run, classified| {
-        let mut counts = Counts::for_harness(entry);
-        counts.record(run, classified, &[]);
-        let outcome = counts
-            .outcomes
-            .keys()
-            .next()
-            .cloned()
-            .unwrap_or_else(|| "none".to_owned());
-        let applied = counts
-            .properties
-            .into_iter()
-            .filter(|(_, counts)| counts.applied())
-            .map(|(id, _)| id)
-            .collect();
-        (outcome, applied)
-    })
-}
-
 /// The harness's own properties, other than [`SHARED_PROPERTIES`], split
-/// into those that applied in some seed's run and those that didn't.
-pub fn own_applicability(entry: &HarnessEntry, seeds: &[SeedRun]) -> (Vec<String>, Vec<String>) {
+/// into those in `applied` and those not.
+pub fn own_applicability(
+    entry: &HarnessEntry,
+    applied: &BTreeSet<String>,
+) -> (Vec<String>, Vec<String>) {
     (entry.properties)()
         .into_iter()
         .map(|property| property.id)
         .filter(|id| !SHARED_PROPERTIES.contains(&id.as_str()))
-        .partition(|id| seeds.iter().any(|seed| seed.applied.contains(id)))
+        .partition(|id| applied.contains(id))
+}
+
+/// The properties whose evaluation applied in some run `counts` counts.
+pub fn applied_properties(counts: &Counts) -> BTreeSet<String> {
+    counts
+        .properties
+        .iter()
+        .filter(|(_, counts)| counts.applied())
+        .map(|(id, _)| id.clone())
+        .collect()
 }
 
 /// What the target's run on `seeds`, each seed's file and its length in
 /// bytes, came to, judged from how it exited, its output `log`, and the
 /// stats files it left, `stats`. Only the `harness` the manifest maps the
-/// target to, the row's `-max_len` ([`max_len`]) and the `applied` own
-/// properties of the seeds' in-process runs are needed besides.
+/// target to, the row's `-max_len` ([`max_len`]) and the harness's own
+/// properties that applied in the run, `applied`, are needed besides.
 ///
 /// The run must exit cleanly, report each seed's file as run, run each
 /// seed whole, and leave
@@ -422,48 +420,65 @@ pub fn max_len(args: &[String]) -> Option<usize> {
         .filter(|max| *max > 0)
 }
 
-/// The retained production bypasses under `repo`'s `qa/planted/` whose
-/// committed input is one of `seeds`, by the input's path.
-pub fn bypasses(repo: &Path, seeds: &[Seed]) -> Result<Vec<BypassCase>, String> {
+/// The retained production bypasses under the QA store `store`'s
+/// `qa/planted/` whose seed is one of `seeds`, by name. A typed or search
+/// case names no seed, so no target runs it. A case that names no seed,
+/// typed case or search, or more than one, is an error, as
+/// `cargo xtask planted` reports it.
+pub fn bypasses(store: &Path, seeds: &[Seed]) -> Result<Vec<BypassCase>, String> {
     #[derive(Deserialize)]
     struct CaseFile {
-        input: PathBuf,
+        seed: Option<String>,
+        typed: Option<toml::Table>,
+        search: Option<toml::Table>,
     }
     let mut cases = Vec::new();
-    let root = repo.join(PLANTED_DIR);
-    for family in sorted(&root)? {
-        for property in sorted(&family)? {
-            for case in sorted(&property)? {
-                if case.extension().is_none_or(|extension| extension != "toml") {
-                    continue;
-                }
-                let text = fs::read_to_string(&case)
-                    .map_err(|error| format!("reading {}: {error}", case.display()))?;
-                let file: CaseFile = toml::from_str(&text)
-                    .map_err(|error| format!("parsing {}: {error}", case.display()))?;
-                let input = repo.join(&file.input);
-                if !seeds.iter().any(|seed| same_file(&seed.path, &input)) {
-                    continue;
-                }
-                let id = property
-                    .strip_prefix(&root)
-                    .map_err(|_| format!("{} is outside {PLANTED_DIR}", property.display()))?;
-                cases.push(BypassCase {
-                    property: id.to_string_lossy().into_owned(),
-                    patch: Path::new(PLANTED_DIR)
-                        .join(id)
-                        .join(case.with_extension("patch").file_name().unwrap_or_default()),
-                });
+    let root = store.join(PLANTED_DIR);
+    let case_files = match planted::files(&root, "toml") {
+        Ok(files) => files,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(format!("listing {error}")),
+    };
+    for case in case_files {
+        let text = fs::read_to_string(&case)
+            .map_err(|error| format!("reading {}: {error}", case.display()))?;
+        let file: CaseFile = toml::from_str(&text)
+            .map_err(|error| format!("parsing {}: {error}", case.display()))?;
+        let name = match (file.seed, file.typed, file.search) {
+            (Some(name), None, None) => name,
+            (None, Some(_), None) | (None, None, Some(_)) => continue,
+            (seed, typed, search) => {
+                let named = [seed.is_some(), typed.is_some(), search.is_some()]
+                    .into_iter()
+                    .filter(|named| *named)
+                    .count();
+                return Err(format!(
+                    "{}: a case names one of `seed`, `[typed]` and `[search]`, and this names \
+                     {named}",
+                    case.display(),
+                ));
             }
+        };
+        if !seeds.iter().any(|seed| seed.name == name) {
+            continue;
         }
+        let property = planted::property_id(&root, &case)
+            .ok_or_else(|| format!("{} isn't under a property", case.display()))?;
+        cases.push(BypassCase {
+            patch: Path::new(PLANTED_DIR)
+                .join(&property)
+                .join(case.with_extension("patch").file_name().unwrap_or_default()),
+            property,
+        });
     }
     Ok(cases)
 }
 
 /// Checks each target `options` names, calls `checked` with each row as
-/// it's done, writes the report into `options.out`, and returns it. Fails
-/// only if the checker itself can't go on, such as on an output directory
-/// that isn't empty.
+/// it's done, writes the report into `options.out`, and returns it. The
+/// report lists every missing target, whichever targets `options` names.
+/// Fails only if the checker itself can't go on, such as on an output
+/// directory that isn't empty.
 pub fn check_targets(
     options: &TargetsOptions,
     mut checked: impl FnMut(&TargetReadiness),
@@ -492,15 +507,23 @@ pub fn check_targets(
             )));
         }
     }
+    let selected: Vec<&DeclaredTarget> = declared
+        .iter()
+        .filter(|target| options.targets.is_empty() || options.targets.contains(&target.name))
+        .collect();
+    if selected.is_empty() {
+        return Err(CampaignError::Refused(format!(
+            "{SUITE_FILE} declares no target to check"
+        )));
+    }
     let mut report = Readiness {
         version: READINESS_VERSION,
         sanitizer: options.sanitizer.clone(),
         targets: Vec::new(),
+        missing_targets: suite.missing_target.clone(),
+        excluded_harnesses: suite.excluded_harness.clone(),
     };
-    for target in declared
-        .iter()
-        .filter(|target| options.targets.is_empty() || options.targets.contains(&target.name))
-    {
+    for target in selected {
         let row = check_target(options, &manifest, target)?;
         checked(&row);
         report.targets.push(row);
@@ -531,7 +554,6 @@ fn check_target(
         status: TargetStatus::Ready,
         detail: None,
         seeds: Vec::new(),
-        quarantined: Vec::new(),
         applied: Vec::new(),
         unapplied: Vec::new(),
         build: None,
@@ -542,26 +564,23 @@ fn check_target(
         Ok(entry) => entry,
         Err(why) => return Ok(row.with(TargetStatus::Unresolved, why)),
     };
-    let loaded = seed::load(&options.fixtures, Some(entry.name))
-        .map_err(CampaignError::io("listing the seed directories"))?;
-    row.bypasses = bypasses(&options.repo, &loaded.admitted).map_err(CampaignError::Refused)?;
-    row.quarantined = loaded
-        .quarantined
-        .iter()
-        .map(|failed| seed::from_root(&failed.path))
-        .collect();
+    let loaded = seed::load(SeedSet::Corpus, Some(entry.name));
+    if let Some(store) = planted::store_root() {
+        row.bypasses = bypasses(&store, &loaded.admitted).map_err(CampaignError::Refused)?;
+    }
     if let Some(failed) = loaded.rejected.first() {
         return Ok(row.with(
             TargetStatus::SeedsRejected,
             format!(
-                "{} seeds that reject the set failed validation; {}: {}",
+                "{} seeds failed validation; {}: {}",
                 loaded.rejected.len(),
-                failed.path.display(),
+                failed.seed.name,
                 failed.error
             ),
         ));
     }
-    if loaded.admitted.is_empty() {
+    let corpus = (entry.corpus)();
+    if loaded.admitted.is_empty() && corpus.is_empty() {
         return Ok(row.with(
             TargetStatus::NoSeeds,
             format!("{} has no admitted seed", entry.name),
@@ -575,23 +594,26 @@ fn check_target(
         fs::create_dir_all(sub)
             .map_err(CampaignError::io(format!("creating {}", sub.display())))?;
     }
-    let mut worker = Worker::new();
     let mut files = Vec::new();
-    for seed in &loaded.admitted {
-        let (outcome, applied) = run_seed(&mut worker, entry, &seed.input);
-        let digest = sha256(&seed.input);
+    let built = corpus
+        .iter()
+        .enumerate()
+        .map(|(index, input)| (format!("{}-corpus-{index}", entry.name), input.as_slice()));
+    let registry = loaded
+        .admitted
+        .iter()
+        .map(|seed| (seed.name.clone(), seed.input()));
+    for (name, input) in registry.chain(built) {
+        let digest = sha256(input);
         let file = seeds_dir.join(&digest);
-        fs::write(&file, &seed.input)
+        fs::write(&file, input)
             .map_err(CampaignError::io(format!("writing {}", file.display())))?;
-        files.push((file, seed.input.len()));
-        row.seeds.push(SeedRun {
-            file: seed::from_root(&seed.path),
+        files.push((file, input.len()));
+        row.seeds.push(SeedFile {
+            name,
             sha256: digest,
-            outcome,
-            applied,
         });
     }
-    (row.applied, row.unapplied) = own_applicability(entry, &row.seeds);
 
     let fuzzer = dir.join("fuzzer");
     match build_fuzzer(
@@ -621,9 +643,10 @@ fn check_target(
         .iter()
         .map(|path| ProcessStats::read(path))
         .collect();
-    row.fuzzer_runs = stats
-        .iter()
-        .find_map(|stats| stats.as_ref().ok().map(|stats| stats.counts.runs));
+    let counted = stats.iter().find_map(|stats| stats.as_ref().ok());
+    row.fuzzer_runs = counted.map(|stats| stats.counts.runs);
+    let applied = counted.map_or_else(BTreeSet::new, |stats| applied_properties(&stats.counts));
+    (row.applied, row.unapplied) = own_applicability(entry, &applied);
     let (status, detail) = judge_run(
         entry.name,
         &files,
@@ -674,8 +697,8 @@ pub fn smoke_command(
 
 impl TargetReadiness {
     /// The row in words: its target, harness, status and detail, the
-    /// harness's own properties that applied and those that didn't, its
-    /// quarantined seeds, and its retained bypasses, one line each.
+    /// harness's own properties that applied and those that didn't, and its
+    /// retained bypasses, one line each.
     pub fn lines(&self) -> Vec<String> {
         let mut lines = vec![format!(
             "{} ({}): {}{}",
@@ -694,14 +717,6 @@ impl TargetReadiness {
                 "  applied in no seed: {}",
                 self.unapplied.join(", ")
             ));
-        }
-        if !self.quarantined.is_empty() {
-            let files: Vec<String> = self
-                .quarantined
-                .iter()
-                .map(|file| file.display().to_string())
-                .collect();
-            lines.push(format!("  quarantined: {}", files.join(", ")));
         }
         if self.bypasses.is_empty() {
             lines.push("  no retained production bypass".to_owned());
@@ -742,12 +757,4 @@ fn sorted(dir: &Path) -> Result<Vec<PathBuf>, String> {
         .map_err(|error| format!("listing {}: {error}", dir.display()))?;
     paths.sort();
     Ok(paths)
-}
-
-/// True if `a` and `b` name the same file.
-fn same_file(a: &Path, b: &Path) -> bool {
-    match (fs::canonicalize(a), fs::canonicalize(b)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => a == b,
-    }
 }

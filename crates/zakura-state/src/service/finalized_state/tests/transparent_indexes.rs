@@ -36,7 +36,6 @@ use crate::{
             CheckpointVerifiedBlock, FinalizedState, ZakuraDb, PRUNING_METADATA,
             STATE_COLUMN_FAMILIES_IN_CODE,
         },
-        non_finalized_state::{CreatedUtxos, SharedMap},
     },
     ContextuallyVerifiedBlock, ReadRequest, ReadResponse, RollbackFinalizedStateError,
     RollbackFinalizedStateOptions, SemanticallyVerifiedBlock, StateInitError,
@@ -187,13 +186,8 @@ fn commit_checkpoint(state: &mut FinalizedState, blocks: &[Arc<Block>]) {
 fn commit_contextual(state: &mut FinalizedState, block: Arc<Block>) {
     let network = state.network();
     let semantically_verified = SemanticallyVerifiedBlock::from(block);
-    let spent_utxos = check::utxo::transparent_spend(
-        &semantically_verified,
-        &CreatedUtxos::default(),
-        &SharedMap::default(),
-        &state.db,
-    )
-    .expect("the test block only spends valid finalized outputs");
+    let spent_utxos = check::utxo::transparent_spend(&semantically_verified, None, &state.db)
+        .expect("the test block only spends valid finalized outputs");
     let contextually_verified = ContextuallyVerifiedBlock::with_block_and_spent_utxos(
         &network,
         semantically_verified,
@@ -240,8 +234,7 @@ fn check_spends(
     all_transactions.extend(transactions);
     let block = SemanticallyVerifiedBlock::from(child_block(parent, all_transactions));
 
-    check::utxo::transparent_spend(&block, &CreatedUtxos::default(), &SharedMap::default(), db)
-        .map(|spent| spent.into_keys().collect())
+    check::utxo::transparent_spend(&block, None, db).map(|spent| spent.into_keys().collect())
 }
 
 /// Runs every spend check this file cares about, returning a comparable summary.
@@ -451,6 +444,68 @@ fn skipped_and_indexed_databases_keep_identical_validation_state() {
     );
     assert!(skipped.db.utxo(&chain.unspent_output).is_none());
     assert!(indexed.db.utxo(&chain.unspent_output).is_none());
+}
+
+/// Committing contextually verified blocks with the spent UTXOs that validation resolved
+/// writes the same transparent state as committing the same blocks as checkpoint-verified,
+/// which reads the spent UTXOs from the database.
+#[test]
+fn contextual_commit_with_resolved_spends_matches_checkpoint_commit() {
+    let _init_guard = zakura_test::init();
+    let chain = test_chain();
+    let network = chain.network.clone();
+
+    // Height 4 spends an output created at height 3, which is committed contextually, then
+    // spends its own new output in the same block.
+    let tip = chain.blocks.last().expect("the chain has blocks");
+    let spend4 = spend_tx(chain.unspent_output, amount(15_000), &chain.address);
+    let spend5 = spend_tx(outpoint(&spend4, 0), amount(10_000), &chain.other);
+    let block4 = child_block(
+        tip,
+        vec![
+            coinbase_tx(Height(4), amount(4_000), &chain.other),
+            spend4,
+            spend5,
+        ],
+    );
+
+    let checkpoint_dir = TempDir::new().expect("temp dir");
+    let contextual_dir = TempDir::new().expect("temp dir");
+    let mut checkpoint = open(
+        &config_at(checkpoint_dir.path(), NodeConfig::Archive),
+        &network,
+    );
+    let mut contextual = open(
+        &config_at(contextual_dir.path(), NodeConfig::Archive),
+        &network,
+    );
+
+    let mut all_blocks = chain.blocks.clone();
+    all_blocks.push(block4.clone());
+    commit_checkpoint(&mut checkpoint, &all_blocks);
+
+    // Height 3 spends an output created at height 2, which is committed as checkpoint-verified.
+    let (below_contextual, contextual_blocks) = chain.blocks.split_at(3);
+    commit_checkpoint(&mut contextual, below_contextual);
+    for block in contextual_blocks.iter().cloned().chain([block4]) {
+        commit_contextual(&mut contextual, block);
+    }
+
+    assert_eq!(contextual.db.finalized_tip_height(), Some(Height(4)));
+    for cf in ["utxo_by_out_loc", "tx_loc_by_hash", "hash_by_tx_loc"]
+        .into_iter()
+        .chain(TRANSPARENT_INDEX_COLUMN_FAMILIES)
+    {
+        assert_eq!(
+            contextual.db.raw_column_family_entries_for_test(cf),
+            checkpoint.db.raw_column_family_entries_for_test(cf),
+            "{cf} is the same for contextual and checkpoint commits"
+        );
+    }
+    assert!(
+        transparent_index_entry_count(&contextual.db) > 0,
+        "the databases built transparent indexes"
+    );
 }
 
 /// The marker is written with the first skipped block, before raw transaction pruning starts.
@@ -980,7 +1035,7 @@ fn cache_reuse_requires_every_intermediate_major_upgrade() {
         .expect("fixture moves to the older version directory");
     assert_eq!(
         DiskDb::try_reusing_previous_db_after_major_upgrade(
-            &[30],
+            &[30, 31, 32],
             &current,
             &config,
             STATE_DATABASE_KIND,
@@ -993,7 +1048,7 @@ fn cache_reuse_requires_every_intermediate_major_upgrade() {
     assert!(!current_path.exists());
     assert_eq!(
         DiskDb::try_reusing_previous_db_after_major_upgrade(
-            &[29, 30],
+            &[29, 30, 31, 32],
             &current,
             &config,
             STATE_DATABASE_KIND,
@@ -1004,6 +1059,67 @@ fn cache_reuse_requires_every_intermediate_major_upgrade() {
     );
     assert!(!previous_path.exists());
     assert!(current_path.exists());
+}
+
+/// Cache reuse moves the database a relative symlink points to, not the symlink itself: the
+/// moved symlink would resolve against its new parent directory and miss the checked database.
+#[cfg(unix)]
+#[test]
+fn cache_reuse_moves_the_target_of_a_relative_symlink() {
+    use crate::service::finalized_state::disk_db::DiskDb;
+
+    let _init_guard = zakura_test::init();
+    let chain = test_chain();
+    let dir = TempDir::new().expect("temp dir");
+    let config = config_at(dir.path(), NodeConfig::PrunedFullVerification);
+    let current = state_database_format_version_in_code();
+    let previous = semver::Version::new(current.major - 1, 0, 0);
+    let current_path = config.db_path(STATE_DATABASE_KIND, current.major, &chain.network);
+    let previous_path = config.db_path(STATE_DATABASE_KIND, previous.major, &chain.network);
+    let previous_parent = previous_path
+        .parent()
+        .expect("version directory has a parent");
+    let previous_target = previous_parent.join("mainnet-data");
+    {
+        let mut state = open(&config, &chain.network);
+        commit_checkpoint(&mut state, &chain.blocks[..3]);
+        crate::write_database_format_version_to_disk(
+            &config,
+            STATE_DATABASE_KIND,
+            current.major,
+            &previous,
+            &chain.network,
+        )
+        .expect("fixture version is written");
+    }
+    std::fs::create_dir_all(previous_parent).expect("older version parent exists");
+    std::fs::rename(&current_path, &previous_target)
+        .expect("fixture moves to the older version directory");
+    // `mainnet-data` resolves against the symlink's parent, so a moved symlink would point at a
+    // missing `state/v<current>/mainnet-data`.
+    std::os::unix::fs::symlink("mainnet-data", &previous_path)
+        .expect("relative symlink to the older database is created");
+
+    assert_eq!(
+        DiskDb::try_reusing_previous_db_after_major_upgrade(
+            &[current.major],
+            &current,
+            &config,
+            STATE_DATABASE_KIND,
+            &chain.network
+        ),
+        Some(previous),
+    );
+    assert!(!previous_target.exists(), "the checked database moved");
+    assert!(
+        !std::fs::symlink_metadata(&current_path)
+            .expect("the current database exists")
+            .file_type()
+            .is_symlink(),
+        "the database itself moved, not the symlink to it"
+    );
+    let state = open(&config, &chain.network);
+    assert_eq!(state.db.finalized_tip_height(), Some(Height(2)));
 }
 
 /// Offline rollback reverses the canonical UTXO set of a database without transparent indexes,

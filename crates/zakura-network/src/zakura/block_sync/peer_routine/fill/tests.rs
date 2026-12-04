@@ -15,7 +15,7 @@ use zakura_chain::block;
 use zakura_rt::{sync::CancellationToken, time::Instant};
 
 use super::{
-    super::tests::status_test_routine_with, block_range_request, FillStop, PeerRoutine,
+    super::tests::status_test_routine_with, block_range_request, FillReport, FillStop, PeerRoutine,
     PublishOutcome, TakenWork,
 };
 use crate::zakura::{
@@ -170,8 +170,11 @@ async fn an_attempt_without_work_still_consumes_its_request_id() {
     fixture.assert_settled(0);
 }
 
+/// The retry filter refuses avoided work before the take, so the work stays
+/// visible to other routines and the refusal wakes nobody, including this
+/// routine.
 #[tokio::test]
-async fn avoided_work_returns_quietly_with_its_retry_deadline() {
+async fn avoided_work_stays_pending_with_its_retry_deadline() {
     let mut fixture = fixture(1, &[1]);
     let until = Instant::now() + Duration::from_secs(60);
     fixture
@@ -180,12 +183,17 @@ async fn avoided_work_returns_quietly_with_its_retry_deadline() {
         .retry_avoid
         .insert(block::Height(1), until);
     let before = fixture.next_request_id();
+    let work = fixture.routine.io.work.clone();
+    let notified = work.subscribe_available().notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
 
     let report = fixture.routine.try_fill();
 
     assert_eq!(report.stop, FillStop::RetryAvoid);
     assert_eq!(report.retry_at, Some(until));
     assert_eq!(fixture.next_request_id(), before + 1);
+    assert!(futures::poll!(notified.as_mut()).is_pending());
     fixture.assert_settled(0);
 }
 
@@ -209,13 +217,26 @@ async fn refused_above_floor_funding_returns_the_run_without_a_charge() {
 #[tokio::test]
 async fn session_cancellation_before_funding_returns_the_take_without_a_charge() {
     let mut fixture = fixture(1, &[3]);
-    fixture.routine.io.session.cancel_token().cancel();
-    let before = fixture.next_request_id();
+    let sender = fixture.routine.io.session.request_sender();
+    let routine = &mut fixture.routine;
+    let now = Instant::now();
+    let limits = routine.state.fill_limits(&routine.config, now).unwrap();
+    let capacity = routine.io.acquire_request_capacity(&sender).unwrap();
+    let request_id = routine.state.allocate_request_id().unwrap();
+    let TakenWork {
+        download_floor,
+        request,
+    } = routine
+        .select_work(&limits, request_id, now, &mut FillReport::new())
+        .unwrap();
+    // The session ends after the fence opened the exchange, so only funding
+    // sees the cancellation.
+    routine.io.session.cancel_token().cancel();
 
-    let report = fixture.routine.try_fill();
+    let refusal = routine.io.fund(request, download_floor).err();
 
-    assert_eq!(report.stop, FillStop::Cancelled);
-    assert_eq!(fixture.next_request_id(), before + 1);
+    assert_eq!(refusal, Some(FillStop::Cancelled));
+    drop(capacity);
     fixture.assert_settled(0);
 }
 
@@ -271,14 +292,28 @@ async fn a_raced_floor_probe_sends_no_above_floor_work_on_the_bypass_slot() {
     let stale_probe = Some(block::Height(1));
 
     limits.floor_bypass_only = true;
-    let refused = routine.take_selected(&limits, request_id, snapshot, stale_probe);
+    let refused = routine.take_selected(
+        &limits,
+        request_id,
+        snapshot,
+        stale_probe,
+        now,
+        &mut FillReport::new(),
+    );
     assert_eq!(refused.err(), Some(FillStop::CwndSaturated));
     fixture.assert_settled(0);
 
     limits.floor_bypass_only = false;
     let routine = &fixture.routine;
     let taken = routine
-        .take_selected(&limits, request_id, snapshot, stale_probe)
+        .take_selected(
+            &limits,
+            request_id,
+            snapshot,
+            stale_probe,
+            now,
+            &mut FillReport::new(),
+        )
         .unwrap();
     assert_eq!(taken.request.items()[0].0, block::Height(2));
 }
@@ -298,7 +333,9 @@ fn publish_after(
     let TakenWork {
         download_floor,
         request,
-    } = routine.select_work(&limits, request_id, now).unwrap();
+    } = routine
+        .select_work(&limits, request_id, now, &mut FillReport::new())
+        .unwrap();
     let unpublished = routine.io.fund(request, download_floor).unwrap();
     assert!(routine.io.budget.reserved() > 0, "funding took its charge");
     let request = block_range_request(&unpublished).unwrap();
@@ -391,7 +428,9 @@ async fn a_reset_after_selection_refuses_funding() {
     let now = Instant::now();
     let limits = routine.state.fill_limits(&routine.config, now).unwrap();
     let request_id = routine.state.allocate_request_id().unwrap();
-    let taken = routine.select_work(&limits, request_id, now).unwrap();
+    let taken = routine
+        .select_work(&limits, request_id, now, &mut FillReport::new())
+        .unwrap();
     routine.io.work.reset_above(block::Height(0));
 
     let refusal = routine.io.fund(taken.request, taken.download_floor);
@@ -413,7 +452,9 @@ async fn refused_authorization_rolls_back_funding() {
     let limits = routine.state.fill_limits(&routine.config, now).unwrap();
     let held = routine.io.acquire_request_capacity(&sender).unwrap();
     let request_id = routine.state.allocate_request_id().unwrap();
-    let taken = routine.select_work(&limits, request_id, now).unwrap();
+    let taken = routine
+        .select_work(&limits, request_id, now, &mut FillReport::new())
+        .unwrap();
     let unpublished = routine
         .io
         .fund(taken.request, taken.download_floor)
@@ -455,17 +496,17 @@ async fn fence_retirement_before_publication_rolls_back_funding() {
     fixture.assert_settled(0);
 }
 
-/// Session cancellation wins after funding: the work claim refuses publication
-/// under the queue lock.
+/// Session cancellation wins after funding: the fence holds the session
+/// token, so it refuses publication before the work claim runs.
 #[tokio::test]
-async fn session_cancellation_before_publication_refuses_the_claim() {
+async fn session_cancellation_before_publication_refuses_at_the_fence() {
     let mut fixture = fixture(1, &[1]);
 
     let outcome = publish_after(&mut fixture, |routine, _, _| {
         routine.io.session.cancel_token().cancel();
     });
 
-    assert!(matches!(outcome, PublishOutcome::ClaimRefused));
+    assert!(matches!(outcome, PublishOutcome::FenceRefused));
     fixture.routine.io.requester.retire(block::Height(1), true);
     fixture.assert_settled(0);
 }

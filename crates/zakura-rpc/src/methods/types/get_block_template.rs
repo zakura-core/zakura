@@ -11,6 +11,7 @@ pub mod zip317;
 mod tests;
 
 pub(crate) mod prepared_candidates;
+pub(crate) mod trace;
 use prepared_candidates::PreparedCandidateResolver;
 
 use std::{
@@ -36,11 +37,12 @@ use zakura_chain::{
     },
     chain_sync_status::ChainSyncStatus,
     chain_tip::ChainTip,
+    miner_mesh::MinerMeshCommitment,
     parameters::{
         subsidy::{is_zip234_active, parent_nsm_value_balance},
         Network,
     },
-    serialization::{DateTime32, ZcashDeserializeInto},
+    serialization::DateTime32,
     transaction::VerifiedUnminedTx,
     work::difficulty::{CompactDifficulty, ExpandedDifficulty},
 };
@@ -61,9 +63,11 @@ use crate::{
         mining::{ZAKURA_COINBASE_MARKER, ZAKURA_COINBASE_SEPARATOR},
     },
     methods::types::{
-        default_roots::DefaultRoots, long_poll::LongPollId, transaction::TransactionTemplate,
+        default_roots::DefaultRoots,
+        long_poll::LongPollId,
+        transaction::{coinbase_needs_proof, TransactionTemplate},
     },
-    server::error::{LegacyCode, MapError, OkOrError},
+    server::error::{LegacyCode, MapError},
     EarlyMinedBlock, EarlyMinedBlockChannel, PendingBlockRegistry,
 };
 
@@ -89,6 +93,37 @@ const MAX_PREPARED_WORK_IDS: usize = 64;
 const MAX_TEMPLATE_BUILDS: usize = 1;
 /// Bound admission waits without cancelling an already running proof.
 const TEMPLATE_BUILD_WAIT: Duration = Duration::from_secs(30);
+
+/// The work a template build does, which decides where it runs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TemplateBuildWork {
+    /// No proof is created, so the build takes well under a millisecond and runs where it
+    /// was asked for.
+    ///
+    /// Handing so short a build to another thread costs more than the build: the thread has
+    /// to be found and scheduled while the node is busy with the block that prompted the
+    /// template.
+    ProofFree,
+
+    /// A proof is created for a shielded miner reward, which takes seconds, so the build runs
+    /// on a blocking thread.
+    Proof,
+}
+
+impl TemplateBuildWork {
+    /// Returns the work of a build that creates the coinbase at `height` for this miner.
+    pub(crate) fn for_coinbase(
+        net: &Network,
+        height: block::Height,
+        miner_params: &MinerParams,
+    ) -> Self {
+        if coinbase_needs_proof(net, height, miner_params) {
+            Self::Proof
+        } else {
+            Self::ProofFree
+        }
+    }
+}
 
 /// Rejections for the current template parent. Overflow fails closed until the tip changes.
 #[derive(Clone, Debug, Default)]
@@ -509,6 +544,14 @@ impl BlockTemplateResponse {
     /// Returns an error if the coinbase transaction cannot be built, for example because
     /// the chain tip's value pools make the ZIP 234 NSM value balance negative. Its `expect`s
     /// check invariants that the caller already guarantees.
+    ///
+    /// `bpv1_proposer` embeds the BPv1 `OP_RETURN BP 01 C` commitment output in
+    /// post-NU7 v6 coinbases. Pass it only when the selection of
+    /// `mempool_txs` reserved that output; see [`GetBlockTemplateHandler::template_bpv1_proposer`].
+    ///
+    /// A `precomputed_coinbase` is used as it is, so the caller passes one only when it
+    /// already carries the commitment output the template needs, and then passes no
+    /// `bpv1_proposer`.
     #[allow(clippy::too_many_arguments, clippy::unwrap_in_result)]
     pub(crate) fn new_internal(
         net: &Network,
@@ -518,6 +561,7 @@ impl BlockTemplateResponse {
         long_poll_id: LongPollId,
         mempool_txs: Vec<zip317::SelectedMempoolTx>,
         submit_old: Option<bool>,
+        bpv1_proposer: Option<&Arc<dyn zakura_node_services::bpv1_proposer::Bpv1ProposerHook>>,
     ) -> Result<Self, TransactionError> {
         // Determine the next block height.
         let height = chain_info
@@ -530,8 +574,9 @@ impl BlockTemplateResponse {
         let (mempool_tx_templates, mempool_txs): (Vec<_>, Vec<_>) =
             mempool_txs.into_iter().map(|tx| ((&tx).into(), tx)).unzip();
 
-        // Transaction selection returns transactions in an arbitrary order,
-        // but Zebra's snapshot tests expect the same order every time.
+        // Production keeps the selection order, which is deterministic and puts
+        // parents before children. Tests re-sort by dependency depth, then hash,
+        // so snapshot tests do not change when the selection order does.
         //
         // # Correctness
         //
@@ -567,23 +612,38 @@ impl BlockTemplateResponse {
             .sum::<amount::Result<Amount<NonNegative>>>()
             .expect("mempool tx fees must be non-negative");
 
+        let nsm_value_balance = if is_zip234_active(net, height) {
+            Some(parent_nsm_value_balance(
+                chain_info.value_pools.nsm_value_balance_amount(),
+            )?)
+        } else {
+            None
+        };
+
         let coinbase_txn = match precomputed_coinbase {
             Some(coinbase_txn) => coinbase_txn,
-            // ZIP 234 derives the subsidy from the money reserve after the parent, which
-            // is the chain tip this template builds on.
-            None => TransactionTemplate::new_coinbase(
-                net,
-                height,
-                miner_params,
-                txs_fee,
-                if is_zip234_active(net, height) {
-                    Some(parent_nsm_value_balance(
-                        chain_info.value_pools.nsm_value_balance_amount(),
-                    )?)
-                } else {
-                    None
-                },
-            )?,
+            None => {
+                // Selection already reserved the commitment output, so the block stays within
+                // `MAX_BLOCK_BYTES` whatever the proposer returns.
+                let bpv1_commitment = bpv1_proposer.and_then(|proposer| {
+                    bpv1_template_commitment(
+                        proposer.as_ref(),
+                        chain_info.chain_history_root,
+                        height,
+                        &mempool_txs,
+                    )
+                });
+                // ZIP 234 derives the subsidy from the money reserve after the parent, which
+                // is the chain tip this template builds on.
+                TransactionTemplate::new_coinbase(
+                    net,
+                    height,
+                    miner_params,
+                    txs_fee,
+                    nsm_value_balance,
+                    bpv1_commitment.as_ref().map(|c| c.as_slice()),
+                )?
+            }
         };
 
         let default_roots = DefaultRoots::from_coinbase(
@@ -656,6 +716,47 @@ impl BlockTemplateResponse {
     }
 }
 
+/// A coinbase for an empty block, built while the long poll waits for the block's parent.
+#[derive(Clone, Debug)]
+pub(crate) struct PrecomputedCoinbase {
+    /// The coinbase transaction.
+    pub(crate) coinbase: TransactionTemplate<amount::NegativeOrZero>,
+    /// The BPv1 commitment payload the coinbase carries, if any.
+    pub(crate) bpv1_commitment:
+        Option<[u8; zakura_node_services::bpv1_proposer::BPV1_COMMITMENT_NULL_DATA_LEN]>,
+}
+
+/// Prepares the BPv1 commitment payload for a template at `height` whose transactions after
+/// the coinbase are `body`, on a parent whose light-client root is `light_client_root`.
+///
+/// Returns `None` when the parent has no light-client root, a transaction does not
+/// serialize, or `proposer` declines.
+pub(crate) fn bpv1_template_commitment(
+    proposer: &dyn zakura_node_services::bpv1_proposer::Bpv1ProposerHook,
+    light_client_root: Option<block::ChainHistoryMmrRootHash>,
+    height: block::Height,
+    body: &[VerifiedUnminedTx],
+) -> Option<[u8; zakura_node_services::bpv1_proposer::BPV1_COMMITMENT_NULL_DATA_LEN]> {
+    use zakura_chain::serialization::ZcashSerialize;
+
+    let light_client_root: [u8; 32] = light_client_root?.into();
+    let mut after_coinbase = Vec::with_capacity(body.len());
+    let mut body_after_coinbase = Vec::new();
+    for tx in body {
+        after_coinbase.push(tx.transaction.id());
+        tx.transaction
+            .transaction()
+            .zcash_serialize(&mut body_after_coinbase)
+            .ok()?;
+    }
+    proposer.prepare_template_commitment(
+        light_client_root,
+        height,
+        &after_coinbase,
+        &body_after_coinbase,
+    )
+}
+
 fn new_work_id() -> String {
     let mut bytes = [0; 16];
     rand_10::rng().fill_bytes(&mut bytes);
@@ -696,6 +797,13 @@ pub struct MinerParams {
     ///
     /// Applies only if [`Self::addr`] contains a shielded component.
     memo: Option<MemoBytes>,
+
+    /// The gateway the coinbase names, when the miner announces one.
+    mesh_commitment: Option<MinerMeshCommitment>,
+
+    /// Whether coinbases may pay the miner through Ironwood. See
+    /// [`Self::disable_ironwood_rewards`].
+    ironwood_rewards: bool,
 }
 
 /// Builds the coinbase input data for a block Zakura constructs.
@@ -737,7 +845,15 @@ impl MinerParams {
             .map(|memo| MemoBytes::from_bytes(memo.as_bytes()))
             .transpose()?;
 
-        Ok(Self { addr, data, memo })
+        Ok(Self {
+            addr,
+            data,
+            memo,
+            // The gateway is set at startup: this node's ID or the relay
+            // `mining.miner_mesh_gateways` names.
+            mesh_commitment: None,
+            ironwood_rewards: true,
+        })
     }
 
     /// Returns the miner address.
@@ -753,6 +869,28 @@ impl MinerParams {
     /// Returns the miner memo.
     pub fn memo(&self) -> Option<&MemoBytes> {
         self.memo.as_ref()
+    }
+
+    /// Returns the gateway every coinbase names, if the miner announces one.
+    pub fn mesh_commitment(&self) -> Option<MinerMeshCommitment> {
+        self.mesh_commitment
+    }
+
+    /// Makes every coinbase name the gateway in `commitment`.
+    pub fn set_mesh_commitment(&mut self, commitment: MinerMeshCommitment) {
+        self.mesh_commitment = Some(commitment);
+    }
+
+    /// Returns whether coinbases may pay the miner through Ironwood.
+    pub(crate) fn ironwood_rewards(&self) -> bool {
+        self.ironwood_rewards
+    }
+
+    /// Makes every coinbase pay the miner address's transparent receiver, even after NU6.3,
+    /// when it would otherwise pay the address's Ironwood receiver. A coinbase for an address
+    /// without a transparent receiver then fails to build.
+    pub fn disable_ironwood_rewards(&mut self) {
+        self.ironwood_rewards = false;
     }
 
     /// Randomizes the memo.
@@ -776,6 +914,8 @@ impl From<MinerAddress> for MinerParams {
             addr,
             data: None,
             memo: None,
+            mesh_commitment: None,
+            ironwood_rewards: true,
         }
     }
 }
@@ -841,6 +981,13 @@ where
 
     /// Stops speculative preparation for a parent whose template missed its deadline.
     pub(crate) speculation_breaker: SpeculationBreaker,
+
+    /// Records the stages of each template this handler returns.
+    pub(crate) trace: trace::MiningTemplateTrace,
+
+    /// Optional BPv1 proposer hook for template-time commitment and
+    /// solved-block publication.
+    bpv1_proposer: Option<Arc<dyn zakura_node_services::bpv1_proposer::Bpv1ProposerHook>>,
 }
 
 impl<BlockVerifierRouter, SyncStatus> GetBlockTemplateHandler<BlockVerifierRouter, SyncStatus>
@@ -873,6 +1020,8 @@ where
             template_build_slots: Arc::new(Semaphore::new(MAX_TEMPLATE_BUILDS)),
             template_rejections: watch::channel(TemplateRejections::default()).0,
             speculation_breaker: SpeculationBreaker::default(),
+            trace: trace::MiningTemplateTrace::default(),
+            bpv1_proposer: None,
         }
     }
 
@@ -881,9 +1030,42 @@ where
         self.pending_blocks = pending_blocks;
     }
 
-    /// Runs bounded proof work off the async worker, retaining capacity across cancellation.
+    /// Attaches the optional BPv1 proposer hook.
+    pub(crate) fn set_bpv1_proposer(
+        &mut self,
+        proposer: Arc<dyn zakura_node_services::bpv1_proposer::Bpv1ProposerHook>,
+    ) {
+        self.bpv1_proposer = Some(proposer);
+    }
+
+    /// Returns the BPv1 proposer if a template at `height` carries a commitment.
+    ///
+    /// Each template asks once. Selection reserves the commitment output from the answer, and
+    /// the build embeds the commitment only if it receives the proposer.
+    pub(crate) fn template_bpv1_proposer(
+        &self,
+        height: block::Height,
+    ) -> Option<Arc<dyn zakura_node_services::bpv1_proposer::Bpv1ProposerHook>> {
+        self.bpv1_proposer
+            .as_ref()
+            .filter(|proposer| proposer.should_prepare_template(height))
+            .cloned()
+    }
+
+    /// Returns a cloned handle to the optional BPv1 proposer hook, if attached.
+    pub(crate) fn bpv1_proposer(
+        &self,
+    ) -> Option<Arc<dyn zakura_node_services::bpv1_proposer::Bpv1ProposerHook>> {
+        self.bpv1_proposer.clone()
+    }
+
+    /// Runs one template build at a time across RPC clones, where its `work` belongs.
+    ///
+    /// A proof build runs off the async worker and keeps its capacity until it finishes, even
+    /// if the caller stops waiting for it.
     pub(crate) async fn run_template_build<T: Send + 'static>(
         &self,
+        work: TemplateBuildWork,
         build: impl FnOnce() -> T + Send + 'static,
     ) -> RpcResult<T> {
         let permit = tokio::time::timeout(
@@ -899,13 +1081,30 @@ where
         })?
         .map_misc_error()?;
 
-        tokio::task::spawn_blocking(move || {
-            // Dropping the RPC future cannot release capacity while this job still owns work.
-            let _permit = permit;
-            build()
-        })
-        .await
-        .map_misc_error()
+        match work {
+            TemplateBuildWork::ProofFree => {
+                let _permit = permit;
+                // A panic becomes an RPC error, as it does when the build runs on a blocking
+                // thread.
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(build))
+                    .map_err(|panic| {
+                        let message = panic
+                            .downcast_ref::<&str>()
+                            .map(ToString::to_string)
+                            .or_else(|| panic.downcast_ref::<String>().cloned())
+                            .unwrap_or_default();
+                        format!("mining template construction panicked: {message}")
+                    })
+                    .map_misc_error()
+            }
+            TemplateBuildWork::Proof => tokio::task::spawn_blocking(move || {
+                // Dropping the RPC future cannot release capacity while this job still owns work.
+                let _permit = permit;
+                build()
+            })
+            .await
+            .map_misc_error(),
+        }
     }
 
     pub(crate) fn reserve_mined_submission(
@@ -961,6 +1160,23 @@ where
         PreparationWorker<BlockTemplateResponse>,
     )> {
         self.template_preparation_queue.enqueue(template)
+    }
+
+    /// Makes every coinbase this handler builds name the gateway in `commitment`.
+    ///
+    /// Does nothing without miner parameters, because the handler then builds no coinbase.
+    pub(crate) fn set_mesh_commitment(&mut self, commitment: MinerMeshCommitment) {
+        if let Some(miner_params) = &mut self.miner_params {
+            miner_params.set_mesh_commitment(commitment);
+        }
+    }
+
+    /// Makes every coinbase this handler builds pay the miner's transparent receiver. See
+    /// [`MinerParams::disable_ironwood_rewards`].
+    pub(crate) fn disable_ironwood_rewards(&mut self) {
+        if let Some(miner_params) = &mut self.miner_params {
+            miner_params.disable_ironwood_rewards();
+        }
     }
 
     /// Randomizes the coinbase data, if miner parameters are set.
@@ -1052,7 +1268,7 @@ where
 {
     check_synced_to_tip(net, latest_chain_tip)?;
 
-    let block: Block = match block_proposal_bytes.zcash_deserialize_into() {
+    let block = match Block::zcash_deserialize_bounded(&mut block_proposal_bytes.as_slice()) {
         Ok(block) => block,
         Err(parse_error) => {
             tracing::info!(
@@ -1110,44 +1326,88 @@ where
 
 // - State and syncer checks
 
-/// Returns an error if the local best tip's block time is more than
-/// [`MAX_TIME_SINCE_CHAIN_TIP`] older than the local clock.
+/// Why the local best tip is too old to mine on.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum NotSyncedToTip {
+    /// The state has no best tip yet.
+    NoTip,
+    /// The best tip's block time is more than [`MAX_TIME_SINCE_CHAIN_TIP`]
+    /// older than the local clock.
+    TipTooOld {
+        /// The height of the local best tip.
+        local_tip_height: block::Height,
+        /// How much older the tip's block time is than the local clock.
+        time_since_tip: chrono::Duration,
+    },
+}
+
+/// Returns `Ok` if the local best tip's block time is at most
+/// [`MAX_TIME_SINCE_CHAIN_TIP`] older than the local clock, so the node is
+/// synced enough to mine.
 ///
-/// Returns early with `Ok(())` on test networks.
-/// This error might be incorrect if the local clock is skewed.
-pub fn check_synced_to_tip<Tip>(network: &Network, latest_chain_tip: Tip) -> RpcResult<()>
-where
-    Tip: ChainTip + Clone + Send + Sync + 'static,
-{
+/// Always `Ok` on test networks. The answer may be wrong if the local clock
+/// is skewed, and it changes as the clock moves even when the tip does not.
+pub fn synced_to_tip(
+    network: &Network,
+    latest_chain_tip: &impl ChainTip,
+) -> Result<(), NotSyncedToTip> {
     if network.is_a_test_network() {
         return Ok(());
     }
 
     let (local_tip_height, local_tip_time) = latest_chain_tip
         .best_tip_height_and_block_time()
-        .ok_or_misc_error("no chain tip available yet")?;
+        .ok_or(NotSyncedToTip::NoTip)?;
     let time_since_tip = chrono::Utc::now() - local_tip_time;
 
     if time_since_tip > MAX_TIME_SINCE_CHAIN_TIP {
-        tracing::info!(
-            ?time_since_tip,
-            ?local_tip_height,
-            "Zakura has not synced to the chain tip. \
-             Hint: check your network connection, clock, and time zone settings."
-        );
-
-        return Err(ErrorObject::new(
-            NOT_SYNCED_ERROR_CODE,
-            format!(
-                "Zakura has not synced to the chain tip, \
-                 time since local tip: {time_since_tip}, \
-                 local tip: {local_tip_height:?}. \
-                 Hint: check your network connection, clock, and time zone settings."
-            ),
-        ));
+        return Err(NotSyncedToTip::TipTooOld {
+            local_tip_height,
+            time_since_tip,
+        });
     }
 
     Ok(())
+}
+
+/// Returns an error if the local best tip's block time is more than
+/// [`MAX_TIME_SINCE_CHAIN_TIP`] older than the local clock.
+///
+/// [`synced_to_tip`] decides; this turns its answer into the RPC error and
+/// logs a tip that is too old. It returns early with `Ok(())` on test
+/// networks, and the error might be incorrect if the local clock is skewed.
+pub fn check_synced_to_tip<Tip>(network: &Network, latest_chain_tip: Tip) -> RpcResult<()>
+where
+    Tip: ChainTip + Clone + Send + Sync + 'static,
+{
+    match synced_to_tip(network, &latest_chain_tip) {
+        Ok(()) => Ok(()),
+        Err(NotSyncedToTip::NoTip) => Err(ErrorObject::new(
+            LegacyCode::Misc,
+            "no chain tip available yet",
+        )),
+        Err(NotSyncedToTip::TipTooOld {
+            local_tip_height,
+            time_since_tip,
+        }) => {
+            tracing::info!(
+                ?time_since_tip,
+                ?local_tip_height,
+                "Zakura has not synced to the chain tip. \
+                 Hint: check your network connection, clock, and time zone settings."
+            );
+
+            Err(ErrorObject::new(
+                NOT_SYNCED_ERROR_CODE,
+                format!(
+                    "Zakura has not synced to the chain tip, \
+                     time since local tip: {time_since_tip}, \
+                     local tip: {local_tip_height:?}. \
+                     Hint: check your network connection, clock, and time zone settings."
+                ),
+            ))
+        }
+    }
 }
 
 // - State and mempool data fetches
@@ -1202,8 +1462,6 @@ where
         .oneshot(mempool::Request::FullTransactions)
         .await
         .map_err(|error| ErrorObject::new(0, error.to_string()))?;
-
-    // TODO: Order transactions in block templates based on their dependencies
 
     let mempool::Response::FullTransactions {
         transactions,

@@ -7,6 +7,7 @@
 //! And it's unclear if these assumptions match the `zcashd` implementation.
 //! It should be refactored into a cleaner set of request/response pairs (#1515).
 
+use indexmap::IndexSet;
 use std::{
     borrow::Cow,
     collections::HashSet,
@@ -15,7 +16,10 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use zakura_node_services::block_memory::BlockHandle;
+use zakura_node_services::{
+    block_memory::BlockHandle,
+    block_relay::{PendingBlockSendPermit, ServedBlock},
+};
 
 use futures::{future::Either, prelude::*};
 use rand_10::{rng as thread_rng, seq::SliceRandom, RngExt};
@@ -41,18 +45,40 @@ use crate::{
         block_gossip::{BlockAdvert, BlockAdvertError, BLOCK_REQUEST_WAIT},
         connection::peer_tx::PeerTx,
         error::AlreadyErrored,
+        tcp_warmup::WarmupChunk,
         ClientRequest, ClientRequestReceiver, ConnectionInfo, ErrorSlot, InProgressClientRequest,
         MinimumPeerVersion, MustUseClientResponseSender, PeerError, SharedPeerError,
     },
+    peer_registry::PeerRegistryUpdater,
     peer_set::ConnectionTracker,
     protocol::{
-        external::{types::Nonce, InventoryHash, Message},
+        external::{types::Nonce, HashedBlock, InventoryHash, Message},
         internal::{InventoryResponse, Request, Response},
     },
     BannedIps, BoxError, PeerSocketAddr, MAX_TX_INV_IN_SENT_MESSAGE,
 };
 
 use InventoryResponse::*;
+
+/// Choose the checksum from the body returned by lookup, retaining its write permission.
+fn legacy_block_message(
+    served: ServedBlock,
+) -> (Message, block::Hash, Option<PendingBlockSendPermit>) {
+    let ServedBlock {
+        block,
+        pending_send,
+    } = served;
+    let block = HashedBlock::from(block);
+    let hash = block.hash();
+    let message = match pending_send
+        .as_ref()
+        .and_then(PendingBlockSendPermit::attempt_checksum)
+    {
+        Some(checksum) => Message::UncachedBlock(block, checksum.clone()),
+        None => Message::Block(block),
+    };
+    (message, hash, pending_send)
+}
 
 mod peer_tx;
 
@@ -179,6 +205,8 @@ impl Handler {
                     let duration = ping_sent_at.elapsed();
                     Handler::Finished(Ok(Response::Pong(duration)))
                 } else {
+                    // Another ping's pong, such as a warm-up ping's, is handled by the caller.
+                    ignored_msg = Some(Message::Pong(rsp_nonce));
                     Handler::Ping {
                         nonce,
                         ping_sent_at,
@@ -323,7 +351,7 @@ impl Handler {
                 //     (there is no `notfound` message at the end of the batch)
                 if pending_hashes.remove(&block.hash()) {
                     // we are in the middle of the continuous block messages
-                    blocks.push(block);
+                    blocks.push(block.into_block());
                 } else {
                     // We got a block we didn't ask for.
                     //
@@ -360,7 +388,7 @@ impl Handler {
                     // If we got everything we wanted, let the internal client know.
                     let available = blocks
                         .into_iter()
-                        .map(|block| InventoryResponse::Available((block, transient_addr)));
+                        .map(|block| InventoryResponse::Available((block.into(), transient_addr)));
                     Handler::Finished(Ok(Response::Blocks(available.collect())))
                 } else {
                     // Keep on waiting for all the blocks we wanted, until we get them or time out.
@@ -406,7 +434,7 @@ impl Handler {
                     // If we got some of what we wanted, let the internal client know.
                     let available = blocks
                         .into_iter()
-                        .map(|block| InventoryResponse::Available((block, transient_addr)));
+                        .map(|block| InventoryResponse::Available((block.into(), transient_addr)));
                     let missing = pending_hashes.into_iter().map(InventoryResponse::Missing);
 
                     Handler::Finished(Ok(Response::Blocks(available.chain(missing).collect())))
@@ -430,7 +458,13 @@ impl Handler {
                         .iter()
                         .all(|item| matches!(item, InventoryHash::Block(_))) =>
             {
-                let response = Response::BlockHashes(block_hashes(&items[..]).collect());
+                // Truncate rather than reject: zcashd can add one extra hash to a full
+                // response, and a peer can always send the maximum number of junk hashes.
+                let response = Response::BlockHashes(
+                    block_hashes(&items[..])
+                        .take(constants::MAX_FIND_BLOCKS_RESPONSE_HASHES)
+                        .collect(),
+                );
                 if let [InventoryHash::Block(_)] = items[..] {
                     ignored_msg = Some(Message::Inv(items));
                 }
@@ -589,6 +623,11 @@ impl From<Request> for InboundMessage {
 /// reads slowly can hold its connection's loop for minutes with one message.
 const WAITING_ADVERT_PRIORITY_DELAY: Duration = BLOCK_REQUEST_WAIT.checked_div(3).unwrap();
 
+/// How many requested block hashes a connection remembers, to tell late responses from pushes.
+///
+/// A connection writes one request at a time, so late responses come from its last few requests.
+const REQUESTED_BLOCK_MEMORY: usize = 64;
+
 /// Where a connection reads our requests from, and the authorization it rechecks before
 /// writing a block advert.
 pub(crate) struct ConnectionRequests<C> {
@@ -596,8 +635,17 @@ pub(crate) struct ConnectionRequests<C> {
     pub(crate) client_rx: futures::channel::mpsc::Receiver<ClientRequest>,
     /// Block adverts, read even while a request is awaiting its response.
     pub(crate) block_advert_rx: tokio::sync::mpsc::Receiver<BlockAdvert>,
+    /// Warm-up pings, written only when nothing else is ready.
+    pub(crate) warmup_rx: tokio::sync::mpsc::Receiver<WarmupChunk>,
     pub(crate) minimum_peer_version: MinimumPeerVersion<C>,
     pub(crate) bans: BannedIps,
+}
+
+/// A warm-up ping that is waiting for its `pong`.
+#[derive(Debug)]
+struct PendingWarmup {
+    nonce: Nonce,
+    pong: tokio::sync::oneshot::Sender<()>,
 }
 
 /// The channels, services, and associated state for a peer connection.
@@ -647,6 +695,13 @@ where
     /// burst of adverts to one connection does not wait the delay once each.
     advert_waiting_since: Option<tokio::time::Instant>,
 
+    /// Receives warm-up pings from this connection's warm-up task, if it has one.
+    pub(super) warmup_rx: tokio::sync::mpsc::Receiver<WarmupChunk>,
+
+    /// The last warm-up ping, until its `pong` arrives. The warm-up task waits for each `pong`
+    /// before it sends the next ping.
+    pending_warmup: Option<PendingWarmup>,
+
     /// Live authorization, rechecked immediately before advert writes.
     minimum_peer_version: MinimumPeerVersion<C>,
     bans: BannedIps,
@@ -665,6 +720,16 @@ where
 
     /// Reports requested blocks and completed framed writes to gossip schedulers.
     pub(super) block_uploads: super::block_gossip::BlockUploads,
+
+    /// The latest [`REQUESTED_BLOCK_MEMORY`] block hashes this connection requested.
+    ///
+    /// An unrequested block is a push. A block with one of these hashes is a late response to
+    /// a canceled or timed-out request, which the requester has already given up on.
+    requested_blocks: IndexSet<block::Hash>,
+
+    /// Records the block announcements this connection writes, and the blocks the peer
+    /// asks for and is sent, when the node writes trace files.
+    gossip_trace: super::gossip_trace::PeerGossipTrace,
 
     /// Tells the client and peer set whether this connection is free to write a new request.
     pub(super) request_slot: super::client::RequestSlot,
@@ -698,6 +763,13 @@ where
 
     /// Funds the payloads of the current client request's response until its handoff.
     response_charge: Option<InboundCharge>,
+
+    /// Where this connection records how long the peer takes to answer, for choosing block
+    /// sources. `None` when the node keeps no peer registry.
+    delivery_samples: Option<PeerRegistryUpdater>,
+
+    /// When the current client request started being written, if one is outstanding.
+    request_started_at: Option<tokio::time::Instant>,
 }
 
 impl<S, Tx, C> fmt::Debug for Connection<S, Tx, C>
@@ -757,7 +829,7 @@ const COPIED_HEADER_BYTES: u64 =
 /// The decoded bytes a `block` or `tx` message retains while a handler holds it.
 fn decoded_payload_bytes(message: &Message) -> u64 {
     match message {
-        Message::Block(block) => block.decoded_bytes(),
+        Message::Block(block) | Message::UncachedBlock(block, _) => block.decoded_bytes(),
         Message::Tx(transaction) => transaction.transaction().retained_memory_size_bytes(),
         _ => 0,
     }
@@ -774,6 +846,7 @@ where
         ConnectionRequests {
             client_rx,
             block_advert_rx,
+            warmup_rx,
             minimum_peer_version,
             bans,
         }: ConnectionRequests<C>,
@@ -794,11 +867,15 @@ where
             client_rx: client_rx.into(),
             block_advert_rx,
             advert_waiting_since: None,
+            warmup_rx,
+            pending_warmup: None,
             minimum_peer_version,
             bans,
             error_slot,
             peer_tx: peer_tx.into(),
             block_uploads: Default::default(),
+            requested_blocks: IndexSet::new(),
+            gossip_trace: Default::default(),
             request_slot: Default::default(),
             connection_tracker,
             addr_label,
@@ -806,7 +883,27 @@ where
             last_overload_time: None,
             inbound_budget,
             response_charge: None,
+            delivery_samples: None,
+            request_started_at: None,
         }
+    }
+
+    /// Makes this connection record how long the peer takes to answer in `delivery_samples`.
+    pub(super) fn with_delivery_samples(
+        mut self,
+        delivery_samples: Option<PeerRegistryUpdater>,
+    ) -> Self {
+        self.delivery_samples = delivery_samples;
+        self
+    }
+
+    /// Makes this connection write its block gossip to `gossip_trace`.
+    pub(super) fn with_gossip_trace(
+        mut self,
+        gossip_trace: super::gossip_trace::PeerGossipTrace,
+    ) -> Self {
+        self.gossip_trace = gossip_trace;
+        self
     }
 }
 
@@ -924,6 +1021,11 @@ where
                             continue;
                         }
                         req = self.client_rx.next() => Either::Right(req),
+                        // A closed warm-up channel disables only this branch.
+                        Some(chunk) = self.warmup_rx.recv() => {
+                            self.send_warmup_ping(chunk).await;
+                            continue;
+                        }
                     };
                     match incoming {
                         Either::Left(None) => {
@@ -952,6 +1054,7 @@ where
                         Either::Right(Some(req)) => {
                             // The request may wait for the peer writer before the state changes.
                             self.request_slot.set_busy(true);
+                            self.request_started_at = Some(tokio::time::Instant::now());
                             let span = req.span.clone();
                             self.handle_client_request(req).instrument(span).await
                         }
@@ -989,7 +1092,8 @@ where
                     // - cancellation, then
                     // - timeout, then
                     // - peer messages, then
-                    // - block adverts.
+                    // - block adverts, then
+                    // - warm-up pings.
                     //
                     // (Messages to other peers are processed concurrently.)
                     //
@@ -1030,6 +1134,7 @@ where
                                 }
                                 // Other request timeouts fail the request.
                                 State::AwaitingResponse { tx, .. } => {
+                                    self.record_advertised_block_miss(tx.advertised_block.as_ref());
                                     let _ = tx.send(Err(e.into()));
                                     State::AwaitingRequest
                                 }
@@ -1043,6 +1148,10 @@ where
                         msg = peer_rx.next().instrument(span.clone()), if !advert_due => msg,
                         Some(advert) = self.block_advert_rx.recv() => {
                             self.send_block_advert(advert, overdue_advert_wait).await;
+                            continue;
+                        }
+                        Some(chunk) = self.warmup_rx.recv() => {
+                            self.send_warmup_ping(chunk).await;
                             continue;
                         }
                     };
@@ -1179,6 +1288,10 @@ where
     /// Writes a block advert's `inv`, after rechecking the peer's live authorization, and
     /// acknowledges it once the local write completes.
     ///
+    /// If the advert pushes the block, the connection writes the block before its `inv`. A peer
+    /// that verifies the pushed block ignores the `inv`, and any other peer requests the block.
+    /// If the inbound service cannot supply the block, the connection writes only the `inv`.
+    ///
     /// `overdue_wait` is how long the queue had waited when this turn decided that the advert
     /// goes before the next peer message, or `None` when it goes out in a gap between them.
     ///
@@ -1208,6 +1321,85 @@ where
         )
         .increment(1);
 
+        let BlockAdvert {
+            hash,
+            push,
+            result,
+            pending_send,
+        } = advert;
+        let mut result = Some(result);
+
+        if push {
+            match self.advertised_block_body(hash).await {
+                Some(block) => {
+                    let (message, _, body_permit) = legacy_block_message(block);
+                    if matches!((&pending_send, &body_permit), (Some(advert), Some(body)) if advert != body)
+                    {
+                        // A newer attempt has replaced the body. It owns its own delivery.
+                        return;
+                    }
+                    if !self
+                        .send_advert_message(
+                            message,
+                            hash,
+                            &mut result,
+                            body_permit.or_else(|| pending_send.clone()),
+                        )
+                        .await
+                    {
+                        return;
+                    }
+                    // The push stands in for the peer's getdata and our response.
+                    self.block_uploads.advertised(hash);
+                    self.block_uploads.requested(hash);
+                    self.block_uploads.written(hash);
+                    self.gossip_trace.block_sent(hash);
+                    metrics::counter!("peer.block_gossip.block_pushes").increment(1);
+                }
+                None => {
+                    metrics::counter!("peer.block_gossip.block_push_unavailable").increment(1);
+                }
+            }
+        }
+
+        let inv = Message::Inv(vec![InventoryHash::Block(hash)]);
+        if self
+            .send_advert_message(inv, hash, &mut result, pending_send)
+            .await
+        {
+            // Mark the write before reading the peer's next message, which can be its getdata.
+            self.block_uploads.advertised(hash);
+            self.gossip_trace.block_inv_sent(hash);
+            if let Some(result) = result {
+                let _ = result.send(Ok(()));
+            }
+        }
+    }
+
+    /// Remembers `hashes` as requested, forgetting the oldest hashes beyond
+    /// [`REQUESTED_BLOCK_MEMORY`].
+    fn remember_requested_blocks(&mut self, hashes: &IndexSet<block::Hash>) {
+        for hash in hashes {
+            self.requested_blocks.shift_remove(hash);
+            if self.requested_blocks.len() == REQUESTED_BLOCK_MEMORY {
+                self.requested_blocks.shift_remove_index(0);
+            }
+            self.requested_blocks.insert(*hash);
+        }
+    }
+
+    /// Writes one message of the advert for `hash`, after rechecking the peer's live
+    /// authorization.
+    ///
+    /// Returns true if the message was written. Otherwise, takes `result` to send it the
+    /// failure, and closes the connection if the write failed.
+    async fn send_advert_message(
+        &mut self,
+        msg: Message,
+        hash: block::Hash,
+        result: &mut Option<tokio::sync::oneshot::Sender<Result<(), BlockAdvertError>>>,
+        pending_send: Option<PendingBlockSendPermit>,
+    ) -> bool {
         let address = self.connection_info.connected_addr.get_transient_addr();
         let version = self.connection_info.remote.version;
         let minimum = &mut self.minimum_peer_version;
@@ -1215,30 +1407,89 @@ where
         let delivery = self
             .peer_tx
             .send_authorized(
-                Message::Inv(vec![InventoryHash::Block(advert.hash)]),
+                msg,
                 || {
-                    version >= minimum.current()
+                    // Validation can withdraw the advert while writer readiness is pending.
+                    result.as_ref().is_some_and(|result| !result.is_closed())
+                        && version >= minimum.current()
                         && !address.is_some_and(|addr| bans.contains(addr.ip()))
                 },
+                pending_send.clone(),
             )
             .await;
         match delivery {
-            Ok(true) => {
-                // Mark the write before reading the peer's next message, which can be its getdata.
-                self.block_uploads.advertised(advert.hash);
-                let _ = advert.result.send(Ok(()));
-            }
+            Ok(true) => true,
             Ok(false) => {
-                debug!(hash = ?advert.hash, "not advertising block: peer authorization was revoked");
-                let _ = advert
-                    .result
-                    .send(Err(BlockAdvertError::AuthorizationRevoked));
+                debug!(
+                    ?hash,
+                    "not advertising block: cancelled or peer authorization revoked"
+                );
+                if let Some(result) = result.take() {
+                    let error = if pending_send
+                        .as_ref()
+                        .is_some_and(|permit| permit.try_start_write(|| ()).is_none())
+                    {
+                        BlockAdvertError::SubmissionWithdrawn
+                    } else {
+                        BlockAdvertError::AuthorizationRevoked
+                    };
+                    let _ = result.send(Err(error));
+                }
+                false
             }
             Err(error) => {
                 let error = SharedPeerError::from(error);
-                let _ = advert.result.send(Err(error.clone().into()));
+                if let Some(result) = result.take() {
+                    let _ = result.send(Err(error.clone().into()));
+                }
                 self.fail_with(error).await;
+                false
             }
+        }
+    }
+
+    /// Returns the body of the advertised block `hash` from the inbound service.
+    ///
+    /// The inbound service serves a mined block before it commits, and a relayed block from
+    /// state. Returns `None` if the service fails, or no longer has the block.
+    async fn advertised_block_body(&mut self, hash: block::Hash) -> Option<ServedBlock> {
+        let request = Request::BlocksByHash(std::iter::once(hash).collect());
+        // The inbound service has its own timeout layer.
+        let response = self.svc.ready().await.ok()?.call(request).await.ok()?;
+        let Response::Blocks(blocks) = response else {
+            return None;
+        };
+        let (block, _) = blocks.first()?.available()?;
+        Some(block.into_served())
+    }
+
+    /// Writes a warm-up ping and records it as awaiting its `pong`.
+    ///
+    /// Leaves any outstanding request in place. The connection keeps the warm-up permit until
+    /// the send finishes or failure cleanup completes, even if the warm-up task times out.
+    async fn send_warmup_ping(&mut self, chunk: WarmupChunk) {
+        let WarmupChunk {
+            nonce,
+            padding,
+            permit,
+            written,
+            pong,
+        } = chunk;
+        let Some(_write_permit) = permit.upgrade() else {
+            return;
+        };
+        if written.send(()).is_err() {
+            // The warm-up stopped while the ping was queued.
+            return;
+        }
+
+        match self
+            .peer_tx
+            .send(Message::PaddedPing { nonce, padding })
+            .await
+        {
+            Ok(()) => self.pending_warmup = Some(PendingWarmup { nonce, pong }),
+            Err(error) => self.fail_with(error).await,
         }
     }
 
@@ -1281,8 +1532,13 @@ where
             // Block adverts reach the connection through its advert queue, which the peer set's
             // block advertiser fills. A `Client` caller that sends one as an ordinary request,
             // such as an isolated connection, gets an error instead of an `inv`.
-            (_, AdvertiseBlock(..) | AdvertiseBlockToAll(_) | AdvertiseMinedBlock(_)) => {
+            // Pushes are an option of these adverts.
+            (_, AdvertiseBlock(..) | AdvertiseBlockToAll(_) | AdvertiseMinedBlock(_) | PushBlock(..)) => {
                 Ok(Handler::Finished(Err(PeerError::AdvertRequiresDedicatedService)))
+            }
+            // The peer set picks the peer for a hedge and sends it an ordinary `BlocksByHash`.
+            (_, BlockByHashPrimary { .. } | BlockByHashHedge { .. }) => {
+                Ok(Handler::Finished(Err(PeerError::HedgeRequiresPeerSet)))
             }
             (Failed, request) => panic!(
                 "failed connection cannot handle new request: {:?}, client_receiver: {:?}",
@@ -1329,6 +1585,7 @@ where
             }
 
             (AwaitingRequest, BlocksByHash(hashes) | BlocksByHashFrom { hashes, .. }) => {
+                self.remember_requested_blocks(&hashes);
                 self
                     .peer_tx
                     .send(Message::GetData(
@@ -1457,7 +1714,7 @@ where
 
         let Some(_unsolicited_charge) = self.charge_unsolicited(&msg) else {
             metrics::counter!("zcash.net.in.discarded", "reason" => "inbound_budget").increment(1);
-            debug!("TCP inbound bytes exhausted: dropping unsolicited transaction");
+            debug!("TCP inbound bytes exhausted: dropping unsolicited transaction or block");
             return None;
         };
 
@@ -1469,6 +1726,8 @@ where
                 }
                 Consumed
             }
+            // The decoder returns padded pings as `Ping`, so peers never send this variant.
+            Message::PaddedPing { .. } => Unused,
             // These messages shouldn't be sent outside of a handshake.
             Message::Version { .. } => {
                 self.fail_with(PeerError::DuplicateHandshake).await;
@@ -1494,14 +1753,31 @@ where
                 debug!(%msg, "got notfound message unsolicited or from canceled request");
                 Unused
             }
-            Message::Pong(_) => {
-                debug!(%msg, "got pong message unsolicited or from canceled request");
+            Message::Pong(nonce) => {
+                if let Some(pending) = self
+                    .pending_warmup
+                    .take_if(|pending| pending.nonce == nonce)
+                {
+                    let _ = pending.pong.send(());
+                    Consumed
+                } else {
+                    debug!(%msg, "got pong message unsolicited or from canceled request");
+                    Unused
+                }
+            }
+            Message::Block(ref block) if self.requested_blocks.contains(&block.hash()) => {
+                debug!(%msg, "got block message from canceled request");
                 Unused
             }
-            Message::Block(_) => {
-                debug!(%msg, "got block message unsolicited or from canceled request");
-                Unused
-            }
+            Message::Block(ref block) => Request::PushBlock(
+                block.clone().into_block(),
+                self.connection_info
+                    .connected_addr
+                    .get_transient_addr()
+                    .map(Into::into),
+            )
+            .into(),
+            Message::UncachedBlock(..) => Unused,
             Message::Headers(_) => {
                 debug!(%msg, "got headers message unsolicited or from canceled request");
                 Unused
@@ -1599,7 +1875,10 @@ where
                         .any(|item| matches!(item, InventoryHash::Block(_))) =>
                 {
                     let hashes = block_hashes(items)
-                        .inspect(|hash| self.block_uploads.requested(*hash))
+                        .inspect(|hash| {
+                            self.block_uploads.requested(*hash);
+                            self.gossip_trace.block_getdata_received(*hash);
+                        })
                         .collect();
 
                     if self.connection_info.is_protected_peer {
@@ -1688,12 +1967,12 @@ where
 
     /// Charge an unsolicited message until its handler ends, or refuse it.
     ///
-    /// Only a transaction carries a charge. An unsolicited block has no retained owner.
+    /// Only a pushed transaction or block carries a charge.
     /// Nothing waits for unsolicited work, so a saturated budget refuses it, as a full
     /// queue does.
     fn charge_unsolicited(&self, msg: &Message) -> Option<InboundCharge> {
         let bytes = match msg {
-            Message::Tx(_) => decoded_payload_bytes(msg),
+            Message::Tx(_) | Message::Block(_) => decoded_payload_bytes(msg),
             _ => 0,
         };
         self.inbound_budget.try_charge(bytes)
@@ -1736,7 +2015,7 @@ where
         let tmp_state = std::mem::replace(&mut self.state, State::Failed);
 
         if let State::AwaitingResponse {
-            handler: Handler::Finished(response),
+            handler: Handler::Finished(mut response),
             tx,
             span,
         } = tmp_state
@@ -1760,6 +2039,19 @@ where
 
             if matches!(response, Ok(Response::Blocks(_))) {
                 self.request_slot.set_block_request_unanswered(false);
+            }
+            // Capture transfer time here. Only the verifier can credit this particular body.
+            let started = self.request_started_at.take();
+            if let Ok(reply @ Response::Blocks(_)) = &mut response {
+                if let Some(started) = started {
+                    reply.observe_block_delivery(
+                        &self.request_slot,
+                        self.delivery_samples.clone(),
+                        started.elapsed(),
+                    );
+                }
+            } else {
+                self.record_advertised_block_miss(tx.advertised_block.as_ref());
             }
 
             let _ = tx.send(response.map_err(Into::into));
@@ -1901,15 +2193,31 @@ where
                 for block in blocks.into_iter() {
                     match block {
                         Available((block, _)) => {
-                            let hash = block.hash();
-                            if let Err(e) = self.peer_tx.send(Message::Block(block)).await {
-                                self.fail_with(e).await;
-                                return;
+                            let (message, hash, pending_send) =
+                                legacy_block_message(block.into_served());
+                            match self
+                                .peer_tx
+                                .send_authorized(message, || true, pending_send)
+                                .await
+                            {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    self.block_uploads.unavailable(hash);
+                                    self.gossip_trace.block_unavailable(hash);
+                                    missing_hashes.push(hash.into());
+                                    continue;
+                                }
+                                Err(error) => {
+                                    self.fail_with(error).await;
+                                    return;
+                                }
                             }
                             self.block_uploads.written(hash);
+                            self.gossip_trace.block_sent(hash);
                         }
                         Missing(hash) => {
                             self.block_uploads.unavailable(hash);
+                            self.gossip_trace.block_unavailable(hash);
                             missing_hashes.push(hash.into());
                         }
                     }
@@ -2098,6 +2406,16 @@ impl<S, Tx, C> Connection<S, Tx, C>
 where
     Tx: Sink<Message, Error = SerializationError> + Unpin,
 {
+    /// Record a dispatched advertiser's miss before another request can update the same slot.
+    fn record_advertised_block_miss(&self, advertised: Option<&super::AdvertisedBlockRequest>) {
+        if let Some(route) = advertised {
+            self.request_slot.mark_announced_block_missed();
+            if let Some(registry) = &self.delivery_samples {
+                registry.trace_block_missed(*route == super::AdvertisedBlockRequest::Hedge);
+            }
+        }
+    }
+
     /// Update the connection state metrics for this connection,
     /// using `extra_state_info` as additional state information.
     ///
@@ -2212,6 +2530,9 @@ where
             // Accessing the error slot locks a threaded std::sync::Mutex, which
             // can block the current async task thread. We briefly lock the mutex
             // to clone the error.
+            if !tx.is_canceled() {
+                self.record_advertised_block_miss(tx.advertised_block.as_ref());
+            }
             let _ = tx.send(Err(error.clone()));
         }
 

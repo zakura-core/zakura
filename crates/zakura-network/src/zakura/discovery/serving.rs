@@ -17,7 +17,10 @@ use super::{
         BlockSyncServiceSummary, DiscoveryMessage, DiscoveryWireError, GetPeers, GetServices,
         HeaderSyncServiceSummary, ServiceSummaryEnvelope, ZakuraDiscoveryHandle, ZakuraServiceId,
     },
-    wire::{peers_cap, services_cap, GET_PEERS, GET_SERVICES, LARGEST_PEERS, LARGEST_SERVICES},
+    wire::{
+        records_within, served_peers_cap, services_cap, GET_PEERS, GET_SERVICES, LARGEST_PEERS,
+        LARGEST_SERVICES,
+    },
 };
 use crate::zakura::{
     regulation::{
@@ -149,7 +152,31 @@ impl ServingCapacity {
     }
 }
 
+#[cfg(test)]
+impl ServingCapacity {
+    /// The node-wide capacity of `GetPeers` and of `GetServices`, in that
+    /// order, so a test can read what each row holds.
+    pub(super) fn rows(&self) -> [&ServeCapacity; 2] {
+        [&self.get_peers, &self.get_services]
+    }
+}
+
 impl Serving {
+    /// Reports each commitment of `recv`'s requests on its stream's tap, if
+    /// it has one, with the frame each admitted request was read as. Call it
+    /// before `recv`'s reader can read a frame.
+    #[cfg(any(test, zakura_sim))]
+    pub(super) fn observe(&self, recv: &crate::zakura::FramedRecv) {
+        let Some(tap) = recv.stream_tap() else {
+            return;
+        };
+        tap.tag_frames();
+        self.get_peers
+            .observe_with(tap.clone(), GET_PEERS.message_type);
+        self.get_services
+            .observe_with(tap.clone(), GET_SERVICES.message_type);
+    }
+
     /// Waits until this session has written every answer it admitted.
     pub(super) fn answers_written(&self) -> AnswersWritten {
         AnswersWritten([
@@ -190,7 +217,7 @@ impl Produce for PeerSampler {
     type Message = DiscoveryMessage;
 
     fn response_cap(&self, query: &GetPeers) -> ResponseCap {
-        peers_cap(query.limit)
+        served_peers_cap(query.limit)
     }
 
     async fn produce(
@@ -211,6 +238,10 @@ impl Produce for PeerSampler {
                 &query.exclude_node_ids,
             )
             .await;
+        // A record's ML-DSA-65 key and signature make a full sample larger
+        // than this node sends. The answer carries the first records that
+        // fit: 12 of a default node's, 7 of the largest.
+        let records = records_within(records, served_peers_cap(query.limit).bytes);
         sink.finish(&DiscoveryMessage::Peers { records })
             .map_err(|error| ServeEnd::LocalFault(error.to_string()))
     }

@@ -13,11 +13,9 @@ use std::{
 
 use super::*;
 use crate::{
+    peer::BlockAnnouncements,
     peer_set::ActiveConnectionCounter,
-    zakura::{
-        Peer as ZakuraServicePeer, Service as ZakuraService, Stream, ZakuraPeerId,
-        ZakuraUpgradeOutcome,
-    },
+    zakura::{ZakuraPeerId, ZakuraUpgradeOutcome},
     P2pStack,
 };
 use tokio::io::duplex;
@@ -44,6 +42,18 @@ where
 
 fn peer_addr(port: u16) -> PeerSocketAddr {
     SocketAddr::from((Ipv4Addr::LOCALHOST, port)).into()
+}
+
+#[test]
+fn serialization_error_metric_labels_ignore_details() {
+    for detail in ["first error detail", "second error detail"] {
+        let error = SerializationError::from(std::io::Error::other(detail));
+        assert_eq!(serialization_error_metric_label(&error), "io");
+        assert_eq!(
+            serialization_error_metric_label(&SerializationError::Parse(detail)),
+            "parse",
+        );
+    }
 }
 
 #[test]
@@ -83,25 +93,14 @@ fn diagnostic_remote_addr_excludes_proxy_connection_identifiers() {
 
 #[test]
 fn noncanonical_shielded_proof_size_gets_ban_score() {
-    let addr = peer_addr(8233);
-    let change = inbound_error_address_change(
-        addr,
-        PeerServices::NODE_NETWORK,
-        &SerializationError::NonCanonicalShieldedProofSize,
-    );
-
-    assert_eq!(change.addr(), addr);
     assert_eq!(
-        change.misbehavior_score(),
+        inbound_error_misbehavior_score(&SerializationError::NonCanonicalShieldedProofSize),
         constants::MAX_PEER_MISBEHAVIOR_SCORE
     );
-
-    let ordinary_parser_error = inbound_error_address_change(
-        addr,
-        PeerServices::NODE_NETWORK,
-        &SerializationError::Parse("test parser error"),
+    assert_eq!(
+        inbound_error_misbehavior_score(&SerializationError::Parse("test parser error")),
+        0
     );
-    assert_eq!(ordinary_parser_error.misbehavior_score(), 0);
 }
 
 fn test_config(p2p_stack: P2pStack) -> Config {
@@ -140,9 +139,8 @@ async fn negotiate_test_pair(
     let local_min_version = MinimumPeerVersion::new(NoChainTip, &local_config.network);
     let remote_min_version = MinimumPeerVersion::new(NoChainTip, &remote_config.network);
 
-    let local_services = configured_advertised_services(&local_config, PeerServices::NODE_NETWORK);
-    let remote_services =
-        configured_advertised_services(&remote_config, PeerServices::NODE_NETWORK);
+    let local_services = local_config.handshake_services(PeerServices::NODE_NETWORK);
+    let remote_services = remote_config.handshake_services(PeerServices::NODE_NETWORK);
     let local_user_agent = TEST_LOCAL_USER_AGENT.to_string();
     let remote_user_agent = TEST_REMOTE_USER_AGENT.to_string();
 
@@ -245,25 +243,6 @@ fn test_handshake_with_connector(
         .unwrap()
 }
 
-/// A no-op service used to start a real Zakura
-/// endpoint in tests without wiring an application service.
-#[derive(Debug)]
-struct DropSink;
-
-impl ZakuraService for DropSink {
-    fn name(&self) -> &'static str {
-        "drop"
-    }
-
-    fn streams(&self) -> &[Stream] {
-        &[]
-    }
-
-    fn add_peer(&self, _peer: ZakuraServicePeer) {}
-
-    fn remove_peer(&self, _peer: &ZakuraPeerId, _conn_id: crate::zakura::ZakuraConnId) {}
-}
-
 /// Starts a real Zakura endpoint over loopback QUIC for an upgrade test.
 ///
 /// Each endpoint gets an explicit test-only iroh identity and a temporary
@@ -276,11 +255,19 @@ async fn start_test_zakura_endpoint() -> crate::zakura::ZakuraEndpoint {
 /// Starts a real Zakura endpoint that publishes active peers to a registry.
 async fn start_test_zakura_endpoint_with_registry() -> (crate::zakura::ZakuraEndpoint, PeerRegistry)
 {
+    start_test_zakura_endpoint_listening("127.0.0.1:0").await
+}
+
+/// [`start_test_zakura_endpoint_with_registry`], with its QUIC socket bound to
+/// `listen_addr`.
+async fn start_test_zakura_endpoint_listening(
+    listen_addr: &str,
+) -> (crate::zakura::ZakuraEndpoint, PeerRegistry) {
     let key_index = TEST_ZAKURA_SECRET_KEY_COUNTER.fetch_add(1, Ordering::Relaxed) % 255 + 1;
     let key_byte = u8::try_from(key_index).expect("key index is in 1..=255 due to modulo");
     let secret = format!("{key_byte:02x}").repeat(32);
     let mut config: Config = toml::from_str(&format!(
-        "p2p_stack = 'dual'\nzakura_node_secret_key = '{secret}'\n[zakura]\nlisten_addr = '127.0.0.1:0'"
+        "p2p_stack = 'dual'\ncache_dir = false\nzakura_node_secret_key = '{secret}'\n[zakura]\nlisten_addr = '{listen_addr}'"
     ))
     .expect("test Zakura config with explicit identity key must parse");
     config.identity_dir = crate::config::test_identity_dir();
@@ -288,10 +275,10 @@ async fn start_test_zakura_endpoint_with_registry() -> (crate::zakura::ZakuraEnd
     let peer_registry = PeerRegistry::default();
     let endpoint = crate::zakura::spawn_zakura_endpoint_with_peer_registry(
         &config,
-        |_supervisor, _trace| Arc::new(DropSink) as Arc<dyn ZakuraService>,
         None,
         Vec::new(),
         peer_registry.clone(),
+        None,
     )
     .await
     .expect("Zakura endpoint starts")
@@ -333,11 +320,13 @@ async fn mutual_p2p_v2_legacy_upgrade_forms_zakura_connection() {
         data_stream: local_stream,
         connected_addr: ConnectedAddr::new_outbound_direct(peer_addr(18233)),
         connection_tracker: local_counter.track_connection(),
+        deadline: Instant::now() + constants::HANDSHAKE_TIMEOUT,
     }));
     let remote_task = tokio::spawn(remote_handshake.oneshot(HandshakeRequest {
         data_stream: remote_stream,
         connected_addr: ConnectedAddr::new_inbound_direct(peer_addr(28233)),
         connection_tracker: remote_counter.track_connection(),
+        deadline: Instant::now() + constants::HANDSHAKE_TIMEOUT,
     }));
 
     let local_error = local_task.await.unwrap().unwrap_err();
@@ -402,6 +391,174 @@ async fn mutual_p2p_v2_legacy_upgrade_forms_zakura_connection() {
 
     assert!(local_peer_registry.connected_peers().is_empty());
     assert!(remote_peer_registry.connected_peers().is_empty());
+}
+
+/// Two dual-stack nodes whose native QUIC dial can never complete, as when a
+/// firewall drops UDP between them, keep their legacy connection: each side's
+/// hand-off gives up before the handshake times out, and the legacy handshake
+/// completes on both ends. That holds even when the initiator's TCP connect
+/// used up a second of the connector's timeout.
+#[tokio::test]
+async fn mutual_upgrade_keeps_legacy_when_native_dial_cannot_reach_the_peer() {
+    let _init_guard = zakura_test::init();
+
+    if zakura_test::net::zebra_skip_ipv6_tests() {
+        return;
+    }
+
+    // An IPv4-only socket can't send to the responder's IPv6-only one, so every
+    // native dial fails while the legacy stream works.
+    let (local_endpoint, local_peer_registry) =
+        start_test_zakura_endpoint_listening("127.0.0.1:0").await;
+    let (remote_endpoint, remote_peer_registry) =
+        start_test_zakura_endpoint_listening("[::1]:0").await;
+
+    let (local_stream, remote_stream) = duplex(16 * 1024);
+    let (address_book_tx, _address_book_rx) = tokio::sync::mpsc::channel(8);
+
+    let mut local_counter = ActiveConnectionCounter::new_counter();
+    let mut remote_counter = ActiveConnectionCounter::new_counter();
+
+    let local_handshake = test_handshake_with_connector(
+        test_config(P2pStack::Dual),
+        address_book_tx.clone(),
+        local_endpoint.connector(),
+        local_peer_registry,
+    );
+    let remote_handshake = test_handshake_with_connector(
+        test_config(P2pStack::Dual),
+        address_book_tx,
+        remote_endpoint.connector(),
+        remote_peer_registry,
+    );
+
+    // The connector's deadline, a second after its timeout started, as if the
+    // TCP connect took that long. The connector's timeout layer drops the
+    // handshake at the same deadline.
+    let local_deadline =
+        Instant::now() + constants::HANDSHAKE_TIMEOUT - std::time::Duration::from_secs(1);
+    let local_task = tokio::spawn(tokio::time::timeout_at(
+        local_deadline,
+        local_handshake.oneshot(HandshakeRequest {
+            data_stream: local_stream,
+            connected_addr: ConnectedAddr::new_outbound_direct(peer_addr(18233)),
+            connection_tracker: local_counter.track_connection(),
+            deadline: local_deadline,
+        }),
+    ));
+    let remote_task = tokio::spawn(remote_handshake.oneshot(HandshakeRequest {
+        data_stream: remote_stream,
+        connected_addr: ConnectedAddr::new_inbound_direct(peer_addr(28233)),
+        connection_tracker: remote_counter.track_connection(),
+        deadline: Instant::now() + constants::HANDSHAKE_TIMEOUT,
+    }));
+
+    let local = local_task
+        .await
+        .expect("the initiator handshake task ends")
+        .expect("the initiator handshake finishes before the connector's deadline");
+    let remote = remote_task
+        .await
+        .expect("the responder handshake task ends");
+    assert!(
+        local.is_ok(),
+        "the initiator lost the legacy connection: {:?}",
+        local.err()
+    );
+    assert!(
+        remote.is_ok(),
+        "the responder lost the legacy connection: {:?}",
+        remote.err()
+    );
+
+    drop((local, remote));
+    local_endpoint.shutdown().await;
+    remote_endpoint.shutdown().await;
+}
+
+/// The outbound connector's timeout counts its TCP connect, so the connector
+/// gives the handshake the same deadline. A dual peer whose native dial can
+/// never complete keeps the legacy connection even when a second of that
+/// timeout passed before the connect.
+#[tokio::test]
+async fn connector_keeps_legacy_when_its_connect_used_part_of_the_timeout() {
+    use tower::Layer;
+
+    let _init_guard = zakura_test::init();
+
+    if zakura_test::net::zebra_skip_ipv6_tests() {
+        return;
+    }
+
+    // An IPv4-only socket can't send to the responder's IPv6-only one, so every
+    // native dial fails while TCP works.
+    let (local_endpoint, local_peer_registry) =
+        start_test_zakura_endpoint_listening("127.0.0.1:0").await;
+    let (remote_endpoint, remote_peer_registry) =
+        start_test_zakura_endpoint_listening("[::1]:0").await;
+    let (address_book_tx, _address_book_rx) = tokio::sync::mpsc::channel(8);
+    let local_handshake = test_handshake_with_connector(
+        test_config(P2pStack::Dual),
+        address_book_tx.clone(),
+        local_endpoint.connector(),
+        local_peer_registry,
+    );
+    let remote_handshake = test_handshake_with_connector(
+        test_config(P2pStack::Dual),
+        address_book_tx,
+        remote_endpoint.connector(),
+        remote_peer_registry,
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a loopback listener binds");
+    let listen_addr = listener.local_addr().expect("the listener has an address");
+
+    // The connector under the same timeout layer as in production.
+    let mut connector = tower::timeout::TimeoutLayer::new(constants::HANDSHAKE_TIMEOUT)
+        .layer(crate::peer::Connector::new(local_handshake));
+    let mut local_counter = ActiveConnectionCounter::new_counter();
+    let connecting = connector
+        .ready()
+        .await
+        .expect("the connector is ready")
+        .call(crate::peer::OutboundConnectorRequest {
+            addr: listen_addr.into(),
+            connection_tracker: local_counter.track_connection(),
+        });
+    // A second of the timeout passes before the connect starts.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let local_task = tokio::spawn(connecting);
+
+    let (stream, addr) = tokio::time::timeout(constants::HANDSHAKE_TIMEOUT, listener.accept())
+        .await
+        .expect("the connector dials within its timeout")
+        .expect("the dial arrives");
+    let mut remote_counter = ActiveConnectionCounter::new_counter();
+    let remote = remote_handshake
+        .oneshot(HandshakeRequest {
+            data_stream: stream,
+            connected_addr: ConnectedAddr::new_inbound_direct(addr.into()),
+            connection_tracker: remote_counter.track_connection(),
+            deadline: Instant::now() + constants::HANDSHAKE_TIMEOUT,
+        })
+        .await;
+    let local = local_task.await.expect("the connector task ends");
+    assert!(
+        local.is_ok(),
+        "the connector lost the legacy connection: {:?}",
+        local.err()
+    );
+    assert!(
+        remote.is_ok(),
+        "the responder lost the legacy connection: {:?}",
+        remote.err()
+    );
+
+    drop((local, remote));
+    local_endpoint.shutdown().await;
+    remote_endpoint.shutdown().await;
 }
 
 /// An inbound legacy peer that sends a valid upgrade `Init`, receives our
@@ -504,7 +661,7 @@ async fn responder_upgrade_keeps_legacy_when_native_dial_never_registers() {
         nonces,
         local_node_id,
         local_direct_addresses,
-        ResponderRegistrationWait::TestTimeout(std::time::Duration::from_millis(50)),
+        Instant::now() + std::time::Duration::from_millis(50),
     );
 
     let (outcome, _held_peer_conn) = tokio::join!(
@@ -577,7 +734,7 @@ async fn responder_upgrade_disconnects_on_malformed_prelude() {
         nonces,
         vec![1u8; 32],
         vec![b"127.0.0.1:1".to_vec()],
-        ResponderRegistrationWait::Production,
+        Instant::now() + constants::HANDSHAKE_TIMEOUT,
     );
 
     let (outcome, _held_peer_conn) = tokio::join!(
@@ -673,6 +830,7 @@ async fn initiator_upgrade_disconnects_on_malformed_prelude() {
         nonces,
         vec![1u8; 32],
         vec![b"127.0.0.1:1".to_vec()],
+        Instant::now() + constants::HANDSHAKE_TIMEOUT,
     );
 
     let (outcome, _held_peer_conn) = tokio::join!(
@@ -691,10 +849,9 @@ async fn initiator_upgrade_disconnects_on_malformed_prelude() {
     assert!(!error.is_neutral_disconnect());
 }
 
-/// The legacy handshake runs the initiator upgrade inside `HANDSHAKE_TIMEOUT`,
-/// which is shorter than the native registration wait. When that timeout drops
-/// the upgrade, the maintained native dial the upgrade started must stop too,
-/// once its in-flight attempt ends.
+/// The legacy handshake can drop an initiator upgrade before its hand-off
+/// returns, as at the hand-off deadline. When it does, the maintained native
+/// dial the upgrade started must stop too, once its in-flight attempt ends.
 /// Otherwise a legacy responder that advertises an unreachable Zakura address
 /// leaks one redialing task per upgrade.
 ///
@@ -745,8 +902,9 @@ async fn timed_out_initiator_upgrade_does_not_leak_upgrade_dial() {
             .as_bytes()
             .to_vec(),
         vec![b"192.0.2.1:1".to_vec()],
-        ResponderRegistrationWait::Production,
+        Instant::now() + constants::HANDSHAKE_TIMEOUT,
     );
+    // A hand-off deadline past the handshake timeout, so the timeout drops it.
     let initiator = tokio::time::timeout(
         constants::HANDSHAKE_TIMEOUT,
         run_initiator_upgrade(
@@ -756,6 +914,7 @@ async fn timed_out_initiator_upgrade_does_not_leak_upgrade_dial() {
             nonces,
             local_node_id,
             local_direct_addresses,
+            Instant::now() + 2 * constants::HANDSHAKE_TIMEOUT,
         ),
     );
 
@@ -782,11 +941,9 @@ async fn timed_out_initiator_upgrade_does_not_leak_upgrade_dial() {
 async fn p2p_v2_service_bit_advertisement_preserves_user_agent() {
     let _init_guard = zakura_test::init();
 
-    assert!(!configured_advertised_services(
-        &test_config(P2pStack::Legacy),
-        PeerServices::NODE_NETWORK | PeerServices::NODE_P2P_V2,
-    )
-    .contains(PeerServices::NODE_P2P_V2));
+    assert!(!test_config(P2pStack::Legacy)
+        .handshake_services(PeerServices::NODE_NETWORK | PeerServices::NODE_P2P_V2)
+        .contains(PeerServices::NODE_P2P_V2));
 
     let (disabled_peer_seen_by_enabled, enabled_peer_seen_by_disabled) =
         negotiate_test_pair(test_config(P2pStack::Dual), test_config(P2pStack::Legacy)).await;
@@ -922,6 +1079,40 @@ fn p2p_v2_upgrade_requires_local_enable_and_remote_service_bit() {
         &test_config(P2pStack::Dual),
         &connection_info(PeerServices::NODE_NETWORK | PeerServices::NODE_P2P_V2),
     ));
+
+    // Another service bit neither starts nor blocks the upgrade.
+    assert!(!should_attempt_zakura_upgrade(
+        &test_config(P2pStack::Dual),
+        &connection_info(PeerServices::NODE_NETWORK | PeerServices::NODE_BLOCK_PUSH),
+    ));
+    assert!(should_attempt_zakura_upgrade(
+        &test_config(P2pStack::Dual),
+        &connection_info(
+            PeerServices::NODE_NETWORK | PeerServices::NODE_P2P_V2 | PeerServices::NODE_BLOCK_PUSH
+        ),
+    ));
+}
+
+/// The handshake advertises `NODE_BLOCK_PUSH` on every P2P stack, and sets `NODE_P2P_V2` only
+/// from the stack.
+#[test]
+fn block_push_service_bit_is_independent_of_the_p2p_stack() {
+    let _init_guard = zakura_test::init();
+
+    for stack in [P2pStack::Legacy, P2pStack::Zakura, P2pStack::Dual] {
+        let config = test_config(stack);
+        let services =
+            config.handshake_services(PeerServices::NODE_NETWORK | PeerServices::NODE_BLOCK_PUSH);
+        assert!(
+            services.contains(PeerServices::NODE_BLOCK_PUSH),
+            "{stack:?}"
+        );
+        assert_eq!(
+            services.contains(PeerServices::NODE_P2P_V2),
+            config.v2_p2p(),
+            "{stack:?}"
+        );
+    }
 }
 
 /// A configured inbound peer is recognized as protected, including when it
@@ -989,11 +1180,13 @@ async fn remote_p2p_v2_with_local_disabled_continues_legacy() {
         data_stream: local_stream,
         connected_addr: ConnectedAddr::new_outbound_direct(peer_addr(18233)),
         connection_tracker: local_counter.track_connection(),
+        deadline: Instant::now() + constants::HANDSHAKE_TIMEOUT,
     }));
     let remote_task = tokio::spawn(remote_handshake.oneshot(HandshakeRequest {
         data_stream: remote_stream,
         connected_addr: ConnectedAddr::new_inbound_direct(peer_addr(28233)),
         connection_tracker: remote_counter.track_connection(),
+        deadline: Instant::now() + constants::HANDSHAKE_TIMEOUT,
     }));
 
     let local_client = local_task.await.unwrap().unwrap();
@@ -1004,6 +1197,53 @@ async fn remote_p2p_v2_with_local_disabled_continues_legacy() {
 
     drop(local_client);
     drop(remote_client);
+}
+
+/// Each connection a handshaker makes gets its own trace number, the one its gossip trace
+/// rows carry, and the client keeps it for the peer set's request rows.
+#[tokio::test]
+async fn each_connection_keeps_its_gossip_trace_number() {
+    let _init_guard = zakura_test::init();
+
+    let (address_book_tx, _address_book_rx) = tokio::sync::mpsc::channel(8);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let local_handshake = test_handshake(
+        test_config(P2pStack::Legacy),
+        address_book_tx.clone(),
+        calls.clone(),
+        upgraded_outcome(),
+    );
+    let remote_handshake = test_handshake(
+        test_config(P2pStack::Legacy),
+        address_book_tx,
+        calls,
+        upgraded_outcome(),
+    );
+
+    let mut connection_ids = Vec::new();
+    for port in [18233, 18234] {
+        let (local_stream, remote_stream) = duplex(16 * 1024);
+        let mut local_counter = ActiveConnectionCounter::new_counter();
+        let mut remote_counter = ActiveConnectionCounter::new_counter();
+        let local_task = tokio::spawn(local_handshake.clone().oneshot(HandshakeRequest {
+            data_stream: local_stream,
+            connected_addr: ConnectedAddr::new_outbound_direct(peer_addr(port)),
+            connection_tracker: local_counter.track_connection(),
+            deadline: Instant::now() + constants::HANDSHAKE_TIMEOUT,
+        }));
+        let remote_task = tokio::spawn(remote_handshake.clone().oneshot(HandshakeRequest {
+            data_stream: remote_stream,
+            connected_addr: ConnectedAddr::new_inbound_direct(peer_addr(port + 10_000)),
+            connection_tracker: remote_counter.track_connection(),
+            deadline: Instant::now() + constants::HANDSHAKE_TIMEOUT,
+        }));
+
+        let local_client = local_task.await.unwrap().unwrap();
+        let _remote_client = remote_task.await.unwrap().unwrap();
+        connection_ids.push(local_client.connection_id);
+    }
+
+    assert_eq!(connection_ids, [1, 2]);
 }
 
 #[tokio::test]
@@ -1027,11 +1267,13 @@ async fn mutual_p2p_v2_without_connector_fails_closed() {
         data_stream: local_stream,
         connected_addr: ConnectedAddr::new_outbound_direct(peer_addr(18233)),
         connection_tracker: local_counter.track_connection(),
+        deadline: Instant::now() + constants::HANDSHAKE_TIMEOUT,
     }));
     let remote_task = tokio::spawn(remote_handshake.oneshot(HandshakeRequest {
         data_stream: remote_stream,
         connected_addr: ConnectedAddr::new_inbound_direct(peer_addr(28233)),
         connection_tracker: remote_counter.track_connection(),
+        deadline: Instant::now() + constants::HANDSHAKE_TIMEOUT,
     }));
 
     let local_error = local_task.await.unwrap().unwrap_err();
@@ -1088,11 +1330,13 @@ async fn mutual_p2p_v2_selected_upgrade_skips_legacy_connection() {
         data_stream: local_stream,
         connected_addr: ConnectedAddr::new_outbound_direct(peer_addr(18233)),
         connection_tracker: local_counter.track_connection(),
+        deadline: Instant::now() + constants::HANDSHAKE_TIMEOUT,
     }));
     let remote_task = tokio::spawn(remote_handshake.oneshot(HandshakeRequest {
         data_stream: remote_stream,
         connected_addr: ConnectedAddr::new_inbound_direct(peer_addr(28233)),
         connection_tracker: remote_counter.track_connection(),
+        deadline: Instant::now() + constants::HANDSHAKE_TIMEOUT,
     }));
 
     let local_error = local_task.await.unwrap().unwrap_err();
@@ -1110,4 +1354,375 @@ async fn mutual_p2p_v2_selected_upgrade_skips_legacy_connection() {
     assert!(address_book_rx.try_recv().is_err());
     assert_eq!(local_counter.update_count(), 0);
     assert_eq!(remote_counter.update_count(), 0);
+}
+
+/// A peer's announcement of one block is traced under the peer's name. An `inv` that names
+/// several blocks answers a query, and one that names only transactions is not about a block,
+/// so neither is traced.
+#[test]
+fn only_a_single_block_inv_is_traced_as_an_announcement() {
+    use crate::peer::gossip_trace::tests::test_trace;
+
+    let blocks: Vec<_> = (1..=3).map(|byte| block::Hash([byte; 32])).collect();
+    let transaction = InventoryHash::Tx(zakura_chain::transaction::Hash([9; 32]));
+    let (trace, mut written) = test_trace(&[("127.0.0.1", "us-0")]);
+    let connected_addr = ConnectedAddr::new_inbound_direct(peer_addr(38233));
+
+    for message in [
+        Message::Inv(vec![InventoryHash::Block(blocks[0])]),
+        Message::Inv(
+            blocks[1..]
+                .iter()
+                .copied()
+                .map(InventoryHash::Block)
+                .collect(),
+        ),
+        Message::Inv(vec![transaction]),
+        Message::GetData(vec![InventoryHash::Block(blocks[0])]),
+    ] {
+        register_inventory_status(
+            Ok(message),
+            connected_addr,
+            &broadcast::channel(16).0,
+            &AnnouncedBlocks::default(),
+            &Default::default(),
+            &trace.for_peer(&connected_addr),
+        )
+        .expect("the filter passes the message through");
+    }
+
+    let rows = written.take();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["event"], "block_inv_received");
+    assert_eq!(rows[0]["hash"], blocks[0].to_string());
+    assert_eq!(rows[0]["peer_name"], "us-0");
+}
+
+/// Every inbound block `inv` records an announcement, whatever its shape, and `notfound`
+/// withdraws one. Unlike the inventory registry, this covers solicited multi-block `inv`s and
+/// connections without a transient address.
+#[test]
+fn inbound_invs_record_announced_blocks() {
+    let blocks: Vec<_> = (1..=4).map(|byte| block::Hash([byte; 32])).collect();
+    let transaction = InventoryHash::Tx(zakura_chain::transaction::Hash([9; 32]));
+
+    for (addressed, message, expected) in [
+        (
+            true,
+            Message::Inv(vec![InventoryHash::Block(blocks[0])]),
+            vec![blocks[0]],
+        ),
+        (
+            true,
+            Message::Inv(
+                blocks[..3]
+                    .iter()
+                    .copied()
+                    .map(InventoryHash::Block)
+                    .collect(),
+            ),
+            blocks[..3].to_vec(),
+        ),
+        (
+            true,
+            Message::Inv(vec![InventoryHash::Block(blocks[3]), transaction]),
+            vec![blocks[3]],
+        ),
+        (true, Message::Inv(vec![transaction]), Vec::new()),
+        (
+            // An isolated connection has no transient address, but still has announcements.
+            false,
+            Message::Inv(vec![InventoryHash::Block(blocks[0])]),
+            vec![blocks[0]],
+        ),
+    ] {
+        let connected_addr = if addressed {
+            ConnectedAddr::new_inbound_direct(peer_addr(38233))
+        } else {
+            ConnectedAddr::new_isolated()
+        };
+        let announced = AnnouncedBlocks::default();
+        let returned = register_inventory_status(
+            Ok(message.clone()),
+            connected_addr,
+            &broadcast::channel(16).0,
+            &announced,
+            &Default::default(),
+            &Default::default(),
+        )
+        .expect("the filter passes the message through");
+        assert_eq!(returned, message);
+        for block in &blocks {
+            assert_eq!(
+                announced.announced(*block),
+                expected.contains(block),
+                "{message:?} recorded {block:?} incorrectly"
+            );
+        }
+    }
+
+    // A `notfound` withdraws the peer's claim, so the block is advertised to it again.
+    let announced = AnnouncedBlocks::default();
+    announced.record(blocks.iter().copied());
+    register_inventory_status(
+        Ok(Message::NotFound(vec![
+            InventoryHash::Block(blocks[0]),
+            transaction,
+        ])),
+        ConnectedAddr::new_inbound_direct(peer_addr(38233)),
+        &broadcast::channel(16).0,
+        &announced,
+        &Default::default(),
+        &Default::default(),
+    )
+    .expect("the filter passes the message through");
+    assert!(!announced.announced(blocks[0]));
+    assert!(blocks[1..].iter().all(|block| announced.announced(*block)));
+}
+
+/// Only a single-block `inv` is an announcement, so only it reaches the hook. A multi-block
+/// `inv` answers a query, and a transaction `inv` is not about a block.
+#[test]
+fn only_a_single_block_inv_reaches_the_block_announcement_hook() {
+    let blocks: Vec<_> = (1..=3).map(|byte| block::Hash([byte; 32])).collect();
+    let transaction = InventoryHash::Tx(zakura_chain::transaction::Hash([9; 32]));
+    let (hook, announced) = recording_hook();
+    let block_announcements = hook.for_connection();
+
+    for message in [
+        Message::Inv(vec![InventoryHash::Block(blocks[0])]),
+        Message::Inv(
+            blocks[1..]
+                .iter()
+                .copied()
+                .map(InventoryHash::Block)
+                .collect(),
+        ),
+        Message::Inv(vec![transaction]),
+        Message::Inv(vec![InventoryHash::Block(blocks[1]), transaction]),
+        Message::GetData(vec![InventoryHash::Block(blocks[2])]),
+        Message::NotFound(vec![InventoryHash::Block(blocks[2])]),
+    ] {
+        register_inventory_status(
+            Ok(message),
+            ConnectedAddr::new_inbound_direct(peer_addr(38233)),
+            &broadcast::channel(16).0,
+            &AnnouncedBlocks::default(),
+            &block_announcements,
+            &Default::default(),
+        )
+        .expect("the filter passes the message through");
+    }
+
+    assert_eq!(*announced.lock().unwrap(), [blocks[0]]);
+}
+
+/// One connection hands the hook at most three announcements per two-second window, and each
+/// connection has its own allowance.
+#[tokio::test(start_paused = true)]
+async fn the_block_announcement_hook_is_limited_per_connection() {
+    let (hook, announced) = recording_hook();
+    let connection = hook.for_connection();
+    let announce = |connection: &ConnectionAnnouncements, byte: u8| {
+        register_inventory_status(
+            Ok(Message::Inv(vec![InventoryHash::Block(block::Hash(
+                [byte; 32],
+            ))])),
+            ConnectedAddr::new_isolated(),
+            &broadcast::channel(16).0,
+            &AnnouncedBlocks::default(),
+            connection,
+            &Default::default(),
+        )
+    };
+    let count = || announced.lock().unwrap().len();
+
+    for byte in 1..=4 {
+        announce(&connection, byte).expect("passed through");
+    }
+    assert_eq!(
+        count(),
+        3,
+        "the fourth announcement in the window does not reach the hook"
+    );
+
+    announce(&hook.for_connection(), 6).expect("passed through");
+    assert_eq!(count(), 4, "another connection has its own allowance");
+
+    tokio::time::advance(std::time::Duration::from_millis(1_999)).await;
+    announce(&connection, 7).expect("passed through");
+    assert_eq!(count(), 4, "the window has not ended");
+
+    tokio::time::advance(std::time::Duration::from_millis(1)).await;
+    for byte in 8..=11 {
+        announce(&connection, byte).expect("passed through");
+    }
+    assert_eq!(count(), 7, "a new window allows three more announcements");
+}
+
+/// The block headers a connection's decoder sees and the `inv`s its message filter sees draw on
+/// the same three blocks per window. A block shown twice in a window is counted and passed on
+/// once, so a peer that announces a block and then sends it uses one place.
+#[tokio::test(start_paused = true)]
+async fn block_headers_and_announcements_share_one_connection_allowance() {
+    let node = RecordingNode::default();
+    let (announced, headers) = (node.announced.clone(), node.headers.clone());
+    let connection = BlockAnnouncementHook::new(node).for_connection();
+    let header_arrived = connection
+        .block_header_hook()
+        .expect("a set hook gives the decoder a function to call");
+    let hash = |byte: u8| block::Hash([byte; 32]);
+    let announce = |byte: u8| {
+        register_inventory_status(
+            Ok(Message::Inv(vec![InventoryHash::Block(hash(byte))])),
+            ConnectedAddr::new_isolated(),
+            &broadcast::channel(16).0,
+            &AnnouncedBlocks::default(),
+            &connection,
+            &Default::default(),
+        )
+        .expect("passed through");
+    };
+
+    // An announced block that is then sent, and a pushed block that is then announced.
+    announce(1);
+    header_arrived(hash(1));
+    header_arrived(hash(2));
+    announce(2);
+    assert_eq!(*announced.lock().unwrap(), [hash(1)]);
+    assert_eq!(*headers.lock().unwrap(), [hash(2)]);
+
+    for byte in 3..=5 {
+        header_arrived(hash(byte));
+    }
+    announce(7);
+    assert_eq!(
+        *headers.lock().unwrap(),
+        [hash(2), hash(3)],
+        "the two earlier blocks left room for one more",
+    );
+    assert_eq!(
+        *announced.lock().unwrap(),
+        [hash(1)],
+        "block headers used up the allowance the announcement shares",
+    );
+
+    tokio::time::advance(std::time::Duration::from_secs(2)).await;
+    header_arrived(hash(8));
+    assert_eq!(headers.lock().unwrap().last(), Some(&hash(8)));
+
+    assert!(
+        BlockAnnouncementHook::default()
+            .for_connection()
+            .block_header_hook()
+            .is_none(),
+        "an unset hook leaves the decoder nothing to call",
+    );
+}
+
+/// A node that records the blocks it is told about.
+#[derive(Clone, Default)]
+struct RecordingNode {
+    announced: Arc<std::sync::Mutex<Vec<block::Hash>>>,
+    headers: Arc<std::sync::Mutex<Vec<block::Hash>>>,
+}
+
+impl BlockAnnouncements for RecordingNode {
+    fn announced(&self, hash: block::Hash) {
+        self.announced.lock().unwrap().push(hash);
+    }
+
+    fn block_header_arrived(&self, hash: block::Hash) {
+        self.headers.lock().unwrap().push(hash);
+    }
+}
+
+/// A hook that records the hashes it is called with.
+fn recording_hook() -> (
+    BlockAnnouncementHook,
+    Arc<std::sync::Mutex<Vec<block::Hash>>>,
+) {
+    let node = RecordingNode::default();
+    let announced = node.announced.clone();
+    (BlockAnnouncementHook::new(node), announced)
+}
+
+/// A body request contradicts only the requested blocks' earlier announcements.
+#[test]
+fn body_requests_withdraw_only_requested_block_announcements() {
+    let blocks = [block::Hash([41; 32]), block::Hash([42; 32])];
+    let transaction = InventoryHash::Tx(zakura_chain::transaction::Hash([9; 32]));
+    for connected_addr in [
+        ConnectedAddr::new_inbound_direct(peer_addr(38233)),
+        ConnectedAddr::new_isolated(),
+    ] {
+        for items in [
+            vec![],
+            vec![transaction],
+            vec![InventoryHash::Block(blocks[0])],
+            vec![InventoryHash::Block(blocks[0]), transaction],
+            blocks.iter().copied().map(InventoryHash::Block).collect(),
+        ] {
+            let announced = AnnouncedBlocks::default();
+            announced.record(blocks);
+            let message = Message::GetData(items.clone());
+            let returned = register_inventory_status(
+                Ok(message.clone()),
+                connected_addr,
+                &broadcast::channel(16).0,
+                &announced,
+                &Default::default(),
+                &Default::default(),
+            )
+            .expect("the filter passes the request through");
+            assert_eq!(returned, message);
+            for hash in blocks {
+                assert_eq!(
+                    announced.announced(hash),
+                    !items.contains(&InventoryHash::Block(hash)),
+                    "a body request withdraws only the requested block: {message:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Cancelling a connector also cancels its spawned handshake before the timeout.
+#[tokio::test]
+async fn dropping_handshake_future_releases_stream_and_tracker() {
+    use tokio::io::AsyncReadExt;
+
+    let _init_guard = zakura_test::init();
+    let (book_tx, _book_rx) = tokio::sync::mpsc::channel(10);
+    let mut handshake =
+        test_handshake_without_zakura_connector(test_config(P2pStack::Legacy), book_tx);
+    let (local_stream, mut remote_stream) = duplex(16 * 1024);
+    let mut counter = ActiveConnectionCounter::new_counter();
+    tokio::time::pause();
+    let started_at = Instant::now();
+    let attempt = handshake.call(HandshakeRequest {
+        data_stream: local_stream,
+        connected_addr: ConnectedAddr::new_outbound_direct(peer_addr(8233)),
+        connection_tracker: counter.track_connection(),
+        deadline: Instant::now() + constants::HANDSHAKE_TIMEOUT,
+    });
+
+    // Seeing the version bytes proves the inner task is running and blocked on its peer.
+    timeout(constants::HANDSHAKE_TIMEOUT / 2, remote_stream.read_u8())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(counter.update_count(), 1);
+    drop(attempt);
+
+    let mut remaining = Vec::new();
+    timeout(
+        constants::HANDSHAKE_TIMEOUT / 2,
+        remote_stream.read_to_end(&mut remaining),
+    )
+    .await
+    .expect("cancellation closes the stream without waiting for handshake timeout")
+    .unwrap();
+    assert_eq!(counter.update_count(), 0);
+    assert_eq!(Instant::now(), started_at);
 }

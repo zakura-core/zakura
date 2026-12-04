@@ -217,7 +217,6 @@ fn the_envelope_sums_the_shares_of_every_connection() {
             receive: 48 * MIB,
             output: 96 * MIB,
         },
-        compat_exchange_bytes: 20 * MIB,
         send_window: 16 * MIB,
         max_connections: 256,
         max_pending_handshakes: 32,
@@ -226,11 +225,6 @@ fn the_envelope_sums_the_shares_of_every_connection() {
     assert_eq!(envelope.connection_output_bytes, 96 * MIB);
     assert_eq!(envelope.node_raw_bytes, 256 * 48 * MIB);
     assert_eq!(envelope.node_output_bytes, 256 * 96 * MIB);
-    assert_eq!(
-        envelope.compat_response_bytes,
-        20 * MIB,
-        "the limits give the exchange bytes for the whole node"
-    );
     assert_eq!(envelope.request_executions, 256 * 1024);
     assert_eq!(
         envelope.transport_credit_bytes,
@@ -240,7 +234,6 @@ fn the_envelope_sums_the_shares_of_every_connection() {
         envelope.transport_memory_bytes(),
         u128::from(envelope.node_raw_bytes)
             + u128::from(envelope.node_output_bytes)
-            + u128::from(envelope.compat_response_bytes)
             + envelope.transport_credit_bytes,
     );
 }
@@ -267,86 +260,6 @@ async fn shrinking_a_reservation_frees_room_for_a_waiter() {
     assert_eq!(budget.granted(), 0);
 }
 
-/// A connection's exchange gate never charges or waits for its kinds' gates or
-/// another connection's exchanges, and a waiter that gives up takes nothing.
-#[test]
-fn compat_exchanges_use_their_connections_own_gate() {
-    let node = node();
-    let connection = node.connection(HEADERS.capability | BLOCKS.capability);
-    let headers = connection.stream(HEADERS.kind, connection.owner()).unwrap();
-    let capacity = COMPAT_EXCHANGE_BUDGET.receive;
-
-    // A kind share of twenty bytes does not limit a whole exchange.
-    let held = connection
-        .admit_compat_response(capacity)
-        .now_or_never()
-        .expect("an idle gate funds one exchange");
-    assert_eq!(node.owners().counts().installed, 1);
-    assert!(headers.raw.try_admit(20).is_some(), "the kinds stay free");
-    assert!(headers.output.try_admit(1024).is_some());
-
-    assert_eq!(connection.compat_exchanges().granted(), capacity);
-    assert!(connection.admit_compat_response(1).now_or_never().is_none());
-    assert_eq!(
-        connection.compat_exchanges().granted(),
-        capacity,
-        "the waiter took nothing"
-    );
-    let other = node.connection(HEADERS.capability);
-    assert!(
-        other
-            .admit_compat_response(capacity)
-            .now_or_never()
-            .is_some(),
-        "another connection's exchanges have their own gate"
-    );
-
-    drop(held);
-    assert_eq!(connection.compat_exchanges().granted(), 0);
-    drop(headers);
-    assert_eq!(node.owners().counts().total(), 0);
-
-    // An exchange larger than the gate clamps to it, so it can still finish.
-    let clamped = connection
-        .admit_compat_response(u64::MAX)
-        .now_or_never()
-        .expect("the grant clamps to the gate");
-    assert_eq!(connection.compat_exchanges().granted(), capacity);
-    drop(clamped);
-}
-
-/// One connection's exchange gate holds one worst-case exchange, and the
-/// envelope counts it once per concurrent request of the compatibility client.
-#[test]
-fn the_compat_exchange_budget_holds_one_worst_case_exchange() {
-    assert_eq!(COMPAT_EXCHANGE_MAX_BYTES, 20 * MIB);
-    assert_eq!(
-        COMPAT_EXCHANGE_BUDGET,
-        ReactorBudget {
-            receive: 20 * MIB,
-            output: 0,
-        }
-    );
-    let limits = |compat_exchange_bytes| TransportLimits {
-        max_open_streams: 1024,
-        control_receive_bytes: MIB,
-        connection_shares: ReactorBudget::ZERO,
-        compat_exchange_bytes,
-        send_window: MIB,
-        max_connections: 92,
-        max_pending_handshakes: 32,
-    };
-    // Widening usize to u64 is lossless on supported targets.
-    let client_requests = crate::zakura::legacy_gossip::LEGACY_CLIENT_REQUEST_SLOTS as u64;
-    let envelope = ResourceEnvelope::new(limits(client_requests * COMPAT_EXCHANGE_MAX_BYTES));
-    assert_eq!(envelope.compat_response_bytes, 288 * 20 * MIB);
-    assert_eq!(
-        ResourceEnvelope::new(limits(0)).compat_response_bytes,
-        0,
-        "a node without the legacy request kind holds no exchanges"
-    );
-}
-
 /// The peer memory budget funds every admitted connection's whole window at the
 /// default shares, its send window, every handshake, and the socket queue. The
 /// transport envelope's QUIC term is the budget's charge without the socket.
@@ -360,7 +273,7 @@ fn the_peer_memory_budget_funds_the_whole_windows() {
     );
     let quic = config
         .zakura
-        .quic_memory_bytes(&config.network, limits.max_connections, &[]);
+        .quic_memory_bytes(&config.network, limits.total_connections(), &[]);
     assert_eq!(
         envelope.transport_credit_bytes + u128::from(zakura_quic::SOCKET_DATAGRAM_QUEUE_BYTES),
         quic

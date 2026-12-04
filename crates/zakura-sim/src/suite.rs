@@ -27,7 +27,8 @@
 //!   that the suite doesn't run;
 //! - a planted case whose property no harness reports;
 //! - a required seed that fails validation;
-//! - a pending row that a harness now registers;
+//! - a pending row that a harness now registers, or a pending feature
+//!   family none of whose required states still waits;
 //! - a row that names a package, test, target or harness that doesn't
 //!   exist.
 //!
@@ -49,13 +50,15 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    explore::state::{Coverage, REQUIRED},
     harness::{
         coverage::{Bypass, Ci, Witness, COVERAGE},
         HarnessEntry, HARNESSES,
     },
+    planted::{self, PLANTED_DIR},
     property::Status,
     record::{CONTRACT_VERSION, FORMAT_VERSION},
-    seed::{self, sha256},
+    seed::{self, sha256, SeedSet},
     trace::BuildInfo,
 };
 
@@ -83,14 +86,13 @@ pub const FUZZ_DIR: &str = "qa/fuzz";
 /// simulator.
 pub const SIM_FUZZ_PACKAGE: &str = "sim";
 
-/// Where the planted cases live, relative to the repository's root.
-pub const PLANTED_DIR: &str = "qa/planted";
-
-/// Where the committed seeds live, relative to the repository's root.
-pub const FIXTURES_DIR: &str = "crates/zakura-sim/tests/fixtures";
-
 /// What a command's `{evidence}` stands for.
 pub const EVIDENCE: &str = "{evidence}";
+
+/// The reason a planted bypass's witness row is excluded from a manifest
+/// built without the QA store, which holds the planted cases.
+pub const NO_STORE: &str =
+    "The QA store holds this planted case, and the manifest was built without one.";
 
 /// `qa/suite.toml`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -129,6 +131,9 @@ pub struct SuiteFile {
     /// The harnesses no target runs yet.
     #[serde(default)]
     pub missing_target: Vec<MissingTarget>,
+    /// The harnesses no target runs by design, each with its reason.
+    #[serde(default)]
+    pub excluded_harness: Vec<ExcludedHarness>,
     /// The planned rows nothing implements yet.
     #[serde(default)]
     pub pending: Vec<Pending>,
@@ -262,8 +267,19 @@ pub struct ExcludedTarget {
     pub reason: String,
 }
 
+/// A harness no target runs by design, such as a fixed fixture whose
+/// scenario no fuzz input can vary.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct ExcludedHarness {
+    /// The harness.
+    pub harness: String,
+    /// Why no target runs it.
+    pub reason: String,
+}
+
 /// A harness no target runs yet.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 pub struct MissingTarget {
     /// The harness.
@@ -578,6 +594,8 @@ pub struct HarnessRow {
     pub seed_set: String,
     /// Its missing-target row, if no target runs it.
     pub missing_target: Option<String>,
+    /// Its excluded-harness row, if no target runs it by design.
+    pub excluded: Option<String>,
 }
 
 /// A property one harness reports.
@@ -641,8 +659,8 @@ pub struct TestRow {
 pub struct WitnessRow {
     /// `witness/<property>/passing` or `witness/<property>/bypass`.
     pub id: String,
-    /// [`Expect::Pass`], or [`Expect::Unimplemented`] for a pending
-    /// bypass.
+    /// [`Expect::Pass`], [`Expect::Unimplemented`] for a pending bypass,
+    /// or [`Expect::Excluded`] for a separate native mutation campaign.
     pub expect: Expect,
     /// The property.
     pub property: String,
@@ -655,7 +673,7 @@ pub struct WitnessRow {
     pub unreachable: Option<&'static str>,
     /// For a planted bypass, the patch's name.
     pub patch: Option<&'static str>,
-    /// For a pending bypass, what its check is missing.
+    /// Why the bypass is pending or runs outside this suite.
     pub pending: Option<&'static str>,
     /// The row whose run decides it: the test binary, the on-demand test
     /// or the planted cases.
@@ -684,12 +702,11 @@ pub struct PlantedRow {
 pub struct SeedSetRow {
     /// `seeds/<harness>`.
     pub id: String,
-    /// [`Expect::Pass`]: `cargo xtask sim-seeds` admits every required
-    /// seed.
+    /// [`Expect::Pass`]: `cargo xtask sim-seeds` admits every seed.
     pub expect: Expect,
     /// The harness.
     pub harness: String,
-    /// The admitted seeds' files, relative to the repository's root.
+    /// The admitted seeds' names.
     pub seeds: Vec<String>,
     /// The command, which writes the full inputs to `{evidence}/corpus`.
     pub command: String,
@@ -697,14 +714,14 @@ pub struct SeedSetRow {
     pub timeout_secs: u64,
 }
 
-/// A witness a committed seed carries.
+/// A witness a corpus seed carries.
 #[derive(Clone, Debug, Serialize)]
 pub struct SeedWitnessRow {
     /// `seed-witness/<seed>/<property>`.
     pub id: String,
     /// [`Expect::Pass`]: the witness test passes.
     pub expect: Expect,
-    /// The seed's file, relative to the repository's root.
+    /// The seed's name.
     pub seed: String,
     /// The harness.
     pub harness: String,
@@ -780,7 +797,8 @@ pub struct PendingRow {
 /// An ignored test or fuzz target the suite leaves out.
 #[derive(Clone, Debug, Serialize)]
 pub struct ExcludedRow {
-    /// `excluded/<file>/<test>` or `excluded/target/<package>/<name>`.
+    /// `excluded/<file>/<test>`, `excluded/target/<package>/<name>` or
+    /// `excluded/harness/<harness>`.
     pub id: String,
     /// [`Expect::Excluded`].
     pub expect: Expect,
@@ -821,14 +839,28 @@ pub fn manifest_from(root: &Path, text: &str) -> Result<Manifest, Problems> {
 }
 
 /// The manifest of the checkout at `root`, with `suite` as its parsed
-/// `qa/suite.toml`, whose SHA-256 is `suite_sha256`.
+/// `qa/suite.toml`, whose SHA-256 is `suite_sha256`, and the planted cases
+/// and seeds of the QA store that [`planted::STORE_ENV`] names, if any.
 pub fn manifest_of(
     root: &Path,
     suite: &SuiteFile,
     suite_sha256: String,
 ) -> Result<Manifest, Problems> {
+    manifest_in(root, planted::store_root().as_deref(), suite, suite_sha256)
+}
+
+/// [`manifest_of`] with the planted cases of the QA store at `store`, or
+/// none without one. Without a store, the manifest has no planted rows, and
+/// a coverage row's planted bypass goes unchecked.
+pub fn manifest_in(
+    root: &Path,
+    store: Option<&Path>,
+    suite: &SuiteFile,
+    suite_sha256: String,
+) -> Result<Manifest, Problems> {
     let mut builder = Builder {
         root,
+        store,
         canonical_root: root.canonicalize().unwrap_or_else(|_| root.to_owned()),
         suite,
         problems: Vec::new(),
@@ -845,6 +877,8 @@ pub fn manifest_of(
 /// The state of one [`manifest_from`] call.
 struct Builder<'a> {
     root: &'a Path,
+    /// The QA store's local copy, which holds the planted cases.
+    store: Option<&'a Path>,
     /// `root` with symbolic links resolved, as `cargo metadata` reports
     /// paths.
     canonical_root: PathBuf,
@@ -897,11 +931,15 @@ impl Builder<'_> {
         let (targets, excluded_targets, fuzz_lockfiles) = self.targets();
         let witnesses = self.witnesses(&tests, &planted);
         let pending = self.pending();
+        let excluded_harnesses = self.excluded_harnesses();
         let (harnesses, properties) =
             self.harnesses(&witnesses, &seed_witnesses, &targets, &pending);
         let coverage = coverage_rows(&harnesses, &properties, &targets);
-        let excluded: Vec<ExcludedRow> =
-            excluded_tests.into_iter().chain(excluded_targets).collect();
+        let excluded: Vec<ExcludedRow> = excluded_tests
+            .into_iter()
+            .chain(excluded_targets)
+            .chain(excluded_harnesses)
+            .collect();
         let mut counts = Counts {
             harnesses: harnesses.len(),
             properties: properties.len(),
@@ -1341,17 +1379,17 @@ impl Builder<'_> {
         relative(&self.canonical_root, &path)
     }
 
-    /// One row per property directory under `qa/planted/`, each running
-    /// its patches.
+    /// One row per property directory under the QA store's `qa/planted/`,
+    /// each running its patches, or none without a store.
     fn planted(&mut self) -> Vec<PlantedRow> {
         let mut by_property: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for file in files(self.root, PLANTED_DIR, "patch") {
+        let files = self
+            .store
+            .map(|store| files(store, PLANTED_DIR, "patch"))
+            .unwrap_or_default();
+        for file in files {
             let path = Path::new(&file);
-            let property = path
-                .parent()
-                .and_then(|parent| parent.strip_prefix(PLANTED_DIR).ok())
-                .map(|parent| parent.to_string_lossy().into_owned())
-                .unwrap_or_default();
+            let property = planted::property_id(Path::new(PLANTED_DIR), path).unwrap_or_default();
             let name = path
                 .file_stem()
                 .map(|stem| stem.to_string_lossy().into_owned())
@@ -1380,26 +1418,22 @@ impl Builder<'_> {
         rows
     }
 
-    /// One seed-set row per harness, one row per witness an admitted seed
-    /// carries, and the seed report. A rejected seed is a problem.
+    /// One seed-set row per harness, one row per witness an admitted corpus
+    /// seed carries, and the seed report. A rejected seed is a problem.
     fn seeds(&mut self) -> (Vec<SeedSetRow>, Vec<SeedWitnessRow>, seed::Report) {
-        let fixtures = vec![self.root.join(FIXTURES_DIR)];
-        let report = match seed::load(&fixtures, None) {
-            Ok(report) => report,
-            Err(error) => {
-                self.problem(format!("listing {FIXTURES_DIR}: {error}"));
-                return (
-                    Vec::new(),
-                    Vec::new(),
-                    seed::SeedReport::default().rows(None, &[]),
-                );
+        let seeds = match self.store.map(seed::read) {
+            Some(Ok(seeds)) => seeds,
+            Some(Err(error)) => {
+                self.problem(format!("the QA store's seeds: {error}"));
+                Vec::new()
             }
+            None => Vec::new(),
         };
+        let report = seed::load_in(seeds, SeedSet::Corpus, None);
         for failed in &report.rejected {
             self.problem(format!(
-                "the required seed {} fails validation: {}",
-                relative(self.root, &failed.path),
-                failed.error
+                "the seed {} fails validation: {}",
+                failed.seed.name, failed.error
             ));
         }
         let mut sets = Vec::new();
@@ -1407,8 +1441,8 @@ impl Builder<'_> {
             let seeds: Vec<String> = report
                 .admitted
                 .iter()
-                .filter(|seed| seed.sidecar.harness == entry.name)
-                .map(|seed| relative(self.root, &seed.path))
+                .filter(|seed| seed.harness == entry.name)
+                .map(|seed| seed.name.clone())
                 .collect();
             let id = self.id(format!("seeds/{}", entry.name));
             sets.push(SeedSetRow {
@@ -1422,45 +1456,29 @@ impl Builder<'_> {
         }
         let mut witnesses = Vec::new();
         for seed in &report.admitted {
-            let file = relative(self.root, &seed.path);
-            if !self.root.join(&seed.sidecar.source).exists() {
-                self.problem(format!(
-                    "the seed {file} names the source `{}`, which doesn't exist",
-                    seed.sidecar.source
-                ));
-            }
-            let stem = seed
-                .path
-                .file_stem()
-                .map(|stem| stem.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            for witness in &seed.sidecar.witness {
-                let id = self.id(format!("seed-witness/{stem}/{}", witness.property));
-                let record = Build::SimPlanted.command(
+            for witness in &seed.witness {
+                let id = self.id(format!("seed-witness/{}/{}", seed.name, witness.property));
+                let command = Build::SimPlanted.command(
                     "run",
                     &format!(
-                        "--locked -p zakura-sim --bin zakura-sim -- record --sim {} \
-                         --input {EVIDENCE}/corpus/{} --out {EVIDENCE}/trace --witness {} \
-                         --expect {}",
-                        seed.sidecar.harness,
-                        seed.input_sha256(),
-                        witness.property,
-                        witness.expect
+                        "--locked -p zakura-sim --bin zakura-sim -- record --seed {} \
+                         --out {EVIDENCE}/trace --witness {} --expect {}",
+                        seed.name, witness.property, witness.expect
                     ),
                 );
                 witnesses.push(SeedWitnessRow {
                     id,
                     expect: Expect::Pass,
-                    seed: file.clone(),
-                    harness: seed.sidecar.harness.clone(),
+                    seed: seed.name.clone(),
+                    harness: seed.harness.clone(),
                     property: witness.property.clone(),
                     witness: witness.expect.clone(),
-                    command: format!("{} && {record}", seed_corpus(&seed.sidecar.harness)),
+                    command,
                     timeout_secs: self.suite.seed_timeout_secs,
                 });
             }
         }
-        let rows = report.rows(None, &[PathBuf::from(FIXTURES_DIR)]);
+        let rows = report.rows(None, SeedSet::Corpus);
         (sets, witnesses, rows)
     }
 
@@ -1767,21 +1785,27 @@ impl Builder<'_> {
                         .iter()
                         .find(|case| case.property == row.property)
                         .filter(|case| case.patches.iter().any(|patch| patch == name));
-                    if case.is_none() {
+                    // Without a store, the manifest can't see the cases, so
+                    // the row is excluded with that reason.
+                    if case.is_none() && self.store.is_some() {
                         self.problem(format!(
                             "`{}`'s bypass is {PLANTED_DIR}/{}/{name}.patch, which doesn't exist",
                             row.property, row.property
                         ));
                     }
+                    let (expect, pending) = match self.store {
+                        Some(_) => (Expect::Pass, None),
+                        None => (Expect::Excluded, Some(NO_STORE)),
+                    };
                     WitnessRow {
                         id,
-                        expect: Expect::Pass,
+                        expect,
                         property: row.property.to_owned(),
                         role: "bypass",
                         test: None,
                         unreachable: None,
                         patch: Some(name),
-                        pending: None,
+                        pending,
                         decided_by: case.map(|case| case.id.clone()),
                     }
                 }
@@ -1794,6 +1818,17 @@ impl Builder<'_> {
                     unreachable: None,
                     patch: None,
                     pending: Some(reason),
+                    decided_by: None,
+                },
+                Bypass::Native(name) => WitnessRow {
+                    id,
+                    expect: Expect::Excluded,
+                    property: row.property.to_owned(),
+                    role: "bypass",
+                    test: None,
+                    unreachable: None,
+                    patch: Some(name),
+                    pending: Some("The separate droplet mutation campaign runs this native patch and records its classification in the PR."),
                     decided_by: None,
                 },
             };
@@ -1829,8 +1864,43 @@ impl Builder<'_> {
         found.map(|row| row.id.clone())
     }
 
+    /// The excluded-harness rows. A row for a harness that isn't
+    /// registered, or for one that a missing-target row also names, is a
+    /// problem.
+    fn excluded_harnesses(&mut self) -> Vec<ExcludedRow> {
+        let mut rows = Vec::new();
+        for excluded in self.suite.excluded_harness.clone() {
+            if !HARNESSES.iter().any(|entry| entry.name == excluded.harness) {
+                self.problem(format!(
+                    "{SUITE_FILE} excludes the harness `{}`, which isn't registered",
+                    excluded.harness
+                ));
+            }
+            if self
+                .suite
+                .missing_target
+                .iter()
+                .any(|missing| missing.harness == excluded.harness)
+            {
+                self.problem(format!(
+                    "{SUITE_FILE} both excludes the harness `{}` and lists it as a missing \
+                     target",
+                    excluded.harness
+                ));
+            }
+            let id = self.id(format!("excluded/harness/{}", excluded.harness));
+            rows.push(ExcludedRow {
+                id,
+                expect: Expect::Excluded,
+                reason: excluded.reason,
+            });
+        }
+        rows
+    }
+
     /// The missing-target and pending rows. A pending property or harness
-    /// that is now registered is a problem.
+    /// that is now registered is a problem, and so is a pending feature
+    /// family that no required state waits in.
     fn pending(&mut self) -> Vec<PendingRow> {
         let reported = reported_properties();
         let mut rows = Vec::new();
@@ -1860,6 +1930,13 @@ impl Builder<'_> {
                 self.problem(format!(
                     "{SUITE_FILE} lists `{}` as pending, and it's registered: remove its \
                      `[[pending]]` row",
+                    pending.id
+                ));
+            }
+            if pending.kind == PendingKind::Feature && !feature_waits(&pending.id) {
+                self.problem(format!(
+                    "{SUITE_FILE} lists `{}` as pending, and no required state of it waits: \
+                     remove its `[[pending]]` row",
                     pending.id
                 ));
             }
@@ -1905,10 +1982,22 @@ impl Builder<'_> {
                 .iter()
                 .any(|row| row.id == missing_id)
                 .then_some(missing_id);
+            let excluded = self
+                .suite
+                .excluded_harness
+                .iter()
+                .any(|row| row.harness == entry.name);
+            if excluded && !running.is_empty() {
+                self.problem(format!(
+                    "a target runs the harness `{}`, and {SUITE_FILE} still excludes it",
+                    entry.name
+                ));
+            }
             match (running.is_empty(), &missing) {
+                (true, None) if excluded => {}
                 (true, None) => self.problem(format!(
                     "no target runs the harness `{}`, and {SUITE_FILE} has no \
-                     `[[missing-target]]` row for it",
+                     `[[missing-target]]` or `[[excluded-harness]]` row for it",
                     entry.name
                 )),
                 (false, Some(_)) => self.problem(format!(
@@ -1958,6 +2047,7 @@ impl Builder<'_> {
                 targets: running,
                 seed_set,
                 missing_target: missing,
+                excluded: excluded.then(|| format!("excluded/harness/{}", entry.name)),
             });
         }
         (harnesses, properties)
@@ -2125,6 +2215,14 @@ impl CargoTarget {
     fn is(&self, kind: &str) -> bool {
         self.kind.iter().any(|own| own == kind)
     }
+}
+
+/// Whether a required state of the feature family named `id` still waits
+/// for a collector or a witness ([`REQUIRED`]).
+fn feature_waits(id: &str) -> bool {
+    REQUIRED
+        .iter()
+        .any(|row| row.family.name() == id && matches!(row.coverage, Coverage::Waiting { .. }))
 }
 
 /// Every property ID any harness reports.
@@ -2679,6 +2777,7 @@ mod tests {
         let mut builder = Builder {
             root: Path::new("."),
             canonical_root: PathBuf::from("."),
+            store: None,
             suite: &suite,
             problems: Vec::new(),
             ids: BTreeSet::new(),

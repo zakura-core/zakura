@@ -22,8 +22,8 @@ use zakura_rt::{
 };
 
 use super::{
-    connection::CurrentLimits,
     connection::{self, now, ConnTaskParams},
+    connection::{CurrentLimits, HandshakeAllowance},
     ConnRef, ConnShared, Connecting, CLOSING_QUEUE_BYTES, CONNECTION_QUEUE_BYTES,
     SOCKET_QUEUE_BYTES,
 };
@@ -33,7 +33,7 @@ use crate::{
         decide, inbound_handshake, Acceptor, Admit, ConnectionSlot, IncomingInfo, Shared,
         SocketSlot,
     },
-    socket::{SocketCell, SocketFactory, UdpIo, RECV_BUFFER_BYTES},
+    socket::{RecvMeta, SocketCell, SocketFactory, UdpIo, RECV_BUFFER_BYTES},
     sys::canonical_addr,
 };
 
@@ -43,6 +43,12 @@ pub(crate) const SHUTDOWN_DRAIN: Duration = Duration::from_secs(3);
 const REBIND_WINDOW: Duration = Duration::from_secs(60);
 /// Receive calls per wakeup before the task serves its other inputs.
 const MAX_RECVS_PER_WAKEUP: usize = 32;
+/// Datagrams or GRO batches per wakeup before the task serves its other
+/// inputs. A socket that returns one per call reaches
+/// [`MAX_RECVS_PER_WAKEUP`] first. One `recvmmsg` call returns up to 32 and
+/// saves the other 31 system calls, which cost about as much as routing the
+/// datagrams, so a wakeup routes twice as many in about the same time.
+const MAX_RECV_MESSAGES_PER_WAKEUP: usize = 64;
 /// Endpoint events handled per wakeup.
 const MAX_EVENTS_PER_WAKEUP: usize = 64;
 /// How often the task exports its receive counters.
@@ -68,7 +74,7 @@ pub(crate) enum EndpointCmd {
 
 struct ConnEntry {
     /// Bounded by [`CONNECTION_QUEUE_BYTES`] through `shared`.
-    datagrams: mpsc::UnboundedSender<(ConnectionEvent, usize)>,
+    datagrams: mpsc::UnboundedSender<(ConnectionEvent, usize, SocketAddr)>,
     control: mpsc::UnboundedSender<ConnectionEvent>,
     shared: Arc<ConnShared>,
     /// Released when the entry leaves the table (ADM-12, ADM-13).
@@ -108,7 +114,9 @@ pub(crate) struct EndpointTask<F: SocketFactory> {
     last_rebind: Option<Instant>,
     socket_failed: bool,
     more_to_recv: bool,
-    recv_buf: Vec<u8>,
+    /// One buffer per message a receive call can return (`UdpIo::RECV_BATCH`).
+    recv_bufs: Vec<Vec<u8>>,
+    recv_metas: Vec<Option<RecvMeta>>,
     response_buf: Vec<u8>,
     counters: RecvCounters,
     /// The queued datagram bytes across this socket's connections.
@@ -154,7 +162,8 @@ impl<F: SocketFactory> EndpointTask<F> {
             last_rebind: None,
             socket_failed: false,
             more_to_recv: false,
-            recv_buf: vec![0; RECV_BUFFER_BYTES],
+            recv_bufs: vec![vec![0; RECV_BUFFER_BYTES]; F::Socket::RECV_BATCH.max(1)],
+            recv_metas: vec![None; F::Socket::RECV_BATCH.max(1)],
             response_buf: Vec::new(),
             counters: RecvCounters::default(),
             queued_total: Arc::new(AtomicUsize::new(0)),
@@ -244,7 +253,9 @@ impl<F: SocketFactory> EndpointTask<F> {
                 let result = self
                     .endpoint
                     .connect(now(), config, remote, crate::tls::UNSENT_SERVER_NAME)
-                    .map(|(handle, conn)| self.spawn_connection(handle, conn, probe, remote, slot));
+                    .map(|(handle, conn)| {
+                        self.spawn_connection(handle, conn, probe, remote, slot, None)
+                    });
                 let _ = reply.send(result);
             }
             EndpointCmd::Serve { server, acceptor } => {
@@ -278,12 +289,18 @@ impl<F: SocketFactory> EndpointTask<F> {
         probe: Arc<CongestionProbe>,
         admitted: SocketAddr,
         slot: Arc<ConnectionSlot>,
+        send_allowance: Option<HandshakeAllowance>,
     ) -> Connecting {
         let (cmds_tx, cmds) = mpsc::unbounded_channel();
         let (datagrams_tx, datagrams) = mpsc::unbounded_channel();
         let (control_tx, control) = mpsc::unbounded_channel();
         let (handshake_tx, handshake) = oneshot::channel();
         let shared = ConnShared::new(canonical_addr(admitted), self.queued_total.clone());
+        #[cfg(zakura_sim)]
+        shared
+            .slot_release
+            .set(slot.release.clone())
+            .expect("a new connection has no slot probe");
         self.conns.insert(
             handle,
             ConnEntry {
@@ -297,6 +314,7 @@ impl<F: SocketFactory> EndpointTask<F> {
         let limits = CurrentLimits {
             receive_window: u64::from(config.receive_window_bytes),
             send_window: config.send_window_bytes,
+            unsent_low_watermark: config.unsent_low_watermark_bytes,
             max_bidi_streams: u64::from(self.shared.max_bidi_streams),
         };
         zakura_rt::task::spawn_named(
@@ -307,6 +325,7 @@ impl<F: SocketFactory> EndpointTask<F> {
                 shared: shared.clone(),
                 cmds,
                 datagrams,
+                send_allowance,
                 control,
                 to_endpoint: self.events_tx.clone(),
                 socket: self.socket.clone(),
@@ -355,19 +374,36 @@ impl<F: SocketFactory> EndpointTask<F> {
         };
         self.more_to_recv = false;
         let mut failure = None;
+        let mut messages = 0;
         for _ in 0..MAX_RECVS_PER_WAKEUP {
-            let mut buf = std::mem::take(&mut self.recv_buf);
-            let result = io.try_recv(&mut buf);
+            if messages >= MAX_RECV_MESSAGES_PER_WAKEUP {
+                break;
+            }
+            let mut bufs = std::mem::take(&mut self.recv_bufs);
+            let mut metas = std::mem::take(&mut self.recv_metas);
+            let result = io.try_recv_batch(&mut bufs, &mut metas);
             match result {
-                Ok(Some(meta)) => {
-                    self.counters.calls += 1;
-                    self.on_datagrams(meta.remote, meta.dst_ip, meta.stride, &buf[..meta.len], &io);
-                    self.recv_buf = buf;
-                    continue;
+                Ok(filled) => {
+                    messages += filled.max(1);
+                    let mut counted = false;
+                    for (buf, meta) in bufs.iter().zip(&metas).take(filled) {
+                        let Some(meta) = meta else { continue };
+                        if !counted {
+                            self.counters.calls += 1;
+                            counted = true;
+                        }
+                        self.on_datagrams(
+                            meta.remote,
+                            meta.dst_ip,
+                            meta.stride,
+                            &buf[..meta.len],
+                            &io,
+                        );
+                    }
                 }
-                Ok(None) => {}
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    self.recv_buf = buf;
+                    self.recv_bufs = bufs;
+                    self.recv_metas = metas;
                     return;
                 }
                 // 6pp4: each call consumes one ICMP-reported error, so retrying
@@ -379,7 +415,8 @@ impl<F: SocketFactory> EndpointTask<F> {
                     ) => {}
                 Err(error) => failure = Some(error),
             }
-            self.recv_buf = buf;
+            self.recv_bufs = bufs;
+            self.recv_metas = metas;
             if failure.is_some() {
                 break;
             }
@@ -416,7 +453,9 @@ impl<F: SocketFactory> EndpointTask<F> {
                 .endpoint
                 .handle(now, remote, dst_ip, None, datagram, &mut self.response_buf)
             {
-                Some(DatagramEvent::NewConnection(incoming)) => self.on_incoming(incoming, io),
+                Some(DatagramEvent::NewConnection(incoming)) => {
+                    self.on_incoming(incoming, bytes, io)
+                }
                 Some(DatagramEvent::ConnectionEvent(handle, event)) => {
                     if let Some(entry) = self.conns.get(&handle) {
                         let queued = &entry.shared.queued_datagram_bytes;
@@ -435,7 +474,7 @@ impl<F: SocketFactory> EndpointTask<F> {
                         } else {
                             queued.fetch_add(bytes, Ordering::Relaxed);
                             self.queued_total.fetch_add(bytes, Ordering::Relaxed);
-                            if entry.datagrams.send((event, bytes)).is_err() {
+                            if entry.datagrams.send((event, bytes, remote)).is_err() {
                                 // The connection task has ended.
                                 queued.fetch_sub(bytes, Ordering::Relaxed);
                                 self.queued_total.fetch_sub(bytes, Ordering::Relaxed);
@@ -461,7 +500,7 @@ impl<F: SocketFactory> EndpointTask<F> {
     }
 
     /// Admission (SPEC §7): decide before any handshake work (ADM-2).
-    fn on_incoming(&mut self, incoming: Incoming, io: &F::Socket) {
+    fn on_incoming(&mut self, incoming: Incoming, bytes: usize, io: &F::Socket) {
         let Some((server, acceptor)) = self
             .serve
             .as_ref()
@@ -472,31 +511,47 @@ impl<F: SocketFactory> EndpointTask<F> {
         };
         let raw_remote = incoming.remote_address();
         let remote = canonical_addr(raw_remote);
+        let pending_group = acceptor.pending_group(remote.ip());
         let info = IncomingInfo {
             remote,
             validated: incoming.remote_address_validated(),
             pending_total: self.shared.pending.total(),
-            pending_from_ip: self.shared.pending.for_ip(remote.ip()),
+            pending_from_ip: self.shared.pending.for_ip(pending_group),
         };
         let decision = decide(&self.shared.config, acceptor.as_ref(), &info);
+        #[cfg(zakura_sim)]
+        self.shared
+            .pending
+            .record(crate::HandshakeEvent::Admission {
+                incoming: info,
+                decision,
+                max_pending_per_ip: self.shared.config.max_pending_per_ip,
+                retry_threshold: self.shared.config.retry_threshold,
+            });
         tracing::trace!(target: "zakura_quic", remote = %info.remote, ?decision, "incoming");
         self.response_buf.clear();
         match decision {
             Admit::Accept => {
+                let admitted_at = zakura_rt::time::Instant::now();
                 // ADM-12: a live slot. Closed connections draining hold their
                 // own allowance, so they don't count here (ADM-13).
                 let Some(slot) = self.shared.connections.claim_inbound() else {
+                    acceptor.cancel_admission(&info);
                     metrics::counter!("zakura.quic.incoming.refused").increment(1);
                     tracing::trace!(target: "zakura_quic", remote = %info.remote, "connection cap full");
                     let transmit = self.endpoint.refuse(incoming, &mut self.response_buf);
                     self.send_response(&transmit, io);
                     return;
                 };
-                // ADM-7: count the handshake from Accept until it finishes.
-                let pending = self.shared.pending.enter(remote.ip());
                 let probe = Arc::new(CongestionProbe::default());
                 let mut server = (*server).clone();
                 server.transport_config(self.shared.connection_transport(probe.clone(), io.gso()));
+                let send_allowance = (!info.validated).then(|| {
+                    HandshakeAllowance::new(
+                        bytes,
+                        crate::tls::address_validation::observe(&mut server),
+                    )
+                });
                 match self.endpoint.accept(
                     incoming,
                     now(),
@@ -504,13 +559,31 @@ impl<F: SocketFactory> EndpointTask<F> {
                     Some(Arc::new(server)),
                 ) {
                     Ok((handle, conn)) => {
+                        // ADM-7: count the handshake from Accept until it finishes.
+                        let pending = self.shared.pending.enter(pending_group, acceptor.clone());
+                        #[cfg(zakura_sim)]
+                        self.shared
+                            .observe_handshake_attempt(remote, info.validated);
                         metrics::counter!("zakura.quic.incoming.accepted").increment(1);
-                        let connecting =
-                            self.spawn_connection(handle, conn, probe, raw_remote, slot);
+                        let connecting = self.spawn_connection(
+                            handle,
+                            conn,
+                            probe,
+                            raw_remote,
+                            slot,
+                            send_allowance,
+                        );
+                        #[cfg(zakura_sim)]
+                        self.shared.pending.record(crate::HandshakeEvent::Started {
+                            remote: raw_remote,
+                            deadline: self.shared.config.handshake_timeout(),
+                        });
                         self.tasks.spawn_named(
                             "quic.inbound_handshake",
                             inbound_handshake(
                                 connecting,
+                                admitted_at,
+                                info.validated,
                                 self.shared.config.handshake_timeout(),
                                 pending,
                                 acceptor,
@@ -518,6 +591,14 @@ impl<F: SocketFactory> EndpointTask<F> {
                         );
                     }
                     Err(error) => {
+                        // The first packet failed before a handshake started,
+                        // so a spoofed source pays no application charge.
+                        acceptor.cancel_admission(&info);
+                        #[cfg(zakura_sim)]
+                        self.shared.pending.record(crate::HandshakeEvent::Finished {
+                            remote: raw_remote,
+                            error: Some(error.cause.to_string()),
+                        });
                         metrics::counter!("zakura.quic.handshake.failed").increment(1);
                         tracing::trace!(target: "zakura_quic", cause = %error.cause, "accept failed");
                         if let Some(transmit) = error.response {
@@ -662,11 +743,14 @@ mod tests {
         let secret = NodeSecretKey::generate();
         let shared = Arc::new(Shared {
             id: secret.public(),
+            credential: secret.credential().clone(),
             config: QuicConfig::default(),
             max_bidi_streams: 16,
             tls: TlsConfig::new(&secret),
             pending: PendingTable::default(),
-            connections: ConnectionSlots::new(16, 0, 16),
+            #[cfg(zakura_sim)]
+            admission_observer: std::sync::Mutex::new(None),
+            connections: ConnectionSlots::new(16, 0, None, 16),
             hooks: Arc::default(),
             shutdown: watch::Sender::new(false),
             network: watch::Sender::new(0),

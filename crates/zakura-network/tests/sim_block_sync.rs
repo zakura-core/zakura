@@ -22,7 +22,6 @@ use zakura_chain::{
     block,
     parameters::Network,
     serialization::{ZcashDeserializeInto, ZcashSerialize},
-    transaction::Transaction,
     transparent,
 };
 use zakura_header_chain::{
@@ -40,8 +39,8 @@ use zakura_network::{
         framed_channel, spawn_block_sync_reactor, BlockRangeRead, BlockRangeReadResult,
         BlockRangeSource, BlockSizeEstimate, BlockSyncAction, BlockSyncBlockMeta, BlockSyncEvent,
         BlockSyncFrontiers, BlockSyncHandle, BlockSyncMessage, BlockSyncService, BlockSyncStartup,
-        CloseCauseReader, FramedRecv, FramedSend, Peer, Service, ServicePeerDirection,
-        ZakuraBlockSyncConfig, ZakuraPeerId, ZAKURA_CAP_BLOCK_SYNC_REGULATED,
+        CloseCauseReader, CloseOutcome, CloseRow, FramedRecv, FramedSend, Peer, Service,
+        ServicePeerDirection, ZakuraBlockSyncConfig, ZakuraPeerId, ZAKURA_CAP_BLOCK_SYNC_REGULATED,
         ZAKURA_REGULATED_BLOCK_SYNC_STREAM_VERSION, ZAKURA_STREAM_BLOCK_SYNC,
     },
     BoxError,
@@ -161,7 +160,11 @@ fn committed_view(
         oldest_retained_height: verified.height,
         alarms,
     };
-    CommittedHeaderChainView::new(snapshot, BodyWorkEpoch::default())
+    CommittedHeaderChainView::new(
+        snapshot.frontiers.verified_best,
+        snapshot,
+        BodyWorkEpoch::default(),
+    )
 }
 
 /// Block-sync startup from `view`, with state queries on and the default
@@ -642,14 +645,7 @@ fn fixture_block(height: u32) -> Arc<block::Block> {
         .zcash_deserialize_into()
         .expect("mainnet block 1 decodes");
     let coinbase = Arc::make_mut(&mut block.transactions[0]);
-    let input = match coinbase {
-        Transaction::V1 { inputs, .. }
-        | Transaction::V2 { inputs, .. }
-        | Transaction::V3 { inputs, .. }
-        | Transaction::V4 { inputs, .. }
-        | Transaction::V5 { inputs, .. }
-        | Transaction::V6 { inputs, .. } => &mut inputs[0],
-    };
+    let input = &mut coinbase.inputs_mut()[0];
     let transparent::Input::Coinbase {
         height: coinbase_height,
         ..
@@ -1103,7 +1099,15 @@ fn an_unsolicited_ending_closes_the_connection_with_its_cause() {
     let (connection, cause) = net.connections[0].clone();
     net.run_until(|_| connection.is_cancelled());
     assert!(connection.is_cancelled(), "{:?}", net.steps);
-    assert_eq!(cause.get(), Some("service_protocol_reject"));
+    // An ending for no outstanding request breaks `bsync-close-12`.
+    assert_eq!(
+        cause.get(),
+        Some(CloseOutcome::fault(
+            ZAKURA_STREAM_BLOCK_SYNC,
+            ZAKURA_REGULATED_BLOCK_SYNC_STREAM_VERSION,
+            CloseRow::BSYNC_CLOSE_12,
+        ))
+    );
     assert_eq!(net.finish(), ["completed"]);
 }
 

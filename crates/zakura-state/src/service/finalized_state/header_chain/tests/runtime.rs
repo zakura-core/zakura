@@ -68,7 +68,8 @@ fn idle_continuation_indexes_are_bounded_and_cannot_block_new_readers() {
         assert_eq!(leases.continuations.len(), MAX_RETAINED_PATH_LEASES);
         assert!(!leases
             .continuations
-            .contains_key(&SourceId::from_digest([0; 32])));
+            .iter()
+            .any(|cached| cached.peer == SourceId::from_digest([0; 32])));
     }
     // An evicted index is only a cache miss, even when the request is a continuation.
     // Ordinary slots fill first, and the last short path uses the reserve.
@@ -134,6 +135,7 @@ fn continuation_cache_matches_session_target_and_first_locator() {
         else {
             panic!("a mismatched cache entry must fall back to normal acquisition");
         };
+        assert!(first.walked > 0 && next.walked > 0, "a mismatch walks");
         assert_eq!(next.common_ancestor.hash, ancestor);
         let fresh = runtime
             .leases
@@ -148,6 +150,49 @@ fn continuation_cache_matches_session_target_and_first_locator() {
         assert!(reader
             .release_retained_path(source, session, next.lease_id, next_scope)
             .unwrap());
+    }
+}
+
+/// Two subscriptions of one session that take turns toward one target each
+/// continue their own cached path instead of displacing the other's.
+#[test]
+fn subscriptions_taking_turns_each_continue_their_own_path() {
+    let (runtime, _db, _, path) = reconciled_store_with_finalized_prefix(6);
+    let reader = runtime.reader();
+    let source = SourceId::from_digest([0xd6; 32]);
+    let target = path[5].hash;
+    let scope = HeaderWorkAuthority::for_target(&runtime.publisher().snapshot(), target);
+    // Leases a one-header page after `after`, checks whether the lease
+    // `walks`, and returns the path index it used.
+    let page = |after: block::Hash, walks: bool| {
+        let RetainedPathLeaseOutcome::Acquired(lease) = reader
+            .acquire_retained_path(source, 7, target, &[after], scope)
+            .unwrap()
+        else {
+            panic!("each page has capacity");
+        };
+        assert_eq!(lease.walked > 0, walks);
+        let index = runtime
+            .leases
+            .lock()
+            .unwrap()
+            .get(source, 7, lease.lease_id, Instant::now())
+            .unwrap()
+            .retained_path;
+        assert!(matches!(
+            reader
+                .read_retained_path(source, 7, lease.lease_id, scope, after, 1)
+                .unwrap(),
+            RetainedPathReadOutcome::Page(_)
+        ));
+        index
+    };
+    // Both walk from one locator, so their cursors match the same request.
+    let first = page(path[2].hash, true);
+    let second = page(path[2].hash, true);
+    for after in [path[3].hash, path[4].hash] {
+        assert!(Arc::ptr_eq(&first, &page(after, false)));
+        assert!(Arc::ptr_eq(&second, &page(after, false)));
     }
 }
 
@@ -205,6 +250,15 @@ fn continuation_index_survives_its_target_moving_to_finalized_storage() {
     );
     assert!(page.complete);
     assert!(runtime.leases.lock().unwrap().continuations.is_empty());
+    // Without a continuation, a finalized target comes from the finalized
+    // index, and the lease walks no retained headers.
+    let RetainedPathLeaseOutcome::Acquired(indexed) = reader
+        .acquire_retained_path(source, 8, target, &[path[3].hash], scope)
+        .unwrap()
+    else {
+        panic!("the finalized target is available");
+    };
+    assert_eq!(indexed.walked, 0);
 }
 
 #[test]
@@ -616,20 +670,19 @@ fn atomic_finality_context_can_use_a_newly_staged_anchor_path() {
 
 #[test]
 fn publisher_mirror_stays_absent_until_attachment_then_tracks_commits() {
-    let (_, _, metadata) = fixture();
-    let initial = metadata.snapshot();
+    let initial = initial_publisher_view();
     let publisher = Publisher::new(initial.clone());
     let (mirror_sender, mirror_receiver) = watch::channel(None);
 
     assert_eq!(*mirror_receiver.borrow(), None);
 
     publisher.mirror_to(mirror_sender);
-    assert_eq!(*mirror_receiver.borrow(), Some(initial.clone()));
+    assert_eq!(*mirror_receiver.borrow(), Some(initial.snapshot.clone()));
 
     let mut committed = initial;
-    committed.state_version = StateVersion::new(2);
+    committed.snapshot.state_version = StateVersion::new(2);
     publisher.publish(committed.clone(), TransitionEffect::none());
-    assert_eq!(*mirror_receiver.borrow(), Some(committed));
+    assert_eq!(*mirror_receiver.borrow(), Some(committed.snapshot));
 }
 
 #[test]
@@ -2258,7 +2311,7 @@ async fn retained_path_leases_are_exact_bounded_session_scoped_and_expiring() {
                 ),
             )
             .expect("an absent target is a normal outcome"),
-        RetainedPathLeaseOutcome::TargetNotRetained
+        RetainedPathLeaseOutcome::TargetNotRetained { walked: 0 }
     );
     assert_eq!(
         reader
@@ -2273,7 +2326,7 @@ async fn retained_path_leases_are_exact_bounded_session_scoped_and_expiring() {
                 ),
             )
             .expect("a disjoint locator is a normal outcome"),
-        RetainedPathLeaseOutcome::NoLocatorIntersection
+        RetainedPathLeaseOutcome::NoLocatorIntersection { walked: 1 }
     );
     let RetainedPathLeaseOutcome::Acquired(target_intersection) = reader
         .acquire_retained_path(
@@ -2531,7 +2584,7 @@ async fn retained_path_serves_a_bounded_finalized_range_below_the_header_frontie
         reader
             .acquire_retained_path(above_owner, 11, target.hash, &[path[2].hash], scope)
             .expect("the locator lookup is coherent"),
-        RetainedPathLeaseOutcome::NoLocatorIntersection
+        RetainedPathLeaseOutcome::NoLocatorIntersection { .. }
     ));
 
     // An unknown target stays unservable.
@@ -2545,7 +2598,7 @@ async fn retained_path_serves_a_bounded_finalized_range_below_the_header_frontie
         reader
             .acquire_retained_path(unknown_owner, 11, unknown, &[genesis.hash], unknown_scope)
             .expect("the unknown target lookup is coherent"),
-        RetainedPathLeaseOutcome::TargetNotRetained
+        RetainedPathLeaseOutcome::TargetNotRetained { walked: 0 }
     ));
 }
 
@@ -2785,7 +2838,7 @@ fn retained_path_lookup_stops_at_the_locator_outside_commit_locks() {
                 scope,
             )
             .unwrap(),
-        RetainedPathLeaseOutcome::HistoryPruned
+        RetainedPathLeaseOutcome::HistoryPruned { .. }
     ));
 }
 
@@ -2998,6 +3051,7 @@ fn retained_path_rejects_a_target_pruned_before_lease_commit_or_page_capture() {
         position: cursor.position,
         retained_path: cursor.retained_path.clone(),
         capacity,
+        walked: 1,
     };
 
     let mut parent = path[2].clone();
@@ -3046,7 +3100,7 @@ fn retained_path_rejects_a_target_pruned_before_lease_commit_or_page_capture() {
                 cached_scope
             )
             .unwrap(),
-        RetainedPathLeaseOutcome::TargetNotRetained,
+        RetainedPathLeaseOutcome::TargetNotRetained { walked: 0 },
         "a cached path must not resurrect a branch removed by finality"
     );
     assert!(runtime.store.header_node(target.hash).unwrap().is_none());
@@ -3085,7 +3139,7 @@ fn retained_path_rejects_a_target_pruned_before_lease_commit_or_page_capture() {
     );
     assert!(matches!(
         reader.commit_path_lease(reservation, pending).unwrap(),
-        RetainedPathLeaseOutcome::TargetNotRetained
+        RetainedPathLeaseOutcome::TargetNotRetained { walked: 1 }
     ));
     let leases = runtime.leases.lock().unwrap();
     assert!(!leases.reservations.contains_key(&pending_source));
@@ -3321,6 +3375,7 @@ fn reservation_commit_keeps_the_waiter_until_exact_release_or_expiry() {
                 position: CanonicalHeaderPathPosition::Complete,
                 capacity,
                 retained_path: Arc::from([]),
+                walked: 0,
             },
             now,
         ) else {
@@ -3431,12 +3486,18 @@ fn retained_checkpoint_omits_context_but_missing_headers_and_other_causes_keep_i
         .transition_engine
         .lock()
         .expect("the fixture writer is unlocked");
+    let lease_context = TransitionContext {
+        config: &runtime.config,
+        clock: &SystemClock,
+        full_state_authority: None,
+        retention_references: &[],
+    };
     let retained = make_request(
         path[3].clone(),
         VerifiedChangeCause::CheckpointFinalizedGrow,
     );
     let input = runtime
-        .build_transition_input(retained.clone(), &before, runtime.config.network(), &engine)
+        .build_transition_input(retained.clone(), &before, &lease_context, &engine)
         .expect("retained checkpoint input needs no durable context");
     assert!(input
         .header_validation_facts()
@@ -3447,7 +3508,7 @@ fn retained_checkpoint_omits_context_but_missing_headers_and_other_causes_keep_i
         .build_transition_input(
             make_request(path[3].clone(), VerifiedChangeCause::Grow),
             &before,
-            runtime.config.network(),
+            &lease_context,
             &engine,
         )
         .expect("ordinary growth keeps its context");
@@ -3465,7 +3526,7 @@ fn retained_checkpoint_omits_context_but_missing_headers_and_other_causes_keep_i
         .build_transition_input(
             make_request(missing, VerifiedChangeCause::CheckpointFinalizedGrow),
             &before,
-            runtime.config.network(),
+            &lease_context,
             &engine,
         )
         .expect("a missing header receives durable context");
@@ -3626,11 +3687,14 @@ async fn retained_path_requests_have_identical_rules_across_finality() {
         };
         assert!(page.headers.is_empty());
         assert!(page.complete);
+        // Storage walks only retained ancestry: down to the finalized root from
+        // a target above it, and none from a finalized target.
+        let walked = if finalized_count == 1 { 2 } else { 0 };
         assert_eq!(
             reader
                 .acquire_retained_path(owner, 1, target.hash, &[path[4].hash], scope)
                 .unwrap(),
-            RetainedPathLeaseOutcome::NoLocatorIntersection
+            RetainedPathLeaseOutcome::NoLocatorIntersection { walked }
         );
     }
 }
@@ -4233,6 +4297,305 @@ fn repeated_validation_contexts_reread_every_row_and_build_identical_leases() {
         .expect("the span fits in u64");
     assert_eq!(first_reads, expected);
     assert_eq!(second_reads, expected);
+}
+
+/// The index in the [`hashed_evidence_fixture`] path of the lowest parent whose whole validation
+/// context the retained graph holds. The fixture finalizes its third header, so the graph
+/// retains nothing below it.
+fn lowest_fully_retained_parent_index() -> usize {
+    let finalized_height = 3;
+    let parent_height = finalized_height + zakura_header_chain::MAX_POW_PREDECESSOR_CONTEXT_SPAN;
+    // The path starts at height one.
+    parent_height - 1
+}
+
+/// One child header of `parent`, distinct from any child the fixture already holds.
+fn child_header(parent: &VerifiedHeaderRef) -> VerifiedHeaderRef {
+    let mut header = *parent.header;
+    header.previous_block_hash = parent.hash;
+    header.time += chrono::Duration::seconds(1);
+    header.nonce.0[31] ^= 0x5a;
+    let header = Arc::new(header);
+    VerifiedHeaderRef {
+        height: parent.height.next().expect("the fixture stays in range"),
+        hash: header.hash(),
+        header,
+    }
+}
+
+/// A request to insert one child header on `parent`, prepared the way header sync prepares it:
+/// against a lease read from the store.
+fn child_insertion(runtime: &HeaderChainRuntime, parent: &VerifiedHeaderRef) -> TransitionRequest {
+    let snapshot = runtime.publisher().snapshot();
+    let lease = runtime
+        .reader()
+        .validation_context(parent.hash)
+        .expect("the parent validation context is coherent")
+        .expect("the parent is retained");
+    let rules = HeaderRules::for_validation_lease(&lease)
+        .expect("the authenticated regtest policy is valid");
+    let child = child_header(parent);
+    let batch = zakura_header_chain::prepare_headers(
+        HeaderBatchInput::new(std::slice::from_ref(&child.header)),
+        lease.parent(),
+        &rules,
+        &SystemClock,
+    )
+    .expect("the child prepares through production validation");
+    TransitionRequest {
+        expected_version: snapshot.state_version,
+        event: TransitionEvent::InsertHeaders(Box::new(InsertHeaders {
+            owner: header_owner(&snapshot, child.hash, 1, 1),
+            source: SourceId::from_digest([0x71; 32]),
+            parent_hash: parent.hash,
+            target_tip_hash: child.hash,
+            completion: TargetCompletion::TargetComplete {
+                common_ancestor: lease.parent(),
+            },
+            batch,
+            aux: Vec::new(),
+        })),
+    }
+}
+
+fn header_insertion_context(runtime: &HeaderChainRuntime) -> TransitionContext<'_> {
+    TransitionContext {
+        config: &runtime.config,
+        clock: &SystemClock,
+        full_state_authority: None,
+        retention_references: &[],
+    }
+}
+
+#[test]
+fn inserting_a_header_on_a_fully_retained_parent_reads_no_stored_predecessors() {
+    let (runtime, path, _) = hashed_evidence_fixture();
+    let parent = &path[lowest_fully_retained_parent_index()];
+    let request = child_insertion(&runtime, parent);
+
+    HeaderChainStore::reset_header_node_disk_reads();
+    let result = runtime.apply(request, &header_insertion_context(&runtime));
+
+    assert!(matches!(result, Ok(ApplyResult::Committed)), "{result:?}");
+    assert_eq!(
+        HeaderChainStore::header_node_disk_reads(),
+        1,
+        "the store looks up the one header row it writes and reads no predecessor: the \
+         retained graph already holds every header the difficulty check reads",
+    );
+}
+
+#[test]
+fn growing_a_fully_retained_verified_tip_reads_no_stored_predecessors() {
+    let (runtime, path, _) = hashed_evidence_fixture();
+    let before = runtime.publisher().snapshot();
+    let tip = path.last().expect("the fixture path is nonempty");
+    assert_eq!(
+        before.frontiers.verified_best,
+        Frontier::new(tip.height, tip.hash)
+    );
+    let evidence = EvidenceId::from_digest([0xd1; 32]);
+    let authority = Authority(evidence);
+    let request = TransitionRequest {
+        expected_version: before.state_version,
+        event: TransitionEvent::VerifiedChainChanged(VerifiedChainChanged {
+            full_state_transition_id: evidence,
+            old_tip: before.frontiers.verified_best,
+            new_path: vec![child_header(tip)],
+            cause: VerifiedChangeCause::Grow,
+        }),
+    };
+
+    HeaderChainStore::reset_header_node_disk_reads();
+    let result = runtime.apply(
+        request,
+        &TransitionContext {
+            config: &runtime.config,
+            clock: &SystemClock,
+            full_state_authority: Some(&authority),
+            retention_references: &[],
+        },
+    );
+
+    assert!(matches!(result, Ok(ApplyResult::Committed)), "{result:?}");
+    assert_eq!(
+        HeaderChainStore::header_node_disk_reads(),
+        1,
+        "the store looks up the one header row it writes and reads no predecessor: the \
+         retained graph already holds every header the difficulty check reads",
+    );
+}
+
+#[test]
+fn inserting_after_finality_moved_loads_the_finalized_lease_only_when_the_parent_walk_runs_short() {
+    let (runtime, path, _) = hashed_evidence_fixture();
+    let before = runtime.publisher().snapshot();
+    let finalized = before.frontiers.finalized.hash;
+    assert_ne!(
+        path[0].hash, finalized,
+        "the fixture finalizes above its first header"
+    );
+    // Header sync prepared the batch while an older header was still the finalized one.
+    let mut older = before.clone();
+    older.frontiers.finalized = Frontier::new(path[0].height, path[0].hash);
+    let loaded_lease_roots = |parent_index: usize| {
+        let mut request = child_insertion(&runtime, &path[parent_index]);
+        let TransitionEvent::InsertHeaders(insert) = &mut request.event else {
+            unreachable!("child_insertion builds a header insertion");
+        };
+        insert.owner = header_owner(&older, insert.target_tip_hash, 1, 1);
+        let engine = runtime
+            .transition_engine
+            .lock()
+            .expect("the fixture writer is unlocked");
+        runtime
+            .build_transition_input(
+                request,
+                &before,
+                &header_insertion_context(&runtime),
+                &engine,
+            )
+            .expect("the insertion input builds")
+            .header_validation_facts()
+            .expect("an insertion carries validation facts")
+            .validation_leases
+            .iter()
+            .map(|lease| lease.parent().hash)
+            .collect::<Vec<block::Hash>>()
+    };
+
+    let deep = lowest_fully_retained_parent_index();
+    assert_eq!(
+        loaded_lease_roots(deep),
+        Vec::<block::Hash>::new(),
+        "the walk from a fully retained parent never needs the finalized header's lease",
+    );
+    assert_eq!(
+        loaded_lease_roots(deep - 1),
+        vec![path[deep - 1].hash, finalized],
+        "a walk one header short needs the parent's lease and may continue into the finalized one",
+    );
+}
+
+#[test]
+fn a_header_prepared_before_finality_moved_commits_on_a_fully_retained_parent_without_reads() {
+    let span = u32::try_from(zakura_header_chain::MAX_POW_PREDECESSOR_CONTEXT_SPAN)
+        .expect("the span fits in u32");
+    let (runtime, db, _, path) = reconciled_store_with_finalized_prefix(span + 12);
+    let parent = path.last().expect("the fixture path is nonempty");
+    // Header sync prepares the batch, then two more headers finalize before it is applied.
+    let mut request = child_insertion(&runtime, parent);
+    finalize_serving_test_path(&runtime, &db, &path[3..5]);
+    let after = runtime.publisher().snapshot();
+    let TransitionEvent::InsertHeaders(insert) = &request.event else {
+        unreachable!("child_insertion builds a header insertion");
+    };
+    assert_ne!(
+        insert.owner.header_authority().branch.anchor_hash,
+        after.frontiers.finalized.hash,
+        "the batch names the finalized header it was prepared under",
+    );
+    request.expected_version = after.state_version;
+
+    HeaderChainStore::reset_header_node_disk_reads();
+    let result = runtime.apply(request, &header_insertion_context(&runtime));
+
+    assert!(matches!(result, Ok(ApplyResult::Committed)), "{result:?}");
+    assert_eq!(
+        HeaderChainStore::header_node_disk_reads(),
+        1,
+        "the store looks up the one header row it writes and reads no lease: neither the \
+         parent's nor the finalized header's",
+    );
+}
+
+#[test]
+fn inserting_a_header_one_short_of_full_retention_rereads_and_checks_every_predecessor() {
+    let (runtime, path, _) = hashed_evidence_fixture();
+    let parent_index = lowest_fully_retained_parent_index() - 1;
+    let parent = &path[parent_index];
+    let request = child_insertion(&runtime, parent);
+    let span = u64::try_from(zakura_header_chain::MAX_POW_PREDECESSOR_CONTEXT_SPAN)
+        .expect("the span fits in u64");
+
+    HeaderChainStore::reset_header_node_disk_reads();
+    let result = runtime.apply(request, &header_insertion_context(&runtime));
+    assert!(matches!(result, Ok(ApplyResult::Committed)), "{result:?}");
+    assert!(
+        HeaderChainStore::header_node_disk_reads() > span,
+        "the parent and each predecessor are read from the store",
+    );
+
+    // The same insertion on a store with one altered predecessor row fails.
+    let (runtime, path, _) = hashed_evidence_fixture();
+    let request = child_insertion(&runtime, &path[parent_index]);
+    rewrite_node_row(&runtime, path[parent_index - 5].hash, |row| {
+        row[4 + 100] ^= 0x01;
+    });
+    assert!(matches!(
+        runtime.apply(request, &header_insertion_context(&runtime)),
+        Err(HeaderChainStoreError::Store(StoreError::Incoherent(
+            "durable header-chain read failed"
+        )))
+    ));
+}
+
+#[test]
+fn header_sync_lease_rereads_and_checks_every_row_on_a_fully_retained_parent() {
+    let (runtime, path, _) = hashed_evidence_fixture();
+    let parent = path.last().expect("the fixture path is nonempty").hash;
+    let span = u64::try_from(zakura_header_chain::MAX_POW_PREDECESSOR_CONTEXT_SPAN)
+        .expect("the span fits in u64");
+    // The writer would skip this parent's lease: the retained graph holds its whole context.
+    assert!(!runtime
+        .transition_engine
+        .lock()
+        .expect("the fixture writer is unlocked")
+        .needs_validation_lease(parent, &header_insertion_context(&runtime)));
+
+    HeaderChainStore::reset_header_node_disk_reads();
+    runtime
+        .reader()
+        .validation_context(parent)
+        .expect("the uncorrupted context is coherent")
+        .expect("the parent is retained");
+    assert!(
+        HeaderChainStore::header_node_disk_reads() > span,
+        "header sync's lease reads the parent and each predecessor from the store",
+    );
+
+    rewrite_node_row(&runtime, path[path.len() - 5].hash, |row| {
+        row[4 + 100] ^= 0x01;
+    });
+    assert!(matches!(
+        runtime.reader().validation_context(parent),
+        Err(HeaderChainStoreError::Store(StoreError::Incoherent(
+            "durable header-chain read failed"
+        )))
+    ));
+}
+
+#[test]
+fn startup_rejects_a_retained_header_row_with_altered_header_bytes() {
+    let (runtime, db, _, path) = reconciled_store_with_finalized_prefix(8);
+    let (engine_config, _, _) = fixture();
+    drop(runtime);
+    let (runtime, _) = HeaderChainStore::new(db.clone())
+        .startup(&engine_config)
+        .expect("the unaltered store restarts");
+
+    rewrite_node_row(&runtime, path[5].hash, |row| {
+        row[4 + 100] ^= 0x01;
+    });
+    drop(runtime);
+
+    let restarted = HeaderChainStore::new(db)
+        .startup(&engine_config)
+        .map(|_| ());
+    assert!(
+        matches!(restarted, Err(HeaderChainStoreError::Recovery(_))),
+        "{restarted:?}"
+    );
 }
 
 #[test]

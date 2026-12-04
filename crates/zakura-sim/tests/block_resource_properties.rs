@@ -1,14 +1,15 @@
-//! Block sync's resource bounds (P5b, gates P5.1–P5.4): each committed
+//! Block sync's resource bounds (P5b, gates P5.1–P5.4): each scenario
 //! input reaches its property's trigger history on the real node and
 //! holds, honest runs hold all four bounds across A/A and A/B/A and across
 //! worker counts, teardown returns every charge, and the owner model folds
 //! the observer's effects as the bounds need. `cargo xtask planted` runs
-//! the same inputs with each property's bypass patch applied.
+//! its cases' inputs with each property's bypass patch applied.
 #![cfg(zakura_sim)]
 
 mod support;
 
 use support::inputs;
+use zakura_network::zakura::FreeSlots;
 use zakura_scheduler::Status as SchedulerStatus;
 use zakura_sim::{
     domain::block_sync::{
@@ -18,7 +19,15 @@ use zakura_sim::{
         TEARDOWN_RETURNS_BASELINE,
     },
     harness::{
-        block_sync::{BlockScenario, HandoffPause, MirrorSpec, Ports, Storage},
+        block_node::{
+            policy::{BlockAllow, BlockKind, Hold, Select, Trigger},
+            PROBE,
+        },
+        block_semantic::STALLED_RESET_TAG,
+        block_sync::{
+            BlockScenario, HandoffPause, MirrorSpec, Ports, Storage, ABOVE_WINDOW_TAG,
+            PAUSED_HANDOFFS_TAG, PEERS_LEAVE_SERVED_TAG, PEERS_LEAVE_TAG, STUCK_FLOOR_TAG,
+        },
         header_sync::Dialer,
         run_prepared, Subsystem,
     },
@@ -26,26 +35,6 @@ use zakura_sim::{
     witness::{check_witness, Expect, WitnessScenario},
     MemorySink, Observation, Plan, PlanInput, PropertyOutcome, PropertyReport, RunReport,
 };
-
-/// The committed input that picks the paused-handoffs scenario: routines
-/// pause in their handoffs, so floor requests charge past `M`.
-const PAUSED_HANDOFFS_INPUT: &[u8] = include_bytes!("fixtures/block-sync-paused-handoffs.bin");
-
-/// The committed input that picks the stuck-floor scenario: the commit
-/// window fills while height 3 never arrives.
-const STUCK_FLOOR_INPUT: &[u8] = include_bytes!("fixtures/block-sync-stuck-floor.bin");
-
-/// The committed input that picks the default scenario, whose routines hand
-/// charged bodies to the sequencer.
-const HANDOFF_INPUT: &[u8] = include_bytes!("fixtures/block-sync-handoff.bin");
-
-/// The committed input that picks the above-window scenario: the node
-/// requests heights above the commit window that never arrive.
-const ABOVE_WINDOW_INPUT: &[u8] = include_bytes!("fixtures/block-sync-above-window.bin");
-
-/// The committed input that picks the peers-leave scenario: both mirrors
-/// leave while the node owes them requests.
-const PEERS_LEAVE_INPUT: &[u8] = include_bytes!("fixtures/block-sync-peers-leave.bin");
 
 /// The resource bounds every run that rests judges. Teardown applies only
 /// once every peer leaves.
@@ -56,13 +45,24 @@ const IDS: [&str; 4] = [
     LOOKAHEAD_OVERSHOOT_BOUND,
 ];
 
-/// The scenario and Plan that `zakura-sim record --input` runs for `input`.
-fn committed(input: &[u8]) -> WitnessScenario<Storage> {
-    let (prefix, plan) = input.split_at(Storage::SCENARIO_BYTES);
+/// The scenario `tag` picks, under the Plan `plan`.
+fn tagged(tag: [u8; 2], plan: &[u8]) -> WitnessScenario<Storage> {
     WitnessScenario {
-        scenario: Storage::draw(prefix),
+        scenario: Storage::draw(&tag),
         input: Plan::from_fuzz(plan),
     }
+}
+
+/// The paused-handoffs scenario under the empty Plan, which picks
+/// round-robin.
+fn paused_handoffs() -> WitnessScenario<Storage> {
+    tagged(PAUSED_HANDOFFS_TAG, &[])
+}
+
+/// The stalled-reset scenario under an arbitrary short Plan: the first of
+/// [`support::byte_inputs`]'s stream, up to 256 bytes.
+fn stalled_reset() -> WitnessScenario<Storage> {
+    tagged(STALLED_RESET_TAG, &support::byte_inputs(1, 256)[0])
 }
 
 /// The paused-handoffs input holds the reserved bound after a floor request
@@ -70,13 +70,36 @@ fn committed(input: &[u8]) -> WitnessScenario<Storage> {
 /// charge past `M` too, and the same input violates it.
 #[test]
 fn the_paused_handoffs_input_holds_reserved_byte_bound() {
-    holds(committed(PAUSED_HANDOFFS_INPUT), RESERVED_BYTE_BOUND);
+    holds(paused_handoffs(), RESERVED_BYTE_BOUND);
 }
 
-/// The production node captures every runtime payload through receipt and teardown.
+/// The stuck-floor scenario fills the commit window and holds the retained
+/// bound. The scenario runs 1,500,000 steps, which
+/// `wide-commit-window.patch` needs to retain 805 bodies. The window fills
+/// within 400,000, so this test stops there.
 #[test]
-fn the_handoff_input_holds_payload_inventory_agrees() {
-    holds(committed(HANDOFF_INPUT), PAYLOAD_INVENTORY_AGREES);
+#[ignore = "a debug run takes minutes; run it on demand with `--ignored` and `--profile planted`"]
+fn the_stuck_floor_fills_the_commit_window_within_retained_byte_bound() {
+    let mut witness = tagged(STUCK_FLOOR_TAG, &[]);
+    assert_eq!(witness.scenario, BlockScenario::stuck_floor());
+    witness.scenario.steps = Some(400_000);
+    holds(witness, RETAINED_BYTE_BOUND);
+}
+
+/// The production node captures every runtime payload through receipt and
+/// teardown. With `lost-payload-release.patch`, the sequencer drops a
+/// payload's release, and the same input violates the property.
+#[test]
+fn the_stalled_reset_input_holds_payload_inventory_agrees() {
+    holds(stalled_reset(), PAYLOAD_INVENTORY_AGREES);
+}
+
+/// The stalled-reset input holds the ledgers at every quiescence boundary
+/// after a charged handoff. With `handoff-keeps-charge.patch`, a routine
+/// keeps its charge after the handoff, and the same input violates them.
+#[test]
+fn the_stalled_reset_input_holds_budget_ledgers_agree() {
+    holds(stalled_reset(), BUDGET_LEDGERS_AGREE);
 }
 
 /// D2's `h > 0` witness (P5.1, P5.3): with routines paused in their
@@ -85,7 +108,7 @@ fn the_handoff_input_holds_payload_inventory_agrees() {
 /// `M + 2.5·B`.
 #[test]
 fn paused_handoffs_pass_m_plus_2b_within_the_handoff_allowance() {
-    let witness = committed(PAUSED_HANDOFFS_INPUT);
+    let witness = paused_handoffs();
     assert_eq!(witness.scenario, BlockScenario::paused_handoffs());
     let report = node_run(&witness.scenario, witness.input);
     let reserved = property(&report, RESERVED_BYTE_BOUND);
@@ -107,27 +130,6 @@ fn paused_handoffs_pass_m_plus_2b_within_the_handoff_allowance() {
         reserved.peaks
     );
     assert_eq!(peak, limits.budget + 5 * B / 2, "{:?}", reserved.peaks);
-}
-
-/// The handoff input holds the ledgers at every quiescence boundary after
-/// a charged handoff. With `handoff-keeps-charge.patch`, a routine keeps
-/// its charge after the handoff, and the same input violates them.
-#[test]
-fn the_handoff_input_holds_budget_ledgers_agree() {
-    holds(committed(HANDOFF_INPUT), BUDGET_LEDGERS_AGREE);
-}
-
-/// The stuck-floor scenario fills the commit window and holds the retained
-/// bound. The committed input runs 1,500,000 steps, which
-/// `wide-commit-window.patch` needs to retain 805 bodies. The window fills
-/// within 400,000, so this test stops there.
-#[test]
-#[ignore = "a debug run takes minutes; `cargo xtask planted` runs the committed input unpatched"]
-fn the_stuck_floor_fills_the_commit_window_within_retained_byte_bound() {
-    let mut witness = committed(STUCK_FLOOR_INPUT);
-    assert_eq!(witness.scenario, BlockScenario::stuck_floor());
-    witness.scenario.steps = Some(400_000);
-    holds(witness, RETAINED_BYTE_BOUND);
 }
 
 /// The floor witness (P5.3): routines paused in their handoffs fill the
@@ -334,7 +336,7 @@ fn every_floor_churn_plan_asks_for_the_floor_before_the_reset() {
 #[test]
 #[ignore = "a debug run takes over a minute; run it on demand with `--ignored` and `--profile planted`"]
 fn the_above_window_input_holds_lookahead_overshoot_bound() {
-    let witness = committed(ABOVE_WINDOW_INPUT);
+    let witness = tagged(ABOVE_WINDOW_TAG, &[]);
     assert_eq!(witness.scenario, BlockScenario::above_window());
     let report = node_run(&witness.scenario, witness.input);
     let lookahead = property(&report, LOOKAHEAD_OVERSHOOT_BOUND);
@@ -358,7 +360,7 @@ fn the_above_window_input_holds_lookahead_overshoot_bound() {
 /// requests, and the same input violates it.
 #[test]
 fn block_sync_teardown_returns_baseline() {
-    let witness = committed(PEERS_LEAVE_INPUT);
+    let witness = tagged(PEERS_LEAVE_TAG, &[]);
     assert_eq!(witness.scenario, BlockScenario::peers_leave());
     let report = node_run(&witness.scenario, witness.input.clone());
     for id in IDS.into_iter().chain([TEARDOWN_RETURNS_BASELINE]) {
@@ -369,6 +371,108 @@ fn block_sync_teardown_returns_baseline() {
         );
     }
     check_witness(witness, TEARDOWN_RETURNS_BASELINE, Expect::Holds);
+}
+
+/// The peers-leave run with a probe the node serves and links that reserve
+/// its session slots. The node holds a session slot for each link during
+/// the run, and teardown settles with every one returned, so the
+/// session-slot charge applies and holds. With `kept-session-sender.patch`
+/// the server keeps a clone of one session's sender, so that session's slot
+/// never returns, and the same run violates the property. The generator
+/// draws the same scenario by [`PEERS_LEAVE_SERVED_TAG`].
+#[test]
+fn teardown_returns_session_slots() {
+    let scenario = BlockScenario::peers_leave_served();
+    assert_eq!(
+        Storage::draw(&PEERS_LEAVE_SERVED_TAG),
+        scenario,
+        "the generator draws this scenario"
+    );
+    let witness = WitnessScenario::<Storage> {
+        scenario,
+        input: Plan::from_fuzz(&[]),
+    };
+    let (report, ports) = node_run_with_ports(&witness.scenario, witness.input.clone());
+    let outcome = outcome(&report, TEARDOWN_RETURNS_BASELINE);
+    assert!(
+        matches!(outcome, PropertyOutcome::Held { applicable } if *applicable > 0),
+        "{outcome:?}"
+    );
+    {
+        let view = ports.view.borrow();
+        let owners = &view.owners;
+        let peaks = owners.peaks();
+        assert_eq!(peaks.session_slots, 3, "{peaks:?}");
+        assert_eq!(owners.session_slots(), 0);
+    }
+    check_witness(witness, TEARDOWN_RETURNS_BASELINE, Expect::Holds);
+}
+
+/// The served run with the node's first serving read, for height 1, held
+/// until the probe's link has closed and 60 s have passed since the read's
+/// submission. The read holds its serving lease and a clone of the probe
+/// session's sender, so the probe's session slot stays held after every
+/// link closes. Teardown waits for the lease, so it doesn't judge the slot
+/// while the read is in flight, and holds once the read returns it. Before
+/// settlement waited for serving leases, this run violated the property at
+/// step 10,012 with one session slot held.
+#[test]
+fn teardown_waits_for_a_serving_read_held_across_a_close() {
+    let mut scenario = BlockScenario::peers_leave_served();
+    scenario.policy.holds.push(Hold {
+        select: Select::nth(BlockKind::Read, 1),
+        until: Trigger::All(vec![
+            Trigger::Closed(PROBE.to_owned()),
+            Trigger::VirtualTime(60_000),
+        ]),
+        then: vec![BlockAllow::Serve],
+        deadline_ms: None,
+    });
+    let (report, ports) = node_run_with_ports(&scenario, Plan::from_fuzz(&[]));
+    let outcome = outcome(&report, TEARDOWN_RETURNS_BASELINE);
+    assert!(
+        matches!(outcome, PropertyOutcome::Held { applicable } if *applicable > 0),
+        "{outcome:?}"
+    );
+    // A peer's close records no cause on the node, so each routine's last
+    // snapshot marks its link's end.
+    let ends: Vec<u64> = report
+        .log
+        .entries()
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry.obs,
+                Observation::BlockSync {
+                    event: BlockSyncFact::Routine { ended: true, .. },
+                    ..
+                }
+            )
+        })
+        .map(|entry| entry.step)
+        .collect();
+    assert_eq!(ends.len(), 3, "every link's routine ends: {ends:?}");
+    let last_close = ends.into_iter().max().expect("three routines end");
+    let released = report
+        .log
+        .entries()
+        .iter()
+        .find_map(|entry| match &entry.obs {
+            Observation::BlockSync {
+                event: BlockSyncFact::ServingLease { start: 1, step, .. },
+                ..
+            } if step == "released" => Some(entry.step),
+            _ => None,
+        })
+        .expect("the held read returns its lease");
+    assert!(
+        released > last_close,
+        "the read for height 1 returned its lease at step {released}, before the last \
+         routine ended at step {last_close}"
+    );
+    let view = ports.view.borrow();
+    assert_eq!(view.owners.serving_leases(), 0);
+    assert_eq!(view.owners.session_slots(), 0);
 }
 
 /// P5.2: the short budget on 1, 2 and 4 workers, each with 2 and 4
@@ -921,6 +1025,30 @@ fn the_lookahead_quantities_count_only_above_the_window() {
     assert_eq!(owners.lookahead().retained, 0);
     owners.apply(OwnerInput::VerifiedTip { height: 5 });
     assert_eq!(owners.verified_tip(), 11);
+}
+
+/// Session slots count against the first reading, of every kind together.
+#[test]
+fn session_slots_follow_their_readings() {
+    let mut owners = OwnerModel::new(small_limits(), 0);
+    let free = |inbound, outbound, setup, inbound_setup| OwnerInput::SessionSlots {
+        free: FreeSlots {
+            inbound,
+            outbound,
+            setup,
+            inbound_setup,
+        },
+    };
+    assert_eq!(owners.session_slots(), 0);
+    owners.apply(free(8, 8, 4, 3));
+    assert_eq!(owners.session_slots(), 0);
+    owners.apply(free(7, 8, 3, 2));
+    assert_eq!(owners.session_slots(), 3);
+    owners.apply(free(7, 7, 4, 3));
+    assert_eq!(owners.session_slots(), 2);
+    owners.apply(free(8, 8, 4, 3));
+    assert_eq!(owners.session_slots(), 0);
+    assert_eq!(owners.peaks().session_slots, 3);
 }
 
 /// Every peer has left once every link made is closed. A session counts as

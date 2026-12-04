@@ -8,6 +8,7 @@ use std::{cell::Cell, collections::BTreeSet, path::Path, time::Duration};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zakura_rt::{task::yield_now, time::sleep};
+use zakura_sim::NaReason;
 use zakura_sim::{
     check::{self, StepCtx, Violation},
     harness::{
@@ -85,13 +86,18 @@ fn a_scenario_that_does_not_fit_is_refused() {
 /// What [`Probe`]'s one task does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Behavior {
-    /// Yields forever, so the clock never moves.
+    /// Yields [`SPIN_YIELDS`] times, past the budget, so the clock never
+    /// moves, then finishes in the drain.
     Spin,
     /// Sleeps forever, 1 ms at a time.
     Sleep,
     /// Panics on its first poll.
     Panic,
 }
+
+/// How often [`Behavior::Spin`] yields: past [`Probe`]'s 1,000-step budget,
+/// and within its 100-step drain.
+const SPIN_YIELDS: u32 = 1_050;
 
 /// One task that behaves as the scenario says, under a scenario that
 /// declares `BoundedAdversary`.
@@ -111,10 +117,13 @@ impl Subsystem for Probe {
     type Scenario = Behavior;
     type Prepared = ();
 
+    /// No harness timer cap, so the drain doesn't follow the sleeper's
+    /// timers once nothing is open.
     fn config(_: &Behavior) -> RunConfig {
         RunConfig {
             budget: 1_000,
             drain_bound: 100,
+            harness_timer_cap: Duration::ZERO,
             ..RunConfig::default()
         }
     }
@@ -126,9 +135,11 @@ impl Subsystem for Probe {
         let behavior = *behavior;
         sim.scheduler().spawn_root("probe", async move {
             match behavior {
-                Behavior::Spin => loop {
-                    yield_now().await;
-                },
+                Behavior::Spin => {
+                    for _ in 0..SPIN_YIELDS {
+                        yield_now().await;
+                    }
+                }
                 Behavior::Sleep => loop {
                     sleep(Duration::from_millis(1)).await;
                 },
@@ -257,9 +268,7 @@ fn livelock_waits_for_its_assumption() {
     assert_eq!(report.end.outcome, Outcome::Budget, "{:?}", report.end);
     assert_eq!(
         *outcome(&report, NO_LIVELOCK),
-        PropertyOutcome::Inconclusive {
-            reason: "assumptions-never-held".to_owned()
-        }
+        PropertyOutcome::not_applicable(NaReason::AssumptionsNeverHeld)
     );
 }
 
@@ -398,8 +407,7 @@ fn every_harness_names_its_statuses() {
     for entry in HARNESSES {
         let properties = (entry.properties)();
         if entry.machine {
-            assert_eq!(properties.len(), 1);
-            assert_eq!(properties[0].id, entry.name);
+            assert!(!properties.is_empty(), "{}", entry.name);
             assert_eq!(entry.status(NO_TASK_PANIC), None);
             assert_eq!(entry.status(NO_LIVELOCK), None);
         } else {
@@ -477,35 +485,84 @@ fn witness_runs(source: &str, workflow: &str, witness: Witness) -> Result<(), St
     Ok(())
 }
 
+/// True if `reason` cites an issue: a `#` followed by a digit.
+fn cites_an_issue(reason: &str) -> bool {
+    reason
+        .split('#')
+        .skip(1)
+        .any(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+}
+
 #[test]
 fn every_coverage_witness_exists_and_runs_where_it_says() {
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let workflow =
         std::fs::read_to_string(crate_dir.join("../../.github/workflows/tests-unit.yml")).unwrap();
+    let routine = std::fs::read_to_string(
+        crate_dir.join("../../deploy/mutation-joint/zakura-mutation-joint.env.example"),
+    )
+    .unwrap();
+    let store = zakura_sim::planted::store_root();
     for row in COVERAGE {
         let witnesses = match row.bypass {
             Bypass::Test(bypass) => vec![row.passing.witness(), bypass],
+            // The cases live in the QA store. With `ZAKURA_QA_STORE` set, as
+            // the joint-run droplet's suite step sets it, each must exist
+            // there. The droplet's routine runs them.
             Bypass::Planted(name) => {
-                let patch = crate_dir
-                    .join("../../qa/planted")
-                    .join(row.property)
-                    .join(format!("{name}.patch"));
-                assert!(patch.is_file(), "{}: no {}", row.property, patch.display());
+                if let Some(store) = &store {
+                    let patch = store
+                        .join(zakura_sim::planted::PLANTED_DIR)
+                        .join(row.property)
+                        .join(format!("{name}.patch"));
+                    assert!(patch.is_file(), "{}: no {}", row.property, patch.display());
+                }
                 assert!(
-                    workflow.contains("cargo xtask planted"),
-                    "{}: CI never runs `cargo xtask planted`",
+                    routine.contains("--planted-shards"),
+                    "{}: the routine never runs `cargo xtask planted`",
                     row.property
                 );
                 vec![row.passing.witness()]
             }
-            Bypass::Pending(_) => {
+            Bypass::Native(name) => {
+                if let Some(store) = &store {
+                    let directory = store.join("qa/native-mutations");
+                    assert!(
+                        directory.join(name).is_file(),
+                        "{}: no {name}",
+                        row.property
+                    );
+                    let cases: Vec<serde_json::Value> = serde_json::from_str(
+                        &std::fs::read_to_string(directory.join("cases.json")).unwrap(),
+                    )
+                    .unwrap();
+                    assert!(
+                        cases
+                            .iter()
+                            .any(|case| case["patch"] == name && case["property"] == row.property),
+                        "{}: {name} has no native mutation binding",
+                        row.property
+                    );
+                }
+                assert!(
+                    routine.contains("--cases qa/native-mutations"),
+                    "{}: the routine never runs the native mutations",
+                    row.property
+                );
+                vec![row.passing.witness()]
+            }
+            Bypass::Pending(reason) => {
                 let statuses: Vec<_> = HARNESSES
                     .iter()
                     .filter_map(|entry| entry.status(row.property))
                     .collect();
+                // An active property's bypass is pending only while an
+                // issue tracks its removed planted case.
                 assert!(
-                    !statuses.is_empty() && statuses.iter().all(|status| *status == Status::Draft),
-                    "{}: only a draft's bypass is pending, not {statuses:?}'s",
+                    !statuses.is_empty()
+                        && (statuses.iter().all(|status| *status == Status::Draft)
+                            || cites_an_issue(reason)),
+                    "{}: only a draft's bypass, or one citing an issue, is pending, not {statuses:?}'s",
                     row.property
                 );
                 vec![row.passing.witness()]

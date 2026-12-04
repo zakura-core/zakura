@@ -15,22 +15,68 @@
 #   1. all four nodes come up on a fresh Regtest chain,
 #   2. legacy TCP compatibility: node3 peers with node1 (getpeerinfo),
 #   3. the legacy->Zakura upgrade ran (zakura_p2p_handshake_upgraded on node1/node4),
+#   3b. every v2 node (node1, node2, and node4 when its upgrade is strict or
+#      live) completed X25519MLKEM1024 key exchanges and verified
+#      Ed25519+ML-DSA-65 handshake signatures, with no other group or scheme; node2 is checked again after its reset catch-up,
 #   4. the pure Zakura-only node2 has zero legacy peers (no legacy stack at all),
-#   4b. the pure Zakura-only node2 bootstraps the genesis block over Zakura: with
-#      the Regtest genesis self-seed disabled (sync.debug_skip_regtest_genesis_self_seed)
-#      and no legacy stack, node2 can only reach genesis by downloading it from
-#      node1 over Zakura — the production Mainnet/Testnet bootstrap path,
+#   4b. the pure Zakura-only node2 commits the bundled Regtest genesis block at
+#      startup and asks no peer for it, as a Mainnet or Testnet node does,
 #   5. blocks generated on node1 propagate to the pure-Zakura node2 AND the
 #      legacy-only node3 — so node2, which has no legacy stack, proves
 #      pure-Zakura propagation,
 #   6. Zakura v2 nodes reach sync.block.verified_tip.height ==
 #      sync.block.best_header_tip.height after gossip propagation,
 #   7. Reset pure-Zakura node2 from scratch while node1 remains idle at tip.
-#      Node2 downloads the configured checkpoint prefix through compatibility requests.
+#      Node2 commits the bundled genesis block.
 #      Node2 hands ownership to native header sync.
 #      Kind-6 block sync downloads the remaining suffix.
 #      Node1 does not advertise the old blocks again.
 #   8. a non-finalized reorg converges with no block-sync byte-budget leak.
+#
+# ZAKURA_E2E_MODE=mixed-version runs a separate five-node stack instead
+# (mixed-version.sh, docker-compose.zakura-regtest-e2e-mixed-version.yml, and the
+# configs in mixed-version/). Three nodes run the latest release, v1.8.9 (p2p-v2/3:
+# classical key exchange, node ID = Ed25519 key), and two run the binary under
+# test (p2p-v2/5: hybrid ML-KEM-1024 key exchange, Ed25519 + ML-DSA-65 composite
+# signature, hashed node ID):
+#   old-dual    OLD dual-stack seed                rpc 28232  metrics 29001
+#   old-zakura  OLD v2-only, bootstraps old-dual   rpc 28332  metrics 29002
+#   new-dual    NEW dual-stack, dials old-dual     rpc 28432  metrics 29003
+#   new-zakura  NEW v2-only, bootstraps new-dual   rpc 28532  metrics 29004
+#   old-dialer  OLD dual-stack, dials new-dual     rpc 28632  metrics 29005
+# The v2-only nodes' bootstrap entries use the node IDs the dual nodes log at
+# startup, since each version derives its ID from the secret key differently.
+# The old binary is ZAKURAD_OLD_BIN, or the release tarball downloaded, checked
+# against a pinned SHA256 and the release's SHA256SUMS.txt, and cached under
+# target/zakura-e2e-old-zakurad (ZAKURA_E2E_OLD_BIN_CACHE). It asserts:
+#   1. the legacy connections new-dual -> old-dual and old-dialer -> new-dual
+#      form, each upgrade prelude is rejected and both sides stay on legacy:
+#      every dual node counts zakura_p2p_upgrade_prelude_rejected with
+#      reason="TemporaryUnavailable" (the only reason that keeps the legacy
+#      connection) and none with any other reason, and a debug build of new-dual
+#      logs the fallback for both prelude roles,
+#   2. same-version v2 works: new-zakura <-> new-dual and old-zakura <-> old-dual,
+#   3. the new nodes' v2 handshakes are all X25519MLKEM1024 and Ed25519+ML-DSA-65
+#      (the old binary exports no such metrics),
+#   4. blocks mined on new-dual, old-dual, new-zakura, and old-zakura each reach
+#      all five nodes with the same hash, so blocks cross the version boundary
+#      over legacy and reach the v2-only nodes through their cohort's dual node,
+#   5. every cross-version legacy connection seen at the start (identified by the
+#      dialer's ephemeral port on the inbound side) stays open through the blocks
+#      and an idle soak (MIXED_SOAK_SECONDS, default 90), unless one end logged the
+#      legacy peer set's FindBlocks stall disconnect for it since it was last seen
+#      open. Both versions apply that rule to any peer: at an idle Regtest tip,
+#      one syncer round sends FANOUT = 3 empty FindBlocks to a sole legacy peer,
+#      which reaches the threshold of 3.
+#      After such a close, a redial must run a fresh upgrade prelude that is
+#      rejected again (new-dual's TemporaryUnavailable count rises),
+#   6. no dual node counts a handshake upgrade error or malformed prelude, and
+#      no v2 connection crosses versions: new-dual completes no upgrade and holds
+#      one v2 connection, as does new-zakura, and each old node at most two,
+#   7. no node counts a misbehavior ban (address_book_misbehavior_banned_total)
+#      or logs a ban line. All nodes share 127.0.0.1, so any ban would hit the
+#      other cohort. A misbehavior score below the ban threshold is neither
+#      counted nor logged, so it is not checked.
 #
 # Each container runs a zakurad binary bind-mounted into debian:trixie-slim.
 # Linux hosts use the host-built debug binary. On macOS, the harness builds and
@@ -38,14 +84,15 @@
 # Linux container. Override with ZAKURAD_BIN=/path/to/a/Linux/zakurad.
 #
 # Usage: docker/zakura-regtest-e2e/run.sh
+#        ZAKURA_E2E_MODE=mixed-version docker/zakura-regtest-e2e/run.sh
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 COMPOSE_FILE="${SCRIPT_DIR}/../docker-compose.zakura-regtest-e2e.yml"
 REPO_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
-log()  { printf '\n=== %s ===\n' "$*"; }
-fail() { printf '\nFAILED: %s\n' "$*" >&2; exit 1; }
+# shellcheck source=lib.sh source-path=SCRIPTDIR
+source "${SCRIPT_DIR}/lib.sh"
 
 sed_in_place() {
   local script="$1"
@@ -139,8 +186,12 @@ case "${ZAKURA_E2E_MODE}" in
     ZAKURA_E2E_REQUIRE_HANDOFF=1
     ZAKURA_E2E_REQUIRE_V7_IDS=1
     ;;
+  mixed-version)
+    # A separate five-node topology with its own compose stack and assertions.
+    exec bash "${SCRIPT_DIR}/mixed-version.sh"
+    ;;
   *)
-    fail "unknown ZAKURA_E2E_MODE='${ZAKURA_E2E_MODE}' (expected smoke, pr-gate, checkpoint-long, no-checkpoint-long, restart-matrix, header-faults)"
+    fail "unknown ZAKURA_E2E_MODE='${ZAKURA_E2E_MODE}' (expected smoke, pr-gate, checkpoint-long, no-checkpoint-long, restart-matrix, header-faults, mixed-version)"
     ;;
 esac
 
@@ -160,9 +211,8 @@ READY_TIMEOUT="${READY_TIMEOUT:-120}"
 # Zakura's application idle reaper retires a hard-stopped QUIC peer after 150 seconds.
 # This timeout also includes the JSONL writer's approximately 17-second flush interval.
 NODE4_DISCONNECT_TIMEOUT="${NODE4_DISCONNECT_TIMEOUT:-210}"
-# Propagation to the Zakura peer can take a little while: the dual-stack tries
-# the (empty) legacy peer set first, and the legacy->Zakura upgrade re-dials a
-# few times before the connection settles. The loop exits as soon as the block
+# Propagation to the Zakura peer can take a little while: the legacy->Zakura
+# upgrade re-dials a few times before the connection settles. The loop exits as soon as the block
 # arrives, so a generous ceiling only matters on failure.
 PROPAGATE_TIMEOUT="${PROPAGATE_TIMEOUT:-${DEFAULT_PROPAGATE_TIMEOUT}}"
 # The from-scratch reset catch-up is given its own, larger ceiling. After a
@@ -195,31 +245,7 @@ command -v docker >/dev/null || fail "docker is required"
 command -v jq >/dev/null || fail "jq is required to parse RPC responses"
 command -v python3 >/dev/null || fail "python3 is required to run the trace oracle"
 
-# Ensure a container-compatible zakurad binary exists. Docker Desktop runs Linux
-# containers on macOS, so its bind-mounted executable must be Linux too.
-if [[ -z "${ZAKURAD_BIN:-}" && "$(uname -s)" == "Darwin" ]]; then
-  ZAKURAD_BIN="${REPO_DIR}/target/zakura-regtest-e2e-linux/zakurad"
-  log "building cached Linux zakurad for Docker Desktop"
-  mkdir -p "$(dirname "${ZAKURAD_BIN}")"
-  docker build \
-    --file "${REPO_DIR}/docker/ubuntu-package.Dockerfile" \
-    --target artifact \
-    --output "type=local,dest=$(dirname "${ZAKURAD_BIN}")" \
-    "${REPO_DIR}"
-else
-  ZAKURAD_BIN="${ZAKURAD_BIN:-${REPO_DIR}/target/debug/zakurad}"
-fi
-if [[ ! -x "${ZAKURAD_BIN}" ]]; then
-  log "building host zakurad (debug) — no in-container build"
-  ( cd "${REPO_DIR}" && CXXFLAGS="-include cstdint" cargo build -p zakura --bin zakurad )
-fi
-[[ -x "${ZAKURAD_BIN}" ]] || fail "zakurad binary not found at ${ZAKURAD_BIN}"
-docker run --rm \
-  -v "${ZAKURAD_BIN}:/usr/local/bin/zakurad:ro" \
-  debian:trixie-slim \
-  /usr/local/bin/zakurad --version >/dev/null 2>&1 \
-  || fail "zakurad binary is not executable in the Linux container: ${ZAKURAD_BIN}"
-export ZAKURAD_BIN
+ensure_zakurad_bin
 ZAKURA_E2E_TRACE_DIR="${ZAKURA_E2E_TRACE_DIR:-/tmp/zakura-regtest-e2e-traces-${RUN_LABEL}}"
 export ZAKURA_E2E_TRACE_DIR
 mkdir -p \
@@ -410,49 +436,6 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Fetch localhost-only node endpoints from inside node1's Linux network
-# namespace. Docker Desktop does not expose host-network container ports to the
-# macOS host unless its optional host-networking feature is enabled.
-container_http() {
-  local port="$1" path="$2" payload="$3" max_time="$4"
-  docker exec zakura-node-1 perl -MIO::Socket::INET -e '
-    my ($port, $path, $payload, $timeout) = @ARGV;
-    $SIG{ALRM} = sub { exit 28 };
-    alarm $timeout;
-    my $socket = IO::Socket::INET->new(
-      PeerAddr => "127.0.0.1",
-      PeerPort => $port,
-      Proto => "tcp",
-      Timeout => $timeout,
-    ) or exit 1;
-    my $method = length($payload) ? "POST" : "GET";
-    my $headers = "Host: 127.0.0.1\r\nConnection: close\r\n";
-    if (length($payload)) {
-      $headers .= "Content-Type: application/json\r\nContent-Length: " . length($payload) . "\r\n";
-    }
-    print {$socket} "$method $path HTTP/1.1\r\n$headers\r\n$payload";
-    my $response = do { local $/; <$socket> };
-    $response =~ /\AHTTP\/\S+ 2\d\d[^\r\n]*\r?\n.*?\r?\n\r?\n(.*)\z/s or exit 1;
-    print $1;
-  ' "${port}" "${path}" "${payload}" "${max_time}"
-}
-
-# rpc <port> <method> [json-params] [max-time-seconds] -> raw JSON-RPC response
-rpc() {
-  local port="$1" method="$2" params="${3:-[]}" max_time="${4:-10}"
-  container_http \
-    "${port}" \
-    "/" \
-    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"${method}\",\"params\":${params}}" \
-    "${max_time}"
-}
-
-# metric <port> <name> -> counter value (0 if absent)
-metric() {
-  local port="$1" name="$2"
-  container_http "${port}" "/metrics" "" 5 2>/dev/null \
-    | awk -v n="${name}" '$1==n {v=$2} END {print (v==""?0:v)}'
-}
 
 timeline_node_snapshot() {
   local phase="$1" node="$2" rpc_port="$3" metrics_port="$4"
@@ -531,19 +514,6 @@ wait_metric_zero() {
   fail "${label} ${name} did not return to zero within ${READY_TIMEOUT}s"
 }
 
-wait_metric_at_least() {
-  local port="$1" name="$2" want="$3" label="$4" timeout="${5:-${READY_TIMEOUT}}"
-  local deadline=$((SECONDS + timeout)) value
-  while (( SECONDS < deadline )); do
-    value=$(metric "${port}" "${name}")
-    printf '  %s %s=%s (want >= %s)\n' "${label}" "${name}" "${value}" "${want}"
-    if awk "BEGIN{exit !(${value} >= ${want})}"; then
-      return 0
-    fi
-    sleep 3
-  done
-  fail "${label} ${name} stayed below ${want} within ${timeout}s"
-}
 
 trace_line_count() {
   local file="$1"
@@ -584,10 +554,11 @@ wait_for_block_sync_reset() {
   fail "${node} block sync did not reset its body pipeline to reorg base ${height} within ${timeout}s"
 }
 
-# The compatibility downloader fetches only genesis. Follow the append-only
-# legacy trace from this restart and validate the exact durable handoff boundary.
+# Zakura-only node2 commits the bundled genesis block at startup, so the legacy
+# downloader verifies nothing. Follow the append-only legacy trace from this
+# restart and validate the exact durable handoff boundary.
 wait_for_genesis_handoff() {
-  local expected_height="$1" lines_before="$2" timeout="$3"
+  local expected_height="$1" lines_before="$2" timeout="$3" log_lines_before="$4"
   local file="${ZAKURA_E2E_TRACE_DIR}/node2/legacy_sync.jsonl"
   local deadline=$((SECONDS + timeout)) summary verified_height handoff_count
   local handoff_row legacy_summary
@@ -654,19 +625,14 @@ wait_for_genesis_handoff() {
             | .height
           ]
           | unique
-          | sort
-          | {
-              first: (first // -1),
-              last: (last // -1),
-              count: length
-            }
+          | length
         ')
-  printf '%s' "${legacy_summary}" \
-    | jq -e --argjson expected "${expected_height}" '
-        .first == 0 and .last == $expected and .count == ($expected + 1)
-      ' >/dev/null \
-    || fail "node2 compatibility trace did not verify only genesis before handoff"
-  log "node2 compatibility bootstrap verified genesis and handed height 1 onward to native sync"
+  [[ "${legacy_summary}" == "0" ]] \
+    || fail "node2 legacy trace verified ${legacy_summary} block(s); zakura-only genesis must come from the bundled block"
+  node2_logs_after "${log_lines_before}" \
+    | grep -F "committed the bundled genesis block" >/dev/null \
+    || fail "node2 reached the genesis handoff without committing the bundled genesis block"
+  log "node2 committed the bundled genesis block and handed height 1 onward to native sync"
 }
 
 # Native header and body work can prefetch during checkpoint verification.
@@ -866,16 +832,6 @@ wait_for_native_suffix_coverage() {
   log "node2 prefetched an authenticated native suffix and committed it only after checkpoint handoff (${suffix_start}..${suffix_end})"
 }
 
-wait_ready() {
-  local port="$1" name="$2" deadline=$((SECONDS + READY_TIMEOUT))
-  while (( SECONDS < deadline )); do
-    if rpc "${port}" getblockchaininfo | jq -e '.result' >/dev/null 2>&1; then
-      printf '  %s RPC ready on %s\n' "${name}" "${port}"; return 0
-    fi
-    sleep 2
-  done
-  fail "${name} RPC did not become ready within ${READY_TIMEOUT}s"
-}
 
 stop_node2_for_reset() {
   local label="$1"
@@ -924,7 +880,14 @@ restart_node2_preserving_state() {
   wait_ready 18332 "node2 (${label})"
 }
 
+# The restart matrix removes node2's container on a reset, and its recreation
+# starts with empty logs, so every line of the recreated container comes after
+# the reset. A stopped container keeps its logs, so count them to skip them.
 docker_log_line_count() {
+  if ! docker container inspect zakura-node-2 >/dev/null 2>&1; then
+    echo 0
+    return
+  fi
   docker logs zakura-node-2 2>&1 | wc -l
 }
 
@@ -959,7 +922,7 @@ wait_for_node2_exact_reopen() {
       | sed -n '1p')
     if [[ -n "${loaded_tip}" ]]; then
       if printf '%s\n' "${logs}" \
-        | grep -F "starting genesis block download and verify" >/dev/null
+        | grep -F -e "starting genesis block download and verify" -e "committed the bundled genesis block" >/dev/null
       then
         fail "node2 ${label} replayed genesis instead of reopening durable height ${height}"
       fi
@@ -981,7 +944,7 @@ assert_node2_post_reorg_restore() {
 
   logs=$(node2_logs_after "${lines_before}")
   if printf '%s\n' "${logs}" \
-    | grep -F "starting genesis block download and verify" >/dev/null
+    | grep -F -e "starting genesis block download and verify" -e "committed the bundled genesis block" >/dev/null
   then
     fail "node2 post-reorg restart replayed genesis instead of restoring its database"
   fi
@@ -1100,10 +1063,18 @@ wait_for_node2_debug_stop() {
   fail "node2 did not durably stop at exact height ${height} within ${timeout}s"
 }
 
-peer_count() { rpc "$1" getpeerinfo | jq -r 'if .result then (.result | length) else 0 end'; }
-block_count() { rpc "$1" getblockcount | jq -r '.result // 0'; }
-block_hash() { rpc "$1" getblockhash "[$2]" | jq -r '.result // empty'; }
 strict_upgrade() { [[ "${ZAKURA_REGTEST_E2E_STRICT_UPGRADE:-0}" == "1" ]]; }
+
+# Kind-6 block bodies served by the nodes that can serve node2's catch-up.
+# node2 joins through node1, but Regtest exchanges local v2 addresses, so node1
+# may tell node2 about node4 and node2 may fetch some or all bodies from node4.
+# node3 is legacy-only and cannot serve kind-6. A stopped node4 reads as 0.
+zakura_bodies_served_to_node2() {
+  local node1 node4
+  node1=$(metric 19001 sync_block_body_served)
+  node4=$(metric 19004 sync_block_body_served)
+  awk -v a="${node1}" -v b="${node4}" 'BEGIN {print a + b}'
+}
 
 # Extended lanes only stress node1 and node2 after the initial upgrade smoke.
 # Stop the known-optional upgraded peer at a verified idle trace boundary so
@@ -1139,10 +1110,14 @@ quiesce_optional_node4_before_extended_work() {
   if ! awk "BEGIN{exit !(${connections_before} == 2)}"; then
     fail "node1 expected exactly node2 and node4 before optional-peer quiescence, found ${connections_before} active Zakura peers"
   fi
+  # Regtest discovery can establish either connection direction. Remember the
+  # actual sessions so the disconnect must retire one and leave the other.
   active_sessions_before=$(jq -sc '
-    ([.[] | select(.event == "header_peer_connected") | .session_id]
-      - [.[] | select(.event == "header_peer_disconnected") | .session_id])
-    | unique
+    [.[] | select(.event == "header_peer_disconnected") | .session_id] as $closed
+    | [.[] | select(.event == "header_peer_connected")
+        | select(.session_id as $id | ($closed | index($id)) == null)
+        | {session_id, direction}]
+    | unique_by(.session_id)
   ' "${header_file}") \
     || fail "could not read node1 active header sessions before stopping node4"
   [[ "$(printf '%s' "${active_sessions_before}" | jq -r 'length')" == "2" ]] \
@@ -1164,15 +1139,17 @@ quiesce_optional_node4_before_extended_work() {
       printf '%s' "${last}" \
         | jq -e --argjson active "${active_sessions_before}" '
             .session_id as $session
+            | .direction as $direction
+            | ($active | map(select(.session_id != $session))) as $remaining
             | ($session | type == "number")
-              and ($active | index($session) != null)
-              and (.direction == "inbound")
-              and (.inbound_count == 1)
-              and (.outbound_count == 0)
+              and ($direction == "inbound" or $direction == "outbound")
+              and any($active[]; .session_id == $session and .direction == $direction)
+              and (.inbound_count == ($remaining | map(select(.direction == "inbound")) | length))
+              and (.outbound_count == ($remaining | map(select(.direction == "outbound")) | length))
               and ((.reason | strings | length) > 0)
           ' \
           >/dev/null \
-        || fail "node1 post-node4 disconnect trace boundary does not retire one of the two pre-stop inbound sessions"
+        || fail "node1 post-node4 disconnect trace boundary does not retire one of the two pre-stop sessions"
       node2_connections=$(metric 19002 zakura_p2p_conn_active)
       if ! awk "BEGIN{exit !(${node2_connections} >= 1)}"; then
         fail "node2 was not connected after node1 retired the stopped node4 session"
@@ -1380,7 +1357,8 @@ snapshot_timeline "legacy-peers-ready"
 
 log "asserting pure-Zakura node2 has no legacy peers (p2p_stack = zakura)"
 # node2 has no legacy stack at all, so it must never have a legacy TCP peer; its
-# only connectivity is the Zakura bootstrap dial to node1.
+# connectivity is Zakura only: the bootstrap dial to node1, plus node4 when it
+# learns node4's local address from node1 on Regtest.
 n2_legacy=$(peer_count 18332)
 printf '  node2 legacy peers=%s (want 0)\n' "${n2_legacy}"
 [[ "${n2_legacy}" -eq 0 ]] || fail \
@@ -1408,16 +1386,35 @@ if strict_upgrade; then
   wait_metric_at_least 19004 zakura_p2p_conn_active 1 node4
 fi
 
-# Prove the pure-Zakura node bootstrapped genesis over Zakura.
+# assert_node4_post_quantum_handshakes
+# node4's legacy->v2 upgrade is a known issue outside strict mode, so its check
+# is required only under ZAKURA_REGTEST_E2E_STRICT_UPGRADE=1 or once node4 has a
+# live v2 connection.
+assert_node4_post_quantum_handshakes() {
+  local active
+  active=$(metric 19004 zakura_p2p_conn_active)
+  if strict_upgrade || awk -v v="${active}" 'BEGIN { exit !(v >= 1) }'; then
+    assert_post_quantum_handshakes 19004 node4
+  else
+    printf '  node4 post-quantum handshakes skipped: no v2 connection (known upgraded-Zakura issue)\n'
+  fi
+}
+
+log "asserting post-quantum v2 handshakes (X25519MLKEM1024, Ed25519+ML-DSA-65)"
+# Every node that speaks v2 has handshaken by now: node2 with node1 and node4's
+# upgrade with node1. node3 is legacy-only and runs no v2 handshake.
+assert_post_quantum_handshakes 19001 node1
+assert_post_quantum_handshakes 19002 node2
+assert_node4_post_quantum_handshakes
+
+# Prove the pure-Zakura node committed the bundled genesis block.
 #
-# node2 sets sync.debug_skip_regtest_genesis_self_seed, so it does NOT commit the
-# Regtest genesis locally. With no legacy stack, its only way to obtain genesis is
-# to download and verify it from node1 over Zakura (the bootstrap_genesis_then_pause
-# path). Until that succeeds, native header sync cannot anchor at genesis and the
-# node stays stuck at height 0 -- the exact Mainnet Zakura-only bug this guards
-# against. This assertion runs before any block is mined, so node1 is still at the
-# genesis-only tip and node2 must reach height 0 purely by fetching genesis.
-log "asserting pure-Zakura node2 bootstrapped genesis over Zakura (self-seed disabled)"
+# node2 has no legacy stack and no peer serves it genesis, so it must commit the
+# bundled Regtest genesis block at startup, as a Mainnet or Testnet node does.
+# Until it has genesis, native header sync cannot anchor and the node stays stuck
+# at height 0. This assertion runs before any block is mined, so node1 is still at
+# the genesis-only tip.
+log "asserting pure-Zakura node2 committed the bundled genesis block"
 genesis_hash=$(block_hash 18232 0)
 [[ -n "${genesis_hash}" ]] || fail "could not read Regtest genesis hash from node1"
 deadline=$((SECONDS + READY_TIMEOUT)); n2_genesis=""
@@ -1428,23 +1425,12 @@ while (( SECONDS < deadline )); do
   sleep 3
 done
 [[ "${n2_genesis}" == "${genesis_hash}" ]] || fail \
-  "pure-Zakura node2 never committed genesis over Zakura (self-seed disabled); genesis bootstrap is broken"
-# Confirm genesis arrived via a real download+verify, not a self-seed that silently
-# ignored the flag. `request_genesis` only logs the download-start line when genesis
-# is ABSENT at startup, so this line cannot appear on a self-seeding node -- it
-# proves node2 fetched genesis from a peer over Zakura.
-deadline=$((SECONDS + READY_TIMEOUT)); n2_bootstrapped=0
-while (( SECONDS < deadline )); do
-  # Consume all log output: with pipefail, grep -q can close the pipe early and
-  # turn Docker's resulting SIGPIPE into a false-negative pipeline status.
-  if docker compose -f "${COMPOSE_FILE}" logs zakura-node-2 2>/dev/null \
-    | grep -F "starting genesis block download and verify" >/dev/null; then
-    n2_bootstrapped=1; break
-  fi
-  sleep 2
-done
-[[ "${n2_bootstrapped}" -eq 1 ]] || fail \
-  "node2 committed genesis but never logged a genesis download; the self-seed shortcut may have run instead of a real over-Zakura fetch"
+  "pure-Zakura node2 never committed genesis; genesis bootstrap is broken"
+# Consume all log output: with pipefail, grep -q can close the pipe early and
+# turn Docker's resulting SIGPIPE into a false-negative pipeline status.
+docker compose -f "${COMPOSE_FILE}" logs zakura-node-2 2>/dev/null \
+  | grep -F "committed the bundled genesis block" >/dev/null \
+  || fail "node2 reached genesis without logging the bundled genesis commit"
 snapshot_timeline "genesis-bootstrap"
 
 log "generating ${GENERATE_BLOCKS} block(s) on node1"
@@ -1504,7 +1490,7 @@ done
   "block did not propagate to legacy-only node3 over TCP (got ${h3}, want ${target})"
 if [[ "${h4}" -lt "${target}" ]]; then
   if strict_upgrade; then
-    fail "block did not propagate to upgraded dual-stack node4 over the Zakura adapter (got ${h4}, want ${target})"
+    fail "block did not propagate to upgraded dual-stack node4 over P2P v2 (got ${h4}, want ${target})"
   fi
 
   printf '  known issue: node4 upgraded-Zakura propagation did not complete (got %s, want %s); see stako/p2p-services/P2_E2E_KNOWN_ISSUES.md\n' \
@@ -1561,14 +1547,14 @@ fi
 # Node2 previously reached the initial tip through inbound gossip.
 # The reset discards node2's state before node1 deepens the chain.
 # Node1 does not advertise the old blocks again.
-# Node2 downloads the checkpoint prefix through compatibility requests.
+# Node2 commits the bundled genesis block.
 # It then hands ownership to the native header engine.
 # Native block sync downloads the post-checkpoint suffix.
 log "starting pure-Zakura node2 for a from-scratch kind-6 catch-up"
 catchup_target=$(block_count 18232)
 [[ "${catchup_target}" -ge 1 ]] || fail \
   "node1 has no chain for node2 to catch up to (height ${catchup_target})"
-before_node1_served=$(metric 19001 sync_block_body_served)
+before_served=$(zakura_bodies_served_to_node2)
 snapshot_timeline "pre-reset-catch-up"
 
 # ---------------------------------------------------------------------------
@@ -1624,6 +1610,7 @@ fi
 node2_legacy_lines_before=$(trace_line_count "${ZAKURA_E2E_TRACE_DIR}/node2/legacy_sync.jsonl")
 node2_block_lines_before=$(trace_line_count "${ZAKURA_E2E_TRACE_DIR}/node2/block_sync.jsonl")
 node2_header_lines_before=$(trace_line_count "${ZAKURA_E2E_TRACE_DIR}/node2/header_sync.jsonl")
+node2_log_lines_before=$(docker_log_line_count)
 start_node2_after_reset "post-reset catch-up"
 snapshot_timeline "post-reset-catch-up-started"
 
@@ -1634,7 +1621,8 @@ if [[ "${ZAKURA_E2E_REQUIRE_HANDOFF}" == "1" ]]; then
   (( checkpoint_handoff_height < catchup_target )) \
     || fail "checkpoint handoff height ${checkpoint_handoff_height} leaves no native suffix below target ${catchup_target}"
   wait_for_genesis_handoff \
-    "${checkpoint_handoff_height}" "${node2_legacy_lines_before}" "${CATCHUP_TIMEOUT}"
+    "${checkpoint_handoff_height}" "${node2_legacy_lines_before}" "${CATCHUP_TIMEOUT}" \
+    "${node2_log_lines_before}"
 fi
 
 # Node2 restarts its counters at zero.
@@ -1653,20 +1641,31 @@ if [[ "${ZAKURA_E2E_REQUIRE_HANDOFF}" == "1" ]]; then
     "${CATCHUP_TIMEOUT}"
 fi
 
-# node2 dials only node1, so node1 must have served the catch-up bodies over kind-6.
-after_node1_served=$(metric 19001 sync_block_body_served)
-printf '  node1 kind-6 bodies served=%s (before reset %s)\n' \
-  "${after_node1_served}" "${before_node1_served}"
-if ! awk "BEGIN{exit !(${after_node1_served} > ${before_node1_served})}"; then
-  fail "node2 caught up from scratch but node1's kind-6 body-served metric did not increase — bodies did not flow over block sync"
+# The catch-up bodies must have been served over kind-6 by node1 or node4.
+after_served=$(zakura_bodies_served_to_node2)
+printf '  node1+node4 kind-6 bodies served=%s (before reset %s)\n' \
+  "${after_served}" "${before_served}"
+if ! awk "BEGIN{exit !(${after_served} > ${before_served})}"; then
+  fail "node2 caught up from scratch but the kind-6 body-served metrics of node1 and node4 did not increase: bodies did not flow over block sync"
 fi
 assert_block_sync_budget_empty "post-catch-up"
 if [[ "${ZAKURA_E2E_REQUIRE_HANDOFF}" == "1" ]]; then
-  log "node2 compatibility-fetched genesis, handed off, then downloaded native kind-6 heights 1..${catchup_target}"
+  log "node2 committed the bundled genesis block, handed off, then downloaded native kind-6 heights 1..${catchup_target}"
 else
   log "node2 completed its from-scratch catch-up to height ${catchup_target} with native kind-6 activity"
 fi
 snapshot_timeline "post-catch-up"
+
+log "asserting post-quantum v2 handshakes after the reset catch-up"
+# The reset restarted node2's counters, so its values come from the handshake
+# it made to catch up.
+assert_post_quantum_handshakes 19001 node1
+assert_post_quantum_handshakes 19002 node2
+if [[ "${OPTIONAL_NODE4_QUIESCED}" == "1" ]]; then
+  printf '  node4 post-quantum handshakes skipped: quiesced after upgrade smoke coverage\n'
+else
+  assert_node4_post_quantum_handshakes
+fi
 
 if [[ "${ZAKURA_E2E_RESTART_MATRIX}" == "1" ]]; then
   run_restart_matrix "${catchup_target}"

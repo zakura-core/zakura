@@ -58,6 +58,14 @@ pub(crate) enum ResolvePreparedCandidateError {
     CandidateMismatch,
 }
 
+/// A solved header with the transactions selected by its work ID.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedCandidate {
+    pub(crate) block: Arc<Block>,
+    /// Canonical bytes from the same server template as the block's transactions.
+    pub(crate) server_transaction_bytes: Option<Arc<[u8]>>,
+}
+
 struct CacheInner {
     server: Partition,
     proposals: Partition,
@@ -194,19 +202,23 @@ impl PreparedCandidateResolver {
         &self,
         work_id: &str,
         solved_header: Header,
-    ) -> Result<Arc<Block>, ResolvePreparedCandidateError> {
+    ) -> Result<ResolvedCandidate, ResolvePreparedCandidateError> {
         let mut inner = self.lock();
         inner.prune_expired(Instant::now());
-        let (_, entry) = inner
+        let (source, entry) = inner
             .find_work_id(work_id)
             .ok_or(ResolvePreparedCandidateError::StaleWork)?;
         if !preserved_header_fields_match(&entry.block.header, &solved_header) {
             return Err(ResolvePreparedCandidateError::CandidateMismatch);
         }
-        Ok(Arc::new(Block {
-            header: Arc::new(solved_header),
-            transactions: entry.block.transactions.clone(),
-        }))
+        Ok(ResolvedCandidate {
+            block: Arc::new(Block {
+                header: Arc::new(solved_header),
+                transactions: entry.block.transactions.clone(),
+            }),
+            server_transaction_bytes: (source == PreparedCandidateSource::ServerTemplate)
+                .then(|| entry.transaction_bytes.clone()),
+        })
     }
 }
 
@@ -245,7 +257,8 @@ impl PreparedCandidateResolver {
     /// The result equals what parsing `bytes` would give: the header is parsed from them, and
     /// parsing the identical transaction bytes gives the candidate's transactions.
     pub(crate) fn decode_submitted(&self, bytes: &[u8]) -> Option<Arc<Block>> {
-        // Preserve the full block parser's size limit even when the solution grew since preparation.
+        // Apply the size limit that the bounded parser applies to every other submission, even
+        // when the solution grew since preparation.
         if u64::try_from(bytes.len()).ok()? > MAX_BLOCK_BYTES {
             return None;
         }
@@ -722,7 +735,7 @@ mod tests {
             cache.retain(proposal, ClientProposal);
 
             let decoded = cache.decode_submitted(&bytes);
-            let parsed = Block::zcash_deserialize(&bytes[..]);
+            let parsed = Block::zcash_deserialize_bounded(&mut &bytes[..]);
             assert_eq!(decoded.is_some(), submitted_size <= limit);
             assert_eq!(parsed.is_ok(), submitted_size <= limit);
             if let Some(decoded) = decoded {
@@ -778,9 +791,29 @@ mod tests {
         let solved = cache
             .resolve("work", header)
             .expect("mutable fields can change");
-        assert_eq!(*solved.header, header);
-        assert_eq!(solved.transactions, block.transactions);
-        assert!(Arc::ptr_eq(&solved.transactions[0], &block.transactions[0]));
+        assert_eq!(*solved.block.header, header);
+        assert_eq!(solved.block.transactions, block.transactions);
+        assert!(Arc::ptr_eq(
+            &solved.block.transactions[0],
+            &block.transactions[0]
+        ));
+        let bytes = solved.server_transaction_bytes.unwrap();
+        assert!(Arc::ptr_eq(
+            &bytes,
+            &cache.lock().server.entries[0].transaction_bytes
+        ));
+        assert_eq!(bytes, serialized_transactions(&block));
+        // Mined-block submission sizes a resolved block from the solved header and these bytes.
+        assert_eq!(
+            solved.block.header.zcash_serialized_size() + bytes.len(),
+            solved.block.zcash_serialized_size()
+        );
+        insert(&cache, &block, "client", ClientProposal);
+        assert!(cache
+            .resolve("client", header)
+            .unwrap()
+            .server_transaction_bytes
+            .is_none());
         assert_eq!(cache.resolve("missing", header), Err(StaleWork));
     }
 
@@ -836,6 +869,7 @@ mod tests {
             cache
                 .resolve("first", *original.header)
                 .unwrap()
+                .block
                 .transactions,
             original.transactions
         );
@@ -843,6 +877,7 @@ mod tests {
             cache
                 .resolve("second", *changed.header)
                 .unwrap()
+                .block
                 .transactions,
             changed.transactions
         );
@@ -989,9 +1024,9 @@ mod tests {
         insert(&cache, &distinct_block(2), "replacement", ServerTemplate);
         assert_eq!(cache.resolve("original", *original.header), Err(StaleWork));
         drop(cache);
-        assert_eq!(resolved, original);
+        assert_eq!(resolved.block, original);
         assert!(Arc::ptr_eq(
-            &resolved.transactions[0],
+            &resolved.block.transactions[0],
             &original.transactions[0]
         ));
     }

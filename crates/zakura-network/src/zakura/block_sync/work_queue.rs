@@ -27,12 +27,14 @@
 use std::{collections::BTreeSet, num::NonZeroU64, sync::Arc};
 
 use zakura_chain::block;
+use zakura_node_services::body_claims::SharedBodyClaims;
 use zakura_rt::{
     collections::HashMap,
     sync::{
         atomic::{AtomicU64, Ordering},
         Mutex as StdMutex, MutexGuard, Notify,
     },
+    time::Instant,
 };
 
 use super::request::BlockSizeEstimate;
@@ -127,6 +129,9 @@ pub(super) struct WorkQueue {
     budget: ByteBudget,
     /// Caps the reservations one session may publish. Admission checks it.
     owner_cap: OwnerReservationCap,
+    /// Bodies another v2 front is fetching. Selection skips them, and a
+    /// request's writer refuses to start while any of its bodies is claimed.
+    body_claims: Option<SharedBodyClaims>,
     available: Notify,
     /// Counts events that take an unreceived height from its owner without that
     /// owner's routine retiring the request. Routines rescan their requests for
@@ -148,6 +153,7 @@ impl WorkQueue {
             }),
             budget,
             owner_cap: OwnerReservationCap::UNLIMITED,
+            body_claims: None,
             available: Notify::new(),
             revocations: AtomicU64::new(0),
             #[cfg(any(test, zakura_sim))]
@@ -159,6 +165,18 @@ impl WorkQueue {
     pub(super) fn with_owner_cap(mut self, cap: OwnerReservationCap) -> Self {
         self.owner_cap = cap;
         self
+    }
+
+    /// This queue, skipping bodies claimed in `claims`.
+    pub(super) fn with_body_claims(mut self, claims: Option<SharedBodyClaims>) -> Self {
+        self.body_claims = claims;
+        self
+    }
+
+    fn is_body_claimed(&self, hash: block::Hash, now: Instant) -> bool {
+        self.body_claims
+            .as_ref()
+            .is_some_and(|claims| claims.is_claimed(hash, now))
     }
 
     /// This queue, reporting to `observer`.
@@ -320,24 +338,25 @@ impl WorkQueue {
         session_id: u64,
         request_id: NonZeroU64,
     ) -> TakenRequest {
+        let now = Instant::now();
         let items = self.lock().state.take_budgeted(
             low,
             high,
             max_count,
             max_estimated_bytes,
             (session_id, request_id),
+            |hash| self.is_body_claimed(hash, now),
         );
         TakenRequest::new(self.clone(), items)
     }
 
     /// Put back provisional heights **without** notifying waiters.
     ///
-    /// Used by a peer routine to put back a chunk it took but chose not to issue
-    /// (e.g. the heights are in its own short retry-avoid window after it just
-    /// failed them). Notifying here would re-wake the returning routine's own
-    /// freshly-registered `available` future and busy-loop the want-work arm
-    /// (a self-wake spin); other peers were already woken by the original failure
-    /// return, so suppressing the notify only affects the caller.
+    /// Used when funding or publication refuses a take. Notifying here would
+    /// re-wake the returning routine's own freshly-registered `available`
+    /// future, and its next pass would take and refuse the same run again (a
+    /// self-wake spin). A budget refusal ends with a budget release, which
+    /// wakes every routine through the capacity notification.
     fn return_unpublished(&self, items: &[(block::Height, WorkItem)]) {
         self.lock().state.return_unpublished(items);
     }
@@ -553,7 +572,7 @@ impl WorkQueue {
 
     /// Frontier reset: pin the floor and drop every `pending`/`in_flight` entry
     /// `> floor` (their buffers were dropped; the producer re-fills via the next
-    /// query).
+    /// query), plus the entries at or below a raised floor.
     ///
     /// Settle request estimates for removed heights after unlocking.
     pub(super) fn reset_above(&self, floor: block::Height) {
@@ -566,6 +585,8 @@ impl WorkQueue {
             .values()
             .filter_map(|registration| registration.claim.upgrade())
             .collect();
+        // A claim wholly at or below the floor is left as `advance_floor` leaves
+        // it. Its heights leave the queue, so `try_start` skips an unwritten frame.
         for claim in claims.iter().filter(|claim| claim.has_height_above(floor)) {
             claim.reset();
             inner.request_writes.remove(&claim.owner());
@@ -581,6 +602,12 @@ impl WorkQueue {
     /// The "work added" notifier (per-peer routines wake source).
     pub(super) fn subscribe_available(&self) -> &Notify {
         &self.available
+    }
+
+    /// Wakes routines after a body claim releases or expires, because a
+    /// skipped pending height may now be takeable.
+    pub(super) fn wake_after_body_claim_change(&self) {
+        self.available.notify_waiters();
     }
 
     // ---- diagnostics (trace + late-response classification) ----
@@ -651,7 +678,23 @@ impl WorkQueue {
         if low > high {
             return None;
         }
-        self.lock().state.first_pending_in_range(low, high)
+        let now = Instant::now();
+        self.lock()
+            .state
+            .first_pending_in_range(low, high, |hash| self.is_body_claimed(hash, now))
+    }
+
+    /// The item a take over `low..=high` would start with. See
+    /// [`WorkQueueState::first_pending_item_in_range`].
+    pub(super) fn first_pending_item_in_range(
+        &self,
+        low: block::Height,
+        high: block::Height,
+    ) -> Option<(block::Height, WorkItem)> {
+        let now = Instant::now();
+        self.lock()
+            .state
+            .first_pending_item_in_range(low, high, |hash| self.is_body_claimed(hash, now))
     }
 
     pub(super) fn max_in_flight(&self) -> Option<block::Height> {
@@ -710,6 +753,29 @@ impl WorkQueue {
             .iter()
             .filter(|(height, entry)| {
                 inner.state.owner_for_height(*height) != Some(owner_of(entry))
+            })
+            .copied()
+            .collect()
+    }
+
+    /// Return the entries whose height the queue no longer charges to their
+    /// owner, checked under one queue lock: another owner holds the height,
+    /// or the item is `answered_elsewhere`, because another attempt's body
+    /// ended the owner's reservation. The owner's request still claims an
+    /// answered height, because its peer still owes the body, but the budget
+    /// no longer counts it.
+    #[cfg(any(test, zakura_sim))]
+    pub(super) fn uncharged<T: Copy>(
+        &self,
+        entries: &[(block::Height, T)],
+        owner_of: impl Fn(&T) -> zakura_header_chain::BodyWorkOwner,
+    ) -> Vec<(block::Height, T)> {
+        let inner = self.lock();
+        entries
+            .iter()
+            .filter(|(height, entry)| {
+                inner.state.owner_for_height(*height) != Some(owner_of(entry))
+                    || inner.state.answered_elsewhere(*height)
             })
             .copied()
             .collect()

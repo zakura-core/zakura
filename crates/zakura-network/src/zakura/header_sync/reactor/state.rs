@@ -8,7 +8,10 @@ use std::{collections::VecDeque, time::Duration};
 
 use zakura_chain::block;
 use zakura_header_chain::HeaderWorkAuthority;
-use zakura_rt::{collections::HashMap, time::Instant};
+use zakura_rt::{
+    collections::{HashMap, HashSet},
+    time::Instant,
+};
 
 pub(super) use super::StorageCall;
 pub use super::StorageCallKind;
@@ -40,11 +43,20 @@ pub(super) struct ReactorState {
     /// [`ZakuraHeaderSyncConfig::max_unproductive_header_requests`](super::ZakuraHeaderSyncConfig::max_unproductive_header_requests)
     /// request timeouts, or that sent headers failing validation.
     /// The reactor prunes expired entries during insertion and maintenance.
+    ///
+    /// [`HeaderSyncReactor::admitted_peer_limit`](super::HeaderSyncReactor::admitted_peer_limit)
+    /// bounds the count, as for [`Self::departed_strikes`], so the insert
+    /// prune, the eviction scan and the per-publish sort stay bounded however
+    /// many identities fault in one cooldown. Past the limit the cooldown that
+    /// ends first ends now. Evicting one takes more faulting identities in one
+    /// cooldown than the node admits at once, and it gains the evicted identity little: a cooldown only
+    /// refuses the exact identity, so a fresh one already gets back in for the
+    /// cost of one handshake.
     pub(super) unproductive_peer_cooldowns: HashMap<ZakuraPeerId, Instant>,
     /// No later than the earliest end in [`Self::unproductive_peer_cooldowns`],
     /// so maintenance wakes to republish it without scanning the map each turn.
-    /// A replaced entry can leave it early; the prune that wake runs makes it
-    /// exact again.
+    /// A replaced or evicted entry can leave it early; the prune that wake runs
+    /// makes it exact again.
     cooldowns_end: Option<Instant>,
     /// How many cooldown entries [`Self::start_readmission_cooldown`] has
     /// installed, so the reactor reports `CooldownStarted` only for an
@@ -62,6 +74,10 @@ pub(super) struct ReactorState {
     /// ends the earliest holds.
     pub(super) departed_strikes: HashMap<ZakuraPeerId, (u32, Instant)>,
     pub(super) request_deadlines: HashMap<ZakuraPeerId, Instant>,
+    /// Peers whose armed request deadline a carried replacement budget
+    /// shortened. A timeout under one costs only an ordinary timeout's strike.
+    /// See [`PeerSchedule::replaced_request_budget`].
+    pub(super) carried_request_deadlines: HashSet<ZakuraPeerId>,
     /// Sessions whose subscription this node closed, with the deadline for
     /// its terminal outcome. See [`super::HeaderSyncReactor::close_subscription`].
     pub(super) close_deadlines: HashMap<ZakuraPeerId, (u64, Instant)>,
@@ -70,8 +86,17 @@ pub(super) struct ReactorState {
     /// steady traffic cannot keep postponing the retry.
     pub(super) pending_closes: HashMap<ZakuraPeerId, (u64, Instant)>,
     /// What `HistoryPruned` taught the reactor about each peer. It outlives
-    /// the peer's sessions, so reconnecting cannot reset its backoff, and
-    /// maintenance drops entries once they no longer matter.
+    /// the peer's sessions, so reconnecting alone cannot reset its backoff,
+    /// and maintenance drops entries once they no longer matter.
+    ///
+    /// [`HeaderSyncReactor::admitted_peer_limit`](super::HeaderSyncReactor::admitted_peer_limit)
+    /// bounds the count, so identities that each answer `HistoryPruned` once
+    /// and leave cannot grow it. Past the limit the entry that stops mattering
+    /// first goes, a departed peer's before a connected one's. Eviction forgets
+    /// both waits and their doubled delays. So a peer that returns before they
+    /// would have ended can repeat a schema 1 round and a round without
+    /// records, each ending `HistoryPruned` without penalty, and then backs off
+    /// again from [`PRUNED_BACKOFF_MIN`].
     pub(super) pruned_peers: HashMap<ZakuraPeerId, PrunedPeer>,
     pub(super) completed_targets: CompletedHeaderTargets,
     /// State version of the latest ordinary admission refused by a committed resource stall.
@@ -85,6 +110,26 @@ pub(super) struct ReactorState {
     ///
     /// The admitted peer limits bound this queue. New identities enter behind established peers.
     pub(super) vct_supplier_order: VecDeque<ZakuraPeerId>,
+    /// The last place handed out in the ordinary-offer rotation. See
+    /// [`PeerSchedule::turn`].
+    last_turn: u64,
+    /// The target and place of each admitted peer's idle offer held back
+    /// because another peer owns that target. See [`Self::overtakes_waiting`].
+    ///
+    /// Keyed by peer, so the admitted peer limits bound it: a peer's newer
+    /// wait replaces its older one, and its session's removal drops it.
+    waiting_for_target: HashMap<ZakuraPeerId, (block::Hash, OfferPlace)>,
+    /// The earliest place of an idle offer held back by full staging slots.
+    waiting_for_slot: Option<OfferPlace>,
+}
+
+/// An offer's place in the cached pass: offers that claim less work than the
+/// node's own come after the rest ([`PeerWorkPriority`]), and the rotation
+/// ([`PeerSchedule::turn`]) orders each priority.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) struct OfferPlace {
+    priority: std::cmp::Reverse<PeerWorkPriority>,
+    turn: u64,
 }
 
 impl ReactorState {
@@ -104,6 +149,7 @@ impl ReactorState {
             cooldowns_installed: 0,
             departed_strikes: HashMap::new(),
             request_deadlines: HashMap::new(),
+            carried_request_deadlines: HashSet::new(),
             close_deadlines: HashMap::new(),
             pending_closes: HashMap::new(),
             pruned_peers: HashMap::new(),
@@ -113,6 +159,9 @@ impl ReactorState {
             vct_repair_stall: None,
             vct_local_operation: None,
             vct_supplier_order: VecDeque::new(),
+            last_turn: 0,
+            waiting_for_target: HashMap::new(),
+            waiting_for_slot: None,
         }
     }
 
@@ -121,7 +170,9 @@ impl ReactorState {
     ///
     /// A replacement keeps the earlier session's unproductive-request strikes, and
     /// a reconnect before `now` passes the departed session's hold resumes them,
-    /// so neither replacing nor reconnecting a session resets them.
+    /// so neither replacing nor reconnecting a session resets them. A
+    /// replacement also keeps an unconsumed
+    /// [`PeerSchedule::replaced_request_budget`].
     ///
     /// A new peer joins the back of the repair supplier order. A replacement
     /// keeps its position until [`Self::rotate_supplier`] moves it.
@@ -139,14 +190,21 @@ impl ReactorState {
             .remove(peer)
             .filter(|(_, until)| *until > now)
             .map(|(strikes, _)| strikes);
+        let replaced_request_budget = previous
+            .as_ref()
+            .and_then(|previous| previous.replaced_request_budget);
         let strikes = previous
             .map(|previous| previous.unproductive_requests)
             .or(departed)
             .unwrap_or(0);
-        self.peers
+        let schedule = self
+            .peers
             .get_mut(peer)
-            .expect("the fresh schedule was just inserted")
-            .unproductive_requests = strikes;
+            .expect("the fresh schedule was just inserted");
+        schedule.unproductive_requests = strikes;
+        schedule.replaced_request_budget = replaced_request_budget;
+        self.last_turn += 1;
+        schedule.turn = self.last_turn;
         if !replaced {
             self.vct_supplier_order.push_back(peer.clone());
         }
@@ -185,6 +243,7 @@ impl ReactorState {
         self.close_deadlines.remove(peer);
         self.pending_closes.remove(peer);
         self.vct_supplier_order.retain(|queued| queued != peer);
+        self.waiting_for_target.remove(peer);
     }
 
     /// Record `status` as `peer`'s unspent offer.
@@ -193,6 +252,114 @@ impl ReactorState {
             schedule.last_status = Some(status);
             schedule.status_spent = false;
         }
+    }
+
+    /// Move `peer` to the back of the ordinary-offer rotation, because its
+    /// offer just took a turn. See [`PeerSchedule::turn`].
+    pub(super) fn take_turn(&mut self, peer: &ZakuraPeerId) {
+        if let Some(schedule) = self.peers.get_mut(peer) {
+            self.last_turn += 1;
+            schedule.turn = self.last_turn;
+        }
+    }
+
+    /// The place in the cached pass of `peer`'s offer at `priority`.
+    fn place(&self, peer: &ZakuraPeerId, priority: PeerWorkPriority) -> Option<OfferPlace> {
+        self.peers.get(peer).map(|schedule| OfferPlace {
+            priority: std::cmp::Reverse(priority),
+            turn: schedule.turn,
+        })
+    }
+
+    /// Note that `peer`'s idle offer at `priority` waits because another peer
+    /// owns `target`.
+    pub(super) fn note_waiting_for_target(
+        &mut self,
+        peer: &ZakuraPeerId,
+        priority: PeerWorkPriority,
+        target: block::Hash,
+    ) {
+        if let Some(place) = self.place(peer, priority) {
+            let wait = (target, place);
+            self.waiting_for_target
+                .entry(peer.clone())
+                .and_modify(|earlier| {
+                    *earlier = if earlier.0 == target {
+                        (target, earlier.1.min(place))
+                    } else {
+                        // The peer's offer moved to another target.
+                        wait
+                    }
+                })
+                .or_insert(wait);
+        }
+    }
+
+    /// Note that `peer`'s idle offer at `priority` waits for a staging slot or
+    /// for header room, which every offer shares like a slot.
+    pub(super) fn note_waiting_for_slot(
+        &mut self,
+        peer: &ZakuraPeerId,
+        priority: PeerWorkPriority,
+    ) {
+        if let Some(place) = self.place(peer, priority) {
+            self.waiting_for_slot =
+                Some(self.waiting_for_slot.map_or(place, |slot| slot.min(place)));
+        }
+    }
+
+    /// The number of target waits held.
+    #[cfg(test)]
+    pub(super) fn target_waits(&self) -> usize {
+        self.waiting_for_target.len()
+    }
+
+    /// Forget the waiting offers, because a full pass is about to note again
+    /// each one it leaves waiting.
+    pub(super) fn clear_waiting(&mut self) {
+        self.waiting_for_target.clear();
+        self.waiting_for_slot = None;
+    }
+
+    /// Whether `peer`'s fresh offer of `target` at `priority` would stage
+    /// ahead of an idle offer that waits for the same target or for a slot and
+    /// comes earlier in the cached pass.
+    ///
+    /// Between passes, an offer can stage only on its own status. While a
+    /// pass is owed, because it waits for its refill or a target or slot
+    /// freed earlier in the reactor turn, a status that arrives just after
+    /// the release would otherwise stage ahead of the offers the pass owes it
+    /// to. The admitted peer limits bound the target entries, and a stale
+    /// entry only makes a fresh status wait for the next pass.
+    pub(super) fn overtakes_waiting(
+        &self,
+        peer: &ZakuraPeerId,
+        priority: PeerWorkPriority,
+        target: block::Hash,
+    ) -> bool {
+        self.overtakes_waiting_for_target(peer, priority, target)
+            || self.place(peer, priority).is_some_and(|place| {
+                self.waiting_for_slot
+                    .is_some_and(|earliest| earliest < place)
+            })
+    }
+
+    /// Whether `peer`'s fresh offer of `target` at `priority` would stage
+    /// ahead of an idle offer that waits for the same target and comes
+    /// earlier in the cached pass. See [`Self::overtakes_waiting`].
+    pub(super) fn overtakes_waiting_for_target(
+        &self,
+        peer: &ZakuraPeerId,
+        priority: PeerWorkPriority,
+        target: block::Hash,
+    ) -> bool {
+        self.place(peer, priority).is_some_and(|place| {
+            self.waiting_for_target
+                .iter()
+                .any(|(waiter, (waits_for, earlier))| {
+                    waiter != peer && *waits_for == target && *earlier < place
+                })
+        })
     }
 
     /// Spend `peer`'s offer.
@@ -262,8 +429,8 @@ impl ReactorState {
         self.last_scheduling_opportunity = Some(opportunity);
     }
 
-    /// The unspent offers of peers without work, in cached-pass order: more
-    /// claimed work first, then ascending peer bytes.
+    /// The unspent offers of peers without work, with their priorities, in
+    /// cached-pass order ([`OfferPlace`]).
     ///
     /// `session_id` names each admitted peer's session.
     pub(super) fn cached_offers(
@@ -271,7 +438,7 @@ impl ReactorState {
         local: &zakura_header_chain::EngineSnapshot,
         has_work: impl Fn(&ZakuraPeerId) -> bool,
         session_id: impl Fn(&ZakuraPeerId) -> u64,
-    ) -> Vec<(ZakuraPeerId, AdvertisedHeaderTarget)> {
+    ) -> Vec<(ZakuraPeerId, PeerWorkPriority, AdvertisedHeaderTarget)> {
         let mut offers: Vec<_> = self
             .peers
             .iter()
@@ -284,19 +451,17 @@ impl ReactorState {
                     status: status.clone(),
                 };
                 let priority = PeerWorkPriority::from_work_order(target.claimed_work_order(local));
-                Some((priority, peer.clone(), target))
+                let place = OfferPlace {
+                    priority: std::cmp::Reverse(priority),
+                    turn: schedule.turn,
+                };
+                Some((place, peer.clone(), priority, target))
             })
             .collect();
-        offers.sort_unstable_by(
-            |(left_priority, left_peer, _), (right_priority, right_peer, _)| {
-                right_priority
-                    .cmp(left_priority)
-                    .then_with(|| left_peer.as_bytes().cmp(right_peer.as_bytes()))
-            },
-        );
+        offers.sort_unstable_by_key(|(place, ..)| *place);
         offers
             .into_iter()
-            .map(|(_, peer, target)| (peer, target))
+            .map(|(_, peer, priority, target)| (peer, priority, target))
             .collect()
     }
 
@@ -309,16 +474,30 @@ impl ReactorState {
 
     /// Refuse `peer`'s readmission for `cooldown` from `now`. A zero cooldown
     /// refuses nothing.
+    ///
+    /// At most `max_cooldowns` peers hold a cooldown; past that, the other
+    /// peer's cooldown that ends first ends now. See
+    /// [`Self::unproductive_peer_cooldowns`] for why that's safe.
     pub(super) fn start_readmission_cooldown(
         &mut self,
         peer: &ZakuraPeerId,
         now: Instant,
         cooldown: Duration,
+        max_cooldowns: usize,
     ) {
         if !cooldown.is_zero() {
             let _ = self.prune_readmission_cooldowns(now);
             let until = now + cooldown;
             self.unproductive_peer_cooldowns.insert(peer.clone(), until);
+            while self.unproductive_peer_cooldowns.len() > max_cooldowns {
+                let earliest = self
+                    .unproductive_peer_cooldowns
+                    .iter()
+                    .filter(|(held, _)| *held != peer)
+                    .min_by_key(|(_, until)| **until)
+                    .map_or_else(|| peer.clone(), |(held, _)| held.clone());
+                self.unproductive_peer_cooldowns.remove(&earliest);
+            }
             self.cooldowns_end = Some(self.cooldowns_end.map_or(until, |end| end.min(until)));
             #[cfg(any(test, zakura_sim))]
             {
@@ -460,6 +639,9 @@ impl ReactorState {
     /// after a backoff. After a round without records, ordinary discovery with
     /// the peer pauses instead, so another peer takes the target.
     ///
+    /// A new entry beyond `max_pruned_peers` evicts another, as
+    /// [`Self::pruned_peers`] describes.
+    ///
     /// Return whether the peer's rounds now fall back to no records.
     pub(super) fn note_history_pruned(
         &mut self,
@@ -467,12 +649,13 @@ impl ReactorState {
         schema: AuxSchema,
         tip: Option<zakura_header_chain::Frontier>,
         now: Instant,
+        max_pruned_peers: usize,
     ) -> bool {
         let Some(schedule) = self.peers.get_mut(peer) else {
             return false;
         };
         let pruned = self.pruned_peers.entry(peer.clone()).or_default();
-        match schema {
+        let falls_back = match schema {
             AuxSchema::V1 => {
                 pruned.aux_fallback = Some(PrunedBackoff::after(pruned.aux_fallback, now));
                 schedule.status_spent = false;
@@ -486,7 +669,25 @@ impl ReactorState {
                 }
                 false
             }
+        };
+        if self.pruned_peers.len() > max_pruned_peers {
+            self.prune_pruned_peers(now);
+            while self.pruned_peers.len() > max_pruned_peers {
+                let Some(evicted) = self
+                    .pruned_peers
+                    .iter()
+                    .filter(|(held, _)| *held != peer)
+                    .min_by_key(|(held, pruned)| {
+                        (self.peers.contains_key(*held), pruned.relevant_until())
+                    })
+                    .map(|(held, _)| held.clone())
+                else {
+                    break;
+                };
+                self.pruned_peers.remove(&evicted);
+            }
         }
+        falls_back
     }
 
     /// End `peer`'s `HistoryPruned` pause after an admitted ordinary round,
@@ -528,17 +729,70 @@ impl ReactorState {
             .is_some_and(|stalled_at| committed.is_none_or(|committed| committed <= stalled_at))
     }
 
-    /// Arm `peer`'s request deadline `timeout` after `now`.
+    /// Arm `peer`'s request deadline `timeout` after `now`, as a full timeout.
     pub(super) fn arm_request_deadline(
         &mut self,
         peer: ZakuraPeerId,
         now: Instant,
         timeout: Duration,
     ) {
+        self.forget_carried_request_deadline(&peer);
         self.request_deadlines.insert(peer, now + timeout);
     }
 
+    /// Forget that `peer`'s request deadline is a carried budget's.
+    ///
+    /// The set is almost always empty, and each staged page re-arms a
+    /// deadline, so the common path checks only its length.
+    fn forget_carried_request_deadline(&mut self, peer: &ZakuraPeerId) {
+        if !self.carried_request_deadlines.is_empty() {
+            self.carried_request_deadlines.remove(peer);
+        }
+    }
+
+    /// Arm the deadline of the request just started for `peer`, ordinary or
+    /// VCT repair, `timeout` after `now`, capped by and using up any
+    /// [`PeerSchedule::replaced_request_budget`].
+    pub(super) fn arm_started_request_deadline(
+        &mut self,
+        peer: ZakuraPeerId,
+        now: Instant,
+        timeout: Duration,
+    ) {
+        let carried = self
+            .peers
+            .get_mut(&peer)
+            .and_then(|schedule| schedule.replaced_request_budget.take())
+            .filter(|carried| *carried < timeout);
+        match carried {
+            None => self.arm_request_deadline(peer, now, timeout),
+            Some(carried) => {
+                self.arm_request_deadline(peer.clone(), now, carried);
+                self.carried_request_deadlines.insert(peer);
+            }
+        }
+    }
+
+    /// Whether `peer`'s armed request deadline is a carried replacement
+    /// budget's. See [`PeerSchedule::replaced_request_budget`].
+    pub(super) fn request_deadline_is_carried(&self, peer: &ZakuraPeerId) -> bool {
+        self.carried_request_deadlines.contains(peer)
+    }
+
+    /// Carry `budget`, the time left on the unanswered request that admitting
+    /// `peer`'s new session retired, to that session's first request.
+    pub(super) fn carry_replaced_request_budget(&mut self, peer: &ZakuraPeerId, budget: Duration) {
+        if let Some(schedule) = self.peers.get_mut(peer) {
+            schedule.replaced_request_budget = Some(
+                schedule
+                    .replaced_request_budget
+                    .map_or(budget, |carried| carried.min(budget)),
+            );
+        }
+    }
+
     pub(super) fn clear_request_deadline(&mut self, peer: &ZakuraPeerId) {
+        self.forget_carried_request_deadline(peer);
         self.request_deadlines.remove(peer);
     }
 
@@ -597,6 +851,9 @@ impl ReactorState {
     /// supplier answered charges nothing. A `TargetNotSelected` answer waits for a status
     /// other than the one the request was built from. A local failure backs the repair off
     /// until [`VCT_REPAIR_RETRY_INTERVAL`] after `now`. A stale episode schedules nothing.
+    /// A timeout under a carried replacement budget rotates the supplier and
+    /// requeues the repair without excluding it. See
+    /// [`PeerSchedule::replaced_request_budget`].
     pub(super) fn schedule_repair_retry(
         &mut self,
         owner: zakura_header_chain::BodyWorkOwner,
@@ -617,6 +874,7 @@ impl ReactorState {
                         _ => task.retry(source).is_ok(),
                     },
                     VctRepairRetryAttribution::ExcludedInput => task.exclude_input(source).is_ok(),
+                    VctRepairRetryAttribution::CarriedTimeout => task.requeue(source).is_ok(),
                     VctRepairRetryAttribution::Stale => false,
                     VctRepairRetryAttribution::Local => task
                         .defer_local_retry_until(now + VCT_REPAIR_RETRY_INTERVAL)
@@ -766,6 +1024,13 @@ impl ReactorState {
         }
     }
 
+    /// Whether the local operation was already reported as fatal.
+    pub(super) fn local_operation_fatal(&self) -> bool {
+        self.vct_local_operation
+            .as_ref()
+            .is_some_and(|operation| operation.fatal_sent)
+    }
+
     /// Check the local operation's hard deadline at `now`.
     ///
     /// An expired operation is marked fatal once, and stays installed.
@@ -810,6 +1075,52 @@ impl ReactorState {
                     .map(|operation| operation.deadline),
             )
             .min()
+    }
+
+    /// Panic unless the records agree with each other:
+    ///
+    /// - the repair supplier order holds each admitted peer once, and no other
+    ///   peer;
+    /// - every pending storage call and locator read carries a number already
+    ///   issued, and each locator read's call is a locator call;
+    /// - the cached-pass budget holds at most [`CACHED_PASS_BURST`] passes;
+    /// - only admitted peers hold a target wait, which bounds the waits.
+    #[cfg(any(test, feature = "p2p-fuzz"))]
+    pub(super) fn assert_invariants(&self) {
+        let ordered: HashSet<&ZakuraPeerId> = self.vct_supplier_order.iter().collect();
+        assert_eq!(
+            ordered.len(),
+            self.vct_supplier_order.len(),
+            "a supplier appears once in the supplier order"
+        );
+        assert!(
+            ordered.len() == self.peers.len()
+                && self.peers.keys().all(|peer| ordered.contains(peer)),
+            "the supplier order holds exactly the admitted peers"
+        );
+        assert!(
+            self.calls
+                .pending
+                .keys()
+                .all(|number| *number <= self.calls.last),
+            "a pending call carries an issued number"
+        );
+        assert!(
+            self.locators.pending.values().all(|query| {
+                query.call.number <= self.calls.last && query.call.kind == StorageCallKind::Locator
+            }),
+            "a locator read carries an issued locator call"
+        );
+        assert!(
+            self.cached_pass_budget.passes <= CACHED_PASS_BURST,
+            "the cached-pass budget holds at most its burst"
+        );
+        assert!(
+            self.waiting_for_target
+                .keys()
+                .all(|peer| self.peers.contains_key(peer)),
+            "only an admitted peer holds a target wait"
+        );
     }
 }
 
@@ -856,6 +1167,50 @@ pub(super) struct PeerSchedule {
     /// Consecutive requests this peer's sessions answered with nothing usable,
     /// since it last supplied usable work. See [`ReactorState::departed_strikes`].
     pub(super) unproductive_requests: u32,
+    /// The time that was left on the unanswered request a session
+    /// replacement retired, until the next request start consumes it.
+    ///
+    /// The rule: a session replacement never gives a peer more unanswered
+    /// time, or a smaller penalty, than staying on one session would. Without
+    /// the budget, a peer could replace its session just before each timeout
+    /// and never be charged.
+    ///
+    /// So the next request started for the peer, ordinary or VCT repair, has
+    /// its timeout capped by this budget, counted from when the request is
+    /// sent, so the node's own delay before sending isn't charged to the peer.
+    /// A peer that answers within the budget re-arms a full timeout and pays
+    /// nothing. A further replacement before any request keeps the smaller
+    /// budget.
+    ///
+    /// A request that times out under the budget costs one strike, like an
+    /// ordinary timeout. A repair also requeues, without the episode exclusion
+    /// a full repair timeout adds, so the budget never costs more than the
+    /// strike a timeout on one session would. A sole repair supplier that
+    /// replaces just before each timeout therefore takes a strike each cycle
+    /// and reaches the strike limit.
+    ///
+    /// A replacement with very little time left can draw one strike before the
+    /// new request even reaches the peer. That's accepted: the peer had already
+    /// sat on the request for most of a timeout, a strike is one of the limit's
+    /// three by default, and its next usable answer clears it. A grace period
+    /// would need its own state so further replacements couldn't renew it.
+    ///
+    /// A first request that the peer ends with a terminal outcome, such as
+    /// `TargetNotRetained`, uses the budget up without a strike. That's out of
+    /// scope: on one session a peer can already hold a request for most of a
+    /// timeout and then decline it for free, so a replacement buys nothing
+    /// more.
+    pub(super) replaced_request_budget: Option<Duration>,
+    /// The peer's place in the ordinary-offer rotation: lower goes first
+    /// among offers of equal priority ([`PeerWorkPriority`]).
+    ///
+    /// A session takes the next place when it's admitted, and its peer takes
+    /// the next again each time its offer stages. So a waiting offer goes
+    /// ahead of every peer that arrived or took a turn after it, and an
+    /// adversary that reopens under a fresh key, which the stall rule's
+    /// cooldown and held strikes don't follow, joins the back. The place
+    /// never penalizes an identity: it only says who waited longest.
+    pub(super) turn: u64,
 }
 
 impl StorageCallKind {
@@ -884,6 +1239,14 @@ pub(super) struct StorageCalls {
 }
 
 impl StorageCalls {
+    /// The numbers of the calls counted as pending, sorted.
+    #[cfg(any(test, zakura_sim))]
+    pub(super) fn pending_numbers(&self) -> Vec<u64> {
+        let mut numbers: Vec<u64> = self.pending.keys().copied().collect();
+        numbers.sort_unstable();
+        numbers
+    }
+
     /// Number a new call of `kind`. The call has not started.
     pub(super) fn propose(&mut self, kind: StorageCallKind) -> StorageCall {
         self.last = self.last.wrapping_add(1);
@@ -973,6 +1336,18 @@ pub(super) struct LocatorQueries {
 }
 
 impl LocatorQueries {
+    /// Each pending read's peer and call number, sorted by peer.
+    #[cfg(any(test, zakura_sim))]
+    pub(super) fn pending_calls(&self) -> Vec<(ZakuraPeerId, u64)> {
+        let mut reads: Vec<(ZakuraPeerId, u64)> = self
+            .pending
+            .iter()
+            .map(|(peer, query)| (peer.clone(), query.call.number))
+            .collect();
+        reads.sort_unstable_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        reads
+    }
+
     /// The read pending for `peer`, with its call and authority.
     #[cfg(any(test, feature = "p2p-fuzz"))]
     pub(super) fn pending_read(
@@ -1078,7 +1453,8 @@ pub(super) struct SchedulingOpportunity {
 pub(super) const CACHED_PASS_BURST: u32 = 32;
 
 /// The interval that refills one full cached-offer pass.
-pub(super) const CACHED_PASS_REFILL: std::time::Duration = std::time::Duration::from_millis(1);
+pub(in crate::zakura::header_sync) const CACHED_PASS_REFILL: std::time::Duration =
+    std::time::Duration::from_millis(1);
 
 /// A token bucket of full cached-offer passes; see [`CACHED_PASS_BURST`].
 #[derive(Clone, Copy, Debug)]
@@ -1160,15 +1536,20 @@ pub(super) struct PrunedPeer {
 }
 
 impl PrunedPeer {
-    /// Whether either wait still matters at `now`. An expired fallback stays
-    /// for one more maximum backoff, so a failed probe soon after still
-    /// doubles its delay.
+    /// Whether either wait still matters at `now`. See [`Self::relevant_until`].
     pub(super) fn relevant(&self, now: Instant) -> bool {
-        self.aux_fallback
-            .is_some_and(|fallback| fallback.until + PRUNED_BACKOFF_MAX > now)
-            || self
-                .pruned_pause
-                .is_some_and(|(pause, _)| pause.until > now)
+        self.relevant_until().is_some_and(|until| until > now)
+    }
+
+    /// When neither wait matters any more, or `None` when neither is set. An
+    /// expired fallback stays for one more maximum backoff, so a failed probe
+    /// soon after still doubles its delay.
+    fn relevant_until(&self) -> Option<Instant> {
+        let fallback = self
+            .aux_fallback
+            .map(|fallback| fallback.until + PRUNED_BACKOFF_MAX);
+        let pause = self.pruned_pause.map(|(pause, _)| pause.until);
+        fallback.max(pause)
     }
 }
 
@@ -1287,6 +1668,14 @@ pub(super) struct RepairCandidates {
 /// tip. So this checks only reachable height, response capacity, and schema
 /// support. The supplier proves branch membership by returning the exact target
 /// hash after the exact predecessor hash, and admission rejects anything else.
+///
+/// Each supplier becomes a candidate or lands in one rejection bucket, under
+/// the first of these that holds: its tip is below the target height; it
+/// cannot send the request in one response; it lacks schema 1; it already
+/// serves this reactor; its subscription is live, so the pass also names it in
+/// [`RepairCandidates::closing`]; the context retains its source; the task
+/// excluded its input; the task already tried it; or the task waits for its
+/// next status.
 pub(super) fn repair_candidates<'a>(
     task: &RepairRequirement,
     context: &zakura_header_chain::VctRepairContext,
@@ -1458,6 +1847,8 @@ impl VctRepairStall {
 pub(super) enum VctRepairRetryAttribution {
     Supplier,
     ExcludedInput,
+    /// The supplier's request timed out under a carried replacement budget.
+    CarriedTimeout,
     Stale,
     Local,
 }
@@ -1472,13 +1863,17 @@ pub(super) struct VctRepairRetry {
 impl VctRepairRetryAttribution {
     /// Whether the failure charges the supplier and rotates it in the supplier order.
     pub(super) fn charges_supplier(self) -> bool {
-        matches!(self, Self::Supplier | Self::ExcludedInput)
+        matches!(
+            self,
+            Self::Supplier | Self::ExcludedInput | Self::CarriedTimeout
+        )
     }
 
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::Supplier => "supplier_retry",
             Self::ExcludedInput => "excluded_input",
+            Self::CarriedTimeout => "carried_timeout",
             Self::Stale => "stale_episode",
             Self::Local => "local_backoff",
         }
@@ -1486,7 +1881,9 @@ impl VctRepairRetryAttribution {
 
     pub(super) fn stall_outcome(self) -> VctRepairStallOutcome {
         match self {
-            Self::Supplier | Self::ExcludedInput => VctRepairStallOutcome::SupplierFailure,
+            Self::Supplier | Self::ExcludedInput | Self::CarriedTimeout => {
+                VctRepairStallOutcome::SupplierFailure
+            }
             Self::Stale | Self::Local => VctRepairStallOutcome::LocalFailure,
         }
     }
@@ -1512,6 +1909,16 @@ impl VctRepairRetry {
             source,
             terminal,
             attribution: VctRepairRetryAttribution::Local,
+        }
+    }
+
+    /// A repair request timed out under a carried replacement budget. See
+    /// [`PeerSchedule::replaced_request_budget`].
+    pub(super) fn carried_timeout(source: zakura_header_chain::SourceId) -> Self {
+        Self {
+            source,
+            terminal: HeaderRequestTerminal::TimedOut,
+            attribution: VctRepairRetryAttribution::CarriedTimeout,
         }
     }
 

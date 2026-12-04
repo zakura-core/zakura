@@ -6,7 +6,7 @@
 //! comments cite requirement IDs such as `ADM-3`.
 //!
 //! The crate provides:
-//! - node identity types ([`NodeId`], [`NodeSecretKey`], [`NodeAddr`]);
+//! - node identity types ([`NodeId`], [`NodeKey`], [`NodeSecretKey`], [`NodeAddr`]);
 //! - the TLS raw-public-key profile Iroh 1.1 uses;
 //! - [`QuicEndpoint`], which binds UDP sockets, admits connection attempts
 //!   before the handshake, dials, and shuts down in order;
@@ -16,19 +16,42 @@
 //! connection task owns each `quinn_proto::Connection`. Handles reach them only
 //! through ordered message channels, so no lock guards a QUIC state machine.
 
+mod composite;
+mod credential;
+#[cfg(any(test, feature = "p2p-fuzz"))]
+pub mod fuzz;
 mod key;
+mod key_list;
 mod tls;
 
-pub use key::{KeyParsingError, NodeAddr, NodeId, NodeSecretKey, SignatureError, KEY_LENGTH};
+pub use composite::{
+    COMPOSITE_SIGNATURE_BYTES, MAX_EARLIER_NODE_IDS, ML_DSA_65_KEY_BYTES, ML_DSA_65_KEY_TAG,
+    ML_DSA_65_SIGNATURE_BYTES,
+};
+pub use credential::{
+    verify_record_ml_dsa_65, CredentialError, CredentialKey, NodeCredential, MAX_CREDENTIAL_BYTES,
+    MAX_CREDENTIAL_KEY_BYTES,
+};
+pub use key::{
+    ForeignKeyList, KeyParsingError, NodeAddr, NodeId, NodeKey, NodeSecretKey, SignatureError,
+    KEY_LENGTH,
+};
+pub use key_list::{
+    KeyListError, NodeKeyList, ED25519_KEY_TAG, MAX_NODE_KEYS, MAX_NODE_KEY_LIST_BYTES,
+    MIN_NODE_KEY_LIST_BYTES, NODE_KEY_ENTRY_BYTES,
+};
 pub use tls::TlsConfigError;
 
 mod config;
 mod congestion;
 mod conn;
+mod cubic;
 mod driver;
 mod endpoint;
 mod error;
 mod inputs;
+#[cfg(zakura_sim)]
+mod probe;
 #[cfg(any(test, zakura_sim))]
 pub mod sim;
 mod socket;
@@ -41,13 +64,17 @@ pub use config::{
 };
 pub use conn::{
     BanCheck, CongestionStats, Conn, ConnLimits, ConnLoad, ConnObserver, ConnSample, ConnStats,
-    DriverStats, LOAD_INTERVAL,
+    DriverStats, RttReader, LOAD_INTERVAL,
 };
 pub use endpoint::{Acceptor, Admit, IncomingInfo, QuicEndpoint, SocketStats};
+#[cfg(zakura_sim)]
+pub use endpoint::{AdmissionProbe, AdmissionSample, HandshakeEvent};
 pub use error::{
     BindError, ClosedStream, ConnectError, ReadError, ReadExactError, ReadToEndError, WriteError,
 };
 pub use inputs::{CidGeneratorFactory, EndpointInputs, InitialCidProvider};
+#[cfg(zakura_sim)]
+pub use probe::{LoadProbe, SlotProbe};
 pub use socket::{BoundSocket, RecvMeta, SocketBuffers, SocketFactory, UdpIo};
 pub use stream::{CreditHold, RecvStream, SendStream};
 

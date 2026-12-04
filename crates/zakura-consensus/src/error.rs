@@ -56,6 +56,39 @@ pub enum TransactionError {
     #[error("coinbase transaction MUST NOT have an Orchard shielded bundle")]
     CoinbaseHasOrchardShieldedData,
 
+    #[error("a v7 coinbase transaction MUST NOT spend any transparent output")]
+    CoinbaseHasTransparentInput,
+
+    #[error("v7 bundle {0:?} is not active in the network upgrade of the block")]
+    V7BundleNotActive(zakura_chain::transaction::v7::BundleKind),
+
+    #[error("v7 value pool delta of bundle {0:?} has no effecting bundle")]
+    V7DeltaWithoutBundle(zakura_chain::transaction::v7::BundleKind),
+
+    #[error("the value pool deltas of a v7 transaction MUST sum to zero")]
+    V7UnbalancedValuePoolDeltas,
+
+    #[error("the fee bundle of a non-coinbase v7 transaction MUST NOT add value")]
+    V7FeeAddsValue,
+
+    #[error("the fee bundle of a v7 coinbase transaction MUST NOT remove value")]
+    V7CoinbaseFeeRemovesValue,
+
+    #[error("the v7 transaction breaks a ZIP 248 rule: {0}")]
+    V7RuleViolated(String),
+
+    #[error(
+        "the transparent value pool delta of a v7 transaction MUST equal the value of its \
+         spent outputs minus the value of its transparent outputs"
+    )]
+    V7TransparentDeltaMismatch,
+
+    #[error(
+        "the per-signature digests of a v7 shielded bundle are unavailable because the \
+         spent outputs do not match the transparent inputs"
+    )]
+    V7ShieldedSighashesUnavailable,
+
     #[error("coinbase transaction Sapling or Orchard outputs MUST be decryptable with an all-zero outgoing viewing key")]
     CoinbaseOutputsNotDecryptable,
 
@@ -64,6 +97,9 @@ pub enum TransactionError {
 
     #[error("non-coinbase transactions MUST NOT have coinbase inputs")]
     NonCoinbaseHasCoinbaseInput,
+
+    #[error("a transparent input in a non-coinbase transaction MUST NOT have a null prevout")]
+    NonCoinbaseHasNullPrevout,
 
     #[error("the tx is not coinbase, but it should be")]
     NotCoinbase,
@@ -150,11 +186,22 @@ pub enum TransactionError {
     #[error("Groth16 proof is malformed: {0}")]
     MalformedGroth16(String),
 
+    /// This build cannot verify Sprout JoinSplit proofs or signatures, because it was compiled
+    /// without the `sprout` feature.
+    ///
+    /// This is a local capability limit, not a consensus verdict: the transaction may be
+    /// valid. ZIP 218 disallows JoinSplits from NU7 onward, so only pre-NU7 transactions
+    /// above the last checkpoint can reach it.
+    #[error("Sprout JoinSplit verification is not built: rebuild with the `sprout` feature")]
+    SproutVerifierNotBuilt,
+
     #[error(
         "Sprout joinSplitSig MUST represent a valid signature under joinSplitPubKey of dataToBeSigned: {0}"
     )]
+    // The message of an `ed25519_zebra::Error`, which only builds with the `sprout` feature
+    // have.
     #[cfg_attr(any(test, feature = "proptest-impl"), proptest(skip))]
-    Ed25519(#[from] zakura_chain::primitives::ed25519::Error),
+    Ed25519(String),
 
     #[error("Sapling bindingSig MUST represent a valid signature under the transaction binding validating key bvk of SigHash: {0}")]
     #[cfg_attr(any(test, feature = "proptest-impl"), proptest(skip))]
@@ -368,8 +415,9 @@ impl From<BoxError> for TransactionError {
             Err(e) => err = e,
         }
 
-        match err.downcast::<zakura_chain::primitives::ed25519::Error>() {
-            Ok(e) => return TransactionError::Ed25519(*e),
+        #[cfg(feature = "sprout")]
+        match err.downcast::<ed25519_zebra::Error>() {
+            Ok(e) => return TransactionError::Ed25519(e.to_string()),
             Err(e) => err = e,
         }
         match err.downcast::<zakura_chain::primitives::redjubjub::Error>() {
@@ -422,6 +470,22 @@ impl TransactionError {
             Self::CoinbaseHasOrchardShieldedData => {
                 consensus("transaction.coinbase_has_orchard_shielded_data")
             }
+            Self::CoinbaseHasTransparentInput => {
+                consensus("transaction.coinbase_has_transparent_input")
+            }
+            Self::V7BundleNotActive(_) => consensus("transaction.v7_bundle_not_active"),
+            Self::V7DeltaWithoutBundle(_) => consensus("transaction.v7_delta_without_bundle"),
+            Self::V7UnbalancedValuePoolDeltas => {
+                consensus("transaction.v7_unbalanced_value_pool_deltas")
+            }
+            Self::V7FeeAddsValue => consensus("transaction.v7_fee_adds_value"),
+            Self::V7CoinbaseFeeRemovesValue => {
+                consensus("transaction.v7_coinbase_fee_removes_value")
+            }
+            Self::V7RuleViolated(_) => consensus("transaction.v7_rule_violated"),
+            Self::V7TransparentDeltaMismatch => {
+                consensus("transaction.v7_transparent_delta_mismatch")
+            }
             Self::CoinbaseOutputsNotDecryptable => {
                 consensus("transaction.coinbase_outputs_not_decryptable")
             }
@@ -430,6 +494,9 @@ impl TransactionError {
             }
             Self::NonCoinbaseHasCoinbaseInput => {
                 consensus("transaction.non_coinbase_has_coinbase_input")
+            }
+            Self::NonCoinbaseHasNullPrevout => {
+                consensus("transaction.non_coinbase_has_null_prevout")
             }
             Self::NotCoinbase => consensus("transaction.not_coinbase"),
             Self::LockedUntilAfterBlockHeight(_) => {
@@ -460,10 +527,19 @@ impl TransactionError {
             Self::SmallOrder => consensus("transaction.small_order"),
             Self::Groth16(_) => consensus("transaction.groth16"),
             Self::MalformedGroth16(_) => consensus("transaction.malformed_groth16"),
+            // Retryable so a build without Sprout stalls on a valid pre-NU7 JoinSplit
+            // block instead of durably recording that block as invalid.
+            Self::SproutVerifierNotBuilt => {
+                BodyVerificationClass::Retryable(TransientBodyFailureKind::VerifierUnavailable)
+            }
             Self::Ed25519(_) => consensus("transaction.ed25519"),
             Self::RedJubjub(_) => consensus("transaction.redjubjub"),
             Self::RedPallas(_) => consensus("transaction.redpallas"),
-            Self::InternalDowncastError(_) | Self::StateUnavailable(_) => {
+            // Missing v7 shielded digests mean this node broke an invariant, not that the
+            // block is invalid, so they must not mark the block invalid permanently.
+            Self::InternalDowncastError(_)
+            | Self::StateUnavailable(_)
+            | Self::V7ShieldedSighashesUnavailable => {
                 BodyVerificationClass::Retryable(TransientBodyFailureKind::VerifierUnavailable)
             }
             Self::BothVPubsNonZero => consensus("transaction.both_vpubs_nonzero"),
@@ -552,9 +628,18 @@ impl TransactionError {
             | CoinbaseHasEnableSpendsOrchard
             | CoinbaseHasEnableSpendsIronwood
             | CoinbaseHasOrchardShieldedData
+            | CoinbaseHasTransparentInput
+            | V7BundleNotActive(_)
+            | V7DeltaWithoutBundle(_)
+            | V7UnbalancedValuePoolDeltas
+            | V7FeeAddsValue
+            | V7CoinbaseFeeRemovesValue
+            | V7RuleViolated(_)
+            | V7TransparentDeltaMismatch
             | CoinbaseOutputsNotDecryptable
             | CoinbaseInMempool
             | NonCoinbaseHasCoinbaseInput
+            | NonCoinbaseHasNullPrevout
             | CoinbaseExpiryBlockHeight { .. }
             | IncorrectFee
             | Subsidy(_)
@@ -624,12 +709,14 @@ mod tests {
             TransactionError::Script(zakura_script::Error::ScriptInvalid)
         );
 
-        let ed25519_error: BoxError =
-            Box::new(zakura_chain::primitives::ed25519::Error::InvalidSignature);
-        assert_eq!(
-            TransactionError::from(ed25519_error),
-            TransactionError::Ed25519(zakura_chain::primitives::ed25519::Error::InvalidSignature)
-        );
+        #[cfg(feature = "sprout")]
+        {
+            let ed25519_error: BoxError = Box::new(ed25519_zebra::Error::InvalidSignature);
+            assert_eq!(
+                TransactionError::from(ed25519_error),
+                TransactionError::Ed25519(ed25519_zebra::Error::InvalidSignature.to_string())
+            );
+        }
 
         let redjubjub_error: BoxError =
             Box::new(zakura_chain::primitives::redjubjub::Error::InvalidSignature);
@@ -654,7 +741,7 @@ mod tests {
             TransactionError::Script(zakura_script::Error::ScriptInvalid),
             TransactionError::SaplingVerificationFailed,
             TransactionError::Halo2VerificationFailed,
-            TransactionError::Ed25519(zakura_chain::primitives::ed25519::Error::InvalidSignature),
+            TransactionError::Ed25519("invalid signature".to_owned()),
             TransactionError::RedJubjub(
                 zakura_chain::primitives::redjubjub::Error::InvalidSignature,
             ),

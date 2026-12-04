@@ -148,16 +148,30 @@ test_harness!(
     "test/spinner",
     |sim| {
         sim.scheduler().spawn_root("spinner", async {
-            // Nothing ever stores, and every load is a point, so cleanup
-            // gets stuck and shutdown abandons the run.
-            let flag = AtomicU64::new(0);
-            while flag.load(SeqCst) == 0 {}
+            // It waits for good, so the run ends dry, and spins once
+            // shutdown drops it.
+            let _spin = SpinOnDrop;
+            std::future::pending::<()>().await;
         });
     },
     Vec::new()
 );
 
 static SPINNER: HarnessEntry = entry::<Spinner>();
+
+/// Spins once dropped. Nothing ever stores, and every load is a point, so
+/// the shutdown that drops it gets stuck, and abandons the run. A task that
+/// spun live would instead keep its drain from running dry, which fails the
+/// run as `DrainBound`.
+struct SpinOnDrop;
+
+impl Drop for SpinOnDrop {
+    /// Spins on a value no one sets.
+    fn drop(&mut self) {
+        let flag = AtomicU64::new(0);
+        while flag.load(SeqCst) == 0 {}
+    }
+}
 
 /// `input`'s scenario prefix, zero-padded, as `run_bytes` draws it.
 fn prefix(entry: &HarnessEntry, input: &[u8]) -> Vec<u8> {
@@ -316,6 +330,7 @@ fn synthetic(
             }),
             drain: None,
             harness,
+            rest: None,
         },
         properties,
         cleanup: CleanupReport {
@@ -416,6 +431,21 @@ fn classify_table() {
             vec![(KNOWN.to_owned(), Bucket::Known)],
         ),
         (
+            // The step loop ends a run at its own livelock violation whatever
+            // the property's status, as `ZAKURA_SIM_KNOWN` can make it.
+            "Known property ended the run",
+            run_of(Ok(synthetic(
+                Outcome::Violation,
+                Some(KNOWN),
+                None,
+                vec![],
+                0,
+            ))),
+            ExploreOutcome::Clean,
+            None,
+            vec![(KNOWN.to_owned(), Bucket::Known)],
+        ),
+        (
             "Draft property violated",
             run_of(Ok(synthetic(idle, None, None, vec![violated(DRAFT)], 0))),
             ExploreOutcome::Clean,
@@ -504,6 +534,11 @@ impl Checker for ViolatesAtEnd {
             },
         )]
     }
+
+    /// Nothing: it keeps no obligations.
+    fn unfinished(&self) -> zakura_sim::Unfinished {
+        zakura_sim::Unfinished::default()
+    }
 }
 
 #[test]
@@ -579,13 +614,9 @@ fn a_harness_failure_keeps_its_active_violation() {
 }
 
 #[test]
-fn committed_input_records_and_classifies() {
+fn built_input_records_and_classifies() {
     let discovery = harness::find("discovery/wait-complete").unwrap();
-    let input = std::fs::read(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/discovery-wait-complete.bin"
-    ))
-    .unwrap();
+    let input = support::discovery_inputs::wait_complete_input();
     let mut sink = MemorySink::default();
     let recorded = (discovery.run_bytes)(&input, &mut sink, None);
     assert_eq!(
@@ -609,9 +640,13 @@ fn committed_input_records_and_classifies() {
     assert_eq!(fast.report().unwrap().properties, report.properties);
 }
 
-#[test]
-fn a_violation_only_an_extra_checker_reports_keeps_its_scenario() {
-    let mut extra = zakura_sim::check::after_step(|cx: &StepCtx<'_>| {
+/// A checker whose step finds `test/extra` violated and whose end reports
+/// nothing, so only `end.violation` names the property. A closure checker
+/// can't stand in, since it reports every property its step found violated.
+struct ViolatesUnreported;
+
+impl Checker for ViolatesUnreported {
+    fn after_step(&mut self, cx: &StepCtx<'_>) -> Option<Violation> {
         Some(Violation {
             property: "test/extra".to_owned(),
             step: cx.step,
@@ -619,7 +654,22 @@ fn a_violation_only_an_extra_checker_reports_keeps_its_scenario() {
             expected: "nothing".to_owned(),
             actual: "a step".to_owned(),
         })
-    });
+    }
+
+    /// Nothing, so no report names the step's finding.
+    fn at_end(&mut self, _: &RunEnd, _: &ObservationLog) -> Vec<PropertyReport> {
+        Vec::new()
+    }
+
+    /// Nothing: it keeps no obligations.
+    fn unfinished(&self) -> zakura_sim::Unfinished {
+        zakura_sim::Unfinished::default()
+    }
+}
+
+#[test]
+fn a_violation_only_an_extra_checker_reports_keeps_its_scenario() {
+    let mut extra = ViolatesUnreported;
     let run = (PENDING.run_bytes)(&[], &mut NullSink, Some(&mut extra));
     let report = run.report().expect("the harness ran the scenario");
     assert_eq!(
@@ -677,4 +727,29 @@ fn a_panicking_job_retires_the_worker_and_resumes() {
     assert_eq!(worker.retired(), 1);
     let outcome = worker.explore(&PENDING, &[], |_, _, classified| classified.outcome.clone());
     assert_eq!(outcome, ExploreOutcome::Clean);
+}
+
+/// A steered run that a harness failure ends still returns the Plan bytes
+/// its steer recorded, not the input it started from, so a PCT search saves
+/// a reproducer of the run that failed.
+#[test]
+fn a_steered_harness_failure_keeps_its_recorded_bytes() {
+    let input = [7u8; 8];
+    let (run, replay) = zakura_sim::explore::run_steered_bytes::<Colon>(
+        &input,
+        &mut NullSink,
+        zakura_sim::explore::pct::Pct::for_input(&input),
+    );
+    assert!(
+        matches!(
+            &run.result,
+            Err(HarnessError::Run {
+                failure: HarnessFailure::TaskNameHasColon { .. },
+                ..
+            })
+        ),
+        "{:?}",
+        run.result
+    );
+    assert_ne!(replay, input, "the replay is the steer's recording");
 }

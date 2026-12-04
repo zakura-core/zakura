@@ -8,7 +8,7 @@ use tower::{buffer::Buffer, service_fn, util::BoxService, Service, ServiceExt};
 
 use zakura_chain::{amount::NegativeAllowed, ironwood};
 use zakura_chain::{
-    amount::{DeferredPoolBalanceChange, MAX_MONEY},
+    amount::MAX_MONEY,
     block::{
         tests::generate::{
             large_multi_transaction_block, large_single_transaction_block_many_inputs,
@@ -36,7 +36,9 @@ use crate::{block::check::subsidy_is_valid, transaction};
 
 use super::*;
 
+mod mined_duplicates;
 mod nsm_fees;
+mod v7_coinbase;
 
 fn prepared_test_verifier(
     network: &Network,
@@ -2181,7 +2183,7 @@ fn local_genesis_nu6_3_activation_has_satisfiable_lockbox_rule() -> Result<(), R
     assert!(!expected_block_subsidy.is_zero());
     assert_eq!(
         subsidy_is_valid(&block, &network, expected_block_subsidy)?,
-        DeferredPoolBalanceChange::zero()
+        check::LockboxFlows::default()
     );
 
     Ok(())
@@ -2397,7 +2399,7 @@ fn miner_fees_validation_for_network(network: Network) -> Result<(), Report> {
                     Some(activation_height) if height >= activation_height => {
                         subsidy_is_valid(&block, &network, expected_block_subsidy)?
                     }
-                    _other => DeferredPoolBalanceChange::zero(),
+                    _other => check::LockboxFlows::default(),
                 };
 
             assert!(check::miner_fees_are_valid(
@@ -2429,7 +2431,7 @@ fn miner_fees_validation_failure() -> Result<(), Report> {
         Some(activation_height) if height >= activation_height => {
             subsidy_is_valid(&block, &network, expected_block_subsidy)?
         }
-        _other => DeferredPoolBalanceChange::zero(),
+        _other => check::LockboxFlows::default(),
     };
 
     assert_eq!(
@@ -2694,7 +2696,7 @@ fn miner_fees_validation_includes_ironwood_balance() {
             height,
             Amount::zero(),
             output_value,
-            DeferredPoolBalanceChange::zero(),
+            check::LockboxFlows::default(),
             &network,
         ),
         Err(BlockError::Transaction(TransactionError::Subsidy(
@@ -2708,7 +2710,7 @@ fn miner_fees_validation_includes_ironwood_balance() {
             height,
             Amount::zero(),
             Amount::try_from(9).expect("valid test amount"),
-            DeferredPoolBalanceChange::zero(),
+            check::LockboxFlows::default(),
             &network,
         ),
         Ok(())
@@ -2985,15 +2987,6 @@ fn block_error_misbehavior_scores() {
     );
 }
 
-#[test]
-fn verify_block_error_misbehavior_scores() {
-    let dup_err = zakura_state::CommitBlockError::Duplicate {
-        hash_or_height: None,
-        location: zakura_state::KnownBlock::BestChain,
-    };
-    assert_eq!(VerifyBlockError::Commit(dup_err).misbehavior_score(), 0);
-}
-
 /// Duplicate block errors must stay classified as duplicate requests after the
 /// state wraps them, so they don't restart the syncer or turn `submitblock`
 /// duplicates into rejections.
@@ -3054,14 +3047,14 @@ fn state_commit_context_errors_keep_misbehavior_scores() {
 /// A balance that pays a nonzero ZIP 234 bonus.
 const ZIP234_TEST_DEFICIT: i64 = 400_000_000;
 
-/// Restates the fixed NU7 ceiling payout independently of `block_subsidy`.
+/// Restates the default-interval NU7 ceiling payout independently of `block_subsidy`.
 fn zip234_bonus(balance: i64) -> i64 {
     let bonus = (i128::from(balance) * 1_375 + 9_999_999_999) / 10_000_000_000;
 
     i64::try_from(bonus).expect("the bonus fits in i64")
 }
 
-/// The fixed NU7 ceiling payout for [`ZIP234_TEST_DEFICIT`].
+/// The default-interval NU7 ceiling payout for [`ZIP234_TEST_DEFICIT`].
 fn zip234_test_bonus() -> i64 {
     zip234_bonus(ZIP234_TEST_DEFICIT)
 }
@@ -3097,16 +3090,33 @@ fn zip234_parent_pools(
 /// the parent's chain value pools.
 #[tokio::test]
 async fn zip234_block_verification_checks_the_reissuance_bonus() {
+    check_zip234_block_verification(zip234_test_network(Height(3)), 1_375).await;
+}
+
+#[tokio::test]
+async fn zip234_custom_interval_block_verification() {
+    let network = zip234_test_network_builder()
+        .with_halving_interval(144)
+        .unwrap()
+        .with_test_nsm_reissuance_height(Height(3))
+        .to_network()
+        .unwrap();
+    check_zip234_block_verification(network, 8_022_777).await;
+}
+
+async fn check_zip234_block_verification(network: Network, numerator: i128) {
     use zakura_chain::{block_info::BlockInfo, parameters::subsidy::halving_block_subsidy};
 
     let _init_guard = zakura_test::init();
 
     let start = Height(3);
-    let network = zip234_test_network(start);
+    let bonus = |balance: i64| {
+        i64::try_from((i128::from(balance) * numerator + 9_999_999_999) / 10_000_000_000).unwrap()
+    };
     let parent = start.previous().expect("the start is above genesis");
     let halving_subsidy = halving_block_subsidy(start, &network).expect("valid halving subsidy");
     let with_bonus = (halving_subsidy
-        + Amount::try_from(zip234_test_bonus()).expect("valid bonus"))
+        + Amount::try_from(bonus(ZIP234_TEST_DEFICIT)).expect("valid bonus"))
     .expect("valid subsidy");
 
     let verify =
@@ -3148,11 +3158,10 @@ async fn zip234_block_verification_checks_the_reissuance_bonus() {
         };
 
     // Exercise zero, single-zatoshi rounding, a rounding boundary, and a larger deficit.
-    let numerator = 1_375i128;
     // The largest deficit that still rounds up to a one-zatoshi bonus.
     let boundary = i64::try_from(10_000_000_000 / numerator).expect("the boundary fits in i64");
     for deficit in [0i64, 1, 2, boundary, boundary + 1, ZIP234_TEST_DEFICIT] {
-        let bonus = zip234_bonus(deficit);
+        let bonus = bonus(deficit);
         let allowed = (halving_subsidy + Amount::try_from(bonus).unwrap()).unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(10), verify(deficit, allowed))
             .await
@@ -3174,6 +3183,18 @@ async fn zip234_block_verification_checks_the_reissuance_bonus() {
             ),
             "deficit {deficit}: {result:?}"
         );
+    }
+
+    if numerator != 1_375 {
+        let old_claim = (halving_subsidy + Amount::try_from(zip234_test_bonus()).unwrap()).unwrap();
+        assert!(matches!(
+            verify(ZIP234_TEST_DEFICIT, old_claim).await,
+            Err(VerifyBlockError::Block {
+                source: BlockError::Transaction(TransactionError::Subsidy(
+                    SubsidyError::InvalidMinerFees
+                )),
+            }),
+        ));
     }
 
     // The coinbase claims the halving subsidy plus the reissuance bonus.
@@ -4302,4 +4323,278 @@ async fn duplicate_receipt_keeps_first_priority_through_real_state_deduplication
     })
     .await
     .expect("duplicate receipt regression must finish");
+}
+
+/// Two equal-work blocks on genesis, and a verifier over real state that ranks them by the
+/// claims in `claims`.
+struct EqualWorkTips {
+    a: Arc<Block>,
+    b: Arc<Block>,
+    tip: zs::LatestChainTip,
+    claims: AnnouncementClaims,
+    /// Transaction verifications, one per transaction of each block that is verified.
+    transaction_calls: Arc<std::sync::atomic::AtomicUsize>,
+    verifier: SemanticBlockVerifier<
+        crate::transaction::TestStateService,
+        tower::util::BoxCloneService<tx::Request, tx::Response, BoxError>,
+    >,
+}
+
+impl EqualWorkTips {
+    async fn new() -> Self {
+        let network = librustzcash_conversion_test_network(NetworkUpgrade::Nu5);
+        let zakura_state::InitializedState {
+            state,
+            read_state,
+            latest_chain_tip: tip,
+            ..
+        } = zs::init_test_services(&network).await;
+        let genesis: Arc<Block> = zakura_test::vectors::BLOCK_MAINNET_GENESIS_BYTES
+            .zcash_deserialize_into()
+            .unwrap();
+        state
+            .clone()
+            .oneshot(zs::Request::CommitCheckpointVerifiedBlock(
+                genesis.clone().into(),
+            ))
+            .await
+            .unwrap();
+        let mut a = nu5_prepared_test_block(&network, None);
+        let commitment = block::ChainHistoryBlockTxAuthCommitmentHash::from_commitments(
+            &block::CHAIN_HISTORY_ACTIVATION_RESERVED.into(),
+            &a.auth_data_root(),
+        );
+        let header = Arc::make_mut(&mut a.header);
+        header.previous_block_hash = genesis.hash();
+        header.time = genesis.header.time + chrono::Duration::seconds(150);
+        header.commitment_bytes = <[u8; 32]>::from(commitment).into();
+        let a = Arc::new(a);
+        let mut b = a.as_ref().clone();
+        Arc::make_mut(&mut b.header).nonce.0[0] ^= 1;
+        let b = Arc::new(b);
+        let transaction_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let transaction = service_fn({
+            let transaction_calls = transaction_calls.clone();
+            move |request| {
+                transaction_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                async move { Ok::<_, BoxError>(accept_block_transaction(request)) }
+            }
+        });
+        let claims = AnnouncementClaims::default();
+        let verifier = SemanticBlockVerifier::new(
+            &network,
+            crate::transaction::boxed_state(state),
+            crate::transaction::boxed_transaction_verifier(transaction),
+        )
+        .with_announcement_claims(claims.clone(), read_state.subscribe_non_finalized_state());
+
+        Self {
+            a,
+            b,
+            tip,
+            claims,
+            transaction_calls,
+            verifier,
+        }
+    }
+
+    /// Claims `block` the way header sync does when it applies the block's header on genesis.
+    fn admit_header(&self, block: &Block) {
+        let height = block
+            .coinbase_height()
+            .expect("the test blocks have a coinbase height");
+        self.claims
+            .begin([(block.hash(), height)], block::Height(0))
+            .commit();
+    }
+
+    fn tip_hash(&self) -> Option<block::Hash> {
+        use zakura_chain::chain_tip::ChainTip;
+
+        self.tip.best_tip_hash()
+    }
+}
+
+/// Legacy gossip, native block sync and BPv1 can deliver the same block at once. Only the first
+/// delivery verifies it. The others wait for it and report a duplicate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlapping_deliveries_of_one_body_verify_it_once() {
+    use std::sync::atomic::Ordering;
+
+    let _init_guard = zakura_test::init();
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let mut tips = EqualWorkTips::new().await;
+        let a = tips.a.clone();
+        let deliveries: Vec<_> = (0..3)
+            .map(|_| tips.verifier.call(Request::Commit(a.clone().into())))
+            .collect();
+        let results = futures::future::join_all(deliveries).await;
+
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert!(results
+            .iter()
+            .filter_map(|result| result.as_ref().err())
+            .all(VerifyBlockError::is_duplicate_request));
+        assert_eq!(tips.tip_hash(), Some(a.hash()));
+        assert_eq!(
+            tips.transaction_calls.load(Ordering::Relaxed),
+            a.transactions.len(),
+            "the block's transactions are verified once",
+        );
+    })
+    .await
+    .expect("overlapping deliveries must finish");
+}
+
+/// Deliveries of different bodies under one hash do not wait for each other, so an invalid body
+/// cannot delay the valid one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_different_body_under_the_same_hash_does_not_wait() {
+    let _init_guard = zakura_test::init();
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let tips = EqualWorkTips::new().await;
+        let a = tips.a.clone();
+        let registry = tips.verifier.receipt_orders.clone();
+        let mut variant = a.as_ref().clone();
+        let coinbase = Arc::make_mut(&mut variant.transactions[0]);
+        let zakura_chain::transparent::Input::Coinbase { data, .. } = &mut coinbase.inputs_mut()[0]
+        else {
+            panic!("the fixture starts with a coinbase input");
+        };
+        data.push(1);
+        let variant: BlockHandle = Arc::new(variant).into();
+        let first = registry.register(a.hash(), &a.clone().into());
+        let same = registry.register(a.hash(), &a.clone().into());
+        let other = registry.register(a.hash(), &variant);
+
+        let _held = first.verification_turn().await;
+        assert!(
+            futures::FutureExt::now_or_never(other.verification_turn()).is_some(),
+            "a different body verifies at once",
+        );
+        assert!(
+            futures::FutureExt::now_or_never(same.verification_turn()).is_none(),
+            "an equal body waits for the delivery that is verifying",
+        );
+    })
+    .await
+    .expect("the turn test must finish");
+}
+
+/// A relay can push this node's solved block back while its own submission is in flight. The
+/// submission must not wait for that copy, or it would lose its prepared fast path and return a
+/// duplicate that never publishes the block over BPv1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mined_submission_does_not_wait_for_a_network_delivery() {
+    let _init_guard = zakura_test::init();
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let mut tips = EqualWorkTips::new().await;
+        let a = tips.a.clone();
+        let network_copy = tips
+            .verifier
+            .receipt_orders
+            .register(a.hash(), &a.clone().into());
+        let _verifying = network_copy.verification_turn().await;
+
+        let mined = tips.verifier.call(Request::CommitMined {
+            size: a.zcash_serialized_size(),
+            block: a.clone().into(),
+            admission: zs::BlockAdmission::pending(),
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), mined)
+            .await
+            .expect("the mined submission runs while a network copy holds the turn")
+            .unwrap();
+        assert_eq!(tips.tip_hash(), Some(a.hash()));
+    })
+    .await
+    .expect("the mined turn test must finish");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_block_whose_header_came_first_wins_the_tie_when_its_body_follows_in_time() {
+    let _init_guard = zakura_test::init();
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let mut tips = EqualWorkTips::new().await;
+        let (a, b) = (tips.a.clone(), tips.b.clone());
+
+        // A's header is admitted first, but B's body reaches the verifier before A's does.
+        tips.admit_header(&a);
+        let b_commit = tips.verifier.call(Request::Commit(b.clone().into()));
+        let a_commit = tips.verifier.call(Request::Commit(a.clone().into()));
+
+        b_commit.await.unwrap();
+        assert_eq!(tips.tip_hash(), Some(b.hash()));
+        a_commit.await.unwrap();
+        assert_eq!(tips.tip_hash(), Some(a.hash()));
+    })
+    .await
+    .expect("announcement priority test must finish");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mined_block_keeps_the_tip_from_a_rival_whose_header_came_first() {
+    let _init_guard = zakura_test::init();
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let mut tips = EqualWorkTips::new().await;
+        let (a, b) = (tips.a.clone(), tips.b.clone());
+
+        // A rival's header is admitted, then this node mines B before A's body arrives.
+        tips.admit_header(&a);
+        let b_commit = tips.verifier.call(Request::CommitMined {
+            size: b.zcash_serialized_size(),
+            block: b.clone().into(),
+            admission: zs::BlockAdmission::pending(),
+        });
+        let a_commit = tips.verifier.call(Request::Commit(a.clone().into()));
+
+        b_commit.await.unwrap();
+        assert_eq!(tips.tip_hash(), Some(b.hash()));
+        a_commit.await.unwrap();
+        assert_eq!(
+            tips.tip_hash(),
+            Some(b.hash()),
+            "a node does not abandon the block it mined",
+        );
+    })
+    .await
+    .expect("mined block priority test must finish");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_invalid_mined_block_leaves_a_rival_claim_in_force() {
+    let _init_guard = zakura_test::init();
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let mut tips = EqualWorkTips::new().await;
+        let (a, b) = (tips.a.clone(), tips.b.clone());
+
+        // A submitted block at A's height is rejected, because its parent is unknown.
+        tips.admit_header(&a);
+        let mut orphan = b.as_ref().clone();
+        Arc::make_mut(&mut orphan.header).previous_block_hash = block::Hash([0xff; 32]);
+        let rejected = tips
+            .verifier
+            .call(Request::CommitMined {
+                size: orphan.zcash_serialized_size(),
+                block: Arc::new(orphan).into(),
+                admission: zs::BlockAdmission::pending(),
+            })
+            .await;
+        assert!(matches!(
+            rejected,
+            Err(VerifyBlockError::Commit(
+                zs::CommitBlockError::MissingMinedParent
+            ))
+        ));
+
+        // The rejected block no longer outranks A, so A still wins the tie against B.
+        let b_commit = tips.verifier.call(Request::Commit(b.clone().into()));
+        let a_commit = tips.verifier.call(Request::Commit(a.clone().into()));
+        b_commit.await.unwrap();
+        assert_eq!(tips.tip_hash(), Some(b.hash()));
+        a_commit.await.unwrap();
+        assert_eq!(tips.tip_hash(), Some(a.hash()));
+    })
+    .await
+    .expect("invalid mined block test must finish");
 }

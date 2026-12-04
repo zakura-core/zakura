@@ -25,6 +25,10 @@ use std::{
 use itertools::Itertools;
 
 use rocksdb::{ColumnFamilyDescriptor, ErrorKind, Options, ReadOptions};
+
+/// The readahead of [`DiskDb::raw_sequential_scan_cf`], large enough that a
+/// scan of cold data reads at disk throughput rather than disk latency.
+const SEQUENTIAL_SCAN_READAHEAD_BYTES: usize = 4 * 1024 * 1024;
 use semver::Version;
 use zakura_chain::{
     block::Height, parameters::Network, primitives::byte_array::increment_big_endian,
@@ -135,6 +139,10 @@ pub struct DiskDb {
     /// A boolean flag indicating whether the db format change task has finished
     /// applying any format changes that may have been required.
     finished_format_upgrades: Arc<AtomicBool>,
+
+    /// Set by the first instance that runs the shutdown format check.
+    /// Every instance that shuts down the shared database would otherwise run it.
+    shutdown_format_check_claimed: Arc<AtomicBool>,
 
     // Owned State
     //
@@ -511,17 +519,8 @@ impl ReadDisk for DiskDb {
         K: IntoDisk,
         V: FromDisk,
     {
-        let key_bytes = key.as_bytes();
-
-        // We use `get_pinned_cf` to avoid taking ownership of the serialized
-        // value, because we're going to deserialize it anyways, which avoids an
-        // extra copy
-        let value_bytes = self
-            .db
-            .get_pinned_cf(cf, key_bytes)
-            .expect("unexpected database failure");
-
-        value_bytes.map(V::from_bytes)
+        self.zs_try_get(cf, key)
+            .expect("unexpected database failure")
     }
 
     fn zs_contains<C, K>(&self, cf: &C, key: &K) -> bool
@@ -529,14 +528,8 @@ impl ReadDisk for DiskDb {
         C: rocksdb::AsColumnFamilyRef,
         K: IntoDisk,
     {
-        let key_bytes = key.as_bytes();
-
-        // We use `get_pinned_cf` to avoid taking ownership of the serialized
-        // value, because we don't use the value at all. This avoids an extra copy.
-        self.db
-            .get_pinned_cf(cf, key_bytes)
+        self.zs_try_contains(cf, key)
             .expect("unexpected database failure")
-            .is_some()
     }
 
     fn zs_first_key_value<C, K, V>(&self, cf: &C) -> Option<(K, V)>
@@ -833,10 +826,32 @@ impl DiskDb {
             .store(true, atomic::Ordering::SeqCst);
     }
 
+    /// Returns true for the first caller across all clones of this database, and false after.
+    ///
+    /// The shutdown format check calls this so that it runs once per database, not once per
+    /// instance that shuts the database down.
+    pub(crate) fn claim_shutdown_format_check(&self) -> bool {
+        !self
+            .shutdown_format_check_claimed
+            .swap(true, atomic::Ordering::SeqCst)
+    }
+
     /// Returns true if the `finished_format_upgrades` flag has been set to true to
     /// indicate that Zebra has finished applying any required db format upgrades.
     pub fn finished_format_upgrades(&self) -> bool {
         self.finished_format_upgrades.load(atomic::Ordering::SeqCst)
+    }
+
+    /// Syncs the write-ahead log, so every batch written so far survives a power
+    /// cut. [`DiskDb::write`] doesn't sync, so call this before deleting files that
+    /// only those batches stop referencing.
+    pub(crate) fn sync_wal(&self) -> Result<(), rocksdb::Error> {
+        self.db.flush_wal(true)
+    }
+
+    /// Returns `true` if this is a read-only secondary instance.
+    pub(crate) fn is_read_only_secondary(&self) -> bool {
+        self.mode.is_read_only()
     }
 
     /// When called with a secondary DB instance, tries to catch up with the primary DB instance
@@ -863,6 +878,53 @@ impl DiskDb {
         );
     }
 
+    /// Returns the value for `key` in `cf` like [`ReadDisk::zs_get`], but returns
+    /// a database error instead of panicking.
+    pub(crate) fn zs_try_get<C, K, V>(&self, cf: &C, key: &K) -> Result<Option<V>, rocksdb::Error>
+    where
+        C: rocksdb::AsColumnFamilyRef,
+        K: IntoDisk,
+        V: FromDisk,
+    {
+        // `get_pinned_cf` avoids copying the value before it is deserialized.
+        Ok(self
+            .db
+            .get_pinned_cf(cf, key.as_bytes())?
+            .map(V::from_bytes))
+    }
+
+    /// Returns `true` if `cf` contains `key`, like [`ReadDisk::zs_contains`], but
+    /// returns a database error instead of panicking.
+    pub(crate) fn zs_try_contains<C, K>(&self, cf: &C, key: &K) -> Result<bool, rocksdb::Error>
+    where
+        C: rocksdb::AsColumnFamilyRef,
+        K: IntoDisk,
+    {
+        // `get_pinned_cf` avoids copying a value that is never used.
+        Ok(self.db.get_pinned_cf(cf, key.as_bytes())?.is_some())
+    }
+
+    /// Returns a forward iterator over the items in `cf` in `range`, like
+    /// [`Self::zs_forward_range_iter_with_read_ahead`] when `read_ahead_bytes` is
+    /// set, that yields a database error instead of panicking. The iterator ends
+    /// after its first error.
+    ///
+    /// Holding this iterator open might delay block commit transactions.
+    pub(crate) fn zs_try_forward_range_iter<C, K, V, R>(
+        &self,
+        cf: &C,
+        range: R,
+        read_ahead_bytes: Option<usize>,
+    ) -> impl Iterator<Item = Result<(K, V), rocksdb::Error>> + '_
+    where
+        C: rocksdb::AsColumnFamilyRef,
+        K: IntoDisk + FromDisk,
+        V: FromDisk,
+        R: RangeBounds<K>,
+    {
+        self.zs_try_range_iter_with_direction(cf, range, false, read_ahead_bytes)
+    }
+
     /// Returns a forward iterator over the items in `cf` in `range`.
     ///
     /// Holding this iterator open might delay block commit transactions.
@@ -877,7 +939,30 @@ impl DiskDb {
         V: FromDisk,
         R: RangeBounds<K>,
     {
-        self.zs_range_iter_with_direction(cf, range, false)
+        self.zs_range_iter_with_direction(cf, range, false, None)
+    }
+
+    /// Returns a forward iterator over the items in `cf` in `range`, like
+    /// [`Self::zs_forward_range_iter`], that fetches up to `read_ahead_bytes` of the range
+    /// from disk at a time instead of one small block per read.
+    ///
+    /// Use this for a scan that reads a whole bounded range of large values. RocksDB does
+    /// not read past the end of `range`, so a short range costs no extra disk reads.
+    ///
+    /// Holding this iterator open might delay block commit transactions.
+    pub fn zs_forward_range_iter_with_read_ahead<C, K, V, R>(
+        &self,
+        cf: &C,
+        range: R,
+        read_ahead_bytes: usize,
+    ) -> impl Iterator<Item = (K, V)> + '_
+    where
+        C: rocksdb::AsColumnFamilyRef,
+        K: IntoDisk + FromDisk,
+        V: FromDisk,
+        R: RangeBounds<K>,
+    {
+        self.zs_range_iter_with_direction(cf, range, false, Some(read_ahead_bytes))
     }
 
     /// Returns a reverse iterator over the items in `cf` in `range`.
@@ -894,7 +979,7 @@ impl DiskDb {
         V: FromDisk,
         R: RangeBounds<K>,
     {
-        self.zs_range_iter_with_direction(cf, range, true)
+        self.zs_range_iter_with_direction(cf, range, true, None)
     }
 
     /// Returns an iterator over the items in `cf` in `range`.
@@ -902,13 +987,38 @@ impl DiskDb {
     /// RocksDB iterators are ordered by increasing key bytes by default.
     /// Otherwise, if `reverse` is `true`, the iterator is ordered by decreasing key bytes.
     ///
+    /// With `read_ahead_bytes`, the scan fetches that much of the range from disk at a time.
+    /// Without it, RocksDB starts with single blocks and reads ahead only after two
+    /// sequential reads.
+    ///
     /// Holding this iterator open might delay block commit transactions.
     fn zs_range_iter_with_direction<C, K, V, R>(
         &self,
         cf: &C,
         range: R,
         reverse: bool,
+        read_ahead_bytes: Option<usize>,
     ) -> impl Iterator<Item = (K, V)> + '_
+    where
+        C: rocksdb::AsColumnFamilyRef,
+        K: IntoDisk + FromDisk,
+        V: FromDisk,
+        R: RangeBounds<K>,
+    {
+        self.zs_try_range_iter_with_direction(cf, range, reverse, read_ahead_bytes)
+            .map(|result| result.expect("unexpected database failure"))
+    }
+
+    /// Returns an iterator over the items in `cf` in `range`, like
+    /// [`Self::zs_range_iter_with_direction`], that yields a database error
+    /// instead of panicking. The iterator ends after its first error.
+    fn zs_try_range_iter_with_direction<C, K, V, R>(
+        &self,
+        cf: &C,
+        range: R,
+        reverse: bool,
+        read_ahead_bytes: Option<usize>,
+    ) -> impl Iterator<Item = Result<(K, V), rocksdb::Error>> + '_
     where
         C: rocksdb::AsColumnFamilyRef,
         K: IntoDisk + FromDisk,
@@ -932,24 +1042,33 @@ impl DiskDb {
         let range = (start_bound, end_bound);
 
         let mode = Self::zs_iter_mode(&range, reverse);
-        let opts = Self::zs_iter_opts(&range);
+        let mut opts = Self::zs_iter_opts(&range);
+        if let Some(read_ahead_bytes) = read_ahead_bytes {
+            opts.set_readahead_size(read_ahead_bytes);
+        }
 
         // Reading multiple items from iterators has caused database hangs,
         // in previous RocksDB versions
         self.db
             .iterator_cf_opt(cf, opts, mode)
-            .map(|result| result.expect("unexpected database failure"))
-            .map(|(key, value)| (key.to_vec(), value))
+            .map(|result| result.map(|(key, value)| (key.to_vec(), value)))
             // Skip excluded "from" bound and empty ranges. The `mode` already skips keys
             // strictly before the "from" bound.
             .skip_while({
                 let range = range.clone();
-                move |(key, _value)| !range.contains(key)
+                move |result| {
+                    result
+                        .as_ref()
+                        .is_ok_and(|(key, _value)| !range.contains(key))
+                }
             })
             // Take until the excluded "to" bound is reached,
-            // or we're after the included "to" bound.
-            .take_while(move |(key, _value)| range.contains(key))
-            .map(|(key, value)| (K::from_bytes(key), V::from_bytes(value)))
+            // or we're after the included "to" bound. Errors pass through.
+            .take_while(move |result| match result {
+                Ok((key, _value)) => range.contains(key),
+                Err(_) => true,
+            })
+            .map(|result| result.map(|(key, value)| (K::from_bytes(key), V::from_bytes(value))))
     }
 
     /// Returns the RocksDB ReadOptions with a lower and upper bound for a range.
@@ -1222,6 +1341,7 @@ impl DiskDb {
                     db: Arc::new(db),
                     _secondary_dir: secondary_dir,
                     finished_format_upgrades: Arc::new(AtomicBool::new(false)),
+                    shutdown_format_check_claimed: Arc::new(AtomicBool::new(false)),
                     cached_size: Arc::new(AtomicU64::new(0)),
                     retained_block_height: tokio::sync::watch::channel(Height::MIN).0,
                 };
@@ -1377,6 +1497,35 @@ impl DiskDb {
         Ok(())
     }
 
+    /// Returns a forward iterator over the raw entries of `cf` in `lower..upper`,
+    /// for one long sequential scan of cold data.
+    ///
+    /// It reads ahead [`SEQUENTIAL_SCAN_READAHEAD_BYTES`] at a time. RocksDB's
+    /// adaptive readahead starts at 8 KiB per iterator and caps at 256 KiB, so
+    /// cold scans otherwise become many small reads bound by disk latency.
+    pub(crate) fn raw_sequential_scan_cf<C>(
+        &self,
+        cf: &C,
+        lower: &[u8],
+        upper: &[u8],
+    ) -> impl Iterator<Item = (Box<[u8]>, Box<[u8]>)> + '_
+    where
+        C: rocksdb::AsColumnFamilyRef,
+    {
+        let mut options = ReadOptions::default();
+        options.set_iterate_lower_bound(lower.to_vec());
+        options.set_iterate_upper_bound(upper.to_vec());
+        options.set_readahead_size(SEQUENTIAL_SCAN_READAHEAD_BYTES);
+        options.fill_cache(false);
+        self.db
+            .iterator_cf_opt(
+                cf,
+                options,
+                rocksdb::IteratorMode::From(lower, rocksdb::Direction::Forward),
+            )
+            .map(|result| result.expect("unexpected database failure"))
+    }
+
     /// Collect a raw half-open key range without panicking on iterator failure.
     pub(crate) fn raw_range_cf<C>(
         &self,
@@ -1445,6 +1594,49 @@ impl DiskDb {
         self.db.flush()
     }
 
+    /// Returns the bytes of the current SST files of the column family named `cf_name`.
+    #[cfg(test)]
+    pub(crate) fn live_sst_bytes_for_test(&self, cf_name: &str) -> u64 {
+        let cf = self
+            .cf_handle(cf_name)
+            .expect("tests only read column families opened from the running schema");
+        self.db
+            .property_int_value_cf(&cf, "rocksdb.live-sst-files-size")
+            .expect("reading a test database property succeeds")
+            .unwrap_or(0)
+    }
+
+    /// Returns the paths of the current SST files of the column family named `cf_name`.
+    #[cfg(test)]
+    pub(crate) fn live_sst_paths_for_test(&self, cf_name: &str) -> Vec<std::path::PathBuf> {
+        self.db
+            .live_files()
+            .expect("listing a test database's files succeeds")
+            .into_iter()
+            .filter(|file| file.column_family_name == cf_name)
+            .map(|file| self.db.path().join(file.name.trim_start_matches('/')))
+            .collect()
+    }
+
+    /// Deletes the SST files of `cf` whose keys all lie in `from..=to`, which
+    /// frees their space at once instead of after compaction.
+    ///
+    /// Rows covered by a range delete stay on disk until compaction rewrites
+    /// their files, which for cold history may never happen. This ignores
+    /// snapshots, so only call it for ranges whose rows are all deleted. RocksDB
+    /// leaves level 0 files and files partly outside the range for compaction.
+    pub(crate) fn delete_files_in_range_cf<C>(
+        &self,
+        cf: &C,
+        from: &[u8],
+        to: &[u8],
+    ) -> Result<(), rocksdb::Error>
+    where
+        C: rocksdb::AsColumnFamilyRef,
+    {
+        self.db.delete_file_in_range_cf(cf, from, to)
+    }
+
     // Private methods
 
     /// Tries to reuse an existing db after a major upgrade.
@@ -1487,7 +1679,15 @@ impl DiskDb {
 
             let new_path = config.db_path(db_kind, major_db_ver, network);
 
-            let old_path = match fs::canonicalize(&old_path) {
+            // RocksDB reads `old_path`, never the canonical path: on Windows, `fs::canonicalize`
+            // returns verbatim `\\?\` paths, which disable `/` separator normalization. RocksDB
+            // joins its file names with `/`, so it can't open a database at a verbatim path, and
+            // the old database would look missing.
+            //
+            // The move uses the canonical path, so it moves the directory the containment check
+            // below approved. Moving `old_path` would move a symlink rather than its target, and a
+            // relative symlink resolves against its new parent once moved.
+            let canonical_old_path = match fs::canonicalize(&old_path) {
                 Ok(canonicalized_old_path) => canonicalized_old_path,
                 Err(e) => {
                     warn!("could not canonicalize {old_path:?}: {e}");
@@ -1495,7 +1695,7 @@ impl DiskDb {
                 }
             };
 
-            let cache_path = match fs::canonicalize(&config.cache_dir) {
+            let canonical_cache_path = match fs::canonicalize(&config.cache_dir) {
                 Ok(canonicalized_cache_path) => canonicalized_cache_path,
                 Err(e) => {
                     warn!("could not canonicalize {:?}: {e}", config.cache_dir);
@@ -1512,13 +1712,22 @@ impl DiskDb {
             //
             // We don't attempt to guard against malicious symlinks created by attackers
             // (TOCTOU attacks). Zebra should not be run with elevated privileges.
-            if !old_path.starts_with(&cache_path) {
+            if !canonical_old_path.starts_with(&canonical_cache_path) {
                 info!("skipped reusing previous state cache: state is outside cache directory");
                 return None;
             }
 
             let opts = DiskDb::options();
-            let old_db_exists = DB::list_cf(&opts, &old_path).is_ok_and(|cf| !cf.is_empty());
+            let old_db_exists = match DB::list_cf(&opts, &old_path) {
+                Ok(cf) => !cf.is_empty(),
+                Err(e) => {
+                    warn!(
+                        "skipped reusing previous state cache: could not read the database at \
+                         {old_path:?}: {e}"
+                    );
+                    false
+                }
+            };
             let new_db_exists = DB::list_cf(&opts, &new_path).is_ok_and(|cf| !cf.is_empty());
 
             if old_db_exists && !new_db_exists {
@@ -1539,9 +1748,9 @@ impl DiskDb {
                     }
                 };
 
-                match fs::rename(&old_path, &new_path) {
+                match fs::rename(&canonical_old_path, &new_path) {
                     Ok(()) => {
-                        info!("moved state cache from {old_path:?} to {new_path:?}");
+                        info!("moved state cache from {canonical_old_path:?} to {new_path:?}");
 
                         let mut disk_version =
                             database_format_version_on_disk(config, db_kind, major_db_ver, network)
@@ -1586,7 +1795,10 @@ impl DiskDb {
                         return Some(disk_version);
                     }
                     Err(e) => {
-                        warn!("could not move state cache from {old_path:?} to {new_path:?}: {e}");
+                        warn!(
+                            "could not move state cache from {canonical_old_path:?} to \
+                             {new_path:?}: {e}"
+                        );
                     }
                 };
             }
@@ -1767,28 +1979,12 @@ impl DiskDb {
                 DiskDb::IDEAL_OPEN_FILE_LIMIT
             );
         } else if cfg!(windows) {
-            // This log is verbose during tests.
-            #[cfg(not(test))]
             info!(
                 min_limit = ?DiskDb::MIN_OPEN_FILE_LIMIT,
                 ideal_limit = ?DiskDb::IDEAL_OPEN_FILE_LIMIT,
                 "assuming the open file limit is high enough for Zakura",
             );
-            #[cfg(test)]
-            debug!(
-                min_limit = ?DiskDb::MIN_OPEN_FILE_LIMIT,
-                ideal_limit = ?DiskDb::IDEAL_OPEN_FILE_LIMIT,
-                "assuming the open file limit is high enough for Zakura",
-            );
         } else {
-            #[cfg(not(test))]
-            debug!(
-                ?current_limit,
-                min_limit = ?DiskDb::MIN_OPEN_FILE_LIMIT,
-                ideal_limit = ?DiskDb::IDEAL_OPEN_FILE_LIMIT,
-                "the open file limit is high enough for Zakura",
-            );
-            #[cfg(test)]
             debug!(
                 ?current_limit,
                 min_limit = ?DiskDb::MIN_OPEN_FILE_LIMIT,
@@ -1846,15 +2042,7 @@ impl DiskDb {
                     ephemeral_note = " and removing ephemeral files";
                 }
 
-                // This log is verbose during tests.
-                #[cfg(not(test))]
                 info!(
-                    ?path,
-                    "forcing shutdown{} of a state database with multiple active instances",
-                    ephemeral_note,
-                );
-                #[cfg(test)]
-                debug!(
                     ?path,
                     "forcing shutdown{} of a state database with multiple active instances",
                     ephemeral_note,
@@ -2011,11 +2199,7 @@ impl DiskDb {
 
         let path = self.path();
 
-        // This log is verbose during tests.
-        #[cfg(not(test))]
         info!(?path, "removing temporary database files");
-        #[cfg(test)]
-        debug!(?path, "removing temporary database files");
 
         // We'd like to use `rocksdb::Env::mem_env` for ephemeral databases,
         // but the Zcash blockchain might not fit in memory. So we just
@@ -2032,15 +2216,7 @@ impl DiskDb {
         let result = std::fs::remove_dir_all(path);
 
         if result.is_err() {
-            // This log is verbose during tests.
-            #[cfg(not(test))]
             info!(
-                ?result,
-                ?path,
-                "removing temporary database files caused an error",
-            );
-            #[cfg(test)]
-            debug!(
                 ?result,
                 ?path,
                 "removing temporary database files caused an error",

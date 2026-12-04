@@ -116,6 +116,7 @@ fn v7_coinbase(height: Height) -> Transaction {
                 ..Default::default()
             },
             coinbase: Some(coinbase),
+            pq: None,
         },
     )
 }

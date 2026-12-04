@@ -107,7 +107,7 @@ fn rejects_unregistered_and_misplaced_bundles() {
     let base = transparent_envelope(OUTPOINT);
 
     for (case, edit) in [
-        ("an unregistered type", (7, 0)),
+        ("an unregistered type", (8, 0)),
         ("an unregistered variant", (5, 1)),
     ] {
         let mut envelope = base.clone();

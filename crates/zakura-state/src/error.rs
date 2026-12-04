@@ -853,6 +853,18 @@ pub enum ValidateContextError {
         location: &'static str,
     },
 
+    #[error(
+        "transparent spend of the wrong coin kind: {outpoint:?} is spent by a \
+         {} input, but it is not a {} coin",
+        if *pq_input { "post-quantum" } else { "legacy" },
+        if *pq_input { "post-quantum" } else { "legacy" },
+    )]
+    #[non_exhaustive]
+    TransparentSpendKindMismatch {
+        outpoint: transparent::OutPoint,
+        pq_input: bool,
+    },
+
     #[error("out-of-order transparent spend: {outpoint:?} is created by a later transaction in the same block")]
     #[non_exhaustive]
     EarlyTransparentSpend { outpoint: transparent::OutPoint },
@@ -1139,6 +1151,9 @@ impl ValidateContextError {
                 consensus("context.missing_transparent_output")
             }
             Self::EarlyTransparentSpend { .. } => consensus("context.early_transparent_spend"),
+            Self::TransparentSpendKindMismatch { .. } => {
+                consensus("context.transparent_spend_kind_mismatch")
+            }
             Self::UnshieldedTransparentCoinbaseSpend { .. } => {
                 consensus("context.unshielded_transparent_coinbase_spend")
             }
@@ -1191,6 +1206,7 @@ impl ValidateContextError {
             | ValidateContextError::DuplicateTransparentSpend { .. }
             | ValidateContextError::MissingTransparentOutput { .. }
             | ValidateContextError::EarlyTransparentSpend { .. }
+            | ValidateContextError::TransparentSpendKindMismatch { .. }
             | ValidateContextError::UnshieldedTransparentCoinbaseSpend { .. }
             | ValidateContextError::ImmatureTransparentCoinbaseSpend { .. }
             | ValidateContextError::DuplicateSproutNullifier { .. }
@@ -1611,6 +1627,10 @@ mod tests {
                 location: "test chain",
             },
             ValidateContextError::EarlyTransparentSpend { outpoint },
+            ValidateContextError::TransparentSpendKindMismatch {
+                outpoint,
+                pq_input: true,
+            },
             ValidateContextError::UnshieldedTransparentCoinbaseSpend { outpoint },
             ValidateContextError::ImmatureTransparentCoinbaseSpend {
                 outpoint,

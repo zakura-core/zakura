@@ -67,7 +67,7 @@ default = ["default-release-binaries"]
 
 # Post-quantum transparent output validation and relay, for chains that configure an
 # activation height for it. Public networks are unaffected either way.
-pq = ["zakura-consensus/pq", "zakura-mempool/pq", "zakura-network/pq", "zakura-script/pq", "dep:zcash_transparent", "zcash_transparent/pq"]
+pq = ["zakura-chain/pq", "zakura-consensus/pq", "zakura-mempool/pq", "zakura-network/pq", "zakura-script/pq", "dep:zcash_transparent", "zcash_transparent/pq"]
 
 # Legacy flags accepted for build compatibility; the progress display is removed.
 progress-bar = ["howudoin", "indicatif", "zakura-consensus/progress-bar", "zakura-state/progress-bar", "zakura-network/progress-bar"]

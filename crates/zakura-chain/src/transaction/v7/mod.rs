@@ -1,8 +1,10 @@
 //! The v7 extensible transaction format of [ZIP 248].
 //!
-//! A [`Transaction::V7`] represents the bundles ZIP 248 registers. Its Sapling, Orchard,
-//! and Ironwood bundles carry their balancing values as their value balances; its
-//! [`V7Fields`] carry the other value pool deltas and the coinbase bundle.
+//! A [`Transaction::V7`] represents the bundles ZIP 248 registers, and the post-quantum
+//! (PQ) transparent bundle (type 7) in a build with the `pq` feature. Its Sapling,
+//! Orchard, Ironwood, and PQ transparent bundles carry their balancing values as their
+//! value balances; its [`V7Fields`] carry the other value pool deltas, the coinbase
+//! bundle, and the PQ transparent bundle.
 //!
 //! The private children hold the encoding (`codec`), the transaction identifier and
 //! authorizing data commitment (`digest`), and the signature digests (`sighash`).
@@ -21,14 +23,14 @@ mod sighash;
 mod tests;
 
 pub use fields::{
-    CoinbaseBundle, CoinbaseError, MinerPoll, MinerSignal, V7Fields, ValueDeltas,
+    CoinbaseBundle, CoinbaseError, MinerPoll, MinerSignal, PqBundle, V7Fields, ValueDeltas,
     MAX_COINBASE_DATA_LEN,
 };
 pub use registry::BundleKind;
 pub use rules::{RuleCheckError, TransactionRuleError};
 pub use sighash::{ShieldedBundle, ShieldedSighashes};
 
-pub(crate) use codec::{read, V7_VERSION_GROUP_ID};
+pub(crate) use codec::{read, SIGHASH_INFO_V0, V7_VERSION_GROUP_ID};
 pub(crate) use sighash::V7SighashCache;
 
 use crate::{
@@ -129,6 +131,7 @@ impl<'a> V7Ref<'a> {
             (BundleKind::Ironwood, self.ironwood.is_some()),
             (BundleKind::Fee, !deltas.fee.is_zero()),
             (BundleKind::Nsm, !deltas.nsm.is_zero()),
+            (BundleKind::PqTransparent, self.fields.pq.is_some()),
         ]
         .into_iter()
         .filter_map(|(bundle, present)| present.then_some(bundle))

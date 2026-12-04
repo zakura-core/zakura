@@ -97,6 +97,7 @@ fn v7_transparent_transaction_object() {
                 ..ValueDeltas::default()
             },
             coinbase: None,
+            pq: None,
         },
     );
 
@@ -146,6 +147,7 @@ fn v7_coinbase_transaction_object() {
                 ..ValueDeltas::default()
             },
             coinbase: Some(coinbase),
+            pq: None,
         },
     );
 
@@ -185,6 +187,7 @@ fn v7_shielded_transaction_object() {
                 ..ValueDeltas::default()
             },
             coinbase: None,
+            pq: None,
         },
     );
 

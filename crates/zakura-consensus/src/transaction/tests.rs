@@ -111,6 +111,7 @@ async fn cancelled_owned_transaction_verification_keeps_queued_script_charge() {
                         },
                         height: Height(1),
                         from_coinbase: false,
+                        pq_lock: None,
                     },
                     tx_index_in_block: 0,
                 },

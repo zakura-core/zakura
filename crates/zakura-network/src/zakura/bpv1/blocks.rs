@@ -170,6 +170,10 @@ pub struct BlockConfig {
     /// Experimental: peers at most this RTT away are nearby, and serve the
     /// nearby rescue. Zero turns the rescue off.
     pub nearby_backup_pull_rtt: Duration,
+    /// Experimental: whether a part that arrived under a `Want` frees its
+    /// peer's room before its proof finishes. The pull cap's floor stays at
+    /// 2 parts either way.
+    pub pipeline_pulls: bool,
 }
 
 impl BlockConfig {
@@ -181,6 +185,7 @@ impl BlockConfig {
             part_buffer_bytes: DEFAULT_PART_BUFFER_BYTES,
             have_pacing: HavePacing::default(),
             nearby_backup_pull_rtt: Duration::ZERO,
+            pipeline_pulls: false,
         }
     }
 }
@@ -3708,13 +3713,26 @@ impl BlockTable {
 
     /// The parts each peer session owes this node, by the table's own
     /// records: the slots it claimed for the session's pulls, and the slots
-    /// the session flagged and has not delivered.
+    /// the session flagged and has not delivered. With pipelined pulls
+    /// (`pipeline_pulls`), a claimed part that arrived and
+    /// waits for its proof is no longer owed: its bytes crossed the link.
     fn owed_by_session(&self) -> HashMap<(NodeId, u64), Owed> {
+        let pipelined = self.config.pipeline_pulls;
         let mut owed: HashMap<(NodeId, u64), Owed> = HashMap::new();
         for block in self.blocks.values() {
-            let part_bytes = u64::from(block.meta.coding.part_bytes);
-            for st in &block.stripes {
-                for owner in st.claims.values() {
+            let coding = block.meta.coding;
+            let part_bytes = u64::from(coding.part_bytes);
+            for (s_idx, st) in block.stripes.iter().enumerate() {
+                // A stripe index fits u32.
+                let stripe = s_idx as u32;
+                for (&slot, owner) in &st.claims {
+                    let arrived = pipelined
+                        && coding.wire_index(stripe, slot).is_some_and(|index| {
+                            block.part_charges.contains_key(&(index, owner.0, owner.1))
+                        });
+                    if arrived {
+                        continue;
+                    }
                     let entry = owed.entry(*owner).or_default();
                     entry.claimed_parts = entry.claimed_parts.saturating_add(1);
                     entry.claimed_bytes = entry.claimed_bytes.saturating_add(part_bytes);

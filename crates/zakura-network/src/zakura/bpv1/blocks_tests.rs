@@ -7011,3 +7011,62 @@ fn nearby_done_or_have_peer_rescues_tail_overriding_wan_push_late() {
     assert_eq!(run(25), (vec![slot_a], vec![slot_b]));
     assert_eq!(run(0), (vec![], vec![]), "off, the pending push holds both");
 }
+
+/// B5 Part 2A: with `pipeline_pulls`, a part that arrived under a `Want`
+/// frees its peer's room before its proof finishes, so the plan its arrival
+/// triggers pipelines the next `Want` within the 2-part cold-start cap. Off,
+/// the arrived part still holds the room until it is inserted.
+#[test]
+fn pipeline_pulls_sends_a_second_want_before_proof() {
+    let now = Instant::now();
+    let coding = Profile::W2.derive_coding(1_950_000, 100).unwrap();
+    assert_eq!((coding.stripes, coding.k), (1, 64));
+    let part = u64::from(coding.part_bytes);
+    let block_id = block::Hash([0x5F; 32]);
+    let peer = node_id(10);
+    let run = |pipeline_pulls: bool| {
+        let mut config = BlockConfig::for_profile(Profile::W2);
+        config.pipeline_pulls = pipeline_pulls;
+        let mut table = BlockTable::new(config);
+        admit(&mut table, now, block_id, coding, [0x5F; 32]);
+        // A tenth of a part per RTT: the floor alone sets the cap.
+        observe(&mut table, now, peer, 100, part);
+        let first = granted_slots(
+            &announce(
+                &mut table,
+                now,
+                peer,
+                block_id,
+                (0..64).collect(),
+                &[pull_window(peer, 64)],
+            ),
+            peer,
+        );
+        // The first granted part arrives and waits for its proof; the
+        // session no longer counts it.
+        table
+            .charge_part(now, &block_id, first[0], peer, 1, part)
+            .expect("the block is admitted");
+        let owes = first.len() as u64 - 1;
+        let after = table.step(
+            now,
+            BlockInput::PlanPulls {
+                peer,
+                block_id,
+                stripe: 0,
+                peer_states: vec![PullPeerState {
+                    ahead_bytes: owes * part,
+                    ..pull_window(peer, 64 - owes as u32)
+                }],
+            },
+        );
+        table.assert_invariants();
+        (first.len(), granted_slots(&after, peer).len())
+    };
+    assert_eq!(run(false), (2, 0), "off, the arrived part holds its room");
+    assert_eq!(
+        run(true),
+        (2, 1),
+        "the arrived part's room pipelines one more"
+    );
+}

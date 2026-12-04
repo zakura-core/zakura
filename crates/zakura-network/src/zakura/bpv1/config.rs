@@ -160,6 +160,14 @@ pub struct ZakuraBpv1Config {
     /// of that part from a peer more than 50 ms away is still pending. It
     /// never asks the proposer, and it asks only peers that hold the part.
     pub nearby_backup_pull_rtt_ms: u64,
+    /// Experimental pull pipelining. Default: `false`.
+    ///
+    /// When set, a part that arrives under a `Want` frees its peer's pull
+    /// room before its proof finishes. When the peer then owes less than one
+    /// bandwidth-delay product, the node plans its next pulls at once, so a
+    /// second `Want` overlaps the first part's proof. The pull cap's floor
+    /// stays at 2 parts, which avoids early cross-region `Want` bursts.
+    pub pipeline_pulls: bool,
     /// Maximum simultaneous BPv1 peer sessions. Default: 102, one for every
     /// connection a default node admits. Keep it at or above the admitted
     /// connection count: sessions are granted first come, first served.
@@ -185,6 +193,7 @@ impl Default for ZakuraBpv1Config {
             proposer_direct_copies: false,
             proposer_source_first_push: false,
             nearby_backup_pull_rtt_ms: 0,
+            pipeline_pulls: false,
             max_sessions: DEFAULT_MAX_BPV1_SESSIONS,
             max_concurrent_blocks: DEFAULT_MAX_CONCURRENT_BLOCKS,
             early_peer_bytes_cap: DEFAULT_EARLY_PEER_BYTES_CAP,
@@ -238,6 +247,7 @@ impl ZakuraBpv1Config {
             part_buffer_bytes: self.part_retention_budget_bytes,
             have_pacing,
             nearby_backup_pull_rtt: Duration::from_millis(self.nearby_backup_pull_rtt_ms),
+            pipeline_pulls: self.pipeline_pulls,
         }
     }
 }

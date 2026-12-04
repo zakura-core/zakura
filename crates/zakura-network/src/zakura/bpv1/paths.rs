@@ -144,6 +144,13 @@ impl PeerPaths {
         Self::default()
     }
 
+    /// The bytes `peer` delivers in one RTT at its pull bandwidth: one
+    /// bandwidth-delay product.
+    pub fn pull_bdp(&self, peer: &NodeId) -> u64 {
+        let (rtt, rate_bps) = self.resolve(peer, PathDirection::Pull);
+        transfer_bytes(rtt, rate_bps)
+    }
+
     /// Records or replaces a live connection's path estimate (`bpv1-65`).
     pub fn observe(&mut self, peer: NodeId, estimate: PathEstimate) {
         self.observe_batch([(peer, estimate)]);

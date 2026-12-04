@@ -1345,6 +1345,12 @@ announcer still owes. The announcer writes those pushes ahead of a later pull
 on the same data stream. Only a collecting block owes parts: a block that falls
 back drops its pending pulls and pushes.
 
+A node MAY pipeline pulls, an experimental policy that the `pipeline_pulls`
+setting enables. A pulled part that arrived and waits for its proof then no
+longer counts as committed. When the announcer then owes less than one
+`bw × rtt`, the node plans its pulls at once, so its next `Want` overlaps the
+proof work instead of following it.
+
 A node MAY run an experimental nearby rescue, which the
 `nearby_backup_pull_rtt_ms` setting enables. A peer whose RTT is at most that
 setting, at most 50 ms, is nearby. Before repair, the node MAY then also ask a

@@ -112,6 +112,18 @@ fn nearby_backup_pull_rtt_is_off_by_default_and_at_most_50_ms() {
 }
 
 #[test]
+fn pipeline_pulls_is_off_by_default_and_reaches_the_block_config() {
+    let mut bpv1 = Config::default().zakura.bpv1;
+    assert!(!bpv1.pipeline_pulls);
+    let block = bpv1.block_config(Profile::W2, HavePacing::default());
+    assert!(!block.pipeline_pulls);
+    bpv1.pipeline_pulls = true;
+    assert!(bpv1.validate().is_ok());
+    let block = bpv1.block_config(Profile::W2, HavePacing::default());
+    assert!(block.pipeline_pulls);
+}
+
+#[test]
 fn config_default_is_on_and_disabled_adds_zero_envelope_bytes() {
     let mut cfg = Config::default();
     assert!(cfg.zakura.bpv1.enabled, "BPv1 is on by default");

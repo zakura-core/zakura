@@ -49,7 +49,7 @@ use super::{
         ServeDone, ServePartQueued, PULL_WINDOW,
     },
     ports::{BlockFallbackPort, BlockVerifierPort, BodyStorePort, HeaderAdmissionPort},
-    profile::{Profile, W2_PROFILE_ID},
+    profile::{Coding, Profile, W2_PROFILE_ID},
     proposer::{
         compute_body_identity, PreparedCommitment, ProposerConfig, ProposerEvent, ProposerInput,
         ProposerOutput, ProposerState, SeedDeal, TemplateId, TemplatePaths,
@@ -1767,6 +1767,8 @@ struct Session {
     pulls: PullTelemetry,
     pushes: PushTelemetry,
     early_data_bytes: Arc<AtomicUsize>,
+    /// The pull capacity `BlockTable` plans this session with.
+    snapshot: Arc<Mutex<PullPeerState>>,
     /// Cancelled once the session is replaced, removed, or ending.
     cancel: CancellationToken,
 }
@@ -2098,6 +2100,7 @@ impl Session {
                         return true;
                     }
                 };
+                self.pipeline_next_want(token, &key.coding);
                 let sem = if self.state.verifying_seed(&token) {
                     node.seed_verify_sem.clone()
                 } else {
@@ -2170,6 +2173,33 @@ impl Session {
             routed => unreachable!("route_peer_output sends {routed:?} to the table"),
         }
         true
+    }
+
+    /// Plans this peer's next pulls as soon as a part of its `Want` arrives,
+    /// before the part's proof finishes, when pulls pipeline and the peer
+    /// owes less than one bandwidth-delay product. The table no longer
+    /// counts the arrived part as owed, so a second `Want` overlaps the
+    /// first instead of waiting for the proof.
+    fn pipeline_next_want(&self, token: PartToken, coding: &Coding) {
+        let node = &self.node;
+        if !node.config.pipeline_pulls || !self.state.verifying_pulled_part(&token) {
+            return;
+        }
+        let Some((stripe, _)) = coding.split_index(token.index) else {
+            return;
+        };
+        let bdp = node.lock_table().paths().pull_bdp(&self.peer_node);
+        if self.state.outstanding_bytes() >= bdp {
+            return;
+        }
+        *lock(&self.snapshot) = pull_state(&self.state, Instant::now());
+        // The driver reads the pull capacities when it takes the input.
+        node.drive(BlockInput::PlanPulls {
+            peer: self.peer_node,
+            block_id: token.block_id,
+            stripe,
+            peer_states: Vec::new(),
+        });
     }
 
     /// Records the frame the data writer just handed to the transport and
@@ -2701,6 +2731,7 @@ async fn run_peer_routine(
         pulls: PullTelemetry::default(),
         pushes: PushTelemetry::default(),
         early_data_bytes,
+        snapshot: Arc::clone(&snapshot),
         cancel: session_cancel.clone(),
     };
 

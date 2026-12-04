@@ -132,6 +132,12 @@ peer more than 50 ms away is still pending. Trace joins showed that a nearby
 peer already held the last missing source part about 20 ms before the distant
 push delivered it.
 
+The experimental `network.zakura.bpv1.pipeline_pulls` setting defaults to
+`false`. When set, a pulled part frees its room when it arrives, before its
+proof finishes. If the peer then owes less than one bandwidth-delay product,
+the node plans its next pull at once, so a second `Want` is in flight while
+the first part verifies. The pull cap stays `max(2 parts, 2 × bw × rtt)`.
+
 On each neighbour's data stream, the proposer writes a `Have` with the push
 flag and then the parts it lists. The relay flag marks the pushed seeds. The
 flag travels on the same ordered stream as its parts, so it always arrives

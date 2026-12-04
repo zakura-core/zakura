@@ -144,6 +144,7 @@ proptest! {
         prop_assert_eq!(batched.len(), one_by_one.len());
         for peer in (0..100u8).map(node_id) {
             prop_assert_eq!(batched.get(&peer), one_by_one.get(&peer));
+            prop_assert_eq!(batched.pull_bdp(&peer), one_by_one.pull_bdp(&peer));
         }
     }
 }

@@ -84,6 +84,12 @@ pub enum TransactionError {
     V7TransparentDeltaMismatch,
 
     #[error(
+        "the post-quantum transparent value pool delta of a v7 transaction MUST equal the \
+         value of the post-quantum coins it spends minus the value of its post-quantum outputs"
+    )]
+    V7PqTransparentDeltaMismatch,
+
+    #[error(
         "the per-signature digests of a v7 shielded bundle are unavailable because the \
          spent outputs do not match the transparent inputs"
     )]
@@ -313,17 +319,11 @@ pub enum TransactionError {
     #[error("mempool transaction has non-standard transparent inputs")]
     NonStandardInputs,
 
-    #[error(
-        "transparent output {output_index} is in the post-quantum namespace, and nothing \
-         defines how to spend it: {reason}"
-    )]
-    RestrictedPqOutput { output_index: usize, reason: String },
+    #[error("transparent input {input_index} spends a post-quantum coin")]
+    LegacyInputSpendsPqCoin { input_index: usize },
 
-    #[error(
-        "transparent output {output_index} is a post-quantum output, which only a v7 \
-         transaction can create"
-    )]
-    PqOutputBeforeV7 { output_index: usize },
+    #[error("post-quantum input {pq_input_index} spends a legacy transparent coin")]
+    PqInputSpendsLegacyCoin { pq_input_index: usize },
 
     #[error("transaction uses an incorrect consensus branch id")]
     WrongConsensusBranchId,
@@ -498,6 +498,9 @@ impl TransactionError {
             Self::V7TransparentDeltaMismatch => {
                 consensus("transaction.v7_transparent_delta_mismatch")
             }
+            Self::V7PqTransparentDeltaMismatch => {
+                consensus("transaction.v7_pq_transparent_delta_mismatch")
+            }
             Self::CoinbaseOutputsNotDecryptable => {
                 consensus("transaction.coinbase_outputs_not_decryptable")
             }
@@ -590,8 +593,12 @@ impl TransactionError {
             | Self::WrongConsensusBranchIdNu6_3GracePeriod => {
                 BodyVerificationClass::Retryable(TransientBodyFailureKind::VerifierUnavailable)
             }
-            Self::RestrictedPqOutput { .. } => consensus("transaction.restricted_pq_output"),
-            Self::PqOutputBeforeV7 { .. } => consensus("transaction.pq_output_before_v7"),
+            Self::LegacyInputSpendsPqCoin { .. } => {
+                consensus("transaction.legacy_input_spends_pq_coin")
+            }
+            Self::PqInputSpendsLegacyCoin { .. } => {
+                consensus("transaction.pq_input_spends_legacy_coin")
+            }
             Self::WrongConsensusBranchId => consensus("transaction.wrong_consensus_branch_id"),
             Self::MissingConsensusBranchId => consensus("transaction.missing_consensus_branch_id"),
             Self::OrchardActionsExceedBlockLimit { .. } => {
@@ -650,6 +657,7 @@ impl TransactionError {
             | V7CoinbaseFeeRemovesValue
             | V7RuleViolated(_)
             | V7TransparentDeltaMismatch
+            | V7PqTransparentDeltaMismatch
             | CoinbaseOutputsNotDecryptable
             | CoinbaseInMempool
             | NonCoinbaseHasCoinbaseInput
@@ -691,10 +699,9 @@ impl TransactionError {
             | ShieldedCostExceedsBlockBudget { .. }
             | LockedUntilAfterBlockHeight(_)
             | LockedUntilAfterBlockTime(_)
-            // No honest wallet pays to an output nothing can spend, and a node
-            // applying these rules will not relay or mine one.
-            | RestrictedPqOutput { .. }
-            | PqOutputBeforeV7 { .. } => 100,
+            // No honest wallet spends a coin with an input of the other kind.
+            | LegacyInputSpendsPqCoin { .. }
+            | PqInputSpendsLegacyCoin { .. } => 100,
 
             // NU6.2 mempool transactions are invalid under NU6.3 rules, but
             // honest peers can relay them briefly while their chain tips converge.

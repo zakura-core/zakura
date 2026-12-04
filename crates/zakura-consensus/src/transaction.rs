@@ -600,14 +600,10 @@ where
             // [NU6.3 onward]: `vbalanceOrchard` MUST be non-negative.
             check::disabled_add_to_orchard_pool(&tx, req.height(), &network)?;
 
-            // Reject a payment to a post-quantum output that nothing can spend, in the
-            // transaction that creates it rather than when someone tries to spend it.
-            check::pq_outputs_are_defined(&tx, req.height(), &network)?;
-
             check::spend_conflicts(&tx)?;
 
             let nu = req.upgrade(&network);
-            zip248::check_bundles_and_deltas(&tx, nu)?;
+            zip248::check_bundles_and_deltas(&tx, &network, req.height())?;
 
             tracing::trace!(?tx_id, "passed quick checks");
 
@@ -642,11 +638,12 @@ where
             // The UTXOs are required for almost all the async checks.
             let load_spent_utxos_fut =
                 Self::spent_utxos(tx.clone(), req.clone(), state.clone(), mempool.clone(),);
-            let (spent_utxos, spent_outputs, spent_mempool_outpoints) = load_spent_utxos_fut.await?;
+            let (spent_utxos, spent_outputs, spent_pq_outputs, spent_mempool_outpoints) =
+                load_spent_utxos_fut.await?;
 
             // With the quick ZIP 248 checks, this makes a v7 transaction's stated fee the
             // value it leaves, so it runs before any fee is read.
-            zip248::check_spent_outputs(&tx, &spent_outputs)?;
+            zip248::check_spent_outputs(&tx, &spent_outputs, &spent_pq_outputs)?;
 
             // WONTFIX: Return an error for Request::Block as well to replace this check in
             //       the state once #2336 has been implemented?
@@ -657,12 +654,8 @@ where
                 // scriptSigs, and high-sigop P2SH redeem scripts) *before*
                 // doing expensive script verification, to avoid DoS attacks on
                 // the script interpreter.
-                check::mempool_standard_input_scripts_for_network(
-                    tx.as_ref(),
-                    &spent_outputs,
-                    &network,
-                    req.height(),
-                )?;
+                check::mempool_standard_input_scripts(tx.as_ref(), &spent_outputs)?;
+                check::mempool_standard_pq_inputs(tx.as_ref(), &spent_pq_outputs)?;
             }
 
             let mempool_transaction = req.mempool_transaction();
@@ -692,7 +685,7 @@ where
             }
 
             let cached_ffi_transaction =
-                Arc::new(CachedFfiTransaction::new_for_network(tx.clone(), Arc::new(spent_outputs), &network, req.height()).map_err(|_| TransactionError::UnsupportedByNetworkUpgrade(tx.version(), nu))?);
+                Arc::new(CachedFfiTransaction::new_for_network(tx.clone(), Arc::new(spent_outputs), Arc::new(spent_pq_outputs), &network, req.height()).map_err(|_| TransactionError::UnsupportedByNetworkUpgrade(tx.version(), nu))?);
 
             tracing::trace!(?tx_id, "got state UTXOs");
 
@@ -862,10 +855,15 @@ where
     /// Looks up UTXOs that are being spent by the given transaction in the state or waits
     /// for them to be added to the mempool for [`Mempool`](Request::Mempool) requests.
     ///
-    /// Returns a triple containing:
-    /// - `OutPoint` -> `Utxo` map,
-    /// - vec of `Output`s in the same order as the matching inputs in the `tx`,
+    /// Returns:
+    /// - `OutPoint` -> `Utxo` map, legacy and post-quantum (PQ) coins alike,
+    /// - vec of `Output`s in the same order as the matching legacy inputs in the `tx`,
+    /// - vec of the PQ coins the `tx`'s PQ inputs spend, in PQ input order,
     /// - vec of `Outpoint`s spent by a mempool `tx` that were not found in the best chain's utxo set.
+    ///
+    /// A legacy input must spend a legacy coin, and a PQ input a PQ coin. A PQ input of a
+    /// mempool transaction must spend a coin in the best chain: the mempool does not
+    /// chain PQ spends.
     async fn spent_utxos(
         tx: TransactionHandle,
         req: Request,
@@ -875,6 +873,7 @@ where
         (
             HashMap<transparent::OutPoint, transparent::Utxo>,
             Vec<transparent::Output>,
+            Vec<transparent::PqOutput>,
             Vec<transparent::OutPoint>,
         ),
         TransactionError,
@@ -884,6 +883,7 @@ where
         // i.e., from previous transactions in the block.
         let known_utxos = req.known_utxos();
         let parent_utxos = req.parent_utxos();
+        let pq_state = state.clone();
 
         let inputs = tx.inputs();
         let mut spent_utxos = HashMap::new();
@@ -1029,6 +1029,28 @@ where
             return Err(TransactionError::TransparentInputNotFound);
         }
 
+        // A legacy input may spend only a legacy coin. A PQ coin's legacy stand-in output
+        // fails every script anyway, but the kind rule names the problem.
+        for (input_index, input) in inputs.iter().enumerate() {
+            if input
+                .outpoint()
+                .and_then(|outpoint| spent_utxos.get(&outpoint))
+                .is_some_and(transparent::Utxo::is_pq)
+            {
+                return Err(TransactionError::LegacyInputSpendsPqCoin { input_index });
+            }
+        }
+
+        let spent_pq_outputs = Self::spent_pq_outputs(
+            &tx,
+            &req,
+            pq_state,
+            &known_utxos,
+            &parent_utxos,
+            &mut spent_utxos,
+        )
+        .await?;
+
         // Convert back to return types; slots are in input order.
         let spent_outputs: Vec<transparent::Output> = spent_outputs.into_iter().flatten().collect();
         let spent_mempool_outpoints: Vec<transparent::OutPoint> = spent_mempool_outpoints
@@ -1036,7 +1058,70 @@ where
             .map(|(_, op)| op)
             .collect();
 
-        Ok((spent_utxos, spent_outputs, spent_mempool_outpoints))
+        Ok((
+            spent_utxos,
+            spent_outputs,
+            spent_pq_outputs,
+            spent_mempool_outpoints,
+        ))
+    }
+
+    /// Loads the post-quantum (PQ) coins that the transaction's PQ inputs spend, in PQ
+    /// input order, and adds them to `spent_utxos`.
+    ///
+    /// Each must be a PQ coin. A mempool transaction's PQ input must spend a coin in the
+    /// best chain.
+    async fn spent_pq_outputs(
+        tx: &TransactionHandle,
+        req: &Request,
+        state: Timeout<ZS>,
+        known_utxos: &HashMap<transparent::OutPoint, transparent::OrderedUtxo>,
+        parent_utxos: &HashMap<transparent::OutPoint, transparent::Utxo>,
+        spent_utxos: &mut HashMap<transparent::OutPoint, transparent::Utxo>,
+    ) -> Result<Vec<transparent::PqOutput>, TransactionError> {
+        let mut spent_pq_outputs = Vec::with_capacity(tx.pq_inputs().len());
+        for (pq_input_index, input) in tx.pq_inputs().iter().enumerate() {
+            let outpoint = input.outpoint;
+            let utxo = if let Some(output) = known_utxos.get(&outpoint) {
+                output.utxo.clone()
+            } else if let Some(utxo) = parent_utxos.get(&outpoint) {
+                utxo.clone()
+            } else if req.is_mempool() {
+                let response = state
+                    .clone()
+                    .oneshot(zs::Request::UnspentBestChainUtxo(outpoint))
+                    .await
+                    .map_err(|boxed_error| match boxed_error.downcast::<Elapsed>() {
+                        Ok(_) => TransactionError::TransparentInputNotFound,
+                        Err(boxed_error) => {
+                            TransactionError::StateUnavailable(boxed_error.to_string())
+                        }
+                    })?;
+                let zakura_state::Response::UnspentBestChainUtxo(utxo) = response else {
+                    unreachable!("UnspentBestChainUtxo always responds with Option<Utxo>")
+                };
+                utxo.ok_or(TransactionError::TransparentInputNotFound)?
+            } else {
+                let response = state
+                    .clone()
+                    .oneshot(zs::Request::AwaitUtxo(outpoint))
+                    .await
+                    .map_err(|boxed_error| match boxed_error.downcast::<Elapsed>() {
+                        Ok(_) => TransactionError::TransparentInputNotFound,
+                        Err(boxed_error) => TransactionError::from(boxed_error),
+                    })?;
+                let zs::Response::Utxo(utxo) = response else {
+                    unreachable!("AwaitUtxo always responds with Utxo")
+                };
+                utxo
+            };
+            let pq_output = utxo
+                .pq_output()
+                .ok_or(TransactionError::PqInputSpendsLegacyCoin { pq_input_index })?;
+            spent_pq_outputs.push(pq_output);
+            spent_utxos.insert(outpoint, utxo);
+        }
+        Ok(spent_pq_outputs)
     }
 
     /// Accepts `request`, a transaction verifier [`&Request`](Request),
@@ -1410,6 +1495,17 @@ where
             script_verifier,
             cached_ffi_transaction.clone(),
         )?;
+        // Each post-quantum (PQ) input is checked on its own, as each legacy input is.
+        checks = checks.and(
+            (0..transaction.pq_inputs().len())
+                .map(|pq_input_index| {
+                    script_verifier.oneshot(script::PqRequest {
+                        cached_ffi_transaction: cached_ffi_transaction.clone(),
+                        pq_input_index,
+                    })
+                })
+                .collect(),
+        );
         if let Some((bundle, sighashes)) = sapling_bundle.zip(sapling_sighashes) {
             checks = checks.and(Self::verify_sapling_bundle(
                 Some(bundle),

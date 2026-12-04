@@ -114,9 +114,21 @@ pub struct PqOutput {
 }
 
 impl PqOutput {
+    /// The size of an encoded PQ output: value, format, scheme and commitment.
+    pub const SERIALIZED_SIZE: u32 = 8 + 1 + 1 + PQ_COMMITMENT_BYTES as u32;
+
     /// Returns the output's value.
     pub fn value(&self) -> Amount<NonNegative> {
         self.value
+    }
+
+    /// Returns `true` if the output is dust: worth less than relaying it and a spend of it
+    /// costs, by the same rule as [`super::Output::is_dust`] with this output's encoded
+    /// size. This is a mempool policy, not a consensus rule.
+    pub fn is_dust(&self) -> bool {
+        let threshold = 3 * (super::ONE_THIRD_DUST_THRESHOLD_RATE * (Self::SERIALIZED_SIZE + 148)
+            / 1000);
+        self.value.zatoshis() < i64::from(threshold)
     }
 }
 

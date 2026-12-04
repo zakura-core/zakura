@@ -18,7 +18,7 @@ categories = ["cryptography::cryptocurrencies"]
 default = []
 # Post-quantum transparent output validation, off unless a chain configures an
 # activation height for it.
-pq = ["dep:zcash_transparent", "dep:zcash_protocol", "zcash_transparent/pq"]
+pq = ["dep:zcash_transparent", "dep:zcash_protocol", "zcash_transparent/pq", "zcash_primitives/pq", "zakura-chain/pq"]
 
 [dependencies]
 zcash_script = { workspace = true }

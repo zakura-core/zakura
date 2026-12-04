@@ -10,7 +10,8 @@
 //! [ZIP 248]: https://zips.z.cash/zip-0248
 
 use zakura_chain::{
-    parameters::{subsidy::SubsidyError, NetworkUpgrade},
+    block::Height,
+    parameters::{subsidy::SubsidyError, Network, NetworkUpgrade},
     transaction::{
         v7::{BundleKind, RuleCheckError, TransactionRuleError, ValueDeltas},
         Transaction,
@@ -22,6 +23,9 @@ use crate::error::TransactionError;
 
 /// Returns the network upgrade that activates `bundle` in v7 transactions, or `None` if
 /// no upgrade this node knows activates it.
+///
+/// The post-quantum (PQ) transparent bundle has no network upgrade: see
+/// [`is_active`], which activates it on Regtest alone.
 ///
 /// # Consensus
 ///
@@ -44,9 +48,28 @@ pub(crate) fn activation(bundle: BundleKind) -> Option<NetworkUpgrade> {
         // `check_v7_transaction_rules`, and its output rule to count a ZIP 233 amount as
         // an output, as `check::has_inputs_and_outputs` does.
         BundleKind::Nsm => None,
-        // No network upgrade activates the post-quantum transparent bundle yet, so every
-        // transaction that carries it is rejected.
+        // No network upgrade activates the post-quantum transparent bundle. Regtest can
+        // activate it at a configured height, see `is_active`.
         BundleKind::PqTransparent => None,
+    }
+}
+
+/// Returns `true` if `bundle` is active in v7 transactions of a block at `height` on
+/// `network`, whose network upgrade is `network_upgrade`.
+///
+/// The post-quantum (PQ) transparent bundle is never active on a public network. On
+/// Regtest it is active from the configured PQ activation height, which the network
+/// configuration requires to be at or after NU7.1, in a node built with the `pq`
+/// feature.
+pub(crate) fn is_active(
+    bundle: BundleKind,
+    network: &Network,
+    height: Height,
+    network_upgrade: NetworkUpgrade,
+) -> bool {
+    match bundle {
+        BundleKind::PqTransparent => zakura_script::pq_bundle_active(network, height),
+        bundle => activation(bundle).is_some_and(|upgrade| network_upgrade >= upgrade),
     }
 }
 
@@ -58,46 +81,80 @@ pub(crate) fn activation(bundle: BundleKind) -> Option<NetworkUpgrade> {
 /// no state lookups. The transaction verifier checks the expiry height range before them.
 pub(crate) fn check_bundles_and_deltas(
     tx: &Transaction,
-    network_upgrade: NetworkUpgrade,
+    network: &Network,
+    height: Height,
 ) -> Result<(), TransactionError> {
+    let network_upgrade = NetworkUpgrade::current(network, height);
     let Some(fields) = tx.v7_fields() else {
         return Ok(());
     };
 
     // `zcash_primitives` checks these when decoding, so they run before
     // `transaction_rules_hold` converts the transaction, and their errors name the rule.
-    bundles_are_active(tx, network_upgrade)?;
+    bundles_are_active(tx, network, height, network_upgrade)?;
     deltas_have_bundles(tx, &fields.value_deltas)?;
     transaction_rules_hold(tx, network_upgrade)
 }
 
-/// Checks the ZIP 248 rule that relates a v7 transaction's transparent delta to the
-/// outputs its transparent inputs spend, given in input order. Earlier transaction
-/// versions pass.
+/// Checks the ZIP 248 rules that relate a v7 transaction's transparent delta to the
+/// outputs its transparent inputs spend, given in input order, and its post-quantum (PQ)
+/// transparent delta to the PQ coins its PQ inputs spend, given in PQ input order.
+/// Earlier transaction versions pass.
 ///
 /// [`check_bundles_and_deltas`] runs first, so once this passes, the deltas balance and
 /// the stated fee is the value the transaction leaves.
 pub(crate) fn check_spent_outputs(
     tx: &Transaction,
     spent_outputs: &[transparent::Output],
+    spent_pq_outputs: &[transparent::PqOutput],
 ) -> Result<(), TransactionError> {
     match tx.v7_fields() {
         Some(fields) => {
-            transparent_delta_matches_spent_outputs(tx, &fields.value_deltas, spent_outputs)
+            transparent_delta_matches_spent_outputs(tx, &fields.value_deltas, spent_outputs)?;
+            pq_delta_matches_spent_outputs(tx, spent_pq_outputs)
         }
         None => Ok(()),
+    }
+}
+
+/// Checks that the post-quantum (PQ) transparent delta is the value of the spent PQ coins
+/// minus the value of the PQ outputs. A transaction without a PQ bundle has no PQ delta.
+fn pq_delta_matches_spent_outputs(
+    tx: &Transaction,
+    spent_pq_outputs: &[transparent::PqOutput],
+) -> Result<(), TransactionError> {
+    let Some(bundle) = tx.pq_bundle() else {
+        return Ok(());
+    };
+    // Each value is within MAX_MONEY and a block bounds their count, so the sums fit
+    // in an i128.
+    let total = |outputs: &[transparent::PqOutput]| -> i128 {
+        outputs
+            .iter()
+            .map(|output| i128::from(i64::from(output.value())))
+            .sum()
+    };
+    if spent_pq_outputs.len() == bundle.inputs.len()
+        && i128::from(i64::from(bundle.value_balance))
+            == total(spent_pq_outputs) - total(&bundle.outputs)
+    {
+        Ok(())
+    } else {
+        Err(TransactionError::V7PqTransparentDeltaMismatch)
     }
 }
 
 /// Rejects a bundle that is not active in the block's epoch.
 fn bundles_are_active(
     tx: &Transaction,
+    network: &Network,
+    height: Height,
     network_upgrade: NetworkUpgrade,
 ) -> Result<(), TransactionError> {
     match tx
         .v7_bundles()
         .into_iter()
-        .find(|bundle| activation(*bundle).is_none_or(|upgrade| network_upgrade < upgrade))
+        .find(|bundle| !is_active(*bundle, network, height, network_upgrade))
     {
         Some(inactive) => Err(TransactionError::V7BundleNotActive(inactive)),
         None => Ok(()),

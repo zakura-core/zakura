@@ -392,8 +392,14 @@ fn peer_action(error: &TransactionError) -> PeerAction {
         | V7UnbalancedValuePoolDeltas
         | V7FeeAddsValue
         | V7RuleViolated(_)
-        | V7TransparentDeltaMismatch
-        | V7PqNotActive => Ban,
+        | V7TransparentDeltaMismatch => Ban,
+
+        // Post-quantum inputs or outputs below this node's PQ activation height. Unlike
+        // the rules above, this depends on the height: a peer whose chain is past the
+        // activation height can relay such a transaction honestly. It keeps the ban that
+        // the earlier PQ bundle's activation error had; only Regtest can activate these
+        // entries today.
+        V7PqNotActive => Ban,
 
         // Spends that repeat inside one transaction, and an expiry height above
         // the maximum. Spends that conflict with the chain or the mempool fail

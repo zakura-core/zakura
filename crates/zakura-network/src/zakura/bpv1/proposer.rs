@@ -814,6 +814,38 @@ pub fn seed_plan(
     )
 }
 
+/// The most pushed parts per stripe that one healthy holder takes before
+/// `Spread` falls back to degraded holders (Plan 14).
+const MAX_HEALTHY_HOLDER_CAP: u32 = 3;
+
+/// `Spread`'s holders without the degraded peers ([`PeerPaths::is_degraded`])
+/// when the healthy ones can push every stripe's `pushed_per_stripe` parts
+/// at most [`MAX_HEALTHY_HOLDER_CAP`] each and number at least `k / 2`.
+/// Otherwise all of `holders`. A degraded holder delays every peer it
+/// pushes to and loses packets on the way (B6-2).
+fn healthy_holders(
+    paths: &PeerPaths,
+    holders: Vec<NodeId>,
+    pushed_per_stripe: u32,
+    k: u32,
+) -> Vec<NodeId> {
+    let healthy: Vec<NodeId> = holders
+        .iter()
+        .copied()
+        .filter(|peer| !paths.is_degraded(peer))
+        .collect();
+    // Widening usize to u64 is lossless on supported targets.
+    let count = healthy.len() as u64;
+    let covers = count.saturating_mul(u64::from(MAX_HEALTHY_HOLDER_CAP))
+        >= u64::from(pushed_per_stripe)
+        && count >= u64::from(k / 2).max(1);
+    if covers {
+        healthy
+    } else {
+        holders
+    }
+}
+
 /// [`seed_plan`] under a holder policy. [`HolderPolicy::Spread`] admits
 /// near, healthy holders first, one per pushed part, prices each holder's
 /// fanout and path loss, deals the pushed parts slot by slot across the
@@ -881,7 +913,8 @@ pub(super) fn seed_plan_with_holders(
         let target = to_push
             .len()
             .max(pushed_per_stripe.div_ceil(parity.max(1)) as usize);
-        paths.spread_seed_peers(&unique, share_bytes, target)
+        let ordered = paths.spread_seed_peers(&unique, share_bytes, target);
+        healthy_holders(paths, ordered, pushed_per_stripe, k)
     } else {
         paths.eligible_seed_peers(&unique, share_bytes)
     };

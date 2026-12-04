@@ -130,6 +130,20 @@ deals the pushed parts slot by slot across the stripes and starts the seeds of
 the longest links first. B5 found that a holder with three pushed parts of a
 2 MB block delivered its third part about 60 ms after its first.
 
+`network.zakura.bpv1.holder_max_loss_ppm` defaults to 25,000 (2.5%). A peer
+whose path loss exceeds it, or whose deadline-miss score reaches three, is
+degraded. A late pull or push adds one to the peer's score, which halves
+every 30 s, and halves the peer's recent delivery rate. The pull planner
+divides each peer's rate by `1 + 8 × loss + 0.5 × misses`, ranks arrivals in
+2 ms steps, prefers healthy peers within a step, and breaks the remaining
+ties in each node's own random order, so nearby receivers spread over equal
+suppliers. Under `spread`, the proposer leaves degraded holders out while the
+healthy ones suffice. The planner never asks a second peer for a part whose
+copy waits for its proof. Pipelined pulls (`pipeline_pulls`) keep an arrived
+part owed while the node holds four times `verify_concurrency` unverified
+parts, which also pauses the nearby rescue's takeover of distant pushes
+outside repair.
+
 The experimental `network.zakura.bpv1.nearby_backup_pull_rtt_ms` setting
 defaults to 0, which turns it off. A peer whose RTT is at most this, at most
 50 ms, is nearby. When set, the `Have` initial group takes the nearby peers

@@ -108,11 +108,12 @@ fn polled_estimate() -> impl Strategy<Value = PolledEstimate> {
 proptest! {
     /// Plan 15 Fix 4.1: observing a path poll's estimates in one batch
     /// leaves the same entries and medians as observing them one peer at a
-    /// time, including peers known only by delivery samples.
+    /// time, including peers known only by delivery samples or misses.
     #[test]
     fn batched_observation_matches_per_peer_observation(
         polled in proptest::collection::vec(polled_estimate(), 0..=79),
         sampled in proptest::collection::vec((0..100u8, 2_048..=65_536u64), 0..=8),
+        missed in proptest::collection::vec(0..100u8, 0..=4),
     ) {
         let now = Instant::now();
         let mut base = PeerPaths::new();
@@ -123,6 +124,9 @@ proptest! {
                 first_at: now,
                 last_at: now + Duration::from_millis(2),
             });
+        }
+        for &peer in &missed {
+            base.record_miss(node_id(peer), now);
         }
         let estimates: Vec<_> = polled
             .iter()

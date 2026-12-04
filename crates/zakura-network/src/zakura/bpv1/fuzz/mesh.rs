@@ -665,6 +665,7 @@ impl Mesh {
                 }
                 if release {
                     let from_peer = self.nodes[peer].id;
+                    let peer_states = self.peer_states(node);
                     self.step_table(
                         node,
                         BlockInput::ReleasePartCharge {
@@ -672,6 +673,7 @@ impl Mesh {
                             index: token.index,
                             from_peer,
                             session_gen,
+                            peer_states,
                         },
                     );
                 }

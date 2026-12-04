@@ -431,6 +431,7 @@ pub fn replay_bpv1_block_bytes(bytes: &[u8]) -> BlockReplaySummary {
                     index,
                     from_peer: peer,
                     session_gen: 1,
+                    peer_states: Vec::new(),
                 }
             }
             // One path poll of every peer, each with its own estimate.

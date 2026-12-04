@@ -23,8 +23,11 @@ use crate::peer::block_gossip::ADVERT_RANDOM_INTERVAL;
 use super::{
     close::Bpv1CloseRow,
     commitment::CoinbaseBinding,
-    config::HavePacing,
-    paths::{arrival_duration, Arrival, PathDirection, PathEstimate, PeerPaths, RateSample},
+    config::{HavePacing, DEFAULT_VERIFY_CONCURRENCY},
+    paths::{
+        arrival_duration, Arrival, PathDirection, PathEstimate, PeerPaths, RateSample,
+        DEFAULT_HOLDER_MAX_LOSS_PPM,
+    },
     peer::{PartAuth, PULL_WINDOW, SLOW_X},
     profile::{
         Coding, Profile, W2_MAX_COINBASE_BYTES, W2_MAX_COMMITMENT_PATH_DEPTH, W2_MAX_HEADER_BYTES,
@@ -174,6 +177,11 @@ pub struct BlockConfig {
     /// peer's room before its proof finishes. The pull cap's floor stays at
     /// 2 parts either way.
     pub pipeline_pulls: bool,
+    /// The service's concurrent part-proof limit. Unverified parts at four
+    /// times this mark a proof backlog, which ends pipelined room release.
+    pub verify_concurrency: usize,
+    /// Path loss above which a peer is degraded, in parts per million.
+    pub holder_max_loss_ppm: u32,
 }
 
 impl BlockConfig {
@@ -186,6 +194,8 @@ impl BlockConfig {
             have_pacing: HavePacing::default(),
             nearby_backup_pull_rtt: Duration::ZERO,
             pipeline_pulls: false,
+            verify_concurrency: DEFAULT_VERIFY_CONCURRENCY,
+            holder_max_loss_ppm: DEFAULT_HOLDER_MAX_LOSS_PPM,
         }
     }
 }
@@ -625,6 +635,8 @@ pub enum BlockInput {
         from_peer: NodeId,
         /// Generation of the session that accepted the part.
         session_gen: u64,
+        /// Current pull-capable peer states, to plan the reopened slot.
+        peer_states: Vec<PullPeerState>,
     },
     /// Completion of a stripe decode or re-encode check (`bpv1-41`, `bpv1-63`).
     StripeJobDone {
@@ -683,6 +695,7 @@ impl BlockInput {
             | Self::PeerAnnounced { peer_states, .. }
             | Self::PlanPulls { peer_states, .. }
             | Self::ReleaseClaims { peer_states, .. }
+            | Self::ReleasePartCharge { peer_states, .. }
             | Self::InsertPart { peer_states, .. } => Some(peer_states),
             _ => None,
         }
@@ -1042,13 +1055,23 @@ pub enum BlockEvent {
 /// the rescue is off.
 struct NearbyRescue {
     nearby: Duration,
+    /// Whether the plan may take a distant push's slot. A proof backlog
+    /// outside repair pauses it (Plan 14).
+    takes_tail: bool,
     proposer: NodeId,
     /// Nearby `BlockDone` peers, by id.
     done: Vec<NodeId>,
+    /// The block's tie-break seed.
+    seed: u64,
 }
 
 impl NearbyRescue {
-    fn new(paths: &PeerPaths, block: &ActiveBlock, nearby: Duration) -> Self {
+    fn new(
+        paths: &PeerPaths,
+        block: &ActiveBlock,
+        nearby: Duration,
+        proof_backed_up: bool,
+    ) -> Self {
         let proposer = block.meta.proposer_node;
         let mut done: Vec<NodeId> = block
             .done_peers
@@ -1059,8 +1082,10 @@ impl NearbyRescue {
         done.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
         Self {
             nearby,
+            takes_tail: !proof_backed_up || block.repair_round > 0,
             proposer,
             done,
+            seed: block.tiebreak_seed,
         }
     }
 
@@ -1093,6 +1118,7 @@ impl NearbyRescue {
         grants: &mut HashMap<NodeId, PlannedPull>,
     ) {
         if self.nearby.is_zero()
+            || !self.takes_tail
             || st.held_count.saturating_add(NEARBY_RESCUE_TAIL_PARTS) < coding.k
         {
             return;
@@ -1101,7 +1127,10 @@ impl NearbyRescue {
         let mut slots: Vec<(u32, NodeId)> = st
             .incoming
             .iter()
-            .filter(|(&slot, pending)| slot < coding.k && is_distant(paths, &pending.sender.0))
+            // A push that arrived and waits for its proof needs no rescue.
+            .filter(|(&slot, pending)| {
+                slot < coding.k && !st.verifying(slot) && is_distant(paths, &pending.sender.0)
+            })
             .map(|(&slot, pending)| (slot, pending.sender.0))
             .collect();
         slots.sort_unstable_by_key(|&(slot, _)| slot);
@@ -1111,7 +1140,7 @@ impl NearbyRescue {
                 break;
             }
             let tried = &st.tried[slot as usize];
-            let mut best: Option<(Arrival, NodeId)> = None;
+            let mut best: Option<(Arrival, SupplierRank, NodeId)> = None;
             let mut room_waiters: Vec<NodeId> = Vec::new();
             for &peer in st.announcers[slot as usize].iter().chain(self.done.iter()) {
                 if peer == self.proposer
@@ -1132,14 +1161,12 @@ impl NearbyRescue {
                     room_waiters.push(peer);
                     continue;
                 };
-                let better = best.is_none_or(|(b, b_peer)| {
-                    (arrival.at, peer.as_bytes()) < (b.at, b_peer.as_bytes())
-                });
-                if better {
-                    best = Some((arrival, peer));
+                let rank = SupplierRank::new(paths, now, &arrival, ahead, &peer, self.seed);
+                if best.is_none_or(|(_, b_rank, _)| rank < b_rank) {
+                    best = Some((arrival, rank, peer));
                 }
             }
-            let Some((arrival, peer)) = best else {
+            let Some((arrival, _, peer)) = best else {
                 st.waits_for_room.extend(room_waiters);
                 continue;
             };
@@ -1422,6 +1449,39 @@ fn is_distant(paths: &PeerPaths, peer: &NodeId) -> bool {
         .is_some_and(|rtt| rtt > MAX_NEARBY_BACKUP_PULL_RTT)
 }
 
+/// Arrival estimates within this interval of each other tie (Plan 14).
+const TIE_BUCKET: Duration = Duration::from_millis(2);
+
+/// How a pull planner ranks one supplier for one slot (Plan 14): arrival
+/// in `TIE_BUCKET` steps, healthy before degraded, less owed first, then
+/// this node's random order for the block. Lexicographic `NodeId` order
+/// would send every nearby receiver to the same supplier.
+#[derive(Copy, Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct SupplierRank {
+    bucket: u128,
+    degraded: bool,
+    ahead: u64,
+    tiebreak: u64,
+}
+
+impl SupplierRank {
+    fn new(
+        paths: &PeerPaths,
+        now: Instant,
+        arrival: &Arrival,
+        ahead: u64,
+        peer: &NodeId,
+        seed: u64,
+    ) -> Self {
+        Self {
+            bucket: arrival.at.saturating_duration_since(now).as_nanos() / TIE_BUCKET.as_nanos(),
+            degraded: paths.is_degraded(peer),
+            ahead,
+            tiebreak: peer_tiebreak(seed, peer),
+        }
+    }
+}
+
 /// Picks a block's `Have` initial group (decision-26). With the nearby
 /// rescue on, the nearby peers come first, nearest first, so a peer in the
 /// same region hears of each part at once. The other slots follow main's
@@ -1434,15 +1494,23 @@ fn have_group(
     rng_seed: u64,
     nearby: Duration,
 ) -> Vec<NodeId> {
-    let mut near: Vec<(Duration, NodeId)> = peers
+    // Healthy peers first, then RTT in `TIE_BUCKET` steps, then this
+    // node's random order, so nearby receivers spread over equally near
+    // peers instead of all choosing the lowest ids (Plan 14).
+    let mut near: Vec<((bool, u128, u64), NodeId)> = peers
         .iter()
         .filter(|peer| is_nearby(paths, peer, nearby))
-        .filter_map(|&peer| Some((paths.get(&peer)?.min_rtt?, peer)))
+        .filter_map(|&peer| {
+            let rtt = paths.get(&peer)?.min_rtt?;
+            let key = (
+                paths.is_degraded(&peer),
+                rtt.as_nanos() / TIE_BUCKET.as_nanos(),
+                peer_tiebreak(rng_seed, &peer),
+            );
+            Some((key, peer))
+        })
         .collect();
-    near.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| a.1.as_bytes().cmp(b.1.as_bytes()))
-    });
+    near.sort_by_key(|&(key, _)| key);
     near.truncate(window);
     let mut group: Vec<NodeId> = near.into_iter().map(|(_, peer)| peer).collect();
     let rest: Vec<NodeId> = peers
@@ -1532,6 +1600,10 @@ struct StripeState {
     /// repair-round start. `None` until either happens, when the stripe
     /// counts from the block's clock.
     last_part_at: Option<Instant>,
+    /// Copies of each slot that arrived and wait for their proof, from any
+    /// peer: the block's `part_charges` by slot. The planner asks for no
+    /// second copy of a slot while one verifies (Plan 14).
+    verifying: HashMap<u32, u32>,
 }
 
 impl StripeState {
@@ -1571,6 +1643,7 @@ impl StripeState {
             job: None,
             assemblable: false,
             last_part_at: None,
+            verifying: HashMap::new(),
         }
     }
 
@@ -1599,15 +1672,39 @@ impl StripeState {
         true
     }
 
-    /// Unheld slots that a pull claim or a pending seed or push covers.
+    /// Whether a copy of `slot` arrived and waits for its proof.
+    fn verifying(&self, slot: u32) -> bool {
+        self.verifying.contains_key(&slot)
+    }
+
+    /// Whether a plan may ask a peer for `slot`: the slot is not held,
+    /// claimed, pending from a seed or push, or verifying.
+    fn open(&self, slot: u32, k: u32) -> bool {
+        !self.has(slot, k)
+            && !self.claims.contains_key(&slot)
+            && !self.incoming.contains_key(&slot)
+            && !self.verifying(slot)
+    }
+
+    /// Unheld slots that a pull claim, a pending seed or push, or a copy
+    /// awaiting its proof covers.
     fn pending_count(&self) -> u32 {
         let incoming_only = self
             .incoming
             .keys()
             .filter(|slot| !self.claims.contains_key(slot))
             .count();
+        let verifying_only = self
+            .verifying
+            .keys()
+            .filter(|slot| {
+                self.held.get(**slot as usize).is_some_and(Option::is_none)
+                    && !self.claims.contains_key(slot)
+                    && !self.incoming.contains_key(slot)
+            })
+            .count();
         // A stripe has at most `MAX_N` slots, so the count fits u32.
-        (self.claims.len() + incoming_only) as u32
+        (self.claims.len() + incoming_only + verifying_only) as u32
     }
 
     fn clear_buffers(&mut self) {
@@ -1618,6 +1715,7 @@ impl StripeState {
         self.tried.clear();
         self.waits_for_room.clear();
         self.job = None;
+        self.verifying.clear();
     }
 }
 
@@ -1700,6 +1798,9 @@ struct ActiveBlock {
     have_deadline: Option<Instant>,
     /// Parts received again after they were held.
     duplicates: u32,
+    /// This node's random seed for the block, which breaks ties between
+    /// equally good suppliers so receivers spread their pulls (Plan 14).
+    tiebreak_seed: u64,
 }
 
 impl ActiveBlock {
@@ -1738,7 +1839,40 @@ impl ActiveBlock {
             have_group: Vec::new(),
             have_deadline: None,
             duplicates: 0,
+            tiebreak_seed: 0,
         }
+    }
+
+    /// Charges `bytes` for a copy of part `index` from a session before
+    /// its proof, and counts the copy as verifying.
+    fn add_charge(&mut self, charge: (u32, NodeId, u64), bytes: u64) {
+        if self.part_charges.insert(charge, bytes).is_some() {
+            return;
+        }
+        if let Some((stripe, slot)) = self.meta.coding.split_index(charge.0) {
+            if let Some(st) = self.stripes.get_mut(stripe as usize) {
+                *st.verifying.entry(slot).or_default() += 1;
+            }
+        }
+    }
+
+    /// Releases a copy's charge. Returns its bytes and whether it was the
+    /// slot's last verifying copy, if the copy was charged.
+    fn take_charge(&mut self, charge: (u32, NodeId, u64)) -> Option<(u64, bool)> {
+        let bytes = self.part_charges.remove(&charge)?;
+        let mut last = false;
+        if let Some((stripe, slot)) = self.meta.coding.split_index(charge.0) {
+            if let Some(st) = self.stripes.get_mut(stripe as usize) {
+                if let Some(count) = st.verifying.get_mut(&slot) {
+                    *count -= 1;
+                    if *count == 0 {
+                        st.verifying.remove(&slot);
+                        last = true;
+                    }
+                }
+            }
+        }
+        Some((bytes, last))
     }
 
     /// Peer part bytes this block holds against the part buffer budget.
@@ -1957,7 +2091,7 @@ impl BlockTable {
             top: 0,
             verified: 0,
             verified_hash: None,
-            paths: PeerPaths::new(),
+            paths: PeerPaths::new().with_max_loss_ppm(config.holder_max_loss_ppm),
             admitting: HashMap::new(),
             work_to_block: HashMap::new(),
             pending: HashMap::new(),
@@ -2110,7 +2244,7 @@ impl BlockTable {
         if charged - replaced + bytes > budget {
             return Err(PartRefusal::LocalCapacity);
         }
-        block.part_charges.insert(charge, bytes);
+        block.add_charge(charge, bytes);
         block.first_part_at.get_or_insert(now);
         Ok(PartProofKey {
             coding: block.meta.coding,
@@ -2165,30 +2299,42 @@ impl BlockTable {
     /// Executes one synchronous state transition.
     pub fn step(&mut self, now: Instant, input: BlockInput) -> BlockStep {
         let mut step = BlockStep::default();
+        self.paths.tick(now);
+        self.step_input(now, input, &mut step);
+        // A late pull or push demotes its supplier at once (Plan 14).
+        for event in &step.events {
+            if let BlockEvent::PullLate { peer, .. } | BlockEvent::PushLate { peer, .. } = event {
+                self.paths.record_miss(*peer, now);
+            }
+        }
+        step
+    }
+
+    fn step_input(&mut self, now: Instant, input: BlockInput, step: &mut BlockStep) {
         match input {
             BlockInput::TipHeight { height, hash } => {
                 self.verified = height;
                 self.verified_hash = Some(hash);
-                self.raise_top(height, &mut step);
-                self.resubmit_parked(now, &mut step);
+                self.raise_top(height, step);
+                self.resubmit_parked(now, step);
             }
             BlockInput::ParentAdmitted { hash, height } => {
                 self.best_moves = self.best_moves.wrapping_add(1);
-                self.raise_top(height, &mut step);
-                self.wake_pending(now, hash, &mut step);
+                self.raise_top(height, step);
+                self.wake_pending(now, hash, step);
             }
             BlockInput::MetaReceived {
                 envelope,
                 from_peer,
                 session_gen,
             } => {
-                self.handle_meta_received(now, envelope, from_peer, session_gen, &mut step);
+                self.handle_meta_received(now, envelope, from_peer, session_gen, step);
             }
             BlockInput::HeaderAdmitted { work_id, result } => {
-                self.handle_header_admitted(now, work_id, result, &mut step);
+                self.handle_header_admitted(now, work_id, result, step);
             }
             BlockInput::UnknownParentChecked { work_id, verdict } => {
-                self.handle_unknown_parent_checked(now, work_id, verdict, &mut step);
+                self.handle_unknown_parent_checked(now, work_id, verdict, step);
             }
             BlockInput::CommitmentChecked {
                 work_id,
@@ -2196,14 +2342,14 @@ impl BlockTable {
                 peers,
                 rng_seed,
             } => {
-                self.handle_commitment_checked(now, work_id, ok, &peers, rng_seed, &mut step);
+                self.handle_commitment_checked(now, work_id, ok, &peers, rng_seed, step);
             }
             BlockInput::BlockAdmittedLocal {
                 height,
                 envelope,
                 parts,
             } => {
-                self.handle_block_admitted_local(now, height, envelope, parts, &mut step);
+                self.handle_block_admitted_local(now, height, envelope, parts, step);
             }
             BlockInput::PushFlagged {
                 peer,
@@ -2213,7 +2359,7 @@ impl BlockTable {
                 relay,
                 live,
             } => {
-                self.handle_push_flagged(peer, block_id, &indices, relay, &mut step);
+                self.handle_push_flagged(peer, block_id, &indices, relay, step);
                 // A session that is no longer live can't deliver, so its
                 // flag expects nothing and never takes a slot (bpv1-89).
                 if live {
@@ -2233,14 +2379,14 @@ impl BlockTable {
                 peer_states,
             } => {
                 let own = self.handle_session_ended((peer, session_gen), &peer_states);
-                self.plan_freed(now, peer, &own, &peer_states, &mut step);
+                self.plan_freed(now, peer, &own, &peer_states, step);
             }
             BlockInput::PeerBlockDone {
                 peer,
                 block_id,
                 peer_states,
             } => {
-                self.handle_peer_block_done(now, peer, block_id, &peer_states, &mut step);
+                self.handle_peer_block_done(now, peer, block_id, &peer_states, step);
             }
             BlockInput::PeerAnnounced {
                 peer,
@@ -2248,7 +2394,7 @@ impl BlockTable {
                 indices,
                 peer_states,
             } => {
-                self.handle_peer_announced(now, peer, block_id, &indices, &peer_states, &mut step);
+                self.handle_peer_announced(now, peer, block_id, &indices, &peer_states, step);
             }
             BlockInput::PlanPulls {
                 peer,
@@ -2256,7 +2402,7 @@ impl BlockTable {
                 stripe,
                 peer_states,
             } => {
-                self.plan_freed(now, peer, &[(block_id, stripe)], &peer_states, &mut step);
+                self.plan_freed(now, peer, &[(block_id, stripe)], &peer_states, step);
             }
             BlockInput::ReleaseClaims {
                 peer,
@@ -2275,10 +2421,10 @@ impl BlockTable {
                     stripe,
                     &slots,
                     reason,
-                    &mut step,
+                    step,
                 );
                 let own: &[(block::Hash, u32)] = if released { &[(block_id, stripe)] } else { &[] };
-                self.plan_freed(now, peer, own, &peer_states, &mut step);
+                self.plan_freed(now, peer, own, &peer_states, step);
             }
             BlockInput::InsertPart {
                 block_id,
@@ -2290,25 +2436,26 @@ impl BlockTable {
             } => {
                 // A part frees its session's room whether or not it is stored.
                 let own = self
-                    .handle_insert_part(
-                        now,
-                        block_id,
-                        part,
-                        (from_peer, session_gen),
-                        auth,
-                        &mut step,
-                    )
+                    .handle_insert_part(now, block_id, part, (from_peer, session_gen), auth, step)
                     .map(|stripe| (block_id, stripe));
-                self.plan_freed(now, from_peer, own.as_slice(), &peer_states, &mut step);
+                self.plan_freed(now, from_peer, own.as_slice(), &peer_states, step);
             }
             BlockInput::ReleasePartCharge {
                 block_id,
                 index,
                 from_peer,
                 session_gen,
+                peer_states,
             } => {
-                if let Some(block) = self.blocks.get_mut(&block_id) {
-                    block.part_charges.remove(&(index, from_peer, session_gen));
+                // A failed proof of a slot's last verifying copy reopens the
+                // slot, so plan its stripe again at once (Plan 14).
+                let reopened = self.blocks.get_mut(&block_id).and_then(|block| {
+                    let (_, last) = block.take_charge((index, from_peer, session_gen))?;
+                    let (stripe, _) = block.meta.coding.split_index(index)?;
+                    last.then_some(stripe)
+                });
+                if let Some(stripe) = reopened {
+                    self.plan_stripes(now, block_id, &[stripe], &peer_states, step);
                 }
             }
             BlockInput::StripeJobDone {
@@ -2317,29 +2464,28 @@ impl BlockTable {
                 stripe,
                 result,
             } => {
-                self.handle_stripe_checked(now, work_id, block_id, stripe, result, &mut step);
+                self.handle_stripe_checked(now, work_id, block_id, stripe, result, step);
             }
             BlockInput::BlockAssembled { work_id, block_id } => {
-                self.handle_block_assembled(now, work_id, block_id, &mut step);
+                self.handle_block_assembled(now, work_id, block_id, step);
             }
             BlockInput::VerifierVerdict {
                 work_id,
                 block_id,
                 verdict,
             } => {
-                self.handle_verifier_verdict(now, work_id, block_id, verdict, &mut step);
+                self.handle_verifier_verdict(now, work_id, block_id, verdict, step);
             }
             BlockInput::FallbackDone { block_id } => {
-                self.handle_fallback_done(block_id, &mut step);
+                self.handle_fallback_done(block_id, step);
             }
             BlockInput::ProposedCommitFailed { block_id } => {
-                self.handle_proposed_commit_failed(block_id, &mut step);
+                self.handle_proposed_commit_failed(block_id, step);
             }
             BlockInput::Tick { peer_states } => {
-                self.handle_tick(now, &peer_states, &mut step);
+                self.handle_tick(now, &peer_states, step);
             }
         }
-        step
     }
 
     /// Raises `top` to `height`, tells every session how far it rose, and
@@ -3047,6 +3193,7 @@ impl BlockTable {
             .copied()
             .filter(|peer| *peer != active.meta.proposer_node)
             .collect();
+        active.tiebreak_seed = rng_seed;
         active.have_group = have_group(
             &self.paths,
             &candidates,
@@ -3727,8 +3874,10 @@ impl BlockTable {
     /// the session flagged and has not delivered. With pipelined pulls
     /// (`pipeline_pulls`), a claimed part that arrived and
     /// waits for its proof is no longer owed: its bytes crossed the link.
+    /// A proof backlog keeps such parts owed, so the pull window holds back
+    /// the node's own requests until its verifiers catch up (Plan 14).
     fn owed_by_session(&self) -> HashMap<(NodeId, u64), Owed> {
-        let pipelined = self.config.pipeline_pulls;
+        let pipelined = self.config.pipeline_pulls && !self.proof_backed_up();
         let mut owed: HashMap<(NodeId, u64), Owed> = HashMap::new();
         for block in self.blocks.values() {
             let coding = block.meta.coding;
@@ -3755,6 +3904,14 @@ impl BlockTable {
             }
         }
         owed
+    }
+
+    /// Whether this node's unverified peer parts reach four times its
+    /// concurrent proof limit. A healthy node verifies a part in well under
+    /// a millisecond and stays far below it (Plan 14).
+    fn proof_backed_up(&self) -> bool {
+        let pending_proofs: usize = self.blocks.values().map(|b| b.part_charges.len()).sum();
+        pending_proofs >= self.config.verify_concurrency.max(1).saturating_mul(4)
     }
 
     /// The pull room of each pullable peer for one input's plans.
@@ -3797,6 +3954,7 @@ impl BlockTable {
     /// waiting for no peer's room.
     fn stripe_can_grant(&mut self, block_id: block::Hash, stripe: u32) -> bool {
         let nearby = self.config.nearby_backup_pull_rtt;
+        let proof_backed_up = self.proof_backed_up();
         let paths = &self.paths;
         let Some(block) = self
             .blocks
@@ -3814,11 +3972,11 @@ impl BlockTable {
                 return true;
             }
             let distant_tail = !nearby.is_zero()
+                && (!proof_backed_up || block.repair_round > 0)
                 && st.held_count.saturating_add(NEARBY_RESCUE_TAIL_PARTS) >= k
-                && st
-                    .incoming
-                    .iter()
-                    .any(|(&slot, pending)| slot < k && is_distant(paths, &pending.sender.0));
+                && st.incoming.iter().any(|(&slot, pending)| {
+                    slot < k && !st.verifying(slot) && is_distant(paths, &pending.sender.0)
+                });
             if distant_tail {
                 return true;
             }
@@ -3845,6 +4003,7 @@ impl BlockTable {
         room: &mut PullRoom,
         step: &mut BlockStep,
     ) {
+        let proof_backed_up = self.proof_backed_up();
         let Some(block) = self.blocks.get_mut(&block_id) else {
             return;
         };
@@ -3861,7 +4020,8 @@ impl BlockTable {
         };
         done_peers.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
         let nearby = self.config.nearby_backup_pull_rtt;
-        let rescue = NearbyRescue::new(&self.paths, block, nearby);
+        let rescue = NearbyRescue::new(&self.paths, block, nearby, proof_backed_up);
+        let seed = block.tiebreak_seed;
         let Some(st) = block.stripes.get_mut(stripe as usize) else {
             return;
         };
@@ -3875,15 +4035,13 @@ impl BlockTable {
         let mut needed = coding.k.saturating_sub(already);
 
         while needed > 0 && !room.is_empty() {
-            // Find the best `(slot, peer)` pair across all unclaimed, unheld slots:
-            // earliest arrival, then source before parity (`decision-10`), then slot and peer.
-            let mut best: Option<(Arrival, bool /* is_parity */, u32, NodeId)> = None;
+            // Find the best `(slot, peer)` pair across all open slots:
+            // earliest arrival bucket, then source before parity
+            // (`decision-10`), then slot, then the supplier rank.
+            let mut best: Option<((u128, bool, u32, SupplierRank), Arrival, u32, NodeId)> = None;
 
             for slot in 0..coding.n {
-                if st.has(slot, coding.k)
-                    || st.claims.contains_key(&slot)
-                    || st.incoming.contains_key(&slot)
-                {
+                if !st.open(slot, coding.k) {
                     continue;
                 }
                 let tried = &st.tried[slot as usize];
@@ -3906,18 +4064,15 @@ impl BlockTable {
                     else {
                         continue;
                     };
-                    let is_parity = slot >= coding.k;
-                    let better = best.is_none_or(|(b, b_parity, b_slot, b_peer)| {
-                        (arrival.at, is_parity, slot, peer.as_bytes())
-                            < (b.at, b_parity, b_slot, b_peer.as_bytes())
-                    });
-                    if better {
-                        best = Some((arrival, is_parity, slot, peer));
+                    let rank = SupplierRank::new(&self.paths, now, &arrival, ahead, &peer, seed);
+                    let key = (rank.bucket, slot >= coding.k, slot, rank);
+                    if best.as_ref().is_none_or(|(b_key, ..)| key < *b_key) {
+                        best = Some((key, arrival, slot, peer));
                     }
                 }
             }
 
-            let Some((arrival, _, slot, peer)) = best else {
+            let Some((_, arrival, slot, peer)) = best else {
                 break;
             };
 
@@ -3944,10 +4099,7 @@ impl BlockTable {
         // the loop would have granted it one. The stripe waits for them.
         if needed > 0 {
             for slot in 0..coding.n {
-                if st.has(slot, coding.k)
-                    || st.claims.contains_key(&slot)
-                    || st.incoming.contains_key(&slot)
-                {
+                if !st.open(slot, coding.k) {
                     continue;
                 }
                 let tried = &st.tried[slot as usize];
@@ -3996,9 +4148,7 @@ impl BlockTable {
             let block = self.blocks.get_mut(&block_id)?;
             // 03 §4: every peer part is charged before proof. Removing the charge
             // here releases it on every early return; storing the part keeps it.
-            let charge = block
-                .part_charges
-                .remove(&(index, from_peer, session_gen))?;
+            let (charge, _) = block.take_charge((index, from_peer, session_gen))?;
             if matches!(block.phase, BlockPhase::Retired | BlockPhase::Fallback) {
                 return None;
             }

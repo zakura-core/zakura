@@ -2528,6 +2528,7 @@ fn finish_part_proof(
                 index: token.index,
                 from_peer: peer,
                 session_gen: token.session_gen,
+                peer_states: Vec::new(),
             },
         )));
     }
@@ -2922,6 +2923,7 @@ async fn run_peer_routine(
                 index: token.index,
                 from_peer: peer_node,
                 session_gen: token.session_gen,
+                peer_states: Vec::new(),
             });
         }
     }

@@ -101,54 +101,187 @@ pub struct RateSample {
     pub last_at: Instant,
 }
 
-/// A windowed max over delivery-rate samples in two `RATE_WINDOW` slots, in
-/// constant space. A new sample rotates the slots, so a sample counts until a
-/// sample one to two windows later replaces it, or the session ends. A peer
-/// that stops delivering keeps its last rate; the late timer and the liveness
-/// rule, not this window, handle that peer.
+/// A recency-weighted delivery rate over BPv1 delivery-rate samples
+/// (Plan 14). A higher sample moves the rate halfway to it, and a lower one
+/// a quarter of the way, so a supplier that slows registers within one or
+/// two blocks. A sample after two quiet `RATE_WINDOW`s replaces the rate.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
-struct RateWindow {
-    current_from: Option<Instant>,
-    current: u64,
-    previous: u64,
+struct RateEwma {
+    at: Option<Instant>,
+    rate: u64,
 }
 
-impl RateWindow {
-    fn record(&mut self, at: Instant, rate: u64) {
-        match self.current_from {
-            Some(from) if at.saturating_duration_since(from) < RATE_WINDOW => {}
-            Some(from) if at.saturating_duration_since(from) < RATE_WINDOW * 2 => {
-                self.previous = self.current;
-                self.current = 0;
-                self.current_from = Some(from + RATE_WINDOW);
-            }
-            _ => {
-                self.previous = 0;
-                self.current = 0;
-                self.current_from = Some(at);
-            }
-        }
-        self.current = self.current.max(rate);
+impl RateEwma {
+    fn record(&mut self, at: Instant, sample: u64) {
+        let stale = self
+            .at
+            .is_none_or(|last| at.saturating_duration_since(last) >= RATE_WINDOW * 2);
+        let (old, sample) = (u128::from(self.rate), u128::from(sample));
+        let rate = if stale || old == 0 {
+            sample
+        } else if sample >= old {
+            (old + sample).div_ceil(2)
+        } else {
+            (old * 3 + sample) / 4
+        };
+        self.rate = u64::try_from(rate).unwrap_or(u64::MAX);
+        self.at = Some(self.at.map_or(at, |last| last.max(at)));
     }
 
-    fn max(&self) -> u64 {
-        self.current.max(self.previous)
+    fn get(&self) -> u64 {
+        self.rate
     }
+}
+
+/// How long a peer's deadline-miss score takes to halve (Plan 14).
+pub const MISS_HALF_LIFE: Duration = Duration::from_secs(30);
+
+/// One deadline miss, in the milli-miss units of [`PeerPaths::decayed_misses_milli`].
+const MISS_UNIT: u32 = 1_000;
+
+/// A peer whose decayed miss score reaches this many misses is degraded.
+pub const DEGRADED_MISSES: u32 = 3;
+
+/// A decayed miss score below this ignores the transport's sticky rate.
+const RECENT_MISS_MILLI: u32 = MISS_UNIT / 4;
+
+/// The default [`PeerPaths::is_degraded`] loss threshold: 2.5% (Plan 14).
+pub const DEFAULT_HOLDER_MAX_LOSS_PPM: u32 = 25_000;
+
+/// A deadline-miss score at `at`, in milli-misses, that halves every
+/// [`MISS_HALF_LIFE`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct MissScore {
+    milli: u32,
+    at: Instant,
+}
+
+impl MissScore {
+    /// The score at `now`: whole half-lives shift it, and the rest of a
+    /// half-life scales it linearly toward the next halving.
+    fn at(&self, now: Instant) -> u32 {
+        let elapsed = now.saturating_duration_since(self.at).as_nanos();
+        let half = MISS_HALF_LIFE.as_nanos();
+        let halvings = elapsed / half;
+        if halvings >= 32 {
+            return 0;
+        }
+        let shifted = u128::from(self.milli >> halvings);
+        let rest = elapsed % half;
+        // 2^-x is about 1 - x/2 within one half-life.
+        let scaled = shifted - shifted * rest / (2 * half);
+        u32::try_from(scaled).unwrap_or(u32::MAX)
+    }
+}
+
+/// `rate` scaled down for the peer's path loss and recent deadline misses:
+/// `rate * 1e6 / (1e6 + 8 * loss_ppm + 500_000 * misses)`. At 0.1% loss
+/// and no misses the rate drops 0.8%; at 10% loss and two misses it drops
+/// about 2.8 times.
+pub fn effective_rate(rate: u64, loss_ppm: u32, misses_milli: u32) -> u64 {
+    let loss = u128::from(loss_ppm.min(500_000));
+    let misses = u128::from(misses_milli);
+    let denominator = 1_000_000 + 8 * loss + 500 * misses;
+    let scaled = u128::from(rate) * 1_000_000 / denominator;
+    u64::try_from(scaled).unwrap_or(u64::MAX).max(1)
 }
 
 /// Pure per-node table of peer path estimates.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct PeerPaths {
     entries: HashMap<NodeId, PathEstimate>,
     /// Per-response delivery-rate samples, per live connection (decision-21).
-    samples: HashMap<NodeId, RateWindow>,
+    samples: HashMap<NodeId, RateEwma>,
+    /// Decaying deadline-miss scores of peers that turned a pull or push
+    /// late (Plan 14).
+    misses: HashMap<NodeId, MissScore>,
     medians: Medians,
+    /// Loss above which a peer is degraded, in parts per million.
+    max_loss_ppm: u32,
+    /// The latest time the table has seen, which decays miss scores.
+    now: Option<Instant>,
+}
+
+impl Default for PeerPaths {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            samples: HashMap::new(),
+            misses: HashMap::new(),
+            medians: Medians::default(),
+            max_loss_ppm: DEFAULT_HOLDER_MAX_LOSS_PPM,
+            now: None,
+        }
+    }
 }
 
 impl PeerPaths {
     /// Creates an empty path table.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Sets the loss above which [`Self::is_degraded`] marks a peer.
+    pub fn with_max_loss_ppm(mut self, max_loss_ppm: u32) -> Self {
+        self.max_loss_ppm = max_loss_ppm;
+        self
+    }
+
+    /// Advances the table's clock, which decays miss scores.
+    pub fn tick(&mut self, now: Instant) {
+        if self.now.is_none_or(|seen| now > seen) {
+            self.now = Some(now);
+        }
+    }
+
+    /// Records that `peer` turned a pull or push late (Plan 14). Its miss
+    /// score rises by one, and its delivery rate halves, down to the
+    /// unmeasured rate, so the next plan prefers another supplier.
+    pub fn record_miss(&mut self, peer: NodeId, now: Instant) {
+        self.tick(now);
+        let milli = self.decayed_misses_milli(&peer).saturating_add(MISS_UNIT);
+        self.misses.insert(peer, MissScore { milli, at: now });
+        let base = self
+            .samples
+            .get(&peer)
+            .map(RateEwma::get)
+            .filter(|&rate| rate > 0)
+            .or_else(|| self.entries.get(&peer).and_then(|e| e.rate_in));
+        if let Some(base) = base {
+            let halved = (base / 2).max(base.min(DEFAULT_UNMEASURED_RATE_BPS));
+            self.samples.insert(
+                peer,
+                RateEwma {
+                    at: Some(now),
+                    rate: halved,
+                },
+            );
+        }
+        self.recompute_medians();
+    }
+
+    /// `peer`'s miss score at the table's clock, in thousandths of a miss.
+    pub fn decayed_misses_milli(&self, peer: &NodeId) -> u32 {
+        let Some(score) = self.misses.get(peer) else {
+            return 0;
+        };
+        self.now.map_or(score.milli, |now| score.at(now))
+    }
+
+    /// Whether `peer` is degraded: its path loss exceeds the configured
+    /// maximum, or it missed [`DEGRADED_MISSES`] deadlines recently.
+    pub fn is_degraded(&self, peer: &NodeId) -> bool {
+        let lossy = self
+            .get(peer)
+            .and_then(|path| path.loss_ppm)
+            .is_some_and(|loss| loss > self.max_loss_ppm);
+        lossy || self.decayed_misses_milli(peer) >= DEGRADED_MISSES * MISS_UNIT
+    }
+
+    /// `rate` scaled by `peer`'s loss and recent misses ([`effective_rate`]).
+    fn penalized(&self, peer: &NodeId, rate: u64) -> u64 {
+        let loss = self.get(peer).and_then(|path| path.loss_ppm).unwrap_or(0);
+        effective_rate(rate, loss, self.decayed_misses_milli(peer))
     }
 
     /// The bytes `peer` delivers in one RTT at its pull bandwidth: one
@@ -197,6 +330,7 @@ impl PeerPaths {
             .max(Duration::from_millis(1));
         let rate = u128::from(sample.bytes).saturating_mul(1_000_000_000) / transfer.as_nanos();
         let rate = u64::try_from(rate).unwrap_or(u64::MAX);
+        self.tick(sample.last_at);
         self.samples
             .entry(peer)
             .or_default()
@@ -205,20 +339,22 @@ impl PeerPaths {
         rate
     }
 
-    /// `peer`'s bandwidth to this node: the windowed max of its delivery-rate
-    /// samples and the transport's `rate_in` (decision-21).
+    /// `peer`'s bandwidth to this node: the larger of its recency-weighted
+    /// delivery rate and the transport's `rate_in` (decision-21). The
+    /// transport keeps a windowed max, so a peer that missed a deadline in
+    /// the last minute uses its delivery rate alone (Plan 14).
     fn bw_in(&self, peer: &NodeId) -> Option<u64> {
-        let sampled = self
-            .samples
-            .get(peer)
-            .map(RateWindow::max)
-            .filter(|&r| r > 0);
+        let sampled = self.samples.get(peer).map(RateEwma::get).filter(|&r| r > 0);
         let rate_in = self.entries.get(peer).and_then(|e| e.rate_in);
+        if sampled.is_some() && self.decayed_misses_milli(peer) >= RECENT_MISS_MILLI {
+            return sampled;
+        }
         rate_in.max(sampled)
     }
 
     /// Drops the path entry when a connection ends (`bpv1-65`).
     pub fn remove(&mut self, peer: &NodeId) -> bool {
+        self.misses.remove(peer);
         let had_samples = self.samples.remove(peer).is_some();
         let removed = self.entries.remove(peer).is_some();
         if removed || had_samples {
@@ -275,6 +411,10 @@ impl PeerPaths {
         now: Instant,
     ) -> Arrival {
         let (rtt, rate_bps) = self.resolve(peer, direction);
+        let rate_bps = match direction {
+            PathDirection::Pull => self.penalized(peer, rate_bps),
+            PathDirection::Seed => rate_bps,
+        };
         Arrival {
             at: now + arrival_duration(rtt, ahead_bytes.saturating_add(bytes), rate_bps),
             rtt,
@@ -320,9 +460,10 @@ impl PeerPaths {
             .saturating_add(arrival_duration(rtt, pushed_bytes, push_rate))
     }
 
-    /// Estimates a holder's push finish for one copy of each pushed part per
-    /// recipient, with a penalty from the locally observed path loss.
-    /// `egress_cap` bounds the holder's push rate before the penalty.
+    /// Estimate full holder egress with a penalty from the locally observed
+    /// path loss and the holder's recent deadline misses
+    /// ([`effective_rate`]). `egress_cap` bounds the holder's push rate
+    /// before the penalty.
     pub fn push_arrival_with_loss(
         &self,
         holder: &NodeId,
@@ -333,15 +474,10 @@ impl PeerPaths {
     ) -> Duration {
         let (rtt, rate) = self.resolve(holder, PathDirection::Pull);
         let rate = egress_cap.map_or(rate, |cap| rate.min(cap.max(1)));
-        let loss = self
-            .get(holder)
-            .and_then(|path| path.loss_ppm)
-            .unwrap_or(0)
-            .min(500_000);
-        let rate = (u128::from(rate) * u128::from(1_000_000 - loss)).div_ceil(1_000_000) as u64;
+        let rate = self.penalized(holder, rate);
         let egress_bytes = pushed_bytes.saturating_mul(recipients.max(1));
         self.seed_time(holder, seed_bytes)
-            .saturating_add(arrival_duration(rtt, egress_bytes, rate.max(1)))
+            .saturating_add(arrival_duration(rtt, egress_bytes, rate))
     }
 
     /// The `spread` holder policy's candidates: nearby, low-loss peers
@@ -369,7 +505,7 @@ impl PeerPaths {
         let mut ordered = candidates.to_vec();
         let quality = |peer: &NodeId| {
             let estimate = self.get(peer).unwrap_or_default();
-            let lossy = estimate.loss_ppm.is_some_and(|loss| loss > 150_000);
+            let lossy = self.is_degraded(peer);
             let nearby = estimate.min_rtt.is_some_and(|rtt| rtt <= nearby);
             (lossy, !nearby)
         };

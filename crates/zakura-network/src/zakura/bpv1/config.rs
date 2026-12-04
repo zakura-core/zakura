@@ -22,6 +22,7 @@ use super::{
         BlockConfig, DEFAULT_MAX_CONCURRENT_BLOCKS, DEFAULT_PART_BUFFER_BYTES,
         MAX_NEARBY_BACKUP_PULL_RTT,
     },
+    paths::DEFAULT_HOLDER_MAX_LOSS_PPM,
     peer::{PeerConfig, DEFAULT_EARLY_AGE, DEFAULT_EARLY_PEER_BYTES_CAP},
     profile::Profile,
     wire::{CONTROL_FRAME_CAP, DATA_FRAME_CAP, PART_RULE},
@@ -174,6 +175,15 @@ pub struct ZakuraBpv1Config {
     /// the longest links first. Only the proposer reads this setting, so
     /// nodes with either value interoperate.
     pub holder_policy: HolderPolicy,
+    /// Path loss above which a peer is degraded, in parts per million.
+    /// Default: 25,000 (2.5%). Must be at most 1,000,000.
+    ///
+    /// A degraded peer, or one that turned three pulls or pushes late
+    /// within about a minute, ranks after healthy peers as a supplier and in
+    /// the `Have` initial group. As proposer with `holder_policy = "spread"`,
+    /// this node pushes through degraded holders only when the healthy
+    /// holders are too few.
+    pub holder_max_loss_ppm: u32,
     /// Experimental nearby-peer straggler rescue, in milliseconds. Default:
     /// 0, which turns it off. Must be at most 50.
     ///
@@ -219,6 +229,7 @@ impl Default for ZakuraBpv1Config {
             proposer_direct_copies: false,
             proposer_source_first_push: false,
             holder_policy: HolderPolicy::Legacy,
+            holder_max_loss_ppm: DEFAULT_HOLDER_MAX_LOSS_PPM,
             nearby_backup_pull_rtt_ms: 0,
             pipeline_pulls: false,
             max_sessions: DEFAULT_MAX_BPV1_SESSIONS,
@@ -237,6 +248,9 @@ impl ZakuraBpv1Config {
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.max_sessions == 0 {
             return Err("bpv1.max_sessions must be > 0");
+        }
+        if self.holder_max_loss_ppm > 1_000_000 {
+            return Err("bpv1.holder_max_loss_ppm must be at most 1000000");
         }
         if self.nearby_backup_pull_rtt_ms > MAX_NEARBY_BACKUP_PULL_RTT.as_millis() as u64 {
             return Err("bpv1.nearby_backup_pull_rtt_ms must be at most 50");
@@ -275,6 +289,8 @@ impl ZakuraBpv1Config {
             have_pacing,
             nearby_backup_pull_rtt: Duration::from_millis(self.nearby_backup_pull_rtt_ms),
             pipeline_pulls: self.pipeline_pulls,
+            verify_concurrency: self.verify_concurrency,
+            holder_max_loss_ppm: self.holder_max_loss_ppm,
         }
     }
 }

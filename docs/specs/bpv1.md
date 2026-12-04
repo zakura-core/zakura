@@ -1554,7 +1554,11 @@ many as there are pushed parts. It prices each holder's fanout to every
 expected recipient with the locally observed path loss, at no more than a
 fixed aggregate egress rate. It deals the pushed parts slot by slot across the
 stripes and queues the seeds of the longest links first. The cap and deal-2
-stay as above, so bpv1-67 holds and nodes interoperate.
+stay as above, so bpv1-67 holds and nodes interoperate. Under `spread`, the
+proposer leaves out degraded neighbours, whose path loss exceeds
+`holder_max_loss_ppm` or who recently missed three pull or push deadlines,
+when the healthy neighbours number at least `k / 2` and can push every stripe
+at three parts or fewer each.
 
 A direct copy carries the push flag only, so it never starts a second holder
 push. A direct copy can cross the holder push of the same part; the receiver

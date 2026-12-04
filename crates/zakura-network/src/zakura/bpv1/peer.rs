@@ -331,6 +331,8 @@ pub struct RecvWantEnd {
     pub want_id: u32,
     /// Number of parts server reports sending.
     pub sent: u16,
+    /// Why the server ended the `Want`.
+    pub reason: WantEndReason,
 }
 
 /// Local `BlockTable` retired `block_id`.
@@ -747,12 +749,16 @@ pub enum PeerEvent {
     },
     /// Outgoing `Want` ended by `WantEnd`.
     WantEnded {
+        /// Block consensus hash.
+        block_id: block::Hash,
         /// Request id.
         want_id: u32,
         /// Parts server reported sending.
         sent: u16,
         /// Parts receiver attributed to this `Want`.
         attributed: u16,
+        /// Why the server ended the `Want`.
+        reason: WantEndReason,
     },
     /// Outgoing `Want` exceeded `SLOW_X * estimated_time` (bpv1-64).
     WantLate {
@@ -1205,6 +1211,15 @@ impl PeerState {
     /// Session generation identifier.
     pub fn session_gen(&self) -> u64 {
         self.session_gen
+    }
+
+    /// The block of the peer's `Want` `want_id` whose `WantEnd` waits to be
+    /// written.
+    pub fn unwritten_end_block(&self, want_id: u32) -> Option<block::Hash> {
+        self.unwritten_ends
+            .iter()
+            .find(|(id, _)| *id == want_id)
+            .map(|(_, want)| want.block_id)
     }
 
     /// Remote peer's authenticated node identity.
@@ -2440,7 +2455,11 @@ impl PeerState {
     }
 
     fn handle_recv_want_end(&mut self, now: Instant, end: RecvWantEnd, step: &mut PeerStep) {
-        let RecvWantEnd { want_id, sent } = end;
+        let RecvWantEnd {
+            want_id,
+            sent,
+            reason,
+        } = end;
         // bpv1-29 / bpv1-30 / close-18: must match live Want, sent <= popcount, sent >= attributed.
         let Some(want) = self.wants_out.remove(&want_id) else {
             self.close_protocol(BPV1_DATA_KIND, Bpv1CloseRow::Row18BadWantEnd, step);
@@ -2462,9 +2481,11 @@ impl PeerState {
         let unreceived_slots = want.unreceived_slots();
 
         step.events.push(PeerEvent::WantEnded {
+            block_id: want.block_id,
             want_id,
             sent,
             attributed,
+            reason,
         });
         // decision-21: a `Want` that received parts yields one rate sample,
         // ahead of the re-plan its end triggers.

@@ -513,6 +513,7 @@ enum MeshFrame {
     WantEnd {
         want_id: u32,
         sent: u16,
+        reason: WantEndReason,
     },
 }
 
@@ -1156,8 +1157,20 @@ impl MachineMesh {
                 );
                 self.send(node, peer, MeshFrame::Part { block_id, part });
             }
-            PeerOutput::SendWantEnd { want_id, sent, .. } => {
-                self.send(node, peer, MeshFrame::WantEnd { want_id, sent });
+            PeerOutput::SendWantEnd {
+                want_id,
+                sent,
+                reason,
+            } => {
+                self.send(
+                    node,
+                    peer,
+                    MeshFrame::WantEnd {
+                        want_id,
+                        sent,
+                        reason,
+                    },
+                );
                 // The mesh hands each frame to its link at once, so it
                 // reports the end written, as the data writer does.
                 self.step_peer(node, peer, PeerInput::WantEndWritten);
@@ -1483,9 +1496,15 @@ impl MachineMesh {
                 frame_bytes: 33 + form.indices_len(indices.len()),
                 indices,
             }),
-            MeshFrame::WantEnd { want_id, sent, .. } => {
-                PeerInput::RecvWantEnd(RecvWantEnd { want_id, sent })
-            }
+            MeshFrame::WantEnd {
+                want_id,
+                sent,
+                reason,
+            } => PeerInput::RecvWantEnd(RecvWantEnd {
+                want_id,
+                sent,
+                reason,
+            }),
         };
         self.step_peer(to, from, input);
     }
@@ -1518,7 +1537,15 @@ impl MachineMesh {
             MeshFrame::Control(Bpv1Message::Want { want_id, .. })
                 if script == Adversary::LiesThenEmpty =>
             {
-                self.enqueue(adversary, from, MeshFrame::WantEnd { want_id, sent: 0 });
+                self.enqueue(
+                    adversary,
+                    from,
+                    MeshFrame::WantEnd {
+                        want_id,
+                        sent: 0,
+                        reason: WantEndReason::UnknownBlock,
+                    },
+                );
             }
             _ => {}
         }

@@ -474,7 +474,11 @@ fn decode(
             } else {
                 u16::try_from(requested).unwrap_or(u16::MAX)
             };
-            PeerInput::RecvWantEnd(RecvWantEnd { want_id, sent })
+            PeerInput::RecvWantEnd(RecvWantEnd {
+                want_id,
+                sent,
+                reason: WantEndReason::Served,
+            })
         }
         16 => PeerInput::LocalStripeDone {
             block_id: block.id,

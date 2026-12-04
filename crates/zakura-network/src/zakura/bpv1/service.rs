@@ -624,6 +624,7 @@ impl SharedNode {
                     };
                     tracing::debug!(target: "bpv1_stage", %block_id, stripe, job = label,
                         "stripe_job_started");
+                    let started = Instant::now();
                     metrics::gauge!("zakura.p2p.bpv1.work.leases", "kind" => label).increment(1.0);
                     let res = task::spawn_blocking(move || {
                         decode_and_check_stripe(&coding, &enc_id, stripe, &held).map_err(|_| ())
@@ -631,6 +632,9 @@ impl SharedNode {
                     .await
                     .unwrap_or(Err(()));
                     metrics::gauge!("zakura.p2p.bpv1.work.leases", "kind" => label).decrement(1.0);
+                    tracing::debug!(target: "bpv1_stage", %block_id, stripe, job = label,
+                        ok = res.is_ok(), duration_ms = started.elapsed().as_millis(),
+                        "stripe_job_finished");
                     node.drive(BlockInput::StripeJobDone {
                         work_id,
                         block_id,
@@ -1593,6 +1597,9 @@ impl Session {
     async fn apply(&mut self, now: Instant, input: PeerInput) -> bool {
         if let PeerInput::PullGranted(grant) = &input {
             self.pulls.granted_arrival = Some(grant.arrival);
+            tracing::debug!(target: "bpv1_stage", block_id = %grant.block_id,
+                peer = ?self.peer_node, stripe = grant.stripe, requested = ?grant.requested,
+                session_gen = self.state.session_gen(), "pull_granted");
         }
         let step = self.state.step(now, input);
         self.early_data_bytes
@@ -1755,6 +1762,7 @@ impl Session {
                             "holder_push_queued");
                     }
                     self.data.push(DataQueueItem::FlaggedPart {
+                        holder_push: true,
                         block_id,
                         stripe,
                         part,
@@ -1776,6 +1784,7 @@ impl Session {
                     .map(|(s, _)| s)
                     .unwrap_or(0);
                 self.data.push(DataQueueItem::FlaggedPart {
+                    holder_push: false,
                     block_id,
                     stripe,
                     part,
@@ -1835,6 +1844,9 @@ impl Session {
                     let Ok(_permit) = sem.acquire_owned().await else {
                         return;
                     };
+                    tracing::debug!(target: "bpv1_stage", block_id = %token.block_id, ?peer,
+                        index = token.index, session_gen = token.session_gen,
+                        "part_proof_started");
                     // The blocking task shares the frame, so a retry after a
                     // local task error needs no copy of it.
                     let payload = Arc::new(payload);
@@ -1902,25 +1914,39 @@ impl Session {
         match written {
             Written::Part {
                 block_id,
+                stripe,
                 index,
                 bytes,
                 push,
-            } => self.part_written(block_id, index, bytes, push),
+            } => self.part_written(block_id, stripe, index, bytes, push, false),
             Written::FlaggedPart {
                 block_id,
+                stripe,
                 index,
                 bytes,
                 flags,
+                holder_push,
             } => {
                 self.have_written(block_id, flags, &[index]);
-                self.part_written(block_id, index, bytes, true);
+                self.part_written(block_id, stripe, index, bytes, true, holder_push);
             }
             Written::Have {
                 block_id,
                 flags,
                 indices,
             } => self.have_written(block_id, flags, &indices),
-            Written::WantEnd => {
+            Written::WantEnd {
+                want_id,
+                sent,
+                reason,
+            } => {
+                // The supplier logs the receiver as `peer`.
+                if tracing::enabled!(target: "bpv1_stage", tracing::Level::DEBUG) {
+                    if let Some(block_id) = self.state.unwritten_end_block(want_id) {
+                        tracing::debug!(target: "bpv1_stage", %block_id, peer = ?self.peer_node,
+                            want_id, sent, ?reason, session_gen = conn_id, "want_end_sent");
+                    }
+                }
                 if !self.apply(Instant::now(), PeerInput::WantEndWritten).await {
                     return false;
                 }
@@ -1942,9 +1968,18 @@ impl Session {
             session_gen = self.state.session_gen(), "have_written");
     }
 
-    fn part_written(&mut self, block_id: block::Hash, index: u32, bytes: u64, push: bool) {
+    fn part_written(
+        &mut self,
+        block_id: block::Hash,
+        stripe: u32,
+        index: u32,
+        bytes: u64,
+        push: bool,
+        holder_push: bool,
+    ) {
         tracing::debug!(target: "bpv1_stage", %block_id, peer = ?self.peer_node,
-            index, bytes, push, session_gen = self.state.session_gen(), "part_written");
+            stripe, index, bytes, push, holder_push, session_gen = self.state.session_gen(),
+            "part_written");
         self.node
             .drive(BlockInput::PartUploaded { block_id, bytes });
         if push {
@@ -1959,6 +1994,7 @@ impl Session {
 pub(super) enum Written {
     Part {
         block_id: block::Hash,
+        stripe: u32,
         index: u32,
         bytes: u64,
         /// A part behind a flagged `Have`: a holder push or a proposer seed
@@ -1967,16 +2003,23 @@ pub(super) enum Written {
     },
     FlaggedPart {
         block_id: block::Hash,
+        stripe: u32,
         index: u32,
         bytes: u64,
         flags: HaveFlags,
+        /// This node relays a proposer's seed as its holder.
+        holder_push: bool,
     },
     Have {
         block_id: block::Hash,
         flags: HaveFlags,
         indices: Vec<u32>,
     },
-    WantEnd,
+    WantEnd {
+        want_id: u32,
+        sent: u16,
+        reason: WantEndReason,
+    },
     /// The block a `HeaderMeta` names, when stage tracing is on.
     HeaderMeta(Option<block::Hash>),
 }
@@ -1989,11 +2032,12 @@ impl Written {
             }
             DataQueueItem::Part {
                 block_id,
+                stripe,
                 part,
                 push,
-                ..
             } => Written::Part {
                 block_id,
+                stripe,
                 index: part.index(),
                 // usize -> u64 widens on every supported target.
                 bytes: part.wire_payload().len() as u64,
@@ -2001,14 +2045,18 @@ impl Written {
             },
             DataQueueItem::FlaggedPart {
                 block_id,
+                stripe,
                 part,
                 flags,
+                holder_push,
                 ..
             } => Written::FlaggedPart {
                 block_id,
+                stripe,
                 index: part.index(),
                 bytes: part.wire_payload().len() as u64,
                 flags,
+                holder_push,
             },
             DataQueueItem::Have {
                 block_id,
@@ -2020,7 +2068,15 @@ impl Written {
                 flags,
                 indices,
             },
-            DataQueueItem::WantEnd { .. } => Written::WantEnd,
+            DataQueueItem::WantEnd {
+                want_id,
+                sent,
+                reason,
+            } => Written::WantEnd {
+                want_id,
+                sent,
+                reason,
+            },
         }
     }
 }
@@ -2155,6 +2211,8 @@ pub(super) struct DataWriter {
     send: FramedSend,
     pub(super) queue: Bpv1FifoQueue,
     in_flight: Option<(Written, BoxFuture<'static, bool>)>,
+    /// The peer this writer sends to, for stage tracing.
+    peer: Option<NodeId>,
 }
 
 impl DataWriter {
@@ -2163,7 +2221,30 @@ impl DataWriter {
             send,
             queue: Bpv1FifoQueue::default(),
             in_flight: None,
+            peer: None,
         }
+    }
+
+    pub(super) fn with_peer(mut self, peer: NodeId) -> Self {
+        self.peer = Some(peer);
+        self
+    }
+
+    /// Traces the holder push `item` that starts its write.
+    fn trace_holder_push(&self, item: &DataQueueItem) {
+        let DataQueueItem::FlaggedPart {
+            block_id,
+            stripe,
+            part,
+            holder_push: true,
+            ..
+        } = item
+        else {
+            return;
+        };
+        let (peer, index) = (self.peer, part.index());
+        tracing::debug!(target: "bpv1_stage", %block_id, ?peer, stripe, index,
+            "holder_push_write_started");
     }
 
     /// Queues `item` behind every queued item and starts writing if idle.
@@ -2186,6 +2267,9 @@ impl DataWriter {
             return;
         }
         while let Some(item) = self.queue.pop_front() {
+            if tracing::enabled!(target: "bpv1_stage", tracing::Level::DEBUG) {
+                self.trace_holder_push(&item);
+            }
             let Some(frame) = item.encode() else {
                 continue;
             };
@@ -2292,9 +2376,15 @@ pub(super) fn data_input(frame: Frame) -> Result<PeerInput, Bpv1CloseRow> {
                     indices,
                     frame_bytes: frame.payload.len(),
                 }),
-                Ok(Bpv1Message::WantEnd { want_id, sent, .. }) => {
-                    PeerInput::RecvWantEnd(RecvWantEnd { want_id, sent })
-                }
+                Ok(Bpv1Message::WantEnd {
+                    want_id,
+                    sent,
+                    reason,
+                }) => PeerInput::RecvWantEnd(RecvWantEnd {
+                    want_id,
+                    sent,
+                    reason,
+                }),
                 // A `Have` flags byte other than none, push, or push and relay,
                 // each with or without the bitmap bit, is a reserved flag
                 // (decision-24, decision-33).
@@ -2329,7 +2419,7 @@ async fn run_peer_routine(
         node: Arc::clone(&node),
         peer_node,
         ctrl: ControlWriter::new(ctrl_send),
-        data: DataWriter::new(data_send),
+        data: DataWriter::new(data_send).with_peer(peer_node),
         verify_tx,
         pulls: PullTelemetry::default(),
         pushes: PushTelemetry::default(),
@@ -2707,6 +2797,16 @@ fn record_close_metric(cause: Bpv1CloseCause) {
 
 fn record_peer_event(event: &PeerEvent, peer: &NodeId) {
     match event {
+        PeerEvent::WantEnded {
+            block_id,
+            want_id,
+            sent,
+            attributed,
+            reason,
+        } => {
+            tracing::debug!(target: "bpv1_stage", %block_id, ?peer, want_id, sent, attributed,
+                ?reason, "want_end_read");
+        }
         PeerEvent::PartDropped {
             block_id,
             index,
@@ -2782,8 +2882,20 @@ fn record_peer_event(event: &PeerEvent, peer: &NodeId) {
 
 fn record_block_event(event: &BlockEvent) {
     match event {
-        BlockEvent::PushLate { .. } => {
+        BlockEvent::PushLate { peer, block_id } => {
             metrics::counter!("zakura.p2p.bpv1.push.late_released").increment(1);
+            tracing::debug!(target: "bpv1_stage", %block_id, ?peer, "push_late");
+        }
+        BlockEvent::PullLate {
+            peer,
+            block_id,
+            stripe,
+            slot,
+        } => {
+            tracing::debug!(target: "bpv1_stage", %block_id, ?peer, stripe, slot, "pull_late");
+        }
+        BlockEvent::RepairRound { block_id, round } => {
+            tracing::debug!(target: "bpv1_stage", %block_id, round, "repair_round");
         }
         BlockEvent::PartDuplicates { count, .. } => {
             metrics::histogram!("zakura.p2p.bpv1.part.duplicates").record(f64::from(*count));

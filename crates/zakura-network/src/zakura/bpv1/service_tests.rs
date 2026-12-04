@@ -971,13 +971,17 @@ async fn cancelling_a_queued_push_removes_its_flag() {
             part: encoded.parts[index as usize].clone(),
             flags: HaveFlags::Push,
             form: HaveForm::List,
+            holder_push: true,
         });
     }
     assert_eq!(writer.queue.cancel_push(block_id, 1), 1);
     assert_eq!(writer.queue.cancel_stripe(block_id, 1), 2);
     assert_eq!(writer.queue.len(), 1);
 
-    assert!(matches!(writer.written().await, Some(Written::WantEnd)));
+    assert!(matches!(
+        writer.written().await,
+        Some(Written::WantEnd { .. })
+    ));
     writer.start();
     let reader = tokio::spawn(async move {
         assert_eq!(

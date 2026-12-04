@@ -1209,6 +1209,8 @@ pub enum DataQueueItem {
         flags: HaveFlags,
         /// Index form for this one part.
         form: HaveForm,
+        /// This node is relaying a proposer's seed.
+        holder_push: bool,
     },
     /// A `Have` batch queued behind preceding parts (bpv1-26). A flagged
     /// `Have` queues ahead of the parts it flags (bpv1-72).

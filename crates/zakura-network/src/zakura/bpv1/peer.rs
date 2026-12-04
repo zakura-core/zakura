@@ -1316,6 +1316,16 @@ impl PeerState {
                 .is_some_and(|inflight| inflight.auth == PartAuth::Seed)
     }
 
+    /// Whether `token`'s part, whose proof is running, arrived under a
+    /// live `Want` of this session.
+    pub fn verifying_pulled_part(&self, token: &PartToken) -> bool {
+        token.session_gen == self.session_gen
+            && self
+                .inflight_verify
+                .get(&token.attempt)
+                .is_some_and(|inflight| matches!(inflight.auth, PartAuth::Want(_)))
+    }
+
     /// Bytes currently held in the per-peer data early record.
     pub fn early_data_bytes(&self) -> usize {
         self.early_data_bytes

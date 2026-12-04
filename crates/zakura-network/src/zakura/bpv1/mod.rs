@@ -71,7 +71,7 @@ pub use commitment::{
     extract_single_commitment, verify_commitment, CoinbaseBinding, CommitmentError,
     CommitmentFields, COMMITMENT_PAYLOAD_LEN, COMMITMENT_SCRIPT_LEN, COMMITMENT_SCRIPT_PREFIX,
 };
-pub use config::{HavePacing, ZakuraBpv1Config, BPV1_SESSION_HELD_OUTPUT_BYTES};
+pub use config::{HavePacing, HolderPolicy, ZakuraBpv1Config, BPV1_SESSION_HELD_OUTPUT_BYTES};
 pub use paths::{
     arrival_duration, Arrival, PathDirection, PathEstimate, PeerPaths, DEFAULT_UNMEASURED_RATE_BPS,
 };
@@ -89,7 +89,8 @@ pub use ports::{
 pub use profile::{Coding, LayoutError, Profile, W2_PROFILE_ID};
 pub use proposer::{
     compute_body_identity, seed_plan, PreparedCommitment, ProposerConfig, ProposerEvent,
-    ProposerInput, ProposerOutput, ProposerState, ProposerStep, SeedPlan, TemplateId,
+    ProposerInput, ProposerOutput, ProposerState, ProposerStep, SeedPlan, SeedPlanAudit,
+    TemplateId,
 };
 pub use service::{bpv1_custom_service, bpv1_service_id, Bpv1Handle, Bpv1Ports, Bpv1Service};
 pub use tree::{

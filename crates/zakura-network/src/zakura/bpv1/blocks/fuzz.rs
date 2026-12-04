@@ -431,6 +431,7 @@ pub fn replay_bpv1_block_bytes(bytes: &[u8]) -> BlockReplaySummary {
                     index,
                     from_peer: peer,
                     session_gen: 1,
+                    peer_states: Vec::new(),
                 }
             }
             // One path poll of every peer, each with its own estimate.
@@ -536,6 +537,7 @@ fn path_estimate(a: u8, b: u8) -> PathEstimate {
         min_rtt: (b & 1 == 0).then(|| Duration::from_millis(u64::from(b) + 1)),
         rate_in: (b & 2 == 0).then(|| (u64::from(a) + 1) * 50_000),
         rate_out: (b & 4 == 0).then(|| (u64::from(a) + 1) * 50_000),
+        loss_ppm: None,
     }
 }
 

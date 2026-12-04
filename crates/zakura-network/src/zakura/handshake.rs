@@ -1440,7 +1440,7 @@ impl Frame {
                 max: max_frame_bytes.saturating_sub(FRAME_HEADER_BYTES),
             });
         }
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(FRAME_HEADER_BYTES + self.payload.len());
         bytes.write_u16::<LittleEndian>(self.message_type)?;
         bytes.write_u16::<LittleEndian>(self.flags)?;
         bytes.write_u32::<LittleEndian>(u32_from_usize(self.payload.len(), "payload length")?)?;

@@ -52,6 +52,28 @@ impl BlockTable {
             self.admitting_bytes(),
             MAX_ADMITTING_META_BYTES
         );
+        // Each stripe's verifying counts are its part charges by slot.
+        for (block_id, block) in &self.blocks {
+            let mut charged: HashMap<(u32, u32), u32> = HashMap::new();
+            for &(index, _, _) in block.part_charges.keys() {
+                if let Some(at) = block.meta.coding.split_index(index) {
+                    *charged.entry(at).or_default() += 1;
+                }
+            }
+            for (s_idx, st) in block.stripes.iter().enumerate() {
+                for (&slot, &count) in &st.verifying {
+                    assert_eq!(
+                        charged.remove(&(s_idx as u32, slot)),
+                        Some(count),
+                        "{BLOCK_REPLAY}: verifying count of {block_id:?} stripe {s_idx} slot {slot}"
+                    );
+                }
+            }
+            assert!(
+                charged.is_empty(),
+                "{BLOCK_REPLAY}: part charges of {block_id:?} without a verifying count: {charged:?}"
+            );
+        }
         // bpv1-52: charged part bytes stay within the part buffer budget.
         assert!(
             self.part_buffer_bytes() <= self.config.part_buffer_bytes,

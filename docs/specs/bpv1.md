@@ -43,18 +43,21 @@ the BPv1 implementation decisions:
 - **Rate samples and the 2 × BDP cap (decision-21):** When a `Want` ends with
   parts, the receiver takes one delivery-rate sample,
   `bytes / max(t_last − t_sent − min_rtt, t_last − t_first)`. A peer's `bw` is
-  the windowed max of its samples and the transport's `rate_in`. A node commits
-  at most `max(2 parts, 2 × bw × rtt)` of pulls to a peer.
+  the larger of a recency-weighted average of its samples and the transport's
+  `rate_in`, or the average alone after a recent miss. A node commits at most
+  `max(2 parts, 2 × bw × rtt)` of pulls to a peer.
 - **The proposer's silence (decision-20):** The proposer sends `HeaderMeta`
   and `BlockDone`, never `Have`. `BlockDone` means the sender holds every
-  part. Repair rounds, but not normal pulls, may ask any `BlockDone` peer.
+  part. Repair rounds may ask any `BlockDone` peer. Normal pulls ask only
+  announcers, except that the nearby rescue (section 7) may ask a nearby
+  `BlockDone` peer other than the proposer for a source part.
 - **`Have`s to the proposer (decision-32):** Every node announces to the
   proposer each verified part that the proposer did not send it, unpaced and
   batched like other `Have`s. The proposer never pulls these parts. Its trace
   then records when each neighbour obtained each part.
 - **Estimate-based repair (decision-22):** Repair starts after `SLOW_X` × one
-  part's estimated arrival time without progress, at least 250 ms, doubling per
-  round. The first
+  part's estimated arrival time without progress on a stripe, at least 250 ms,
+  doubling per round. The first
   repair round releases the body claim, so native block sync races.
 - **Arrival-ordered pull planning & liveness (decision-3, decision-12):** Pulls
   and seed plans compare estimated arrival time `now + rtt + (ahead + bytes) / bw`
@@ -963,7 +966,8 @@ sender. `BlockDone` ends no subscription and no `Want`.
 A node SHOULD send `BlockDone` to every peer that knows the block. The proposer
 SHOULD send `BlockDone` right after `HeaderMeta`, so no neighbour forwards the
 block's parts back to it. A repair round MAY ask a `BlockDone` peer for any part;
-a normal pull asks only announcers.
+a normal pull asks only announcers, or a nearby `BlockDone` peer under the
+experimental nearby rescue (section 7).
 
 A repeat returns `Disconnect` while the receiver retains the block's peer view.
 A `BlockDone` for an unknown or retired block follows section 3: the receiver
@@ -1165,7 +1169,10 @@ verified parts to the initial group at once. Every other peer becomes eligible
 at admission plus `advert_delay`, and then receives one `Have` of the parts it
 still lacks. At both times the node skips a part that the peer announced or
 sent, and a stripe or block the peer finished. Flagged `Have`s, `Have`s to the
-proposer, seeds, and repair are not paced.
+proposer, seeds, and repair are not paced. Under the experimental nearby
+rescue (section 7), the nearby peers take the ranked slots first, nearest
+first. Every fourth slot stays random, and the other slots follow the rule
+above.
 
 An out-of-range index, a repeated index, or a bitmap whose length is not
 `ceil(stripes * n / 8)` returns `Disconnect` (close-16) while the receiver
@@ -1284,16 +1291,21 @@ Recovery follows a fixed ladder. A block's recovery state never moves backward.
    pull. A pull turns late no sooner than one RTT plus 50 ms after its grant,
    and a holder's flagged push no sooner than twice the holder's RTT plus
    150 ms after its flag.
-2. **Repair.** After the stall interval without a new verified part of the
-   block, the node enters repair. The stall interval is `SLOW_X` times one
+2. **Repair.** After the stall interval without a new verified part of a
+   stripe that still collects parts, the node enters repair. Each stripe
+   counts from its own last verified part or repair round, or from the
+   block's admission before either, so parts of one stripe never delay the
+   repair of another. The stall interval is `SLOW_X` times one
    part's estimated arrival through the median path, at least 250 ms
    (decision-22). The first repair round releases the body claim once, so
-   native block sync races the block; the first commit wins. For each undecoded stripe it sends `Want`s for
+   native block sync races the block; the first commit wins. For each stalled
+   stripe it sends `Want`s for
    `k - held - pending` parts, with the missing indices split disjointly across
    peers. A repair round plans over the peers that announced the indices and
    every peer that sent `BlockDone`, by earliest estimated arrival
    (decision-20). The proposer is reached through its `BlockDone`. Later rounds wait the stall
-   interval times `STALL_BACKOFF^round`
+   interval times `STALL_BACKOFF^round`, where `round` counts the rounds that
+   stripe itself stalled into,
    and, within a round, never ask a peer again for the same index. The node MAY
    use a block subscription to wait for parts a peer lacks now. Rounds repeat
    until the reconstruction deadline, which is the only bound on repair.
@@ -1347,14 +1359,38 @@ queued but not yet written. The node has not seen their flags, so it counts
 none of them. Only a collecting block owes parts: a block that falls
 back drops its pending pulls and pushes.
 
+A node MAY pipeline pulls, an experimental policy that the `pipeline_pulls`
+setting enables. A pulled part that arrived and waits for its proof then no
+longer counts as committed. When the announcer then owes less than one
+`bw × rtt`, the node plans its pulls at once, so its next `Want` overlaps the
+proof work instead of following it.
+
+A node MAY run an experimental nearby rescue, which the
+`nearby_backup_pull_rtt_ms` setting enables. A peer whose RTT is at most that
+setting, at most 50 ms, is nearby. Before repair, the node MAY then also ask a
+nearby `BlockDone` peer other than the proposer for a missing source part. Once
+a stripe needs at most four more parts, the node MAY ask a nearby announcer or
+nearby `BlockDone` peer, never the proposer, for a missing source part whose
+flagged push from a peer more than 50 ms away is still pending, or whose pull
+from such a peer is still open. The part then stops counting as a pending push
+or as that peer's pull, and the push or the open `Want` may still deliver it
+as a duplicate. Only nearby pulls count against `k` when the node decides
+whether to rescue, and it moves at most four open distant pulls per plan. Each such pull keeps held and pulled parts within `k` and spends
+the peer's room like any pull. The rescue asks only peers that hold the part,
+so the peer never answers with fewer parts than asked.
+
 One announcer's room serves every active block, so a stripe can fall short of
 `k` while another block holds that room. When a part, a released or ended
 pull, or a session's end frees an announcer's room, the node plans again every
 stripe that it left short for lack of that announcer's room. A tick drops its
 late pushes and repair claims before it plans.
 
-`bw` is the windowed max of the peer's delivery-rate samples and the
-transport's `rate_in`. When a `Want` ends with parts, the node takes one sample:
+`bw` is the larger of the peer's sample average and the transport's
+`rate_in`. A sample above the average moves it halfway to the sample, a lower
+one a quarter of the way, and a sample after two quiet `RATE_WINDOW`s replaces
+it. After a recent miss, `bw` is the sample average alone, because the
+transport's `rate_in` is a sticky windowed maximum. When a `Want` ends with
+parts, the node takes one sample:
 
 ```text
 transfer = max(t_last − t_sent − min_rtt, t_last − t_first)
@@ -1532,6 +1568,20 @@ restore a margin of `floor(δ / cap)` holders, but a node's first `k` of
 `k + δ` pushed parts are all source parts with probability only
 `1 / C(k + δ, δ)`, which is `1 / (k + 1)` for `δ = 1`. The policy therefore pushes no parity.
 
+A proposer MAY also choose holders under an experimental holder policy. The
+`holder_policy = "spread"` setting admits near, low-loss neighbours first, as
+many as there are pushed parts. It prices each holder's fanout to every
+expected recipient with the locally observed path loss, at no more than a
+fixed aggregate egress rate. It deals the pushed parts slot by slot across the
+stripes and queues the seeds of the longest links first. The cap and deal-2
+stay as above, so bpv1-67 holds and nodes interoperate. Under `spread`, the
+proposer leaves out degraded neighbours, whose path loss exceeds the median
+peer loss by more than `holder_max_loss_ppm` or who recently missed three
+pull or push deadlines, when the healthy neighbours number at least `k / 2`
+and can push every stripe at three parts or fewer each. It leaves out at most
+`max_degraded_holder_fraction` of the eligible neighbours, the worst by
+excess loss and then by recent misses.
+
 A direct copy carries the push flag only, so it never starts a second holder
 push. A direct copy can cross the holder push of the same part; the receiver
 drops the second copy as surplus.
@@ -1684,6 +1734,12 @@ registry.
 | `HAVE_FLUSH_MS`; `HAVE_FLUSH_COUNT` | 2 ms; 32 indices | Experimental. |
 | `COPY_BATCH` | 8 direct copies | Experimental. Copies the proposer releases to an idle data writer at once, each behind its own flagged `Have`. |
 | `Have` initial group; `advert_delay` | main's `advert_window_full_block` (32) to `advert_window_small_block` (64) by body size; 500 ms | Main's block gossip settings (decision-26). BPv1 adds no setting. |
+| `TIE_BUCKET` | 2 ms | Supplier arrivals within one step tie. Healthy peers win a tie, then the peer that owes fewer bytes, then each node's own random order. |
+| `MISS_HALF_LIFE`; `DEGRADED_MISSES` | 90 s; 3 misses | Experimental. Each late pull or push deadline adds one miss. A peer at three decayed misses is degraded. |
+| `holder_max_loss_ppm`; `max_degraded_holder_fraction` | 25,000 ppm above the median peer loss; 0.2 | Experimental. When a peer is degraded by loss, and the largest share of `spread`'s holders the proposer leaves out for it. |
+| `HOLDER_EGRESS_BYTES_PER_SEC` | 80 MB/s | Experimental. The most fanout bandwidth `spread` assumes for one holder. |
+| `NEARBY_RESCUE_TAIL_PARTS`; nearby RTT limit | 4 parts; 50 ms | Experimental. The nearby rescue takes over distant pushes and races distant `Want`s once a stripe needs at most this many parts, at most this many raced `Want`s per plan. A peer above the RTT limit is distant. |
+| Proof backlog guard | 4 × `verify_concurrency` unverified parts | Experimental. At or above it, an arrived part keeps its pull room until its proof finishes, and the nearby rescue takes over no distant push outside repair. |
 
 #### Recovery and retention
 

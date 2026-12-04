@@ -136,6 +136,12 @@ pub struct MeshScenario {
     /// How long the node's verifier takes for one block once its parent
     /// commits.
     pub verify_delay: Duration,
+    /// Every actor's BPv1 configuration.
+    pub bpv1: ZakuraBpv1Config,
+    /// How long each mirror's link holds every BPv1 data frame but
+    /// `HeaderMeta` before it reaches the node, by mirror index. A missing
+    /// entry holds nothing. A long hold models a throttled host.
+    pub data_delays: Vec<Duration>,
 }
 
 /// The path that delivered a block to the node's state.
@@ -525,6 +531,7 @@ impl Mesh {
             Arc::new(NodeVerifier(state.clone())),
             None,
             Some(state.clone()),
+            &scenario.bpv1,
         );
         let mirrors: Vec<Actor> = (0..scenario.mirrors)
             .map(|index| {
@@ -541,14 +548,16 @@ impl Mesh {
                         tally: tally.clone(),
                     })),
                     None,
+                    &scenario.bpv1,
                 )
             })
             .collect();
         let mut holds = Vec::new();
         let mut links = Vec::new();
-        for (conn, mirror) in (1..).zip(&mirrors) {
+        for ((conn, index), mirror) in (1..).zip(0..).zip(&mirrors) {
             let (hold, held) = watch::channel(false);
-            links.push(link(sim, conn, mirror, &node, held));
+            let delay = scenario.data_delays.get(index).copied().unwrap_or_default();
+            links.push(link(sim, conn, mirror, &node, held, delay));
             holds.push(hold);
         }
         Rc::new(Mesh {
@@ -745,6 +754,7 @@ fn spawn_actor(
     verifier: Arc<dyn BlockVerifierPort>,
     reads: Option<Arc<dyn BlockRangeSource>>,
     state: Option<NodeState>,
+    bpv1_config: &ZakuraBpv1Config,
 ) -> Actor {
     let view = engine.view();
     let frontiers = view.frontiers;
@@ -809,7 +819,7 @@ fn spawn_actor(
         committed_snapshots: engine.selected_chain(),
     };
     let (bpv1_service, bpv1) = Bpv1Service::start(
-        ZakuraBpv1Config::default(),
+        bpv1_config.clone(),
         HavePacing::default(),
         Profile::W2,
         bpv1_network(),
@@ -937,6 +947,7 @@ fn link(
     mirror: &Actor,
     node: &Actor,
     held: watch::Receiver<bool>,
+    delay: Duration,
 ) -> [CancellationToken; 2] {
     let tokens = [CancellationToken::new(), CancellationToken::new()];
     let origin = SessionOrigin {
@@ -953,7 +964,14 @@ fn link(
     let (data_to_relay, data_from_mirror) = framed_channel(256);
     let (data_to_node, data_from_relay) = framed_channel(256);
     let (data_to_mirror, data_from_node) = framed_channel(256);
-    relay(sim, data_from_mirror, data_to_node, held, tokens[1].clone());
+    relay(
+        sim,
+        data_from_mirror,
+        data_to_node,
+        held,
+        delay,
+        tokens[1].clone(),
+    );
     let sides = [
         (
             mirror,
@@ -1028,6 +1046,7 @@ fn relay(
     mut from: FramedRecv,
     to: FramedSend,
     mut held: watch::Receiver<bool>,
+    delay: Duration,
     token: CancellationToken,
 ) {
     sim.scheduler().spawn_root("bpv1-data-relay", async move {
@@ -1059,6 +1078,12 @@ fn relay(
             if *held.borrow() && frame.message_type != message_type::HEADER_META {
                 queued.push_back(frame);
                 continue;
+            }
+            if !delay.is_zero() && frame.message_type != message_type::HEADER_META {
+                zakura_rt::select! {
+                    () = token.cancelled() => return,
+                    () = time::sleep(delay) => {}
+                }
             }
             zakura_rt::select! {
                 () = token.cancelled() => return,

@@ -5,7 +5,7 @@
 //! [`BlockTable`], [`PeerPaths`], and [`ProposerState`]. Shared state sits
 //! behind short, non-awaited [`Mutex`] locks.
 
-use std::{collections::VecDeque, fmt, sync::Arc, time::Duration};
+use std::{collections::VecDeque, fmt, net::SocketAddr, sync::Arc, time::Duration};
 
 use futures::future::BoxFuture;
 use rand_10::RngExt;
@@ -42,14 +42,14 @@ use super::{
         template_paths, verify_commitment, CoinbasePaths, CommitmentFields, COMMITMENT_PAYLOAD_LEN,
     },
     config::{HavePacing, ZakuraBpv1Config, PATH_POLL_INTERVAL},
-    paths::{Arrival, PathEstimate},
+    paths::{self, Arrival, PathEstimate},
     peer::{
         stall_timeout, DropReason, PartAuth, PartToken, PeerEvent, PeerInput, PeerOutput,
         PeerState, PeerStep, RecvHave, RecvPartPrefix, RecvWant, RecvWantEnd, Seed, Seeds,
         ServeDone, ServePartQueued, PULL_WINDOW,
     },
     ports::{BlockFallbackPort, BlockVerifierPort, BodyStorePort, HeaderAdmissionPort},
-    profile::{Profile, W2_PROFILE_ID},
+    profile::{Coding, Profile, W2_PROFILE_ID},
     proposer::{
         compute_body_identity, PreparedCommitment, ProposerConfig, ProposerEvent, ProposerInput,
         ProposerOutput, ProposerState, SeedDeal, TemplateId, TemplatePaths,
@@ -98,6 +98,7 @@ fn conn_load_to_path_estimate(load: &ConnLoad) -> PathEstimate {
         min_rtt: load.min_rtt,
         rate_in: load.rate_in,
         rate_out: load.rate_out,
+        loss_ppm: None,
     }
 }
 
@@ -121,6 +122,124 @@ pub struct Bpv1Ports {
 /// caller's `lock` returns once the commitments are in.
 type EncodeResults = Arc<Mutex<HashMap<TemplateId, PreparedCommitment>>>;
 
+/// A loss sample needs this many packets sent since the last one.
+const LOSS_SAMPLE_PACKETS: u64 = 64;
+
+/// Fewer packets that still make a loss sample once [`LOSS_FLUSH_AFTER`]
+/// passed since the last one.
+const LOSS_FLUSH_PACKETS: u64 = 32;
+
+/// How long a path waits before [`LOSS_FLUSH_PACKETS`] make a loss sample.
+const LOSS_FLUSH_AFTER: Duration = Duration::from_secs(2);
+
+/// How long an idle path's loss estimate takes to halve.
+const LOSS_IDLE_HALF_LIFE: Duration = Duration::from_secs(60);
+
+/// A connection path's recent loss: an exponentially weighted average of
+/// loss samples, each over at least [`LOSS_SAMPLE_PACKETS`] packets, that
+/// decays toward zero while no sample comes. One lost packet in a short
+/// burst no longer pins a path above the degraded threshold until its next
+/// burst.
+///
+/// The samples count this node's own sent packets, ACK-only packets
+/// included, which QUIC never declares lost. So the estimate measures this
+/// node's send direction. That is the direction a holder choice depends on,
+/// because the proposer pushes to its holders. For supplier ranking it is a
+/// proxy for the supplier's direction, diluted by ACK-only packets on a
+/// node that mostly receives.
+#[derive(Clone, Default)]
+struct PathLoss {
+    /// The path and its packet counters when the pending sample started.
+    previous: Option<(SocketAddr, u64, u64, Instant)>,
+    /// The average loss in parts per million, and when it last changed.
+    ewma: Option<(u32, Instant)>,
+}
+
+impl PathLoss {
+    /// Takes a sample from `load` when enough packets went out, folds it
+    /// into the average with weight 1/4, and returns the average decayed
+    /// to `now`. A new path or counters that went back reset the estimate.
+    fn sample(&mut self, load: &ConnLoad, now: Instant) -> Option<u32> {
+        let sent = load.path_sent_packets;
+        let lost = load.path_lost_packets;
+        match self.previous {
+            Some((remote, old_sent, old_lost, since))
+                if remote == load.remote && sent >= old_sent && lost >= old_lost =>
+            {
+                let sent_delta = sent - old_sent;
+                // A few packets cannot distinguish an isolated loss from a poor path.
+                let flush = sent_delta >= LOSS_FLUSH_PACKETS
+                    && now.saturating_duration_since(since) >= LOSS_FLUSH_AFTER;
+                if sent_delta < LOSS_SAMPLE_PACKETS && !flush {
+                    return self.current(now);
+                }
+                let lost_delta = (lost - old_lost).min(sent_delta);
+                // At most 1,000,000, so the sample fits u32.
+                let sample = (u128::from(lost_delta) * 1_000_000 / u128::from(sent_delta)) as u32;
+                let ewma = self.current(now).map_or(sample, |old| {
+                    // At most 1,000,000, so the average fits u32.
+                    ((3 * u64::from(old) + u64::from(sample)) / 4) as u32
+                });
+                self.ewma = Some((ewma, now));
+            }
+            _ => self.ewma = None,
+        }
+        self.previous = Some((load.remote, sent, lost, now));
+        self.current(now)
+    }
+
+    /// The average loss decayed to `now`.
+    fn current(&self, now: Instant) -> Option<u32> {
+        self.ewma.map(|(ppm, at)| {
+            paths::decay(ppm, now.saturating_duration_since(at), LOSS_IDLE_HALF_LIFE)
+        })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn path_loss_ewma_needs_enough_packets_and_decays_when_idle() {
+    let t0 = Instant::now();
+    let idle = |ppm, elapsed| paths::decay(ppm, elapsed, LOSS_IDLE_HALF_LIFE);
+    let mut sampler = PathLoss::default();
+    let mut load = ConnLoad::with_path(Duration::from_millis(25), 1_000, 1_000);
+    assert_eq!(sampler.sample(&load, t0), None);
+    // 40 packets within 2 s make no sample.
+    load.path_sent_packets = 40;
+    load.path_lost_packets = 4;
+    assert_eq!(sampler.sample(&load, t0 + Duration::from_millis(50)), None);
+    // 64 packets do: 6 lost in 64.
+    load.path_sent_packets = 64;
+    load.path_lost_packets = 6;
+    let t1 = t0 + Duration::from_millis(100);
+    assert_eq!(sampler.sample(&load, t1), Some(93_750));
+    // A clean sample moves the average a quarter of the way.
+    load.path_sent_packets = 128;
+    assert_eq!(sampler.sample(&load, t1), Some(70_312));
+    // 32 packets make a sample only once 2 s passed.
+    load.path_sent_packets = 160;
+    let second = Duration::from_secs(1);
+    assert_eq!(
+        sampler.sample(&load, t1 + second),
+        Some(idle(70_312, second))
+    );
+    let t2 = t1 + LOSS_FLUSH_AFTER;
+    let flushed = idle(70_312, LOSS_FLUSH_AFTER) * 3 / 4;
+    assert_eq!(sampler.sample(&load, t2), Some(flushed));
+    // An idle path's estimate halves every 60 s.
+    assert_eq!(
+        sampler.sample(&load, t2 + LOSS_IDLE_HALF_LIFE),
+        Some(flushed / 2)
+    );
+    assert_eq!(
+        sampler.sample(&load, t2 + LOSS_IDLE_HALF_LIFE * 2),
+        Some(flushed / 4)
+    );
+    // A migrated path starts over.
+    load.remote.set_port(load.remote.port() + 1);
+    assert_eq!(sampler.sample(&load, t2), None);
+}
+
 /// One peer's current session as the node driver sees it. The driver sends
 /// [`PeerInput`]s straight to the session's routine.
 #[derive(Clone)]
@@ -134,6 +253,7 @@ struct LiveSession {
     connection: CancellationToken,
     /// The connection's path load, when the transport reports one.
     load: Option<watch::Receiver<ConnLoad>>,
+    path_loss: PathLoss,
     /// Bytes currently held in the session's data early-record buffer.
     early_data_bytes: Arc<AtomicUsize>,
     snapshot: Arc<Mutex<PullPeerState>>,
@@ -1265,6 +1385,8 @@ impl Bpv1Service {
             proposer: Mutex::new(ProposerState::new(ProposerConfig {
                 direct_copies: config.proposer_direct_copies,
                 source_first_push: config.proposer_source_first_push,
+                holder_policy: config.holder_policy,
+                max_degraded_holder_ppm: config.max_degraded_holder_ppm(),
                 ..ProposerConfig::new(chain_id, local_node)
             })),
             sessions: Mutex::new(HashMap::new()),
@@ -1414,6 +1536,7 @@ impl Service for Bpv1Service {
                 window_remaining: PULL_WINDOW,
             }));
             let live = LiveSession {
+                path_loss: PathLoss::default(),
                 conn_id,
                 session_gen,
                 inputs,
@@ -1743,10 +1866,12 @@ fn run_path_tick(node: &Arc<SharedNode>) {
     let started = Instant::now();
     let estimates: Vec<(NodeId, PathEstimate)> = node
         .lock_sessions()
-        .iter()
+        .iter_mut()
         .filter_map(|(peer, live)| {
             let load = live.load.as_ref()?.borrow();
-            Some((*peer, conn_load_to_path_estimate(&load)))
+            let mut estimate = conn_load_to_path_estimate(&load);
+            estimate.loss_ppm = live.path_loss.sample(&load, started);
+            Some((*peer, estimate))
         })
         .collect();
     // New round trips change the grace.
@@ -1785,6 +1910,8 @@ struct Session {
     pulls: PullTelemetry,
     pushes: PushTelemetry,
     early_data_bytes: Arc<AtomicUsize>,
+    /// The pull capacity `BlockTable` plans this session with.
+    snapshot: Arc<Mutex<PullPeerState>>,
     /// Cancelled once the session is replaced, removed, or ending.
     cancel: CancellationToken,
 }
@@ -2077,6 +2204,7 @@ impl Session {
                         return true;
                     }
                 };
+                self.pipeline_next_want(token, &key.coding);
                 let sem = if self.state.verifying_seed(&token) {
                     node.seed_verify_sem.clone()
                 } else {
@@ -2148,6 +2276,33 @@ impl Session {
             routed => unreachable!("route_peer_output sends {routed:?} to the table"),
         }
         true
+    }
+
+    /// Plans this peer's next pulls as soon as a part of its `Want` arrives,
+    /// before the part's proof finishes, when pulls pipeline and the peer
+    /// owes less than one bandwidth-delay product. The table no longer
+    /// counts the arrived part as owed, so a second `Want` overlaps the
+    /// first instead of waiting for the proof.
+    fn pipeline_next_want(&self, token: PartToken, coding: &Coding) {
+        let node = &self.node;
+        if !node.config.pipeline_pulls || !self.state.verifying_pulled_part(&token) {
+            return;
+        }
+        let Some((stripe, _)) = coding.split_index(token.index) else {
+            return;
+        };
+        let bdp = node.lock_table().paths().pull_bdp(&self.peer_node);
+        if self.state.outstanding_bytes() >= bdp {
+            return;
+        }
+        *lock(&self.snapshot) = pull_state(&self.state, Instant::now());
+        // The driver reads the pull capacities when it takes the input.
+        node.drive(BlockInput::PlanPulls {
+            peer: self.peer_node,
+            block_id: token.block_id,
+            stripe,
+            peer_states: Vec::new(),
+        });
     }
 
     /// Records the frame the data writer just handed to the transport and
@@ -2415,6 +2570,7 @@ fn finish_part_proof(
                 index: token.index,
                 from_peer: peer,
                 session_gen: token.session_gen,
+                peer_states: Vec::new(),
             },
         )));
     }
@@ -2668,6 +2824,7 @@ async fn run_peer_routine(
         pulls: PullTelemetry::default(),
         pushes: PushTelemetry::default(),
         early_data_bytes,
+        snapshot: Arc::clone(&snapshot),
         cancel: session_cancel.clone(),
     };
 
@@ -2802,6 +2959,7 @@ async fn run_peer_routine(
                 index: token.index,
                 from_peer: peer_node,
                 session_gen: token.session_gen,
+                peer_states: Vec::new(),
             });
         }
     }
@@ -3251,6 +3409,22 @@ fn record_proposer_event(event: &ProposerEvent) {
                 push_rate,
                 finish_ms = finish.as_millis(),
                 "seed_planned"
+            );
+        }
+        // One line per block on holder exclusion and balance.
+        ProposerEvent::SeedPlanAudit { block_id, audit } => {
+            tracing::debug!(
+                target: "bpv1_stage",
+                %block_id,
+                eligible = audit.eligible,
+                active_holders = audit.active_holders,
+                max_pushed_per_block = audit.max_pushed_per_block,
+                excluded_total = audit.excluded_total,
+                excluded_loss = audit.excluded_loss,
+                excluded_miss = audit.excluded_miss,
+                capped_exclusions = audit.capped_exclusions,
+                median_peer_loss_ppm = audit.median_peer_loss_ppm,
+                "seed_plan_audit"
             );
         }
         _ => {}
@@ -3771,6 +3945,7 @@ mod tests {
         handle.node.lock_sessions().insert(
             peer,
             LiveSession {
+                path_loss: PathLoss::default(),
                 conn_id: 1,
                 session_gen: 1,
                 inputs,
@@ -3867,6 +4042,7 @@ mod tests {
             handle.node.lock_sessions().insert(
                 peer,
                 LiveSession {
+                    path_loss: PathLoss::default(),
                     conn_id: 1,
                     session_gen: 1,
                     inputs,

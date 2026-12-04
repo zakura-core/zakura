@@ -29,7 +29,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use zakura_rt::sync::atomic::AtomicU8;
 use zakura_rt::sync::{
     atomic::{AtomicBool, Ordering},
-    watch, Mutex, PoisonError,
+    watch, Mutex, Notify, PoisonError,
 };
 
 /// Receive buffer size: the largest UDP payload, and the largest batch GRO
@@ -309,10 +309,10 @@ impl Gso {
     /// through the same `send`, so it keeps its source address and
     /// don't-fragment option.
     ///
-    /// A retried datagram the socket can't take now is dropped, as the
-    /// whole batch was before, and QUIC retransmits it. Only a retry that
-    /// sent nothing returns `WouldBlock`, so the caller keeps the transmit
-    /// (SOCK-6).
+    /// A retry the socket refuses returns `WouldBlock`, so the caller keeps
+    /// the transmit (SOCK-6). Once some datagrams left, the error carries a
+    /// [`PartialSend`] that says how many bytes did, so the caller keeps
+    /// only the rest.
     #[cfg(any(target_os = "linux", all(test, unix)))]
     fn send(
         &self,
@@ -343,7 +343,7 @@ impl Gso {
         if streak >= GSO_EIO_LIMIT && self.enabled.swap(false, Ordering::Relaxed) {
             tracing::info!(target: "zakura_quic", %error, streak, "disabling GSO after repeated EIO");
         }
-        let mut sent = 0;
+        let mut sent_bytes = 0;
         for datagram in contents.chunks(segment) {
             let single = Transmit {
                 destination: transmit.destination,
@@ -353,13 +353,15 @@ impl Gso {
                 src_ip: transmit.src_ip,
             };
             match send(&single, datagram) {
-                Ok(()) => sent += 1,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock && sent == 0 => {
+                Ok(()) => sent_bytes += datagram.len(),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock && sent_bytes == 0 => {
                     return Err(error);
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    metrics::counter!("zakura.quic.socket.send_dropped").increment(1);
-                    return Ok(());
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        PartialSend { sent_bytes },
+                    ));
                 }
                 Err(error) => return Err(error),
             }
@@ -367,6 +369,36 @@ impl Gso {
         Ok(())
     }
 }
+
+/// The bytes of a transmit the socket took before it refused the rest with
+/// `WouldBlock`. Whole datagrams always: `sent_bytes` ends on a segment
+/// boundary.
+#[derive(Debug)]
+pub(crate) struct PartialSend {
+    pub(crate) sent_bytes: usize,
+}
+
+impl PartialSend {
+    /// The bytes a `WouldBlock` from [`UdpIo::try_send`] says left anyway.
+    pub(crate) fn sent_bytes(error: &io::Error) -> usize {
+        error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<Self>())
+            .map_or(0, |partial| partial.sent_bytes)
+    }
+}
+
+impl std::fmt::Display for PartialSend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the socket took {} bytes, then would block",
+            self.sent_bytes
+        )
+    }
+}
+
+impl std::error::Error for PartialSend {}
 
 /// Whether `error` is `EIO`, the error a device gives for a segmented send it
 /// can't handle.
@@ -575,16 +607,57 @@ struct Caps {
     mtud: bool,
 }
 
+/// A shared handle to the current socket whose last drop wakes
+/// [`SocketCell::replace`] right after closing the socket (SOCK-9).
+#[derive(Debug)]
+pub(crate) struct SocketHandle<S> {
+    io: Option<S>,
+    released: Arc<Notify>,
+}
+
+impl<S> SocketHandle<S> {
+    fn new(io: S) -> (Arc<Self>, Arc<Notify>) {
+        let released = Arc::new(Notify::new());
+        let handle = Arc::new(Self {
+            io: Some(io),
+            released: Arc::clone(&released),
+        });
+        (handle, released)
+    }
+}
+
+impl<S> std::ops::Deref for SocketHandle<S> {
+    type Target = S;
+
+    fn deref(&self) -> &S {
+        self.io
+            .as_ref()
+            .expect("a live SocketHandle always holds its socket")
+    }
+}
+
+impl<S> Drop for SocketHandle<S> {
+    fn drop(&mut self) {
+        // Close the underlying socket before waking `SocketCell::replace` so
+        // the port is unbound before the replacement binds it again.
+        self.io.take();
+        self.released.notify_one();
+    }
+}
+
+/// A socket handle and the notifier its last drop wakes.
+type CurrentSocket<S> = Option<(Arc<SocketHandle<S>>, Arc<Notify>)>;
+
 /// Holds a socket's current [`UdpIo`] and lets the endpoint swap it after a
 /// fatal error (SOCK-9). The replacement comes from the endpoint's
 /// [`SocketFactory`], so an injected socket's cell never reaches the OS.
 ///
-/// Connection tasks send through [`SocketCell::get`] and never keep the
-/// socket across a generation change, so a rebind can close the old socket
-/// before it binds the same address again.
+/// Connection tasks cache the socket handle and refresh or drop it on every
+/// generation change, so a rebind can close the old socket before it binds
+/// the same address again without locking the cell on every transmit.
 #[derive(Debug)]
 pub(crate) struct SocketCell<S> {
-    current: Mutex<Option<Arc<S>>>,
+    current: Mutex<CurrentSocket<S>>,
     generation: watch::Sender<u64>,
 }
 
@@ -592,17 +665,18 @@ impl<S: UdpIo> SocketCell<S> {
     /// A cell that holds `io`.
     pub(crate) fn new(io: S) -> Self {
         Self {
-            current: Mutex::new(Some(Arc::new(io))),
+            current: Mutex::new(Some(SocketHandle::new(io))),
             generation: watch::Sender::new(0),
         }
     }
 
     /// The current socket, or `None` while a rebind runs.
-    pub(crate) fn get(&self) -> Option<Arc<S>> {
+    pub(crate) fn get(&self) -> Option<Arc<SocketHandle<S>>> {
         self.current
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+            .as_ref()
+            .map(|(handle, _)| Arc::clone(handle))
     }
 
     /// Closes the socket for good once its last in-flight user lets go.
@@ -628,18 +702,16 @@ impl<S: UdpIo> SocketCell<S> {
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         self.generation.send_modify(|generation| *generation += 1);
-        if let Some(old) = old {
-            let weak = zakura_rt::sync::downgrade(&old);
+        if let Some((old, released)) = old {
             drop(old);
-            for _ in 0..1000 {
-                if weak.strong_count() == 0 {
-                    break;
-                }
-                zakura_rt::time::sleep(Duration::from_millis(1)).await;
-            }
+            // The last handle's drop closes the socket and then stores a
+            // permit in `released`. Wait for that permit whoever drops last:
+            // a zero strong count only says the drop started, not that the
+            // socket closed (SOCK-9).
+            let _ = zakura_rt::time::timeout(Duration::from_secs(1), released.notified()).await;
         }
         let io = rebind()?;
-        *self.current.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(io));
+        *self.current.lock().unwrap_or_else(PoisonError::into_inner) = Some(SocketHandle::new(io));
         self.generation.send_modify(|generation| *generation += 1);
         Ok(())
     }
@@ -1194,14 +1266,16 @@ mod tests {
         assert!(gso.enabled());
     }
 
-    /// SOCK-6: a retry the socket refuses before any datagram left returns
-    /// `WouldBlock`, so the connection keeps the transmit. Once some left,
-    /// the rest are dropped as loss instead of sent twice.
+    /// SOCK-6: a retry the socket refuses returns
+    /// `WouldBlock`, so the connection keeps the transmit. Once some
+    /// datagrams left, the error says how many bytes did, so the connection
+    /// keeps the rest instead of dropping it.
     #[test]
-    fn a_blocked_retry_keeps_the_transmit_only_if_nothing_left() {
+    fn a_blocked_retry_reports_what_left() {
         let gso = Gso::new(true);
         let (transmit, contents) = batch();
-        for (accepted, expected) in [(0, Some(io::ErrorKind::WouldBlock)), (2, None)] {
+        let segment = transmit.segment_size.unwrap();
+        for accepted in [0, 2] {
             let mut sent = 0;
             let result = gso.send(&transmit, &contents, |transmit, _| {
                 if transmit.segment_size.is_some() {
@@ -1213,7 +1287,9 @@ mod tests {
                 sent += 1;
                 Ok(())
             });
-            assert_eq!(result.err().map(|error| error.kind()), expected);
+            let error = result.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+            assert_eq!(PartialSend::sent_bytes(&error), accepted * segment);
             assert_eq!(sent, accepted);
         }
     }
@@ -1342,6 +1418,83 @@ mod batch_tests {
         }
         let error = io.try_recv_batch(&mut bufs, &mut metas).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    }
+
+    /// A socket whose close takes a while and is recorded.
+    #[derive(Debug)]
+    struct SlowClose {
+        closed: Arc<AtomicBool>,
+    }
+
+    impl Drop for SlowClose {
+        fn drop(&mut self) {
+            std::thread::sleep(Duration::from_millis(2));
+            self.closed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl UdpIo for SlowClose {
+        async fn readable(&self) -> io::Result<()> {
+            Ok(())
+        }
+
+        async fn writable(&self) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn try_recv(&self, _buf: &mut [u8]) -> io::Result<Option<RecvMeta>> {
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+
+        fn try_send(&self, _transmit: &Transmit, _contents: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn gso(&self) -> bool {
+            false
+        }
+
+        fn mtud_allowed(&self) -> bool {
+            false
+        }
+    }
+
+    /// SOCK-9: a rebind starts only after the old socket closed, whichever
+    /// holder drops the last handle. A connection task drops its handle on
+    /// another thread as the rebind starts, so the rounds cover both orders.
+    /// No round can force the last drop into the instant between the
+    /// endpoint's drop and its wait, so `replace` must not read the strong
+    /// count at all.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rebind_waits_until_the_old_socket_closes() {
+        for _ in 0..200 {
+            let closed = Arc::new(AtomicBool::new(false));
+            let cell = SocketCell::new(SlowClose {
+                closed: Arc::clone(&closed),
+            });
+            let held = cell.get().expect("a new cell holds its socket");
+            let start = Arc::new(std::sync::Barrier::new(2));
+            let dropper = {
+                let start = Arc::clone(&start);
+                std::thread::spawn(move || {
+                    start.wait();
+                    drop(held);
+                })
+            };
+            start.wait();
+            cell.replace(|| {
+                assert!(
+                    closed.load(Ordering::SeqCst),
+                    "the rebind started before the old socket closed"
+                );
+                Ok(SlowClose {
+                    closed: Arc::default(),
+                })
+            })
+            .await
+            .unwrap();
+            dropper.join().unwrap();
+        }
     }
 }
 

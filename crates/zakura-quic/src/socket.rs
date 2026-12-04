@@ -613,6 +613,9 @@ impl<S> Drop for SocketHandle<S> {
     }
 }
 
+/// A socket handle and the notifier its last drop wakes.
+type CurrentSocket<S> = Option<(Arc<SocketHandle<S>>, Arc<Notify>)>;
+
 /// Holds a socket's current [`UdpIo`] and lets the endpoint swap it after a
 /// fatal error (SOCK-9). The replacement comes from the endpoint's
 /// [`SocketFactory`], so an injected socket's cell never reaches the OS.
@@ -622,7 +625,7 @@ impl<S> Drop for SocketHandle<S> {
 /// the same address again without locking the cell on every transmit.
 #[derive(Debug)]
 pub(crate) struct SocketCell<S> {
-    current: Mutex<Option<(Arc<SocketHandle<S>>, Arc<Notify>)>>,
+    current: Mutex<CurrentSocket<S>>,
     generation: watch::Sender<u64>,
 }
 

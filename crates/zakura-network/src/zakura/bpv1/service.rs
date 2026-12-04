@@ -29,10 +29,10 @@ use zakura_rt::{
 };
 
 use super::{
-    assemble::assemble_block,
+    assemble::assemble_for_verifier,
     blocks::{
         BlockEvent, BlockInput, BlockOutcome, BlockOutput, BlockStep, BlockTable, FallbackReason,
-        MetaEnvelope, PartSource, PullPeerState, StripeJob, VerifierVerdict,
+        MetaEnvelope, PartProofKey, PartSource, PullPeerState, StripeJob, VerifierVerdict,
     },
     close::{Bpv1CloseCause, Bpv1CloseRow},
     codec::{decode_and_check_stripe, encode_body},
@@ -48,7 +48,7 @@ use super::{
         ServeDone, ServePartQueued, PULL_WINDOW,
     },
     ports::{BlockFallbackPort, BlockVerifierPort, BodyStorePort, HeaderAdmissionPort},
-    profile::{Coding, Profile, W2_PROFILE_ID},
+    profile::{Profile, W2_PROFILE_ID},
     proposer::{
         compute_body_identity, PreparedCommitment, ProposerConfig, ProposerEvent, ProposerInput,
         ProposerOutput, ProposerState, SeedDeal, TemplateId, TemplatePaths,
@@ -642,16 +642,14 @@ impl SharedNode {
                 drop(task::spawn_named("bpv1-assemble-verify", async move {
                     let profile = node.profile;
                     let assembled = match task::spawn_blocking(move || {
-                        parse_header(&header_bytes).and_then(|header| {
-                            assemble_block(
-                                &profile,
-                                &header,
-                                &coding,
-                                &coinbase_bytes,
-                                &stripe_sources,
-                            )
-                            .ok()
-                        })
+                        assemble_for_verifier(
+                            &profile,
+                            &header_bytes,
+                            &coding,
+                            &coinbase_bytes,
+                            &stripe_sources,
+                        )
+                        .ok()
                     })
                     .await
                     {
@@ -659,11 +657,9 @@ impl SharedNode {
                         Err(_) => return,
                     };
                     let verdict = match assembled {
-                        Some((_raw, block)) => {
+                        Some(block) => {
                             tracing::info!(target: "bpv1_measure", %block_id, "bpv1_body_assembled");
-                            // Notify BlockTable ONLY after canonical
-                            // `assemble_block` succeeds so `BlockDone` is never sent
-                            // for a block that failed assembly/padding validation.
+                            // BlockTable sends BlockDone only after canonical assembly succeeds.
                             node.drive(BlockInput::BlockAssembled { work_id, block_id });
                             match node.body_store.admit_assembled(block) {
                                 Ok(owned) => {
@@ -1774,8 +1770,8 @@ impl Session {
                 let bytes = payload.len() as u64;
                 let charge =
                     charge_part(&mut node.lock_table(), Instant::now(), peer, token, bytes);
-                let (coding, part_root) = match charge {
-                    Ok(descriptor) => descriptor,
+                let key = match charge {
+                    Ok(key) => key,
                     // A refusal only clears the attempt and records the drop.
                     Err(refused) => {
                         let now = Instant::now();
@@ -1792,7 +1788,7 @@ impl Session {
                         return;
                     };
                     let verified = match task::spawn_blocking(move || {
-                        parse_and_verify_part_frame(&payload, &coding, part_root, token.index)
+                        parse_and_verify_part_frame(&payload, &key, token.index)
                     })
                     .await
                     {
@@ -2423,10 +2419,10 @@ async fn run_peer_routine(
 /// frame.
 pub(super) fn parse_and_verify_part_frame(
     payload: &[u8],
-    coding: &Coding,
-    part_root: [u8; 32],
+    key: &PartProofKey,
     expected_index: u32,
 ) -> Option<VerifiedPart> {
+    let coding = &key.coding;
     // Format: block_id(32) || index(4) || depth(1) || siblings(32*depth) || payload(wire_len(index))
     let mut reader = BoundedReader::new(payload);
     let (_block_id, index) = reader.read::<(BlockHash, LeU32)>().ok()?;
@@ -2443,8 +2439,15 @@ pub(super) fn parse_and_verify_part_frame(
     }
     // The proof check pads the payload to `S` after checking its exact length.
     let wire_payload = reader.bytes(reader.remaining(), "part_payload").ok()?;
-    let enc_id = super::tree::encoding_id(coding);
-    verify_part_proof(coding, &enc_id, &part_root, index, siblings, wire_payload).ok()
+    verify_part_proof(
+        coding,
+        &key.enc_id,
+        &key.part_root,
+        index,
+        siblings,
+        wire_payload,
+    )
+    .ok()
 }
 
 /// Parses `bytes` as exactly one block header, with no trailing bytes.
@@ -2994,6 +2997,37 @@ mod tests {
             ctrl.is_writing(),
             "a timed-out wait keeps the frame in flight"
         );
+    }
+
+    /// Plan 15 Fix 4.5: a part verified from its wire frame, with the
+    /// block's cached `encoding_id`, equals the proposer's part, including
+    /// the short last part that the check pads with zeros.
+    #[test]
+    fn a_part_verified_from_its_frame_equals_the_proposers_part() {
+        let encoded = super::super::codec::encode_body(&Profile::W2, &[0x5A; 100_003], 3)
+            .expect("the body encodes");
+        let coding = encoded.coding;
+        let key = PartProofKey {
+            coding,
+            part_root: encoded.part_root,
+            enc_id: encoded.encoding_id,
+        };
+        let block_id = block::Hash([3; 32]);
+        let short = encoded
+            .parts
+            .iter()
+            .filter(|part| part.wire_payload().len() < part.payload().len())
+            .count();
+        assert!(short > 0, "the body leaves a short part to pad");
+        for part in &encoded.parts {
+            let frame = super::super::wire::encode_part_frame(block_id, part);
+            let verified = parse_and_verify_part_frame(&frame.payload, &key, part.index())
+                .expect("the proposer's frame verifies");
+            assert_eq!(verified.payload(), part.payload());
+            assert_eq!(verified.wire_payload(), part.wire_payload());
+            assert_eq!(verified.leaf_hash(), part.leaf_hash());
+            assert_eq!(verified.stripe_root(), part.stripe_root());
+        }
     }
 
     /// A verified part whose session already ended releases its charge, as a

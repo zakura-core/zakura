@@ -167,6 +167,18 @@ impl BlockConfig {
     }
 }
 
+/// What a part's proof check needs from its admitted block, as
+/// [`BlockTable::charge_part`] returns it.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct PartProofKey {
+    /// The block's admitted coding.
+    pub coding: Coding,
+    /// The block's admitted `part_root`.
+    pub part_root: [u8; 32],
+    /// `encoding_id(coding)`, which the table computes once per block.
+    pub enc_id: [u8; 32],
+}
+
 /// Why [`BlockTable::charge_part`] refused a part before proof. The IO shell
 /// drops the part without faulting the peer.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -1803,8 +1815,8 @@ impl BlockTable {
 
     /// Charges `bytes` of a peer part frame, plus the zeros that pad its
     /// payload to `S`, against the part buffer budget before
-    /// proof and returns the block's admitted
-    /// `(coding, part_root)` to verify the part against.
+    /// proof and returns the block's [`PartProofKey`] to verify the part
+    /// against.
     ///
     /// The IO shell calls this when it accepts a part prefix, because it needs
     /// the answer before it starts proof work. A later `InsertPart` stores the
@@ -1820,7 +1832,7 @@ impl BlockTable {
         from_peer: NodeId,
         session_gen: u64,
         bytes: u64,
-    ) -> Result<(Coding, [u8; 32]), PartRefusal> {
+    ) -> Result<PartProofKey, PartRefusal> {
         let charged = self.part_buffer_bytes();
         let budget = self.config.part_buffer_bytes;
         let block = self
@@ -1842,7 +1854,11 @@ impl BlockTable {
         }
         block.part_charges.insert(charge, bytes);
         block.first_part_at.get_or_insert(now);
-        Ok((block.meta.coding, block.meta.part_root))
+        Ok(PartProofKey {
+            coding: block.meta.coding,
+            part_root: block.meta.part_root,
+            enc_id: block.enc_id,
+        })
     }
 
     /// Peer part bytes charged against the part buffer budget, in flight or stored.

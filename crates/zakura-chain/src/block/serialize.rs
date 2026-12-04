@@ -205,6 +205,54 @@ impl Block {
         check_max_block_bytes(bytes.len(), "block is larger than MAX_BLOCK_BYTES")?;
         Self::zcash_deserialize_from_slice(bytes)
     }
+
+    /// Parses a block from consecutive in-memory slices and returns the number of unread bytes.
+    /// Nested decoders see the exact number of bytes left across slice boundaries.
+    pub fn zcash_deserialize_bounded_from_slices(
+        slices: &[&[u8]],
+    ) -> Result<(Self, usize), SerializationError> {
+        let len = slices
+            .iter()
+            .try_fold(0usize, |sum, chunk| sum.checked_add(chunk.len()))
+            .ok_or(SerializationError::Parse(
+                "block is larger than MAX_BLOCK_BYTES",
+            ))?;
+        check_max_block_bytes(len, "block is larger than MAX_BLOCK_BYTES")?;
+        let mut input = BlockSlices {
+            remaining: slices,
+            current: &[],
+        };
+        // The parser reads `BlockSlices` directly, with no dynamic dispatch
+        // per field.
+        let mut reader = ZcashReader::from_stream(&mut input);
+        reader.with_byte_limit(len, |reader| {
+            let block = Self::zcash_deserialize_from(reader)?;
+            Ok((
+                block,
+                reader
+                    .remaining_bytes()
+                    .expect("the reader has a byte limit"),
+            ))
+        })
+    }
+}
+
+struct BlockSlices<'a> {
+    remaining: &'a [&'a [u8]],
+    current: &'a [u8],
+}
+
+impl io::Read for BlockSlices<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        while self.current.is_empty() {
+            let Some((next, rest)) = self.remaining.split_first() else {
+                return Ok(0);
+            };
+            self.current = next;
+            self.remaining = rest;
+        }
+        self.current.read(buffer)
+    }
 }
 
 impl ZcashDeserialize for Block {

@@ -160,6 +160,9 @@ pub struct ZakuraBpv1Config {
     /// Maximum concurrent inline BLAKE3 part-proof verifications (`opt-3`).
     pub verify_concurrency: usize,
     /// Maximum concurrent Reed–Solomon stripe decode / re-encode check jobs.
+    /// It bounds the jobs in flight, not their CPU use: a long stripe codes
+    /// its columns on rayon's global pool, so one job can use every rayon
+    /// worker.
     pub decode_concurrency: usize,
 }
 

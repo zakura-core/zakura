@@ -89,7 +89,7 @@ fn mempool_reject_sprout_joinsplit() {
     let mut storage: Storage = Storage::new(&config::Config::default());
 
     assert_eq!(
-        storage.standardness(&sprout, None),
+        storage.standardness(&sprout),
         Err(NonStandardTransactionError::SproutJoinSplit)
     );
     let error = storage
@@ -163,7 +163,7 @@ fn mempool_reject_listed_shielded_pools() {
         (Ironwood, &ironwood),
     ] {
         assert_eq!(
-            storage(vec![pool]).standardness(tx, None),
+            storage(vec![pool]).standardness(tx),
             Err(NonStandardTransactionError::RejectedShieldedPool(pool)),
             "{pool}",
         );
@@ -171,7 +171,7 @@ fn mempool_reject_listed_shielded_pools() {
             .into_iter()
             .filter(|other| *other != pool)
             .collect();
-        assert_eq!(storage(others).standardness(tx, None), Ok(()), "{pool}");
+        assert_eq!(storage(others).standardness(tx), Ok(()), "{pool}");
     }
 }
 

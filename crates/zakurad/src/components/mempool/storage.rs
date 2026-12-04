@@ -201,14 +201,7 @@ impl Storage {
     /// Checks `tx` against the standardness rules both pools share, and
     /// caches the rejection if it breaks one. See [`zakura_mempool::standardness`].
     ///
-    /// Whether the post-quantum (PQ) bundle may appear at all is a consensus rule the
-    /// verifier checks for the block after the tip, so `_tip_height` does not change
-    /// these rules.
-    fn reject_if_non_standard_tx(
-        &mut self,
-        tx: &VerifiedUnminedTx,
-        _tip_height: Option<Height>,
-    ) -> Result<(), MempoolError> {
+    fn reject_if_non_standard_tx(&mut self, tx: &VerifiedUnminedTx) -> Result<(), MempoolError> {
         let Err(error) = zakura_mempool::standardness(
             tx,
             self.max_datacarrier_bytes,
@@ -335,7 +328,7 @@ impl Storage {
         }
 
         // Check that the transaction is standard.
-        if let Err(error) = self.reject_if_non_standard_tx(&tx, height) {
+        if let Err(error) = self.reject_if_non_standard_tx(&tx) {
             return (Err(error), HashSet::new());
         }
 

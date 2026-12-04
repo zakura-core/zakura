@@ -1440,7 +1440,7 @@ impl From<ConfiguredActivationHeights> for RegtestParameters {
 /// Network consensus parameters for test networks such as Regtest and the default Testnet.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Parameters {
-    /// Height at which the post-quantum transparent output rules start applying, set only
+    /// Height from which the v7 post-quantum (PQ) transparent bundle is active, set only
     /// through the Regtest constructor. See [`RegtestParameters::pq_activation_height`].
     pq_activation_height: Option<Height>,
     /// The name of this network to be used by the `Display` trait impl.
@@ -1818,13 +1818,13 @@ impl Network {
         }
     }
 
-    /// Returns whether `height` is the first height at which the post-quantum transparent
-    /// output rules apply.
+    /// Returns whether `height` is the first height at which the v7 post-quantum (PQ)
+    /// transparent bundle is active.
     ///
     /// The mempool clears what it holds at this height, as it does at every rule change, so
     /// nothing admitted under the earlier rules reaches a block template without being checked
-    /// again under the new ones. Relay policy already keeps the namespace out of the pool before
-    /// this height, so the reset is a second line of defence rather than the only one.
+    /// again under the new ones. The verifier refuses the PQ bundle before this height, so
+    /// the reset is a second line of defence rather than the only one.
     pub fn is_pq_activation_height(&self, height: Height) -> bool {
         self.pq_activation_height() == Some(height)
     }

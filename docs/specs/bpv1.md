@@ -1284,9 +1284,9 @@ Recovery follows a fixed ladder. A block's recovery state never moves backward.
    150 ms after its flag.
 2. **Repair.** After the stall interval without a new verified part of a
    stripe that still collects parts, the node enters repair. Each stripe
-   counts from its own last verified part, or from the block's last part
-   before it stores one, so parts of one stripe never delay the repair of
-   another. The stall interval is `SLOW_X` times one
+   counts from its own last verified part or repair round, or from the
+   block's admission before either, so parts of one stripe never delay the
+   repair of another. The stall interval is `SLOW_X` times one
    part's estimated arrival through the median path, at least 250 ms
    (decision-22). The first repair round releases the body claim once, so
    native block sync races the block; the first commit wins. For each stalled

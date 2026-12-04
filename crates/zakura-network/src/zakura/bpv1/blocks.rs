@@ -1641,14 +1641,15 @@ struct StripeState {
     assemblable: bool,
     /// The stripe's own stall clock: its last stored part, or its last
     /// repair-round start. `None` until either happens, when the stripe
-    /// counts from the block's clock.
+    /// counts from the block's admission, so parts of another stripe never
+    /// defer its first repair.
     last_part_at: Option<Instant>,
     /// Repair rounds this stripe stalled into. Its stall interval doubles
     /// per round, so another stripe's stall never stretches it.
     repair_round: u8,
     /// Copies of each slot that arrived and wait for their proof, from any
     /// peer: the block's `part_charges` by slot. The planner asks for no
-    /// second copy of a slot while one verifies (Plan 14).
+    /// second copy of a slot while one verifies.
     verifying: HashMap<u32, u32>,
 }
 
@@ -1820,9 +1821,6 @@ struct ActiveBlock {
     repair_round: u8,
     /// Monotonic reconstruction deadline; NEVER moved after admission (`bpv1-57`).
     reconstruction_deadline: Instant,
-    /// Last part arrival on any stripe (or repair-round start). A stripe
-    /// with no clock of its own counts its stall interval from here.
-    last_part_at: Instant,
     /// Peers that sent `BlockDone`, which repair may ask for any part (decision-20).
     done_peers: HashSet<NodeId>,
     /// Work id of the submission in flight. `None` while `Verifying` means a
@@ -1883,7 +1881,6 @@ impl ActiveBlock {
             phase: BlockPhase::Collecting,
             repair_round: 0,
             reconstruction_deadline: now + RECONSTRUCTION_DEADLINE,
-            last_part_at: now,
             done_peers: HashSet::new(),
             verify_work_id: None,
             verify_deadline: None,
@@ -4297,7 +4294,6 @@ impl BlockTable {
                 st.claims.remove(&excess);
             }
             // Progress resets the stall timers, NEVER reconstruction_deadline (bpv1-57).
-            block.last_part_at = now;
             st.last_part_at = Some(now);
             block.stored_charge += charge;
             if !std::mem::replace(&mut block.first_part_stored, true) {
@@ -4825,7 +4821,6 @@ impl BlockTable {
                     .collect();
                 let round = block.repair_round.saturating_add(1);
                 block.repair_round = round;
-                block.last_part_at = now;
                 step.events
                     .push(BlockEvent::RepairRound { block_id, round });
                 // decision-22: the first round releases the body claim, so

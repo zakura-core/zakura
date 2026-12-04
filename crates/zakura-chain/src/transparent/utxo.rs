@@ -31,7 +31,11 @@ pub struct Utxo {
     /// A PQ coin's `output` holds its value and the [`PQ_COIN_LEGACY_SCRIPT`]
     /// placeholder, which no legacy input can satisfy and which has no address. Only a PQ
     /// input may spend a PQ coin, and only a legacy input a legacy coin.
-    #[cfg_attr(any(test, feature = "proptest-impl"), proptest(value = "None"))]
+    #[cfg_attr(
+        any(test, feature = "proptest-impl"),
+        proptest(value = "None"),
+        serde(skip_serializing_if = "Option::is_none")
+    )]
     pub pq_lock: Option<transparent::PqLock>,
 }
 

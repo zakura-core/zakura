@@ -891,6 +891,12 @@ pub const BPV1_STREAMS: [Stream; 2] = [
         // A block in flight outranks header sync, block sync and tx relay on
         // the same connection.
         priority: 20,
+        // An 8 MB block's part is 65,831 bytes, so the default 64 KiB made
+        // every part wait on the connection task. 256 KiB lets a holder hand
+        // QUIC several parts at once. Those parts can't be cancelled, and a
+        // peer that stops reading holds up to 256 KiB more before
+        // `DataWriter` waits.
+        write_ahead_bytes: zakura_quic::MAX_WRITE_AHEAD_BYTES,
         ..Stream::PERSISTENT
     },
 ];

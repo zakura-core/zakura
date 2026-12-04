@@ -93,13 +93,15 @@ impl PreparedStream {
         }
     }
 
-    /// Give the QUIC stream its declared send priority. A stream that
-    /// already closed has no queued data to order, so a refusal is ignored.
-    fn apply_priority(&mut self) {
+    /// Give the QUIC stream its declared send priority and write-ahead. A
+    /// stream that already closed has no queued data to order, so a refusal
+    /// is ignored.
+    fn apply_send_settings(&mut self) {
         let (send, _) = self.io.streams();
         if send.priority() != self.stream.priority {
             let _ = send.set_priority(self.stream.priority);
         }
+        send.set_write_ahead(self.stream.write_ahead_bytes);
     }
 }
 
@@ -302,7 +304,7 @@ pub(super) fn spawn_service_session(
         if prepared.context.messages.is_some() {
             prepared.context.precheck.pause();
         }
-        prepared.apply_priority();
+        prepared.apply_send_settings();
         #[cfg(any(test, zakura_sim))]
         prepared.observe_admission(admitted.session_id, inbound_depth, outbound_depth);
         admitted.streams.push(ServiceStreamRole {

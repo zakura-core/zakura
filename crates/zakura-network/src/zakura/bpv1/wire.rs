@@ -841,6 +841,7 @@ pub const BPV1_CONTROL_BUDGET: ReactorBudget = ReactorBudget {
 
 /// Bytes for one maximum `HeaderMeta` frame and `PULL_WINDOW = 64` maximum
 /// `Part` frames, with an 8 MiB minimum.
+// Widening usize to u64 is lossless on supported targets.
 const BPV1_DATA_BUDGET_BYTES: u64 = max_payload(
     8 * 1024 * 1024,
     HEADER_META_RULE.payload.max()

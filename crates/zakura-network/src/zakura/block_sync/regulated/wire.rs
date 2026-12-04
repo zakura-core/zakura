@@ -63,6 +63,7 @@ pub(in crate::zakura::block_sync) const RULES: &[MessageRule] = &[
         MSG_BS_BLOCK,
         false,
         // The payload carries one message tag followed by the serialized block.
+        // MAX_BLOCK_BYTES is 2,000,000, so the cast to usize is lossless.
         PayloadLen::between(2, block::MAX_BLOCK_BYTES as usize + 1),
     ),
     response(

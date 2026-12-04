@@ -197,6 +197,10 @@ pub struct ConnLoad {
     pub frame_rx: quinn_proto::FrameStats,
     /// Sends that failed with an error other than `WouldBlock`.
     pub send_errors: u64,
+    /// Packets sent on the current QUIC path.
+    pub path_sent_packets: u64,
+    /// Packets declared lost on the current QUIC path.
+    pub path_lost_packets: u64,
     /// Minimum RTT observed on the current path, if any ACK has arrived.
     pub min_rtt: Option<Duration>,
     /// Windowed-max stream receive rate in bytes/sec from this peer, if measured.
@@ -226,6 +230,8 @@ impl ConnLoad {
             udp_rx: quinn_proto::UdpStats::default(),
             frame_rx: quinn_proto::FrameStats::default(),
             send_errors: 0,
+            path_sent_packets: 0,
+            path_lost_packets: 0,
             min_rtt: None,
             rate_in: None,
             rate_out: None,

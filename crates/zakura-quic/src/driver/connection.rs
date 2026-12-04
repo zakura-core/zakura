@@ -581,6 +581,8 @@ impl<S: UdpIo> ConnTask<S> {
         load.udp_rx = stats.udp_rx;
         load.frame_rx = stats.frame_rx;
         load.send_errors = self.counters.send_errors;
+        load.path_sent_packets = stats.path.sent_packets;
+        load.path_lost_packets = stats.path.lost_packets;
         load.min_rtt = self.probe.min_rtt();
         load.rate_in = self
             .rate_in

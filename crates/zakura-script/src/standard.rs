@@ -182,7 +182,10 @@ pub fn are_inputs_standard(tx: &Transaction, spent_outputs: &[transparent::Outpu
 /// A PQ input is standard when it reveals the script its coin commits to and that
 /// script runs at most [`MAX_P2SH_SIGOPS`] signature checks, the bound a legacy P2SH
 /// redeem script has. Consensus bounds the input's size.
-pub fn are_pq_inputs_standard(tx: &Transaction, spent_pq_outputs: &[transparent::PqOutput]) -> bool {
+pub fn are_pq_inputs_standard(
+    tx: &Transaction,
+    spent_pq_outputs: &[transparent::PqOutput],
+) -> bool {
     let inputs = tx.pq_inputs();
     if inputs.len() != spent_pq_outputs.len() {
         return false;

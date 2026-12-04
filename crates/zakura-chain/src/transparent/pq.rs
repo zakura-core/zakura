@@ -126,8 +126,8 @@ impl PqOutput {
     /// costs, by the same rule as [`super::Output::is_dust`] with this output's encoded
     /// size. This is a mempool policy, not a consensus rule.
     pub fn is_dust(&self) -> bool {
-        let threshold = 3 * (super::ONE_THIRD_DUST_THRESHOLD_RATE * (Self::SERIALIZED_SIZE + 148)
-            / 1000);
+        let threshold =
+            3 * (super::ONE_THIRD_DUST_THRESHOLD_RATE * (Self::SERIALIZED_SIZE + 148) / 1000);
         self.value.zatoshis() < i64::from(threshold)
     }
 }

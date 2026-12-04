@@ -60,7 +60,11 @@ pub(crate) fn activation(bundle: BundleKind) -> Option<NetworkUpgrade> {
 /// block's height, see [`zakura_script::pq_bundle_active`]: never on a public network,
 /// and on Regtest from the configured PQ activation height, which the network
 /// configuration requires to be at or after NU7.1.
-pub(crate) fn is_active(bundle: BundleKind, network_upgrade: NetworkUpgrade, pq_active: bool) -> bool {
+pub(crate) fn is_active(
+    bundle: BundleKind,
+    network_upgrade: NetworkUpgrade,
+    pq_active: bool,
+) -> bool {
     match bundle {
         BundleKind::PqTransparent => pq_active,
         bundle => activation(bundle).is_some_and(|upgrade| network_upgrade >= upgrade),

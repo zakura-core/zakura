@@ -1020,16 +1020,18 @@ pub fn standardness(
 
     // Rule: each post-quantum (PQ) input's script stays within the size of one PQ
     // signature and one committed script.
-    if transaction
-        .pq_inputs()
-        .iter()
-        .any(|input| input.unlock_script.as_raw_bytes().len() > policy::MAX_STANDARD_PQ_SCRIPTSIG_SIZE)
-    {
+    if transaction.pq_inputs().iter().any(|input| {
+        input.unlock_script.as_raw_bytes().len() > policy::MAX_STANDARD_PQ_SCRIPTSIG_SIZE
+    }) {
         return Err(NonStandardTransactionError::ScriptSigTooLarge);
     }
 
     // Rule: a PQ output must not be dust.
-    if transaction.pq_outputs().iter().any(transparent::PqOutput::is_dust) {
+    if transaction
+        .pq_outputs()
+        .iter()
+        .any(transparent::PqOutput::is_dust)
+    {
         return Err(NonStandardTransactionError::IsDust);
     }
 

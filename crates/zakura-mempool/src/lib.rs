@@ -20,9 +20,9 @@ mod arbitrary;
 pub use config::{Config, ShieldedPool};
 pub use error::MempoolError;
 pub use storage::{
-    standardness, EffectsRejection, ExactTipRejectionError,
-    NonStandardTransactionError, RejectionError, SameEffectsChainRejectionError,
-    SameEffectsTipRejectionError, Storage, StorageStats,
+    standardness, EffectsRejection, ExactTipRejectionError, NonStandardTransactionError,
+    RejectionError, SameEffectsChainRejectionError, SameEffectsTipRejectionError, Storage,
+    StorageStats,
 };
 
 /// The instant time is read as. In a production build this is tokio's

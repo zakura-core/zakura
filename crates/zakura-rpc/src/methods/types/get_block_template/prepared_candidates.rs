@@ -4,6 +4,7 @@
 //! Entries retain block content only. Resolving a work ID does not establish validity or relay
 //! authorization; the reconstructed block still goes through the consensus verifier.
 
+use chrono::{DateTime, Utc};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     mem::size_of,
@@ -84,6 +85,10 @@ pub(crate) struct ResolvedCandidate {
     pub(crate) block: Arc<Block>,
     /// Canonical bytes from the same server template as the block's transactions.
     pub(crate) server_transaction_bytes: Option<Arc<[u8]>>,
+    /// The solved header keeps the time its work ID was prepared with. Preparation checked that
+    /// header against its parent's median-time-past and difficulty rules, so on the same parent
+    /// only the nonce and Equihash solution are new. A changed time can break those rules.
+    pub(crate) keeps_prepared_time: bool,
 }
 
 struct CacheInner {
@@ -136,6 +141,9 @@ struct Entry {
 
 struct WorkIdAlias {
     entry_id: EntryId,
+    /// The header time of the candidate prepared under this work ID. Equivalent candidates
+    /// share one entry, and their times can differ.
+    prepared_time: DateTime<Utc>,
     size: usize,
     expires_at: Instant,
 }
@@ -161,6 +169,7 @@ impl PreparedCandidateResolver {
     ) {
         let transaction_bytes = serialized_transactions(&block);
         let size = candidate_size(&block);
+        let prepared_time = block.header.time;
         let alias_size = work_id_alias_size(work_id);
         let now = Instant::now();
         let mut inner = self.lock();
@@ -214,7 +223,7 @@ impl PreparedCandidateResolver {
             };
             entry_id
         };
-        partition.insert_work_id(work_id, entry_id, now);
+        partition.insert_work_id(work_id, entry_id, prepared_time, now);
     }
 
     /// Reconstructs a block while allowing changes only to time, nonce, and Equihash solution.
@@ -231,7 +240,16 @@ impl PreparedCandidateResolver {
         if !preserved_header_fields_match(&entry.block.header, &solved_header) {
             return Err(ResolvePreparedCandidateError::CandidateMismatch);
         }
+        let partition = match source {
+            PreparedCandidateSource::ServerTemplate => &inner.server,
+            PreparedCandidateSource::ClientProposal => &inner.proposals,
+        };
+        let keeps_prepared_time = partition
+            .work_ids
+            .get(work_id)
+            .is_some_and(|alias| alias.prepared_time == solved_header.time);
         Ok(ResolvedCandidate {
+            keeps_prepared_time,
             block: Arc::new(Block {
                 header: Arc::new(solved_header),
                 transactions: entry.block.transactions.clone(),
@@ -420,7 +438,13 @@ impl Partition {
         self.entries.push_back(entry);
     }
 
-    fn insert_work_id(&mut self, work_id: &str, entry_id: EntryId, now: Instant) {
+    fn insert_work_id(
+        &mut self,
+        work_id: &str,
+        entry_id: EntryId,
+        prepared_time: DateTime<Utc>,
+        now: Instant,
+    ) {
         let size = work_id_alias_size(work_id);
         while self.work_ids.len() >= self.limits.max_work_ids
             || self.bytes.saturating_add(size) > self.limits.max_bytes
@@ -445,6 +469,7 @@ impl Partition {
             work_id.to_owned(),
             WorkIdAlias {
                 entry_id,
+                prepared_time,
                 size,
                 expires_at: now + ENTRY_TTL,
             },
@@ -812,6 +837,7 @@ mod tests {
             .resolve("work", header)
             .expect("mutable fields can change");
         assert_eq!(*solved.block.header, header);
+        assert!(!solved.keeps_prepared_time, "the solve moved the time");
         assert_eq!(solved.block.transactions, block.transactions);
         assert!(Arc::ptr_eq(
             &solved.block.transactions[0],
@@ -835,6 +861,50 @@ mod tests {
             .server_transaction_bytes
             .is_none());
         assert_eq!(cache.resolve("missing", header), Err(StaleWork));
+    }
+
+    /// Only a solve that keeps the prepared time keeps the contextual checks preparation ran.
+    #[test]
+    fn a_solve_keeps_the_prepared_time_only_with_the_same_time() {
+        let block = test_block();
+        let cache = PreparedCandidateResolver::default();
+        insert(&cache, &block, "work", ServerTemplate);
+        let mut header = *block.header;
+        header.nonce = [9; 32].into();
+        assert!(cache.resolve("work", header).unwrap().keeps_prepared_time);
+        for seconds in [-1, 1] {
+            let mut moved = header;
+            moved.time += chrono::Duration::seconds(seconds);
+            assert!(!cache.resolve("work", moved).unwrap().keeps_prepared_time);
+        }
+
+        // A later template that differs only in time shares the entry and keeps its own time.
+        let mut later = (*block).clone();
+        Arc::make_mut(&mut later.header).time += chrono::Duration::seconds(5);
+        insert(&cache, &Arc::new(later.clone()), "later", ServerTemplate);
+        assert_eq!(
+            cache.lock().server.entries.len(),
+            1,
+            "equivalent candidates share"
+        );
+        assert!(
+            cache
+                .resolve("later", *later.header)
+                .unwrap()
+                .keeps_prepared_time
+        );
+        assert!(
+            !cache
+                .resolve("later", *block.header)
+                .unwrap()
+                .keeps_prepared_time
+        );
+        assert!(
+            cache
+                .resolve("work", *block.header)
+                .unwrap()
+                .keeps_prepared_time
+        );
     }
 
     #[test]

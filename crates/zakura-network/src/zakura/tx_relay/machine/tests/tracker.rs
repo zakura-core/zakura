@@ -79,8 +79,6 @@ pub(crate) struct Open {
     pub(crate) serving: IndexSet<UnminedTxId>,
     /// Its peer's park ran when it opened, so it is refused at once.
     refused: bool,
-    opened: Duration,
-    previous_park: Option<Duration>,
 }
 
 /// What a granted reservation is used for.
@@ -128,7 +126,8 @@ pub(crate) struct Tracker {
     /// For each peer a verdict charged, when its cooldown surely ends and
     /// when it may end at the latest. See [`Tracker::charged`].
     cooling: BTreeMap<PeerKey, (Duration, Duration)>,
-    /// For each peer whose session stalled, when its park ends.
+    /// For each peer whose session stalled, when its park ends and how long
+    /// it lasted. It counts for one more park cooldown after it ends.
     parks: BTreeMap<PeerKey, (Duration, Duration)>,
     /// How often each kind of effect, answer and change happened.
     pub(crate) seen: BTreeMap<String, usize>,
@@ -160,8 +159,7 @@ impl Tracker {
         let (hello, sent, serving) = (false, IndexSet::new(), IndexSet::new());
         let parked = self.parks.get(&peer).copied();
         let refused = parked.is_some_and(|(until, _)| now < until);
-        let readmitted = parked.is_some() && !refused;
-        if readmitted {
+        if parked.is_some_and(|(until, _)| now >= until + PARK_COOLDOWN) {
             self.parks.remove(&peer);
         }
         self.open.insert(
@@ -174,8 +172,6 @@ impl Tracker {
                 sent,
                 serving,
                 refused,
-                opened: now,
-                previous_park: parked.filter(|_| readmitted).map(|(_, duration)| duration),
             },
         );
         let peers: IndexSet<PeerKey> = self.open.values().map(|open| open.peer).collect();
@@ -376,14 +372,19 @@ impl Tracker {
                     } else {
                         assert!(!open.refused, "a stall belongs to an admitted session");
                         let peer = open.peer;
-                        let cooldown = match open.previous_park {
-                            Some(duration) if now - open.opened < PARK_COOLDOWN => {
-                                (duration * 2).min(PARK_COOLDOWN * 8)
+                        // The park belongs to the peer, whichever session
+                        // stalls: a stall while it runs keeps it, and one
+                        // within a cooldown of its end doubles it.
+                        let park = match self.parks.get(&peer).copied() {
+                            Some(park) if now < park.0 => park,
+                            Some((until, duration)) if now < until + PARK_COOLDOWN => {
+                                let cooldown = (duration * 2).min(PARK_COOLDOWN * 8);
+                                (now + cooldown, cooldown)
                             }
-                            _ => PARK_COOLDOWN,
+                            _ => (now + PARK_COOLDOWN, PARK_COOLDOWN),
                         };
                         self.check_stall(cause, *session);
-                        self.parks.insert(peer, (now + cooldown, cooldown));
+                        self.parks.insert(peer, park);
                         self.saw("park");
                     }
                     self.close(*session);

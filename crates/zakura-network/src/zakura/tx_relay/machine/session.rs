@@ -23,8 +23,8 @@ use super::{
     wanted::{Admission, Changes},
     CallId, CloseReason, EntryGen, Granted, HaveRoom, Logged, Mail, NodeEffect, Paid, PeerKey,
     PoolView, RelayEffect, SessionId, Shared, Time, Unreserved, Verdict, Violation, WaiterId,
-    HAVE_RETRY, INITIAL_WINDOW, MAX_OUTSTANDING_BYTES, MAX_SERVES, MAX_TX_BYTES, PARK_COOLDOWN,
-    PENDING_CAP, PENDING_PER_PEER, PENDING_SHARE,
+    HAVE_RETRY, INITIAL_WINDOW, MAX_OUTSTANDING_BYTES, MAX_SERVES, MAX_TX_BYTES, PENDING_CAP,
+    PENDING_PER_PEER, PENDING_SHARE,
 };
 use crate::zakura::tx_relay::wire::{have_payload_bound, MAX_HAVE_ENTRIES};
 
@@ -77,8 +77,9 @@ pub(crate) struct PeerMachine {
     have_due: Option<Time>,
     /// Where it reads the wanted table's ring from.
     ring_cursor: u64,
-    opened: Time,
-    previous_park: Option<Duration>,
+    /// Its peer's park ended less than one park cooldown before it opened.
+    #[cfg(zakura_sim)]
+    readmitted: bool,
     /// It ended, and handed what it held to the table and the reactor.
     ended: bool,
 }
@@ -106,11 +107,8 @@ impl PeerMachine {
             timers: Timers::default(),
             have_due: None,
             ring_cursor: shared.wanted.ring_end(),
-            opened: now,
-            previous_park: match admission {
-                SessionAdmission::Readmitted(duration) => Some(duration),
-                _ => None,
-            },
+            #[cfg(zakura_sim)]
+            readmitted: admission == SessionAdmission::Readmitted,
             ended: false,
         };
         if admission == SessionAdmission::Parked {
@@ -146,7 +144,7 @@ impl PeerMachine {
     /// Whether its peer's park let it in.
     #[cfg(zakura_sim)]
     pub(crate) fn readmitted(&self) -> bool {
-        self.previous_park.is_some()
+        self.readmitted
     }
 
     // Inputs from its peer.
@@ -1391,14 +1389,7 @@ impl PeerMachine {
 
     /// End a stalled transaction relay session and give the peer time to recover.
     fn stalled(&mut self, shared: &mut Shared) {
-        let cooldown = if self.now.saturating_sub(self.opened) >= PARK_COOLDOWN {
-            PARK_COOLDOWN
-        } else {
-            self.previous_park
-                .map(|previous| (previous * 2).min(PARK_COOLDOWN * 8))
-                .unwrap_or(PARK_COOLDOWN)
-        };
-        shared.reactor.park(self.state.peer, cooldown, self.now);
+        shared.reactor.stalled(self.state.peer, self.now);
         shared.effects.push(RelayEffect::Park {
             session: self.session,
         });

@@ -31,8 +31,9 @@ type EntryId = u64;
 
 /// The server templates' byte bound for a block size cap of `max_block_bytes`.
 ///
-/// The bound holds 48 MiB at the 2 MB cap. A larger cap gets 32 MiB per MB,
-/// so a private 8 MB network keeps 256 MiB. A miner can solve a template
+/// The bound holds 48 MiB at the 2 MB [`MAX_BLOCK_BYTES`]. A larger cap gets
+/// 32 MiB per MB, so the bound keeps at least as many templates if
+/// `MAX_BLOCK_BYTES` grows. A miner can solve a template
 /// many refreshes old, and the resolver cannot rebuild the compact
 /// submission of an evicted template.
 const fn server_max_bytes(max_block_bytes: u64) -> usize {
@@ -42,9 +43,11 @@ const fn server_max_bytes(max_block_bytes: u64) -> usize {
     } else {
         max_block_bytes.div_ceil(1_000_000).saturating_mul(32 * MIB)
     };
+    // Widening usize to u64 is lossless on supported targets.
     if bytes > usize::MAX as u64 {
         usize::MAX
     } else {
+        // The check above keeps `bytes` within usize, so the cast is lossless.
         bytes as usize
     }
 }
@@ -1308,9 +1311,15 @@ mod tests {
     #[test]
     fn server_bytes_scale_with_the_block_size_cap() {
         const MIB: usize = 1024 * 1024;
-        assert_eq!(server_max_bytes(2_000_000), 48 * MIB);
-        assert!(server_max_bytes(8_000_000) >= 256 * MIB);
-        assert!(server_max_bytes(32_000_000) >= 512 * MIB);
+        assert_eq!(server_max_bytes(MAX_BLOCK_BYTES), 48 * MIB);
+        // A larger cap keeps at least as many templates as `MAX_BLOCK_BYTES` does.
+        for factor in [4_u16, 16] {
+            assert!(
+                server_max_bytes(u64::from(factor) * MAX_BLOCK_BYTES)
+                    >= server_max_bytes(MAX_BLOCK_BYTES) * usize::from(factor),
+                "{factor} times MAX_BLOCK_BYTES"
+            );
+        }
     }
 
     #[test]

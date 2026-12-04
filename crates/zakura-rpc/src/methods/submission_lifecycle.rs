@@ -304,10 +304,18 @@ impl Submission {
             let mut relay_signal = None;
             let mut relay_requested = false;
             // A compact solve of a server template whose parent is the best tip publishes
-            // before admission, ahead of the early announcement.
-            let mut bpv1_published = policy.solution_ready_for_bpv1()
+            // before admission, ahead of the early announcement. The publish runs before
+            // the first poll of `verification`, so it delays the commit, the early
+            // announcement and legacy relay by its own run time: one Equihash check and a
+            // hash of the body, at most `MAX_BLOCK_BYTES`. In exchange, BPv1 peers get the
+            // block a whole state admission earlier. A solve of an evicted template also
+            // encodes its body again; that case is rare.
+            //
+            // A skipped publish is final. A retry after admission would hash the body again
+            // and record a second skip for the same block.
+            let mut bpv1_attempted = policy.solution_ready_for_bpv1();
+            let mut bpv1_published = bpv1_attempted
                 && policy.publish_bpv1(&self.block, self.hash, self.height, "solution_ready");
-            let mut bpv1_attempted = bpv1_published;
             let result = tokio::select! {
                 biased;
                 // A completed verification supersedes the opportunity to relay early.

@@ -423,6 +423,8 @@ struct RecordingBpv1Proposer {
         tokio::sync::mpsc::UnboundedReceiver<crate::methods::types::submit_block::EarlyMinedBlock>,
     >,
     calls: std::sync::Mutex<Vec<Bpv1Call>>,
+    /// Why every publish skips the block, or `None` to publish it.
+    skip: Option<zakura_node_services::bpv1_proposer::Bpv1PublishSkip>,
 }
 
 impl zakura_node_services::bpv1_proposer::Bpv1ProposerHook for RecordingBpv1Proposer {
@@ -453,7 +455,7 @@ impl zakura_node_services::bpv1_proposer::Bpv1ProposerHook for RecordingBpv1Prop
             .lock()
             .unwrap()
             .push(Bpv1Call::Publish { announced_first });
-        Ok(())
+        self.skip.map_or(Ok(()), Err)
     }
 
     fn publish_prepared_server_block(
@@ -480,6 +482,17 @@ async fn bpv1_calls_after_admission(
     solution_ready: bool,
     verdict: fn(zakura_chain::block::Hash) -> Result<zakura_chain::block::Hash, tower::BoxError>,
 ) -> Vec<Bpv1Call> {
+    bpv1_calls_with_skip(prepared_server, solution_ready, None, verdict).await
+}
+
+/// [`bpv1_calls_after_admission`] with a proposer that skips every publish
+/// for `skip`.
+async fn bpv1_calls_with_skip(
+    prepared_server: bool,
+    solution_ready: bool,
+    skip: Option<zakura_node_services::bpv1_proposer::Bpv1PublishSkip>,
+    verdict: fn(zakura_chain::block::Hash) -> Result<zakura_chain::block::Hash, tower::BoxError>,
+) -> Vec<Bpv1Call> {
     let block: Arc<Block> = zakura_test::vectors::BLOCK_MAINNET_GENESIS_BYTES
         .zcash_deserialize_into()
         .expect("the genesis block is valid");
@@ -488,6 +501,7 @@ async fn bpv1_calls_after_admission(
     let bpv1 = Arc::new(RecordingBpv1Proposer {
         early: std::sync::Mutex::new(early),
         calls: Default::default(),
+        skip,
     });
     let calls_at_verification = bpv1.clone();
     let verifier = tower::service_fn(move |request: zakura_consensus::Request| {
@@ -607,4 +621,33 @@ async fn bpv1_publishes_before_admission_and_retires_a_failed_compact_solve() {
         .await,
         [Bpv1Call::PreparedServer, published()],
     );
+}
+
+/// A skipped early publish is final: admission and commit do not ask BPv1
+/// again, so the proposer hashes the body and records the skip once. Nothing
+/// published, so a failed commit retires nothing.
+#[tokio::test(start_paused = true)]
+async fn a_skipped_early_publish_is_not_retried() {
+    use zakura_node_services::bpv1_proposer::Bpv1PublishSkip;
+    let once = [
+        Bpv1Call::PreparedServer,
+        Bpv1Call::Publish {
+            announced_first: false,
+        },
+    ];
+    for skip in [Bpv1PublishSkip::NotPrepared, Bpv1PublishSkip::NoCommitment] {
+        assert_eq!(
+            bpv1_calls_with_skip(true, true, Some(skip), Ok).await,
+            once,
+            "{skip:?}"
+        );
+        assert_eq!(
+            bpv1_calls_with_skip(true, true, Some(skip), |_| Err(
+                "the write queue rejected the block".into()
+            ))
+            .await,
+            once,
+            "{skip:?}"
+        );
+    }
 }

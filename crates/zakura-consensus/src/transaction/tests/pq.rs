@@ -402,6 +402,23 @@ async fn the_transparent_delta_must_count_the_spent_pq_coins() {
     );
 }
 
+#[tokio::test]
+async fn a_transparent_delta_above_the_legacy_and_pq_coins_spent_is_rejected() {
+    let _init_guard = zakura_test::init();
+    let mut spend = Spend::unsigned();
+    // The legacy and PQ coins are worth 200_000 and the outputs 180_000, so the delta is
+    // 20_000. Claiming 30_000, balanced by a larger fee, would create 10_000 from nothing.
+    let fields = spend.fields_mut();
+    fields.value_deltas.transparent = 30_000.try_into().unwrap();
+    fields.value_deltas.fee = (-30_000).try_into().unwrap();
+    let signature = spend.signature(&KEY, context());
+    spend.install(&signature);
+    assert_eq!(
+        verify_block(&spend, &network(Some(ACTIVATION)), ACTIVATION).await,
+        Err(TransactionError::V7TransparentDeltaMismatch),
+    );
+}
+
 /// A spend whose legacy input is final, so only the PQ input's sequence number can turn the
 /// lock time on, signed after its sequence numbers and lock time are set.
 fn locked_spend(pq_sequence: u32, lock_time: LockTime) -> Spend {

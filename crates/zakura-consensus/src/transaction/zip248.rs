@@ -354,6 +354,85 @@ mod tests {
         );
     }
 
+    fn pq_input() -> transparent::PqInput {
+        transparent::PqInput {
+            outpoint: transparent::OutPoint::from_usize(
+                zakura_chain::transaction::Hash([2; 32]),
+                0,
+            ),
+            sequence: 0,
+            unlock_script: transparent::Script::new(&[]),
+        }
+    }
+
+    /// The transparent delta must equal every coin spent, legacy and PQ, less every output
+    /// created, legacy and PQ: a delta above that would create value, and one below it
+    /// would destroy value, so both are rejected.
+    #[test]
+    fn the_transparent_delta_sums_both_kinds_of_coin_and_output() {
+        let legacy_coin = transparent::Output {
+            value: 1_000u64.try_into().unwrap(),
+            lock_script: transparent::Script::new(&[0x51]),
+        };
+        let legacy_output = transparent::Output {
+            value: 300u64.try_into().unwrap(),
+            lock_script: transparent::Script::new(&[0x51]),
+        };
+        let spend = |legacy: bool, delta: i64| {
+            let mut tx = pq_outputs_only(vec![pq_output(400)], delta);
+            let Transaction::V7 {
+                inputs,
+                outputs,
+                v7_fields,
+                ..
+            } = &mut tx
+            else {
+                unreachable!()
+            };
+            v7_fields.pq_inputs = vec![pq_input()];
+            if legacy {
+                inputs.push(transparent::Input::PrevOut {
+                    outpoint: transparent::OutPoint::from_usize(
+                        zakura_chain::transaction::Hash([3; 32]),
+                        0,
+                    ),
+                    unlock_script: transparent::Script::new(&[]),
+                    sequence: 0,
+                });
+                outputs.push(legacy_output.clone());
+            }
+            tx
+        };
+        let pq_coins = [pq_output(700)];
+
+        // Mixed: 1_000 + 700 spent, 300 + 400 created, so the delta is 1_000.
+        let legacy_coins = std::slice::from_ref(&legacy_coin);
+        assert_eq!(
+            check_spent_outputs(&spend(true, 1_000), legacy_coins, &pq_coins),
+            Ok(())
+        );
+        for delta in [1_001, 999, 1_700, 300] {
+            assert_eq!(
+                check_spent_outputs(&spend(true, delta), legacy_coins, &pq_coins),
+                Err(TransactionError::V7TransparentDeltaMismatch),
+                "mixed transaction with a delta of {delta}"
+            );
+        }
+
+        // PQ only: 700 spent, 400 created, so the delta is 300.
+        assert_eq!(
+            check_spent_outputs(&spend(false, 300), &[], &pq_coins),
+            Ok(())
+        );
+        for delta in [301, 299, 700] {
+            assert_eq!(
+                check_spent_outputs(&spend(false, delta), &[], &pq_coins),
+                Err(TransactionError::V7TransparentDeltaMismatch),
+                "PQ-only transaction with a delta of {delta}"
+            );
+        }
+    }
+
     #[test]
     fn pq_entries_are_rejected_before_activation() {
         let tx = pq_outputs_only(vec![pq_output(1)], -1);

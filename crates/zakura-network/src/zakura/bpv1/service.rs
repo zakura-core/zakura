@@ -144,6 +144,10 @@ enum DriverMsg {
         session_gen: u64,
     },
     WakeTick,
+    /// Runs a test's check in the driver at the message's place in its
+    /// queue.
+    #[cfg(test)]
+    Probe(Box<dyn FnOnce(&Arc<SharedNode>) + Send>),
 }
 
 /// The driver queue that carries an input.
@@ -1573,8 +1577,8 @@ fn run_queued(
         .record(started.elapsed().as_secs_f64());
 }
 
-/// The most queued messages the driver takes in one batch before it polls
-/// its deadline, path and frontier events again.
+/// The most queued messages the driver takes in one batch before it runs
+/// its due timers and polls its queues again.
 const DRIVER_BATCH: usize = 256;
 
 /// Applies `next` frontiers after `frontiers`, and keeps them as the last.
@@ -1659,6 +1663,8 @@ fn run_driver_msg(
             node.dispatch_block_step(step);
         }
         DriverMsg::WakeTick => {}
+        #[cfg(test)]
+        DriverMsg::Probe(probe) => probe(node),
     }
 }
 
@@ -1667,7 +1673,7 @@ async fn run_bpv1_driver(
     mut queues: DriverQueues,
     mut snapshots: watch::Receiver<Option<EngineSnapshot>>,
 ) {
-    let mut path_interval = time::interval(PATH_POLL_INTERVAL);
+    let mut next_path_at = Instant::now();
     let mut frontiers = None;
     let initial = snapshots
         .borrow_and_update()
@@ -1676,15 +1682,10 @@ async fn run_bpv1_driver(
     apply_frontiers(&node, &mut frontiers, initial);
 
     loop {
-        let next_tick_at = node.lock_table().next_deadline();
-        let tick_sleep = async move {
-            match next_tick_at {
-                Some(deadline) => time::sleep_until(deadline).await,
-                None => std::future::pending().await,
-            }
-        };
-        zakura_rt::pin!(tick_sleep);
-
+        // The select takes a ready queue before it polls a timer, so a
+        // steady backlog would starve a timer arm. The driver instead runs
+        // its due timers here, between any two batches (F-1008).
+        let wake_at = run_due_timers(&node, &mut next_path_at);
         zakura_rt::select! {
             biased;
             _ = node.shutdown.cancelled() => break,
@@ -1705,13 +1706,28 @@ async fn run_bpv1_driver(
                 });
             }
             next = next_frontiers(&mut snapshots) => apply_frontiers(&node, &mut frontiers, next),
-            _ = &mut tick_sleep => {
-                let states = node.collect_peer_states();
-                node.apply_block_input(BlockInput::Tick { peer_states: states });
-            }
-            _ = path_interval.tick() => run_path_tick(&node),
+            _ = time::sleep_until(wake_at) => {}
         }
     }
+}
+
+/// Steps the table's `Tick` once its earliest deadline has passed, and the
+/// path tick once `next_path_at` has. Returns when the next of them is due.
+fn run_due_timers(node: &Arc<SharedNode>, next_path_at: &mut Instant) -> Instant {
+    let now = Instant::now();
+    let mut deadline = node.lock_table().next_deadline();
+    if deadline.is_some_and(|at| at <= now) {
+        let states = node.collect_peer_states();
+        node.apply_block_input(BlockInput::Tick {
+            peer_states: states,
+        });
+        deadline = node.lock_table().next_deadline();
+    }
+    if *next_path_at <= now {
+        run_path_tick(node);
+        *next_path_at = now + PATH_POLL_INTERVAL;
+    }
+    deadline.map_or(*next_path_at, |at| at.min(*next_path_at))
 }
 
 /// Feeds every live peer's path estimate to the table in one batch, which
@@ -3461,6 +3477,70 @@ mod tests {
         let urgent = DriverLane::Urgent;
         assert_eq!(ran, [(urgent, 1), (urgent, 2), (urgent, 3)]);
         assert!(queues.normal.try_recv().is_ok());
+    }
+
+    /// F-1008: a table deadline that passes while the driver works through
+    /// a backlog runs after the batch in flight, ahead of the batches queued
+    /// behind it.
+    #[tokio::test(start_paused = true)]
+    async fn a_due_deadline_runs_between_backlogged_batches() {
+        use super::super::{
+            blocks::PENDING_META_AGE,
+            blocks_tests::missing_parent,
+            test_support::{make_envelope, node_id},
+        };
+        let shutdown = CancellationToken::new();
+        let (_service, handle) = Bpv1Service::start(
+            ZakuraBpv1Config::default(),
+            HavePacing::default(),
+            Profile::TINY,
+            zakura_chain::parameters::Network::new_regtest(Default::default()),
+            node_id(1),
+            Bpv1Ports::default(),
+            shutdown.clone(),
+        );
+        let node = &handle.node;
+        // Let the driver reach its select.
+        tokio::task::yield_now().await;
+
+        // Metadata whose parent is missing waits until `PENDING_META_AGE`.
+        {
+            let mut table = node.lock_table();
+            let now = Instant::now();
+            let coding = Profile::TINY.derive_coding(64, 2).unwrap();
+            let received = table.step(
+                now,
+                BlockInput::MetaReceived {
+                    envelope: make_envelope(
+                        block::Hash([0x62; 32]),
+                        coding,
+                        [0xAA; 32],
+                        node_id(2),
+                    ),
+                    from_peer: node_id(2),
+                    session_gen: 1,
+                },
+            );
+            missing_parent(&mut table, now, &received, block::Hash([0x61; 32]));
+            assert_eq!(table.pending_meta_len(), 1);
+        }
+
+        // A full batch, then a probe in the next one.
+        for _ in 0..DRIVER_BATCH {
+            node.driver_tx.send(DriverMsg::WakeTick);
+        }
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        node.driver_tx.send(DriverMsg::Probe(Box::new(move |node| {
+            let _ = seen_tx.send(node.lock_table().pending_meta_len());
+        })));
+        // The deadline passes before the driver takes the first batch.
+        tokio::time::advance(PENDING_META_AGE).await;
+        assert_eq!(
+            seen_rx.await.expect("the driver runs the probe"),
+            0,
+            "the entry ages out before the second batch"
+        );
+        shutdown.cancel();
     }
 
     /// Plan 15 Fix 4.2: part writes add to the block's count without a

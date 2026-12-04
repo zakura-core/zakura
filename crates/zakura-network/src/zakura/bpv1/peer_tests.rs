@@ -245,7 +245,11 @@ fn scenario_part_after_want_end_closes_14_and_after_block_done_drops_surplus() {
     // WantEnd arrives with sent=1 (matching attributed=1).
     peer.step(
         now,
-        PeerInput::RecvWantEnd(RecvWantEnd { want_id, sent: 1 }),
+        PeerInput::RecvWantEnd(RecvWantEnd {
+            want_id,
+            sent: 1,
+            reason: WantEndReason::Served,
+        }),
     );
     assert!(!peer.is_closed());
     assert_eq!(peer.live_wants_out(), 0);
@@ -580,7 +584,11 @@ fn scenario_partial_want_server_ends_early_without_closing() {
     );
     let end = b.step(
         now,
-        PeerInput::RecvWantEnd(RecvWantEnd { want_id, sent: 1 }),
+        PeerInput::RecvWantEnd(RecvWantEnd {
+            want_id,
+            sent: 1,
+            reason: WantEndReason::Served,
+        }),
     );
     assert!(end.outputs.iter().any(|o| matches!(
         o,
@@ -695,7 +703,13 @@ fn empty_body_session_sends_block_done_and_closes_on_part_traffic() {
 fn tool6_lying_relay_adversary_close_rows() {
     let now = Instant::now();
     let block_id = block::Hash([0xDE; 32]);
-    let want_end = |sent| PeerInput::RecvWantEnd(RecvWantEnd { want_id: 1, sent });
+    let want_end = |sent| {
+        PeerInput::RecvWantEnd(RecvWantEnd {
+            want_id: 1,
+            sent,
+            reason: WantEndReason::Served,
+        })
+    };
     let stripe_done = || PeerInput::RecvStripeDone {
         block_id,
         stripe: 0,
@@ -1469,7 +1483,11 @@ fn decision21_want_end_with_parts_emits_one_rate_sample() {
     }
     let end = peer.step(
         t0 + Duration::from_millis(46),
-        PeerInput::RecvWantEnd(RecvWantEnd { want_id, sent: 2 }),
+        PeerInput::RecvWantEnd(RecvWantEnd {
+            want_id,
+            sent: 2,
+            reason: WantEndReason::Served,
+        }),
     );
     assert_eq!(
         samples(&end),
@@ -1498,7 +1516,11 @@ fn decision21_want_end_with_parts_emits_one_rate_sample() {
     let want_id = want(&mut peer, &[2]);
     let end = peer.step(
         t0 + Duration::from_millis(60),
-        PeerInput::RecvWantEnd(RecvWantEnd { want_id, sent: 0 }),
+        PeerInput::RecvWantEnd(RecvWantEnd {
+            want_id,
+            sent: 0,
+            reason: WantEndReason::Served,
+        }),
     );
     assert!(samples(&end).is_empty(), "an empty Want yields no sample");
 }

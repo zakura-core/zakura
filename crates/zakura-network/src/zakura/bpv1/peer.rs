@@ -71,9 +71,14 @@ pub const LIVENESS_COOLDOWN: Duration = Duration::from_secs(30);
 /// Fixed late-pull multiplier (`SLOW_X = 2`, decision-12).
 pub const SLOW_X: u32 = 2;
 
-/// Direct copies the proposer releases to an idle data writer at once, each
-/// batch behind its own flagged `Have` (decision-19). Small, so the recheck
-/// before each batch sees the peer's latest `Have`s and `StripeDone`s.
+/// The grace a granted pull gets past one RTT before it turns late, so a
+/// short pull on a near link is not asked again within a few milliseconds.
+pub const PULL_LATE_GRACE: Duration = Duration::from_millis(50);
+
+/// Direct copies the proposer releases to an idle data writer at once
+/// (decision-19). The session writes each copy behind its own one-index
+/// flagged `Have`. Small, so the recheck before each batch sees the peer's
+/// latest `Have`s and `StripeDone`s.
 pub const COPY_BATCH: usize = 8;
 
 /// Compact growable bitset allocated strictly from admitted layout dimensions.
@@ -327,6 +332,8 @@ pub struct RecvWantEnd {
     pub want_id: u32,
     /// Number of parts server reports sending.
     pub sent: u16,
+    /// Why the server ended the `Want`.
+    pub reason: WantEndReason,
 }
 
 /// Local `BlockTable` retired `block_id`.
@@ -743,12 +750,16 @@ pub enum PeerEvent {
     },
     /// Outgoing `Want` ended by `WantEnd`.
     WantEnded {
+        /// Block consensus hash.
+        block_id: block::Hash,
         /// Request id.
         want_id: u32,
         /// Parts server reported sending.
         sent: u16,
         /// Parts receiver attributed to this `Want`.
         attributed: u16,
+        /// Why the server ended the `Want`.
+        reason: WantEndReason,
     },
     /// Outgoing `Want` exceeded `SLOW_X * estimated_time` (bpv1-64).
     WantLate {
@@ -1203,6 +1214,15 @@ impl PeerState {
         self.session_gen
     }
 
+    /// The block of the peer's `Want` `want_id` whose `WantEnd` waits to be
+    /// written.
+    pub fn unwritten_end_block(&self, want_id: u32) -> Option<block::Hash> {
+        self.unwritten_ends
+            .iter()
+            .find(|(id, _)| *id == want_id)
+            .map(|(_, want)| want.block_id)
+    }
+
     /// Remote peer's authenticated node identity.
     pub fn remote_node(&self) -> NodeId {
         self.remote_node
@@ -1285,6 +1305,15 @@ impl PeerState {
                     .saturating_mul(self.part_bytes_of(&w.block_id))
             })
             .sum()
+    }
+
+    /// Whether `token`'s part, in verification, is a proposer seed.
+    pub fn verifying_seed(&self, token: &PartToken) -> bool {
+        token.session_gen == self.session_gen
+            && self
+                .inflight_verify
+                .get(&token.attempt)
+                .is_some_and(|inflight| inflight.auth == PartAuth::Seed)
     }
 
     /// Bytes currently held in the per-peer data early record.
@@ -1899,9 +1928,10 @@ impl PeerState {
     }
 
     /// Pushes this node's verified pushed seeds `indices` to the peer
-    /// (decision-24, bpv1-71). One flagged `Have` per `W2_MAX_HAVE_INDICES`
-    /// goes first, then each of its parts behind it on the data stream
-    /// (bpv1-72). The proposer, a peer that
+    /// (decision-24, bpv1-71). One flagged `Have` output per
+    /// `W2_MAX_HAVE_INDICES` goes first, then each of its parts. The session
+    /// writes each part behind its own one-index flagged `Have` (bpv1-72).
+    /// The proposer, a peer that
     /// announced or sent a part, and a peer that finished its stripe or the
     /// block get nothing. The flagged `Have` is the only `Have` for those
     /// indices on this connection.
@@ -1933,8 +1963,9 @@ impl PeerState {
             .pending_have
             .retain(|&i| !block.local_flagged.get(i as usize));
         flagged.sort_unstable();
-        // A `Have` lists at most `W2_MAX_HAVE_INDICES`, so each chunk goes
-        // out as its own flagged `Have` ahead of its parts.
+        // A `Have` lists at most `W2_MAX_HAVE_INDICES`. The session writes
+        // each part behind its own one-index flagged `Have`, so the chunks
+        // only bound each output's index list.
         for chunk in flagged.chunks(W2_MAX_HAVE_INDICES) {
             step.outputs.push(send_have(
                 block_id,
@@ -2155,12 +2186,16 @@ impl PeerState {
         let deadline_dur = REQUEST_BASE_TIMEOUT.saturating_add(Duration::from_millis(transfer_ms));
         let deadline_at = now + deadline_dur;
 
-        // decision-12: late = SLOW_X * estimated_time (clamped below by 1 ms).
+        // decision-12: late = SLOW_X * estimated_time (clamped below by 1 ms),
+        // at least one RTT plus [`PULL_LATE_GRACE`].
         let est_dur = arrival
             .at
             .saturating_duration_since(now)
             .max(Duration::from_millis(1));
-        let late_at = now + est_dur.saturating_mul(SLOW_X);
+        let late = est_dur
+            .saturating_mul(SLOW_X)
+            .max(arrival.rtt + PULL_LATE_GRACE);
+        let late_at = now + late;
 
         if self.wants_out.is_empty() {
             self.last_progress = Some(now);
@@ -2195,8 +2230,9 @@ impl PeerState {
 
     /// Queues the proposer's `seeds` of its own block to the peer
     /// (decision-19, decision-24). The relay seeds go first: one flagged
-    /// `Have` with push and relay per `W2_MAX_HAVE_INDICES`, then its parts.
-    /// The other seeds follow the same way with push only. A seed the peer
+    /// `Have` output with push and relay per `W2_MAX_HAVE_INDICES`, then its
+    /// parts. The session writes each part behind its own one-index flagged
+    /// `Have`. The other seeds follow the same way with push only. A seed the peer
     /// announced, sent, or no longer needs, or one already flagged or
     /// announced on this connection, is skipped, so no index is announced
     /// twice (bpv1-25).
@@ -2432,7 +2468,11 @@ impl PeerState {
     }
 
     fn handle_recv_want_end(&mut self, now: Instant, end: RecvWantEnd, step: &mut PeerStep) {
-        let RecvWantEnd { want_id, sent } = end;
+        let RecvWantEnd {
+            want_id,
+            sent,
+            reason,
+        } = end;
         // bpv1-29 / bpv1-30 / close-18: must match live Want, sent <= popcount, sent >= attributed.
         let Some(want) = self.wants_out.remove(&want_id) else {
             self.close_protocol(BPV1_DATA_KIND, Bpv1CloseRow::Row18BadWantEnd, step);
@@ -2454,9 +2494,11 @@ impl PeerState {
         let unreceived_slots = want.unreceived_slots();
 
         step.events.push(PeerEvent::WantEnded {
+            block_id: want.block_id,
             want_id,
             sent,
             attributed,
+            reason,
         });
         // decision-21: a `Want` that received parts yields one rate sample,
         // ahead of the re-plan its end triggers.

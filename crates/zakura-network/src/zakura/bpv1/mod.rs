@@ -25,6 +25,7 @@ pub mod proposer;
 mod pull_trace;
 mod route;
 pub mod service;
+pub mod stripe_gate;
 pub mod tree;
 pub mod unknown_parent;
 pub mod wire;

@@ -16,8 +16,8 @@ use zakura_header_chain::Frontier;
 use zakura_network::zakura::bpv1::{
     encode_body, encode_part_frame, Arrival, BlockAdmitted, BlockPhase, Bpv1Message,
     CoinbaseBinding, PeerConfig, PeerEvent, PeerInput, PeerOutput, PeerState, PeerStep, Profile,
-    PullGranted, RecvPartPrefix, RecvWantEnd, VerifiedPart, WantBitmap, LIVENESS_COOLDOWN,
-    PROPAGATION_DEPTH,
+    PullGranted, RecvPartPrefix, RecvWantEnd, VerifiedPart, WantBitmap, WantEndReason,
+    LIVENESS_COOLDOWN, PROPAGATION_DEPTH,
 };
 use zakura_quic::{NodeId, NodeSecretKey};
 use zakura_rt::{
@@ -161,8 +161,11 @@ fn bpv1_56_58_62_stalled_session_parks_then_closes_beside_a_live_one() {
                         index: 0,
                         payload: frame.clone(),
                     }));
-                    let _ =
-                        to_session.send(PeerInput::RecvWantEnd(RecvWantEnd { want_id, sent: 1 }));
+                    let _ = to_session.send(PeerInput::RecvWantEnd(RecvWantEnd {
+                        want_id,
+                        sent: 1,
+                        reason: WantEndReason::Served,
+                    }));
                 }
             });
             let done = live_done.clone();

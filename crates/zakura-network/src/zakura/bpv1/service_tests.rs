@@ -875,24 +875,22 @@ async fn a_stalled_data_stream_keeps_its_backlog_cancellable() {
         service::DataWriter,
         wire::{DataQueueItem, BPV1_STREAMS},
     };
-    const PARTS: usize = 10;
-
     let depth = BPV1_STREAMS[1]
         .queue_depths
         .expect("the data stream declares its depths")
         .outbound;
+    let parts_queued = depth + 8;
     let (send, _recv) = framed_channel(depth);
     let mut writer = DataWriter::new(send);
     let block_id = block::Hash([4; 32]);
     let parts = encode_body(&Profile::TINY, &[5u8; 96], 2)
         .expect("TINY body encodes")
         .parts;
-    for part in parts.iter().cycle().take(PARTS) {
+    for part in parts.iter().cycle().take(parts_queued) {
         writer.push(DataQueueItem::Part {
             block_id,
             stripe: 0,
             part: part.clone(),
-            push: false,
         });
     }
     // The writer hands frames on until the reader's queue is full.
@@ -903,8 +901,11 @@ async fn a_stalled_data_stream_keeps_its_backlog_cancellable() {
     {
         writer.start();
     }
-    // Two frames wait in the transport queue and one in flight.
-    assert_eq!(writer.queue.cancel_stripe(block_id, 0), PARTS - 3);
+    // `depth` frames wait in the transport queue and one in flight.
+    assert_eq!(
+        writer.queue.cancel_stripe(block_id, 0),
+        parts_queued - depth - 1
+    );
 }
 
 #[tokio::test]
@@ -927,7 +928,6 @@ async fn data_writer_delays_but_never_drops_behind_a_slow_reader() {
             block_id,
             stripe: 0,
             part: part.clone(),
-            push: false,
         });
     }
     writer.push(DataQueueItem::Have {
@@ -979,4 +979,114 @@ async fn data_writer_delays_but_never_drops_behind_a_slow_reader() {
         ],
         "every frame arrives, in order, with the Have and WantEnd behind the parts"
     );
+}
+
+/// Plan 15 Fix 3.3: a `Want` reply queued behind a holder push goes first.
+#[tokio::test]
+async fn a_reply_overtakes_a_holder_push_without_waves() {
+    use super::{
+        codec::encode_body,
+        service::{DataWriter, Written},
+        wire::{DataQueueItem, HaveFlags, HaveForm, WantEndReason},
+    };
+    use crate::zakura::transport::worker_framed_channel;
+
+    let (sender, mut receiver) = worker_framed_channel(8);
+    let mut writer = DataWriter::new(sender);
+    let body = encode_body(&Profile::TINY, &[0x2a; 128], 2).unwrap();
+    let block_id = zakura_chain::block::Hash([0x36; 32]);
+    let push = |index: usize| DataQueueItem::FlaggedPart {
+        block_id,
+        stripe: 0,
+        part: body.parts[index].clone(),
+        flags: HaveFlags::Push,
+        form: HaveForm::List,
+        holder_push: true,
+    };
+    // The first push starts writing; the second waits behind it with a reply.
+    writer.push(push(0));
+    writer.push(push(1));
+    writer.push(DataQueueItem::WantEnd {
+        want_id: 7,
+        sent: 0,
+        reason: WantEndReason::Served,
+    });
+    tokio::spawn(async move {
+        while let Some(queued) = receiver.recv().await {
+            queued
+                .write_with(|_| async { Ok::<_, ()>(()) })
+                .await
+                .unwrap();
+        }
+    });
+    let mut order = Vec::new();
+    for _ in 0..3 {
+        order.push(match writer.written().await {
+            Some(Written::FlaggedPart { .. }) => "push",
+            Some(Written::WantEnd { .. }) => "reply",
+            other => panic!("unexpected write {other:?}"),
+        });
+        writer.start();
+    }
+    assert_eq!(order, ["push", "reply", "push"]);
+}
+
+#[tokio::test]
+async fn cancelling_a_queued_push_removes_its_flag() {
+    use super::{
+        codec::encode_body,
+        service::{DataWriter, Written},
+        wire::{message_type, Bpv1Message, DataQueueItem, HaveFlags, HaveForm, WantEndReason},
+    };
+    use crate::zakura::wire_codec::decode_frame;
+
+    let (send, mut recv) = framed_channel(1);
+    let mut writer = DataWriter::new(send);
+    let block_id = block::Hash([4; 32]);
+    let encoded = encode_body(&Profile::TINY, &[5u8; 256], 2).unwrap();
+    let n = encoded.coding.n;
+    writer.push(DataQueueItem::WantEnd {
+        want_id: 1,
+        sent: 0,
+        reason: WantEndReason::Served,
+    });
+    for index in [0, 1, n, n + 1] {
+        writer.push(DataQueueItem::FlaggedPart {
+            block_id,
+            stripe: index / n,
+            part: encoded.parts[index as usize].clone(),
+            flags: HaveFlags::Push,
+            form: HaveForm::List,
+            holder_push: true,
+        });
+    }
+    assert_eq!(writer.queue.cancel_push(block_id, 1), 1);
+    assert_eq!(writer.queue.cancel_stripe(block_id, 1), 2);
+    assert_eq!(writer.queue.len(), 1);
+
+    assert!(matches!(
+        writer.written().await,
+        Some(Written::WantEnd { .. })
+    ));
+    writer.start();
+    let reader = tokio::spawn(async move {
+        assert_eq!(
+            recv.recv().await.unwrap().message_type,
+            message_type::WANT_END
+        );
+        let flag = recv.recv().await.unwrap();
+        assert!(matches!(decode_frame::<Bpv1Message>(&flag).unwrap(),
+            Bpv1Message::Have { block_id: named, flags: HaveFlags::Push, indices, .. }
+                if named == block_id && indices == vec![0]));
+        let part = recv.recv().await.unwrap();
+        assert_eq!(part.message_type, message_type::PART);
+        assert_eq!(&part.payload[32..36], &0u32.to_le_bytes());
+    });
+    assert!(matches!(
+        writer.written().await,
+        Some(Written::FlaggedPart { index: 0, .. })
+    ));
+    writer.start();
+    assert!(!writer.is_writing());
+    reader.await.unwrap();
 }

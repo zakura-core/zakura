@@ -161,7 +161,7 @@ pub fn block_input_name(input: &BlockInput) -> &'static str {
         BlockInput::CommitmentChecked { .. } => "block-in:CommitmentChecked",
         BlockInput::BlockAdmittedLocal { .. } => "block-in:BlockAdmittedLocal",
         BlockInput::PushFlagged { .. } => "block-in:PushFlagged",
-        BlockInput::PathObserved { .. } => "block-in:PathObserved",
+        BlockInput::PathsObservedBatch { .. } => "block-in:PathsObservedBatch",
         BlockInput::RateSample { .. } => "block-in:RateSample",
         BlockInput::MetaSessionEnded { .. } => "block-in:MetaSessionEnded",
         BlockInput::SessionEnded { .. } => "block-in:SessionEnded",
@@ -171,7 +171,6 @@ pub fn block_input_name(input: &BlockInput) -> &'static str {
         BlockInput::ReleaseClaims { .. } => "block-in:ReleaseClaims",
         BlockInput::InsertPart { .. } => "block-in:InsertPart",
         BlockInput::ReleasePartCharge { .. } => "block-in:ReleasePartCharge",
-        BlockInput::PartUploaded { .. } => "block-in:PartUploaded",
         BlockInput::StripeJobDone { .. } => "block-in:StripeJobDone",
         BlockInput::BlockAssembled { .. } => "block-in:BlockAssembled",
         BlockInput::VerifierVerdict { .. } => "block-in:VerifierVerdict",
@@ -182,7 +181,7 @@ pub fn block_input_name(input: &BlockInput) -> &'static str {
 }
 
 /// Every name [`block_input_name`] returns.
-pub const BLOCK_INPUTS: [&str; 25] = [
+pub const BLOCK_INPUTS: [&str; 24] = [
     "block-in:TipHeight",
     "block-in:ParentAdmitted",
     "block-in:MetaReceived",
@@ -191,7 +190,7 @@ pub const BLOCK_INPUTS: [&str; 25] = [
     "block-in:CommitmentChecked",
     "block-in:BlockAdmittedLocal",
     "block-in:PushFlagged",
-    "block-in:PathObserved",
+    "block-in:PathsObservedBatch",
     "block-in:RateSample",
     "block-in:MetaSessionEnded",
     "block-in:SessionEnded",
@@ -201,7 +200,6 @@ pub const BLOCK_INPUTS: [&str; 25] = [
     "block-in:ReleaseClaims",
     "block-in:InsertPart",
     "block-in:ReleasePartCharge",
-    "block-in:PartUploaded",
     "block-in:StripeJobDone",
     "block-in:BlockAssembled",
     "block-in:VerifierVerdict",

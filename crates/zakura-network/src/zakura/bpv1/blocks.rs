@@ -1629,6 +1629,9 @@ struct StripeState {
     /// repair-round start. `None` until either happens, when the stripe
     /// counts from the block's clock.
     last_part_at: Option<Instant>,
+    /// Repair rounds this stripe stalled into. Its stall interval doubles
+    /// per round, so another stripe's stall never stretches it.
+    repair_round: u8,
     /// Copies of each slot that arrived and wait for their proof, from any
     /// peer: the block's `part_charges` by slot. The planner asks for no
     /// second copy of a slot while one verifies (Plan 14).
@@ -1672,6 +1675,7 @@ impl StripeState {
             job: None,
             assemblable: false,
             last_part_at: None,
+            repair_round: 0,
             verifying: HashMap::new(),
         }
     }
@@ -1962,18 +1966,14 @@ impl ActiveBlock {
             .unwrap_or(self.reconstruction_deadline)
     }
 
-    /// `base × 2^r` after repair round `r`; `base` before the first round.
-    fn stall_interval(&self, base: Duration) -> Duration {
-        let shift = u32::from(self.repair_round);
-        let mult = 1u32.checked_shl(shift.min(16)).unwrap_or(u32::MAX);
-        base.saturating_mul(mult)
-    }
-
-    /// When `st` stalls: the stall interval after the stripe's own clock,
-    /// or after admission before the stripe stored a part or repaired. Parts
-    /// of another stripe never move an unstarted or started stripe's clock.
+    /// When `st` stalls: `base × 2^r` after the stripe's own clock, where
+    /// `r` counts the repair rounds the stripe itself stalled into, or after
+    /// admission before the stripe stored a part or repaired. Parts and
+    /// stalls of another stripe never move a stripe's clock or interval.
     fn stripe_stall_at(&self, st: &StripeState, base: Duration) -> Instant {
-        st.last_part_at.unwrap_or_else(|| self.admitted_at()) + self.stall_interval(base)
+        let shift = u32::from(st.repair_round);
+        let mult = 1u32.checked_shl(shift.min(16)).unwrap_or(u32::MAX);
+        st.last_part_at.unwrap_or_else(|| self.admitted_at()) + base.saturating_mul(mult)
     }
 
     /// When the next repair round starts: the earliest stall among the
@@ -4723,6 +4723,7 @@ impl BlockTable {
                 for (s_idx, st) in block.stripes.iter_mut().enumerate() {
                     if stalled[s_idx] {
                         st.last_part_at = Some(now);
+                        st.repair_round = st.repair_round.saturating_add(1);
                         st.claims.clear();
                         st.incoming.clear();
                         for tried in &mut st.tried {

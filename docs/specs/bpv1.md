@@ -1294,7 +1294,8 @@ Recovery follows a fixed ladder. A block's recovery state never moves backward.
    peers. A repair round plans over the peers that announced the indices and
    every peer that sent `BlockDone`, by earliest estimated arrival
    (decision-20). The proposer is reached through its `BlockDone`. Later rounds wait the stall
-   interval times `STALL_BACKOFF^round`
+   interval times `STALL_BACKOFF^round`, where `round` counts the rounds that
+   stripe itself stalled into,
    and, within a round, never ask a peer again for the same index. The node MAY
    use a block subscription to wait for parts a peer lacks now. Rounds repeat
    until the reconstruction deadline, which is the only bound on repair.

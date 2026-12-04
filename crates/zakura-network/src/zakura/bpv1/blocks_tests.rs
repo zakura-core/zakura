@@ -6974,6 +6974,76 @@ fn per_stripe_repair_does_not_starve_stripe0_during_stripe1_trickle() {
     table.assert_invariants();
 }
 
+/// F-1009: a stripe's stall interval doubles only with the repair rounds it
+/// stalled into itself. Stripe 0's round must not stretch stripe 1, which
+/// stalls one base interval after its own last part.
+#[test]
+fn another_stripes_repair_round_does_not_stretch_a_stripes_stall_interval() {
+    let t0 = Instant::now();
+    let ms = |ms: u64| t0 + Duration::from_millis(ms);
+    let encoded = encode_body(&Profile::TINY, &[0x5C; 200], 2).unwrap();
+    let coding = encoded.coding;
+    assert_eq!(coding.stripes, 2);
+    let block_id = block::Hash([0x5C; 32]);
+    let (holder, done) = (node_id(10), node_id(30));
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    admit(&mut table, t0, block_id, coding, encoded.part_root);
+    // Fast paths keep the stall interval at its 250 ms floor.
+    for peer in [holder, done] {
+        observe(&mut table, t0, peer, 10, 10_000_000);
+    }
+    assert_eq!(
+        stall_base(table.paths(), &coding),
+        Duration::from_millis(250)
+    );
+    let states = [pull_state(done)];
+    table.step(
+        t0,
+        BlockInput::PeerBlockDone {
+            peer: done,
+            block_id,
+            peer_states: states.to_vec(),
+        },
+    );
+    let stripe0 = data_sources(&coding, 0);
+    for &index in &stripe0[..stripe0.len() - 1] {
+        let part = part_at(&encoded, index);
+        insert(&mut table, ms(10), block_id, part, holder, PartAuth::Push);
+    }
+    let stripe1 = data_sources(&coding, 1);
+    assert!(stripe1.len() >= 3);
+    for (i, &index) in stripe1.iter().take(2).enumerate() {
+        let part = part_at(&encoded, index);
+        let at = ms(100 * (i as u64 + 1));
+        insert(&mut table, at, block_id, part, holder, PartAuth::Push);
+    }
+    // Round 1 repairs stripe 0 alone.
+    let s = tick(&mut table, ms(270), &states);
+    assert!(s
+        .events
+        .iter()
+        .any(|e| matches!(e, BlockEvent::RepairRound { round: 1, .. })));
+    assert!(granted_stripe_slots(&s, done)
+        .iter()
+        .all(|&(st, _)| st == 0));
+
+    // Stripe 1 stalls 250 ms after its last part at 200 ms, not 500 ms.
+    let s = tick(&mut table, ms(460), &states);
+    assert!(
+        s.events
+            .iter()
+            .any(|e| matches!(e, BlockEvent::RepairRound { round: 2, .. })),
+        "stripe 1 stalls on its own round-0 interval"
+    );
+    let grants = granted_stripe_slots(&s, done);
+    assert!(!grants.is_empty());
+    assert!(
+        grants.iter().all(|&(st, _)| st == 1),
+        "stripe 0 waits for its own doubled interval: {grants:?}"
+    );
+    table.assert_invariants();
+}
+
 /// Records `peer`'s path with `rtt_ms` and both directions' rates.
 fn observe_both(table: &mut BlockTable, now: Instant, peer: NodeId, rtt_ms: u64, rate: u64) {
     table.step(

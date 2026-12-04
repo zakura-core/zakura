@@ -27,6 +27,9 @@ use super::{
 
 /// `signature_digest` personalization.
 const SIGHASH_V7_PERSONALIZATION: &[u8; 16] = b"ZcashSigHash_v7_";
+/// The digest of every PQ coin a transaction spends, which each PQ input signature
+/// commits to after the bundle identifier.
+const PQ_SPENT_OUTPUTS_PERSONALIZATION: &[u8; 16] = b"ZTxPqSpentOutHsh";
 
 /// A v7 bundle whose signatures are Sapling or Orchard-protocol signatures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,6 +97,9 @@ pub(crate) struct V7SighashCache {
     /// Each PQ input's signature context, or empty until
     /// [`Self::with_pq_previous_outputs`] supplies the PQ coins the inputs spend.
     pq_contexts: Vec<Option<Vec<u8>>>,
+    /// The digest of the PQ coins the PQ inputs spend, once
+    /// [`Self::with_pq_previous_outputs`] supplies them.
+    pq_spent_outputs: Option<[u8; 32]>,
     sapling_spends: Option<usize>,
     orchard_actions: Option<usize>,
     ironwood_actions: Option<usize>,
@@ -129,6 +135,7 @@ impl V7SighashCache {
             prefix,
             transparent_contexts,
             pq_contexts: Vec::new(),
+            pq_spent_outputs: None,
             sapling_spends: v7.sapling.map(|b| b.spends().count()),
             orchard_actions: v7.orchard.map(|b| b.actions.len()),
             ironwood_actions: v7.ironwood.map(|b| b.actions.len()),
@@ -164,7 +171,20 @@ impl V7SighashCache {
             .v7_fields()
             .and_then(|fields| fields.pq.as_ref())
             .map_or(&[][..], |pq| &pq.inputs);
-        self.pq_contexts = if inputs.len() == previous_pq_outputs.len() {
+        let matches = inputs.len() == previous_pq_outputs.len();
+        self.pq_spent_outputs = matches.then(|| {
+            let mut h = hasher(PQ_SPENT_OUTPUTS_PERSONALIZATION);
+            for output in previous_pq_outputs {
+                h.update(&output.value.zatoshis().to_le_bytes());
+                h.update(&[
+                    output.lock.parameters.format(),
+                    output.lock.parameters.scheme(),
+                ]);
+                h.update(&output.lock.commitment);
+            }
+            finalize_node_hash(h)
+        });
+        self.pq_contexts = if matches {
             inputs
                 .iter()
                 .zip(previous_pq_outputs)
@@ -185,7 +205,11 @@ impl V7SighashCache {
             return None;
         }
         let context = self.pq_contexts.get(input_index)?.as_ref()?;
-        self.digest(BundleKind::PqTransparent, context).map(SigHash)
+        let mut h = self.prefix.clone()?;
+        write_bundle_id(&mut h, BundleKind::PqTransparent);
+        h.update(&self.pq_spent_outputs?);
+        h.update(context);
+        Some(SigHash(finalize_node_hash(h)))
     }
 
     /// Returns the digests of every signature of `bundle`, or `None` if the transaction
@@ -231,8 +255,9 @@ fn transparent_context(
 
 /// The signature context of a PQ input: its previous output, the spent coin's value,
 /// format, scheme and commitment, its sequence number, and its two-byte position in the
-/// PQ bundle. The digest that signs it is tagged with the PQ transparent bundle's type,
-/// so it never equals a transparent input's.
+/// PQ bundle. Its digest is the shared v7 prefix, the PQ transparent bundle's identifier,
+/// the digest of every spent PQ coin, then this context, as the common library computes
+/// it, so it never equals a transparent input's.
 fn pq_context(
     input: &transparent::PqInput,
     previous_output: &transparent::PqOutput,

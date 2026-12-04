@@ -43,9 +43,8 @@ const ORCHARD_EFFECTS_PERSONALIZATION: &[u8; 16] = b"ZTxIdOrchardH_v7";
 const IRONWOOD_EFFECTS_PERSONALIZATION: &[u8; 16] = b"ZTxIdIronwd_Hash";
 /// `pq_transparent_effects_digest`, for bundle type 7. It hashes the effecting data as it
 /// is encoded, as the coinbase digest does. The PQ transparent bundle is not in ZIP 248
-/// yet, so this personalization is this node's choice until the specification and the
-/// common library fix one.
-const PQ_TRANSPARENT_EFFECTS_PERSONALIZATION: &[u8; 16] = b"ZTxIdPqTransHash";
+/// yet; this matches the common library's personalization.
+const PQ_TRANSPARENT_EFFECTS_PERSONALIZATION: &[u8; 16] = b"ZTxIdPqTrnspHash";
 /// A.1 `auth_bundles_digest`.
 const AUTH_BUNDLES_PERSONALIZATION: &[u8; 16] = b"ZTxAuthBnd__Hash";
 /// A.1.2 `sapling_auth_digest`.
@@ -55,8 +54,8 @@ const ORCHARD_AUTH_PERSONALIZATION: &[u8; 16] = b"ZTxAuthOrchaH_v7";
 /// A.1.4 `ironwood_auth_digest`.
 const IRONWOOD_AUTH_PERSONALIZATION: &[u8; 16] = b"ZTxAuthIrnwdHash";
 /// `pq_transparent_auth_digest`, for bundle type 7. It hashes the authorizing data as it
-/// is encoded, as A.1.0 does for the transparent bundle; the personalization is chosen
-/// as [`PQ_TRANSPARENT_EFFECTS_PERSONALIZATION`] is.
+/// is encoded, as A.1.0 does for the transparent bundle, with the common library's
+/// personalization.
 const PQ_TRANSPARENT_AUTH_PERSONALIZATION: &[u8; 16] = b"ZTxAuthPqTrnHash";
 
 /// The `header` field of every v7 transaction.

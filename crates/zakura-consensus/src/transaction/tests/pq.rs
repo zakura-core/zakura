@@ -421,3 +421,24 @@ fn pq_inputs_count_their_signature_checks_and_are_standard() {
         Err(TransactionError::NonStandardInputs),
     );
 }
+
+#[test]
+fn a_transparent_delta_needs_legacy_inputs_or_outputs_not_a_pq_bundle() {
+    let mut spend = Spend::unsigned();
+    let Transaction::V7 {
+        inputs, outputs, ..
+    } = &mut spend.transaction
+    else {
+        unreachable!()
+    };
+    inputs.clear();
+    outputs.clear();
+    assert_eq!(
+        crate::transaction::zip248::check_bundles_and_deltas(
+            &spend.transaction,
+            NetworkUpgrade::Nu7_1,
+            true
+        ),
+        Err(TransactionError::V7DeltaWithoutBundle(BundleKind::Transparent)),
+    );
+}

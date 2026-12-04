@@ -170,6 +170,8 @@ fn bundles_are_active(
 /// A Sapling, Orchard, or Ironwood delta is its bundle's value balance, so decoding
 /// already rejects one without its bundle.
 fn deltas_have_bundles(tx: &Transaction, deltas: &ValueDeltas) -> Result<(), TransactionError> {
+    // The legacy transparent bundle alone: a PQ bundle carries its own delta, which the
+    // bundle's encoding always pairs with it.
     if !deltas.transparent.is_zero() && tx.inputs().is_empty() && tx.outputs().is_empty() {
         return Err(TransactionError::V7DeltaWithoutBundle(
             BundleKind::Transparent,

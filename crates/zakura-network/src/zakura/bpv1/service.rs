@@ -42,7 +42,7 @@ use super::{
         template_paths, verify_commitment, CoinbasePaths, CommitmentFields, COMMITMENT_PAYLOAD_LEN,
     },
     config::{HavePacing, ZakuraBpv1Config, PATH_POLL_INTERVAL},
-    paths::{Arrival, PathEstimate},
+    paths::{self, Arrival, PathEstimate},
     peer::{
         stall_timeout, DropReason, PartAuth, PartToken, PeerEvent, PeerInput, PeerOutput,
         PeerState, PeerStep, RecvHave, RecvPartPrefix, RecvWant, RecvWantEnd, Seed, Seeds,
@@ -114,54 +114,115 @@ pub struct Bpv1Ports {
 /// caller's `lock` returns once the commitments are in.
 type EncodeResults = Arc<Mutex<HashMap<TemplateId, PreparedCommitment>>>;
 
-/// A connection path's recent loss, from the transport's packet counters.
+/// A loss sample needs this many packets sent since the last one.
+const LOSS_SAMPLE_PACKETS: u64 = 64;
+
+/// Fewer packets that still make a loss sample once [`LOSS_FLUSH_AFTER`]
+/// passed since the last one.
+const LOSS_FLUSH_PACKETS: u64 = 32;
+
+/// How long a path waits before [`LOSS_FLUSH_PACKETS`] make a loss sample.
+const LOSS_FLUSH_AFTER: Duration = Duration::from_secs(2);
+
+/// How long an idle path's loss estimate takes to halve.
+const LOSS_IDLE_HALF_LIFE: Duration = Duration::from_secs(60);
+
+/// A connection path's recent loss (Plan 15): an exponentially weighted
+/// average of loss samples, each over at least [`LOSS_SAMPLE_PACKETS`]
+/// packets, that decays toward zero while no sample comes. One lost packet
+/// in a short burst no longer pins a path above the degraded threshold
+/// until its next burst.
 #[derive(Clone, Default)]
 struct PathLoss {
-    previous: Option<(SocketAddr, u64, u64)>,
-    loss_ppm: Option<u32>,
+    /// The path and its packet counters when the pending sample started.
+    previous: Option<(SocketAddr, u64, u64, Instant)>,
+    /// The average loss in parts per million, and when it last changed.
+    ewma: Option<(u32, Instant)>,
 }
 
 impl PathLoss {
-    fn sample(&mut self, load: &ConnLoad) -> Option<u32> {
+    /// Takes a sample from `load` when enough packets went out, folds it
+    /// into the average with weight 1/4, and returns the average decayed
+    /// to `now`. A new path or counters that went back reset the estimate.
+    fn sample(&mut self, load: &ConnLoad, now: Instant) -> Option<u32> {
         let sent = load.path_sent_packets;
         let lost = load.path_lost_packets;
         match self.previous {
-            Some((remote, old_sent, old_lost))
+            Some((remote, old_sent, old_lost, since))
                 if remote == load.remote && sent >= old_sent && lost >= old_lost =>
             {
                 let sent_delta = sent - old_sent;
                 // A few packets cannot distinguish an isolated loss from a poor path.
-                if sent_delta < 32 {
-                    return self.loss_ppm;
+                let flush = sent_delta >= LOSS_FLUSH_PACKETS
+                    && now.saturating_duration_since(since) >= LOSS_FLUSH_AFTER;
+                if sent_delta < LOSS_SAMPLE_PACKETS && !flush {
+                    return self.current(now);
                 }
                 let lost_delta = (lost - old_lost).min(sent_delta);
-                self.loss_ppm =
-                    Some((u128::from(lost_delta) * 1_000_000 / u128::from(sent_delta)) as u32);
+                // At most 1,000,000, so the sample fits u32.
+                let sample = (u128::from(lost_delta) * 1_000_000 / u128::from(sent_delta)) as u32;
+                let ewma = self.current(now).map_or(sample, |old| {
+                    // At most 1,000,000, so the average fits u32.
+                    ((3 * u64::from(old) + u64::from(sample)) / 4) as u32
+                });
+                self.ewma = Some((ewma, now));
             }
-            _ => self.loss_ppm = None,
+            _ => self.ewma = None,
         }
-        self.previous = Some((load.remote, sent, lost));
-        self.loss_ppm
+        self.previous = Some((load.remote, sent, lost, now));
+        self.current(now)
+    }
+
+    /// The average loss decayed to `now`.
+    fn current(&self, now: Instant) -> Option<u32> {
+        self.ewma.map(|(ppm, at)| {
+            paths::decay(ppm, now.saturating_duration_since(at), LOSS_IDLE_HALF_LIFE)
+        })
     }
 }
 
 #[cfg(test)]
 #[test]
-fn path_loss_ignores_small_samples_and_resets_on_migration() {
+fn path_loss_ewma_needs_enough_packets_and_decays_when_idle() {
+    let t0 = Instant::now();
+    let idle = |ppm, elapsed| paths::decay(ppm, elapsed, LOSS_IDLE_HALF_LIFE);
     let mut sampler = PathLoss::default();
     let mut load = ConnLoad::with_path(Duration::from_millis(25), 1_000, 1_000);
-    assert_eq!(sampler.sample(&load), None);
-    load.path_sent_packets = 20;
-    load.path_lost_packets = 2;
-    assert_eq!(sampler.sample(&load), None);
+    assert_eq!(sampler.sample(&load, t0), None);
+    // 40 packets within 2 s make no sample.
     load.path_sent_packets = 40;
     load.path_lost_packets = 4;
-    assert_eq!(sampler.sample(&load), Some(100_000));
-    load.path_sent_packets = 45;
-    load.path_lost_packets = 5;
-    assert_eq!(sampler.sample(&load), Some(100_000));
+    assert_eq!(sampler.sample(&load, t0 + Duration::from_millis(50)), None);
+    // 64 packets do: 6 lost in 64.
+    load.path_sent_packets = 64;
+    load.path_lost_packets = 6;
+    let t1 = t0 + Duration::from_millis(100);
+    assert_eq!(sampler.sample(&load, t1), Some(93_750));
+    // A clean sample moves the average a quarter of the way.
+    load.path_sent_packets = 128;
+    assert_eq!(sampler.sample(&load, t1), Some(70_312));
+    // 32 packets make a sample only once 2 s passed.
+    load.path_sent_packets = 160;
+    let second = Duration::from_secs(1);
+    assert_eq!(
+        sampler.sample(&load, t1 + second),
+        Some(idle(70_312, second))
+    );
+    let t2 = t1 + LOSS_FLUSH_AFTER;
+    let flushed = idle(70_312, LOSS_FLUSH_AFTER) * 3 / 4;
+    assert_eq!(sampler.sample(&load, t2), Some(flushed));
+    // An idle path's estimate halves every 60 s.
+    assert_eq!(
+        sampler.sample(&load, t2 + LOSS_IDLE_HALF_LIFE),
+        Some(flushed / 2)
+    );
+    assert_eq!(
+        sampler.sample(&load, t2 + LOSS_IDLE_HALF_LIFE * 2),
+        Some(flushed / 4)
+    );
+    // A migrated path starts over.
     load.remote.set_port(load.remote.port() + 1);
-    assert_eq!(sampler.sample(&load), None);
+    assert_eq!(sampler.sample(&load, t2), None);
 }
 
 /// One peer's current session as the node driver sees it. The driver sends
@@ -1312,6 +1373,7 @@ impl Bpv1Service {
                 direct_copies: config.proposer_direct_copies,
                 source_first_push: config.proposer_source_first_push,
                 holder_policy: config.holder_policy,
+                max_degraded_holder_ppm: config.max_degraded_holder_ppm(),
                 ..ProposerConfig::new(chain_id, local_node)
             })),
             sessions: Mutex::new(HashMap::new()),
@@ -1783,7 +1845,7 @@ fn run_path_tick(node: &Arc<SharedNode>) {
         .filter_map(|(peer, live)| {
             let load = live.load.as_ref()?.borrow();
             let mut estimate = conn_load_to_path_estimate(&load);
-            estimate.loss_ppm = live.path_loss.sample(&load);
+            estimate.loss_ppm = live.path_loss.sample(&load, started);
             Some((*peer, estimate))
         })
         .collect();
@@ -3373,6 +3435,22 @@ fn record_proposer_event(event: &ProposerEvent) {
                 push_rate,
                 finish_ms = finish.as_millis(),
                 "seed_planned"
+            );
+        }
+        // Plan 15: one line per block on holder exclusion and balance.
+        ProposerEvent::SeedPlanAudit { block_id, audit } => {
+            tracing::debug!(
+                target: "bpv1_stage",
+                %block_id,
+                eligible = audit.eligible,
+                active_holders = audit.active_holders,
+                max_pushed_per_block = audit.max_pushed_per_block,
+                excluded_total = audit.excluded_total,
+                excluded_loss = audit.excluded_loss,
+                excluded_miss = audit.excluded_miss,
+                capped_exclusions = audit.capped_exclusions,
+                median_peer_loss_ppm = audit.median_peer_loss_ppm,
+                "seed_plan_audit"
             );
         }
         _ => {}

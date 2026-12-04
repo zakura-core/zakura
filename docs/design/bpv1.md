@@ -131,14 +131,20 @@ the longest links first. B5 found that a holder with three pushed parts of a
 2 MB block delivered its third part about 60 ms after its first.
 
 `network.zakura.bpv1.holder_max_loss_ppm` defaults to 25,000 (2.5%). A peer
-whose path loss exceeds it, or whose deadline-miss score reaches three, is
-degraded. A late pull or push adds one to the peer's score, which halves
+whose path loss exceeds the median peer loss by more than it, or whose
+deadline-miss score reaches three, is degraded. Each path's loss is an
+average of samples of at least 64 packets, weighted 1/4 per sample, that
+halves every 60 s while the path is idle. Counting loss from the median
+keeps a proposer that drops its own outbound packets from blaming its
+peers. A late pull or push adds one to the peer's score, which halves
 every 30 s, and halves the peer's recent delivery rate. The pull planner
 divides each peer's rate by `1 + 8 × loss + 0.5 × misses`, ranks arrivals in
 2 ms steps, prefers healthy peers within a step, and breaks the remaining
 ties in each node's own random order, so nearby receivers spread over equal
 suppliers. Under `spread`, the proposer leaves degraded holders out while the
-healthy ones suffice. The planner never asks a second peer for a part whose
+healthy ones suffice, but at most `max_degraded_holder_fraction` of them,
+default 0.2, the worst first. The `seed_plan_audit` trace line counts the
+exclusions of each block. The planner never asks a second peer for a part whose
 copy waits for its proof. Pipelined pulls (`pipeline_pulls`) keep an arrived
 part owed while the node holds four times `verify_concurrency` unverified
 parts, which also pauses the nearby rescue's takeover of distant pushes

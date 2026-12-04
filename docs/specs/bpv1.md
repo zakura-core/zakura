@@ -1555,10 +1555,12 @@ expected recipient with the locally observed path loss, at no more than a
 fixed aggregate egress rate. It deals the pushed parts slot by slot across the
 stripes and queues the seeds of the longest links first. The cap and deal-2
 stay as above, so bpv1-67 holds and nodes interoperate. Under `spread`, the
-proposer leaves out degraded neighbours, whose path loss exceeds
-`holder_max_loss_ppm` or who recently missed three pull or push deadlines,
-when the healthy neighbours number at least `k / 2` and can push every stripe
-at three parts or fewer each.
+proposer leaves out degraded neighbours, whose path loss exceeds the median
+peer loss by more than `holder_max_loss_ppm` or who recently missed three
+pull or push deadlines, when the healthy neighbours number at least `k / 2`
+and can push every stripe at three parts or fewer each. It leaves out at most
+`max_degraded_holder_fraction` of the eligible neighbours, the worst by
+excess loss and then by recent misses.
 
 A direct copy carries the push flag only, so it never starts a second holder
 push. A direct copy can cross the holder push of the same part; the receiver

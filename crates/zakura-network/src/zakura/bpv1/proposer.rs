@@ -26,7 +26,7 @@ use super::{
         extract_single_commitment, CoinbaseBinding, CommitmentFields, COMMITMENT_SCRIPT_LEN,
     },
     config::HolderPolicy,
-    paths::{PeerPaths, HOLDER_EGRESS_BYTES_PER_SEC},
+    paths::{PeerPaths, DEFAULT_MAX_DEGRADED_HOLDER_PPM, HOLDER_EGRESS_BYTES_PER_SEC},
     profile::{Coding, W2_PROFILE_ID},
     tree::VerifiedPart,
 };
@@ -52,6 +52,10 @@ pub struct ProposerConfig {
     pub source_first_push: bool,
     /// How the proposer chooses holders for pushed parts.
     pub holder_policy: HolderPolicy,
+    /// The most of [`HolderPolicy::Spread`]'s eligible holders that
+    /// degraded-holder exclusion drops, in parts per million
+    /// ([`SpreadOptions::max_degraded_holder_ppm`]).
+    pub max_degraded_holder_ppm: u32,
 }
 
 impl ProposerConfig {
@@ -63,6 +67,7 @@ impl ProposerConfig {
             direct_copies: false,
             source_first_push: false,
             holder_policy: HolderPolicy::Legacy,
+            max_degraded_holder_ppm: DEFAULT_MAX_DEGRADED_HOLDER_PPM,
         }
     }
 }
@@ -234,6 +239,14 @@ pub enum ProposerEvent {
         push_rate: u64,
         /// Predicted `finish(H)` after the plan starts.
         finish: Duration,
+    },
+    /// One solved block's seed plan as a whole: holder exclusion and
+    /// balance (Plan 15).
+    SeedPlanAudit {
+        /// Block hash.
+        block_id: block::Hash,
+        /// The plan's audit counts.
+        audit: SeedPlanAudit,
     },
 }
 
@@ -464,7 +477,7 @@ impl ProposerState {
                     proposer_node: self.config.local_node,
                 });
 
-                let plan = seed_plan_with_holders(
+                let plan = seed_plan_with_options(
                     &coding,
                     self.config.local_node,
                     &peers,
@@ -472,8 +485,15 @@ impl ProposerState {
                     self.config.direct_copies,
                     self.config.source_first_push,
                     self.config.holder_policy,
+                    SpreadOptions {
+                        max_degraded_holder_ppm: self.config.max_degraded_holder_ppm,
+                    },
                 );
                 step.events.push(ProposerEvent::Solved { block_id });
+                step.events.push(ProposerEvent::SeedPlanAudit {
+                    block_id,
+                    audit: plan.audit,
+                });
                 for holder in &plan.holders {
                     step.events.push(ProposerEvent::SeedPlanned {
                         block_id,
@@ -619,6 +639,30 @@ pub struct HolderPlan {
     pub finish: Duration,
 }
 
+/// One seed plan's holder exclusion and balance, for the `seed_plan_audit`
+/// trace (Plan 15).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct SeedPlanAudit {
+    /// Neighbours the plan could seed before degraded-holder exclusion.
+    pub eligible: usize,
+    /// Holders that push at least one part.
+    pub active_holders: usize,
+    /// The most parts one holder pushes across the block.
+    pub max_pushed_per_block: usize,
+    /// Degraded holders left out of the pushes.
+    pub excluded_total: usize,
+    /// Excluded holders whose excess loss exceeds the maximum.
+    pub excluded_loss: usize,
+    /// Excluded holders with recent deadline misses. A holder can count
+    /// here and under `excluded_loss`.
+    pub excluded_miss: usize,
+    /// Degraded holders kept because the exclusion cap was reached.
+    pub capped_exclusions: usize,
+    /// The median peer loss that excess loss counts from, in parts per
+    /// million.
+    pub median_peer_loss_ppm: u32,
+}
+
 /// The proposer's seeds for one solved block (decision-19).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SeedPlan {
@@ -629,6 +673,8 @@ pub struct SeedPlan {
     pub direct: Vec<PlannedSeed>,
     /// Each eligible neighbour's share, in neighbour order.
     pub holders: Vec<HolderPlan>,
+    /// Holder exclusion and balance across the plan.
+    pub audit: SeedPlanAudit,
 }
 
 /// Groups `seeds` by neighbour, each in queue order, the neighbours in
@@ -823,27 +869,67 @@ const MAX_HEALTHY_HOLDER_CAP: u32 = 3;
 /// at most [`MAX_HEALTHY_HOLDER_CAP`] each and number at least `k / 2`.
 /// Otherwise all of `holders`. A degraded holder delays every peer it
 /// pushes to and loses packets on the way (B6-2).
+///
+/// At most `max_degraded_ppm` of `holders` drop out (Plan 15). When more
+/// are degraded, the worst drop out, by excess loss then by recent misses,
+/// so no fault pattern collapses the pushes onto a few holders. Returns the
+/// holders and the exclusion counts of the audit.
 fn healthy_holders(
     paths: &PeerPaths,
     holders: Vec<NodeId>,
     pushed_per_stripe: u32,
     k: u32,
-) -> Vec<NodeId> {
+    max_degraded_ppm: u32,
+) -> (Vec<NodeId>, SeedPlanAudit) {
+    let mut degraded: Vec<NodeId> = holders
+        .iter()
+        .copied()
+        .filter(|peer| paths.is_degraded(peer))
+        .collect();
+    // Widening usize to u64 and back is lossless: the result is at most
+    // `holders.len()`.
+    let limit =
+        (holders.len() as u64 * u64::from(max_degraded_ppm.min(1_000_000)) / 1_000_000) as usize;
+    let mut audit = SeedPlanAudit {
+        eligible: holders.len(),
+        median_peer_loss_ppm: paths.median_loss_ppm(),
+        ..SeedPlanAudit::default()
+    };
+    if degraded.len() > limit {
+        degraded.sort_by_cached_key(|peer| {
+            (
+                Reverse(paths.excess_loss_ppm(peer)),
+                Reverse(paths.decayed_misses_milli(peer)),
+                *peer.as_bytes(),
+            )
+        });
+        audit.capped_exclusions = degraded.len() - limit;
+        degraded.truncate(limit);
+    }
+    let excluded: HashSet<NodeId> = degraded.iter().copied().collect();
     let healthy: Vec<NodeId> = holders
         .iter()
         .copied()
-        .filter(|peer| !paths.is_degraded(peer))
+        .filter(|peer| !excluded.contains(peer))
         .collect();
     // Widening usize to u64 is lossless on supported targets.
     let count = healthy.len() as u64;
     let covers = count.saturating_mul(u64::from(MAX_HEALTHY_HOLDER_CAP))
         >= u64::from(pushed_per_stripe)
         && count >= u64::from(k / 2).max(1);
-    if covers {
-        healthy
-    } else {
-        holders
+    if !covers {
+        return (holders, audit);
     }
+    audit.excluded_total = excluded.len();
+    audit.excluded_loss = degraded
+        .iter()
+        .filter(|peer| paths.is_loss_degraded(peer))
+        .count();
+    audit.excluded_miss = degraded
+        .iter()
+        .filter(|peer| paths.is_miss_degraded(peer))
+        .count();
+    (healthy, audit)
 }
 
 /// [`seed_plan`] under a holder policy. [`HolderPolicy::Spread`] admits
@@ -859,6 +945,47 @@ pub(super) fn seed_plan_with_holders(
     direct_copies: bool,
     source_first_push: bool,
     holder_policy: HolderPolicy,
+) -> SeedPlan {
+    seed_plan_with_options(
+        coding,
+        local,
+        peers,
+        paths,
+        direct_copies,
+        source_first_push,
+        holder_policy,
+        SpreadOptions::default(),
+    )
+}
+
+/// Options that only [`HolderPolicy::Spread`] reads.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(super) struct SpreadOptions {
+    /// The most of the eligible holders that degraded-holder exclusion
+    /// drops, in parts per million (Plan 15). When more are degraded, the
+    /// worst drop out.
+    pub max_degraded_holder_ppm: u32,
+}
+
+impl Default for SpreadOptions {
+    fn default() -> Self {
+        Self {
+            max_degraded_holder_ppm: DEFAULT_MAX_DEGRADED_HOLDER_PPM,
+        }
+    }
+}
+
+/// [`seed_plan_with_holders`] with the [`SpreadOptions`].
+#[allow(clippy::too_many_arguments)]
+pub(super) fn seed_plan_with_options(
+    coding: &Coding,
+    local: NodeId,
+    peers: &[NodeId],
+    paths: &PeerPaths,
+    direct_copies: bool,
+    source_first_push: bool,
+    holder_policy: HolderPolicy,
+    spread_options: SpreadOptions,
 ) -> SeedPlan {
     let mut unique: Vec<NodeId> = Vec::with_capacity(peers.len());
     for &peer in peers {
@@ -895,6 +1022,10 @@ pub(super) fn seed_plan_with_holders(
     }
     let pushed_per_stripe = push_in.values().copied().max().unwrap_or(0);
     let spread = holder_policy == HolderPolicy::Spread;
+    let mut audit = SeedPlanAudit {
+        median_peer_loss_ppm: paths.median_loss_ppm(),
+        ..SeedPlanAudit::default()
+    };
     // Widening usize to u64 is lossless on supported targets.
     let recipients = unique.len().saturating_sub(1) as u64;
     let push_arrival = |peer: &NodeId, seed_bytes, pushed_bytes| match holder_policy {
@@ -914,7 +1045,15 @@ pub(super) fn seed_plan_with_holders(
             .len()
             .max(pushed_per_stripe.div_ceil(parity.max(1)) as usize);
         let ordered = paths.spread_seed_peers(&unique, share_bytes, target);
-        healthy_holders(paths, ordered, pushed_per_stripe, k)
+        let (healthy, exclusion) = healthy_holders(
+            paths,
+            ordered,
+            pushed_per_stripe,
+            k,
+            spread_options.max_degraded_holder_ppm,
+        );
+        audit = exclusion;
+        healthy
     } else {
         paths.eligible_seed_peers(&unique, share_bytes)
     };
@@ -929,7 +1068,13 @@ pub(super) fn seed_plan_with_holders(
             pushed_in: HashMap::new(),
         })
         .collect();
-    let mut plan = SeedPlan::default();
+    if !spread {
+        audit.eligible = eligible.len();
+    }
+    let mut plan = SeedPlan {
+        audit,
+        ..SeedPlan::default()
+    };
     let bytes_of = |index: u32| u64::from(coding.wire_len(index).unwrap_or(0));
     let seed_arrival =
         |share: &Share, index: u32| paths.seed_time(&share.peer, share.bytes + bytes_of(index));
@@ -1093,6 +1238,11 @@ pub(super) fn seed_plan_with_holders(
         };
         let pushed: u32 = share.pushed_in.values().sum();
         let held: u32 = share.held_in.values().sum();
+        if pushed > 0 {
+            plan.audit.active_holders += 1;
+        }
+        // Widening u32 to usize is lossless on supported targets.
+        plan.audit.max_pushed_per_block = plan.audit.max_pushed_per_block.max(pushed as usize);
         plan.holders.push(HolderPlan {
             peer: share.peer,
             // Widening u32 to usize is lossless on supported targets.

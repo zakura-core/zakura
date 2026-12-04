@@ -69,6 +69,9 @@ struct Medians {
     rtt: Duration,
     rate_in: u64,
     rate_out: u64,
+    /// Median path loss over peers with a loss estimate, in parts per
+    /// million; zero when none has one (Plan 15).
+    loss_ppm: u32,
 }
 
 impl Default for Medians {
@@ -77,6 +80,7 @@ impl Default for Medians {
             rtt: Duration::ZERO,
             rate_in: DEFAULT_UNMEASURED_RATE_BPS,
             rate_out: DEFAULT_UNMEASURED_RATE_BPS,
+            loss_ppm: 0,
         }
     }
 }
@@ -148,6 +152,30 @@ const RECENT_MISS_MILLI: u32 = MISS_UNIT / 4;
 /// The default [`PeerPaths::is_degraded`] loss threshold: 2.5% (Plan 14).
 pub const DEFAULT_HOLDER_MAX_LOSS_PPM: u32 = 25_000;
 
+/// The default share of `spread`'s eligible holders that degraded-holder
+/// exclusion may drop: 20%, in parts per million (Plan 15).
+pub const DEFAULT_MAX_DEGRADED_HOLDER_PPM: u32 = 200_000;
+
+/// `value` after `elapsed` of decay that halves it every `half_life`: whole
+/// half-lives shift it, and the rest of a half-life scales it linearly
+/// toward the next halving. A zero half-life decays nothing.
+pub(super) fn decay(value: u32, elapsed: Duration, half_life: Duration) -> u32 {
+    let half = half_life.as_nanos();
+    if half == 0 {
+        return value;
+    }
+    let elapsed = elapsed.as_nanos();
+    let halvings = elapsed / half;
+    if halvings >= 32 {
+        return 0;
+    }
+    let shifted = u128::from(value >> halvings);
+    let rest = elapsed % half;
+    // 2^-x is about 1 - x/2 within one half-life.
+    let scaled = shifted - shifted * rest / (2 * half);
+    u32::try_from(scaled).unwrap_or(u32::MAX)
+}
+
 /// A deadline-miss score at `at`, in milli-misses, that halves every
 /// [`MISS_HALF_LIFE`].
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -157,20 +185,13 @@ struct MissScore {
 }
 
 impl MissScore {
-    /// The score at `now`: whole half-lives shift it, and the rest of a
-    /// half-life scales it linearly toward the next halving.
+    /// The score at `now`.
     fn at(&self, now: Instant) -> u32 {
-        let elapsed = now.saturating_duration_since(self.at).as_nanos();
-        let half = MISS_HALF_LIFE.as_nanos();
-        let halvings = elapsed / half;
-        if halvings >= 32 {
-            return 0;
-        }
-        let shifted = u128::from(self.milli >> halvings);
-        let rest = elapsed % half;
-        // 2^-x is about 1 - x/2 within one half-life.
-        let scaled = shifted - shifted * rest / (2 * half);
-        u32::try_from(scaled).unwrap_or(u32::MAX)
+        decay(
+            self.milli,
+            now.saturating_duration_since(self.at),
+            MISS_HALF_LIFE,
+        )
     }
 }
 
@@ -268,14 +289,37 @@ impl PeerPaths {
         self.now.map_or(score.milli, |now| score.at(now))
     }
 
-    /// Whether `peer` is degraded: its path loss exceeds the configured
-    /// maximum, or it missed [`DEGRADED_MISSES`] deadlines recently.
+    /// Whether `peer` is degraded: its excess loss
+    /// ([`Self::excess_loss_ppm`]) exceeds the configured maximum, or it
+    /// missed [`DEGRADED_MISSES`] deadlines recently.
     pub fn is_degraded(&self, peer: &NodeId) -> bool {
-        let lossy = self
-            .get(peer)
+        self.is_loss_degraded(peer) || self.is_miss_degraded(peer)
+    }
+
+    /// Whether `peer`'s excess loss exceeds the configured maximum.
+    pub fn is_loss_degraded(&self, peer: &NodeId) -> bool {
+        self.excess_loss_ppm(peer) > self.max_loss_ppm
+    }
+
+    /// Whether `peer` missed [`DEGRADED_MISSES`] deadlines recently.
+    pub fn is_miss_degraded(&self, peer: &NodeId) -> bool {
+        self.decayed_misses_milli(peer) >= DEGRADED_MISSES * MISS_UNIT
+    }
+
+    /// The median path loss over peers with a loss estimate, in parts per
+    /// million, or zero when no peer has one (Plan 15).
+    pub fn median_loss_ppm(&self) -> u32 {
+        self.medians.loss_ppm
+    }
+
+    /// `peer`'s path loss above the median peer loss, in parts per million;
+    /// zero without a loss estimate (Plan 15). Loss that every path shares,
+    /// such as a proposer dropping its own outbound packets on a stolen
+    /// CPU, is this node's, not the peer's.
+    pub fn excess_loss_ppm(&self, peer: &NodeId) -> u32 {
+        self.get(peer)
             .and_then(|path| path.loss_ppm)
-            .is_some_and(|loss| loss > self.max_loss_ppm);
-        lossy || self.decayed_misses_milli(peer) >= DEGRADED_MISSES * MISS_UNIT
+            .map_or(0, |loss| loss.saturating_sub(self.medians.loss_ppm))
     }
 
     /// `rate` scaled by `peer`'s loss and recent misses ([`effective_rate`]).
@@ -598,6 +642,11 @@ impl PeerPaths {
             .values()
             .filter_map(|e| e.rate_out.map(u128::from))
             .collect();
+        let mut losses: Vec<u128> = self
+            .entries
+            .values()
+            .filter_map(|e| e.loss_ppm.map(u128::from))
+            .collect();
         let defaults = Medians::default();
         // A median of `u64` values fits in `u64`.
         let to_u64 = |v: u128| u64::try_from(v).unwrap_or(u64::MAX);
@@ -605,6 +654,10 @@ impl PeerPaths {
             rtt: median(&mut rtts).map_or(defaults.rtt, |ns| Duration::from_nanos(to_u64(ns))),
             rate_in: median(&mut rates_in).map_or(defaults.rate_in, to_u64),
             rate_out: median(&mut rates_out).map_or(defaults.rate_out, to_u64),
+            // A median of `u32` values fits in `u32`.
+            loss_ppm: median(&mut losses).map_or(defaults.loss_ppm, |ppm| {
+                u32::try_from(ppm).unwrap_or(u32::MAX)
+            }),
         };
     }
 }

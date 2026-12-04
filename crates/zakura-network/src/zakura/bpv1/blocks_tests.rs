@@ -7571,3 +7571,150 @@ fn proposer_spread_excludes_degraded_holders_keeping_deal2() {
         .iter()
         .any(|seed| degraded.contains(&seed.peer)));
 }
+
+/// Paths to `peers`, neighbour `i` at `1 + i` ms with loss `loss(i)`.
+fn lossy_paths(peers: &[NodeId], loss: impl Fn(usize) -> u32) -> PeerPaths {
+    let mut paths = PeerPaths::new();
+    for (i, &peer) in peers.iter().enumerate() {
+        paths.observe(
+            peer,
+            PathEstimate {
+                min_rtt: Some(Duration::from_millis(1 + i as u64)),
+                rate_in: Some(250_000_000),
+                rate_out: Some(250_000_000),
+                loss_ppm: Some(loss(i)),
+            },
+        );
+    }
+    paths
+}
+
+/// Plan 15 Fix 3.1 regression: a proposer that drops about 3% of its own
+/// outbound packets sees 1.5–4.5% loss to every neighbour. Loss counts
+/// from the median peer loss, so no neighbour is degraded and every one of
+/// the 79 holders still pushes. Under the old absolute 2.5% rule about half
+/// of them dropped out (B7-2 `h=325`: 35 of 79). A neighbour far above the
+/// median still drops out.
+#[test]
+fn proposer_self_loss_does_not_collapse_active_holders() {
+    use super::{
+        config::HolderPolicy,
+        proposer::{seed_plan_with_options, SpreadOptions},
+    };
+    let local = node_id(1);
+    let peers: Vec<_> = (2..81).map(node_id).collect();
+    let coding = Profile::W2.derive_coding(122 * 65_536, 100).unwrap();
+    let plan = |paths: &PeerPaths| {
+        seed_plan_with_options(
+            &coding,
+            local,
+            &peers,
+            paths,
+            false,
+            false,
+            HolderPolicy::Spread,
+            SpreadOptions::default(),
+        )
+    };
+    // 15,000 to 46,200 ppm, median about 30,600.
+    let self_loss = |i: usize| 15_000 + 400 * i as u32;
+    let paths = lossy_paths(&peers, self_loss);
+    assert!((30_000..31_000).contains(&paths.median_loss_ppm()));
+    let over_absolute = peers
+        .iter()
+        .filter(|peer| paths.get(peer).unwrap().loss_ppm.unwrap() > 25_000)
+        .count();
+    assert!(over_absolute > 40, "the old rule degraded {over_absolute}");
+    assert!(peers.iter().all(|peer| !paths.is_degraded(peer)));
+    let audit = plan(&paths).audit;
+    assert_eq!(audit.excluded_total, 0, "{audit:?}");
+    assert_eq!(audit.active_holders, 79, "{audit:?}");
+    assert_eq!(audit.max_pushed_per_block, 3, "{audit:?}");
+    assert_eq!(audit.median_peer_loss_ppm, paths.median_loss_ppm());
+
+    // One neighbour at 9% loss sits 2.5% above the median and drops out.
+    let bad = peers[40];
+    let paths = lossy_paths(&peers, |i| if i == 40 { 90_000 } else { self_loss(i) });
+    assert!(paths.is_loss_degraded(&bad));
+    let degraded_plan = plan(&paths);
+    let audit = degraded_plan.audit;
+    assert_eq!(
+        (
+            audit.excluded_total,
+            audit.excluded_loss,
+            audit.excluded_miss
+        ),
+        (1, 1, 0),
+        "{audit:?}"
+    );
+    assert_eq!(audit.active_holders, 78, "{audit:?}");
+    assert!(degraded_plan.covering.iter().all(|seed| seed.peer != bad));
+}
+
+/// Plan 15 Fix 3.1: when 30 of 79 holders are degraded, exclusion drops
+/// only the worst 20% of the eligible holders (15), by excess loss then by
+/// recent misses, and the audit counts the 15 it kept.
+#[test]
+fn proposer_degraded_exclusion_is_capped_at_the_worst_fifth() {
+    use super::{
+        config::HolderPolicy,
+        proposer::{seed_plan_with_options, SpreadOptions},
+    };
+    let now = Instant::now();
+    let local = node_id(1);
+    let peers: Vec<_> = (2..81).map(node_id).collect();
+    // 20 lossy neighbours at 5–24% loss, 10 with three recent misses each.
+    let lossy = |i: usize| (10..30).contains(&i);
+    let mut paths = lossy_paths(&peers, |i| {
+        if lossy(i) {
+            50_000 + 10_000 * (i as u32 - 10)
+        } else {
+            500
+        }
+    });
+    paths.tick(now);
+    let missed: Vec<NodeId> = peers[50..60].to_vec();
+    for &peer in &missed {
+        for _ in 0..3 {
+            paths.record_miss(peer, now);
+        }
+    }
+    let degraded = peers.iter().filter(|p| paths.is_degraded(p)).count();
+    assert_eq!(degraded, 30);
+    let coding = Profile::W2.derive_coding(122 * 65_536, 100).unwrap();
+    let plan = seed_plan_with_options(
+        &coding,
+        local,
+        &peers,
+        &paths,
+        false,
+        false,
+        HolderPolicy::Spread,
+        SpreadOptions::default(),
+    );
+    let audit = plan.audit;
+    assert_eq!(audit.eligible, 79);
+    assert_eq!(
+        (audit.excluded_total, audit.capped_exclusions),
+        (15, 15),
+        "{audit:?}"
+    );
+    assert_eq!((audit.excluded_loss, audit.excluded_miss), (15, 0));
+    // The 15 lossiest neighbours drop out; the rest stay holders.
+    let holders: HashSet<NodeId> = plan.holders.iter().map(|holder| holder.peer).collect();
+    assert_eq!(holders.len(), 64);
+    for (i, peer) in peers.iter().enumerate().take(30).skip(10) {
+        assert_eq!(holders.contains(peer), i < 15, "neighbour {i}");
+    }
+    assert!(missed.iter().all(|peer| holders.contains(peer)));
+    assert!(plan
+        .covering
+        .iter()
+        .all(|seed| holders.contains(&seed.peer)));
+    let active = plan
+        .holders
+        .iter()
+        .filter(|holder| holder.pushed > 0)
+        .count();
+    assert_eq!(audit.active_holders, active, "{audit:?}");
+}

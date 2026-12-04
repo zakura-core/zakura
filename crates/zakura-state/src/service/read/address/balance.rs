@@ -129,7 +129,7 @@ fn chain_transparent_balance_change(
 
 /// Add the supplied finalized and non-finalized balances together,
 /// and return the result.
-fn apply_balance_change(
+pub(crate) fn apply_balance_change(
     (finalized_balance, finalized_received): (Amount<NonNegative>, u64),
     (chain_balance_change, chain_received_change): (Amount<NegativeAllowed>, u64),
 ) -> amount::Result<(Amount<NonNegative>, u64)> {

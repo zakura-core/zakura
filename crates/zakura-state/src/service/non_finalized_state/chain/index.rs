@@ -216,6 +216,11 @@ impl BlockTransparentTransfers {
     pub(crate) fn get(&self, address: &AddressKey) -> Option<&AddressBlockTransfers> {
         self.by_address.get(address)
     }
+
+    /// Returns the transfers of the PQ coins locked to `key` in this block, if it has any.
+    pub(crate) fn get_pq(&self, key: &transparent::PqLock) -> Option<&AddressBlockTransfers> {
+        self.by_pq_key.get(key)
+    }
 }
 
 impl AddressBlockTransfers {
@@ -264,6 +269,27 @@ impl AddressBlockTransfers {
                 .ok()
                 .and_then(|index| transaction.outputs().get(index))
                 .expect("address index locations refer to the block's outputs");
+            (*location, output)
+        })
+    }
+
+    /// Returns the PQ outputs `block` locked to the key, in block order.
+    ///
+    /// `block` must be the block this index was built from, and these must be a PQ key's
+    /// transfers. Some of the outputs might be spent later in the chain.
+    pub(crate) fn created_pq<'a>(
+        &'a self,
+        block: &'a BlockRef,
+    ) -> impl Iterator<Item = (OutputLocation, &'a transparent::PqOutput)> + 'a {
+        self.created.iter().map(move |location| {
+            let transaction = block
+                .transaction_at(location.transaction_index().as_usize())
+                .expect("PQ key index locations refer to the block's transactions");
+            let output = usize::try_from(location.output_index().index())
+                .ok()
+                .and_then(|index| index.checked_sub(transaction.outputs().len()))
+                .and_then(|pq_index| transaction.pq_outputs().get(pq_index))
+                .expect("PQ key index locations refer to the block's PQ outputs");
             (*location, output)
         })
     }

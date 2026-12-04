@@ -16,25 +16,32 @@
 //! [`crate::constants::state_database_format_version_in_code()`] must be incremented
 //! each time the database format (column, serialization, etc) changes.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    ops::RangeInclusive,
+};
 
 use zakura_chain::{
-    amount::Constraint,
+    amount::{self, Amount, Constraint, NonNegative},
     block::{BlockRef, Height},
-    transaction::Transaction,
+    transaction::{self, Transaction},
     transparent,
 };
 
-use crate::service::finalized_state::{
-    disk_db::{DiskDb, DiskWriteBatch, ReadDisk, WriteDisk},
-    disk_format::{
-        transparent::{
-            AddressBalanceLocation, AddressBalanceLocationInner, AddressTransaction,
-            AddressUnspentOutput, OutputLocation, PqKeyBalanceLocationUpdates,
+use crate::{
+    error::TransparentIndexesUnavailable,
+    service::finalized_state::{
+        disk_db::{DiskDb, DiskWriteBatch, ReadDisk, WriteDisk},
+        disk_format::{
+            transparent::{
+                AddressBalanceLocation, AddressBalanceLocationInner, AddressLocation,
+                AddressTransaction, AddressUnspentOutput, OutputLocation,
+                PqKeyBalanceLocationUpdates,
+            },
+            TransactionLocation,
         },
-        TransactionLocation,
+        zakura_db::ZakuraDb,
     },
-    zakura_db::ZakuraDb,
 };
 
 /// The name of the [balance](AddressBalanceLocation) by PQ lookup key column family.
@@ -53,6 +60,102 @@ impl ZakuraDb {
         let balance_by_pq_key = self.db.cf_handle(BALANCE_BY_PQ_KEY).unwrap();
 
         self.db.zs_get(&balance_by_pq_key, key)
+    }
+
+    /// Returns the balance and received balance for a PQ lock's key, if it is in the finalized
+    /// state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransparentIndexesUnavailable`] if this database skips transparent indexes.
+    pub fn pq_key_balance(
+        &self,
+        key: &transparent::PqLock,
+    ) -> Result<Option<(Amount<NonNegative>, u64)>, TransparentIndexesUnavailable> {
+        self.check_transparent_indexes_available()?;
+
+        Ok(self
+            .pq_key_balance_location(key)
+            .map(|abl| (abl.balance(), abl.received())))
+    }
+
+    /// Returns the location of the first output locked to a PQ key, if it is in the finalized
+    /// state. The address location column families use it in place of the key.
+    ///
+    /// This raw lookup does not check [`Self::skips_transparent_indexes`].
+    pub(crate) fn pq_key_location(&self, key: &transparent::PqLock) -> Option<AddressLocation> {
+        self.pq_key_balance_location(key)
+            .map(|abl| abl.address_location())
+    }
+
+    /// Returns the unspent PQ outputs locked to `key`, if they are in the finalized state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransparentIndexesUnavailable`] if this database skips transparent indexes.
+    pub fn pq_key_utxos(
+        &self,
+        key: &transparent::PqLock,
+    ) -> Result<BTreeMap<OutputLocation, transparent::PqOutput>, TransparentIndexesUnavailable>
+    {
+        self.check_transparent_indexes_available()?;
+
+        let Some(key_location) = self.pq_key_location(key) else {
+            return Ok(BTreeMap::new());
+        };
+
+        // Ignore any outputs spent by blocks committed during this query
+        Ok(self
+            .address_utxo_locations(key_location)
+            .iter()
+            .filter_map(|key_out_loc| {
+                let location = key_out_loc.unspent_output_location();
+                let output = self
+                    .utxo_by_location(location)?
+                    .utxo
+                    .pq_output()
+                    .expect("the PQ key index only holds PQ coins");
+                Some((location, output))
+            })
+            .collect())
+    }
+
+    /// Returns the transaction IDs that sent to or spent from `key`, in the finalized chain
+    /// `query_height_range`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransparentIndexesUnavailable`] if this database skips transparent indexes.
+    pub fn pq_key_tx_ids(
+        &self,
+        key: &transparent::PqLock,
+        query_height_range: RangeInclusive<Height>,
+    ) -> Result<BTreeMap<TransactionLocation, transaction::Hash>, TransparentIndexesUnavailable>
+    {
+        self.check_transparent_indexes_available()?;
+
+        let Some(key_location) = self.pq_key_location(key) else {
+            return Ok(BTreeMap::new());
+        };
+
+        // A key can't be spent from before its first output, so skip a key first used after
+        // the end height.
+        if key_location.height() > *query_height_range.end() {
+            return Ok(BTreeMap::new());
+        }
+
+        Ok(self
+            .address_transaction_locations(key_location, query_height_range)
+            .iter()
+            .map(|key_tx_loc| {
+                let tx_loc = key_tx_loc.transaction_location();
+                (
+                    tx_loc,
+                    self.tx_id_by_location(tx_loc)
+                        .expect("transactions whose locations are stored must exist"),
+                )
+            })
+            .collect())
     }
 
     /// Returns the finalized balances of the PQ keys that `new_outputs` and `spent_utxos`
@@ -88,6 +191,94 @@ impl ZakuraDb {
                     .collect(),
             )
         }
+    }
+
+    /// Returns the unspent PQ outputs locked to `keys` in the finalized chain.
+    ///
+    /// # Correctness
+    ///
+    /// Callers should apply the non-finalized UTXO changes for `keys` to the returned UTXOs,
+    /// as for [`Self::partial_finalized_address_utxos`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransparentIndexesUnavailable`] if this database skips transparent indexes.
+    pub fn partial_finalized_pq_utxos(
+        &self,
+        keys: &HashSet<transparent::PqLock>,
+    ) -> Result<BTreeMap<OutputLocation, transparent::PqOutput>, TransparentIndexesUnavailable>
+    {
+        self.check_transparent_indexes_available()?;
+
+        let mut utxos = BTreeMap::new();
+        for key in keys {
+            utxos.extend(self.pq_key_utxos(key)?);
+        }
+
+        Ok(utxos)
+    }
+
+    /// Returns the transaction IDs that sent to or spent from `keys`, in the finalized chain
+    /// `query_height_range`.
+    ///
+    /// # Correctness
+    ///
+    /// Callers should combine the non-finalized transactions for `keys` with the returned
+    /// transactions, as for [`Self::partial_finalized_transparent_tx_ids`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransparentIndexesUnavailable`] if this database skips transparent indexes.
+    pub fn partial_finalized_pq_tx_ids(
+        &self,
+        keys: &HashSet<transparent::PqLock>,
+        query_height_range: RangeInclusive<Height>,
+    ) -> Result<BTreeMap<TransactionLocation, transaction::Hash>, TransparentIndexesUnavailable>
+    {
+        self.check_transparent_indexes_available()?;
+
+        let mut tx_ids = BTreeMap::new();
+        for key in keys {
+            tx_ids.extend(self.pq_key_tx_ids(key, query_height_range.clone())?);
+        }
+
+        Ok(tx_ids)
+    }
+
+    /// Returns the total balance and received balance of `keys` in the finalized chain.
+    ///
+    /// # Correctness
+    ///
+    /// Callers should apply the non-finalized balance changes for `keys` to the returned
+    /// balance, as for [`Self::partial_finalized_transparent_balance`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransparentIndexesUnavailable`] if this database skips transparent indexes.
+    #[allow(clippy::unwrap_in_result)]
+    pub fn partial_finalized_pq_key_balance(
+        &self,
+        keys: &HashSet<transparent::PqLock>,
+    ) -> Result<(Amount<NonNegative>, u64), TransparentIndexesUnavailable> {
+        self.check_transparent_indexes_available()?;
+
+        let balance: amount::Result<(Amount<NonNegative>, u64)> = keys
+            .iter()
+            .filter_map(|key| {
+                self.pq_key_balance_location(key)
+                    .map(|abl| (abl.balance(), abl.received()))
+            })
+            .try_fold(
+                (Amount::zero(), 0),
+                |(a_balance, a_received): (Amount<NonNegative>, u64), (b_balance, b_received)| {
+                    let received = a_received.saturating_add(b_received);
+                    Ok(((a_balance + b_balance)?, received))
+                },
+            );
+
+        Ok(balance.expect(
+            "unexpected amount overflow: value balances are valid, so partial sum should be valid",
+        ))
     }
 }
 

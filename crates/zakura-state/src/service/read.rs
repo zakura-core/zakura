@@ -20,6 +20,7 @@ pub mod chain_tips;
 pub mod difficulty;
 pub mod find;
 pub mod historical_tree;
+pub mod pq_key;
 pub mod tree;
 
 #[cfg(test)]
@@ -35,6 +36,11 @@ pub use block::{
     block_header_result, block_info, block_info_by_hash_or_best_chain_height, mined_transaction,
     mined_transaction_ids, parent_inputs, raw_block, transaction_hashes_for_any_block,
     transaction_hashes_for_block, unspent_utxo,
+};
+pub use pq_key::{
+    balance::pq_key_balance,
+    tx_id::pq_key_tx_ids,
+    utxo::{pq_key_utxos, PqKeyUtxos},
 };
 
 #[cfg(feature = "indexer")]

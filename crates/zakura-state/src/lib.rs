@@ -131,7 +131,7 @@ pub use service::non_finalized_state::{
 };
 pub use service::read::{
     derive_historical_frontiers, ChainTipInfo, ChainTipStatus, DerivedFrontiers,
-    HistoricalTreeCache, MAX_CACHED_FRONTIERS,
+    HistoricalTreeCache, PqKeyUtxos, MAX_CACHED_FRONTIERS,
 };
 pub use service::{
     finalized_state::{DiskWriteBatch, FallibleDiskValue, FromDisk, IntoDisk, WriteDisk, ZakuraDb},

@@ -1247,6 +1247,18 @@ fn shed_alternates<E>(
     freed
 }
 
+/// A per-block, per-peer pseudorandom rank from this node's block `seed`.
+pub(super) fn peer_tiebreak(seed: u64, peer: &NodeId) -> u64 {
+    let bytes = peer.as_bytes();
+    let mut word = [0u8; 8];
+    word.copy_from_slice(&bytes[..8]);
+    // SplitMix64's finalizer.
+    let mut z = seed ^ u64::from_le_bytes(word);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
 /// Picks a block's `Have` initial group the way main's block gossip picks
 /// its advertisement group (`peer/block_gossip.rs` `select_peers`,
 /// decision-26). Peers rank by the send-direction arrival of one part,

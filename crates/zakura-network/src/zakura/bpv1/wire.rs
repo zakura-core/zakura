@@ -1365,6 +1365,39 @@ impl Bpv1FifoQueue {
         self.items.insert(at, DataQueueItem::HeaderMeta(message));
     }
 
+    /// Queues the holder push `item` behind every queued item except this
+    /// peer's queued holder pushes of the same block that come later in the
+    /// peer's stripe rotation: stripe `s` ranks `(s + offset) % stripes`.
+    /// Holders give each peer a different first stripe, so every stripe
+    /// reaches each peer at an even pace (Plan 14). Any other item queues as
+    /// [`Self::push_back`] does.
+    pub fn push_holder_interleaved(&mut self, item: DataQueueItem, offset: u32, stripes: u32) {
+        let DataQueueItem::FlaggedPart {
+            block_id,
+            stripe,
+            holder_push: true,
+            ..
+        } = &item
+        else {
+            return self.push_back(item);
+        };
+        let stripes = stripes.max(1);
+        let rank = |stripe: u32| (stripe % stripes + offset % stripes) % stripes;
+        let (block_id, new_rank) = (*block_id, rank(*stripe));
+        let at = self.items.iter().position(|queued| {
+            matches!(queued, DataQueueItem::FlaggedPart {
+                block_id: b, stripe: s, holder_push: true, ..
+            } if *b == block_id && rank(*s) > new_rank)
+        });
+        match at {
+            Some(at) => {
+                self.part_bytes += Self::bytes(&item);
+                self.items.insert(at, item);
+            }
+            None => self.push_back(item),
+        }
+    }
+
     /// Pops the next item in strict FIFO order.
     pub fn pop_front(&mut self) -> Option<DataQueueItem> {
         let item = self.items.pop_front()?;

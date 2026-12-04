@@ -31,8 +31,9 @@ use zakura_rt::{
 use super::{
     assemble::assemble_for_verifier,
     blocks::{
-        BlockEvent, BlockInput, BlockOutcome, BlockOutput, BlockStep, BlockTable, FallbackReason,
-        MetaEnvelope, PartProofKey, PartSource, PullPeerState, StripeJob, VerifierVerdict,
+        peer_tiebreak, BlockEvent, BlockInput, BlockOutcome, BlockOutput, BlockStep, BlockTable,
+        FallbackReason, MetaEnvelope, PartProofKey, PartSource, PullPeerState, StripeJob,
+        VerifierVerdict,
     },
     close::{Bpv1CloseCause, Bpv1CloseRow},
     codec::{decode_and_check_stripe, encode_body},
@@ -74,6 +75,14 @@ use crate::zakura::{
     CustomService, Frame, FramedRecv, FramedSend, Peer, Service, ServicePeerDirection,
     SessionOpening, SessionPolicy, Stream, ZakuraConnId, ZakuraPeerId, ZakuraServiceId,
 };
+
+/// This node's seed for its holder push stripe rotation: its id's first
+/// eight bytes.
+fn local_rotation_seed(local: &NodeId) -> u64 {
+    let mut word = [0u8; 8];
+    word.copy_from_slice(&local.as_bytes()[..8]);
+    u64::from_le_bytes(word)
+}
 
 /// Converts a `zakura-quic` [`ConnLoad`] snapshot into a routing [`PathEstimate`].
 fn conn_load_to_path_estimate(load: &ConnLoad) -> PathEstimate {
@@ -1992,10 +2001,10 @@ impl Session {
                     let table = node.lock_table();
                     table
                         .admitted_descriptor(&block_id)
-                        .and_then(|(c, _)| c.split_index(index))
+                        .and_then(|(c, _)| Some((c.split_index(index)?, c.stripes)))
                         .zip(table.get_part(&block_id, index).cloned())
                 };
-                if let Some(((stripe, _), part)) = held {
+                if let Some((((stripe, _), stripes), part)) = held {
                     if tracing::enabled!(target: "bpv1_stage", tracing::Level::DEBUG) {
                         let path = node
                             .lock_sessions()
@@ -2006,14 +2015,21 @@ impl Session {
                         tracing::debug!(target: "bpv1_stage", %block_id, ?peer, index, ?path,
                             "holder_push_queued");
                     }
-                    self.data.push(DataQueueItem::FlaggedPart {
-                        holder_push: true,
-                        block_id,
-                        stripe,
-                        part,
-                        flags: prefix.flags,
-                        form: prefix.form,
-                    });
+                    let offset = peer_tiebreak(local_rotation_seed(&node.local_node), &peer);
+                    // The remainder of a `u32` stripe count fits u32.
+                    let offset = (offset % u64::from(stripes.max(1))) as u32;
+                    self.data.push_holder(
+                        DataQueueItem::FlaggedPart {
+                            holder_push: true,
+                            block_id,
+                            stripe,
+                            part,
+                            flags: prefix.flags,
+                            form: prefix.form,
+                        },
+                        offset,
+                        stripes,
+                    );
                 }
             }
             PeerOutput::SendSeedPart { block_id, part } => {
@@ -2498,6 +2514,13 @@ impl DataWriter {
     /// Queues `item` behind every queued item and starts writing if idle.
     pub(super) fn push(&mut self, item: DataQueueItem) {
         self.queue.push_back(item);
+        self.start();
+    }
+
+    /// Queues the holder push `item` in this peer's stripe rotation and
+    /// starts writing if idle ([`Bpv1FifoQueue::push_holder_interleaved`]).
+    pub(super) fn push_holder(&mut self, item: DataQueueItem, offset: u32, stripes: u32) {
+        self.queue.push_holder_interleaved(item, offset, stripes);
         self.start();
     }
 

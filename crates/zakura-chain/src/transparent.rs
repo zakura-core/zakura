@@ -22,7 +22,10 @@ use crate::{
 };
 
 pub use address::Address;
-pub use pq::{PqInput, PqLock, PqOutput, PqParameters, PQ_COMMITMENT_BYTES, PQ_OUTPUT_BYTES};
+pub use pq::{
+    PqInput, PqLock, PqOutput, PqParameters, PQ_COMMITMENT_BYTES, PQ_LOOKUP_KEY_BYTES,
+    PQ_OUTPUT_BYTES,
+};
 pub use script::Script;
 pub use serialize::GENESIS_COINBASE_SCRIPT_SIG;
 pub use utxo::{

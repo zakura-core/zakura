@@ -147,8 +147,11 @@ struct PqVerification {
     /// The transaction, as the library that defines the PQ spend rules reads it.
     data: zcash_primitives::transaction::TransactionData<zcash_primitives::transaction::Authorized>,
     /// The checks and digests every PQ input shares, done once for the transaction, so
-    /// each input's check takes time proportional to that input. A failure here, such
-    /// as a PQ delta that does not match the coins spent, fails every PQ input.
+    /// each input's check takes time proportional to that input. A failure here fails
+    /// every PQ input: previous outputs that do not number one per legacy input and one per
+    /// PQ input, or a transparent value pool delta that is not the value of every legacy
+    /// and PQ coin spent less every legacy and PQ output created. Consensus checks that
+    /// delta first, so this is a second line.
     prepared: Result<
         zcash_primitives::transaction::pq::PreparedPqInputs,
         zcash_primitives::transaction::pq::PqInputError,

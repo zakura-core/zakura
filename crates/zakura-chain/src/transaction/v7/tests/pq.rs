@@ -547,14 +547,7 @@ mod with_pq {
         );
 
         let previous = [previous_output(1_000, &[0x51])];
-        let coin = |value: u64, commitment: u8| transparent::PqOutput {
-            value: value.try_into().expect("valid"),
-            lock: transparent::PqLock {
-                parameters: transparent::PqParameters::Bonsai,
-                commitment: [commitment; 32],
-            },
-        };
-        let coins = [coin(700, 0x33), coin(800, 0x44)];
+        let coins = vector_pq_coins();
         for (index, expected) in [
             "a8f1d234eccfd54ab92c739fa5f74069d20c3ac51607120e7504e4cd2c184e25",
             "1ae8e1369f49d5af44acb19386f92ce4d902f19ed9db127c022b2e7ca5ce4a37",
@@ -567,6 +560,127 @@ mod with_pq {
                 .expect("each PQ input has a digest");
             assert_eq!(hex::encode(digest.0), expected, "PQ input {index}");
         }
+    }
+
+    /// The spent PQ coins of Common's mixed and PQ-only vectors, in PQ input order.
+    fn vector_pq_coins() -> [transparent::PqOutput; 2] {
+        [(700u64, 0x33), (800, 0x44)].map(|(value, commitment)| transparent::PqOutput {
+            value: value.try_into().expect("valid"),
+            lock: transparent::PqLock {
+                parameters: transparent::PqParameters::Bonsai,
+                commitment: [commitment; 32],
+            },
+        })
+    }
+
+    /// Checks that the node decodes `hex_tx`, re-encodes it to the same bytes, and gives
+    /// it Common's `txid` and authorizing commitment.
+    fn check_common_vector(hex_tx: &str, txid: &str, auth_commitment: &str) -> Transaction {
+        let wire = hex::decode(hex_tx).expect("hex");
+        let tx = decode(&wire).expect("the vector decodes");
+        assert_eq!(encode(&tx), wire, "re-encodes to the same bytes");
+        assert_eq!(hex::encode(tx.hash().0), txid);
+        assert_eq!(
+            hex::encode(tx.auth_digest().expect("v7 has an auth digest").0),
+            auth_commitment
+        );
+        tx
+    }
+
+    /// Common's PQ-only vector: two PQ inputs and two PQ outputs and no legacy entries, so
+    /// the legacy digests are taken over empty lists.
+    #[test]
+    fn the_pq_only_transaction_matches_the_common_vectors() {
+        let _init_guard = zakura_test::init();
+
+        let tx = check_common_vector(
+            concat!(
+                "07000080f7fffffffeffffff0000000064000000020000f40100000000000005000cfeffffffffff",
+                "ff010000a80000020202020202020202020202020202020202020202020202020202020202020202",
+                "05000000feffffff0303030303030303030303030303030303030303030303030303030303030303",
+                "01000000000000000290010000000000000001111111111111111111111111111111111111111111",
+                "11111111111111111111115802000000000000000122222222222222222222222222222222222222",
+                "222222222222222222222222220100000d01000502aabb01510100020151",
+            ),
+            "0882c03df226d09bba3a6726766fa9a9918c33fb0097454b1c7bf2773a2ecfe1",
+            "98b82f3cfa99d000d9f197b7d0143c55ead49cfbd52480eaaab79d03f6210db1",
+        );
+        assert!(tx.inputs().is_empty() && tx.outputs().is_empty());
+        let coins = vector_pq_coins();
+        for (index, expected) in [
+            "de4f9cb9639acb60d1e07ad950e6d8685e1d1e261612c014b83abcba1f99da67",
+            "e036a21c410f80f0aac8a701ca0416725f81c95b2ee2bc52887b2b5ce6e00fd0",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let digest = tx
+                .v7_pq_input_sighash(&[], &coins, HashType::ALL, index)
+                .expect("each PQ input has a digest");
+            assert_eq!(hex::encode(digest.0), expected, "PQ input {index}");
+        }
+    }
+
+    /// Common's PQ-outputs vector: one legacy input funding two PQ outputs, with no PQ
+    /// inputs, so the legacy outputs digest is taken over an empty list and the PQ
+    /// authorizing digest over no records.
+    #[test]
+    fn the_pq_outputs_transaction_matches_the_common_vectors() {
+        let _init_guard = zakura_test::init();
+
+        let tx = check_common_vector(
+            concat!(
+                "07000080f7fffffffeffffff0000000064000000020000640000000000000005009cffffffffffff",
+                "ff010000800101010101010101010101010101010101010101010101010101010101010101010000",
+                "0000ffffffff00000290010000000000000001555555555555555555555555555555555555555555",
+                "5555555555555555555555f401000000000000000166666666666666666666666666666666666666",
+                "666666666666666666666666660100000401000151",
+            ),
+            "3084b934dc9b4b04281bf773ba1017dedd1e5e9a50cc3aa637139bdaebcd32ff",
+            // The same as the legacy-only vector's: the authorizing data is the one legacy
+            // record, and the PQ authorizing digest is over no records in both.
+            "70ed526f21f5e2c2cd4f8025f0f1f748b0e99facea809eb10dfc561c72978d41",
+        );
+        assert!(tx.pq_inputs().is_empty());
+        assert_eq!(tx.pq_outputs().len(), 2);
+    }
+
+    #[test]
+    fn pq_input_signatures_have_their_own_digest() {
+        let _init_guard = zakura_test::init();
+
+        let tx = decode(&pq_envelope().encode()).expect("decodes");
+        let previous = [previous_output(6000, &[0x51])];
+        let coin = spent_pq_coin();
+
+        let digest = tx
+            .v7_pq_input_sighash(&previous, &[coin], HashType::ALL, 0)
+            .expect("the PQ input has a digest");
+        assert_eq!(
+            tx.v7_pq_input_sighash(&previous, &[], HashType::ALL, 0),
+            None,
+            "no digest without the spent PQ coin"
+        );
+        assert_eq!(
+            tx.v7_pq_input_sighash(&previous, &[coin], HashType::NONE, 0),
+            None,
+            "variant 0 signs SIGHASH_ALL only"
+        );
+        assert_eq!(
+            tx.v7_pq_input_sighash(&previous, &[coin], HashType::ALL, 1),
+            None,
+            "no digest for a PQ input the transaction does not have"
+        );
+
+        let other_coin = transparent::PqOutput {
+            value: 7001.try_into().expect("valid"),
+            ..coin
+        };
+        assert_ne!(
+            Some(digest),
+            tx.v7_pq_input_sighash(&previous, &[other_coin], HashType::ALL, 0),
+            "the digest commits to the spent coin's value"
+        );
     }
 
     proptest! {

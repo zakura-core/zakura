@@ -7209,6 +7209,58 @@ fn nearby_done_or_have_peer_rescues_tail_overriding_wan_push_late() {
     assert_eq!(run(0), (vec![], vec![]), "off, the pending push holds both");
 }
 
+/// F-1012: a nearby `BlockDone` peer whose pull window is full when the
+/// stripe's tail plans waits for room. Room freed on that peer by another
+/// block plans the tail rescue again, although `held + pending` already
+/// covers `k`.
+#[test]
+fn a_full_nearby_window_waits_for_room_and_retries_the_tail_rescue() {
+    let t0 = Instant::now();
+    let ms = |ms: u64| t0 + Duration::from_millis(ms);
+    let encoded = encode_body(&Profile::TINY, &[0x60; 128], 2).unwrap();
+    let coding = encoded.coding;
+    assert_eq!(coding.stripes, 1);
+    let block_id = block::Hash([0x60; 32]);
+    let (wan, done, holder) = (node_id(40), node_id(42), node_id(43));
+    let sources = data_sources(&coding, 0);
+    assert!(sources.len() >= 2 && coding.k <= NEARBY_RESCUE_TAIL_PARTS + 2);
+    let missing = sources[sources.len() - 1];
+    let (_, slot) = coding.split_index(missing).unwrap();
+    let mut table = BlockTable::new(nearby_config(25));
+    admit(&mut table, t0, block_id, coding, encoded.part_root);
+    for (peer, rtt) in [(done, 4), (holder, 30), (wan, 120)] {
+        observe(&mut table, t0, peer, rtt, 10_000_000);
+    }
+    for &index in &sources[..sources.len() - 1] {
+        let part = part_at(&encoded, index);
+        insert(&mut table, ms(5), block_id, part, holder, PartAuth::Push);
+    }
+    flag_push(&mut table, ms(10), wan, block_id, vec![missing], false);
+    let full = table.step(
+        ms(15),
+        BlockInput::PeerBlockDone {
+            peer: done,
+            block_id,
+            peer_states: vec![pull_window(done, 0), pull_state(wan)],
+        },
+    );
+    assert!(granted_slots(&full, done).is_empty());
+    table.assert_invariants();
+
+    // Room frees on `done` through another block's pull.
+    let freed = table.step(
+        ms(20),
+        BlockInput::PlanPulls {
+            peer: done,
+            block_id: block::Hash([0x61; 32]),
+            stripe: 0,
+            peer_states: vec![pull_state(done), pull_state(wan)],
+        },
+    );
+    assert_eq!(granted_slots(&freed, done), vec![slot]);
+    table.assert_invariants();
+}
+
 /// Plan 15 Fix 3.3: in a stripe's tail, open distant `Want`s that fill
 /// `k` no longer block the nearby rescue. A nearby peer that announced a
 /// part, and a nearby `BlockDone` peer, each race a distant claim, the

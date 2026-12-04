@@ -1173,13 +1173,12 @@ impl NearbyRescue {
                 {
                     continue;
                 }
-                let Some(&(ahead, window, _)) = room.get(&peer) else {
-                    continue;
-                };
-                if window == 0 {
+                // `pull_room` leaves out a peer with a full window, so a
+                // peer missing from it waits for room like one at zero.
+                let Some(&(ahead, _, _)) = room.get(&peer).filter(|room| room.1 > 0) else {
                     room_waiters.push(peer);
                     continue;
-                }
+                };
                 let Some(arrival) = paths.arrival_with_room(&peer, ahead, part_bytes, now) else {
                     room_waiters.push(peer);
                     continue;

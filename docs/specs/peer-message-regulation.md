@@ -1177,7 +1177,7 @@ charge.
     stream receive window this node granted on the connection.
   - The sender sends new ids at once and folds new ones into the frame it holds only while it
     waits for the rate, so it batches only under load. It keeps one `Have` unwritten at most,
-    about 70 KB, which with 64 KiB of write-ahead keeps it within the allowance.
+    about 70 KB, which with 256 KiB of write-ahead keeps it within the allowance.
   - on_empty = close the connection (`ordered_byte_rate_overrun`), row 2
 - **Capacity**
   - requester: ids requested or awaiting a verdict per peer within a window that starts at 5,

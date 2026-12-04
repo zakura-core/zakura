@@ -2167,7 +2167,7 @@ impl Transaction {
     /// [`zcash_primitives::transaction::Transaction`], without computing its transaction ID.
     ///
     /// Checks `nu` as [`Self::to_librustzcash`] does.
-    pub(crate) fn to_librustzcash_data(
+    pub fn to_librustzcash_data(
         &self,
         nu: NetworkUpgrade,
     ) -> Result<
@@ -2183,19 +2183,13 @@ impl Transaction {
 
     /// Returns `nu`'s consensus branch ID, if this transaction can belong to `nu`.
     ///
-    /// The pinned `zcash_primitives` has no post-quantum (PQ) transparent bundle, so a
-    /// transaction with one cannot be converted yet, and its conversion fails explicitly
-    /// rather than at parsing.
+    /// A transaction with a post-quantum (PQ) transparent bundle converts only when
+    /// `zcash_primitives` is built with its `pq` feature, which this crate's `pq` feature
+    /// enables; without it the conversion fails at parsing.
     fn librustzcash_branch_id(
         &self,
         nu: NetworkUpgrade,
     ) -> Result<consensus::BranchId, crate::Error> {
-        if self.pq_bundle().is_some() {
-            return Err(crate::Error::Conversion(
-                "zcash_primitives does not represent the v7 PQ transparent bundle yet".into(),
-            ));
-        }
-
         if self.network_upgrade().is_some_and(|tx_nu| tx_nu != nu) {
             return Err(crate::Error::InvalidConsensusBranchId);
         }

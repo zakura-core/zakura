@@ -2061,7 +2061,7 @@ async fn cancelled_read_keeps_a_reply_that_carries_data() {
     .unwrap();
 }
 
-/// DRV-4 and OBS-12: a write waits once more than 64 KiB is queued, and the
+/// DRV-4 and OBS-12: a write waits once more than 256 KiB is queued, and the
 /// driver reports the queued bytes and the time spent blocked.
 #[tokio::test]
 async fn write_ahead_is_bounded_and_reported() {
@@ -2075,7 +2075,7 @@ async fn write_ahead_is_bounded_and_reported() {
             )
             .await
             .is_err(),
-            "1 MiB can't pass a 64 KiB window plus 64 KiB of write-ahead"
+            "1 MiB can't pass a 64 KiB window plus 256 KiB of write-ahead"
         );
         let stats = conn.stats().await.unwrap();
         assert!(stats.driver.queued_send_bytes >= 512 * 1024, "{stats:?}");

@@ -26,7 +26,7 @@ use crate::{
 /// Bytes one stream may queue at the connection task before a write waits for
 /// quinn-proto to accept them. Without write-ahead, every write would cost a
 /// round trip to the connection task and its own packet.
-pub(crate) const WRITE_AHEAD_BYTES: usize = 64 * 1024;
+pub(crate) const WRITE_AHEAD_BYTES: usize = 256 * 1024;
 
 /// The least `read` and `read_exact` ask the connection task for (DRV-6).
 /// Every small frame that fits costs no request of its own, and a stream pins

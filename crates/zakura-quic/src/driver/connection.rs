@@ -16,7 +16,7 @@ use quinn_proto::{
 use zakura_rt::{
     collections::{HashMap, HashSet},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, oneshot, watch,
     },
 };
@@ -31,7 +31,7 @@ use crate::{
     endpoint::ConnectionSlot,
     error::{ReadError, WriteError},
     key::NodeId,
-    socket::{SocketCell, UdpIo},
+    socket::{PartialSend, SocketCell, SocketHandle, UdpIo},
     sys::canonical_ip,
     tls,
 };
@@ -76,6 +76,9 @@ pub(crate) struct ConnTaskParams<S> {
     /// The limits the transport config starts the connection with.
     pub(crate) limits: CurrentLimits,
     pub(crate) slot: Arc<ConnectionSlot>,
+    /// The most datagrams any connection of the endpoint handed the socket
+    /// in one transmit pass.
+    pub(crate) max_burst_datagrams: Arc<AtomicU64>,
 }
 
 /// Bytes the listener may send to the original peer before validating its address.
@@ -199,6 +202,8 @@ struct ConnTask<S: UdpIo> {
     shared: Arc<ConnShared>,
     to_endpoint: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
     socket: Arc<SocketCell<S>>,
+    socket_generation: watch::Receiver<u64>,
+    cached_socket: Option<Arc<SocketHandle<S>>>,
     probe: Arc<CongestionProbe>,
     hooks: Arc<Hooks>,
     admitted: SocketAddr,
@@ -271,6 +276,7 @@ struct ConnTask<S: UdpIo> {
     counters: Counters,
     exported: Exported,
     rate_in: RateIn,
+    max_burst_datagrams: Arc<AtomicU64>,
 }
 
 /// Runs one connection until quinn-proto drains it.
@@ -293,8 +299,10 @@ pub(crate) async fn run<S: UdpIo>(params: ConnTaskParams<S>) {
         handshake,
         limits,
         slot,
+        max_burst_datagrams,
     } = params;
-    let mut socket_generation = socket.subscribe();
+    let socket_generation = socket.subscribe();
+    let cached_socket = socket.get();
     let credit = shared.clone();
     let mut task = ConnTask {
         handle,
@@ -302,6 +310,8 @@ pub(crate) async fn run<S: UdpIo>(params: ConnTaskParams<S>) {
         shared,
         to_endpoint,
         socket,
+        socket_generation,
+        cached_socket,
         probe,
         hooks,
         admitted,
@@ -342,6 +352,7 @@ pub(crate) async fn run<S: UdpIo>(params: ConnTaskParams<S>) {
         counters: Counters::default(),
         exported: Exported::default(),
         rate_in: RateIn::new(now()),
+        max_burst_datagrams,
     };
 
     let mut cmds_open = true;
@@ -409,11 +420,16 @@ pub(crate) async fn run<S: UdpIo>(params: ConnTaskParams<S>) {
             .blocked
             .as_ref()
             .filter(|(tx, _)| task.may_send(tx.size))
-            .and_then(|_| task.socket.get());
+            .is_some()
+            .then(|| {
+                task.refresh_socket();
+                task.cached_socket.clone()
+            })
+            .flatten();
         let more_to_send = task.more_to_send;
 
         // Local inputs come before the datagram queue: they are bounded (one
-        // read in flight and 64 KiB of write-ahead per stream) and wait on
+        // read in flight and 256 KiB of write-ahead per stream) and wait on
         // network progress themselves, while a peer can keep the queue full.
         // Datagrams first would let a flood starve close, limits, shutdown
         // and the PATH-3 check.
@@ -458,7 +474,9 @@ pub(crate) async fn run<S: UdpIo>(params: ConnTaskParams<S>) {
                 // SOCK-12: forget the local address so the kernel picks one.
                 task.conn.local_address_changed();
             }
-            Ok(()) = socket_generation.changed() => {}
+            Ok(()) = task.socket_generation.changed() => {
+                task.cached_socket = task.socket.get();
+            }
             // The next drive adds the released credit back, at once or by
             // `credit_flush_at` (API-10).
             () = credit.credit_released() => {}
@@ -569,6 +587,8 @@ impl<S: UdpIo> ConnTask<S> {
         load.udp_rx = stats.udp_rx;
         load.frame_rx = stats.frame_rx;
         load.send_errors = self.counters.send_errors;
+        load.path_sent_packets = stats.path.sent_packets;
+        load.path_lost_packets = stats.path.lost_packets;
         load.min_rtt = self.probe.min_rtt();
         load.rate_in = self
             .rate_in
@@ -676,9 +696,17 @@ impl<S: UdpIo> ConnTask<S> {
         self.load_stale = true;
     }
 
+    fn refresh_socket(&mut self) {
+        if self.socket_generation.has_changed().unwrap_or(true) {
+            let _ = self.socket_generation.borrow_and_update();
+            self.cached_socket = self.socket.get();
+        }
+    }
+
     fn transmit(&mut self) {
         self.more_to_send = false;
-        let Some(io) = self.socket.get() else {
+        self.refresh_socket();
+        let Some(io) = self.cached_socket.take() else {
             // A rebind is in progress (SOCK-9): drop what quinn-proto
             // produces; it counts as loss and gets retransmitted.
             self.blocked = None;
@@ -691,6 +719,25 @@ impl<S: UdpIo> ConnTask<S> {
             }
             return;
         };
+        self.transmit_with(&io);
+        // Drop immediately if a SOCK-9 rebind started while we were sending.
+        if !self.socket_generation.has_changed().unwrap_or(true) {
+            self.cached_socket = Some(io);
+        }
+    }
+
+    /// Sends what quinn-proto has, and records the pass's datagrams in the
+    /// endpoint's `max_burst_datagrams`.
+    fn transmit_with(&mut self, io: &S) {
+        let before = self.counters.datagrams_sent;
+        self.transmit_pass(io);
+        let burst = self.counters.datagrams_sent - before;
+        if burst > 0 {
+            self.max_burst_datagrams.fetch_max(burst, Ordering::Relaxed);
+        }
+    }
+
+    fn transmit_pass(&mut self, io: &S) {
         if self
             .blocked
             .as_ref()
@@ -702,7 +749,7 @@ impl<S: UdpIo> ConnTask<S> {
             match io.try_send(&transmit, &contents[..transmit.size]) {
                 Ok(()) => self.count_sent(&transmit),
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    self.blocked = Some((transmit, contents));
+                    self.park_unsent(transmit, contents, &error);
                     return;
                 }
                 Err(error) => self.send_failed(&error),
@@ -731,13 +778,43 @@ impl<S: UdpIo> ConnTask<S> {
             match io.try_send(&transmit, &self.send_buf[..transmit.size]) {
                 Ok(()) => self.count_sent(&transmit),
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    self.blocked = Some((transmit, mem::take(&mut self.send_buf)));
+                    let contents = mem::take(&mut self.send_buf);
+                    self.park_unsent(transmit, contents, &error);
                     return;
                 }
                 Err(error) => self.send_failed(&error),
             }
         }
         self.more_to_send = true;
+    }
+
+    /// Keeps the part of `transmit` a `WouldBlock` left unsent in `blocked`
+    /// and counts the part that left (SOCK-6).
+    fn park_unsent(&mut self, transmit: Transmit, mut contents: Vec<u8>, error: &std::io::Error) {
+        metrics::counter!("zakura.quic.socket.send_wouldblock").increment(1);
+        let sent = PartialSend::sent_bytes(error).min(transmit.size);
+        if sent == 0 {
+            self.blocked = Some((transmit, contents));
+            return;
+        }
+        let rest = transmit.size - sent;
+        self.count_sent(&Transmit {
+            destination: transmit.destination,
+            ecn: transmit.ecn,
+            size: sent,
+            segment_size: transmit.segment_size,
+            src_ip: transmit.src_ip,
+        });
+        contents.truncate(transmit.size);
+        contents.drain(..sent);
+        let rest = Transmit {
+            destination: transmit.destination,
+            ecn: transmit.ecn,
+            size: rest,
+            segment_size: transmit.segment_size.filter(|segment| *segment < rest),
+            src_ip: transmit.src_ip,
+        };
+        self.blocked = Some((rest, contents));
     }
 
     fn may_send(&self, bytes: usize) -> bool {
@@ -1549,6 +1626,8 @@ mod tests {
         let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         udp.set_nonblocking(true).unwrap();
         let socket = Arc::new(SocketCell::new(TokioUdpIo::new(udp, false).unwrap()));
+        let socket_generation = socket.subscribe();
+        let cached_socket = socket.get();
         let probe = Arc::default();
         let hooks = Arc::default();
         let handshake = oneshot::channel().0;
@@ -1564,6 +1643,8 @@ mod tests {
             shared,
             to_endpoint,
             socket,
+            socket_generation,
+            cached_socket,
             probe,
             hooks,
             admitted,
@@ -1606,6 +1687,7 @@ mod tests {
             counters: Counters::default(),
             exported: Exported::default(),
             rate_in: RateIn::new(now()),
+            max_burst_datagrams: Arc::default(),
         };
         (endpoint, task)
     }
@@ -1774,6 +1856,54 @@ mod tests {
             self.pump();
             read
         }
+    }
+
+    /// SOCK-6: when the socket took part of a segmented transmit before it
+    /// would block, the task counts that part as sent and keeps the rest for
+    /// the next writable socket instead of dropping it.
+    #[tokio::test]
+    async fn a_partial_send_keeps_the_unsent_datagrams() {
+        let mut task = task();
+        let segment = 1200;
+        // Each byte holds its segment's index, below 4, so the cast is exact.
+        let contents: Vec<u8> = (0..4 * segment).map(|i| (i / segment) as u8).collect();
+        let transmit = Transmit {
+            destination: "127.0.0.1:9".parse().unwrap(),
+            ecn: None,
+            size: contents.len(),
+            segment_size: Some(segment),
+            src_ip: None,
+        };
+        let error = std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            PartialSend {
+                sent_bytes: 3 * segment,
+            },
+        );
+        task.park_unsent(transmit, contents, &error);
+        assert_eq!(task.counters.datagrams_sent, 3);
+        assert_eq!(task.counters.transmits, 1);
+        let (rest, rest_contents) = task.blocked.take().expect("the rest waits");
+        assert_eq!(rest.size, segment);
+        assert_eq!(rest.segment_size, None);
+        assert_eq!(rest_contents, vec![3u8; segment]);
+
+        // A refusal before anything left keeps the whole transmit.
+        let whole = Transmit {
+            destination: rest.destination,
+            ecn: None,
+            size: 2 * segment,
+            segment_size: Some(segment),
+            src_ip: None,
+        };
+        task.park_unsent(
+            whole,
+            vec![0; 2 * segment],
+            &std::io::ErrorKind::WouldBlock.into(),
+        );
+        let (kept, _) = task.blocked.take().unwrap();
+        assert_eq!((kept.size, kept.segment_size), (2 * segment, Some(segment)));
+        assert_eq!(task.counters.datagrams_sent, 3);
     }
 
     /// `rate_in` measures what the link delivered. A reader

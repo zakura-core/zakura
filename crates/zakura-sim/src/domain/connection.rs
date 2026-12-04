@@ -122,7 +122,7 @@ where
             // The taps' rows, and the view's bounds and fold.
             needs: &[Source::View, Source::Datagrams],
             // A draft: no planted bypass fails it, because production can't
-            // queue a second body over 64 KiB ahead of another service's
+            // queue a second body over 256 KiB ahead of another service's
             // frame (#2268).
             // The saturated scenario has bodies to queue: the node asks
             // mirror-0 for six at once and mirror-1 for four, and each
@@ -131,7 +131,7 @@ where
             // - The stream worker hands QUIC one frame at a time
             //   (`write_encoded_ordered_frame`), and
             //   `SendStream::write_chunk` returns only once at most
-            //   `WRITE_AHEAD_BYTES` (64 KiB) of the stream's writes wait for
+            //   `WRITE_AHEAD_BYTES` (256 KiB) of the stream's writes wait for
             //   quinn-proto. So a body larger than that leaves the connection
             //   task before the worker hands it the next one.
             // - quinn-proto buffers at most the send window of stream data
@@ -146,7 +146,7 @@ where
             // 500,001 bytes against a bound of 565,578, because the node
             // counts a frame's whole payload when it reads the frame's
             // header.
-            // Frames under 64 KiB can queue several to a stream (#2365).
+            // Frames under 256 KiB can queue several to a stream (#2365).
             // With 2,000-byte bodies and the chain growing every 250 ms, a
             // header-sync frame waits at most 48,240 bytes, 24 bodies,
             // against a bound of 67,685. No wait passes one send window, so

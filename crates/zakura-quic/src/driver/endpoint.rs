@@ -33,7 +33,7 @@ use crate::{
         decide, inbound_handshake, Acceptor, Admit, ConnectionSlot, IncomingInfo, Shared,
         SocketSlot,
     },
-    socket::{RecvMeta, SocketCell, SocketFactory, UdpIo, RECV_BUFFER_BYTES},
+    socket::{RecvMeta, SocketCell, SocketFactory, SocketHandle, UdpIo, RECV_BUFFER_BYTES},
     sys::canonical_addr,
 };
 
@@ -174,15 +174,14 @@ impl<F: SocketFactory> EndpointTask<F> {
         let mut flush = zakura_rt::time::interval(FLUSH_INTERVAL);
         flush.set_missed_tick_behavior(zakura_rt::time::MissedTickBehavior::Delay);
         let mut deadline = Box::pin(zakura_rt::time::sleep(Duration::ZERO));
+        let mut io = self.socket.get();
         loop {
             if self.close_deadline.is_some() && self.conns.is_empty() {
                 break;
             }
-            let io = if self.socket_failed {
-                None
-            } else {
-                self.socket.get()
-            };
+            if self.socket_failed {
+                io = None;
+            }
             let more_to_recv = self.more_to_recv;
             if let Some(at) = self.close_deadline {
                 deadline
@@ -216,16 +215,17 @@ impl<F: SocketFactory> EndpointTask<F> {
                 _ = flush.tick() => self.flush_counters(),
                 ready = async { io.as_ref()?.readable().await.ok() }, if io.is_some() && !more_to_recv => {
                     if ready.is_some() {
-                        self.receive(io).await;
+                        self.receive(&mut io).await;
                     }
                 }
                 // Yield to the runtime between receive batches, so a busy
                 // socket can't hold this worker thread.
                 () = zakura_rt::task::yield_now(), if io.is_some() && more_to_recv => {
-                    self.receive(io).await;
+                    self.receive(&mut io).await;
                 }
             }
         }
+        drop(io);
         self.flush_counters();
         // API-7 step 4: release the socket even if a connection task still
         // holds the cell.
@@ -337,6 +337,7 @@ impl<F: SocketFactory> EndpointTask<F> {
                 handshake: handshake_tx,
                 limits,
                 slot,
+                max_burst_datagrams: self.shared.max_burst_datagrams.clone(),
             }),
         );
         Connecting {
@@ -368,8 +369,8 @@ impl<F: SocketFactory> EndpointTask<F> {
     }
 
     /// Reads until the socket is empty or the per-wakeup budget runs out.
-    async fn receive(&mut self, io: Option<Arc<F::Socket>>) {
-        let Some(io) = io else {
+    async fn receive(&mut self, io_slot: &mut Option<Arc<SocketHandle<F::Socket>>>) {
+        let Some(io) = io_slot.as_ref() else {
             return;
         };
         self.more_to_recv = false;
@@ -397,7 +398,7 @@ impl<F: SocketFactory> EndpointTask<F> {
                             meta.dst_ip,
                             meta.stride,
                             &buf[..meta.len],
-                            &io,
+                            io,
                         );
                     }
                 }
@@ -423,8 +424,13 @@ impl<F: SocketFactory> EndpointTask<F> {
         }
         match failure {
             Some(error) => {
-                drop(io);
+                // Drop the endpoint's handle before SOCK-9 rebind waits for all
+                // strong refs to the old socket to clear.
+                io_slot.take();
                 self.on_socket_error(error).await;
+                if !self.socket_failed {
+                    *io_slot = self.socket.get();
+                }
             }
             None => self.more_to_recv = true,
         }
@@ -681,6 +687,11 @@ impl<F: SocketFactory> EndpointTask<F> {
 
     fn flush_counters(&mut self) {
         let counters = std::mem::take(&mut self.counters);
+        // A gauge: the most datagrams one connection handed the socket in
+        // one transmit pass since the endpoint started. Counts fit in f64.
+        #[allow(clippy::cast_precision_loss)]
+        let max_burst = self.shared.max_burst_datagrams.load(Ordering::Relaxed) as f64;
+        metrics::gauge!("zakura.quic.socket.max_burst_datagrams").set(max_burst);
         metrics::counter!("zakura.quic.socket.recv_calls").increment(counters.calls);
         metrics::counter!("zakura.quic.socket.datagrams_received").increment(counters.datagrams);
         metrics::counter!("zakura.quic.endpoint.queue_drops").increment(counters.queue_drops);
@@ -756,6 +767,7 @@ mod tests {
             network: watch::Sender::new(0),
             network_changes: counter::AtomicU64::new(0),
             inputs: crate::EndpointInputs::default(),
+            max_burst_datagrams: Arc::default(),
         });
         let addr: SocketAddr = "10.0.0.1:4000".parse().unwrap();
         let slot = Arc::new(SocketSlot {

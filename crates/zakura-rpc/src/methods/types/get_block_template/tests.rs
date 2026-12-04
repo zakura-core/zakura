@@ -563,8 +563,14 @@ fn miner_params_reject_malformed_unified_receivers() {
         vec![Receiver::Sapling(bad_sapling), Receiver::P2pkh([0x7e; 20])],
         vec![Receiver::Orchard([0xFF; 43]), Receiver::P2pkh([0x7e; 20])],
     ] {
-        let unified = UnifiedAddress::try_from_items(receivers)
-            .expect("unified container construction does not validate receiver bytes");
+        let unified = UnifiedAddress::try_from_items(
+            zcash_address::unified::Revision::R0,
+            receivers
+                .into_iter()
+                .map(zcash_address::unified::Uitem::Data)
+                .collect(),
+        )
+        .expect("unified container construction does not validate receiver bytes");
         let miner_address: ZcashAddress = unified
             .encode(&NetworkType::Main)
             .parse()
@@ -580,6 +586,51 @@ fn miner_params_reject_malformed_unified_receivers() {
         assert!(
             matches!(result, Err(super::MinerParamsError::InvalidAddr(_))),
             "malformed unified receivers must be rejected, got {result:?}",
+        );
+    }
+}
+
+/// A Revision 2 `tu` address is refused as the miner address when it holds only a
+/// post-quantum receiver, which the node never pays, or when it carries an expiry, which
+/// the node cannot enforce against the blocks it mines.
+#[test]
+fn miner_params_reject_pq_only_and_expiring_tu_addresses() {
+    use zcash_address::{
+        unified::{
+            Address as UnifiedAddress, Encoding, MetadataItem, PqScheme, Receiver, Revision, Uitem,
+        },
+        ZcashAddress,
+    };
+    use zcash_protocol::consensus::NetworkType;
+
+    use crate::config::mining;
+
+    let pq_only = vec![Uitem::Data(Receiver::PqTransparent {
+        scheme: PqScheme::Bonsai,
+        commitment: [0x5a; 32],
+    })];
+    let expiring_p2pkh = vec![
+        Uitem::Data(Receiver::P2pkh([0x7e; 20])),
+        Uitem::Metadata(MetadataItem::ExpiryHeight(1_000_000)),
+    ];
+
+    for items in [pq_only, expiring_p2pkh] {
+        let unified = UnifiedAddress::try_from_items(Revision::R2, items)
+            .expect("both containers are valid Revision 2 addresses");
+        let encoded = unified.encode(&NetworkType::Main);
+        assert!(encoded.starts_with("tu1"), "got {encoded}");
+        let miner_address: ZcashAddress = encoded.parse().expect("the encoded address parses");
+
+        let result = MinerParams::new(
+            &Network::Mainnet,
+            mining::Config {
+                miner_address: Some(miner_address),
+                ..Default::default()
+            },
+        );
+        assert!(
+            matches!(result, Err(super::MinerParamsError::InvalidAddr(_))),
+            "the address must be refused as a miner address, got {result:?}",
         );
     }
 }

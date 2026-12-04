@@ -7139,6 +7139,74 @@ fn nearby_done_or_have_peer_rescues_tail_overriding_wan_push_late() {
     assert_eq!(run(0), (vec![], vec![]), "off, the pending push holds both");
 }
 
+/// Plan 15 Fix 3.3: in a stripe's tail, open distant `Want`s that fill
+/// `k` no longer block the nearby rescue. A nearby peer that announced a
+/// part, and a nearby `BlockDone` peer, each race a distant claim, the
+/// distant peer counts as tried for that slot, and `held + claims` stays
+/// within `k`. Off, the distant claims hold both slots.
+#[test]
+fn nearby_rescue_races_distant_pull_claims_in_the_tail() {
+    let t0 = Instant::now();
+    let ms = |ms: u64| t0 + Duration::from_millis(ms);
+    let encoded = encode_body(&Profile::TINY, &[0x5F; 128], 2).unwrap();
+    let coding = encoded.coding;
+    assert_eq!(coding.stripes, 1);
+    let block_id = block::Hash([0x5F; 32]);
+    let proposer = node_id(1);
+    let (wan, have, done, holder) = (node_id(40), node_id(41), node_id(42), node_id(43));
+    let sources = data_sources(&coding, 0);
+    assert!(sources.len() >= 2 && coding.k <= NEARBY_RESCUE_TAIL_PARTS + 2);
+    let (a, b) = (sources[sources.len() - 2], sources[sources.len() - 1]);
+    let (_, slot_a) = coding.split_index(a).unwrap();
+    let (_, slot_b) = coding.split_index(b).unwrap();
+    let states = [pull_state(have), pull_state(done), pull_state(wan)];
+    let run = |nearby_ms: u64| {
+        let mut table = BlockTable::new(nearby_config(nearby_ms));
+        admit(&mut table, t0, block_id, coding, encoded.part_root);
+        for (peer, rtt) in [
+            (proposer, 2),
+            (have, 3),
+            (done, 4),
+            (holder, 30),
+            (wan, 120),
+        ] {
+            observe(&mut table, t0, peer, rtt, 10_000_000);
+        }
+        for &index in &sources[..sources.len() - 2] {
+            let part = part_at(&encoded, index);
+            insert(&mut table, ms(5), block_id, part, holder, PartAuth::Push);
+        }
+        // Only the distant peer holds the missing parts yet: it claims both.
+        let claimed = announce(&mut table, ms(10), wan, block_id, vec![a, b], &states);
+        assert_eq!(granted_slots(&claimed, wan), vec![slot_a, slot_b]);
+        let announced = announce(&mut table, ms(20), have, block_id, vec![a], &states);
+        table.assert_invariants();
+        let finished = table.step(
+            ms(25),
+            BlockInput::PeerBlockDone {
+                peer: done,
+                block_id,
+                peer_states: states.to_vec(),
+            },
+        );
+        table.assert_invariants();
+        for step in [&announced, &finished] {
+            assert!(granted_slots(step, wan).is_empty());
+            assert!(granted_slots(step, proposer).is_empty());
+        }
+        (
+            granted_slots(&announced, have),
+            granted_slots(&finished, done),
+        )
+    };
+    assert_eq!(run(25), (vec![slot_a], vec![slot_b]));
+    assert_eq!(
+        run(0),
+        (vec![], vec![]),
+        "off, the distant claims hold both"
+    );
+}
+
 /// B5 Part 2A: with `pipeline_pulls`, a part that arrived under a `Want`
 /// frees its peer's room before its proof finishes, so the plan its arrival
 /// triggers pipelines the next `Want` within the 2-part cold-start cap. Off,

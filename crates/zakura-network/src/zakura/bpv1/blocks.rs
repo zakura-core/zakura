@@ -1103,11 +1103,18 @@ impl NearbyRescue {
     }
 
     /// In the stripe's tail, moves each source slot whose push from a
-    /// distant peer is still pending to the nearby peer that would deliver
-    /// it first among those that hold it: announcers and `BlockDone` peers.
-    /// The slot stops counting as pending from the push, which may still
-    /// arrive as a duplicate. Each grant keeps `held + claims <= k`
-    /// (bpv1-28) and spends the peer's room.
+    /// distant peer is still pending, or that a distant peer's pull claims,
+    /// to the nearby peer that would deliver it first among those that hold
+    /// it: announcers and `BlockDone` peers. The slot stops counting as
+    /// pending from the push or the distant claim, which may still deliver
+    /// it as a duplicate. The distant peer counts as tried for the slot.
+    ///
+    /// Only nearby claims stop the rescue: a stripe whose open distant
+    /// `Want`s fill `k` still races them (Plan 15), at most
+    /// [`NEARBY_RESCUE_TAIL_PARTS`] per plan. A raced claim moves, so
+    /// `held + claims` stays the same, and taking a push's slot adds a claim
+    /// only while `held + claims < k` (bpv1-28). Each grant spends the
+    /// peer's room.
     fn take_distant_tail(
         &self,
         now: Instant,
@@ -1124,20 +1131,36 @@ impl NearbyRescue {
             return;
         }
         let part_bytes = u64::from(coding.part_bytes);
-        let mut slots: Vec<(u32, NodeId)> = st
+        // Each distant slot, its distant peer, and whether a pull claims it.
+        // A part that arrived and waits for its proof needs no rescue.
+        let mut slots: Vec<(u32, NodeId, bool)> = st
             .incoming
             .iter()
-            // A push that arrived and waits for its proof needs no rescue.
-            .filter(|(&slot, pending)| {
-                slot < coding.k && !st.verifying(slot) && is_distant(paths, &pending.sender.0)
+            .map(|(&slot, pending)| (slot, pending.sender.0, false))
+            .chain(
+                st.claims
+                    .iter()
+                    .map(|(&slot, &(peer, _))| (slot, peer, true)),
+            )
+            .filter(|&(slot, peer, _)| {
+                slot < coding.k && !st.verifying(slot) && is_distant(paths, &peer)
             })
-            .map(|(&slot, pending)| (slot, pending.sender.0))
             .collect();
-        slots.sort_unstable_by_key(|&(slot, _)| slot);
-        for (slot, sender) in slots {
-            // A stripe has at most `MAX_N` slots, so the count fits u32.
-            if st.held_count.saturating_add(st.claims.len() as u32) >= coding.k {
+        slots.sort_unstable_by_key(|&(slot, ..)| slot);
+        let mut raced: u32 = 0;
+        for (slot, sender, claimed) in slots {
+            let nearby_claims = st
+                .claims
+                .values()
+                .filter(|(peer, _)| is_nearby(paths, peer, self.nearby))
+                .count();
+            // A stripe has at most `MAX_N` slots, so the counts fit u32.
+            if st.held_count.saturating_add(nearby_claims as u32) >= coding.k {
                 break;
+            }
+            let full = st.held_count.saturating_add(st.claims.len() as u32) >= coding.k;
+            if (claimed && raced >= NEARBY_RESCUE_TAIL_PARTS) || (!claimed && full) {
+                continue;
             }
             let tried = &st.tried[slot as usize];
             let mut best: Option<(Arrival, SupplierRank, NodeId)> = None;
@@ -1176,7 +1199,13 @@ impl NearbyRescue {
             *ahead = ahead.saturating_add(part_bytes);
             *window = window.saturating_sub(1);
             let session_gen = *session_gen;
-            st.incoming.remove(&slot);
+            if claimed {
+                // The distant `Want` stays live and may still deliver.
+                raced += 1;
+                st.tried[slot as usize].insert(sender);
+            } else {
+                st.incoming.remove(&slot);
+            }
             st.claims.insert(slot, (peer, session_gen));
             let grant = grants.entry(peer).or_insert(PlannedPull {
                 session_gen,
@@ -3974,9 +4003,14 @@ impl BlockTable {
             let distant_tail = !nearby.is_zero()
                 && (!proof_backed_up || block.repair_round > 0)
                 && st.held_count.saturating_add(NEARBY_RESCUE_TAIL_PARTS) >= k
-                && st.incoming.iter().any(|(&slot, pending)| {
-                    slot < k && !st.verifying(slot) && is_distant(paths, &pending.sender.0)
-                });
+                && st
+                    .incoming
+                    .iter()
+                    .map(|(&slot, pending)| (slot, pending.sender.0))
+                    .chain(st.claims.iter().map(|(&slot, &(peer, _))| (slot, peer)))
+                    .any(|(slot, peer)| {
+                        slot < k && !st.verifying(slot) && is_distant(paths, &peer)
+                    });
             if distant_tail {
                 return true;
             }

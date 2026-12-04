@@ -157,9 +157,11 @@ first, nearest first. A node asks a nearby peer that sent `BlockDone`, but
 never the proposer, for a missing source part without waiting for a repair
 round. Once a stripe needs at most four more parts, it pulls a missing source
 part from a nearby peer that holds it, even while the push of that part from a
-peer more than 50 ms away is still pending. Trace joins showed that a nearby
-peer already held the last missing source part about 20 ms before the distant
-push delivered it.
+peer more than 50 ms away is still pending, or while such a peer's pull of it
+is still open. Only nearby pulls count toward the stripe's `k` there, so open
+distant `Want`s no longer block the rescue; the distant `Want` stays live.
+Trace joins showed that a nearby peer already held the last missing source
+part about 20 ms before the distant push delivered it.
 
 The experimental `network.zakura.bpv1.pipeline_pulls` setting defaults to
 `false`. When set, a pulled part frees its room when it arrives, before its

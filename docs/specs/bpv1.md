@@ -1357,9 +1357,11 @@ setting, at most 50 ms, is nearby. Before repair, the node MAY then also ask a
 nearby `BlockDone` peer other than the proposer for a missing source part. Once
 a stripe needs at most four more parts, the node MAY ask a nearby announcer or
 nearby `BlockDone` peer, never the proposer, for a missing source part whose
-flagged push from a peer more than 50 ms away is still pending. The part then
-stops counting as a pending push, and the push may still deliver it as a
-duplicate. Each such pull keeps held and pulled parts within `k` and spends
+flagged push from a peer more than 50 ms away is still pending, or whose pull
+from such a peer is still open. The part then stops counting as a pending push
+or as that peer's pull, and the push or the open `Want` may still deliver it
+as a duplicate. Only nearby pulls count against `k` when the node decides
+whether to rescue, and it moves at most four open distant pulls per plan. Each such pull keeps held and pulled parts within `k` and spends
 the peer's room like any pull. The rescue asks only peers that hold the part,
 so the peer never answers with fewer parts than asked.
 

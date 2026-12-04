@@ -146,10 +146,13 @@ struct PqVerification {
     network: zcash_protocol::consensus::NetworkType,
     /// The transaction, as the library that defines the PQ spend rules reads it.
     data: zcash_primitives::transaction::TransactionData<zcash_primitives::transaction::Authorized>,
-    /// The outputs the transparent inputs spend, in input order.
-    transparent_previous_outputs: Vec<zcash_transparent::bundle::TxOut>,
-    /// The PQ coins the PQ inputs spend, in PQ input order.
-    pq_previous_outputs: Vec<zcash_primitives::transaction::v7::PqTxOut>,
+    /// The checks and digests every PQ input shares, done once for the transaction, so
+    /// each input's check takes time proportional to that input. A failure here, such
+    /// as a PQ delta that does not match the coins spent, fails every PQ input.
+    prepared: Result<
+        zcash_primitives::transaction::pq::PreparedPqInputs,
+        zcash_primitives::transaction::pq::PqInputError,
+    >,
 }
 
 #[cfg(feature = "pq")]
@@ -157,7 +160,7 @@ impl fmt::Debug for PqVerification {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PqVerification")
             .field("network", &self.network)
-            .field("pq_previous_outputs", &self.pq_previous_outputs)
+            .field("prepared", &self.prepared)
             .finish_non_exhaustive()
     }
 }
@@ -176,7 +179,7 @@ impl PqVerification {
         let zatoshis = |amount: zakura_chain::amount::Amount<zakura_chain::amount::NonNegative>| {
             Zatoshis::from_u64(u64::from(amount)).map_err(|_| Error::TxIndex)
         };
-        let transparent_previous_outputs = all_previous_outputs
+        let transparent_previous_outputs: Vec<_> = all_previous_outputs
             .iter()
             .map(|output| {
                 Ok(zcash_transparent::bundle::TxOut::new(
@@ -187,7 +190,7 @@ impl PqVerification {
                 ))
             })
             .collect::<Result<_, Error>>()?;
-        let pq_previous_outputs = pq_previous_outputs
+        let pq_previous_outputs: Vec<_> = pq_previous_outputs
             .iter()
             .map(|output| {
                 Ok(zcash_primitives::transaction::v7::PqTxOut::new(
@@ -197,11 +200,12 @@ impl PqVerification {
                 ))
             })
             .collect::<Result<_, Error>>()?;
+        let data = transaction.to_librustzcash_data(nu)?;
+        let prepared = data.prepare_pq_inputs(&transparent_previous_outputs, &pq_previous_outputs);
         Ok(Self {
             network: zcash_protocol::consensus::Parameters::network_type(network),
-            data: transaction.to_librustzcash_data(nu)?,
-            transparent_previous_outputs,
-            pq_previous_outputs,
+            data,
+            prepared,
         })
     }
 }
@@ -284,23 +288,18 @@ impl<T: Deref<Target = zakura_chain::transaction::Transaction>> CachedFfiTransac
     pub fn is_valid_pq(&self, pq_input_index: usize) -> Result<(), Error> {
         #[cfg(feature = "pq")]
         {
+            use zcash_primitives::transaction::pq::PqInputError;
+
+            let error = |error: &PqInputError| match error {
+                PqInputError::MissingInput | PqInputError::PreviousOutputCount => Error::PqIndex,
+                error => Error::Pq(error.to_string()),
+            };
             let pq = self.pq.as_ref().ok_or(Error::PqIndex)?;
-            pq.data
-                .verify_pq_input(
-                    pq.network,
-                    pq_input_index,
-                    &pq.transparent_previous_outputs,
-                    &pq.pq_previous_outputs,
-                )
-                .map_err(|error| {
-                    use zcash_primitives::transaction::pq::PqInputError;
-                    match error {
-                        PqInputError::MissingInput | PqInputError::PreviousOutputCount => {
-                            Error::PqIndex
-                        }
-                        error => Error::Pq(error.to_string()),
-                    }
-                })
+            pq.prepared
+                .as_ref()
+                .map_err(error)?
+                .verify(&pq.data, pq.network, pq_input_index)
+                .map_err(|e| error(&e))
         }
         #[cfg(not(feature = "pq"))]
         {

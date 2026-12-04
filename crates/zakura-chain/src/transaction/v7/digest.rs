@@ -17,8 +17,7 @@ use crate::{
     transaction::serialize::header_field,
     transaction::zip244::{
         self, finalize_node_hash, hasher, BundleCommitmentFormat, HashWriter, Zip244Version,
-        ZCASH_AUTH_PERSONALIZATION_PREFIX, ZCASH_HEADERS_HASH_PERSONALIZATION,
-        ZCASH_TRANSPARENT_HASH_PERSONALIZATION, ZCASH_TRANSPARENT_SCRIPTS_HASH_PERSONALIZATION,
+        ZCASH_AUTH_PERSONALIZATION_PREFIX, ZCASH_TRANSPARENT_SCRIPTS_HASH_PERSONALIZATION,
         ZCASH_TX_PERSONALIZATION_PREFIX,
     },
 };
@@ -29,6 +28,11 @@ use super::{
     V7Ref,
 };
 
+/// T.1 `header_digest`. It differs from ZIP 244's because v7 has no common lock time.
+const HEADERS_PERSONALIZATION: &[u8; 16] = b"ZTxIdHeadersH_v7";
+/// T.3.0 `transparent_effects_digest`. It differs from ZIP 244's because it commits to
+/// the lock time.
+const TRANSPARENT_EFFECTS_PERSONALIZATION: &[u8; 16] = b"ZTxIdTranspaH_v7";
 /// T.2 `value_pool_deltas_digest`.
 const VALUE_POOL_DELTAS_PERSONALIZATION: &[u8; 16] = b"ZTxIdVPDeltaHash";
 /// T.3 `effects_bundles_digest`.
@@ -90,12 +94,11 @@ impl V7Ref<'_> {
 
     /// T.1 `header_digest`.
     fn header_digest(&self) -> [u8; 32] {
-        hash_encoding(ZCASH_HEADERS_HASH_PERSONALIZATION, |w| {
+        hash_encoding(HEADERS_PERSONALIZATION, |w| {
             use byteorder::{LittleEndian, WriteBytesExt};
             w.write_u32::<LittleEndian>(V7_HEADER)?;
             w.write_u32::<LittleEndian>(V7_VERSION_GROUP_ID)?;
             w.write_u32::<LittleEndian>(self.consensus_branch_id())?;
-            self.lock_time.zcash_serialize(&mut *w)?;
             w.write_u32::<LittleEndian>(self.expiry_height.0)
         })
     }
@@ -114,11 +117,17 @@ impl V7Ref<'_> {
     fn effects_digests(&self) -> Vec<(BundleKind, [u8; 32])> {
         let mut digests = Vec::new();
         if self.has_transparent_effects() {
-            // T.3.0, which is ZIP 244's transparent digest of a present bundle.
-            let mut h = hasher(ZCASH_TRANSPARENT_HASH_PERSONALIZATION);
+            // T.3.0: ZIP 244's transparent digests, then the lock time when there are
+            // inputs, as the bundle encodes it.
+            let mut h = hasher(TRANSPARENT_EFFECTS_PERSONALIZATION);
             h.update(zip244::hash_prevouts(self.inputs).as_bytes());
             h.update(zip244::hash_sequence(self.inputs).as_bytes());
             h.update(zip244::hash_outputs(self.outputs).as_bytes());
+            if !self.inputs.is_empty() {
+                self.lock_time
+                    .zcash_serialize(&mut HashWriter(&mut h))
+                    .expect("hashing cannot fail");
+            }
             digests.push((BundleKind::Transparent, finalize_node_hash(h)));
         }
         if let Some(coinbase) = &self.fields.coinbase {

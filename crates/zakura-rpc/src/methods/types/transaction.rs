@@ -315,6 +315,8 @@ impl CoinbasePlan {
     ) -> Result<CoinbaseResourceUsage, TransactionError> {
         const V4_FIXED_FIELDS_BYTES: usize = 16;
         const V5_AND_V6_FIXED_FIELDS_BYTES: usize = 20;
+        // v7 has no common lock time. A coinbase has no transparent inputs, so it encodes none.
+        const V7_FIXED_FIELDS_BYTES: usize = 16;
         const OUTPOINT_BYTES: usize = 36;
         const SEQUENCE_BYTES: usize = 4;
         const VALUE_BALANCE_BYTES: usize = 8;
@@ -430,7 +432,7 @@ impl CoinbasePlan {
                     + if ironwood { entry(ironwood_effects) } else { 0 };
                 let auths = compact_size_bytes(1) + if ironwood { entry(ironwood_auth) } else { 0 };
 
-                (V5_AND_V6_FIXED_FIELDS_BYTES, 0, deltas + effects + auths)
+                (V7_FIXED_FIELDS_BYTES, 0, deltas + effects + auths)
             }
             TxVersion::V6 => {
                 let sapling = compact_size_bytes(0) + compact_size_bytes(0);

@@ -253,6 +253,12 @@ impl Transaction {
                     if inputs.is_empty() && outputs.is_empty() {
                         v7_fields.value_deltas.transparent = Amount::zero();
                     }
+                    // v7 encodes a lock time only with transparent inputs.
+                    let lock_time = if inputs.is_empty() {
+                        LockTime::unlocked()
+                    } else {
+                        lock_time
+                    };
                     Transaction::V7 {
                         network_upgrade: NetworkUpgrade::Nu7_1,
                         lock_time,
@@ -972,7 +978,7 @@ fn v7_fields_strategy() -> BoxedStrategy<v7::V7Fields> {
         },
     );
     let coinbase = (
-        1..=499_999_999u32,
+        1..=block::Height::MAX.0,
         any::<Amount<NonNegative>>(),
         any::<u64>(),
         vec(any::<u8>(), 0..=v7::MAX_COINBASE_DATA_LEN),

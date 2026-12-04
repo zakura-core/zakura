@@ -706,7 +706,7 @@ pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()
             v7::{V7Fields, ValueDeltas},
             HashType,
         },
-        transparent::{PqInput, PqLock, PqOutput, PqParameters},
+        transparent::{PqAddress, PqInput, PqLock, PqOutput, PqParameters},
     };
     use zcash_protocol::consensus::NetworkType;
     use zcash_transparent::pq::{output, single_key, ParameterSet};
@@ -869,6 +869,55 @@ pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()
         index: u32::try_from(funding.outputs().len())?,
     };
 
+    // The address RPCs find the mined coin by its PQ address.
+    let funded_height = block
+        .coinbase_height()
+        .ok_or_else(|| eyre!("mined blocks have a coinbase height"))?;
+    let pq_address = PqAddress::new(NetworkKind::Regtest, lock).to_string();
+    assert!(pq_address.starts_with("tpqregtest1"));
+    let address_call = |method: &'static str, addresses: Vec<String>| {
+        let client = &client;
+        async move {
+            let addresses = serde_json::json!([{ "addresses": addresses }]);
+            client
+                .json_result_from_call::<serde_json::Value>(method, addresses.to_string())
+                .await
+                .map_err(|e| eyre!(e))
+        }
+    };
+    assert_eq!(
+        address_call("getaddressutxos", vec![pq_address.clone()]).await?,
+        serde_json::json!([{
+            "address": pq_address,
+            "txid": funding.hash().to_string(),
+            "outputIndex": pq_outpoint.index,
+            "script": "",
+            "satoshis": pq_value,
+            "height": funded_height.0,
+        }]),
+        "getaddressutxos returns the mined PQ coin"
+    );
+    assert_eq!(
+        address_call("getaddressbalance", vec![pq_address.clone()]).await?,
+        serde_json::json!({ "balance": pq_value, "received": pq_value }),
+        "getaddressbalance counts the mined PQ coin"
+    );
+
+    // A request that names both kinds sums them.
+    let miner_balance = address_call("getaddressbalance", vec![miner.to_string()]).await?;
+    let both_balance = address_call(
+        "getaddressbalance",
+        vec![miner.to_string(), pq_address.clone()],
+    )
+    .await?;
+    for field in ["balance", "received"] {
+        assert_eq!(
+            both_balance[field].as_i64(),
+            miner_balance[field].as_i64().map(|value| value + pq_value),
+            "getaddressbalance adds the PQ coin to the miner's {field}"
+        );
+    }
+
     // A legacy input may not spend the PQ coin.
     let wrong_kind = v7(
         vec![Input::PrevOut {
@@ -922,6 +971,23 @@ pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()
         .iter()
         .any(|tx| tx.hash() == spend.hash()));
     assert_pq_rpc_bytes(&client, &spend).await?;
+
+    // The spend removes the coin from the index and adds the spending transaction.
+    assert_eq!(
+        address_call("getaddressutxos", vec![pq_address.clone()]).await?,
+        serde_json::json!([]),
+        "getaddressutxos omits spent PQ coins"
+    );
+    assert_eq!(
+        address_call("getaddressbalance", vec![pq_address.clone()]).await?,
+        serde_json::json!({ "balance": 0, "received": pq_value }),
+        "getaddressbalance keeps the received total after the spend"
+    );
+    assert_eq!(
+        address_call("getaddresstxids", vec![pq_address]).await?,
+        serde_json::json!([funding.hash().to_string(), spend.hash().to_string()]),
+        "getaddresstxids returns the receive and the spend in chain order"
+    );
 
     node.kill(false)?;
     node.wait_with_output()?

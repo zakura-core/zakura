@@ -447,7 +447,8 @@ pub(crate) fn v7_transfer(
         v7_fields: Box::new(zakura_chain::transaction::v7::V7Fields {
             value_deltas: deltas,
             coinbase: None,
-            pq: None,
+            pq_inputs: Vec::new(),
+            pq_outputs: Vec::new(),
         }),
     }
 }

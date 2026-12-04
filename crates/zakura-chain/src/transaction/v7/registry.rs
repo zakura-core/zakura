@@ -27,10 +27,6 @@ pub enum BundleKind {
     Fee,
     /// The NSM field of ZIP 233.
     Nsm,
-    /// The post-quantum (PQ) transparent bundle. Only a build with the `pq` feature
-    /// decodes it: without that feature, its pair is not registered and a transaction
-    /// that contains it does not parse.
-    PqTransparent,
 }
 
 /// Which maps of a v7 transaction may contain an entry for a registered pair.
@@ -60,9 +56,11 @@ const DELTA_ONLY: Registration = Registration {
 
 impl BundleKind {
     /// Every bundle this node represents, in bundle type order. Each has its own bundle
-    /// type. Encoding and hashing go through this list; decoding goes through
-    /// [`Self::of`], which accepts only the [registered](Self::is_registered) ones.
-    pub(super) const ALL: [BundleKind; 8] = [
+    /// type. Encoding and hashing go through this list, and decoding through [`Self::of`].
+    ///
+    /// Post-quantum (PQ) inputs and outputs are part of the transparent bundle, so type 7,
+    /// which carried them before, is not registered and does not parse in any build.
+    pub(super) const ALL: [BundleKind; 7] = [
         BundleKind::Transparent,
         BundleKind::Coinbase,
         BundleKind::Sapling,
@@ -70,14 +68,7 @@ impl BundleKind {
         BundleKind::Ironwood,
         BundleKind::Fee,
         BundleKind::Nsm,
-        BundleKind::PqTransparent,
     ];
-
-    /// Returns `true` if this build decodes the bundle. The PQ transparent bundle is
-    /// registered only with the `pq` feature.
-    pub(super) const fn is_registered(self) -> bool {
-        !matches!(self, BundleKind::PqTransparent) || cfg!(feature = "pq")
-    }
 
     /// Returns the `(bundleType, bundleVariant)` pair that identifies this bundle.
     pub fn id(self) -> (u32, u32) {
@@ -89,16 +80,13 @@ impl BundleKind {
             BundleKind::Ironwood => (4, 0),
             BundleKind::Fee => (5, 0),
             BundleKind::Nsm => (6, 0),
-            BundleKind::PqTransparent => (7, 0),
         }
     }
 
     /// Returns the registered bundle that `id` identifies, or `None` if the pair is not
     /// registered for v7.
     pub(super) fn of(id: BundleId) -> Option<BundleKind> {
-        BundleKind::ALL
-            .into_iter()
-            .find(|kind| kind.is_registered() && kind.id() == id)
+        BundleKind::ALL.into_iter().find(|kind| kind.id() == id)
     }
 
     /// Returns the maps a v7 transaction may contain an entry for this bundle in.
@@ -107,8 +95,7 @@ impl BundleKind {
             BundleKind::Transparent
             | BundleKind::Sapling
             | BundleKind::Orchard
-            | BundleKind::Ironwood
-            | BundleKind::PqTransparent => ALL_MAPS,
+            | BundleKind::Ironwood => ALL_MAPS,
             BundleKind::Coinbase => DELTA_AND_EFFECTS,
             BundleKind::Fee | BundleKind::Nsm => DELTA_ONLY,
         }
@@ -117,16 +104,5 @@ impl BundleKind {
 
 /// The most entries a decodable map can have: at most one per bundle type, and only
 /// registered types decode.
-pub(super) const MAX_MAP_ENTRIES: u64 = registered_count();
-
-const fn registered_count() -> u64 {
-    let mut count = 0;
-    let mut index = 0;
-    while index < BundleKind::ALL.len() {
-        if BundleKind::ALL[index].is_registered() {
-            count += 1;
-        }
-        index += 1;
-    }
-    count
-}
+// `usize` to `u64` is lossless on every target Zakura builds for.
+pub(super) const MAX_MAP_ENTRIES: u64 = BundleKind::ALL.len() as u64;

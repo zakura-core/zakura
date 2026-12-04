@@ -1,5 +1,5 @@
-//! Post-quantum (PQ) transparent outputs and inputs, as the v7 PQ transparent bundle
-//! carries them.
+//! Post-quantum (PQ) transparent outputs and inputs, as the v7 transparent bundle
+//! carries them after its legacy ones.
 //!
 //! A PQ output is not a script: it is a value, a `(format, scheme)` header that selects
 //! a signature parameter set, and a 32-byte commitment to the script that may spend it.
@@ -100,7 +100,7 @@ pub struct PqLock {
     pub commitment: [u8; PQ_COMMITMENT_BYTES],
 }
 
-/// An output of the v7 PQ transparent bundle.
+/// A PQ output of the v7 transparent bundle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(
     any(test, feature = "proptest-impl"),
@@ -132,7 +132,7 @@ impl PqOutput {
     }
 }
 
-/// An input of the v7 PQ transparent bundle: the PQ coin it spends, its sequence number,
+/// A PQ input of the v7 transparent bundle: the PQ coin it spends, its sequence number,
 /// and the script arguments that its authorizing data carries.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(

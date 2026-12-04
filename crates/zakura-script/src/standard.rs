@@ -203,8 +203,8 @@ pub fn are_pq_inputs_standard(
     }
     #[cfg(not(feature = "pq"))]
     {
-        // Without the `pq` feature no chain activates the PQ bundle, so there is nothing
-        // to check a PQ input against.
+        // Without the `pq` feature no chain activates PQ inputs, so there is nothing to
+        // check a PQ input against.
         inputs.is_empty()
     }
 }

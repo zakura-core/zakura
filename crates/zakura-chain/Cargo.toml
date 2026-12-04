@@ -33,8 +33,8 @@ async-error = [
 # Experimental internal miner support
 internal-miner = ["equihash/solver"]
 
-# Decode the v7 post-quantum (PQ) transparent bundle (type 7). Without it, a transaction
-# that contains the bundle does not parse.
+# Decode post-quantum (PQ) inputs and outputs in the v7 transparent bundle. Without it, a
+# transaction that has any does not parse.
 pq = ["zcash_transparent/pq", "zcash_primitives/pq"]
 
 # Test-only features

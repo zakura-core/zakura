@@ -90,7 +90,8 @@ fn v7(
         v7_fields: Box::new(V7Fields {
             value_deltas,
             coinbase,
-            pq: None,
+            pq_inputs: Vec::new(),
+            pq_outputs: Vec::new(),
         }),
     }
 }

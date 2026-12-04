@@ -101,7 +101,7 @@ impl RemovedTransactionIds {
 /// Hold mempool verified and rejected mempool transactions.
 pub struct Storage {
     /// The chain this mempool belongs to. No standardness rule depends on it now that the
-    /// post-quantum bundle's activation is a consensus rule, but the pool keeps it for
+    /// activation of post-quantum inputs and outputs is a consensus rule, but the pool keeps it for
     /// network-specific policy.
     #[allow(dead_code)]
     network: zakura_chain::parameters::Network,

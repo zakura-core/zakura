@@ -29,12 +29,12 @@ use zcash_script::{
     Opcode,
 };
 
-/// Whether the v7 post-quantum (PQ) transparent bundle is active at this height.
+/// Whether v7 post-quantum (PQ) inputs and outputs are active at this height.
 ///
 /// This reads the network's configuration and the block height being validated, never the
 /// transaction's own bytes. Only Regtest can configure an activation height, and a binary
 /// built without the `pq` feature always says no.
-pub fn pq_bundle_active(network: &Network, height: Height) -> bool {
+pub fn pq_active(network: &Network, height: Height) -> bool {
     cfg!(feature = "pq")
         && network
             .pq_activation_height()
@@ -147,8 +147,11 @@ struct PqVerification {
     /// The transaction, as the library that defines the PQ spend rules reads it.
     data: zcash_primitives::transaction::TransactionData<zcash_primitives::transaction::Authorized>,
     /// The checks and digests every PQ input shares, done once for the transaction, so
-    /// each input's check takes time proportional to that input. A failure here, such
-    /// as a PQ delta that does not match the coins spent, fails every PQ input.
+    /// each input's check takes time proportional to that input. A failure here fails
+    /// every PQ input: previous outputs that do not number one per legacy input and one per
+    /// PQ input, or a transparent value pool delta that is not the value of every legacy
+    /// and PQ coin spent less every legacy and PQ output created. Consensus checks that
+    /// delta first, so this is a second line.
     prepared: Result<
         zcash_primitives::transaction::pq::PreparedPqInputs,
         zcash_primitives::transaction::pq::PqInputError,
@@ -240,8 +243,8 @@ impl<T: Deref<Target = zakura_chain::transaction::Transaction>> CachedFfiTransac
     /// `all_previous_outputs` in legacy input order, and `pq_previous_outputs`, the PQ
     /// coins the PQ inputs spend, in PQ input order. Both feed the transaction digest.
     ///
-    /// Whether the PQ bundle may appear at this height at all is a consensus rule on the
-    /// transaction, checked before this.
+    /// Whether PQ inputs and outputs may appear at this height at all is a consensus rule
+    /// on the transaction, checked before this.
     pub fn new_for_network(
         transaction: T,
         all_previous_outputs: Arc<Vec<transparent::Output>>,
@@ -301,8 +304,8 @@ impl<T: Deref<Target = zakura_chain::transaction::Transaction>> CachedFfiTransac
         self.transaction.pq_inputs()
     }
 
-    /// Verifies that the post-quantum (PQ) input at `pq_input_index` of the transaction's
-    /// PQ bundle correctly spends the PQ coin it refers to.
+    /// Verifies that the post-quantum (PQ) input at `pq_input_index` of the transaction
+    /// correctly spends the PQ coin it refers to.
     ///
     /// The checks are those of `zcash_primitives`, which defines the PQ spend rules: the
     /// input reveals the script its coin commits to, and that script succeeds against

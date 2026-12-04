@@ -26,7 +26,7 @@ pub use pq::{PqInput, PqLock, PqOutput, PqParameters, PQ_COMMITMENT_BYTES};
 pub use script::Script;
 pub use serialize::GENESIS_COINBASE_SCRIPT_SIG;
 pub use utxo::{
-    new_ordered_outputs, new_outputs, outputs_from_utxos, utxos_from_ordered_utxos,
+    created_utxo, new_ordered_outputs, new_outputs, outputs_from_utxos, utxos_from_ordered_utxos,
     CoinbaseSpendRestriction, OrderedUtxo, Utxo, PQ_COIN_LEGACY_SCRIPT,
 };
 

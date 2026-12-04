@@ -44,6 +44,9 @@ pub(crate) fn activation(bundle: BundleKind) -> Option<NetworkUpgrade> {
         // `check_v7_transaction_rules`, and its output rule to count a ZIP 233 amount as
         // an output, as `check::has_inputs_and_outputs` does.
         BundleKind::Nsm => None,
+        // No network upgrade activates the post-quantum transparent bundle yet, so every
+        // transaction that carries it is rejected.
+        BundleKind::PqTransparent => None,
     }
 }
 

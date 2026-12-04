@@ -172,7 +172,13 @@ fn format_upgrades(
             "move finalized transaction bodies into static files",
             Version::new(32, 0, 0),
         )),
-    ] as [Box<dyn DiskFormatUpgrade>; 15])
+        // Existing UTXO entries keep their encoding. Post-quantum coins get an encoding of
+        // their own, which no earlier entry can have, so nothing needs rewriting.
+        Box::new(no_migration::NoMigration::new(
+            "record post-quantum coins in the UTXO set",
+            Version::new(32, 1, 0),
+        )),
+    ] as [Box<dyn DiskFormatUpgrade>; 16])
         .into_iter()
         .filter(move |upgrade| upgrade.version() > min_version())
 }
@@ -1168,7 +1174,7 @@ fn vct_format_changes_include_root_auth_metadata_updates() {
 
     let upgrades: Vec<_> = format_upgrades(Some(Version::new(27, 3, 0))).collect();
 
-    assert_eq!(upgrades.len(), 11);
+    assert_eq!(upgrades.len(), 12);
     assert_eq!(upgrades[0].version(), Version::new(28, 0, 0));
     assert_eq!(upgrades[1].version(), Version::new(28, 0, 1));
     assert_eq!(upgrades[2].version(), Version::new(28, 0, 2));
@@ -1184,6 +1190,8 @@ fn vct_format_changes_include_root_auth_metadata_updates() {
     assert_eq!(upgrades[10].version(), Version::new(32, 0, 0));
     assert!(upgrades[10].is_reusable_major_upgrade());
     assert!(!upgrades[10].needs_migration());
+    assert_eq!(upgrades[11].version(), Version::new(32, 1, 0));
+    assert!(!upgrades[11].needs_migration());
     assert!(
         !upgrades[3].needs_migration(),
         "the header-chain column families are created on open without rebasing authenticated roots"

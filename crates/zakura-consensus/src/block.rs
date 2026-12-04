@@ -713,8 +713,7 @@ where
                 let external_inputs: Arc<[transparent::OutPoint]> = block
                     .view()
                     .transactions()
-                    .flat_map(|transaction| transaction.inputs())
-                    .filter_map(transparent::Input::outpoint)
+                    .flat_map(|transaction| transaction.spent_outpoints().collect::<Vec<_>>())
                     .filter(|outpoint| !known_utxos.contains_key(outpoint))
                     .collect();
                 let parent = block.header().previous_block_hash;

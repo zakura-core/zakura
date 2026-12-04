@@ -283,6 +283,26 @@ pub fn new_ordered_outputs_with_height(
     new_ordered_outputs
 }
 
+/// Returns the coin that `transaction` creates at output index `index`: a legacy output,
+/// or past the legacy outputs, a PQ output, numbered as [`new_transaction_ordered_outputs`]
+/// numbers them. Returns `None` if the transaction has no such output.
+pub fn created_utxo(
+    transaction: &Transaction,
+    index: u32,
+    height: block::Height,
+    tx_index_in_block: usize,
+) -> Option<OrderedUtxo> {
+    let index = usize::try_from(index).ok()?;
+    let tx_out_count = transaction.outputs().len();
+    match transaction.outputs().get(index) {
+        Some(output) => Some(OrderedUtxo::new(output.clone(), height, tx_index_in_block)),
+        None => transaction
+            .pq_outputs()
+            .get(index - tx_out_count)
+            .map(|output| OrderedUtxo::new_pq(*output, height, tx_index_in_block)),
+    }
+}
+
 /// Compute an index of newly created [`OrderedUtxo`]s, given a transaction,
 /// its precomputed transaction hash, the transaction's index in its block,
 /// and the block's height.

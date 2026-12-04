@@ -912,6 +912,25 @@ impl FromDisk for StoredCoin {
     }
 }
 
+impl IntoDisk for transparent::PqLock {
+    type Bytes = [u8; transparent::PQ_LOOKUP_KEY_BYTES];
+
+    fn as_bytes(&self) -> Self::Bytes {
+        self.lookup_key()
+    }
+}
+
+impl FromDisk for transparent::PqLock {
+    fn from_bytes(disk_bytes: impl AsRef<[u8]>) -> Self {
+        let key = disk_bytes
+            .as_ref()
+            .try_into()
+            .expect("stored PQ lookup keys are 34 bytes");
+        transparent::PqLock::from_lookup_key(key)
+            .expect("stored PQ lookup keys have a defined format and scheme")
+    }
+}
+
 impl IntoDisk for AddressUnspentOutput {
     type Bytes = [u8; OUTPUT_LOCATION_DISK_BYTES + OUTPUT_LOCATION_DISK_BYTES];
 

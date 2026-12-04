@@ -176,8 +176,12 @@ fn format_upgrades(
         // post-quantum coins get an encoding of their own that no earlier entry can have,
         // so nothing needs rewriting. Format 32 binaries can't read a post-quantum coin, so
         // this is a major version, which keeps them from opening the database.
+        //
+        // The post-quantum key balance column family starts empty. The post-quantum key
+        // locations go in the transparent address location column families. No released
+        // database holds a post-quantum coin, so neither needs a backfill.
         Box::new(no_migration::NoMigration::new(
-            "record post-quantum coins in the UTXO set",
+            "record post-quantum coins in the UTXO set, and index them by key",
             Version::new(33, 0, 0),
         )),
     ] as [Box<dyn DiskFormatUpgrade>; 16])

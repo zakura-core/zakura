@@ -32,7 +32,9 @@ use crate::{
         check,
         finalized_state::{
             disk_format::upgrade::DbFormatChange,
-            zakura_db::transparent::{BALANCE_BY_TRANSPARENT_ADDR, TX_LOC_BY_SPENT_OUT_LOC},
+            zakura_db::transparent::{
+                BALANCE_BY_PQ_KEY, BALANCE_BY_TRANSPARENT_ADDR, TX_LOC_BY_SPENT_OUT_LOC,
+            },
             CheckpointVerifiedBlock, FinalizedState, ZakuraDb, PRUNING_METADATA,
             STATE_COLUMN_FAMILIES_IN_CODE,
         },
@@ -44,12 +46,14 @@ use crate::{
 
 use super::rollback::{child_block, coinbase_tx, ironwood_v6_tx, spend_tx};
 
-/// Column families that only hold transparent address or spender indexes.
-const TRANSPARENT_INDEX_COLUMN_FAMILIES: [&str; 4] = [
+/// Column families that only hold transparent address, spender or PQ key indexes. The PQ key
+/// locations share the address location column families.
+const TRANSPARENT_INDEX_COLUMN_FAMILIES: [&str; 5] = [
     BALANCE_BY_TRANSPARENT_ADDR,
     "tx_loc_by_transparent_addr_loc",
     "utxo_loc_by_transparent_addr_loc",
     TX_LOC_BY_SPENT_OUT_LOC,
+    BALANCE_BY_PQ_KEY,
 ];
 
 /// How a test node is configured.

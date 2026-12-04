@@ -51,6 +51,9 @@ use super::super::TypedColumnFamily;
 mod contention;
 #[cfg(test)]
 mod pq_coins;
+pub(crate) mod pq_index;
+
+pub use pq_index::BALANCE_BY_PQ_KEY;
 
 /// The name of the transaction hash by spent outpoints column family.
 pub const TX_LOC_BY_SPENT_OUT_LOC: &str = "tx_loc_by_spent_out_loc";

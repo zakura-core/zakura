@@ -337,6 +337,7 @@ impl<F: SocketFactory> EndpointTask<F> {
                 handshake: handshake_tx,
                 limits,
                 slot,
+                max_burst_datagrams: self.shared.max_burst_datagrams.clone(),
             }),
         );
         Connecting {
@@ -686,6 +687,11 @@ impl<F: SocketFactory> EndpointTask<F> {
 
     fn flush_counters(&mut self) {
         let counters = std::mem::take(&mut self.counters);
+        // A gauge: the most datagrams one connection handed the socket in
+        // one transmit pass since the endpoint started. Counts fit in f64.
+        #[allow(clippy::cast_precision_loss)]
+        let max_burst = self.shared.max_burst_datagrams.load(Ordering::Relaxed) as f64;
+        metrics::gauge!("zakura.quic.socket.max_burst_datagrams").set(max_burst);
         metrics::counter!("zakura.quic.socket.recv_calls").increment(counters.calls);
         metrics::counter!("zakura.quic.socket.datagrams_received").increment(counters.datagrams);
         metrics::counter!("zakura.quic.endpoint.queue_drops").increment(counters.queue_drops);
@@ -761,6 +767,7 @@ mod tests {
             network: watch::Sender::new(0),
             network_changes: counter::AtomicU64::new(0),
             inputs: crate::EndpointInputs::default(),
+            max_burst_datagrams: Arc::default(),
         });
         let addr: SocketAddr = "10.0.0.1:4000".parse().unwrap();
         let slot = Arc::new(SocketSlot {

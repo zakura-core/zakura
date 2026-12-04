@@ -309,10 +309,10 @@ impl Gso {
     /// through the same `send`, so it keeps its source address and
     /// don't-fragment option.
     ///
-    /// A retried datagram the socket can't take now is dropped, as the
-    /// whole batch was before, and QUIC retransmits it. Only a retry that
-    /// sent nothing returns `WouldBlock`, so the caller keeps the transmit
-    /// (SOCK-6).
+    /// A retry the socket refuses returns `WouldBlock`, so the caller keeps
+    /// the transmit (SOCK-6). Once some datagrams left, the error carries a
+    /// [`PartialSend`] that says how many bytes did, so the caller keeps
+    /// only the rest.
     #[cfg(any(target_os = "linux", all(test, unix)))]
     fn send(
         &self,
@@ -343,7 +343,7 @@ impl Gso {
         if streak >= GSO_EIO_LIMIT && self.enabled.swap(false, Ordering::Relaxed) {
             tracing::info!(target: "zakura_quic", %error, streak, "disabling GSO after repeated EIO");
         }
-        let mut sent = 0;
+        let mut sent_bytes = 0;
         for datagram in contents.chunks(segment) {
             let single = Transmit {
                 destination: transmit.destination,
@@ -353,13 +353,15 @@ impl Gso {
                 src_ip: transmit.src_ip,
             };
             match send(&single, datagram) {
-                Ok(()) => sent += 1,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock && sent == 0 => {
+                Ok(()) => sent_bytes += datagram.len(),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock && sent_bytes == 0 => {
                     return Err(error);
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    metrics::counter!("zakura.quic.socket.send_dropped").increment(1);
-                    return Ok(());
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        PartialSend { sent_bytes },
+                    ));
                 }
                 Err(error) => return Err(error),
             }
@@ -367,6 +369,36 @@ impl Gso {
         Ok(())
     }
 }
+
+/// The bytes of a transmit the socket took before it refused the rest with
+/// `WouldBlock`. Whole datagrams always: `sent_bytes` ends on a segment
+/// boundary.
+#[derive(Debug)]
+pub(crate) struct PartialSend {
+    pub(crate) sent_bytes: usize,
+}
+
+impl PartialSend {
+    /// The bytes a `WouldBlock` from [`UdpIo::try_send`] says left anyway.
+    pub(crate) fn sent_bytes(error: &io::Error) -> usize {
+        error
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<Self>())
+            .map_or(0, |partial| partial.sent_bytes)
+    }
+}
+
+impl std::fmt::Display for PartialSend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the socket took {} bytes, then would block",
+            self.sent_bytes
+        )
+    }
+}
+
+impl std::error::Error for PartialSend {}
 
 /// Whether `error` is `EIO`, the error a device gives for a segmented send it
 /// can't handle.
@@ -1233,14 +1265,16 @@ mod tests {
         assert!(gso.enabled());
     }
 
-    /// SOCK-6: a retry the socket refuses before any datagram left returns
-    /// `WouldBlock`, so the connection keeps the transmit. Once some left,
-    /// the rest are dropped as loss instead of sent twice.
+    /// SOCK-6: a retry the socket refuses returns
+    /// `WouldBlock`, so the connection keeps the transmit. Once some
+    /// datagrams left, the error says how many bytes did, so the connection
+    /// keeps the rest instead of dropping it.
     #[test]
-    fn a_blocked_retry_keeps_the_transmit_only_if_nothing_left() {
+    fn a_blocked_retry_reports_what_left() {
         let gso = Gso::new(true);
         let (transmit, contents) = batch();
-        for (accepted, expected) in [(0, Some(io::ErrorKind::WouldBlock)), (2, None)] {
+        let segment = transmit.segment_size.unwrap();
+        for accepted in [0, 2] {
             let mut sent = 0;
             let result = gso.send(&transmit, &contents, |transmit, _| {
                 if transmit.segment_size.is_some() {
@@ -1252,7 +1286,9 @@ mod tests {
                 sent += 1;
                 Ok(())
             });
-            assert_eq!(result.err().map(|error| error.kind()), expected);
+            let error = result.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+            assert_eq!(PartialSend::sent_bytes(&error), accepted * segment);
             assert_eq!(sent, accepted);
         }
     }

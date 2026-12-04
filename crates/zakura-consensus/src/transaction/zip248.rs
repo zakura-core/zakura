@@ -115,10 +115,7 @@ fn bundles_are_active(
 /// A Sapling, Orchard, or Ironwood delta is its bundle's value balance, so decoding
 /// already rejects one without its bundle.
 fn deltas_have_bundles(tx: &Transaction, deltas: &ValueDeltas) -> Result<(), TransactionError> {
-    if !deltas.transparent.is_zero()
-        && !tx.has_transparent_inputs()
-        && !tx.has_transparent_outputs()
-    {
+    if !deltas.transparent.is_zero() && tx.inputs().is_empty() && tx.outputs().is_empty() {
         return Err(TransactionError::V7DeltaWithoutBundle(
             BundleKind::Transparent,
         ));
@@ -225,5 +222,57 @@ fn transparent_delta_matches_spent_outputs(
         Ok(())
     } else {
         Err(TransactionError::V7TransparentDeltaMismatch)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zakura_chain::{
+        block::Height,
+        transaction::{
+            v7::{PqBundle, V7Fields},
+            LockTime,
+        },
+    };
+
+    #[test]
+    fn pq_outputs_cannot_back_a_legacy_delta() {
+        let pq_output = transparent::PqOutput {
+            value: 1u64.try_into().unwrap(),
+            lock: transparent::PqLock {
+                parameters: transparent::PqParameters::Bonsai,
+                commitment: [0; 32],
+            },
+        };
+        let deltas = ValueDeltas {
+            transparent: 1i64.try_into().unwrap(),
+            ..ValueDeltas::default()
+        };
+        let tx = Transaction::V7 {
+            network_upgrade: NetworkUpgrade::Nu7_1,
+            lock_time: LockTime::unlocked(),
+            expiry_height: Height(0),
+            inputs: vec![],
+            outputs: vec![],
+            sapling_shielded_data: None,
+            orchard_shielded_data: None,
+            ironwood_shielded_data: None,
+            v7_fields: Box::new(V7Fields {
+                value_deltas: deltas,
+                pq: Some(PqBundle {
+                    outputs: vec![pq_output],
+                    value_balance: (-1i64).try_into().unwrap(),
+                    ..PqBundle::default()
+                }),
+                ..V7Fields::default()
+            }),
+        };
+        assert_eq!(
+            deltas_have_bundles(&tx, &deltas),
+            Err(TransactionError::V7DeltaWithoutBundle(
+                BundleKind::Transparent
+            ))
+        );
     }
 }

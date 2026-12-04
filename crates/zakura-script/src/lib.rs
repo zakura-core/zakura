@@ -91,11 +91,10 @@ impl Error {
     ///
     /// Returns false for transaction preparation failures that prevent verification.
     pub fn is_script_failure(&self) -> bool {
-        match self {
-            Error::ScriptInvalid | Error::Interpreter { .. } => true,
-            Error::Pq(_) => true,
-            _ => false,
-        }
+        matches!(
+            self,
+            Error::ScriptInvalid | Error::Interpreter { .. } | Error::Pq(_)
+        )
     }
 }
 

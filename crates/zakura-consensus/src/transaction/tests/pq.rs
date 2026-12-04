@@ -243,6 +243,7 @@ async fn verify_block_with(
     coins: HashMap<OutPoint, Utxo>,
     network: &Network,
     height: Height,
+    time: DateTime<Utc>,
 ) -> Result<Response, TransactionError> {
     let state = service_fn(move |request| {
         let zakura_state::Request::AwaitUtxo(outpoint) = request else {
@@ -267,7 +268,7 @@ async fn verify_block_with(
             known_outpoint_hashes: Arc::default(),
             parent_utxos: Arc::new(HashMap::new()),
             height,
-            time: DateTime::<Utc>::MAX_UTC,
+            time,
         })
         .await
 }
@@ -277,7 +278,7 @@ async fn verify_block(
     network: &Network,
     height: Height,
 ) -> Result<Response, TransactionError> {
-    verify_block_with(spend, spend.coins(), network, height).await
+    verify_block_with(spend, spend.coins(), network, height, DateTime::<Utc>::MAX_UTC).await
 }
 
 #[tokio::test]
@@ -358,7 +359,8 @@ async fn coins_are_spent_only_by_inputs_of_their_kind() {
             &spend,
             legacy_coin_for_pq_input,
             &network(Some(ACTIVATION)),
-            ACTIVATION
+            ACTIVATION,
+            DateTime::<Utc>::MAX_UTC,
         )
         .await,
         Err(TransactionError::PqInputSpendsLegacyCoin { pq_input_index: 0 }),
@@ -374,7 +376,8 @@ async fn coins_are_spent_only_by_inputs_of_their_kind() {
             &spend,
             pq_coin_for_legacy_input,
             &network(Some(ACTIVATION)),
-            ACTIVATION
+            ACTIVATION,
+            DateTime::<Utc>::MAX_UTC,
         )
         .await,
         Err(TransactionError::LegacyInputSpendsPqCoin { input_index: 0 }),
@@ -398,6 +401,81 @@ async fn the_pq_delta_must_match_the_spent_pq_coins() {
         verify_block(&spend, &network(Some(ACTIVATION)), ACTIVATION).await,
         Err(TransactionError::V7PqTransparentDeltaMismatch),
     );
+}
+
+/// A spend whose legacy input is final, so only the PQ input's sequence number can turn the
+/// lock time on, signed after its sequence numbers and lock time are set.
+fn locked_spend(pq_sequence: u32, lock_time: LockTime) -> Spend {
+    let mut spend = Spend::unsigned();
+    let Transaction::V7 {
+        inputs,
+        lock_time: spend_lock_time,
+        ..
+    } = &mut spend.transaction
+    else {
+        unreachable!("the fixtures are v7")
+    };
+    inputs[0].set_sequence(u32::MAX);
+    *spend_lock_time = lock_time;
+    spend.pq_bundle_mut().inputs[0].sequence = pq_sequence;
+    let signature = spend.signature(&KEY, context());
+    spend.install(&signature);
+    spend
+}
+
+#[test]
+fn a_pq_input_sequence_number_turns_the_lock_time_on() {
+    let lock_time = LockTime::Height(ACTIVATION);
+    assert_eq!(locked_spend(0, lock_time).transaction.lock_time(), Some(lock_time));
+    assert_eq!(locked_spend(u32::MAX, lock_time).transaction.lock_time(), None);
+}
+
+#[tokio::test]
+async fn a_pq_input_enforces_a_lock_height() {
+    let _init_guard = zakura_test::init();
+    let network = network(Some(ACTIVATION));
+    let locked = locked_spend(0, LockTime::Height(ACTIVATION));
+    assert_eq!(
+        verify_block(&locked, &network, ACTIVATION).await,
+        Err(TransactionError::LockedUntilAfterBlockHeight(ACTIVATION)),
+    );
+    verify_block(&locked, &network, ACTIVATION.next().unwrap())
+        .await
+        .expect("the lock height has passed");
+
+    // Every input is final, so the lock time does not apply.
+    let unlocked = locked_spend(u32::MAX, LockTime::Height(ACTIVATION));
+    verify_block(&unlocked, &network, ACTIVATION)
+        .await
+        .expect("final sequence numbers disable the lock time");
+}
+
+#[tokio::test]
+async fn a_pq_input_enforces_a_lock_time() {
+    let _init_guard = zakura_test::init();
+    let network = network(Some(ACTIVATION));
+    let unlock_time = DateTime::from_timestamp(LockTime::MIN_TIMESTAMP + 1_000, 0).unwrap();
+    let verify_at = |spend: Spend, time: DateTime<Utc>| {
+        let network = network.clone();
+        async move {
+            verify_block_with(&spend, spend.coins(), &network, ACTIVATION, time).await
+        }
+    };
+
+    let locked = locked_spend(0, LockTime::Time(unlock_time));
+    assert_eq!(
+        verify_at(locked.clone(), unlock_time).await,
+        Err(TransactionError::LockedUntilAfterBlockTime(unlock_time)),
+    );
+    verify_at(locked, unlock_time + chrono::Duration::seconds(1))
+        .await
+        .expect("the lock time has passed");
+
+    // Every input is final, so the lock time does not apply.
+    let unlocked = locked_spend(u32::MAX, LockTime::Time(unlock_time));
+    verify_at(unlocked, unlock_time)
+        .await
+        .expect("final sequence numbers disable the lock time");
 }
 
 #[test]

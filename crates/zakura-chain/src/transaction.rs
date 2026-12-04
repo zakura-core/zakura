@@ -723,10 +723,15 @@ impl Transaction {
         // transparent input sequence number that is not `u32::MAX`.
         //
         // https://developer.bitcoin.org/devguide/transactions.html#non-standard-transactions
+        //
+        // The inputs of a v7 post-quantum (PQ) transparent bundle carry sequence numbers too,
+        // and any one of them that is not `u32::MAX` turns the lock time on, as a legacy
+        // input's does.
         let has_sequence_number_enabling_lock_time = self
             .inputs()
             .iter()
             .map(transparent::Input::sequence)
+            .chain(self.pq_inputs().iter().map(|input| input.sequence))
             .any(|sequence_number| sequence_number != u32::MAX);
 
         if has_sequence_number_enabling_lock_time {
@@ -759,7 +764,7 @@ impl Transaction {
 
     /// Returns `true` if this transaction's `lock_time` is a [`LockTime::Time`].
     /// Returns `false` if it is a [`LockTime::Height`] (locked or unlocked), is unlocked,
-    /// or if the transparent input sequence numbers have disabled lock times.
+    /// or if the input sequence numbers (legacy and PQ) have disabled lock times.
     pub fn lock_time_is_time(&self) -> bool {
         if let Some(lock_time) = self.lock_time() {
             return lock_time.is_time();

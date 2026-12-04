@@ -121,6 +121,15 @@ Reed–Solomon decode. Holders push about a quarter fewer bytes. In exchange,
 one withholding or late holder stalls its stripe at every node it serves until
 that node pulls the missing part or a parity part.
 
+The experimental `network.zakura.bpv1.holder_policy` setting defaults to
+`legacy`, the median seed-arrival rule. The `spread` policy admits near,
+low-loss neighbours first, one per pushed part. It gives each holder at most
+its even share of a stripe's pushed parts, one at 2 MB over 79 neighbours, and
+prices each holder's fanout with its path loss at no more than 80 MB/s. It
+deals the pushed parts slot by slot across the stripes and starts the seeds of
+the longest links first. B5 found that a holder with three pushed parts of a
+2 MB block delivered its third part about 60 ms after its first.
+
 The experimental `network.zakura.bpv1.nearby_backup_pull_rtt_ms` setting
 defaults to 0, which turns it off. A peer whose RTT is at most this, at most
 50 ms, is nearby. When set, the `Have` initial group takes the nearby peers

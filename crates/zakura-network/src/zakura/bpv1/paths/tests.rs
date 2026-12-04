@@ -2,7 +2,7 @@ use proptest::prelude::*;
 
 use super::{
     super::test_support::node_id, Duration, Instant, PathEstimate, PeerPaths, RateSample,
-    DEFAULT_UNMEASURED_RATE_BPS,
+    DEFAULT_UNMEASURED_RATE_BPS, HOLDER_EGRESS_BYTES_PER_SEC,
 };
 
 const NANOS_PER_SECOND: u128 = 1_000_000_000;
@@ -149,6 +149,72 @@ proptest! {
         for peer in (0..100u8).map(node_id) {
             prop_assert_eq!(batched.get(&peer), one_by_one.get(&peer));
             prop_assert_eq!(batched.pull_bdp(&peer), one_by_one.pull_bdp(&peer));
+        }
+    }
+}
+
+#[test]
+fn spread_top_up_prefers_healthy_distant_peers_over_lossy_near_peers() {
+    let nodes = [node_id(2), node_id(3), node_id(4), node_id(5)];
+    let mut paths = PeerPaths::new();
+    for (peer, rtt_ms, loss_ppm) in [
+        (nodes[0], 8, 0),
+        (nodes[1], 9, 10_000),
+        (nodes[2], 5, 200_000),
+        (nodes[3], 90, 0),
+    ] {
+        paths.observe(
+            peer,
+            PathEstimate {
+                min_rtt: Some(Duration::from_millis(rtt_ms)),
+                rate_out: Some(1_000_000),
+                loss_ppm: Some(loss_ppm),
+                ..PathEstimate::default()
+            },
+        );
+    }
+    assert_eq!(paths.spread_seed_peers(&nodes, 64_000, 1), nodes[..2]);
+    assert_eq!(
+        paths.spread_seed_peers(&nodes, 64_000, 3),
+        [nodes[0], nodes[1], nodes[3]]
+    );
+    assert_eq!(
+        paths.spread_seed_peers(&nodes, 64_000, 4),
+        [nodes[0], nodes[1], nodes[3], nodes[2]]
+    );
+}
+
+proptest! {
+    #[test]
+    fn measured_loss_cannot_make_holder_egress_faster(
+        rtt_ms in 0..=1_000u64,
+        rate in 1_000..=1_000_000_000u64,
+        loss in 0..=1_000_000u32,
+        seeded in 0..=1_000_000u64,
+        pushed in 1..=1_000_000u64,
+        recipients in 1..=100u64,
+    ) {
+        let holder = node_id(1);
+        let mut paths = PeerPaths::new();
+        paths.observe(holder, PathEstimate {
+            min_rtt: Some(Duration::from_millis(rtt_ms)),
+            rate_in: Some(rate),
+            rate_out: Some(rate),
+            loss_ppm: Some(loss),
+        });
+        let penalized = paths.push_arrival_with_loss(&holder, seeded, pushed, recipients, None);
+        let unpenalized = paths.push_arrival(&holder, seeded, pushed * recipients);
+        prop_assert!(penalized >= unpenalized);
+        if loss == 0 {
+            prop_assert_eq!(penalized, unpenalized);
+        }
+        // An egress cap only ever slows the holder's estimated push.
+        let capped = paths.push_arrival_with_loss(
+            &holder, seeded, pushed, recipients, Some(HOLDER_EGRESS_BYTES_PER_SEC),
+        );
+        prop_assert!(capped >= penalized);
+        if rate <= HOLDER_EGRESS_BYTES_PER_SEC {
+            prop_assert_eq!(capped, penalized);
         }
     }
 }

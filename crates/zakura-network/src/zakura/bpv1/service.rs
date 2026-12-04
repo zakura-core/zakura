@@ -1311,6 +1311,7 @@ impl Bpv1Service {
             proposer: Mutex::new(ProposerState::new(ProposerConfig {
                 direct_copies: config.proposer_direct_copies,
                 source_first_push: config.proposer_source_first_push,
+                holder_policy: config.holder_policy,
                 ..ProposerConfig::new(chain_id, local_node)
             })),
             sessions: Mutex::new(HashMap::new()),

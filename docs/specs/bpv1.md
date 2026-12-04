@@ -1548,6 +1548,14 @@ restore a margin of `floor(δ / cap)` holders, but a node's first `k` of
 `k + δ` pushed parts are all source parts with probability only
 `1 / C(k + δ, δ)`, which is `1 / (k + 1)` for `δ = 1`. The policy therefore pushes no parity.
 
+A proposer MAY also choose holders under an experimental holder policy. The
+`holder_policy = "spread"` setting admits near, low-loss neighbours first, as
+many as there are pushed parts. It prices each holder's fanout to every
+expected recipient with the locally observed path loss, at no more than a
+fixed aggregate egress rate. It deals the pushed parts slot by slot across the
+stripes and queues the seeds of the longest links first. The cap and deal-2
+stay as above, so bpv1-67 holds and nodes interoperate.
+
 A direct copy carries the push flag only, so it never starts a second holder
 push. A direct copy can cross the holder push of the same part; the receiver
 drops the second copy as surplus.

@@ -121,6 +121,21 @@ impl HavePacing {
     }
 }
 
+/// How the proposer chooses and ranks holders for a solved block.
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HolderPolicy {
+    /// Admit holders by the median seed-arrival rule.
+    #[default]
+    Legacy,
+    /// Admit near, low-loss holders first, one per pushed part, and give
+    /// each holder at most its even share of a stripe's pushed parts. Each
+    /// holder's fanout is priced with its path loss at no more than
+    /// [`super::paths::HOLDER_EGRESS_BYTES_PER_SEC`], so a holder's push
+    /// drains in about one part's fanout time, not two or three.
+    Spread,
+}
+
 /// Operator configuration for `[network.zakura.bpv1]`.
 ///
 /// On by default (`enabled = true`). When disabled, BPv1 advertises no
@@ -148,6 +163,17 @@ pub struct ZakuraBpv1Config {
     /// by default any `floor((n - k) / cap)` holders can withhold. Only the
     /// proposer reads this setting, so nodes with either value interoperate.
     pub proposer_source_first_push: bool,
+    /// Experimental: how the proposer chooses holders for pushed parts.
+    /// Default: `legacy`.
+    ///
+    /// `spread` admits near, low-loss neighbours first, one per pushed part,
+    /// and gives each holder at most its even share of a stripe's pushed
+    /// parts: one at 2 MB and 8 MB over 79 neighbours. It prices each
+    /// holder's fanout with its path loss at no more than 80 MB/s, deals the
+    /// pushed parts slot by slot across the stripes, and queues the seeds of
+    /// the longest links first. Only the proposer reads this setting, so
+    /// nodes with either value interoperate.
+    pub holder_policy: HolderPolicy,
     /// Experimental nearby-peer straggler rescue, in milliseconds. Default:
     /// 0, which turns it off. Must be at most 50.
     ///
@@ -192,6 +218,7 @@ impl Default for ZakuraBpv1Config {
             enabled: true,
             proposer_direct_copies: false,
             proposer_source_first_push: false,
+            holder_policy: HolderPolicy::Legacy,
             nearby_backup_pull_rtt_ms: 0,
             pipeline_pulls: false,
             max_sessions: DEFAULT_MAX_BPV1_SESSIONS,

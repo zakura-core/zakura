@@ -25,7 +25,8 @@ use super::{
         check_block_commitments, commit_hash, commitment_script, decode_coinbase,
         extract_single_commitment, CoinbaseBinding, CommitmentFields, COMMITMENT_SCRIPT_LEN,
     },
-    paths::PeerPaths,
+    config::HolderPolicy,
+    paths::{PeerPaths, HOLDER_EGRESS_BYTES_PER_SEC},
     profile::{Coding, W2_PROFILE_ID},
     tree::VerifiedPart,
 };
@@ -49,6 +50,8 @@ pub struct ProposerConfig {
     /// Push only the source parts in deal-1, and seed each stripe's parity
     /// to one neighbour with the push flag only ([`seed_plan`]).
     pub source_first_push: bool,
+    /// How the proposer chooses holders for pushed parts.
+    pub holder_policy: HolderPolicy,
 }
 
 impl ProposerConfig {
@@ -59,6 +62,7 @@ impl ProposerConfig {
             local_node,
             direct_copies: false,
             source_first_push: false,
+            holder_policy: HolderPolicy::Legacy,
         }
     }
 }
@@ -460,13 +464,14 @@ impl ProposerState {
                     proposer_node: self.config.local_node,
                 });
 
-                let plan = seed_plan(
+                let plan = seed_plan_with_holders(
                     &coding,
                     self.config.local_node,
                     &peers,
                     &paths,
                     self.config.direct_copies,
                     self.config.source_first_push,
+                    self.config.holder_policy,
                 );
                 step.events.push(ProposerEvent::Solved { block_id });
                 for holder in &plan.holders {
@@ -489,8 +494,18 @@ impl ProposerState {
                 });
                 // 2. Each neighbour's seeds and direct copies; its session
                 //    releases the copies once its data writer is idle.
-                step.outputs
-                    .extend(queue_seeds(block_id, &coding, &plan, &parts));
+                let mut seeds = queue_seeds(block_id, &coding, &plan, &parts);
+                if self.config.holder_policy == HolderPolicy::Spread {
+                    // The longest proposer-to-holder links start first.
+                    seeds.sort_by_key(|output| match output {
+                        ProposerOutput::QueueSeeds { peer, .. } => (
+                            Reverse(paths.get(peer).and_then(|path| path.min_rtt)),
+                            *peer.as_bytes(),
+                        ),
+                        _ => (Reverse(None), [0; 32]),
+                    });
+                }
+                step.outputs.extend(seeds);
             }
         }
         step
@@ -788,6 +803,31 @@ pub fn seed_plan(
     direct_copies: bool,
     source_first_push: bool,
 ) -> SeedPlan {
+    seed_plan_with_holders(
+        coding,
+        local,
+        peers,
+        paths,
+        direct_copies,
+        source_first_push,
+        HolderPolicy::Legacy,
+    )
+}
+
+/// [`seed_plan`] under a holder policy. [`HolderPolicy::Spread`] admits
+/// near, healthy holders first, one per pushed part, prices each holder's
+/// fanout and path loss, deals the pushed parts slot by slot across the
+/// stripes, and caps each holder at its even share of a stripe's pushed
+/// parts.
+pub(super) fn seed_plan_with_holders(
+    coding: &Coding,
+    local: NodeId,
+    peers: &[NodeId],
+    paths: &PeerPaths,
+    direct_copies: bool,
+    source_first_push: bool,
+    holder_policy: HolderPolicy,
+) -> SeedPlan {
     let mut unique: Vec<NodeId> = Vec::with_capacity(peers.len());
     for &peer in peers {
         if peer != local && !unique.contains(&peer) {
@@ -807,7 +847,44 @@ pub fn seed_plan(
         .sum();
     // Widening usize to u64 is lossless on supported targets.
     let share_bytes = body_bytes.div_ceil(unique.len() as u64);
-    let eligible = paths.eligible_seed_peers(&unique, share_bytes);
+    let n = coding.n;
+    let k = coding.k;
+    let parity = n - k;
+    let stripe_of = |index: u32| coding.split_index(index).map_or(0, |(s, _)| s);
+    let slot_of = |index: u32| coding.split_index(index).map_or(0, |(_, slot)| slot);
+    // deal-1's pushed set. With `source_first_push` it is the source parts,
+    // and the parity goes out after them, unpushed.
+    let (mut to_push, unpushed): (Vec<u32>, Vec<u32>) = parts
+        .iter()
+        .partition(|&&index| !source_first_push || slot_of(index) < k);
+    let mut push_in: HashMap<u32, u32> = HashMap::new();
+    for &index in &to_push {
+        *push_in.entry(stripe_of(index)).or_insert(0) += 1;
+    }
+    let pushed_per_stripe = push_in.values().copied().max().unwrap_or(0);
+    let spread = holder_policy == HolderPolicy::Spread;
+    // Widening usize to u64 is lossless on supported targets.
+    let recipients = unique.len().saturating_sub(1) as u64;
+    let push_arrival = |peer: &NodeId, seed_bytes, pushed_bytes| match holder_policy {
+        HolderPolicy::Spread => paths.push_arrival_with_loss(
+            peer,
+            seed_bytes,
+            pushed_bytes,
+            recipients,
+            Some(HOLDER_EGRESS_BYTES_PER_SEC),
+        ),
+        HolderPolicy::Legacy => paths.push_arrival(peer, seed_bytes, pushed_bytes),
+    };
+    let eligible = if spread {
+        // One holder per pushed part, so no holder pushes two parts, and
+        // enough that each stripe's pushed parts fit the parity.
+        let target = to_push
+            .len()
+            .max(pushed_per_stripe.div_ceil(parity.max(1)) as usize);
+        paths.spread_seed_peers(&unique, share_bytes, target)
+    } else {
+        paths.eligible_seed_peers(&unique, share_bytes)
+    };
     let mut shares: Vec<Share> = eligible
         .iter()
         .map(|&peer| Share {
@@ -820,9 +897,6 @@ pub fn seed_plan(
         })
         .collect();
     let mut plan = SeedPlan::default();
-    let n = coding.n;
-    let k = coding.k;
-    let stripe_of = |index: u32| coding.split_index(index).map_or(0, |(s, _)| s);
     let bytes_of = |index: u32| u64::from(coding.wire_len(index).unwrap_or(0));
     let seed_arrival =
         |share: &Share, index: u32| paths.seed_time(&share.peer, share.bytes + bytes_of(index));
@@ -840,13 +914,10 @@ pub fn seed_plan(
     // each part of the pushed set, each holder within its even share of a
     // stripe. With `source_first_push` the pushed set is the source parts,
     // and the parity goes out after them, unpushed.
-    let parity = n - k;
-    let (to_push, unpushed): (Vec<u32>, Vec<u32>) = parts.iter().partition(|&&index| {
-        !source_first_push || coding.split_index(index).is_some_and(|(_, slot)| slot < k)
-    });
-    let mut push_in: HashMap<u32, u32> = HashMap::new();
-    for &index in &to_push {
-        *push_in.entry(stripe_of(index)).or_insert(0) += 1;
+    if spread {
+        // Slot by slot across the stripes, so every stripe's early slots go
+        // to the holders whose pushes finish first.
+        to_push.sort_by_key(|&index| (slot_of(index), stripe_of(index)));
     }
     // Past u32::MAX neighbours the share is one part either way.
     let eligible_count = u32::try_from(shares.len()).unwrap_or(u32::MAX);
@@ -870,7 +941,7 @@ pub fn seed_plan(
             .filter(|(_, share)| Share::count(&share.pushed_in, stripe) < cap(stripe))
             .min_by_key(|(_, share)| {
                 (
-                    paths.push_arrival(
+                    push_arrival(
                         &share.peer,
                         share.bytes.saturating_add(bytes),
                         share.pushed_bytes.saturating_add(bytes),
@@ -985,7 +1056,7 @@ pub fn seed_plan(
         let finish = if share.pushed_bytes == 0 {
             paths.seed_time(&share.peer, share.bytes)
         } else {
-            paths.push_arrival(&share.peer, share.bytes, share.pushed_bytes)
+            push_arrival(&share.peer, share.bytes, share.pushed_bytes)
         };
         let pushed: u32 = share.pushed_in.values().sum();
         let held: u32 = share.held_in.values().sum();
@@ -1009,7 +1080,7 @@ pub fn seed_plan(
         .iter()
         .map(|(&index, &(at, through))| {
             let share = &shares[at];
-            (index, paths.push_arrival(&share.peer, share.bytes, through))
+            (index, push_arrival(&share.peer, share.bytes, through))
         })
         .collect();
     // deal-3: direct copies of the parts each neighbour lacks, latest

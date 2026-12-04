@@ -4863,6 +4863,119 @@ fn source_first_push_plan_survives_one_loss_for_any_neighbour_count() {
     }
 }
 
+/// `Spread` gives each holder at most its even share of a stripe's pushed
+/// parts: with more neighbours than pushed parts, one part each, so every
+/// stripe's pushed parts go to as many distinct holders. B5 found a
+/// near-holder policy without this cap piling three 2 MB-block seeds on each
+/// of its nearest holders.
+#[test]
+fn spread_pushes_one_part_per_holder_per_stripe_when_holders_suffice() {
+    use super::{config::HolderPolicy, proposer::seed_plan_with_holders};
+    let local = node_id(1);
+    let peers: Vec<_> = (2..81).map(node_id).collect();
+    let mut paths = PeerPaths::new();
+    for (i, &peer) in peers.iter().enumerate() {
+        let i = i as u64;
+        paths.observe(
+            peer,
+            PathEstimate {
+                min_rtt: Some(Duration::from_millis(1 + i * 3)),
+                rate_in: Some(250_000_000),
+                rate_out: Some(250_000_000),
+                loss_ppm: Some(0),
+            },
+        );
+    }
+    for coding in [
+        Profile::W2.derive_coding(1_950_000, 100).unwrap(),
+        Profile::W2
+            .derive_coding(block::MAX_BLOCK_BYTES, 100)
+            .unwrap(),
+    ] {
+        assert!(coding.k <= peers.len() as u32);
+        let spread = seed_plan_with_holders(
+            &coding,
+            local,
+            &peers,
+            &paths,
+            false,
+            true,
+            HolderPolicy::Spread,
+        );
+        assert_source_first_plan(&spread, &coding);
+        assert_eq!(most_pushed_in_a_stripe(&spread, &coding), 1);
+        for stripe in 0..coding.stripes {
+            let in_stripe = |index: u32| coding.split_index(index).unwrap().0 == stripe;
+            let pushed: Vec<(NodeId, u32)> = pushed_seeds(&spread)
+                .into_iter()
+                .filter(|&(_, index)| in_stripe(index))
+                .collect();
+            let holders: HashSet<NodeId> = pushed.iter().map(|&(peer, _)| peer).collect();
+            assert_eq!(holders.len(), pushed.len());
+        }
+    }
+}
+
+/// `Spread` keeps bpv1-67 for any neighbour count, with or without
+/// `proposer_source_first_push`: losing any one neighbour leaves every
+/// stripe recoverable.
+#[test]
+fn spread_plan_survives_one_loss_for_any_neighbour_count() {
+    use super::{config::HolderPolicy, proposer::seed_plan_with_holders};
+    let local = node_id(1);
+    let coding = Profile::TINY.derive_coding(256, 5).unwrap();
+    let real: Vec<u32> = (0..coding.total_parts().unwrap())
+        .filter(|&i| !coding.is_padding(i))
+        .collect();
+    for count in 1..=8u8 {
+        let peers: Vec<NodeId> = (2..2 + count).map(node_id).collect();
+        let mut paths = PeerPaths::new();
+        for (i, &peer) in peers.iter().enumerate() {
+            paths.observe(
+                peer,
+                PathEstimate {
+                    min_rtt: Some(Duration::from_millis(5 + 20 * i as u64)),
+                    rate_in: Some(10_000_000),
+                    rate_out: Some(10_000_000),
+                    loss_ppm: Some(if i % 3 == 0 { 200_000 } else { 0 }),
+                },
+            );
+        }
+        let plan = |source_first| {
+            seed_plan_with_holders(
+                &coding,
+                local,
+                &peers,
+                &paths,
+                false,
+                source_first,
+                HolderPolicy::Spread,
+            )
+        };
+        assert_source_first_plan(&plan(true), &coding);
+        let all = plan(false);
+        let mut deal1: Vec<u32> = all
+            .covering
+            .iter()
+            .filter(|seed| seed.deal == SeedDeal::One)
+            .map(|seed| seed.index)
+            .collect();
+        deal1.sort_unstable();
+        assert_eq!(deal1, real, "deal-1 gives every part once");
+        assert!(most_pushed_in_a_stripe(&all, &coding) <= coding.n - coding.k);
+        if all.holders.len() >= 2 {
+            for holder in &all.holders {
+                for stripe in 0..coding.stripes {
+                    assert!(
+                        held_after_loss(&all, &coding, stripe, &[holder.peer]) >= coding.k,
+                        "losing one neighbour strands stripe {stripe}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 proptest! {
     /// `proposer_source_first_push` over random W2 bodies and neighbour
     /// rates: only source parts are pushed, one neighbour holds each

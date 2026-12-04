@@ -22,6 +22,11 @@ mod tests;
 /// bandwidth (`decision-3`).
 pub const DEFAULT_UNMEASURED_RATE_BPS: u64 = 100_000;
 
+/// The aggregate rate at which one holder pushes a part to every peer,
+/// in bytes per second. B5 measured about 650 Mbit/s across 78 QUIC
+/// streams on a basic droplet, well below one fast link's rate.
+pub const HOLDER_EGRESS_BYTES_PER_SEC: u64 = 80_000_000;
+
 /// One peer's path as IO measured it.
 ///
 /// Every field is optional: a missing field falls back to the median over
@@ -313,6 +318,74 @@ impl PeerPaths {
         let (rtt, push_rate) = self.resolve(holder, PathDirection::Pull);
         self.seed_time(holder, seed_bytes)
             .saturating_add(arrival_duration(rtt, pushed_bytes, push_rate))
+    }
+
+    /// Estimates a holder's push finish for one copy of each pushed part per
+    /// recipient, with a penalty from the locally observed path loss.
+    /// `egress_cap` bounds the holder's push rate before the penalty.
+    pub fn push_arrival_with_loss(
+        &self,
+        holder: &NodeId,
+        seed_bytes: u64,
+        pushed_bytes: u64,
+        recipients: u64,
+        egress_cap: Option<u64>,
+    ) -> Duration {
+        let (rtt, rate) = self.resolve(holder, PathDirection::Pull);
+        let rate = egress_cap.map_or(rate, |cap| rate.min(cap.max(1)));
+        let loss = self
+            .get(holder)
+            .and_then(|path| path.loss_ppm)
+            .unwrap_or(0)
+            .min(500_000);
+        let rate = (u128::from(rate) * u128::from(1_000_000 - loss)).div_ceil(1_000_000) as u64;
+        let egress_bytes = pushed_bytes.saturating_mul(recipients.max(1));
+        self.seed_time(holder, seed_bytes)
+            .saturating_add(arrival_duration(rtt, egress_bytes, rate.max(1)))
+    }
+
+    /// The `spread` holder policy's candidates: nearby, low-loss peers
+    /// first, then the others by seed arrival, until there are at least
+    /// `target`. Nearby means within 1.5 times the first quartile's RTT, at
+    /// least 20 ms. Without any measured RTT it falls back to
+    /// [`Self::eligible_seed_peers`].
+    pub fn spread_seed_peers(
+        &self,
+        candidates: &[NodeId],
+        share_bytes: u64,
+        target: usize,
+    ) -> Vec<NodeId> {
+        let mut measured: Vec<_> = candidates
+            .iter()
+            .filter_map(|peer| self.get(peer)?.min_rtt)
+            .collect();
+        if measured.is_empty() {
+            return self.eligible_seed_peers(candidates, share_bytes);
+        }
+        measured.sort_unstable();
+        let nearby = measured[(measured.len() - 1) / 4].saturating_mul(3) / 2;
+        let nearby = nearby.max(Duration::from_millis(20));
+
+        let mut ordered = candidates.to_vec();
+        let quality = |peer: &NodeId| {
+            let estimate = self.get(peer).unwrap_or_default();
+            let lossy = estimate.loss_ppm.is_some_and(|loss| loss > 150_000);
+            let nearby = estimate.min_rtt.is_some_and(|rtt| rtt <= nearby);
+            (lossy, !nearby)
+        };
+        ordered.sort_unstable_by_key(|peer| {
+            (
+                quality(peer),
+                self.seed_time(peer, share_bytes),
+                *peer.as_bytes(),
+            )
+        });
+        let clustered = ordered
+            .iter()
+            .take_while(|peer| quality(peer) == (false, false))
+            .count();
+        ordered.truncate(clustered.max(target));
+        ordered
     }
 
     /// The pull arrival of one `part_bytes` part from `peer`, or `None` when

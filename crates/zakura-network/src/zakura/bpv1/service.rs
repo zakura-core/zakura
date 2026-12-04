@@ -233,8 +233,10 @@ struct SharedNode {
     verifier: Arc<dyn BlockVerifierPort>,
     fallback: Arc<dyn BlockFallbackPort>,
     verify_sem: Arc<Semaphore>,
-    /// Proof permits for proposer seeds, apart from `verify_sem`, so a seed
-    /// never waits behind other parts' proofs: its holder push waits on it.
+    /// Proof permits for proposer seeds (`PartAuth::Seed`: relay seeds,
+    /// direct copies and covers), apart from `verify_sem`, so a seed never
+    /// waits behind pulled or pushed parts' proofs: its holder push waits on
+    /// it. A relay seed can still wait behind other seeds' proofs.
     seed_verify_sem: Arc<Semaphore>,
     /// Stripe job permits: decodes go before checks.
     stripe_jobs: Arc<StripeJobGate>,

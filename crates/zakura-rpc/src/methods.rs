@@ -4631,8 +4631,9 @@ where
     ) -> Result<ZListUnifiedReceiversResponse> {
         use zcash_address::unified::Container;
 
-        let (network, unified_address): (
+        let (network, _revision, unified_address): (
             zcash_protocol::consensus::NetworkType,
+            zcash_address::unified::Revision,
             zcash_address::unified::Address,
         ) = zcash_address::unified::Encoding::decode(address.clone().as_str()).map_error(0)?;
 
@@ -4644,8 +4645,11 @@ where
         for item in unified_address.items() {
             match item {
                 zcash_address::unified::Receiver::Orchard(_data) => {
-                    let addr = zcash_address::unified::Address::try_from_items(vec![item])
-                        .expect("using data already decoded as valid");
+                    let addr = zcash_address::unified::Address::try_from_items(
+                        zcash_address::unified::Revision::R0,
+                        vec![zcash_address::unified::Uitem::Data(item)],
+                    )
+                    .expect("using data already decoded as valid");
                     orchard = Some(addr.encode(&network));
                 }
                 zcash_address::unified::Receiver::Sapling(data) => {

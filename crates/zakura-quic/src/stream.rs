@@ -1,8 +1,9 @@
 //! Stream handles (API-5).
 //!
 //! Each handle sends its requests to the connection task in order. A send
-//! handle pipelines writes up to [`WRITE_AHEAD_BYTES`] ahead of quinn-proto, so
-//! a burst of small writes leaves in one packet. A receive handle has at most
+//! handle pipelines writes up to its write-ahead ([`WRITE_AHEAD_BYTES`] unless
+//! raised) ahead of quinn-proto, so a burst of small writes leaves in one
+//! packet. A receive handle has at most
 //! one read in flight. A cancelled operation's reply stays in the handle, and
 //! the next call waits for it first, so cancelling a call never reorders or
 //! loses stream data.
@@ -24,9 +25,17 @@ use crate::{
 };
 
 /// Bytes one stream may queue at the connection task before a write waits for
-/// quinn-proto to accept them. Without write-ahead, every write would cost a
-/// round trip to the connection task and its own packet.
-pub(crate) const WRITE_AHEAD_BYTES: usize = 256 * 1024;
+/// quinn-proto to accept them, unless [`SendStream::set_write_ahead`] changes
+/// it. Without write-ahead, every write would cost a round trip to the
+/// connection task and its own packet (DRV-4).
+///
+/// A write that returns counts as written to its caller, so a peer that stops
+/// reading holds up to this much of a stream's output beyond its flow-control
+/// window before a write waits.
+pub const WRITE_AHEAD_BYTES: usize = 64 * 1024;
+
+/// The largest write-ahead [`SendStream::set_write_ahead`] accepts (DRV-4).
+pub const MAX_WRITE_AHEAD_BYTES: usize = 256 * 1024;
 
 /// The least `read` and `read_exact` ask the connection task for (DRV-6).
 /// Every small frame that fits costs no request of its own, and a stream pins
@@ -56,6 +65,8 @@ pub struct SendStream {
     /// first, with their sizes.
     pending: VecDeque<(usize, WriteReply)>,
     pending_bytes: usize,
+    /// The bytes `pending` may hold when a write returns.
+    write_ahead: usize,
     /// The priority this handle last set.
     priority: i32,
 }
@@ -68,6 +79,7 @@ impl SendStream {
             state: SendState::Open,
             pending: VecDeque::new(),
             pending_bytes: 0,
+            write_ahead: WRITE_AHEAD_BYTES,
             priority: 0,
         }
     }
@@ -77,9 +89,9 @@ impl SendStream {
         u64::from(self.id)
     }
 
-    /// Writes all of `buf`. Returns once at most [`WRITE_AHEAD_BYTES`] of this
-    /// stream's data wait for quinn-proto, which waits on the peer's flow
-    /// control and the send window.
+    /// Writes all of `buf`. Returns once at most the stream's write-ahead of
+    /// its data waits for quinn-proto, which waits on the peer's flow control
+    /// and the send window.
     pub async fn write_all(&mut self, buf: &[u8]) -> Result<(), WriteError> {
         self.write_chunk(Bytes::copy_from_slice(buf)).await
     }
@@ -106,7 +118,7 @@ impl SendStream {
             .map_err(WriteError::ConnectionLost)?;
         self.pending.push_back((len, result));
         self.pending_bytes += len;
-        while self.pending_bytes > WRITE_AHEAD_BYTES {
+        while self.pending_bytes > self.write_ahead {
             self.settle_oldest().await?;
         }
         Ok(())
@@ -211,6 +223,24 @@ impl SendStream {
             .map_err(|_| ClosedStream::new())?;
         self.priority = priority;
         Ok(())
+    }
+
+    /// Sets the stream's write-ahead: the bytes of its writes that may still
+    /// wait for quinn-proto when a write returns. `bytes` is capped at
+    /// [`MAX_WRITE_AHEAD_BYTES`]; the default is [`WRITE_AHEAD_BYTES`].
+    ///
+    /// A larger write-ahead lets a writer of frames near or above the default
+    /// queue several without waiting on the connection task. It also lets a
+    /// peer that stops reading take that much more of the stream's output
+    /// before a write waits, so a caller that bounds a peer's output by
+    /// completed writes keeps the default.
+    pub fn set_write_ahead(&mut self, bytes: usize) {
+        self.write_ahead = bytes.min(MAX_WRITE_AHEAD_BYTES);
+    }
+
+    /// The stream's write-ahead (see [`set_write_ahead`](Self::set_write_ahead)).
+    pub fn write_ahead(&self) -> usize {
+        self.write_ahead
     }
 
     /// The priority this handle last set with [`set_priority`](Self::set_priority),

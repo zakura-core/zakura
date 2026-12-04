@@ -512,7 +512,7 @@ struct SessionIo {
     stalled: bool,
     /// Pays the connection's `Have` byte rate and keeps one `Have` unwritten
     /// at most. One unwritten `Have` of at most about 70 KB, with the
-    /// transport's 256 KiB of write-ahead, stays within the row's 512 KiB
+    /// transport's 64 KiB of write-ahead, stays within the row's 512 KiB
     /// sender allowance.
     have: MeteredSender,
     /// The peer and connection the session runs on.

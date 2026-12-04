@@ -429,7 +429,7 @@ pub(crate) async fn run<S: UdpIo>(params: ConnTaskParams<S>) {
         let more_to_send = task.more_to_send;
 
         // Local inputs come before the datagram queue: they are bounded (one
-        // read in flight and 256 KiB of write-ahead per stream) and wait on
+        // read in flight and a bounded write-ahead per stream) and wait on
         // network progress themselves, while a peer can keep the queue full.
         // Datagrams first would let a flood starve close, limits, shutdown
         // and the PATH-3 check.

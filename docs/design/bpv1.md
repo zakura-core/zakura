@@ -137,7 +137,7 @@ average of samples of at least 64 packets, weighted 1/4 per sample, that
 halves every 60 s while the path is idle. Counting loss from the median
 keeps a proposer that drops its own outbound packets from blaming its
 peers. A late pull or push adds one to the peer's score, which halves
-every 30 s, and halves the peer's recent delivery rate. The pull planner
+every 90 s, and halves the peer's recent delivery rate. The pull planner
 divides each peer's rate by `1 + 8 × loss + 0.5 × misses`, ranks arrivals in
 2 ms steps, prefers healthy peers within a step, and breaks the remaining
 ties in each node's own random order, so nearby receivers spread over equal

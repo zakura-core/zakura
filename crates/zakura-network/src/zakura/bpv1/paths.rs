@@ -137,8 +137,10 @@ impl RateEwma {
     }
 }
 
-/// How long a peer's deadline-miss score takes to halve (Plan 14).
-pub const MISS_HALF_LIFE: Duration = Duration::from_secs(30);
+/// How long a peer's deadline-miss score takes to halve (Plan 14). Blocks
+/// arrive 25 to 75 s apart, so a 90 s half-life keeps a slow peer's misses
+/// across blocks, where 30 s forgot most of a miss (Plan 15).
+pub const MISS_HALF_LIFE: Duration = Duration::from_secs(90);
 
 /// One deadline miss, in the milli-miss units of [`PeerPaths::decayed_misses_milli`].
 const MISS_UNIT: u32 = 1_000;

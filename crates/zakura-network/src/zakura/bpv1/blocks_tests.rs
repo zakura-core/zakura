@@ -7336,7 +7336,7 @@ fn owed_by_session_restores_backpressure_under_proof_backlog() {
 
 /// Plan 14: a fast supplier that turns pulls late, or loses packets, falls
 /// behind a healthy supplier of the same RTT at once. Three misses mark it
-/// degraded; the score halves every 30 s, and the mark clears. A lower
+/// degraded; the score halves every 90 s, and the mark clears. A lower
 /// delivery rate lowers the recency-weighted rate within a few samples.
 #[test]
 fn peer_paths_ewma_and_miss_decay_demote_degraded_supplier() {
@@ -7377,7 +7377,15 @@ fn peer_paths_ewma_and_miss_decay_demote_degraded_supplier() {
     assert!(paths.is_degraded(&missed), "three misses degrade");
     paths.tick(t0 + MISS_HALF_LIFE);
     assert_eq!(paths.decayed_misses_milli(&missed), 1_500);
-    assert!(!paths.is_degraded(&missed), "the score halves in 30 s");
+    assert!(!paths.is_degraded(&missed), "the score halves in 90 s");
+    // Three misses keep more than half their score across a 75 s block
+    // gap, where a 30 s half-life forgot most of it.
+    let mut gap = PeerPaths::new();
+    for _ in 0..3 {
+        gap.record_miss(missed, t0);
+    }
+    gap.tick(t0 + Duration::from_secs(75));
+    assert!(gap.decayed_misses_milli(&missed) > 1_500);
 
     // A supplier measured at 50 MB/s that now delivers at 5 MB/s drops
     // below 25 MB/s within three samples.

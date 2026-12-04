@@ -474,3 +474,43 @@ fn a_threshold_pq_spend_counts_one_check_per_key() {
     };
     assert_eq!(zakura_script::pq_input_sigop_count(&input, &coin), 2);
 }
+
+#[tokio::test]
+async fn a_mempool_pq_input_spending_an_unmined_pq_coin_is_rejected() {
+    let _init_guard = zakura_test::init();
+    let spend = Spend::signed();
+    let coins = spend.coins();
+    // The legacy coin is in the best chain, and the PQ coin is not: it could only be an
+    // unmined output in the mempool, which PQ inputs cannot spend yet.
+    let state = service_fn(move |request| {
+        let zakura_state::Request::UnspentBestChainUtxo(outpoint) = request else {
+            panic!("mempool lookups must use UnspentBestChainUtxo")
+        };
+        let utxo = (outpoint == LEGACY_OUTPOINT).then(|| coins[&outpoint].clone());
+        async move { Ok::<_, BoxError>(zakura_state::Response::UnspentBestChainUtxo(utxo)) }
+    });
+    // A mempool answer would fail differently, so the result shows it was never asked.
+    let mempool = service_fn(|_: zakura_node_services::mempool::Request| async {
+        Err::<zakura_node_services::mempool::Response, BoxError>(
+            "a PQ input must not wait on the mempool".into(),
+        )
+    });
+    let request = Request::Mempool {
+        transaction: spend.transaction.clone().into(),
+        height: ACTIVATION,
+    };
+    let result = Verifier::spent_utxos(
+        request.transaction(),
+        request,
+        tower::timeout::Timeout::new(state, crate::transaction::UTXO_LOOKUP_TIMEOUT),
+        Some(tower::timeout::Timeout::new(
+            mempool,
+            crate::transaction::MEMPOOL_OUTPUT_LOOKUP_TIMEOUT,
+        )),
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(TransactionError::TransparentInputNotFound)
+    ));
+}

@@ -55,7 +55,7 @@ use crate::tests::test_rpc::{TestChainTip, TestRpcImpl};
 use config::mining;
 use types::long_poll::LONG_POLL_ID_LENGTH;
 
-fn mock_rpc<Mempool, State, ReadState>(
+pub(super) fn mock_rpc<Mempool, State, ReadState>(
     network: Network,
     mempool: Mempool,
     state: State,

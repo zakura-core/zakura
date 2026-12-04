@@ -1,0 +1,34 @@
+---
+source: crates/zakura-rpc/src/methods/tests/pq_address.rs
+expression: response
+---
+{
+  "utxos": [
+    {
+      "address": "tpq1qppg9q5zs2pg9q5zs2pg9q5zs2pg9q5zs2pg9q5zs2pg9q5zs2pg9qpscaa6",
+      "txid": "0101010101010101010101010101010101010101010101010101010101010101",
+      "outputIndex": 0,
+      "script": "",
+      "satoshis": 7000,
+      "height": 5
+    },
+    {
+      "address": "t1JWm9xJLM9qcJyPgLfg1bHbZDUd4PKpqXb",
+      "txid": "0202020202020202020202020202020202020202020202020202020202020202",
+      "outputIndex": 0,
+      "script": "76a914070707070707070707070707070707070707070788ac",
+      "satoshis": 5000,
+      "height": 7
+    },
+    {
+      "address": "tpq1qppv9skzctpv9skzctpv9skzctpv9skzctpv9skzctpv9skzctpv9syzp8tc",
+      "txid": "0303030303030303030303030303030303030303030303030303030303030303",
+      "outputIndex": 2,
+      "script": "",
+      "satoshis": 11000,
+      "height": 9
+    }
+  ],
+  "hash": "1010101010101010101010101010101010101010101010101010101010101010",
+  "height": 10
+}

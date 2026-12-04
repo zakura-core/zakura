@@ -241,7 +241,7 @@ pub enum ProposerEvent {
         finish: Duration,
     },
     /// One solved block's seed plan as a whole: holder exclusion and
-    /// balance (Plan 15).
+    /// balance.
     SeedPlanAudit {
         /// Block hash.
         block_id: block::Hash,
@@ -640,7 +640,7 @@ pub struct HolderPlan {
 }
 
 /// One seed plan's holder exclusion and balance, for the `seed_plan_audit`
-/// trace (Plan 15).
+/// trace.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 pub struct SeedPlanAudit {
     /// Neighbours the plan could seed before degraded-holder exclusion.
@@ -861,7 +861,7 @@ pub fn seed_plan(
 }
 
 /// The most pushed parts per stripe that one healthy holder takes before
-/// `Spread` falls back to degraded holders (Plan 14).
+/// `Spread` falls back to degraded holders.
 const MAX_HEALTHY_HOLDER_CAP: u32 = 3;
 
 /// `Spread`'s holders without the degraded peers ([`PeerPaths::is_degraded`])
@@ -870,7 +870,7 @@ const MAX_HEALTHY_HOLDER_CAP: u32 = 3;
 /// Otherwise all of `holders`. A degraded holder delays every peer it
 /// pushes to and loses packets on the way (B6-2).
 ///
-/// At most `max_degraded_ppm` of `holders` drop out (Plan 15). When more
+/// At most `max_degraded_ppm` of `holders` drop out. When more
 /// are degraded, the worst drop out, by excess loss then by recent misses,
 /// so no fault pattern collapses the pushes onto a few holders. Returns the
 /// holders and the exclusion counts of the audit.
@@ -962,7 +962,7 @@ pub(super) fn seed_plan_with_holders(
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(super) struct SpreadOptions {
     /// The most of the eligible holders that degraded-holder exclusion
-    /// drops, in parts per million (Plan 15). When more are degraded, the
+    /// drops, in parts per million. When more are degraded, the
     /// worst drop out.
     pub max_degraded_holder_ppm: u32,
 }

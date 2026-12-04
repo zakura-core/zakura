@@ -751,14 +751,14 @@ fn bpv1_57_a_repair_round_race_commits_once() {
     );
 }
 
-/// Plan 14 stress: every BPv1 data frame from the proposing mirror waits
-/// 40 ms, as from a CPU-starved host, while the node runs the B8-0
-/// settings: pipelined pulls, the nearby rescue, and the spread holder
-/// policy. Three blocks each commit once through BPv1, with no block-sync
-/// fetch, so the backlog guard and the late-supplier penalty never strand a
-/// stripe.
+/// A smoke test of the B8-0 settings: pipelined pulls, the nearby rescue,
+/// and the spread holder policy. Every BPv1 data frame from the proposing
+/// mirror waits 40 ms, as from a CPU-starved host. Three blocks each commit
+/// once through BPv1, with no block-sync fetch. The tip-sized body has one
+/// stripe of `k = 1`, so this test never reaches the proof backlog guard or
+/// the rescue's tail.
 #[test]
-fn plan14_a_throttled_proposer_link_still_commits_through_bpv1() {
+fn a_throttled_proposer_link_still_commits_through_bpv1() {
     let bpv1 = ZakuraBpv1Config {
         holder_policy: HolderPolicy::Spread,
         pipeline_pulls: true,

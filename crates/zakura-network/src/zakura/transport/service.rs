@@ -210,6 +210,15 @@ pub struct Stream {
     /// Each side sets its own priority, so it is never on the wire. Block
     /// propagation runs above 0, and bulk transfer stays at 0.
     pub priority: i32,
+    /// Bytes of this stream's frames that may wait at the QUIC connection
+    /// when a frame write returns, at most
+    /// [`zakura_quic::MAX_WRITE_AHEAD_BYTES`].
+    ///
+    /// A frame write that returns counts as written, so a peer that stops
+    /// reading takes up to this much more of the stream's output before a
+    /// write waits. Streams whose output budgets, stall checks or write
+    /// deadlines rely on completed writes keep the default.
+    pub write_ahead_bytes: usize,
 }
 
 impl Stream {
@@ -225,6 +234,7 @@ impl Stream {
         queue_depths: None,
         write_policy: StreamWritePolicy::Timeout(Duration::from_secs(10)),
         priority: 0,
+        write_ahead_bytes: zakura_quic::WRITE_AHEAD_BYTES,
     };
 
     /// Defaults for a request/response stream.

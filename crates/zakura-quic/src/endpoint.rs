@@ -183,9 +183,6 @@ pub(crate) struct Shared {
     /// The injected randomness. Applied where each config is built: socket
     /// endpoint configs, `serve` and every dial.
     pub(crate) inputs: EndpointInputs,
-    /// The most datagrams one connection handed the socket in one transmit
-    /// pass, for the `zakura.quic.socket.max_burst_datagrams` gauge.
-    pub(crate) max_burst_datagrams: Arc<AtomicU64>,
 }
 
 impl Shared {
@@ -319,7 +316,6 @@ impl QuicEndpoint {
             network: watch::Sender::new(0),
             network_changes: counter::AtomicU64::new(0),
             inputs,
-            max_burst_datagrams: Arc::default(),
         });
         let factory = Arc::new(factory);
         let mut bound = Vec::with_capacity(bind.addrs.len());

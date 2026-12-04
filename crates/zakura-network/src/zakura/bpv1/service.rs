@@ -127,11 +127,18 @@ const LOSS_FLUSH_AFTER: Duration = Duration::from_secs(2);
 /// How long an idle path's loss estimate takes to halve.
 const LOSS_IDLE_HALF_LIFE: Duration = Duration::from_secs(60);
 
-/// A connection path's recent loss (Plan 15): an exponentially weighted
-/// average of loss samples, each over at least [`LOSS_SAMPLE_PACKETS`]
-/// packets, that decays toward zero while no sample comes. One lost packet
-/// in a short burst no longer pins a path above the degraded threshold
-/// until its next burst.
+/// A connection path's recent loss: an exponentially weighted average of
+/// loss samples, each over at least [`LOSS_SAMPLE_PACKETS`] packets, that
+/// decays toward zero while no sample comes. One lost packet in a short
+/// burst no longer pins a path above the degraded threshold until its next
+/// burst.
+///
+/// The samples count this node's own sent packets, ACK-only packets
+/// included, which QUIC never declares lost. So the estimate measures this
+/// node's send direction. That is the direction a holder choice depends on,
+/// because the proposer pushes to its holders. For supplier ranking it is a
+/// proxy for the supplier's direction, diluted by ACK-only packets on a
+/// node that mostly receives.
 #[derive(Clone, Default)]
 struct PathLoss {
     /// The path and its packet counters when the pending sample started.
@@ -3437,7 +3444,7 @@ fn record_proposer_event(event: &ProposerEvent) {
                 "seed_planned"
             );
         }
-        // Plan 15: one line per block on holder exclusion and balance.
+        // One line per block on holder exclusion and balance.
         ProposerEvent::SeedPlanAudit { block_id, audit } => {
             tracing::debug!(
                 target: "bpv1_stage",

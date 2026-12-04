@@ -70,7 +70,7 @@ struct Medians {
     rate_in: u64,
     rate_out: u64,
     /// Median path loss over peers with a loss estimate, in parts per
-    /// million; zero when none has one (Plan 15).
+    /// million; zero when none has one.
     loss_ppm: u32,
 }
 
@@ -105,8 +105,8 @@ pub struct RateSample {
     pub last_at: Instant,
 }
 
-/// A recency-weighted delivery rate over BPv1 delivery-rate samples
-/// (Plan 14). A higher sample moves the rate halfway to it, and a lower one
+/// A recency-weighted delivery rate over BPv1 delivery-rate samples.
+/// A higher sample moves the rate halfway to it, and a lower one
 /// a quarter of the way, so a supplier that slows registers within one or
 /// two blocks. A sample after two quiet `RATE_WINDOW`s replaces the rate.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
@@ -137,9 +137,9 @@ impl RateEwma {
     }
 }
 
-/// How long a peer's deadline-miss score takes to halve (Plan 14). Blocks
+/// How long a peer's deadline-miss score takes to halve. Blocks
 /// arrive 25 to 75 s apart, so a 90 s half-life keeps a slow peer's misses
-/// across blocks, where 30 s forgot most of a miss (Plan 15).
+/// across blocks, where 30 s forgot most of a miss.
 pub const MISS_HALF_LIFE: Duration = Duration::from_secs(90);
 
 /// One deadline miss, in the milli-miss units of [`PeerPaths::decayed_misses_milli`].
@@ -151,11 +151,11 @@ pub const DEGRADED_MISSES: u32 = 3;
 /// A decayed miss score below this ignores the transport's sticky rate.
 const RECENT_MISS_MILLI: u32 = MISS_UNIT / 4;
 
-/// The default [`PeerPaths::is_degraded`] loss threshold: 2.5% (Plan 14).
+/// The default [`PeerPaths::is_degraded`] loss threshold: 2.5%.
 pub const DEFAULT_HOLDER_MAX_LOSS_PPM: u32 = 25_000;
 
 /// The default share of `spread`'s eligible holders that degraded-holder
-/// exclusion may drop: 20%, in parts per million (Plan 15).
+/// exclusion may drop: 20%, in parts per million.
 pub const DEFAULT_MAX_DEGRADED_HOLDER_PPM: u32 = 200_000;
 
 /// `value` after `elapsed` of decay that halves it every `half_life`: whole
@@ -216,7 +216,7 @@ pub struct PeerPaths {
     /// Per-response delivery-rate samples, per live connection (decision-21).
     samples: HashMap<NodeId, RateEwma>,
     /// Decaying deadline-miss scores of peers that turned a pull or push
-    /// late (Plan 14).
+    /// late.
     misses: HashMap<NodeId, MissScore>,
     medians: Medians,
     /// Loss above which a peer is degraded, in parts per million.
@@ -257,7 +257,7 @@ impl PeerPaths {
         }
     }
 
-    /// Records that `peer` turned a pull or push late (Plan 14). Its miss
+    /// Records that `peer` turned a pull or push late. Its miss
     /// score rises by one, and its delivery rate halves, down to the
     /// unmeasured rate, so the next plan prefers another supplier.
     pub fn record_miss(&mut self, peer: NodeId, now: Instant) {
@@ -309,13 +309,13 @@ impl PeerPaths {
     }
 
     /// The median path loss over peers with a loss estimate, in parts per
-    /// million, or zero when no peer has one (Plan 15).
+    /// million, or zero when no peer has one.
     pub fn median_loss_ppm(&self) -> u32 {
         self.medians.loss_ppm
     }
 
     /// `peer`'s path loss above the median peer loss, in parts per million;
-    /// zero without a loss estimate (Plan 15). Loss that every path shares,
+    /// zero without a loss estimate. Loss that every path shares,
     /// such as a proposer dropping its own outbound packets on a stolen
     /// CPU, is this node's, not the peer's.
     pub fn excess_loss_ppm(&self, peer: &NodeId) -> u32 {
@@ -388,7 +388,7 @@ impl PeerPaths {
     /// `peer`'s bandwidth to this node: the larger of its recency-weighted
     /// delivery rate and the transport's `rate_in` (decision-21). The
     /// transport keeps a windowed max, so a peer that missed a deadline in
-    /// the last minute uses its delivery rate alone (Plan 14).
+    /// the last minute uses its delivery rate alone.
     fn bw_in(&self, peer: &NodeId) -> Option<u64> {
         let sampled = self.samples.get(peer).map(RateEwma::get).filter(|&r| r > 0);
         let rate_in = self.entries.get(peer).and_then(|e| e.rate_in);

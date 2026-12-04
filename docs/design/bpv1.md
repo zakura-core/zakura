@@ -124,8 +124,8 @@ that node pulls the missing part or a parity part.
 The `network.zakura.bpv1.holder_policy` setting defaults to `spread`. The
 `legacy` policy uses the median seed-arrival rule. The `spread` policy admits near,
 low-loss neighbours first, one per pushed part. It gives each holder at most
-its even share of a stripe's pushed parts, one at 2 MB over 79 neighbours, and
-prices each holder's fanout with its path loss at no more than 80 MB/s. It
+its even share of a stripe's pushed parts, at most two at 2 MB over 79
+neighbours or one with source-first push, and prices each holder's fanout with its path loss at no more than 80 MB/s. It
 deals the pushed parts slot by slot across the stripes and starts the seeds of
 the longest links first. B5 found that a holder with three pushed parts of a
 2 MB block delivered its third part about 60 ms after its first.
@@ -136,8 +136,9 @@ deadline-miss score reaches three, is degraded. Each path's loss is an
 average of samples of at least 64 packets, weighted 1/4 per sample, that
 halves every 60 s while the path is idle. Counting loss from the median
 keeps a proposer that drops its own outbound packets from blaming its
-peers. A late pull or push adds one to the peer's score, which halves
-every 90 s, and halves the peer's recent delivery rate. The pull planner
+peers. Each late pull or push deadline adds one to the peer's score, however
+many parts it covers. The score halves every 90 s, and each miss halves the
+peer's recent delivery rate. The pull planner
 divides each peer's rate by `1 + 8 × loss + 0.5 × misses`, ranks arrivals in
 2 ms steps, prefers healthy peers within a step, and breaks the remaining
 ties in each node's own random order, so nearby receivers spread over equal
@@ -153,7 +154,7 @@ outside repair.
 The `network.zakura.bpv1.nearby_backup_pull_rtt_ms` setting defaults to
 25 ms. Zero turns the rescue off. A peer whose RTT is at most this, at most
 50 ms, is nearby. When set, the `Have` initial group takes the nearby peers
-first, nearest first. A node asks a nearby peer that sent `BlockDone`, but
+first, nearest first, but every fourth slot stays random. A node asks a nearby peer that sent `BlockDone`, but
 never the proposer, for a missing source part without waiting for a repair
 round. Once a stripe needs at most four more parts, it pulls a missing source
 part from a nearby peer that holds it, even while the push of that part from a
@@ -199,7 +200,8 @@ time and delivery rate. It stops at `k` parts per stripe. Parity therefore lets
 a pulling node skip slow neighbours instead of receiving extra bytes.
 
 Each `Want` that ends with parts gives one delivery-rate sample. A peer's rate
-is the windowed maximum of its samples and the transport's estimate. A node
+is the larger of a recency-weighted average of its samples and the
+transport's estimate, or the average alone after a recent miss. A node
 commits at most `max(2 parts, 2 × rate × rtt)` of pulls to one peer.
 
 ## Bounding what peers can send
@@ -253,8 +255,9 @@ Recovery proceeds in one direction:
    stripe. A late push or pull is released to other announcers.
 2. **Repair:** after an interval scaled from one part's estimated arrival
    without a new part of a stripe, request that stripe's missing parts in
-   rounds that double their wait. Each stripe keeps its own clock, so a
-   stripe one part short repairs while another stripe still fills.
+   rounds that double their wait. Each stripe keeps its own clock and its
+   own round count, so a stripe one part short repairs while another stripe
+   still fills, and another stripe's stall never stretches its wait.
    Repair also asks peers that reported `BlockDone`, including the proposer.
    The first repair round lets native block sync race for the body; the first
    commit wins.

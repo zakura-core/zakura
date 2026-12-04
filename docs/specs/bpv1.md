@@ -43,11 +43,14 @@ the BPv1 implementation decisions:
 - **Rate samples and the 2 × BDP cap (decision-21):** When a `Want` ends with
   parts, the receiver takes one delivery-rate sample,
   `bytes / max(t_last − t_sent − min_rtt, t_last − t_first)`. A peer's `bw` is
-  the windowed max of its samples and the transport's `rate_in`. A node commits
-  at most `max(2 parts, 2 × bw × rtt)` of pulls to a peer.
+  the larger of a recency-weighted average of its samples and the transport's
+  `rate_in`, or the average alone after a recent miss. A node commits at most
+  `max(2 parts, 2 × bw × rtt)` of pulls to a peer.
 - **The proposer's silence (decision-20):** The proposer sends `HeaderMeta`
   and `BlockDone`, never `Have`. `BlockDone` means the sender holds every
-  part. Repair rounds, but not normal pulls, may ask any `BlockDone` peer.
+  part. Repair rounds may ask any `BlockDone` peer. Normal pulls ask only
+  announcers, except that the nearby rescue (section 7) may ask a nearby
+  `BlockDone` peer other than the proposer for a source part.
 - **`Have`s to the proposer (decision-32):** Every node announces to the
   proposer each verified part that the proposer did not send it, unpaced and
   batched like other `Have`s. The proposer never pulls these parts. Its trace
@@ -1167,8 +1170,9 @@ at admission plus `advert_delay`, and then receives one `Have` of the parts it
 still lacks. At both times the node skips a part that the peer announced or
 sent, and a stripe or block the peer finished. Flagged `Have`s, `Have`s to the
 proposer, seeds, and repair are not paced. Under the experimental nearby
-rescue (section 7), the initial group takes the nearby peers first, nearest
-first, and fills its other slots by the rule above.
+rescue (section 7), the nearby peers take the ranked slots first, nearest
+first. Every fourth slot stays random, and the other slots follow the rule
+above.
 
 An out-of-range index, a repeated index, or a bitmap whose length is not
 `ceil(stripes * n / 8)` returns `Disconnect` (close-16) while the receiver
@@ -1283,9 +1287,9 @@ Recovery follows a fixed ladder. A block's recovery state never moves backward.
    150 ms after its flag.
 2. **Repair.** After the stall interval without a new verified part of a
    stripe that still collects parts, the node enters repair. Each stripe
-   counts from its own last verified part, or from the block's last part
-   before it stores one, so parts of one stripe never delay the repair of
-   another. The stall interval is `SLOW_X` times one
+   counts from its own last verified part or repair round, or from the
+   block's admission before either, so parts of one stripe never delay the
+   repair of another. The stall interval is `SLOW_X` times one
    part's estimated arrival through the median path, at least 250 ms
    (decision-22). The first repair round releases the body claim once, so
    native block sync races the block; the first commit wins. For each stalled
@@ -1294,7 +1298,8 @@ Recovery follows a fixed ladder. A block's recovery state never moves backward.
    peers. A repair round plans over the peers that announced the indices and
    every peer that sent `BlockDone`, by earliest estimated arrival
    (decision-20). The proposer is reached through its `BlockDone`. Later rounds wait the stall
-   interval times `STALL_BACKOFF^round`
+   interval times `STALL_BACKOFF^round`, where `round` counts the rounds that
+   stripe itself stalled into,
    and, within a round, never ask a peer again for the same index. The node MAY
    use a block subscription to wait for parts a peer lacks now. Rounds repeat
    until the reconstruction deadline, which is the only bound on repair.
@@ -1371,8 +1376,12 @@ pull, or a session's end frees an announcer's room, the node plans again every
 stripe that it left short for lack of that announcer's room. A tick drops its
 late pushes and repair claims before it plans.
 
-`bw` is the windowed max of the peer's delivery-rate samples and the
-transport's `rate_in`. When a `Want` ends with parts, the node takes one sample:
+`bw` is the larger of the peer's sample average and the transport's
+`rate_in`. A sample above the average moves it halfway to the sample, a lower
+one a quarter of the way, and a sample after two quiet `RATE_WINDOW`s replaces
+it. After a recent miss, `bw` is the sample average alone, because the
+transport's `rate_in` is a sticky windowed maximum. When a `Want` ends with
+parts, the node takes one sample:
 
 ```text
 transfer = max(t_last − t_sent − min_rtt, t_last − t_first)
@@ -1716,6 +1725,12 @@ registry.
 | `HAVE_FLUSH_MS`; `HAVE_FLUSH_COUNT` | 2 ms; 32 indices | Experimental. |
 | `COPY_BATCH` | 8 direct copies | Experimental. Copies the proposer releases to an idle data writer behind one flagged `Have`. |
 | `Have` initial group; `advert_delay` | main's `advert_window_full_block` (32) to `advert_window_small_block` (64) by body size; 500 ms | Main's block gossip settings (decision-26). BPv1 adds no setting. |
+| `TIE_BUCKET` | 2 ms | Supplier arrivals within one step tie. Healthy peers win a tie, then the peer that owes fewer bytes, then each node's own random order. |
+| `MISS_HALF_LIFE`; `DEGRADED_MISSES` | 90 s; 3 misses | Experimental. Each late pull or push deadline adds one miss. A peer at three decayed misses is degraded. |
+| `holder_max_loss_ppm`; `max_degraded_holder_fraction` | 25,000 ppm above the median peer loss; 0.2 | Experimental. When a peer is degraded by loss, and the largest share of `spread`'s holders the proposer leaves out for it. |
+| `HOLDER_EGRESS_BYTES_PER_SEC` | 80 MB/s | Experimental. The most fanout bandwidth `spread` assumes for one holder. |
+| `NEARBY_RESCUE_TAIL_PARTS`; nearby RTT limit | 4 parts; 50 ms | Experimental. The nearby rescue takes over distant pushes and races distant `Want`s once a stripe needs at most this many parts, at most this many raced `Want`s per plan. A peer above the RTT limit is distant. |
+| Proof backlog guard | 4 × `verify_concurrency` unverified parts | Experimental. At or above it, an arrived part keeps its pull room until its proof finishes, and the nearby rescue takes over no distant push outside repair. |
 
 #### Recovery and retention
 

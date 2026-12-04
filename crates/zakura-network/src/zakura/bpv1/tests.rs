@@ -1008,7 +1008,7 @@ fn fifo_queue_cancels_only_the_named_holder_push() {
     ));
 }
 
-/// Plan 14: a `Want` reply overtakes queued holder pushes, and replies
+/// A `Want` reply overtakes queued holder pushes, and replies
 /// keep their order, so the `WantEnd` still follows its part.
 #[test]
 fn fifo_queue_promotes_want_replies_in_order() {
@@ -1053,7 +1053,7 @@ fn fifo_queue_promotes_want_replies_in_order() {
     assert_eq!(queue.part_bytes(), bytes - part(2).wire_payload().len());
 }
 
-/// Plan 14: a holder queues its pushes to one peer in the peer's stripe
+/// A holder queues its pushes to one peer in the peer's stripe
 /// rotation, so peers with different offsets get different first stripes.
 #[test]
 fn fifo_queue_rotates_holder_push_stripes_per_peer() {

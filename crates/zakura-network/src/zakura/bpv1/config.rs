@@ -142,7 +142,7 @@ pub enum HolderPolicy {
 ///
 /// On by default (`enabled = true`). When disabled, BPv1 advertises no
 /// capability bit, opens no streams, and adds zero bytes to `NodeEnvelope`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ZakuraBpv1Config {
     /// Enable BPv1 block propagation on `Zakura` and `Dual` stacks.
@@ -169,7 +169,8 @@ pub struct ZakuraBpv1Config {
     ///
     /// `spread` admits near, low-loss neighbours first, one per pushed part,
     /// and gives each holder at most its even share of a stripe's pushed
-    /// parts: one at 2 MB and 8 MB over 79 neighbours. It prices each
+    /// parts: at most two at 2 MB and 8 MB over 79 neighbours, or one with
+    /// `proposer_source_first_push`. It prices each
     /// holder's fanout with its path loss at no more than 80 MB/s, deals the
     /// pushed parts slot by slot across the stripes, and queues the seeds of
     /// the longest links first. Only the proposer reads this setting, so
@@ -180,9 +181,12 @@ pub struct ZakuraBpv1Config {
     ///
     /// Loss counts from the median over peers, so loss this node causes on
     /// every path, such as outbound drops on a stolen CPU, degrades no peer.
-    /// A degraded peer, or one that turned three pulls or pushes late
-    /// within a few minutes, ranks after healthy peers as a supplier and in
-    /// the `Have` initial group. As proposer with `holder_policy = "spread"`,
+    /// A peer is also degraded once it turns three pull or push deadlines
+    /// late within a few minutes. As a supplier, a degraded peer ranks after
+    /// healthy peers whose estimated arrival falls in the same 2 ms step, and
+    /// its loss and misses already push its estimate later. Under the nearby
+    /// rescue, degraded nearby peers come last in the `Have` initial group's
+    /// nearby slots. As proposer with `holder_policy = "spread"`,
     /// this node pushes through degraded holders only when the healthy
     /// holders are too few.
     pub holder_max_loss_ppm: u32,
@@ -190,14 +194,20 @@ pub struct ZakuraBpv1Config {
     /// exclusion drops. Default: 0.2. Must be between 0 and 1.
     ///
     /// When more holders are degraded, the proposer drops only the worst,
-    /// by excess loss and then by recent misses. With 79 neighbours at most
-    /// 15 drop out, so the pushes never collapse onto a few holders.
+    /// by excess loss and then by recent misses. The share counts the
+    /// candidates that `spread` keeps after it trims them to one per pushed
+    /// part, and the trim already puts degraded peers last. A block with
+    /// fewer pushed parts than neighbours can therefore lose more degraded
+    /// peers to the trim. The trim still keeps one candidate per pushed part,
+    /// or every neighbour when there are fewer, and the cap drops at most
+    /// this share of those.
     pub max_degraded_holder_fraction: f64,
     /// Nearby-peer straggler rescue, in milliseconds. Default: 25. Zero
     /// turns it off. Must be at most 50.
     ///
     /// A peer whose path RTT is at most this is nearby. With a nonzero value,
-    /// the `Have` initial group takes the nearby peers first, nearest first.
+    /// the `Have` initial group takes the nearby peers first, nearest first,
+    /// but every fourth slot stays random.
     /// The pull planner asks a nearby `BlockDone` peer for a missing source
     /// part without waiting for a repair round. Once a stripe needs at most
     /// four more parts, the planner pulls a missing source part from a
@@ -253,8 +263,46 @@ impl Default for ZakuraBpv1Config {
     }
 }
 
-// `validate` keeps `max_degraded_holder_fraction` finite and in `0..=1`,
-// so equality on a valid config is reflexive.
+/// Compares `max_degraded_holder_fraction` by its bits, so equality stays
+/// reflexive for any parsed value, NaN included, before `validate` runs.
+impl PartialEq for ZakuraBpv1Config {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            enabled,
+            proposer_direct_copies,
+            proposer_source_first_push,
+            holder_policy,
+            holder_max_loss_ppm,
+            max_degraded_holder_fraction,
+            nearby_backup_pull_rtt_ms,
+            pipeline_pulls,
+            max_sessions,
+            max_concurrent_blocks,
+            early_peer_bytes_cap,
+            early_age_ms,
+            part_retention_budget_bytes,
+            verify_concurrency,
+            decode_concurrency,
+        } = self;
+        *enabled == other.enabled
+            && *proposer_direct_copies == other.proposer_direct_copies
+            && *proposer_source_first_push == other.proposer_source_first_push
+            && *holder_policy == other.holder_policy
+            && *holder_max_loss_ppm == other.holder_max_loss_ppm
+            && max_degraded_holder_fraction.to_bits()
+                == other.max_degraded_holder_fraction.to_bits()
+            && *nearby_backup_pull_rtt_ms == other.nearby_backup_pull_rtt_ms
+            && *pipeline_pulls == other.pipeline_pulls
+            && *max_sessions == other.max_sessions
+            && *max_concurrent_blocks == other.max_concurrent_blocks
+            && *early_peer_bytes_cap == other.early_peer_bytes_cap
+            && *early_age_ms == other.early_age_ms
+            && *part_retention_budget_bytes == other.part_retention_budget_bytes
+            && *verify_concurrency == other.verify_concurrency
+            && *decode_concurrency == other.decode_concurrency
+    }
+}
+
 impl Eq for ZakuraBpv1Config {}
 
 impl ZakuraBpv1Config {
@@ -276,6 +324,7 @@ impl ZakuraBpv1Config {
         if !(0.0..=1.0).contains(&self.max_degraded_holder_fraction) {
             return Err("bpv1.max_degraded_holder_fraction must be between 0 and 1");
         }
+        // The 50 ms constant fits u64.
         if self.nearby_backup_pull_rtt_ms > MAX_NEARBY_BACKUP_PULL_RTT.as_millis() as u64 {
             return Err("bpv1.nearby_backup_pull_rtt_ms must be at most 50");
         }

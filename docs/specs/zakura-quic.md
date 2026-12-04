@@ -136,11 +136,11 @@ lists the change.
 Version 0.47 keeps the legacy connection when a dual-stack upgrade's native
 dial never completes, as when a firewall drops UDP; it changes COMPAT-7,
 ADM-12 and §16, and §17as lists each change.
-Version 0.48 raises the stream write-ahead from 64 KiB to 256 KiB, lets
-connection tasks keep the current socket between sends, keeps the datagrams
-a partial GSO fallback send leaves, and adds path packet counts to
-`ConnLoad`; it changes DRV-4, SOCK-9, SOCK-13, OBS-1, API-9 and §16, and
-§17at lists each change.
+Version 0.48 lets each stream raise its write-ahead from 64 KiB up to
+256 KiB, lets connection tasks keep the current socket between sends, keeps
+the datagrams a partial GSO fallback send leaves, and adds path packet counts
+to `ConnLoad`; it changes DRV-4, SOCK-9, SOCK-13, OBS-1, API-5, API-9 and
+§16, and §17at lists each change.
 
 ## 0. Conventions
 
@@ -607,7 +607,9 @@ at fork tag `zakura-iroh-v1.1.0-rc.1`, and it keeps their MIT/Apache-2.0 notices
   release it, so the new bind doesn't fail with `EADDRINUSE`. The endpoint
   task and each connection task keep a handle to the current socket between
   sends and drop it when the socket's generation changes. The last handle's
-  drop closes the socket and wakes the rebind. **Changed in 0.48.**
+  drop closes the socket and then wakes the rebind. The rebind MUST wait for
+  that wake-up, not for the handle count to reach zero, because the count
+  reaches zero before the drop closes the socket. **Changed in 0.48.**
   Connection tasks drop what they would send while the rebind runs; `quinn-proto` counts it as
   loss and retransmits. If the rebind fails or the error repeats within 60 s,
   the endpoint MUST log the error and stop that socket's endpoint task. The
@@ -683,14 +685,18 @@ The driver follows the P2P stack's routine and reactor pattern. No lock guards a
 - **DRV-4.** Handles reach a connection task over one ordered command channel
   per connection. Each read or write is a request with a one-shot reply.
   - A `RecvStream` has at most one read in flight.
-  - A `SendStream` pipelines writes. A write returns once at most 256 KiB
-    (`WRITE_AHEAD_BYTES`) of that stream's data waits at the connection task
-    for `quinn-proto`. An earlier write's failure surfaces on a later write.
+  - A `SendStream` pipelines writes. A write returns once at most the
+    stream's write-ahead of its data waits at the connection task for
+    `quinn-proto`. The write-ahead is 64 KiB (`WRITE_AHEAD_BYTES`) unless
+    `set_write_ahead` raises it, up to 256 KiB (`MAX_WRITE_AHEAD_BYTES`). An earlier write's failure surfaces on a later write.
     The bound decides when the caller resumes, not how much one call hands
     over: a blocked call's whole chunk waits at the task until the peer's
     flow control takes it. A peer that stops reading therefore pins each
-    blocked writer's chunk plus 256 KiB per stream, so the application bounds
-    chunk size and concurrent writers (V12 F-70). **Changed in 0.48.**
+    blocked writer's chunk plus the stream's write-ahead, so the application
+    bounds chunk size and concurrent writers (V12 F-70). A write that returns
+    counts as written to the application, so an application that bounds a
+    peer's output or detects a stall by completed writes keeps the default.
+    **Changed in 0.48.**
     Without write-ahead, each write cost a round trip to the
     connection task and its own packet.
 - **DRV-5.** Cancelling a read or write future MUST NOT lose or reorder stream
@@ -1312,7 +1318,7 @@ These are not configurable. Changing one needs a spec change.
 | `zakura.quic.socket.recv_truncated` | counter | Datagrams dropped for `MSG_TRUNC` or `MSG_CTRUNC` (SOCK-13) |
 | `zakura.quic.socket.send_dropped` / `.send_errors` | counter | Sends dropped for a droppable error (an oversized MTU probe or a vanished source address), and other send errors |
 | `zakura.quic.socket.send_wouldblock` | counter | Connection transmits the socket refused with `WouldBlock`, in whole or after some datagrams left (SOCK-6) |
-| `zakura.quic.socket.max_burst_datagrams` | gauge | The most datagrams one connection handed the socket in one transmit pass since the endpoint started |
+| `zakura.quic.socket.max_burst_datagrams` | gauge | The most datagrams one connection handed the socket in one transmit pass during the last 10 s flush interval |
 | `zakura.quic.socket.gso_eio` | counter | Segmented sends that failed with `EIO` and went out again unsegmented (SOCK-13) |
 | `zakura.quic.endpoint.queue_drops` | counter | Datagrams dropped at a full connection queue (DRV-3) |
 | `zakura.quic.network_changes` | counter | SOCK-12 interface changes passed to connections |
@@ -1474,7 +1480,9 @@ The public surface of `zakura-quic`. Changing it is a semver change of the crate
   (DRV-4, DRV-5). A `SendStream` write may return before `quinn-proto` accepts
   its data, so a write error can belong to an earlier write (DRV-4):
   - `SendStream`: `write_all`, `write_chunk` (no copy), `set_priority`,
-    `priority`, `finish`, `reset` and `stopped`. `set_priority` maps to
+    `priority`, `set_write_ahead`, `write_ahead`, `finish`, `reset` and
+    `stopped`. `set_write_ahead` sets the DRV-4 write-ahead, capped at
+    `MAX_WRITE_AHEAD_BYTES`. **Changed in 0.48.** `set_priority` maps to
     `quinn-proto`'s stream priority (higher first) and is ordered with the
     stream's writes. `priority` returns the value the handle last set.
     `stopped` returns a future that doesn't borrow the handle. It resolves
@@ -1851,6 +1859,8 @@ this release tolerates, and keep each hard change explicit.
 | A dialer that offers X25519MLKEM1024 sends its hello as two 1,200-byte Initial datagrams and pads it with a third (DIAL-8). A refused dial is decided and answered once per datagram, and a retried one decided once per datagram. A hello refused at its first datagram and accepted at its second keeps its charge and holds a pending handshake until the deadline. A one-datagram hello, which only a dialer with classical groups alone sends, is refused at its first datagram and cancelled, and leaves no other attempt behind past the handshake deadline; a hello with no ALPN in common, which spans two, fails as a handshake | ADM-1, ADM-3, ADM-7, API-3 |
 | On the deterministic scheduler, with no tokio runtime, two `bind_with` endpoints with the same seeded inputs, plan and UTC origin send byte-identical datagrams through a Retry handshake and an echoed stream, in one process and in fresh processes. Leaving out any seeded input, or changing the seed or the UTC origin, changes the bytes, and host time doesn't | API-2, TLS-9, ADM-10, DEP-2 |
 | Cancelled reads lose no data; cancelled writes keep their order; concurrent streams keep their data apart; a transfer larger than the receive window completes; a header read leaves the rest of a larger body in `quinn-proto`; a 64 KiB run of small frames comes from one request | DRV-4–DRV-6 |
+| A write the peer's window can't take waits at the default write-ahead and returns at once on a stream that raised it; `set_write_ahead` caps at 256 KiB | DRV-4, API-5 |
+| A rebind starts only after the old socket closed, also when a connection task drops the last handle on another thread | SOCK-9 |
 | Dropping the last `Conn` closes the connection | DRV-7 |
 | GRO segments don't share an allocation | DRV-3 |
 | A stopped stream returns its credit; a cancelled `accept_bi` hands its stream to the next call | DRV-9, DRV-10 |
@@ -3072,7 +3082,11 @@ Changed:
 ## 17at. Changes in version 0.48
 
 An 8 MB BPv1 part of 65,831 bytes stalled each writer on a 64 KiB
-write-ahead. A 256 KiB write-ahead lets a writer queue several parts. Every
+write-ahead. A 256 KiB write-ahead lets a writer queue several parts. It
+also lets a peer that stops reading take 192 KiB more of a stream's output
+before a write waits, which breaks the output bounds and stall checks of
+services that count a returned write as written. So each stream chooses:
+the default stays 64 KiB, and BPv1's data stream raises it. Every
 transmit also locked the socket cell to read the current socket. Connection
 tasks now keep a handle and refresh it only when the socket's generation
 changes. A GSO fallback that the socket blocked part-way dropped the
@@ -3080,12 +3094,13 @@ datagrams it hadn't sent yet, and QUIC then retransmitted them as loss.
 
 Changed:
 
-- **DRV-4.** `WRITE_AHEAD_BYTES` is 256 KiB. A peer that stops reading pins
-  each blocked writer's chunk plus 256 KiB per stream.
+- **DRV-4.** Each stream has its own write-ahead: 64 KiB
+  (`WRITE_AHEAD_BYTES`) by default, up to 256 KiB (`MAX_WRITE_AHEAD_BYTES`).
+- **API-5.** `SendStream::set_write_ahead` and `SendStream::write_ahead`.
 - **SOCK-9.** The endpoint task and connection tasks keep a handle to the
   current socket and drop it on a generation change. The last handle's drop
   closes the socket and wakes the rebind, which no longer polls each
-  millisecond.
+  millisecond. The rebind always waits for that wake-up (V12 F-1006).
 - **SOCK-13.** A retried datagram the socket refuses with `WouldBlock` ends
   the send with an error that names the bytes already sent. The connection
   counts them as sent and keeps the rest instead of dropping it.
@@ -3094,3 +3109,5 @@ Changed:
   `zakura.quic.socket.max_burst_datagrams`.
 - **API-9.** `ConnLoad` holds `path_sent_packets` and `path_lost_packets`.
 - **§16.** The GSO fallback row covers a retry the socket blocks part-way.
+  New rows: a per-stream write-ahead, and a rebind that waits for the old
+  socket to close.

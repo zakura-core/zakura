@@ -144,7 +144,7 @@ fn holder_policy_defaults_to_spread_with_four_decode_workers() {
     assert!(old.validate().is_ok());
 }
 
-/// Plan 15: `max_degraded_holder_fraction` parses from TOML, defaults to
+/// `max_degraded_holder_fraction` parses from TOML, defaults to
 /// 0.2, and must be between 0 and 1. Old configs without it still parse.
 #[test]
 fn max_degraded_holder_fraction_parses_and_stays_in_bounds() {

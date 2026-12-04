@@ -52,7 +52,7 @@ impl BlockTable {
             self.admitting_bytes(),
             MAX_ADMITTING_META_BYTES
         );
-        // Plan 14: each stripe's verifying counts are its part charges by slot.
+        // Each stripe's verifying counts are its part charges by slot.
         for (block_id, block) in &self.blocks {
             let mut charged: HashMap<(u32, u32), u32> = HashMap::new();
             for &(index, _, _) in block.part_charges.keys() {

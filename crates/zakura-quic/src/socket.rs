@@ -703,11 +703,12 @@ impl<S: UdpIo> SocketCell<S> {
             .take();
         self.generation.send_modify(|generation| *generation += 1);
         if let Some((old, released)) = old {
-            let weak = zakura_rt::sync::downgrade(&old);
             drop(old);
-            if weak.strong_count() > 0 {
-                let _ = zakura_rt::time::timeout(Duration::from_secs(1), released.notified()).await;
-            }
+            // The last handle's drop closes the socket and then stores a
+            // permit in `released`. Wait for that permit whoever drops last:
+            // a zero strong count only says the drop started, not that the
+            // socket closed (SOCK-9).
+            let _ = zakura_rt::time::timeout(Duration::from_secs(1), released.notified()).await;
         }
         let io = rebind()?;
         *self.current.lock().unwrap_or_else(PoisonError::into_inner) = Some(SocketHandle::new(io));
@@ -1417,6 +1418,83 @@ mod batch_tests {
         }
         let error = io.try_recv_batch(&mut bufs, &mut metas).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    }
+
+    /// A socket whose close takes a while and is recorded.
+    #[derive(Debug)]
+    struct SlowClose {
+        closed: Arc<AtomicBool>,
+    }
+
+    impl Drop for SlowClose {
+        fn drop(&mut self) {
+            std::thread::sleep(Duration::from_millis(2));
+            self.closed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl UdpIo for SlowClose {
+        async fn readable(&self) -> io::Result<()> {
+            Ok(())
+        }
+
+        async fn writable(&self) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn try_recv(&self, _buf: &mut [u8]) -> io::Result<Option<RecvMeta>> {
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+
+        fn try_send(&self, _transmit: &Transmit, _contents: &[u8]) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn gso(&self) -> bool {
+            false
+        }
+
+        fn mtud_allowed(&self) -> bool {
+            false
+        }
+    }
+
+    /// SOCK-9: a rebind starts only after the old socket closed, whichever
+    /// holder drops the last handle. A connection task drops its handle on
+    /// another thread as the rebind starts, so the rounds cover both orders.
+    /// No round can force the last drop into the instant between the
+    /// endpoint's drop and its wait, so `replace` must not read the strong
+    /// count at all.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rebind_waits_until_the_old_socket_closes() {
+        for _ in 0..200 {
+            let closed = Arc::new(AtomicBool::new(false));
+            let cell = SocketCell::new(SlowClose {
+                closed: Arc::clone(&closed),
+            });
+            let held = cell.get().expect("a new cell holds its socket");
+            let start = Arc::new(std::sync::Barrier::new(2));
+            let dropper = {
+                let start = Arc::clone(&start);
+                std::thread::spawn(move || {
+                    start.wait();
+                    drop(held);
+                })
+            };
+            start.wait();
+            cell.replace(|| {
+                assert!(
+                    closed.load(Ordering::SeqCst),
+                    "the rebind started before the old socket closed"
+                );
+                Ok(SlowClose {
+                    closed: Arc::default(),
+                })
+            })
+            .await
+            .unwrap();
+            dropper.join().unwrap();
+        }
     }
 }
 

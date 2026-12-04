@@ -2061,7 +2061,7 @@ async fn cancelled_read_keeps_a_reply_that_carries_data() {
     .unwrap();
 }
 
-/// DRV-4 and OBS-12: a write waits once more than 256 KiB is queued, and the
+/// DRV-4 and OBS-12: a write waits once more than 64 KiB is queued, and the
 /// driver reports the queued bytes and the time spent blocked.
 #[tokio::test]
 async fn write_ahead_is_bounded_and_reported() {
@@ -2075,11 +2075,39 @@ async fn write_ahead_is_bounded_and_reported() {
             )
             .await
             .is_err(),
-            "1 MiB can't pass a 64 KiB window plus 256 KiB of write-ahead"
+            "1 MiB can't pass a 64 KiB window plus 64 KiB of write-ahead"
         );
         let stats = conn.stats().await.unwrap();
         assert!(stats.driver.queued_send_bytes >= 512 * 1024, "{stats:?}");
         assert!(stats.driver.send_blocked > Duration::ZERO, "{stats:?}");
+    })
+    .await
+    .unwrap();
+}
+
+/// DRV-4: each stream sets its own write-ahead, up to 256 KiB. A write the
+/// peer's window can't take waits at the default and returns at once on a
+/// stream that raised it.
+#[tokio::test]
+async fn write_ahead_is_set_per_stream() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let (_server, _client, conn, _inbound) = held_pair_with(&small_windows(), 64).await;
+        let part = vec![0; 100 * 1024];
+        let (mut default, _recv) = conn.open_bi().await.unwrap();
+        assert_eq!(default.write_ahead(), crate::WRITE_AHEAD_BYTES);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), default.write_all(&part))
+                .await
+                .is_err(),
+            "100 KiB past a 64 KiB window waits at the default write-ahead"
+        );
+        let (mut raised, _recv) = conn.open_bi().await.unwrap();
+        raised.set_write_ahead(usize::MAX);
+        assert_eq!(raised.write_ahead(), crate::MAX_WRITE_AHEAD_BYTES);
+        tokio::time::timeout(Duration::from_millis(200), raised.write_all(&part))
+            .await
+            .expect("a raised write-ahead holds 100 KiB without waiting")
+            .unwrap();
     })
     .await
     .unwrap();

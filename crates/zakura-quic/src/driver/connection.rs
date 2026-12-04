@@ -429,7 +429,7 @@ pub(crate) async fn run<S: UdpIo>(params: ConnTaskParams<S>) {
         let more_to_send = task.more_to_send;
 
         // Local inputs come before the datagram queue: they are bounded (one
-        // read in flight and 256 KiB of write-ahead per stream) and wait on
+        // read in flight and a bounded write-ahead per stream) and wait on
         // network progress themselves, while a peer can keep the queue full.
         // Datagrams first would let a flood starve close, limits, shutdown
         // and the PATH-3 check.
@@ -1865,10 +1865,12 @@ mod tests {
     async fn a_partial_send_keeps_the_unsent_datagrams() {
         let mut task = task();
         let segment = 1200;
+        let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         // Each byte holds its segment's index, below 4, so the cast is exact.
         let contents: Vec<u8> = (0..4 * segment).map(|i| (i / segment) as u8).collect();
         let transmit = Transmit {
-            destination: "127.0.0.1:9".parse().unwrap(),
+            destination: peer.local_addr().unwrap(),
             ecn: None,
             size: contents.len(),
             segment_size: Some(segment),
@@ -1883,14 +1885,28 @@ mod tests {
         task.park_unsent(transmit, contents, &error);
         assert_eq!(task.counters.datagrams_sent, 3);
         assert_eq!(task.counters.transmits, 1);
-        let (rest, rest_contents) = task.blocked.take().expect("the rest waits");
+        let (rest, rest_contents) = task.blocked.as_ref().expect("the rest waits");
         assert_eq!(rest.size, segment);
         assert_eq!(rest.segment_size, None);
-        assert_eq!(rest_contents, vec![3u8; segment]);
+        assert_eq!(rest_contents[..rest.size], vec![3u8; segment]);
+        let destination = rest.destination;
+
+        // The next transmit on a writable socket sends the kept datagram
+        // first.
+        let socket = task.socket.get().expect("no rebind runs");
+        socket.writable().await.unwrap();
+        drop(socket);
+        task.transmit();
+        assert!(task.blocked.is_none(), "the writable socket took the rest");
+        assert!(task.counters.datagrams_sent >= 4);
+        let mut received = vec![0; 2 * segment];
+        let (len, _) = peer.recv_from(&mut received).unwrap();
+        assert_eq!(received[..len], vec![3u8; segment]);
 
         // A refusal before anything left keeps the whole transmit.
+        let sent = task.counters.datagrams_sent;
         let whole = Transmit {
-            destination: rest.destination,
+            destination,
             ecn: None,
             size: 2 * segment,
             segment_size: Some(segment),
@@ -1903,7 +1919,7 @@ mod tests {
         );
         let (kept, _) = task.blocked.take().unwrap();
         assert_eq!((kept.size, kept.segment_size), (2 * segment, Some(segment)));
-        assert_eq!(task.counters.datagrams_sent, 3);
+        assert_eq!(task.counters.datagrams_sent, sent);
     }
 
     /// `rate_in` measures what the link delivered. A reader

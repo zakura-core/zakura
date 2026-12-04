@@ -123,8 +123,9 @@ impl HavePacing {
     }
 }
 
-/// How the proposer chooses and ranks holders for a solved block.
-#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+/// How the proposer chooses and ranks holders for a solved block. The node's
+/// default is [`ZakuraBpv1Config`]'s, `Spread`.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HolderPolicy {
     /// Admit holders by the median seed-arrival rule.
@@ -134,7 +135,6 @@ pub enum HolderPolicy {
     /// holder's fanout is priced with its path loss at no more than
     /// [`super::paths::HOLDER_EGRESS_BYTES_PER_SEC`], so a holder's push
     /// drains in about one part's fanout time, not two or three.
-    #[default]
     Spread,
 }
 
@@ -170,11 +170,11 @@ pub struct ZakuraBpv1Config {
     /// `spread` admits near, low-loss neighbours first, one per pushed part,
     /// and gives each holder at most its even share of a stripe's pushed
     /// parts: at most two at 2 MB and 8 MB over 79 neighbours, or one with
-    /// `proposer_source_first_push`. It prices each
-    /// holder's fanout with its path loss at no more than 80 MB/s, deals the
-    /// pushed parts slot by slot across the stripes, and queues the seeds of
-    /// the longest links first. Only the proposer reads this setting, so
-    /// nodes with either value interoperate.
+    /// `proposer_source_first_push`. It prices each holder's fanout with its
+    /// path loss at no more than 80 MB/s, deals the pushed parts slot by slot
+    /// across the stripes, and queues the seeds of the longest links first.
+    /// Only the proposer reads this setting, so nodes with either value
+    /// interoperate.
     pub holder_policy: HolderPolicy,
     /// Path loss above the median peer loss at which a peer is degraded, in
     /// parts per million. Default: 25,000 (2.5%). Must be at most 1,000,000.
@@ -207,9 +207,9 @@ pub struct ZakuraBpv1Config {
     ///
     /// A peer whose path RTT is at most this is nearby. With a nonzero value,
     /// the `Have` initial group takes the nearby peers first, nearest first,
-    /// but every fourth slot stays random.
-    /// The pull planner asks a nearby `BlockDone` peer for a missing source
-    /// part without waiting for a repair round. Once a stripe needs at most
+    /// but every fourth slot stays random. The pull planner asks a nearby
+    /// `BlockDone` peer for a missing source part without waiting for a
+    /// repair round. Once a stripe needs at most
     /// four more parts, the planner pulls a missing source part from a
     /// nearby peer that announced it or sent `BlockDone`, even while the push
     /// of that part from a peer more than 50 ms away is still pending. It

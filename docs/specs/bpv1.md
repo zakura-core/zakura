@@ -967,7 +967,7 @@ A node SHOULD send `BlockDone` to every peer that knows the block. The proposer
 SHOULD send `BlockDone` right after `HeaderMeta`, so no neighbour forwards the
 block's parts back to it. A repair round MAY ask a `BlockDone` peer for any part;
 a normal pull asks only announcers, or a nearby `BlockDone` peer under the
-experimental nearby rescue (section 7).
+nearby rescue (section 7).
 
 A repeat returns `Disconnect` while the receiver retains the block's peer view.
 A `BlockDone` for an unknown or retired block follows section 3: the receiver
@@ -1169,8 +1169,8 @@ verified parts to the initial group at once. Every other peer becomes eligible
 at admission plus `advert_delay`, and then receives one `Have` of the parts it
 still lacks. At both times the node skips a part that the peer announced or
 sent, and a stripe or block the peer finished. Flagged `Have`s, `Have`s to the
-proposer, seeds, and repair are not paced. Under the experimental nearby
-rescue (section 7), the nearby peers take the ranked slots first, nearest
+proposer, seeds, and repair are not paced. Under the nearby rescue
+(section 7), the nearby peers take the ranked slots first, nearest
 first. Every fourth slot stays random, and the other slots follow the rule
 above.
 

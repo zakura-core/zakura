@@ -130,7 +130,6 @@ fn holder_policy_defaults_to_spread_with_four_decode_workers() {
     use super::config::{HolderPolicy, ZakuraBpv1Config, DEFAULT_DECODE_CONCURRENCY};
     let bpv1 = Config::default().zakura.bpv1;
     assert_eq!(bpv1.holder_policy, HolderPolicy::Spread);
-    assert_eq!(HolderPolicy::default(), HolderPolicy::Spread);
     assert_eq!(bpv1.decode_concurrency, 4);
     assert_eq!(DEFAULT_DECODE_CONCURRENCY, 4);
     let old: ZakuraBpv1Config = toml::from_str(

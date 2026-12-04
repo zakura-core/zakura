@@ -172,11 +172,13 @@ fn format_upgrades(
             "move finalized transaction bodies into static files",
             Version::new(32, 0, 0),
         )),
-        // Existing UTXO entries keep their encoding. Post-quantum coins get an encoding of
-        // their own, which no earlier entry can have, so nothing needs rewriting.
+        // Reuse the existing cache: existing UTXO entries keep their encoding, and
+        // post-quantum coins get an encoding of their own that no earlier entry can have,
+        // so nothing needs rewriting. Format 32 binaries can't read a post-quantum coin, so
+        // this is a major version, which keeps them from opening the database.
         Box::new(no_migration::NoMigration::new(
             "record post-quantum coins in the UTXO set",
-            Version::new(32, 1, 0),
+            Version::new(33, 0, 0),
         )),
     ] as [Box<dyn DiskFormatUpgrade>; 16])
         .into_iter()
@@ -1190,7 +1192,8 @@ fn vct_format_changes_include_root_auth_metadata_updates() {
     assert_eq!(upgrades[10].version(), Version::new(32, 0, 0));
     assert!(upgrades[10].is_reusable_major_upgrade());
     assert!(!upgrades[10].needs_migration());
-    assert_eq!(upgrades[11].version(), Version::new(32, 1, 0));
+    assert_eq!(upgrades[11].version(), Version::new(33, 0, 0));
+    assert!(upgrades[11].is_reusable_major_upgrade());
     assert!(!upgrades[11].needs_migration());
     assert!(
         !upgrades[3].needs_migration(),

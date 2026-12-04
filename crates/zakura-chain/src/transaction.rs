@@ -644,7 +644,9 @@ impl Transaction {
         network: &Network,
         spend_height: block::Height,
     ) -> CoinbaseSpendRestriction {
-        if self.outputs().is_empty() || network.should_allow_unshielded_coinbase_spends() {
+        // Post-quantum outputs are transparent, so they count as transparent outputs here.
+        let has_transparent_outputs = !self.outputs().is_empty() || !self.pq_outputs().is_empty();
+        if !has_transparent_outputs || network.should_allow_unshielded_coinbase_spends() {
             // we know this transaction must have shielded outputs if it has no
             // transparent outputs, because of other consensus rules.
             CheckCoinbaseMaturity { spend_height }

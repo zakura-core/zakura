@@ -49,6 +49,8 @@ use super::super::TypedColumnFamily;
 
 #[cfg(test)]
 mod contention;
+#[cfg(test)]
+mod pq_coins;
 
 /// The name of the transaction hash by spent outpoints column family.
 pub const TX_LOC_BY_SPENT_OUT_LOC: &str = "tx_loc_by_spent_out_loc";
@@ -902,10 +904,11 @@ impl DiskWriteBatch {
         let tx_loc_by_transparent_addr_loc =
             db.cf_handle("tx_loc_by_transparent_addr_loc").unwrap();
 
-        // Index the transparent addresses that spent in this transaction.
+        // Index the transparent addresses that spent in this transaction, and the
+        // spenders of its legacy and PQ inputs. PQ coins have no address.
         //
         // Coinbase inputs represent new coins, so there are no UTXOs to mark as spent.
-        for spent_outpoint in transaction.inputs().iter().filter_map(Input::outpoint) {
+        for spent_outpoint in transaction.spent_outpoints() {
             let spent_utxo = spent_utxos_by_outpoint
                 .get(&spent_outpoint)
                 .expect("unexpected missing spent output");

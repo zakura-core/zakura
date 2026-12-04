@@ -450,14 +450,12 @@ that validation.
 A seed is a part the proposer sends a neighbour unasked. The proposer builds
 its seed plan when the block is solved, from its live sessions and path
 estimates (decision-19, section 7). After it queues `HeaderMeta` and
-`BlockDone` to a neighbour, it writes a `Have` with the push flag on that
-neighbour's data stream, then the parts it flags. The relay flag marks the
+`BlockDone` to a neighbour, it writes each part it flags on that neighbour's
+data stream directly behind a one-index `Have` with the push flag. The relay flag marks the
 neighbour's _pushed seeds_: the deal-1 seeds the neighbour pushes onward. The
 neighbour that receives a part as a pushed seed is that part's _holder_.
 deal-2 cover copies and direct copies carry the push flag only. Relay-flagged
-seeds go first. A flagged `Have` lists at most `MAX_HAVE_INDICES` indices, so
-a longer batch goes out as several flagged `Have`s, each ahead of its own
-parts. The proposer skips an index that the neighbour announced or sent, or
+seeds go first. The proposer skips an index that the neighbour announced or sent, or
 that the proposer already flagged or sent on the connection, and every index of
 a stripe or block the neighbour finished. It sends no unflagged `Have`.
 
@@ -488,21 +486,22 @@ conditions:
 - the peer has not announced the part, sent it, or reported `StripeDone` for
   its stripe or `BlockDone` for the block.
 
-The forwarding skip rules in section 6 also apply. The holder first writes a
-`Have` with the push flag that lists the indices it will push to the peer. It
-then writes those parts behind the flagged `Have` on the same data stream. The
-flag therefore arrives before its parts, and the receiver authorizes each
-pushed part from the `Part` prefix alone. The flagged `Have` also announces the
-parts, so the holder sends no second `Have` for them.
+The forwarding skip rules in section 6 also apply. The holder writes each
+pushed part directly behind a one-index `Have` with the push flag on the same
+data stream. The flag therefore arrives just before its part, and the receiver
+authorizes the pushed part from the `Part` prefix alone. The flagged `Have`
+also announces the part, so the holder sends no second `Have` for it. The
+receiver learns of a queued push only when the holder writes it, so until then
+it MAY pull the part from another announcer. One flagged `Have` per part costs
+a few bytes per part. In exchange, the holder can order and cancel each queued
+push on its own.
 
 A node other than the proposer MUST flag and push only its own pushed seeds,
 whichever source delivered them. It MUST NOT push any other part. It MUST NOT
 flag more than `n - k` indices of one stripe on one connection, and it MUST NOT
 set the relay flag. It MUST NOT flag an index that it already announced on the
 connection; a pushed seed learned after its unflagged `Have` went out is not
-pushed to that peer. A flagged `Have` lists at most
-`MAX_HAVE_INDICES` indices, so a longer push goes out as several flagged
-`Have`s, each ahead of its own parts. When the peer announces or sends a part
+pushed to that peer. When the peer announces or sends a part
 before its queued push is written, the holder skips the write.
 
 A receiver counts flags per stripe of an admitted block per connection when it
@@ -919,9 +918,10 @@ requester keeps the `Want` live until it reads that `WantEnd`, so it cannot
 reuse an id or a set that the server still holds.
 
 A requester that no longer needs the parts keeps the reservation live until
-`WantEnd` or session retirement. A local pull timeout (`SLOW_X * estimated` or
-hard deadline `8 s + outstanding_bytes / 100 KB/s`) MAY send another `Want` to
-another server; it MUST NOT revoke the first reservation.
+`WantEnd` or session retirement. A local pull timeout (`SLOW_X * estimated`,
+at least the path RTT plus `PULL_LATE_GRACE` = 50 ms, or hard deadline
+`8 s + outstanding_bytes / 100 KB/s`) MAY send another `Want` to another
+server; it MUST NOT revoke the first reservation.
 
 #### `StripeDone` — Announcement, discriminator 5
 
@@ -1242,7 +1242,13 @@ parts, until each subscriber's `StripeDone` or `BlockDone` stops it.
 ### Scheduler
 
 A connection's data stream is one FIFO shared by all blocks. The sender SHOULD
-write parts in the order it queued them. The node MUST bound per-peer and
+write parts in the order it queued them, with two exceptions. A holder queues
+each push of a block in the peer's stripe rotation: ahead of the first queued
+push of the same block whose stripe comes later in that rotation, and so ahead
+of every item behind that push. When the next item is a holder push, the
+sender first writes the earliest queued `Want` reply or `WantEnd`. Replies keep
+their own order, so a `WantEnd` still follows the parts it answered. The node
+MUST bound per-peer and
 node-wide queue bytes. A full queue for one peer MUST NOT block another peer.
 QUIC send windows follow the regulation design's sizing target.
 
@@ -1346,8 +1352,11 @@ on a `Have` when all of these hold:
 
 The committed parts are every pull the node planned from the announcer,
 including one the session has not yet sent, and the flagged pushes the
-announcer still owes. The announcer writes those pushes ahead of a later pull
-on the same data stream. Only a collecting block owes parts: a block that falls
+announcer still owes. The announcer writes each flagged push directly behind
+its `Have`, so every push the node counts is already on the stream ahead of a
+later pull's reply. A reply MAY overtake holder pushes that the announcer has
+queued but not yet written. The node has not seen their flags, so it counts
+none of them. Only a collecting block owes parts: a block that falls
 back drops its pending pulls and pushes.
 
 A node MAY pipeline pulls, a policy that the `pipeline_pulls` setting
@@ -1584,7 +1593,7 @@ The leading stripe rotates across the neighbours that hold seeds of more than
 one stripe. It releases that neighbour's direct copies once the
 connection's data writer has nothing queued or in flight, so they follow the
 neighbour's own seeds and wait for no other connection. Each release takes up
-to `COPY_BATCH` copies behind one push-flagged `Have`. Before each copy the
+to `COPY_BATCH` copies, each behind its own one-index push-flagged `Have`. Before each copy the
 proposer drops it when the neighbour announced, sent, or was sent the part,
 reported `StripeDone` for its stripe or `BlockDone` for the block, or can
 already decode the stripe (section 6). These checks, not a budget, stop the
@@ -1723,7 +1732,7 @@ registry.
 | `MAX_PROPOSER_SUBS` | `TBD` | Required. Accepted proposer subscriptions per node. |
 | `CHILD_BUDGET` | `TBD` | Required before the subscription extension ships. The experiments capped accepted subscriptions at `1.0 * degree`, about 1.4 blocks at degree 28 and 20 entry peers. |
 | `HAVE_FLUSH_MS`; `HAVE_FLUSH_COUNT` | 2 ms; 32 indices | Experimental. |
-| `COPY_BATCH` | 8 direct copies | Experimental. Copies the proposer releases to an idle data writer behind one flagged `Have`. |
+| `COPY_BATCH` | 8 direct copies | Experimental. Copies the proposer releases to an idle data writer at once, each behind its own flagged `Have`. |
 | `Have` initial group; `advert_delay` | main's `advert_window_full_block` (32) to `advert_window_small_block` (64) by body size; 500 ms | Main's block gossip settings (decision-26). BPv1 adds no setting. |
 | `TIE_BUCKET` | 2 ms | Supplier arrivals within one step tie. Healthy peers win a tie, then the peer that owes fewer bytes, then each node's own random order. |
 | `MISS_HALF_LIFE`; `DEGRADED_MISSES` | 90 s; 3 misses | Experimental. Each late pull or push deadline adds one miss. A peer at three decayed misses is degraded. |

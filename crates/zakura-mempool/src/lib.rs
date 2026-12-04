@@ -20,7 +20,7 @@ mod arbitrary;
 pub use config::{Config, ShieldedPool};
 pub use error::MempoolError;
 pub use storage::{
-    standardness, standardness_with_pq, EffectsRejection, ExactTipRejectionError,
+    standardness, EffectsRejection, ExactTipRejectionError,
     NonStandardTransactionError, RejectionError, SameEffectsChainRejectionError,
     SameEffectsTipRejectionError, Storage, StorageStats,
 };

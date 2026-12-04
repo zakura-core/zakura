@@ -60,9 +60,10 @@ pub fn stall_base(paths: &PeerPaths, coding: &Coding) -> Duration {
     .max(STALL_BASE_FLOOR)
 }
 
-/// The shortest stall interval before the first repair round. Holder pushes
-/// arrive in bursts, and a shorter first round releases the body claim and
-/// pulls parts that are still in flight.
+/// The shortest stall interval before the first repair round. Part proofs
+/// wait for the blocking pool and holder pushes arrive in bursts, so on a
+/// near link a shorter first round releases the body claim and pulls parts
+/// that are still in flight or in proof.
 pub const STALL_BASE_FLOOR: Duration = Duration::from_millis(250);
 
 /// The extra grace a holder's push gets past twice the holder's RTT before it

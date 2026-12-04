@@ -1,4 +1,4 @@
-//! Transparent address indexes for non-finalized blocks.
+//! Transparent address and post-quantum (PQ) key indexes for non-finalized blocks.
 
 use std::{
     collections::HashMap,
@@ -7,7 +7,7 @@ use std::{
 };
 
 use zakura_chain::{
-    amount::{Amount, NegativeAllowed},
+    amount::{Amount, NegativeAllowed, NonNegative},
     block::BlockRef,
     parameters::Network,
     transparent,
@@ -17,13 +17,17 @@ use crate::{
     request::ContextuallyVerifiedBlock, OutputLocation, TransactionIndex, TransactionLocation,
 };
 
-/// The transparent transfers of one non-finalized block, by address.
+/// The transparent transfers of one non-finalized block, by address and by PQ key.
 ///
 /// Built once when the block is pushed. Every chain containing the block shares it, so
-/// finalizing or forking never copies another chain's address index.
+/// finalizing or forking never copies another chain's address index. A reorg removes it with
+/// its block.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct BlockTransparentTransfers {
     by_address: HashMap<AddressKey, AddressBlockTransfers, BuildHasherDefault<KeyHasher>>,
+
+    /// The PQ coins the block creates and spends, by the lock of each coin.
+    by_pq_key: HashMap<transparent::PqLock, AddressBlockTransfers>,
 }
 
 /// A transparent address with its hash, so a query over many blocks hashes it once.
@@ -71,7 +75,7 @@ impl Hasher for KeyHasher {
     }
 }
 
-/// One address's transparent transfers in one block.
+/// One address's or one PQ key's transparent transfers in one block.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct AddressBlockTransfers {
     /// The block's change to the address balance.
@@ -89,13 +93,16 @@ pub(crate) struct AddressBlockTransfers {
 }
 
 impl BlockTransparentTransfers {
-    /// Indexes the transparent outputs `block` creates and spends, by address.
+    /// Indexes the transparent outputs `block` creates and spends, legacy outputs by address
+    /// and PQ outputs by key.
     ///
     /// # Panics
     ///
     /// Outside tests, if `block.spent_outputs` omits an output a transparent input spends.
+    /// Always, if it omits an output a PQ input spends.
     pub(crate) fn new(block: &ContextuallyVerifiedBlock, network: &Network) -> Self {
         let mut by_address: HashMap<_, AddressBlockTransfers, _> = HashMap::default();
+        let mut by_pq_key: HashMap<_, AddressBlockTransfers> = HashMap::default();
 
         for (transaction_index, transaction) in block.block.view().transactions().enumerate() {
             let transaction_location =
@@ -157,14 +164,52 @@ impl BlockTransparentTransfers {
                     ),
                 ));
             }
+
+            // PQ output `j` follows the legacy outputs, at output index `n + j`.
+            let legacy_output_count = transaction.outputs().len();
+            for (pq_index, output) in transaction.pq_outputs().iter().enumerate() {
+                let transfers = by_pq_key.entry(output.lock).or_default();
+                transfers.receive(output.value());
+                transfers.created.push(OutputLocation::from_usize(
+                    block.height,
+                    transaction_index,
+                    legacy_output_count + pq_index,
+                ));
+            }
+
+            for input in transaction.pq_inputs() {
+                let spent_output = block
+                    .spent_outputs
+                    .get(&input.outpoint)
+                    .expect("contextual validation resolves the coin each PQ input spends");
+                let spent = spent_output
+                    .utxo
+                    .pq_output()
+                    .expect("contextual validation refuses a PQ input that spends a legacy coin");
+                let transfers = by_pq_key.entry(spent.lock).or_default();
+                transfers.spend(spent.value());
+                transfers.spent.push((
+                    transaction_location.index,
+                    OutputLocation::from_outpoint(
+                        TransactionLocation::from_usize(
+                            spent_output.utxo.height,
+                            spent_output.tx_index_in_block,
+                        ),
+                        &input.outpoint,
+                    ),
+                ));
+            }
         }
 
-        Self { by_address }
+        Self {
+            by_address,
+            by_pq_key,
+        }
     }
 
-    /// Returns true if the block has no transparent transfers to indexed addresses.
+    /// Returns true if the block has no transparent transfers to indexed addresses or PQ keys.
     pub(crate) fn is_empty(&self) -> bool {
-        self.by_address.is_empty()
+        self.by_address.is_empty() && self.by_pq_key.is_empty()
     }
 
     /// Returns `address`'s transfers in this block, if it has any.
@@ -174,6 +219,25 @@ impl BlockTransparentTransfers {
 }
 
 impl AddressBlockTransfers {
+    /// Adds a created output's `value` to the balance and the received total.
+    fn receive(&mut self, value: Amount<NonNegative>) {
+        self.balance = (self.balance
+            + value
+                .constrain()
+                .expect("NonNegative values are always valid NegativeAllowed values"))
+        .expect("total UTXO value has already been checked");
+        self.received += u64::from(value);
+    }
+
+    /// Subtracts a spent output's `value` from the balance.
+    fn spend(&mut self, value: Amount<NonNegative>) {
+        self.balance = (self.balance
+            - value
+                .constrain()
+                .expect("NonNegative values are always valid NegativeAllowed values"))
+        .expect("total UTXO value has already been checked");
+    }
+
     /// Returns the block's change to the address balance.
     pub(crate) fn balance(&self) -> Amount<NegativeAllowed> {
         self.balance

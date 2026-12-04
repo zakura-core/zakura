@@ -977,7 +977,9 @@ fn bpv1_layout_passes_frame_suite_and_matches_family() {
 /// The control stream outranks the data stream (spec: "The control stream
 /// MUST have higher write priority than the data stream"), and a block in
 /// flight outranks header sync, block sync and tx relay on one connection.
-/// Tx relay sends below block sync.
+/// Tx relay stays at block sync's priority. Below it, a long block-sync
+/// batch would hold tx-relay writes past their deadlines, and tx relay
+/// would park the peer for this node's own scheduling.
 #[test]
 fn bpv1_streams_outrank_the_other_services() {
     use crate::zakura::{
@@ -988,12 +990,9 @@ fn bpv1_streams_outrank_the_other_services() {
     assert!(control.priority > data.priority);
     let header_sync = CommonMessage::LAYOUT[0].priority;
     assert!(data.priority > header_sync);
-    for bulk in &BLOCK_SYNC_SERVICE_STREAMS {
+    for bulk in BLOCK_SYNC_SERVICE_STREAMS.iter().chain(&TX_RELAY_STREAMS) {
         assert!(header_sync > bulk.priority, "kind {}", bulk.kind);
         assert_eq!(bulk.priority, 0);
-    }
-    for relay in &TX_RELAY_STREAMS {
-        assert!(relay.priority < 0, "kind {}", relay.kind);
     }
 }
 

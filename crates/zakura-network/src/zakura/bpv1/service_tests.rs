@@ -123,7 +123,7 @@ fn pipeline_pulls_is_off_by_default_and_reaches_the_block_config() {
     assert!(block.pipeline_pulls);
 }
 
-/// Plan 15: `max_degraded_holder_fraction` parses from TOML, defaults to
+/// `max_degraded_holder_fraction` parses from TOML, defaults to
 /// 0.2, and must be between 0 and 1. Old configs without it still parse.
 #[test]
 fn max_degraded_holder_fraction_parses_and_stays_in_bounds() {

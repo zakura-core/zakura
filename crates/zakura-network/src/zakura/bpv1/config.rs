@@ -169,7 +169,8 @@ pub struct ZakuraBpv1Config {
     ///
     /// `spread` admits near, low-loss neighbours first, one per pushed part,
     /// and gives each holder at most its even share of a stripe's pushed
-    /// parts: one at 2 MB and 8 MB over 79 neighbours. It prices each
+    /// parts: at most two at 2 MB and 8 MB over 79 neighbours, or one with
+    /// `proposer_source_first_push`. It prices each
     /// holder's fanout with its path loss at no more than 80 MB/s, deals the
     /// pushed parts slot by slot across the stripes, and queues the seeds of
     /// the longest links first. Only the proposer reads this setting, so
@@ -180,9 +181,12 @@ pub struct ZakuraBpv1Config {
     ///
     /// Loss counts from the median over peers, so loss this node causes on
     /// every path, such as outbound drops on a stolen CPU, degrades no peer.
-    /// A degraded peer, or one that turned three pulls or pushes late
-    /// within a few minutes, ranks after healthy peers as a supplier and in
-    /// the `Have` initial group. As proposer with `holder_policy = "spread"`,
+    /// A peer is also degraded once it turns three pull or push deadlines
+    /// late within a few minutes. As a supplier, a degraded peer ranks after
+    /// healthy peers whose estimated arrival falls in the same 2 ms step, and
+    /// its loss and misses already push its estimate later. Under the nearby
+    /// rescue, degraded nearby peers come last in the `Have` initial group's
+    /// nearby slots. As proposer with `holder_policy = "spread"`,
     /// this node pushes through degraded holders only when the healthy
     /// holders are too few.
     pub holder_max_loss_ppm: u32,
@@ -190,14 +194,20 @@ pub struct ZakuraBpv1Config {
     /// exclusion drops. Default: 0.2. Must be between 0 and 1.
     ///
     /// When more holders are degraded, the proposer drops only the worst,
-    /// by excess loss and then by recent misses. With 79 neighbours at most
-    /// 15 drop out, so the pushes never collapse onto a few holders.
+    /// by excess loss and then by recent misses. The share counts the
+    /// candidates that `spread` keeps after it trims them to one per pushed
+    /// part, and the trim already puts degraded peers last. A block with
+    /// fewer pushed parts than neighbours can therefore lose more degraded
+    /// peers to the trim. The trim still keeps one candidate per pushed part,
+    /// or every neighbour when there are fewer, and the cap drops at most
+    /// this share of those.
     pub max_degraded_holder_fraction: f64,
     /// Experimental nearby-peer straggler rescue, in milliseconds. Default:
     /// 0, which turns it off. Must be at most 50.
     ///
     /// A peer whose path RTT is at most this is nearby. With a nonzero value,
-    /// the `Have` initial group takes the nearby peers first, nearest first.
+    /// the `Have` initial group takes the nearby peers first, nearest first,
+    /// but every fourth slot stays random.
     /// The pull planner asks a nearby `BlockDone` peer for a missing source
     /// part without waiting for a repair round. Once a stripe needs at most
     /// four more parts, the planner pulls a missing source part from a

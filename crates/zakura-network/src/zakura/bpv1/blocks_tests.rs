@@ -5308,8 +5308,8 @@ fn source_first_push_is_off_by_default() {
 }
 
 /// decision-21: `transfer = max(t_last − t_sent − min_rtt, t_last − t_first)`;
-/// `bw` is the larger of the samples' recency-weighted rate and `rate_in`
-/// (Plan 14), and one fast response lifts the pull cap.
+/// `bw` is the larger of the samples' recency-weighted rate and `rate_in`,
+/// and one fast response lifts the pull cap.
 #[test]
 fn decision21_rate_samples_set_bw_and_lift_the_pull_cap() {
     let t0 = Instant::now();
@@ -6904,7 +6904,7 @@ fn granted_stripe_slots(step: &BlockStep, to: NodeId) -> Vec<(u32, u32)> {
         .collect()
 }
 
-/// B5: a stripe one part short repairs on its own clock while another
+/// A stripe one part short repairs on its own clock while another
 /// stripe still trickles in. With one block-wide clock, each part of
 /// stripe 1 restarted the stall interval, so stripe 0 waited at `k - 1`
 /// until stripe 1 stopped.
@@ -7081,7 +7081,7 @@ fn nearby_config(nearby_ms: u64) -> BlockConfig {
     config
 }
 
-/// B5 Part 2A: with the nearby rescue on, the `Have` initial group takes
+/// With the nearby rescue on, the `Have` initial group takes
 /// the nearby peers first, nearest first, even when slow upload estimates
 /// rank them last. Off, the group follows main's arrival ranking.
 #[test]
@@ -7169,7 +7169,7 @@ fn nearby_peers_never_take_the_random_have_group_slot() {
     );
 }
 
-/// B5 Part 2A: in a stripe's tail, a nearby peer that announced a missing
+/// In a stripe's tail, a nearby peer that announced a missing
 /// source part, or a nearby `BlockDone` peer, serves it at once, although a
 /// distant holder's push of it is still pending and its late time is
 /// 390 ms off. The proposer is never asked, and no repair round runs. Off,
@@ -7311,7 +7311,7 @@ fn a_full_nearby_window_waits_for_room_and_retries_the_tail_rescue() {
     table.assert_invariants();
 }
 
-/// Plan 15 Fix 3.3: in a stripe's tail, open distant `Want`s that fill
+/// In a stripe's tail, open distant `Want`s that fill
 /// `k` no longer block the nearby rescue. A nearby peer that announced a
 /// part, and a nearby `BlockDone` peer, each race a distant claim, the
 /// distant peer counts as tried for that slot, and `held + claims` stays
@@ -7557,7 +7557,7 @@ fn pipeline_pulls_sends_a_second_want_before_proof() {
     );
 }
 
-/// Plan 14: a slot whose copy from one peer waits for its proof is not
+/// A slot whose copy from one peer waits for its proof is not
 /// asked of another peer. A failed proof of that copy reopens the slot and
 /// plans the stripe again at once.
 #[test]
@@ -7606,7 +7606,7 @@ fn pending_proof_dedup_suppresses_duplicate_want() {
     assert_eq!(granted_slots(&replan, supplier), vec![0]);
 }
 
-/// Plan 14: with `pipeline_pulls`, a part that arrived under a
+/// With `pipeline_pulls`, a part that arrived under a
 /// `Want` frees its room before its proof while the node's unverified
 /// parts stay below four times `verify_concurrency`. At that backlog the
 /// arrived part stays owed, and the room returns once proofs drain.
@@ -7693,7 +7693,7 @@ fn owed_by_session_restores_backpressure_under_proof_backlog() {
     assert!(plan(&mut table, 2) > 0, "the drained queue pipelines again");
 }
 
-/// Plan 14: a fast supplier that turns pulls late, or loses packets, falls
+/// A fast supplier that turns pulls late, or loses packets, falls
 /// behind a healthy supplier of the same RTT at once. Three misses mark it
 /// degraded; the score halves every 90 s, and the mark clears. A lower
 /// delivery rate lowers the recency-weighted rate within a few samples.
@@ -7769,7 +7769,7 @@ fn peer_paths_ewma_and_miss_decay_demote_degraded_supplier() {
     assert!(paths.pull_arrival(&ewma, 0, part, t0).rate_bps < 25_000_000);
 }
 
-/// Plan 14: nearby receivers whose suppliers tie on RTT and arrival spread
+/// Nearby receivers whose suppliers tie on RTT and arrival spread
 /// over them. Twenty receivers with their own block seeds pick varied
 /// `Have` group heads and first pull suppliers, where `NodeId` order sent
 /// all of them to the same peer.
@@ -7843,7 +7843,7 @@ fn have_group_and_plan_stripe_spread_equal_rtt_ties() {
     }
 }
 
-/// Plan 14: under `holder_policy = "spread"`, five holders with 5% loss and
+/// Under `holder_policy = "spread"`, five holders with 5% loss and
 /// three recent late pushes get no pushed seeds when 74 healthy holders can
 /// each push at most two parts per stripe. Every stripe still survives the
 /// loss of any one holder (deal-2).
@@ -7956,7 +7956,7 @@ fn lossy_paths(peers: &[NodeId], loss: impl Fn(usize) -> u32) -> PeerPaths {
     paths
 }
 
-/// Plan 15 Fix 3.1 regression: a proposer that drops about 3% of its own
+/// Regression: a proposer that drops about 3% of its own
 /// outbound packets sees 1.5–4.5% loss to every neighbour. Loss counts
 /// from the median peer loss, so no neighbour is degraded and every one of
 /// the 79 holders still pushes. Under the old absolute 2.5% rule about half
@@ -8018,7 +8018,7 @@ fn proposer_self_loss_does_not_collapse_active_holders() {
     assert!(degraded_plan.covering.iter().all(|seed| seed.peer != bad));
 }
 
-/// Plan 15 Fix 3.1: when 30 of 79 holders are degraded, exclusion drops
+/// When 30 of 79 holders are degraded, exclusion drops
 /// only the worst 20% of the eligible holders (15), by excess loss then by
 /// recent misses, and the audit counts the 15 it kept.
 #[test]
@@ -8086,7 +8086,7 @@ fn proposer_degraded_exclusion_is_capped_at_the_worst_fifth() {
     assert_eq!(audit.active_holders, active, "{audit:?}");
 }
 
-/// Plan 14 stress (tool-4): a 12-node mesh where three nodes are throttled
+/// Stress: a 12-node mesh where three nodes are throttled
 /// (slow, lossy outgoing links) and hold some of the proposer's source
 /// parts. Every node, the throttled ones included, reconstructs the block.
 /// Healthy receivers fill the gaps by pulling from healthy suppliers, ask

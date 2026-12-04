@@ -124,8 +124,8 @@ that node pulls the missing part or a parity part.
 The experimental `network.zakura.bpv1.holder_policy` setting defaults to
 `legacy`, the median seed-arrival rule. The `spread` policy admits near,
 low-loss neighbours first, one per pushed part. It gives each holder at most
-its even share of a stripe's pushed parts, one at 2 MB over 79 neighbours, and
-prices each holder's fanout with its path loss at no more than 80 MB/s. It
+its even share of a stripe's pushed parts, at most two at 2 MB over 79
+neighbours or one with source-first push, and prices each holder's fanout with its path loss at no more than 80 MB/s. It
 deals the pushed parts slot by slot across the stripes and starts the seeds of
 the longest links first. B5 found that a holder with three pushed parts of a
 2 MB block delivered its third part about 60 ms after its first.
@@ -200,7 +200,8 @@ time and delivery rate. It stops at `k` parts per stripe. Parity therefore lets
 a pulling node skip slow neighbours instead of receiving extra bytes.
 
 Each `Want` that ends with parts gives one delivery-rate sample. A peer's rate
-is the windowed maximum of its samples and the transport's estimate. A node
+is the larger of a recency-weighted average of its samples and the
+transport's estimate, or the average alone after a recent miss. A node
 commits at most `max(2 parts, 2 × rate × rtt)` of pulls to one peer.
 
 ## Bounding what peers can send

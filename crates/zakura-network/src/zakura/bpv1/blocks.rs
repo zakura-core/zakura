@@ -1050,13 +1050,13 @@ pub enum BlockEvent {
     },
 }
 
-/// The nearby rescue's view of one block for a plan (B5 Part 2A): the
+/// The nearby rescue's view of one block for a plan: the
 /// nearby peers other than the proposer that sent `BlockDone`. Empty when
 /// the rescue is off.
 struct NearbyRescue {
     nearby: Duration,
     /// Whether the plan may take a distant push's slot. A proof backlog
-    /// outside repair pauses it (Plan 14).
+    /// outside repair pauses it.
     takes_tail: bool,
     proposer: NodeId,
     /// Nearby `BlockDone` peers, by id.
@@ -1489,10 +1489,10 @@ fn is_distant(paths: &PeerPaths, peer: &NodeId) -> bool {
         .is_some_and(|rtt| rtt > MAX_NEARBY_BACKUP_PULL_RTT)
 }
 
-/// Arrival estimates within this interval of each other tie (Plan 14).
+/// Arrival estimates within this interval of each other tie.
 const TIE_BUCKET: Duration = Duration::from_millis(2);
 
-/// How a pull planner ranks one supplier for one slot (Plan 14): arrival
+/// How a pull planner ranks one supplier for one slot: arrival
 /// in `TIE_BUCKET` steps, healthy before degraded, less owed first, then
 /// this node's random order for the block. Lexicographic `NodeId` order
 /// would send every nearby receiver to the same supplier.
@@ -1537,7 +1537,7 @@ fn have_group(
 ) -> Vec<NodeId> {
     // Healthy peers first, then RTT in `TIE_BUCKET` steps, then this
     // node's random order, so nearby receivers spread over equally near
-    // peers instead of all choosing the lowest ids (Plan 14).
+    // peers instead of all choosing the lowest ids.
     let mut near: Vec<((bool, u128, u64), NodeId)> = peers
         .iter()
         .filter(|peer| is_nearby(paths, peer, nearby))
@@ -1856,7 +1856,7 @@ struct ActiveBlock {
     /// Parts received again after they were held.
     duplicates: u32,
     /// This node's random seed for the block, which breaks ties between
-    /// equally good suppliers so receivers spread their pulls (Plan 14).
+    /// equally good suppliers so receivers spread their pulls.
     tiebreak_seed: u64,
 }
 
@@ -2367,7 +2367,7 @@ impl BlockTable {
         let mut step = BlockStep::default();
         self.paths.tick(now);
         self.step_input(now, input, &mut step);
-        // A late pull or push demotes its supplier at once (Plan 14). One
+        // A late pull or push demotes its supplier at once. One
         // deadline is one miss: the slots of one late `Want` or push batch,
         // and the batch's `PushLate`, count once per peer.
         let mut late: Vec<NodeId> = step
@@ -2526,7 +2526,7 @@ impl BlockTable {
                 peer_states,
             } => {
                 // A failed proof of a slot's last verifying copy reopens the
-                // slot, so plan its stripe again at once (Plan 14).
+                // slot, so plan its stripe again at once.
                 let reopened = self.blocks.get_mut(&block_id).and_then(|block| {
                     let (_, last) = block.take_charge((index, from_peer, session_gen))?;
                     let (stripe, _) = block.meta.coding.split_index(index)?;
@@ -3590,7 +3590,7 @@ impl BlockTable {
         if !block.done_peers.insert(peer) {
             return;
         }
-        // B5: a nearby `BlockDone` peer serves source slots before repair.
+        // A nearby `BlockDone` peer serves source slots before repair.
         let rescues = peer != block.meta.proposer_node
             && is_nearby(&self.paths, &peer, self.config.nearby_backup_pull_rtt);
         if block.repair_round == 0 && !rescues {
@@ -3971,7 +3971,7 @@ impl BlockTable {
     /// (`pipeline_pulls`), a claimed part that arrived and
     /// waits for its proof is no longer owed: its bytes crossed the link.
     /// A proof backlog keeps such parts owed, so the pull window holds back
-    /// the node's own requests until its verifiers catch up (Plan 14).
+    /// the node's own requests until its verifiers catch up.
     fn owed_by_session(&self) -> HashMap<(NodeId, u64), Owed> {
         let pipelined = self.config.pipeline_pulls && !self.proof_backed_up();
         let mut owed: HashMap<(NodeId, u64), Owed> = HashMap::new();
@@ -4004,7 +4004,7 @@ impl BlockTable {
 
     /// Whether this node's unverified peer parts reach four times its
     /// concurrent proof limit. A healthy node verifies a part in well under
-    /// a millisecond and stays far below it (Plan 14).
+    /// a millisecond and stays far below it.
     fn proof_backed_up(&self) -> bool {
         let pending_proofs: usize = self.blocks.values().map(|b| b.part_charges.len()).sum();
         pending_proofs >= self.config.verify_concurrency.max(1).saturating_mul(4)

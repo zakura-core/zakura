@@ -853,7 +853,6 @@ async fn a_stalled_data_stream_keeps_its_backlog_cancellable() {
             block_id,
             stripe: 0,
             part: part.clone(),
-            push: false,
         });
     }
     // The writer hands frames on until the reader's queue is full.
@@ -891,7 +890,6 @@ async fn data_writer_delays_but_never_drops_behind_a_slow_reader() {
             block_id,
             stripe: 0,
             part: part.clone(),
-            push: false,
         });
     }
     writer.push(DataQueueItem::Have {

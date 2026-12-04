@@ -67,7 +67,7 @@ use super::{
     },
     wire::{
         message_type, read_part_prefix, Bpv1FifoQueue, Bpv1Message, DataQueueItem, HaveFlags,
-        WantEndReason, BPV1_CONTROL_KIND, BPV1_DATA_KIND, BPV1_STREAMS,
+        PushPrefix, WantEndReason, BPV1_CONTROL_KIND, BPV1_DATA_KIND, BPV1_STREAMS,
     },
 };
 use crate::zakura::{
@@ -82,6 +82,14 @@ fn local_rotation_seed(local: &NodeId) -> u64 {
     let mut word = [0u8; 8];
     word.copy_from_slice(&local.as_bytes()[..8]);
     u64::from_le_bytes(word)
+}
+
+/// The first stripe of `peer`'s holder push rotation at node `local`, for
+/// [`Bpv1FifoQueue::push_holder_interleaved`].
+pub(super) fn holder_push_offset(local: &NodeId, peer: &NodeId, stripes: u32) -> u32 {
+    let offset = peer_tiebreak(local_rotation_seed(local), peer);
+    // The remainder of a `u32` stripe count fits u32.
+    (offset % u64::from(stripes.max(1))) as u32
 }
 
 /// Converts a `zakura-quic` [`ConnLoad`] snapshot into a routing [`PathEstimate`].
@@ -1837,19 +1845,6 @@ struct PullTelemetry {
     granted_arrival: Option<Arrival>,
 }
 
-struct FlaggedHave {
-    block_id: block::Hash,
-    flags: HaveFlags,
-    form: super::wire::HaveForm,
-    indices: Vec<u32>,
-}
-
-impl FlaggedHave {
-    fn covers(&self, block_id: block::Hash, index: u32) -> bool {
-        self.block_id == block_id && self.indices.binary_search(&index).is_ok()
-    }
-}
-
 impl Session {
     /// Steps the machine with `input` and runs its outputs. Returns `false`
     /// once the session must end.
@@ -1898,17 +1893,7 @@ impl Session {
                     form,
                     indices,
                 } if flags.push() => {
-                    use super::wire::HaveForm;
-                    let form = match form {
-                        HaveForm::Bitmap { len } if len < 4 => form,
-                        _ => HaveForm::List,
-                    };
-                    flagged = Some(FlaggedHave {
-                        block_id,
-                        flags,
-                        form,
-                        indices,
-                    });
+                    flagged = Some(PushPrefix::new(block_id, flags, form, indices));
                 }
                 other => {
                     if !self.run(other, flagged.as_ref()).await {
@@ -1938,7 +1923,6 @@ impl Session {
                 block_id,
                 stripe,
                 part,
-                push: false,
             });
             // A queued part only marks the send-once record; it emits nothing.
             let _ = self.state.step(
@@ -1955,7 +1939,7 @@ impl Session {
 
     /// Runs one machine output other than `ServeWant`. Returns `false` once
     /// the session must end.
-    async fn run(&mut self, output: PeerOutput, flagged: Option<&FlaggedHave>) -> bool {
+    async fn run(&mut self, output: PeerOutput, flagged: Option<&PushPrefix>) -> bool {
         let node = &self.node;
         let peer = self.peer_node;
         let session_gen = self.state.session_gen();
@@ -2005,10 +1989,6 @@ impl Session {
                 });
             }
             PeerOutput::PushPart { block_id, index } => {
-                let Some(prefix) = flagged.filter(|have| have.covers(block_id, index)) else {
-                    debug_assert!(false, "holder push has no flagged announcement");
-                    return true;
-                };
                 let held = {
                     let table = node.lock_table();
                     table
@@ -2027,43 +2007,30 @@ impl Session {
                         tracing::debug!(target: "bpv1_stage", %block_id, ?peer, index, ?path,
                             "holder_push_queued");
                     }
-                    let offset = peer_tiebreak(local_rotation_seed(&node.local_node), &peer);
-                    // The remainder of a `u32` stripe count fits u32.
-                    let offset = (offset % u64::from(stripes.max(1))) as u32;
-                    self.data.push_holder(
-                        DataQueueItem::FlaggedPart {
-                            holder_push: true,
-                            block_id,
-                            stripe,
-                            part,
-                            flags: prefix.flags,
-                            form: prefix.form,
-                        },
-                        offset,
-                        stripes,
-                    );
+                    let Some(item) =
+                        flagged.and_then(|f| f.flagged_part(block_id, stripe, part, true))
+                    else {
+                        debug_assert!(false, "holder push has no flagged announcement");
+                        return true;
+                    };
+                    let offset = holder_push_offset(&node.local_node, &peer, stripes);
+                    self.data.push_holder(item, offset, stripes);
                 }
             }
             PeerOutput::SendSeedPart { block_id, part } => {
-                let Some(prefix) = flagged.filter(|have| have.covers(block_id, part.index()))
-                else {
-                    debug_assert!(false, "proposer seed has no flagged announcement");
-                    return true;
-                };
                 let stripe = node
                     .lock_table()
                     .admitted_descriptor(&block_id)
                     .and_then(|(c, _)| c.split_index(part.index()))
                     .map(|(s, _)| s)
                     .unwrap_or(0);
-                self.data.push(DataQueueItem::FlaggedPart {
-                    holder_push: false,
-                    block_id,
-                    stripe,
-                    part,
-                    flags: prefix.flags,
-                    form: prefix.form,
-                });
+                let Some(item) =
+                    flagged.and_then(|f| f.flagged_part(block_id, stripe, part, false))
+                else {
+                    debug_assert!(false, "proposer seed has no flagged announcement");
+                    return true;
+                };
+                self.data.push(item);
             }
             PeerOutput::SendWantEnd {
                 want_id,
@@ -2193,8 +2160,7 @@ impl Session {
                 stripe,
                 index,
                 bytes,
-                push,
-            } => self.part_written(block_id, stripe, index, bytes, push, false),
+            } => self.part_written(block_id, stripe, index, bytes, false, false),
             Written::FlaggedPart {
                 block_id,
                 stripe,
@@ -2272,9 +2238,6 @@ pub(super) enum Written {
         stripe: u32,
         index: u32,
         bytes: u64,
-        /// A part behind a flagged `Have`: a holder push or a proposer seed
-        /// (decision-24).
-        push: bool,
     },
     FlaggedPart {
         block_id: block::Hash,
@@ -2309,14 +2272,12 @@ impl Written {
                 block_id,
                 stripe,
                 part,
-                push,
             } => Written::Part {
                 block_id,
                 stripe,
                 index: part.index(),
                 // usize -> u64 widens on every supported target.
                 bytes: part.wire_payload().len() as u64,
-                push,
             },
             DataQueueItem::FlaggedPart {
                 block_id,
@@ -2549,13 +2510,7 @@ impl DataWriter {
         if self.in_flight.is_some() {
             return;
         }
-        while !self.queue.is_empty() {
-            // A `Want` reply behind a holder push goes first, so pushes never
-            // delay a pull's reply (Plan 15 Fix 3.3).
-            if self.queue.next_is_holder_push() && self.queue.promote_reply() {
-                continue;
-            }
-            let item = self.queue.pop_front().expect("the BPv1 queue has a head");
+        while let Some(item) = self.queue.pop_for_write() {
             if tracing::enabled!(target: "bpv1_stage", tracing::Level::DEBUG) {
                 self.trace_holder_push(&item);
             }

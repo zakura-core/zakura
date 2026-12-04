@@ -1184,8 +1184,9 @@ pub enum DataQueueItem {
     /// A `HeaderMeta`, queued ahead of every item but earlier `HeaderMeta`s
     /// (bpv1-8). Cancellation never removes it.
     HeaderMeta(Box<Bpv1Message>),
-    /// A part belonging to `(block_id, stripe, index)` that may be cancelled
-    /// before dequeue on `StripeDone`, `BlockDone`, or `Retire`.
+    /// A `Want` reply: a part belonging to `(block_id, stripe, index)` that
+    /// may be cancelled before dequeue on `StripeDone`, `BlockDone`, or
+    /// `Retire`.
     Part {
         /// Block consensus hash.
         block_id: block::Hash,
@@ -1193,9 +1194,6 @@ pub enum DataQueueItem {
         stripe: u32,
         /// The verified part to write. Its payload is shared with `BlockTable`.
         part: VerifiedPart,
-        /// Whether the part follows a flagged `Have` this node sent: a
-        /// proposer seed or a holder push (decision-24).
-        push: bool,
     },
     /// A pushed part and the single-index `Have` that must precede it.
     FlaggedPart {
@@ -1275,6 +1273,56 @@ impl DataQueueItem {
             } => encode_have_frame(*block_id, *flags, *form, &[part.index()]).map(Some),
             _ => Ok(None),
         }
+    }
+}
+
+/// A push-flagged `Have` that a peer step emitted for the flagged parts
+/// behind it. The session writes no `Have` item for it: each flagged part
+/// queues as a [`DataQueueItem::FlaggedPart`] that carries its own one-index
+/// copy of the flag (bpv1-72).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PushPrefix {
+    block_id: block::Hash,
+    flags: HaveFlags,
+    form: HaveForm,
+    indices: Vec<u32>,
+}
+
+impl PushPrefix {
+    /// The prefix for a push-flagged `Have` of `indices`. One index takes
+    /// the list form unless the block's bitmap is shorter than four bytes.
+    pub fn new(block_id: block::Hash, flags: HaveFlags, form: HaveForm, indices: Vec<u32>) -> Self {
+        let form = match form {
+            HaveForm::Bitmap { len } if len < 4 => form,
+            _ => HaveForm::List,
+        };
+        Self {
+            block_id,
+            flags,
+            form,
+            indices,
+        }
+    }
+
+    /// The flagged part `part` of stripe `stripe` behind this prefix, or
+    /// `None` when the prefix does not flag it.
+    pub fn flagged_part(
+        &self,
+        block_id: block::Hash,
+        stripe: u32,
+        part: VerifiedPart,
+        holder_push: bool,
+    ) -> Option<DataQueueItem> {
+        let covered =
+            self.block_id == block_id && self.indices.binary_search(&part.index()).is_ok();
+        covered.then_some(DataQueueItem::FlaggedPart {
+            block_id,
+            stripe,
+            part,
+            flags: self.flags,
+            form: self.form,
+            holder_push,
+        })
     }
 }
 
@@ -1399,35 +1447,35 @@ impl Bpv1FifoQueue {
         }
     }
 
-    /// Moves the first queued `Want` reply, an unflagged `Part` or a
-    /// `WantEnd`, to the head. Replies keep their order, so a `WantEnd`
-    /// still follows the parts it answered. Returns whether one moved.
-    pub(super) fn promote_reply(&mut self) -> bool {
-        let Some(at) = self.items.iter().position(|item| {
-            matches!(
-                item,
-                DataQueueItem::Part { push: false, .. } | DataQueueItem::WantEnd { .. }
-            )
-        }) else {
-            return false;
-        };
-        if at == 0 {
-            return false;
-        }
-        let item = self.items.remove(at).expect("the position is in the queue");
-        self.items.push_front(item);
-        true
-    }
-
-    /// Whether the head is a holder push.
-    pub(super) fn next_is_holder_push(&self) -> bool {
-        matches!(
+    /// Pops the next item to write. When the head is a holder push, the
+    /// first queued `Want` reply, a `Part` or a `WantEnd`, goes first, so
+    /// pushes never delay a pull's reply (Plan 15 Fix 3.3). Replies keep
+    /// their order, so a `WantEnd` still follows the parts it answered.
+    pub fn pop_for_write(&mut self) -> Option<DataQueueItem> {
+        let head_is_holder_push = matches!(
             self.items.front(),
             Some(DataQueueItem::FlaggedPart {
                 holder_push: true,
                 ..
             })
-        )
+        );
+        if !head_is_holder_push {
+            return self.pop_front();
+        }
+        let reply = self.items.iter().position(|item| {
+            matches!(
+                item,
+                DataQueueItem::Part { .. } | DataQueueItem::WantEnd { .. }
+            )
+        });
+        match reply {
+            Some(at) => {
+                let item = self.items.remove(at)?;
+                self.part_bytes -= Self::bytes(&item);
+                Some(item)
+            }
+            None => self.pop_front(),
+        }
     }
 
     /// Pops the next item in strict FIFO order.
@@ -1451,8 +1499,7 @@ impl Bpv1FifoQueue {
     /// (03 §5.4). Returns the number of cancelled parts.
     pub fn cancel_push(&mut self, block_id: block::Hash, index: u32) -> usize {
         self.remove(|item| {
-            matches!(item, DataQueueItem::Part { block_id: b, part, push: true, .. }
-                | DataQueueItem::FlaggedPart { block_id: b, part, .. }
+            matches!(item, DataQueueItem::FlaggedPart { block_id: b, part, .. }
                 if *b == block_id && part.index() == index)
         })
     }

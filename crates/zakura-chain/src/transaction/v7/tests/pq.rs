@@ -273,14 +273,74 @@ mod with_pq {
     }
 
     #[test]
-    fn conversion_to_common_refuses_the_pq_bundle() {
+    fn conversion_to_common_keeps_the_pq_bundle() {
         let _init_guard = zakura_test::init();
 
         let tx = decode(&pq_envelope(0).encode()).expect("decodes");
-        assert!(matches!(
-            tx.check_v7_transaction_rules(NetworkUpgrade::Nu7_1),
-            Err(v7::RuleCheckError::Unrepresentable(_))
-        ));
+        let common = tx
+            .to_librustzcash(NetworkUpgrade::Nu7_1)
+            .expect("Common decodes the PQ bundle with its `pq` feature");
+        assert_eq!(common.txid().as_ref(), &tx.hash().0);
+        assert_eq!(
+            common.pq_bundle().map(|bundle| bundle.outputs().len()),
+            Some(tx.pq_outputs().len())
+        );
+    }
+
+    /// The transaction of Common's PQ bundle vectors (`v7/tests/pq_vectors.rs` in
+    /// `zcash_primitives`): one transparent input, two transparent outputs, and a PQ
+    /// bundle with two inputs and two outputs.
+    const VECTOR_TX: &str = concat!(
+        "07000080f7fffffffeffffff0000000064000000030000f401000000000000050018fcffffffffff",
+        "ff0700f4010000000000000200003e01010101010101010101010101010101010101010101010101",
+        "010101010101010100000000ffffffff022c010000000000000152c80000000000000001530700a6",
+        "02020202020202020202020202020202020202020202020202020202020202020205000000feffff",
+        "ff030303030303030303030303030303030303030303030303030303030303030301000000000000",
+        "00029001000000000000000111111111111111111111111111111111111111111111111111111111",
+        "11111111580200000000000000012222222222222222222222222222222222222222222222222222",
+        "222222222222020000040100015107000d01000502aabb01510100020151",
+    );
+
+    #[test]
+    fn digests_match_the_common_pq_vectors() {
+        let _init_guard = zakura_test::init();
+
+        let tx = decode(&hex::decode(VECTOR_TX).expect("hex")).expect("decodes");
+        assert_eq!(
+            tx.zcash_serialize_to_vec().expect("encodes"),
+            hex::decode(VECTOR_TX).expect("hex"),
+            "re-encodes to the same bytes"
+        );
+        assert_eq!(
+            hex::encode(tx.hash().0),
+            "334a41c3ec74e5b3f0f020f41119e699f5380621a763c76edf58ff3fed1a0829"
+        );
+        assert_eq!(
+            hex::encode(tx.auth_digest().expect("v7 has an auth digest").0),
+            "464c867034a4b9b39ad4fd70a1b412d479b3f0998b14a9c276018f68c0a7acf7"
+        );
+
+        let previous = [previous_output(1_000, &[0x51])];
+        let coin = |value: u64, commitment: u8| transparent::PqOutput {
+            value: value.try_into().expect("valid"),
+            lock: transparent::PqLock {
+                parameters: transparent::PqParameters::Bonsai,
+                commitment: [commitment; 32],
+            },
+        };
+        let coins = [coin(700, 0x33), coin(800, 0x44)];
+        for (index, expected) in [
+            "f66df80c3354527ce1e37eb55fef91102a7b0b28f714ad8006c1766effb3b12a",
+            "83be85a47b88f935a78d15e7e4b87c53e66d6df968f32968ee499c1dd1808f7e",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let digest = tx
+                .v7_pq_input_sighash(&previous, &coins, HashType::ALL, index)
+                .expect("each PQ input has a digest");
+            assert_eq!(hex::encode(digest.0), expected, "PQ input {index}");
+        }
     }
 
     #[test]

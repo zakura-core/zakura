@@ -8,9 +8,8 @@
 //! - **Contract.** `ReactorState::observe_committed_view` and
 //!   `classify_needed_reply` in `block_sync/reactor/state.rs`, and
 //!   `change_body_work_epoch` in `block_sync/sequencer_task/state.rs`. A
-//!   committed view whose body-work authority differs from the adopted one
-//!   retires the pending query, and only a reply under the adopted
-//!   authority installs work. A new body-work epoch resets the sequencer and
+//!   reply installs work under the adopted authority. A reply from an older
+//!   authority can rebase only within the same body-work epoch. A new body-work epoch resets the sequencer and
 //!   the work queue above the verified tip, so no older epoch's body work
 //!   survives the transition.
 //! - **Facts.** Each `BlockSyncFact::Reactor` transition, and the work
@@ -191,21 +190,28 @@ impl AuthorityModel {
                 outcome,
             } => {
                 self.judged += 1;
-                if self.adopted.as_ref() == Some(scope) {
-                    if *outcome == ReactorReply::Accepted {
-                        self.accepted += 1;
+                let current = self.adopted.as_ref() == Some(scope);
+                self.saw_retired_reply |= !current;
+                let authorized = match outcome {
+                    ReactorReply::Accepted => current,
+                    ReactorReply::Rebased => {
+                        !current
+                            && self.adopted.as_ref().is_some_and(|adopted| {
+                                adopted.body_work_epoch == scope.body_work_epoch
+                            })
                     }
-                    return;
-                }
-                self.saw_retired_reply = true;
-                if *outcome == ReactorReply::Accepted {
+                    _ => return,
+                };
+                if authorized {
+                    self.accepted += 1;
+                } else {
                     self.query_findings.push(Finding {
                         step,
                         expected: format!(
                             "a reply installs work only under the adopted authority {:?}",
                             self.adopted
                         ),
-                        actual: format!("query {query_id}'s reply was accepted under {scope:?}"),
+                        actual: format!("query {query_id}'s reply was {outcome:?} under {scope:?}"),
                     });
                 }
             }

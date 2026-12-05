@@ -475,7 +475,8 @@ fn peer_action(error: &TransactionError) -> PeerAction {
         Zip317(_)
         | NonStandardScriptSigSize { .. }
         | NonStandardScriptSigNotPushOnly { .. }
-        | NonStandardInputs => Ignore,
+        | NonStandardInputs
+        | NonStandardSigops { .. } => Ignore,
 
         // Only block verification returns these. The mempool rejects coinbase
         // transactions before their coinbase checks.

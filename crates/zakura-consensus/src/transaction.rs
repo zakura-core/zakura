@@ -653,9 +653,9 @@ where
                 Self::check_maturity_height(&network, &req, &spent_utxos)?;
 
                 // Reject non-standard input scripts (oversized or non-push-only
-                // scriptSigs, and high-sigop P2SH redeem scripts) *before*
-                // doing expensive script verification, to avoid DoS attacks on
-                // the script interpreter.
+                // scriptSigs, and high-sigop P2SH redeem scripts) and transactions
+                // above the standard sigop total *before* doing expensive script
+                // verification, to avoid DoS attacks on the script interpreter.
                 check::mempool_standard_input_scripts(tx.as_ref(), &spent_outputs)?;
             }
 

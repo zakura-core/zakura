@@ -20,6 +20,7 @@ use zakura_chain::{
     transaction::{LockTime, Transaction},
     transparent,
 };
+use zakura_script::{p2sh_sigop_count, Sigops as _};
 use zcash_script::script::{self, Evaluable as _};
 
 use crate::error::TransactionError;
@@ -809,6 +810,9 @@ pub fn tx_transparent_coinbase_spends_maturity(
 // public ones are defined here over that copy, not re-exported, because the
 // semver check does not see a re-export from another crate.
 
+/// See [`zakura_script::standard::MAX_STANDARD_TX_SIGOPS`].
+pub const MAX_STANDARD_TX_SIGOPS: u32 = zakura_script::standard::MAX_STANDARD_TX_SIGOPS;
+
 /// See [`zakura_script::standard::MAX_P2SH_SIGOPS`].
 pub const MAX_P2SH_SIGOPS: u32 = zakura_script::standard::MAX_P2SH_SIGOPS;
 
@@ -838,13 +842,12 @@ pub(super) use zakura_script::standard::{
 /// by `Storage::reject_if_non_standard_tx()`; this is a subset of the checks
 /// in that function.
 ///
+/// The checks bound each input's scripts and then the transaction's total signature operations
+/// (legacy plus P2SH) at [`MAX_STANDARD_TX_SIGOPS`]. The per-input limits alone leave the total
+/// unbounded, because a transaction can spend many inputs that are each within them.
+///
 /// `spent_outputs` must contain the output spent by each of the transaction's transparent inputs,
-/// in input order.
-///
-/// # Correctness
-///
-/// `spent_outputs.len()` must equal the number of transparent inputs in `tx`: if the lengths
-/// differ, `zip()` silently truncates, and some inputs are not checked.
+/// in input order. An error is returned if its length differs from the number of inputs.
 pub fn mempool_standard_input_scripts(
     tx: &Transaction,
     spent_outputs: &[transparent::Output],
@@ -879,6 +882,16 @@ pub fn mempool_standard_input_scripts(
     // https://github.com/zcash/zcash/blob/v6.11.0/src/policy/policy.cpp#L137
     if !are_inputs_standard(tx, spent_outputs) {
         return Err(TransactionError::NonStandardInputs);
+    }
+
+    // Rule: the legacy and P2SH signature operations of the whole transaction must be within
+    // the standard limit. zcashd checks this total before `ContextualCheckInputs()`:
+    // https://github.com/zcash/zcash/blob/v6.11.0/src/main.cpp#L1903
+    let sigops = tx
+        .sigops()
+        .saturating_add(p2sh_sigop_count(tx, spent_outputs));
+    if sigops > MAX_STANDARD_TX_SIGOPS {
+        return Err(TransactionError::NonStandardSigops { sigops });
     }
 
     Ok(())

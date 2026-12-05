@@ -18,7 +18,6 @@ pub(super) use zakura_script::standard::{
 /// The largest standard input script of a post-quantum (PQ) input: two pushes, a PQ
 /// signature and the committed script, each at most the PQ push bound of
 /// `zcash_script` plus its three-byte push opcode and length.
-#[cfg(feature = "pq")]
 pub const MAX_STANDARD_PQ_SCRIPTSIG_SIZE: usize = 2 * (zcash_script::pq::MAX_PUSH_BYTES + 3);
 
 /// Maximum number of signature operations allowed per standard transaction (zcashd `MAX_STANDARD_TX_SIGOPS`).
@@ -41,7 +40,7 @@ pub(super) fn p2pkh_lock_script(hash: &[u8; 20]) -> transparent::Script {
     transparent::Script::new(&s)
 }
 
-#[cfg(all(test, feature = "pq"))]
+#[cfg(test)]
 mod pq_tests {
     use zcash_transparent::pq::ParameterSet;
 

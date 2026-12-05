@@ -2184,10 +2184,6 @@ impl Transaction {
     }
 
     /// Returns `nu`'s consensus branch ID, if this transaction can belong to `nu`.
-    ///
-    /// A transaction with post-quantum (PQ) inputs or outputs converts only when
-    /// `zcash_primitives` is built with its `pq` feature, which this crate's `pq` feature
-    /// enables; without it the conversion fails at parsing.
     fn librustzcash_branch_id(
         &self,
         nu: NetworkUpgrade,

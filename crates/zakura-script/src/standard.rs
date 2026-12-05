@@ -190,21 +190,12 @@ pub fn are_pq_inputs_standard(
     if inputs.len() != spent_pq_outputs.len() {
         return false;
     }
-    #[cfg(feature = "pq")]
-    {
-        inputs.iter().zip(spent_pq_outputs).all(|(input, output)| {
-            zcash_transparent::pq::output::PqOutput::new(
-                output.lock.parameters.into(),
-                output.lock.commitment,
-            )
-            .authenticate_spend(input.unlock_script.as_raw_bytes())
-            .is_ok_and(|spend| spend.sig_op_count() <= MAX_P2SH_SIGOPS)
-        })
-    }
-    #[cfg(not(feature = "pq"))]
-    {
-        // Without the `pq` feature no chain activates PQ inputs, so there is nothing to
-        // check a PQ input against.
-        inputs.is_empty()
-    }
+    inputs.iter().zip(spent_pq_outputs).all(|(input, output)| {
+        zcash_transparent::pq::output::PqOutput::new(
+            output.lock.parameters.into(),
+            output.lock.commitment,
+        )
+        .authenticate_spend(input.unlock_script.as_raw_bytes())
+        .is_ok_and(|spend| spend.sig_op_count() <= MAX_P2SH_SIGOPS)
+    })
 }

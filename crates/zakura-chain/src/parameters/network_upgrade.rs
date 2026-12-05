@@ -67,7 +67,7 @@ pub enum NetworkUpgrade {
     Nu7,
     /// The Zcash protocol after the NU8 upgrade.
     ///
-    /// Its rules follow the NU8 deployment ZIP draft, which can still change. It has no
+    /// This implementation covers a subset of the draft NU8 rules. NU8 has no
     /// Mainnet or Testnet activation height.
     #[serde(rename = "NU8")]
     Nu8,

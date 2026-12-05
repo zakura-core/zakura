@@ -881,9 +881,20 @@ impl Transaction {
         hash_type: HashType,
         input_index: usize,
     ) -> Option<SigHash> {
-        v7::V7SighashCache::new(self, previous_outputs)?
-            .with_pq_previous_outputs(self, previous_pq_outputs)
-            .pq_input(hash_type, input_index)
+        if hash_type != HashType::ALL
+            || input_index >= self.pq_inputs().len()
+            || previous_outputs.len() != self.inputs().len()
+            || previous_pq_outputs.len() != self.pq_inputs().len()
+        {
+            return None;
+        }
+        crate::primitives::zcash_primitives::PrecomputedTxData::new(
+            self,
+            self.network_upgrade()?,
+            previous_outputs.to_vec().into(),
+        )
+        .ok()?
+        .pq_signature_hash(input_index, previous_pq_outputs)
     }
 
     /// Access the transparent outputs of this transaction, regardless of version.

@@ -218,7 +218,7 @@ mod with_pq {
     };
 
     use super::{
-        super::{decode, encode, previous_output, transparent_envelope, OUTPOINT},
+        super::{common_read, decode, encode, previous_output, transparent_envelope, OUTPOINT},
         blake, expected_transparent_digests, pq_auth, pq_effects, pq_envelope, pq_only_envelope,
         transparent_digests, with_pq, Envelope, PQ_OUTPOINT, PQ_OUTPUT, PQ_SEQUENCE, TRANSPARENT,
     };
@@ -718,6 +718,12 @@ mod with_pq {
             "no digest for a PQ input the transaction does not have"
         );
 
+        assert_eq!(
+            tx.v7_pq_input_sighash(&[], &[coin], HashType::ALL, 0),
+            None,
+            "no digest without the spent legacy output"
+        );
+
         let other_coin = transparent::PqOutput {
             value: 7001.try_into().expect("valid"),
             ..coin
@@ -726,6 +732,22 @@ mod with_pq {
             Some(digest),
             tx.v7_pq_input_sighash(&previous, &[other_coin], HashType::ALL, 0),
             "the digest commits to the spent coin's value"
+        );
+    }
+
+    #[test]
+    fn common_and_zakura_hash_multibyte_pq_counts_identically() {
+        let bytes = pq_only_envelope(253, 253, true).encode();
+        let tx = decode(&bytes).expect("Zakura decodes both CompactSize counts");
+        let common = common_read(&bytes).expect("Common decodes both CompactSize counts");
+        assert_eq!(encode(&tx), bytes);
+        assert_eq!(tx.hash().0, *common.txid().as_ref());
+        assert_eq!(
+            tx.auth_digest()
+                .expect("v7 has an auth digest")
+                .0
+                .as_slice(),
+            common.auth_commitment().as_bytes()
         );
     }
 
@@ -749,8 +771,11 @@ mod with_pq {
             let bytes = tx.zcash_serialize_to_vec().expect("encodes");
             let decoded = decode(&bytes).expect("an encoded transparent bundle decodes");
             prop_assert_eq!(&decoded, &tx);
-            prop_assert_eq!(decoded.hash(), tx.hash());
-            prop_assert_eq!(decoded.auth_digest(), tx.auth_digest());
+            let common = common_read(&bytes).expect("Common decodes the PQ entries");
+            prop_assert_eq!(decoded.hash().0, *common.txid().as_ref());
+            let auth = decoded.auth_digest().expect("v7 has an auth digest");
+            let common_auth = common.auth_commitment();
+            prop_assert_eq!(auth.0.as_slice(), common_auth.as_bytes());
         }
     }
 }

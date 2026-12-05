@@ -936,3 +936,79 @@ async fn signed_legacy_and_pq_inputs_verify_only_in_their_signed_order() {
     let result = spend.verify(&pq_swapped).await;
     assert!(matches!(result, Err(TransactionError::Script(_))), "{result:?}");
 }
+
+/// Returns `unlock_script` with one byte of its first push, the signature, flipped. The byte
+/// sits at `offset(length)` into a signature of `length` bytes, so the script still has the
+/// same encoding and only the signature check can fail.
+fn with_signature_byte_flipped(
+    unlock_script: &Script,
+    offset: impl FnOnce(usize) -> usize,
+) -> Script {
+    let mut bytes = unlock_script.as_raw_bytes().to_vec();
+    let (header, length) = match bytes[0] {
+        0x4c => (2, usize::from(bytes[1])),
+        0x4d => (3, usize::from(u16::from_le_bytes([bytes[1], bytes[2]]))),
+        length => (1, usize::from(length)),
+    };
+    // The last byte of the push is the sighash type, not part of the signature.
+    let byte = header + offset(length - 1);
+    bytes[byte] ^= 1;
+    Script::new(&bytes)
+}
+
+#[tokio::test]
+async fn every_legacy_and_pq_signature_is_checked() {
+    let _init_guard = zakura_test::init();
+    let spend = BuiltSpend::build();
+    spend
+        .verify(&spend.transaction)
+        .await
+        .expect("the builder signs every input of the transaction");
+
+    let legacy_count = spend.transaction.inputs().len();
+    let pq_count = spend.transaction.pq_inputs().len();
+    assert_eq!((legacy_count, pq_count), (2, 2));
+
+    for corrupted in 0..legacy_count + pq_count {
+        let mut transaction = spend.transaction.clone();
+        let Transaction::V7 {
+            inputs, v7_fields, ..
+        } = &mut transaction
+        else {
+            unreachable!("the builder makes v7 transactions")
+        };
+        if let Some(input) = inputs.get_mut(corrupted) {
+            let Input::PrevOut { unlock_script, .. } = input else {
+                unreachable!("the builder spends previous outputs")
+            };
+            // The last byte of a DER signature is the end of `s`, so flipping it keeps the
+            // encoding.
+            *unlock_script = with_signature_byte_flipped(unlock_script, |length| length - 1);
+        } else {
+            let input = &mut v7_fields.pq_inputs[corrupted - legacy_count];
+            input.unlock_script =
+                with_signature_byte_flipped(&input.unlock_script, |length| length / 2);
+        }
+
+        let cached = spend.cached(transaction.clone());
+        for index in 0..legacy_count {
+            assert_eq!(
+                cached.is_valid(index).is_err(),
+                index == corrupted,
+                "legacy input {index} with input {corrupted} corrupted"
+            );
+        }
+        for index in 0..pq_count {
+            assert_eq!(
+                cached.is_valid_pq(index).is_err(),
+                legacy_count + index == corrupted,
+                "PQ input {index} with input {corrupted} corrupted"
+            );
+        }
+        let result = spend.verify(&transaction).await;
+        assert!(
+            matches!(result, Err(TransactionError::Script(_))),
+            "input {corrupted} corrupted: {result:?}"
+        );
+    }
+}

@@ -19,7 +19,11 @@ use zakura_chain::{
 use zakura_state::ValidateContextError;
 use zcash_protocol::value::BalanceError;
 
-use crate::{block::MAX_BLOCK_SIGOPS, transaction::check::MAX_STANDARD_SCRIPTSIG_SIZE, BoxError};
+use crate::{
+    block::MAX_BLOCK_SIGOPS,
+    transaction::check::{MAX_STANDARD_SCRIPTSIG_SIZE, MAX_STANDARD_TX_SIGOPS},
+    BoxError,
+};
 
 #[cfg(any(test, feature = "proptest-impl"))]
 use proptest_derive::Arbitrary;
@@ -277,6 +281,12 @@ pub enum TransactionError {
     #[error("mempool transaction has non-standard transparent inputs")]
     NonStandardInputs,
 
+    #[error(
+        "mempool transaction has {sigops} signature operations, \
+         above the {MAX_STANDARD_TX_SIGOPS} standardness limit"
+    )]
+    NonStandardSigops { sigops: u32 },
+
     #[error("transaction uses an incorrect consensus branch id")]
     WrongConsensusBranchId,
 
@@ -516,6 +526,7 @@ impl TransactionError {
             | Self::NonStandardScriptSigSize { .. }
             | Self::NonStandardScriptSigNotPushOnly { .. }
             | Self::NonStandardInputs
+            | Self::NonStandardSigops { .. }
             | Self::WrongConsensusBranchIdNu6_3GracePeriod => {
                 BodyVerificationClass::Retryable(TransientBodyFailureKind::VerifierUnavailable)
             }

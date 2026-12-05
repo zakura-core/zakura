@@ -17,6 +17,7 @@ use zakura_chain::{
     transaction::UnminedTxId,
 };
 use zakura_header_chain::{EngineSnapshot, FrontierSet};
+use zakura_node_services::bpv1_proposer::Bpv1PublishSkip;
 use zakura_quic::{ConnLoad, NodeId};
 use zakura_rt::{
     collections::HashMap,
@@ -802,6 +803,7 @@ impl Bpv1Handle {
     /// no matching commitment (e.g., pool-built coinbase -> existing relay).
     pub fn publish_solved_block(&self, block: &Block, height: u32) -> bool {
         self.publish_solved_block_with_transactions(block, height, None)
+            .is_ok()
     }
 
     fn publish_solved_block_with_transactions(
@@ -809,34 +811,54 @@ impl Bpv1Handle {
         block: &Block,
         height: u32,
         server_transactions: Option<&[u8]>,
-    ) -> bool {
+    ) -> Result<(), Bpv1PublishSkip> {
+        let block_id = block.hash();
+        let published = self.try_publish_solved_block(block_id, block, height, server_transactions);
+        if let Err(reason) = published {
+            record_publish_skipped(block_id, reason);
+        }
+        published
+    }
+
+    fn try_publish_solved_block(
+        &self,
+        block_id: block::Hash,
+        block: &Block,
+        height: u32,
+        server_transactions: Option<&[u8]>,
+    ) -> Result<(), Bpv1PublishSkip> {
         // O(1) coinbase commitment pre-check BEFORE building
         // Merkle sibling paths or serializing block transactions so pool-built
         // coinbases and non-BPv1 solves incur virtually zero overhead.
-        let Some(coinbase) = block.transactions.first() else {
-            return false;
-        };
-        let Ok(commitment_hash) = extract_single_commitment(coinbase) else {
-            return false;
-        };
-        let Ok(header_bytes) = block.header.zcash_serialize_to_vec() else {
-            return false;
-        };
-        let Ok(tx_count) = u32::try_from(block.transactions.len()) else {
-            return false;
-        };
-        let block_id = block.hash();
+        let coinbase = block
+            .transactions
+            .first()
+            .ok_or(Bpv1PublishSkip::NoCoinbase)?;
+        let commitment_hash =
+            extract_single_commitment(coinbase).map_err(|_| Bpv1PublishSkip::NoCommitment)?;
+        let header_bytes = block
+            .header
+            .zcash_serialize_to_vec()
+            .map_err(|_| Bpv1PublishSkip::Serialize)?;
+        let tx_count =
+            u32::try_from(block.transactions.len()).map_err(|_| Bpv1PublishSkip::Serialize)?;
         let reused = self
             .node
             .reuse_template_paths(block, commitment_hash, tx_count);
         if reused.is_some() {
             tracing::debug!(target: "bpv1_stage", %block_id, "template_paths_reused");
         }
-        let Some((cb_paths, body_identity)) =
-            reused.or_else(|| hash_solved_body(block, block_id, tx_count, server_transactions))
-        else {
-            return false;
-        };
+        let (cb_paths, mut body_identity) = reused
+            .or_else(|| hash_solved_body(block, block_id, tx_count, server_transactions))
+            .ok_or(Bpv1PublishSkip::Serialize)?;
+        let evicted = self
+            .node
+            .lock_proposer()
+            .needs_encoding(body_identity, commitment_hash);
+        if evicted {
+            body_identity =
+                self.restore_evicted_encoding(block_id, block, commitment_hash, tx_count)?;
+        }
         let peers: Vec<NodeId> = self.node.lock_sessions().keys().copied().collect();
         let paths = self.node.lock_table().paths().clone();
 
@@ -851,17 +873,76 @@ impl Bpv1Handle {
             peers,
             paths: Box::new(paths),
         });
+        let mut skipped = None;
         for ev in &step.events {
-            record_proposer_event(ev);
+            match ev {
+                ProposerEvent::PublishSkipped { reason, .. } => skipped = Some(*reason),
+                _ => record_proposer_event(ev),
+            }
         }
-        if step.outputs.is_empty() {
-            return false;
+        if let Some(reason) = skipped {
+            return Err(reason);
         }
 
         // Execute outputs in order: `AdmitSolvedLocal` publishes `HeaderMeta` and
         // `BlockDone` to every peer before any `QueueSeeds`.
         self.node.run_proposer_outputs(step.outputs);
-        true
+        Ok(())
+    }
+
+    /// Encodes `block`'s body again after its prepared encoding was evicted,
+    /// because this node issued the block's commitment `commitment_hash` to
+    /// a recent template. A miner may solve a template many refreshes old,
+    /// and without the encoding the block would leave BPv1 for existing
+    /// relay. Returns the identity of the body the block carries.
+    ///
+    /// The body comes from the block's own transactions, so server template
+    /// bytes that miss the block cannot key the encoding.
+    fn restore_evicted_encoding(
+        &self,
+        block_id: block::Hash,
+        block: &Block,
+        commitment_hash: [u8; 32],
+        tx_count: u32,
+    ) -> Result<[u8; 32], Bpv1PublishSkip> {
+        let mut body = Vec::new();
+        for tx in block.transactions.iter().skip(1) {
+            tx.zcash_serialize(&mut body)
+                .map_err(|_| Bpv1PublishSkip::Serialize)?;
+        }
+        let body_identity = compute_body_identity(tx_count, &body);
+        let evicted = self
+            .node
+            .lock_proposer()
+            .needs_encoding(body_identity, commitment_hash);
+        if !evicted {
+            return Ok(body_identity);
+        }
+        let encoded = encode_body(&self.node.profile, &body, tx_count)
+            .map_err(|_| Bpv1PublishSkip::EncodeFailed)?;
+        let after_coinbase: Vec<UnminedTxId> = block
+            .transactions
+            .iter()
+            .skip(1)
+            .map(|tx| tx.unmined_id())
+            .collect();
+        let (txid_siblings, auth_siblings) = template_paths(&after_coinbase);
+        let paths = TemplatePaths {
+            tx_count,
+            txid_siblings,
+            auth_siblings,
+        };
+        let restored = self
+            .node
+            .lock_proposer()
+            .restore_encoding(body_identity, encoded, paths);
+        tracing::debug!(target: "bpv1_stage", %block_id, restored, "origin_encoding_restored");
+        if restored {
+            Ok(body_identity)
+        } else {
+            // The body does not encode to the commitment the coinbase holds.
+            Err(Bpv1PublishSkip::CommitmentMismatch)
+        }
     }
 
     /// Retires `block_id` if this node proposed it, because its local commit
@@ -1049,8 +1130,12 @@ impl zakura_node_services::bpv1_proposer::Bpv1ProposerHook for Bpv1Handle {
         Some(commitment_payload(commitment_hash))
     }
 
-    fn publish_solved_block(&self, block: Arc<Block>, height: Height) -> bool {
-        Bpv1Handle::publish_solved_block(self, &block, height.0)
+    fn publish_solved_block(
+        &self,
+        block: Arc<Block>,
+        height: Height,
+    ) -> Result<(), Bpv1PublishSkip> {
+        self.publish_solved_block_with_transactions(&block, height.0, None)
     }
 
     fn publish_prepared_server_block(
@@ -1058,7 +1143,7 @@ impl zakura_node_services::bpv1_proposer::Bpv1ProposerHook for Bpv1Handle {
         block: Arc<Block>,
         height: Height,
         server_transactions: &[u8],
-    ) -> bool {
+    ) -> Result<(), Bpv1PublishSkip> {
         self.publish_solved_block_with_transactions(&block, height.0, Some(server_transactions))
     }
 
@@ -2767,8 +2852,20 @@ fn record_block_event(event: &BlockEvent) {
     }
 }
 
+/// Counts and traces a solved block that BPv1 left to existing relay. No
+/// reason bumps `zakura.p2p.bpv1.fallback_reason`: existing relay carries
+/// the block, and most reasons, such as a pool-built coinbase, are benign.
+fn record_publish_skipped(block_id: block::Hash, reason: Bpv1PublishSkip) {
+    let reason = reason.label();
+    metrics::counter!("zakura.p2p.bpv1.origin_publish_skipped", "reason" => reason).increment(1);
+    tracing::debug!(target: "bpv1_stage", %block_id, reason, "origin_publish_skipped");
+}
+
 fn record_proposer_event(event: &ProposerEvent) {
     match event {
+        ProposerEvent::PublishSkipped { block_id, reason } => {
+            record_publish_skipped(*block_id, *reason);
+        }
         ProposerEvent::Solved { block_id } => {
             tracing::debug!(target: "bpv1_stage", %block_id, "origin_publish");
         }

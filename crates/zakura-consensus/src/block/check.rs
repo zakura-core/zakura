@@ -222,7 +222,8 @@ pub fn equihash_solution_is_valid(
 }
 
 /// Returns `true` if `header` passes the context-free proof of work checks of the block verifier
-/// on `network`, or if `network` waives them.
+/// on `network`. A network that waives proof of work checks only the difficulty threshold, as
+/// the block verifier does.
 ///
 /// This lets callers reject blocks that cost nothing to make before spending anything on them.
 /// It does not check the block's difficulty against the chain.
@@ -233,7 +234,9 @@ pub fn proof_of_work_is_valid(
     hash: &Hash,
 ) -> bool {
     match PowPolicy::for_network(network) {
-        Ok(policy) if policy.is_authenticated_custom_waiver() => true,
+        Ok(policy) if policy.is_authenticated_custom_waiver() => {
+            difficulty_threshold_is_valid(header, network, height, hash).is_ok()
+        }
         Ok(_) => {
             difficulty_is_valid(header, network, height, hash).is_ok()
                 && equihash_solution_is_valid(header, network).is_ok()

@@ -4,6 +4,7 @@
 //! Entries retain block content only. Resolving a work ID does not establish validity or relay
 //! authorization; the reconstructed block still goes through the consensus verifier.
 
+use chrono::{DateTime, Utc};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     mem::size_of,
@@ -20,13 +21,36 @@ use zakura_consensus::PreparedCandidateSource;
 
 const SERVER_MAX_ENTRIES: usize = 24;
 const SERVER_MAX_WORK_IDS: usize = 3_072;
-const SERVER_MAX_BYTES: usize = 48 * 1024 * 1024;
+const SERVER_MAX_BYTES: usize = server_max_bytes(MAX_BLOCK_BYTES);
 const PROPOSAL_MAX_ENTRIES: usize = 8;
 const PROPOSAL_MAX_WORK_IDS: usize = 1_024;
 const PROPOSAL_MAX_BYTES: usize = 16 * 1024 * 1024;
 const ENTRY_TTL: Duration = Duration::from_secs(10 * 60);
 
 type EntryId = u64;
+
+/// The server templates' byte bound for a block size cap of `max_block_bytes`.
+///
+/// The bound holds 48 MiB at the 2 MB [`MAX_BLOCK_BYTES`]. A larger cap gets
+/// 32 MiB per MB, so the bound keeps at least as many templates if
+/// `MAX_BLOCK_BYTES` grows. A miner can solve a template
+/// many refreshes old, and the resolver cannot rebuild the compact
+/// submission of an evicted template.
+const fn server_max_bytes(max_block_bytes: u64) -> usize {
+    const MIB: u64 = 1024 * 1024;
+    let bytes = if max_block_bytes <= 2_000_000 {
+        48 * MIB
+    } else {
+        max_block_bytes.div_ceil(1_000_000).saturating_mul(32 * MIB)
+    };
+    // Widening usize to u64 is lossless on supported targets.
+    if bytes > usize::MAX as u64 {
+        usize::MAX
+    } else {
+        // The check above keeps `bytes` within usize, so the cast is lossless.
+        bytes as usize
+    }
+}
 
 /// Resolves compact submissions using canonical blocks and independently bounded work-ID aliases.
 #[derive(Clone, Default)]
@@ -64,6 +88,10 @@ pub(crate) struct ResolvedCandidate {
     pub(crate) block: Arc<Block>,
     /// Canonical bytes from the same server template as the block's transactions.
     pub(crate) server_transaction_bytes: Option<Arc<[u8]>>,
+    /// The solved header keeps the time its work ID was prepared with. Preparation checked that
+    /// header against its parent's median-time-past and difficulty rules, so on the same parent
+    /// only the nonce and Equihash solution are new. A changed time can break those rules.
+    pub(crate) keeps_prepared_time: bool,
 }
 
 struct CacheInner {
@@ -116,6 +144,9 @@ struct Entry {
 
 struct WorkIdAlias {
     entry_id: EntryId,
+    /// The header time of the candidate prepared under this work ID. Equivalent candidates
+    /// share one entry, and their times can differ.
+    prepared_time: DateTime<Utc>,
     size: usize,
     expires_at: Instant,
 }
@@ -141,6 +172,7 @@ impl PreparedCandidateResolver {
     ) {
         let transaction_bytes = serialized_transactions(&block);
         let size = candidate_size(&block);
+        let prepared_time = block.header.time;
         let alias_size = work_id_alias_size(work_id);
         let now = Instant::now();
         let mut inner = self.lock();
@@ -194,7 +226,7 @@ impl PreparedCandidateResolver {
             };
             entry_id
         };
-        partition.insert_work_id(work_id, entry_id, now);
+        partition.insert_work_id(work_id, entry_id, prepared_time, now);
     }
 
     /// Reconstructs a block while allowing changes only to time, nonce, and Equihash solution.
@@ -211,7 +243,16 @@ impl PreparedCandidateResolver {
         if !preserved_header_fields_match(&entry.block.header, &solved_header) {
             return Err(ResolvePreparedCandidateError::CandidateMismatch);
         }
+        let partition = match source {
+            PreparedCandidateSource::ServerTemplate => &inner.server,
+            PreparedCandidateSource::ClientProposal => &inner.proposals,
+        };
+        let keeps_prepared_time = partition
+            .work_ids
+            .get(work_id)
+            .is_some_and(|alias| alias.prepared_time == solved_header.time);
         Ok(ResolvedCandidate {
+            keeps_prepared_time,
             block: Arc::new(Block {
                 header: Arc::new(solved_header),
                 transactions: entry.block.transactions.clone(),
@@ -400,7 +441,13 @@ impl Partition {
         self.entries.push_back(entry);
     }
 
-    fn insert_work_id(&mut self, work_id: &str, entry_id: EntryId, now: Instant) {
+    fn insert_work_id(
+        &mut self,
+        work_id: &str,
+        entry_id: EntryId,
+        prepared_time: DateTime<Utc>,
+        now: Instant,
+    ) {
         let size = work_id_alias_size(work_id);
         while self.work_ids.len() >= self.limits.max_work_ids
             || self.bytes.saturating_add(size) > self.limits.max_bytes
@@ -425,6 +472,7 @@ impl Partition {
             work_id.to_owned(),
             WorkIdAlias {
                 entry_id,
+                prepared_time,
                 size,
                 expires_at: now + ENTRY_TTL,
             },
@@ -792,6 +840,7 @@ mod tests {
             .resolve("work", header)
             .expect("mutable fields can change");
         assert_eq!(*solved.block.header, header);
+        assert!(!solved.keeps_prepared_time, "the solve moved the time");
         assert_eq!(solved.block.transactions, block.transactions);
         assert!(Arc::ptr_eq(
             &solved.block.transactions[0],
@@ -815,6 +864,50 @@ mod tests {
             .server_transaction_bytes
             .is_none());
         assert_eq!(cache.resolve("missing", header), Err(StaleWork));
+    }
+
+    /// Only a solve that keeps the prepared time keeps the contextual checks preparation ran.
+    #[test]
+    fn a_solve_keeps_the_prepared_time_only_with_the_same_time() {
+        let block = test_block();
+        let cache = PreparedCandidateResolver::default();
+        insert(&cache, &block, "work", ServerTemplate);
+        let mut header = *block.header;
+        header.nonce = [9; 32].into();
+        assert!(cache.resolve("work", header).unwrap().keeps_prepared_time);
+        for seconds in [-1, 1] {
+            let mut moved = header;
+            moved.time += chrono::Duration::seconds(seconds);
+            assert!(!cache.resolve("work", moved).unwrap().keeps_prepared_time);
+        }
+
+        // A later template that differs only in time shares the entry and keeps its own time.
+        let mut later = (*block).clone();
+        Arc::make_mut(&mut later.header).time += chrono::Duration::seconds(5);
+        insert(&cache, &Arc::new(later.clone()), "later", ServerTemplate);
+        assert_eq!(
+            cache.lock().server.entries.len(),
+            1,
+            "equivalent candidates share"
+        );
+        assert!(
+            cache
+                .resolve("later", *later.header)
+                .unwrap()
+                .keeps_prepared_time
+        );
+        assert!(
+            !cache
+                .resolve("later", *block.header)
+                .unwrap()
+                .keeps_prepared_time
+        );
+        assert!(
+            cache
+                .resolve("work", *block.header)
+                .unwrap()
+                .keeps_prepared_time
+        );
     }
 
     #[test]
@@ -1216,12 +1309,29 @@ mod tests {
     }
 
     #[test]
+    fn server_bytes_scale_with_the_block_size_cap() {
+        const MIB: usize = 1024 * 1024;
+        assert_eq!(server_max_bytes(MAX_BLOCK_BYTES), 48 * MIB);
+        // A larger cap keeps at least as many templates as `MAX_BLOCK_BYTES` does.
+        for factor in [4_u16, 16] {
+            assert!(
+                server_max_bytes(u64::from(factor) * MAX_BLOCK_BYTES)
+                    >= server_max_bytes(MAX_BLOCK_BYTES) * usize::from(factor),
+                "{factor} times MAX_BLOCK_BYTES"
+            );
+        }
+    }
+
+    #[test]
     fn production_limits_bound_both_sources_independently() {
         let cache = PreparedCandidateResolver::default();
         let inner = cache.lock();
         assert_eq!(inner.server.limits.max_entries, 24);
         assert_eq!(inner.server.limits.max_work_ids, 3_072);
-        assert_eq!(inner.server.limits.max_bytes, 48 * 1024 * 1024);
+        assert_eq!(
+            inner.server.limits.max_bytes,
+            server_max_bytes(MAX_BLOCK_BYTES)
+        );
         assert_eq!(inner.proposals.limits.max_entries, 8);
         assert_eq!(inner.proposals.limits.max_work_ids, 1_024);
         assert_eq!(inner.proposals.limits.max_bytes, 16 * 1024 * 1024);

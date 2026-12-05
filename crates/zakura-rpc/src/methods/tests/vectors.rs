@@ -5423,6 +5423,7 @@ async fn ordinary_submission_without_optimistic_relay_still_validates_and_releas
                     std::time::Instant::now(),
                     MinedBlockSubmission::FullBlock,
                     None,
+                    false,
                 )
                 .await
             }
@@ -5525,6 +5526,7 @@ async fn completed_mined_verification_precedes_admission() {
                 std::time::Instant::now(),
                 MinedBlockSubmission::CompactHeader,
                 None,
+                false,
             )
             .await
             .expect("the RPC returns its verification response")
@@ -7122,4 +7124,34 @@ async fn rpc_preciousblock_malformed_hash_is_an_invalid_parameter() {
     state.expect_no_requests().await;
     read_state.expect_no_requests().await;
     mempool.expect_no_requests().await;
+}
+
+/// Only a compact solve that keeps its prepared time may publish over BPv1
+/// before state admission, and never on a network that waives proof of work.
+#[test]
+fn early_bpv1_needs_a_compact_solve_at_the_prepared_time_with_proof_of_work() {
+    let regtest = Network::new_regtest(Default::default());
+    assert!(regtest.disable_pow());
+    for network in [Mainnet, Network::new_default_testnet()] {
+        assert!(may_publish_bpv1_early(
+            MinedBlockSubmission::CompactHeader,
+            true,
+            &network
+        ));
+        assert!(!may_publish_bpv1_early(
+            MinedBlockSubmission::CompactHeader,
+            false,
+            &network
+        ));
+        assert!(!may_publish_bpv1_early(
+            MinedBlockSubmission::FullBlock,
+            true,
+            &network
+        ));
+    }
+    assert!(!may_publish_bpv1_early(
+        MinedBlockSubmission::CompactHeader,
+        true,
+        &regtest
+    ));
 }

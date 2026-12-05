@@ -560,14 +560,14 @@ impl Transaction {
 
     // other properties
 
-    /// Does this transaction have transparent inputs?
+    /// Does this transaction have transparent inputs, legacy or post-quantum?
     pub fn has_transparent_inputs(&self) -> bool {
-        !self.inputs().is_empty()
+        !self.inputs().is_empty() || !self.pq_inputs().is_empty()
     }
 
-    /// Does this transaction have transparent outputs?
+    /// Does this transaction have transparent outputs, legacy or post-quantum?
     pub fn has_transparent_outputs(&self) -> bool {
-        !self.outputs().is_empty()
+        !self.outputs().is_empty() || !self.pq_outputs().is_empty()
     }
 
     /// Does this transaction have transparent or shielded inputs?
@@ -644,7 +644,8 @@ impl Transaction {
         network: &Network,
         spend_height: block::Height,
     ) -> CoinbaseSpendRestriction {
-        if self.outputs().is_empty() || network.should_allow_unshielded_coinbase_spends() {
+        // Post-quantum outputs are transparent, so they count as transparent outputs here.
+        if !self.has_transparent_outputs() || network.should_allow_unshielded_coinbase_spends() {
             // we know this transaction must have shielded outputs if it has no
             // transparent outputs, because of other consensus rules.
             CheckCoinbaseMaturity { spend_height }
@@ -1709,6 +1710,12 @@ impl Transaction {
             .inputs()
             .iter()
             .map(|i| i.value_from_outputs(outputs))
+            .chain(self.pq_inputs().iter().map(|input| {
+                outputs
+                    .get(&input.outpoint)
+                    .expect("the caller must supply every spent output")
+                    .value
+            }))
             .sum::<Result<Amount<NonNegative>, AmountError>>()
             .map_err(ValueBalanceError::Transparent)?
             .constrain()
@@ -1718,6 +1725,7 @@ impl Transaction {
             .outputs()
             .iter()
             .map(|o| o.value())
+            .chain(self.pq_outputs().iter().map(transparent::PqOutput::value))
             .sum::<Result<Amount<NonNegative>, AmountError>>()
             .map_err(ValueBalanceError::Transparent)?
             .constrain()
@@ -1737,10 +1745,20 @@ impl Transaction {
     where
         U: AsRef<transparent::Utxo>,
     {
+        // PQ coins have no chain value pool of their own: their inputs and outputs count
+        // toward the transparent pool, alongside the legacy ones.
         let input_value = self
             .inputs()
             .iter()
             .map(|input| input.value_from_utxos(utxos))
+            .chain(self.pq_inputs().iter().map(|input| {
+                utxos
+                    .get(&input.outpoint)
+                    .expect("the caller must supply every spent UTXO")
+                    .as_ref()
+                    .output
+                    .value
+            }))
             .sum::<Result<Amount<NonNegative>, AmountError>>()
             .map_err(ValueBalanceError::Transparent)?
             .constrain()
@@ -1750,6 +1768,7 @@ impl Transaction {
             .outputs()
             .iter()
             .map(|output| output.value())
+            .chain(self.pq_outputs().iter().map(transparent::PqOutput::value))
             .sum::<Result<Amount<NonNegative>, AmountError>>()
             .map_err(ValueBalanceError::Transparent)?
             .constrain()

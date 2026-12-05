@@ -633,7 +633,7 @@ impl DiskWriteBatch {
         let utxo_by_out_loc = db.cf_handle("utxo_by_out_loc").unwrap();
 
         for (new_output_location, utxo) in new_outputs_by_out_loc {
-            self.zs_insert(&utxo_by_out_loc, new_output_location, StoredCoin::of(utxo));
+            self.zs_insert(&utxo_by_out_loc, new_output_location, utxo);
         }
 
         for spent_output_location in spent_utxos_by_out_loc.keys() {
@@ -811,7 +811,7 @@ impl DiskWriteBatch {
             // Use the OutputLocation to store a copy of the new Output in the database.
             // (For performance reasons, we don't want to deserialize the whole transaction
             // to get an output.)
-            self.zs_insert(&utxo_by_out_loc, new_output_location, StoredCoin::of(utxo));
+            self.zs_insert(&utxo_by_out_loc, new_output_location, utxo);
         }
     }
 

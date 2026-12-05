@@ -31,13 +31,19 @@ pub struct Utxo {
     /// A PQ coin's `output` holds its value and the [`PQ_COIN_LEGACY_SCRIPT`]
     /// placeholder, which no legacy input can satisfy and which has no address. Only a PQ
     /// input may spend a PQ coin, and only a legacy input a legacy coin.
+    ///
+    /// The lock is boxed so that legacy coins, the common case, keep `Utxo` small.
     #[cfg_attr(
         any(test, feature = "proptest-impl"),
         proptest(value = "None"),
         serde(skip_serializing_if = "Option::is_none")
     )]
-    pub pq_lock: Option<transparent::PqLock>,
+    pub pq_lock: Option<Box<transparent::PqLock>>,
 }
+
+// A PQ lock must not grow every legacy coin.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Utxo>() == 48);
 
 /// The lock script of the [`transparent::Output`] that stands for a post-quantum coin in
 /// code that only reads legacy coins: a lone `OP_RETURN`, which fails every legacy
@@ -107,7 +113,7 @@ impl Utxo {
             ),
             height,
             from_coinbase,
-            pq_lock: Some(output.lock),
+            pq_lock: Some(Box::new(output.lock)),
         }
     }
 
@@ -118,7 +124,7 @@ impl Utxo {
 
     /// Returns the PQ output this coin was created from, or `None` for a legacy coin.
     pub fn pq_output(&self) -> Option<transparent::PqOutput> {
-        self.pq_lock.map(|lock| transparent::PqOutput {
+        self.pq_lock.as_deref().map(|&lock| transparent::PqOutput {
             value: self.output.value,
             lock,
         })

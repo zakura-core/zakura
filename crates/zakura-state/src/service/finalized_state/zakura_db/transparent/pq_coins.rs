@@ -43,7 +43,7 @@ fn finalized_pq_coins_read_back_with_their_kind() {
         batch.zs_insert(
             &db.cf_handle("utxo_by_out_loc").unwrap(),
             OutputLocation::from_outpoint(location, &transparent::OutPoint { hash, index }),
-            StoredCoin::of(utxo),
+            utxo,
         );
     }
     db.write(batch).unwrap();

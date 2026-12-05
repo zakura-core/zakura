@@ -214,9 +214,7 @@ fn roundtrip_stored_coin() {
     proptest!(|(output in any::<transparent::PqOutput>())| {
         // The first transaction of a block is its coinbase.
         let utxo = transparent::Utxo::new_pq(output, Height(1), true);
-        let coin = StoredCoin::of(&utxo);
-        let read = StoredCoin::from_bytes(coin.as_bytes());
-        prop_assert_eq!(&read, &coin);
+        let read = StoredCoin::from_bytes(utxo.as_bytes());
         let location = OutputLocation::from_usize(Height(1), 0, 0);
         prop_assert_eq!(read.into_ordered_utxo(location).utxo, utxo);
     });

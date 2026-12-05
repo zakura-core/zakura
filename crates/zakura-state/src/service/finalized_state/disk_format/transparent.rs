@@ -833,14 +833,6 @@ pub struct StoredCoin {
 }
 
 impl StoredCoin {
-    /// Returns the stored form of `utxo`.
-    pub fn of(utxo: &transparent::Utxo) -> Self {
-        Self {
-            output: utxo.output.clone(),
-            pq_lock: utxo.pq_lock,
-        }
-    }
-
     /// Returns the coin as a UTXO created at `output_location`.
     pub fn into_ordered_utxo(self, output_location: OutputLocation) -> transparent::OrderedUtxo {
         let height = output_location.height();
@@ -859,21 +851,38 @@ impl StoredCoin {
     }
 }
 
+/// Returns the `utxo_by_out_loc` value of a coin with `output` and, for a PQ coin, `pq_lock`.
+fn stored_coin_bytes(
+    output: &transparent::Output,
+    pq_lock: Option<&transparent::PqLock>,
+) -> Vec<u8> {
+    match pq_lock {
+        None => output.as_bytes(),
+        Some(lock) => {
+            let value = u64::from(output.value);
+            assert_eq!(value & PQ_COIN_FLAG, 0, "values are at most MAX_MONEY");
+            let mut bytes = (value | PQ_COIN_FLAG).to_le_bytes().to_vec();
+            bytes.extend_from_slice(&[lock.parameters.format(), lock.parameters.scheme()]);
+            bytes.extend_from_slice(&lock.commitment);
+            bytes
+        }
+    }
+}
+
 impl IntoDisk for StoredCoin {
     type Bytes = Vec<u8>;
 
     fn as_bytes(&self) -> Self::Bytes {
-        match self.pq_lock {
-            None => self.output.as_bytes(),
-            Some(lock) => {
-                let value = u64::from(self.output.value);
-                assert_eq!(value & PQ_COIN_FLAG, 0, "values are at most MAX_MONEY");
-                let mut bytes = (value | PQ_COIN_FLAG).to_le_bytes().to_vec();
-                bytes.extend_from_slice(&[lock.parameters.format(), lock.parameters.scheme()]);
-                bytes.extend_from_slice(&lock.commitment);
-                bytes
-            }
-        }
+        stored_coin_bytes(&self.output, self.pq_lock.as_ref())
+    }
+}
+
+/// Writes a UTXO as a [`StoredCoin`] without copying its output.
+impl IntoDisk for transparent::Utxo {
+    type Bytes = Vec<u8>;
+
+    fn as_bytes(&self) -> Self::Bytes {
+        stored_coin_bytes(&self.output, self.pq_lock.as_deref())
     }
 }
 

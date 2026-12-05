@@ -2174,9 +2174,7 @@ impl Chain {
             );
 
             // index the utxos this consumed, legacy and PQ
-            let spent_outpoints: Vec<transparent::OutPoint> =
-                transaction.spent_outpoints().collect();
-            self.update_chain_tip_with(&(&spent_outpoints, &transaction_hash, height))?;
+            self.update_chain_tip_with(&(transaction, &transaction_hash, height))?;
         }
 
         if !self.skips_transparent_address_index {
@@ -2365,9 +2363,7 @@ impl UpdateWith<ContextuallyVerifiedBlock> for Chain {
 
             if reverts_transparent_indexes {
                 // reset the utxos this consumed, legacy and PQ
-                let spent_outpoints: Vec<transparent::OutPoint> =
-                    transaction.spent_outpoints().collect();
-                self.revert_chain_with(&(&spent_outpoints, transaction_hash, height), position);
+                self.revert_chain_with(&(transaction, transaction_hash, height), position);
 
                 // TODO: move this to the history tree UpdateWith.revert...()?
                 // remove `transaction.hash` from `tx_loc_by_hash`
@@ -2423,8 +2419,8 @@ pub(crate) struct ChainSpend {
 // Spent transparent coins, legacy and PQ
 impl
     UpdateWith<(
-        // The outpoints a transaction in this block spends
-        &Vec<transparent::OutPoint>,
+        // A transaction in this block, whose spent outpoints these are
+        &transaction::Transaction,
         // The hash of the transaction that the inputs are from
         // (not the transaction the spent output was created by)
         &transaction::Hash,
@@ -2434,8 +2430,8 @@ impl
 {
     fn update_chain_tip_with(
         &mut self,
-        &(spent_outpoints, spending_tx_hash, height): &(
-            &Vec<transparent::OutPoint>,
+        &(spending_tx, spending_tx_hash, height): &(
+            &transaction::Transaction,
             &transaction::Hash,
             Height,
         ),
@@ -2443,7 +2439,7 @@ impl
         #[cfg(not(feature = "indexer"))]
         let _ = spending_tx_hash;
 
-        for &spent_outpoint in spent_outpoints {
+        for spent_outpoint in spending_tx.spent_outpoints() {
             let spend = ChainSpend {
                 height,
                 #[cfg(feature = "indexer")]
@@ -2471,16 +2467,16 @@ impl
 
     fn revert_chain_with(
         &mut self,
-        &(spent_outpoints, _spending_tx_hash, _height): &(
-            &Vec<transparent::OutPoint>,
+        &(spending_tx, _spending_tx_hash, _height): &(
+            &transaction::Transaction,
             &transaction::Hash,
             Height,
         ),
         _position: RevertPosition,
     ) {
-        for spent_outpoint in spent_outpoints {
+        for spent_outpoint in spending_tx.spent_outpoints() {
             // Revert the spent outpoint in the chain
-            let was_spent_outpoint_removed = self.spent_utxos.remove(spent_outpoint).is_some();
+            let was_spent_outpoint_removed = self.spent_utxos.remove(&spent_outpoint).is_some();
             assert!(
                 was_spent_outpoint_removed,
                 "spent_utxos must be present if block was added to chain"

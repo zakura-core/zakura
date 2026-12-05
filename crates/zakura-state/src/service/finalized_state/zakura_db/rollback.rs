@@ -33,7 +33,7 @@ use crate::{
             disk_format::{
                 transparent::{
                     AddressBalanceLocation, AddressTransaction, AddressUnspentOutput,
-                    OutputLocation, StoredCoin,
+                    OutputLocation,
                 },
                 RawBytes, TransactionLocation,
             },
@@ -889,7 +889,7 @@ fn reverse_transparent_block(
             batch.zs_insert(
                 db.db.cf_handle("utxo_by_out_loc").unwrap(),
                 spent_output_location,
-                StoredCoin::of(&spent_utxo),
+                &spent_utxo,
             );
             if !skip_transparent_indexes {
                 batch.zs_delete(

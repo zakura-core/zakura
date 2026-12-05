@@ -560,14 +560,14 @@ impl Transaction {
 
     // other properties
 
-    /// Does this transaction have transparent inputs?
+    /// Does this transaction have transparent inputs, legacy or post-quantum?
     pub fn has_transparent_inputs(&self) -> bool {
-        !self.inputs().is_empty()
+        !self.inputs().is_empty() || !self.pq_inputs().is_empty()
     }
 
-    /// Does this transaction have transparent outputs?
+    /// Does this transaction have transparent outputs, legacy or post-quantum?
     pub fn has_transparent_outputs(&self) -> bool {
-        !self.outputs().is_empty()
+        !self.outputs().is_empty() || !self.pq_outputs().is_empty()
     }
 
     /// Does this transaction have transparent or shielded inputs?
@@ -644,7 +644,8 @@ impl Transaction {
         network: &Network,
         spend_height: block::Height,
     ) -> CoinbaseSpendRestriction {
-        if self.outputs().is_empty() || network.should_allow_unshielded_coinbase_spends() {
+        // Post-quantum outputs are transparent, so they count as transparent outputs here.
+        if !self.has_transparent_outputs() || network.should_allow_unshielded_coinbase_spends() {
             // we know this transaction must have shielded outputs if it has no
             // transparent outputs, because of other consensus rules.
             CheckCoinbaseMaturity { spend_height }
@@ -722,10 +723,15 @@ impl Transaction {
         // transparent input sequence number that is not `u32::MAX`.
         //
         // https://developer.bitcoin.org/devguide/transactions.html#non-standard-transactions
+        //
+        // The inputs of a v7 post-quantum (PQ) transparent bundle carry sequence numbers too,
+        // and any one of them that is not `u32::MAX` turns the lock time on, as a legacy
+        // input's does.
         let has_sequence_number_enabling_lock_time = self
             .inputs()
             .iter()
             .map(transparent::Input::sequence)
+            .chain(self.pq_inputs().iter().map(|input| input.sequence))
             .any(|sequence_number| sequence_number != u32::MAX);
 
         if has_sequence_number_enabling_lock_time {
@@ -758,7 +764,7 @@ impl Transaction {
 
     /// Returns `true` if this transaction's `lock_time` is a [`LockTime::Time`].
     /// Returns `false` if it is a [`LockTime::Height`] (locked or unlocked), is unlocked,
-    /// or if the transparent input sequence numbers have disabled lock times.
+    /// or if the input sequence numbers (legacy and PQ) have disabled lock times.
     pub fn lock_time_is_time(&self) -> bool {
         if let Some(lock_time) = self.lock_time() {
             return lock_time.is_time();
@@ -829,11 +835,48 @@ impl Transaction {
         }
     }
 
-    /// Access the [`transparent::OutPoint`]s spent by this transaction's [`transparent::Input`]s.
+    /// Access the [`transparent::OutPoint`]s spent by this transaction: those of its
+    /// legacy [`transparent::Input`]s, then those of its post-quantum (PQ) inputs. Both
+    /// kinds of coin share one UTXO set.
     pub fn spent_outpoints(&self) -> impl Iterator<Item = transparent::OutPoint> + '_ {
         self.inputs()
             .iter()
             .filter_map(transparent::Input::outpoint)
+            .chain(self.pq_inputs().iter().map(|input| input.outpoint))
+    }
+
+    /// Access the post-quantum (PQ) inputs of a v7 transaction's transparent bundle, or
+    /// nothing for other transactions.
+    pub fn pq_inputs(&self) -> &[transparent::PqInput] {
+        self.v7_fields()
+            .map_or(&[], |fields| fields.pq_inputs.as_slice())
+    }
+
+    /// Access the post-quantum (PQ) outputs of a v7 transaction's transparent bundle, or
+    /// nothing for other transactions.
+    ///
+    /// PQ output `j` has the output index `self.outputs().len() + j`.
+    pub fn pq_outputs(&self) -> &[transparent::PqOutput] {
+        self.v7_fields()
+            .map_or(&[], |fields| fields.pq_outputs.as_slice())
+    }
+
+    /// Returns the digest that the signature on the PQ input at `input_index` of a v7
+    /// transaction signs, or `None` if the transaction is not v7, has no such input,
+    /// `hash_type` is not `SIGHASH_ALL`, or the spent outputs do not match the inputs.
+    ///
+    /// `previous_outputs` are the outputs the legacy inputs spend, in input order, and
+    /// `previous_pq_outputs` the PQ coins the PQ inputs spend, in PQ input order.
+    pub fn v7_pq_input_sighash(
+        &self,
+        previous_outputs: &[transparent::Output],
+        previous_pq_outputs: &[transparent::PqOutput],
+        hash_type: HashType,
+        input_index: usize,
+    ) -> Option<SigHash> {
+        v7::V7SighashCache::new(self, previous_outputs)?
+            .with_pq_previous_outputs(self, previous_pq_outputs)
+            .pq_input(hash_type, input_index)
     }
 
     /// Access the transparent outputs of this transaction, regardless of version.
@@ -1648,6 +1691,12 @@ impl Transaction {
             .inputs()
             .iter()
             .map(|i| i.value_from_outputs(outputs))
+            .chain(self.pq_inputs().iter().map(|input| {
+                outputs
+                    .get(&input.outpoint)
+                    .expect("the caller must supply every spent output")
+                    .value
+            }))
             .sum::<Result<Amount<NonNegative>, AmountError>>()
             .map_err(ValueBalanceError::Transparent)?
             .constrain()
@@ -1657,6 +1706,7 @@ impl Transaction {
             .outputs()
             .iter()
             .map(|o| o.value())
+            .chain(self.pq_outputs().iter().map(transparent::PqOutput::value))
             .sum::<Result<Amount<NonNegative>, AmountError>>()
             .map_err(ValueBalanceError::Transparent)?
             .constrain()
@@ -1676,10 +1726,20 @@ impl Transaction {
     where
         U: AsRef<transparent::Utxo>,
     {
+        // PQ coins have no chain value pool of their own: their inputs and outputs count
+        // toward the transparent pool, alongside the legacy ones.
         let input_value = self
             .inputs()
             .iter()
             .map(|input| input.value_from_utxos(utxos))
+            .chain(self.pq_inputs().iter().map(|input| {
+                utxos
+                    .get(&input.outpoint)
+                    .expect("the caller must supply every spent UTXO")
+                    .as_ref()
+                    .output
+                    .value
+            }))
             .sum::<Result<Amount<NonNegative>, AmountError>>()
             .map_err(ValueBalanceError::Transparent)?
             .constrain()
@@ -1689,6 +1749,7 @@ impl Transaction {
             .outputs()
             .iter()
             .map(|output| output.value())
+            .chain(self.pq_outputs().iter().map(transparent::PqOutput::value))
             .sum::<Result<Amount<NonNegative>, AmountError>>()
             .map_err(ValueBalanceError::Transparent)?
             .constrain()
@@ -2108,7 +2169,7 @@ impl Transaction {
     /// [`zcash_primitives::transaction::Transaction`], without computing its transaction ID.
     ///
     /// Checks `nu` as [`Self::to_librustzcash`] does.
-    pub(crate) fn to_librustzcash_data(
+    pub fn to_librustzcash_data(
         &self,
         nu: NetworkUpgrade,
     ) -> Result<
@@ -2123,6 +2184,10 @@ impl Transaction {
     }
 
     /// Returns `nu`'s consensus branch ID, if this transaction can belong to `nu`.
+    ///
+    /// A transaction with post-quantum (PQ) inputs or outputs converts only when
+    /// `zcash_primitives` is built with its `pq` feature, which this crate's `pq` feature
+    /// enables; without it the conversion fails at parsing.
     fn librustzcash_branch_id(
         &self,
         nu: NetworkUpgrade,

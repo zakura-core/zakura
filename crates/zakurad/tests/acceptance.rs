@@ -4507,6 +4507,34 @@ fn retired_seed_ids_never_stop_startup() -> Result<()> {
         &[warning.as_str(), "Starting zakurad"],
     )?;
     assert_eq!(fs::read(&config_path)?, before, "the file is left alone");
+    Ok(())
+}
 
+/// A PQ output is funded and spent through RPC admission and mining once PQ inputs and
+/// outputs activate, and refused before that.
+#[cfg(feature = "pq")]
+#[tokio::test(flavor = "multi_thread")]
+async fn regtest_pq_mempool_and_template() -> Result<()> {
+    tokio::time::timeout(
+        Duration::from_secs(300),
+        common::regtest::pq_mempool_test(
+            zakurad::components::mempool::config::Implementation::Classic,
+        ),
+    )
+    .await??;
+    Ok(())
+}
+
+/// The same funding and spend on the pool core, which v2 nodes run.
+#[cfg(feature = "pq")]
+#[tokio::test(flavor = "multi_thread")]
+async fn regtest_pq_core_mempool_and_template() -> Result<()> {
+    tokio::time::timeout(
+        Duration::from_secs(300),
+        common::regtest::pq_mempool_test(
+            zakurad::components::mempool::config::Implementation::Core,
+        ),
+    )
+    .await??;
     Ok(())
 }

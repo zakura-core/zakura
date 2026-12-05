@@ -98,6 +98,9 @@ pub fn count_script_push_ops(script_bytes: &[u8]) -> usize {
 ///
 /// Callers must ensure `spent_outputs.len()` matches the number of transparent inputs.
 /// If the lengths differ, `false` is returned.
+///
+/// These rules cover the legacy transparent inputs only: the inputs of the post-quantum
+/// (PQ) bundle have their own, see [`are_pq_inputs_standard`].
 pub fn are_inputs_standard(tx: &Transaction, spent_outputs: &[transparent::Output]) -> bool {
     if tx.inputs().len() != spent_outputs.len() {
         return false;
@@ -171,4 +174,37 @@ pub fn are_inputs_standard(tx: &Transaction, spent_outputs: &[transparent::Outpu
         }
     }
     true
+}
+
+/// Returns `true` if every input of the transaction's post-quantum (PQ) bundle is
+/// standard, given the PQ coins they spend in PQ input order.
+///
+/// A PQ input is standard when it reveals the script its coin commits to and that
+/// script runs at most [`MAX_P2SH_SIGOPS`] signature checks, the bound a legacy P2SH
+/// redeem script has. Consensus bounds the input's size.
+pub fn are_pq_inputs_standard(
+    tx: &Transaction,
+    spent_pq_outputs: &[transparent::PqOutput],
+) -> bool {
+    let inputs = tx.pq_inputs();
+    if inputs.len() != spent_pq_outputs.len() {
+        return false;
+    }
+    #[cfg(feature = "pq")]
+    {
+        inputs.iter().zip(spent_pq_outputs).all(|(input, output)| {
+            zcash_transparent::pq::output::PqOutput::new(
+                output.lock.parameters.into(),
+                output.lock.commitment,
+            )
+            .authenticate_spend(input.unlock_script.as_raw_bytes())
+            .is_ok_and(|spend| spend.sig_op_count() <= MAX_P2SH_SIGOPS)
+        })
+    }
+    #[cfg(not(feature = "pq"))]
+    {
+        // Without the `pq` feature no chain activates PQ inputs, so there is nothing to
+        // check a PQ input against.
+        inputs.is_empty()
+    }
 }

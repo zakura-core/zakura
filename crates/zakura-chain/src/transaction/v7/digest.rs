@@ -7,7 +7,7 @@
 //!
 //! [ZIP 248]: https://zips.z.cash/zip-0248
 
-use std::io;
+use std::io::{self, Write as _};
 
 use blake2b_simd::State;
 
@@ -41,6 +41,11 @@ const SAPLING_EFFECTS_PERSONALIZATION: &[u8; 16] = b"ZTxIdSaplingH_v7";
 const ORCHARD_EFFECTS_PERSONALIZATION: &[u8; 16] = b"ZTxIdOrchardH_v7";
 /// T.3.4 `ironwood_effects_digest`.
 const IRONWOOD_EFFECTS_PERSONALIZATION: &[u8; 16] = b"ZTxIdIronwd_Hash";
+/// `pq_effects_digest`, the last input to T.3.0 `transparent_effects_digest`. It hashes
+/// the post-quantum (PQ) part of the transparent effecting data as it is encoded, from
+/// the PQ input count to the last PQ output. PQ inputs and outputs are not in ZIP 248
+/// yet; this matches the common library's personalization.
+const PQ_EFFECTS_PERSONALIZATION: &[u8; 16] = b"ZTxIdPqTrnspHash";
 /// A.1 `auth_bundles_digest`.
 const AUTH_BUNDLES_PERSONALIZATION: &[u8; 16] = b"ZTxAuthBnd__Hash";
 /// A.1.2 `sapling_auth_digest`.
@@ -49,6 +54,10 @@ const SAPLING_AUTH_PERSONALIZATION: &[u8; 16] = b"ZTxAuthSapliH_v7";
 const ORCHARD_AUTH_PERSONALIZATION: &[u8; 16] = b"ZTxAuthOrchaH_v7";
 /// A.1.4 `ironwood_auth_digest`.
 const IRONWOOD_AUTH_PERSONALIZATION: &[u8; 16] = b"ZTxAuthIrnwdHash";
+/// `pq_auth_digest`, the last input to A.1.0 `transparent_auth_digest`. It hashes the
+/// PQ inputs' authorizing records as they are encoded, with the common library's
+/// personalization.
+const PQ_AUTH_PERSONALIZATION: &[u8; 16] = b"ZTxAuthPqTrnHash";
 
 /// The `header` field of every v7 transaction.
 const V7_HEADER: u32 = header_field(true, zcash_protocol::constants::V7_TX_VERSION);
@@ -111,14 +120,17 @@ impl V7Ref<'_> {
     }
 
     /// The `bundle_effects_digest` of each bundle in `mEffectBundles`, in encoding order.
-    fn effects_digests(&self) -> Vec<(BundleKind, [u8; 32])> {
+    pub(super) fn effects_digests(&self) -> Vec<(BundleKind, [u8; 32])> {
         let mut digests = Vec::new();
         if self.has_transparent_effects() {
-            // T.3.0, which is ZIP 244's transparent digest of a present bundle.
+            // T.3.0: ZIP 244's transparent digest of a present bundle over the legacy
+            // inputs and outputs, then the digest of the PQ ones, which it always
+            // includes, even for two zero counts.
             let mut h = hasher(ZCASH_TRANSPARENT_HASH_PERSONALIZATION);
             h.update(zip244::hash_prevouts(self.inputs).as_bytes());
             h.update(zip244::hash_sequence(self.inputs).as_bytes());
             h.update(zip244::hash_outputs(self.outputs).as_bytes());
+            h.update(&self.pq_effects_digest());
             digests.push((BundleKind::Transparent, finalize_node_hash(h)));
         }
         if let Some(coinbase) = &self.fields.coinbase {
@@ -144,14 +156,17 @@ impl V7Ref<'_> {
     }
 
     /// The `bundle_auth_digest` of each bundle in `mAuthBundles`, in encoding order.
-    fn auth_digests(&self) -> Vec<(BundleKind, [u8; 32])> {
+    pub(super) fn auth_digests(&self) -> Vec<(BundleKind, [u8; 32])> {
         let mut digests = Vec::new();
-        if !self.inputs.is_empty() {
-            // A.1.0 hashes each input's sighashInfo and scriptSig, as they are encoded.
+        if self.has_transparent_auth() {
+            // A.1.0 hashes each legacy input's sighashInfo and scriptSig, as they are
+            // encoded, then the digest of the PQ inputs' records, which it always
+            // includes, even when there are none.
             digests.push((
                 BundleKind::Transparent,
                 hash_encoding(ZCASH_TRANSPARENT_SCRIPTS_HASH_PERSONALIZATION, |w| {
-                    self.write_transparent_auth(w)
+                    self.write_transparent_auth(w)?;
+                    w.write_all(&self.pq_auth_digest())
                 }),
             ));
         }
@@ -168,6 +183,18 @@ impl V7Ref<'_> {
             digests.push((pool.kind(), orchard_auth_digest(data, pool)));
         }
         digests
+    }
+
+    /// `pq_effects_digest`: the PQ part of the transparent effecting data, as it is
+    /// encoded.
+    pub(super) fn pq_effects_digest(&self) -> [u8; 32] {
+        hash_encoding(PQ_EFFECTS_PERSONALIZATION, |w| self.write_pq_effects(w))
+    }
+
+    /// `pq_auth_digest`: the PQ part of the transparent authorizing data, as it is
+    /// encoded.
+    pub(super) fn pq_auth_digest(&self) -> [u8; 32] {
+        hash_encoding(PQ_AUTH_PERSONALIZATION, |w| self.write_pq_auth(w))
     }
 
     /// `txid_digest`: the transaction identifier.

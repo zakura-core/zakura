@@ -7,6 +7,7 @@ use crate::{
     amount::{Amount, NegativeAllowed, NonNegative},
     block,
     memory::{vec_capacity_bytes, AttributedMemorySize},
+    transparent,
 };
 
 /// The largest `blockHeight` a coinbase bundle can carry.
@@ -29,7 +30,7 @@ const _: () =
 #[cfg_attr(any(test, feature = "proptest-impl"), derive(Serialize))]
 pub struct ValueDeltas {
     /// The transparent bundle's delta: the value of the spent outputs minus the value of
-    /// the created outputs.
+    /// the created outputs, counting legacy and post-quantum (PQ) ones alike.
     pub transparent: Amount<NegativeAllowed>,
     /// The coinbase bundle's delta: the block subsidy less the lockbox deposit and the
     /// ZIP 235 fee contribution.
@@ -49,18 +50,46 @@ pub struct V7Fields {
     pub value_deltas: ValueDeltas,
     /// The coinbase bundle, present exactly in a coinbase transaction.
     pub coinbase: Option<CoinbaseBundle>,
+    /// The post-quantum (PQ) inputs of the transparent bundle, in encoding order. They
+    /// follow the legacy inputs and outputs in the bundle's effecting data, and their
+    /// scripts follow the legacy scripts in its authorizing data.
+    ///
+    /// Only a build with the `pq` feature decodes a transaction that has any.
+    pub pq_inputs: Vec<transparent::PqInput>,
+    /// The post-quantum (PQ) outputs of the transparent bundle, in encoding order.
+    ///
+    /// PQ coins share the transparent UTXO set: PQ output `j` of a transaction with `n`
+    /// legacy transparent outputs has the output index `n + j`. Only a build with the
+    /// `pq` feature decodes a transaction that has any.
+    pub pq_outputs: Vec<transparent::PqOutput>,
+}
+
+impl V7Fields {
+    /// Returns `true` if the transaction has a PQ input or output.
+    pub fn has_pq(&self) -> bool {
+        !(self.pq_inputs.is_empty() && self.pq_outputs.is_empty())
+    }
 }
 
 impl AttributedMemorySize for V7Fields {
     fn attributed_memory_size_bytes(&self) -> u64 {
-        self.coinbase.as_ref().map_or(0, |coinbase| {
+        let coinbase = self.coinbase.as_ref().map_or(0, |coinbase| {
             vec_capacity_bytes(&coinbase.coinbase_data).saturating_add(
                 coinbase
                     .miner_poll
                     .as_ref()
                     .map_or(0, |poll| vec_capacity_bytes(&poll.signals)),
             )
-        })
+        });
+        let pq_inputs = self
+            .pq_inputs
+            .iter()
+            .fold(vec_capacity_bytes(&self.pq_inputs), |total, input| {
+                total.saturating_add(input.unlock_script.attributed_memory_size_bytes())
+            });
+        coinbase
+            .saturating_add(pq_inputs)
+            .saturating_add(vec_capacity_bytes(&self.pq_outputs))
     }
 }
 

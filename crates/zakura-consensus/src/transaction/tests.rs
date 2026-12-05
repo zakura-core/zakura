@@ -59,6 +59,18 @@ use super::{check, Request, Verifier};
 mod prop;
 mod v7;
 
+/// The post-quantum transparent output, once per signature scheme: the file is written
+/// against `crypto` and `PARAMETERS`, so each scheme runs every case. One is defined.
+#[cfg(feature = "pq")]
+mod pq {
+    mod bonsai {
+        use zcash_transparent::pq::bonsai as crypto;
+        const PARAMETERS: zcash_transparent::pq::ParameterSet =
+            zcash_transparent::pq::ParameterSet::Bonsai;
+        include!("tests/pq.rs");
+    }
+}
+
 #[tokio::test]
 async fn cancelled_owned_transaction_verification_keeps_queued_script_charge() {
     use std::task::{Context, Waker};
@@ -99,6 +111,7 @@ async fn cancelled_owned_transaction_verification_keeps_queued_script_charge() {
                         },
                         height: Height(1),
                         from_coinbase: false,
+                        pq_lock: None,
                     },
                     tx_index_in_block: 0,
                 },
@@ -292,7 +305,7 @@ async fn block_utxo_lookups_are_bounded_and_preserve_input_order() {
                 }
             }
 
-            let (utxos, outputs, mempool_outpoints) =
+            let (utxos, outputs, _pq_outputs, mempool_outpoints) =
                 timeout(test_timeout(), lookup).await.unwrap().unwrap();
             assert_eq!(utxos, expected);
             assert_eq!(outputs, expected_outputs);
@@ -625,7 +638,7 @@ async fn mempool_utxo_lookups_remain_serial_and_preserve_input_order() {
             )))
             .unwrap();
     }
-    let (utxos, outputs, mempool_outpoints) =
+    let (utxos, outputs, _pq_outputs, mempool_outpoints) =
         timeout(test_timeout(), lookup).await.unwrap().unwrap();
     assert_eq!(outputs, expected_outputs);
     assert_eq!(mempool_outpoints, vec![outpoints[0], outpoints[2]]);

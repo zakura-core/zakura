@@ -394,6 +394,13 @@ fn peer_action(error: &TransactionError) -> PeerAction {
         | V7RuleViolated(_)
         | V7TransparentDeltaMismatch => Ban,
 
+        // Post-quantum inputs or outputs below this node's PQ activation height. Unlike
+        // the rules above, this depends on the height: a peer whose chain is past the
+        // activation height can relay such a transaction honestly. It keeps the ban that
+        // the earlier PQ bundle's activation error had; only Regtest can activate these
+        // entries today.
+        V7PqNotActive => Ban,
+
         // Spends that repeat inside one transaction, and an expiry height above
         // the maximum. Spends that conflict with the chain or the mempool fail
         // with other errors. zcashd scores these failures 100.
@@ -446,6 +453,10 @@ fn peer_action(error: &TransactionError) -> PeerAction {
         // Canopy forbids Sprout deposits. Replace the previous ban with a
         // cooldown because an honest peer can still be before activation.
         DisabledAddToSproutPool => Cooldown,
+
+        // A spend of a coin with an input of the other kind. The coin may have been
+        // reorganized away and replaced, so a peer can relay one in good faith.
+        LegacyInputSpendsPqCoin { .. } | PqInputSpendsLegacyCoin { .. } => Cooldown,
 
         // These failures already received no mempool penalty. Preserve that
         // policy when peers disagree about the tip or network upgrade.
@@ -846,7 +857,7 @@ impl Mempool {
             self.verification_finished.clone(),
         ));
         self.active_state = ActiveState::Enabled {
-            storage: storage::Storage::new(&self.config),
+            storage: storage::Storage::new(&self.config, self.chain_tip_change.network()),
             tx_downloads,
             pending_gossip_tx_ids: HashSet::new(),
             last_seen_tip_hash,

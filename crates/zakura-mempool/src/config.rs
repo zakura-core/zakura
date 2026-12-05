@@ -6,6 +6,7 @@
 use std::{fmt, str::FromStr, time::Duration};
 
 use serde::{Deserialize, Serialize};
+use zakura_chain::parameters::Network;
 
 /// What the pool core's storage is limited by.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -26,6 +27,10 @@ pub struct Config {
     /// The shielded pools whose transactions the pool refuses. See
     /// [`standardness`](crate::standardness).
     pub reject_shielded_pools: Vec<ShieldedPool>,
+
+    /// The chain the pool serves. Its post-quantum activation height decides which
+    /// standardness rules a transaction is judged by.
+    pub network: Network,
 }
 
 impl Default for Config {
@@ -44,6 +49,7 @@ impl Default for Config {
             eviction_memory_time: Duration::from_secs(60 * 60),
             max_datacarrier_bytes: DEFAULT_MAX_DATACARRIER_BYTES,
             reject_shielded_pools: Vec::new(),
+            network: Network::default(),
         }
     }
 }

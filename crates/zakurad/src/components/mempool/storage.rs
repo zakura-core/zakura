@@ -100,6 +100,12 @@ impl RemovedTransactionIds {
 
 /// Hold mempool verified and rejected mempool transactions.
 pub struct Storage {
+    /// The chain this mempool belongs to. No standardness rule depends on it now that the
+    /// activation of post-quantum inputs and outputs is a consensus rule, but the pool keeps it for
+    /// network-specific policy.
+    #[allow(dead_code)]
+    network: zakura_chain::parameters::Network,
+
     /// The set of verified transactions in the mempool.
     verified: VerifiedSet,
 
@@ -153,8 +159,11 @@ impl Drop for Storage {
 
 impl Storage {
     #[allow(clippy::field_reassign_with_default)]
-    pub(crate) fn new(config: &config::Config) -> Self {
-        Self::new_with_rejection_list_capacity(config, MAX_EVICTION_MEMORY_ENTRIES)
+    pub(crate) fn new(
+        config: &config::Config,
+        network: &zakura_chain::parameters::Network,
+    ) -> Self {
+        Self::new_with_rejection_list_capacity(config, MAX_EVICTION_MEMORY_ENTRIES, network)
     }
 
     /// Constructs storage with a configurable rejection-list capacity.
@@ -165,6 +174,7 @@ impl Storage {
     fn new_with_rejection_list_capacity(
         config: &config::Config,
         rejection_list_capacity: usize,
+        network: &zakura_chain::parameters::Network,
     ) -> Self {
         assert!(
             rejection_list_capacity > 0,
@@ -172,6 +182,7 @@ impl Storage {
         );
 
         Self {
+            network: network.clone(),
             tx_cost_limit: config.tx_cost_limit,
             eviction_memory_time: config.eviction_memory_time,
             rejection_list_capacity,
@@ -189,6 +200,7 @@ impl Storage {
 
     /// Checks `tx` against the standardness rules both pools share, and
     /// caches the rejection if it breaks one. See [`zakura_mempool::standardness`].
+    ///
     fn reject_if_non_standard_tx(&mut self, tx: &VerifiedUnminedTx) -> Result<(), MempoolError> {
         let Err(error) = zakura_mempool::standardness(
             tx,

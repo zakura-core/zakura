@@ -955,6 +955,9 @@ pub fn standardness(
         return Err(NonStandardTransactionError::RejectedShieldedPool(pool));
     }
 
+    // The scriptSig rules apply to the legacy transparent inputs. The inputs of the
+    // post-quantum (PQ) bundle carry one PQ signature each, larger than the standard
+    // scriptSig limit, and are held to the PQ bounds below instead.
     for input in transaction.inputs() {
         let unlock_script = match input {
             transparent::Input::PrevOut { unlock_script, .. } => unlock_script,
@@ -984,19 +987,33 @@ pub fn standardness(
         if !policy::are_inputs_standard(transaction, spent_outputs) {
             return Err(NonStandardTransactionError::NonStandardInputs);
         }
+    }
 
-        // Rule: per-transaction sigops (legacy + P2SH) must not exceed the limit.
-        // zcashd sums GetLegacySigOpCount + GetP2SHSigOpCount for AcceptToMemoryPool:
-        // https://github.com/zcash/zcash/blob/v6.11.0/src/main.cpp#L1819
-        if tx.block_sigop_count() > policy::MAX_STANDARD_TX_SIGOPS {
-            return Err(NonStandardTransactionError::TooManySigops);
-        }
-    } else {
-        // No spent outputs available (e.g. shielded-only transaction).
-        // Only check legacy sigops.
-        if tx.legacy_sigop_count > policy::MAX_STANDARD_TX_SIGOPS {
-            return Err(NonStandardTransactionError::TooManySigops);
-        }
+    // Rule: per-transaction sigops (legacy + P2SH) must not exceed the limit.
+    // zcashd sums GetLegacySigOpCount + GetP2SHSigOpCount for AcceptToMemoryPool:
+    // https://github.com/zcash/zcash/blob/v6.11.0/src/main.cpp#L1819
+    // The P2SH count also holds the signature checks of post-quantum (PQ) inputs, so this
+    // applies to a transaction whose inputs are all PQ, which spends no legacy outputs.
+    if tx.block_sigop_count() > policy::MAX_STANDARD_TX_SIGOPS {
+        return Err(NonStandardTransactionError::TooManySigops);
+    }
+
+    // Rule: each post-quantum (PQ) input's script stays within the size of one PQ
+    // signature and one committed script. Without the `pq` feature no PQ input decodes.
+    #[cfg(feature = "pq")]
+    if transaction.pq_inputs().iter().any(|input| {
+        input.unlock_script.as_raw_bytes().len() > policy::MAX_STANDARD_PQ_SCRIPTSIG_SIZE
+    }) {
+        return Err(NonStandardTransactionError::ScriptSigTooLarge);
+    }
+
+    // Rule: a PQ output must not be dust.
+    if transaction
+        .pq_outputs()
+        .iter()
+        .any(transparent::PqOutput::is_dust)
+    {
+        return Err(NonStandardTransactionError::IsDust);
     }
 
     // Rule: outputs must be standard script kinds, with special handling for OP_RETURN.
@@ -1005,6 +1022,7 @@ pub fn standardness(
     for output in transaction.outputs() {
         let lock_script = &output.lock_script;
         let script_len = lock_script.as_raw_bytes().len();
+
         let script_kind = policy::standard_script_kind(lock_script);
 
         match script_kind {

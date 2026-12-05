@@ -823,10 +823,27 @@ pub fn mempool_standard_input_scripts(
 
     // Rule: all transparent inputs must pass `AreInputsStandard()` checks:
     // https://github.com/zcash/zcash/blob/v6.11.0/src/policy/policy.cpp#L137
-    if !are_inputs_standard(tx, spent_outputs) {
+    if !zakura_script::standard::are_inputs_standard(tx, spent_outputs) {
         return Err(TransactionError::NonStandardInputs);
     }
 
+    Ok(())
+}
+
+/// Rejects a transaction whose post-quantum (PQ) inputs are non-standard, before the
+/// expensive verification of their signatures.
+///
+/// `spent_pq_outputs` are the PQ coins the PQ inputs spend, in PQ input order. The
+/// legacy scriptSig size and push-only rules do not apply to PQ inputs, whose single
+/// signature is larger than the standard scriptSig limit; consensus bounds their size and
+/// requires them to be push-only. See [`zakura_script::standard::are_pq_inputs_standard`].
+pub fn mempool_standard_pq_inputs(
+    tx: &Transaction,
+    spent_pq_outputs: &[transparent::PqOutput],
+) -> Result<(), TransactionError> {
+    if !zakura_script::standard::are_pq_inputs_standard(tx, spent_pq_outputs) {
+        return Err(TransactionError::NonStandardInputs);
+    }
     Ok(())
 }
 

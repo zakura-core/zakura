@@ -2062,7 +2062,7 @@ impl Chain {
             .enumerate()
         {
             let (
-                inputs,
+                _transparent_inputs,
                 joinsplit_data,
                 sapling_shielded_data_per_spend_anchor,
                 sapling_shielded_data_shared_anchor,
@@ -2173,8 +2173,10 @@ impl Chain {
                 "transactions must be unique within a single chain"
             );
 
-            // index the utxos this consumed
-            self.update_chain_tip_with(&(inputs, &transaction_hash, height))?;
+            // index the utxos this consumed, legacy and PQ
+            let spent_outpoints: Vec<transparent::OutPoint> =
+                transaction.spent_outpoints().collect();
+            self.update_chain_tip_with(&(&spent_outpoints, &transaction_hash, height))?;
         }
 
         if !self.skips_transparent_address_index {
@@ -2292,7 +2294,7 @@ impl UpdateWith<ContextuallyVerifiedBlock> for Chain {
         // for each transaction in block
         for (transaction, transaction_hash) in block.transactions().zip(transaction_hashes.iter()) {
             let (
-                inputs,
+                _transparent_inputs,
                 joinsplit_data,
                 sapling_shielded_data_per_spend_anchor,
                 sapling_shielded_data_shared_anchor,
@@ -2362,8 +2364,10 @@ impl UpdateWith<ContextuallyVerifiedBlock> for Chain {
             };
 
             if reverts_transparent_indexes {
-                // reset the utxos this consumed
-                self.revert_chain_with(&(inputs, transaction_hash, height), position);
+                // reset the utxos this consumed, legacy and PQ
+                let spent_outpoints: Vec<transparent::OutPoint> =
+                    transaction.spent_outpoints().collect();
+                self.revert_chain_with(&(&spent_outpoints, transaction_hash, height), position);
 
                 // TODO: move this to the history tree UpdateWith.revert...()?
                 // remove `transaction.hash` from `tx_loc_by_hash`
@@ -2416,11 +2420,11 @@ pub(crate) struct ChainSpend {
     spending_transaction: SpendingTransactionId,
 }
 
-// Transparent inputs
+// Spent transparent coins, legacy and PQ
 impl
     UpdateWith<(
-        // The inputs from a transaction in this block
-        &Vec<transparent::Input>,
+        // The outpoints a transaction in this block spends
+        &Vec<transparent::OutPoint>,
         // The hash of the transaction that the inputs are from
         // (not the transaction the spent output was created by)
         &transaction::Hash,
@@ -2430,8 +2434,8 @@ impl
 {
     fn update_chain_tip_with(
         &mut self,
-        &(spending_inputs, spending_tx_hash, height): &(
-            &Vec<transparent::Input>,
+        &(spent_outpoints, spending_tx_hash, height): &(
+            &Vec<transparent::OutPoint>,
             &transaction::Hash,
             Height,
         ),
@@ -2439,10 +2443,7 @@ impl
         #[cfg(not(feature = "indexer"))]
         let _ = spending_tx_hash;
 
-        for spent_outpoint in spending_inputs
-            .iter()
-            .filter_map(transparent::Input::outpoint)
-        {
+        for &spent_outpoint in spent_outpoints {
             let spend = ChainSpend {
                 height,
                 #[cfg(feature = "indexer")]
@@ -2470,19 +2471,16 @@ impl
 
     fn revert_chain_with(
         &mut self,
-        &(spending_inputs, _spending_tx_hash, _height): &(
-            &Vec<transparent::Input>,
+        &(spent_outpoints, _spending_tx_hash, _height): &(
+            &Vec<transparent::OutPoint>,
             &transaction::Hash,
             Height,
         ),
         _position: RevertPosition,
     ) {
-        for spent_outpoint in spending_inputs
-            .iter()
-            .filter_map(transparent::Input::outpoint)
-        {
+        for spent_outpoint in spent_outpoints {
             // Revert the spent outpoint in the chain
-            let was_spent_outpoint_removed = self.spent_utxos.remove(&spent_outpoint).is_some();
+            let was_spent_outpoint_removed = self.spent_utxos.remove(spent_outpoint).is_some();
             assert!(
                 was_spent_outpoint_removed,
                 "spent_utxos must be present if block was added to chain"

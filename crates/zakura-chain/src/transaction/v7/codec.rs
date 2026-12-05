@@ -48,7 +48,7 @@ pub(super) const SIGHASH_VARIANT_0: u8 = 0;
 
 /// The field encoding of a `sighashInfo` selecting sighash variant 0, which has no
 /// associated data: `sizeSighashInfo = 1` followed by `sighashVariant = 0`.
-pub(super) const SIGHASH_INFO_V0: [u8; 2] = [0x01, SIGHASH_VARIANT_0];
+pub(crate) const SIGHASH_INFO_V0: [u8; 2] = [0x01, SIGHASH_VARIANT_0];
 
 fn parse(message: &'static str) -> SerializationError {
     SerializationError::Parse(message)
@@ -306,9 +306,14 @@ pub(crate) fn read<R: io::Read>(
     let effect = |bundle| payload_of(&effects, bundle);
     let auth = |bundle| payload_of(&auths, bundle);
 
-    let (inputs, outputs) = match effect(BundleKind::Transparent) {
+    let TransparentBundle {
+        inputs,
+        outputs,
+        pq_inputs,
+        pq_outputs,
+    } = match effect(BundleKind::Transparent) {
         Some(effect) => read_transparent(effect, auth(BundleKind::Transparent))?,
-        None => (Vec::new(), Vec::new()),
+        None => TransparentBundle::default(),
     };
     let coinbase = effect(BundleKind::Coinbase)
         .map(|effect| decode_payload(effect, read_coinbase))
@@ -345,6 +350,8 @@ pub(crate) fn read<R: io::Read>(
         v7_fields: Box::new(V7Fields {
             value_deltas: pool_deltas.unbundled,
             coinbase,
+            pq_inputs,
+            pq_outputs,
         }),
     })
 }
@@ -397,31 +404,57 @@ impl TrustedPreallocate for InputEffects {
     }
 }
 
-/// Decodes the transparent bundle, whose authorizing data is present exactly when it
-/// spends at least one input.
+/// The legacy and post-quantum (PQ) inputs and outputs of a v7 transparent bundle.
+#[derive(Default)]
+struct TransparentBundle {
+    inputs: Vec<transparent::Input>,
+    outputs: Vec<transparent::Output>,
+    pq_inputs: Vec<transparent::PqInput>,
+    pq_outputs: Vec<transparent::PqOutput>,
+}
+
+/// Decodes the transparent bundle: its legacy inputs and outputs, then its PQ inputs and
+/// outputs. Its authorizing data is present exactly when it spends at least one legacy or
+/// PQ input, and holds the legacy inputs' records, then the PQ inputs' records.
 fn read_transparent(
     effect: &[u8],
     auth: Option<&[u8]>,
-) -> Result<(Vec<transparent::Input>, Vec<transparent::Output>), SerializationError> {
-    let (input_effects, outputs) = decode_payload(effect, |reader| {
-        let inputs: Vec<InputEffects> = reader.read_value()?;
-        let outputs: Vec<transparent::Output> = reader.read_value()?;
-        Ok((inputs, outputs))
-    })?;
-    if input_effects.is_empty() && outputs.is_empty() {
+) -> Result<TransparentBundle, SerializationError> {
+    let (input_effects, outputs, pq_input_effects, pq_outputs) =
+        decode_payload(effect, |reader| {
+            let inputs: Vec<InputEffects> = reader.read_value()?;
+            let outputs: Vec<transparent::Output> = reader.read_value()?;
+            let pq_input_count = read_pq_count(reader, InputEffects::max_allocation())?;
+            let pq_inputs = (0..pq_input_count)
+                .map(|_| reader.read_value())
+                .collect::<Result<Vec<InputEffects>, _>>()?;
+            let pq_output_count = read_pq_count(reader, MAX_BLOCK_BYTES / PQ_OUTPUT_BYTES)?;
+            let pq_outputs = (0..pq_output_count)
+                .map(|_| read_pq_output(reader))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((inputs, outputs, pq_inputs, pq_outputs))
+        })?;
+    if input_effects.is_empty()
+        && outputs.is_empty()
+        && pq_input_effects.is_empty()
+        && pq_outputs.is_empty()
+    {
         return Err(parse("an empty v7 transparent bundle must be omitted"));
     }
-    let unlock_scripts = match (input_effects.is_empty(), auth) {
-        (true, None) => Vec::new(),
-        (false, Some(auth)) => decode_payload(auth, |reader| {
-            read_signed::<_, transparent::Script>(reader, input_effects.len())
+    let has_inputs = !(input_effects.is_empty() && pq_input_effects.is_empty());
+    let (unlock_scripts, pq_unlock_scripts) = match (has_inputs, auth) {
+        (false, None) => (Vec::new(), Vec::new()),
+        (true, Some(auth)) => decode_payload(auth, |reader| {
+            let legacy = read_signed::<_, transparent::Script>(reader, input_effects.len())?;
+            let pq = read_signed::<_, transparent::Script>(reader, pq_input_effects.len())?;
+            Ok((legacy, pq))
         })?,
-        (true, Some(_)) => {
+        (false, Some(_)) => {
             return Err(parse(
                 "a v7 transparent bundle without inputs has no authorizing data",
             ))
         }
-        (false, None) => {
+        (true, None) => {
             return Err(parse(
                 "a v7 transparent bundle with inputs needs authorizing data",
             ))
@@ -436,8 +469,71 @@ fn read_transparent(
             sequence: effects.sequence,
         })
         .collect();
-    Ok((inputs, outputs))
+    let pq_inputs = pq_input_effects
+        .into_iter()
+        .zip(pq_unlock_scripts)
+        .map(|(effects, unlock_script)| transparent::PqInput {
+            outpoint: effects.outpoint,
+            sequence: effects.sequence,
+            unlock_script,
+        })
+        .collect();
+    Ok(TransparentBundle {
+        inputs,
+        outputs,
+        pq_inputs,
+        pq_outputs,
+    })
 }
+
+/// Reads the count of a transparent bundle's PQ inputs or outputs, rejecting a count
+/// above `max` before anything is allocated for the list.
+///
+/// A build without the `pq` feature still reads both counts, but decodes only empty
+/// lists, so a transaction with a PQ input or output does not parse there.
+fn read_pq_count<R: io::Read>(
+    reader: &mut ZcashReader<R>,
+    max: u64,
+) -> Result<usize, SerializationError> {
+    let count: CompactSizeMessage = reader.read_value()?;
+    let count = usize::from(count);
+    if count != 0 && !cfg!(feature = "pq") {
+        return Err(parse(
+            "a v7 transparent bundle has post-quantum inputs or outputs, \
+             which this build does not decode",
+        ));
+    }
+    if u64::try_from(count)? > max {
+        return Err(parse("too many v7 post-quantum inputs or outputs"));
+    }
+    Ok(count)
+}
+
+/// Reads one PQ output: its value, `(format, scheme)` header, and commitment. A header
+/// that selects no defined parameter set does not decode.
+fn read_pq_output<R: io::Read>(
+    reader: &mut ZcashReader<R>,
+) -> Result<transparent::PqOutput, SerializationError> {
+    let value: Amount<NonNegative> = reader.read_value()?;
+    let format = reader.read_u8()?;
+    let scheme = reader.read_u8()?;
+    let parameters = transparent::PqParameters::from_header(format, scheme).ok_or(parse(
+        "a v7 PQ output selects an undefined format and scheme",
+    ))?;
+    let mut commitment = [0; transparent::PQ_COMMITMENT_BYTES];
+    reader.read_exact(&mut commitment)?;
+    Ok(transparent::PqOutput {
+        value,
+        lock: transparent::PqLock {
+            parameters,
+            commitment,
+        },
+    })
+}
+
+/// The encoded size of a PQ output, for bounding the output count.
+// `usize` to `u64` is lossless on every target Zakura builds for.
+const PQ_OUTPUT_BYTES: u64 = transparent::PQ_OUTPUT_BYTES as u64;
 
 fn read_coinbase(
     reader: &mut ZcashReader<&mut &[u8]>,
@@ -703,12 +799,18 @@ impl V7Ref<'_> {
         if self.has_transparent_effects() {
             effects.push((
                 BundleKind::Transparent,
-                payload(|w| self.write_transparent_effects(w))?,
+                payload(|w| {
+                    self.write_transparent_effects(w)?;
+                    self.write_pq_effects(w)
+                })?,
             ));
-            if !self.inputs.is_empty() {
+            if self.has_transparent_auth() {
                 auths.push((
                     BundleKind::Transparent,
-                    payload(|w| self.write_transparent_auth(w))?,
+                    payload(|w| {
+                        self.write_transparent_auth(w)?;
+                        self.write_pq_auth(w)
+                    })?,
                 ));
             }
         }
@@ -738,8 +840,8 @@ impl V7Ref<'_> {
         Ok((effects, auths))
     }
 
-    /// Writes the transparent effecting data: each input's previous output and sequence
-    /// number, and the outputs.
+    /// Writes the legacy part of the transparent effecting data: each legacy input's
+    /// previous output and sequence number, and the legacy outputs.
     pub(super) fn write_transparent_effects<W: io::Write + ?Sized>(
         &self,
         writer: &mut W,
@@ -757,8 +859,9 @@ impl V7Ref<'_> {
         Ok(())
     }
 
-    /// Writes the transparent authorizing data, which ZIP 248's `transparent_auth_digest`
-    /// hashes exactly.
+    /// Writes the legacy part of the transparent authorizing data: each legacy input's
+    /// `sighashInfo` and script, which `transparent_auth_digest` hashes as they are
+    /// encoded.
     pub(super) fn write_transparent_auth<W: io::Write + ?Sized>(
         &self,
         writer: &mut W,
@@ -769,6 +872,40 @@ impl V7Ref<'_> {
             };
             writer.write_all(&SIGHASH_INFO_V0)?;
             unlock_script.zcash_serialize(writer)?;
+        }
+        Ok(())
+    }
+
+    /// Writes the post-quantum (PQ) part of the transparent effecting data, which follows
+    /// the legacy part and which `pq_effects_digest` hashes as it is encoded: the PQ input
+    /// count, each PQ input's previous output and sequence number, the PQ output count,
+    /// and each PQ output's value, format, scheme, and commitment. A transaction without
+    /// PQ inputs or outputs writes the two zero counts.
+    pub(super) fn write_pq_effects<W: io::Write + ?Sized>(&self, writer: &mut W) -> io::Result<()> {
+        CompactSizeMessage::try_from(self.fields.pq_inputs.len())?.zcash_serialize(writer)?;
+        for input in &self.fields.pq_inputs {
+            input.outpoint.zcash_serialize(writer)?;
+            writer.write_u32::<LittleEndian>(input.sequence)?;
+        }
+        CompactSizeMessage::try_from(self.fields.pq_outputs.len())?.zcash_serialize(writer)?;
+        for output in &self.fields.pq_outputs {
+            output.value.zcash_serialize(writer)?;
+            writer.write_all(&[
+                output.lock.parameters.format(),
+                output.lock.parameters.scheme(),
+            ])?;
+            writer.write_all(&output.lock.commitment)?;
+        }
+        Ok(())
+    }
+
+    /// Writes the PQ part of the transparent authorizing data, which follows the legacy
+    /// part and which `pq_auth_digest` hashes as it is encoded: each PQ input's
+    /// `sighashInfo` and script, with no count, since the effecting data gives it.
+    pub(super) fn write_pq_auth<W: io::Write + ?Sized>(&self, writer: &mut W) -> io::Result<()> {
+        for input in &self.fields.pq_inputs {
+            writer.write_all(&SIGHASH_INFO_V0)?;
+            input.unlock_script.zcash_serialize(writer)?;
         }
         Ok(())
     }

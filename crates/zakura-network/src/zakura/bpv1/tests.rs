@@ -633,6 +633,8 @@ fn commitment_binds_a_v7_coinbase() {
                 ..ValueDeltas::default()
             },
             coinbase,
+            pq_inputs: Vec::new(),
+            pq_outputs: Vec::new(),
         }),
     };
     let bundle = CoinbaseBundle::new(

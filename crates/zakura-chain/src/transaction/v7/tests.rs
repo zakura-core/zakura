@@ -5,6 +5,7 @@ mod agreement;
 mod coinbase;
 mod differential;
 mod known_answers;
+mod pq;
 mod preallocate;
 mod registry;
 mod rejection;
@@ -57,7 +58,10 @@ fn vector_transaction(bytes: &[u8]) -> Transaction {
 /// - the ZIP 203 expiry height range.
 fn breaks_rule_checked_at_consensus(tx: &Transaction) -> bool {
     let fields = tx.v7_fields().expect("the transaction is v7");
-    let has_transparent = !tx.inputs().is_empty() || !tx.outputs().is_empty();
+    let has_transparent = !tx.inputs().is_empty()
+        || !tx.outputs().is_empty()
+        || !tx.pq_inputs().is_empty()
+        || !tx.pq_outputs().is_empty();
     let spends = !tx.inputs().is_empty()
         || tx.sapling_nullifiers().next().is_some()
         || tx
@@ -304,7 +308,8 @@ impl Envelope {
 }
 
 /// The transparent effecting payload of one input spending `outpoint` with
-/// `sequence`, and one output.
+/// `sequence`, one output, and no post-quantum (PQ) inputs or outputs: the payload ends
+/// with the two zero PQ counts.
 fn transparent_effects(outpoint: [u8; 36], sequence: u32) -> Vec<u8> {
     let mut payload = compact_size(1);
     payload.extend_from_slice(&outpoint);
@@ -313,6 +318,7 @@ fn transparent_effects(outpoint: [u8; 36], sequence: u32) -> Vec<u8> {
     payload.extend_from_slice(&5000u64.to_le_bytes());
     payload.extend(compact_size(2));
     payload.extend_from_slice(&[0x51, 0x87]);
+    payload.extend_from_slice(&[0, 0]);
     payload
 }
 

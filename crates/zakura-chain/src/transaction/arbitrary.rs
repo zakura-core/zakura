@@ -1004,6 +1004,8 @@ fn v7_fields_strategy() -> BoxedStrategy<v7::V7Fields> {
                     nsm: Amount::zero(),
                 },
                 coinbase,
+                pq_inputs: Vec::new(),
+                pq_outputs: Vec::new(),
             },
         )
         .boxed()

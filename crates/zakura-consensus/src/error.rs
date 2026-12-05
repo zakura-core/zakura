@@ -84,6 +84,11 @@ pub enum TransactionError {
     V7TransparentDeltaMismatch,
 
     #[error(
+        "post-quantum transparent inputs and outputs are not active at the height of the block"
+    )]
+    V7PqNotActive,
+
+    #[error(
         "the per-signature digests of a v7 shielded bundle are unavailable because the \
          spent outputs do not match the transparent inputs"
     )]
@@ -313,6 +318,12 @@ pub enum TransactionError {
     #[error("mempool transaction has non-standard transparent inputs")]
     NonStandardInputs,
 
+    #[error("transparent input {input_index} spends a post-quantum coin")]
+    LegacyInputSpendsPqCoin { input_index: usize },
+
+    #[error("post-quantum input {pq_input_index} spends a legacy transparent coin")]
+    PqInputSpendsLegacyCoin { pq_input_index: usize },
+
     #[error("transaction uses an incorrect consensus branch id")]
     WrongConsensusBranchId,
 
@@ -486,6 +497,7 @@ impl TransactionError {
             Self::V7TransparentDeltaMismatch => {
                 consensus("transaction.v7_transparent_delta_mismatch")
             }
+            Self::V7PqNotActive => consensus("transaction.v7_pq_not_active"),
             Self::CoinbaseOutputsNotDecryptable => {
                 consensus("transaction.coinbase_outputs_not_decryptable")
             }
@@ -578,6 +590,12 @@ impl TransactionError {
             | Self::WrongConsensusBranchIdNu6_3GracePeriod => {
                 BodyVerificationClass::Retryable(TransientBodyFailureKind::VerifierUnavailable)
             }
+            Self::LegacyInputSpendsPqCoin { .. } => {
+                consensus("transaction.legacy_input_spends_pq_coin")
+            }
+            Self::PqInputSpendsLegacyCoin { .. } => {
+                consensus("transaction.pq_input_spends_legacy_coin")
+            }
             Self::WrongConsensusBranchId => consensus("transaction.wrong_consensus_branch_id"),
             Self::MissingConsensusBranchId => consensus("transaction.missing_consensus_branch_id"),
             Self::OrchardActionsExceedBlockLimit { .. } => {
@@ -636,6 +654,7 @@ impl TransactionError {
             | V7CoinbaseFeeRemovesValue
             | V7RuleViolated(_)
             | V7TransparentDeltaMismatch
+            | V7PqNotActive
             | CoinbaseOutputsNotDecryptable
             | CoinbaseInMempool
             | NonCoinbaseHasCoinbaseInput
@@ -676,7 +695,10 @@ impl TransactionError {
             | SproutJoinSplitsExceedBlockLimit { .. }
             | ShieldedCostExceedsBlockBudget { .. }
             | LockedUntilAfterBlockHeight(_)
-            | LockedUntilAfterBlockTime(_) => 100,
+            | LockedUntilAfterBlockTime(_)
+            // No honest wallet spends a coin with an input of the other kind.
+            | LegacyInputSpendsPqCoin { .. }
+            | PqInputSpendsLegacyCoin { .. } => 100,
 
             // NU6.2 mempool transactions are invalid under NU6.3 rules, but
             // honest peers can relay them briefly while their chain tips converge.

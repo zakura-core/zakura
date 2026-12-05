@@ -565,6 +565,48 @@ fn mempool_reject_too_many_sigops() -> Result<()> {
     Ok(())
 }
 
+/// Check that the sigop limit counts the signature checks of a transaction with no legacy
+/// spent outputs, such as one whose inputs are all post-quantum (PQ). The verifier records
+/// PQ signature checks in the P2SH count.
+#[test]
+fn mempool_reject_too_many_sigops_without_legacy_spent_outputs() -> Result<()> {
+    let network = Network::Mainnet;
+
+    let mut last_transaction = network
+        .unmined_transactions_in_blocks(1..=10)
+        .next()
+        .expect("missing transaction");
+
+    last_transaction.height = Some(Height(100_000));
+    assert!(last_transaction.spent_outputs.is_empty());
+    last_transaction.legacy_sigop_count = 0;
+    last_transaction.p2sh_sigop_count = 4001;
+
+    let cost_limit = last_transaction.cost();
+
+    let mut storage: Storage = Storage::new(&config::Config {
+        tx_cost_limit: cost_limit,
+        ..config::Config::default()
+    });
+
+    let insert_err = storage
+        .insert(
+            last_transaction.clone(),
+            Vec::new(),
+            None,
+            crate::Instant::now(),
+            chrono::Utc::now(),
+        )
+        .expect_err("expected insert to fail for too many sigops");
+
+    assert_eq!(
+        insert_err,
+        MempoolError::NonStandardTransaction(NonStandardTransactionError::TooManySigops)
+    );
+
+    Ok(())
+}
+
 /// Check that transactions with non-standard inputs (non-standard spent output script)
 /// are rejected.
 #[test]

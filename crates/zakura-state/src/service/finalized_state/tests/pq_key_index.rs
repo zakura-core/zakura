@@ -12,7 +12,7 @@ use tempfile::TempDir;
 
 use zakura_chain::{
     amount::{Amount, NonNegative},
-    block::{Block, Height},
+    block::{self, Block, Height},
     parameters::{Network, NetworkKind, NetworkUpgrade},
     serialization::ZcashDeserializeInto,
     transaction::{
@@ -515,6 +515,190 @@ fn reads_merge_the_finalized_index_with_the_best_chain() {
         ],
     );
     assert_eq!(tx_ids(Height(0)..=Height(2)), [chain.fund.hash()]);
+}
+
+/// A finalized state whose tip is a competing height 2, and the best chain that a read took
+/// before finalization committed that block and dropped the chain's fork.
+struct DroppedFork {
+    chain: TestChain,
+    state: FinalizedState,
+    /// Heights 2 and 3 of the dropped fork. Height 2 funds the PQ keys and height 3 is the test
+    /// chain's height 3, so the fork pays `chain.address` and the PQ keys.
+    dropped_chain: Arc<Chain>,
+    /// The finalized height 2, which only pays `chain.address`.
+    winner: Arc<Block>,
+}
+
+fn dropped_fork() -> DroppedFork {
+    let chain = test_chain();
+    let network = Network::Mainnet;
+
+    let mut state =
+        FinalizedState::new(&Config::ephemeral(), &network).expect("test state database opens");
+    commit_checkpoint(&mut state, &chain.blocks[..2]);
+    let block1 = &chain.blocks[1];
+
+    let contextual = |block: Arc<Block>, spent_utxos| {
+        ContextuallyVerifiedBlock::with_block_and_spent_utxos(
+            &network,
+            block.prepare(),
+            spent_utxos,
+        )
+        .expect("the fork preserves value")
+    };
+
+    // The non-finalized chain refuses v1 coinbases, so the fork's height 2 has a v7 coinbase.
+    // The fork's height 2 spends the finalized height 1 coinbase, which the contextual spend
+    // check refuses, so the test supplies that spent coin.
+    let fork2 = child_block(
+        block1,
+        vec![
+            v7_coinbase(Height(2), 1_000, &chain.address),
+            chain.fund.clone(),
+        ],
+    );
+    let coinbase1 = outpoint(&block1.transactions[0], 0);
+    let fork2_spent_utxos = [(
+        coinbase1,
+        state.db.utxo(&coinbase1).expect("height 1 is finalized"),
+    )]
+    .into();
+    let fork3 = child_block(&fork2, chain.blocks[3].transactions.clone());
+    let dropped_chain = Chain::new(
+        &network,
+        Height(1),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        Default::default(),
+        ValueBalance::fake_populated_pool(),
+    )
+    .push(contextual(fork2, fork2_spent_utxos))
+    .expect("the fork's height 2 extends the finalized tip");
+    let fork3_spent_utxos =
+        check::utxo::transparent_spend(&fork3.clone().prepare(), Some(&dropped_chain), &state.db)
+            .expect("the fork's height 3 spends coins from its height 2");
+    let fork3 = contextual(fork3, fork3_spent_utxos);
+    let dropped_chain = Arc::new(
+        dropped_chain
+            .push(fork3)
+            .expect("the fork's height 3 extends its height 2"),
+    );
+
+    // `child_block` copies the parent's header, so the winner changes the time to get a hash
+    // of its own.
+    let mut winner = child_block(
+        block1,
+        vec![coinbase_tx(Height(2), amount(7_000), &chain.address)],
+    );
+    Arc::make_mut(&mut winner).header = Arc::new(block::Header {
+        time: winner.header.time + chrono::Duration::seconds(1),
+        ..*winner.header
+    });
+    commit_checkpoint(&mut state, std::slice::from_ref(&winner));
+
+    DroppedFork {
+        chain,
+        state,
+        dropped_chain,
+        winner,
+    }
+}
+
+/// The PQ key reads ignore a best chain whose fork finalization dropped during the read,
+/// instead of applying its transfers over the competing finalized block.
+#[test]
+fn pq_key_reads_ignore_a_dropped_fork() {
+    let _init_guard = zakura_test::init();
+    let DroppedFork {
+        chain,
+        state,
+        dropped_chain,
+        ..
+    } = dropped_fork();
+    let keys = HashSet::from([chain.a, chain.b, chain.c]);
+
+    assert!(
+        !dropped_chain.partial_pq_utxo_changes(&keys).0.is_empty(),
+        "the dropped fork pays the keys",
+    );
+
+    let utxos = read::pq_key_utxos(Some(dropped_chain.clone()), &state.db, keys.clone())
+        .expect("the indexed database answers PQ queries");
+    assert_eq!(
+        utxos.utxos().count(),
+        0,
+        "the finalized chain pays no PQ key"
+    );
+
+    let balance = |keys: &[transparent::PqLock]| {
+        read::pq_key_balance(
+            Some(dropped_chain.clone()),
+            &state.db,
+            keys.iter().copied().collect(),
+        )
+        .expect("the indexed database answers PQ queries")
+    };
+    // The fork's height 3 pays B, and spends A's coin from the fork's height 2.
+    assert_eq!(balance(&[chain.b]), (amount(0), 0));
+    assert_eq!(balance(&[chain.a, chain.b, chain.c]), (amount(0), 0));
+
+    let tx_ids = read::pq_key_tx_ids(Some(dropped_chain), &state.db, keys, full_range())
+        .expect("the indexed database answers PQ queries");
+    assert!(tx_ids.is_empty());
+}
+
+/// The address reads ignore a best chain whose fork finalization dropped during the read,
+/// instead of applying its transfers over the competing finalized block.
+#[test]
+fn address_reads_ignore_a_dropped_fork() {
+    let _init_guard = zakura_test::init();
+    let network = Network::Mainnet;
+    let DroppedFork {
+        chain,
+        state,
+        dropped_chain,
+        winner,
+    } = dropped_fork();
+    let addresses = HashSet::from([chain.address]);
+    let coinbase1 = chain.blocks[1].transactions[0].hash();
+    let coinbase2 = winner.transactions[0].hash();
+
+    let utxos = read::address_utxos(
+        &network,
+        Some(dropped_chain.clone()),
+        &state.db,
+        addresses.clone(),
+    )
+    .expect("the indexed database answers address queries");
+    assert_eq!(
+        utxos
+            .utxos()
+            .map(|(_address, txid, location, output)| (*txid, *location, output.value()))
+            .collect::<Vec<_>>(),
+        [
+            (coinbase1, location(1, 0, 0), amount(50_000)),
+            (coinbase2, location(2, 0, 0), amount(7_000)),
+        ],
+        "the finalized coinbases are unspent, and the fork's coins are absent",
+    );
+    assert_eq!(
+        *utxos.last_height_and_hash(),
+        Some((Height(2), winner.hash()))
+    );
+
+    let balance =
+        read::transparent_balance(Some(dropped_chain.clone()), &state.db, addresses.clone())
+            .expect("the indexed database answers address queries");
+    assert_eq!(balance, (amount(57_000), 57_000));
+
+    let tx_ids = read::transparent_tx_ids(Some(dropped_chain), &state.db, addresses, full_range())
+        .expect("the indexed database answers address queries");
+    assert_eq!(
+        tx_ids.into_values().collect::<Vec<_>>(),
+        [coinbase1, coinbase2]
+    );
 }
 
 /// PQ key rows and address rows share the location column families. Each reader returns only

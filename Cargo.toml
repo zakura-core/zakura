@@ -496,7 +496,8 @@ unwrap_in_result = "warn"
 result_large_err = "allow"
 
 # Common's ZIP 248 lock time move (zakura-core/common PR 765), until a Common release
-# includes it. Every Common crate takes the same revision.
+# includes it. Every Common crate takes the same revision, and the qa/fuzz
+# workspaces keep a copy of this block.
 [patch.crates-io]
 zakura-address = { git = "https://github.com/zakura-core/common.git", rev = "8e03fbec65c5ce57fb39d9f3c30e921c9423bb13" }
 zakura-bellman = { git = "https://github.com/zakura-core/common.git", rev = "8e03fbec65c5ce57fb39d9f3c30e921c9423bb13" }

@@ -185,7 +185,7 @@ pub enum Transaction {
     /// rely on them:
     ///
     /// - every input is a [`transparent::Input::PrevOut`], and
-    /// - `network_upgrade` is NU7.1 or later.
+    /// - `network_upgrade` is NU8 or later.
     ///
     /// [ZIP 248]: https://zips.z.cash/zip-0248
     V7 {
@@ -2174,7 +2174,7 @@ impl Transaction {
     /// ## Notes
     ///
     /// - Updating the network upgrade for V1, V2, V3 and V4 transactions is not possible.
-    /// - A V7 transaction cannot be moved to a network upgrade before NU7.1.
+    /// - A V7 transaction cannot be moved to a network upgrade before NU8.
     pub fn update_network_upgrade(&mut self, nu: NetworkUpgrade) -> Result<(), &str> {
         match self {
             Transaction::V1 { .. }
@@ -2197,8 +2197,8 @@ impl Transaction {
                 *network_upgrade = nu;
                 Ok(())
             }
-            Transaction::V7 { .. } if nu < NetworkUpgrade::Nu7_1 => {
-                Err("A V7 transaction requires NU7.1 or later.")
+            Transaction::V7 { .. } if nu < NetworkUpgrade::Nu8 => {
+                Err("A V7 transaction requires NU8 or later.")
             }
             Transaction::V7 {
                 ref mut network_upgrade,

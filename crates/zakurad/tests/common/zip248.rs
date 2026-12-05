@@ -63,11 +63,11 @@ use wallet::{
     IRONWOOD_FEE, SIGHASH_ALL, SIGHASH_NONE, TRANSPARENT_FEE,
 };
 
-/// The height at which [`v7_transactions_across_nu7_1_test`] activates NU7.1.
+/// The height at which [`v7_transactions_across_nu8_test`] activates NU8.
 ///
 /// The coinbase at height 1 matures at height 101, so the chain has a mature output to
-/// spend in a v7 transaction before NU7.1, at heights 101 and 102.
-const LATE_NU7_1: u32 = 103;
+/// spend in a v7 transaction before NU8, at heights 101 and 102.
+const LATE_NU8: u32 = 103;
 
 /// The percentage of each block subsidy that the funding streams deposit into the lockbox.
 const LOCKBOX_PERCENT: u64 = 1;
@@ -87,16 +87,16 @@ const FEE: u64 = 5;
 /// How long each test may take, including node startup and proving.
 const TEST_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
-/// Mines through NU7.1 activation and spends, rejects, and reloads v7 transactions.
+/// Mines through NU8 activation and spends, rejects, and reloads v7 transactions.
 ///
-/// - Coinbases are v6 before NU7.1 and v7 from it, and a v7 transaction is rejected
-///   before NU7.1.
+/// - Coinbases are v6 before NU8 and v7 from it, and a v7 transaction is rejected
+///   before NU8.
 /// - One block mixes a v6 and two v7 transactions with its v7 coinbase, whose fee bundle
 ///   collects their fees.
 /// - The mempool rejects v7 transactions with a wrong transparent delta, unbalanced
 ///   deltas, an NSM delta, or a `CHECKSIG` or `CHECKMULTISIG` signature without
 ///   `SIGHASH_ALL`, including one whose failure a script would otherwise negate.
-/// - `sendrawtransaction` fails to decode a v7 encoding with a pre-NU7.1 branch ID, so
+/// - `sendrawtransaction` fails to decode a v7 encoding with a pre-NU8 branch ID, so
 ///   it never reaches the mempool.
 /// - Block proposals are rejected for a v7 coinbase whose fee bundle, subsidy, lockbox
 ///   value, coinbase delta, or expiry height does not match its block, or whose fee
@@ -105,13 +105,13 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// - A mature v7 coinbase output is spent by a v7 transaction whose second input spends
 ///   the second output of another transaction.
 /// - Every v7 transaction reads back the same after a restart.
-pub(crate) async fn v7_transactions_across_nu7_1_test() -> Result<()> {
+pub(crate) async fn v7_transactions_across_nu8_test() -> Result<()> {
     let _init_guard = zakura_test::init();
     tokio::time::timeout(TEST_TIMEOUT, async {
         let key = TestKey::new();
-        let mut chain = V7Chain::start(nu7_1_regtest(LATE_NU7_1), &key).await?;
+        let mut chain = V7Chain::start(nu8_regtest(LATE_NU8), &key).await?;
 
-        let (activation_coinbase, early) = chain.mine_through_nu7_1(&key).await?;
+        let (activation_coinbase, early) = chain.mine_through_nu8(&key).await?;
         let second_output = Coin::of(&early.tx, 1)?;
         let mixed = chain.mine_mixed_block(&key, early).await?;
         let pays_scripts = mixed.last().expect("the mixed block has v7 transactions");
@@ -139,7 +139,7 @@ pub(crate) async fn v7_transactions_across_nu7_1_test() -> Result<()> {
 pub(crate) async fn v7_coinbase_pays_ironwood_test() -> Result<()> {
     let _init_guard = zakura_test::init();
     tokio::time::timeout(TEST_TIMEOUT, async {
-        let net = nu7_1_regtest(1);
+        let net = nu8_regtest(1);
         let config = node_config(&net)?.with(MinerAddressType::Unified);
         let node = Node::start(testdir()?, config).await?;
 
@@ -203,7 +203,7 @@ pub(crate) async fn v7_ironwood_round_trip_test() -> Result<()> {
     let _init_guard = zakura_test::init();
     tokio::time::timeout(TEST_TIMEOUT, async {
         let key = TestKey::new();
-        let net = nu7_1_regtest(1);
+        let net = nu8_regtest(1);
         let mut config = node_config(&net)?;
         config.mining.miner_address = Some(key.address().to_string().parse()?);
         let node = Node::start(testdir()?, config).await?;
@@ -255,7 +255,7 @@ pub(crate) async fn v7_ironwood_round_trip_test() -> Result<()> {
 
 /// Relays v7 blocks and a v7 transaction between two nodes over Zakura P2P v2 with BPv1.
 ///
-/// A consumer syncs the producer's chain past NU7.1. A v7 transfer submitted to the
+/// A consumer syncs the producer's chain past NU8. A v7 transfer submitted to the
 /// consumer reaches the producer's mempool by transaction relay, which keys it by its
 /// wtxid, and the producer mines it. The consumer receives that block by BPv1, which
 /// checks the commitment in its v7 coinbase.
@@ -263,7 +263,7 @@ pub(crate) async fn v7_transactions_relay_between_nodes_test() -> Result<()> {
     let _init_guard = zakura_test::init();
     tokio::time::timeout(TEST_TIMEOUT, async {
         let key = TestKey::new();
-        let net = nu7_1_regtest(1);
+        let net = nu8_regtest(1);
 
         let producer_id = NodeSecretKey::from_bytes(&[1; 32]);
         let producer_addr = free_udp_addr()?;
@@ -383,18 +383,18 @@ fn free_udp_addr() -> Result<SocketAddr> {
     Ok(UdpSocket::bind("127.0.0.1:0")?.local_addr()?)
 }
 
-/// A Regtest network whose upgrades through NU7 activate at height 1, and NU7.1 at
-/// `nu7_1`.
+/// A Regtest network whose upgrades through NU7 activate at height 1, and NU8 at
+/// `nu8`.
 ///
 /// Funding streams deposit [`LOCKBOX_PERCENT`] of each subsidy into the lockbox, so v7
 /// coinbases state a nonzero lockbox value. Height 1 is the NU6.1 activation block, whose
 /// coinbase pays a ZIP 271 disbursement that fits in its own lockbox deposit.
-fn nu7_1_regtest(nu7_1: u32) -> Network {
+fn nu8_regtest(nu8: u32) -> Network {
     Network::new_regtest(RegtestParameters {
         activation_heights: ConfiguredActivationHeights {
             nu6_3: Some(1),
             nu7: Some(1),
-            nu7_1: Some(nu7_1),
+            nu8: Some(nu8),
             ..Default::default()
         },
         funding_streams: Some(vec![ConfiguredFundingStreams {
@@ -624,7 +624,7 @@ impl Node {
     }
 }
 
-/// The Regtest chain of [`v7_transactions_across_nu7_1_test`], mined to the test key.
+/// The Regtest chain of [`v7_transactions_across_nu8_test`], mined to the test key.
 struct V7Chain {
     net: Network,
     node: Node,
@@ -668,17 +668,17 @@ impl V7Chain {
         key.coin_in(&block.transactions[0])
     }
 
-    /// Mines v6 coinbases up to NU7.1 and the first v7 coinbase at it, and checks that a
-    /// v7 transaction is rejected before NU7.1.
+    /// Mines v6 coinbases up to NU8 and the first v7 coinbase at it, and checks that a
+    /// v7 transaction is rejected before NU8.
     ///
     /// Returns the v7 coinbase, and the rejected v7 transaction, which becomes valid at
-    /// NU7.1 and pays the test key two outputs.
-    async fn mine_through_nu7_1(&mut self, key: &TestKey) -> Result<(Transaction, CommonBuilt)> {
-        self.generate(LATE_NU7_1 - 3).await?;
+    /// NU8 and pays the test key two outputs.
+    async fn mine_through_nu8(&mut self, key: &TestKey) -> Result<(Transaction, CommonBuilt)> {
+        self.generate(LATE_NU8 - 3).await?;
         let coin = self.coinbase_coin(key, 1).await?;
         let early = wallet::transparent_transfer(
             &self.net,
-            Height(LATE_NU7_1),
+            Height(LATE_NU8),
             TxVersion::V7,
             key,
             &[coin],
@@ -688,13 +688,13 @@ impl V7Chain {
         let message = self.node.send_rejected(&early.tx).await?;
         assert!(
             message.contains("incorrect consensus branch id"),
-            "a v7 transaction is rejected before NU7.1: {message}",
+            "a v7 transaction is rejected before NU8: {message}",
         );
 
-        while self.next_height().0 < LATE_NU7_1 {
+        while self.next_height().0 < LATE_NU8 {
             let (block, _) = self.mine(&[]).await?;
             let json = self.node.verbose_tx(block.transactions[0].hash()).await?;
-            assert_eq!(json["version"], 6, "coinbases are v6 before NU7.1");
+            assert_eq!(json["version"], 6, "coinbases are v6 before NU8");
             assert!(json.get("valuePoolDeltas").is_none());
             assert!(json.get("coinbase").is_none());
         }
@@ -704,14 +704,14 @@ impl V7Chain {
         let coinbase = Transaction::clone(&block.transactions[0]);
         assert_v7_coinbase(
             &self.node.verbose_tx(coinbase.hash()).await?,
-            Height(LATE_NU7_1),
+            Height(LATE_NU8),
             0,
         )?;
         Ok((coinbase, early))
     }
 
     /// Mines a block with a v7 coinbase, a v6 transaction, the v7 transaction rejected
-    /// before NU7.1, and a v7 transaction assembled from Zakura's types, which pays a
+    /// before NU8, and a v7 transaction assembled from Zakura's types, which pays a
     /// `CHECKSIG NOT` script in its first output and a 1-of-1 `CHECKMULTISIG` script in
     /// its second.
     ///
@@ -784,7 +784,7 @@ impl V7Chain {
         ])
     }
 
-    /// Checks that the mempool, or for a pre-NU7.1 branch ID the decoder, rejects v7
+    /// Checks that the mempool, or for a pre-NU8 branch ID the decoder, rejects v7
     /// transactions that break one v7 rule each.
     ///
     /// Returns a valid spend of the `CHECKSIG NOT` output of `pays_scripts`, which the
@@ -843,7 +843,7 @@ impl V7Chain {
             );
         }
 
-        // NU7.1 does not activate the NSM bundle. Signing converts the transaction to
+        // NU8 does not activate the NSM bundle. Signing converts the transaction to
         // zcash_primitives, which cannot represent an NSM delta, so this signs the
         // transfer without it and adds it afterwards. The node rejects the inactive bundle
         // before it checks any script, so it never reaches the stale signature.
@@ -869,7 +869,7 @@ impl V7Chain {
             "a v7 transaction with an NSM delta is rejected as inactive: {message}",
         );
 
-        // A v7 transaction encodes its consensus branch ID, and v7 starts at NU7.1, so
+        // A v7 transaction encodes its consensus branch ID, and v7 starts at NU8, so
         // the v7 decoder rejects an earlier one before the transaction reaches the
         // mempool. Zakura's encoder refuses to write one, so this patches the branch ID
         // of a valid encoding.
@@ -888,7 +888,7 @@ impl V7Chain {
         bytes[8..12].copy_from_slice(&u32::from(nu7).to_le_bytes());
         let message = self.node.send_rejected_bytes(&bytes).await?;
         assert!(
-            message.contains("NU7.1 or later consensus branch ID"),
+            message.contains("NU8 or later consensus branch ID"),
             "a v7 encoding with the NU7 branch ID is rejected: {message}",
         );
 
@@ -1027,8 +1027,8 @@ impl V7Chain {
         second_output: &Coin,
     ) -> Result<Vec<Transaction>> {
         assert_eq!(second_output.outpoint.index, 1);
-        let coin = self.coinbase_coin(key, LATE_NU7_1).await?;
-        let maturity = LATE_NU7_1 + zakura_chain::transparent::MIN_TRANSPARENT_COINBASE_MATURITY;
+        let coin = self.coinbase_coin(key, LATE_NU8).await?;
+        let maturity = LATE_NU8 + zakura_chain::transparent::MIN_TRANSPARENT_COINBASE_MATURITY;
 
         self.generate(maturity - 2 - self.tip).await?;
         let immature = wallet::transparent_transfer(

@@ -38,8 +38,8 @@ pub(crate) fn activation(bundle: BundleKind) -> Option<NetworkUpgrade> {
         | BundleKind::Sapling
         | BundleKind::Orchard
         | BundleKind::Ironwood
-        | BundleKind::Fee => Some(NetworkUpgrade::Nu7_1),
-        // NU7.1 does not deploy ZIP 233. Activating it also needs `zcash_primitives` to
+        | BundleKind::Fee => Some(NetworkUpgrade::Nu8),
+        // This build doesn't activate ZIP 233 for NU8 yet. Activating it also needs `zcash_primitives` to
         // decode an NSM delta and to check ZIP 233's sign rule on it in
         // `check_v7_transaction_rules`, and its output rule to count a ZIP 233 amount as
         // an output, as `check::has_inputs_and_outputs` does.

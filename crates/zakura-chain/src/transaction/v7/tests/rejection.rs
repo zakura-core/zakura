@@ -60,7 +60,7 @@ fn rejects_header_fields() {
     let mut branch = base.clone();
     let nu6_3 = u32::from(zcash_protocol::consensus::BranchId::Nu6_3);
     branch.header[8..12].copy_from_slice(&nu6_3.to_le_bytes());
-    assert_rejected(&branch.encode(), "a pre-NU7.1 consensus branch ID");
+    assert_rejected(&branch.encode(), "a pre-NU8 consensus branch ID");
 }
 
 #[test]

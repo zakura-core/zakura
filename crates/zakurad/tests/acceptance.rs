@@ -2691,13 +2691,13 @@ async fn regtest_coinbase_names_the_gateway() -> Result<()> {
     common::coinbase::regtest_coinbase_names_the_gateway().await
 }
 
-/// Mines through NU7.1 activation and spends, rejects, and reloads ZIP 248 v7
+/// Mines through NU8 activation and spends, rejects, and reloads ZIP 248 v7
 /// transactions on Regtest.
 ///
-/// See [`common::zip248::v7_transactions_across_nu7_1_test`] for the steps.
+/// See [`common::zip248::v7_transactions_across_nu8_test`] for the steps.
 #[tokio::test(flavor = "multi_thread")]
-async fn regtest_v7_transactions_across_nu7_1() -> Result<()> {
-    common::zip248::v7_transactions_across_nu7_1_test().await
+async fn regtest_v7_transactions_across_nu8() -> Result<()> {
+    common::zip248::v7_transactions_across_nu8_test().await
 }
 
 /// Mines a ZIP 248 v7 coinbase that pays a unified miner address through Ironwood.

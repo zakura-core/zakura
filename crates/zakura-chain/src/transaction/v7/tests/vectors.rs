@@ -6,7 +6,7 @@
 //! (Common's `scripts/zip248/oracle.py`); Common's `scripts/zip248/README.md` describes
 //! how to regenerate them. Each transaction is shaped like one consensus could accept:
 //! its value pool deltas balance, a coinbase transaction spends nothing, and none has an
-//! NSM delta, which this implementation assumes NU7.1 does not activate. Their
+//! NSM delta, which this implementation assumes NU8 does not activate. Their
 //! signatures and proofs do not verify.
 
 pub(crate) struct TestVector {
@@ -28,7 +28,7 @@ pub(crate) const TEST_VECTORS: &[TestVector] = &[
     TestVector {
         bundles: "deltas: transparent, Sapling, Orchard, Ironwood, fee; effects: transparent, Sapling, Orchard, Ironwood; auth: transparent, Sapling, Orchard, Ironwood",
         tx: concat!(
-            "07000080f7fffffffeffffffe8c62d00050000d0121300000000000200206cfbffffffffff0300400d030000",
+            "07000080f7ffffff9230e142e8c62d00050000d0121300000000000200206cfbffffffffff0300400d030000",
             "0000000400f0c1eeffffffffff0500e0b1ffffffffffff0400009802ebd75c07f7cd1499e74ed5c9bb038f1f",
             "c97267718c3b850b2002dec8a36cb27330000000992b7c621a5eaf2dd67a1bfa4025347945d3976865e01ec2",
             "6594a5e042c4331a2dadfeb460000000a58981540240420f00000000001976a914000102030405060708090a",
@@ -521,59 +521,59 @@ pub(crate) const TEST_VECTORS: &[TestVector] = &[
             "76a9141c1d1e1f202122232425262728292a2b2c2d2e2f88ac",
             "a9143b3c3d3e3f404142434445464748494a4b4c4d4e87",
         ],
-        txid: "df30a8143d608c0425ddf1bf5a7113f3d948b3e6490b6aa93dd101273ffe3e1a",
-        auth_digest: "b1b489a2657c0f836b7a970f43089eb7d83718876695af61e42cca59534eb9f7",
+        txid: "0bac04cacf52594c6a9b3ed26af10ac958dfd4655834d8dbfc920e1bded64fbd",
+        auth_digest: "aa271094b6936dc0fe7ca23c83cbf3da16bb335d18a49fa7d18e1c2f6cfca623",
         sighashes: &[
             (
                 "t 0",
-                "54af0fd52ee4130f69530da1b97948c3b9da61d1ae430f933da49e24bacc6840",
+                "49949acfe46776d91218d3ce795de9312cf9fbb250dada21015597e99c119e26",
             ),
             (
                 "t 1",
-                "ea57eef06c6b91c7ab7354ccc6e69b18bc1b04eab7d9949cb2aecec87db4559d",
+                "bd0c1c3a51f4f76f5415587b7c799194a5c936316aae0b273ebd4f0533b24178",
             ),
             (
                 "s 2 0",
-                "2d9087ceafe1558729895da98be4b035f9fc517c4c6150a1396e2e78ee74d06e",
+                "f20e1a826f8eca0b9a4a918ca87e6352aea6f5ecc2df0b1e95627b77a53fc224",
             ),
             (
                 "s 2 1",
-                "2e6e234c9ae2abfa142080e4099581a60f84589da826adc2cb0a8e75061df7fc",
+                "76d9bb9ae464f3c3e99f7ee14eb5dfe5bebe8ba3b0d7a696b8d41c69889fb825",
             ),
             (
                 "s 2 b",
-                "4191af037d277ba2ab0bb5adf5c8ee16e83702a30d489f177021b11e28518de1",
+                "aa35ce60a8bdea348d73b02357a371dc7c6ca85b3e7dcb667d73289fbc3cc4e4",
             ),
             (
                 "s 3 0",
-                "32f0b5844073e88867f0e968177d15c9b8d6fd6389284287d1bcdcdceaa0fef3",
+                "9ca3c622f2c7cf3ed65085729badc09adeb628f20d35d1c7ae4952aac36a8646",
             ),
             (
                 "s 3 1",
-                "a68a63cb2eac0abed2e6c2559514260656bdc2fa10b47dadb20415e05708c88a",
+                "cd69f7976c2b091cb06dd866962feff8f577cb77be4d6b56ab7dfb96868e89e3",
             ),
             (
                 "s 3 b",
-                "808c47687bc6e35d30dc2ed22e1ed2c4fd073bec1095152e7407c15d5d8dea24",
+                "39ccc0ef0877ecf2b581f82639feea7a01a244f8dddaef67a5308bff38a50691",
             ),
             (
                 "s 4 0",
-                "9986bc812cf27312e08f2f610fdf813cd16f2e1e8925fdf75b286d5ec77efd94",
+                "6b547c748d13fd81b973337bc61c0cd0594230558796cbd07045c95b72140665",
             ),
             (
                 "s 4 1",
-                "0cc9922f4e150cdb4dbd5494af8d7879de3febd00bce1e7cb8c9f3034c069e09",
+                "5adb53671396851d35e7668daaf176302b241270f98bd405e7b5344a0776574b",
             ),
             (
                 "s 4 b",
-                "0b7645430965d78427172653dcc2034ddad1af25ec94d869689bd4e1971f5c29",
+                "be4431c4e7adbb5d045d0ee17603b22cf10ca72444a9be37c1d8e4098a7a6a01",
             ),
         ],
     },
     TestVector {
         bundles: "deltas: transparent, Ironwood, fee; effects: transparent, Ironwood; auth: transparent, Ironwood",
         tx: concat!(
-            "07000080f7fffffffeffffffe8c62d00030000c0270900000000000400e839f7ffffffffff0500589effffff",
+            "07000080f7ffffff9230e142e8c62d00030000c0270900000000000400e839f7ffffffffff0500589effffff",
             "ffffff0200007e033325b3182cffd7a920d90950acb884cd8e767dbaa8fe384ad2b3652ba78374673b000000",
             "1ca0a4482b6d630d0694899c15e439a08dd2975cc4ba9cdaa75b6c6f9a2d9776ee11af49500000006f57bcc6",
             "0aa272b9f63dd985c8d172791328d799fb0783862c1555e478be3481632feb6f10000000d13708af00b6c62d",
@@ -805,39 +805,39 @@ pub(crate) const TEST_VECTORS: &[TestVector] = &[
             "a9143b3c3d3e3f404142434445464748494a4b4c4d4e87",
             "76a9145a5b5c5d5e5f606162636465666768696a6b6c6d88ac",
         ],
-        txid: "3eea8077b03a5a8833cdf287950741ce5bf786821568ae90b89b4e94cd42017b",
-        auth_digest: "6132aad617c9f4a3dd592edec04e919fa79e600f96fa5698ead294273fa2ab90",
+        txid: "1d9058aae85cb47c164fb1e04a6b41989e133b2c26fbe97f252a076c5be014e5",
+        auth_digest: "b7f26b097ebbed61ec69f2a6e2f35beb37f6f0902425469e128a7c86f63b053d",
         sighashes: &[
             (
                 "t 0",
-                "02638c2ece6558a2bc072e0e654e63daba6bcae170c377821e61a20526973121",
+                "da4221211a338ca78c7d1938d328f312feef644274076d5739dbd88f3575f355",
             ),
             (
                 "t 1",
-                "8d7baa157c7ad83d4384beacc6615433b2697a4b8ca7a344fb6d2f7678800166",
+                "de0123f6d9c10b9436c53eddbe101b3221b469e712c5d10264e8d16752aa42c0",
             ),
             (
                 "t 2",
-                "c93189457bcdeb6c89d8699040eb14ab0c319fc9f5b207e5faef7a6a774e3e15",
+                "a10d0c57fb858e62b608f329be559c0019449230bf5c3cb4ac18c09a1da815ee",
             ),
             (
                 "s 4 0",
-                "5abe7f2c7a5814f0c591437b4580c1265012f8177741dddb0f1095bd4a709503",
+                "484a8c7017c9cb3f2b7afcaa6702687a1789c9d0331e470ebcbd868f6edb22f4",
             ),
             (
                 "s 4 1",
-                "c7549714f5ece72d835040f76dde15fdae56c3aca5215b99998ef6201db3ecc4",
+                "0aa652fc76367c457c86f953d51acff42348ed40c3d29a0d83b9dc4ee4c2b6a4",
             ),
             (
                 "s 4 b",
-                "8e9f9734ff7281008c2c1603c944a0e1dfa32670bc4461c131ac6a499b8acc61",
+                "62327e9c4191c2fbe654c32183a51e03ac0908a916cf034a61c59c1758bd8b69",
             ),
         ],
     },
     TestVector {
         bundles: "deltas: transparent, Sapling, fee; effects: transparent, Sapling; auth: Sapling",
         tx: concat!(
-            "07000080f7fffffffeffffff00000000030000e00bf1ffffffffff020040420f00000000000500e0b1ffffff",
+            "07000080f7ffffff9230e14200000000030000e00bf1ffffffffff020040420f00000000000500e0b1ffffff",
             "ffffff020000440002c0270900000000001976a914000102030405060708090a0b0c0d0e0f1011121388ac60",
             "cc05000000000017a9141f202122232425262728292a2b2c2d2e2f303132870200c20253f428426ac6bcfa29",
             "5c1e7ae66e7dc6632fc043db4af8013aecfcae5e0d54e2931503fd4666dad3d80d4af21b6439071e76f59a87",
@@ -862,27 +862,27 @@ pub(crate) const TEST_VECTORS: &[TestVector] = &[
         ),
         amounts: &[],
         script_pubkeys: &[],
-        txid: "f80a1d67e5b3aa4f8a5be78eefe5435b8453f8f91729e0cbd1f7879807a38d14",
-        auth_digest: "2d3f069bf0187b3ecb52874845509ec951df114b3ac764b173b0adf53dc2c84c",
+        txid: "1f80333818b1fdeb4fd25b80f4ebb90e115fb5cba2a43fd78f01496f292be01d",
+        auth_digest: "2a5ae1e9d88ae7ba0d105bc14731b5818e451f08a901ddbeef756ab6026a332c",
         sighashes: &[
             (
                 "s 2 0",
-                "93163c40854df701db612950f3d95d696777c0d498863e96b3939309a656ff84",
+                "010a727e39f8f2e0a21c731dc74438fc4c94b6c0cbb6bc00de2553ef5f1ae66c",
             ),
             (
                 "s 2 1",
-                "e84b169d3cb11ed769f4902af977f93d7fb412364453c7b247c343671f36242b",
+                "fb0069c2ebba459e2296d45add04633fe6c5e8594d11566f9fd20c04d99f2f3f",
             ),
             (
                 "s 2 b",
-                "f341aec45f5a2026104dfebc0f59edc0d508e76d3ff0f71a22b48c0d16372aa4",
+                "b219b57a4b43da1514a59dc595627b1486b3d3f2e32b0aba1ce71d0bdf12ffa6",
             ),
         ],
     },
     TestVector {
         bundles: "deltas: transparent, coinbase, Sapling, Ironwood, fee; effects: transparent, coinbase, Sapling, Ironwood; auth: Sapling, Ironwood",
         tx: concat!(
-            "07000080f7fffffffeffffffc0c62d00050000605097f9ffffffff0100c0883108000000000200806967ffff",
+            "07000080f7ffffff9230e142c0c62d00050000605097f9ffffffff0100c0883108000000000200806967ffff",
             "ffffff040000d3cefeffffffff050060ea00000000000004000044000200e1f505000000001976a914000102",
             "030405060708090a0b0c0d0e0f1011121388aca0ce72000000000017a9141f202122232425262728292a2b2c",
             "2d2e2f3031328701004ec0c62d00902f500900000000301a1e0100000000222f7a616b7572613a312e392e30",
@@ -1122,38 +1122,38 @@ pub(crate) const TEST_VECTORS: &[TestVector] = &[
         ),
         amounts: &[],
         script_pubkeys: &[],
-        txid: "e8c46fe165469359b2b3d086276a91be9efd2acfe2e4c67582d9fa6ce31588cf",
-        auth_digest: "4fb965e76dc454b27a4dccbb4fd0ae9417491ccad67e5d26c7f30279df0dd48b",
+        txid: "71eaaaa282831b39892830fe8b2ccb2adea68644069934eb217463f72c5cd8f2",
+        auth_digest: "4938e17c78c05fd2e5c660a4aa53f202c1e9a6125f4a22eacaa01532f34b855e",
         sighashes: &[
             (
                 "s 2 b",
-                "3018f8c1ef9c908424444b3a83c145ae05fe02fae1f2d04e9ccb2a5d517930d8",
+                "23736dfdce2c131f6384f3244199b93f60f80f879edc00c7bf4be26f8fd99ad3",
             ),
             (
                 "s 4 0",
-                "e3416f4ab81fc21bc489efa5b2079adff0133d86d940fed40289fea52a7d10b9",
+                "0de7031af9028c074d3b5bad6d025b233700d79e7cc20d41e451b23bd7dc1ead",
             ),
             (
                 "s 4 1",
-                "9b1d374247a13da6cd3ada36e545ea76223c97e9e9bd2e0549559076372505f4",
+                "2bde86e8f08e8d5957e861f5e9a7af168a8f7c04c53b1eaab77dfe5f40e930d9",
             ),
             (
                 "s 4 b",
-                "8c5934f5470cda9a1d09076a99f03d7a58e312079b45e2b05f6136e232881d5d",
+                "81d57eb0d647a14addf05045db67a02d39b32b10353722b401d4695c6ca321a8",
             ),
         ],
     },
     TestVector {
         bundles: "deltas: transparent, coinbase; effects: transparent, coinbase; auth: none",
         tx: concat!(
-            "07000080f7fffffffeffffffc1c62d00020000a0eacdf7ffffffff0100601532080000000002000024000160",
+            "07000080f7ffffff9230e142c1c62d00020000a0eacdf7ffffffff0100601532080000000002000024000160",
             "153208000000001976a914000102030405060708090a0b0c0d0e0f1011121388ac010016c1c62d00902f5009",
             "00000000301a1e0100000000000000",
         ),
         amounts: &[],
         script_pubkeys: &[],
-        txid: "e44ee5f0013ab41c8766cc884ad5b9d21f609a073ce182d19004bea738045e3a",
-        auth_digest: "5e7d50e992ace0cdfacaf5e5b14ddefba6c49272f5a0ffc80b60f752c415ff1b",
+        txid: "1e68118c6a8f6fa1549ceb37bf3df08a8709bc7c9af38a15c5a460ad47b256aa",
+        auth_digest: "a5891b683e8e0a1d1ace1b32fda78f7e99d343d5fe9f26cb8489fbe18a0e2291",
         sighashes: &[],
     },
 ];

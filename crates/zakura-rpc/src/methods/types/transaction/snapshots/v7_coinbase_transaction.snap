@@ -52,8 +52,13 @@ expression: json
     "blockHeight": 1000,
     "blockSubsidy": 6.25,
     "blockSubsidyZat": 625000000,
-    "lockboxValue": 0.75,
-    "lockboxValueZat": 75000000,
+    "lockboxDeposits": [
+      {
+        "lockboxId": 0,
+        "value": 0.75,
+        "valueZat": 75000000
+      }
+    ],
     "coinbaseData": "f09f8cb83a20706f6f6c",
     "minerPoll": {
       "pollDigest": "abababababababababababababababab",

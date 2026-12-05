@@ -4,6 +4,7 @@ use crate::{
     amount::{Amount, NegativeAllowed, NonNegative},
     block::Height,
     parameters::Network,
+    transaction::v7::{LockboxDeposit, LockboxId},
 };
 
 use super::{lockbox_deposit, miner_fee_share, SubsidyError};
@@ -14,13 +15,14 @@ use super::{lockbox_deposit, miner_fee_share, SubsidyError};
 /// checks the coinbase bundle against them, so both derive them here.
 ///
 /// [ZIP 248]: https://zips.z.cash/zip-0248
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct V7CoinbaseIssuance {
     /// The block subsidy (`blockSubsidy`).
     pub block_subsidy: Amount<NonNegative>,
-    /// The part of the block subsidy that funding streams deposit into the lockbox
-    /// (`lockboxValue`).
-    pub lockbox_value: Amount<NonNegative>,
+    /// The parts of the block subsidy that funding streams deposit into each lockbox
+    /// (`mLockboxDeposits`): one entry per nonzero deposit, in ascending order of
+    /// `lockboxId`.
+    pub lockbox_deposits: Vec<LockboxDeposit>,
     /// The fees paid by the block's other transactions, before ZIP 235 removes a part of
     /// them; the coinbase fee bundle collects this amount.
     pub fees: Amount<NonNegative>,
@@ -38,36 +40,54 @@ impl V7CoinbaseIssuance {
         block_subsidy: Amount<NonNegative>,
         fees: Amount<NonNegative>,
     ) -> Result<Self, SubsidyError> {
-        let lockbox_value = lockbox_deposit(height, network, block_subsidy)?;
-        Self::with_lockbox_deposit(height, network, block_subsidy, lockbox_value, fees)
+        let lockbox_deposit = lockbox_deposit(height, network, block_subsidy)?;
+        Self::with_lockbox_deposit(height, network, block_subsidy, lockbox_deposit, fees)
     }
 
-    /// Returns the amounts like [`Self::new`], for the [`lockbox_deposit`] that the caller
-    /// has already derived.
+    /// Returns the amounts like [`Self::new`], for the deferred pool's [`lockbox_deposit`]
+    /// that the caller has already derived.
     pub fn with_lockbox_deposit(
         height: Height,
         network: &Network,
         block_subsidy: Amount<NonNegative>,
-        lockbox_value: Amount<NonNegative>,
+        lockbox_deposit: Amount<NonNegative>,
         fees: Amount<NonNegative>,
     ) -> Result<Self, SubsidyError> {
         let nsm_fee_contribution =
             (fees - miner_fee_share(height, network, fees)).map_err(|_| SubsidyError::Underflow)?;
+        // ZIP 248 elides a zero deposit.
+        let lockbox_deposits = (!lockbox_deposit.is_zero())
+            .then_some(LockboxDeposit {
+                lockbox_id: LockboxId::DEFERRED_POOL,
+                value: lockbox_deposit,
+            })
+            .into_iter()
+            .collect();
         Ok(Self {
             block_subsidy,
-            lockbox_value,
+            lockbox_deposits,
             fees,
             nsm_fee_contribution,
         })
     }
 
-    /// The coinbase bundle's value pool delta: the block subsidy less the lockbox deposit
+    /// The coinbase bundle's value pool delta: the block subsidy less the lockbox deposits
     /// and the ZIP 235 fee contribution. It can be negative.
     pub fn coinbase_delta(&self) -> Result<Amount<NegativeAllowed>, SubsidyError> {
-        let negative_allowed = |amount: Amount<NonNegative>| amount.constrain::<NegativeAllowed>();
-        ((negative_allowed(self.block_subsidy)? - negative_allowed(self.lockbox_value)?)
-            .and_then(|remainder| remainder - negative_allowed(self.nsm_fee_contribution)?))
-        .map_err(|_| SubsidyError::Underflow)
+        let deductions = self
+            .lockbox_deposits
+            .iter()
+            .map(|deposit| deposit.value)
+            .chain([self.nsm_fee_contribution]);
+        deductions
+            .fold(
+                self.block_subsidy.constrain::<NegativeAllowed>(),
+                |remainder, amount| {
+                    remainder
+                        .and_then(|remainder| remainder - amount.constrain::<NegativeAllowed>()?)
+                },
+            )
+            .map_err(|_| SubsidyError::Underflow)
     }
 }
 

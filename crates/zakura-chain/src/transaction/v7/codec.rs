@@ -34,7 +34,8 @@ use crate::{
 use super::{
     deltas::PoolDeltas,
     fields::{
-        CoinbaseBundle, CoinbaseError, MinerPoll, MinerSignal, V7Fields, MAX_COINBASE_DATA_LEN,
+        CoinbaseBundle, CoinbaseError, LockboxDeposit, LockboxId, MinerPoll, MinerSignal, V7Fields,
+        MAX_COINBASE_DATA_LEN,
     },
     registry::{BundleId, BundleKind, Registration, MAX_MAP_ENTRIES},
     V7Ref,
@@ -450,7 +451,16 @@ fn read_coinbase(
 ) -> Result<CoinbaseBundle, SerializationError> {
     let height = block::Height(reader.read_u32::<LittleEndian>()?);
     let block_subsidy: Amount<NonNegative> = reader.read_value()?;
-    let lockbox_value: Amount<NonNegative> = reader.read_value()?;
+    let deposit_count: CompactSizeMessage = reader.read_value()?;
+    // Each entry is read before it is stored, so a large count allocates nothing.
+    let mut lockbox_deposits = Vec::new();
+    for _ in 0..usize::from(deposit_count) {
+        let lockbox_id: CompactSizeMessage = reader.read_value()?;
+        lockbox_deposits.push(LockboxDeposit {
+            lockbox_id: LockboxId::new(u32::try_from(usize::from(lockbox_id))?),
+            value: reader.read_value()?,
+        });
+    }
     let coinbase_data_len: CompactSizeMessage = reader.read_value()?;
     // Check the length before reading the data, so a long one allocates nothing.
     if usize::from(coinbase_data_len) > MAX_COINBASE_DATA_LEN {
@@ -478,7 +488,7 @@ fn read_coinbase(
     CoinbaseBundle::new(
         height,
         block_subsidy,
-        lockbox_value,
+        lockbox_deposits,
         coinbase_data,
         miner_poll,
     )
@@ -810,7 +820,13 @@ pub(super) fn write_coinbase<W: io::Write + ?Sized>(
 ) -> io::Result<()> {
     writer.write_u32::<LittleEndian>(coinbase.height().0)?;
     coinbase.block_subsidy().zcash_serialize(writer)?;
-    coinbase.lockbox_value().zcash_serialize(writer)?;
+    let lockbox_deposits = coinbase.lockbox_deposits();
+    CompactSizeMessage::try_from(lockbox_deposits.len())?.zcash_serialize(writer)?;
+    for deposit in lockbox_deposits {
+        // A `u32` fits in the `usize` of every target Zakura builds for.
+        CompactSizeMessage::try_from(deposit.lockbox_id.id() as usize)?.zcash_serialize(writer)?;
+        deposit.value.zcash_serialize(writer)?;
+    }
     let coinbase_data = coinbase.coinbase_data();
     CompactSizeMessage::try_from(coinbase_data.len())?.zcash_serialize(writer)?;
     writer.write_all(coinbase_data)?;

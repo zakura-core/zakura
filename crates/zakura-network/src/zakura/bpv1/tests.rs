@@ -638,7 +638,7 @@ fn commitment_binds_a_v7_coinbase() {
     let bundle = CoinbaseBundle::new(
         height,
         paid.constrain().unwrap(),
-        Amount::zero(),
+        Vec::new(),
         b"miner".to_vec(),
         None,
     )

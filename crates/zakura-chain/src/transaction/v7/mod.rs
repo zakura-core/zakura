@@ -21,8 +21,8 @@ mod sighash;
 mod tests;
 
 pub use fields::{
-    CoinbaseBundle, CoinbaseError, MinerPoll, MinerSignal, V7Fields, ValueDeltas,
-    MAX_COINBASE_DATA_LEN,
+    CoinbaseBundle, CoinbaseError, LockboxDeposit, LockboxId, MinerPoll, MinerSignal, V7Fields,
+    ValueDeltas, MAX_COINBASE_DATA_LEN,
 };
 pub use registry::BundleKind;
 pub use rules::{RuleCheckError, TransactionRuleError};

@@ -125,7 +125,7 @@ fn coinbase_at(height: Height, value_deltas: ValueDeltas) -> Transaction {
     let bundle = CoinbaseBundle::new(
         height,
         100.try_into().expect("valid"),
-        Amount::zero(),
+        Vec::new(),
         b"miner".to_vec(),
         None,
     )

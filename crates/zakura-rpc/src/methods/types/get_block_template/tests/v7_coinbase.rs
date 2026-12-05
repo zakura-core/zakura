@@ -185,8 +185,8 @@ fn template_coinbase_from_nu8_is_a_valid_v7_coinbase() {
             .coinbase_data()
             .starts_with(mining::ZAKURA_COINBASE_MARKER.as_bytes()));
         assert_eq!(bundle.block_subsidy(), issuance.block_subsidy);
-        assert!(!bundle.lockbox_value().is_zero());
-        assert_eq!(bundle.lockbox_value(), issuance.lockbox_value);
+        assert!(!bundle.lockbox_deposits().is_empty());
+        assert_eq!(bundle.lockbox_deposits(), issuance.lockbox_deposits);
         assert_eq!(
             fields.value_deltas.coinbase,
             issuance.coinbase_delta().unwrap()

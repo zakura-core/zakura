@@ -565,6 +565,124 @@ fn mempool_reject_too_many_sigops() -> Result<()> {
     Ok(())
 }
 
+/// Check that the sigop limit counts the signature checks of a transaction with no legacy
+/// spent outputs, such as one whose inputs are all post-quantum (PQ). The verifier records
+/// PQ signature checks in the P2SH count.
+#[test]
+fn mempool_reject_too_many_sigops_without_legacy_spent_outputs() -> Result<()> {
+    let network = Network::Mainnet;
+
+    let mut last_transaction = network
+        .unmined_transactions_in_blocks(1..=10)
+        .next()
+        .expect("missing transaction");
+
+    last_transaction.height = Some(Height(100_000));
+    assert!(last_transaction.spent_outputs.is_empty());
+    last_transaction.legacy_sigop_count = 0;
+    last_transaction.p2sh_sigop_count = 4001;
+
+    let cost_limit = last_transaction.cost();
+
+    let mut storage: Storage = Storage::new(&config::Config {
+        tx_cost_limit: cost_limit,
+        ..config::Config::default()
+    });
+
+    let insert_err = storage
+        .insert(
+            last_transaction.clone(),
+            Vec::new(),
+            None,
+            crate::Instant::now(),
+            chrono::Utc::now(),
+        )
+        .expect_err("expected insert to fail for too many sigops");
+
+    assert_eq!(
+        insert_err,
+        MempoolError::NonStandardTransaction(NonStandardTransactionError::TooManySigops)
+    );
+
+    Ok(())
+}
+
+/// A v7 transaction with one post-quantum (PQ) input whose script is `script_len` bytes and
+/// one PQ output worth `pq_value` zatoshis, and no legacy transparent entries.
+fn pq_transaction(script_len: usize, pq_value: i64) -> VerifiedUnminedTx {
+    use zakura_chain::{
+        transaction::{
+            v7::{V7Fields, ValueDeltas},
+            LockTime,
+        },
+        transparent::{PqInput, PqLock, PqOutput, PqParameters},
+    };
+
+    let mut verified = Network::Mainnet
+        .unmined_transactions_in_blocks(1..=10)
+        .next()
+        .expect("missing transaction");
+    let lock = PqLock {
+        parameters: PqParameters::Bonsai,
+        commitment: [0; 32],
+    };
+    let transaction = Transaction::V7 {
+        network_upgrade: NetworkUpgrade::Nu8,
+        lock_time: LockTime::unlocked(),
+        expiry_height: Height(0),
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        sapling_shielded_data: None,
+        orchard_shielded_data: None,
+        ironwood_shielded_data: None,
+        v7_fields: Box::new(V7Fields {
+            value_deltas: ValueDeltas::default(),
+            coinbase: None,
+            pq_inputs: vec![PqInput {
+                outpoint: transparent::OutPoint {
+                    hash: zakura_chain::transaction::Hash([1; 32]),
+                    index: 0,
+                },
+                sequence: u32::MAX,
+                unlock_script: transparent::Script::new(&vec![0; script_len]),
+            }],
+            pq_outputs: vec![PqOutput {
+                value: Amount::new(pq_value),
+                lock,
+            }],
+        }),
+    };
+    verified.transaction = transaction.into();
+    verified.spent_outputs = Arc::new(Vec::new());
+    verified.legacy_sigop_count = 0;
+    verified.p2sh_sigop_count = 1;
+    verified
+}
+
+fn check_standardness(tx: &VerifiedUnminedTx) -> Result<(), NonStandardTransactionError> {
+    Storage::new(&config::Config::default()).standardness(tx)
+}
+
+/// Check the ZIP's 127,243-byte bound on a PQ input's script.
+#[test]
+fn mempool_limit_pq_input_script_size() {
+    assert_eq!(check_standardness(&pq_transaction(127_243, 10_000)), Ok(()));
+    assert_eq!(
+        check_standardness(&pq_transaction(127_244, 10_000)),
+        Err(NonStandardTransactionError::ScriptSigTooLarge),
+    );
+}
+
+/// Check the ZIP's dust threshold for a PQ output: 57 zatoshis.
+#[test]
+fn mempool_reject_dust_pq_output() {
+    assert_eq!(
+        check_standardness(&pq_transaction(1_000, 56)),
+        Err(NonStandardTransactionError::IsDust),
+    );
+    assert_eq!(check_standardness(&pq_transaction(1_000, 57)), Ok(()));
+}
+
 /// Check that transactions with non-standard inputs (non-standard spent output script)
 /// are rejected.
 #[test]

@@ -42,6 +42,7 @@ proptest = { workspace = true }
 proptest-derive = { workspace = true }
 zakura-chain = { path = "../zakura-chain", version = "17.0.0", features = ["proptest-impl"] }
 zakura-test = { path = "../zakura-test", version = "4.0.0" }
+zcash_transparent = { workspace = true }
 
 [lints]
 workspace = true

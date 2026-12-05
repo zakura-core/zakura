@@ -4585,7 +4585,7 @@ where
                 // response has no field for a post-quantum receiver. Its commitment cannot
                 // be rendered as a transparent address, so it is left out rather than
                 // reported wrongly. A PQ-only address therefore returns no fields.
-                zcash_address::unified::Receiver::PqTransparent { .. } => (),
+                zcash_address::unified::Receiver::PqTransparent(_) => (),
                 _ => (),
             }
         }

@@ -115,7 +115,7 @@ impl zcash_address::TryFromAddress for Address {
                 unified::Receiver::P2sh(data) => {
                     transparent = Some(transparent::Address::from_script_hash(network, data));
                 }
-                unified::Receiver::PqTransparent { .. } => {
+                unified::Receiver::PqTransparent(_) => {
                     // A post-quantum receiver is a valid part of an address, so the address
                     // is not rejected for carrying one. The node keeps no destination for
                     // it: it has nowhere to put a 32-byte commitment (every variant of the

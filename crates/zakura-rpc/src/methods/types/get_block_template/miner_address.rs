@@ -127,7 +127,7 @@ impl TryFromAddress for MinerAddress {
                 // cannot build the coinbase output that pays one, and such an output is
                 // invalid before PQ activation. A unified miner address offering nothing
                 // else payable fails the check below.
-                unified::Receiver::PqTransparent { .. } => {}
+                unified::Receiver::PqTransparent(_) => {}
                 unified::Receiver::Unknown { .. } => {}
             }
         }

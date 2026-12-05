@@ -597,7 +597,8 @@ fn miner_params_reject_malformed_unified_receivers() {
 fn miner_params_reject_pq_only_and_expiring_tu_addresses() {
     use zcash_address::{
         unified::{
-            Address as UnifiedAddress, Encoding, MetadataItem, PqScheme, Receiver, Revision, Uitem,
+            Address as UnifiedAddress, Encoding, MetadataItem, PqReceiver, PqScheme, Receiver,
+            Revision, Uitem,
         },
         ZcashAddress,
     };
@@ -605,10 +606,10 @@ fn miner_params_reject_pq_only_and_expiring_tu_addresses() {
 
     use crate::config::mining;
 
-    let pq_only = vec![Uitem::Data(Receiver::PqTransparent {
-        scheme: PqScheme::Bonsai,
-        commitment: [0x5a; 32],
-    })];
+    let pq_only = vec![Uitem::Data(Receiver::PqTransparent(PqReceiver::new(
+        PqScheme::Bonsai,
+        [0x5a; 32],
+    )))];
     let expiring_p2pkh = vec![
         Uitem::Data(Receiver::P2pkh([0x7e; 20])),
         Uitem::Metadata(MetadataItem::ExpiryHeight(1_000_000)),

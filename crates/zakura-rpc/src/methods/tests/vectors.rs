@@ -6164,6 +6164,45 @@ async fn rpc_z_listunifiedreceivers_refuses_expiring_revision_2_addresses() {
     );
 }
 
+/// A PQ receiver of either a known or an unknown scheme preserves the other receivers.
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_z_listunifiedreceivers_accepts_pq_scheme_bytes() {
+    use zcash_address::unified::{Address, Encoding, PqReceiver, Receiver, Revision, Uitem};
+
+    let _init_guard = zakura_test::init();
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    let (rpc, _) = mock_rpc(
+        Mainnet,
+        MockService::build().for_unit_tests(),
+        MockService::build().for_unit_tests(),
+        MockService::build().for_unit_tests(),
+        NoChainTip,
+        rx,
+    );
+    let orchard = Receiver::Orchard([0x42; 43]);
+    let orchard_address = Address::try_from_items(Revision::R0, vec![Uitem::Data(orchard.clone())])
+        .expect("a single Orchard receiver is valid")
+        .encode(&NetworkType::Main);
+    for scheme in [0x01, 0xff] {
+        let mut payload = [0x5a; 33];
+        payload[0] = scheme;
+        let address = Address::try_from_items(
+            Revision::R2,
+            vec![
+                Uitem::Data(orchard.clone()),
+                Uitem::Data(Receiver::PqTransparent(PqReceiver::from_bytes(payload))),
+            ],
+        )
+        .expect("a PQ receiver can accompany Orchard")
+        .encode(&NetworkType::Main);
+        let response = rpc
+            .z_list_unified_receivers(address)
+            .await
+            .expect("the RPC decodes the address");
+        assert_eq!(response.orchard().as_ref(), Some(&orchard_address));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn rpc_addnode() {
     let _init_guard = zakura_test::init();

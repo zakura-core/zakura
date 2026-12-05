@@ -65,12 +65,12 @@ pub enum NetworkUpgrade {
     /// The Zcash protocol after the NU7 upgrade.
     #[serde(rename = "NU7")]
     Nu7,
-    /// The Zcash protocol after the NU7.1 upgrade.
+    /// The Zcash protocol after the NU8 upgrade.
     ///
-    /// Its rules are being prepared ahead of the NU7.1 coinholder poll and will
-    /// change to match the result. It has no Mainnet or Testnet activation height.
-    #[serde(rename = "NU7.1")]
-    Nu7_1,
+    /// Its rules follow the NU8 deployment ZIP draft, which can still change. It has no
+    /// Mainnet or Testnet activation height.
+    #[serde(rename = "NU8")]
+    Nu8,
 
     #[cfg(zcash_unstable = "zfuture")]
     ZFuture,
@@ -91,7 +91,7 @@ const NETWORK_UPGRADES: &[NetworkUpgrade] = &[
     Nu6_2,
     Nu6_3,
     Nu7,
-    Nu7_1,
+    Nu8,
     #[cfg(zcash_unstable = "zfuture")]
     ZFuture,
 ];
@@ -275,24 +275,25 @@ pub(crate) const CONSENSUS_BRANCH_IDS: &[(NetworkUpgrade, ConsensusBranchId)] = 
     (Nu6_3, ConsensusBranchId(0x37a5165b)),
     // The NU7 consensus branch ID from ZIP 259, matching zcash_protocol's `BranchId::Nu7`.
     (Nu7, ConsensusBranchId(0x77190ad9)),
-    // Placeholder until the NU7.1 deployment ZIP assigns a branch ID. Test builds only, so
-    // release builds reject NU7.1 blocks on networks that configure it.
+    // The NU8 branch ID from the NU8 deployment ZIP draft, matching zcash_protocol's
+    // `BranchId::Nu8`. Test builds only until every NU8 rule ships, so release builds
+    // reject NU8 blocks on networks that configure it.
     #[cfg(any(test, feature = "zakura-test"))]
-    (Nu7_1, ConsensusBranchId(0xfffffffe)),
+    (Nu8, ConsensusBranchId(0x42e13092)),
     #[cfg(zcash_unstable = "zfuture")]
     (ZFuture, ConsensusBranchId(0xfffffffd)),
 ];
 
-/// Whether this build knows a consensus branch ID for NU7.1, and so can validate NU7.1
+/// Whether this build knows a consensus branch ID for NU8, and so can validate NU8
 /// blocks.
 ///
-/// Only test builds do, through the placeholder in [`CONSENSUS_BRANCH_IDS`]. This reads that
+/// Only test builds do, through the test-only entry in [`CONSENSUS_BRANCH_IDS`]. This reads that
 /// table, so it always agrees with the branch IDs the build accepts.
-pub const NU7_1_HAS_BRANCH_ID: bool = {
+pub const NU8_HAS_BRANCH_ID: bool = {
     let mut index = 0;
     let mut found = false;
     while index < CONSENSUS_BRANCH_IDS.len() {
-        found |= matches!(CONSENSUS_BRANCH_IDS[index].0, Nu7_1);
+        found |= matches!(CONSENSUS_BRANCH_IDS[index].0, Nu8);
         index += 1;
     }
     found
@@ -544,7 +545,7 @@ impl NetworkUpgrade {
             Blossom | Heartwood | Canopy | Nu5 | Nu6 | Nu6_1 | Nu6_2 | Nu6_3 => {
                 POST_BLOSSOM_POW_TARGET_SPACING.into()
             }
-            Nu7 | Nu7_1 => POST_NU7_POW_TARGET_SPACING.into(),
+            Nu7 | Nu8 => POST_NU7_POW_TARGET_SPACING.into(),
 
             #[cfg(zcash_unstable = "zfuture")]
             ZFuture => POST_NU7_POW_TARGET_SPACING.into(),
@@ -648,7 +649,7 @@ impl NetworkUpgrade {
         match self {
             Genesis | BeforeOverwinter | Overwinter | Sapling | Blossom | Heartwood | Canopy
             | Nu5 | Nu6 | Nu6_1 | Nu6_2 | Nu6_3 => PRE_NU7_POW_AVERAGING_WINDOW,
-            Nu7 | Nu7_1 => POST_NU7_POW_AVERAGING_WINDOW,
+            Nu7 | Nu8 => POST_NU7_POW_AVERAGING_WINDOW,
 
             #[cfg(zcash_unstable = "zfuture")]
             ZFuture => POST_NU7_POW_AVERAGING_WINDOW,
@@ -709,7 +710,7 @@ impl From<zcash_protocol::consensus::NetworkUpgrade> for NetworkUpgrade {
             zcash_protocol::consensus::NetworkUpgrade::Nu6_2 => Self::Nu6_2,
             zcash_protocol::consensus::NetworkUpgrade::Nu6_3 => Self::Nu6_3,
             zcash_protocol::consensus::NetworkUpgrade::Nu7 => Self::Nu7,
-            zcash_protocol::consensus::NetworkUpgrade::Nu7_1 => Self::Nu7_1,
+            zcash_protocol::consensus::NetworkUpgrade::Nu8 => Self::Nu8,
             #[cfg(zcash_unstable = "zfuture")]
             zcash_protocol::consensus::NetworkUpgrade::ZFuture => Self::ZFuture,
         }

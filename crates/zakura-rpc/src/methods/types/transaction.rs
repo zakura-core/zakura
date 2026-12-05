@@ -237,14 +237,14 @@ fn coinbase_version_at(net: &Network, height: Height) -> TxVersion {
 
 /// Returns the transaction version of a coinbase under `branch`.
 ///
-/// From NU7.1 the coinbase is a [ZIP 248] v7 transaction, whose coinbase bundle states the
+/// From NU8 the coinbase is a [ZIP 248] v7 transaction, whose coinbase bundle states the
 /// block height and issuance. Wallets keep the oldest valid format for their own
 /// transactions, but a coinbase is read by consensus rather than by other wallets.
 ///
 /// A coinbase that pays a lockbox disbursement keeps the earlier format: ZIP 248
 /// registers no bundle that pays out of the lockbox, so a v7 coinbase could not balance
 /// the disbursement outputs. Today's only disbursement is at NU6.1 activation, which
-/// precedes NU7.1.
+/// precedes NU8.
 ///
 /// [ZIP 248]: https://zips.z.cash/zip-0248
 fn coinbase_version(branch: BranchId, pays_lockbox_disbursement: bool) -> TxVersion {

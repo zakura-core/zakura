@@ -283,9 +283,9 @@ pub(crate) fn read<R: io::Read>(
     }
     // Denoted as `nConsensusBranchId` in the spec.
     let network_upgrade = NetworkUpgrade::try_from(reader.read_u32::<LittleEndian>()?)?;
-    if network_upgrade < NetworkUpgrade::Nu7_1 {
+    if network_upgrade < NetworkUpgrade::Nu8 {
         return Err(parse(
-            "v7 transaction must have a NU7.1 or later consensus branch ID",
+            "v7 transaction must have a NU8 or later consensus branch ID",
         ));
     }
     let expiry_height = block::Height(reader.read_u32::<LittleEndian>()?);
@@ -660,10 +660,10 @@ fn read_orchard(
 
 /// Writes a v7 transaction after its `header` field.
 pub(crate) fn write<W: io::Write + ?Sized>(tx: &V7Ref<'_>, writer: &mut W) -> io::Result<()> {
-    if tx.network_upgrade < NetworkUpgrade::Nu7_1 {
+    if tx.network_upgrade < NetworkUpgrade::Nu8 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "v7 transaction must have a NU7.1 or later consensus branch ID",
+            "v7 transaction must have a NU8 or later consensus branch ID",
         ));
     }
 
@@ -672,7 +672,7 @@ pub(crate) fn write<W: io::Write + ?Sized>(tx: &V7Ref<'_>, writer: &mut W) -> io
         || {
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                "NU7.1 has no consensus branch ID",
+                "NU8 has no consensus branch ID",
             )
         },
     )?))?;

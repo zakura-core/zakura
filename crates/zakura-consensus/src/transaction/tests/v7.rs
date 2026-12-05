@@ -39,10 +39,10 @@ use crate::{
 
 use super::{mock_transparent_transfer, TestVerifier};
 
-/// The height at which [`network`] activates NU7.1.
-const NU7_1_HEIGHT: Height = Height(13);
+/// The height at which [`network`] activates NU8.
+const NU8_HEIGHT: Height = Height(13);
 
-/// A network that activates every upgrade by height 12, and NU7.1 at [`NU7_1_HEIGHT`].
+/// A network that activates every upgrade by height 12, and NU8 at [`NU8_HEIGHT`].
 fn network() -> Network {
     Parameters::build()
         .with_activation_heights(ConfiguredActivationHeights {
@@ -58,7 +58,7 @@ fn network() -> Network {
             nu6_2: Some(10),
             nu6_3: Some(11),
             nu7: Some(12),
-            nu7_1: Some(NU7_1_HEIGHT.0),
+            nu8: Some(NU8_HEIGHT.0),
             #[cfg(zcash_unstable = "zfuture")]
             zfuture: None,
         })
@@ -79,7 +79,7 @@ fn v7(
     coinbase: Option<CoinbaseBundle>,
 ) -> Transaction {
     Transaction::V7 {
-        network_upgrade: NetworkUpgrade::Nu7_1,
+        network_upgrade: NetworkUpgrade::Nu8,
         lock_time: LockTime::unlocked(),
         expiry_height: Height(0),
         inputs,
@@ -114,10 +114,10 @@ fn balanced_transfer_deltas() -> ValueDeltas {
     }
 }
 
-/// A v7 coinbase transaction at [`NU7_1_HEIGHT`] that pays 100 zatoshis of subsidy,
+/// A v7 coinbase transaction at [`NU8_HEIGHT`] that pays 100 zatoshis of subsidy,
 /// collects no fees, and expires at its block height.
 fn coinbase(value_deltas: ValueDeltas) -> Transaction {
-    coinbase_at(NU7_1_HEIGHT, value_deltas)
+    coinbase_at(NU8_HEIGHT, value_deltas)
 }
 
 /// A v7 coinbase transaction like [`coinbase`], in the block at `height`.
@@ -157,18 +157,18 @@ fn zip248_check(
     zip248::check_spent_outputs(tx, spent_outputs)
 }
 
-fn check_at_nu7_1(
+fn check_at_nu8(
     tx: &Transaction,
     spent_outputs: &[transparent::Output],
 ) -> Result<(), TransactionError> {
-    zip248_check(tx, NetworkUpgrade::Nu7_1, spent_outputs)
+    zip248_check(tx, NetworkUpgrade::Nu8, spent_outputs)
 }
 
 #[test]
 fn balanced_transfer_passes() {
     let _init_guard = zakura_test::init();
     let (tx, spent) = transfer(balanced_transfer_deltas());
-    assert_eq!(check_at_nu7_1(&tx, &spent), Ok(()));
+    assert_eq!(check_at_nu8(&tx, &spent), Ok(()));
 }
 
 #[test]
@@ -179,11 +179,11 @@ fn coinbase_balancing_its_subsidy_passes() {
         coinbase: amount(100),
         ..ValueDeltas::default()
     });
-    assert_eq!(check_at_nu7_1(&tx, &[]), Ok(()));
+    assert_eq!(check_at_nu8(&tx, &[]), Ok(()));
 }
 
-/// NU7.1 activates every bundle except ZIP 233's NSM bundle, and no bundle before
-/// NU7.1.
+/// NU8 activates every bundle except ZIP 233's NSM bundle, and no bundle before
+/// NU8.
 #[test]
 fn bundles_must_be_active() {
     let _init_guard = zakura_test::init();
@@ -195,7 +195,7 @@ fn bundles_must_be_active() {
         ..balanced_transfer_deltas()
     });
     assert_eq!(
-        check_at_nu7_1(&with_nsm, &spent),
+        check_at_nu8(&with_nsm, &spent),
         Err(TransactionError::V7BundleNotActive(BundleKind::Nsm))
     );
 
@@ -220,7 +220,7 @@ fn deltas_need_their_effecting_bundles() {
         None,
     );
     assert_eq!(
-        check_at_nu7_1(&no_transparent_bundle, &[]),
+        check_at_nu8(&no_transparent_bundle, &[]),
         Err(TransactionError::V7DeltaWithoutBundle(
             BundleKind::Transparent
         ))
@@ -232,7 +232,7 @@ fn deltas_need_their_effecting_bundles() {
         ..balanced_transfer_deltas()
     });
     assert_eq!(
-        check_at_nu7_1(&no_coinbase_bundle, &spent),
+        check_at_nu8(&no_coinbase_bundle, &spent),
         Err(TransactionError::V7DeltaWithoutBundle(BundleKind::Coinbase))
     );
 }
@@ -246,7 +246,7 @@ fn fee_sign_depends_on_the_transaction_kind() {
         ..ValueDeltas::default()
     });
     assert_eq!(
-        check_at_nu7_1(&adds_value, &spent),
+        check_at_nu8(&adds_value, &spent),
         Err(TransactionError::V7FeeAddsValue)
     );
 
@@ -257,12 +257,12 @@ fn fee_sign_depends_on_the_transaction_kind() {
         ..ValueDeltas::default()
     });
     assert_eq!(
-        check_at_nu7_1(&removes_value, &[]),
+        check_at_nu8(&removes_value, &[]),
         Err(TransactionError::V7CoinbaseFeeRemovesValue)
     );
 }
 
-/// NU7.1 does not activate ZIP 233's NSM bundle, so an NSM delta of either sign is
+/// NU8 does not activate ZIP 233's NSM bundle, so an NSM delta of either sign is
 /// rejected as inactive. That check runs before the transaction is converted for the
 /// `zcash_primitives` rule check, which cannot represent an NSM delta.
 #[test]
@@ -275,13 +275,13 @@ fn nsm_delta_is_rejected_before_the_rule_check() {
             ..balanced_transfer_deltas()
         });
         assert_eq!(
-            zip248::check_bundles_and_deltas(&tx, NetworkUpgrade::Nu7_1),
+            zip248::check_bundles_and_deltas(&tx, NetworkUpgrade::Nu8),
             Err(TransactionError::V7BundleNotActive(BundleKind::Nsm)),
             "{nsm}"
         );
         assert!(
             matches!(
-                tx.check_v7_transaction_rules(NetworkUpgrade::Nu7_1),
+                tx.check_v7_transaction_rules(NetworkUpgrade::Nu8),
                 Err(RuleCheckError::Unrepresentable(_))
             ),
             "{nsm}"
@@ -300,7 +300,7 @@ fn coinbase_delta_must_match_its_bundle() {
         ..ValueDeltas::default()
     });
     assert_eq!(
-        check_at_nu7_1(&tx, &[]),
+        check_at_nu8(&tx, &[]),
         Err(SubsidyError::V7CoinbaseDeltaMismatch.into())
     );
 }
@@ -317,10 +317,10 @@ fn coinbase_expiry_must_be_its_bundle_height() {
         Height(0),
     );
     assert_eq!(
-        check_at_nu7_1(&tx, &[]),
+        check_at_nu8(&tx, &[]),
         Err(TransactionError::CoinbaseExpiryBlockHeight {
             expiry_height: None,
-            block_height: NU7_1_HEIGHT,
+            block_height: NU8_HEIGHT,
             transaction_hash: tx.hash(),
         })
     );
@@ -347,7 +347,7 @@ fn v7_coinbase_expiry_is_exempt_from_the_zip_203_limit() {
         check::coinbase_expiry_height(&height, &tx, &network),
         Ok(())
     );
-    assert_eq!(check_at_nu7_1(&tx, &[]), Ok(()));
+    assert_eq!(check_at_nu8(&tx, &[]), Ok(()));
 
     let next = Height(height.0 + 1);
     assert_eq!(
@@ -389,7 +389,7 @@ fn transaction_needs_an_output() {
         None,
     );
     assert_eq!(
-        check_at_nu7_1(&no_outputs, &spent),
+        check_at_nu8(&no_outputs, &spent),
         Err(TransactionError::NoOutputs)
     );
 }
@@ -402,7 +402,7 @@ fn rules_checked_twice_keep_their_errors() {
 
     let (null_prevout, _) = spends_the_null_prevout();
     assert_eq!(
-        zip248::check_bundles_and_deltas(&null_prevout, NetworkUpgrade::Nu7_1),
+        zip248::check_bundles_and_deltas(&null_prevout, NetworkUpgrade::Nu8),
         Err(TransactionError::NonCoinbaseHasNullPrevout)
     );
 
@@ -416,7 +416,7 @@ fn rules_checked_twice_keep_their_errors() {
     };
     ironwood.flags = zakura_chain::orchard::Flags::empty();
     assert_eq!(
-        zip248::check_bundles_and_deltas(&no_flags, NetworkUpgrade::Nu7_1),
+        zip248::check_bundles_and_deltas(&no_flags, NetworkUpgrade::Nu8),
         Err(TransactionError::NotEnoughFlags)
     );
 
@@ -447,7 +447,7 @@ fn rules_checked_twice_keep_their_errors() {
         .expect("the fixture has an Orchard bundle")
         .flags = zakura_chain::orchard::Flags::ENABLE_OUTPUTS;
     assert_eq!(
-        zip248::check_bundles_and_deltas(&orchard_coinbase, NetworkUpgrade::Nu7_1),
+        zip248::check_bundles_and_deltas(&orchard_coinbase, NetworkUpgrade::Nu8),
         Err(TransactionError::CoinbaseHasOrchardShieldedData)
     );
 }
@@ -475,7 +475,7 @@ fn ironwood_rk_that_is_not_a_point_is_invalid() {
         .action
         .rk = [0xff; 32].into();
 
-    let error = zip248::check_bundles_and_deltas(&tx, NetworkUpgrade::Nu7_1)
+    let error = zip248::check_bundles_and_deltas(&tx, NetworkUpgrade::Nu8)
         .expect_err("zcash_primitives rejects the rk");
     assert!(
         matches!(error, TransactionError::V7RuleViolated(_)),
@@ -495,7 +495,7 @@ fn deltas_must_sum_to_zero() {
         ..balanced_transfer_deltas()
     });
     assert_eq!(
-        check_at_nu7_1(&tx, &spent),
+        check_at_nu8(&tx, &spent),
         Err(TransactionError::V7UnbalancedValuePoolDeltas)
     );
 }
@@ -510,7 +510,7 @@ fn transparent_delta_must_match_spent_outputs() {
         ..ValueDeltas::default()
     });
     assert_eq!(
-        check_at_nu7_1(&tx, &spent),
+        check_at_nu8(&tx, &spent),
         Err(TransactionError::V7TransparentDeltaMismatch)
     );
 }
@@ -633,7 +633,7 @@ async fn verifier_rejects_a_v7_null_prevout_before_any_lookup() {
     let _init_guard = zakura_test::init();
     let (tx, known_utxos) = spends_the_null_prevout();
     assert_eq!(
-        verify_in_block(tx.clone(), known_utxos, NU7_1_HEIGHT).await,
+        verify_in_block(tx.clone(), known_utxos, NU8_HEIGHT).await,
         Err(TransactionError::NonCoinbaseHasNullPrevout)
     );
 
@@ -644,7 +644,7 @@ async fn verifier_rejects_a_v7_null_prevout_before_any_lookup() {
     let result = verifier
         .oneshot(Request::Mempool {
             transaction: tx.into(),
-            height: NU7_1_HEIGHT,
+            height: NU8_HEIGHT,
         })
         .await;
     assert_eq!(
@@ -661,7 +661,7 @@ fn v7_has_a_verifier() {
 }
 
 #[test]
-fn v7_is_valid_only_from_nu7_1() {
+fn v7_is_valid_only_from_nu8() {
     let _init_guard = zakura_test::init();
     let (tx, _) = transfer(balanced_transfer_deltas());
     assert_eq!(
@@ -672,7 +672,7 @@ fn v7_is_valid_only_from_nu7_1() {
         ))
     );
     assert_eq!(
-        TestVerifier::verify_v7_transaction_network_upgrade(&tx, NetworkUpgrade::Nu7_1),
+        TestVerifier::verify_v7_transaction_network_upgrade(&tx, NetworkUpgrade::Nu8),
         Ok(())
     );
 }
@@ -710,7 +710,7 @@ async fn verifier_accepts_a_v7_transfer_and_reads_its_stated_fee() {
     let tx = v7(vec![input], vec![output], balanced_transfer_deltas(), None);
 
     assert_eq!(
-        verify_in_block(tx, known_utxos, NU7_1_HEIGHT).await,
+        verify_in_block(tx, known_utxos, NU8_HEIGHT).await,
         Ok(Some(9_999.try_into().expect("valid")))
     );
 }
@@ -728,21 +728,21 @@ async fn verifier_applies_the_zip_248_rules() {
     let tx = v7(vec![input], vec![output], misstated, None);
 
     assert_eq!(
-        verify_in_block(tx, known_utxos, NU7_1_HEIGHT).await,
+        verify_in_block(tx, known_utxos, NU8_HEIGHT).await,
         Err(TransactionError::V7TransparentDeltaMismatch)
     );
 }
 
 #[tokio::test]
-async fn verifier_rejects_v7_before_nu7_1() {
+async fn verifier_rejects_v7_before_nu8() {
     let _init_guard = zakura_test::init();
     let (input, output, known_utxos) =
         mock_transparent_transfer(Height(1), true, 0, 10_000.try_into().expect("valid"));
     let tx = v7(vec![input], vec![output], balanced_transfer_deltas(), None);
-    let before = (NU7_1_HEIGHT - 1).expect("NU7.1 activates above genesis");
+    let before = (NU8_HEIGHT - 1).expect("NU8 activates above genesis");
 
-    // The transaction commits to the NU7.1 branch ID, which is not the branch ID of a
-    // block before NU7.1.
+    // The transaction commits to the NU8 branch ID, which is not the branch ID of a
+    // block before NU8.
     assert_eq!(
         verify_in_block(tx, known_utxos, before).await,
         Err(TransactionError::WrongConsensusBranchId)
@@ -762,7 +762,7 @@ struct Signed {
 static SHIELDING_TO_IRONWOOD: LazyLock<Signed> = LazyLock::new(build_ironwood_shielding);
 
 /// An Orchard note of 100_000 zatoshis pays a transparent output of 85_000 zatoshis, with
-/// real proofs, and the transaction states the 15_000 zatoshi ZIP 317 fee. NU7.1 accepts
+/// real proofs, and the transaction states the 15_000 zatoshi ZIP 317 fee. NU8 accepts
 /// no new Orchard outputs, so the bundle spends.
 static SPENDING_FROM_ORCHARD: LazyLock<Signed> = LazyLock::new(build_orchard_spending);
 
@@ -811,7 +811,7 @@ fn build_ironwood_shielding() -> Signed {
             Zatoshis::const_from_u64(85_000),
             MemoBytes::empty(),
         )
-        .expect("NU7.1 accepts Ironwood outputs");
+        .expect("NU8 accepts Ironwood outputs");
 
     Signed {
         tx: build(builder, &signing_set, &[], &[]),
@@ -866,7 +866,7 @@ fn build_orchard_spending() -> Signed {
             &TransparentAddress::PublicKeyHash([0; 20]),
             Zatoshis::const_from_u64(85_000),
         )
-        .expect("NU7.1 accepts transparent outputs");
+        .expect("NU8 accepts transparent outputs");
 
     Signed {
         tx: build(
@@ -940,17 +940,17 @@ fn build_sapling_spending_transaction() -> Transaction {
             &TransparentAddress::PublicKeyHash([0; 20]),
             Zatoshis::const_from_u64(55_000),
         )
-        .expect("NU7.1 accepts transparent outputs");
+        .expect("NU8 accepts transparent outputs");
 
     build(builder, &TransparentSigningSet::new(), &[extsk], &[])
 }
 
-/// A `zcash_primitives` builder for a v7 transaction at [`NU7_1_HEIGHT`].
+/// A `zcash_primitives` builder for a v7 transaction at [`NU8_HEIGHT`].
 fn v7_builder(config: BuildConfig) -> Builder<Network, ()> {
-    let mut builder = Builder::new(network(), NU7_1_HEIGHT.0.into(), config);
+    let mut builder = Builder::new(network(), NU8_HEIGHT.0.into(), config);
     builder
         .propose_version::<Infallible>(TxVersion::V7)
-        .expect("NU7.1 accepts v7 transactions");
+        .expect("NU8 accepts v7 transactions");
     builder
 }
 
@@ -1071,7 +1071,7 @@ async fn verifier_accepts_a_signed_v7_shielding_transaction() {
     )]);
 
     assert_eq!(
-        verify_in_block(tx.clone(), known_utxos, NU7_1_HEIGHT).await,
+        verify_in_block(tx.clone(), known_utxos, NU8_HEIGHT).await,
         Ok(Some(15_000.try_into().expect("valid")))
     );
 }
@@ -1086,7 +1086,7 @@ fn orchard_style_bundles_verify_only_against_their_per_signature_digests() {
         (ShieldedBundle::Ironwood, &SHIELDING_TO_IRONWOOD),
     ] {
         let Signed { tx, spent_outputs } = &**fixture;
-        let sighasher = SigHasher::new(tx, NetworkUpgrade::Nu7_1, Arc::new(spent_outputs.clone()))
+        let sighasher = SigHasher::new(tx, NetworkUpgrade::Nu8, Arc::new(spent_outputs.clone()))
             .expect("the transaction converts");
         let bundle = match pool {
             ShieldedBundle::Orchard => sighasher.orchard_bundle(),
@@ -1127,7 +1127,7 @@ fn sapling_signatures_verify_only_against_their_per_signature_digests() {
     let _init_guard = zakura_test::init();
     let sighasher = SigHasher::new(
         &SAPLING_SPENDING,
-        NetworkUpgrade::Nu7_1,
+        NetworkUpgrade::Nu8,
         Arc::new(Vec::new()),
     )
     .expect("the transaction converts");
@@ -1195,7 +1195,7 @@ async fn mempool_admits_a_signed_v7_shielding_transaction() {
     let response = verifier
         .oneshot(Request::Mempool {
             transaction: tx.clone().into(),
-            height: NU7_1_HEIGHT,
+            height: NU8_HEIGHT,
         })
         .await
         .expect("the mempool admits the transaction");

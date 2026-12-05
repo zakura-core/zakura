@@ -948,7 +948,7 @@ fn snapshot_rpc_getnetworkinfo(
 
 /// Replaces `protocolversion` with a placeholder after checking it is the advertised version.
 ///
-/// Test builds advertise the NU7.1 version, which release binaries never report, so the
+/// Test builds advertise the NU8 version, which release binaries never report, so the
 /// Mainnet and Testnet snapshots must not record it.
 fn redact_protocol_version(response: &mut serde_json::Value) {
     assert_eq!(

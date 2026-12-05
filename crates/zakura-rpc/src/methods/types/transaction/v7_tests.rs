@@ -23,10 +23,10 @@ use zakura_chain::{
 use super::*;
 
 #[test]
-fn coinbase_is_v7_from_nu7_1_unless_it_pays_a_lockbox_disbursement() {
+fn coinbase_is_v7_from_nu8_unless_it_pays_a_lockbox_disbursement() {
     assert_eq!(coinbase_version(BranchId::Nu7, false), TxVersion::V6);
-    assert_eq!(coinbase_version(BranchId::Nu7_1, false), TxVersion::V7);
-    assert_eq!(coinbase_version(BranchId::Nu7_1, true), TxVersion::V6);
+    assert_eq!(coinbase_version(BranchId::Nu8, false), TxVersion::V7);
+    assert_eq!(coinbase_version(BranchId::Nu8, true), TxVersion::V6);
 }
 
 fn amount(zatoshis: i64) -> Amount<NegativeAllowed> {
@@ -40,7 +40,7 @@ fn v7(
     v7_fields: V7Fields,
 ) -> Arc<Transaction> {
     Arc::new(Transaction::V7 {
-        network_upgrade: NetworkUpgrade::Nu7_1,
+        network_upgrade: NetworkUpgrade::Nu8,
         lock_time: LockTime::unlocked(),
         expiry_height: Height(1_000),
         inputs,

@@ -266,7 +266,7 @@ fn build_and_verify_zip244_p2pkh(
     let nu = match version {
         5 => NetworkUpgrade::Nu5,
         6 => NetworkUpgrade::Nu6_3,
-        7 => NetworkUpgrade::Nu7_1,
+        7 => NetworkUpgrade::Nu8,
         _ => panic!("fixture supports ZIP-244 and ZIP 248 transaction versions"),
     };
 
@@ -2020,7 +2020,7 @@ fn verify_spend(
 ) -> std::result::Result<(), crate::Error> {
     let nu = match version {
         6 => NetworkUpgrade::Nu6_3,
-        7 => NetworkUpgrade::Nu7_1,
+        7 => NetworkUpgrade::Nu8,
         _ => panic!("fixture supports v6 and v7 transactions"),
     };
     let inputs = vec![transparent::Input::PrevOut {

@@ -25,7 +25,7 @@ use super::ShieldedBundle;
 
 /// The consensus branch ID that v7 test transactions use.
 fn branch_id() -> zcash_protocol::consensus::BranchId {
-    zcash_protocol::consensus::BranchId::Nu7_1
+    zcash_protocol::consensus::BranchId::Nu8
 }
 
 fn decode(bytes: &[u8]) -> Result<Transaction, SerializationError> {
@@ -99,7 +99,7 @@ fn common_read(bytes: &[u8]) -> std::io::Result<zcash_primitives::transaction::T
 }
 
 fn sighasher(tx: &Transaction, previous_outputs: Vec<transparent::Output>) -> SigHasher {
-    tx.sighasher(NetworkUpgrade::Nu7_1, Arc::new(previous_outputs))
+    tx.sighasher(NetworkUpgrade::Nu8, Arc::new(previous_outputs))
         .expect("zcash_primitives accepts the v7 transaction")
 }
 
@@ -189,7 +189,7 @@ struct Envelope {
 }
 
 impl Envelope {
-    /// The common fields of an empty NU7.1 transaction.
+    /// The common fields of an empty NU8 transaction.
     fn empty() -> Self {
         let mut header = Vec::new();
         let header_field = crate::transaction::serialize::header_field(

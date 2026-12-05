@@ -1,4 +1,4 @@
-//! From NU7.1, block templates have a [ZIP 248] v7 coinbase that the block rules accept.
+//! From NU8, block templates have a [ZIP 248] v7 coinbase that the block rules accept.
 //!
 //! [ZIP 248]: https://zips.z.cash/zip-0248
 
@@ -36,17 +36,17 @@ use zcash_protocol::consensus::NetworkType;
 use super::super::{proposal::proposal_block_from_template, BlockTemplateResponse, MinerParams};
 use crate::config::mining;
 
-/// The first height after NU7.1 activation.
-const NU7_1_HEIGHT: Height = Height(6);
+/// The first height after NU8 activation.
+const NU8_HEIGHT: Height = Height(6);
 
-/// A Regtest network with NU7 at height 5, NU7.1 at [`NU7_1_HEIGHT`], and a lockbox
+/// A Regtest network with NU7 at height 5, NU8 at [`NU8_HEIGHT`], and a lockbox
 /// funding stream, so that a v7 coinbase states a nonzero lockbox value.
 fn network() -> Network {
     Network::new_regtest(RegtestParameters {
         activation_heights: ConfiguredActivationHeights {
             nu6_3: Some(1),
             nu7: Some(5),
-            nu7_1: Some(NU7_1_HEIGHT.0),
+            nu8: Some(NU8_HEIGHT.0),
             ..Default::default()
         },
         funding_streams: Some(vec![ConfiguredFundingStreams {
@@ -88,7 +88,7 @@ fn delta(value: i64) -> Amount<NegativeAllowed> {
 fn v7_transfer(fee: i64) -> VerifiedUnminedTx {
     let spent = Output::new(zatoshis(fee + 10_000), Script::new(&[]));
     let transaction = Transaction::V7 {
-        network_upgrade: NetworkUpgrade::Nu7_1,
+        network_upgrade: NetworkUpgrade::Nu8,
         lock_time: LockTime::unlocked(),
         expiry_height: Height(100),
         inputs: vec![Input::PrevOut {
@@ -154,10 +154,10 @@ fn template(
 /// block's roots commit to the v7 coinbase, both when its coinbase delta is positive
 /// and when the ZIP 235 fee contribution makes it negative.
 #[test]
-fn template_coinbase_from_nu7_1_is_a_valid_v7_coinbase() {
+fn template_coinbase_from_nu8_is_a_valid_v7_coinbase() {
     let _init_guard = zakura_test::init();
     let network = network();
-    let height = (NU7_1_HEIGHT + 1).expect("valid height");
+    let height = (NU8_HEIGHT + 1).expect("valid height");
 
     for (fee, negative_coinbase_delta) in [(10_000, false), (5_000_000_000, true)] {
         let template = template(&network, height, vec![v7_transfer(fee)]);
@@ -257,10 +257,10 @@ fn template_coinbase_from_nu7_1_is_a_valid_v7_coinbase() {
 }
 
 #[test]
-fn template_coinbase_before_nu7_1_is_v6() {
+fn template_coinbase_before_nu8_is_v6() {
     let _init_guard = zakura_test::init();
     let network = network();
-    let height = (NU7_1_HEIGHT - 1).expect("valid height");
+    let height = (NU8_HEIGHT - 1).expect("valid height");
 
     let template = template(&network, height, Vec::new());
     let coinbase: Transaction = template

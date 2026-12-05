@@ -260,7 +260,7 @@ impl Transaction {
                         lock_time
                     };
                     Transaction::V7 {
-                        network_upgrade: NetworkUpgrade::Nu7_1,
+                        network_upgrade: NetworkUpgrade::Nu8,
                         lock_time,
                         expiry_height,
                         inputs,
@@ -883,7 +883,7 @@ impl Arbitrary for Transaction {
                 Self::v5_strategy(ledger_state)
             ]
             .boxed(),
-            NetworkUpgrade::Nu7 | NetworkUpgrade::Nu7_1 => Self::v5_strategy(ledger_state),
+            NetworkUpgrade::Nu7 | NetworkUpgrade::Nu8 => Self::v5_strategy(ledger_state),
 
             #[cfg(zcash_unstable = "zfuture")]
             NetworkUpgrade::ZFuture => Self::v5_strategy(ledger_state),

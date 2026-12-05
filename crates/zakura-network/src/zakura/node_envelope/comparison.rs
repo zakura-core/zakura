@@ -134,6 +134,7 @@ fn limits(shares: &ReactorShares, peers: usize) -> TransportLimits {
     TransportLimits {
         max_open_streams: 16,
         control_receive_bytes: shares.control_receive_bytes,
+        admitted_receive_bytes: shares.receive_window([MOVING.kind, SATURATED.kind]),
         connection_shares: ReactorBudget {
             receive: 2 * shares.other.receive,
             output: 2 * shares.other.output,

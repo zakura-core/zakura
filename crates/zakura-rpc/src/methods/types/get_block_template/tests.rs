@@ -563,8 +563,14 @@ fn miner_params_reject_malformed_unified_receivers() {
         vec![Receiver::Sapling(bad_sapling), Receiver::P2pkh([0x7e; 20])],
         vec![Receiver::Orchard([0xFF; 43]), Receiver::P2pkh([0x7e; 20])],
     ] {
-        let unified = UnifiedAddress::try_from_items(receivers)
-            .expect("unified container construction does not validate receiver bytes");
+        let unified = UnifiedAddress::try_from_items(
+            zcash_address::unified::Revision::R0,
+            receivers
+                .into_iter()
+                .map(zcash_address::unified::Uitem::Data)
+                .collect(),
+        )
+        .expect("unified container construction does not validate receiver bytes");
         let miner_address: ZcashAddress = unified
             .encode(&NetworkType::Main)
             .parse()

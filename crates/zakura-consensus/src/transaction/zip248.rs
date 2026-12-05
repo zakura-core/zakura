@@ -61,6 +61,12 @@ pub(crate) fn check_bundles_and_deltas(
         return Ok(());
     };
 
+    // PQ entries are rejected until PQ activation. `zcash_primitives` decodes them
+    // without error, so this check must run here.
+    if fields.has_pq() {
+        return Err(TransactionError::V7PqNotActive);
+    }
+
     // `zcash_primitives` checks these when decoding, so they run before
     // `transaction_rules_hold` converts the transaction, and their errors name the rule.
     bundles_are_active(tx, network_upgrade)?;

@@ -107,7 +107,7 @@ fn rejects_unregistered_and_misplaced_bundles() {
     let base = transparent_envelope(OUTPOINT);
 
     for (case, edit) in [
-        ("an unregistered type", (7, 0)),
+        ("an unregistered type", (8, 0)),
         ("an unregistered variant", (5, 1)),
     ] {
         let mut envelope = base.clone();
@@ -176,7 +176,7 @@ fn rejects_non_canonical_transparent_bundles() {
     let _init_guard = zakura_test::init();
 
     let mut empty = super::Envelope::empty();
-    empty.effects.push((0, 0, vec![0, 0]));
+    empty.effects.push((0, 0, vec![0, 0, 0, 0]));
     assert_rejected(&empty.encode(), "an empty transparent bundle");
 
     let mut missing_auth = transparent_envelope(OUTPOINT);

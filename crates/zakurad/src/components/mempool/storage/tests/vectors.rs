@@ -591,6 +591,8 @@ fn verified_v7_tx(
                 ..ValueDeltas::default()
             },
             coinbase: None,
+            pq_inputs: Vec::new(),
+            pq_outputs: Vec::new(),
         }),
     };
 

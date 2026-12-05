@@ -6074,10 +6074,13 @@ async fn rpc_z_listunifiedreceivers_rejects_bad_sapling_receiver() {
     // the decoder, so any 43 bytes work.
     let placeholder_orchard = [0x22u8; 43];
 
-    let unified = UnifiedAddress::try_from_items(vec![
-        Receiver::Sapling(bad_sapling),
-        Receiver::Orchard(placeholder_orchard),
-    ])
+    let unified = UnifiedAddress::try_from_items(
+        zcash_address::unified::Revision::R0,
+        vec![
+            zcash_address::unified::Uitem::Data(Receiver::Sapling(bad_sapling)),
+            zcash_address::unified::Uitem::Data(Receiver::Orchard(placeholder_orchard)),
+        ],
+    )
     .expect("unified container construction does not validate inner bytes");
     let encoded = unified.encode(&NetworkType::Main);
 
@@ -6097,6 +6100,67 @@ async fn rpc_z_listunifiedreceivers_rejects_bad_sapling_receiver() {
         result.is_err(),
         "z_listunifiedreceivers must return an error for a malformed Sapling receiver, \
          got {result:?}",
+    );
+}
+
+/// Check that `z_listunifiedreceivers` refuses a Revision 2 unified address that carries
+/// Address Expiry metadata, because the single-receiver addresses it answers with could
+/// not carry the expiry, and that it still lists the receivers of one without expiry.
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_z_listunifiedreceivers_refuses_expiring_revision_2_addresses() {
+    use zcash_address::unified::{
+        Address as UnifiedAddress, Container, Encoding, MetadataItem, Revision, Uitem,
+    };
+
+    let _init_guard = zakura_test::init();
+
+    // The Revision 0 test vector from `rpc_z_listunifiedreceivers`, with an Orchard and a
+    // P2PKH receiver.
+    let (_, _, r0) = UnifiedAddress::decode("u12acx92vw49jek4lwwnjtzm0cssn2wxfneu7ryj4amd8kvnhahdrq0htsnrwhqvl92yg92yut5jvgygk0rqfs4lgthtycsewc4t57jyjn9p2g6ffxek9rdg48xe5kr37hxxh86zxh2ef0u2lu22n25xaf3a45as6mtxxlqe37r75mndzu9z2fe4h77m35c5mrzf4uqru3fjs39ednvw9ay8nf9r8g9jx8rgj50mj098exdyq803hmqsek3dwlnz4g5whc88mkvvjnfmjldjs9hm8rx89ctn5wxcc2e05rcz7m955zc7trfm07gr7ankf96jxwwfcqppmdefj8gc6508gep8ndrml34rdpk9tpvwzgdcv7lk2d70uh5jqacrpk6zsety33qcc554r3cls4ajktg03d9fye6exk8gnve562yadzsfmfh9d7v6ctl5ufm9ewpr6se25c47huk4fh2hakkwerkdd2yy3093snsgree5lt6smejfvse8v")
+        .expect("the test vector decodes");
+    let r2 = |metadata: Vec<MetadataItem>| {
+        let mut items = r0.items_as_parsed().to_vec();
+        items.extend(metadata.into_iter().map(Uitem::Metadata));
+        UnifiedAddress::try_from_items(Revision::R2, items)
+            .expect("a valid Revision 2 address")
+            .encode(&NetworkType::Main)
+    };
+
+    // Init RPC
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    let (rpc, _) = mock_rpc(
+        Mainnet,
+        MockService::build().for_unit_tests(),
+        MockService::build().for_unit_tests(),
+        MockService::build().for_unit_tests(),
+        NoChainTip,
+        rx,
+    );
+
+    for expiry in [
+        MetadataItem::ExpiryHeight(3_000_000),
+        MetadataItem::ExpiryTime(1_900_000_000),
+    ] {
+        let result = rpc.z_list_unified_receivers(r2(vec![expiry.clone()])).await;
+        assert!(
+            result.is_err(),
+            "an address with {expiry:?} must be refused, got {result:?}",
+        );
+    }
+
+    let response = rpc
+        .z_list_unified_receivers(r2(Vec::new()))
+        .await
+        .expect("a Revision 2 address without expiry is listed");
+    assert_eq!(
+        *response.orchard(),
+        Some(String::from(
+            "u10c5q7qkhu6f0ktaz7jqu4sfsujg0gpsglzudmy982mku7t0uma52jmsaz8h24a3wa7p0jwtsjqt8shpg25cvyexzlsw3jtdz4v6w70lv"
+        ))
+    );
+    assert_eq!(
+        *response.p2pkh(),
+        Some(String::from("t1dMjwmwM2a6NtavQ6SiPP8i9ofx4cgfYYP"))
     );
 }
 

@@ -90,6 +90,8 @@ fn v7(
         v7_fields: Box::new(V7Fields {
             value_deltas,
             coinbase,
+            pq_inputs: Vec::new(),
+            pq_outputs: Vec::new(),
         }),
     }
 }
@@ -162,6 +164,25 @@ fn check_at_nu8(
     spent_outputs: &[transparent::Output],
 ) -> Result<(), TransactionError> {
     zip248_check(tx, NetworkUpgrade::Nu8, spent_outputs)
+}
+
+#[test]
+fn pq_entries_are_inactive() {
+    let (mut tx, _) = transfer(balanced_transfer_deltas());
+    let Transaction::V7 { v7_fields, .. } = &mut tx else {
+        unreachable!()
+    };
+    v7_fields.pq_outputs.push(transparent::PqOutput {
+        value: 1u64.try_into().unwrap(),
+        lock: transparent::PqLock {
+            parameters: transparent::PqParameters::Bonsai,
+            commitment: [0; 32],
+        },
+    });
+    assert_eq!(
+        zip248::check_bundles_and_deltas(&tx, NetworkUpgrade::Nu8),
+        Err(TransactionError::V7PqNotActive)
+    );
 }
 
 #[test]

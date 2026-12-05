@@ -28,7 +28,7 @@ pub struct ValueDeltas {
     /// The transparent bundle's delta: the value of the spent outputs minus the value of
     /// the created outputs.
     pub transparent: Amount<NegativeAllowed>,
-    /// The coinbase bundle's delta: the block subsidy less the lockbox deposit and the
+    /// The coinbase bundle's delta: the block subsidy less the lockbox deposits and the
     /// ZIP 235 fee contribution.
     pub coinbase: Amount<NegativeAllowed>,
     /// The fee bundle's delta (ZIP 2002): the negated fee of a non-coinbase transaction,
@@ -51,12 +51,14 @@ pub struct V7Fields {
 impl AttributedMemorySize for V7Fields {
     fn attributed_memory_size_bytes(&self) -> u64 {
         self.coinbase.as_ref().map_or(0, |coinbase| {
-            vec_capacity_bytes(&coinbase.coinbase_data).saturating_add(
-                coinbase
-                    .miner_poll
-                    .as_ref()
-                    .map_or(0, |poll| vec_capacity_bytes(&poll.signals)),
-            )
+            vec_capacity_bytes(&coinbase.lockbox_deposits)
+                .saturating_add(vec_capacity_bytes(&coinbase.coinbase_data))
+                .saturating_add(
+                    coinbase
+                        .miner_poll
+                        .as_ref()
+                        .map_or(0, |poll| vec_capacity_bytes(&poll.signals)),
+                )
         })
     }
 }
@@ -111,12 +113,51 @@ impl MinerPoll {
     }
 }
 
+/// An identifier from ZIP 248's Lockbox Identifier Registry.
+///
+/// Decoding accepts any identifier up to `MAX_COMPACT_SIZE`, as `zcash_primitives` does,
+/// so a parser needs no change when a lockbox is added.
+/// Block validation accepts only the deposits that the block's funding streams make.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(any(test, feature = "proptest-impl"), derive(Serialize))]
+pub struct LockboxId(u32);
+
+impl LockboxId {
+    /// The deferred development fund lockbox (`DEFERRED_POOL`, ZIP 2001).
+    pub const DEFERRED_POOL: Self = Self(0);
+
+    /// Returns the identifier for `id`, the value of a `lockboxId` field.
+    pub const fn new(id: u32) -> Self {
+        Self(id)
+    }
+
+    /// Returns the value of the identifier's `lockboxId` field.
+    pub const fn id(self) -> u32 {
+        self.0
+    }
+}
+
+/// One entry of a coinbase bundle's `mLockboxDeposits`: the part of the block subsidy
+/// that the block deposits into one lockbox.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(any(test, feature = "proptest-impl"), derive(Serialize))]
+pub struct LockboxDeposit {
+    /// The lockbox that receives the deposit.
+    pub lockbox_id: LockboxId,
+    /// The deposited value, which a coinbase bundle never holds as zero.
+    pub value: Amount<NonNegative>,
+}
+
 /// A violation of the coinbase bundle's encoding rules.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CoinbaseError {
     /// `blockHeight` is zero or above [`block::Height::MAX`].
     BlockHeightOutOfRange,
-    /// `lockboxValue` is greater than `blockSubsidy`.
+    /// The lockbox deposits are not in strictly ascending order of `lockboxId`.
+    UnorderedLockboxDeposits,
+    /// A lockbox deposit is zero. A zero deposit is encoded by omitting its entry.
+    ZeroLockboxDeposit,
+    /// The lockbox deposits total more than `blockSubsidy`.
     LockboxExceedsSubsidy,
     /// `coinbaseData` is longer than [`MAX_COINBASE_DATA_LEN`] bytes.
     CoinbaseDataTooLong,
@@ -131,7 +172,11 @@ impl CoinbaseError {
     pub fn message(self) -> &'static str {
         match self {
             Self::BlockHeightOutOfRange => "coinbase blockHeight is out of range",
-            Self::LockboxExceedsSubsidy => "coinbase lockboxValue exceeds its blockSubsidy",
+            Self::UnorderedLockboxDeposits => {
+                "coinbase lockbox deposits are not in strictly ascending order"
+            }
+            Self::ZeroLockboxDeposit => "a coinbase lockbox deposit is zero",
+            Self::LockboxExceedsSubsidy => "coinbase lockbox deposits exceed its blockSubsidy",
             Self::CoinbaseDataTooLong => "coinbaseData is longer than 94 bytes",
             Self::UnorderedMinerSignals => "miner signals are not in strictly ascending order",
             Self::EmptyMinerPoll => "a miner poll response needs at least one signal",
@@ -159,7 +204,7 @@ impl std::error::Error for CoinbaseError {}
 pub struct CoinbaseBundle {
     height: block::Height,
     block_subsidy: Amount<NonNegative>,
-    lockbox_value: Amount<NonNegative>,
+    lockbox_deposits: Vec<LockboxDeposit>,
     coinbase_data: Vec<u8>,
     miner_poll: Option<MinerPoll>,
 }
@@ -172,7 +217,7 @@ impl CoinbaseBundle {
     pub fn new(
         height: block::Height,
         block_subsidy: Amount<NonNegative>,
-        lockbox_value: Amount<NonNegative>,
+        lockbox_deposits: Vec<LockboxDeposit>,
         coinbase_data: Vec<u8>,
         miner_poll: Option<MinerPoll>,
     ) -> Result<Self, CoinbaseError> {
@@ -182,7 +227,21 @@ impl CoinbaseBundle {
         if height.0 == 0 || height > block::Height::MAX {
             return Err(CoinbaseError::BlockHeightOutOfRange);
         }
-        if lockbox_value > block_subsidy {
+        if lockbox_deposits
+            .windows(2)
+            .any(|pair| pair[1].lockbox_id <= pair[0].lockbox_id)
+        {
+            return Err(CoinbaseError::UnorderedLockboxDeposits);
+        }
+        if lockbox_deposits
+            .iter()
+            .any(|deposit| deposit.value.is_zero())
+        {
+            return Err(CoinbaseError::ZeroLockboxDeposit);
+        }
+        let total: Result<Amount<NonNegative>, _> =
+            lockbox_deposits.iter().map(|deposit| deposit.value).sum();
+        if !total.is_ok_and(|total| total <= block_subsidy) {
             return Err(CoinbaseError::LockboxExceedsSubsidy);
         }
         if coinbase_data.len() > MAX_COINBASE_DATA_LEN {
@@ -191,7 +250,7 @@ impl CoinbaseBundle {
         Ok(Self {
             height,
             block_subsidy,
-            lockbox_value,
+            lockbox_deposits,
             coinbase_data,
             miner_poll,
         })
@@ -207,9 +266,9 @@ impl CoinbaseBundle {
         self.block_subsidy
     }
 
-    /// Returns the part of the block subsidy deposited into the lockbox.
-    pub fn lockbox_value(&self) -> Amount<NonNegative> {
-        self.lockbox_value
+    /// Returns the deposits into each lockbox, in ascending order of `lockboxId`.
+    pub fn lockbox_deposits(&self) -> &[LockboxDeposit] {
+        &self.lockbox_deposits
     }
 
     /// Returns the data chosen by the miner.

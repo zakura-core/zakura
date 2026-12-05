@@ -9,7 +9,7 @@ use zakura_chain::{
         subsidy::{funding_stream_values, FundingStreamReceiver},
         testnet::{ConfiguredFundingStreamRecipient, ConfiguredFundingStreams, RegtestParameters},
     },
-    transaction::v7::{CoinbaseBundle, V7Fields, ValueDeltas},
+    transaction::v7::{CoinbaseBundle, LockboxDeposit, LockboxId, V7Fields, ValueDeltas},
 };
 
 use super::*;
@@ -66,7 +66,7 @@ fn expected(network: &Network) -> Expected {
 struct CoinbaseFields {
     height: Height,
     subsidy: Amount<NonNegative>,
-    lockbox: Amount<NonNegative>,
+    deposits: Vec<LockboxDeposit>,
     coinbase_delta: i64,
     fee_delta: i64,
 }
@@ -78,7 +78,10 @@ fn coinbase(network: &Network, fees: i64, edit: impl FnOnce(&mut CoinbaseFields)
     let mut fields = CoinbaseFields {
         height: HEIGHT,
         subsidy,
-        lockbox,
+        deposits: vec![LockboxDeposit {
+            lockbox_id: LockboxId::DEFERRED_POOL,
+            value: lockbox,
+        }],
         coinbase_delta: i64::from(subsidy) - i64::from(lockbox) - nsm_fee_contribution(fees),
         fee_delta: fees,
     };
@@ -114,7 +117,7 @@ fn v7_coinbase(fields: &CoinbaseFields) -> Transaction {
                 CoinbaseBundle::new(
                     fields.height,
                     fields.subsidy,
-                    fields.lockbox,
+                    fields.deposits.clone(),
                     b"miner".to_vec(),
                     None,
                 )
@@ -182,7 +185,7 @@ fn v7_coinbase_fields_must_match_the_block() {
     let _init_guard = zakura_test::init();
     let network = network();
 
-    let cases: [(fn(&mut CoinbaseFields), SubsidyError); 5] = [
+    let cases: [(fn(&mut CoinbaseFields), SubsidyError); 8] = [
         (
             |f| f.height = Height(8),
             SubsidyError::V7CoinbaseHeightMismatch,
@@ -192,7 +195,36 @@ fn v7_coinbase_fields_must_match_the_block() {
             SubsidyError::V7CoinbaseSubsidyMismatch,
         ),
         (
-            |f| f.lockbox = (f.lockbox - Amount::<NonNegative>::try_from(1).unwrap()).unwrap(),
+            |f| {
+                f.deposits[0].value =
+                    (f.deposits[0].value - Amount::<NonNegative>::try_from(1).unwrap()).unwrap()
+            },
+            SubsidyError::V7CoinbaseLockboxMismatch,
+        ),
+        // A deposit that the funding streams make, left out.
+        (
+            |f| f.deposits.clear(),
+            SubsidyError::V7CoinbaseLockboxMismatch,
+        ),
+        // A deposit into FDLDF_POOL (lockbox 1). The registry assigns it, so the
+        // transaction rule check accepts it, but no funding stream here deposits into it.
+        (
+            |f| {
+                f.deposits.push(LockboxDeposit {
+                    lockbox_id: LockboxId::new(1),
+                    value: Amount::try_from(1).unwrap(),
+                })
+            },
+            SubsidyError::V7CoinbaseLockboxMismatch,
+        ),
+        // A deposit into a lockbox that the registry does not assign.
+        (
+            |f| {
+                f.deposits.push(LockboxDeposit {
+                    lockbox_id: LockboxId::new(2),
+                    value: Amount::try_from(1).unwrap(),
+                })
+            },
             SubsidyError::V7CoinbaseLockboxMismatch,
         ),
         // A miner that keeps the ZIP 235 fee contribution through its coinbase delta.
@@ -372,7 +404,7 @@ fn mixed_block(network: &Network, coinbase_fee_delta: i64) -> Block {
     let coinbase = v7_coinbase(&CoinbaseFields {
         height: MIXED_HEIGHT,
         subsidy,
-        lockbox: Amount::zero(),
+        deposits: Vec::new(),
         coinbase_delta: i64::from(subsidy) - nsm_fee_contribution(fees),
         fee_delta: coinbase_fee_delta,
     });

@@ -1125,12 +1125,8 @@ fn sapling_signatures_verify_only_against_their_per_signature_digests() {
     use sapling_crypto::value::CommitmentSum;
 
     let _init_guard = zakura_test::init();
-    let sighasher = SigHasher::new(
-        &SAPLING_SPENDING,
-        NetworkUpgrade::Nu8,
-        Arc::new(Vec::new()),
-    )
-    .expect("the transaction converts");
+    let sighasher = SigHasher::new(&SAPLING_SPENDING, NetworkUpgrade::Nu8, Arc::new(Vec::new()))
+        .expect("the transaction converts");
     let bundle = sighasher
         .sapling_bundle()
         .expect("the transaction has a Sapling bundle");

@@ -242,7 +242,7 @@
     {
       "name": "orchard_and_pq",
       "network": "main",
-      "address": "tu14t3w42hl454j2y466gppk4hfaptwtdpz4jlva5m43fez2ufqs420erghqv54g09d5sx6qzgamp0zjx85yjmx6t0qzdwcv0cxuu0zslq4gc266ew85uka3elqvpukw70j6w25cely064wxru64zdrlux2zlf5pd",
+      "address": "tu1l42tgvh82wde2rkm3apzs7d9dn0wrxg8kuuv53r785crl0jmmcfpll07mc9dtdfjgmd56c04gqtvx66mx4wndmkkaj96qty7zmklk4mzxggu57kpekyv2zthjux2kc2hepr6vcp8k8nxxqa2fd7a892f0p6jpx",
       "ua_valid": true,
       "lookup_eligible": false,
       "note": "A mixed `tu` payment address with Bonsai and an Orchard-protocol receiver is valid but names more than a key."
@@ -266,7 +266,7 @@
     {
       "name": "orchard_and_pq",
       "network": "test",
-      "address": "tutest16l9ryd8puznfha90s8mn5zylr7rs2rwcuwu9dtjmnyfj28tsqcg2k29gqrxcm8x9pc9ea8pet0cy5v4jxke3pjf4eud7zxaech7wxw9k52rnxe8hexgh7l590vw77tm737pusmmwdmasehdpat0w6sxymyu4aa",
+      "address": "tutest1qfxdq33n58tzpvtd3tv0l4krhjv2kc96lztlavsh4ka4cx56fwhzrwccsgpw327zk889d6ukxzkcrlassq85jjg8msdcleggcy3e86huf4p4lmzgs7322zwe8em8lnspcgey9j9thhhy2qdp4ulja82eu2e2wd",
       "ua_valid": true,
       "lookup_eligible": false,
       "note": "A mixed `tu` payment address with Bonsai and an Orchard-protocol receiver is valid but names more than a key."
@@ -290,7 +290,7 @@
     {
       "name": "orchard_and_pq",
       "network": "regtest",
-      "address": "turegtest1r6n4gvv03aqq4v057js6zcrhz3a5zwuywz60ack6fyp4v0w2a86lfh3q4p2hn2cq6xxl8nwy9h3fr27dqd08f3zv0ucv5pp55fng286erv3k4jc8hvjxnefl6hnufesk7e0pkphf394dhm0tgv69zvycp9ph4g",
+      "address": "turegtest1yawl2rpw6t7nj3rylj8lcxexcwe44nj7s4q7kwcdcwrd48048agq4mh3r03u59ek3eddee9vg8hnka2qar970whgrqrfmcwjy7a0ypwdwryhx3d6ltuu9hwyv3sjrg9yy8h24tgkdk5nj7kfnuu56nzsf5ma6s",
       "ua_valid": true,
       "lookup_eligible": false,
       "note": "A mixed `tu` payment address with Bonsai and an Orchard-protocol receiver is valid but names more than a key."
@@ -314,7 +314,7 @@
     {
       "name": "p2pkh_orchard_and_pq",
       "network": "main",
-      "address": "tu13m0yu4lqalq00wpz4hmreuhfcytq64xtuphdqpurrfaaf2rxnyvymmgr222yfckqfejrmngtdljuue9ytj6yaheufcfjnf8h99se5ga56vcmms4wvf5nwwp8ve65ezs9znsjmk04pdm0mq0fmc5fq9df74e39z84y35j46anxe4vkk6wgaevpmmutm7qj8jypa",
+      "address": "tu17cuhcxd29mna5ucxv9z5kfdtvw2ylka32398qpr0cz6quzu3n7dmxp5ctnf68h8q67trpq6pyzuuzsvm63vcd4p97280trn0sxq3eak0m07me8fgdxgqrzthp6yc6azs5sn9qq8aq5g3xfdjjzcx8qkd4gwpt3tj9wr4ty4kex7m8pmmcl2u0hwxhgcslqup9g",
       "ua_valid": false,
       "lookup_eligible": false,
       "note": "P2PKH alongside Orchard and Bonsai is invalid; catches adjacency-only validators."
@@ -322,7 +322,7 @@
     {
       "name": "orchard_pq_and_unknown_receiver",
       "network": "main",
-      "address": "tu1wez4h9xkf6as7s2sn98pp579swpmyhacqswxcmgx04803zhh2qnvddneapmn9749mtrjl66lf0yznnf4ge7xynw54u47xkuhlf895ykhkt4svepf9padweau6lzqsrrun6gc4k3lhp6ejuwcsqgmd7xttux8szgqh5tfy9xgkkem8xyju2w4el75dnzleyq8832xc5mfpqpulas4s9st9",
+      "address": "tu1swrjnfhrlddlykrkng6w4w53z53zsw3ufms5us9g28xy4yahqsal9y3aqzn5y39nkxjrr4ysguv9ts52pckqe39mef6mzze0kasgjdwyn4udczgq9jswj4708ch0vq2apz9g50vltzecvhqe4mkjd8288wmz7txhj9x5uswhgum8l58n9s6ru4h3dzs3x4dzt9v3hrd9ya69shghsrs55",
       "ua_valid": false,
       "lookup_eligible": false,
       "note": "Orchard plus Bonsai plus an unknown receiver is invalid; catches validators that stop after finding an allowed pair."
@@ -330,7 +330,7 @@
     {
       "name": "orchard_and_pq_with_metadata",
       "network": "main",
-      "address": "tu105xm3vhfaf96u8n6zwg75pthydg0rr4hzledqasceu70dm9vlz8c4q2da390wtdfq4dm07gvrxhten5ghxnja7w2h87axlx6fa8mww49ty4efhs55a43kzatgkhflekmruaemcxszvumgvshhn04j4v8et7l7myegmf8raq860jw9w",
+      "address": "tu1gmmty87hzq9xgg4fra0q84c8uqa67uxatsk20c2w29qwujsrutgcx5ve575yn655te2c46c3434wk59ta4n30etrygcz7qzmmkkquzm5cjfmpv7wfw7ze0458u7yk3e8mgdjklh986psgh265f4u0fr6cm3qq0905grdzs3pz69hes",
       "ua_valid": true,
       "lookup_eligible": false,
       "note": "Permitted metadata items do not count as forbidden companion receivers alongside Bonsai + Orchard."
@@ -338,7 +338,7 @@
     {
       "name": "orchard_and_unknown_receiver",
       "network": "main",
-      "address": "zu1e3a75q6c5uz75lq5vm0z2vxwc8jadmsm07xfhm7pcss4neyqg7leg5hxpewrr06j9hln6agww9jrk00c85fh2jesu6q5vthgkc880grx0k2w467s90sqam0v3fdnwuthvq8zgurrm8xlgmuxl64awm5w2cf0y5",
+      "address": "zu1ha0j2yjxnpdnx2ugar2y9yx58kgmd4xmckjkz5pe9r0agp8xqfcnu0pe6frzc2whz8tranuq0626v32n2vhs53pdt7znyt6ysa929mtq9lj3s04placm3m0np6936pshvpllvt4az6kzux3j2hen9akwgqlm0n",
       "ua_valid": true,
       "lookup_eligible": false,
       "note": "A valid non-Bonsai address with an unknown receiver remains valid for forward compatibility."
@@ -362,7 +362,7 @@
     {
       "name": "orchard_and_pq_revision_0",
       "network": "main",
-      "address": "u1ave7xm3nt03sg3adefzmtlfhaq6376s69ldaxu078w4dclamqx065vxmcarnvnj243qdwsf5nnr7kxl65khad44ug5kr5cfm64wg8wvfvrxmsdk0h2dpm7u9l9kuja4z4z8u0qdj0fqsz2p7kn6vqessj5jwqu",
+      "address": "u1t4q4e0uf8xx6h2uttp7g5790vuz0jc5castmg0mva29hrq4ztsv08mruf88wqkdf9mk3q0p579hwcn86fjn5nhl50vvg705mx48rddyuryy6zhuqkagwn4er4g79npazzvg4yz2uee2765f6qmg9du2ufx20zd",
       "ua_valid": true,
       "lookup_eligible": false,
       "note": "A Revision 0 payment address with a PQ receiver. Lookups take only `tu`. Whether Revision 0 may carry 0x04 at all is open with the ZIP Editors."
@@ -474,7 +474,7 @@
     {
       "name": "orchard_and_pq_in_zu",
       "network": "main",
-      "address": "zu1alu9tzh8lsmf2a2pdflv56ay37w5k77786c9mm5xxa2q0ppkvehcua5s69wve30jdnawht68um0sr6tyfse9zn3ea766jfrl0pnvafyr8x67sp9eec6063e6q0k3wmvthf6kevr6hy2wlt96m257rzfn5muyp5",
+      "address": "zu1zfgdpkhvfy2pgaux9artq56x3lag73rrjhqm8kynf5kx9dfeukp73t4cl3klc7prdvvewj9t7xr3k39k7qfhe3astc3n2vx05qedffdjng0tmyljm9muhm3ls2uwfcnzenx2zckmkr5npqe8m4n4xydq6syp3f",
       "ua_valid": false,
       "lookup_eligible": false,
       "note": "0x04 is transparent, so it is barred from `zu` beside a shielded receiver too."

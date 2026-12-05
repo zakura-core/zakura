@@ -448,6 +448,9 @@ fn peer_action(error: &TransactionError) -> PeerAction {
         // cooldown because an honest peer can still be before activation.
         DisabledAddToSproutPool => Cooldown,
 
+        // The creating transaction commits to the coin kind at each outpoint.
+        LegacyInputSpendsPqCoin { .. } | PqInputSpendsLegacyCoin { .. } => Ban,
+
         // These failures already received no mempool penalty. Preserve that
         // policy when peers disagree about the tip or network upgrade.
         WrongConsensusBranchId | UnsupportedByNetworkUpgrade(..) | ExpiredTransaction { .. } => {

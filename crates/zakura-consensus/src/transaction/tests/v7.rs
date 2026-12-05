@@ -155,8 +155,8 @@ fn zip248_check(
     network_upgrade: NetworkUpgrade,
     spent_outputs: &[transparent::Output],
 ) -> Result<(), TransactionError> {
-    zip248::check_bundles_and_deltas(tx, network_upgrade)?;
-    zip248::check_spent_outputs(tx, spent_outputs)
+    zip248::check_bundles_and_deltas(tx, network_upgrade, false)?;
+    zip248::check_spent_outputs(tx, spent_outputs, &[])
 }
 
 fn check_at_nu8(
@@ -164,25 +164,6 @@ fn check_at_nu8(
     spent_outputs: &[transparent::Output],
 ) -> Result<(), TransactionError> {
     zip248_check(tx, NetworkUpgrade::Nu8, spent_outputs)
-}
-
-#[test]
-fn pq_entries_are_inactive() {
-    let (mut tx, _) = transfer(balanced_transfer_deltas());
-    let Transaction::V7 { v7_fields, .. } = &mut tx else {
-        unreachable!()
-    };
-    v7_fields.pq_outputs.push(transparent::PqOutput {
-        value: 1u64.try_into().unwrap(),
-        lock: transparent::PqLock {
-            parameters: transparent::PqParameters::Bonsai,
-            commitment: [0; 32],
-        },
-    });
-    assert_eq!(
-        zip248::check_bundles_and_deltas(&tx, NetworkUpgrade::Nu8),
-        Err(TransactionError::V7PqNotActive)
-    );
 }
 
 #[test]
@@ -296,7 +277,7 @@ fn nsm_delta_is_rejected_before_the_rule_check() {
             ..balanced_transfer_deltas()
         });
         assert_eq!(
-            zip248::check_bundles_and_deltas(&tx, NetworkUpgrade::Nu8),
+            zip248::check_bundles_and_deltas(&tx, NetworkUpgrade::Nu8, false),
             Err(TransactionError::V7BundleNotActive(BundleKind::Nsm)),
             "{nsm}"
         );
@@ -423,7 +404,7 @@ fn rules_checked_twice_keep_their_errors() {
 
     let (null_prevout, _) = spends_the_null_prevout();
     assert_eq!(
-        zip248::check_bundles_and_deltas(&null_prevout, NetworkUpgrade::Nu8),
+        zip248::check_bundles_and_deltas(&null_prevout, NetworkUpgrade::Nu8, false),
         Err(TransactionError::NonCoinbaseHasNullPrevout)
     );
 
@@ -437,7 +418,7 @@ fn rules_checked_twice_keep_their_errors() {
     };
     ironwood.flags = zakura_chain::orchard::Flags::empty();
     assert_eq!(
-        zip248::check_bundles_and_deltas(&no_flags, NetworkUpgrade::Nu8),
+        zip248::check_bundles_and_deltas(&no_flags, NetworkUpgrade::Nu8, false),
         Err(TransactionError::NotEnoughFlags)
     );
 
@@ -468,7 +449,7 @@ fn rules_checked_twice_keep_their_errors() {
         .expect("the fixture has an Orchard bundle")
         .flags = zakura_chain::orchard::Flags::ENABLE_OUTPUTS;
     assert_eq!(
-        zip248::check_bundles_and_deltas(&orchard_coinbase, NetworkUpgrade::Nu8),
+        zip248::check_bundles_and_deltas(&orchard_coinbase, NetworkUpgrade::Nu8, false),
         Err(TransactionError::CoinbaseHasOrchardShieldedData)
     );
 }
@@ -496,7 +477,7 @@ fn ironwood_rk_that_is_not_a_point_is_invalid() {
         .action
         .rk = [0xff; 32].into();
 
-    let error = zip248::check_bundles_and_deltas(&tx, NetworkUpgrade::Nu8)
+    let error = zip248::check_bundles_and_deltas(&tx, NetworkUpgrade::Nu8, false)
         .expect_err("zcash_primitives rejects the rk");
     assert!(
         matches!(error, TransactionError::V7RuleViolated(_)),
@@ -1004,7 +985,7 @@ fn build(
 }
 
 /// A Sapling prover that makes all-zero proofs, for tests that check only signatures.
-struct ZeroSaplingProofs;
+pub(super) struct ZeroSaplingProofs;
 
 /// The size of a Groth16 proof: two G1 points and one G2 point, compressed.
 const GROTH_PROOF_SIZE: usize = 48 + 96 + 48;

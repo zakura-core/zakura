@@ -2188,7 +2188,7 @@ impl Transaction {
     /// [`zcash_primitives::transaction::Transaction`], without computing its transaction ID.
     ///
     /// Checks `nu` as [`Self::to_librustzcash`] does.
-    pub(crate) fn to_librustzcash_data(
+    pub fn to_librustzcash_data(
         &self,
         nu: NetworkUpgrade,
     ) -> Result<

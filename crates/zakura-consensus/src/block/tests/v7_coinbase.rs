@@ -355,6 +355,12 @@ const MIXED_HEIGHT: Height = Height(2);
 /// A Regtest network that activates NU6.3 at height 1 and NU7 and NU8 at
 /// [`MIXED_HEIGHT`], without funding streams, and with ZIP 234 reissuance far away.
 fn mixed_network() -> Network {
+    mixed_network_with_pq(None)
+}
+
+/// [`mixed_network`], with post-quantum (PQ) transparent entries active from
+/// `pq_activation_height`.
+fn mixed_network_with_pq(pq_activation_height: Option<Height>) -> Network {
     Network::new_regtest(RegtestParameters {
         activation_heights: ConfiguredActivationHeights {
             nu6_3: Some(1),
@@ -363,6 +369,7 @@ fn mixed_network() -> Network {
             ..Default::default()
         },
         test_nsm_reissuance_height: Some(Height(1_000)),
+        pq_activation_height,
         ..Default::default()
     })
 }
@@ -565,6 +572,96 @@ async fn v7_null_prevout_fails_the_block_quick_checks() {
             Err(VerifyBlockError::Block {
                 source: BlockError::Transaction(TransactionError::NonCoinbaseHasNullPrevout),
             })
+        ),
+        "{result:?}"
+    );
+}
+
+fn one_zatoshi() -> Amount<NonNegative> {
+    Amount::try_from(1).expect("valid")
+}
+
+/// A Bonsai post-quantum (PQ) output worth one zatoshi.
+fn one_zatoshi_pq_output() -> transparent::PqOutput {
+    transparent::PqOutput {
+        value: one_zatoshi(),
+        lock: transparent::PqLock {
+            parameters: transparent::PqParameters::Bonsai,
+            commitment: [1; transparent::PQ_COMMITMENT_BYTES],
+        },
+    }
+}
+
+/// The miner fee rule counts a coinbase transaction's post-quantum (PQ) outputs once, as
+/// transparent outputs: moving a zatoshi from the legacy output to a PQ output keeps the
+/// coinbase balanced, and adding a PQ output on top of the full legacy payout overpays.
+/// Both keep the deltas, so only the total output value differs.
+#[test]
+fn miner_fees_count_a_coinbase_pq_output_once() {
+    let _init_guard = zakura_test::init();
+    let network = network();
+    let with_pq_output = |legacy_payout_cut: Amount<NonNegative>| {
+        let mut coinbase = coinbase(&network, FEES, |_| {});
+        let Transaction::V7 {
+            outputs, v7_fields, ..
+        } = &mut coinbase
+        else {
+            unreachable!("the fixture is a v7 transaction");
+        };
+        outputs[0].value =
+            (outputs[0].value - legacy_payout_cut).expect("the coinbase pays the subsidy");
+        v7_fields.pq_outputs.push(one_zatoshi_pq_output());
+        coinbase
+    };
+
+    assert_eq!(
+        miner_fees_are_valid(&network, FEES, &with_pq_output(one_zatoshi())),
+        Ok(())
+    );
+    assert_eq!(
+        miner_fees_are_valid(&network, FEES, &with_pq_output(Amount::zero())),
+        subsidy_error(SubsidyError::InvalidMinerFees)
+    );
+}
+
+/// A v7 coinbase transaction may pay post-quantum (PQ) outputs once they are active, and
+/// they count towards its total output value like legacy outputs. The coinbase moves one
+/// zatoshi from its legacy output to a PQ output, and keeps its deltas.
+#[tokio::test]
+async fn v7_coinbase_can_pay_a_pq_output_once_active() {
+    let _init_guard = zakura_test::init();
+    let pay_one_zatoshi_to_a_pq_output = |network: &Network| {
+        let mut block = mixed_block(network, 6_000);
+        let Transaction::V7 {
+            outputs, v7_fields, ..
+        } = Arc::make_mut(&mut block.transactions[0])
+        else {
+            unreachable!("the mixed block starts with its v7 coinbase transaction");
+        };
+        outputs[0].value =
+            (outputs[0].value - one_zatoshi()).expect("the coinbase pays the subsidy");
+        v7_fields.pq_outputs.push(one_zatoshi_pq_output());
+        Arc::make_mut(&mut block.header).merkle_root = block.transactions.iter().collect();
+        block
+    };
+
+    let network = mixed_network_with_pq(Some(MIXED_HEIGHT));
+    let block = pay_one_zatoshi_to_a_pq_output(&network);
+    assert_eq!(
+        check_proposal(&network, block.clone())
+            .await
+            .map_err(|error| error.to_string()),
+        Ok(block.hash())
+    );
+
+    let network = mixed_network_with_pq(MIXED_HEIGHT.next().ok());
+    let result = check_proposal(&network, pay_one_zatoshi_to_a_pq_output(&network)).await;
+    assert!(
+        matches!(
+            result,
+            Err(VerifyBlockError::Transaction(
+                TransactionError::V7PqNotActive
+            ))
         ),
         "{result:?}"
     );

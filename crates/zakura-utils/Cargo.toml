@@ -66,10 +66,8 @@ pqnet-smoke = [
     "dep:zakura-node-services",
     "dep:zcash_protocol",
     "dep:zcash_transparent",
-    "zakura-chain/pq",
     "zakura-chain/nu7-1-placeholder",
     "zakura-node-services/rpc-client",
-    "zcash_transparent/pq"
 ]
 
 # Preserve published feature names after removing the obsolete developer tools.

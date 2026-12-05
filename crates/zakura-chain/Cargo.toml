@@ -33,9 +33,6 @@ async-error = [
 # Experimental internal miner support
 internal-miner = ["equihash/solver"]
 
-# Decode post-quantum (PQ) inputs and outputs in the v7 transparent bundle. Without it, a
-# transaction that has any does not parse.
-pq = ["zcash_transparent/pq", "zcash_primitives/pq"]
 
 # Give NU7.1 its placeholder consensus branch ID (0xfffffffe), so a release build can
 # validate NU7.1 blocks and v7 transactions on a private chain such as pqnet. Never enable

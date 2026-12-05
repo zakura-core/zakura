@@ -53,14 +53,11 @@ pub struct V7Fields {
     /// The post-quantum (PQ) inputs of the transparent bundle, in encoding order. They
     /// follow the legacy inputs and outputs in the bundle's effecting data, and their
     /// scripts follow the legacy scripts in its authorizing data.
-    ///
-    /// Only a build with the `pq` feature decodes a transaction that has any.
     pub pq_inputs: Vec<transparent::PqInput>,
     /// The post-quantum (PQ) outputs of the transparent bundle, in encoding order.
     ///
     /// PQ coins share the transparent UTXO set: PQ output `j` of a transaction with `n`
-    /// legacy transparent outputs has the output index `n + j`. Only a build with the
-    /// `pq` feature decodes a transaction that has any.
+    /// legacy transparent outputs has the output index `n + j`.
     pub pq_outputs: Vec<transparent::PqOutput>,
 }
 

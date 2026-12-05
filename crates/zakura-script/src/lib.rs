@@ -32,13 +32,11 @@ use zcash_script::{
 /// Whether v7 post-quantum (PQ) inputs and outputs are active at this height.
 ///
 /// This reads the network's configuration and the block height being validated, never the
-/// transaction's own bytes. Only Regtest can configure an activation height, and a binary
-/// built without the `pq` feature always says no.
+/// transaction's own bytes. Only Regtest can configure an activation height.
 pub fn pq_active(network: &Network, height: Height) -> bool {
-    cfg!(feature = "pq")
-        && network
-            .pq_activation_height()
-            .is_some_and(|activation| height >= activation)
+    network
+        .pq_activation_height()
+        .is_some_and(|activation| height >= activation)
 }
 
 /// Errors from transaction preparation and script verification.
@@ -133,13 +131,11 @@ pub struct CachedFfiTransaction<T = Arc<zakura_chain::transaction::Transaction>>
 
     /// What verifying the PQ inputs needs, or `None` for a transaction without PQ inputs,
     /// or one prepared without a network.
-    #[cfg(feature = "pq")]
     pq: Option<PqVerification>,
 }
 
 /// What verifying the post-quantum (PQ) inputs of one transaction needs, computed once
 /// and shared by every PQ input's check.
-#[cfg(feature = "pq")]
 struct PqVerification {
     /// The network whose PQ signing context a spend must have been signed under: a PQ
     /// signature is made for one network and does not verify on another.
@@ -158,7 +154,6 @@ struct PqVerification {
     >,
 }
 
-#[cfg(feature = "pq")]
 impl fmt::Debug for PqVerification {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PqVerification")
@@ -168,7 +163,6 @@ impl fmt::Debug for PqVerification {
     }
 }
 
-#[cfg(feature = "pq")]
 impl PqVerification {
     fn new(
         transaction: &zakura_chain::transaction::Transaction,
@@ -231,7 +225,6 @@ impl<T: Deref<Target = zakura_chain::transaction::Transaction>> CachedFfiTransac
             all_previous_outputs,
             Arc::new(Vec::new()),
             nu,
-            #[cfg(feature = "pq")]
             None,
         )
     }
@@ -259,7 +252,6 @@ impl<T: Deref<Target = zakura_chain::transaction::Transaction>> CachedFfiTransac
             return Err(Error::PqIndex);
         }
         let nu = NetworkUpgrade::current(network, height);
-        #[cfg(feature = "pq")]
         let pq = if transaction.pq_inputs().is_empty() {
             None
         } else {
@@ -276,7 +268,6 @@ impl<T: Deref<Target = zakura_chain::transaction::Transaction>> CachedFfiTransac
             all_previous_outputs,
             pq_previous_outputs,
             nu,
-            #[cfg(feature = "pq")]
             pq,
         )
     }
@@ -286,7 +277,7 @@ impl<T: Deref<Target = zakura_chain::transaction::Transaction>> CachedFfiTransac
         all_previous_outputs: Arc<Vec<transparent::Output>>,
         pq_previous_outputs: Arc<Vec<transparent::PqOutput>>,
         nu: NetworkUpgrade,
-        #[cfg(feature = "pq")] pq: Option<PqVerification>,
+        pq: Option<PqVerification>,
     ) -> Result<Self, Error> {
         let sighasher = transaction.sighasher(nu, all_previous_outputs.clone())?;
         Ok(Self {
@@ -294,7 +285,6 @@ impl<T: Deref<Target = zakura_chain::transaction::Transaction>> CachedFfiTransac
             all_previous_outputs,
             sighasher,
             pq_previous_outputs,
-            #[cfg(feature = "pq")]
             pq,
         })
     }
@@ -311,26 +301,18 @@ impl<T: Deref<Target = zakura_chain::transaction::Transaction>> CachedFfiTransac
     /// input reveals the script its coin commits to, and that script succeeds against
     /// the v7 PQ signature digest.
     pub fn is_valid_pq(&self, pq_input_index: usize) -> Result<(), Error> {
-        #[cfg(feature = "pq")]
-        {
-            use zcash_primitives::transaction::pq::PqInputError;
+        use zcash_primitives::transaction::pq::PqInputError;
 
-            let error = |error: &PqInputError| match error {
-                PqInputError::MissingInput | PqInputError::PreviousOutputCount => Error::PqIndex,
-                error => Error::Pq(error.to_string()),
-            };
-            let pq = self.pq.as_ref().ok_or(Error::PqIndex)?;
-            pq.prepared
-                .as_ref()
-                .map_err(error)?
-                .verify(&pq.data, pq.network, pq_input_index)
-                .map_err(|e| error(&e))
-        }
-        #[cfg(not(feature = "pq"))]
-        {
-            let _ = pq_input_index;
-            Err(Error::PqIndex)
-        }
+        let error = |error: &PqInputError| match error {
+            PqInputError::MissingInput | PqInputError::PreviousOutputCount => Error::PqIndex,
+            error => Error::Pq(error.to_string()),
+        };
+        let pq = self.pq.as_ref().ok_or(Error::PqIndex)?;
+        pq.prepared
+            .as_ref()
+            .map_err(error)?
+            .verify(&pq.data, pq.network, pq_input_index)
+            .map_err(|e| error(&e))
     }
 
     /// Returns the transparent inputs for this transaction.
@@ -492,20 +474,12 @@ impl<T: Deref<Target = zakura_chain::transaction::Transaction>> CachedFfiTransac
 /// and an input that does not reveal its committed script counts as nothing here and
 /// fails verification.
 pub fn pq_input_sigop_count(input: &transparent::PqInput, output: &transparent::PqOutput) -> u32 {
-    #[cfg(feature = "pq")]
-    {
-        zcash_transparent::pq::output::PqOutput::new(
-            output.lock.parameters.into(),
-            output.lock.commitment,
-        )
-        .authenticate_spend(input.unlock_script.as_raw_bytes())
-        .map_or(0, |spend| spend.sig_op_count())
-    }
-    #[cfg(not(feature = "pq"))]
-    {
-        let _ = (input, output);
-        0
-    }
+    zcash_transparent::pq::output::PqOutput::new(
+        output.lock.parameters.into(),
+        output.lock.commitment,
+    )
+    .authenticate_spend(input.unlock_script.as_raw_bytes())
+    .map_or(0, |spend| spend.sig_op_count())
 }
 
 /// Trait for counting the number of transparent signature operations in the transparent inputs and

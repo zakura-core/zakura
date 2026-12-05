@@ -32,7 +32,7 @@ pub const PQ_LOOKUP_KEY_BYTES: usize = 1 + 1 + PQ_COMMITMENT_BYTES;
 /// A defined `(format, scheme)` pair of a PQ output.
 ///
 /// Each variant matches a parameter set of `zcash_transparent::pq::ParameterSet`, and a
-/// build with the `pq` feature checks that the two lists stay the same. A pair that no
+/// test checks that the two lists stay the same. A pair that no
 /// variant names does not decode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(
@@ -69,7 +69,6 @@ impl PqParameters {
     }
 }
 
-#[cfg(feature = "pq")]
 impl From<zcash_transparent::pq::ParameterSet> for PqParameters {
     fn from(parameters: zcash_transparent::pq::ParameterSet) -> Self {
         // Exhaustive, so a parameter set added to the library fails to build here until
@@ -80,7 +79,6 @@ impl From<zcash_transparent::pq::ParameterSet> for PqParameters {
     }
 }
 
-#[cfg(feature = "pq")]
 impl From<PqParameters> for zcash_transparent::pq::ParameterSet {
     fn from(parameters: PqParameters) -> Self {
         match parameters {
@@ -173,7 +171,7 @@ pub struct PqInput {
     pub unlock_script: Script,
 }
 
-#[cfg(all(test, feature = "pq"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -192,6 +190,8 @@ mod tests {
     }
 
     #[test]
+    // One parameter set today; the loop is where the next one goes.
+    #[allow(clippy::single_element_loop)]
     fn parameters_match_the_library() {
         use zcash_transparent::pq::ParameterSet;
         for parameters in [PqParameters::Bonsai] {

@@ -16,15 +16,12 @@ categories = ["cryptography::cryptocurrencies"]
 
 [features]
 default = []
-# Post-quantum transparent output validation, off unless a chain configures an
-# activation height for it.
-pq = ["dep:zcash_transparent", "dep:zcash_protocol", "zcash_transparent/pq", "zcash_primitives/pq", "zakura-chain/pq"]
 
 [dependencies]
 zcash_script = { workspace = true }
 zcash_primitives = { workspace = true }
-zcash_transparent = { workspace = true, optional = true }
-zcash_protocol = { workspace = true, optional = true }
+zcash_transparent = { workspace = true }
+zcash_protocol = { workspace = true }
 zakura-chain = { path = "../zakura-chain", version = "17.0.0" }
 
 thiserror = { workspace = true }

@@ -557,11 +557,11 @@ fn a_transparent_delta_needs_a_legacy_or_pq_input_or_output() {
 #[test]
 fn a_threshold_pq_spend_counts_one_check_per_key() {
     let other = SigningKey::from_seed(crypto::KeyMode::Regular, &[8; crypto::SEED_BYTES]);
-    // `<K1> CHECKBONSAISIG <K2> CHECKBONSAISIGADD 2 NUMEQUAL`: a 2-of-2.
+    // `<K1> CHECKPQSIG <K2> CHECKPQSIGADD 2 NUMEQUAL`: a 2-of-2.
     let mut body = push(&KEY.public_key());
-    body.push(zcash_script::pq::OP_CHECKBONSAISIG);
+    body.push(zcash_script::pq::OP_CHECKPQSIG);
     body.extend(push(&other.public_key()));
-    body.push(zcash_script::pq::OP_CHECKBONSAISIGADD);
+    body.push(zcash_script::pq::OP_CHECKPQSIGADD);
     body.extend([0x52, 0x9c]);
     let body = Code(body);
     let coin = PqOutput {

@@ -37,9 +37,6 @@ indexer = ["indexer-rpc", "zakura-state/indexer"]
 # Experimental internal miner support
 internal-miner = []
 
-# Post-quantum (PQ) addresses in `getaddressutxos`, `getaddresstxids` and `getaddressbalance`
-pq = []
-
 # Test-only features
 
 # Exposes `server::fuzz`, the entry points of the fuzz targets in `qa/fuzz/rpc`

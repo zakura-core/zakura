@@ -115,15 +115,6 @@ jobs:
               ;;
           esac
 
-          # Temporary, while the root `[patch.crates-io]` takes Common from git:
-          # cargo-semver-checks resolves dependencies without that patch, so a
-          # crate that uses Common API not yet on crates.io fails to build. The
-          # checks resume once a Common release replaces the git pin.
-          if grep -Eq '^zakura-[a-z0-9-]+ = \{ git = "https://github\.com/zakura-core/common\.git"' Cargo.toml; then
-            echo "::notice::Common is patched from git, so semver checks are skipped until a Common release replaces the pin."
-            packages=""
-          fi
-
           packages_json="$(
             printf '%s\n' "$packages" \
               | jq --raw-input --slurp --compact-output \

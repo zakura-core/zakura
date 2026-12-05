@@ -15,7 +15,7 @@ use std::{collections::HashSet, sync::Arc};
 
 use zakura_chain::{
     amount::{Amount, NegativeAllowed, NonNegative},
-    block::Height,
+    block::{self, Height},
     transparent,
 };
 
@@ -23,7 +23,10 @@ use crate::{
     service::{
         finalized_state::ZakuraDb,
         non_finalized_state::Chain,
-        read::{address::balance::apply_balance_change, FINALIZED_STATE_QUERY_RETRIES},
+        read::{
+            address::balance::apply_balance_change, chain_extending_finalized_tip,
+            FINALIZED_STATE_QUERY_RETRIES,
+        },
     },
     BoxError,
 };
@@ -56,8 +59,10 @@ pub fn pq_key_balance(
 
     let (mut balance, finalized_tip) = balance_result?;
 
-    // Apply the non-finalized balance changes.
-    if let Some(chain) = chain {
+    // Apply the non-finalized balance changes, ignoring the chain if finalization committed a
+    // different fork after the query took it.
+    if let Some(chain) = chain_extending_finalized_tip(chain, finalized_tip) {
+        let finalized_tip = finalized_tip.map(|(height, _hash)| height);
         let chain_balance_change = chain_pq_key_balance_change(&chain, &keys, finalized_tip);
 
         balance = apply_balance_change(balance, chain_balance_change)?;
@@ -66,14 +71,14 @@ pub fn pq_key_balance(
     Ok(balance)
 }
 
-/// Returns the total balance of `keys` in the finalized chain, and the finalized tip height
-/// the balances were queried at.
+/// Returns the total balance of `keys` in the finalized chain, and the finalized tip the
+/// balances were queried at.
 ///
 /// If the keys do not exist in the finalized `db`, returns zero.
 fn finalized_pq_key_balance(
     db: &ZakuraDb,
     keys: &HashSet<transparent::PqLock>,
-) -> Result<((Amount<NonNegative>, u64), Option<Height>), BoxError> {
+) -> Result<((Amount<NonNegative>, u64), Option<(Height, block::Hash)>), BoxError> {
     // # Correctness
     //
     // The StateService can commit additional blocks while we are querying key balances.
@@ -89,8 +94,6 @@ fn finalized_pq_key_balance(
         // Correctness: Some balances might be from before the block, and some after
         return Err("unable to get balance: state was committing a block".into());
     }
-
-    let finalized_tip = finalized_tip.map(|(height, _hash)| height);
 
     Ok((finalized_balance, finalized_tip))
 }

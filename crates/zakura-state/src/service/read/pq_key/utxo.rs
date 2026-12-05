@@ -16,11 +16,16 @@ use std::{
     ops::RangeInclusive,
 };
 
-use zakura_chain::{block::Height, transaction, transparent};
+use zakura_chain::{
+    block::{self, Height},
+    transaction, transparent,
+};
 
 use crate::{
     service::{
-        finalized_state::ZakuraDb, non_finalized_state::Chain, read::FINALIZED_STATE_QUERY_RETRIES,
+        finalized_state::ZakuraDb,
+        non_finalized_state::Chain,
+        read::{chain_extending_finalized_tip, FINALIZED_STATE_QUERY_RETRIES},
     },
     BoxError, OutputLocation, TransactionLocation, TransparentIndexesUnavailable,
 };
@@ -86,7 +91,9 @@ where
     // Retry the finalized UTXO query if it was interrupted by a finalizing block,
     // and the non-finalized chain doesn't overlap the changed heights.
     for _ in 0..=FINALIZED_STATE_QUERY_RETRIES {
-        let (finalized_utxos, finalized_tip_range) = finalized_pq_utxos(db, &keys)?;
+        let (finalized_utxos, finalized_tip_range, finalized_tip) = finalized_pq_utxos(db, &keys)?;
+        // Ignore the chain if finalization committed a different fork after the query took it.
+        let chain = chain_extending_finalized_tip(chain.as_ref(), finalized_tip);
 
         // Apply the non-finalized UTXO changes.
         match chain_pq_utxo_changes(chain.as_ref(), &keys, finalized_tip_range) {
@@ -114,8 +121,8 @@ where
     utxo_error.expect("unexpected missing error: attempts should set error or return")
 }
 
-/// Returns the unspent PQ outputs locked to `keys` in the finalized chain, and the finalized
-/// tip heights the UTXOs were queried at.
+/// Returns the unspent PQ outputs locked to `keys` in the finalized chain, the finalized tip
+/// heights the UTXOs were queried at, and the last finalized tip.
 fn finalized_pq_utxos(
     db: &ZakuraDb,
     keys: &HashSet<transparent::PqLock>,
@@ -123,6 +130,7 @@ fn finalized_pq_utxos(
     (
         BTreeMap<OutputLocation, transparent::PqOutput>,
         Option<RangeInclusive<Height>>,
+        Option<(Height, block::Hash)>,
     ),
     TransparentIndexesUnavailable,
 > {
@@ -135,9 +143,9 @@ fn finalized_pq_utxos(
 
     let finalized_utxos = db.partial_finalized_pq_utxos(keys)?;
 
-    let end_finalized_tip = db.finalized_tip_height();
+    let end_finalized_tip = db.tip();
 
-    let finalized_tip_range = if let (Some(start_finalized_tip), Some(end_finalized_tip)) =
+    let finalized_tip_range = if let (Some(start_finalized_tip), Some((end_finalized_tip, _))) =
         (start_finalized_tip, end_finalized_tip)
     {
         Some(start_finalized_tip..=end_finalized_tip)
@@ -146,7 +154,7 @@ fn finalized_pq_utxos(
         None
     };
 
-    Ok((finalized_utxos, finalized_tip_range))
+    Ok((finalized_utxos, finalized_tip_range, end_finalized_tip))
 }
 
 /// Returns the PQ UTXO changes (created and spent) for `keys` in the non-finalized chain,

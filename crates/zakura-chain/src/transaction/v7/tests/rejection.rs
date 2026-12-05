@@ -312,7 +312,7 @@ fn rejects_non_canonical_proof_sizes() {
 pub(super) fn coinbase_payload(
     height: u32,
     block_subsidy: u64,
-    lockbox_deposits: &[(u8, u64)],
+    lockbox_deposits: &[(u64, u64)],
     coinbase_data: &[u8],
     signals: &[(u8, u8)],
     poll_digest: Option<[u8; 16]>,
@@ -321,7 +321,7 @@ pub(super) fn coinbase_payload(
     payload.extend_from_slice(&block_subsidy.to_le_bytes());
     payload.extend(compact_size(super::usize_to_u64(lockbox_deposits.len())));
     for (lockbox_id, value) in lockbox_deposits {
-        payload.push(*lockbox_id);
+        payload.extend(compact_size(*lockbox_id));
         payload.extend_from_slice(&value.to_le_bytes());
     }
     payload.extend(compact_size(super::usize_to_u64(coinbase_data.len())));
@@ -372,6 +372,10 @@ fn checks_coinbase_fields() {
             "an unassigned lockbox identifier",
             coinbase_payload(1, 10, &[(7, 1)], &[], &[], None),
         ),
+        (
+            "a lockbox identifier of MAX_COMPACT_SIZE",
+            coinbase_payload(1, 10, &[(0x0200_0000, 1)], &[], &[], None),
+        ),
     ] {
         let tx = assert_accepted(&envelope(payload), case);
         assert!(tx.is_coinbase(), "{case}");
@@ -398,6 +402,10 @@ fn checks_coinbase_fields() {
         (
             "a zero lockbox deposit",
             coinbase_payload(1, 10, &[(0, 0)], &[], &[], None),
+        ),
+        (
+            "a lockbox identifier above MAX_COMPACT_SIZE",
+            coinbase_payload(1, 10, &[(0x0200_0001, 1)], &[], &[], None),
         ),
         (
             "95 bytes of coinbaseData",

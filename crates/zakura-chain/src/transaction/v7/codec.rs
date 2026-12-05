@@ -24,8 +24,8 @@ use crate::{
     primitives::{Groth16Proof, Halo2Proof},
     sapling,
     serialization::{
-        AtLeastOne, CompactSizeMessage, ReadZcashExt, SerializationError, TrustedPreallocate,
-        ZcashDeserialize, ZcashReader, ZcashSerialize,
+        AtLeastOne, CompactSize64, CompactSizeMessage, ReadZcashExt, SerializationError,
+        TrustedPreallocate, ZcashDeserialize, ZcashReader, ZcashSerialize,
     },
     transaction::{serialize::orchard_allowed_flag_bits, LockTime, Transaction},
     transparent,
@@ -50,6 +50,10 @@ pub(super) const SIGHASH_VARIANT_0: u8 = 0;
 /// The field encoding of a `sighashInfo` selecting sighash variant 0, which has no
 /// associated data: `sizeSighashInfo = 1` followed by `sighashVariant = 0`.
 pub(super) const SIGHASH_INFO_V0: [u8; 2] = [0x01, SIGHASH_VARIANT_0];
+
+/// The largest value that `zcash_primitives` reads as a `compactSize`, which bounds a
+/// `lockboxId`. It is above the [`CompactSizeMessage`] bound.
+const MAX_COMPACT_SIZE: u64 = 0x0200_0000;
 
 fn parse(message: &'static str) -> SerializationError {
     SerializationError::Parse(message)
@@ -455,9 +459,12 @@ fn read_coinbase(
     // Each entry is read before it is stored, so a large count allocates nothing.
     let mut lockbox_deposits = Vec::new();
     for _ in 0..usize::from(deposit_count) {
-        let lockbox_id: CompactSizeMessage = reader.read_value()?;
+        let lockbox_id = u64::from(reader.read_value::<CompactSize64>()?);
+        if lockbox_id > MAX_COMPACT_SIZE {
+            return Err(parse("a lockboxId is above MAX_COMPACT_SIZE"));
+        }
         lockbox_deposits.push(LockboxDeposit {
-            lockbox_id: LockboxId::new(u32::try_from(usize::from(lockbox_id))?),
+            lockbox_id: LockboxId::new(u32::try_from(lockbox_id)?),
             value: reader.read_value()?,
         });
     }
@@ -823,8 +830,7 @@ pub(super) fn write_coinbase<W: io::Write + ?Sized>(
     let lockbox_deposits = coinbase.lockbox_deposits();
     CompactSizeMessage::try_from(lockbox_deposits.len())?.zcash_serialize(writer)?;
     for deposit in lockbox_deposits {
-        // A `u32` fits in the `usize` of every target Zakura builds for.
-        CompactSizeMessage::try_from(deposit.lockbox_id.id() as usize)?.zcash_serialize(writer)?;
+        CompactSize64::from(u64::from(deposit.lockbox_id.id())).zcash_serialize(writer)?;
         deposit.value.zcash_serialize(writer)?;
     }
     let coinbase_data = coinbase.coinbase_data();

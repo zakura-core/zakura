@@ -115,7 +115,8 @@ impl MinerPoll {
 
 /// An identifier from ZIP 248's Lockbox Identifier Registry.
 ///
-/// Decoding accepts any identifier, so a parser needs no change when a lockbox is added.
+/// Decoding accepts any identifier up to `MAX_COMPACT_SIZE`, as `zcash_primitives` does,
+/// so a parser needs no change when a lockbox is added.
 /// Block validation accepts only the deposits that the block's funding streams make.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(any(test, feature = "proptest-impl"), derive(Serialize))]

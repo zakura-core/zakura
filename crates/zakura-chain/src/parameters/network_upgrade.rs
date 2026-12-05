@@ -275,9 +275,10 @@ pub(crate) const CONSENSUS_BRANCH_IDS: &[(NetworkUpgrade, ConsensusBranchId)] = 
     (Nu6_3, ConsensusBranchId(0x37a5165b)),
     // The NU7 consensus branch ID from ZIP 259, matching zcash_protocol's `BranchId::Nu7`.
     (Nu7, ConsensusBranchId(0x77190ad9)),
-    // Placeholder until the NU7.1 deployment ZIP assigns a branch ID. Test builds only, so
-    // release builds reject NU7.1 blocks on networks that configure it.
-    #[cfg(any(test, feature = "zakura-test"))]
+    // Placeholder until the NU7.1 deployment ZIP assigns a branch ID. Only test builds and
+    // `nu7-1-placeholder` builds have it, so release builds reject NU7.1 blocks on networks
+    // that configure it.
+    #[cfg(any(test, feature = "zakura-test", feature = "nu7-1-placeholder"))]
     (Nu7_1, ConsensusBranchId(0xfffffffe)),
     #[cfg(zcash_unstable = "zfuture")]
     (ZFuture, ConsensusBranchId(0xfffffffd)),
@@ -286,7 +287,7 @@ pub(crate) const CONSENSUS_BRANCH_IDS: &[(NetworkUpgrade, ConsensusBranchId)] = 
 /// Whether this build knows a consensus branch ID for NU7.1, and so can validate NU7.1
 /// blocks.
 ///
-/// Only test builds do, through the placeholder in [`CONSENSUS_BRANCH_IDS`]. This reads that
+/// Only test builds and `nu7-1-placeholder` builds do, through the placeholder in [`CONSENSUS_BRANCH_IDS`]. This reads that
 /// table, so it always agrees with the branch IDs the build accepts.
 pub const NU7_1_HAS_BRANCH_ID: bool = {
     let mut index = 0;

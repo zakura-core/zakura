@@ -37,6 +37,11 @@ internal-miner = ["equihash/solver"]
 # transaction that has any does not parse.
 pq = ["zcash_transparent/pq", "zcash_primitives/pq"]
 
+# Give NU7.1 its placeholder consensus branch ID (0xfffffffe), so a release build can
+# validate NU7.1 blocks and v7 transactions on a private chain such as pqnet. Never enable
+# it on a public network: the real branch ID will differ.
+nu7-1-placeholder = []
+
 # Test-only features
 
 proptest-impl = [

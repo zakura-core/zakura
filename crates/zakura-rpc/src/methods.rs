@@ -30,7 +30,7 @@
 
 use std::{
     cmp,
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt,
     ops::RangeInclusive,
     sync::Arc,
@@ -85,7 +85,7 @@ use zakura_node_services::mempool::{self, CreatedOrSpent, MempoolService};
 use zakura_node_services::task::spawn_erased;
 use zakura_state::{
     AnyTx, HashOrHeight, OutputLocation, ReadRequest, ReadResponse, ReadState as ReadStateService,
-    State as StateService, TransactionLocation,
+    State as StateService,
 };
 use zcash_address::{unified::Encoding, TryFromAddress};
 use zcash_protocol::consensus::{self, Parameters};
@@ -155,6 +155,58 @@ where
     S::Error: ToString,
 {
     service.oneshot(request).await.map_misc_error()
+}
+
+/// The attempts [`call_at_one_tip`] makes before it gives up.
+const ONE_TIP_ATTEMPTS: usize = 4;
+
+/// Answers `requests` in order, from one best chain.
+///
+/// An address RPC reads its transparent addresses and its PQ addresses with separate requests.
+/// A block committed between them could count a coin that moves from one kind to the other
+/// twice, or not at all. So this reads the best chain tip before and after the requests, and
+/// retries if it changed. A single request needs no check.
+///
+/// # Errors
+///
+/// Returns the first state error, or a [`server::error::LegacyCode::Misc`] error if the best
+/// chain changes during every attempt.
+async fn call_at_one_tip<ReadState>(
+    read_state: &ReadState,
+    requests: Vec<ReadRequest>,
+) -> Result<Vec<ReadResponse>>
+where
+    ReadState: ReadStateService,
+{
+    if requests.len() == 1 {
+        let request = requests.into_iter().next().expect("the length is 1");
+        return Ok(vec![call_service(read_state.clone(), request).await?]);
+    }
+
+    let tip = || async {
+        match call_service(read_state.clone(), ReadRequest::Tip).await? {
+            ReadResponse::Tip(tip) => Ok::<_, ErrorObject>(tip),
+            response => unreachable!("unmatched response to a Tip request: {response:?}"),
+        }
+    };
+
+    for _ in 0..ONE_TIP_ATTEMPTS {
+        let tip_before = tip().await?;
+
+        let mut responses = Vec::with_capacity(requests.len());
+        for request in &requests {
+            responses.push(call_service(read_state.clone(), request.clone()).await?);
+        }
+
+        if tip().await? == tip_before {
+            return Ok(responses);
+        }
+    }
+
+    Err(ErrorObject::new(
+        server::error::LegacyCode::Misc,
+        "the chain tip changed during every attempt to read it; retry",
+    ))
 }
 
 mod openrpc;
@@ -385,9 +437,13 @@ pub trait RpcServer {
     /// # Parameters
     ///
     /// - `address_strings`: (object, example={"addresses": ["tmYXBYJj1K7vhejSec5osXK2QsGa5MTisUQ"]}) A JSON map with a single entry
-    ///     - `addresses`: (array of strings) A list of base-58 encoded addresses.
+    ///     - `addresses`: (array of strings) A list of base-58 encoded transparent addresses or PQ addresses.
     ///
     /// # Notes
+    ///
+    /// This RPC also accepts post-quantum (PQ) addresses in `addresses`.
+    /// The balance and the received total then include the mined PQ coins locked to them.
+    /// `zakura_chain::transparent::PqAddress` defines the PQ address encoding.
     ///
     /// zcashd also accepts a single string parameter instead of an array of strings, but Zebra
     /// doesn't because lightwalletd always calls this RPC with an array of addresses.
@@ -634,7 +690,7 @@ pub trait RpcServer {
         block_hash: Option<String>,
     ) -> Result<GetRawTransactionResponse>;
 
-    /// Returns the transaction ids made by the provided transparent addresses.
+    /// Returns the transaction ids made by the provided transparent addresses or PQ addresses.
     ///
     /// zcashd reference: [`getaddresstxids`](https://zcash.github.io/rpc/getaddresstxids.html)
     /// method: post
@@ -663,6 +719,9 @@ pub trait RpcServer {
     /// - Only the multi-argument format is used by lightwalletd and this is what we currently support:
     /// <https://github.com/zcash/lightwalletd/blob/631bb16404e3d8b045e74a7c5489db626790b2f6/common/common.go#L97-L102>
     /// - It is recommended that users call the method with start/end heights such that the response can't be too large.
+    /// - This RPC also accepts post-quantum (PQ) addresses. The reply
+    ///   then also lists the mined transactions that send to or spend from the PQ coins locked
+    ///   to them, once each, in chain order.
     #[method(name = "getaddresstxids")]
     async fn get_address_tx_ids(&self, request: GetAddressTxIdsRequest) -> Result<Vec<String>>;
 
@@ -684,6 +743,12 @@ pub trait RpcServer {
     ///
     /// lightwalletd always uses the multi-address request, without chaininfo:
     /// <https://github.com/zcash/lightwalletd/blob/master/frontend/service.go#L402>
+    ///
+    /// This RPC also accepts post-quantum (PQ) addresses. The reply then
+    /// also lists the mined, unspent PQ coins locked to them, in chain order with the other
+    /// outputs. A PQ coin's `address` is its PQ address, and its `script` is empty, because a
+    /// PQ coin has no script. PQ output `j` of a transaction with `n` legacy transparent
+    /// outputs has `outputIndex` `n + j`.
     #[method(name = "getaddressutxos")]
     async fn get_address_utxos(
         &self,
@@ -1077,8 +1142,9 @@ pub trait RpcServer {
     ///
     /// Returns null for every post-quantum (PQ) output, whose index `n` is at
     /// least the transaction's legacy output count, including an unspent one.
-    /// A null response therefore does not mean that a PQ coin was spent. Read
-    /// PQ outputs from the `pqvout` field of verbose `getrawtransaction`.
+    /// A null response therefore does not mean that a PQ coin was spent. Use
+    /// `getaddressutxos` to list a PQ address's unspent coins, or read PQ outputs
+    /// from the `pqvout` field of verbose `getrawtransaction`.
     #[method(name = "gettxout")]
     async fn get_tx_out(
         &self,
@@ -2520,20 +2586,32 @@ where
         &self,
         address_strings: GetAddressBalanceRequest,
     ) -> Result<GetAddressBalanceResponse> {
-        let valid_addresses = address_strings.valid_addresses()?;
+        let ValidAddresses { transparent, pq } = address_strings.valid_addresses(&self.network)?;
 
-        let request = zakura_state::ReadRequest::AddressBalance(valid_addresses);
-        let response = call_service(self.read_state.clone(), request).await?;
-
-        match response {
-            zakura_state::ReadResponse::AddressBalance { balance, received } => {
-                Ok(GetAddressBalanceResponse {
-                    balance: u64::from(balance),
-                    received,
-                })
-            }
-            _ => unreachable!("Unexpected response from state service: {response:?}"),
+        let mut requests = Vec::new();
+        if ValidAddresses::reads_transparent(&transparent, &pq) {
+            requests.push(ReadRequest::AddressBalance(transparent));
         }
+        if !pq.is_empty() {
+            requests.push(ReadRequest::PqKeyBalance(pq));
+        }
+
+        // Any state error, including indexes this node does not maintain, fails the call, so
+        // a wallet never reads a zero balance as "no funds".
+        let mut total = GetAddressBalanceResponse::default();
+        for response in call_at_one_tip(&self.read_state, requests).await? {
+            match response {
+                ReadResponse::AddressBalance { balance, received }
+                | ReadResponse::PqKeyBalance { balance, received } => {
+                    // Each balance is at most the money supply, so the sum fits.
+                    total.balance += u64::from(balance);
+                    total.received = total.received.saturating_add(received);
+                }
+                _ => unreachable!("Unexpected response from state service: {response:?}"),
+            }
+        }
+
+        Ok(total)
     }
 
     // TODO: use HexData to handle the transaction data argument.
@@ -3527,57 +3605,63 @@ where
             best_chain_tip_height(&latest_chain_tip)?,
         )?;
 
-        let valid_addresses = request.valid_addresses()?;
+        let ValidAddresses { transparent, pq } = request.valid_addresses(&self.network)?;
 
-        let request = zakura_state::ReadRequest::TransactionIdsByAddresses {
-            addresses: valid_addresses,
-            height_range,
-        };
-        let response = call_service(read_state, request).await?;
+        let mut requests = Vec::new();
+        if ValidAddresses::reads_transparent(&transparent, &pq) {
+            requests.push(ReadRequest::TransactionIdsByAddresses {
+                addresses: transparent,
+                height_range: height_range.clone(),
+            });
+        }
+        if !pq.is_empty() {
+            requests.push(ReadRequest::TransactionIdsByPqKeys {
+                keys: pq,
+                height_range,
+            });
+        }
 
-        let hashes = match response {
-            zakura_state::ReadResponse::AddressesTransactionIds(hashes) => {
-                let mut last_tx_location = TransactionLocation::from_usize(Height(0), 0);
-
-                hashes
-                    .iter()
-                    .map(|(tx_loc, tx_id)| {
-                        // Check that the returned transactions are in chain order.
-                        assert!(
-                            *tx_loc > last_tx_location,
-                            "Transactions were not in chain order:\n\
-                                 {tx_loc:?} {tx_id:?} was after:\n\
-                                 {last_tx_location:?}",
-                        );
-
-                        last_tx_location = *tx_loc;
-
-                        tx_id.to_string()
-                    })
-                    .collect()
+        // A transaction that spends a transparent coin into a PQ coin is in both answers, at
+        // the same location, so the map keeps it once.
+        let mut tx_ids = BTreeMap::new();
+        for response in call_at_one_tip(&read_state, requests).await? {
+            match response {
+                ReadResponse::AddressesTransactionIds(answer)
+                | ReadResponse::PqKeysTransactionIds(answer) => tx_ids.extend(answer),
+                _ => unreachable!("unmatched response to a transaction IDs request"),
             }
-            _ => unreachable!("unmatched response to a TransactionsByAddresses request"),
-        };
+        }
 
-        Ok(hashes)
+        // The map is ordered by transaction location, which is chain order.
+        Ok(tx_ids.values().map(ToString::to_string).collect())
     }
 
     async fn get_address_utxos(
         &self,
         utxos_request: GetAddressUtxosRequest,
     ) -> Result<GetAddressUtxosResponse> {
-        let read_state = self.read_state.clone();
         let mut response_utxos = vec![];
 
-        let valid_addresses = utxos_request.valid_addresses()?;
+        let ValidAddresses { transparent, pq } = utxos_request.valid_addresses(&self.network)?;
 
-        // get utxos data for addresses
-        let request = zakura_state::ReadRequest::UtxosByAddresses(valid_addresses);
-        let response = call_service(read_state, request).await?;
-        let utxos = match response {
-            zakura_state::ReadResponse::AddressUtxos(utxos) => utxos,
+        // The transparent request always runs, because its answer holds the tip for
+        // `chainInfo`.
+        let mut requests = vec![ReadRequest::UtxosByAddresses(transparent)];
+        if !pq.is_empty() {
+            requests.push(ReadRequest::UtxosByPqKeys(pq));
+        }
+
+        let mut responses = call_at_one_tip(&self.read_state, requests)
+            .await?
+            .into_iter();
+        let utxos = match responses.next() {
+            Some(ReadResponse::AddressUtxos(utxos)) => utxos,
             _ => unreachable!("unmatched response to a UtxosByAddresses request"),
         };
+        let pq_utxos = responses.next().map(|response| match response {
+            ReadResponse::PqKeyUtxos(pq_utxos) => pq_utxos,
+            _ => unreachable!("unmatched response to a UtxosByPqKeys request"),
+        });
 
         let mut last_output_location = OutputLocation::from_usize(Height(0), 0, 0);
 
@@ -3599,17 +3683,39 @@ where
             );
 
             let entry = Utxo {
-                address,
+                address: address.into(),
                 txid,
                 output_index,
                 script,
                 satoshis,
                 height,
             };
-            response_utxos.push(entry);
+            response_utxos.push((output_location, entry));
 
             last_output_location = output_location;
         }
+
+        if let Some(pq_utxos) = pq_utxos {
+            let network_kind = self.network.kind();
+            response_utxos.extend(pq_utxos.utxos().map(|(output, txid, location)| {
+                let entry = Utxo {
+                    address: UtxoAddress::Pq(transparent::PqAddress::new(
+                        network_kind,
+                        output.lock,
+                    )),
+                    txid: *txid,
+                    output_index: location.output_index(),
+                    script: transparent::Script::new(&[]),
+                    satoshis: u64::from(output.value()),
+                    height: location.height(),
+                };
+                (*location, entry)
+            }));
+
+            // Both answers are in chain order, so a stable sort merges them.
+            response_utxos.sort_by_key(|(location, _)| *location);
+        }
+        let response_utxos = response_utxos.into_iter().map(|(_, entry)| entry).collect();
 
         if !utxos_request.chain_info {
             Ok(GetAddressUtxosResponse::Utxos(response_utxos))
@@ -3721,7 +3827,7 @@ where
         let miner_params = self
             .gbt
             .miner_params()
-            .ok_or_error(0, "miner parameters are required for get_block_template")?;
+            .ok_or_error(0, "miner parameters are required for get_block_template: mining.miner_address is unset, or the node refused it at startup")?;
 
         // A template can be superseded while it is being built: the tip moves (a new
         // block, or an equal-height reorg), a concurrent caller selects a newer parent,
@@ -5532,25 +5638,79 @@ enum DGetAddressBalanceRequest {
     Address(String),
 }
 
+/// The addresses of an address RPC request, by kind.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ValidAddresses {
+    /// The transparent addresses.
+    pub transparent: HashSet<Address>,
+    /// The locks that the post-quantum (PQ) addresses name.
+    pub pq: HashSet<transparent::PqLock>,
+}
+
+impl ValidAddresses {
+    /// Returns true if an address RPC reads `transparent` from the state: when it names any
+    /// transparent address, or when it names no PQ address. An empty request then gets the
+    /// answer it got before PQ addresses existed.
+    fn reads_transparent(
+        transparent: &HashSet<Address>,
+        pq: &HashSet<transparent::PqLock>,
+    ) -> bool {
+        !transparent.is_empty() || pq.is_empty()
+    }
+}
+
+/// Returns the lock that the PQ address `address` names on `network`, or `None` if `address`
+/// does not have a `tu` prefix.
+///
+/// # Errors
+///
+/// Returns [`server::error::LegacyCode::InvalidAddressOrKey`] for a `tu` string that is not a
+/// PQ address on `network`: another network's, one with another receiver, or an invalid
+/// encoding.
+fn parse_pq_address(address: &str, network: &Network) -> Option<Result<transparent::PqLock>> {
+    match transparent::PqAddress::parse(address, network.kind()) {
+        Ok(address) => Some(Ok(address.lock())),
+        Err(transparent::PqAddressError::NotPqPrefix) => None,
+        Err(error) => Some(Err(ErrorObject::new(
+            server::error::LegacyCode::InvalidAddressOrKey,
+            format!("invalid PQ address {address:?}: {error}"),
+        ))),
+    }
+}
+
 /// A collection of validatable addresses
 pub trait ValidateAddresses {
-    /// Given a list of addresses as strings:
-    /// - check if provided list have all valid transparent addresses.
-    /// - return valid addresses as a set of `Address`.
-    fn valid_addresses(&self) -> Result<HashSet<Address>> {
-        // Reference for the legacy error code:
-        // <https://github.com/zcash/zcash/blob/99ad6fdc3a549ab510422820eea5e5ce9f60a5fd/src/rpc/misc.cpp#L783-L784>
-        let valid_addresses: HashSet<Address> = self
-            .addresses()
-            .iter()
-            .map(|address| {
-                address
-                    .parse()
-                    .map_error(server::error::LegacyCode::InvalidAddressOrKey)
-            })
-            .collect::<Result<_>>()?;
+    /// Parses the addresses of the request on `network`.
+    ///
+    /// Each address is a transparent address or a
+    /// post-quantum (PQ) address for `network`. `zakura_chain::transparent::PqAddress`
+    /// defines the PQ address encoding.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`server::error::LegacyCode::InvalidAddressOrKey`] if any address is invalid.
+    fn valid_addresses(&self, network: &Network) -> Result<ValidAddresses> {
+        let mut valid = ValidAddresses::default();
 
-        Ok(valid_addresses)
+        for address in self.addresses() {
+            // Reference for the legacy error code:
+            // <https://github.com/zcash/zcash/blob/99ad6fdc3a549ab510422820eea5e5ce9f60a5fd/src/rpc/misc.cpp#L783-L784>
+            match address.parse::<Address>() {
+                Ok(address) => {
+                    valid.transparent.insert(address);
+                }
+                Err(error) => match parse_pq_address(address, network) {
+                    Some(lock) => {
+                        valid.pq.insert(lock?);
+                    }
+                    None => {
+                        return Err(error).map_error(server::error::LegacyCode::InvalidAddressOrKey)
+                    }
+                },
+            }
+        }
+
+        Ok(valid)
     }
 
     /// Returns string-encoded Zcash addresses in the type implementing this trait.
@@ -6197,6 +6357,22 @@ pub struct GetAddressUtxosResponseObject {
     height: block::Height,
 }
 
+/// The address of a UTXO returned by the `getaddressutxos` RPC request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub enum UtxoAddress {
+    /// A transparent address, base58check or TEX encoded.
+    Transparent(transparent::Address),
+    /// A post-quantum (PQ) address: the canonical Revision 2 `tu` Unified Address of its lock.
+    Pq(transparent::PqAddress),
+}
+
+impl From<transparent::Address> for UtxoAddress {
+    fn from(address: transparent::Address) -> Self {
+        Self::Transparent(address)
+    }
+}
+
 /// A UTXO returned by the `getaddressutxos` RPC request.
 ///
 /// See the notes for the [`RpcServer::get_address_utxos` method].
@@ -6204,9 +6380,10 @@ pub struct GetAddressUtxosResponseObject {
     Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize, Getters, CopyGetters, new,
 )]
 pub struct Utxo {
-    /// The transparent address, base58check encoded
+    /// The address: a transparent address, or a PQ address for a PQ coin
     #[getset(get = "pub")]
-    address: transparent::Address,
+    #[new(into)]
+    address: UtxoAddress,
 
     /// The output txid, in big-endian order, hex-encoded
     #[serde(with = "hex")]
@@ -6218,7 +6395,8 @@ pub struct Utxo {
     #[getset(get_copy = "pub")]
     output_index: OutputIndex,
 
-    /// The transparent output script, hex encoded
+    /// The transparent output script, hex encoded. A PQ coin has no script, so its script is
+    /// empty.
     #[serde(with = "hex")]
     #[getset(get = "pub")]
     script: transparent::Script,
@@ -6240,7 +6418,8 @@ impl Default for Utxo {
             address: transparent::Address::from_pub_key_hash(
                 zakura_chain::parameters::NetworkKind::default(),
                 [0u8; 20],
-            ),
+            )
+            .into(),
             txid: transaction::Hash::from([0; 32]),
             output_index: OutputIndex::from_u64(0),
             script: transparent::Script::new(&[0u8; 10]),
@@ -6255,7 +6434,7 @@ impl Utxo {
     pub fn into_parts(
         &self,
     ) -> (
-        transparent::Address,
+        UtxoAddress,
         transaction::Hash,
         OutputIndex,
         transparent::Script,

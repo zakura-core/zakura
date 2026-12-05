@@ -1006,8 +1006,18 @@ where
         mined_block_sender: Option<mpsc::UnboundedSender<EarlyMinedBlock>>,
     ) -> Self {
         let optimistic_block_inventory = conf.optimistic_block_inventory;
+        let miner_params = MinerParams::new(net, conf)
+            .inspect_err(|error| {
+                if !matches!(error, MinerParamsError::MissingAddr) {
+                    tracing::warn!(
+                        %error,
+                        "refused the configured mining.miner_address: getblocktemplate is unavailable"
+                    );
+                }
+            })
+            .ok();
         Self {
-            miner_params: MinerParams::new(net, conf).ok(),
+            miner_params,
             block_verifier_router,
             prepared_candidates: PreparedCandidateResolver::default(),
             sync_status,

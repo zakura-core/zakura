@@ -636,6 +636,53 @@ fn miner_params_reject_pq_only_and_expiring_tu_addresses() {
     }
 }
 
+/// The node logs why it refuses a configured miner address, instead of starting without
+/// miner parameters silently.
+#[test]
+fn handler_logs_a_refused_miner_address() {
+    use zakura_chain::chain_sync_status::MockSyncStatus;
+    use zakura_node_services::BoxError;
+    use zakura_test::{log_capture::LogCapture, mock_service::MockService};
+    use zcash_address::{
+        unified::{Address as UnifiedAddress, Encoding, MetadataItem, Receiver, Revision, Uitem},
+        ZcashAddress,
+    };
+    use zcash_protocol::consensus::NetworkType;
+
+    use crate::config::mining;
+
+    let _init_guard = zakura_test::init();
+    let logs = LogCapture::new();
+
+    let expiring_p2pkh = UnifiedAddress::try_from_items(
+        Revision::R2,
+        vec![
+            Uitem::Data(Receiver::P2pkh([0x6c; 20])),
+            Uitem::Metadata(MetadataItem::ExpiryHeight(1_000_001)),
+        ],
+    )
+    .expect("the container is a valid Revision 2 address");
+    let miner_address: ZcashAddress = expiring_p2pkh
+        .encode(&NetworkType::Main)
+        .parse()
+        .expect("the encoded address parses");
+
+    let verifier: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let handler = super::GetBlockTemplateHandler::new(
+        &Network::Mainnet,
+        mining::Config {
+            miner_address: Some(miner_address),
+            ..Default::default()
+        },
+        verifier,
+        MockSyncStatus::default(),
+        None,
+    );
+
+    assert!(handler.miner_params().is_none());
+    assert!(logs.contains("refused the configured mining.miner_address"));
+}
+
 /// Sapling payouts fail explicitly, including from NU8 where ZIP 219 makes them invalid,
 /// and unified addresses use transparent receivers before Ironwood activation.
 #[test]

@@ -165,6 +165,8 @@ mod tests {
     }
 
     #[test]
+    // One parameter set today; the loop is where the next one goes.
+    #[allow(clippy::single_element_loop)]
     fn parameters_match_the_library() {
         use zcash_transparent::pq::ParameterSet;
         for parameters in [PqParameters::Bonsai] {

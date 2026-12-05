@@ -1,6 +1,8 @@
 //! Tests for the PQ address encoding.
 
 use serde::Deserialize;
+use zcash_address::unified::{self, Encoding as _};
+use zcash_protocol::consensus::NetworkType;
 
 use super::{PqAddress, PqAddressError};
 use crate::{
@@ -31,6 +33,7 @@ struct Case {
     name: String,
     network: String,
     address: String,
+    ua_valid: bool,
     lookup_eligible: bool,
     canonical: Option<String>,
     format: Option<u8>,
@@ -63,10 +66,42 @@ fn vector_lock() -> PqLock {
     }
 }
 
+/// Cases where the general UA decoder departs from BIP 350 Bech32m, matching Common's
+/// `pq_lookup::tests::GENERAL_DECODER_DIVERGENCES`.
+const GENERAL_DECODER_DIVERGENCES: &[&str] = &["pq_only_uppercase", "nonzero_padding_bits"];
+
+fn network_type(kind: NetworkKind) -> NetworkType {
+    match kind {
+        NetworkKind::Mainnet => NetworkType::Main,
+        NetworkKind::Testnet => NetworkType::Test,
+        NetworkKind::Regtest => NetworkType::Regtest,
+    }
+}
+
 #[test]
 fn addresses_match_the_shared_vectors() {
+    let mut saw_orchard_and_pq = false;
     for case in vectors().cases {
         let network_kind = network_kind(&case.network);
+        let expected_net = network_type(network_kind);
+        if !GENERAL_DECODER_DIVERGENCES.contains(&case.name.as_str()) {
+            let ua_valid = matches!(
+                unified::Address::decode(&case.address),
+                Ok((found, _, _)) if found == expected_net
+            );
+            assert_eq!(
+                ua_valid,
+                case.ua_valid,
+                "{}/{}: payment UA validity mismatch",
+                case.name,
+                case.network,
+            );
+        }
+        if case.name == "orchard_and_pq" {
+            saw_orchard_and_pq = true;
+            assert!(case.ua_valid && !case.lookup_eligible);
+        }
+
         let parsed = PqAddress::parse(&case.address, network_kind);
 
         if !case.lookup_eligible {
@@ -87,6 +122,7 @@ fn addresses_match_the_shared_vectors() {
         );
         assert_eq!(Some(address.to_string()), case.canonical, "{}", case.name);
     }
+    assert!(saw_orchard_and_pq, "shared vectors missing orchard_and_pq");
 }
 
 #[test]

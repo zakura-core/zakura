@@ -69,6 +69,10 @@ default = ["default-release-binaries"]
 # activation height for it. Public networks are unaffected either way.
 pq = ["zakura-chain/pq", "zakura-consensus/pq", "zakura-mempool/pq", "zakura-network/pq", "zakura-rpc/pq", "zakura-script/pq", "zakura-state/pq", "dep:zcash_transparent", "zcash_transparent/pq"]
 
+# NU7.1's placeholder consensus branch ID, for private chains such as pqnet. See
+# `zakura-chain/nu7-1-placeholder`.
+nu7-1-placeholder = ["zakura-chain/nu7-1-placeholder"]
+
 # Legacy flags accepted for build compatibility; the progress display is removed.
 progress-bar = ["howudoin", "indicatif", "zakura-consensus/progress-bar", "zakura-state/progress-bar", "zakura-network/progress-bar"]
 howudoin = []

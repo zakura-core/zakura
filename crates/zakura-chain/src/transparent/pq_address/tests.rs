@@ -90,11 +90,9 @@ fn addresses_match_the_shared_vectors() {
                 Ok((found, _, _)) if found == expected_net
             );
             assert_eq!(
-                ua_valid,
-                case.ua_valid,
+                ua_valid, case.ua_valid,
                 "{}/{}: payment UA validity mismatch",
-                case.name,
-                case.network,
+                case.name, case.network,
             );
         }
         if case.name == "orchard_and_pq" {

@@ -408,6 +408,17 @@ fn bip70_network_names_are_stable_for_every_network_kind() {
     assert_eq!(NetworkKind::Regtest.bip70_network_name(), "test");
 }
 
+/// Pins each network's default port: Regtest uses zcashd's 18344, not Testnet's 18233.
+#[test]
+fn default_ports_match_zcashd() {
+    assert_eq!(Network::Mainnet.default_port(), 8233);
+    assert_eq!(Network::new_default_testnet().default_port(), 18233);
+    assert_eq!(
+        Network::new_regtest(RegtestParameters::default()).default_port(),
+        18344
+    );
+}
+
 /// Checks that `NetworkUpgrade::activation_height()` returns the activation height of the next
 /// network upgrade if it doesn't find an activation height for a prior network upgrade, that the
 /// `Genesis` upgrade is always at `Height(0)`, and that the default Mainnet/Testnet/Regtest activation

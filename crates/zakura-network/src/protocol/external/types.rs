@@ -182,7 +182,7 @@ impl Default for Nonce {
 mod test {
     use super::*;
     use crate::constants::{
-        CURRENT_NETWORK_PROTOCOL_VERSION, NU8_PROTOCOL_VERSION, NU7_PROTOCOL_VERSION,
+        CURRENT_NETWORK_PROTOCOL_VERSION, NU7_PROTOCOL_VERSION, NU8_PROTOCOL_VERSION,
     };
 
     #[test]

@@ -669,12 +669,7 @@ pub(crate) fn write<W: io::Write + ?Sized>(tx: &V7Ref<'_>, writer: &mut W) -> io
 
     writer.write_u32::<LittleEndian>(V7_VERSION_GROUP_ID)?;
     writer.write_u32::<LittleEndian>(u32::from(tx.network_upgrade.branch_id().ok_or_else(
-        || {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "NU8 has no consensus branch ID",
-            )
-        },
+        || io::Error::new(io::ErrorKind::InvalidData, "NU8 has no consensus branch ID"),
     )?))?;
     writer.write_u32::<LittleEndian>(tx.expiry_height.0)?;
 

@@ -288,7 +288,6 @@ pub(crate) fn read<R: io::Read>(
             "v7 transaction must have a NU7.1 or later consensus branch ID",
         ));
     }
-    let lock_time: LockTime = reader.read_value()?;
     let expiry_height = block::Height(reader.read_u32::<LittleEndian>()?);
 
     let deltas: Vec<RawDelta> = reader.read_value()?;
@@ -306,9 +305,11 @@ pub(crate) fn read<R: io::Read>(
     let effect = |bundle| payload_of(&effects, bundle);
     let auth = |bundle| payload_of(&auths, bundle);
 
-    let (inputs, outputs) = match effect(BundleKind::Transparent) {
+    // ZIP 248 takes the lock time to be 0 when the transparent bundle has no inputs, and
+    // so encodes none.
+    let (inputs, outputs, lock_time) = match effect(BundleKind::Transparent) {
         Some(effect) => read_transparent(effect, auth(BundleKind::Transparent))?,
-        None => (Vec::new(), Vec::new()),
+        None => (Vec::new(), Vec::new(), LockTime::unlocked()),
     };
     let coinbase = effect(BundleKind::Coinbase)
         .map(|effect| decode_payload(effect, read_coinbase))
@@ -397,16 +398,21 @@ impl TrustedPreallocate for InputEffects {
     }
 }
 
-/// Decodes the transparent bundle, whose authorizing data is present exactly when it
-/// spends at least one input.
+/// Decodes the transparent bundle, and the transaction's lock time, which it encodes
+/// exactly when it spends at least one input, as it does its authorizing data.
 fn read_transparent(
     effect: &[u8],
     auth: Option<&[u8]>,
-) -> Result<(Vec<transparent::Input>, Vec<transparent::Output>), SerializationError> {
-    let (input_effects, outputs) = decode_payload(effect, |reader| {
+) -> Result<(Vec<transparent::Input>, Vec<transparent::Output>, LockTime), SerializationError> {
+    let (input_effects, outputs, lock_time) = decode_payload(effect, |reader| {
         let inputs: Vec<InputEffects> = reader.read_value()?;
         let outputs: Vec<transparent::Output> = reader.read_value()?;
-        Ok((inputs, outputs))
+        let lock_time = if inputs.is_empty() {
+            LockTime::unlocked()
+        } else {
+            reader.read_value()?
+        };
+        Ok((inputs, outputs, lock_time))
     })?;
     if input_effects.is_empty() && outputs.is_empty() {
         return Err(parse("an empty v7 transparent bundle must be omitted"));
@@ -436,7 +442,7 @@ fn read_transparent(
             sequence: effects.sequence,
         })
         .collect();
-    Ok((inputs, outputs))
+    Ok((inputs, outputs, lock_time))
 }
 
 fn read_coinbase(
@@ -670,7 +676,6 @@ pub(crate) fn write<W: io::Write + ?Sized>(tx: &V7Ref<'_>, writer: &mut W) -> io
             )
         },
     )?))?;
-    tx.lock_time.zcash_serialize(writer)?;
     writer.write_u32::<LittleEndian>(tx.expiry_height.0)?;
 
     let deltas = tx.pool_deltas().nonzero();
@@ -739,7 +744,7 @@ impl V7Ref<'_> {
     }
 
     /// Writes the transparent effecting data: each input's previous output and sequence
-    /// number, and the outputs.
+    /// number, the outputs, and the lock time when there are inputs.
     pub(super) fn write_transparent_effects<W: io::Write + ?Sized>(
         &self,
         writer: &mut W,
@@ -753,6 +758,9 @@ impl V7Ref<'_> {
         CompactSizeMessage::try_from(self.outputs.len())?.zcash_serialize(writer)?;
         for output in self.outputs {
             output.zcash_serialize(writer)?;
+        }
+        if !self.inputs.is_empty() {
+            self.lock_time.zcash_serialize(writer)?;
         }
         Ok(())
     }

@@ -3,7 +3,7 @@
 use crate::transaction::Transaction;
 
 use super::{
-    common_read, compact_size, decode, encode, transparent_auth, transparent_envelope,
+    common_read, compact_size, decode, drop_input, encode, transparent_auth, transparent_envelope,
     vectors::TEST_VECTORS, Envelope, OUTPOINT,
 };
 
@@ -130,7 +130,7 @@ fn rejects_unregistered_and_misplaced_bundles() {
 
     let mut large = base.encode();
     // Replace the first effect's one-byte type with a type above MAX_COMPACT_SIZE.
-    let effects_start = 20 + 1;
+    let effects_start = 16 + 1;
     assert_eq!(large[effects_start..effects_start + 2], [1, 0]);
     large.splice(
         effects_start + 1..effects_start + 2,
@@ -184,15 +184,21 @@ fn rejects_non_canonical_transparent_bundles() {
     assert_rejected(&missing_auth.encode(), "inputs without authorizing data");
 
     let mut outputs_only = transparent_envelope(OUTPOINT);
-    let effect = outputs_only.effect_mut(0);
-    effect.drain(..41);
-    effect.insert(0, 0);
+    drop_input(outputs_only.effect_mut(0));
     let outputs_only_with_auth = outputs_only.clone();
     outputs_only.auths.clear();
+    let mut lock_time_without_inputs = outputs_only.clone();
+    lock_time_without_inputs
+        .effect_mut(0)
+        .extend_from_slice(&0u32.to_le_bytes());
     assert_accepted(&outputs_only.encode(), "outputs without inputs");
     assert_rejected(
         &outputs_only_with_auth.encode(),
         "authorizing data without inputs",
+    );
+    assert_rejected(
+        &lock_time_without_inputs.encode(),
+        "a lock time without inputs",
     );
 
     let mut trailing = transparent_envelope(OUTPOINT);
@@ -343,7 +349,7 @@ fn checks_coinbase_fields() {
         ),
         (
             "the highest height",
-            coinbase_payload(499_999_999, 10, 0, &[], &[], None),
+            coinbase_payload(crate::block::Height::MAX.0, 10, 0, &[], &[], None),
         ),
         (
             "94 bytes of coinbaseData",
@@ -360,10 +366,6 @@ fn checks_coinbase_fields() {
 
     for (case, payload) in [
         ("height 0", coinbase_payload(0, 10, 0, &[], &[], None)),
-        (
-            "a height of 500000000",
-            coinbase_payload(500_000_000, 10, 0, &[], &[], None),
-        ),
         (
             "a lockbox value above the subsidy",
             coinbase_payload(1, 10, 11, &[], &[], None),

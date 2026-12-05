@@ -185,7 +185,9 @@ unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 
 # List of URLs for allowed Git repositories
-allow-git = []
+# TEMPORARY: Common's ZIP 248 lock time move, patched in the root Cargo.toml until a
+# Common release includes it.
+allow-git = ["https://github.com/zakura-core/common"]
 
 [sources.allow-org]
 github = [

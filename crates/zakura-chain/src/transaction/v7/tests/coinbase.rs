@@ -32,7 +32,7 @@ pub(super) fn v7_coinbase_envelope(height: u32) -> Envelope {
     envelope.effects.push((0, 0, outputs_only));
     envelope
         .effects
-        .push((1, 0, coinbase_payload(height, 10, 0, b"miner", &[], None)));
+        .push((1, 0, coinbase_payload(height, 10, &[], b"miner", &[], None)));
     envelope
 }
 

@@ -24,8 +24,8 @@ use crate::{
     primitives::{Groth16Proof, Halo2Proof},
     sapling,
     serialization::{
-        AtLeastOne, CompactSizeMessage, ReadZcashExt, SerializationError, TrustedPreallocate,
-        ZcashDeserialize, ZcashReader, ZcashSerialize,
+        AtLeastOne, CompactSize64, CompactSizeMessage, ReadZcashExt, SerializationError,
+        TrustedPreallocate, ZcashDeserialize, ZcashReader, ZcashSerialize,
     },
     transaction::{serialize::orchard_allowed_flag_bits, LockTime, Transaction},
     transparent,
@@ -34,7 +34,8 @@ use crate::{
 use super::{
     deltas::PoolDeltas,
     fields::{
-        CoinbaseBundle, CoinbaseError, MinerPoll, MinerSignal, V7Fields, MAX_COINBASE_DATA_LEN,
+        CoinbaseBundle, CoinbaseError, LockboxDeposit, LockboxId, MinerPoll, MinerSignal, V7Fields,
+        MAX_COINBASE_DATA_LEN,
     },
     registry::{BundleId, BundleKind, Registration, MAX_MAP_ENTRIES},
     V7Ref,
@@ -49,6 +50,10 @@ pub(super) const SIGHASH_VARIANT_0: u8 = 0;
 /// The field encoding of a `sighashInfo` selecting sighash variant 0, which has no
 /// associated data: `sizeSighashInfo = 1` followed by `sighashVariant = 0`.
 pub(super) const SIGHASH_INFO_V0: [u8; 2] = [0x01, SIGHASH_VARIANT_0];
+
+/// The largest value that `zcash_primitives` reads as a `compactSize`, which bounds a
+/// `lockboxId`. It is above the [`CompactSizeMessage`] bound.
+const MAX_COMPACT_SIZE: u64 = 0x0200_0000;
 
 fn parse(message: &'static str) -> SerializationError {
     SerializationError::Parse(message)
@@ -450,7 +455,19 @@ fn read_coinbase(
 ) -> Result<CoinbaseBundle, SerializationError> {
     let height = block::Height(reader.read_u32::<LittleEndian>()?);
     let block_subsidy: Amount<NonNegative> = reader.read_value()?;
-    let lockbox_value: Amount<NonNegative> = reader.read_value()?;
+    let deposit_count: CompactSizeMessage = reader.read_value()?;
+    // Each entry is read before it is stored, so a large count allocates nothing.
+    let mut lockbox_deposits = Vec::new();
+    for _ in 0..usize::from(deposit_count) {
+        let lockbox_id = u64::from(reader.read_value::<CompactSize64>()?);
+        if lockbox_id > MAX_COMPACT_SIZE {
+            return Err(parse("a lockboxId is above MAX_COMPACT_SIZE"));
+        }
+        lockbox_deposits.push(LockboxDeposit {
+            lockbox_id: LockboxId::new(u32::try_from(lockbox_id)?),
+            value: reader.read_value()?,
+        });
+    }
     let coinbase_data_len: CompactSizeMessage = reader.read_value()?;
     // Check the length before reading the data, so a long one allocates nothing.
     if usize::from(coinbase_data_len) > MAX_COINBASE_DATA_LEN {
@@ -478,7 +495,7 @@ fn read_coinbase(
     CoinbaseBundle::new(
         height,
         block_subsidy,
-        lockbox_value,
+        lockbox_deposits,
         coinbase_data,
         miner_poll,
     )
@@ -810,7 +827,12 @@ pub(super) fn write_coinbase<W: io::Write + ?Sized>(
 ) -> io::Result<()> {
     writer.write_u32::<LittleEndian>(coinbase.height().0)?;
     coinbase.block_subsidy().zcash_serialize(writer)?;
-    coinbase.lockbox_value().zcash_serialize(writer)?;
+    let lockbox_deposits = coinbase.lockbox_deposits();
+    CompactSizeMessage::try_from(lockbox_deposits.len())?.zcash_serialize(writer)?;
+    for deposit in lockbox_deposits {
+        CompactSize64::from(u64::from(deposit.lockbox_id.id())).zcash_serialize(writer)?;
+        deposit.value.zcash_serialize(writer)?;
+    }
     let coinbase_data = coinbase.coinbase_data();
     CompactSizeMessage::try_from(coinbase_data.len())?.zcash_serialize(writer)?;
     writer.write_all(coinbase_data)?;

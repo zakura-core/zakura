@@ -540,7 +540,7 @@ pub enum SubsidyError {
     #[error("v7 coinbase blockSubsidy does not match the block subsidy")]
     V7CoinbaseSubsidyMismatch,
 
-    #[error("v7 coinbase lockboxValue does not match the lockbox deposit of the block")]
+    #[error("v7 coinbase lockbox deposits do not match the lockbox deposits of the block")]
     V7CoinbaseLockboxMismatch,
 
     #[error(

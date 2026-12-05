@@ -1222,9 +1222,16 @@ fn assert_v7_coinbase(json: &Value, height: Height, fees: i64) -> Result<BTreeMa
     let subsidy = coinbase["blockSubsidyZat"]
         .as_i64()
         .ok_or_else(|| eyre!("blockSubsidyZat: {coinbase}"))?;
-    let lockbox = coinbase["lockboxValueZat"]
+    let deposits = coinbase["lockboxDeposits"]
+        .as_array()
+        .ok_or_else(|| eyre!("lockboxDeposits: {coinbase}"))?;
+    let [deposit] = deposits.as_slice() else {
+        return Err(eyre!("one lockbox deposit: {coinbase}"));
+    };
+    assert_eq!(deposit["lockboxId"], 0, "the deferred pool's lockbox");
+    let lockbox = deposit["valueZat"]
         .as_i64()
-        .ok_or_else(|| eyre!("lockboxValueZat: {coinbase}"))?;
+        .ok_or_else(|| eyre!("valueZat: {coinbase}"))?;
     assert_eq!(
         lockbox,
         subsidy * signed(LOCKBOX_PERCENT) / 100,
@@ -1297,8 +1304,8 @@ enum CoinbaseFault {
     /// `blockSubsidy` is one zatoshi short, and so are the coinbase delta and the miner's
     /// output.
     SubsidyBelowSchedule,
-    /// `lockboxValue` is one zatoshi more than the lockbox deposit, and the coinbase delta
-    /// and the miner's output are one zatoshi less.
+    /// The lockbox deposit is one zatoshi more than the funding streams deposit, and the
+    /// coinbase delta and the miner's output are one zatoshi less.
     LockboxAboveDeposit,
     /// The coinbase delta is the subsidy less the lockbox deposit, without the ZIP 235
     /// fee contribution, and the miner is paid that contribution too.
@@ -1342,7 +1349,7 @@ fn add_coinbase_fault(
         .ok_or_else(|| eyre!("a v7 coinbase has a coinbase bundle"))?;
     let mut height = bundle.height();
     let mut subsidy = bundle.block_subsidy();
-    let mut lockbox = bundle.lockbox_value();
+    let mut deposits = bundle.lockbox_deposits().to_vec();
     let (data, poll) = (
         bundle.coinbase_data().to_vec(),
         bundle.miner_poll().cloned(),
@@ -1379,12 +1386,19 @@ fn add_coinbase_fault(
             -1
         }
         CoinbaseFault::LockboxAboveDeposit => {
-            lockbox = (lockbox + one)?;
+            let deposit = deposits
+                .first_mut()
+                .ok_or_else(|| eyre!("the coinbase deposits into the lockbox"))?;
+            deposit.value = (deposit.value + one)?;
             deltas.coinbase = (deltas.coinbase - one.constrain()?)?;
             -1
         }
         CoinbaseFault::DeltaIgnoresNsmContribution => {
-            let ignored = delta(i64::from(subsidy) - i64::from(lockbox))?;
+            let deposited: i64 = deposits
+                .iter()
+                .map(|deposit| i64::from(deposit.value))
+                .sum();
+            let ignored = delta(i64::from(subsidy) - deposited)?;
             let contribution = i64::from((ignored - deltas.coinbase)?);
             assert!(
                 contribution > 0,
@@ -1411,7 +1425,7 @@ fn add_coinbase_fault(
         *miner = Output::new(value, miner.lock_script.clone());
     }
     v7_fields.coinbase = Some(
-        CoinbaseBundle::new(height, subsidy, lockbox, data, poll)
+        CoinbaseBundle::new(height, subsidy, deposits, data, poll)
             .map_err(|error| eyre!("{error:?}"))?,
     );
     Ok(())

@@ -17,7 +17,7 @@ use zakura_chain::{
         v7::{CoinbaseBundle, MinerPoll, MinerSignal, V7Fields, ValueDeltas},
         LockTime,
     },
-    transparent::{self, Input, OutPoint, Output},
+    transparent::{self, Input, OutPoint, Output, PqInput, PqLock, PqOutput, PqParameters},
 };
 
 use super::*;
@@ -200,4 +200,91 @@ fn v7_shielded_transaction_object() {
     json["hex"] = "[elided]".into();
     json["ironwood"]["proof"] = "[elided]".into();
     insta::assert_json_snapshot!("v7_shielded_transaction", json);
+}
+
+fn pq_output(zatoshis: i64, commitment: u8) -> PqOutput {
+    PqOutput {
+        value: zatoshis.try_into().expect("valid amount"),
+        lock: PqLock {
+            parameters: PqParameters::Bonsai,
+            commitment: [commitment; transparent::PQ_COMMITMENT_BYTES],
+        },
+    }
+}
+
+/// A v7 transaction lists its post-quantum (PQ) inputs in `pqvin` and its PQ outputs in
+/// `pqvout`. PQ output `j` has the output index `k + j`, where `k` is the number of
+/// legacy outputs, because that is its outpoint index.
+#[test]
+fn v7_pq_transaction_object() {
+    let _init_guard = zakura_test::init();
+    let tx = v7(
+        vec![Input::PrevOut {
+            outpoint: OutPoint {
+                hash: transaction::Hash([1; 32]),
+                index: 0,
+            },
+            unlock_script: transparent::Script::new(&[0x51]),
+            sequence: u32::MAX,
+        }],
+        vec![output(40_000), output(30_000)],
+        None,
+        V7Fields {
+            value_deltas: ValueDeltas {
+                transparent: amount(10_000),
+                fee: amount(-10_000),
+                ..ValueDeltas::default()
+            },
+            coinbase: None,
+            pq_inputs: vec![PqInput {
+                outpoint: OutPoint {
+                    hash: transaction::Hash([2; 32]),
+                    index: 3,
+                },
+                sequence: 7,
+                unlock_script: transparent::Script::new(&[0x05, 1, 2, 3, 4, 5]),
+            }],
+            pq_outputs: vec![pq_output(20_000, 0xaa), pq_output(10_000, 0xbb)],
+        },
+    );
+
+    let json = transaction_json(tx);
+    assert_eq!(json["vin"].as_array().map(Vec::len), Some(1));
+    assert_eq!(json["vout"].as_array().map(Vec::len), Some(2));
+    assert_eq!(
+        json["pqvin"],
+        serde_json::json!([{
+            "txid": transaction::Hash([2; 32]).encode_hex::<String>(),
+            "vout": 3,
+            "scriptSig": { "hex": "050102030405" },
+            "sequence": 7,
+        }])
+    );
+    assert_eq!(json["pqvout"][0]["n"], 2);
+    assert_eq!(json["pqvout"][1]["n"], 3);
+    assert_eq!(
+        json["pqvout"][0],
+        serde_json::json!({
+            "value": 0.0002,
+            "valueZat": 20_000,
+            "n": 2,
+            "parameterSet": "bonsai",
+            "format": 0,
+            "scheme": 1,
+            "commitment": "aa".repeat(transparent::PQ_COMMITMENT_BYTES),
+        })
+    );
+    insta::assert_json_snapshot!("v7_pq_transaction", json);
+}
+
+/// A transaction without PQ inputs or outputs has no `pqvin` or `pqvout` field, so its
+/// verbose output is unchanged.
+#[test]
+fn transaction_without_pq_omits_pq_fields() {
+    let _init_guard = zakura_test::init();
+    let tx = v7(Vec::new(), vec![output(90_000)], None, V7Fields::default());
+
+    let json = transaction_json(tx);
+    assert!(json.get("pqvin").is_none());
+    assert!(json.get("pqvout").is_none());
 }

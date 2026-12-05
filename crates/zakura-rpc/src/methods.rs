@@ -1396,6 +1396,24 @@ fn rejects_template(error: &zakura_consensus::BoxError) -> bool {
         .is_some_and(zakura_consensus::VerifyBlockError::rejects_template)
 }
 
+/// Whether a solve may publish over BPv1 before state admission, once its parent is the best
+/// tip and its proof of work holds.
+///
+/// Only a compact solve of a server template qualifies. Peers close a session that sends an
+/// invalid header, so the solve must keep the prepared time: preparation checked that header
+/// against the parent's time and difficulty rules, and the proof of work check covers the nonce
+/// and solution. A solve with a new time publishes after admission. A network that waives proof
+/// of work never relays before commit, as in state's optimistic relay rule.
+fn may_publish_bpv1_early(
+    submission: MinedBlockSubmission,
+    keeps_prepared_time: bool,
+    network: &Network,
+) -> bool {
+    submission == MinedBlockSubmission::CompactHeader
+        && keeps_prepared_time
+        && !network.disable_pow()
+}
+
 /// A type alias for the last event logged by the server.
 pub type LoggedLastEvent = watch::Receiver<Option<(String, tracing::Level, chrono::DateTime<Utc>)>>;
 
@@ -1983,6 +2001,7 @@ where
         submitted_at: std::time::Instant,
         submission: MinedBlockSubmission,
         server_transaction_bytes: Option<Arc<[u8]>>,
+        keeps_prepared_time: bool,
     ) -> Result<SubmitBlockResponse> {
         let block_verifier_router = self.gbt.block_verifier_router();
         let height = block
@@ -2003,6 +2022,25 @@ where
                 .saturating_add(transactions.len()),
             None => block.zcash_serialized_size(),
         };
+        let bpv1_proposer = self.gbt.bpv1_proposer();
+        let check_early_bpv1 =
+            (may_publish_bpv1_early(submission, keeps_prepared_time, &self.network)
+                && bpv1_proposer.is_some()
+                && server_transaction_bytes.is_some())
+            .then(|| {
+                let tip = self.latest_chain_tip.clone();
+                let network = self.network.clone();
+                let header = block.header.clone();
+                Box::new(move || {
+                    tip.best_tip_hash() == Some(header.previous_block_hash)
+                        && zakura_consensus::proof_of_work_is_valid(
+                            &header,
+                            &network,
+                            &height,
+                            &block_hash,
+                        )
+                }) as Box<dyn Fn() -> bool + Send + Sync>
+            });
         let lifecycle = submission_lifecycle::Submission {
             block,
             hash: block_hash,
@@ -2018,8 +2056,9 @@ where
             submission_lifecycle::RelayPolicy::AfterStateAdmission {
                 pending_blocks: self.gbt.pending_blocks(),
                 optimistic_block_inventory: self.gbt.optimistic_block_inventory(),
-                bpv1_proposer: self.gbt.bpv1_proposer(),
+                bpv1_proposer,
                 server_transaction_bytes,
+                check_early_bpv1,
             },
             move |outcome| {
                 let submission_lifecycle::VerificationOutcome::Completed(result) =
@@ -4161,8 +4200,14 @@ where
                 }
             },
         };
-        self.run_mined_block_lifecycle(block, submitted_at, MinedBlockSubmission::FullBlock, None)
-            .await
+        self.run_mined_block_lifecycle(
+            block,
+            submitted_at,
+            MinedBlockSubmission::FullBlock,
+            None,
+            false,
+        )
+        .await
     }
 
     async fn submit_solution(
@@ -4205,6 +4250,7 @@ where
                 submitted_at,
                 MinedBlockSubmission::CompactHeader,
                 resolved.server_transaction_bytes,
+                resolved.keeps_prepared_time,
             )
             .await?;
         if response == SubmitBlockResponse::Accepted {

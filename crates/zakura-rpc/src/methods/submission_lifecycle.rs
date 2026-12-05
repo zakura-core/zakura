@@ -72,10 +72,14 @@ pub(super) enum RelayPolicy {
     AfterStateAdmission {
         pending_blocks: PendingBlockRegistry,
         optimistic_block_inventory: bool,
-        /// Publishes the block over BPv1 once, when state admission authorizes relay or, if it
-        /// never does, when the block commits.
+        /// Publishes the block over BPv1 once: before admission when `check_early_bpv1`
+        /// passes, when state admission authorizes relay, or, if neither happens, when the
+        /// block commits.
         bpv1_proposer: Option<Arc<dyn Bpv1ProposerHook>>,
         server_transaction_bytes: Option<Arc<[u8]>>,
+        /// Checks the parent and proof of work of a compact server-template solve, which
+        /// lets BPv1 publish it before state admission.
+        check_early_bpv1: Option<Box<dyn Fn() -> bool + Send + Sync>>,
     },
     TrustedSubmission {
         registration: PendingBlockRegistration,
@@ -139,7 +143,22 @@ impl RelayPolicy {
         }
     }
 
-    fn publish_bpv1(&self, block: &Arc<Block>, hash: block::Hash, height: Height, stage: &str) {
+    /// Whether BPv1 may publish the block before state admission.
+    fn solution_ready_for_bpv1(&self) -> bool {
+        matches!(
+            self,
+            Self::AfterStateAdmission { check_early_bpv1: Some(check), .. } if check()
+        )
+    }
+
+    /// Hands the block to BPv1. Returns whether BPv1 published it.
+    fn publish_bpv1(
+        &self,
+        block: &Arc<Block>,
+        hash: block::Hash,
+        height: Height,
+        stage: &str,
+    ) -> bool {
         let published = match self {
             Self::AfterStateAdmission {
                 bpv1_proposer: Some(bpv1),
@@ -154,9 +173,15 @@ impl RelayPolicy {
                 bpv1_proposer: Some(bpv1),
                 ..
             } => bpv1.publish_solved_block(block.clone(), height),
-            _ => return,
+            _ => return false,
         };
-        tracing::debug!(?hash, ?height, published, stage, "bpv1 solved-block hook");
+        match published {
+            Ok(()) => tracing::debug!(target: "bpv1_stage", block_id = %hash, ?height,
+                published = true, stage, "publish_rpc"),
+            Err(skip) => tracing::debug!(target: "bpv1_stage", block_id = %hash, ?height,
+                published = false, stage, reason = skip.label(), "publish_rpc"),
+        }
+        published.is_ok()
     }
 
     fn retire_bpv1(&self, hash: block::Hash) {
@@ -278,7 +303,19 @@ impl Submission {
             let mut admitted_registration = None;
             let mut relay_signal = None;
             let mut relay_requested = false;
-            let mut bpv1_attempted = false;
+            // A compact solve of a server template whose parent is the best tip publishes
+            // before admission, ahead of the early announcement. The publish runs before
+            // the first poll of `verification`, so it delays the commit, the early
+            // announcement and legacy relay by its own run time: one Equihash check and a
+            // hash of the body, at most `MAX_BLOCK_BYTES`. In exchange, BPv1 peers get the
+            // block a whole state admission earlier. A solve of an evicted template also
+            // encodes its body again; that case is rare.
+            //
+            // A skipped publish is final. A retry after admission would hash the body again
+            // and record a second skip for the same block.
+            let mut bpv1_attempted = policy.solution_ready_for_bpv1();
+            let mut bpv1_published = bpv1_attempted
+                && policy.publish_bpv1(&self.block, self.hash, self.height, "solution_ready");
             let result = tokio::select! {
                 biased;
                 // A completed verification supersedes the opportunity to relay early.
@@ -319,8 +356,13 @@ impl Submission {
                         }
                         // BPv1 serializes and hashes the block before it publishes, so it
                         // runs after the early announcement is queued.
-                        if publish_early {
-                            policy.publish_bpv1(&self.block, self.hash, self.height, "admitted");
+                        if publish_early && !bpv1_attempted {
+                            bpv1_published = policy.publish_bpv1(
+                                &self.block,
+                                self.hash,
+                                self.height,
+                                "admitted",
+                            );
                             bpv1_attempted = true;
                         }
                     }
@@ -330,14 +372,14 @@ impl Submission {
             if !bpv1_attempted && matches!(result, VerificationOutcome::Completed(Ok(_))) {
                 policy.publish_bpv1(&self.block, self.hash, self.height, "committed");
             }
-            // BPv1 published at admission, but the commit failed. A duplicate verdict means
+            // BPv1 published before commit, but the commit failed. A duplicate verdict means
             // the block is already in state, so BPv1 keeps relaying it.
             let commit_failed = matches!(
                 &result,
                 VerificationOutcome::Completed(verified)
                     if verified.is_err() && !is_duplicate(verified)
             );
-            if bpv1_attempted && commit_failed {
+            if bpv1_published && commit_failed {
                 policy.retire_bpv1(self.hash);
             }
             let (registration, duplicate_body) = match policy {

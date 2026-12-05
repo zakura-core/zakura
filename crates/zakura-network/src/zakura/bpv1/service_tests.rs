@@ -158,7 +158,7 @@ fn sampled_part_hash_is_deterministic_and_picks_about_one_in_sixteen() {
 
 #[tokio::test]
 async fn bpv1_proposer_hook_handles_post_nu7_pre_nu7_reuse_and_pool_coinbase() {
-    use zakura_node_services::bpv1_proposer::Bpv1ProposerHook;
+    use zakura_node_services::bpv1_proposer::{Bpv1ProposerHook, Bpv1PublishSkip};
 
     let network = regtest_nu7_at(10);
     let shutdown = CancellationToken::new();
@@ -199,14 +199,15 @@ async fn bpv1_proposer_hook_handles_post_nu7_pre_nu7_reuse_and_pool_coinbase() {
         .expect("header-only refresh reuses encoding");
     assert_eq!(&payload2[..3], b"BP\x01");
 
-    // 4. Pool-built coinbase without a BPv1 commitment returns false (falls back to existing relay).
+    // 4. Pool-built coinbase without a BPv1 commitment falls back to existing relay.
     let pool_cb = build_v6_coinbase(Height(12), &[0x51], 1_000_000, vec![], &[]);
     let pool_block = Arc::new(block_of(
         lcr,
         vec![Arc::new(pool_cb), Arc::new(tx1.clone())],
     ));
-    assert!(
-        !Bpv1ProposerHook::publish_solved_block(&handle_a, pool_block, Height(12)),
+    assert_eq!(
+        Bpv1ProposerHook::publish_solved_block(&handle_a, pool_block, Height(12)),
+        Err(Bpv1PublishSkip::NoCommitment),
         "pool-built coinbase without commitment must fall back to existing relay"
     );
 
@@ -215,8 +216,9 @@ async fn bpv1_proposer_hook_handles_post_nu7_pre_nu7_reuse_and_pool_coinbase() {
     full_script.extend_from_slice(&payload2);
     let cb = committed_coinbase(Height(12), &full_script);
     let solved = Arc::new(block_of(lcr, vec![Arc::new(cb), Arc::new(tx1)]));
-    assert!(
+    assert_eq!(
         Bpv1ProposerHook::publish_solved_block(&handle_a, solved, Height(12)),
+        Ok(()),
         "committed post-NU7 block must publish via BPv1ProposerHook"
     );
 
@@ -233,8 +235,16 @@ async fn bpv1_proposer_hook_handles_post_nu7_pre_nu7_reuse_and_pool_coinbase() {
     let bytes = prepared.transactions.zcash_serialize_to_vec().unwrap();
     let mut changed = bytes.clone();
     *changed.last_mut().unwrap() ^= 1;
-    assert!(!handle_a.publish_prepared_server_block(prepared.clone(), Height(12), &changed));
-    assert!(handle_a.publish_prepared_server_block(prepared, Height(12), &bytes));
+    // Server bytes that miss the block key no prepared body, so publication
+    // hashes the block's own body, which the commitment encodes.
+    assert_eq!(
+        handle_a.publish_prepared_server_block(prepared.clone(), Height(12), &changed),
+        Ok(())
+    );
+    assert_eq!(
+        handle_a.publish_prepared_server_block(prepared, Height(12), &bytes),
+        Ok(())
+    );
 
     shutdown.cancel();
 }
@@ -345,8 +355,9 @@ async fn empty_template_commitment_matches_and_keeps_issued_templates() {
     let script = [&[0x6a, 0x23][..], &payload].concat();
     let cb = committed_coinbase(Height(12), &script);
     let solved = Arc::new(block_of(lcr, vec![Arc::new(cb), Arc::new(tx)]));
-    assert!(
+    assert_eq!(
         Bpv1ProposerHook::publish_solved_block(&handle_a, solved, Height(12)),
+        Ok(()),
         "the precompute must not evict an issued template"
     );
 
@@ -354,6 +365,88 @@ async fn empty_template_commitment_matches_and_keeps_issued_templates() {
     assert_eq!(
         handle_a.prepare_template_commitment([0x5a; 32], Height(12), &[], &[]),
         Some(precomputed)
+    );
+
+    shutdown.cancel();
+}
+
+/// A miner can solve a template many refreshes old. When the proposer has
+/// evicted that template's encoding, a solve of a commitment this node issued
+/// encodes the body again and publishes. Every solve that BPv1 leaves to
+/// existing relay returns why.
+#[tokio::test]
+async fn evicted_prepared_template_reencodes_on_demand_and_never_silently_aborts() {
+    use super::proposer::MAX_PREPARED_ENCODINGS;
+    use zakura_node_services::bpv1_proposer::{Bpv1ProposerHook, Bpv1PublishSkip};
+
+    let network = regtest_nu7_at(10);
+    let shutdown = CancellationToken::new();
+    let (id_a, id_b) = (node_id(57), node_id(58));
+    let tiny = |id| {
+        start(
+            Profile::TINY,
+            network.clone(),
+            id,
+            Bpv1Ports::default(),
+            &shutdown,
+        )
+    };
+    let ((svc_a, handle_a), (svc_b, handle_b)) = (tiny(id_a), tiny(id_b));
+    connect(&svc_a, id_a, &svc_b, id_b, &shutdown);
+
+    let (lcr, height) = ([0x44; 32], Height(12));
+    let issue = |handle: &Bpv1Handle, tag: u8| {
+        let tx = build_v6_tx(height, tag);
+        let tx_bytes = tx.zcash_serialize_to_vec().unwrap();
+        let payload = handle
+            .prepare_template_commitment(lcr, height, &[tx.unmined_id()], &tx_bytes)
+            .expect("post-NU7 template with live peer gets commitment");
+        (tx, payload)
+    };
+    let solve = |tx: Transaction, payload: &[u8]| {
+        let script = [&[0x6a, 0x23][..], payload].concat();
+        let cb = committed_coinbase(height, &script);
+        Arc::new(block_of(lcr, vec![Arc::new(cb), Arc::new(tx)]))
+    };
+
+    // Two more bodies than the proposer keeps evict the first two encodings.
+    let issued: Vec<_> = (1..=MAX_PREPARED_ENCODINGS + 2)
+        .map(|tag| issue(&handle_a, u8::try_from(tag).unwrap()))
+        .collect();
+    let (tx, payload) = issued[0].clone();
+    assert_eq!(
+        Bpv1ProposerHook::publish_solved_block(&handle_a, solve(tx, &payload), height),
+        Ok(()),
+        "an evicted template encodes again and publishes"
+    );
+
+    // A body other than the one the commitment encodes does not publish.
+    let (_, payload) = issued[1].clone();
+    assert_eq!(
+        Bpv1ProposerHook::publish_solved_block(
+            &handle_a,
+            solve(build_v6_tx(height, 0x70), &payload),
+            height
+        ),
+        Err(Bpv1PublishSkip::CommitmentMismatch)
+    );
+
+    // Another node's commitment is not this node's to publish.
+    let (tx, payload) = issue(&handle_b, 0x71);
+    assert_eq!(
+        Bpv1ProposerHook::publish_solved_block(&handle_a, solve(tx, &payload), height),
+        Err(Bpv1PublishSkip::NotPrepared)
+    );
+
+    // A coinbase with no commitment goes to existing relay.
+    let pool_cb = build_v6_coinbase(height, &[0x51], 1_000_000, vec![], &[]);
+    let pool_block = Arc::new(block_of(
+        lcr,
+        vec![Arc::new(pool_cb), Arc::new(build_v6_tx(height, 0x72))],
+    ));
+    assert_eq!(
+        Bpv1ProposerHook::publish_solved_block(&handle_a, pool_block, height),
+        Err(Bpv1PublishSkip::NoCommitment)
     );
 
     shutdown.cancel();

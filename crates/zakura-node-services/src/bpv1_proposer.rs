@@ -18,6 +18,47 @@ use zakura_chain::{
 /// 46-byte serialized transparent output; decision-25).
 pub const BPV1_COMMITMENT_NULL_DATA_LEN: usize = 35;
 
+/// Why BPv1 did not publish a solved block. The block still goes out
+/// through existing relay.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Bpv1PublishSkip {
+    /// The block has no transactions.
+    NoCoinbase,
+    /// The coinbase holds no single BPv1 commitment: a pool-built or
+    /// pre-NU7 block, or a template built while BPv1 had no peers.
+    NoCommitment,
+    /// The header, transaction count, or body did not serialize.
+    Serialize,
+    /// No prepared encoding holds the body, and this node issued no recent
+    /// template with the block's commitment, so it cannot be this node's.
+    NotPrepared,
+    /// Encoding the body again on demand failed.
+    EncodeFailed,
+    /// The coinbase is not a form BPv1 receivers accept, such as v5.
+    CoinbaseDecode,
+    /// The header did not parse.
+    HeaderDecode,
+    /// No prepared commitment matches both the coinbase's `C` and the
+    /// header's block commitments.
+    CommitmentMismatch,
+}
+
+impl Bpv1PublishSkip {
+    /// The metric and trace label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NoCoinbase => "no_coinbase",
+            Self::NoCommitment => "no_commitment",
+            Self::Serialize => "serialize",
+            Self::NotPrepared => "not_prepared",
+            Self::EncodeFailed => "encode_failed",
+            Self::CoinbaseDecode => "coinbase_decode",
+            Self::HeaderDecode => "header_decode",
+            Self::CommitmentMismatch => "commitment_mismatch",
+        }
+    }
+}
+
 /// Narrow proposer hook connecting `zakura-rpc` (`getblocktemplate`,
 /// `submitblock`, and trusted block submission) to BPv1's [`ProposerState`].
 pub trait Bpv1ProposerHook: Send + Sync + fmt::Debug {
@@ -77,11 +118,16 @@ pub trait Bpv1ProposerHook: Send + Sync + fmt::Debug {
     /// interleaved seed parts) beside `CommitMined`, waiting on nothing in
     /// legacy broadcast.
     ///
-    /// Returns `true` if the block's v6 coinbase held a valid commitment
-    /// matching a prepared encoding for the same body, and `false` otherwise
-    /// (e.g. pool-built coinbases or external submissions that missed the
-    /// prepared encoding — left cleanly to existing relay).
-    fn publish_solved_block(&self, block: Arc<Block>, height: Height) -> bool;
+    /// Returns `Ok` if the block's v6 coinbase held a valid commitment
+    /// matching an encoding of the same body: a prepared one, or one encoded
+    /// again on demand after eviction for a commitment this node issued.
+    /// Otherwise returns why it skipped the block (e.g. pool-built coinbases),
+    /// which existing relay then carries.
+    fn publish_solved_block(
+        &self,
+        block: Arc<Block>,
+        height: Height,
+    ) -> Result<(), Bpv1PublishSkip>;
 
     /// Publishes a compact solution reconstructed from a server template. The caller must
     /// supply that template's exact serialized transaction list, including its count and coinbase.
@@ -90,7 +136,7 @@ pub trait Bpv1ProposerHook: Send + Sync + fmt::Debug {
         block: Arc<Block>,
         height: Height,
         _server_transactions: &[u8],
-    ) -> bool {
+    ) -> Result<(), Bpv1PublishSkip> {
         self.publish_solved_block(block, height)
     }
 

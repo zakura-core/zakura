@@ -22,6 +22,11 @@ name = "zakura-checkpoints"
 path = "src/bin/zakura-checkpoints/main.rs"
 required-features = ["zakura-checkpoints"]
 
+[[bin]]
+name = "pqnet-smoke"
+path = "src/bin/pqnet-smoke/main.rs"
+required-features = ["pqnet-smoke"]
+
 [features]
 default = []
 
@@ -48,6 +53,25 @@ zakura-checkpoints-offline = [
     "zakura-state"
 ]
 
+# Funds and spends a post-quantum (PQ) output on a live pqnet Regtest node. It turns on
+# NU7.1's placeholder consensus branch ID, which only private chains such as pqnet use.
+pqnet-smoke = [
+    "clap",
+    "dep:eyre",
+    "dep:hex",
+    "dep:serde",
+    "dep:serde_json",
+    "tokio",
+    "dep:zakura-chain",
+    "dep:zakura-node-services",
+    "dep:zcash_protocol",
+    "dep:zcash_transparent",
+    "zakura-chain/pq",
+    "zakura-chain/nu7-1-placeholder",
+    "zakura-node-services/rpc-client",
+    "zcash_transparent/pq"
+]
+
 # Preserve published feature names after removing the obsolete developer tools.
 clap = ["dep:clap"]
 itertools = ["dep:itertools"]
@@ -66,12 +90,17 @@ eyre = { workspace = true, optional = true }
 
 clap = { workspace = true, features = ["derive"], optional = true }
 hex = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true }
 thiserror = { workspace = true, optional = true }
 
 zakura-node-services = { path = "../zakura-node-services", version = "7.0.0", optional = true }
 zakura-chain = { path = "../zakura-chain", version = "17.0.0", optional = true }
+
+# These crates are needed for the pqnet-smoke binary
+zcash_protocol = { workspace = true, optional = true }
+zcash_transparent = { workspace = true, optional = true }
 
 # These crates are needed for the zakura-checkpoints binary
 itertools = { workspace = true, optional = true }

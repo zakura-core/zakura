@@ -477,9 +477,9 @@ async fn address_methods_refuse_invalid_pq_addresses() {
         transparent::PqAddress::new(NetworkKind::Regtest, key(0xa)).to_string(),
         changed,
         mainnet[..mainnet.len() - 10].to_string(),
-        // A second receiver: one string must name one key.
+        // A valid mixed payment UA (Orchard + Bonsai): one lookup string must name one key.
         mainnet_r2(vec![
-            Uitem::Data(Receiver::P2pkh([7; 20])),
+            Uitem::Data(Receiver::Orchard([7; 43])),
             Uitem::Data(pq_receiver(0xa)),
         ]),
     ];

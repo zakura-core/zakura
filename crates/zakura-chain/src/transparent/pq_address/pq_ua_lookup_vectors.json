@@ -227,17 +227,17 @@
       "name": "pq_and_p2pkh",
       "network": "main",
       "address": "tu1su32jwaq937xhg6d005d0udcxqk5uw849fk0xskrrwsfq5f28et5fvt2mc6zz8vfanlxlduhxezugnprf5ssf4hekchgenh555j2ajwx7ysutrhh24sqjyguld",
-      "ua_valid": true,
+      "ua_valid": false,
       "lookup_eligible": false,
-      "note": "Two data items: one string must name one key."
+      "note": "A Bonsai-bearing address must not contain a legacy P2PKH receiver."
     },
     {
       "name": "pq_and_unknown_receiver",
       "network": "main",
       "address": "tu1fkczg0fr7c79wh2surly9dmg3hg534wdpdcj0dlltvgjxq9e6t3nvuvkpk2vcfqynqfagslnaappttue3kz97dnhwnu4dkj62vcm67q9zv5zzkryk49scmpp5tqchxcgt5xp2qs2qgega",
-      "ua_valid": true,
+      "ua_valid": false,
       "lookup_eligible": false,
-      "note": "An unknown data receiver still counts. Catches code that counts only receivers it recognizes."
+      "note": "A Bonsai-bearing address rejects unknown companion receivers under the companion allowlist."
     },
     {
       "name": "orchard_and_pq",
@@ -245,23 +245,23 @@
       "address": "tu14t3w42hl454j2y466gppk4hfaptwtdpz4jlva5m43fez2ufqs420erghqv54g09d5sx6qzgamp0zjx85yjmx6t0qzdwcv0cxuu0zslq4gc266ew85uka3elqvpukw70j6w25cely064wxru64zdrlux2zlf5pd",
       "ua_valid": true,
       "lookup_eligible": false,
-      "note": "A mixed `tu` payment address is valid but names more than a key."
+      "note": "A mixed `tu` payment address with Bonsai and an Orchard-protocol receiver is valid but names more than a key."
     },
     {
       "name": "pq_and_p2pkh",
       "network": "test",
       "address": "tutest1qrpt623l8uhfdyyc0fjq0ylj8c52p2d02tcm6q0wkhyjakjg2kd76dwry760rngxmwlcufpt8yqqthrx9nxq02x2ufxpz74lycgrd3e0skxsmdrgqdgqclddyw",
-      "ua_valid": true,
+      "ua_valid": false,
       "lookup_eligible": false,
-      "note": "Two data items: one string must name one key."
+      "note": "A Bonsai-bearing address must not contain a legacy P2PKH receiver."
     },
     {
       "name": "pq_and_unknown_receiver",
       "network": "test",
       "address": "tutest16mxcxsvh8r5q9tx2js3jglpwaz3h7ndy4swsvk0ka3k4rvtjpz625sdh52s9eqw0624jx429xhnge3zxlt2addud0pa2acl78hngxamjy6p8gw4m76rh94h5mc7lhxuh55zggpqddd78r",
-      "ua_valid": true,
+      "ua_valid": false,
       "lookup_eligible": false,
-      "note": "An unknown data receiver still counts. Catches code that counts only receivers it recognizes."
+      "note": "A Bonsai-bearing address rejects unknown companion receivers under the companion allowlist."
     },
     {
       "name": "orchard_and_pq",
@@ -269,23 +269,23 @@
       "address": "tutest16l9ryd8puznfha90s8mn5zylr7rs2rwcuwu9dtjmnyfj28tsqcg2k29gqrxcm8x9pc9ea8pet0cy5v4jxke3pjf4eud7zxaech7wxw9k52rnxe8hexgh7l590vw77tm737pusmmwdmasehdpat0w6sxymyu4aa",
       "ua_valid": true,
       "lookup_eligible": false,
-      "note": "A mixed `tu` payment address is valid but names more than a key."
+      "note": "A mixed `tu` payment address with Bonsai and an Orchard-protocol receiver is valid but names more than a key."
     },
     {
       "name": "pq_and_p2pkh",
       "network": "regtest",
       "address": "turegtest1x5jsxms4dx5fd20qq47rmerzdahjy0sf7929dtu4ejarjszv739hn2trmtc5xzp4z9xg4sl3vvknxjdd96sr3dw98s90p3j5r9aewdqa4p0zue56vh4qjc495g",
-      "ua_valid": true,
+      "ua_valid": false,
       "lookup_eligible": false,
-      "note": "Two data items: one string must name one key."
+      "note": "A Bonsai-bearing address must not contain a legacy P2PKH receiver."
     },
     {
       "name": "pq_and_unknown_receiver",
       "network": "regtest",
       "address": "turegtest1hg50tpevwwn9ya5pyaqgy94858z09ecjh0w8xxv7waq9nkr0p0zy7xxehz8xnm6h8rl9mt4a7xvy650uwpmgdvwflwfege3h325fdtgzt53kg68cqazgrqltx2qakkmpv44nyyczt7n05",
-      "ua_valid": true,
+      "ua_valid": false,
       "lookup_eligible": false,
-      "note": "An unknown data receiver still counts. Catches code that counts only receivers it recognizes."
+      "note": "A Bonsai-bearing address rejects unknown companion receivers under the companion allowlist."
     },
     {
       "name": "orchard_and_pq",
@@ -293,15 +293,55 @@
       "address": "turegtest1r6n4gvv03aqq4v057js6zcrhz3a5zwuywz60ack6fyp4v0w2a86lfh3q4p2hn2cq6xxl8nwy9h3fr27dqd08f3zv0ucv5pp55fng286erv3k4jc8hvjxnefl6hnufesk7e0pkphf394dhm0tgv69zvycp9ph4g",
       "ua_valid": true,
       "lookup_eligible": false,
-      "note": "A mixed `tu` payment address is valid but names more than a key."
+      "note": "A mixed `tu` payment address with Bonsai and an Orchard-protocol receiver is valid but names more than a key."
     },
     {
       "name": "pq_and_p2sh",
       "network": "main",
       "address": "tu18ehdqjf3nh42ld88hyq8z497ru3qcswacr3t4pg4nndhlppty8s0s9n75u7ldke24ffmm74ye2er9r9zdzxqm5umv9e8re7eklqn5ett9ftzc64t27jqpv9qgj",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "A Bonsai-bearing address must not contain a legacy P2SH receiver."
+    },
+    {
+      "name": "pq_and_sapling",
+      "network": "main",
+      "address": "tu1q2n75ucwc38mdpfyd6xrtz405zvuu32930n84a48qs8wzddgvafkaw84ll85zf864zrkjhjluv26xngp2zerss67emwu07xn2ecmczvapy4ug6qxfngvjc0gdwq2jx6u5a39ffme4a0nju2e86duw7d6d9f70a",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "A Bonsai-bearing address must not contain a Sapling receiver."
+    },
+    {
+      "name": "p2pkh_orchard_and_pq",
+      "network": "main",
+      "address": "tu13m0yu4lqalq00wpz4hmreuhfcytq64xtuphdqpurrfaaf2rxnyvymmgr222yfckqfejrmngtdljuue9ytj6yaheufcfjnf8h99se5ga56vcmms4wvf5nwwp8ve65ezs9znsjmk04pdm0mq0fmc5fq9df74e39z84y35j46anxe4vkk6wgaevpmmutm7qj8jypa",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "P2PKH alongside Orchard and Bonsai is invalid; catches adjacency-only validators."
+    },
+    {
+      "name": "orchard_pq_and_unknown_receiver",
+      "network": "main",
+      "address": "tu1wez4h9xkf6as7s2sn98pp579swpmyhacqswxcmgx04803zhh2qnvddneapmn9749mtrjl66lf0yznnf4ge7xynw54u47xkuhlf895ykhkt4svepf9padweau6lzqsrrun6gc4k3lhp6ejuwcsqgmd7xttux8szgqh5tfy9xgkkem8xyju2w4el75dnzleyq8832xc5mfpqpulas4s9st9",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "Orchard plus Bonsai plus an unknown receiver is invalid; catches validators that stop after finding an allowed pair."
+    },
+    {
+      "name": "orchard_and_pq_with_metadata",
+      "network": "main",
+      "address": "tu105xm3vhfaf96u8n6zwg75pthydg0rr4hzledqasceu70dm9vlz8c4q2da390wtdfq4dm07gvrxhten5ghxnja7w2h87axlx6fa8mww49ty4efhs55a43kzatgkhflekmruaemcxszvumgvshhn04j4v8et7l7myegmf8raq860jw9w",
       "ua_valid": true,
       "lookup_eligible": false,
-      "note": "Two data items."
+      "note": "Permitted metadata items do not count as forbidden companion receivers alongside Bonsai + Orchard."
+    },
+    {
+      "name": "orchard_and_unknown_receiver",
+      "network": "main",
+      "address": "zu1e3a75q6c5uz75lq5vm0z2vxwc8jadmsm07xfhm7pcss4neyqg7leg5hxpewrr06j9hln6agww9jrk00c85fh2jesu6q5vthgkc880grx0k2w467s90sqam0v3fdnwuthvq8zgurrm8xlgmuxl64awm5w2cf0y5",
+      "ua_valid": true,
+      "lookup_eligible": false,
+      "note": "A valid non-Bonsai address with an unknown receiver remains valid for forward compatibility."
     },
     {
       "name": "p2pkh_only",
@@ -526,6 +566,14 @@
       "ua_valid": false,
       "lookup_eligible": false,
       "note": "A PQ receiver's data is exactly 32 bytes."
+    },
+    {
+      "name": "pq_commitment_34_bytes_with_format_scheme_prefix",
+      "network": "main",
+      "address": "tu13u9gday4rneunvzcesee27ze82nuyv62lhp7vx5sjpkweveg947h8vecumrqnks7rlsu7q80hxmt6z69szsqltuu4n",
+      "ua_valid": false,
+      "lookup_eligible": false,
+      "note": "A 34-byte payload prepending format and scheme bytes (00 01) to the commitment is invalid."
     },
     {
       "name": "non_minimal_compact_size_typecode",

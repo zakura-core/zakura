@@ -3,8 +3,7 @@
 //! index, the transparent index skip flag, and finalized rollback.
 //!
 //! The blocks are Mainnet blocks committed through the checkpoint path, which doesn't check
-//! PQ activation, so v7 transactions can carry PQ inputs and outputs at low heights. Committing and
-//! rolling back read stored blocks back, so these tests need the `pq` feature.
+//! PQ activation, so v7 transactions can carry PQ inputs and outputs at low heights.
 
 use std::{collections::HashSet, sync::Arc};
 

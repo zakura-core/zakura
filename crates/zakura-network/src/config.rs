@@ -1478,7 +1478,7 @@ where
 #[serde(deny_unknown_fields)]
 struct DTestnetParameters {
     /// Height at which this chain starts applying the post-quantum transparent output
-    /// rules. Regtest only, and only on a node built with the `pq` feature.
+    /// rules. Regtest only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pq_activation_height: Option<u32>,
     network_name: Option<String>,
@@ -2329,12 +2329,6 @@ where
         initial_nsm_value_balance,
         ..
     } = params;
-
-    if pq_activation_height.is_some() && !cfg!(feature = "pq") {
-        return Err(de::Error::custom(
-            "pq_activation_height requires a node built with the pq feature",
-        ));
-    }
 
     if inherit_activation_heights.is_some() {
         return Err(de::Error::custom(

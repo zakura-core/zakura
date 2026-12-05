@@ -441,7 +441,7 @@ pub trait RpcServer {
     ///
     /// # Notes
     ///
-    /// A build with the `pq` feature also accepts post-quantum (PQ) addresses in `addresses`.
+    /// This RPC also accepts post-quantum (PQ) addresses in `addresses`.
     /// The balance and the received total then include the mined PQ coins locked to them.
     /// `zakura_chain::transparent::PqAddress` defines the PQ address encoding.
     ///
@@ -711,7 +711,7 @@ pub trait RpcServer {
     /// - Only the multi-argument format is used by lightwalletd and this is what we currently support:
     /// <https://github.com/zcash/lightwalletd/blob/631bb16404e3d8b045e74a7c5489db626790b2f6/common/common.go#L97-L102>
     /// - It is recommended that users call the method with start/end heights such that the response can't be too large.
-    /// - A build with the `pq` feature also accepts post-quantum (PQ) addresses. The reply
+    /// - This RPC also accepts post-quantum (PQ) addresses. The reply
     ///   then also lists the mined transactions that send to or spend from the PQ coins locked
     ///   to them, once each, in chain order.
     #[method(name = "getaddresstxids")]
@@ -736,7 +736,7 @@ pub trait RpcServer {
     /// lightwalletd always uses the multi-address request, without chaininfo:
     /// <https://github.com/zcash/lightwalletd/blob/master/frontend/service.go#L402>
     ///
-    /// A build with the `pq` feature also accepts post-quantum (PQ) addresses. The reply then
+    /// This RPC also accepts post-quantum (PQ) addresses. The reply then
     /// also lists the mined, unspent PQ coins locked to them, in chain order with the other
     /// outputs. A PQ coin's `address` is its PQ address, and its `script` is empty, because a
     /// PQ coin has no script. PQ output `j` of a transaction with `n` legacy transparent
@@ -5611,8 +5611,7 @@ enum DGetAddressBalanceRequest {
 pub struct ValidAddresses {
     /// The transparent addresses.
     pub transparent: HashSet<Address>,
-    /// The locks that the post-quantum (PQ) addresses name. Only a build with the `pq` feature
-    /// accepts PQ addresses.
+    /// The locks that the post-quantum (PQ) addresses name.
     pub pq: HashSet<transparent::PqLock>,
 }
 
@@ -5636,7 +5635,6 @@ impl ValidAddresses {
 /// Returns [`server::error::LegacyCode::InvalidAddressOrKey`] for a `tu` string that is not a
 /// PQ address on `network`: another network's, one with another receiver, or an invalid
 /// encoding.
-#[cfg(feature = "pq")]
 fn parse_pq_address(address: &str, network: &Network) -> Option<Result<transparent::PqLock>> {
     match transparent::PqAddress::parse(address, network.kind()) {
         Ok(address) => Some(Ok(address.lock())),
@@ -5648,17 +5646,11 @@ fn parse_pq_address(address: &str, network: &Network) -> Option<Result<transpare
     }
 }
 
-/// Returns `None`: a build without the `pq` feature accepts no PQ address.
-#[cfg(not(feature = "pq"))]
-fn parse_pq_address(_address: &str, _network: &Network) -> Option<Result<transparent::PqLock>> {
-    None
-}
-
 /// A collection of validatable addresses
 pub trait ValidateAddresses {
     /// Parses the addresses of the request on `network`.
     ///
-    /// Each address is a transparent address, or, in a build with the `pq` feature, a
+    /// Each address is a transparent address or a
     /// post-quantum (PQ) address for `network`. `zakura_chain::transparent::PqAddress`
     /// defines the PQ address encoding.
     ///

@@ -1,8 +1,5 @@
 //! Tests for post-quantum (PQ) addresses in `getaddressutxos`, `getaddresstxids` and
 //! `getaddressbalance`.
-//!
-//! A build with the `pq` feature accepts PQ addresses beside transparent addresses. A build
-//! without it refuses them as invalid addresses.
 
 use tower::buffer::Buffer;
 
@@ -21,10 +18,8 @@ use crate::{
 
 use super::vectors::mock_rpc;
 
-#[cfg(feature = "pq")]
 use std::collections::{BTreeMap, HashSet};
 
-#[cfg(feature = "pq")]
 use zakura_chain::{
     amount::Amount,
     block::{self, Height},
@@ -32,20 +27,16 @@ use zakura_chain::{
     transaction,
     transparent::OutputIndex,
 };
-#[cfg(feature = "pq")]
 use zakura_state::{
     AddressUtxos, OutputLocation, PqKeyUtxos, ReadRequest, ReadResponse, TransactionLocation,
     TransparentIndexesUnavailable,
 };
 
-#[cfg(feature = "pq")]
 use zcash_address::unified::{
     Address, Encoding, MetadataItem, PqScheme, Receiver, Revision, Uitem,
 };
-#[cfg(feature = "pq")]
 use zcash_protocol::consensus::NetworkType;
 
-#[cfg(feature = "pq")]
 use crate::methods::{
     GetAddressBalanceResponse, GetAddressTxIdsRequest, GetAddressUtxosResponse,
     GetAddressUtxosResponseObject, Utxo, UtxoAddress,
@@ -64,7 +55,6 @@ fn pq_address(seed: u8) -> transparent::PqAddress {
 }
 
 /// Encodes `items` as a Mainnet Revision 2 Unified Address.
-#[cfg(feature = "pq")]
 fn mainnet_r2(items: Vec<Uitem<Receiver>>) -> String {
     Address::try_from_items(Revision::R2, items)
         .expect("the items form a valid Revision 2 address")
@@ -73,7 +63,6 @@ fn mainnet_r2(items: Vec<Uitem<Receiver>>) -> String {
 
 /// Returns a spelling of [`pq_address`]`(seed)` with an Address Expiry item. It names the
 /// same key, so a server answers it under the canonical string.
-#[cfg(feature = "pq")]
 fn pq_address_with_expiry(seed: u8) -> String {
     mainnet_r2(vec![
         Uitem::Data(pq_receiver(seed)),
@@ -81,7 +70,6 @@ fn pq_address_with_expiry(seed: u8) -> String {
     ])
 }
 
-#[cfg(feature = "pq")]
 fn pq_receiver(seed: u8) -> Receiver {
     Receiver::PqTransparent {
         scheme: PqScheme::Bonsai,
@@ -89,22 +77,18 @@ fn pq_receiver(seed: u8) -> Receiver {
     }
 }
 
-#[cfg(feature = "pq")]
 fn t_address() -> transparent::Address {
     transparent::Address::from_pub_key_hash(NetworkKind::Mainnet, [7; 20])
 }
 
-#[cfg(feature = "pq")]
 fn txid(seed: u8) -> transaction::Hash {
     transaction::Hash([seed; 32])
 }
 
-#[cfg(feature = "pq")]
 fn tip() -> Option<(Height, block::Hash)> {
     Some((Height(10), block::Hash([0x10; 32])))
 }
 
-#[cfg(feature = "pq")]
 fn pq_coin(seed: u8, zatoshis: u64) -> transparent::PqOutput {
     transparent::PqOutput {
         value: Amount::try_from(zatoshis).unwrap(),
@@ -113,7 +97,6 @@ fn pq_coin(seed: u8, zatoshis: u64) -> transparent::PqOutput {
 }
 
 /// Answers the read state's next request, which must be `request`, with `response`.
-#[cfg(feature = "pq")]
 async fn answer(
     read_state: &mut MockService<
         ReadRequest,
@@ -129,7 +112,6 @@ async fn answer(
 
 /// A mixed request returns the transparent outputs and the PQ coins in chain order. A PQ coin
 /// has its normalized PQ address, an empty script, and output index `n + j`.
-#[cfg(feature = "pq")]
 #[tokio::test(flavor = "multi_thread")]
 async fn getaddressutxos_merges_pq_coins_in_chain_order() {
     let _init_guard = zakura_test::init();
@@ -244,7 +226,6 @@ async fn getaddressutxos_merges_pq_coins_in_chain_order() {
 }
 
 /// A mixed request returns each transaction once, in chain order, within the height range.
-#[cfg(feature = "pq")]
 #[tokio::test(flavor = "multi_thread")]
 async fn getaddresstxids_merges_and_deduplicates_pq_transactions() {
     let _init_guard = zakura_test::init();
@@ -307,7 +288,6 @@ async fn getaddresstxids_merges_and_deduplicates_pq_transactions() {
 }
 
 /// A mixed request sums the balances and the received totals of both kinds.
-#[cfg(feature = "pq")]
 #[tokio::test(flavor = "multi_thread")]
 async fn getaddressbalance_sums_transparent_and_pq_balances() {
     let _init_guard = zakura_test::init();
@@ -355,7 +335,6 @@ async fn getaddressbalance_sums_transparent_and_pq_balances() {
 
 /// A block committed between the transparent and the PQ read makes the method read both
 /// again, so the answer comes from one best chain.
-#[cfg(feature = "pq")]
 #[tokio::test(flavor = "multi_thread")]
 async fn address_methods_reread_when_the_best_chain_changes() {
     let _init_guard = zakura_test::init();
@@ -446,7 +425,6 @@ async fn address_methods_reread_when_the_best_chain_changes() {
 
 /// A Unified Address that is not a PQ address for the node's network makes every method fail
 /// with `InvalidAddressOrKey`, before it asks the state.
-#[cfg(feature = "pq")]
 #[tokio::test(flavor = "multi_thread")]
 async fn address_methods_refuse_invalid_pq_addresses() {
     let _init_guard = zakura_test::init();
@@ -516,7 +494,6 @@ async fn address_methods_refuse_invalid_pq_addresses() {
 
 /// The methods return an error, never an empty list or a zero balance, when the state can't
 /// answer from a complete index.
-#[cfg(feature = "pq")]
 #[tokio::test(flavor = "multi_thread")]
 async fn address_methods_fail_closed_for_pq_addresses() {
     let _init_guard = zakura_test::init();
@@ -596,42 +573,6 @@ async fn address_methods_fail_closed_for_pq_addresses() {
         .await
         .respond_error(Box::new(TransparentIndexesUnavailable));
     assert_unavailable(utxos.await.unwrap().expect_err("the index is unavailable"));
-
-    read_state.expect_no_requests().await;
-}
-
-/// A build without the `pq` feature refuses a valid PQ address as an invalid address, before
-/// it asks the state.
-#[cfg(not(feature = "pq"))]
-#[tokio::test(flavor = "multi_thread")]
-async fn address_methods_refuse_pq_addresses_without_the_pq_feature() {
-    let _init_guard = zakura_test::init();
-
-    let mempool: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
-    let state: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
-    let mut read_state: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
-    let (_tx, rx) = tokio::sync::watch::channel(None);
-    let (rpc, _) = mock_rpc(
-        Network::Mainnet,
-        Buffer::new(mempool, 1),
-        Buffer::new(state, 1),
-        Buffer::new(read_state.clone(), 1),
-        NoChainTip,
-        rx,
-    );
-
-    let addresses = vec![pq_address(0xa).to_string()];
-    let errors = [
-        rpc.get_address_balance(GetAddressBalanceRequest::new(addresses.clone()))
-            .await
-            .expect_err("a build without the pq feature accepts no PQ address"),
-        rpc.get_address_utxos(GetAddressUtxosRequest::new(addresses, false))
-            .await
-            .expect_err("a build without the pq feature accepts no PQ address"),
-    ];
-    for error in errors {
-        assert_eq!(error.code(), i32::from(LegacyCode::InvalidAddressOrKey));
-    }
 
     read_state.expect_no_requests().await;
 }

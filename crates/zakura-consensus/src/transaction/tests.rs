@@ -61,7 +61,6 @@ mod v7;
 
 /// The post-quantum transparent output, once per signature scheme: the file is written
 /// against `crypto` and `PARAMETERS`, so each scheme runs every case. One is defined.
-#[cfg(feature = "pq")]
 mod pq {
     mod bonsai {
         use zcash_transparent::pq::bonsai as crypto;

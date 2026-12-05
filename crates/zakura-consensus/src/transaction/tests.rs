@@ -6665,6 +6665,138 @@ fn mempool_standard_input_scripts_limits_p2sh_redeem_sigops() {
     );
 }
 
+/// Builds a V5 transaction whose inputs each spend a P2SH output with a non-standard redeem
+/// script of the given number of `OP_CHECKSIG`s, and returns it with the outputs it spends.
+///
+/// Each redeem script is within `MAX_P2SH_SIGOPS`, so every input is standard on its own. The
+/// redeem scripts do not hash to the spent `scriptPubKey`, so script verification fails.
+fn p2sh_transaction_with_redeem_sigops(
+    redeem_sigops: &[u8],
+    expiry_height: Height,
+) -> (Transaction, Vec<transparent::Output>) {
+    const OP_CHECKSIG: u8 = 0xac;
+
+    // scriptPubKey: OP_HASH160 <20 bytes> OP_EQUAL
+    let mut p2sh_lock_bytes = vec![0xa9, 0x14];
+    p2sh_lock_bytes.extend_from_slice(&[0u8; 20]);
+    p2sh_lock_bytes.push(0x87);
+
+    let spent_output = transparent::Output {
+        value: Amount::try_from(1_000_000).expect("valid amount"),
+        lock_script: transparent::Script::new(&p2sh_lock_bytes),
+    };
+
+    let inputs = redeem_sigops
+        .iter()
+        .zip(0u32..)
+        .map(|(&sigops, index)| {
+            // A single direct push of `sigops` OP_CHECKSIGs: the pushed data is the redeem
+            // script, and each OP_CHECKSIG counts as one accurate sigop.
+            let mut unlock_bytes = vec![sigops];
+            unlock_bytes.extend_from_slice(&vec![OP_CHECKSIG; usize::from(sigops)]);
+
+            transparent::Input::PrevOut {
+                outpoint: transparent::OutPoint {
+                    hash: Hash([1u8; 32]),
+                    index,
+                },
+                unlock_script: transparent::Script::new(&unlock_bytes),
+                sequence: u32::MAX,
+            }
+        })
+        .collect();
+
+    let tx = Transaction::V5 {
+        network_upgrade: NetworkUpgrade::Nu5,
+        inputs,
+        // A P2SH output has no legacy sigops, so the total is the sum of `redeem_sigops`.
+        outputs: vec![spent_output.clone()],
+        lock_time: LockTime::unlocked(),
+        expiry_height,
+        sapling_shielded_data: None,
+        orchard_shielded_data: None,
+    };
+
+    (tx, vec![spent_output; redeem_sigops.len()])
+}
+
+/// Test the mempool standardness gate that runs before script verification:
+/// inputs that are each within `MAX_P2SH_SIGOPS` must still be rejected when the transaction's
+/// total exceeds `MAX_STANDARD_TX_SIGOPS` (4000), while a total at the limit is accepted.
+#[test]
+fn mempool_standard_input_scripts_limits_total_sigops() {
+    let _init_guard = zakura_test::init();
+
+    // 266 inputs of 15 sigops and one of 10: exactly 4000.
+    let mut redeem_sigops = vec![15u8; 266];
+    redeem_sigops.push(10);
+
+    let (tx, spent_outputs) = p2sh_transaction_with_redeem_sigops(&redeem_sigops, Height(0));
+    assert_eq!(
+        check::mempool_standard_input_scripts(&tx, &spent_outputs),
+        Ok(()),
+        "a transaction with MAX_STANDARD_TX_SIGOPS sigops should be standard"
+    );
+
+    // One more sigop, still with every input within the per-input limit.
+    *redeem_sigops.last_mut().expect("the list is not empty") = 11;
+
+    let (tx, spent_outputs) = p2sh_transaction_with_redeem_sigops(&redeem_sigops, Height(0));
+    assert_eq!(
+        check::mempool_standard_input_scripts(&tx, &spent_outputs),
+        Err(TransactionError::NonStandardSigops { sigops: 4001 }),
+        "a transaction above MAX_STANDARD_TX_SIGOPS should be rejected"
+    );
+}
+
+/// A mempool transaction above `MAX_STANDARD_TX_SIGOPS` is rejected as non-standard before its
+/// scripts are verified.
+///
+/// Every input is standard on its own and fails in the script interpreter, and the fee passes
+/// ZIP-317. So a verifier that ran the scripts first would return a script error instead.
+#[tokio::test]
+async fn mempool_transaction_above_the_standard_sigop_total_skips_script_verification() {
+    let mut state: MockService<_, _, _, _> = MockService::build().for_prop_tests();
+    let verifier = Verifier::new_for_tests(&Network::Mainnet, state.clone());
+
+    let height = NetworkUpgrade::Nu5
+        .activation_height(&Network::Mainnet)
+        .expect("Nu5 activation height is specified");
+    let fund_height = (height - 1).expect("fake source fund block height is too small");
+
+    // 267 inputs of 15 sigops: 4005.
+    let (tx, spent_outputs) = p2sh_transaction_with_redeem_sigops(&[15; 267], height);
+    let spent_utxo = transparent::Utxo::new(spent_outputs[0].clone(), fund_height, false);
+
+    tokio::spawn(async move {
+        // Answers every state request until the verifier stops sending them.
+        while let Ok(responder) = state.expect_request_that(|_| true).await {
+            let response = match responder.request() {
+                zakura_state::Request::UnspentBestChainUtxo(_) => {
+                    zakura_state::Response::UnspentBestChainUtxo(Some(spent_utxo.clone()))
+                }
+                zakura_state::Request::CheckBestChainTipNullifiersAndAnchors(_) => {
+                    zakura_state::Response::ValidBestChainTipNullifiersAndAnchors
+                }
+                request => panic!("unexpected state request: {request:?}"),
+            };
+            responder.respond(response);
+        }
+    });
+
+    let verifier_response = verifier
+        .oneshot(Request::Mempool {
+            transaction: tx.into(),
+            height,
+        })
+        .await;
+
+    assert_eq!(
+        verifier_response,
+        Err(TransactionError::NonStandardSigops { sigops: 4005 })
+    );
+}
+
 /// Test the mempool standardness gate that runs before script verification:
 /// spending a non-standard (high-sigop) scriptPubKey must be rejected via `AreInputsStandard`,
 /// so the interpreter is never asked to run its signature operations; a genuinely standard

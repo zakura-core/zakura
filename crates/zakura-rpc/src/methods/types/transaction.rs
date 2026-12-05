@@ -704,6 +704,20 @@ pub struct TransactionObject {
     #[getset(get = "pub")]
     pub(crate) outputs: Vec<Output>,
 
+    /// Post-quantum (PQ) transparent inputs of a v7 transaction, in encoding order,
+    /// omitted when the transaction has none.
+    #[serde(rename = "pqvin", default, skip_serializing_if = "Vec::is_empty")]
+    #[new(default)]
+    #[getset(get = "pub")]
+    pub(crate) pq_inputs: Vec<PqInput>,
+
+    /// Post-quantum (PQ) transparent outputs of a v7 transaction, in encoding order,
+    /// omitted when the transaction has none.
+    #[serde(rename = "pqvout", default, skip_serializing_if = "Vec::is_empty")]
+    #[new(default)]
+    #[getset(get = "pub")]
+    pub(crate) pq_outputs: Vec<PqOutput>,
+
     /// Sapling spends of the transaction.
     #[serde(rename = "vShieldedSpend")]
     #[getset(get = "pub")]
@@ -917,6 +931,99 @@ pub struct Output {
     #[serde(rename = "scriptPubKey")]
     #[getset(get = "pub")]
     script_pub_key: ScriptPubKey,
+}
+
+/// A post-quantum (PQ) transparent input of a v7 transaction.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, Getters, CopyGetters)]
+pub struct PqInput {
+    /// The id of the transaction that created the spent PQ output.
+    #[getset(get = "pub")]
+    txid: String,
+    /// The output index of the spent PQ output.
+    #[getset(get_copy = "pub")]
+    vout: u32,
+    /// The script that the input's authorizing data carries.
+    #[serde(rename = "scriptSig")]
+    #[getset(get = "pub")]
+    script_sig: PqScriptSig,
+    /// The input's sequence number.
+    #[getset(get_copy = "pub")]
+    sequence: u32,
+}
+
+impl PqInput {
+    fn from_input(input: &zakura_chain::transparent::PqInput) -> Self {
+        Self {
+            txid: input.outpoint.hash.encode_hex(),
+            vout: input.outpoint.index,
+            script_sig: PqScriptSig {
+                hex: input.unlock_script.clone(),
+            },
+            sequence: input.sequence,
+        }
+    }
+}
+
+/// The scriptSig of a post-quantum (PQ) input.
+///
+/// It has no `asm`: the asm renderer rejects pushes over 520 bytes, and every PQ
+/// signature is larger.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, Getters)]
+pub struct PqScriptSig {
+    /// The hex.
+    #[getset(get = "pub")]
+    hex: Script,
+}
+
+/// A post-quantum (PQ) transparent output of a v7 transaction.
+///
+/// A PQ output has no script. It names a parameter set and commits to the script that
+/// may spend it.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, Getters, CopyGetters)]
+pub struct PqOutput {
+    /// The value in ZEC.
+    #[getset(get_copy = "pub")]
+    value: f64,
+    /// The value in zats.
+    #[serde(rename = "valueZat")]
+    #[getset(get_copy = "pub")]
+    value_zat: i64,
+    /// The output index, which follows the legacy outputs: PQ output `j` of a
+    /// transaction with `k` legacy outputs has the index `k + j`.
+    #[getset(get_copy = "pub")]
+    n: u32,
+    /// The name of the parameter set that the output's header selects, eg `bonsai`.
+    #[serde(rename = "parameterSet")]
+    #[getset(get = "pub")]
+    parameter_set: String,
+    /// The output's format byte.
+    #[getset(get_copy = "pub")]
+    format: u8,
+    /// The output's scheme byte.
+    #[getset(get_copy = "pub")]
+    scheme: u8,
+    /// The commitment to the script that may spend the output, as hex.
+    #[serde(with = "hex")]
+    #[getset(get_copy = "pub")]
+    commitment: [u8; zakura_chain::transparent::PQ_COMMITMENT_BYTES],
+}
+
+impl PqOutput {
+    fn from_output(output: &zakura_chain::transparent::PqOutput, n: u32) -> Self {
+        let parameters = output.lock.parameters;
+        Self {
+            value: Zec::from(output.value).lossy_zec(),
+            value_zat: output.value.zatoshis(),
+            n,
+            parameter_set: match parameters {
+                zakura_chain::transparent::PqParameters::Bonsai => "bonsai",
+            }
+            .to_string(),
+            format: parameters.format(),
+            scheme: parameters.scheme(),
+            commitment: output.lock.commitment,
+        }
+    }
 }
 
 /// The output object returned by `gettxout` RPC requests.
@@ -1578,6 +1685,8 @@ impl Default for TransactionObject {
             confirmations: Option::default(),
             inputs: Vec::new(),
             outputs: Vec::new(),
+            pq_inputs: Vec::new(),
+            pq_outputs: Vec::new(),
             shielded_spends: Vec::new(),
             shielded_outputs: Vec::new(),
             joinsplits: Vec::new(),
@@ -1749,6 +1858,19 @@ impl TransactionObject {
                             addresses,
                         },
                     }
+                })
+                .collect(),
+            pq_inputs: tx.pq_inputs().iter().map(PqInput::from_input).collect(),
+            pq_outputs: tx
+                .pq_outputs()
+                .iter()
+                .zip(tx.outputs().len()..)
+                .map(|(output, n)| {
+                    PqOutput::from_output(
+                        output,
+                        n.try_into()
+                            .expect("a decoded transaction has fewer than 2^32 outputs"),
+                    )
                 })
                 .collect(),
             shielded_spends: tx

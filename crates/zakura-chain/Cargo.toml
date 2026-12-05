@@ -33,6 +33,11 @@ async-error = [
 # Experimental internal miner support
 internal-miner = ["equihash/solver"]
 
+# Give NU7.1 its placeholder consensus branch ID (0xfffffffe), so a release build can
+# validate NU7.1 blocks and v7 transactions on a private chain that configures NU7.1. Never enable
+# it on a public network: the real branch ID will differ.
+nu7-1-placeholder = []
+
 # Test-only features
 
 proptest-impl = [

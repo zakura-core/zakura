@@ -488,21 +488,12 @@ fn read_transparent(
 
 /// Reads the count of a transparent bundle's PQ inputs or outputs, rejecting a count
 /// above `max` before anything is allocated for the list.
-///
-/// A build without the `pq` feature still reads both counts, but decodes only empty
-/// lists, so a transaction with a PQ input or output does not parse there.
 fn read_pq_count<R: io::Read>(
     reader: &mut ZcashReader<R>,
     max: u64,
 ) -> Result<usize, SerializationError> {
     let count: CompactSizeMessage = reader.read_value()?;
     let count = usize::from(count);
-    if count != 0 && !cfg!(feature = "pq") {
-        return Err(parse(
-            "a v7 transparent bundle has post-quantum inputs or outputs, \
-             which this build does not decode",
-        ));
-    }
     if u64::try_from(count)? > max {
         return Err(parse("too many v7 post-quantum inputs or outputs"));
     }

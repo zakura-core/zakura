@@ -65,9 +65,6 @@ default-release-binaries = ["release_max_level_info", "prometheus", "indexer-rpc
 # Standard builds enable Pasta assembly; `portable` is the explicit override.
 default = ["default-release-binaries"]
 
-# Post-quantum transparent output validation and relay, for chains that configure an
-# activation height for it. Public networks are unaffected either way.
-pq = ["zakura-chain/pq", "zakura-consensus/pq", "zakura-mempool/pq", "zakura-network/pq", "zakura-script/pq", "dep:zcash_transparent", "zcash_transparent/pq"]
 
 # Legacy flags accepted for build compatibility; the progress display is removed.
 progress-bar = ["howudoin", "indicatif", "zakura-consensus/progress-bar", "zakura-state/progress-bar", "zakura-network/progress-bar"]
@@ -167,7 +164,7 @@ zakura-rpc = { path = "../zakura-rpc", version = "20.0.0", default-features = fa
 zakura-state = { path = "../zakura-state", version = "20.0.0" }
 zakura-script = { path = "../zakura-script", version = "6.0.0" }
 zcash_script = { workspace = true }
-zcash_transparent = { workspace = true, optional = true }
+zcash_transparent = { workspace = true }
 
 # Only used to forward arithmetic features through Orchard and Halo 2. Cargo
 # feature unification applies it to the existing transitive dependencies.

@@ -32,7 +32,6 @@ use zakura_state::{
     PruningConfig, StorageMode, TransparentIndexesUnavailable,
 };
 use zakura_test::args;
-#[cfg(feature = "pq")]
 use zakurad::components::mempool::config::Implementation;
 
 use crate::common::{
@@ -691,7 +690,6 @@ impl MiningRpcMethods for RpcRequestClient {
 /// refuses the transaction.
 // The node's log is printed, so a failure here can be read from the test output.
 #[allow(clippy::print_stdout)]
-#[cfg(feature = "pq")]
 pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()> {
     use zakura_chain::{
         amount::NegativeAllowed,
@@ -934,10 +932,8 @@ pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()
 }
 
 /// A signing key of the one post-quantum parameter set.
-#[cfg(feature = "pq")]
 struct PqTestKey(zcash_transparent::pq::bonsai::SigningKey);
 
-#[cfg(feature = "pq")]
 impl PqTestKey {
     fn new(seed: u8) -> Self {
         use zcash_transparent::pq::bonsai;
@@ -955,7 +951,6 @@ impl PqTestKey {
 }
 
 /// Checks the full serialized transaction, because its v7 transaction ID excludes authorization.
-#[cfg(feature = "pq")]
 async fn assert_pq_rpc_bytes(client: &RpcRequestClient, transaction: &Transaction) -> Result<()> {
     let raw: HexData = client
         .json_result_from_call(

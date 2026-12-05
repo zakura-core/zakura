@@ -2379,6 +2379,31 @@ pub enum ReadRequest {
     /// Returns a type with found utxos and transaction information.
     UtxosByAddresses(HashSet<transparent::Address>),
 
+    /// Looks up the unspent post-quantum (PQ) coins locked to the provided PQ keys, in the
+    /// best chain.
+    ///
+    /// Returns [`ReadResponse::PqKeyUtxos`] with the coins in chain order, and the IDs of the
+    /// transactions that create them.
+    UtxosByPqKeys(HashSet<transparent::PqLock>),
+
+    /// Looks up the total balance of the post-quantum (PQ) coins locked to the provided PQ
+    /// keys, in the best chain.
+    ///
+    /// Returns [`ReadResponse::PqKeyBalance`] with the balance and the total received funds.
+    PqKeyBalance(HashSet<transparent::PqLock>),
+
+    /// Looks up the IDs of the best chain transactions that send to or spend from the
+    /// provided PQ keys, in an inclusive height range.
+    ///
+    /// Returns [`ReadResponse::PqKeysTransactionIds`] with the transaction IDs in chain order.
+    TransactionIdsByPqKeys {
+        /// The requested PQ keys.
+        keys: HashSet<transparent::PqLock>,
+
+        /// The blocks to be queried for transactions.
+        height_range: RangeInclusive<block::Height>,
+    },
+
     /// Contextually validates anchors and nullifiers of a transaction on the best chain
     ///
     /// Returns [`ReadResponse::ValidBestChainTipNullifiersAndAnchors`].
@@ -2518,6 +2543,9 @@ impl ReadRequest {
             ReadRequest::AddressBalance { .. } => "address_balance",
             ReadRequest::TransactionIdsByAddresses { .. } => "transaction_ids_by_addresses",
             ReadRequest::UtxosByAddresses(_) => "utxos_by_addresses",
+            ReadRequest::UtxosByPqKeys(_) => "utxos_by_pq_keys",
+            ReadRequest::PqKeyBalance(_) => "pq_key_balance",
+            ReadRequest::TransactionIdsByPqKeys { .. } => "transaction_ids_by_pq_keys",
             ReadRequest::CheckBestChainTipNullifiersAndAnchors(_) => {
                 "best_chain_tip_nullifiers_anchors"
             }

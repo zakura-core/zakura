@@ -38,6 +38,12 @@ internal-bench = []
 # Indexes spending transaction ids by spent outpoints and revealed nullifiers
 indexer = []
 
+# Decodes post-quantum (PQ) inputs and outputs in stored blocks, which the offline rollback
+# reads back.
+# The state writes and reads the PQ key index in every build; a build without this feature
+# never commits a PQ coin, because it can't decode one.
+pq = ["zakura-chain/pq"]
+
 # Emit fine-grained per-block commit-phase timing histograms (zakura.state.write.*),
 # used to profile and benchmark the finalized-state commit path. Off by default so
 # the timing has zero overhead in production builds; enable for perf investigations.

@@ -2,6 +2,7 @@
 
 mod deep_reorg;
 mod pq_coins;
+mod pq_key_index;
 mod prop;
 mod shared_outputs;
 mod v7_rollback;

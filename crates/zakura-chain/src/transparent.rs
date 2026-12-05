@@ -4,6 +4,7 @@ mod address;
 mod keys;
 mod opcodes;
 mod pq;
+mod pq_address;
 mod script;
 mod serialize;
 mod utxo;
@@ -22,7 +23,11 @@ use crate::{
 };
 
 pub use address::Address;
-pub use pq::{PqInput, PqLock, PqOutput, PqParameters, PQ_COMMITMENT_BYTES, PQ_OUTPUT_BYTES};
+pub use pq::{
+    PqInput, PqLock, PqOutput, PqParameters, PQ_COMMITMENT_BYTES, PQ_LOOKUP_KEY_BYTES,
+    PQ_OUTPUT_BYTES,
+};
+pub use pq_address::{PqAddress, PqAddressError};
 pub use script::Script;
 pub use serialize::GENESIS_COINBASE_SCRIPT_SIG;
 pub use utxo::{

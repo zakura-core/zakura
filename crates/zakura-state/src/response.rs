@@ -30,7 +30,7 @@ use zakura_chain::work::difficulty::{CompactDifficulty, U256};
 use crate::{ReadRequest, Request};
 
 use crate::{
-    service::read::{AddressUtxos, ChainTipInfo},
+    service::read::{AddressUtxos, ChainTipInfo, PqKeyUtxos},
     ContextuallyVerifiedBlock, NonFinalizedState, TransactionLocation, WatchReceiver,
     MAX_BLOCK_REORG_HEIGHT,
 };
@@ -680,6 +680,23 @@ pub enum ReadResponse {
     /// Response to [`ReadRequest::UtxosByAddresses`] with found utxos and transaction data.
     AddressUtxos(AddressUtxos),
 
+    /// Response to [`ReadRequest::UtxosByPqKeys`] with the unspent PQ coins and the IDs of
+    /// their transactions.
+    PqKeyUtxos(PqKeyUtxos),
+
+    /// Response to [`ReadRequest::PqKeyBalance`] with the total balance of the PQ keys, and
+    /// the total received funds, including change.
+    PqKeyBalance {
+        /// The total balance of the PQ keys.
+        balance: Amount<NonNegative>,
+        /// The total received funds in zatoshis, including change.
+        received: u64,
+    },
+
+    /// Response to [`ReadRequest::TransactionIdsByPqKeys`] with the transaction IDs, in the
+    /// order they appear in blocks.
+    PqKeysTransactionIds(BTreeMap<TransactionLocation, transaction::Hash>),
+
     /// Response to [`ReadRequest::CheckBestChainTipNullifiersAndAnchors`].
     ///
     /// Does not check transparent UTXO inputs
@@ -840,6 +857,9 @@ impl TryFrom<ReadResponse> for Response {
             | ReadResponse::AddressBalance { .. }
             | ReadResponse::AddressesTransactionIds(_)
             | ReadResponse::AddressUtxos(_)
+            | ReadResponse::PqKeyUtxos(_)
+            | ReadResponse::PqKeyBalance { .. }
+            | ReadResponse::PqKeysTransactionIds(_)
             | ReadResponse::ChainInfo(_)
             | ReadResponse::HeaderChainSnapshot(_)
             | ReadResponse::HeaderLocator(_)

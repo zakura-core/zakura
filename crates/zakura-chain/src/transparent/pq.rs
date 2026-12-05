@@ -26,6 +26,9 @@ pub const PQ_COMMITMENT_BYTES: usize = 32;
 /// the commitment.
 pub const PQ_OUTPUT_BYTES: usize = 8 + 1 + 1 + PQ_COMMITMENT_BYTES;
 
+/// The length of a PQ lookup key: a format byte, a scheme byte, and the commitment.
+pub const PQ_LOOKUP_KEY_BYTES: usize = 1 + 1 + PQ_COMMITMENT_BYTES;
+
 /// A defined `(format, scheme)` pair of a PQ output.
 ///
 /// Each variant matches a parameter set of `zcash_transparent::pq::ParameterSet`, and a
@@ -96,6 +99,28 @@ pub struct PqLock {
     /// The commitment to the script that may spend the output.
     #[cfg_attr(any(test, feature = "proptest-impl"), serde(with = "hex"))]
     pub commitment: [u8; PQ_COMMITMENT_BYTES],
+}
+
+impl PqLock {
+    /// Returns the key that wallets and the node's PQ index look this lock up by: its
+    /// format, its scheme, then its commitment, in PQ output order.
+    pub fn lookup_key(&self) -> [u8; PQ_LOOKUP_KEY_BYTES] {
+        let mut key = [0; PQ_LOOKUP_KEY_BYTES];
+        key[0] = self.parameters.format();
+        key[1] = self.parameters.scheme();
+        key[2..].copy_from_slice(&self.commitment);
+        key
+    }
+
+    /// Returns the lock that `key` names, or `None` if its format and scheme pair is not
+    /// defined.
+    pub fn from_lookup_key(key: &[u8; PQ_LOOKUP_KEY_BYTES]) -> Option<Self> {
+        let [format, scheme, commitment @ ..] = key;
+        Some(Self {
+            parameters: PqParameters::from_header(*format, *scheme)?,
+            commitment: *commitment,
+        })
+    }
 }
 
 /// A PQ output of the v7 transparent bundle.
@@ -177,6 +202,34 @@ mod tests {
                 Some(library)
             );
             assert_eq!(PqParameters::from(library), parameters);
+        }
+    }
+}
+
+#[cfg(test)]
+mod lookup_key_tests {
+    use super::*;
+
+    #[test]
+    fn lookup_keys_are_the_header_then_the_commitment() {
+        let lock = PqLock {
+            parameters: PqParameters::Bonsai,
+            commitment: [7; PQ_COMMITMENT_BYTES],
+        };
+        let key = lock.lookup_key();
+
+        assert_eq!(key[..2], [0, 1]);
+        assert_eq!(key[2..], [7; PQ_COMMITMENT_BYTES]);
+        assert_eq!(PqLock::from_lookup_key(&key), Some(lock));
+    }
+
+    #[test]
+    fn lookup_keys_with_an_undefined_header_name_no_lock() {
+        for (format, scheme) in [(0, 0), (0, 2), (1, 1), (0xff, 0xff)] {
+            let mut key = [0; PQ_LOOKUP_KEY_BYTES];
+            key[0] = format;
+            key[1] = scheme;
+            assert_eq!(PqLock::from_lookup_key(&key), None, "{format} {scheme}");
         }
     }
 }

@@ -39,7 +39,9 @@ use crate::{
             },
             zakura_db::{
                 chain::BLOCK_INFO,
-                transparent::{BALANCE_BY_TRANSPARENT_ADDR, TX_LOC_BY_SPENT_OUT_LOC},
+                transparent::{
+                    BALANCE_BY_PQ_KEY, BALANCE_BY_TRANSPARENT_ADDR, TX_LOC_BY_SPENT_OUT_LOC,
+                },
                 ZakuraDb,
             },
             HEADER_AUX_BODY_SIZE, HEADER_AUX_DELIVERY, HEADER_BODY_EVIDENCE_AUTHORITY,
@@ -200,6 +202,13 @@ pub enum RollbackFinalizedStateError {
     MissingAddressBalance {
         /// Missing transparent address.
         address: transparent::Address,
+    },
+
+    /// A post-quantum (PQ) key balance required for rollback could not be loaded.
+    #[error("missing PQ key balance for {key:?}")]
+    MissingPqKeyBalance {
+        /// The missing balance's PQ key.
+        key: transparent::PqLock,
     },
 
     /// A Sapling note commitment tree required for rollback could not be loaded.
@@ -506,6 +515,7 @@ fn prepare_rollback(
 
     let mut batch = DiskWriteBatch::new();
     let mut address_balances = HashMap::new();
+    let mut pq_key_balances = HashMap::new();
     let mut removed_blocks = Vec::new();
     let mut removed_blocks_have_sprout_commitments = false;
 
@@ -524,6 +534,7 @@ fn prepare_rollback(
             network,
             &mut batch,
             &mut address_balances,
+            &mut pq_key_balances,
             height,
             &block,
             skip_transparent_indexes,
@@ -543,6 +554,7 @@ fn prepare_rollback(
     )?;
 
     write_address_balances(db, &mut batch, address_balances);
+    write_pq_key_balances(db, &mut batch, pq_key_balances);
     reset_tip_trees(db, &mut batch, &target_treestate);
     batch.prepare_static_file_rollback(db, options.target_height);
     reset_value_pool(db, &mut batch, &target_value_pool);
@@ -795,15 +807,17 @@ fn deferred_pool_balance_change(
 }
 
 /// Reverses `block`'s transparent changes: the canonical UTXO set and, unless
-/// `skip_transparent_indexes` is set, the transparent address indexes and balances.
+/// `skip_transparent_indexes` is set, the transparent address and PQ key indexes and balances.
 ///
 /// Transparent spender entries for the outputs `block` spent are always deleted. A database
 /// without transparent indexes never writes them, so deleting them is a no-op there.
+#[allow(clippy::too_many_arguments)]
 fn reverse_transparent_block(
     db: &ZakuraDb,
     network: &Network,
     batch: &mut DiskWriteBatch,
     address_balances: &mut HashMap<transparent::Address, Option<AddressBalanceLocation>>,
+    pq_key_balances: &mut HashMap<transparent::PqLock, Option<AddressBalanceLocation>>,
     height: Height,
     block: &Arc<Block>,
     skip_transparent_indexes: bool,
@@ -851,13 +865,35 @@ fn reverse_transparent_block(
             );
         }
 
-        // Un-create the PQ coins this transaction created. They follow its legacy outputs
-        // and have no address.
+        // Un-create the PQ coins this transaction created, and un-credit their keys. They
+        // follow its legacy outputs and have no address. Their key locations share the
+        // address location column families.
         let tx_out_count = transaction.outputs().len();
-        for pq_index in 0..transaction.pq_outputs().len() {
+        for (pq_index, output) in transaction.pq_outputs().iter().enumerate() {
+            let created_output_location =
+                OutputLocation::from_usize(height, tx_index, tx_out_count + pq_index);
+
+            if !skip_transparent_indexes {
+                let key_balance = cached_pq_key_balance(db, pq_key_balances, &output.lock)?;
+                let key_location = key_balance.address_location();
+                *key_balance.balance_mut() = (key_balance.balance() - output.value())?;
+                *key_balance.received_mut() = key_balance
+                    .received()
+                    .saturating_sub(u64::from(output.value()));
+
+                batch.zs_delete(
+                    db.db.cf_handle("tx_loc_by_transparent_addr_loc").unwrap(),
+                    AddressTransaction::new(key_location, tx_location),
+                );
+                batch.zs_delete(
+                    db.db.cf_handle("utxo_loc_by_transparent_addr_loc").unwrap(),
+                    AddressUnspentOutput::new(key_location, created_output_location),
+                );
+            }
+
             batch.zs_delete(
                 db.db.cf_handle("utxo_by_out_loc").unwrap(),
-                OutputLocation::from_usize(height, tx_index, tx_out_count + pq_index),
+                created_output_location,
             );
         }
 
@@ -884,6 +920,22 @@ fn reverse_transparent_block(
                 );
 
                 add_address_balance(db, address_balances, &address, spent_utxo.output.value())?;
+            }
+
+            if let Some(key) = spent_utxo.pq_lock.filter(|_| !skip_transparent_indexes) {
+                let key_balance = cached_pq_key_balance(db, pq_key_balances, &key)?;
+                let key_location = key_balance.address_location();
+                *key_balance.balance_mut() = (key_balance.balance() + spent_utxo.output.value())?;
+
+                batch.zs_delete(
+                    db.db.cf_handle("tx_loc_by_transparent_addr_loc").unwrap(),
+                    AddressTransaction::new(key_location, tx_location),
+                );
+                batch.zs_insert(
+                    db.db.cf_handle("utxo_loc_by_transparent_addr_loc").unwrap(),
+                    AddressUnspentOutput::new(key_location, spent_output_location),
+                    (),
+                );
             }
 
             batch.zs_insert(
@@ -995,6 +1047,36 @@ fn write_address_balances(
             }
             Some(balance) => batch.zs_insert(&balance_cf, address, balance),
             None => batch.zs_delete(&balance_cf, address),
+        }
+    }
+}
+
+fn cached_pq_key_balance<'a>(
+    db: &ZakuraDb,
+    pq_key_balances: &'a mut HashMap<transparent::PqLock, Option<AddressBalanceLocation>>,
+    key: &transparent::PqLock,
+) -> Result<&'a mut AddressBalanceLocation, RollbackFinalizedStateError> {
+    pq_key_balances
+        .entry(*key)
+        .or_insert_with(|| db.pq_key_balance_location(key))
+        .as_mut()
+        .ok_or(RollbackFinalizedStateError::MissingPqKeyBalance { key: *key })
+}
+
+fn write_pq_key_balances(
+    db: &ZakuraDb,
+    batch: &mut DiskWriteBatch,
+    pq_key_balances: HashMap<transparent::PqLock, Option<AddressBalanceLocation>>,
+) {
+    let balance_cf = db.db.cf_handle(BALANCE_BY_PQ_KEY).unwrap();
+
+    for (key, balance) in pq_key_balances {
+        match balance {
+            Some(balance) if balance.balance().is_zero() && balance.received() == 0 => {
+                batch.zs_delete(&balance_cf, key);
+            }
+            Some(balance) => batch.zs_insert(&balance_cf, key, balance),
+            None => batch.zs_delete(&balance_cf, key),
         }
     }
 }

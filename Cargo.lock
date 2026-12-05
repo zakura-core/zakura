@@ -4043,6 +4043,7 @@ dependencies = [
  "eyre",
  "hex",
  "itertools 0.14.0",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror",
@@ -4050,7 +4051,9 @@ dependencies = [
  "tracing-subscriber",
  "zakura-chain",
  "zakura-node-services",
+ "zakura-protocol",
  "zakura-state",
+ "zakura-transparent",
 ]
 
 [[package]]

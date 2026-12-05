@@ -88,7 +88,7 @@ fn v7_transaction(
     v7_fields: V7Fields,
 ) -> Transaction {
     Transaction::V7 {
-        network_upgrade: NetworkUpgrade::Nu7_1,
+        network_upgrade: NetworkUpgrade::Nu8,
         lock_time: LockTime::unlocked(),
         expiry_height: height,
         inputs,

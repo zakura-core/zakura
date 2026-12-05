@@ -587,7 +587,7 @@ fn commitment_and_miner_mesh_outputs_stay_distinct_in_one_coinbase() {
     assert_eq!(&mesh_script[2..4], b"MR");
 }
 
-/// From NU7.1 a block's coinbase can be a ZIP 248 v7 transaction, which has no coinbase
+/// From NU8 a block's coinbase can be a ZIP 248 v7 transaction, which has no coinbase
 /// input. Its txid and auth digest bind it to the header like a v6 coinbase, and its
 /// transparent outputs carry the commitment.
 #[test]
@@ -603,7 +603,7 @@ fn commitment_binds_a_v7_coinbase() {
     let network = Network::new_regtest(
         ConfiguredActivationHeights {
             nu7: Some(1),
-            nu7_1: Some(2),
+            nu8: Some(2),
             ..Default::default()
         }
         .into(),
@@ -612,7 +612,7 @@ fn commitment_binds_a_v7_coinbase() {
     let fields = build_committed_nu7_block(&Profile::TINY, 0).fields;
     let paid = Amount::try_from(1_000_000).unwrap();
     let v7_coinbase = |coinbase: Option<CoinbaseBundle>| Transaction::V7 {
-        network_upgrade: NetworkUpgrade::Nu7_1,
+        network_upgrade: NetworkUpgrade::Nu8,
         lock_time: LockTime::unlocked(),
         expiry_height: height,
         inputs: Vec::new(),

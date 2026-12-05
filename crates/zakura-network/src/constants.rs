@@ -15,7 +15,7 @@ use zakura_chain::{
         Network::{self, *},
         NetworkKind,
         NetworkUpgrade::*,
-        NU7_1_HAS_BRANCH_ID,
+        NU8_HAS_BRANCH_ID,
     },
     serialization::Duration32,
 };
@@ -454,14 +454,14 @@ pub const TIMESTAMP_TRUNCATION_SECONDS: u32 = 30 * 60;
 /// so one binary advertises the Mainnet value, which also meets the Testnet minimum.
 pub(crate) const NU7_PROTOCOL_VERSION: Version = Version(170_190);
 
-/// The protocol version test builds advertise: ZIP 204's NU7.1 Mainnet version.
+/// The protocol version test builds advertise: ZIP 204's NU8 Mainnet version.
 ///
-/// ZIP 204 assigns NU7.1 170_200 on Testnet and 170_210 on Mainnet. Release builds advertise
-/// NU7.1 support only once the deployment ZIP assigns its heights and every NU7.1 rule
-/// ships. Test builds know NU7.1's placeholder branch ID, so they advertise NU7.1 to run
+/// ZIP 204 assigns NU8 170_200 on Testnet and 170_210 on Mainnet. Release builds advertise
+/// NU8 support only once the deployment ZIP assigns its heights and every NU8 rule
+/// ships. Test builds know NU8's branch ID, so they advertise NU8 to run
 /// Regtest and configured Testnets past its activation: a node whose own version is below
 /// an active upgrade's minimum stops.
-pub(crate) const NU7_1_PROTOCOL_VERSION: Version = Version(170_210);
+pub(crate) const NU8_PROTOCOL_VERSION: Version = Version(170_210);
 
 /// The Zcash network protocol version implemented by this crate, and advertised
 /// during connection setup.
@@ -476,8 +476,8 @@ pub(crate) const NU7_1_PROTOCOL_VERSION: Version = Version(170_210);
 /// [ZIP-255](https://zips.z.cash/zip-0255).
 // The version follows the branch ID table, so the advertised version and the accepted
 // branch IDs cannot disagree.
-pub const CURRENT_NETWORK_PROTOCOL_VERSION: Version = if NU7_1_HAS_BRANCH_ID {
-    NU7_1_PROTOCOL_VERSION
+pub const CURRENT_NETWORK_PROTOCOL_VERSION: Version = if NU8_HAS_BRANCH_ID {
+    NU8_PROTOCOL_VERSION
 } else {
     NU7_PROTOCOL_VERSION
 };

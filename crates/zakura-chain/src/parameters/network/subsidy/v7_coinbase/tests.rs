@@ -9,14 +9,14 @@ use crate::parameters::testnet::{
 
 const HEIGHT: Height = Height(7);
 
-/// A Regtest network with NU7 at height 5, NU7.1 at height 6, and a lockbox funding
+/// A Regtest network with NU7 at height 5, NU8 at height 6, and a lockbox funding
 /// stream of 12% of the subsidy.
 fn network() -> Network {
     Network::new_regtest(RegtestParameters {
         activation_heights: ConfiguredActivationHeights {
             nu6_3: Some(1),
             nu7: Some(5),
-            nu7_1: Some(6),
+            nu8: Some(6),
             ..Default::default()
         },
         funding_streams: Some(vec![ConfiguredFundingStreams {

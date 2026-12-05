@@ -35,7 +35,7 @@ fn check_parameters_impl() {
         zp_consensus::NetworkUpgrade::Nu6_2,
         zp_consensus::NetworkUpgrade::Nu6_3,
         zp_consensus::NetworkUpgrade::Nu7,
-        zp_consensus::NetworkUpgrade::Nu7_1,
+        zp_consensus::NetworkUpgrade::Nu8,
     ];
 
     for (network, zp_network) in [
@@ -427,12 +427,12 @@ fn default_ports_match_zcashd() {
 fn activates_network_upgrades_correctly() {
     let expected_nu6_3_activation_height = 1;
     let expected_nu7_activation_height = 2;
-    let expected_nu7_1_activation_height = 3;
+    let expected_nu8_activation_height = 3;
     let network = testnet::Parameters::build()
         .with_activation_heights(ConfiguredActivationHeights {
             nu6_3: Some(expected_nu6_3_activation_height),
             nu7: Some(expected_nu7_activation_height),
-            nu7_1: Some(expected_nu7_1_activation_height),
+            nu8: Some(expected_nu8_activation_height),
             ..Default::default()
         })
         .expect("failed to set activation heights")
@@ -453,7 +453,7 @@ fn activates_network_upgrades_correctly() {
     for nu in NetworkUpgrade::iter().skip(1) {
         let expected_activation_height = match nu {
             NetworkUpgrade::Nu7 => expected_nu7_activation_height,
-            NetworkUpgrade::Nu7_1 => expected_nu7_1_activation_height,
+            NetworkUpgrade::Nu8 => expected_nu8_activation_height,
             _ => expected_nu6_3_activation_height,
         };
 

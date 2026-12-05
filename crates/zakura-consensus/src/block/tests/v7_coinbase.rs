@@ -14,7 +14,7 @@ use zakura_chain::{
 
 use super::*;
 
-/// The height of the tested block, which is after NU7 and NU7.1.
+/// The height of the tested block, which is after NU7 and NU8.
 const HEIGHT: Height = Height(7);
 
 /// The fees of the block's other transactions, whichever their versions: v7
@@ -26,14 +26,14 @@ fn nsm_fee_contribution(fees: i64) -> i64 {
     fees * 6 / 10
 }
 
-/// A Regtest network with NU7 at height 5, NU7.1 at height 6, and a lockbox funding
+/// A Regtest network with NU7 at height 5, NU8 at height 6, and a lockbox funding
 /// stream.
 fn network() -> Network {
     Network::new_regtest(RegtestParameters {
         activation_heights: ConfiguredActivationHeights {
             nu6_3: Some(1),
             nu7: Some(5),
-            nu7_1: Some(6),
+            nu8: Some(6),
             ..Default::default()
         },
         funding_streams: Some(vec![ConfiguredFundingStreams {
@@ -92,7 +92,7 @@ fn v7_coinbase(fields: &CoinbaseFields) -> Transaction {
     let paid = fields.coinbase_delta + fields.fee_delta;
     let amount = |zatoshis: i64| -> Amount<NegativeAllowed> { zatoshis.try_into().expect("valid") };
     Transaction::V7 {
-        network_upgrade: NetworkUpgrade::Nu7_1,
+        network_upgrade: NetworkUpgrade::Nu8,
         lock_time: LockTime::unlocked(),
         expiry_height: fields.height,
         inputs: Vec::new(),
@@ -258,7 +258,7 @@ fn lockbox_disbursements_need_a_coinbase_before_v7() {
         lock_script: transparent::Script::new(&[0x51]),
     };
     let v6 = Transaction::V6 {
-        network_upgrade: NetworkUpgrade::Nu7_1,
+        network_upgrade: NetworkUpgrade::Nu8,
         lock_time: LockTime::unlocked(),
         expiry_height: HEIGHT,
         inputs: vec![transparent::Input::Coinbase {
@@ -315,17 +315,17 @@ fn v7_coinbase_with_a_transparent_input_fails_the_coinbase_check() {
     );
 }
 
-/// The height of the mixed-version block, at which NU7 and NU7.1 activate.
+/// The height of the mixed-version block, at which NU7 and NU8 activate.
 const MIXED_HEIGHT: Height = Height(2);
 
-/// A Regtest network that activates NU6.3 at height 1 and NU7 and NU7.1 at
+/// A Regtest network that activates NU6.3 at height 1 and NU7 and NU8 at
 /// [`MIXED_HEIGHT`], without funding streams, and with ZIP 234 reissuance far away.
 fn mixed_network() -> Network {
     Network::new_regtest(RegtestParameters {
         activation_heights: ConfiguredActivationHeights {
             nu6_3: Some(1),
             nu7: Some(MIXED_HEIGHT.0),
-            nu7_1: Some(MIXED_HEIGHT.0),
+            nu8: Some(MIXED_HEIGHT.0),
             ..Default::default()
         },
         test_nsm_reissuance_height: Some(Height(1_000)),
@@ -377,7 +377,7 @@ fn mixed_block(network: &Network, coinbase_fee_delta: i64) -> Block {
         fee_delta: coinbase_fee_delta,
     });
     let v5 = Transaction::V5 {
-        network_upgrade: NetworkUpgrade::Nu7_1,
+        network_upgrade: NetworkUpgrade::Nu8,
         lock_time: LockTime::unlocked(),
         expiry_height: Height(0),
         inputs: vec![spend(0)],
@@ -386,7 +386,7 @@ fn mixed_block(network: &Network, coinbase_fee_delta: i64) -> Block {
         orchard_shielded_data: None,
     };
     let v6 = Transaction::V6 {
-        network_upgrade: NetworkUpgrade::Nu7_1,
+        network_upgrade: NetworkUpgrade::Nu8,
         lock_time: LockTime::unlocked(),
         expiry_height: Height(0),
         inputs: vec![spend(1)],
@@ -396,7 +396,7 @@ fn mixed_block(network: &Network, coinbase_fee_delta: i64) -> Block {
         ironwood_shielded_data: None,
     };
     let v7 = Transaction::V7 {
-        network_upgrade: NetworkUpgrade::Nu7_1,
+        network_upgrade: NetworkUpgrade::Nu8,
         lock_time: LockTime::unlocked(),
         expiry_height: Height(0),
         inputs: vec![spend(2)],

@@ -77,7 +77,7 @@ proptest! {
 
         let precomputed = PrecomputedTxData::new(
             &tx,
-            NetworkUpgrade::Nu7_1,
+            NetworkUpgrade::Nu8,
             previous_outputs.clone().into(),
         )
         .expect("zcash_primitives accepts the v7 transaction");

@@ -1164,7 +1164,7 @@ where
             | NetworkUpgrade::Nu6_2
             | NetworkUpgrade::Nu6_3
             | NetworkUpgrade::Nu7
-            | NetworkUpgrade::Nu7_1 => Ok(()),
+            | NetworkUpgrade::Nu8 => Ok(()),
 
             #[cfg(zcash_unstable = "zfuture")]
             NetworkUpgrade::ZFuture => Ok(()),
@@ -1268,7 +1268,7 @@ where
             | NetworkUpgrade::Nu6_2
             | NetworkUpgrade::Nu6_3
             | NetworkUpgrade::Nu7
-            | NetworkUpgrade::Nu7_1 => Ok(()),
+            | NetworkUpgrade::Nu8 => Ok(()),
 
             #[cfg(zcash_unstable = "zfuture")]
             NetworkUpgrade::ZFuture => Ok(()),
@@ -1430,7 +1430,7 @@ where
         transaction: &Transaction,
         network_upgrade: NetworkUpgrade,
     ) -> Result<(), TransactionError> {
-        if network_upgrade < NetworkUpgrade::Nu7_1 {
+        if network_upgrade < NetworkUpgrade::Nu8 {
             return Err(TransactionError::UnsupportedByNetworkUpgrade(
                 transaction.version(),
                 network_upgrade,

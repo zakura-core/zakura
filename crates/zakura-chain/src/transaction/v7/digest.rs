@@ -88,7 +88,7 @@ impl V7Ref<'_> {
         u32::from(
             self.network_upgrade
                 .branch_id()
-                .expect("Transaction::V7 requires NU7.1 or later, which has a consensus branch ID"),
+                .expect("Transaction::V7 requires NU8 or later, which has a consensus branch ID"),
         )
     }
 

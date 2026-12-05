@@ -105,7 +105,7 @@ pub enum ParametersBuilderError {
 
     #[error(
         "post-quantum outputs need v7 transactions, which need an NU8 consensus branch \
-         ID, and only builds with the `zakura-chain/zakura-test` feature have one"
+         ID; build zakurad with the `nu8-private` feature for a private network"
     )]
     #[non_exhaustive]
     PqWithoutNu8BranchId,

@@ -999,9 +999,7 @@ pub fn standardness(
     }
 
     // Rule: each post-quantum (PQ) input's script stays within the size of the signatures
-    // a standard PQ input may check and its committed script. Without the `pq` feature no
-    // PQ input decodes.
-    #[cfg(feature = "pq")]
+    // a standard PQ input may check and its committed script.
     if transaction.pq_inputs().iter().any(|input| {
         input.unlock_script.as_raw_bytes().len() > policy::MAX_STANDARD_PQ_SCRIPTSIG_SIZE
     }) {

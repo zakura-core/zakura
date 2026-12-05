@@ -15,7 +15,6 @@ pub(super) use zakura_script::standard::{
     are_inputs_standard, standard_script_kind, MAX_STANDARD_SCRIPTSIG_SIZE,
 };
 
-#[cfg(feature = "pq")]
 use zakura_script::standard::MAX_P2SH_SIGOPS;
 
 /// The largest standard input script of a post-quantum (PQ) input: one PQ signature push
@@ -25,7 +24,6 @@ use zakura_script::standard::MAX_P2SH_SIGOPS;
 /// A smaller bound would refuse threshold spends, such as a 2-of-3, that the check limit
 /// accepts. zcashd sizes its legacy `MAX_STANDARD_SCRIPTSIG_SIZE` the same way, to fit a
 /// 15-of-15 multisig.
-#[cfg(feature = "pq")]
 pub const MAX_STANDARD_PQ_SCRIPTSIG_SIZE: usize =
     // `MAX_P2SH_SIGOPS` is 15, which fits in `usize` on every target.
     MAX_P2SH_SIGOPS as usize
@@ -52,7 +50,7 @@ pub(super) fn p2pkh_lock_script(hash: &[u8; 20]) -> transparent::Script {
     transparent::Script::new(&s)
 }
 
-#[cfg(all(test, feature = "pq"))]
+#[cfg(test)]
 mod pq_tests {
     use zcash_script::{
         pq::{OP_CHECKBONSAISIG, OP_CHECKBONSAISIGADD},

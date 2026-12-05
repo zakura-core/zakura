@@ -185,7 +185,7 @@ fn v7_coinbase_fields_must_match_the_block() {
     let _init_guard = zakura_test::init();
     let network = network();
 
-    let cases: [(fn(&mut CoinbaseFields), SubsidyError); 7] = [
+    let cases: [(fn(&mut CoinbaseFields), SubsidyError); 8] = [
         (
             |f| f.height = Height(8),
             SubsidyError::V7CoinbaseHeightMismatch,
@@ -204,6 +204,17 @@ fn v7_coinbase_fields_must_match_the_block() {
         // A deposit that the funding streams make, left out.
         (
             |f| f.deposits.clear(),
+            SubsidyError::V7CoinbaseLockboxMismatch,
+        ),
+        // A deposit into FDLDF_POOL (lockbox 1). The registry assigns it, so the
+        // transaction rule check accepts it, but no funding stream here deposits into it.
+        (
+            |f| {
+                f.deposits.push(LockboxDeposit {
+                    lockbox_id: LockboxId::new(1),
+                    value: Amount::try_from(1).unwrap(),
+                })
+            },
             SubsidyError::V7CoinbaseLockboxMismatch,
         ),
         // A deposit into a lockbox that the registry does not assign.

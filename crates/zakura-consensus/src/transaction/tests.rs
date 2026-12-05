@@ -58,6 +58,7 @@ use super::{check, Request, Verifier};
 #[cfg(test)]
 mod prop;
 mod v7;
+mod zip219;
 
 #[tokio::test]
 async fn cancelled_owned_transaction_verification_keeps_queued_script_charge() {

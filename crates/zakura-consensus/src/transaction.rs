@@ -574,6 +574,7 @@ where
             if tx.is_coinbase() {
                 check::coinbase_tx_no_prevout_joinsplit_spend(&tx)?;
                 check::coinbase_has_no_orchard_shielded_data(&tx, req.height(), &network)?;
+                check::coinbase_has_no_sapling_outputs(&tx, req.height(), &network)?;
             } else if !tx.is_valid_non_coinbase() {
                 return Err(TransactionError::NonCoinbaseHasCoinbaseInput);
             } else {
@@ -599,6 +600,8 @@ where
             check::disabled_add_to_sprout_pool(&tx, req.height(), &network)?;
             // [NU6.3 onward]: `vbalanceOrchard` MUST be non-negative.
             check::disabled_add_to_orchard_pool(&tx, req.height(), &network)?;
+            // [NU8 onward]: `valueBalanceSapling` MUST be non-negative.
+            check::disabled_add_to_sapling_pool(&tx, req.height(), &network)?;
 
             check::spend_conflicts(&tx)?;
 

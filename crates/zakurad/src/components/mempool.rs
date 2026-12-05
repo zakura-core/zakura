@@ -430,8 +430,9 @@ fn peer_action(error: &TransactionError) -> PeerAction {
         | RedJubjub(_)
         | RedPallas(_) => BanV5AndLater,
 
-        // Only v5 and later transactions contain Orchard actions.
-        DisabledAddToOrchardPool => BanV5AndLater,
+        // Only v5 and later transactions contain Orchard actions. ZIP 219's Sapling
+        // rule applies from NU8, and a v4 transaction declares no upgrade.
+        DisabledAddToOrchardPool | DisabledAddToSaplingPool => BanV5AndLater,
 
         // ZIP 218 limits apply from NU7. A v5 or later transaction declares
         // its upgrade, and a branch ID mismatch fails first. A v4 transaction
@@ -486,6 +487,7 @@ fn peer_action(error: &TransactionError) -> PeerAction {
         | CoinbaseHasEnableSpendsOrchard
         | CoinbaseHasEnableSpendsIronwood
         | CoinbaseHasOrchardShieldedData
+        | CoinbaseHasSaplingOutputs
         | CoinbaseHasTransparentInput
         | V7CoinbaseFeeRemovesValue
         | CoinbaseOutputsNotDecryptable

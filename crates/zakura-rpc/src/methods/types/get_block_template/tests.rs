@@ -584,8 +584,8 @@ fn miner_params_reject_malformed_unified_receivers() {
     }
 }
 
-/// Sapling payouts fail explicitly, and unified addresses use transparent
-/// receivers before Ironwood activation.
+/// Sapling payouts fail explicitly, including from NU8 where ZIP 219 makes them invalid,
+/// and unified addresses use transparent receivers before Ironwood activation.
 #[test]
 fn coinbase_addresses_without_sapling() -> anyhow::Result<()> {
     let net = shielded_coinbase_testnet();
@@ -618,6 +618,8 @@ fn coinbase_addresses_without_sapling() -> anyhow::Result<()> {
         NetworkUpgrade::Nu5,
         NetworkUpgrade::Nu6_2,
         NetworkUpgrade::Nu6_3,
+        // ZIP 219 forbids Sapling coinbase outputs from NU8.
+        NetworkUpgrade::Nu8,
     ] {
         let height = upgrade
             .activation_height(&net)
@@ -774,6 +776,8 @@ fn shielded_coinbase_testnet() -> Network {
             nu6_1: Some(8),
             nu6_2: Some(9),
             nu6_3: Some(10),
+            nu7: Some(11),
+            nu8: Some(12),
             ..Default::default()
         })
         .expect("configured activation heights are valid")

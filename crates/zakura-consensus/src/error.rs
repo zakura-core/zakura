@@ -56,6 +56,9 @@ pub enum TransactionError {
     #[error("coinbase transaction MUST NOT have an Orchard shielded bundle")]
     CoinbaseHasOrchardShieldedData,
 
+    #[error("coinbase transaction MUST NOT have any Sapling Output descriptions after NU8")]
+    CoinbaseHasSaplingOutputs,
+
     #[error("a v7 coinbase transaction MUST NOT spend any transparent output")]
     CoinbaseHasTransparentInput,
 
@@ -227,6 +230,9 @@ pub enum TransactionError {
 
     #[error("adding to the orchard pool is disabled after NU6.3")]
     DisabledAddToOrchardPool,
+
+    #[error("adding to the sapling pool is disabled after NU8")]
+    DisabledAddToSaplingPool,
 
     #[error("could not calculate the transaction fee")]
     IncorrectFee,
@@ -470,6 +476,9 @@ impl TransactionError {
             Self::CoinbaseHasOrchardShieldedData => {
                 consensus("transaction.coinbase_has_orchard_shielded_data")
             }
+            Self::CoinbaseHasSaplingOutputs => {
+                consensus("transaction.coinbase_has_sapling_outputs")
+            }
             Self::CoinbaseHasTransparentInput => {
                 consensus("transaction.coinbase_has_transparent_input")
             }
@@ -545,6 +554,7 @@ impl TransactionError {
             Self::BothVPubsNonZero => consensus("transaction.both_vpubs_nonzero"),
             Self::DisabledAddToSproutPool => consensus("transaction.disabled_sprout_pool_add"),
             Self::DisabledAddToOrchardPool => consensus("transaction.disabled_orchard_pool_add"),
+            Self::DisabledAddToSaplingPool => consensus("transaction.disabled_sapling_pool_add"),
             Self::IncorrectFee => consensus("transaction.incorrect_fee"),
             Self::DuplicateTransparentSpend(_) => {
                 consensus("transaction.duplicate_transparent_spend")
@@ -628,6 +638,7 @@ impl TransactionError {
             | CoinbaseHasEnableSpendsOrchard
             | CoinbaseHasEnableSpendsIronwood
             | CoinbaseHasOrchardShieldedData
+            | CoinbaseHasSaplingOutputs
             | CoinbaseHasTransparentInput
             | V7BundleNotActive(_)
             | V7DeltaWithoutBundle(_)
@@ -659,6 +670,7 @@ impl TransactionError {
             | BothVPubsNonZero
             | DisabledAddToSproutPool
             | DisabledAddToOrchardPool
+            | DisabledAddToSaplingPool
             | NotEnoughFlags
             | NotEnoughIronwoodFlags
             | OrchardHasEnableCrossAddress

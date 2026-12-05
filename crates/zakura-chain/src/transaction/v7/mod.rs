@@ -1,8 +1,7 @@
 //! The v7 extensible transaction format of [ZIP 248].
 //!
 //! A [`Transaction::V7`] represents the bundles ZIP 248 registers. Its transparent bundle
-//! also carries post-quantum (PQ) inputs and outputs after the legacy ones, which only a
-//! build with the `pq` feature decodes. Its Sapling, Orchard, and Ironwood bundles carry
+//! also carries post-quantum (PQ) inputs and outputs after the legacy ones. Its Sapling, Orchard, and Ironwood bundles carry
 //! their balancing values as their value balances; its [`V7Fields`] carry the other value
 //! pool deltas, the coinbase bundle, and the PQ inputs and outputs.
 //!

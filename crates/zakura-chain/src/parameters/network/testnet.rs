@@ -1403,8 +1403,7 @@ pub struct RegtestParameters {
     /// than a network upgrade. It must be at or after NU7.1, since only a v7 transaction
     /// can create or spend a post-quantum output, and so needs a build that has an NU7.1
     /// consensus branch ID. The node reads it from
-    /// `network.params.pq_activation_height` in its configuration file, and refuses it
-    /// unless the binary was built with the `pq` feature.
+    /// `network.params.pq_activation_height` in its configuration file.
     pub pq_activation_height: Option<Height>,
     /// The configured network upgrade activation heights to use on Regtest
     pub activation_heights: ConfiguredActivationHeights,

@@ -1,6 +1,6 @@
 //! Post-quantum (PQ) inputs and outputs in the transparent bundle (type 0): they follow
 //! the legacy inputs and outputs in its effecting data and the legacy scripts in its
-//! authorizing data, decode only with the `pq` feature, and their outputs join the one
+//! authorizing data, and their outputs join the one
 //! UTXO set after the transaction's legacy outputs. Type 7, which carried them before,
 //! does not parse in any build.
 
@@ -177,7 +177,7 @@ fn a_transparent_bundle_without_its_pq_counts_does_not_parse() {
 
 /// The legacy-only transaction of Common's PQ vectors (`v7/tests/pq_vectors.rs` in
 /// `zcash_primitives`): one legacy input and two legacy outputs, so its PQ lists are two
-/// zero counts. It is the same in builds with and without the `pq` feature.
+/// zero counts.
 #[test]
 fn the_legacy_only_transaction_matches_the_common_vectors() {
     let _init_guard = zakura_test::init();
@@ -200,24 +200,6 @@ fn the_legacy_only_transaction_matches_the_common_vectors() {
     );
 }
 
-#[cfg(not(feature = "pq"))]
-#[test]
-fn pq_entries_do_not_decode_without_the_feature() {
-    let _init_guard = zakura_test::init();
-
-    for (case, envelope) in [
-        ("PQ inputs and outputs", pq_envelope()),
-        ("a PQ output alone", pq_only_envelope(0, 1, false)),
-        ("a PQ input alone", pq_only_envelope(1, 0, true)),
-    ] {
-        assert!(
-            decode(&envelope.encode()).is_err(),
-            "a build without the `pq` feature decodes {case}"
-        );
-    }
-}
-
-#[cfg(feature = "pq")]
 mod with_pq {
     use std::collections::HashMap;
 
@@ -490,7 +472,7 @@ mod with_pq {
         let tx = decode(&pq_envelope().encode()).expect("decodes");
         let common = tx
             .to_librustzcash(NetworkUpgrade::Nu7_1)
-            .expect("Common decodes PQ inputs and outputs with its `pq` feature");
+            .expect("Common decodes PQ inputs and outputs");
         assert_eq!(common.txid().as_ref(), &tx.hash().0);
         let parts = common.pq_parts().expect("Common keeps the PQ entries");
         assert_eq!(parts.inputs().len(), tx.pq_inputs().len());

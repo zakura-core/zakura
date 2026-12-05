@@ -3225,21 +3225,16 @@ fn pq_activation_config_is_regtest_only_and_requires_support() {
                  [testnet_parameters.activation_heights]\n\"NU7.1\" = 1"
             ),
         ] {
-            let parsed = toml::from_str::<Config>(&source);
-            if cfg!(feature = "pq") {
-                let config = parsed.unwrap();
-                assert_eq!(config.network.pq_activation_height(), Some(Height(height)));
-                // The height survives being written back out and read again, so a node that
-                // rewrites its own configuration stays on the same rules.
-                let serialized = toml::to_string(&config).unwrap();
-                let restored: Config = toml::from_str(&serialized).unwrap();
-                assert_eq!(
-                    restored.network.pq_activation_height(),
-                    Some(Height(height))
-                );
-            } else {
-                assert!(parsed.unwrap_err().to_string().contains("pq feature"));
-            }
+            let config = toml::from_str::<Config>(&source).unwrap();
+            assert_eq!(config.network.pq_activation_height(), Some(Height(height)));
+            // The height survives being written back out and read again, so a node that
+            // rewrites its own configuration stays on the same rules.
+            let serialized = toml::to_string(&config).unwrap();
+            let restored: Config = toml::from_str(&serialized).unwrap();
+            assert_eq!(
+                restored.network.pq_activation_height(),
+                Some(Height(height))
+            );
         }
     }
 

@@ -165,18 +165,8 @@ impl BlockTransparentTransfers {
                 ));
             }
 
-            // PQ output `j` follows the legacy outputs, at output index `n + j`.
-            let legacy_output_count = transaction.outputs().len();
-            for (pq_index, output) in transaction.pq_outputs().iter().enumerate() {
-                let transfers = by_pq_key.entry(output.lock).or_default();
-                transfers.receive(output.value());
-                transfers.created.push(OutputLocation::from_usize(
-                    block.height,
-                    transaction_index,
-                    legacy_output_count + pq_index,
-                ));
-            }
-
+            // Debit PQ inputs before crediting outputs, as the finalized index does, so a
+            // coin respent to its own key never counts twice in the running balance.
             for input in transaction.pq_inputs() {
                 let spent_output = block
                     .spent_outputs
@@ -197,6 +187,18 @@ impl BlockTransparentTransfers {
                         ),
                         &input.outpoint,
                     ),
+                ));
+            }
+
+            // PQ output `j` follows the legacy outputs, at output index `n + j`.
+            let legacy_output_count = transaction.outputs().len();
+            for (pq_index, output) in transaction.pq_outputs().iter().enumerate() {
+                let transfers = by_pq_key.entry(output.lock).or_default();
+                transfers.receive(output.value());
+                transfers.created.push(OutputLocation::from_usize(
+                    block.height,
+                    transaction_index,
+                    legacy_output_count + pq_index,
                 ));
             }
         }

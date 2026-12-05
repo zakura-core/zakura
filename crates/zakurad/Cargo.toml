@@ -65,6 +65,10 @@ default-release-binaries = ["release_max_level_info", "prometheus", "indexer-rpc
 # Standard builds enable Pasta assembly; `portable` is the explicit override.
 default = ["default-release-binaries"]
 
+# NU7.1's placeholder consensus branch ID, for private chains that configure NU7.1. See
+# `zakura-chain/nu7-1-placeholder`.
+nu7-1-placeholder = ["zakura-chain/nu7-1-placeholder"]
+
 # Legacy flags accepted for build compatibility; the progress display is removed.
 progress-bar = ["howudoin", "indicatif", "zakura-consensus/progress-bar", "zakura-state/progress-bar", "zakura-network/progress-bar"]
 howudoin = []

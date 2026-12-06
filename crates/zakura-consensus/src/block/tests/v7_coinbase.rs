@@ -1067,8 +1067,7 @@ async fn block_proposal_pq_activation_boundaries_and_devnet_at_height_1() {
     let network = mixed_network();
     for height in [MIXED_HEIGHT, MIXED_HEIGHT.next().unwrap()] {
         let blk = pq_spend_block_at(&network, height);
-        let (res, _) =
-            check_proposal_with(&network, blk.clone(), parent_coins.clone()).await;
+        let (res, _) = check_proposal_with(&network, blk.clone(), parent_coins.clone()).await;
         assert_eq!(
             res.map_err(|e| e.to_string()),
             Ok(blk.hash()),

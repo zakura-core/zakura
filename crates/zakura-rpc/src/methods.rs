@@ -452,6 +452,10 @@ pub trait RpcServer {
     /// With verbosity=2, transaction objects include `ironwood` only when the
     /// transaction contains Ironwood shielded data. Block `trees` can include an
     /// Ironwood tree entry when the state has one for the requested block.
+    ///
+    /// With verbosity=2, v7 transaction objects include `pqvin` and `pqvout`
+    /// only when the transaction has post-quantum inputs or outputs. Each
+    /// `pqvout[].n` continues the output numbering after the legacy outputs.
     #[method(name = "getblock")]
     async fn get_block(
         &self,
@@ -618,6 +622,10 @@ pub trait RpcServer {
     ///
     /// Verbose transaction output includes `ironwood` only when the transaction
     /// contains Ironwood shielded data.
+    ///
+    /// Verbose v7 transaction output includes `pqvin` and `pqvout` only when the
+    /// transaction has post-quantum inputs or outputs. Each `pqvout[].n`
+    /// continues the output numbering after the legacy outputs.
     #[method(name = "getrawtransaction")]
     async fn get_raw_transaction(
         &self,
@@ -1064,6 +1072,13 @@ pub trait RpcServer {
     /// - `txid`: (string, required, example="mytxid") The transaction ID that contains the output.
     /// - `n`: (number, required) The output index number.
     /// - `include_mempool` (bool, optional, default=true) Whether to include the mempool in the search.
+    ///
+    /// # Notes
+    ///
+    /// Returns null for every post-quantum (PQ) output, whose index `n` is at
+    /// least the transaction's legacy output count, including an unspent one.
+    /// A null response therefore does not mean that a PQ coin was spent. Read
+    /// PQ outputs from the `pqvout` field of verbose `getrawtransaction`.
     #[method(name = "gettxout")]
     async fn get_tx_out(
         &self,

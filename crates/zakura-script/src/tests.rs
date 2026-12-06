@@ -2150,9 +2150,7 @@ fn v7_unreached_multisig_signature_requires_sighash_all() {
     assert_eq!(verify_spend(7, &unlock_script(0x01), &lock_script), Ok(()));
 }
 
-/// The verifier's v7 digests commit to the post-quantum (PQ) coins it resolves: a legacy
-/// signature beside a PQ input verifies against the coin it signed over, and fails
-/// against any other description of that coin.
+/// A legacy signer must approve the value of each spent PQ coin even when their total is fixed.
 #[test]
 fn a_v7_legacy_signature_commits_to_the_spent_pq_coins() {
     use zakura_chain::parameters::testnet::{ConfiguredActivationHeights, RegtestParameters};
@@ -2168,11 +2166,11 @@ fn a_v7_legacy_signature_commits_to_the_spent_pq_coins() {
         value: 1_0000_0000u64.try_into().expect("valid amount"),
         lock_script: transparent::Script::new(&lock_script),
     };
-    let pq_coin = |value: u64| transparent::PqOutput {
+    let pq_coin = |value: u64, commitment: u8| transparent::PqOutput {
         value: value.try_into().expect("valid amount"),
         lock: transparent::PqLock {
             parameters: transparent::PqParameters::Bonsai,
-            commitment: [5; 32],
+            commitment: [commitment; 32],
         },
     };
     let spend = |unlock_script: &[u8]| Transaction::V7 {
@@ -2202,35 +2200,40 @@ fn a_v7_legacy_signature_commits_to_the_spent_pq_coins() {
                 ..ValueDeltas::default()
             },
             coinbase: None,
-            pq_inputs: vec![transparent::PqInput {
-                outpoint: transparent::OutPoint {
-                    hash: transaction::Hash([2; 32]),
-                    index: 0,
-                },
-                sequence: u32::MAX,
-                unlock_script: transparent::Script::new(&[]),
-            }],
+            pq_inputs: [2, 3]
+                .map(|id| transparent::PqInput {
+                    outpoint: transparent::OutPoint {
+                        hash: transaction::Hash([id; 32]),
+                        index: 0,
+                    },
+                    sequence: u32::MAX,
+                    unlock_script: transparent::Script::new(&[]),
+                })
+                .to_vec(),
             pq_outputs: Vec::new(),
         }),
     };
 
-    let sighash = SigHasher::new(
-        &spend(&[]),
-        NetworkUpgrade::Nu8,
-        Arc::new(vec![previous_output.clone()]),
-        &[pq_coin(5000)],
-    )
-    .expect("the transaction converts")
-    .v7_transparent_sighash(HashType::ALL, 0)
-    .expect("one spent output and one PQ coin per input");
-    let mut signature =
-        secp256k1::ecdsa::sign(secp256k1::Message::from_digest(sighash.0), &secret_key)
-            .serialize_der()
-            .to_vec();
-    signature.push(0x01);
-    let mut unlock_script = vec![u8::try_from(signature.len()).expect("a DER signature is short")];
-    unlock_script.extend(signature);
-    let tx = Arc::new(spend(&unlock_script));
+    let sign = |coins: &[transparent::PqOutput]| {
+        let sighash = SigHasher::new(
+            &spend(&[]),
+            NetworkUpgrade::Nu8,
+            Arc::new(vec![previous_output.clone()]),
+            coins,
+        )
+        .expect("the transaction converts")
+        .v7_transparent_sighash(HashType::ALL, 0)
+        .expect("one spent output and one PQ coin per input");
+        let mut signature =
+            secp256k1::ecdsa::sign(secp256k1::Message::from_digest(sighash.0), &secret_key)
+                .serialize_der()
+                .to_vec();
+        signature.push(0x01);
+        let mut unlock_script =
+            vec![u8::try_from(signature.len()).expect("a DER signature is short")];
+        unlock_script.extend(signature);
+        Arc::new(spend(&unlock_script))
+    };
 
     let network = Network::new_regtest(RegtestParameters {
         activation_heights: ConfiguredActivationHeights {
@@ -2239,11 +2242,12 @@ fn a_v7_legacy_signature_commits_to_the_spent_pq_coins() {
         },
         ..Default::default()
     });
-    let verify = |coin| {
+    let real_coins = [pq_coin(4000, 5), pq_coin(1000, 6)];
+    let verify = |signed_tx| {
         super::CachedFfiTransaction::new_for_network(
-            tx.clone(),
+            signed_tx,
             Arc::new(vec![previous_output.clone()]),
-            Arc::new(vec![coin]),
+            Arc::new(real_coins.to_vec()),
             &network,
             Height(10),
         )
@@ -2251,9 +2255,9 @@ fn a_v7_legacy_signature_commits_to_the_spent_pq_coins() {
         .is_valid(0)
     };
 
-    assert_eq!(verify(pq_coin(5000)), Ok(()));
+    assert_eq!(verify(sign(&real_coins)), Ok(()));
     assert_eq!(
-        verify(pq_coin(5001)),
+        verify(sign(&[pq_coin(1000, 5), pq_coin(4000, 6)])),
         Err(crate::Error::ScriptInvalid),
         "the digest commits to the PQ coin's value"
     );

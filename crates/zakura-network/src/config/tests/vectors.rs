@@ -3210,7 +3210,8 @@ fn retired_entry_is_kept_when_the_current_id_is_listed() {
 
 /// Post-quantum (PQ) inputs and outputs activate at the NU8 activation height, so the node
 /// refuses a configuration that still sets the removed `pq_activation_height`, on Regtest in
-/// both forms and on a configured Testnet, with an error that names NU8.
+/// both forms, next to the Regtest `params` table, and on a configured Testnet, with an
+/// error that names the NU8 setting.
 #[test]
 fn removed_pq_activation_height_is_refused() {
     for source in [
@@ -3218,12 +3219,15 @@ fn removed_pq_activation_height_is_refused() {
          activation_heights = { \"NU8\" = 1 } } }",
         "network = 'Regtest'\n[testnet_parameters]\npq_activation_height = 10\n\
          [testnet_parameters.activation_heights]\n\"NU8\" = 1",
+        "network = { pq_activation_height = 10, \
+         params = { activation_heights = { \"NU8\" = 1 } } }",
         "network = { network_name = 'PqTestnet', pq_activation_height = 10, \
          activation_heights = { \"NU8\" = 1 } }",
     ] {
         let error = toml::from_str::<Config>(source).unwrap_err().to_string();
         assert!(
-            error.contains("`pq_activation_height` was removed") && error.contains("NU8"),
+            error.contains("`pq_activation_height` was removed")
+                && error.contains("set `activation_heights.NU8` instead"),
             "{source}: {error}"
         );
     }

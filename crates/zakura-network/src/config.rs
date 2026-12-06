@@ -1478,10 +1478,15 @@ where
 #[serde(deny_unknown_fields)]
 struct DTestnetParameters {
     /// The removed post-quantum activation height. Post-quantum inputs and outputs activate
-    /// at the NU8 activation height, so this key is read only to refuse it with a message
-    /// that says so.
-    #[serde(default, skip_serializing)]
-    pq_activation_height: Option<de::IgnoredAny>,
+    /// at the NU8 activation height, so reading this key fails in every table of this type,
+    /// including one next to `params`, whose other keys are ignored.
+    #[serde(
+        default,
+        skip_serializing,
+        deserialize_with = "refuse_pq_activation_height"
+    )]
+    #[expect(dead_code, reason = "the field exists only to fail deserialization")]
+    pq_activation_height: (),
     network_name: Option<String>,
     network_magic: Option<[u8; 4]>,
     slow_start_interval: Option<u32>,
@@ -1540,22 +1545,18 @@ impl DTestnetParameters {
             (None, None) => Ok(()),
         }
     }
+}
 
-    /// Rejects the removed `pq_activation_height` key.
-    ///
-    /// Post-quantum inputs and outputs activate at the network's NU8 activation height. A
-    /// separate height let two nodes on one network disagree about a block without any
-    /// error, so the node refuses an old configuration rather than ignore the key.
-    fn reject_pq_activation_height<E: de::Error>(&self) -> Result<(), E> {
-        match self.pq_activation_height {
-            Some(_) => Err(E::custom(
-                "`pq_activation_height` was removed: post-quantum inputs and outputs \
-                 activate at the NU8 activation height, so set `activation_heights.NU8` \
-                 instead",
-            )),
-            None => Ok(()),
-        }
-    }
+/// Refuses the removed `pq_activation_height` key.
+///
+/// Post-quantum inputs and outputs activate at the network's NU8 activation height. A
+/// separate height let two nodes on one network disagree about a block without any error,
+/// so the node refuses an old configuration rather than ignore the key.
+fn refuse_pq_activation_height<'de, D: Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(de::Error::custom(
+        "`pq_activation_height` was removed: post-quantum inputs and outputs activate at \
+         the NU8 activation height, so set `activation_heights.NU8` instead",
+    ))
 }
 
 /// Network configuration used during deserialization.
@@ -1727,7 +1728,7 @@ impl Default for DConfig {
 impl From<Arc<testnet::Parameters>> for DTestnetParameters {
     fn from(params: Arc<testnet::Parameters>) -> Self {
         Self {
-            pq_activation_height: None,
+            pq_activation_height: (),
             network_name: Some(params.network_name().to_string()),
             network_magic: Some(params.network_magic().0),
             slow_start_interval: Some(params.slow_start_interval().0),
@@ -2165,7 +2166,6 @@ fn build_configured_testnet<'de, D>(
 where
     D: Deserializer<'de>,
 {
-    params.reject_pq_activation_height::<D::Error>()?;
     let DTestnetParameters {
         pq_activation_height: _,
         network_name,
@@ -2325,7 +2325,6 @@ fn build_configured_regtest<'de, D>(params: DTestnetParameters) -> Result<Networ
 where
     D: Deserializer<'de>,
 {
-    params.reject_pq_activation_height::<D::Error>()?;
     let DTestnetParameters {
         activation_heights,
         inherit_activation_heights,

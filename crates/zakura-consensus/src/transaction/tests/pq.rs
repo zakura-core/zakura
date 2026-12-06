@@ -1611,45 +1611,68 @@ async fn the_mempool_refuses_a_valid_pq_spend_above_the_check_limit_as_non_stand
     .expect("a block accepts sixteen valid signature checks");
 }
 
-/// A peer whose tip is one block ahead relays a valid PQ spend that is valid in the next
-/// block on its chain. This node verifies it for the block before activation. Neither failure
-/// is a script failure.
+/// A peer whose tip is one block ahead relays a PQ spend that is valid in the next block on
+/// its chain, the first NU8 block. This node verifies it for the block before NU8. Neither
+/// failure is a script failure.
 ///
-/// - NU8 and PQ entries activate together after NU7, as on a public network: this node
-///   verifies the spend under NU7, and the spend declares NU8's branch ID.
-/// - PQ entries activate after NU8, which only Regtest can configure: the spend fails as
-///   `V7PqNotActive`.
+/// - NU8 follows NU7, as on a public network: this node verifies the spend under NU7, and
+///   the spend declares NU8's branch ID, so it fails as `WrongConsensusBranchId`.
+/// - NU8 follows an upgrade before NU5, which only Regtest and a configured Testnet can
+///   schedule: the verifier checks no branch ID before NU5, so the spend fails as
+///   `V7BundleNotActive`. `zakurad`'s mempool bans the peer for that error, so this case
+///   bans an honest peer today.
+///
+/// The networks set no separate PQ activation height, so the errors are the same whether
+/// PQ entries activate at NU8 or at a later height.
 #[tokio::test]
-async fn a_valid_pq_spend_one_block_before_activation_fails_without_a_script_error() {
+async fn a_valid_pq_spend_one_block_before_nu8_fails_without_a_script_error() {
     let _init_guard = zakura_test::init();
     let (transaction, coins) = relayed_pq_spend(&single_signer(), 1);
-    let together = Network::new_regtest(RegtestParameters {
-        pq_activation_height: Some(ACTIVATION),
-        activation_heights: ConfiguredActivationHeights {
-            nu5: Some(1),
-            nu6: Some(1),
-            nu6_1: Some(1),
-            nu6_2: Some(1),
-            nu6_3: Some(1),
-            nu7: Some(1),
-            nu8: Some(ACTIVATION.0),
+    let nu8_after = |earlier: Option<u32>| {
+        Network::new_regtest(RegtestParameters {
+            activation_heights: ConfiguredActivationHeights {
+                nu5: earlier,
+                nu6: earlier,
+                nu6_1: earlier,
+                nu6_2: earlier,
+                nu6_3: earlier,
+                nu7: earlier,
+                nu8: Some(ACTIVATION.0),
+                ..Default::default()
+            },
             ..Default::default()
-        },
-        ..Default::default()
-    });
+        })
+    };
     let before = Height(ACTIVATION.0 - 1);
 
-    for (network, expected) in [
-        (together, TransactionError::WrongConsensusBranchId),
-        (network(Some(ACTIVATION)), TransactionError::V7PqNotActive),
+    for (network, upgrade_before, expected) in [
+        (
+            nu8_after(Some(1)),
+            NetworkUpgrade::Nu7,
+            TransactionError::WrongConsensusBranchId,
+        ),
+        (
+            nu8_after(None),
+            NetworkUpgrade::Canopy,
+            TransactionError::V7BundleNotActive(BundleKind::Transparent),
+        ),
     ] {
+        assert_eq!(NetworkUpgrade::current(&network, before), upgrade_before);
         assert_eq!(
             verify_mempool_at(&transaction, coins.clone(), &network, before).await,
             Err(expected),
         );
-        assert!(matches!(
-            verify_mempool_at(&transaction, coins.clone(), &network, ACTIVATION).await,
-            Ok(Response::Mempool { .. })
-        ));
     }
+
+    // The positive control: the same spend enters the mempool where PQ entries are active.
+    assert!(matches!(
+        verify_mempool_at(
+            &transaction,
+            coins,
+            &network(Some(ACTIVATION)),
+            ACTIVATION
+        )
+        .await,
+        Ok(Response::Mempool { .. })
+    ));
 }

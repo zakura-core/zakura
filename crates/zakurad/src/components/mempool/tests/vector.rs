@@ -4250,8 +4250,8 @@ fn pq_spend_failures_an_honest_peer_can_cause_never_ban() {
         );
     }
 
-    // NU8 and PQ entries activate together after NU7. A node one block behind verifies the
-    // spend under NU7, and the spend declares NU8.
+    // NU8 follows NU7, as on a public network. A node one block behind verifies the spend
+    // under NU7, and the spend declares NU8.
     assert!(!failure_bans(&WrongConsensusBranchId, 7));
     assert!(!failure_cools_down(
         &WrongConsensusBranchId,
@@ -4260,11 +4260,24 @@ fn pq_spend_failures_an_honest_peer_can_cause_never_ban() {
         Nu7,
         None
     ));
+}
 
-    // PQ entries activate after NU8, which only Regtest can configure. The spend fails as
-    // not yet active, which starts a cooldown but never bans.
-    assert!(!failure_bans(&V7PqNotActive, 7));
-    assert!(failure_cools_down(&V7PqNotActive, 7, Some(Nu8), Nu8, None));
+/// Where NU8 follows an upgrade before NU5, which only Regtest and a configured Testnet can
+/// schedule, the verifier checks no branch ID one block before NU8. A valid v7 spend from a
+/// peer one block ahead then fails as `V7BundleNotActive`, which bans the peer. This pins
+/// today's ban of an honest peer, so the fix that removes it shows the change.
+/// zakura-consensus's PQ tests pin the error.
+#[test]
+fn a_valid_v7_spend_one_block_before_nu8_after_a_pre_nu5_upgrade_bans_its_relayer() {
+    use zakura_chain::transaction::v7::BundleKind;
+    use zakura_consensus::error::TransactionError;
+
+    use crate::components::mempool::failure_bans;
+
+    assert!(failure_bans(
+        &TransactionError::V7BundleNotActive(BundleKind::Transparent),
+        7
+    ));
 }
 
 /// The mempool folds a PQ input script that fails consensus authentication, such as a body

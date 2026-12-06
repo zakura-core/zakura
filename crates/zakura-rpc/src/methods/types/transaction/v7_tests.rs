@@ -14,7 +14,10 @@ use zakura_chain::{
     parameters::NetworkUpgrade,
     primitives::Halo2Proof,
     transaction::{
-        v7::{CoinbaseBundle, MinerPoll, MinerSignal, V7Fields, ValueDeltas},
+        v7::{
+            CoinbaseBundle, LockboxDeposit, LockboxId, MinerPoll, MinerSignal, V7Fields,
+            ValueDeltas,
+        },
         LockTime,
     },
     transparent::{self, Input, OutPoint, Output},
@@ -97,6 +100,8 @@ fn v7_transparent_transaction_object() {
                 ..ValueDeltas::default()
             },
             coinbase: None,
+            pq_inputs: Vec::new(),
+            pq_outputs: Vec::new(),
         },
     );
 
@@ -129,7 +134,10 @@ fn v7_coinbase_transaction_object() {
     let coinbase = CoinbaseBundle::new(
         Height(1_000),
         625_000_000.try_into().expect("valid"),
-        75_000_000.try_into().expect("valid"),
+        vec![LockboxDeposit {
+            lockbox_id: LockboxId::DEFERRED_POOL,
+            value: 75_000_000.try_into().expect("valid"),
+        }],
         "🌸: pool".as_bytes().to_vec(),
         Some(poll),
     )
@@ -146,6 +154,8 @@ fn v7_coinbase_transaction_object() {
                 ..ValueDeltas::default()
             },
             coinbase: Some(coinbase),
+            pq_inputs: Vec::new(),
+            pq_outputs: Vec::new(),
         },
     );
 
@@ -185,6 +195,8 @@ fn v7_shielded_transaction_object() {
                 ..ValueDeltas::default()
             },
             coinbase: None,
+            pq_inputs: Vec::new(),
+            pq_outputs: Vec::new(),
         },
     );
 

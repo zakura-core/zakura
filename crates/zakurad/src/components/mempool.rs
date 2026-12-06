@@ -387,7 +387,8 @@ fn peer_action(error: &TransactionError) -> PeerAction {
         // transaction commits to its branch ID, which must match this node's, so these
         // do not depend on the peer's upgrade; the spent outputs that the transparent
         // delta is checked against are fixed by their outpoints.
-        V7BundleNotActive(_)
+        V7PqNotActive
+        | V7BundleNotActive(_)
         | V7DeltaWithoutBundle(_)
         | V7UnbalancedValuePoolDeltas
         | V7FeeAddsValue
@@ -447,6 +448,9 @@ fn peer_action(error: &TransactionError) -> PeerAction {
         // Canopy forbids Sprout deposits. Replace the previous ban with a
         // cooldown because an honest peer can still be before activation.
         DisabledAddToSproutPool => Cooldown,
+
+        // The creating transaction commits to the coin kind at each outpoint.
+        LegacyInputSpendsPqCoin { .. } | PqInputSpendsLegacyCoin { .. } => Ban,
 
         // These failures already received no mempool penalty. Preserve that
         // policy when peers disagree about the tip or network upgrade.

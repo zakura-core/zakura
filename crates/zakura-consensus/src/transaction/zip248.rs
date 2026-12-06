@@ -10,6 +10,7 @@
 //! [ZIP 248]: https://zips.z.cash/zip-0248
 
 use zakura_chain::{
+    amount::{Amount, NonNegative},
     parameters::{subsidy::SubsidyError, NetworkUpgrade},
     transaction::{
         v7::{BundleKind, RuleCheckError, TransactionRuleError, ValueDeltas},
@@ -22,6 +23,9 @@ use crate::error::TransactionError;
 
 /// Returns the network upgrade that activates `bundle` in v7 transactions, or `None` if
 /// no upgrade this node knows activates it.
+///
+/// Post-quantum (PQ) inputs and outputs, which the transparent bundle carries, have no
+/// network upgrade: see [`pq_entries_are_active`], which activates them on Regtest alone.
 ///
 /// # Consensus
 ///
@@ -47,15 +51,25 @@ pub(crate) fn activation(bundle: BundleKind) -> Option<NetworkUpgrade> {
     }
 }
 
+/// Returns `true` if `bundle` is active in v7 transactions of a block whose network
+/// upgrade is `network_upgrade`.
+pub(crate) fn is_active(bundle: BundleKind, network_upgrade: NetworkUpgrade) -> bool {
+    activation(bundle).is_some_and(|upgrade| network_upgrade >= upgrade)
+}
+
 /// Checks the ZIP 248 rules on a v7 transaction's bundles and value pool deltas that
 /// need only the transaction and the network upgrade of its block. Earlier transaction
 /// versions pass.
 ///
 /// These run before the spent outputs are loaded, so a transaction that fails them costs
 /// no state lookups. The transaction verifier checks the expiry height range before them.
+///
+/// `pq_active` says whether post-quantum (PQ) inputs and outputs are active, see
+/// [`pq_entries_are_active`].
 pub(crate) fn check_bundles_and_deltas(
     tx: &Transaction,
     network_upgrade: NetworkUpgrade,
+    pq_active: bool,
 ) -> Result<(), TransactionError> {
     let Some(fields) = tx.v7_fields() else {
         return Ok(());
@@ -64,24 +78,29 @@ pub(crate) fn check_bundles_and_deltas(
     // `zcash_primitives` checks these when decoding, so they run before
     // `transaction_rules_hold` converts the transaction, and their errors name the rule.
     bundles_are_active(tx, network_upgrade)?;
+    pq_entries_are_active(tx, pq_active)?;
     deltas_have_bundles(tx, &fields.value_deltas)?;
     transaction_rules_hold(tx, network_upgrade)
 }
 
 /// Checks the ZIP 248 rule that relates a v7 transaction's transparent delta to the
-/// outputs its transparent inputs spend, given in input order. Earlier transaction
-/// versions pass.
+/// outputs its legacy inputs spend, given in input order, and the post-quantum (PQ) coins
+/// its PQ inputs spend, given in PQ input order. Earlier transaction versions pass.
 ///
 /// [`check_bundles_and_deltas`] runs first, so once this passes, the deltas balance and
 /// the stated fee is the value the transaction leaves.
 pub(crate) fn check_spent_outputs(
     tx: &Transaction,
     spent_outputs: &[transparent::Output],
+    spent_pq_outputs: &[transparent::PqOutput],
 ) -> Result<(), TransactionError> {
     match tx.v7_fields() {
-        Some(fields) => {
-            transparent_delta_matches_spent_outputs(tx, &fields.value_deltas, spent_outputs)
-        }
+        Some(fields) => transparent_delta_matches_spent_outputs(
+            tx,
+            &fields.value_deltas,
+            spent_outputs,
+            spent_pq_outputs,
+        ),
         None => Ok(()),
     }
 }
@@ -94,10 +113,25 @@ fn bundles_are_active(
     match tx
         .v7_bundles()
         .into_iter()
-        .find(|bundle| activation(*bundle).is_none_or(|upgrade| network_upgrade < upgrade))
+        .find(|bundle| !is_active(*bundle, network_upgrade))
     {
         Some(inactive) => Err(TransactionError::V7BundleNotActive(inactive)),
         None => Ok(()),
+    }
+}
+
+/// Rejects a post-quantum (PQ) input or output in a block where they are not active.
+///
+/// `pq_active` says whether they are active at the block's height, see
+/// [`zakura_script::pq_active`]: never on a public network, and on Regtest from the
+/// configured PQ activation height, which the network configuration requires to be at or
+/// after NU8. This runs with the bundle availability check, before any spent coin is
+/// looked up.
+fn pq_entries_are_active(tx: &Transaction, pq_active: bool) -> Result<(), TransactionError> {
+    if pq_active || (tx.pq_inputs().is_empty() && tx.pq_outputs().is_empty()) {
+        Ok(())
+    } else {
+        Err(TransactionError::V7PqNotActive)
     }
 }
 
@@ -112,9 +146,13 @@ fn bundles_are_active(
 /// A Sapling, Orchard, or Ironwood delta is its bundle's value balance, so decoding
 /// already rejects one without its bundle.
 fn deltas_have_bundles(tx: &Transaction, deltas: &ValueDeltas) -> Result<(), TransactionError> {
+    // The transparent bundle is present when it has a legacy or post-quantum (PQ) input
+    // or output.
     if !deltas.transparent.is_zero()
-        && !tx.has_transparent_inputs()
-        && !tx.has_transparent_outputs()
+        && tx.inputs().is_empty()
+        && tx.outputs().is_empty()
+        && tx.pq_inputs().is_empty()
+        && tx.pq_outputs().is_empty()
     {
         return Err(TransactionError::V7DeltaWithoutBundle(
             BundleKind::Transparent,
@@ -194,33 +232,217 @@ fn rule_error(tx: &Transaction, rule: TransactionRuleError) -> TransactionError 
     }
 }
 
-/// Checks that the transparent delta is the value of the spent outputs minus the value
-/// of the created outputs.
+/// Checks that the transparent delta is the value of the spent coins minus the value of
+/// the created outputs, counting legacy and post-quantum (PQ) ones alike.
 ///
 /// # Consensus
 ///
 /// > A full validator MUST verify that the value pool delta for `bundleType = 0` equals
 /// > the total value of the transparent inputs minus the total value of the transparent
 /// > outputs.
+///
+/// PQ inputs and outputs are transparent inputs and outputs for this rule.
 fn transparent_delta_matches_spent_outputs(
     tx: &Transaction,
     deltas: &ValueDeltas,
     spent_outputs: &[transparent::Output],
+    spent_pq_outputs: &[transparent::PqOutput],
 ) -> Result<(), TransactionError> {
+    if spent_pq_outputs.len() != tx.pq_inputs().len() {
+        return Err(TransactionError::V7TransparentDeltaMismatch);
+    }
     let delta = deltas.transparent;
     // Each value is within MAX_MONEY and a block bounds their count, so the sums fit
     // in an i128.
-    let total = |outputs: &[transparent::Output]| -> i128 {
-        outputs
-            .iter()
-            .map(|output| i128::from(i64::from(output.value())))
-            .sum()
+    let total = |values: &mut dyn Iterator<Item = Amount<NonNegative>>| -> i128 {
+        values.map(|value| i128::from(i64::from(value))).sum()
     };
-    let spent = total(spent_outputs);
-    let created = total(tx.outputs());
+    let spent = total(
+        &mut spent_outputs
+            .iter()
+            .map(transparent::Output::value)
+            .chain(spent_pq_outputs.iter().map(transparent::PqOutput::value)),
+    );
+    let created = total(
+        &mut tx
+            .outputs()
+            .iter()
+            .map(transparent::Output::value)
+            .chain(tx.pq_outputs().iter().map(transparent::PqOutput::value)),
+    );
     if i128::from(i64::from(delta)) == spent - created {
         Ok(())
     } else {
         Err(TransactionError::V7TransparentDeltaMismatch)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zakura_chain::{
+        block::Height,
+        transaction::{v7::V7Fields, LockTime},
+    };
+
+    fn pq_output(value: u64) -> transparent::PqOutput {
+        transparent::PqOutput {
+            value: value.try_into().unwrap(),
+            lock: transparent::PqLock {
+                parameters: transparent::PqParameters::Bonsai,
+                commitment: [0; 32],
+            },
+        }
+    }
+
+    /// A v7 transaction whose only transparent entries are `pq_outputs`, with a
+    /// transparent delta of `delta`.
+    fn pq_outputs_only(pq_outputs: Vec<transparent::PqOutput>, delta: i64) -> Transaction {
+        Transaction::V7 {
+            network_upgrade: NetworkUpgrade::Nu8,
+            lock_time: LockTime::unlocked(),
+            expiry_height: Height(0),
+            inputs: vec![],
+            outputs: vec![],
+            sapling_shielded_data: None,
+            orchard_shielded_data: None,
+            ironwood_shielded_data: None,
+            v7_fields: Box::new(V7Fields {
+                value_deltas: ValueDeltas {
+                    transparent: delta.try_into().unwrap(),
+                    ..ValueDeltas::default()
+                },
+                pq_outputs,
+                ..V7Fields::default()
+            }),
+        }
+    }
+
+    #[test]
+    fn pq_outputs_alone_carry_the_transparent_delta() {
+        let tx = pq_outputs_only(vec![pq_output(1)], -1);
+        let deltas = tx.v7_fields().unwrap().value_deltas;
+        assert_eq!(deltas_have_bundles(&tx, &deltas), Ok(()));
+        assert_eq!(check_spent_outputs(&tx, &[], &[]), Ok(()));
+
+        let wrong = pq_outputs_only(vec![pq_output(1)], -2);
+        assert_eq!(
+            check_spent_outputs(&wrong, &[], &[]),
+            Err(TransactionError::V7TransparentDeltaMismatch)
+        );
+    }
+
+    #[test]
+    fn the_transparent_delta_counts_spent_pq_coins() {
+        let mut tx = pq_outputs_only(vec![pq_output(300)], 400);
+        let Transaction::V7 { v7_fields, .. } = &mut tx else {
+            unreachable!()
+        };
+        v7_fields.pq_inputs = vec![transparent::PqInput {
+            outpoint: transparent::OutPoint::from_usize(
+                zakura_chain::transaction::Hash([1; 32]),
+                0,
+            ),
+            sequence: 0,
+            unlock_script: transparent::Script::new(&[]),
+        }];
+        assert_eq!(check_spent_outputs(&tx, &[], &[pq_output(700)]), Ok(()));
+        assert_eq!(
+            check_spent_outputs(&tx, &[], &[]),
+            Err(TransactionError::V7TransparentDeltaMismatch),
+            "every PQ input needs its spent coin"
+        );
+    }
+
+    fn pq_input() -> transparent::PqInput {
+        transparent::PqInput {
+            outpoint: transparent::OutPoint::from_usize(
+                zakura_chain::transaction::Hash([2; 32]),
+                0,
+            ),
+            sequence: 0,
+            unlock_script: transparent::Script::new(&[]),
+        }
+    }
+
+    /// The transparent delta must equal every coin spent, legacy and PQ, less every output
+    /// created, legacy and PQ: a delta above that would create value, and one below it
+    /// would destroy value, so both are rejected.
+    #[test]
+    fn the_transparent_delta_sums_both_kinds_of_coin_and_output() {
+        let legacy_coin = transparent::Output {
+            value: 1_000u64.try_into().unwrap(),
+            lock_script: transparent::Script::new(&[0x51]),
+        };
+        let legacy_output = transparent::Output {
+            value: 300u64.try_into().unwrap(),
+            lock_script: transparent::Script::new(&[0x51]),
+        };
+        let spend = |legacy: bool, delta: i64| {
+            let mut tx = pq_outputs_only(vec![pq_output(400)], delta);
+            let Transaction::V7 {
+                inputs,
+                outputs,
+                v7_fields,
+                ..
+            } = &mut tx
+            else {
+                unreachable!()
+            };
+            v7_fields.pq_inputs = vec![pq_input()];
+            if legacy {
+                inputs.push(transparent::Input::PrevOut {
+                    outpoint: transparent::OutPoint::from_usize(
+                        zakura_chain::transaction::Hash([3; 32]),
+                        0,
+                    ),
+                    unlock_script: transparent::Script::new(&[]),
+                    sequence: 0,
+                });
+                outputs.push(legacy_output.clone());
+            }
+            tx
+        };
+        let pq_coins = [pq_output(700)];
+
+        // Mixed: 1_000 + 700 spent, 300 + 400 created, so the delta is 1_000.
+        let legacy_coins = std::slice::from_ref(&legacy_coin);
+        assert_eq!(
+            check_spent_outputs(&spend(true, 1_000), legacy_coins, &pq_coins),
+            Ok(())
+        );
+        for delta in [1_001, 999, 1_700, 300] {
+            assert_eq!(
+                check_spent_outputs(&spend(true, delta), legacy_coins, &pq_coins),
+                Err(TransactionError::V7TransparentDeltaMismatch),
+                "mixed transaction with a delta of {delta}"
+            );
+        }
+
+        // PQ only: 700 spent, 400 created, so the delta is 300.
+        assert_eq!(
+            check_spent_outputs(&spend(false, 300), &[], &pq_coins),
+            Ok(())
+        );
+        for delta in [301, 299, 700] {
+            assert_eq!(
+                check_spent_outputs(&spend(false, delta), &[], &pq_coins),
+                Err(TransactionError::V7TransparentDeltaMismatch),
+                "PQ-only transaction with a delta of {delta}"
+            );
+        }
+    }
+
+    #[test]
+    fn pq_entries_are_rejected_before_activation() {
+        let tx = pq_outputs_only(vec![pq_output(1)], -1);
+        assert_eq!(
+            pq_entries_are_active(&tx, false),
+            Err(TransactionError::V7PqNotActive)
+        );
+        assert_eq!(pq_entries_are_active(&tx, true), Ok(()));
+
+        let legacy_only = pq_outputs_only(vec![], 0);
+        assert_eq!(pq_entries_are_active(&legacy_only, false), Ok(()));
     }
 }

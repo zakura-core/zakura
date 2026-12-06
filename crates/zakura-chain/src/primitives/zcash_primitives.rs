@@ -275,6 +275,29 @@ impl PrecomputedTxData {
         })
     }
 
+    /// Computes the v7 PQ input digest with the same Common implementation as the signer.
+    pub(crate) fn pq_signature_hash(
+        &self,
+        input_index: usize,
+        previous_outputs: &[transparent::PqOutput],
+    ) -> Option<SigHash> {
+        let spent = previous_outputs
+            .iter()
+            .map(|output| {
+                Some(zp_tx::v7::PqTxOut::new(
+                    output.value.try_into().ok()?,
+                    output.lock.parameters.into(),
+                    output.lock.commitment,
+                ))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let digest = zp_tx::sighash::V7SignatureHashes::new(&self.tx_data)
+            .ok()?
+            .pq_signature_hash(input_index, &spent)
+            .ok()?;
+        Some(SigHash(*digest.as_ref()))
+    }
+
     /// Returns the Orchard bundle in `tx_data`.
     pub fn orchard_bundle(
         &self,

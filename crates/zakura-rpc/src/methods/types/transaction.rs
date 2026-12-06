@@ -536,9 +536,22 @@ impl TransactionTemplate<NegativeOrZero> {
 
         let build_config = if coinbase_version_at(net, height) == TxVersion::V7 {
             let issuance = V7CoinbaseIssuance::new(height, net, block_subsidy, txs_fee)?;
+            let lockbox_deposits = issuance
+                .lockbox_deposits
+                .iter()
+                .map(|deposit| {
+                    Ok(zcash_primitives::transaction::v7::LockboxDeposit {
+                        lockbox_id: zcash_primitives::transaction::v7::LockboxId::new(
+                            deposit.lockbox_id.id(),
+                        )
+                        .expect("issuance deposits only into registered lockboxes, whose identifiers are small"),
+                        value: Zatoshis::try_from(deposit.value)?,
+                    })
+                })
+                .collect::<Result<_, TransactionError>>()?;
             let mut config = V7CoinbaseConfig::new(
                 Zatoshis::try_from(issuance.block_subsidy)?,
-                Zatoshis::try_from(issuance.lockbox_value)?,
+                lockbox_deposits,
                 Zatoshis::try_from(issuance.fees)?,
             );
             config.coinbase_data = miner_params
@@ -1239,14 +1252,11 @@ pub struct CoinbaseBundleObject {
     #[serde(rename = "blockSubsidyZat")]
     #[getset(get_copy = "pub")]
     block_subsidy_zat: i64,
-    /// The part of the block subsidy deposited into the lockbox, in ZEC.
-    #[serde(rename = "lockboxValue")]
-    #[getset(get_copy = "pub")]
-    lockbox_value: f64,
-    /// The part of the block subsidy deposited into the lockbox, in zatoshis.
-    #[serde(rename = "lockboxValueZat")]
-    #[getset(get_copy = "pub")]
-    lockbox_value_zat: i64,
+    /// The parts of the block subsidy deposited into each lockbox, in ascending order of
+    /// lockbox identifier.
+    #[serde(rename = "lockboxDeposits")]
+    #[getset(get = "pub")]
+    lockbox_deposits: Vec<LockboxDeposit>,
     /// The data chosen by the miner, as hex.
     #[serde(rename = "coinbaseData", with = "crate::methods::hex_data")]
     #[getset(get = "pub")]
@@ -1255,6 +1265,24 @@ pub struct CoinbaseBundleObject {
     #[serde(rename = "minerPoll", skip_serializing_if = "Option::is_none")]
     #[getset(get = "pub")]
     miner_poll: Option<MinerPoll>,
+}
+
+/// A v7 coinbase bundle's deposit into one lockbox.
+#[derive(
+    Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize, Getters, CopyGetters, new,
+)]
+pub struct LockboxDeposit {
+    /// The lockbox identifier from the ZIP 248 Lockbox Identifier Registry.
+    #[serde(rename = "lockboxId")]
+    #[getset(get_copy = "pub")]
+    lockbox_id: u32,
+    /// The deposit in ZEC.
+    #[getset(get_copy = "pub")]
+    value: f64,
+    /// The deposit in zatoshis.
+    #[serde(rename = "valueZat")]
+    #[getset(get_copy = "pub")]
+    value_zat: i64,
 }
 
 /// A miner's response to a poll, in a v7 coinbase bundle.
@@ -1292,8 +1320,15 @@ impl CoinbaseBundleObject {
             block_height: bundle.height(),
             block_subsidy: Zec::from(bundle.block_subsidy()).lossy_zec(),
             block_subsidy_zat: bundle.block_subsidy().zatoshis(),
-            lockbox_value: Zec::from(bundle.lockbox_value()).lossy_zec(),
-            lockbox_value_zat: bundle.lockbox_value().zatoshis(),
+            lockbox_deposits: bundle
+                .lockbox_deposits()
+                .iter()
+                .map(|deposit| LockboxDeposit {
+                    lockbox_id: deposit.lockbox_id.id(),
+                    value: Zec::from(deposit.value).lossy_zec(),
+                    value_zat: deposit.value.zatoshis(),
+                })
+                .collect(),
             coinbase_data: bundle.coinbase_data().to_vec(),
             miner_poll: bundle.miner_poll().map(|poll| MinerPoll {
                 poll_digest: *poll.poll_digest(),

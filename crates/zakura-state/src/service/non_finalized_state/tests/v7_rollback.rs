@@ -103,7 +103,7 @@ fn v7_transaction(
 /// A v7 coinbase that issues `COINBASE_VALUE` to one transparent output.
 fn v7_coinbase(height: Height) -> Transaction {
     let value = Amount::try_from(COINBASE_VALUE).unwrap();
-    let coinbase = CoinbaseBundle::new(height, value, Amount::zero(), b"v7".to_vec(), None)
+    let coinbase = CoinbaseBundle::new(height, value, Vec::new(), b"v7".to_vec(), None)
         .expect("the coinbase bundle fields are in range");
     v7_transaction(
         height,
@@ -116,6 +116,8 @@ fn v7_coinbase(height: Height) -> Transaction {
                 ..Default::default()
             },
             coinbase: Some(coinbase),
+            pq_inputs: Vec::new(),
+            pq_outputs: Vec::new(),
         },
     )
 }

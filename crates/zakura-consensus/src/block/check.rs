@@ -444,10 +444,12 @@ pub fn miner_fees_are_valid(
         )?;
     }
 
+    // A v7 coinbase transaction may pay post-quantum (PQ) outputs, which are transparent.
     let transparent_value_balance = coinbase_tx
         .outputs()
         .iter()
         .map(|output| output.value())
+        .chain(coinbase_tx.pq_outputs().iter().map(|output| output.value()))
         .sum::<Result<Amount<NonNegative>, AmountError>>()
         .map_err(|_| SubsidyError::Overflow)?
         .constrain()
@@ -502,7 +504,7 @@ pub fn miner_fees_are_valid(
 /// block.
 ///
 /// The value balance rule of every v7 transaction, that its deltas sum to zero, then
-/// makes the transaction pay out exactly the subsidy less the lockbox deposit plus the
+/// makes the transaction pay out exactly the subsidy less the lockbox deposits plus the
 /// miner's share of the fees, which the total output check below also requires.
 ///
 /// # Consensus
@@ -517,13 +519,18 @@ pub fn miner_fees_are_valid(
 /// > The `blockSubsidy` field of the coinbase bundle's effecting data MUST equal the
 /// > block subsidy for that block [...]
 ///
-/// > The `lockboxValue` field of the coinbase bundle's effecting data MUST equal the
-/// > total value that the funding streams for that block deposit into the deferred pool
-/// > [...]
+/// > In the `mLockboxDeposits` field of the coinbase bundle's effecting data:
+/// >
+/// > - every entry MUST have a `lockboxId` that is assigned in the Lockbox Identifier
+/// >   Registry;
+/// > - every entry MUST have `value` equal to LockboxDeposit(lockboxId, height) for the
+/// >   height of the block containing the transaction; and
+/// > - for every assigned lockbox identifier id for which LockboxDeposit(id, height) is
+/// >   nonzero, an entry with `lockboxId` equal to id MUST be present.
 ///
 /// > The value of mValuePoolDeltas[CoinbaseBundleId] MUST equal the block subsidy less
-/// > the lockbox deposit and NSMFeeContribution(height) for the block containing the
-/// > transaction.
+/// > the total of the lockbox deposits and NSMFeeContribution(height) for the block
+/// > containing the transaction.
 ///
 /// <https://zips.z.cash/zip-0248#cross-bundle-and-chain-context-rules>
 ///
@@ -565,7 +572,9 @@ fn v7_coinbase_is_valid(
     if coinbase.block_subsidy() != issuance.block_subsidy {
         Err(SubsidyError::V7CoinbaseSubsidyMismatch)?;
     }
-    if coinbase.lockbox_value() != issuance.lockbox_value {
+    // Comparing the whole list also rejects an unassigned lockbox, and a missing entry for
+    // a lockbox that the funding streams deposit into.
+    if coinbase.lockbox_deposits() != issuance.lockbox_deposits {
         Err(SubsidyError::V7CoinbaseLockboxMismatch)?;
     }
     // The transaction verifier's rule check already ties the coinbase delta to the

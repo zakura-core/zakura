@@ -13,7 +13,7 @@ use crate::{
     SemanticallyVerifiedBlock,
     ValidateContextError::{
         self, DuplicateTransparentSpend, EarlyTransparentSpend, ImmatureTransparentCoinbaseSpend,
-        MissingTransparentOutput, UnshieldedTransparentCoinbaseSpend,
+        MissingTransparentOutput, TransparentSpendKindMismatch, UnshieldedTransparentCoinbaseSpend,
     },
 };
 
@@ -33,6 +33,7 @@ use crate::{
 /// - spends of UTXOs that were never created in this chain,
 ///
 /// Invalid spends:
+/// - a legacy input spending a post-quantum (PQ) coin, or a PQ input a legacy coin,
 /// - spends of an immature transparent coinbase output,
 /// - unshielded spends of a transparent coinbase output.
 ///
@@ -53,12 +54,22 @@ pub(crate) fn transparent_spend(
     {
         // Coinbase inputs represent new coins,
         // so there are no UTXOs to mark as spent.
+        //
+        // Legacy and post-quantum (PQ) inputs spend from one UTXO set, each flagged with
+        // whether it is a PQ input.
         let spends = transaction
             .inputs()
             .iter()
-            .filter_map(transparent::Input::outpoint);
+            .filter_map(transparent::Input::outpoint)
+            .map(|outpoint| (outpoint, false))
+            .chain(
+                transaction
+                    .pq_inputs()
+                    .iter()
+                    .map(|input| (input.outpoint, true)),
+            );
 
-        for spend in spends {
+        for (spend, pq_input) in spends {
             let utxo = transparent_spend_chain_order(
                 spend,
                 spend_tx_index_in_block,
@@ -66,6 +77,14 @@ pub(crate) fn transparent_spend(
                 non_finalized_chain,
                 finalized_state,
             )?;
+
+            // A legacy input may spend only a legacy coin, and a PQ input only a PQ coin.
+            if utxo.utxo.is_pq() != pq_input {
+                return Err(TransparentSpendKindMismatch {
+                    outpoint: spend,
+                    pq_input,
+                });
+            }
 
             // The state service returns UTXOs from pending blocks,
             // which can be rejected by later contextual checks.

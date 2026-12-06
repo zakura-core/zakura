@@ -986,12 +986,23 @@ fn v7_fields_strategy() -> BoxedStrategy<v7::V7Fields> {
     )
         .prop_map(
             |(height, block_subsidy, lockbox_seed, coinbase_data, miner_poll)| {
-                let lockbox_value = Amount::try_from(lockbox_seed % (u64::from(block_subsidy) + 1))
-                    .expect("the lockbox value is at most the block subsidy");
+                // Deposits into lockboxes 0 and 1 that total at most the block subsidy,
+                // with zero deposits elided.
+                let subsidy = u64::from(block_subsidy);
+                let first = lockbox_seed % (subsidy + 1);
+                let second = (lockbox_seed / (subsidy + 1)) % (subsidy - first + 1);
+                let lockbox_deposits = [(0, first), (1, second)]
+                    .into_iter()
+                    .filter(|&(_, value)| value != 0)
+                    .map(|(id, value)| v7::LockboxDeposit {
+                        lockbox_id: v7::LockboxId::new(id),
+                        value: Amount::try_from(value).expect("a deposit is at most the subsidy"),
+                    })
+                    .collect();
                 v7::CoinbaseBundle::new(
                     block::Height(height),
                     block_subsidy,
-                    lockbox_value,
+                    lockbox_deposits,
                     coinbase_data,
                     miner_poll,
                 )
@@ -1010,6 +1021,8 @@ fn v7_fields_strategy() -> BoxedStrategy<v7::V7Fields> {
                     nsm: Amount::zero(),
                 },
                 coinbase,
+                pq_inputs: Vec::new(),
+                pq_outputs: Vec::new(),
             },
         )
         .boxed()

@@ -19,8 +19,7 @@ use zakura_chain::{
     },
     sapling,
     subtree::NoteCommitmentSubtreeIndex,
-    transaction,
-    transparent::{self, Input},
+    transaction, transparent,
     value_balance::ValueBalance,
 };
 
@@ -852,8 +851,18 @@ fn reverse_transparent_block(
             );
         }
 
-        // Un-debit the outputs this transaction spent.
-        for spent_outpoint in transaction.inputs().iter().filter_map(Input::outpoint) {
+        // Un-create the PQ coins this transaction created. They follow its legacy outputs
+        // and have no address.
+        let tx_out_count = transaction.outputs().len();
+        for pq_index in 0..transaction.pq_outputs().len() {
+            batch.zs_delete(
+                db.db.cf_handle("utxo_by_out_loc").unwrap(),
+                OutputLocation::from_usize(height, tx_index, tx_out_count + pq_index),
+            );
+        }
+
+        // Un-debit the outputs this transaction spent, legacy and PQ.
+        for spent_outpoint in transaction.spent_outpoints() {
             let (spent_output_location, spent_utxo) = finalized_output(db, &spent_outpoint)?;
 
             if let Some(address) = spent_utxo
@@ -880,7 +889,7 @@ fn reverse_transparent_block(
             batch.zs_insert(
                 db.db.cf_handle("utxo_by_out_loc").unwrap(),
                 spent_output_location,
-                &spent_utxo.output,
+                &spent_utxo,
             );
             if !skip_transparent_indexes {
                 batch.zs_delete(
@@ -909,24 +918,18 @@ fn finalized_output(
             hash: outpoint.hash,
         },
     )?;
-    let output = transaction
-        .0
-        .outputs()
-        .get(usize::try_from(outpoint.index).expect("valid output indexes fit in usize"))
-        .ok_or(RollbackFinalizedStateError::MissingTransparentOutput {
-            outpoint: *outpoint,
-        })?
-        .clone();
+    let utxo = transparent::created_utxo(
+        &transaction.0,
+        outpoint.index,
+        transaction_location.height,
+        transaction_location.index.as_usize(),
+    )
+    .ok_or(RollbackFinalizedStateError::MissingTransparentOutput {
+        outpoint: *outpoint,
+    })?;
     let output_location = OutputLocation::from_outpoint(transaction_location, outpoint);
 
-    Ok((
-        output_location,
-        transparent::Utxo::from_location(
-            output,
-            transaction_location.height,
-            transaction_location.index.as_usize(),
-        ),
-    ))
+    Ok((output_location, utxo.utxo))
 }
 
 fn cached_address_balance<'a>(

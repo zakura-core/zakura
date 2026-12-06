@@ -1284,8 +1284,7 @@ impl ZakuraDb {
             .block
             .view()
             .transactions()
-            .flat_map(|tx| tx.inputs().iter())
-            .flat_map(|input| input.outpoint())
+            .flat_map(|tx| tx.spent_outpoints())
             .collect();
 
         // Serialize the raw transaction bytes for `tx_by_loc` concurrently with the

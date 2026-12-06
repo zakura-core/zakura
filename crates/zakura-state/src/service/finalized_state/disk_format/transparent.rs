@@ -812,6 +812,115 @@ impl FromDisk for transparent::Output {
     }
 }
 
+/// The bit of a stored coin's first eight bytes that marks a post-quantum (PQ) coin.
+///
+/// A legacy coin is stored as its [`transparent::Output`] encoding, whose first eight
+/// bytes are its value, which is at most `MAX_MONEY` and so never sets the top bit.
+const PQ_COIN_FLAG: u64 = 1 << 63;
+
+/// The value of a `utxo_by_out_loc` entry: an unspent output and, for a PQ coin, what it
+/// is locked to.
+///
+/// A legacy coin keeps the encoding of earlier database versions. A PQ coin is its value
+/// with [`PQ_COIN_FLAG`] set, as eight little-endian bytes, then its format, scheme, and
+/// 32-byte commitment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredCoin {
+    /// The output, which for a PQ coin is its legacy placeholder.
+    pub output: transparent::Output,
+    /// What a PQ coin is locked to, or `None` for a legacy coin.
+    pub pq_lock: Option<transparent::PqLock>,
+}
+
+impl StoredCoin {
+    /// Returns the coin as a UTXO created at `output_location`.
+    pub fn into_ordered_utxo(self, output_location: OutputLocation) -> transparent::OrderedUtxo {
+        let height = output_location.height();
+        let tx_index_in_block = output_location.transaction_index().as_usize();
+        match self.pq_lock {
+            None => transparent::OrderedUtxo::new(self.output, height, tx_index_in_block),
+            Some(lock) => transparent::OrderedUtxo::new_pq(
+                transparent::PqOutput {
+                    value: self.output.value,
+                    lock,
+                },
+                height,
+                tx_index_in_block,
+            ),
+        }
+    }
+}
+
+/// Returns the `utxo_by_out_loc` value of a coin with `output` and, for a PQ coin, `pq_lock`.
+fn stored_coin_bytes(
+    output: &transparent::Output,
+    pq_lock: Option<&transparent::PqLock>,
+) -> Vec<u8> {
+    match pq_lock {
+        None => output.as_bytes(),
+        Some(lock) => {
+            let value = u64::from(output.value);
+            assert_eq!(value & PQ_COIN_FLAG, 0, "values are at most MAX_MONEY");
+            let mut bytes = (value | PQ_COIN_FLAG).to_le_bytes().to_vec();
+            bytes.extend_from_slice(&[lock.parameters.format(), lock.parameters.scheme()]);
+            bytes.extend_from_slice(&lock.commitment);
+            bytes
+        }
+    }
+}
+
+impl IntoDisk for StoredCoin {
+    type Bytes = Vec<u8>;
+
+    fn as_bytes(&self) -> Self::Bytes {
+        stored_coin_bytes(&self.output, self.pq_lock.as_ref())
+    }
+}
+
+/// Writes a UTXO as a [`StoredCoin`] without copying its output.
+impl IntoDisk for transparent::Utxo {
+    type Bytes = Vec<u8>;
+
+    fn as_bytes(&self) -> Self::Bytes {
+        stored_coin_bytes(&self.output, self.pq_lock.as_deref())
+    }
+}
+
+impl FromDisk for StoredCoin {
+    fn from_bytes(bytes: impl AsRef<[u8]>) -> Self {
+        let bytes = bytes.as_ref();
+        let first = u64::from_le_bytes(
+            bytes[..8]
+                .try_into()
+                .expect("a stored coin starts with an eight-byte value"),
+        );
+        if first & PQ_COIN_FLAG == 0 {
+            return Self {
+                output: transparent::Output::from_bytes(bytes),
+                pq_lock: None,
+            };
+        }
+        let [format, scheme, commitment @ ..] = &bytes[8..] else {
+            panic!("a stored PQ coin has a format and a scheme");
+        };
+        let lock = transparent::PqLock {
+            parameters: transparent::PqParameters::from_header(*format, *scheme)
+                .expect("stored PQ coins have a defined format and scheme"),
+            commitment: commitment
+                .try_into()
+                .expect("a stored PQ coin has a 32-byte commitment"),
+        };
+        let value = Amount::try_from(first & !PQ_COIN_FLAG).expect("stored values are valid");
+        Self {
+            output: transparent::Output::new(
+                value,
+                transparent::Script::new(&transparent::PQ_COIN_LEGACY_SCRIPT),
+            ),
+            pq_lock: Some(lock),
+        }
+    }
+}
+
 impl IntoDisk for AddressUnspentOutput {
     type Bytes = [u8; OUTPUT_LOCATION_DISK_BYTES + OUTPUT_LOCATION_DISK_BYTES];
 

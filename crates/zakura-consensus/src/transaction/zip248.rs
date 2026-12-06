@@ -24,8 +24,8 @@ use crate::error::TransactionError;
 /// Returns the network upgrade that activates `bundle` in v7 transactions, or `None` if
 /// no upgrade this node knows activates it.
 ///
-/// Post-quantum (PQ) inputs and outputs, which the transparent bundle carries, have no
-/// network upgrade: see [`pq_entries_are_active`], which activates them on Regtest alone.
+/// Post-quantum (PQ) inputs and outputs, which the transparent bundle carries, activate
+/// with NU8 as well: see [`pq_entries_are_active`].
 ///
 /// # Consensus
 ///
@@ -123,10 +123,9 @@ fn bundles_are_active(
 /// Rejects a post-quantum (PQ) input or output in a block where they are not active.
 ///
 /// `pq_active` says whether they are active at the block's height, see
-/// [`zakura_script::pq_active`]: never on a public network, and on Regtest from the
-/// configured PQ activation height, which the network configuration requires to be at or
-/// after NU8. This runs with the bundle availability check, before any spent coin is
-/// looked up.
+/// [`zakura_script::pq_active`]: from the network's NU8 activation height. The bundle
+/// availability check before this already refuses every v7 bundle before NU8, so this is a
+/// second line that keeps the PQ rule explicit. It runs before any spent coin is looked up.
 fn pq_entries_are_active(tx: &Transaction, pq_active: bool) -> Result<(), TransactionError> {
     if pq_active || (tx.pq_inputs().is_empty() && tx.pq_outputs().is_empty()) {
         Ok(())

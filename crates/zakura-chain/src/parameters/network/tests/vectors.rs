@@ -1524,29 +1524,3 @@ fn regtest_rejects_checkpoints_from_another_genesis() {
         Err(ParametersBuilderError::CheckpointGenesisMismatch)
     ));
 }
-
-/// Checks that Regtest refuses post-quantum outputs that activate before NU8, since only a
-/// v7 transaction can create or spend one.
-#[test]
-fn regtest_refuses_pq_activation_before_nu8() {
-    let regtest = |pq: u32, nu8: Option<u32>| {
-        testnet::Parameters::new_regtest(RegtestParameters {
-            pq_activation_height: Some(Height(pq)),
-            activation_heights: ConfiguredActivationHeights {
-                nu8,
-                ..Default::default()
-            },
-            ..Default::default()
-        })
-    };
-    for (pq, nu8) in [(4, Some(5)), (5, None)] {
-        assert_eq!(
-            regtest(pq, nu8).unwrap_err(),
-            ParametersBuilderError::PqBeforeV7 {
-                pq_activation_height: Height(pq),
-                nu8_activation_height: nu8.map(Height),
-            }
-        );
-    }
-    assert!(regtest(5, Some(5)).is_ok());
-}

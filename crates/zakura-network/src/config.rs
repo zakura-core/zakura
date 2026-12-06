@@ -1477,10 +1477,11 @@ where
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DTestnetParameters {
-    /// Height at which this chain starts applying the post-quantum transparent output
-    /// rules. Regtest only.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pq_activation_height: Option<u32>,
+    /// The removed post-quantum activation height. Post-quantum inputs and outputs activate
+    /// at the NU8 activation height, so this key is read only to refuse it with a message
+    /// that says so.
+    #[serde(default, skip_serializing)]
+    pq_activation_height: Option<de::IgnoredAny>,
     network_name: Option<String>,
     network_magic: Option<[u8; 4]>,
     slow_start_interval: Option<u32>,
@@ -1537,6 +1538,22 @@ impl DTestnetParameters {
                 "unknown field `regtest`: it is only valid next to `network.params`",
             )),
             (None, None) => Ok(()),
+        }
+    }
+
+    /// Rejects the removed `pq_activation_height` key.
+    ///
+    /// Post-quantum inputs and outputs activate at the network's NU8 activation height. A
+    /// separate height let two nodes on one network disagree about a block without any
+    /// error, so the node refuses an old configuration rather than ignore the key.
+    fn reject_pq_activation_height<E: de::Error>(&self) -> Result<(), E> {
+        match self.pq_activation_height {
+            Some(_) => Err(E::custom(
+                "`pq_activation_height` was removed: post-quantum inputs and outputs \
+                 activate at the NU8 activation height, so set `activation_heights.NU8` \
+                 instead",
+            )),
+            None => Ok(()),
         }
     }
 }
@@ -1710,9 +1727,7 @@ impl Default for DConfig {
 impl From<Arc<testnet::Parameters>> for DTestnetParameters {
     fn from(params: Arc<testnet::Parameters>) -> Self {
         Self {
-            pq_activation_height: Network::new_configured_testnet((*params).clone())
-                .pq_activation_height()
-                .map(|height| height.0),
+            pq_activation_height: None,
             network_name: Some(params.network_name().to_string()),
             network_magic: Some(params.network_magic().0),
             slow_start_interval: Some(params.slow_start_interval().0),
@@ -2150,8 +2165,9 @@ fn build_configured_testnet<'de, D>(
 where
     D: Deserializer<'de>,
 {
+    params.reject_pq_activation_height::<D::Error>()?;
     let DTestnetParameters {
-        pq_activation_height,
+        pq_activation_height: _,
         network_name,
         network_magic,
         slow_start_interval,
@@ -2174,12 +2190,6 @@ where
         params: _,
         regtest: _,
     } = params;
-
-    if pq_activation_height.is_some() {
-        return Err(de::Error::custom(
-            "pq_activation_height is only supported on Regtest",
-        ));
-    }
 
     let mut params_builder = testnet::Parameters::build();
 
@@ -2315,8 +2325,8 @@ fn build_configured_regtest<'de, D>(params: DTestnetParameters) -> Result<Networ
 where
     D: Deserializer<'de>,
 {
+    params.reject_pq_activation_height::<D::Error>()?;
     let DTestnetParameters {
-        pq_activation_height,
         activation_heights,
         inherit_activation_heights,
         pre_nu6_funding_streams,
@@ -2361,7 +2371,6 @@ where
         reason = "test-only fields depend on feature unification"
     )]
     let params = RegtestParameters {
-        pq_activation_height: pq_activation_height.map(zakura_chain::block::Height),
         activation_heights: activation_heights.unwrap_or_default(),
         funding_streams: Some(funding_streams_vec),
         lockbox_disbursements,

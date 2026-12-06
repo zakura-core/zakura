@@ -13,7 +13,7 @@ use tower::{service_fn, ServiceExt};
 use zakura_chain::{
     block::Height,
     parameters::{
-        testnet::{ConfiguredActivationHeights, RegtestParameters},
+        testnet::{ConfiguredActivationHeights, Parameters, RegtestParameters},
         Network, NetworkUpgrade,
     },
     serialization::{ZcashDeserializeInto, ZcashSerialize},
@@ -46,13 +46,12 @@ fn context() -> &'static [u8] {
     output::signing_context(NetworkType::Regtest, PARAMETERS)
 }
 
-/// A Regtest chain with NU8 active from height 1, so v7 transactions are valid, and PQ
-/// inputs and outputs from `activation`.
-fn network(activation: Option<Height>) -> Network {
+/// A Regtest chain whose NU8 activates at `nu8`, or never for `None`. NU8 activates v7
+/// transactions and the PQ inputs and outputs they carry.
+fn network(nu8: Option<Height>) -> Network {
     Network::new_regtest(RegtestParameters {
-        pq_activation_height: activation,
         activation_heights: ConfiguredActivationHeights {
-            nu8: Some(1),
+            nu8: nu8.map(|height| height.0),
             ..Default::default()
         },
         ..Default::default()
@@ -303,30 +302,64 @@ async fn a_pq_spend_beside_a_legacy_spend_verifies_once_active() {
     assert_eq!(miner_fee, Some(20_000u64.try_into().unwrap()));
 }
 
+/// `spend` without its PQ input and PQ output: a v7 transaction that spends the same legacy
+/// coin, pays one legacy output of 80_000 zatoshis and leaves the same 20_000 fee.
+fn without_pq_entries(spend: &Spend) -> Transaction {
+    let mut transaction = spend.transaction.clone();
+    let Transaction::V7 {
+        outputs, v7_fields, ..
+    } = &mut transaction
+    else {
+        unreachable!("the fixtures are v7")
+    };
+    outputs.truncate(1);
+    outputs[0].value = 80_000u64.try_into().unwrap();
+    v7_fields.pq_inputs.clear();
+    v7_fields.pq_outputs.clear();
+    transaction
+}
+
+/// PQ inputs and outputs activate at the NU8 height and have no height of their own. Below
+/// NU8, and on a chain without NU8, a block rejects the PQ spend with the same error as a
+/// v7 transaction without PQ entries. From the NU8 height a block accepts both.
 #[tokio::test]
-async fn pq_entries_are_rejected_before_activation_and_without_one() {
+async fn pq_entries_activate_at_the_nu8_height() {
     let _init_guard = zakura_test::init();
     let spend = Spend::signed();
+    let legacy_only = without_pq_entries(&spend);
+    let max_time = DateTime::<Utc>::MAX_UTC;
+
     for (network, height) in [
         (network(Some(ACTIVATION)), Height(ACTIVATION.0 - 1)),
         (network(None), ACTIVATION),
     ] {
+        assert!(!zakura_script::pq_active(&network, height));
+        let not_active = Err(TransactionError::V7BundleNotActive(BundleKind::Transparent));
+        assert_eq!(verify_block(&spend, &network, height).await, not_active);
         assert_eq!(
-            verify_block(&spend, &network, height).await,
-            Err(TransactionError::V7PqNotActive),
+            verify_transaction(&legacy_only, spend.coins(), &network, height, max_time).await,
+            not_active,
         );
         // The check runs before any spent coin is looked up, so the state holding none
         // of them makes no difference.
         assert_eq!(
-            verify_block_with(&spend, HashMap::new(), &network, height, DateTime::<Utc>::MAX_UTC)
-                .await,
-            Err(TransactionError::V7PqNotActive),
+            verify_block_with(&spend, HashMap::new(), &network, height, max_time).await,
+            not_active,
         );
     }
+
+    let network = network(Some(ACTIVATION));
+    assert!(zakura_script::pq_active(&network, ACTIVATION));
+    verify_block(&spend, &network, ACTIVATION)
+        .await
+        .expect("the first NU8 block accepts PQ entries");
+    verify_transaction(&legacy_only, spend.coins(), &network, ACTIVATION, max_time)
+        .await
+        .expect("the first NU8 block accepts a v7 transaction without PQ entries");
 }
 
 #[tokio::test]
-async fn the_mempool_accepts_pq_entries_from_the_activation_height() {
+async fn the_mempool_accepts_pq_entries_from_the_nu8_height() {
     let _init_guard = zakura_test::init();
     let spend = Spend::signed();
     // The verifier looks up spent coins only after the activation check, so a state that
@@ -343,7 +376,7 @@ async fn the_mempool_accepts_pq_entries_from_the_activation_height() {
 
     assert_eq!(
         verify_mempool(Height(ACTIVATION.0 - 1)).await,
-        Err(TransactionError::V7PqNotActive),
+        Err(TransactionError::V7BundleNotActive(BundleKind::Transparent)),
     );
     assert!(matches!(
         verify_mempool(ACTIVATION).await,
@@ -351,13 +384,109 @@ async fn the_mempool_accepts_pq_entries_from_the_activation_height() {
     ));
 }
 
+/// The mempool verifies against the next block's height, so the chain tip resets the pool
+/// when that height is the NU8 height, also after a reorganization moves the tip back
+/// below it. A block at each candidate height accepts the PQ spend exactly from NU8 on.
+#[tokio::test]
+async fn the_nu8_boundary_resets_the_mempool_and_gates_pq_spends_across_a_reorg() {
+    use zakura_state::{ChainTipBlock, ChainTipSender, TipAction};
+
+    let _init_guard = zakura_test::init();
+    let network = network(Some(ACTIVATION));
+    let spend = Spend::signed();
+    let (mut tips, _, mut changes) = ChainTipSender::new(None, &network);
+    // Extend branch A through the NU8 height, switch to a fork below it, and extend
+    // branch B through it again.
+    for (height, hash, parent, reset) in [
+        (7, 7, 6, true),
+        (8, 8, 7, false),
+        (9, 9, 8, true),
+        (10, 10, 9, false),
+        (8, 18, 7, true),
+        (9, 19, 18, true),
+        (10, 20, 19, false),
+    ] {
+        tips.set_best_non_finalized_tip(ChainTipBlock {
+            hash: zakura_chain::block::Hash([hash; 32]),
+            height: Height(height),
+            time: Utc::now(),
+            transactions: Vec::new(),
+            transaction_hashes: Arc::from([]),
+            previous_block_hash: zakura_chain::block::Hash([parent; 32]),
+        });
+        let action = changes.last_tip_change().expect("the sender published a tip");
+        assert_eq!(
+            matches!(action, TipAction::Reset { .. }),
+            reset,
+            "tip {height} with hash {hash}"
+        );
+        let candidate = action.best_tip_height().next().unwrap();
+        let result = verify_block(&spend, &network, candidate).await;
+        assert_eq!(
+            result.is_ok(),
+            candidate >= ACTIVATION,
+            "candidate {candidate:?}: {result:?}"
+        );
+    }
+}
+
+/// Mainnet and the default Testnet schedule no NU8, so they never activate PQ entries. A
+/// configured Testnet activates them at its own NU8 height.
 #[test]
-fn public_networks_never_activate_pq_entries() {
+fn pq_entries_follow_each_networks_nu8_height() {
     for network in [Network::Mainnet, Network::new_default_testnet()] {
-        assert!(network.pq_activation_height().is_none());
+        assert_eq!(NetworkUpgrade::Nu8.activation_height(&network), None);
         assert!(!zakura_script::pq_active(&network, Height(u32::MAX / 2)));
     }
-    assert!(zakura_script::pq_active(&network(Some(ACTIVATION)), ACTIVATION));
+    let testnet = configured_testnet(Height(13));
+    assert!(!zakura_script::pq_active(&testnet, Height(12)));
+    assert!(zakura_script::pq_active(&testnet, Height(13)));
+}
+
+/// A configured Testnet whose every upgrade through NU8 activates at `nu8`.
+fn configured_testnet(nu8: Height) -> Network {
+    Parameters::build()
+        .with_activation_heights(ConfiguredActivationHeights {
+            nu8: Some(nu8.0),
+            ..Default::default()
+        })
+        .expect("one activation height is ordered")
+        .clear_funding_streams()
+        .to_network()
+        .expect("the configured network parameters are valid")
+}
+
+/// A devnet that starts at NU8 accepts PQ entries from its first block, on Regtest and on a
+/// configured Testnet. Height 0 holds the genesis block, so height 1 is the first height at
+/// which a network can activate NU8.
+#[tokio::test]
+async fn a_devnet_starting_at_nu8_accepts_pq_entries_from_its_first_block() {
+    let _init_guard = zakura_test::init();
+    let first = Height(1);
+
+    let regtest = network(Some(first));
+    verify_block(&Spend::signed(), &regtest, first)
+        .await
+        .expect("a Regtest chain that starts at NU8 accepts PQ entries at height 1");
+
+    // A PQ signature names its network, and a configured Testnet signs as Testnet.
+    let testnet = configured_testnet(first);
+    let mut spend = Spend::unsigned();
+    let signature = spend.signature(&KEY, output::signing_context(NetworkType::Test, PARAMETERS));
+    spend.install(&signature);
+    verify_block(&spend, &testnet, first)
+        .await
+        .expect("a configured Testnet that starts at NU8 accepts PQ entries at height 1");
+
+    assert!(
+        Parameters::build()
+            .with_activation_heights(ConfiguredActivationHeights {
+                nu8: Some(0),
+                ..Default::default()
+            })
+            .is_err(),
+        "NU8 cannot activate at the genesis height"
+    );
 }
 
 #[tokio::test]

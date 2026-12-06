@@ -18,11 +18,9 @@
 //! The node must:
 //!
 //! - be a `zakurad` built with the `nu8-private` feature,
-//! - run Regtest (`network = "Regtest"`) with NU8 active at the next block and
-//!   `pq_activation_height` at or below it, in `[network.testnet_parameters]`.
-//!   `getblockchaininfo` does not report the PQ activation height, so the preflight checks
-//!   only NU8; a node whose PQ activation is later fails at `sendrawtransaction`, and this
-//!   tool says so,
+//! - run Regtest (`network = "Regtest"`) with NU8 active at the next block, in
+//!   `[network.testnet_parameters]`. PQ inputs and outputs activate with NU8, so the
+//!   preflight's NU8 check covers them,
 //! - pay its coinbase to the `OP_TRUE` P2SH address (`[mining] miner_address`), which this
 //!   tool prints,
 //! - accept this tool's RPC credentials: zakurad enables cookie authentication by default,
@@ -300,7 +298,7 @@ fn check_nu8_next(info: &Value) -> Result<()> {
         next == nu8.to_string(),
         "the block at height {next_height} uses branch ID {next}, expected NU8's {nu8}: \
          run a zakurad built with the `nu8-private` feature, and set the Regtest \
-         `activation_heights` \"NU8\" and `pq_activation_height` to {next_height} or lower"
+         `activation_heights` \"NU8\" to {next_height} or lower"
     );
     Ok(())
 }
@@ -764,8 +762,7 @@ impl Rpc {
         let txid = transaction.hash().to_string();
         let sent = self
             .call("sendrawtransaction", json!([hex::encode(&bytes)]))
-            .await
-            .map_err(explain_send_error)?;
+            .await?;
         ensure!(
             sent.as_str() == Some(txid.as_str()),
             "sendrawtransaction returned {sent}, expected {txid}"
@@ -788,25 +785,6 @@ impl Rpc {
             "getrawtransaction returns different bytes for {txid}"
         );
         Ok(block)
-    }
-}
-
-/// The text of zakura-consensus's `TransactionError::V7PqNotActive`, which
-/// `sendrawtransaction` returns for a PQ input or output below the PQ activation height.
-const PQ_NOT_ACTIVE: &str =
-    "post-quantum transparent inputs and outputs are not active at the height of the block";
-
-/// Explains a `sendrawtransaction` error that says PQ inputs and outputs are not active.
-/// `getblockchaininfo` does not report the PQ activation height, so the preflight cannot
-/// check it.
-fn explain_send_error(error: eyre::Report) -> eyre::Report {
-    if error.to_string().contains(PQ_NOT_ACTIVE) {
-        error.wrap_err(
-            "the node's PQ activation height is above the candidate block height: \
-             set the Regtest `pq_activation_height` to the next block's height or lower",
-        )
-    } else {
-        error
     }
 }
 
@@ -1067,16 +1045,6 @@ mod tests {
         assert_eq!(zip317::conventional_actions(&funding), 3);
         check_fee("funding", &funding, conventional_fee(&funding), false).unwrap();
         assert!(check_fee("funding", &funding, conventional_fee(&funding) - 1, false).is_err());
-    }
-
-    #[test]
-    fn pq_not_active_errors_name_the_activation_height() {
-        let error = explain_send_error(eyre!(
-            "sendrawtransaction: transaction did not pass consensus validation: {PQ_NOT_ACTIVE}"
-        ));
-        assert!(error.to_string().contains("PQ activation height"));
-        let other = explain_send_error(eyre!("sendrawtransaction: bad-txns-in-belowout"));
-        assert!(!other.to_string().contains("PQ activation height"));
     }
 
     /// NU8's branch ID 0x42e13092 comes from the NU8 deployment ZIP draft.

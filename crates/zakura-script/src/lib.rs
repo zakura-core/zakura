@@ -29,14 +29,16 @@ use zcash_script::{
     Opcode,
 };
 
-/// Whether v7 post-quantum (PQ) inputs and outputs are active at this height.
+/// Whether v7 post-quantum (PQ) inputs and outputs are active in a block at this height.
 ///
-/// This reads the network's configuration and the block height being validated, never the
-/// transaction's own bytes. Only Regtest can configure an activation height.
+/// They activate with NU8 on every network, at that network's own NU8 activation height,
+/// like the v7 bundles that carry them. A network that schedules no NU8 never activates
+/// them. The rule reads only the network upgrade schedule and the height of the block being
+/// validated, never the transaction's own bytes or a separate setting, so nodes that agree
+/// on NU8 agree on PQ. Nodes that disagree on NU8 already disagree on the consensus branch
+/// ID that every v7 transaction commits to.
 pub fn pq_active(network: &Network, height: Height) -> bool {
-    network
-        .pq_activation_height()
-        .is_some_and(|activation| height >= activation)
+    NetworkUpgrade::current(network, height) >= NetworkUpgrade::Nu8
 }
 
 /// Errors from transaction preparation and script verification.

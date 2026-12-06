@@ -915,6 +915,79 @@ pub fn mempool_standard_pq_inputs(
     Ok(())
 }
 
+/// Rejects a post-quantum (PQ) output whose `(format, scheme)` pair is not defined in a
+/// block at `height` on `network`, with the index of the first such output.
+///
+/// # Consensus
+///
+/// > [A transaction is invalid if] it contains a PQ output whose `value` is out of range,
+/// > or whose `format` and `scheme` are not a pair defined at the height of the block
+/// > that contains the transaction.
+///
+/// This is rule 2 of the draft PQ transparent ZIP (zcash/zips#1518) in the wording that
+/// common#831 proposes. Decoding accepts every pair, so this check enforces the rule for
+/// every PQ output a transaction creates, in a block or in the mempool, coinbase
+/// transactions included, before any coin is stored. Common's
+/// `zcash_primitives::transaction::v7::pq_parameters_at` defines which pairs are valid at
+/// a height. The mempool passes the height of the next block. The check needs no spent
+/// coin, so it runs before any is looked up.
+pub fn pq_output_pairs_are_defined(
+    tx: &Transaction,
+    network: &Network,
+    height: Height,
+) -> Result<(), TransactionError> {
+    match tx
+        .pq_outputs()
+        .iter()
+        .position(|output| !pq_pair_is_defined(&output.lock, network, height))
+    {
+        Some(pq_output_index) => Err(TransactionError::PqOutputPairUndefined { pq_output_index }),
+        None => Ok(()),
+    }
+}
+
+/// Rejects a transaction one of whose post-quantum (PQ) inputs spends a coin whose
+/// `(format, scheme)` pair is not defined in a block at `height` on `network`, with the
+/// index of the first such input. `spent_pq_outputs` are the coins the PQ inputs spend,
+/// in PQ input order.
+///
+/// # Consensus
+///
+/// > [A transaction is invalid if] a PQ input spends a PQ coin whose `format` and
+/// > `scheme` are not a pair defined at the height of the block that contains the
+/// > transaction.
+///
+/// This is the rule on spent coins that common#831 proposes for the draft PQ transparent
+/// ZIP (zcash/zips#1518). The database stores each coin's raw pair, so this check, not
+/// the database, decides whether a stored coin can be spent at `height`. With today's
+/// pairs it rejects nothing that [`pq_output_pairs_are_defined`] let through when the
+/// coin was created, since each pair stays defined from its activation onward.
+pub fn spent_pq_coin_pairs_are_defined(
+    spent_pq_outputs: &[transparent::PqOutput],
+    network: &Network,
+    height: Height,
+) -> Result<(), TransactionError> {
+    match spent_pq_outputs
+        .iter()
+        .position(|coin| !pq_pair_is_defined(&coin.lock, network, height))
+    {
+        Some(pq_input_index) => Err(TransactionError::PqSpentCoinPairUndefined { pq_input_index }),
+        None => Ok(()),
+    }
+}
+
+/// Returns `true` if Common's consensus rule defines `lock`'s `(format, scheme)` pair in
+/// a block at `height` on `network`.
+fn pq_pair_is_defined(lock: &transparent::PqLock, network: &Network, height: Height) -> bool {
+    zcash_primitives::transaction::v7::pq_parameters_at(
+        network,
+        height.into(),
+        lock.format,
+        lock.scheme,
+    )
+    .is_some()
+}
+
 /// Checks the `nConsensusBranchId` field.
 ///
 /// # Consensus

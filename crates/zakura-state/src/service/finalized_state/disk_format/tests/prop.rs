@@ -19,7 +19,7 @@ use crate::service::finalized_state::{
         block::MAX_ON_DISK_HEIGHT,
         transparent::{
             AddressBalanceLocation, AddressLocation, AddressTransaction, AddressUnspentOutput,
-            OutputLocation, StoredCoin,
+            OutputLocation, StoredCoin, StoredCoinError,
         },
         FromDisk, IntoDisk, TransactionLocation,
     },
@@ -225,6 +225,80 @@ fn roundtrip_stored_coin() {
         let location = OutputLocation::from_usize(Height(1), 0, 0);
         prop_assert_eq!(read.into_ordered_utxo(location).utxo, utxo);
     });
+}
+
+/// A stored PQ coin and a PQ lookup key read back with each of the 65,536 format and
+/// scheme pairs, as stored. The database never checks a pair: the transaction verifier
+/// checks it at the height of the block that spends the coin.
+#[test]
+fn stored_pq_coins_read_back_every_pair() {
+    let _init_guard = zakura_test::init();
+
+    for format in 0..=u8::MAX {
+        for scheme in 0..=u8::MAX {
+            let lock = transparent::PqLock {
+                format,
+                scheme,
+                commitment: [scheme; transparent::PQ_COMMITMENT_BYTES],
+            };
+            let output = transparent::PqOutput {
+                value: Amount::try_from(1_000).expect("valid"),
+                lock,
+            };
+            let bytes = transparent::Utxo::new_pq(output, Height(1), false).as_bytes();
+            let coin = StoredCoin::try_from_bytes(&bytes)
+                .unwrap_or_else(|error| panic!("{format} {scheme}: {error}"));
+            assert_eq!(coin.pq_lock, Some(lock), "{format} {scheme}");
+            assert_eq!(StoredCoin::from_bytes(&bytes), coin, "{format} {scheme}");
+            assert_eq!(
+                transparent::PqLock::from_bytes(lock.as_bytes()),
+                lock,
+                "{format} {scheme}"
+            );
+        }
+    }
+}
+
+/// A corrupt `utxo_by_out_loc` value is a typed error. Only its length or value can be
+/// corrupt; no pair is.
+#[test]
+fn corrupt_stored_coins_are_typed_errors() {
+    let _init_guard = zakura_test::init();
+
+    let pq_coin = |value: u64, rest: &[u8]| {
+        let mut bytes = (value | (1 << 63)).to_le_bytes().to_vec();
+        bytes.extend_from_slice(rest);
+        bytes
+    };
+    let well_framed = [[0, 2].as_slice(), &[7; 32]].concat();
+    let max_money = u64::try_from(zakura_chain::amount::MAX_MONEY).expect("positive");
+
+    assert!(matches!(
+        StoredCoin::try_from_bytes(&[1; 7]),
+        Err(StoredCoinError::Truncated(7))
+    ));
+    assert!(matches!(
+        StoredCoin::try_from_bytes(&[1, 0, 0, 0, 0, 0, 0, 0, 0xfd]),
+        Err(StoredCoinError::Legacy(_))
+    ));
+    for (rest, length) in [
+        (&well_framed[..1], 9),
+        (&well_framed[..33], 41),
+        (&[well_framed.as_slice(), &[0]].concat()[..], 43),
+    ] {
+        assert!(
+            matches!(
+                StoredCoin::try_from_bytes(&pq_coin(1, rest)),
+                Err(StoredCoinError::PqLength(found)) if found == length
+            ),
+            "{length}"
+        );
+    }
+    assert!(matches!(
+        StoredCoin::try_from_bytes(&pq_coin(max_money + 1, &well_framed)),
+        Err(StoredCoinError::PqValue(value)) if value == max_money + 1
+    ));
+    assert!(StoredCoin::try_from_bytes(&pq_coin(max_money, &well_framed)).is_ok());
 }
 
 #[test]

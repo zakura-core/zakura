@@ -200,8 +200,9 @@ pub fn are_inputs_standard(tx: &Transaction, spent_outputs: &[transparent::Outpu
 /// standard, given the PQ coins they spend in PQ input order.
 ///
 /// A PQ input is standard when its script is at most [`MAX_STANDARD_PQ_SCRIPTSIG_SIZE`]
-/// bytes, reveals the script its coin commits to, and that script runs at most
-/// [`MAX_P2SH_SIGOPS`] signature checks, the bound a legacy P2SH redeem script has.
+/// bytes, its coin's pair has spend rules, it reveals the script its coin commits to, and
+/// that script runs at most [`MAX_P2SH_SIGOPS`] signature checks, the bound a legacy P2SH
+/// redeem script has.
 pub fn are_pq_inputs_standard(
     tx: &Transaction,
     spent_pq_outputs: &[transparent::PqOutput],
@@ -212,11 +213,10 @@ pub fn are_pq_inputs_standard(
     }
     inputs.iter().zip(spent_pq_outputs).all(|(input, output)| {
         input.unlock_script.as_raw_bytes().len() <= MAX_STANDARD_PQ_SCRIPTSIG_SIZE
-            && zcash_transparent::pq::output::PqOutput::new(
-                output.lock.parameters.into(),
-                output.lock.commitment,
-            )
-            .authenticate_spend(input.unlock_script.as_raw_bytes())
-            .is_ok_and(|spend| spend.sig_op_count() <= MAX_P2SH_SIGOPS)
+            && crate::pq_spend_rules(output).is_some_and(|rules| {
+                rules
+                    .authenticate_spend(input.unlock_script.as_raw_bytes())
+                    .is_ok_and(|spend| spend.sig_op_count() <= MAX_P2SH_SIGOPS)
+            })
     })
 }

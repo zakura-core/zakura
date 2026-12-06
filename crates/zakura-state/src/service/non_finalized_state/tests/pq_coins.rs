@@ -82,10 +82,7 @@ fn v7_coinbase(height: Height) -> Transaction {
 pub(super) fn pq_output() -> transparent::PqOutput {
     transparent::PqOutput {
         value: Amount::try_from(TRANSFER_VALUE).unwrap(),
-        lock: transparent::PqLock {
-            parameters: transparent::PqParameters::Bonsai,
-            commitment: [3; 32],
-        },
+        lock: transparent::PqLock::new(transparent::PqParameters::Bonsai, [3; 32]),
     }
 }
 

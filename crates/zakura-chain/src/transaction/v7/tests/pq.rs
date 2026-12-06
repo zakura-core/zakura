@@ -236,10 +236,7 @@ mod with_pq {
     fn spent_pq_coin() -> transparent::PqOutput {
         transparent::PqOutput {
             value: 7000.try_into().expect("valid"),
-            lock: transparent::PqLock {
-                parameters: transparent::PqParameters::Bonsai,
-                commitment: [5; 32],
-            },
+            lock: transparent::PqLock::new(transparent::PqParameters::Bonsai, [5; 32]),
         }
     }
 
@@ -260,7 +257,10 @@ mod with_pq {
         assert_eq!(input.unlock_script.as_raw_bytes(), [0x01, 0x02, 0x03]);
         let output = tx.pq_outputs()[0];
         assert_eq!(u64::from(output.value), 4000);
-        assert_eq!(output.lock.parameters, transparent::PqParameters::Bonsai);
+        assert_eq!(
+            output.lock.parameters(),
+            Some(transparent::PqParameters::Bonsai)
+        );
         assert_eq!(output.lock.commitment, [5; 32]);
 
         assert_eq!(
@@ -291,18 +291,18 @@ mod with_pq {
         let _init_guard = zakura_test::init();
 
         let mut cases: Vec<(&str, Envelope)> = Vec::new();
+        // An output of any pair that ends inside its commitment is malformed.
         for (case, format, scheme) in [
-            ("an undefined scheme", 0, 2),
-            ("an undefined format", 1, 1),
-            ("scheme zero", 0, 0),
+            ("a Bonsai output cut inside its commitment", 0, 1),
+            ("an undefined scheme cut inside its commitment", 0, 2),
+            ("an undefined format cut inside its commitment", 1, 1),
         ] {
-            cases.push((
-                case,
-                with_pq(
-                    pq_effects(&[(PQ_OUTPOINT, 0)], &[(1, format, scheme, [0; 32])]),
-                    pq_auth(1),
-                ),
-            ));
+            let mut envelope = Envelope::empty();
+            let mut effect = vec![0, 0];
+            effect.extend(pq_effects(&[], &[(1, format, scheme, [0; 32])]));
+            effect.pop();
+            envelope.effects.push((TRANSPARENT, 0, effect));
+            cases.push((case, envelope));
         }
         let max_money = u64::try_from(crate::amount::MAX_MONEY).expect("positive");
         for (case, value) in [
@@ -631,10 +631,7 @@ mod with_pq {
     fn vector_pq_coins() -> [transparent::PqOutput; 2] {
         [(700u64, 0x33), (800, 0x44)].map(|(value, commitment)| transparent::PqOutput {
             value: value.try_into().expect("valid"),
-            lock: transparent::PqLock {
-                parameters: transparent::PqParameters::Bonsai,
-                commitment: [commitment; 32],
-            },
+            lock: transparent::PqLock::new(transparent::PqParameters::Bonsai, [commitment; 32]),
         })
     }
 
@@ -765,10 +762,7 @@ mod with_pq {
             tx.pq_outputs(),
             [transparent::PqOutput {
                 value: (100 * crate::amount::COIN).try_into().expect("valid"),
-                lock: transparent::PqLock {
-                    parameters: transparent::PqParameters::Bonsai,
-                    commitment,
-                },
+                lock: transparent::PqLock::new(transparent::PqParameters::Bonsai, commitment),
             }]
         );
     }
@@ -831,6 +825,96 @@ mod with_pq {
                 .as_slice(),
             common.auth_commitment().as_bytes()
         );
+    }
+
+    /// A PQ output keeps a pair that no rules define: the transaction decodes, re-encodes
+    /// to its own bytes, and has the identifier and authorizing data commitment that
+    /// Common computes from those bytes. The same transaction built in memory has the same
+    /// identifier. Whether the pair is valid is a consensus rule at the block height.
+    #[test]
+    fn a_pq_output_keeps_an_undefined_pair_and_its_txid() {
+        let _init_guard = zakura_test::init();
+
+        for (format, scheme) in [(0, 2), (0, 0), (1, 1), (0xff, 0xff)] {
+            let output = (4000, format, scheme, [5; 32]);
+            let bytes = with_pq(
+                pq_effects(&[(PQ_OUTPOINT, PQ_SEQUENCE)], &[output]),
+                pq_auth(1),
+            )
+            .encode();
+            let tx = decode(&bytes).unwrap_or_else(|error| panic!("{format} {scheme}: {error}"));
+            assert_eq!(encode(&tx), bytes, "{format} {scheme} re-encodes");
+
+            let lock = tx.pq_outputs()[0].lock;
+            assert_eq!((lock.format, lock.scheme), (format, scheme));
+            assert_eq!(lock.parameters(), None, "{format} {scheme}");
+
+            let common = common_read(&bytes).expect("Common decodes every pair");
+            assert_eq!(tx.hash().0, *common.txid().as_ref(), "{format} {scheme}");
+            assert_eq!(
+                tx.auth_digest()
+                    .expect("v7 has an auth digest")
+                    .0
+                    .as_slice(),
+                common.auth_commitment().as_bytes(),
+                "{format} {scheme}"
+            );
+
+            let mut built = decode(&pq_envelope().encode()).expect("the Bonsai envelope decodes");
+            let built_lock = &mut fields_mut(&mut built).pq_outputs[0].lock;
+            built_lock.format = format;
+            built_lock.scheme = scheme;
+            assert_eq!(built.hash(), tx.hash(), "{format} {scheme}");
+        }
+    }
+
+    /// Zakura's decoder and Common's agree on every one of the 65,536 pairs in bundle
+    /// variant 0: both decode it, keep both bytes, re-encode the transaction to its own
+    /// bytes, and compute the same identifier and authorizing data commitment.
+    #[test]
+    fn zakura_and_common_decode_every_pq_pair_alike() {
+        let _init_guard = zakura_test::init();
+
+        // One transaction per format, with one PQ output for each scheme.
+        for format in 0..=u8::MAX {
+            let outputs: Vec<_> = (0..=u8::MAX)
+                .map(|scheme| (1, format, scheme, [scheme; 32]))
+                .collect();
+            let mut envelope = Envelope::empty();
+            let mut effect = vec![0, 0];
+            effect.extend(pq_effects(&[], &outputs));
+            envelope.effects.push((TRANSPARENT, 0, effect));
+            let bytes = envelope.encode();
+
+            let tx = decode(&bytes).unwrap_or_else(|error| panic!("Zakura, {format}: {error}"));
+            let common =
+                common_read(&bytes).unwrap_or_else(|error| panic!("Common, {format}: {error}"));
+            let zakura_pairs: Vec<_> = tx
+                .pq_outputs()
+                .iter()
+                .map(|output| (output.lock.format, output.lock.scheme))
+                .collect();
+            let common_pairs: Vec<_> = common
+                .pq_parts()
+                .expect("the transaction has PQ outputs")
+                .outputs()
+                .iter()
+                .map(|output| (output.format(), output.scheme()))
+                .collect();
+            let expected: Vec<_> = (0..=u8::MAX).map(|scheme| (format, scheme)).collect();
+            assert_eq!(zakura_pairs, expected, "Zakura, {format}");
+            assert_eq!(common_pairs, expected, "Common, {format}");
+            assert_eq!(encode(&tx), bytes, "{format}");
+            assert_eq!(tx.hash().0, *common.txid().as_ref(), "{format}");
+            assert_eq!(
+                tx.auth_digest()
+                    .expect("v7 has an auth digest")
+                    .0
+                    .as_slice(),
+                common.auth_commitment().as_bytes(),
+                "{format}"
+            );
+        }
     }
 
     proptest! {

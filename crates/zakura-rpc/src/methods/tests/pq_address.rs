@@ -43,10 +43,10 @@ use crate::methods::{
 };
 
 fn key(seed: u8) -> transparent::PqLock {
-    transparent::PqLock {
-        parameters: transparent::PqParameters::Bonsai,
-        commitment: [seed; transparent::PQ_COMMITMENT_BYTES],
-    }
+    transparent::PqLock::new(
+        transparent::PqParameters::Bonsai,
+        [seed; transparent::PQ_COMMITMENT_BYTES],
+    )
 }
 
 /// Returns the Mainnet PQ address of [`key`]`(seed)`.

@@ -54,10 +54,10 @@ fn amount(zatoshis: i64) -> Amount<NonNegative> {
 }
 
 fn key(seed: u8) -> transparent::PqLock {
-    transparent::PqLock {
-        parameters: transparent::PqParameters::Bonsai,
-        commitment: [seed; transparent::PQ_COMMITMENT_BYTES],
-    }
+    transparent::PqLock::new(
+        transparent::PqParameters::Bonsai,
+        [seed; transparent::PQ_COMMITMENT_BYTES],
+    )
 }
 
 fn pq_output(zatoshis: i64, key: transparent::PqLock) -> transparent::PqOutput {

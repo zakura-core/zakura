@@ -788,10 +788,10 @@ pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()
     let miner = Address::from_script_hash(NetworkKind::Regtest, OP_TRUE_SCRIPT_HASH);
     let key = PqTestKey::new(1);
     let body = single_key::body(ParameterSet::Bonsai, &key.public_key())?;
-    let lock = PqLock {
-        parameters: PqParameters::Bonsai,
-        commitment: *output::PqOutput::committing_to(ParameterSet::Bonsai, &body)?.commitment(),
-    };
+    let lock = PqLock::new(
+        PqParameters::Bonsai,
+        *output::PqOutput::committing_to(ParameterSet::Bonsai, &body)?.commitment(),
+    );
     let mut config = os_assigned_rpc_port_config(false, &net)?;
     config.mempool.debug_enable_at_height = Some(0);
     config.mempool.implementation = implementation;

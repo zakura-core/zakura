@@ -152,12 +152,12 @@ async fn main() -> Result<()> {
     let key = PqKey::from_seed(args.seed);
     let body = single_key::body(ParameterSet::Bonsai, &key.public_key())
         .map_err(|e| eyre!("building the single-key PQ script: {e:?}"))?;
-    let lock = PqLock {
-        parameters: PqParameters::Bonsai,
-        commitment: *output::PqOutput::committing_to(ParameterSet::Bonsai, &body)
+    let lock = PqLock::new(
+        PqParameters::Bonsai,
+        *output::PqOutput::committing_to(ParameterSet::Bonsai, &body)
             .map_err(|e| eyre!("committing to the single-key PQ script: {e:?}"))?
             .commitment(),
-    };
+    );
     let pq_address = PqAddress::new(NetworkKind::Regtest, lock).to_string();
     println!("miner address: {miner}");
     println!("pq address: {pq_address}");
@@ -1198,10 +1198,10 @@ mod tests {
 
     #[test]
     fn verbose_fields_match_the_built_transactions() {
-        let lock = PqLock {
-            parameters: PqParameters::Bonsai,
-            commitment: [0xaa; zakura_chain::transparent::PQ_COMMITMENT_BYTES],
-        };
+        let lock = PqLock::new(
+            PqParameters::Bonsai,
+            [0xaa; zakura_chain::transparent::PQ_COMMITMENT_BYTES],
+        );
         let funding = json!({
             "pqvout": [{
                 "value": 0.1,
@@ -1242,10 +1242,10 @@ mod tests {
         let spend = spend_tx(outpoint(), 10_000_000, 0, &unlock, &miner).unwrap();
         assert_eq!(zip317::conventional_actions(&spend), 53);
 
-        let lock = PqLock {
-            parameters: PqParameters::Bonsai,
-            commitment: [0xaa; zakura_chain::transparent::PQ_COMMITMENT_BYTES],
-        };
+        let lock = PqLock::new(
+            PqParameters::Bonsai,
+            [0xaa; zakura_chain::transparent::PQ_COMMITMENT_BYTES],
+        );
         let funding = funding_tx(outpoint(), 1, 10_000_000, 0, &Payee::Pq(lock), &miner).unwrap();
         assert_eq!(zip317::conventional_actions(&funding), 3);
         check_fee("funding", &funding, conventional_fee(&funding), false).unwrap();
@@ -1257,10 +1257,10 @@ mod tests {
     #[test]
     fn fund_to_pays_pq_and_legacy_addresses() {
         let miner = Address::from_script_hash(NetworkKind::Regtest, OP_TRUE_SCRIPT_HASH);
-        let lock = PqLock {
-            parameters: PqParameters::Bonsai,
-            commitment: [0xaa; zakura_chain::transparent::PQ_COMMITMENT_BYTES],
-        };
+        let lock = PqLock::new(
+            PqParameters::Bonsai,
+            [0xaa; zakura_chain::transparent::PQ_COMMITMENT_BYTES],
+        );
         let pq = Payee::parse(&PqAddress::new(NetworkKind::Regtest, lock).to_string()).unwrap();
         assert!(matches!(pq, Payee::Pq(parsed) if parsed == lock));
         let funding = funding_tx(outpoint(), 5, 10, 0, &pq, &miner).unwrap();

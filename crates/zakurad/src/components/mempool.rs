@@ -460,6 +460,11 @@ fn peer_action(error: &TransactionError) -> PeerAction {
             Ignore
         }
 
+        // Whether a PQ pair is defined depends on the next block's height, and a later
+        // network upgrade can define a pair that this node does not know. A transaction
+        // with such a pair failed to decode before the rule existed, with no penalty.
+        PqOutputPairUndefined { .. } | PqSpentCoinPairUndefined { .. } => Ignore,
+
         // Honest peers relay these transactions near the tip. zcashd does not
         // score non-final transactions. A branch ID that this node does not
         // know can belong to an upgrade that this node's software predates.

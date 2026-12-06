@@ -155,10 +155,7 @@ fn pq_only_transaction(inputs: usize, script_len: usize, outputs: usize) -> Tran
     };
     let output = transparent::PqOutput {
         value: Amount::try_from(1_000).unwrap(),
-        lock: transparent::PqLock {
-            parameters: transparent::PqParameters::Bonsai,
-            commitment: [2; 32],
-        },
+        lock: transparent::PqLock::new(transparent::PqParameters::Bonsai, [2; 32]),
     };
     Transaction::V7 {
         network_upgrade: NetworkUpgrade::Nu8,

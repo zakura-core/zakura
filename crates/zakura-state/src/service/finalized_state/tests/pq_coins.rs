@@ -42,10 +42,7 @@ fn address() -> Address {
 fn pq_output(zatoshis: i64, commitment: u8) -> PqOutput {
     PqOutput {
         value: amount(zatoshis),
-        lock: transparent::PqLock {
-            parameters: transparent::PqParameters::Bonsai,
-            commitment: [commitment; 32],
-        },
+        lock: transparent::PqLock::new(transparent::PqParameters::Bonsai, [commitment; 32]),
     }
 }
 

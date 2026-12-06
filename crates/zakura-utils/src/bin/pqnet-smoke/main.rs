@@ -18,7 +18,8 @@
 //! so a caller that runs several funders at once can give each its own coin.
 //!
 //! With `--case NAME`, the tool builds a chain-property case's transactions and prints
-//! them without sending them: see the `cases` module. `--case list` names every case.
+//! them without sending them, so it needs no `--rpc`: see the `cases` module. `--case list`
+//! names every case.
 //!
 //! Usage: `pqnet-smoke --rpc http://127.0.0.1:18232 [--rpc-cookie PATH | --rpc-user USER
 //! --rpc-password PASSWORD] [--seed N] [--value ZATS] [--fee ZATS] [--no-spend]
@@ -93,9 +94,10 @@ const SIGHASH_ALL_BYTE: u8 = 0x01;
 #[derive(Debug, Parser)]
 #[command(about = "Fund and spend a PQ output on a live pqnet Regtest node")]
 struct Args {
-    /// The node's JSON-RPC endpoint, such as `http://127.0.0.1:18232`.
-    #[arg(long)]
-    rpc: String,
+    /// The node's JSON-RPC endpoint, such as `http://127.0.0.1:18232`. `--case` needs no
+    /// node, so it can leave this out.
+    #[arg(long, required_unless_present = "case")]
+    rpc: Option<String>,
 
     /// The node's RPC cookie file, which holds `__cookie__:<password>`.
     #[arg(long, conflicts_with = "rpc_user")]
@@ -182,7 +184,11 @@ async fn main() -> Result<()> {
         args.count >= 1 && (args.count == 1 || args.to.is_some()),
         "--count must be at least 1, and above 1 only with --to"
     );
-    let rpc = Rpc::new(&args.rpc, credentials(&args)?)?;
+    let url = args
+        .rpc
+        .as_deref()
+        .expect("clap requires --rpc unless --case is given, and every --case mode returned above");
+    let rpc = Rpc::new(url, credentials(&args)?)?;
     preflight(&rpc).await.wrap_err("checking the node")?;
     if let Some(to) = &args.to {
         return fund_address(&rpc, &args, to, &miner).await;

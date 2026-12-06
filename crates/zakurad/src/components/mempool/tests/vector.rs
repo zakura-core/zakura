@@ -321,6 +321,7 @@ fn upgrade_dependent_failures_ban_only_v5_and_later() {
         TransactionError::RedJubjub(redjubjub::Error::InvalidSignature),
         TransactionError::RedPallas(reddsa::Error::InvalidSignature),
         TransactionError::DisabledAddToOrchardPool,
+        TransactionError::DisabledAddToSaplingPool,
         // ZIP 218 limits apply from NU7, and v4 transactions declare no upgrade.
         TransactionError::OrchardActionsExceedBlockLimit {
             actions: 301,

@@ -40,10 +40,10 @@ use crate::{
 use super::{mock_transparent_transfer, TestVerifier};
 
 /// The height at which [`network`] activates NU8.
-const NU8_HEIGHT: Height = Height(13);
+pub(super) const NU8_HEIGHT: Height = Height(13);
 
 /// A network that activates every upgrade by height 12, and NU8 at [`NU8_HEIGHT`].
-fn network() -> Network {
+pub(super) fn network() -> Network {
     Parameters::build()
         .with_activation_heights(ConfiguredActivationHeights {
             before_overwinter: Some(1),

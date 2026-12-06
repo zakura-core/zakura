@@ -437,6 +437,60 @@ pub fn coinbase_has_no_orchard_shielded_data(
     Ok(())
 }
 
+/// Checks that a transaction adds no value to the Sapling pool from NU8 activation.
+///
+/// # Consensus
+///
+/// > [NU8 onward]: v^SaplingPoolBalance MUST be nonnegative.
+///
+/// <https://zips.z.cash/zip-0219#consensus-rules>
+///
+/// A transaction without Sapling data has a zero balance. Sapling-to-Sapling transfers
+/// and withdrawals stay valid.
+pub fn disabled_add_to_sapling_pool(
+    tx: &Transaction,
+    height: Height,
+    network: &Network,
+) -> Result<(), TransactionError> {
+    // Reading the balance is cheaper than looking up NU8, and most transactions pass it.
+    if tx.sapling_value_balance().sapling_amount() < Amount::<NegativeAllowed>::zero()
+        && NetworkUpgrade::Nu8
+            .activation_height(network)
+            .is_some_and(|nu8| height >= nu8)
+    {
+        return Err(TransactionError::DisabledAddToSaplingPool);
+    }
+
+    Ok(())
+}
+
+/// Checks that a coinbase transaction has no Sapling outputs from NU8 activation.
+///
+/// # Consensus
+///
+/// > [NU8 onward]: A coinbase transaction MUST NOT contain any Sapling Output
+/// > descriptions; that is, `nOutputsSapling` MUST be zero.
+///
+/// <https://zips.z.cash/zip-0219#consensus-rules>
+///
+/// This also rejects zero-valued outputs, which [`disabled_add_to_sapling_pool`] allows.
+pub fn coinbase_has_no_sapling_outputs(
+    tx: &Transaction,
+    height: Height,
+    network: &Network,
+) -> Result<(), TransactionError> {
+    if tx.is_coinbase()
+        && tx.sapling_outputs().next().is_some()
+        && NetworkUpgrade::Nu8
+            .activation_height(network)
+            .is_some_and(|nu8| height >= nu8)
+    {
+        return Err(TransactionError::CoinbaseHasSaplingOutputs);
+    }
+
+    Ok(())
+}
+
 /// Check if a transaction has any internal spend conflicts.
 ///
 /// An internal spend conflict happens if the transaction spends a UTXO more than once or if it

@@ -58,6 +58,7 @@ use super::{check, Request, Verifier};
 #[cfg(test)]
 mod prop;
 mod v7;
+mod zip219;
 
 /// The post-quantum transparent output, once per signature scheme: the file is written
 /// against `crypto` and `PARAMETERS`, so each scheme runs every case. One is defined.

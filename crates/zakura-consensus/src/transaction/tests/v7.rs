@@ -25,7 +25,7 @@ use zakura_chain::{
     },
     serialization::ZcashDeserializeInto,
     transaction::{
-        v7::{BundleKind, CoinbaseBundle, RuleCheckError, ShieldedBundle, V7Fields, ValueDeltas},
+        v7::{BundleKind, CoinbaseBundle, ShieldedBundle, V7Fields, ValueDeltas},
         LockTime, SigHash, SigHasher, Transaction,
     },
     transparent,
@@ -184,21 +184,14 @@ fn coinbase_balancing_its_subsidy_passes() {
     assert_eq!(check_at_nu8(&tx, &[]), Ok(()));
 }
 
-/// NU8 activates every bundle except ZIP 233's NSM bundle, and no bundle before
+/// NU8 activates every bundle, ZIP 233's NSM bundle included, and no bundle before
 /// NU8.
 #[test]
 fn bundles_must_be_active() {
     let _init_guard = zakura_test::init();
-    assert_eq!(zip248::activation(BundleKind::Nsm), None);
-
-    let (with_nsm, spent) = transfer(ValueDeltas {
-        nsm: amount(-1),
-        fee: amount(-9_998),
-        ..balanced_transfer_deltas()
-    });
     assert_eq!(
-        check_at_nu8(&with_nsm, &spent),
-        Err(TransactionError::V7BundleNotActive(BundleKind::Nsm))
+        zip248::activation(BundleKind::Nsm),
+        Some(NetworkUpgrade::Nu8)
     );
 
     let (tx, spent) = transfer(balanced_transfer_deltas());
@@ -264,31 +257,27 @@ fn fee_sign_depends_on_the_transaction_kind() {
     );
 }
 
-/// NU8 does not activate ZIP 233's NSM bundle, so an NSM delta of either sign is
-/// rejected as inactive. That check runs before the transaction is converted for the
-/// `zcash_primitives` rule check, which cannot represent an NSM delta.
+/// A ZIP 233 removal is a negative NSM delta. A positive one would mint value, so it is
+/// rejected.
 #[test]
-fn nsm_delta_is_rejected_before_the_rule_check() {
+fn nsm_delta_must_not_add_value() {
     let _init_guard = zakura_test::init();
-    for nsm in [-1, 1] {
-        let (tx, _) = transfer(ValueDeltas {
-            nsm: amount(nsm),
-            fee: amount(-9_999 - nsm),
-            ..balanced_transfer_deltas()
-        });
-        assert_eq!(
-            zip248::check_bundles_and_deltas(&tx, NetworkUpgrade::Nu8, false),
-            Err(TransactionError::V7BundleNotActive(BundleKind::Nsm)),
-            "{nsm}"
-        );
-        assert!(
-            matches!(
-                tx.check_v7_transaction_rules(NetworkUpgrade::Nu8),
-                Err(RuleCheckError::Unrepresentable(_))
-            ),
-            "{nsm}"
-        );
-    }
+    let (removal, spent) = transfer(ValueDeltas {
+        nsm: amount(-1),
+        fee: amount(-9_998),
+        ..balanced_transfer_deltas()
+    });
+    assert_eq!(check_at_nu8(&removal, &spent), Ok(()));
+
+    let (mint, spent) = transfer(ValueDeltas {
+        nsm: amount(1),
+        fee: amount(-10_000),
+        ..balanced_transfer_deltas()
+    });
+    assert_eq!(
+        check_at_nu8(&mint, &spent),
+        Err(TransactionError::V7NsmAddsValue)
+    );
 }
 
 /// A coinbase transaction's delta is its bundle's subsidy less its lockbox deposit and

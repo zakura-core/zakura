@@ -391,6 +391,7 @@ fn peer_action(error: &TransactionError) -> PeerAction {
         | V7DeltaWithoutBundle(_)
         | V7UnbalancedValuePoolDeltas
         | V7FeeAddsValue
+        | V7NsmAddsValue
         | V7RuleViolated(_)
         | V7TransparentDeltaMismatch => Ban,
 

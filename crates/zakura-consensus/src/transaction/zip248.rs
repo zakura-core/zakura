@@ -42,12 +42,8 @@ pub(crate) fn activation(bundle: BundleKind) -> Option<NetworkUpgrade> {
         | BundleKind::Sapling
         | BundleKind::Orchard
         | BundleKind::Ironwood
-        | BundleKind::Fee => Some(NetworkUpgrade::Nu8),
-        // This build doesn't activate ZIP 233 for NU8 yet. Activating it also needs `zcash_primitives` to
-        // decode an NSM delta and to check ZIP 233's sign rule on it in
-        // `check_v7_transaction_rules`, and its output rule to count a ZIP 233 amount as
-        // an output, as `check::has_inputs_and_outputs` does.
-        BundleKind::Nsm => None,
+        | BundleKind::Fee
+        | BundleKind::Nsm => Some(NetworkUpgrade::Nu8),
     }
 }
 
@@ -178,6 +174,10 @@ fn deltas_have_bundles(tx: &Transaction, deltas: &ValueDeltas) -> Result<(), Tra
 ///
 /// <https://zips.z.cash/zip-0248#cross-bundle-and-chain-context-rules>
 ///
+/// > The value of mValuePoolDeltas[NSMBundleId], if present, MUST be nonpositive.
+///
+/// <https://zips.z.cash/zip-0233#changes-to-the-zcash-protocol-specification>
+///
 /// The check also covers the input and output, Orchard pool, and coinbase rules that
 /// [`TransactionRuleError`] lists. Its coinbase rules check the coinbase bundle against
 /// itself. The block checks the bundle against the block.
@@ -205,6 +205,7 @@ fn rule_error(tx: &Transaction, rule: TransactionRuleError) -> TransactionError 
     match rule {
         TransactionRuleError::CoinbaseFeeNegative => TransactionError::V7CoinbaseFeeRemovesValue,
         TransactionRuleError::FeePositive => TransactionError::V7FeeAddsValue,
+        TransactionRuleError::NsmDeltaPositive => TransactionError::V7NsmAddsValue,
         TransactionRuleError::Unbalanced => TransactionError::V7UnbalancedValuePoolDeltas,
         TransactionRuleError::TransparentDeltaMismatch => {
             TransactionError::V7TransparentDeltaMismatch

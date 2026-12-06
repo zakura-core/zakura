@@ -76,6 +76,7 @@ struct CoinbaseFields {
     deposits: Vec<LockboxDeposit>,
     coinbase_delta: i64,
     fee_delta: i64,
+    nsm_delta: i64,
 }
 
 /// A v7 coinbase transaction for a block at [`HEIGHT`] with `fees`, whose fields and deltas
@@ -91,6 +92,7 @@ fn coinbase(network: &Network, fees: i64, edit: impl FnOnce(&mut CoinbaseFields)
         }],
         coinbase_delta: i64::from(subsidy) - i64::from(lockbox) - nsm_fee_contribution(fees),
         fee_delta: fees,
+        nsm_delta: 0,
     };
     edit(&mut fields);
     v7_coinbase(&fields)
@@ -99,7 +101,7 @@ fn coinbase(network: &Network, fees: i64, edit: impl FnOnce(&mut CoinbaseFields)
 /// A v7 coinbase transaction with `fields`, whose transparent output pays what its deltas
 /// release, so the transaction balances.
 fn v7_coinbase(fields: &CoinbaseFields) -> Transaction {
-    let paid = fields.coinbase_delta + fields.fee_delta;
+    let paid = fields.coinbase_delta + fields.fee_delta + fields.nsm_delta;
     let amount = |zatoshis: i64| -> Amount<NegativeAllowed> { zatoshis.try_into().expect("valid") };
     Transaction::V7 {
         network_upgrade: NetworkUpgrade::Nu8,
@@ -118,7 +120,7 @@ fn v7_coinbase(fields: &CoinbaseFields) -> Transaction {
                 transparent: amount(-paid),
                 coinbase: amount(fields.coinbase_delta),
                 fee: amount(fields.fee_delta),
-                nsm: Amount::zero(),
+                nsm: amount(fields.nsm_delta),
             },
             coinbase: Some(
                 CoinbaseBundle::new(
@@ -187,6 +189,17 @@ fn v7_coinbase_delta_can_be_negative() {
         .value_deltas;
     assert!(i64::from(deltas.coinbase) < 0);
     assert_eq!(miner_fees_are_valid(&network, fees, &coinbase), Ok(()));
+}
+
+/// ZIP 233 counts the value a coinbase transaction removes from circulation as part of
+/// its total output, so a coinbase that pays out less by that amount still claims the
+/// whole subsidy and fees.
+#[test]
+fn v7_coinbase_may_remove_value_from_circulation() {
+    let _init_guard = zakura_test::init();
+    let network = network();
+    let coinbase = coinbase(&network, FEES, |f| f.nsm_delta = -1_000);
+    assert_eq!(miner_fees_are_valid(&network, FEES, &coinbase), Ok(()));
 }
 
 #[test]
@@ -423,6 +436,7 @@ fn mixed_block(network: &Network, coinbase_fee_delta: i64) -> Block {
         deposits: Vec::new(),
         coinbase_delta: i64::from(subsidy) - nsm_fee_contribution(fees),
         fee_delta: coinbase_fee_delta,
+        nsm_delta: 0,
     });
     let v5 = Transaction::V5 {
         network_upgrade: NetworkUpgrade::Nu8,
@@ -573,6 +587,70 @@ async fn v7_coinbase_collects_the_fees_of_every_transaction_version() {
             })
         ),
         "{result:?}"
+    );
+}
+
+/// Makes the v7 transaction of a [`mixed_block`] remove `removed` from circulation
+/// (ZIP 233) and its coinbase remove `coinbase_removed`, each paying out that much less.
+fn with_removals(mut block: Block, removed: i64, coinbase_removed: i64) -> Block {
+    let last = block.transactions.len() - 1;
+    for (index, removal) in [(0, coinbase_removed), (last, removed)] {
+        let Transaction::V7 {
+            outputs, v7_fields, ..
+        } = Arc::make_mut(&mut block.transactions[index])
+        else {
+            unreachable!("the mixed block's coinbase and last transaction are v7");
+        };
+        let value = i64::from(outputs[0].value) - removal;
+        outputs[0].value = value.try_into().expect("valid");
+        let deltas = &mut v7_fields.value_deltas;
+        deltas.transparent = (i64::from(deltas.transparent) + removal)
+            .try_into()
+            .expect("valid");
+        deltas.nsm = (-removal).try_into().expect("valid");
+    }
+    Arc::make_mut(&mut block.header).merkle_root = block.transactions.iter().collect();
+    block
+}
+
+/// A block whose v7 transactions remove value from circulation (ZIP 233) is valid. The
+/// removed value leaves the chain value pools, so it comes off the issued supply and is
+/// added to the ZIP 234 NSM value balance.
+#[tokio::test]
+async fn v7_removals_leave_the_issued_supply() {
+    let _init_guard = zakura_test::init();
+    let network = mixed_network();
+    let parent_coins: HashMap<_, _> = (0..3)
+        .map(|index| {
+            (
+                parent_outpoint(index),
+                transparent::Utxo::new(anyone_can_spend(10_000), Height(1), false),
+            )
+        })
+        .collect();
+    let pool_change = |block: &Block| {
+        block
+            .chain_value_pool_change(&network, &parent_coins, None)
+            .expect("the block's value balance is valid")
+    };
+
+    let plain = mixed_block(&network, 6_000);
+    let removing = with_removals(plain.clone(), 500, 250);
+    assert_eq!(
+        check_proposal(&network, removing.clone())
+            .await
+            .map_err(|error| error.to_string()),
+        Ok(removing.hash())
+    );
+
+    let (plain, removing) = (pool_change(&plain), pool_change(&removing));
+    let total = |change: zakura_chain::value_balance::ValueBalance<NegativeAllowed>| {
+        i64::from(change.total().expect("the total is valid"))
+    };
+    assert_eq!(total(removing), total(plain) - 750);
+    assert_eq!(
+        i64::from(removing.nsm_value_balance_amount()),
+        i64::from(plain.nsm_value_balance_amount()) + 750
     );
 }
 
@@ -801,6 +879,7 @@ fn pq_spend_block(network: &Network) -> Block {
         deposits: Vec::new(),
         coinbase_delta: i64::from(subsidy) - nsm_fee_contribution(fees),
         fee_delta: fees,
+        nsm_delta: 0,
     });
     let funding = v7_transaction(
         vec![spend(0)],

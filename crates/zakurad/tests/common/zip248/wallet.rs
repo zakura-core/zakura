@@ -131,7 +131,7 @@ impl TestKey {
         hash_type: u8,
     ) -> Vec<u8> {
         let spent = coins.iter().map(|coin| coin.output.clone()).collect();
-        let sighash = SigHasher::new(tx, NetworkUpgrade::Nu8, Arc::new(spent))
+        let sighash = SigHasher::new(tx, NetworkUpgrade::Nu8, Arc::new(spent), &[])
             .expect("the test transaction converts to a librustzcash transaction")
             .v7_transparent_sighash(HashType::ALL, index)
             .expect("the test transaction is v7 and its spent outputs match its inputs");

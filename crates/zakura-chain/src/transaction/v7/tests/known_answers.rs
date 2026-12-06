@@ -43,7 +43,7 @@ fn vectors_round_trip_and_match_known_digests() {
                 previous_output(*value, &hex::decode(script).expect("vectors are hex"))
             })
             .collect();
-        let digests: Vec<(String, String)> = native_sighashes(&tx, previous_outputs)
+        let digests: Vec<(String, String)> = native_sighashes(&tx, previous_outputs, &[])
             .into_iter()
             .map(|(label, digest)| (label, hex32(digest)))
             .collect();

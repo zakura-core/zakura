@@ -833,6 +833,154 @@ fn mempool_rejects_pq_and_cross_kind_double_spend_conflicts() {
     );
 }
 
+/// Verifies in mempool `Storage` that:
+/// 1. Exact-tip rejections for five witness-mutated variants sharing the same `txid` (with
+///    distinct `wtxid`s) do not block inserting the valid spend with that `txid`.
+/// 2. Dust PQ outputs at 0 and 56 zatoshis fail with `IsDust`, while 57 zatoshis succeeds.
+/// 3. Pooled PQ outputs are never exposed via `Storage::created_output`, while legacy outputs
+///    of the same v7 transaction remain visible.
+///
+/// Properties: N-T7, PP-31, PP-94.
+#[test]
+fn mempool_storage_same_txid_exact_rejections_dust_and_pq_output_isolation() {
+    use std::collections::HashSet;
+    use zakura_chain::{
+        transaction::{
+            v7::{V7Fields, ValueDeltas},
+            LockTime,
+        },
+        transparent::{OutPoint, PqInput, PqLock, PqOutput, PqParameters},
+    };
+
+    let pq_lock = PqLock {
+        parameters: PqParameters::Bonsai,
+        commitment: [0x44; 32],
+    };
+    let spent_op = OutPoint {
+        hash: zakura_chain::transaction::Hash([0x55; 32]),
+        index: 0,
+    };
+
+    let mut base = Network::Mainnet
+        .unmined_transactions_in_blocks(1..=10)
+        .next()
+        .expect("missing transaction");
+    base.spent_outputs = Arc::new(Vec::new());
+    base.legacy_sigop_count = 1;
+    base.p2sh_sigop_count = 1;
+
+    let make_variant = |unlock: Vec<u8>, pq_value: i64| {
+        let mut verified = base.clone();
+        verified.transaction = Transaction::V7 {
+            network_upgrade: NetworkUpgrade::Nu8,
+            lock_time: LockTime::unlocked(),
+            expiry_height: Height(100),
+            inputs: Vec::new(),
+            outputs: vec![transparent::Output {
+                value: Amount::new(10_000),
+                lock_script: p2pkh_script([0x21; 20]),
+            }],
+            sapling_shielded_data: None,
+            orchard_shielded_data: None,
+            ironwood_shielded_data: None,
+            v7_fields: Box::new(V7Fields {
+                value_deltas: ValueDeltas::default(),
+                coinbase: None,
+                pq_inputs: vec![PqInput {
+                    outpoint: spent_op,
+                    sequence: u32::MAX,
+                    unlock_script: transparent::Script::new(&unlock),
+                }],
+                pq_outputs: vec![PqOutput {
+                    value: Amount::new(pq_value),
+                    lock: pq_lock,
+                }],
+            }),
+        }
+        .into();
+        verified
+    };
+
+    // Dust boundary in Storage: 0 and 56 zatoshis -> IsDust; 57 zatoshis -> Ok.
+    for dust_val in [0i64, 56] {
+        assert_eq!(
+            check_standardness(&make_variant(vec![0x51; 100], dust_val)),
+            Err(NonStandardTransactionError::IsDust),
+            "{dust_val}-zatoshi PQ output must be rejected as dust"
+        );
+    }
+    let valid = make_variant(vec![0x51; 100], 57);
+    assert_eq!(check_standardness(&valid), Ok(()));
+
+    // Five same-txid, distinct-wtxid variants (4 verification failures + 1 oversized 127,244B).
+    let v1_flipped = make_variant(vec![0x52; 100], 57);
+    let v2_wrong_net = make_variant(vec![0x53; 100], 57);
+    let v3_wrong_body = make_variant(vec![0x54; 100], 57);
+    let v4_non_minimal = make_variant(vec![0x55; 100], 57);
+    let v5_oversized = make_variant(vec![0x51; 127_244], 57);
+
+    let mut wtxids = HashSet::new();
+    for tx in [
+        &valid,
+        &v1_flipped,
+        &v2_wrong_net,
+        &v3_wrong_body,
+        &v4_non_minimal,
+        &v5_oversized,
+    ] {
+        assert_eq!(
+            tx.transaction.id().mined_id(),
+            valid.transaction.id().mined_id(),
+            "variants differing only in PQ unlock_script must share txid"
+        );
+        assert!(wtxids.insert(tx.transaction.id()), "distinct wtxid");
+    }
+
+    let mut storage = Storage::new(&config::Config::default());
+    let now = crate::Instant::now();
+    for rejected in [&v1_flipped, &v2_wrong_net, &v3_wrong_body, &v4_non_minimal] {
+        storage.reject_exact(
+            rejected.transaction.id(),
+            ExactTipRejectionError::FailedVerification(super::TestVerifyError),
+        );
+    }
+    assert_eq!(
+        storage.insert(
+            v5_oversized.clone(),
+            Vec::new(),
+            None,
+            now,
+            chrono::Utc::now(),
+        ),
+        Err(MempoolError::NonStandardTransaction(
+            NonStandardTransactionError::ScriptSigTooLarge
+        ))
+    );
+
+    // None of the five same-txid exact rejections block the valid witness.
+    assert_eq!(storage.rejection(&valid.transaction.id(), now), None);
+    let inserted_id = storage
+        .insert(valid.clone(), Vec::new(), None, now, chrono::Utc::now())
+        .expect("valid witness with same txid inserts cleanly");
+    assert_eq!(inserted_id, valid.transaction.id());
+
+    // Pooled legacy output (index 0) is exposed by `created_output`, while the pooled PQ output
+    // (index 1) is NOT exposed for unconfirmed mempool chaining.
+    let txid = valid.transaction.id().mined_id();
+    assert!(
+        storage
+            .created_output(&OutPoint::from_usize(txid, 0))
+            .is_some(),
+        "legacy output at index 0 is exposed in mempool created_outputs"
+    );
+    assert!(
+        storage
+            .created_output(&OutPoint::from_usize(txid, 1))
+            .is_none(),
+        "PQ output at index 1 must not be exposed as a spendable mempool output"
+    );
+}
+
 /// Check that transactions with non-standard inputs (non-standard spent output script)
 /// are rejected.
 #[test]

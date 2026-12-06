@@ -2782,3 +2782,618 @@ async fn block_input_script_size_boundary_at_pinned_common_limit() {
         }
     }
 }
+
+/// Records relay-policy boundaries separately from block consensus admission on real signed
+/// Bonsai PQ spends: 15 vs 16 checks, 127,243 vs 127,244 bytes, 21 checks (consensus limit),
+/// dust PQ outputs (consensus accepts 0/56/57 while relay storage rejects <= 56), and unmined
+/// PQ parents (mempool never chains unconfirmed PQ outputs).
+///
+/// Properties: N-T7, PP-50, PP-51, PP-94, PP-95.
+#[tokio::test]
+async fn relay_policy_boundaries_vs_block_admission_for_pq_spends() {
+    use zakura_script::standard::{MAX_P2SH_SIGOPS, MAX_STANDARD_PQ_SCRIPTSIG_SIZE};
+    use zcash_script::pq::{MAX_ARGUMENT_BYTES, OP_CHECKPQSIG, OP_CHECKPQSIGVERIFY};
+
+    let _init_guard = zakura_test::init();
+    assert_eq!(MAX_P2SH_SIGOPS, 15);
+    assert_eq!(MAX_STANDARD_PQ_SCRIPTSIG_SIZE, 127_243);
+    let net = network(Some(ACTIVATION));
+
+    // Helper: builds a standard signed PQ-only v7 spend with custom `body`, `live_sigs`,
+    // `filler_pushes`, and optional exact target script size, paying a high fee (`fee`) so
+    // ZIP 317 fee policy never masks standardness verdicts.
+    let build_spend = |body: &Code,
+                       live_sigs: usize,
+                       filler_pushes: usize,
+                       exact_len: Option<usize>,
+                       pq_out_value: Option<u64>,
+                       fee: i64| {
+        let input_value = 2_000_000u64;
+        let pq_out_val = pq_out_value.unwrap_or(0);
+        let legacy_out_val = input_value - u64::try_from(fee).unwrap() - pq_out_val;
+        let commitment = *output::PqOutput::committing_to(PARAMETERS, body)
+            .unwrap()
+            .commitment();
+        let coin = PqOutput {
+            value: input_value.try_into().unwrap(),
+            lock: PqLock {
+                parameters: PqParameters::from(PARAMETERS),
+                commitment,
+            },
+        };
+        let mut tx = Transaction::V7 {
+            network_upgrade: NetworkUpgrade::Nu8,
+            inputs: Vec::new(),
+            outputs: vec![Output {
+                value: legacy_out_val.try_into().unwrap(),
+                lock_script: standard_p2pkh_script([0x21; 20]),
+            }],
+            lock_time: LockTime::unlocked(),
+            expiry_height: Height(100),
+            sapling_shielded_data: None,
+            orchard_shielded_data: None,
+            ironwood_shielded_data: None,
+            v7_fields: Box::new(V7Fields {
+                value_deltas: ValueDeltas {
+                    transparent: fee.try_into().unwrap(),
+                    fee: (-fee).try_into().unwrap(),
+                    ..ValueDeltas::default()
+                },
+                coinbase: None,
+                pq_inputs: vec![PqInput {
+                    outpoint: PQ_OUTPOINT,
+                    sequence: u32::MAX,
+                    unlock_script: Script::new(&[]),
+                }],
+                pq_outputs: pq_out_value.map(pq_coin).into_iter().collect(),
+            }),
+        };
+        let digest = tx
+            .v7_pq_input_sighash(&[], &[coin], HashType::ALL, 0)
+            .unwrap();
+        let mut sig = KEY.sign(&digest.0, context()).unwrap();
+        sig.push(u8::try_from(HashType::ALL.bits()).unwrap());
+        let mut unlock = Vec::new();
+        for _ in 0..live_sigs {
+            unlock.extend(push(&sig));
+        }
+        let body_push = push(&body.0);
+        if let Some(target_len) = exact_len {
+            for _ in 0..filler_pushes.saturating_sub(1) {
+                unlock.extend(push(&vec![0x33; MAX_ARGUMENT_BYTES]));
+            }
+            let last_arg = target_len - unlock.len() - body_push.len() - 3;
+            unlock.extend(push(&vec![0x33; last_arg]));
+            unlock.extend_from_slice(&body_push);
+            assert_eq!(unlock.len(), target_len);
+        } else {
+            for _ in 0..filler_pushes {
+                unlock.extend(push(&vec![0x33; MAX_ARGUMENT_BYTES]));
+            }
+            unlock.extend_from_slice(&body_push);
+        }
+        let Transaction::V7 { v7_fields, .. } = &mut tx else {
+            unreachable!()
+        };
+        v7_fields.pq_inputs[0].unlock_script = Script::new(&unlock);
+        let tx: Transaction = tx
+            .zcash_serialize_to_vec()
+            .unwrap()
+            .as_slice()
+            .zcash_deserialize_into()
+            .unwrap();
+        (tx, coin)
+    };
+
+    // 1. Single-key spend (1 check): mempool OK, block OK.
+    let (tx_1, coin_1) = build_spend(&single_signer(), 1, 0, None, Some(1_000), 50_000);
+    let coins_1 = HashMap::from([(PQ_OUTPOINT, Utxo::new_pq(coin_1, Height(1), false))]);
+    verify_mempool_with(&tx_1, coins_1.clone(), &net, ACTIVATION)
+        .await
+        .expect("single-key PQ spend passes mempool");
+    verify_transaction(&tx_1, coins_1, &net, ACTIVATION, DateTime::<Utc>::MAX_UTC)
+        .await
+        .expect("single-key PQ spend passes block");
+
+    // 2. 15-check PQ input (policy limit) vs 16-check PQ input (policy rejects, block accepts).
+    let make_k_check_body = |k: usize| {
+        let fillers = k - 1;
+        let mut b = vec![0x6d; fillers / 2]; // OP_2DROP
+        if fillers % 2 == 1 {
+            b.push(0x75); // OP_DROP
+        }
+        b.extend_from_slice(&[0x00, 0x63]); // OP_0 OP_IF
+        b.extend(std::iter::repeat_n(OP_CHECKPQSIG, fillers));
+        b.push(0x68); // OP_ENDIF
+        b.extend_from_slice(&single_signer().0);
+        Code(b)
+    };
+    let (tx_15, coin_15) = build_spend(&make_k_check_body(15), 1, 14, None, None, 500_000);
+    assert_eq!(
+        zakura_script::pq_input_sigop_count(&tx_15.pq_inputs()[0], &coin_15),
+        15
+    );
+    let coins_15 = HashMap::from([(PQ_OUTPOINT, Utxo::new_pq(coin_15, Height(1), false))]);
+    verify_mempool_with(&tx_15, coins_15.clone(), &net, ACTIVATION)
+        .await
+        .expect("15-check PQ input passes mempool relay policy");
+    verify_transaction(&tx_15, coins_15, &net, ACTIVATION, DateTime::<Utc>::MAX_UTC)
+        .await
+        .expect("15-check PQ input passes block consensus");
+
+    let (tx_16, coin_16) = build_spend(&make_k_check_body(16), 1, 15, None, None, 500_000);
+    assert_eq!(
+        zakura_script::pq_input_sigop_count(&tx_16.pq_inputs()[0], &coin_16),
+        16
+    );
+    let coins_16 = HashMap::from([(PQ_OUTPOINT, Utxo::new_pq(coin_16, Height(1), false))]);
+    assert_eq!(
+        verify_mempool_with(&tx_16, coins_16.clone(), &net, ACTIVATION).await,
+        Err(TransactionError::NonStandardInputs),
+        "16-check PQ input must fail mempool relay policy"
+    );
+    verify_transaction(&tx_16, coins_16, &net, ACTIVATION, DateTime::<Utc>::MAX_UTC)
+        .await
+        .expect("16-check PQ input must still pass block consensus");
+
+    // 3. 127,243-byte script (policy OK, block OK) vs 127,244-byte script (policy rejects, block OK).
+    //    17 pushes total: 1 real signature + 16 filler pushes (15 full 7,813B pushes + 1 tail push
+    //    <= 7,813B) dropped by 8*OP_2DROP so every push obeys MAX_ARGUMENT_BYTES.
+    let mut sized_body = vec![0x6d; 8];
+    sized_body.extend_from_slice(&single_signer().0);
+    let sized_body = Code(sized_body);
+
+    let (tx_127243, coin_127243) = build_spend(&sized_body, 1, 16, Some(127_243), None, 500_000);
+    let coins_127243 = HashMap::from([(PQ_OUTPOINT, Utxo::new_pq(coin_127243, Height(1), false))]);
+    verify_mempool_with(&tx_127243, coins_127243.clone(), &net, ACTIVATION)
+        .await
+        .expect("127,243-byte PQ script passes mempool relay policy");
+    verify_transaction(
+        &tx_127243,
+        coins_127243,
+        &net,
+        ACTIVATION,
+        DateTime::<Utc>::MAX_UTC,
+    )
+    .await
+    .expect("127,243-byte PQ script passes block consensus");
+
+    let (tx_127244, coin_127244) = build_spend(&sized_body, 1, 16, Some(127_244), None, 500_000);
+    let coins_127244 = HashMap::from([(PQ_OUTPOINT, Utxo::new_pq(coin_127244, Height(1), false))]);
+    assert_eq!(
+        verify_mempool_with(&tx_127244, coins_127244.clone(), &net, ACTIVATION).await,
+        Err(TransactionError::NonStandardInputs),
+        "127,244-byte PQ script must fail mempool relay policy"
+    );
+    verify_transaction(
+        &tx_127244,
+        coins_127244,
+        &net,
+        ACTIVATION,
+        DateTime::<Utc>::MAX_UTC,
+    )
+    .await
+    .expect("127,244-byte PQ script must still pass block consensus");
+
+    // 4. 21 executed PQ checks: rejected by BOTH mempool relay policy AND block consensus.
+    let pk_push = push(&KEY.public_key());
+    let mut body_21 = Vec::new();
+    for _ in 0..20 {
+        body_21.extend_from_slice(&pk_push);
+        body_21.push(OP_CHECKPQSIGVERIFY);
+    }
+    body_21.extend_from_slice(&pk_push);
+    body_21.push(OP_CHECKPQSIG);
+    let (tx_21, coin_21) = build_spend(&Code(body_21), 21, 0, None, None, 700_000);
+    let coins_21 = HashMap::from([(PQ_OUTPOINT, Utxo::new_pq(coin_21, Height(1), false))]);
+    assert_eq!(
+        verify_mempool_with(&tx_21, coins_21.clone(), &net, ACTIVATION).await,
+        Err(TransactionError::NonStandardInputs)
+    );
+    let block_21 = verify_transaction(&tx_21, coins_21, &net, ACTIVATION, DateTime::<Utc>::MAX_UTC)
+        .await;
+    assert!(
+        matches!(
+            block_21,
+            Err(TransactionError::Script(zakura_script::Error::Pq(_)))
+        ),
+        "21 executed PQ checks must fail block consensus: {block_21:?}"
+    );
+
+    // 5. Dust PQ outputs (0, 56, 57 zatoshis): consensus block admission accepts all three
+    //    (mempool dust rejection at <= 56 is enforced separately in zakura-mempool storage).
+    for pq_val in [0u64, 56, 57] {
+        let (tx_dust, coin_dust) =
+            build_spend(&single_signer(), 1, 0, None, Some(pq_val), 50_000);
+        let coins_dust = HashMap::from([(PQ_OUTPOINT, Utxo::new_pq(coin_dust, Height(1), false))]);
+        verify_transaction(
+            &tx_dust,
+            coins_dust,
+            &net,
+            ACTIVATION,
+            DateTime::<Utc>::MAX_UTC,
+        )
+        .await
+        .expect("block consensus accepts 0, 56, and 57 zatoshi PQ outputs");
+    }
+
+    // 6. Unmined PQ parent: a mempool PQ input missing from the best chain fails with
+    //    TransparentInputNotFound WITHOUT querying the mempool service (no unconfirmed PQ chains).
+    let state_empty = service_fn(|request| async move {
+        Ok::<_, BoxError>(match request {
+            zakura_state::Request::UnspentBestChainUtxo(_) => {
+                zakura_state::Response::UnspentBestChainUtxo(None)
+            }
+            other => panic!("unexpected state request: {other:?}"),
+        })
+    });
+    let panicking_mempool = service_fn(|request: zakura_node_services::mempool::Request| async move {
+        panic!("mempool must not be queried for an unmined PQ parent: {request:?}");
+        #[allow(unreachable_code)]
+        Err::<zakura_node_services::mempool::Response, BoxError>("unreachable".into())
+    });
+    let (tx_chan, rx_chan) = tokio::sync::oneshot::channel();
+    assert!(tx_chan.send(panicking_mempool).is_ok());
+    let unmined_pq = Verifier::new(&net, state_empty, rx_chan)
+        .oneshot(Request::Mempool {
+            transaction: Arc::new(tx_1).into(),
+            height: ACTIVATION,
+        })
+        .await;
+    assert_eq!(
+        unmined_pq,
+        Err(TransactionError::TransparentInputNotFound),
+        "unmined PQ parent must fail with TransparentInputNotFound without querying mempool"
+    );
+}
+
+/// Verifies that five invalid or non-standard witness variants sharing the exact same `txid`
+/// (with distinct `wtxid`s) are rejected while the valid spend with the same `txid` succeeds
+/// through both mempool and block verification.
+///
+/// Properties: N-T7, PP-31, PP-94.
+#[tokio::test]
+async fn same_txid_invalid_and_nonstandard_variants_do_not_block_valid_pq_spend() {
+    use std::collections::HashSet;
+    use zcash_script::pq::MAX_ARGUMENT_BYTES;
+
+    let _init_guard = zakura_test::init();
+    let net = network(Some(ACTIVATION));
+
+    // Committed script accepts either 1 stack item (standard 1-sig spend) or 17 items
+    // (1 sig + 16 filler pushes = 127,244-byte non-standard witness where every push <= 7,813B),
+    // keeping the exact same coin and txid for all variants:
+    //   OP_DEPTH OP_1 OP_GREATERTHAN OP_IF 8*OP_2DROP OP_ENDIF <pk> OP_CHECKPQSIG
+    let mut body_bytes = vec![0x74, 0x51, 0xa0, 0x63]; // OP_DEPTH OP_1 OP_GREATERTHAN OP_IF
+    body_bytes.extend(std::iter::repeat_n(0x6d, 8)); // 8 * OP_2DROP (16 items)
+    body_bytes.push(0x68); // OP_ENDIF
+    body_bytes.extend_from_slice(&single_signer().0);
+    let body = Code(body_bytes);
+
+    let commitment = *output::PqOutput::committing_to(PARAMETERS, &body)
+        .unwrap()
+        .commitment();
+    let coin = PqOutput {
+        value: 2_000_000u64.try_into().unwrap(),
+        lock: PqLock {
+            parameters: PqParameters::from(PARAMETERS),
+            commitment,
+        },
+    };
+    let coins = HashMap::from([(PQ_OUTPOINT, Utxo::new_pq(coin, Height(1), false))]);
+
+    let mut base_tx = Transaction::V7 {
+        network_upgrade: NetworkUpgrade::Nu8,
+        inputs: Vec::new(),
+        outputs: vec![Output {
+            value: 1_500_000u64.try_into().unwrap(),
+            lock_script: standard_p2pkh_script([0x21; 20]),
+        }],
+        lock_time: LockTime::unlocked(),
+        expiry_height: Height(100),
+        sapling_shielded_data: None,
+        orchard_shielded_data: None,
+        ironwood_shielded_data: None,
+        v7_fields: Box::new(V7Fields {
+            value_deltas: ValueDeltas {
+                transparent: 500_000.try_into().unwrap(),
+                fee: (-500_000).try_into().unwrap(),
+                ..ValueDeltas::default()
+            },
+            coinbase: None,
+            pq_inputs: vec![PqInput {
+                outpoint: PQ_OUTPOINT,
+                sequence: u32::MAX,
+                unlock_script: Script::new(&[]),
+            }],
+            pq_outputs: Vec::new(),
+        }),
+    };
+    let digest = base_tx
+        .v7_pq_input_sighash(&[], &[coin], HashType::ALL, 0)
+        .unwrap();
+    let mut valid_sig = KEY.sign(&digest.0, context()).unwrap();
+    valid_sig.push(u8::try_from(HashType::ALL.bits()).unwrap());
+
+    let with_script = |script: Vec<u8>| {
+        let mut tx = base_tx.clone();
+        let Transaction::V7 { v7_fields, .. } = &mut tx else {
+            unreachable!()
+        };
+        v7_fields.pq_inputs[0].unlock_script = Script::new(&script);
+        tx.zcash_serialize_to_vec()
+            .unwrap()
+            .as_slice()
+            .zcash_deserialize_into::<Transaction>()
+            .unwrap()
+    };
+
+    // Valid standard spend.
+    let mut valid_script = push(&valid_sig);
+    valid_script.extend(push(&body.0));
+    let tx_valid = with_script(valid_script.clone());
+
+    // Variant 1: bit-flipped signature.
+    let mut flipped_sig = valid_sig.clone();
+    flipped_sig[100] ^= 0x01;
+    let mut s1 = push(&flipped_sig);
+    s1.extend(push(&body.0));
+    let v1_flipped = with_script(s1);
+
+    // Variant 2: wrong-network (Testnet) signature.
+    let mut testnet_sig = KEY
+        .sign(
+            &digest.0,
+            output::signing_context(NetworkType::Test, PARAMETERS),
+        )
+        .unwrap();
+    testnet_sig.push(u8::try_from(HashType::ALL.bits()).unwrap());
+    let mut s2 = push(&testnet_sig);
+    s2.extend(push(&body.0));
+    let v2_wrong_net = with_script(s2);
+
+    // Variant 3: wrong body hash (`OP_1` instead of committed body).
+    let mut s3 = push(&valid_sig);
+    s3.extend(push(&[0x51]));
+    let v3_wrong_body = with_script(s3);
+
+    // Variant 4: non-minimal push (OP_PUSHDATA1 for a < 76-byte body).
+    assert!(body.0.len() <= 0x4b);
+    let mut s4 = push(&valid_sig);
+    s4.push(0x4c);
+    s4.push(u8::try_from(body.0.len()).unwrap());
+    s4.extend_from_slice(&body.0);
+    let v4_non_minimal = with_script(s4);
+
+    // Variant 5: oversized 127,244-byte valid-sig witness (non-standard in mempool, valid in block).
+    let body_push = push(&body.0);
+    let mut s5 = push(&valid_sig);
+    for _ in 0..15 {
+        s5.extend(push(&vec![0x33; MAX_ARGUMENT_BYTES]));
+    }
+    let last_arg = 127_244 - s5.len() - body_push.len() - 3;
+    s5.extend(push(&vec![0x33; last_arg]));
+    s5.extend_from_slice(&body_push);
+    assert_eq!(s5.len(), 127_244);
+    let v5_oversized = with_script(s5);
+
+    // All 6 transactions share the exact same txid and have 6 distinct wtxids.
+    let all = [
+        &tx_valid,
+        &v1_flipped,
+        &v2_wrong_net,
+        &v3_wrong_body,
+        &v4_non_minimal,
+        &v5_oversized,
+    ];
+    let mut wtxids = HashSet::new();
+    for tx in all {
+        assert_eq!(tx.hash(), tx_valid.hash(), "all variants must share txid");
+        assert!(wtxids.insert(tx.unmined_id()), "distinct wtxid required");
+    }
+
+    // Variants 1–4 fail both mempool and block verification.
+    for (label, variant) in [
+        ("bit-flipped", &v1_flipped),
+        ("wrong-network", &v2_wrong_net),
+        ("wrong-body-hash", &v3_wrong_body),
+        ("non-minimal-push", &v4_non_minimal),
+    ] {
+        assert!(
+            verify_mempool_with(variant, coins.clone(), &net, ACTIVATION)
+                .await
+                .is_err(),
+            "{label} variant must fail mempool"
+        );
+        assert!(
+            verify_transaction(
+                variant,
+                coins.clone(),
+                &net,
+                ACTIVATION,
+                DateTime::<Utc>::MAX_UTC,
+            )
+            .await
+            .is_err(),
+            "{label} variant must fail block"
+        );
+    }
+
+    // Variant 5 fails mempool with NonStandardInputs but succeeds in block consensus.
+    assert_eq!(
+        verify_mempool_with(&v5_oversized, coins.clone(), &net, ACTIVATION).await,
+        Err(TransactionError::NonStandardInputs)
+    );
+    verify_transaction(
+        &v5_oversized,
+        coins.clone(),
+        &net,
+        ACTIVATION,
+        DateTime::<Utc>::MAX_UTC,
+    )
+    .await
+    .expect("oversized 127,244-byte variant is still valid in block consensus");
+
+    // The valid standard spend succeeds in both mempool and block verification.
+    verify_mempool_with(&tx_valid, coins.clone(), &net, ACTIVATION)
+        .await
+        .expect("valid spend succeeds in mempool after same-txid variants");
+    verify_transaction(
+        &tx_valid,
+        coins,
+        &net,
+        ACTIVATION,
+        DateTime::<Utc>::MAX_UTC,
+    )
+    .await
+    .expect("valid spend succeeds in block verification");
+    let _ = &mut base_tx;
+}
+
+/// Checks that the mempool pre-verification standardness gate sums PQ signature checks with
+/// legacy + P2SH sigops against `MAX_STANDARD_TX_SIGOPS` (4,000) BEFORE dispatching expensive
+/// Bonsai script verification.
+///
+/// Known bug on `origin/main` (N-B3): `check::mempool_standard_input_scripts` sums only legacy
+/// and P2SH sigops (`3,995 <= 4,000`) and `check::mempool_standard_pq_inputs` checks only each
+/// PQ input's individual 15-check limit, so a 4,010-sigop transaction with an invalid Bonsai
+/// signature bypasses the pre-verify sigop gate and fails with `TransactionError::Script(_)`
+/// instead of `TransactionError::NonStandardSigops`.
+///
+/// Properties: N-T7, N-B3, PP-91, PP-94.
+#[tokio::test]
+async fn mempool_preverify_sigop_gate_counts_pq_checks_before_script_verification() {
+    use zcash_script::pq::{MAX_ARGUMENT_BYTES, OP_CHECKPQSIG};
+
+    let _init_guard = zakura_test::init();
+    let net = network(Some(ACTIVATION));
+
+    // Body: drop 14 fillers (7 * OP_2DROP), 14 dead OP_CHECKPQSIG, 1 live single-key check = 15 PQ sigops.
+    let mut body_bytes = vec![0x6d; 7];
+    body_bytes.extend_from_slice(&[0x00, 0x63]);
+    body_bytes.extend(std::iter::repeat_n(OP_CHECKPQSIG, 14));
+    body_bytes.push(0x68);
+    body_bytes.extend_from_slice(&single_signer().0);
+    let body = Code(body_bytes);
+    let commitment = *output::PqOutput::committing_to(PARAMETERS, &body)
+        .unwrap()
+        .commitment();
+    let coin = PqOutput {
+        value: 5_000_000u64.try_into().unwrap(),
+        lock: PqLock {
+            parameters: PqParameters::from(PARAMETERS),
+            commitment,
+        },
+    };
+
+    // Bogus 7,813-byte signature (with SIGHASH_ALL = 0x01) + 14 filler pushes -> budget 15.
+    let mut bad_sig = vec![0x42u8; MAX_ARGUMENT_BYTES];
+    bad_sig[MAX_ARGUMENT_BYTES - 1] = 0x01;
+    let mut unlock = push(&bad_sig);
+    for _ in 0..14 {
+        unlock.extend(push(&vec![0x00; MAX_ARGUMENT_BYTES]));
+    }
+    unlock.extend(push(&body.0));
+    let pq_input = PqInput {
+        outpoint: PQ_OUTPOINT,
+        sequence: u32::MAX,
+        unlock_script: Script::new(&unlock),
+    };
+    assert_eq!(zakura_script::pq_input_sigop_count(&pq_input, &coin), 15);
+
+    // 199 * OP_CHECKMULTISIG (3,980) + 15 * OP_CHECKSIG (15) = 3,995 legacy sigops -> total 4,010 > 4,000.
+    let mut sigop_script = vec![0xae; 199];
+    sigop_script.extend(std::iter::repeat_n(0xac, 15));
+    let tx = Transaction::V7 {
+        network_upgrade: NetworkUpgrade::Nu8,
+        inputs: Vec::new(),
+        outputs: vec![Output {
+            value: 100_000u64.try_into().unwrap(),
+            lock_script: Script::new(&sigop_script),
+        }],
+        lock_time: LockTime::unlocked(),
+        expiry_height: Height(100),
+        sapling_shielded_data: None,
+        orchard_shielded_data: None,
+        ironwood_shielded_data: None,
+        v7_fields: Box::new(V7Fields {
+            value_deltas: ValueDeltas {
+                transparent: 4_900_000.try_into().unwrap(),
+                fee: (-4_900_000).try_into().unwrap(),
+                ..ValueDeltas::default()
+            },
+            coinbase: None,
+            pq_inputs: vec![pq_input],
+            pq_outputs: Vec::new(),
+        }),
+    };
+    let coins = HashMap::from([(PQ_OUTPOINT, Utxo::new_pq(coin, Height(1), false))]);
+
+    let result = verify_mempool_with(&tx, coins, &net, ACTIVATION).await;
+    assert!(
+        matches!(result, Err(TransactionError::NonStandardSigops { sigops: 4_010 })),
+        "4,010-sigop mempool tx (3,995 legacy + 15 PQ) must fail pre-verify with NonStandardSigops(4010) before Bonsai verification (N-B3): {result:?}"
+    );
+}
+
+/// Checks that consensus-invalid PQ inputs fail mempool verification with a consensus script
+/// error (`TransactionError::Script(zakura_script::Error::Pq(_))`) rather than being collapsed
+/// into relay policy `TransactionError::NonStandardInputs`, while policy-only limits (16 checks,
+/// 127,244 bytes) still report `NonStandardInputs`.
+///
+/// Known bug on `origin/main` (N-B5): `are_pq_inputs_standard` maps every `authenticate_spend`
+/// consensus failure (wrong body hash, non-push opcode, non-minimal push, oversized argument,
+/// empty script) to `false`, so `check::mempool_standard_pq_inputs` reports `NonStandardInputs`
+/// (zero peer misbehavior score) instead of a consensus script failure.
+///
+/// Properties: N-T7, N-B5, PP-94, PP-95.
+#[tokio::test]
+async fn mempool_consensus_invalid_pq_input_reports_script_error_not_non_standard() {
+    use zcash_script::pq::MAX_ARGUMENT_BYTES;
+
+    let _init_guard = zakura_test::init();
+    let net = network(Some(ACTIVATION));
+    let (base_tx, coin) = standard_signed_pq_only_spend(None);
+    let coins = HashMap::from([(PQ_OUTPOINT, Utxo::new_pq(coin, Height(1), false))]);
+
+    let with_unlock = |bytes: Vec<u8>| {
+        let mut tx = base_tx.clone();
+        let Transaction::V7 { v7_fields, .. } = &mut tx else {
+            unreachable!()
+        };
+        v7_fields.pq_inputs[0].unlock_script = Script::new(&bytes);
+        tx
+    };
+
+    // 1. Wrong body hash (`OP_1` instead of committed body).
+    let wrong_body = with_unlock(push(&[0x51]));
+    // 2. Non-push opcode (`OP_NOP` = 0x61) before committed body.
+    let mut non_push_bytes = vec![0x61];
+    non_push_bytes.extend(push(&single_signer().0));
+    let non_push = with_unlock(non_push_bytes);
+    // 3. Non-minimal push (`OP_PUSHDATA1` for the 42-byte single-signer body).
+    let body_bytes = single_signer().0;
+    let mut non_minimal_bytes = vec![0x4c, u8::try_from(body_bytes.len()).unwrap()];
+    non_minimal_bytes.extend_from_slice(&body_bytes);
+    let non_minimal = with_unlock(non_minimal_bytes);
+    // 4. Oversized argument (`MAX_ARGUMENT_BYTES + 1` = 7,814 bytes).
+    let mut over_arg_bytes = push(&vec![0xaa; MAX_ARGUMENT_BYTES + 1]);
+    over_arg_bytes.extend(push(&body_bytes));
+    let over_arg = with_unlock(over_arg_bytes);
+    // 5. Empty unlock script.
+    let empty_script = with_unlock(Vec::new());
+
+    for (label, tx) in [
+        ("wrong-body-hash", wrong_body),
+        ("non-push-opcode", non_push),
+        ("non-minimal-push", non_minimal),
+        ("argument-exceeds-7813-bytes", over_arg),
+        ("empty-unlock-script", empty_script),
+    ] {
+        let res = verify_mempool_with(&tx, coins.clone(), &net, ACTIVATION).await;
+        assert!(
+            matches!(res, Err(TransactionError::Script(zakura_script::Error::Pq(_)))),
+            "consensus-invalid PQ input '{label}' must fail mempool with Script(Pq(_)), not NonStandardInputs (N-B5): {res:?}"
+        );
+    }
+}

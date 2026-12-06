@@ -276,9 +276,9 @@ pub(crate) const CONSENSUS_BRANCH_IDS: &[(NetworkUpgrade, ConsensusBranchId)] = 
     // The NU7 consensus branch ID from ZIP 259, matching zcash_protocol's `BranchId::Nu7`.
     (Nu7, ConsensusBranchId(0x77190ad9)),
     // The NU8 branch ID from the NU8 deployment ZIP draft, matching zcash_protocol's
-    // `BranchId::Nu8`. Test builds only until every NU8 rule ships, so release builds
+    // `BranchId::Nu8`. Test and private-chain builds opt in while standard builds
     // reject NU8 blocks on networks that configure it.
-    #[cfg(any(test, feature = "zakura-test"))]
+    #[cfg(any(test, feature = "zakura-test", feature = "nu8-private"))]
     (Nu8, ConsensusBranchId(0x42e13092)),
     #[cfg(zcash_unstable = "zfuture")]
     (ZFuture, ConsensusBranchId(0xfffffffd)),
@@ -287,7 +287,7 @@ pub(crate) const CONSENSUS_BRANCH_IDS: &[(NetworkUpgrade, ConsensusBranchId)] = 
 /// Whether this build knows a consensus branch ID for NU8, and so can validate NU8
 /// blocks.
 ///
-/// Only test builds do, through the test-only entry in [`CONSENSUS_BRANCH_IDS`]. This reads that
+/// Test and private-chain builds enable the entry in [`CONSENSUS_BRANCH_IDS`]. This reads that
 /// table, so it always agrees with the branch IDs the build accepts.
 pub const NU8_HAS_BRANCH_ID: bool = {
     let mut index = 0;

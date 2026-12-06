@@ -6735,11 +6735,11 @@ fn p2sh_transaction_with_redeem_sigops(
     (tx, vec![spent_output; redeem_sigops.len()])
 }
 
-/// Test the mempool standardness gate that runs before script verification:
-/// inputs that are each within `MAX_P2SH_SIGOPS` must still be rejected when the transaction's
-/// total exceeds `MAX_STANDARD_TX_SIGOPS` (4000), while a total at the limit is accepted.
+/// Test the mempool sigop total that runs before script verification: inputs that are each
+/// within `MAX_P2SH_SIGOPS` must still be rejected when the transaction's total exceeds
+/// `MAX_STANDARD_TX_SIGOPS` (4000), while a total at the limit is accepted.
 #[test]
-fn mempool_standard_input_scripts_limits_total_sigops() {
+fn mempool_standard_sigops_limits_the_legacy_and_p2sh_total() {
     let _init_guard = zakura_test::init();
 
     // 266 inputs of 15 sigops and one of 10: exactly 4000.
@@ -6748,7 +6748,7 @@ fn mempool_standard_input_scripts_limits_total_sigops() {
 
     let (tx, spent_outputs) = p2sh_transaction_with_redeem_sigops(&redeem_sigops, Height(0));
     assert_eq!(
-        check::mempool_standard_input_scripts(&tx, &spent_outputs),
+        check::mempool_standard_sigops(&tx, &spent_outputs, &[]),
         Ok(()),
         "a transaction with MAX_STANDARD_TX_SIGOPS sigops should be standard"
     );
@@ -6758,7 +6758,7 @@ fn mempool_standard_input_scripts_limits_total_sigops() {
 
     let (tx, spent_outputs) = p2sh_transaction_with_redeem_sigops(&redeem_sigops, Height(0));
     assert_eq!(
-        check::mempool_standard_input_scripts(&tx, &spent_outputs),
+        check::mempool_standard_sigops(&tx, &spent_outputs, &[]),
         Err(TransactionError::NonStandardSigops { sigops: 4001 }),
         "a transaction above MAX_STANDARD_TX_SIGOPS should be rejected"
     );

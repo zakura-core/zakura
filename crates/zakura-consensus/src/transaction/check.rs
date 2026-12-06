@@ -20,7 +20,7 @@ use zakura_chain::{
     transaction::{LockTime, Transaction},
     transparent,
 };
-use zakura_script::{p2sh_sigop_count, Sigops as _};
+use zakura_script::{p2sh_sigop_count, pq_sigop_count, Sigops as _};
 use zcash_script::script::{self, Evaluable as _};
 
 use crate::error::TransactionError;
@@ -842,9 +842,8 @@ pub(super) use zakura_script::standard::{
 /// by `Storage::reject_if_non_standard_tx()`; this is a subset of the checks
 /// in that function.
 ///
-/// The checks bound each input's scripts and then the transaction's total signature operations
-/// (legacy plus P2SH) at [`MAX_STANDARD_TX_SIGOPS`]. The per-input limits alone leave the total
-/// unbounded, because a transaction can spend many inputs that are each within them.
+/// The checks bound each legacy input's scripts. [`mempool_standard_sigops`] then bounds the
+/// transaction's total signature operations.
 ///
 /// `spent_outputs` must contain the output spent by each of the transaction's transparent inputs,
 /// in input order. An error is returned if its length differs from the number of inputs.
@@ -884,16 +883,6 @@ pub fn mempool_standard_input_scripts(
         return Err(TransactionError::NonStandardInputs);
     }
 
-    // Rule: the legacy and P2SH signature operations of the whole transaction must be within
-    // the standard limit. zcashd checks this total before `ContextualCheckInputs()`:
-    // https://github.com/zcash/zcash/blob/v6.11.0/src/main.cpp#L1903
-    let sigops = tx
-        .sigops()
-        .saturating_add(p2sh_sigop_count(tx, spent_outputs));
-    if sigops > MAX_STANDARD_TX_SIGOPS {
-        return Err(TransactionError::NonStandardSigops { sigops });
-    }
-
     Ok(())
 }
 
@@ -912,6 +901,37 @@ pub fn mempool_standard_pq_inputs(
     if !zakura_script::standard::are_pq_inputs_standard(tx, spent_pq_outputs) {
         return Err(TransactionError::NonStandardInputs);
     }
+    Ok(())
+}
+
+/// Rejects a mempool transaction whose total signature operations exceed
+/// [`MAX_STANDARD_TX_SIGOPS`], before the expensive verification of its scripts.
+///
+/// The total counts each operation once: the legacy sigops of the transaction's scripts, the
+/// sigops of the P2SH redeem scripts its legacy inputs reveal, and the signature checks of its
+/// post-quantum (PQ) inputs. The mempool's storage checks the same total on the verified
+/// transaction, so a transaction this check accepts never fails there on its sigops. The
+/// per-input limits alone leave the total unbounded, because a transaction can spend many
+/// inputs that are each within them.
+///
+/// Run it after [`mempool_standard_input_scripts`] and [`mempool_standard_pq_inputs`], which
+/// check that `spent_outputs` and `spent_pq_outputs` match the inputs.
+pub fn mempool_standard_sigops(
+    tx: &Transaction,
+    spent_outputs: &[transparent::Output],
+    spent_pq_outputs: &[transparent::PqOutput],
+) -> Result<(), TransactionError> {
+    // Rule: the signature operations of the whole transaction must be within the standard
+    // limit. zcashd checks the legacy and P2SH total before `ContextualCheckInputs()`:
+    // https://github.com/zcash/zcash/blob/v6.11.0/src/main.cpp#L1903
+    let sigops = tx
+        .sigops()
+        .saturating_add(p2sh_sigop_count(tx, spent_outputs))
+        .saturating_add(pq_sigop_count(tx, spent_pq_outputs));
+    if sigops > MAX_STANDARD_TX_SIGOPS {
+        return Err(TransactionError::NonStandardSigops { sigops });
+    }
+
     Ok(())
 }
 

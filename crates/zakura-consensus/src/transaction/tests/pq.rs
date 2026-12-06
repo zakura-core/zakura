@@ -1182,3 +1182,234 @@ async fn every_legacy_and_pq_signature_is_checked() {
         );
     }
 }
+
+/// A v7 transaction whose signature operations come from three places, with the coins it
+/// spends: legacy inputs that spend P2SH coins and reveal redeem scripts of `redeem_sigops`
+/// `OP_CHECKSIG`s each, one legacy output with `output_sigops` `OP_CHECKSIG`s, and PQ inputs
+/// whose committed scripts run `pq_checks` signature checks each.
+///
+/// The PQ inputs push zero-filled `SIGHASH_ALL` signatures of the signature size, so each
+/// input's byte budget pays for its checks but its signatures fail verification. Counting does
+/// not verify signatures. Each legacy and PQ coin is worth one coin, and the transaction pays a fee
+/// above its ZIP 317 conventional fee, so only a signature failure or a policy check stops
+/// it in the mempool.
+fn sigop_mix(
+    redeem_sigops: &[u8],
+    output_sigops: usize,
+    pq_checks: &[usize],
+) -> (Transaction, HashMap<OutPoint, Utxo>) {
+    use zcash_script::pq::{OP_CHECKPQSIG, OP_CHECKPQSIGVERIFY};
+    const OP_CHECKSIG: u8 = 0xac;
+    const COIN: u64 = 100_000_000;
+    const FEE: u64 = COIN / 10;
+
+    // scriptPubKey: OP_HASH160 <20 bytes> OP_EQUAL
+    let mut p2sh_lock = vec![0xa9, 0x14];
+    p2sh_lock.extend_from_slice(&[0; 20]);
+    p2sh_lock.push(0x87);
+    let p2sh_coin = Output {
+        value: COIN.try_into().unwrap(),
+        lock_script: Script::new(&p2sh_lock),
+    };
+    let mut coins = HashMap::new();
+    let inputs = redeem_sigops
+        .iter()
+        .zip(0u32..)
+        .map(|(&sigops, index)| {
+            let outpoint = OutPoint {
+                hash: Hash([1; 32]),
+                index,
+            };
+            coins.insert(outpoint, Utxo::new(p2sh_coin.clone(), Height(1), false));
+            Input::PrevOut {
+                outpoint,
+                // One push of the redeem script, so its opcodes are data to the legacy count.
+                unlock_script: Script::new(&push(&vec![OP_CHECKSIG; usize::from(sigops)])),
+                sequence: u32::MAX,
+            }
+        })
+        .collect();
+
+    let pq_inputs = pq_checks
+        .iter()
+        .zip(0u32..)
+        .map(|(&checks, index)| {
+            let mut body = Vec::new();
+            for _ in 1..checks {
+                body.extend(push(&KEY.public_key()));
+                body.push(OP_CHECKPQSIGVERIFY);
+            }
+            body.extend(push(&KEY.public_key()));
+            body.push(OP_CHECKPQSIG);
+            let body = Code(body);
+
+            let mut coin = pq_coin(COIN);
+            coin.lock.commitment = *output::PqOutput::committing_to(PARAMETERS, &body)
+                .unwrap()
+                .commitment();
+            let outpoint = OutPoint {
+                hash: Hash([9; 32]),
+                index,
+            };
+            coins.insert(outpoint, Utxo::new_pq(coin, Height(1), false));
+            let mut signature = vec![0; PARAMETERS.signature_bytes()];
+            signature.push(u8::try_from(HashType::ALL.bits()).unwrap());
+            let mut script = push(&signature).repeat(checks);
+            script.extend(push(&body.0));
+            PqInput {
+                outpoint,
+                sequence: 0,
+                unlock_script: Script::new(&script),
+            }
+        })
+        .collect();
+
+    let spent = COIN * u64::try_from(redeem_sigops.len() + pq_checks.len()).unwrap();
+    let fee = i64::try_from(FEE).unwrap();
+    let transaction = Transaction::V7 {
+        network_upgrade: NetworkUpgrade::Nu8,
+        inputs,
+        outputs: vec![Output {
+            value: (spent - FEE).try_into().unwrap(),
+            lock_script: Script::new(&vec![OP_CHECKSIG; output_sigops]),
+        }],
+        lock_time: LockTime::unlocked(),
+        expiry_height: Height(100),
+        sapling_shielded_data: None,
+        orchard_shielded_data: None,
+        ironwood_shielded_data: None,
+        v7_fields: Box::new(V7Fields {
+            value_deltas: ValueDeltas {
+                transparent: fee.try_into().unwrap(),
+                fee: (-fee).try_into().unwrap(),
+                ..ValueDeltas::default()
+            },
+            coinbase: None,
+            pq_inputs,
+            pq_outputs: Vec::new(),
+        }),
+    };
+    (transaction, coins)
+}
+
+/// Verifies `transaction` for the mempool at the PQ activation height, resolving its coins
+/// from `coins` in the best chain.
+async fn verify_mempool(
+    transaction: &Transaction,
+    coins: HashMap<OutPoint, Utxo>,
+) -> Result<Response, TransactionError> {
+    let state = service_fn(move |request| {
+        let response = match request {
+            zakura_state::Request::UnspentBestChainUtxo(outpoint) => {
+                zakura_state::Response::UnspentBestChainUtxo(coins.get(&outpoint).cloned())
+            }
+            zakura_state::Request::CheckBestChainTipNullifiersAndAnchors(_) => {
+                zakura_state::Response::ValidBestChainTipNullifiersAndAnchors
+            }
+            request => panic!("unexpected state request: {request:?}"),
+        };
+        async move { Ok::<_, BoxError>(response) }
+    });
+    Verifier::new_for_tests(&network(Some(ACTIVATION)), state)
+        .oneshot(Request::Mempool {
+            transaction: transaction.clone().into(),
+            height: ACTIVATION,
+        })
+        .await
+}
+
+/// The mempool rejects a transaction whose legacy sigops and PQ checks together exceed
+/// `MAX_STANDARD_TX_SIGOPS` before it verifies any PQ signature.
+///
+/// 3,986 legacy sigops and one PQ input of 15 checks make 4,001. Each input is standard on its
+/// own, and the zero-filled PQ signatures fail verification, so a verifier that checked
+/// the signatures first would return a script error.
+#[tokio::test]
+async fn the_mempool_rejects_a_pq_sigop_total_above_the_limit_before_verifying_it() {
+    let _init_guard = zakura_test::init();
+    let (transaction, coins) = sigop_mix(&[], 3_986, &[15]);
+    assert_eq!(
+        verify_mempool(&transaction, coins).await,
+        Err(TransactionError::NonStandardSigops { sigops: 4_001 }),
+    );
+}
+
+/// The mempool's sigop total before script verification counts legacy, P2SH and PQ signature
+/// operations once each, and agrees with the total its storage checks on the verified
+/// transaction.
+#[test]
+fn the_mempool_sigop_total_counts_legacy_p2sh_and_pq_checks_once() {
+    use zakura_script::Sigops as _;
+
+    let total = |redeem_sigops: &[u8], pq_checks: &[usize]| {
+        // One legacy sigop in the output.
+        let (transaction, coins) = sigop_mix(redeem_sigops, 1, pq_checks);
+        let coin = |outpoint: &OutPoint| coins[outpoint].output.clone();
+        let spent: Vec<_> = transaction
+            .inputs()
+            .iter()
+            .map(|input| coin(&input.outpoint().unwrap()))
+            .collect();
+        let spent_pq: Vec<_> = transaction
+            .pq_inputs()
+            .iter()
+            .map(|input| coins[&input.outpoint].pq_output().unwrap())
+            .collect();
+        let gate = check::mempool_standard_sigops(&transaction, &spent, &spent_pq);
+        // The total the mempool's storage checks: `VerifiedUnminedTx::block_sigop_count`.
+        let cached = CachedFfiTransaction::new_for_network(
+            Arc::new(transaction.clone()),
+            Arc::new(spent),
+            Arc::new(spent_pq),
+            &network(Some(ACTIVATION)),
+            ACTIVATION,
+        )
+        .unwrap();
+        (
+            gate,
+            transaction.sigops().saturating_add(cached.p2sh_sigops()),
+        )
+    };
+
+    // 264 redeem scripts of 15 sigops and one of 10 make 3,970 P2SH sigops.
+    let mut redeem_sigops = vec![15u8; 264];
+    redeem_sigops.push(10);
+
+    // 1 + 3,970 + 29 = 4,000.
+    assert_eq!(total(&redeem_sigops, &[15, 14]), (Ok(()), 4_000));
+
+    // One more PQ check: 4,001.
+    assert_eq!(
+        total(&redeem_sigops, &[15, 15]),
+        (Err(TransactionError::NonStandardSigops { sigops: 4_001 }), 4_001),
+    );
+
+    // One more P2SH sigop instead: 4,001.
+    *redeem_sigops.last_mut().unwrap() = 11;
+    assert_eq!(
+        total(&redeem_sigops, &[15, 14]),
+        (Err(TransactionError::NonStandardSigops { sigops: 4_001 }), 4_001),
+    );
+}
+
+/// A block response and a mempool response for the same transaction report the same sigop
+/// total: one legacy sigop in its P2PKH output, no P2SH sigops, and one check for each of its
+/// two single-key PQ inputs.
+#[tokio::test]
+async fn block_and_mempool_responses_report_the_same_sigop_total() {
+    let _init_guard = zakura_test::init();
+    let spend = BuiltSpend::build();
+
+    let block = spend.verify(&spend.transaction).await.unwrap();
+    let mempool = verify_mempool(&spend.transaction, spend.coins())
+        .await
+        .unwrap();
+    let Response::Mempool { transaction, .. } = &mempool else {
+        panic!("mempool requests get mempool responses")
+    };
+    assert_eq!(
+        (transaction.legacy_sigop_count, transaction.p2sh_sigop_count),
+        (1, 2)
+    );
+    assert_eq!((block.sigops(), mempool.sigops()), (3, 3));
+}

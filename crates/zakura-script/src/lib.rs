@@ -329,30 +329,21 @@ impl<T: Deref<Target = zakura_chain::transaction::Transaction>> CachedFfiTransac
         &self.sighasher
     }
 
-    /// Returns the total number of P2SH sigops across all inputs of this transaction.
+    /// Returns the signature operations of this transaction's inputs: the sigops of the P2SH
+    /// redeem scripts its legacy inputs reveal, plus the signature checks of its post-quantum
+    /// (PQ) inputs.
     ///
-    /// Mirrors zcashd's [`GetP2SHSigOpCount()`].
-    ///
-    /// For each P2SH input (where the spent `scriptPubKey` is P2SH), the redeem script (the last
-    /// data push in the `scriptSig`) is parsed in "accurate" mode and its sigops are counted.
-    /// Coinbase inputs contribute zero.
+    /// The P2SH part mirrors zcashd's [`GetP2SHSigOpCount()`], see [`p2sh_sigop_count`]. The
+    /// PQ part is [`pq_sigop_count`]. The legacy sigops of the transaction's scripts, see
+    /// [`Sigops`], are not included.
     ///
     /// This must be included in the block-wide `MAX_BLOCK_SIGOPS` total to match zcashd's consensus
     /// behavior.
     ///
     /// [`GetP2SHSigOpCount()`]: https://github.com/zcash/zcash/blob/v6.11.0/src/main.cpp#L840-L852
-    ///
-    /// The count also includes the signature checks of the transaction's post-quantum (PQ)
-    /// inputs, see [`pq_input_sigop_count`].
     pub fn p2sh_sigops(&self) -> u32 {
-        let pq_sigops: u32 = self
-            .transaction
-            .pq_inputs()
-            .iter()
-            .zip(self.pq_previous_outputs.iter())
-            .map(|(input, output)| pq_input_sigop_count(input, output))
-            .sum();
-        p2sh_sigop_count(&self.transaction, &self.all_previous_outputs).saturating_add(pq_sigops)
+        p2sh_sigop_count(&self.transaction, &self.all_previous_outputs)
+            .saturating_add(pq_sigop_count(&self.transaction, &self.pq_previous_outputs))
     }
 
     /// Verify if the script in the input at `input_index` of a transaction correctly spends the
@@ -478,6 +469,22 @@ pub fn pq_input_sigop_count(input: &transparent::PqInput, output: &transparent::
     )
     .authenticate_spend(input.unlock_script.as_raw_bytes())
     .map_or(0, |spend| spend.sig_op_count())
+}
+
+/// Returns the signature checks of all of `tx`'s post-quantum (PQ) inputs, see
+/// [`pq_input_sigop_count`].
+///
+/// `spent_pq_outputs` must hold the PQ coin each PQ input spends, in PQ input order. A PQ
+/// input without one counts nothing here, and verification rejects its transaction.
+pub fn pq_sigop_count(
+    tx: &zakura_chain::transaction::Transaction,
+    spent_pq_outputs: &[transparent::PqOutput],
+) -> u32 {
+    tx.pq_inputs()
+        .iter()
+        .zip(spent_pq_outputs)
+        .map(|(input, output)| pq_input_sigop_count(input, output))
+        .fold(0, u32::saturating_add)
 }
 
 /// Trait for counting the number of transparent signature operations in the transparent inputs and

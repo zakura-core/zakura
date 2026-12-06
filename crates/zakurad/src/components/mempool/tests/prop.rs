@@ -373,8 +373,6 @@ fn is_scored_but_never_bans(error: &TransactionError) -> bool {
             | MissingConsensusBranchId
             | DisabledAddToSproutPool
             | V7PqNotActive
-            | PqOutputPairUndefined { .. }
-            | PqSpentCoinPairUndefined { .. }
             | LockedUntilAfterBlockHeight(_)
             | LockedUntilAfterBlockTime(_)
             | ImmatureTransparentCoinbaseSpend { .. }

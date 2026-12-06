@@ -739,11 +739,14 @@ impl TransactionError {
             | LockedUntilAfterBlockTime(_)
             // No honest wallet spends a coin with an input of the other kind.
             | LegacyInputSpendsPqCoin { .. }
-            | PqInputSpendsLegacyCoin { .. }
-            // The pair rule depends on the height, so the mempool starts a cooldown for
-            // these instead of a ban.
-            | PqOutputPairUndefined { .. }
-            | PqSpentCoinPairUndefined { .. } => 100,
+            | PqInputSpendsLegacyCoin { .. } => 100,
+
+            // Whether a PQ pair is defined depends on the height, and a later network
+            // upgrade can define a pair that this node does not know. A transaction
+            // version that the upgrade at the height does not support scores nothing,
+            // and neither did these pairs when they failed to decode. The block is still
+            // invalid by a named rule.
+            PqOutputPairUndefined { .. } | PqSpentCoinPairUndefined { .. } => 0,
 
             // NU6.2 mempool transactions are invalid under NU6.3 rules, but
             // honest peers can relay them briefly while their chain tips converge.

@@ -397,10 +397,6 @@ fn peer_action(error: &TransactionError) -> PeerAction {
         // A peer one block ahead can relay a valid spend across activation.
         V7PqNotActive => Cooldown,
 
-        // Whether a PQ pair is defined depends on the block height, so a peer one block
-        // ahead can relay a valid transaction across the activation of a pair.
-        PqOutputPairUndefined { .. } | PqSpentCoinPairUndefined { .. } => Cooldown,
-
         // Spends that repeat inside one transaction, and an expiry height above
         // the maximum. Spends that conflict with the chain or the mempool fail
         // with other errors. zcashd scores these failures 100.
@@ -463,6 +459,11 @@ fn peer_action(error: &TransactionError) -> PeerAction {
         WrongConsensusBranchId | UnsupportedByNetworkUpgrade(..) | ExpiredTransaction { .. } => {
             Ignore
         }
+
+        // Whether a PQ pair is defined depends on the next block's height, and a later
+        // network upgrade can define a pair that this node does not know. A transaction
+        // with such a pair failed to decode before the rule existed, with no penalty.
+        PqOutputPairUndefined { .. } | PqSpentCoinPairUndefined { .. } => Ignore,
 
         // Honest peers relay these transactions near the tip. zcashd does not
         // score non-final transactions. A branch ID that this node does not

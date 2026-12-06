@@ -717,7 +717,8 @@ fn invalid_by(rule: &str) -> zakura_header_chain::BodyVerificationClass {
 
 /// A block whose v7 coinbase pays a post-quantum (PQ) output with a pair that no rules
 /// define decodes and re-encodes to the same bytes, and the block verifier rejects it by
-/// the pair rule at its height. The pair rule covers coinbase transactions.
+/// the pair rule at its height, with no misbehavior score. The pair rule covers coinbase
+/// transactions.
 #[tokio::test]
 async fn a_coinbase_pq_output_with_an_undefined_pair_makes_the_block_invalid_by_rule() {
     let _init_guard = zakura_test::init();
@@ -763,6 +764,9 @@ async fn a_coinbase_pq_output_with_an_undefined_pair_makes_the_block_invalid_by_
             error.body_verification_class(),
             invalid_by("transaction.pq_output_pair_undefined")
         );
+        // A later network upgrade can define the pair, so the peer that sent the block
+        // gets no misbehavior score.
+        assert_eq!(error.misbehavior_score(), 0);
     }
 }
 
@@ -938,7 +942,8 @@ async fn a_block_asks_its_parent_only_for_coins_it_does_not_create() {
 }
 
 /// A parent PQ coin whose pair no rules define reaches the block verifier with its raw
-/// pair, and a block that spends it is invalid by the pair rule at its height.
+/// pair, and a block that spends it is invalid by the pair rule at its height, with no
+/// misbehavior score.
 #[tokio::test]
 async fn a_block_spending_a_pq_coin_with_an_undefined_pair_is_invalid_by_rule() {
     let _init_guard = zakura_test::init();
@@ -972,4 +977,5 @@ async fn a_block_spending_a_pq_coin_with_an_undefined_pair_is_invalid_by_rule() 
         error.body_verification_class(),
         invalid_by("transaction.pq_spent_coin_pair_undefined")
     );
+    assert_eq!(error.misbehavior_score(), 0);
 }

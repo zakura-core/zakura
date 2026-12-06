@@ -4222,3 +4222,65 @@ fn a_body_that_passed_once_draws_no_charge_on_a_new_tip() {
         Some(NetworkUpgrade::Nu6),
     ));
 }
+
+/// An honest peer can relay a PQ spend that this node refuses by relay policy, or one that is
+/// valid in the next block on the peer's chain while this node is a block behind. None of
+/// these failures bans the peer. Decision N-D7 on consensus-invalid PQ input scripts is open,
+/// so this pins the penalty that each such failure draws today. zakura-consensus's PQ tests
+/// pin which error each case returns.
+#[test]
+fn pq_spend_failures_an_honest_peer_can_cause_never_ban() {
+    use zakura_chain::parameters::NetworkUpgrade::{Nu7, Nu8};
+    use zakura_consensus::error::TransactionError::*;
+
+    use crate::components::mempool::{failure_bans, failure_cools_down};
+
+    // Relay policy refuses a consensus-valid PQ spend: an input over the standard size or
+    // over 15 signature checks, or a transaction over the standard sigop total. A PQ input
+    // that spends an unmined PQ coin is not found.
+    for error in [
+        NonStandardInputs,
+        NonStandardSigops { sigops: 4_001 },
+        TransparentInputNotFound,
+    ] {
+        assert!(!failure_bans(&error, 7), "{error:?}");
+        assert!(
+            !failure_cools_down(&error, 7, Some(Nu8), Nu8, None),
+            "{error:?}"
+        );
+    }
+
+    // NU8 and PQ entries activate together after NU7. A node one block behind verifies the
+    // spend under NU7, and the spend declares NU8.
+    assert!(!failure_bans(&WrongConsensusBranchId, 7));
+    assert!(!failure_cools_down(
+        &WrongConsensusBranchId,
+        7,
+        Some(Nu8),
+        Nu7,
+        None
+    ));
+
+    // PQ entries activate after NU8, which only Regtest can configure. The spend fails as
+    // not yet active, which starts a cooldown but never bans.
+    assert!(!failure_bans(&V7PqNotActive, 7));
+    assert!(failure_cools_down(&V7PqNotActive, 7, Some(Nu8), Nu8, None));
+}
+
+/// The mempool folds a PQ input script that fails consensus authentication, such as a body
+/// that does not match the coin's commitment, into `NonStandardInputs`, which never bans. A
+/// PQ input that authenticates and then fails verification returns a script error, which bans
+/// the peer that relayed a v7 transaction. Decision N-D7 decides whether the first group bans
+/// too; this pins both groups until then.
+#[test]
+fn pq_authentication_failures_draw_no_ban_and_pq_script_failures_do() {
+    use zakura_consensus::error::TransactionError;
+
+    use crate::components::mempool::failure_bans;
+
+    assert!(!failure_bans(&TransactionError::NonStandardInputs, 7));
+    let script_failure = TransactionError::Script(zakura_script::Error::Pq(
+        "PQ input failed: spending script failed".to_string(),
+    ));
+    assert!(failure_bans(&script_failure, 7));
+}

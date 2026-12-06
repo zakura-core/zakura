@@ -1298,6 +1298,17 @@ async fn verify_mempool(
     transaction: &Transaction,
     coins: HashMap<OutPoint, Utxo>,
 ) -> Result<Response, TransactionError> {
+    verify_mempool_at(transaction, coins, &network(Some(ACTIVATION)), ACTIVATION).await
+}
+
+/// Verifies `transaction` for the mempool on `network`, for the block at `height`, resolving
+/// its coins from `coins` in the best chain.
+async fn verify_mempool_at(
+    transaction: &Transaction,
+    coins: HashMap<OutPoint, Utxo>,
+    network: &Network,
+    height: Height,
+) -> Result<Response, TransactionError> {
     let state = service_fn(move |request| {
         let response = match request {
             zakura_state::Request::UnspentBestChainUtxo(outpoint) => {
@@ -1310,10 +1321,10 @@ async fn verify_mempool(
         };
         async move { Ok::<_, BoxError>(response) }
     });
-    Verifier::new_for_tests(&network(Some(ACTIVATION)), state)
+    Verifier::new_for_tests(network, state)
         .oneshot(Request::Mempool {
             transaction: transaction.clone().into(),
-            height: ACTIVATION,
+            height,
         })
         .await
 }
@@ -1412,4 +1423,233 @@ async fn block_and_mempool_responses_report_the_same_sigop_total() {
         (1, 2)
     );
     assert_eq!((block.sigops(), mempool.sigops()), (3, 3));
+}
+
+// Peer penalties for PQ spends that fail in the mempool. The node decides the penalty from the
+// error (`zakurad`'s `peer_action`), and decision N-D7 on consensus-invalid PQ input scripts is
+// open. These tests pin which error an honest relay and an invalid script produce today, so a
+// later penalty change shows every case it moves. `zakurad`'s mempool tests pin the penalty for
+// each error.
+
+/// A v7 transaction that spends the PQ coin at `PQ_OUTPOINT`, which commits to `body`, into one
+/// P2PKH output, with the coin it spends. Its PQ input pushes `signatures` copies of one valid
+/// signature before the body. The 50,000-zatoshi fee is above the ZIP 317 conventional fee of a
+/// single-signer spend.
+fn relayed_pq_spend(body: &Code, signatures: usize) -> (Transaction, HashMap<OutPoint, Utxo>) {
+    let mut coin = pq_coin(100_000);
+    coin.lock.commitment = *output::PqOutput::committing_to(PARAMETERS, body)
+        .unwrap()
+        .commitment();
+    let mut p2pkh = vec![0x76, 0xa9, 0x14];
+    p2pkh.extend([0; 20]);
+    p2pkh.extend([0x88, 0xac]);
+    let transaction = Transaction::V7 {
+        network_upgrade: NetworkUpgrade::Nu8,
+        inputs: Vec::new(),
+        outputs: vec![Output {
+            value: 50_000u64.try_into().unwrap(),
+            lock_script: Script::new(&p2pkh),
+        }],
+        lock_time: LockTime::unlocked(),
+        expiry_height: Height(100),
+        sapling_shielded_data: None,
+        orchard_shielded_data: None,
+        ironwood_shielded_data: None,
+        v7_fields: Box::new(V7Fields {
+            value_deltas: ValueDeltas {
+                transparent: 50_000.try_into().unwrap(),
+                fee: (-50_000).try_into().unwrap(),
+                ..ValueDeltas::default()
+            },
+            coinbase: None,
+            pq_inputs: vec![PqInput {
+                outpoint: PQ_OUTPOINT,
+                sequence: 0,
+                unlock_script: Script::new(&[]),
+            }],
+            pq_outputs: Vec::new(),
+        }),
+    };
+    let digest = transaction
+        .v7_pq_input_sighash(&[], std::slice::from_ref(&coin), HashType::ALL, 0)
+        .unwrap();
+    let mut signature = KEY.sign(&digest.0, context()).unwrap();
+    signature.push(u8::try_from(HashType::ALL.bits()).unwrap());
+    let mut script = push(&signature).repeat(signatures);
+    script.extend(push(&body.0));
+    (
+        with_pq_script(&transaction, script),
+        HashMap::from([(PQ_OUTPOINT, Utxo::new_pq(coin, Height(1), false))]),
+    )
+}
+
+/// `transaction` with `script` as its first PQ input's script. The PQ signature digest does
+/// not cover input scripts, so a signature stays valid.
+fn with_pq_script(transaction: &Transaction, script: Vec<u8>) -> Transaction {
+    let mut transaction = transaction.clone();
+    let Transaction::V7 { v7_fields, .. } = &mut transaction else {
+        unreachable!("the fixtures are v7")
+    };
+    v7_fields.pq_inputs[0].unlock_script = Script::new(&script);
+    transaction
+}
+
+/// Whether `result` is a failure of the PQ script verifier, which a block also returns.
+fn is_pq_script_failure(result: &Result<Response, TransactionError>) -> bool {
+    matches!(
+        result,
+        Err(TransactionError::Script(zakura_script::Error::Pq(_)))
+    )
+}
+
+/// Pins what the mempool returns for a consensus-invalid PQ input script, before decision N-D7.
+///
+/// The standardness gate calls `authenticate_spend`, and folds each of its failures into
+/// `NonStandardInputs`: a body that does not hash to the coin's commitment, a non-push opcode,
+/// a non-minimal push, more than 1,000 pushes, a truncated push and an empty script. Blocks
+/// reject the same transactions with a PQ script error. An oversized argument passes
+/// `authenticate_spend` and fails verification, so the mempool already returns the script
+/// error for it.
+#[tokio::test]
+async fn the_mempool_folds_pq_authentication_failures_into_non_standard_inputs() {
+    let _init_guard = zakura_test::init();
+    let body = single_signer();
+    let (valid, coins) = relayed_pq_spend(&body, 1);
+    let valid_script = valid.pq_inputs()[0].unlock_script.as_raw_bytes().to_vec();
+    let signature_push = valid_script[..valid_script.len() - push(&body.0).len()].to_vec();
+    let block = |transaction: Transaction| {
+        let coins = coins.clone();
+        async move {
+            verify_transaction(
+                &transaction,
+                coins,
+                &network(Some(ACTIVATION)),
+                ACTIVATION,
+                DateTime::<Utc>::MAX_UTC,
+            )
+            .await
+        }
+    };
+
+    // The positive control: the valid spend enters the mempool and a block.
+    assert!(matches!(
+        verify_mempool(&valid, coins.clone()).await,
+        Ok(Response::Mempool { .. })
+    ));
+    assert!(block(valid.clone()).await.is_ok());
+
+    let mut other_body = body.0.clone();
+    *other_body.last_mut().unwrap() ^= 1;
+    let mut thousand_pushes = vec![0x00; 1_000];
+    thousand_pushes.extend(&valid_script);
+    let mut non_minimal = vec![0x01, 0x05];
+    non_minimal.extend(&valid_script);
+    let mut non_push = signature_push.clone();
+    non_push.push(0x76);
+    non_push.extend(push(&body.0));
+    let folded = [
+        ("a body other than the committed one", {
+            let mut script = signature_push.clone();
+            script.extend(push(&other_body));
+            script
+        }),
+        ("a non-push opcode", non_push),
+        ("a non-minimal push", non_minimal),
+        ("more than 1,000 pushes", thousand_pushes),
+        ("a truncated push", vec![0x4d, 0x01]),
+        ("an empty script", Vec::new()),
+    ];
+    for (case, script) in folded {
+        let transaction = with_pq_script(&valid, script);
+        assert_eq!(
+            verify_mempool(&transaction, coins.clone()).await,
+            Err(TransactionError::NonStandardInputs),
+            "{case}"
+        );
+        let result = block(transaction).await;
+        assert!(is_pq_script_failure(&result), "{case}: {result:?}");
+    }
+
+    // An argument above the push limit authenticates, then fails verification.
+    let mut oversized = push(&vec![0; zcash_script::pq::MAX_ARGUMENT_BYTES + 1]);
+    oversized.extend(&valid_script);
+    let transaction = with_pq_script(&valid, oversized);
+    let result = verify_mempool(&transaction, coins.clone()).await;
+    assert!(is_pq_script_failure(&result), "{result:?}");
+    let result = block(transaction).await;
+    assert!(is_pq_script_failure(&result), "{result:?}");
+}
+
+/// A policy-only rejection: a PQ spend that runs 16 signature checks is valid in a block, and
+/// the mempool refuses it as `NonStandardInputs` before it verifies any signature.
+#[tokio::test]
+async fn the_mempool_refuses_a_valid_pq_spend_above_the_check_limit_as_non_standard() {
+    use zcash_script::pq::{OP_CHECKPQSIG, OP_CHECKPQSIGVERIFY};
+
+    let _init_guard = zakura_test::init();
+    let mut body = Vec::new();
+    for _ in 1..16 {
+        body.extend(push(&KEY.public_key()));
+        body.push(OP_CHECKPQSIGVERIFY);
+    }
+    body.extend(push(&KEY.public_key()));
+    body.push(OP_CHECKPQSIG);
+    let (transaction, coins) = relayed_pq_spend(&Code(body), 16);
+
+    assert_eq!(
+        verify_mempool(&transaction, coins.clone()).await,
+        Err(TransactionError::NonStandardInputs),
+    );
+    verify_transaction(
+        &transaction,
+        coins,
+        &network(Some(ACTIVATION)),
+        ACTIVATION,
+        DateTime::<Utc>::MAX_UTC,
+    )
+    .await
+    .expect("a block accepts sixteen valid signature checks");
+}
+
+/// A peer whose tip is one block ahead relays a valid PQ spend that is valid in the next
+/// block on its chain. This node verifies it for the block before activation. Neither failure
+/// is a script failure.
+///
+/// - NU8 and PQ entries activate together after NU7, as on a public network: this node
+///   verifies the spend under NU7, and the spend declares NU8's branch ID.
+/// - PQ entries activate after NU8, which only Regtest can configure: the spend fails as
+///   `V7PqNotActive`.
+#[tokio::test]
+async fn a_valid_pq_spend_one_block_before_activation_fails_without_a_script_error() {
+    let _init_guard = zakura_test::init();
+    let (transaction, coins) = relayed_pq_spend(&single_signer(), 1);
+    let together = Network::new_regtest(RegtestParameters {
+        pq_activation_height: Some(ACTIVATION),
+        activation_heights: ConfiguredActivationHeights {
+            nu5: Some(1),
+            nu6: Some(1),
+            nu6_1: Some(1),
+            nu6_2: Some(1),
+            nu6_3: Some(1),
+            nu7: Some(1),
+            nu8: Some(ACTIVATION.0),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let before = Height(ACTIVATION.0 - 1);
+
+    for (network, expected) in [
+        (together, TransactionError::WrongConsensusBranchId),
+        (network(Some(ACTIVATION)), TransactionError::V7PqNotActive),
+    ] {
+        assert_eq!(
+            verify_mempool_at(&transaction, coins.clone(), &network, before).await,
+            Err(expected),
+        );
+        assert!(matches!(
+            verify_mempool_at(&transaction, coins.clone(), &network, ACTIVATION).await,
+            Ok(Response::Mempool { .. })
+        ));
+    }
 }

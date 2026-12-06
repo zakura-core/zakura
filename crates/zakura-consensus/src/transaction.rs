@@ -271,8 +271,8 @@ pub enum Response {
         /// <https://zips.z.cash/protocol/protocol.pdf#transactions>
         miner_fee: Option<Amount<NonNegative>>,
 
-        /// The number of legacy signature operations in this transaction's
-        /// transparent inputs and outputs.
+        /// The signature operations this transaction adds to the block-wide
+        /// `MAX_BLOCK_SIGOPS` total, see [`Response::sigops`].
         sigops: u32,
     },
 
@@ -438,12 +438,13 @@ impl Response {
         }
     }
 
-    /// The number of legacy transparent signature operations in this transaction's
-    /// inputs and outputs.
+    /// The signature operations this transaction adds to the block-wide `MAX_BLOCK_SIGOPS`
+    /// total: the legacy sigops of its scripts, the sigops of the P2SH redeem scripts its
+    /// legacy inputs reveal, and the signature checks of its post-quantum (PQ) inputs.
     pub fn sigops(&self) -> u32 {
         match self {
             Response::Block { sigops, .. } => *sigops,
-            Response::Mempool { transaction, .. } => transaction.legacy_sigop_count,
+            Response::Mempool { transaction, .. } => transaction.block_sigop_count(),
         }
     }
 
@@ -654,11 +655,14 @@ where
                 Self::check_maturity_height(&network, &req, &spent_utxos)?;
 
                 // Reject non-standard input scripts (oversized or non-push-only
-                // scriptSigs, and high-sigop P2SH redeem scripts) and transactions
-                // above the standard sigop total *before* doing expensive script
-                // verification, to avoid DoS attacks on the script interpreter.
+                // scriptSigs, high-sigop P2SH redeem scripts, and non-standard PQ
+                // inputs) and transactions above the standard sigop total, which
+                // counts legacy, P2SH and PQ signature operations once each, *before*
+                // doing expensive script verification, to avoid DoS attacks on the
+                // script interpreter.
                 check::mempool_standard_input_scripts(tx.as_ref(), &spent_outputs)?;
                 check::mempool_standard_pq_inputs(tx.as_ref(), &spent_pq_outputs)?;
+                check::mempool_standard_sigops(tx.as_ref(), &spent_outputs, &spent_pq_outputs)?;
             }
 
             let mempool_transaction = req.mempool_transaction();

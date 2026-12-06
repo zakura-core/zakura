@@ -2287,16 +2287,18 @@ impl DerefMut for Chain {
 }
 
 /// Returns the net balance change and the total received funds of `transfers`.
+///
+/// The received total saturates at `u64::MAX`, as the finalized index does.
 fn sum_balance_changes<'a>(
     transfers: impl IntoIterator<Item = (Height, &'a AddressBlockTransfers)>,
 ) -> (Amount<NegativeAllowed>, u64) {
     let (balance, received) =
         transfers
             .into_iter()
-            .fold((0i128, 0), |(balance, received), (_, transfers)| {
+            .fold((0i128, 0u64), |(balance, received), (_, transfers)| {
                 (
                     balance + i128::from(transfers.balance().zatoshis()),
-                    received + transfers.received(),
+                    received.saturating_add(transfers.received()),
                 )
             });
 

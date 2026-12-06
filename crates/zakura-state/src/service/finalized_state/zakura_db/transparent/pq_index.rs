@@ -330,7 +330,9 @@ impl DiskWriteBatch {
         // before the spends below delete, so a coin created and spent in this block ends up
         // deleted.
         for (output_location, utxo) in new_outputs_by_out_loc {
-            let Some(key) = utxo.pq_lock.as_deref() else { continue };
+            let Some(key) = utxo.pq_lock.as_deref() else {
+                continue;
+            };
             let key_location = key_location(key);
 
             self.zs_insert(
@@ -347,7 +349,9 @@ impl DiskWriteBatch {
 
         // Unlink each key from its spent outputs.
         for (output_location, utxo) in spent_utxos_by_out_loc {
-            let Some(key) = utxo.pq_lock.as_deref() else { continue };
+            let Some(key) = utxo.pq_lock.as_deref() else {
+                continue;
+            };
 
             self.zs_delete(
                 &utxo_loc_by_transparent_addr_loc,

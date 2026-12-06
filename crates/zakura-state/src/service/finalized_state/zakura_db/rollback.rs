@@ -922,8 +922,12 @@ fn reverse_transparent_block(
                 add_address_balance(db, address_balances, &address, spent_utxo.output.value())?;
             }
 
-            if let Some(key) = spent_utxo.pq_lock.filter(|_| !skip_transparent_indexes) {
-                let key_balance = cached_pq_key_balance(db, pq_key_balances, &key)?;
+            if let Some(key) = spent_utxo
+                .pq_lock
+                .as_deref()
+                .filter(|_| !skip_transparent_indexes)
+            {
+                let key_balance = cached_pq_key_balance(db, pq_key_balances, key)?;
                 let key_location = key_balance.address_location();
                 *key_balance.balance_mut() = (key_balance.balance() + spent_utxo.output.value())?;
 

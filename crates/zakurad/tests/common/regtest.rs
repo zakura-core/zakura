@@ -684,10 +684,10 @@ impl MiningRpcMethods for RpcRequestClient {
     }
 }
 
-/// Funds a post-quantum (PQ) output through RPC admission once PQ outputs are active,
+/// Funds a post-quantum (PQ) output through RPC admission once NU8 activates PQ outputs,
 /// spends it with a single-key PQ input, and mines both, on a node running the
-/// `implementation` pool. Before activation, and for an input of the wrong kind, the pool
-/// refuses the transaction.
+/// `implementation` pool. Before NU8, and for an input of the wrong kind, the pool refuses
+/// the transaction.
 // The node's log is printed, so a failure here can be read from the test output.
 #[allow(clippy::print_stdout)]
 pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()> {
@@ -758,12 +758,10 @@ pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()
 
     let _guard = zakura_test::init();
     let maturity = transparent::MIN_TRANSPARENT_COINBASE_MATURITY;
-    // PQ inputs and outputs activate a few blocks after the first coinbase output matures,
-    // so the pool can refuse them first. NU8, which v7 transactions need, activates just before.
-    let activation = Height(maturity + 4);
-    let nu8 = Height(activation.0 - 1);
+    // NU8, which activates v7 transactions and the PQ inputs and outputs they carry, activates
+    // a few blocks after the first coinbase output matures, so the pool can refuse them first.
+    let nu8 = Height(maturity + 4);
     let net = Network::new_regtest(RegtestParameters {
-        pq_activation_height: Some(activation),
         activation_heights: ConfiguredActivationHeights {
             nu5: Some(1),
             nu8: Some(nu8.0),
@@ -844,17 +842,16 @@ pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()
         fee,
     )?;
 
-    // The next block is NU8's first block and the last block before PQ activation, so it
-    // accepts v7 transactions but not PQ outputs, and the pool refuses the funding.
-    while client.mine_proposed_block(&net).await?.coinbase_height() < Some(Height(activation.0 - 2))
-    {
-    }
+    // The next block is the last block before NU8, so the pool refuses the v7 funding with
+    // its PQ output.
+    while client.mine_proposed_block(&net).await?.coinbase_height() < Some(Height(nu8.0 - 2)) {}
     let refusal = client
         .send_raw_transaction(&funding)
         .await
-        .expect_err("PQ outputs are refused before activation");
-    let not_active = zakura_consensus::error::TransactionError::V7PqNotActive.to_string();
-    assert!(refusal.to_string().contains(&not_active), "{refusal}");
+        .expect_err("v7 transactions and PQ outputs are refused before NU8");
+    let wrong_branch =
+        zakura_consensus::error::TransactionError::WrongConsensusBranchId.to_string();
+    assert!(refusal.to_string().contains(&wrong_branch), "{refusal}");
     client.mine_proposed_block(&net).await?;
     client.send_raw_transaction(&funding).await?;
     let block = client.mine_proposed_block(&net).await?;

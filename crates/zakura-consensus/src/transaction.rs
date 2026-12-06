@@ -606,11 +606,7 @@ where
             check::spend_conflicts(&tx)?;
 
             let nu = req.upgrade(&network);
-            zip248::check_bundles_and_deltas(
-                &tx,
-                nu,
-                zakura_script::pq_active(&network, req.height()),
-            )?;
+            zip248::check_bundles_and_deltas(&tx, nu)?;
 
             tracing::trace!(?tx_id, "passed quick checks");
 

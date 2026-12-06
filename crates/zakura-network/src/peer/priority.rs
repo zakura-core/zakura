@@ -63,17 +63,21 @@ pub fn address_is_valid_for_inbound_listeners(
 ) -> Result<(), &'static str> {
     // TODO: make private IP addresses an error unless a debug config is set (#3117)
 
+    let network = network.into();
+
     // A port does not identify the network; message framing checks network magic.
     if network
-        .into()
+        .as_ref()
         .is_some_and(|network| listener_addr.port() == network.default_port())
     {
         return Ok(());
     }
 
     // Reject ports used by potentially compatible nodes on other networks.
-    // Regtest returns early above, because its default port is 18344.
-    if listener_addr.port() == 18344 {
+    // Regtest returns early above, because its default port is 18344. Without a network,
+    // 18344 may be Regtest's own port, so only a known non-Regtest network rejects it.
+    // The address book checks each peer against its network before storing it.
+    if listener_addr.port() == 18344 && network.is_some() {
         return Err("invalid peer port: port is for Regtest, but this node is not on Regtest");
     } else if [8033, 18033, 16125, 26125].contains(&listener_addr.port()) {
         // These coins use the same network magic numbers as Zcash, so we have to reject them by port:

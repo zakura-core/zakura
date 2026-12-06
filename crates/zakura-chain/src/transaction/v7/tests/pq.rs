@@ -207,10 +207,12 @@ fn the_legacy_only_transaction_matches_the_common_vectors() {
 }
 
 mod with_pq {
+    use std::collections::HashMap;
 
     use proptest::{collection::vec, prelude::*};
 
     use crate::{
+        block,
         parameters::NetworkUpgrade,
         serialization::{SerializationError, ZcashSerialize},
         transaction::{v7::V7Fields, HashType, Transaction},
@@ -431,6 +433,86 @@ mod with_pq {
             transparent_envelope(OUTPOINT).encode(),
             "removing the PQ entries leaves the legacy-only encoding"
         );
+    }
+
+    #[test]
+    fn pq_outputs_follow_the_legacy_outputs_in_the_utxo_set() {
+        let _init_guard = zakura_test::init();
+
+        let tx = decode(&pq_envelope().encode()).expect("decodes");
+        let hash = tx.hash();
+        let height = block::Height(10);
+        let utxos = transparent::new_transaction_ordered_outputs(&tx, hash, 1, height);
+
+        assert_eq!(utxos.len(), 2);
+        let legacy = &utxos[&transparent::OutPoint { hash, index: 0 }].utxo;
+        assert!(!legacy.is_pq());
+        let pq = &utxos[&transparent::OutPoint { hash, index: 1 }].utxo;
+        assert_eq!(pq.pq_output(), Some(tx.pq_outputs()[0]));
+        assert_eq!(
+            pq.output.lock_script.as_raw_bytes(),
+            transparent::PQ_COIN_LEGACY_SCRIPT,
+            "a PQ coin looks unspendable to legacy code"
+        );
+        assert_eq!(
+            pq.output.address(&crate::parameters::Network::Mainnet),
+            None
+        );
+
+        let spent: Vec<_> = tx.spent_outpoints().collect();
+        assert_eq!(spent.len(), 2, "legacy and PQ inputs both spend coins");
+        assert_eq!(spent[1], tx.pq_inputs()[0].outpoint);
+    }
+
+    #[test]
+    fn created_utxo_numbers_pq_outputs_after_the_legacy_outputs() {
+        let _init_guard = zakura_test::init();
+
+        // One legacy output, so the PQ output has index 1 and index 2 is past the end.
+        let tx = decode(&pq_envelope().encode()).expect("decodes");
+        let height = block::Height(10);
+        let created = |index| transparent::created_utxo(&tx, index, height, 1);
+
+        assert_eq!(
+            created(0),
+            Some(transparent::OrderedUtxo::new(
+                tx.outputs()[0].clone(),
+                height,
+                1
+            ))
+        );
+        assert_eq!(
+            created(1),
+            Some(transparent::OrderedUtxo::new_pq(
+                tx.pq_outputs()[0],
+                height,
+                1
+            ))
+        );
+        assert_eq!(created(2), None);
+        assert_eq!(created(u32::MAX), None);
+    }
+
+    #[test]
+    fn the_value_balance_counts_pq_coins_in_the_transparent_pool() {
+        let _init_guard = zakura_test::init();
+
+        let tx = decode(&pq_envelope().encode()).expect("decodes");
+        let legacy_outpoint = tx.inputs()[0].outpoint().expect("prevout");
+        let pq_outpoint = tx.pq_inputs()[0].outpoint;
+        let utxos = HashMap::from([
+            (
+                legacy_outpoint,
+                transparent::Utxo::new(previous_output(6000, &[0x51]), block::Height(1), false),
+            ),
+            (
+                pq_outpoint,
+                transparent::Utxo::new_pq(spent_pq_coin(), block::Height(1), false),
+            ),
+        ]);
+        let balance = tx.value_balance(&utxos).expect("in range");
+        // 6000 + 7000 spent, 5000 + 4000 created.
+        assert_eq!(i64::from(balance.transparent_amount()), 4000);
     }
 
     #[test]

@@ -19,7 +19,7 @@ use crate::service::finalized_state::{
         block::MAX_ON_DISK_HEIGHT,
         transparent::{
             AddressBalanceLocation, AddressLocation, AddressTransaction, AddressUnspentOutput,
-            OutputLocation,
+            OutputLocation, StoredCoin,
         },
         FromDisk, IntoDisk, TransactionLocation,
     },
@@ -197,6 +197,27 @@ fn roundtrip_transparent_output() {
     let _init_guard = zakura_test::init();
 
     proptest!(|(val in any::<transparent::Output>())| assert_value_properties(val));
+}
+
+#[test]
+fn roundtrip_stored_coin() {
+    let _init_guard = zakura_test::init();
+
+    // A legacy coin keeps the encoding of a plain output, so existing entries still read.
+    proptest!(|(output in any::<transparent::Output>())| {
+        let coin = StoredCoin { output: output.clone(), pq_lock: None };
+        prop_assert_eq!(coin.as_bytes(), output.as_bytes());
+        assert_value_properties(coin);
+    });
+
+    // A PQ coin reads back with its lock and its legacy placeholder.
+    proptest!(|(output in any::<transparent::PqOutput>())| {
+        // The first transaction of a block is its coinbase.
+        let utxo = transparent::Utxo::new_pq(output, Height(1), true);
+        let read = StoredCoin::from_bytes(utxo.as_bytes());
+        let location = OutputLocation::from_usize(Height(1), 0, 0);
+        prop_assert_eq!(read.into_ordered_utxo(location).utxo, utxo);
+    });
 }
 
 #[test]

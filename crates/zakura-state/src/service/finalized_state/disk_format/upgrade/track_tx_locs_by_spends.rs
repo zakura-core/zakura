@@ -52,10 +52,9 @@ pub fn run(
 
                 if !should_index_at_height {
                     if let Some(spend) = tx
-                        .inputs()
-                        .iter()
+                        .spent_outpoints()
                         .filter(|_| !skip_transparent_indexes)
-                        .filter_map(|input| Some(input.outpoint()?.into()))
+                        .map(Spend::from)
                         .chain(tx.sprout_nullifiers().cloned().map(Spend::from))
                         .chain(tx.sapling_nullifiers().cloned().map(Spend::from))
                         .chain(tx.orchard_nullifiers().cloned().map(Spend::Orchard))
@@ -76,14 +75,10 @@ pub fn run(
                     };
                 }
 
-                for input in tx.inputs().iter().filter(|_| !skip_transparent_indexes) {
+                for spent_outpoint in tx.spent_outpoints().filter(|_| !skip_transparent_indexes) {
                     if !matches!(cancel_receiver.try_recv(), Err(TryRecvError::Empty)) {
                         return Err(CancelFormatChange);
                     }
-
-                    let spent_outpoint = input
-                        .outpoint()
-                        .expect("should filter out coinbase transactions");
 
                     let spent_output_location = zakura_db
                         .output_location(&spent_outpoint)

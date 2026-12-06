@@ -872,7 +872,7 @@ async fn a_block_asks_its_parent_only_for_coins_it_does_not_create() {
 #[tokio::test]
 async fn signed_single_key_v7_spend_passes_block_proposal_admission() {
     let _init_guard = zakura_test::init();
-    let network = mixed_network_with_pq(Some(MIXED_HEIGHT));
+    let network = mixed_network();
     let key = pq::bonsai::SigningKey::from_seed(
         pq::bonsai::KeyMode::Regular,
         &[3; pq::bonsai::SEED_BYTES],
@@ -1043,8 +1043,9 @@ fn pq_spend_block_at(network: &Network, height: Height) -> Block {
     block
 }
 
-/// Exercises `SemanticBlockVerifier` (`Request::CheckProposal`) across `h - 1`, `h`, `h + 1`,
-/// a devnet starting at NU8/PQ height 1, and a legacy-only v7 block across the PQ boundary.
+/// Exercises `SemanticBlockVerifier` (`Request::CheckProposal`) at the NU8 height `h` and
+/// `h + 1`, and a devnet starting at NU8 height 1. PQ entries activate with NU8, so the
+/// transaction verifier tests cover the rejection below `h`.
 ///
 /// Properties: N-T5, PP-81.
 #[tokio::test]
@@ -1062,38 +1063,12 @@ async fn block_proposal_pq_activation_boundaries_and_devnet_at_height_1() {
         ),
     ]);
 
-    // h - 1: PQ block rejected with V7PqNotActive, while legacy-only v7 block still passes.
-    let net_activates_at_3 = mixed_network_with_pq(Some(Height(3)));
-    let (pre_res, _) = check_proposal_with(
-        &net_activates_at_3,
-        pq_spend_block_at(&net_activates_at_3, Height(2)),
-        parent_coins.clone(),
-    )
-    .await;
-    assert!(
-        matches!(
-            pre_res,
-            Err(VerifyBlockError::Transaction(
-                TransactionError::V7PqNotActive
-            ))
-        ),
-        "h - 1 PQ block must fail with V7PqNotActive: {pre_res:?}"
-    );
-    let legacy_block = mixed_block(&net_activates_at_3, 6_000);
-    assert_eq!(
-        check_proposal(&net_activates_at_3, legacy_block.clone())
-            .await
-            .map_err(|e| e.to_string()),
-        Ok(legacy_block.hash()),
-        "v7 block without PQ entries must pass at h - 1"
-    );
-
     // h and h + 1: PQ block accepted through full SemanticBlockVerifier.
-    let net_activates_at_2 = mixed_network_with_pq(Some(Height(2)));
-    for height in [Height(2), Height(3)] {
-        let blk = pq_spend_block_at(&net_activates_at_2, height);
+    let network = mixed_network();
+    for height in [MIXED_HEIGHT, MIXED_HEIGHT.next().unwrap()] {
+        let blk = pq_spend_block_at(&network, height);
         let (res, _) =
-            check_proposal_with(&net_activates_at_2, blk.clone(), parent_coins.clone()).await;
+            check_proposal_with(&network, blk.clone(), parent_coins.clone()).await;
         assert_eq!(
             res.map_err(|e| e.to_string()),
             Ok(blk.hash()),
@@ -1101,7 +1076,7 @@ async fn block_proposal_pq_activation_boundaries_and_devnet_at_height_1() {
         );
     }
 
-    // Devnet starting at NU8/PQ activation height 1 accepts a PQ block at height 1.
+    // Devnet starting at NU8 height 1 accepts a PQ block at height 1.
     // Activating NU8 at height 1 implicitly activates NU6.1 at height 1 too, so follow
     // `local_genesis`: configure a zero-value P2SH lockbox disbursement and include that
     // zero-value output in height 1's v7 coinbase.
@@ -1121,7 +1096,6 @@ async fn block_proposal_pq_activation_boundaries_and_devnet_at_height_1() {
             },
         ]),
         test_nsm_reissuance_height: Some(Height(1_000)),
-        pq_activation_height: Some(Height(1)),
         ..Default::default()
     });
     let mut h1_block = pq_spend_block_at(&devnet, Height(1));
@@ -1137,7 +1111,7 @@ async fn block_proposal_pq_activation_boundaries_and_devnet_at_height_1() {
     assert_eq!(
         h1_res.map_err(|e| e.to_string()),
         Ok(h1_block.hash()),
-        "devnet starting at NU8/PQ height 1 must accept PQ block at height 1"
+        "devnet starting at NU8 height 1 must accept PQ block at height 1"
     );
 }
 
@@ -1162,7 +1136,7 @@ async fn block_proposal_sigop_limit_counts_real_pq_inputs_at_19999_20000_and_200
     use zcash_script::pq::{OP_CHECKPQSIG, OP_CHECKPQSIGVERIFY};
 
     let _init_guard = zakura_test::init();
-    let network = mixed_network_with_pq(Some(MIXED_HEIGHT));
+    let network = mixed_network();
     let (key, single_body) = pq_signer();
     let key = Arc::new(key);
     let context = pq::output::signing_context(NetworkType::Regtest, pq::ParameterSet::Bonsai);
@@ -1319,7 +1293,7 @@ async fn block_proposal_sigop_limit_counts_real_pq_inputs_at_19999_20000_and_200
 #[tokio::test]
 async fn v7_pq_null_prevout_coinbase_pq_input_and_funding_stream_isolation() {
     let _init_guard = zakura_test::init();
-    let network = mixed_network_with_pq(Some(MIXED_HEIGHT));
+    let network = mixed_network();
 
     // 1. Non-coinbase v7 tx carrying OutPoint::NULL in pq_inputs fails quick checks before
     //    parent coin lookup, while nearest non-null neighbors pass the null-prevout check.
@@ -1427,7 +1401,6 @@ async fn v7_pq_null_prevout_coinbase_pq_input_and_funding_stream_isolation() {
             nu8: Some(6),
             ..Default::default()
         },
-        pq_activation_height: Some(Height(6)),
         funding_streams: Some(vec![ConfiguredFundingStreams {
             height_range: Some(HEIGHT..Height(100)),
             recipients: Some(vec![ConfiguredFundingStreamRecipient {

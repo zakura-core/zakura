@@ -1680,9 +1680,9 @@ fn standard_signed_pq_only_spend(pq_output_value: Option<u64>) -> (Transaction, 
     (tx, coin)
 }
 
-/// Exercises previous height (`h - 1`), activation height (`h`), and following height (`h + 1`)
-/// for signed PQ spends, PQ-output-only funding, and legacy-only v7 transactions (which must
-/// stay unaffected across the PQ activation boundary and when PQ is disabled).
+/// Exercises previous height (`h - 1`), NU8 height (`h`), and following height (`h + 1`)
+/// for signed PQ spends, PQ-output-only funding, and legacy-only v7 transactions. PQ entries
+/// activate with NU8, so below `h` and on a chain without NU8 all three get the same error.
 ///
 /// Properties: N-T5, PP-81, PP-121.
 #[tokio::test]
@@ -1719,8 +1719,7 @@ async fn pq_activation_boundaries_exercise_h_minus_1_h_and_h_plus_1() {
         }),
     };
 
-    // Legacy-only v7 transaction (no PQ inputs or outputs): must remain valid at h-1, h, h+1
-    // and when PQ activation is disabled.
+    // Legacy-only v7 transaction (no PQ inputs or outputs).
     let legacy_only_v7 = Transaction::V7 {
         network_upgrade: NetworkUpgrade::Nu8,
         inputs: vec![Input::PrevOut {
@@ -1754,48 +1753,24 @@ async fn pq_activation_boundaries_exercise_h_minus_1_h_and_h_plus_1() {
         Utxo::new(spend.legacy_previous.clone(), Height(1), false),
     )]);
 
-    // h - 1: PQ spend and PQ funding fail with V7PqNotActive before coin lookup; legacy v7 passes.
-    let h_minus_1 = Height(ACTIVATION.0 - 1);
-    assert_eq!(
-        verify_block_with(
-            &spend,
-            HashMap::new(),
-            &active_net,
-            h_minus_1,
-            DateTime::<Utc>::MAX_UTC
-        )
-        .await,
-        Err(TransactionError::V7PqNotActive)
-    );
-    assert_eq!(
-        verify_transaction(
-            &pq_funding,
-            HashMap::new(),
-            &active_net,
-            h_minus_1,
-            DateTime::<Utc>::MAX_UTC
-        )
-        .await,
-        Err(TransactionError::V7PqNotActive)
-    );
-    verify_transaction(
-        &legacy_only_v7,
-        legacy_coins.clone(),
-        &active_net,
-        h_minus_1,
-        DateTime::<Utc>::MAX_UTC,
-    )
-    .await
-    .expect("v7 without PQ entries passes at h - 1");
-    verify_transaction(
-        &legacy_only_v7,
-        legacy_coins.clone(),
-        &disabled_net,
-        ACTIVATION,
-        DateTime::<Utc>::MAX_UTC,
-    )
-    .await
-    .expect("v7 without PQ entries passes when PQ activation is None");
+    // h - 1, and a chain without NU8: all three fail before any coin lookup.
+    let not_active = Err(TransactionError::V7BundleNotActive(BundleKind::Transparent));
+    for (net, height) in [
+        (&active_net, Height(ACTIVATION.0 - 1)),
+        (&disabled_net, ACTIVATION),
+    ] {
+        let max_time = DateTime::<Utc>::MAX_UTC;
+        assert_eq!(
+            verify_block_with(&spend, HashMap::new(), net, height, max_time).await,
+            not_active
+        );
+        for tx in [&pq_funding, &legacy_only_v7] {
+            assert_eq!(
+                verify_transaction(tx, HashMap::new(), net, height, max_time).await,
+                not_active
+            );
+        }
+    }
 
     // h and h + 1: signed PQ spend, PQ funding, and legacy-only v7 all pass.
     for height in [ACTIVATION, ACTIVATION.next().unwrap()] {
@@ -1866,7 +1841,10 @@ async fn bonsai_block_candidate_changes_validity_after_an_activation_reorg() {
         if valid {
             result.expect("candidate at or above activation accepts signed PQ spend");
         } else {
-            assert_eq!(result, Err(TransactionError::V7PqNotActive));
+            assert_eq!(
+                result,
+                Err(TransactionError::V7BundleNotActive(BundleKind::Transparent))
+            );
         }
     }
 }
@@ -1883,10 +1861,10 @@ async fn mempool_admission_and_tip_reset_track_pq_activation_boundary() {
     let (pq_tx, pq_prev) = standard_signed_pq_only_spend(Some(1_000));
     let coins = HashMap::from([(PQ_OUTPOINT, Utxo::new_pq(pq_prev, Height(1), false))]);
 
-    // Before activation: rejected with V7PqNotActive before touching state.
+    // Before NU8: rejected before touching state.
     assert_eq!(
         verify_mempool_with(&pq_tx, HashMap::new(), &net, Height(ACTIVATION.0 - 1)).await,
-        Err(TransactionError::V7PqNotActive)
+        Err(TransactionError::V7BundleNotActive(BundleKind::Transparent))
     );
 
     // At activation and h + 1: full mempool verification succeeds (standardness, ZIP 317 fee,
@@ -1898,129 +1876,6 @@ async fn mempool_admission_and_tip_reset_track_pq_activation_boundary() {
         assert!(rsp.is_mempool());
         assert_eq!(rsp.miner_fee(), Some(25_000u64.try_into().unwrap()));
     }
-}
-
-/// Exercises a devnet starting directly at NU8 and PQ activation (`height = 1`) and checks
-/// Regtest parameter validation rejecting `pq_activation_height < nu8`.
-///
-/// Note on `origin/main` (N-I1): Regtest currently requires setting `pq_activation_height`
-/// explicitly alongside `nu8`. See `pq_activates_automatically_at_nu8_height_without_separate_pq_setting`
-/// for the spec-intended automatic NU8 activation test.
-///
-/// Properties: N-T5, PP-81.
-#[tokio::test]
-async fn devnet_starting_at_nu8_and_pq_height_1_accepts_pq_immediately() {
-    use zakura_chain::parameters::testnet::Parameters;
-
-    let _init_guard = zakura_test::init();
-    let devnet = Network::new_regtest(RegtestParameters {
-        pq_activation_height: Some(Height(1)),
-        activation_heights: ConfiguredActivationHeights {
-            before_overwinter: Some(1),
-            overwinter: Some(1),
-            sapling: Some(1),
-            blossom: Some(1),
-            heartwood: Some(1),
-            canopy: Some(1),
-            nu5: Some(1),
-            nu6: Some(1),
-            nu6_1: Some(1),
-            nu6_2: Some(1),
-            nu6_3: Some(1),
-            nu7: Some(1),
-            nu8: Some(1),
-            #[cfg(zcash_unstable = "zfuture")]
-            zfuture: None,
-        },
-        ..Default::default()
-    });
-    assert!(!zakura_script::pq_active(&devnet, Height(0)));
-    assert!(zakura_script::pq_active(&devnet, Height(1)));
-    assert!(zakura_script::pq_active(&devnet, Height(2)));
-
-    let spend = Spend::signed();
-    for height in [Height(1), Height(2)] {
-        verify_block(&spend, &devnet, height)
-            .await
-            .expect("devnet starting at NU8/PQ height 1 accepts signed PQ spend");
-    }
-
-    // Configuring PQ activation earlier than NU8 is refused by RegtestParameters.
-    let err = Parameters::new_regtest(RegtestParameters {
-        pq_activation_height: Some(Height(9)),
-        activation_heights: ConfiguredActivationHeights {
-            nu8: Some(10),
-            ..Default::default()
-        },
-        ..Default::default()
-    })
-    .expect_err("PQ activation before NU8 must be rejected");
-    let debug = format!("{err:?}");
-    assert!(debug.contains("PqBeforeV7"), "{debug}");
-}
-
-/// Protocol ZIP (zcash/zips#1518) and decision N-D1 specify that PQ activates at each
-/// network's NU8 activation height through the existing network-upgrade mechanism, including
-/// devnets configured to start at NU8 without a separate `pq_activation_height` knob.
-///
-/// Known divergence on `origin/main` (N-I1): `Network::pq_activation_height()` reads a
-/// separate Regtest-only field defaulting to `None` and always returns `None` on configured
-/// Testnets, so neither a Regtest devnet with `nu8: Some(1)` nor a configured Testnet with
-/// `nu8: Some(10)` activates PQ automatically.
-///
-/// Properties: N-T5, N-I1, N-D1, PP-81, PP-123.
-#[tokio::test]
-async fn pq_activates_automatically_at_nu8_height_without_separate_pq_setting() {
-    use zakura_chain::parameters::testnet::Parameters;
-
-    let _init_guard = zakura_test::init();
-
-    // 1. Regtest devnet configured to start at NU8 (height 1) with no separate PQ setting.
-    let devnet = Network::new_regtest(RegtestParameters {
-        pq_activation_height: None,
-        activation_heights: ConfiguredActivationHeights {
-            nu8: Some(1),
-            ..Default::default()
-        },
-        ..Default::default()
-    });
-    assert!(
-        zakura_script::pq_active(&devnet, Height(1)),
-        "devnet starting at NU8 height 1 must activate PQ automatically (N-I1)"
-    );
-    let spend = Spend::signed();
-    verify_block(&spend, &devnet, Height(1))
-        .await
-        .expect("devnet starting at NU8 must accept signed PQ spend at height 1 (N-I1)");
-
-    // 2. Configured Testnet activating NU8 at height 10 must activate PQ at height 10.
-    let configured_testnet = Parameters::build()
-        .with_activation_heights(ConfiguredActivationHeights {
-            before_overwinter: Some(1),
-            overwinter: Some(2),
-            sapling: Some(3),
-            blossom: Some(4),
-            heartwood: Some(5),
-            canopy: Some(6),
-            nu5: Some(7),
-            nu6: Some(8),
-            nu6_1: Some(8),
-            nu6_2: Some(9),
-            nu6_3: Some(9),
-            nu7: Some(9),
-            nu8: Some(10),
-            #[cfg(zcash_unstable = "zfuture")]
-            zfuture: None,
-        })
-        .expect("ordered activation heights")
-        .clear_funding_streams()
-        .to_network()
-        .expect("valid configured testnet");
-    assert!(!zakura_script::pq_active(&configured_testnet, Height(9)));
-    assert!(
-        zakura_script::pq_active(&configured_testnet, Height(10)),
-        "configured testnet with NU8 at height 10 must activate PQ at height 10 (N-I1)"
-    );
 }
 
 /// Checks that a mixed legacy + PQ v7 spend accounts for both legacy and PQ signature

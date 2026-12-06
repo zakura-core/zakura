@@ -2181,7 +2181,6 @@ mod pq_conformance {
 
     fn regtest_network() -> Network {
         Network::new_regtest(RegtestParameters {
-            pq_activation_height: Some(ACTIVATION),
             activation_heights: ConfiguredActivationHeights {
                 nu8: Some(1),
                 ..Default::default()

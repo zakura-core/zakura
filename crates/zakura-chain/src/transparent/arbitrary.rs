@@ -4,7 +4,7 @@ use crate::{
     block,
     parameters::NetworkKind,
     serialization::TrustedPreallocate,
-    transparent::{Output, OutputIndex},
+    transparent::{Output, OutputIndex, PqOutput, Utxo},
     LedgerState,
 };
 
@@ -84,6 +84,23 @@ impl Arbitrary for OutputIndex {
         (0..=Output::max_allocation())
             .prop_map(OutputIndex::from_u64)
             .boxed()
+    }
+
+    type Strategy = BoxedStrategy<Self>;
+}
+
+impl Arbitrary for Utxo {
+    type Parameters = ();
+
+    /// Samples legacy and post-quantum (PQ) coins, mostly legacy. A PQ coin comes from
+    /// [`Utxo::new_pq`], so its legacy output always holds the PQ placeholder script.
+    fn arbitrary_with(_args: ()) -> Self::Strategy {
+        let legacy = (any::<Output>(), any::<block::Height>(), any::<bool>())
+            .prop_map(|(output, height, from_coinbase)| Utxo::new(output, height, from_coinbase));
+        let pq = (any::<PqOutput>(), any::<block::Height>(), any::<bool>()).prop_map(
+            |(output, height, from_coinbase)| Utxo::new_pq(output, height, from_coinbase),
+        );
+        prop_oneof![3 => legacy, 1 => pq].boxed()
     }
 
     type Strategy = BoxedStrategy<Self>;

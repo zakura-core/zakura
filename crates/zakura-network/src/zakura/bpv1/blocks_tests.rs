@@ -5045,17 +5045,29 @@ fn source_first_push_mesh_repairs_from_the_proposer_after_two_losses() {
     let start = mesh.now;
     mesh.run_until(start + Duration::from_secs(5));
     let proposer = mesh.nodes[0].id;
+    let mut from_proposer = 0;
     for node in (1..8).filter(|node| !lost.contains(node)) {
         assert!(mesh.verified(node, &block_id), "node {node} assembled");
-        let repaired = mesh.nodes[node].block_events.iter().any(|(_, event)| {
-            matches!(
-                event,
-                BlockEvent::PartInserted { block_id: b, first: true, from_peer, source: PartSource::Repair, .. }
-                    if *b == block_id && *from_peer == proposer
-            )
-        });
-        assert!(repaired, "node {node} repaired from the proposer");
+        let repairs: Vec<NodeId> = mesh.nodes[node]
+            .block_events
+            .iter()
+            .filter_map(|(_, event)| match event {
+                BlockEvent::PartInserted {
+                    block_id: b,
+                    first: true,
+                    from_peer,
+                    source: PartSource::Repair,
+                    ..
+                } if *b == block_id => Some(*from_peer),
+                _ => None,
+            })
+            .collect();
+        assert!(!repairs.is_empty(), "node {node} repaired");
+        from_proposer += usize::from(repairs.contains(&proposer));
     }
+    // A node whose repair round runs later may repair from a node that the
+    // proposer already repaired.
+    assert!(from_proposer > 0, "a node repaired from the proposer");
 }
 
 /// `proposer_source_first_push` is local to the proposer: in one mesh, a

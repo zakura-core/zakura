@@ -683,6 +683,156 @@ fn mempool_reject_dust_pq_output() {
     assert_eq!(check_standardness(&pq_transaction(1_000, 57)), Ok(()));
 }
 
+/// Checks mempool spend-conflict tracking across PQ inputs and legacy inputs sharing an
+/// outpoint, both on insertion (`SpendConflict`) and when a mined block spends the outpoint
+/// through a PQ input (`RemovalReason::Conflicted` + `DuplicateSpend`).
+///
+/// Properties: N-T10, PP-87.
+#[test]
+fn mempool_rejects_pq_and_cross_kind_double_spend_conflicts() {
+    use zakura_chain::{
+        transaction::{
+            v7::{V7Fields, ValueDeltas},
+            LockTime,
+        },
+        transparent::{Input, OutPoint, PqInput, PqLock, PqOutput, PqParameters},
+    };
+    use zakura_node_services::mempool::port::RemovalReason;
+
+    let shared_outpoint = OutPoint {
+        hash: zakura_chain::transaction::Hash([0x33; 32]),
+        index: 0,
+    };
+    let pq_lock = PqLock {
+        parameters: PqParameters::Bonsai,
+        commitment: [0x11; 32],
+    };
+
+    let mut base = Network::Mainnet
+        .unmined_transactions_in_blocks(1..=10)
+        .next()
+        .expect("missing transaction");
+    base.spent_outputs = Arc::new(Vec::new());
+    base.legacy_sigop_count = 0;
+    base.p2sh_sigop_count = 1;
+
+    let make_pq_spender = |expiry: u32| {
+        let mut verified = base.clone();
+        verified.transaction = Transaction::V7 {
+            network_upgrade: NetworkUpgrade::Nu8,
+            lock_time: LockTime::unlocked(),
+            expiry_height: Height(expiry),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            sapling_shielded_data: None,
+            orchard_shielded_data: None,
+            ironwood_shielded_data: None,
+            v7_fields: Box::new(V7Fields {
+                value_deltas: ValueDeltas::default(),
+                coinbase: None,
+                pq_inputs: vec![PqInput {
+                    outpoint: shared_outpoint,
+                    sequence: u32::MAX,
+                    unlock_script: transparent::Script::new(&[0x51]),
+                }],
+                pq_outputs: vec![PqOutput {
+                    value: Amount::new(1_000),
+                    lock: pq_lock,
+                }],
+            }),
+        }
+        .into();
+        verified
+    };
+
+    let mut legacy_rival = base.clone();
+    legacy_rival.transaction = Transaction::V7 {
+        network_upgrade: NetworkUpgrade::Nu8,
+        lock_time: LockTime::unlocked(),
+        expiry_height: Height(200),
+        inputs: vec![Input::PrevOut {
+            outpoint: shared_outpoint,
+            unlock_script: transparent::Script::new(&[0x51, 0x51]),
+            sequence: u32::MAX,
+        }],
+        outputs: vec![transparent::Output {
+            value: Amount::new(1_000),
+            lock_script: p2pkh_script([0x22; 20]),
+        }],
+        sapling_shielded_data: None,
+        orchard_shielded_data: None,
+        ironwood_shielded_data: None,
+        v7_fields: Box::new(V7Fields::default()),
+    }
+    .into();
+    legacy_rival.spent_outputs = Arc::new(vec![transparent::Output {
+        value: Amount::new(2_000),
+        lock_script: p2pkh_script([0x23; 20]),
+    }]);
+
+    let first_pq = make_pq_spender(100);
+    let rival_pq = make_pq_spender(101);
+    let mined_pq = make_pq_spender(102);
+
+    let mut storage = Storage::new(&config::Config::default());
+    storage
+        .insert(
+            first_pq.clone(),
+            Vec::new(),
+            None,
+            crate::Instant::now(),
+            chrono::Utc::now(),
+        )
+        .expect("first PQ spend inserts cleanly");
+
+    // Rival PQ spend naming the same outpoint fails with SpendConflict.
+    assert_eq!(
+        storage.insert(
+            rival_pq,
+            Vec::new(),
+            None,
+            crate::Instant::now(),
+            chrono::Utc::now(),
+        ),
+        Err(MempoolError::StorageEffectsTip(
+            SameEffectsTipRejectionError::SpendConflict
+        ))
+    );
+
+    // Cross-kind rival (legacy input naming the same outpoint) also fails with SpendConflict.
+    assert_eq!(
+        storage.insert(
+            legacy_rival,
+            Vec::new(),
+            None,
+            crate::Instant::now(),
+            chrono::Utc::now(),
+        ),
+        Err(MempoolError::StorageEffectsTip(
+            SameEffectsTipRejectionError::SpendConflict
+        ))
+    );
+
+    // A block transaction spending the outpoint via PQ input evicts the pooled transaction
+    // as Conflicted and caches DuplicateSpend.
+    let removed = storage.connect_block(
+        &[mined_pq.transaction.id().mined_id()],
+        [mined_pq.transaction.transaction().as_ref()],
+        Height(10),
+        crate::Instant::now(),
+    );
+    assert_eq!(
+        removed.dropped,
+        vec![(first_pq.transaction.id(), RemovalReason::Conflicted)]
+    );
+    assert_eq!(
+        storage.rejected_effects(&first_pq.transaction.id().mined_id(), crate::Instant::now()),
+        Some(EffectsRejection::Chain(
+            SameEffectsChainRejectionError::DuplicateSpend
+        ))
+    );
+}
+
 /// Check that transactions with non-standard inputs (non-standard spent output script)
 /// are rejected.
 #[test]

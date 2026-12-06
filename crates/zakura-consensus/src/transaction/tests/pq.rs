@@ -2022,3 +2022,763 @@ async fn pq_activates_automatically_at_nu8_height_without_separate_pq_setting() 
         "configured testnet with NU8 at height 10 must activate PQ at height 10 (N-I1)"
     );
 }
+
+/// Checks that a mixed legacy + PQ v7 spend accounts for both legacy and PQ signature
+/// operations in `Response::Block::sigops()`.
+///
+/// Properties: N-T4, PP-91, PP-92.
+#[tokio::test]
+async fn bonsai_block_response_charges_legacy_and_pq_operations() {
+    use zakura_script::Sigops;
+
+    let _guard = zakura_test::init();
+    let spend = BuiltSpend::build();
+    let tx = &spend.transaction;
+    assert_eq!(tx.sigops(), 1);
+    assert_eq!(spend.cached(tx.clone()).p2sh_sigops(), 2);
+    let response = spend.verify(tx).await.unwrap();
+    assert_eq!(response.sigops(), 3);
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig {
+        cases: 64,
+        failure_persistence: None,
+        ..proptest::prelude::ProptestConfig::default()
+    })]
+
+    /// Checks across randomized opcode and signature-push counts that `pq_input_sigop_count`
+    /// and `CachedFfiTransaction::p2sh_sigops` always equal
+    /// `min(n_opcodes, min(unlock_script.len() / 7812, MAX_INPUT_CHECKS))`.
+    ///
+    /// Properties: N-T4, PP-91, PP-92.
+    #[test]
+    fn prop_pq_sigop_count_strictly_bounded_by_budget_and_20(
+        n_opcodes in 0usize..=30,
+        n_sig_pushes in 0usize..=22,
+    ) {
+        use zcash_script::pq::{MAX_ARGUMENT_BYTES, MAX_INPUT_CHECKS, OP_CHECKPQSIG};
+
+        let mut body_bytes = vec![0x00, 0x63]; // OP_0 OP_IF
+        body_bytes.extend(std::iter::repeat_n(OP_CHECKPQSIG, n_opcodes));
+        body_bytes.push(0x68); // OP_ENDIF
+        body_bytes.push(0x51); // OP_1
+        let body = Code(body_bytes);
+        let commitment = *output::PqOutput::committing_to(PARAMETERS, &body)
+            .unwrap()
+            .commitment();
+        let coin = PqOutput {
+            value: 100_000u64.try_into().unwrap(),
+            lock: PqLock {
+                parameters: PqParameters::from(PARAMETERS),
+                commitment,
+            },
+        };
+
+        let mut unlock = Vec::new();
+        for _ in 0..n_sig_pushes {
+            unlock.extend(push(&vec![0xbb; MAX_ARGUMENT_BYTES]));
+        }
+        unlock.extend(push(&body.0));
+        let input = PqInput {
+            outpoint: PQ_OUTPOINT,
+            sequence: u32::MAX,
+            unlock_script: Script::new(&unlock),
+        };
+        let count = zakura_script::pq_input_sigop_count(&input, &coin);
+        let budget_cap = u32::try_from((unlock.len() / 7_812).min(MAX_INPUT_CHECKS)).unwrap();
+        let expected = u32::try_from(n_opcodes).unwrap().min(budget_cap);
+        proptest::prop_assert!(count <= budget_cap);
+        proptest::prop_assert_eq!(count, expected);
+
+        let tx = Transaction::V7 {
+            network_upgrade: NetworkUpgrade::Nu8,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            lock_time: LockTime::unlocked(),
+            expiry_height: Height(0),
+            sapling_shielded_data: None,
+            orchard_shielded_data: None,
+            ironwood_shielded_data: None,
+            v7_fields: Box::new(V7Fields {
+                pq_inputs: vec![input],
+                ..V7Fields::default()
+            }),
+        };
+        let cached = CachedFfiTransaction::new_for_network(
+            Arc::new(tx),
+            Arc::new(Vec::new()),
+            Arc::new(vec![coin]),
+            &network(Some(ACTIVATION)),
+            ACTIVATION,
+        )
+        .unwrap();
+        proptest::prop_assert_eq!(cached.p2sh_sigops(), count);
+    }
+}
+
+/// Checks that `Response::sigops()` reports total transparent sigops (legacy + P2SH + PQ)
+/// consistently for both `Response::Block` and `Response::Mempool`.
+///
+/// Known bug on `origin/main` (N-B8): `Response::sigops()` in `transaction.rs` returns
+/// `legacy + p2sh_sigops` (including PQ checks) for `Response::Block`, but returns only
+/// `transaction.legacy_sigop_count` for `Response::Mempool`, reporting 0 for a PQ-only spend
+/// whose `VerifiedUnminedTx.p2sh_sigop_count` is 1.
+///
+/// Properties: N-T4, N-B8, PP-91.
+#[tokio::test]
+async fn mempool_response_sigops_matches_block_sigops_for_pq_spend() {
+    let _init_guard = zakura_test::init();
+    let net = network(Some(ACTIVATION));
+    let (tx, prev) = standard_signed_pq_only_spend(Some(1_000));
+    let coins = HashMap::from([(PQ_OUTPOINT, Utxo::new_pq(prev, Height(1), false))]);
+
+    let block_rsp = verify_transaction(&tx, coins.clone(), &net, ACTIVATION, DateTime::<Utc>::MAX_UTC)
+        .await
+        .expect("block verifier accepts signed PQ spend");
+    let mempool_rsp = verify_mempool_with(&tx, coins, &net, ACTIVATION)
+        .await
+        .expect("mempool verifier accepts standard signed PQ spend");
+
+    // 1 legacy P2PKH output sigop + 1 PQ input check = 2 total sigops.
+    assert_eq!(block_rsp.sigops(), 2);
+    if let Response::Mempool { transaction, .. } = &mempool_rsp {
+        assert_eq!(transaction.legacy_sigop_count, 1);
+        assert_eq!(transaction.p2sh_sigop_count, 1);
+    } else {
+        panic!("expected Response::Mempool");
+    }
+    assert_eq!(
+        mempool_rsp.sigops(),
+        block_rsp.sigops(),
+        "Response::Mempool::sigops() must include PQ/P2SH sigops like Response::Block (N-B8)"
+    );
+}
+
+/// Exercises the 16-case coinbase maturity and shielding matrix across legacy and PQ coinbase
+/// outputs, all 4 combinations of legacy/PQ spending outputs, and ages 99 and 100 on Mainnet.
+///
+/// Properties: N-T11, PP-86.
+#[test]
+fn bonsai_block_coinbase_outputs_obey_maturity_and_shielding() {
+    let _guard = zakura_test::init();
+    let spend = BuiltSpend::build();
+    for coin in [BUILT_LEGACY[0].0, BUILT_PQ[0].0] {
+        let mut coins = spend.coins();
+        let utxo = coins.get_mut(&coin).unwrap();
+        utxo.from_coinbase = true;
+        utxo.height = Height(12);
+        for keep_legacy in [false, true] {
+            for keep_pq in [false, true] {
+                let mut tx = spend.transaction.clone();
+                let Transaction::V7 {
+                    outputs, v7_fields, ..
+                } = &mut tx
+                else {
+                    unreachable!()
+                };
+                assert_eq!((outputs.len(), v7_fields.pq_outputs.len()), (1, 1));
+                if !keep_legacy {
+                    outputs.clear();
+                }
+                if !keep_pq {
+                    v7_fields.pq_outputs.clear();
+                }
+                for age in [99, 100] {
+                    let result = check::tx_transparent_coinbase_spends_maturity(
+                        &Network::Mainnet,
+                        &tx,
+                        Height(12 + age),
+                        Arc::new(HashMap::new()),
+                        &coins,
+                    )
+                    .map_err(|err| match err {
+                        TransactionError::ValidateContextError(inner) => *inner,
+                        other => panic!("unexpected error {other:?}"),
+                    });
+                    if keep_legacy || keep_pq {
+                        assert!(
+                            matches!(
+                                result,
+                                Err(zakura_state::ValidateContextError::UnshieldedTransparentCoinbaseSpend { outpoint, .. })
+                                    if outpoint == coin
+                            ),
+                            "{result:?}"
+                        );
+                    } else if age == 99 {
+                        assert!(
+                            matches!(
+                                result,
+                                Err(zakura_state::ValidateContextError::ImmatureTransparentCoinbaseSpend { outpoint, .. })
+                                    if outpoint == coin
+                            ),
+                            "{result:?}"
+                        );
+                    } else {
+                        result.unwrap();
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Exercises the mempool coinbase maturity check on a PQ coinbase output on Regtest (where
+/// unshielded coinbase spends are allowed): age 99 fails with `ImmatureTransparentCoinbaseSpend`
+/// and age 100 is admitted to the mempool.
+///
+/// Properties: N-T11, PP-86.
+#[tokio::test]
+async fn bonsai_mempool_coinbase_pq_output_enforces_maturity_at_99_and_100() {
+    let _init_guard = zakura_test::init();
+    let net = network(Some(ACTIVATION));
+    let (mut tx, prev) = standard_signed_pq_only_spend(None);
+    // Raise expiry above height 112 so maturity (not expiry) decides the verdict.
+    let Transaction::V7 { expiry_height, .. } = &mut tx else {
+        unreachable!()
+    };
+    *expiry_height = Height(200);
+    let digest = tx
+        .v7_pq_input_sighash(&[], &[prev], HashType::ALL, 0)
+        .unwrap();
+    let mut sig = KEY.sign(&digest.0, context()).unwrap();
+    sig.push(u8::try_from(HashType::ALL.bits()).unwrap());
+    let mut script = push(&sig);
+    script.extend(push(&single_signer().0));
+    let Transaction::V7 { v7_fields, .. } = &mut tx else {
+        unreachable!()
+    };
+    v7_fields.pq_inputs[0].unlock_script = Script::new(&script);
+
+    let coins = HashMap::from([(PQ_OUTPOINT, Utxo::new_pq(prev, Height(12), true))]);
+
+    let immature = verify_mempool_with(&tx, coins.clone(), &net, Height(12 + 99)).await;
+    assert!(
+        matches!(
+            immature,
+            Err(TransactionError::ValidateContextError(ref inner))
+                if matches!(
+                    inner.as_ref(),
+                    zakura_state::ValidateContextError::ImmatureTransparentCoinbaseSpend { outpoint, .. }
+                        if *outpoint == PQ_OUTPOINT
+                )
+        ),
+        "age 99 coinbase PQ spend in mempool must fail maturity: {immature:?}"
+    );
+
+    verify_mempool_with(&tx, coins, &net, Height(12 + 100))
+        .await
+        .expect("age 100 coinbase PQ spend in mempool must pass");
+}
+
+/// Checks that duplicate outpoints within `pq_inputs`, across legacy `inputs` and `pq_inputs`,
+/// and within legacy `inputs` alongside a PQ input all fail with `DuplicateTransparentSpend`
+/// before any state lookup occurs.
+///
+/// Properties: N-T10, PP-87.
+#[tokio::test]
+async fn duplicate_outpoints_across_and_within_legacy_and_pq_fail_before_state_lookup() {
+    let _init_guard = zakura_test::init();
+    let net = network(Some(ACTIVATION));
+    let spend = Spend::signed();
+
+    let verify_without_state = |tx: &Transaction| {
+        let net = net.clone();
+        let tx = tx.clone();
+        async move {
+            let panicking_state = service_fn(|request: zakura_state::Request| async move {
+                panic!("duplicate spend must fail before querying state: {request:?}");
+                #[allow(unreachable_code)]
+                Ok::<zakura_state::Response, BoxError>(zakura_state::Response::Utxo(
+                    Utxo::new_pq(pq_coin(1), Height(1), false),
+                ))
+            });
+            Verifier::new_for_tests(&net, panicking_state)
+                .oneshot(Request::Block {
+                    transaction_id: tx.unmined_id(),
+                    transaction: Arc::new(tx).into(),
+                    known_utxos: Arc::new(HashMap::new()),
+                    known_outpoint_hashes: Arc::default(),
+                    parent_utxos: Arc::new(HashMap::new()),
+                    height: ACTIVATION,
+                    time: DateTime::<Utc>::MAX_UTC,
+                })
+                .await
+        }
+    };
+
+    // 1. Duplicate outpoint inside pq_inputs.
+    let mut dup_pq = spend.transaction.clone();
+    let Transaction::V7 { v7_fields, .. } = &mut dup_pq else {
+        unreachable!()
+    };
+    let clone_in = v7_fields.pq_inputs[0].clone();
+    v7_fields.pq_inputs.push(clone_in);
+    assert_eq!(
+        verify_without_state(&dup_pq).await,
+        Err(TransactionError::DuplicateTransparentSpend(PQ_OUTPOINT))
+    );
+
+    // 2. Cross-kind duplicate: legacy input and PQ input naming the same outpoint.
+    let mut cross_dup = spend.transaction.clone();
+    let Transaction::V7 { inputs, .. } = &mut cross_dup else {
+        unreachable!()
+    };
+    inputs[0].set_outpoint(PQ_OUTPOINT);
+    assert_eq!(
+        verify_without_state(&cross_dup).await,
+        Err(TransactionError::DuplicateTransparentSpend(PQ_OUTPOINT))
+    );
+
+    // 3. Duplicate legacy inputs alongside a distinct PQ input.
+    let mut dup_legacy = spend.transaction.clone();
+    let Transaction::V7 { inputs, .. } = &mut dup_legacy else {
+        unreachable!()
+    };
+    let legacy_clone = inputs[0].clone();
+    inputs.push(legacy_clone);
+    assert_eq!(
+        verify_without_state(&dup_legacy).await,
+        Err(TransactionError::DuplicateTransparentSpend(LEGACY_OUTPOINT))
+    );
+}
+
+/// Checks strict coin-kind isolation across every coin resolution source in `Verifier::spent_utxos`:
+/// `known_utxos` (same block), `parent_utxos`, state `AwaitUtxo` (block), and state
+/// `UnspentBestChainUtxo` (mempool), in both directions (PQ->legacy and legacy->PQ).
+///
+/// Properties: N-T10, PP-84.
+#[tokio::test]
+async fn wrong_kind_coin_isolation_across_every_coin_source() {
+    use zakura_chain::transparent::OrderedUtxo;
+
+    let _init_guard = zakura_test::init();
+    let net = network(Some(ACTIVATION));
+    let (pq_only_tx, pq_prev) = standard_signed_pq_only_spend(None);
+
+    let legacy_only_tx = Transaction::V7 {
+        network_upgrade: NetworkUpgrade::Nu8,
+        inputs: vec![Input::PrevOut {
+            outpoint: LEGACY_OUTPOINT,
+            unlock_script: Script::new(&[]),
+            sequence: u32::MAX,
+        }],
+        outputs: vec![Output {
+            value: 75_000u64.try_into().unwrap(),
+            lock_script: standard_p2pkh_script([0x21; 20]),
+        }],
+        lock_time: LockTime::unlocked(),
+        expiry_height: Height(100),
+        sapling_shielded_data: None,
+        orchard_shielded_data: None,
+        ironwood_shielded_data: None,
+        v7_fields: Box::new(V7Fields {
+            value_deltas: ValueDeltas {
+                transparent: 25_000.try_into().unwrap(),
+                fee: (-25_000).try_into().unwrap(),
+                ..ValueDeltas::default()
+            },
+            ..V7Fields::default()
+        }),
+    };
+
+    let legacy_utxo = Utxo::new(
+        Output {
+            value: 100_000u64.try_into().unwrap(),
+            lock_script: Script::new(&[0x51]),
+        },
+        Height(1),
+        false,
+    );
+    let pq_utxo = Utxo::new_pq(pq_prev, Height(1), false);
+
+    #[derive(Clone, Copy, Debug)]
+    enum CoinSource {
+        KnownUtxos,
+        ParentUtxos,
+        StateAwaitUtxo,
+        MempoolBestChain,
+    }
+
+    for source in [
+        CoinSource::KnownUtxos,
+        CoinSource::ParentUtxos,
+        CoinSource::StateAwaitUtxo,
+        CoinSource::MempoolBestChain,
+    ] {
+        // Direction A: PQ input attempts to spend a legacy coin.
+        let pq_res = match source {
+            CoinSource::KnownUtxos => {
+                let state = service_fn(|req: zakura_state::Request| async move {
+                    panic!("known_utxos should satisfy lookup without state: {req:?}");
+                    #[allow(unreachable_code)]
+                    Err::<zakura_state::Response, BoxError>("unreachable".into())
+                });
+                Verifier::new_for_tests(&net, state)
+                    .oneshot(Request::Block {
+                        transaction_id: pq_only_tx.unmined_id(),
+                        transaction: Arc::new(pq_only_tx.clone()).into(),
+                        known_utxos: Arc::new(HashMap::from([(
+                            PQ_OUTPOINT,
+                            OrderedUtxo {
+                                utxo: legacy_utxo.clone(),
+                                tx_index_in_block: 0,
+                            },
+                        )])),
+                        known_outpoint_hashes: Arc::default(),
+                        parent_utxos: Arc::new(HashMap::new()),
+                        height: ACTIVATION,
+                        time: DateTime::<Utc>::MAX_UTC,
+                    })
+                    .await
+            }
+            CoinSource::ParentUtxos => {
+                let state = service_fn(|req: zakura_state::Request| async move {
+                    panic!("parent_utxos should satisfy lookup without state: {req:?}");
+                    #[allow(unreachable_code)]
+                    Err::<zakura_state::Response, BoxError>("unreachable".into())
+                });
+                Verifier::new_for_tests(&net, state)
+                    .oneshot(Request::Block {
+                        transaction_id: pq_only_tx.unmined_id(),
+                        transaction: Arc::new(pq_only_tx.clone()).into(),
+                        known_utxos: Arc::new(HashMap::new()),
+                        known_outpoint_hashes: Arc::default(),
+                        parent_utxos: Arc::new(HashMap::from([(PQ_OUTPOINT, legacy_utxo.clone())])),
+                        height: ACTIVATION,
+                        time: DateTime::<Utc>::MAX_UTC,
+                    })
+                    .await
+            }
+            CoinSource::StateAwaitUtxo => {
+                verify_transaction(
+                    &pq_only_tx,
+                    HashMap::from([(PQ_OUTPOINT, legacy_utxo.clone())]),
+                    &net,
+                    ACTIVATION,
+                    DateTime::<Utc>::MAX_UTC,
+                )
+                .await
+            }
+            CoinSource::MempoolBestChain => {
+                verify_mempool_with(
+                    &pq_only_tx,
+                    HashMap::from([(PQ_OUTPOINT, legacy_utxo.clone())]),
+                    &net,
+                    ACTIVATION,
+                )
+                .await
+            }
+        };
+        assert_eq!(
+            pq_res,
+            Err(TransactionError::PqInputSpendsLegacyCoin { pq_input_index: 0 }),
+            "source {source:?}: PQ input spending legacy coin"
+        );
+
+        // Direction B: Legacy input attempts to spend a PQ coin.
+        let legacy_res = match source {
+            CoinSource::KnownUtxos => {
+                let state = service_fn(|req: zakura_state::Request| async move {
+                    panic!("known_utxos should satisfy lookup without state: {req:?}");
+                    #[allow(unreachable_code)]
+                    Err::<zakura_state::Response, BoxError>("unreachable".into())
+                });
+                Verifier::new_for_tests(&net, state)
+                    .oneshot(Request::Block {
+                        transaction_id: legacy_only_tx.unmined_id(),
+                        transaction: Arc::new(legacy_only_tx.clone()).into(),
+                        known_utxos: Arc::new(HashMap::from([(
+                            LEGACY_OUTPOINT,
+                            OrderedUtxo {
+                                utxo: pq_utxo.clone(),
+                                tx_index_in_block: 0,
+                            },
+                        )])),
+                        known_outpoint_hashes: Arc::default(),
+                        parent_utxos: Arc::new(HashMap::new()),
+                        height: ACTIVATION,
+                        time: DateTime::<Utc>::MAX_UTC,
+                    })
+                    .await
+            }
+            CoinSource::ParentUtxos => {
+                let state = service_fn(|req: zakura_state::Request| async move {
+                    panic!("parent_utxos should satisfy lookup without state: {req:?}");
+                    #[allow(unreachable_code)]
+                    Err::<zakura_state::Response, BoxError>("unreachable".into())
+                });
+                Verifier::new_for_tests(&net, state)
+                    .oneshot(Request::Block {
+                        transaction_id: legacy_only_tx.unmined_id(),
+                        transaction: Arc::new(legacy_only_tx.clone()).into(),
+                        known_utxos: Arc::new(HashMap::new()),
+                        known_outpoint_hashes: Arc::default(),
+                        parent_utxos: Arc::new(HashMap::from([(LEGACY_OUTPOINT, pq_utxo.clone())])),
+                        height: ACTIVATION,
+                        time: DateTime::<Utc>::MAX_UTC,
+                    })
+                    .await
+            }
+            CoinSource::StateAwaitUtxo => {
+                verify_transaction(
+                    &legacy_only_tx,
+                    HashMap::from([(LEGACY_OUTPOINT, pq_utxo.clone())]),
+                    &net,
+                    ACTIVATION,
+                    DateTime::<Utc>::MAX_UTC,
+                )
+                .await
+            }
+            CoinSource::MempoolBestChain => {
+                verify_mempool_with(
+                    &legacy_only_tx,
+                    HashMap::from([(LEGACY_OUTPOINT, pq_utxo.clone())]),
+                    &net,
+                    ACTIVATION,
+                )
+                .await
+            }
+        };
+        assert_eq!(
+            legacy_res,
+            Err(TransactionError::LegacyInputSpendsPqCoin { input_index: 0 }),
+            "source {source:?}: legacy input spending PQ coin"
+        );
+    }
+}
+
+/// Checks combined legacy + PQ locktime finality across mixed sequence numbers, verifies that
+/// `OP_CHECKLOCKTIMEVERIFY` inside a PQ body reads the PQ input's own sequence number rather
+/// than a legacy input's sequence, and rejects CLTV height-vs-timestamp locktime kind mismatch.
+///
+/// Properties: N-T10, PP-93.
+#[tokio::test]
+async fn locktime_finality_mixed_sequences_and_pq_cltv() {
+    let _init_guard = zakura_test::init();
+    let net = network(Some(ACTIVATION));
+    let future_lock = LockTime::Height(Height(ACTIVATION.0 + 10));
+
+    let signed_with_sequences = |lock_time: LockTime, legacy_seq: u32, pq_seq: u32, body: &Code| {
+        let mut spend = Spend::unsigned();
+        spend.pq_previous.lock.commitment = *output::PqOutput::committing_to(PARAMETERS, body)
+            .unwrap()
+            .commitment();
+        let Transaction::V7 {
+            lock_time: tx_lock,
+            inputs,
+            v7_fields,
+            ..
+        } = &mut spend.transaction
+        else {
+            unreachable!()
+        };
+        *tx_lock = lock_time;
+        let Input::PrevOut { sequence, .. } = &mut inputs[0] else {
+            unreachable!()
+        };
+        *sequence = legacy_seq;
+        v7_fields.pq_inputs[0].sequence = pq_seq;
+        let sig = spend.signature(&KEY, context());
+        let mut script = push(&sig);
+        script.extend(push(&body.0));
+        spend.fields_mut().pq_inputs[0].unlock_script = Script::new(&script);
+        spend.round_trip();
+        spend
+    };
+
+    // 1. Mixed legacy/PQ sequence finality against a future lock_time:
+    //    both inputs must have sequence == u32::MAX to bypass lock_time.
+    let single = single_signer();
+    for (legacy_seq, pq_seq, expect_ok) in [
+        (u32::MAX, 0u32, false),
+        (0, u32::MAX, false),
+        (u32::MAX, u32::MAX, true),
+    ] {
+        let spend = signed_with_sequences(future_lock, legacy_seq, pq_seq, &single);
+        let res = verify_block(&spend, &net, ACTIVATION).await;
+        if expect_ok {
+            res.expect("all-final sequences bypass future lock_time");
+        } else {
+            assert!(
+                matches!(res, Err(TransactionError::LockedUntilAfterBlockHeight(_))),
+                "sequences ({legacy_seq}, {pq_seq}) must fail locktime finality: {res:?}"
+            );
+        }
+    }
+
+    // 2. PQ body using `OP_9 OP_CHECKLOCKTIMEVERIFY OP_DROP <pk> OP_CHECKPQSIG`:
+    //    `OP_CHECKLOCKTIMEVERIFY` must inspect the PQ input's sequence (not the legacy input's).
+    let mut cltv_body = vec![0x59, 0xb1, 0x75]; // OP_9 OP_CHECKLOCKTIMEVERIFY OP_DROP
+    cltv_body.extend_from_slice(&single.0);
+    let cltv_body = Code(cltv_body);
+
+    // At height ACTIVATION (10), lock_time = Height(9) satisfies lock_time < block_height, so
+    // only the PQ input's sequence distinguishes CLTV pass vs fail.
+    let unlocked_height = LockTime::Height(Height(ACTIVATION.0 - 1));
+    let pq_final = signed_with_sequences(unlocked_height, 0, u32::MAX, &cltv_body);
+    let pq_final_res = verify_block(&pq_final, &net, ACTIVATION).await;
+    assert!(
+        matches!(pq_final_res, Err(TransactionError::Script(_))),
+        "PQ CLTV must reject when PQ input sequence is u32::MAX even if legacy sequence is 0: {pq_final_res:?}"
+    );
+
+    let pq_non_final = signed_with_sequences(unlocked_height, u32::MAX, 0, &cltv_body);
+    verify_block(&pq_non_final, &net, ACTIVATION)
+        .await
+        .expect("PQ CLTV must succeed when PQ input sequence is 0 even if legacy sequence is u32::MAX");
+
+    // 3. CLTV locktime kind mismatch: tx lock_time is a timestamp while body pushes height 5.
+    let mut mismatch_body = vec![0x55, 0xb1, 0x75]; // OP_5 OP_CHECKLOCKTIMEVERIFY OP_DROP
+    mismatch_body.extend_from_slice(&single.0);
+    let mismatch_spend = signed_with_sequences(
+        LockTime::min_lock_time_timestamp(),
+        u32::MAX,
+        0,
+        &Code(mismatch_body),
+    );
+    let mismatch_res = verify_block(&mismatch_spend, &net, ACTIVATION).await;
+    assert!(
+        matches!(mismatch_res, Err(TransactionError::Script(_))),
+        "PQ CLTV height vs timestamp locktime mismatch must reject: {mismatch_res:?}"
+    );
+}
+
+/// Checks v7 transparent value conservation against `u64`/`i64` sum overflow wrapping and
+/// exact off-by-1 delta mutations through `Verifier`.
+///
+/// Properties: N-T10, PP-88.
+#[tokio::test]
+async fn v7_transparent_value_sums_reject_overflow_wrapping_and_off_by_one_deltas() {
+    use zakura_chain::amount::MAX_MONEY;
+
+    let _init_guard = zakura_test::init();
+    let net = network(Some(ACTIVATION));
+
+    // 1. Overflow wrapping resistance in `zip248::check_spent_outputs`:
+    //    8,785 * MAX_MONEY = 18,448,500,000,000,000,000 > u64::MAX (mod 2^64 = 1,755,926,290,448,384).
+    //    4,393 * MAX_MONEY =  9,225,300,000,000,000,000 > i64::MAX.
+    for (count, wrapped_output) in [
+        (8_785usize, (8_785u128 * u128::try_from(MAX_MONEY).unwrap()) as u64),
+        (4_393usize, 1_000u64),
+    ] {
+        let pq_inputs: Vec<_> = (0..count)
+            .map(|i| PqInput {
+                outpoint: OutPoint {
+                    hash: Hash([0xaa; 32]),
+                    index: u32::try_from(i).unwrap(),
+                },
+                sequence: u32::MAX,
+                unlock_script: Script::new(&[]),
+            })
+            .collect();
+        let spent_pq = vec![pq_coin(u64::try_from(MAX_MONEY).unwrap()); count];
+        let tx = Transaction::V7 {
+            network_upgrade: NetworkUpgrade::Nu8,
+            inputs: Vec::new(),
+            outputs: vec![Output {
+                value: wrapped_output.try_into().unwrap(),
+                lock_script: Script::new(&[0x51]),
+            }],
+            lock_time: LockTime::unlocked(),
+            expiry_height: Height(0),
+            sapling_shielded_data: None,
+            orchard_shielded_data: None,
+            ironwood_shielded_data: None,
+            v7_fields: Box::new(V7Fields {
+                value_deltas: ValueDeltas::default(),
+                pq_inputs,
+                ..V7Fields::default()
+            }),
+        };
+        assert_eq!(
+            crate::transaction::zip248::check_spent_outputs(&tx, &[], &spent_pq),
+            Err(TransactionError::V7TransparentDeltaMismatch),
+            "sum of {count} MAX_MONEY PQ coins must not wrap modulo 2^64 or 2^63"
+        );
+    }
+
+    // 2. Exact off-by-+1 and off-by--1 transparent delta mutations through full `Verifier`.
+    for delta_offset in [-1i64, 1i64] {
+        let mut spend = Spend::signed();
+        spend.fields_mut().value_deltas.transparent = (20_000 + delta_offset).try_into().unwrap();
+        spend.fields_mut().value_deltas.fee = (-(20_000 + delta_offset)).try_into().unwrap();
+        assert_eq!(
+            verify_block(&spend, &net, ACTIVATION).await,
+            Err(TransactionError::V7TransparentDeltaMismatch),
+            "transparent delta off by {delta_offset} must reject"
+        );
+    }
+}
+
+/// Checks the block-admission and relay-policy PQ input script size boundary at the pinned
+/// 170 KiB Common cap (`zcash_script::pq::MAX_INPUT_SCRIPT_BYTES == 174_080` from `#2930` /
+/// Common `ae5f68ebe`, tightened from 524,288 bytes to match `zcash/zips#1518` HEAD):
+/// `174,079` and `174,080` bytes pass block admission, `174,081` bytes fails with
+/// `PQ input exceeds 174080 bytes`, and all three fail relay standardness with
+/// `NonStandardInputs`.
+///
+/// Properties: N-T10, PP-50, PP-51, PP-95.
+#[tokio::test]
+async fn block_input_script_size_boundary_at_pinned_common_limit() {
+    use zcash_script::pq::{MAX_ARGUMENT_BYTES, MAX_INPUT_SCRIPT_BYTES};
+
+    const _: () = assert!(MAX_INPUT_SCRIPT_BYTES == 174_080);
+
+    let _init_guard = zakura_test::init();
+    let net = network(Some(ACTIVATION));
+    let cap = MAX_INPUT_SCRIPT_BYTES;
+    let filler_chunk = push(&vec![0x33; MAX_ARGUMENT_BYTES]);
+    let full_fillers = (cap - 8_000) / filler_chunk.len();
+    let total_fillers = full_fillers + 1;
+
+    // Drop every filler push before running `<pk> OP_CHECKPQSIG` on the real signature.
+    let mut body_bytes = vec![0x6d; total_fillers / 2]; // OP_2DROP
+    if total_fillers % 2 == 1 {
+        body_bytes.push(0x75); // OP_DROP
+    }
+    body_bytes.extend(single_signer().0);
+    let body = Code(body_bytes);
+
+    let mut spend = Spend::unsigned();
+    spend.pq_previous.lock.commitment = *output::PqOutput::committing_to(PARAMETERS, &body)
+        .unwrap()
+        .commitment();
+    let signature = push(&spend.signature(&KEY, context()));
+    let revealed = push(&body.0);
+
+    for size in [cap - 1, cap, cap + 1] {
+        let mut script = signature.clone();
+        for _ in 0..full_fillers {
+            script.extend_from_slice(&filler_chunk);
+        }
+        let last_argument = size - script.len() - revealed.len() - 3;
+        script.extend(push(&vec![0x33; last_argument]));
+        script.extend_from_slice(&revealed);
+        assert_eq!(script.len(), size);
+        spend.fields_mut().pq_inputs[0].unlock_script = Script::new(&script);
+        spend.round_trip();
+
+        assert_eq!(
+            check::mempool_standard_pq_inputs(
+                &spend.transaction,
+                std::slice::from_ref(&spend.pq_previous),
+            ),
+            Err(TransactionError::NonStandardInputs),
+        );
+        let result = verify_block(&spend, &net, ACTIVATION).await;
+        if size <= cap {
+            result.expect("block verifier accepts signed spend at or below 170 KiB cap");
+        } else {
+            let expected_msg = format!("PQ input exceeds {cap} bytes");
+            assert!(
+                matches!(
+                    &result,
+                    Err(TransactionError::Script(zakura_script::Error::Pq(message)))
+                        if message.contains(&expected_msg)
+                ),
+                "expected '{expected_msg}', got {result:?}"
+            );
+        }
+    }
+}

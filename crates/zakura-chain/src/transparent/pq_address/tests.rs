@@ -1,12 +1,16 @@
 //! Tests for the PQ address encoding.
 
 use serde::Deserialize;
-use zcash_address::unified::{self, Encoding as _};
+use zcash_address::{
+    unified::{self, Encoding as _},
+    TryFromAddress as _,
+};
 use zcash_protocol::consensus::NetworkType;
 
 use super::{PqAddress, PqAddressError};
 use crate::{
     parameters::NetworkKind,
+    primitives,
     transparent::{PqLock, PqParameters, PQ_COMMITMENT_BYTES},
 };
 
@@ -37,6 +41,8 @@ struct Case {
 }
 
 /// Common publishes these vectors in `crates/zcash_address/src/kind/unified/pq_ua_lookup_vectors.json`.
+/// This file is a byte-identical copy from the pinned Common revision, so a Common pin bump
+/// copies it again.
 fn vectors() -> Vectors {
     serde_json::from_str(include_str!("pq_ua_lookup_vectors.json"))
         .expect("the vector file is valid JSON")
@@ -63,10 +69,6 @@ fn vector_lock() -> PqLock {
     }
 }
 
-/// Cases where the general UA decoder departs from BIP 350 Bech32m, matching Common's
-/// `pq_lookup::tests::GENERAL_DECODER_DIVERGENCES`.
-const GENERAL_DECODER_DIVERGENCES: &[&str] = &["pq_only_uppercase", "nonzero_padding_bits"];
-
 fn network_type(kind: NetworkKind) -> NetworkType {
     match kind {
         NetworkKind::Mainnet => NetworkType::Main,
@@ -81,17 +83,28 @@ fn addresses_match_the_shared_vectors() {
     for case in vectors().cases {
         let network_kind = network_kind(&case.network);
         let expected_net = network_type(network_kind);
-        if !GENERAL_DECODER_DIVERGENCES.contains(&case.name.as_str()) {
-            let ua_valid = matches!(
-                unified::Address::decode(&case.address),
-                Ok((found, _, _)) if found == expected_net
-            );
-            assert_eq!(
-                ua_valid, case.ua_valid,
-                "{}/{}: payment UA validity mismatch",
-                case.name, case.network,
-            );
-        }
+        let ua_valid = matches!(
+            unified::Address::decode(&case.address),
+            Ok((found, _, _)) if found == expected_net
+        );
+        assert_eq!(
+            ua_valid, case.ua_valid,
+            "{}/{}: payment UA validity mismatch",
+            case.name, case.network,
+        );
+        // The node's conversion, which `validateaddress` and `z_validateaddress` apply to
+        // the decoded address, adds no rule of its own, so it agrees with Common on every
+        // case.
+        let converted = unified::Address::decode(&case.address)
+            .ok()
+            .and_then(|(net, _, address)| primitives::Address::try_from_unified(net, address).ok());
+        assert_eq!(
+            converted.is_some_and(|address| address.network() == network_kind),
+            case.ua_valid,
+            "{}/{}: node address conversion mismatch",
+            case.name,
+            case.network,
+        );
         if case.name == "orchard_and_pq" {
             saw_orchard_and_pq = true;
             assert!(case.ua_valid && !case.lookup_eligible);

@@ -247,9 +247,9 @@
       "name": "pq_and_unknown_receiver",
       "network": "main",
       "address": "tu1lmyt6mvgyxln5c96hsg7qnt4lrvw49yfn2s3lzy9nhu8zw70njktv2jxqzyh9xdjpv4uv5n6nkaumjk5v6z500n7g8rl4p9ypsftjysm4h5tc049tls7kjm6udqu9ql9y989w036e7vu2y",
-      "ua_valid": false,
+      "ua_valid": true,
       "lookup_eligible": false,
-      "note": "An address with a PQ receiver rejects unknown companion receivers under the companion allowlist."
+      "note": "Consumers ignore an unknown receiver beside a PQ receiver, as ZIP 316 requires, so the address is valid. A lookup takes one data item, so the unknown receiver still makes it ineligible."
     },
     {
       "name": "orchard_and_pq",
@@ -271,9 +271,9 @@
       "name": "pq_and_unknown_receiver",
       "network": "test",
       "address": "tutest1kqxfutxg6lraym233la2ff2294fnj2mrnwyc3sxmwtkzn8ystckw4r3f409x00p22tqj9d3fng3qatqwy0lf7479qc2unrzkjssre597yx3lu97gqatclw08g8k7y506u2jelnquc8uu06",
-      "ua_valid": false,
+      "ua_valid": true,
       "lookup_eligible": false,
-      "note": "An address with a PQ receiver rejects unknown companion receivers under the companion allowlist."
+      "note": "Consumers ignore an unknown receiver beside a PQ receiver, as ZIP 316 requires, so the address is valid. A lookup takes one data item, so the unknown receiver still makes it ineligible."
     },
     {
       "name": "orchard_and_pq",
@@ -295,9 +295,9 @@
       "name": "pq_and_unknown_receiver",
       "network": "regtest",
       "address": "turegtest19xdgau8kredxn7qr7dkfa2yz47hgyjs792n7cmyzuegcr749l4sm2tzf5n4af2qvnpc03nthudyde0qny885nlam02vvqdttedvpsvmcj8lh9ha35s89rs2h80u3tuzkk9cm4lfc9kj2fr",
-      "ua_valid": false,
+      "ua_valid": true,
       "lookup_eligible": false,
-      "note": "An address with a PQ receiver rejects unknown companion receivers under the companion allowlist."
+      "note": "Consumers ignore an unknown receiver beside a PQ receiver, as ZIP 316 requires, so the address is valid. A lookup takes one data item, so the unknown receiver still makes it ineligible."
     },
     {
       "name": "orchard_and_pq",
@@ -335,9 +335,9 @@
       "name": "orchard_pq_and_unknown_receiver",
       "network": "main",
       "address": "tu13hyw3huz0z7h2us4zjdje98egp04xeljpjq98k8dxs5ymlkr0uh93m8738a9tmpn8hheeqg0g9z2dmcj5vspkkekgdwwjc65nsg54mty7v2vpn6mxdss8adjkwczgzejmcx59chxxnxeg749aecf54dc6267fmx0xes2zs42ddyn92au6dddmygawyq9232mgqr6tmpmweq5wzvl6x2qet",
-      "ua_valid": false,
+      "ua_valid": true,
       "lookup_eligible": false,
-      "note": "Orchard plus a PQ receiver plus an unknown receiver is invalid; catches validators that stop after finding an allowed pair."
+      "note": "Orchard plus a PQ receiver plus an unknown receiver is valid: Consumers ignore the unknown receiver, as ZIP 316 requires."
     },
     {
       "name": "orchard_and_pq_with_metadata",
@@ -375,9 +375,9 @@
       "name": "orchard_and_pq_revision_0",
       "network": "main",
       "address": "u1h7aznc9n50mqxgr9mfmf4wpqcmaduvn7vwqr7dn8lxcn6a8s2zwyv5qh8peleq78su54xwa84l43v4pmvkv47svg08xvuxf8fsxfhupp480u5wd06uuhttsxkhgqru9p437gpn9twkawtj4m4m27wznmjvl3vgh5",
-      "ua_valid": true,
+      "ua_valid": false,
       "lookup_eligible": false,
-      "note": "A Revision 0 payment address with a PQ receiver. Lookups take only `tu`. Whether Revision 0 may carry 0x04 at all is open with the ZIP Editors."
+      "note": "A Revision 0 payment address with a PQ receiver. Typecode 0x04 is defined for Revision 2 alone, so Consumers reject it beside Orchard too."
     },
     {
       "name": "pq_over_length_cap",

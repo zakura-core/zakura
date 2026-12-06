@@ -128,6 +128,9 @@ impl TryFromAddress for MinerAddress {
                 // invalid before PQ activation. A unified miner address offering nothing
                 // else payable fails the check below.
                 unified::Receiver::PqTransparent(_) => {}
+                // ZIP 316: Consumers MUST ignore constituent Items with Typecodes they do
+                // not recognise. Common's decoder has already refused the receivers that
+                // zcash/zips#1518 forbids beside a PQ receiver.
                 unified::Receiver::Unknown { .. } => {}
             }
         }

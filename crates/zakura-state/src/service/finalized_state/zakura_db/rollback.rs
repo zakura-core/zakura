@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    fmt::Debug,
     path::PathBuf,
     sync::Arc,
 };
@@ -35,7 +36,7 @@ use crate::{
                     AddressBalanceLocation, AddressTransaction, AddressUnspentOutput,
                     OutputLocation,
                 },
-                RawBytes, TransactionLocation,
+                IntoDisk, RawBytes, TransactionLocation,
             },
             zakura_db::{
                 chain::BLOCK_INFO,
@@ -553,8 +554,20 @@ fn prepare_rollback(
         removed_blocks_have_sprout_commitments,
     )?;
 
-    write_address_balances(db, &mut batch, address_balances);
-    write_pq_key_balances(db, &mut batch, pq_key_balances);
+    write_balances(
+        db,
+        &mut batch,
+        BALANCE_BY_TRANSPARENT_ADDR,
+        address_balances,
+        options.target_height,
+    );
+    write_balances(
+        db,
+        &mut batch,
+        BALANCE_BY_PQ_KEY,
+        pq_key_balances,
+        options.target_height,
+    );
     reset_tip_trees(db, &mut batch, &target_treestate);
     batch.prepare_static_file_rollback(db, options.target_height);
     reset_value_pool(db, &mut batch, &target_value_pool);
@@ -1037,20 +1050,32 @@ fn sub_address_received(
     *balance.received_mut() = balance.received().saturating_sub(value);
 }
 
-fn write_address_balances(
+/// Writes the rolled-back `balances` of transparent addresses or PQ keys to the balance column
+/// family `cf_name`.
+///
+/// A block commit writes a balance row for every address or key that receives an output, a
+/// zero-value output included, and never deletes it. The row's location is the first output to
+/// the address or key. `prepare_rollback` reverses every block above `target_height` in one
+/// `batch`, so a row must go exactly when its first output lies in a reversed block. A zero
+/// balance with nothing received doesn't free the row: an unspent zero-value output still
+/// needs it.
+fn write_balances<K: IntoDisk + Debug>(
     db: &ZakuraDb,
     batch: &mut DiskWriteBatch,
-    address_balances: HashMap<transparent::Address, Option<AddressBalanceLocation>>,
+    cf_name: &str,
+    balances: HashMap<K, Option<AddressBalanceLocation>>,
+    target_height: Height,
 ) {
-    let balance_cf = db.db.cf_handle(BALANCE_BY_TRANSPARENT_ADDR).unwrap();
+    let balance_cf = db.db.cf_handle(cf_name).unwrap();
 
-    for (address, balance) in address_balances {
+    for (key, balance) in balances {
         match balance {
-            Some(balance) if balance.balance().is_zero() && balance.received() == 0 => {
-                batch.zs_delete(&balance_cf, address);
+            // The first output to the address or key lies in a reversed block, so none remains.
+            Some(balance) if balance.address_location().height() > target_height => {
+                batch.zs_delete(&balance_cf, key);
             }
-            Some(balance) => batch.zs_insert(&balance_cf, address, balance),
-            None => batch.zs_delete(&balance_cf, address),
+            Some(balance) => batch.zs_insert(&balance_cf, key, balance),
+            None => batch.zs_delete(&balance_cf, key),
         }
     }
 }
@@ -1065,24 +1090,6 @@ fn cached_pq_key_balance<'a>(
         .or_insert_with(|| db.pq_key_balance_location(key))
         .as_mut()
         .ok_or(RollbackFinalizedStateError::MissingPqKeyBalance { key: *key })
-}
-
-fn write_pq_key_balances(
-    db: &ZakuraDb,
-    batch: &mut DiskWriteBatch,
-    pq_key_balances: HashMap<transparent::PqLock, Option<AddressBalanceLocation>>,
-) {
-    let balance_cf = db.db.cf_handle(BALANCE_BY_PQ_KEY).unwrap();
-
-    for (key, balance) in pq_key_balances {
-        match balance {
-            Some(balance) if balance.balance().is_zero() && balance.received() == 0 => {
-                batch.zs_delete(&balance_cf, key);
-            }
-            Some(balance) => batch.zs_insert(&balance_cf, key, balance),
-            None => batch.zs_delete(&balance_cf, key),
-        }
-    }
 }
 
 fn delete_shielded_block(db: &ZakuraDb, batch: &mut DiskWriteBatch, block: &Block) {

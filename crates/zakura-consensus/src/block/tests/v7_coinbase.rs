@@ -9,8 +9,15 @@ use zakura_chain::{
         subsidy::{funding_stream_values, FundingStreamReceiver},
         testnet::{ConfiguredFundingStreamRecipient, ConfiguredFundingStreams, RegtestParameters},
     },
-    transaction::v7::{CoinbaseBundle, LockboxDeposit, LockboxId, V7Fields, ValueDeltas},
+    transaction::{
+        v7::{CoinbaseBundle, LockboxDeposit, LockboxId, V7Fields, ValueDeltas},
+        HashType,
+    },
 };
+
+use zcash_protocol::consensus::NetworkType;
+use zcash_script::script::Code;
+use zcash_transparent::pq;
 
 use super::*;
 
@@ -355,6 +362,12 @@ const MIXED_HEIGHT: Height = Height(2);
 /// A Regtest network that activates NU6.3 at height 1 and NU7 and NU8 at
 /// [`MIXED_HEIGHT`], without funding streams, and with ZIP 234 reissuance far away.
 fn mixed_network() -> Network {
+    mixed_network_with_pq(None)
+}
+
+/// [`mixed_network`], with post-quantum (PQ) transparent entries active from
+/// `pq_activation_height`.
+fn mixed_network_with_pq(pq_activation_height: Option<Height>) -> Network {
     Network::new_regtest(RegtestParameters {
         activation_heights: ConfiguredActivationHeights {
             nu6_3: Some(1),
@@ -363,6 +376,7 @@ fn mixed_network() -> Network {
             ..Default::default()
         },
         test_nsm_reissuance_height: Some(Height(1_000)),
+        pq_activation_height,
         ..Default::default()
     })
 }
@@ -461,43 +475,76 @@ fn mixed_block(network: &Network, coinbase_fee_delta: i64) -> Block {
 /// Checks a block proposal with the real transaction verifier, against a state whose
 /// parent has the outputs that [`mixed_block`] spends.
 async fn check_proposal(network: &Network, block: Block) -> Result<block::Hash, VerifyBlockError> {
-    let parent_utxos: Arc<HashMap<_, _>> = Arc::new(
-        (0..3)
-            .map(|index| {
-                (
-                    parent_outpoint(index),
-                    transparent::Utxo::new(anyone_can_spend(10_000), Height(1), false),
-                )
-            })
-            .collect(),
-    );
-    let state = service_fn(move |request: zs::Request| {
-        let parent_utxos = parent_utxos.clone();
-        async move {
-            Ok::<_, BoxError>(match request {
-                // Only the parent, the genesis block's null hash, is known.
-                zs::Request::KnownBlock(hash) => zs::Response::KnownBlock(
-                    (hash == block::Hash([0; 32])).then_some(zs::KnownBlock::Finalized),
-                ),
-                zs::Request::CheckParentInputs { .. } => {
-                    zs::Response::ParentInputs(zs::ParentInputs::Unspent(parent_utxos))
-                }
-                zs::Request::CheckBlockProposalValidity(_) => zs::Response::ValidBlockProposal,
-                _ => panic!("unexpected state request: {request:?}"),
-            })
-        }
-    });
+    let parent_coins = (0..3)
+        .map(|index| {
+            (
+                parent_outpoint(index),
+                transparent::Utxo::new(anyone_can_spend(10_000), Height(1), false),
+            )
+        })
+        .collect();
+    check_proposal_with(network, block, parent_coins).await.0
+}
+
+/// Checks a block proposal with the real transaction verifier, against a state whose
+/// parent has `parent_coins`. The state returns only the coins the block verifier asks
+/// for, and the outpoints it asked for are returned beside the result.
+async fn check_proposal_with(
+    network: &Network,
+    block: Block,
+    parent_coins: HashMap<transparent::OutPoint, transparent::Utxo>,
+) -> (
+    Result<block::Hash, VerifyBlockError>,
+    Vec<transparent::OutPoint>,
+) {
+    let parent_coins = Arc::new(parent_coins);
+    let requested = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let state = {
+        let requested = requested.clone();
+        service_fn(move |request: zs::Request| {
+            let parent_coins = parent_coins.clone();
+            let requested = requested.clone();
+            async move {
+                Ok::<_, BoxError>(match request {
+                    // Only the parent, the genesis block's null hash, is known.
+                    zs::Request::KnownBlock(hash) => zs::Response::KnownBlock(
+                        (hash == block::Hash([0; 32])).then_some(zs::KnownBlock::Finalized),
+                    ),
+                    zs::Request::CheckParentInputs { outpoints, .. } => {
+                        requested.lock().unwrap().extend(outpoints.iter().copied());
+                        let unspent: Result<HashMap<_, _>, _> = outpoints
+                            .iter()
+                            .map(|outpoint| {
+                                parent_coins
+                                    .get(outpoint)
+                                    .map(|coin| (*outpoint, coin.clone()))
+                                    .ok_or(*outpoint)
+                            })
+                            .collect();
+                        zs::Response::ParentInputs(match unspent {
+                            Ok(unspent) => zs::ParentInputs::Unspent(Arc::new(unspent)),
+                            Err(outpoint) => zs::ParentInputs::Missing(outpoint),
+                        })
+                    }
+                    zs::Request::CheckBlockProposalValidity(_) => zs::Response::ValidBlockProposal,
+                    _ => panic!("unexpected state request: {request:?}"),
+                })
+            }
+        })
+    };
     let transactions = crate::transaction::Verifier::new_for_tests(
         network,
         service_fn(|_| async { unreachable!("block transactions do not query the state") }),
     );
-    SemanticBlockVerifier::new(
+    let result = SemanticBlockVerifier::new(
         network,
         crate::transaction::boxed_state(state),
         crate::transaction::boxed_transaction_verifier(Buffer::new(transactions, 4)),
     )
     .oneshot(Request::CheckProposal(Arc::new(block).into()))
-    .await
+    .await;
+    let requested = requested.lock().unwrap().clone();
+    (result, requested)
 }
 
 /// A v7 coinbase transaction collects the fees of v5 and v6 transactions, which leave
@@ -568,4 +615,268 @@ async fn v7_null_prevout_fails_the_block_quick_checks() {
         ),
         "{result:?}"
     );
+}
+
+fn one_zatoshi() -> Amount<NonNegative> {
+    Amount::try_from(1).expect("valid")
+}
+
+/// A Bonsai post-quantum (PQ) output worth one zatoshi.
+fn one_zatoshi_pq_output() -> transparent::PqOutput {
+    transparent::PqOutput {
+        value: one_zatoshi(),
+        lock: transparent::PqLock {
+            parameters: transparent::PqParameters::Bonsai,
+            commitment: [1; transparent::PQ_COMMITMENT_BYTES],
+        },
+    }
+}
+
+/// The miner fee rule counts a coinbase transaction's post-quantum (PQ) outputs once, as
+/// transparent outputs: moving a zatoshi from the legacy output to a PQ output keeps the
+/// coinbase balanced, and adding a PQ output on top of the full legacy payout overpays.
+/// Both keep the deltas, so only the total output value differs.
+#[test]
+fn miner_fees_count_a_coinbase_pq_output_once() {
+    let _init_guard = zakura_test::init();
+    let network = network();
+    let with_pq_output = |legacy_payout_cut: Amount<NonNegative>| {
+        let mut coinbase = coinbase(&network, FEES, |_| {});
+        let Transaction::V7 {
+            outputs, v7_fields, ..
+        } = &mut coinbase
+        else {
+            unreachable!("the fixture is a v7 transaction");
+        };
+        outputs[0].value =
+            (outputs[0].value - legacy_payout_cut).expect("the coinbase pays the subsidy");
+        v7_fields.pq_outputs.push(one_zatoshi_pq_output());
+        coinbase
+    };
+
+    assert_eq!(
+        miner_fees_are_valid(&network, FEES, &with_pq_output(one_zatoshi())),
+        Ok(())
+    );
+    assert_eq!(
+        miner_fees_are_valid(&network, FEES, &with_pq_output(Amount::zero())),
+        subsidy_error(SubsidyError::InvalidMinerFees)
+    );
+}
+
+/// A v7 coinbase transaction may pay post-quantum (PQ) outputs once they are active, and
+/// they count towards its total output value like legacy outputs. The coinbase moves one
+/// zatoshi from its legacy output to a PQ output, and keeps its deltas.
+#[tokio::test]
+async fn v7_coinbase_can_pay_a_pq_output_once_active() {
+    let _init_guard = zakura_test::init();
+    let pay_one_zatoshi_to_a_pq_output = |network: &Network| {
+        let mut block = mixed_block(network, 6_000);
+        let Transaction::V7 {
+            outputs, v7_fields, ..
+        } = Arc::make_mut(&mut block.transactions[0])
+        else {
+            unreachable!("the mixed block starts with its v7 coinbase transaction");
+        };
+        outputs[0].value =
+            (outputs[0].value - one_zatoshi()).expect("the coinbase pays the subsidy");
+        v7_fields.pq_outputs.push(one_zatoshi_pq_output());
+        Arc::make_mut(&mut block.header).merkle_root = block.transactions.iter().collect();
+        block
+    };
+
+    let network = mixed_network_with_pq(Some(MIXED_HEIGHT));
+    let block = pay_one_zatoshi_to_a_pq_output(&network);
+    assert_eq!(
+        check_proposal(&network, block.clone())
+            .await
+            .map_err(|error| error.to_string()),
+        Ok(block.hash())
+    );
+
+    let network = mixed_network_with_pq(MIXED_HEIGHT.next().ok());
+    let result = check_proposal(&network, pay_one_zatoshi_to_a_pq_output(&network)).await;
+    assert!(
+        matches!(
+            result,
+            Err(VerifyBlockError::Transaction(
+                TransactionError::V7PqNotActive
+            ))
+        ),
+        "{result:?}"
+    );
+}
+
+/// The parent's post-quantum (PQ) coin that [`pq_spend_block`] spends.
+const PARENT_PQ_OUTPOINT: transparent::OutPoint = transparent::OutPoint {
+    hash: zakura_chain::transaction::Hash([9; 32]),
+    index: 0,
+};
+
+/// The Bonsai key that locks every PQ coin of [`pq_spend_block`], and its committed script.
+fn pq_signer() -> (pq::bonsai::SigningKey, Code) {
+    let key = pq::bonsai::SigningKey::from_seed(
+        pq::bonsai::KeyMode::Regular,
+        &[7; pq::bonsai::SEED_BYTES],
+    );
+    let script = pq::single_key::body(pq::ParameterSet::Bonsai, &key.public_key())
+        .expect("a Bonsai key has a single-signer script");
+    (key, script)
+}
+
+/// A PQ coin worth `value` locked to `script`.
+fn pq_coin(value: u64, script: &Code) -> transparent::PqOutput {
+    let commitment = *pq::output::PqOutput::committing_to(pq::ParameterSet::Bonsai, script)
+        .expect("the single-signer script fits a commitment")
+        .commitment();
+    transparent::PqOutput {
+        value: value.try_into().expect("valid"),
+        lock: transparent::PqLock {
+            parameters: transparent::PqParameters::Bonsai,
+            commitment,
+        },
+    }
+}
+
+/// Pushes `bytes` with the shortest opcode that can carry them, which PQ inputs must use.
+fn push(bytes: &[u8]) -> Vec<u8> {
+    let mut result = match bytes.len() {
+        length @ 2..=0x4b => vec![u8::try_from(length).expect("checked by the match")],
+        length @ 0x4c..=0xff => vec![0x4c, u8::try_from(length).expect("checked by the match")],
+        length => {
+            let mut prefix = vec![0x4d];
+            prefix.extend_from_slice(
+                &u16::try_from(length)
+                    .expect("PQ signatures and scripts fit a two-byte push")
+                    .to_le_bytes(),
+            );
+            prefix
+        }
+    };
+    result.extend_from_slice(bytes);
+    result
+}
+
+/// A v7 transaction that spends `inputs` and `pq_inputs` and pays `outputs` and
+/// `pq_outputs`, leaving `fee`.
+fn v7_transaction(
+    inputs: Vec<transparent::Input>,
+    pq_inputs: Vec<transparent::PqInput>,
+    outputs: Vec<transparent::Output>,
+    pq_outputs: Vec<transparent::PqOutput>,
+    fee: i64,
+) -> Transaction {
+    Transaction::V7 {
+        network_upgrade: NetworkUpgrade::Nu8,
+        lock_time: LockTime::unlocked(),
+        expiry_height: Height(0),
+        inputs,
+        outputs,
+        sapling_shielded_data: None,
+        orchard_shielded_data: None,
+        ironwood_shielded_data: None,
+        v7_fields: Box::new(V7Fields {
+            value_deltas: ValueDeltas {
+                transparent: fee.try_into().expect("valid"),
+                fee: (-fee).try_into().expect("valid"),
+                ..ValueDeltas::default()
+            },
+            coinbase: None,
+            pq_inputs,
+            pq_outputs,
+        }),
+    }
+}
+
+/// A block whose funding transaction moves the parent's legacy coin 0 to a PQ coin, and
+/// whose spending transaction spends that PQ coin beside the parent's PQ coin at
+/// [`PARENT_PQ_OUTPOINT`]. The parent's coins are each worth 10_000 zatoshis.
+fn pq_spend_block(network: &Network) -> Block {
+    let (key, script) = pq_signer();
+    let fees = 3_000;
+    let subsidy = block_subsidy(MIXED_HEIGHT, network, None).expect("the block has a subsidy");
+    let coinbase = v7_coinbase(&CoinbaseFields {
+        height: MIXED_HEIGHT,
+        subsidy,
+        deposits: Vec::new(),
+        coinbase_delta: i64::from(subsidy) - nsm_fee_contribution(fees),
+        fee_delta: fees,
+    });
+    let funding = v7_transaction(
+        vec![spend(0)],
+        Vec::new(),
+        vec![anyone_can_spend(1_000)],
+        vec![pq_coin(8_000, &script)],
+        1_000,
+    );
+    // The PQ output follows the funding transaction's one legacy output.
+    let funded = transparent::OutPoint {
+        hash: funding.hash(),
+        index: 1,
+    };
+    let pq_input = |outpoint| transparent::PqInput {
+        outpoint,
+        sequence: u32::MAX,
+        unlock_script: transparent::Script::new(&[]),
+    };
+    let mut spending = v7_transaction(
+        Vec::new(),
+        vec![pq_input(PARENT_PQ_OUTPOINT), pq_input(funded)],
+        vec![anyone_can_spend(16_000)],
+        Vec::new(),
+        2_000,
+    );
+
+    let spent = [pq_coin(10_000, &script), pq_coin(8_000, &script)];
+    let context = pq::output::signing_context(NetworkType::Regtest, pq::ParameterSet::Bonsai);
+    let unlock_scripts: Vec<_> = (0..spent.len())
+        .map(|index| {
+            let digest = spending
+                .v7_pq_input_sighash(&[], &spent, HashType::ALL, index)
+                .expect("the spending transaction has this PQ input");
+            let mut signature = key.sign(&digest.0, context).expect("signing succeeds");
+            signature.push(u8::try_from(HashType::ALL.bits()).expect("sighash types fit a byte"));
+            let mut unlock_script = push(&signature);
+            unlock_script.extend(push(&script.0));
+            transparent::Script::new(&unlock_script)
+        })
+        .collect();
+    let Transaction::V7 { v7_fields, .. } = &mut spending else {
+        unreachable!("the spending transaction is v7");
+    };
+    for (input, unlock_script) in v7_fields.pq_inputs.iter_mut().zip(unlock_scripts) {
+        input.unlock_script = unlock_script;
+    }
+
+    let mut block =
+        Block::zcash_deserialize(&zakura_test::vectors::BLOCK_MAINNET_GENESIS_BYTES[..])
+            .expect("the genesis block deserializes");
+    block.transactions = [coinbase, funding, spending].map(Arc::new).to_vec();
+    Arc::make_mut(&mut block.header).merkle_root = block.transactions.iter().collect();
+    block
+}
+
+/// A block asks its parent only for the coins that the block itself does not create, and
+/// the transaction verifier finds a PQ coin created earlier in the block among the
+/// block's own outputs.
+#[tokio::test]
+async fn a_block_asks_its_parent_only_for_coins_it_does_not_create() {
+    let _init_guard = zakura_test::init();
+    let network = mixed_network_with_pq(Some(MIXED_HEIGHT));
+    let (_, script) = pq_signer();
+    let parent_coins = HashMap::from([
+        (
+            parent_outpoint(0),
+            transparent::Utxo::new(anyone_can_spend(10_000), Height(1), false),
+        ),
+        (
+            PARENT_PQ_OUTPOINT,
+            transparent::Utxo::new_pq(pq_coin(10_000, &script), Height(1), false),
+        ),
+    ]);
+
+    let block = pq_spend_block(&network);
+    let (result, requested) = check_proposal_with(&network, block.clone(), parent_coins).await;
+    assert_eq!(result.map_err(|error| error.to_string()), Ok(block.hash()));
+    assert_eq!(requested, [parent_outpoint(0), PARENT_PQ_OUTPOINT]);
 }

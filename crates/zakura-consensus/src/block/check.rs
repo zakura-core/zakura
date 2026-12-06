@@ -444,10 +444,12 @@ pub fn miner_fees_are_valid(
         )?;
     }
 
+    // A v7 coinbase transaction may pay post-quantum (PQ) outputs, which are transparent.
     let transparent_value_balance = coinbase_tx
         .outputs()
         .iter()
         .map(|output| output.value())
+        .chain(coinbase_tx.pq_outputs().iter().map(|output| output.value()))
         .sum::<Result<Amount<NonNegative>, AmountError>>()
         .map_err(|_| SubsidyError::Overflow)?
         .constrain()

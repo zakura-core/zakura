@@ -3207,3 +3207,37 @@ fn retired_entry_is_kept_when_the_current_id_is_listed() {
         ],
     );
 }
+
+#[test]
+fn pq_activation_config_is_regtest_only_and_requires_support() {
+    let default: Config = toml::from_str("network = 'Regtest'").unwrap();
+    assert_eq!(default.network.pq_activation_height(), None);
+
+    // Only a v7 transaction can create or spend a post-quantum output, so NU8 is active.
+    for height in [1, 10, 100] {
+        for source in [
+            format!(
+                "network = {{ params = {{ pq_activation_height = {height}, \
+                 activation_heights = {{ \"NU8\" = 1 }} }} }}"
+            ),
+            format!(
+                "network = 'Regtest'\n[testnet_parameters]\npq_activation_height = {height}\n\
+                 [testnet_parameters.activation_heights]\n\"NU8\" = 1"
+            ),
+        ] {
+            let config = toml::from_str::<Config>(&source).unwrap();
+            assert_eq!(config.network.pq_activation_height(), Some(Height(height)));
+            // The height survives being written back out and read again, so a node that
+            // rewrites its own configuration stays on the same rules.
+            let serialized = toml::to_string(&config).unwrap();
+            let restored: Config = toml::from_str(&serialized).unwrap();
+            assert_eq!(
+                restored.network.pq_activation_height(),
+                Some(Height(height))
+            );
+        }
+    }
+
+    let error = toml::from_str::<Config>("network = { pq_activation_height = 0 }").unwrap_err();
+    assert!(error.to_string().contains("only supported on Regtest"));
+}

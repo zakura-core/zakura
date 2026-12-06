@@ -367,7 +367,8 @@ pub struct VerifiedUnminedTx {
     ///
     /// This mirrors zcashd's `GetP2SHSigOpCount()`. It must be added to `legacy_sigop_count` for
     /// the block-level `MAX_BLOCK_SIGOPS` check and for `getblocktemplate` sigop budgeting,
-    /// matching zcashd's consensus behavior.
+    /// matching zcashd's consensus behavior. It also holds the signature checks of the
+    /// transaction's post-quantum (PQ) inputs.
     pub p2sh_sigop_count: u32,
 
     /// The number of conventional actions for `transaction`, as defined by [ZIP-317].

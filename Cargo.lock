@@ -3832,7 +3832,9 @@ dependencies = [
  "thiserror",
  "zakura-chain",
  "zakura-primitives",
+ "zakura-protocol",
  "zakura-test",
+ "zakura-transparent",
  "zakura-zcash-script",
 ]
 

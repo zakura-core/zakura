@@ -14,9 +14,14 @@ keywords.workspace = true
 # Must be one of <https://crates.io/category_slugs>
 categories = ["cryptography::cryptocurrencies"]
 
+[features]
+default = []
+
 [dependencies]
 zcash_script = { workspace = true }
 zcash_primitives = { workspace = true }
+zcash_transparent = { workspace = true }
+zcash_protocol = { workspace = true }
 zakura-chain = { path = "../zakura-chain", version = "17.0.0" }
 
 thiserror = { workspace = true }

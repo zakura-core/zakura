@@ -590,9 +590,9 @@ fn miner_params_reject_malformed_unified_receivers() {
     }
 }
 
-/// A Revision 2 `tu` address is refused as the miner address when it holds only a
-/// post-quantum receiver, which the node never pays, or when it carries an expiry, which
-/// the node cannot enforce against the blocks it mines.
+/// A Revision 2 `tu` address is refused as the miner address when it holds only receivers
+/// the node never pays (a post-quantum receiver, alone or beside an unknown receiver), or
+/// when it carries an expiry, which the node cannot enforce against the blocks it mines.
 #[test]
 fn miner_params_reject_pq_only_and_expiring_tu_addresses() {
     use zcash_address::{
@@ -606,18 +606,32 @@ fn miner_params_reject_pq_only_and_expiring_tu_addresses() {
 
     use crate::config::mining;
 
-    let pq_only = vec![Uitem::Data(Receiver::PqTransparent(PqReceiver::new(
+    let pq = Uitem::Data(Receiver::PqTransparent(PqReceiver::new(
         PqScheme::Bonsai,
         [0x5a; 32],
-    )))];
+    )));
+    let pq_only = vec![pq.clone()];
+    // ZIP 316 makes the node ignore the unknown receiver, so the address stays valid but
+    // offers nothing the node can pay.
+    let pq_and_unknown = vec![
+        pq,
+        Uitem::Data(Receiver::Unknown {
+            typecode: 0x05,
+            data: vec![0x11; 32],
+        }),
+    ];
     let expiring_p2pkh = vec![
         Uitem::Data(Receiver::P2pkh([0x7e; 20])),
         Uitem::Metadata(MetadataItem::ExpiryHeight(1_000_000)),
     ];
 
-    for items in [pq_only, expiring_p2pkh] {
+    for (items, reason) in [
+        (pq_only, "no receiver the node can pay"),
+        (pq_and_unknown, "no receiver the node can pay"),
+        (expiring_p2pkh, "must not carry an expiry"),
+    ] {
         let unified = UnifiedAddress::try_from_items(Revision::R2, items)
-            .expect("both containers are valid Revision 2 addresses");
+            .expect("each container is a valid Revision 2 address");
         let encoded = unified.encode(&NetworkType::Main);
         assert!(encoded.starts_with("tu1"), "got {encoded}");
         let miner_address: ZcashAddress = encoded.parse().expect("the encoded address parses");
@@ -630,8 +644,9 @@ fn miner_params_reject_pq_only_and_expiring_tu_addresses() {
             },
         );
         assert!(
-            matches!(result, Err(super::MinerParamsError::InvalidAddr(_))),
-            "the address must be refused as a miner address, got {result:?}",
+            matches!(&result, Err(error @ super::MinerParamsError::InvalidAddr(_))
+                if error.to_string().contains(reason)),
+            "the address must be refused with {reason:?}, got {result:?}",
         );
     }
 }

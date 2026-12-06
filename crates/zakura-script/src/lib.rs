@@ -141,9 +141,7 @@ struct PqVerification {
     /// signature is made for one network and does not verify on another.
     network: zcash_protocol::consensus::NetworkType,
     /// The checks and digests every PQ input shares, done once for the transaction, so
-    /// each input's check takes time proportional to that input. The prepared value owns
-    /// the PQ inputs and lock time it checks, so it cannot verify another transaction's
-    /// inputs against this transaction's digests. A failure here fails
+    /// each input's check takes time proportional to that input. A failure here fails
     /// every PQ input: previous outputs that do not number one per legacy input and one per
     /// PQ input, or a transparent value pool delta that is not the value of every legacy
     /// and PQ coin spent less every legacy and PQ output created. Consensus checks that
@@ -299,9 +297,7 @@ impl<T: Deref<Target = zakura_chain::transaction::Transaction>> CachedFfiTransac
     ///
     /// The checks are those of `zcash_primitives`, which defines the PQ spend rules: the
     /// input reveals the script its coin commits to, and that script succeeds against
-    /// the v7 PQ signature digest. They also bound the whole input script, every argument
-    /// and the revealed body included, at [`zcash_script::pq::MAX_INPUT_SCRIPT_BYTES`]. The
-    /// locked Common revision must carry the limit the network decided on.
+    /// the v7 PQ signature digest.
     pub fn is_valid_pq(&self, pq_input_index: usize) -> Result<(), Error> {
         use zcash_primitives::transaction::pq::PqInputError;
 

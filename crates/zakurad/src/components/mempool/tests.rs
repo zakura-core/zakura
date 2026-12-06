@@ -181,7 +181,10 @@ fn lock_time_and_maturity_failures_start_no_cooldown() {
         None
     );
     assert_eq!(
-        transaction_ban_peer(&unattributed(TransactionError::WrongVersion)),
+        transaction_ban_peer(
+            &unattributed(TransactionError::WrongVersion),
+            &Network::Mainnet
+        ),
         None
     );
 }
@@ -232,7 +235,11 @@ fn unshielded_coinbase_spends_ban_the_peer() {
         transaction_network_upgrade: None,
         retried_after_tip_reset: false,
     };
-    assert_eq!(transaction_ban_peer(&failure), Some(peer), "{error:?}");
+    assert_eq!(
+        transaction_ban_peer(&failure, &Network::Mainnet),
+        Some(peer),
+        "{error:?}"
+    );
     assert_eq!(
         transaction_cooldown_peer(&failure, tip_height, NetworkUpgrade::Nu6_3, None),
         None

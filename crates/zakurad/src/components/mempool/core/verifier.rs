@@ -174,14 +174,20 @@ impl ConsensusVerifier {
                 Outcome::LocalFault(LocalFault::StateUnavailable)
             }
             error => {
-                let charge = if failure_bans(&error, transaction_version) {
+                let tip_upgrade = NetworkUpgrade::current(&self.network, next_height);
+                let charge = if failure_bans(
+                    &error,
+                    transaction_version,
+                    transaction_network_upgrade,
+                    tip_upgrade,
+                ) {
                     Charge::Ban
                 } else if !after_reset
                     && failure_cools_down(
                         &error,
                         transaction_version,
                         transaction_network_upgrade,
-                        NetworkUpgrade::current(&self.network, next_height),
+                        tip_upgrade,
                         upgrade_grace_period(&self.network, next_height),
                     )
                 {

@@ -1792,8 +1792,8 @@ async fn the_mempool_accepts_a_twenty_of_twenty_pq_spend() {
 ///   the spend declares NU8's branch ID, so it fails as `WrongConsensusBranchId`.
 /// - NU8 follows an upgrade before NU5, which only Regtest and a configured Testnet can
 ///   schedule: the verifier checks no branch ID before NU5, so the spend fails as
-///   `V7BundleNotActive`. `zakurad`'s mempool bans the peer for that error, so this case
-///   bans an honest peer today.
+///   `V7BundleNotActive`. The spend declares a later upgrade than the one this node
+///   verified it under, so `zakurad`'s mempool does not ban the peer for that error.
 ///
 /// The networks set no separate PQ activation height, so the errors are the same whether
 /// PQ entries activate at NU8 or at a later height.

@@ -217,7 +217,10 @@ fn failures_retried_after_a_tip_reset_ban_but_start_no_cooldown() {
     }
 
     let failure = retried(TransactionError::NoInputs, 5);
-    assert_eq!(transaction_ban_peer(&failure), Some(test_peer()));
+    assert_eq!(
+        transaction_ban_peer(&failure, &Network::Mainnet),
+        Some(test_peer())
+    );
 }
 
 /// Returns a verification failure for a transaction that [`test_peer`] relayed.
@@ -288,7 +291,7 @@ fn transaction_data_failures_ban_every_version() {
             let failure = relayed_transaction_failure(error.clone(), transaction_version);
 
             assert_eq!(
-                transaction_ban_peer(&failure),
+                transaction_ban_peer(&failure, &Network::Mainnet),
                 Some(test_peer()),
                 "{error:?}"
             );
@@ -345,7 +348,11 @@ fn upgrade_dependent_failures_ban_only_v5_and_later() {
         },
     ] {
         let v4_failure = relayed_transaction_failure(error.clone(), 4);
-        assert_eq!(transaction_ban_peer(&v4_failure), None, "{error:?}");
+        assert_eq!(
+            transaction_ban_peer(&v4_failure, &Network::Mainnet),
+            None,
+            "{error:?}"
+        );
         assert_eq!(
             transaction_cooldown_peer(
                 &v4_failure,
@@ -360,7 +367,7 @@ fn upgrade_dependent_failures_ban_only_v5_and_later() {
         for transaction_version in [5, 6, 7] {
             let failure = relayed_transaction_failure(error.clone(), transaction_version);
             assert_eq!(
-                transaction_ban_peer(&failure),
+                transaction_ban_peer(&failure, &Network::Mainnet),
                 Some(test_peer()),
                 "{error:?}"
             );
@@ -384,7 +391,11 @@ fn tip_dependent_failures_never_ban() {
     ] {
         for transaction_version in [4, 5, 6, 7] {
             let failure = relayed_transaction_failure(error.clone(), transaction_version);
-            assert_eq!(transaction_ban_peer(&failure), None, "{error:?}");
+            assert_eq!(
+                transaction_ban_peer(&failure, &Network::Mainnet),
+                None,
+                "{error:?}"
+            );
         }
     }
 }
@@ -394,7 +405,11 @@ fn sprout_deposits_start_cooldowns() {
     let error = TransactionError::DisabledAddToSproutPool;
     for transaction_version in [4, 5, 6, 7] {
         let failure = relayed_transaction_failure(error.clone(), transaction_version);
-        assert_eq!(transaction_ban_peer(&failure), None, "{error:?}");
+        assert_eq!(
+            transaction_ban_peer(&failure, &Network::Mainnet),
+            None,
+            "{error:?}"
+        );
         assert_eq!(
             transaction_cooldown_peer(
                 &failure,
@@ -576,7 +591,10 @@ fn transactions_for_the_previous_upgrade_start_no_cooldown_in_its_grace_period()
 
     // The grace period does not change bans.
     let v5_script_failure = failure(script_invalid, 5, Some(NetworkUpgrade::Nu6_3));
-    assert_eq!(transaction_ban_peer(&v5_script_failure), Some(test_peer()));
+    assert_eq!(
+        transaction_ban_peer(&v5_script_failure, &Network::Mainnet),
+        Some(test_peer())
+    );
 }
 
 /// Branch mismatches receive no penalty in either direction.
@@ -599,7 +617,7 @@ fn branch_id_mismatches_never_start_cooldowns() {
         (None, None),
     ] {
         let failure = failure(transaction_network_upgrade);
-        assert_eq!(transaction_ban_peer(&failure), None);
+        assert_eq!(transaction_ban_peer(&failure, &Network::Mainnet), None);
         assert_eq!(
             transaction_cooldown_peer(&failure, tip_height, NetworkUpgrade::Nu6_3, None),
             cooldown_peer,
@@ -4201,7 +4219,12 @@ fn a_body_that_passed_once_draws_no_charge_on_a_new_tip() {
 
     // A v5 body built for the upgrade before the receiver's tip.
     let wrong_branch = TransactionError::WrongConsensusBranchId;
-    assert!(!failure_bans(&wrong_branch, 5));
+    assert!(!failure_bans(
+        &wrong_branch,
+        5,
+        Some(NetworkUpgrade::Nu6),
+        NetworkUpgrade::Nu6_1,
+    ));
     assert!(!failure_cools_down(
         &wrong_branch,
         5,
@@ -4213,7 +4236,12 @@ fn a_body_that_passed_once_draws_no_charge_on_a_new_tip() {
     // A v4 body whose signature or proof fails under the receiver's new
     // upgrade, inside the grace window after it activated.
     let upgrade_dependent = TransactionError::SaplingVerificationFailed;
-    assert!(!failure_bans(&upgrade_dependent, 4));
+    assert!(!failure_bans(
+        &upgrade_dependent,
+        4,
+        None,
+        NetworkUpgrade::Nu6_1,
+    ));
     assert!(!failure_cools_down(
         &upgrade_dependent,
         4,
@@ -4243,7 +4271,7 @@ fn pq_spend_failures_an_honest_peer_can_cause_never_ban() {
         NonStandardSigops { sigops: 4_001 },
         TransparentInputNotFound,
     ] {
-        assert!(!failure_bans(&error, 7), "{error:?}");
+        assert!(!failure_bans(&error, 7, Some(Nu8), Nu8), "{error:?}");
         assert!(
             !failure_cools_down(&error, 7, Some(Nu8), Nu8, None),
             "{error:?}"
@@ -4252,7 +4280,7 @@ fn pq_spend_failures_an_honest_peer_can_cause_never_ban() {
 
     // NU8 follows NU7, as on a public network. A node one block behind verifies the spend
     // under NU7, and the spend declares NU8.
-    assert!(!failure_bans(&WrongConsensusBranchId, 7));
+    assert!(!failure_bans(&WrongConsensusBranchId, 7, Some(Nu8), Nu7));
     assert!(!failure_cools_down(
         &WrongConsensusBranchId,
         7,
@@ -4264,20 +4292,61 @@ fn pq_spend_failures_an_honest_peer_can_cause_never_ban() {
 
 /// Where NU8 follows an upgrade before NU5, which only Regtest and a configured Testnet can
 /// schedule, the verifier checks no branch ID one block before NU8. A valid v7 spend from a
-/// peer one block ahead then fails as `V7BundleNotActive`, which bans the peer. This pins
-/// today's ban of an honest peer, so the fix that removes it shows the change.
-/// zakura-consensus's PQ tests pin the error.
+/// peer one block ahead then fails as `V7BundleNotActive`. The spend declares NU8, a later
+/// upgrade than the one this node verified it under, so the failure draws neither a ban nor
+/// a cooldown. A v7 transaction whose bundle is inactive under the upgrade it declares still
+/// bans its relayer. zakura-consensus's PQ tests pin the error.
 #[test]
-fn a_valid_v7_spend_one_block_before_nu8_after_a_pre_nu5_upgrade_bans_its_relayer() {
+fn a_valid_v7_spend_one_block_before_nu8_after_a_pre_nu5_upgrade_draws_no_charge() {
+    use zakura_chain::parameters::NetworkUpgrade::{Canopy, Nu7, Nu8};
     use zakura_chain::transaction::v7::BundleKind;
     use zakura_consensus::error::TransactionError;
 
-    use crate::components::mempool::failure_bans;
+    use crate::components::mempool::{failure_bans, failure_cools_down};
 
-    assert!(failure_bans(
-        &TransactionError::V7BundleNotActive(BundleKind::Transparent),
-        7
-    ));
+    let error = TransactionError::V7BundleNotActive(BundleKind::Transparent);
+
+    // This node's next block is Canopy, and the spend declares NU8.
+    assert!(!failure_bans(&error, 7, Some(Nu8), Canopy));
+    assert!(!failure_cools_down(&error, 7, Some(Nu8), Canopy, None));
+
+    // The transaction declares the upgrade this node verified it under.
+    assert!(failure_bans(&error, 7, Some(Nu7), Nu7));
+}
+
+/// The legacy pool judges a failure under the upgrade of the block the transaction was
+/// verified for, which is the block after the failure's tip height. On a Regtest that sets
+/// only `nu8`, the block before NU8 is Canopy, so the valid v7 spend that fails there bans
+/// no peer. A v7 transaction that fails the same way at the activation height bans its
+/// relayer.
+#[test]
+fn a_ban_is_judged_under_the_upgrade_of_the_block_after_the_failures_tip() {
+    use zakura_chain::parameters::testnet::ConfiguredActivationHeights;
+    use zakura_chain::transaction::v7::BundleKind;
+
+    let regtest = Network::new_regtest(
+        ConfiguredActivationHeights {
+            nu8: Some(10),
+            ..Default::default()
+        }
+        .into(),
+    );
+    let failure = |tip_height| TransactionDownloadVerifyError::Invalid {
+        error: TransactionError::V7BundleNotActive(BundleKind::Transparent),
+        advertiser_addr: Some(test_peer()),
+        tip_height: Some(block::Height(tip_height)),
+        transaction_version: 7,
+        transaction_network_upgrade: Some(NetworkUpgrade::Nu8),
+        retried_after_tip_reset: false,
+    };
+
+    // Verified for block 9, the last block before NU8.
+    assert_eq!(transaction_ban_peer(&failure(8), &regtest), None);
+    // Verified for block 10, the first NU8 block.
+    assert_eq!(
+        transaction_ban_peer(&failure(9), &regtest),
+        Some(test_peer())
+    );
 }
 
 /// A consensus-invalid PQ input script bans the peer that relayed its v7 transaction,
@@ -4286,6 +4355,7 @@ fn a_valid_v7_spend_one_block_before_nu8_after_a_pre_nu5_upgrade_bans_its_relaye
 /// error. zakura-consensus's PQ tests pin the error for each case.
 #[test]
 fn pq_script_failures_ban_the_relayer() {
+    use zakura_chain::parameters::NetworkUpgrade::Nu8;
     use zakura_consensus::error::TransactionError;
 
     use crate::components::mempool::failure_bans;
@@ -4293,5 +4363,5 @@ fn pq_script_failures_ban_the_relayer() {
     let script_failure = TransactionError::Script(zakura_script::Error::Pq(
         "PQ input failed: spending script failed".to_string(),
     ));
-    assert!(failure_bans(&script_failure, 7));
+    assert!(failure_bans(&script_failure, 7, Some(Nu8), Nu8));
 }

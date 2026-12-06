@@ -306,7 +306,7 @@ fn scored_failures_ban_unless_they_depend_on_the_tip() {
                     && !is_scored_but_never_bans(&error))
                     || is_unscored_but_bans(&error);
                 prop_assert_eq!(
-                    transaction_ban_peer(&failure),
+                    transaction_ban_peer(&failure, &Network::Mainnet),
                     should_ban.then_some(peer),
                     "{:?}",
                     error

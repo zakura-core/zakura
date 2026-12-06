@@ -163,19 +163,37 @@ pub(crate) fn is_estimated_close_to_network_tip(chain_tip_change: &ChainTipChang
 /// Returns the peer to ban for `error`, if the failure does not depend on this
 /// node's chain tip.
 ///
-/// [`peer_action`] decides which failures ban.
-fn transaction_ban_peer(error: &TransactionDownloadVerifyError) -> Option<PeerSocketAddr> {
+/// [`peer_action`] decides which failures ban. The verifier checked the
+/// transaction for the block after the failure's tip height, so that block's
+/// upgrade on `network` is the upgrade the failure is judged under, even if
+/// the best tip has moved since.
+fn transaction_ban_peer(
+    error: &TransactionDownloadVerifyError,
+    network: &Network,
+) -> Option<PeerSocketAddr> {
     let TransactionDownloadVerifyError::Invalid {
         error,
         advertiser_addr: Some(advertiser_addr),
+        tip_height,
         transaction_version,
+        transaction_network_upgrade,
         ..
     } = error
     else {
         return None;
     };
 
-    failure_bans(error, *transaction_version).then_some(*advertiser_addr)
+    let verified_height = tip_height
+        .and_then(|height| height + 1)
+        .unwrap_or(Height(0));
+
+    failure_bans(
+        error,
+        *transaction_version,
+        *transaction_network_upgrade,
+        NetworkUpgrade::current(network, verified_height),
+    )
+    .then_some(*advertiser_addr)
 }
 
 /// Whether `error` is a failure on this node that says nothing about the
@@ -193,12 +211,21 @@ pub(crate) fn is_local_failure(error: &TransactionError) -> bool {
 }
 
 /// Whether a verification failure with `error` bans the peer that relayed a
-/// transaction of `transaction_version`. Both pools use this. See
-/// [`peer_action`].
-pub(crate) fn failure_bans(error: &TransactionError, transaction_version: u32) -> bool {
+/// transaction of `transaction_version` declaring
+/// `transaction_network_upgrade`. The transaction was verified for the block
+/// whose upgrade is `tip_upgrade`. Both pools use this. See [`peer_action`].
+pub(crate) fn failure_bans(
+    error: &TransactionError,
+    transaction_version: u32,
+    transaction_network_upgrade: Option<NetworkUpgrade>,
+    tip_upgrade: NetworkUpgrade,
+) -> bool {
     match peer_action(error) {
         PeerAction::Ban => true,
         PeerAction::BanV5AndLater => transaction_version >= 5,
+        PeerAction::BanUnlessLaterUpgrade => {
+            transaction_network_upgrade.is_none_or(|upgrade| upgrade <= tip_upgrade)
+        }
         PeerAction::Cooldown | PeerAction::Ignore => false,
     }
 }
@@ -220,7 +247,7 @@ pub(crate) fn failure_cools_down(
     let cools_down = match peer_action(error) {
         PeerAction::Cooldown => true,
         PeerAction::BanV5AndLater => transaction_version < 5,
-        PeerAction::Ban | PeerAction::Ignore => false,
+        PeerAction::Ban | PeerAction::BanUnlessLaterUpgrade | PeerAction::Ignore => false,
     };
     if !cools_down {
         return false;
@@ -343,6 +370,16 @@ enum PeerAction {
     /// verifies under the upgrade the transaction declares.
     BanV5AndLater,
 
+    /// Ban the peer, unless the transaction declares a later upgrade than the
+    /// one this node verified it under.
+    ///
+    /// The failure depends on the verifying upgrade. The verifier rejects a
+    /// branch ID that differs from this node's upgrade before it reaches the
+    /// failing check, except below NU5, where it compares no branch ID. A
+    /// node whose tip lags the network there verifies a valid transaction
+    /// built for a later upgrade under its own, earlier one.
+    BanUnlessLaterUpgrade,
+
     /// Start a transaction cooldown. The failure depends on this node's tip,
     /// which can differ from the relaying peer's tip.
     Cooldown,
@@ -383,12 +420,19 @@ fn peer_action(error: &TransactionError) -> PeerAction {
         | NonCoinbaseHasCoinbaseInput
         | NonCoinbaseHasNullPrevout => Ban,
 
-        // ZIP 248 rules on a v7 transaction's bundles and value pool deltas. A v7
-        // transaction commits to its branch ID, which must match this node's, so these
-        // do not depend on the peer's upgrade; the spent outputs that the transparent
-        // delta is checked against are fixed by their outpoints.
-        V7BundleNotActive(_)
-        | V7DeltaWithoutBundle(_)
+        // A ZIP 248 bundle that this node's upgrade does not activate. Where the bundle's
+        // upgrade follows an upgrade before NU5, which only Regtest and a configured
+        // Testnet can schedule, the verifier compares no branch ID one block before the
+        // activation, so a node one block behind refuses a valid v7 transaction with
+        // this error.
+        V7BundleNotActive(_) => BanUnlessLaterUpgrade,
+
+        // The other ZIP 248 rules on a v7 transaction's bundles and value pool deltas.
+        // They run after the bundle activation check, and no bundle activates before
+        // NU8, so the branch ID that the transaction commits to matched this node's.
+        // These do not depend on the peer's upgrade; the spent outputs that the
+        // transparent delta is checked against are fixed by their outpoints.
+        V7DeltaWithoutBundle(_)
         | V7UnbalancedValuePoolDeltas
         | V7FeeAddsValue
         | V7RuleViolated(_)
@@ -1098,7 +1142,7 @@ impl Service<Request> for Mempool {
                     Ok(Err(boxed_err)) => {
                         let (tx_id, error) = *boxed_err;
                         let zcashd_compat_peer_ips = &self.zcashd_compat_peer_ips;
-                        let ban_peer = transaction_ban_peer(&error).filter(|peer| {
+                        let ban_peer = transaction_ban_peer(&error, network).filter(|peer| {
                             !is_zcashd_compat_peer(zcashd_compat_peer_ips, *peer)
                                 && !self.unconditional_peers.contains(peer.ip())
                         });

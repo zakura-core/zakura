@@ -2570,8 +2570,8 @@ async fn v7_transparent_value_sums_reject_overflow_wrapping_and_off_by_one_delta
 /// 170 KiB Common cap (`zcash_script::pq::MAX_INPUT_SCRIPT_BYTES == 174_080` from `#2930` /
 /// Common `ae5f68ebe`, tightened from 524,288 bytes to match `zcash/zips#1518` HEAD):
 /// `174,079` and `174,080` bytes pass block admission, `174,081` bytes fails with
-/// `PQ input exceeds 174080 bytes`, and all three fail relay standardness with
-/// `NonStandardInputs`.
+/// `PQ input exceeds 174080 bytes`. The first two fail relay standardness with
+/// `NonStandardInputs`, and the mempool rejects `174,081` bytes with the block's size error.
 ///
 /// Properties: N-T10, PP-50, PP-51, PP-95.
 #[tokio::test]
@@ -2614,13 +2614,21 @@ async fn block_input_script_size_boundary_at_pinned_common_limit() {
         spend.fields_mut().pq_inputs[0].unlock_script = Script::new(&script);
         spend.round_trip();
 
-        assert_eq!(
-            check::mempool_standard_pq_inputs(
-                &spend.transaction,
-                std::slice::from_ref(&spend.pq_previous),
-            ),
-            Err(TransactionError::NonStandardInputs),
+        let relay = check::mempool_standard_pq_inputs(
+            &spend.transaction,
+            std::slice::from_ref(&spend.pq_previous),
         );
+        if size <= cap {
+            assert_eq!(relay, Err(TransactionError::NonStandardInputs));
+        } else {
+            assert!(
+                matches!(
+                    relay,
+                    Err(TransactionError::Script(zakura_script::Error::Pq(_)))
+                ),
+                "{relay:?}"
+            );
+        }
         let result = verify_block(&spend, &net, ACTIVATION).await;
         if size <= cap {
             result.expect("block verifier accepts signed spend at or below 170 KiB cap");

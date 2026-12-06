@@ -1031,7 +1031,9 @@ pub trait RpcServer {
     #[method(name = "getdifficulty")]
     async fn get_difficulty(&self) -> Result<f64>;
 
-    /// Returns the list of individual payment addresses given a unified address.
+    /// Lists the Orchard, Sapling, P2PKH and P2SH payment addresses in a unified address.
+    /// Post-quantum receivers are omitted. A valid non-expiring address
+    /// containing only a post-quantum receiver returns an empty object.
     ///
     /// zcashd reference: [`z_listunifiedreceivers`](https://zcash.github.io/rpc/z_listunifiedreceivers.html)
     /// method: post

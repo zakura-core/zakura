@@ -48,8 +48,8 @@ pub struct Config {
     /// Limited to `MAX_USER_COINBASE_DATA_LEN` bytes.
     pub extra_coinbase_data: Option<ExtraCoinbaseData>,
 
-    /// Optional shielded memo that Zakura will include in the output of a shielded coinbase
-    /// transaction. Limited to 512 bytes.
+    /// Optional memo of up to 512 bytes for the shielded coinbase output. Anyone can read
+    /// this memo from the mined block using the public coinbase outgoing viewing key.
     ///
     /// Applies only if [`Self::miner_address`] contains a shielded component.
     pub miner_memo: Option<String>,

@@ -275,7 +275,7 @@ pub(crate) static METHODS: &[(&str, openrpc::RpcMethod)] = &[
     deprecated: false,
 }),
 ("z_listunifiedreceivers", openrpc::RpcMethod {
-    description: "Returns the list of individual payment addresses given a unified address.\n\nzcashd reference: [`z_listunifiedreceivers`](https://zcash.github.io/rpc/z_listunifiedreceivers.html)\nmethod: post\ntags: wallet\n\n# Parameters\n\n- `address`: (string, required) The zcash unified address to get the list from.\n\n# Notes\n\n- No notes\n",
+    description: "Lists the Orchard, Sapling, P2PKH and P2SH payment addresses in a unified address.\nPost-quantum receivers are omitted. A valid non-expiring address\ncontaining only a post-quantum receiver returns an empty object.\n\nzcashd reference: [`z_listunifiedreceivers`](https://zcash.github.io/rpc/z_listunifiedreceivers.html)\nmethod: post\ntags: wallet\n\n# Parameters\n\n- `address`: (string, required) The zcash unified address to get the list from.\n\n# Notes\n\n- No notes\n",
     params: |_g| vec![
         _g.param::<String>("address", crate::methods::PARAM_ADDRESS_DESC, true),
     ],

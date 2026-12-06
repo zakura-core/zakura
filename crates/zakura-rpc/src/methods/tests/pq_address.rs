@@ -33,7 +33,7 @@ use zakura_state::{
 };
 
 use zcash_address::unified::{
-    Address, Encoding, MetadataItem, PqReceiver, PqScheme, Receiver, Revision, Uitem,
+    Address, Container, Encoding, MetadataItem, PqReceiver, PqScheme, Receiver, Revision, Uitem,
 };
 use zcash_protocol::consensus::NetworkType;
 
@@ -72,6 +72,39 @@ fn pq_address_with_expiry(seed: u8) -> String {
 
 fn pq_receiver(seed: u8) -> Receiver {
     Receiver::PqTransparent(PqReceiver::new(PqScheme::Bonsai, key(seed).commitment))
+}
+
+/// The receiver list exposes only the supported addresses in a mixed UA.
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_z_listunifiedreceivers_omits_pq_receivers() {
+    let _init_guard = zakura_test::init();
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    let (rpc, _) = mock_rpc(
+        Network::Mainnet,
+        MockService::build().for_unit_tests(),
+        MockService::build().for_unit_tests(),
+        MockService::build().for_unit_tests(),
+        NoChainTip,
+        rx,
+    );
+
+    let pq = Uitem::Data(pq_receiver(7));
+    // Orchard-only address from the ZIP 316 test vectors.
+    let orchard_address = "u10c5q7qkhu6f0ktaz7jqu4sfsujg0gpsglzudmy982mku7t0uma52jmsaz8h24a3wa7p0jwtsjqt8shpg25cvyexzlsw3jtdz4v6w70lv";
+    let (_, _, orchard) = Address::decode(orchard_address).unwrap();
+    for (items, expected) in [
+        (vec![pq.clone()], serde_json::json!({})),
+        (
+            vec![pq, orchard.items_as_parsed()[0].clone()],
+            serde_json::json!({ "orchard": orchard_address }),
+        ),
+    ] {
+        let response = rpc
+            .z_list_unified_receivers(mainnet_r2(items))
+            .await
+            .unwrap();
+        assert_eq!(serde_json::to_value(response).unwrap(), expected);
+    }
 }
 
 fn t_address() -> transparent::Address {

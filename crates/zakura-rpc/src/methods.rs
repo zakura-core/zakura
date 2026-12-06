@@ -4648,8 +4648,8 @@ where
         use zcash_address::unified::Container;
 
         // Common's decoder enforces the ZIP 316 container rules, the PQ receiver rules of
-        // zcash/zips#1518 and the Bech32m case and padding rules, so the loop below checks
-        // only the bytes of each receiver it answers with.
+        // zcash/zips#1518 and the BIP 350 case and padding rules of Revision 2 strings, so
+        // the loop below checks only the bytes of each receiver it answers with.
         let (network, _revision, unified_address): (
             zcash_protocol::consensus::NetworkType,
             zcash_address::unified::Revision,

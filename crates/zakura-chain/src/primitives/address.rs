@@ -80,9 +80,9 @@ impl zcash_address::TryFromAddress for Address {
     /// transparent ZIP (zcash/zips#1518), so this conversion does not repeat them: item
     /// order and duplicates, the typecodes each revision defines (Revision 0 has no PQ
     /// receiver), the receivers forbidden beside a PQ receiver (P2PKH, P2SH and Sapling),
-    /// MUST-understand metadata, and the Bech32m case and padding rules. This conversion
-    /// checks only what the decoder leaves to the Consumer: the bytes of each receiver the
-    /// node uses.
+    /// MUST-understand metadata, and the BIP 350 case and padding rules of Revision 2
+    /// strings. This conversion checks only what the decoder leaves to the Consumer: the
+    /// bytes of each receiver the node uses.
     ///
     /// [ZIP 316]: https://zips.z.cash/zip-0316
     fn try_from_unified(

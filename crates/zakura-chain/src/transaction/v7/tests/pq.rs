@@ -899,4 +899,442 @@ mod with_pq {
             prop_assert_eq!(auth.0.as_slice(), common_auth.as_bytes());
         }
     }
+
+    fn arb_mixed_utxo() -> impl Strategy<Value = transparent::Utxo> {
+        let legacy = (
+            0i64..=100_000_000i64,
+            vec(any::<u8>(), 0..=40),
+            0u32..1_000_000u32,
+            any::<bool>(),
+        )
+            .prop_map(|(val, script_bytes, h, from_cb)| {
+                transparent::Utxo::new(
+                    transparent::Output::new(
+                        val.try_into().expect("valid non-negative amount"),
+                        transparent::Script::new(&script_bytes),
+                    ),
+                    block::Height(h),
+                    from_cb,
+                )
+            });
+
+        let pq = (
+            0i64..=100_000_000i64,
+            any::<[u8; transparent::PQ_COMMITMENT_BYTES]>(),
+            0u32..1_000_000u32,
+            any::<bool>(),
+        )
+            .prop_map(|(val, commitment, h, from_cb)| {
+                transparent::Utxo::new_pq(
+                    transparent::PqOutput {
+                        value: val.try_into().expect("valid non-negative amount"),
+                        lock: transparent::PqLock {
+                            parameters: transparent::PqParameters::Bonsai,
+                            commitment,
+                        },
+                    },
+                    block::Height(h),
+                    from_cb,
+                )
+            });
+
+        prop_oneof![legacy, pq]
+    }
+
+    fn arb_network_kind() -> impl Strategy<Value = crate::parameters::NetworkKind> {
+        prop_oneof![
+            Just(crate::parameters::NetworkKind::Mainnet),
+            Just(crate::parameters::NetworkKind::Testnet),
+            Just(crate::parameters::NetworkKind::Regtest),
+        ]
+    }
+
+    /// Independent ZIP 248 + protocol ZIP PQ signature digest computation from raw fields,
+    /// without calling Common's or Zakura's sighasher.
+    fn independent_zip_pq_sighash(
+        tx: &Transaction,
+        prev_legacy: &[transparent::Output],
+        prev_pq: &[transparent::PqOutput],
+        input_index: usize,
+    ) -> [u8; 32] {
+        let mut amounts = Vec::new();
+        let mut scripts = Vec::new();
+        for o in prev_legacy {
+            amounts.extend_from_slice(&i64::from(o.value).to_le_bytes());
+            let spk = o.lock_script.as_raw_bytes();
+            scripts.extend(super::super::compact_size(super::super::usize_to_u64(
+                spk.len(),
+            )));
+            scripts.extend_from_slice(spk);
+        }
+        let encode_pq_coin = |o: &transparent::PqOutput| {
+            let mut buf = Vec::with_capacity(transparent::PQ_OUTPUT_BYTES);
+            buf.extend_from_slice(&i64::from(o.value).to_le_bytes());
+            buf.extend_from_slice(&[o.lock.parameters.format(), o.lock.parameters.scheme()]);
+            buf.extend_from_slice(&o.lock.commitment);
+            buf
+        };
+        let mut pq_spent_bytes = Vec::new();
+        for o in prev_pq {
+            pq_spent_bytes.extend(encode_pq_coin(o));
+        }
+        let pq_in = &tx.pq_inputs()[input_index];
+        let mut prevout = Vec::with_capacity(36);
+        prevout.extend_from_slice(&pq_in.outpoint.hash.0);
+        prevout.extend_from_slice(&pq_in.outpoint.index.to_le_bytes());
+        let coin = encode_pq_coin(&prev_pq[input_index]);
+        let idx = u16::try_from(input_index).expect("input index fits u16");
+
+        blake(
+            b"ZcashSigHash_v7_",
+            &[
+                &[0],
+                &tx.hash().0,
+                &blake(b"ZTxTrAmountsHash", &[&amounts]),
+                &blake(b"ZTxTrScriptsHash", &[&scripts]),
+                &blake(b"ZTxPqSpentOutHsh", &[&pq_spent_bytes]),
+                &[0, 0],
+                b"ZTxPqSigContext_",
+                &prevout,
+                &coin,
+                &pq_in.sequence.to_le_bytes(),
+                &idx.to_le_bytes(),
+            ],
+        )
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 64, failure_persistence: None, ..ProptestConfig::default() })]
+
+        /// Structural and lookup-key invariants for mixed legacy and PQ UTXOs.
+        ///
+        /// Properties: N-T15, PP-19, PP-24.
+        #[test]
+        fn prop_utxo_pq_lock_invariants_and_lookup_key_roundtrip(
+            utxo in arb_mixed_utxo(),
+        ) {
+            prop_assert_eq!(std::mem::size_of::<transparent::Utxo>(), 48);
+            if let Some(pq_out) = utxo.pq_output() {
+                prop_assert!(utxo.is_pq());
+                prop_assert_eq!(
+                    utxo.output.lock_script.as_raw_bytes(),
+                    transparent::PQ_COIN_LEGACY_SCRIPT
+                );
+                prop_assert_eq!(pq_out.value, utxo.output.value);
+
+                let key = pq_out.lock.lookup_key();
+                prop_assert_eq!(key.len(), transparent::PQ_LOOKUP_KEY_BYTES);
+                prop_assert_eq!(key[0], 0);
+                prop_assert_eq!(key[1], 1);
+                prop_assert_eq!(&key[2..], &pq_out.lock.commitment);
+                prop_assert_eq!(transparent::PqLock::from_lookup_key(&key), Some(pq_out.lock));
+            } else {
+                prop_assert!(!utxo.is_pq());
+                prop_assert!(utxo.pq_lock.is_none());
+            }
+        }
+
+        /// Output numbering places legacy outputs at `0..n` and PQ outputs at `n..n+m`,
+        /// matching both `new_transaction_ordered_outputs` and `created_utxo`.
+        ///
+        /// Properties: N-T15, PP-18.
+        #[test]
+        fn prop_utxo_outpoint_numbering_legacy_then_pq(
+            n_legacy in 0usize..8,
+            n_pq in 0usize..8,
+            seed in any::<u8>(),
+        ) {
+            let legacy_outputs: Vec<transparent::Output> = (0..n_legacy)
+                .map(|i| {
+                    transparent::Output::new(
+                        (1_000 + i as i64).try_into().unwrap(),
+                        transparent::Script::new(&[0x51]),
+                    )
+                })
+                .collect();
+            let pq_outputs: Vec<transparent::PqOutput> = (0..n_pq)
+                .map(|j| transparent::PqOutput {
+                    value: (2_000 + j as i64).try_into().unwrap(),
+                    lock: transparent::PqLock {
+                        parameters: transparent::PqParameters::Bonsai,
+                        commitment: [seed.wrapping_add(j as u8); transparent::PQ_COMMITMENT_BYTES],
+                    },
+                })
+                .collect();
+
+            let tx = Transaction::V7 {
+                network_upgrade: NetworkUpgrade::Nu8,
+                lock_time: crate::transaction::LockTime::unlocked(),
+                expiry_height: block::Height(0),
+                inputs: Vec::new(),
+                outputs: legacy_outputs.clone(),
+                sapling_shielded_data: None,
+                orchard_shielded_data: None,
+                ironwood_shielded_data: None,
+                v7_fields: Box::new(V7Fields {
+                    pq_outputs: pq_outputs.clone(),
+                    ..V7Fields::default()
+                }),
+            };
+
+            let tx_hash = tx.hash();
+            let ordered =
+                transparent::new_transaction_ordered_outputs(&tx, tx_hash, 1, block::Height(10));
+            prop_assert_eq!(ordered.len(), n_legacy + n_pq);
+
+            for (i, expected_legacy) in legacy_outputs.iter().enumerate() {
+                let idx = u32::try_from(i).unwrap();
+                let op = transparent::OutPoint { hash: tx_hash, index: idx };
+                let got = &ordered[&op].utxo;
+                prop_assert!(!got.is_pq());
+                prop_assert_eq!(&got.output, expected_legacy);
+                prop_assert_eq!(
+                    transparent::created_utxo(&tx, idx, block::Height(10), 1),
+                    Some(ordered[&op].clone())
+                );
+            }
+            for (j, expected_pq) in pq_outputs.iter().enumerate() {
+                let idx = u32::try_from(n_legacy + j).unwrap();
+                let op = transparent::OutPoint { hash: tx_hash, index: idx };
+                let got = &ordered[&op].utxo;
+                prop_assert!(got.is_pq());
+                prop_assert_eq!(got.pq_output(), Some(*expected_pq));
+                prop_assert_eq!(
+                    transparent::created_utxo(&tx, idx, block::Height(10), 1),
+                    Some(ordered[&op].clone())
+                );
+            }
+            let oob = u32::try_from(n_legacy + n_pq).unwrap();
+            prop_assert_eq!(transparent::created_utxo(&tx, oob, block::Height(10), 1), None);
+        }
+
+        /// Differential Zakura vs Common v7 encoding, txid, auth digest, witness separation,
+        /// and independent ZIP PQ signature digest across arbitrary transparent list shapes.
+        ///
+        /// Properties: N-T15, PP-29, PP-30, PP-31, PP-32, PP-33, PP-34, PP-35, PP-36.
+        #[test]
+        fn prop_differential_zakura_vs_common_v7_tx_and_digests(
+            n_lin in 0usize..=2,
+            n_lout in 0usize..=2,
+            n_pqin in 0usize..=2,
+            n_pqout in 0usize..=2,
+            lock_time_val in 0u32..500_000u32,
+            expiry_val in 0u32..500_000u32,
+            commit_seed in any::<u8>(),
+            pq_script in vec(any::<u8>(), 1..=64),
+        ) {
+            prop_assume!(n_lin + n_lout + n_pqin + n_pqout > 0);
+
+            let inputs: Vec<transparent::Input> = (0..n_lin)
+                .map(|i| transparent::Input::PrevOut {
+                    outpoint: transparent::OutPoint {
+                        hash: crate::transaction::Hash([0x10 + i as u8; 32]),
+                        index: i as u32,
+                    },
+                    unlock_script: transparent::Script::new(&[0x51]),
+                    sequence: 0xffff_fffe,
+                })
+                .collect();
+            let outputs: Vec<transparent::Output> = (0..n_lout)
+                .map(|i| {
+                    transparent::Output::new(
+                        (1_000 + i as i64).try_into().unwrap(),
+                        transparent::Script::new(&[0x51]),
+                    )
+                })
+                .collect();
+            let pq_inputs: Vec<transparent::PqInput> = (0..n_pqin)
+                .map(|i| transparent::PqInput {
+                    outpoint: transparent::OutPoint {
+                        hash: crate::transaction::Hash([0x40 + i as u8; 32]),
+                        index: i as u32,
+                    },
+                    sequence: 0xffff_fffe - i as u32,
+                    unlock_script: transparent::Script::new(&pq_script),
+                })
+                .collect();
+            let pq_outputs: Vec<transparent::PqOutput> = (0..n_pqout)
+                .map(|i| transparent::PqOutput {
+                    value: (2_000 + i as i64).try_into().unwrap(),
+                    lock: transparent::PqLock {
+                        parameters: transparent::PqParameters::Bonsai,
+                        commitment: [commit_seed.wrapping_add(i as u8); 32],
+                    },
+                })
+                .collect();
+
+            // ZIP 248 omits lock_time when both input lists are empty, so require unlocked.
+            let lock_time = if n_lin + n_pqin > 0 {
+                crate::transaction::LockTime::Height(block::Height(lock_time_val))
+            } else {
+                crate::transaction::LockTime::unlocked()
+            };
+
+            let tx = Transaction::V7 {
+                network_upgrade: NetworkUpgrade::Nu8,
+                lock_time,
+                expiry_height: block::Height(expiry_val),
+                inputs,
+                outputs,
+                sapling_shielded_data: None,
+                orchard_shielded_data: None,
+                ironwood_shielded_data: None,
+                v7_fields: Box::new(V7Fields {
+                    value_deltas: crate::transaction::v7::ValueDeltas::default(),
+                    coinbase: None,
+                    pq_inputs,
+                    pq_outputs,
+                }),
+            };
+
+            let zakura_bytes = tx.zcash_serialize_to_vec().expect("zakura serialize");
+            let zakura_rt = decode(&zakura_bytes).expect("zakura deserialize");
+            prop_assert_eq!(tx.hash(), zakura_rt.hash());
+            prop_assert_eq!(tx.auth_digest(), zakura_rt.auth_digest());
+
+            let common_tx = common_read(&zakura_bytes).expect("common decodes zakura v7 bytes");
+            let mut common_bytes = Vec::new();
+            common_tx.write(&mut common_bytes).expect("common serialize");
+            prop_assert_eq!(&zakura_bytes, &common_bytes);
+            prop_assert_eq!(tx.hash().0, *common_tx.txid().as_ref());
+            let zakura_auth = tx.auth_digest().expect("v7 auth digest");
+            let common_auth = common_tx.auth_commitment();
+            prop_assert_eq!(zakura_auth.0.as_slice(), common_auth.as_bytes());
+
+            if n_pqin > 0 {
+                // Mutating a PQ unlock script leaves TXID unchanged and changes AuthDigest.
+                let mut mutated = tx.clone();
+                let first_script = &mut fields_mut(&mut mutated).pq_inputs[0].unlock_script;
+                let mut s = first_script.as_raw_bytes().to_vec();
+                s[0] ^= 0xff;
+                *first_script = transparent::Script::new(&s);
+                prop_assert_eq!(tx.hash(), mutated.hash());
+                prop_assert_ne!(tx.auth_digest(), mutated.auth_digest());
+
+                // Compare Zakura's `v7_pq_input_sighash` against the independent ZIP formula.
+                let prev_legacy: Vec<transparent::Output> = (0..n_lin)
+                    .map(|i| {
+                        transparent::Output::new(
+                            (5_000 + i as i64).try_into().unwrap(),
+                            transparent::Script::new(&[0x51]),
+                        )
+                    })
+                    .collect();
+                let prev_pq: Vec<transparent::PqOutput> = (0..n_pqin)
+                    .map(|i| transparent::PqOutput {
+                        value: (6_000 + i as i64).try_into().unwrap(),
+                        lock: transparent::PqLock {
+                            parameters: transparent::PqParameters::Bonsai,
+                            commitment: [0xaa_u8.wrapping_add(i as u8); 32],
+                        },
+                    })
+                    .collect();
+                let d0 = tx
+                    .v7_pq_input_sighash(&prev_legacy, &prev_pq, HashType::ALL, 0)
+                    .expect("input 0 sighash");
+                prop_assert_eq!(
+                    d0.0,
+                    independent_zip_pq_sighash(&tx, &prev_legacy, &prev_pq, 0)
+                );
+                if n_pqin > 1 {
+                    let d1 = tx
+                        .v7_pq_input_sighash(&prev_legacy, &prev_pq, HashType::ALL, 1)
+                        .expect("input 1 sighash");
+                    prop_assert_eq!(
+                        d1.0,
+                        independent_zip_pq_sighash(&tx, &prev_legacy, &prev_pq, 1)
+                    );
+                    prop_assert_ne!(d0, d1);
+                }
+            }
+        }
+
+        /// Differential parity between `zakura_chain::transparent::PqAddress` and Common's
+        /// `zcash_address::unified::pq_lookup` across networks, schemes, and commitments.
+        ///
+        /// Properties: N-T15, PP-25.
+        #[test]
+        fn prop_pq_address_matches_common_pq_lookup(
+            net_kind in arb_network_kind(),
+            scheme_byte in any::<u8>(),
+            commitment in any::<[u8; 32]>(),
+        ) {
+            use zcash_address::unified::{pq_lookup, PqReceiver, PqScheme};
+            use zcash_protocol::consensus::NetworkType;
+
+            let net_type: NetworkType = net_kind.into();
+            let receiver = PqReceiver::new(PqScheme::from_byte(scheme_byte), commitment);
+            let encoded = pq_lookup::encode(net_type, receiver);
+
+            let parsed_zakura = transparent::PqAddress::parse(&encoded, net_kind)
+                .expect("zakura parses common encoding");
+            let parsed_common = pq_lookup::parse(&encoded, net_type)
+                .expect("common parses own encoding");
+
+            prop_assert_eq!(parsed_zakura.network_kind(), net_kind);
+            prop_assert_eq!(parsed_zakura.to_string(), encoded.as_str());
+            prop_assert_eq!(parsed_common.receiver(), receiver);
+
+            if scheme_byte == 1 {
+                let lock = parsed_zakura.lock().expect("Bonsai scheme maps to PqLock");
+                prop_assert_eq!(lock.parameters, transparent::PqParameters::Bonsai);
+                prop_assert_eq!(lock.commitment, commitment);
+                prop_assert_eq!(
+                    transparent::PqAddress::new(net_kind, lock).to_string(),
+                    encoded.as_str()
+                );
+            } else {
+                prop_assert_eq!(parsed_zakura.lock(), None);
+            }
+        }
+    }
+
+    /// Exhaustive check over all 65,536 `(format, scheme)` pairs: only `(0, 1)` (Bonsai)
+    /// is defined by `PqParameters::from_header` and `PqLock::from_lookup_key`.
+    ///
+    /// Properties: N-T15, PP-5, PP-24.
+    #[test]
+    fn exhaustive_65536_pq_format_scheme_pairs() {
+        let mut defined_count = 0usize;
+        for format in 0u8..=255 {
+            for scheme in 0u8..=255 {
+                let mut key = [0u8; transparent::PQ_LOOKUP_KEY_BYTES];
+                key[0] = format;
+                key[1] = scheme;
+                let got_params = transparent::PqParameters::from_header(format, scheme);
+                let got_lock = transparent::PqLock::from_lookup_key(&key);
+                if format == 0 && scheme == 1 {
+                    assert_eq!(got_params, Some(transparent::PqParameters::Bonsai));
+                    assert!(got_lock.is_some());
+                    defined_count += 1;
+                } else {
+                    assert_eq!(got_params, None);
+                    assert_eq!(got_lock, None);
+                }
+            }
+        }
+        assert_eq!(defined_count, 1);
+    }
+
+    /// `Arbitrary` for `transparent::Utxo` must sample both legacy and PQ coins so existing
+    /// state property tests exercise PQ UTXOs.
+    ///
+    /// Known gap on `origin/main` (N-I5): `Utxo::pq_lock` carries `#[proptest(value = "None")]`
+    /// in `crates/zakura-chain/src/transparent/utxo.rs`, so 0 of 256 samples have `pq_lock.is_some()`.
+    ///
+    /// Properties: N-I5, PP-19.
+    #[test]
+    fn utxo_arbitrary_samples_pq_coins() {
+        use proptest::{strategy::ValueTree, test_runner::TestRunner};
+
+        let mut runner = TestRunner::deterministic();
+        let strategy = any::<transparent::Utxo>();
+        let pq_count = (0..256)
+            .filter(|_| strategy.new_tree(&mut runner).unwrap().current().is_pq())
+            .count();
+        assert!(
+            pq_count > 0,
+            "expected Arbitrary::<Utxo> to generate PQ coins (N-I5), saw 0 of 256"
+        );
+    }
 }

@@ -12,17 +12,26 @@
 //!
 //! The last line of output is a JSON object with every result. Any failure exits nonzero.
 //!
+//! With `--to ADDRESS`, the tool instead funds that PQ (`turegtest`) or legacy transparent
+//! address with one coin (or `--count` coins), sends the transaction without mining it,
+//! and checks nothing else. `--outpoint TXID:INDEX` names the `OP_TRUE` output to spend,
+//! so a caller that runs several funders at once can give each its own coin.
+//!
+//! With `--case NAME`, the tool builds a chain-property case's transactions and prints
+//! them without sending them, so it needs no `--rpc`: see the `cases` module. `--case list`
+//! names every case.
+//!
 //! Usage: `pqnet-smoke --rpc http://127.0.0.1:18232 [--rpc-cookie PATH | --rpc-user USER
-//! --rpc-password PASSWORD] [--seed N] [--value ZATS] [--fee ZATS] [--no-spend]`
+//! --rpc-password PASSWORD] [--seed N] [--value ZATS] [--fee ZATS] [--no-spend]
+//! [--to ADDRESS [--outpoint TXID:INDEX] [--count N]]
+//! [--case NAME [--address-only | --coins TXID:INDEX:VALUE]]`
 //!
 //! The node must:
 //!
 //! - be a `zakurad` built with the `nu8-private` feature,
-//! - run Regtest (`network = "Regtest"`) with NU8 active at the next block and
-//!   `pq_activation_height` at or below it, in `[network.testnet_parameters]`.
-//!   `getblockchaininfo` does not report the PQ activation height, so the preflight checks
-//!   only NU8; a node whose PQ activation is later fails at `sendrawtransaction`, and this
-//!   tool says so,
+//! - run Regtest (`network = "Regtest"`) with NU8 active at the next block, in
+//!   `[network.testnet_parameters]`. PQ inputs and outputs activate with NU8, so the
+//!   preflight's NU8 check covers them,
 //! - pay its coinbase to the `OP_TRUE` P2SH address (`[mining] miner_address`), which this
 //!   tool prints,
 //! - accept this tool's RPC credentials: zakurad enables cookie authentication by default,
@@ -50,20 +59,22 @@ use zakura_chain::{
     amount::{Amount, NegativeAllowed, NonNegative},
     block::Height,
     parameters::{testnet, NetworkKind, NetworkUpgrade},
-    serialization::{ZcashDeserializeInto, ZcashSerialize},
+    serialization::{TrustedPreallocate, ZcashDeserializeInto, ZcashSerialize},
     transaction::{
         self,
         v7::{V7Fields, ValueDeltas},
         zip317, HashType, LockTime, Transaction,
     },
     transparent::{
-        Address, Input, OutPoint, Output, PqAddress, PqInput, PqLock, PqOutput, PqParameters,
-        Script, MIN_TRANSPARENT_COINBASE_MATURITY,
+        Address, Input, OutPoint, Output, PqAddress, PqAddressError, PqInput, PqLock, PqOutput,
+        PqParameters, Script, MIN_TRANSPARENT_COINBASE_MATURITY,
     },
 };
 use zakura_node_services::rpc_client::RpcRequestClient;
 use zcash_protocol::consensus::NetworkType;
 use zcash_transparent::pq::{bonsai, output, single_key, ParameterSet};
+
+mod cases;
 
 /// HASH160 of the one-byte redeem script `OP_TRUE`, which pqnet's coinbase pays.
 const OP_TRUE_SCRIPT_HASH: [u8; 20] = [
@@ -81,9 +92,10 @@ const SIGHASH_ALL_BYTE: u8 = 0x01;
 #[derive(Debug, Parser)]
 #[command(about = "Fund and spend a PQ output on a live pqnet Regtest node")]
 struct Args {
-    /// The node's JSON-RPC endpoint, such as `http://127.0.0.1:18232`.
-    #[arg(long)]
-    rpc: String,
+    /// The node's JSON-RPC endpoint, such as `http://127.0.0.1:18232`. `--case` needs no
+    /// node, so it can leave this out.
+    #[arg(long, required_unless_present = "case")]
+    rpc: Option<String>,
 
     /// The node's RPC cookie file, which holds `__cookie__:<password>`.
     #[arg(long, conflicts_with = "rpc_user")]
@@ -102,34 +114,75 @@ struct Args {
     seed: u64,
 
     /// The PQ output's value, in zatoshis.
-    #[arg(long, default_value_t = 10_000_000)]
+    #[arg(long, default_value_t = 10_000_000, value_parser = parse_value)]
     value: i64,
 
     /// The fee each transaction pays, in zatoshis. Defaults to each transaction's ZIP 317
     /// conventional fee.
-    #[arg(long)]
+    #[arg(long, value_parser = parse_amount)]
     fee: Option<i64>,
 
     /// Fund the PQ output but leave it unspent.
     #[arg(long)]
     no_spend: bool,
+
+    /// Fund this PQ or legacy transparent Regtest address instead, and send the funding
+    /// transaction without mining it or checking the address index.
+    #[arg(long, conflicts_with_all = ["seed", "no_spend"])]
+    to: Option<String>,
+
+    /// The mature, unspent `OP_TRUE` output that `--to` spends, as `TXID:INDEX`. Without
+    /// it, the tool picks one at random.
+    #[arg(long, requires = "to", value_parser = parse_outpoint)]
+    outpoint: Option<OutPoint>,
+
+    /// With `--to`, the number of coins of `--value` to pay the address, in one
+    /// transaction.
+    #[arg(long, default_value_t = 1, value_parser = parse_count)]
+    count: u32,
+
+    /// Build this chain-property case's transactions instead, or `list` to name them all.
+    /// See the `cases` module.
+    #[arg(long, conflicts_with_all = ["to", "no_spend"])]
+    case: Option<String>,
+
+    /// With `--case`, print the PQ address the case's coin must be paid to.
+    #[arg(long, requires = "case")]
+    address_only: bool,
+
+    /// With `--case`, the funded coin the case spends, as `TXID:INDEX:VALUE`.
+    #[arg(long, requires = "case", value_parser = parse_coin)]
+    coins: Vec<(OutPoint, i64)>,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    ensure!(
-        args.value > 0,
-        "--value is {}, expected a positive value",
-        args.value
-    );
-    if let Some(fee) = args.fee {
-        ensure!(fee >= 0, "--fee is {fee}, expected a non-negative value");
-    }
 
-    let rpc = Rpc::new(&args.rpc, credentials(&args)?)?;
-    preflight(&rpc).await.wrap_err("checking the node")?;
     let miner = Address::from_script_hash(NetworkKind::Regtest, OP_TRUE_SCRIPT_HASH);
+    // Cases only build transactions, so they need no node.
+    match args.case.as_deref() {
+        Some("list") => {
+            cases::list();
+            return Ok(());
+        }
+        Some(name) if args.address_only => return cases::address(name, args.seed),
+        Some(name) => return cases::build(name, args.seed, &args.coins, &miner),
+        None => {}
+    }
+    ensure!(
+        args.count >= 1 && (args.count == 1 || args.to.is_some()),
+        "--count must be at least 1, and above 1 only with --to"
+    );
+    let url = args
+        .rpc
+        .as_deref()
+        .expect("clap requires --rpc unless --case is given, and every --case mode returned above");
+    let rpc = Rpc::new(url, credentials(&args)?)?;
+    preflight(&rpc).await.wrap_err("checking the node")?;
+    if let Some(to) = &args.to {
+        return fund_address(&rpc, &args, to, &miner).await;
+    }
     let key = PqKey::from_seed(args.seed);
     let body = single_key::body(ParameterSet::Bonsai, &key.public_key())
         .map_err(|e| eyre!("building the single-key PQ script: {e:?}"))?;
@@ -160,7 +213,15 @@ async fn main() -> Result<()> {
     };
     let funding_fee = match args.fee {
         Some(fee) => fee,
-        None => conventional_fee(&funding_tx(placeholder, 1, args.value, 0, lock, &miner)?),
+        None => conventional_fee(&funding_tx(
+            placeholder,
+            1,
+            args.value,
+            1,
+            0,
+            &Payee::Pq(lock),
+            &miner,
+        )?),
     };
 
     // Fund the PQ output from a mature OP_TRUE output, paying the rest back as change.
@@ -176,8 +237,9 @@ async fn main() -> Result<()> {
         outpoint,
         coin_value - args.value - funding_fee,
         args.value,
+        1,
         funding_fee,
-        lock,
+        &Payee::Pq(lock),
         &miner,
     )?;
     check_fee("funding", &funding, funding_fee, args.fee.is_some())?;
@@ -300,7 +362,7 @@ fn check_nu8_next(info: &Value) -> Result<()> {
         next == nu8.to_string(),
         "the block at height {next_height} uses branch ID {next}, expected NU8's {nu8}: \
          run a zakurad built with the `nu8-private` feature, and set the Regtest \
-         `activation_heights` \"NU8\" and `pq_activation_height` to {next_height} or lower"
+         `activation_heights` \"NU8\" to {next_height} or lower"
     );
     Ok(())
 }
@@ -325,35 +387,259 @@ fn check_fee(name: &str, transaction: &Transaction, fee: i64, overridden: bool) 
     Ok(())
 }
 
-/// Returns a v7 transaction that spends the `OP_TRUE` output at `outpoint` into one PQ
-/// output of `value` locked to `lock`, paying `fee` and `change` back to `miner`.
+/// Where a funding transaction pays its coin.
+enum Payee {
+    /// A PQ output with this lock.
+    Pq(PqLock),
+    /// A legacy transparent output to this address.
+    Legacy(Address),
+}
+
+impl Payee {
+    /// Parses `address` as a Regtest PQ address, or else as a legacy transparent address
+    /// for a test network.
+    fn parse(address: &str) -> Result<Self> {
+        match PqAddress::parse(address, NetworkKind::Regtest) {
+            Ok(pq) => Ok(Self::Pq(pq.lock().ok_or_else(|| {
+                eyre!("{address} names a PQ scheme that has no lock")
+            })?)),
+            Err(PqAddressError::NotPqPrefix) => {
+                let legacy: Address = address
+                    .parse()
+                    .wrap_err_with(|| format!("{address} is not a PQ or transparent address"))?;
+                ensure!(
+                    legacy.network_kind() != NetworkKind::Mainnet,
+                    "{address} is a Mainnet address"
+                );
+                Ok(Self::Legacy(legacy))
+            }
+            Err(error) => Err(eyre!("{address} is not a Regtest PQ address: {error}")),
+        }
+    }
+
+    /// Returns the outpoints of the `count` coins that `funding` pays this payee. PQ coin
+    /// indexes follow the transaction's legacy outputs, and legacy payments come first.
+    fn outpoints(&self, funding: &Transaction, count: u32) -> Result<Vec<OutPoint>> {
+        let first = match self {
+            Self::Pq(_) => u32::try_from(funding.outputs().len())?,
+            Self::Legacy(_) => 0,
+        };
+        let end = first
+            .checked_add(count)
+            .ok_or_else(|| eyre!("{count} coins after output {first} overflow the index"))?;
+        Ok((first..end)
+            .map(|index| OutPoint {
+                hash: funding.hash(),
+                index,
+            })
+            .collect())
+    }
+}
+
+/// Returns a v7 transaction that spends the `OP_TRUE` output at `outpoint` into `count`
+/// coins of `value` paid to `payee`, paying `fee` and `change` back to `miner`.
 fn funding_tx(
     outpoint: OutPoint,
     change: i64,
     value: i64,
+    count: u32,
     fee: i64,
-    lock: PqLock,
+    payee: &Payee,
     miner: &Address,
 ) -> Result<Transaction> {
-    let change_outputs = if change > 0 {
-        vec![Output::new(amount(change)?, miner.script())]
-    } else {
-        Vec::new()
-    };
+    let mut outputs = Vec::new();
+    let mut pq_outputs = Vec::new();
+    for _ in 0..count {
+        match payee {
+            Payee::Pq(lock) => pq_outputs.push(PqOutput {
+                value: amount(value)?,
+                lock: *lock,
+            }),
+            Payee::Legacy(address) => outputs.push(Output::new(amount(value)?, address.script())),
+        }
+    }
+    if change > 0 {
+        outputs.push(Output::new(amount(change)?, miner.script()));
+    }
     v7(
         vec![Input::PrevOut {
             outpoint,
             unlock_script: Script::new(&OP_TRUE_UNLOCK),
             sequence: u32::MAX,
         }],
-        change_outputs,
+        outputs,
         Vec::new(),
-        vec![PqOutput {
-            value: amount(value)?,
-            lock,
-        }],
+        pq_outputs,
         fee,
     )
+}
+
+/// Funds `to` with one coin of `--value` from an `OP_TRUE` output and sends the
+/// transaction without mining it. Prints one JSON line naming the transaction and coin.
+async fn fund_address(rpc: &Rpc, args: &Args, to: &str, miner: &Address) -> Result<()> {
+    let payee = Payee::parse(to)?;
+    // As in `main`, price the final shape: one input, the payment, and change.
+    let placeholder = OutPoint {
+        hash: transaction::Hash([0; 32]),
+        index: 0,
+    };
+    let fee = match args.fee {
+        Some(fee) => fee,
+        None => conventional_fee(&funding_tx(
+            placeholder,
+            1,
+            args.value,
+            args.count,
+            0,
+            &payee,
+            miner,
+        )?),
+    };
+    let overflow = || {
+        eyre!(
+            "{} coins of {} zats and a {fee}-zat fee overflow",
+            args.count,
+            args.value
+        )
+    };
+    let total = args
+        .value
+        .checked_mul(i64::from(args.count))
+        .ok_or_else(overflow)?;
+    let needed = total
+        .checked_add(fee)
+        .and_then(|needed| needed.checked_add(1))
+        .ok_or_else(overflow)?;
+    let (outpoint, coin_value) = match args.outpoint {
+        Some(outpoint) => named_op_true_output(rpc, miner, outpoint, needed)
+            .await
+            .wrap_err_with(|| format!("checking OP_TRUE output {outpoint:?}"))?,
+        None => pick_mature_op_true_output(rpc, miner, needed)
+            .await
+            .wrap_err("picking a mature OP_TRUE output")?,
+    };
+    let funding = funding_tx(
+        outpoint,
+        coin_value - total - fee,
+        args.value,
+        args.count,
+        fee,
+        &payee,
+        miner,
+    )?;
+    check_fee("funding", &funding, fee, args.fee.is_some())?;
+    rpc.send(&funding)
+        .await
+        .wrap_err("sending the funding transaction")?;
+    let paid: Vec<String> = payee
+        .outpoints(&funding, args.count)?
+        .iter()
+        .map(|paid| format!("{}:{}", paid.hash, paid.index))
+        .collect();
+    println!(
+        "{}",
+        json!({
+            "to": to,
+            "funded_outpoint": format!("{}:{}", outpoint.hash, outpoint.index),
+            "txid": funding.hash().to_string(),
+            "outpoint": paid[0],
+            "outpoints": paid,
+            "value": args.value,
+            "fee": fee,
+        })
+    );
+    Ok(())
+}
+
+/// Returns `outpoint` and its value if it is a mature, unspent `OP_TRUE` output worth at
+/// least `min_value` that no mempool transaction spends.
+async fn named_op_true_output(
+    rpc: &Rpc,
+    miner: &Address,
+    outpoint: OutPoint,
+    min_value: i64,
+) -> Result<(OutPoint, i64)> {
+    let tip: u32 = serde_json::from_value(rpc.call("getblockcount", json!([])).await?)?;
+    let utxos = rpc
+        .call(
+            "getaddressutxos",
+            json!([{ "addresses": [miner.to_string()] }]),
+        )
+        .await?;
+    let utxo = utxos
+        .as_array()
+        .ok_or_else(|| eyre!("expected an array"))?
+        .iter()
+        .find(|utxo| {
+            field::<String>(utxo, "txid").ok() == Some(outpoint.hash.to_string())
+                && field::<u32>(utxo, "outputIndex").ok() == Some(outpoint.index)
+        })
+        .ok_or_else(|| eyre!("the output is spent or does not exist"))?;
+    let value: i64 = field(utxo, "satoshis")?;
+    let height: u32 = field(utxo, "height")?;
+    ensure!(
+        value >= min_value,
+        "the output is worth {value} zats, expected at least {min_value}"
+    );
+    ensure!(
+        height.saturating_add(MIN_TRANSPARENT_COINBASE_MATURITY) <= tip,
+        "the output at height {height} is not mature at tip {tip}"
+    );
+    ensure!(
+        !rpc.mempool_spent_outpoints().await?.contains(&outpoint),
+        "a mempool transaction already spends the output"
+    );
+    Ok((outpoint, value))
+}
+
+/// Parses a coin written as `TXID:INDEX:VALUE`, where `VALUE` is an amount as
+/// [`parse_amount`] takes it.
+fn parse_coin(s: &str) -> Result<(OutPoint, i64), String> {
+    let (outpoint, value) = s
+        .rsplit_once(':')
+        .ok_or_else(|| format!("{s} is not TXID:INDEX:VALUE"))?;
+    Ok((parse_outpoint(outpoint)?, parse_amount(value)?))
+}
+
+/// Parses a valid amount of zatoshis, at most 21 million ZEC, so sums of a few values and
+/// fees cannot overflow.
+fn parse_amount(s: &str) -> Result<i64, String> {
+    let zats: i64 = s.parse().map_err(|e| format!("{s}: {e}"))?;
+    amount(zats).map_err(|e| e.to_string())?;
+    Ok(zats)
+}
+
+/// Parses `--value`: a positive amount as [`parse_amount`] takes it.
+fn parse_value(s: &str) -> Result<i64, String> {
+    let zats = parse_amount(s)?;
+    if zats == 0 {
+        return Err("expected a positive value".to_string());
+    }
+    Ok(zats)
+}
+
+/// Parses `--count`: from one coin to as many outputs as a block can hold. Pricing the
+/// funding transaction builds every output, so this bounds the work before it starts.
+fn parse_count(s: &str) -> Result<u32, String> {
+    let count: u32 = s.parse().map_err(|e| format!("{s}: {e}"))?;
+    let max = Output::max_allocation();
+    if count == 0 || u64::from(count) > max {
+        return Err(format!(
+            "{count} coins, expected 1 to {max}, the most outputs a block can hold"
+        ));
+    }
+    Ok(count)
+}
+
+/// Parses an outpoint written as `TXID:INDEX`.
+fn parse_outpoint(s: &str) -> Result<OutPoint, String> {
+    let (txid, index) = s
+        .split_once(':')
+        .ok_or_else(|| format!("{s} is not TXID:INDEX"))?;
+    Ok(OutPoint {
+        hash: txid.parse().map_err(|e| format!("{txid}: {e}"))?,
+        index: index.parse().map_err(|e| format!("{index}: {e}"))?,
+    })
 }
 
 /// Returns a mature `OP_TRUE` output worth at least `min_value` that no mempool transaction
@@ -757,19 +1043,26 @@ impl Rpc {
         Ok(spent)
     }
 
+    /// Sends `transaction` and checks that the node returns its transaction ID.
+    async fn send(&self, transaction: &Transaction) -> Result<()> {
+        let bytes = transaction.zcash_serialize_to_vec()?;
+        let txid = transaction.hash().to_string();
+        let sent = self
+            .call("sendrawtransaction", json!([hex::encode(&bytes)]))
+            .await?;
+        ensure!(
+            sent.as_str() == Some(txid.as_str()),
+            "sendrawtransaction returned {sent}, expected {txid}"
+        );
+        Ok(())
+    }
+
     /// Sends `transaction`, mines one block, and checks that the block carries the
     /// transaction with its complete authorization bytes. Returns the block's hash.
     async fn send_and_mine(&self, transaction: &Transaction) -> Result<String> {
         let bytes = transaction.zcash_serialize_to_vec()?;
         let txid = transaction.hash().to_string();
-        let sent = self
-            .call("sendrawtransaction", json!([hex::encode(&bytes)]))
-            .await
-            .map_err(explain_send_error)?;
-        ensure!(
-            sent.as_str() == Some(txid.as_str()),
-            "sendrawtransaction returned {sent}, expected {txid}"
-        );
+        self.send(transaction).await?;
         let block = self
             .generate(1)
             .await?
@@ -788,25 +1081,6 @@ impl Rpc {
             "getrawtransaction returns different bytes for {txid}"
         );
         Ok(block)
-    }
-}
-
-/// The text of zakura-consensus's `TransactionError::V7PqNotActive`, which
-/// `sendrawtransaction` returns for a PQ input or output below the PQ activation height.
-const PQ_NOT_ACTIVE: &str =
-    "post-quantum transparent inputs and outputs are not active at the height of the block";
-
-/// Explains a `sendrawtransaction` error that says PQ inputs and outputs are not active.
-/// `getblockchaininfo` does not report the PQ activation height, so the preflight cannot
-/// check it.
-fn explain_send_error(error: eyre::Report) -> eyre::Report {
-    if error.to_string().contains(PQ_NOT_ACTIVE) {
-        error.wrap_err(
-            "the node's PQ activation height is above the candidate block height: \
-             set the Regtest `pq_activation_height` to the next block's height or lower",
-        )
-    } else {
-        error
     }
 }
 
@@ -1063,20 +1337,72 @@ mod tests {
             parameters: PqParameters::Bonsai,
             commitment: [0xaa; zakura_chain::transparent::PQ_COMMITMENT_BYTES],
         };
-        let funding = funding_tx(outpoint(), 1, 10_000_000, 0, lock, &miner).unwrap();
+        let funding =
+            funding_tx(outpoint(), 1, 10_000_000, 1, 0, &Payee::Pq(lock), &miner).unwrap();
         assert_eq!(zip317::conventional_actions(&funding), 3);
         check_fee("funding", &funding, conventional_fee(&funding), false).unwrap();
         assert!(check_fee("funding", &funding, conventional_fee(&funding) - 1, false).is_err());
     }
 
+    /// `--to` accepts a Regtest PQ address or a test-network transparent address, and the
+    /// funded coin's outpoint points at the payment rather than the change.
     #[test]
-    fn pq_not_active_errors_name_the_activation_height() {
-        let error = explain_send_error(eyre!(
-            "sendrawtransaction: transaction did not pass consensus validation: {PQ_NOT_ACTIVE}"
-        ));
-        assert!(error.to_string().contains("PQ activation height"));
-        let other = explain_send_error(eyre!("sendrawtransaction: bad-txns-in-belowout"));
-        assert!(!other.to_string().contains("PQ activation height"));
+    fn fund_to_pays_pq_and_legacy_addresses() {
+        let miner = Address::from_script_hash(NetworkKind::Regtest, OP_TRUE_SCRIPT_HASH);
+        let lock = PqLock {
+            parameters: PqParameters::Bonsai,
+            commitment: [0xaa; zakura_chain::transparent::PQ_COMMITMENT_BYTES],
+        };
+        let pq = Payee::parse(&PqAddress::new(NetworkKind::Regtest, lock).to_string()).unwrap();
+        assert!(matches!(pq, Payee::Pq(parsed) if parsed == lock));
+        let funding = funding_tx(outpoint(), 5, 10, 1, 0, &pq, &miner).unwrap();
+        assert_eq!(pq.outpoints(&funding, 1).unwrap()[0].index, 1);
+        assert!(pq.outpoints(&funding, u32::MAX).is_err());
+        assert_eq!(funding.pq_outputs()[0].value, amount(10).unwrap());
+
+        let legacy = Payee::parse(&miner.to_string()).unwrap();
+        let funding = funding_tx(outpoint(), 5, 10, 1, 0, &legacy, &miner).unwrap();
+        assert_eq!(legacy.outpoints(&funding, 1).unwrap()[0].index, 0);
+        assert_eq!(funding.outputs()[0].value, amount(10).unwrap());
+        assert_eq!(funding.outputs()[1].value, amount(5).unwrap());
+
+        let mainnet = Address::from_script_hash(NetworkKind::Mainnet, OP_TRUE_SCRIPT_HASH);
+        assert!(Payee::parse(&mainnet.to_string()).is_err());
+        assert!(Payee::parse(&PqAddress::new(NetworkKind::Testnet, lock).to_string()).is_err());
+    }
+
+    /// `--coins` takes only valid amounts, so a case's sums and fees cannot overflow.
+    #[test]
+    fn case_coins_are_valid_amounts() {
+        let txid = transaction::Hash([7; 32]);
+        let (coin, value) = parse_coin(&format!("{txid}:3:1000000")).unwrap();
+        assert_eq!((coin.index, value), (3, 1_000_000));
+        assert!(parse_coin(&format!("{txid}:3:-1")).is_err());
+        assert!(parse_coin(&format!("{txid}:3:{}", i64::MAX)).is_err());
+    }
+
+    /// `--value`, `--fee` and `--count` are bounded when parsed, before any work uses them.
+    #[test]
+    fn value_fee_and_count_are_bounded() {
+        let parse = |extra: &[String]| {
+            let base = ["pqnet-smoke", "--rpc", "http://127.0.0.1:1"].map(String::from);
+            Args::try_parse_from(base.into_iter().chain(extra.iter().cloned()))
+        };
+        let args = |flags: &[&str]| flags.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let max = Output::max_allocation().to_string();
+        parse(&args(&["--count", &max, "--fee", "0", "--value", "1"])).unwrap();
+        let over = (Output::max_allocation() + 1).to_string();
+        for bad in [
+            args(&["--count", "0"]),
+            args(&["--count", &over]),
+            args(&["--count", &u32::MAX.to_string()]),
+            args(&["--fee", "-1"]),
+            args(&["--fee", &i64::MAX.to_string()]),
+            args(&["--value", "0"]),
+            args(&["--value", &i64::MAX.to_string()]),
+        ] {
+            assert!(parse(&bad).is_err(), "{bad:?} should be refused");
+        }
     }
 
     /// NU8's branch ID 0x42e13092 comes from the NU8 deployment ZIP draft.

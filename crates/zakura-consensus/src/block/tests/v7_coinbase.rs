@@ -862,3 +862,608 @@ async fn a_block_asks_its_parent_only_for_coins_it_does_not_create() {
     assert_eq!(result.map_err(|error| error.to_string()), Ok(block.hash()));
     assert_eq!(requested, [parent_outpoint(0), PARENT_PQ_OUTPOINT]);
 }
+
+/// Admits the deterministic single-key v7 spend vector (`seed = [3; 32]`, independent Python
+/// ZIP digest oracle `txid = 5f1376dc...`, `sighash = 5edddc6a...`) through the full
+/// `SemanticBlockVerifier` (`Request::CheckProposal`) block-admission path, and verifies that
+/// Mainnet- and Testnet-signed copies with the same `txid` are rejected by domain separation.
+///
+/// Properties: N-T15, PP-29, PP-31, PP-36, PP-82.
+#[tokio::test]
+async fn signed_single_key_v7_spend_passes_block_proposal_admission() {
+    let _init_guard = zakura_test::init();
+    let network = mixed_network();
+    let key = pq::bonsai::SigningKey::from_seed(
+        pq::bonsai::KeyMode::Regular,
+        &[3; pq::bonsai::SEED_BYTES],
+    );
+    let body = pq::single_key::body(pq::ParameterSet::Bonsai, &key.public_key()).unwrap();
+    let spent_coin = pq_coin(100, &body);
+    let spent_outpoint = parent_outpoint(0);
+
+    let build_signed_spend = |signing_network: NetworkType| {
+        let mut tx = Transaction::V7 {
+            network_upgrade: NetworkUpgrade::Nu8,
+            lock_time: LockTime::unlocked(),
+            expiry_height: Height(100),
+            inputs: Vec::new(),
+            outputs: vec![transparent::Output {
+                value: 90u64.try_into().unwrap(),
+                lock_script: transparent::Script::new(&[0x51]),
+            }],
+            sapling_shielded_data: None,
+            orchard_shielded_data: None,
+            ironwood_shielded_data: None,
+            v7_fields: Box::new(V7Fields {
+                value_deltas: ValueDeltas {
+                    transparent: 10.try_into().unwrap(),
+                    fee: (-10).try_into().unwrap(),
+                    ..ValueDeltas::default()
+                },
+                coinbase: None,
+                pq_inputs: vec![transparent::PqInput {
+                    outpoint: spent_outpoint,
+                    sequence: 0,
+                    unlock_script: transparent::Script::new(&[]),
+                }],
+                pq_outputs: Vec::new(),
+            }),
+        };
+        let digest = tx
+            .v7_pq_input_sighash(&[], &[spent_coin], HashType::ALL, 0)
+            .unwrap();
+        assert_eq!(
+            hex::encode(digest.0),
+            "5edddc6a851deac7d84e56eae6329800ce248f4371616923f612c050c89f90b5"
+        );
+        let mut sig = key
+            .sign(
+                &digest.0,
+                pq::output::signing_context(signing_network, pq::ParameterSet::Bonsai),
+            )
+            .unwrap();
+        sig.push(u8::try_from(HashType::ALL.bits()).unwrap());
+        let mut unlock = push(&sig);
+        unlock.extend(push(&body.0));
+        let Transaction::V7 { v7_fields, .. } = &mut tx else {
+            unreachable!()
+        };
+        v7_fields.pq_inputs[0].unlock_script = transparent::Script::new(&unlock);
+        assert_eq!(
+            hex::encode(tx.hash().0),
+            "5f1376dc451a0b0102e0ca1d6603d006ab716513b0dc2cfc19f12b78043e4b32"
+        );
+        tx
+    };
+
+    let build_block = |spend: Transaction| {
+        let fees = 10;
+        let subsidy = block_subsidy(MIXED_HEIGHT, &network, None).unwrap();
+        let coinbase = v7_coinbase(&CoinbaseFields {
+            height: MIXED_HEIGHT,
+            subsidy,
+            deposits: Vec::new(),
+            coinbase_delta: i64::from(subsidy) - nsm_fee_contribution(fees),
+            fee_delta: fees,
+        });
+        let mut block =
+            Block::zcash_deserialize(&zakura_test::vectors::BLOCK_MAINNET_GENESIS_BYTES[..])
+                .unwrap();
+        block.transactions = vec![Arc::new(coinbase), Arc::new(spend)];
+        Arc::make_mut(&mut block.header).merkle_root = block.transactions.iter().collect();
+        block
+    };
+
+    let parent_coins = HashMap::from([(
+        spent_outpoint,
+        transparent::Utxo::new_pq(spent_coin, Height(1), false),
+    )]);
+
+    // Regtest-signed spend is admitted cleanly through SemanticBlockVerifier.
+    let regtest_block = build_block(build_signed_spend(NetworkType::Regtest));
+    let (res, requested) =
+        check_proposal_with(&network, regtest_block.clone(), parent_coins.clone()).await;
+    assert_eq!(res.map_err(|e| e.to_string()), Ok(regtest_block.hash()));
+    assert_eq!(requested, [spent_outpoint]);
+
+    // Mainnet- and Testnet-signed copies share the exact txid but fail domain separation at block admission.
+    for other_net in [NetworkType::Main, NetworkType::Test] {
+        let bad_block = build_block(build_signed_spend(other_net));
+        let (res, _) = check_proposal_with(&network, bad_block, parent_coins.clone()).await;
+        assert!(
+            matches!(
+                res,
+                Err(VerifyBlockError::Transaction(TransactionError::Script(_)))
+            ),
+            "{other_net:?}-signed spend must be rejected by Regtest block admission: {res:?}"
+        );
+    }
+}
+
+/// Builds a block at `height` with a v7 coinbase, a PQ funding transaction, and a signed PQ
+/// spending transaction that consumes both a parent PQ coin and the same-block PQ coin.
+fn pq_spend_block_at(network: &Network, height: Height) -> Block {
+    let (key, script) = pq_signer();
+    let fees = 3_000;
+    let subsidy = block_subsidy(height, network, None).expect("the block has a subsidy");
+    let coinbase = v7_coinbase(&CoinbaseFields {
+        height,
+        subsidy,
+        deposits: Vec::new(),
+        coinbase_delta: i64::from(subsidy) - nsm_fee_contribution(fees),
+        fee_delta: fees,
+    });
+    let funding = v7_transaction(
+        vec![spend(0)],
+        Vec::new(),
+        vec![anyone_can_spend(1_000)],
+        vec![pq_coin(8_000, &script)],
+        1_000,
+    );
+    let funded = transparent::OutPoint {
+        hash: funding.hash(),
+        index: 1,
+    };
+    let pq_input = |outpoint| transparent::PqInput {
+        outpoint,
+        sequence: u32::MAX,
+        unlock_script: transparent::Script::new(&[]),
+    };
+    let mut spending = v7_transaction(
+        Vec::new(),
+        vec![pq_input(PARENT_PQ_OUTPOINT), pq_input(funded)],
+        vec![anyone_can_spend(16_000)],
+        Vec::new(),
+        2_000,
+    );
+    let spent = [pq_coin(10_000, &script), pq_coin(8_000, &script)];
+    let context = pq::output::signing_context(NetworkType::Regtest, pq::ParameterSet::Bonsai);
+    let unlock_scripts: Vec<_> = (0..spent.len())
+        .map(|index| {
+            let digest = spending
+                .v7_pq_input_sighash(&[], &spent, HashType::ALL, index)
+                .unwrap();
+            let mut signature = key.sign(&digest.0, context).unwrap();
+            signature.push(u8::try_from(HashType::ALL.bits()).unwrap());
+            let mut unlock_script = push(&signature);
+            unlock_script.extend(push(&script.0));
+            transparent::Script::new(&unlock_script)
+        })
+        .collect();
+    let Transaction::V7 { v7_fields, .. } = &mut spending else {
+        unreachable!()
+    };
+    for (input, unlock_script) in v7_fields.pq_inputs.iter_mut().zip(unlock_scripts) {
+        input.unlock_script = unlock_script;
+    }
+    let mut block =
+        Block::zcash_deserialize(&zakura_test::vectors::BLOCK_MAINNET_GENESIS_BYTES[..]).unwrap();
+    block.transactions = [coinbase, funding, spending].map(Arc::new).to_vec();
+    Arc::make_mut(&mut block.header).merkle_root = block.transactions.iter().collect();
+    block
+}
+
+/// Exercises `SemanticBlockVerifier` (`Request::CheckProposal`) at the NU8 height `h` and
+/// `h + 1`, and a devnet starting at NU8 height 1. PQ entries activate with NU8, so the
+/// transaction verifier tests cover the rejection below `h`.
+///
+/// Properties: N-T5, PP-81.
+#[tokio::test]
+async fn block_proposal_pq_activation_boundaries_and_devnet_at_height_1() {
+    let _init_guard = zakura_test::init();
+    let (_, script) = pq_signer();
+    let parent_coins = HashMap::from([
+        (
+            parent_outpoint(0),
+            transparent::Utxo::new(anyone_can_spend(10_000), Height(1), false),
+        ),
+        (
+            PARENT_PQ_OUTPOINT,
+            transparent::Utxo::new_pq(pq_coin(10_000, &script), Height(1), false),
+        ),
+    ]);
+
+    // h and h + 1: PQ block accepted through full SemanticBlockVerifier.
+    let network = mixed_network();
+    for height in [MIXED_HEIGHT, MIXED_HEIGHT.next().unwrap()] {
+        let blk = pq_spend_block_at(&network, height);
+        let (res, _) = check_proposal_with(&network, blk.clone(), parent_coins.clone()).await;
+        assert_eq!(
+            res.map_err(|e| e.to_string()),
+            Ok(blk.hash()),
+            "PQ block must pass at height {height:?}"
+        );
+    }
+
+    // Devnet starting at NU8 height 1 accepts a PQ block at height 1.
+    // Activating NU8 at height 1 implicitly activates NU6.1 at height 1 too, so follow
+    // `local_genesis`: configure a zero-value P2SH lockbox disbursement and include that
+    // zero-value output in height 1's v7 coinbase.
+    let lockbox_addr = transparent::Address::from_script_hash(
+        zakura_chain::parameters::NetworkKind::Testnet,
+        [0x42; 20],
+    );
+    let devnet = Network::new_regtest(RegtestParameters {
+        activation_heights: ConfiguredActivationHeights {
+            nu8: Some(1),
+            ..Default::default()
+        },
+        lockbox_disbursements: Some(vec![
+            zakura_chain::parameters::testnet::ConfiguredLockboxDisbursement {
+                address: lockbox_addr.to_string(),
+                amount: Amount::zero(),
+            },
+        ]),
+        test_nsm_reissuance_height: Some(Height(1_000)),
+        ..Default::default()
+    });
+    let mut h1_block = pq_spend_block_at(&devnet, Height(1));
+    let Transaction::V7 { outputs, .. } = Arc::make_mut(&mut h1_block.transactions[0]) else {
+        unreachable!("v7 coinbase")
+    };
+    outputs.push(transparent::Output {
+        value: Amount::zero(),
+        lock_script: lockbox_addr.script(),
+    });
+    Arc::make_mut(&mut h1_block.header).merkle_root = h1_block.transactions.iter().collect();
+    let (h1_res, _) = check_proposal_with(&devnet, h1_block.clone(), parent_coins).await;
+    assert_eq!(
+        h1_res.map_err(|e| e.to_string()),
+        Ok(h1_block.hash()),
+        "devnet starting at NU8 height 1 must accept PQ block at height 1"
+    );
+}
+
+/// Builds a legacy output script whose `Sigops::sigops()` count equals `count` exactly, using
+/// `OP_CHECKMULTISIG` (20 sigops/byte) and `OP_CHECKSIG` (1 sigop/byte).
+fn legacy_sigop_script(count: u32) -> transparent::Script {
+    let multisigs = usize::try_from(count / 20).expect("count fits usize");
+    let singles = usize::try_from(count % 20).expect("remainder fits usize");
+    let mut bytes = vec![0xae; multisigs];
+    bytes.extend(std::iter::repeat_n(0xac, singles));
+    transparent::Script::new(&bytes)
+}
+
+/// Exercises the 20,000 block sigop limit end-to-end through `SemanticBlockVerifier`
+/// (`Request::CheckProposal`) and the real `transaction::Verifier` with real signed Bonsai PQ
+/// inputs: 1-of-1, 2-of-2, and 3-of-3 spends crossing 19,999 / 20,000 / 20,001; a 1-of-3
+/// threshold input (budget 1 -> count 1); and a 25-opcode PQ script capped at 20 checks.
+///
+/// Properties: N-T4, PP-91, PP-92.
+#[tokio::test]
+async fn block_proposal_sigop_limit_counts_real_pq_inputs_at_19999_20000_and_20001() {
+    use zcash_script::pq::{OP_CHECKPQSIG, OP_CHECKPQSIGVERIFY};
+
+    let _init_guard = zakura_test::init();
+    let network = mixed_network();
+    let (key, single_body) = pq_signer();
+    let key = Arc::new(key);
+    let context = pq::output::signing_context(NetworkType::Regtest, pq::ParameterSet::Bonsai);
+
+    // Helper: builds a full block at MIXED_HEIGHT with a real signed PQ spend whose output
+    // carries `legacy_sigops` legacy sigops and whose PQ input executes `body`.
+    let check_case = |body: Code,
+                      live_sigs: usize,
+                      dummy_pushes: usize,
+                      legacy_sigops: u32,
+                      expected_pq_sigops: u32| {
+        let network = network.clone();
+        let key = key.clone();
+        async move {
+            let coin = pq_coin(10_000, &body);
+            let fees = 1_000;
+            let subsidy = block_subsidy(MIXED_HEIGHT, &network, None).unwrap();
+            let coinbase = v7_coinbase(&CoinbaseFields {
+                height: MIXED_HEIGHT,
+                subsidy,
+                deposits: Vec::new(),
+                coinbase_delta: i64::from(subsidy) - nsm_fee_contribution(fees),
+                fee_delta: fees,
+            });
+            let mut spend = v7_transaction(
+                Vec::new(),
+                vec![transparent::PqInput {
+                    outpoint: PARENT_PQ_OUTPOINT,
+                    sequence: u32::MAX,
+                    unlock_script: transparent::Script::new(&[]),
+                }],
+                vec![
+                    transparent::Output {
+                        value: 1_000u64.try_into().unwrap(),
+                        lock_script: legacy_sigop_script(legacy_sigops),
+                    },
+                    anyone_can_spend(8_000),
+                ],
+                Vec::new(),
+                fees,
+            );
+            let digest = spend
+                .v7_pq_input_sighash(&[], &[coin], HashType::ALL, 0)
+                .unwrap();
+            let mut sig = key.sign(&digest.0, context).unwrap();
+            sig.push(u8::try_from(HashType::ALL.bits()).unwrap());
+            let mut unlock = Vec::new();
+            for _ in 0..live_sigs {
+                unlock.extend(push(&sig));
+            }
+            for _ in 0..dummy_pushes {
+                unlock.extend(push(&vec![0x00; zcash_script::pq::MAX_ARGUMENT_BYTES]));
+            }
+            unlock.extend(push(&body.0));
+            let Transaction::V7 { v7_fields, .. } = &mut spend else {
+                unreachable!()
+            };
+            v7_fields.pq_inputs[0].unlock_script = transparent::Script::new(&unlock);
+            assert_eq!(spend.sigops(), legacy_sigops);
+            assert_eq!(
+                zakura_script::pq_input_sigop_count(&spend.pq_inputs()[0], &coin),
+                expected_pq_sigops
+            );
+
+            let mut block =
+                Block::zcash_deserialize(&zakura_test::vectors::BLOCK_MAINNET_GENESIS_BYTES[..])
+                    .unwrap();
+            block.transactions = vec![Arc::new(coinbase), Arc::new(spend)];
+            Arc::make_mut(&mut block.header).merkle_root = block.transactions.iter().collect();
+
+            let parent_coins = HashMap::from([(
+                PARENT_PQ_OUTPOINT,
+                transparent::Utxo::new_pq(coin, Height(1), false),
+            )]);
+            check_proposal_with(&network, block, parent_coins).await.0
+        }
+    };
+
+    // 1. 1-of-1, 2-of-2, and 3-of-3 real Bonsai spends paired with 19,998 legacy sigops:
+    //    totals 19,999 (accept), 20,000 (accept), and 20,001 (reject).
+    let pk_push = push(&key.public_key());
+    let mut body_2_of_2 = pk_push.clone();
+    body_2_of_2.push(OP_CHECKPQSIGVERIFY);
+    body_2_of_2.extend_from_slice(&pk_push);
+    body_2_of_2.push(OP_CHECKPQSIG);
+
+    let mut body_3_of_3 = pk_push.clone();
+    body_3_of_3.push(OP_CHECKPQSIGVERIFY);
+    body_3_of_3.extend_from_slice(&body_2_of_2);
+
+    check_case(single_body.clone(), 1, 0, 19_998, 1)
+        .await
+        .expect("19,998 legacy + 1 PQ = 19,999 sigops must pass");
+    check_case(Code(body_2_of_2), 2, 0, 19_998, 2)
+        .await
+        .expect("19,998 legacy + 2 PQ = 20,000 sigops must pass");
+    let over_3 = check_case(Code(body_3_of_3), 3, 0, 19_998, 3).await;
+    assert!(
+        matches!(
+            over_3,
+            Err(VerifyBlockError::Block {
+                source: BlockError::TooManyTransparentSignatureOperations { sigops: 20_001, .. }
+            })
+        ),
+        "19,998 legacy + 3 PQ = 20,001 sigops must reject: {over_3:?}"
+    );
+
+    // 2. Threshold 1-of-3 PQ input: 3 OP_CHECKPQSIG opcodes in the body, 1 real Bonsai signature
+    //    -> CheckBudget = 1 -> counted as min(3, 1) = 1 sigop.
+    let mut threshold_1_of_3 = vec![0x00, 0x63, OP_CHECKPQSIG, OP_CHECKPQSIG, 0x68];
+    threshold_1_of_3.extend_from_slice(&single_body.0);
+    check_case(Code(threshold_1_of_3.clone()), 1, 0, 19_999, 1)
+        .await
+        .expect("19,999 legacy + 1-of-3 PQ (1 check) = 20,000 sigops must pass");
+    let over_threshold = check_case(Code(threshold_1_of_3), 1, 0, 20_000, 1).await;
+    assert!(
+        matches!(
+            over_threshold,
+            Err(VerifyBlockError::Block {
+                source: BlockError::TooManyTransparentSignatureOperations { sigops: 20_001, .. }
+            })
+        ),
+        "20,000 legacy + 1-of-3 PQ (1 check) = 20,001 sigops must reject: {over_threshold:?}"
+    );
+
+    // 3. 25 OP_CHECKPQSIG opcodes with budget 20 (1 real signature + 19 max-size filler pushes
+    //    dropped before checking) -> capped at MAX_INPUT_CHECKS = 20 sigops.
+    let mut body_25_ops = vec![0x6d; 9]; // 9 * OP_2DROP = 18 items
+    body_25_ops.push(0x75); // OP_DROP = 19th filler
+    body_25_ops.extend_from_slice(&[0x00, 0x63]); // OP_0 OP_IF
+    body_25_ops.extend(std::iter::repeat_n(OP_CHECKPQSIG, 24));
+    body_25_ops.push(0x68); // OP_ENDIF
+    body_25_ops.extend_from_slice(&single_body.0);
+    check_case(Code(body_25_ops.clone()), 1, 19, 19_980, 20)
+        .await
+        .expect("19,980 legacy + 25-opcode PQ capped at 20 = 20,000 sigops must pass");
+    let over_cap = check_case(Code(body_25_ops), 1, 19, 19_981, 20).await;
+    assert!(
+        matches!(
+            over_cap,
+            Err(VerifyBlockError::Block {
+                source: BlockError::TooManyTransparentSignatureOperations { sigops: 20_001, .. }
+            })
+        ),
+        "19,981 legacy + 25-opcode PQ capped at 20 = 20,001 sigops must reject: {over_cap:?}"
+    );
+}
+
+/// Checks null-prevout rejection in `pq_inputs` (with non-null neighbor outpoints), coinbase
+/// PQ-input rejection, and that a coinbase PQ output cannot satisfy a required legacy funding
+/// stream output.
+///
+/// Properties: N-T10, PP-89, PP-96.
+#[tokio::test]
+async fn v7_pq_null_prevout_coinbase_pq_input_and_funding_stream_isolation() {
+    let _init_guard = zakura_test::init();
+    let network = mixed_network();
+
+    // 1. Non-coinbase v7 tx carrying OutPoint::NULL in pq_inputs fails quick checks before
+    //    parent coin lookup, while nearest non-null neighbors pass the null-prevout check.
+    let mut null_pq_block = pq_spend_block(&network);
+    let Transaction::V7 { v7_fields, .. } = Arc::make_mut(&mut null_pq_block.transactions[2])
+    else {
+        unreachable!("third transaction is the PQ spend")
+    };
+    v7_fields.pq_inputs[0].outpoint = transparent::OutPoint::NULL;
+    Arc::make_mut(&mut null_pq_block.header).merkle_root =
+        null_pq_block.transactions.iter().collect();
+
+    assert_eq!(
+        check::coinbase_is_first(&null_pq_block).map(|_| ()),
+        Err(BlockError::Transaction(
+            TransactionError::NonCoinbaseHasNullPrevout
+        ))
+    );
+    let (null_res, requested) = check_proposal_with(&network, null_pq_block, HashMap::new()).await;
+    assert!(
+        matches!(
+            null_res,
+            Err(VerifyBlockError::Block {
+                source: BlockError::Transaction(TransactionError::NonCoinbaseHasNullPrevout),
+            })
+        ),
+        "null prevout in pq_inputs must fail quick checks: {null_res:?}"
+    );
+    assert!(
+        requested.is_empty(),
+        "null prevout must fail before querying parent coins"
+    );
+
+    for neighbor in [
+        transparent::OutPoint {
+            hash: zakura_chain::transaction::Hash([0; 32]),
+            index: u32::MAX - 1,
+        },
+        transparent::OutPoint {
+            hash: zakura_chain::transaction::Hash([1; 32]),
+            index: u32::MAX,
+        },
+    ] {
+        let tx = v7_transaction(
+            Vec::new(),
+            vec![transparent::PqInput {
+                outpoint: neighbor,
+                sequence: u32::MAX,
+                unlock_script: transparent::Script::new(&[]),
+            }],
+            vec![anyone_can_spend(1_000)],
+            Vec::new(),
+            0,
+        );
+        assert_eq!(
+            crate::transaction::check::non_coinbase_has_no_null_prevout(&tx),
+            Ok(()),
+            "non-null neighbor {neighbor:?} must pass null-prevout check"
+        );
+    }
+
+    // 2. Coinbase v7 tx carrying a PqInput fails coinbase_is_first and CheckProposal with
+    //    CoinbaseHasTransparentInput before querying state.
+    let mut cb_pq_in_block = pq_spend_block(&network);
+    let Transaction::V7 { v7_fields, .. } = Arc::make_mut(&mut cb_pq_in_block.transactions[0])
+    else {
+        unreachable!("first transaction is the v7 coinbase")
+    };
+    v7_fields.pq_inputs.push(transparent::PqInput {
+        outpoint: PARENT_PQ_OUTPOINT,
+        sequence: u32::MAX,
+        unlock_script: transparent::Script::new(&[]),
+    });
+    Arc::make_mut(&mut cb_pq_in_block.header).merkle_root =
+        cb_pq_in_block.transactions.iter().collect();
+
+    assert_eq!(
+        check::coinbase_is_first(&cb_pq_in_block).map(|_| ()),
+        Err(BlockError::Transaction(
+            TransactionError::CoinbaseHasTransparentInput
+        ))
+    );
+    let (cb_res, cb_requested) =
+        check_proposal_with(&network, cb_pq_in_block, HashMap::new()).await;
+    assert!(
+        matches!(
+            cb_res,
+            Err(VerifyBlockError::Block {
+                source: BlockError::Transaction(TransactionError::CoinbaseHasTransparentInput),
+            })
+        ),
+        "v7 coinbase with pq_inputs must fail with CoinbaseHasTransparentInput: {cb_res:?}"
+    );
+    assert!(cb_requested.is_empty());
+
+    // 3. A coinbase PQ output cannot satisfy a required transparent funding-stream output.
+    let fs_addr = transparent::Address::from_script_hash(
+        zakura_chain::parameters::NetworkKind::Testnet,
+        [0x55; 20],
+    );
+    let fs_network = Network::new_regtest(RegtestParameters {
+        activation_heights: ConfiguredActivationHeights {
+            nu6_3: Some(1),
+            nu7: Some(5),
+            nu8: Some(6),
+            ..Default::default()
+        },
+        funding_streams: Some(vec![ConfiguredFundingStreams {
+            height_range: Some(HEIGHT..Height(100)),
+            recipients: Some(vec![ConfiguredFundingStreamRecipient {
+                receiver: FundingStreamReceiver::MajorGrants,
+                numerator: 8,
+                addresses: Some(vec![fs_addr.to_string(); 20]),
+            }]),
+        }]),
+        ..Default::default()
+    });
+    let subsidy = block_subsidy(HEIGHT, &fs_network, Some(MAX_MONEY.try_into().unwrap())).unwrap();
+    let fs_amount = funding_stream_values(HEIGHT, &fs_network, subsidy)
+        .unwrap()
+        .remove(&FundingStreamReceiver::MajorGrants)
+        .expect("configured MajorGrants funding stream");
+    let miner_amount = (subsidy - fs_amount).unwrap();
+
+    let mut pq_only_cb = v7_coinbase(&CoinbaseFields {
+        height: HEIGHT,
+        subsidy,
+        deposits: Vec::new(),
+        coinbase_delta: i64::from(subsidy),
+        fee_delta: 0,
+    });
+    let Transaction::V7 {
+        outputs, v7_fields, ..
+    } = &mut pq_only_cb
+    else {
+        unreachable!()
+    };
+    outputs[0].value = miner_amount;
+    v7_fields.pq_outputs.push(transparent::PqOutput {
+        value: fs_amount,
+        lock: transparent::PqLock {
+            parameters: transparent::PqParameters::Bonsai,
+            commitment: [0x55; transparent::PQ_COMMITMENT_BYTES],
+        },
+    });
+
+    let mut fs_block =
+        Block::zcash_deserialize(&zakura_test::vectors::BLOCK_MAINNET_GENESIS_BYTES[..]).unwrap();
+    fs_block.transactions = vec![Arc::new(pq_only_cb.clone())];
+    Arc::make_mut(&mut fs_block.header).merkle_root = fs_block.transactions.iter().collect();
+    assert_eq!(
+        subsidy_is_valid(&fs_block, &fs_network, subsidy),
+        Err(BlockError::Transaction(TransactionError::Subsidy(
+            SubsidyError::FundingStreamNotFound
+        ))),
+        "a PQ coinbase output must not satisfy a required legacy funding stream output"
+    );
+
+    // Replacing the PQ output with the prescribed legacy P2SH output satisfies subsidy_is_valid.
+    let Transaction::V7 {
+        outputs, v7_fields, ..
+    } = &mut pq_only_cb
+    else {
+        unreachable!()
+    };
+    v7_fields.pq_outputs.clear();
+    outputs.push(transparent::Output::new(fs_amount, fs_addr.script()));
+    fs_block.transactions = vec![Arc::new(pq_only_cb)];
+    Arc::make_mut(&mut fs_block.header).merkle_root = fs_block.transactions.iter().collect();
+    assert_eq!(
+        subsidy_is_valid(&fs_block, &fs_network, subsidy),
+        Ok(check::LockboxFlows::default())
+    );
+}

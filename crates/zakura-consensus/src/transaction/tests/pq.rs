@@ -1340,26 +1340,35 @@ fn network_with_nu8_at(nu8: u32) -> Network {
     })
 }
 
-/// The node checks pairs with the network and height it is given: Bonsai is undefined
-/// below NU8, defined from it, and undefined at every height on a network that schedules
-/// no NU8.
+/// The node checks pairs with the network and height it is given: of all 65,536 pairs,
+/// only Bonsai is defined, and only from NU8. On a network that schedules no NU8, Bonsai
+/// is undefined at every height.
 #[test]
 fn the_pair_checks_use_the_network_and_height() {
-    let bonsai = Spend::signed();
+    let mut spend = Spend::signed();
     let network = network_with_nu8_at(13);
-    for (height, defined) in [(12, false), (13, true), (14, true)] {
-        let expected = |error| if defined { Ok(()) } else { Err(error) };
-        assert_eq!(
-            check::pq_output_pairs_are_defined(&bonsai.transaction, &network, Height(height)),
-            expected(TransactionError::PqOutputPairUndefined { pq_output_index: 0 }),
-            "{height}"
-        );
-        assert_eq!(
-            check::spent_pq_coin_pairs_are_defined(&[bonsai.pq_previous], &network, Height(height)),
-            expected(TransactionError::PqSpentCoinPairUndefined { pq_input_index: 0 }),
-            "{height}"
-        );
+    for height in [12, 13, 14] {
+        for format in 0..=u8::MAX {
+            for scheme in 0..=u8::MAX {
+                let defined = (format, scheme) == (0, 1) && height >= 13;
+                let expected = |error| if defined { Ok(()) } else { Err(error) };
+                let output = &mut spend.fields_mut().pq_outputs[0];
+                *output = with_pair(*output, (format, scheme));
+                let coin = with_pair(spend.pq_previous, (format, scheme));
+                assert_eq!(
+                    check::pq_output_pairs_are_defined(&spend.transaction, &network, Height(height)),
+                    expected(TransactionError::PqOutputPairUndefined { pq_output_index: 0 }),
+                    "{height} {format} {scheme}"
+                );
+                assert_eq!(
+                    check::spent_pq_coin_pairs_are_defined(&[coin], &network, Height(height)),
+                    expected(TransactionError::PqSpentCoinPairUndefined { pq_input_index: 0 }),
+                    "{height} {format} {scheme}"
+                );
+            }
+        }
     }
+    let bonsai = Spend::signed();
     assert_eq!(
         check::pq_output_pairs_are_defined(&bonsai.transaction, &Network::Mainnet, Height(u32::MAX / 2)),
         Err(TransactionError::PqOutputPairUndefined { pq_output_index: 0 })

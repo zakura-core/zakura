@@ -432,7 +432,10 @@ impl Payee {
             Self::Pq(_) => u32::try_from(funding.outputs().len())?,
             Self::Legacy(_) => 0,
         };
-        Ok((first..first + count)
+        let end = first
+            .checked_add(count)
+            .ok_or_else(|| eyre!("{count} coins after output {first} overflow the index"))?;
+        Ok((first..end)
             .map(|index| OutPoint {
                 hash: funding.hash(),
                 index,
@@ -500,8 +503,21 @@ async fn fund_address(rpc: &Rpc, args: &Args, to: &str, miner: &Address) -> Resu
             miner,
         )?),
     };
-    let total = args.value * i64::from(args.count);
-    let needed = total + fee + 1;
+    let overflow = || {
+        eyre!(
+            "{} coins of {} zats and a {fee}-zat fee overflow",
+            args.count,
+            args.value
+        )
+    };
+    let total = args
+        .value
+        .checked_mul(i64::from(args.count))
+        .ok_or_else(overflow)?;
+    let needed = total
+        .checked_add(fee)
+        .and_then(|needed| needed.checked_add(1))
+        .ok_or_else(overflow)?;
     let (outpoint, coin_value) = match args.outpoint {
         Some(outpoint) => named_op_true_output(rpc, miner, outpoint, needed)
             .await
@@ -584,15 +600,15 @@ async fn named_op_true_output(
     Ok((outpoint, value))
 }
 
-/// Parses a coin written as `TXID:INDEX:VALUE`.
+/// Parses a coin written as `TXID:INDEX:VALUE`, where `VALUE` is a valid amount, so sums
+/// and fees of a case's coins cannot overflow.
 fn parse_coin(s: &str) -> Result<(OutPoint, i64), String> {
     let (outpoint, value) = s
         .rsplit_once(':')
         .ok_or_else(|| format!("{s} is not TXID:INDEX:VALUE"))?;
-    Ok((
-        parse_outpoint(outpoint)?,
-        value.parse().map_err(|e| format!("{value}: {e}"))?,
-    ))
+    let value: i64 = value.parse().map_err(|e| format!("{value}: {e}"))?;
+    amount(value).map_err(|e| e.to_string())?;
+    Ok((parse_outpoint(outpoint)?, value))
 }
 
 /// Parses an outpoint written as `TXID:INDEX`.
@@ -1321,6 +1337,7 @@ mod tests {
         assert!(matches!(pq, Payee::Pq(parsed) if parsed == lock));
         let funding = funding_tx(outpoint(), 5, 10, 1, 0, &pq, &miner).unwrap();
         assert_eq!(pq.outpoints(&funding, 1).unwrap()[0].index, 1);
+        assert!(pq.outpoints(&funding, u32::MAX).is_err());
         assert_eq!(funding.pq_outputs()[0].value, amount(10).unwrap());
 
         let legacy = Payee::parse(&miner.to_string()).unwrap();
@@ -1332,6 +1349,16 @@ mod tests {
         let mainnet = Address::from_script_hash(NetworkKind::Mainnet, OP_TRUE_SCRIPT_HASH);
         assert!(Payee::parse(&mainnet.to_string()).is_err());
         assert!(Payee::parse(&PqAddress::new(NetworkKind::Testnet, lock).to_string()).is_err());
+    }
+
+    /// `--coins` takes only valid amounts, so a case's sums and fees cannot overflow.
+    #[test]
+    fn case_coins_are_valid_amounts() {
+        let txid = transaction::Hash([7; 32]);
+        let (coin, value) = parse_coin(&format!("{txid}:3:1000000")).unwrap();
+        assert_eq!((coin.index, value), (3, 1_000_000));
+        assert!(parse_coin(&format!("{txid}:3:-1")).is_err());
+        assert!(parse_coin(&format!("{txid}:3:{}", i64::MAX)).is_err());
     }
 
     /// NU8's branch ID 0x42e13092 comes from the NU8 deployment ZIP draft.

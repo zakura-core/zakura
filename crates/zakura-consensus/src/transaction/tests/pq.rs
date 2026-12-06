@@ -333,7 +333,7 @@ async fn pq_entries_activate_at_the_nu8_height() {
         (network(Some(ACTIVATION)), Height(ACTIVATION.0 - 1)),
         (network(None), ACTIVATION),
     ] {
-        assert!(!zakura_script::pq_active(&network, height));
+        assert!(NetworkUpgrade::current(&network, height) < NetworkUpgrade::Nu8);
         let not_active = Err(TransactionError::V7BundleNotActive(BundleKind::Transparent));
         assert_eq!(verify_block(&spend, &network, height).await, not_active);
         assert_eq!(
@@ -349,7 +349,7 @@ async fn pq_entries_activate_at_the_nu8_height() {
     }
 
     let network = network(Some(ACTIVATION));
-    assert!(zakura_script::pq_active(&network, ACTIVATION));
+    assert_eq!(NetworkUpgrade::Nu8.activation_height(&network), Some(ACTIVATION));
     verify_block(&spend, &network, ACTIVATION)
         .await
         .expect("the first NU8 block accepts PQ entries");
@@ -431,16 +431,33 @@ async fn the_nu8_boundary_resets_the_mempool_and_gates_pq_spends_across_a_reorg(
 }
 
 /// Mainnet and the default Testnet schedule no NU8, so they never activate PQ entries. A
-/// configured Testnet activates them at its own NU8 height.
-#[test]
-fn pq_entries_follow_each_networks_nu8_height() {
+/// configured Testnet activates them at its own NU8 height: a block one below it rejects
+/// the PQ spend, and a block at it accepts the spend.
+#[tokio::test]
+async fn pq_entries_follow_each_networks_nu8_height() {
+    let _init_guard = zakura_test::init();
     for network in [Network::Mainnet, Network::new_default_testnet()] {
         assert_eq!(NetworkUpgrade::Nu8.activation_height(&network), None);
-        assert!(!zakura_script::pq_active(&network, Height(u32::MAX / 2)));
     }
-    let testnet = configured_testnet(Height(13));
-    assert!(!zakura_script::pq_active(&testnet, Height(12)));
-    assert!(zakura_script::pq_active(&testnet, Height(13)));
+    let nu8 = Height(13);
+    let testnet = configured_testnet(nu8);
+    let spend = testnet_spend();
+    assert_eq!(
+        verify_block(&spend, &testnet, Height(nu8.0 - 1)).await,
+        Err(TransactionError::V7BundleNotActive(BundleKind::Transparent))
+    );
+    verify_block(&spend, &testnet, nu8)
+        .await
+        .expect("a configured Testnet accepts PQ entries from its NU8 height");
+}
+
+/// [`Spend::signed`], signed under the Testnet signing context: a PQ signature names its
+/// network, and a configured Testnet signs as Testnet.
+fn testnet_spend() -> Spend {
+    let mut spend = Spend::unsigned();
+    let signature = spend.signature(&KEY, output::signing_context(NetworkType::Test, PARAMETERS));
+    spend.install(&signature);
+    spend
 }
 
 /// A configured Testnet whose every upgrade through NU8 activates at `nu8`.
@@ -469,12 +486,8 @@ async fn a_devnet_starting_at_nu8_accepts_pq_entries_from_its_first_block() {
         .await
         .expect("a Regtest chain that starts at NU8 accepts PQ entries at height 1");
 
-    // A PQ signature names its network, and a configured Testnet signs as Testnet.
     let testnet = configured_testnet(first);
-    let mut spend = Spend::unsigned();
-    let signature = spend.signature(&KEY, output::signing_context(NetworkType::Test, PARAMETERS));
-    spend.install(&signature);
-    verify_block(&spend, &testnet, first)
+    verify_block(&testnet_spend(), &testnet, first)
         .await
         .expect("a configured Testnet that starts at NU8 accepts PQ entries at height 1");
 
@@ -714,8 +727,7 @@ fn a_transparent_delta_needs_a_legacy_or_pq_input_or_output() {
     assert_eq!(
         crate::transaction::zip248::check_bundles_and_deltas(
             &spend.transaction,
-            NetworkUpgrade::Nu8,
-            true
+            NetworkUpgrade::Nu8
         ),
         Err(TransactionError::V7DeltaWithoutBundle(BundleKind::Transparent)),
     );

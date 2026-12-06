@@ -485,10 +485,12 @@ impl BlockRef {
     /// > NSMValueBalance(height) = NSMValueBalance(height - 1)
     /// >   - AdditionalBlockSubsidy(height) + removed(height)
     ///
-    /// The NU7 deployment draft's fee recycling rule makes
-    /// `removed(height) = floor(6 * TransactionFees(height) / 10)`. Coinbase
+    /// The NU7 deployment draft's fee recycling rule adds
+    /// `floor(6 * TransactionFees(height) / 10)` to `removed(height)`. Coinbase
     /// validation and block templates use `subsidy::miner_fee_share` to withhold that
     /// contribution from the aggregate fees, starting at NU7 activation in every build.
+    /// From NU8, ZIP 233 adds each transaction's `zip233_amount`, which leaves the
+    /// chain value pools and enters none.
     ///
     /// The block's change across the six monetary pools is therefore
     /// `BlockSubsidy(height) - removed(height)`. Subtracting that from the halving

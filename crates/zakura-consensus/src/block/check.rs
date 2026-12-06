@@ -462,20 +462,26 @@ pub fn miner_fees_are_valid(
     //
     // > - define the total output value of its coinbase transaction to be the total value in zatoshi of its transparent
     // >   outputs, minus vbalanceSapling, minus vbalanceOrchard, minus valueBalanceIronwood,
-    // >   plus totalDeferredOutput(height);
+    // >   plus totalDeferredOutput(height), plus zip233_amount;
     // > – define the total input value of its coinbase transaction to be the value in zatoshi of the block subsidy,
     // >   plus the transaction fees paid by transactions in the block.
     //
     // https://zips.z.cash/protocol/protocol.pdf#txnconsensus
+    // https://zips.z.cash/zip-0233#changes-to-the-zcash-protocol-specification
     //
     // The expected lockbox funding stream output of the coinbase transaction is also subtracted
     // from the block subsidy value plus the transaction fees paid by transactions in this block.
+    // ZIP 233's amount is the negated NSM delta, zero before v7.
+    let zip233_amount = coinbase_tx
+        .v7_fields()
+        .map_or_else(Amount::zero, |fields| -fields.value_deltas.nsm);
     let total_output_value = (transparent_value_balance
         - sapling_value_balance
         - orchard_value_balance
         - ironwood_value_balance
-        + lockbox.balance_change().value())
-    .map_err(|_| SubsidyError::Overflow)?;
+        + lockbox.balance_change().value()
+        + zip233_amount)
+        .map_err(|_| SubsidyError::Overflow)?;
 
     // NU7 modifies ZIP 236's full-claim rule by excluding the NSM fee contribution.
     // Round once over the aggregate fees, independently of the reissuance start height.
@@ -504,8 +510,9 @@ pub fn miner_fees_are_valid(
 /// block.
 ///
 /// The value balance rule of every v7 transaction, that its deltas sum to zero, then
-/// makes the transaction pay out exactly the subsidy less the lockbox deposits plus the
-/// miner's share of the fees, which the total output check below also requires.
+/// makes the transaction pay out and remove from circulation exactly the subsidy less
+/// the lockbox deposits plus the miner's share of the fees, which the total output check
+/// below also requires.
 ///
 /// # Consensus
 ///

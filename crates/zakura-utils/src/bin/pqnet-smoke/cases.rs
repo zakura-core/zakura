@@ -32,7 +32,8 @@ use super::{amount, conventional_fee, push, v7, PqKey, OP_TRUE_UNLOCK, SIGHASH_A
 const OP_NUMEQUAL: u8 = 0x9c;
 /// `OP_DROP`, which a padded body uses to discard filler arguments.
 const OP_DROP: u8 = 0x75;
-/// A key seed offset far from any case's own keys, for signatures by an outsider.
+/// The outsider key's seed offset from the case's `--seed`. A case's own keys take the
+/// next 16 seeds at most, so the outsider never holds one of them.
 const OUTSIDER_SEED_OFFSET: u64 = 1_000_000;
 /// A pushed signature: its 7,813 bytes with the hash type byte, and a 3-byte prefix.
 const SIGNATURE_PUSH_BYTES: usize = MAX_ARGUMENT_BYTES + 3;
@@ -303,6 +304,7 @@ pub fn build(name: &str, seed: u64, coins: &[(OutPoint, i64)], miner: &Address) 
         spent,
         body: &body,
         keys: &keys,
+        outsider: PqKey::from_seed(seed.wrapping_add(OUTSIDER_SEED_OFFSET)),
         miner,
     };
 
@@ -404,6 +406,8 @@ struct Builder<'a> {
     spent: Vec<PqOutput>,
     body: &'a [u8],
     keys: &'a [PqKey],
+    /// A key the lock doesn't use, for spends signed by someone else.
+    outsider: PqKey,
     miner: &'a Address,
 }
 
@@ -424,8 +428,7 @@ impl Builder<'_> {
             Spend::OutsiderSigns { signers, slot } => {
                 self.finish(self.body, 0, &no_edit, &|_, d| {
                     let mut args = self.arguments(signers, d)?;
-                    let outsider = PqKey::from_seed(OUTSIDER_SEED_OFFSET);
-                    args[usize::from(slot - 1)] = signed_arg(&outsider, d)?;
+                    args[usize::from(slot - 1)] = signed_arg(&self.outsider, d)?;
                     Ok(args)
                 })
             }
@@ -459,11 +462,10 @@ impl Builder<'_> {
                 Ok(vec![signed_arg(&self.keys[0], &other)?])
             }),
             Spend::WrongBody => {
-                let other = PqKey::from_seed(OUTSIDER_SEED_OFFSET);
                 let mut other_body = Vec::new();
-                single_body(&mut other_body, &other);
+                single_body(&mut other_body, &self.outsider);
                 self.finish(&other_body, 0, &no_edit, &|_, d| {
-                    Ok(vec![signed_arg(&other, d)?])
+                    Ok(vec![signed_arg(&self.outsider, d)?])
                 })
             }
             Spend::LowFee => self.signed(&[1], -1),

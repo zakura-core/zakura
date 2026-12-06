@@ -10,12 +10,6 @@ use crate::{
     transparent::{PqLock, PqParameters, PQ_COMMITMENT_BYTES},
 };
 
-/// The shared lookup vectors, copied from Common's
-/// `crates/zcash_address/src/kind/unified/pq_ua_lookup_vectors.json`. Common's generator
-/// writes them from the specifications, not from a library, and lightwalletd and ztreamer
-/// test against the same file.
-const VECTORS: &str = include_str!("pq_ua_lookup_vectors.json");
-
 #[derive(Deserialize)]
 struct Vectors {
     probe: Probes,
@@ -42,8 +36,10 @@ struct Case {
     commitment_hex: Option<String>,
 }
 
+/// Common publishes these vectors in `crates/zcash_address/src/kind/unified/pq_ua_lookup_vectors.json`.
 fn vectors() -> Vectors {
-    serde_json::from_str(VECTORS).expect("the vector file is valid JSON")
+    serde_json::from_str(include_str!("pq_ua_lookup_vectors.json"))
+        .expect("the vector file is valid JSON")
 }
 
 fn network_kind(name: &str) -> NetworkKind {
@@ -109,16 +105,22 @@ fn addresses_match_the_shared_vectors() {
         }
 
         let address = parsed.unwrap_or_else(|error| panic!("{}: {error}", case.name));
-        let lock = address.lock();
+        let receiver = address.receiver;
         assert_eq!(address.network_kind(), network_kind, "{}", case.name);
-        assert_eq!(Some(lock.parameters.format()), case.format, "{}", case.name);
-        assert_eq!(Some(lock.parameters.scheme()), case.scheme, "{}", case.name);
+        assert_eq!(case.format, Some(0), "{}", case.name);
+        assert_eq!(Some(receiver.scheme().byte()), case.scheme, "{}", case.name);
         assert_eq!(
-            Some(hex::encode(lock.commitment)),
+            Some(hex::encode(receiver.commitment())),
             case.commitment_hex,
             "{}",
             case.name
         );
+        let expected_lock =
+            PqParameters::from_header(0, receiver.scheme().byte()).map(|parameters| PqLock {
+                parameters,
+                commitment: *receiver.commitment(),
+            });
+        assert_eq!(address.lock(), expected_lock, "{}", case.name);
         assert_eq!(Some(address.to_string()), case.canonical, "{}", case.name);
     }
     assert!(saw_orchard_and_pq, "shared vectors missing orchard_and_pq");

@@ -33,7 +33,7 @@ use zakura_state::{
 };
 
 use zcash_address::unified::{
-    Address, Encoding, MetadataItem, PqScheme, Receiver, Revision, Uitem,
+    Address, Encoding, MetadataItem, PqReceiver, PqScheme, Receiver, Revision, Uitem,
 };
 use zcash_protocol::consensus::NetworkType;
 
@@ -71,10 +71,7 @@ fn pq_address_with_expiry(seed: u8) -> String {
 }
 
 fn pq_receiver(seed: u8) -> Receiver {
-    Receiver::PqTransparent {
-        scheme: PqScheme::Bonsai,
-        commitment: key(seed).commitment,
-    }
+    Receiver::PqTransparent(PqReceiver::new(PqScheme::Bonsai, key(seed).commitment))
 }
 
 fn t_address() -> transparent::Address {
@@ -331,6 +328,53 @@ async fn getaddressbalance_sums_transparent_and_pq_balances() {
 
     let response = response.await.unwrap().expect("the addresses are valid");
     assert_eq!(response, GetAddressBalanceResponse::new(3_000, 8_000));
+}
+
+/// An unknown PQ scheme has no coins. Other addresses in the same request retain their balances.
+#[tokio::test(flavor = "multi_thread")]
+async fn getaddressbalance_accepts_an_unknown_pq_scheme() {
+    let _init_guard = zakura_test::init();
+    let mempool: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let state: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let mut read_state: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    let (rpc, _) = mock_rpc(
+        Network::Mainnet,
+        Buffer::new(mempool, 1),
+        Buffer::new(state, 1),
+        Buffer::new(read_state.clone(), 1),
+        NoChainTip,
+        rx,
+    );
+    let unknown = mainnet_r2(vec![Uitem::Data(Receiver::PqTransparent(PqReceiver::new(
+        PqScheme::Unknown(7),
+        key(0xa).commitment,
+    )))]);
+    for (addresses, indexed, balance) in [
+        (vec![unknown.clone()], HashSet::new(), 0),
+        (
+            vec![unknown, t_address().to_string()],
+            HashSet::from([t_address()]),
+            1_000,
+        ),
+    ] {
+        let request = GetAddressBalanceRequest::new(addresses);
+        let (response, ()) = tokio::join!(
+            rpc.get_address_balance(request),
+            answer(
+                &mut read_state,
+                ReadRequest::AddressBalance(indexed),
+                ReadResponse::AddressBalance {
+                    balance: Amount::try_from(balance).unwrap(),
+                    received: balance,
+                },
+            )
+        );
+        assert_eq!(
+            response.unwrap(),
+            GetAddressBalanceResponse::new(balance, balance)
+        );
+    }
 }
 
 /// A block committed between the transparent and the PQ read makes the method read both

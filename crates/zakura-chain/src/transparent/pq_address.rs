@@ -13,8 +13,8 @@
 //!   [`Display`](fmt::Display) form is that string, so replies name a lock the same way
 //!   whichever spelling the caller sent.
 //!
-//! The PQ receiver's typecode is provisional, so the strings change when the ZIP process
-//! assigns it.
+//! Typecode 4 selects format 0. Its 33-byte receiver holds the scheme byte and the
+//! 32-byte script commitment. Unknown schemes have no coins under the current consensus rules.
 //!
 //! [ZIP 316]: https://zips.z.cash/zip-0316
 
@@ -23,7 +23,7 @@ use std::{fmt, str::FromStr};
 use zcash_address::constants::{mainnet, regtest, testnet};
 use zcash_address::unified::{
     pq_lookup::{self, PqLookupError},
-    PqScheme,
+    PqReceiver, PqScheme,
 };
 
 use crate::{
@@ -34,13 +34,13 @@ use crate::{
 #[cfg(test)]
 mod tests;
 
-/// A PQ lock, and the network its address is for.
+/// A PQ receiver and the network its address is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PqAddress {
     /// The network the address is for.
     network_kind: NetworkKind,
-    /// The lock the address names.
-    lock: PqLock,
+    /// The receiver that the address names.
+    receiver: PqReceiver,
 }
 
 /// The reason a string is not a PQ address.
@@ -58,10 +58,6 @@ pub enum PqAddressError {
         /// The network the address is for.
         found: NetworkKind,
     },
-
-    /// The receiver's scheme names no parameter set that Zakura supports.
-    #[error("the PQ receiver's scheme {0:?} names no supported parameter set")]
-    UnsupportedScheme(PqScheme),
 
     /// The string is a Unified Address, but not a PQ address.
     #[error(transparent)]
@@ -83,7 +79,13 @@ impl From<PqLookupError> for PqAddressError {
 impl PqAddress {
     /// Returns the address of `lock` on `network_kind`.
     pub fn new(network_kind: NetworkKind, lock: PqLock) -> Self {
-        Self { network_kind, lock }
+        Self {
+            network_kind,
+            receiver: PqReceiver::new(
+                PqScheme::from_byte(lock.parameters.scheme()),
+                lock.commitment,
+            ),
+        }
     }
 
     /// Returns the network the address is for.
@@ -91,9 +93,12 @@ impl PqAddress {
         self.network_kind
     }
 
-    /// Returns the lock the address names.
-    pub fn lock(&self) -> PqLock {
-        self.lock
+    /// Returns the lock that consensus permits for this receiver, if its scheme is known.
+    pub fn lock(&self) -> Option<PqLock> {
+        Some(PqLock {
+            parameters: PqParameters::from_header(0, self.receiver.scheme().byte())?,
+            commitment: *self.receiver.commitment(),
+        })
     }
 
     /// Parses `s` as a PQ address for `network_kind`.
@@ -109,17 +114,10 @@ impl PqAddress {
         }
 
         let lookup = pq_lookup::parse(s, network_kind.into())?;
-        let scheme = lookup.scheme();
-        let parameters = PqParameters::from_header(scheme.format(), scheme.scheme())
-            .ok_or(PqAddressError::UnsupportedScheme(scheme))?;
-
-        Ok(Self::new(
+        Ok(Self {
             network_kind,
-            PqLock {
-                parameters,
-                commitment: *lookup.commitment(),
-            },
-        ))
+            receiver: lookup.receiver(),
+        })
     }
 }
 
@@ -138,21 +136,10 @@ fn has_pq_prefix(s: &str) -> bool {
     .any(|pq_prefix| prefix.eq_ignore_ascii_case(pq_prefix))
 }
 
-/// Returns Common's scheme for `parameters`.
-fn scheme(parameters: PqParameters) -> PqScheme {
-    match parameters {
-        PqParameters::Bonsai => PqScheme::Bonsai,
-    }
-}
-
 /// Writes the canonical string of the address.
 impl fmt::Display for PqAddress {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        f.write_str(&pq_lookup::encode(
-            self.network_kind.into(),
-            scheme(self.lock.parameters),
-            self.lock.commitment,
-        ))
+        f.write_str(&pq_lookup::encode(self.network_kind.into(), self.receiver))
     }
 }
 

@@ -5659,7 +5659,7 @@ impl ValidAddresses {
     }
 }
 
-/// Returns the lock that the PQ address `address` names on `network`, or `None` if `address`
+/// Returns the PQ address that `address` names on `network`, or `None` if `address`
 /// does not have a `tu` prefix.
 ///
 /// # Errors
@@ -5667,9 +5667,9 @@ impl ValidAddresses {
 /// Returns [`server::error::LegacyCode::InvalidAddressOrKey`] for a `tu` string that is not a
 /// PQ address on `network`: another network's, one with another receiver, or an invalid
 /// encoding.
-fn parse_pq_address(address: &str, network: &Network) -> Option<Result<transparent::PqLock>> {
+fn parse_pq_address(address: &str, network: &Network) -> Option<Result<transparent::PqAddress>> {
     match transparent::PqAddress::parse(address, network.kind()) {
-        Ok(address) => Some(Ok(address.lock())),
+        Ok(address) => Some(Ok(address)),
         Err(transparent::PqAddressError::NotPqPrefix) => None,
         Err(error) => Some(Err(ErrorObject::new(
             server::error::LegacyCode::InvalidAddressOrKey,
@@ -5700,8 +5700,10 @@ pub trait ValidateAddresses {
                     valid.transparent.insert(address);
                 }
                 Err(error) => match parse_pq_address(address, network) {
-                    Some(lock) => {
-                        valid.pq.insert(lock?);
+                    Some(pq_address) => {
+                        if let Some(lock) = pq_address?.lock() {
+                            valid.pq.insert(lock);
+                        }
                     }
                     None => {
                         return Err(error).map_error(server::error::LegacyCode::InvalidAddressOrKey)

@@ -77,8 +77,8 @@ pub enum MempoolError<E> {
     #[error("mempool is disabled since synchronization is behind the chain tip")]
     Disabled,
 
-    /// The transaction is non-standard.
-    #[error("transaction is non-standard")]
+    /// The transaction is non-standard, and why.
+    #[error("transaction is non-standard: {0}")]
     NonStandardTransaction(#[from] NonStandardTransactionError),
 }
 

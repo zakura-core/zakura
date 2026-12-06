@@ -979,3 +979,164 @@ async fn signed_single_key_v7_spend_passes_block_proposal_admission() {
         );
     }
 }
+
+/// Builds a block at `height` with a v7 coinbase, a PQ funding transaction, and a signed PQ
+/// spending transaction that consumes both a parent PQ coin and the same-block PQ coin.
+fn pq_spend_block_at(network: &Network, height: Height) -> Block {
+    let (key, script) = pq_signer();
+    let fees = 3_000;
+    let subsidy = block_subsidy(height, network, None).expect("the block has a subsidy");
+    let coinbase = v7_coinbase(&CoinbaseFields {
+        height,
+        subsidy,
+        deposits: Vec::new(),
+        coinbase_delta: i64::from(subsidy) - nsm_fee_contribution(fees),
+        fee_delta: fees,
+    });
+    let funding = v7_transaction(
+        vec![spend(0)],
+        Vec::new(),
+        vec![anyone_can_spend(1_000)],
+        vec![pq_coin(8_000, &script)],
+        1_000,
+    );
+    let funded = transparent::OutPoint {
+        hash: funding.hash(),
+        index: 1,
+    };
+    let pq_input = |outpoint| transparent::PqInput {
+        outpoint,
+        sequence: u32::MAX,
+        unlock_script: transparent::Script::new(&[]),
+    };
+    let mut spending = v7_transaction(
+        Vec::new(),
+        vec![pq_input(PARENT_PQ_OUTPOINT), pq_input(funded)],
+        vec![anyone_can_spend(16_000)],
+        Vec::new(),
+        2_000,
+    );
+    let spent = [pq_coin(10_000, &script), pq_coin(8_000, &script)];
+    let context = pq::output::signing_context(NetworkType::Regtest, pq::ParameterSet::Bonsai);
+    let unlock_scripts: Vec<_> = (0..spent.len())
+        .map(|index| {
+            let digest = spending
+                .v7_pq_input_sighash(&[], &spent, HashType::ALL, index)
+                .unwrap();
+            let mut signature = key.sign(&digest.0, context).unwrap();
+            signature.push(u8::try_from(HashType::ALL.bits()).unwrap());
+            let mut unlock_script = push(&signature);
+            unlock_script.extend(push(&script.0));
+            transparent::Script::new(&unlock_script)
+        })
+        .collect();
+    let Transaction::V7 { v7_fields, .. } = &mut spending else {
+        unreachable!()
+    };
+    for (input, unlock_script) in v7_fields.pq_inputs.iter_mut().zip(unlock_scripts) {
+        input.unlock_script = unlock_script;
+    }
+    let mut block =
+        Block::zcash_deserialize(&zakura_test::vectors::BLOCK_MAINNET_GENESIS_BYTES[..]).unwrap();
+    block.transactions = [coinbase, funding, spending].map(Arc::new).to_vec();
+    Arc::make_mut(&mut block.header).merkle_root = block.transactions.iter().collect();
+    block
+}
+
+/// Exercises `SemanticBlockVerifier` (`Request::CheckProposal`) across `h - 1`, `h`, `h + 1`,
+/// a devnet starting at NU8/PQ height 1, and a legacy-only v7 block across the PQ boundary.
+///
+/// Properties: N-T5, PP-81.
+#[tokio::test]
+async fn block_proposal_pq_activation_boundaries_and_devnet_at_height_1() {
+    let _init_guard = zakura_test::init();
+    let (_, script) = pq_signer();
+    let parent_coins = HashMap::from([
+        (
+            parent_outpoint(0),
+            transparent::Utxo::new(anyone_can_spend(10_000), Height(1), false),
+        ),
+        (
+            PARENT_PQ_OUTPOINT,
+            transparent::Utxo::new_pq(pq_coin(10_000, &script), Height(1), false),
+        ),
+    ]);
+
+    // h - 1: PQ block rejected with V7PqNotActive, while legacy-only v7 block still passes.
+    let net_activates_at_3 = mixed_network_with_pq(Some(Height(3)));
+    let (pre_res, _) = check_proposal_with(
+        &net_activates_at_3,
+        pq_spend_block_at(&net_activates_at_3, Height(2)),
+        parent_coins.clone(),
+    )
+    .await;
+    assert!(
+        matches!(
+            pre_res,
+            Err(VerifyBlockError::Transaction(
+                TransactionError::V7PqNotActive
+            ))
+        ),
+        "h - 1 PQ block must fail with V7PqNotActive: {pre_res:?}"
+    );
+    let legacy_block = mixed_block(&net_activates_at_3, 6_000);
+    assert_eq!(
+        check_proposal(&net_activates_at_3, legacy_block.clone())
+            .await
+            .map_err(|e| e.to_string()),
+        Ok(legacy_block.hash()),
+        "v7 block without PQ entries must pass at h - 1"
+    );
+
+    // h and h + 1: PQ block accepted through full SemanticBlockVerifier.
+    let net_activates_at_2 = mixed_network_with_pq(Some(Height(2)));
+    for height in [Height(2), Height(3)] {
+        let blk = pq_spend_block_at(&net_activates_at_2, height);
+        let (res, _) =
+            check_proposal_with(&net_activates_at_2, blk.clone(), parent_coins.clone()).await;
+        assert_eq!(
+            res.map_err(|e| e.to_string()),
+            Ok(blk.hash()),
+            "PQ block must pass at height {height:?}"
+        );
+    }
+
+    // Devnet starting at NU8/PQ activation height 1 accepts a PQ block at height 1.
+    // Activating NU8 at height 1 implicitly activates NU6.1 at height 1 too, so follow
+    // `local_genesis`: configure a zero-value P2SH lockbox disbursement and include that
+    // zero-value output in height 1's v7 coinbase.
+    let lockbox_addr = transparent::Address::from_script_hash(
+        zakura_chain::parameters::NetworkKind::Testnet,
+        [0x42; 20],
+    );
+    let devnet = Network::new_regtest(RegtestParameters {
+        activation_heights: ConfiguredActivationHeights {
+            nu8: Some(1),
+            ..Default::default()
+        },
+        lockbox_disbursements: Some(vec![
+            zakura_chain::parameters::testnet::ConfiguredLockboxDisbursement {
+                address: lockbox_addr.to_string(),
+                amount: Amount::zero(),
+            },
+        ]),
+        test_nsm_reissuance_height: Some(Height(1_000)),
+        pq_activation_height: Some(Height(1)),
+        ..Default::default()
+    });
+    let mut h1_block = pq_spend_block_at(&devnet, Height(1));
+    let Transaction::V7 { outputs, .. } = Arc::make_mut(&mut h1_block.transactions[0]) else {
+        unreachable!("v7 coinbase")
+    };
+    outputs.push(transparent::Output {
+        value: Amount::zero(),
+        lock_script: lockbox_addr.script(),
+    });
+    Arc::make_mut(&mut h1_block.header).merkle_root = h1_block.transactions.iter().collect();
+    let (h1_res, _) = check_proposal_with(&devnet, h1_block.clone(), parent_coins).await;
+    assert_eq!(
+        h1_res.map_err(|e| e.to_string()),
+        Ok(h1_block.hash()),
+        "devnet starting at NU8/PQ height 1 must accept PQ block at height 1"
+    );
+}

@@ -792,6 +792,80 @@ async fn a_copied_signature_pays_for_one_check() {
     assert!(exceeds_check_budget(&result), "{result:?}");
 }
 
+/// The consensus limit on a complete PQ input script, every argument and the revealed body
+/// included: the draft ZIP's `MaxInputScriptBytes`, 174,080 bytes (170 KiB). This is the one
+/// place the tests name the value. Re-pinning Common to another limit changes only this number.
+const DECIDED_MAX_PQ_INPUT_SCRIPT_BYTES: usize = 174_080;
+
+/// A block accepts a signed PQ input script of up to the decided limit and rejects one byte
+/// more with the size error. Relay policy refuses all three sizes, which exceed its own
+/// limit. The sizes derive from Common's limit, which must equal the decided one, so the
+/// test fails when the locked Common dependency disagrees with the decision.
+#[tokio::test]
+async fn a_block_bounds_a_signed_pq_input_script_at_the_decided_limit() {
+    use zcash_script::pq::{MAX_ARGUMENT_BYTES, MAX_INPUT_SCRIPT_BYTES};
+    const OP_DROP: u8 = 0x75;
+
+    assert_eq!(
+        MAX_INPUT_SCRIPT_BYTES, DECIDED_MAX_PQ_INPUT_SCRIPT_BYTES,
+        "the locked Common revision enforces the decided PQ input script limit"
+    );
+    let limit = MAX_INPUT_SCRIPT_BYTES;
+    // A maximal argument, such as the signature, with its three-byte push prefix.
+    let full_push = MAX_ARGUMENT_BYTES + 3;
+    // The fewest filler arguments after the signature that reach one byte past the limit.
+    let fillers = (limit + 1 - full_push).div_ceil(full_push);
+
+    let _init_guard = zakura_test::init();
+    let network = network(Some(ACTIVATION));
+    // The body drops every filler argument, then checks the one genuine signature.
+    let mut body = vec![OP_DROP; fillers];
+    body.extend(single_signer().0);
+    let body = Code(body);
+    let mut spend = Spend::unsigned();
+    spend.pq_previous.lock.commitment = *output::PqOutput::committing_to(PARAMETERS, &body)
+        .unwrap()
+        .commitment();
+    let signature = push(&spend.signature(&KEY, context()));
+    assert_eq!(signature.len(), full_push);
+    let revealed = push(&body.0);
+
+    for size in [limit - 1, limit, limit + 1] {
+        // The signature, fillers that share the remaining bytes evenly, then the body.
+        let mut script = signature.clone();
+        let filler_bytes = size - signature.len() - revealed.len();
+        for index in 0..fillers {
+            let pushed = filler_bytes / fillers + usize::from(index < filler_bytes % fillers);
+            let argument = pushed - 3;
+            assert!((0x100..=MAX_ARGUMENT_BYTES).contains(&argument));
+            script.extend(push(&vec![0x33; argument]));
+        }
+        script.extend_from_slice(&revealed);
+        assert_eq!(script.len(), size);
+        spend.fields_mut().pq_inputs[0].unlock_script = Script::new(&script);
+        spend.round_trip();
+
+        assert_eq!(
+            check::mempool_standard_pq_inputs(&spend.transaction, &[spend.pq_previous]),
+            Err(TransactionError::NonStandardInputs),
+            "relay policy refuses a {size}-byte PQ input script",
+        );
+        let result = verify_block(&spend, &network, ACTIVATION).await;
+        if size <= limit {
+            result.unwrap_or_else(|error| {
+                panic!("a block accepts a signed {size}-byte PQ input script: {error:?}")
+            });
+        } else {
+            let size_error = format!("PQ input exceeds {limit} bytes");
+            assert!(
+                matches!(&result, Err(TransactionError::Script(zakura_script::Error::Pq(message)))
+                    if message.contains(&size_error)),
+                "a block rejects a {size}-byte PQ input script by its size: {result:?}"
+            );
+        }
+    }
+}
+
 /// A v7 transaction that `zcash_primitives` builds and signs, spending two P2PKH coins and
 /// two PQ coins, with the coins it spends. Each pair shares a key and differs in value, so
 /// only an input's signature digest ties it to its coin.

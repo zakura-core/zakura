@@ -22,6 +22,7 @@ use zakura_chain::{
         Script,
     },
 };
+use zakura_script::standard::MAX_STANDARD_PQ_SCRIPTSIG_SIZE;
 use zcash_protocol::consensus::NetworkType;
 use zcash_script::pq::{MAX_ARGUMENT_BYTES, OP_CHECKPQSIG, OP_CHECKPQSIGADD};
 use zcash_transparent::pq::{output, ParameterSet};
@@ -37,9 +38,6 @@ const OP_DROP: u8 = 0x75;
 const OUTSIDER_SEED_OFFSET: u64 = 1_000_000;
 /// A pushed signature: its 7,813 bytes with the hash type byte, and a 3-byte prefix.
 const SIGNATURE_PUSH_BYTES: usize = MAX_ARGUMENT_BYTES + 3;
-/// The largest PQ input script the mempool relays: fifteen signature pushes and the
-/// largest body push (`zakura_script::standard`).
-const STANDARD_INPUT_SCRIPT_BYTES: usize = 127_243;
 /// The default `mempool.max_transaction_bytes`.
 const MEMPOOL_MAX_TRANSACTION_BYTES: usize = 250_000;
 
@@ -124,6 +122,12 @@ const fn case(name: &'static str, lock: Lock, spend: Spend) -> Case {
 
 const SLOTS_15: [u8; 15] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 const SLOTS_16: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+const SLOTS_20: [u8; 20] = [
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+];
+const SLOTS_21: [u8; 21] = [
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
+];
 const TWO_OF_THREE: Lock = Lock::Multi { k: 2, n: 3 };
 
 /// Every case. Their expected outcomes live in the harness's property catalog.
@@ -215,21 +219,33 @@ const CASES: &[Case] = &[
         Lock::Multi { k: 16, n: 16 },
         Spend::Signed { signers: &SLOTS_16 },
     ),
+    // Every check an input may run, then one more.
+    case(
+        "multi-20of20-valid",
+        Lock::Multi { k: 20, n: 20 },
+        Spend::Signed { signers: &SLOTS_20 },
+    ),
+    case(
+        "multi-21of21-too-many-checks",
+        Lock::Multi { k: 21, n: 21 },
+        Spend::Signed { signers: &SLOTS_21 },
+    ),
     // More keys than the 20 checks an input may run, but only signatures are charged.
     case(
         "multi-2of21-valid",
         Lock::Multi { k: 2, n: 21 },
         Spend::Signed { signers: &[1, 2] },
     ),
+    // Fillers hold at most a signature's bytes, so reaching the standard size takes 21.
     case(
         "input-script-standard-max",
-        Lock::Padded { drops: 16 },
-        Spend::InputScriptBytes(STANDARD_INPUT_SCRIPT_BYTES),
+        Lock::Padded { drops: 21 },
+        Spend::InputScriptBytes(MAX_STANDARD_PQ_SCRIPTSIG_SIZE),
     ),
     case(
         "input-script-standard-over",
-        Lock::Padded { drops: 16 },
-        Spend::InputScriptBytes(STANDARD_INPUT_SCRIPT_BYTES + 1),
+        Lock::Padded { drops: 21 },
+        Spend::InputScriptBytes(MAX_STANDARD_PQ_SCRIPTSIG_SIZE + 1),
     ),
     Case {
         name: "tx-mempool-max",
@@ -370,7 +386,7 @@ fn body(lock: Lock, seed: u64) -> Result<Vec<u8>> {
         }
         Lock::Multi { k, n } => {
             ensure!(
-                (1..=16).contains(&k) && k <= n,
+                (1..=127).contains(&k) && k <= n,
                 "unsupported threshold {k}-of-{n}"
             );
             for (i, key) in keys.iter().enumerate() {
@@ -381,8 +397,12 @@ fn body(lock: Lock, seed: u64) -> Result<Vec<u8>> {
                     OP_CHECKPQSIGADD
                 });
             }
-            // OP_1 to OP_16 push the numbers 1 to 16.
-            body.push(0x50 + k);
+            // OP_1 to OP_16 push the numbers 1 to 16, and a one-byte push the rest up to 127.
+            if k <= 16 {
+                body.push(0x50 + k);
+            } else {
+                body.extend([1, k]);
+            }
             body.push(OP_NUMEQUAL);
         }
     }
@@ -810,8 +830,8 @@ mod tests {
     #[test]
     fn fillers_size_input_scripts_exactly() {
         for (drops, size) in [
-            (16, STANDARD_INPUT_SCRIPT_BYTES),
-            (16, STANDARD_INPUT_SCRIPT_BYTES + 1),
+            (21, MAX_STANDARD_PQ_SCRIPTSIG_SIZE),
+            (21, MAX_STANDARD_PQ_SCRIPTSIG_SIZE + 1),
             (15, 124_321),
         ] {
             let body_bytes = drops + 42;

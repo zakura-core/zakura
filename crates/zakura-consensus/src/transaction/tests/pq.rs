@@ -930,9 +930,9 @@ async fn a_copied_signature_pays_for_one_check() {
     assert!(exceeds_check_budget(&result), "{result:?}");
 }
 
-/// A 2-of-21 names more keys than the 20 checks an input may run and the 15 the mempool
-/// relays, but empty signatures run no checks, so only its two signatures are charged. It
-/// counts two checks, is standard, and a block accepts it.
+/// A 2-of-21 names more keys than the 20 checks an input may run, but empty signatures run
+/// no checks, so only its two signatures are charged. It counts two checks, is standard,
+/// and a block accepts it.
 #[tokio::test]
 async fn a_threshold_is_charged_for_its_signatures_not_its_keys() {
     use zcash_script::pq::{OP_CHECKPQSIG, OP_CHECKPQSIGADD};

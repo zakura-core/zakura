@@ -4052,6 +4052,7 @@ dependencies = [
  "zakura-chain",
  "zakura-node-services",
  "zakura-protocol",
+ "zakura-script",
  "zakura-state",
  "zakura-transparent",
  "zakura-zcash-script",

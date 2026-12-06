@@ -41,6 +41,7 @@ use super::{
         template_paths, verify_commitment, CoinbasePaths, CommitmentFields, COMMITMENT_PAYLOAD_LEN,
     },
     config::{HavePacing, ZakuraBpv1Config, PATH_POLL_INTERVAL},
+    memory::{block_push_bytes, Bpv1Memory, Leased, ASSEMBLED_BLOCK_BYTES},
     paths::{Arrival, PathEstimate},
     peer::{
         stall_timeout, DropReason, PartAuth, PartToken, PeerEvent, PeerInput, PeerOutput,
@@ -51,7 +52,7 @@ use super::{
     profile::{Coding, Profile, W2_PROFILE_ID},
     proposer::{
         compute_body_identity, PreparedCommitment, ProposerConfig, ProposerEvent, ProposerInput,
-        ProposerOutput, ProposerState, SeedDeal, TemplateId, TemplatePaths,
+        ProposerOutput, ProposerState, ProposerStep, SeedDeal, TemplateId, TemplatePaths,
     },
     pull_trace::{is_sampled_part, PullOutcome, PullTraceRecord},
     route::{
@@ -69,6 +70,7 @@ use super::{
     },
 };
 use crate::zakura::{
+    memory::{MemoryPool, PoolLease},
     wire_codec::{decode_frame, encode_frame, BlockHash, BoundedReader, LeU32, WireError},
     CustomService, Frame, FramedRecv, FramedSend, Peer, Service, ServicePeerDirection,
     SessionOpening, SessionPolicy, Stream, ZakuraConnId, ZakuraPeerId, ZakuraServiceId,
@@ -159,8 +161,11 @@ struct SharedNode {
     chain_id: [u8; 32],
     local_node: NodeId,
     next_session_gen: AtomicU64,
-    table: Mutex<BlockTable>,
-    proposer: Mutex<ProposerState>,
+    /// The block table beside the `Propagation` lease that covers it.
+    table: Mutex<Leased<BlockTable>>,
+    /// The proposer beside the `Propagation` lease that covers its prepared
+    /// encodings.
+    proposer: Mutex<Leased<ProposerState>>,
     sessions: Mutex<HashMap<NodeId, LiveSession>>,
     header_admission: Arc<dyn HeaderAdmissionPort>,
     body_store: Arc<dyn BodyStorePort>,
@@ -175,6 +180,8 @@ struct SharedNode {
     /// In-flight encodes that other templates can join, keyed by
     /// body identity.
     encodes: Mutex<HashMap<[u8; 32], EncodeResults>>,
+    /// The pool that leases each encode and each assembled block.
+    memory: Bpv1Memory,
 }
 
 impl fmt::Debug for SharedNode {
@@ -192,12 +199,36 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl SharedNode {
-    fn lock_table(&self) -> MutexGuard<'_, BlockTable> {
+    fn lock_table(&self) -> MutexGuard<'_, Leased<BlockTable>> {
         lock(&self.table)
     }
 
-    fn lock_proposer(&self) -> MutexGuard<'_, ProposerState> {
+    /// Runs `change` on the table, then resizes the table's lease to what the
+    /// table now holds, under the same lock.
+    fn change_table<R>(&self, change: impl FnOnce(&mut BlockTable) -> R) -> R {
+        self.lock_table().change(change)
+    }
+
+    fn lock_proposer(&self) -> MutexGuard<'_, Leased<ProposerState>> {
         lock(&self.proposer)
+    }
+
+    /// Steps the proposer with `input`, then resizes the proposer's lease to
+    /// what its prepared encodings hold, under the same lock.
+    fn step_proposer(&self, input: ProposerInput) -> ProposerStep {
+        self.lock_proposer().change(|proposer| proposer.step(input))
+    }
+
+    /// Steps the end of an encode with `input`, then releases the encode's
+    /// `lease` under the proposer lock, once the proposer's lease covers the
+    /// encoding. The proposer counts a new encode under the same lock before
+    /// its lease is taken, so the shell never holds more encode leases than
+    /// the proposer has encodes in flight (mem-5).
+    fn finish_encode(&self, input: ProposerInput, lease: Option<PoolLease>) -> ProposerStep {
+        let mut proposer = self.lock_proposer();
+        let step = proposer.change(|proposer| proposer.step(input));
+        drop(lease);
+        step
     }
 
     fn lock_sessions(&self) -> MutexGuard<'_, HashMap<NodeId, LiveSession>> {
@@ -435,9 +466,8 @@ impl SharedNode {
     }
 
     fn apply_block_input(self: &Arc<Self>, input: BlockInput) {
-        let step = {
-            let mut table = self.lock_table();
-            let step = step_block_table(&mut table, &*self.fallback, Instant::now(), input);
+        let step = self.change_table(|table| {
+            let step = step_block_table(table, &*self.fallback, Instant::now(), input);
             metrics::gauge!("zakura.p2p.bpv1.pending_meta.count")
                 .set(table.pending_meta_len() as f64);
             metrics::gauge!("zakura.p2p.bpv1.path.entries").set(table.paths().len() as f64);
@@ -446,7 +476,7 @@ impl SharedNode {
             metrics::gauge!("zakura.p2p.bpv1.part_buffer.bytes")
                 .set(table.part_buffer_bytes() as f64);
             step
-        };
+        });
         self.dispatch_block_step(step);
     }
 
@@ -627,6 +657,16 @@ impl SharedNode {
             } => {
                 let node = Arc::clone(self);
                 drop(task::spawn_named("bpv1-assemble-verify", async move {
+                    // The lease covers the assembled block until its verdict.
+                    // Without one, the block falls back as a local limit.
+                    let Some(assembled_lease) = node.memory.lease(ASSEMBLED_BLOCK_BYTES) else {
+                        node.drive(BlockInput::VerifierVerdict {
+                            work_id,
+                            block_id,
+                            verdict: VerifierVerdict::LocalCapacity,
+                        });
+                        return;
+                    };
                     let profile = node.profile;
                     let assembled = match task::spawn_blocking(move || {
                         parse_header(&header_bytes).and_then(|header| {
@@ -664,6 +704,9 @@ impl SharedNode {
                         None => VerifierVerdict::RootMismatch,
                     };
                     tracing::info!(target: "bpv1_measure", %block_id, ?verdict, "bpv1_verifier_result");
+                    // The verdict frees the block's slot, so the lease ends
+                    // first and the slot's next block finds it free.
+                    drop(assembled_lease);
                     node.drive(BlockInput::VerifierVerdict {
                         work_id,
                         block_id,
@@ -840,7 +883,7 @@ impl Bpv1Handle {
         let peers: Vec<NodeId> = self.node.lock_sessions().keys().copied().collect();
         let paths = self.node.lock_table().paths().clone();
 
-        let step = self.node.lock_proposer().step(ProposerInput::Solved {
+        let step = self.node.step_proposer(ProposerInput::Solved {
             block_id,
             height,
             header_bytes,
@@ -898,6 +941,15 @@ impl Bpv1Handle {
         self.node.lock_table().part_buffer_bytes()
     }
 
+    /// Bytes the block table and the proposer hold beyond their
+    /// `Propagation` leases, read under each machine's lock. Only a refused
+    /// resize leaves any.
+    #[cfg(any(test, zakura_sim))]
+    pub fn unfunded_bytes(&self) -> u64 {
+        let table = self.node.lock_table().unfunded_bytes();
+        table.saturating_add(self.node.lock_proposer().unfunded_bytes())
+    }
+
     /// Prepares the commitment for a post-NU7 mining template (`decision-1`)
     /// whose transactions after the coinbase have the IDs `after_coinbase` and
     /// serialize to `body_after_coinbase`.
@@ -931,12 +983,16 @@ impl Bpv1Handle {
         // that joins its encode waits until the encode ends.
         let results = EncodeResults::default();
         let mut own_results = lock(&results);
+        // The proposer lock stays held until the template has found the
+        // encode it joined, so that encode can't finish and leave first.
         let (step, joined) = {
             let mut proposer = self.node.lock_proposer();
-            let step = proposer.step(ProposerInput::TemplateBuilt {
-                template_id,
-                body_identity,
-                light_client_root,
+            let step = proposer.change(|proposer| {
+                proposer.step(ProposerInput::TemplateBuilt {
+                    template_id,
+                    body_identity,
+                    light_client_root,
+                })
             });
             let mut encodes = lock(&self.node.encodes);
             if step
@@ -968,26 +1024,48 @@ impl Bpv1Handle {
             match out {
                 ProposerOutput::SetCommitment { commitment, .. } => own = Some(commitment),
                 ProposerOutput::StartEncode { work_id, .. } => {
-                    let encoded = encode_body(&self.node.profile, body_after_coinbase, tx_count);
-                    let done_step = encoded.ok().map(|encoded| {
-                        // A large body has thousands of leaves, so the paths
-                        // build before the proposer lock.
-                        let (txid_siblings, auth_siblings) = template_paths(after_coinbase);
-                        let paths = TemplatePaths {
-                            tx_count,
-                            txid_siblings,
-                            auth_siblings,
-                        };
-                        self.node.lock_proposer().step(ProposerInput::EncodeDone {
-                            work_id,
-                            encoded,
-                            paths,
-                        })
+                    // The encode's lease covers its parts until the proposer
+                    // holds them under its own lease.
+                    let encoding_bytes = self
+                        .node
+                        .profile
+                        // Widening usize to u64 is lossless on supported targets.
+                        .derive_coding(body_after_coinbase.len() as u64, tx_count)
+                        .map_or(0, |coding| coding.encoded_bytes());
+                    let encode_lease = self.node.memory.lease(encoding_bytes);
+                    let encoded = encode_lease.as_ref().and_then(|_| {
+                        encode_body(&self.node.profile, body_after_coinbase, tx_count).ok()
                     });
-                    lock(&self.node.encodes).remove(&body_identity);
-                    // A failed encode leaves the results empty, so joined
+                    let input = match encoded {
+                        Some(encoded) => {
+                            // A large body has thousands of leaves, so the
+                            // paths build before the proposer lock.
+                            let (txid_siblings, auth_siblings) = template_paths(after_coinbase);
+                            ProposerInput::EncodeDone {
+                                work_id,
+                                encoded,
+                                paths: TemplatePaths {
+                                    tx_count,
+                                    txid_siblings,
+                                    auth_siblings,
+                                },
+                            }
+                        }
+                        None => ProposerInput::EncodeFailed { work_id },
+                    };
+                    let done_step = self.node.finish_encode(input, encode_lease);
+                    // After a failed encode, another template may already
+                    // have started the body's next encode under this key.
+                    let mut encodes = lock(&self.node.encodes);
+                    if encodes
+                        .get(&body_identity)
+                        .is_some_and(|ours| Arc::ptr_eq(ours, &results))
+                    {
+                        encodes.remove(&body_identity);
+                    }
+                    drop(encodes);
+                    // A failed encode issues no commitment, so joined
                     // templates get `None`.
-                    let done_step = done_step?;
                     for ev in &done_step.events {
                         record_proposer_event(ev);
                     }
@@ -1080,27 +1158,72 @@ impl fmt::Debug for Bpv1Service {
     }
 }
 
+/// What BPv1 needs to start, apart from the memory pool. The endpoint starts
+/// BPv1 once it has built the pool that funds it (`02 §4`).
+pub struct Bpv1Startup {
+    /// The operator's `[network.zakura.bpv1]` settings.
+    pub config: ZakuraBpv1Config,
+    /// Block gossip's advertisement pacing, which unflagged `Have`s follow
+    /// (decision-26).
+    pub have_pacing: HavePacing,
+    /// The coding profile.
+    pub profile: Profile,
+    /// The network the node runs on.
+    pub network: Network,
+    /// The endpoint's node id.
+    pub local_node: NodeId,
+    /// The node-service ports.
+    pub ports: Bpv1Ports,
+    /// Ends BPv1's tasks.
+    pub shutdown: CancellationToken,
+}
+
+impl Bpv1Startup {
+    /// Starts BPv1, funding what it holds from `memory_pool`'s
+    /// `Consumer::Propagation`, and returns it as a [`CustomService`] with its
+    /// [`Bpv1Handle`].
+    pub fn start(self, memory_pool: MemoryPool) -> (CustomService, Bpv1Handle) {
+        let (service, handle) = Bpv1Service::start(self, memory_pool);
+        let custom = CustomService {
+            service,
+            provides: vec![bpv1_service_id()],
+            seeks: vec![bpv1_service_id()],
+            tx_relay_sessions: None,
+        };
+        (custom, handle)
+    }
+}
+
 impl Bpv1Service {
     /// Creates a new [`Bpv1Service`] and its control [`Bpv1Handle`], spawning the
-    /// node-wide BPv1 driver task.
-    pub fn start(
-        config: ZakuraBpv1Config,
-        have_pacing: HavePacing,
-        profile: Profile,
-        network: Network,
-        local_node: NodeId,
-        ports: Bpv1Ports,
-        shutdown: CancellationToken,
-    ) -> (Arc<Self>, Bpv1Handle) {
+    /// node-wide BPv1 driver task. What the service holds leases from
+    /// `memory_pool`'s `Consumer::Propagation`.
+    pub fn start(startup: Bpv1Startup, memory_pool: MemoryPool) -> (Arc<Self>, Bpv1Handle) {
+        let Bpv1Startup {
+            config,
+            have_pacing,
+            profile,
+            network,
+            local_node,
+            ports,
+            shutdown,
+        } = startup;
+        debug_assert!(
+            crate::zakura::BASE_SEND_WINDOW_BYTES >= block_push_bytes(profile),
+            "the base send window holds every part of one largest block"
+        );
         let chain_id = network.genesis_hash().0;
         let (driver_tx, driver_rx) = mpsc::unbounded_channel();
+        let memory = Bpv1Memory::new(memory_pool);
         let node = Arc::new(SharedNode {
-            table: Mutex::new(BlockTable::new(config.block_config(profile, have_pacing))),
-            proposer: Mutex::new(ProposerState::new(ProposerConfig {
+            table: Mutex::new(
+                memory.leased(BlockTable::new(config.block_config(profile, have_pacing))),
+            ),
+            proposer: Mutex::new(memory.leased(ProposerState::new(ProposerConfig {
                 direct_copies: config.proposer_direct_copies,
                 source_first_push: config.proposer_source_first_push,
                 ..ProposerConfig::new(chain_id, local_node)
-            })),
+            }))),
             sessions: Mutex::new(HashMap::new()),
             header_admission: ports.header_admission,
             body_store: ports.body_store,
@@ -1118,6 +1241,7 @@ impl Bpv1Service {
             shutdown,
             next_template_id: AtomicU64::new(1),
             encodes: Mutex::new(HashMap::new()),
+            memory,
         });
 
         let driver_node = Arc::clone(&node);
@@ -1136,36 +1260,6 @@ impl Bpv1Service {
 /// Service identifier advertised in Zakura discovery records for BPv1.
 pub fn bpv1_service_id() -> ZakuraServiceId {
     ZakuraServiceId::try_from("bpv1").expect("the bpv1 service id is non-empty bounded ASCII")
-}
-
-/// Starts a [`Bpv1Service`] for the endpoint whose node id is `local_node`
-/// and returns it as a [`CustomService`] with its [`Bpv1Handle`]. Unflagged
-/// `Have`s follow `have_pacing` (decision-26).
-pub fn bpv1_custom_service(
-    config: ZakuraBpv1Config,
-    have_pacing: HavePacing,
-    profile: Profile,
-    network: Network,
-    local_node: NodeId,
-    ports: Bpv1Ports,
-    shutdown: CancellationToken,
-) -> (CustomService, Bpv1Handle) {
-    let (service, handle) = Bpv1Service::start(
-        config,
-        have_pacing,
-        profile,
-        network,
-        local_node,
-        ports,
-        shutdown,
-    );
-    let custom = CustomService {
-        service,
-        provides: vec![bpv1_service_id()],
-        seeks: vec![bpv1_service_id()],
-        tx_relay_sessions: None,
-    };
-    (custom, handle)
 }
 
 impl Service for Bpv1Service {
@@ -1190,7 +1284,9 @@ impl Service for Bpv1Service {
         _negotiated: u64,
         _direction: ServicePeerDirection,
     ) -> bool {
-        self.node.lock_sessions().len() < self.node.config.max_sessions
+        self.node
+            .config
+            .admits_session(self.node.lock_sessions().len())
     }
 
     fn owns_connection_for_peer(&self, peer: &ZakuraPeerId, conn_id: ZakuraConnId) -> bool {
@@ -1223,7 +1319,8 @@ impl Service for Bpv1Service {
         // sessions enter the map in generation order.
         let (session_gen, snapshot, early_data_bytes) = {
             let mut sessions = self.node.lock_sessions();
-            if sessions.len() >= self.node.config.max_sessions && !sessions.contains_key(&peer_node)
+            if !self.node.config.admits_session(sessions.len())
+                && !sessions.contains_key(&peer_node)
             {
                 session_cancel.cancel();
                 return;
@@ -1420,17 +1517,18 @@ async fn run_bpv1_driver(
                             let sessions = node.lock_sessions();
                             let peer_states =
                                 sessions.values().map(|s| *lock(&s.snapshot)).collect();
-                            let mut table = node.lock_table();
-                            step_block_table(
-                                &mut table,
-                                &*node.fallback,
-                                Instant::now(),
-                                BlockInput::SessionEnded {
-                                    peer: peer_node,
-                                    session_gen,
-                                    peer_states,
-                                },
-                            )
+                            node.change_table(|table| {
+                                step_block_table(
+                                    table,
+                                    &*node.fallback,
+                                    Instant::now(),
+                                    BlockInput::SessionEnded {
+                                        peer: peer_node,
+                                        session_gen,
+                                        peer_states,
+                                    },
+                                )
+                            })
                         };
                         node.dispatch_block_step(step);
                     }
@@ -1447,7 +1545,7 @@ async fn run_bpv1_driver(
                 // race past a peer's `SessionEnded` cleanup (`bpv1-65`).
                 let steps: Vec<BlockStep> = {
                     let sessions = node.lock_sessions();
-                    let mut table = node.lock_table();
+                    node.change_table(|table| {
                     let now = Instant::now();
                     let mut out = Vec::new();
                     for (peer, live) in sessions.iter() {
@@ -1455,7 +1553,7 @@ async fn run_bpv1_driver(
                             let estimate = conn_load_to_path_estimate(&load.borrow());
                             // New round trips change the grace.
                             out.push(step_block_table(
-                                &mut table,
+                                table,
                                 &*node.fallback,
                                 now,
                                 BlockInput::PathObserved {
@@ -1470,6 +1568,7 @@ async fn run_bpv1_driver(
                     metrics::gauge!("zakura.p2p.bpv1.path.unmeasured_peers")
                         .set(table.paths().unmeasured_pull_peers() as f64);
                     out
+                    })
                 };
                 for step in steps {
                     node.dispatch_block_step(step);
@@ -1759,8 +1858,8 @@ impl Session {
                 // `(coding, part_root)` from the block table's admitted descriptor.
                 // usize -> u64 widens on every supported target.
                 let bytes = payload.len() as u64;
-                let charge =
-                    charge_part(&mut node.lock_table(), Instant::now(), peer, token, bytes);
+                let charge = node
+                    .change_table(|table| charge_part(table, Instant::now(), peer, token, bytes));
                 let (coding, part_root) = match charge {
                     Ok(descriptor) => descriptor,
                     // A refusal only clears the attempt and records the drop.
@@ -2926,15 +3025,17 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().expect("test runtime starts");
         let _guard = runtime.enter();
         let endpoint_node = zakura_quic::NodeSecretKey::from_bytes(&[7; 32]).public();
-        let (_svc, handle) = bpv1_custom_service(
-            ZakuraBpv1Config::default(),
-            HavePacing::default(),
+        let (_svc, handle) = super::super::test_support::startup(
             Profile::TINY,
             zakura_chain::parameters::Network::new_regtest(Default::default()),
             endpoint_node,
             Bpv1Ports::default(),
-            CancellationToken::new(),
-        );
+            &CancellationToken::new(),
+        )
+        .start(super::super::test_support::propagation_pool(
+            &ZakuraBpv1Config::default(),
+            Profile::TINY,
+        ));
         assert_eq!(handle.node.local_node, endpoint_node);
     }
 
@@ -3022,12 +3123,11 @@ mod tests {
         assert_eq!(prefix.payload.as_ptr(), received);
     }
 
-    #[test]
-    fn templates_joining_an_encode_each_get_their_commitment() {
-        // A template for a body that is already encoding waits for
-        // that encode and gets its own commitment instead of `None`.
+    /// A BPv1 handle on a Regtest node with NU7 active and one live session,
+    /// which `prepare_commitment` needs before it prepares a template.
+    fn handle_with_a_session() -> (tokio::runtime::Runtime, Arc<Bpv1Service>, Bpv1Handle) {
         let runtime = tokio::runtime::Runtime::new().expect("test runtime starts");
-        let _guard = runtime.enter();
+        let guard = runtime.enter();
         let network = zakura_chain::parameters::Network::new_regtest(
             zakura_chain::parameters::testnet::ConfiguredActivationHeights {
                 nu7: Some(1),
@@ -3037,14 +3137,12 @@ mod tests {
         );
         let local = zakura_quic::NodeSecretKey::from_bytes(&[1; 32]).public();
         let peer = zakura_quic::NodeSecretKey::from_bytes(&[2; 32]).public();
-        let (_svc, handle) = Bpv1Service::start(
-            ZakuraBpv1Config::default(),
-            HavePacing::default(),
+        let (svc, handle) = super::super::test_support::start(
             Profile::TINY,
             network,
             local,
             Bpv1Ports::default(),
-            CancellationToken::new(),
+            &CancellationToken::new(),
         );
         let (inputs, _inputs_rx) = mpsc::unbounded_channel();
         handle.node.lock_sessions().insert(
@@ -3066,6 +3164,16 @@ mod tests {
                 })),
             },
         );
+        drop(guard);
+        (runtime, svc, handle)
+    }
+
+    #[test]
+    fn templates_joining_an_encode_each_get_their_commitment() {
+        // A template for a body that is already encoding waits for
+        // that encode and gets its own commitment instead of `None`.
+        let (runtime, _svc, handle) = handle_with_a_session();
+        let _guard = runtime.enter();
         let body = vec![7u8; 32 * 1024];
 
         // Holding the proposer lock queues three callers behind it. The first
@@ -3105,6 +3213,40 @@ mod tests {
             .all(|c| c.part_root == commitments[0].part_root));
     }
 
+    /// A template that joins an encode finds it even when the encode finishes
+    /// right after the join: each round's callers start together on a new
+    /// body, so joins and finishes interleave.
+    #[test]
+    fn a_template_finds_the_encode_it_joined_when_the_encode_finishes_at_once() {
+        let (runtime, _svc, handle) = handle_with_a_session();
+        let _guard = runtime.enter();
+        // One placeholder ID stands for the body's one transaction.
+        let after_coinbase = [UnminedTxId::Legacy(zakura_chain::transaction::Hash(
+            [7; 32],
+        ))];
+        const CALLERS: u8 = 4;
+        for round in 0..1_000u32 {
+            let body: Arc<[u8]> = round.to_le_bytes().repeat(256).into();
+            let start = Arc::new(std::sync::Barrier::new(usize::from(CALLERS)));
+            let callers: Vec<_> = (0..CALLERS)
+                .map(|i| {
+                    let (handle, body, start) =
+                        (handle.clone(), Arc::clone(&body), Arc::clone(&start));
+                    std::thread::spawn(move || {
+                        start.wait();
+                        handle.prepare_commitment([i; 32], Height(5), &after_coinbase, &body)
+                    })
+                })
+                .collect();
+            for caller in callers {
+                assert!(
+                    caller.join().expect("caller finishes").is_some(),
+                    "round {round}: every template gets a commitment"
+                );
+            }
+        }
+    }
+
     #[test]
     fn broadcast_orders_early_data_first_for_admit_and_farthest_rtt_first_for_hold_push() {
         use super::super::blocks::AdmittedBlock;
@@ -3119,14 +3261,12 @@ mod tests {
             .into(),
         );
         let local = zakura_quic::NodeSecretKey::from_bytes(&[1; 32]).public();
-        let (_svc, handle) = Bpv1Service::start(
-            ZakuraBpv1Config::default(),
-            HavePacing::default(),
+        let (_svc, handle) = super::super::test_support::start(
             Profile::TINY,
             network,
             local,
             Bpv1Ports::default(),
-            CancellationToken::new(),
+            &CancellationToken::new(),
         );
 
         let peer_near_idle = NodeId::from_bytes(&[10; 32]);

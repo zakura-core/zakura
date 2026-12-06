@@ -313,7 +313,7 @@ impl SigHasher {
     ///
     /// Returns `None`, so that the signature check fails, if the transaction is not v7,
     /// if `hash_type` is not `SIGHASH_ALL` (the only hash type variant 0 signs), if the
-    /// input does not exist, or if the spent outputs do not match the inputs.
+    /// input does not exist, or if the spent outputs or PQ coins do not match the inputs.
     ///
     /// [ZIP 248]: https://zips.z.cash/zip-0248
     pub fn v7_transparent_sighash(
@@ -328,7 +328,7 @@ impl SigHasher {
     /// Ironwood bundle sign, for that bundle's batch validator.
     ///
     /// Returns `None` if the transaction is not v7, has no such bundle, or its spent
-    /// outputs do not match its inputs.
+    /// outputs or PQ coins do not match its inputs.
     pub fn v7_shielded_sighashes(&self, bundle: ShieldedBundle) -> Option<ShieldedSighashes> {
         self.v7.as_ref()?.shielded(bundle)
     }

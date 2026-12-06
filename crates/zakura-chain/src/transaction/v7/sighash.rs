@@ -87,8 +87,8 @@ impl From<ShieldedSighashes> for sapling_crypto::bundle::SignatureDigests {
 /// The data of a v7 transaction that its signature digests reuse.
 #[derive(Clone, Debug)]
 pub(crate) struct V7SighashCache {
-    /// S.1 through S.4b, or `None` if the spent outputs do not match the inputs, so that
-    /// no signature can be checked.
+    /// S.1 through S.4b, or `None` if the spent outputs or PQ coins do not match the
+    /// inputs, so that no signature can be checked.
     prefix: Option<State>,
     /// Each transparent input's signature context (S.7), or `None` if its position does
     /// not fit in two bytes.
@@ -160,7 +160,7 @@ impl V7SighashCache {
     }
 
     /// Returns the digests of every signature of `bundle`, or `None` if the transaction
-    /// has no such bundle or its spent outputs do not match its inputs.
+    /// has no such bundle or its spent outputs or PQ coins do not match its inputs.
     pub(crate) fn shielded(&self, bundle: ShieldedBundle) -> Option<ShieldedSighashes> {
         let count = match bundle {
             ShieldedBundle::Sapling => self.sapling_spends,

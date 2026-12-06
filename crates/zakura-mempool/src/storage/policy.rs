@@ -40,7 +40,7 @@ mod pq_tests {
     };
     use zcash_transparent::pq::{output::PqOutput, ParameterSet};
 
-    use zakura_script::standard::MAX_P2SH_SIGOPS;
+    use zcash_script::pq::MAX_INPUT_CHECKS;
 
     use super::MAX_STANDARD_PQ_SCRIPTSIG_SIZE;
 
@@ -69,8 +69,13 @@ mod pq_tests {
                 OP_CHECKPQSIGADD
             });
         }
-        // OP_k, then OP_NUMEQUAL.
-        body.extend([0x50 + k, 0x9c]);
+        // OP_1 through OP_16 encode small thresholds. Larger ones need a data push.
+        if k <= 16 {
+            body.push(0x50 + k);
+        } else {
+            body.extend([1, k]);
+        }
+        body.push(0x9c); // OP_NUMEQUAL
         let body = Code(body);
 
         // The first key's slot is pushed last, since the script checks it first.
@@ -90,14 +95,13 @@ mod pq_tests {
     }
 
     #[test]
-    fn the_standard_size_is_the_zips() {
-        assert_eq!(MAX_STANDARD_PQ_SCRIPTSIG_SIZE, 127_243);
+    fn the_standard_size_fits_twenty_signatures_and_the_largest_body() {
+        assert_eq!(MAX_STANDARD_PQ_SCRIPTSIG_SIZE, 166_323);
     }
 
     #[test]
     fn every_threshold_within_the_check_limit_fits_the_standard_size() {
-        // `MAX_P2SH_SIGOPS` is 15, which fits in `u8`.
-        let limit = MAX_P2SH_SIGOPS as u8;
+        let limit = u8::try_from(MAX_INPUT_CHECKS).unwrap();
         // The design document's 2-of-3, then every k-of-k up to the check limit.
         for (k, n) in [(2, 3)].into_iter().chain((1..=limit).map(|k| (k, k))) {
             let (input, body) = threshold_spend(k, n);

@@ -6369,6 +6369,52 @@ async fn rpc_address_methods_follow_revision_2_string_rules() {
     }
 }
 
+/// `z_validateaddress`, `z_listunifiedreceivers` and the miner address accept the same
+/// strings: each ignores whitespace around a Unified Address.
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_address_methods_agree_on_surrounding_whitespace() {
+    let _init_guard = zakura_test::init();
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    let (rpc, _) = mock_rpc(
+        Mainnet,
+        MockService::build().for_unit_tests(),
+        MockService::build().for_unit_tests(),
+        MockService::build().for_unit_tests(),
+        NoChainTip,
+        rx,
+    );
+
+    let address = mainnet_r2_address(orchard_pq_and_unknown_items().to_vec());
+    let expected_miner_address = MinerAddress::decode(&Mainnet, &address)
+        .expect("the address has an Orchard receiver the node can pay");
+    for spelling in [
+        format!(" {address}"),
+        format!("{address}\n"),
+        format!("\t{address} "),
+    ] {
+        let receivers = rpc
+            .z_list_unified_receivers(spelling.clone())
+            .await
+            .unwrap_or_else(|error| panic!("{spelling:?}: {error:?}"));
+        assert_eq!(
+            receivers.orchard().as_deref(),
+            Some(ZIP_316_ORCHARD_ADDRESS)
+        );
+        assert!(
+            rpc.z_validate_address(spelling.clone())
+                .await
+                .unwrap()
+                .is_valid(),
+            "{spelling:?}"
+        );
+        assert_eq!(
+            MinerAddress::decode(&Mainnet, &spelling).as_ref(),
+            Some(&expected_miner_address),
+            "{spelling:?}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn rpc_addnode() {
     let _init_guard = zakura_test::init();

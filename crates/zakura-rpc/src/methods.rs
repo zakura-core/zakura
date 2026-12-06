@@ -4650,11 +4650,15 @@ where
         // Common's decoder enforces the ZIP 316 container rules, the PQ receiver rules of
         // zcash/zips#1518 and the BIP 350 case and padding rules of Revision 2 strings, so
         // the loop below checks only the bytes of each receiver it answers with.
+        //
+        // `z_validateaddress` and the miner address parse a `ZcashAddress`, which drops
+        // surrounding whitespace before decoding. This method drops it too, so all three
+        // accept the same strings.
         let (network, _revision, unified_address): (
             zcash_protocol::consensus::NetworkType,
             zcash_address::unified::Revision,
             zcash_address::unified::Address,
-        ) = zcash_address::unified::Encoding::decode(address.clone().as_str()).map_error(0)?;
+        ) = zcash_address::unified::Encoding::decode(address.trim()).map_error(0)?;
 
         // Each answer is a single-receiver address that cannot carry the input's Address
         // Expiry metadata, so an expiring input is refused rather than answered with

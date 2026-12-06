@@ -838,8 +838,11 @@ const PQ_COIN_FLAG: u64 = 1 << 63;
 /// The format and scheme are stored as the raw bytes of the output that created the coin,
 /// and read back without checking them against any rules. The transaction verifier
 /// checked the pair at the creating block's height before the coin was stored, and checks
-/// it again at the spending block's height. A pair that a later release defines therefore
-/// needs no new database format version.
+/// it again at the spending block's height. This reader reads the same coin from the same
+/// bytes as the earlier reader, which rejected every pair but Bonsai, so the format
+/// version is unchanged. A pair that a later release defines leaves the format unchanged,
+/// but releases before this reader panic on it: the first release that stores a new pair
+/// follows the versioning rules in `constants.rs` for them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredCoin {
     /// The output, which for a PQ coin is its legacy placeholder.

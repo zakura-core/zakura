@@ -56,9 +56,9 @@ impl PqParameters {
     /// define the same pairs.
     ///
     /// The database stores each PQ coin's pair as its two raw bytes and reads them back
-    /// without this lookup. A new pair therefore needs no new database format version:
-    /// an older node reads a coin with the pair and its consensus rule refuses a spend of
-    /// it.
+    /// without this lookup, so a new pair leaves the database format unchanged. Releases
+    /// before raw pairs panic on a stored pair they do not define: the first release that
+    /// stores a new pair follows the database versioning rules for them.
     pub fn from_header(format: u8, scheme: u8) -> Option<Self> {
         match (format, scheme) {
             (FORMAT_0, 1) => Some(Self::Bonsai),

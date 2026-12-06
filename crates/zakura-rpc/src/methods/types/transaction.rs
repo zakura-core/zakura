@@ -936,6 +936,14 @@ pub struct Output {
 /// A post-quantum (PQ) transparent input of a v7 transaction.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, Getters, CopyGetters)]
 pub struct PqInput {
+    /// Group leader in PQ input order for Regtest grouped spends.
+    #[serde(
+        rename = "groupFirst",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    #[getset(get_copy = "pub")]
+    group_first: Option<u16>,
     /// The id of the transaction that created the spent PQ output.
     #[getset(get = "pub")]
     txid: String,
@@ -954,6 +962,7 @@ pub struct PqInput {
 impl PqInput {
     fn from_input(input: &zakura_chain::transparent::PqInput) -> Self {
         Self {
+            group_first: input.group_first,
             txid: input.outpoint.hash.encode_hex(),
             vout: input.outpoint.index,
             script_sig: PqScriptSig {

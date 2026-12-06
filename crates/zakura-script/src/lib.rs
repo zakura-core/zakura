@@ -140,8 +140,6 @@ struct PqVerification {
     /// The network whose PQ signing context a spend must have been signed under: a PQ
     /// signature is made for one network and does not verify on another.
     network: zcash_protocol::consensus::NetworkType,
-    /// The transaction, as the library that defines the PQ spend rules reads it.
-    data: zcash_primitives::transaction::TransactionData<zcash_primitives::transaction::Authorized>,
     /// The checks and digests every PQ input shares, done once for the transaction, so
     /// each input's check takes time proportional to that input. A failure here fails
     /// every PQ input: previous outputs that do not number one per legacy input and one per
@@ -201,7 +199,6 @@ impl PqVerification {
         let prepared = data.prepare_pq_inputs(&transparent_previous_outputs, &pq_previous_outputs);
         Ok(Self {
             network: zcash_protocol::consensus::Parameters::network_type(network),
-            data,
             prepared,
         })
     }
@@ -311,7 +308,7 @@ impl<T: Deref<Target = zakura_chain::transaction::Transaction>> CachedFfiTransac
         pq.prepared
             .as_ref()
             .map_err(error)?
-            .verify(&pq.data, pq.network, pq_input_index)
+            .verify(pq.network, pq_input_index)
             .map_err(|e| error(&e))
     }
 

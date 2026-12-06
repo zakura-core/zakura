@@ -457,7 +457,20 @@ fn read_transparent(
         (false, None) => (Vec::new(), Vec::new()),
         (true, Some(auth)) => decode_payload(auth, |reader| {
             let legacy = read_signed::<_, transparent::Script>(reader, input_effects.len())?;
-            let pq = read_signed::<_, transparent::Script>(reader, pq_input_effects.len())?;
+            let mut pq = Vec::with_capacity(pq_input_effects.len());
+            for _ in &pq_input_effects {
+                let len: CompactSizeMessage = reader.read_value()?;
+                let group_first = match (usize::from(len), reader.read_u8()?) {
+                    (1, SIGHASH_VARIANT_0) => None,
+                    (3, 1) => {
+                        let mut first = [0; 2];
+                        reader.read_exact(&mut first)?;
+                        Some(u16::from_le_bytes(first))
+                    }
+                    _ => return Err(parse("invalid PQ sighash variant")),
+                };
+                pq.push((group_first, reader.read_value::<transparent::Script>()?));
+            }
             Ok((legacy, pq))
         })?,
         (false, Some(_)) => {
@@ -483,12 +496,23 @@ fn read_transparent(
     let pq_inputs = pq_input_effects
         .into_iter()
         .zip(pq_unlock_scripts)
-        .map(|(effects, unlock_script)| transparent::PqInput {
-            outpoint: effects.outpoint,
-            sequence: effects.sequence,
-            unlock_script,
-        })
-        .collect();
+        .map(
+            |(effects, (group_first, unlock_script))| transparent::PqInput {
+                group_first,
+                outpoint: effects.outpoint,
+                sequence: effects.sequence,
+                unlock_script,
+            },
+        )
+        .collect::<Vec<_>>();
+    zcash_primitives::transaction::pq::validate_group_layout(pq_inputs.iter().map(|input| {
+        (
+            input.group_first,
+            input.sequence,
+            input.unlock_script.as_raw_bytes().is_empty(),
+        )
+    }))
+    .map_err(|_| parse("invalid PQ authorization group"))?;
     Ok(TransparentBundle {
         lock_time,
         inputs,
@@ -917,7 +941,12 @@ impl V7Ref<'_> {
     /// `sighashInfo` and script, with no count, since the effecting data gives it.
     pub(super) fn write_pq_auth<W: io::Write + ?Sized>(&self, writer: &mut W) -> io::Result<()> {
         for input in &self.fields.pq_inputs {
-            writer.write_all(&SIGHASH_INFO_V0)?;
+            if let Some(first) = input.group_first {
+                writer.write_all(&[3, 1])?;
+                writer.write_all(&first.to_le_bytes())?;
+            } else {
+                writer.write_all(&SIGHASH_INFO_V0)?;
+            }
             input.unlock_script.zcash_serialize(writer)?;
         }
         Ok(())

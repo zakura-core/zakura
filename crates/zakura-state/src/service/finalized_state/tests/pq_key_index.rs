@@ -95,6 +95,7 @@ fn v7_tx(
             pq_inputs: pq_inputs
                 .iter()
                 .map(|outpoint| transparent::PqInput {
+                    group_first: None,
                     outpoint: *outpoint,
                     sequence: u32::MAX,
                     unlock_script: transparent::Script::new(&[0x01]),

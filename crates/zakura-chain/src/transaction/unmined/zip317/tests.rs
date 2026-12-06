@@ -146,6 +146,7 @@ fn pq_only_transaction(inputs: usize, script_len: usize, outputs: usize) -> Tran
     use crate::{transaction::v7::V7Fields, transparent};
 
     let input = transparent::PqInput {
+        group_first: None,
         outpoint: transparent::OutPoint {
             hash: crate::transaction::Hash([1; 32]),
             index: 0,

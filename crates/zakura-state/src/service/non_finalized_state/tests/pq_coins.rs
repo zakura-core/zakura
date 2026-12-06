@@ -99,6 +99,7 @@ pub(super) fn legacy_input(outpoint: transparent::OutPoint) -> transparent::Inpu
 
 pub(super) fn pq_input(outpoint: transparent::OutPoint) -> transparent::PqInput {
     transparent::PqInput {
+        group_first: None,
         outpoint,
         sequence: u32::MAX,
         unlock_script: transparent::Script::new(&[0x01]),

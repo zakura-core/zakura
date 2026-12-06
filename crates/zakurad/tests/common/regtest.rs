@@ -945,6 +945,7 @@ pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()
         Vec::new(),
         vec![Output::new((pq_value - fee).try_into()?, miner.script())],
         vec![PqInput {
+            group_first: None,
             outpoint: pq_outpoint,
             sequence: u32::MAX,
             unlock_script: Script::new(&[]),

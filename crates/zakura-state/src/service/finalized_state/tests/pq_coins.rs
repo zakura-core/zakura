@@ -51,6 +51,7 @@ fn pq_output(zatoshis: i64, commitment: u8) -> PqOutput {
 
 fn pq_input(outpoint: OutPoint) -> PqInput {
     PqInput {
+        group_first: None,
         outpoint,
         sequence: u32::MAX,
         unlock_script: Script::new(&[0x01]),

@@ -163,6 +163,9 @@ impl PqOutput {
     derive(Arbitrary, serde::Serialize)
 )]
 pub struct PqInput {
+    /// First PQ input in the Regtest authorization group. Leaders point to themselves.
+    #[cfg_attr(any(test, feature = "proptest-impl"), proptest(value = "None"))]
+    pub group_first: Option<u16>,
     /// The PQ coin this input spends.
     pub outpoint: OutPoint,
     /// The input's sequence number.

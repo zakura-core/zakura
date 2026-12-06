@@ -154,6 +154,7 @@ impl Spend {
                 },
                 coinbase: None,
                 pq_inputs: vec![PqInput {
+                    group_first: None,
                     outpoint: PQ_OUTPOINT,
                     sequence: 0,
                     unlock_script: Script::new(&[]),
@@ -617,6 +618,7 @@ fn a_threshold_pq_spend_counts_one_check_per_key() {
     script.extend(push(&signature));
     script.extend(push(&body.0));
     let input = PqInput {
+        group_first: None,
         outpoint: PQ_OUTPOINT,
         sequence: 0,
         unlock_script: Script::new(&script),
@@ -836,6 +838,10 @@ const BUILT_PQ: [(OutPoint, u64); 2] = [
 
 impl BuiltSpend {
     fn build() -> Self {
+        Self::build_with_grouping(false)
+    }
+
+    fn build_with_grouping(grouped: bool) -> Self {
         use zcash_primitives::transaction::{
             builder::{BuildConfig, Builder, BundlePadding},
             fees::zip317::FeeRule,
@@ -887,6 +893,9 @@ impl BuiltSpend {
                         PqTxOut::new(Zatoshis::const_from_u64(*value), PARAMETERS, pq_commitment),
                     )
                     .unwrap();
+            }
+            if grouped {
+                builder.group_pq_inputs().unwrap();
             }
             builder
                 .add_transparent_output(
@@ -985,6 +994,33 @@ impl BuiltSpend {
         )
         .await
     }
+}
+
+#[tokio::test]
+async fn grouped_pq_spend_checks_one_script_for_both_coins() {
+    let _init_guard = zakura_test::init();
+    let spend = BuiltSpend::build_with_grouping(true);
+    let tx = &spend.transaction;
+    let inputs = tx.pq_inputs();
+    assert_eq!(inputs.len(), 2);
+    assert_eq!(inputs[0].group_first, Some(0));
+    assert_eq!(inputs[1].group_first, Some(0));
+    assert!(inputs[1].unlock_script.as_raw_bytes().is_empty());
+    let cached = spend.cached(tx.clone());
+    assert_eq!(cached.is_valid_pq(1), Ok(()));
+    assert_eq!(cached.is_valid_pq(0), Ok(()));
+    assert_eq!(cached.p2sh_sigops(), 1);
+    check::mempool_standard_pq_inputs(tx, &spend.pq_previous).unwrap();
+    spend.verify(tx).await.unwrap();
+
+    let mut damaged = tx.clone();
+    let Transaction::V7 { v7_fields, .. } = &mut damaged else { unreachable!() };
+    let script = &mut v7_fields.pq_inputs[0].unlock_script;
+    *script = with_signature_byte_flipped(script, |_| 0);
+    let cached = spend.cached(damaged.clone());
+    assert!(cached.is_valid_pq(1).is_err());
+    assert!(cached.is_valid_pq(0).is_err());
+    assert!(spend.verify(&damaged).await.is_err());
 }
 
 #[tokio::test]

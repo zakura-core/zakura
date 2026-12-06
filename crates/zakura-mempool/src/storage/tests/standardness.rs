@@ -639,6 +639,7 @@ fn pq_transaction(script_len: usize, pq_value: i64) -> VerifiedUnminedTx {
             value_deltas: ValueDeltas::default(),
             coinbase: None,
             pq_inputs: vec![PqInput {
+                group_first: None,
                 outpoint: transparent::OutPoint {
                     hash: zakura_chain::transaction::Hash([1; 32]),
                     index: 0,

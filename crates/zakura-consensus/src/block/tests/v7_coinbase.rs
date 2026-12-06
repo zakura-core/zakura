@@ -815,6 +815,7 @@ fn pq_spend_block(network: &Network) -> Block {
         index: 1,
     };
     let pq_input = |outpoint| transparent::PqInput {
+        group_first: None,
         outpoint,
         sequence: u32::MAX,
         unlock_script: transparent::Script::new(&[]),

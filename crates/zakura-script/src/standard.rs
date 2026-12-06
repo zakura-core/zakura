@@ -210,13 +210,34 @@ pub fn are_pq_inputs_standard(
     if inputs.len() != spent_pq_outputs.len() {
         return false;
     }
-    inputs.iter().zip(spent_pq_outputs).all(|(input, output)| {
-        input.unlock_script.as_raw_bytes().len() <= MAX_STANDARD_PQ_SCRIPTSIG_SIZE
-            && zcash_transparent::pq::output::PqOutput::new(
-                output.lock.parameters.into(),
-                output.lock.commitment,
-            )
-            .authenticate_spend(input.unlock_script.as_raw_bytes())
-            .is_ok_and(|spend| spend.sig_op_count() <= MAX_P2SH_SIGOPS)
-    })
+    if zcash_primitives::transaction::pq::validate_group_layout(inputs.iter().map(|input| {
+        (
+            input.group_first,
+            input.sequence,
+            input.unlock_script.as_raw_bytes().is_empty(),
+        )
+    }))
+    .is_err()
+    {
+        return false;
+    }
+    inputs
+        .iter()
+        .zip(spent_pq_outputs)
+        .enumerate()
+        .all(|(index, (input, output))| {
+            if let Some(first) = input.group_first {
+                if usize::from(first) != index {
+                    // Only the leader carries the script and pays its verification budget.
+                    return spent_pq_outputs[usize::from(first)].lock == output.lock;
+                }
+            }
+            input.unlock_script.as_raw_bytes().len() <= MAX_STANDARD_PQ_SCRIPTSIG_SIZE
+                && zcash_transparent::pq::output::PqOutput::new(
+                    output.lock.parameters.into(),
+                    output.lock.commitment,
+                )
+                .authenticate_spend(input.unlock_script.as_raw_bytes())
+                .is_ok_and(|spend| spend.sig_op_count() <= MAX_P2SH_SIGOPS)
+        })
 }

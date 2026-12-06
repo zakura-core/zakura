@@ -474,6 +474,7 @@ fn spend_tx(
         Vec::new(),
         vec![Output::new(amount(value - fee)?, miner.script())],
         vec![PqInput {
+            group_first: None,
             outpoint,
             sequence: u32::MAX,
             unlock_script: Script::new(unlock),

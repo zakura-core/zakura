@@ -339,6 +339,7 @@ mod tests {
             unreachable!()
         };
         v7_fields.pq_inputs = vec![transparent::PqInput {
+            group_first: None,
             outpoint: transparent::OutPoint::from_usize(
                 zakura_chain::transaction::Hash([1; 32]),
                 0,
@@ -356,6 +357,7 @@ mod tests {
 
     fn pq_input() -> transparent::PqInput {
         transparent::PqInput {
+            group_first: None,
             outpoint: transparent::OutPoint::from_usize(
                 zakura_chain::transaction::Hash([2; 32]),
                 0,

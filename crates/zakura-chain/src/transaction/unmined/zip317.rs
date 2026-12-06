@@ -137,12 +137,11 @@ pub fn conventional_actions(transaction: &Transaction) -> u32 {
         .inputs()
         .iter()
         .map(|input| input.zcash_serialized_size())
-        .chain(
-            transaction
-                .pq_inputs()
-                .iter()
-                .map(|input| PQ_INPUT_FIXED_SIZE + input.unlock_script.zcash_serialized_size()),
-        )
+        .chain(transaction.pq_inputs().iter().map(|input| {
+            PQ_INPUT_FIXED_SIZE
+                + 2 * usize::from(input.group_first.is_some())
+                + input.unlock_script.zcash_serialized_size()
+        }))
         .sum();
 
     let tx_out_total_size: usize = transaction

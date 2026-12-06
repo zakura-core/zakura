@@ -243,6 +243,7 @@ fn v7_pq_transaction_object() {
             },
             coinbase: None,
             pq_inputs: vec![PqInput {
+                group_first: None,
                 outpoint: OutPoint {
                     hash: transaction::Hash([2; 32]),
                     index: 3,

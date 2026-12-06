@@ -1108,14 +1108,17 @@ fn roll_back_to(config: &Config, target: u32) {
 }
 
 /// Rolls a Mainnet database back across a live zero-value coin, spends the coin after a
-/// reopen, then rolls back below the coin.
+/// reopen, rolls back across a later payment to the spent coin's address or key, then rolls
+/// back below the coin.
 ///
 /// `blocks` runs from genesis to height 3. Height 2 creates the zero-value `coin`, and height 3
 /// pays the coin's address or key again. `spend` replaces height 3 and spends the coin.
-/// `balance` reads the balance row of the coin's address or key.
+/// `repay` is height 4 on top of `spend` and pays the address or key again. `balance` reads
+/// the balance row of the coin's address or key.
 fn assert_rollback_keeps_a_zero_value_coin_spendable(
     blocks: &[Arc<Block>],
     spend: Arc<Block>,
+    repay: Arc<Block>,
     coin: OutPoint,
     balance: impl Fn(
         &ZakuraDb,
@@ -1148,6 +1151,15 @@ fn assert_rollback_keeps_a_zero_value_coin_spendable(
     assert_eq!(balance(&rolled.db), Ok(Some((amount(0), 0))));
     let spent_chain: Vec<_> = blocks[..=2].iter().cloned().chain([spend]).collect();
     assert_transparent_rows_match_a_fresh_sync(&rolled.db, &spent_chain, "spend after rollback");
+
+    // The spent coin was the first output to the address or key, so the row stays when a
+    // rollback reverses a later payment, even with no coin left and nothing received.
+    commit_checkpoint(&mut rolled, std::slice::from_ref(&repay));
+    drop(rolled);
+    roll_back_to(&config, 3);
+    let rolled = FinalizedState::new(&config, &network).expect("rolled-back state opens");
+    assert_eq!(balance(&rolled.db), Ok(Some((amount(0), 0))));
+    assert_transparent_rows_match_a_fresh_sync(&rolled.db, &spent_chain, "rollback to height 3");
     drop(rolled);
 
     // Rolling back below the coin reverses the spend and the coin, and removes the row.
@@ -1195,7 +1207,7 @@ fn rollback_keeps_the_key_row_of_a_zero_value_pq_coin() {
     );
     let block3 = child_block(
         &block2,
-        vec![coinbase_tx(Height(3), amount(1_000), &address), pay],
+        vec![coinbase_tx(Height(3), amount(1_000), &address), pay.clone()],
     );
 
     let spend = child_block(
@@ -1205,10 +1217,15 @@ fn rollback_keeps_the_key_row_of_a_zero_value_pq_coin() {
             v7_tx(&[], Vec::new(), &[coin], Vec::new()),
         ],
     );
+    let repay = child_block(
+        &spend,
+        vec![coinbase_tx(Height(4), amount(1_000), &address), pay],
+    );
 
     assert_rollback_keeps_a_zero_value_coin_spendable(
         &[genesis, block1, block2, block3],
         spend,
+        repay,
         coin,
         |db| db.pq_key_balance(&k),
     );
@@ -1247,10 +1264,15 @@ fn rollback_keeps_the_address_row_of_a_zero_value_coin() {
             spend_tx(coin, amount(0), &miner),
         ],
     );
+    let repay = child_block(
+        &spend,
+        vec![coinbase_tx(Height(4), amount(1_000), &receiver)],
+    );
 
     assert_rollback_keeps_a_zero_value_coin_spendable(
         &[genesis, block1, block2, block3],
         spend,
+        repay,
         coin,
         |db| db.address_balance(&receiver),
     );

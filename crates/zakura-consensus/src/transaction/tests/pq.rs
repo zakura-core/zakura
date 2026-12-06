@@ -933,6 +933,47 @@ async fn a_copied_signature_pays_for_one_check() {
     assert!(exceeds_check_budget(&result), "{result:?}");
 }
 
+/// A 2-of-21 names more keys than the 20 checks an input may run and the 15 the mempool
+/// relays, but empty signatures run no checks, so only its two signatures are charged. It
+/// counts two checks, is standard, and a block accepts it.
+#[tokio::test]
+async fn a_threshold_is_charged_for_its_signatures_not_its_keys() {
+    use zcash_script::pq::{OP_CHECKPQSIG, OP_CHECKPQSIGADD};
+    const OP_2: u8 = 0x52;
+    const OP_NUMEQUAL: u8 = 0x9c;
+
+    let _init_guard = zakura_test::init();
+    // `<pk> CHECKPQSIG`, twenty `<pk> CHECKPQSIGADD`, then `2 NUMEQUAL`.
+    let mut body = push(&KEY.public_key());
+    body.push(OP_CHECKPQSIG);
+    for _ in 1..21 {
+        body.extend(push(&KEY.public_key()));
+        body.push(OP_CHECKPQSIGADD);
+    }
+    body.extend([OP_2, OP_NUMEQUAL]);
+    let body = Code(body);
+
+    let mut spend = Spend::unsigned();
+    spend.pq_previous.lock.commitment = *output::PqOutput::committing_to(PARAMETERS, &body)
+        .unwrap()
+        .commitment();
+    // Nineteen empty slots, then the signatures that the first two checks pop.
+    let mut script = vec![0x00; 19];
+    script.extend(push(&spend.signature(&KEY, context())).repeat(2));
+    script.extend(push(&body.0));
+    spend.fields_mut().pq_inputs[0].unlock_script = Script::new(&script);
+    spend.round_trip();
+
+    assert_eq!(spend.cached(ACTIVATION).p2sh_sigops(), 2);
+    assert_eq!(
+        check::mempool_standard_pq_inputs(&spend.transaction, &[spend.pq_previous]),
+        Ok(()),
+    );
+    verify_block(&spend, &network(Some(ACTIVATION)), ACTIVATION)
+        .await
+        .expect("a block charges only the two non-empty signatures");
+}
+
 /// The consensus limit on a complete PQ input script, every argument and the revealed body
 /// included: the draft ZIP's `MaxInputScriptBytes`, 174,080 bytes (170 KiB). This is the one
 /// place the tests name the value. Re-pinning Common to another limit changes only this number.

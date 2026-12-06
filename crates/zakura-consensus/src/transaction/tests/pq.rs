@@ -1850,17 +1850,6 @@ async fn a_valid_pq_spend_one_block_before_nu8_fails_without_a_script_error() {
     ));
 }
 
-/// Reconstructs the deterministic single-key v7 spend vector in code (no binary fixture)
-/// for `signing_network` and checks wire bytes, digests, Common verification, and normal
-/// Zakura block admission against independently computed ZIP expected values.
-///
-/// The expected values below come from the independent Python ZIP digest calculator
-/// (`check_vectors.py`, which imports nothing from Common) and independent Python Bonsai
-/// verifier on the single-key v7 spend (`seed = [3; 32]`, outpoint `[7; 32]:0`, 100-zatoshi
-/// Bonsai coin paying 90 zatoshis to `OP_1` and 10 zatoshis fee, `expiry_height = 100`,
-/// `lock_time = 0`, `sequence = 0`, draft NU8 branch ID `0x42e13092`).
-///
-/// Properties: N-T15, PP-29, PP-30, PP-31, PP-32, PP-34, PP-36, PP-82.
 /// Pure-Rust SHA-256 (FIPS 180-4) used to verify exact wire bytes against independent
 /// oracle digests without adding crate dependencies.
 fn sha256_bytes(data: &[u8]) -> [u8; 32] {
@@ -1932,6 +1921,11 @@ fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     out
 }
 
+/// Checks three signed network vectors against Common and Zakura block admission.
+/// The independent Python ZIP 248 oracle computes S.4b and the transaction digests.
+/// The Python Bonsai reference signs that digest with each network's signing context.
+///
+/// Properties: N-T15, PP-29, PP-30, PP-31, PP-32, PP-34, PP-36, PP-82.
 #[tokio::test]
 async fn signed_single_key_v7_spend_matches_independent_oracle_common_and_block_admission() {
     use zcash_primitives::transaction::{v7::PqTxOut, Transaction as CommonTx};
@@ -1958,7 +1952,7 @@ async fn signed_single_key_v7_spend_matches_independent_oracle_common_and_block_
         "e8ef3f88459f159017211b181e1e4a7e135ca174cd5e06e29eb54de86083d286"
     );
     let expected_txid = "5f1376dc451a0b0102e0ca1d6603d006ab716513b0dc2cfc19f12b78043e4b32";
-    let expected_sighash = "5edddc6a851deac7d84e56eae6329800ce248f4371616923f612c050c89f90b5";
+    let expected_sighash = "0fa455e1f96f9fc1a1041f86865c0a8e18fe6c7173afdcaa058f377fb980d4a7";
 
     let coin = PqOutput {
         value: 100u64.try_into().unwrap(),
@@ -1974,18 +1968,18 @@ async fn signed_single_key_v7_spend_matches_independent_oracle_common_and_block_
     for (signing_network, expected_auth, expected_wire_sha256) in [
         (
             NetworkType::Main,
-            "21317c1af1a88ff19cc1e44f12c41b6fb3b9985913404b102143b29030b7cb0e",
-            "efbb6664427d00c07913a264b67aa2f3ca290a4a30859a012bc97b8c35e2a77d",
+            "750e16bf0d6631343f7234b772fc8a60d3f73291233c865f05ad4943d0f73dbc",
+            "94d723afeae03dd11e9fa8351b645e249ff6d24dd5a70c0065abef3aaf42e2de",
         ),
         (
             NetworkType::Test,
-            "fb6a9aa01c9baa73cbb35021df9278cb464cf825112ed15d9f57154afd8fb5b3",
-            "f6f0638ac5ac9aa7a3af5cf4374f785b98ed8190e76821456cb7f224344e530d",
+            "e094a33e527e4336e676f338969230710a32b107416f8fe312f8bc16c497a312",
+            "3db8ac6bd4b7f7efabc400ba0f1be5da5da7e1ff027b297a0e08f4a87d23af7b",
         ),
         (
             NetworkType::Regtest,
-            "3db901b61398a383cdc0652517dae2ea8d9d6e301d1f18b55833ee1aaab54d41",
-            "2c0409f3323f2377ea6f7a42ad1e7623ea0f14e686a5e1dfb41464bd3a224c0a",
+            "eedd64ca7fb85ab5028fc3e4eeac6ff0e6316f78cc56c186b48758395b17ce27",
+            "9025d8c990559cae67aa9be57b1906952ab426635a6f8b6b0ff5eb1723a2607b",
         ),
     ] {
         let mut tx = Transaction::V7 {

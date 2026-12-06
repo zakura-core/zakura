@@ -319,10 +319,51 @@ pub(crate) fn block_roots_cover_range(
     })
 }
 
+/// Cache a lease only for the committed selected header and finality boundary.
+#[derive(Clone, Debug)]
+struct ExactTipLease {
+    generation: zakura_header_chain::HeaderGeneration,
+    finalized: zakura_header_chain::Frontier,
+    lease: zakura_header_chain::ValidationLease,
+}
+
+impl ExactTipLease {
+    fn matches(&self, snapshot: &zakura_header_chain::EngineSnapshot, hash: block::Hash) -> bool {
+        self.generation == snapshot.header_generation
+            && self.finalized == snapshot.frontiers.finalized
+            && snapshot.frontiers.header_best == self.lease.parent()
+            && self.lease.parent().hash == hash
+    }
+
+    fn remember(
+        cache: &std::sync::Mutex<Option<Self>>,
+        selected: &tokio::sync::watch::Receiver<Option<zakura_header_chain::EngineSnapshot>>,
+        before: Option<&zakura_header_chain::EngineSnapshot>,
+        lease: &zakura_header_chain::ValidationLease,
+    ) {
+        let Some(before) = before else { return };
+        let candidate = Self {
+            generation: before.header_generation,
+            finalized: before.frontiers.finalized,
+            lease: lease.clone(),
+        };
+        if let Ok(mut cache) = cache.lock() {
+            if selected
+                .borrow()
+                .as_ref()
+                .is_some_and(|current| candidate.matches(current, lease.parent().hash))
+            {
+                *cache = Some(candidate);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct HeaderChainServicePort<State, ReadState> {
     state: State,
     read_state: ReadState,
+    exact_tip_lease: Arc<std::sync::Mutex<Option<ExactTipLease>>>,
     authority: zakura_state::HeaderChainBodyEvidenceAuthority,
     network: zakura_chain::parameters::Network,
     adapter_key: port::AdapterKey,
@@ -349,6 +390,7 @@ impl<State, ReadState> HeaderChainServicePort<State, ReadState> {
             authority,
             network,
             adapter_key: port::AdapterKey::new(),
+            exact_tip_lease: Arc::new(std::sync::Mutex::new(None)),
             selected_chain,
             announcement_claims,
         }
@@ -531,18 +573,31 @@ where
         let adapter_key = self.adapter_key.clone();
         let announcement_claims = self.announcement_claims.clone();
         let selected_chain = self.selected_chain.clone();
+        let exact_tip_lease = Arc::clone(&self.exact_tip_lease);
         Box::pin(async move {
             let hash = header.hash();
             let started = tokio::time::Instant::now();
             // Coalesce by hash with header sync: a header already retained on
             // the selected chain or a retained fork is admitted as known.
-            if let Ok(Some(lease)) = read_validation_lease(read_state.clone(), hash).await {
-                return Ok(already_known(&lease));
+            if let Ok(Some(frontier)) = read_retained_frontier(read_state.clone(), hash).await {
+                return Ok(already_known(frontier));
             }
             let known_read_at = tokio::time::Instant::now();
 
             let parent_hash = header.previous_block_hash;
-            let parent_lease = match read_validation_lease(read_state.clone(), parent_hash).await {
+            let snapshot_at_lookup = selected_chain.borrow().clone();
+            let cached = exact_tip_lease.lock().ok().and_then(|cache| {
+                let snapshot = snapshot_at_lookup.as_ref()?;
+                cache
+                    .as_ref()
+                    .filter(|entry| entry.matches(snapshot, parent_hash))
+                    .map(|entry| entry.lease.clone())
+            });
+            let parent_result = match cached {
+                Some(lease) => Ok(Some(lease)),
+                None => read_validation_lease(read_state.clone(), parent_hash).await,
+            };
+            let parent_lease = match parent_result {
                 Ok(Some(lease)) => lease,
                 Ok(None) => {
                     return Ok(port::ExactHeaderAdmission::MissingParent { parent_hash });
@@ -553,6 +608,12 @@ where
                     return Ok(port::ExactHeaderAdmission::LocalError);
                 }
             };
+            ExactTipLease::remember(
+                &exact_tip_lease,
+                &selected_chain,
+                snapshot_at_lookup.as_ref(),
+                &parent_lease,
+            );
             let parent_frontier = parent_lease.parent();
             let parent_read_at = tokio::time::Instant::now();
 
@@ -599,7 +660,7 @@ where
                 authority,
                 adapter_key,
                 announcement_claims,
-                selected_chain,
+                selected_chain.clone(),
                 prepared,
             )
             .await
@@ -616,6 +677,22 @@ where
                         prepare = ?prepared_at.duration_since(parent_read_at),
                         apply = ?prepared_at.elapsed(),
                         "exact_header_stages");
+                    let tip = selected_chain.borrow().clone();
+                    if tip
+                        .as_ref()
+                        .is_some_and(|view| view.frontiers.header_best.hash == hash)
+                    {
+                        drop(tokio::spawn(async move {
+                            if let Ok(Some(lease)) = read_validation_lease(read_state, hash).await {
+                                ExactTipLease::remember(
+                                    &exact_tip_lease,
+                                    &selected_chain,
+                                    tip.as_ref(),
+                                    &lease,
+                                );
+                            }
+                        }));
+                    }
                     Ok(port::ExactHeaderAdmission::applied(outcome, height))
                 }
                 Err(error) => match port::ExactHeaderAdmission::target_failure(&error) {
@@ -623,8 +700,8 @@ where
                     port::ExactHeaderAdmission::LocalError => {
                         tracing::debug!(target: "bpv1_stage", block_id = %hash, ?error,
                             "exact_header_apply_failed");
-                        match read_validation_lease(read_state, hash).await {
-                            Ok(Some(lease)) => Ok(already_known(&lease)),
+                        match read_retained_frontier(read_state, hash).await {
+                            Ok(Some(frontier)) => Ok(already_known(frontier)),
                             _ => Ok(port::ExactHeaderAdmission::LocalError),
                         }
                     }
@@ -764,10 +841,36 @@ where
     }
 }
 
+async fn read_retained_frontier<ReadState>(
+    read_state: ReadState,
+    hash: block::Hash,
+) -> Result<Option<zakura_header_chain::Frontier>, PortError>
+where
+    ReadState: Service<
+        zakura_state::ReadRequest,
+        Response = zakura_state::ReadResponse,
+        Error = zakura_state::BoxError,
+    >,
+{
+    match tokio::time::timeout(
+        ZAKURA_HEADER_SYNC_DRIVER_TIMEOUT,
+        read_state.oneshot(zakura_state::ReadRequest::RetainedHeaderFrontier { hash }),
+    )
+    .await
+    {
+        Ok(Ok(zakura_state::ReadResponse::RetainedHeaderFrontier(frontier))) => Ok(frontier),
+        Ok(Err(error)) => Err(PortError::Unavailable {
+            source: Some(Arc::from(error)),
+        }),
+        Ok(Ok(_)) => Err(PortError::Unavailable { source: None }),
+        Err(_) => Err(PortError::Timeout),
+    }
+}
+
 /// An exact header that state already retains.
-fn already_known(lease: &zakura_header_chain::ValidationLease) -> port::ExactHeaderAdmission {
+fn already_known(frontier: zakura_header_chain::Frontier) -> port::ExactHeaderAdmission {
     port::ExactHeaderAdmission::Admitted {
-        height: lease.parent().height,
+        height: frontier.height,
         already_known: true,
     }
 }
@@ -2521,7 +2624,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn admit_exact_header_reads_the_parent_validation_lease_once() {
+    async fn admit_exact_header_reuses_the_parent_lease_until_generation_changes() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use zakura_header_chain::{
             ChainScore, EngineMode, EngineSnapshot, Frontier, FrontierSet, HeaderContextFact,
@@ -2562,7 +2665,7 @@ mod tests {
             oldest_retained_height: parent.height,
             alarms: Default::default(),
         };
-        let (_selected_tx, selected_rx) = tokio::sync::watch::channel(Some(snapshot));
+        let (selected_tx, selected_rx) = tokio::sync::watch::channel(Some(snapshot.clone()));
 
         let parent_reads = Arc::new(AtomicUsize::new(0));
         let parent_reads_clone = Arc::clone(&parent_reads);
@@ -2572,10 +2675,10 @@ mod tests {
             let lease = lease_for_read.clone();
             async move {
                 Ok::<_, zakura_state::BoxError>(match request {
-                    zakura_state::ReadRequest::HeaderValidationLease { parent_hash }
-                        if parent_hash == child_hash =>
+                    zakura_state::ReadRequest::RetainedHeaderFrontier { hash }
+                        if hash == child_hash =>
                     {
-                        zakura_state::ReadResponse::HeaderValidationLease(None)
+                        zakura_state::ReadResponse::RetainedHeaderFrontier(None)
                     }
                     zakura_state::ReadRequest::HeaderValidationLease { parent_hash }
                         if parent_hash == parent.hash =>
@@ -2600,20 +2703,28 @@ mod tests {
             zakura_consensus::AnnouncementClaims::default(),
         );
 
-        let _ = port
-            .admit_exact_header(
-                child,
+        let admit = || {
+            port.admit_exact_header(
+                child.clone(),
                 SourceId::from_digest([0x5a; 32]),
                 1,
                 std::num::NonZeroU64::MIN,
             )
+        };
+        for _ in 0..2 {
+            admit()
+                .await
+                .expect("exact-header admission returns a structured outcome");
+        }
+        assert_eq!(parent_reads.load(Ordering::SeqCst), 1);
+
+        let mut replacement = snapshot;
+        replacement.header_generation = HeaderGeneration::new(2);
+        selected_tx.send_replace(Some(replacement));
+        admit()
             .await
             .expect("exact-header admission returns a structured outcome");
-        assert_eq!(
-            parent_reads.load(Ordering::SeqCst),
-            1,
-            "admit_exact_header must reuse the fetched parent validation lease instead of reading it twice"
-        );
+        assert_eq!(parent_reads.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

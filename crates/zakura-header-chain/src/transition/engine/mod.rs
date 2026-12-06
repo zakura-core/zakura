@@ -5,12 +5,13 @@ mod install;
 mod recovery;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
 };
 
+use chrono::{DateTime, Utc};
 use thiserror::Error;
-use zakura_chain::block;
+use zakura_chain::{block, work::difficulty::CompactDifficulty};
 
 use crate::{
     AuxDelivery, EngineMetadata, EngineSnapshot, EngineTransition, GraphError, MemHeaderStore,
@@ -48,6 +49,14 @@ pub enum CommittedTransitionError {
     Graph(#[from] GraphError),
 }
 
+/// One immutable finalized predecessor strictly below the engine's finalized frontier.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) struct FinalizedContextEntry {
+    pub(crate) frontier: crate::Frontier,
+    pub(crate) difficulty_threshold: CompactDifficulty,
+    pub(crate) time: DateTime<Utc>,
+}
+
 /// Owns coherent in-memory header-chain state and decides its valid transitions.
 ///
 /// The engine determines whether evidence is admissible, stale, or replayed;
@@ -74,6 +83,9 @@ pub struct HeaderChainEngine {
     aux_deliveries: HashMap<block::Hash, Vec<AuxDelivery>>,
     /// Retained header hash keyed by globally unique delivery identity.
     aux_delivery_index: HashMap<crate::EvidenceId, block::Hash>,
+    /// Bounded immutable finalized predecessors strictly below `metadata.frontiers.finalized`,
+    /// newest first (at most [`crate::MAX_POW_PREDECESSOR_CONTEXT_SPAN`] entries).
+    finalized_context: VecDeque<FinalizedContextEntry>,
 }
 
 /// A header-chain engine's durable state: every field except the
@@ -107,6 +119,7 @@ impl HeaderChainEngine {
             verified_projection,
             aux_deliveries: _,
             aux_delivery_index,
+            finalized_context: _,
         } = self;
         DurableState {
             graph: graph.state(),
@@ -286,7 +299,78 @@ impl HeaderChainEngine {
             verified_projection: verified,
             aux_deliveries,
             aux_delivery_index,
+            finalized_context: VecDeque::new(),
         })
+    }
+
+    /// Attach audited immutable finalized predecessors strictly below `finalized`, newest first.
+    ///
+    /// Verifies exact height and parent-hash contiguity starting from the retained finalized
+    /// anchor's `parent_hash` downward, keeping at most [`crate::MAX_POW_PREDECESSOR_CONTEXT_SPAN`]
+    /// entries. Each header's hash is taken from [`crate::HashedHeader`], which computes it from
+    /// the header bytes on construction.
+    pub fn with_finalized_context(
+        mut self,
+        predecessors: impl IntoIterator<Item = (crate::Frontier, crate::HashedHeader)>,
+    ) -> Result<Self, EngineHydrationError> {
+        let finalized = self.metadata.frontiers.finalized;
+        let finalized_node =
+            self.graph
+                .header_node(finalized.hash)
+                .ok_or(EngineHydrationError::Incoherent(
+                    "finalized anchor is missing from graph",
+                ))?;
+        let mut expected_hash = finalized_node.parent_hash;
+        let mut expected_height = finalized.height;
+        let mut entries = VecDeque::new();
+        for (frontier, hashed) in predecessors
+            .into_iter()
+            .take(crate::MAX_POW_PREDECESSOR_CONTEXT_SPAN)
+        {
+            expected_height = expected_height.previous().map_err(|_| {
+                EngineHydrationError::Incoherent("finalized context height underflow")
+            })?;
+            if frontier.height != expected_height
+                || frontier.hash != expected_hash
+                || hashed.hash() != frontier.hash
+            {
+                return Err(EngineHydrationError::Incoherent(
+                    "finalized context predecessor linkage mismatch",
+                ));
+            }
+            let header = hashed.header();
+            expected_hash = header.previous_block_hash;
+            entries.push_back(FinalizedContextEntry {
+                frontier,
+                difficulty_threshold: header.difficulty_threshold,
+                time: header.time,
+            });
+        }
+        self.finalized_context = entries;
+        Ok(self)
+    }
+
+    /// Return the bounded immutable finalized predecessors retained strictly below `finalized`,
+    /// newest first.
+    pub(crate) fn finalized_context(&self) -> &VecDeque<FinalizedContextEntry> {
+        &self.finalized_context
+    }
+
+    /// Clear the in-memory finalized predecessor context so tests can exercise the durable-lease
+    /// fallback path when the retained graph runs short.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn clear_finalized_context_for_test(&mut self) {
+        self.finalized_context.clear();
+    }
+
+    /// Return the frontiers of the bounded immutable finalized predecessors retained strictly
+    /// below `finalized`, newest first.
+    #[cfg(test)]
+    pub(crate) fn finalized_context_frontiers(&self) -> Vec<crate::Frontier> {
+        self.finalized_context
+            .iter()
+            .map(|entry| entry.frontier)
+            .collect()
     }
 
     /// Plan one verified transition without mutating this engine.
@@ -407,12 +491,74 @@ impl HeaderChainEngine {
         self.source_revision = u64::MAX;
     }
 
+    /// Derive the updated bounded finalized context strictly below `new_finalized` before
+    /// `self.graph` applies `plan`'s delta.
+    fn derive_advanced_finalized_context(
+        &self,
+        old_finalized: crate::Frontier,
+        new_finalized: crate::Frontier,
+        plan: &EngineTransition,
+    ) -> VecDeque<FinalizedContextEntry> {
+        let lookup_node = |hash: block::Hash| {
+            plan.change_set()
+                .put_nodes
+                .iter()
+                .find(|node| node.hash == hash)
+                .or_else(|| self.graph.header_node(hash))
+        };
+        let Some(new_node) = lookup_node(new_finalized.hash) else {
+            return VecDeque::new();
+        };
+        let mut entries = VecDeque::new();
+        let mut current_hash = new_node.parent_hash;
+        let mut expected_height = new_finalized.height;
+        while entries.len() < crate::MAX_POW_PREDECESSOR_CONTEXT_SPAN {
+            let Ok(prev_height) = expected_height.previous() else {
+                break;
+            };
+            expected_height = prev_height;
+            let Some(node) = lookup_node(current_hash) else {
+                break;
+            };
+            if node.height != expected_height {
+                break;
+            }
+            entries.push_back(FinalizedContextEntry {
+                frontier: crate::Frontier::new(node.height, node.hash),
+                difficulty_threshold: node.header.difficulty_threshold,
+                time: node.header.time,
+            });
+            if node.hash == old_finalized.hash {
+                if self.finalized_context.front().is_some_and(|first| {
+                    first.frontier.hash == node.parent_hash
+                        && first.frontier.height.next().ok() == Some(old_finalized.height)
+                }) {
+                    let remaining = crate::MAX_POW_PREDECESSOR_CONTEXT_SPAN - entries.len();
+                    entries.extend(self.finalized_context.iter().take(remaining).copied());
+                }
+                break;
+            }
+            current_hash = node.parent_hash;
+        }
+        entries
+    }
+
     /// Install a verified plan's write set into this engine's in-memory state.
     ///
     /// Caller must have already checked the snapshot before commit; graph apply is the
     /// only fallible step and leaves the engine unchanged on error.
     fn install_verified_plan(&mut self, plan: &EngineTransition) -> Result<(), GraphError> {
+        let old_finalized = self.metadata.frontiers.finalized;
+        let new_finalized = plan.change_set().metadata.frontiers.finalized;
+        let next_finalized_context = if new_finalized != old_finalized {
+            Some(self.derive_advanced_finalized_context(old_finalized, new_finalized, plan))
+        } else {
+            None
+        };
         self.graph.apply_delta(plan.graph_delta())?;
+        if let Some(finalized_context) = next_finalized_context {
+            self.finalized_context = finalized_context;
+        }
         self.metadata = plan.change_set().metadata.clone();
         self.graph.prefer_header_tip(
             (self.metadata.mode == crate::EngineMode::Integrated)

@@ -1,5 +1,7 @@
 //! Retained and durable predecessor-context reconstruction characterization.
 
+use std::collections::VecDeque;
+
 use super::super::event_effects::header_validation::retained_header_context;
 use super::*;
 use crate::{FullStateEvidenceAuthority, HeaderValidationFacts};
@@ -90,8 +92,10 @@ fn retained_header_context_uses_exact_span_and_newest_to_oldest_order() {
             .expect("fixture height fits")
             .saturating_add(1)
             .min(crate::MAX_POW_ADJUSTMENT_BLOCK_SPAN);
-        let reconstructed = retained_header_context(&store.graph, parent, None, &ctx)
-            .expect("fully retained context succeeds without durable facts");
+        let empty_finalized = VecDeque::new();
+        let reconstructed =
+            retained_header_context(&store.graph, &empty_finalized, parent, None, &ctx)
+                .expect("fully retained context succeeds without durable facts");
         assert_eq!(reconstructed.len(), expected_len, "height {height}");
 
         let expected: Vec<_> = header_path(&store, parent)
@@ -222,9 +226,10 @@ fn retained_header_context_splices_authorized_leases_and_rejects_bad_facts() {
         ),
     ];
 
+    let empty_finalized = VecDeque::new();
     for (label, facts, expected_result) in cases {
         assert_eq!(
-            retained_header_context(&store.graph, parent, facts.as_ref(), &ctx),
+            retained_header_context(&store.graph, &empty_finalized, parent, facts.as_ref(), &ctx),
             expected_result,
             "{label}"
         );
@@ -240,6 +245,7 @@ fn retained_header_context_splices_authorized_leases_and_rejects_bad_facts() {
     assert_eq!(
         retained_header_context(
             &store.graph,
+            &empty_finalized,
             parent,
             Some(&HeaderValidationFacts {
                 validation_leases: vec![matching_lease],
@@ -577,4 +583,94 @@ fn a_plan_fails_without_a_lease_the_engine_needs() {
         plan_with_leases(&store, request, Vec::new(), &ctx),
         Err(TransitionFailure::MissingDurableFacts(_))
     ));
+}
+
+#[test]
+fn finalized_context_covers_depth_below_pow_span_and_slides_on_finality() {
+    let finalized = 105;
+    let tip_height = finalized + 100;
+    assert!(
+        usize::try_from(tip_height - finalized).unwrap() < crate::MAX_POW_PREDECESSOR_CONTEXT_SPAN,
+        "typical 100-block reorg depth sits strictly below the PoW predecessor span"
+    );
+    let (store, config, frontiers, leases) =
+        build_finalized_chain(finalized, &[finalized, tip_height]);
+    let clock = ManualClock(Utc::now());
+    let authority = Authority;
+    let ctx = context(&config, &clock, Some(&authority));
+    let tip = frontiers[tip_height as usize];
+
+    // Without hydrated finalized context, a 100-block retained depth needs a lease.
+    let unhydrated = test_engine(&store);
+    assert!(unhydrated.needs_validation_lease(tip.hash, &ctx));
+
+    // Hydrating the finalized predecessors below `finalized` covers the walk in memory.
+    let finalized_predecessors: Vec<_> = leases[0]
+        .predecessors()
+        .iter()
+        .skip(1)
+        .map(|fact| (fact.frontier, crate::HashedHeader::new(fact.header.clone())))
+        .collect();
+    let mut engine = test_engine(&store)
+        .with_finalized_context(finalized_predecessors.clone())
+        .expect("contiguous finalized predecessors hydrate");
+    assert!(!engine.needs_validation_lease(tip.hash, &ctx));
+    assert_eq!(engine.finalized_context_frontiers().len(), 105);
+    assert_eq!(engine.finalized_context_frontiers()[0], frontiers[104]);
+
+    // Planning without any lease matches planning with the full durable lease.
+    let request = insertion_on(&store, tip, 1);
+    let with_lease = plan_with_leases(&store, request.clone(), vec![leases[1].clone()], &ctx)
+        .expect("plans with durable lease");
+    let TransitionEvent::InsertHeaders(insert) = request.event else {
+        unreachable!("insertion_on builds InsertHeaders");
+    };
+    let without_lease = engine
+        .plan_transition(
+            crate::TransitionInput::InsertHeaders {
+                event: insert,
+                facts: crate::HeaderInsertionFacts {
+                    validation: HeaderValidationFacts {
+                        validation_leases: Vec::new(),
+                    },
+                    finality_rebase_history: Vec::new(),
+                },
+            },
+            &ctx,
+        )
+        .expect("plans from retained graph plus finalized context with no lease");
+    assert_eq!(with_lease.change_set(), without_lease.change_set());
+    assert_eq!(with_lease.effect(), without_lease.effect());
+
+    // Advancing finality slides the old finalized anchor into the front of `finalized_context`.
+    let new_finalized = frontiers[(finalized + 1) as usize];
+    let proof = vec![frontiers[finalized as usize].hash, new_finalized.hash];
+    let snapshot = engine.snapshot();
+    let transition_id =
+        crate::full_state_finality_evidence(snapshot.state_version, new_finalized, &proof);
+    let finality_plan = engine
+        .plan_transition(
+            crate::TransitionInput::FullStateFinalized {
+                expected_version: snapshot.state_version,
+                event: crate::FullStateFinalized {
+                    full_state_transition_id: transition_id,
+                    new_finalized,
+                    verified_path_proof: proof,
+                },
+            },
+            &ctx,
+        )
+        .expect("finality advance plans");
+    engine
+        .install_committed_transition(finality_plan)
+        .expect("finality advance installs");
+    assert_eq!(engine.finalized_context_frontiers().len(), 106);
+    assert_eq!(engine.finalized_context_frontiers()[0], frontiers[105]);
+    assert_eq!(engine.finalized_context_frontiers()[1], frontiers[104]);
+    assert!(!engine.needs_validation_lease(tip.hash, &ctx));
+
+    // Broken linkage is rejected on hydration.
+    let mut bad = finalized_predecessors;
+    bad.swap(0, 1);
+    assert!(test_engine(&store).with_finalized_context(bad).is_err());
 }

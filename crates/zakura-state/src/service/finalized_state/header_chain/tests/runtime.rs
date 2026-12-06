@@ -3482,7 +3482,7 @@ fn retained_checkpoint_omits_context_but_missing_headers_and_other_causes_keep_i
             cause,
         }),
     };
-    let engine = runtime
+    let mut engine = runtime
         .transition_engine
         .lock()
         .expect("the fixture writer is unlocked");
@@ -3504,6 +3504,31 @@ fn retained_checkpoint_omits_context_but_missing_headers_and_other_causes_keep_i
         .expect("checkpoint facts exist")
         .validation_leases
         .is_empty());
+    // With hydrated finalized context, ordinary growth also covers its walk in memory.
+    let grow_hydrated = runtime
+        .build_transition_input(
+            make_request(path[3].clone(), VerifiedChangeCause::Grow),
+            &before,
+            &lease_context,
+            &engine,
+        )
+        .expect("ordinary growth uses in-memory finalized context");
+    assert!(grow_hydrated
+        .header_validation_facts()
+        .expect("growth facts exist")
+        .validation_leases
+        .is_empty());
+    // Without hydrated finalized context, retained checkpoints still omit the lease while
+    // ordinary growth and missing checkpoint headers fall back to loading durable context.
+    engine.clear_finalized_context_for_test();
+    let input_unhydrated = runtime
+        .build_transition_input(retained.clone(), &before, &lease_context, &engine)
+        .expect("retained checkpoint input still needs no durable context");
+    assert!(input_unhydrated
+        .header_validation_facts()
+        .expect("checkpoint facts exist")
+        .validation_leases
+        .is_empty());
     let grow = runtime
         .build_transition_input(
             make_request(path[3].clone(), VerifiedChangeCause::Grow),
@@ -3511,7 +3536,7 @@ fn retained_checkpoint_omits_context_but_missing_headers_and_other_causes_keep_i
             &lease_context,
             &engine,
         )
-        .expect("ordinary growth keeps its context");
+        .expect("ordinary growth keeps its context when finalized context is absent");
     assert_eq!(
         grow.header_validation_facts()
             .expect("growth facts exist")
@@ -4472,8 +4497,20 @@ fn inserting_after_finality_moved_loads_the_finalized_lease_only_when_the_parent
     );
     assert_eq!(
         loaded_lease_roots(deep - 1),
+        Vec::<block::Hash>::new(),
+        "hydrated finalized context also covers a parent walk below the PoW span without leases",
+    );
+
+    // Without hydrated finalized context, a walk one header short falls back to loading both.
+    runtime
+        .transition_engine
+        .lock()
+        .expect("the fixture writer is unlocked")
+        .clear_finalized_context_for_test();
+    assert_eq!(
+        loaded_lease_roots(deep - 1),
         vec![path[deep - 1].hash, finalized],
-        "a walk one header short needs the parent's lease and may continue into the finalized one",
+        "a walk one header short without finalized context needs the parent's and finalized leases",
     );
 }
 
@@ -4510,6 +4547,48 @@ fn a_header_prepared_before_finality_moved_commits_on_a_fully_retained_parent_wi
 }
 
 #[test]
+fn inserting_a_header_at_reorg_depth_100_reads_no_stored_predecessors() {
+    let (runtime, db, _genesis, path) = reconciled_store_with_finality(205, 105);
+    let parent = path.last().expect("the fixture path is nonempty");
+    let request = child_insertion(&runtime, parent);
+    let child = match &request.event {
+        TransitionEvent::InsertHeaders(insert) => {
+            let header = &insert.batch.headers()[0];
+            VerifiedHeaderRef {
+                height: header.height,
+                hash: header.hash,
+                header: header.header.clone(),
+            }
+        }
+        _ => unreachable!("child_insertion builds InsertHeaders"),
+    };
+
+    HeaderChainStore::reset_header_node_disk_reads();
+    let result = runtime.apply(request, &header_insertion_context(&runtime));
+    assert!(matches!(result, Ok(ApplyResult::Committed)), "{result:?}");
+    assert_eq!(
+        HeaderChainStore::header_node_disk_reads(),
+        1,
+        "at the production 100-block reorg depth (below MAX_POW_PREDECESSOR_CONTEXT_SPAN), \
+         the retained graph plus in-memory finalized context cover the walk with zero \
+         predecessor disk reads",
+    );
+
+    // Advance finality by 2 blocks and verify the slid in-memory finalized context still avoids
+    // predecessor reads on the next header insertion.
+    finalize_serving_test_path(&runtime, &db, &path[105..107]);
+    let next_request = child_insertion(&runtime, &child);
+    HeaderChainStore::reset_header_node_disk_reads();
+    let result = runtime.apply(next_request, &header_insertion_context(&runtime));
+    assert!(matches!(result, Ok(ApplyResult::Committed)), "{result:?}");
+    assert_eq!(
+        HeaderChainStore::header_node_disk_reads(),
+        1,
+        "after finality advances, the slid in-memory finalized context still avoids predecessor reads",
+    );
+}
+
+#[test]
 fn inserting_a_header_one_short_of_full_retention_rereads_and_checks_every_predecessor() {
     let (runtime, path, _) = hashed_evidence_fixture();
     let parent_index = lowest_fully_retained_parent_index() - 1;
@@ -4518,16 +4597,40 @@ fn inserting_a_header_one_short_of_full_retention_rereads_and_checks_every_prede
     let span = u64::try_from(zakura_header_chain::MAX_POW_PREDECESSOR_CONTEXT_SPAN)
         .expect("the span fits in u64");
 
+    // With hydrated finalized context, even one-short of graph-only retention reads no
+    // predecessor rows.
+    HeaderChainStore::reset_header_node_disk_reads();
+    let result = runtime.apply(request, &header_insertion_context(&runtime));
+    assert!(matches!(result, Ok(ApplyResult::Committed)), "{result:?}");
+    assert_eq!(
+        HeaderChainStore::header_node_disk_reads(),
+        1,
+        "hydrated finalized context avoids predecessor disk reads",
+    );
+
+    // Without hydrated finalized context, the fallback path rereads and checks every predecessor.
+    let (runtime, path, _) = hashed_evidence_fixture();
+    runtime
+        .transition_engine
+        .lock()
+        .expect("the fixture writer is unlocked")
+        .clear_finalized_context_for_test();
+    let request = child_insertion(&runtime, &path[parent_index]);
     HeaderChainStore::reset_header_node_disk_reads();
     let result = runtime.apply(request, &header_insertion_context(&runtime));
     assert!(matches!(result, Ok(ApplyResult::Committed)), "{result:?}");
     assert!(
         HeaderChainStore::header_node_disk_reads() > span,
-        "the parent and each predecessor are read from the store",
+        "the parent and each predecessor are read from the store on the fallback path",
     );
 
-    // The same insertion on a store with one altered predecessor row fails.
+    // The fallback insertion on a store with one altered predecessor row fails.
     let (runtime, path, _) = hashed_evidence_fixture();
+    runtime
+        .transition_engine
+        .lock()
+        .expect("the fixture writer is unlocked")
+        .clear_finalized_context_for_test();
     let request = child_insertion(&runtime, &path[parent_index]);
     rewrite_node_row(&runtime, path[parent_index - 5].hash, |row| {
         row[4 + 100] ^= 0x01;

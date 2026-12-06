@@ -856,20 +856,30 @@ fn load_transition_engine(
     store: &HeaderChainStore,
 ) -> Result<HeaderChainEngine, HeaderChainStoreError> {
     let metadata = store.metadata()?;
+    let finalized_hash = metadata.frontiers.finalized.hash;
     let graph = MemHeaderStore::reconstruct(zakura_header_chain::HeaderGraphReconstruction::new(
         metadata.frontiers.finalized,
         store.load_header_nodes()?,
         store.load_consensus_invalid_body_tombstones()?,
     ))
     .map_err(|_| HeaderChainStoreError::Incoherent("audited node graph is invalid"))?;
-    HeaderChainEngine::from_untrusted_durable_state(
+    let finalized_context = authenticated_context_headers_with_hashes(store, finalized_hash, None)?;
+    let engine = HeaderChainEngine::from_untrusted_durable_state(
         graph,
         metadata,
         store.selected_projection()?,
         store.verified_projection()?,
         store.load_aux_deliveries()?,
     )
-    .map_err(|_| HeaderChainStoreError::Incoherent("audited engine state is invalid"))
+    .map_err(|_| HeaderChainStoreError::Incoherent("audited engine state is invalid"))?;
+    engine
+        .with_finalized_context(
+            finalized_context
+                .into_iter()
+                .rev()
+                .map(|(context, header)| (Frontier::new(context.height, header.hash()), header)),
+        )
+        .map_err(|_| HeaderChainStoreError::Incoherent("audited finalized context is invalid"))
 }
 
 /// Return true when a recovered deferral is due, comparing every entry against one instant.
@@ -1661,13 +1671,32 @@ impl HeaderChainReader {
             .writer
             .lock()
             .map_err(|_| HeaderChainStoreError::WriterPoisoned)?;
-        if self.store.header_node(parent_hash)?.is_none() {
+        if self
+            .store
+            .header_node_hashed_without_reasons(parent_hash)?
+            .is_none()
+        {
             return Ok(None);
         }
         self.store
             .validation_context(parent_hash, self.config.network())
             .map(Some)
             .map_err(HeaderChainStoreError::Store)
+    }
+
+    pub(crate) fn retained_header_frontier(
+        &self,
+        hash: block::Hash,
+    ) -> Result<Option<Frontier>, HeaderChainStoreError> {
+        let _writer = self
+            .store
+            .writer
+            .lock()
+            .map_err(|_| HeaderChainStoreError::WriterPoisoned)?;
+        Ok(self
+            .store
+            .header_node_hashed_without_reasons(hash)?
+            .map(|(node, _)| Frontier::new(node.height, node.hash)))
     }
 
     pub(crate) fn selected_tip(&self) -> Result<Frontier, HeaderChainStoreError> {
@@ -3147,7 +3176,10 @@ impl HeaderChainRuntime {
                 let mut validation_leases = Vec::new();
                 // A parent this store does not hold has no lease; the planner rejects its headers.
                 if engine.needs_validation_lease(event.parent_hash, context)
-                    && self.store.header_node(event.parent_hash)?.is_some()
+                    && self
+                        .store
+                        .header_node_hashed_without_reasons(event.parent_hash)?
+                        .is_some()
                 {
                     validation_leases.push(
                         self.store
@@ -6391,6 +6423,23 @@ impl HeaderChainStore {
         &self,
         hash: block::Hash,
     ) -> Result<Option<(HeaderNode, zakura_header_chain::HashedHeader)>, StoreError> {
+        self.header_node_hashed_inner(hash, true)
+    }
+
+    /// Like [`Self::header_node_hashed`], without scanning `HEADER_ELIGIBILITY_ROOT` for callers
+    /// that only consume header identity, linkage, work, and height fields.
+    fn header_node_hashed_without_reasons(
+        &self,
+        hash: block::Hash,
+    ) -> Result<Option<(HeaderNode, zakura_header_chain::HashedHeader)>, StoreError> {
+        self.header_node_hashed_inner(hash, false)
+    }
+
+    fn header_node_hashed_inner(
+        &self,
+        hash: block::Hash,
+        load_direct_reasons: bool,
+    ) -> Result<Option<(HeaderNode, zakura_header_chain::HashedHeader)>, StoreError> {
         #[cfg(test)]
         TEST_HEADER_NODE_DISK_READS.with(|reads| {
             reads.set(
@@ -6414,7 +6463,11 @@ impl HeaderChainStore {
                 if value.hash != hash {
                     return Err(StoreError::Incoherent("node key/hash mismatch"));
                 }
-                let reasons = self.direct_reasons(hash).map_err(store_error)?;
+                let reasons = if load_direct_reasons {
+                    self.direct_reasons(hash).map_err(store_error)?
+                } else {
+                    Vec::new()
+                };
                 let evidence = hashed.clone();
                 value
                     .into_domain_hashed(hashed, reasons)
@@ -6464,7 +6517,7 @@ impl HeaderChainStore {
     ) -> Result<ValidationLease, StoreError> {
         let metadata = self.metadata()?;
         let (parent_node, parent_header) = self
-            .header_node_hashed(parent)?
+            .header_node_hashed_without_reasons(parent)?
             .ok_or(StoreError::Incoherent("validation parent is not retained"))?;
         let parent_frontier = Frontier::new(parent_node.height, parent);
         let mut predecessors = vec![(parent_frontier, parent_header)];
@@ -6625,7 +6678,9 @@ fn authenticated_context_headers_with_hashes(
 > {
     let staged_parent = staged_nodes.and_then(|nodes| nodes.get(&parent).copied());
     let stored_parent = if staged_parent.is_none() {
-        store.header_node(parent)?
+        store
+            .header_node_hashed_without_reasons(parent)?
+            .map(|(node, _)| node)
     } else {
         None
     };
@@ -6645,7 +6700,7 @@ fn authenticated_context_headers_with_hashes(
             .map_err(|_| StoreError::Incoherent("validation context height underflow"))?;
         let staged_node = staged_nodes.and_then(|nodes| nodes.get(&current_hash).copied());
         let stored_node = if staged_node.is_none() {
-            store.header_node_hashed(current_hash)?
+            store.header_node_hashed_without_reasons(current_hash)?
         } else {
             None
         };

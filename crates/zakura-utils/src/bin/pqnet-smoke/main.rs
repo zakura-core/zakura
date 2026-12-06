@@ -59,7 +59,7 @@ use zakura_chain::{
     amount::{Amount, NegativeAllowed, NonNegative},
     block::Height,
     parameters::{testnet, NetworkKind, NetworkUpgrade},
-    serialization::{ZcashDeserializeInto, ZcashSerialize},
+    serialization::{TrustedPreallocate, ZcashDeserializeInto, ZcashSerialize},
     transaction::{
         self,
         v7::{V7Fields, ValueDeltas},
@@ -114,12 +114,12 @@ struct Args {
     seed: u64,
 
     /// The PQ output's value, in zatoshis.
-    #[arg(long, default_value_t = 10_000_000)]
+    #[arg(long, default_value_t = 10_000_000, value_parser = parse_value)]
     value: i64,
 
     /// The fee each transaction pays, in zatoshis. Defaults to each transaction's ZIP 317
     /// conventional fee.
-    #[arg(long)]
+    #[arg(long, value_parser = parse_amount)]
     fee: Option<i64>,
 
     /// Fund the PQ output but leave it unspent.
@@ -138,7 +138,7 @@ struct Args {
 
     /// With `--to`, the number of coins of `--value` to pay the address, in one
     /// transaction.
-    #[arg(long, default_value_t = 1)]
+    #[arg(long, default_value_t = 1, value_parser = parse_count)]
     count: u32,
 
     /// Build this chain-property case's transactions instead, or `list` to name them all.
@@ -158,14 +158,6 @@ struct Args {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    ensure!(
-        args.value > 0,
-        "--value is {}, expected a positive value",
-        args.value
-    );
-    if let Some(fee) = args.fee {
-        ensure!(fee >= 0, "--fee is {fee}, expected a non-negative value");
-    }
 
     let miner = Address::from_script_hash(NetworkKind::Regtest, OP_TRUE_SCRIPT_HASH);
     // Cases only build transactions, so they need no node.
@@ -600,15 +592,43 @@ async fn named_op_true_output(
     Ok((outpoint, value))
 }
 
-/// Parses a coin written as `TXID:INDEX:VALUE`, where `VALUE` is a valid amount, so sums
-/// and fees of a case's coins cannot overflow.
+/// Parses a coin written as `TXID:INDEX:VALUE`, where `VALUE` is an amount as
+/// [`parse_amount`] takes it.
 fn parse_coin(s: &str) -> Result<(OutPoint, i64), String> {
     let (outpoint, value) = s
         .rsplit_once(':')
         .ok_or_else(|| format!("{s} is not TXID:INDEX:VALUE"))?;
-    let value: i64 = value.parse().map_err(|e| format!("{value}: {e}"))?;
-    amount(value).map_err(|e| e.to_string())?;
-    Ok((parse_outpoint(outpoint)?, value))
+    Ok((parse_outpoint(outpoint)?, parse_amount(value)?))
+}
+
+/// Parses a valid amount of zatoshis, at most 21 million ZEC, so sums of a few values and
+/// fees cannot overflow.
+fn parse_amount(s: &str) -> Result<i64, String> {
+    let zats: i64 = s.parse().map_err(|e| format!("{s}: {e}"))?;
+    amount(zats).map_err(|e| e.to_string())?;
+    Ok(zats)
+}
+
+/// Parses `--value`: a positive amount as [`parse_amount`] takes it.
+fn parse_value(s: &str) -> Result<i64, String> {
+    let zats = parse_amount(s)?;
+    if zats == 0 {
+        return Err("expected a positive value".to_string());
+    }
+    Ok(zats)
+}
+
+/// Parses `--count`: from one coin to as many outputs as a block can hold. Pricing the
+/// funding transaction builds every output, so this bounds the work before it starts.
+fn parse_count(s: &str) -> Result<u32, String> {
+    let count: u32 = s.parse().map_err(|e| format!("{s}: {e}"))?;
+    let max = Output::max_allocation();
+    if count == 0 || u64::from(count) > max {
+        return Err(format!(
+            "{count} coins, expected 1 to {max}, the most outputs a block can hold"
+        ));
+    }
+    Ok(count)
 }
 
 /// Parses an outpoint written as `TXID:INDEX`.
@@ -1359,6 +1379,30 @@ mod tests {
         assert_eq!((coin.index, value), (3, 1_000_000));
         assert!(parse_coin(&format!("{txid}:3:-1")).is_err());
         assert!(parse_coin(&format!("{txid}:3:{}", i64::MAX)).is_err());
+    }
+
+    /// `--value`, `--fee` and `--count` are bounded when parsed, before any work uses them.
+    #[test]
+    fn value_fee_and_count_are_bounded() {
+        let parse = |extra: &[String]| {
+            let base = ["pqnet-smoke", "--rpc", "http://127.0.0.1:1"].map(String::from);
+            Args::try_parse_from(base.into_iter().chain(extra.iter().cloned()))
+        };
+        let args = |flags: &[&str]| flags.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let max = Output::max_allocation().to_string();
+        parse(&args(&["--count", &max, "--fee", "0", "--value", "1"])).unwrap();
+        let over = (Output::max_allocation() + 1).to_string();
+        for bad in [
+            args(&["--count", "0"]),
+            args(&["--count", &over]),
+            args(&["--count", &u32::MAX.to_string()]),
+            args(&["--fee", "-1"]),
+            args(&["--fee", &i64::MAX.to_string()]),
+            args(&["--value", "0"]),
+            args(&["--value", &i64::MAX.to_string()]),
+        ] {
+            assert!(parse(&bad).is_err(), "{bad:?} should be refused");
+        }
     }
 
     /// NU8's branch ID 0x42e13092 comes from the NU8 deployment ZIP draft.

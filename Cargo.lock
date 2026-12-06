@@ -3448,6 +3448,7 @@ dependencies = [
  "zakura-rt",
  "zakura-script",
  "zakura-test",
+ "zakura-transparent",
  "zakura-zcash-script",
 ]
 

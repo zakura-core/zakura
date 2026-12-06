@@ -29,7 +29,7 @@ pub use registry::BundleKind;
 pub use rules::{RuleCheckError, TransactionRuleError};
 pub use sighash::{ShieldedBundle, ShieldedSighashes};
 
-pub(crate) use codec::{read, V7_VERSION_GROUP_ID};
+pub(crate) use codec::{read, SIGHASH_INFO_V0, V7_VERSION_GROUP_ID};
 pub(crate) use sighash::V7SighashCache;
 
 use crate::{

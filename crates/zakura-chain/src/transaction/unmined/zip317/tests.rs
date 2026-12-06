@@ -139,3 +139,69 @@ fn zip317_counts_ironwood_actions() {
         Amount::<NonNegative>::try_from(1_200).unwrap()
     );
 }
+
+/// A v7 transaction whose only transparent parts are `inputs` PQ inputs, each with a
+/// `script_len`-byte script, and `outputs` PQ outputs.
+fn pq_only_transaction(inputs: usize, script_len: usize, outputs: usize) -> Transaction {
+    use crate::{transaction::v7::V7Fields, transparent};
+
+    let input = transparent::PqInput {
+        outpoint: transparent::OutPoint {
+            hash: crate::transaction::Hash([1; 32]),
+            index: 0,
+        },
+        sequence: u32::MAX,
+        unlock_script: transparent::Script::new(&vec![0x51; script_len]),
+    };
+    let output = transparent::PqOutput {
+        value: Amount::try_from(1_000).unwrap(),
+        lock: transparent::PqLock {
+            parameters: transparent::PqParameters::Bonsai,
+            commitment: [2; 32],
+        },
+    };
+    Transaction::V7 {
+        network_upgrade: NetworkUpgrade::Nu8,
+        lock_time: LockTime::unlocked(),
+        expiry_height: Height(1),
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        sapling_shielded_data: None,
+        orchard_shielded_data: None,
+        ironwood_shielded_data: None,
+        v7_fields: Box::new(V7Fields {
+            pq_inputs: vec![input; inputs],
+            pq_outputs: vec![output; outputs],
+            ..V7Fields::default()
+        }),
+    }
+}
+
+#[test]
+fn zip317_counts_pq_inputs_and_outputs() {
+    // Five 42-byte outputs are 210 bytes, which is seven 34-byte standard outputs.
+    assert_eq!(conventional_actions(&pq_only_transaction(0, 0, 5)), 7);
+    // A PQ input is 42 bytes plus its script with its length prefix: three with 107-byte
+    // scripts are 450 bytes, three 150-byte standard inputs, and one more script byte
+    // each pushes the total past that.
+    assert_eq!(conventional_actions(&pq_only_transaction(3, 107, 0)), 3);
+    assert_eq!(conventional_actions(&pq_only_transaction(3, 108, 0)), 4);
+}
+
+#[test]
+fn pq_inputs_and_outputs_are_transparent() {
+    let outputs_only = pq_only_transaction(0, 0, 1);
+    assert!(outputs_only.has_transparent_outputs());
+    assert!(!outputs_only.has_transparent_inputs());
+
+    let inputs_only = pq_only_transaction(1, 1, 0);
+    assert!(inputs_only.has_transparent_inputs());
+    assert!(!inputs_only.has_transparent_outputs());
+
+    // A coinbase coin spent into PQ outputs alone is not shielded.
+    let network = crate::parameters::Network::Mainnet;
+    assert_eq!(
+        outputs_only.coinbase_spend_restriction(&network, Height(10)),
+        crate::transparent::CoinbaseSpendRestriction::DisallowCoinbaseSpend
+    );
+}

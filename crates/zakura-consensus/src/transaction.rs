@@ -606,7 +606,7 @@ where
             zip248::check_bundles_and_deltas(
                 &tx,
                 nu,
-                !req.is_mempool() && zakura_script::pq_active(&network, req.height()),
+                zakura_script::pq_active(&network, req.height()),
             )?;
 
             tracing::trace!(?tx_id, "passed quick checks");
@@ -659,6 +659,7 @@ where
                 // above the standard sigop total *before* doing expensive script
                 // verification, to avoid DoS attacks on the script interpreter.
                 check::mempool_standard_input_scripts(tx.as_ref(), &spent_outputs)?;
+                check::mempool_standard_pq_inputs(tx.as_ref(), &spent_pq_outputs)?;
             }
 
             let mempool_transaction = req.mempool_transaction();

@@ -32,7 +32,7 @@ use zcash_transparent::pq::{output, single_key};
 
 use crate::{
     error::TransactionError,
-    transaction::{Request, Response, Verifier},
+    transaction::{check, Request, Response, Verifier},
     BoxError,
 };
 
@@ -325,6 +325,32 @@ async fn pq_entries_are_rejected_before_activation_and_without_one() {
     }
 }
 
+#[tokio::test]
+async fn the_mempool_accepts_pq_entries_from_the_activation_height() {
+    let _init_guard = zakura_test::init();
+    let spend = Spend::signed();
+    // The verifier looks up spent coins only after the activation check, so a state that
+    // fails every lookup shows which side of the check the transaction is on.
+    let verify_mempool = |height| {
+        let state = service_fn(|_: zakura_state::Request| async {
+            Err::<zakura_state::Response, BoxError>("state lookup".into())
+        });
+        Verifier::new_for_tests(&network(Some(ACTIVATION)), state).oneshot(Request::Mempool {
+            transaction: spend.transaction.clone().into(),
+            height,
+        })
+    };
+
+    assert_eq!(
+        verify_mempool(Height(ACTIVATION.0 - 1)).await,
+        Err(TransactionError::V7PqNotActive),
+    );
+    assert!(matches!(
+        verify_mempool(ACTIVATION).await,
+        Err(TransactionError::StateUnavailable(_))
+    ));
+}
+
 #[test]
 fn public_networks_never_activate_pq_entries() {
     for network in [Network::Mainnet, Network::new_default_testnet()] {
@@ -519,13 +545,25 @@ fn legacy_constructor_rejects_a_transaction_that_spends_a_pq_coin() {
 }
 
 #[test]
-fn pq_inputs_count_their_signature_checks() {
+fn pq_inputs_count_their_signature_checks_and_are_standard() {
     let spend = Spend::signed();
     let cached = spend.cached(ACTIVATION);
     // The legacy input spends a bare `OP_1`, which counts nothing; the PQ input runs one
     // signature check.
     assert_eq!(cached.p2sh_sigops(), 1);
     assert_eq!(cached.is_valid_pq(0), Ok(()));
+    assert_eq!(
+        check::mempool_standard_pq_inputs(&spend.transaction, &[spend.pq_previous]),
+        Ok(()),
+    );
+
+    // An input that does not reveal the committed script is not standard.
+    let mut unrevealed = Spend::unsigned();
+    unrevealed.fields_mut().pq_inputs[0].unlock_script = Script::new(&push(&[0x51; 4]));
+    assert_eq!(
+        check::mempool_standard_pq_inputs(&unrevealed.transaction, &[unrevealed.pq_previous]),
+        Err(TransactionError::NonStandardInputs),
+    );
 }
 
 #[test]
@@ -624,6 +662,64 @@ async fn a_mempool_pq_input_spending_an_unmined_pq_coin_is_rejected() {
         result,
         Err(TransactionError::TransparentInputNotFound)
     ));
+}
+
+#[test]
+fn a_pq_input_with_fifteen_checks_is_standard() {
+    let spend = signed_spend_with_checks(15);
+    assert_eq!(spend.cached(ACTIVATION).p2sh_sigops(), 15);
+    assert_eq!(
+        check::mempool_standard_pq_inputs(&spend.transaction, &[spend.pq_previous]),
+        Ok(()),
+    );
+}
+
+/// `spend` with two pushes of filler before its PQ input's script, so the script is `len`
+/// bytes. The standardness gate does not run the script, so the filler need not be valid.
+fn padded_to(mut spend: Spend, len: usize) -> Spend {
+    let script = spend.fields_mut().pq_inputs[0]
+        .unlock_script
+        .as_raw_bytes()
+        .to_vec();
+    // Each filler push has a three-byte prefix, which needs 256 to 65,535 bytes of data.
+    let filler = len - script.len();
+    let first = filler / 2;
+    let mut padded = push(&vec![0; first - 3]);
+    padded.extend(push(&vec![0; filler - first - 3]));
+    padded.extend(script);
+    assert_eq!(padded.len(), len);
+    spend.fields_mut().pq_inputs[0].unlock_script = Script::new(&padded);
+    spend.round_trip();
+    spend
+}
+
+#[test]
+fn the_mempool_bounds_a_pq_input_script_before_verifying_it() {
+    let spend = padded_to(Spend::signed(), 127_243);
+    assert_eq!(
+        check::mempool_standard_pq_inputs(&spend.transaction, &[spend.pq_previous]),
+        Ok(()),
+    );
+    let spend = padded_to(Spend::signed(), 127_244);
+    assert_eq!(
+        check::mempool_standard_pq_inputs(&spend.transaction, &[spend.pq_previous]),
+        Err(TransactionError::NonStandardInputs),
+    );
+}
+
+#[tokio::test]
+async fn a_block_accepts_a_pq_input_above_the_relay_limit() {
+    let _init_guard = zakura_test::init();
+    let spend = signed_spend_with_checks(16);
+
+    assert_eq!(spend.cached(ACTIVATION).p2sh_sigops(), 16);
+    assert_eq!(
+        check::mempool_standard_pq_inputs(&spend.transaction, &[spend.pq_previous]),
+        Err(TransactionError::NonStandardInputs)
+    );
+    verify_block(&spend, &network(Some(ACTIVATION)), ACTIVATION)
+        .await
+        .expect("the activated block verifier accepts all sixteen valid signatures");
 }
 
 fn signed_spend_with_checks(checks: usize) -> Spend {

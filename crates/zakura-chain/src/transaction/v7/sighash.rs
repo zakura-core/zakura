@@ -20,7 +20,7 @@ use crate::{
 };
 
 use super::{
-    codec::{prevout_input, SIGHASH_VARIANT_0},
+    codec::{prevout_input, write_pq_output, SIGHASH_VARIANT_0},
     digest::write_bundle_id,
     registry::BundleKind,
     V7Ref,
@@ -177,14 +177,13 @@ impl V7SighashCache {
     }
 }
 
-/// S.4b `pq_spent_outputs_digest`: a BLAKE2b-256 hash of each spent PQ coin's value
-/// (8-byte little-endian), format, scheme and commitment, in PQ input order, with no
-/// count. Without PQ inputs it is the hash of no bytes.
+/// S.4b `pq_spent_outputs_digest`: a BLAKE2b-256 hash of each spent PQ coin as a PQ
+/// output is encoded (value as 8 little-endian bytes, format, scheme and commitment), in
+/// PQ input order, with no count. Without PQ inputs it is the hash of no bytes.
 fn pq_spent_outputs_digest(previous_pq_outputs: &[transparent::PqOutput]) -> blake2b_simd::Hash {
     let mut h = hasher(PQ_SPENT_OUTPUTS_PERSONALIZATION);
     for coin in previous_pq_outputs {
-        h.update(&coin.value.zatoshis().to_le_bytes());
-        h.update(&coin.lock.lookup_key());
+        write_pq_output(coin, &mut h).expect("writing to a hash state cannot fail");
     }
     h.finalize()
 }

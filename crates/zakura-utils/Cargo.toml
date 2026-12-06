@@ -67,6 +67,7 @@ pqnet-smoke = [
     "dep:zcash_protocol",
     "zakura-chain/nu8-private",
     "zakura-node-services/rpc-client",
+    "dep:zcash_script",
     "dep:zcash_transparent"
 ]
 
@@ -98,6 +99,7 @@ zakura-chain = { path = "../zakura-chain", version = "17.0.0", optional = true }
 
 # These crates are needed for the pqnet-smoke binary
 zcash_protocol = { workspace = true, optional = true }
+zcash_script = { workspace = true, optional = true }
 zcash_transparent = { workspace = true, optional = true }
 
 # These crates are needed for the zakura-checkpoints binary

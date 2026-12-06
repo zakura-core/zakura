@@ -4054,6 +4054,7 @@ dependencies = [
  "zakura-protocol",
  "zakura-state",
  "zakura-transparent",
+ "zakura-zcash-script",
 ]
 
 [[package]]

@@ -13,13 +13,18 @@
 //! The last line of output is a JSON object with every result. Any failure exits nonzero.
 //!
 //! With `--to ADDRESS`, the tool instead funds that PQ (`turegtest`) or legacy transparent
-//! address with one coin, sends the transaction without mining it, and checks nothing
-//! else. `--outpoint TXID:INDEX` names the `OP_TRUE` output to spend, so a caller that
-//! runs several funders at once can give each its own coin.
+//! address with one coin (or `--count` coins), sends the transaction without mining it,
+//! and checks nothing else. `--outpoint TXID:INDEX` names the `OP_TRUE` output to spend,
+//! so a caller that runs several funders at once can give each its own coin.
+//!
+//! With `--case NAME`, the tool builds a chain-property case's transactions and prints
+//! them without sending them, so it needs no `--rpc`: see the `cases` module. `--case list`
+//! names every case.
 //!
 //! Usage: `pqnet-smoke --rpc http://127.0.0.1:18232 [--rpc-cookie PATH | --rpc-user USER
 //! --rpc-password PASSWORD] [--seed N] [--value ZATS] [--fee ZATS] [--no-spend]
-//! [--to ADDRESS [--outpoint TXID:INDEX]]`
+//! [--to ADDRESS [--outpoint TXID:INDEX] [--count N]]
+//! [--case NAME [--address-only | --coins TXID:INDEX:VALUE]]`
 //!
 //! The node must:
 //!
@@ -69,6 +74,8 @@ use zakura_node_services::rpc_client::RpcRequestClient;
 use zcash_protocol::consensus::NetworkType;
 use zcash_transparent::pq::{bonsai, output, single_key, ParameterSet};
 
+mod cases;
+
 /// HASH160 of the one-byte redeem script `OP_TRUE`, which pqnet's coinbase pays.
 const OP_TRUE_SCRIPT_HASH: [u8; 20] = [
     0xda, 0x17, 0x45, 0xe9, 0xb5, 0x49, 0xbd, 0x0b, 0xfa, 0x1a, 0x56, 0x99, 0x71, 0xc7, 0x7e, 0xba,
@@ -85,9 +92,10 @@ const SIGHASH_ALL_BYTE: u8 = 0x01;
 #[derive(Debug, Parser)]
 #[command(about = "Fund and spend a PQ output on a live pqnet Regtest node")]
 struct Args {
-    /// The node's JSON-RPC endpoint, such as `http://127.0.0.1:18232`.
-    #[arg(long)]
-    rpc: String,
+    /// The node's JSON-RPC endpoint, such as `http://127.0.0.1:18232`. `--case` needs no
+    /// node, so it can leave this out.
+    #[arg(long, required_unless_present = "case")]
+    rpc: Option<String>,
 
     /// The node's RPC cookie file, which holds `__cookie__:<password>`.
     #[arg(long, conflicts_with = "rpc_user")]
@@ -127,6 +135,24 @@ struct Args {
     /// it, the tool picks one at random.
     #[arg(long, requires = "to", value_parser = parse_outpoint)]
     outpoint: Option<OutPoint>,
+
+    /// With `--to`, the number of coins of `--value` to pay the address, in one
+    /// transaction.
+    #[arg(long, default_value_t = 1)]
+    count: u32,
+
+    /// Build this chain-property case's transactions instead, or `list` to name them all.
+    /// See the `cases` module.
+    #[arg(long, conflicts_with_all = ["to", "no_spend"])]
+    case: Option<String>,
+
+    /// With `--case`, print the PQ address the case's coin must be paid to.
+    #[arg(long, requires = "case")]
+    address_only: bool,
+
+    /// With `--case`, the funded coin the case spends, as `TXID:INDEX:VALUE`.
+    #[arg(long, requires = "case", value_parser = parse_coin)]
+    coins: Vec<(OutPoint, i64)>,
 }
 
 #[tokio::main]
@@ -141,9 +167,27 @@ async fn main() -> Result<()> {
         ensure!(fee >= 0, "--fee is {fee}, expected a non-negative value");
     }
 
-    let rpc = Rpc::new(&args.rpc, credentials(&args)?)?;
-    preflight(&rpc).await.wrap_err("checking the node")?;
     let miner = Address::from_script_hash(NetworkKind::Regtest, OP_TRUE_SCRIPT_HASH);
+    // Cases only build transactions, so they need no node.
+    match args.case.as_deref() {
+        Some("list") => {
+            cases::list();
+            return Ok(());
+        }
+        Some(name) if args.address_only => return cases::address(name, args.seed),
+        Some(name) => return cases::build(name, args.seed, &args.coins, &miner),
+        None => {}
+    }
+    ensure!(
+        args.count >= 1 && (args.count == 1 || args.to.is_some()),
+        "--count must be at least 1, and above 1 only with --to"
+    );
+    let url = args
+        .rpc
+        .as_deref()
+        .expect("clap requires --rpc unless --case is given, and every --case mode returned above");
+    let rpc = Rpc::new(url, credentials(&args)?)?;
+    preflight(&rpc).await.wrap_err("checking the node")?;
     if let Some(to) = &args.to {
         return fund_address(&rpc, &args, to, &miner).await;
     }
@@ -181,6 +225,7 @@ async fn main() -> Result<()> {
             placeholder,
             1,
             args.value,
+            1,
             0,
             &Payee::Pq(lock),
             &miner,
@@ -200,6 +245,7 @@ async fn main() -> Result<()> {
         outpoint,
         coin_value - args.value - funding_fee,
         args.value,
+        1,
         funding_fee,
         &Payee::Pq(lock),
         &miner,
@@ -379,38 +425,43 @@ impl Payee {
         }
     }
 
-    /// Returns the outpoint of the coin that `funding` pays this payee. A PQ coin's index
-    /// follows the transaction's legacy outputs, and a legacy payment is the first output.
-    fn outpoint(&self, funding: &Transaction) -> Result<OutPoint> {
-        let index = match self {
+    /// Returns the outpoints of the `count` coins that `funding` pays this payee. PQ coin
+    /// indexes follow the transaction's legacy outputs, and legacy payments come first.
+    fn outpoints(&self, funding: &Transaction, count: u32) -> Result<Vec<OutPoint>> {
+        let first = match self {
             Self::Pq(_) => u32::try_from(funding.outputs().len())?,
             Self::Legacy(_) => 0,
         };
-        Ok(OutPoint {
-            hash: funding.hash(),
-            index,
-        })
+        Ok((first..first + count)
+            .map(|index| OutPoint {
+                hash: funding.hash(),
+                index,
+            })
+            .collect())
     }
 }
 
-/// Returns a v7 transaction that spends the `OP_TRUE` output at `outpoint` into one coin of
-/// `value` paid to `payee`, paying `fee` and `change` back to `miner`.
+/// Returns a v7 transaction that spends the `OP_TRUE` output at `outpoint` into `count`
+/// coins of `value` paid to `payee`, paying `fee` and `change` back to `miner`.
 fn funding_tx(
     outpoint: OutPoint,
     change: i64,
     value: i64,
+    count: u32,
     fee: i64,
     payee: &Payee,
     miner: &Address,
 ) -> Result<Transaction> {
     let mut outputs = Vec::new();
     let mut pq_outputs = Vec::new();
-    match payee {
-        Payee::Pq(lock) => pq_outputs.push(PqOutput {
-            value: amount(value)?,
-            lock: *lock,
-        }),
-        Payee::Legacy(address) => outputs.push(Output::new(amount(value)?, address.script())),
+    for _ in 0..count {
+        match payee {
+            Payee::Pq(lock) => pq_outputs.push(PqOutput {
+                value: amount(value)?,
+                lock: *lock,
+            }),
+            Payee::Legacy(address) => outputs.push(Output::new(amount(value)?, address.script())),
+        }
     }
     if change > 0 {
         outputs.push(Output::new(amount(change)?, miner.script()));
@@ -439,9 +490,18 @@ async fn fund_address(rpc: &Rpc, args: &Args, to: &str, miner: &Address) -> Resu
     };
     let fee = match args.fee {
         Some(fee) => fee,
-        None => conventional_fee(&funding_tx(placeholder, 1, args.value, 0, &payee, miner)?),
+        None => conventional_fee(&funding_tx(
+            placeholder,
+            1,
+            args.value,
+            args.count,
+            0,
+            &payee,
+            miner,
+        )?),
     };
-    let needed = args.value + fee + 1;
+    let total = args.value * i64::from(args.count);
+    let needed = total + fee + 1;
     let (outpoint, coin_value) = match args.outpoint {
         Some(outpoint) => named_op_true_output(rpc, miner, outpoint, needed)
             .await
@@ -452,8 +512,9 @@ async fn fund_address(rpc: &Rpc, args: &Args, to: &str, miner: &Address) -> Resu
     };
     let funding = funding_tx(
         outpoint,
-        coin_value - args.value - fee,
+        coin_value - total - fee,
         args.value,
+        args.count,
         fee,
         &payee,
         miner,
@@ -462,14 +523,19 @@ async fn fund_address(rpc: &Rpc, args: &Args, to: &str, miner: &Address) -> Resu
     rpc.send(&funding)
         .await
         .wrap_err("sending the funding transaction")?;
-    let paid = payee.outpoint(&funding)?;
+    let paid: Vec<String> = payee
+        .outpoints(&funding, args.count)?
+        .iter()
+        .map(|paid| format!("{}:{}", paid.hash, paid.index))
+        .collect();
     println!(
         "{}",
         json!({
             "to": to,
             "funded_outpoint": format!("{}:{}", outpoint.hash, outpoint.index),
             "txid": funding.hash().to_string(),
-            "outpoint": format!("{}:{}", paid.hash, paid.index),
+            "outpoint": paid[0],
+            "outpoints": paid,
             "value": args.value,
             "fee": fee,
         })
@@ -516,6 +582,17 @@ async fn named_op_true_output(
         "a mempool transaction already spends the output"
     );
     Ok((outpoint, value))
+}
+
+/// Parses a coin written as `TXID:INDEX:VALUE`.
+fn parse_coin(s: &str) -> Result<(OutPoint, i64), String> {
+    let (outpoint, value) = s
+        .rsplit_once(':')
+        .ok_or_else(|| format!("{s} is not TXID:INDEX:VALUE"))?;
+    Ok((
+        parse_outpoint(outpoint)?,
+        value.parse().map_err(|e| format!("{value}: {e}"))?,
+    ))
 }
 
 /// Parses an outpoint written as `TXID:INDEX`.
@@ -1224,7 +1301,8 @@ mod tests {
             parameters: PqParameters::Bonsai,
             commitment: [0xaa; zakura_chain::transparent::PQ_COMMITMENT_BYTES],
         };
-        let funding = funding_tx(outpoint(), 1, 10_000_000, 0, &Payee::Pq(lock), &miner).unwrap();
+        let funding =
+            funding_tx(outpoint(), 1, 10_000_000, 1, 0, &Payee::Pq(lock), &miner).unwrap();
         assert_eq!(zip317::conventional_actions(&funding), 3);
         check_fee("funding", &funding, conventional_fee(&funding), false).unwrap();
         assert!(check_fee("funding", &funding, conventional_fee(&funding) - 1, false).is_err());
@@ -1241,13 +1319,13 @@ mod tests {
         };
         let pq = Payee::parse(&PqAddress::new(NetworkKind::Regtest, lock).to_string()).unwrap();
         assert!(matches!(pq, Payee::Pq(parsed) if parsed == lock));
-        let funding = funding_tx(outpoint(), 5, 10, 0, &pq, &miner).unwrap();
-        assert_eq!(pq.outpoint(&funding).unwrap().index, 1);
+        let funding = funding_tx(outpoint(), 5, 10, 1, 0, &pq, &miner).unwrap();
+        assert_eq!(pq.outpoints(&funding, 1).unwrap()[0].index, 1);
         assert_eq!(funding.pq_outputs()[0].value, amount(10).unwrap());
 
         let legacy = Payee::parse(&miner.to_string()).unwrap();
-        let funding = funding_tx(outpoint(), 5, 10, 0, &legacy, &miner).unwrap();
-        assert_eq!(legacy.outpoint(&funding).unwrap().index, 0);
+        let funding = funding_tx(outpoint(), 5, 10, 1, 0, &legacy, &miner).unwrap();
+        assert_eq!(legacy.outpoints(&funding, 1).unwrap()[0].index, 0);
         assert_eq!(funding.outputs()[0].value, amount(10).unwrap());
         assert_eq!(funding.outputs()[1].value, amount(5).unwrap());
 

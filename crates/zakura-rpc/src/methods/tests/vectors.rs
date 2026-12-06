@@ -6069,17 +6069,11 @@ async fn rpc_z_listunifiedreceivers_rejects_bad_sapling_receiver() {
     bad_sapling[..11].copy_from_slice(&[0x11; 11]);
     bad_sapling[11..].copy_from_slice(&[0xFF; 32]);
 
-    // A placeholder Orchard receiver is needed to satisfy the unified-container rule
-    // that forbids `OnlyTransparent` UAs. The bytes themselves are never validated by
-    // the decoder, so any 43 bytes work.
-    let placeholder_orchard = [0x22u8; 43];
-
     let unified = UnifiedAddress::try_from_items(
         zcash_address::unified::Revision::R0,
-        vec![
-            zcash_address::unified::Uitem::Data(Receiver::Sapling(bad_sapling)),
-            zcash_address::unified::Uitem::Data(Receiver::Orchard(placeholder_orchard)),
-        ],
+        vec![zcash_address::unified::Uitem::Data(Receiver::Sapling(
+            bad_sapling,
+        ))],
     )
     .expect("unified container construction does not validate inner bytes");
     let encoded = unified.encode(&NetworkType::Main);
@@ -6167,7 +6161,9 @@ async fn rpc_z_listunifiedreceivers_refuses_expiring_revision_2_addresses() {
 /// A PQ receiver of either a known or an unknown scheme preserves the other receivers.
 #[tokio::test(flavor = "multi_thread")]
 async fn rpc_z_listunifiedreceivers_accepts_pq_scheme_bytes() {
-    use zcash_address::unified::{Address, Encoding, PqReceiver, Receiver, Revision, Uitem};
+    use zcash_address::unified::{
+        Address, Container, Encoding, PqReceiver, Receiver, Revision, Uitem,
+    };
 
     let _init_guard = zakura_test::init();
     let (_tx, rx) = tokio::sync::watch::channel(None);
@@ -6179,17 +6175,16 @@ async fn rpc_z_listunifiedreceivers_accepts_pq_scheme_bytes() {
         NoChainTip,
         rx,
     );
-    let orchard = Receiver::Orchard([0x42; 43]);
-    let orchard_address = Address::try_from_items(Revision::R0, vec![Uitem::Data(orchard.clone())])
-        .expect("a single Orchard receiver is valid")
-        .encode(&NetworkType::Main);
+    // Orchard-only address from the ZIP 316 test vector above.
+    let orchard_address = "u10c5q7qkhu6f0ktaz7jqu4sfsujg0gpsglzudmy982mku7t0uma52jmsaz8h24a3wa7p0jwtsjqt8shpg25cvyexzlsw3jtdz4v6w70lv";
+    let (_, _, orchard) = Address::decode(orchard_address).unwrap();
     for scheme in [0x01, 0xff] {
         let mut payload = [0x5a; 33];
         payload[0] = scheme;
         let address = Address::try_from_items(
             Revision::R2,
             vec![
-                Uitem::Data(orchard.clone()),
+                orchard.items_as_parsed()[0].clone(),
                 Uitem::Data(Receiver::PqTransparent(PqReceiver::from_bytes(payload))),
             ],
         )
@@ -6199,8 +6194,31 @@ async fn rpc_z_listunifiedreceivers_accepts_pq_scheme_bytes() {
             .z_list_unified_receivers(address)
             .await
             .expect("the RPC decodes the address");
-        assert_eq!(response.orchard().as_ref(), Some(&orchard_address));
+        assert_eq!(response.orchard().as_deref(), Some(orchard_address));
+        assert!(rpc
+            .z_validate_address(response.orchard().clone().unwrap())
+            .await
+            .unwrap()
+            .is_valid());
     }
+
+    let malformed = Address::try_from_items(
+        Revision::R2,
+        vec![Uitem::Data(Receiver::Orchard([0x42; 43]))],
+    )
+    .unwrap()
+    .encode(&NetworkType::Main);
+    assert!(!rpc
+        .z_validate_address(malformed.clone())
+        .await
+        .unwrap()
+        .is_valid());
+    let error = rpc.z_list_unified_receivers(malformed).await.unwrap_err();
+    assert_eq!(
+        error.code(),
+        ErrorCode::from(crate::server::error::LegacyCode::InvalidParameter).code()
+    );
+    assert!(error.message().contains("invalid Orchard receiver"));
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -4676,7 +4676,11 @@ where
 
         for item in unified_address.items() {
             match item {
-                zcash_address::unified::Receiver::Orchard(_data) => {
+                zcash_address::unified::Receiver::Orchard(data) => {
+                    if bool::from(orchard::Address::from_raw_address_bytes(&data).is_none()) {
+                        return Err("Unified Address contains an invalid Orchard receiver")
+                            .map_error(server::error::LegacyCode::InvalidParameter);
+                    }
                     let addr = zcash_address::unified::Address::try_from_items(
                         zcash_address::unified::Revision::R0,
                         vec![zcash_address::unified::Uitem::Data(item)],

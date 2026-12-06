@@ -41,7 +41,7 @@ use crate::{
 };
 
 use super::zakura_db::transparent::{
-    fetch_add_balance_and_received, BALANCE_BY_TRANSPARENT_ADDR,
+    fetch_add_balance_and_received, BALANCE_BY_PQ_KEY, BALANCE_BY_TRANSPARENT_ADDR,
     BALANCE_BY_TRANSPARENT_ADDR_MERGE_OP,
 };
 // Doc-only imports
@@ -1234,7 +1234,7 @@ impl DiskDb {
             .map(move |cf_name: String| {
                 let mut cf_options = db_options.clone();
 
-                if cf_name == BALANCE_BY_TRANSPARENT_ADDR {
+                if cf_name == BALANCE_BY_TRANSPARENT_ADDR || cf_name == BALANCE_BY_PQ_KEY {
                     cf_options.set_merge_operator_associative(
                         BALANCE_BY_TRANSPARENT_ADDR_MERGE_OP,
                         fetch_add_balance_and_received,
@@ -1669,6 +1669,17 @@ impl DiskDb {
             let old_path = loop {
                 let candidate = config.db_path(db_kind, old_major_db_ver, network);
                 if fs::exists(&candidate).ok()? {
+                    // Regtest format 33 can contain PQ transfers without PQ index rows.
+                    // The node leaves that database in place and starts a new Regtest
+                    // chain at genesis, even if PQ is now disabled.
+                    if network.is_regtest() && old_major_db_ver == 33 && major_db_ver >= 34 {
+                        warn!(
+                            "not reusing the format 33 Regtest {db_kind} database at \
+                             {candidate:?}: format 33 lacks post-quantum index rows, so the \
+                             Regtest chain restarts at genesis"
+                        );
+                        return None;
+                    }
                     break candidate;
                 }
                 if !restorable_db_versions.contains(&old_major_db_ver) {

@@ -51,6 +51,9 @@ use super::super::TypedColumnFamily;
 mod contention;
 #[cfg(test)]
 mod pq_coins;
+pub(crate) mod pq_index;
+
+pub use pq_index::BALANCE_BY_PQ_KEY;
 
 /// The name of the transaction hash by spent outpoints column family.
 pub const TX_LOC_BY_SPENT_OUT_LOC: &str = "tx_loc_by_spent_out_loc";
@@ -545,8 +548,9 @@ impl DiskWriteBatch {
     /// and the batch should not be written to the database.
     ///
     /// If `skip_transparent_indexes` is true, only the canonical UTXO set is updated. The
-    /// transparent address balances, address UTXO and transaction indexes, and transparent
-    /// spender indexes are left untouched, and `address_balances` is ignored.
+    /// transparent address balances, address UTXO and transaction indexes, transparent
+    /// spender indexes, and the PQ key index are left untouched, and `address_balances` is
+    /// ignored.
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_transparent_transaction_batch(
         &mut self,
@@ -616,6 +620,21 @@ impl DiskWriteBatch {
         }
 
         self.prepare_transparent_balances_batch(db, address_balances);
+
+        // Index the PQ coins this block creates and spends, by key.
+        let pq_key_balances = zakura_db.pq_key_balances_before_block(
+            new_outputs_by_out_loc.values(),
+            spent_utxos_by_out_loc.values(),
+        );
+        self.prepare_pq_key_index_batch(
+            db,
+            *height,
+            block.view(),
+            new_outputs_by_out_loc,
+            spent_utxos_by_outpoint,
+            spent_utxos_by_out_loc,
+            pq_key_balances,
+        );
     }
 
     /// Prepare a database batch that only updates the canonical UTXO set for a block: insert its

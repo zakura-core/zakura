@@ -30,7 +30,7 @@ use super::deep_reorg::{
 
 const COINBASE_VALUE: i64 = 5_000;
 
-fn v7_transaction(
+pub(super) fn v7_transaction(
     height: Height,
     inputs: Vec<transparent::Input>,
     outputs: Vec<transparent::Output>,
@@ -79,7 +79,7 @@ fn v7_coinbase(height: Height) -> Transaction {
     coinbase
 }
 
-fn pq_output() -> transparent::PqOutput {
+pub(super) fn pq_output() -> transparent::PqOutput {
     transparent::PqOutput {
         value: Amount::try_from(TRANSFER_VALUE).unwrap(),
         lock: transparent::PqLock {
@@ -89,7 +89,7 @@ fn pq_output() -> transparent::PqOutput {
     }
 }
 
-fn legacy_input(outpoint: transparent::OutPoint) -> transparent::Input {
+pub(super) fn legacy_input(outpoint: transparent::OutPoint) -> transparent::Input {
     transparent::Input::PrevOut {
         outpoint,
         unlock_script: transparent::Script::new(&[]),
@@ -97,7 +97,7 @@ fn legacy_input(outpoint: transparent::OutPoint) -> transparent::Input {
     }
 }
 
-fn pq_input(outpoint: transparent::OutPoint) -> transparent::PqInput {
+pub(super) fn pq_input(outpoint: transparent::OutPoint) -> transparent::PqInput {
     transparent::PqInput {
         outpoint,
         sequence: u32::MAX,
@@ -109,7 +109,11 @@ fn pq_input(outpoint: transparent::OutPoint) -> transparent::PqInput {
 ///
 /// `shape` is a pre-v7 block at `parent`'s height, which the fake child helper needs to
 /// derive the child's height from its coinbase input.
-fn child_with(shape: &Arc<Block>, parent: &Arc<Block>, transaction: Transaction) -> Arc<Block> {
+pub(super) fn child_with(
+    shape: &Arc<Block>,
+    parent: &Arc<Block>,
+    transaction: Transaction,
+) -> Arc<Block> {
     let mut block = Block::clone(&shape.make_fake_child());
     Arc::make_mut(&mut block.header).previous_block_hash = parent.hash();
     let height = block.coinbase_height().unwrap();
@@ -118,7 +122,7 @@ fn child_with(shape: &Arc<Block>, parent: &Arc<Block>, transaction: Transaction)
     Arc::new(block)
 }
 
-fn contextual(
+pub(super) fn contextual(
     block: Arc<Block>,
     chain: &Chain,
     finalized: &FinalizedState,

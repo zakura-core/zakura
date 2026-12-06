@@ -6221,6 +6221,154 @@ async fn rpc_z_listunifiedreceivers_accepts_pq_scheme_bytes() {
     assert!(error.message().contains("invalid Orchard receiver"));
 }
 
+/// The Orchard-only Revision 0 address of the ZIP 316 test vectors, used by the Revision 2
+/// receiver tests below.
+const ZIP_316_ORCHARD_ADDRESS: &str = "u10c5q7qkhu6f0ktaz7jqu4sfsujg0gpsglzudmy982mku7t0uma52jmsaz8h24a3wa7p0jwtsjqt8shpg25cvyexzlsw3jtdz4v6w70lv";
+
+/// A Mainnet Revision 0 address with an Orchard and a PQ receiver, the
+/// `orchard_and_pq_revision_0` case of Common's shared PQ address vectors.
+const ORCHARD_AND_PQ_REVISION_0: &str = "u1h7aznc9n50mqxgr9mfmf4wpqcmaduvn7vwqr7dn8lxcn6a8s2zwyv5qh8peleq78su54xwa84l43v4pmvkv47svg08xvuxf8fsxfhupp480u5wd06uuhttsxkhgqru9p437gpn9twkawtj4m4m27wznmjvl3vgh5";
+
+/// A Mainnet `tu` string whose last 5-bit group holds a non-zero padding bit, the
+/// `nonzero_padding_bits` case of Common's shared PQ address vectors.
+const NONZERO_PADDING_BITS: &str = "tu1hqlp6sxr2sqh6xv5v77f6hgn6gysr4ag9psen325xfr26fs7a0tcdq7gf677vnh5d6sctj5lmc25f5k5xrp6lms3dpwpxvtmsk";
+
+/// Encodes `items` as a Mainnet Revision 2 address.
+fn mainnet_r2_address(
+    items: Vec<zcash_address::unified::Uitem<zcash_address::unified::Receiver>>,
+) -> String {
+    use zcash_address::unified::{Address, Encoding, Revision};
+
+    Address::try_from_items(Revision::R2, items)
+        .expect("the items form a valid Revision 2 address")
+        .encode(&NetworkType::Main)
+}
+
+/// Returns the Orchard receiver of [`ZIP_316_ORCHARD_ADDRESS`], a PQ receiver and an
+/// unknown receiver with typecode 0x05, as Unified Address items.
+fn orchard_pq_and_unknown_items(
+) -> [zcash_address::unified::Uitem<zcash_address::unified::Receiver>; 3] {
+    use zcash_address::unified::{
+        Address, Container, Encoding, PqReceiver, PqScheme, Receiver, Uitem,
+    };
+
+    let (_, _, orchard) =
+        Address::decode(ZIP_316_ORCHARD_ADDRESS).expect("the ZIP 316 test vector decodes");
+    [
+        orchard.items_as_parsed()[0].clone(),
+        Uitem::Data(Receiver::PqTransparent(PqReceiver::new(
+            PqScheme::Bonsai,
+            [0x5a; 32],
+        ))),
+        Uitem::Data(Receiver::Unknown {
+            typecode: 0x05,
+            data: vec![0x11; 32],
+        }),
+    ]
+}
+
+/// ZIP 316 requires a Consumer to ignore receivers it does not recognise. A Revision 2
+/// address that holds an unknown receiver beside a PQ receiver, with or without Orchard, is
+/// valid in `z_validateaddress`, and `z_listunifiedreceivers` lists its known receivers and
+/// leaves the unknown one out. `validateaddress` reports every Unified Address as invalid,
+/// as zcashd does.
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_address_methods_ignore_unknown_receivers() {
+    use crate::methods::types::z_validate_address::ZValidateAddressType;
+
+    let _init_guard = zakura_test::init();
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    let (rpc, _) = mock_rpc(
+        Mainnet,
+        MockService::build().for_unit_tests(),
+        MockService::build().for_unit_tests(),
+        MockService::build().for_unit_tests(),
+        NoChainTip,
+        rx,
+    );
+
+    let [orchard, pq, unknown] = orchard_pq_and_unknown_items();
+    for (items, expected_orchard) in [
+        (vec![pq.clone(), unknown.clone()], None),
+        (vec![orchard, pq, unknown], Some(ZIP_316_ORCHARD_ADDRESS)),
+    ] {
+        let address = mainnet_r2_address(items);
+
+        let receivers = rpc
+            .z_list_unified_receivers(address.clone())
+            .await
+            .expect("an unknown receiver does not make the address invalid");
+        assert_eq!(receivers.orchard().as_deref(), expected_orchard);
+        assert_eq!(*receivers.sapling(), None);
+        assert_eq!(*receivers.p2pkh(), None);
+        assert_eq!(*receivers.p2sh(), None);
+
+        let validated = rpc.z_validate_address(address.clone()).await.unwrap();
+        assert!(validated.is_valid(), "{address}");
+        assert_eq!(
+            validated.address_type(),
+            Some(ZValidateAddressType::Unified)
+        );
+
+        assert!(!rpc.validate_address(address).await.unwrap().is_valid());
+    }
+}
+
+/// Revision 2 strings follow BIP 350 in the address RPCs: an all-uppercase string reads as
+/// its lowercase form, and a mixed-case string or one with a non-zero padding bit is
+/// refused. A Revision 0 address with a PQ receiver is refused, because Revision 0 does
+/// not define typecode 0x04.
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_address_methods_follow_revision_2_string_rules() {
+    let _init_guard = zakura_test::init();
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    let (rpc, _) = mock_rpc(
+        Mainnet,
+        MockService::build().for_unit_tests(),
+        MockService::build().for_unit_tests(),
+        MockService::build().for_unit_tests(),
+        NoChainTip,
+        rx,
+    );
+
+    let lowercase = mainnet_r2_address(orchard_pq_and_unknown_items().to_vec());
+    let uppercase = lowercase.to_ascii_uppercase();
+    for accepted in [&lowercase, &uppercase] {
+        let receivers = rpc
+            .z_list_unified_receivers(accepted.clone())
+            .await
+            .unwrap_or_else(|error| panic!("{accepted}: {error:?}"));
+        assert_eq!(
+            receivers.orchard().as_deref(),
+            Some(ZIP_316_ORCHARD_ADDRESS)
+        );
+        assert!(rpc
+            .z_validate_address(accepted.clone())
+            .await
+            .unwrap()
+            .is_valid());
+    }
+
+    let mixed_case = format!("TU{}", &lowercase[2..]);
+    for refused in [
+        mixed_case,
+        NONZERO_PADDING_BITS.to_string(),
+        ORCHARD_AND_PQ_REVISION_0.to_string(),
+    ] {
+        assert!(
+            rpc.z_list_unified_receivers(refused.clone()).await.is_err(),
+            "{refused}"
+        );
+        assert!(
+            !rpc.z_validate_address(refused.clone())
+                .await
+                .unwrap()
+                .is_valid(),
+            "{refused}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn rpc_addnode() {
     let _init_guard = zakura_test::init();

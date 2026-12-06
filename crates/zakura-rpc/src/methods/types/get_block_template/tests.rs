@@ -636,6 +636,60 @@ fn miner_params_reject_pq_only_and_expiring_tu_addresses() {
     }
 }
 
+/// A configured miner address follows the Revision 2 receiver rules: an unknown receiver
+/// beside Orchard and a PQ receiver is ignored, an all-uppercase string reads as its
+/// lowercase form, and a Revision 0 address with a PQ receiver is refused, because Revision
+/// 0 does not define typecode 0x04.
+#[test]
+fn miner_address_follows_the_revision_2_receiver_rules() {
+    use zcash_address::unified::{
+        Address as UnifiedAddress, Container, Encoding, PqReceiver, PqScheme, Receiver, Revision,
+        Uitem,
+    };
+    use zcash_protocol::consensus::NetworkType;
+
+    // The Orchard-only Revision 0 address of the ZIP 316 test vectors.
+    let orchard_address = "u10c5q7qkhu6f0ktaz7jqu4sfsujg0gpsglzudmy982mku7t0uma52jmsaz8h24a3wa7p0jwtsjqt8shpg25cvyexzlsw3jtdz4v6w70lv";
+    // The `orchard_and_pq_revision_0` case of Common's shared PQ address vectors.
+    let orchard_and_pq_revision_0 = "u1h7aznc9n50mqxgr9mfmf4wpqcmaduvn7vwqr7dn8lxcn6a8s2zwyv5qh8peleq78su54xwa84l43v4pmvkv47svg08xvuxf8fsxfhupp480u5wd06uuhttsxkhgqru9p437gpn9twkawtj4m4m27wznmjvl3vgh5";
+
+    let expected = MinerAddress::decode(&Network::Mainnet, orchard_address)
+        .expect("the ZIP 316 test vector is a valid miner address");
+    let (_, _, orchard) =
+        UnifiedAddress::decode(orchard_address).expect("the ZIP 316 test vector decodes");
+    let with_pq_and_unknown = UnifiedAddress::try_from_items(
+        Revision::R2,
+        vec![
+            orchard.items_as_parsed()[0].clone(),
+            Uitem::Data(Receiver::PqTransparent(PqReceiver::new(
+                PqScheme::Bonsai,
+                [0x5a; 32],
+            ))),
+            Uitem::Data(Receiver::Unknown {
+                typecode: 0x05,
+                data: vec![0x11; 32],
+            }),
+        ],
+    )
+    .expect("an unknown receiver may accompany Orchard and a PQ receiver")
+    .encode(&NetworkType::Main);
+
+    for spelling in [
+        with_pq_and_unknown.clone(),
+        with_pq_and_unknown.to_ascii_uppercase(),
+    ] {
+        assert_eq!(
+            MinerAddress::decode(&Network::Mainnet, &spelling),
+            Some(expected.clone()),
+            "{spelling}",
+        );
+    }
+    assert_eq!(
+        MinerAddress::decode(&Network::Mainnet, orchard_and_pq_revision_0),
+        None
+    );
+}
+
 /// The node logs why it refuses a configured miner address, instead of starting without
 /// miner parameters silently.
 #[test]

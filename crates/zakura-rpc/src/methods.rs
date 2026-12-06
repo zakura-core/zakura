@@ -4647,6 +4647,9 @@ where
     ) -> Result<ZListUnifiedReceiversResponse> {
         use zcash_address::unified::Container;
 
+        // Common's decoder enforces the ZIP 316 container rules, the PQ receiver rules of
+        // zcash/zips#1518 and the Bech32m case and padding rules, so the loop below checks
+        // only the bytes of each receiver it answers with.
         let (network, _revision, unified_address): (
             zcash_protocol::consensus::NetworkType,
             zcash_address::unified::Revision,
@@ -4711,7 +4714,10 @@ where
                 // be rendered as a transparent address, so it is left out rather than
                 // reported wrongly. A PQ-only address therefore returns no fields.
                 zcash_address::unified::Receiver::PqTransparent(_) => (),
-                _ => (),
+                // ZIP 316: Consumers MUST ignore constituent Items with Typecodes they do
+                // not recognise, so an unknown receiver gets no field and does not make
+                // the address invalid.
+                zcash_address::unified::Receiver::Unknown { .. } => (),
             }
         }
 

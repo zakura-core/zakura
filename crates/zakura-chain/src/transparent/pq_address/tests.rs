@@ -1,12 +1,16 @@
 //! Tests for the PQ address encoding.
 
 use serde::Deserialize;
-use zcash_address::unified::{self, Encoding as _};
+use zcash_address::{
+    unified::{self, Encoding as _},
+    TryFromAddress as _,
+};
 use zcash_protocol::consensus::NetworkType;
 
 use super::{PqAddress, PqAddressError};
 use crate::{
     parameters::NetworkKind,
+    primitives,
     transparent::{PqLock, PqParameters, PQ_COMMITMENT_BYTES},
 };
 
@@ -87,6 +91,19 @@ fn addresses_match_the_shared_vectors() {
             ua_valid, case.ua_valid,
             "{}/{}: payment UA validity mismatch",
             case.name, case.network,
+        );
+        // The node's conversion, which `validateaddress` and `z_validateaddress` apply to
+        // the decoded address, adds no rule of its own, so it agrees with Common on every
+        // case.
+        let converted = unified::Address::decode(&case.address)
+            .ok()
+            .and_then(|(net, _, address)| primitives::Address::try_from_unified(net, address).ok());
+        assert_eq!(
+            converted.is_some_and(|address| address.network() == network_kind),
+            case.ua_valid,
+            "{}/{}: node address conversion mismatch",
+            case.name,
+            case.network,
         );
         if case.name == "orchard_and_pq" {
             saw_orchard_and_pq = true;

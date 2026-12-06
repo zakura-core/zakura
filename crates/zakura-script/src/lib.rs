@@ -277,7 +277,10 @@ impl<T: Deref<Target = zakura_chain::transaction::Transaction>> CachedFfiTransac
         nu: NetworkUpgrade,
         pq: Option<PqVerification>,
     ) -> Result<Self, Error> {
-        let sighasher = transaction.sighasher(nu, all_previous_outputs.clone())?;
+        // Every v7 signature digest, legacy and shielded included, commits to the PQ coins
+        // spent, so the digests the verifier checks need them.
+        let sighasher =
+            transaction.sighasher(nu, all_previous_outputs.clone(), &pq_previous_outputs)?;
         Ok(Self {
             transaction,
             all_previous_outputs,

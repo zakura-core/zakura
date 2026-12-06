@@ -379,7 +379,7 @@ fn build_and_verify_zip244_p2pkh(
     };
     let placeholder_tx = to_version(placeholder_tx);
     let all_previous_outputs = Arc::new(vec![previous_output.clone()]);
-    let sighasher = SigHasher::new(&placeholder_tx, nu, all_previous_outputs)
+    let sighasher = SigHasher::new(&placeholder_tx, nu, all_previous_outputs, &[])
         .expect("sighasher creation should succeed");
     // Every v7 signature signs its own SIGHASH_ALL digest, whatever its hash type byte.
     let sighash = if version >= 7 {
@@ -624,6 +624,7 @@ fn build_and_verify_v5_p2pkh_single_with_missing_output(
         &placeholder_tx,
         NetworkUpgrade::Nu5,
         all_previous_outputs.clone(),
+        &[],
     )
     .expect("sighasher creation should succeed");
     let sighash = if signed_input_index >= placeholder_tx.outputs().len() {
@@ -772,6 +773,7 @@ fn build_and_verify_v4_p2pkh(sig_hash_type_byte: u8) -> std::result::Result<(), 
         &placeholder_tx,
         NetworkUpgrade::Canopy,
         all_previous_outputs,
+        &[],
     )
     .expect("sighasher creation should succeed");
 
@@ -871,8 +873,13 @@ fn sighash_divergence_v4_raw_canonical_matches_typed() {
         sapling_shielded_data: None,
     };
 
-    let sighasher = SigHasher::new(&tx, NetworkUpgrade::Canopy, Arc::new(vec![previous_output]))
-        .expect("sighasher creation should succeed");
+    let sighasher = SigHasher::new(
+        &tx,
+        NetworkUpgrade::Canopy,
+        Arc::new(vec![previous_output]),
+        &[],
+    )
+    .expect("sighasher creation should succeed");
 
     let script_code = lock_script.as_raw_bytes().to_vec();
 
@@ -1578,8 +1585,13 @@ fn stale_sighash_buffer_v5_two_checksig_rejected() {
     };
 
     let all_previous_outputs = Arc::new(vec![previous_output.clone()]);
-    let sighasher = SigHasher::new(&placeholder_tx, NetworkUpgrade::Nu5, all_previous_outputs)
-        .expect("sighasher creation should succeed");
+    let sighasher = SigHasher::new(
+        &placeholder_tx,
+        NetworkUpgrade::Nu5,
+        all_previous_outputs,
+        &[],
+    )
+    .expect("sighasher creation should succeed");
 
     // Canonical SIGHASH_ALL digest — this is the digest the attacker needs
     // the stale C++ buffer to still hold when the second CHECKSIG runs.
@@ -2136,4 +2148,113 @@ fn v7_unreached_multisig_signature_requires_sighash_all() {
         &lock_script
     )));
     assert_eq!(verify_spend(7, &unlock_script(0x01), &lock_script), Ok(()));
+}
+
+/// The verifier's v7 digests commit to the post-quantum (PQ) coins it resolves: a legacy
+/// signature beside a PQ input verifies against the coin it signed over, and fails
+/// against any other description of that coin.
+#[test]
+fn a_v7_legacy_signature_commits_to_the_spent_pq_coins() {
+    use zakura_chain::parameters::testnet::{ConfiguredActivationHeights, RegtestParameters};
+
+    let _init_guard = zakura_test::init();
+    let secret_key = secp256k1::SecretKey::from_secret_bytes([0xcd; 32]).expect("valid key");
+    let pubkey = secp256k1::PublicKey::from_secret_key(&secret_key).serialize();
+    // Pay to public key: <pubkey> OP_CHECKSIG.
+    let mut lock_script = vec![u8::try_from(pubkey.len()).expect("a public key is short")];
+    lock_script.extend_from_slice(&pubkey);
+    lock_script.push(OP_CHECKSIG);
+    let previous_output = transparent::Output {
+        value: 1_0000_0000u64.try_into().expect("valid amount"),
+        lock_script: transparent::Script::new(&lock_script),
+    };
+    let pq_coin = |value: u64| transparent::PqOutput {
+        value: value.try_into().expect("valid amount"),
+        lock: transparent::PqLock {
+            parameters: transparent::PqParameters::Bonsai,
+            commitment: [5; 32],
+        },
+    };
+    let spend = |unlock_script: &[u8]| Transaction::V7 {
+        network_upgrade: NetworkUpgrade::Nu8,
+        lock_time: LockTime::unlocked(),
+        expiry_height: block::Height(0),
+        inputs: vec![transparent::Input::PrevOut {
+            outpoint: transparent::OutPoint {
+                hash: transaction::Hash([1; 32]),
+                index: 0,
+            },
+            unlock_script: transparent::Script::new(unlock_script),
+            sequence: u32::MAX,
+        }],
+        outputs: vec![transparent::Output {
+            value: 9000_0000u64.try_into().expect("valid amount"),
+            lock_script: transparent::Script::new(&[0x00]),
+        }],
+        sapling_shielded_data: None,
+        orchard_shielded_data: None,
+        ironwood_shielded_data: None,
+        // The inputs spend 1 ZEC and 5,000 zatoshis, and the output pays 0.9 ZEC.
+        v7_fields: Box::new(V7Fields {
+            value_deltas: ValueDeltas {
+                transparent: 1000_5000.try_into().expect("valid amount"),
+                fee: (-1000_5000).try_into().expect("valid amount"),
+                ..ValueDeltas::default()
+            },
+            coinbase: None,
+            pq_inputs: vec![transparent::PqInput {
+                outpoint: transparent::OutPoint {
+                    hash: transaction::Hash([2; 32]),
+                    index: 0,
+                },
+                sequence: u32::MAX,
+                unlock_script: transparent::Script::new(&[]),
+            }],
+            pq_outputs: Vec::new(),
+        }),
+    };
+
+    let sighash = SigHasher::new(
+        &spend(&[]),
+        NetworkUpgrade::Nu8,
+        Arc::new(vec![previous_output.clone()]),
+        &[pq_coin(5000)],
+    )
+    .expect("the transaction converts")
+    .v7_transparent_sighash(HashType::ALL, 0)
+    .expect("one spent output and one PQ coin per input");
+    let mut signature =
+        secp256k1::ecdsa::sign(secp256k1::Message::from_digest(sighash.0), &secret_key)
+            .serialize_der()
+            .to_vec();
+    signature.push(0x01);
+    let mut unlock_script = vec![u8::try_from(signature.len()).expect("a DER signature is short")];
+    unlock_script.extend(signature);
+    let tx = Arc::new(spend(&unlock_script));
+
+    let network = Network::new_regtest(RegtestParameters {
+        activation_heights: ConfiguredActivationHeights {
+            nu8: Some(1),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let verify = |coin| {
+        super::CachedFfiTransaction::new_for_network(
+            tx.clone(),
+            Arc::new(vec![previous_output.clone()]),
+            Arc::new(vec![coin]),
+            &network,
+            Height(10),
+        )
+        .expect("one spent output and one PQ coin per input")
+        .is_valid(0)
+    };
+
+    assert_eq!(verify(pq_coin(5000)), Ok(()));
+    assert_eq!(
+        verify(pq_coin(5001)),
+        Err(crate::Error::ScriptInvalid),
+        "the digest commits to the PQ coin's value"
+    );
 }

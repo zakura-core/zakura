@@ -504,17 +504,23 @@ impl Transaction {
         all_previous_outputs: Arc<Vec<transparent::Output>>,
         input_index_script_code: Option<(usize, Vec<u8>)>,
     ) -> Result<SigHash, Error> {
-        Ok(sighash::SigHasher::new(self, nu, all_previous_outputs)?
-            .sighash(hash_type, input_index_script_code))
+        // Only v7 transactions have PQ inputs, and `SigHasher::sighash` panics for them.
+        let sighasher = sighash::SigHasher::new(self, nu, all_previous_outputs, &[])?;
+        Ok(sighasher.sighash(hash_type, input_index_script_code))
     }
 
     /// Return a [`SigHasher`] for this transaction.
+    ///
+    /// `all_previous_outputs` are the outputs the legacy transparent inputs spend, and
+    /// `previous_pq_outputs` the coins the post-quantum (PQ) inputs spend, which every v7
+    /// signature digest commits to: see [`sighash::SigHasher::new`].
     pub fn sighasher(
         &self,
         nu: NetworkUpgrade,
         all_previous_outputs: Arc<Vec<transparent::Output>>,
+        previous_pq_outputs: &[transparent::PqOutput],
     ) -> Result<sighash::SigHasher, Error> {
-        sighash::SigHasher::new(self, nu, all_previous_outputs)
+        sighash::SigHasher::new(self, nu, all_previous_outputs, previous_pq_outputs)
     }
 
     /// Compute the authorizing data commitment of this transaction as specified

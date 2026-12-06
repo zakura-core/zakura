@@ -250,6 +250,7 @@ async fn block_utxo_lookups_are_bounded_and_preserve_input_order() {
                     transaction,
                     NetworkUpgrade::Nu5,
                     Arc::new(outputs),
+                    &[],
                 )
                 .unwrap()
                 .sighash(HashType::ALL, None)
@@ -314,6 +315,7 @@ async fn block_utxo_lookups_are_bounded_and_preserve_input_order() {
                     &transaction,
                     NetworkUpgrade::Nu5,
                     Arc::new(outputs),
+                    &[],
                 )
                 .unwrap()
                 .sighash(HashType::ALL, None),
@@ -3898,6 +3900,7 @@ fn v4_with_invalid_sapling_proof_returns_typed_error() {
                 .sighasher(
                     NetworkUpgrade::current(&network, height),
                     Arc::new(Vec::new()),
+                    &[],
                 )
                 .expect("test fixture has no transparent inputs");
             let valid_bundle_one = sighasher
@@ -3921,6 +3924,7 @@ fn v4_with_invalid_sapling_proof_returns_typed_error() {
             .sighasher(
                 NetworkUpgrade::current(&network, height),
                 Arc::new(Vec::new()),
+                &[],
             )
             .expect("test fixture has no transparent inputs");
         let batch_bundle = sighasher
@@ -4100,6 +4104,7 @@ fn v4_with_malformed_sapling_proof_returns_typed_error() {
             .sighasher(
                 NetworkUpgrade::current(&network, height),
                 Arc::new(Vec::new()),
+                &[],
             )
             .expect("test fixture has no transparent inputs");
         let check_bundle = sighasher
@@ -7115,7 +7120,7 @@ fn cacheable_mainnet_orchard_transaction() -> Transaction {
 /// [`cacheable_mainnet_orchard_transaction`] has no transparent inputs.
 fn orchard_item(tx: &Transaction, network_upgrade: NetworkUpgrade) -> primitives::halo2::Item {
     let sighasher = tx
-        .sighasher(network_upgrade, Arc::new(Vec::new()))
+        .sighasher(network_upgrade, Arc::new(Vec::new()), &[])
         .expect("a mainnet Orchard transaction has a sighasher at its own network upgrade");
     let bundle = sighasher
         .orchard_bundle()
@@ -7455,7 +7460,7 @@ fn assert_cache_fixture_is_unshared(fixture: &Transaction) {
 /// [`cacheable_mainnet_sapling_transaction`] has no transparent inputs.
 fn sapling_item(tx: &Transaction, network_upgrade: NetworkUpgrade) -> primitives::sapling::Item {
     let sighasher = tx
-        .sighasher(network_upgrade, Arc::new(Vec::new()))
+        .sighasher(network_upgrade, Arc::new(Vec::new()), &[])
         .expect("a mainnet Sapling transaction has a sighasher at its own network upgrade");
     let bundle = sighasher
         .sapling_bundle()

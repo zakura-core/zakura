@@ -6,7 +6,7 @@ use std::{
 };
 
 use zakura_chain::{
-    amount::{Amount, NegativeAllowed},
+    amount::{Amount, NegativeAllowed, NonNegative, MAX_MONEY},
     block::{Block, Height},
     parameters::Network,
     serialization::ZcashDeserializeInto,
@@ -21,8 +21,8 @@ use crate::{
 };
 
 use super::{
-    super::{Chain, FINALIZED_PARTITIONS_PER_ROOT},
-    AddressKey,
+    super::{sum_balance_changes, Chain, FINALIZED_PARTITIONS_PER_ROOT},
+    AddressBlockTransfers, AddressKey,
 };
 
 const VALUE: i64 = 1_000;
@@ -331,6 +331,32 @@ fn block_index_debits_a_self_spend_before_crediting_it() {
             u64::try_from(2 * value - fee).unwrap()
         )
     );
+}
+
+/// One block can respend a coin to its own address or key many times, and each respend
+/// counts toward the received total again. The non-finalized totals saturate at
+/// `u64::MAX`, as the finalized index does, instead of overflowing.
+#[test]
+fn received_totals_saturate_instead_of_overflowing() {
+    let max_money = Amount::<NonNegative>::try_from(MAX_MONEY).unwrap();
+    // Enough cycles of a `MAX_MONEY` coin to receive more than `u64::MAX` in total.
+    let cycles = u64::MAX / u64::from(max_money) + 1;
+    let mut transfers = AddressBlockTransfers::default();
+    for _ in 0..cycles {
+        transfers.receive(max_money);
+        transfers.spend(max_money);
+    }
+    assert_eq!(transfers.received(), u64::MAX);
+    assert_eq!(transfers.balance(), Amount::<NegativeAllowed>::zero());
+
+    // One cycle per block, summed across blocks.
+    let mut one_cycle = AddressBlockTransfers::default();
+    one_cycle.receive(max_money);
+    one_cycle.spend(max_money);
+    let blocks = std::iter::repeat_n(&one_cycle, usize::try_from(cycles).unwrap())
+        .zip(1..)
+        .map(|(transfers, height)| (Height(height), transfers));
+    assert_eq!(sum_balance_changes(blocks), (Amount::zero(), u64::MAX));
 }
 
 /// Returns a pay-to-public-key-hash address and its lock script.

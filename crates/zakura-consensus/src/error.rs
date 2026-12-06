@@ -91,11 +91,6 @@ pub enum TransactionError {
     V7TransparentDeltaMismatch,
 
     #[error(
-        "post-quantum transparent inputs and outputs are not active at the height of the block"
-    )]
-    V7PqNotActive,
-
-    #[error(
         "the per-signature digests of a v7 shielded bundle are unavailable because the \
          spent outputs do not match the transparent inputs"
     )]
@@ -516,7 +511,6 @@ impl TransactionError {
             Self::V7TransparentDeltaMismatch => {
                 consensus("transaction.v7_transparent_delta_mismatch")
             }
-            Self::V7PqNotActive => consensus("transaction.v7_pq_not_active"),
             Self::CoinbaseOutputsNotDecryptable => {
                 consensus("transaction.coinbase_outputs_not_decryptable")
             }
@@ -676,7 +670,6 @@ impl TransactionError {
             | V7CoinbaseFeeRemovesValue
             | V7RuleViolated(_)
             | V7TransparentDeltaMismatch
-            | V7PqNotActive
             | CoinbaseOutputsNotDecryptable
             | CoinbaseInMempool
             | NonCoinbaseHasCoinbaseInput

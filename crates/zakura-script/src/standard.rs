@@ -200,23 +200,33 @@ pub fn are_inputs_standard(tx: &Transaction, spent_outputs: &[transparent::Outpu
 /// standard, given the PQ coins they spend in PQ input order.
 ///
 /// A PQ input is standard when its script is at most [`MAX_STANDARD_PQ_SCRIPTSIG_SIZE`]
-/// bytes, reveals the script its coin commits to, and that script runs at most
-/// [`MAX_P2SH_SIGOPS`] signature checks, the bound a legacy P2SH redeem script has.
+/// bytes and the script its coin commits to runs at most [`MAX_P2SH_SIGOPS`] signature
+/// checks, the bound a legacy P2SH redeem script has.
+///
+/// # Errors
+///
+/// Returns [`Error::Pq`](crate::Error::Pq) if an input does not reveal the script its coin
+/// commits to as a well-formed push-only script. Consensus rejects that input, so it is
+/// invalid rather than non-standard.
 pub fn are_pq_inputs_standard(
     tx: &Transaction,
     spent_pq_outputs: &[transparent::PqOutput],
-) -> bool {
+) -> Result<bool, crate::Error> {
     let inputs = tx.pq_inputs();
     if inputs.len() != spent_pq_outputs.len() {
-        return false;
+        return Ok(false);
     }
-    inputs.iter().zip(spent_pq_outputs).all(|(input, output)| {
-        input.unlock_script.as_raw_bytes().len() <= MAX_STANDARD_PQ_SCRIPTSIG_SIZE
-            && zcash_transparent::pq::output::PqOutput::new(
-                output.lock.parameters.into(),
-                output.lock.commitment,
-            )
-            .authenticate_spend(input.unlock_script.as_raw_bytes())
-            .is_ok_and(|spend| spend.sig_op_count() <= MAX_P2SH_SIGOPS)
-    })
+    let mut standard = true;
+    for (input, output) in inputs.iter().zip(spent_pq_outputs) {
+        let script = input.unlock_script.as_raw_bytes();
+        let spend = zcash_transparent::pq::output::PqOutput::new(
+            output.lock.parameters.into(),
+            output.lock.commitment,
+        )
+        .authenticate_spend(script)
+        .map_err(|error| crate::Error::Pq(error.to_string()))?;
+        standard &= script.len() <= MAX_STANDARD_PQ_SCRIPTSIG_SIZE
+            && spend.sig_op_count() <= MAX_P2SH_SIGOPS;
+    }
+    Ok(standard)
 }

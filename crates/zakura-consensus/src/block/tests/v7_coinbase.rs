@@ -862,3 +862,120 @@ async fn a_block_asks_its_parent_only_for_coins_it_does_not_create() {
     assert_eq!(result.map_err(|error| error.to_string()), Ok(block.hash()));
     assert_eq!(requested, [parent_outpoint(0), PARENT_PQ_OUTPOINT]);
 }
+
+/// Admits the deterministic single-key v7 spend vector (`seed = [3; 32]`, independent Python
+/// ZIP digest oracle `txid = 5f1376dc...`, `sighash = 5edddc6a...`) through the full
+/// `SemanticBlockVerifier` (`Request::CheckProposal`) block-admission path, and verifies that
+/// Mainnet- and Testnet-signed copies with the same `txid` are rejected by domain separation.
+///
+/// Properties: N-T15, PP-29, PP-31, PP-36, PP-82.
+#[tokio::test]
+async fn signed_single_key_v7_spend_passes_block_proposal_admission() {
+    let _init_guard = zakura_test::init();
+    let network = mixed_network_with_pq(Some(MIXED_HEIGHT));
+    let key = pq::bonsai::SigningKey::from_seed(
+        pq::bonsai::KeyMode::Regular,
+        &[3; pq::bonsai::SEED_BYTES],
+    );
+    let body = pq::single_key::body(pq::ParameterSet::Bonsai, &key.public_key()).unwrap();
+    let spent_coin = pq_coin(100, &body);
+    let spent_outpoint = parent_outpoint(0);
+
+    let build_signed_spend = |signing_network: NetworkType| {
+        let mut tx = Transaction::V7 {
+            network_upgrade: NetworkUpgrade::Nu8,
+            lock_time: LockTime::unlocked(),
+            expiry_height: Height(100),
+            inputs: Vec::new(),
+            outputs: vec![transparent::Output {
+                value: 90u64.try_into().unwrap(),
+                lock_script: transparent::Script::new(&[0x51]),
+            }],
+            sapling_shielded_data: None,
+            orchard_shielded_data: None,
+            ironwood_shielded_data: None,
+            v7_fields: Box::new(V7Fields {
+                value_deltas: ValueDeltas {
+                    transparent: 10.try_into().unwrap(),
+                    fee: (-10).try_into().unwrap(),
+                    ..ValueDeltas::default()
+                },
+                coinbase: None,
+                pq_inputs: vec![transparent::PqInput {
+                    outpoint: spent_outpoint,
+                    sequence: 0,
+                    unlock_script: transparent::Script::new(&[]),
+                }],
+                pq_outputs: Vec::new(),
+            }),
+        };
+        let digest = tx
+            .v7_pq_input_sighash(&[], &[spent_coin], HashType::ALL, 0)
+            .unwrap();
+        assert_eq!(
+            hex::encode(digest.0),
+            "5edddc6a851deac7d84e56eae6329800ce248f4371616923f612c050c89f90b5"
+        );
+        let mut sig = key
+            .sign(
+                &digest.0,
+                pq::output::signing_context(signing_network, pq::ParameterSet::Bonsai),
+            )
+            .unwrap();
+        sig.push(u8::try_from(HashType::ALL.bits()).unwrap());
+        let mut unlock = push(&sig);
+        unlock.extend(push(&body.0));
+        let Transaction::V7 { v7_fields, .. } = &mut tx else {
+            unreachable!()
+        };
+        v7_fields.pq_inputs[0].unlock_script = transparent::Script::new(&unlock);
+        assert_eq!(
+            hex::encode(tx.hash().0),
+            "5f1376dc451a0b0102e0ca1d6603d006ab716513b0dc2cfc19f12b78043e4b32"
+        );
+        tx
+    };
+
+    let build_block = |spend: Transaction| {
+        let fees = 10;
+        let subsidy = block_subsidy(MIXED_HEIGHT, &network, None).unwrap();
+        let coinbase = v7_coinbase(&CoinbaseFields {
+            height: MIXED_HEIGHT,
+            subsidy,
+            deposits: Vec::new(),
+            coinbase_delta: i64::from(subsidy) - nsm_fee_contribution(fees),
+            fee_delta: fees,
+        });
+        let mut block =
+            Block::zcash_deserialize(&zakura_test::vectors::BLOCK_MAINNET_GENESIS_BYTES[..])
+                .unwrap();
+        block.transactions = vec![Arc::new(coinbase), Arc::new(spend)];
+        Arc::make_mut(&mut block.header).merkle_root = block.transactions.iter().collect();
+        block
+    };
+
+    let parent_coins = HashMap::from([(
+        spent_outpoint,
+        transparent::Utxo::new_pq(spent_coin, Height(1), false),
+    )]);
+
+    // Regtest-signed spend is admitted cleanly through SemanticBlockVerifier.
+    let regtest_block = build_block(build_signed_spend(NetworkType::Regtest));
+    let (res, requested) =
+        check_proposal_with(&network, regtest_block.clone(), parent_coins.clone()).await;
+    assert_eq!(res.map_err(|e| e.to_string()), Ok(regtest_block.hash()));
+    assert_eq!(requested, [spent_outpoint]);
+
+    // Mainnet- and Testnet-signed copies share the exact txid but fail domain separation at block admission.
+    for other_net in [NetworkType::Main, NetworkType::Test] {
+        let bad_block = build_block(build_signed_spend(other_net));
+        let (res, _) = check_proposal_with(&network, bad_block, parent_coins.clone()).await;
+        assert!(
+            matches!(
+                res,
+                Err(VerifyBlockError::Transaction(TransactionError::Script(_)))
+            ),
+            "{other_net:?}-signed spend must be rejected by Regtest block admission: {res:?}"
+        );
+    }
+}

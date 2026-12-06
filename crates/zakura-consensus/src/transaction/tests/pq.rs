@@ -1323,3 +1323,247 @@ async fn every_legacy_and_pq_signature_is_checked() {
         );
     }
 }
+
+/// Reconstructs the deterministic single-key v7 spend vector in code (no binary fixture)
+/// for `signing_network` and checks wire bytes, digests, Common verification, and normal
+/// Zakura block admission against independently computed ZIP expected values.
+///
+/// The expected values below come from the independent Python ZIP digest calculator
+/// (`check_vectors.py`, which imports nothing from Common) and independent Python Bonsai
+/// verifier on the single-key v7 spend (`seed = [3; 32]`, outpoint `[7; 32]:0`, 100-zatoshi
+/// Bonsai coin paying 90 zatoshis to `OP_1` and 10 zatoshis fee, `expiry_height = 100`,
+/// `lock_time = 0`, `sequence = 0`, draft NU8 branch ID `0x42e13092`).
+///
+/// Properties: N-T15, PP-29, PP-30, PP-31, PP-32, PP-34, PP-36, PP-82.
+/// Pure-Rust SHA-256 (FIPS 180-4) used to verify exact wire bytes against independent
+/// oracle digests without adding crate dependencies.
+fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64) * 8;
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (i, word) in chunk.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes(word.try_into().unwrap());
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+    let mut out = [0u8; 32];
+    for (slot, word) in out.chunks_exact_mut(4).zip(h) {
+        slot.copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+#[tokio::test]
+async fn signed_single_key_v7_spend_matches_independent_oracle_common_and_block_admission() {
+    use zcash_primitives::transaction::{v7::PqTxOut, Transaction as CommonTx};
+    use zcash_protocol::{consensus::BranchId, value::Zatoshis};
+
+    let _init_guard = zakura_test::init();
+    if PARAMETERS != zcash_transparent::pq::ParameterSet::Bonsai {
+        return;
+    }
+
+    let key = SigningKey::from_seed(crypto::KeyMode::Regular, &[3; crypto::SEED_BYTES]);
+    let body = single_key::body(PARAMETERS, &key.public_key()).unwrap();
+    let commitment = *output::PqOutput::committing_to(PARAMETERS, &body)
+        .unwrap()
+        .commitment();
+
+    // Independent Python oracle values for the single-key v7 spend.
+    assert_eq!(
+        hex::encode(key.public_key()),
+        "0303030303030303030303030303030303030303b37e1fd7722ed227ae13fc82f1c0d74746416a1e"
+    );
+    assert_eq!(
+        hex::encode(commitment),
+        "e8ef3f88459f159017211b181e1e4a7e135ca174cd5e06e29eb54de86083d286"
+    );
+    let expected_txid = "5f1376dc451a0b0102e0ca1d6603d006ab716513b0dc2cfc19f12b78043e4b32";
+    let expected_sighash = "5edddc6a851deac7d84e56eae6329800ce248f4371616923f612c050c89f90b5";
+
+    let coin = PqOutput {
+        value: 100u64.try_into().unwrap(),
+        lock: PqLock {
+            parameters: PqParameters::from(PARAMETERS),
+            commitment,
+        },
+    };
+    let common_coin = PqTxOut::new(Zatoshis::const_from_u64(100), PARAMETERS, commitment);
+    let coins = HashMap::from([(LEGACY_OUTPOINT, Utxo::new_pq(coin, Height(1), false))]);
+    let regtest = network(Some(ACTIVATION));
+
+    for (signing_network, expected_auth, expected_wire_sha256) in [
+        (
+            NetworkType::Main,
+            "21317c1af1a88ff19cc1e44f12c41b6fb3b9985913404b102143b29030b7cb0e",
+            "efbb6664427d00c07913a264b67aa2f3ca290a4a30859a012bc97b8c35e2a77d",
+        ),
+        (
+            NetworkType::Test,
+            "fb6a9aa01c9baa73cbb35021df9278cb464cf825112ed15d9f57154afd8fb5b3",
+            "f6f0638ac5ac9aa7a3af5cf4374f785b98ed8190e76821456cb7f224344e530d",
+        ),
+        (
+            NetworkType::Regtest,
+            "3db901b61398a383cdc0652517dae2ea8d9d6e301d1f18b55833ee1aaab54d41",
+            "2c0409f3323f2377ea6f7a42ad1e7623ea0f14e686a5e1dfb41464bd3a224c0a",
+        ),
+    ] {
+        let mut tx = Transaction::V7 {
+            network_upgrade: NetworkUpgrade::Nu8,
+            inputs: Vec::new(),
+            outputs: vec![Output {
+                value: 90u64.try_into().unwrap(),
+                lock_script: Script::new(&[0x51]),
+            }],
+            lock_time: LockTime::unlocked(),
+            expiry_height: Height(100),
+            sapling_shielded_data: None,
+            orchard_shielded_data: None,
+            ironwood_shielded_data: None,
+            v7_fields: Box::new(V7Fields {
+                value_deltas: ValueDeltas {
+                    transparent: 10.try_into().unwrap(),
+                    fee: (-10).try_into().unwrap(),
+                    ..ValueDeltas::default()
+                },
+                coinbase: None,
+                pq_inputs: vec![PqInput {
+                    outpoint: LEGACY_OUTPOINT,
+                    sequence: 0,
+                    unlock_script: Script::new(&[]),
+                }],
+                pq_outputs: Vec::new(),
+            }),
+        };
+
+        let digest = tx
+            .v7_pq_input_sighash(&[], &[coin], HashType::ALL, 0)
+            .expect("single-key v7 spend computes PQ sighash");
+        assert_eq!(hex::encode(digest.0), expected_sighash);
+
+        let mut sig = key
+            .sign(
+                &digest.0,
+                output::signing_context(signing_network, PARAMETERS),
+            )
+            .expect("deterministic Bonsai signing succeeds");
+        sig.push(u8::try_from(HashType::ALL.bits()).unwrap());
+        let mut script = push(&sig);
+        script.extend(push(&body.0));
+        let Transaction::V7 { v7_fields, .. } = &mut tx else {
+            unreachable!()
+        };
+        v7_fields.pq_inputs[0].unlock_script = Script::new(&script);
+
+        // 1. Exact wire round-trip and bit-for-bit match against the independent Python vector.
+        let wire = tx.zcash_serialize_to_vec().unwrap();
+        assert_eq!(wire.len(), 7_969);
+        assert_eq!(hex::encode(sha256_bytes(&wire)), expected_wire_sha256);
+
+        let decoded: Transaction = wire.as_slice().zcash_deserialize_into().unwrap();
+        assert_eq!(decoded.zcash_serialize_to_vec().unwrap(), wire);
+        assert_eq!(hex::encode(decoded.hash().0), expected_txid);
+        assert_eq!(
+            hex::encode(decoded.auth_digest().expect("v7 auth digest").0),
+            expected_auth
+        );
+
+        // 2. Common cross-check: exact decode/re-encode, digests, and domain-separated verification.
+        let common_tx = CommonTx::read(&wire[..], BranchId::Nu8).unwrap();
+        let mut common_wire = Vec::new();
+        common_tx.write(&mut common_wire).unwrap();
+        assert_eq!(common_wire, wire);
+        assert_eq!(hex::encode(common_tx.txid().as_ref()), expected_txid);
+        assert_eq!(
+            hex::encode(common_tx.auth_commitment().as_bytes()),
+            expected_auth
+        );
+        let prepared = common_tx.prepare_pq_inputs(&[], &[common_coin]).unwrap();
+        for verifier_network in [NetworkType::Main, NetworkType::Test, NetworkType::Regtest] {
+            assert_eq!(
+                prepared.verify(verifier_network, 0).is_ok(),
+                verifier_network == signing_network,
+                "Common verifier on {verifier_network:?} for {signing_network:?} spend"
+            );
+        }
+
+        // 3. Zakura normal block-admission transaction verifier on activated Regtest.
+        let verdict = verify_transaction(
+            &decoded,
+            coins.clone(),
+            &regtest,
+            ACTIVATION,
+            DateTime::<Utc>::MAX_UTC,
+        )
+        .await;
+        if signing_network == NetworkType::Regtest {
+            let Response::Block {
+                miner_fee, sigops, ..
+            } = verdict.expect("Regtest block admission accepts Regtest-signed spend")
+            else {
+                panic!("expected Response::Block");
+            };
+            assert_eq!(miner_fee, Some(10u64.try_into().unwrap()));
+            assert_eq!(sigops, 1);
+        } else {
+            assert!(
+                matches!(verdict, Err(TransactionError::Script(_))),
+                "{signing_network:?} spend must fail Regtest domain verification: {verdict:?}"
+            );
+        }
+    }
+}

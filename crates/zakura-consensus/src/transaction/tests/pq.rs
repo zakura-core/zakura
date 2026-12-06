@@ -793,9 +793,9 @@ async fn a_copied_signature_pays_for_one_check() {
 }
 
 /// The consensus limit on a complete PQ input script, every argument and the revealed body
-/// included, that decision D-05 keeps: 245,760 bytes. This is the one place the tests name
-/// the decided value. Re-pinning Common to another limit changes only this number.
-const DECIDED_MAX_PQ_INPUT_SCRIPT_BYTES: usize = 245_760;
+/// included: the draft ZIP's `MaxInputScriptBytes`, 174,080 bytes (170 KiB). This is the one
+/// place the tests name the value. Re-pinning Common to another limit changes only this number.
+const DECIDED_MAX_PQ_INPUT_SCRIPT_BYTES: usize = 174_080;
 
 /// A block accepts a signed PQ input script of up to the decided limit and rejects one byte
 /// more with the size error. Relay policy refuses all three sizes, which exceed its own

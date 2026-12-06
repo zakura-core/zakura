@@ -894,11 +894,15 @@ pub fn mempool_standard_input_scripts(
 /// signature is larger than the standard scriptSig limit. PQ inputs have their own
 /// standard size limit, and consensus requires them to be push-only. See
 /// [`zakura_script::standard::are_pq_inputs_standard`].
+///
+/// An input that does not reveal its coin's committed script fails with the PQ script error
+/// that block verification returns, so its relayer is penalized like for any other script
+/// failure.
 pub fn mempool_standard_pq_inputs(
     tx: &Transaction,
     spent_pq_outputs: &[transparent::PqOutput],
 ) -> Result<(), TransactionError> {
-    if !zakura_script::standard::are_pq_inputs_standard(tx, spent_pq_outputs) {
+    if !zakura_script::standard::are_pq_inputs_standard(tx, spent_pq_outputs)? {
         return Err(TransactionError::NonStandardInputs);
     }
     Ok(())

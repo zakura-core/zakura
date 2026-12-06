@@ -4280,18 +4280,16 @@ fn a_valid_v7_spend_one_block_before_nu8_after_a_pre_nu5_upgrade_bans_its_relaye
     ));
 }
 
-/// The mempool folds a PQ input script that fails consensus authentication, such as a body
-/// that does not match the coin's commitment, into `NonStandardInputs`, which never bans. A
-/// PQ input that authenticates and then fails verification returns a script error, which bans
-/// the peer that relayed a v7 transaction. Decision N-D7 decides whether the first group bans
-/// too; this pins both groups until then.
+/// A consensus-invalid PQ input script bans the peer that relayed its v7 transaction,
+/// whether the script fails authentication, such as a body that does not match the coin's
+/// commitment, or fails verification after it (decision N-D7). Both return the PQ script
+/// error. zakura-consensus's PQ tests pin the error for each case.
 #[test]
-fn pq_authentication_failures_draw_no_ban_and_pq_script_failures_do() {
+fn pq_script_failures_ban_the_relayer() {
     use zakura_consensus::error::TransactionError;
 
     use crate::components::mempool::failure_bans;
 
-    assert!(!failure_bans(&TransactionError::NonStandardInputs, 7));
     let script_failure = TransactionError::Script(zakura_script::Error::Pq(
         "PQ input failed: spending script failed".to_string(),
     ));

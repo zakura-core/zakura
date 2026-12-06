@@ -557,13 +557,13 @@ fn pq_inputs_count_their_signature_checks_and_are_standard() {
         Ok(()),
     );
 
-    // An input that does not reveal the committed script is not standard.
+    // An input that does not reveal the committed script is invalid, not just non-standard.
     let mut unrevealed = Spend::unsigned();
     unrevealed.fields_mut().pq_inputs[0].unlock_script = Script::new(&push(&[0x51; 4]));
-    assert_eq!(
+    assert!(matches!(
         check::mempool_standard_pq_inputs(&unrevealed.transaction, &[unrevealed.pq_previous]),
-        Err(TransactionError::NonStandardInputs),
-    );
+        Err(TransactionError::Script(zakura_script::Error::Pq(_))),
+    ));
 }
 
 #[test]
@@ -798,8 +798,8 @@ async fn a_copied_signature_pays_for_one_check() {
 const DECIDED_MAX_PQ_INPUT_SCRIPT_BYTES: usize = 174_080;
 
 /// A block accepts a signed PQ input script of up to the decided limit and rejects one byte
-/// more with the size error. Relay policy refuses all three sizes, which exceed its own
-/// limit. The sizes derive from Common's limit, which must equal the decided one, so the
+/// more with the size error. Relay policy refuses the two sizes within the limit, which exceed
+/// its own limit, and the mempool rejects the third with the block's size error. The sizes derive from Common's limit, which must equal the decided one, so the
 /// test fails when the locked Common dependency disagrees with the decision.
 #[tokio::test]
 async fn a_block_bounds_a_signed_pq_input_script_at_the_decided_limit() {
@@ -845,11 +845,22 @@ async fn a_block_bounds_a_signed_pq_input_script_at_the_decided_limit() {
         spend.fields_mut().pq_inputs[0].unlock_script = Script::new(&script);
         spend.round_trip();
 
-        assert_eq!(
-            check::mempool_standard_pq_inputs(&spend.transaction, &[spend.pq_previous]),
-            Err(TransactionError::NonStandardInputs),
-            "relay policy refuses a {size}-byte PQ input script",
-        );
+        let relay = check::mempool_standard_pq_inputs(&spend.transaction, &[spend.pq_previous]);
+        if size <= limit {
+            assert_eq!(
+                relay,
+                Err(TransactionError::NonStandardInputs),
+                "relay policy refuses a {size}-byte PQ input script",
+            );
+        } else {
+            assert!(
+                matches!(
+                    relay,
+                    Err(TransactionError::Script(zakura_script::Error::Pq(_)))
+                ),
+                "the mempool rejects a {size}-byte PQ input script as invalid: {relay:?}",
+            );
+        }
         let result = verify_block(&spend, &network, ACTIVATION).await;
         if size <= limit {
             result.unwrap_or_else(|error| {
@@ -1502,16 +1513,15 @@ fn is_pq_script_failure(result: &Result<Response, TransactionError>) -> bool {
     )
 }
 
-/// Pins what the mempool returns for a consensus-invalid PQ input script, before decision N-D7.
+/// The mempool rejects a consensus-invalid PQ input script with the PQ script error a block
+/// returns, never as `NonStandardInputs` (decision N-D7).
 ///
-/// The standardness gate calls `authenticate_spend`, and folds each of its failures into
-/// `NonStandardInputs`: a body that does not hash to the coin's commitment, a non-push opcode,
-/// a non-minimal push, more than 1,000 pushes, a truncated push and an empty script. Blocks
-/// reject the same transactions with a PQ script error. An oversized argument passes
-/// `authenticate_spend` and fails verification, so the mempool already returns the script
-/// error for it.
+/// The standardness gate's `authenticate_spend` refuses a body that does not hash to the
+/// coin's commitment, a non-push opcode, a non-minimal push, more than 1,000 pushes, a
+/// truncated push and an empty script. An oversized argument passes `authenticate_spend` and
+/// fails verification instead.
 #[tokio::test]
-async fn the_mempool_folds_pq_authentication_failures_into_non_standard_inputs() {
+async fn the_mempool_rejects_pq_authentication_failures_as_script_failures() {
     let _init_guard = zakura_test::init();
     let body = single_signer();
     let (valid, coins) = relayed_pq_spend(&body, 1);
@@ -1547,7 +1557,7 @@ async fn the_mempool_folds_pq_authentication_failures_into_non_standard_inputs()
     let mut non_push = signature_push.clone();
     non_push.push(0x76);
     non_push.extend(push(&body.0));
-    let folded = [
+    let unauthenticated = [
         ("a body other than the committed one", {
             let mut script = signature_push.clone();
             script.extend(push(&other_body));
@@ -1559,13 +1569,10 @@ async fn the_mempool_folds_pq_authentication_failures_into_non_standard_inputs()
         ("a truncated push", vec![0x4d, 0x01]),
         ("an empty script", Vec::new()),
     ];
-    for (case, script) in folded {
+    for (case, script) in unauthenticated {
         let transaction = with_pq_script(&valid, script);
-        assert_eq!(
-            verify_mempool(&transaction, coins.clone()).await,
-            Err(TransactionError::NonStandardInputs),
-            "{case}"
-        );
+        let result = verify_mempool(&transaction, coins.clone()).await;
+        assert!(is_pq_script_failure(&result), "{case}: {result:?}");
         let result = block(transaction).await;
         assert!(is_pq_script_failure(&result), "{case}: {result:?}");
     }

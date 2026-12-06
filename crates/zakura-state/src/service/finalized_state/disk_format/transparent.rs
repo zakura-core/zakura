@@ -11,7 +11,7 @@ use zakura_chain::{
     amount::{self, Amount, Constraint, NegativeAllowed, NonNegative},
     block::Height,
     parameters::NetworkKind,
-    serialization::{ZcashDeserializeInto, ZcashSerialize},
+    serialization::{SerializationError, ZcashDeserializeInto, ZcashSerialize},
     transparent::{self, Address::*, OutputIndex},
 };
 
@@ -834,6 +834,12 @@ const PQ_COIN_FLAG: u64 = 1 << 63;
 /// A legacy coin keeps the encoding of earlier database versions. A PQ coin is its value
 /// with [`PQ_COIN_FLAG`] set, as eight little-endian bytes, then its format, scheme, and
 /// 32-byte commitment.
+///
+/// The format and scheme are stored as the raw bytes of the output that created the coin,
+/// and read back without checking them against any rules. The transaction verifier
+/// checked the pair at the creating block's height before the coin was stored, and checks
+/// it again at the spending block's height. A pair that a later release defines therefore
+/// needs no new database format version.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredCoin {
     /// The output, which for a PQ coin is its legacy placeholder.
@@ -872,7 +878,7 @@ fn stored_coin_bytes(
             let value = u64::from(output.value);
             assert_eq!(value & PQ_COIN_FLAG, 0, "values are at most MAX_MONEY");
             let mut bytes = (value | PQ_COIN_FLAG).to_le_bytes().to_vec();
-            bytes.extend_from_slice(&[lock.parameters.format(), lock.parameters.scheme()]);
+            bytes.extend_from_slice(&[lock.format, lock.scheme]);
             bytes.extend_from_slice(&lock.commitment);
             bytes
         }
@@ -896,38 +902,76 @@ impl IntoDisk for transparent::Utxo {
     }
 }
 
-impl FromDisk for StoredCoin {
-    fn from_bytes(bytes: impl AsRef<[u8]>) -> Self {
-        let bytes = bytes.as_ref();
-        let first = u64::from_le_bytes(
-            bytes[..8]
-                .try_into()
-                .expect("a stored coin starts with an eight-byte value"),
-        );
+/// The reason a `utxo_by_out_loc` value is not a stored coin. Each one means the
+/// database is corrupt: this node writes no such value.
+#[derive(Debug, thiserror::Error)]
+pub enum StoredCoinError {
+    /// The value is shorter than the eight bytes every coin starts with.
+    #[error("a stored coin has {0} bytes, fewer than the eight of its value")]
+    Truncated(usize),
+
+    /// A legacy coin is not a transparent output encoding.
+    #[error("a stored legacy coin is not a transparent output: {0}")]
+    Legacy(#[from] SerializationError),
+
+    /// A PQ coin is not exactly its value, format, scheme and commitment.
+    #[error(
+        "a stored PQ coin has {0} bytes, not the {len} of its value, format, scheme and \
+         commitment",
+        len = transparent::PQ_OUTPUT_BYTES
+    )]
+    PqLength(usize),
+
+    /// A PQ coin's value is above `MAX_MONEY`.
+    #[error("a stored PQ coin has the value {0}, above MAX_MONEY")]
+    PqValue(u64),
+}
+
+impl StoredCoin {
+    /// Reads a `utxo_by_out_loc` value, or returns why it is not one.
+    ///
+    /// A PQ coin's format and scheme are read back as their raw bytes, so a coin with any
+    /// pair reads. Whether the pair is valid is the transaction verifier's check at the
+    /// spending block's height, not the database's.
+    pub fn try_from_bytes(bytes: &[u8]) -> Result<Self, StoredCoinError> {
+        let Some(first) = bytes.first_chunk::<8>() else {
+            return Err(StoredCoinError::Truncated(bytes.len()));
+        };
+        let first = u64::from_le_bytes(*first);
         if first & PQ_COIN_FLAG == 0 {
-            return Self {
-                output: transparent::Output::from_bytes(bytes),
+            return Ok(Self {
+                output: bytes.zcash_deserialize_into()?,
                 pq_lock: None,
-            };
+            });
         }
-        let [format, scheme, commitment @ ..] = &bytes[8..] else {
-            panic!("a stored PQ coin has a format and a scheme");
+        let [_, _, _, _, _, _, _, _, format, scheme, commitment @ ..] = bytes else {
+            return Err(StoredCoinError::PqLength(bytes.len()));
         };
-        let lock = transparent::PqLock {
-            parameters: transparent::PqParameters::from_header(*format, *scheme)
-                .expect("stored PQ coins have a defined format and scheme"),
-            commitment: commitment
-                .try_into()
-                .expect("a stored PQ coin has a 32-byte commitment"),
-        };
-        let value = Amount::try_from(first & !PQ_COIN_FLAG).expect("stored values are valid");
-        Self {
+        let commitment = commitment
+            .try_into()
+            .map_err(|_| StoredCoinError::PqLength(bytes.len()))?;
+        let value = first & !PQ_COIN_FLAG;
+        let value = Amount::try_from(value).map_err(|_| StoredCoinError::PqValue(value))?;
+        Ok(Self {
             output: transparent::Output::new(
                 value,
                 transparent::Script::new(&transparent::PQ_COIN_LEGACY_SCRIPT),
             ),
-            pq_lock: Some(lock),
-        }
+            pq_lock: Some(transparent::PqLock {
+                format: *format,
+                scheme: *scheme,
+                commitment,
+            }),
+        })
+    }
+}
+
+impl FromDisk for StoredCoin {
+    fn from_bytes(bytes: impl AsRef<[u8]>) -> Self {
+        // `FromDisk` has no error channel. A value that fails here is corrupt, which
+        // every reader of this database treats as fatal. A coin's pair never fails.
+        Self::try_from_bytes(bytes.as_ref())
+            .unwrap_or_else(|error| panic!("corrupt utxo_by_out_loc value: {error}"))
     }
 }
 
@@ -945,8 +989,8 @@ impl FromDisk for transparent::PqLock {
             .as_ref()
             .try_into()
             .expect("stored PQ lookup keys are 34 bytes");
+        // The key's format and scheme read back raw, whatever the pair.
         transparent::PqLock::from_lookup_key(key)
-            .expect("stored PQ lookup keys have a defined format and scheme")
     }
 }
 

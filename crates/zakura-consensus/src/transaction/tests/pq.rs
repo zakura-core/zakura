@@ -86,10 +86,7 @@ fn pq_coin(value: u64) -> PqOutput {
         .commitment();
     PqOutput {
         value: value.try_into().unwrap(),
-        lock: PqLock {
-            parameters: PqParameters::from(PARAMETERS),
-            commitment,
-        },
+        lock: PqLock::new(PqParameters::from(PARAMETERS), commitment),
     }
 }
 
@@ -604,12 +601,12 @@ fn a_threshold_pq_spend_counts_one_check_per_key() {
     let body = Code(body);
     let coin = PqOutput {
         value: 100_000u64.try_into().unwrap(),
-        lock: PqLock {
-            parameters: PqParameters::from(PARAMETERS),
-            commitment: *output::PqOutput::committing_to(PARAMETERS, &body)
+        lock: PqLock::new(
+            PqParameters::from(PARAMETERS),
+            *output::PqOutput::committing_to(PARAMETERS, &body)
                 .unwrap()
                 .commitment(),
-        },
+        ),
     };
     // Signature-sized arguments pay for both checks; counting does not verify them.
     let signature = vec![0x01; PARAMETERS.signature_bytes() + 1];
@@ -1180,5 +1177,252 @@ async fn every_legacy_and_pq_signature_is_checked() {
             matches!(result, Err(TransactionError::Script(_))),
             "input {corrupted} corrupted: {result:?}"
         );
+    }
+}
+
+/// Pairs that no rules define at any height: another scheme of format 0, scheme 0,
+/// another format, and the largest bytes.
+const UNDEFINED_PAIRS: [(u8, u8); 4] = [(0, 2), (0, 0), (1, 1), (0xff, 0xff)];
+
+/// `coin` with its format and scheme bytes replaced by `pair`.
+fn with_pair(mut coin: PqOutput, (format, scheme): (u8, u8)) -> PqOutput {
+    coin.lock.format = format;
+    coin.lock.scheme = scheme;
+    coin
+}
+
+/// [`Spend::signed`] with its PQ output's pair replaced by `pair`, signed after the change
+/// and read back through the node's decoder.
+fn spend_creating_pair(pair: (u8, u8)) -> Spend {
+    let mut spend = Spend::unsigned();
+    let output = &mut spend.fields_mut().pq_outputs[0];
+    *output = with_pair(*output, pair);
+    let signature = spend.signature(&KEY, context());
+    spend.install(&signature);
+    spend
+}
+
+/// [`Spend::signed`] spending a PQ coin whose pair is `pair`, signed against that coin.
+fn spend_spending_pair(pair: (u8, u8)) -> Spend {
+    let mut spend = Spend::unsigned();
+    spend.pq_previous = with_pair(spend.pq_previous, pair);
+    let signature = spend.signature(&KEY, context());
+    spend.install(&signature);
+    spend
+}
+
+/// The body verification class of a failure of the pair rule named `rule`: a durable
+/// consensus failure, not a malformed or retryable body.
+fn invalid_by(rule: &str) -> zakura_header_chain::BodyVerificationClass {
+    zakura_header_chain::BodyVerificationClass::ConsensusInvalid(
+        zakura_header_chain::BodyRuleId::new(rule),
+    )
+}
+
+#[tokio::test]
+async fn a_block_rejects_a_pq_output_whose_pair_is_undefined() {
+    let _init_guard = zakura_test::init();
+    for pair in UNDEFINED_PAIRS {
+        // `install` read the transaction back, so it decodes with the pair it was built with.
+        let spend = spend_creating_pair(pair);
+        let output = spend.transaction.pq_outputs()[0];
+        assert_eq!((output.lock.format, output.lock.scheme), pair);
+
+        let error = verify_block(&spend, &network(Some(ACTIVATION)), ACTIVATION)
+            .await
+            .expect_err("the pair is undefined at every height");
+        assert_eq!(
+            error,
+            TransactionError::PqOutputPairUndefined { pq_output_index: 0 },
+            "{pair:?}"
+        );
+        assert_eq!(
+            error.body_verification_class(),
+            invalid_by("transaction.pq_output_pair_undefined"),
+            "{pair:?}"
+        );
+        // The check needs no spent coin, so it runs before any is looked up.
+        assert_eq!(
+            verify_block_with(
+                &spend,
+                HashMap::new(),
+                &network(Some(ACTIVATION)),
+                ACTIVATION,
+                DateTime::<Utc>::MAX_UTC
+            )
+            .await,
+            Err(error),
+            "{pair:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_block_rejects_a_spend_of_a_pq_coin_whose_pair_is_undefined() {
+    let _init_guard = zakura_test::init();
+    for pair in UNDEFINED_PAIRS {
+        let spend = spend_spending_pair(pair);
+        let error = verify_block(&spend, &network(Some(ACTIVATION)), ACTIVATION)
+            .await
+            .expect_err("the spent coin's pair is undefined at every height");
+        assert_eq!(
+            error,
+            TransactionError::PqSpentCoinPairUndefined { pq_input_index: 0 },
+            "{pair:?}"
+        );
+        assert_eq!(
+            error.body_verification_class(),
+            invalid_by("transaction.pq_spent_coin_pair_undefined"),
+            "{pair:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_mempool_rejects_undefined_pq_pairs_at_the_next_height() {
+    let _init_guard = zakura_test::init();
+
+    // A state that fails every lookup shows that the output check runs before any spent
+    // coin is looked up: the Bonsai output passes it and the lookup fails.
+    let verify_without_coins = |spend: &Spend| {
+        let state = service_fn(|_: zakura_state::Request| async {
+            Err::<zakura_state::Response, BoxError>("state lookup".into())
+        });
+        Verifier::new_for_tests(&network(Some(ACTIVATION)), state).oneshot(Request::Mempool {
+            transaction: spend.transaction.clone().into(),
+            height: ACTIVATION,
+        })
+    };
+    assert!(matches!(
+        verify_without_coins(&Spend::signed()).await,
+        Err(TransactionError::StateUnavailable(_))
+    ));
+    for pair in UNDEFINED_PAIRS {
+        assert_eq!(
+            verify_without_coins(&spend_creating_pair(pair)).await,
+            Err(TransactionError::PqOutputPairUndefined { pq_output_index: 0 }),
+            "{pair:?}"
+        );
+    }
+
+    // The best chain holds both coins, with the PQ coin's raw pair.
+    let verify_with_coins = |spend: &Spend| {
+        let coins = spend.coins();
+        let state = service_fn(move |request| {
+            let zakura_state::Request::UnspentBestChainUtxo(outpoint) = request else {
+                panic!("unexpected state request: {request:?}")
+            };
+            let utxo = coins.get(&outpoint).cloned();
+            async move { Ok::<_, BoxError>(zakura_state::Response::UnspentBestChainUtxo(utxo)) }
+        });
+        Verifier::new_for_tests(&network(Some(ACTIVATION)), state).oneshot(Request::Mempool {
+            transaction: spend.transaction.clone().into(),
+            height: ACTIVATION,
+        })
+    };
+    for pair in UNDEFINED_PAIRS {
+        assert_eq!(
+            verify_with_coins(&spend_spending_pair(pair)).await,
+            Err(TransactionError::PqSpentCoinPairUndefined { pq_input_index: 0 }),
+            "{pair:?}"
+        );
+    }
+}
+
+/// A network whose NU8 activates at `nu8`.
+fn network_with_nu8_at(nu8: u32) -> Network {
+    Network::new_regtest(RegtestParameters {
+        activation_heights: ConfiguredActivationHeights {
+            nu8: Some(nu8),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+}
+
+/// The node checks pairs with the network and height it is given: Bonsai is undefined
+/// below NU8, defined from it, and undefined at every height on a network that schedules
+/// no NU8.
+#[test]
+fn the_pair_checks_use_the_network_and_height() {
+    let bonsai = Spend::signed();
+    let network = network_with_nu8_at(13);
+    for (height, defined) in [(12, false), (13, true), (14, true)] {
+        let expected = |error| if defined { Ok(()) } else { Err(error) };
+        assert_eq!(
+            check::pq_output_pairs_are_defined(&bonsai.transaction, &network, Height(height)),
+            expected(TransactionError::PqOutputPairUndefined { pq_output_index: 0 }),
+            "{height}"
+        );
+        assert_eq!(
+            check::spent_pq_coin_pairs_are_defined(&[bonsai.pq_previous], &network, Height(height)),
+            expected(TransactionError::PqSpentCoinPairUndefined { pq_input_index: 0 }),
+            "{height}"
+        );
+    }
+    assert_eq!(
+        check::pq_output_pairs_are_defined(&bonsai.transaction, &Network::Mainnet, Height(u32::MAX / 2)),
+        Err(TransactionError::PqOutputPairUndefined { pq_output_index: 0 })
+    );
+}
+
+/// The node's two pair checks reach Common's verdict, `TransactionData::check_pq_pairs`,
+/// on the same transaction and coins, on both sides of NU8 and on a network without it.
+#[test]
+fn the_pair_checks_agree_with_common() {
+    use zcash_primitives::transaction::{pq::PqPairError, v7::PqTxOut};
+
+    let pairs = [(0, 1), (0, 2), (1, 1), (0xff, 0xff)];
+    let networks = [
+        (network_with_nu8_at(13), [12, 13, 14]),
+        (Network::Mainnet, [1, 3_000_000, u32::MAX / 2]),
+    ];
+    for (network, heights) in networks {
+        for height in heights.map(Height) {
+            for second_output in pairs {
+                for coin_pair in pairs {
+                    let mut spend = Spend::unsigned();
+                    let first = spend.fields_mut().pq_outputs[0];
+                    spend
+                        .fields_mut()
+                        .pq_outputs
+                        .push(with_pair(first, second_output));
+                    let coin = with_pair(spend.pq_previous, coin_pair);
+
+                    let node = check::pq_output_pairs_are_defined(
+                        &spend.transaction,
+                        &network,
+                        height,
+                    )
+                    .and_then(|()| check::spent_pq_coin_pairs_are_defined(&[coin], &network, height));
+                    let common = spend
+                        .transaction
+                        .to_librustzcash_data(NetworkUpgrade::Nu8)
+                        .unwrap()
+                        .check_pq_pairs(
+                            &network,
+                            height.into(),
+                            &[PqTxOut::from_parts(
+                                coin.value.try_into().unwrap(),
+                                coin.lock.format,
+                                coin.lock.scheme,
+                                coin.lock.commitment,
+                            )],
+                        )
+                        .map_err(|error| match error {
+                            PqPairError::Output(pq_output_index) => {
+                                TransactionError::PqOutputPairUndefined { pq_output_index }
+                            }
+                            PqPairError::SpentCoin(pq_input_index) => {
+                                TransactionError::PqSpentCoinPairUndefined { pq_input_index }
+                            }
+                        });
+                    assert_eq!(
+                        node, common,
+                        "{network:?} {height:?} {second_output:?} {coin_pair:?}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -57,10 +57,7 @@ fn vector_lock() -> PqLock {
     for (byte, value) in commitment.iter_mut().zip(0x20..=0x3f) {
         *byte = value;
     }
-    PqLock {
-        parameters: PqParameters::Bonsai,
-        commitment,
-    }
+    PqLock::new(PqParameters::Bonsai, commitment)
 }
 
 /// Cases where the general UA decoder departs from BIP 350 Bech32m, matching Common's
@@ -115,12 +112,19 @@ fn addresses_match_the_shared_vectors() {
             "{}",
             case.name
         );
-        let expected_lock =
-            PqParameters::from_header(0, receiver.scheme().byte()).map(|parameters| PqLock {
-                parameters,
-                commitment: *receiver.commitment(),
-            });
+        let receiver_lock = PqLock {
+            format: 0,
+            scheme: receiver.scheme().byte(),
+            commitment: *receiver.commitment(),
+        };
+        let expected_lock = receiver_lock.parameters().map(|_| receiver_lock);
         assert_eq!(address.lock(), expected_lock, "{}", case.name);
+        assert_eq!(
+            PqAddress::new(network_kind, receiver_lock),
+            address,
+            "{}",
+            case.name
+        );
         assert_eq!(Some(address.to_string()), case.canonical, "{}", case.name);
     }
     assert!(saw_orchard_and_pq, "shared vectors missing orchard_and_pq");
@@ -129,10 +133,7 @@ fn addresses_match_the_shared_vectors() {
 #[test]
 fn the_zero_commitment_encodes_the_probe_strings() {
     let probe = vectors().probe;
-    let lock = PqLock {
-        parameters: PqParameters::Bonsai,
-        commitment: [0; PQ_COMMITMENT_BYTES],
-    };
+    let lock = PqLock::new(PqParameters::Bonsai, [0; PQ_COMMITMENT_BYTES]);
 
     for (network_kind, expected) in [
         (NetworkKind::Mainnet, probe.main),

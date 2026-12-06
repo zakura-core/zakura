@@ -211,10 +211,10 @@ fn v7_shielded_transaction_object() {
 fn pq_output(zatoshis: i64, commitment: u8) -> PqOutput {
     PqOutput {
         value: zatoshis.try_into().expect("valid amount"),
-        lock: PqLock {
-            parameters: PqParameters::Bonsai,
-            commitment: [commitment; transparent::PQ_COMMITMENT_BYTES],
-        },
+        lock: PqLock::new(
+            PqParameters::Bonsai,
+            [commitment; transparent::PQ_COMMITMENT_BYTES],
+        ),
     }
 }
 
@@ -281,6 +281,30 @@ fn v7_pq_transaction_object() {
         })
     );
     insta::assert_json_snapshot!("v7_pq_transaction", json);
+}
+
+/// A decoded transaction can carry a PQ output whose pair no rules define. Its verbose
+/// form shows the raw format and scheme, and the parameter set `unknown`.
+#[test]
+fn a_pq_output_with_an_undefined_pair_shows_its_raw_bytes() {
+    let _init_guard = zakura_test::init();
+    let mut undefined = pq_output(20_000, 0xaa);
+    undefined.lock.format = 1;
+    undefined.lock.scheme = 7;
+    let tx = v7(
+        Vec::new(),
+        Vec::new(),
+        None,
+        V7Fields {
+            pq_outputs: vec![undefined],
+            ..V7Fields::default()
+        },
+    );
+
+    let json = transaction_json(tx);
+    assert_eq!(json["pqvout"][0]["parameterSet"], "unknown");
+    assert_eq!(json["pqvout"][0]["format"], 1);
+    assert_eq!(json["pqvout"][0]["scheme"], 7);
 }
 
 /// A transaction without PQ inputs or outputs has no `pqvin` or `pqvout` field, so its

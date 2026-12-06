@@ -622,10 +622,7 @@ fn pq_transaction(script_len: usize, pq_value: i64) -> VerifiedUnminedTx {
         .unmined_transactions_in_blocks(1..=10)
         .next()
         .expect("missing transaction");
-    let lock = PqLock {
-        parameters: PqParameters::Bonsai,
-        commitment: [0; 32],
-    };
+    let lock = PqLock::new(PqParameters::Bonsai, [0; 32]);
     let transaction = Transaction::V7 {
         network_upgrade: NetworkUpgrade::Nu8,
         lock_time: LockTime::unlocked(),

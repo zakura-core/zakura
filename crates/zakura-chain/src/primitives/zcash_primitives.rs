@@ -284,9 +284,11 @@ impl PrecomputedTxData {
         let spent = previous_outputs
             .iter()
             .map(|output| {
-                Some(zp_tx::v7::PqTxOut::new(
+                // The coin keeps its raw pair, whatever it is, as the digest commits to it.
+                Some(zp_tx::v7::PqTxOut::from_parts(
                     output.value.try_into().ok()?,
-                    output.lock.parameters.into(),
+                    output.lock.format,
+                    output.lock.scheme,
                     output.lock.commitment,
                 ))
             })

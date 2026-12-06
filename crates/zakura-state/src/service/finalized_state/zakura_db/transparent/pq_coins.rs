@@ -8,10 +8,7 @@ use crate::{service::finalized_state::FinalizedState, Config};
 fn pq_output() -> transparent::PqOutput {
     transparent::PqOutput {
         value: Amount::try_from(1_000u64).unwrap(),
-        lock: transparent::PqLock {
-            parameters: transparent::PqParameters::Bonsai,
-            commitment: [3; 32],
-        },
+        lock: transparent::PqLock::new(transparent::PqParameters::Bonsai, [3; 32]),
     }
 }
 

@@ -408,6 +408,30 @@ fn sprout_deposits_start_cooldowns() {
     }
 }
 
+/// Whether a PQ format and scheme pair is defined depends on the next block's height, so
+/// a peer one block ahead can relay a valid transaction across a pair's activation. An
+/// undefined pair starts a cooldown and never bans the relaying peer.
+#[test]
+fn undefined_pq_pairs_start_cooldowns() {
+    for error in [
+        TransactionError::PqOutputPairUndefined { pq_output_index: 0 },
+        TransactionError::PqSpentCoinPairUndefined { pq_input_index: 0 },
+    ] {
+        let failure = relayed_transaction_failure(error.clone(), 7);
+        assert_eq!(transaction_ban_peer(&failure), None, "{error:?}");
+        assert_eq!(
+            transaction_cooldown_peer(
+                &failure,
+                Some(block::Height(100)),
+                NetworkUpgrade::Nu8,
+                None
+            ),
+            Some(test_peer()),
+            "{error:?}"
+        );
+    }
+}
+
 /// A later declared upgrade suppresses even an otherwise eligible cooldown.
 #[test]
 fn transactions_declaring_a_later_upgrade_start_no_cooldown() {

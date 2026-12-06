@@ -340,6 +340,18 @@ pub enum TransactionError {
     #[error("post-quantum input {pq_input_index} spends a legacy transparent coin")]
     PqInputSpendsLegacyCoin { pq_input_index: usize },
 
+    #[error(
+        "post-quantum output {pq_output_index} has a format and scheme pair that is not \
+         defined at the height of the block"
+    )]
+    PqOutputPairUndefined { pq_output_index: usize },
+
+    #[error(
+        "post-quantum input {pq_input_index} spends a coin whose format and scheme pair is \
+         not defined at the height of the block"
+    )]
+    PqSpentCoinPairUndefined { pq_input_index: usize },
+
     #[error("transaction uses an incorrect consensus branch id")]
     WrongConsensusBranchId,
 
@@ -617,6 +629,12 @@ impl TransactionError {
             Self::PqInputSpendsLegacyCoin { .. } => {
                 consensus("transaction.pq_input_spends_legacy_coin")
             }
+            // A block that uses an undefined pair decodes and breaks this rule at its
+            // height, so it is invalid by a named rule instead of malformed.
+            Self::PqOutputPairUndefined { .. } => consensus("transaction.pq_output_pair_undefined"),
+            Self::PqSpentCoinPairUndefined { .. } => {
+                consensus("transaction.pq_spent_coin_pair_undefined")
+            }
             Self::WrongConsensusBranchId => consensus("transaction.wrong_consensus_branch_id"),
             Self::MissingConsensusBranchId => consensus("transaction.missing_consensus_branch_id"),
             Self::OrchardActionsExceedBlockLimit { .. } => {
@@ -721,7 +739,11 @@ impl TransactionError {
             | LockedUntilAfterBlockTime(_)
             // No honest wallet spends a coin with an input of the other kind.
             | LegacyInputSpendsPqCoin { .. }
-            | PqInputSpendsLegacyCoin { .. } => 100,
+            | PqInputSpendsLegacyCoin { .. }
+            // The pair rule depends on the height, so the mempool starts a cooldown for
+            // these instead of a ban.
+            | PqOutputPairUndefined { .. }
+            | PqSpentCoinPairUndefined { .. } => 100,
 
             // NU6.2 mempool transactions are invalid under NU6.3 rules, but
             // honest peers can relay them briefly while their chain tips converge.

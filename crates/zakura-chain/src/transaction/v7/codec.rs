@@ -512,23 +512,30 @@ fn read_pq_count<R: io::Read>(
     Ok(count)
 }
 
-/// Reads one PQ output: its value, `(format, scheme)` header, and commitment. A header
-/// that selects no defined parameter set does not decode.
+/// Reads one PQ output: its value, `(format, scheme)` pair, and commitment.
+///
+/// This is the only place Zakura's decoder decides which PQ outputs are well-framed.
+/// Bundle variant 0 fixes every PQ output at [`transparent::PQ_OUTPUT_BYTES`] whatever its
+/// pair, so the pair never moves where the next field starts and every pair decodes. The
+/// output keeps both bytes as read, so the transaction re-encodes to the same bytes and
+/// keeps its identifier. Whether the pair is valid depends on the network and the block
+/// height, which the transaction verifier checks with Common's
+/// `zcash_primitives::transaction::v7::pq_parameters_at`, as Common's own decoder leaves
+/// it. A rule in which the format byte fixes the output's length would reject every
+/// format but 0 here.
 fn read_pq_output<R: io::Read>(
     reader: &mut ZcashReader<R>,
 ) -> Result<transparent::PqOutput, SerializationError> {
     let value: Amount<NonNegative> = reader.read_value()?;
     let format = reader.read_u8()?;
     let scheme = reader.read_u8()?;
-    let parameters = transparent::PqParameters::from_header(format, scheme).ok_or(parse(
-        "a v7 PQ output selects an undefined format and scheme",
-    ))?;
     let mut commitment = [0; transparent::PQ_COMMITMENT_BYTES];
     reader.read_exact(&mut commitment)?;
     Ok(transparent::PqOutput {
         value,
         lock: transparent::PqLock {
-            parameters,
+            format,
+            scheme,
             commitment,
         },
     })
@@ -903,10 +910,7 @@ impl V7Ref<'_> {
         CompactSizeMessage::try_from(self.fields.pq_outputs.len())?.zcash_serialize(writer)?;
         for output in &self.fields.pq_outputs {
             output.value.zcash_serialize(writer)?;
-            writer.write_all(&[
-                output.lock.parameters.format(),
-                output.lock.parameters.scheme(),
-            ])?;
+            writer.write_all(&[output.lock.format, output.lock.scheme])?;
             writer.write_all(&output.lock.commitment)?;
         }
         Ok(())

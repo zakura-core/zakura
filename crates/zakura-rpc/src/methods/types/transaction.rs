@@ -992,7 +992,8 @@ pub struct PqOutput {
     /// transaction with `k` legacy outputs has the index `k + j`.
     #[getset(get_copy = "pub")]
     n: u32,
-    /// The name of the parameter set that the output's header selects, eg `bonsai`.
+    /// The name of the parameter set that the output's format and scheme select, eg
+    /// `bonsai`, or `unknown` if no rules this node knows define the pair.
     #[serde(rename = "parameterSet")]
     #[getset(get = "pub")]
     parameter_set: String,
@@ -1010,17 +1011,18 @@ pub struct PqOutput {
 
 impl PqOutput {
     fn from_output(output: &zakura_chain::transparent::PqOutput, n: u32) -> Self {
-        let parameters = output.lock.parameters;
         Self {
             value: Zec::from(output.value).lossy_zec(),
             value_zat: output.value.zatoshis(),
             n,
-            parameter_set: match parameters {
-                zakura_chain::transparent::PqParameters::Bonsai => "bonsai",
+            parameter_set: match output.lock.parameters() {
+                Some(zakura_chain::transparent::PqParameters::Bonsai) => "bonsai",
+                // A decoded transaction can carry any pair; mined ones carry defined pairs.
+                None => "unknown",
             }
             .to_string(),
-            format: parameters.format(),
-            scheme: parameters.scheme(),
+            format: output.lock.format,
+            scheme: output.lock.scheme,
             commitment: output.lock.commitment,
         }
     }

@@ -625,10 +625,10 @@ fn one_zatoshi() -> Amount<NonNegative> {
 fn one_zatoshi_pq_output() -> transparent::PqOutput {
     transparent::PqOutput {
         value: one_zatoshi(),
-        lock: transparent::PqLock {
-            parameters: transparent::PqParameters::Bonsai,
-            commitment: [1; transparent::PQ_COMMITMENT_BYTES],
-        },
+        lock: transparent::PqLock::new(
+            transparent::PqParameters::Bonsai,
+            [1; transparent::PQ_COMMITMENT_BYTES],
+        ),
     }
 }
 
@@ -707,6 +707,65 @@ async fn v7_coinbase_can_pay_a_pq_output_once_active() {
     );
 }
 
+/// The body verification class of a failure of the pair rule named `rule`: a durable
+/// consensus failure, not a malformed or retryable body.
+fn invalid_by(rule: &str) -> zakura_header_chain::BodyVerificationClass {
+    zakura_header_chain::BodyVerificationClass::ConsensusInvalid(
+        zakura_header_chain::BodyRuleId::new(rule),
+    )
+}
+
+/// A block whose v7 coinbase pays a post-quantum (PQ) output with a pair that no rules
+/// define decodes and re-encodes to the same bytes, and the block verifier rejects it by
+/// the pair rule at its height. The pair rule covers coinbase transactions.
+#[tokio::test]
+async fn a_coinbase_pq_output_with_an_undefined_pair_makes_the_block_invalid_by_rule() {
+    let _init_guard = zakura_test::init();
+    let network = mixed_network_with_pq(Some(MIXED_HEIGHT));
+    for (format, scheme) in [(0, 2), (1, 1), (0xff, 0xff)] {
+        let mut block = mixed_block(&network, 6_000);
+        let Transaction::V7 {
+            outputs, v7_fields, ..
+        } = Arc::make_mut(&mut block.transactions[0])
+        else {
+            unreachable!("the mixed block starts with its v7 coinbase transaction");
+        };
+        outputs[0].value =
+            (outputs[0].value - one_zatoshi()).expect("the coinbase pays the subsidy");
+        let mut output = one_zatoshi_pq_output();
+        output.lock.format = format;
+        output.lock.scheme = scheme;
+        v7_fields.pq_outputs.push(output);
+        Arc::make_mut(&mut block.header).merkle_root = block.transactions.iter().collect();
+
+        let bytes = block
+            .zcash_serialize_to_vec()
+            .expect("the block serializes");
+        let decoded: Block = bytes
+            .zcash_deserialize_into()
+            .expect("a block with an undefined PQ pair is well-formed");
+        assert_eq!(decoded.zcash_serialize_to_vec().ok(), Some(bytes));
+        assert_eq!(decoded.hash(), block.hash());
+
+        let error = check_proposal(&network, decoded)
+            .await
+            .expect_err("the pair is undefined at every height");
+        assert!(
+            matches!(
+                error,
+                VerifyBlockError::Transaction(TransactionError::PqOutputPairUndefined {
+                    pq_output_index: 0
+                })
+            ),
+            "{error:?}"
+        );
+        assert_eq!(
+            error.body_verification_class(),
+            invalid_by("transaction.pq_output_pair_undefined")
+        );
+    }
+}
+
 /// The parent's post-quantum (PQ) coin that [`pq_spend_block`] spends.
 const PARENT_PQ_OUTPOINT: transparent::OutPoint = transparent::OutPoint {
     hash: zakura_chain::transaction::Hash([9; 32]),
@@ -731,10 +790,7 @@ fn pq_coin(value: u64, script: &Code) -> transparent::PqOutput {
         .commitment();
     transparent::PqOutput {
         value: value.try_into().expect("valid"),
-        lock: transparent::PqLock {
-            parameters: transparent::PqParameters::Bonsai,
-            commitment,
-        },
+        lock: transparent::PqLock::new(transparent::PqParameters::Bonsai, commitment),
     }
 }
 
@@ -879,4 +935,41 @@ async fn a_block_asks_its_parent_only_for_coins_it_does_not_create() {
     let (result, requested) = check_proposal_with(&network, block.clone(), parent_coins).await;
     assert_eq!(result.map_err(|error| error.to_string()), Ok(block.hash()));
     assert_eq!(requested, [parent_outpoint(0), PARENT_PQ_OUTPOINT]);
+}
+
+/// A parent PQ coin whose pair no rules define reaches the block verifier with its raw
+/// pair, and a block that spends it is invalid by the pair rule at its height.
+#[tokio::test]
+async fn a_block_spending_a_pq_coin_with_an_undefined_pair_is_invalid_by_rule() {
+    let _init_guard = zakura_test::init();
+    let network = mixed_network_with_pq(Some(MIXED_HEIGHT));
+    let (_, script) = pq_signer();
+    let mut coin = pq_coin(10_000, &script);
+    coin.lock.scheme = 2;
+    let parent_coins = HashMap::from([
+        (
+            parent_outpoint(0),
+            transparent::Utxo::new(anyone_can_spend(10_000), Height(1), false),
+        ),
+        (
+            PARENT_PQ_OUTPOINT,
+            transparent::Utxo::new_pq(coin, Height(1), false),
+        ),
+    ]);
+
+    let (result, _) = check_proposal_with(&network, pq_spend_block(&network), parent_coins).await;
+    let error = result.expect_err("the parent coin's pair is undefined at every height");
+    assert!(
+        matches!(
+            error,
+            VerifyBlockError::Transaction(TransactionError::PqSpentCoinPairUndefined {
+                pq_input_index: 0
+            })
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        error.body_verification_class(),
+        invalid_by("transaction.pq_spent_coin_pair_undefined")
+    );
 }

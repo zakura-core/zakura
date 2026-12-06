@@ -611,6 +611,9 @@ where
                 nu,
                 zakura_script::pq_active(&network, req.height()),
             )?;
+            // Decoding accepts every PQ format and scheme pair. A block at this height, or
+            // the next block for the mempool, defines which pairs its PQ outputs may carry.
+            check::pq_output_pairs_are_defined(&tx, &network, req.height())?;
 
             tracing::trace!(?tx_id, "passed quick checks");
 
@@ -647,6 +650,10 @@ where
                 Self::spent_utxos(tx.clone(), req.clone(), state.clone(), mempool.clone(),);
             let (spent_utxos, spent_outputs, spent_pq_outputs, spent_mempool_outpoints) =
                 load_spent_utxos_fut.await?;
+
+            // The state stores each PQ coin's raw pair, so the pair must be defined at this
+            // height for the coin to be spent here.
+            check::spent_pq_coin_pairs_are_defined(&spent_pq_outputs, &network, req.height())?;
 
             // With the quick ZIP 248 checks, this makes a v7 transaction's stated fee the
             // value it leaves, so it runs before any fee is read.

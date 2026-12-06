@@ -26,10 +26,10 @@ use zcash_address::unified::{
     PqReceiver, PqScheme,
 };
 
-use crate::{
-    parameters::NetworkKind,
-    transparent::{PqLock, PqParameters},
-};
+use crate::{parameters::NetworkKind, transparent::PqLock};
+
+/// The only PQ output format that a PQ address names: typecode 4 selects it.
+const PQ_ADDRESS_FORMAT: u8 = 0;
 
 #[cfg(test)]
 mod tests;
@@ -78,13 +78,17 @@ impl From<PqLookupError> for PqAddressError {
 
 impl PqAddress {
     /// Returns the address of `lock` on `network_kind`.
+    ///
+    /// A PQ address names a format 0 lock, so `lock` must have format 0. Every lock that
+    /// [`Self::lock`] returns does.
     pub fn new(network_kind: NetworkKind, lock: PqLock) -> Self {
+        debug_assert_eq!(
+            lock.format, PQ_ADDRESS_FORMAT,
+            "a PQ address names a format 0 lock"
+        );
         Self {
             network_kind,
-            receiver: PqReceiver::new(
-                PqScheme::from_byte(lock.parameters.scheme()),
-                lock.commitment,
-            ),
+            receiver: PqReceiver::new(PqScheme::from_byte(lock.scheme), lock.commitment),
         }
     }
 
@@ -93,12 +97,18 @@ impl PqAddress {
         self.network_kind
     }
 
-    /// Returns the lock that consensus permits for this receiver, if its scheme is known.
+    /// Returns the lock that this receiver names, if rules this node knows define its
+    /// scheme: format 0, the receiver's scheme, and its commitment.
+    ///
+    /// The transaction verifier refuses every other pair before a coin is stored, so the
+    /// lock of an unknown scheme would have no coins.
     pub fn lock(&self) -> Option<PqLock> {
-        Some(PqLock {
-            parameters: PqParameters::from_header(0, self.receiver.scheme().byte())?,
+        let lock = PqLock {
+            format: PQ_ADDRESS_FORMAT,
+            scheme: self.receiver.scheme().byte(),
             commitment: *self.receiver.commitment(),
-        })
+        };
+        lock.parameters().is_some().then_some(lock)
     }
 
     /// Parses `s` as a PQ address for `network_kind`.

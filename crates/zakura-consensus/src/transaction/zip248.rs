@@ -288,10 +288,7 @@ mod tests {
     fn pq_output(value: u64) -> transparent::PqOutput {
         transparent::PqOutput {
             value: value.try_into().unwrap(),
-            lock: transparent::PqLock {
-                parameters: transparent::PqParameters::Bonsai,
-                commitment: [0; 32],
-            },
+            lock: transparent::PqLock::new(transparent::PqParameters::Bonsai, [0; 32]),
         }
     }
 

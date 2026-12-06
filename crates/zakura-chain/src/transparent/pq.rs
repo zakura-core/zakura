@@ -1,9 +1,10 @@
 //! Post-quantum (PQ) transparent outputs and inputs, as the v7 transparent bundle
 //! carries them after its legacy ones.
 //!
-//! A PQ output is not a script: it is a value, a `(format, scheme)` header that selects
-//! a signature parameter set, and a 32-byte commitment to the script that may spend it.
-//! PQ outputs live in the same UTXO set as legacy outputs. PQ output `j` of transaction
+//! A PQ output is not a script: it is a value, a `(format, scheme)` pair, and a 32-byte
+//! commitment to the script that may spend it. The pair selects a signature parameter set
+//! when the consensus rules define it at the block's height; see [`PqLock`]. PQ outputs
+//! live in the same UTXO set as legacy outputs. PQ output `j` of transaction
 //! `T` has the outpoint `(T, n + j)`, where `n` is the number of legacy transparent
 //! outputs of `T`, and the coin records which kind it is so that a legacy input can only
 //! spend a legacy coin and a PQ input only a PQ coin.
@@ -32,8 +33,10 @@ pub const PQ_LOOKUP_KEY_BYTES: usize = 1 + 1 + PQ_COMMITMENT_BYTES;
 /// A defined `(format, scheme)` pair of a PQ output.
 ///
 /// Each variant matches a parameter set of `zcash_transparent::pq::ParameterSet`, and a
-/// test checks that the two lists stay the same. A pair that no
-/// variant names does not decode.
+/// test checks that the two lists stay the same. A pair that no variant names still
+/// decodes: [`PqLock`] keeps the raw bytes, and the consensus rule
+/// `zcash_primitives::transaction::v7::pq_parameters_at` rejects the pair at the block
+/// height.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(
     any(test, feature = "proptest-impl"),
@@ -45,8 +48,17 @@ pub enum PqParameters {
 }
 
 impl PqParameters {
-    /// Returns the parameter set that `(format, scheme)` selects, or `None` if the pair
-    /// is not defined.
+    /// Returns the parameter set that `(format, scheme)` selects, or `None` if no rules
+    /// this node knows define the pair at any height.
+    ///
+    /// This ignores activation heights, so it is not the consensus rule; that is
+    /// `zcash_primitives::transaction::v7::pq_parameters_at`, and a test checks that both
+    /// define the same pairs.
+    ///
+    /// The database stores each PQ coin's pair as its two raw bytes and reads them back
+    /// without this lookup. A new pair therefore needs no new database format version:
+    /// an older node reads a coin with the pair and its consensus rule refuses a spend of
+    /// it.
     pub fn from_header(format: u8, scheme: u8) -> Option<Self> {
         match (format, scheme) {
             (FORMAT_0, 1) => Some(Self::Bonsai),
@@ -87,39 +99,64 @@ impl From<PqParameters> for zcash_transparent::pq::ParameterSet {
     }
 }
 
-/// What a PQ coin is locked to: a parameter set and a commitment to its spending script.
+/// What a PQ coin is locked to: a `(format, scheme)` pair and a commitment to its
+/// spending script.
+///
+/// The lock holds the pair as the two bytes its output encodes, whether or not any rules
+/// define it. Every pair is well-framed, so a transaction with any pair decodes and
+/// re-encodes to the same bytes and keeps its identifier. Whether the pair is valid
+/// depends on the network and the height of the block:
+/// `zcash_primitives::transaction::v7::pq_parameters_at` decides, and the transaction
+/// verifier applies it to every PQ output and every spent PQ coin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(
     any(test, feature = "proptest-impl"),
     derive(Arbitrary, serde::Serialize)
 )]
 pub struct PqLock {
-    /// The parameter set the output's header selects.
-    pub parameters: PqParameters,
+    /// The output's format byte.
+    pub format: u8,
+    /// The output's scheme byte, within its format.
+    pub scheme: u8,
     /// The commitment to the script that may spend the output.
     #[cfg_attr(any(test, feature = "proptest-impl"), serde(with = "hex"))]
     pub commitment: [u8; PQ_COMMITMENT_BYTES],
 }
 
 impl PqLock {
+    /// Returns the lock with the pair that `parameters` selects.
+    pub fn new(parameters: PqParameters, commitment: [u8; PQ_COMMITMENT_BYTES]) -> Self {
+        Self {
+            format: parameters.format(),
+            scheme: parameters.scheme(),
+            commitment,
+        }
+    }
+
+    /// Returns the parameter set that the lock's pair selects, or `None` if no rules this
+    /// node knows define the pair at any height. See [`PqParameters::from_header`].
+    pub fn parameters(&self) -> Option<PqParameters> {
+        PqParameters::from_header(self.format, self.scheme)
+    }
+
     /// Returns the key that wallets and the node's PQ index look this lock up by: its
     /// format, its scheme, then its commitment, in PQ output order.
     pub fn lookup_key(&self) -> [u8; PQ_LOOKUP_KEY_BYTES] {
         let mut key = [0; PQ_LOOKUP_KEY_BYTES];
-        key[0] = self.parameters.format();
-        key[1] = self.parameters.scheme();
+        key[0] = self.format;
+        key[1] = self.scheme;
         key[2..].copy_from_slice(&self.commitment);
         key
     }
 
-    /// Returns the lock that `key` names, or `None` if its format and scheme pair is not
-    /// defined.
-    pub fn from_lookup_key(key: &[u8; PQ_LOOKUP_KEY_BYTES]) -> Option<Self> {
+    /// Returns the lock that `key` names, whatever its pair.
+    pub fn from_lookup_key(key: &[u8; PQ_LOOKUP_KEY_BYTES]) -> Self {
         let [format, scheme, commitment @ ..] = key;
-        Some(Self {
-            parameters: PqParameters::from_header(*format, *scheme)?,
+        Self {
+            format: *format,
+            scheme: *scheme,
             commitment: *commitment,
-        })
+        }
     }
 }
 
@@ -180,10 +217,7 @@ mod tests {
         // 3 * (100 * (42 + 148) / 1000) = 57 zatoshis.
         let output = |value: u64| PqOutput {
             value: value.try_into().expect("valid"),
-            lock: PqLock {
-                parameters: PqParameters::Bonsai,
-                commitment: [0; PQ_COMMITMENT_BYTES],
-            },
+            lock: PqLock::new(PqParameters::Bonsai, [0; PQ_COMMITMENT_BYTES]),
         };
         assert!(output(56).is_dust());
         assert!(!output(57).is_dust());
@@ -204,6 +238,21 @@ mod tests {
             assert_eq!(PqParameters::from(library), parameters);
         }
     }
+
+    #[test]
+    fn every_pair_selects_the_parameters_that_common_defines() {
+        use zcash_primitives::transaction::v7::pq_parameters;
+        use zcash_transparent::pq::ParameterSet;
+        for format in 0..=u8::MAX {
+            for scheme in 0..=u8::MAX {
+                assert_eq!(
+                    PqParameters::from_header(format, scheme).map(ParameterSet::from),
+                    pq_parameters(format, scheme),
+                    "{format} {scheme}"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -212,24 +261,25 @@ mod lookup_key_tests {
 
     #[test]
     fn lookup_keys_are_the_header_then_the_commitment() {
-        let lock = PqLock {
-            parameters: PqParameters::Bonsai,
-            commitment: [7; PQ_COMMITMENT_BYTES],
-        };
+        let lock = PqLock::new(PqParameters::Bonsai, [7; PQ_COMMITMENT_BYTES]);
         let key = lock.lookup_key();
 
         assert_eq!(key[..2], [0, 1]);
         assert_eq!(key[2..], [7; PQ_COMMITMENT_BYTES]);
-        assert_eq!(PqLock::from_lookup_key(&key), Some(lock));
+        assert_eq!(PqLock::from_lookup_key(&key), lock);
     }
 
     #[test]
-    fn lookup_keys_with_an_undefined_header_name_no_lock() {
+    fn lookup_keys_keep_an_undefined_pair() {
         for (format, scheme) in [(0, 0), (0, 2), (1, 1), (0xff, 0xff)] {
             let mut key = [0; PQ_LOOKUP_KEY_BYTES];
             key[0] = format;
             key[1] = scheme;
-            assert_eq!(PqLock::from_lookup_key(&key), None, "{format} {scheme}");
+            key[2..].copy_from_slice(&[7; PQ_COMMITMENT_BYTES]);
+            let lock = PqLock::from_lookup_key(&key);
+            assert_eq!((lock.format, lock.scheme), (format, scheme));
+            assert_eq!(lock.parameters(), None, "{format} {scheme}");
+            assert_eq!(lock.lookup_key(), key, "{format} {scheme}");
         }
     }
 }

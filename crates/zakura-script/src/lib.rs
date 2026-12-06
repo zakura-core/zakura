@@ -185,12 +185,16 @@ impl PqVerification {
                 ))
             })
             .collect::<Result<_, Error>>()?;
+        // Each coin keeps its raw pair. Common refuses a spend of a coin whose pair no
+        // rules define, and the transaction verifier checks every coin's pair at the
+        // block height before this.
         let pq_previous_outputs: Vec<_> = pq_previous_outputs
             .iter()
             .map(|output| {
-                Ok(zcash_primitives::transaction::v7::PqTxOut::new(
+                Ok(zcash_primitives::transaction::v7::PqTxOut::from_parts(
                     zatoshis(output.value)?,
-                    output.lock.parameters.into(),
+                    output.lock.format,
+                    output.lock.scheme,
                     output.lock.commitment,
                 ))
             })
@@ -469,15 +473,31 @@ impl<T: Deref<Target = zakura_chain::transaction::Transaction>> CachedFfiTransac
 /// that counter stops and would report almost none of the checks the script performs. The
 /// count is the checking opcodes in the script or what the input's byte budget pays for,
 /// whichever is fewer. This is accounting only: the input is still verified separately,
-/// and an input that does not reveal its committed script counts as nothing here and
-/// fails verification.
+/// and an input that does not reveal its committed script, or that spends a coin whose
+/// pair no rules define, counts as nothing here and fails verification.
 pub fn pq_input_sigop_count(input: &transparent::PqInput, output: &transparent::PqOutput) -> u32 {
-    zcash_transparent::pq::output::PqOutput::new(
-        output.lock.parameters.into(),
-        output.lock.commitment,
+    pq_spend_rules(output)
+        .and_then(|rules| {
+            rules
+                .authenticate_spend(input.unlock_script.as_raw_bytes())
+                .ok()
+        })
+        .map_or(0, |spend| spend.sig_op_count())
+}
+
+/// Returns the spend rules of a PQ coin, or `None` if no rules define its `(format,
+/// scheme)` pair at any height, in which case no spend of it is valid.
+///
+/// Common's table of pairs decides, so this node and Common's verifier agree on which
+/// coins have spend rules.
+pub(crate) fn pq_spend_rules(
+    output: &transparent::PqOutput,
+) -> Option<zcash_transparent::pq::output::PqOutput> {
+    zcash_primitives::transaction::v7::pq_parameters(output.lock.format, output.lock.scheme).map(
+        |parameters| {
+            zcash_transparent::pq::output::PqOutput::new(parameters, output.lock.commitment)
+        },
     )
-    .authenticate_spend(input.unlock_script.as_raw_bytes())
-    .map_or(0, |spend| spend.sig_op_count())
 }
 
 /// Trait for counting the number of transparent signature operations in the transparent inputs and

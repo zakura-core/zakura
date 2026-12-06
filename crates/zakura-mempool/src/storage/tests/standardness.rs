@@ -66,6 +66,11 @@ fn mempool_reject_non_standard() -> Result<()> {
         insert_err,
         MempoolError::NonStandardTransaction(NonStandardTransactionError::IsDust)
     );
+    // RPC callers see only this text, so it has to name the reason.
+    assert_eq!(
+        insert_err.to_string(),
+        "transaction is non-standard: transaction is dust"
+    );
 
     Ok(())
 }

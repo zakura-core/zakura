@@ -10,10 +10,7 @@ use crate::{
 
 /// An unspent `transparent::Output`, with accompanying metadata.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(
-    any(test, feature = "proptest-impl"),
-    derive(proptest_derive::Arbitrary, serde::Serialize)
-)]
+#[cfg_attr(any(test, feature = "proptest-impl"), derive(serde::Serialize))]
 pub struct Utxo {
     /// The output itself.
     pub output: transparent::Output,
@@ -35,7 +32,6 @@ pub struct Utxo {
     /// The lock is boxed so that legacy coins, the common case, keep `Utxo` small.
     #[cfg_attr(
         any(test, feature = "proptest-impl"),
-        proptest(value = "None"),
         serde(skip_serializing_if = "Option::is_none")
     )]
     pub pq_lock: Option<Box<transparent::PqLock>>,

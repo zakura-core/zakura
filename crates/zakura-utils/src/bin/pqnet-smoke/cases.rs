@@ -33,7 +33,7 @@ const OP_NUMEQUAL: u8 = 0x9c;
 /// `OP_DROP`, which a padded body uses to discard filler arguments.
 const OP_DROP: u8 = 0x75;
 /// The outsider key's seed offset from the case's `--seed`. A case's own keys take the
-/// next 16 seeds at most, so the outsider never holds one of them.
+/// next 21 seeds at most, so the outsider never holds one of them.
 const OUTSIDER_SEED_OFFSET: u64 = 1_000_000;
 /// A pushed signature: its 7,813 bytes with the hash type byte, and a 3-byte prefix.
 const SIGNATURE_PUSH_BYTES: usize = MAX_ARGUMENT_BYTES + 3;
@@ -214,6 +214,12 @@ const CASES: &[Case] = &[
         "multi-16of16-valid",
         Lock::Multi { k: 16, n: 16 },
         Spend::Signed { signers: &SLOTS_16 },
+    ),
+    // More keys than the 20 checks an input may run, but only signatures are charged.
+    case(
+        "multi-2of21-valid",
+        Lock::Multi { k: 2, n: 21 },
+        Spend::Signed { signers: &[1, 2] },
     ),
     case(
         "input-script-standard-max",
@@ -772,7 +778,7 @@ fn set_unlocks(tx: &mut Transaction, unlocks: Vec<Vec<u8>>) {
     }
 }
 
-/// The JSON a harness gets for one transaction: its bytes, ID and sizes.
+/// The JSON a harness gets for one transaction: its bytes, ID, sizes and PQ output values.
 fn describe(label: &str, tx: &Transaction) -> Result<Value> {
     let bytes = tx.zcash_serialize_to_vec()?;
     let input_script_bytes: Vec<usize> = tx
@@ -780,12 +786,18 @@ fn describe(label: &str, tx: &Transaction) -> Result<Value> {
         .iter()
         .map(|input| input.unlock_script.as_raw_bytes().len())
         .collect();
+    let output_values: Vec<i64> = tx
+        .pq_outputs()
+        .iter()
+        .map(|output| i64::from(output.value))
+        .collect();
     Ok(json!({
         "label": label,
         "txid": tx.hash().to_string(),
         "raw": hex::encode(&bytes),
         "bytes": bytes.len(),
         "pq_input_script_bytes": input_script_bytes,
+        "pq_output_values": output_values,
         "conventional_fee": conventional_fee(tx),
     }))
 }

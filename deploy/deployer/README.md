@@ -456,7 +456,9 @@ for new hosts.
 - Network sysctls from `deploy/sysctl/60-zakura-network.conf` at
   `/etc/sysctl.d/60-zakura-network.conf`, loaded on every deploy. They raise
   the UDP socket buffer caps so the 7 MiB buffers that zakurad's QUIC socket
-  requests are not clamped. zakurad picks them up at its next restart. The
+  requests are not clamped. They also raise the control-message buffer and
+  the ingress backlog for block bursts, and keep
+  `fq_codel` as the default qdisc. zakurad picks them up at its next restart. The
   release-state publisher skips this step.
 
 The deterministic `log_file` is the single source of truth shared by the running

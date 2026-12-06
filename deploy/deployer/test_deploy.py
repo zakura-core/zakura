@@ -349,18 +349,31 @@ class NodeBuilder:
 
 
 class NetworkSysctlTests(NodeBuilder, unittest.TestCase):
-    def test_sysctl_file_raises_udp_socket_buffers(self):
+    def sysctl_settings(self):
         settings = {}
         for line in deploy.NETWORK_SYSCTL_CONF.read_text().splitlines():
             if line.strip() and not line.startswith("#"):
                 key, value = (part.strip() for part in line.split("=", 1))
-                settings[key] = int(value)
+                settings[key] = value
+        return settings
+
+    def test_sysctl_file_raises_udp_socket_buffers(self):
+        settings = self.sysctl_settings()
         # netwatch requests 7 MiB buffers for the QUIC socket; the caps must admit them.
         for key in ("rmem_max", "wmem_max"):
-            self.assertGreaterEqual(settings[f"net.core.{key}"], 7 << 20)
+            self.assertGreaterEqual(int(settings[f"net.core.{key}"]), 7 << 20)
         self.assertNotIn("net.core.rmem_default", settings)
         self.assertNotIn("net.core.wmem_default", settings)
-        self.assertEqual(settings["net.ipv4.tcp_slow_start_after_idle"], 0)
+        self.assertEqual(int(settings["net.ipv4.tcp_slow_start_after_idle"]), 0)
+
+    def test_sysctl_file_sizes_udp_bursts(self):
+        settings = self.sysctl_settings()
+        self.assertGreaterEqual(int(settings["net.core.optmem_max"]), 4 << 20)
+        self.assertGreaterEqual(int(settings["net.core.netdev_max_backlog"]), 250_000)
+        # The kernel sizes udp_mem from RAM; a fixed value would lower it.
+        self.assertNotIn("net.ipv4.udp_mem", settings)
+        # fq's 100-packet per-flow limit drops QUIC bursts.
+        self.assertEqual(settings["net.core.default_qdisc"], "fq_codel")
 
     def test_deploy_installs_sysctls_before_the_node(self):
         node = self.node(manage_config=False)

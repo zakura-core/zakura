@@ -29,16 +29,6 @@ use zcash_script::{
     Opcode,
 };
 
-/// Whether v7 post-quantum (PQ) inputs and outputs are active at this height.
-///
-/// This reads the network's configuration and the block height being validated, never the
-/// transaction's own bytes. Only Regtest can configure an activation height.
-pub fn pq_active(network: &Network, height: Height) -> bool {
-    network
-        .pq_activation_height()
-        .is_some_and(|activation| height >= activation)
-}
-
 /// Errors from transaction preparation and script verification.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 #[non_exhaustive]

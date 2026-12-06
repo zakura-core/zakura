@@ -539,13 +539,9 @@ fn a_cancelled_fetch_drops_its_body_but_its_deadline_still_runs() {
     }
 }
 
-/// A stall parks the session, not its connection. The first stall, a
-/// request left unanswered past one more deadline or a writer its peer
-/// stopped reading, ends the session, and the peer's next sessions are
-/// refused until the park ends. The session the park lets in then closes
-/// its connection on its own stall. Neither is a charge.
+/// Repeated stalls park the relay session for longer.
 #[test]
-fn a_stall_parks_the_session_and_a_repeat_closes_the_connection() {
+fn a_stall_parks_the_session_and_a_repeat_doubles_the_cooldown() {
     let mut bench = Bench::new();
     let stalled = bench.join(1);
     bench.stopped_reading(stalled);
@@ -560,8 +556,77 @@ fn a_stall_parks_the_session_and_a_repeat_closes_the_connection() {
     bench.have(readmitted, &[id]);
     assert!(bench.reserved(id), "uncharged, it is asked");
     bench.stopped_reading(readmitted);
-    let closed = (readmitted, CloseReason::StoppedReading);
-    assert_eq!(bench.closes(), vec![closed], "its stall closes");
+    assert_eq!(bench.parks(), vec![readmitted]);
+    assert!(bench.closes().is_empty());
+    bench.tick(PARK_COOLDOWN);
+    let refused = bench.connect(1, false);
+    assert_eq!(bench.parks(), vec![refused], "the second park lasts longer");
+    bench.tick(PARK_COOLDOWN);
+    bench.connect(1, false);
+    assert!(bench.parks().is_empty());
+}
+
+/// The park history belongs to the peer, not to the session its park let
+/// in: a session that ends without a stall does not reset it, so the next
+/// stall within a cooldown of the park's end still doubles the park. Once a
+/// cooldown passes after a park ends, the next stall parks for one cooldown.
+#[test]
+fn a_session_that_ends_without_a_stall_keeps_the_peers_park_history() {
+    let mut bench = Bench::new();
+    let stalled = bench.join(1);
+    bench.stopped_reading(stalled);
+    assert_eq!(bench.parks(), vec![stalled], "the first stall parks");
+    bench.tick(PARK_COOLDOWN);
+    let readmitted = bench.join(1);
+    bench.end(readmitted);
+    assert!(bench.parks().is_empty(), "an ended session is no stall");
+
+    let next = bench.join(1);
+    bench.stopped_reading(next);
+    assert_eq!(bench.parks(), vec![next]);
+    bench.tick(PARK_COOLDOWN);
+    let refused = bench.connect(1, false);
+    assert_eq!(
+        bench.parks(),
+        vec![refused],
+        "the repeat stall doubled the park"
+    );
+    bench.tick(PARK_COOLDOWN);
+    let calm = bench.join(1);
+    assert!(bench.parks().is_empty(), "the doubled park ended");
+    bench.end(calm);
+
+    // A cooldown passes after the park ended, so the history is gone.
+    bench.tick(PARK_COOLDOWN);
+    let fresh = bench.join(1);
+    bench.stopped_reading(fresh);
+    assert_eq!(bench.parks(), vec![fresh]);
+    bench.tick(PARK_COOLDOWN);
+    bench.connect(1, false);
+    assert!(
+        bench.parks().is_empty(),
+        "the stall after a calm cooldown parks once"
+    );
+}
+
+/// Two sessions of one peer that stall while its park runs leave the park as
+/// it is: the second stall neither shortens nor doubles it.
+#[test]
+fn a_stall_while_the_park_runs_keeps_the_park() {
+    let mut bench = Bench::new();
+    let first = bench.join(1);
+    let second = bench.join(1);
+    bench.stopped_reading(first);
+    assert_eq!(bench.parks(), vec![first]);
+    bench.tick(PARK_COOLDOWN / 2);
+    bench.stopped_reading(second);
+    assert_eq!(bench.parks(), vec![second]);
+    bench.tick(PARK_COOLDOWN / 2);
+    bench.connect(1, false);
+    assert!(
+        bench.parks().is_empty(),
+        "the first park still ends on time"
+    );
 }
 
 /// Honest ids get fetched despite hostile announcers: with `K` announcers

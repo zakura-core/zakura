@@ -55,7 +55,7 @@ const REACHED: &str = "reserve; ask; submit; release; fetch failed; advert; have
     answer not found; close Violation(HelloTwice); close Violation(BadHello);
     close Violation(NoHelloFirst); close Violation(Unrequested); close Violation(WrongSize);
     close Violation(WrongId); close Violation(Undecodable); close Violation(RequestedTwice);
-    close Ban; close RepeatedCooldown; close Unresponsive; close StoppedReading; park;
+    close Ban; close RepeatedCooldown; park;
     park refused;
     answer grant; answer cancelled grant; answer Pooled; answer Pending; answer Rejected;
     answer NoRoom; answer Inactive; answer Stopped; verdict Admitted;

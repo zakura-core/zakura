@@ -140,13 +140,13 @@ fn a_full_kind_leaves_other_kinds_and_connections_free() {
     assert_eq!(node.owners().counts(), OwnerCounts::default());
 }
 
-/// A connection gates only the kinds it negotiated, and its receive window is
-/// the handshake share plus each of those kinds' receive shares.
+/// A connection gates only its negotiated kinds. Its receive window reserves
+/// the handshake share while one stream uses its full allowance.
 #[test]
-fn a_connection_window_sums_its_negotiated_kinds() {
+fn a_connection_window_reserves_credit_beside_one_full_stream() {
     let node = node();
     let headers_only = node.connection(HEADERS.capability);
-    assert_eq!(headers_only.receive_window(), 100 + 20);
+    assert_eq!(headers_only.receive_window(), 100 + 30);
     assert!(headers_only
         .stream(BLOCKS.kind, headers_only.owner())
         .is_none());
@@ -213,6 +213,7 @@ fn the_envelope_sums_the_shares_of_every_connection() {
     let envelope = ResourceEnvelope::new(TransportLimits {
         max_open_streams: 1024,
         control_receive_bytes: 32 * MIB,
+        admitted_receive_bytes: 32 * MIB + 64 * MIB,
         connection_shares: ReactorBudget {
             receive: 48 * MIB,
             output: 96 * MIB,
@@ -228,7 +229,7 @@ fn the_envelope_sums_the_shares_of_every_connection() {
     assert_eq!(envelope.request_executions, 256 * 1024);
     assert_eq!(
         envelope.transport_credit_bytes,
-        u128::from(256 * (32 + 48 + 16) * MIB + 32 * (32 + 16) * MIB)
+        u128::from(256 * (32 + 64 + 16) * MIB + 32 * (32 + 16) * MIB)
     );
     assert_eq!(
         envelope.transport_memory_bytes(),

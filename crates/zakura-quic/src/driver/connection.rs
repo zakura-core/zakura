@@ -2170,6 +2170,27 @@ mod tests {
         assert_eq!(pair.taken(low), 0);
     }
 
+    /// Writers of equal priority share the gated send window: while a bulk
+    /// write keeps it full, another write at that priority still makes
+    /// progress, where a lower priority makes none (above).
+    #[tokio::test]
+    async fn writers_of_equal_priority_share_the_send_window() {
+        let mut pair = GatedPair::connected(16 * 1024, 2);
+        let (bulk, other) = (pair.streams[0], pair.streams[1]);
+        pair.write(bulk);
+        pair.write(other);
+        let before = (pair.taken(bulk), pair.taken(other));
+        for _ in 0..4 {
+            pair.ack_and_resume();
+        }
+        assert!(pair.taken(bulk) > before.0);
+        assert!(
+            pair.taken(bulk) < u64::try_from(GATED_WRITE).unwrap(),
+            "bulk still fills the window"
+        );
+        assert!(pair.taken(other) > before.1);
+    }
+
     /// ADM-13: closing stops every receive half that may buffer data, the
     /// streams the application never accepted included, and resets every
     /// send half that may hold unacknowledged data.

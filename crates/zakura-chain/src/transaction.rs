@@ -722,10 +722,15 @@ impl Transaction {
         // transparent input sequence number that is not `u32::MAX`.
         //
         // https://developer.bitcoin.org/devguide/transactions.html#non-standard-transactions
+        //
+        // The inputs of a v7 post-quantum (PQ) transparent bundle carry sequence numbers too,
+        // and any one of them that is not `u32::MAX` turns the lock time on, as a legacy
+        // input's does.
         let has_sequence_number_enabling_lock_time = self
             .inputs()
             .iter()
             .map(transparent::Input::sequence)
+            .chain(self.pq_inputs().iter().map(|input| input.sequence))
             .any(|sequence_number| sequence_number != u32::MAX);
 
         if has_sequence_number_enabling_lock_time {
@@ -748,7 +753,9 @@ impl Transaction {
             | Transaction::V3 { lock_time, .. }
             | Transaction::V4 { lock_time, .. }
             | Transaction::V5 { lock_time, .. } => *lock_time,
-            Transaction::V7 { inputs, .. } if inputs.is_empty() => LockTime::unlocked(),
+            Transaction::V7 {
+                inputs, v7_fields, ..
+            } if inputs.is_empty() && v7_fields.pq_inputs.is_empty() => LockTime::unlocked(),
             Transaction::V6 { lock_time, .. } | Transaction::V7 { lock_time, .. } => *lock_time,
         };
         let mut lock_time_bytes = Vec::new();
@@ -764,7 +771,7 @@ impl Transaction {
 
     /// Returns `true` if this transaction's `lock_time` is a [`LockTime::Time`].
     /// Returns `false` if it is a [`LockTime::Height`] (locked or unlocked), is unlocked,
-    /// or if the transparent input sequence numbers have disabled lock times.
+    /// or if the input sequence numbers (legacy and PQ) have disabled lock times.
     pub fn lock_time_is_time(&self) -> bool {
         if let Some(lock_time) = self.lock_time() {
             return lock_time.is_time();
@@ -835,11 +842,59 @@ impl Transaction {
         }
     }
 
-    /// Access the [`transparent::OutPoint`]s spent by this transaction's [`transparent::Input`]s.
+    /// Access the [`transparent::OutPoint`]s spent by this transaction: those of its
+    /// legacy [`transparent::Input`]s, then those of its post-quantum (PQ) inputs. Both
+    /// kinds of coin share one UTXO set.
     pub fn spent_outpoints(&self) -> impl Iterator<Item = transparent::OutPoint> + '_ {
         self.inputs()
             .iter()
             .filter_map(transparent::Input::outpoint)
+            .chain(self.pq_inputs().iter().map(|input| input.outpoint))
+    }
+
+    /// Access the post-quantum (PQ) inputs of a v7 transaction's transparent bundle, or
+    /// nothing for other transactions.
+    pub fn pq_inputs(&self) -> &[transparent::PqInput] {
+        self.v7_fields()
+            .map_or(&[], |fields| fields.pq_inputs.as_slice())
+    }
+
+    /// Access the post-quantum (PQ) outputs of a v7 transaction's transparent bundle, or
+    /// nothing for other transactions.
+    ///
+    /// PQ output `j` has the output index `self.outputs().len() + j`.
+    pub fn pq_outputs(&self) -> &[transparent::PqOutput] {
+        self.v7_fields()
+            .map_or(&[], |fields| fields.pq_outputs.as_slice())
+    }
+
+    /// Returns the digest that the signature on the PQ input at `input_index` of a v7
+    /// transaction signs, or `None` if the transaction is not v7, has no such input,
+    /// `hash_type` is not `SIGHASH_ALL`, or the spent outputs do not match the inputs.
+    ///
+    /// `previous_outputs` are the outputs the legacy inputs spend, in input order, and
+    /// `previous_pq_outputs` the PQ coins the PQ inputs spend, in PQ input order.
+    pub fn v7_pq_input_sighash(
+        &self,
+        previous_outputs: &[transparent::Output],
+        previous_pq_outputs: &[transparent::PqOutput],
+        hash_type: HashType,
+        input_index: usize,
+    ) -> Option<SigHash> {
+        if hash_type != HashType::ALL
+            || input_index >= self.pq_inputs().len()
+            || previous_outputs.len() != self.inputs().len()
+            || previous_pq_outputs.len() != self.pq_inputs().len()
+        {
+            return None;
+        }
+        crate::primitives::zcash_primitives::PrecomputedTxData::new(
+            self,
+            self.network_upgrade()?,
+            previous_outputs.to_vec().into(),
+        )
+        .ok()?
+        .pq_signature_hash(input_index, previous_pq_outputs)
     }
 
     /// Access the transparent outputs of this transaction, regardless of version.

@@ -123,6 +123,8 @@ fn v7_coinbase(fields: &CoinbaseFields) -> Transaction {
                 )
                 .expect("the coinbase fields are in range"),
             ),
+            pq_inputs: Vec::new(),
+            pq_outputs: Vec::new(),
         }),
     }
 }
@@ -443,6 +445,8 @@ fn mixed_block(network: &Network, coinbase_fee_delta: i64) -> Block {
                 ..ValueDeltas::default()
             },
             coinbase: None,
+            pq_inputs: Vec::new(),
+            pq_outputs: Vec::new(),
         }),
     };
 

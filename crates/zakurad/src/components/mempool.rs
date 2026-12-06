@@ -387,7 +387,8 @@ fn peer_action(error: &TransactionError) -> PeerAction {
         // transaction commits to its branch ID, which must match this node's, so these
         // do not depend on the peer's upgrade; the spent outputs that the transparent
         // delta is checked against are fixed by their outpoints.
-        V7BundleNotActive(_)
+        V7PqNotActive
+        | V7BundleNotActive(_)
         | V7DeltaWithoutBundle(_)
         | V7UnbalancedValuePoolDeltas
         | V7FeeAddsValue

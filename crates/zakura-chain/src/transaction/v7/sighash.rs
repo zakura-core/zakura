@@ -1,8 +1,8 @@
 //! The sighash variant 0 signature digest of [ZIP 248].
 //!
 //! Every v7 signature commits to the transaction identifier, to the amounts and script
-//! public keys of all spent transparent outputs, to the bundle that contains it, and to
-//! its position in that bundle. The shared prefix is hashed once per transaction, and
+//! public keys of all spent legacy transparent outputs, to the bundle that contains it,
+//! and to its position in that bundle. The shared prefix is hashed once per transaction, and
 //! each signature continues a copy of that hash state.
 //!
 //! [ZIP 248]: https://zips.z.cash/zip-0248
@@ -27,7 +27,6 @@ use super::{
 
 /// `signature_digest` personalization.
 const SIGHASH_V7_PERSONALIZATION: &[u8; 16] = b"ZcashSigHash_v7_";
-
 /// A v7 bundle whose signatures are Sapling or Orchard-protocol signatures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShieldedBundle {

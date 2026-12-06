@@ -7,7 +7,7 @@ use thiserror::Error;
 use crate::{
     amount::{Amount, NonNegative},
     block::{self, Height},
-    parameters::NetworkUpgrade,
+    parameters::{constants::magics, NetworkUpgrade},
     transparent,
 };
 
@@ -294,6 +294,39 @@ impl Network {
         *self != Network::Mainnet
     }
 
+    /// Refuses this network if this build enables the `nu8-private` feature and the network
+    /// uses a public network's magic.
+    ///
+    /// A `nu8-private` build accepts a draft NU8 consensus branch ID and advertises the NU8
+    /// protocol version on every network. It may run on Regtest, or on a configured Testnet
+    /// with its own network magic. Mainnet, and any Testnet that keeps the public Testnet's
+    /// magic, would connect it to public peers, so `zakurad start` refuses them.
+    pub fn check_nu8_private_build(&self) -> Result<(), PrivateNu8BuildOnPublicNetwork> {
+        self.check_nu8_private(cfg!(feature = "nu8-private"))
+    }
+
+    /// [`Self::check_nu8_private_build`] for a build that enables the `nu8-private` feature
+    /// exactly when `nu8_private` is true.
+    fn check_nu8_private(&self, nu8_private: bool) -> Result<(), PrivateNu8BuildOnPublicNetwork> {
+        if !nu8_private {
+            return Ok(());
+        }
+        // Peers recognize each other by the network magic. A configured Testnet cannot use
+        // Mainnet's magic, but it can keep public Testnet's.
+        let magic = self.magic();
+        let public = if magic == magics::MAINNET {
+            Some(NetworkKind::Mainnet)
+        } else if magic == magics::TESTNET {
+            Some(NetworkKind::Testnet)
+        } else {
+            None
+        };
+        match public {
+            Some(network) => Err(PrivateNu8BuildOnPublicNetwork { network }),
+            None => Ok(()),
+        }
+    }
+
     /// Returns the Sapling activation height for this network.
     // TODO: Return an `Option` here now that network upgrade activation heights are configurable on Regtest and custom Testnets
     #[cfg(test)]
@@ -409,6 +442,19 @@ impl FromStr for Network {
 #[derive(Clone, Debug, Error)]
 #[error("Invalid network: {0}")]
 pub struct InvalidNetworkError(String);
+
+/// A build that enables the `nu8-private` feature refuses to run on a network that uses a
+/// public network's magic, see [`Network::check_nu8_private_build`].
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+#[error(
+    "this build enables the `nu8-private` feature, which accepts a draft NU8 consensus \
+     branch ID, so it refuses to run with the network magic of public {network}: run it on \
+     Regtest, or on a configured Testnet with its own network magic"
+)]
+pub struct PrivateNu8BuildOnPublicNetwork {
+    /// The public network whose magic the configured network uses.
+    pub network: NetworkKind,
+}
 
 impl zcash_protocol::consensus::Parameters for Network {
     fn network_type(&self) -> zcash_protocol::consensus::NetworkType {

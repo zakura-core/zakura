@@ -4236,8 +4236,8 @@ fn pq_spend_failures_an_honest_peer_can_cause_never_ban() {
     use crate::components::mempool::{failure_bans, failure_cools_down};
 
     // Relay policy refuses a consensus-valid PQ spend: an input over the standard size or
-    // over 15 signature checks, or a transaction over the standard sigop total. A PQ input
-    // that spends an unmined PQ coin is not found.
+    // a transaction over the standard sigop total. A PQ input that spends an unmined
+    // PQ coin is not found.
     for error in [
         NonStandardInputs,
         NonStandardSigops { sigops: 4_001 },

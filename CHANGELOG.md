@@ -11,6 +11,16 @@ independently.
 
 ## [Unreleased]
 
+## [1.9.1] - 2026-12-07
+
+### Added
+
+- Added the `[mempool] reject_shielded_pools` setting and the `zakurad start --reject-shielded-pool` flag. They take `sapling`, `orchard` or `ironwood`, and the node then doesn't accept, relay or mine transactions with a bundle in a listed pool. It still accepts blocks that contain them. With `ironwood` listed, coinbases the node builds pay the miner address's transparent receiver ([#2876](https://github.com/zakura-core/zakura/pull/2876)).
+
+### Changed
+
+- Mainnet support ends after block 3,678,627, projected for December 14 at 11 PM Pacific. Actual timing depends on block production.
+
 ## [1.9.0] - 2026-11-26
 
 ### Added

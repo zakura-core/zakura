@@ -3026,7 +3026,7 @@ dependencies = [
 
 [[package]]
 name = "zakura"
-version = "1.9.0"
+version = "1.9.1"
 dependencies = [
  "base64",
  "bytes",
@@ -3369,7 +3369,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-mempool"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "eyre",
@@ -3653,7 +3653,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-rpc"
-version = "19.0.0"
+version = "19.0.1"
 dependencies = [
  "anyhow",
  "async-trait",

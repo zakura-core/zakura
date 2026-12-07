@@ -86,8 +86,20 @@ same endpoints again and rescan from a birthday after the new seed height.
 ## Faucet
 
 `./nu8fork.py fund <address> [--value <zats>]` pays a Testnet PQ address
-(`utest…` PQ encoding) or a transparent address from mature coinbase, through
+(`tutest1…`) or a transparent address from mature coinbase, through
 `pqnet-smoke --to`. The next block mines it.
+
+The `nu8-fork-faucet` unit serves the same payment on the web at
+`https://<host>/v1/faucet`, and the Networks page has a form for it. Set
+`[public] faucet` to that URL so the manifest names it. It pays a fixed
+`[faucet] value` per request, one per client IP (an IPv6 /64) and per address
+each `cooldown_minutes`, and at most `per_hour` in total, one at a time. It
+pays from the fork's own anyone-can-spend coinbase, so a reset needs no
+refill: every generation's miner funds it from its first block.
+
+```sh
+curl -s https://<host>/v1/faucet -d '{"address": "tm…"}'
+```
 
 ## Block pace
 

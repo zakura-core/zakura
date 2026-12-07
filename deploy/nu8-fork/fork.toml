@@ -61,4 +61,17 @@ host = ""
 grpc = ""
 rpc = ""
 explorer = ""
+# The web faucet's public URL, https://<host>/v1/faucet. Leave empty to hide it.
 faucet = ""
+
+[faucet]
+# `nu8fork.py faucet` listens here, and Caddy passes /v1/faucet to it. It pays from the
+# fork's own anyone-can-spend coinbase, so every generation starts funded.
+listen = "127.0.0.1:9180"
+# Zatoshis per payment. One coinbase output is about 26,000,000 and pays one request.
+value = 20_000_000
+# Each client IP (an IPv6 /64) and each address gets one payment per cooldown.
+cooldown_minutes = 10
+# All callers together. The chain matures 144 coinbase outputs an hour, so this stays
+# below that, and payments don't have to mine early to find a mature output.
+per_hour = 60

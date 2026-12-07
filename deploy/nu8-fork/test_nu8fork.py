@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import faucet  # noqa: E402
 import nu8fork  # noqa: E402
 
 CONFIG = nu8fork.load_config(Path(__file__).resolve().parent / "fork.toml")
@@ -70,6 +71,51 @@ class RenderTest(unittest.TestCase):
         self.assertIn("reverse_proxy h2c://127.0.0.1:9067", site)
         self.assertIn("root * /var/www/nu8-fork", site)
         self.assertIn("Access-Control-Allow-Origin *", site)
+        self.assertIn("handle /v1/faucet {\n\t\treverse_proxy 127.0.0.1:9180", site)
+        self.assertIn("nu8fork.py --config /etc/nu8-fork/fork.toml faucet",
+                      nu8fork.render_units(CONFIG, Path("/opt/nu8fork.py"))["nu8-fork-faucet.service"])
+
+
+TM = "tmBsTi2xWTjUdEXnuTceL7fecEQKeWaPDJd"
+PQ = "tutest1laqucrdm34kkq3waj9jxkuqqm573npg6y0d03nsfdxkr8cx0yh0puj8ch3yn98nkq6d62dxy3aqm3xagaux62xah"
+
+
+class FaucetTest(unittest.TestCase):
+    def faucet(self, **settings):
+        self.paid = []
+        pay = lambda address, value: self.paid.append((address, value)) or "ab" * 32
+        return faucet.Faucet({**CONFIG["faucet"], **settings}, pay)
+
+    def test_pays_a_transparent_or_pq_address_once_per_cooldown(self):
+        tap = self.faucet()
+        self.assertEqual(tap.request("1.2.3.4", TM, 0), (200, {"txid": "ab" * 32, "value": 20_000_000}))
+        # The same IP waits out the cooldown, even for another address.
+        status, body = tap.request("1.2.3.4", PQ, 60)
+        self.assertEqual((status, body["retryAfterSeconds"]), (429, 541))
+        # So does the same address from another IP.
+        self.assertEqual(tap.request("5.6.7.8", TM, 60)[0], 429)
+        self.assertEqual(tap.request("5.6.7.8", PQ, 60)[0], 200)
+        self.assertEqual(tap.request("1.2.3.4", TM, 600)[0], 200)
+        self.assertEqual(len(self.paid), 3)
+
+    def test_one_ipv6_64_is_one_client(self):
+        tap = self.faucet()
+        self.assertEqual(tap.request("2001:db8::1", TM, 0)[0], 200)
+        self.assertEqual(tap.request("2001:db8::ffff:2", PQ, 1)[0], 429)
+        self.assertEqual(tap.request("2001:db8:0:1::1", PQ, 1)[0], 200)
+
+    def test_hourly_cap_covers_all_callers(self):
+        tap = self.faucet(per_hour=2)
+        self.assertEqual(tap.request("1.1.1.1", TM, 0)[0], 200)
+        self.assertEqual(tap.request("2.2.2.2", PQ, 1)[0], 200)
+        status, body = tap.request("3.3.3.3", "t2SRyAR26tXTnZHfpa3jPqeyYmxCbAZxUnh", 2)
+        self.assertEqual((status, body["retryAfterSeconds"]), (429, 3599))
+
+    def test_rejects_anything_but_a_testnet_address_before_paying(self):
+        tap = self.faucet()
+        for address in ("u1abc", "t1" + "x" * 33, TM + " --value 1", None, PQ.upper()):
+            self.assertEqual(tap.request("1.2.3.4", address, 0)[0], 400)
+        self.assertEqual(self.paid, [])
 
 
 if __name__ == "__main__":

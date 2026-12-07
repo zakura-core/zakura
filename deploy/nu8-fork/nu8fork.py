@@ -13,6 +13,7 @@ and a timer mines one block every `block_interval_seconds`.
     ./nu8fork.py reset           # start a new fork generation from the seed
     ./nu8fork.py status          # seed and fork tips, NU8 status
     ./nu8fork.py fund ADDRESS    # pay a PQ or transparent address from coinbase
+    ./nu8fork.py faucet          # serve the rate-limited web faucet (a systemd unit)
 
 See README.md for the runbook.
 """
@@ -31,6 +32,8 @@ import tomllib
 import urllib.request
 from pathlib import Path
 
+import faucet
+
 ETC = Path("/etc/nu8-fork")
 SYSTEMD = Path("/etc/systemd/system")
 
@@ -43,6 +46,7 @@ SEED_ZTREAMER_UNIT = "nu8-seed-ztreamer"
 FORK_UNIT = "nu8-fork"
 FORK_ZTREAMER_UNIT = "nu8-fork-ztreamer"
 MINER_UNIT = "nu8-fork-miner"
+FAUCET_UNIT = "nu8-fork-faucet"
 
 # Blocks before a coinbase output can be spent. A reset mines this many at once, so the
 # faucet can pay from the first coinbase immediately.
@@ -236,6 +240,10 @@ def render_units(config: dict, script: Path) -> dict[str, str]:
             "NU8 fork: mine one block",
             f"/usr/bin/python3 {script} --config {ETC}/fork.toml mine",
             after=f"{FORK_UNIT}.service", kind="oneshot"),
+        f"{FAUCET_UNIT}.service": service(
+            "NU8 fork web faucet",
+            f"/usr/bin/python3 {script} --config {ETC}/fork.toml faucet",
+            after=f"{FORK_UNIT}.service"),
         f"{MINER_UNIT}.timer": (
             "[Unit]\nDescription=NU8 fork: mine one block every interval\n\n"
             f"[Timer]\nOnActiveSec={config['fork']['block_interval_seconds']}s\n"
@@ -248,8 +256,9 @@ def render_units(config: dict, script: Path) -> dict[str, str]:
 # Host helpers
 # --------------------------------------------------------------------------- #
 
-def run(*cmd: str, check: bool = True) -> subprocess.CompletedProcess:
-    result = subprocess.run(cmd, text=True, capture_output=True)
+def run(*cmd: str, check: bool = True,
+        timeout: float | None = None) -> subprocess.CompletedProcess:
+    result = subprocess.run(cmd, text=True, capture_output=True, timeout=timeout)
     if check and result.returncode != 0:
         raise ForkError(f"{' '.join(cmd)} failed: {(result.stderr or result.stdout).strip()}")
     return result
@@ -317,7 +326,8 @@ def admin_cookie(config: dict, record: dict) -> Path:
 # --------------------------------------------------------------------------- #
 
 def render_caddyfile(config: dict) -> str:
-    """Caddy's site: gRPC requests go to the fork's ztreamer, the rest to the manifest.
+    """Caddy's site: gRPC requests go to the fork's ztreamer, /v1/faucet to the faucet,
+    and the rest to the manifest.
 
     One TLS name and port serve both, so a wallet and the Networks page use the same
     host. The manifest allows any origin, since the Bonsai site reads it from its own.
@@ -327,6 +337,9 @@ def render_caddyfile(config: dict) -> str:
 	@grpc header Content-Type application/grpc*
 	handle @grpc {{
 		reverse_proxy h2c://{config["node"]["ztreamer_grpc"]}
+	}}
+	handle /v1/faucet {{
+		reverse_proxy {config["faucet"]["listen"]}
 	}}
 	handle /v1/* {{
 		header Access-Control-Allow-Origin *
@@ -359,7 +372,8 @@ def cmd_install(config: dict, args) -> int:
                  ["allow", "443/tcp"], ["allow", f"{rpc_port}/tcp"], ["--force", "enable"]):
         run("ufw", *rule)
     systemctl("daemon-reload")
-    systemctl("enable", "--now", f"{SEED_UNIT}.service", f"{SEED_ZTREAMER_UNIT}.service")
+    systemctl("enable", "--now", f"{SEED_UNIT}.service", f"{SEED_ZTREAMER_UNIT}.service",
+              f"{FAUCET_UNIT}.service")
     print(f"[install] seed started; the first sync of public Testnet takes hours. "
           f"Watch it with `{sys.argv[0]} status`")
     return 0
@@ -465,16 +479,29 @@ def cmd_mine(config: dict, args) -> int:
     return 0
 
 
-def cmd_fund(config: dict, args) -> int:
-    """Pay a PQ or transparent address from mature coinbase. The next block mines it."""
+def fund(config: dict, address: str, value: int) -> dict:
+    """Pay `value` zats to a PQ or transparent address from mature coinbase, and return
+    pqnet-smoke's JSON summary of the payment. The next block mines it."""
     record = current_generation(config)
     if record is None:
         raise ForkError("no fork generation yet; run `reset`")
     result = run(f"{config['paths']['bin']}/pqnet-smoke",
                  "--rpc", f"http://{config['node']['admin_rpc']}",
                  "--rpc-cookie", str(admin_cookie(config, record)),
-                 "--to", args.address, "--value", str(args.value))
-    print(result.stdout.strip().splitlines()[-1])
+                 "--to", address, "--value", str(value), timeout=120)
+    return json.loads(result.stdout.strip().splitlines()[-1])
+
+
+def cmd_fund(config: dict, args) -> int:
+    print(json.dumps(fund(config, args.address, args.value)))
+    return 0
+
+
+def cmd_faucet(config: dict, args) -> int:
+    """Serve the web faucet; see faucet.py."""
+    settings = config["faucet"]
+    faucet.serve(settings["listen"], faucet.Faucet(
+        settings, lambda address, value: fund(config, address, value)["txid"]))
     return 0
 
 
@@ -545,7 +572,7 @@ def cmd_status(config: dict, args) -> int:
     print(f"NU8       {nu8['status']} at {nu8['activationheight']}" if nu8 else
           "NU8       missing: the node is not an nu8-private build")
     for unit in (SEED_UNIT, SEED_ZTREAMER_UNIT, FORK_UNIT, FORK_ZTREAMER_UNIT,
-                 f"{MINER_UNIT}.timer"):
+                 f"{MINER_UNIT}.timer", FAUCET_UNIT):
         print(f"{unit:<20} {'active' if is_active(unit) else 'INACTIVE'}")
     return 0
 
@@ -568,6 +595,8 @@ def main() -> int:
     fund.add_argument("--value", type=int, default=10_000_000,
                       help="zatoshis to pay (default 0.1 ZEC)")
     fund.set_defaults(func=cmd_fund)
+    sub.add_parser("faucet", help="serve the web faucet (run by its unit)").set_defaults(
+        func=cmd_faucet)
 
     args = cli.parse_args()
     try:

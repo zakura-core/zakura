@@ -3,7 +3,7 @@
 # release asset before a protected environment allows the release GitHub App to
 # publish a draft and create the immutable tag.
 #
-# It dispatches from main, or from a hotfix/vX.Y.Z branch named for the exact
+# It dispatches from main, release/v1.9.x, or a hotfix/vX.Y.Z branch named for the exact
 # tag it releases (see docs/security-hotfix-release.md). The
 # source_first_release input is the emergency "Mode B" path described there.
 name: Create release
@@ -92,6 +92,12 @@ jobs:
 
           case "$SOURCE_REF" in
             refs/heads/main) ;;
+            refs/heads/release/v1.9.x)
+              if ! [[ "$RELEASE_TAG" =~ ^v1[.]9[.][1-9][0-9]*$ ]]; then
+                echo "Only stable v1.9 patch releases can use release/v1.9.x." >&2
+                exit 1
+              fi
+              ;;
             refs/heads/hotfix/v*)
               # Hotfix branches are named for the exact tag they release, so a
               # tag can never be dispatched from another release's branch.
@@ -101,7 +107,7 @@ jobs:
               fi
               ;;
             *)
-              echo "Create release must be dispatched from main or a hotfix/v* branch, not ${SOURCE_REF}." >&2
+              echo "Create release must be dispatched from main, release/v1.9.x or a hotfix/v* branch, not ${SOURCE_REF}." >&2
               exit 1
               ;;
           esac

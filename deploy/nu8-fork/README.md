@@ -24,7 +24,7 @@ One host runs everything. Nothing on it is shared with pqnet.
 | `nu8-seed` | A public Testnet archive node (stock `zakurad`). It follows public Testnet all the time. |
 | `nu8-seed-ztreamer` | A ztreamer index of the seed node. |
 | `nu8-fork` | The fork node (`zakurad` built with `nu8-private`). |
-| `nu8-fork-ztreamer` | The fork's light wallet server, on `:9067`. |
+| `nu8-fork-ztreamer` | The fork's light wallet server, on loopback `:9067`. Caddy serves it over TLS on `:443`. |
 | `nu8-fork-miner.timer` | Calls `generate 1` on the fork every 25 s. |
 
 The seed is an archive node because the fork inherits its database. A pruned
@@ -56,11 +56,12 @@ install target/release/ztreamerd /opt/nu8-fork/bin/
 `zakurad start` refuses an `nu8-private` build on public Testnet's magic, so the
 seed needs the stock build.
 
-Then mount the state volume at `/mnt/nu8`, copy `fork.toml` to
-`/etc/nu8-fork/fork.toml`, fill in `[public]`, and run:
+Install Caddy and ufw, mount the state volume at `/mnt/nu8`, copy `fork.toml` to
+`/etc/nu8-fork/fork.toml`, fill in `[public]` (with `host`, Caddy gets a
+certificate and serves gRPC and the manifest on `:443`), and run:
 
 ```sh
-./nu8fork.py --config fork.toml install   # writes units, starts the seed
+./nu8fork.py --config fork.toml install   # writes units and the Caddy site, closes the firewall, starts the seed
 ./nu8fork.py status                       # wait until the seed is synced
 ./nu8fork.py reset                        # first generation
 ```
@@ -92,8 +93,8 @@ Measured on 2026-12-07 with forks of Testnet at 4,708,035, on one Mac Studio:
 
 | Mode | Pace | Cost |
 | --- | --- | --- |
-| `disable_pow` plus a `generate` timer | Exactly the timer's interval. NU8 is active the moment the fork starts. | Any P2P peer could replace the chain, so P2P stays on loopback and wallets use ztreamer. Blocks carry no work. |
-| Proof of work with the internal miner | The first block waits for the 450-second minimum-difficulty gap. See the README in `deploy/nu7-fork` for how difficulty then falls. | One CPU core per mining node, and a warm-up after every reset. |
+| `disable_pow` plus a `generate` timer | 34 intervals: mean 24.8 s, median 25 s, max 26 s. NU8 is active the moment the fork starts. | Any P2P peer could replace the chain, so P2P stays on loopback and wallets use ztreamer. Blocks carry no work. |
+| Proof of work with the internal miner | 4 intervals in 15 minutes: 451 s, 16 s, 387 s, 16 s. Each block after a minimum-difficulty one waits for the next 450-second gap, while difficulty (about 60 after the first) falls slowly. | One CPU core per mining node, and a warm-up of hours after every reset. |
 
 `target_difficulty_limit` does not help on its own: the inherited Testnet
 difficulty (about 99,500 at the fork point) still applies until the

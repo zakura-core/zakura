@@ -430,31 +430,53 @@ async fn the_nu8_boundary_resets_the_mempool_and_gates_pq_spends_across_a_reorg(
     }
 }
 
-/// Mainnet and the default Testnet schedule no NU8, so they never activate PQ entries. A
-/// configured Testnet activates them at its own NU8 height: a block one below it rejects
+/// Mainnet schedules no NU8, so it never activates PQ entries. The default Testnet and a
+/// configured Testnet activate them at their own NU8 heights: a block one below it rejects
 /// the PQ spend, and a block at it accepts the spend.
+///
+/// The block below the default Testnet's NU8 height follows NU7, whose branch ID the spend
+/// does not carry. The configured Testnet activates every upgrade at its NU8 height, so
+/// the block below it reaches the v7 bundle check.
 #[tokio::test]
 async fn pq_entries_follow_each_networks_nu8_height() {
     let _init_guard = zakura_test::init();
-    for network in [Network::Mainnet, Network::new_default_testnet()] {
-        assert_eq!(NetworkUpgrade::Nu8.activation_height(&network), None);
-    }
-    let nu8 = Height(13);
-    let testnet = configured_testnet(nu8);
-    let spend = testnet_spend();
     assert_eq!(
-        verify_block(&spend, &testnet, Height(nu8.0 - 1)).await,
-        Err(TransactionError::V7BundleNotActive(BundleKind::Transparent))
+        NetworkUpgrade::Nu8.activation_height(&Network::Mainnet),
+        None
     );
-    verify_block(&spend, &testnet, nu8)
-        .await
-        .expect("a configured Testnet accepts PQ entries from its NU8 height");
+    let spend = testnet_spend();
+    for (network, nu8, below_nu8) in [
+        (
+            Network::new_default_testnet(),
+            Height(4_726_000),
+            TransactionError::WrongConsensusBranchId,
+        ),
+        (
+            configured_testnet(Height(13)),
+            Height(13),
+            TransactionError::V7BundleNotActive(BundleKind::Transparent),
+        ),
+    ] {
+        assert_eq!(NetworkUpgrade::Nu8.activation_height(&network), Some(nu8));
+        assert_eq!(
+            verify_block(&spend, &network, Height(nu8.0 - 1)).await,
+            Err(below_nu8)
+        );
+        verify_block(&spend, &network, nu8)
+            .await
+            .expect("a Testnet accepts PQ entries from its NU8 height");
+    }
 }
 
 /// [`Spend::signed`], signed under the Testnet signing context: a PQ signature names its
-/// network, and a configured Testnet signs as Testnet.
+/// network, and a configured Testnet signs as Testnet. It has no expiry height, so it stays
+/// valid at the default Testnet's NU8 height.
 fn testnet_spend() -> Spend {
     let mut spend = Spend::unsigned();
+    let Transaction::V7 { expiry_height, .. } = &mut spend.transaction else {
+        unreachable!("the fixtures are v7")
+    };
+    *expiry_height = Height(0);
     let signature = spend.signature(&KEY, output::signing_context(NetworkType::Test, PARAMETERS));
     spend.install(&signature);
     spend

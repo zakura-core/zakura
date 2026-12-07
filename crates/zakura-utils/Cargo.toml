@@ -66,7 +66,6 @@ pqnet-smoke = [
     "dep:zakura-node-services",
     "dep:zakura-script",
     "dep:zcash_protocol",
-    "zakura-chain/nu8-private",
     "zakura-node-services/rpc-client",
     "dep:zcash_script",
     "dep:zcash_transparent"

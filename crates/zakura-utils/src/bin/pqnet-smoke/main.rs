@@ -28,7 +28,6 @@
 //!
 //! The node must:
 //!
-//! - be a `zakurad` built with the `nu8-private` feature,
 //! - run Regtest (`network = "Regtest"`) with NU8 active at the next block, in
 //!   `[network.testnet_parameters]`. PQ inputs and outputs activate with NU8, so the
 //!   preflight's NU8 check covers them,
@@ -36,10 +35,6 @@
 //!   tool prints,
 //! - accept this tool's RPC credentials: zakurad enables cookie authentication by default,
 //!   so pass its cookie file with `--rpc-cookie`.
-//!
-//! The `pqnet-smoke` feature turns on `zakura-chain/nu8-private`. Building `zakurad` in the
-//! same cargo invocation as `zakura-utils --features pqnet-smoke` therefore also builds
-//! `zakurad` with the draft NU8 branch ID.
 
 // This is a command-line tool: printing results is its job.
 #![allow(clippy::print_stdout)]
@@ -355,14 +350,13 @@ async fn preflight(rpc: &Rpc) -> Result<()> {
 fn check_nu8_next(info: &Value) -> Result<()> {
     let nu8 = NetworkUpgrade::Nu8
         .branch_id()
-        .expect("the pqnet-smoke feature turns on nu8-private, which gives NU8 a branch ID");
+        .expect("NU8 has a consensus branch ID in every build");
     let next_height = field::<u32>(info, "blocks")?.saturating_add(1);
     let next: String = field(&field::<Value>(info, "consensus")?, "nextblock")?;
     ensure!(
         next == nu8.to_string(),
         "the block at height {next_height} uses branch ID {next}, expected NU8's {nu8}: \
-         run a zakurad built with the `nu8-private` feature, and set the Regtest \
-         `activation_heights` \"NU8\" to {next_height} or lower"
+         set the Regtest `activation_heights` \"NU8\" to {next_height} or lower"
     );
     Ok(())
 }

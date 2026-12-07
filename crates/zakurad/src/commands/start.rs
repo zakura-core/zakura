@@ -744,12 +744,6 @@ impl StartCmd {
             Vec::new()
         };
 
-        // Rule: a build with the draft NU8 branch ID never joins a public network.
-        config
-            .network
-            .network
-            .check_nu8_private_build()
-            .map_err(|error| eyre!(error))?;
         Self::validate_consensus_config(&config)?;
         Self::validate_debug_blocksync_throughput_config(&config)?;
         Self::validate_mempool_config(&config)?;

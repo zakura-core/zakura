@@ -87,7 +87,8 @@ class Faucet:
         with self.lock:
             wait = self.limiter.take([client_key(ip), address], now)
             if wait:
-                return 429, {"error": f"try again in {wait / 60:.0f} min",
+                retry = f"{int(wait) + 1} s" if wait < 120 else f"{wait / 60:.0f} min"
+                return 429, {"error": f"try again in {retry}",
                              "retryAfterSeconds": int(wait) + 1}
             try:
                 txid = self.pay(address, self.value)

@@ -71,10 +71,10 @@ listen = "127.0.0.1:9180"
 # Zatoshis per payment. One coinbase output is about 26,000,000 and pays one request.
 value = 20_000_000
 # Each client IP (an IPv6 /64) and each address gets one payment per cooldown.
-cooldown_minutes = 10
+cooldown_minutes = 0.5
 # All callers together. The chain matures 144 coinbase outputs an hour, so this stays
 # below that, and payments don't have to mine early to find a mature output.
-per_hour = 60
+per_hour = 120
 
 # Optional: a second faucet for the shared PQ devnet (pqnet), served at
 # https://<host>/v1/devnet-faucet. It pays from the devnet's own OP_TRUE coinbase
@@ -84,5 +84,6 @@ per_hour = 60
 listen = "127.0.0.1:9181"
 rpc = "68.183.126.12:18232"
 value = 20_000_000
-cooldown_minutes = 10
+cooldown_minutes = 0.5
+# Lower than the fork's: the devnet's coins are shared with other teams' tests.
 per_hour = 60

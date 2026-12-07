@@ -1024,6 +1024,7 @@ async fn signed_single_key_v7_spend_passes_block_proposal_admission() {
             deposits: Vec::new(),
             coinbase_delta: i64::from(subsidy) - nsm_fee_contribution(fees),
             fee_delta: fees,
+            nsm_delta: 0,
         });
         let mut block =
             Block::zcash_deserialize(&zakura_test::vectors::BLOCK_MAINNET_GENESIS_BYTES[..])
@@ -1071,6 +1072,7 @@ fn pq_spend_block_at(network: &Network, height: Height) -> Block {
         deposits: Vec::new(),
         coinbase_delta: i64::from(subsidy) - nsm_fee_contribution(fees),
         fee_delta: fees,
+        nsm_delta: 0,
     });
     let funding = v7_transaction(
         vec![spend(0)],
@@ -1238,6 +1240,7 @@ async fn block_proposal_sigop_limit_counts_real_pq_inputs_at_19999_20000_and_200
                 deposits: Vec::new(),
                 coinbase_delta: i64::from(subsidy) - nsm_fee_contribution(fees),
                 fee_delta: fees,
+                nsm_delta: 0,
             });
             let mut spend = v7_transaction(
                 Vec::new(),
@@ -1502,6 +1505,7 @@ async fn v7_pq_null_prevout_coinbase_pq_input_and_funding_stream_isolation() {
         deposits: Vec::new(),
         coinbase_delta: i64::from(subsidy),
         fee_delta: 0,
+        nsm_delta: 0,
     });
     let Transaction::V7 {
         outputs, v7_fields, ..

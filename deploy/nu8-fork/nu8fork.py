@@ -344,11 +344,13 @@ def render_caddyfile(config: dict) -> str:
     own. The public JSON-RPC port goes to the RPC filter; see rpc_filter.py.
     """
     host = config["public"]["host"]
-    # Caddy reads each small request body whole before passing it on, so a client that
-    # sends slowly holds a Caddy connection rather than a Python worker.
+    # Caddy reads each request body whole, up to max_size, before passing it on, so a
+    # client that sends slowly holds a Caddy connection rather than a Python worker.
+    # buffer_requests is the name Caddy 2.6, Ubuntu's package, knows.
     devnet = (f"\thandle /v1/devnet-faucet {{\n"
+              f"\t\trequest_body {{\n\t\t\tmax_size 4KB\n\t\t}}\n"
               f"\t\treverse_proxy {config['devnet_faucet']['listen']} {{\n"
-              f"\t\t\trequest_buffers 4KB\n\t\t}}\n\t}}\n"
+              f"\t\t\tbuffer_requests\n\t\t}}\n\t}}\n"
               if "devnet_faucet" in config else "")
     filter_ = config["rpc_filter"]
     return f"""http://{host}:{filter_["public_port"]} {{
@@ -356,7 +358,7 @@ def render_caddyfile(config: dict) -> str:
 		max_size 4MB
 	}}
 	reverse_proxy {filter_["listen"]} {{
-		request_buffers 4MB
+		buffer_requests
 	}}
 }}
 
@@ -366,8 +368,11 @@ def render_caddyfile(config: dict) -> str:
 		reverse_proxy h2c://{config["node"]["ztreamer_grpc"]}
 	}}
 	handle /v1/faucet {{
+		request_body {{
+			max_size 4KB
+		}}
 		reverse_proxy {config["faucet"]["listen"]} {{
-			request_buffers 4KB
+			buffer_requests
 		}}
 	}}
 {devnet}	handle /v1/* {{

@@ -107,7 +107,7 @@ fn v7_transparent_transaction_object() {
 
     let json = transaction_json(tx);
     assert_eq!(json["version"], 7);
-    assert_eq!(json["versiongroupid"], "fffffff7");
+    assert_eq!(json["versiongroupid"], "8787a320");
     assert!(json.get("coinbase").is_none());
     insta::assert_json_snapshot!("v7_transparent_transaction", json);
 }

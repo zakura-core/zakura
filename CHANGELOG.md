@@ -21,6 +21,13 @@ independently.
 
 - Mainnet support ends after block 3,678,627, projected for December 14 at 11 PM Pacific. Actual timing depends on block production.
 
+### Fixed
+
+- Fixed the mempool verifying the scripts of a transaction that exceeds the
+  4,000 signature operation limit for standard transactions before rejecting
+  it. The limit is now checked before script verification
+  ([#2901](https://github.com/zakura-core/zakura/pull/2901)).
+
 ## [1.9.0] - 2026-11-26
 
 ### Added

@@ -837,12 +837,12 @@ fn padded_to(mut spend: Spend, len: usize) -> Spend {
 
 #[test]
 fn the_mempool_bounds_a_pq_input_script_before_verifying_it() {
-    let spend = padded_to(Spend::signed(), 166_323);
+    let spend = padded_to(Spend::signed(), 166_912);
     assert_eq!(
         check::mempool_standard_pq_inputs(&spend.transaction, &[spend.pq_previous]),
         Ok(()),
     );
-    let spend = padded_to(Spend::signed(), 166_324);
+    let spend = padded_to(Spend::signed(), 166_913);
     assert_eq!(
         check::mempool_standard_pq_inputs(&spend.transaction, &[spend.pq_previous]),
         Err(TransactionError::NonStandardInputs),
@@ -3175,7 +3175,7 @@ async fn block_input_script_size_boundary_at_pinned_common_limit() {
 }
 
 /// Records relay-policy boundaries separately from block consensus admission on real signed
-/// Bonsai PQ spends: 20 checks, 166,323 vs 166,324 bytes, 21 checks (over budget),
+/// Bonsai PQ spends: 20 checks, 166,912 vs 166,913 bytes, 21 checks (over budget),
 /// dust PQ outputs (consensus accepts 0/56/57 while relay storage rejects <= 56), and unmined
 /// PQ parents (mempool never chains unconfirmed PQ outputs).
 ///
@@ -3186,7 +3186,7 @@ async fn relay_policy_boundaries_vs_block_admission_for_pq_spends() {
     use zcash_script::pq::{MAX_ARGUMENT_BYTES, OP_CHECKPQSIG, OP_CHECKPQSIGVERIFY};
 
     let _init_guard = zakura_test::init();
-    assert_eq!(MAX_STANDARD_PQ_SCRIPTSIG_SIZE, 166_323);
+    assert_eq!(MAX_STANDARD_PQ_SCRIPTSIG_SIZE, 166_912);
     let net = network(Some(ACTIVATION));
 
     // Helper: builds a standard signed PQ-only v7 spend with custom `body`, `live_sigs`,
@@ -3410,7 +3410,7 @@ async fn same_txid_invalid_and_nonstandard_variants_do_not_block_valid_pq_spend(
     let net = network(Some(ACTIVATION));
 
     // Committed script accepts either 1 stack item (standard 1-sig spend) or 22 items
-    // (1 sig + 21 filler pushes = 166,324-byte non-standard witness where every push <= 7,813B),
+    // (1 sig + 21 filler pushes = 166,913-byte non-standard witness where every push <= 7,813B),
     // keeping the exact same coin and txid for all variants:
     //   OP_DEPTH OP_1 OP_GREATERTHAN OP_IF 10*OP_2DROP OP_DROP OP_ENDIF <pk> OP_CHECKPQSIG
     let mut body_bytes = vec![0x74, 0x51, 0xa0, 0x63]; // OP_DEPTH OP_1 OP_GREATERTHAN OP_IF
@@ -3515,16 +3515,16 @@ async fn same_txid_invalid_and_nonstandard_variants_do_not_block_valid_pq_spend(
     s4.extend_from_slice(&body.0);
     let v4_non_minimal = with_script(s4);
 
-    // Variant 5: oversized 166,324-byte valid-sig witness (non-standard in mempool, valid in block).
+    // Variant 5: oversized 166,913-byte valid-sig witness (non-standard in mempool, valid in block).
     let body_push = push(&body.0);
     let mut s5 = push(&valid_sig);
     for _ in 0..20 {
         s5.extend(push(&vec![0x33; MAX_ARGUMENT_BYTES]));
     }
-    let last_arg = 166_324 - s5.len() - body_push.len() - 3;
+    let last_arg = 166_913 - s5.len() - body_push.len() - 3;
     s5.extend(push(&vec![0x33; last_arg]));
     s5.extend_from_slice(&body_push);
-    assert_eq!(s5.len(), 166_324);
+    assert_eq!(s5.len(), 166_913);
     let v5_oversized = with_script(s5);
 
     // All 6 transactions share the exact same txid and have 6 distinct wtxids.
@@ -3582,7 +3582,7 @@ async fn same_txid_invalid_and_nonstandard_variants_do_not_block_valid_pq_spend(
         DateTime::<Utc>::MAX_UTC,
     )
     .await
-    .expect("oversized 166,324-byte variant is still valid in block consensus");
+    .expect("oversized 166,913-byte variant is still valid in block consensus");
 
     // The valid standard spend succeeds in both mempool and block verification.
     verify_mempool_with(&tx_valid, coins.clone(), &net, ACTIVATION)

@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use zakura_mempool::ShieldedPool;
 
 /// Mempool configuration section.
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
@@ -61,6 +62,22 @@ pub struct Config {
     /// is the pool nodes have run so far, and setting it is the rollback.
     /// `core` runs the pool core on any stack.
     pub implementation: Implementation,
+
+    /// Shielded pools whose transactions this node's mempool refuses: `sapling`, `orchard` or
+    /// `ironwood`. Empty by default. `zakurad start --reject-shielded-pool <POOL>` adds to it.
+    ///
+    /// The node doesn't accept, relay or put in block templates a transaction with a bundle
+    /// in a listed pool. It still accepts blocks that contain one, so this setting can't split
+    /// the node from the chain. Miners without the setting can still put those transactions in
+    /// blocks.
+    ///
+    /// Listing `ironwood` also makes the coinbases this node builds pay the miner address's
+    /// transparent receiver instead of its Ironwood one. Startup fails if the address has no
+    /// transparent receiver.
+    ///
+    /// Written only when set, so a config that leaves it unset stays readable by older zakurad.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reject_shielded_pools: Vec<ShieldedPool>,
 }
 
 /// Which pool a node runs. See [`Config::implementation`].
@@ -120,6 +137,8 @@ impl Default for Config {
             max_datacarrier_bytes: Some(DEFAULT_MAX_DATACARRIER_BYTES),
 
             implementation: Implementation::Default,
+
+            reject_shielded_pools: Vec::new(),
         }
     }
 }

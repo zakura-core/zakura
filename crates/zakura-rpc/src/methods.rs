@@ -2163,6 +2163,15 @@ where
         self
     }
 
+    /// Makes every coinbase this node builds pay the miner address's transparent receiver
+    /// instead of its Ironwood one.
+    ///
+    /// The node sets this when `mempool.reject_shielded_pools` lists Ironwood.
+    pub fn with_ironwood_rewards_disabled(mut self) -> Self {
+        self.gbt.disable_ironwood_rewards();
+        self
+    }
+
     /// Sets the services reported by `getnetworkinfo`, which must be the services this node sends
     /// in its legacy P2P handshake.
     ///

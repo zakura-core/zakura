@@ -175,13 +175,15 @@ impl MinerRewardAddress {
             } => {
                 let fallback = || transparent.map(Self::Transparent);
                 // Orchard receivers are payable through Ironwood after NU6.3.
-                // Earlier templates use the transparent receiver, if present.
-                let reward_address =
-                    if NetworkUpgrade::current(net, height) >= NetworkUpgrade::Nu6_3 {
-                        orchard.map(Self::Ironwood).or_else(fallback)
-                    } else {
-                        fallback()
-                    };
+                // Earlier templates, and miners whose Ironwood rewards are
+                // disabled, use the transparent receiver, if present.
+                let reward_address = if miner_params.ironwood_rewards()
+                    && NetworkUpgrade::current(net, height) >= NetworkUpgrade::Nu6_3
+                {
+                    orchard.map(Self::Ironwood).or_else(fallback)
+                } else {
+                    fallback()
+                };
 
                 reward_address.ok_or_else(|| {
                     TransactionError::CoinbaseConstruction(

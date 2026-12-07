@@ -287,3 +287,183 @@ fn pq_coins_are_created_spent_and_reorged_by_kind() {
     assert!(rolled_back.eq_internal_state(&before));
     assert!(rolled_back.created_utxo(&pq_coin).is_none());
 }
+
+/// Checks contextual PQ and cross-kind double-spend rejection within the same block, across
+/// non-finalized blocks, and against out-of-order intra-block PQ spends.
+///
+/// Properties: N-T10, PP-84, PP-87.
+#[test]
+fn pq_and_cross_kind_double_spends_are_rejected_in_block_and_across_blocks() {
+    let _guard = zakura_test::init();
+
+    let finalized = FinalizedState::new(&Config::ephemeral(), &Network::Mainnet).unwrap();
+    let (chain, template, shielded) = fixtures(false);
+    let (parent, parent_contextual) = mixed_child(&template, &shielded, 0, 0);
+    let before = chain.push(parent_contextual.clone()).unwrap();
+    let legacy_coin = transparent::OutPoint {
+        hash: parent_contextual.transaction_hashes[TRANSPARENT_TX_INDEX],
+        index: 0,
+    };
+    let height = parent.coinbase_height().unwrap().next().unwrap();
+
+    // Create a PQ coin at `height`.
+    let create = v7_transaction(
+        height,
+        vec![legacy_input(legacy_coin)],
+        Vec::new(),
+        Vec::new(),
+        vec![pq_output()],
+    );
+    let block_a = child_with(&parent, &parent, create);
+    let contextual_a = contextual(block_a.clone(), &before, &finalized).unwrap();
+    let pq_coin = transparent::OutPoint {
+        hash: contextual_a.transaction_hashes[1],
+        index: 0,
+    };
+    let after_a = before.clone().push(contextual_a).unwrap();
+
+    let shape_a = parent.make_fake_child();
+    let next_height = height.next().unwrap();
+    let make_block_with_txs =
+        |shape: &Arc<Block>, parent_blk: &Arc<Block>, txs: Vec<Transaction>| {
+            let mut block = Block::clone(&shape.make_fake_child());
+            Arc::make_mut(&mut block.header).previous_block_hash = parent_blk.hash();
+            let h = block.coinbase_height().unwrap();
+            let mut all = vec![Arc::new(v7_coinbase(h))];
+            all.extend(txs.into_iter().map(Arc::new));
+            block.transactions = all;
+            set_merkle_root(&mut block);
+            Arc::new(block)
+        };
+
+    // 1. Two transactions in the same block both spending `pq_coin` via PQ inputs ->
+    //    DuplicateTransparentSpend in the same block.
+    let spend1 = v7_transaction(
+        next_height,
+        Vec::new(),
+        vec![transparent::Output::new(
+            Amount::try_from(TRANSFER_VALUE).unwrap(),
+            address_script(2, 20),
+        )],
+        vec![pq_input(pq_coin)],
+        Vec::new(),
+    );
+    let spend2 = v7_transaction(
+        next_height,
+        Vec::new(),
+        vec![transparent::Output::new(
+            Amount::try_from(TRANSFER_VALUE).unwrap(),
+            address_script(2, 21),
+        )],
+        vec![pq_input(pq_coin)],
+        Vec::new(),
+    );
+    let same_block_dup = make_block_with_txs(&shape_a, &block_a, vec![spend1.clone(), spend2]);
+    assert!(matches!(
+        contextual(same_block_dup, &after_a, &finalized),
+        Err(ValidateContextError::DuplicateTransparentSpend {
+            outpoint,
+            location: "the same block",
+        }) if outpoint == pq_coin
+    ));
+
+    // 2. Two transactions in the same block where tx1 spends `pq_coin` via PQ input and tx2
+    //    attempts to spend `pq_coin` via legacy input -> rejected (kind mismatch runs before
+    //    same-block duplicate insert).
+    let legacy_dup = v7_transaction(
+        next_height,
+        vec![legacy_input(pq_coin)],
+        vec![transparent::Output::new(
+            Amount::try_from(TRANSFER_VALUE).unwrap(),
+            address_script(2, 22),
+        )],
+        Vec::new(),
+        Vec::new(),
+    );
+    let cross_kind_same_block =
+        make_block_with_txs(&shape_a, &block_a, vec![spend1.clone(), legacy_dup.clone()]);
+    assert!(matches!(
+        contextual(cross_kind_same_block, &after_a, &finalized),
+        Err(ValidateContextError::TransparentSpendKindMismatch {
+            outpoint,
+            pq_input: false,
+        }) if outpoint == pq_coin
+    ));
+
+    // 3. Out-of-order intra-block PQ spend: tx1 spends a PQ coin created by tx2 -> EarlyTransparentSpend.
+    let later_create = v7_transaction(
+        next_height,
+        Vec::new(),
+        Vec::new(),
+        vec![pq_input(pq_coin)],
+        vec![pq_output()],
+    );
+    let later_op = transparent::OutPoint {
+        hash: later_create.hash(),
+        index: 0,
+    };
+    let early_spend = v7_transaction(
+        next_height,
+        Vec::new(),
+        vec![transparent::Output::new(
+            Amount::try_from(TRANSFER_VALUE).unwrap(),
+            address_script(2, 23),
+        )],
+        vec![pq_input(later_op)],
+        Vec::new(),
+    );
+    let early_block = make_block_with_txs(&shape_a, &block_a, vec![early_spend, later_create]);
+    assert!(matches!(
+        contextual(early_block, &after_a, &finalized),
+        Err(ValidateContextError::EarlyTransparentSpend { outpoint }) if outpoint == later_op
+    ));
+
+    // 4. Commit a valid spend of `pq_coin`, then attempt to double-spend it in the next block
+    //    via both a PQ input and a legacy input -> DuplicateTransparentSpend in non-finalized chain.
+    let block_b = make_block_with_txs(&shape_a, &block_a, vec![spend1.clone()]);
+    let contextual_b = contextual(block_b.clone(), &after_a, &finalized).unwrap();
+    let after_b = after_a.clone().push(contextual_b).unwrap();
+    let shape_b = shape_a.make_fake_child();
+    let height_c = next_height.next().unwrap();
+
+    for (label, rival_tx) in [
+        (
+            "pq re-spend",
+            v7_transaction(
+                height_c,
+                Vec::new(),
+                vec![transparent::Output::new(
+                    Amount::try_from(TRANSFER_VALUE).unwrap(),
+                    address_script(2, 24),
+                )],
+                vec![pq_input(pq_coin)],
+                Vec::new(),
+            ),
+        ),
+        (
+            "legacy re-spend of spent pq coin",
+            v7_transaction(
+                height_c,
+                vec![legacy_input(pq_coin)],
+                vec![transparent::Output::new(
+                    Amount::try_from(TRANSFER_VALUE).unwrap(),
+                    address_script(2, 25),
+                )],
+                Vec::new(),
+                Vec::new(),
+            ),
+        ),
+    ] {
+        let double_spend_block = make_block_with_txs(&shape_b, &block_b, vec![rival_tx]);
+        assert!(
+            matches!(
+                contextual(double_spend_block, &after_b, &finalized),
+                Err(ValidateContextError::DuplicateTransparentSpend {
+                    outpoint,
+                    location: "the non-finalized chain",
+                }) if outpoint == pq_coin
+            ),
+            "{label} must fail with DuplicateTransparentSpend"
+        );
+    }
+}

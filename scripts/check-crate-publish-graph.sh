@@ -50,12 +50,7 @@
 # Requires network access (sparse index queries plus a registry-backed
 # dry-run publish). No crates.io token is needed; nothing is uploaded.
 #
-# PR CI runs this as the `crates.io publish graph` job in tests-unit.yml
-# (part of the required `test success` check) so a missing cascade bump
-# cannot merge. Semver-checks cannot see this failure: it compares rustdoc
-# APIs, and a dependent whose type names are unchanged looks like "no
-# semver update required" even when its index copy still pins the old
-# major. It is also step 5 of `make pre-release`.
+# Step 5 of `make pre-release` checks the registry graph before release.
 #
 # Emergency override for a deliberately GitHub-only release: export
 # ZAKURA_ALLOW_UNPUBLISHABLE_CRATE_GRAPH=1 to downgrade either failure to a

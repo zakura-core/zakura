@@ -13,8 +13,8 @@ use crate::{
             ConfiguredFundingStreams, ConfiguredLockboxDisbursement, RegtestParameters,
             MAX_NETWORK_NAME_LENGTH, RESERVED_NETWORK_NAMES,
         },
-        ConsensusBranchId, Network, NetworkKind, NetworkUpgrade, MAINNET_ACTIVATION_HEIGHTS,
-        TESTNET_ACTIVATION_HEIGHTS,
+        ConsensusBranchId, Magic, Network, NetworkKind, NetworkUpgrade,
+        PrivateNu8BuildOnPublicNetwork, MAINNET_ACTIVATION_HEIGHTS, TESTNET_ACTIVATION_HEIGHTS,
     },
     work::equihash::Solution,
 };
@@ -416,6 +416,61 @@ fn default_ports_match_zcashd() {
     assert_eq!(
         Network::new_regtest(RegtestParameters::default()).default_port(),
         18344
+    );
+}
+
+/// A `nu8-private` build runs on Regtest and on a configured Testnet with its own network
+/// magic. It refuses Mainnet, the default Testnet, and a configured Testnet that keeps the
+/// public Testnet's magic, because their peers are public. A build without the feature runs
+/// on every network.
+#[test]
+fn a_private_nu8_build_refuses_networks_with_public_magic() {
+    let configured_testnet = |magic: Option<Magic>| {
+        let builder = testnet::Parameters::build()
+            .with_network_name("PrivateNu8")
+            .expect("the network name is valid");
+        match magic {
+            Some(magic) => builder
+                .with_network_magic(magic)
+                .expect("the network magic is not reserved"),
+            None => builder,
+        }
+        .to_network()
+        .expect("the configured Testnet is valid")
+    };
+    let refused = |network| Err(PrivateNu8BuildOnPublicNetwork { network });
+
+    for (name, network, private_build) in [
+        ("Mainnet", Network::Mainnet, refused(NetworkKind::Mainnet)),
+        (
+            "default Testnet",
+            Network::new_default_testnet(),
+            refused(NetworkKind::Testnet),
+        ),
+        (
+            "configured Testnet with public Testnet's magic",
+            configured_testnet(None),
+            refused(NetworkKind::Testnet),
+        ),
+        (
+            "configured Testnet with its own magic",
+            configured_testnet(Some(Magic([0x7a, 0x6b, 0x75, 0x38]))),
+            Ok(()),
+        ),
+        (
+            "Regtest",
+            Network::new_regtest(RegtestParameters::default()),
+            Ok(()),
+        ),
+    ] {
+        assert_eq!(network.check_nu8_private(true), private_build, "{name}");
+        assert_eq!(network.check_nu8_private(false), Ok(()), "{name}");
+    }
+
+    // Tests build without the feature, so a node under test starts on Mainnet.
+    assert_eq!(
+        Network::Mainnet.check_nu8_private_build().is_ok(),
+        !cfg!(feature = "nu8-private")
     );
 }
 

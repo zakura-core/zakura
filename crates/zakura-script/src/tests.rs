@@ -2137,3 +2137,717 @@ fn v7_unreached_multisig_signature_requires_sighash_all() {
     )));
     assert_eq!(verify_spend(7, &unlock_script(0x01), &lock_script), Ok(()));
 }
+
+/// Common PQ script accept and reject conformance vectors driven through Zakura's
+/// `CachedFfiTransaction::is_valid_pq` shipping entry point.
+///
+/// Properties: N-T8, PP-41..PP-79, PP-82.
+mod pq_conformance {
+    use std::sync::{Arc, LazyLock};
+
+    use sha2::{Digest as _, Sha256};
+    use zakura_chain::{
+        block::Height,
+        parameters::{
+            testnet::{ConfiguredActivationHeights, RegtestParameters},
+            Network, NetworkUpgrade,
+        },
+        transaction::{
+            v7::{V7Fields, ValueDeltas},
+            Hash, HashType, LockTime, Transaction,
+        },
+        transparent::{OutPoint, Output, PqInput, PqLock, PqOutput, PqParameters, Script},
+    };
+    use zcash_protocol::consensus::NetworkType;
+    use zcash_script::pq::{
+        MAX_ARGUMENT_BYTES, MAX_BODY_BYTES, MAX_INPUT_CHECKS, MAX_INPUT_SCRIPT_BYTES,
+        MAX_STACK_BYTES, OP_CHECKPQSIG, OP_CHECKPQSIGADD, OP_CHECKPQSIGVERIFY, SIGHASH_ALL,
+    };
+    use zcash_transparent::pq::{bonsai, output, ParameterSet};
+
+    use crate::{CachedFfiTransaction, Error};
+
+    const ACTIVATION: Height = Height(10);
+
+    static KEY1: LazyLock<bonsai::SigningKey> = LazyLock::new(|| {
+        bonsai::SigningKey::from_seed(bonsai::KeyMode::Regular, &[0x11; bonsai::SEED_BYTES])
+    });
+    static KEY2: LazyLock<bonsai::SigningKey> = LazyLock::new(|| {
+        bonsai::SigningKey::from_seed(bonsai::KeyMode::Regular, &[0x22; bonsai::SEED_BYTES])
+    });
+    static KEY3: LazyLock<bonsai::SigningKey> = LazyLock::new(|| {
+        bonsai::SigningKey::from_seed(bonsai::KeyMode::Regular, &[0x33; bonsai::SEED_BYTES])
+    });
+
+    fn regtest_network() -> Network {
+        Network::new_regtest(RegtestParameters {
+            activation_heights: ConfiguredActivationHeights {
+                nu8: Some(1),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    }
+
+    fn sha256(bytes: &[u8]) -> [u8; 32] {
+        Sha256::digest(bytes).into()
+    }
+
+    /// Shortest push encoding required for PQ input scripts and executed body pushes.
+    fn minimal_push(bytes: &[u8]) -> Vec<u8> {
+        let mut out = match bytes.len() {
+            0 => return vec![0x00],
+            1 if (1..=16).contains(&bytes[0]) => return vec![0x50 + bytes[0]],
+            1 if bytes[0] == 0x81 => return vec![0x4f],
+            len @ 1..=0x4b => vec![u8::try_from(len).unwrap()],
+            len @ 0x4c..=0xff => vec![0x4c, u8::try_from(len).unwrap()],
+            len => {
+                let mut p = vec![0x4d];
+                p.extend_from_slice(&u16::try_from(len).unwrap().to_le_bytes());
+                p
+            }
+        };
+        out.extend_from_slice(bytes);
+        out
+    }
+
+    fn input_script(arguments: &[Vec<u8>], body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for arg in arguments {
+            out.extend(minimal_push(arg));
+        }
+        out.extend(minimal_push(body));
+        out
+    }
+
+    /// Builds a v7 PQ transaction with a single PQ input spending a 10,000-zatoshi coin
+    /// committed to `commitment`, and computes its PQ signature digest.
+    fn base_tx(
+        commitment: [u8; 32],
+        lock_time: LockTime,
+        sequence: u32,
+    ) -> (Transaction, PqOutput, [u8; 32]) {
+        let coin = PqOutput {
+            value: 10_000u64.try_into().unwrap(),
+            lock: PqLock {
+                parameters: PqParameters::Bonsai,
+                commitment,
+            },
+        };
+        let tx = Transaction::V7 {
+            network_upgrade: NetworkUpgrade::Nu8,
+            lock_time,
+            expiry_height: Height(100),
+            inputs: Vec::new(),
+            outputs: vec![Output {
+                value: 9_000u64.try_into().unwrap(),
+                lock_script: Script::new(&[0x51]),
+            }],
+            sapling_shielded_data: None,
+            orchard_shielded_data: None,
+            ironwood_shielded_data: None,
+            v7_fields: Box::new(V7Fields {
+                value_deltas: ValueDeltas {
+                    transparent: 1_000.try_into().unwrap(),
+                    fee: (-1_000).try_into().unwrap(),
+                    ..ValueDeltas::default()
+                },
+                coinbase: None,
+                pq_inputs: vec![PqInput {
+                    outpoint: OutPoint {
+                        hash: Hash([0x5a; 32]),
+                        index: 0,
+                    },
+                    sequence,
+                    unlock_script: Script::new(&[]),
+                }],
+                pq_outputs: Vec::new(),
+            }),
+        };
+        let digest = tx
+            .v7_pq_input_sighash(&[], &[coin], HashType::ALL, 0)
+            .expect("v7 PQ sighash")
+            .0;
+        (tx, coin, digest)
+    }
+
+    fn sign_for(
+        key: &bonsai::SigningKey,
+        digest: &[u8; 32],
+        network_type: NetworkType,
+        hash_type: u8,
+    ) -> Vec<u8> {
+        let mut sig = key
+            .sign(
+                digest,
+                output::signing_context(network_type, ParameterSet::Bonsai),
+            )
+            .expect("Bonsai signing succeeds");
+        sig.push(hash_type);
+        sig
+    }
+
+    /// Evaluates a raw PQ `unlock_script` against `commitment` through `CachedFfiTransaction::is_valid_pq`.
+    fn eval_raw(
+        unlock_script: &[u8],
+        commitment: [u8; 32],
+        lock_time: LockTime,
+        sequence: u32,
+        network: &Network,
+    ) -> Result<(), Error> {
+        let (mut tx, coin, _) = base_tx(commitment, lock_time, sequence);
+        let Transaction::V7 { v7_fields, .. } = &mut tx else {
+            unreachable!()
+        };
+        v7_fields.pq_inputs[0].unlock_script = Script::new(unlock_script);
+        let cached = CachedFfiTransaction::new_for_network(
+            Arc::new(tx),
+            Arc::new(Vec::new()),
+            Arc::new(vec![coin]),
+            network,
+            ACTIVATION,
+        )?;
+        cached.is_valid_pq(0)
+    }
+
+    fn eval(arguments: &[Vec<u8>], body: &[u8]) -> Result<(), Error> {
+        let network = regtest_network();
+        eval_raw(
+            &input_script(arguments, body),
+            sha256(body),
+            LockTime::unlocked(),
+            u32::MAX,
+            &network,
+        )
+    }
+
+    fn single_key_body(pk: &[u8]) -> Vec<u8> {
+        let mut b = minimal_push(pk);
+        b.push(OP_CHECKPQSIG);
+        b
+    }
+
+    /// Signature-checking opcodes (`OP_CHECKPQSIG`, `OP_CHECKPQSIGVERIFY`, `OP_CHECKPQSIGADD`),
+    /// empty signatures, fatal non-empty signature failures, key-length errors, and domain separation.
+    ///
+    /// Properties: N-T8, PP-36, PP-66..PP-77, PP-82.
+    #[test]
+    fn pq_signature_opcodes_and_domain_conformance_through_is_valid_pq() {
+        let net = regtest_network();
+        let pk1 = KEY1.public_key();
+        let checksig_body = single_key_body(&pk1);
+        let verify_body = [minimal_push(&pk1), vec![OP_CHECKPQSIGVERIFY, 0x51]].concat();
+        let add_body = [
+            vec![0x00],
+            minimal_push(&pk1),
+            vec![OP_CHECKPQSIGADD, 0x51, 0x9c],
+        ]
+        .concat();
+
+        for (label, body) in [
+            ("OP_CHECKPQSIG", &checksig_body),
+            ("OP_CHECKPQSIGVERIFY", &verify_body),
+            ("OP_CHECKPQSIGADD", &add_body),
+        ] {
+            let c = sha256(body);
+            let (_, _, digest) = base_tx(c, LockTime::unlocked(), u32::MAX);
+            let good_sig = sign_for(&KEY1, &digest, NetworkType::Regtest, SIGHASH_ALL);
+            let wrong_key_sig = sign_for(&KEY2, &digest, NetworkType::Regtest, SIGHASH_ALL);
+            let mut flipped_sig = good_sig.clone();
+            flipped_sig[100] ^= 0x01;
+
+            assert_eq!(
+                eval_raw(
+                    &input_script(std::slice::from_ref(&good_sig), body),
+                    c,
+                    LockTime::unlocked(),
+                    u32::MAX,
+                    &net,
+                ),
+                Ok(()),
+                "{label} accepts valid Regtest signature"
+            );
+
+            // Non-empty bad signatures are fatal (PQ NullFail) under every opcode.
+            for (bad_name, bad_sig) in [
+                ("wrong key", wrong_key_sig),
+                ("bit-flipped", flipped_sig),
+                (
+                    "short signature (7,811 + 0x01)",
+                    [vec![1u8; 7_811], vec![SIGHASH_ALL]].concat(),
+                ),
+                (
+                    "wrong hash type 0x00",
+                    sign_for(&KEY1, &digest, NetworkType::Regtest, 0x00),
+                ),
+                (
+                    "wrong hash type 0x02",
+                    sign_for(&KEY1, &digest, NetworkType::Regtest, 0x02),
+                ),
+                (
+                    "wrong hash type 0x81",
+                    sign_for(&KEY1, &digest, NetworkType::Regtest, 0x81),
+                ),
+                (
+                    "wrong hash type 0xff",
+                    sign_for(&KEY1, &digest, NetworkType::Regtest, 0xff),
+                ),
+                (
+                    "Mainnet domain sig on Regtest",
+                    sign_for(&KEY1, &digest, NetworkType::Main, SIGHASH_ALL),
+                ),
+                (
+                    "Testnet domain sig on Regtest",
+                    sign_for(&KEY1, &digest, NetworkType::Test, SIGHASH_ALL),
+                ),
+            ] {
+                assert!(
+                    matches!(
+                        eval_raw(
+                            &input_script(&[bad_sig], body),
+                            c,
+                            LockTime::unlocked(),
+                            u32::MAX,
+                            &net,
+                        ),
+                        Err(Error::Pq(_))
+                    ),
+                    "{label} must reject {bad_name}"
+                );
+            }
+        }
+
+        // Empty signature semantics: free and pushes empty for OP_CHECKPQSIG, fails
+        // OP_CHECKPQSIGVERIFY, and preserves `n` for OP_CHECKPQSIGADD.
+        let checksig_empty_eq =
+            [minimal_push(&pk1), vec![OP_CHECKPQSIG, 0x00, 0x88, 0x51]].concat();
+        assert_eq!(eval(&[vec![]], &checksig_empty_eq), Ok(()));
+        assert!(matches!(eval(&[vec![]], &checksig_body), Err(Error::Pq(_))));
+        assert!(matches!(eval(&[vec![]], &verify_body), Err(Error::Pq(_))));
+        let add_keep_n = [
+            vec![0x55],
+            minimal_push(&pk1),
+            vec![OP_CHECKPQSIGADD, 0x55, 0x88, 0x51],
+        ]
+        .concat();
+        assert_eq!(eval(&[vec![]], &add_keep_n), Ok(()));
+
+        // Key lengths other than 40 bytes fail even with an empty signature.
+        for bad_len in [0usize, 1, 39, 41] {
+            let bad_pk_body = [
+                minimal_push(&vec![1; bad_len]),
+                vec![OP_CHECKPQSIG, 0x75, 0x51],
+            ]
+            .concat();
+            assert!(
+                matches!(eval(&[vec![]], &bad_pk_body), Err(Error::Pq(_))),
+                "bad key length {bad_len} must fail even on empty signature"
+            );
+        }
+
+        // Commitment binding: single-bit flip, length-prefixed hash, and double-SHA256 all reject.
+        let c = sha256(&checksig_body);
+        let (_, _, digest) = base_tx(c, LockTime::unlocked(), u32::MAX);
+        let good_sig = sign_for(&KEY1, &digest, NetworkType::Regtest, SIGHASH_ALL);
+        let raw_valid = input_script(&[good_sig], &checksig_body);
+        let mut flipped_c = c;
+        flipped_c[0] ^= 0x01;
+        let len_prefixed_c =
+            sha256(&[&[checksig_body.len() as u8], checksig_body.as_slice()].concat());
+        let double_c = sha256(&c);
+        for bad_c in [flipped_c, len_prefixed_c, double_c] {
+            assert!(matches!(
+                eval_raw(&raw_valid, bad_c, LockTime::unlocked(), u32::MAX, &net),
+                Err(Error::Pq(_))
+            ));
+        }
+
+        // OP_CHECKPQSIGADD 4-byte minimal numeric boundaries: -1 + 1 = 0, 2^31 - 1 + 1 = 5 bytes,
+        // and non-minimal / 5-byte input `n` rejected.
+        let eq_body = |expected: &[u8]| {
+            [
+                minimal_push(&pk1),
+                vec![OP_CHECKPQSIGADD],
+                minimal_push(expected),
+                vec![0x88, 0x51],
+            ]
+            .concat()
+        };
+        for (n_in, expected_out) in [
+            (&[0x81u8][..], &[][..]),
+            (&[][..], &[0x01u8][..]),
+            (&[0x7f][..], &[0x80, 0x00][..]),
+            (
+                &[0xff, 0xff, 0xff, 0x7f][..],
+                &[0x00, 0x00, 0x00, 0x80, 0x00][..],
+            ),
+        ] {
+            let body = eq_body(expected_out);
+            let c = sha256(&body);
+            let (_, _, d) = base_tx(c, LockTime::unlocked(), u32::MAX);
+            let s = sign_for(&KEY1, &d, NetworkType::Regtest, SIGHASH_ALL);
+            assert_eq!(
+                eval_raw(
+                    &input_script(&[s, n_in.to_vec()], &body),
+                    c,
+                    LockTime::unlocked(),
+                    u32::MAX,
+                    &net
+                ),
+                Ok(())
+            );
+        }
+        let add_drop = [minimal_push(&pk1), vec![OP_CHECKPQSIGADD, 0x75, 0x51]].concat();
+        for bad_n in [&[0u8, 0, 0, 0, 1][..], &[0x00], &[0x01, 0x00], &[0x80]] {
+            assert!(matches!(
+                eval(&[vec![], bad_n.to_vec()], &add_drop),
+                Err(Error::Pq(_))
+            ));
+        }
+    }
+
+    /// Input push rules, argument/body/stack/opcount limits, `MINIMALIF`, clean stack,
+    /// legacy opcode prohibition (and FOOT-008 key data), disabled opcodes, and `OP_CLTV`
+    /// exercised through `CachedFfiTransaction::is_valid_pq`.
+    ///
+    /// Properties: N-T8, PP-41..PP-65, PP-28, PP-144.
+    #[test]
+    fn pq_script_limits_and_opcode_conformance_through_is_valid_pq() {
+        let net = regtest_network();
+
+        // Empty input script (no body) rejects; empty body with `[1]` accepts, with `[]` rejects.
+        assert!(matches!(
+            eval_raw(&[], sha256(&[]), LockTime::unlocked(), u32::MAX, &net),
+            Err(Error::Pq(_))
+        ));
+        assert_eq!(eval(&[vec![1]], &[]), Ok(()));
+        assert!(matches!(eval(&[], &[]), Err(Error::Pq(_))));
+
+        // Non-push opcode, non-minimal pushes, and truncated pushes in input script reject.
+        let drop_body = [0x75u8, 0x51];
+        let drop_push = minimal_push(&drop_body);
+        let dc = sha256(&drop_body);
+        for bad_prefix in [
+            vec![0x75],                                       // OP_DROP (non-push)
+            vec![0x01, 0x01], // non-minimal push of 1 (must be OP_1)
+            [&[0x4c, 75][..], &[0x55; 75]].concat(), // non-minimal PUSHDATA1
+            [&[0x4d, 0xff, 0x00][..], &[0x55; 255]].concat(), // non-minimal PUSHDATA2
+        ] {
+            let raw = [bad_prefix, drop_push.clone()].concat();
+            assert!(matches!(
+                eval_raw(&raw, dc, LockTime::unlocked(), u32::MAX, &net),
+                Err(Error::Pq(_))
+            ));
+        }
+        assert!(matches!(
+            eval_raw(
+                &[0x4c, 0x05, 0xaa],
+                dc,
+                LockTime::unlocked(),
+                u32::MAX,
+                &net
+            ),
+            Err(Error::Pq(_))
+        ));
+
+        // Argument size boundary: 7,812 and 7,813 accept; 7,814 rejects.
+        assert_eq!(eval(&[vec![9; MAX_ARGUMENT_BYTES - 1]], &drop_body), Ok(()));
+        assert_eq!(eval(&[vec![9; MAX_ARGUMENT_BYTES]], &drop_body), Ok(()));
+        assert!(matches!(
+            eval(&[vec![9; MAX_ARGUMENT_BYTES + 1]], &drop_body),
+            Err(Error::Pq(_))
+        ));
+
+        // Body size boundary: 9,999 and 10,000 accept; 10,001 rejects.
+        let sized_body = |total: usize| {
+            let mut b = vec![0x00, 0x63]; // OP_0 OP_IF
+            for _ in 0..19 {
+                b.extend(minimal_push(&[0xee; 520]));
+            }
+            let rest = total - b.len() - 2; // reserve OP_ENDIF OP_1
+            b.extend(minimal_push(&vec![0xee; rest - 1]));
+            b.extend([0x68, 0x51]);
+            assert_eq!(b.len(), total);
+            b
+        };
+        assert_eq!(eval(&[], &sized_body(MAX_BODY_BYTES - 1)), Ok(()));
+        assert_eq!(eval(&[], &sized_body(MAX_BODY_BYTES)), Ok(()));
+        assert!(matches!(
+            eval(&[], &sized_body(MAX_BODY_BYTES + 1)),
+            Err(Error::Pq(_))
+        ));
+
+        // Clean stack & alternate stack.
+        assert!(matches!(eval(&[vec![1]], &[0x75]), Err(Error::Pq(_)))); // 0 items
+        assert!(matches!(eval(&[], &[0x51, 0x51]), Err(Error::Pq(_)))); // 2 items
+        assert_eq!(eval(&[], &[0x51, 0x6b, 0x51]), Ok(())); // item left on altstack ignored
+
+        // MINIMALIF: OP_IF / OP_NOTIF accept only [] and [1].
+        for op in [0x63u8, 0x64] {
+            let body = [op, 0x68, 0x51];
+            assert_eq!(eval(&[vec![]], &body), Ok(()));
+            assert_eq!(eval(&[vec![1]], &body), Ok(()));
+            for other in [vec![0], vec![2], vec![0x80], vec![1, 0]] {
+                assert!(matches!(eval(&[other], &body), Err(Error::Pq(_))));
+            }
+        }
+
+        // Executed body pushes must be minimal and <= 520 bytes; skipped non-minimal passes,
+        // while skipped >520-byte push fails.
+        assert!(matches!(eval(&[], &[0x01, 0x01]), Err(Error::Pq(_))));
+        assert_eq!(
+            eval(&[], &[0x00, 0x63, 0x4c, 0x01, 0x55, 0x68, 0x51]),
+            Ok(())
+        );
+        assert_eq!(eval(&[], &minimal_push(&[0x55; 520])), Ok(()));
+        assert!(matches!(
+            eval(&[], &minimal_push(&[0x55; 521])),
+            Err(Error::Pq(_))
+        ));
+        assert!(matches!(
+            eval(
+                &[],
+                &[
+                    &[0x00, 0x63][..],
+                    &minimal_push(&[0x55; 521]),
+                    &[0x68, 0x51]
+                ]
+                .concat()
+            ),
+            Err(Error::Pq(_))
+        ));
+
+        // Legacy signature opcodes (0xac..=0xaf) fail executed or skipped, but pass as pushed
+        // 40-byte key data (FOOT-008).
+        for op in [0xacu8, 0xad, 0xae, 0xaf] {
+            assert!(matches!(eval(&[], &[0x51, op]), Err(Error::Pq(_))));
+            assert!(matches!(
+                eval(&[], &[0x00, 0x63, op, 0x68, 0x51]),
+                Err(Error::Pq(_))
+            ));
+            let mut key_with_op = [0x42u8; 40];
+            key_with_op[0] = op;
+            assert_eq!(
+                eval(
+                    &[],
+                    &[minimal_push(&key_with_op), vec![0x75, 0x51]].concat()
+                ),
+                Ok(())
+            );
+        }
+
+        // Disabled opcodes (including OP_CODESEPARATOR 0xab) and OP_VERIF fail even skipped;
+        // OP_RETURN fails executed and passes skipped; upgradable NOPs pass.
+        for op in [0x65u8, 0x66, 0x7e, 0xab] {
+            assert!(matches!(
+                eval(&[], &[0x00, 0x63, op, 0x68, 0x51]),
+                Err(Error::Pq(_))
+            ));
+        }
+        assert!(matches!(eval(&[], &[0x51, 0x6a]), Err(Error::Pq(_))));
+        assert_eq!(eval(&[], &[0x00, 0x63, 0x6a, 0x68, 0x51]), Ok(()));
+        for nop in [0xb0u8, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9] {
+            assert_eq!(eval(&[], &[0x51, nop]), Ok(()));
+        }
+
+        // Operation count boundary: 201 ops accept vs 202 ops reject; PQ check opcodes count when skipped.
+        assert_eq!(eval(&[], &[vec![0x61; 201], vec![0x51]].concat()), Ok(()));
+        assert!(matches!(
+            eval(&[], &[vec![0x61; 202], vec![0x51]].concat()),
+            Err(Error::Pq(_))
+        ));
+        assert_eq!(
+            eval(
+                &[],
+                &[&[0x00, 0x63][..], &[OP_CHECKPQSIG; 199], &[0x68, 0x51]].concat()
+            ),
+            Ok(())
+        );
+        assert!(matches!(
+            eval(
+                &[],
+                &[&[0x00, 0x63][..], &[OP_CHECKPQSIG; 200], &[0x68, 0x51]].concat()
+            ),
+            Err(Error::Pq(_))
+        ));
+
+        // Combined primary + alternate stack byte limit: 1,048,576 accepts; 1,048,577 rejects.
+        // Start with [pad, 3*7813B] (~25 KiB input script, well within the 170 KiB cap), duplicate
+        // onto both altstack (10 items) and main stack (124 items) so combined bytes hit `total`.
+        let on_alt = [
+            &[0x6fu8; 4][..], // 4 * OP_3DUP -> [pad, 15 * 7813B]
+            &[0x6b; 10],      // 10 * OP_TOALTSTACK -> main [pad, 5], alt [10]
+            &[0x6f; 39],      // 39 * OP_3DUP -> main [pad, 122], alt [10]
+            &[0x6e; 1],       // 1 * OP_2DUP -> peak: main [pad, 124] + alt [10] = pad + 134 * 7813B
+            &[0x6d; 62],      // 62 * OP_2DROP -> main [pad]
+            &[0x6c; 10],      // 10 * OP_FROMALTSTACK -> main [pad, 10]
+            &[0x6d; 5],       // 5 * OP_2DROP -> main [pad] (truthy, clean stack)
+        ]
+        .concat();
+        for (total, should_pass) in [(MAX_STACK_BYTES, true), (MAX_STACK_BYTES + 1, false)] {
+            let pad = total - 134 * MAX_ARGUMENT_BYTES;
+            let mut args = vec![vec![3u8; pad]];
+            args.extend(vec![vec![3u8; MAX_ARGUMENT_BYTES]; 3]);
+            let res = eval(&args, &on_alt);
+            assert_eq!(res.is_ok(), should_pass, "stack bytes = {total}: {res:?}");
+        }
+
+        // OP_CHECKLOCKTIMEVERIFY through `is_valid_pq`.
+        let cltv_50 = [minimal_push(&[50]), vec![0xb1, 0x75, 0x51]].concat();
+        let c50 = sha256(&cltv_50);
+        let raw_50 = input_script(&[], &cltv_50);
+        assert_eq!(
+            eval_raw(&raw_50, c50, LockTime::Height(Height(50)), 0, &net),
+            Ok(())
+        );
+        assert!(matches!(
+            eval_raw(&raw_50, c50, LockTime::Height(Height(49)), 0, &net),
+            Err(Error::Pq(_))
+        ));
+        // Final sequence (u32::MAX) disables lock_time so CLTV must fail.
+        assert!(matches!(
+            eval_raw(&raw_50, c50, LockTime::Height(Height(50)), u32::MAX, &net),
+            Err(Error::Pq(_))
+        ));
+        // LockTime kind mismatch (timestamp vs height) must fail CLTV.
+        assert!(matches!(
+            eval_raw(&raw_50, c50, LockTime::min_lock_time_timestamp(), 0, &net),
+            Err(Error::Pq(_))
+        ));
+    }
+
+    /// Check budget boundaries (`15,623` vs `15,624` bytes for two checks of a copied signature;
+    /// 20 vs 21 checks cap) and 2-of-3 threshold subsets through `CachedFfiTransaction::is_valid_pq`.
+    ///
+    /// Properties: N-T8, PP-3, PP-46, PP-67, PP-78, PP-79, PP-100.
+    #[test]
+    fn pq_check_budget_and_threshold_conformance_through_is_valid_pq() {
+        let net = regtest_network();
+        let pk1 = KEY1.public_key();
+        let pk2 = KEY2.public_key();
+        let pk3 = KEY3.public_key();
+
+        // 1. Copied signature checked twice: L = 15,623 -> budget 1 (reject); L = 15,624 -> budget 2 (accept).
+        let dup_body = [
+            vec![0x76], // OP_DUP
+            minimal_push(&pk1),
+            vec![OP_CHECKPQSIGVERIFY],
+            minimal_push(&pk1),
+            vec![OP_CHECKPQSIG, 0x77], // OP_NIP drops padding
+        ]
+        .concat();
+        let c_dup = sha256(&dup_body);
+        let (_, _, d_dup) = base_tx(c_dup, LockTime::unlocked(), u32::MAX);
+        let sig_dup = sign_for(&KEY1, &d_dup, NetworkType::Regtest, SIGHASH_ALL);
+        let fixed = input_script(&[vec![], sig_dup.clone()], &dup_body).len();
+        for (target_len, should_pass) in [(15_623usize, false), (15_624, true)] {
+            let pad = target_len - fixed - 2;
+            let raw = input_script(&[vec![0x55; pad], sig_dup.clone()], &dup_body);
+            assert_eq!(raw.len(), target_len);
+            let res = eval_raw(&raw, c_dup, LockTime::unlocked(), u32::MAX, &net);
+            assert_eq!(res.is_ok(), should_pass, "L = {target_len}: {res:?}");
+        }
+
+        // 2. Cap at MAX_INPUT_CHECKS (20): 20 valid checks accept, 21 reject even with budget bytes.
+        for checks in [MAX_INPUT_CHECKS, MAX_INPUT_CHECKS + 1] {
+            let mut body = Vec::new();
+            for _ in 0..checks {
+                body.extend(minimal_push(&pk1));
+                body.push(OP_CHECKPQSIGVERIFY);
+            }
+            body.push(0x51);
+            let c = sha256(&body);
+            let (_, _, d) = base_tx(c, LockTime::unlocked(), u32::MAX);
+            let sig = sign_for(&KEY1, &d, NetworkType::Regtest, SIGHASH_ALL);
+            let raw = input_script(&vec![sig; checks], &body);
+            let res = eval_raw(&raw, c, LockTime::unlocked(), u32::MAX, &net);
+            assert_eq!(
+                res.is_ok(),
+                checks <= MAX_INPUT_CHECKS,
+                "{checks} checks: {res:?}"
+            );
+        }
+
+        // 3. 2-of-3 threshold across all 8 signer subsets: exact weight 2 accepts, 0/1/3 reject.
+        let mut thresh_body = Vec::new();
+        thresh_body.extend(minimal_push(&pk1));
+        thresh_body.push(OP_CHECKPQSIG);
+        thresh_body.extend(minimal_push(&pk2));
+        thresh_body.push(OP_CHECKPQSIGADD);
+        thresh_body.extend(minimal_push(&pk3));
+        thresh_body.push(OP_CHECKPQSIGADD);
+        thresh_body.extend([0x52, 0x9c]); // OP_2 OP_NUMEQUAL
+        assert_eq!(thresh_body.len(), 128);
+        let c_thresh = sha256(&thresh_body);
+        let (_, _, d_thresh) = base_tx(c_thresh, LockTime::unlocked(), u32::MAX);
+        let sigs = [
+            sign_for(&KEY1, &d_thresh, NetworkType::Regtest, SIGHASH_ALL),
+            sign_for(&KEY2, &d_thresh, NetworkType::Regtest, SIGHASH_ALL),
+            sign_for(&KEY3, &d_thresh, NetworkType::Regtest, SIGHASH_ALL),
+        ];
+        for mask in 0u8..8 {
+            // Arguments are pushed in reverse key order: key 3 at bottom, key 1 on top.
+            let args: Vec<Vec<u8>> = (0..3)
+                .rev()
+                .map(|i| {
+                    if (mask & (1 << i)) != 0 {
+                        sigs[i].clone()
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .collect();
+            let raw = input_script(&args, &thresh_body);
+            let res = eval_raw(&raw, c_thresh, LockTime::unlocked(), u32::MAX, &net);
+            assert_eq!(
+                res.is_ok(),
+                mask.count_ones() == 2,
+                "2-of-3 mask {mask:#05b}: {res:?}"
+            );
+        }
+    }
+
+    /// Input script size limit at the pinned 170 KiB Common cap
+    /// (`zcash_script::pq::MAX_INPUT_SCRIPT_BYTES == 174_080` from `#2930` / Common `ae5f68ebe`,
+    /// tightened from 524,288 bytes to match `zcash/zips#1518` HEAD): 174,079 and 174,080 accept,
+    /// while 174,081 rejects.
+    ///
+    /// Properties: N-T8, PP-1, PP-41.
+    #[test]
+    fn pq_input_script_size_boundary_at_pinned_common_limit() {
+        const _: () = assert!(MAX_INPUT_SCRIPT_BYTES == 174_080);
+
+        let net = regtest_network();
+        let full_fillers = MAX_INPUT_SCRIPT_BYTES / (MAX_ARGUMENT_BYTES + 3);
+        let total_fillers = full_fillers + 1;
+        let mut body = vec![0x6d; total_fillers / 2]; // OP_2DROP
+        if total_fillers % 2 == 1 {
+            body.push(0x75); // OP_DROP
+        }
+        body.push(0x51); // OP_1
+        let c = sha256(&body);
+        let body_push_len = minimal_push(&body).len();
+
+        for (target, should_pass) in [
+            (MAX_INPUT_SCRIPT_BYTES - 1, true),
+            (MAX_INPUT_SCRIPT_BYTES, true),
+            (MAX_INPUT_SCRIPT_BYTES + 1, false),
+        ] {
+            let pad_bytes = target - full_fillers * (MAX_ARGUMENT_BYTES + 3) - body_push_len - 3;
+            let mut args = vec![vec![7u8; MAX_ARGUMENT_BYTES]; full_fillers];
+            args.push(vec![7u8; pad_bytes]);
+            let raw = input_script(&args, &body);
+            assert_eq!(raw.len(), target);
+            let res = eval_raw(&raw, c, LockTime::unlocked(), u32::MAX, &net);
+            if should_pass {
+                assert_eq!(res, Ok(()), "170 KiB cap target = {target}");
+            } else {
+                let expected = format!("PQ input exceeds {MAX_INPUT_SCRIPT_BYTES} bytes");
+                assert!(
+                    matches!(&res, Err(Error::Pq(msg)) if msg.contains(&expected)),
+                    "170 KiB cap target = {target}: {res:?}"
+                );
+            }
+        }
+    }
+}

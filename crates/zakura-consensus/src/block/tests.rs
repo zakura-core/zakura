@@ -4598,3 +4598,62 @@ async fn an_invalid_mined_block_leaves_a_rival_claim_in_force() {
     .await
     .expect("invalid mined block test must finish");
 }
+
+/// Verifies that `SemanticBlockVerifier` (`Request::Prepare`) accumulates signature operations
+/// across every transaction including the last one, accepting 19,999 and 20,000 and rejecting
+/// 20,001 with `TooManyTransparentSignatureOperations`.
+///
+/// Properties: N-T4, PP-91, PP-92.
+#[tokio::test]
+async fn bonsai_block_totals_include_the_last_transaction_at_the_limit() {
+    let _guard = zakura_test::init();
+    let network = librustzcash_conversion_test_network(NetworkUpgrade::Nu5);
+    let block = Arc::new(nu5_prepared_test_block(
+        &network,
+        Some(LockTime::unlocked()),
+    ));
+    assert_eq!(block.transactions.len(), 2);
+    for (first, last) in [(19_996u32, 3u32), (19_997, 3), (19_998, 3)] {
+        let state = service_fn(|request| async move {
+            Ok::<_, BoxError>(match request {
+                zs::Request::KnownBlock(_) => zs::Response::KnownBlock(None),
+                zs::Request::CheckParentInputs { .. } => {
+                    zs::Response::ParentInputs(zs::ParentInputs::Inconclusive)
+                }
+                zs::Request::CheckBlockProposalValidity(_) => zs::Response::ValidBlockProposal,
+                _ => panic!("unexpected state request {request:?}"),
+            })
+        });
+        let transaction = service_fn(move |request| async move {
+            let mut response = accept_block_transaction(request);
+            let tx::Response::Block {
+                miner_fee, sigops, ..
+            } = &mut response
+            else {
+                unreachable!()
+            };
+            *sigops = if miner_fee.is_none() { first } else { last };
+            Ok::<_, BoxError>(response)
+        });
+        let result = SemanticBlockVerifier::new(
+            &network,
+            crate::transaction::boxed_state(state),
+            crate::transaction::boxed_transaction_verifier(transaction),
+        )
+        .oneshot(Request::Prepare {
+            block: block.clone().into(),
+            source: PreparedCandidateSource::ServerTemplate,
+        })
+        .await;
+        if first + last <= MAX_BLOCK_SIGOPS {
+            result.unwrap();
+        } else {
+            assert!(
+                matches!(result, Err(VerifyBlockError::Block {
+                    source: BlockError::TooManyTransparentSignatureOperations { sigops, .. }
+                }) if sigops == first + last),
+                "{result:?}"
+            );
+        }
+    }
+}

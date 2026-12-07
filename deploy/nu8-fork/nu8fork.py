@@ -428,13 +428,27 @@ def cmd_reset(config: dict, args) -> int:
 
     systemctl("start", f"{FORK_UNIT}.service")
     cookie = admin_cookie(config, record)
-    info = wait_for_rpc(config["node"]["admin_rpc"], cookie=cookie)
-    if info["bestblockhash"] != tip["hash"]:
-        raise ForkError(f"the fork opened at {info['bestblockhash']}, expected the seed tip "
-                        f"{tip['hash']}")
+    wait_for_rpc(config["node"]["admin_rpc"], cookie=cookie)
+    # The seed can take a block between the freshness check and its stop, so the fork
+    # point is the tip of the clone, which must still be below NU8.
+    opened = tip_of(config["node"]["admin_rpc"], cookie=cookie)
+    if not tip["height"] <= opened["height"] < record["nu8_height"]:
+        raise ForkError(f"the fork opened at height {opened['height']}, outside "
+                        f"{tip['height']}..{record['nu8_height'] - 1}")
+    record["seed"] = {key: opened[key] for key in ("height", "hash", "time")}
+    current_record_path(config).write_text(json.dumps(record, indent=2) + "\n")
     # Activate NU8 and mature one coinbase output for the faucet before anyone connects.
-    blocks = config["fork"]["nu8_offset"] + COINBASE_MATURITY
-    rpc(config["node"]["admin_rpc"], "generate", [blocks], cookie=cookie, timeout=600)
+    blocks = record["nu8_height"] - opened["height"] + COINBASE_MATURITY
+    # `generate` fails until the node activates its mempool, a few seconds after it opens.
+    deadline = time.monotonic() + 120
+    while True:
+        try:
+            rpc(config["node"]["admin_rpc"], "generate", [blocks], cookie=cookie, timeout=600)
+            break
+        except ForkError as error:
+            if "mempool is not active" not in str(error) or time.monotonic() > deadline:
+                raise
+            time.sleep(3)
     systemctl("start", f"{FORK_ZTREAMER_UNIT}.service", f"{MINER_UNIT}.timer")
     write_manifest(config, record)
     print(f"[reset] {name} is up: NU8 at {record['nu8_height']}, "

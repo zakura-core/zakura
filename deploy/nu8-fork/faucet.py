@@ -17,11 +17,13 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Callable
 
-# A Testnet base58 transparent address (`tm…` or `t2…`) or a Testnet PQ address.
-ADDRESS = re.compile(r"t[m2][1-9A-HJ-NP-Za-km-z]{33}|tutest1[02-9ac-hj-np-z]{20,200}")
 MAX_BODY = 1024
 
 
+def address_pattern(pq_hrp: str) -> re.Pattern:
+    """A test network's base58 transparent address (`tm…` or `t2…`), or a PQ address
+    with the network's human-readable part (`tutest` or `turegtest`)."""
+    return re.compile(rf"t[m2][1-9A-HJ-NP-Za-km-z]{{33}}|{pq_hrp}1[02-9ac-hj-np-z]{{20,200}}")
 def client_key(ip: str) -> str:
     """The rate-limit key for a client IP: the IPv4 address, or the IPv6 /64, since
     one IPv6 host can use every address in its /64."""
@@ -63,9 +65,11 @@ class Limiter:
 
 class Faucet:
     """Checks a request against the limits and pays it through `pay(address, value)`,
-    which returns the payment's txid."""
+    which returns the payment's txid. `pq_hrp` names the network's PQ addresses."""
 
-    def __init__(self, settings: dict, pay: Callable[[str, int], str]):
+    def __init__(self, settings: dict, pay: Callable[[str, int], str], pq_hrp: str):
+        self.address = address_pattern(pq_hrp)
+        self.hint = f"tm…, t2… or {pq_hrp}1…"
         self.value = settings["value"]
         self.limiter = Limiter(settings["cooldown_minutes"] * 60, settings["per_hour"])
         self.pay = pay
@@ -74,12 +78,12 @@ class Faucet:
     def info(self) -> dict:
         return {"value": self.value, "cooldownMinutes": self.limiter.cooldown / 60,
                 "perHour": self.limiter.per_hour,
-                "usage": 'POST {"address": "<tm…, t2… or tutest1… address>"}'}
+                "usage": f'POST {{"address": "<{self.hint} address>"}}'}
 
     def request(self, ip: str, address: str, now: float) -> tuple[int, dict]:
         """Returns the HTTP status and JSON body for one payment request."""
-        if not isinstance(address, str) or not ADDRESS.fullmatch(address):
-            return 400, {"error": "expected a Testnet transparent (tm…, t2…) or PQ (tutest1…) address"}
+        if not isinstance(address, str) or not self.address.fullmatch(address):
+            return 400, {"error": f"expected a {self.hint} address"}
         with self.lock:
             wait = self.limiter.take([client_key(ip), address], now)
             if wait:

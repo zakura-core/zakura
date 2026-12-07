@@ -101,6 +101,13 @@ refill: every generation's miner funds it from its first block.
 curl -s https://<host>/v1/faucet -d '{"address": "tm…"}'
 ```
 
+The optional `[devnet_faucet]` section adds a `pqnet-faucet` unit that does the
+same for the shared PQ devnet at `https://<host>/v1/devnet-faucet`. It pays
+`tm…`, `t2…` or `turegtest1…` addresses from the devnet's own anyone-can-spend
+coinbase over its public RPC, so nothing runs on the devnet's host. It picks
+the coin itself and passes `--outpoint`, so it never mines there. Right after
+a devnet restart it has nothing to pay until block 101.
+
 ## Block pace
 
 Measured on 2026-12-07 with forks of Testnet at 4,708,035, on one Mac Studio:

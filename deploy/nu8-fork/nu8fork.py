@@ -24,6 +24,7 @@ import argparse
 import base64
 import datetime
 import json
+import random
 import shutil
 import subprocess
 import sys
@@ -47,6 +48,7 @@ FORK_UNIT = "nu8-fork"
 FORK_ZTREAMER_UNIT = "nu8-fork-ztreamer"
 MINER_UNIT = "nu8-fork-miner"
 FAUCET_UNIT = "nu8-fork-faucet"
+DEVNET_FAUCET_UNIT = "pqnet-faucet"
 
 # Blocks before a coinbase output can be spent. A reset mines this many at once, so the
 # faucet can pay from the first coinbase immediately.
@@ -219,7 +221,7 @@ def render_units(config: dict, script: Path) -> dict[str, str]:
             args += ["--remote-rpc-cookie", str(cookie)]
         return " ".join(args)
 
-    return {
+    units = {
         f"{SEED_UNIT}.service": service(
             "NU8 fork seed: public Testnet archive node",
             f"{bin_dir}/zakurad-seed -c {ETC}/seed.toml start"),
@@ -250,6 +252,11 @@ def render_units(config: dict, script: Path) -> dict[str, str]:
             f"OnUnitActiveSec={config['fork']['block_interval_seconds']}s\n"
             "AccuracySec=1s\n\n[Install]\nWantedBy=timers.target\n"),
     }
+    if "devnet_faucet" in config:
+        units[f"{DEVNET_FAUCET_UNIT}.service"] = service(
+            "Web faucet for the shared PQ devnet",
+            f"/usr/bin/python3 {script} --config {ETC}/fork.toml faucet --devnet")
+    return units
 
 
 # --------------------------------------------------------------------------- #
@@ -326,13 +333,16 @@ def admin_cookie(config: dict, record: dict) -> Path:
 # --------------------------------------------------------------------------- #
 
 def render_caddyfile(config: dict) -> str:
-    """Caddy's site: gRPC requests go to the fork's ztreamer, /v1/faucet to the faucet,
-    and the rest to the manifest.
+    """Caddy's site: gRPC requests go to the fork's ztreamer, /v1/faucet and
+    /v1/devnet-faucet to the faucets, and the rest to the manifest.
 
     One TLS name and port serve both, so a wallet and the Networks page use the same
     host. The manifest allows any origin, since the Bonsai site reads it from its own.
     """
     host = config["public"]["host"]
+    devnet = (f"\thandle /v1/devnet-faucet {{\n"
+              f"\t\treverse_proxy {config['devnet_faucet']['listen']}\n\t}}\n"
+              if "devnet_faucet" in config else "")
     return f"""{host} {{
 	@grpc header Content-Type application/grpc*
 	handle @grpc {{
@@ -341,7 +351,7 @@ def render_caddyfile(config: dict) -> str:
 	handle /v1/faucet {{
 		reverse_proxy {config["faucet"]["listen"]}
 	}}
-	handle /v1/* {{
+{devnet}	handle /v1/* {{
 		header Access-Control-Allow-Origin *
 		header Cache-Control no-store
 		header Content-Type application/json
@@ -479,17 +489,41 @@ def cmd_mine(config: dict, args) -> int:
     return 0
 
 
+def pay(config: dict, node_rpc: str, address: str, value: int, *extra: str) -> dict:
+    """Pay `value` zats to a PQ or transparent address from the node's mature OP_TRUE
+    outputs through pqnet-smoke, and return its JSON summary of the payment. The
+    node's next block mines it."""
+    result = run(f"{config['paths']['bin']}/pqnet-smoke", "--rpc", f"http://{node_rpc}",
+                 *extra, "--to", address, "--value", str(value), timeout=120)
+    return json.loads(result.stdout.strip().splitlines()[-1])
+
+
 def fund(config: dict, address: str, value: int) -> dict:
-    """Pay `value` zats to a PQ or transparent address from mature coinbase, and return
-    pqnet-smoke's JSON summary of the payment. The next block mines it."""
+    """Pay an address on the fork. With the admin cookie, pqnet-smoke may mine blocks
+    to mature an output if none is."""
     record = current_generation(config)
     if record is None:
         raise ForkError("no fork generation yet; run `reset`")
-    result = run(f"{config['paths']['bin']}/pqnet-smoke",
-                 "--rpc", f"http://{config['node']['admin_rpc']}",
-                 "--rpc-cookie", str(admin_cookie(config, record)),
-                 "--to", address, "--value", str(value), timeout=120)
-    return json.loads(result.stdout.strip().splitlines()[-1])
+    return pay(config, config["node"]["admin_rpc"], address, value,
+               "--rpc-cookie", str(admin_cookie(config, record)))
+
+
+def fund_devnet(config: dict, address: str, value: int) -> dict:
+    """Pay an address on the shared PQ devnet through its public RPC. Names the output
+    to spend, so pqnet-smoke never mines there: the devnet's owners run its miner."""
+    node_rpc = config["devnet_faucet"]["rpc"]
+    tip = rpc(node_rpc, "getblockcount")
+    coins = rpc(node_rpc, "getaddressutxos", [{"addresses": [config["fork"]["miner_address"]]}])
+    # Margin for the fee and change; pqnet-smoke checks the exact amount.
+    mature = [coin for coin in coins if coin["height"] + COINBASE_MATURITY <= tip
+              and coin["satoshis"] >= value + 1_000_000]
+    if not mature:
+        raise ForkError("no mature devnet coins; after a devnet restart the first ones "
+                        f"mature at block {COINBASE_MATURITY + 1}")
+    # Random, so the faucet rarely picks a coin another devnet user is spending.
+    coin = random.choice(mature)
+    return pay(config, node_rpc, address, value,
+               "--outpoint", f"{coin['txid']}:{coin['outputIndex']}")
 
 
 def cmd_fund(config: dict, args) -> int:
@@ -498,10 +532,13 @@ def cmd_fund(config: dict, args) -> int:
 
 
 def cmd_faucet(config: dict, args) -> int:
-    """Serve the web faucet; see faucet.py."""
-    settings = config["faucet"]
+    """Serve the fork's web faucet, or with --devnet the shared PQ devnet's; see faucet.py."""
+    if args.devnet:
+        settings, payer, pq_hrp = config["devnet_faucet"], fund_devnet, "turegtest"
+    else:
+        settings, payer, pq_hrp = config["faucet"], fund, "tutest"
     faucet.serve(settings["listen"], faucet.Faucet(
-        settings, lambda address, value: fund(config, address, value)["txid"]))
+        settings, lambda address, value: payer(config, address, value)["txid"], pq_hrp))
     return 0
 
 
@@ -572,7 +609,7 @@ def cmd_status(config: dict, args) -> int:
     print(f"NU8       {nu8['status']} at {nu8['activationheight']}" if nu8 else
           "NU8       missing: the node is not an nu8-private build")
     for unit in (SEED_UNIT, SEED_ZTREAMER_UNIT, FORK_UNIT, FORK_ZTREAMER_UNIT,
-                 f"{MINER_UNIT}.timer", FAUCET_UNIT):
+                 f"{MINER_UNIT}.timer", FAUCET_UNIT, DEVNET_FAUCET_UNIT):
         print(f"{unit:<20} {'active' if is_active(unit) else 'INACTIVE'}")
     return 0
 
@@ -595,8 +632,10 @@ def main() -> int:
     fund.add_argument("--value", type=int, default=10_000_000,
                       help="zatoshis to pay (default 0.1 ZEC)")
     fund.set_defaults(func=cmd_fund)
-    sub.add_parser("faucet", help="serve the web faucet (run by its unit)").set_defaults(
-        func=cmd_faucet)
+    serve = sub.add_parser("faucet", help="serve a web faucet (run by its unit)")
+    serve.add_argument("--devnet", action="store_true",
+                       help="pay on the shared PQ devnet instead of the fork")
+    serve.set_defaults(func=cmd_faucet)
 
     args = cli.parse_args()
     try:

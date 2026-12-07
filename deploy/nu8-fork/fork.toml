@@ -75,3 +75,14 @@ cooldown_minutes = 10
 # All callers together. The chain matures 144 coinbase outputs an hour, so this stays
 # below that, and payments don't have to mine early to find a mature output.
 per_hour = 60
+
+# Optional: a second faucet for the shared PQ devnet (pqnet), served at
+# https://<host>/v1/devnet-faucet. It pays from the devnet's own OP_TRUE coinbase
+# through its public RPC, so nothing runs on the devnet's host, and it names the coin
+# to spend so it never mines there. Remove the section to drop it.
+[devnet_faucet]
+listen = "127.0.0.1:9181"
+rpc = "68.183.126.12:18232"
+value = 20_000_000
+cooldown_minutes = 10
+per_hour = 60

@@ -3,6 +3,7 @@
 import sys
 import tomllib
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -72,6 +73,8 @@ class RenderTest(unittest.TestCase):
         self.assertIn("root * /var/www/nu8-fork", site)
         self.assertIn("Access-Control-Allow-Origin *", site)
         self.assertIn("handle /v1/faucet {\n\t\treverse_proxy 127.0.0.1:9180", site)
+        self.assertIn("handle /v1/devnet-faucet {\n\t\treverse_proxy 127.0.0.1:9181", site)
+        self.assertIn("faucet --devnet", nu8fork.render_units(CONFIG, Path("/x.py"))["pqnet-faucet.service"])
         self.assertIn("nu8fork.py --config /etc/nu8-fork/fork.toml faucet",
                       nu8fork.render_units(CONFIG, Path("/opt/nu8fork.py"))["nu8-fork-faucet.service"])
 
@@ -84,7 +87,7 @@ class FaucetTest(unittest.TestCase):
     def faucet(self, **settings):
         self.paid = []
         pay = lambda address, value: self.paid.append((address, value)) or "ab" * 32
-        return faucet.Faucet({**CONFIG["faucet"], **settings}, pay)
+        return faucet.Faucet({**CONFIG["faucet"], **settings}, pay, "tutest")
 
     def test_pays_a_transparent_or_pq_address_once_per_cooldown(self):
         tap = self.faucet()
@@ -113,9 +116,29 @@ class FaucetTest(unittest.TestCase):
 
     def test_rejects_anything_but_a_testnet_address_before_paying(self):
         tap = self.faucet()
-        for address in ("u1abc", "t1" + "x" * 33, TM + " --value 1", None, PQ.upper()):
+        for address in ("u1abc", "t1" + "x" * 33, TM + " --value 1", None, PQ.upper(),
+                        PQ.replace("tutest1", "turegtest1")):
             self.assertEqual(tap.request("1.2.3.4", address, 0)[0], 400)
         self.assertEqual(self.paid, [])
+
+    def test_devnet_faucet_takes_regtest_pq_addresses(self):
+        tap = faucet.Faucet(CONFIG["devnet_faucet"], lambda address, value: "cd" * 32, "turegtest")
+        self.assertEqual(tap.request("1.2.3.4", PQ.replace("tutest1", "turegtest1"), 0)[0], 200)
+        self.assertEqual(tap.request("5.6.7.8", PQ, 0)[0], 400)
+
+    def test_devnet_faucet_never_lets_pqnet_smoke_mine(self):
+        calls = []
+        utxos = [{"txid": "ee" * 32, "outputIndex": 0, "satoshis": 26_000_000, "height": 1},
+                 {"txid": "ff" * 32, "outputIndex": 0, "satoshis": 26_000_000, "height": 150}]
+        rpc = lambda addr, method, params=None, **_: 200 if method == "getblockcount" else utxos
+        pay = lambda config, node_rpc, address, value, *extra: calls.append(extra) or {"txid": "x"}
+        with mock.patch.object(nu8fork, "rpc", rpc), mock.patch.object(nu8fork, "pay", pay):
+            nu8fork.fund_devnet(CONFIG, TM, 20_000_000)
+            # Only the coin from block 1 is mature at tip 200, and the call names it.
+            self.assertEqual(calls, [("--outpoint", f"{'ee' * 32}:0")])
+            utxos.pop(0)
+            with self.assertRaises(nu8fork.ForkError):
+                nu8fork.fund_devnet(CONFIG, TM, 20_000_000)
 
 
 if __name__ == "__main__":

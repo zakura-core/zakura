@@ -993,7 +993,7 @@ async fn signed_single_key_v7_spend_passes_block_proposal_admission() {
             .unwrap();
         assert_eq!(
             hex::encode(digest.0),
-            "9bc7041742ef2285b4e466bca7114c6cfe0560f9218d494224c831ab4f740b39"
+            "8e692eef168865445aa7c97269f59efaf6e3bac0d057c12005a0b971dccb4931"
         );
         let mut sig = key
             .sign(
@@ -1010,7 +1010,7 @@ async fn signed_single_key_v7_spend_passes_block_proposal_admission() {
         v7_fields.pq_inputs[0].unlock_script = transparent::Script::new(&unlock);
         assert_eq!(
             hex::encode(tx.hash().0),
-            "5f1376dc451a0b0102e0ca1d6603d006ab716513b0dc2cfc19f12b78043e4b32"
+            "c588dc3e0f2615a3f8ff3ba96901fc0794c80f25c21ffecd8e7f24ac038cf37a"
         );
         tx
     };

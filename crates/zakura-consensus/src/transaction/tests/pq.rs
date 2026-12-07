@@ -1854,9 +1854,10 @@ async fn a_valid_pq_spend_one_block_before_nu8_fails_without_a_script_error() {
 /// for `signing_network` and checks wire bytes, digests, Common verification, and normal
 /// Zakura block admission against independently computed ZIP expected values.
 ///
-/// The original ZIP calculator supplied the transaction ID. For Bonsai 0.4.0-rc.1,
-/// the independent Python verifier checked each signature and Python independently
-/// recomputed the script commitment, wire hash and authorization digest. The fixture
+/// For Bonsai 0.4.0-rc.1, the independent Python verifier checked each signature and Python
+/// independently recomputed the script commitment. For the final v7 version group ID
+/// `0x8787_A320`, Common's Python ZIP 248 oracle (`scripts/zip248/oracle.py`) recomputed the
+/// transaction ID and authorization digests from the wire bytes. The fixture
 /// uses `seed = [3; 60]`, outpoint `[7; 32]:0`, a 100-zatoshi
 /// Bonsai coin paying 90 zatoshis to `OP_1` and 10 zatoshis fee, `expiry_height = 100`,
 /// `lock_time = 0`, `sequence = 0`, draft NU8 branch ID `0x42e13092`.
@@ -1958,8 +1959,8 @@ async fn signed_single_key_v7_spend_matches_independent_oracle_common_and_block_
         hex::encode(commitment),
         "01c84ccfd31713481e5a7cd512c3b7d408933931472c0ac758aeba736dfa0394"
     );
-    let expected_txid = "5f1376dc451a0b0102e0ca1d6603d006ab716513b0dc2cfc19f12b78043e4b32";
-    let expected_sighash = "9bc7041742ef2285b4e466bca7114c6cfe0560f9218d494224c831ab4f740b39";
+    let expected_txid = "c588dc3e0f2615a3f8ff3ba96901fc0794c80f25c21ffecd8e7f24ac038cf37a";
+    let expected_sighash = "8e692eef168865445aa7c97269f59efaf6e3bac0d057c12005a0b971dccb4931";
 
     let coin = PqOutput {
         value: 100u64.try_into().unwrap(),
@@ -1975,18 +1976,18 @@ async fn signed_single_key_v7_spend_matches_independent_oracle_common_and_block_
     for (signing_network, expected_auth, expected_wire_sha256) in [
         (
             NetworkType::Main,
-            "ba2ce78def9405c28e924af91c5462a4755d38428a049f7489303c1ee34bd621",
-            "bd9ef4363440541a9da2bb63642b62e4fd2dca1fc418320f398448548c0411b1",
+            "91b25807ca70fe38a4b7b0f70abb623f9cde742a8f15116ded84c4627bcde1c4",
+            "29570c5759e37843353d78a9a0f29491b396c395c0957211109c5346e475ac34",
         ),
         (
             NetworkType::Test,
-            "a224f04b1ca5b265e00fb24482018577f323725f4a51197fbadad3192dc0ad3f",
-            "fba9113af8657a2db0217651d00e6e56373551f4beb4a92816f44e04c3a0c774",
+            "4306afa00af303d5efae3d8e990274cdccf718db9051d1dcfe84c84a3630be13",
+            "08a8d1785f3e71fc369f46d8e14a0b88090898900438b6b4b223d12e5fdbdecd",
         ),
         (
             NetworkType::Regtest,
-            "d5db9ec6f9f65b8f891852f232eb6ce3f96d70a8997c0b55c8a4cb1ab001b809",
-            "458352f7a3d2688f287c185d5c931b3f08bbcd20ea90b60bf708f3da323274e5",
+            "d09fa310f3b6a36ff4d36e9e6ac2f1c44e124d9bb766aa5a26029bef427f50fb",
+            "7a2a00042a757ba7aca419270832ce9a6939eb7a7b87be42a84115448b94d215",
         ),
     ] {
         let mut tx = Transaction::V7 {

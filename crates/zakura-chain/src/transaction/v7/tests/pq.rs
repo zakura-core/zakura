@@ -189,7 +189,7 @@ fn the_legacy_only_transaction_matches_the_common_vectors() {
     let _init_guard = zakura_test::init();
 
     let wire = hex::decode(concat!(
-        "07000080f7ffffff9230e14264000000020000f40100000000000005000cfeffffffffffff010000",
+        "0700008020a387879230e14264000000020000f40100000000000005000cfeffffffffffff010000",
         "4401010101010101010101010101010101010101010101010101010101010101010100000000ffff",
         "ffff022c010000000000000152c80000000000000001530000b6c62d000100000401000151",
     ))
@@ -198,7 +198,7 @@ fn the_legacy_only_transaction_matches_the_common_vectors() {
     assert_eq!(encode(&tx), wire, "re-encodes to the same bytes");
     assert_eq!(
         hex::encode(tx.hash().0),
-        "8460c2d3554b0903b809db4e5831b1a4d345ac11b36e35c321177b87843db871"
+        "ae82679326a1ce37612a76e988b844714605c02204bc70bdbdd645725bfb71f9"
     );
     assert_eq!(
         hex::encode(tx.auth_digest().expect("v7 has an auth digest").0),
@@ -566,7 +566,7 @@ mod with_pq {
     /// `zcash_primitives`): one legacy input, two legacy outputs, two PQ inputs and two PQ
     /// outputs, all in the transparent bundle.
     const MIXED_TX: &str = concat!(
-        "07000080f7ffffff9230e14264000000020000e803000000000000050018fcffffffffffff010000",
+        "0700008020a387879230e14264000000020000e803000000000000050018fcffffffffffff010000",
         "e801010101010101010101010101010101010101010101010101010101010101010100000000ffff",
         "ffff022c010000000000000152c80000000000000001530202020202020202020202020202020202",
         "0202020202020202020202020202020205000000feffffff03030303030303030303030303030303",
@@ -585,7 +585,7 @@ mod with_pq {
         assert_eq!(encode(&tx), wire, "re-encodes to the same bytes");
         assert_eq!(
             hex::encode(tx.hash().0),
-            "4eb71881588a9d7edd4d04187956a089b233be45df237ed91bd45a24cadbbb04"
+            "bf2c40320aa50fbe578818378378c6a59cdc23f5051b77bb119f3d5b08b7227c"
         );
         assert_eq!(
             hex::encode(tx.auth_digest().expect("v7 has an auth digest").0),
@@ -614,8 +614,8 @@ mod with_pq {
         let previous = [previous_output(1_000, &[0x51])];
         let coins = vector_pq_coins();
         for (index, expected) in [
-            "1c8701017494e9c45f1fba0ff62c92f9e93ae1ca308b2aa9c08c798d8986dae0",
-            "213f5ead96eefad29e111b559f2c59b2beec093b55ff0ddfa4dacb004bc9afed",
+            "f84beebec83ad4b7572ecdb786271213ef8b6c59ed13daf43c326d80c410e0f3",
+            "7900119a6db380d505363cb8d4271fbff9afd60b12abdf086071947d0916b823",
         ]
         .into_iter()
         .enumerate()
@@ -660,21 +660,21 @@ mod with_pq {
 
         let tx = check_common_vector(
             concat!(
-                "07000080f7ffffff9230e14264000000020000f40100000000000005000cfeffffffffffff010000",
+                "0700008020a387879230e14264000000020000f40100000000000005000cfeffffffffffff010000",
                 "ac000002020202020202020202020202020202020202020202020202020202020202020205000000",
                 "feffffff030303030303030303030303030303030303030303030303030303030303030301000000",
                 "00000000029001000000000000000111111111111111111111111111111111111111111111111111",
                 "11111111111111580200000000000000012222222222222222222222222222222222222222222222",
                 "222222222222222222b6c62d000100000d01000502aabb01510100020151",
             ),
-            "f5682e9d5bcf7739efd0d1ecc73d29a485b98c17b631c943c3a48b649f01d78c",
+            "d765acc70476c25586e2abb1a03674ad656112465515558bb320f6df3996093d",
             "9939e5e4801f5781d2fbb4151bf867ef97f8a87f31420e5412dc5d00976b43d2",
         );
         assert!(tx.inputs().is_empty() && tx.outputs().is_empty());
         let coins = vector_pq_coins();
         for (index, expected) in [
-            "6333c61e322a355c0709fc60d1f8d2fcfd75845244989f772e605dc4c6467929",
-            "93c41a6a1a3eb9d28fe57a195c502c4d8339afd3b432bc4ea8cd573b91c02f60",
+            "c5572c78de390f17a94099bf77445fc4456e34674d424f3dcc21e03b3e91097d",
+            "cdad2d33dc904a712601db2f16fd163da77512c6e383235b686206adc541fc44",
         ]
         .into_iter()
         .enumerate()
@@ -695,13 +695,13 @@ mod with_pq {
 
         let tx = check_common_vector(
             concat!(
-                "07000080f7ffffff9230e14264000000020000640000000000000005009cffffffffffffff010000",
+                "0700008020a387879230e14264000000020000640000000000000005009cffffffffffffff010000",
                 "8401010101010101010101010101010101010101010101010101010101010101010100000000ffff",
                 "ffff0000029001000000000000000155555555555555555555555555555555555555555555555555",
                 "55555555555555f40100000000000000016666666666666666666666666666666666666666666666",
                 "666666666666666666b6c62d000100000401000151",
             ),
-            "8344f8aa3dec49b147a1f78d36f95b2edaa3bc0e3d7194056b9e0c3c68617028",
+            "4feb6f42b6ce2018e3eea83103bdd1116a5e09f443074cee1f8d21292fc1449e",
             // The same as the legacy-only vector's: the authorizing data is the one legacy
             // record, and the PQ authorizing digest is over no records in both.
             "33c94ced49250111183486755a69939f5f54189411efe54780252bccae38d8ef",
@@ -718,11 +718,11 @@ mod with_pq {
 
         let tx = check_common_vector(
             concat!(
-                "07000080f7ffffff9230e142c1c62d00020000a0eacdf7ffffffff01006015320800000000020000",
+                "0700008020a387879230e142c1c62d00020000a0eacdf7ffffffff01006015320800000000020000",
                 "2e000000016015320800000000000177777777777777777777777777777777777777777777777777",
                 "77777777777777010018c1c62d00902f5009000000000100301a1e0100000000000000",
             ),
-            "6265f3c82263245dc174eca06900990e712e55f31cbb06e0f9bbd83d77bc5ce8",
+            "c59326e8091f823136ca0e2032f0813a5cd8a492da134835c1e646b175476602",
             "a5891b683e8e0a1d1ace1b32fda78f7e99d343d5fe9f26cb8489fbe18a0e2291",
         );
         assert!(tx.is_coinbase());

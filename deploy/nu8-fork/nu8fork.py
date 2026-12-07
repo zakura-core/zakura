@@ -1,0 +1,533 @@
+#!/usr/bin/env python3
+"""Run a restartable NU8 fork of public Testnet on one host.
+
+Stdlib only (Python 3.11+ for tomllib). Runs on the fork host as root.
+
+The host keeps a public Testnet archive node (the seed) and a ztreamer index of it
+running all the time. A reset stops both, clones their state into a new fork
+generation, and starts the fork from the seed's tip with a new network name and
+magic. NU8 activates a few blocks above the tip. The fork disables proof of work,
+and a timer mines one block every `block_interval_seconds`.
+
+    ./nu8fork.py install         # write the config files and systemd units
+    ./nu8fork.py reset           # start a new fork generation from the seed
+    ./nu8fork.py status          # seed and fork tips, NU8 status
+    ./nu8fork.py fund ADDRESS    # pay a PQ or transparent address from coinbase
+
+See README.md for the runbook.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import datetime
+import json
+import shutil
+import subprocess
+import sys
+import time
+import tomllib
+import urllib.request
+from pathlib import Path
+
+ETC = Path("/etc/nu8-fork")
+SYSTEMD = Path("/etc/systemd/system")
+
+# The measured Testnet NSM value balance immediately before NU7. Keeping it makes the
+# fork's NSM accounting match public Testnet's; see deploy/nu7-fork/fork.py.
+TESTNET_INITIAL_NSM_VALUE_BALANCE = 55_768_414_957
+
+SEED_UNIT = "nu8-seed"
+SEED_ZTREAMER_UNIT = "nu8-seed-ztreamer"
+FORK_UNIT = "nu8-fork"
+FORK_ZTREAMER_UNIT = "nu8-fork-ztreamer"
+MINER_UNIT = "nu8-fork-miner"
+
+# Blocks before a coinbase output can be spent. A reset mines this many at once, so the
+# faucet can pay from the first coinbase immediately.
+COINBASE_MATURITY = 100
+
+
+class ForkError(RuntimeError):
+    """A failure the operator has to act on."""
+
+
+def load_config(path: Path) -> dict:
+    """Read the host configuration (fork.toml)."""
+    with path.open("rb") as fh:
+        return tomllib.load(fh)
+
+
+# --------------------------------------------------------------------------- #
+# Generations
+# --------------------------------------------------------------------------- #
+
+def network_name(config: dict, generation: int) -> str:
+    """The network name of `generation`. It also names the node's state directory."""
+    return f"{config['fork']['name_prefix']}{generation}"
+
+
+def network_magic(config: dict, generation: int) -> list[int]:
+    """The network magic of `generation`: the configured prefix, then the generation."""
+    prefix = list(config["fork"]["magic_prefix"])
+    if len(prefix) != 2 or not 0 < generation < 0x10000:
+        raise ForkError("magic_prefix must be two bytes and the generation below 65536")
+    return prefix + [generation >> 8, generation & 0xFF]
+
+
+def generation_dir(config: dict, generation: int) -> Path:
+    return Path(config["paths"]["root"]) / "fork" / f"gen-{generation}"
+
+
+def current_record_path(config: dict) -> Path:
+    return Path(config["paths"]["root"]) / "fork" / "current.json"
+
+
+def current_generation(config: dict) -> dict | None:
+    """The record of the running generation, or None before the first reset."""
+    path = current_record_path(config)
+    return json.loads(path.read_text()) if path.is_file() else None
+
+
+# --------------------------------------------------------------------------- #
+# Rendering
+# --------------------------------------------------------------------------- #
+
+def toml_value(value) -> str:
+    """Render a TOML scalar, list or inline table."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, str):
+        return json.dumps(value)
+    if isinstance(value, list):
+        return "[" + ", ".join(toml_value(item) for item in value) + "]"
+    if isinstance(value, dict):
+        return "{ " + ", ".join(f"{key} = {toml_value(item)}"
+                                for key, item in value.items()) + " }"
+    raise TypeError(f"cannot render {value!r}")
+
+
+def render_seed_config(config: dict) -> str:
+    """The seed: a public Testnet archive node that follows the public network."""
+    seed = config["seed"]
+    cache = Path(config["paths"]["root"]) / "seed" / "zakura"
+    v2_host, _, v2_port = seed["p2p"].rpartition(":")
+    return "\n".join([
+        "# Written by deploy/nu8-fork/nu8fork.py install.",
+        "[network]",
+        'network = "Testnet"',
+        f"listen_addr = {toml_value(seed['p2p'])}",
+        f"cache_dir = {toml_value(str(cache))}",
+        "",
+        "[network.zakura]",
+        f"listen_addr = {toml_value(f'{v2_host}:{int(v2_port) + 1}')}",
+        "",
+        "[state]",
+        f"cache_dir = {toml_value(str(cache))}",
+        'storage_mode = "archive"',
+        # Write the non-finalized backup on every commit, so the tip a reset reads over
+        # RPC is the tip the stopped node leaves on disk.
+        "debug_skip_non_finalized_state_backup_task = true",
+        "",
+        "[rpc]",
+        f"listen_addr = {toml_value(seed['rpc'])}",
+        "enable_cookie_auth = false",
+        "",
+        "[tracing]",
+        "use_color = false",
+        "",
+    ])
+
+
+def fork_parameters(config: dict, record: dict) -> dict:
+    """The fork's network parameters: public Testnet, plus its identity and NU8."""
+    return {
+        "network_name": record["name"],
+        "network_magic": record["magic"],
+        "checkpoints": True,
+        "initial_nsm_value_balance": TESTNET_INITIAL_NSM_VALUE_BALANCE,
+        "inherit_activation_heights": True,
+        "activation_heights": {"NU8": record["nu8_height"]},
+        "disable_pow": True,
+        "allow_unshielded_coinbase_spends": True,
+    }
+
+
+def render_fork_config(config: dict, record: dict) -> str:
+    """The fork node of one generation."""
+    node = config["node"]
+    cache = str(generation_dir(config, record["generation"]) / "zakura")
+    return "\n".join([
+        f"# Written by deploy/nu8-fork/nu8fork.py reset for generation {record['generation']}.",
+        "[network]",
+        f"network = {toml_value(fork_parameters(config, record))}",
+        f"listen_addr = {toml_value(node['p2p'])}",
+        f"cache_dir = {toml_value(cache)}",
+        "initial_testnet_peers = []",
+        'p2p_stack = "legacy"',
+        "",
+        "[state]",
+        f"cache_dir = {toml_value(cache)}",
+        'storage_mode = "archive"',
+        "",
+        "[rpc]",
+        f"listen_addr = {toml_value(node['rpc'])}",
+        "enable_cookie_auth = false",
+        f"admin_listen_addr = {toml_value(node['admin_rpc'])}",
+        f"cookie_dir = {toml_value(cache)}",
+        "",
+        "[mining]",
+        f"miner_address = {toml_value(config['fork']['miner_address'])}",
+        "",
+        "[consensus]",
+        "checkpoint_sync = true",
+        "vct_fast_sync = false",
+        "",
+        "[tracing]",
+        "use_color = false",
+        "",
+    ])
+
+
+def render_units(config: dict, script: Path) -> dict[str, str]:
+    """The systemd units, by file name."""
+    bin_dir = Path(config["paths"]["bin"])
+    root = Path(config["paths"]["root"])
+    seed, node = config["seed"], config["node"]
+    current = root / "fork" / "current"
+
+    def service(description: str, exec_start: str, *, after: str = "network-online.target",
+                kind: str = "simple") -> str:
+        restart = "" if kind == "oneshot" else "Restart=on-failure\nRestartSec=10\n"
+        install = "" if kind == "oneshot" else "\n[Install]\nWantedBy=multi-user.target\n"
+        return (f"[Unit]\nDescription={description}\nAfter={after}\nWants={after}\n\n"
+                f"[Service]\nType={kind}\nExecStart={exec_start}\n{restart}"
+                f"TimeoutStopSec=600\nLimitNOFILE=1048576\n{install}")
+
+    def ztreamer(rpc: str, index: Path, grpc: str, metrics: str, cookie: Path | None) -> str:
+        args = [f"{bin_dir}/ztreamerd", "--remote-rpc", f"http://{rpc}",
+                "--index-dir", str(index), "--grpc-listen", grpc,
+                "--metrics-listen", metrics, "--max-tip-age", "0"]
+        if cookie:
+            args += ["--remote-rpc-cookie", str(cookie)]
+        return " ".join(args)
+
+    return {
+        f"{SEED_UNIT}.service": service(
+            "NU8 fork seed: public Testnet archive node",
+            f"{bin_dir}/zakurad-seed -c {ETC}/seed.toml start"),
+        f"{SEED_ZTREAMER_UNIT}.service": service(
+            "NU8 fork seed: ztreamer index of public Testnet",
+            ztreamer(seed["rpc"], root / "seed" / "ztreamer", seed["ztreamer_grpc"],
+                     seed["ztreamer_metrics"], None),
+            after=f"{SEED_UNIT}.service"),
+        f"{FORK_UNIT}.service": service(
+            "NU8 fork node",
+            f"{bin_dir}/zakurad-nu8 -c {ETC}/fork-node.toml start"),
+        f"{FORK_ZTREAMER_UNIT}.service": service(
+            "NU8 fork ztreamer",
+            ztreamer(node["admin_rpc"], current / "ztreamer", node["ztreamer_grpc"],
+                     node["ztreamer_metrics"], current / "zakura" / ".cookie"),
+            after=f"{FORK_UNIT}.service"),
+        f"{MINER_UNIT}.service": service(
+            "NU8 fork: mine one block",
+            f"/usr/bin/python3 {script} --config {ETC}/fork.toml mine",
+            after=f"{FORK_UNIT}.service", kind="oneshot"),
+        f"{MINER_UNIT}.timer": (
+            "[Unit]\nDescription=NU8 fork: mine one block every interval\n\n"
+            f"[Timer]\nOnActiveSec={config['fork']['block_interval_seconds']}s\n"
+            f"OnUnitActiveSec={config['fork']['block_interval_seconds']}s\n"
+            "AccuracySec=1s\n\n[Install]\nWantedBy=timers.target\n"),
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Host helpers
+# --------------------------------------------------------------------------- #
+
+def run(*cmd: str, check: bool = True) -> subprocess.CompletedProcess:
+    result = subprocess.run(cmd, text=True, capture_output=True)
+    if check and result.returncode != 0:
+        raise ForkError(f"{' '.join(cmd)} failed: {(result.stderr or result.stdout).strip()}")
+    return result
+
+
+def systemctl(*args: str) -> None:
+    run("systemctl", *args)
+
+
+def is_active(unit: str) -> bool:
+    return run("systemctl", "is-active", "--quiet", unit, check=False).returncode == 0
+
+
+def rpc(addr: str, method: str, params: list | None = None, *,
+        cookie: Path | None = None, timeout: float = 30) -> object:
+    """Call a node's JSON-RPC at `addr` and return the result."""
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method,
+                       "params": params or []}).encode()
+    request = urllib.request.Request(f"http://{addr}/", body,
+                                     {"content-type": "application/json"})
+    if cookie is not None:
+        token = base64.b64encode(cookie.read_text().strip().encode()).decode()
+        request.add_header("authorization", f"Basic {token}")
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        reply = json.load(response)
+    if reply.get("error"):
+        raise ForkError(f"{method}: {reply['error']}")
+    return reply["result"]
+
+
+def wait_for_rpc(addr: str, *, cookie: Path | None = None, minutes: int = 10) -> dict:
+    """Wait until a node answers getblockchaininfo, and return the answer."""
+    deadline = time.monotonic() + minutes * 60
+    while True:
+        try:
+            if cookie is None or cookie.is_file():
+                return rpc(addr, "getblockchaininfo", cookie=cookie)
+        except (OSError, ForkError):
+            pass
+        if time.monotonic() > deadline:
+            raise ForkError(f"no RPC answer from {addr} after {minutes} min")
+        time.sleep(3)
+
+
+def tip_of(addr: str, *, cookie: Path | None = None) -> dict:
+    """The node's tip: height, hash, and block time."""
+    info = rpc(addr, "getblockchaininfo", cookie=cookie)
+    header = rpc(addr, "getblockheader", [info["bestblockhash"], True], cookie=cookie)
+    return {"height": info["blocks"], "hash": info["bestblockhash"], "time": header["time"],
+            "headers": info["headers"]}
+
+
+def clone(source: Path, target: Path) -> None:
+    """Copy a directory tree, sharing extents with the source where the filesystem can."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    run("cp", "-a", "--reflink=auto", str(source), str(target))
+
+
+def admin_cookie(config: dict, record: dict) -> Path:
+    return generation_dir(config, record["generation"]) / "zakura" / ".cookie"
+
+
+# --------------------------------------------------------------------------- #
+# Commands
+# --------------------------------------------------------------------------- #
+
+def cmd_install(config: dict, args) -> int:
+    """Write the seed config and the systemd units, and start the seed."""
+    ETC.mkdir(parents=True, exist_ok=True)
+    if args.config.resolve() != (ETC / "fork.toml").resolve():
+        shutil.copyfile(args.config, ETC / "fork.toml")
+    (ETC / "seed.toml").write_text(render_seed_config(config))
+    for name, text in render_units(config, Path(__file__).resolve()).items():
+        (SYSTEMD / name).write_text(text)
+    systemctl("daemon-reload")
+    systemctl("enable", "--now", f"{SEED_UNIT}.service", f"{SEED_ZTREAMER_UNIT}.service")
+    print(f"[install] seed started; the first sync of public Testnet takes hours. "
+          f"Watch it with `{sys.argv[0]} status`")
+    return 0
+
+
+def check_seed(config: dict) -> dict:
+    """The seed's tip, if the seed is synced and fresh enough to fork from."""
+    tip = tip_of(config["seed"]["rpc"])
+    age = (time.time() - tip["time"]) / 60
+    limit = config["fork"]["max_seed_age_minutes"]
+    if tip["headers"] - tip["height"] > 2 or age > limit:
+        raise ForkError(f"the seed is at {tip['height']} of {tip['headers']} headers, "
+                        f"tip {age:.0f} min old; wait until it is synced (limit {limit} min)")
+    return tip
+
+
+def cmd_reset(config: dict, args) -> int:
+    """Start a new fork generation from the seed's current tip."""
+    previous = current_generation(config)
+    generation = (previous["generation"] + 1) if previous else 1
+    name = network_name(config, generation)
+    magic = network_magic(config, generation)
+    root = Path(config["paths"]["root"])
+    target = generation_dir(config, generation)
+    if target.exists():
+        raise ForkError(f"{target} already exists; remove it or fix current.json")
+
+    tip = check_seed(config)
+    print(f"[reset] generation {generation}: {name}, magic "
+          f"{''.join(f'{byte:02x}' for byte in magic)}, seed tip {tip['height']}")
+
+    # The fork stops first, so nothing it does reaches the seed or the new generation.
+    systemctl("stop", f"{MINER_UNIT}.timer", f"{FORK_ZTREAMER_UNIT}.service",
+              f"{FORK_UNIT}.service")
+    # The index stops before the node, so it never holds a block the node's copy lacks.
+    systemctl("stop", f"{SEED_ZTREAMER_UNIT}.service")
+    systemctl("stop", f"{SEED_UNIT}.service")
+    try:
+        seed_cache = root / "seed" / "zakura"
+        states = sorted(seed_cache.glob("state/v*/testnet"),
+                        key=lambda path: int(path.parent.name[1:]))
+        if not states:
+            raise ForkError(f"no Testnet state under {seed_cache}/state")
+        state = states[-1]
+        state_dir = name.lower()
+        clone(state, target / "zakura" / "state" / state.parent.name / state_dir)
+        clone(seed_cache / "non_finalized_state" / "testnet",
+              target / "zakura" / "non_finalized_state" / state_dir)
+        clone(root / "seed" / "ztreamer", target / "ztreamer")
+    finally:
+        systemctl("start", f"{SEED_UNIT}.service", f"{SEED_ZTREAMER_UNIT}.service")
+
+    record = {
+        "generation": generation,
+        "name": name,
+        "magic": magic,
+        "seed": {key: tip[key] for key in ("height", "hash", "time")},
+        "nu8_height": tip["height"] + config["fork"]["nu8_offset"],
+        "reset_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+    }
+    (ETC / "fork-node.toml").write_text(render_fork_config(config, record))
+    current = root / "fork" / "current"
+    current.unlink(missing_ok=True)
+    current.symlink_to(target.name)
+    current_record_path(config).write_text(json.dumps(record, indent=2) + "\n")
+
+    systemctl("start", f"{FORK_UNIT}.service")
+    cookie = admin_cookie(config, record)
+    info = wait_for_rpc(config["node"]["admin_rpc"], cookie=cookie)
+    if info["bestblockhash"] != tip["hash"]:
+        raise ForkError(f"the fork opened at {info['bestblockhash']}, expected the seed tip "
+                        f"{tip['hash']}")
+    # Activate NU8 and mature one coinbase output for the faucet before anyone connects.
+    blocks = config["fork"]["nu8_offset"] + COINBASE_MATURITY
+    rpc(config["node"]["admin_rpc"], "generate", [blocks], cookie=cookie, timeout=600)
+    systemctl("start", f"{FORK_ZTREAMER_UNIT}.service", f"{MINER_UNIT}.timer")
+    write_manifest(config, record)
+    print(f"[reset] {name} is up: NU8 at {record['nu8_height']}, "
+          f"{blocks} blocks mined, miner timer started")
+    return 0
+
+
+def cmd_mine(config: dict, args) -> int:
+    """Mine one block on the current generation. The miner timer runs this."""
+    record = current_generation(config)
+    if record is None:
+        raise ForkError("no fork generation yet; run `reset`")
+    rpc(config["node"]["admin_rpc"], "generate", [1], cookie=admin_cookie(config, record))
+    return 0
+
+
+def cmd_fund(config: dict, args) -> int:
+    """Pay a PQ or transparent address from mature coinbase. The next block mines it."""
+    record = current_generation(config)
+    if record is None:
+        raise ForkError("no fork generation yet; run `reset`")
+    result = run(f"{config['paths']['bin']}/pqnet-smoke",
+                 "--rpc", f"http://{config['node']['admin_rpc']}",
+                 "--rpc-cookie", str(admin_cookie(config, record)),
+                 "--to", args.address, "--value", str(args.value))
+    print(result.stdout.strip().splitlines()[-1])
+    return 0
+
+
+def write_manifest(config: dict, record: dict) -> None:
+    """Publish the generation's identity and endpoints at /v1/network.
+
+    Activation heights and branch IDs come from the running node, so the manifest
+    cannot disagree with what the node enforces.
+    """
+    info = rpc(config["node"]["admin_rpc"], "getblockchaininfo",
+               cookie=admin_cookie(config, record))
+    node_info = rpc(config["node"]["admin_rpc"], "getinfo",
+                    cookie=admin_cookie(config, record))
+    upgrades = sorted(({"name": upgrade["name"], "height": upgrade["activationheight"],
+                        "branchId": branch} for branch, upgrade in info["upgrades"].items()),
+                      key=lambda upgrade: upgrade["height"])
+    manifest = {
+        "schemaVersion": 1,
+        "network": {
+            "kind": "testnet-fork",
+            "name": record["name"],
+            "generation": record["generation"],
+            "magic": "".join(f"{byte:02x}" for byte in record["magic"]),
+            "chain": info["chain"],
+            "nu8Height": record["nu8_height"],
+            "upgrades": upgrades,
+            "blockIntervalSeconds": config["fork"]["block_interval_seconds"],
+            "proofOfWork": False,
+        },
+        "seed": record["seed"],
+        "resetAt": record["reset_at"],
+        "nodeBuild": node_info.get("build"),
+        "endpoints": config.get("public", {}),
+    }
+    www = Path(config["paths"]["www"]) / "v1"
+    www.mkdir(parents=True, exist_ok=True)
+    staging = www / "network.tmp"
+    staging.write_text(json.dumps(manifest, indent=2) + "\n")
+    staging.replace(www / "network")
+
+
+def cmd_manifest(config: dict, args) -> int:
+    record = current_generation(config)
+    if record is None:
+        raise ForkError("no fork generation yet; run `reset`")
+    write_manifest(config, record)
+    print((Path(config["paths"]["www"]) / "v1" / "network").read_text())
+    return 0
+
+
+def cmd_status(config: dict, args) -> int:
+    try:
+        seed = tip_of(config["seed"]["rpc"])
+        print(f"seed      {seed['height']} of {seed['headers']} headers, "
+              f"tip {(time.time() - seed['time']) / 60:.0f} min old")
+    except (OSError, ForkError) as error:
+        print(f"seed      no answer: {error}")
+    record = current_generation(config)
+    if record is None:
+        print("fork      no generation yet")
+        return 0
+    cookie = admin_cookie(config, record)
+    info = rpc(config["node"]["admin_rpc"], "getblockchaininfo", cookie=cookie)
+    nu8 = next((upgrade for upgrade in info["upgrades"].values()
+                if upgrade["name"] == "NU8"), None)
+    print(f"fork      generation {record['generation']} ({record['name']}), "
+          f"height {info['blocks']}, reset {record['reset_at']}")
+    print(f"NU8       {nu8['status']} at {nu8['activationheight']}" if nu8 else
+          "NU8       missing: the node is not an nu8-private build")
+    for unit in (SEED_UNIT, SEED_ZTREAMER_UNIT, FORK_UNIT, FORK_ZTREAMER_UNIT,
+                 f"{MINER_UNIT}.timer"):
+        print(f"{unit:<20} {'active' if is_active(unit) else 'INACTIVE'}")
+    return 0
+
+
+def main() -> int:
+    cli = argparse.ArgumentParser(description=__doc__,
+                                  formatter_class=argparse.RawDescriptionHelpFormatter)
+    cli.add_argument("--config", type=Path, default=ETC / "fork.toml")
+    sub = cli.add_subparsers(dest="command", required=True)
+    sub.add_parser("install", help="write configs and units, start the seed").set_defaults(
+        func=cmd_install)
+    sub.add_parser("reset", help="start a new fork generation from the seed").set_defaults(
+        func=cmd_reset)
+    sub.add_parser("status", help="seed and fork status").set_defaults(func=cmd_status)
+    sub.add_parser("mine", help="mine one block (run by the miner timer)").set_defaults(
+        func=cmd_mine)
+    sub.add_parser("manifest", help="rewrite /v1/network").set_defaults(func=cmd_manifest)
+    fund = sub.add_parser("fund", help="pay an address from coinbase")
+    fund.add_argument("address")
+    fund.add_argument("--value", type=int, default=10_000_000,
+                      help="zatoshis to pay (default 0.1 ZEC)")
+    fund.set_defaults(func=cmd_fund)
+
+    args = cli.parse_args()
+    try:
+        return args.func(load_config(args.config), args)
+    except ForkError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

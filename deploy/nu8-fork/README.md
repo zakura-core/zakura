@@ -1,0 +1,105 @@
+# NU8 Testnet fork
+
+A private network that forks public Testnet at its current tip and activates NU8
+two blocks later, for testing NU8 and Bonsai (post-quantum transparent) wallets
+against real Testnet history. One command resets it to a fresh copy of public
+Testnet, under a new network name and magic, in minutes.
+
+The fork is a configured Testnet. It inherits every public Testnet parameter,
+including NU7 at 4,465,026, and changes only these:
+
+| Setting | Why |
+| --- | --- |
+| `network_name`, `network_magic` | Each reset is a separate network with its own state directory. |
+| `activation_heights = { NU8 = tip + 2 }`, `inherit_activation_heights` | NU8 on top of the public upgrade list. |
+| `disable_pow = true` | Blocks every 25 s from a timer, with no warm-up after a reset. See [Block pace](#block-pace). |
+| `allow_unshielded_coinbase_spends = true` | The faucet pays PQ and transparent addresses straight from coinbase, as on pqnet. |
+
+## Host layout
+
+One host runs everything. Nothing on it is shared with pqnet.
+
+| Unit | What it is |
+| --- | --- |
+| `nu8-seed` | A public Testnet archive node (stock `zakurad`). It follows public Testnet all the time. |
+| `nu8-seed-ztreamer` | A ztreamer index of the seed node. |
+| `nu8-fork` | The fork node (`zakurad` built with `nu8-private`). |
+| `nu8-fork-ztreamer` | The fork's light wallet server, on `:9067`. |
+| `nu8-fork-miner.timer` | Calls `generate 1` on the fork every 25 s. |
+
+The seed is an archive node because the fork inherits its database. A pruned
+database has no transparent address index, so `getaddressutxos` and
+`getaddresstxids` fail on it, and Bonsai wallets need both. It also lacks the old
+blocks ztreamer indexes from genesis. The public Testnet snapshots are all pruned,
+so the seed syncs from genesis once, which takes a few hours.
+
+A reset stops the seed for the few seconds a clone takes. On an XFS volume
+(`mkfs.xfs`, reflink is the default) the clone shares extents with the seed
+instead of copying them.
+
+## Setup
+
+Build on the host, from a checkout of this repository and of ztreamer:
+
+```sh
+cargo build --release --locked -p zakura --bin zakurad
+install target/release/zakurad /opt/nu8-fork/bin/zakurad-seed
+cargo build --release --locked -p zakura --bin zakurad --features default-release-binaries,nu8-private
+install target/release/zakurad /opt/nu8-fork/bin/zakurad-nu8
+cargo build --release --locked -p zakura-utils --bin pqnet-smoke --features pqnet-smoke
+install target/release/pqnet-smoke /opt/nu8-fork/bin/
+# in the ztreamer checkout
+cargo build --release --locked -p ztreamerd --features bonsai-regtest
+install target/release/ztreamerd /opt/nu8-fork/bin/
+```
+
+`zakurad start` refuses an `nu8-private` build on public Testnet's magic, so the
+seed needs the stock build.
+
+Then mount the state volume at `/mnt/nu8`, copy `fork.toml` to
+`/etc/nu8-fork/fork.toml`, fill in `[public]`, and run:
+
+```sh
+./nu8fork.py --config fork.toml install   # writes units, starts the seed
+./nu8fork.py status                       # wait until the seed is synced
+./nu8fork.py reset                        # first generation
+```
+
+## Reset
+
+`./nu8fork.py reset` starts the next generation:
+
+1. checks that the seed is synced and its tip is under 20 minutes old,
+2. stops the fork, then the seed's index and node,
+3. clones the seed's state and index into `/mnt/nu8/fork/gen-<N>`, and restarts the seed,
+4. writes the node config with name `Nu8Testnet<N>` and magic `6e38` + N,
+5. starts the fork and checks it opened at the seed's tip,
+6. mines 102 blocks at once: NU8 activates and the first coinbase matures for the faucet,
+7. starts the fork's ztreamer and the miner timer, and rewrites `/v1/network`.
+
+Old generations stay on disk under `/mnt/nu8/fork`. Wallets must be pointed at the
+same endpoints again and rescan from a birthday after the new seed height.
+
+## Faucet
+
+`./nu8fork.py fund <address> [--value <zats>]` pays a Testnet PQ address
+(`utest…` PQ encoding) or a transparent address from mature coinbase, through
+`pqnet-smoke --to`. The next block mines it.
+
+## Block pace
+
+Measured on 2026-12-07 with forks of Testnet at 4,708,035, on one Mac Studio:
+
+| Mode | Pace | Cost |
+| --- | --- | --- |
+| `disable_pow` plus a `generate` timer | Exactly the timer's interval. NU8 is active the moment the fork starts. | Any P2P peer could replace the chain, so P2P stays on loopback and wallets use ztreamer. Blocks carry no work. |
+| Proof of work with the internal miner | The first block waits for the 450-second minimum-difficulty gap. See the README in `deploy/nu7-fork` for how difficulty then falls. | One CPU core per mining node, and a warm-up after every reset. |
+
+`target_difficulty_limit` does not help on its own: the inherited Testnet
+difficulty (about 99,500 at the fork point) still applies until the
+minimum-difficulty rule lowers it.
+
+## Tests
+
+`python3 -m unittest discover -s deploy/nu8-fork -p 'test_*.py'` checks the
+rendered configs and units. The host commands are checked on the host.

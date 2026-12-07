@@ -1,0 +1,59 @@
+# NU8 Testnet fork: host configuration TEMPLATE.
+#
+# Copy to /etc/nu8-fork/fork.toml on the fork host and fill in [public]. Read by
+# nu8fork.py, which runs on that host as root. See README.md.
+
+[fork]
+# Each reset starts a new generation N, named `<name_prefix><N>` with magic
+# `<magic_prefix> + N` as two big-endian bytes. The name also names the state
+# directory, so every generation starts from a clean copy of the seed.
+name_prefix = "Nu8Testnet"
+magic_prefix = [0x6E, 0x38]
+# NU8 activates this many blocks above the seed tip. The first reset step mines
+# them at once, so wallets see NU8 active as soon as the fork is up.
+nu8_offset = 2
+# The miner timer calls `generate 1` this often. The fork disables proof of
+# work, so this is the block interval, exactly.
+block_interval_seconds = 25
+# A reset refuses a seed whose tip block is older than this: the fork's first
+# block may be at most 90 minutes past the seed tip's median time.
+max_seed_age_minutes = 20
+# Coinbase pays the OP_TRUE P2SH address, which anyone can spend, as on pqnet.
+# The fork allows coinbase spends to transparent and PQ outputs, so the faucet
+# can pay any address straight from coinbase.
+miner_address = "t2SRyAR26tXTnZHfpa3jPqeyYmxCbAZxUnh"
+
+[paths]
+# The state volume. Format it XFS (reflink=1 is the default), so a reset clones
+# the seed's state and index in seconds instead of copying them.
+root = "/mnt/nu8"
+bin = "/opt/nu8-fork/bin"
+# Caddy serves this directory: the manifest is at /v1/network.
+www = "/var/www/nu8-fork"
+
+[seed]
+# A public Testnet archive node and a ztreamer index of it. Archive mode keeps
+# the transparent address index, which Bonsai wallets need, and the full blocks
+# ztreamer indexes. Neither is public.
+p2p = "0.0.0.0:18433"
+rpc = "127.0.0.1:18252"
+ztreamer_grpc = "127.0.0.1:19067"
+ztreamer_metrics = "127.0.0.1:19999"
+
+[node]
+# The fork node. P2P stays on loopback: with proof of work disabled, any peer
+# could replace the chain. The primary RPC listener is the restricted
+# unauthenticated method set, for the explorer. The admin listener is loopback
+# only and takes the cookie: the miner and the faucet use it.
+p2p = "127.0.0.1:18233"
+rpc = "0.0.0.0:18232"
+admin_rpc = "127.0.0.1:18231"
+ztreamer_grpc = "0.0.0.0:9067"
+ztreamer_metrics = "127.0.0.1:9999"
+
+[public]
+# Published in the manifest. Fill in on the host.
+grpc = ""
+rpc = ""
+explorer = ""
+faucet = ""

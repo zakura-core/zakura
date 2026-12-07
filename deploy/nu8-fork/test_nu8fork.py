@@ -63,6 +63,14 @@ class RenderTest(unittest.TestCase):
         self.assertIn("--remote-rpc-cookie /mnt/nu8/fork/current/zakura/.cookie", fork_ztreamer)
         self.assertIn("OnUnitActiveSec=25s", units["nu8-fork-miner.timer"])
 
+    def test_caddy_sends_grpc_to_ztreamer_and_serves_the_manifest(self):
+        config = {**CONFIG, "public": {**CONFIG["public"], "host": "fork.example"}}
+        site = nu8fork.render_caddyfile(config)
+        self.assertTrue(site.startswith("fork.example {"))
+        self.assertIn("reverse_proxy h2c://127.0.0.1:9067", site)
+        self.assertIn("root * /var/www/nu8-fork", site)
+        self.assertIn("Access-Control-Allow-Origin *", site)
+
 
 if __name__ == "__main__":
     unittest.main()

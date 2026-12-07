@@ -316,14 +316,48 @@ def admin_cookie(config: dict, record: dict) -> Path:
 # Commands
 # --------------------------------------------------------------------------- #
 
+def render_caddyfile(config: dict) -> str:
+    """Caddy's site: gRPC requests go to the fork's ztreamer, the rest to the manifest.
+
+    One TLS name and port serve both, so a wallet and the Networks page use the same
+    host. The manifest allows any origin, since the Bonsai site reads it from its own.
+    """
+    host = config["public"]["host"]
+    return f"""{host} {{
+	@grpc header Content-Type application/grpc*
+	handle @grpc {{
+		reverse_proxy h2c://{config["node"]["ztreamer_grpc"]}
+	}}
+	handle /v1/* {{
+		header Access-Control-Allow-Origin *
+		header Cache-Control no-store
+		header Content-Type application/json
+		root * {config["paths"]["www"]}
+		file_server
+	}}
+	respond 404
+}}
+"""
+
+
 def cmd_install(config: dict, args) -> int:
-    """Write the seed config and the systemd units, and start the seed."""
+    """Write the seed config, systemd units and Caddy site, close the firewall, and
+    start the seed."""
     ETC.mkdir(parents=True, exist_ok=True)
     if args.config.resolve() != (ETC / "fork.toml").resolve():
         shutil.copyfile(args.config, ETC / "fork.toml")
     (ETC / "seed.toml").write_text(render_seed_config(config))
     for name, text in render_units(config, Path(__file__).resolve()).items():
         (SYSTEMD / name).write_text(text)
+    if config["public"].get("host"):
+        Path(config["paths"]["www"], "v1").mkdir(parents=True, exist_ok=True)
+        Path("/etc/caddy/Caddyfile").write_text(render_caddyfile(config))
+        systemctl("reload-or-restart", "caddy")
+    # Only SSH, Caddy and the fork's restricted JSON-RPC are reachable from outside.
+    rpc_port = config["node"]["rpc"].rsplit(":", 1)[1]
+    for rule in (["default", "deny", "incoming"], ["allow", "22/tcp"], ["allow", "80/tcp"],
+                 ["allow", "443/tcp"], ["allow", f"{rpc_port}/tcp"], ["--force", "enable"]):
+        run("ufw", *rule)
     systemctl("daemon-reload")
     systemctl("enable", "--now", f"{SEED_UNIT}.service", f"{SEED_ZTREAMER_UNIT}.service")
     print(f"[install] seed started; the first sync of public Testnet takes hours. "

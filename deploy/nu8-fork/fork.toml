@@ -48,10 +48,15 @@ ztreamer_metrics = "127.0.0.1:19999"
 p2p = "127.0.0.1:18233"
 rpc = "0.0.0.0:18232"
 admin_rpc = "127.0.0.1:18231"
-ztreamer_grpc = "0.0.0.0:9067"
+# Caddy serves gRPC to wallets over TLS on :443, so ztreamer stays on loopback.
+ztreamer_grpc = "127.0.0.1:9067"
 ztreamer_metrics = "127.0.0.1:9999"
 
 [public]
+# Caddy's site address. It gets a certificate for this name, serves the manifest at
+# https://<host>/v1/network and passes gRPC to the fork's ztreamer. Wallets need
+# TLS: Vizor accepts plain HTTP only on localhost.
+host = ""
 # Published in the manifest. Fill in on the host.
 grpc = ""
 rpc = ""

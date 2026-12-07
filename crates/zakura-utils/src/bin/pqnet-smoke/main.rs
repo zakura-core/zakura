@@ -29,9 +29,11 @@
 //! The node must:
 //!
 //! - be a `zakurad` built with the `nu8-private` feature,
-//! - run Regtest (`network = "Regtest"`) with NU8 active at the next block, in
-//!   `[network.testnet_parameters]`. PQ inputs and outputs activate with NU8, so the
-//!   preflight's NU8 check covers them,
+//! - run Regtest (`network = "Regtest"`), or a configured Testnet fork with its own
+//!   `network_magic` and `allow_unshielded_coinbase_spends = true`, with NU8 active at the
+//!   next block. PQ inputs and outputs activate with NU8, so the preflight's NU8 check
+//!   covers them. On a Testnet fork, PQ addresses use the Testnet encoding and signing
+//!   context, and `generate` needs the node's full RPC surface (cookie authentication),
 //! - pay its coinbase to the `OP_TRUE` P2SH address (`[mining] miner_address`), which this
 //!   tool prints,
 //! - accept this tool's RPC credentials: zakurad enables cookie authentication by default,
@@ -126,7 +128,8 @@ struct Args {
     #[arg(long)]
     no_spend: bool,
 
-    /// Fund this PQ or legacy transparent Regtest address instead, and send the funding
+    /// Fund this PQ address of the node's network, or legacy transparent test-network
+    /// address, instead, and send the funding
     /// transaction without mining it or checking the address index.
     #[arg(long, conflicts_with_all = ["seed", "no_spend"])]
     to: Option<String>,
@@ -179,9 +182,10 @@ async fn main() -> Result<()> {
         .as_deref()
         .expect("clap requires --rpc unless --case is given, and every --case mode returned above");
     let rpc = Rpc::new(url, credentials(&args)?)?;
-    preflight(&rpc).await.wrap_err("checking the node")?;
+    let network = preflight(&rpc).await.wrap_err("checking the node")?;
+    let miner = Address::from_script_hash(network, OP_TRUE_SCRIPT_HASH);
     if let Some(to) = &args.to {
-        return fund_address(&rpc, &args, to, &miner).await;
+        return fund_address(&rpc, &args, to, &miner, network).await;
     }
     let key = PqKey::from_seed(args.seed);
     let body = single_key::body(ParameterSet::Bonsai, &key.public_key())
@@ -192,7 +196,7 @@ async fn main() -> Result<()> {
             .map_err(|e| eyre!("committing to the single-key PQ script: {e:?}"))?
             .commitment(),
     };
-    let pq_address = PqAddress::new(NetworkKind::Regtest, lock).to_string();
+    let pq_address = PqAddress::new(network, lock).to_string();
     println!("miner address: {miner}");
     println!("pq address: {pq_address}");
 
@@ -270,7 +274,7 @@ async fn main() -> Result<()> {
     let mut spend_block = None;
     let mut spent = None;
     if !args.no_spend {
-        let spend = pq_spend(&key, &body.0, lock, pq_outpoint, &args, &miner)?;
+        let spend = pq_spend(&key, &body.0, lock, pq_outpoint, &args, &miner, network)?;
         let block = rpc
             .send_and_mine(&spend)
             .await
@@ -338,17 +342,24 @@ fn credentials(args: &Args) -> Result<Option<(String, String)>> {
     Ok(args.rpc_user.clone().zip(args.rpc_password.clone()))
 }
 
-/// Checks that the node runs Regtest with NU8 active at the next block, before the tool
-/// mines or sends anything.
-async fn preflight(rpc: &Rpc) -> Result<()> {
+/// Checks that the node runs a test network with NU8 active at the next block, before the
+/// tool mines or sends anything. Returns Regtest for a node on Regtest's genesis block, and
+/// Testnet for any other test network, such as a configured Testnet fork.
+async fn preflight(rpc: &Rpc) -> Result<NetworkKind> {
     let regtest = testnet::Parameters::new_regtest(Default::default())?.genesis_hash();
     let genesis: String = serde_json::from_value(rpc.call("getblockhash", json!([0])).await?)?;
+    let info = rpc.call("getblockchaininfo", json!([])).await?;
+    let chain: String = field(&info, "chain")?;
     ensure!(
-        genesis == regtest.to_string(),
-        "the node's genesis block is {genesis}, expected Regtest's {regtest}: \
-         run zakurad with `network = \"Regtest\"`"
+        chain == "test",
+        "the node runs chain {chain}, expected a test network"
     );
-    check_nu8_next(&rpc.call("getblockchaininfo", json!([])).await?)
+    check_nu8_next(&info)?;
+    Ok(if genesis == regtest.to_string() {
+        NetworkKind::Regtest
+    } else {
+        NetworkKind::Testnet
+    })
 }
 
 /// Checks that a `getblockchaininfo` result has NU8 active at the next block.
@@ -361,7 +372,7 @@ fn check_nu8_next(info: &Value) -> Result<()> {
     ensure!(
         next == nu8.to_string(),
         "the block at height {next_height} uses branch ID {next}, expected NU8's {nu8}: \
-         run a zakurad built with the `nu8-private` feature, and set the Regtest \
+         run a zakurad built with the `nu8-private` feature, and set the network's \
          `activation_heights` \"NU8\" to {next_height} or lower"
     );
     Ok(())
@@ -396,10 +407,10 @@ enum Payee {
 }
 
 impl Payee {
-    /// Parses `address` as a Regtest PQ address, or else as a legacy transparent address
-    /// for a test network.
-    fn parse(address: &str) -> Result<Self> {
-        match PqAddress::parse(address, NetworkKind::Regtest) {
+    /// Parses `address` as a PQ address of `network`, or else as a legacy transparent
+    /// address for a test network.
+    fn parse(address: &str, network: NetworkKind) -> Result<Self> {
+        match PqAddress::parse(address, network) {
             Ok(pq) => Ok(Self::Pq(pq.lock().ok_or_else(|| {
                 eyre!("{address} names a PQ scheme that has no lock")
             })?)),
@@ -413,7 +424,7 @@ impl Payee {
                 );
                 Ok(Self::Legacy(legacy))
             }
-            Err(error) => Err(eyre!("{address} is not a Regtest PQ address: {error}")),
+            Err(error) => Err(eyre!("{address} is not a {network:?} PQ address: {error}")),
         }
     }
 
@@ -476,8 +487,14 @@ fn funding_tx(
 
 /// Funds `to` with one coin of `--value` from an `OP_TRUE` output and sends the
 /// transaction without mining it. Prints one JSON line naming the transaction and coin.
-async fn fund_address(rpc: &Rpc, args: &Args, to: &str, miner: &Address) -> Result<()> {
-    let payee = Payee::parse(to)?;
+async fn fund_address(
+    rpc: &Rpc,
+    args: &Args,
+    to: &str,
+    miner: &Address,
+    network: NetworkKind,
+) -> Result<()> {
+    let payee = Payee::parse(to, network)?;
     // As in `main`, price the final shape: one input, the payment, and change.
     let placeholder = OutPoint {
         hash: transaction::Hash([0; 32]),
@@ -705,7 +722,7 @@ fn random_index(len: usize) -> usize {
 }
 
 /// Returns a signed v7 transaction that spends the PQ coin at `outpoint`, locked to `lock`,
-/// back to `miner` with a single-key PQ input.
+/// back to `miner` with a single-key PQ input, signed for `network`.
 fn pq_spend(
     key: &PqKey,
     body: &[u8],
@@ -713,6 +730,7 @@ fn pq_spend(
     outpoint: OutPoint,
     args: &Args,
     miner: &Address,
+    network: NetworkKind,
 ) -> Result<Transaction> {
     let spent = PqOutput {
         value: amount(args.value)?,
@@ -733,7 +751,7 @@ fn pq_spend(
         .ok_or_else(|| eyre!("the PQ input has no signature digest"))?;
     let signature = key.sign(
         &digest.0,
-        output::signing_context(NetworkType::Regtest, ParameterSet::Bonsai),
+        output::signing_context(network_type(network), ParameterSet::Bonsai),
     )?;
     let unlock = single_key_unlock(&signature, body);
     if let Transaction::V7 { v7_fields, .. } = &mut spend {
@@ -741,6 +759,15 @@ fn pq_spend(
     }
     check_fee("spend", &spend, fee, args.fee.is_some())?;
     Ok(spend)
+}
+
+/// Returns the protocol network type whose PQ signing context `network` uses.
+fn network_type(network: NetworkKind) -> NetworkType {
+    match network {
+        NetworkKind::Mainnet => NetworkType::Main,
+        NetworkKind::Testnet => NetworkType::Test,
+        NetworkKind::Regtest => NetworkType::Regtest,
+    }
 }
 
 /// Returns a v7 transaction that spends the PQ coin of `value` at `outpoint` with the input
@@ -1353,22 +1380,32 @@ mod tests {
             parameters: PqParameters::Bonsai,
             commitment: [0xaa; zakura_chain::transparent::PQ_COMMITMENT_BYTES],
         };
-        let pq = Payee::parse(&PqAddress::new(NetworkKind::Regtest, lock).to_string()).unwrap();
+        let pq = Payee::parse(
+            &PqAddress::new(NetworkKind::Regtest, lock).to_string(),
+            NetworkKind::Regtest,
+        )
+        .unwrap();
         assert!(matches!(pq, Payee::Pq(parsed) if parsed == lock));
         let funding = funding_tx(outpoint(), 5, 10, 1, 0, &pq, &miner).unwrap();
         assert_eq!(pq.outpoints(&funding, 1).unwrap()[0].index, 1);
         assert!(pq.outpoints(&funding, u32::MAX).is_err());
         assert_eq!(funding.pq_outputs()[0].value, amount(10).unwrap());
 
-        let legacy = Payee::parse(&miner.to_string()).unwrap();
+        let legacy = Payee::parse(&miner.to_string(), NetworkKind::Regtest).unwrap();
         let funding = funding_tx(outpoint(), 5, 10, 1, 0, &legacy, &miner).unwrap();
         assert_eq!(legacy.outpoints(&funding, 1).unwrap()[0].index, 0);
         assert_eq!(funding.outputs()[0].value, amount(10).unwrap());
         assert_eq!(funding.outputs()[1].value, amount(5).unwrap());
 
         let mainnet = Address::from_script_hash(NetworkKind::Mainnet, OP_TRUE_SCRIPT_HASH);
-        assert!(Payee::parse(&mainnet.to_string()).is_err());
-        assert!(Payee::parse(&PqAddress::new(NetworkKind::Testnet, lock).to_string()).is_err());
+        assert!(Payee::parse(&mainnet.to_string(), NetworkKind::Regtest).is_err());
+        let testnet_pq = PqAddress::new(NetworkKind::Testnet, lock).to_string();
+        assert!(Payee::parse(&testnet_pq, NetworkKind::Regtest).is_err());
+        // A Testnet fork takes its own PQ addresses.
+        assert!(matches!(
+            Payee::parse(&testnet_pq, NetworkKind::Testnet),
+            Ok(Payee::Pq(parsed)) if parsed == lock
+        ));
     }
 
     /// `--coins` takes only valid amounts, so a case's sums and fees cannot overflow.

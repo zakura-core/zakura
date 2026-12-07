@@ -3247,3 +3247,32 @@ fn removed_pq_activation_height_is_refused() {
         assert_eq!(nu8.activation_height(&restored.network), Some(Height(1)));
     }
 }
+
+/// An isolated fork may spend coinbase to transparent outputs, and keeps that rule
+/// across a config round trip. A fork that keeps the public Testnet magic may not.
+#[test]
+fn unshielded_coinbase_spends_need_a_private_magic() {
+    let _init_guard = zakura_test::init();
+
+    let fork = |magic: &str| {
+        toml::from_str::<Config>(&format!(
+            "initial_testnet_peers = []\n\
+             network = {{ network_name = \"Nu8Fork\", {magic}checkpoints = true, \
+             allow_unshielded_coinbase_spends = true }}"
+        ))
+    };
+
+    let config = fork("network_magic = [110, 117, 56, 1], ").expect("a private fork parses");
+    assert!(config.network.should_allow_unshielded_coinbase_spends());
+    let reloaded: Config = toml::from_str(&toml::to_string(&config).expect("config serializes"))
+        .expect("serialized config reloads");
+    assert_eq!(reloaded.network, config.network);
+
+    for magic in ["", "network_magic = [250, 26, 249, 191], "] {
+        let error = fork(magic).expect_err("the public Testnet magic is refused");
+        assert!(
+            error.to_string().contains("network_magic of its own"),
+            "{error}"
+        );
+    }
+}

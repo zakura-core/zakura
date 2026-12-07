@@ -53,8 +53,7 @@ zakura-checkpoints-offline = [
     "zakura-state"
 ]
 
-# Funds and spends a post-quantum (PQ) output on a live pqnet Regtest node. It turns on
-# the draft NU8 branch ID used by private Regtest nodes.
+# Funds and spends a post-quantum (PQ) output on a live pqnet Regtest node.
 pqnet-smoke = [
     "clap",
     "dep:eyre",

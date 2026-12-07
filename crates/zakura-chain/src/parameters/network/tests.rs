@@ -735,7 +735,6 @@ fn averaging_window_changes_at_nu7_activation_height() -> Result<(), Report> {
     Ok(())
 }
 
-/// Returns the default Testnet parameters with NU7 at `nu7`.
 /// The default Testnet schedule with NU7 at `nu7`, or without NU7 when it is `None`.
 ///
 /// It drops NU8, which must follow NU7, so NU7 is the last upgrade in the schedule.

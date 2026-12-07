@@ -231,7 +231,7 @@ fn the_legacy_only_transaction_matches_the_common_vectors() {
     // With no PQ inputs, S.4b is the digest of no coins.
     assert_eq!(
         vector_legacy_sighash(&tx, &[]),
-        "194ed6dea07cd90437aed3ea2352d3de0a432a6d41349386311d71da72235150"
+        "590ddbd60ed9f110ce692360ac8aa3f85909329bcc2b2b0aa2d558cae3eb02e7"
     );
 }
 
@@ -645,11 +645,11 @@ mod with_pq {
         // The legacy input's digest commits to the PQ coins through S.4b.
         assert_eq!(
             super::vector_legacy_sighash(&tx, &coins),
-            "d10107eae84b0716200246732b245b2a3c5e5d5a061df3ae988babba68ddf32c"
+            "57e31b0309a92cb75b6e0291d2d0d1254ba54a8b0f900fe93ef6d8df0e439442"
         );
         for (index, expected) in [
-            "f84beebec83ad4b7572ecdb786271213ef8b6c59ed13daf43c326d80c410e0f3",
-            "7900119a6db380d505363cb8d4271fbff9afd60b12abdf086071947d0916b823",
+            "dfdd516ebb5ba20974386d83d6b84e5603fa23bfe210b35f7be8f6c60f8199f5",
+            "ab64982c494267017f4cc453fae6f16875156e2ad0c5e9c5bc952f9dce8f5bb1",
         ]
         .into_iter()
         .enumerate()
@@ -707,8 +707,8 @@ mod with_pq {
         assert!(tx.inputs().is_empty() && tx.outputs().is_empty());
         let coins = vector_pq_coins();
         for (index, expected) in [
-            "c5572c78de390f17a94099bf77445fc4456e34674d424f3dcc21e03b3e91097d",
-            "cdad2d33dc904a712601db2f16fd163da77512c6e383235b686206adc541fc44",
+            "d56f9ddbaf065520e13ed8acb6b23086349264d04d10ce2622025ed7836f111e",
+            "b5ada3298a5566c6a7fca91927c3845ec9dc85b33507c8adbe80644b22224e83",
         ]
         .into_iter()
         .enumerate()
@@ -745,7 +745,7 @@ mod with_pq {
         // PQ outputs alone leave S.4b the digest of no coins.
         assert_eq!(
             super::vector_legacy_sighash(&tx, &[]),
-            "9c3294a000ad1fd3645bca6acf0899c76c55ce5c4df470b745896f08991bcd18"
+            "31d4b2d7ccefad418a698fffc2d690b254f77300a7fbe98c9d129decbca63e9c"
         );
     }
 

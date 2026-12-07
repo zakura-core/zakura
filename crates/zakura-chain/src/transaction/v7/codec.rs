@@ -902,12 +902,7 @@ impl V7Ref<'_> {
         }
         CompactSizeMessage::try_from(self.fields.pq_outputs.len())?.zcash_serialize(writer)?;
         for output in &self.fields.pq_outputs {
-            output.value.zcash_serialize(writer)?;
-            writer.write_all(&[
-                output.lock.parameters.format(),
-                output.lock.parameters.scheme(),
-            ])?;
-            writer.write_all(&output.lock.commitment)?;
+            write_pq_output(output, writer)?;
         }
         Ok(())
     }
@@ -935,6 +930,20 @@ pub(super) fn prevout_input(
         } => Ok((outpoint, *sequence)),
         transparent::Input::Coinbase { .. } => Err(coinbase_input()),
     }
+}
+
+/// Writes a PQ output as the effecting data encodes it: its value (8-byte little-endian),
+/// format, scheme and commitment. S.4b hashes each spent PQ coin in this encoding.
+pub(super) fn write_pq_output<W: io::Write + ?Sized>(
+    output: &transparent::PqOutput,
+    writer: &mut W,
+) -> io::Result<()> {
+    output.value.zcash_serialize(&mut *writer)?;
+    writer.write_all(&[
+        output.lock.parameters.format(),
+        output.lock.parameters.scheme(),
+    ])?;
+    writer.write_all(&output.lock.commitment)
 }
 
 fn coinbase_input() -> io::Error {

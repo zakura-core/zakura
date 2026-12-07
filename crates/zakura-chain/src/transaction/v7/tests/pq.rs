@@ -7,9 +7,16 @@
 use blake2b_simd::Params;
 
 use super::{
-    compact_size, decode, encode, transparent_auth, transparent_envelope, Envelope, OUTPOINT,
+    compact_size, decode, encode, previous_output, sighasher, transparent_auth,
+    transparent_envelope, Envelope, OUTPOINT,
 };
-use crate::transaction::v7::{registry::BundleKind, V7Ref};
+use crate::{
+    transaction::{
+        v7::{registry::BundleKind, V7Ref},
+        HashType, Transaction,
+    },
+    transparent,
+};
 
 /// The transparent bundle's type.
 const TRANSPARENT: u64 = 0;
@@ -181,6 +188,23 @@ fn a_transparent_bundle_without_its_pq_counts_does_not_parse() {
     assert!(decode(&truncated.encode()).is_err());
 }
 
+/// The digest that the signature of the one legacy input of a transaction in Common's PQ
+/// vectors signs. That input spends 1,000 zatoshis locked to `OP_1`, and the PQ inputs
+/// spend `previous_pq_outputs`.
+fn vector_legacy_sighash(
+    tx: &Transaction,
+    previous_pq_outputs: &[transparent::PqOutput],
+) -> String {
+    let digest = sighasher(
+        tx,
+        vec![previous_output(1_000, &[0x51])],
+        previous_pq_outputs,
+    )
+    .v7_transparent_sighash(HashType::ALL, 0)
+    .expect("the legacy input has a digest");
+    hex::encode(digest.0)
+}
+
 /// The legacy-only transaction of Common's PQ vectors (`v7/tests/pq_vectors.rs` in
 /// `zcash_primitives`): one legacy input and two legacy outputs, so its PQ lists are two
 /// zero counts.
@@ -203,6 +227,11 @@ fn the_legacy_only_transaction_matches_the_common_vectors() {
     assert_eq!(
         hex::encode(tx.auth_digest().expect("v7 has an auth digest").0),
         "33c94ced49250111183486755a69939f5f54189411efe54780252bccae38d8ef"
+    );
+    // With no PQ inputs, S.4b is the digest of no coins.
+    assert_eq!(
+        vector_legacy_sighash(&tx, &[]),
+        "590ddbd60ed9f110ce692360ac8aa3f85909329bcc2b2b0aa2d558cae3eb02e7"
     );
 }
 
@@ -524,8 +553,8 @@ mod with_pq {
         let coin = spent_pq_coin();
         let coin_bytes = [&7000u64.to_le_bytes()[..], &[0, 1], &coin.lock.commitment].concat();
 
-        // The shared prefix, the transparent bundle's identifier (0, 0), the tag, the
-        // digest of every spent PQ coin, then the input's context.
+        // The shared prefix with S.4b, the digest of every spent PQ coin, then the
+        // transparent bundle's identifier (0, 0), the tag and the input's context.
         let expected = blake(
             b"ZcashSigHash_v7_",
             &[
@@ -533,9 +562,9 @@ mod with_pq {
                 &tx.hash().0,
                 &blake(b"ZTxTrAmountsHash", &[&6000u64.to_le_bytes()]),
                 &blake(b"ZTxTrScriptsHash", &[&[1, 0x51]]),
+                &blake(b"ZTxPqSpentOutHsh", &[&coin_bytes]),
                 &[0, 0],
                 b"ZTxPqSigContext_",
-                &blake(b"ZTxPqSpentOutHsh", &[&coin_bytes]),
                 &PQ_OUTPOINT,
                 &coin_bytes,
                 &PQ_SEQUENCE.to_le_bytes(),
@@ -613,9 +642,14 @@ mod with_pq {
 
         let previous = [previous_output(1_000, &[0x51])];
         let coins = vector_pq_coins();
+        // The legacy input's digest commits to the PQ coins through S.4b.
+        assert_eq!(
+            super::vector_legacy_sighash(&tx, &coins),
+            "57e31b0309a92cb75b6e0291d2d0d1254ba54a8b0f900fe93ef6d8df0e439442"
+        );
         for (index, expected) in [
-            "f84beebec83ad4b7572ecdb786271213ef8b6c59ed13daf43c326d80c410e0f3",
-            "7900119a6db380d505363cb8d4271fbff9afd60b12abdf086071947d0916b823",
+            "dfdd516ebb5ba20974386d83d6b84e5603fa23bfe210b35f7be8f6c60f8199f5",
+            "ab64982c494267017f4cc453fae6f16875156e2ad0c5e9c5bc952f9dce8f5bb1",
         ]
         .into_iter()
         .enumerate()
@@ -673,8 +707,8 @@ mod with_pq {
         assert!(tx.inputs().is_empty() && tx.outputs().is_empty());
         let coins = vector_pq_coins();
         for (index, expected) in [
-            "c5572c78de390f17a94099bf77445fc4456e34674d424f3dcc21e03b3e91097d",
-            "cdad2d33dc904a712601db2f16fd163da77512c6e383235b686206adc541fc44",
+            "d56f9ddbaf065520e13ed8acb6b23086349264d04d10ce2622025ed7836f111e",
+            "b5ada3298a5566c6a7fca91927c3845ec9dc85b33507c8adbe80644b22224e83",
         ]
         .into_iter()
         .enumerate()
@@ -708,6 +742,11 @@ mod with_pq {
         );
         assert!(tx.pq_inputs().is_empty());
         assert_eq!(tx.pq_outputs().len(), 2);
+        // PQ outputs alone leave S.4b the digest of no coins.
+        assert_eq!(
+            super::vector_legacy_sighash(&tx, &[]),
+            "31d4b2d7ccefad418a698fffc2d690b254f77300a7fbe98c9d129decbca63e9c"
+        );
     }
 
     /// Common's coinbase vector: a coinbase transaction paying one PQ output. With no
@@ -953,9 +992,9 @@ mod with_pq {
                 &tx.hash().0,
                 &blake(b"ZTxTrAmountsHash", &[&amounts]),
                 &blake(b"ZTxTrScriptsHash", &[&scripts]),
+                &blake(b"ZTxPqSpentOutHsh", &[&pq_spent_bytes]),
                 &[0, 0],
                 b"ZTxPqSigContext_",
-                &blake(b"ZTxPqSpentOutHsh", &[&pq_spent_bytes]),
                 &prevout,
                 &coin,
                 &pq_in.sequence.to_le_bytes(),

@@ -102,9 +102,19 @@ fn common_read(bytes: &[u8]) -> std::io::Result<zcash_primitives::transaction::T
     zcash_primitives::transaction::Transaction::read(bytes, branch_id())
 }
 
-fn sighasher(tx: &Transaction, previous_outputs: Vec<transparent::Output>) -> SigHasher {
-    tx.sighasher(NetworkUpgrade::Nu8, Arc::new(previous_outputs))
-        .expect("zcash_primitives accepts the v7 transaction")
+/// Prepares the signature digests of `tx`, whose legacy inputs spend `previous_outputs`
+/// and whose PQ inputs spend `previous_pq_outputs`.
+fn sighasher(
+    tx: &Transaction,
+    previous_outputs: Vec<transparent::Output>,
+    previous_pq_outputs: &[transparent::PqOutput],
+) -> SigHasher {
+    tx.sighasher(
+        NetworkUpgrade::Nu8,
+        Arc::new(previous_outputs),
+        previous_pq_outputs,
+    )
+    .expect("zcash_primitives accepts the v7 transaction")
 }
 
 fn previous_output(value: u64, lock_script: &[u8]) -> transparent::Output {
@@ -114,13 +124,14 @@ fn previous_output(value: u64, lock_script: &[u8]) -> transparent::Output {
     }
 }
 
-/// Returns each signature digest of `tx` as `(label, digest)`, labelled as in
-/// [`vectors::TestVector::sighashes`].
+/// Returns each legacy transparent and shielded signature digest of `tx` as
+/// `(label, digest)`, labelled as in [`vectors::TestVector::sighashes`].
 fn native_sighashes(
     tx: &Transaction,
     previous_outputs: Vec<transparent::Output>,
+    previous_pq_outputs: &[transparent::PqOutput],
 ) -> Vec<(String, [u8; 32])> {
-    let hasher = sighasher(tx, previous_outputs);
+    let hasher = sighasher(tx, previous_outputs, previous_pq_outputs);
     let mut digests: Vec<_> = (0..tx.inputs().len())
         .map(|index| {
             let digest = hasher

@@ -40,7 +40,11 @@ use zakura_node_services::mempool::{port::RemovalReason, TransactionDependencies
 use zcash_script::solver;
 
 use self::{eviction_list::EvictionList, verified_set::VerifiedSet};
-use crate::{config, error::MempoolError, Instant};
+use crate::{
+    config::{self, ShieldedPool},
+    error::MempoolError,
+    Instant,
+};
 
 #[cfg(any(test, feature = "proptest-impl"))]
 use proptest_derive::Arbitrary;
@@ -208,6 +212,10 @@ pub enum NonStandardTransactionError {
     #[error("Sprout JoinSplits are not accepted in the mempool")]
     SproutJoinSplit,
 
+    /// It has a bundle in a pool the node's operator set the mempool to refuse.
+    #[error("this node's mempool refuses {0} transactions")]
+    RejectedShieldedPool(ShieldedPool),
+
     #[error(
         "transaction is {actual_bytes} bytes, exceeding the configured mempool maximum of {max_bytes} bytes"
     )]
@@ -327,6 +335,9 @@ pub struct Storage<E> {
     /// Maximum allowed size of OP_RETURN scripts, in bytes.
     max_datacarrier_bytes: u32,
 
+    /// See [`config::Config::reject_shielded_pools`].
+    reject_shielded_pools: Vec<ShieldedPool>,
+
     /// See [`StorageStats::eviction_cost_floor`].
     eviction_cost_floor: f64,
 
@@ -362,6 +373,7 @@ impl<E: Clone> Storage<E> {
             eviction_memory_time: config.eviction_memory_time,
             rejection_list_capacity,
             max_datacarrier_bytes: config.max_datacarrier_bytes,
+            reject_shielded_pools: config.reject_shielded_pools.clone(),
             verified: Default::default(),
             tip_rejected_exact: Default::default(),
             tip_rejected_same_effects: Default::default(),
@@ -500,9 +512,9 @@ impl<E: Clone> Storage<E> {
     }
 
     /// Checks `tx` against the standardness rules with this storage's
-    /// data-carrier limit. See [`standardness`].
+    /// data-carrier limit and refused shielded pools. See [`standardness`].
     pub fn standardness(&self, tx: &VerifiedUnminedTx) -> Result<(), NonStandardTransactionError> {
-        standardness(tx, self.max_datacarrier_bytes)
+        standardness(tx, self.max_datacarrier_bytes, &self.reject_shielded_pools)
     }
 
     /// Evicts the packages that `tx` must replace to fit under the mempool cost limit.
@@ -908,6 +920,8 @@ impl<E: Clone> Storage<E> {
 /// Checks `tx` against zcashd's non-consensus standardness rules, in
 /// zcashd's order, and returns the first it breaks. Both pools apply it, and each caches the
 /// rejection itself. `max_datacarrier_bytes` limits an `OP_RETURN` output.
+/// A transaction with a bundle in a pool listed in `reject_shielded_pools` is
+/// refused, a node-local rule that zcashd doesn't have.
 ///
 /// Zcashd defines these checks in
 /// <https://github.com/zcash/zcash/blob/v6.11.0/src/policy/policy.cpp#L58-L135>
@@ -920,6 +934,7 @@ impl<E: Clone> Storage<E> {
 pub fn standardness(
     tx: &VerifiedUnminedTx,
     max_datacarrier_bytes: u32,
+    reject_shielded_pools: &[ShieldedPool],
 ) -> Result<(), NonStandardTransactionError> {
     use zcash_script::script::{self, Evaluable as _};
 
@@ -930,6 +945,14 @@ pub fn standardness(
     // on custom pre-NU7 networks, so conflict tracking needs no Sprout index.
     if transaction.has_sprout_joinsplit_data() {
         return Err(NonStandardTransactionError::SproutJoinSplit);
+    }
+
+    if let Some(&pool) = reject_shielded_pools.iter().find(|pool| match pool {
+        ShieldedPool::Sapling => transaction.has_sapling_shielded_data(),
+        ShieldedPool::Orchard => transaction.has_orchard_shielded_data(),
+        ShieldedPool::Ironwood => transaction.has_ironwood_shielded_data(),
+    }) {
+        return Err(NonStandardTransactionError::RejectedShieldedPool(pool));
     }
 
     for input in transaction.inputs() {

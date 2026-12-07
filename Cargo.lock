@@ -3377,6 +3377,7 @@ dependencies = [
  "metrics",
  "proptest",
  "proptest-derive",
+ "serde",
  "thiserror",
  "tokio",
  "zakura-chain",

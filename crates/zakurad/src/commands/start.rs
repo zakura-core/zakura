@@ -103,11 +103,12 @@ use zakura_chain::{
 };
 use zakura_consensus::router::BackgroundTaskHandles;
 use zakura_jsonl_trace::{JsonlEventEmitter, JsonlTracer};
+use zakura_mempool::ShieldedPool;
 use zakura_network::types::PeerServices;
 use zakura_node_services::task::{spawn_buffer, spawn_erased};
 use zakura_rpc::{
     config::mining::{Config as MiningConfig, MAX_MINER_MESH_TEMPLATE_NODES},
-    EarlyMinedBlockChannel,
+    EarlyMinedBlockChannel, MinerAddress,
 };
 use zakura_state::StorageMode;
 
@@ -191,6 +192,16 @@ pub struct StartCmd {
     /// Continue startup even when zcashd-compat preflight detects minimum hardware shortfalls.
     #[clap(long = "unsafe-low-specs")]
     unsafe_low_specs: bool,
+
+    /// Shielded pools the mempool refuses, added to `mempool.reject_shielded_pools`.
+    #[clap(
+        long = "reject-shielded-pool",
+        value_name = "POOL",
+        value_delimiter = ',',
+        help = "refuse this shielded pool's transactions in the mempool: sapling, orchard or \
+                ironwood (repeatable)"
+    )]
+    reject_shielded_pools: Vec<ShieldedPool>,
 }
 
 /// Warns if Linux TCP slow-start-after-idle is enabled, which significantly
@@ -662,13 +673,9 @@ impl StartCmd {
         let is_regtest = config.network.network.is_regtest();
 
         let config = if is_regtest {
-            Arc::new(ZakuradConfig {
-                mempool: mempool::Config {
-                    debug_enable_at_height: Some(0),
-                    ..config.mempool
-                },
-                ..Arc::unwrap_or_clone(config)
-            })
+            let mut config = Arc::unwrap_or_clone(config);
+            config.mempool.debug_enable_at_height = Some(0);
+            Arc::new(config)
         } else {
             config
         };
@@ -1277,6 +1284,22 @@ impl StartCmd {
         } else {
             rpc_impl
         };
+        if !config.mempool.reject_shielded_pools.is_empty() {
+            info!(
+                pools = ?config.mempool.reject_shielded_pools,
+                "the mempool refuses transactions with bundles in these shielded pools"
+            );
+        }
+        let rpc_impl = if config
+            .mempool
+            .reject_shielded_pools
+            .contains(&ShieldedPool::Ironwood)
+        {
+            info!("coinbases this node builds pay the miner's transparent receiver");
+            rpc_impl.with_ironwood_rewards_disabled()
+        } else {
+            rpc_impl
+        };
         node_tasks.supervise("rpc transaction queue", rpc_tx_queue_handle, Ok);
 
         let node_services = ready.as_ref().map(|_| crate::node::NodeServices {
@@ -1880,6 +1903,31 @@ impl StartCmd {
         // `config.zcashd_compat.enabled` so CLI and config-file activation share one path.
         if self.zcashd_compat {
             config.zcashd_compat.enabled = true;
+        }
+
+        for pool in &self.reject_shielded_pools {
+            if !config.mempool.reject_shielded_pools.contains(pool) {
+                config.mempool.reject_shielded_pools.push(*pool);
+            }
+        }
+
+        // Coinbases then pay the transparent receiver. An address that doesn't decode starts
+        // the node without miner parameters, as it does without this setting.
+        if config
+            .mempool
+            .reject_shielded_pools
+            .contains(&ShieldedPool::Ironwood)
+        {
+            if let Some(address) = &config.mining.miner_address {
+                let decoded =
+                    MinerAddress::try_from_zcash_address(&config.network.network, address.clone());
+                if decoded.is_ok_and(|address| address.transparent_receiver().is_none()) {
+                    return Err(config_error(
+                        "mempool.reject_shielded_pools lists ironwood, so coinbases pay the \
+                         miner address's transparent receiver, but mining.miner_address has none",
+                    ));
+                }
+            }
         }
 
         if !config.zcashd_compat.enabled && !config.zcashd_compat.block_gossip_peer_ips.is_empty() {

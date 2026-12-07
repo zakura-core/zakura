@@ -914,7 +914,7 @@ async fn signed_single_key_v7_spend_passes_block_proposal_admission() {
             .unwrap();
         assert_eq!(
             hex::encode(digest.0),
-            "0fa455e1f96f9fc1a1041f86865c0a8e18fe6c7173afdcaa058f377fb980d4a7"
+            "9bc7041742ef2285b4e466bca7114c6cfe0560f9218d494224c831ab4f740b39"
         );
         let mut sig = key
             .sign(

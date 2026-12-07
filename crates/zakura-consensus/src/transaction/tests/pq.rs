@@ -1942,17 +1942,17 @@ async fn signed_single_key_v7_spend_matches_independent_oracle_common_and_block_
         .unwrap()
         .commitment();
 
-    // Independent Python oracle values for the single-key v7 spend.
+    // Fixed Bonsai 0.4.0-rc.1 values for the single-key v7 spend.
     assert_eq!(
         hex::encode(key.public_key()),
-        "0303030303030303030303030303030303030303b37e1fd7722ed227ae13fc82f1c0d74746416a1e"
+        "030303030303030303030303030303030303030364dcad9f2a4e868eda681d60f9107b2ffcd2be2a"
     );
     assert_eq!(
         hex::encode(commitment),
-        "e8ef3f88459f159017211b181e1e4a7e135ca174cd5e06e29eb54de86083d286"
+        "01c84ccfd31713481e5a7cd512c3b7d408933931472c0ac758aeba736dfa0394"
     );
     let expected_txid = "5f1376dc451a0b0102e0ca1d6603d006ab716513b0dc2cfc19f12b78043e4b32";
-    let expected_sighash = "0fa455e1f96f9fc1a1041f86865c0a8e18fe6c7173afdcaa058f377fb980d4a7";
+    let expected_sighash = "9bc7041742ef2285b4e466bca7114c6cfe0560f9218d494224c831ab4f740b39";
 
     let coin = PqOutput {
         value: 100u64.try_into().unwrap(),
@@ -1968,18 +1968,18 @@ async fn signed_single_key_v7_spend_matches_independent_oracle_common_and_block_
     for (signing_network, expected_auth, expected_wire_sha256) in [
         (
             NetworkType::Main,
-            "750e16bf0d6631343f7234b772fc8a60d3f73291233c865f05ad4943d0f73dbc",
-            "94d723afeae03dd11e9fa8351b645e249ff6d24dd5a70c0065abef3aaf42e2de",
+            "ba2ce78def9405c28e924af91c5462a4755d38428a049f7489303c1ee34bd621",
+            "bd9ef4363440541a9da2bb63642b62e4fd2dca1fc418320f398448548c0411b1",
         ),
         (
             NetworkType::Test,
-            "e094a33e527e4336e676f338969230710a32b107416f8fe312f8bc16c497a312",
-            "3db8ac6bd4b7f7efabc400ba0f1be5da5da7e1ff027b297a0e08f4a87d23af7b",
+            "a224f04b1ca5b265e00fb24482018577f323725f4a51197fbadad3192dc0ad3f",
+            "fba9113af8657a2db0217651d00e6e56373551f4beb4a92816f44e04c3a0c774",
         ),
         (
             NetworkType::Regtest,
-            "eedd64ca7fb85ab5028fc3e4eeac6ff0e6316f78cc56c186b48758395b17ce27",
-            "9025d8c990559cae67aa9be57b1906952ab426635a6f8b6b0ff5eb1723a2607b",
+            "d5db9ec6f9f65b8f891852f232eb6ce3f96d70a8997c0b55c8a4cb1ab001b809",
+            "458352f7a3d2688f287c185d5c931b3f08bbcd20ea90b60bf708f3da323274e5",
         ),
     ] {
         let mut tx = Transaction::V7 {

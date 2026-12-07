@@ -223,7 +223,7 @@ fn block_encoding(c: &mut Criterion) {
                     };
                     tx.inputs().len()
                 ]);
-                tx.sighasher(nu, outputs.clone())
+                tx.sighasher(nu, outputs.clone(), &[])
                     .expect("vector transactions convert to librustzcash");
                 (tx.clone(), nu, outputs)
             })
@@ -234,7 +234,7 @@ fn block_encoding(c: &mut Criterion) {
             |b, spent_outputs| {
                 b.iter(|| {
                     for (tx, nu, outputs) in spent_outputs {
-                        black_box(tx.sighasher(*nu, outputs.clone()).expect("converts"));
+                        black_box(tx.sighasher(*nu, outputs.clone(), &[]).expect("converts"));
                     }
                 })
             },

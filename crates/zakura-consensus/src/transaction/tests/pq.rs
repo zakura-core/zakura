@@ -1850,18 +1850,6 @@ async fn a_valid_pq_spend_one_block_before_nu8_fails_without_a_script_error() {
     ));
 }
 
-/// Reconstructs the deterministic single-key v7 spend vector in code (no binary fixture)
-/// for `signing_network` and checks wire bytes, digests, Common verification, and normal
-/// Zakura block admission against independently computed ZIP expected values.
-///
-/// The original ZIP calculator supplied the transaction ID. For Bonsai 0.4.0-rc.1,
-/// the independent Python verifier checked each signature and Python independently
-/// recomputed the script commitment, wire hash and authorization digest. The fixture
-/// uses `seed = [3; 60]`, outpoint `[7; 32]:0`, a 100-zatoshi
-/// Bonsai coin paying 90 zatoshis to `OP_1` and 10 zatoshis fee, `expiry_height = 100`,
-/// `lock_time = 0`, `sequence = 0`, draft NU8 branch ID `0x42e13092`.
-///
-/// Properties: N-T15, PP-29, PP-30, PP-31, PP-32, PP-34, PP-36, PP-82.
 /// Pure-Rust SHA-256 (FIPS 180-4) used to verify exact wire bytes against independent
 /// oracle digests without adding crate dependencies.
 fn sha256_bytes(data: &[u8]) -> [u8; 32] {
@@ -1933,6 +1921,19 @@ fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     out
 }
 
+/// Reconstructs the deterministic single-key v7 spend vector in code (no binary fixture)
+/// for each signing network and checks wire bytes, digests, Common verification, and
+/// normal Zakura block admission against independently computed values.
+///
+/// Common's Python ZIP 248 oracle (`scripts/zip248/oracle.py`) recomputed the transaction
+/// ID, the authorization digest and the PQ signature digest (with S.4b) from each wire
+/// encoding, and Bonsai's separate Python verifier (`host/verify.py`) accepted each
+/// signature under its own network's signing context only. The fixture uses
+/// `seed = [3; 60]`, outpoint `[7; 32]:0`, a 100-zatoshi Bonsai coin paying 90 zatoshis to
+/// `OP_1` and 10 zatoshis fee, `expiry_height = 100`, `lock_time = 0`, `sequence = 0`,
+/// draft NU8 branch ID `0x42e13092`, and v7 version group ID `0x8787_A320`.
+///
+/// Properties: N-T15, PP-29, PP-30, PP-31, PP-32, PP-34, PP-36, PP-82.
 #[tokio::test]
 async fn signed_single_key_v7_spend_matches_independent_oracle_common_and_block_admission() {
     use zcash_primitives::transaction::{v7::PqTxOut, Transaction as CommonTx};
@@ -1958,8 +1959,8 @@ async fn signed_single_key_v7_spend_matches_independent_oracle_common_and_block_
         hex::encode(commitment),
         "01c84ccfd31713481e5a7cd512c3b7d408933931472c0ac758aeba736dfa0394"
     );
-    let expected_txid = "5f1376dc451a0b0102e0ca1d6603d006ab716513b0dc2cfc19f12b78043e4b32";
-    let expected_sighash = "9bc7041742ef2285b4e466bca7114c6cfe0560f9218d494224c831ab4f740b39";
+    let expected_txid = "c588dc3e0f2615a3f8ff3ba96901fc0794c80f25c21ffecd8e7f24ac038cf37a";
+    let expected_sighash = "c8fa5c868c27eca1932388ad22dc2bd4dc4f5138ca5bfc731903ceaf39a38624";
 
     let coin = PqOutput {
         value: 100u64.try_into().unwrap(),
@@ -1975,18 +1976,18 @@ async fn signed_single_key_v7_spend_matches_independent_oracle_common_and_block_
     for (signing_network, expected_auth, expected_wire_sha256) in [
         (
             NetworkType::Main,
-            "ba2ce78def9405c28e924af91c5462a4755d38428a049f7489303c1ee34bd621",
-            "bd9ef4363440541a9da2bb63642b62e4fd2dca1fc418320f398448548c0411b1",
+            "1ef78a65dce945727df49ecffc09c6c18a2f21233519cdab405c806e51507879",
+            "fe6aabccfd7cb7205d85e592e7b5dc4b03fc246dfa6f5d85818f4d2217d30c6b",
         ),
         (
             NetworkType::Test,
-            "a224f04b1ca5b265e00fb24482018577f323725f4a51197fbadad3192dc0ad3f",
-            "fba9113af8657a2db0217651d00e6e56373551f4beb4a92816f44e04c3a0c774",
+            "e61050cb5657f3cbc9afbfafb8cc5c94392d1a8e66d226e455e1a35747c43957",
+            "29cf36db71adebdd749c39b8304a439a1f573e89e50abf8a814675bd2a7b421d",
         ),
         (
             NetworkType::Regtest,
-            "d5db9ec6f9f65b8f891852f232eb6ce3f96d70a8997c0b55c8a4cb1ab001b809",
-            "458352f7a3d2688f287c185d5c931b3f08bbcd20ea90b60bf708f3da323274e5",
+            "d7110e8b5167c36eee9d2c47cbf556a3bed45abf66d9a064bb096c1826199419",
+            "cb980fd63d5cc77088d2e64247f0a7bf1b28ba7de3a36219cee2888bdc99bb31",
         ),
     ] {
         let mut tx = Transaction::V7 {

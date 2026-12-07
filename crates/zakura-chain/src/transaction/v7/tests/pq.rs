@@ -7,9 +7,16 @@
 use blake2b_simd::Params;
 
 use super::{
-    compact_size, decode, encode, transparent_auth, transparent_envelope, Envelope, OUTPOINT,
+    compact_size, decode, encode, previous_output, sighasher, transparent_auth,
+    transparent_envelope, Envelope, OUTPOINT,
 };
-use crate::transaction::v7::{registry::BundleKind, V7Ref};
+use crate::{
+    transaction::{
+        v7::{registry::BundleKind, V7Ref},
+        HashType, Transaction,
+    },
+    transparent,
+};
 
 /// The transparent bundle's type.
 const TRANSPARENT: u64 = 0;
@@ -181,6 +188,23 @@ fn a_transparent_bundle_without_its_pq_counts_does_not_parse() {
     assert!(decode(&truncated.encode()).is_err());
 }
 
+/// The digest that the signature of the one legacy input of a transaction in Common's PQ
+/// vectors signs. That input spends 1,000 zatoshis locked to `OP_1`, and the PQ inputs
+/// spend `previous_pq_outputs`.
+fn vector_legacy_sighash(
+    tx: &Transaction,
+    previous_pq_outputs: &[transparent::PqOutput],
+) -> String {
+    let digest = sighasher(
+        tx,
+        vec![previous_output(1_000, &[0x51])],
+        previous_pq_outputs,
+    )
+    .v7_transparent_sighash(HashType::ALL, 0)
+    .expect("the legacy input has a digest");
+    hex::encode(digest.0)
+}
+
 /// The legacy-only transaction of Common's PQ vectors (`v7/tests/pq_vectors.rs` in
 /// `zcash_primitives`): one legacy input and two legacy outputs, so its PQ lists are two
 /// zero counts.
@@ -189,7 +213,7 @@ fn the_legacy_only_transaction_matches_the_common_vectors() {
     let _init_guard = zakura_test::init();
 
     let wire = hex::decode(concat!(
-        "07000080f7ffffff9230e14264000000020000f40100000000000005000cfeffffffffffff010000",
+        "0700008020a387879230e14264000000020000f40100000000000005000cfeffffffffffff010000",
         "4401010101010101010101010101010101010101010101010101010101010101010100000000ffff",
         "ffff022c010000000000000152c80000000000000001530000b6c62d000100000401000151",
     ))
@@ -198,11 +222,16 @@ fn the_legacy_only_transaction_matches_the_common_vectors() {
     assert_eq!(encode(&tx), wire, "re-encodes to the same bytes");
     assert_eq!(
         hex::encode(tx.hash().0),
-        "8460c2d3554b0903b809db4e5831b1a4d345ac11b36e35c321177b87843db871"
+        "ae82679326a1ce37612a76e988b844714605c02204bc70bdbdd645725bfb71f9"
     );
     assert_eq!(
         hex::encode(tx.auth_digest().expect("v7 has an auth digest").0),
         "33c94ced49250111183486755a69939f5f54189411efe54780252bccae38d8ef"
+    );
+    // With no PQ inputs, S.4b is the digest of no coins.
+    assert_eq!(
+        vector_legacy_sighash(&tx, &[]),
+        "590ddbd60ed9f110ce692360ac8aa3f85909329bcc2b2b0aa2d558cae3eb02e7"
     );
 }
 
@@ -524,8 +553,8 @@ mod with_pq {
         let coin = spent_pq_coin();
         let coin_bytes = [&7000u64.to_le_bytes()[..], &[0, 1], &coin.lock.commitment].concat();
 
-        // The shared prefix, the transparent bundle's identifier (0, 0), the tag, the
-        // digest of every spent PQ coin, then the input's context.
+        // The shared prefix with S.4b, the digest of every spent PQ coin, then the
+        // transparent bundle's identifier (0, 0), the tag and the input's context.
         let expected = blake(
             b"ZcashSigHash_v7_",
             &[
@@ -533,9 +562,9 @@ mod with_pq {
                 &tx.hash().0,
                 &blake(b"ZTxTrAmountsHash", &[&6000u64.to_le_bytes()]),
                 &blake(b"ZTxTrScriptsHash", &[&[1, 0x51]]),
+                &blake(b"ZTxPqSpentOutHsh", &[&coin_bytes]),
                 &[0, 0],
                 b"ZTxPqSigContext_",
-                &blake(b"ZTxPqSpentOutHsh", &[&coin_bytes]),
                 &PQ_OUTPOINT,
                 &coin_bytes,
                 &PQ_SEQUENCE.to_le_bytes(),
@@ -566,7 +595,7 @@ mod with_pq {
     /// `zcash_primitives`): one legacy input, two legacy outputs, two PQ inputs and two PQ
     /// outputs, all in the transparent bundle.
     const MIXED_TX: &str = concat!(
-        "07000080f7ffffff9230e14264000000020000e803000000000000050018fcffffffffffff010000",
+        "0700008020a387879230e14264000000020000e803000000000000050018fcffffffffffff010000",
         "e801010101010101010101010101010101010101010101010101010101010101010100000000ffff",
         "ffff022c010000000000000152c80000000000000001530202020202020202020202020202020202",
         "0202020202020202020202020202020205000000feffffff03030303030303030303030303030303",
@@ -585,7 +614,7 @@ mod with_pq {
         assert_eq!(encode(&tx), wire, "re-encodes to the same bytes");
         assert_eq!(
             hex::encode(tx.hash().0),
-            "4eb71881588a9d7edd4d04187956a089b233be45df237ed91bd45a24cadbbb04"
+            "bf2c40320aa50fbe578818378378c6a59cdc23f5051b77bb119f3d5b08b7227c"
         );
         assert_eq!(
             hex::encode(tx.auth_digest().expect("v7 has an auth digest").0),
@@ -613,9 +642,14 @@ mod with_pq {
 
         let previous = [previous_output(1_000, &[0x51])];
         let coins = vector_pq_coins();
+        // The legacy input's digest commits to the PQ coins through S.4b.
+        assert_eq!(
+            super::vector_legacy_sighash(&tx, &coins),
+            "57e31b0309a92cb75b6e0291d2d0d1254ba54a8b0f900fe93ef6d8df0e439442"
+        );
         for (index, expected) in [
-            "1c8701017494e9c45f1fba0ff62c92f9e93ae1ca308b2aa9c08c798d8986dae0",
-            "213f5ead96eefad29e111b559f2c59b2beec093b55ff0ddfa4dacb004bc9afed",
+            "dfdd516ebb5ba20974386d83d6b84e5603fa23bfe210b35f7be8f6c60f8199f5",
+            "ab64982c494267017f4cc453fae6f16875156e2ad0c5e9c5bc952f9dce8f5bb1",
         ]
         .into_iter()
         .enumerate()
@@ -660,21 +694,21 @@ mod with_pq {
 
         let tx = check_common_vector(
             concat!(
-                "07000080f7ffffff9230e14264000000020000f40100000000000005000cfeffffffffffff010000",
+                "0700008020a387879230e14264000000020000f40100000000000005000cfeffffffffffff010000",
                 "ac000002020202020202020202020202020202020202020202020202020202020202020205000000",
                 "feffffff030303030303030303030303030303030303030303030303030303030303030301000000",
                 "00000000029001000000000000000111111111111111111111111111111111111111111111111111",
                 "11111111111111580200000000000000012222222222222222222222222222222222222222222222",
                 "222222222222222222b6c62d000100000d01000502aabb01510100020151",
             ),
-            "f5682e9d5bcf7739efd0d1ecc73d29a485b98c17b631c943c3a48b649f01d78c",
+            "d765acc70476c25586e2abb1a03674ad656112465515558bb320f6df3996093d",
             "9939e5e4801f5781d2fbb4151bf867ef97f8a87f31420e5412dc5d00976b43d2",
         );
         assert!(tx.inputs().is_empty() && tx.outputs().is_empty());
         let coins = vector_pq_coins();
         for (index, expected) in [
-            "6333c61e322a355c0709fc60d1f8d2fcfd75845244989f772e605dc4c6467929",
-            "93c41a6a1a3eb9d28fe57a195c502c4d8339afd3b432bc4ea8cd573b91c02f60",
+            "d56f9ddbaf065520e13ed8acb6b23086349264d04d10ce2622025ed7836f111e",
+            "b5ada3298a5566c6a7fca91927c3845ec9dc85b33507c8adbe80644b22224e83",
         ]
         .into_iter()
         .enumerate()
@@ -695,19 +729,24 @@ mod with_pq {
 
         let tx = check_common_vector(
             concat!(
-                "07000080f7ffffff9230e14264000000020000640000000000000005009cffffffffffffff010000",
+                "0700008020a387879230e14264000000020000640000000000000005009cffffffffffffff010000",
                 "8401010101010101010101010101010101010101010101010101010101010101010100000000ffff",
                 "ffff0000029001000000000000000155555555555555555555555555555555555555555555555555",
                 "55555555555555f40100000000000000016666666666666666666666666666666666666666666666",
                 "666666666666666666b6c62d000100000401000151",
             ),
-            "8344f8aa3dec49b147a1f78d36f95b2edaa3bc0e3d7194056b9e0c3c68617028",
+            "4feb6f42b6ce2018e3eea83103bdd1116a5e09f443074cee1f8d21292fc1449e",
             // The same as the legacy-only vector's: the authorizing data is the one legacy
             // record, and the PQ authorizing digest is over no records in both.
             "33c94ced49250111183486755a69939f5f54189411efe54780252bccae38d8ef",
         );
         assert!(tx.pq_inputs().is_empty());
         assert_eq!(tx.pq_outputs().len(), 2);
+        // PQ outputs alone leave S.4b the digest of no coins.
+        assert_eq!(
+            super::vector_legacy_sighash(&tx, &[]),
+            "31d4b2d7ccefad418a698fffc2d690b254f77300a7fbe98c9d129decbca63e9c"
+        );
     }
 
     /// Common's coinbase vector: a coinbase transaction paying one PQ output. With no
@@ -718,11 +757,11 @@ mod with_pq {
 
         let tx = check_common_vector(
             concat!(
-                "07000080f7ffffff9230e142c1c62d00020000a0eacdf7ffffffff01006015320800000000020000",
+                "0700008020a387879230e142c1c62d00020000a0eacdf7ffffffff01006015320800000000020000",
                 "2e000000016015320800000000000177777777777777777777777777777777777777777777777777",
                 "77777777777777010018c1c62d00902f5009000000000100301a1e0100000000000000",
             ),
-            "6265f3c82263245dc174eca06900990e712e55f31cbb06e0f9bbd83d77bc5ce8",
+            "c59326e8091f823136ca0e2032f0813a5cd8a492da134835c1e646b175476602",
             "a5891b683e8e0a1d1ace1b32fda78f7e99d343d5fe9f26cb8489fbe18a0e2291",
         );
         assert!(tx.is_coinbase());
@@ -953,9 +992,9 @@ mod with_pq {
                 &tx.hash().0,
                 &blake(b"ZTxTrAmountsHash", &[&amounts]),
                 &blake(b"ZTxTrScriptsHash", &[&scripts]),
+                &blake(b"ZTxPqSpentOutHsh", &[&pq_spent_bytes]),
                 &[0, 0],
                 b"ZTxPqSigContext_",
-                &blake(b"ZTxPqSpentOutHsh", &[&pq_spent_bytes]),
                 &prevout,
                 &coin,
                 &pq_in.sequence.to_le_bytes(),

@@ -863,8 +863,8 @@ async fn a_block_asks_its_parent_only_for_coins_it_does_not_create() {
     assert_eq!(requested, [parent_outpoint(0), PARENT_PQ_OUTPOINT]);
 }
 
-/// Admits the deterministic single-key v7 spend vector (`seed = [3; 32]`, independent Python
-/// ZIP digest oracle `txid = 5f1376dc...`, `sighash = 5edddc6a...`) through the full
+/// Admits the deterministic single-key v7 spend vector (`seed = [3; SEED_BYTES]`, independent Python
+/// ZIP digest oracle `txid = c588dc3e...`, `sighash = c8fa5c86...`) through the full
 /// `SemanticBlockVerifier` (`Request::CheckProposal`) block-admission path, and verifies that
 /// Mainnet- and Testnet-signed copies with the same `txid` are rejected by domain separation.
 ///
@@ -914,7 +914,7 @@ async fn signed_single_key_v7_spend_passes_block_proposal_admission() {
             .unwrap();
         assert_eq!(
             hex::encode(digest.0),
-            "9bc7041742ef2285b4e466bca7114c6cfe0560f9218d494224c831ab4f740b39"
+            "c8fa5c868c27eca1932388ad22dc2bd4dc4f5138ca5bfc731903ceaf39a38624"
         );
         let mut sig = key
             .sign(
@@ -931,7 +931,7 @@ async fn signed_single_key_v7_spend_passes_block_proposal_admission() {
         v7_fields.pq_inputs[0].unlock_script = transparent::Script::new(&unlock);
         assert_eq!(
             hex::encode(tx.hash().0),
-            "5f1376dc451a0b0102e0ca1d6603d006ab716513b0dc2cfc19f12b78043e4b32"
+            "c588dc3e0f2615a3f8ff3ba96901fc0794c80f25c21ffecd8e7f24ac038cf37a"
         );
         tx
     };

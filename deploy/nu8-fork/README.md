@@ -56,7 +56,9 @@ install target/release/ztreamerd /opt/nu8-fork/bin/
 `zakurad start` refuses an `nu8-private` build on public Testnet's magic, so the
 seed needs the stock build.
 
-Install Caddy and ufw, mount the state volume at `/mnt/nu8`, copy `fork.toml` to
+Point a DNS name at the host first (the shared fork uses `nu8.valargroup.dev`, an A record
+added by hand in Cloudflare's valargroup.dev zone, DNS only so Caddy can get its own
+certificate and port 18232 stays reachable). Install Caddy and ufw, mount the state volume at `/mnt/nu8`, copy `fork.toml` to
 `/etc/nu8-fork/fork.toml`, fill in `[public]` (with `host`, Caddy gets a
 certificate and serves gRPC and the manifest on `:443`), and run:
 

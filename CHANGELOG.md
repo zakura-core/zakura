@@ -19,7 +19,7 @@ independently.
 
 ### Changed
 
-- Mainnet support ends after block 3,678,627, projected for December 14 at 11 PM Pacific. Actual timing depends on block production.
+- Mainnet support ends after block 3,678,627, projected for December 14 at 11 PM Pacific. Actual timing depends on block production ([#2951](https://github.com/zakura-core/zakura/pull/2951)).
 
 ### Fixed
 

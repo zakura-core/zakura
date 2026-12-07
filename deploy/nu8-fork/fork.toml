@@ -80,7 +80,7 @@ listen = "127.0.0.1:9180"
 value = 20_000_000
 # Each client IP (an IPv6 /64) and each address gets one payment per cooldown, and
 # at most per_client_per_hour an hour, so one caller can't take the whole hourly cap.
-cooldown_minutes = 0.5
+cooldown_minutes = 0.25
 per_client_per_hour = 20
 # All callers together. The chain matures 144 coinbase outputs an hour, so this stays
 # below that, and payments don't have to mine early to find a mature output.
@@ -94,7 +94,7 @@ per_hour = 120
 listen = "127.0.0.1:9181"
 rpc = "68.183.126.12:18232"
 value = 20_000_000
-cooldown_minutes = 0.5
+cooldown_minutes = 0.25
 per_client_per_hour = 20
 # Lower than the fork's: the devnet's coins are shared with other teams' tests.
 per_hour = 60

@@ -100,12 +100,12 @@ class FaucetTest(unittest.TestCase):
         tap = self.faucet()
         self.assertEqual(tap.request("1.2.3.4", TM, 0), (200, {"txid": "ab" * 32, "value": 20_000_000}))
         # The same IP waits out the cooldown, even for another address.
-        status, body = tap.request("1.2.3.4", PQ, 20)
-        self.assertEqual((status, body), (429, {"error": "try again in 11 s", "retryAfterSeconds": 11}))
+        status, body = tap.request("1.2.3.4", PQ, 10)
+        self.assertEqual((status, body), (429, {"error": "try again in 6 s", "retryAfterSeconds": 6}))
         # So does the same address from another IP.
-        self.assertEqual(tap.request("5.6.7.8", TM, 20)[0], 429)
-        self.assertEqual(tap.request("5.6.7.8", PQ, 20)[0], 200)
-        self.assertEqual(tap.request("1.2.3.4", TM, 30)[0], 200)
+        self.assertEqual(tap.request("5.6.7.8", TM, 10)[0], 429)
+        self.assertEqual(tap.request("5.6.7.8", PQ, 10)[0], 200)
+        self.assertEqual(tap.request("1.2.3.4", TM, 15)[0], 200)
         self.assertEqual(len(self.paid), 3)
 
     def test_one_ipv6_64_is_one_client(self):

@@ -1,5 +1,6 @@
 """Tests for nu8fork.py's rendering. The host commands are exercised on the fork host."""
 
+import json
 import sys
 import tomllib
 import unittest
@@ -9,6 +10,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import faucet  # noqa: E402
 import nu8fork  # noqa: E402
+import rpc_filter  # noqa: E402
 
 CONFIG = nu8fork.load_config(Path(__file__).resolve().parent / "fork.toml")
 
@@ -50,6 +52,9 @@ class RenderTest(unittest.TestCase):
         # The cookie-only admin listener carries `generate`; the public one is restricted.
         self.assertFalse(rendered["rpc"]["enable_cookie_auth"])
         self.assertTrue(rendered["rpc"]["admin_listen_addr"].startswith("127.0.0.1:"))
+        # The restricted listener still serves the mining methods, so only the filter
+        # reaches it.
+        self.assertTrue(rendered["rpc"]["listen_addr"].startswith("127.0.0.1:"))
         self.assertEqual(rendered["state"]["storage_mode"], "archive")
 
     def test_seed_config_is_public_testnet_archive(self):
@@ -68,12 +73,14 @@ class RenderTest(unittest.TestCase):
     def test_caddy_sends_grpc_to_ztreamer_and_serves_the_manifest(self):
         config = {**CONFIG, "public": {**CONFIG["public"], "host": "fork.example"}}
         site = nu8fork.render_caddyfile(config)
-        self.assertTrue(site.startswith("fork.example {"))
+        self.assertIn("\nfork.example {", site)
         self.assertIn("reverse_proxy h2c://127.0.0.1:9067", site)
         self.assertIn("root * /var/www/nu8-fork", site)
         self.assertIn("Access-Control-Allow-Origin *", site)
         self.assertIn("handle /v1/faucet {\n\t\treverse_proxy 127.0.0.1:9180", site)
         self.assertIn("handle /v1/devnet-faucet {\n\t\treverse_proxy 127.0.0.1:9181", site)
+        self.assertTrue(site.startswith("http://fork.example:18232 {"))
+        self.assertIn("reverse_proxy 127.0.0.1:9182", site)
         self.assertIn("faucet --devnet", nu8fork.render_units(CONFIG, Path("/x.py"))["pqnet-faucet.service"])
         self.assertIn("nu8fork.py --config /etc/nu8-fork/fork.toml faucet",
                       nu8fork.render_units(CONFIG, Path("/opt/nu8fork.py"))["nu8-fork-faucet.service"])
@@ -121,6 +128,26 @@ class FaucetTest(unittest.TestCase):
             self.assertEqual(tap.request("1.2.3.4", address, 0)[0], 400)
         self.assertEqual(self.paid, [])
 
+    def test_a_failed_payment_counts_against_no_limit(self):
+        tap = faucet.Faucet(CONFIG["faucet"], mock.Mock(side_effect=[OSError("node down"), "ab" * 32]),
+                            "tutest")
+        self.assertEqual(tap.request("1.2.3.4", TM, 0)[0], 502)
+        self.assertEqual(tap.request("1.2.3.4", TM, 1)[0], 200)
+
+    def test_one_client_cannot_take_the_whole_hourly_cap(self):
+        tap = self.faucet(per_client_per_hour=2)
+        self.assertEqual(tap.request("1.2.3.4", TM, 0)[0], 200)
+        self.assertEqual(tap.request("1.2.3.4", PQ, 30)[0], 200)
+        status, body = tap.request("1.2.3.4", "t2SRyAR26tXTnZHfpa3jPqeyYmxCbAZxUnh", 60)
+        self.assertEqual((status, body["retryAfterSeconds"]), (429, 3541))
+        self.assertEqual(tap.request("5.6.7.8", "t2SRyAR26tXTnZHfpa3jPqeyYmxCbAZxUnh", 60)[0], 200)
+
+    def test_a_request_during_a_payment_is_turned_away_at_once(self):
+        tap = self.faucet()
+        with tap.paying:
+            self.assertEqual(tap.request("1.2.3.4", TM, 0)[0], 503)
+        self.assertEqual(tap.request("1.2.3.4", TM, 0)[0], 200)
+
     def test_devnet_faucet_takes_regtest_pq_addresses(self):
         tap = faucet.Faucet(CONFIG["devnet_faucet"], lambda address, value: "cd" * 32, "turegtest")
         self.assertEqual(tap.request("1.2.3.4", PQ.replace("tutest1", "turegtest1"), 0)[0], 200)
@@ -139,6 +166,20 @@ class FaucetTest(unittest.TestCase):
             utxos.pop(0)
             with self.assertRaises(nu8fork.ForkError):
                 nu8fork.fund_devnet(CONFIG, TM, 20_000_000)
+
+
+
+class RpcFilterTest(unittest.TestCase):
+    def test_refuses_the_mining_methods_alone_or_in_a_batch(self):
+        for body in ({"method": "submitblock", "params": ["00"]},
+                     [{"method": "getblockcount"}, {"method": "getblocktemplate"}],
+                     {"method": "submitsolution"}):
+            self.assertEqual(rpc_filter.refusal(json.dumps(body).encode())["code"], -32601)
+
+    def test_passes_everything_else_and_refuses_what_it_cannot_parse(self):
+        for method in ("getblock", "getrawtransaction", "sendrawtransaction", "getaddressutxos"):
+            self.assertIsNone(rpc_filter.refusal(json.dumps({"method": method}).encode()))
+        self.assertEqual(rpc_filter.refusal(b'{"method": "submitblock"')["code"], -32700)
 
 
 if __name__ == "__main__":

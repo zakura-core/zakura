@@ -34,6 +34,7 @@ import urllib.request
 from pathlib import Path
 
 import faucet
+import rpc_filter
 
 ETC = Path("/etc/nu8-fork")
 SYSTEMD = Path("/etc/systemd/system")
@@ -49,6 +50,7 @@ FORK_ZTREAMER_UNIT = "nu8-fork-ztreamer"
 MINER_UNIT = "nu8-fork-miner"
 FAUCET_UNIT = "nu8-fork-faucet"
 DEVNET_FAUCET_UNIT = "pqnet-faucet"
+RPC_FILTER_UNIT = "nu8-fork-rpc-filter"
 
 # Blocks before a coinbase output can be spent. A reset mines this many at once, so the
 # faucet can pay from the first coinbase immediately.
@@ -244,8 +246,10 @@ def render_units(config: dict, script: Path) -> dict[str, str]:
             after=f"{FORK_UNIT}.service", kind="oneshot"),
         f"{FAUCET_UNIT}.service": service(
             "NU8 fork web faucet",
-            f"/usr/bin/python3 {script} --config {ETC}/fork.toml faucet",
-            after=f"{FORK_UNIT}.service"),
+            f"/usr/bin/python3 {script} --config {ETC}/fork.toml faucet"),
+        f"{RPC_FILTER_UNIT}.service": service(
+            "NU8 fork public JSON-RPC without the mining methods",
+            f"/usr/bin/python3 {script} --config {ETC}/fork.toml rpc-filter"),
         f"{MINER_UNIT}.timer": (
             "[Unit]\nDescription=NU8 fork: mine one block every interval\n\n"
             f"[Timer]\nOnActiveSec={config['fork']['block_interval_seconds']}s\n"
@@ -333,23 +337,38 @@ def admin_cookie(config: dict, record: dict) -> Path:
 # --------------------------------------------------------------------------- #
 
 def render_caddyfile(config: dict) -> str:
-    """Caddy's site: gRPC requests go to the fork's ztreamer, /v1/faucet and
-    /v1/devnet-faucet to the faucets, and the rest to the manifest.
-
-    One TLS name and port serve both, so a wallet and the Networks page use the same
-    host. The manifest allows any origin, since the Bonsai site reads it from its own.
+    """Caddy's sites. On the TLS name, gRPC requests go to the fork's ztreamer,
+    /v1/faucet and /v1/devnet-faucet to the faucets, and the rest to the manifest. One
+    name and port serve all of them, so a wallet and the Networks page use the same
+    host, and the manifest allows any origin, since the Bonsai site reads it from its
+    own. The public JSON-RPC port goes to the RPC filter; see rpc_filter.py.
     """
     host = config["public"]["host"]
+    # Caddy reads each small request body whole before passing it on, so a client that
+    # sends slowly holds a Caddy connection rather than a Python worker.
     devnet = (f"\thandle /v1/devnet-faucet {{\n"
-              f"\t\treverse_proxy {config['devnet_faucet']['listen']}\n\t}}\n"
+              f"\t\treverse_proxy {config['devnet_faucet']['listen']} {{\n"
+              f"\t\t\trequest_buffers 4KB\n\t\t}}\n\t}}\n"
               if "devnet_faucet" in config else "")
-    return f"""{host} {{
+    filter_ = config["rpc_filter"]
+    return f"""http://{host}:{filter_["public_port"]} {{
+	request_body {{
+		max_size 4MB
+	}}
+	reverse_proxy {filter_["listen"]} {{
+		request_buffers 4MB
+	}}
+}}
+
+{host} {{
 	@grpc header Content-Type application/grpc*
 	handle @grpc {{
 		reverse_proxy h2c://{config["node"]["ztreamer_grpc"]}
 	}}
 	handle /v1/faucet {{
-		reverse_proxy {config["faucet"]["listen"]}
+		reverse_proxy {config["faucet"]["listen"]} {{
+			request_buffers 4KB
+		}}
 	}}
 {devnet}	handle /v1/* {{
 		header Access-Control-Allow-Origin *
@@ -376,14 +395,16 @@ def cmd_install(config: dict, args) -> int:
         Path(config["paths"]["www"], "v1").mkdir(parents=True, exist_ok=True)
         Path("/etc/caddy/Caddyfile").write_text(render_caddyfile(config))
         systemctl("reload-or-restart", "caddy")
-    # Only SSH, Caddy and the fork's restricted JSON-RPC are reachable from outside.
-    rpc_port = config["node"]["rpc"].rsplit(":", 1)[1]
+    # Only SSH and Caddy, including the filtered JSON-RPC, are reachable from outside.
+    rpc_port = config["rpc_filter"]["public_port"]
     for rule in (["default", "deny", "incoming"], ["allow", "22/tcp"], ["allow", "80/tcp"],
                  ["allow", "443/tcp"], ["allow", f"{rpc_port}/tcp"], ["--force", "enable"]):
         run("ufw", *rule)
     systemctl("daemon-reload")
+    # The fork's own units are enabled by its first reset, once it has a generation.
+    devnet = [f"{DEVNET_FAUCET_UNIT}.service"] if "devnet_faucet" in config else []
     systemctl("enable", "--now", f"{SEED_UNIT}.service", f"{SEED_ZTREAMER_UNIT}.service",
-              f"{FAUCET_UNIT}.service")
+              f"{RPC_FILTER_UNIT}.service", *devnet)
     print(f"[install] seed started; the first sync of public Testnet takes hours. "
           f"Watch it with `{sys.argv[0]} status`")
     return 0
@@ -416,10 +437,15 @@ def cmd_reset(config: dict, args) -> int:
           f"{''.join(f'{byte:02x}' for byte in magic)}, seed tip {tip['height']}")
 
     # The fork stops first, so nothing it does reaches the seed or the new generation.
-    systemctl("stop", f"{MINER_UNIT}.timer", f"{FORK_ZTREAMER_UNIT}.service",
-              f"{FORK_UNIT}.service")
+    # The faucet stops too: with the admin cookie, a payment may mine blocks, which must
+    # not race the reset's own mining.
+    systemctl("stop", f"{MINER_UNIT}.timer", f"{MINER_UNIT}.service", f"{FAUCET_UNIT}.service",
+              f"{FORK_ZTREAMER_UNIT}.service", f"{FORK_UNIT}.service")
     # The index stops before the node, so it never holds a block the node's copy lacks.
     systemctl("stop", f"{SEED_ZTREAMER_UNIT}.service")
+    # Sample the tip again right before the seed stops, so NU8's height is set from the
+    # tip the clone will hold, not one from before the fork's units stopped.
+    tip = tip_of(config["seed"]["rpc"])
     systemctl("stop", f"{SEED_UNIT}.service")
     try:
         seed_cache = root / "seed" / "zakura"
@@ -473,7 +499,9 @@ def cmd_reset(config: dict, args) -> int:
             if "mempool is not active" not in str(error) or time.monotonic() > deadline:
                 raise
             time.sleep(3)
-    systemctl("start", f"{FORK_ZTREAMER_UNIT}.service", f"{MINER_UNIT}.timer")
+    # Enabled, so a reboot brings this generation back up as it was.
+    systemctl("enable", "--now", f"{FORK_UNIT}.service", f"{FORK_ZTREAMER_UNIT}.service",
+              f"{MINER_UNIT}.timer", f"{FAUCET_UNIT}.service")
     write_manifest(config, record)
     print(f"[reset] {name} is up: NU8 at {record['nu8_height']}, "
           f"{blocks} blocks mined, miner timer started")
@@ -512,8 +540,9 @@ def fund_devnet(config: dict, address: str, value: int) -> dict:
     """Pay an address on the shared PQ devnet through its public RPC. Names the output
     to spend, so pqnet-smoke never mines there: the devnet's owners run its miner."""
     node_rpc = config["devnet_faucet"]["rpc"]
-    tip = rpc(node_rpc, "getblockcount")
-    coins = rpc(node_rpc, "getaddressutxos", [{"addresses": [config["fork"]["miner_address"]]}])
+    tip = rpc(node_rpc, "getblockcount", timeout=10)
+    coins = rpc(node_rpc, "getaddressutxos", [{"addresses": [config["fork"]["miner_address"]]}],
+                timeout=10)
     # Margin for the fee and change; pqnet-smoke checks the exact amount.
     mature = [coin for coin in coins if coin["height"] + COINBASE_MATURITY <= tip
               and coin["satoshis"] >= value + 1_000_000]
@@ -589,6 +618,12 @@ def cmd_manifest(config: dict, args) -> int:
     return 0
 
 
+def cmd_rpc_filter(config: dict, args) -> int:
+    """Serve the fork's public JSON-RPC filter; see rpc_filter.py."""
+    rpc_filter.serve(config["rpc_filter"]["listen"], config["node"]["rpc"])
+    return 0
+
+
 def cmd_status(config: dict, args) -> int:
     try:
         seed = tip_of(config["seed"]["rpc"])
@@ -609,7 +644,7 @@ def cmd_status(config: dict, args) -> int:
     print(f"NU8       {nu8['status']} at {nu8['activationheight']}" if nu8 else
           "NU8       missing: the node is not an nu8-private build")
     for unit in (SEED_UNIT, SEED_ZTREAMER_UNIT, FORK_UNIT, FORK_ZTREAMER_UNIT,
-                 f"{MINER_UNIT}.timer", FAUCET_UNIT, DEVNET_FAUCET_UNIT):
+                 f"{MINER_UNIT}.timer", FAUCET_UNIT, RPC_FILTER_UNIT, DEVNET_FAUCET_UNIT):
         print(f"{unit:<20} {'active' if is_active(unit) else 'INACTIVE'}")
     return 0
 
@@ -636,6 +671,8 @@ def main() -> int:
     serve.add_argument("--devnet", action="store_true",
                        help="pay on the shared PQ devnet instead of the fork")
     serve.set_defaults(func=cmd_faucet)
+    sub.add_parser("rpc-filter", help="serve the public JSON-RPC filter (run by its unit)"
+                   ).set_defaults(func=cmd_rpc_filter)
 
     args = cli.parse_args()
     try:

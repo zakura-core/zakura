@@ -26,6 +26,8 @@ One host runs everything. Nothing on it is shared with pqnet.
 | `nu8-fork` | The fork node (`zakurad` built with `nu8-private`). |
 | `nu8-fork-ztreamer` | The fork's light wallet server, on loopback `:9067`. Caddy serves it over TLS on `:443`. |
 | `nu8-fork-miner.timer` | Calls `generate 1` on the fork every 25 s. |
+| `nu8-fork-rpc-filter` | The public JSON-RPC on `:18232`, through Caddy: the node's restricted method set without `getblocktemplate`, `submitblock` and `submitsolution`, which would let anyone mine a chain with no proof of work. |
+| `nu8-fork-faucet`, `pqnet-faucet` | The web faucets. See [Faucet](#faucet). |
 
 The seed is an archive node because the fork inherits its database. A pruned
 database has no transparent address index, so `getaddressutxos` and
@@ -48,7 +50,8 @@ cargo build --release --locked -p zakura --bin zakurad --features default-releas
 install target/release/zakurad /opt/nu8-fork/bin/zakurad-nu8
 cargo build --release --locked -p zakura-utils --bin pqnet-smoke --features pqnet-smoke
 install target/release/pqnet-smoke /opt/nu8-fork/bin/
-# in the ztreamer checkout
+# in a ztreamer checkout with Testnet fork support: the adam/testnet-fork-heights
+# branch until it merges. Older ztreamer serves a fork as plain public Testnet.
 cargo build --release --locked -p ztreamerd --features bonsai-regtest
 install target/release/ztreamerd /opt/nu8-fork/bin/
 ```
@@ -63,7 +66,7 @@ certificate and port 18232 stays reachable). Install Caddy and ufw, mount the st
 certificate and serves gRPC and the manifest on `:443`), and run:
 
 ```sh
-./nu8fork.py --config fork.toml install   # writes units and the Caddy site, closes the firewall, starts the seed
+./nu8fork.py install                      # writes units and the Caddy site, closes the firewall, starts the seed
 ./nu8fork.py status                       # wait until the seed is synced
 ./nu8fork.py reset                        # first generation
 ```
@@ -78,10 +81,13 @@ certificate and serves gRPC and the manifest on `:443`), and run:
 4. writes the node config with name `Nu8Testnet<N>` and magic `6e38` + N,
 5. starts the fork and checks it opened at the seed's tip,
 6. mines 102 blocks at once: NU8 activates and the first coinbase matures for the faucet,
-7. starts the fork's ztreamer and the miner timer, and rewrites `/v1/network`.
+7. enables and starts the fork's units, so a reboot brings the generation back, and
+   rewrites `/v1/network`.
 
-Old generations stay on disk under `/mnt/nu8/fork`. Wallets must be pointed at the
-same endpoints again and rescan from a birthday after the new seed height.
+The faucet is stopped for the reset, since a payment may mine blocks. Old
+generations stay on disk under `/mnt/nu8/fork`. A new wallet can take a birthday
+after the new seed height. A restored wallet that holds funds from before the fork
+keeps its original birthday, so it finds them.
 
 ## Faucet
 
@@ -92,8 +98,10 @@ same endpoints again and rescan from a birthday after the new seed height.
 The `nu8-fork-faucet` unit serves the same payment on the web at
 `https://<host>/v1/faucet`, and the Networks page has a form for it. Set
 `[public] faucet` to that URL so the manifest names it. It pays a fixed
-`[faucet] value` per request, one per client IP (an IPv6 /64) and per address
-each `cooldown_minutes`, and at most `per_hour` in total, one at a time. It
+`[faucet] value` per request: one per client IP (an IPv6 /64) and per address
+each `cooldown_minutes`, at most `per_client_per_hour` to each, and at most
+`per_hour` in total. Payments run one at a time, and a request that arrives
+during one gets `503` at once. A failed payment counts against no limit. It
 pays from the fork's own anyone-can-spend coinbase, so a reset needs no
 refill: every generation's miner funds it from its first block.
 

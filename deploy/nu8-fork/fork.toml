@@ -43,14 +43,22 @@ ztreamer_metrics = "127.0.0.1:19999"
 [node]
 # The fork node. P2P stays on loopback: with proof of work disabled, any peer
 # could replace the chain. The primary RPC listener is the restricted
-# unauthenticated method set, for the explorer. The admin listener is loopback
-# only and takes the cookie: the miner and the faucet use it.
+# unauthenticated method set, which still includes the mining methods, so it stays
+# on loopback too and the public reaches it through [rpc_filter]. The admin
+# listener takes the cookie: the miner and the faucet use it.
 p2p = "127.0.0.1:18233"
-rpc = "0.0.0.0:18232"
+rpc = "127.0.0.1:18234"
 admin_rpc = "127.0.0.1:18231"
 # Caddy serves gRPC to wallets over TLS on :443, so ztreamer stays on loopback.
 ztreamer_grpc = "127.0.0.1:9067"
 ztreamer_metrics = "127.0.0.1:9999"
+
+[rpc_filter]
+# The public JSON-RPC, for the explorer: Caddy serves plain HTTP on this port and
+# passes it to the filter, which drops getblocktemplate, submitblock and
+# submitsolution and passes the rest to [node] rpc. See rpc_filter.py.
+listen = "127.0.0.1:9182"
+public_port = 18232
 
 [public]
 # Caddy's site address. It gets a certificate for this name, serves the manifest at
@@ -70,8 +78,10 @@ faucet = ""
 listen = "127.0.0.1:9180"
 # Zatoshis per payment. One coinbase output is about 26,000,000 and pays one request.
 value = 20_000_000
-# Each client IP (an IPv6 /64) and each address gets one payment per cooldown.
+# Each client IP (an IPv6 /64) and each address gets one payment per cooldown, and
+# at most per_client_per_hour an hour, so one caller can't take the whole hourly cap.
 cooldown_minutes = 0.5
+per_client_per_hour = 20
 # All callers together. The chain matures 144 coinbase outputs an hour, so this stays
 # below that, and payments don't have to mine early to find a mature output.
 per_hour = 120
@@ -85,5 +95,6 @@ listen = "127.0.0.1:9181"
 rpc = "68.183.126.12:18232"
 value = 20_000_000
 cooldown_minutes = 0.5
+per_client_per_hour = 20
 # Lower than the fork's: the devnet's coins are shared with other teams' tests.
 per_hour = 60

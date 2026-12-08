@@ -11,7 +11,10 @@ use crate::{
     amount::{Amount, NonNegative},
     parameters::NetworkUpgrade,
     serialization::ZcashSerialize,
-    transaction::{AuthDigest, Hash, HashType, SigHash, Transaction},
+    transaction::{
+        v7::{ShieldedSighashes, V7SighashCache},
+        AuthDigest, Hash, HashType, SigHash, Transaction,
+    },
     transparent::{self, Script},
     Error,
 };
@@ -312,6 +315,90 @@ impl PrecomputedTxData {
         zp_tx::sighash::V7SignatureHashes::new(&self.tx_data, &spent).ok()
     }
 
+    /// Computes, with Common, every digest that the legacy transparent and shielded
+    /// signatures of a v7 transaction sign, or returns `None` if the transaction is not
+    /// v7.
+    ///
+    /// `previous_pq_outputs` are the PQ coins that all PQ inputs spend, in PQ input order.
+    /// Every digest commits to them and to the outputs the legacy inputs spend, so if
+    /// either list does not have one entry per input the cache holds no digests.
+    pub(crate) fn v7_sighash_cache(
+        &self,
+        previous_pq_outputs: &[transparent::PqOutput],
+    ) -> Option<V7SighashCache> {
+        use zp_tx::v7::ShieldedBundleType;
+
+        if self.tx_data.version() != zp_tx::TxVersion::V7 {
+            return None;
+        }
+        let input_count = self
+            .tx_data
+            .transparent_bundle()
+            .map_or(0, |bundle| bundle.vin.len());
+        // Common does not read the spent outputs of a transaction without a transparent
+        // bundle, so it would accept any number of them; the verifier must supply one per
+        // legacy input.
+        if self.all_previous_outputs.len() != input_count {
+            return Some(V7SighashCache::default());
+        }
+        let Some(hashes) = self.v7_signature_hashes(previous_pq_outputs) else {
+            return Some(V7SighashCache::default());
+        };
+        let transparent = (0..input_count)
+            .map(|input_index| self.v7_transparent_sighash(&hashes, input_index))
+            .collect();
+        let shielded = |bundle_type| {
+            hashes
+                .shielded_sighashes(bundle_type)
+                .ok()
+                .map(ShieldedSighashes::from)
+        };
+        Some(V7SighashCache::new(
+            transparent,
+            shielded(ShieldedBundleType::Sapling),
+            shielded(ShieldedBundleType::Orchard),
+            shielded(ShieldedBundleType::Ironwood),
+        ))
+    }
+
+    /// Computes the `SIGHASH_ALL` digest of the signature on the legacy transparent input
+    /// at `input_index` from the prepared digests, or `None` if Common refuses it, as it
+    /// does for a position that does not fit in two bytes.
+    fn v7_transparent_sighash(
+        &self,
+        hashes: &zp_tx::sighash::V7SignatureHashes<'_, PrecomputedAuth>,
+        input_index: usize,
+    ) -> Option<SigHash> {
+        let output = self.all_previous_outputs.get(input_index)?;
+        let bundle = self.tx_data.transparent_bundle()?;
+        let script_pubkey: zcash_transparent::address::Script = (&output.lock_script).into();
+        // Variant 0 commits to the spent script public key, not to a script code.
+        let input = zcash_transparent::sighash::SignableInput::from_parts(
+            bundle,
+            zcash_transparent::sighash::SighashType::ALL,
+            input_index,
+            &script_pubkey,
+            &script_pubkey,
+            output.value.try_into().ok()?,
+        )
+        .ok()?;
+        let sighash = hashes
+            .signature_hash(&zp_tx::sighash::SignableInput::Transparent(input))
+            .ok()?;
+        Some(SigHash(*sighash.as_ref()))
+    }
+
+    /// Prepares the checks of the transaction's post-quantum inputs: see
+    /// [`zp_tx::TransactionData::prepare_pq_inputs`].
+    pub(crate) fn prepare_pq_inputs(
+        &self,
+        transparent_previous_outputs: &[zcash_transparent::bundle::TxOut],
+        pq_previous_outputs: &[zp_tx::v7::PqTxOut],
+    ) -> Result<zp_tx::pq::PreparedPqInputs, zp_tx::pq::PqInputError> {
+        self.tx_data
+            .prepare_pq_inputs(transparent_previous_outputs, pq_previous_outputs)
+    }
+
     /// Returns the Orchard bundle in `tx_data`.
     pub fn orchard_bundle(
         &self,
@@ -481,73 +568,6 @@ pub(crate) fn sighash_v4_raw(
          input_index when computing a transparent sighash, and the transaction \
          must contain the transparent input being signed",
     )
-}
-
-/// Computes the digest of a v7 Sapling, Orchard, or Ironwood signature with
-/// `librustzcash`, so tests can compare it with the native digest.
-///
-/// `previous_pq_outputs` are the PQ coins the PQ inputs spend, which the digest commits
-/// to. `bundle_type` is the bundle's ZIP 248 type, and `spend_index` is the position of a
-/// spend authorization signature, or `None` for the binding signature. Returns `None` if
-/// `librustzcash` refuses to compute the digest.
-#[cfg(test)]
-pub(crate) fn v7_shielded_sighash_via_librustzcash(
-    precomputed_tx_data: &PrecomputedTxData,
-    previous_pq_outputs: &[transparent::PqOutput],
-    bundle_type: u32,
-    spend_index: Option<usize>,
-) -> Option<SigHash> {
-    use zp_tx::v7::{ShieldedBundleType, ShieldedSignature};
-
-    let bundle_type = match bundle_type {
-        2 => ShieldedBundleType::Sapling,
-        3 => ShieldedBundleType::Orchard,
-        4 => ShieldedBundleType::Ironwood,
-        _ => panic!("bundle type {bundle_type} has no shielded signatures"),
-    };
-    let signature = match spend_index {
-        Some(index) => ShieldedSignature::SpendAuth { index },
-        None => ShieldedSignature::Binding,
-    };
-    let sighash = precomputed_tx_data
-        .v7_signature_hashes(previous_pq_outputs)?
-        .signature_hash(&zp_tx::sighash::SignableInput::V7Shielded {
-            bundle_type,
-            signature,
-        })
-        .ok()?;
-    Some(SigHash(*sighash.as_ref()))
-}
-
-/// Computes the `SIGHASH_ALL` digest of the signature on the v7 legacy transparent input
-/// at `input_index` with `librustzcash`, so tests can compare it with the native digest.
-///
-/// `previous_pq_outputs` are the PQ coins the PQ inputs spend, which the digest commits
-/// to. Returns `None` if `librustzcash` refuses to compute the digest.
-#[cfg(test)]
-pub(crate) fn v7_transparent_sighash_via_librustzcash(
-    precomputed_tx_data: &PrecomputedTxData,
-    previous_pq_outputs: &[transparent::PqOutput],
-    input_index: usize,
-) -> Option<SigHash> {
-    let output = precomputed_tx_data.all_previous_outputs.get(input_index)?;
-    let bundle = precomputed_tx_data.tx_data.transparent_bundle()?;
-    let script_pubkey: zcash_transparent::address::Script = output.lock_script.clone().into();
-    // Variant 0 commits to the spent script public key, not to a script code.
-    let input = zcash_transparent::sighash::SignableInput::from_parts(
-        bundle,
-        zcash_transparent::sighash::SighashType::ALL,
-        input_index,
-        &script_pubkey,
-        &script_pubkey,
-        output.value.try_into().ok()?,
-    )
-    .ok()?;
-    let sighash = precomputed_tx_data
-        .v7_signature_hashes(previous_pq_outputs)?
-        .signature_hash(&zp_tx::sighash::SignableInput::Transparent(input))
-        .ok()?;
-    Some(SigHash(*sighash.as_ref()))
 }
 
 /// Internal sighash computation that surfaces precondition violations through

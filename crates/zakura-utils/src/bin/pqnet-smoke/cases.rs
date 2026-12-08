@@ -15,9 +15,10 @@ use sha2::{Digest, Sha256};
 
 use zakura_chain::{
     amount::{Amount, NegativeAllowed, MAX_MONEY},
+    block::Height,
     parameters::NetworkKind,
     serialization::ZcashSerialize,
-    transaction::{v7::ValueDeltas, HashType, Transaction},
+    transaction::{v7::ValueDeltas, HashType, LockTime, Transaction},
     transparent::{
         Address, Input, OutPoint, Output, PqAddress, PqInput, PqLock, PqOutput, PqParameters,
         Script,
@@ -51,6 +52,10 @@ const TOO_LONG: usize = OPERAND + 1;
 /// A small item for the arguments an opcode reorders but the case does not size.
 const SMALL: usize = 2;
 
+/// The largest lock time that is a block height, so far above any tip that a spend using it
+/// is final only if every input's sequence number is the maximum.
+const FUTURE_LOCK_HEIGHT: u32 = 499_999_999;
+
 /// Opcodes the PQ script rule cases use.
 mod op {
     pub const OP_0: u8 = 0x00;
@@ -80,6 +85,10 @@ mod op {
     pub const SHA256: u8 = 0xa8;
     pub const HASH160: u8 = 0xa9;
     pub const HASH256: u8 = 0xaa;
+    pub const CHECKSIG: u8 = 0xac;
+    pub const CHECKSIGVERIFY: u8 = 0xad;
+    pub const CHECKMULTISIG: u8 = 0xae;
+    pub const CHECKMULTISIGVERIFY: u8 = 0xaf;
 }
 
 /// A body that holds `opcode` in a branch that never runs, then leaves `1`. A refused opcode
@@ -97,6 +106,10 @@ const REFUSED_OVER: [u8; 5] = unexecuted(op::OVER);
 const REFUSED_2OVER: [u8; 5] = unexecuted(op::TWO_OVER);
 const REFUSED_PICK: [u8; 5] = unexecuted(op::PICK);
 const REFUSED_TUCK: [u8; 5] = unexecuted(op::TUCK);
+const REFUSED_CHECKSIG: [u8; 5] = unexecuted(op::CHECKSIG);
+const REFUSED_CHECKSIGVERIFY: [u8; 5] = unexecuted(op::CHECKSIGVERIFY);
+const REFUSED_CHECKMULTISIG: [u8; 5] = unexecuted(op::CHECKMULTISIG);
+const REFUSED_CHECKMULTISIGVERIFY: [u8; 5] = unexecuted(op::CHECKMULTISIGVERIFY);
 
 /// A case whose keyless body `body` runs on argument items of `items` bytes, slot 1 first.
 const fn script_case(name: &'static str, body: &'static [u8], items: &'static [usize]) -> Case {
@@ -172,6 +185,12 @@ enum Spend {
     OtherCoinValue,
     /// The legacy `OP_TRUE` coin the harness names, spent to the miner.
     OpTrue,
+    /// A correct spend with lock time `FUTURE_LOCK_HEIGHT` and every PQ input's sequence
+    /// number set to `sequence`.
+    LockTime { sequence: u32 },
+    /// A correct spend of the case's PQ coin together with a legacy `OP_TRUE` coin, which
+    /// the harness names as one more `--coins` entry after the case's own.
+    WithLegacyCoin,
 }
 
 /// A named case: the lock its coins commit to, how many it spends and how.
@@ -318,6 +337,18 @@ const CASES: &[Case] = &[
         Lock::Multi { k: 2, n: 21 },
         Spend::Signed { signers: &[1, 2] },
     ),
+    // 200 checking opcodes and NUMEQUAL are the 201 operations a body may run; a 201st key
+    // goes one over, though only two signatures are checked.
+    case(
+        "multi-2of200-valid",
+        Lock::Multi { k: 2, n: 200 },
+        Spend::Signed { signers: &[1, 2] },
+    ),
+    case(
+        "multi-2of201-too-many-ops",
+        Lock::Multi { k: 2, n: 201 },
+        Spend::Signed { signers: &[1, 2] },
+    ),
     // Fillers hold at most a signature's bytes, so reaching the standard size takes 21.
     case(
         "input-script-standard-max",
@@ -356,6 +387,20 @@ const CASES: &[Case] = &[
         ..case("other-coin-value", Lock::Single, Spend::OtherCoinValue)
     },
     case("pq-input-repeated", Lock::Single, Spend::RepeatedInput),
+    case("mixed-legacy-and-pq", Lock::Single, Spend::WithLegacyCoin),
+    // A PQ input's sequence number decides finality like a legacy input's.
+    case(
+        "locktime-pq-nonfinal",
+        Lock::Single,
+        Spend::LockTime {
+            sequence: u32::MAX - 1,
+        },
+    ),
+    case(
+        "locktime-pq-final",
+        Lock::Single,
+        Spend::LockTime { sequence: u32::MAX },
+    ),
     case(
         "pq-outputs-over-max-money",
         Lock::Single,
@@ -371,6 +416,14 @@ const CASES: &[Case] = &[
     script_case("refused-2over", &REFUSED_2OVER, &[]),
     script_case("refused-pick", &REFUSED_PICK, &[]),
     script_case("refused-tuck", &REFUSED_TUCK, &[]),
+    script_case("refused-checksig", &REFUSED_CHECKSIG, &[]),
+    script_case("refused-checksigverify", &REFUSED_CHECKSIGVERIFY, &[]),
+    script_case("refused-checkmultisig", &REFUSED_CHECKMULTISIG, &[]),
+    script_case(
+        "refused-checkmultisigverify",
+        &REFUSED_CHECKMULTISIGVERIFY,
+        &[],
+    ),
     // Each body leaves one true item, so a spend fails only on the item size it is given.
     script_case("dup-520", &[op::DUP, op::DROP], &[OPERAND]),
     script_case("dup-521", &[op::DUP, op::DROP], &[TOO_LONG]),
@@ -489,9 +542,11 @@ pub fn build(
     network: NetworkKind,
 ) -> Result<()> {
     let case = find(name)?;
-    let wanted = if case.coins == 0 { 1 } else { case.coins };
+    let pq_coins = usize::try_from(case.coins)?;
+    let legacy_coins = usize::from(matches!(case.spend, Spend::WithLegacyCoin));
+    let wanted = (pq_coins + legacy_coins).max(1);
     ensure!(
-        coins.len() == usize::try_from(wanted)?,
+        coins.len() == wanted,
         "case {name} spends {wanted} coins, got {}",
         coins.len()
     );
@@ -502,6 +557,7 @@ pub fn build(
     }
     let body = body(case.lock, seed)?;
     let lock = lock_for(&body)?;
+    let (coins, legacy) = coins.split_at(pq_coins);
     let spent = coins
         .iter()
         .map(|(_, value)| {
@@ -531,6 +587,7 @@ pub fn build(
         }
         Spend::LegacyInputSpendsPq => vec![("spend", builder.legacy_input_spends_pq()?)],
         Spend::PqInputSpendsLegacy => vec![("spend", builder.pq_input_spends_legacy()?)],
+        Spend::WithLegacyCoin => vec![("spend", builder.with_legacy_coin(legacy[0])?)],
         Spend::TransactionBytes(size) => vec![("spend", builder.transaction_bytes(case, size)?)],
         spend => vec![("spend", builder.spend(case, spend)?)],
     };
@@ -762,6 +819,23 @@ impl Builder<'_> {
                 };
                 self.finish(self.body, 0, &add_outputs, &|_, d| self.arguments(&[1], d))
             }
+            Spend::LockTime { sequence } => {
+                let lock = move |tx: &mut Transaction| -> Result<()> {
+                    if let Transaction::V7 {
+                        lock_time,
+                        v7_fields,
+                        ..
+                    } = tx
+                    {
+                        *lock_time = LockTime::Height(Height(FUTURE_LOCK_HEIGHT));
+                        for input in &mut v7_fields.pq_inputs {
+                            input.sequence = sequence;
+                        }
+                    }
+                    Ok(())
+                };
+                self.finish(self.body, 0, &lock, &|_, d| self.arguments(&[1], d))
+            }
             Spend::Items(lengths) => self.finish(self.body, 0, &no_edit, &|_, _| {
                 Ok(lengths
                     .iter()
@@ -789,7 +863,8 @@ impl Builder<'_> {
             | Spend::LegacyInputSpendsPq
             | Spend::PqInputSpendsLegacy
             | Spend::TransactionBytes(_)
-            | Spend::OpTrue => unreachable!("built by `build`"),
+            | Spend::OpTrue
+            | Spend::WithLegacyCoin => unreachable!("built by `build`"),
         }
     }
 
@@ -938,6 +1013,43 @@ impl Builder<'_> {
             Vec::new(),
             fee,
         )
+    }
+
+    /// A correct spend of the PQ coin with the legacy `OP_TRUE` coin `legacy` as input 0,
+    /// paying both to the miner less the conventional fee. The PQ signature commits to the
+    /// legacy coin too, and its input index counts PQ inputs only.
+    fn with_legacy_coin(&self, (outpoint, value): (OutPoint, i64)) -> Result<Transaction> {
+        let legacy_spent = [Output::new(amount(value)?, self.miner.script())];
+        let mut fee = 1;
+        for pass in 0..2 {
+            let mut tx = self.unsigned(fee)?;
+            if let Transaction::V7 {
+                inputs, outputs, ..
+            } = &mut tx
+            {
+                inputs.push(Input::PrevOut {
+                    outpoint,
+                    unlock_script: Script::new(&OP_TRUE_UNLOCK),
+                    sequence: u32::MAX,
+                });
+                let paid = i64::from(outputs[0].value) + value;
+                outputs[0] = Output::new(amount(paid)?, outputs[0].lock_script.clone());
+            }
+            let digest = tx
+                .v7_pq_input_sighash(&legacy_spent, &self.spent, HashType::ALL, 0)
+                .ok_or_else(|| eyre!("the PQ input has no signature digest"))?
+                .0
+                .to_vec();
+            set_unlocks(
+                &mut tx,
+                vec![unlock(&self.arguments(&[1], &digest)?, self.body)],
+            );
+            if pass == 1 {
+                return Ok(tx);
+            }
+            fee = conventional_fee(&tx);
+        }
+        unreachable!("the second pass returns")
     }
 
     /// A v7 transaction whose PQ input names the funding transaction's legacy change,

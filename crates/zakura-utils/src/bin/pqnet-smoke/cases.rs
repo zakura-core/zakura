@@ -382,9 +382,9 @@ const CASES: &[Case] = &[
         Spend::ShortSignature { input_bytes: 7_812 },
     ),
     // 4,000 P2PKH outputs of one sigop each, plus the single-key input's one check. The
-    // coin pays their values and the fee for about 4,000 actions.
+    // coin pays their 4,000,000 zats and the fee for about 4,000 actions, 1,600,400 zats.
     Case {
-        value: 30_000_000,
+        value: 6_000_000,
         ..case("sigops-4001", Lock::Single, Spend::SigopOutputs(4_000))
     },
     case(

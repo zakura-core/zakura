@@ -52,8 +52,8 @@ cargo build --release --locked -p zakura --bin zakurad
 install target/release/zakurad /opt/nu8-fork/bin/zakurad-nu8
 cargo build --release --locked -p zakura-utils --bin pqnet-smoke --features pqnet-smoke
 install target/release/pqnet-smoke /opt/nu8-fork/bin/
-# in a ztreamer checkout with Testnet fork support: the adam/testnet-fork-heights
-# branch until it merges. Older ztreamer serves a fork as plain public Testnet.
+# in a ztreamer checkout at v0.4.0-nu8.0 or later. Older ztreamer serves a fork
+# as plain public Testnet.
 cargo build --release --locked -p ztreamerd --features bonsai-regtest
 install target/release/ztreamerd /opt/nu8-fork/bin/
 ```

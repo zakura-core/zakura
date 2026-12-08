@@ -566,10 +566,7 @@ fn fdldf_takes_the_major_grants_share_from_nu8() {
             "at {height}",
         );
     };
-    pays(
-        nu8 - 1,
-        &[(MajorGrants, 8_000_000), (Deferred, 12_000_000)],
-    );
+    pays(nu8 - 1, &[(MajorGrants, 8_000_000), (Deferred, 12_000_000)]);
     pays(nu8, &[(Fdldf, 8_000_000), (Deferred, 12_000_000)]);
     pays(end.0 - 1, &[(Fdldf, 8_000_000), (Deferred, 12_000_000)]);
     pays(end.0, &[]);

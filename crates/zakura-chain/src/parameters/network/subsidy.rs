@@ -51,8 +51,8 @@ pub enum FundingStreamReceiver {
     Deferred,
 
     /// The Future Dev and Legal Defense Fund Lockbox, which takes over the Major Grants share
-    /// from NU8 activation, as the FDLDF draft specifies. Like [`Self::Deferred`], it pays no
-    /// coinbase output.
+    /// from NU8 activation, see [ZIP-1018](https://zips.z.cash/zip-1018). Like
+    /// [`Self::Deferred`], it pays no coinbase output.
     #[serde(rename = "FDLDF")]
     Fdldf,
 }
@@ -60,11 +60,12 @@ pub enum FundingStreamReceiver {
 impl FundingStreamReceiver {
     /// Returns a human-readable name and a specification URL for the receiver, as described in
     /// [ZIP-1014] and [`zcashd`] before NU6. After NU6, the specification is in the [ZIP-1015],
-    /// except for the FDLDF lockbox, which links to its draft.
+    /// except for the FDLDF lockbox, which is in [ZIP-1018].
     ///
     /// [ZIP-1014]: https://zips.z.cash/zip-1014#abstract
     /// [`zcashd`]: https://github.com/zcash/zcash/blob/3f09cfa00a3c90336580a127e0096d99e25a38d6/src/consensus/funding.cpp#L13-L32
     /// [ZIP-1015]: https://zips.z.cash/zip-1015
+    /// [ZIP-1018]: https://zips.z.cash/zip-1018
     pub fn info(&self, is_post_nu6: bool) -> (&'static str, &'static str) {
         let name = match self {
             FundingStreamReceiver::Ecc => "Electric Coin Company",
@@ -145,13 +146,15 @@ impl FundingStreams {
         self
     }
 
-    /// Applies the FDLDF draft at NU8 activation `A`: the Major Grants share ends at `A`, and
+    /// Applies [ZIP 1018] at NU8 activation `A`: the Major Grants share ends at `A`, and
     /// from `A` to the end of this range the same share goes to [`FundingStreamReceiver::Fdldf`].
     /// The other recipients don't change. Apply it after [`Self::with_nu7_adjusted_end_height`].
     ///
     /// Returns these streams, ending at `A` if they span it, and the FDLDF streams from `A` if
     /// they're separate. Without NU8 or a Major Grants recipient, or with `A` at or after the
     /// end, nothing changes. With `A` at or before the start, the whole range pays FDLDF.
+    ///
+    /// [ZIP 1018]: https://zips.z.cash/zip-1018
     pub(crate) fn with_fdldf_split(self, nu8_activation: Option<Height>) -> (Self, Option<Self>) {
         let (Some(nu8_activation), Some(numerator)) = (
             nu8_activation.filter(|activation| *activation < self.height_range.end),
@@ -172,8 +175,8 @@ impl FundingStreams {
             return (Self::new(self.height_range, fdldf_recipients), None);
         }
 
-        // The FDLDF draft ends this stream at E, the third halving (6,132,390 on Mainnet), which
-        // is the end `with_nu7_adjusted_end_height` already set.
+        // ZIP 1018 ends this stream at E, the third halving (6,132,390 on Mainnet), which is the
+        // end `with_nu7_adjusted_end_height` already set.
         let fdldf = Self::new(nu8_activation..self.height_range.end, fdldf_recipients);
         let mut grants = self;
         grants.height_range.end = nu8_activation;

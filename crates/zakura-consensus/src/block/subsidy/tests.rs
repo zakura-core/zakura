@@ -992,7 +992,7 @@ fn revision_2_funding_streams_are_required_until_the_zip_218_third_halving() -> 
 }
 
 /// From NU8, the coinbase pays no Major Grants output, and the miner can't claim the FDLDF
-/// lockbox share, as the FDLDF draft adds it to the coinbase total output value.
+/// lockbox share, as ZIP 1018 adds it to the coinbase total output value.
 #[test]
 fn the_fdldf_share_is_unclaimed_from_nu8() -> Result<(), Report> {
     use zakura_chain::parameters::testnet::{ConfiguredActivationHeights, Parameters};

@@ -227,8 +227,8 @@ fn nu7_fpf_addresses(
 ///
 /// ZIP 218 moves the third halving, so ZIP 214 Revision 3 moves the end of the
 /// Revision 2 streams there, see [`FundingStreams::with_nu7_adjusted_end_height`].
-/// The other heights listed here are the heights before ZIP 218. From NU8, the
-/// FDLDF draft moves the Major Grants share to its lockbox, see
+/// The other heights listed here are the heights before ZIP 218. From NU8, ZIP 1018
+/// moves the Major Grants share to its lockbox, see
 /// [`FundingStreams::with_fdldf_split`].
 ///
 /// [7.10.1]: https://zips.z.cash/protocol/protocol.pdf#zip214fundingstreams

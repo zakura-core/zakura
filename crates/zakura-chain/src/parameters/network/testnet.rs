@@ -1280,8 +1280,8 @@ impl ParametersBuilder {
         };
 
         // ZIP 218 moves the third halving, and ZIP 214 Revision 3 moves the end of the
-        // Revision 2 streams there. At NU8, the FDLDF draft moves the Major Grants share to
-        // its lockbox. Explicitly configured height ranges stay as configured.
+        // Revision 2 streams there. At NU8, ZIP 1018 moves the Major Grants share to its
+        // lockbox. Explicitly configured height ranges stay as configured.
         let configured = Network::new_configured_testnet(parameters.clone());
         let nu7_activation = NetworkUpgrade::Nu7.activation_height(&configured);
         let nu8_activation = NetworkUpgrade::Nu8.activation_height(&configured);

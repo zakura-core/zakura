@@ -505,7 +505,7 @@ pub fn miner_fees_are_valid(
     Ok(())
 }
 
-/// Returns `totalFDLDFOutput(height)`, the FDLDF draft's lockbox share, which the coinbase total
+/// Returns `totalFDLDFOutput(height)`, the ZIP 1018 lockbox share, which the coinbase total
 /// output value counts beside `totalDeferredOutput(height)`. It's zero where no FDLDF stream is
 /// active, so those blocks skip computing the funding streams again.
 fn expected_fdldf_output(

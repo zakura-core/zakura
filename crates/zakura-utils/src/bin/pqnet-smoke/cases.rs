@@ -376,12 +376,28 @@ const CASES: &[Case] = &[
     script_case("dup-521", &[op::DUP, op::DROP], &[TOO_LONG]),
     script_case("ifdup-520", &[op::IFDUP, op::DROP], &[OPERAND]),
     script_case("ifdup-521", &[op::IFDUP, op::DROP], &[TOO_LONG]),
-    script_case("sha256-520", &[op::SHA256], &[OPERAND]),
-    script_case("sha256-521", &[op::SHA256], &[TOO_LONG]),
-    script_case("hash256-520", &[op::HASH256], &[OPERAND]),
-    script_case("hash256-521", &[op::HASH256], &[TOO_LONG]),
-    script_case("equal-520", &[op::EQUAL], &[OPERAND, OPERAND]),
-    script_case("equal-521", &[op::EQUAL], &[TOO_LONG, TOO_LONG]),
+    script_case("sha256-520", &[op::SHA256, op::DROP, op::OP_1], &[OPERAND]),
+    script_case("sha256-521", &[op::SHA256, op::DROP, op::OP_1], &[TOO_LONG]),
+    script_case(
+        "hash256-520",
+        &[op::HASH256, op::DROP, op::OP_1],
+        &[OPERAND],
+    ),
+    script_case(
+        "hash256-521",
+        &[op::HASH256, op::DROP, op::OP_1],
+        &[TOO_LONG],
+    ),
+    script_case(
+        "equal-520",
+        &[op::EQUAL, op::DROP, op::OP_1],
+        &[OPERAND, OPERAND],
+    ),
+    script_case(
+        "equal-521",
+        &[op::EQUAL, op::DROP, op::OP_1],
+        &[TOO_LONG, TOO_LONG],
+    ),
     script_case(
         "equalverify-520",
         &[op::EQUALVERIFY, op::OP_1],
@@ -596,6 +612,8 @@ fn single_body(body: &mut Vec<u8>, key: &PqKey) {
 /// because `PqOutput::committing_to` refuses a body that holds a refused opcode, and the
 /// cases for those rules need a coin committed to one.
 fn lock_for(body: &[u8]) -> Result<PqLock> {
+    // `push` carries two bytes or more, and a spend pushes its body.
+    ensure!(body.len() >= 2, "the case's body is shorter than two bytes");
     ensure!(
         body.len() <= zcash_script::pq::MAX_BODY_BYTES,
         "the case's body is {} bytes, over the body limit",

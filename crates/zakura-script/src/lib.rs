@@ -17,7 +17,8 @@ use std::{ops::Deref, sync::Arc};
 use thiserror::Error;
 
 use zakura_chain::{
-    parameters::NetworkUpgrade,
+    block::Height,
+    parameters::{Network, NetworkUpgrade},
     transaction::{HashType, SigHasher},
     transparent,
 };
@@ -48,6 +49,11 @@ pub enum Error {
     },
     /// transaction is invalid according to zakura_chain (not a zcash_script error)
     TxInvalid(#[from] zakura_chain::Error),
+    /// The post-quantum (PQ) rules rejected this PQ input, for the reason given.
+    Pq(String),
+    /// The transaction has no PQ input at this index, or the PQ inputs were not prepared
+    /// for verification.
+    PqIndex,
 }
 
 impl fmt::Display for Error {
@@ -62,6 +68,8 @@ impl fmt::Display for Error {
                 format!("{component:?} script failed: {error}")
             }
             Error::TxInvalid(e) => format!("tx is invalid: {e}"),
+            Error::Pq(e) => format!("post-quantum input failed: {e}"),
+            Error::PqIndex => "post-quantum input index out of bounds".to_owned(),
         })
     }
 }
@@ -71,7 +79,10 @@ impl Error {
     ///
     /// Returns false for transaction preparation failures that prevent verification.
     pub fn is_script_failure(&self) -> bool {
-        matches!(self, Error::ScriptInvalid | Error::Interpreter { .. })
+        matches!(
+            self,
+            Error::ScriptInvalid | Error::Interpreter { .. } | Error::Pq(_)
+        )
     }
 }
 
@@ -103,23 +114,196 @@ pub struct CachedFfiTransaction<T = Arc<zakura_chain::transaction::Transaction>>
 
     /// The sighasher context to use to compute sighashes.
     sighasher: SigHasher,
+
+    /// The PQ coins that the transaction's post-quantum (PQ) inputs spend, in PQ input
+    /// order.
+    pq_previous_outputs: Arc<Vec<transparent::PqOutput>>,
+
+    /// What verifying the PQ inputs needs, or `None` for a transaction without PQ inputs,
+    /// or one prepared without a network.
+    pq: Option<PqVerification>,
+}
+
+/// What verifying the post-quantum (PQ) inputs of one transaction needs, computed once
+/// and shared by every PQ input's check.
+struct PqVerification {
+    /// The network whose PQ signing context a spend must have been signed under: a PQ
+    /// signature is made for one network and does not verify on another.
+    network: zcash_protocol::consensus::NetworkType,
+    /// The checks and digests every PQ input shares, done once for the transaction, so
+    /// each input's check takes time proportional to that input. A failure here fails
+    /// every PQ input: previous outputs that do not number one per legacy input and one per
+    /// PQ input, or a transparent value pool delta that is not the value of every legacy
+    /// and PQ coin spent less every legacy and PQ output created. Consensus checks that
+    /// delta first, so this is a second line.
+    prepared: Result<
+        zcash_primitives::transaction::pq::PreparedPqInputs,
+        zcash_primitives::transaction::pq::PqInputError,
+    >,
+}
+
+impl fmt::Debug for PqVerification {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PqVerification")
+            .field("network", &self.network)
+            .field("prepared", &self.prepared)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PqVerification {
+    fn new(
+        transaction: &zakura_chain::transaction::Transaction,
+        all_previous_outputs: &[transparent::Output],
+        pq_previous_outputs: &[transparent::PqOutput],
+        network: &Network,
+        nu: NetworkUpgrade,
+    ) -> Result<Self, Error> {
+        use zcash_protocol::value::Zatoshis;
+
+        let zatoshis = |amount: zakura_chain::amount::Amount<zakura_chain::amount::NonNegative>| {
+            Zatoshis::from_u64(u64::from(amount)).map_err(|_| Error::TxIndex)
+        };
+        let transparent_previous_outputs: Vec<_> = all_previous_outputs
+            .iter()
+            .map(|output| {
+                Ok(zcash_transparent::bundle::TxOut::new(
+                    zatoshis(output.value)?,
+                    zcash_transparent::address::Script(script::Code(
+                        output.lock_script.as_raw_bytes().to_vec(),
+                    )),
+                ))
+            })
+            .collect::<Result<_, Error>>()?;
+        let pq_previous_outputs: Vec<_> = pq_previous_outputs
+            .iter()
+            .map(|output| {
+                Ok(zcash_primitives::transaction::v7::PqTxOut::new(
+                    zatoshis(output.value)?,
+                    output.lock.parameters.into(),
+                    output.lock.commitment,
+                ))
+            })
+            .collect::<Result<_, Error>>()?;
+        let prepared = transaction
+            .to_librustzcash_data(nu)?
+            .prepare_pq_inputs(&transparent_previous_outputs, &pq_previous_outputs);
+        Ok(Self {
+            network: zcash_protocol::consensus::Parameters::network_type(network),
+            prepared,
+        })
+    }
 }
 
 impl<T: Deref<Target = zakura_chain::transaction::Transaction>> CachedFfiTransaction<T> {
-    /// Construct a `CachedFfiTransaction` from a `Transaction` and the outputs
-    /// from previous transactions that match each input in the transaction
-    /// being verified.
+    /// Prepares a transaction from its legacy previous outputs.
+    ///
+    /// Returns [`Error::PqIndex`] if the transaction spends a post-quantum coin.
+    /// Use [`Self::new_for_network`] to supply the coins spent by its PQ inputs.
     pub fn new(
         transaction: T,
         all_previous_outputs: Arc<Vec<transparent::Output>>,
         nu: NetworkUpgrade,
     ) -> Result<Self, Error> {
-        let sighasher = transaction.sighasher(nu, all_previous_outputs.clone())?;
+        if !transaction.pq_inputs().is_empty() {
+            return Err(Error::PqIndex);
+        }
+        Self::from_previous_outputs(
+            transaction,
+            all_previous_outputs,
+            Arc::new(Vec::new()),
+            nu,
+            None,
+        )
+    }
+
+    /// Prepares the verification of every input, legacy and post-quantum (PQ), of a
+    /// transaction validated at this network and height.
+    ///
+    /// The caller must resolve every input's previous output from trusted state:
+    /// `all_previous_outputs` in legacy input order, and `pq_previous_outputs`, the PQ
+    /// coins the PQ inputs spend, in PQ input order. Both feed the transaction digest.
+    ///
+    /// Whether PQ inputs and outputs may appear at this height at all is a consensus rule
+    /// on the transaction, checked before this.
+    pub fn new_for_network(
+        transaction: T,
+        all_previous_outputs: Arc<Vec<transparent::Output>>,
+        pq_previous_outputs: Arc<Vec<transparent::PqOutput>>,
+        network: &Network,
+        height: Height,
+    ) -> Result<Self, Error> {
+        if !transaction.is_coinbase() && all_previous_outputs.len() != transaction.inputs().len() {
+            return Err(Error::TxIndex);
+        }
+        if pq_previous_outputs.len() != transaction.pq_inputs().len() {
+            return Err(Error::PqIndex);
+        }
+        let nu = NetworkUpgrade::current(network, height);
+        let pq = if transaction.pq_inputs().is_empty() {
+            None
+        } else {
+            Some(PqVerification::new(
+                &transaction,
+                &all_previous_outputs,
+                &pq_previous_outputs,
+                network,
+                nu,
+            )?)
+        };
+        Self::from_previous_outputs(
+            transaction,
+            all_previous_outputs,
+            pq_previous_outputs,
+            nu,
+            pq,
+        )
+    }
+
+    fn from_previous_outputs(
+        transaction: T,
+        all_previous_outputs: Arc<Vec<transparent::Output>>,
+        pq_previous_outputs: Arc<Vec<transparent::PqOutput>>,
+        nu: NetworkUpgrade,
+        pq: Option<PqVerification>,
+    ) -> Result<Self, Error> {
+        // Every v7 signature digest, legacy and shielded included, commits to the PQ coins
+        // spent, so the digests the verifier checks need them.
+        let sighasher =
+            transaction.sighasher(nu, all_previous_outputs.clone(), &pq_previous_outputs)?;
         Ok(Self {
             transaction,
             all_previous_outputs,
             sighasher,
+            pq_previous_outputs,
+            pq,
         })
+    }
+
+    /// Returns the post-quantum (PQ) inputs of this transaction.
+    pub fn pq_inputs(&self) -> &[transparent::PqInput] {
+        self.transaction.pq_inputs()
+    }
+
+    /// Verifies that the post-quantum (PQ) input at `pq_input_index` of the transaction
+    /// correctly spends the PQ coin it refers to.
+    ///
+    /// The checks are those of `zcash_primitives`, which defines the PQ spend rules: the
+    /// input reveals the script its coin commits to, and that script succeeds against
+    /// the v7 PQ signature digest.
+    pub fn is_valid_pq(&self, pq_input_index: usize) -> Result<(), Error> {
+        use zcash_primitives::transaction::pq::PqInputError;
+
+        let error = |error: &PqInputError| match error {
+            PqInputError::MissingInput | PqInputError::PreviousOutputCount => Error::PqIndex,
+            error => Error::Pq(error.to_string()),
+        };
+        let pq = self.pq.as_ref().ok_or(Error::PqIndex)?;
+        pq.prepared
+            .as_ref()
+            .map_err(error)?
+            .verify(pq.network, pq_input_index)
+            .map_err(|e| error(&e))
     }
 
     /// Returns the transparent inputs for this transaction.
@@ -138,13 +322,13 @@ impl<T: Deref<Target = zakura_chain::transaction::Transaction>> CachedFfiTransac
         &self.sighasher
     }
 
-    /// Returns the total number of P2SH sigops across all inputs of this transaction.
+    /// Returns the signature operations of this transaction's inputs: the sigops of the P2SH
+    /// redeem scripts its legacy inputs reveal, plus the signature checks of its post-quantum
+    /// (PQ) inputs.
     ///
-    /// Mirrors zcashd's [`GetP2SHSigOpCount()`].
-    ///
-    /// For each P2SH input (where the spent `scriptPubKey` is P2SH), the redeem script (the last
-    /// data push in the `scriptSig`) is parsed in "accurate" mode and its sigops are counted.
-    /// Coinbase inputs contribute zero.
+    /// The P2SH part mirrors zcashd's [`GetP2SHSigOpCount()`], see [`p2sh_sigop_count`]. The
+    /// PQ part is [`pq_sigop_count`]. The legacy sigops of the transaction's scripts, see
+    /// [`Sigops`], are not included.
     ///
     /// This must be included in the block-wide `MAX_BLOCK_SIGOPS` total to match zcashd's consensus
     /// behavior.
@@ -152,6 +336,7 @@ impl<T: Deref<Target = zakura_chain::transaction::Transaction>> CachedFfiTransac
     /// [`GetP2SHSigOpCount()`]: https://github.com/zcash/zcash/blob/v6.11.0/src/main.cpp#L840-L852
     pub fn p2sh_sigops(&self) -> u32 {
         p2sh_sigop_count(&self.transaction, &self.all_previous_outputs)
+            .saturating_add(pq_sigop_count(&self.transaction, &self.pq_previous_outputs))
     }
 
     /// Verify if the script in the input at `input_index` of a transaction correctly spends the
@@ -170,7 +355,21 @@ impl<T: Deref<Target = zakura_chain::transaction::Transaction>> CachedFfiTransac
         } = previous_output;
         let script_pub_key: &[u8] = lock_script.as_raw_bytes();
 
-        let flags = Flags::P2SH | Flags::CHECKLOCKTIMEVERIFY;
+        let mut flags = Flags::P2SH | Flags::CHECKLOCKTIMEVERIFY;
+        // # Consensus
+        //
+        // > For each TransparentInputAuth whose sighashInfo specifies sighash variant 0,
+        // > the hash_type byte of every nonempty signature supplied to OP_CHECKSIG,
+        // > OP_CHECKSIGVERIFY, OP_CHECKMULTISIG, or OP_CHECKMULTISIGVERIFY when
+        // > validating that input MUST be SIGHASH_ALL (0x01).
+        //
+        // <https://zips.z.cash/zip-0248#bundle-local-rules>
+        //
+        // The interpreter enforces this on every supplied signature, including those it
+        // never checks, and fails the input with `SigHashNotAll`.
+        if self.transaction.version() >= 7 {
+            flags |= Flags::SigHashAllOnly;
+        }
 
         let lock_time = self.transaction.raw_lock_time();
         let is_final = self.transaction.inputs()[input_index].sequence() == u32::MAX;
@@ -190,6 +389,16 @@ impl<T: Deref<Target = zakura_chain::transaction::Transaction>> CachedFfiTransac
         // interpreter pushes false, which later opcodes such as `OP_NOT` may consume.
         let calculate_sighash =
             |script_code: &script::Code, hash_type: &zcash_script::signature::HashType| {
+                // The interpreter rejects other hash types under `SigHashAllOnly`, and
+                // the v7 sighasher has no digest for them either.
+                if self.transaction.version() >= 7 {
+                    let hash_type = parse_zip244_hash_type(hash_type.raw_bits())?;
+                    return self
+                        .sighasher()
+                        .v7_transparent_sighash(hash_type, input_index)
+                        .map(|sighash| sighash.0);
+                }
+
                 let script_code_vec = script_code.0.clone();
 
                 // For pre-v5 (v4) transactions: zcashd serializes the raw
@@ -235,6 +444,40 @@ impl<T: Deref<Target = zakura_chain::transaction::Transaction>> CachedFfiTransac
             Err((component, error)) => Err(Error::Interpreter { component, error }),
         }
     }
+}
+
+/// Counts the most signature checks a post-quantum (PQ) spend can run, from the script
+/// its coin commits to and the input's size.
+///
+/// The input's signature pushes are far larger than the legacy counter's push bound, where
+/// that counter stops and would report almost none of the checks the script performs. The
+/// count is the checking opcodes in the script or what the input's byte budget pays for,
+/// whichever is fewer. This is accounting only: the input is still verified separately,
+/// and an input that does not reveal its committed script counts as nothing here and
+/// fails verification.
+pub fn pq_input_sigop_count(input: &transparent::PqInput, output: &transparent::PqOutput) -> u32 {
+    zcash_transparent::pq::output::PqOutput::new(
+        output.lock.parameters.into(),
+        output.lock.commitment,
+    )
+    .authenticate_spend(input.unlock_script.as_raw_bytes())
+    .map_or(0, |spend| spend.sig_op_count())
+}
+
+/// Returns the signature checks of all of `tx`'s post-quantum (PQ) inputs, see
+/// [`pq_input_sigop_count`].
+///
+/// `spent_pq_outputs` must hold the PQ coin each PQ input spends, in PQ input order. A PQ
+/// input without one counts nothing here, and verification rejects its transaction.
+pub fn pq_sigop_count(
+    tx: &zakura_chain::transaction::Transaction,
+    spent_pq_outputs: &[transparent::PqOutput],
+) -> u32 {
+    tx.pq_inputs()
+        .iter()
+        .zip(spent_pq_outputs)
+        .map(|(input, output)| pq_input_sigop_count(input, output))
+        .fold(0, u32::saturating_add)
 }
 
 /// Trait for counting the number of transparent signature operations in the transparent inputs and

@@ -15,13 +15,15 @@ use std::{collections::HashSet, sync::Arc};
 
 use zakura_chain::{
     amount::{self, Amount, NegativeAllowed, NonNegative},
-    block::Height,
+    block::{self, Height},
     transparent,
 };
 
 use crate::{
     service::{
-        finalized_state::ZakuraDb, non_finalized_state::Chain, read::FINALIZED_STATE_QUERY_RETRIES,
+        finalized_state::ZakuraDb,
+        non_finalized_state::Chain,
+        read::{chain_extending_finalized_tip, FINALIZED_STATE_QUERY_RETRIES},
     },
     BoxError,
 };
@@ -56,8 +58,10 @@ pub fn transparent_balance(
 
     let (mut balance, finalized_tip) = balance_result?;
 
-    // Apply the non-finalized balance changes
-    if let Some(chain) = chain {
+    // Apply the non-finalized balance changes, ignoring the chain if finalization committed a
+    // different fork after the query took it.
+    if let Some(chain) = chain_extending_finalized_tip(chain, finalized_tip) {
+        let finalized_tip = finalized_tip.map(|(height, _hash)| height);
         let chain_balance_change =
             chain_transparent_balance_change(chain, &addresses, finalized_tip);
 
@@ -68,7 +72,7 @@ pub fn transparent_balance(
 }
 
 /// Returns the total transparent balance for `addresses` in the finalized chain,
-/// and the finalized tip height the balances were queried at.
+/// and the finalized tip the balances were queried at.
 ///
 /// If the addresses do not exist in the finalized `db`, returns zero.
 //
@@ -76,7 +80,7 @@ pub fn transparent_balance(
 fn finalized_transparent_balance(
     db: &ZakuraDb,
     addresses: &HashSet<transparent::Address>,
-) -> Result<((Amount<NonNegative>, u64), Option<Height>), BoxError> {
+) -> Result<((Amount<NonNegative>, u64), Option<(Height, block::Hash)>), BoxError> {
     // # Correctness
     //
     // The StateService can commit additional blocks while we are querying address balances.
@@ -92,8 +96,6 @@ fn finalized_transparent_balance(
         // Correctness: Some balances might be from before the block, and some after
         return Err("unable to get balance: state was committing a block".into());
     }
-
-    let finalized_tip = finalized_tip.map(|(height, _hash)| height);
 
     Ok((finalized_balance, finalized_tip))
 }
@@ -129,7 +131,7 @@ fn chain_transparent_balance_change(
 
 /// Add the supplied finalized and non-finalized balances together,
 /// and return the result.
-fn apply_balance_change(
+pub(crate) fn apply_balance_change(
     (finalized_balance, finalized_received): (Amount<NonNegative>, u64),
     (chain_balance_change, chain_received_change): (Amount<NegativeAllowed>, u64),
 ) -> amount::Result<(Amount<NonNegative>, u64)> {

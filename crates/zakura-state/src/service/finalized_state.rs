@@ -32,7 +32,7 @@ use zakura_db::{
     block::{RetentionPlan, ZAKURA_HEADER_BODY_SIZE_BY_HEIGHT},
     chain::BLOCK_INFO,
     static_file::StaticFileMover,
-    transparent::{BALANCE_BY_TRANSPARENT_ADDR, TX_LOC_BY_SPENT_OUT_LOC},
+    transparent::{BALANCE_BY_PQ_KEY, BALANCE_BY_TRANSPARENT_ADDR, TX_LOC_BY_SPENT_OUT_LOC},
 };
 
 use crate::{
@@ -200,6 +200,9 @@ pub const STATE_COLUMN_FAMILIES_IN_CODE: &[&str] = &[
     "utxo_by_out_loc",
     "utxo_loc_by_transparent_addr_loc",
     TX_LOC_BY_SPENT_OUT_LOC,
+    // Post-quantum key balances. Post-quantum key locations go in the transparent address
+    // location column families.
+    BALANCE_BY_PQ_KEY,
     // Sprout
     "sprout_nullifiers",
     "sprout_anchors",

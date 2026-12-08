@@ -35,7 +35,7 @@ fn check_parameters_impl() {
         zp_consensus::NetworkUpgrade::Nu6_2,
         zp_consensus::NetworkUpgrade::Nu6_3,
         zp_consensus::NetworkUpgrade::Nu7,
-        zp_consensus::NetworkUpgrade::Nu7_1,
+        zp_consensus::NetworkUpgrade::Nu8,
     ];
 
     for (network, zp_network) in [
@@ -318,6 +318,66 @@ fn nu7_default_testnet_activation_matches_common() {
     }
 }
 
+/// Default Testnet selects NU8 at Common's activation height. NU8 keeps NU7's timing rules,
+/// and Mainnet has no NU8 activation height.
+#[test]
+fn nu8_default_testnet_activation_matches_common() {
+    let activation_height = zp_consensus::TEST_NETWORK
+        .activation_height(zp_consensus::NetworkUpgrade::Nu8)
+        .expect("Common schedules NU8 on Testnet");
+    let activation_height = Height(u32::from(activation_height));
+    assert_eq!(activation_height, Height(4_726_000));
+    assert_eq!(
+        NetworkUpgrade::Nu8.activation_height(&Network::Mainnet),
+        None
+    );
+
+    for network in [
+        Network::new_default_testnet(),
+        testnet::Parameters::build()
+            .to_network()
+            .expect("default Testnet parameters are valid"),
+    ] {
+        assert_eq!(
+            NetworkUpgrade::Nu8.activation_height(&network),
+            Some(activation_height),
+        );
+        for (height, upgrade) in [
+            (
+                activation_height.previous().expect("NU8 is not genesis"),
+                NetworkUpgrade::Nu7,
+            ),
+            (activation_height, NetworkUpgrade::Nu8),
+            (
+                activation_height
+                    .next()
+                    .expect("NU8 is below the maximum height"),
+                NetworkUpgrade::Nu8,
+            ),
+        ] {
+            assert_eq!(NetworkUpgrade::current(&network, height), upgrade);
+            assert_eq!(
+                ConsensusBranchId::current(&network, height),
+                upgrade.branch_id()
+            );
+            assert_eq!(
+                zp_consensus::BranchId::for_height(&network, height.0.into()),
+                zp_consensus::BranchId::for_height(&zp_consensus::TEST_NETWORK, height.0.into()),
+            );
+            assert_eq!(
+                NetworkUpgrade::target_spacing_for_height(&network, height).num_seconds(),
+                25,
+            );
+            assert_eq!(
+                NetworkUpgrade::minimum_difficulty_spacing_for_height(&network, height)
+                    .expect("the Testnet minimum-difficulty rule is active by NU8")
+                    .num_seconds(),
+                450,
+            );
+        }
+    }
+}
+
 /// NU6.3 does not change the post-Blossom timing rules used by difficulty validation.
 #[test]
 fn nu6_3_keeps_post_blossom_timing_rules() {
@@ -408,6 +468,17 @@ fn bip70_network_names_are_stable_for_every_network_kind() {
     assert_eq!(NetworkKind::Regtest.bip70_network_name(), "test");
 }
 
+/// Pins each network's default port: Regtest uses zcashd's 18344, not Testnet's 18233.
+#[test]
+fn default_ports_match_zcashd() {
+    assert_eq!(Network::Mainnet.default_port(), 8233);
+    assert_eq!(Network::new_default_testnet().default_port(), 18233);
+    assert_eq!(
+        Network::new_regtest(RegtestParameters::default()).default_port(),
+        18344
+    );
+}
+
 /// Checks that `NetworkUpgrade::activation_height()` returns the activation height of the next
 /// network upgrade if it doesn't find an activation height for a prior network upgrade, that the
 /// `Genesis` upgrade is always at `Height(0)`, and that the default Mainnet/Testnet/Regtest activation
@@ -416,12 +487,12 @@ fn bip70_network_names_are_stable_for_every_network_kind() {
 fn activates_network_upgrades_correctly() {
     let expected_nu6_3_activation_height = 1;
     let expected_nu7_activation_height = 2;
-    let expected_nu7_1_activation_height = 3;
+    let expected_nu8_activation_height = 3;
     let network = testnet::Parameters::build()
         .with_activation_heights(ConfiguredActivationHeights {
             nu6_3: Some(expected_nu6_3_activation_height),
             nu7: Some(expected_nu7_activation_height),
-            nu7_1: Some(expected_nu7_1_activation_height),
+            nu8: Some(expected_nu8_activation_height),
             ..Default::default()
         })
         .expect("failed to set activation heights")
@@ -442,7 +513,7 @@ fn activates_network_upgrades_correctly() {
     for nu in NetworkUpgrade::iter().skip(1) {
         let expected_activation_height = match nu {
             NetworkUpgrade::Nu7 => expected_nu7_activation_height,
-            NetworkUpgrade::Nu7_1 => expected_nu7_1_activation_height,
+            NetworkUpgrade::Nu8 => expected_nu8_activation_height,
             _ => expected_nu6_3_activation_height,
         };
 

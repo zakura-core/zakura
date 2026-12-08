@@ -16,15 +16,16 @@ pub(crate) fn block_precommit_metrics(
     height: block::Height,
 ) {
     let transaction_count = block.transactions().len();
-    let transparent_prevout_count = block.transactions()
-        .flat_map(|t| t.inputs().iter())
-        .count()
-        // Each block has a single coinbase input which is not a previous output.
-        - 1;
-    let transparent_newout_count = block
+    // Legacy and post-quantum coins share the transparent UTXO set, so both count here.
+    // Coinbase inputs spend no previous output.
+    let transparent_prevout_count: usize = block
         .transactions()
-        .flat_map(|t| t.outputs().iter())
-        .count();
+        .map(|t| t.spent_outpoints().count())
+        .sum();
+    let transparent_newout_count: usize = block
+        .transactions()
+        .map(|t| t.outputs().len() + t.pq_outputs().len())
+        .sum();
 
     let sprout_nullifier_count = block.sprout_nullifiers().count();
     let sapling_nullifier_count = block.sapling_nullifiers().count();

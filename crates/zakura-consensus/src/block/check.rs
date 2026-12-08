@@ -12,12 +12,13 @@ use zakura_chain::{
     parameters::{
         subsidy::{
             founders_reward, founders_reward_address, funding_stream_values, miner_fee_share,
-            FundingStreamReceiver, ParameterSubsidy, SubsidyError,
+            take_lockbox_deposit, FundingStreamReceiver, ParameterSubsidy, SubsidyError,
+            V7CoinbaseIssuance,
         },
         Network, NetworkUpgrade, GLOBAL_SHIELDED_BUDGET, ORCHARD_PROTOCOL_BLOCK_ACTION_LIMIT,
         SAPLING_BLOCK_IO_LIMIT, SPROUT_BLOCK_JOINSPLIT_LIMIT,
     },
-    transaction::{self, ShieldedActionCounts, Transaction},
+    transaction::{self, v7::LockboxId, ShieldedActionCounts, Transaction},
     transparent::{Address, Output},
     work::{difficulty::ExpandedDifficulty, equihash},
 };
@@ -97,14 +98,25 @@ pub(super) fn coinbase_is_first(block: &BlockRef) -> Result<CoinbaseSummary<'_>,
     if !first.is_coinbase() {
         Err(TransactionError::CoinbasePosition)?;
     }
+    // A v7 coinbase transaction's inputs are not coinbase inputs, so the block would look
+    // them up as spends. Reject them here, before that lookup, so that the block fails
+    // with the coinbase rule rather than a missing input. Earlier coinbase transactions
+    // have only their coinbase input, and keep their checks in the transaction verifier.
+    if first.v7_coinbase().is_some() {
+        crate::transaction::check::coinbase_tx_no_prevout_joinsplit_spend(first)?;
+    }
     // > A transparent input in a non-coinbase transaction MUST NOT have a null prevout
     //
     // <https://zips.z.cash/protocol/protocol.pdf#txnconsensus>
+    //
+    // A v7 transaction decodes a null prevout as a spend, so the block would look it up
+    // in its parent's outputs. Reject it here, before that lookup.
     let mut has_transparent_spends = false;
     for tx in rest {
         if !tx.is_valid_non_coinbase() {
             Err(TransactionError::CoinbaseAfterFirst)?;
         }
+        crate::transaction::check::non_coinbase_has_no_null_prevout(tx)?;
         has_transparent_spends |= tx.has_transparent_inputs();
     }
 
@@ -231,6 +243,49 @@ pub fn proof_of_work_is_valid(
     }
 }
 
+/// What a block's coinbase transaction moves into and out of the lockboxes: the deferred
+/// development fund pool of [ZIP 1015], and the Future Dev and Legal Defense Fund lockbox
+/// of [ZIP 1018].
+///
+/// [ZIP 1015]: https://zips.z.cash/zip-1015
+/// [ZIP 1018]: https://zips.z.cash/zip-1018
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LockboxFlows {
+    /// The funding streams' deposit into the deferred development fund lockbox,
+    /// `totalDeferredOutput(height)`.
+    pub deposit: Amount<NonNegative>,
+    /// The funding streams' deposit into the FDLDF lockbox, `totalFDLDFOutput(height)`.
+    pub fdldf_deposit: Amount<NonNegative>,
+    /// The [ZIP 271] one-time disbursement out of the lockbox, which is zero except at
+    /// the NU6.1 activation height.
+    ///
+    /// [ZIP 271]: https://zips.z.cash/zip-0271
+    pub disbursement: Amount<NonNegative>,
+}
+
+impl LockboxFlows {
+    /// Returns the changes in the lockboxes' balances.
+    pub fn balance_change(self) -> DeferredPoolBalanceChange {
+        let change = self
+            .deposit
+            .constrain::<NegativeAllowed>()
+            .expect("a nonnegative amount is a valid signed amount")
+            - self
+                .disbursement
+                .constrain::<NegativeAllowed>()
+                .expect("a nonnegative amount is a valid signed amount");
+        DeferredPoolBalanceChange::new(
+            change
+                .expect("the difference of two amounts in 0..=MAX_MONEY is a valid signed amount"),
+        )
+        .with_fdldf(
+            self.fdldf_deposit
+                .constrain()
+                .expect("a nonnegative amount is a valid signed amount"),
+        )
+    }
+}
+
 /// Returns `Ok()` with the deferred pool balance change of the coinbase transaction if the block
 /// subsidy in `block` is valid for `network`
 ///
@@ -239,9 +294,9 @@ pub fn subsidy_is_valid(
     block: &BlockRef,
     net: &Network,
     expected_block_subsidy: Amount<NonNegative>,
-) -> Result<DeferredPoolBalanceChange, BlockError> {
+) -> Result<LockboxFlows, BlockError> {
     if expected_block_subsidy.is_zero() {
-        return Ok(DeferredPoolBalanceChange::zero());
+        return Ok(LockboxFlows::default());
     }
 
     let height = block.coinbase_height().ok_or(SubsidyError::NoCoinbase)?;
@@ -286,7 +341,7 @@ pub fn subsidy_is_valid(
             }
         }
 
-        Ok(DeferredPoolBalanceChange::zero())
+        Ok(LockboxFlows::default())
     } else {
         // # Consensus
         //
@@ -319,20 +374,17 @@ pub fn subsidy_is_valid(
         // [ZIP-48]: <https://zips.z.cash/zip-0048>
         // [Bitcoin-P2SH]: <https://developer.bitcoin.org/devguide/transactions.html#pay-to-script-hash-p2sh>
 
+        // The lockbox deposits have no outputs: they are checked in `miner_fees_are_valid()`
+        // according to [ZIP-1015](https://zips.z.cash/zip-1015) and
+        // [ZIP-1018](https://zips.z.cash/zip-1018).
         let mut funding_streams = funding_stream_values(height, net, expected_block_subsidy)?;
-
-        // The deferred pool contribution is checked in `miner_fees_are_valid()` according to
-        // [ZIP-1015](https://zips.z.cash/zip-1015).
-        let mut deferred_pool_balance_change = funding_streams
-            .remove(&FundingStreamReceiver::Deferred)
-            .unwrap_or_default()
-            .constrain::<NegativeAllowed>()?;
-
-        // The FDLDF lockbox share pays no output either, see `miner_fees_are_valid()`.
-        let fdldf_pool_balance_change = funding_streams
-            .remove(&FundingStreamReceiver::Fdldf)
-            .unwrap_or_default()
-            .constrain()?;
+        let mut lockbox = LockboxFlows {
+            deposit: take_lockbox_deposit(&mut funding_streams),
+            fdldf_deposit: funding_streams
+                .remove(&FundingStreamReceiver::Fdldf)
+                .unwrap_or_default(),
+            disbursement: Amount::zero(),
+        };
 
         // Check the one-time lockbox disbursements in the NU6.1 activation block's coinbase tx
         // according to [ZIP-271] and [ZIP-1016].
@@ -348,16 +400,14 @@ pub fn subsidy_is_valid(
                 ))?;
             }
 
-            deferred_pool_balance_change = lockbox_disbursements.into_iter().try_fold(
-                deferred_pool_balance_change,
-                |balance, (addr, expected_amount)| {
+            lockbox.disbursement = lockbox_disbursements.into_iter().try_fold(
+                Amount::zero(),
+                |total, (addr, expected_amount)| {
                     if !coinbase_outputs.remove_payment(&addr, expected_amount) {
                         Err(SubsidyError::OneTimeLockboxDisbursementNotFound)?;
                     }
 
-                    balance
-                        .checked_sub(expected_amount)
-                        .ok_or(SubsidyError::Underflow)
+                    (total + expected_amount).map_err(|_| SubsidyError::Overflow)
                 },
             )?;
         };
@@ -379,8 +429,7 @@ pub fn subsidy_is_valid(
             },
         )?;
 
-        Ok(DeferredPoolBalanceChange::new(deferred_pool_balance_change)
-            .with_fdldf(fdldf_pool_balance_change))
+        Ok(lockbox)
     }
 }
 
@@ -395,13 +444,27 @@ pub fn miner_fees_are_valid(
     height: Height,
     block_transaction_fees: Amount<NonNegative>,
     expected_block_subsidy: Amount<NonNegative>,
-    expected_deferred_pool_balance_change: DeferredPoolBalanceChange,
+    lockbox: LockboxFlows,
     network: &Network,
 ) -> Result<(), BlockError> {
+    if let Some(coinbase) = coinbase_tx.v7_coinbase() {
+        v7_coinbase_is_valid(
+            coinbase_tx,
+            coinbase,
+            height,
+            block_transaction_fees,
+            expected_block_subsidy,
+            lockbox,
+            network,
+        )?;
+    }
+
+    // A v7 coinbase transaction may pay post-quantum (PQ) outputs, which are transparent.
     let transparent_value_balance = coinbase_tx
         .outputs()
         .iter()
         .map(|output| output.value())
+        .chain(coinbase_tx.pq_outputs().iter().map(|output| output.value()))
         .sum::<Result<Amount<NonNegative>, AmountError>>()
         .map_err(|_| SubsidyError::Overflow)?
         .constrain()
@@ -420,7 +483,7 @@ pub fn miner_fees_are_valid(
     //
     // https://zips.z.cash/protocol/protocol.pdf#txnconsensus
     //
-    // The FDLDF draft adds `totalFDLDFOutput(height)` beside `totalDeferredOutput(height)`.
+    // ZIP 1018 adds `totalFDLDFOutput(height)` beside `totalDeferredOutput(height)`.
     //
     // The expected lockbox funding stream output of the coinbase transaction is also subtracted
     // from the block subsidy value plus the transaction fees paid by transactions in this block.
@@ -428,8 +491,8 @@ pub fn miner_fees_are_valid(
         - sapling_value_balance
         - orchard_value_balance
         - ironwood_value_balance
-        + expected_deferred_pool_balance_change.value()
-        + expected_deferred_pool_balance_change.fdldf_value())
+        + lockbox.balance_change().value()
+        + lockbox.fdldf_deposit.constrain::<NegativeAllowed>()?)
     .map_err(|_| SubsidyError::Overflow)?;
 
     // NU7 modifies ZIP 236's full-claim rule by excluding the NSM fee contribution.
@@ -451,6 +514,102 @@ pub fn miner_fees_are_valid(
     } {
         Err(SubsidyError::InvalidMinerFees)?
     };
+
+    Ok(())
+}
+
+/// Checks a v7 coinbase transaction's coinbase bundle and value pool deltas against its
+/// block.
+///
+/// The value balance rule of every v7 transaction, that its deltas sum to zero, then
+/// makes the transaction pay out exactly the subsidy less the lockbox deposits plus the
+/// miner's share of the fees, which the total output check below also requires.
+///
+/// # Consensus
+///
+/// > The fees collected by the coinbase transaction MUST equal the sum of the fees paid
+/// > by all other transactions in the block, regardless of their transaction formats.
+/// > [...] For a v7 coinbase transaction, its fee bundle value MUST equal this sum.
+///
+/// > The `blockHeight` field of the coinbase bundle's effecting data MUST equal the
+/// > height of the block containing the transaction.
+///
+/// > The `blockSubsidy` field of the coinbase bundle's effecting data MUST equal the
+/// > block subsidy for that block [...]
+///
+/// > In the `mLockboxDeposits` field of the coinbase bundle's effecting data:
+/// >
+/// > - every entry MUST have a `lockboxId` that is assigned in the Lockbox Identifier
+/// >   Registry;
+/// > - every entry MUST have `value` equal to LockboxDeposit(lockboxId, height) for the
+/// >   height of the block containing the transaction; and
+/// > - for every assigned lockbox identifier id for which LockboxDeposit(id, height) is
+/// >   nonzero, an entry with `lockboxId` equal to id MUST be present.
+///
+/// > The value of mValuePoolDeltas[CoinbaseBundleId] MUST equal the block subsidy less
+/// > the total of the lockbox deposits and NSMFeeContribution(height) for the block
+/// > containing the transaction.
+///
+/// <https://zips.z.cash/zip-0248#cross-bundle-and-chain-context-rules>
+///
+/// # Lockbox disbursements
+///
+/// ZIP 248 has no bundle that pays out of the lockbox, so a v7 coinbase transaction
+/// cannot pay a [ZIP 271] one-time disbursement: its deltas balance only without the
+/// disbursement outputs, and the total output check requires them. A block at a
+/// disbursement height needs a coinbase transaction of an earlier version, which block
+/// templates fall back to there.
+///
+/// [ZIP 271]: https://zips.z.cash/zip-0271
+fn v7_coinbase_is_valid(
+    coinbase_tx: &Transaction,
+    coinbase: &transaction::v7::CoinbaseBundle,
+    height: Height,
+    block_transaction_fees: Amount<NonNegative>,
+    expected_block_subsidy: Amount<NonNegative>,
+    lockbox: LockboxFlows,
+    network: &Network,
+) -> Result<(), BlockError> {
+    let deltas = coinbase_tx
+        .v7_fields()
+        .expect("a transaction with a v7 coinbase bundle is a v7 transaction")
+        .value_deltas;
+
+    // Block verification reads `height` from this same field, so this cannot fail there:
+    // the state's parent height sequencing is the real check. It is a cheap guard.
+    if coinbase.height() != height {
+        Err(SubsidyError::V7CoinbaseHeightMismatch)?;
+    }
+    let issuance = V7CoinbaseIssuance::with_lockbox_deposits(
+        height,
+        network,
+        expected_block_subsidy,
+        [
+            (LockboxId::DEFERRED_POOL, lockbox.deposit),
+            (LockboxId::FDLDF_POOL, lockbox.fdldf_deposit),
+        ],
+        block_transaction_fees,
+    )?;
+    if coinbase.block_subsidy() != issuance.block_subsidy {
+        Err(SubsidyError::V7CoinbaseSubsidyMismatch)?;
+    }
+    // Comparing the whole list also rejects an unassigned lockbox, and a missing entry for
+    // a lockbox that the funding streams deposit into.
+    if coinbase.lockbox_deposits() != issuance.lockbox_deposits {
+        Err(SubsidyError::V7CoinbaseLockboxMismatch)?;
+    }
+    // The transaction verifier's rule check already ties the coinbase delta to the
+    // bundle's subsidy and lockbox deposit and to the fee delta, so check the fee delta
+    // against the block first: a wrong fee then fails as a fee mismatch.
+    if deltas.fee != issuance.fees.constrain::<NegativeAllowed>()? {
+        Err(SubsidyError::V7CoinbaseFeesMismatch)?;
+    }
+    // ZIP 235 can make the coinbase delta negative:
+    //
+    // > Note that the coinbase value pool delta can be negative.
+    if deltas.coinbase != issuance.coinbase_delta()? {
+        Err(SubsidyError::V7CoinbaseDeltaMismatch)?;
+    }
 
     Ok(())
 }

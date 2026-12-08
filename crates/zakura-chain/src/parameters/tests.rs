@@ -274,7 +274,7 @@ const NETWORK_UPGRADES_IN_ORDER: &[NetworkUpgrade] = &[
     #[cfg(any(test, feature = "zakura-test"))]
     Nu6_3,
     Nu7,
-    Nu7_1,
+    Nu8,
 ];
 
 #[test]
@@ -290,7 +290,7 @@ fn full_activation_list_contains_all_upgrades() {
     let network = Network::Mainnet;
     let full_list = network.full_activation_list();
 
-    // ZIP 259 schedules every upgrade through NU7 on Mainnet. NU7.1 has no
+    // ZIP 259 schedules every upgrade through NU7 on Mainnet. NU8 has no
     // Mainnet height yet.
     let scheduled: Vec<_> = NetworkUpgrade::iter()
         .filter(|nu| *nu <= NetworkUpgrade::Nu7)

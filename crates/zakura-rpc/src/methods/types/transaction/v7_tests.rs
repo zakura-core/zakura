@@ -1,0 +1,296 @@
+//! Block production and verbose RPC output for [ZIP 248] v7 transactions.
+//!
+//! [ZIP 248]: https://zips.z.cash/zip-0248
+
+use proptest::{
+    prelude::any,
+    strategy::{Strategy, ValueTree},
+    test_runner::TestRunner,
+};
+use zakura_chain::{
+    at_least_one,
+    block::Height,
+    ironwood::{self, tree},
+    parameters::NetworkUpgrade,
+    primitives::Halo2Proof,
+    transaction::{
+        v7::{
+            CoinbaseBundle, LockboxDeposit, LockboxId, MinerPoll, MinerSignal, V7Fields,
+            ValueDeltas,
+        },
+        LockTime,
+    },
+    transparent::{self, Input, OutPoint, Output, PqInput, PqLock, PqOutput, PqParameters},
+};
+
+use super::*;
+
+#[test]
+fn coinbase_is_v7_from_nu8_unless_it_pays_a_lockbox_disbursement() {
+    assert_eq!(coinbase_version(BranchId::Nu7, false), TxVersion::V6);
+    assert_eq!(coinbase_version(BranchId::Nu8, false), TxVersion::V7);
+    assert_eq!(coinbase_version(BranchId::Nu8, true), TxVersion::V6);
+}
+
+fn amount(zatoshis: i64) -> Amount<NegativeAllowed> {
+    zatoshis.try_into().expect("valid amount")
+}
+
+fn v7(
+    inputs: Vec<Input>,
+    outputs: Vec<Output>,
+    ironwood_shielded_data: Option<ironwood::ShieldedData>,
+    v7_fields: V7Fields,
+) -> Arc<Transaction> {
+    Arc::new(Transaction::V7 {
+        network_upgrade: NetworkUpgrade::Nu8,
+        lock_time: LockTime::unlocked(),
+        expiry_height: Height(1_000),
+        inputs,
+        outputs,
+        sapling_shielded_data: None,
+        orchard_shielded_data: None,
+        ironwood_shielded_data: ironwood_shielded_data.map(Box::new),
+        v7_fields: Box::new(v7_fields),
+    })
+}
+
+fn output(zatoshis: i64) -> Output {
+    Output {
+        value: zatoshis.try_into().expect("valid amount"),
+        lock_script: transparent::Script::new(&[0x51]),
+    }
+}
+
+/// The verbose output of `tx` as a mined transaction.
+fn transaction_json(tx: Arc<Transaction>) -> serde_json::Value {
+    let object = TransactionObject::from_transaction(
+        tx.clone(),
+        Some(Height(1_000)),
+        Some(1),
+        &Network::Mainnet,
+        None,
+        None,
+        Some(true),
+        tx.hash(),
+    );
+    serde_json::to_value(object).expect("the transaction object serializes")
+}
+
+/// A v7 transfer lists its value pool deltas, including its stated fee, and has no
+/// coinbase bundle.
+#[test]
+fn v7_transparent_transaction_object() {
+    let _init_guard = zakura_test::init();
+    let tx = v7(
+        vec![Input::PrevOut {
+            outpoint: OutPoint {
+                hash: transaction::Hash([1; 32]),
+                index: 0,
+            },
+            unlock_script: transparent::Script::new(&[0x51]),
+            sequence: u32::MAX,
+        }],
+        vec![output(90_000)],
+        None,
+        V7Fields {
+            value_deltas: ValueDeltas {
+                transparent: amount(10_000),
+                fee: amount(-10_000),
+                ..ValueDeltas::default()
+            },
+            coinbase: None,
+            pq_inputs: Vec::new(),
+            pq_outputs: Vec::new(),
+        },
+    );
+
+    let json = transaction_json(tx);
+    assert_eq!(json["version"], 7);
+    assert_eq!(json["versiongroupid"], "8787a320");
+    assert!(json.get("coinbase").is_none());
+    insta::assert_json_snapshot!("v7_transparent_transaction", json);
+}
+
+/// A v7 coinbase has no coinbase input: its height, issuance, and miner data appear in
+/// its coinbase bundle instead, and its deltas show what it releases.
+#[test]
+fn v7_coinbase_transaction_object() {
+    let _init_guard = zakura_test::init();
+    let poll = MinerPoll::new(
+        vec![
+            MinerSignal {
+                signal_code: 1,
+                level_of_support: 2,
+            },
+            MinerSignal {
+                signal_code: 3,
+                level_of_support: 0,
+            },
+        ],
+        [0xab; 16],
+    )
+    .expect("the signal codes ascend");
+    let coinbase = CoinbaseBundle::new(
+        Height(1_000),
+        625_000_000.try_into().expect("valid"),
+        vec![LockboxDeposit {
+            lockbox_id: LockboxId::DEFERRED_POOL,
+            value: 75_000_000.try_into().expect("valid"),
+        }],
+        "🌸: pool".as_bytes().to_vec(),
+        Some(poll),
+    )
+    .expect("the coinbase fields are in range");
+    let tx = v7(
+        Vec::new(),
+        vec![output(550_004_000)],
+        None,
+        V7Fields {
+            value_deltas: ValueDeltas {
+                transparent: amount(-550_004_000),
+                coinbase: amount(549_994_000),
+                fee: amount(10_000),
+                ..ValueDeltas::default()
+            },
+            coinbase: Some(coinbase),
+            pq_inputs: Vec::new(),
+            pq_outputs: Vec::new(),
+        },
+    );
+
+    let json = transaction_json(tx);
+    assert_eq!(json["vin"], serde_json::json!([]));
+    assert_eq!(json["coinbase"]["blockHeight"], 1_000);
+    insta::assert_json_snapshot!("v7_coinbase_transaction", json);
+}
+
+/// A v7 transaction's shielded bundles appear as in earlier versions, and their
+/// balancing values also appear among its value pool deltas.
+#[test]
+fn v7_shielded_transaction_object() {
+    let _init_guard = zakura_test::init();
+    let action = any::<ironwood::Action>()
+        .new_tree(&mut TestRunner::deterministic())
+        .expect("the action strategy creates a value")
+        .current();
+    let ironwood = ironwood::ShieldedData {
+        flags: ironwood::Flags::ENABLE_SPENDS | ironwood::Flags::ENABLE_OUTPUTS,
+        value_balance: amount(15_000),
+        shared_anchor: tree::Root::default(),
+        proof: Halo2Proof(vec![1; ::orchard::Proof::expected_proof_size(1)]),
+        actions: at_least_one![ironwood::AuthorizedAction {
+            action,
+            spend_auth_sig: [7u8; 64].into(),
+        }],
+        binding_sig: [9u8; 64].into(),
+    };
+    let tx = v7(
+        Vec::new(),
+        Vec::new(),
+        Some(ironwood),
+        V7Fields {
+            value_deltas: ValueDeltas {
+                fee: amount(-15_000),
+                ..ValueDeltas::default()
+            },
+            coinbase: None,
+            pq_inputs: Vec::new(),
+            pq_outputs: Vec::new(),
+        },
+    );
+
+    let mut json = transaction_json(tx);
+    assert_eq!(json["ironwood"]["valueBalanceZat"], 15_000);
+    // The txid and auth digest commit to these bulk bytes.
+    json["hex"] = "[elided]".into();
+    json["ironwood"]["proof"] = "[elided]".into();
+    insta::assert_json_snapshot!("v7_shielded_transaction", json);
+}
+
+fn pq_output(zatoshis: i64, commitment: u8) -> PqOutput {
+    PqOutput {
+        value: zatoshis.try_into().expect("valid amount"),
+        lock: PqLock {
+            parameters: PqParameters::Bonsai,
+            commitment: [commitment; transparent::PQ_COMMITMENT_BYTES],
+        },
+    }
+}
+
+/// A v7 transaction lists its post-quantum (PQ) inputs in `pqvin` and its PQ outputs in
+/// `pqvout`. PQ output `j` has the output index `k + j`, where `k` is the number of
+/// legacy outputs, because that is its outpoint index.
+#[test]
+fn v7_pq_transaction_object() {
+    let _init_guard = zakura_test::init();
+    let tx = v7(
+        vec![Input::PrevOut {
+            outpoint: OutPoint {
+                hash: transaction::Hash([1; 32]),
+                index: 0,
+            },
+            unlock_script: transparent::Script::new(&[0x51]),
+            sequence: u32::MAX,
+        }],
+        vec![output(40_000), output(30_000)],
+        None,
+        V7Fields {
+            value_deltas: ValueDeltas {
+                transparent: amount(10_000),
+                fee: amount(-10_000),
+                ..ValueDeltas::default()
+            },
+            coinbase: None,
+            pq_inputs: vec![PqInput {
+                outpoint: OutPoint {
+                    hash: transaction::Hash([2; 32]),
+                    index: 3,
+                },
+                sequence: 7,
+                unlock_script: transparent::Script::new(&[0x05, 1, 2, 3, 4, 5]),
+            }],
+            pq_outputs: vec![pq_output(20_000, 0xaa), pq_output(10_000, 0xbb)],
+        },
+    );
+
+    let json = transaction_json(tx);
+    assert_eq!(json["vin"].as_array().map(Vec::len), Some(1));
+    assert_eq!(json["vout"].as_array().map(Vec::len), Some(2));
+    assert_eq!(
+        json["pqvin"],
+        serde_json::json!([{
+            "txid": transaction::Hash([2; 32]).encode_hex::<String>(),
+            "vout": 3,
+            "scriptSig": { "hex": "050102030405" },
+            "sequence": 7,
+        }])
+    );
+    assert_eq!(json["pqvout"][0]["n"], 2);
+    assert_eq!(json["pqvout"][1]["n"], 3);
+    assert_eq!(
+        json["pqvout"][0],
+        serde_json::json!({
+            "value": 0.0002,
+            "valueZat": 20_000,
+            "n": 2,
+            "parameterSet": "bonsai",
+            "format": 0,
+            "scheme": 1,
+            "commitment": "aa".repeat(transparent::PQ_COMMITMENT_BYTES),
+        })
+    );
+    insta::assert_json_snapshot!("v7_pq_transaction", json);
+}
+
+/// A transaction without PQ inputs or outputs has no `pqvin` or `pqvout` field, so its
+/// verbose output is unchanged.
+#[test]
+fn transaction_without_pq_omits_pq_fields() {
+    let _init_guard = zakura_test::init();
+    let tx = v7(Vec::new(), vec![output(90_000)], None, V7Fields::default());
+
+    let json = transaction_json(tx);
+    assert!(json.get("pqvin").is_none());
+    assert!(json.get("pqvout").is_none());
+}

@@ -2624,10 +2624,11 @@ fn rendered_nu7_fork_config_loads() {
     );
 }
 
-/// The live `Nu7StagingV3` parameters, with every activation height listed.
+/// The live `Nu7StagingV3` parameters, with every activation height listed, including
+/// the NU8 height that the overlay form inherits from public Testnet.
 const NU7_STAGING_V3_EXPLICIT: &str = r#"
     initial_testnet_peers = []
-    network = { network_name = "Nu7StagingV3", network_magic = [122, 107, 117, 57], checkpoints = true, initial_nsm_value_balance = 55768414957, activation_heights = { BeforeOverwinter = 1, Overwinter = 207500, Sapling = 280000, Blossom = 584000, Heartwood = 903800, Canopy = 1028500, NU5 = 1842420, NU6 = 2976000, "NU6.1" = 3536500, "NU6.2" = 4052000, "NU6.3" = 4134000, NU7 = 4420652 } }
+    network = { network_name = "Nu7StagingV3", network_magic = [122, 107, 117, 57], checkpoints = true, initial_nsm_value_balance = 55768414957, activation_heights = { BeforeOverwinter = 1, Overwinter = 207500, Sapling = 280000, Blossom = 584000, Heartwood = 903800, Canopy = 1028500, NU5 = 1842420, NU6 = 2976000, "NU6.1" = 3536500, "NU6.2" = 4052000, "NU6.3" = 4134000, NU7 = 4420652, NU8 = 4726000 } }
 "#;
 
 /// The same network, with only NU7 overlaid on the public Testnet heights.
@@ -3206,4 +3207,44 @@ fn retired_entry_is_kept_when_the_current_id_is_listed() {
             Some(DEFAULT_MAINNET_ZAKURA_BOOTSTRAP_PEERS[1].to_string())
         ],
     );
+}
+
+/// Post-quantum (PQ) inputs and outputs activate at the NU8 activation height, so the node
+/// refuses a configuration that still sets the removed `pq_activation_height`, on Regtest in
+/// both forms, next to the Regtest `params` table, and on a configured Testnet, with an
+/// error that names the NU8 setting.
+#[test]
+fn removed_pq_activation_height_is_refused() {
+    for source in [
+        "network = { params = { pq_activation_height = 10, \
+         activation_heights = { \"NU8\" = 1 } } }",
+        "network = 'Regtest'\n[testnet_parameters]\npq_activation_height = 10\n\
+         [testnet_parameters.activation_heights]\n\"NU8\" = 1",
+        "network = { pq_activation_height = 10, \
+         params = { activation_heights = { \"NU8\" = 1 } } }",
+        "network = { network_name = 'PqTestnet', pq_activation_height = 10, \
+         activation_heights = { \"NU8\" = 1 } }",
+    ] {
+        let error = toml::from_str::<Config>(source).unwrap_err().to_string();
+        assert!(
+            error.contains("`pq_activation_height` was removed")
+                && error.contains("set `activation_heights.NU8` instead"),
+            "{source}: {error}"
+        );
+    }
+
+    // NU8 is the only activation setting. It survives being written back out and read
+    // again, so a node that rewrites its own configuration stays on the same rules.
+    for source in [
+        "network = { params = { activation_heights = { \"NU8\" = 1 } } }",
+        "network = 'Regtest'\n[testnet_parameters.activation_heights]\n\"NU8\" = 1",
+    ] {
+        let config = toml::from_str::<Config>(source).unwrap();
+        let nu8 = zakura_chain::parameters::NetworkUpgrade::Nu8;
+        assert_eq!(nu8.activation_height(&config.network), Some(Height(1)));
+        let serialized = toml::to_string(&config).unwrap();
+        assert!(!serialized.contains("pq_activation_height"), "{serialized}");
+        let restored: Config = toml::from_str(&serialized).unwrap();
+        assert_eq!(nu8.activation_height(&restored.network), Some(Height(1)));
+    }
 }

@@ -227,13 +227,13 @@ fn nu7_fpf_addresses(
 ///
 /// ZIP 218 moves the third halving, so ZIP 214 Revision 3 moves the end of the
 /// Revision 2 streams there, see [`FundingStreams::with_nu7_adjusted_end_height`].
-/// The other heights listed here are the heights before ZIP 218. From NU7.1, the
-/// FDLDF draft moves the Major Grants share to its lockbox, see
+/// The other heights listed here are the heights before ZIP 218. From NU8, ZIP 1018
+/// moves the Major Grants share to its lockbox, see
 /// [`FundingStreams::with_fdldf_split`].
 ///
 /// [7.10.1]: https://zips.z.cash/protocol/protocol.pdf#zip214fundingstreams
 pub(crate) static FUNDING_STREAMS: LazyLock<Vec<FundingStreams>> = LazyLock::new(|| {
-    let nu7_1_activation = NetworkUpgrade::Nu7_1.activation_height(&Network::Mainnet);
+    let nu8_activation = NetworkUpgrade::Nu8.activation_height(&Network::Mainnet);
     let mut funding_streams = vec![
         FundingStreams {
             height_range: Height(1_046_400)..Height(2_726_400),
@@ -293,7 +293,7 @@ pub(crate) static FUNDING_STREAMS: LazyLock<Vec<FundingStreams>> = LazyLock::new
     let (revision_2, fdldf) = funding_streams
         .pop()
         .expect("the list ends with the Revision 2 streams")
-        .with_fdldf_split(nu7_1_activation);
+        .with_fdldf_split(nu8_activation);
     funding_streams.push(revision_2);
     funding_streams.extend(fdldf);
 

@@ -1826,22 +1826,7 @@ impl Chain {
         addresses: &HashSet<transparent::Address>,
         from: Height,
     ) -> (Amount<NegativeAllowed>, u64) {
-        let (balance, received) = self.address_transfers(addresses, from..).into_iter().fold(
-            (0i128, 0),
-            |(balance, received), (_, transfers)| {
-                (
-                    balance + i128::from(transfers.balance().zatoshis()),
-                    received + transfers.received(),
-                )
-            },
-        );
-
-        // Transfers between queried addresses can temporarily count the same funds
-        // twice. Constrain only the final net change, after those transfers cancel.
-        (
-            Amount::try_from(balance).expect("the net balance change is within the money supply"),
-            received,
-        )
+        sum_balance_changes(self.address_transfers(addresses, from..))
     }
 
     /// Returns the transparent UTXO changes for `addresses` in this non-finalized chain.
@@ -1908,6 +1893,100 @@ impl Chain {
         query_height_range: RangeInclusive<Height>,
     ) -> BTreeMap<TransactionLocation, transaction::Hash> {
         self.address_transfers(addresses, query_height_range)
+            .into_iter()
+            .flat_map(|(height, transfers)| {
+                let block = &self.blocks[&height];
+                transfers.transaction_indexes().map(move |index| {
+                    (
+                        TransactionLocation { height, index },
+                        block.transaction_hashes[index.as_usize()],
+                    )
+                })
+            })
+            .collect()
+    }
+
+    // PQ key index queries
+
+    /// Returns the transfers of the PQ coins locked to `keys` in this chain's blocks within
+    /// `heights`, with the height of each block.
+    fn pq_key_transfers(
+        &self,
+        keys: &HashSet<transparent::PqLock>,
+        heights: impl RangeBounds<Height>,
+    ) -> Vec<(Height, &AddressBlockTransfers)> {
+        let mut found = Vec::new();
+        for (height, transfers) in self.transparent_transfers_by_height.range(heights) {
+            found.extend(
+                keys.iter()
+                    .filter_map(|key| transfers.get_pq(key))
+                    .map(|transfers| (*height, transfers)),
+            );
+        }
+        found
+    }
+
+    /// Returns the PQ UTXO changes for `keys` in this non-finalized chain: the PQ outputs it
+    /// creates, and the locations of the PQ outputs it spends.
+    ///
+    /// # Correctness
+    ///
+    /// Callers should apply these changes to the finalized state UTXOs, under the same
+    /// conditions as [`Self::partial_transparent_utxo_changes`].
+    pub fn partial_pq_utxo_changes(
+        &self,
+        keys: &HashSet<transparent::PqLock>,
+    ) -> (
+        BTreeMap<OutputLocation, transparent::PqOutput>,
+        BTreeSet<OutputLocation>,
+    ) {
+        let transfers = self.pq_key_transfers(keys, ..);
+        let created_utxos = transfers
+            .iter()
+            .flat_map(|(height, transfers)| {
+                transfers
+                    .created_pq(self.blocks[height].block.view())
+                    .map(|(location, output)| (location, *output))
+            })
+            .collect();
+
+        let spent_utxos = transfers
+            .iter()
+            .flat_map(|(_, transfers)| transfers.spent())
+            .copied()
+            .collect();
+
+        (created_utxos, spent_utxos)
+    }
+
+    /// Returns the balance change and the total received funds for `keys` in this chain's
+    /// blocks at or above `from`.
+    ///
+    /// # Correctness
+    ///
+    /// Callers should apply this change to the finalized balance of `keys`, under the same
+    /// conditions as [`Self::partial_transparent_balance_change`].
+    pub fn partial_pq_key_balance_change(
+        &self,
+        keys: &HashSet<transparent::PqLock>,
+        from: Height,
+    ) -> (Amount<NegativeAllowed>, u64) {
+        sum_balance_changes(self.pq_key_transfers(keys, from..))
+    }
+
+    /// Returns the [`transaction::Hash`]es that send to or spend from `keys` in this
+    /// non-finalized chain, within `query_height_range`.
+    ///
+    /// # Correctness
+    ///
+    /// Callers should combine these transactions with the finalized state transactions, under
+    /// the same conditions as [`Self::partial_transparent_tx_ids`].
+    pub fn partial_pq_tx_ids(
+        &self,
+        keys: &HashSet<transparent::PqLock>,
+        query_height_range: RangeInclusive<Height>,
+    ) -> BTreeMap<TransactionLocation, transaction::Hash> {
+        self.pq_key_transfers(keys, query_height_range)
             .into_iter()
             .flat_map(|(height, transfers)| {
                 let block = &self.blocks[&height];
@@ -2062,7 +2141,7 @@ impl Chain {
             .enumerate()
         {
             let (
-                inputs,
+                _transparent_inputs,
                 joinsplit_data,
                 sapling_shielded_data_per_spend_anchor,
                 sapling_shielded_data_shared_anchor,
@@ -2173,8 +2252,8 @@ impl Chain {
                 "transactions must be unique within a single chain"
             );
 
-            // index the utxos this consumed
-            self.update_chain_tip_with(&(inputs, &transaction_hash, height))?;
+            // index the utxos this consumed, legacy and PQ
+            self.update_chain_tip_with(&(transaction, &transaction_hash, height))?;
         }
 
         if !self.skips_transparent_address_index {
@@ -2205,6 +2284,30 @@ impl DerefMut for Chain {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.inner
     }
+}
+
+/// Returns the net balance change and the total received funds of `transfers`.
+///
+/// The received total saturates at `u64::MAX`, as the finalized index does.
+fn sum_balance_changes<'a>(
+    transfers: impl IntoIterator<Item = (Height, &'a AddressBlockTransfers)>,
+) -> (Amount<NegativeAllowed>, u64) {
+    let (balance, received) =
+        transfers
+            .into_iter()
+            .fold((0i128, 0u64), |(balance, received), (_, transfers)| {
+                (
+                    balance + i128::from(transfers.balance().zatoshis()),
+                    received.saturating_add(transfers.received()),
+                )
+            });
+
+    // Transfers between queried addresses or keys can temporarily count the same funds
+    // twice. Constrain only the final net change, after those transfers cancel.
+    (
+        Amount::try_from(balance).expect("the net balance change is within the money supply"),
+        received,
+    )
 }
 
 /// The revert position being performed on a chain.
@@ -2292,7 +2395,7 @@ impl UpdateWith<ContextuallyVerifiedBlock> for Chain {
         // for each transaction in block
         for (transaction, transaction_hash) in block.transactions().zip(transaction_hashes.iter()) {
             let (
-                inputs,
+                _transparent_inputs,
                 joinsplit_data,
                 sapling_shielded_data_per_spend_anchor,
                 sapling_shielded_data_shared_anchor,
@@ -2362,8 +2465,8 @@ impl UpdateWith<ContextuallyVerifiedBlock> for Chain {
             };
 
             if reverts_transparent_indexes {
-                // reset the utxos this consumed
-                self.revert_chain_with(&(inputs, transaction_hash, height), position);
+                // reset the utxos this consumed, legacy and PQ
+                self.revert_chain_with(&(transaction, transaction_hash, height), position);
 
                 // TODO: move this to the history tree UpdateWith.revert...()?
                 // remove `transaction.hash` from `tx_loc_by_hash`
@@ -2416,11 +2519,11 @@ pub(crate) struct ChainSpend {
     spending_transaction: SpendingTransactionId,
 }
 
-// Transparent inputs
+// Spent transparent coins, legacy and PQ
 impl
     UpdateWith<(
-        // The inputs from a transaction in this block
-        &Vec<transparent::Input>,
+        // A transaction in this block, whose spent outpoints these are
+        &transaction::Transaction,
         // The hash of the transaction that the inputs are from
         // (not the transaction the spent output was created by)
         &transaction::Hash,
@@ -2430,8 +2533,8 @@ impl
 {
     fn update_chain_tip_with(
         &mut self,
-        &(spending_inputs, spending_tx_hash, height): &(
-            &Vec<transparent::Input>,
+        &(spending_tx, spending_tx_hash, height): &(
+            &transaction::Transaction,
             &transaction::Hash,
             Height,
         ),
@@ -2439,10 +2542,7 @@ impl
         #[cfg(not(feature = "indexer"))]
         let _ = spending_tx_hash;
 
-        for spent_outpoint in spending_inputs
-            .iter()
-            .filter_map(transparent::Input::outpoint)
-        {
+        for spent_outpoint in spending_tx.spent_outpoints() {
             let spend = ChainSpend {
                 height,
                 #[cfg(feature = "indexer")]
@@ -2470,17 +2570,14 @@ impl
 
     fn revert_chain_with(
         &mut self,
-        &(spending_inputs, _spending_tx_hash, _height): &(
-            &Vec<transparent::Input>,
+        &(spending_tx, _spending_tx_hash, _height): &(
+            &transaction::Transaction,
             &transaction::Hash,
             Height,
         ),
         _position: RevertPosition,
     ) {
-        for spent_outpoint in spending_inputs
-            .iter()
-            .filter_map(transparent::Input::outpoint)
-        {
+        for spent_outpoint in spending_tx.spent_outpoints() {
             // Revert the spent outpoint in the chain
             let was_spent_outpoint_removed = self.spent_utxos.remove(&spent_outpoint).is_some();
             assert!(

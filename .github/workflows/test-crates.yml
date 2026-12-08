@@ -105,7 +105,7 @@ jobs:
           RUSTFLAGS: -D warnings
 
       - name: Check publishable crate packaging
-        run: ./scripts/check-crate-packaging.sh
+        run: ./scripts/check-crate-packaging.sh --exclude-lockfile
 
   test-crate-build-success:
     name: test crate build success

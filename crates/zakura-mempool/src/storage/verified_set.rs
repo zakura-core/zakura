@@ -1205,7 +1205,7 @@ mod tests {
 
     /// The node's default limit on one transaction's size, which bounds the
     /// cost of a newcomer and so how many victims it can need.
-    const MAX_TRANSACTION_BYTES: u64 = 250_000;
+    const MAX_TRANSACTION_BYTES: u64 = 320_000;
 
     #[test]
     fn selection_rescores_only_changed_groups() {

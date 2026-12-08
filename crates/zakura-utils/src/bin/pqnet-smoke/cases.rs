@@ -39,7 +39,7 @@ const OUTSIDER_SEED_OFFSET: u64 = 1_000_000;
 /// A pushed signature: its 7,813 bytes with the hash type byte, and a 3-byte prefix.
 const SIGNATURE_PUSH_BYTES: usize = MAX_ARGUMENT_BYTES + 3;
 /// The default `mempool.max_transaction_bytes`.
-const MEMPOOL_MAX_TRANSACTION_BYTES: usize = 250_000;
+const MEMPOOL_MAX_TRANSACTION_BYTES: usize = 320_000;
 
 /// The script a case's PQ coins commit to.
 #[derive(Clone, Copy)]
@@ -225,6 +225,14 @@ const CASES: &[Case] = &[
         Lock::Multi { k: 20, n: 20 },
         Spend::Signed { signers: &SLOTS_20 },
     ),
+    Case {
+        coins: 2,
+        ..case(
+            "multi-20of20-two-inputs",
+            Lock::Multi { k: 20, n: 20 },
+            Spend::Signed { signers: &SLOTS_20 },
+        )
+    },
     case(
         "multi-21of21-too-many-checks",
         Lock::Multi { k: 21, n: 21 },
@@ -249,14 +257,14 @@ const CASES: &[Case] = &[
     ),
     Case {
         name: "tx-mempool-max",
-        lock: Lock::Padded { drops: 15 },
+        lock: Lock::Padded { drops: 20 },
         coins: 2,
         value: 1_000_000,
         spend: Spend::TransactionBytes(MEMPOOL_MAX_TRANSACTION_BYTES),
     },
     Case {
         name: "tx-mempool-over",
-        lock: Lock::Padded { drops: 15 },
+        lock: Lock::Padded { drops: 20 },
         coins: 2,
         value: 1_000_000,
         spend: Spend::TransactionBytes(MEMPOOL_MAX_TRANSACTION_BYTES + 1),
@@ -552,8 +560,8 @@ impl Builder<'_> {
         let Lock::Padded { drops } = case.lock else {
             return Err(eyre!("{} needs a padded lock", case.name));
         };
-        let first = filler_sizes(drops, self.body.len(), 125_000)?;
-        let mut second_bytes = 124_000;
+        let first = filler_sizes(drops, self.body.len(), size / 2)?;
+        let mut second_bytes = size / 2;
         for _ in 0..2 {
             let second = filler_sizes(drops, self.body.len(), second_bytes)?;
             let tx = self.finish(self.body, 0, &no_edit, &|index, d| {

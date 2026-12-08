@@ -1502,6 +1502,9 @@ where
                 expected_hash,
                 ZAKURA_BLOCK_SYNC_DRIVER_TIMEOUT,
             );
+            if matches!(class, BlockApplyClass::Full) {
+                return block_commit_outcome(owner, source, Some(height), expected_hash, commit.await);
+            }
             let remaining =
                 ZAKURA_BLOCK_SYNC_COMMIT_DEADLINE.saturating_sub(ZAKURA_BLOCK_SYNC_DRIVER_TIMEOUT);
             match tokio::time::timeout(remaining, commit).await {
@@ -2115,6 +2118,32 @@ mod tests {
             verifier,
             block.into(),
             BlockApplyClass::Checkpoint,
+            &ZakuraTrace::noop(),
+            test_owner(),
+            test_source(),
+            1,
+            block::Height(1),
+            hash,
+        )
+        .await;
+
+        assert_eq!(outcome.result(), BlockApplyResult::Committed);
+    }
+
+    /// Semantic verification can finish after the checkpoint deadline.
+    #[tokio::test(start_paused = true)]
+    async fn semantic_commit_survives_the_checkpoint_deadline() {
+        let block = mainnet_block(&BLOCK_MAINNET_1_BYTES);
+        let hash = block.hash();
+        let verifier = service_fn(move |_request: zakura_consensus::Request| async move {
+            tokio::time::sleep(ZAKURA_BLOCK_SYNC_COMMIT_DEADLINE + Duration::from_secs(1)).await;
+            Ok::<_, zakura_consensus::BoxError>(hash)
+        });
+
+        let outcome = commit_block_sync_body_with_stall_trace(
+            verifier,
+            block.into(),
+            BlockApplyClass::Full,
             &ZakuraTrace::noop(),
             test_owner(),
             test_source(),

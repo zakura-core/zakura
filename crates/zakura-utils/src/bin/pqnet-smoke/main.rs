@@ -158,6 +158,9 @@ struct Args {
     /// Cases build for Regtest by default.
     #[arg(long, requires = "case")]
     testnet: bool,
+    /// With `--case`, the lock height of a case that takes one, such as `locktime-at-height`.
+    #[arg(long, requires = "case")]
+    lock_height: Option<u32>,
 }
 
 #[tokio::main]
@@ -179,7 +182,14 @@ async fn main() -> Result<()> {
         Some(name) if args.address_only => return cases::address(name, args.seed, case_network),
         Some(name) => {
             let miner = Address::from_script_hash(case_network, OP_TRUE_SCRIPT_HASH);
-            return cases::build(name, args.seed, &args.coins, &miner, case_network);
+            return cases::build(
+                name,
+                args.seed,
+                &args.coins,
+                &miner,
+                case_network,
+                args.lock_height,
+            );
         }
         None => {}
     }

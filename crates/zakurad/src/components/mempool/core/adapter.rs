@@ -458,16 +458,11 @@ async fn answer(
                 return Ok(Response::TransparentOutput(Some(CreatedOrSpent::Spent)));
             }
             Response::TransparentOutput(snapshot.transaction(&outpoint.hash).and_then(|tx| {
-                let transaction = tx.transaction.transaction();
-                let index = usize::try_from(outpoint.index).ok()?;
-                transaction
-                    .outputs()
-                    .get(index)
-                    .map(|output| CreatedOrSpent::Created {
-                        output: output.clone(),
-                        tx_version: transaction.version(),
-                        last_seen_hash: snapshot.tip.hash,
-                    })
+                CreatedOrSpent::created_from_transaction(
+                    tx.transaction.transaction(),
+                    outpoint.index,
+                    snapshot.tip.hash,
+                )
             }))
         }
     })

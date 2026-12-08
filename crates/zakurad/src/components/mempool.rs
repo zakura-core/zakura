@@ -1540,32 +1540,17 @@ impl Service<Request> for Mempool {
                         .boxed();
                     }
 
-                    if let Some((tx_version, output)) = storage
-                        .transactions()
-                        .get(&outpoint.hash)
-                        .map(|tx| tx.transaction.transaction().clone())
-                        .and_then(|tx| {
-                            tx.outputs()
-                                .get(outpoint.index as usize)
-                                .map(|output| (tx.version(), output.clone()))
-                        })
-                    {
-                        trace!(?req, "answered mempool request");
-
-                        let last_seen_hash = *last_seen_tip_hash;
-                        return async move {
-                            Ok(Response::TransparentOutput(Some(CreatedOrSpent::Created {
-                                output,
-                                tx_version,
-                                last_seen_hash,
-                            })))
-                        }
-                        .boxed();
-                    }
+                    let created = storage.transactions().get(&outpoint.hash).and_then(|tx| {
+                        CreatedOrSpent::created_from_transaction(
+                            tx.transaction.transaction(),
+                            outpoint.index,
+                            *last_seen_tip_hash,
+                        )
+                    });
 
                     trace!(?req, "answered mempool request");
 
-                    async move { Ok(Response::TransparentOutput(None)) }.boxed()
+                    async move { Ok(Response::TransparentOutput(created)) }.boxed()
                 }
             },
             ActiveState::Disabled => {

@@ -6350,9 +6350,15 @@ async fn rpc_gettxout() {
                 crate::methods::types::zec::Zec::from(tx.outputs()[0].value()).lossy_zec()
             );
             assert_eq!(
-                output_object.script_pub_key().hex().as_raw_bytes(),
+                output_object
+                    .script_pub_key()
+                    .as_ref()
+                    .expect("legacy output must include scriptPubKey")
+                    .hex()
+                    .as_raw_bytes(),
                 tx.outputs()[0].lock_script.as_raw_bytes()
             );
+            assert!(output_object.pq().is_none());
             let depth_response = read_state
                 .oneshot(zakura_state::ReadRequest::Depth(_block.hash()))
                 .await
@@ -6377,6 +6383,423 @@ async fn rpc_gettxout() {
     // The queue task should continue without errors or panics
     let rpc_tx_queue_task_result = rpc_tx_queue.now_or_never();
     assert!(rpc_tx_queue_task_result.is_none());
+}
+
+/// `gettxout` returns an object with `pq` (and no `scriptPubKey`) for unspent post-quantum (PQ)
+/// coins across the legacy/PQ index boundary, returns `null` for spent or out-of-range outputs,
+/// and applies mempool spends and creations consistently with legacy outputs.
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_gettxout_pq_outputs() {
+    use zakura_chain::{
+        parameters::NetworkUpgrade,
+        transaction::{
+            v7::{CoinbaseBundle, V7Fields},
+            LockTime,
+        },
+        transparent::{OutPoint, Output, PqLock, PqOutput, PqParameters},
+    };
+    use zakura_node_services::mempool::{self, CreatedOrSpent};
+    use zakura_state::MinedTx;
+
+    let _init_guard = zakura_test::init();
+
+    let mut mempool: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let state: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let mut read_state: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    let (rpc, _rpc_tx_queue) = mock_rpc(
+        Mainnet,
+        Buffer::new(mempool.clone(), 1),
+        Buffer::new(state, 1),
+        Buffer::new(read_state.clone(), 1),
+        NoChainTip,
+        rx,
+    );
+
+    let tip_hash = Hash([0x42; 32]);
+    let tip = (Height(500), tip_hash);
+    let block_time = chrono::DateTime::from_timestamp(1_700_000_000, 0).expect("valid timestamp");
+
+    let pq_out = |zatoshis: i64, commitment: u8| PqOutput {
+        value: Amount::try_from(zatoshis).expect("valid amount"),
+        lock: PqLock {
+            parameters: PqParameters::Bonsai,
+            commitment: [commitment; transparent::PQ_COMMITMENT_BYTES],
+        },
+    };
+    let legacy_out = |zatoshis: i64| Output {
+        value: Amount::try_from(zatoshis).expect("valid amount"),
+        lock_script: transparent::Script::new(&[0x51]),
+    };
+
+    // Mixed v7 transaction: n = 2 legacy outputs (indices 0, 1) and m = 2 PQ outputs (indices 2, 3).
+    let pq_0 = pq_out(20_000, 0xaa);
+    let pq_1 = pq_out(30_000, 0xbb);
+    let mixed_tx = Arc::new(Transaction::V7 {
+        network_upgrade: NetworkUpgrade::Nu8,
+        lock_time: LockTime::unlocked(),
+        expiry_height: Height(1_000),
+        inputs: Vec::new(),
+        outputs: vec![legacy_out(10_000), legacy_out(15_000)],
+        sapling_shielded_data: None,
+        orchard_shielded_data: None,
+        ironwood_shielded_data: None,
+        v7_fields: Box::new(V7Fields {
+            pq_outputs: vec![pq_0, pq_1],
+            ..V7Fields::default()
+        }),
+    });
+    let mixed_txid = mixed_tx.hash();
+    let mixed_hex = mixed_txid.encode_hex::<String>();
+    let mined_mixed = MinedTx::new(mixed_tx.clone().into(), Height(495), 6, block_time);
+
+    // 1. Index n - 1 (1): legacy output returns scriptPubKey and omits pq.
+    let call = {
+        let rpc = rpc.clone();
+        let hex = mixed_hex.clone();
+        tokio::spawn(async move { rpc.get_tx_out(hex, 1, Some(false)).await })
+    };
+    read_state
+        .expect_request(ReadRequest::Tip)
+        .await
+        .respond(ReadResponse::Tip(Some(tip)));
+    read_state
+        .expect_request(ReadRequest::Transaction(mixed_txid))
+        .await
+        .respond(ReadResponse::Transaction(Some(mined_mixed.clone())));
+    read_state
+        .expect_request(ReadRequest::IsTransparentOutputSpent(OutPoint {
+            hash: mixed_txid,
+            index: 1,
+        }))
+        .await
+        .respond(ReadResponse::IsTransparentOutputSpent(false));
+    let legacy_resp = call.await.unwrap().expect("legacy gettxout should succeed");
+    let legacy_json = serde_json::to_value(&legacy_resp).unwrap();
+    assert!(legacy_json.get("scriptPubKey").is_some());
+    assert!(legacy_json.get("pq").is_none());
+    assert_eq!(legacy_json["value"], 0.00015);
+    assert_eq!(legacy_json["confirmations"], 6);
+    assert_eq!(legacy_json["version"], 7);
+    assert_eq!(legacy_json["coinbase"], false);
+    assert_eq!(
+        serde_json::from_value::<GetTxOutResponse>(legacy_json).unwrap(),
+        legacy_resp
+    );
+
+    // 2. Index n (2) and index n + m - 1 (3): unspent PQ outputs return pq and omit scriptPubKey.
+    for (index, expected_value, commitment_byte) in [(2u32, 0.0002, 0xaa), (3u32, 0.0003, 0xbb)] {
+        let call = {
+            let rpc = rpc.clone();
+            let hex = mixed_hex.clone();
+            tokio::spawn(async move { rpc.get_tx_out(hex, index, Some(false)).await })
+        };
+        read_state
+            .expect_request(ReadRequest::Tip)
+            .await
+            .respond(ReadResponse::Tip(Some(tip)));
+        read_state
+            .expect_request(ReadRequest::Transaction(mixed_txid))
+            .await
+            .respond(ReadResponse::Transaction(Some(mined_mixed.clone())));
+        read_state
+            .expect_request(ReadRequest::IsTransparentOutputSpent(OutPoint {
+                hash: mixed_txid,
+                index,
+            }))
+            .await
+            .respond(ReadResponse::IsTransparentOutputSpent(false));
+
+        let resp = call.await.unwrap().expect("PQ gettxout should succeed");
+        let json = serde_json::to_value(&resp).unwrap();
+        assert!(json.get("scriptPubKey").is_none());
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "bestblock": tip_hash.to_string(),
+                "confirmations": 6,
+                "value": expected_value,
+                "pq": {
+                    "parameterSet": "bonsai",
+                    "format": 0,
+                    "scheme": 1,
+                    "commitment": format!("{commitment_byte:02x}").repeat(transparent::PQ_COMMITMENT_BYTES),
+                },
+                "version": 7,
+                "coinbase": false,
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<GetTxOutResponse>(json).unwrap(),
+            resp
+        );
+    }
+
+    // 3. Index n + m (4): out-of-range returns null without querying spent state.
+    let call = {
+        let rpc = rpc.clone();
+        let hex = mixed_hex.clone();
+        tokio::spawn(async move { rpc.get_tx_out(hex, 4, Some(false)).await })
+    };
+    read_state
+        .expect_request(ReadRequest::Tip)
+        .await
+        .respond(ReadResponse::Tip(Some(tip)));
+    read_state
+        .expect_request(ReadRequest::Transaction(mixed_txid))
+        .await
+        .respond(ReadResponse::Transaction(Some(mined_mixed.clone())));
+    let oob_resp = call
+        .await
+        .unwrap()
+        .expect("out-of-range gettxout should succeed");
+    assert_eq!(
+        serde_json::to_value(&oob_resp).unwrap(),
+        serde_json::Value::Null
+    );
+
+    // 4. Spent PQ coin in state returns null.
+    let call = {
+        let rpc = rpc.clone();
+        let hex = mixed_hex.clone();
+        tokio::spawn(async move { rpc.get_tx_out(hex, 2, Some(false)).await })
+    };
+    read_state
+        .expect_request(ReadRequest::Tip)
+        .await
+        .respond(ReadResponse::Tip(Some(tip)));
+    read_state
+        .expect_request(ReadRequest::Transaction(mixed_txid))
+        .await
+        .respond(ReadResponse::Transaction(Some(mined_mixed.clone())));
+    read_state
+        .expect_request(ReadRequest::IsTransparentOutputSpent(OutPoint {
+            hash: mixed_txid,
+            index: 2,
+        }))
+        .await
+        .respond(ReadResponse::IsTransparentOutputSpent(true));
+    let spent_resp = call
+        .await
+        .unwrap()
+        .expect("spent PQ gettxout should succeed");
+    assert_eq!(
+        serde_json::to_value(&spent_resp).unwrap(),
+        serde_json::Value::Null
+    );
+
+    // 5. PQ coin spent in mempool: null when include_mempool is true/default, object when false.
+    for include_mempool in [None, Some(true)] {
+        let call = {
+            let rpc = rpc.clone();
+            let hex = mixed_hex.clone();
+            tokio::spawn(async move { rpc.get_tx_out(hex, 2, include_mempool).await })
+        };
+        mempool
+            .expect_request(mempool::Request::UnspentOutput(OutPoint {
+                hash: mixed_txid,
+                index: 2,
+            }))
+            .await
+            .respond(mempool::Response::TransparentOutput(Some(
+                CreatedOrSpent::Spent,
+            )));
+        let resp = call
+            .await
+            .unwrap()
+            .expect("mempool-spent gettxout should succeed");
+        assert_eq!(
+            serde_json::to_value(&resp).unwrap(),
+            serde_json::Value::Null
+        );
+    }
+
+    // With include_mempool = false, mempool is bypassed and the mined unspent PQ coin is returned.
+    let call = {
+        let rpc = rpc.clone();
+        let hex = mixed_hex.clone();
+        tokio::spawn(async move { rpc.get_tx_out(hex, 2, Some(false)).await })
+    };
+    read_state
+        .expect_request(ReadRequest::Tip)
+        .await
+        .respond(ReadResponse::Tip(Some(tip)));
+    read_state
+        .expect_request(ReadRequest::Transaction(mixed_txid))
+        .await
+        .respond(ReadResponse::Transaction(Some(mined_mixed)));
+    read_state
+        .expect_request(ReadRequest::IsTransparentOutputSpent(OutPoint {
+            hash: mixed_txid,
+            index: 2,
+        }))
+        .await
+        .respond(ReadResponse::IsTransparentOutputSpent(false));
+    let unspent_when_mempool_excluded = call.await.unwrap().expect("state fallback should succeed");
+    let obj = unspent_when_mempool_excluded
+        .0
+        .expect("unspent mined PQ coin must be returned when include_mempool is false");
+    assert!(obj.script_pub_key().is_none());
+    assert_eq!(
+        obj.pq().as_ref().unwrap().commitment(),
+        pq_0.lock.commitment
+    );
+
+    // 6. Unmined PQ output created in mempool: returned with confirmations = 0 when include_mempool is true,
+    //    and null when include_mempool is false.
+    let unmined_outpoint = OutPoint {
+        hash: transaction::Hash([0x99; 32]),
+        index: 0,
+    };
+    let unmined_hex = unmined_outpoint.hash.encode_hex::<String>();
+    let mempool_pq = pq_out(50_000, 0xcc);
+    let call = {
+        let rpc = rpc.clone();
+        let hex = unmined_hex.clone();
+        tokio::spawn(async move { rpc.get_tx_out(hex, 0, Some(true)).await })
+    };
+    mempool
+        .expect_request(mempool::Request::UnspentOutput(unmined_outpoint))
+        .await
+        .respond(mempool::Response::TransparentOutput(Some(
+            CreatedOrSpent::CreatedPq {
+                output: mempool_pq,
+                tx_version: 7,
+                last_seen_hash: tip_hash,
+            },
+        )));
+    let mempool_resp = call
+        .await
+        .unwrap()
+        .expect("mempool PQ gettxout should succeed");
+    let mempool_json = serde_json::to_value(&mempool_resp).unwrap();
+    assert!(mempool_json.get("scriptPubKey").is_none());
+    assert_eq!(
+        mempool_json,
+        serde_json::json!({
+            "bestblock": tip_hash.to_string(),
+            "confirmations": 0,
+            "value": 0.0005,
+            "pq": {
+                "parameterSet": "bonsai",
+                "format": 0,
+                "scheme": 1,
+                "commitment": "cc".repeat(transparent::PQ_COMMITMENT_BYTES),
+            },
+            "version": 7,
+            "coinbase": false,
+        })
+    );
+
+    let call = {
+        let rpc = rpc.clone();
+        let hex = unmined_hex;
+        tokio::spawn(async move { rpc.get_tx_out(hex, 0, Some(false)).await })
+    };
+    read_state
+        .expect_request(ReadRequest::Tip)
+        .await
+        .respond(ReadResponse::Tip(Some(tip)));
+    read_state
+        .expect_request(ReadRequest::Transaction(unmined_outpoint.hash))
+        .await
+        .respond(ReadResponse::Transaction(None));
+    let excluded_resp = call
+        .await
+        .unwrap()
+        .expect("mempool-excluded gettxout should succeed");
+    assert_eq!(
+        serde_json::to_value(&excluded_resp).unwrap(),
+        serde_json::Value::Null
+    );
+
+    // 7. PQ-only v7 coinbase transaction: index 0 has coinbase = true and pq, index 1 is null.
+    let coinbase_pq = pq_out(100_000, 0xdd);
+    let coinbase_tx = Arc::new(Transaction::V7 {
+        network_upgrade: NetworkUpgrade::Nu8,
+        lock_time: LockTime::unlocked(),
+        expiry_height: Height(0),
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        sapling_shielded_data: None,
+        orchard_shielded_data: None,
+        ironwood_shielded_data: None,
+        v7_fields: Box::new(V7Fields {
+            coinbase: Some(
+                CoinbaseBundle::new(
+                    Height(500),
+                    Amount::try_from(100_000).expect("valid amount"),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                )
+                .expect("valid coinbase"),
+            ),
+            pq_outputs: vec![coinbase_pq],
+            ..V7Fields::default()
+        }),
+    });
+    let cb_txid = coinbase_tx.hash();
+    let cb_hex = cb_txid.encode_hex::<String>();
+    let mined_cb = MinedTx::new(coinbase_tx.into(), Height(500), 1, block_time);
+
+    let call = {
+        let rpc = rpc.clone();
+        let hex = cb_hex.clone();
+        tokio::spawn(async move { rpc.get_tx_out(hex, 0, Some(false)).await })
+    };
+    read_state
+        .expect_request(ReadRequest::Tip)
+        .await
+        .respond(ReadResponse::Tip(Some(tip)));
+    read_state
+        .expect_request(ReadRequest::Transaction(cb_txid))
+        .await
+        .respond(ReadResponse::Transaction(Some(mined_cb.clone())));
+    read_state
+        .expect_request(ReadRequest::IsTransparentOutputSpent(OutPoint {
+            hash: cb_txid,
+            index: 0,
+        }))
+        .await
+        .respond(ReadResponse::IsTransparentOutputSpent(false));
+    let cb_resp = call
+        .await
+        .unwrap()
+        .expect("coinbase PQ gettxout should succeed");
+    let cb_json = serde_json::to_value(&cb_resp).unwrap();
+    assert!(cb_json.get("scriptPubKey").is_none());
+    assert_eq!(cb_json["coinbase"], true);
+    assert_eq!(cb_json["confirmations"], 1);
+    assert_eq!(
+        cb_json["pq"]["commitment"],
+        "dd".repeat(transparent::PQ_COMMITMENT_BYTES)
+    );
+
+    let call = {
+        let rpc = rpc.clone();
+        tokio::spawn(async move { rpc.get_tx_out(cb_hex, 1, Some(false)).await })
+    };
+    read_state
+        .expect_request(ReadRequest::Tip)
+        .await
+        .respond(ReadResponse::Tip(Some(tip)));
+    read_state
+        .expect_request(ReadRequest::Transaction(cb_txid))
+        .await
+        .respond(ReadResponse::Transaction(Some(mined_cb)));
+    let cb_oob = call
+        .await
+        .unwrap()
+        .expect("coinbase oob gettxout should succeed");
+    assert_eq!(
+        serde_json::to_value(&cb_oob).unwrap(),
+        serde_json::Value::Null
+    );
+
+    mempool.expect_no_requests().await;
+    read_state.expect_no_requests().await;
 }
 
 /// `getchaintips` maps every state-level tip to zcashd's JSON shape: the `height`,

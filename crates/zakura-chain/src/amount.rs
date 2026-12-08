@@ -715,7 +715,7 @@ impl ZcashDeserialize for Amount<NonNegative> {
 }
 
 /// Represents the changes a coinbase transaction makes to the lockbox pools: the deferred
-/// pool and, from NU7.1, the FDLDF lockbox pool.
+/// pool and, from NU8, the FDLDF lockbox pool.
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct DeferredPoolBalanceChange {
     deferred: Amount,

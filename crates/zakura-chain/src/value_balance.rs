@@ -27,7 +27,7 @@ pub struct ValueBalance<C> {
     orchard: Amount<C>,
     deferred: Amount<C>,
     ironwood: Amount<C>,
-    /// The Future Dev and Legal Defense Fund (FDLDF) lockbox, funded from NU7.1.
+    /// The Future Dev and Legal Defense Fund (FDLDF) lockbox, funded from NU8.
     fdldf: Amount<C>,
     /// Historical unclaimed issuance plus scheduled issuance minus issued value since NU7.
     /// This accounting counter funds reissuance but holds no spendable value.

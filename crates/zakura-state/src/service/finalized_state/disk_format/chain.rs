@@ -205,7 +205,7 @@ impl IntoDisk for BlockInfo {
 impl FromDisk for BlockInfo {
     fn from_bytes(bytes: impl AsRef<[u8]>) -> Self {
         // We have four different DB formats: NU6_1 (Lockbox), Ironwood, the ZIP 234
-        // NSM value balance, and the NU7.1 FDLDF lockbox.
+        // NSM value balance, and the NU8 FDLDF lockbox.
         const NU6_1_VALUE_BALANCE_LEN: usize = 40;
         const IRONWOOD_VALUE_BALANCE_LEN: usize = 48;
         const NU7_VALUE_BALANCE_LEN: usize = 56;

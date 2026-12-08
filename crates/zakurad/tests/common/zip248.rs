@@ -56,6 +56,7 @@ use super::{
     regtest::MiningRpcMethods,
 };
 
+pub(crate) mod threshold;
 mod wallet;
 
 use wallet::{

@@ -194,7 +194,7 @@ pub fn mempool_eviction_benchmarks(mut run: impl FnMut(&str, &mut dyn FnMut() ->
             for (name, tx, accepted) in [
                 ("reject", &rejected, false),
                 ("one", &small, true),
-                ("250kb", &large, true),
+                ("default-limit", &large, true),
             ] {
                 assert_eq!(
                     fixture
@@ -230,7 +230,7 @@ pub fn mempool_eviction_benchmarks(mut run: impl FnMut(&str, &mut dyn FnMut() ->
                 run(&id("admission"), &mut || fixture.admit(tx, &[], accepted));
             }
             fixture.storage.tx_cost_limit += large.cost();
-            for (name, tx) in [("one", &small), ("250kb", &large)] {
+            for (name, tx) in [("one", &small), ("default-limit", &large)] {
                 let id = format!(
                     "mempool_eviction/{}/admission_with_room/{name}/{count}",
                     shape.name()

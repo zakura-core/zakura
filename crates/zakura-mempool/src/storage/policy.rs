@@ -95,8 +95,9 @@ mod pq_tests {
     }
 
     #[test]
-    fn the_standard_size_fits_twenty_signatures_and_the_largest_body() {
-        assert_eq!(MAX_STANDARD_PQ_SCRIPTSIG_SIZE, 166_323);
+    fn relay_and_consensus_have_distinct_pq_input_size_limits() {
+        assert_eq!(MAX_STANDARD_PQ_SCRIPTSIG_SIZE, 166_912);
+        assert_eq!(zcash_script::pq::MAX_INPUT_SCRIPT_BYTES, 170 * 1024);
     }
 
     #[test]

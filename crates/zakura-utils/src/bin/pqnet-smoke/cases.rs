@@ -39,7 +39,7 @@ const OUTSIDER_SEED_OFFSET: u64 = 1_000_000;
 /// A pushed signature: its 7,813 bytes with the hash type byte, and a 3-byte prefix.
 const SIGNATURE_PUSH_BYTES: usize = MAX_ARGUMENT_BYTES + 3;
 /// The default `mempool.max_transaction_bytes`.
-const MEMPOOL_MAX_TRANSACTION_BYTES: usize = 500_000;
+const MEMPOOL_MAX_TRANSACTION_BYTES: usize = 400_000;
 
 /// The script a case's PQ coins commit to.
 #[derive(Clone, Copy)]
@@ -552,8 +552,9 @@ impl Builder<'_> {
         let Lock::Padded { drops } = case.lock else {
             return Err(eyre!("{} needs a padded lock", case.name));
         };
-        let first = filler_sizes(drops, self.body.len(), 125_000)?;
-        let mut last_bytes = 124_000;
+        let per_input = size / self.coins.len();
+        let first = filler_sizes(drops, self.body.len(), per_input)?;
+        let mut last_bytes = per_input;
         for _ in 0..2 {
             let last = filler_sizes(drops, self.body.len(), last_bytes)?;
             let tx = self.finish(self.body, 0, &no_edit, &|index, d| {

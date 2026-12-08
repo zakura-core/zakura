@@ -24,9 +24,11 @@ use super::{
     Transaction, ValueDeltas, ZakuradTestDirExt, SIGHASH_ALL, TEST_TIMEOUT,
 };
 
-const COIN_VALUE: u64 = 1_000_000;
+const COIN_VALUE: u64 = 2_000_000;
 const SPEND_FEE: u64 = 1_400_000;
-const DEFAULT_LIMIT: usize = 500_000;
+const DEFAULT_LIMIT: usize = 400_000;
+// Three inputs share about 375 KB of padding, with each push below the argument limit.
+const PADDING_ITEMS: usize = 18;
 const OLD_LIMIT: usize = 250_000;
 
 /// Pushes a key, signature, empty slot, byte string, or script with its shortest length prefix.
@@ -70,7 +72,7 @@ impl Group {
             .map(|&(required, total)| {
                 let mut body = Vec::new();
                 if self.pad_to_limit {
-                    body.extend([0x75, 0x75]); // OP_DROP twice for the two size-adjusting arguments.
+                    body.extend([0x75; PADDING_ITEMS]); // OP_DROP for each size-adjusting argument.
                 }
                 for (i, key) in pubkeys[..total].iter().enumerate() {
                     push(&mut body, key);
@@ -186,11 +188,11 @@ impl Payment {
         })
     }
 
-    /// Distributes padding evenly across the six pushes in the three-input boundary case.
+    /// Distributes padding evenly across the pushes in the boundary case.
     /// Their three-byte length prefixes are unchanged at both tested sizes.
     fn encode(&self, slots: &[Vec<Vec<u8>>], extra: usize) -> Transaction {
         let mut tx = self.unsigned.clone();
-        let count = self.bodies.len() * 2;
+        let count = self.bodies.len() * PADDING_ITEMS;
         for (i, ((input, args), body)) in fields(&mut tx)
             .pq_inputs
             .iter_mut()
@@ -203,8 +205,9 @@ impl Payment {
                 push(&mut script, sig);
             }
             if self.padded {
-                for j in 0..2 {
-                    let n = 300 + extra / count + usize::from(i * 2 + j < extra % count);
+                for j in 0..PADDING_ITEMS {
+                    let n =
+                        300 + extra / count + usize::from(i * PADDING_ITEMS + j < extra % count);
                     assert!(n <= zcash_script::pq::MAX_ARGUMENT_BYTES);
                     push(&mut script, &vec![0x42; n]);
                 }
@@ -225,7 +228,7 @@ impl Payment {
         };
         let bytes = tx.zcash_serialize_to_vec()?;
         assert!(
-            (OLD_LIMIT + 1..=DEFAULT_LIMIT).contains(&bytes.len()),
+            bytes.len() <= DEFAULT_LIMIT,
             "signed spend is {} bytes",
             bytes.len()
         );
@@ -291,16 +294,16 @@ async fn run() -> Result<()> {
             pad_to_limit: false,
         },
         Group {
-            thresholds: vec![(20, 20); 3],
-            pad_to_limit: true,
+            thresholds: vec![(20, 20)],
+            pad_to_limit: false,
         },
         Group {
             thresholds: vec![(1, 1); 50],
             pad_to_limit: false,
         },
         Group {
-            thresholds: vec![(2, 3), (8, 12), (20, 20), (20, 20)],
-            pad_to_limit: false,
+            thresholds: vec![(1, 1); 3],
+            pad_to_limit: true,
         },
     ];
     let producer_id = NodeSecretKey::from_bytes(&[1; 32]);
@@ -325,10 +328,21 @@ async fn run() -> Result<()> {
     node.mine_with(&net, &[&funding]).await?;
     let mut payments = Vec::new();
     let mut first = 0;
-    for (group, bodies) in groups.iter().zip(bodies) {
+    for ((group, bodies), expected_bytes) in
+        groups
+            .iter()
+            .zip(bodies)
+            .zip([395_401, 157_304, 395_293, DEFAULT_LIMIT])
+    {
         let payment = Payment::sign(&key, &keys, group, bodies, &funding, first)?;
         first += payment.bodies.len();
         let valid = payment.valid()?;
+        assert_eq!(
+            valid.zcash_serialized_size(),
+            expected_bytes,
+            "signed size for {:?}",
+            group.thresholds
+        );
         payments.push((payment, valid));
     }
     let (five, valid) = &payments[0];
@@ -376,7 +390,7 @@ async fn run() -> Result<()> {
             assert_eq!(over.zcash_serialized_size(), DEFAULT_LIMIT + 1);
             let reason = peer.send_rejected(&over).await?;
             assert!(
-                reason.contains("500001 bytes") && reason.contains("500000 bytes"),
+                reason.contains("400001 bytes") && reason.contains("400000 bytes"),
                 "{reason}"
             );
         }

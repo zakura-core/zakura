@@ -23,6 +23,8 @@ pub struct Config {
 
     /// Maximum serialized size of an individual transaction accepted into the mempool.
     ///
+    /// At most 250,000 bytes may be outside PQ transparent unlocking-script payloads.
+    /// The default total of 400,000 bytes gives larger PQ payments room for their signatures.
     /// Transactions exactly at this limit are accepted. Larger transactions are rejected before
     /// semantic and contextual verification. This local policy does not affect block validation.
     pub max_transaction_bytes: u64,
@@ -149,7 +151,7 @@ impl Default for Config {
 }
 
 /// Default maximum serialized size of an individual mempool transaction, in bytes.
-pub const DEFAULT_MAX_TRANSACTION_BYTES: u64 = 500_000;
+pub const DEFAULT_MAX_TRANSACTION_BYTES: u64 = 400_000;
 
 /// Default maximum size of data carrier scripts (OP_RETURN), in bytes.
 ///

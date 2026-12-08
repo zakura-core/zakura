@@ -32,7 +32,7 @@ use zakura_consensus::{error::TransactionError, transaction as tx};
 use zakura_mempool::{
     io::Verifier,
     machine::Outcome,
-    storage::{ExactTipRejectionError, NonStandardTransactionError, RejectionError},
+    storage::{ExactTipRejectionError, RejectionError},
 };
 use zakura_node_services::mempool::{
     port::{ChainTip, Charge, LocalFault, PoolReader},
@@ -82,16 +82,9 @@ impl ConsensusVerifier {
         tip: ChainTip,
         after_reset: bool,
     ) -> Outcome<TransactionError> {
-        if usize::try_from(self.max_transaction_bytes)
-            .is_ok_and(|max_transaction_bytes| tx.size() > max_transaction_bytes)
-        {
+        if let Err(reason) = super::super::size_policy::check(&tx, self.max_transaction_bytes) {
             return Outcome::Fail {
-                error: RejectionError::ExactTip(ExactTipRejectionError::FailedStandard(
-                    NonStandardTransactionError::TransactionTooLarge {
-                        actual_bytes: tx.size(),
-                        max_bytes: self.max_transaction_bytes,
-                    },
-                )),
+                error: RejectionError::ExactTip(ExactTipRejectionError::FailedStandard(reason)),
                 charge: Charge::None,
             };
         }

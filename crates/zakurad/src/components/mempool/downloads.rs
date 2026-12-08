@@ -856,18 +856,8 @@ where
         transaction: &transaction::UnminedTx,
         max_transaction_bytes: u64,
     ) -> Result<(), TransactionDownloadVerifyError> {
-        if usize::try_from(max_transaction_bytes)
-            .is_ok_and(|max_transaction_bytes| transaction.size() > max_transaction_bytes)
-        {
-            return Err(TransactionDownloadVerifyError::PolicyRejected(
-                NonStandardTransactionError::TransactionTooLarge {
-                    actual_bytes: transaction.size(),
-                    max_bytes: max_transaction_bytes,
-                },
-            ));
-        }
-
-        Ok(())
+        super::size_policy::check(transaction, max_transaction_bytes)
+            .map_err(TransactionDownloadVerifyError::PolicyRejected)
     }
 
     /// Check if transaction is already in the best chain.

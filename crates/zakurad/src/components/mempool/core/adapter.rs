@@ -713,8 +713,7 @@ async fn bring_in(
     // refused and remembered as too large whoever sent it. Such a body goes
     // on to the core, whose verifier refuses it for its size before any
     // other check, caches that for its exact id and charges nobody.
-    let oversized = usize::try_from(shared.max_transaction_bytes)
-        .is_ok_and(|max_transaction_bytes| tx.size() > max_transaction_bytes);
+    let oversized = super::super::size_policy::check(&tx, shared.max_transaction_bytes).is_err();
     if !oversized
         && sender.is_some_and(|addr| shared.cooldowns.is_cooling_down(addr.ip(), Instant::now()))
     {

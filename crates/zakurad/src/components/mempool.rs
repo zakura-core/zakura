@@ -68,6 +68,7 @@ pub mod gossip;
 mod peer_cooldown;
 mod pending_outputs;
 mod queue_checker;
+mod size_policy;
 mod storage;
 mod trace;
 

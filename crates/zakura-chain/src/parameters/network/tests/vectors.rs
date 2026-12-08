@@ -13,8 +13,8 @@ use crate::{
             ConfiguredFundingStreams, ConfiguredLockboxDisbursement, RegtestParameters,
             MAX_NETWORK_NAME_LENGTH, RESERVED_NETWORK_NAMES,
         },
-        ConsensusBranchId, Magic, Network, NetworkKind, NetworkUpgrade,
-        PrivateNu8BuildOnPublicNetwork, MAINNET_ACTIVATION_HEIGHTS, TESTNET_ACTIVATION_HEIGHTS,
+        ConsensusBranchId, Network, NetworkKind, NetworkUpgrade, MAINNET_ACTIVATION_HEIGHTS,
+        TESTNET_ACTIVATION_HEIGHTS,
     },
     work::equihash::Solution,
 };
@@ -318,6 +318,66 @@ fn nu7_default_testnet_activation_matches_common() {
     }
 }
 
+/// Default Testnet selects NU8 at Common's activation height. NU8 keeps NU7's timing rules,
+/// and Mainnet has no NU8 activation height.
+#[test]
+fn nu8_default_testnet_activation_matches_common() {
+    let activation_height = zp_consensus::TEST_NETWORK
+        .activation_height(zp_consensus::NetworkUpgrade::Nu8)
+        .expect("Common schedules NU8 on Testnet");
+    let activation_height = Height(u32::from(activation_height));
+    assert_eq!(activation_height, Height(4_726_000));
+    assert_eq!(
+        NetworkUpgrade::Nu8.activation_height(&Network::Mainnet),
+        None
+    );
+
+    for network in [
+        Network::new_default_testnet(),
+        testnet::Parameters::build()
+            .to_network()
+            .expect("default Testnet parameters are valid"),
+    ] {
+        assert_eq!(
+            NetworkUpgrade::Nu8.activation_height(&network),
+            Some(activation_height),
+        );
+        for (height, upgrade) in [
+            (
+                activation_height.previous().expect("NU8 is not genesis"),
+                NetworkUpgrade::Nu7,
+            ),
+            (activation_height, NetworkUpgrade::Nu8),
+            (
+                activation_height
+                    .next()
+                    .expect("NU8 is below the maximum height"),
+                NetworkUpgrade::Nu8,
+            ),
+        ] {
+            assert_eq!(NetworkUpgrade::current(&network, height), upgrade);
+            assert_eq!(
+                ConsensusBranchId::current(&network, height),
+                upgrade.branch_id()
+            );
+            assert_eq!(
+                zp_consensus::BranchId::for_height(&network, height.0.into()),
+                zp_consensus::BranchId::for_height(&zp_consensus::TEST_NETWORK, height.0.into()),
+            );
+            assert_eq!(
+                NetworkUpgrade::target_spacing_for_height(&network, height).num_seconds(),
+                25,
+            );
+            assert_eq!(
+                NetworkUpgrade::minimum_difficulty_spacing_for_height(&network, height)
+                    .expect("the Testnet minimum-difficulty rule is active by NU8")
+                    .num_seconds(),
+                450,
+            );
+        }
+    }
+}
+
 /// NU6.3 does not change the post-Blossom timing rules used by difficulty validation.
 #[test]
 fn nu6_3_keeps_post_blossom_timing_rules() {
@@ -416,61 +476,6 @@ fn default_ports_match_zcashd() {
     assert_eq!(
         Network::new_regtest(RegtestParameters::default()).default_port(),
         18344
-    );
-}
-
-/// A `nu8-private` build runs on Regtest and on a configured Testnet with its own network
-/// magic. It refuses Mainnet, the default Testnet, and a configured Testnet that keeps the
-/// public Testnet's magic, because their peers are public. A build without the feature runs
-/// on every network.
-#[test]
-fn a_private_nu8_build_refuses_networks_with_public_magic() {
-    let configured_testnet = |magic: Option<Magic>| {
-        let builder = testnet::Parameters::build()
-            .with_network_name("PrivateNu8")
-            .expect("the network name is valid");
-        match magic {
-            Some(magic) => builder
-                .with_network_magic(magic)
-                .expect("the network magic is not reserved"),
-            None => builder,
-        }
-        .to_network()
-        .expect("the configured Testnet is valid")
-    };
-    let refused = |network| Err(PrivateNu8BuildOnPublicNetwork { network });
-
-    for (name, network, private_build) in [
-        ("Mainnet", Network::Mainnet, refused(NetworkKind::Mainnet)),
-        (
-            "default Testnet",
-            Network::new_default_testnet(),
-            refused(NetworkKind::Testnet),
-        ),
-        (
-            "configured Testnet with public Testnet's magic",
-            configured_testnet(None),
-            refused(NetworkKind::Testnet),
-        ),
-        (
-            "configured Testnet with its own magic",
-            configured_testnet(Some(Magic([0x7a, 0x6b, 0x75, 0x38]))),
-            Ok(()),
-        ),
-        (
-            "Regtest",
-            Network::new_regtest(RegtestParameters::default()),
-            Ok(()),
-        ),
-    ] {
-        assert_eq!(network.check_nu8_private(true), private_build, "{name}");
-        assert_eq!(network.check_nu8_private(false), Ok(()), "{name}");
-    }
-
-    // Tests build without the feature, so a node under test starts on Mainnet.
-    assert_eq!(
-        Network::Mainnet.check_nu8_private_build().is_ok(),
-        !cfg!(feature = "nu8-private")
     );
 }
 

@@ -628,33 +628,43 @@ def pay(config: dict, node_rpc: str, address: str, value: int, *extra: str) -> d
     return json.loads(result.stdout.strip().splitlines()[-1])
 
 
+def mature_outpoint(config: dict, node_rpc: str, value: int, *,
+                    cookie: Path | None = None) -> str:
+    """A random mature `OP_TRUE` output of at least `value` plus a fee margin, as
+    `TXID:INDEX`, so pqnet-smoke spends it without mining to mature one. Random, so
+    two concurrent payers rarely pick the same coin."""
+    tip = rpc(node_rpc, "getblockcount", cookie=cookie, timeout=10)
+    coins = rpc(node_rpc, "getaddressutxos", [{"addresses": [config["fork"]["miner_address"]]}],
+                cookie=cookie, timeout=10)
+    # Margin for the fee and change; pqnet-smoke checks the exact amount.
+    mature = [coin for coin in coins if coin["height"] + COINBASE_MATURITY <= tip
+              and coin["satoshis"] >= value + 1_000_000]
+    if not mature:
+        raise ForkError("no mature coins yet: coinbase becomes spendable "
+                        f"{COINBASE_MATURITY} blocks after it is mined")
+    coin = random.choice(mature)
+    return f"{coin['txid']}:{coin['outputIndex']}"
+
+
 def fund(config: dict, address: str, value: int) -> dict:
-    """Pay an address on the fork. With the admin cookie, pqnet-smoke may mine blocks
-    to mature an output if none is."""
+    """Pay an address on the fork. Without proof of work, pqnet-smoke may mine blocks
+    to mature an output if none is. With it, `generate` is refused, so the payment
+    names a mature output instead."""
     record = current_generation(config)
     if record is None:
         raise ForkError("no fork generation yet; run `reset`")
-    return pay(config, config["node"]["admin_rpc"], address, value,
-               "--rpc-cookie", str(admin_cookie(config, record)))
+    node_rpc, cookie = config["node"]["admin_rpc"], admin_cookie(config, record)
+    extra = (["--outpoint", mature_outpoint(config, node_rpc, value, cookie=cookie)]
+             if proof_of_work(config) else [])
+    return pay(config, node_rpc, address, value, "--rpc-cookie", str(cookie), *extra)
 
 
 def fund_devnet(config: dict, address: str, value: int) -> dict:
     """Pay an address on the shared PQ devnet through its public RPC. Names the output
     to spend, so pqnet-smoke never mines there: the devnet's owners run its miner."""
     node_rpc = config["devnet_faucet"]["rpc"]
-    tip = rpc(node_rpc, "getblockcount", timeout=10)
-    coins = rpc(node_rpc, "getaddressutxos", [{"addresses": [config["fork"]["miner_address"]]}],
-                timeout=10)
-    # Margin for the fee and change; pqnet-smoke checks the exact amount.
-    mature = [coin for coin in coins if coin["height"] + COINBASE_MATURITY <= tip
-              and coin["satoshis"] >= value + 1_000_000]
-    if not mature:
-        raise ForkError("no mature devnet coins; after a devnet restart the first ones "
-                        f"mature at block {COINBASE_MATURITY + 1}")
-    # Random, so the faucet rarely picks a coin another devnet user is spending.
-    coin = random.choice(mature)
     return pay(config, node_rpc, address, value,
-               "--outpoint", f"{coin['txid']}:{coin['outputIndex']}")
+               "--outpoint", mature_outpoint(config, node_rpc, value))
 
 
 def cmd_fund(config: dict, args) -> int:

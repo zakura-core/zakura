@@ -191,8 +191,22 @@ class FaucetTest(unittest.TestCase):
             # Only the coin from block 1 is mature at tip 200, and the call names it.
             self.assertEqual(calls, [("--outpoint", f"{'ee' * 32}:0")])
             utxos.pop(0)
-            with self.assertRaises(nu8fork.ForkError):
+            with self.assertRaisesRegex(nu8fork.ForkError, "no mature coins yet"):
                 nu8fork.fund_devnet(CONFIG, TM, 20_000_000)
+
+    def test_proof_of_work_faucet_names_a_mature_coin_instead_of_mining(self):
+        config = {**CONFIG, "fork": {**CONFIG["fork"], "proof_of_work": True}}
+        calls = []
+        utxos = [{"txid": "ee" * 32, "outputIndex": 1, "satoshis": 26_000_000, "height": 1}]
+        rpc = lambda addr, method, params=None, **_: 200 if method == "getblockcount" else utxos
+        pay = lambda config, node_rpc, address, value, *extra: calls.append(extra) or {"txid": "x"}
+        with mock.patch.object(nu8fork, "rpc", rpc), mock.patch.object(nu8fork, "pay", pay), \
+                mock.patch.object(nu8fork, "current_generation", lambda config: record()):
+            nu8fork.fund(config, TM, 20_000_000)
+            self.assertEqual(calls[0][-2:], ("--outpoint", f"{'ee' * 32}:1"))
+            utxos[0]["height"] = 150
+            with self.assertRaisesRegex(nu8fork.ForkError, "no mature coins yet"):
+                nu8fork.fund(config, TM, 20_000_000)
 
 
 

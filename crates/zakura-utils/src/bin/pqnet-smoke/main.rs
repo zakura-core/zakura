@@ -153,6 +153,11 @@ struct Args {
     /// With `--case`, the funded coin the case spends, as `TXID:INDEX:VALUE`.
     #[arg(long, requires = "case", value_parser = parse_coin)]
     coins: Vec<(OutPoint, i64)>,
+
+    /// With `--case`, build for a Testnet fork: Testnet PQ addresses and signing context.
+    /// Cases build for Regtest by default.
+    #[arg(long, requires = "case")]
+    testnet: bool,
 }
 
 #[tokio::main]
@@ -161,13 +166,21 @@ async fn main() -> Result<()> {
 
     let miner = Address::from_script_hash(NetworkKind::Regtest, OP_TRUE_SCRIPT_HASH);
     // Cases only build transactions, so they need no node.
+    let case_network = if args.testnet {
+        NetworkKind::Testnet
+    } else {
+        NetworkKind::Regtest
+    };
     match args.case.as_deref() {
         Some("list") => {
             cases::list();
             return Ok(());
         }
-        Some(name) if args.address_only => return cases::address(name, args.seed),
-        Some(name) => return cases::build(name, args.seed, &args.coins, &miner),
+        Some(name) if args.address_only => return cases::address(name, args.seed, case_network),
+        Some(name) => {
+            let miner = Address::from_script_hash(case_network, OP_TRUE_SCRIPT_HASH);
+            return cases::build(name, args.seed, &args.coins, &miner, case_network);
+        }
         None => {}
     }
     ensure!(

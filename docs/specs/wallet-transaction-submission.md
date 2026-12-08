@@ -515,7 +515,7 @@ provisional.
 | `W` | 2,048 |
 | `F` | 16 (128 slots per source) |
 | `V` | 32 |
-| `Btx` | 250,000 (the default size policy) |
+| `Btx` | 256 KiB (limited by `Binflight` with the default size policy) |
 | `Binflight` | 256 KiB |
 | `K` | 4 |
 | `Nsession` | 16 |
@@ -526,7 +526,7 @@ provisional.
 | `Tdrain` | 2 s |
 
 With `C_quic` at most 64 KiB, the section 6.4 bound is about 1.3 GiB: 1.19 GiB
-of session state, 84 MiB of decoded transactions, and under 1 MiB of results,
+of session state, 88.125 MiB of decoded transactions, and under 1 MiB of results,
 plus `V × U`.
 
 ## 7. Wallet behavior

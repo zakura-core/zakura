@@ -23,7 +23,7 @@ One host runs everything. Nothing on it is shared with pqnet.
 | --- | --- |
 | `nu8-seed` | A public Testnet archive node (stock `zakurad`). It follows public Testnet all the time. |
 | `nu8-seed-ztreamer` | A ztreamer index of the seed node. |
-| `nu8-fork` | The fork node (`zakurad` built with `nu8-private`). |
+| `nu8-fork` | The fork node (`zakurad` from this repository's main branch). |
 | `nu8-fork-ztreamer` | The fork's light wallet server, on loopback `:9067`. Caddy serves it over TLS on `:443`. |
 | `nu8-fork-miner.timer` | Calls `generate 1` on the fork every 25 s. |
 | `nu8-fork-rpc-filter` | The public JSON-RPC on `:18232`, through Caddy: the node's restricted method set without `getblocktemplate`, `submitblock` and `submitsolution`, which would let anyone mine a chain with no proof of work. |
@@ -44,9 +44,11 @@ instead of copying them.
 Build on the host, from a checkout of this repository and of ztreamer:
 
 ```sh
+# zakurad-seed: a released zakurad, built from its release tag
 cargo build --release --locked -p zakura --bin zakurad
 install target/release/zakurad /opt/nu8-fork/bin/zakurad-seed
-cargo build --release --locked -p zakura --bin zakurad --features default-release-binaries,nu8-private
+# zakurad-nu8: main
+cargo build --release --locked -p zakura --bin zakurad
 install target/release/zakurad /opt/nu8-fork/bin/zakurad-nu8
 cargo build --release --locked -p zakura-utils --bin pqnet-smoke --features pqnet-smoke
 install target/release/pqnet-smoke /opt/nu8-fork/bin/
@@ -56,8 +58,9 @@ cargo build --release --locked -p ztreamerd --features bonsai-regtest
 install target/release/ztreamerd /opt/nu8-fork/bin/
 ```
 
-`zakurad start` refuses an `nu8-private` build on public Testnet's magic, so the
-seed needs the stock build.
+The seed follows public Testnet, so it runs a release. Main schedules NU8 on
+public Testnet, and a seed that activates it ahead of the rest of Testnet would
+fork off.
 
 Point a DNS name at the host first (the shared fork uses `nu8.valargroup.dev`, an A record
 added by hand in Cloudflare's valargroup.dev zone, DNS only so Caddy can get its own

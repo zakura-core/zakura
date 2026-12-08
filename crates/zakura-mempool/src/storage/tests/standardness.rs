@@ -668,12 +668,12 @@ fn check_standardness(tx: &VerifiedUnminedTx) -> Result<(), NonStandardTransacti
     Storage::new(&config::Config::default()).standardness(tx)
 }
 
-/// Check the mempool's 166,323-byte bound on a PQ input's script.
+/// Check the mempool's 166,912-byte bound on a PQ input's script.
 #[test]
 fn mempool_limit_pq_input_script_size() {
-    assert_eq!(check_standardness(&pq_transaction(166_323, 10_000)), Ok(()));
+    assert_eq!(check_standardness(&pq_transaction(166_912, 10_000)), Ok(()));
     assert_eq!(
-        check_standardness(&pq_transaction(166_324, 10_000)),
+        check_standardness(&pq_transaction(166_913, 10_000)),
         Err(NonStandardTransactionError::ScriptSigTooLarge),
     );
 }
@@ -917,12 +917,12 @@ fn mempool_storage_same_txid_exact_rejections_dust_and_pq_output_isolation() {
     let valid = make_variant(vec![0x51; 100], 57);
     assert_eq!(check_standardness(&valid), Ok(()));
 
-    // Five same-txid, distinct-wtxid variants (4 verification failures + 1 oversized 166,324B).
+    // Five same-txid, distinct-wtxid variants (4 verification failures + 1 oversized 166,913B).
     let v1_flipped = make_variant(vec![0x52; 100], 57);
     let v2_wrong_net = make_variant(vec![0x53; 100], 57);
     let v3_wrong_body = make_variant(vec![0x54; 100], 57);
     let v4_non_minimal = make_variant(vec![0x55; 100], 57);
-    let v5_oversized = make_variant(vec![0x51; 166_324], 57);
+    let v5_oversized = make_variant(vec![0x51; 166_913], 57);
 
     let mut wtxids = HashSet::new();
     for tx in [

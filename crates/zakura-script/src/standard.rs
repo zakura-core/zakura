@@ -30,11 +30,9 @@ pub const MAX_STANDARD_TX_SIGOPS: u32 = 4000;
 /// <https://github.com/zcash/zcash/blob/v6.11.0/src/policy/policy.cpp#L92-L99>
 pub const MAX_STANDARD_SCRIPTSIG_SIZE: usize = 1650;
 
-/// Allow one full signature for every check the PQ interpreter permits and the largest
-/// committed script, each with a three-byte push prefix. This fits a 20-of-20 spend.
-pub const MAX_STANDARD_PQ_SCRIPTSIG_SIZE: usize = zcash_script::pq::MAX_INPUT_CHECKS
-    * (zcash_script::pq::MAX_ARGUMENT_BYTES + 3)
-    + (zcash_script::pq::MAX_BODY_BYTES + 3);
+/// The relay limit rounds twenty signature pushes plus the largest pushed body up
+/// to the next KiB, leaving 589 bytes for other arguments, including empty signature slots.
+pub const MAX_STANDARD_PQ_SCRIPTSIG_SIZE: usize = 163 * 1024;
 
 /// Classify a script using the `zcash_script` solver.
 ///

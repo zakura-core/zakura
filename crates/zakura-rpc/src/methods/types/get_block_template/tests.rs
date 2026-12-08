@@ -910,15 +910,21 @@ fn assert_coinbase_resource_usage(
 
     let resources =
         TransactionTemplate::coinbase_resource_usage(net, height, miner_params, None, None)?;
-    let coinbase_script_len = transaction.inputs()[0]
-        .coinbase_script()
-        .expect("generated coinbase input has a canonical script")
-        .len();
+    if transaction.v7_coinbase().is_some() {
+        // A v7 coinbase carries the miner data in its coinbase bundle, not in a coinbase
+        // input, so the reservation bounds its size.
+        assert!(transaction.zcash_serialized_size() <= resources.max_serialized_size);
+    } else {
+        let coinbase_script_len = transaction.inputs()[0]
+            .coinbase_script()
+            .expect("generated coinbase input has a canonical script")
+            .len();
 
-    assert_eq!(
-        resources.max_serialized_size,
-        transaction.zcash_serialized_size() + MAX_COINBASE_SCRIPT_LEN - coinbase_script_len,
-    );
+        assert_eq!(
+            resources.max_serialized_size,
+            transaction.zcash_serialized_size() + MAX_COINBASE_SCRIPT_LEN - coinbase_script_len,
+        );
+    }
     assert_eq!(resources.sigops, transaction.sigops());
     assert_eq!(
         resources.shielded_action_counts,

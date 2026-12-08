@@ -647,7 +647,7 @@ def cmd_status(config: dict, args) -> int:
     print(f"fork      generation {record['generation']} ({record['name']}), "
           f"height {info['blocks']}, reset {record['reset_at']}")
     print(f"NU8       {nu8['status']} at {nu8['activationheight']}" if nu8 else
-          "NU8       missing: the node is not an nu8-private build")
+          "NU8       missing: the node predates NU8")
     for unit in (SEED_UNIT, SEED_ZTREAMER_UNIT, FORK_UNIT, FORK_ZTREAMER_UNIT,
                  f"{MINER_UNIT}.timer", FAUCET_UNIT, RPC_FILTER_UNIT, DEVNET_FAUCET_UNIT):
         print(f"{unit:<20} {'active' if is_active(unit) else 'INACTIVE'}")

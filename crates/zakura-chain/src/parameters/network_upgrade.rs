@@ -67,8 +67,8 @@ pub enum NetworkUpgrade {
     Nu7,
     /// The Zcash protocol after the NU8 upgrade.
     ///
-    /// This implementation covers a subset of the draft NU8 rules. NU8 has no
-    /// Mainnet or Testnet activation height.
+    /// This implementation covers a subset of the draft NU8 rules. NU8 activates on
+    /// Testnet and has no Mainnet activation height.
     #[serde(rename = "NU8")]
     Nu8,
 
@@ -178,6 +178,7 @@ pub(super) const TESTNET_ACTIVATION_HEIGHTS: &[(block::Height, NetworkUpgrade)] 
         (NU6_2, Nu6_2),
         (NU6_3, Nu6_3),
         (NU7, Nu7),
+        (NU8, Nu8),
     ]
 };
 
@@ -276,28 +277,11 @@ pub(crate) const CONSENSUS_BRANCH_IDS: &[(NetworkUpgrade, ConsensusBranchId)] = 
     // The NU7 consensus branch ID from ZIP 259, matching zcash_protocol's `BranchId::Nu7`.
     (Nu7, ConsensusBranchId(0x77190ad9)),
     // The NU8 branch ID from the NU8 deployment ZIP draft, matching zcash_protocol's
-    // `BranchId::Nu8`. Test and private-chain builds opt in while standard builds
-    // reject NU8 blocks on networks that configure it.
-    #[cfg(any(test, feature = "zakura-test", feature = "nu8-private"))]
+    // `BranchId::Nu8`.
     (Nu8, ConsensusBranchId(0x42e13092)),
     #[cfg(zcash_unstable = "zfuture")]
     (ZFuture, ConsensusBranchId(0xfffffffd)),
 ];
-
-/// Whether this build knows a consensus branch ID for NU8, and so can validate NU8
-/// blocks.
-///
-/// Test and private-chain builds enable the entry in [`CONSENSUS_BRANCH_IDS`]. This reads that
-/// table, so it always agrees with the branch IDs the build accepts.
-pub const NU8_HAS_BRANCH_ID: bool = {
-    let mut index = 0;
-    let mut found = false;
-    while index < CONSENSUS_BRANCH_IDS.len() {
-        found |= matches!(CONSENSUS_BRANCH_IDS[index].0, Nu8);
-        index += 1;
-    }
-    found
-};
 
 /// Mainnet activation heights as a map, built once instead of on every lookup.
 static MAINNET_ACTIVATION_MAP: LazyLock<BTreeMap<block::Height, NetworkUpgrade>> =

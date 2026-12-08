@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use zakura_chain::{
-    amount::{Amount, NegativeAllowed},
+    amount::{Amount, NegativeAllowed, MAX_MONEY},
     parameters::NetworkKind,
     serialization::ZcashSerialize,
     transaction::{v7::ValueDeltas, HashType, Transaction},
@@ -163,6 +163,10 @@ enum Spend {
     /// Arguments of these lengths, slot 1 (the top of the stack) first, each filled with
     /// `ITEM_BYTE`, for a `Lock::Script` body.
     Items(&'static [usize]),
+    /// A correct spend with its PQ input listed twice.
+    RepeatedInput,
+    /// A correct spend that also creates two PQ outputs of `MAX_MONEY` each.
+    OutputsOverMaxMoney,
     /// Two coins: input 1 signed correctly, input 0 signed over the spent coins with coin
     /// 1's value one zatoshi higher, so only its commitment to the other coin is wrong.
     OtherCoinValue,
@@ -351,6 +355,12 @@ const CASES: &[Case] = &[
         coins: 2,
         ..case("other-coin-value", Lock::Single, Spend::OtherCoinValue)
     },
+    case("pq-input-repeated", Lock::Single, Spend::RepeatedInput),
+    case(
+        "pq-outputs-over-max-money",
+        Lock::Single,
+        Spend::OutputsOverMaxMoney,
+    ),
     // Refused anywhere in a PQ script, even in a branch that never runs.
     script_case("refused-ripemd160", &REFUSED_RIPEMD160, &[]),
     script_case("refused-sha1", &REFUSED_SHA1, &[]),
@@ -709,6 +719,30 @@ impl Builder<'_> {
                 self.finish(self.body, 0, &no_edit, &|_, d| {
                     self.padded_arguments(&fillers, d)
                 })
+            }
+            Spend::RepeatedInput => {
+                // The repeat is checked before any script, so its copy needs no signature.
+                let mut tx = self.signed(&[1], 0)?;
+                if let Transaction::V7 { v7_fields, .. } = &mut tx {
+                    let first = v7_fields.pq_inputs[0].clone();
+                    v7_fields.pq_inputs.push(first);
+                }
+                Ok(tx)
+            }
+            Spend::OutputsOverMaxMoney => {
+                let lock = self.spent[0].lock;
+                let add_outputs = move |tx: &mut Transaction| -> Result<()> {
+                    if let Transaction::V7 { v7_fields, .. } = tx {
+                        for _ in 0..2 {
+                            v7_fields.pq_outputs.push(PqOutput {
+                                value: amount(MAX_MONEY)?,
+                                lock,
+                            });
+                        }
+                    }
+                    Ok(())
+                };
+                self.finish(self.body, 0, &add_outputs, &|_, d| self.arguments(&[1], d))
             }
             Spend::Items(lengths) => self.finish(self.body, 0, &no_edit, &|_, _| {
                 Ok(lengths

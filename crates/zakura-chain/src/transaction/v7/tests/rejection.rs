@@ -3,7 +3,7 @@
 use crate::transaction::Transaction;
 
 use super::{
-    common_read, compact_size, decode, encode, transparent_auth, transparent_envelope,
+    common_read, compact_size, decode, drop_input, encode, transparent_auth, transparent_envelope,
     vectors::TEST_VECTORS, Envelope, OUTPOINT,
 };
 
@@ -60,7 +60,7 @@ fn rejects_header_fields() {
     let mut branch = base.clone();
     let nu6_3 = u32::from(zcash_protocol::consensus::BranchId::Nu6_3);
     branch.header[8..12].copy_from_slice(&nu6_3.to_le_bytes());
-    assert_rejected(&branch.encode(), "a pre-NU7.1 consensus branch ID");
+    assert_rejected(&branch.encode(), "a pre-NU8 consensus branch ID");
 }
 
 #[test]
@@ -85,7 +85,7 @@ fn rejects_parsing_rule_violations() {
     unordered_effects.deltas = vec![(1, 0, 10)];
     unordered_effects
         .effects
-        .insert(0, (1, 0, coinbase_payload(1, 10, 0, &[], &[], None)));
+        .insert(0, (1, 0, coinbase_payload(1, 10, &[], &[], &[], None)));
     assert_rejected(&unordered_effects.encode(), "effects out of type order");
 
     let mut variants = base.clone();
@@ -107,7 +107,7 @@ fn rejects_unregistered_and_misplaced_bundles() {
     let base = transparent_envelope(OUTPOINT);
 
     for (case, edit) in [
-        ("an unregistered type", (7, 0)),
+        ("an unregistered type", (8, 0)),
         ("an unregistered variant", (5, 1)),
     ] {
         let mut envelope = base.clone();
@@ -118,7 +118,7 @@ fn rejects_unregistered_and_misplaced_bundles() {
     let mut coinbase_auth = base.clone();
     coinbase_auth
         .effects
-        .push((1, 0, coinbase_payload(1, 10, 0, &[], &[], None)));
+        .push((1, 0, coinbase_payload(1, 10, &[], &[], &[], None)));
     coinbase_auth.auths.push((1, 0, Vec::new()));
     assert_rejected(&coinbase_auth.encode(), "coinbase authorizing data");
 
@@ -130,7 +130,7 @@ fn rejects_unregistered_and_misplaced_bundles() {
 
     let mut large = base.encode();
     // Replace the first effect's one-byte type with a type above MAX_COMPACT_SIZE.
-    let effects_start = 20 + 1;
+    let effects_start = 16 + 1;
     assert_eq!(large[effects_start..effects_start + 2], [1, 0]);
     large.splice(
         effects_start + 1..effects_start + 2,
@@ -176,7 +176,7 @@ fn rejects_non_canonical_transparent_bundles() {
     let _init_guard = zakura_test::init();
 
     let mut empty = super::Envelope::empty();
-    empty.effects.push((0, 0, vec![0, 0]));
+    empty.effects.push((0, 0, vec![0, 0, 0, 0]));
     assert_rejected(&empty.encode(), "an empty transparent bundle");
 
     let mut missing_auth = transparent_envelope(OUTPOINT);
@@ -184,15 +184,21 @@ fn rejects_non_canonical_transparent_bundles() {
     assert_rejected(&missing_auth.encode(), "inputs without authorizing data");
 
     let mut outputs_only = transparent_envelope(OUTPOINT);
-    let effect = outputs_only.effect_mut(0);
-    effect.drain(..41);
-    effect.insert(0, 0);
+    drop_input(outputs_only.effect_mut(0));
     let outputs_only_with_auth = outputs_only.clone();
     outputs_only.auths.clear();
+    let mut lock_time_without_inputs = outputs_only.clone();
+    lock_time_without_inputs
+        .effect_mut(0)
+        .extend_from_slice(&0u32.to_le_bytes());
     assert_accepted(&outputs_only.encode(), "outputs without inputs");
     assert_rejected(
         &outputs_only_with_auth.encode(),
         "authorizing data without inputs",
+    );
+    assert_rejected(
+        &lock_time_without_inputs.encode(),
+        "a lock time without inputs",
     );
 
     let mut trailing = transparent_envelope(OUTPOINT);
@@ -306,14 +312,18 @@ fn rejects_non_canonical_proof_sizes() {
 pub(super) fn coinbase_payload(
     height: u32,
     block_subsidy: u64,
-    lockbox_value: u64,
+    lockbox_deposits: &[(u64, u64)],
     coinbase_data: &[u8],
     signals: &[(u8, u8)],
     poll_digest: Option<[u8; 16]>,
 ) -> Vec<u8> {
     let mut payload = height.to_le_bytes().to_vec();
     payload.extend_from_slice(&block_subsidy.to_le_bytes());
-    payload.extend_from_slice(&lockbox_value.to_le_bytes());
+    payload.extend(compact_size(super::usize_to_u64(lockbox_deposits.len())));
+    for (lockbox_id, value) in lockbox_deposits {
+        payload.extend(compact_size(*lockbox_id));
+        payload.extend_from_slice(&value.to_le_bytes());
+    }
     payload.extend(compact_size(super::usize_to_u64(coinbase_data.len())));
     payload.extend_from_slice(coinbase_data);
     payload.extend(compact_size(super::usize_to_u64(signals.len())));
@@ -339,19 +349,32 @@ fn checks_coinbase_fields() {
     for (case, payload) in [
         (
             "the lowest height",
-            coinbase_payload(1, 10, 10, &[], &[], None),
+            coinbase_payload(1, 10, &[(0, 10)], &[], &[], None),
         ),
         (
             "the highest height",
-            coinbase_payload(499_999_999, 10, 0, &[], &[], None),
+            coinbase_payload(crate::block::Height::MAX.0, 10, &[], &[], &[], None),
         ),
         (
             "94 bytes of coinbaseData",
-            coinbase_payload(1, 10, 0, &[7; 94], &[], None),
+            coinbase_payload(1, 10, &[], &[7; 94], &[], None),
         ),
         (
             "a miner poll",
-            coinbase_payload(1, 10, 0, &[], &[(1, 0), (2, 9)], Some([3; 16])),
+            coinbase_payload(1, 10, &[], &[], &[(1, 0), (2, 9)], Some([3; 16])),
+        ),
+        (
+            "deposits into two lockboxes that total the subsidy",
+            coinbase_payload(1, 10, &[(0, 4), (1, 6)], &[], &[], None),
+        ),
+        (
+            // ZIP 248 parsers read every entry the same way, whatever its identifier.
+            "an unassigned lockbox identifier",
+            coinbase_payload(1, 10, &[(7, 1)], &[], &[], None),
+        ),
+        (
+            "a lockbox identifier of MAX_COMPACT_SIZE",
+            coinbase_payload(1, 10, &[(0x0200_0000, 1)], &[], &[], None),
         ),
     ] {
         let tx = assert_accepted(&envelope(payload), case);
@@ -359,38 +382,54 @@ fn checks_coinbase_fields() {
     }
 
     for (case, payload) in [
-        ("height 0", coinbase_payload(0, 10, 0, &[], &[], None)),
+        ("height 0", coinbase_payload(0, 10, &[], &[], &[], None)),
         (
-            "a height of 500000000",
-            coinbase_payload(500_000_000, 10, 0, &[], &[], None),
+            "a lockbox deposit above the subsidy",
+            coinbase_payload(1, 10, &[(0, 11)], &[], &[], None),
         ),
         (
-            "a lockbox value above the subsidy",
-            coinbase_payload(1, 10, 11, &[], &[], None),
+            "lockbox deposits that total more than the subsidy",
+            coinbase_payload(1, 10, &[(0, 6), (1, 5)], &[], &[], None),
+        ),
+        (
+            "descending lockbox identifiers",
+            coinbase_payload(1, 10, &[(1, 1), (0, 1)], &[], &[], None),
+        ),
+        (
+            "a repeated lockbox identifier",
+            coinbase_payload(1, 10, &[(0, 1), (0, 1)], &[], &[], None),
+        ),
+        (
+            "a zero lockbox deposit",
+            coinbase_payload(1, 10, &[(0, 0)], &[], &[], None),
+        ),
+        (
+            "a lockbox identifier above MAX_COMPACT_SIZE",
+            coinbase_payload(1, 10, &[(0x0200_0001, 1)], &[], &[], None),
         ),
         (
             "95 bytes of coinbaseData",
-            coinbase_payload(1, 10, 0, &[7; 95], &[], None),
+            coinbase_payload(1, 10, &[], &[7; 95], &[], None),
         ),
         (
             "descending signal codes",
-            coinbase_payload(1, 10, 0, &[], &[(2, 0), (1, 0)], Some([3; 16])),
+            coinbase_payload(1, 10, &[], &[], &[(2, 0), (1, 0)], Some([3; 16])),
         ),
         (
             "a repeated signal code",
-            coinbase_payload(1, 10, 0, &[], &[(1, 0), (1, 0)], Some([3; 16])),
+            coinbase_payload(1, 10, &[], &[], &[(1, 0), (1, 0)], Some([3; 16])),
         ),
         (
             "signals without a poll digest",
-            coinbase_payload(1, 10, 0, &[], &[(1, 0)], None),
+            coinbase_payload(1, 10, &[], &[], &[(1, 0)], None),
         ),
         (
             "a poll digest without signals",
-            coinbase_payload(1, 10, 0, &[], &[], Some([3; 16])),
+            coinbase_payload(1, 10, &[], &[], &[], Some([3; 16])),
         ),
         (
             "a subsidy above MAX_MONEY",
-            coinbase_payload(1, u64::MAX, 0, &[], &[], None),
+            coinbase_payload(1, u64::MAX, &[], &[], &[], None),
         ),
     ] {
         assert_rejected(&envelope(payload), case);
@@ -413,7 +452,7 @@ fn rejects_coinbase_sapling_spends_early() {
     envelope.deltas.retain(|(t, _, _)| *t != 5);
     envelope
         .effects
-        .insert(0, (1, 0, coinbase_payload(1, 10, 0, &[], &[], None)));
+        .insert(0, (1, 0, coinbase_payload(1, 10, &[], &[], &[], None)));
     let bytes = envelope.encode();
     assert!(super::is_coinbase_sapling_spends(&decode(&bytes)));
     let error = common_read(&bytes).expect_err("zcash_primitives rejects the spends");
@@ -424,7 +463,7 @@ fn rejects_coinbase_sapling_spends_early() {
     let mut envelope = Envelope::empty();
     envelope
         .effects
-        .push((1, 0, coinbase_payload(1, 10, 0, &[], &[], None)));
+        .push((1, 0, coinbase_payload(1, 10, &[], &[], &[], None)));
     envelope.effects.push((2, 0, compact_size(0xffff)));
     envelope.auths.push((2, 0, Vec::new()));
     assert!(super::is_coinbase_sapling_spends(&decode(

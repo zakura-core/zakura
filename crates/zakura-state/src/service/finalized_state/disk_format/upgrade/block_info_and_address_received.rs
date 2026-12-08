@@ -118,11 +118,7 @@ impl DiskFormatUpgrade for Upgrade {
                                     .get(outpoint.index as usize)
                                     .expect("output should exist");
 
-                                let utxo = Utxo {
-                                    output: output.clone(),
-                                    height: h,
-                                    from_coinbase: tx.is_coinbase(),
-                                };
+                                let utxo = Utxo::new(output.clone(), h, tx.is_coinbase());
                                 utxos.insert(outpoint, utxo);
                             }
                         }
@@ -136,10 +132,15 @@ impl DiskFormatUpgrade for Upgrade {
                                 // the `AddressBalanceLocationInner` addition
                                 // operator) will ignore these dummy values when
                                 // adding balances during the merge operator.
-                                *address_balance_changes
+                                //
+                                // The received total saturates at `u64::MAX`, as the merge
+                                // operator's addition does: one block can respend a coin to
+                                // its own address many times.
+                                let received = address_balance_changes
                                     .entry(address)
                                     .or_insert_with(AddressBalanceLocationChange::empty)
-                                    .received_mut() += u64::from(output.value());
+                                    .received_mut();
+                                *received = received.saturating_add(u64::from(output.value()));
                             }
                         }
                     }

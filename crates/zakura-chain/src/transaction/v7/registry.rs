@@ -5,9 +5,14 @@ pub(super) type BundleId = (u32, u32);
 
 /// A bundle that ZIP 248 registers for v7 transactions, in bundle type order.
 ///
-/// Registration alone does not activate a bundle: consensus checks that separately.
+/// Registration alone does not activate a bundle: full validators check that each bundle
+/// a transaction contains is active in the consensus epoch of its block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(super) enum BundleKind {
+#[cfg_attr(
+    any(test, feature = "proptest-impl"),
+    derive(proptest_derive::Arbitrary)
+)]
+pub enum BundleKind {
     /// The transparent bundle.
     Transparent,
     /// The coinbase bundle.
@@ -50,7 +55,11 @@ const DELTA_ONLY: Registration = Registration {
 };
 
 impl BundleKind {
-    /// Every registered bundle, in bundle type order. Each has its own bundle type.
+    /// Every bundle this node represents, in bundle type order. Each has its own bundle
+    /// type. Encoding and hashing go through this list, and decoding through [`Self::of`].
+    ///
+    /// Post-quantum (PQ) inputs and outputs are part of the transparent bundle, so type 7,
+    /// which carried them before, is not registered and does not parse in any build.
     pub(super) const ALL: [BundleKind; 7] = [
         BundleKind::Transparent,
         BundleKind::Coinbase,
@@ -62,7 +71,7 @@ impl BundleKind {
     ];
 
     /// Returns the `(bundleType, bundleVariant)` pair that identifies this bundle.
-    pub(super) fn id(self) -> BundleId {
+    pub fn id(self) -> (u32, u32) {
         match self {
             BundleKind::Transparent => (0, 0),
             BundleKind::Coinbase => (1, 0),

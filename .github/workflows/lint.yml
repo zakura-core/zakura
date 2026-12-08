@@ -149,6 +149,17 @@ jobs:
             echo "Default builds must select assembly, not the portable override." >&2
             exit 1
           fi
+      - name: Check test features stay out of release builds
+        if: ${{ !cancelled() }}
+        # Test builds unify `zakura-test` through dev-dependencies, so only the resolved
+        # release feature set shows whether a release zakurad enables test features.
+        run: |
+          cargo tree --locked --package zakura --features default-release-binaries \
+            -e features,normal,build -i zakura-chain > "$RUNNER_TEMP/chain-release-features"
+          if grep -E 'feature "(zakura-test|proptest-impl)"' "$RUNNER_TEMP/chain-release-features"; then
+            echo "Release builds must not enable test features in zakura-chain." >&2
+            exit 1
+          fi
       - name: Check generated RPC artifacts
         if: ${{ !cancelled() }}
         run: cargo xtask check-rpc-artifacts

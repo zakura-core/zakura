@@ -14,8 +14,10 @@
 
 pub(crate) mod constants;
 mod fees;
+mod v7_coinbase;
 
 pub use fees::miner_fee_share;
+pub use v7_coinbase::V7CoinbaseIssuance;
 
 use std::{collections::HashMap, sync::OnceLock};
 
@@ -49,7 +51,7 @@ pub enum FundingStreamReceiver {
     Deferred,
 
     /// The Future Dev and Legal Defense Fund Lockbox, which takes over the Major Grants share
-    /// from NU7.1 activation, as the FDLDF draft specifies. Like [`Self::Deferred`], it pays no
+    /// from NU8 activation, as the FDLDF draft specifies. Like [`Self::Deferred`], it pays no
     /// coinbase output.
     #[serde(rename = "FDLDF")]
     Fdldf,
@@ -143,16 +145,16 @@ impl FundingStreams {
         self
     }
 
-    /// Applies the FDLDF draft at NU7.1 activation `A`: the Major Grants share ends at `A`, and
+    /// Applies the FDLDF draft at NU8 activation `A`: the Major Grants share ends at `A`, and
     /// from `A` to the end of this range the same share goes to [`FundingStreamReceiver::Fdldf`].
     /// The other recipients don't change. Apply it after [`Self::with_nu7_adjusted_end_height`].
     ///
     /// Returns these streams, ending at `A` if they span it, and the FDLDF streams from `A` if
-    /// they're separate. Without NU7.1 or a Major Grants recipient, or with `A` at or after the
+    /// they're separate. Without NU8 or a Major Grants recipient, or with `A` at or after the
     /// end, nothing changes. With `A` at or before the start, the whole range pays FDLDF.
-    pub(crate) fn with_fdldf_split(self, nu7_1_activation: Option<Height>) -> (Self, Option<Self>) {
-        let (Some(nu7_1_activation), Some(numerator)) = (
-            nu7_1_activation.filter(|activation| *activation < self.height_range.end),
+    pub(crate) fn with_fdldf_split(self, nu8_activation: Option<Height>) -> (Self, Option<Self>) {
+        let (Some(nu8_activation), Some(numerator)) = (
+            nu8_activation.filter(|activation| *activation < self.height_range.end),
             self.recipient(FundingStreamReceiver::MajorGrants)
                 .map(FundingStreamRecipient::numerator),
         ) else {
@@ -166,15 +168,15 @@ impl FundingStreams {
             FundingStreamRecipient::new::<[&str; 0], &str>(numerator, []),
         );
 
-        if nu7_1_activation <= self.height_range.start {
+        if nu8_activation <= self.height_range.start {
             return (Self::new(self.height_range, fdldf_recipients), None);
         }
 
         // The FDLDF draft ends this stream at E, the third halving (6,132,390 on Mainnet), which
         // is the end `with_nu7_adjusted_end_height` already set.
-        let fdldf = Self::new(nu7_1_activation..self.height_range.end, fdldf_recipients);
+        let fdldf = Self::new(nu8_activation..self.height_range.end, fdldf_recipients);
         let mut grants = self;
-        grants.height_range.end = nu7_1_activation;
+        grants.height_range.end = nu8_activation;
 
         (grants, Some(fdldf))
     }
@@ -509,6 +511,30 @@ pub fn funding_stream_values(
     Ok(results)
 }
 
+/// Returns the lockbox deposit of the block at `height`, `totalDeferredOutput(height)`:
+/// the value of its funding streams to the deferred development fund pool ([ZIP 1015]).
+///
+/// [ZIP 1015]: https://zips.z.cash/zip-1015
+pub fn lockbox_deposit(
+    height: Height,
+    network: &Network,
+    expected_block_subsidy: Amount<NonNegative>,
+) -> Result<Amount<NonNegative>, amount::Error> {
+    let mut funding_streams = funding_stream_values(height, network, expected_block_subsidy)?;
+    Ok(take_lockbox_deposit(&mut funding_streams))
+}
+
+/// Removes the deferred development fund stream from `funding_streams`, the
+/// [`funding_stream_values`] of a block, and returns it as that block's
+/// [`lockbox_deposit`]. The remaining streams are the ones paid by coinbase outputs.
+pub fn take_lockbox_deposit(
+    funding_streams: &mut HashMap<FundingStreamReceiver, Amount<NonNegative>>,
+) -> Amount<NonNegative> {
+    funding_streams
+        .remove(&FundingStreamReceiver::Deferred)
+        .unwrap_or_default()
+}
+
 /// Returns the block's change to the deferred (lockbox) chain value pool: its
 /// [`FundingStreamReceiver::Deferred`] funding stream minus any NU6.1 one-time
 /// lockbox disbursement.
@@ -550,6 +576,26 @@ pub enum SubsidyError {
 
     #[error("miner fees are invalid")]
     InvalidMinerFees,
+
+    #[error("v7 coinbase blockHeight does not match the block height")]
+    V7CoinbaseHeightMismatch,
+
+    #[error("v7 coinbase blockSubsidy does not match the block subsidy")]
+    V7CoinbaseSubsidyMismatch,
+
+    #[error("v7 coinbase lockbox deposits do not match the lockbox deposits of the block")]
+    V7CoinbaseLockboxMismatch,
+
+    #[error(
+        "v7 coinbase value pool delta does not match the block subsidy less the lockbox deposit \
+         and the ZIP 235 fee contribution"
+    )]
+    V7CoinbaseDeltaMismatch,
+
+    #[error(
+        "v7 coinbase fee bundle does not collect exactly the fees of the block's transactions"
+    )]
+    V7CoinbaseFeesMismatch,
 
     #[error("ZIP 234 block subsidy needs the NSM value balance after the parent block")]
     MissingNsmValueBalance,

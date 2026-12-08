@@ -1,6 +1,7 @@
 //! Tests for types and functions for the `getblocktemplate` RPC.
 
 mod nsm_fees;
+mod v7_coinbase;
 
 use anyhow::anyhow;
 use std::iter;
@@ -562,8 +563,14 @@ fn miner_params_reject_malformed_unified_receivers() {
         vec![Receiver::Sapling(bad_sapling), Receiver::P2pkh([0x7e; 20])],
         vec![Receiver::Orchard([0xFF; 43]), Receiver::P2pkh([0x7e; 20])],
     ] {
-        let unified = UnifiedAddress::try_from_items(receivers)
-            .expect("unified container construction does not validate receiver bytes");
+        let unified = UnifiedAddress::try_from_items(
+            zcash_address::unified::Revision::R0,
+            receivers
+                .into_iter()
+                .map(zcash_address::unified::Uitem::Data)
+                .collect(),
+        )
+        .expect("unified container construction does not validate receiver bytes");
         let miner_address: ZcashAddress = unified
             .encode(&NetworkType::Main)
             .parse()
@@ -583,8 +590,101 @@ fn miner_params_reject_malformed_unified_receivers() {
     }
 }
 
-/// Sapling payouts fail explicitly, and unified addresses use transparent
-/// receivers before Ironwood activation.
+/// A Revision 2 `tu` address is refused as the miner address when it holds only a
+/// post-quantum receiver, which the node never pays, or when it carries an expiry, which
+/// the node cannot enforce against the blocks it mines.
+#[test]
+fn miner_params_reject_pq_only_and_expiring_tu_addresses() {
+    use zcash_address::{
+        unified::{
+            Address as UnifiedAddress, Encoding, MetadataItem, PqReceiver, PqScheme, Receiver,
+            Revision, Uitem,
+        },
+        ZcashAddress,
+    };
+    use zcash_protocol::consensus::NetworkType;
+
+    use crate::config::mining;
+
+    let pq_only = vec![Uitem::Data(Receiver::PqTransparent(PqReceiver::new(
+        PqScheme::Bonsai,
+        [0x5a; 32],
+    )))];
+    let expiring_p2pkh = vec![
+        Uitem::Data(Receiver::P2pkh([0x7e; 20])),
+        Uitem::Metadata(MetadataItem::ExpiryHeight(1_000_000)),
+    ];
+
+    for items in [pq_only, expiring_p2pkh] {
+        let unified = UnifiedAddress::try_from_items(Revision::R2, items)
+            .expect("both containers are valid Revision 2 addresses");
+        let encoded = unified.encode(&NetworkType::Main);
+        assert!(encoded.starts_with("tu1"), "got {encoded}");
+        let miner_address: ZcashAddress = encoded.parse().expect("the encoded address parses");
+
+        let result = MinerParams::new(
+            &Network::Mainnet,
+            mining::Config {
+                miner_address: Some(miner_address),
+                ..Default::default()
+            },
+        );
+        assert!(
+            matches!(result, Err(super::MinerParamsError::InvalidAddr(_))),
+            "the address must be refused as a miner address, got {result:?}",
+        );
+    }
+}
+
+/// The node logs why it refuses a configured miner address, instead of starting without
+/// miner parameters silently.
+#[test]
+fn handler_logs_a_refused_miner_address() {
+    use zakura_chain::chain_sync_status::MockSyncStatus;
+    use zakura_node_services::BoxError;
+    use zakura_test::{log_capture::LogCapture, mock_service::MockService};
+    use zcash_address::{
+        unified::{Address as UnifiedAddress, Encoding, MetadataItem, Receiver, Revision, Uitem},
+        ZcashAddress,
+    };
+    use zcash_protocol::consensus::NetworkType;
+
+    use crate::config::mining;
+
+    let _init_guard = zakura_test::init();
+    let logs = LogCapture::new();
+
+    let expiring_p2pkh = UnifiedAddress::try_from_items(
+        Revision::R2,
+        vec![
+            Uitem::Data(Receiver::P2pkh([0x6c; 20])),
+            Uitem::Metadata(MetadataItem::ExpiryHeight(1_000_001)),
+        ],
+    )
+    .expect("the container is a valid Revision 2 address");
+    let miner_address: ZcashAddress = expiring_p2pkh
+        .encode(&NetworkType::Main)
+        .parse()
+        .expect("the encoded address parses");
+
+    let verifier: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let handler = super::GetBlockTemplateHandler::new(
+        &Network::Mainnet,
+        mining::Config {
+            miner_address: Some(miner_address),
+            ..Default::default()
+        },
+        verifier,
+        MockSyncStatus::default(),
+        None,
+    );
+
+    assert!(handler.miner_params().is_none());
+    assert!(logs.contains("refused the configured mining.miner_address"));
+}
+
+/// Sapling payouts fail explicitly, including from NU8 where ZIP 219 makes them invalid,
+/// and unified addresses use transparent receivers before Ironwood activation.
 #[test]
 fn coinbase_addresses_without_sapling() -> anyhow::Result<()> {
     let net = shielded_coinbase_testnet();
@@ -617,6 +717,8 @@ fn coinbase_addresses_without_sapling() -> anyhow::Result<()> {
         NetworkUpgrade::Nu5,
         NetworkUpgrade::Nu6_2,
         NetworkUpgrade::Nu6_3,
+        // ZIP 219 forbids Sapling coinbase outputs from NU8.
+        NetworkUpgrade::Nu8,
     ] {
         let height = upgrade
             .activation_height(&net)
@@ -655,6 +757,52 @@ fn coinbase_addresses_without_sapling() -> anyhow::Result<()> {
                 .any(|output| output.lock_script.as_raw_bytes() == script));
         }
     }
+    Ok(())
+}
+
+/// With Ironwood rewards disabled, a NU6.3 coinbase pays the unified address's
+/// transparent receiver without a proof, and an address without one fails.
+#[test]
+fn disabled_ironwood_rewards_pay_the_transparent_receiver() -> anyhow::Result<()> {
+    let net = shielded_coinbase_testnet();
+    let height = NetworkUpgrade::Nu6_3
+        .activation_height(&net)
+        .expect("NU6.3 activation height is configured");
+    let mut params = MinerParams::from(
+        MinerAddress::decode(
+            &net,
+            default_miner_address(net.kind(), &MinerAddressType::Unified),
+        )
+        .expect("hard-coded unified miner address is valid"),
+    );
+    assert!(super::coinbase_needs_proof(&net, height, &params));
+
+    params.disable_ironwood_rewards();
+    assert!(!super::coinbase_needs_proof(&net, height, &params));
+    let tx = coinbase_transaction(&net, height, &params)?;
+    assert_coinbase_resource_usage(&net, height, &params, &tx)?;
+    assert!(tx.ironwood_shielded_data().is_none());
+    let script = params
+        .addr()
+        .transparent_receiver()
+        .expect("the hard-coded unified address has a transparent receiver")
+        .script()
+        .to_bytes();
+    assert!(tx
+        .outputs()
+        .iter()
+        .any(|output| output.lock_script.as_raw_bytes() == script));
+
+    let MinerAddress::Unified { orchard, .. } = params.addr() else {
+        unreachable!("the hard-coded unified address decodes as unified");
+    };
+    let mut orchard_only = MinerParams::from(MinerAddress::Unified {
+        orchard: *orchard,
+        sapling: None,
+        transparent: None,
+    });
+    orchard_only.disable_ironwood_rewards();
+    assert!(coinbase_transaction(&net, height, &orchard_only).is_err());
     Ok(())
 }
 
@@ -727,6 +875,8 @@ fn shielded_coinbase_testnet() -> Network {
             nu6_1: Some(8),
             nu6_2: Some(9),
             nu6_3: Some(10),
+            nu7: Some(11),
+            nu8: Some(12),
             ..Default::default()
         })
         .expect("configured activation heights are valid")
@@ -760,15 +910,21 @@ fn assert_coinbase_resource_usage(
 
     let resources =
         TransactionTemplate::coinbase_resource_usage(net, height, miner_params, None, None)?;
-    let coinbase_script_len = transaction.inputs()[0]
-        .coinbase_script()
-        .expect("generated coinbase input has a canonical script")
-        .len();
+    if transaction.v7_coinbase().is_some() {
+        // A v7 coinbase carries the miner data in its coinbase bundle, not in a coinbase
+        // input, so the reservation bounds its size.
+        assert!(transaction.zcash_serialized_size() <= resources.max_serialized_size);
+    } else {
+        let coinbase_script_len = transaction.inputs()[0]
+            .coinbase_script()
+            .expect("generated coinbase input has a canonical script")
+            .len();
 
-    assert_eq!(
-        resources.max_serialized_size,
-        transaction.zcash_serialized_size() + MAX_COINBASE_SCRIPT_LEN - coinbase_script_len,
-    );
+        assert_eq!(
+            resources.max_serialized_size,
+            transaction.zcash_serialized_size() + MAX_COINBASE_SCRIPT_LEN - coinbase_script_len,
+        );
+    }
     assert_eq!(resources.sigops, transaction.sigops());
     assert_eq!(
         resources.shielded_action_counts,

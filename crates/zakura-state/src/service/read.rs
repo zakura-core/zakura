@@ -10,9 +10,13 @@
 //! [4]: service::finalized_state::FinalizedState
 //! [5]: service::non_finalized_state::Chain
 
+use zakura_chain::block::{Hash, Height};
+
 // Tidy up some doc links
 #[allow(unused_imports)]
 use crate::service;
+
+use crate::service::non_finalized_state::Chain;
 
 pub mod address;
 pub mod block;
@@ -20,6 +24,7 @@ pub mod chain_tips;
 pub mod difficulty;
 pub mod find;
 pub mod historical_tree;
+pub mod pq_key;
 pub mod tree;
 
 #[cfg(test)]
@@ -35,6 +40,11 @@ pub use block::{
     block_header_result, block_info, block_info_by_hash_or_best_chain_height, mined_transaction,
     mined_transaction_ids, parent_inputs, raw_block, transaction_hashes_for_any_block,
     transaction_hashes_for_block, unspent_utxo,
+};
+pub use pq_key::{
+    balance::pq_key_balance,
+    tx_id::pq_key_tx_ids,
+    utxo::{pq_key_utxos, PqKeyUtxos},
 };
 
 #[cfg(feature = "indexer")]
@@ -71,3 +81,42 @@ pub use address::utxo::ADDRESS_HEIGHTS_FULL_RANGE;
 /// Once we're at the tip, we expect up to 2 blocks to arrive at the same time.
 /// If any more arrive, the client should wait until we're synchronised with our peers.
 pub const FINALIZED_STATE_QUERY_RETRIES: usize = 3;
+
+/// Returns `chain` if it extends the finalized `tip`, and `None` otherwise.
+///
+/// A read takes a snapshot of the best non-finalized chain, then reads the finalized state.
+/// Meanwhile, finalization can commit the root of a different fork and drop the snapshot's
+/// fork from the non-finalized state. Applying a dropped fork's changes over the finalized
+/// state mixes the two forks. Finalized blocks never change, so a chain that agrees with the
+/// finalized tip agrees with every finalized block below it.
+///
+/// A chain that ends below `tip` has no changes above it, so the readers ignore it either way.
+///
+/// Returns `chain` unchanged if the finalized state is empty.
+pub(crate) fn chain_extending_finalized_tip<C>(
+    chain: Option<C>,
+    tip: Option<(Height, Hash)>,
+) -> Option<C>
+where
+    C: AsRef<Chain>,
+{
+    let Some((tip_height, tip_hash)) = tip else {
+        return chain;
+    };
+
+    chain.filter(|chain| {
+        let chain = chain.as_ref();
+        let root_height = chain.non_finalized_root_height();
+
+        if root_height <= tip_height {
+            // The chain overlaps the finalized state, so it must hold the finalized tip.
+            chain.hash_by_height(tip_height) == Some(tip_hash)
+        } else {
+            // The chain starts above the finalized state, so its root must be a child of the
+            // finalized tip.
+            chain
+                .block(root_height.into())
+                .is_some_and(|root| root.header.previous_block_hash == tip_hash)
+        }
+    })
+}

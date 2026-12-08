@@ -32,6 +32,7 @@ use zakura_state::{
     PruningConfig, StorageMode, TransparentIndexesUnavailable,
 };
 use zakura_test::args;
+use zakurad::components::mempool::config::Implementation;
 
 use crate::common::{
     config::{os_assigned_rpc_port_config, read_listen_addr_from_logs, testdir},
@@ -137,7 +138,7 @@ pub(crate) async fn startup_upgrades_previous_database_test() -> Result<()> {
     let test_dir = output.dir.take().expect("the saved database is kept");
     let state_config = config.mirrored_state_config();
     let current_version = zakura_state::state_database_format_version_in_code();
-    let previous_version = semver::Version::new(31, 0, 0);
+    let previous_version = semver::Version::new(32, 0, 0);
     let kind = zakura_state::constants::STATE_DATABASE_KIND;
     let current_path = state_config.db_path(kind, current_version.major, &net);
     let previous_path = state_config.db_path(kind, previous_version.major, &net);
@@ -150,7 +151,7 @@ pub(crate) async fn startup_upgrades_previous_database_test() -> Result<()> {
             None,
             "startup upgrade test",
         )?;
-        // v32 changes the version boundary, while retaining v31's chain row encodings.
+        // v33 changes the version boundary, while retaining v32's chain row encodings.
         zakura_state::write_database_format_version_to_disk(
             &state_config,
             kind,
@@ -568,6 +569,8 @@ async fn assert_transparent_index_rpcs_fail(
 pub trait MiningRpcMethods {
     async fn block_from_template(&self, net: &Network) -> Result<(Block, Height)>;
     async fn submit_block(&self, block: Block) -> Result<()>;
+    async fn submit_block_response(&self, block: &Block) -> Result<SubmitBlockResponse>;
+    async fn propose(&self, block: &Block) -> Result<BlockProposalResponse>;
     async fn get_block(&self, height: i32) -> Result<Option<Arc<Block>>, BoxError>;
     async fn generate(&self, num_blocks: u32) -> Result<Vec<block::Hash>>;
     async fn blockchain_info(&self) -> Result<GetBlockchainInfoResponse>;
@@ -589,19 +592,33 @@ impl MiningRpcMethods for RpcRequestClient {
     }
 
     async fn submit_block(&self, block: Block) -> Result<()> {
-        let block_data = hex::encode(block.zcash_serialize_to_vec()?);
-
-        let submit_block_response: SubmitBlockResponse = self
-            .json_result_from_call("submitblock", format!(r#"["{block_data}"]"#))
-            .await
-            .map_err(|err| eyre!(err))?;
-
-        match submit_block_response {
+        match self.submit_block_response(&block).await? {
             SubmitBlockResponse::Accepted => Ok(()),
             SubmitBlockResponse::ErrorResponse(err) => {
                 Err(eyre!("block submission failed: {err:?}"))
             }
         }
+    }
+
+    /// Submits `block` and returns the node's response, whether or not it accepts it.
+    async fn submit_block_response(&self, block: &Block) -> Result<SubmitBlockResponse> {
+        let block_data = hex::encode(block.zcash_serialize_to_vec()?);
+
+        self.json_result_from_call("submitblock", format!(r#"["{block_data}"]"#))
+            .await
+            .map_err(|err| eyre!(err))
+    }
+
+    /// Checks `block` with `getblocktemplate` proposal mode.
+    async fn propose(&self, block: &Block) -> Result<BlockProposalResponse> {
+        let block_data = hex::encode(block.zcash_serialize_to_vec()?);
+
+        self.json_result_from_call(
+            "getblocktemplate",
+            format!(r#"[{{"mode":"proposal","data":"{block_data}"}}]"#),
+        )
+        .await
+        .map_err(|err| eyre!(err))
     }
 
     async fn get_block(&self, height: i32) -> Result<Option<Arc<Block>>, BoxError> {
@@ -643,15 +660,8 @@ impl MiningRpcMethods for RpcRequestClient {
     /// Gets a block template, checks it with `getblocktemplate` proposal mode, then submits it.
     async fn mine_proposed_block(&self, net: &Network) -> Result<Block> {
         let (block, _height) = self.block_from_template(net).await?;
-        let block_data = hex::encode(block.zcash_serialize_to_vec()?);
 
-        let proposal: BlockProposalResponse = self
-            .json_result_from_call(
-                "getblocktemplate",
-                format!(r#"[{{"mode":"proposal","data":"{block_data}"}}]"#),
-            )
-            .await
-            .map_err(|err| eyre!(err))?;
+        let proposal = self.propose(&block).await?;
         if proposal != BlockProposalResponse::Valid {
             return Err(eyre!("block proposal was rejected: {proposal:?}"));
         }
@@ -672,4 +682,355 @@ impl MiningRpcMethods for RpcRequestClient {
         .map(|_| ())
         .map_err(|err| eyre!(err))
     }
+}
+
+/// Funds a post-quantum (PQ) output through RPC admission once NU8 activates PQ outputs,
+/// spends it with a single-key PQ input, and mines both, on a node running the
+/// `implementation` pool. Before NU8, and for an input of the wrong kind, the pool refuses
+/// the transaction.
+// The node's log is printed, so a failure here can be read from the test output.
+#[allow(clippy::print_stdout)]
+pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()> {
+    use zakura_chain::{
+        amount::NegativeAllowed,
+        parameters::{
+            subsidy::FundingStreamReceiver,
+            testnet::{
+                ConfiguredFundingStreamRecipient, ConfiguredFundingStreams,
+                ConfiguredLockboxDisbursement, RegtestParameters,
+            },
+        },
+        transaction::{
+            v7::{V7Fields, ValueDeltas},
+            HashType,
+        },
+        transparent::{PqAddress, PqInput, PqLock, PqOutput, PqParameters},
+    };
+    use zcash_protocol::consensus::NetworkType;
+    use zcash_transparent::pq::{output, single_key, ParameterSet};
+
+    /// Pushes `bytes` with the shortest opcode that can carry them, which PQ inputs must
+    /// use. The pushed values here are a signature and a script.
+    fn push(bytes: &[u8]) -> Vec<u8> {
+        let mut encoded = match bytes.len() {
+            length @ 2..=0x4b => vec![u8::try_from(length).unwrap()],
+            length @ 0x4c..=0xff => vec![0x4c, u8::try_from(length).unwrap()],
+            length => {
+                let mut prefix = vec![0x4d];
+                prefix.extend(u16::try_from(length).unwrap().to_le_bytes());
+                prefix
+            }
+        };
+        encoded.extend(bytes);
+        encoded
+    }
+    /// A v7 transaction with these legacy and PQ inputs and outputs, whose deltas say it
+    /// pays `fee`. Its transparent delta counts legacy and PQ entries alike, so it is the
+    /// fee for a transaction with no shielded parts.
+    fn v7(
+        inputs: Vec<Input>,
+        outputs: Vec<Output>,
+        pq_inputs: Vec<PqInput>,
+        pq_outputs: Vec<PqOutput>,
+        fee: i64,
+    ) -> Result<Transaction> {
+        Ok(Transaction::V7 {
+            network_upgrade: NetworkUpgrade::Nu8,
+            lock_time: LockTime::unlocked(),
+            expiry_height: Height(0),
+            inputs,
+            outputs,
+            sapling_shielded_data: None,
+            orchard_shielded_data: None,
+            ironwood_shielded_data: None,
+            v7_fields: Box::new(V7Fields {
+                value_deltas: ValueDeltas {
+                    transparent: Amount::<NegativeAllowed>::try_from(fee)?,
+                    fee: Amount::<NegativeAllowed>::try_from(-fee)?,
+                    ..ValueDeltas::default()
+                },
+                coinbase: None,
+                pq_inputs,
+                pq_outputs,
+            }),
+        })
+    }
+
+    let _guard = zakura_test::init();
+    let maturity = transparent::MIN_TRANSPARENT_COINBASE_MATURITY;
+    // NU8, which activates v7 transactions and the PQ inputs and outputs they carry, activates
+    // a few blocks after the first coinbase output matures, so the pool can refuse them first.
+    let nu8 = Height(maturity + 4);
+    let net = Network::new_regtest(RegtestParameters {
+        activation_heights: ConfiguredActivationHeights {
+            nu5: Some(1),
+            nu8: Some(nu8.0),
+            ..Default::default()
+        },
+        // NU8 is also this chain's NU6.1 activation block, whose coinbase pays a lockbox
+        // disbursement out of that block's own lockbox deposit.
+        funding_streams: Some(vec![ConfiguredFundingStreams {
+            height_range: Some(nu8..Height(1_000)),
+            recipients: Some(vec![ConfiguredFundingStreamRecipient {
+                receiver: FundingStreamReceiver::Deferred,
+                numerator: 1,
+                addresses: None,
+            }]),
+        }]),
+        lockbox_disbursements: Some(vec![ConfiguredLockboxDisbursement {
+            address: "t2RnBRiqrN1nW4ecZs1Fj3WWjNdnSs4kiX8".to_string(),
+            amount: Amount::new(1_000_000),
+        }]),
+        ..Default::default()
+    });
+    let miner = Address::from_script_hash(NetworkKind::Regtest, OP_TRUE_SCRIPT_HASH);
+    let key = PqTestKey::new(1);
+    let body = single_key::body(ParameterSet::Bonsai, &key.public_key())?;
+    let lock = PqLock {
+        parameters: PqParameters::Bonsai,
+        commitment: *output::PqOutput::committing_to(ParameterSet::Bonsai, &body)?.commitment(),
+    };
+    let mut config = os_assigned_rpc_port_config(false, &net)?;
+    config.mempool.debug_enable_at_height = Some(0);
+    config.mempool.implementation = implementation;
+    config.mining.miner_address = Some(miner.to_string().parse()?);
+    config.consensus.checkpoint_sync = false;
+    config.network.initial_testnet_peers.clear();
+    config.network.cache_dir = false.into();
+    // Writing and reading TOML is part of starting this real node.
+    let mut node = testdir()?
+        .with_config(&mut config)?
+        .spawn_child(args!["start"])?
+        .with_timeout(EXTENDED_LAUNCH_DELAY);
+    let rpc = read_listen_addr_from_logs(&mut node, OPENED_RPC_ENDPOINT_MSG)?;
+    node.expect_stdout_line_matches("activating mempool")?;
+    // Keep child pipes drained while RPC work runs; a full log pipe can stall a node.
+    let mut log_readers = Vec::new();
+    for output in [node.stdout.take(), node.stderr.take()]
+        .into_iter()
+        .flatten()
+    {
+        log_readers.push(std::thread::spawn(move || {
+            for line in output {
+                println!("node A: {}", line.expect("read node log"));
+            }
+        }));
+    }
+    let client = RpcRequestClient::new(rpc);
+    let mut matured = Vec::new();
+    for _ in 0..maturity {
+        matured.push(client.mine_proposed_block(&net).await?);
+    }
+
+    // Fund a PQ output from a matured coinbase output, paying the rest back as change.
+    let (outpoint, value) = op_true_coinbase_output(&matured[0], &miner)?;
+    let fee: i64 = 100_000;
+    let pq_value: i64 = 10_000_000;
+    let change = i64::from(value) - pq_value - fee;
+    let funding = v7(
+        vec![Input::PrevOut {
+            outpoint,
+            unlock_script: Script::new(&[0x01, 0x51]),
+            sequence: u32::MAX,
+        }],
+        vec![Output::new(change.try_into()?, miner.script())],
+        Vec::new(),
+        vec![PqOutput {
+            value: pq_value.try_into()?,
+            lock,
+        }],
+        fee,
+    )?;
+
+    // The next block is the last block before NU8, so the pool refuses the v7 funding with
+    // its PQ output.
+    while client.mine_proposed_block(&net).await?.coinbase_height() < Some(Height(nu8.0 - 2)) {}
+    let refusal = client
+        .send_raw_transaction(&funding)
+        .await
+        .expect_err("v7 transactions and PQ outputs are refused before NU8");
+    let wrong_branch =
+        zakura_consensus::error::TransactionError::WrongConsensusBranchId.to_string();
+    assert!(refusal.to_string().contains(&wrong_branch), "{refusal}");
+    client.mine_proposed_block(&net).await?;
+    client.send_raw_transaction(&funding).await?;
+    let block = client.mine_proposed_block(&net).await?;
+    assert!(block
+        .transactions
+        .iter()
+        .any(|tx| tx.hash() == funding.hash()));
+    assert_pq_rpc_bytes(&client, &funding).await?;
+
+    // The PQ coin's outpoint follows the funding transaction's legacy outputs.
+    let pq_outpoint = OutPoint {
+        hash: funding.hash(),
+        index: u32::try_from(funding.outputs().len())?,
+    };
+
+    // The address RPCs find the mined coin by its PQ address.
+    let funded_height = block
+        .coinbase_height()
+        .ok_or_else(|| eyre!("mined blocks have a coinbase height"))?;
+    let pq_address = PqAddress::new(NetworkKind::Regtest, lock).to_string();
+    assert!(pq_address.starts_with("turegtest1"));
+    let address_call = |method: &'static str, addresses: Vec<String>| {
+        let client = &client;
+        async move {
+            let addresses = serde_json::json!([{ "addresses": addresses }]);
+            client
+                .json_result_from_call::<serde_json::Value>(method, addresses.to_string())
+                .await
+                .map_err(|e| eyre!(e))
+        }
+    };
+    assert_eq!(
+        address_call("getaddressutxos", vec![pq_address.clone()]).await?,
+        serde_json::json!([{
+            "address": pq_address,
+            "txid": funding.hash().to_string(),
+            "outputIndex": pq_outpoint.index,
+            "script": "",
+            "satoshis": pq_value,
+            "height": funded_height.0,
+        }]),
+        "getaddressutxos returns the mined PQ coin"
+    );
+    assert_eq!(
+        address_call("getaddressbalance", vec![pq_address.clone()]).await?,
+        serde_json::json!({ "balance": pq_value, "received": pq_value }),
+        "getaddressbalance counts the mined PQ coin"
+    );
+
+    // A request that names both kinds sums them.
+    let miner_balance = address_call("getaddressbalance", vec![miner.to_string()]).await?;
+    let both_balance = address_call(
+        "getaddressbalance",
+        vec![miner.to_string(), pq_address.clone()],
+    )
+    .await?;
+    for field in ["balance", "received"] {
+        assert_eq!(
+            both_balance[field].as_i64(),
+            miner_balance[field].as_i64().map(|value| value + pq_value),
+            "getaddressbalance adds the PQ coin to the miner's {field}"
+        );
+    }
+
+    // A legacy input may not spend the PQ coin.
+    let wrong_kind = v7(
+        vec![Input::PrevOut {
+            outpoint: pq_outpoint,
+            unlock_script: Script::new(&[0x01, 0x51]),
+            sequence: u32::MAX,
+        }],
+        vec![Output::new((pq_value - fee).try_into()?, miner.script())],
+        Vec::new(),
+        Vec::new(),
+        fee,
+    )?;
+    assert!(
+        client.send_raw_transaction(&wrong_kind).await.is_err(),
+        "a legacy input cannot spend a PQ coin"
+    );
+
+    // Spend the PQ coin with a single-key PQ input.
+    let spent = PqOutput {
+        value: pq_value.try_into()?,
+        lock,
+    };
+    let mut spend = v7(
+        Vec::new(),
+        vec![Output::new((pq_value - fee).try_into()?, miner.script())],
+        vec![PqInput {
+            outpoint: pq_outpoint,
+            sequence: u32::MAX,
+            unlock_script: Script::new(&[]),
+        }],
+        Vec::new(),
+        fee,
+    )?;
+    let digest = spend
+        .v7_pq_input_sighash(&[], &[spent], HashType::ALL, 0)
+        .ok_or_else(|| eyre!("the PQ input has a signature digest"))?;
+    let mut signature = key.sign(
+        &digest.0,
+        output::signing_context(NetworkType::Regtest, ParameterSet::Bonsai),
+    );
+    signature.push(0x01);
+    let mut unlock = push(&signature);
+    unlock.extend(push(&body.0));
+    if let Transaction::V7 { v7_fields, .. } = &mut spend {
+        v7_fields.pq_inputs[0].unlock_script = Script::new(&unlock);
+    }
+    client.send_raw_transaction(&spend).await?;
+    let block = client.mine_proposed_block(&net).await?;
+    assert!(block
+        .transactions
+        .iter()
+        .any(|tx| tx.hash() == spend.hash()));
+    assert_pq_rpc_bytes(&client, &spend).await?;
+
+    // The spend removes the coin from the index and adds the spending transaction.
+    assert_eq!(
+        address_call("getaddressutxos", vec![pq_address.clone()]).await?,
+        serde_json::json!([]),
+        "getaddressutxos omits spent PQ coins"
+    );
+    assert_eq!(
+        address_call("getaddressbalance", vec![pq_address.clone()]).await?,
+        serde_json::json!({ "balance": 0, "received": pq_value }),
+        "getaddressbalance keeps the received total after the spend"
+    );
+    assert_eq!(
+        address_call("getaddresstxids", vec![pq_address]).await?,
+        serde_json::json!([funding.hash().to_string(), spend.hash().to_string()]),
+        "getaddresstxids returns the receive and the spend in chain order"
+    );
+
+    node.kill(false)?;
+    node.wait_with_output()?
+        .assert_failure()?
+        .assert_was_killed()?;
+    for reader in log_readers {
+        reader.join().expect("node log reader finished");
+    }
+    Ok(())
+}
+
+/// A signing key of the one post-quantum parameter set.
+struct PqTestKey(zcash_transparent::pq::bonsai::SigningKey);
+
+impl PqTestKey {
+    fn new(seed: u8) -> Self {
+        use zcash_transparent::pq::bonsai;
+        Self(bonsai::SigningKey::from_seed(
+            bonsai::KeyMode::Regular,
+            &[seed; bonsai::SEED_BYTES],
+        ))
+    }
+    fn public_key(&self) -> Vec<u8> {
+        self.0.public_key().to_vec()
+    }
+    fn sign(&self, message: &[u8], context: &[u8]) -> Vec<u8> {
+        self.0.sign(message, context).unwrap()
+    }
+}
+
+/// Checks the full serialized transaction, because its v7 transaction ID excludes authorization.
+async fn assert_pq_rpc_bytes(client: &RpcRequestClient, transaction: &Transaction) -> Result<()> {
+    let raw: HexData = client
+        .json_result_from_call(
+            "getrawtransaction",
+            format!(r#"["{}", 0]"#, transaction.hash()),
+        )
+        .await
+        .map_err(|e| eyre!(e))?;
+    assert_eq!(
+        raw.0,
+        transaction.zcash_serialize_to_vec()?,
+        "RPC preserves complete authorization bytes"
+    );
+    let decoded: Transaction = raw.0.as_slice().zcash_deserialize_into()?;
+    assert_eq!(decoded, *transaction);
+    Ok(())
 }

@@ -12,12 +12,9 @@ use zakura_chain::transparent;
 // classifier) are shared with the transaction verifier, which applies them to mempool
 // transactions *before* script verification, so the two paths can't drift apart.
 pub(super) use zakura_script::standard::{
-    are_inputs_standard, standard_script_kind, MAX_STANDARD_SCRIPTSIG_SIZE,
+    are_inputs_standard, standard_script_kind, MAX_STANDARD_PQ_SCRIPTSIG_SIZE,
+    MAX_STANDARD_SCRIPTSIG_SIZE, MAX_STANDARD_TX_SIGOPS,
 };
-
-/// Maximum number of signature operations allowed per standard transaction (zcashd `MAX_STANDARD_TX_SIGOPS`).
-/// <https://github.com/zcash/zcash/blob/v6.11.0/src/policy/policy.h#L22>
-pub(super) const MAX_STANDARD_TX_SIGOPS: u32 = 4000;
 
 /// Maximum number of public keys allowed in a standard multisig script.
 /// <https://github.com/zcash/zcash/blob/v6.11.0/src/policy/policy.cpp#L46-L48>
@@ -33,4 +30,96 @@ pub(super) fn p2pkh_lock_script(hash: &[u8; 20]) -> transparent::Script {
     s.push(0x88);
     s.push(0xac);
     transparent::Script::new(&s)
+}
+
+#[cfg(test)]
+mod pq_tests {
+    use zcash_script::{
+        pq::{OP_CHECKPQSIG, OP_CHECKPQSIGADD},
+        script::Code,
+    };
+    use zcash_transparent::pq::{output::PqOutput, ParameterSet};
+
+    use zcash_script::pq::MAX_INPUT_CHECKS;
+
+    use super::MAX_STANDARD_PQ_SCRIPTSIG_SIZE;
+
+    /// Pushes `data`, at least 2 bytes long, with its shortest prefix, as PQ inputs must.
+    fn push(data: &[u8]) -> Vec<u8> {
+        let mut bytes = match data.len() {
+            // Each length fits the prefix it is matched to.
+            len @ 2..=0x4b => vec![len as u8],
+            len @ 0x4c..=0xff => vec![0x4c, len as u8],
+            len => [&[0x4d][..], &(len as u16).to_le_bytes()].concat(),
+        };
+        bytes.extend_from_slice(data);
+        bytes
+    }
+
+    /// The input script of a `k`-of-`n` Bonsai spend in which the first `k` keys sign,
+    /// and the script it reveals, written as the design document's thresholds are.
+    fn threshold_spend(k: u8, n: u8) -> (Vec<u8>, Code) {
+        let parameters = ParameterSet::Bonsai;
+        let mut body = Vec::new();
+        for key in 0..n {
+            body.extend(push(&vec![key; parameters.public_key_bytes()]));
+            body.push(if key == 0 {
+                OP_CHECKPQSIG
+            } else {
+                OP_CHECKPQSIGADD
+            });
+        }
+        // OP_1 through OP_16 encode small thresholds. Larger ones need a data push.
+        if k <= 16 {
+            body.push(0x50 + k);
+        } else {
+            body.extend([1, k]);
+        }
+        body.push(0x9c); // OP_NUMEQUAL
+        let body = Code(body);
+
+        // The first key's slot is pushed last, since the script checks it first.
+        let signature = vec![1; parameters.signature_bytes() + 1];
+        let mut input: Vec<u8> = (0..n)
+            .rev()
+            .flat_map(|key| {
+                if key < k {
+                    push(&signature)
+                } else {
+                    vec![0x00]
+                }
+            })
+            .collect();
+        input.extend(push(&body.0));
+        (input, body)
+    }
+
+    #[test]
+    fn relay_and_consensus_have_distinct_pq_input_size_limits() {
+        assert_eq!(MAX_STANDARD_PQ_SCRIPTSIG_SIZE, 166_912);
+        assert_eq!(zcash_script::pq::MAX_INPUT_SCRIPT_BYTES, 170 * 1024);
+    }
+
+    #[test]
+    fn every_threshold_within_the_check_limit_fits_the_standard_size() {
+        let limit = u8::try_from(MAX_INPUT_CHECKS).unwrap();
+        // The design document's 2-of-3, then every k-of-k up to the check limit.
+        for (k, n) in [(2, 3)].into_iter().chain((1..=limit).map(|k| (k, k))) {
+            let (input, body) = threshold_spend(k, n);
+            let spend = PqOutput::committing_to(ParameterSet::Bonsai, &body)
+                .expect("the body is far below the script size limit")
+                .authenticate_spend(&input)
+                .expect("the input pushes the committed body last");
+            assert_eq!(spend.sig_op_count(), u32::from(k), "{k}-of-{n}");
+            assert!(
+                input.len() <= MAX_STANDARD_PQ_SCRIPTSIG_SIZE,
+                "a {k}-of-{n} input is {} bytes",
+                input.len(),
+            );
+        }
+    }
+
+    // The standard bound is tighter than the consensus bound on a PQ input.
+    const _: () =
+        assert!(super::MAX_STANDARD_PQ_SCRIPTSIG_SIZE < zcash_script::pq::MAX_INPUT_SCRIPT_BYTES);
 }

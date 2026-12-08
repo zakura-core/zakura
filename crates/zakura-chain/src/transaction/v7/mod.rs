@@ -1,8 +1,9 @@
 //! The v7 extensible transaction format of [ZIP 248].
 //!
-//! A [`Transaction::V7`] represents the bundles ZIP 248 registers. Its Sapling, Orchard,
-//! and Ironwood bundles carry their balancing values as their value balances; its
-//! [`V7Fields`] carry the other value pool deltas and the coinbase bundle.
+//! A [`Transaction::V7`] represents the bundles ZIP 248 registers. Its transparent bundle
+//! also carries post-quantum (PQ) inputs and outputs after the legacy ones. Its Sapling, Orchard, and Ironwood bundles carry
+//! their balancing values as their value balances; its [`V7Fields`] carry the other value
+//! pool deltas, the coinbase bundle, and the PQ inputs and outputs.
 //!
 //! The private children hold the encoding (`codec`), the transaction identifier and
 //! authorizing data commitment (`digest`), and the signature digests (`sighash`).
@@ -14,21 +15,25 @@ mod deltas;
 mod digest;
 mod fields;
 mod registry;
+mod rules;
 mod sighash;
 
 #[cfg(test)]
 mod tests;
 
 pub use fields::{
-    CoinbaseBundle, CoinbaseError, MinerPoll, MinerSignal, V7Fields, ValueDeltas,
-    MAX_COINBASE_DATA_LEN,
+    CoinbaseBundle, CoinbaseError, LockboxDeposit, LockboxId, MinerPoll, MinerSignal, V7Fields,
+    ValueDeltas, MAX_COINBASE_DATA_LEN,
 };
+pub use registry::BundleKind;
+pub use rules::{RuleCheckError, TransactionRuleError};
 pub use sighash::{ShieldedBundle, ShieldedSighashes};
 
-pub(crate) use codec::{read, V7_VERSION_GROUP_ID};
+pub(crate) use codec::{read, SIGHASH_INFO_V0, V7_VERSION_GROUP_ID};
 pub(crate) use sighash::V7SighashCache;
 
 use crate::{
+    amount::{Amount, NegativeAllowed},
     block, orchard,
     parameters::NetworkUpgrade,
     sapling,
@@ -90,13 +95,49 @@ impl<'a> V7Ref<'a> {
     }
 
     /// Returns `true` if the transaction has a transparent effecting bundle: a v7
-    /// transparent bundle with neither inputs nor outputs is encoded by omitting it.
+    /// transparent bundle with no legacy or post-quantum (PQ) inputs or outputs is
+    /// encoded by omitting it.
     fn has_transparent_effects(&self) -> bool {
-        !(self.inputs.is_empty() && self.outputs.is_empty())
+        !(self.inputs.is_empty() && self.outputs.is_empty()) || self.fields.has_pq()
+    }
+
+    /// Returns `true` if the transaction has transparent authorizing data, which it has
+    /// exactly when it has a legacy or PQ input.
+    fn has_transparent_auth(&self) -> bool {
+        !(self.inputs.is_empty() && self.fields.pq_inputs.is_empty())
     }
 
     /// Returns the authorizing data commitment.
     pub(crate) fn authorizing_digest(&self) -> AuthDigest {
         AuthDigest(self.auth_digest())
+    }
+
+    /// Returns `mValuePoolDeltas` in encoding order, which omits zero deltas.
+    pub(crate) fn value_pool_deltas(&self) -> Vec<(BundleKind, Amount<NegativeAllowed>)> {
+        self.pool_deltas().nonzero()
+    }
+
+    /// Returns the bundles that have an entry in any of the transaction's maps, in bundle
+    /// type order.
+    pub(crate) fn bundles(&self) -> Vec<BundleKind> {
+        let deltas = &self.fields.value_deltas;
+        [
+            (
+                BundleKind::Transparent,
+                self.has_transparent_effects() || !deltas.transparent.is_zero(),
+            ),
+            (
+                BundleKind::Coinbase,
+                self.fields.coinbase.is_some() || !deltas.coinbase.is_zero(),
+            ),
+            (BundleKind::Sapling, self.sapling.is_some()),
+            (BundleKind::Orchard, self.orchard.is_some()),
+            (BundleKind::Ironwood, self.ironwood.is_some()),
+            (BundleKind::Fee, !deltas.fee.is_zero()),
+            (BundleKind::Nsm, !deltas.nsm.is_zero()),
+        ]
+        .into_iter()
+        .filter_map(|(bundle, present)| present.then_some(bundle))
+        .collect()
     }
 }

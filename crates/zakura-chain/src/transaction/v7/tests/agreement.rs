@@ -1,5 +1,5 @@
 //! Deterministic byte mutations of the known-answer vectors, which the v7 decoder and
-//! `zcash_primitives` must accept or reject alike, apart from two known divergences:
+//! `zcash_primitives` must accept or reject alike, apart from three known divergences:
 //!
 //! - The decoder keeps an Orchard or Ironwood action's `rk` as bytes and rejects only the
 //!   identity, as for v5 and v6, while `zcash_primitives` rejects any encoding that is
@@ -10,8 +10,15 @@
 //!   transparent or coinbase delta without its bundle, and a coinbase transaction that
 //!   spends from a pool, except Sapling spends, which both decoders reject), bundle
 //!   availability (an NSM delta), and the ZIP 203 expiry height range.
+//! - The decoder rejects a coinbase `blockHeight` above `Height::MAX`, which
+//!   `zcash_primitives` accepts up to 2^32 - 1. Consensus requires the block's own
+//!   height, so no valid block has one.
 
-use crate::transaction::Transaction;
+use crate::{
+    block,
+    serialization::SerializationError,
+    transaction::{v7::CoinbaseError, Transaction},
+};
 
 use super::{
     breaks_rule_checked_at_consensus, coinbase::v7_coinbase_envelope, common_read, decode,
@@ -102,10 +109,12 @@ enum Outcome {
     InvalidRk,
     /// The second known divergence: a rule the decoder leaves to consensus.
     ConsensusRule,
+    /// The third known divergence: a coinbase `blockHeight` above `Height::MAX`.
+    CoinbaseHeightAboveMax,
 }
 
 /// Decodes `bytes` with both decoders, returning a description of any divergence other
-/// than the two known ones.
+/// than the three known ones.
 fn compare(bytes: &[u8]) -> Result<Outcome, String> {
     let zakura = decode(bytes);
     let common = common_read(bytes);
@@ -119,6 +128,14 @@ fn compare(bytes: &[u8]) -> Result<Outcome, String> {
             if breaks_rule_checked_at_consensus(tx) && is_bundle_rule_error(error) =>
         {
             Ok(Outcome::ConsensusRule)
+        }
+        (Err(SerializationError::Parse(message)), Ok(tx))
+            if *message == CoinbaseError::BlockHeightOutOfRange.message()
+                && tx.coinbase_bundle().is_some_and(|bundle| {
+                    u32::from(bundle.block_height()) > block::Height::MAX.0
+                }) =>
+        {
+            Ok(Outcome::CoinbaseHeightAboveMax)
         }
         _ => Err(format!(
             "zakura {:?}, zcash_primitives {:?}",
@@ -278,6 +295,26 @@ fn bundle_local_rules_are_the_known_divergence() {
             compare(&envelope.encode()),
             Ok(Outcome::ConsensusRule),
             "{case}"
+        );
+    }
+}
+
+/// A coinbase `blockHeight` above `Height::MAX` is the known divergence, and
+/// `Height::MAX` itself is accepted by both decoders.
+#[test]
+fn coinbase_height_above_max_is_the_known_divergence() {
+    let _init_guard = zakura_test::init();
+
+    let max = block::Height::MAX.0;
+    assert_eq!(
+        compare(&v7_coinbase_envelope(max).encode()),
+        Ok(Outcome::BothAccept)
+    );
+    for height in [max + 1, u32::MAX] {
+        assert_eq!(
+            compare(&v7_coinbase_envelope(height).encode()),
+            Ok(Outcome::CoinbaseHeightAboveMax),
+            "{height}"
         );
     }
 }

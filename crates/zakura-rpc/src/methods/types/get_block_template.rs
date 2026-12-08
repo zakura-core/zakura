@@ -800,6 +800,10 @@ pub struct MinerParams {
 
     /// The gateway the coinbase names, when the miner announces one.
     mesh_commitment: Option<MinerMeshCommitment>,
+
+    /// Whether coinbases may pay the miner through Ironwood. See
+    /// [`Self::disable_ironwood_rewards`].
+    ironwood_rewards: bool,
 }
 
 /// Builds the coinbase input data for a block Zakura constructs.
@@ -848,6 +852,7 @@ impl MinerParams {
             // The gateway is set at startup: this node's ID or the relay
             // `mining.miner_mesh_gateways` names.
             mesh_commitment: None,
+            ironwood_rewards: true,
         })
     }
 
@@ -876,6 +881,18 @@ impl MinerParams {
         self.mesh_commitment = Some(commitment);
     }
 
+    /// Returns whether coinbases may pay the miner through Ironwood.
+    pub(crate) fn ironwood_rewards(&self) -> bool {
+        self.ironwood_rewards
+    }
+
+    /// Makes every coinbase pay the miner address's transparent receiver, even after NU6.3,
+    /// when it would otherwise pay the address's Ironwood receiver. A coinbase for an address
+    /// without a transparent receiver then fails to build.
+    pub fn disable_ironwood_rewards(&mut self) {
+        self.ironwood_rewards = false;
+    }
+
     /// Randomizes the memo.
     pub fn randomize_memo(&mut self) {
         let mut random = [0u8; 512];
@@ -898,6 +915,7 @@ impl From<MinerAddress> for MinerParams {
             data: None,
             memo: None,
             mesh_commitment: None,
+            ironwood_rewards: true,
         }
     }
 }
@@ -988,8 +1006,18 @@ where
         mined_block_sender: Option<mpsc::UnboundedSender<EarlyMinedBlock>>,
     ) -> Self {
         let optimistic_block_inventory = conf.optimistic_block_inventory;
+        let miner_params = MinerParams::new(net, conf)
+            .inspect_err(|error| {
+                if !matches!(error, MinerParamsError::MissingAddr) {
+                    tracing::warn!(
+                        %error,
+                        "refused the configured mining.miner_address: getblocktemplate is unavailable"
+                    );
+                }
+            })
+            .ok();
         Self {
-            miner_params: MinerParams::new(net, conf).ok(),
+            miner_params,
             block_verifier_router,
             prepared_candidates: PreparedCandidateResolver::default(),
             sync_status,
@@ -1150,6 +1178,14 @@ where
     pub(crate) fn set_mesh_commitment(&mut self, commitment: MinerMeshCommitment) {
         if let Some(miner_params) = &mut self.miner_params {
             miner_params.set_mesh_commitment(commitment);
+        }
+    }
+
+    /// Makes every coinbase this handler builds pay the miner's transparent receiver. See
+    /// [`MinerParams::disable_ironwood_rewards`].
+    pub(crate) fn disable_ironwood_rewards(&mut self) {
+        if let Some(miner_params) = &mut self.miner_params {
+            miner_params.disable_ironwood_rewards();
         }
     }
 

@@ -931,10 +931,10 @@ async fn a_block_enforces_twenty_checks_per_pq_input() {
     assert!(exceeds_check_budget(&result), "{result:?}");
 }
 
-/// A body that duplicates its one signature runs two checks, but the input script is
-/// `L = 7_903` bytes long, which pays for `floor(L / 7_812) = 1` check.
+/// A body that duplicates its one signature to run two checks is refused at the copy,
+/// because `OP_DUP` copies at most 520 bytes in a PQ script.
 #[tokio::test]
-async fn a_copied_signature_pays_for_one_check() {
+async fn a_copied_signature_is_refused_at_the_copy() {
     use zcash_script::pq::{OP_CHECKPQSIG, OP_CHECKPQSIGVERIFY};
     const OP_DUP: u8 = 0x76;
 
@@ -946,10 +946,16 @@ async fn a_copied_signature_pays_for_one_check() {
     body.extend(push(&KEY.public_key()));
     body.push(OP_CHECKPQSIG);
     let spend = signed_spend_with_body(Code(body), 1);
-    assert_eq!(spend.transaction.pq_inputs()[0].unlock_script.as_raw_bytes().len(), 7_903);
 
     let result = verify_block(&spend, &network(Some(ACTIVATION)), ACTIVATION).await;
-    assert!(exceeds_check_budget(&result), "{result:?}");
+    assert!(
+        matches!(
+            &result,
+            Err(TransactionError::Script(zakura_script::Error::Pq(message)))
+                if message.contains("OP_DUP and OP_IFDUP take at most 520 bytes")
+        ),
+        "{result:?}"
+    );
 }
 
 /// A 2-of-21 names more keys than the 20 checks an input may run, but empty signatures run

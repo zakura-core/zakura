@@ -2286,7 +2286,7 @@ mod pq_conformance {
     use zcash_protocol::consensus::NetworkType;
     use zcash_script::pq::{
         MAX_ARGUMENT_BYTES, MAX_BODY_BYTES, MAX_INPUT_CHECKS, MAX_INPUT_SCRIPT_BYTES,
-        MAX_STACK_BYTES, OP_CHECKPQSIG, OP_CHECKPQSIGADD, OP_CHECKPQSIGVERIFY, SIGHASH_ALL,
+        OP_CHECKPQSIG, OP_CHECKPQSIGADD, OP_CHECKPQSIGVERIFY, SIGHASH_ALL,
     };
     use zcash_transparent::pq::{bonsai, output, ParameterSet};
 
@@ -2631,9 +2631,9 @@ mod pq_conformance {
         }
     }
 
-    /// Input push rules, argument/body/stack/opcount limits, `MINIMALIF`, clean stack,
-    /// legacy opcode prohibition (and FOOT-008 key data), disabled opcodes, and `OP_CLTV`
-    /// exercised through `CachedFfiTransaction::is_valid_pq`.
+    /// Input push rules, argument/body/opcount limits, the 520-byte DUP limit, `MINIMALIF`,
+    /// clean stack, legacy opcode prohibition (and FOOT-008 key data), disabled opcodes, and
+    /// `OP_CLTV` exercised through `CachedFfiTransaction::is_valid_pq`.
     ///
     /// Properties: N-T8, PP-41..PP-65, PP-28, PP-144.
     #[test]
@@ -2796,26 +2796,22 @@ mod pq_conformance {
             Err(Error::Pq(_))
         ));
 
-        // Combined primary + alternate stack byte limit: 1,048,576 accepts; 1,048,577 rejects.
-        // Start with [pad, 3*7813B] (~25 KiB input script, well within the 170 KiB cap), duplicate
-        // onto both altstack (10 items) and main stack (124 items) so combined bytes hit `total`.
-        let on_alt = [
-            &[0x6fu8; 4][..], // 4 * OP_3DUP -> [pad, 15 * 7813B]
-            &[0x6b; 10],      // 10 * OP_TOALTSTACK -> main [pad, 5], alt [10]
-            &[0x6f; 39],      // 39 * OP_3DUP -> main [pad, 122], alt [10]
-            &[0x6e; 1],       // 1 * OP_2DUP -> peak: main [pad, 124] + alt [10] = pad + 134 * 7813B
-            &[0x6d; 62],      // 62 * OP_2DROP -> main [pad]
-            &[0x6c; 10],      // 10 * OP_FROMALTSTACK -> main [pad, 10]
-            &[0x6d; 5],       // 5 * OP_2DROP -> main [pad] (truthy, clean stack)
-        ]
-        .concat();
-        for (total, should_pass) in [(MAX_STACK_BYTES, true), (MAX_STACK_BYTES + 1, false)] {
-            let pad = total - 134 * MAX_ARGUMENT_BYTES;
-            let mut args = vec![vec![3u8; pad]];
-            args.extend(vec![vec![3u8; MAX_ARGUMENT_BYTES]; 3]);
-            let res = eval(&args, &on_alt);
-            assert_eq!(res.is_ok(), should_pass, "stack bytes = {total}: {res:?}");
-        }
+        // OP_DUP copies at most 520 bytes and OP_3DUP is refused, so no body can copy its way
+        // to the stack byte limit. A DUP in a branch that does not run copies nothing.
+        let dup_drop = [0x76u8, 0x75];
+        assert_eq!(eval(&[vec![3; 520]], &dup_drop), Ok(()));
+        assert!(matches!(
+            eval(&[vec![3; 521]], &dup_drop),
+            Err(Error::Pq(_))
+        ));
+        assert_eq!(
+            eval(&[vec![3; MAX_ARGUMENT_BYTES]], &[0x00, 0x63, 0x76, 0x68]),
+            Ok(())
+        );
+        assert!(matches!(
+            eval(&[vec![1], vec![1], vec![1]], &[0x6f, 0x6d, 0x6d, 0x75]),
+            Err(Error::Pq(_))
+        ));
 
         // OP_CHECKLOCKTIMEVERIFY through `is_valid_pq`.
         let cltv_50 = [minimal_push(&[50]), vec![0xb1, 0x75, 0x51]].concat();
@@ -2841,8 +2837,8 @@ mod pq_conformance {
         ));
     }
 
-    /// Check budget boundaries (`15,623` vs `15,624` bytes for two checks of a copied signature;
-    /// 20 vs 21 checks cap) and 2-of-3 threshold subsets through `CachedFfiTransaction::is_valid_pq`.
+    /// A copied signature refused at the copy whatever the input pays for, the 20 vs 21 checks
+    /// cap, and 2-of-3 threshold subsets through `CachedFfiTransaction::is_valid_pq`.
     ///
     /// Properties: N-T8, PP-3, PP-46, PP-67, PP-78, PP-79, PP-100.
     #[test]
@@ -2852,7 +2848,8 @@ mod pq_conformance {
         let pk2 = KEY2.public_key();
         let pk3 = KEY3.public_key();
 
-        // 1. Copied signature checked twice: L = 15,623 -> budget 1 (reject); L = 15,624 -> budget 2 (accept).
+        // 1. Copied signature checked twice: OP_DUP copies at most 520 bytes, so the copy is
+        // refused whether the input pays for one check (L = 15,623) or two (L = 15,624).
         let dup_body = [
             vec![0x76], // OP_DUP
             minimal_push(&pk1),
@@ -2865,12 +2862,16 @@ mod pq_conformance {
         let (_, _, d_dup) = base_tx(c_dup, LockTime::unlocked(), u32::MAX);
         let sig_dup = sign_for(&KEY1, &d_dup, NetworkType::Regtest, SIGHASH_ALL);
         let fixed = input_script(&[vec![], sig_dup.clone()], &dup_body).len();
-        for (target_len, should_pass) in [(15_623usize, false), (15_624, true)] {
+        for target_len in [15_623usize, 15_624] {
             let pad = target_len - fixed - 2;
             let raw = input_script(&[vec![0x55; pad], sig_dup.clone()], &dup_body);
             assert_eq!(raw.len(), target_len);
             let res = eval_raw(&raw, c_dup, LockTime::unlocked(), u32::MAX, &net);
-            assert_eq!(res.is_ok(), should_pass, "L = {target_len}: {res:?}");
+            assert!(
+                matches!(&res, Err(Error::Pq(message))
+                    if message.contains("OP_DUP and OP_IFDUP take at most 520 bytes")),
+                "L = {target_len}: {res:?}"
+            );
         }
 
         // 2. Cap at MAX_INPUT_CHECKS (20): 20 valid checks accept, 21 reject even with budget bytes.

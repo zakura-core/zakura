@@ -1,11 +1,13 @@
-//! One wallet spends five confirmed 10-of-20 PQ coins in one payment.
+//! Fund, authorize, relay, and mine multi-input PQ payments on Regtest.
+
+use std::collections::BTreeSet;
 
 use eyre::{eyre, Result};
 use serde_json::json;
 use zakura_chain::{
     parameters::NetworkKind,
     serialization::{ZcashDeserializeInto, ZcashSerialize},
-    transaction::HashType,
+    transaction::{v7::V7Fields, HashType},
     transparent::{PqAddress, PqInput, PqLock, PqOutput, PqParameters, Script},
 };
 use zakurad::components::mempool::config::Implementation;
@@ -17,17 +19,17 @@ use zcash_script::{
 use zcash_transparent::pq::{bonsai, output as pq_output, ParameterSet};
 
 use super::{
-    node_config, nu8_regtest, output, push_script, signed, testdir, v7_transfer,
-    with_unlock_script, Coin, MiningRpcMethods, Node, OutPoint, P2pStack, TestKey, Transaction,
-    ValueDeltas, ZakuradTestDirExt, SIGHASH_ALL, TEST_TIMEOUT,
+    free_udp_addr, nu8_regtest, output, push_script, signed, v2_node, v7_transfer,
+    with_unlock_script, Coin, MiningRpcMethods, Node, NodeSecretKey, OutPoint, P2pStack, TestKey,
+    Transaction, ValueDeltas, ZakuradTestDirExt, SIGHASH_ALL, TEST_TIMEOUT,
 };
 
-const COINS: usize = 5;
 const COIN_VALUE: u64 = 1_000_000;
-const SPEND_FEE: u64 = 1_100_000;
-const OLD_LIMIT: u64 = 250_000;
+const SPEND_FEE: u64 = 1_400_000;
+const DEFAULT_LIMIT: usize = 500_000;
+const OLD_LIMIT: usize = 250_000;
 
-/// Pushes a public key, signature, empty slot, or body using its shortest length prefix.
+/// Pushes a key, signature, empty slot, byte string, or script with its shortest length prefix.
 fn push(bytes: &mut Vec<u8>, item: &[u8]) {
     match item.len() {
         n @ 0..=75 => bytes.push(u8::try_from(n).unwrap()),
@@ -40,6 +42,13 @@ fn push(bytes: &mut Vec<u8>, item: &[u8]) {
     bytes.extend(item);
 }
 
+fn fields(tx: &mut Transaction) -> &mut V7Fields {
+    let Transaction::V7 { v7_fields, .. } = tx else {
+        unreachable!("fixture builds v7 transactions")
+    };
+    v7_fields
+}
+
 fn fee_deltas(fee: u64) -> Result<ValueDeltas> {
     Ok(ValueDeltas {
         transparent: signed(fee).try_into()?,
@@ -48,20 +57,67 @@ fn fee_deltas(fee: u64) -> Result<ValueDeltas> {
     })
 }
 
-/// Pays five equal PQ outputs and sends the coinbase's change back to the miner.
-fn fund(key: &TestKey, coin: Coin, pq_coin: PqOutput) -> Result<Transaction> {
-    let fee = 20_000;
-    let change = coin.value() - COIN_VALUE * u64::try_from(COINS)? - fee;
+/// A group spends one confirmed output per threshold in one transaction.
+struct Group {
+    thresholds: Vec<(usize, usize)>,
+    pad_to_limit: bool,
+}
+
+impl Group {
+    fn bodies(&self, pubkeys: &[Vec<u8>]) -> Vec<Code> {
+        self.thresholds
+            .iter()
+            .map(|&(required, total)| {
+                let mut body = Vec::new();
+                if self.pad_to_limit {
+                    body.extend([0x75, 0x75]); // OP_DROP twice for the two size-adjusting arguments.
+                }
+                for (i, key) in pubkeys[..total].iter().enumerate() {
+                    push(&mut body, key);
+                    body.push(if i == 0 {
+                        OP_CHECKPQSIG
+                    } else {
+                        OP_CHECKPQSIGADD
+                    });
+                }
+                if total != 1 {
+                    let k = u8::try_from(required).unwrap();
+                    if k <= 16 {
+                        body.push(0x50 + k);
+                    } else {
+                        body.extend([1, k]);
+                    }
+                    body.push(0x9c); // OP_NUMEQUAL
+                }
+                Code(body)
+            })
+            .collect()
+    }
+}
+
+fn pq_coin(body: &Code) -> Result<PqOutput> {
+    Ok(PqOutput {
+        value: COIN_VALUE.try_into()?,
+        lock: PqLock {
+            parameters: PqParameters::Bonsai,
+            commitment: *pq_output::PqOutput::committing_to(ParameterSet::Bonsai, body)
+                .map_err(|e| eyre!("committing to the spending script: {e:?}"))?
+                .commitment(),
+        },
+    })
+}
+
+/// Pays all groups in one confirmed transaction. PQ outpoint numbering follows the legacy change.
+fn fund(key: &TestKey, coin: Coin, outputs: Vec<PqOutput>) -> Result<Transaction> {
+    let fee = 100_000;
+    let change = coin.value() - COIN_VALUE * u64::try_from(outputs.len())? - fee;
     let coins = &[coin];
     let mut tx = v7_transfer(
         coins,
         vec![output(change, key.address().script())?],
         fee_deltas(fee)?,
     );
-    let Transaction::V7 { v7_fields, .. } = &mut tx else {
-        unreachable!()
-    };
-    v7_fields.pq_outputs = vec![pq_coin; COINS];
+    fields(&mut tx).pq_outputs = outputs;
     let signature = key.sign_v7(&tx, coins, 0, SIGHASH_ALL);
     Ok(with_unlock_script(
         tx,
@@ -70,72 +126,149 @@ fn fund(key: &TestKey, coin: Coin, pq_coin: PqOutput) -> Result<Transaction> {
     ))
 }
 
-/// Signs each input's own digest. The two transactions differ only in one slot on the final input.
-fn spends(
-    key: &TestKey,
-    keys: &[bonsai::SigningKey],
-    body: &Code,
-    funding: &Transaction,
-) -> Result<(Transaction, Transaction)> {
-    let paid = COIN_VALUE * u64::try_from(COINS)? - SPEND_FEE;
-    let mut tx = v7_transfer(
-        &[],
-        vec![output(paid, key.address().script())?],
-        fee_deltas(SPEND_FEE)?,
-    );
-    let Transaction::V7 { v7_fields, .. } = &mut tx else {
-        unreachable!()
-    };
-    for i in 0..COINS {
-        v7_fields.pq_inputs.push(PqInput {
-            outpoint: OutPoint {
-                hash: funding.hash(),
-                index: u32::try_from(funding.outputs().len() + i)?,
-            },
-            sequence: u32::MAX,
-            unlock_script: Script::new(&[]),
-        });
-    }
-    let context = pq_output::signing_context(NetworkType::Regtest, ParameterSet::Bonsai);
-    let mut short = Vec::new();
-    for input in 0..COINS {
-        let digest = tx
-            .v7_pq_input_sighash(&[], funding.pq_outputs(), HashType::ALL, input)
-            .ok_or_else(|| eyre!("no signature digest for input {input}"))?;
-        let mut script = Vec::new();
-        // Alternate even and odd key slots. The first key consumes the last pushed slot.
-        for (slot, signer) in keys.iter().enumerate().rev() {
-            let mut sig = Vec::new();
-            if slot % 2 == input % 2 {
-                sig = signer
-                    .sign(&digest.0, context)
-                    .map_err(|e| eyre!("signing input {input}: {e:?}"))?;
-                sig.push(SIGHASH_ALL);
-            }
-            push(&mut script, &sig);
-            if input + 1 == COINS {
-                push(&mut short, if slot == 0 { &[] } else { &sig });
-            }
+/// Keeps the original individual signatures so negative controls can change just one slot.
+struct Payment {
+    unsigned: Transaction,
+    slots: Vec<Vec<Vec<u8>>>,
+    bodies: Vec<Code>,
+    padded: bool,
+}
+
+impl Payment {
+    fn sign(
+        key: &TestKey,
+        keys: &[bonsai::SigningKey],
+        group: &Group,
+        bodies: Vec<Code>,
+        funding: &Transaction,
+        first: usize,
+    ) -> Result<Self> {
+        let n = bodies.len();
+        let paid = COIN_VALUE * u64::try_from(n)? - SPEND_FEE;
+        let mut unsigned = v7_transfer(
+            &[],
+            vec![output(paid, key.address().script())?],
+            fee_deltas(SPEND_FEE)?,
+        );
+        for i in first..first + n {
+            fields(&mut unsigned).pq_inputs.push(PqInput {
+                outpoint: OutPoint {
+                    hash: funding.hash(),
+                    index: u32::try_from(funding.outputs().len() + i)?,
+                },
+                sequence: u32::MAX,
+                unlock_script: Script::new(&[]),
+            });
         }
-        push(&mut script, &body.0);
-        let Transaction::V7 { v7_fields, .. } = &mut tx else {
-            unreachable!()
-        };
-        v7_fields.pq_inputs[input].unlock_script = Script::new(&script);
+        let spent = &funding.pq_outputs()[first..first + n];
+        let context = pq_output::signing_context(NetworkType::Regtest, ParameterSet::Bonsai);
+        let mut slots = Vec::new();
+        for (i, &(k, total)) in group.thresholds.iter().enumerate() {
+            let digest = unsigned
+                .v7_pq_input_sighash(&[], spent, HashType::ALL, i)
+                .ok_or_else(|| eyre!("no signature digest for input {i}"))?;
+            let mut args = vec![Vec::new(); total];
+            for offset in 0..k {
+                let slot = (i * k + offset) % total;
+                let mut sig = keys[slot]
+                    .sign(&digest.0, context)
+                    .map_err(|e| eyre!("signing input {i}: {e:?}"))?;
+                sig.push(SIGHASH_ALL);
+                args[slot] = sig;
+            }
+            slots.push(args);
+        }
+        Ok(Self {
+            unsigned,
+            bodies,
+            slots,
+            padded: group.pad_to_limit,
+        })
     }
-    push(&mut short, &body.0);
-    let mut invalid = tx.clone();
-    let Transaction::V7 { v7_fields, .. } = &mut invalid else {
-        unreachable!()
-    };
-    v7_fields.pq_inputs[COINS - 1].unlock_script = Script::new(&short);
-    let bytes = tx.zcash_serialize_to_vec()?;
-    assert!(
-        (250_001..=500_000).contains(&bytes.len()),
-        "signed spend is {} bytes",
-        bytes.len()
-    );
-    Ok((bytes.zcash_deserialize_into()?, invalid))
+
+    /// Distributes padding evenly across the six pushes in the three-input boundary case.
+    /// Their three-byte length prefixes are unchanged at both tested sizes.
+    fn encode(&self, slots: &[Vec<Vec<u8>>], extra: usize) -> Transaction {
+        let mut tx = self.unsigned.clone();
+        let count = self.bodies.len() * 2;
+        for (i, ((input, args), body)) in fields(&mut tx)
+            .pq_inputs
+            .iter_mut()
+            .zip(slots)
+            .zip(&self.bodies)
+            .enumerate()
+        {
+            let mut script = Vec::new();
+            for sig in args.iter().rev() {
+                push(&mut script, sig);
+            }
+            if self.padded {
+                for j in 0..2 {
+                    let n = 300 + extra / count + usize::from(i * 2 + j < extra % count);
+                    assert!(n <= zcash_script::pq::MAX_ARGUMENT_BYTES);
+                    push(&mut script, &vec![0x42; n]);
+                }
+            }
+            push(&mut script, &body.0);
+            assert!(script.len() <= 163 * 1024);
+            input.unlock_script = Script::new(&script);
+        }
+        tx
+    }
+
+    fn valid(&self) -> Result<Transaction> {
+        let base = self.encode(&self.slots, 0);
+        let tx = if self.padded {
+            self.encode(&self.slots, DEFAULT_LIMIT - base.zcash_serialized_size())
+        } else {
+            base
+        };
+        let bytes = tx.zcash_serialize_to_vec()?;
+        assert!(
+            (OLD_LIMIT + 1..=DEFAULT_LIMIT).contains(&bytes.len()),
+            "signed spend is {} bytes",
+            bytes.len()
+        );
+        if self.padded {
+            assert_eq!(bytes.len(), DEFAULT_LIMIT);
+        }
+        Ok(bytes.zcash_deserialize_into()?)
+    }
+}
+
+/// Reads the actual PQ address index, since gettxout cannot report PQ outputs.
+async fn check_coins(
+    node: &Node,
+    tx: &Transaction,
+    spent: &[PqOutput],
+    present: bool,
+) -> Result<()> {
+    let addresses: BTreeSet<_> = spent
+        .iter()
+        .map(|c| PqAddress::new(NetworkKind::Regtest, c.lock).to_string())
+        .collect();
+    let rows = node
+        .call(
+            "getaddressutxos",
+            json!([{ "addresses": addresses }]).to_string(),
+        )
+        .await?;
+    let entries = rows
+        .as_array()
+        .ok_or_else(|| eyre!("expected a list of coins"))?;
+    for input in tx.pq_inputs() {
+        let out = input.outpoint;
+        assert_eq!(
+            entries
+                .iter()
+                .any(|coin| coin["txid"] == out.hash.to_string()
+                    && coin["outputIndex"] == out.index
+                    && coin["satoshis"] == COIN_VALUE),
+            present,
+            "funding outpoint {out:?}"
+        );
+    }
+    Ok(())
 }
 
 pub(crate) async fn five_input_spend() -> Result<()> {
@@ -151,77 +284,116 @@ async fn run() -> Result<()> {
             bonsai::SigningKey::from_seed(bonsai::KeyMode::Regular, &[seed; bonsai::SEED_BYTES])
         })
         .collect();
-    let mut body = Vec::new();
-    for (i, signer) in keys.iter().enumerate() {
-        push(&mut body, &signer.public_key());
-        body.push(if i == 0 {
-            OP_CHECKPQSIG
-        } else {
-            OP_CHECKPQSIGADD
-        });
-    }
-    body.extend([0x5a, 0x9c]); // OP_10 OP_NUMEQUAL
-    let body = Code(body);
-    let lock = PqLock {
-        parameters: PqParameters::Bonsai,
-        commitment: *pq_output::PqOutput::committing_to(ParameterSet::Bonsai, &body)
-            .map_err(|e| eyre!("committing to the threshold script: {e:?}"))?
-            .commitment(),
-    };
-    let address = PqAddress::new(NetworkKind::Regtest, lock);
-    let utxos = json!([{ "addresses": [address.to_string()] }]).to_string();
-    let mut config = node_config(&net)?;
-    config.network.p2p_stack = P2pStack::Legacy;
-    config.mining.miner_address = Some(key.address().to_string().parse()?);
-    config.mempool.implementation = Implementation::Classic;
-    let mut restricted = config.clone();
-    restricted.mempool.max_transaction_bytes = OLD_LIMIT;
-    let node = Node::start(testdir()?, restricted).await?;
+    let pubkeys: Vec<_> = keys.iter().map(|k| k.public_key().to_vec()).collect();
+    let groups = [
+        Group {
+            thresholds: vec![(10, 20); 5],
+            pad_to_limit: false,
+        },
+        Group {
+            thresholds: vec![(20, 20); 3],
+            pad_to_limit: true,
+        },
+        Group {
+            thresholds: vec![(1, 1); 50],
+            pad_to_limit: false,
+        },
+        Group {
+            thresholds: vec![(2, 3), (8, 12), (20, 20), (20, 20)],
+            pad_to_limit: false,
+        },
+    ];
+    let producer_id = NodeSecretKey::from_bytes(&[1; 32]);
+    let addr = free_udp_addr()?;
+    let (dir, mut producer_config) = v2_node(&net, &producer_id, addr, vec![])?;
+    producer_config.mining.miner_address = Some(key.address().to_string().parse()?);
+    let mut classic = producer_config.clone();
+    classic.network.p2p_stack = P2pStack::Legacy;
+    classic.mempool.implementation = Implementation::Classic;
+    let mut restricted = classic.clone();
+    restricted.mempool.max_transaction_bytes = u64::try_from(OLD_LIMIT)?;
+    let node = Node::start(dir, restricted).await?;
     node.rpc.generate(101).await?;
     let coin = key.coin_in(&node.block(2).await?.transactions[0])?;
-    let funding = fund(
-        &key,
-        coin,
-        PqOutput {
-            value: COIN_VALUE.try_into()?,
-            lock,
-        },
-    )?;
+    let bodies: Vec<_> = groups.iter().map(|g| g.bodies(&pubkeys)).collect();
+    let outputs = bodies
+        .iter()
+        .flatten()
+        .map(pq_coin)
+        .collect::<Result<_>>()?;
+    let funding = fund(&key, coin, outputs)?;
     node.mine_with(&net, &[&funding]).await?;
-    let funded = node.call("getaddressutxos", utxos.clone()).await?;
-    let entries = funded
-        .as_array()
-        .ok_or_else(|| eyre!("expected a list of funded coins"))?;
-    assert_eq!(entries.len(), COINS);
-    let (valid, invalid) = spends(&key, &keys, &body, &funding)?;
-    for input in valid.pq_inputs() {
-        assert!(entries
-            .iter()
-            .any(|coin| coin["txid"] == input.outpoint.hash.to_string()
-                && coin["outputIndex"] == input.outpoint.index
-                && coin["satoshis"] == COIN_VALUE));
+    let mut payments = Vec::new();
+    let mut first = 0;
+    for (group, bodies) in groups.iter().zip(bodies) {
+        let payment = Payment::sign(&key, &keys, group, bodies, &funding, first)?;
+        first += payment.bodies.len();
+        let valid = payment.valid()?;
+        payments.push((payment, valid));
     }
-    let reason = node.send_rejected(&valid).await?;
+    let (five, valid) = &payments[0];
+    let reason = node.send_rejected(valid).await?;
     assert!(
         reason.contains("configured mempool maximum of 250000 bytes"),
         "{reason}"
     );
 
-    // Reopen the funded chain so both implementations see the exact same signed bytes.
-    config.mempool.implementation = Implementation::Core;
-    let node = Node::spawn(node.stop()?.replace_config(&mut config)?).await?;
-    node.rpc.send_raw_transaction(&valid).await?;
+    let node = Node::spawn(node.stop()?.replace_config(&mut classic)?).await?;
+    // The same key signs inputs zero and four. Substitution preserves script length and key order.
+    let mut reused = five.slots.clone();
+    reused[4][0] = five.slots[0][0].clone();
+    let reason = node.send_rejected(&five.encode(&reused, 0)).await?;
+    assert!(reason.contains("non-empty PQ signature failed"), "{reason}");
+    reused[4][0].clear();
+    let reason = node.send_rejected(&five.encode(&reused, 0)).await?;
+    assert!(
+        reason.contains("PQ spending script evaluated to false"),
+        "{reason}"
+    );
+    check_coins(&node, valid, &funding.pq_outputs()[..5], true).await?;
+    node.rpc.send_raw_transaction(valid).await?;
     node.wait_for_mempool(valid.hash()).await?;
 
-    config.mempool.implementation = Implementation::Classic;
-    let node = Node::spawn(node.stop()?.replace_config(&mut config)?).await?;
-    let reason = node.send_rejected(&invalid).await?;
-    assert!(reason.contains("post-quantum input failed"), "{reason}");
-    assert_eq!(node.call("getaddressutxos", utxos.clone()).await?, funded);
-    node.mine_with(&net, &[&valid]).await?;
-    assert_eq!(node.call("getaddressutxos", utxos).await?, json!([]));
-    let payment = node.tx_out(Coin::of(&valid, 0)?.outpoint).await?;
-    assert!(!payment.is_null(), "the mined payment is unspent");
-    node.stop()?;
+    let miner = Node::spawn(node.stop()?.replace_config(&mut producer_config)?).await?;
+    let (dir, mut peer_config) = v2_node(
+        &net,
+        &NodeSecretKey::from_bytes(&[2; 32]),
+        free_udp_addr()?,
+        vec![format!("{}@{addr}", producer_id.public())],
+    )?;
+    peer_config.mining.miner_address = None;
+    let peer = Node::start(dir, peer_config).await?;
+    peer.wait_for_tip_of(&miner).await?;
+    let mut first = 0;
+    for (payment, tx) in payments {
+        let spent = &funding.pq_outputs()[first..first + payment.bodies.len()];
+        first += spent.len();
+        check_coins(&peer, &tx, spent, true).await?;
+        if payment.padded {
+            let extra =
+                DEFAULT_LIMIT + 1 - payment.encode(&payment.slots, 0).zcash_serialized_size();
+            let over = payment.encode(&payment.slots, extra);
+            assert_eq!(over.zcash_serialized_size(), DEFAULT_LIMIT + 1);
+            let reason = peer.send_rejected(&over).await?;
+            assert!(
+                reason.contains("500001 bytes") && reason.contains("500000 bytes"),
+                "{reason}"
+            );
+        }
+        // Only the non-mining peer receives the RPC submission.
+        peer.rpc.send_raw_transaction(&tx).await?;
+        peer.wait_for_mempool(tx.hash()).await?;
+        miner.wait_for_mempool(tx.hash()).await?;
+        let block = miner.rpc.mine_proposed_block(&net).await?;
+        assert!(block.transactions.iter().any(|mined| mined.as_ref() == &tx));
+        peer.wait_for_tip_of(&miner).await?;
+        for node in [&peer, &miner] {
+            check_coins(node, &tx, spent, false).await?;
+            let paid = node.tx_out(Coin::of(&tx, 0)?.outpoint).await?;
+            assert!(!paid.is_null(), "the mined payment is unspent");
+        }
+    }
+    peer.stop()?;
+    miner.stop()?;
     Ok(())
 }

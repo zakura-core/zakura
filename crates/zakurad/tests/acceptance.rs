@@ -2700,7 +2700,7 @@ async fn regtest_v7_transactions_across_nu8() -> Result<()> {
     common::zip248::v7_transactions_across_nu8_test().await
 }
 
-/// Spends five confirmed 10-of-20 PQ coins atomically through both mempool implementations.
+/// Checks threshold payments against both mempools, peer relay, and mined UTXO state.
 #[tokio::test(flavor = "multi_thread")]
 async fn regtest_five_input_threshold_spend() -> Result<()> {
     common::zip248::threshold::five_input_spend().await

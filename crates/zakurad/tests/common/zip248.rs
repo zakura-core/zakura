@@ -51,7 +51,7 @@ use zakura_test::{args, command::TestChild};
 use zakurad::{components::With, config::ZakuradConfig};
 
 use super::{
-    config::{os_assigned_rpc_port_config, read_listen_addr_from_logs, testdir},
+    config::{os_assigned_rpc_port_config, testdir},
     launch::{ZakuradTestDirExt, EXTENDED_LAUNCH_DELAY},
     regtest::MiningRpcMethods,
 };
@@ -446,11 +446,19 @@ impl Node {
         let mut child = dir
             .spawn_child(args!["start"])?
             .with_timeout(EXTENDED_LAUNCH_DELAY);
-        let rpc = RpcRequestClient::new(read_listen_addr_from_logs(
-            &mut child,
+        // On a restored chain the pool can activate before the RPC listener opens.
+        let lines = child.expect_stdout_line_matches_all_unordered([
             OPENED_RPC_ENDPOINT_MSG,
-        )?);
-        child.expect_stdout_line_matches("mempool activated")?;
+            "mempool activated",
+        ])?;
+        let address = lines
+            .iter()
+            .find_map(|line| line.split_once(OPENED_RPC_ENDPOINT_MSG))
+            .ok_or_else(|| eyre!("missing RPC listener address"))?
+            .1
+            .trim()
+            .parse()?;
+        let rpc = RpcRequestClient::new(address);
         Ok(Self { child, rpc })
     }
 

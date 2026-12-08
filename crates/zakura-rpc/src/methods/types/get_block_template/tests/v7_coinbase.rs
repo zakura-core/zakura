@@ -76,6 +76,12 @@ fn miner(network: &Network) -> MinerParams {
                 NetworkType::Regtest,
                 [0x7e; 20],
             )),
+            // The longest miner data, so the coinbase size check runs at its bound.
+            extra_coinbase_data: Some(
+                "x".repeat(mining::MAX_USER_COINBASE_DATA_LEN)
+                    .try_into()
+                    .expect("the data fits"),
+            ),
             ..Default::default()
         },
     )

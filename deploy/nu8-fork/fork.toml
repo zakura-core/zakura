@@ -15,6 +15,11 @@ nu8_offset = 2
 # The miner timer calls `generate 1` this often. The fork disables proof of
 # work, so this is the block interval, exactly.
 block_interval_seconds = 25
+# true: keep proof of work, mine with zakurad's internal miner on this host and every
+# [[remote]], and take P2P peers. Needs a zakurad-nu8 built with
+# `--features internal-miner`, [node] p2p on a public address and [node] host.
+# See README.md, Proof of work.
+proof_of_work = false
 # A reset refuses a seed whose tip block is older than this: the fork's first
 # block may be at most 90 minutes past the seed tip's median time.
 max_seed_age_minutes = 20
@@ -52,6 +57,15 @@ admin_rpc = "127.0.0.1:18231"
 # Caddy serves gRPC to wallets over TLS on :443, so ztreamer stays on loopback.
 ztreamer_grpc = "127.0.0.1:9067"
 ztreamer_metrics = "127.0.0.1:9999"
+
+# With proof_of_work, other mining hosts. Each runs only a fork node; a reset copies
+# the new generation's state, the binary and the config to it over SSH, so this host's
+# root key must be authorized there. Every node peers with every other one.
+# [node] host = "<this host's public address>"
+#
+# [[remote]]
+# name = "nu8-miner-ams3"
+# host = "<public address>"
 
 [rpc_filter]
 # The public JSON-RPC, for the explorer: Caddy serves plain HTTP on this port and

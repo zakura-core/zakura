@@ -6,8 +6,10 @@ Stdlib only (Python 3.11+ for tomllib). Runs on the fork host as root.
 The host keeps a public Testnet archive node (the seed) and a ztreamer index of it
 running all the time. A reset stops both, clones their state into a new fork
 generation, and starts the fork from the seed's tip with a new network name and
-magic. NU8 activates a few blocks above the tip. The fork disables proof of work,
-and a timer mines one block every `block_interval_seconds`.
+magic. NU8 activates a few blocks above the tip. By default the fork disables
+proof of work, and a timer mines one block every `block_interval_seconds`. With
+`proof_of_work = true`, this host and the `[[remote]]` hosts mine with zakurad's
+internal miner instead, and a reset copies the new generation's state to the remotes.
 
     ./nu8fork.py install         # write the config files and systemd units
     ./nu8fork.py reset           # start a new fork generation from the seed
@@ -22,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import concurrent.futures
 import datetime
 import json
 import random
@@ -98,6 +101,32 @@ def current_generation(config: dict) -> dict | None:
     return json.loads(path.read_text()) if path.is_file() else None
 
 
+def proof_of_work(config: dict) -> bool:
+    """Whether the fork mines with proof of work instead of the `generate` timer."""
+    return config["fork"].get("proof_of_work", False)
+
+
+def remotes(config: dict) -> list[dict]:
+    """The other mining hosts of a proof-of-work fork, each with a `name` and a `host`."""
+    hosts = config.get("remote", [])
+    if hosts and not proof_of_work(config):
+        raise ForkError("[[remote]] hosts need proof_of_work = true: without proof of "
+                        "work, any peer could replace the chain")
+    if proof_of_work(config) and (config["node"]["p2p"].startswith("127.")
+                                  or not config["node"].get("host")):
+        raise ForkError("a proof-of-work fork takes peers: set [node] p2p to a public "
+                        "address and [node] host to this host's public address")
+    return hosts
+
+
+def p2p_peers(config: dict, own_host: str | None) -> list[str]:
+    """Every mining host's P2P address except `own_host`'s. All of them listen on the
+    primary's P2P port."""
+    port = config["node"]["p2p"].rpartition(":")[2]
+    hosts = [config["node"]["host"], *(remote["host"] for remote in remotes(config))]
+    return [f"{host}:{port}" for host in hosts if host != own_host]
+
+
 # --------------------------------------------------------------------------- #
 # Rendering
 # --------------------------------------------------------------------------- #
@@ -159,22 +188,40 @@ def fork_parameters(config: dict, record: dict) -> dict:
         "initial_nsm_value_balance": TESTNET_INITIAL_NSM_VALUE_BALANCE,
         "inherit_activation_heights": True,
         "activation_heights": {"NU8": record["nu8_height"]},
-        "disable_pow": True,
+        "disable_pow": not proof_of_work(config),
         "allow_unshielded_coinbase_spends": True,
     }
 
 
-def render_fork_config(config: dict, record: dict) -> str:
-    """The fork node of one generation."""
+def render_fork_config(config: dict, record: dict, remote: dict | None = None) -> str:
+    """The fork node of one generation: this host's, or with `remote`, that host's.
+
+    A remote keeps only a loopback RPC listener. With proof of work, every node mines
+    with the internal miner, tagged with its own name so no two search the same work.
+    """
     node = config["node"]
     cache = str(generation_dir(config, record["generation"]) / "zakura")
+    if remote is None:
+        peers = p2p_peers(config, config["node"].get("host")) if proof_of_work(config) else []
+        rpc_lines = [f"listen_addr = {toml_value(node['rpc'])}",
+                     "enable_cookie_auth = false",
+                     f"admin_listen_addr = {toml_value(node['admin_rpc'])}",
+                     f"cookie_dir = {toml_value(cache)}"]
+        tag = node.get("name", "primary")
+    else:
+        peers = p2p_peers(config, remote["host"])
+        rpc_lines = [f"listen_addr = {toml_value(node['rpc'])}", "enable_cookie_auth = false"]
+        tag = remote["name"]
+    mining = [f"miner_address = {toml_value(config['fork']['miner_address'])}"]
+    if proof_of_work(config):
+        mining += ["internal_miner = true", f"extra_coinbase_data = {toml_value(tag)}"]
     return "\n".join([
         f"# Written by deploy/nu8-fork/nu8fork.py reset for generation {record['generation']}.",
         "[network]",
         f"network = {toml_value(fork_parameters(config, record))}",
         f"listen_addr = {toml_value(node['p2p'])}",
         f"cache_dir = {toml_value(cache)}",
-        "initial_testnet_peers = []",
+        f"initial_testnet_peers = {toml_value(peers)}",
         'p2p_stack = "legacy"',
         "",
         "[state]",
@@ -182,13 +229,10 @@ def render_fork_config(config: dict, record: dict) -> str:
         'storage_mode = "archive"',
         "",
         "[rpc]",
-        f"listen_addr = {toml_value(node['rpc'])}",
-        "enable_cookie_auth = false",
-        f"admin_listen_addr = {toml_value(node['admin_rpc'])}",
-        f"cookie_dir = {toml_value(cache)}",
+        *rpc_lines,
         "",
         "[mining]",
-        f"miner_address = {toml_value(config['fork']['miner_address'])}",
+        *mining,
         "",
         "[consensus]",
         "checkpoint_sync = true",
@@ -200,20 +244,28 @@ def render_fork_config(config: dict, record: dict) -> str:
     ])
 
 
+def service(description: str, exec_start: str, *, after: str = "network-online.target",
+            kind: str = "simple") -> str:
+    """A systemd service unit."""
+    restart = "" if kind == "oneshot" else "Restart=on-failure\nRestartSec=10\n"
+    install = "" if kind == "oneshot" else "\n[Install]\nWantedBy=multi-user.target\n"
+    return (f"[Unit]\nDescription={description}\nAfter={after}\nWants={after}\n\n"
+            f"[Service]\nType={kind}\nExecStart={exec_start}\n{restart}"
+            f"TimeoutStopSec=600\nLimitNOFILE=1048576\n{install}")
+
+
+def fork_node_unit(config: dict) -> str:
+    """The fork node's unit, on this host and on every remote."""
+    return service("NU8 fork node",
+                   f"{config['paths']['bin']}/zakurad-nu8 -c {ETC}/fork-node.toml start")
+
+
 def render_units(config: dict, script: Path) -> dict[str, str]:
     """The systemd units, by file name."""
     bin_dir = Path(config["paths"]["bin"])
     root = Path(config["paths"]["root"])
     seed, node = config["seed"], config["node"]
     current = root / "fork" / "current"
-
-    def service(description: str, exec_start: str, *, after: str = "network-online.target",
-                kind: str = "simple") -> str:
-        restart = "" if kind == "oneshot" else "Restart=on-failure\nRestartSec=10\n"
-        install = "" if kind == "oneshot" else "\n[Install]\nWantedBy=multi-user.target\n"
-        return (f"[Unit]\nDescription={description}\nAfter={after}\nWants={after}\n\n"
-                f"[Service]\nType={kind}\nExecStart={exec_start}\n{restart}"
-                f"TimeoutStopSec=600\nLimitNOFILE=1048576\n{install}")
 
     def ztreamer(rpc: str, index: Path, grpc: str, metrics: str, cookie: Path | None) -> str:
         args = [f"{bin_dir}/ztreamerd", "--remote-rpc", f"http://{rpc}",
@@ -232,9 +284,7 @@ def render_units(config: dict, script: Path) -> dict[str, str]:
             ztreamer(seed["rpc"], root / "seed" / "ztreamer", seed["ztreamer_grpc"],
                      seed["ztreamer_metrics"], None),
             after=f"{SEED_UNIT}.service"),
-        f"{FORK_UNIT}.service": service(
-            "NU8 fork node",
-            f"{bin_dir}/zakurad-nu8 -c {ETC}/fork-node.toml start"),
+        f"{FORK_UNIT}.service": fork_node_unit(config),
         f"{FORK_ZTREAMER_UNIT}.service": service(
             "NU8 fork ztreamer",
             ztreamer(node["admin_rpc"], current / "ztreamer", node["ztreamer_grpc"],
@@ -267,9 +317,9 @@ def render_units(config: dict, script: Path) -> dict[str, str]:
 # Host helpers
 # --------------------------------------------------------------------------- #
 
-def run(*cmd: str, check: bool = True,
-        timeout: float | None = None) -> subprocess.CompletedProcess:
-    result = subprocess.run(cmd, text=True, capture_output=True, timeout=timeout)
+def run(*cmd: str, check: bool = True, timeout: float | None = None,
+        input: str | None = None) -> subprocess.CompletedProcess:
+    result = subprocess.run(cmd, text=True, capture_output=True, timeout=timeout, input=input)
     if check and result.returncode != 0:
         raise ForkError(f"{' '.join(cmd)} failed: {(result.stderr or result.stdout).strip()}")
     return result
@@ -390,6 +440,7 @@ def render_caddyfile(config: dict) -> str:
 def cmd_install(config: dict, args) -> int:
     """Write the seed config, systemd units and Caddy site, close the firewall, and
     start the seed."""
+    remotes(config)
     ETC.mkdir(parents=True, exist_ok=True)
     if args.config.resolve() != (ETC / "fork.toml").resolve():
         shutil.copyfile(args.config, ETC / "fork.toml")
@@ -401,9 +452,13 @@ def cmd_install(config: dict, args) -> int:
         Path("/etc/caddy/Caddyfile").write_text(render_caddyfile(config))
         systemctl("reload-or-restart", "caddy")
     # Only SSH and Caddy, including the filtered JSON-RPC, are reachable from outside.
+    # A proof-of-work fork also takes P2P peers.
     rpc_port = config["rpc_filter"]["public_port"]
+    p2p = ([["allow", f"{config['node']['p2p'].rpartition(':')[2]}/tcp"]]
+           if proof_of_work(config) else [])
     for rule in (["default", "deny", "incoming"], ["allow", "22/tcp"], ["allow", "80/tcp"],
-                 ["allow", "443/tcp"], ["allow", f"{rpc_port}/tcp"], ["--force", "enable"]):
+                 ["allow", "443/tcp"], ["allow", f"{rpc_port}/tcp"], *p2p,
+                 ["--force", "enable"]):
         run("ufw", *rule)
     systemctl("daemon-reload")
     # The fork's own units are enabled by its first reset, once it has a generation.
@@ -426,8 +481,32 @@ def check_seed(config: dict) -> dict:
     return tip
 
 
+def push_remote(config: dict, record: dict, remote: dict) -> None:
+    """Replace a remote's fork node with this generation: the binary, a copy of the
+    cloned state, the config and the unit, enabled but not started. Older generations
+    on the remote are removed, so it keeps one copy of the state. The firewall takes
+    SSH and P2P only.
+    """
+    login = f"root@{remote['host']}"
+    ssh = ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", login]
+    target = generation_dir(config, record["generation"])
+    bin_dir = config["paths"]["bin"]
+    p2p_port = config["node"]["p2p"].rpartition(":")[2]
+    run(*ssh, f"systemctl stop {FORK_UNIT}.service 2>/dev/null; "
+        f"rm -rf {target.parent}/gen-*; mkdir -p {target} {bin_dir} {ETC}; "
+        f"ufw default deny incoming && ufw allow 22/tcp && ufw allow {p2p_port}/tcp "
+        "&& ufw --force enable")
+    rsync = ["rsync", "-a", "-e", "ssh -o BatchMode=yes"]
+    run(*rsync, f"{bin_dir}/zakurad-nu8", f"{login}:{bin_dir}/zakurad-nu8")
+    run(*rsync, f"{target}/zakura/", f"{login}:{target}/zakura/", timeout=4 * 3600)
+    run(*ssh, f"cat > {ETC}/fork-node.toml", input=render_fork_config(config, record, remote))
+    run(*ssh, f"cat > {SYSTEMD}/{FORK_UNIT}.service", input=fork_node_unit(config))
+    run(*ssh, f"systemctl daemon-reload && systemctl enable {FORK_UNIT}.service")
+
+
 def cmd_reset(config: dict, args) -> int:
     """Start a new fork generation from the seed's current tip."""
+    hosts = remotes(config)
     previous = current_generation(config)
     generation = (previous["generation"] + 1) if previous else 1
     name = network_name(config, generation)
@@ -481,6 +560,12 @@ def cmd_reset(config: dict, args) -> int:
     current.symlink_to(target.name)
     current_record_path(config).write_text(json.dumps(record, indent=2) + "\n")
 
+    # The remotes copy the clone before this host's node opens it, so every node
+    # starts from the same fork point. They start once this node has opened it, so
+    # their blocks cannot reach it before the check below.
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        for future in [pool.submit(push_remote, config, record, remote) for remote in hosts]:
+            future.result()
     systemctl("start", f"{FORK_UNIT}.service")
     cookie = admin_cookie(config, record)
     wait_for_rpc(config["node"]["admin_rpc"], cookie=cookie)
@@ -492,6 +577,18 @@ def cmd_reset(config: dict, args) -> int:
                         f"{tip['height']}..{record['nu8_height'] - 1}")
     record["seed"] = {key: opened[key] for key in ("height", "hash", "time")}
     current_record_path(config).write_text(json.dumps(record, indent=2) + "\n")
+    if proof_of_work(config):
+        for remote in hosts:
+            run("ssh", "-o", "BatchMode=yes", f"root@{remote['host']}",
+                f"systemctl start {FORK_UNIT}.service")
+        # The internal miners take it from here. Until difficulty settles, the first
+        # blocks come at Testnet's 450-second minimum-difficulty gap.
+        systemctl("enable", "--now", f"{FORK_UNIT}.service", f"{FORK_ZTREAMER_UNIT}.service",
+                  f"{FAUCET_UNIT}.service")
+        write_manifest(config, record)
+        print(f"[reset] {name} is up on {1 + len(hosts)} mining nodes: "
+              f"NU8 at {record['nu8_height']}")
+        return 0
     # Activate NU8 and mature one coinbase output for the faucet before anyone connects.
     blocks = record["nu8_height"] - opened["height"] + COINBASE_MATURITY
     # `generate` fails until the node activates its mempool, a few seconds after it opens.
@@ -600,8 +697,9 @@ def write_manifest(config: dict, record: dict) -> None:
             "nu8Height": record["nu8_height"],
             "upgrades": upgrades,
             "blockIntervalSeconds": config["fork"]["block_interval_seconds"],
-            "proofOfWork": False,
+            "proofOfWork": proof_of_work(config),
         },
+        "peers": p2p_peers(config, None) if proof_of_work(config) else [],
         "seed": record["seed"],
         "resetAt": record["reset_at"],
         "nodeBuild": node_info.get("build"),
@@ -648,8 +746,23 @@ def cmd_status(config: dict, args) -> int:
           f"height {info['blocks']}, reset {record['reset_at']}")
     print(f"NU8       {nu8['status']} at {nu8['activationheight']}" if nu8 else
           "NU8       missing: the node predates NU8")
+    if proof_of_work(config):
+        peers = rpc(config["node"]["admin_rpc"], "getpeerinfo", cookie=cookie)
+        print(f"peers     {len(peers)} connected")
+        for remote in remotes(config):
+            result = run("ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+                         f"root@{remote['host']}",
+                         "curl -s -H content-type:application/json -d "
+                         "'{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"getblockcount\",\"params\":[]}' "
+                         f"http://{config['node']['rpc']}", check=False, timeout=30)
+            try:
+                height = json.loads(result.stdout)["result"]
+            except (ValueError, KeyError, TypeError):
+                height = "no answer"
+            print(f"remote    {remote['name']:<20} height {height}")
+    timer = [] if proof_of_work(config) else [f"{MINER_UNIT}.timer"]
     for unit in (SEED_UNIT, SEED_ZTREAMER_UNIT, FORK_UNIT, FORK_ZTREAMER_UNIT,
-                 f"{MINER_UNIT}.timer", FAUCET_UNIT, RPC_FILTER_UNIT, DEVNET_FAUCET_UNIT):
+                 *timer, FAUCET_UNIT, RPC_FILTER_UNIT, DEVNET_FAUCET_UNIT):
         print(f"{unit:<20} {'active' if is_active(unit) else 'INACTIVE'}")
     return 0
 

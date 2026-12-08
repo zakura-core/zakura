@@ -132,6 +132,23 @@ Measured on 2026-12-07 with forks of Testnet at 4,708,035, on one Mac Studio:
 difficulty (about 99,500 at the fork point) still applies until the
 minimum-difficulty rule lowers it.
 
+## Proof of work
+
+With `proof_of_work = true` the fork keeps proof of work, takes P2P peers on
+`[node] p2p`, and mines with `zakurad`'s internal miner on this host and on every
+`[[remote]]` host. There is no miner timer. Build `zakurad-nu8` with
+`--features internal-miner`, and authorize this host's root SSH key on each remote.
+
+A remote runs only the fork node, with its RPC on loopback. A reset copies the new
+generation's state, the binary, the config and the unit to every remote over SSH
+before any node opens the state, so all of them start from the same fork point. A
+remote keeps one generation. Each node tags its coinbase with its own name, so no
+two search the same work.
+
+The first blocks come at the 450-second minimum-difficulty gap until difficulty
+settles (see [Block pace](#block-pace)), so the faucet has nothing to pay until
+the first coinbase matures, 100 blocks in.
+
 ## Tests
 
 `python3 -m unittest discover -s deploy/nu8-fork -p 'test_*.py'` checks the

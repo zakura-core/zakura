@@ -57,6 +57,33 @@ class RenderTest(unittest.TestCase):
         self.assertTrue(rendered["rpc"]["listen_addr"].startswith("127.0.0.1:"))
         self.assertEqual(rendered["state"]["storage_mode"], "archive")
 
+    def test_proof_of_work_fork_mines_on_every_host_and_peers_with_the_others(self):
+        config = {**CONFIG, "fork": {**CONFIG["fork"], "proof_of_work": True},
+                  "node": {**CONFIG["node"], "p2p": "0.0.0.0:18233", "host": "10.0.0.1"},
+                  "remote": [{"name": "miner-a", "host": "10.0.0.2"},
+                             {"name": "miner-b", "host": "10.0.0.3"}]}
+        primary = tomllib.loads(nu8fork.render_fork_config(config, record()))
+        remote = tomllib.loads(nu8fork.render_fork_config(config, record(),
+                                                          config["remote"][0]))
+        self.assertFalse(primary["network"]["network"]["disable_pow"])
+        self.assertEqual(primary["network"]["initial_testnet_peers"],
+                         ["10.0.0.2:18233", "10.0.0.3:18233"])
+        self.assertEqual(remote["network"]["initial_testnet_peers"],
+                         ["10.0.0.1:18233", "10.0.0.3:18233"])
+        self.assertEqual(primary["network"]["network"], remote["network"]["network"])
+        for rendered, tag in ((primary, "primary"), (remote, "miner-a")):
+            self.assertTrue(rendered["mining"]["internal_miner"])
+            self.assertEqual(rendered["mining"]["extra_coinbase_data"], tag)
+        # Only the primary has the cookie listener that ztreamer and the faucet use.
+        self.assertNotIn("admin_listen_addr", remote["rpc"])
+        self.assertTrue(remote["rpc"]["listen_addr"].startswith("127.0.0.1:"))
+
+    def test_remotes_or_public_p2p_need_proof_of_work(self):
+        with self.assertRaises(nu8fork.ForkError):
+            nu8fork.remotes({**CONFIG, "remote": [{"name": "m", "host": "10.0.0.2"}]})
+        with self.assertRaises(nu8fork.ForkError):
+            nu8fork.remotes({**CONFIG, "fork": {**CONFIG["fork"], "proof_of_work": True}})
+
     def test_seed_config_is_public_testnet_archive(self):
         rendered = tomllib.loads(nu8fork.render_seed_config(CONFIG))
         self.assertEqual(rendered["network"]["network"], "Testnet")

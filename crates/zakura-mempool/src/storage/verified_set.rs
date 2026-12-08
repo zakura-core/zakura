@@ -1203,10 +1203,6 @@ impl WeightTotals {
 mod tests {
     use super::*;
 
-    /// The node's default limit on one transaction's size, which bounds the
-    /// cost of a newcomer and so how many victims it can need.
-    const MAX_TRANSACTION_BYTES: u64 = 250_000;
-
     #[test]
     fn selection_rescores_only_changed_groups() {
         use std::sync::atomic::Ordering;
@@ -1254,8 +1250,8 @@ mod tests {
         let victims = verified.select_eviction_victims(&incoming, &HashSet::new(), limit);
         let roots = victims.roots.expect("high fee selects enough victims");
         let max_victims =
-            usize::try_from(MAX_TRANSACTION_BYTES.div_ceil(MEMPOOL_TRANSACTION_COST_THRESHOLD))
-                .expect("default transaction limit fits in usize");
+            usize::try_from(incoming.cost().div_ceil(MEMPOOL_TRANSACTION_COST_THRESHOLD))
+                .expect("the test transaction cost fits in usize");
         assert!(roots.len() <= max_victims);
         let local_score_budget = 2 * (MAX_MEMPOOL_PACKAGE_TRANSACTIONS - 1) * roots.len();
         assert!(verified.eviction_score_evaluations.load(Ordering::Relaxed) <= local_score_budget);

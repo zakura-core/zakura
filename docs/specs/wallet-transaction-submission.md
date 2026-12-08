@@ -515,7 +515,7 @@ provisional.
 | `W` | 2,048 |
 | `F` | 16 (128 slots per source) |
 | `V` | 32 |
-| `Btx` | 250,000 (the default size policy) |
+| `Btx` | 250,000 (this example uses an explicit local size policy) |
 | `Binflight` | 256 KiB |
 | `K` | 4 |
 | `Nsession` | 16 |

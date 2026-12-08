@@ -39,7 +39,7 @@ const OUTSIDER_SEED_OFFSET: u64 = 1_000_000;
 /// A pushed signature: its 7,813 bytes with the hash type byte, and a 3-byte prefix.
 const SIGNATURE_PUSH_BYTES: usize = MAX_ARGUMENT_BYTES + 3;
 /// The default `mempool.max_transaction_bytes`.
-const MEMPOOL_MAX_TRANSACTION_BYTES: usize = 250_000;
+const MEMPOOL_MAX_TRANSACTION_BYTES: usize = 500_000;
 
 /// The script a case's PQ coins commit to.
 #[derive(Clone, Copy)]
@@ -250,14 +250,14 @@ const CASES: &[Case] = &[
     Case {
         name: "tx-mempool-max",
         lock: Lock::Padded { drops: 15 },
-        coins: 2,
+        coins: 4,
         value: 1_000_000,
         spend: Spend::TransactionBytes(MEMPOOL_MAX_TRANSACTION_BYTES),
     },
     Case {
         name: "tx-mempool-over",
         lock: Lock::Padded { drops: 15 },
-        coins: 2,
+        coins: 4,
         value: 1_000_000,
         spend: Spend::TransactionBytes(MEMPOOL_MAX_TRANSACTION_BYTES + 1),
     },
@@ -545,25 +545,32 @@ impl Builder<'_> {
         }
     }
 
-    /// Spends both coins of a padded lock, with filler sizes that make the transaction
-    /// exactly `size` bytes. The first input script is a fixed size and the second takes
+    /// Spends the coins of a padded lock, with filler sizes that make the transaction
+    /// exactly `size` bytes. All but the last input script have a fixed size. The last takes
     /// up the rest; script lengths this large always take a 5-byte CompactSize.
     fn transaction_bytes(&self, case: &Case, size: usize) -> Result<Transaction> {
         let Lock::Padded { drops } = case.lock else {
             return Err(eyre!("{} needs a padded lock", case.name));
         };
         let first = filler_sizes(drops, self.body.len(), 125_000)?;
-        let mut second_bytes = 124_000;
+        let mut last_bytes = 124_000;
         for _ in 0..2 {
-            let second = filler_sizes(drops, self.body.len(), second_bytes)?;
+            let last = filler_sizes(drops, self.body.len(), last_bytes)?;
             let tx = self.finish(self.body, 0, &no_edit, &|index, d| {
-                self.padded_arguments(if index == 0 { &first } else { &second }, d)
+                self.padded_arguments(
+                    if index + 1 == self.coins.len() {
+                        &last
+                    } else {
+                        &first
+                    },
+                    d,
+                )
             })?;
             let actual = tx.zcash_serialize_to_vec()?.len();
             if actual == size {
                 return Ok(tx);
             }
-            second_bytes = (second_bytes + size)
+            last_bytes = (last_bytes + size)
                 .checked_sub(actual)
                 .ok_or_else(|| eyre!("the transaction is {actual} bytes, too large for {size}"))?;
         }

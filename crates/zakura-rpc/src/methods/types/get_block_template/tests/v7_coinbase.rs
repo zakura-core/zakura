@@ -21,7 +21,7 @@ use zakura_chain::{
     serialization::{DateTime32, ZcashDeserializeInto, ZcashSerialize},
     transaction::{
         self,
-        v7::{V7Fields, ValueDeltas},
+        v7::{LockboxId, V7Fields, ValueDeltas},
         LockTime, Transaction, VerifiedUnminedTx,
     },
     transparent::{Input, OutPoint, Output, Script},
@@ -39,8 +39,8 @@ use crate::config::mining;
 /// The first height after NU8 activation.
 const NU8_HEIGHT: Height = Height(6);
 
-/// A Regtest network with NU7 at height 5, NU8 at [`NU8_HEIGHT`], and a lockbox
-/// funding stream, so that a v7 coinbase states a nonzero lockbox value.
+/// A Regtest network with NU7 at height 5, NU8 at [`NU8_HEIGHT`], and funding streams
+/// into both lockboxes, so that a v7 coinbase states a nonzero deposit into each.
 fn network() -> Network {
     Network::new_regtest(RegtestParameters {
         activation_heights: ConfiguredActivationHeights {
@@ -51,11 +51,18 @@ fn network() -> Network {
         },
         funding_streams: Some(vec![ConfiguredFundingStreams {
             height_range: Some(Height(1)..Height(100)),
-            recipients: Some(vec![ConfiguredFundingStreamRecipient {
-                receiver: FundingStreamReceiver::Deferred,
-                numerator: 12,
-                addresses: None,
-            }]),
+            recipients: Some(vec![
+                ConfiguredFundingStreamRecipient {
+                    receiver: FundingStreamReceiver::Deferred,
+                    numerator: 12,
+                    addresses: None,
+                },
+                ConfiguredFundingStreamRecipient {
+                    receiver: FundingStreamReceiver::Fdldf,
+                    numerator: 8,
+                    addresses: None,
+                },
+            ]),
         }]),
         ..Default::default()
     })
@@ -187,7 +194,14 @@ fn template_coinbase_from_nu8_is_a_valid_v7_coinbase() {
             .coinbase_data()
             .starts_with(mining::ZAKURA_COINBASE_MARKER.as_bytes()));
         assert_eq!(bundle.block_subsidy(), issuance.block_subsidy);
-        assert!(!bundle.lockbox_deposits().is_empty());
+        assert_eq!(
+            bundle
+                .lockbox_deposits()
+                .iter()
+                .map(|deposit| deposit.lockbox_id)
+                .collect::<Vec<_>>(),
+            [LockboxId::DEFERRED_POOL, LockboxId::FDLDF_POOL]
+        );
         assert_eq!(bundle.lockbox_deposits(), issuance.lockbox_deposits);
         assert_eq!(
             fields.value_deltas.coinbase,

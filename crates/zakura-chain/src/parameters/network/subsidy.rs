@@ -25,6 +25,7 @@ use crate::{
     amount::{self, Amount, DeferredPoolBalanceChange, NegativeAllowed, NonNegative, MAX_MONEY},
     block::{Height, HeightDiff},
     parameters::{Network, NetworkUpgrade, NU7_POW_TARGET_SPACING_RATIO},
+    transaction::v7::LockboxId,
     transparent,
 };
 
@@ -89,10 +90,22 @@ impl FundingStreamReceiver {
         matches!(self, Self::Deferred)
     }
 
+    /// Returns the [ZIP 248] lockbox that this receiver's funding stream deposits into, or
+    /// `None` if the stream pays coinbase outputs.
+    ///
+    /// [ZIP 248]: https://zips.z.cash/zip-0248
+    pub fn lockbox_id(&self) -> Option<LockboxId> {
+        match self {
+            Self::Deferred => Some(LockboxId::DEFERRED_POOL),
+            Self::Fdldf => Some(LockboxId::FDLDF_POOL),
+            Self::Ecc | Self::ZcashFoundation | Self::MajorGrants => None,
+        }
+    }
+
     /// Returns true if this receiver is paid into a lockbox's chain value pool, so it has no
     /// addresses and pays no coinbase output.
     pub fn is_lockbox(&self) -> bool {
-        matches!(self, Self::Deferred | Self::Fdldf)
+        self.lockbox_id().is_some()
     }
 }
 
@@ -514,22 +527,11 @@ pub fn funding_stream_values(
     Ok(results)
 }
 
-/// Returns the lockbox deposit of the block at `height`, `totalDeferredOutput(height)`:
-/// the value of its funding streams to the deferred development fund pool ([ZIP 1015]).
+/// Removes the deferred development fund stream from `funding_streams`, the
+/// [`funding_stream_values`] of a block, and returns its value, the block's deposit into
+/// that lockbox, `totalDeferredOutput(height)` ([ZIP 1015]).
 ///
 /// [ZIP 1015]: https://zips.z.cash/zip-1015
-pub fn lockbox_deposit(
-    height: Height,
-    network: &Network,
-    expected_block_subsidy: Amount<NonNegative>,
-) -> Result<Amount<NonNegative>, amount::Error> {
-    let mut funding_streams = funding_stream_values(height, network, expected_block_subsidy)?;
-    Ok(take_lockbox_deposit(&mut funding_streams))
-}
-
-/// Removes the deferred development fund stream from `funding_streams`, the
-/// [`funding_stream_values`] of a block, and returns it as that block's
-/// [`lockbox_deposit`]. The remaining streams are the ones paid by coinbase outputs.
 pub fn take_lockbox_deposit(
     funding_streams: &mut HashMap<FundingStreamReceiver, Amount<NonNegative>>,
 ) -> Amount<NonNegative> {

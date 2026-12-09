@@ -666,6 +666,34 @@ fn configured_streams(revision_2: ConfiguredFundingStreams) -> Vec<ConfiguredFun
 }
 
 #[test]
+fn inherited_nu8_split_requires_explicit_ranges_for_custom_recipients() {
+    let heights = testnet_network_with_nu8(TESTNET_NU7, 4_400_001)
+        .parameters()
+        .unwrap()
+        .activation_heights()
+        .into();
+    let builder = testnet::Parameters::build()
+        .with_activation_heights(heights)
+        .unwrap();
+    for receiver in [FundingStreamReceiver::Ecc, FundingStreamReceiver::Fdldf] {
+        let mut recipients = revision_2_recipients(1);
+        recipients.push(ConfiguredFundingStreamRecipient::new_for(receiver));
+        let result = builder
+            .clone()
+            .with_funding_streams(configured_streams(ConfiguredFundingStreams {
+                height_range: None,
+                recipients: Some(recipients),
+            }))
+            .extend_funding_streams()
+            .to_network();
+        assert!(matches!(
+            result,
+            Err(ParametersBuilderError::AmbiguousFdldfSplit)
+        ));
+    }
+}
+
+#[test]
 fn configured_funding_stream_ranges_after_nu7() {
     let _init_guard = zakura_test::init();
 

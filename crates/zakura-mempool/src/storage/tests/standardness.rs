@@ -842,12 +842,12 @@ fn mempool_rejects_pq_and_cross_kind_double_spend_conflicts() {
 /// 1. Exact-tip rejections for five witness-mutated variants sharing the same `txid` (with
 ///    distinct `wtxid`s) do not block inserting the valid spend with that `txid`.
 /// 2. Dust PQ outputs at 0 and 56 zatoshis fail with `IsDust`, while 57 zatoshis succeeds.
-/// 3. Pooled PQ outputs are never exposed via `Storage::created_output`, while legacy outputs
-///    of the same v7 transaction remain visible.
+/// 3. `Storage::created_output` returns a pooled v7 transaction's legacy and PQ outputs, each
+///    with its kind, at their shared output indexes.
 ///
 /// Properties: N-T7, PP-31, PP-94.
 #[test]
-fn mempool_storage_same_txid_exact_rejections_dust_and_pq_output_isolation() {
+fn mempool_storage_same_txid_exact_rejections_dust_and_pq_output_lookup() {
     use std::collections::HashSet;
     use zakura_chain::{
         transaction::{
@@ -969,21 +969,23 @@ fn mempool_storage_same_txid_exact_rejections_dust_and_pq_output_isolation() {
         .expect("valid witness with same txid inserts cleanly");
     assert_eq!(inserted_id, valid.transaction.id());
 
-    // Pooled legacy output (index 0) is exposed by `created_output`, while the pooled PQ output
-    // (index 1) is NOT exposed for unconfirmed mempool chaining.
+    // The pooled legacy output (index 0) and PQ output (index 1) are both spendable by an
+    // unmined child, each with its kind.
     let txid = valid.transaction.id().mined_id();
-    assert!(
-        storage
-            .created_output(&OutPoint::from_usize(txid, 0))
-            .is_some(),
-        "legacy output at index 0 is exposed in mempool created_outputs"
+    let pooled = valid.transaction.transaction();
+    assert_eq!(
+        storage.created_output(&OutPoint::from_usize(txid, 0)),
+        Some(transparent::CreatedOutput::Legacy(
+            pooled.outputs()[0].clone()
+        )),
+        "the legacy output at index 0 is a legacy mempool output"
     );
-    assert!(
-        storage
-            .created_output(&OutPoint::from_usize(txid, 1))
-            .is_none(),
-        "PQ output at index 1 must not be exposed as a spendable mempool output"
+    assert_eq!(
+        storage.created_output(&OutPoint::from_usize(txid, 1)),
+        Some(transparent::CreatedOutput::Pq(pooled.pq_outputs()[0])),
+        "the PQ output at index 1 is a PQ mempool output"
     );
+    assert_eq!(storage.created_output(&OutPoint::from_usize(txid, 2)), None);
 }
 
 /// Check that transactions with non-standard inputs (non-standard spent output script)

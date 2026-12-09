@@ -22,7 +22,7 @@ use zakura_chain::{
         Hash, HashType, LockTime, Transaction,
     },
     transparent::{
-        Input, OutPoint, Output, PqInput, PqLock, PqOutput, PqParameters, Script, Utxo,
+        self, Input, OutPoint, Output, PqInput, PqLock, PqOutput, PqParameters, Script, Utxo,
     },
 };
 use zakura_script::CachedFfiTransaction;
@@ -787,31 +787,46 @@ fn a_threshold_pq_spend_counts_one_check_per_key() {
     assert_eq!(zakura_script::pq_input_sigop_count(&input, &coin), 2);
 }
 
-#[tokio::test]
-async fn a_mempool_pq_input_spending_an_unmined_pq_coin_is_rejected() {
-    let _init_guard = zakura_test::init();
-    let spend = Spend::signed();
+/// Looks up the coins of `spend` as a mempool transaction, where the best chain holds only
+/// the coin at `mined` and the mempool answers every output request with `unmined`.
+async fn spent_utxos_with_unmined_parent(
+    spend: &Spend,
+    mined: OutPoint,
+    unmined: transparent::CreatedOutput,
+) -> Result<
+    (
+        HashMap<OutPoint, Utxo>,
+        Vec<Output>,
+        Vec<PqOutput>,
+        Vec<OutPoint>,
+    ),
+    TransactionError,
+> {
     let coins = spend.coins();
-    // The legacy coin is in the best chain, and the PQ coin is not: it could only be an
-    // unmined output in the mempool, which PQ inputs cannot spend yet.
     let state = service_fn(move |request| {
         let zakura_state::Request::UnspentBestChainUtxo(outpoint) = request else {
             panic!("mempool lookups must use UnspentBestChainUtxo")
         };
-        let utxo = (outpoint == LEGACY_OUTPOINT).then(|| coins[&outpoint].clone());
+        let utxo = (outpoint == mined).then(|| coins[&outpoint].clone());
         async move { Ok::<_, BoxError>(zakura_state::Response::UnspentBestChainUtxo(utxo)) }
     });
-    // A mempool answer would fail differently, so the result shows it was never asked.
-    let mempool = service_fn(|_: zakura_node_services::mempool::Request| async {
-        Err::<zakura_node_services::mempool::Response, BoxError>(
-            "a PQ input must not wait on the mempool".into(),
-        )
+    let mempool = service_fn(move |request| {
+        let zakura_node_services::mempool::Request::AwaitOutput(outpoint) = request else {
+            panic!("the verifier only asks the mempool for outputs")
+        };
+        assert_ne!(outpoint, mined, "a mined coin is not looked up in the mempool");
+        let unmined = unmined.clone();
+        async move {
+            Ok::<_, BoxError>(zakura_node_services::mempool::Response::UnspentOutput(
+                unmined,
+            ))
+        }
     });
     let request = Request::Mempool {
         transaction: spend.transaction.clone().into(),
         height: ACTIVATION,
     };
-    let result = Verifier::spent_utxos(
+    Verifier::spent_utxos(
         request.transaction(),
         request,
         tower::timeout::Timeout::new(state, crate::transaction::UTXO_LOOKUP_TIMEOUT),
@@ -820,10 +835,57 @@ async fn a_mempool_pq_input_spending_an_unmined_pq_coin_is_rejected() {
             crate::transaction::MEMPOOL_OUTPUT_LOOKUP_TIMEOUT,
         )),
     )
+    .await
+}
+
+#[tokio::test]
+async fn a_mempool_pq_input_may_spend_an_unmined_pq_output() {
+    let _init_guard = zakura_test::init();
+    let spend = Spend::signed();
+    // The legacy coin is in the best chain, and the PQ coin is an output of a transaction
+    // in the mempool.
+    let (spent_utxos, _, spent_pq_outputs, spent_mempool_outpoints) =
+        spent_utxos_with_unmined_parent(
+            &spend,
+            LEGACY_OUTPOINT,
+            transparent::CreatedOutput::Pq(spend.pq_previous),
+        )
+        .await
+        .expect("a PQ input spends an unmined PQ output as a legacy input spends a legacy one");
+    assert_eq!(spent_pq_outputs, vec![spend.pq_previous]);
+    assert_eq!(
+        spent_utxos[&PQ_OUTPOINT].pq_output(),
+        Some(spend.pq_previous)
+    );
+    // The mempool records the parent, so it limits, evicts and removes the pair together.
+    assert_eq!(spent_mempool_outpoints, vec![PQ_OUTPOINT]);
+}
+
+#[tokio::test]
+async fn unmined_outputs_are_spent_only_by_inputs_of_their_kind() {
+    let _init_guard = zakura_test::init();
+    let spend = Spend::signed();
+
+    let pq_input_spends_unmined_legacy_output = spent_utxos_with_unmined_parent(
+        &spend,
+        LEGACY_OUTPOINT,
+        transparent::CreatedOutput::Legacy(spend.legacy_previous.clone()),
+    )
     .await;
     assert!(matches!(
-        result,
-        Err(TransactionError::TransparentInputNotFound)
+        pq_input_spends_unmined_legacy_output,
+        Err(TransactionError::PqInputSpendsLegacyCoin { pq_input_index: 0 })
+    ));
+
+    let legacy_input_spends_unmined_pq_output = spent_utxos_with_unmined_parent(
+        &spend,
+        PQ_OUTPOINT,
+        transparent::CreatedOutput::Pq(pq_coin(100_000)),
+    )
+    .await;
+    assert!(matches!(
+        legacy_input_spends_unmined_pq_output,
+        Err(TransactionError::LegacyInputSpendsPqCoin { input_index: 0 })
     ));
 }
 
@@ -3204,8 +3266,8 @@ async fn block_input_script_size_boundary_at_pinned_common_limit() {
 
 /// Records relay-policy boundaries separately from block consensus admission on real signed
 /// Bonsai PQ spends: 20 checks, 166,912 vs 166,913 bytes, 21 checks (over budget),
-/// dust PQ outputs (consensus accepts 0/56/57 while relay storage rejects <= 56), and unmined
-/// PQ parents (mempool never chains unconfirmed PQ outputs).
+/// dust PQ outputs (consensus accepts 0/56/57 while relay storage rejects <= 56), and PQ
+/// parents in neither the best chain nor the mempool.
 ///
 /// Properties: N-T7, PP-50, PP-51, PP-94, PP-95.
 #[tokio::test]
@@ -3394,8 +3456,9 @@ async fn relay_policy_boundaries_vs_block_admission_for_pq_spends() {
         .expect("block consensus accepts 0, 56, and 57 zatoshi PQ outputs");
     }
 
-    // 6. Unmined PQ parent: a mempool PQ input missing from the best chain fails with
-    //    TransparentInputNotFound WITHOUT querying the mempool service (no unconfirmed PQ chains).
+    // 6. Missing PQ parent: a mempool PQ input missing from the best chain is looked up in
+    //    the mempool, as a legacy input is, and fails with TransparentInputNotFound when no
+    //    unmined transaction creates it.
     let state_empty = service_fn(|request| async move {
         Ok::<_, BoxError>(match request {
             zakura_state::Request::UnspentBestChainUtxo(_) => {
@@ -3404,23 +3467,38 @@ async fn relay_policy_boundaries_vs_block_admission_for_pq_spends() {
             other => panic!("unexpected state request: {other:?}"),
         })
     });
-    let panicking_mempool = service_fn(|request: zakura_node_services::mempool::Request| async move {
-        panic!("mempool must not be queried for an unmined PQ parent: {request:?}");
-        #[allow(unreachable_code)]
-        Err::<zakura_node_services::mempool::Response, BoxError>("unreachable".into())
-    });
+    let pq_parent = tx_1.pq_inputs()[0].outpoint;
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let empty_mempool = {
+        let asked = asked.clone();
+        service_fn(move |request: zakura_node_services::mempool::Request| {
+            let zakura_node_services::mempool::Request::AwaitOutput(outpoint) = request else {
+                panic!("the verifier only asks the mempool for outputs: {request:?}")
+            };
+            asked.lock().unwrap().push(outpoint);
+            async move {
+                Err::<zakura_node_services::mempool::Response, BoxError>(
+                    zakura_node_services::mempool::OutputNotInPool.into(),
+                )
+            }
+        })
+    };
     let (tx_chan, rx_chan) = tokio::sync::oneshot::channel();
-    assert!(tx_chan.send(panicking_mempool).is_ok());
-    let unmined_pq = Verifier::new(&net, state_empty, rx_chan)
+    assert!(tx_chan.send(empty_mempool).is_ok());
+    let missing_pq_parent = Verifier::new(&net, state_empty, rx_chan)
         .oneshot(Request::Mempool {
             transaction: Arc::new(tx_1).into(),
             height: ACTIVATION,
         })
         .await;
     assert_eq!(
-        unmined_pq,
+        missing_pq_parent,
         Err(TransactionError::TransparentInputNotFound),
-        "unmined PQ parent must fail with TransparentInputNotFound without querying mempool"
+        "a PQ parent in neither the best chain nor the mempool is not found"
+    );
+    assert!(
+        asked.lock().unwrap().contains(&pq_parent),
+        "a PQ input missing from the best chain is looked up in the mempool"
     );
 }
 

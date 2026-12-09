@@ -2624,10 +2624,11 @@ fn rendered_nu7_fork_config_loads() {
     );
 }
 
-/// The live `Nu7StagingV3` parameters, with every activation height listed.
+/// The live `Nu7StagingV3` parameters, with every activation height listed, including
+/// the NU8 height that the overlay form inherits from public Testnet.
 const NU7_STAGING_V3_EXPLICIT: &str = r#"
     initial_testnet_peers = []
-    network = { network_name = "Nu7StagingV3", network_magic = [122, 107, 117, 57], checkpoints = true, initial_nsm_value_balance = 55768414957, activation_heights = { BeforeOverwinter = 1, Overwinter = 207500, Sapling = 280000, Blossom = 584000, Heartwood = 903800, Canopy = 1028500, NU5 = 1842420, NU6 = 2976000, "NU6.1" = 3536500, "NU6.2" = 4052000, "NU6.3" = 4134000, NU7 = 4420652 } }
+    network = { network_name = "Nu7StagingV3", network_magic = [122, 107, 117, 57], checkpoints = true, initial_nsm_value_balance = 55768414957, activation_heights = { BeforeOverwinter = 1, Overwinter = 207500, Sapling = 280000, Blossom = 584000, Heartwood = 903800, Canopy = 1028500, NU5 = 1842420, NU6 = 2976000, "NU6.1" = 3536500, "NU6.2" = 4052000, "NU6.3" = 4134000, NU7 = 4420652, NU8 = 4726000 } }
 "#;
 
 /// The same network, with only NU7 overlaid on the public Testnet heights.

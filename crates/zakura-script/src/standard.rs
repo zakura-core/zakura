@@ -31,7 +31,7 @@ pub const MAX_STANDARD_TX_SIGOPS: u32 = 4000;
 pub const MAX_STANDARD_SCRIPTSIG_SIZE: usize = 1650;
 
 /// The relay limit rounds twenty signature pushes plus the largest pushed body up
-/// to the next KiB, leaving 589 bytes for other arguments, including empty signature slots.
+/// to the next KiB, leaving 609 bytes for other arguments, including empty signature slots.
 pub const MAX_STANDARD_PQ_SCRIPTSIG_SIZE: usize = 163 * 1024;
 
 /// Classify a script using the `zcash_script` solver.

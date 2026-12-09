@@ -831,6 +831,86 @@ fn shielded_coinbase_paths() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A v7 coinbase with an Ironwood reward, a transparent funding stream output, a lockbox
+/// deposit and fees encodes every part that the reservation counts, so the reservation is
+/// exact apart from the coinbase data it leaves unused.
+///
+/// Run with `--release` because it generates a shielded proof.
+#[test]
+#[ignore]
+fn v7_shielded_coinbase_with_every_part_fills_its_reservation() -> anyhow::Result<()> {
+    use zakura_chain::transaction::v7::MAX_COINBASE_DATA_LEN;
+
+    let nu8 = Height(12);
+    let net = testnet::Parameters::build()
+        .with_slow_start_interval(Height::MIN)
+        .with_activation_heights(ConfiguredActivationHeights {
+            overwinter: Some(1),
+            sapling: Some(2),
+            blossom: Some(3),
+            heartwood: Some(4),
+            canopy: Some(5),
+            nu5: Some(6),
+            nu6: Some(7),
+            nu6_1: Some(8),
+            nu6_2: Some(9),
+            nu6_3: Some(10),
+            nu7: Some(11),
+            nu8: Some(nu8.0),
+            ..Default::default()
+        })?
+        .with_funding_streams(vec![ConfiguredFundingStreams {
+            height_range: Some(nu8..Height(100)),
+            recipients: Some(vec![
+                ConfiguredFundingStreamRecipient::new_for(ZcashFoundation),
+                ConfiguredFundingStreamRecipient {
+                    receiver: Deferred,
+                    numerator: 12,
+                    addresses: None,
+                },
+            ]),
+        }])
+        .to_network()?;
+    let params = MinerParams::from(
+        MinerAddress::decode(
+            &net,
+            default_miner_address(net.kind(), &MinerAddressType::Unified),
+        )
+        .expect("hard-coded unified miner address is valid"),
+    );
+
+    let tx = TransactionTemplate::new_coinbase(
+        &net,
+        nu8,
+        &params,
+        Amount::try_from(10_000)?,
+        None,
+        None,
+    )?
+    .data()
+    .as_ref()
+    .zcash_deserialize_into::<Transaction>()?;
+    let coinbase = tx
+        .v7_coinbase()
+        .expect("the NU8 coinbase is a v7 transaction");
+
+    assert_eq!(
+        tx.value_pool_deltas().map(|deltas| deltas.len()),
+        Some(4),
+        "transparent, coinbase, Ironwood and fee deltas"
+    );
+    assert!(!tx.outputs().is_empty());
+    assert_eq!(coinbase.lockbox_deposits().len(), 1);
+    assert_coinbase_resource_usage(&net, nu8, &params, &tx)?;
+
+    let resources = TransactionTemplate::coinbase_resource_usage(&net, nu8, &params, None, None)?;
+    assert_eq!(
+        tx.zcash_serialized_size() + MAX_COINBASE_DATA_LEN - coinbase.coinbase_data().len(),
+        resources.max_serialized_size,
+    );
+    Ok(())
+}
+
 /// A shielded reward and a named gateway go into one coinbase: the reward note
 /// still opens with the all-zero outgoing viewing key that consensus requires,
 /// and the commitment is the only transparent output.
@@ -910,15 +990,32 @@ fn assert_coinbase_resource_usage(
 
     let resources =
         TransactionTemplate::coinbase_resource_usage(net, height, miner_params, None, None)?;
-    let coinbase_script_len = transaction.inputs()[0]
-        .coinbase_script()
-        .expect("generated coinbase input has a canonical script")
-        .len();
+    if let Some(coinbase) = transaction.v7_coinbase() {
+        // A v7 coinbase carries the miner data in its coinbase bundle, not in a coinbase
+        // input. The reservation must hold for the longest coinbase data, so add the bytes
+        // this coinbase leaves unused. Every length up to the maximum encodes its CompactSize
+        // prefix in one byte.
+        let unused_coinbase_data_bytes =
+            zakura_chain::transaction::v7::MAX_COINBASE_DATA_LEN - coinbase.coinbase_data().len();
+        assert!(
+            transaction.zcash_serialized_size() + unused_coinbase_data_bytes
+                <= resources.max_serialized_size,
+            "a {} byte coinbase with {unused_coinbase_data_bytes} unused coinbase data bytes \
+             exceeds the {} byte reservation",
+            transaction.zcash_serialized_size(),
+            resources.max_serialized_size,
+        );
+    } else {
+        let coinbase_script_len = transaction.inputs()[0]
+            .coinbase_script()
+            .expect("generated coinbase input has a canonical script")
+            .len();
 
-    assert_eq!(
-        resources.max_serialized_size,
-        transaction.zcash_serialized_size() + MAX_COINBASE_SCRIPT_LEN - coinbase_script_len,
-    );
+        assert_eq!(
+            resources.max_serialized_size,
+            transaction.zcash_serialized_size() + MAX_COINBASE_SCRIPT_LEN - coinbase_script_len,
+        );
+    }
     assert_eq!(resources.sigops, transaction.sigops());
     assert_eq!(
         resources.shielded_action_counts,

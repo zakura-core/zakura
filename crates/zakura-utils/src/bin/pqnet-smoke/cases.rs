@@ -31,7 +31,7 @@ use zcash_protocol::consensus::NetworkType;
 use zcash_script::pq::{MAX_ARGUMENT_BYTES, OP_CHECKPQSIG, OP_CHECKPQSIGADD, OP_CHECKPQSIGVERIFY};
 use zcash_transparent::pq::{output, ParameterSet};
 
-use super::{amount, conventional_fee, push, v7, PqKey, OP_TRUE_UNLOCK, SIGHASH_ALL_BYTE};
+use super::{amount, bonsai, conventional_fee, push, v7, PqKey, OP_TRUE_UNLOCK};
 
 /// `OP_NUMEQUAL`, which ends a k-of-n body by comparing the signature count with k.
 const OP_NUMEQUAL: u8 = 0x9c;
@@ -40,7 +40,7 @@ const OP_DROP: u8 = 0x75;
 /// The outsider key's seed offset from the case's `--seed`. A case's own keys take the
 /// next 21 seeds at most, so the outsider never holds one of them.
 const OUTSIDER_SEED_OFFSET: u64 = 1_000_000;
-/// A pushed signature: its 7,813 bytes with the hash type byte, and a 3-byte prefix.
+/// A pushed signature: its 7,812 signature bytes, and a 3-byte prefix.
 const SIGNATURE_PUSH_BYTES: usize = MAX_ARGUMENT_BYTES + 3;
 /// The default `mempool.max_transaction_bytes`.
 const MEMPOOL_MAX_TRANSACTION_BYTES: usize = 320_000;
@@ -191,7 +191,7 @@ enum Spend {
     Corrupted,
     /// A correct signature missing its last byte.
     Truncated,
-    /// A correct signature followed by a hash type other than `SIGHASH_ALL`.
+    /// A correct signature followed by a hash type byte.
     HashType(u8),
     /// A signature of a different message than the input's digest.
     WrongDigest,
@@ -306,6 +306,11 @@ const CASES: &[Case] = &[
     ),
     case("single-corrupted-sig", Lock::Single, Spend::Corrupted),
     case("single-truncated-sig", Lock::Single, Spend::Truncated),
+    case(
+        "single-suffixed-signature",
+        Lock::Single,
+        Spend::HashType(0x01),
+    ),
     case("single-sighash-none", Lock::Single, Spend::HashType(0x02)),
     case(
         "single-empty-sig",
@@ -731,7 +736,10 @@ pub fn build(
         spent,
         body: &body,
         keys: &keys,
-        outsider: PqKey::from_seed(seed.wrapping_add(OUTSIDER_SEED_OFFSET)),
+        outsider: PqKey::from_seed(
+            seed.wrapping_add(OUTSIDER_SEED_OFFSET),
+            bonsai::KeyMode::Regular,
+        ),
         miner,
         context: output::signing_context(network_type(network), ParameterSet::Bonsai),
         other_context: output::signing_context(
@@ -790,7 +798,7 @@ fn keys(lock: Lock, seed: u64) -> Vec<PqKey> {
         Lock::Multi { n, .. } => u64::from(n),
     };
     (0..n)
-        .map(|i| PqKey::from_seed(seed.wrapping_add(i)))
+        .map(|i| PqKey::from_seed(seed.wrapping_add(i), bonsai::KeyMode::Regular))
         .collect()
 }
 
@@ -903,16 +911,13 @@ impl Builder<'_> {
                 Ok(args)
             }),
             Spend::Truncated => self.finish(self.body, 0, &no_edit, &|_, d| {
-                // Drop the signature's last byte and keep the hash type byte.
                 let mut args = self.arguments(&[1], d)?;
-                let hash_type = args[0].pop().expect("a signed argument is not empty");
                 args[0].pop();
-                args[0].push(hash_type);
                 Ok(args)
             }),
             Spend::HashType(byte) => self.finish(self.body, 0, &no_edit, &|_, d| {
                 let mut args = self.arguments(&[1], d)?;
-                *args[0].last_mut().expect("a signed argument is not empty") = byte;
+                args[0].push(byte);
                 Ok(args)
             }),
             Spend::WrongDigest => self.finish(self.body, 0, &no_edit, &|_, d| {
@@ -963,9 +968,7 @@ impl Builder<'_> {
                 self.finish(self.body, 0, &claim, &|_, d| self.arguments(&[1], d))
             }
             Spend::OtherNetwork => self.finish(self.body, 0, &no_edit, &|_, d| {
-                let mut signature = self.keys[0].sign(d, self.other_context)?;
-                signature.push(SIGHASH_ALL_BYTE);
-                Ok(vec![signature])
+                Ok(vec![self.keys[0].sign(d, self.other_context)?])
             }),
             Spend::ReusedSignature => {
                 let first = RefCell::new(None);
@@ -1005,7 +1008,7 @@ impl Builder<'_> {
                 Ok(tx)
             }
             Spend::ShortSignature { input_bytes } => {
-                // `unlock` pushes the one-byte signature as `OP_1`.
+                // `unlock` pushes the one-byte signature `0x01` as `OP_1`.
                 let fixed = 1 + push(self.body).len();
                 let filler = input_bytes
                     .checked_sub(fixed)
@@ -1014,7 +1017,7 @@ impl Builder<'_> {
                 self.finish(self.body, 0, &no_edit, &|_, _| {
                     Ok(vec![
                         vec![ITEM_BYTE; data_bytes(filler)],
-                        vec![SIGHASH_ALL_BYTE],
+                        vec![0x01],
                     ])
                 })
             }
@@ -1287,11 +1290,9 @@ impl Builder<'_> {
         )
     }
 
-    /// A signature by `key` over `digest` with the `SIGHASH_ALL` byte.
+    /// A signature by `key` over `digest`.
     fn signed_arg(&self, key: &PqKey, digest: &[u8]) -> Result<Vec<u8>> {
-        let mut signature = key.sign(digest, self.context)?;
-        signature.push(SIGHASH_ALL_BYTE);
-        Ok(signature)
+        key.sign(digest, self.context)
     }
 
     /// A v7 transaction whose legacy input names the PQ coin.

@@ -178,9 +178,7 @@ impl Spend {
                 0,
             )
             .unwrap();
-        let mut signature = key.sign(&digest.0, context).unwrap();
-        signature.push(u8::try_from(HashType::ALL.bits()).unwrap());
-        signature
+        key.sign(&digest.0, context).unwrap()
     }
 
     /// Installs the PQ input's script: the signature, then the committed script.
@@ -430,31 +428,53 @@ async fn the_nu8_boundary_resets_the_mempool_and_gates_pq_spends_across_a_reorg(
     }
 }
 
-/// Mainnet and the default Testnet schedule no NU8, so they never activate PQ entries. A
-/// configured Testnet activates them at its own NU8 height: a block one below it rejects
+/// Mainnet schedules no NU8, so it never activates PQ entries. The default Testnet and a
+/// configured Testnet activate them at their own NU8 heights: a block one below it rejects
 /// the PQ spend, and a block at it accepts the spend.
+///
+/// The block below the default Testnet's NU8 height follows NU7, whose branch ID the spend
+/// does not carry. The configured Testnet activates every upgrade at its NU8 height, so
+/// the block below it reaches the v7 bundle check.
 #[tokio::test]
 async fn pq_entries_follow_each_networks_nu8_height() {
     let _init_guard = zakura_test::init();
-    for network in [Network::Mainnet, Network::new_default_testnet()] {
-        assert_eq!(NetworkUpgrade::Nu8.activation_height(&network), None);
-    }
-    let nu8 = Height(13);
-    let testnet = configured_testnet(nu8);
-    let spend = testnet_spend();
     assert_eq!(
-        verify_block(&spend, &testnet, Height(nu8.0 - 1)).await,
-        Err(TransactionError::V7BundleNotActive(BundleKind::Transparent))
+        NetworkUpgrade::Nu8.activation_height(&Network::Mainnet),
+        None
     );
-    verify_block(&spend, &testnet, nu8)
-        .await
-        .expect("a configured Testnet accepts PQ entries from its NU8 height");
+    let spend = testnet_spend();
+    for (network, nu8, below_nu8) in [
+        (
+            Network::new_default_testnet(),
+            Height(4_726_000),
+            TransactionError::WrongConsensusBranchId,
+        ),
+        (
+            configured_testnet(Height(13)),
+            Height(13),
+            TransactionError::V7BundleNotActive(BundleKind::Transparent),
+        ),
+    ] {
+        assert_eq!(NetworkUpgrade::Nu8.activation_height(&network), Some(nu8));
+        assert_eq!(
+            verify_block(&spend, &network, Height(nu8.0 - 1)).await,
+            Err(below_nu8)
+        );
+        verify_block(&spend, &network, nu8)
+            .await
+            .expect("a Testnet accepts PQ entries from its NU8 height");
+    }
 }
 
 /// [`Spend::signed`], signed under the Testnet signing context: a PQ signature names its
-/// network, and a configured Testnet signs as Testnet.
+/// network, and a configured Testnet signs as Testnet. It has no expiry height, so it stays
+/// valid at the default Testnet's NU8 height.
 fn testnet_spend() -> Spend {
     let mut spend = Spend::unsigned();
+    let Transaction::V7 { expiry_height, .. } = &mut spend.transaction else {
+        unreachable!("the fixtures are v7")
+    };
+    *expiry_height = Height(0);
     let signature = spend.signature(&KEY, output::signing_context(NetworkType::Test, PARAMETERS));
     spend.install(&signature);
     spend
@@ -753,7 +773,7 @@ fn a_threshold_pq_spend_counts_one_check_per_key() {
         },
     };
     // Signature-sized arguments pay for both checks; counting does not verify them.
-    let signature = vec![0x01; PARAMETERS.signature_bytes() + 1];
+    let signature = vec![0x01; PARAMETERS.signature_bytes()];
     let mut script = push(&signature);
     script.extend(push(&signature));
     script.extend(push(&body.0));
@@ -909,10 +929,10 @@ async fn a_block_enforces_twenty_checks_per_pq_input() {
     assert!(exceeds_check_budget(&result), "{result:?}");
 }
 
-/// A body that duplicates its one signature runs two checks, but the input script is
-/// `L = 7_903` bytes long, which pays for `floor(L / 7_812) = 1` check.
+/// A body that duplicates its one signature to run two checks is refused at the copy,
+/// because `OP_DUP` copies at most 520 bytes in a PQ script.
 #[tokio::test]
-async fn a_copied_signature_pays_for_one_check() {
+async fn a_copied_signature_is_refused_at_the_copy() {
     use zcash_script::pq::{OP_CHECKPQSIG, OP_CHECKPQSIGVERIFY};
     const OP_DUP: u8 = 0x76;
 
@@ -924,10 +944,16 @@ async fn a_copied_signature_pays_for_one_check() {
     body.extend(push(&KEY.public_key()));
     body.push(OP_CHECKPQSIG);
     let spend = signed_spend_with_body(Code(body), 1);
-    assert_eq!(spend.transaction.pq_inputs()[0].unlock_script.as_raw_bytes().len(), 7_903);
 
     let result = verify_block(&spend, &network(Some(ACTIVATION)), ACTIVATION).await;
-    assert!(exceeds_check_budget(&result), "{result:?}");
+    assert!(
+        matches!(
+            &result,
+            Err(TransactionError::Script(zakura_script::Error::Pq(message)))
+                if message.contains("OP_DUP and OP_IFDUP take at most 520 bytes")
+        ),
+        "{result:?}"
+    );
 }
 
 /// A 2-of-21 names more keys than the 20 checks an input may run, but empty signatures run
@@ -1310,8 +1336,7 @@ fn with_signature_byte_flipped(
         0x4d => (3, usize::from(u16::from_le_bytes([bytes[1], bytes[2]]))),
         length => (1, usize::from(length)),
     };
-    // The last byte of the push is the sighash type, not part of the signature.
-    let byte = header + offset(length - 1);
+    let byte = header + offset(length);
     bytes[byte] ^= 1;
     Script::new(&bytes)
 }
@@ -1343,7 +1368,7 @@ async fn every_legacy_and_pq_signature_is_checked() {
             };
             // The last byte of a DER signature is the end of `s`, so flipping it keeps the
             // encoding.
-            *unlock_script = with_signature_byte_flipped(unlock_script, |length| length - 1);
+            *unlock_script = with_signature_byte_flipped(unlock_script, |length| length - 2);
         } else {
             let input = &mut v7_fields.pq_inputs[corrupted - legacy_count];
             input.unlock_script =
@@ -1442,8 +1467,7 @@ fn sigop_mix(
                 index,
             };
             coins.insert(outpoint, Utxo::new_pq(coin, Height(1), false));
-            let mut signature = vec![0; PARAMETERS.signature_bytes()];
-            signature.push(u8::try_from(HashType::ALL.bits()).unwrap());
+            let signature = vec![0; PARAMETERS.signature_bytes()];
             let mut script = push(&signature).repeat(checks);
             script.extend(push(&body.0));
             PqInput {
@@ -1662,8 +1686,7 @@ fn relayed_pq_spend(body: &Code, signatures: usize) -> (Transaction, HashMap<Out
     let digest = transaction
         .v7_pq_input_sighash(&[], std::slice::from_ref(&coin), HashType::ALL, 0)
         .unwrap();
-    let mut signature = KEY.sign(&digest.0, context()).unwrap();
-    signature.push(u8::try_from(HashType::ALL.bits()).unwrap());
+    let signature = KEY.sign(&digest.0, context()).unwrap();
     let mut script = push(&signature).repeat(signatures);
     script.extend(push(&body.0));
     (
@@ -1957,10 +1980,10 @@ async fn signed_single_key_v7_spend_matches_independent_oracle_common_and_block_
     );
     assert_eq!(
         hex::encode(commitment),
-        "01c84ccfd31713481e5a7cd512c3b7d408933931472c0ac758aeba736dfa0394"
+        "781d0d6fc85021a31f2a393520bd112cf041435c45ec66fc14e464ef486c3d50"
     );
     let expected_txid = "c588dc3e0f2615a3f8ff3ba96901fc0794c80f25c21ffecd8e7f24ac038cf37a";
-    let expected_sighash = "c8fa5c868c27eca1932388ad22dc2bd4dc4f5138ca5bfc731903ceaf39a38624";
+    let expected_sighash = "d2dd90644f939b2456c35e038587baaf76149ac7c7ff8d9188f9de844a39745f";
 
     let coin = PqOutput {
         value: 100u64.try_into().unwrap(),
@@ -1976,18 +1999,18 @@ async fn signed_single_key_v7_spend_matches_independent_oracle_common_and_block_
     for (signing_network, expected_auth, expected_wire_sha256) in [
         (
             NetworkType::Main,
-            "1ef78a65dce945727df49ecffc09c6c18a2f21233519cdab405c806e51507879",
-            "fe6aabccfd7cb7205d85e592e7b5dc4b03fc246dfa6f5d85818f4d2217d30c6b",
+            "2822544ee1d6ae11163cdeb70f6fc82b1ac4bd2a99e17511ae2498ec8f1f4788",
+            "d7fa0127c786ac779bb683f6abc38975fe66d1f81cd3ed7ee9e8dd3006b4d146",
         ),
         (
             NetworkType::Test,
-            "e61050cb5657f3cbc9afbfafb8cc5c94392d1a8e66d226e455e1a35747c43957",
-            "29cf36db71adebdd749c39b8304a439a1f573e89e50abf8a814675bd2a7b421d",
+            "c3d0a8cda86cce97f7ea647cb47f1c2aabcfb8930a2f2c2fe7ad4e67010e5581",
+            "25c42620ca14947f74ec78365255657136b1a5147fcb05511cbe12c58ccfddf3",
         ),
         (
             NetworkType::Regtest,
-            "d7110e8b5167c36eee9d2c47cbf556a3bed45abf66d9a064bb096c1826199419",
-            "cb980fd63d5cc77088d2e64247f0a7bf1b28ba7de3a36219cee2888bdc99bb31",
+            "be4950b7408f85534af3e9663397037fd0dcdc2fe6169d6c5cbc74e3bd7d71fd",
+            "1bfb0d191070f9ec0c1cec7393cdb0a50e44d8949996e67f2a6d74cef78ae49f",
         ),
     ] {
         let mut tx = Transaction::V7 {
@@ -2023,13 +2046,12 @@ async fn signed_single_key_v7_spend_matches_independent_oracle_common_and_block_
             .expect("single-key v7 spend computes PQ sighash");
         assert_eq!(hex::encode(digest.0), expected_sighash);
 
-        let mut sig = key
+        let sig = key
             .sign(
                 &digest.0,
                 output::signing_context(signing_network, PARAMETERS),
             )
             .expect("deterministic Bonsai signing succeeds");
-        sig.push(u8::try_from(HashType::ALL.bits()).unwrap());
         let mut script = push(&sig);
         script.extend(push(&body.0));
         let Transaction::V7 { v7_fields, .. } = &mut tx else {
@@ -2039,7 +2061,7 @@ async fn signed_single_key_v7_spend_matches_independent_oracle_common_and_block_
 
         // 1. Exact wire round-trip and bit-for-bit match against the independent Python vector.
         let wire = tx.zcash_serialize_to_vec().unwrap();
-        assert_eq!(wire.len(), 7_969);
+        assert_eq!(wire.len(), 7_968);
         assert_eq!(hex::encode(sha256_bytes(&wire)), expected_wire_sha256);
 
         let decoded: Transaction = wire.as_slice().zcash_deserialize_into().unwrap();
@@ -2191,8 +2213,7 @@ fn standard_signed_pq_only_spend(pq_output_value: Option<u64>) -> (Transaction, 
     let digest = tx
         .v7_pq_input_sighash(&[], &[coin], HashType::ALL, 0)
         .unwrap();
-    let mut sig = KEY.sign(&digest.0, context()).unwrap();
-    sig.push(u8::try_from(HashType::ALL.bits()).unwrap());
+    let sig = KEY.sign(&digest.0, context()).unwrap();
     let mut script = push(&sig);
     script.extend(push(&single_signer().0));
     let Transaction::V7 { v7_fields, .. } = &mut tx else {
@@ -2624,8 +2645,7 @@ async fn bonsai_mempool_coinbase_pq_output_enforces_maturity_at_99_and_100() {
     let digest = tx
         .v7_pq_input_sighash(&[], &[prev], HashType::ALL, 0)
         .unwrap();
-    let mut sig = KEY.sign(&digest.0, context()).unwrap();
-    sig.push(u8::try_from(HashType::ALL.bits()).unwrap());
+    let sig = KEY.sign(&digest.0, context()).unwrap();
     let mut script = push(&sig);
     script.extend(push(&single_signer().0));
     let Transaction::V7 { v7_fields, .. } = &mut tx else {
@@ -3241,8 +3261,7 @@ async fn relay_policy_boundaries_vs_block_admission_for_pq_spends() {
         let digest = tx
             .v7_pq_input_sighash(&[], &[coin], HashType::ALL, 0)
             .unwrap();
-        let mut sig = KEY.sign(&digest.0, context()).unwrap();
-        sig.push(u8::try_from(HashType::ALL.bits()).unwrap());
+        let sig = KEY.sign(&digest.0, context()).unwrap();
         let mut unlock = Vec::new();
         for _ in 0..live_sigs {
             unlock.extend(push(&sig));
@@ -3410,7 +3429,7 @@ async fn same_txid_invalid_and_nonstandard_variants_do_not_block_valid_pq_spend(
     let net = network(Some(ACTIVATION));
 
     // Committed script accepts either 1 stack item (standard 1-sig spend) or 22 items
-    // (1 sig + 21 filler pushes = 166,913-byte non-standard witness where every push <= 7,813B),
+    // (1 sig + 21 filler pushes = 166,913-byte non-standard witness where every push <= 7,812B),
     // keeping the exact same coin and txid for all variants:
     //   OP_DEPTH OP_1 OP_GREATERTHAN OP_IF 10*OP_2DROP OP_DROP OP_ENDIF <pk> OP_CHECKPQSIG
     let mut body_bytes = vec![0x74, 0x51, 0xa0, 0x63]; // OP_DEPTH OP_1 OP_GREATERTHAN OP_IF
@@ -3462,8 +3481,7 @@ async fn same_txid_invalid_and_nonstandard_variants_do_not_block_valid_pq_spend(
     let digest = base_tx
         .v7_pq_input_sighash(&[], &[coin], HashType::ALL, 0)
         .unwrap();
-    let mut valid_sig = KEY.sign(&digest.0, context()).unwrap();
-    valid_sig.push(u8::try_from(HashType::ALL.bits()).unwrap());
+    let valid_sig = KEY.sign(&digest.0, context()).unwrap();
 
     let with_script = |script: Vec<u8>| {
         let mut tx = base_tx.clone();
@@ -3491,13 +3509,12 @@ async fn same_txid_invalid_and_nonstandard_variants_do_not_block_valid_pq_spend(
     let v1_flipped = with_script(s1);
 
     // Variant 2: wrong-network (Testnet) signature.
-    let mut testnet_sig = KEY
+    let testnet_sig = KEY
         .sign(
             &digest.0,
             output::signing_context(NetworkType::Test, PARAMETERS),
         )
         .unwrap();
-    testnet_sig.push(u8::try_from(HashType::ALL.bits()).unwrap());
     let mut s2 = push(&testnet_sig);
     s2.extend(push(&body.0));
     let v2_wrong_net = with_script(s2);
@@ -3630,9 +3647,8 @@ async fn mempool_preverify_sigop_gate_counts_pq_checks_before_script_verificatio
         },
     };
 
-    // Bogus 7,813-byte signature (with SIGHASH_ALL = 0x01) + 14 filler pushes -> budget 15.
-    let mut bad_sig = vec![0x42u8; MAX_ARGUMENT_BYTES];
-    bad_sig[MAX_ARGUMENT_BYTES - 1] = 0x01;
+    // Bogus 7,812-byte signature + 14 filler pushes -> budget 15.
+    let bad_sig = vec![0x42u8; MAX_ARGUMENT_BYTES];
     let mut unlock = push(&bad_sig);
     for _ in 0..14 {
         unlock.extend(push(&vec![0x00; MAX_ARGUMENT_BYTES]));
@@ -3731,7 +3747,7 @@ async fn mempool_consensus_invalid_pq_input_reports_script_error_not_non_standar
         ("wrong-body-hash", wrong_body),
         ("non-push-opcode", non_push),
         ("non-minimal-push", non_minimal),
-        ("argument-exceeds-7813-bytes", over_arg),
+        ("argument-exceeds-7812-bytes", over_arg),
         ("empty-unlock-script", empty_script),
     ] {
         let res = verify_mempool_with(&tx, coins.clone(), &net, ACTIVATION).await;

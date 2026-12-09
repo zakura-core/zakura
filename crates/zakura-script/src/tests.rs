@@ -2286,7 +2286,7 @@ mod pq_conformance {
     use zcash_protocol::consensus::NetworkType;
     use zcash_script::pq::{
         MAX_ARGUMENT_BYTES, MAX_BODY_BYTES, MAX_INPUT_CHECKS, MAX_INPUT_SCRIPT_BYTES,
-        MAX_STACK_BYTES, OP_CHECKPQSIG, OP_CHECKPQSIGADD, OP_CHECKPQSIGVERIFY, SIGHASH_ALL,
+        OP_CHECKPQSIG, OP_CHECKPQSIGADD, OP_CHECKPQSIGVERIFY, SIGHASH_ALL,
     };
     use zcash_transparent::pq::{bonsai, output, ParameterSet};
 
@@ -2314,8 +2314,9 @@ mod pq_conformance {
         })
     }
 
-    fn sha256(bytes: &[u8]) -> [u8; 32] {
-        Sha256::digest(bytes).into()
+    /// The format 0 commitment to a body, which Common computes without checking the body.
+    fn commitment(body: &[u8]) -> [u8; 32] {
+        output::commitment_to(body)
     }
 
     /// Shortest push encoding required for PQ input scripts and executed body pushes.
@@ -2396,20 +2397,12 @@ mod pq_conformance {
         (tx, coin, digest)
     }
 
-    fn sign_for(
-        key: &bonsai::SigningKey,
-        digest: &[u8; 32],
-        network_type: NetworkType,
-        hash_type: u8,
-    ) -> Vec<u8> {
-        let mut sig = key
-            .sign(
-                digest,
-                output::signing_context(network_type, ParameterSet::Bonsai),
-            )
-            .expect("Bonsai signing succeeds");
-        sig.push(hash_type);
-        sig
+    fn sign_for(key: &bonsai::SigningKey, digest: &[u8; 32], network_type: NetworkType) -> Vec<u8> {
+        key.sign(
+            digest,
+            output::signing_context(network_type, ParameterSet::Bonsai),
+        )
+        .expect("Bonsai signing succeeds")
     }
 
     /// Evaluates a raw PQ `unlock_script` against `commitment` through `CachedFfiTransaction::is_valid_pq`.
@@ -2439,7 +2432,7 @@ mod pq_conformance {
         let network = regtest_network();
         eval_raw(
             &input_script(arguments, body),
-            sha256(body),
+            commitment(body),
             LockTime::unlocked(),
             u32::MAX,
             &network,
@@ -2474,10 +2467,10 @@ mod pq_conformance {
             ("OP_CHECKPQSIGVERIFY", &verify_body),
             ("OP_CHECKPQSIGADD", &add_body),
         ] {
-            let c = sha256(body);
+            let c = commitment(body);
             let (_, _, digest) = base_tx(c, LockTime::unlocked(), u32::MAX);
-            let good_sig = sign_for(&KEY1, &digest, NetworkType::Regtest, SIGHASH_ALL);
-            let wrong_key_sig = sign_for(&KEY2, &digest, NetworkType::Regtest, SIGHASH_ALL);
+            let good_sig = sign_for(&KEY1, &digest, NetworkType::Regtest);
+            let wrong_key_sig = sign_for(&KEY2, &digest, NetworkType::Regtest);
             let mut flipped_sig = good_sig.clone();
             flipped_sig[100] ^= 0x01;
 
@@ -2497,33 +2490,18 @@ mod pq_conformance {
             for (bad_name, bad_sig) in [
                 ("wrong key", wrong_key_sig),
                 ("bit-flipped", flipped_sig),
+                ("short signature", good_sig[..good_sig.len() - 1].to_vec()),
                 (
-                    "short signature (7,811 + 0x01)",
-                    [vec![1u8; 7_811], vec![SIGHASH_ALL]].concat(),
-                ),
-                (
-                    "wrong hash type 0x00",
-                    sign_for(&KEY1, &digest, NetworkType::Regtest, 0x00),
-                ),
-                (
-                    "wrong hash type 0x02",
-                    sign_for(&KEY1, &digest, NetworkType::Regtest, 0x02),
-                ),
-                (
-                    "wrong hash type 0x81",
-                    sign_for(&KEY1, &digest, NetworkType::Regtest, 0x81),
-                ),
-                (
-                    "wrong hash type 0xff",
-                    sign_for(&KEY1, &digest, NetworkType::Regtest, 0xff),
+                    "former suffixed encoding",
+                    [good_sig.as_slice(), &[SIGHASH_ALL]].concat(),
                 ),
                 (
                     "Mainnet domain sig on Regtest",
-                    sign_for(&KEY1, &digest, NetworkType::Main, SIGHASH_ALL),
+                    sign_for(&KEY1, &digest, NetworkType::Main),
                 ),
                 (
                     "Testnet domain sig on Regtest",
-                    sign_for(&KEY1, &digest, NetworkType::Test, SIGHASH_ALL),
+                    sign_for(&KEY1, &digest, NetworkType::Test),
                 ),
             ] {
                 assert!(
@@ -2570,17 +2548,24 @@ mod pq_conformance {
             );
         }
 
-        // Commitment binding: single-bit flip, length-prefixed hash, and double-SHA256 all reject.
-        let c = sha256(&checksig_body);
-        let (_, _, digest) = base_tx(c, LockTime::unlocked(), u32::MAX);
-        let good_sig = sign_for(&KEY1, &digest, NetworkType::Regtest, SIGHASH_ALL);
-        let raw_valid = input_script(&[good_sig], &checksig_body);
+        // Commitment binding: a single-bit flip, a length-prefixed hash, a double hash and the
+        // plain SHA-256 of the body all reject. SHA-256 was the commitment before common#862.
+        // The body passes with an empty signature, so no sighash is involved and only the
+        // commitment check can reject.
+        let unsigned_body = checksig_empty_eq.as_slice();
+        let raw_valid = input_script(&[vec![]], unsigned_body);
+        let c = commitment(unsigned_body);
+        assert_eq!(
+            eval_raw(&raw_valid, c, LockTime::unlocked(), u32::MAX, &net),
+            Ok(())
+        );
         let mut flipped_c = c;
         flipped_c[0] ^= 0x01;
-        let len_prefixed_c =
-            sha256(&[&[checksig_body.len() as u8], checksig_body.as_slice()].concat());
-        let double_c = sha256(&c);
-        for bad_c in [flipped_c, len_prefixed_c, double_c] {
+        let len = u8::try_from(unsigned_body.len()).expect("the body is shorter than 256 bytes");
+        let len_prefixed_c = commitment(&[&[len], unsigned_body].concat());
+        let double_c = commitment(&c);
+        let sha256_c: [u8; 32] = Sha256::digest(unsigned_body).into();
+        for bad_c in [flipped_c, len_prefixed_c, double_c, sha256_c] {
             assert!(matches!(
                 eval_raw(&raw_valid, bad_c, LockTime::unlocked(), u32::MAX, &net),
                 Err(Error::Pq(_))
@@ -2608,9 +2593,9 @@ mod pq_conformance {
             ),
         ] {
             let body = eq_body(expected_out);
-            let c = sha256(&body);
+            let c = commitment(&body);
             let (_, _, d) = base_tx(c, LockTime::unlocked(), u32::MAX);
-            let s = sign_for(&KEY1, &d, NetworkType::Regtest, SIGHASH_ALL);
+            let s = sign_for(&KEY1, &d, NetworkType::Regtest);
             assert_eq!(
                 eval_raw(
                     &input_script(&[s, n_in.to_vec()], &body),
@@ -2631,9 +2616,9 @@ mod pq_conformance {
         }
     }
 
-    /// Input push rules, argument/body/stack/opcount limits, `MINIMALIF`, clean stack,
-    /// legacy opcode prohibition (and FOOT-008 key data), disabled opcodes, and `OP_CLTV`
-    /// exercised through `CachedFfiTransaction::is_valid_pq`.
+    /// Input push rules, argument/body/opcount limits, the 520-byte DUP limit, `MINIMALIF`,
+    /// clean stack, legacy opcode prohibition (and FOOT-008 key data), disabled opcodes, and
+    /// `OP_CLTV` exercised through `CachedFfiTransaction::is_valid_pq`.
     ///
     /// Properties: N-T8, PP-41..PP-65, PP-28, PP-144.
     #[test]
@@ -2642,7 +2627,7 @@ mod pq_conformance {
 
         // Empty input script (no body) rejects; empty body with `[1]` accepts, with `[]` rejects.
         assert!(matches!(
-            eval_raw(&[], sha256(&[]), LockTime::unlocked(), u32::MAX, &net),
+            eval_raw(&[], commitment(&[]), LockTime::unlocked(), u32::MAX, &net),
             Err(Error::Pq(_))
         ));
         assert_eq!(eval(&[vec![1]], &[]), Ok(()));
@@ -2651,7 +2636,7 @@ mod pq_conformance {
         // Non-push opcode, non-minimal pushes, and truncated pushes in input script reject.
         let drop_body = [0x75u8, 0x51];
         let drop_push = minimal_push(&drop_body);
-        let dc = sha256(&drop_body);
+        let dc = commitment(&drop_body);
         for bad_prefix in [
             vec![0x75],                                       // OP_DROP (non-push)
             vec![0x01, 0x01], // non-minimal push of 1 (must be OP_1)
@@ -2675,7 +2660,7 @@ mod pq_conformance {
             Err(Error::Pq(_))
         ));
 
-        // Argument size boundary: 7,812 and 7,813 accept; 7,814 rejects.
+        // Argument size boundary: 7,811 and 7,812 accept; 7,813 rejects.
         assert_eq!(eval(&[vec![9; MAX_ARGUMENT_BYTES - 1]], &drop_body), Ok(()));
         assert_eq!(eval(&[vec![9; MAX_ARGUMENT_BYTES]], &drop_body), Ok(()));
         assert!(matches!(
@@ -2796,30 +2781,26 @@ mod pq_conformance {
             Err(Error::Pq(_))
         ));
 
-        // Combined primary + alternate stack byte limit: 1,048,576 accepts; 1,048,577 rejects.
-        // Start with [pad, 3*7813B] (~25 KiB input script, well within the 170 KiB cap), duplicate
-        // onto both altstack (10 items) and main stack (124 items) so combined bytes hit `total`.
-        let on_alt = [
-            &[0x6fu8; 4][..], // 4 * OP_3DUP -> [pad, 15 * 7813B]
-            &[0x6b; 10],      // 10 * OP_TOALTSTACK -> main [pad, 5], alt [10]
-            &[0x6f; 39],      // 39 * OP_3DUP -> main [pad, 122], alt [10]
-            &[0x6e; 1],       // 1 * OP_2DUP -> peak: main [pad, 124] + alt [10] = pad + 134 * 7813B
-            &[0x6d; 62],      // 62 * OP_2DROP -> main [pad]
-            &[0x6c; 10],      // 10 * OP_FROMALTSTACK -> main [pad, 10]
-            &[0x6d; 5],       // 5 * OP_2DROP -> main [pad] (truthy, clean stack)
-        ]
-        .concat();
-        for (total, should_pass) in [(MAX_STACK_BYTES, true), (MAX_STACK_BYTES + 1, false)] {
-            let pad = total - 134 * MAX_ARGUMENT_BYTES;
-            let mut args = vec![vec![3u8; pad]];
-            args.extend(vec![vec![3u8; MAX_ARGUMENT_BYTES]; 3]);
-            let res = eval(&args, &on_alt);
-            assert_eq!(res.is_ok(), should_pass, "stack bytes = {total}: {res:?}");
-        }
+        // OP_DUP copies at most 520 bytes and OP_3DUP is refused, so no body can copy its way
+        // to the stack byte limit. A DUP in a branch that does not run copies nothing.
+        let dup_drop = [0x76u8, 0x75];
+        assert_eq!(eval(&[vec![3; 520]], &dup_drop), Ok(()));
+        assert!(matches!(
+            eval(&[vec![3; 521]], &dup_drop),
+            Err(Error::Pq(_))
+        ));
+        assert_eq!(
+            eval(&[vec![3; MAX_ARGUMENT_BYTES]], &[0x00, 0x63, 0x76, 0x68]),
+            Ok(())
+        );
+        assert!(matches!(
+            eval(&[vec![1], vec![1], vec![1]], &[0x6f, 0x6d, 0x6d, 0x75]),
+            Err(Error::Pq(_))
+        ));
 
         // OP_CHECKLOCKTIMEVERIFY through `is_valid_pq`.
         let cltv_50 = [minimal_push(&[50]), vec![0xb1, 0x75, 0x51]].concat();
-        let c50 = sha256(&cltv_50);
+        let c50 = commitment(&cltv_50);
         let raw_50 = input_script(&[], &cltv_50);
         assert_eq!(
             eval_raw(&raw_50, c50, LockTime::Height(Height(50)), 0, &net),
@@ -2841,8 +2822,8 @@ mod pq_conformance {
         ));
     }
 
-    /// Check budget boundaries (`15,623` vs `15,624` bytes for two checks of a copied signature;
-    /// 20 vs 21 checks cap) and 2-of-3 threshold subsets through `CachedFfiTransaction::is_valid_pq`.
+    /// A copied signature refused at the copy whatever the input pays for, the 20 vs 21 checks
+    /// cap, and 2-of-3 threshold subsets through `CachedFfiTransaction::is_valid_pq`.
     ///
     /// Properties: N-T8, PP-3, PP-46, PP-67, PP-78, PP-79, PP-100.
     #[test]
@@ -2852,7 +2833,8 @@ mod pq_conformance {
         let pk2 = KEY2.public_key();
         let pk3 = KEY3.public_key();
 
-        // 1. Copied signature checked twice: L = 15,623 -> budget 1 (reject); L = 15,624 -> budget 2 (accept).
+        // 1. Copied signature checked twice: OP_DUP copies at most 520 bytes, so the copy is
+        // refused whether the input pays for one check (L = 15,623) or two (L = 15,624).
         let dup_body = [
             vec![0x76], // OP_DUP
             minimal_push(&pk1),
@@ -2861,16 +2843,20 @@ mod pq_conformance {
             vec![OP_CHECKPQSIG, 0x77], // OP_NIP drops padding
         ]
         .concat();
-        let c_dup = sha256(&dup_body);
+        let c_dup = commitment(&dup_body);
         let (_, _, d_dup) = base_tx(c_dup, LockTime::unlocked(), u32::MAX);
-        let sig_dup = sign_for(&KEY1, &d_dup, NetworkType::Regtest, SIGHASH_ALL);
+        let sig_dup = sign_for(&KEY1, &d_dup, NetworkType::Regtest);
         let fixed = input_script(&[vec![], sig_dup.clone()], &dup_body).len();
-        for (target_len, should_pass) in [(15_623usize, false), (15_624, true)] {
+        for target_len in [15_623usize, 15_624] {
             let pad = target_len - fixed - 2;
             let raw = input_script(&[vec![0x55; pad], sig_dup.clone()], &dup_body);
             assert_eq!(raw.len(), target_len);
             let res = eval_raw(&raw, c_dup, LockTime::unlocked(), u32::MAX, &net);
-            assert_eq!(res.is_ok(), should_pass, "L = {target_len}: {res:?}");
+            assert!(
+                matches!(&res, Err(Error::Pq(message))
+                    if message.contains("OP_DUP and OP_IFDUP take at most 520 bytes")),
+                "L = {target_len}: {res:?}"
+            );
         }
 
         // 2. Cap at MAX_INPUT_CHECKS (20): 20 valid checks accept, 21 reject even with budget bytes.
@@ -2881,9 +2867,9 @@ mod pq_conformance {
                 body.push(OP_CHECKPQSIGVERIFY);
             }
             body.push(0x51);
-            let c = sha256(&body);
+            let c = commitment(&body);
             let (_, _, d) = base_tx(c, LockTime::unlocked(), u32::MAX);
-            let sig = sign_for(&KEY1, &d, NetworkType::Regtest, SIGHASH_ALL);
+            let sig = sign_for(&KEY1, &d, NetworkType::Regtest);
             let raw = input_script(&vec![sig; checks], &body);
             let res = eval_raw(&raw, c, LockTime::unlocked(), u32::MAX, &net);
             assert_eq!(
@@ -2903,12 +2889,12 @@ mod pq_conformance {
         thresh_body.push(OP_CHECKPQSIGADD);
         thresh_body.extend([0x52, 0x9c]); // OP_2 OP_NUMEQUAL
         assert_eq!(thresh_body.len(), 128);
-        let c_thresh = sha256(&thresh_body);
+        let c_thresh = commitment(&thresh_body);
         let (_, _, d_thresh) = base_tx(c_thresh, LockTime::unlocked(), u32::MAX);
         let sigs = [
-            sign_for(&KEY1, &d_thresh, NetworkType::Regtest, SIGHASH_ALL),
-            sign_for(&KEY2, &d_thresh, NetworkType::Regtest, SIGHASH_ALL),
-            sign_for(&KEY3, &d_thresh, NetworkType::Regtest, SIGHASH_ALL),
+            sign_for(&KEY1, &d_thresh, NetworkType::Regtest),
+            sign_for(&KEY2, &d_thresh, NetworkType::Regtest),
+            sign_for(&KEY3, &d_thresh, NetworkType::Regtest),
         ];
         for mask in 0u8..8 {
             // Arguments are pushed in reverse key order: key 3 at bottom, key 1 on top.
@@ -2950,7 +2936,7 @@ mod pq_conformance {
             body.push(0x75); // OP_DROP
         }
         body.push(0x51); // OP_1
-        let c = sha256(&body);
+        let c = commitment(&body);
         let body_push_len = minimal_push(&body).len();
 
         for (target, should_pass) in [

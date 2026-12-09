@@ -12,6 +12,7 @@ use hex::ToHex;
 use zakura_chain::{
     amount::{Amount, DeferredPoolBalanceChange},
     block::{self, Block, Height},
+    parameters::subsidy::{self, SubsidyError},
     serialization::{ZcashDeserialize, ZcashSerialize},
 };
 
@@ -45,6 +46,17 @@ pub(super) fn restore_backup(
 
     for (height, blocks) in store {
         for block in blocks {
+            let block = match restore_pool_change(block, &non_finalized_state, finalized_state) {
+                Ok(block) => block,
+                Err(error) => {
+                    tracing::warn!(
+                        ?error,
+                        ?height,
+                        "failed to derive lockbox changes for backup block"
+                    );
+                    continue;
+                }
+            };
             #[cfg(test)]
             let commit_result = if non_finalized_state
                 .any_chain_contains(&block.block.header().previous_block_hash)
@@ -70,6 +82,30 @@ pub(super) fn restore_backup(
     }
 
     non_finalized_state
+}
+
+/// Recompute the deposits from the block's own parent before committing a cached block.
+fn restore_pool_change(
+    block: SemanticallyVerifiedBlock,
+    state: &NonFinalizedState,
+    db: &ZakuraDb,
+) -> Result<SemanticallyVerifiedBlock, SubsidyError> {
+    let network = &state.network;
+    let parent_balance = if subsidy::is_zip234_active(network, block.height) {
+        let parent = block.block.header().previous_block_hash.into();
+        let info = state
+            .chain_iter()
+            .find_map(|chain| chain.block_info(parent))
+            .or_else(|| db.block_info(parent))
+            .ok_or(SubsidyError::MissingNsmValueBalance)?;
+        Some(subsidy::parent_nsm_value_balance(
+            info.value_pools().nsm_value_balance_amount(),
+        )?)
+    } else {
+        None
+    };
+    let change = subsidy::deferred_pool_balance_change(block.height, network, parent_balance)?;
+    Ok(block.with_deferred_pool_balance_change(Some(change)))
 }
 
 /// Updates the non-finalized state backup cache by writing any blocks that are in the
@@ -407,6 +443,54 @@ mod tests {
     use zakura_chain::block::genesis::regtest_genesis_block;
 
     use super::*;
+
+    #[test]
+    fn backup_restore_derives_the_fdldf_deposit_for_the_block_height() {
+        use crate::{service::finalized_state::FinalizedState, tests::FakeChainHelper, Config};
+        use zakura_chain::parameters::{
+            subsidy::FundingStreamReceiver,
+            testnet::{
+                ConfiguredActivationHeights, ConfiguredFundingStreamRecipient,
+                ConfiguredFundingStreams, RegtestParameters,
+            },
+            Network,
+        };
+
+        let _guard = zakura_test::init();
+        let network = Network::new_regtest(RegtestParameters {
+            activation_heights: ConfiguredActivationHeights {
+                nu6_3: Some(1),
+                nu7: Some(5),
+                nu8: Some(6),
+                ..Default::default()
+            },
+            funding_streams: Some(vec![ConfiguredFundingStreams {
+                height_range: Some(Height(1)..Height(100)),
+                recipients: Some(vec![ConfiguredFundingStreamRecipient {
+                    receiver: FundingStreamReceiver::Fdldf,
+                    numerator: 8,
+                    addresses: None,
+                }]),
+            }]),
+            ..Default::default()
+        });
+        let state = NonFinalizedState::new(&network);
+        let finalized = FinalizedState::new(&Config::ephemeral(), &network).unwrap();
+        let mut child = regtest_genesis_block();
+        for _ in 0..6 {
+            child = child.make_fake_child();
+        }
+        let expected = subsidy::deferred_pool_balance_change(Height(6), &network, None).unwrap();
+        assert!(!expected.fdldf_value().is_zero());
+        for cached in [0, 1] {
+            let block = SemanticallyVerifiedBlock::from(child.clone())
+                .with_deferred_pool_balance_change(Some(
+                    DeferredPoolBalanceChange::zero().with_fdldf(Amount::try_from(cached).unwrap()),
+                ));
+            let restored = restore_pool_change(block, &state, &finalized.db).unwrap();
+            assert_eq!(restored.deferred_pool_balance_change, Some(expected));
+        }
+    }
 
     /// The FDLDF change round trips, and a file written before it existed reads as a zero
     /// FDLDF change.

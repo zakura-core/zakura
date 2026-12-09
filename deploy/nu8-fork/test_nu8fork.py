@@ -85,6 +85,8 @@ class RenderTest(unittest.TestCase):
         with self.assertRaises(nu8fork.ForkError):
             nu8fork.remotes({**CONFIG, "remote": [{"name": "m", "host": "10.0.0.2"}]})
         with self.assertRaises(nu8fork.ForkError):
+            nu8fork.remotes({**CONFIG, "node": {**CONFIG["node"], "p2p": "0.0.0.0:18233"}})
+        with self.assertRaises(nu8fork.ForkError):
             nu8fork.remotes({**CONFIG, "fork": {**CONFIG["fork"], "proof_of_work": True}})
 
     def test_seed_config_is_public_testnet_archive(self):

@@ -107,13 +107,14 @@ def proof_of_work(config: dict) -> bool:
 
 
 def remotes(config: dict) -> list[dict]:
-    """The other mining hosts of a proof-of-work fork, each with a `name` and a `host`."""
+    """The other mining hosts of a proof-of-work fork, each with a `name` and a `host`.
+    Refuses a config where a fork without proof of work would take peers."""
     hosts = config.get("remote", [])
-    if hosts and not proof_of_work(config):
-        raise ForkError("[[remote]] hosts need proof_of_work = true: without proof of "
-                        "work, any peer could replace the chain")
-    if proof_of_work(config) and (config["node"]["p2p"].startswith("127.")
-                                  or not config["node"].get("host")):
+    loopback = config["node"]["p2p"].startswith("127.")
+    if not proof_of_work(config) and (hosts or not loopback):
+        raise ForkError("[[remote]] hosts and a public [node] p2p need proof_of_work = true: "
+                        "without proof of work, any peer could replace the chain")
+    if proof_of_work(config) and (loopback or not config["node"].get("host")):
         raise ForkError("a proof-of-work fork takes peers: set [node] p2p to a public "
                         "address and [node] host to this host's public address")
     return hosts

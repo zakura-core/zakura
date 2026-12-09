@@ -167,14 +167,14 @@ struct Args {
     #[arg(long, conflicts_with = "to")]
     address_only: bool,
 
+    /// With `--case`, the funded coin the case spends, as `TXID:INDEX:VALUE`.
+    #[arg(long, requires = "case", value_parser = parse_coin)]
+    coins: Vec<(OutPoint, i64)>,
+
     /// With `--address-only`, print the address for a Testnet fork instead of Regtest.
     /// Runs against a node take the network from the node.
     #[arg(long, requires = "address_only", conflicts_with = "case")]
     testnet: bool,
-
-    /// With `--case`, the funded coin the case spends, as `TXID:INDEX:VALUE`.
-    #[arg(long, requires = "case", value_parser = parse_coin)]
-    coins: Vec<(OutPoint, i64)>,
 }
 
 #[tokio::main]

@@ -24,7 +24,8 @@
 //! The ordinary smoke run signs with a regular (pruned) Bonsai key, the kind wallets use.
 //! Use `--profile high-volume` to sign with an unpruned custody key instead. Run
 //! `--address-only` with the same `--seed` and `--profile` to print the funding address
-//! without a node. Chain-property cases always use regular keys.
+//! without a node, adding `--testnet` for a Testnet fork. Chain-property cases always use
+//! regular keys.
 //!
 //! The node must:
 //!
@@ -166,6 +167,11 @@ struct Args {
     #[arg(long, conflicts_with = "to")]
     address_only: bool,
 
+    /// With `--address-only`, print the address for a Testnet fork instead of Regtest.
+    /// Runs against a node take the network from the node.
+    #[arg(long, requires = "address_only", conflicts_with = "case")]
+    testnet: bool,
+
     /// With `--case`, the funded coin the case spends, as `TXID:INDEX:VALUE`.
     #[arg(long, requires = "case", value_parser = parse_coin)]
     coins: Vec<(OutPoint, i64)>,
@@ -193,9 +199,14 @@ async fn main() -> Result<()> {
     if args.address_only {
         let key = PqKey::from_seed(args.seed, args.profile.into());
         let (_, lock) = key.single_key_lock()?;
+        let network = if args.testnet {
+            NetworkKind::Testnet
+        } else {
+            NetworkKind::Regtest
+        };
         println!(
             "{}",
-            json!({ "address": PqAddress::new(NetworkKind::Regtest, lock).to_string() })
+            json!({ "address": PqAddress::new(network, lock).to_string() })
         );
         return Ok(());
     }

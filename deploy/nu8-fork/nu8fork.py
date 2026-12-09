@@ -572,7 +572,17 @@ def cmd_reset(config: dict, args) -> int:
     # The seed can take a block between the freshness check and its stop, so the fork
     # point is the tip of the clone, which must still be below NU8.
     opened = tip_of(config["node"]["admin_rpc"], cookie=cookie)
-    if not tip["height"] <= opened["height"] < record["nu8_height"]:
+    if proof_of_work(config):
+        # The internal miner starts with the node. After the remote copies the seed tip
+        # is old enough that it mines minimum-difficulty blocks at once, often past NU8,
+        # so the clone is checked by the sampled tip's hash instead.
+        if (opened["height"] < tip["height"]
+                or rpc(config["node"]["admin_rpc"], "getblockhash", [tip["height"]],
+                       cookie=cookie) != tip["hash"]):
+            raise ForkError(f"the fork opened at height {opened['height']} without the "
+                            f"seed tip {tip['height']} {tip['hash']}")
+        opened = tip
+    elif not tip["height"] <= opened["height"] < record["nu8_height"]:
         raise ForkError(f"the fork opened at height {opened['height']}, outside "
                         f"{tip['height']}..{record['nu8_height'] - 1}")
     record["seed"] = {key: opened[key] for key in ("height", "hash", "time")}

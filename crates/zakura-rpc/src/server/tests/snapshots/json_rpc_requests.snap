@@ -1,5 +1,6 @@
 ---
 source: crates/zakura-rpc/src/server/tests/wire.rs
+assertion_line: 670
 expression: "transcript(addr, &cases, None).await"
 ---
 === 2.0 call
@@ -372,9 +373,9 @@ POST content-type=Some("application/json")
 HTTP/1.1 200 OK
 content-type: application/json; charset=utf-8
 connection: close
-content-length: 54172
+content-length: 54494
 
-<54172 bytes, FNV-1a 7a377afb41d013f5>
+<54494 bytes, FNV-1a 3600cc2407803c8d>
 
 === extra params are ignored
 POST content-type=Some("application/json")

@@ -444,6 +444,8 @@ pub trait RpcServer {
     /// This RPC also accepts post-quantum (PQ) addresses in `addresses`.
     /// The balance and the received total then include the mined PQ coins locked to them.
     /// `zakura_chain::transparent::PqAddress` defines the PQ address encoding.
+    /// A PQ address whose scheme is not defined holds no coins and contributes zero
+    /// without returning an error.
     ///
     /// zcashd also accepts a single string parameter instead of an array of strings, but Zebra
     /// doesn't because lightwalletd always calls this RPC with an array of addresses.
@@ -721,7 +723,8 @@ pub trait RpcServer {
     /// - It is recommended that users call the method with start/end heights such that the response can't be too large.
     /// - This RPC also accepts post-quantum (PQ) addresses. The reply
     ///   then also lists the mined transactions that send to or spend from the PQ coins locked
-    ///   to them, once each, in chain order.
+    ///   to them, once each, in chain order. A PQ address whose scheme is not defined holds
+    ///   no coins and matches no transactions without returning an error.
     #[method(name = "getaddresstxids")]
     async fn get_address_tx_ids(&self, request: GetAddressTxIdsRequest) -> Result<Vec<String>>;
 
@@ -746,9 +749,11 @@ pub trait RpcServer {
     ///
     /// This RPC also accepts post-quantum (PQ) addresses. The reply then
     /// also lists the mined, unspent PQ coins locked to them, in chain order with the other
-    /// outputs. A PQ coin's `address` is its PQ address, and its `script` is empty, because a
-    /// PQ coin has no script. PQ output `j` of a transaction with `n` legacy transparent
-    /// outputs has `outputIndex` `n + j`.
+    /// outputs. A PQ coin's `address` is its canonical lowercase PQ address (regardless of
+    /// input casing or extra metadata), and its `script` is empty, because a PQ coin has no
+    /// script. PQ output `j` of a transaction with `n` legacy transparent outputs has
+    /// `outputIndex` `n + j`. A PQ address whose scheme is not defined holds no coins and
+    /// returns no outputs without returning an error.
     #[method(name = "getaddressutxos")]
     async fn get_address_utxos(
         &self,
@@ -1140,11 +1145,10 @@ pub trait RpcServer {
     ///
     /// # Notes
     ///
-    /// Returns null for every post-quantum (PQ) output, whose index `n` is at
-    /// least the transaction's legacy output count, including an unspent one.
-    /// A null response therefore does not mean that a PQ coin was spent. Use
-    /// `getaddressutxos` to list a PQ address's unspent coins, or read PQ outputs
-    /// from the `pqvout` field of verbose `getrawtransaction`.
+    /// For an unspent post-quantum (PQ) output, whose index `n` starts at the
+    /// transaction's legacy output count, the returned object includes a `pq`
+    /// field (`parameterSet`, `format`, `scheme`, `commitment`) and omits
+    /// `scriptPubKey`. A spent or unknown PQ output returns null.
     #[method(name = "gettxout")]
     async fn get_tx_out(
         &self,
@@ -4899,6 +4903,21 @@ where
                         ),
                     )))
                 }
+                mempool::Response::TransparentOutput(Some(CreatedOrSpent::CreatedPq {
+                    output,
+                    tx_version,
+                    last_seen_hash,
+                })) => {
+                    return Ok(GetTxOutResponse(Some(
+                        types::transaction::OutputObject::from_pq_output(
+                            &output,
+                            last_seen_hash.to_string(),
+                            0,
+                            tx_version,
+                            false,
+                        ),
+                    )))
+                }
                 mempool::Response::TransparentOutput(Some(CreatedOrSpent::Spent)) => {
                     return Ok(GetTxOutResponse(None))
                 }
@@ -4927,12 +4946,23 @@ where
 
         match rsp {
             zakura_state::ReadResponse::Transaction(Some(tx)) => {
-                let outputs = tx.tx.outputs();
+                enum FoundOutput<'a> {
+                    Legacy(&'a transparent::Output),
+                    Pq(&'a transparent::PqOutput),
+                }
+
+                let legacy_outputs = tx.tx.outputs();
                 let index: usize = n.try_into().expect("u32 always fits in usize");
-                let output = match outputs.get(index) {
-                    Some(output) => output,
+                let found = if let Some(output) = legacy_outputs.get(index) {
+                    FoundOutput::Legacy(output)
+                } else if let Some(pq_output) = index
+                    .checked_sub(legacy_outputs.len())
+                    .and_then(|pq_index| tx.tx.pq_outputs().get(pq_index))
+                {
+                    FoundOutput::Pq(pq_output)
+                } else {
                     // return null if the output is not found
-                    None => return Ok(GetTxOutResponse(None)),
+                    return Ok(GetTxOutResponse(None));
                 };
 
                 // Prune state outputs that are spent
@@ -4955,8 +4985,8 @@ where
                     return Ok(GetTxOutResponse(None));
                 }
 
-                Ok(GetTxOutResponse(Some(
-                    types::transaction::OutputObject::from_output(
+                let output_object = match found {
+                    FoundOutput::Legacy(output) => types::transaction::OutputObject::from_output(
                         output,
                         best_block_hash.to_string(),
                         tx.confirmations,
@@ -4964,7 +4994,16 @@ where
                         tx.tx.is_coinbase(),
                         self.network(),
                     ),
-                )))
+                    FoundOutput::Pq(output) => types::transaction::OutputObject::from_pq_output(
+                        output,
+                        best_block_hash.to_string(),
+                        tx.confirmations,
+                        tx.tx.version(),
+                        tx.tx.is_coinbase(),
+                    ),
+                };
+
+                Ok(GetTxOutResponse(Some(output_object)))
             }
             zakura_state::ReadResponse::Transaction(None) => Ok(GetTxOutResponse(None)),
             _ => unreachable!("unmatched response to a `Transaction` request"),

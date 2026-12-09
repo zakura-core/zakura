@@ -1021,6 +1021,12 @@ pub struct PqOutput {
     commitment: [u8; zakura_chain::transparent::PQ_COMMITMENT_BYTES],
 }
 
+fn pq_parameter_set_name(parameters: zakura_chain::transparent::PqParameters) -> &'static str {
+    match parameters {
+        zakura_chain::transparent::PqParameters::Bonsai => "bonsai",
+    }
+}
+
 impl PqOutput {
     fn from_output(output: &zakura_chain::transparent::PqOutput, n: u32) -> Self {
         let parameters = output.lock.parameters;
@@ -1028,13 +1034,45 @@ impl PqOutput {
             value: Zec::from(output.value).lossy_zec(),
             value_zat: output.value.zatoshis(),
             n,
-            parameter_set: match parameters {
-                zakura_chain::transparent::PqParameters::Bonsai => "bonsai",
-            }
-            .to_string(),
+            parameter_set: pq_parameter_set_name(parameters).to_string(),
             format: parameters.format(),
             scheme: parameters.scheme(),
             commitment: output.lock.commitment,
+        }
+    }
+}
+
+/// The lock of a post-quantum (PQ) transparent output returned by `gettxout`.
+///
+/// A PQ output has no script. It names a parameter set and commits to the script that
+/// may spend it, matching the lock fields of [`PqOutput`] in `pqvout`.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, Getters, CopyGetters)]
+pub struct PqLockObject {
+    /// The name of the parameter set that the output's header selects, eg `bonsai`.
+    #[serde(rename = "parameterSet")]
+    #[getset(get = "pub")]
+    parameter_set: String,
+    /// The output's format byte.
+    #[getset(get_copy = "pub")]
+    format: u8,
+    /// The output's scheme byte.
+    #[getset(get_copy = "pub")]
+    scheme: u8,
+    /// The commitment to the script that may spend the output, as hex.
+    #[serde(with = "hex")]
+    #[getset(get_copy = "pub")]
+    commitment: [u8; zakura_chain::transparent::PQ_COMMITMENT_BYTES],
+}
+
+impl PqLockObject {
+    /// Builds a [`PqLockObject`] from a [`zakura_chain::transparent::PqLock`].
+    pub fn from_lock(lock: &zakura_chain::transparent::PqLock) -> Self {
+        let parameters = lock.parameters;
+        Self {
+            parameter_set: pq_parameter_set_name(parameters).to_string(),
+            format: parameters.format(),
+            scheme: parameters.scheme(),
+            commitment: lock.commitment,
         }
     }
 }
@@ -1054,10 +1092,19 @@ pub struct OutputObject {
     /// The value of this output in ZEC.
     #[getset(get_copy = "pub")]
     value: f64,
-    /// The locking script for this output.
-    #[serde(rename = "scriptPubKey")]
+    /// The locking script for a legacy transparent output, omitted for post-quantum outputs.
+    #[serde(
+        rename = "scriptPubKey",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     #[getset(get = "pub")]
-    script_pub_key: ScriptPubKey,
+    script_pub_key: Option<ScriptPubKey>,
+    /// The lock for a post-quantum (PQ) transparent output, omitted for legacy outputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[new(default)]
+    #[getset(get = "pub")]
+    pq: Option<PqLockObject>,
     /// The version of the transaction containing this output.
     #[getset(get_copy = "pub")]
     version: u32,
@@ -1066,6 +1113,7 @@ pub struct OutputObject {
     coinbase: bool,
 }
 impl OutputObject {
+    /// Builds an [`OutputObject`] for a legacy transparent output.
     pub fn from_output(
         output: &zakura_chain::transparent::Output,
         best_block: String,
@@ -1103,7 +1151,27 @@ impl OutputObject {
             best_block,
             confirmations,
             value: crate::methods::types::zec::Zec::from(output.value()).lossy_zec(),
-            script_pub_key,
+            script_pub_key: Some(script_pub_key),
+            pq: None,
+            version,
+            coinbase,
+        }
+    }
+
+    /// Builds an [`OutputObject`] for a post-quantum (PQ) transparent output.
+    pub fn from_pq_output(
+        output: &zakura_chain::transparent::PqOutput,
+        best_block: String,
+        confirmations: u32,
+        version: u32,
+        coinbase: bool,
+    ) -> Self {
+        Self {
+            best_block,
+            confirmations,
+            value: crate::methods::types::zec::Zec::from(output.value()).lossy_zec(),
+            script_pub_key: None,
+            pq: Some(PqLockObject::from_lock(&output.lock)),
             version,
             coinbase,
         }

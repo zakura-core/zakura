@@ -7,7 +7,7 @@ use std::{collections::HashSet, fmt, net::SocketAddr};
 use tokio::sync::oneshot;
 use zakura_chain::{
     block,
-    transaction::{self, UnminedTx, UnminedTxId, VerifiedUnminedTx},
+    transaction::{self, Transaction, UnminedTx, UnminedTxId, VerifiedUnminedTx},
     transparent,
 };
 
@@ -258,7 +258,7 @@ pub enum Response {
 /// Indicates whether an output was created or spent by a mempool transaction.
 #[derive(Debug)]
 pub enum CreatedOrSpent {
-    /// An unspent output that was created by a transaction in the mempool and not spent by any other mempool tx.
+    /// An unspent legacy output that was created by a transaction in the mempool and not spent by any other mempool tx.
     Created {
         /// The output
         output: transparent::Output,
@@ -267,6 +267,138 @@ pub enum CreatedOrSpent {
         /// The last seen hash
         last_seen_hash: block::Hash,
     },
+    /// An unspent post-quantum (PQ) output that was created by a transaction in the mempool and not spent by any other mempool tx.
+    CreatedPq {
+        /// The PQ output
+        output: transparent::PqOutput,
+        /// The version
+        tx_version: u32,
+        /// The last seen hash
+        last_seen_hash: block::Hash,
+    },
     /// Indicates that an output was spent by a mempool transaction.
     Spent,
+}
+
+impl CreatedOrSpent {
+    /// Looks up the legacy or post-quantum transparent output at `index` in `tx`.
+    ///
+    /// Legacy outputs occupy `0..tx.outputs().len()`, and PQ outputs follow at
+    /// `tx.outputs().len()..tx.outputs().len() + tx.pq_outputs().len()`.
+    pub fn created_from_transaction(
+        tx: &Transaction,
+        index: u32,
+        last_seen_hash: block::Hash,
+    ) -> Option<Self> {
+        let index = usize::try_from(index).ok()?;
+        let legacy_outputs = tx.outputs();
+        if let Some(output) = legacy_outputs.get(index) {
+            return Some(Self::Created {
+                output: output.clone(),
+                tx_version: tx.version(),
+                last_seen_hash,
+            });
+        }
+
+        let pq_index = index.checked_sub(legacy_outputs.len())?;
+        tx.pq_outputs().get(pq_index).map(|output| Self::CreatedPq {
+            output: *output,
+            tx_version: tx.version(),
+            last_seen_hash,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use zakura_chain::{
+        amount::Amount,
+        block::{self, Height},
+        parameters::NetworkUpgrade,
+        transaction::{v7::V7Fields, LockTime, Transaction},
+        transparent::{self, Output, PqLock, PqOutput, PqParameters},
+    };
+
+    use super::CreatedOrSpent;
+
+    fn v7_tx(outputs: Vec<Output>, pq_outputs: Vec<PqOutput>) -> Transaction {
+        Transaction::V7 {
+            network_upgrade: NetworkUpgrade::Nu8,
+            lock_time: LockTime::unlocked(),
+            expiry_height: Height(1_000),
+            inputs: Vec::new(),
+            outputs,
+            sapling_shielded_data: None,
+            orchard_shielded_data: None,
+            ironwood_shielded_data: None,
+            v7_fields: Box::new(V7Fields {
+                pq_outputs,
+                ..V7Fields::default()
+            }),
+        }
+    }
+
+    fn legacy_output(zatoshis: i64) -> Output {
+        Output {
+            value: Amount::try_from(zatoshis).expect("valid amount"),
+            lock_script: transparent::Script::new(&[0x51]),
+        }
+    }
+
+    fn pq_output(zatoshis: i64, commitment: u8) -> PqOutput {
+        PqOutput {
+            value: Amount::try_from(zatoshis).expect("valid amount"),
+            lock: PqLock {
+                parameters: PqParameters::Bonsai,
+                commitment: [commitment; transparent::PQ_COMMITMENT_BYTES],
+            },
+        }
+    }
+
+    #[test]
+    fn created_from_transaction_indexes_legacy_then_pq_outputs() {
+        let tip = block::Hash([0xab; 32]);
+        let legacy_0 = legacy_output(10_000);
+        let legacy_1 = legacy_output(20_000);
+        let pq_0 = pq_output(30_000, 0xaa);
+        let pq_1 = pq_output(40_000, 0xbb);
+        let tx = v7_tx(vec![legacy_0, legacy_1.clone()], vec![pq_0, pq_1]);
+
+        assert!(matches!(
+            CreatedOrSpent::created_from_transaction(&tx, 1, tip),
+            Some(CreatedOrSpent::Created {
+                output,
+                tx_version: 7,
+                last_seen_hash,
+            }) if output == legacy_1 && last_seen_hash == tip
+        ));
+        assert!(matches!(
+            CreatedOrSpent::created_from_transaction(&tx, 2, tip),
+            Some(CreatedOrSpent::CreatedPq {
+                output,
+                tx_version: 7,
+                last_seen_hash,
+            }) if output == pq_0 && last_seen_hash == tip
+        ));
+        assert!(matches!(
+            CreatedOrSpent::created_from_transaction(&tx, 3, tip),
+            Some(CreatedOrSpent::CreatedPq {
+                output,
+                tx_version: 7,
+                last_seen_hash,
+            }) if output == pq_1 && last_seen_hash == tip
+        ));
+        assert!(CreatedOrSpent::created_from_transaction(&tx, 4, tip).is_none());
+
+        let pq_only = v7_tx(Vec::new(), vec![pq_0]);
+        assert!(matches!(
+            CreatedOrSpent::created_from_transaction(&pq_only, 0, tip),
+            Some(CreatedOrSpent::CreatedPq {
+                output,
+                tx_version: 7,
+                last_seen_hash,
+            }) if output == pq_0 && last_seen_hash == tip
+        ));
+        assert!(CreatedOrSpent::created_from_transaction(&pq_only, 1, tip).is_none());
+    }
 }

@@ -973,8 +973,7 @@ fn pq_spend_block(network: &Network) -> Block {
             let digest = spending
                 .v7_pq_input_sighash(&[], &spent, HashType::ALL, index)
                 .expect("the spending transaction has this PQ input");
-            let mut signature = key.sign(&digest.0, context).expect("signing succeeds");
-            signature.push(u8::try_from(HashType::ALL.bits()).expect("sighash types fit a byte"));
+            let signature = key.sign(&digest.0, context).expect("signing succeeds");
             let mut unlock_script = push(&signature);
             unlock_script.extend(push(&script.0));
             transparent::Script::new(&unlock_script)
@@ -1073,13 +1072,12 @@ async fn signed_single_key_v7_spend_passes_block_proposal_admission() {
             hex::encode(digest.0),
             "d2dd90644f939b2456c35e038587baaf76149ac7c7ff8d9188f9de844a39745f"
         );
-        let mut sig = key
+        let sig = key
             .sign(
                 &digest.0,
                 pq::output::signing_context(signing_network, pq::ParameterSet::Bonsai),
             )
             .unwrap();
-        sig.push(u8::try_from(HashType::ALL.bits()).unwrap());
         let mut unlock = push(&sig);
         unlock.extend(push(&body.0));
         let Transaction::V7 { v7_fields, .. } = &mut tx else {
@@ -1182,8 +1180,7 @@ fn pq_spend_block_at(network: &Network, height: Height) -> Block {
             let digest = spending
                 .v7_pq_input_sighash(&[], &spent, HashType::ALL, index)
                 .unwrap();
-            let mut signature = key.sign(&digest.0, context).unwrap();
-            signature.push(u8::try_from(HashType::ALL.bits()).unwrap());
+            let signature = key.sign(&digest.0, context).unwrap();
             let mut unlock_script = push(&signature);
             unlock_script.extend(push(&script.0));
             transparent::Script::new(&unlock_script)
@@ -1340,8 +1337,7 @@ async fn block_proposal_sigop_limit_counts_real_pq_inputs_at_19999_20000_and_200
             let digest = spend
                 .v7_pq_input_sighash(&[], &[coin], HashType::ALL, 0)
                 .unwrap();
-            let mut sig = key.sign(&digest.0, context).unwrap();
-            sig.push(u8::try_from(HashType::ALL.bits()).unwrap());
+            let sig = key.sign(&digest.0, context).unwrap();
             let mut unlock = Vec::new();
             for _ in 0..live_sigs {
                 unlock.extend(push(&sig));

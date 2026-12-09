@@ -149,7 +149,7 @@ impl Default for Config {
 }
 
 /// Default maximum serialized size of an individual mempool transaction, in bytes.
-/// Two fully signed 20-of-20 Bonsai inputs with a P2PKH output take 314,517 bytes.
+/// Two fully signed 20-of-20 Bonsai inputs with a P2PKH output take 314,477 bytes.
 pub const DEFAULT_MAX_TRANSACTION_BYTES: u64 = 320_000;
 
 /// Default maximum size of data carrier scripts (OP_RETURN), in bytes.

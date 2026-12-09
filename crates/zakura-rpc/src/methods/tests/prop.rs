@@ -237,6 +237,36 @@ proptest! {
         })?;
     }
 
+    /// Test that the method rejects a transaction followed by more bytes.
+    ///
+    /// The same transaction without the extra byte is accepted by `mempool_receives_raw_tx`.
+    #[test]
+    fn trailing_bytes_after_a_tx_result_in_an_error(transaction in any::<Transaction>(), extra in any::<u8>(), network in any::<Network>()) {
+        let (runtime, _init_guard) = zakura_test::init_async();
+        let _guard = runtime.enter();
+        let (mut mempool, mut state, rpc, mempool_tx_queue) = mock_services(network, NoChainTip);
+
+        // CORRECTNESS: Nothing in this test depends on real time, so we can speed it up.
+        tokio::time::pause();
+
+        runtime.block_on(async move {
+            let mut transaction_bytes = transaction.zcash_serialize_to_vec()?;
+            transaction_bytes.push(extra);
+
+            let send_task = rpc.send_raw_transaction(hex::encode(transaction_bytes), None);
+
+            mempool.expect_no_requests().await?;
+            state.expect_no_requests().await?;
+
+            check_err_code(send_task.await, ErrorCode::ServerError(-22))?;
+
+            // The queue task should continue without errors or panics
+            prop_assert!(mempool_tx_queue.now_or_never().is_none());
+
+            Ok(())
+        })?;
+    }
+
     /// Test that the `getrawmempool` method forwards the transactions in the mempool.
     ///
     /// Make the mock mempool service return a list of transaction IDs, and check that the RPC call

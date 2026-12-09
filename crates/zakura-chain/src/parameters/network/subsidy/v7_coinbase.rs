@@ -7,7 +7,7 @@ use crate::{
     transaction::v7::{LockboxDeposit, LockboxId},
 };
 
-use super::{lockbox_deposit, miner_fee_share, SubsidyError};
+use super::{funding_stream_values, miner_fee_share, SubsidyError};
 
 /// What a [ZIP 248] v7 coinbase transaction states about its block's issuance and fees.
 ///
@@ -33,36 +33,37 @@ pub struct V7CoinbaseIssuance {
 
 impl V7CoinbaseIssuance {
     /// Returns the amounts for the block at `height` with `block_subsidy`, whose other
-    /// transactions pay `fees` in total, depositing the lockbox funding stream.
+    /// transactions pay `fees` in total, depositing each lockbox funding stream.
     pub fn new(
         height: Height,
         network: &Network,
         block_subsidy: Amount<NonNegative>,
         fees: Amount<NonNegative>,
     ) -> Result<Self, SubsidyError> {
-        let lockbox_deposit = lockbox_deposit(height, network, block_subsidy)?;
-        Self::with_lockbox_deposit(height, network, block_subsidy, lockbox_deposit, fees)
+        let lockbox_deposits = funding_stream_values(height, network, block_subsidy)?
+            .into_iter()
+            .filter_map(|(receiver, value)| Some((receiver.lockbox_id()?, value)));
+        Self::with_lockbox_deposits(height, network, block_subsidy, lockbox_deposits, fees)
     }
 
-    /// Returns the amounts like [`Self::new`], for the deferred pool's [`lockbox_deposit`]
-    /// that the caller has already derived.
-    pub fn with_lockbox_deposit(
+    /// Returns the amounts like [`Self::new`], for the deposit into each lockbox that the
+    /// caller has already derived from the funding streams.
+    pub fn with_lockbox_deposits(
         height: Height,
         network: &Network,
         block_subsidy: Amount<NonNegative>,
-        lockbox_deposit: Amount<NonNegative>,
+        lockbox_deposits: impl IntoIterator<Item = (LockboxId, Amount<NonNegative>)>,
         fees: Amount<NonNegative>,
     ) -> Result<Self, SubsidyError> {
         let nsm_fee_contribution =
             (fees - miner_fee_share(height, network, fees)).map_err(|_| SubsidyError::Underflow)?;
-        // ZIP 248 elides a zero deposit.
-        let lockbox_deposits = (!lockbox_deposit.is_zero())
-            .then_some(LockboxDeposit {
-                lockbox_id: LockboxId::DEFERRED_POOL,
-                value: lockbox_deposit,
-            })
+        // ZIP 248 elides a zero deposit, and orders the deposits by `lockboxId`.
+        let mut lockbox_deposits: Vec<_> = lockbox_deposits
             .into_iter()
+            .filter(|(_, value)| !value.is_zero())
+            .map(|(lockbox_id, value)| LockboxDeposit { lockbox_id, value })
             .collect();
+        lockbox_deposits.sort_unstable_by_key(|deposit| deposit.lockbox_id);
         Ok(Self {
             block_subsidy,
             lockbox_deposits,

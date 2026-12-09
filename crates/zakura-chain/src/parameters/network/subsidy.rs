@@ -25,13 +25,14 @@ use crate::{
     amount::{self, Amount, DeferredPoolBalanceChange, NegativeAllowed, NonNegative, MAX_MONEY},
     block::{Height, HeightDiff},
     parameters::{Network, NetworkUpgrade, NU7_POW_TARGET_SPACING_RATIO},
+    transaction::v7::LockboxId,
     transparent,
 };
 
 use constants::{
-    mainnet, testnet, BLOSSOM_POW_TARGET_SPACING_RATIO, FUNDING_STREAM_RECEIVER_DENOMINATOR,
-    FUNDING_STREAM_SPECIFICATION, LOCKBOX_SPECIFICATION, MAX_BLOCK_SUBSIDY,
-    POST_BLOSSOM_HALVING_INTERVAL, PRE_BLOSSOM_HALVING_INTERVAL,
+    mainnet, testnet, BLOSSOM_POW_TARGET_SPACING_RATIO, FDLDF_SPECIFICATION,
+    FUNDING_STREAM_RECEIVER_DENOMINATOR, FUNDING_STREAM_SPECIFICATION, LOCKBOX_SPECIFICATION,
+    MAX_BLOCK_SUBSIDY, POST_BLOSSOM_HALVING_INTERVAL, PRE_BLOSSOM_HALVING_INTERVAL,
 };
 
 /// The funding stream receiver categories.
@@ -49,42 +50,62 @@ pub enum FundingStreamReceiver {
 
     /// The deferred pool contribution, see [ZIP-1015](https://zips.z.cash/zip-1015) for more details.
     Deferred,
+
+    /// The Future Dev and Legal Defense Fund Lockbox, which takes over the Major Grants share
+    /// from NU8 activation, see [ZIP-1018](https://zips.z.cash/zip-1018). Like
+    /// [`Self::Deferred`], it pays no coinbase output.
+    #[serde(rename = "FDLDF")]
+    Fdldf,
 }
 
 impl FundingStreamReceiver {
     /// Returns a human-readable name and a specification URL for the receiver, as described in
-    /// [ZIP-1014] and [`zcashd`] before NU6. After NU6, the specification is in the [ZIP-1015].
+    /// [ZIP-1014] and [`zcashd`] before NU6. After NU6, the specification is in the [ZIP-1015],
+    /// except for the FDLDF lockbox, which is in [ZIP-1018].
     ///
     /// [ZIP-1014]: https://zips.z.cash/zip-1014#abstract
     /// [`zcashd`]: https://github.com/zcash/zcash/blob/3f09cfa00a3c90336580a127e0096d99e25a38d6/src/consensus/funding.cpp#L13-L32
     /// [ZIP-1015]: https://zips.z.cash/zip-1015
+    /// [ZIP-1018]: https://zips.z.cash/zip-1018
     pub fn info(&self, is_post_nu6: bool) -> (&'static str, &'static str) {
-        if is_post_nu6 {
-            (
-                match self {
-                    FundingStreamReceiver::Ecc => "Electric Coin Company",
-                    FundingStreamReceiver::ZcashFoundation => "Zcash Foundation",
-                    FundingStreamReceiver::MajorGrants => "Zcash Community Grants NU6",
-                    FundingStreamReceiver::Deferred => "Lockbox NU6",
-                },
-                LOCKBOX_SPECIFICATION,
-            )
-        } else {
-            (
-                match self {
-                    FundingStreamReceiver::Ecc => "Electric Coin Company",
-                    FundingStreamReceiver::ZcashFoundation => "Zcash Foundation",
-                    FundingStreamReceiver::MajorGrants => "Major Grants",
-                    FundingStreamReceiver::Deferred => "Lockbox NU6",
-                },
-                FUNDING_STREAM_SPECIFICATION,
-            )
-        }
+        let name = match self {
+            FundingStreamReceiver::Ecc => "Electric Coin Company",
+            FundingStreamReceiver::ZcashFoundation => "Zcash Foundation",
+            FundingStreamReceiver::MajorGrants if is_post_nu6 => "Zcash Community Grants NU6",
+            FundingStreamReceiver::MajorGrants => "Major Grants",
+            FundingStreamReceiver::Deferred => "Lockbox NU6",
+            FundingStreamReceiver::Fdldf => "Future Dev and Legal Defense Fund Lockbox",
+        };
+        let specification = match self {
+            FundingStreamReceiver::Fdldf => FDLDF_SPECIFICATION,
+            _ if is_post_nu6 => LOCKBOX_SPECIFICATION,
+            _ => FUNDING_STREAM_SPECIFICATION,
+        };
+
+        (name, specification)
     }
 
     /// Returns true if this [`FundingStreamReceiver`] is [`FundingStreamReceiver::Deferred`].
     pub fn is_deferred(&self) -> bool {
         matches!(self, Self::Deferred)
+    }
+
+    /// Returns the [ZIP 248] lockbox that this receiver's funding stream deposits into, or
+    /// `None` if the stream pays coinbase outputs.
+    ///
+    /// [ZIP 248]: https://zips.z.cash/zip-0248
+    pub fn lockbox_id(&self) -> Option<LockboxId> {
+        match self {
+            Self::Deferred => Some(LockboxId::DEFERRED_POOL),
+            Self::Fdldf => Some(LockboxId::FDLDF_POOL),
+            Self::Ecc | Self::ZcashFoundation | Self::MajorGrants => None,
+        }
+    }
+
+    /// Returns true if this receiver is paid into a lockbox's chain value pool, so it has no
+    /// addresses and pays no coinbase output.
+    pub fn is_lockbox(&self) -> bool {
+        self.lockbox_id().is_some()
     }
 }
 
@@ -138,6 +159,44 @@ impl FundingStreams {
         self
     }
 
+    /// Applies [ZIP 1018] at NU8 activation `A`: the Major Grants share ends at `A`, and
+    /// from `A` to the end of this range the same share goes to [`FundingStreamReceiver::Fdldf`].
+    /// The other recipients don't change. Apply it after [`Self::with_nu7_adjusted_end_height`].
+    ///
+    /// Returns these streams, ending at `A` if they span it, and the FDLDF streams from `A` if
+    /// they're separate. Without NU8 or a Major Grants recipient, or with `A` at or after the
+    /// end, nothing changes. With `A` at or before the start, the whole range pays FDLDF.
+    ///
+    /// [ZIP 1018]: https://zips.z.cash/zip-1018
+    pub(crate) fn with_fdldf_split(self, nu8_activation: Option<Height>) -> (Self, Option<Self>) {
+        let (Some(nu8_activation), Some(numerator)) = (
+            nu8_activation.filter(|activation| *activation < self.height_range.end),
+            self.recipient(FundingStreamReceiver::MajorGrants)
+                .map(FundingStreamRecipient::numerator),
+        ) else {
+            return (self, None);
+        };
+
+        let mut fdldf_recipients = self.recipients.clone();
+        fdldf_recipients.remove(&FundingStreamReceiver::MajorGrants);
+        fdldf_recipients.insert(
+            FundingStreamReceiver::Fdldf,
+            FundingStreamRecipient::new::<[&str; 0], &str>(numerator, []),
+        );
+
+        if nu8_activation <= self.height_range.start {
+            return (Self::new(self.height_range, fdldf_recipients), None);
+        }
+
+        // ZIP 1018 ends this stream at E, the third halving (6,132,390 on Mainnet), which is the
+        // end `with_nu7_adjusted_end_height` already set.
+        let fdldf = Self::new(nu8_activation..self.height_range.end, fdldf_recipients);
+        let mut grants = self;
+        grants.height_range.end = nu8_activation;
+
+        (grants, Some(fdldf))
+    }
+
     /// Returns recipients of these [`FundingStreams`].
     pub fn recipients(&self) -> &HashMap<FundingStreamReceiver, FundingStreamRecipient> {
         &self.recipients
@@ -149,13 +208,13 @@ impl FundingStreams {
     }
 
     /// Accepts a target number of addresses that all recipients of this funding stream
-    /// except the [`FundingStreamReceiver::Deferred`] receiver should have.
+    /// except the lockbox receivers should have.
     ///
     /// Extends the addresses for all funding stream recipients by repeating their
     /// existing addresses until reaching the provided target number of addresses.
     pub fn extend_recipient_addresses(&mut self, target_len: usize) {
         for (receiver, recipient) in &mut self.recipients {
-            if receiver.is_deferred() {
+            if receiver.is_lockbox() {
                 continue;
             }
 
@@ -468,22 +527,11 @@ pub fn funding_stream_values(
     Ok(results)
 }
 
-/// Returns the lockbox deposit of the block at `height`, `totalDeferredOutput(height)`:
-/// the value of its funding streams to the deferred development fund pool ([ZIP 1015]).
+/// Removes the deferred development fund stream from `funding_streams`, the
+/// [`funding_stream_values`] of a block, and returns its value, the block's deposit into
+/// that lockbox, `totalDeferredOutput(height)` ([ZIP 1015]).
 ///
 /// [ZIP 1015]: https://zips.z.cash/zip-1015
-pub fn lockbox_deposit(
-    height: Height,
-    network: &Network,
-    expected_block_subsidy: Amount<NonNegative>,
-) -> Result<Amount<NonNegative>, amount::Error> {
-    let mut funding_streams = funding_stream_values(height, network, expected_block_subsidy)?;
-    Ok(take_lockbox_deposit(&mut funding_streams))
-}
-
-/// Removes the deferred development fund stream from `funding_streams`, the
-/// [`funding_stream_values`] of a block, and returns it as that block's
-/// [`lockbox_deposit`]. The remaining streams are the ones paid by coinbase outputs.
 pub fn take_lockbox_deposit(
     funding_streams: &mut HashMap<FundingStreamReceiver, Amount<NonNegative>>,
 ) -> Amount<NonNegative> {

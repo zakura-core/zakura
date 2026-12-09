@@ -36,6 +36,12 @@ fn nsm_fee_contribution(fees: i64) -> i64 {
 /// A Regtest network with NU7 at height 5, NU8 at height 6, and a lockbox funding
 /// stream.
 fn network() -> Network {
+    network_paying(&[(FundingStreamReceiver::Deferred, 12)])
+}
+
+/// A Regtest network like [`network`], whose funding streams pay each lockbox in
+/// `lockboxes` its numerator.
+fn network_paying(lockboxes: &[(FundingStreamReceiver, u64)]) -> Network {
     Network::new_regtest(RegtestParameters {
         activation_heights: ConfiguredActivationHeights {
             nu6_3: Some(1),
@@ -45,11 +51,16 @@ fn network() -> Network {
         },
         funding_streams: Some(vec![ConfiguredFundingStreams {
             height_range: Some(Height(1)..Height(100)),
-            recipients: Some(vec![ConfiguredFundingStreamRecipient {
-                receiver: FundingStreamReceiver::Deferred,
-                numerator: 12,
-                addresses: None,
-            }]),
+            recipients: Some(
+                lockboxes
+                    .iter()
+                    .map(|&(receiver, numerator)| ConfiguredFundingStreamRecipient {
+                        receiver,
+                        numerator,
+                        addresses: None,
+                    })
+                    .collect(),
+            ),
         }]),
         ..Default::default()
     })
@@ -58,16 +69,25 @@ fn network() -> Network {
 struct Expected {
     subsidy: Amount<NonNegative>,
     lockbox: Amount<NonNegative>,
+    fdldf: Amount<NonNegative>,
 }
 
 fn expected(network: &Network) -> Expected {
     let subsidy = block_subsidy(HEIGHT, network, Some(MAX_MONEY.try_into().expect("valid")))
         .expect("the block has a subsidy");
-    let lockbox = funding_stream_values(HEIGHT, network, subsidy)
-        .expect("the stream values are valid")
+    let mut streams =
+        funding_stream_values(HEIGHT, network, subsidy).expect("the stream values are valid");
+    let lockbox = streams
         .remove(&FundingStreamReceiver::Deferred)
         .expect("the network has a lockbox stream");
-    Expected { subsidy, lockbox }
+    let fdldf = streams
+        .remove(&FundingStreamReceiver::Fdldf)
+        .unwrap_or_default();
+    Expected {
+        subsidy,
+        lockbox,
+        fdldf,
+    }
 }
 
 struct CoinbaseFields {
@@ -81,15 +101,29 @@ struct CoinbaseFields {
 /// A v7 coinbase transaction for a block at [`HEIGHT`] with `fees`, whose fields and deltas
 /// are set by `edit`, starting from the valid ones.
 fn coinbase(network: &Network, fees: i64, edit: impl FnOnce(&mut CoinbaseFields)) -> Transaction {
-    let Expected { subsidy, lockbox } = expected(network);
+    let Expected {
+        subsidy,
+        lockbox,
+        fdldf,
+    } = expected(network);
+    let mut deposits = vec![LockboxDeposit {
+        lockbox_id: LockboxId::DEFERRED_POOL,
+        value: lockbox,
+    }];
+    if !fdldf.is_zero() {
+        deposits.push(LockboxDeposit {
+            lockbox_id: LockboxId::FDLDF_POOL,
+            value: fdldf,
+        });
+    }
     let mut fields = CoinbaseFields {
         height: HEIGHT,
         subsidy,
-        deposits: vec![LockboxDeposit {
-            lockbox_id: LockboxId::DEFERRED_POOL,
-            value: lockbox,
-        }],
-        coinbase_delta: i64::from(subsidy) - i64::from(lockbox) - nsm_fee_contribution(fees),
+        deposits,
+        coinbase_delta: i64::from(subsidy)
+            - i64::from(lockbox)
+            - i64::from(fdldf)
+            - nsm_fee_contribution(fees),
         fee_delta: fees,
     };
     edit(&mut fields);
@@ -141,7 +175,11 @@ fn miner_fees_are_valid(
     fees: i64,
     coinbase: &Transaction,
 ) -> Result<(), BlockError> {
-    let Expected { subsidy, lockbox } = expected(network);
+    let Expected {
+        subsidy,
+        lockbox,
+        fdldf,
+    } = expected(network);
     check::miner_fees_are_valid(
         coinbase,
         HEIGHT,
@@ -149,6 +187,7 @@ fn miner_fees_are_valid(
         subsidy,
         check::LockboxFlows {
             deposit: lockbox,
+            fdldf_deposit: fdldf,
             disbursement: Amount::zero(),
         },
         network,
@@ -170,6 +209,33 @@ fn v7_coinbase_matching_its_block_is_valid() {
     );
 }
 
+/// With an FDLDF stream, a v7 coinbase deposits its share into `FDLDF_POOL` beside the
+/// deferred deposit, as ZIP 1018 and ZIP 248 require. A coinbase that pays the share to
+/// the miner instead is invalid.
+#[test]
+fn v7_coinbase_deposits_into_each_lockbox() {
+    let _init_guard = zakura_test::init();
+    let network = network_paying(&[
+        (FundingStreamReceiver::Deferred, 12),
+        (FundingStreamReceiver::Fdldf, 8),
+    ]);
+    let fdldf = expected(&network).fdldf;
+    assert!(!fdldf.is_zero());
+
+    assert_eq!(
+        miner_fees_are_valid(&network, FEES, &coinbase(&network, FEES, |_| {})),
+        Ok(())
+    );
+    let fdldf_to_miner = coinbase(&network, FEES, |f| {
+        f.deposits.pop();
+        f.coinbase_delta += i64::from(fdldf);
+    });
+    assert_eq!(
+        miner_fees_are_valid(&network, FEES, &fdldf_to_miner),
+        subsidy_error(SubsidyError::V7CoinbaseLockboxMismatch)
+    );
+}
+
 /// When the ZIP 235 fee contribution exceeds the subsidy less the lockbox deposit, the
 /// coinbase delta is negative, and the block is still valid.
 #[test]
@@ -177,7 +243,9 @@ fn v7_coinbase_delta_can_be_negative() {
     let _init_guard = zakura_test::init();
     let network = network();
     let fees = 10_000_000_000; // 100 ZEC
-    let Expected { subsidy, lockbox } = expected(&network);
+    let Expected {
+        subsidy, lockbox, ..
+    } = expected(&network);
     assert!(nsm_fee_contribution(fees) > i64::from(subsidy) - i64::from(lockbox));
 
     let coinbase = coinbase(&network, fees, |_| {});
@@ -280,11 +348,14 @@ fn v7_coinbase_deltas_are_checked_separately() {
 fn lockbox_disbursements_need_a_coinbase_before_v7() {
     let _init_guard = zakura_test::init();
     let network = network();
-    let Expected { subsidy, lockbox } = expected(&network);
+    let Expected {
+        subsidy, lockbox, ..
+    } = expected(&network);
     let disbursement = Amount::<NonNegative>::try_from(1_000).expect("valid");
     let flows = check::LockboxFlows {
         deposit: lockbox,
         disbursement,
+        ..Default::default()
     };
     let fees = Amount::<NonNegative>::try_from(FEES).expect("valid");
     let miner_share = FEES - nsm_fee_contribution(FEES);
@@ -863,7 +934,7 @@ async fn a_block_asks_its_parent_only_for_coins_it_does_not_create() {
 }
 
 /// Admits the deterministic single-key v7 spend vector (`seed = [3; SEED_BYTES]`, independent Python
-/// ZIP digest oracle `txid = c588dc3e...`, `sighash = c8fa5c86...`) through the full
+/// ZIP digest oracle `txid = c588dc3e...`, `sighash = d2dd9064...`) through the full
 /// `SemanticBlockVerifier` (`Request::CheckProposal`) block-admission path, and verifies that
 /// Mainnet- and Testnet-signed copies with the same `txid` are rejected by domain separation.
 ///

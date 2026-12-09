@@ -462,11 +462,10 @@ impl BlockRef {
                 acc + transaction_value_balance(tx)?
             })?;
 
-        let mut change = *tx_pool_sum.neg().set_deferred_amount(
-            deferred_pool_balance_change
-                .map(DeferredPoolBalanceChange::value)
-                .unwrap_or_default(),
-        );
+        let deferred_pool_balance_change = deferred_pool_balance_change.unwrap_or_default();
+        let mut change = tx_pool_sum.neg();
+        change.set_deferred_amount(deferred_pool_balance_change.value());
+        change.set_fdldf_amount(deferred_pool_balance_change.fdldf_value());
 
         change.set_nsm_value_balance_amount(self.nsm_value_balance_change(network, &change)?);
 
@@ -490,7 +489,7 @@ impl BlockRef {
     /// validation and block templates use `subsidy::miner_fee_share` to withhold that
     /// contribution from the aggregate fees, starting at NU7 activation in every build.
     ///
-    /// The block's change across the six monetary pools is therefore
+    /// The block's change across the seven monetary pools is therefore
     /// `BlockSubsidy(height) - removed(height)`. Subtracting that from the halving
     /// subsidy gives `-AdditionalBlockSubsidy(height) + removed(height)` without
     /// knowing the parent's balance. The contribution is already included through
@@ -645,7 +644,7 @@ mod nsm_value_balance_properties {
             height in 1u32..20,
             removed in 0i64..1_000_000_000,
             transfer in 0i64..1_000_000_000,
-            pool in 0usize..5,
+            pool in 0usize..6,
         ) {
             let network = Network::new_regtest(RegtestParameters {
                 activation_heights: ConfiguredActivationHeights { nu7: Some(3), ..Default::default() },
@@ -663,7 +662,8 @@ mod nsm_value_balance_properties {
                 1 => ValueBalance::from_sapling_amount(amount),
                 2 => ValueBalance::from_orchard_amount(amount),
                 3 => ValueBalance::from_ironwood_amount(amount),
-                _ => { let mut pools = ValueBalance::zero(); pools.set_deferred_amount(amount); pools },
+                4 => { let mut pools = ValueBalance::zero(); pools.set_deferred_amount(amount); pools },
+                _ => { let mut pools = ValueBalance::zero(); pools.set_fdldf_amount(amount); pools },
             };
             let change = (destination + ValueBalance::from_transparent_amount(Amount::try_from(-transfer - removed).unwrap())).unwrap();
             let actual = block.nsm_value_balance_change(&network, &change).unwrap();
@@ -675,6 +675,41 @@ mod nsm_value_balance_properties {
             prop_assert_eq!((change + reverse).unwrap(), ValueBalance::<NegativeAllowed>::zero());
         }
     }
+    /// The FDLDF lockbox share goes into its own pool, so the NSM balance isn't credited with it.
+    #[test]
+    fn the_fdldf_share_goes_into_its_pool_instead_of_the_nsm_balance() {
+        let network = Network::new_regtest(RegtestParameters {
+            activation_heights: ConfiguredActivationHeights {
+                nu7: Some(1),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let mut block = (*genesis::regtest_genesis_block()).clone();
+        let transaction = Arc::make_mut(&mut block.transactions[0]);
+        let Input::Coinbase { height, .. } = &mut transaction.inputs_mut()[0] else {
+            unreachable!()
+        };
+        *height = Height(3);
+
+        let deferred = DeferredPoolBalanceChange::new(Amount::try_from(12).unwrap());
+        let fdldf = Amount::<NegativeAllowed>::try_from(8).unwrap();
+        let change = |lockboxes| {
+            block
+                .chain_value_pool_change(&network, &HashMap::new(), Some(lockboxes))
+                .unwrap()
+        };
+        let without_fdldf = change(deferred);
+        let with_fdldf = change(deferred.with_fdldf(fdldf));
+
+        assert!(without_fdldf.fdldf_amount().is_zero());
+        assert_eq!(with_fdldf.fdldf_amount(), fdldf);
+        assert_eq!(
+            with_fdldf.nsm_value_balance_amount(),
+            (without_fdldf.nsm_value_balance_amount() - fdldf).unwrap()
+        );
+    }
+
     #[test]
     fn issuance_accounting_activation_genesis_and_sign_boundaries() {
         for activation in [None, Some(1), Some(3)] {

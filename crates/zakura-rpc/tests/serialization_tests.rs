@@ -39,20 +39,25 @@ use zakura_rpc::client::{
     ValidateAddressResponse, ZListUnifiedReceiversResponse, ZValidateAddressResponse,
 };
 
-fn remove_ironwood_value_pool(value: &mut serde_json::Value) {
+/// Removes the value pools with the given `ids`, as a server without those pools would.
+fn remove_value_pools(value: &mut serde_json::Value, ids: &[&str]) {
     let value_pools = value
         .get_mut("valuePools")
         .and_then(serde_json::Value::as_array_mut)
         .expect("test response has valuePools");
     let original_len = value_pools.len();
 
-    value_pools
-        .retain(|pool| pool.get("id").and_then(serde_json::Value::as_str) != Some("ironwood"));
+    value_pools.retain(|pool| {
+        !pool
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|id| ids.contains(&id))
+    });
 
     assert_eq!(
         value_pools.len(),
-        original_len - 1,
-        "test response has one Ironwood value pool"
+        original_len - ids.len(),
+        "test response has each removed value pool once"
     );
 }
 
@@ -231,18 +236,23 @@ fn test_send_raw_transaction() -> Result<(), Box<dyn std::error::Error>> {
 
 #[test]
 fn test_get_blockchain_info_accepts_legacy_value_pools() -> Result<(), Box<dyn std::error::Error>> {
-    let mut json: serde_json::Value = serde_json::from_str(GET_BLOCKCHAIN_INFO_RESPONSE)?;
-    remove_ironwood_value_pool(&mut json);
+    for removed in [&["ironwood", "fdldf"][..], &["fdldf"]] {
+        let mut json: serde_json::Value = serde_json::from_str(GET_BLOCKCHAIN_INFO_RESPONSE)?;
+        remove_value_pools(&mut json, removed);
 
-    let obj: GetBlockchainInfoResponse = serde_json::from_value(json)?;
-    let value_pools = obj.value_pools();
+        let obj: GetBlockchainInfoResponse = serde_json::from_value(json)?;
+        let value_pools = obj.value_pools();
 
-    assert_eq!(value_pools.len(), 6);
-    assert_eq!(value_pools[4].id().as_str(), "deferred");
-    assert_eq!(value_pools[5].id().as_str(), "ironwood");
-    assert_eq!(value_pools[5].chain_value_zat().zatoshis(), 0);
-    assert!(value_pools[5].value_delta().is_none());
-    assert!(value_pools[5].value_delta_zat().is_none());
+        assert_eq!(value_pools.len(), 7);
+        assert_eq!(value_pools[4].id().as_str(), "deferred");
+        assert_eq!(value_pools[5].id().as_str(), "ironwood");
+        assert_eq!(value_pools[6].id().as_str(), "fdldf");
+        for pool in &value_pools[7 - removed.len()..] {
+            assert_eq!(pool.chain_value_zat().zatoshis(), 0);
+            assert!(pool.value_delta().is_none());
+            assert!(pool.value_delta_zat().is_none());
+        }
+    }
 
     Ok(())
 }
@@ -467,29 +477,32 @@ fn test_get_block_2() -> Result<(), Box<dyn std::error::Error>> {
 
 #[test]
 fn test_get_block_accepts_legacy_value_pools() -> Result<(), Box<dyn std::error::Error>> {
-    let mut json: serde_json::Value = serde_json::from_str(GET_BLOCK_RESPONSE_2)?;
-    remove_ironwood_value_pool(&mut json);
+    for removed in [&["ironwood", "fdldf"][..], &["fdldf"]] {
+        let mut json: serde_json::Value = serde_json::from_str(GET_BLOCK_RESPONSE_2)?;
+        remove_value_pools(&mut json, removed);
 
-    let obj: GetBlockResponse = serde_json::from_value(json)?;
-    let GetBlockResponse::Object(block) = obj else {
-        panic!("test response is a verbose block object");
-    };
-    let value_pools = block
-        .value_pools()
-        .as_ref()
-        .expect("verbose block has valuePools");
+        let obj: GetBlockResponse = serde_json::from_value(json)?;
+        let GetBlockResponse::Object(block) = obj else {
+            panic!("test response is a verbose block object");
+        };
+        let value_pools = block
+            .value_pools()
+            .as_ref()
+            .expect("verbose block has valuePools");
 
-    assert_eq!(value_pools.len(), 6);
-    assert_eq!(value_pools[4].id().as_str(), "lockbox");
-    assert_eq!(value_pools[5].id().as_str(), "ironwood");
-    assert_eq!(value_pools[5].chain_value_zat().zatoshis(), 0);
-    assert!(value_pools[5].value_delta().is_some());
-    assert_eq!(
-        value_pools[5]
-            .value_delta_zat()
-            .map(|amount| amount.zatoshis()),
-        Some(0)
-    );
+        assert_eq!(value_pools.len(), 7);
+        assert_eq!(value_pools[4].id().as_str(), "lockbox");
+        assert_eq!(value_pools[5].id().as_str(), "ironwood");
+        assert_eq!(value_pools[6].id().as_str(), "fdldf");
+        for pool in &value_pools[7 - removed.len()..] {
+            assert_eq!(pool.chain_value_zat().zatoshis(), 0);
+            assert!(pool.value_delta().is_some());
+            assert_eq!(
+                pool.value_delta_zat().map(|amount| amount.zatoshis()),
+                Some(0)
+            );
+        }
+    }
 
     Ok(())
 }

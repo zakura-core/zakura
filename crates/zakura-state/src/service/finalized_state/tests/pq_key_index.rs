@@ -1341,6 +1341,65 @@ fn regtest_format_33_starts_a_fresh_database() {
     assert_index_at_height_3(&state.db, &chain);
 }
 
+/// Mainnet and the default Testnet had no NU8 height while format 33 was written, so they
+/// reuse a format 33 database. Any other network could have stored PQ coins without PQ index
+/// rows in it, so it starts a fresh database instead.
+#[test]
+fn only_mainnet_and_the_default_testnet_reuse_a_format_33_database() {
+    use crate::constants::{state_database_format_version_in_code, STATE_DATABASE_KIND};
+    use zakura_chain::parameters::testnet::ParametersBuilder;
+
+    let _init_guard = zakura_test::init();
+    let configured_testnet = ParametersBuilder::default()
+        .with_network_name("ConfiguredTestnet")
+        .unwrap()
+        .to_network()
+        .unwrap();
+    assert!(!configured_testnet.is_default_testnet());
+
+    for (network, reuses) in [
+        (Network::Mainnet, true),
+        (Network::new_default_testnet(), true),
+        (configured_testnet, false),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let config = config_at(dir.path());
+        let current = state_database_format_version_in_code();
+        let previous = semver::Version::new(33, 0, 0);
+        let current_path = config.db_path(STATE_DATABASE_KIND, current.major, &network);
+        let previous_path = config.db_path(STATE_DATABASE_KIND, previous.major, &network);
+        {
+            let mut state = FinalizedState::new(&config, &network).unwrap();
+            let genesis = block::genesis::bundled_genesis_block(&network)
+                .expect("test network has a genesis block");
+            commit_checkpoint(&mut state, &[genesis]);
+            crate::write_database_format_version_to_disk(
+                &config,
+                STATE_DATABASE_KIND,
+                current.major,
+                &previous,
+                &network,
+            )
+            .unwrap();
+        }
+        std::fs::create_dir_all(previous_path.parent().unwrap()).unwrap();
+        std::fs::rename(&current_path, &previous_path).unwrap();
+
+        let state = FinalizedState::new(&config, &network).unwrap();
+        let tip = state.db.finalized_tip_height();
+        if reuses {
+            assert_eq!(tip, Some(Height(0)), "{network} reuses the database");
+            assert!(!previous_path.exists(), "{network} moved the database");
+        } else {
+            assert_eq!(tip, None, "{network} starts a fresh database");
+            assert!(
+                previous_path.exists(),
+                "{network} left the database in place"
+            );
+        }
+    }
+}
+
 /// Independent ground-truth model for the PQ coin and key index across any block sequence.
 #[derive(Clone, Debug, Default)]
 struct PqIndexModel {

@@ -13,7 +13,6 @@ use std::cell::RefCell;
 
 use eyre::{ensure, eyre, Result};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
 use zakura_chain::{
     amount::{Amount, NegativeAllowed, MAX_MONEY},
@@ -845,9 +844,9 @@ fn single_body(body: &mut Vec<u8>, key: &PqKey) {
     body.push(OP_CHECKPQSIG);
 }
 
-/// The Bonsai lock that commits to `body`: its SHA-256 hash. It hashes the body itself,
-/// because `PqOutput::committing_to` refuses a body that holds a refused opcode, and the
-/// cases for those rules need a coin committed to one.
+/// The Bonsai lock that commits to `body`. It commits to the body with
+/// `output::commitment_to`, because `PqOutput::committing_to` refuses a body that holds a
+/// refused opcode, and the cases for those rules need a coin committed to one.
 fn lock_for(body: &[u8]) -> Result<PqLock> {
     // `push` carries two bytes or more, and a spend pushes its body.
     ensure!(body.len() >= 2, "the case's body is shorter than two bytes");
@@ -858,7 +857,7 @@ fn lock_for(body: &[u8]) -> Result<PqLock> {
     );
     Ok(PqLock {
         parameters: PqParameters::Bonsai,
-        commitment: Sha256::digest(body).into(),
+        commitment: output::commitment_to(body),
     })
 }
 

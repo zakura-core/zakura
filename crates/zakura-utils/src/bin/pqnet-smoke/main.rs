@@ -21,10 +21,10 @@
 //! them without sending them, so it needs no `--rpc`: see the `cases` module. `--case list`
 //! names every case.
 //!
-//! Use `--profile regular` to select a regular key for the ordinary smoke run.
-//! The default is `--profile high-volume`, which selects an unpruned key.
-//! Run `--address-only` with the same `--seed` and `--profile` to print the funding
-//! address without a node. Chain-property cases always use regular keys.
+//! The ordinary smoke run signs with a regular (pruned) Bonsai key, the kind wallets use.
+//! Use `--profile high-volume` to sign with an unpruned custody key instead. Run
+//! `--address-only` with the same `--seed` and `--profile` to print the funding address
+//! without a node. Chain-property cases always use regular keys.
 //!
 //! The node must:
 //!
@@ -83,8 +83,8 @@ const OP_TRUE_UNLOCK: [u8; 2] = [0x01, 0x51];
 #[derive(Clone, Copy, Debug, Default, ValueEnum)]
 enum Profile {
     #[default]
-    HighVolume,
     Regular,
+    HighVolume,
 }
 
 impl From<Profile> for bonsai::KeyMode {
@@ -121,7 +121,8 @@ struct Args {
     #[arg(long, default_value_t = 1)]
     seed: u64,
 
-    /// The Bonsai profile for the ordinary smoke run. High-volume uses an unpruned key.
+    /// The Bonsai profile for the ordinary smoke run. Regular uses the pruned key wallets use,
+    /// and high-volume uses an unpruned custody key.
     #[arg(long, value_enum, default_value_t, conflicts_with_all = ["case", "to"])]
     profile: Profile,
 
@@ -1404,7 +1405,7 @@ mod tests {
     }
 
     #[test]
-    fn default_profile_derives_the_high_volume_address() {
+    fn default_profile_derives_the_regular_address() {
         let parse = |flags: &[&str]| {
             Args::try_parse_from(
                 ["pqnet-smoke", "--address-only"]
@@ -1414,8 +1415,11 @@ mod tests {
             .unwrap()
         };
         for (args, mode) in [
-            (parse(&[]), bonsai::KeyMode::Custody),
-            (parse(&["--profile", "regular"]), bonsai::KeyMode::Regular),
+            (parse(&[]), bonsai::KeyMode::Regular),
+            (
+                parse(&["--profile", "high-volume"]),
+                bonsai::KeyMode::Custody,
+            ),
         ] {
             let key = PqKey::from_seed(args.seed, args.profile.into());
             let (_, actual_lock) = key.single_key_lock().unwrap();

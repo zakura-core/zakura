@@ -12,12 +12,13 @@ use zakura_chain::{
     parameters::{
         subsidy::{
             founders_reward, founders_reward_address, funding_stream_values, miner_fee_share,
-            take_lockbox_deposit, ParameterSubsidy, SubsidyError, V7CoinbaseIssuance,
+            take_lockbox_deposit, FundingStreamReceiver, ParameterSubsidy, SubsidyError,
+            V7CoinbaseIssuance,
         },
         Network, NetworkUpgrade, GLOBAL_SHIELDED_BUDGET, ORCHARD_PROTOCOL_BLOCK_ACTION_LIMIT,
         SAPLING_BLOCK_IO_LIMIT, SPROUT_BLOCK_JOINSPLIT_LIMIT,
     },
-    transaction::{self, ShieldedActionCounts, Transaction},
+    transaction::{self, v7::LockboxId, ShieldedActionCounts, Transaction},
     transparent::{Address, Output},
     work::{difficulty::ExpandedDifficulty, equihash},
 };
@@ -242,14 +243,19 @@ pub fn proof_of_work_is_valid(
     }
 }
 
-/// What a block's coinbase transaction moves into and out of the lockbox, the deferred
-/// development fund pool of [ZIP 1015].
+/// What a block's coinbase transaction moves into and out of the lockboxes: the deferred
+/// development fund pool of [ZIP 1015], and the Future Dev and Legal Defense Fund lockbox
+/// of [ZIP 1018].
 ///
 /// [ZIP 1015]: https://zips.z.cash/zip-1015
+/// [ZIP 1018]: https://zips.z.cash/zip-1018
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LockboxFlows {
-    /// The funding streams' deposit into the lockbox, `totalDeferredOutput(height)`.
+    /// The funding streams' deposit into the deferred development fund lockbox,
+    /// `totalDeferredOutput(height)`.
     pub deposit: Amount<NonNegative>,
+    /// The funding streams' deposit into the FDLDF lockbox, `totalFDLDFOutput(height)`.
+    pub fdldf_deposit: Amount<NonNegative>,
     /// The [ZIP 271] one-time disbursement out of the lockbox, which is zero except at
     /// the NU6.1 activation height.
     ///
@@ -258,7 +264,7 @@ pub struct LockboxFlows {
 }
 
 impl LockboxFlows {
-    /// Returns the change in the lockbox's balance.
+    /// Returns the change in the deferred development fund lockbox's balance.
     pub fn balance_change(self) -> DeferredPoolBalanceChange {
         let change = self
             .deposit
@@ -363,11 +369,15 @@ pub fn subsidy_is_valid(
         // [ZIP-48]: <https://zips.z.cash/zip-0048>
         // [Bitcoin-P2SH]: <https://developer.bitcoin.org/devguide/transactions.html#pay-to-script-hash-p2sh>
 
-        // The deferred pool contribution has no output: it is checked in
-        // `miner_fees_are_valid()` according to [ZIP-1015](https://zips.z.cash/zip-1015).
+        // The lockbox deposits have no outputs: they are checked in `miner_fees_are_valid()`
+        // according to [ZIP-1015](https://zips.z.cash/zip-1015) and
+        // [ZIP-1018](https://zips.z.cash/zip-1018).
         let mut funding_streams = funding_stream_values(height, net, expected_block_subsidy)?;
         let mut lockbox = LockboxFlows {
             deposit: take_lockbox_deposit(&mut funding_streams),
+            fdldf_deposit: funding_streams
+                .remove(&FundingStreamReceiver::Fdldf)
+                .unwrap_or_default(),
             disbursement: Amount::zero(),
         };
 
@@ -439,7 +449,7 @@ pub fn miner_fees_are_valid(
             height,
             block_transaction_fees,
             expected_block_subsidy,
-            lockbox.deposit,
+            lockbox,
             network,
         )?;
     }
@@ -468,13 +478,21 @@ pub fn miner_fees_are_valid(
     //
     // https://zips.z.cash/protocol/protocol.pdf#txnconsensus
     //
+    // ZIP 1018 adds `totalFDLDFOutput(height)` beside `totalDeferredOutput(height)`.
+    //
+    // Can't merge yet: this keeps the miner from claiming the FDLDF share, but no chain value
+    // pool holds it until the next PR adds `FDLDFBalance` with its ZIP 209 checks and a state
+    // migration. Until then, `Block::nsm_value_balance_change` treats the unpooled share as
+    // removed from circulation and credits it to the NSM balance, raising later block rewards.
+    //
     // The expected lockbox funding stream output of the coinbase transaction is also subtracted
     // from the block subsidy value plus the transaction fees paid by transactions in this block.
     let total_output_value = (transparent_value_balance
         - sapling_value_balance
         - orchard_value_balance
         - ironwood_value_balance
-        + lockbox.balance_change().value())
+        + lockbox.balance_change().value()
+        + lockbox.fdldf_deposit.constrain::<NegativeAllowed>()?)
     .map_err(|_| SubsidyError::Overflow)?;
 
     // NU7 modifies ZIP 236's full-claim rule by excluding the NSM fee contribution.
@@ -549,7 +567,7 @@ fn v7_coinbase_is_valid(
     height: Height,
     block_transaction_fees: Amount<NonNegative>,
     expected_block_subsidy: Amount<NonNegative>,
-    lockbox_deposit: Amount<NonNegative>,
+    lockbox: LockboxFlows,
     network: &Network,
 ) -> Result<(), BlockError> {
     let deltas = coinbase_tx
@@ -562,11 +580,14 @@ fn v7_coinbase_is_valid(
     if coinbase.height() != height {
         Err(SubsidyError::V7CoinbaseHeightMismatch)?;
     }
-    let issuance = V7CoinbaseIssuance::with_lockbox_deposit(
+    let issuance = V7CoinbaseIssuance::with_lockbox_deposits(
         height,
         network,
         expected_block_subsidy,
-        lockbox_deposit,
+        [
+            (LockboxId::DEFERRED_POOL, lockbox.deposit),
+            (LockboxId::FDLDF_POOL, lockbox.fdldf_deposit),
+        ],
         block_transaction_fees,
     )?;
     if coinbase.block_subsidy() != issuance.block_subsidy {

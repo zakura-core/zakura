@@ -1078,6 +1078,10 @@ where
     ///
     /// Each must be a PQ coin. A mempool transaction's PQ input must spend a coin in the
     /// best chain.
+    ///
+    /// Like legacy coins, coins that are not in `known_utxos` or `parent_utxos` are looked up
+    /// in the state up to [`MAX_CONCURRENT_UTXO_LOOKUPS`] at a time. The answers are used in
+    /// input order, so a failure names the lowest failing input whichever lookup ends first.
     async fn spent_pq_outputs(
         tx: &TransactionHandle,
         req: &Request,
@@ -1086,47 +1090,81 @@ where
         parent_utxos: &HashMap<transparent::OutPoint, transparent::Utxo>,
         spent_utxos: &mut HashMap<transparent::OutPoint, transparent::Utxo>,
     ) -> Result<Vec<transparent::PqOutput>, TransactionError> {
+        let is_mempool = req.is_mempool();
+        // Coins from earlier transactions in the block, or from the parent block, are used
+        // first; only the rest are looked up in the state.
+        let outpoints: Vec<(transparent::OutPoint, Option<transparent::Utxo>)> = tx
+            .pq_inputs()
+            .iter()
+            .map(|input| {
+                let known = known_utxos
+                    .get(&input.outpoint)
+                    .map(|output| output.utxo.clone())
+                    .or_else(|| parent_utxos.get(&input.outpoint).cloned());
+                (input.outpoint, known)
+            })
+            .collect();
+
+        // As for legacy coins, the lookups wait for state admission one at a time and
+        // overlap their responses.
+        #[allow(clippy::async_yields_async)] // Admission and response need separate awaits.
+        let lookups = futures::stream::iter(outpoints)
+            .then(move |(outpoint, known)| {
+                let mut state = state.clone();
+                async move {
+                    let pending = match known {
+                        Some(utxo) => Ok(utxo),
+                        None => Err(state.ready().await.map(|state| {
+                            state.call(if is_mempool {
+                                zs::Request::UnspentBestChainUtxo(outpoint)
+                            } else {
+                                zs::Request::AwaitUtxo(outpoint)
+                            })
+                        })),
+                    };
+                    async move {
+                        let response = match pending {
+                            Ok(utxo) => return Ok((outpoint, utxo)),
+                            Err(Ok(response)) => response.await,
+                            Err(Err(error)) => Err(error),
+                        };
+                        let response =
+                            response.map_err(|boxed_error| match boxed_error.downcast::<Elapsed>() {
+                                Ok(_) => TransactionError::TransparentInputNotFound,
+                                // A lookup failure other than a timeout, such as a read
+                                // capacity refusal, is not a verdict on the transaction.
+                                Err(boxed_error) if is_mempool => {
+                                    TransactionError::StateUnavailable(boxed_error.to_string())
+                                }
+                                Err(boxed_error) => TransactionError::from(boxed_error),
+                            })?;
+                        let utxo = match response {
+                            zs::Response::UnspentBestChainUtxo(utxo) => {
+                                utxo.ok_or(TransactionError::TransparentInputNotFound)?
+                            }
+                            zs::Response::Utxo(utxo) => utxo,
+                            _ => unreachable!(
+                                "UnspentBestChainUtxo responds with Option<Utxo>, AwaitUtxo with Utxo"
+                            ),
+                        };
+                        Ok::<_, TransactionError>((outpoint, utxo))
+                    }
+                }
+            })
+            .boxed()
+            .buffered(MAX_CONCURRENT_UTXO_LOOKUPS);
+        futures::pin_mut!(lookups);
+
         let mut spent_pq_outputs = Vec::with_capacity(tx.pq_inputs().len());
-        for (pq_input_index, input) in tx.pq_inputs().iter().enumerate() {
-            let outpoint = input.outpoint;
-            let utxo = if let Some(output) = known_utxos.get(&outpoint) {
-                output.utxo.clone()
-            } else if let Some(utxo) = parent_utxos.get(&outpoint) {
-                utxo.clone()
-            } else if req.is_mempool() {
-                let response = state
-                    .clone()
-                    .oneshot(zs::Request::UnspentBestChainUtxo(outpoint))
-                    .await
-                    .map_err(|boxed_error| match boxed_error.downcast::<Elapsed>() {
-                        Ok(_) => TransactionError::TransparentInputNotFound,
-                        Err(boxed_error) => {
-                            TransactionError::StateUnavailable(boxed_error.to_string())
-                        }
-                    })?;
-                let zakura_state::Response::UnspentBestChainUtxo(utxo) = response else {
-                    unreachable!("UnspentBestChainUtxo always responds with Option<Utxo>")
-                };
-                utxo.ok_or(TransactionError::TransparentInputNotFound)?
-            } else {
-                let response = state
-                    .clone()
-                    .oneshot(zs::Request::AwaitUtxo(outpoint))
-                    .await
-                    .map_err(|boxed_error| match boxed_error.downcast::<Elapsed>() {
-                        Ok(_) => TransactionError::TransparentInputNotFound,
-                        Err(boxed_error) => TransactionError::from(boxed_error),
-                    })?;
-                let zs::Response::Utxo(utxo) = response else {
-                    unreachable!("AwaitUtxo always responds with Utxo")
-                };
-                utxo
-            };
+        let mut pq_input_index = 0;
+        while let Some(result) = lookups.next().await {
+            let (outpoint, utxo) = result?;
             let pq_output = utxo
                 .pq_output()
                 .ok_or(TransactionError::PqInputSpendsLegacyCoin { pq_input_index })?;
             spent_pq_outputs.push(pq_output);
             spent_utxos.insert(outpoint, utxo);
+            pq_input_index += 1;
         }
         Ok(spent_pq_outputs)
     }

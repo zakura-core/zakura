@@ -55,6 +55,7 @@ use crate::{error::TransactionError, primitives, BoxError};
 
 use super::{check, Request, Verifier};
 
+mod pq_coin_lookups;
 #[cfg(test)]
 mod prop;
 mod v7;

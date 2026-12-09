@@ -1014,10 +1014,7 @@ impl Builder<'_> {
                     .filter(|size| is_push_size(*size))
                     .ok_or_else(|| eyre!("no minimal filler makes {input_bytes} bytes"))?;
                 self.finish(self.body, 0, &no_edit, &|_, _| {
-                    Ok(vec![
-                        vec![ITEM_BYTE; data_bytes(filler)],
-                        vec![0x01],
-                    ])
+                    Ok(vec![vec![ITEM_BYTE; data_bytes(filler)], vec![0x01]])
                 })
             }
             Spend::SigopOutputs(count) => {

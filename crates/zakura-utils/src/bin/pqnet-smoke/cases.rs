@@ -27,7 +27,7 @@ use zcash_protocol::consensus::NetworkType;
 use zcash_script::pq::{MAX_ARGUMENT_BYTES, OP_CHECKPQSIG, OP_CHECKPQSIGADD};
 use zcash_transparent::pq::{output, ParameterSet};
 
-use super::{amount, conventional_fee, push, v7, PqKey, OP_TRUE_UNLOCK, SIGHASH_ALL_BYTE};
+use super::{amount, conventional_fee, push, v7, PqKey, OP_TRUE_UNLOCK};
 
 /// `OP_NUMEQUAL`, which ends a k-of-n body by comparing the signature count with k.
 const OP_NUMEQUAL: u8 = 0x9c;
@@ -36,7 +36,7 @@ const OP_DROP: u8 = 0x75;
 /// The outsider key's seed offset from the case's `--seed`. A case's own keys take the
 /// next 21 seeds at most, so the outsider never holds one of them.
 const OUTSIDER_SEED_OFFSET: u64 = 1_000_000;
-/// A pushed signature: its 7,813 bytes with the hash type byte, and a 3-byte prefix.
+/// A pushed signature: its 7,812 signature bytes, and a 3-byte prefix.
 const SIGNATURE_PUSH_BYTES: usize = MAX_ARGUMENT_BYTES + 3;
 /// The default `mempool.max_transaction_bytes`.
 const MEMPOOL_MAX_TRANSACTION_BYTES: usize = 320_000;
@@ -73,7 +73,7 @@ enum Spend {
     Corrupted,
     /// A correct signature missing its last byte.
     Truncated,
-    /// A correct signature followed by a hash type other than `SIGHASH_ALL`.
+    /// A correct signature followed by a hash type byte.
     HashType(u8),
     /// A signature of a different message than the input's digest.
     WrongDigest,
@@ -147,6 +147,11 @@ const CASES: &[Case] = &[
     ),
     case("single-corrupted-sig", Lock::Single, Spend::Corrupted),
     case("single-truncated-sig", Lock::Single, Spend::Truncated),
+    case(
+        "single-suffixed-signature",
+        Lock::Single,
+        Spend::HashType(0x01),
+    ),
     case("single-sighash-none", Lock::Single, Spend::HashType(0x02)),
     case(
         "single-empty-sig",
@@ -477,16 +482,13 @@ impl Builder<'_> {
                 Ok(args)
             }),
             Spend::Truncated => self.finish(self.body, 0, &no_edit, &|_, d| {
-                // Drop the signature's last byte and keep the hash type byte.
                 let mut args = self.arguments(&[1], d)?;
-                let hash_type = args[0].pop().expect("a signed argument is not empty");
                 args[0].pop();
-                args[0].push(hash_type);
                 Ok(args)
             }),
             Spend::HashType(byte) => self.finish(self.body, 0, &no_edit, &|_, d| {
                 let mut args = self.arguments(&[1], d)?;
-                *args[0].last_mut().expect("a signed argument is not empty") = byte;
+                args[0].push(byte);
                 Ok(args)
             }),
             Spend::WrongDigest => self.finish(self.body, 0, &no_edit, &|_, d| {
@@ -775,12 +777,10 @@ fn data_bytes(push_bytes: usize) -> usize {
     }
 }
 
-/// A signature by `key` over `digest` with the `SIGHASH_ALL` byte.
+/// A signature by `key` over `digest`.
 fn signed_arg(key: &PqKey, digest: &[u8]) -> Result<Vec<u8>> {
     let context = output::signing_context(NetworkType::Regtest, ParameterSet::Bonsai);
-    let mut signature = key.sign(digest, context)?;
-    signature.push(SIGHASH_ALL_BYTE);
-    Ok(signature)
+    key.sign(digest, context)
 }
 
 /// The input script: the arguments with slot 1 on top of the stack, so pushed last, then

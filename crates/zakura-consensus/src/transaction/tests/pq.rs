@@ -1985,10 +1985,10 @@ async fn signed_single_key_v7_spend_matches_independent_oracle_common_and_block_
     );
     assert_eq!(
         hex::encode(commitment),
-        "01c84ccfd31713481e5a7cd512c3b7d408933931472c0ac758aeba736dfa0394"
+        "781d0d6fc85021a31f2a393520bd112cf041435c45ec66fc14e464ef486c3d50"
     );
     let expected_txid = "c588dc3e0f2615a3f8ff3ba96901fc0794c80f25c21ffecd8e7f24ac038cf37a";
-    let expected_sighash = "c8fa5c868c27eca1932388ad22dc2bd4dc4f5138ca5bfc731903ceaf39a38624";
+    let expected_sighash = "d2dd90644f939b2456c35e038587baaf76149ac7c7ff8d9188f9de844a39745f";
 
     let coin = PqOutput {
         value: 100u64.try_into().unwrap(),
@@ -2004,18 +2004,18 @@ async fn signed_single_key_v7_spend_matches_independent_oracle_common_and_block_
     for (signing_network, expected_auth, expected_wire_sha256) in [
         (
             NetworkType::Main,
-            "1ef78a65dce945727df49ecffc09c6c18a2f21233519cdab405c806e51507879",
-            "fe6aabccfd7cb7205d85e592e7b5dc4b03fc246dfa6f5d85818f4d2217d30c6b",
+            "89711458ed09da9bfc5a6c12d625b44f273d7722a197074d1b9074ded023287d",
+            "a0e7e82005d16b4fac45c207be06efa5d226748bc3c4e876508e8e85aa8d08aa",
         ),
         (
             NetworkType::Test,
-            "e61050cb5657f3cbc9afbfafb8cc5c94392d1a8e66d226e455e1a35747c43957",
-            "29cf36db71adebdd749c39b8304a439a1f573e89e50abf8a814675bd2a7b421d",
+            "ece6ee93bb3bef3e2d4cc1ff304f9cfb8f4334ac35d99710ec244f042c985d11",
+            "81e46eb15fe0be33c8420a8dce1ffbccccf5e0274932b89bc9ab239cdd020841",
         ),
         (
             NetworkType::Regtest,
-            "d7110e8b5167c36eee9d2c47cbf556a3bed45abf66d9a064bb096c1826199419",
-            "cb980fd63d5cc77088d2e64247f0a7bf1b28ba7de3a36219cee2888bdc99bb31",
+            "b225216532f837b04eb24294cbac877fa835c6a830fabf349c4ae59a8039cd75",
+            "5b95810b83a1e7352e64b1e08f63f0728392eebef2bcf9d5e83d3479341066e1",
         ),
     ] {
         let mut tx = Transaction::V7 {

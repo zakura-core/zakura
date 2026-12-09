@@ -1205,9 +1205,10 @@ impl From<ContextuallyVerifiedBlock> for SemanticallyVerifiedBlock {
             height: valid.height,
             new_outputs: valid.new_outputs,
             transaction_hashes: valid.transaction_hashes,
-            deferred_pool_balance_change: Some(DeferredPoolBalanceChange::new(
-                valid.chain_value_pool_change.deferred_amount(),
-            )),
+            deferred_pool_balance_change: Some(
+                DeferredPoolBalanceChange::new(valid.chain_value_pool_change.deferred_amount())
+                    .with_fdldf(valid.chain_value_pool_change.fdldf_amount()),
+            ),
             origin: crate::BlockOrigin::Network,
             auth_data_root: None,
             receipt_order: valid.receipt_order,

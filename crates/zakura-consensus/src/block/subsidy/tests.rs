@@ -1060,6 +1060,7 @@ fn assert_fdldf_share_is_unclaimed(
         block::check::{miner_fees_are_valid, subsidy_is_valid},
         BlockError,
     };
+    use zakura_chain::parameters::subsidy::deferred_pool_balance_change;
 
     let miner_script = transparent::Script::new(&[0]);
     let output = |value: i64| transparent::Output {
@@ -1075,6 +1076,13 @@ fn assert_fdldf_share_is_unclaimed(
         assert_eq!(
             i64::from(deferred.balance_change().value()),
             share(deferred_percent)
+        );
+        assert_eq!(i64::from(deferred.balance_change().fdldf_value()), share(8));
+        // Checkpoint sync, rollback and the RPC secondary credit the pools from this helper.
+        assert_eq!(
+            deferred_pool_balance_change(height, network, Some(Amount::zero()))
+                .expect("the subsidy at this height is valid, as subsidy_is_valid just used it"),
+            deferred.balance_change(),
         );
         miner_fees_are_valid(
             &block.transactions[0],

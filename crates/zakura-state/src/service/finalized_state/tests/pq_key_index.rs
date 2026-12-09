@@ -2173,3 +2173,5 @@ fn non_finalized_pq_received_total_saturates_above_u64_max() {
         "non-finalized received total must saturate at u64::MAX rather than wrapping (N-B4)"
     );
 }
+
+mod checkpoint_spend_kind;

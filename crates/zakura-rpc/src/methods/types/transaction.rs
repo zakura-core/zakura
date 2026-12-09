@@ -405,9 +405,14 @@ impl CoinbasePlan {
                 let entry =
                     |payload: usize| BUNDLE_ID_BYTES + compact_size_bytes(payload) + payload;
 
+                // The legacy input and output lists, then the PQ input and output lists. A
+                // coinbase has no inputs and no PQ outputs, but the bundle still encodes the
+                // empty lists.
                 let transparent_effects = compact_size_bytes(0)
                     + compact_size_bytes(transparent_output_count)
-                    + transparent_output_bytes;
+                    + transparent_output_bytes
+                    + compact_size_bytes(0)
+                    + compact_size_bytes(0);
                 const SIGNAL_BYTES: usize = 2;
                 const POLL_DIGEST_BYTES: usize = 16;
                 let signal_count = self

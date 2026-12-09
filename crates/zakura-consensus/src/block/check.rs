@@ -264,7 +264,7 @@ pub struct LockboxFlows {
 }
 
 impl LockboxFlows {
-    /// Returns the change in the deferred development fund lockbox's balance.
+    /// Returns the changes in the lockboxes' balances.
     pub fn balance_change(self) -> DeferredPoolBalanceChange {
         let change = self
             .deposit
@@ -277,6 +277,11 @@ impl LockboxFlows {
         DeferredPoolBalanceChange::new(
             change
                 .expect("the difference of two amounts in 0..=MAX_MONEY is a valid signed amount"),
+        )
+        .with_fdldf(
+            self.fdldf_deposit
+                .constrain()
+                .expect("a nonnegative amount is a valid signed amount"),
         )
     }
 }
@@ -480,11 +485,6 @@ pub fn miner_fees_are_valid(
     // https://zips.z.cash/zip-0233#changes-to-the-zcash-protocol-specification
     //
     // ZIP 1018 adds `totalFDLDFOutput(height)` beside `totalDeferredOutput(height)`.
-    //
-    // Can't merge yet: this keeps the miner from claiming the FDLDF share, but no chain value
-    // pool holds it until the next PR adds `FDLDFBalance` with its ZIP 209 checks and a state
-    // migration. Until then, `Block::nsm_value_balance_change` treats the unpooled share as
-    // removed from circulation and credits it to the NSM balance, raising later block rewards.
     //
     // The expected lockbox funding stream output of the coinbase transaction is also subtracted
     // from the block subsidy value plus the transaction fees paid by transactions in this block.

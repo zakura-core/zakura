@@ -49,7 +49,7 @@ use std::{
     path::PathBuf,
 };
 
-use clap::{Parser, ValueEnum};
+use clap::{ArgGroup, Parser, ValueEnum};
 use eyre::{ensure, eyre, Result, WrapErr};
 use serde_json::{json, Value};
 
@@ -102,6 +102,7 @@ impl From<Profile> for bonsai::KeyMode {
 /// Command-line arguments.
 #[derive(Debug, Parser)]
 #[command(about = "Fund and spend a PQ output on a live pqnet Regtest node")]
+#[command(group(ArgGroup::new("offline").args(["case", "address_only"]).multiple(true)))]
 struct Args {
     /// The node's JSON-RPC endpoint, such as `http://127.0.0.1:18232`.
     /// Omit this for `--case` or `--address-only`.
@@ -171,25 +172,43 @@ struct Args {
     #[arg(long, requires = "case", value_parser = parse_coin)]
     coins: Vec<(OutPoint, i64)>,
 
-    /// With `--address-only`, print the address for a Testnet fork instead of Regtest.
-    /// Runs against a node take the network from the node.
-    #[arg(long, requires = "address_only", conflicts_with = "case")]
+    /// With `--case` or `--address-only`, build for a Testnet fork: Testnet PQ addresses and
+    /// signing context. Both build for Regtest by default. Runs against a node take the
+    /// network from the node.
+    #[arg(long, requires = "offline")]
     testnet: bool,
+    /// With `--case`, the lock height of a case that takes one, such as `locktime-at-height`.
+    #[arg(long, requires = "case")]
+    lock_height: Option<u32>,
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
 
-    let miner = Address::from_script_hash(NetworkKind::Regtest, OP_TRUE_SCRIPT_HASH);
-    // Cases only build transactions, so they need no node.
+    // Cases and `--address-only` need no node, so `--testnet` picks their network.
+    let offline_network = if args.testnet {
+        NetworkKind::Testnet
+    } else {
+        NetworkKind::Regtest
+    };
     match args.case.as_deref() {
         Some("list") => {
             cases::list();
             return Ok(());
         }
-        Some(name) if args.address_only => return cases::address(name, args.seed),
-        Some(name) => return cases::build(name, args.seed, &args.coins, &miner),
+        Some(name) if args.address_only => return cases::address(name, args.seed, offline_network),
+        Some(name) => {
+            let miner = Address::from_script_hash(offline_network, OP_TRUE_SCRIPT_HASH);
+            return cases::build(
+                name,
+                args.seed,
+                &args.coins,
+                &miner,
+                offline_network,
+                args.lock_height,
+            );
+        }
         None => {}
     }
     ensure!(
@@ -199,14 +218,9 @@ async fn main() -> Result<()> {
     if args.address_only {
         let key = PqKey::from_seed(args.seed, args.profile.into());
         let (_, lock) = key.single_key_lock()?;
-        let network = if args.testnet {
-            NetworkKind::Testnet
-        } else {
-            NetworkKind::Regtest
-        };
         println!(
             "{}",
-            json!({ "address": PqAddress::new(network, lock).to_string() })
+            json!({ "address": PqAddress::new(offline_network, lock).to_string() })
         );
         return Ok(());
     }

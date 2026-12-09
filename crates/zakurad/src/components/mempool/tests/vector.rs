@@ -2873,12 +2873,14 @@ async fn mempool_responds_to_await_output() -> Result<(), Report> {
     let unmined_tx_id = unmined_tx.id();
     let output_index = 0;
     let outpoint = OutPoint::from_usize(unmined_tx.id().mined_id(), output_index);
-    let expected_output = unmined_tx
-        .transaction()
-        .outputs()
-        .get(output_index)
-        .expect("already checked that tx has outputs")
-        .clone();
+    let expected_output = transparent::CreatedOutput::Legacy(
+        unmined_tx
+            .transaction()
+            .outputs()
+            .get(output_index)
+            .expect("already checked that tx has outputs")
+            .clone(),
+    );
 
     // Call mempool with an AwaitOutput request
 
@@ -4236,8 +4238,8 @@ fn pq_spend_failures_an_honest_peer_can_cause_never_ban() {
     use crate::components::mempool::{failure_bans, failure_cools_down};
 
     // Relay policy refuses a consensus-valid PQ spend: an input over the standard size or
-    // a transaction over the standard sigop total. A PQ input that spends an unmined
-    // PQ coin is not found.
+    // a transaction over the standard sigop total. A PQ input whose coin is in neither the
+    // best chain nor the mempool is not found.
     for error in [
         NonStandardInputs,
         NonStandardSigops { sigops: 4_001 },

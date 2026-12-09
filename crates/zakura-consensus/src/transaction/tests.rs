@@ -636,7 +636,7 @@ async fn mempool_utxo_lookups_remain_serial_and_preserve_input_order() {
         assert!(mempool_received.try_recv().is_err());
         respond
             .send(Ok::<_, BoxError>(mempool::Response::UnspentOutput(
-                expected[&outpoint].output.clone(),
+                transparent::CreatedOutput::Legacy(expected[&outpoint].output.clone()),
             )))
             .unwrap();
     }
@@ -1744,12 +1744,14 @@ async fn mempool_request_with_unmined_output_spends_is_accepted() {
             .await
             .expect("verifier should call mock state service with correct request")
             .respond(mempool::Response::UnspentOutput(
-                known_utxos
-                    .get(&input_outpoint)
-                    .expect("input outpoint should exist in known_utxos")
-                    .utxo
-                    .output
-                    .clone(),
+                transparent::CreatedOutput::Legacy(
+                    known_utxos
+                        .get(&input_outpoint)
+                        .expect("input outpoint should exist in known_utxos")
+                        .utxo
+                        .output
+                        .clone(),
+                ),
             ));
     });
 
@@ -1864,7 +1866,7 @@ async fn dont_skip_verification_of_block_transactions_in_mempool() {
         .clone();
 
     let mut mempool_clone = mempool.clone();
-    let output = utxo.output.clone();
+    let output = transparent::CreatedOutput::Legacy(utxo.output.clone());
     tokio::spawn(async move {
         mempool_clone
             .expect_request(mempool::Request::AwaitOutput(input_outpoint))

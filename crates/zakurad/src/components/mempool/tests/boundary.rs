@@ -755,7 +755,8 @@ async fn admitted_body_is_served_by_every_query(mode: Mode) {
     let sample = samples(1).remove(0);
     let id = sample.transaction.id();
     let outpoint = first_output(&sample);
-    let output = sample.transaction.transaction().outputs()[0].clone();
+    let output =
+        transparent::CreatedOutput::Legacy(sample.transaction.transaction().outputs()[0].clone());
 
     // Today's pool answers a waiter registered before the admission when the
     // transaction is admitted. The core does not hold waiters.
@@ -824,7 +825,7 @@ async fn admitted_body_is_served_by_every_query(mode: Mode) {
     assert!(matches!(
         harness.ask(Request::UnspentOutput(outpoint)).await,
         Response::TransparentOutput(Some(CreatedOrSpent::Created { output: answered, tx_version, last_seen_hash }))
-            if answered == output
+            if transparent::CreatedOutput::Legacy(answered.clone()) == output
                 && tx_version == sample.transaction.transaction().version()
                 && last_seen_hash == tip
     ));

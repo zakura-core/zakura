@@ -7,6 +7,7 @@ use super::SameEffectsChainRejectionError;
 
 mod eviction;
 mod known_ids;
+mod pq_dependencies;
 mod prop;
 mod standardness;
 mod vectors;

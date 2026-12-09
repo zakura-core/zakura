@@ -79,7 +79,7 @@ mod pq_tests {
         let body = Code(body);
 
         // The first key's slot is pushed last, since the script checks it first.
-        let signature = vec![1; parameters.signature_bytes() + 1];
+        let signature = vec![1; parameters.signature_bytes()];
         let mut input: Vec<u8> = (0..n)
             .rev()
             .flat_map(|key| {

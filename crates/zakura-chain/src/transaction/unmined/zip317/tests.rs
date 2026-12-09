@@ -207,7 +207,7 @@ fn pq_inputs_and_outputs_are_transparent() {
 }
 
 /// Exact ZIP 317 input/output byte sizes and action boundaries for PQ entries across
-/// CompactSize thresholds (252/253, 65,535/65,536), the single-key 7,859-byte spend,
+/// CompactSize thresholds (252/253, 65,535/65,536), the single-key 7,858-byte spend,
 /// and the 42/43 PQ-output threshold beside one single-key input.
 ///
 /// Properties: N-T15, PP-94, PP-95, PP-96.
@@ -218,7 +218,7 @@ fn zip317_pq_input_and_output_size_vectors() {
     for (script_len, expected_input_bytes, expected_actions) in [
         (252usize, 295usize, 2u32),
         (253, 298, 2),
-        (7_859, 7_904, 53),
+        (7_858, 7_903, 53),
         (7_905, 7_950, 53), // 53 * 150 exactly
         (7_906, 7_951, 54), // 53 * 150 + 1 -> 54 actions
         (65_535, 65_580, 438),
@@ -239,11 +239,11 @@ fn zip317_pq_input_and_output_size_vectors() {
         );
     }
 
-    // One 7,859-byte single-key PQ input counts 53 input actions (7,904 bytes).
+    // One 7,858-byte single-key PQ input counts 53 input actions (7,903 bytes).
     // 42 PQ outputs are 42 * 42 = 1,764 bytes -> ceil(1,764 / 34) = 52 <= 53 -> 53 actions.
     // 43 PQ outputs are 43 * 42 = 1,806 bytes -> ceil(1,806 / 34) = 54 > 53 -> 54 actions.
-    assert_eq!(conventional_actions(&pq_only_transaction(1, 7_859, 42)), 53);
-    assert_eq!(conventional_actions(&pq_only_transaction(1, 7_859, 43)), 54);
+    assert_eq!(conventional_actions(&pq_only_transaction(1, 7_858, 42)), 53);
+    assert_eq!(conventional_actions(&pq_only_transaction(1, 7_858, 43)), 54);
 }
 
 proptest::proptest! {

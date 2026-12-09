@@ -366,8 +366,9 @@ fn read_block_info(db: &ZakuraDb, height: Height) -> Result<BlockInfo, FormatCha
     let pool_len = match bytes.0.len() {
         44 => 40,
         52 => 48,
+        60..=67 => 56,
         // Later formats may append fields, as `BlockInfo::from_bytes` allows.
-        60.. => 56,
+        68.. => 64,
         length => {
             return Err(FormatChangeError::InvalidPostcondition(format!(
                 "invalid BlockInfo length {length} at {height:?}"
@@ -916,12 +917,12 @@ mod database_tests {
                 for h in 1..rows {
                     assert_eq!(
                         db.raw_block_info_cf().zs_get(&Height(h)).unwrap().0.len(),
-                        60
+                        68
                     );
                 }
                 assert_eq!(
                     db.raw_chain_value_pools_cf().zs_get(&()).unwrap().0.len(),
-                    56
+                    64
                 );
             }
         }

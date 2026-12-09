@@ -268,6 +268,9 @@ const _: () = assert!(
 struct CoinbasePlan {
     miner_reward_address: MinerRewardAddress,
     funding_stream_outputs: Vec<(Zatoshis, TransparentAddress)>,
+    /// The number of lockboxes that the funding streams deposit into, each of which a v7
+    /// coinbase states.
+    lockbox_deposit_count: usize,
     /// The gateway the coinbase names in its last transparent output, if any.
     mesh_commitment: Option<MinerMeshCommitment>,
     /// The miner's poll response that a v7 coinbase carries in its coinbase bundle.
@@ -283,7 +286,13 @@ impl CoinbasePlan {
     ) -> Result<Self, TransactionError> {
         let miner_reward_address = MinerRewardAddress::new(net, height, miner_params)?;
 
-        let mut funding_stream_outputs = funding_stream_values(height, net, block_subsidy)?
+        let funding_streams = funding_stream_values(height, net, block_subsidy)?;
+        // ZIP 248 elides a zero deposit.
+        let lockbox_deposit_count = funding_streams
+            .iter()
+            .filter(|(receiver, amount)| receiver.is_lockbox() && !amount.is_zero())
+            .count();
+        let mut funding_stream_outputs = funding_streams
             .into_iter()
             .filter_map(|(receiver, amount)| {
                 Some((*funding_stream_address(height, net, receiver)?, amount))
@@ -299,6 +308,7 @@ impl CoinbasePlan {
         Ok(Self {
             miner_reward_address,
             funding_stream_outputs,
+            lockbox_deposit_count,
             mesh_commitment: miner_params.mesh_commitment(),
             // Zakura does not answer miner polls yet.
             miner_poll: None,
@@ -395,9 +405,14 @@ impl CoinbasePlan {
                 let entry =
                     |payload: usize| BUNDLE_ID_BYTES + compact_size_bytes(payload) + payload;
 
+                // The legacy input and output lists, then the PQ input and output lists. A
+                // coinbase has no inputs and no PQ outputs, but the bundle still encodes the
+                // empty lists.
                 let transparent_effects = compact_size_bytes(0)
                     + compact_size_bytes(transparent_output_count)
-                    + transparent_output_bytes;
+                    + transparent_output_bytes
+                    + compact_size_bytes(0)
+                    + compact_size_bytes(0);
                 const SIGNAL_BYTES: usize = 2;
                 const POLL_DIGEST_BYTES: usize = 16;
                 let signal_count = self
@@ -411,9 +426,12 @@ impl CoinbasePlan {
                     } else {
                         0
                     };
+                // A registered `lockboxId` is below 253, so it encodes in one byte.
+                const LOCKBOX_DEPOSIT_BYTES: usize = 1 + VALUE_BALANCE_BYTES;
                 let coinbase_effects = 4
                     + VALUE_BALANCE_BYTES
-                    + VALUE_BALANCE_BYTES
+                    + compact_size_bytes(self.lockbox_deposit_count)
+                    + LOCKBOX_DEPOSIT_BYTES * self.lockbox_deposit_count
                     + compact_size_bytes(MAX_COINBASE_DATA_LEN)
                     + MAX_COINBASE_DATA_LEN
                     + miner_poll_bytes;

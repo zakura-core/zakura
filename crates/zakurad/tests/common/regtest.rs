@@ -952,11 +952,10 @@ pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()
     let digest = spend
         .v7_pq_input_sighash(&[], &[spent], HashType::ALL, 0)
         .ok_or_else(|| eyre!("the PQ input has a signature digest"))?;
-    let mut signature = key.sign(
+    let signature = key.sign(
         &digest.0,
         output::signing_context(NetworkType::Regtest, ParameterSet::Bonsai),
     );
-    signature.push(0x01);
     let mut unlock = push(&signature);
     unlock.extend(push(&body.0));
     if let Transaction::V7 { v7_fields, .. } = &mut spend {

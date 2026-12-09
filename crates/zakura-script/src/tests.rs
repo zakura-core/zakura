@@ -2287,7 +2287,7 @@ mod pq_conformance {
         MAX_ARGUMENT_BYTES, MAX_BODY_BYTES, MAX_INPUT_CHECKS, MAX_INPUT_SCRIPT_BYTES,
         OP_CHECKPQSIG, OP_CHECKPQSIGADD, OP_CHECKPQSIGVERIFY, SIGHASH_ALL,
     };
-    use zcash_transparent::pq::{bonsai, output, ParameterSet};
+    use zcash_transparent::pq::{bonsai, output};
 
     use crate::{CachedFfiTransaction, Error};
 

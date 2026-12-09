@@ -152,6 +152,9 @@ impl LockboxId {
     /// The deferred development fund lockbox (`DEFERRED_POOL`, ZIP 2001).
     pub const DEFERRED_POOL: Self = Self(0);
 
+    /// The Future Dev and Legal Defense Fund lockbox (`FDLDF_POOL`, ZIP 1018).
+    pub const FDLDF_POOL: Self = Self(1);
+
     /// Returns the identifier for `id`, the value of a `lockboxId` field.
     pub const fn new(id: u32) -> Self {
         Self(id)

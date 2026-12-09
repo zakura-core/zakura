@@ -36,6 +36,12 @@ fn nsm_fee_contribution(fees: i64) -> i64 {
 /// A Regtest network with NU7 at height 5, NU8 at height 6, and a lockbox funding
 /// stream.
 fn network() -> Network {
+    network_paying(&[(FundingStreamReceiver::Deferred, 12)])
+}
+
+/// A Regtest network like [`network`], whose funding streams pay each lockbox in
+/// `lockboxes` its numerator.
+fn network_paying(lockboxes: &[(FundingStreamReceiver, u64)]) -> Network {
     Network::new_regtest(RegtestParameters {
         activation_heights: ConfiguredActivationHeights {
             nu6_3: Some(1),
@@ -45,11 +51,16 @@ fn network() -> Network {
         },
         funding_streams: Some(vec![ConfiguredFundingStreams {
             height_range: Some(Height(1)..Height(100)),
-            recipients: Some(vec![ConfiguredFundingStreamRecipient {
-                receiver: FundingStreamReceiver::Deferred,
-                numerator: 12,
-                addresses: None,
-            }]),
+            recipients: Some(
+                lockboxes
+                    .iter()
+                    .map(|&(receiver, numerator)| ConfiguredFundingStreamRecipient {
+                        receiver,
+                        numerator,
+                        addresses: None,
+                    })
+                    .collect(),
+            ),
         }]),
         ..Default::default()
     })
@@ -58,16 +69,25 @@ fn network() -> Network {
 struct Expected {
     subsidy: Amount<NonNegative>,
     lockbox: Amount<NonNegative>,
+    fdldf: Amount<NonNegative>,
 }
 
 fn expected(network: &Network) -> Expected {
     let subsidy = block_subsidy(HEIGHT, network, Some(MAX_MONEY.try_into().expect("valid")))
         .expect("the block has a subsidy");
-    let lockbox = funding_stream_values(HEIGHT, network, subsidy)
-        .expect("the stream values are valid")
+    let mut streams =
+        funding_stream_values(HEIGHT, network, subsidy).expect("the stream values are valid");
+    let lockbox = streams
         .remove(&FundingStreamReceiver::Deferred)
         .expect("the network has a lockbox stream");
-    Expected { subsidy, lockbox }
+    let fdldf = streams
+        .remove(&FundingStreamReceiver::Fdldf)
+        .unwrap_or_default();
+    Expected {
+        subsidy,
+        lockbox,
+        fdldf,
+    }
 }
 
 struct CoinbaseFields {
@@ -76,21 +96,37 @@ struct CoinbaseFields {
     deposits: Vec<LockboxDeposit>,
     coinbase_delta: i64,
     fee_delta: i64,
+    nsm_delta: i64,
 }
 
 /// A v7 coinbase transaction for a block at [`HEIGHT`] with `fees`, whose fields and deltas
 /// are set by `edit`, starting from the valid ones.
 fn coinbase(network: &Network, fees: i64, edit: impl FnOnce(&mut CoinbaseFields)) -> Transaction {
-    let Expected { subsidy, lockbox } = expected(network);
+    let Expected {
+        subsidy,
+        lockbox,
+        fdldf,
+    } = expected(network);
+    let mut deposits = vec![LockboxDeposit {
+        lockbox_id: LockboxId::DEFERRED_POOL,
+        value: lockbox,
+    }];
+    if !fdldf.is_zero() {
+        deposits.push(LockboxDeposit {
+            lockbox_id: LockboxId::FDLDF_POOL,
+            value: fdldf,
+        });
+    }
     let mut fields = CoinbaseFields {
         height: HEIGHT,
         subsidy,
-        deposits: vec![LockboxDeposit {
-            lockbox_id: LockboxId::DEFERRED_POOL,
-            value: lockbox,
-        }],
-        coinbase_delta: i64::from(subsidy) - i64::from(lockbox) - nsm_fee_contribution(fees),
+        deposits,
+        coinbase_delta: i64::from(subsidy)
+            - i64::from(lockbox)
+            - i64::from(fdldf)
+            - nsm_fee_contribution(fees),
         fee_delta: fees,
+        nsm_delta: 0,
     };
     edit(&mut fields);
     v7_coinbase(&fields)
@@ -99,7 +135,7 @@ fn coinbase(network: &Network, fees: i64, edit: impl FnOnce(&mut CoinbaseFields)
 /// A v7 coinbase transaction with `fields`, whose transparent output pays what its deltas
 /// release, so the transaction balances.
 fn v7_coinbase(fields: &CoinbaseFields) -> Transaction {
-    let paid = fields.coinbase_delta + fields.fee_delta;
+    let paid = fields.coinbase_delta + fields.fee_delta + fields.nsm_delta;
     let amount = |zatoshis: i64| -> Amount<NegativeAllowed> { zatoshis.try_into().expect("valid") };
     Transaction::V7 {
         network_upgrade: NetworkUpgrade::Nu8,
@@ -118,7 +154,7 @@ fn v7_coinbase(fields: &CoinbaseFields) -> Transaction {
                 transparent: amount(-paid),
                 coinbase: amount(fields.coinbase_delta),
                 fee: amount(fields.fee_delta),
-                nsm: Amount::zero(),
+                nsm: amount(fields.nsm_delta),
             },
             coinbase: Some(
                 CoinbaseBundle::new(
@@ -141,7 +177,11 @@ fn miner_fees_are_valid(
     fees: i64,
     coinbase: &Transaction,
 ) -> Result<(), BlockError> {
-    let Expected { subsidy, lockbox } = expected(network);
+    let Expected {
+        subsidy,
+        lockbox,
+        fdldf,
+    } = expected(network);
     check::miner_fees_are_valid(
         coinbase,
         HEIGHT,
@@ -149,6 +189,7 @@ fn miner_fees_are_valid(
         subsidy,
         check::LockboxFlows {
             deposit: lockbox,
+            fdldf_deposit: fdldf,
             disbursement: Amount::zero(),
         },
         network,
@@ -170,6 +211,40 @@ fn v7_coinbase_matching_its_block_is_valid() {
     );
 }
 
+/// With an FDLDF stream, a v7 coinbase deposits its share into `FDLDF_POOL` beside the
+/// deferred deposit, as ZIP 1018 and ZIP 248 require. A coinbase that pays the share to
+/// the miner instead is invalid.
+#[test]
+fn v7_coinbase_deposits_into_each_lockbox() {
+    let _init_guard = zakura_test::init();
+    let network = network_paying(&[
+        (FundingStreamReceiver::Deferred, 12),
+        (FundingStreamReceiver::Fdldf, 8),
+    ]);
+    let fdldf = expected(&network).fdldf;
+    assert!(!fdldf.is_zero());
+
+    assert_eq!(
+        miner_fees_are_valid(&network, FEES, &coinbase(&network, FEES, |_| {})),
+        Ok(())
+    );
+    let fdldf_to_miner = coinbase(&network, FEES, |f| {
+        f.deposits.pop();
+        f.coinbase_delta += i64::from(fdldf);
+    });
+    assert_eq!(
+        miner_fees_are_valid(&network, FEES, &fdldf_to_miner),
+        subsidy_error(SubsidyError::V7CoinbaseLockboxMismatch)
+    );
+
+    // The total output counts the FDLDF deposit and a ZIP 233 removal together.
+    let fdldf_and_removal = coinbase(&network, FEES, |f| f.nsm_delta = -1_000);
+    assert_eq!(
+        miner_fees_are_valid(&network, FEES, &fdldf_and_removal),
+        Ok(())
+    );
+}
+
 /// When the ZIP 235 fee contribution exceeds the subsidy less the lockbox deposit, the
 /// coinbase delta is negative, and the block is still valid.
 #[test]
@@ -177,7 +252,9 @@ fn v7_coinbase_delta_can_be_negative() {
     let _init_guard = zakura_test::init();
     let network = network();
     let fees = 10_000_000_000; // 100 ZEC
-    let Expected { subsidy, lockbox } = expected(&network);
+    let Expected {
+        subsidy, lockbox, ..
+    } = expected(&network);
     assert!(nsm_fee_contribution(fees) > i64::from(subsidy) - i64::from(lockbox));
 
     let coinbase = coinbase(&network, fees, |_| {});
@@ -187,6 +264,17 @@ fn v7_coinbase_delta_can_be_negative() {
         .value_deltas;
     assert!(i64::from(deltas.coinbase) < 0);
     assert_eq!(miner_fees_are_valid(&network, fees, &coinbase), Ok(()));
+}
+
+/// ZIP 233 counts the value a coinbase transaction removes from circulation as part of
+/// its total output, so a coinbase that pays out less by that amount still claims the
+/// whole subsidy and fees.
+#[test]
+fn v7_coinbase_may_remove_value_from_circulation() {
+    let _init_guard = zakura_test::init();
+    let network = network();
+    let coinbase = coinbase(&network, FEES, |f| f.nsm_delta = -1_000);
+    assert_eq!(miner_fees_are_valid(&network, FEES, &coinbase), Ok(()));
 }
 
 #[test]
@@ -280,11 +368,14 @@ fn v7_coinbase_deltas_are_checked_separately() {
 fn lockbox_disbursements_need_a_coinbase_before_v7() {
     let _init_guard = zakura_test::init();
     let network = network();
-    let Expected { subsidy, lockbox } = expected(&network);
+    let Expected {
+        subsidy, lockbox, ..
+    } = expected(&network);
     let disbursement = Amount::<NonNegative>::try_from(1_000).expect("valid");
     let flows = check::LockboxFlows {
         deposit: lockbox,
         disbursement,
+        ..Default::default()
     };
     let fees = Amount::<NonNegative>::try_from(FEES).expect("valid");
     let miner_share = FEES - nsm_fee_contribution(FEES);
@@ -417,6 +508,7 @@ fn mixed_block(network: &Network, coinbase_fee_delta: i64) -> Block {
         deposits: Vec::new(),
         coinbase_delta: i64::from(subsidy) - nsm_fee_contribution(fees),
         fee_delta: coinbase_fee_delta,
+        nsm_delta: 0,
     });
     let v5 = Transaction::V5 {
         network_upgrade: NetworkUpgrade::Nu8,
@@ -567,6 +659,70 @@ async fn v7_coinbase_collects_the_fees_of_every_transaction_version() {
             })
         ),
         "{result:?}"
+    );
+}
+
+/// Makes the v7 transaction of a [`mixed_block`] remove `removed` from circulation
+/// (ZIP 233) and its coinbase remove `coinbase_removed`, each paying out that much less.
+fn with_removals(mut block: Block, removed: i64, coinbase_removed: i64) -> Block {
+    let last = block.transactions.len() - 1;
+    for (index, removal) in [(0, coinbase_removed), (last, removed)] {
+        let Transaction::V7 {
+            outputs, v7_fields, ..
+        } = Arc::make_mut(&mut block.transactions[index])
+        else {
+            unreachable!("the mixed block's coinbase and last transaction are v7");
+        };
+        let value = i64::from(outputs[0].value) - removal;
+        outputs[0].value = value.try_into().expect("valid");
+        let deltas = &mut v7_fields.value_deltas;
+        deltas.transparent = (i64::from(deltas.transparent) + removal)
+            .try_into()
+            .expect("valid");
+        deltas.nsm = (-removal).try_into().expect("valid");
+    }
+    Arc::make_mut(&mut block.header).merkle_root = block.transactions.iter().collect();
+    block
+}
+
+/// A block whose v7 transactions remove value from circulation (ZIP 233) is valid. The
+/// removed value leaves the chain value pools, so it comes off the issued supply and is
+/// added to the ZIP 234 NSM value balance.
+#[tokio::test]
+async fn v7_removals_leave_the_issued_supply() {
+    let _init_guard = zakura_test::init();
+    let network = mixed_network();
+    let parent_coins: HashMap<_, _> = (0..3)
+        .map(|index| {
+            (
+                parent_outpoint(index),
+                transparent::Utxo::new(anyone_can_spend(10_000), Height(1), false),
+            )
+        })
+        .collect();
+    let pool_change = |block: &Block| {
+        block
+            .chain_value_pool_change(&network, &parent_coins, None)
+            .expect("the block's value balance is valid")
+    };
+
+    let plain = mixed_block(&network, 6_000);
+    let removing = with_removals(plain.clone(), 500, 250);
+    assert_eq!(
+        check_proposal(&network, removing.clone())
+            .await
+            .map_err(|error| error.to_string()),
+        Ok(removing.hash())
+    );
+
+    let (plain, removing) = (pool_change(&plain), pool_change(&removing));
+    let total = |change: zakura_chain::value_balance::ValueBalance<NegativeAllowed>| {
+        i64::from(change.total().expect("the total is valid"))
+    };
+    assert_eq!(total(removing), total(plain) - 750);
+    assert_eq!(
+        i64::from(removing.nsm_value_balance_amount()),
+        i64::from(plain.nsm_value_balance_amount()) + 750
     );
 }
 
@@ -783,6 +939,7 @@ fn pq_spend_block(network: &Network) -> Block {
         deposits: Vec::new(),
         coinbase_delta: i64::from(subsidy) - nsm_fee_contribution(fees),
         fee_delta: fees,
+        nsm_delta: 0,
     });
     let funding = v7_transaction(
         vec![spend(0)],
@@ -816,8 +973,7 @@ fn pq_spend_block(network: &Network) -> Block {
             let digest = spending
                 .v7_pq_input_sighash(&[], &spent, HashType::ALL, index)
                 .expect("the spending transaction has this PQ input");
-            let mut signature = key.sign(&digest.0, context).expect("signing succeeds");
-            signature.push(u8::try_from(HashType::ALL.bits()).expect("sighash types fit a byte"));
+            let signature = key.sign(&digest.0, context).expect("signing succeeds");
             let mut unlock_script = push(&signature);
             unlock_script.extend(push(&script.0));
             transparent::Script::new(&unlock_script)
@@ -864,7 +1020,7 @@ async fn a_block_asks_its_parent_only_for_coins_it_does_not_create() {
 }
 
 /// Admits the deterministic single-key v7 spend vector (`seed = [3; SEED_BYTES]`, independent Python
-/// ZIP digest oracle `txid = c588dc3e...`, `sighash = c8fa5c86...`) through the full
+/// ZIP digest oracle `txid = c588dc3e...`, `sighash = d2dd9064...`) through the full
 /// `SemanticBlockVerifier` (`Request::CheckProposal`) block-admission path, and verifies that
 /// Mainnet- and Testnet-signed copies with the same `txid` are rejected by domain separation.
 ///
@@ -914,15 +1070,14 @@ async fn signed_single_key_v7_spend_passes_block_proposal_admission() {
             .unwrap();
         assert_eq!(
             hex::encode(digest.0),
-            "c8fa5c868c27eca1932388ad22dc2bd4dc4f5138ca5bfc731903ceaf39a38624"
+            "d2dd90644f939b2456c35e038587baaf76149ac7c7ff8d9188f9de844a39745f"
         );
-        let mut sig = key
+        let sig = key
             .sign(
                 &digest.0,
                 pq::output::signing_context(signing_network, pq::ParameterSet::Bonsai),
             )
             .unwrap();
-        sig.push(u8::try_from(HashType::ALL.bits()).unwrap());
         let mut unlock = push(&sig);
         unlock.extend(push(&body.0));
         let Transaction::V7 { v7_fields, .. } = &mut tx else {
@@ -945,6 +1100,7 @@ async fn signed_single_key_v7_spend_passes_block_proposal_admission() {
             deposits: Vec::new(),
             coinbase_delta: i64::from(subsidy) - nsm_fee_contribution(fees),
             fee_delta: fees,
+            nsm_delta: 0,
         });
         let mut block =
             Block::zcash_deserialize(&zakura_test::vectors::BLOCK_MAINNET_GENESIS_BYTES[..])
@@ -992,6 +1148,7 @@ fn pq_spend_block_at(network: &Network, height: Height) -> Block {
         deposits: Vec::new(),
         coinbase_delta: i64::from(subsidy) - nsm_fee_contribution(fees),
         fee_delta: fees,
+        nsm_delta: 0,
     });
     let funding = v7_transaction(
         vec![spend(0)],
@@ -1023,8 +1180,7 @@ fn pq_spend_block_at(network: &Network, height: Height) -> Block {
             let digest = spending
                 .v7_pq_input_sighash(&[], &spent, HashType::ALL, index)
                 .unwrap();
-            let mut signature = key.sign(&digest.0, context).unwrap();
-            signature.push(u8::try_from(HashType::ALL.bits()).unwrap());
+            let signature = key.sign(&digest.0, context).unwrap();
             let mut unlock_script = push(&signature);
             unlock_script.extend(push(&script.0));
             transparent::Script::new(&unlock_script)
@@ -1159,6 +1315,7 @@ async fn block_proposal_sigop_limit_counts_real_pq_inputs_at_19999_20000_and_200
                 deposits: Vec::new(),
                 coinbase_delta: i64::from(subsidy) - nsm_fee_contribution(fees),
                 fee_delta: fees,
+                nsm_delta: 0,
             });
             let mut spend = v7_transaction(
                 Vec::new(),
@@ -1180,8 +1337,7 @@ async fn block_proposal_sigop_limit_counts_real_pq_inputs_at_19999_20000_and_200
             let digest = spend
                 .v7_pq_input_sighash(&[], &[coin], HashType::ALL, 0)
                 .unwrap();
-            let mut sig = key.sign(&digest.0, context).unwrap();
-            sig.push(u8::try_from(HashType::ALL.bits()).unwrap());
+            let sig = key.sign(&digest.0, context).unwrap();
             let mut unlock = Vec::new();
             for _ in 0..live_sigs {
                 unlock.extend(push(&sig));
@@ -1423,6 +1579,7 @@ async fn v7_pq_null_prevout_coinbase_pq_input_and_funding_stream_isolation() {
         deposits: Vec::new(),
         coinbase_delta: i64::from(subsidy),
         fee_delta: 0,
+        nsm_delta: 0,
     });
     let Transaction::V7 {
         outputs, v7_fields, ..

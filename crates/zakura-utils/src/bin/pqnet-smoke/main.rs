@@ -80,9 +80,6 @@ const OP_TRUE_SCRIPT_HASH: [u8; 20] = [
 /// The unlock script that spends an `OP_TRUE` P2SH output: a push of the redeem script.
 const OP_TRUE_UNLOCK: [u8; 2] = [0x01, 0x51];
 
-/// The signature hash type byte that follows each PQ signature: `SIGHASH_ALL`.
-const SIGHASH_ALL_BYTE: u8 = 0x01;
-
 #[derive(Clone, Copy, Debug, Default, ValueEnum)]
 enum Profile {
     #[default]
@@ -788,11 +785,9 @@ fn spend_tx(
 }
 
 /// Returns the input script that spends a single-key PQ output: a push of `signature`
-/// followed by the `SIGHASH_ALL` byte, then a push of the single-key `body`.
+/// followed by a push of the single-key `body`.
 fn single_key_unlock(signature: &[u8], body: &[u8]) -> Vec<u8> {
-    let mut signature = signature.to_vec();
-    signature.push(SIGHASH_ALL_BYTE);
-    let mut unlock = push(&signature);
+    let mut unlock = push(signature);
     unlock.extend(push(body));
     unlock
 }
@@ -1242,17 +1237,16 @@ mod tests {
         }])
     }
 
-    /// ZIP "Single-key body": the input script is `4d 85 1e`, the signature and `0x01`,
-    /// then `2a` and the 42-byte body, 7,859 bytes in all.
+    /// ZIP "Single-key body": the input script is `4d 84 1e`, the signature,
+    /// then `2a` and the 42-byte body, 7,858 bytes in all.
     #[test]
     fn single_key_unlock_matches_the_zip() {
         let body = hex::decode(ZIP_BODY).unwrap();
         let unlock = single_key_unlock(&[0x55; ZIP_SIGNATURE_BYTES], &body);
 
-        assert_eq!(unlock.len(), 7_859);
-        assert_eq!(unlock[..3], [0x4d, 0x85, 0x1e]);
-        assert_eq!(unlock[3 + ZIP_SIGNATURE_BYTES], SIGHASH_ALL_BYTE);
-        assert_eq!(unlock[3 + ZIP_SIGNATURE_BYTES + 1], 0x2a);
+        assert_eq!(unlock.len(), 7_858);
+        assert_eq!(unlock[..3], [0x4d, 0x84, 0x1e]);
+        assert_eq!(unlock[3 + ZIP_SIGNATURE_BYTES], 0x2a);
         assert_eq!(unlock[unlock.len() - body.len()..], body[..]);
         assert_eq!(ParameterSet::Bonsai.signature_bytes(), ZIP_SIGNATURE_BYTES);
     }

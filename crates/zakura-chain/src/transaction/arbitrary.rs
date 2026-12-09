@@ -1009,16 +1009,14 @@ fn v7_fields_strategy() -> BoxedStrategy<v7::V7Fields> {
                 .expect("the generated fields are in range")
             },
         );
-    (any::<[Amount<NegativeAllowed>; 3]>(), option::of(coinbase))
+    (any::<[Amount<NegativeAllowed>; 4]>(), option::of(coinbase))
         .prop_map(
-            |([transparent, coinbase_delta, fee], coinbase)| v7::V7Fields {
+            |([transparent, coinbase_delta, fee, nsm], coinbase)| v7::V7Fields {
                 value_deltas: v7::ValueDeltas {
                     transparent,
                     coinbase: coinbase_delta,
                     fee,
-                    // No consensus branch activates the ZIP 233 bundle, so
-                    // `zcash_primitives` cannot decode an NSM delta.
-                    nsm: Amount::zero(),
+                    nsm,
                 },
                 coinbase,
                 pq_inputs: Vec::new(),

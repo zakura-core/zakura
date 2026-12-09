@@ -54,8 +54,6 @@ fn vector_transaction(bytes: &[u8]) -> Transaction {
 /// - a ZIP 248 bundle-local rule: a transparent or coinbase delta without its bundle, or
 ///   a coinbase transaction that spends from a pool. A coinbase transaction's Sapling
 ///   spends are the exception: both decoders reject them;
-/// - bundle availability: an NSM delta, since no consensus branch activates the ZIP 233
-///   bundle;
 /// - the ZIP 203 expiry height range.
 fn breaks_rule_checked_at_consensus(tx: &Transaction) -> bool {
     let fields = tx.v7_fields().expect("the transaction is v7");
@@ -74,7 +72,6 @@ fn breaks_rule_checked_at_consensus(tx: &Transaction) -> bool {
     (!fields.value_deltas.transparent.is_zero() && !has_transparent)
         || (!fields.value_deltas.coinbase.is_zero() && fields.coinbase.is_none())
         || (fields.coinbase.is_some() && spends)
-        || !fields.value_deltas.nsm.is_zero()
         || (fields.coinbase.is_none()
             && tx
                 .expiry_height()

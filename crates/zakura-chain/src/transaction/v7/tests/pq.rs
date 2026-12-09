@@ -781,7 +781,7 @@ mod with_pq {
             "00e40b5402000000",
             "00",
             "01",
-            "28e3c0184c4c19c99ba71f135629cc9be25f4ecd0dc8429265e1c6e6cb70012e",
+            "40ea1dc25507b3479d9b268a47f3fd5b69abab599f6291780fb799d9ea5f1303",
         ))
         .expect("hex");
         assert_eq!(output.len(), transparent::PQ_OUTPUT_BYTES);
@@ -796,7 +796,7 @@ mod with_pq {
         assert_eq!(encode(&tx), bytes, "re-encodes to the same bytes");
 
         let commitment: [u8; 32] =
-            hex::decode("28e3c0184c4c19c99ba71f135629cc9be25f4ecd0dc8429265e1c6e6cb70012e")
+            hex::decode("40ea1dc25507b3479d9b268a47f3fd5b69abab599f6291780fb799d9ea5f1303")
                 .expect("hex")
                 .try_into()
                 .expect("32 bytes");

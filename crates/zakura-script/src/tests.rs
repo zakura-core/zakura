@@ -2314,8 +2314,9 @@ mod pq_conformance {
         })
     }
 
-    fn sha256(bytes: &[u8]) -> [u8; 32] {
-        Sha256::digest(bytes).into()
+    /// The format 0 commitment to a body, which Common computes without checking the body.
+    fn commitment(body: &[u8]) -> [u8; 32] {
+        output::commitment_to(body)
     }
 
     /// Shortest push encoding required for PQ input scripts and executed body pushes.
@@ -2439,7 +2440,7 @@ mod pq_conformance {
         let network = regtest_network();
         eval_raw(
             &input_script(arguments, body),
-            sha256(body),
+            commitment(body),
             LockTime::unlocked(),
             u32::MAX,
             &network,
@@ -2474,7 +2475,7 @@ mod pq_conformance {
             ("OP_CHECKPQSIGVERIFY", &verify_body),
             ("OP_CHECKPQSIGADD", &add_body),
         ] {
-            let c = sha256(body);
+            let c = commitment(body);
             let (_, _, digest) = base_tx(c, LockTime::unlocked(), u32::MAX);
             let good_sig = sign_for(&KEY1, &digest, NetworkType::Regtest, SIGHASH_ALL);
             let wrong_key_sig = sign_for(&KEY2, &digest, NetworkType::Regtest, SIGHASH_ALL);
@@ -2570,17 +2571,24 @@ mod pq_conformance {
             );
         }
 
-        // Commitment binding: single-bit flip, length-prefixed hash, and double-SHA256 all reject.
-        let c = sha256(&checksig_body);
-        let (_, _, digest) = base_tx(c, LockTime::unlocked(), u32::MAX);
-        let good_sig = sign_for(&KEY1, &digest, NetworkType::Regtest, SIGHASH_ALL);
-        let raw_valid = input_script(&[good_sig], &checksig_body);
+        // Commitment binding: a single-bit flip, a length-prefixed hash, a double hash and the
+        // plain SHA-256 of the body all reject. SHA-256 was the commitment before common#862.
+        // The body passes with an empty signature, so no sighash is involved and only the
+        // commitment check can reject.
+        let unsigned_body = checksig_empty_eq.as_slice();
+        let raw_valid = input_script(&[vec![]], unsigned_body);
+        let c = commitment(unsigned_body);
+        assert_eq!(
+            eval_raw(&raw_valid, c, LockTime::unlocked(), u32::MAX, &net),
+            Ok(())
+        );
         let mut flipped_c = c;
         flipped_c[0] ^= 0x01;
-        let len_prefixed_c =
-            sha256(&[&[checksig_body.len() as u8], checksig_body.as_slice()].concat());
-        let double_c = sha256(&c);
-        for bad_c in [flipped_c, len_prefixed_c, double_c] {
+        let len = u8::try_from(unsigned_body.len()).expect("the body is shorter than 256 bytes");
+        let len_prefixed_c = commitment(&[&[len], unsigned_body].concat());
+        let double_c = commitment(&c);
+        let sha256_c: [u8; 32] = Sha256::digest(unsigned_body).into();
+        for bad_c in [flipped_c, len_prefixed_c, double_c, sha256_c] {
             assert!(matches!(
                 eval_raw(&raw_valid, bad_c, LockTime::unlocked(), u32::MAX, &net),
                 Err(Error::Pq(_))
@@ -2608,7 +2616,7 @@ mod pq_conformance {
             ),
         ] {
             let body = eq_body(expected_out);
-            let c = sha256(&body);
+            let c = commitment(&body);
             let (_, _, d) = base_tx(c, LockTime::unlocked(), u32::MAX);
             let s = sign_for(&KEY1, &d, NetworkType::Regtest, SIGHASH_ALL);
             assert_eq!(
@@ -2642,7 +2650,7 @@ mod pq_conformance {
 
         // Empty input script (no body) rejects; empty body with `[1]` accepts, with `[]` rejects.
         assert!(matches!(
-            eval_raw(&[], sha256(&[]), LockTime::unlocked(), u32::MAX, &net),
+            eval_raw(&[], commitment(&[]), LockTime::unlocked(), u32::MAX, &net),
             Err(Error::Pq(_))
         ));
         assert_eq!(eval(&[vec![1]], &[]), Ok(()));
@@ -2651,7 +2659,7 @@ mod pq_conformance {
         // Non-push opcode, non-minimal pushes, and truncated pushes in input script reject.
         let drop_body = [0x75u8, 0x51];
         let drop_push = minimal_push(&drop_body);
-        let dc = sha256(&drop_body);
+        let dc = commitment(&drop_body);
         for bad_prefix in [
             vec![0x75],                                       // OP_DROP (non-push)
             vec![0x01, 0x01], // non-minimal push of 1 (must be OP_1)
@@ -2815,7 +2823,7 @@ mod pq_conformance {
 
         // OP_CHECKLOCKTIMEVERIFY through `is_valid_pq`.
         let cltv_50 = [minimal_push(&[50]), vec![0xb1, 0x75, 0x51]].concat();
-        let c50 = sha256(&cltv_50);
+        let c50 = commitment(&cltv_50);
         let raw_50 = input_script(&[], &cltv_50);
         assert_eq!(
             eval_raw(&raw_50, c50, LockTime::Height(Height(50)), 0, &net),
@@ -2858,7 +2866,7 @@ mod pq_conformance {
             vec![OP_CHECKPQSIG, 0x77], // OP_NIP drops padding
         ]
         .concat();
-        let c_dup = sha256(&dup_body);
+        let c_dup = commitment(&dup_body);
         let (_, _, d_dup) = base_tx(c_dup, LockTime::unlocked(), u32::MAX);
         let sig_dup = sign_for(&KEY1, &d_dup, NetworkType::Regtest, SIGHASH_ALL);
         let fixed = input_script(&[vec![], sig_dup.clone()], &dup_body).len();
@@ -2882,7 +2890,7 @@ mod pq_conformance {
                 body.push(OP_CHECKPQSIGVERIFY);
             }
             body.push(0x51);
-            let c = sha256(&body);
+            let c = commitment(&body);
             let (_, _, d) = base_tx(c, LockTime::unlocked(), u32::MAX);
             let sig = sign_for(&KEY1, &d, NetworkType::Regtest, SIGHASH_ALL);
             let raw = input_script(&vec![sig; checks], &body);
@@ -2904,7 +2912,7 @@ mod pq_conformance {
         thresh_body.push(OP_CHECKPQSIGADD);
         thresh_body.extend([0x52, 0x9c]); // OP_2 OP_NUMEQUAL
         assert_eq!(thresh_body.len(), 128);
-        let c_thresh = sha256(&thresh_body);
+        let c_thresh = commitment(&thresh_body);
         let (_, _, d_thresh) = base_tx(c_thresh, LockTime::unlocked(), u32::MAX);
         let sigs = [
             sign_for(&KEY1, &d_thresh, NetworkType::Regtest, SIGHASH_ALL),
@@ -2951,7 +2959,7 @@ mod pq_conformance {
             body.push(0x75); // OP_DROP
         }
         body.push(0x51); // OP_1
-        let c = sha256(&body);
+        let c = commitment(&body);
         let body_push_len = minimal_push(&body).len();
 
         for (target, should_pass) in [

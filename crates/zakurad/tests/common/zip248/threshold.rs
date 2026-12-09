@@ -92,10 +92,9 @@ fn payment(
         // Stack arguments are pushed in reverse key order. Keys 11–20 abstain.
         let mut script = vec![0; 10];
         for key in keys[..10].iter().rev() {
-            let mut sig = key
+            let sig = key
                 .sign(&digest.0, context)
                 .map_err(|e| eyre!("signing input {i}: {e:?}"))?;
-            sig.push(SIGHASH_ALL);
             push_large(&mut script, &sig)?;
         }
         push_large(&mut script, &body.0)?;
@@ -143,7 +142,7 @@ pub(crate) async fn four_input_payment() -> Result<()> {
         chain.node.mine_with(&chain.net, &[&funding]).await?;
 
         let five = payment(&funding, 5, &key, &keys, &body)?;
-        assert_eq!(five.zcash_serialized_size(), 395_401);
+        assert_eq!(five.zcash_serialized_size(), 395_351);
         let reason = chain.node.send_rejected(&five).await?;
         assert!(
             reason.contains("configured mempool maximum of 320000 bytes"),
@@ -151,7 +150,7 @@ pub(crate) async fn four_input_payment() -> Result<()> {
         );
 
         let four = payment(&funding, 4, &key, &keys, &body)?;
-        assert_eq!(four.zcash_serialized_size(), 316_339);
+        assert_eq!(four.zcash_serialized_size(), 316_299);
         chain.node.mine_with(&chain.net, &[&four]).await?;
         chain.node.stop()?;
         Ok(())

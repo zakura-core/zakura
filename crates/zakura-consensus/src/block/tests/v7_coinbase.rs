@@ -236,6 +236,13 @@ fn v7_coinbase_deposits_into_each_lockbox() {
         miner_fees_are_valid(&network, FEES, &fdldf_to_miner),
         subsidy_error(SubsidyError::V7CoinbaseLockboxMismatch)
     );
+
+    // The total output counts the FDLDF deposit and a ZIP 233 removal together.
+    let fdldf_and_removal = coinbase(&network, FEES, |f| f.nsm_delta = -1_000);
+    assert_eq!(
+        miner_fees_are_valid(&network, FEES, &fdldf_and_removal),
+        Ok(())
+    );
 }
 
 /// When the ZIP 235 fee contribution exceeds the subsidy less the lockbox deposit, the

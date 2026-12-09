@@ -643,15 +643,24 @@ def pay(config: dict, node_rpc: str, address: str, value: int, *extra: str) -> d
 
 def mature_outpoint(config: dict, node_rpc: str, value: int, *,
                     cookie: Path | None = None) -> str:
-    """A random mature `OP_TRUE` output of at least `value` plus a fee margin, as
-    `TXID:INDEX`, so pqnet-smoke spends it without mining to mature one. Random, so
-    two concurrent payers rarely pick the same coin."""
+    """A random mature `OP_TRUE` output of at least `value` plus a fee margin that no
+    mempool transaction spends, as `TXID:INDEX`, so pqnet-smoke spends it without mining
+    to mature one. Random, so two concurrent payers rarely pick the same coin."""
     tip = rpc(node_rpc, "getblockcount", cookie=cookie, timeout=10)
     coins = rpc(node_rpc, "getaddressutxos", [{"addresses": [config["fork"]["miner_address"]]}],
                 cookie=cookie, timeout=10)
+    # getaddressutxos still lists coins that an unmined payment spends.
+    spent = set()
+    for txid in rpc(node_rpc, "getrawmempool", cookie=cookie, timeout=10):
+        try:
+            tx = rpc(node_rpc, "getrawtransaction", [txid, 1], cookie=cookie, timeout=10)
+        except ForkError:
+            continue  # mined or evicted since getrawmempool
+        spent.update((vin["txid"], vin["vout"]) for vin in tx["vin"] if "txid" in vin)
     # Margin for the fee and change; pqnet-smoke checks the exact amount.
     mature = [coin for coin in coins if coin["height"] + COINBASE_MATURITY <= tip
-              and coin["satoshis"] >= value + 1_000_000]
+              and coin["satoshis"] >= value + 1_000_000
+              and (coin["txid"], coin["outputIndex"]) not in spent]
     if not mature:
         raise ForkError("no mature coins yet: coinbase becomes spendable "
                         f"{COINBASE_MATURITY} blocks after it is mined")

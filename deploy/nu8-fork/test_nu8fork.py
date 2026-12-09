@@ -187,7 +187,7 @@ class FaucetTest(unittest.TestCase):
         calls = []
         utxos = [{"txid": "ee" * 32, "outputIndex": 0, "satoshis": 26_000_000, "height": 1},
                  {"txid": "ff" * 32, "outputIndex": 0, "satoshis": 26_000_000, "height": 150}]
-        rpc = lambda addr, method, params=None, **_: 200 if method == "getblockcount" else utxos
+        rpc = node_at_tip_200(utxos)
         pay = lambda config, node_rpc, address, value, *extra: calls.append(extra) or {"txid": "x"}
         with mock.patch.object(nu8fork, "rpc", rpc), mock.patch.object(nu8fork, "pay", pay):
             nu8fork.fund_devnet(CONFIG, TM, 20_000_000)
@@ -200,17 +200,31 @@ class FaucetTest(unittest.TestCase):
     def test_proof_of_work_faucet_names_a_mature_coin_instead_of_mining(self):
         config = {**CONFIG, "fork": {**CONFIG["fork"], "proof_of_work": True}}
         calls = []
-        utxos = [{"txid": "ee" * 32, "outputIndex": 1, "satoshis": 26_000_000, "height": 1}]
-        rpc = lambda addr, method, params=None, **_: 200 if method == "getblockcount" else utxos
+        utxos = [{"txid": "ee" * 32, "outputIndex": 1, "satoshis": 26_000_000, "height": 1},
+                 {"txid": "dd" * 32, "outputIndex": 0, "satoshis": 26_000_000, "height": 2}]
+        # An unmined payment already spends the second coin.
+        rpc = node_at_tip_200(utxos, mempool_spends=[("dd" * 32, 0)])
         pay = lambda config, node_rpc, address, value, *extra: calls.append(extra) or {"txid": "x"}
         with mock.patch.object(nu8fork, "rpc", rpc), mock.patch.object(nu8fork, "pay", pay), \
                 mock.patch.object(nu8fork, "current_generation", lambda config: record()):
-            nu8fork.fund(config, TM, 20_000_000)
-            self.assertEqual(calls[0][-2:], ("--outpoint", f"{'ee' * 32}:1"))
+            for _ in range(5):
+                nu8fork.fund(config, TM, 20_000_000)
+                self.assertEqual(calls[-1][-2:], ("--outpoint", f"{'ee' * 32}:1"))
             utxos[0]["height"] = 150
             with self.assertRaisesRegex(nu8fork.ForkError, "no mature coins yet"):
                 nu8fork.fund(config, TM, 20_000_000)
 
+
+
+def node_at_tip_200(utxos: list[dict], mempool_spends: list[tuple[str, int]] = ()):
+    """A fake `nu8fork.rpc` for a node at height 200 whose `OP_TRUE` address holds `utxos`
+    and whose one mempool transaction spends `mempool_spends`."""
+    def rpc(addr, method, params=None, **_):
+        return {"getblockcount": 200, "getaddressutxos": utxos,
+                "getrawmempool": ["aa" * 32] if mempool_spends else [],
+                "getrawtransaction": {"vin": [{"txid": txid, "vout": vout}
+                                              for txid, vout in mempool_spends]}}[method]
+    return rpc
 
 
 class RpcFilterTest(unittest.TestCase):

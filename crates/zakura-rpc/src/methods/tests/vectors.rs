@@ -7244,3 +7244,70 @@ async fn rpc_preciousblock_malformed_hash_is_an_invalid_parameter() {
     read_state.expect_no_requests().await;
     mempool.expect_no_requests().await;
 }
+
+/// `getblocksubsidy` labels Major Grants with the NU6 metadata at NU6 and every later
+/// upgrade, and with the pre-NU6 metadata before NU6.
+#[tokio::test(flavor = "multi_thread")]
+async fn rpc_getblocksubsidy_uses_nu6_metadata_from_nu6_onwards() {
+    let _init_guard = zakura_test::init();
+
+    let mempool: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let state: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let read_state: MockService<_, _, _, BoxError> = MockService::build().for_unit_tests();
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    let (rpc, _) = mock_rpc(
+        Mainnet,
+        Buffer::new(mempool, 1),
+        state,
+        Buffer::new(read_state, 1),
+        NoChainTip,
+        rx,
+    );
+
+    for (upgrade, expected) in [
+        (
+            NetworkUpgrade::Nu5,
+            ("Major Grants", "https://zips.z.cash/zip-0214"),
+        ),
+        (
+            NetworkUpgrade::Nu6,
+            ("Zcash Community Grants NU6", "https://zips.z.cash/zip-1015"),
+        ),
+        (
+            NetworkUpgrade::Nu6_1,
+            ("Zcash Community Grants NU6", "https://zips.z.cash/zip-1015"),
+        ),
+        (
+            NetworkUpgrade::Nu7,
+            ("Zcash Community Grants NU6", "https://zips.z.cash/zip-1015"),
+        ),
+    ] {
+        let height = upgrade
+            .activation_height(&Mainnet)
+            .expect("Mainnet activates every upgrade in this list");
+        let response = rpc
+            .get_block_subsidy(Some(height.0))
+            .await
+            .expect("getblocksubsidy answers at an upgrade activation height");
+
+        let major_grants = response
+            .funding_streams()
+            .iter()
+            .find(|stream| stream.recipient().contains("Grants"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "{upgrade:?} pays Major Grants a funding stream; got {:?}",
+                    response.funding_streams()
+                )
+            });
+
+        assert_eq!(
+            (
+                major_grants.recipient().as_str(),
+                major_grants.specification().as_str()
+            ),
+            expected,
+            "{upgrade:?} at {height:?}"
+        );
+    }
+}

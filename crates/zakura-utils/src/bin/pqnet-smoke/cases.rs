@@ -25,9 +25,9 @@ use zakura_chain::{
 use zakura_script::standard::MAX_STANDARD_PQ_SCRIPTSIG_SIZE;
 use zcash_protocol::consensus::NetworkType;
 use zcash_script::pq::{MAX_ARGUMENT_BYTES, OP_CHECKPQSIG, OP_CHECKPQSIGADD};
-use zcash_transparent::pq::{bonsai, output, ParameterSet};
+use zcash_transparent::pq::{output, ParameterSet};
 
-use super::{amount, conventional_fee, push, v7, PqKey, OP_TRUE_UNLOCK, SIGHASH_ALL_BYTE};
+use super::{amount, bonsai, conventional_fee, push, v7, PqKey, OP_TRUE_UNLOCK, SIGHASH_ALL_BYTE};
 
 /// `OP_NUMEQUAL`, which ends a k-of-n body by comparing the signature count with k.
 const OP_NUMEQUAL: u8 = 0x9c;

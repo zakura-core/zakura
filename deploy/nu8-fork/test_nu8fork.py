@@ -59,7 +59,7 @@ class RenderTest(unittest.TestCase):
 
     def test_proof_of_work_fork_mines_on_every_host_and_peers_with_the_others(self):
         config = {**CONFIG, "fork": {**CONFIG["fork"], "proof_of_work": True},
-                  "node": {**CONFIG["node"], "p2p": "0.0.0.0:18233", "host": "10.0.0.1"},
+                  "node": {**CONFIG["node"], "p2p": "10.0.0.1:18233", "host": "10.0.0.1"},
                   "remote": [{"name": "miner-a", "host": "10.0.0.2"},
                              {"name": "miner-b", "host": "10.0.0.3"}]}
         primary = tomllib.loads(nu8fork.render_fork_config(config, record()))
@@ -71,6 +71,9 @@ class RenderTest(unittest.TestCase):
         self.assertEqual(remote["network"]["initial_testnet_peers"],
                          ["10.0.0.1:18233", "10.0.0.3:18233"])
         self.assertEqual(primary["network"]["network"], remote["network"]["network"])
+        # A remote can't bind the primary's address, so it listens everywhere on the port.
+        self.assertEqual(primary["network"]["listen_addr"], "10.0.0.1:18233")
+        self.assertEqual(remote["network"]["listen_addr"], "0.0.0.0:18233")
         for rendered, tag in ((primary, "primary"), (remote, "miner-a")):
             self.assertTrue(rendered["mining"]["internal_miner"])
             self.assertEqual(rendered["mining"]["extra_coinbase_data"], tag)

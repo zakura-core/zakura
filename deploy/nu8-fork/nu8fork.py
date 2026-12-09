@@ -208,10 +208,13 @@ def render_fork_config(config: dict, record: dict, remote: dict | None = None) -
                      f"admin_listen_addr = {toml_value(node['admin_rpc'])}",
                      f"cookie_dir = {toml_value(cache)}"]
         tag = node.get("name", "primary")
+        listen = node["p2p"]
     else:
         peers = p2p_peers(config, remote["host"])
         rpc_lines = [f"listen_addr = {toml_value(node['rpc'])}", "enable_cookie_auth = false"]
         tag = remote["name"]
+        # [node] p2p may name the primary's own address, which a remote can't bind.
+        listen = f"0.0.0.0:{node['p2p'].rpartition(':')[2]}"
     mining = [f"miner_address = {toml_value(config['fork']['miner_address'])}"]
     if proof_of_work(config):
         mining += ["internal_miner = true", f"extra_coinbase_data = {toml_value(tag)}"]
@@ -219,7 +222,7 @@ def render_fork_config(config: dict, record: dict, remote: dict | None = None) -
         f"# Written by deploy/nu8-fork/nu8fork.py reset for generation {record['generation']}.",
         "[network]",
         f"network = {toml_value(fork_parameters(config, record))}",
-        f"listen_addr = {toml_value(node['p2p'])}",
+        f"listen_addr = {toml_value(listen)}",
         f"cache_dir = {toml_value(cache)}",
         f"initial_testnet_peers = {toml_value(peers)}",
         'p2p_stack = "legacy"',

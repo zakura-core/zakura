@@ -2283,7 +2283,6 @@ mod pq_conformance {
         },
         transparent::{OutPoint, Output, PqInput, PqLock, PqOutput, PqParameters, Script},
     };
-    use zcash_protocol::consensus::NetworkType;
     use zcash_script::pq::{
         MAX_ARGUMENT_BYTES, MAX_BODY_BYTES, MAX_INPUT_CHECKS, MAX_INPUT_SCRIPT_BYTES,
         OP_CHECKPQSIG, OP_CHECKPQSIGADD, OP_CHECKPQSIGVERIFY, SIGHASH_ALL,
@@ -2397,12 +2396,8 @@ mod pq_conformance {
         (tx, coin, digest)
     }
 
-    fn sign_for(key: &bonsai::SigningKey, digest: &[u8; 32], network_type: NetworkType) -> Vec<u8> {
-        key.sign(
-            digest,
-            output::signing_context(network_type, ParameterSet::Bonsai),
-        )
-        .expect("Bonsai signing succeeds")
+    fn sign_for(key: &bonsai::SigningKey, digest: &[u8; 32], context: &[u8]) -> Vec<u8> {
+        key.sign(digest, context).expect("Bonsai signing succeeds")
     }
 
     /// Evaluates a raw PQ `unlock_script` against `commitment` through `CachedFfiTransaction::is_valid_pq`.
@@ -2469,8 +2464,8 @@ mod pq_conformance {
         ] {
             let c = commitment(body);
             let (_, _, digest) = base_tx(c, LockTime::unlocked(), u32::MAX);
-            let good_sig = sign_for(&KEY1, &digest, NetworkType::Regtest);
-            let wrong_key_sig = sign_for(&KEY2, &digest, NetworkType::Regtest);
+            let good_sig = sign_for(&KEY1, &digest, output::SIGNING_CONTEXT);
+            let wrong_key_sig = sign_for(&KEY2, &digest, output::SIGNING_CONTEXT);
             let mut flipped_sig = good_sig.clone();
             flipped_sig[100] ^= 0x01;
 
@@ -2496,12 +2491,8 @@ mod pq_conformance {
                     [good_sig.as_slice(), &[SIGHASH_ALL]].concat(),
                 ),
                 (
-                    "Mainnet domain sig on Regtest",
-                    sign_for(&KEY1, &digest, NetworkType::Main),
-                ),
-                (
-                    "Testnet domain sig on Regtest",
-                    sign_for(&KEY1, &digest, NetworkType::Test),
+                    "obsolete signing context",
+                    sign_for(&KEY1, &digest, b"ZCASH/PQ/OUT/test\x00\x01"),
                 ),
             ] {
                 assert!(
@@ -2595,7 +2586,7 @@ mod pq_conformance {
             let body = eq_body(expected_out);
             let c = commitment(&body);
             let (_, _, d) = base_tx(c, LockTime::unlocked(), u32::MAX);
-            let s = sign_for(&KEY1, &d, NetworkType::Regtest);
+            let s = sign_for(&KEY1, &d, output::SIGNING_CONTEXT);
             assert_eq!(
                 eval_raw(
                     &input_script(&[s, n_in.to_vec()], &body),
@@ -2845,7 +2836,7 @@ mod pq_conformance {
         .concat();
         let c_dup = commitment(&dup_body);
         let (_, _, d_dup) = base_tx(c_dup, LockTime::unlocked(), u32::MAX);
-        let sig_dup = sign_for(&KEY1, &d_dup, NetworkType::Regtest);
+        let sig_dup = sign_for(&KEY1, &d_dup, output::SIGNING_CONTEXT);
         let fixed = input_script(&[vec![], sig_dup.clone()], &dup_body).len();
         for target_len in [15_623usize, 15_624] {
             let pad = target_len - fixed - 2;
@@ -2869,7 +2860,7 @@ mod pq_conformance {
             body.push(0x51);
             let c = commitment(&body);
             let (_, _, d) = base_tx(c, LockTime::unlocked(), u32::MAX);
-            let sig = sign_for(&KEY1, &d, NetworkType::Regtest);
+            let sig = sign_for(&KEY1, &d, output::SIGNING_CONTEXT);
             let raw = input_script(&vec![sig; checks], &body);
             let res = eval_raw(&raw, c, LockTime::unlocked(), u32::MAX, &net);
             assert_eq!(
@@ -2892,9 +2883,9 @@ mod pq_conformance {
         let c_thresh = commitment(&thresh_body);
         let (_, _, d_thresh) = base_tx(c_thresh, LockTime::unlocked(), u32::MAX);
         let sigs = [
-            sign_for(&KEY1, &d_thresh, NetworkType::Regtest),
-            sign_for(&KEY2, &d_thresh, NetworkType::Regtest),
-            sign_for(&KEY3, &d_thresh, NetworkType::Regtest),
+            sign_for(&KEY1, &d_thresh, output::SIGNING_CONTEXT),
+            sign_for(&KEY2, &d_thresh, output::SIGNING_CONTEXT),
+            sign_for(&KEY3, &d_thresh, output::SIGNING_CONTEXT),
         ];
         for mask in 0u8..8 {
             // Arguments are pushed in reverse key order: key 3 at bottom, key 1 on top.

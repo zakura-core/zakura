@@ -127,9 +127,6 @@ pub struct CachedFfiTransaction<T = Arc<zakura_chain::transaction::Transaction>>
 /// What verifying the post-quantum (PQ) inputs of one transaction needs, computed once
 /// and shared by every PQ input's check.
 struct PqVerification {
-    /// The network whose PQ signing context a spend must have been signed under: a PQ
-    /// signature is made for one network and does not verify on another.
-    network: zcash_protocol::consensus::NetworkType,
     /// The checks and digests every PQ input shares, done once for the transaction, so
     /// each input's check takes time proportional to that input. A failure here fails
     /// every PQ input: previous outputs that do not number one per legacy input and one per
@@ -145,7 +142,6 @@ struct PqVerification {
 impl fmt::Debug for PqVerification {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PqVerification")
-            .field("network", &self.network)
             .field("prepared", &self.prepared)
             .finish_non_exhaustive()
     }
@@ -156,7 +152,6 @@ impl PqVerification {
         transaction: &zakura_chain::transaction::Transaction,
         all_previous_outputs: &[transparent::Output],
         pq_previous_outputs: &[transparent::PqOutput],
-        network: &Network,
         nu: NetworkUpgrade,
     ) -> Result<Self, Error> {
         use zcash_protocol::value::Zatoshis;
@@ -188,10 +183,7 @@ impl PqVerification {
         let prepared = transaction
             .to_librustzcash_data(nu)?
             .prepare_pq_inputs(&transparent_previous_outputs, &pq_previous_outputs);
-        Ok(Self {
-            network: zcash_protocol::consensus::Parameters::network_type(network),
-            prepared,
-        })
+        Ok(Self { prepared })
     }
 }
 
@@ -247,7 +239,6 @@ impl<T: Deref<Target = zakura_chain::transaction::Transaction>> CachedFfiTransac
                 &transaction,
                 &all_previous_outputs,
                 &pq_previous_outputs,
-                network,
                 nu,
             )?)
         };
@@ -302,7 +293,7 @@ impl<T: Deref<Target = zakura_chain::transaction::Transaction>> CachedFfiTransac
         pq.prepared
             .as_ref()
             .map_err(error)?
-            .verify(pq.network, pq_input_index)
+            .verify(pq_input_index)
             .map_err(|e| error(&e))
     }
 

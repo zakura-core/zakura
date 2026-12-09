@@ -706,7 +706,6 @@ pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()
         },
         transparent::{PqAddress, PqInput, PqLock, PqOutput, PqParameters},
     };
-    use zcash_protocol::consensus::NetworkType;
     use zcash_transparent::pq::{output, single_key, ParameterSet};
 
     /// Pushes `bytes` with the shortest opcode that can carry them, which PQ inputs must
@@ -952,10 +951,7 @@ pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()
     let digest = spend
         .v7_pq_input_sighash(&[], &[spent], HashType::ALL, 0)
         .ok_or_else(|| eyre!("the PQ input has a signature digest"))?;
-    let signature = key.sign(
-        &digest.0,
-        output::signing_context(NetworkType::Regtest, ParameterSet::Bonsai),
-    );
+    let signature = key.sign(&digest.0, output::SIGNING_CONTEXT);
     let mut unlock = push(&signature);
     unlock.extend(push(&body.0));
     if let Transaction::V7 { v7_fields, .. } = &mut spend {

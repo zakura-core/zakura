@@ -15,7 +15,6 @@ use zakura_chain::{
     },
 };
 
-use zcash_protocol::consensus::NetworkType;
 use zcash_script::script::Code;
 use zcash_transparent::pq;
 
@@ -967,7 +966,7 @@ fn pq_spend_block(network: &Network) -> Block {
     );
 
     let spent = [pq_coin(10_000, &script), pq_coin(8_000, &script)];
-    let context = pq::output::signing_context(NetworkType::Regtest, pq::ParameterSet::Bonsai);
+    let context = pq::output::SIGNING_CONTEXT;
     let unlock_scripts: Vec<_> = (0..spent.len())
         .map(|index| {
             let digest = spending
@@ -1019,12 +1018,7 @@ async fn a_block_asks_its_parent_only_for_coins_it_does_not_create() {
     assert_eq!(requested, [parent_outpoint(0), PARENT_PQ_OUTPOINT]);
 }
 
-/// Admits the deterministic single-key v7 spend vector (`seed = [3; SEED_BYTES]`, independent Python
-/// ZIP digest oracle `txid = c588dc3e...`, `sighash = d2dd9064...`) through the full
-/// `SemanticBlockVerifier` (`Request::CheckProposal`) block-admission path, and verifies that
-/// Mainnet- and Testnet-signed copies with the same `txid` are rejected by domain separation.
-///
-/// Properties: N-T15, PP-29, PP-31, PP-36, PP-82.
+/// Checks that block admission accepts the fixed signing context and rejects the former context.
 #[tokio::test]
 async fn signed_single_key_v7_spend_passes_block_proposal_admission() {
     let _init_guard = zakura_test::init();
@@ -1037,7 +1031,7 @@ async fn signed_single_key_v7_spend_passes_block_proposal_admission() {
     let spent_coin = pq_coin(100, &body);
     let spent_outpoint = parent_outpoint(0);
 
-    let build_signed_spend = |signing_network: NetworkType| {
+    let build_signed_spend = |context: &[u8]| {
         let mut tx = Transaction::V7 {
             network_upgrade: NetworkUpgrade::Nu8,
             lock_time: LockTime::unlocked(),
@@ -1070,14 +1064,9 @@ async fn signed_single_key_v7_spend_passes_block_proposal_admission() {
             .unwrap();
         assert_eq!(
             hex::encode(digest.0),
-            "d2dd90644f939b2456c35e038587baaf76149ac7c7ff8d9188f9de844a39745f"
+            "c041239034b2cd42fce18fbdef495dcbb6f905d590ecd6fef174e3e2b1a84af1"
         );
-        let sig = key
-            .sign(
-                &digest.0,
-                pq::output::signing_context(signing_network, pq::ParameterSet::Bonsai),
-            )
-            .unwrap();
+        let sig = key.sign(&digest.0, context).unwrap();
         let mut unlock = push(&sig);
         unlock.extend(push(&body.0));
         let Transaction::V7 { v7_fields, .. } = &mut tx else {
@@ -1116,24 +1105,18 @@ async fn signed_single_key_v7_spend_passes_block_proposal_admission() {
     )]);
 
     // Regtest-signed spend is admitted cleanly through SemanticBlockVerifier.
-    let regtest_block = build_block(build_signed_spend(NetworkType::Regtest));
+    let regtest_block = build_block(build_signed_spend(pq::output::SIGNING_CONTEXT));
     let (res, requested) =
         check_proposal_with(&network, regtest_block.clone(), parent_coins.clone()).await;
     assert_eq!(res.map_err(|e| e.to_string()), Ok(regtest_block.hash()));
     assert_eq!(requested, [spent_outpoint]);
 
-    // Mainnet- and Testnet-signed copies share the exact txid but fail domain separation at block admission.
-    for other_net in [NetworkType::Main, NetworkType::Test] {
-        let bad_block = build_block(build_signed_spend(other_net));
-        let (res, _) = check_proposal_with(&network, bad_block, parent_coins.clone()).await;
-        assert!(
-            matches!(
-                res,
-                Err(VerifyBlockError::Transaction(TransactionError::Script(_)))
-            ),
-            "{other_net:?}-signed spend must be rejected by Regtest block admission: {res:?}"
-        );
-    }
+    let bad_block = build_block(build_signed_spend(b"ZCASH/PQ/OUT/test\x00\x01"));
+    let (res, _) = check_proposal_with(&network, bad_block, parent_coins).await;
+    assert!(matches!(
+        res,
+        Err(VerifyBlockError::Transaction(TransactionError::Script(_)))
+    ));
 }
 
 /// Builds a block at `height` with a v7 coinbase, a PQ funding transaction, and a signed PQ
@@ -1174,7 +1157,7 @@ fn pq_spend_block_at(network: &Network, height: Height) -> Block {
         2_000,
     );
     let spent = [pq_coin(10_000, &script), pq_coin(8_000, &script)];
-    let context = pq::output::signing_context(NetworkType::Regtest, pq::ParameterSet::Bonsai);
+    let context = pq::output::SIGNING_CONTEXT;
     let unlock_scripts: Vec<_> = (0..spent.len())
         .map(|index| {
             let digest = spending
@@ -1294,7 +1277,7 @@ async fn block_proposal_sigop_limit_counts_real_pq_inputs_at_19999_20000_and_200
     let network = mixed_network();
     let (key, single_body) = pq_signer();
     let key = Arc::new(key);
-    let context = pq::output::signing_context(NetworkType::Regtest, pq::ParameterSet::Bonsai);
+    let context = pq::output::SIGNING_CONTEXT;
 
     // Helper: builds a full block at MIXED_HEIGHT with a real signed PQ spend whose output
     // carries `legacy_sigops` legacy sigops and whose PQ input executes `body`.

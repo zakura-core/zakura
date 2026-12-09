@@ -69,7 +69,6 @@ use zakura_chain::{
     },
 };
 use zakura_node_services::rpc_client::RpcRequestClient;
-use zcash_protocol::consensus::NetworkType;
 use zcash_transparent::pq::{bonsai, output, single_key, ParameterSet};
 
 mod cases;
@@ -172,9 +171,8 @@ struct Args {
     #[arg(long, requires = "case", value_parser = parse_coin)]
     coins: Vec<(OutPoint, i64)>,
 
-    /// With `--case` or `--address-only`, build for a Testnet fork: Testnet PQ addresses and
-    /// signing context. Both build for Regtest by default. Runs against a node take the
-    /// network from the node.
+    /// Use Testnet addresses for offline cases. The default is Regtest. Online runs use
+    /// the network reported by the node.
     #[arg(long, requires = "offline")]
     testnet: bool,
     /// With `--case`, the lock height of a case that takes one, such as `locktime-at-height`.
@@ -200,14 +198,7 @@ async fn main() -> Result<()> {
         Some(name) if args.address_only => return cases::address(name, args.seed, offline_network),
         Some(name) => {
             let miner = Address::from_script_hash(offline_network, OP_TRUE_SCRIPT_HASH);
-            return cases::build(
-                name,
-                args.seed,
-                &args.coins,
-                &miner,
-                offline_network,
-                args.lock_height,
-            );
+            return cases::build(name, args.seed, &args.coins, &miner, args.lock_height);
         }
         None => {}
     }
@@ -316,7 +307,7 @@ async fn main() -> Result<()> {
     let mut spend_block = None;
     let mut spent = None;
     if !args.no_spend {
-        let spend = pq_spend(&key, &body, lock, pq_outpoint, &args, &miner, network)?;
+        let spend = pq_spend(&key, &body, lock, pq_outpoint, &args, &miner)?;
         let block = rpc
             .send_and_mine(&spend)
             .await
@@ -763,7 +754,7 @@ fn random_index(len: usize) -> usize {
 }
 
 /// Returns a signed v7 transaction that spends the PQ coin at `outpoint`, locked to `lock`,
-/// back to `miner` with a single-key PQ input, signed for `network`.
+/// back to `miner` with a single-key PQ input.
 fn pq_spend(
     key: &PqKey,
     body: &[u8],
@@ -771,7 +762,6 @@ fn pq_spend(
     outpoint: OutPoint,
     args: &Args,
     miner: &Address,
-    network: NetworkKind,
 ) -> Result<Transaction> {
     let spent = PqOutput {
         value: amount(args.value)?,
@@ -790,25 +780,13 @@ fn pq_spend(
     let digest = spend
         .v7_pq_input_sighash(&[], &[spent], HashType::ALL, 0)
         .ok_or_else(|| eyre!("the PQ input has no signature digest"))?;
-    let signature = key.sign(
-        &digest.0,
-        output::signing_context(network_type(network), ParameterSet::Bonsai),
-    )?;
+    let signature = key.sign(&digest.0, output::SIGNING_CONTEXT)?;
     let unlock = single_key_unlock(&signature, body);
     if let Transaction::V7 { v7_fields, .. } = &mut spend {
         v7_fields.pq_inputs[0].unlock_script = Script::new(&unlock);
     }
     check_fee("spend", &spend, fee, args.fee.is_some())?;
     Ok(spend)
-}
-
-/// Returns the protocol network type whose PQ signing context `network` uses.
-fn network_type(network: NetworkKind) -> NetworkType {
-    match network {
-        NetworkKind::Mainnet => NetworkType::Main,
-        NetworkKind::Testnet => NetworkType::Test,
-        NetworkKind::Regtest => NetworkType::Regtest,
-    }
 }
 
 /// Returns a v7 transaction that spends the PQ coin of `value` at `outpoint` with the input

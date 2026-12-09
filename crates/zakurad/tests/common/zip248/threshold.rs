@@ -6,7 +6,6 @@ use zakura_chain::{
     transaction::{v7::V7Fields, HashType},
     transparent::{PqInput, PqLock, PqOutput, PqParameters, Script},
 };
-use zcash_protocol::consensus::NetworkType;
 use zcash_script::{
     pq::{OP_CHECKPQSIG, OP_CHECKPQSIGADD},
     script::Code,
@@ -84,7 +83,7 @@ fn payment(
             unlock_script: Script::new(&[]),
         });
     }
-    let context = pq_output::signing_context(NetworkType::Regtest, ParameterSet::Bonsai);
+    let context = pq_output::SIGNING_CONTEXT;
     for i in 0..count {
         let digest = tx
             .v7_pq_input_sighash(&[], spent, HashType::ALL, i)

@@ -27,7 +27,7 @@ use zcash_protocol::consensus::NetworkType;
 use zcash_script::pq::{MAX_ARGUMENT_BYTES, OP_CHECKPQSIG, OP_CHECKPQSIGADD};
 use zcash_transparent::pq::{output, ParameterSet};
 
-use super::{amount, conventional_fee, push, v7, PqKey, OP_TRUE_UNLOCK};
+use super::{amount, bonsai, conventional_fee, push, v7, PqKey, OP_TRUE_UNLOCK};
 
 /// `OP_NUMEQUAL`, which ends a k-of-n body by comparing the signature count with k.
 const OP_NUMEQUAL: u8 = 0x9c;
@@ -339,7 +339,10 @@ pub fn build(name: &str, seed: u64, coins: &[(OutPoint, i64)], miner: &Address) 
         spent,
         body: &body,
         keys: &keys,
-        outsider: PqKey::from_seed(seed.wrapping_add(OUTSIDER_SEED_OFFSET)),
+        outsider: PqKey::from_seed(
+            seed.wrapping_add(OUTSIDER_SEED_OFFSET),
+            bonsai::KeyMode::Regular,
+        ),
         miner,
     };
 
@@ -382,7 +385,7 @@ fn keys(lock: Lock, seed: u64) -> Vec<PqKey> {
         Lock::Multi { n, .. } => u64::from(n),
     };
     (0..n)
-        .map(|i| PqKey::from_seed(seed.wrapping_add(i)))
+        .map(|i| PqKey::from_seed(seed.wrapping_add(i), bonsai::KeyMode::Regular))
         .collect()
 }
 

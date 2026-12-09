@@ -21,10 +21,10 @@
 //! them without sending them, so it needs no `--rpc`: see the `cases` module. `--case list`
 //! names every case.
 //!
-//! Usage: `pqnet-smoke --rpc http://127.0.0.1:18232 [--rpc-cookie PATH | --rpc-user USER
-//! --rpc-password PASSWORD] [--seed N] [--value ZATS] [--fee ZATS] [--no-spend]
-//! [--to ADDRESS [--outpoint TXID:INDEX] [--count N]]
-//! [--case NAME [--address-only | --coins TXID:INDEX:VALUE]]`
+//! The ordinary smoke run signs with a regular (pruned) Bonsai key, the kind wallets use.
+//! Use `--profile high-volume` to sign with an unpruned custody key instead. Run
+//! `--address-only` with the same `--seed` and `--profile` to print the funding address
+//! without a node. Chain-property cases always use regular keys.
 //!
 //! The node must:
 //!
@@ -46,7 +46,7 @@ use std::{
     path::PathBuf,
 };
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use eyre::{ensure, eyre, Result, WrapErr};
 use serde_json::{json, Value};
 
@@ -80,13 +80,29 @@ const OP_TRUE_SCRIPT_HASH: [u8; 20] = [
 /// The unlock script that spends an `OP_TRUE` P2SH output: a push of the redeem script.
 const OP_TRUE_UNLOCK: [u8; 2] = [0x01, 0x51];
 
+#[derive(Clone, Copy, Debug, Default, ValueEnum)]
+enum Profile {
+    #[default]
+    Regular,
+    HighVolume,
+}
+
+impl From<Profile> for bonsai::KeyMode {
+    fn from(profile: Profile) -> Self {
+        match profile {
+            Profile::HighVolume => Self::Custody,
+            Profile::Regular => Self::Regular,
+        }
+    }
+}
+
 /// Command-line arguments.
 #[derive(Debug, Parser)]
 #[command(about = "Fund and spend a PQ output on a live pqnet Regtest node")]
 struct Args {
-    /// The node's JSON-RPC endpoint, such as `http://127.0.0.1:18232`. `--case` needs no
-    /// node, so it can leave this out.
-    #[arg(long, required_unless_present = "case")]
+    /// The node's JSON-RPC endpoint, such as `http://127.0.0.1:18232`.
+    /// Omit this for `--case` or `--address-only`.
+    #[arg(long, required_unless_present_any = ["case", "address_only"])]
     rpc: Option<String>,
 
     /// The node's RPC cookie file, which holds `__cookie__:<password>`.
@@ -104,6 +120,11 @@ struct Args {
     /// The seed of the Bonsai signing key that owns the PQ output.
     #[arg(long, default_value_t = 1)]
     seed: u64,
+
+    /// The Bonsai profile for the ordinary smoke run. Regular uses the pruned key wallets use,
+    /// and high-volume uses an unpruned custody key.
+    #[arg(long, value_enum, default_value_t, conflicts_with_all = ["case", "to"])]
+    profile: Profile,
 
     /// The PQ output's value, in zatoshis.
     #[arg(long, default_value_t = 10_000_000, value_parser = parse_value)]
@@ -138,8 +159,8 @@ struct Args {
     #[arg(long, conflicts_with_all = ["to", "no_spend"])]
     case: Option<String>,
 
-    /// With `--case`, print the PQ address the case's coin must be paid to.
-    #[arg(long, requires = "case")]
+    /// Print the deterministic PQ funding address without connecting to a node.
+    #[arg(long, conflicts_with = "to")]
     address_only: bool,
 
     /// With `--case`, the funded coin the case spends, as `TXID:INDEX:VALUE`.
@@ -166,24 +187,28 @@ async fn main() -> Result<()> {
         args.count >= 1 && (args.count == 1 || args.to.is_some()),
         "--count must be at least 1, and above 1 only with --to"
     );
+    if args.address_only {
+        let key = PqKey::from_seed(args.seed, args.profile.into());
+        let (_, lock) = key.single_key_lock()?;
+        println!(
+            "{}",
+            json!({ "address": PqAddress::new(NetworkKind::Regtest, lock).to_string() })
+        );
+        return Ok(());
+    }
     let url = args
         .rpc
         .as_deref()
-        .expect("clap requires --rpc unless --case is given, and every --case mode returned above");
+        .expect("clap requires --rpc after the offline modes return");
     let rpc = Rpc::new(url, credentials(&args)?)?;
     preflight(&rpc).await.wrap_err("checking the node")?;
     if let Some(to) = &args.to {
         return fund_address(&rpc, &args, to, &miner).await;
     }
-    let key = PqKey::from_seed(args.seed);
-    let body = single_key::body(ParameterSet::Bonsai, &key.public_key())
-        .map_err(|e| eyre!("building the single-key PQ script: {e:?}"))?;
-    let lock = PqLock {
-        parameters: PqParameters::Bonsai,
-        commitment: *output::PqOutput::committing_to(ParameterSet::Bonsai, &body)
-            .map_err(|e| eyre!("committing to the single-key PQ script: {e:?}"))?
-            .commitment(),
-    };
+    let setup = std::time::Instant::now();
+    let key = PqKey::from_seed(args.seed, args.profile.into());
+    println!("Bonsai key setup: {:.3} s", setup.elapsed().as_secs_f64());
+    let (body, lock) = key.single_key_lock()?;
     let pq_address = PqAddress::new(NetworkKind::Regtest, lock).to_string();
     println!("miner address: {miner}");
     println!("pq address: {pq_address}");
@@ -262,7 +287,7 @@ async fn main() -> Result<()> {
     let mut spend_block = None;
     let mut spent = None;
     if !args.no_spend {
-        let spend = pq_spend(&key, &body.0, lock, pq_outpoint, &args, &miner)?;
+        let spend = pq_spend(&key, &body, lock, pq_outpoint, &args, &miner)?;
         let block = rpc
             .send_and_mine(&spend)
             .await
@@ -1078,15 +1103,25 @@ struct PqKey(bonsai::SigningKey);
 
 impl PqKey {
     /// Returns the key whose seed is `seed`'s little-endian bytes, repeated.
-    fn from_seed(seed: u64) -> Self {
+    fn from_seed(seed: u64, mode: bonsai::KeyMode) -> Self {
         let mut bytes = [0; bonsai::SEED_BYTES];
         for (byte, seed_byte) in bytes.iter_mut().zip(seed.to_le_bytes().iter().cycle()) {
             *byte = *seed_byte;
         }
-        Self(bonsai::SigningKey::from_seed(
-            bonsai::KeyMode::Regular,
-            &bytes,
-        ))
+        Self(bonsai::SigningKey::from_seed(mode, &bytes))
+    }
+
+    fn single_key_lock(&self) -> Result<(Vec<u8>, PqLock)> {
+        let body = single_key::body(ParameterSet::Bonsai, &self.public_key())
+            .map_err(|e| eyre!("building the single-key PQ script: {e:?}"))?;
+        let commitment = *output::PqOutput::committing_to(ParameterSet::Bonsai, &body)
+            .map_err(|e| eyre!("committing to the single-key PQ script: {e:?}"))?
+            .commitment();
+        let lock = PqLock {
+            parameters: PqParameters::Bonsai,
+            commitment,
+        };
+        Ok((body.0, lock))
     }
 
     fn public_key(&self) -> Vec<u8> {
@@ -1367,6 +1402,41 @@ mod tests {
         assert_eq!((coin.index, value), (3, 1_000_000));
         assert!(parse_coin(&format!("{txid}:3:-1")).is_err());
         assert!(parse_coin(&format!("{txid}:3:{}", i64::MAX)).is_err());
+    }
+
+    #[test]
+    fn default_profile_derives_the_regular_address() {
+        let parse = |flags: &[&str]| {
+            Args::try_parse_from(
+                ["pqnet-smoke", "--address-only"]
+                    .into_iter()
+                    .chain(flags.iter().copied()),
+            )
+            .unwrap()
+        };
+        for (args, mode) in [
+            (parse(&[]), bonsai::KeyMode::Regular),
+            (
+                parse(&["--profile", "high-volume"]),
+                bonsai::KeyMode::Custody,
+            ),
+        ] {
+            let key = PqKey::from_seed(args.seed, args.profile.into());
+            let (_, actual_lock) = key.single_key_lock().unwrap();
+            let seed = std::array::from_fn(|index| u8::from(index % 8 == 0));
+            let expected_key = bonsai::SigningKey::from_seed(mode, &seed);
+            let body = single_key::body(ParameterSet::Bonsai, &expected_key.public_key()).unwrap();
+            let expected_lock = PqLock {
+                parameters: PqParameters::Bonsai,
+                commitment: *output::PqOutput::committing_to(ParameterSet::Bonsai, &body)
+                    .unwrap()
+                    .commitment(),
+            };
+            assert_eq!(
+                PqAddress::new(NetworkKind::Regtest, actual_lock),
+                PqAddress::new(NetworkKind::Regtest, expected_lock),
+            );
+        }
     }
 
     /// `--value`, `--fee` and `--count` are bounded when parsed, before any work uses them.

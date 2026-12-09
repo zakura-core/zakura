@@ -26,9 +26,8 @@ use zakura_chain::{
     },
 };
 use zakura_script::standard::MAX_STANDARD_PQ_SCRIPTSIG_SIZE;
-use zcash_protocol::consensus::NetworkType;
 use zcash_script::pq::{MAX_ARGUMENT_BYTES, OP_CHECKPQSIG, OP_CHECKPQSIGADD, OP_CHECKPQSIGVERIFY};
-use zcash_transparent::pq::{output, ParameterSet};
+use zcash_transparent::pq::output;
 
 use super::{amount, bonsai, conventional_fee, push, v7, PqKey, OP_TRUE_UNLOCK};
 
@@ -214,8 +213,8 @@ enum Spend {
     V5SpendsPq,
     /// A correct spend whose PQ coin is also named by a legacy input.
     SameCoinBothKinds,
-    /// A correct signature made with another network's signing context.
-    OtherNetwork,
+    /// A correct signature made with an obsolete signing context.
+    WrongContext,
     /// A corrupted spend, then the correct spend with the same effects and so the same ID.
     WitnessRetry,
     /// Two coins, with input 0's correct signature reused for input 1.
@@ -363,7 +362,7 @@ const CASES: &[Case] = &[
         Lock::Single,
         Spend::SameCoinBothKinds,
     ),
-    case("single-other-network", Lock::Single, Spend::OtherNetwork),
+    case("single-wrong-context", Lock::Single, Spend::WrongContext),
     case("witness-retry", Lock::Single, Spend::WitnessRetry),
     Case {
         coins: 2,
@@ -692,7 +691,7 @@ pub fn address(name: &str, seed: u64, network: NetworkKind) -> Result<()> {
     Ok(())
 }
 
-/// Prints case `name`'s transactions for `network`, which spend `coins` (as
+/// Prints case `name`'s transactions which spend `coins` (as
 /// `(outpoint, value)`) and pay the rest to `miner`. `lock_height` is the lock time of a
 /// case that takes one.
 pub fn build(
@@ -700,7 +699,6 @@ pub fn build(
     seed: u64,
     coins: &[(OutPoint, i64)],
     miner: &Address,
-    network: NetworkKind,
     lock_height: Option<u32>,
 ) -> Result<()> {
     let case = find(name)?;
@@ -740,14 +738,6 @@ pub fn build(
             bonsai::KeyMode::Regular,
         ),
         miner,
-        context: output::signing_context(network_type(network), ParameterSet::Bonsai),
-        other_context: output::signing_context(
-            match network {
-                NetworkKind::Mainnet => NetworkType::Test,
-                NetworkKind::Testnet | NetworkKind::Regtest => NetworkType::Main,
-            },
-            ParameterSet::Bonsai,
-        ),
         lock_height,
     };
 
@@ -870,10 +860,6 @@ struct Builder<'a> {
     /// A key the lock doesn't use, for spends signed by someone else.
     outsider: PqKey,
     miner: &'a Address,
-    /// The PQ signing context of the network the case is built for.
-    context: &'static [u8],
-    /// Another network's PQ signing context.
-    other_context: &'static [u8],
     /// The `--lock-height` the harness gave, if any.
     lock_height: Option<u32>,
 }
@@ -966,8 +952,8 @@ impl Builder<'_> {
                 };
                 self.finish(self.body, 0, &claim, &|_, d| self.arguments(&[1], d))
             }
-            Spend::OtherNetwork => self.finish(self.body, 0, &no_edit, &|_, d| {
-                Ok(vec![self.keys[0].sign(d, self.other_context)?])
+            Spend::WrongContext => self.finish(self.body, 0, &no_edit, &|_, d| {
+                Ok(vec![self.keys[0].sign(d, b"ZCASH/PQ/OUT/test\x00\x01")?])
             }),
             Spend::ReusedSignature => {
                 let first = RefCell::new(None);
@@ -1288,7 +1274,7 @@ impl Builder<'_> {
 
     /// A signature by `key` over `digest`.
     fn signed_arg(&self, key: &PqKey, digest: &[u8]) -> Result<Vec<u8>> {
-        key.sign(digest, self.context)
+        key.sign(digest, output::SIGNING_CONTEXT)
     }
 
     /// A v7 transaction whose legacy input names the PQ coin.
@@ -1457,15 +1443,6 @@ fn data_bytes(push_bytes: usize) -> usize {
         3..=76 => push_bytes - 1,
         78..=257 => push_bytes - 2,
         _ => push_bytes - 3,
-    }
-}
-
-/// The protocol network type whose PQ signing context `network` uses.
-fn network_type(network: NetworkKind) -> NetworkType {
-    match network {
-        NetworkKind::Mainnet => NetworkType::Main,
-        NetworkKind::Testnet => NetworkType::Test,
-        NetworkKind::Regtest => NetworkType::Regtest,
     }
 }
 

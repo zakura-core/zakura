@@ -26,7 +26,6 @@ use zakura_chain::{
     },
 };
 use zakura_script::CachedFfiTransaction;
-use zcash_protocol::consensus::NetworkType;
 use zcash_script::script::Code;
 use zcash_transparent::pq::{output, single_key};
 
@@ -40,11 +39,6 @@ const ACTIVATION: Height = Height(10);
 
 static KEY: LazyLock<SigningKey> =
     LazyLock::new(|| SigningKey::from_seed(crypto::KeyMode::Regular, &[7; crypto::SEED_BYTES]));
-
-/// The context a signature for this scheme is made under on a Regtest chain.
-fn context() -> &'static [u8] {
-    output::signing_context(NetworkType::Regtest, PARAMETERS)
-}
 
 /// A Regtest chain whose NU8 activates at `nu8`, or never for `None`. NU8 activates v7
 /// transactions and the PQ inputs and outputs they carry.
@@ -113,7 +107,7 @@ struct Spend {
 impl Spend {
     fn signed() -> Self {
         let mut spend = Self::unsigned();
-        let signature = spend.signature(&KEY, context());
+        let signature = spend.signature(&KEY, output::SIGNING_CONTEXT);
         spend.install(&signature);
         spend
     }
@@ -466,16 +460,14 @@ async fn pq_entries_follow_each_networks_nu8_height() {
     }
 }
 
-/// [`Spend::signed`], signed under the Testnet signing context: a PQ signature names its
-/// network, and a configured Testnet signs as Testnet. It has no expiry height, so it stays
-/// valid at the default Testnet's NU8 height.
+/// A signed spend without an expiry height, valid at Testnet activation.
 fn testnet_spend() -> Spend {
     let mut spend = Spend::unsigned();
     let Transaction::V7 { expiry_height, .. } = &mut spend.transaction else {
         unreachable!("the fixtures are v7")
     };
     *expiry_height = Height(0);
-    let signature = spend.signature(&KEY, output::signing_context(NetworkType::Test, PARAMETERS));
+    let signature = spend.signature(&KEY, output::SIGNING_CONTEXT);
     spend.install(&signature);
     spend
 }
@@ -523,21 +515,21 @@ async fn a_devnet_starting_at_nu8_accepts_pq_entries_from_its_first_block() {
 }
 
 #[tokio::test]
-async fn a_signature_for_another_network_or_digest_fails() {
+async fn a_signature_for_another_context_or_digest_fails() {
     let _init_guard = zakura_test::init();
-    let mut other_network = Spend::unsigned();
-    let signature = other_network.signature(
+    let mut other_context = Spend::unsigned();
+    let signature = other_context.signature(
         &KEY,
-        output::signing_context(NetworkType::Main, PARAMETERS),
+        b"ZCASH/PQ/OUT/test\x00\x01",
     );
-    other_network.install(&signature);
+    other_context.install(&signature);
 
     let mut other_digest = Spend::unsigned();
-    let signature = other_digest.signature(&KEY, context());
+    let signature = other_digest.signature(&KEY, output::SIGNING_CONTEXT);
     other_digest.fields_mut().pq_inputs[0].sequence = 1;
     other_digest.install(&signature);
 
-    for spend in [other_network, other_digest] {
+    for spend in [other_context, other_digest] {
         assert!(matches!(
             verify_block(&spend, &network(Some(ACTIVATION)), ACTIVATION).await,
             Err(TransactionError::Script(_))
@@ -594,7 +586,7 @@ async fn the_transparent_delta_must_count_the_spent_pq_coins() {
     let fields = spend.fields_mut();
     fields.value_deltas.transparent = 10_000.try_into().unwrap();
     fields.value_deltas.fee = (-10_000).try_into().unwrap();
-    let signature = spend.signature(&KEY, context());
+    let signature = spend.signature(&KEY, output::SIGNING_CONTEXT);
     spend.install(&signature);
     assert_eq!(
         verify_block(&spend, &network(Some(ACTIVATION)), ACTIVATION).await,
@@ -611,7 +603,7 @@ async fn a_transparent_delta_above_the_legacy_and_pq_coins_spent_is_rejected() {
     let fields = spend.fields_mut();
     fields.value_deltas.transparent = 30_000.try_into().unwrap();
     fields.value_deltas.fee = (-30_000).try_into().unwrap();
-    let signature = spend.signature(&KEY, context());
+    let signature = spend.signature(&KEY, output::SIGNING_CONTEXT);
     spend.install(&signature);
     assert_eq!(
         verify_block(&spend, &network(Some(ACTIVATION)), ACTIVATION).await,
@@ -634,7 +626,7 @@ fn locked_spend(pq_sequence: u32, lock_time: LockTime) -> Spend {
     inputs[0].set_sequence(u32::MAX);
     *spend_lock_time = lock_time;
     spend.fields_mut().pq_inputs[0].sequence = pq_sequence;
-    let signature = spend.signature(&KEY, context());
+    let signature = spend.signature(&KEY, output::SIGNING_CONTEXT);
     spend.install(&signature);
     spend
 }
@@ -962,7 +954,7 @@ fn signed_spend_with_body(body: Code, signatures: usize) -> Spend {
     spend.pq_previous.lock.commitment = *output::PqOutput::committing_to(PARAMETERS, &body)
         .unwrap()
         .commitment();
-    let signature = push(&spend.signature(&KEY, context()));
+    let signature = push(&spend.signature(&KEY, output::SIGNING_CONTEXT));
     let mut script = signature.repeat(signatures);
     script.extend(push(&body.0));
     spend.fields_mut().pq_inputs[0].unlock_script = Script::new(&script);
@@ -1044,7 +1036,7 @@ async fn a_threshold_is_charged_for_its_signatures_not_its_keys() {
         .commitment();
     // Nineteen empty slots, then the signatures that the first two checks pop.
     let mut script = vec![0x00; 19];
-    script.extend(push(&spend.signature(&KEY, context())).repeat(2));
+    script.extend(push(&spend.signature(&KEY, output::SIGNING_CONTEXT)).repeat(2));
     script.extend(push(&body.0));
     spend.fields_mut().pq_inputs[0].unlock_script = Script::new(&script);
     spend.round_trip();
@@ -1093,7 +1085,7 @@ async fn a_block_bounds_a_signed_pq_input_script_at_the_decided_limit() {
     spend.pq_previous.lock.commitment = *output::PqOutput::committing_to(PARAMETERS, &body)
         .unwrap()
         .commitment();
-    let signature = push(&spend.signature(&KEY, context()));
+    let signature = push(&spend.signature(&KEY, output::SIGNING_CONTEXT));
     assert_eq!(signature.len(), full_push);
     let revealed = push(&body.0);
 
@@ -1748,7 +1740,7 @@ fn relayed_pq_spend(body: &Code, signatures: usize) -> (Transaction, HashMap<Out
     let digest = transaction
         .v7_pq_input_sighash(&[], std::slice::from_ref(&coin), HashType::ALL, 0)
         .unwrap();
-    let signature = KEY.sign(&digest.0, context()).unwrap();
+    let signature = KEY.sign(&digest.0, output::SIGNING_CONTEXT).unwrap();
     let mut script = push(&signature).repeat(signatures);
     script.extend(push(&body.0));
     (
@@ -2006,19 +1998,8 @@ fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     out
 }
 
-/// Reconstructs the deterministic single-key v7 spend vector in code (no binary fixture)
-/// for each signing network and checks wire bytes, digests, Common verification, and
-/// normal Zakura block admission against independently computed values.
-///
-/// Common's Python ZIP 248 oracle (`scripts/zip248/oracle.py`) recomputed the transaction
-/// ID, the authorization digest and the PQ signature digest (with S.4b) from each wire
-/// encoding, and Bonsai's separate Python verifier (`host/verify.py`) accepted each
-/// signature under its own network's signing context only. The fixture uses
-/// `seed = [3; 60]`, outpoint `[7; 32]:0`, a 100-zatoshi Bonsai coin paying 90 zatoshis to
-/// `OP_1` and 10 zatoshis fee, `expiry_height = 100`, `lock_time = 0`, `sequence = 0`,
-/// draft NU8 branch ID `0x42e13092`, and v7 version group ID `0x8787_A320`.
-///
-/// Properties: N-T15, PP-29, PP-30, PP-31, PP-32, PP-34, PP-36, PP-82.
+/// Checks a deterministic single-key spend against Common's independent Python ZIP 248
+/// digest oracle and Bonsai's Python signature verifier, then exercises block admission.
 #[tokio::test]
 async fn signed_single_key_v7_spend_matches_independent_oracle_common_and_block_admission() {
     use zcash_primitives::transaction::{v7::PqTxOut, Transaction as CommonTx};
@@ -2035,17 +2016,17 @@ async fn signed_single_key_v7_spend_matches_independent_oracle_common_and_block_
         .unwrap()
         .commitment();
 
-    // Fixed Bonsai 0.4.0-rc.1 values for the single-key v7 spend.
+    // Fixed Bonsai 0.4.0-rc.2 values for the single-key v7 spend.
     assert_eq!(
         hex::encode(key.public_key()),
-        "030303030303030303030303030303030303030364dcad9f2a4e868eda681d60f9107b2ffcd2be2a"
+        "0303030303030303030303030303030303030303fbd45267d2c6eb9dc84567fb7a7ff757c8d1db7e"
     );
     assert_eq!(
         hex::encode(commitment),
-        "781d0d6fc85021a31f2a393520bd112cf041435c45ec66fc14e464ef486c3d50"
+        "6878b1f4fca8a99619421bcb6deffddb8482375231539e99f19d6430a06a5046"
     );
     let expected_txid = "c588dc3e0f2615a3f8ff3ba96901fc0794c80f25c21ffecd8e7f24ac038cf37a";
-    let expected_sighash = "d2dd90644f939b2456c35e038587baaf76149ac7c7ff8d9188f9de844a39745f";
+    let expected_sighash = "c041239034b2cd42fce18fbdef495dcbb6f905d590ecd6fef174e3e2b1a84af1";
 
     let coin = PqOutput {
         value: 100u64.try_into().unwrap(),
@@ -2058,126 +2039,94 @@ async fn signed_single_key_v7_spend_matches_independent_oracle_common_and_block_
     let coins = HashMap::from([(LEGACY_OUTPOINT, Utxo::new_pq(coin, Height(1), false))]);
     let regtest = network(Some(ACTIVATION));
 
-    for (signing_network, expected_auth, expected_wire_sha256) in [
-        (
-            NetworkType::Main,
-            "2822544ee1d6ae11163cdeb70f6fc82b1ac4bd2a99e17511ae2498ec8f1f4788",
-            "d7fa0127c786ac779bb683f6abc38975fe66d1f81cd3ed7ee9e8dd3006b4d146",
-        ),
-        (
-            NetworkType::Test,
-            "c3d0a8cda86cce97f7ea647cb47f1c2aabcfb8930a2f2c2fe7ad4e67010e5581",
-            "25c42620ca14947f74ec78365255657136b1a5147fcb05511cbe12c58ccfddf3",
-        ),
-        (
-            NetworkType::Regtest,
-            "be4950b7408f85534af3e9663397037fd0dcdc2fe6169d6c5cbc74e3bd7d71fd",
-            "1bfb0d191070f9ec0c1cec7393cdb0a50e44d8949996e67f2a6d74cef78ae49f",
-        ),
-    ] {
-        let mut tx = Transaction::V7 {
-            network_upgrade: NetworkUpgrade::Nu8,
-            inputs: Vec::new(),
-            outputs: vec![Output {
-                value: 90u64.try_into().unwrap(),
-                lock_script: Script::new(&[0x51]),
+    let expected_auth = "d40f8d5c325dee36b35b9c5cc153e5cafd6b9494dc970d9c2ed80d9a3d5df7d2";
+    let expected_wire_sha256 = "2baf94dc1c9f4045e6c4976e9f3f7ca31ac6bc5a3384c2b55a2034a96befe449";
+    let mut tx = Transaction::V7 {
+        network_upgrade: NetworkUpgrade::Nu8,
+        inputs: Vec::new(),
+        outputs: vec![Output {
+            value: 90u64.try_into().unwrap(),
+            lock_script: Script::new(&[0x51]),
+        }],
+        lock_time: LockTime::unlocked(),
+        expiry_height: Height(100),
+        sapling_shielded_data: None,
+        orchard_shielded_data: None,
+        ironwood_shielded_data: None,
+        v7_fields: Box::new(V7Fields {
+            value_deltas: ValueDeltas {
+                transparent: 10.try_into().unwrap(),
+                fee: (-10).try_into().unwrap(),
+                ..ValueDeltas::default()
+            },
+            coinbase: None,
+            pq_inputs: vec![PqInput {
+                outpoint: LEGACY_OUTPOINT,
+                sequence: 0,
+                unlock_script: Script::new(&[]),
             }],
-            lock_time: LockTime::unlocked(),
-            expiry_height: Height(100),
-            sapling_shielded_data: None,
-            orchard_shielded_data: None,
-            ironwood_shielded_data: None,
-            v7_fields: Box::new(V7Fields {
-                value_deltas: ValueDeltas {
-                    transparent: 10.try_into().unwrap(),
-                    fee: (-10).try_into().unwrap(),
-                    ..ValueDeltas::default()
-                },
-                coinbase: None,
-                pq_inputs: vec![PqInput {
-                    outpoint: LEGACY_OUTPOINT,
-                    sequence: 0,
-                    unlock_script: Script::new(&[]),
-                }],
-                pq_outputs: Vec::new(),
-            }),
-        };
+            pq_outputs: Vec::new(),
+        }),
+    };
 
-        let digest = tx
-            .v7_pq_input_sighash(&[], &[coin], HashType::ALL, 0)
-            .expect("single-key v7 spend computes PQ sighash");
-        assert_eq!(hex::encode(digest.0), expected_sighash);
+    let digest = tx
+        .v7_pq_input_sighash(&[], &[coin], HashType::ALL, 0)
+        .expect("single-key v7 spend computes PQ sighash");
+    assert_eq!(hex::encode(digest.0), expected_sighash);
 
-        let sig = key
-            .sign(
-                &digest.0,
-                output::signing_context(signing_network, PARAMETERS),
-            )
-            .expect("deterministic Bonsai signing succeeds");
-        let mut script = push(&sig);
-        script.extend(push(&body.0));
-        let Transaction::V7 { v7_fields, .. } = &mut tx else {
-            unreachable!()
-        };
-        v7_fields.pq_inputs[0].unlock_script = Script::new(&script);
+    let sig = key
+        .sign(&digest.0, output::SIGNING_CONTEXT)
+        .expect("deterministic Bonsai signing succeeds");
+    let mut script = push(&sig);
+    script.extend(push(&body.0));
+    let Transaction::V7 { v7_fields, .. } = &mut tx else {
+        unreachable!()
+    };
+    v7_fields.pq_inputs[0].unlock_script = Script::new(&script);
 
-        // 1. Exact wire round-trip and bit-for-bit match against the independent Python vector.
-        let wire = tx.zcash_serialize_to_vec().unwrap();
-        assert_eq!(wire.len(), 7_968);
-        assert_eq!(hex::encode(sha256_bytes(&wire)), expected_wire_sha256);
+    // 1. Exact wire round-trip and bit-for-bit match against the independent Python vector.
+    let wire = tx.zcash_serialize_to_vec().unwrap();
+    assert_eq!(wire.len(), 7_968);
+    assert_eq!(hex::encode(sha256_bytes(&wire)), expected_wire_sha256);
 
-        let decoded: Transaction = wire.as_slice().zcash_deserialize_into().unwrap();
-        assert_eq!(decoded.zcash_serialize_to_vec().unwrap(), wire);
-        assert_eq!(hex::encode(decoded.hash().0), expected_txid);
-        assert_eq!(
-            hex::encode(decoded.auth_digest().expect("v7 auth digest").0),
-            expected_auth
-        );
+    let decoded: Transaction = wire.as_slice().zcash_deserialize_into().unwrap();
+    assert_eq!(decoded.zcash_serialize_to_vec().unwrap(), wire);
+    assert_eq!(hex::encode(decoded.hash().0), expected_txid);
+    assert_eq!(
+        hex::encode(decoded.auth_digest().expect("v7 auth digest").0),
+        expected_auth
+    );
 
-        // 2. Common cross-check: exact decode/re-encode, digests, and domain-separated verification.
-        let common_tx = CommonTx::read(&wire[..], BranchId::Nu8).unwrap();
-        let mut common_wire = Vec::new();
-        common_tx.write(&mut common_wire).unwrap();
-        assert_eq!(common_wire, wire);
-        assert_eq!(hex::encode(common_tx.txid().as_ref()), expected_txid);
-        assert_eq!(
-            hex::encode(common_tx.auth_commitment().as_bytes()),
-            expected_auth
-        );
-        let prepared = common_tx.prepare_pq_inputs(&[], &[common_coin]).unwrap();
-        for verifier_network in [NetworkType::Main, NetworkType::Test, NetworkType::Regtest] {
-            assert_eq!(
-                prepared.verify(verifier_network, 0).is_ok(),
-                verifier_network == signing_network,
-                "Common verifier on {verifier_network:?} for {signing_network:?} spend"
-            );
-        }
+    // 2. Common cross-check: exact decode/re-encode, digests, and domain-separated verification.
+    let common_tx = CommonTx::read(&wire[..], BranchId::Nu8).unwrap();
+    let mut common_wire = Vec::new();
+    common_tx.write(&mut common_wire).unwrap();
+    assert_eq!(common_wire, wire);
+    assert_eq!(hex::encode(common_tx.txid().as_ref()), expected_txid);
+    assert_eq!(
+        hex::encode(common_tx.auth_commitment().as_bytes()),
+        expected_auth
+    );
+    let prepared = common_tx.prepare_pq_inputs(&[], &[common_coin]).unwrap();
+    prepared.verify(0).expect("Common accepts the signed spend");
 
-        // 3. Zakura normal block-admission transaction verifier on activated Regtest.
-        let verdict = verify_transaction(
-            &decoded,
-            coins.clone(),
-            &regtest,
-            ACTIVATION,
-            DateTime::<Utc>::MAX_UTC,
-        )
-        .await;
-        if signing_network == NetworkType::Regtest {
-            let Response::Block {
-                miner_fee, sigops, ..
-            } = verdict.expect("Regtest block admission accepts Regtest-signed spend")
-            else {
-                panic!("expected Response::Block");
-            };
-            assert_eq!(miner_fee, Some(10u64.try_into().unwrap()));
-            assert_eq!(sigops, 1);
-        } else {
-            assert!(
-                matches!(verdict, Err(TransactionError::Script(_))),
-                "{signing_network:?} spend must fail Regtest domain verification: {verdict:?}"
-            );
-        }
-    }
+    // 3. Zakura normal block-admission transaction verifier on activated Regtest.
+    let verdict = verify_transaction(
+        &decoded,
+        coins,
+        &regtest,
+        ACTIVATION,
+        DateTime::<Utc>::MAX_UTC,
+    )
+    .await;
+    let Response::Block {
+        miner_fee, sigops, ..
+    } = verdict.expect("Regtest block admission accepts Regtest-signed spend")
+    else {
+        panic!("expected Response::Block");
+    };
+    assert_eq!(miner_fee, Some(10u64.try_into().unwrap()));
+    assert_eq!(sigops, 1);
 }
 
 /// Runs `transaction::Verifier` in `Request::Mempool` mode against an in-memory best-chain
@@ -2275,7 +2224,7 @@ fn standard_signed_pq_only_spend(pq_output_value: Option<u64>) -> (Transaction, 
     let digest = tx
         .v7_pq_input_sighash(&[], &[coin], HashType::ALL, 0)
         .unwrap();
-    let sig = KEY.sign(&digest.0, context()).unwrap();
+    let sig = KEY.sign(&digest.0, output::SIGNING_CONTEXT).unwrap();
     let mut script = push(&sig);
     script.extend(push(&single_signer().0));
     let Transaction::V7 { v7_fields, .. } = &mut tx else {
@@ -2707,7 +2656,7 @@ async fn bonsai_mempool_coinbase_pq_output_enforces_maturity_at_99_and_100() {
     let digest = tx
         .v7_pq_input_sighash(&[], &[prev], HashType::ALL, 0)
         .unwrap();
-    let sig = KEY.sign(&digest.0, context()).unwrap();
+    let sig = KEY.sign(&digest.0, output::SIGNING_CONTEXT).unwrap();
     let mut script = push(&sig);
     script.extend(push(&single_signer().0));
     let Transaction::V7 { v7_fields, .. } = &mut tx else {
@@ -3044,7 +2993,7 @@ async fn locktime_finality_mixed_sequences_and_pq_cltv() {
         };
         *sequence = legacy_seq;
         v7_fields.pq_inputs[0].sequence = pq_seq;
-        let sig = spend.signature(&KEY, context());
+        let sig = spend.signature(&KEY, output::SIGNING_CONTEXT);
         let mut script = push(&sig);
         script.extend(push(&body.0));
         spend.fields_mut().pq_inputs[0].unlock_script = Script::new(&script);
@@ -3209,7 +3158,7 @@ async fn block_input_script_size_boundary_at_pinned_common_limit() {
     spend.pq_previous.lock.commitment = *output::PqOutput::committing_to(PARAMETERS, &body)
         .unwrap()
         .commitment();
-    let signature = push(&spend.signature(&KEY, context()));
+    let signature = push(&spend.signature(&KEY, output::SIGNING_CONTEXT));
     let revealed = push(&body.0);
 
     for size in [cap - 1, cap, cap + 1] {
@@ -3323,7 +3272,7 @@ async fn relay_policy_boundaries_vs_block_admission_for_pq_spends() {
         let digest = tx
             .v7_pq_input_sighash(&[], &[coin], HashType::ALL, 0)
             .unwrap();
-        let sig = KEY.sign(&digest.0, context()).unwrap();
+        let sig = KEY.sign(&digest.0, output::SIGNING_CONTEXT).unwrap();
         let mut unlock = Vec::new();
         for _ in 0..live_sigs {
             unlock.extend(push(&sig));
@@ -3559,7 +3508,7 @@ async fn same_txid_invalid_and_nonstandard_variants_do_not_block_valid_pq_spend(
     let digest = base_tx
         .v7_pq_input_sighash(&[], &[coin], HashType::ALL, 0)
         .unwrap();
-    let valid_sig = KEY.sign(&digest.0, context()).unwrap();
+    let valid_sig = KEY.sign(&digest.0, output::SIGNING_CONTEXT).unwrap();
 
     let with_script = |script: Vec<u8>| {
         let mut tx = base_tx.clone();
@@ -3586,16 +3535,16 @@ async fn same_txid_invalid_and_nonstandard_variants_do_not_block_valid_pq_spend(
     s1.extend(push(&body.0));
     let v1_flipped = with_script(s1);
 
-    // Variant 2: wrong-network (Testnet) signature.
-    let testnet_sig = KEY
+    // Variant 2: obsolete signing context.
+    let wrong_context_sig = KEY
         .sign(
             &digest.0,
-            output::signing_context(NetworkType::Test, PARAMETERS),
+            b"ZCASH/PQ/OUT/test\x00\x01",
         )
         .unwrap();
-    let mut s2 = push(&testnet_sig);
+    let mut s2 = push(&wrong_context_sig);
     s2.extend(push(&body.0));
-    let v2_wrong_net = with_script(s2);
+    let v2_wrong_context = with_script(s2);
 
     // Variant 3: wrong body hash (`OP_1` instead of committed body).
     let mut s3 = push(&valid_sig);
@@ -3626,7 +3575,7 @@ async fn same_txid_invalid_and_nonstandard_variants_do_not_block_valid_pq_spend(
     let all = [
         &tx_valid,
         &v1_flipped,
-        &v2_wrong_net,
+        &v2_wrong_context,
         &v3_wrong_body,
         &v4_non_minimal,
         &v5_oversized,
@@ -3640,7 +3589,7 @@ async fn same_txid_invalid_and_nonstandard_variants_do_not_block_valid_pq_spend(
     // Variants 1–4 fail both mempool and block verification.
     for (label, variant) in [
         ("bit-flipped", &v1_flipped),
-        ("wrong-network", &v2_wrong_net),
+        ("wrong-context", &v2_wrong_context),
         ("wrong-body-hash", &v3_wrong_body),
         ("non-minimal-push", &v4_non_minimal),
     ] {

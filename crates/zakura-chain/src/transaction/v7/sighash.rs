@@ -1,35 +1,15 @@
-//! The sighash variant 0 signature digest of [ZIP 248].
+//! The sighash variant 0 signature digests of [ZIP 248].
 //!
 //! Every v7 signature commits to the transaction identifier, to the amounts and script
 //! public keys of all spent legacy transparent outputs, to the post-quantum (PQ) coins
 //! that all PQ inputs spend, to the bundle that contains it, and to its position in that
-//! bundle. The shared prefix is hashed once per transaction, and each signature continues
-//! a copy of that hash state.
+//! bundle. `zcash_primitives` computes these digests, the same implementation that
+//! signers use; this module holds them for the verifier.
 //!
 //! [ZIP 248]: https://zips.z.cash/zip-0248
 
-use blake2b_simd::State;
+use crate::transaction::{HashType, SigHash};
 
-use crate::{
-    serialization::ZcashSerialize,
-    transaction::{
-        zip244::{self, finalize_node_hash, hasher},
-        HashType, SigHash, Transaction,
-    },
-    transparent,
-};
-
-use super::{
-    codec::{prevout_input, write_pq_output, SIGHASH_VARIANT_0},
-    digest::write_bundle_id,
-    registry::BundleKind,
-    V7Ref,
-};
-
-/// `signature_digest` personalization.
-const SIGHASH_V7_PERSONALIZATION: &[u8; 16] = b"ZcashSigHash_v7_";
-/// S.4b `pq_spent_outputs_digest` personalization.
-const PQ_SPENT_OUTPUTS_PERSONALIZATION: &[u8; 16] = b"ZTxPqSpentOutHsh";
 /// A v7 bundle whose signatures are Sapling or Orchard-protocol signatures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShieldedBundle {
@@ -39,16 +19,6 @@ pub enum ShieldedBundle {
     Orchard,
     /// The Ironwood bundle.
     Ironwood,
-}
-
-impl ShieldedBundle {
-    fn kind(self) -> BundleKind {
-        match self {
-            Self::Sapling => BundleKind::Sapling,
-            Self::Orchard => BundleKind::Orchard,
-            Self::Ironwood => BundleKind::Ironwood,
-        }
-    }
 }
 
 /// The digests that the signatures of one Sapling, Orchard, or Ironwood bundle of a v7
@@ -72,6 +42,15 @@ impl ShieldedSighashes {
     }
 }
 
+impl From<zcash_primitives::transaction::sighash::V7ShieldedSighashes> for ShieldedSighashes {
+    fn from(sighashes: zcash_primitives::transaction::sighash::V7ShieldedSighashes) -> Self {
+        Self {
+            spend_auth: sighashes.spend_auth().to_vec(),
+            binding: sighashes.binding(),
+        }
+    }
+}
+
 impl From<ShieldedSighashes> for ::orchard::bundle::SignatureDigests {
     fn from(sighashes: ShieldedSighashes) -> Self {
         Self::per_signature(sighashes.spend_auth, sighashes.binding)
@@ -84,69 +63,37 @@ impl From<ShieldedSighashes> for sapling_crypto::bundle::SignatureDigests {
     }
 }
 
-/// The data of a v7 transaction that its signature digests reuse.
-#[derive(Clone, Debug)]
+/// The digests that the legacy transparent and shielded signatures of a v7 transaction
+/// sign, computed once by `zcash_primitives` when the transaction's
+/// [`SigHasher`](crate::transaction::SigHasher) is made.
+///
+/// It holds no digests if the spent outputs or PQ coins do not match the inputs, so that
+/// no signature can be checked.
+#[derive(Clone, Debug, Default)]
 pub(crate) struct V7SighashCache {
-    /// S.1 through S.4b, or `None` if the spent outputs or PQ coins do not match the
-    /// inputs, so that no signature can be checked.
-    prefix: Option<State>,
-    /// Each transparent input's signature context (S.7), or `None` if its position does
-    /// not fit in two bytes.
-    transparent_contexts: Vec<Option<Vec<u8>>>,
-    sapling_spends: Option<usize>,
-    orchard_actions: Option<usize>,
-    ironwood_actions: Option<usize>,
+    /// The digest of each legacy transparent input's `SIGHASH_ALL` signature, in input
+    /// order, or `None` for an input whose position does not fit in two bytes.
+    transparent: Vec<Option<SigHash>>,
+    sapling: Option<ShieldedSighashes>,
+    orchard: Option<ShieldedSighashes>,
+    ironwood: Option<ShieldedSighashes>,
 }
 
 impl V7SighashCache {
-    /// Precomputes the digests shared by every signature of a v7 transaction, or returns
-    /// `None` for other versions.
-    ///
-    /// `previous_outputs` must contain the output each legacy transparent input spends, in
-    /// input order, and `previous_pq_outputs` the coin each PQ input spends, in PQ input
-    /// order. If either does not have one entry per input, no signature has a digest.
+    /// Holds the digests of each legacy transparent input's signature, and of the
+    /// signatures of each shielded bundle the transaction has.
     pub(crate) fn new(
-        tx: &Transaction,
-        previous_outputs: &[transparent::Output],
-        previous_pq_outputs: &[transparent::PqOutput],
-    ) -> Option<Self> {
-        let v7 = V7Ref::of(tx)?;
-        let spent_outputs_match = previous_outputs.len() == v7.inputs.len()
-            && previous_pq_outputs.len() == v7.fields.pq_inputs.len();
-        let prefix = spent_outputs_match.then(|| {
-            let mut h = hasher(SIGHASH_V7_PERSONALIZATION);
-            h.update(&[SIGHASH_VARIANT_0]);
-            h.update(&v7.txid_digest());
-            h.update(zip244::hash_amounts(previous_outputs).as_bytes());
-            h.update(zip244::hash_scriptpubkeys(previous_outputs).as_bytes());
-            // Every signature, legacy, PQ or shielded, commits to the PQ coins spent, so a
-            // host cannot describe them to two signers of one transaction in two ways.
-            h.update(pq_spent_outputs_digest(previous_pq_outputs).as_bytes());
-            h
-        });
-        let transparent_contexts = v7
-            .inputs
-            .iter()
-            .zip(previous_outputs)
-            .enumerate()
-            .map(|(index, (input, previous_output))| {
-                transparent_context(input, previous_output, index)
-            })
-            .collect();
-        Some(Self {
-            prefix,
-            transparent_contexts,
-            sapling_spends: v7.sapling.map(|b| b.spends().count()),
-            orchard_actions: v7.orchard.map(|b| b.actions.len()),
-            ironwood_actions: v7.ironwood.map(|b| b.actions.len()),
-        })
-    }
-
-    fn digest(&self, bundle: BundleKind, context: &[u8]) -> Option<[u8; 32]> {
-        let mut h = self.prefix.clone()?;
-        write_bundle_id(&mut h, bundle);
-        h.update(context);
-        Some(finalize_node_hash(h))
+        transparent: Vec<Option<SigHash>>,
+        sapling: Option<ShieldedSighashes>,
+        orchard: Option<ShieldedSighashes>,
+        ironwood: Option<ShieldedSighashes>,
+    ) -> Self {
+        Self {
+            transparent,
+            sapling,
+            orchard,
+            ironwood,
+        }
     }
 
     /// Returns the digest of the signature on the transparent input at `input_index`, or
@@ -155,58 +102,17 @@ impl V7SighashCache {
         if hash_type != HashType::ALL {
             return None;
         }
-        let context = self.transparent_contexts.get(input_index)?.as_ref()?;
-        self.digest(BundleKind::Transparent, context).map(SigHash)
+        *self.transparent.get(input_index)?
     }
 
     /// Returns the digests of every signature of `bundle`, or `None` if the transaction
     /// has no such bundle or its spent outputs or PQ coins do not match its inputs.
     pub(crate) fn shielded(&self, bundle: ShieldedBundle) -> Option<ShieldedSighashes> {
-        let count = match bundle {
-            ShieldedBundle::Sapling => self.sapling_spends,
-            ShieldedBundle::Orchard => self.orchard_actions,
-            ShieldedBundle::Ironwood => self.ironwood_actions,
-        }?;
-        let spend_auth = (0..count)
-            .map(|index| self.digest(bundle.kind(), &u16::try_from(index).ok()?.to_le_bytes()))
-            .collect::<Option<_>>()?;
-        Some(ShieldedSighashes {
-            spend_auth,
-            binding: self.digest(bundle.kind(), &[])?,
-        })
+        match bundle {
+            ShieldedBundle::Sapling => &self.sapling,
+            ShieldedBundle::Orchard => &self.orchard,
+            ShieldedBundle::Ironwood => &self.ironwood,
+        }
+        .clone()
     }
-}
-
-/// S.4b `pq_spent_outputs_digest`: a BLAKE2b-256 hash of each spent PQ coin as a PQ
-/// output is encoded (value as 8 little-endian bytes, format, scheme and commitment), in
-/// PQ input order, with no count. Without PQ inputs it is the hash of no bytes.
-fn pq_spent_outputs_digest(previous_pq_outputs: &[transparent::PqOutput]) -> blake2b_simd::Hash {
-    let mut h = hasher(PQ_SPENT_OUTPUTS_PERSONALIZATION);
-    for coin in previous_pq_outputs {
-        write_pq_output(coin, &mut h).expect("writing to a hash state cannot fail");
-    }
-    h.finalize()
-}
-
-/// S.7 for a transparent input: its previous output, value, script public key, sequence
-/// number, and two-byte position.
-fn transparent_context(
-    input: &transparent::Input,
-    previous_output: &transparent::Output,
-    index: usize,
-) -> Option<Vec<u8>> {
-    let (outpoint, sequence) = prevout_input(input).ok()?;
-    let index = u16::try_from(index).ok()?;
-    let mut context = Vec::new();
-    outpoint
-        .zcash_serialize(&mut context)
-        .expect("writing to a Vec cannot fail");
-    context.extend_from_slice(&previous_output.value.zatoshis().to_le_bytes());
-    previous_output
-        .lock_script
-        .zcash_serialize(&mut context)
-        .expect("writing to a Vec cannot fail");
-    context.extend_from_slice(&sequence.to_le_bytes());
-    context.extend_from_slice(&index.to_le_bytes());
-    Some(context)
 }

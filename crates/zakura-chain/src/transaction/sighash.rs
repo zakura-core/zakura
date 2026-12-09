@@ -188,12 +188,13 @@ impl SigHasher {
         previous_pq_outputs: &[transparent::PqOutput],
     ) -> Result<Self, Error> {
         let precomputed_tx_data = PrecomputedTxData::new(trans, nu, all_previous_outputs.clone())?;
+        let v7 = precomputed_tx_data.v7_sighash_cache(previous_pq_outputs);
 
         Ok(SigHasher {
             precomputed_tx_data,
             v4: V4Sighash::new(trans, nu, &all_previous_outputs),
             zip244: Zip244SighashCache::new(trans, &all_previous_outputs),
-            v7: V7SighashCache::new(trans, &all_previous_outputs, previous_pq_outputs),
+            v7,
         })
     }
 
@@ -331,6 +332,24 @@ impl SigHasher {
     /// outputs or PQ coins do not match its inputs.
     pub fn v7_shielded_sighashes(&self, bundle: ShieldedBundle) -> Option<ShieldedSighashes> {
         self.v7.as_ref()?.shielded(bundle)
+    }
+
+    /// Does the work that checking a v7 transaction's post-quantum (PQ) inputs shares,
+    /// with `zcash_primitives`, on the transaction this `SigHasher` already converted:
+    /// see [`zcash_primitives::transaction::TransactionData::prepare_pq_inputs`].
+    ///
+    /// `transparent_previous_outputs` are the outputs the legacy inputs spend, and
+    /// `pq_previous_outputs` the coins the PQ inputs spend, each in input order.
+    pub fn prepare_pq_inputs(
+        &self,
+        transparent_previous_outputs: &[zcash_transparent::bundle::TxOut],
+        pq_previous_outputs: &[zcash_primitives::transaction::v7::PqTxOut],
+    ) -> Result<
+        zcash_primitives::transaction::pq::PreparedPqInputs,
+        zcash_primitives::transaction::pq::PqInputError,
+    > {
+        self.precomputed_tx_data
+            .prepare_pq_inputs(transparent_previous_outputs, pq_previous_outputs)
     }
 
     /// Returns the Orchard bundle in the precomputed transaction data.

@@ -1,16 +1,12 @@
 //! Differential tests against `zcash_primitives`: both implementations agree on the
-//! encoding, the transaction identifier, the authorizing data commitment, and every
-//! signature digest of arbitrary v7 transactions, with and without post-quantum (PQ)
-//! inputs.
+//! encoding, the transaction identifier, and the authorizing data commitment of arbitrary
+//! v7 transactions, with and without post-quantum (PQ) inputs. The node takes every
+//! signature digest from `zcash_primitives`, so these tests check what the digests commit
+//! to and when there are none.
 
 use proptest::{collection::vec, prelude::*};
 
 use crate::{
-    parameters::NetworkUpgrade,
-    primitives::zcash_primitives::{
-        v7_shielded_sighash_via_librustzcash, v7_transparent_sighash_via_librustzcash,
-        PrecomputedTxData,
-    },
     serialization::ZcashSerialize,
     transaction::{HashType, Transaction},
     transparent,
@@ -61,40 +57,6 @@ fn fields_mut(tx: &mut Transaction) -> &mut super::super::V7Fields {
     v7_fields
 }
 
-/// Computes the digest that `label` names with `zcash_primitives`, whose PQ inputs spend
-/// `previous_pq_outputs`.
-fn common_sighash(
-    precomputed: &PrecomputedTxData,
-    previous_pq_outputs: &[transparent::PqOutput],
-    label: &str,
-) -> [u8; 32] {
-    let parts: Vec<&str> = label.split(' ').collect();
-    let digest = match parts[..] {
-        ["t", index] => v7_transparent_sighash_via_librustzcash(
-            precomputed,
-            previous_pq_outputs,
-            index.parse().expect("an input index"),
-        )
-        .expect("the input exists"),
-        ["s", bundle_type, "b"] => v7_shielded_sighash_via_librustzcash(
-            precomputed,
-            previous_pq_outputs,
-            bundle_type.parse().expect("a bundle type"),
-            None,
-        )
-        .expect("the binding signature exists"),
-        ["s", bundle_type, index] => v7_shielded_sighash_via_librustzcash(
-            precomputed,
-            previous_pq_outputs,
-            bundle_type.parse().expect("a bundle type"),
-            Some(index.parse().expect("a spend index")),
-        )
-        .expect("the spend exists"),
-        _ => unreachable!("native_sighashes labels every digest"),
-    };
-    digest.0
-}
-
 /// Returns every signature digest of `tx` as the node computes it: each legacy
 /// transparent and shielded digest, labelled as in [`native_sighashes`], then each PQ
 /// input's digest, labelled `p <input>`.
@@ -111,30 +73,6 @@ fn every_native_sighash(
         digests.push((format!("p {index}"), digest.0));
     }
     digests
-}
-
-/// Checks that the node's legacy transparent and shielded digests of `tx` equal
-/// `zcash_primitives`' for the same spent outputs and PQ coins.
-fn check_native_matches_common(
-    tx: &Transaction,
-    previous_outputs: &[transparent::Output],
-    previous_pq_outputs: &[transparent::PqOutput],
-) -> Result<(), TestCaseError> {
-    let precomputed =
-        PrecomputedTxData::new(tx, NetworkUpgrade::Nu8, previous_outputs.to_vec().into()).map_err(
-            |error| {
-                TestCaseError::fail(format!("zcash_primitives rejects the transaction: {error}"))
-            },
-        )?;
-    for (label, digest) in native_sighashes(tx, previous_outputs.to_vec(), previous_pq_outputs) {
-        prop_assert_eq!(
-            digest,
-            common_sighash(&precomputed, previous_pq_outputs, &label),
-            "{}",
-            label
-        );
-    }
-    Ok(())
 }
 
 /// Descriptions of the PQ coins that differ from `truth`, for the same transaction: the
@@ -163,8 +101,7 @@ fn other_coin_stories(
 
 /// Every signer of a transaction with legacy inputs, Sapling, Orchard and Ironwood
 /// bundles, and PQ inputs commits to each spent PQ coin: any other description of the
-/// coins changes every digest, and `zcash_primitives` computes the same digests for
-/// every description.
+/// coins changes every digest.
 #[test]
 fn every_signer_commits_to_each_spent_pq_coin() {
     let _init_guard = zakura_test::init();
@@ -218,15 +155,11 @@ fn every_signer_commits_to_each_spent_pq_coin() {
             );
         }
     }
-
-    for coins in std::iter::once(&truth).chain(stories.iter().map(|(_, coins)| coins)) {
-        check_native_matches_common(&tx, &previous_outputs, coins).expect("the digests agree");
-    }
 }
 
 proptest! {
-    // Each case parses the transaction with both implementations and hashes every
-    // signature, so fewer cases than the default keep the test fast.
+    // Each case parses the transaction with both implementations, so fewer cases than the
+    // default keep the test fast.
     #![proptest_config(ProptestConfig::with_cases(64))]
 
     #[test]
@@ -250,8 +183,6 @@ proptest! {
             .try_into()
             .expect("the commitment is 32 bytes");
         prop_assert_eq!(tx.auth_digest().expect("v7 has an auth digest").0, common_auth);
-
-        check_native_matches_common(&tx, &previous_outputs, &previous_pq_outputs)?;
 
         // Variant 0 signs SIGHASH_ALL only.
         let hasher = sighasher(&tx, previous_outputs, &previous_pq_outputs);
@@ -286,16 +217,14 @@ proptest! {
         } else {
             previous_outputs.push(extra);
         }
-        let hasher =
-            super::super::V7SighashCache::new(&tx, &previous_outputs, &previous_pq_outputs)
-                .expect("the transaction is v7");
-        prop_assert_eq!(hasher.transparent(HashType::ALL, 0), None);
+        let hasher = sighasher(&tx, previous_outputs, &previous_pq_outputs);
+        prop_assert_eq!(hasher.v7_transparent_sighash(HashType::ALL, 0), None);
         for bundle in [
             super::ShieldedBundle::Sapling,
             super::ShieldedBundle::Orchard,
             super::ShieldedBundle::Ironwood,
         ] {
-            prop_assert_eq!(hasher.shielded(bundle), None);
+            prop_assert_eq!(hasher.v7_shielded_sighashes(bundle), None);
         }
     }
 }

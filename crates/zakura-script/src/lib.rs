@@ -152,12 +152,13 @@ impl fmt::Debug for PqVerification {
 }
 
 impl PqVerification {
+    /// Prepares the PQ inputs' checks on the transaction that `sighasher` already
+    /// converted to `zcash_primitives`, so that it is not converted again.
     fn new(
-        transaction: &zakura_chain::transaction::Transaction,
+        sighasher: &SigHasher,
         all_previous_outputs: &[transparent::Output],
         pq_previous_outputs: &[transparent::PqOutput],
         network: &Network,
-        nu: NetworkUpgrade,
     ) -> Result<Self, Error> {
         use zcash_protocol::value::Zatoshis;
 
@@ -185,9 +186,8 @@ impl PqVerification {
                 ))
             })
             .collect::<Result<_, Error>>()?;
-        let prepared = transaction
-            .to_librustzcash_data(nu)?
-            .prepare_pq_inputs(&transparent_previous_outputs, &pq_previous_outputs);
+        let prepared =
+            sighasher.prepare_pq_inputs(&transparent_previous_outputs, &pq_previous_outputs);
         Ok(Self {
             network: zcash_protocol::consensus::Parameters::network_type(network),
             prepared,
@@ -240,37 +240,37 @@ impl<T: Deref<Target = zakura_chain::transaction::Transaction>> CachedFfiTransac
             return Err(Error::PqIndex);
         }
         let nu = NetworkUpgrade::current(network, height);
-        let pq = if transaction.pq_inputs().is_empty() {
-            None
-        } else {
-            Some(PqVerification::new(
-                &transaction,
-                &all_previous_outputs,
-                &pq_previous_outputs,
-                network,
-                nu,
-            )?)
-        };
         Self::from_previous_outputs(
             transaction,
             all_previous_outputs,
             pq_previous_outputs,
             nu,
-            pq,
+            Some(network),
         )
     }
 
+    /// Prepares the transaction's signature digests, and the checks of its PQ inputs if
+    /// it has any and `network` is given.
     fn from_previous_outputs(
         transaction: T,
         all_previous_outputs: Arc<Vec<transparent::Output>>,
         pq_previous_outputs: Arc<Vec<transparent::PqOutput>>,
         nu: NetworkUpgrade,
-        pq: Option<PqVerification>,
+        network: Option<&Network>,
     ) -> Result<Self, Error> {
         // Every v7 signature digest, legacy and shielded included, commits to the PQ coins
         // spent, so the digests the verifier checks need them.
         let sighasher =
             transaction.sighasher(nu, all_previous_outputs.clone(), &pq_previous_outputs)?;
+        let pq = match network {
+            Some(network) if !transaction.pq_inputs().is_empty() => Some(PqVerification::new(
+                &sighasher,
+                &all_previous_outputs,
+                &pq_previous_outputs,
+                network,
+            )?),
+            _ => None,
+        };
         Ok(Self {
             transaction,
             all_previous_outputs,

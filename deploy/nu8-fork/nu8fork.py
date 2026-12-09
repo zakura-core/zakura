@@ -787,7 +787,9 @@ def cmd_status(config: dict, args) -> int:
     return 0
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    """Run the subcommand that `argv` names (the process arguments by default) and
+    return its exit status."""
     cli = argparse.ArgumentParser(description=__doc__,
                                   formatter_class=argparse.RawDescriptionHelpFormatter)
     cli.add_argument("--config", type=Path, default=ETC / "fork.toml")
@@ -812,7 +814,7 @@ def main() -> int:
     sub.add_parser("rpc-filter", help="serve the public JSON-RPC filter (run by its unit)"
                    ).set_defaults(func=cmd_rpc_filter)
 
-    args = cli.parse_args()
+    args = cli.parse_args(argv)
     try:
         return args.func(load_config(args.config), args)
     except ForkError as error:

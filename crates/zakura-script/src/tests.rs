@@ -2573,16 +2573,21 @@ mod pq_conformance {
 
         // Commitment binding: a single-bit flip, a length-prefixed hash, a double hash and the
         // plain SHA-256 of the body all reject. SHA-256 was the commitment before common#862.
-        let c = commitment(&checksig_body);
-        let (_, _, digest) = base_tx(c, LockTime::unlocked(), u32::MAX);
-        let good_sig = sign_for(&KEY1, &digest, NetworkType::Regtest, SIGHASH_ALL);
-        let raw_valid = input_script(&[good_sig], &checksig_body);
+        // The body passes with an empty signature, so no sighash is involved and only the
+        // commitment check can reject.
+        let unsigned_body = checksig_empty_eq.as_slice();
+        let raw_valid = input_script(&[vec![]], unsigned_body);
+        let c = commitment(unsigned_body);
+        assert_eq!(
+            eval_raw(&raw_valid, c, LockTime::unlocked(), u32::MAX, &net),
+            Ok(())
+        );
         let mut flipped_c = c;
         flipped_c[0] ^= 0x01;
-        let len_prefixed_c =
-            commitment(&[&[checksig_body.len() as u8], checksig_body.as_slice()].concat());
+        let len = u8::try_from(unsigned_body.len()).expect("the body is shorter than 256 bytes");
+        let len_prefixed_c = commitment(&[&[len], unsigned_body].concat());
         let double_c = commitment(&c);
-        let sha256_c: [u8; 32] = Sha256::digest(&checksig_body).into();
+        let sha256_c: [u8; 32] = Sha256::digest(unsigned_body).into();
         for bad_c in [flipped_c, len_prefixed_c, double_c, sha256_c] {
             assert!(matches!(
                 eval_raw(&raw_valid, bad_c, LockTime::unlocked(), u32::MAX, &net),

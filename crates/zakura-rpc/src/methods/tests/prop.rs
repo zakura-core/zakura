@@ -253,12 +253,15 @@ proptest! {
             let mut transaction_bytes = transaction.zcash_serialize_to_vec()?;
             transaction_bytes.push(extra);
 
-            let send_task = rpc.send_raw_transaction(hex::encode(transaction_bytes), None);
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                rpc.send_raw_transaction(hex::encode(transaction_bytes), None),
+            )
+            .await?;
+            check_err_code(result, ErrorCode::ServerError(-22))?;
 
             mempool.expect_no_requests().await?;
             state.expect_no_requests().await?;
-
-            check_err_code(send_task.await, ErrorCode::ServerError(-22))?;
 
             // The queue task should continue without errors or panics
             prop_assert!(mempool_tx_queue.now_or_never().is_none());

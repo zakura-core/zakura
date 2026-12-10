@@ -1,6 +1,10 @@
 """Tests for nu8fork.py's rendering. The host commands are exercised on the fork host."""
 
 import json
+import shutil
+import tempfile
+import threading
+from contextlib import ExitStack
 import sys
 import tomllib
 import unittest
@@ -33,6 +37,46 @@ class GenerationTest(unittest.TestCase):
         self.assertEqual(nu8fork.network_magic(CONFIG, 258), [0x6E, 0x38, 1, 2])
         with self.assertRaises(nu8fork.ForkError):
             nu8fork.network_magic(CONFIG, 0x10000)
+
+
+class ResetTest(unittest.TestCase):
+    def test_miners_start_independently_from_the_frozen_copy(self):
+        with tempfile.TemporaryDirectory() as temp, ExitStack() as patches:
+            root = Path(temp)
+            tip = {"height": 10, "hash": "ab" * 32, "time": 0, "headers": 10}
+            hosts = [{"name": name, "host": name} for name in ("slow", "fast")]
+            config = {**CONFIG, "paths": {**CONFIG["paths"], "root": temp},
+                      "node": {**CONFIG["node"], "p2p": "0.0.0.0:18233", "host": "primary"},
+                      "fork": {**CONFIG["fork"], "proof_of_work": True}, "remote": hosts}
+            for path in ("zakura/state/v1/testnet", "zakura/non_finalized_state/testnet", "ztreamer"):
+                (root / "seed" / path).mkdir(parents=True)
+            target = nu8fork.generation_dir(config, 1)
+            primary_started, fast_started = threading.Event(), threading.Event()
+            def service(*args):
+                if args == ("start", f"{nu8fork.FORK_UNIT}.service"):
+                    (target / "zakura" / "mined").touch()
+                    primary_started.set()
+
+            def host_command(*args, **kwargs):
+                if args[0] == "rsync" and "seed-snapshot/" in args[-2]:
+                    self.assertTrue(primary_started.is_set())
+                    self.assertFalse((Path(args[-2]) / "mined").exists())
+                    if args[-1].startswith("root@slow:"):
+                        self.assertTrue(fast_started.wait(3))
+                if args[0] == "ssh" and "root@fast" in args and "enable --now" in args[-1]:
+                    fast_started.set()
+                return mock.Mock(returncode=0, stdout=json.dumps({"result": tip["hash"]}))
+
+            for name, replacement in {
+                "ETC": root, "clone": shutil.copytree, "run": host_command, "systemctl": service,
+                "check_seed": lambda *_: tip, "tip_of": lambda *a, **kw: tip,
+                "wait_for_rpc": mock.Mock(), "rpc": mock.Mock(return_value=tip["hash"]),
+                "write_manifest": mock.Mock(),
+            }.items():
+                patches.enter_context(mock.patch.object(nu8fork, name, replacement))
+            self.assertEqual(nu8fork.cmd_reset(config, None), 0)
+            self.assertTrue(fast_started.is_set())
+            self.assertFalse((target / "seed-snapshot").exists())
 
 
 class RenderTest(unittest.TestCase):

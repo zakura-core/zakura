@@ -11,6 +11,12 @@ independently.
 
 ## [Unreleased]
 
+## [1.9.3] - 2026-12-10
+
+### Fixed
+
+- Give the consensus, mempool, and RPC crates distinct versions so Cargo can install the node with the same NU8 Testnet rules as v1.9.2.
+
 ## [1.9.2] - 2026-12-10
 
 ### Added

@@ -1,6 +1,6 @@
 [package]
 name = "zakura-mempool"
-version = "0.2.0"
+version = "0.3.0"
 authors.workspace = true
 description = "Zakura's transaction pool: its storage, its rules and the pool core. Internal crate, published to support cargo install zakura"
 license.workspace = true

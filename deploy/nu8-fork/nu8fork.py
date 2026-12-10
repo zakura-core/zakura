@@ -28,6 +28,7 @@ import concurrent.futures
 import datetime
 import json
 import random
+import shlex
 import shutil
 import subprocess
 import sys
@@ -487,25 +488,42 @@ def check_seed(config: dict) -> dict:
 
 def push_remote(config: dict, record: dict, remote: dict) -> None:
     """Replace a remote's fork node with this generation: the binary, a copy of the
-    cloned state, the config and the unit, enabled but not started. Older generations
-    on the remote are removed, so it keeps one copy of the state. The firewall takes
-    SSH and P2P only.
+    frozen state, the config and the unit. Start mining after the transfer succeeds.
+    The remote keeps one generation and its firewall accepts only SSH and P2P.
     """
     login = f"root@{remote['host']}"
     ssh = ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", login]
     target = generation_dir(config, record["generation"])
     bin_dir = config["paths"]["bin"]
     p2p_port = config["node"]["p2p"].rpartition(":")[2]
-    run(*ssh, f"systemctl stop {FORK_UNIT}.service 2>/dev/null; "
+    run(*ssh, f"set -e; if systemctl is-active --quiet {FORK_UNIT}.service; then "
+        f"systemctl stop {FORK_UNIT}.service; fi; "
         f"rm -rf {target.parent}/gen-*; mkdir -p {target} {bin_dir} {ETC}; "
         f"ufw default deny incoming && ufw allow 22/tcp && ufw allow {p2p_port}/tcp "
         "&& ufw --force enable")
     rsync = ["rsync", "-a", "-e", "ssh -o BatchMode=yes"]
     run(*rsync, f"{bin_dir}/zakurad-nu8", f"{login}:{bin_dir}/zakurad-nu8")
-    run(*rsync, f"{target}/zakura/", f"{login}:{target}/zakura/", timeout=4 * 3600)
+    run(*rsync, f"{target}/seed-snapshot/", f"{login}:{target}/zakura/", timeout=4 * 3600)
     run(*ssh, f"cat > {ETC}/fork-node.toml", input=render_fork_config(config, record, remote))
     run(*ssh, f"cat > {SYSTEMD}/{FORK_UNIT}.service", input=fork_node_unit(config))
-    run(*ssh, f"systemctl daemon-reload && systemctl enable {FORK_UNIT}.service")
+    run(*ssh, f"systemctl daemon-reload && systemctl enable --now {FORK_UNIT}.service")
+    request = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "getblockhash",
+                          "params": [record["seed"]["height"]]})
+    deadline = time.monotonic() + 600
+    while time.monotonic() < deadline:
+        result = run(*ssh, f"curl -fsS --max-time 10 -H content-type:application/json "
+                     f"--data {shlex.quote(request)} http://{config['node']['rpc']}",
+                     check=False, timeout=30)
+        if result.returncode == 0:
+            block_hash = json.loads(result.stdout).get("result")
+            if block_hash == record["seed"]["hash"]:
+                print(f"[reset] {remote['name']} is mining from the verified seed", flush=True)
+                return
+            if block_hash is not None:
+                run(*ssh, f"systemctl disable --now {FORK_UNIT}.service")
+                raise ForkError(f"{remote['name']} opened with a different seed hash")
+        time.sleep(3)
+    raise ForkError(f"{remote['name']} did not confirm the seed hash within 10 minutes")
 
 
 def cmd_reset(config: dict, args) -> int:
@@ -520,6 +538,8 @@ def cmd_reset(config: dict, args) -> int:
     if target.exists():
         raise ForkError(f"{target} already exists; remove it or fix current.json")
 
+    primary_state = target / "zakura"
+    snapshot = target / "seed-snapshot" if hosts else primary_state
     tip = check_seed(config)
     print(f"[reset] generation {generation}: {name}, magic "
           f"{''.join(f'{byte:02x}' for byte in magic)}, seed tip {tip['height']}")
@@ -543,9 +563,9 @@ def cmd_reset(config: dict, args) -> int:
             raise ForkError(f"no Testnet state under {seed_cache}/state")
         state = states[-1]
         state_dir = name.lower()
-        clone(state, target / "zakura" / "state" / state.parent.name / state_dir)
+        clone(state, snapshot / "state" / state.parent.name / state_dir)
         clone(seed_cache / "non_finalized_state" / "testnet",
-              target / "zakura" / "non_finalized_state" / state_dir)
+              snapshot / "non_finalized_state" / state_dir)
         clone(root / "seed" / "ztreamer", target / "ztreamer")
     finally:
         systemctl("start", f"{SEED_UNIT}.service", f"{SEED_ZTREAMER_UNIT}.service")
@@ -564,12 +584,8 @@ def cmd_reset(config: dict, args) -> int:
     current.symlink_to(target.name)
     current_record_path(config).write_text(json.dumps(record, indent=2) + "\n")
 
-    # The remotes copy the clone before this host's node opens it, so every node
-    # starts from the same fork point. They start once this node has opened it, so
-    # their blocks cannot reach it before the check below.
-    with concurrent.futures.ThreadPoolExecutor() as pool:
-        for future in [pool.submit(push_remote, config, record, remote) for remote in hosts]:
-            future.result()
+    if hosts:
+        clone(snapshot, primary_state)
     systemctl("start", f"{FORK_UNIT}.service")
     cookie = admin_cookie(config, record)
     wait_for_rpc(config["node"]["admin_rpc"], cookie=cookie)
@@ -577,9 +593,7 @@ def cmd_reset(config: dict, args) -> int:
     # point is the tip of the clone, which must still be below NU8.
     opened = tip_of(config["node"]["admin_rpc"], cookie=cookie)
     if proof_of_work(config):
-        # The internal miner starts with the node. After the remote copies the seed tip
-        # is old enough that it mines minimum-difficulty blocks at once, often past NU8,
-        # so the clone is checked by the sampled tip's hash instead.
+        # The internal miner can advance during startup, so verify the seed ancestor.
         if (opened["height"] < tip["height"]
                 or rpc(config["node"]["admin_rpc"], "getblockhash", [tip["height"]],
                        cookie=cookie) != tip["hash"]):
@@ -592,14 +606,20 @@ def cmd_reset(config: dict, args) -> int:
     record["seed"] = {key: opened[key] for key in ("height", "hash", "time")}
     current_record_path(config).write_text(json.dumps(record, indent=2) + "\n")
     if proof_of_work(config):
-        for remote in hosts:
-            run("ssh", "-o", "BatchMode=yes", f"root@{remote['host']}",
-                f"systemctl start {FORK_UNIT}.service")
         # The internal miners take it from here. Until difficulty settles, the first
         # blocks come at Testnet's 450-second minimum-difficulty gap.
         systemctl("enable", "--now", f"{FORK_UNIT}.service", f"{FORK_ZTREAMER_UNIT}.service",
                   f"{FAUCET_UNIT}.service")
         write_manifest(config, record)
+        print(f"[reset] primary is up at {name}; starting remote transfers", flush=True)
+        # Each worker starts its node from the frozen copy as soon as its transfer
+        # completes. A failed transfer leaves the snapshot available for recovery.
+        with concurrent.futures.ThreadPoolExecutor() as pool:
+            futures = [pool.submit(push_remote, config, record, remote) for remote in hosts]
+            for future in concurrent.futures.as_completed(futures):
+                future.result()
+        if hosts:
+            shutil.rmtree(snapshot)
         print(f"[reset] {name} is up on {1 + len(hosts)} mining nodes: "
               f"NU8 at {record['nu8_height']}")
         return 0

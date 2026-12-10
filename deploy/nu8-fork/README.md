@@ -139,9 +139,10 @@ With `proof_of_work = true` the fork keeps proof of work, takes P2P peers on
 `[[remote]]` host. There is no miner timer. Build `zakurad-nu8` with
 `--features internal-miner`, and authorize this host's root SSH key on each remote.
 
-A remote runs only the fork node, with its RPC on loopback. A reset copies the new
-generation's state, the binary, the config and the unit to every remote over SSH
-before any node opens the state, so all of them start from the same fork point. A
+A remote runs only the fork node, with its RPC on loopback. The primary starts mining from a writable clone and verifies the seed hash. Each
+remote copies the same frozen snapshot over SSH in parallel and starts mining
+when its own transfer and installation finish. A failed transfer leaves the
+snapshot in the generation directory and the other miners running. A
 remote keeps one generation. Each node tags its coinbase with its own name, so no
 two search the same work.
 

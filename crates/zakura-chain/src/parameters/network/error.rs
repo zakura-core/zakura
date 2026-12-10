@@ -93,23 +93,6 @@ pub enum ParametersBuilderError {
         scheduled_issuance: u128,
     },
 
-    #[error(
-        "post-quantum outputs activate at {pq_activation_height:?}, before NU8 \
-         ({nu8_activation_height:?}): only a v7 transaction can create or spend one"
-    )]
-    #[non_exhaustive]
-    PqBeforeV7 {
-        pq_activation_height: Height,
-        nu8_activation_height: Option<Height>,
-    },
-
-    #[error(
-        "post-quantum outputs need v7 transactions, which need an NU8 consensus branch \
-         ID; build zakurad with the `nu8-private` feature for a private network"
-    )]
-    #[non_exhaustive]
-    PqWithoutNu8BranchId,
-
     #[error("checkpoints file format must be valid")]
     #[non_exhaustive]
     InvalidCheckpointsFormat,
@@ -149,6 +132,9 @@ pub enum ParametersBuilderError {
         receiver: FundingStreamReceiver,
         address: String,
     },
+
+    #[error("configure explicit funding stream height ranges when the NU8 redirect would replace an existing FDLDF recipient or restart another recipient’s address list")]
+    AmbiguousFdldfSplit,
 
     #[error(
         "configured funding stream ranges must not overlap: stream {first_index} {first_range:?} \

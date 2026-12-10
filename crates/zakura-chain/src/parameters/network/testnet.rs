@@ -110,6 +110,11 @@ impl ConfiguredFundingStreamRecipient {
                 numerator: 0,
                 addresses: None,
             },
+            Fdldf => Self {
+                receiver,
+                numerator: 8,
+                addresses: None,
+            },
         }
     }
 
@@ -342,8 +347,8 @@ fn check_funding_stream_address_period(funding_streams: &FundingStreams, network
     );
 
     for (&receiver, recipient) in funding_streams.recipients() {
-        if receiver == FundingStreamReceiver::Deferred {
-            // The `Deferred` receiver doesn't need any addresses.
+        if receiver.is_lockbox() {
+            // Lockbox receivers don't need any addresses.
             continue;
         }
 
@@ -400,8 +405,8 @@ fn check_funding_stream_address_types(
     funding_streams: &FundingStreams,
 ) -> Result<(), ParametersBuilderError> {
     for (&receiver, recipient) in funding_streams.recipients() {
-        if receiver == FundingStreamReceiver::Deferred {
-            // The `Deferred` receiver has no addresses, and pays no outputs.
+        if receiver.is_lockbox() {
+            // Lockbox receivers have no addresses, and pay no outputs.
             continue;
         }
 
@@ -1253,7 +1258,6 @@ impl ParametersBuilder {
         } = self;
         let mut parameters = Parameters {
             network_name,
-            pq_activation_height: None,
             network_magic,
             genesis_hash,
             activation_heights,
@@ -1276,9 +1280,12 @@ impl ParametersBuilder {
         };
 
         // ZIP 218 moves the third halving, and ZIP 214 Revision 3 moves the end of the
-        // Revision 2 streams there. Explicitly configured height ranges stay as configured.
-        let nu7_activation = NetworkUpgrade::Nu7
-            .activation_height(&Network::new_configured_testnet(parameters.clone()));
+        // Revision 2 streams there. At NU8, ZIP 1018 moves the Major Grants share to its
+        // lockbox. Explicitly configured height ranges stay as configured.
+        let configured = Network::new_configured_testnet(parameters.clone());
+        let nu7_activation = NetworkUpgrade::Nu7.activation_height(&configured);
+        let nu8_activation = NetworkUpgrade::Nu8.activation_height(&configured);
+        let mut fdldf_streams = None;
         if let Some(funding_streams) = parameters
             .funding_streams
             .get_mut(REVISION_2_FUNDING_STREAMS_INDEX)
@@ -1288,10 +1295,15 @@ impl ParametersBuilder {
                     .is_some_and(|is_range_inherited| *is_range_inherited)
             })
         {
-            *funding_streams = funding_streams
+            let revision_2;
+            (revision_2, fdldf_streams) = funding_streams
                 .clone()
-                .with_nu7_adjusted_end_height(nu7_activation);
+                .with_nu7_adjusted_end_height(nu7_activation)
+                .with_fdldf_split(nu8_activation);
+            *funding_streams = revision_2;
         }
+        // Appending keeps the configured streams at their indexes.
+        parameters.funding_streams.extend(fdldf_streams);
 
         parameters
     }
@@ -1301,10 +1313,36 @@ impl ParametersBuilder {
         Network::new_configured_testnet(self.clone().finish())
     }
 
+    /// Reject ambiguous custom recipients before checking address counts in the split ranges.
+    fn check_fdldf_split(&self, network: &Network) -> Result<(), ParametersBuilderError> {
+        use FundingStreamReceiver::{Fdldf, MajorGrants};
+
+        let index = REVISION_2_FUNDING_STREAMS_INDEX;
+        let Some(original) = self.funding_streams.get(index) else {
+            return Ok(());
+        };
+        let streams = network.all_funding_streams();
+        let split = streams.len() > self.funding_streams.len();
+        let replaced = original.recipient(MajorGrants).is_some()
+            && streams[index].recipient(MajorGrants).is_none();
+
+        if (split || replaced) && original.recipient(Fdldf).is_some()
+            || split
+                && original
+                    .recipients()
+                    .keys()
+                    .any(|r| !r.is_lockbox() && *r != MajorGrants)
+        {
+            return Err(ParametersBuilderError::AmbiguousFdldfSplit);
+        }
+        Ok(())
+    }
+
     /// Checks that funding stream ranges do not overlap, validates each stream, and converts the
     /// builder to a configured [`Network::Testnet`].
     pub fn to_network(self) -> Result<Network, ParametersBuilderError> {
         let network = self.to_network_unchecked();
+        self.check_fdldf_split(&network)?;
         if NetworkUpgrade::Nu7.activation_height(&network).is_some() {
             super::subsidy::block_subsidy_fraction_numerator(&network)
                 .map_err(|_| ParametersBuilderError::InvalidReissuanceFraction)?;
@@ -1397,14 +1435,6 @@ fn check_checkpoint_coverage(network: &Network) -> Result<(), ParametersBuilderE
 /// A struct of parameters for configuring Regtest in Zebra.
 #[derive(Debug, Default, Clone)]
 pub struct RegtestParameters {
-    /// Height at which this chain starts applying the post-quantum transparent output
-    /// rules. Off by default, and only a Regtest chain can set it: the format is not
-    /// deployed on any public network, so a height here is a local test decision rather
-    /// than a network upgrade. It must be at or after NU8, since only a v7 transaction
-    /// can create or spend a post-quantum output, and so needs a build that has an NU8
-    /// consensus branch ID. The node reads it from
-    /// `network.params.pq_activation_height` in its configuration file.
-    pub pq_activation_height: Option<Height>,
     /// The configured network upgrade activation heights to use on Regtest
     pub activation_heights: ConfiguredActivationHeights,
     /// Configured funding streams
@@ -1439,9 +1469,6 @@ impl From<ConfiguredActivationHeights> for RegtestParameters {
 /// Network consensus parameters for test networks such as Regtest and the default Testnet.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Parameters {
-    /// Height from which the v7 post-quantum (PQ) transparent bundle is active, set only
-    /// through the Regtest constructor. See [`RegtestParameters::pq_activation_height`].
-    pq_activation_height: Option<Height>,
     /// The name of this network to be used by the `Display` trait impl.
     network_name: String,
     /// The network magic, acts as an identifier for the network.
@@ -1543,7 +1570,6 @@ impl Parameters {
     /// checkpoint before Canopy activation, or if another parameter is invalid.
     pub fn new_regtest(
         RegtestParameters {
-            pq_activation_height,
             activation_heights,
             funding_streams,
             lockbox_disbursements,
@@ -1591,6 +1617,8 @@ impl Parameters {
             parameters = parameters.with_initial_nsm_value_balance(balance);
         }
 
+        parameters.check_fdldf_split(&parameters.to_network_unchecked())?;
+
         // Regtest does not run the `to_network()` checks, so run them here: block validation
         // panics on a funding stream or lockbox disbursement address that is not P2SH.
         for funding_stream in &parameters.funding_streams {
@@ -1601,24 +1629,10 @@ impl Parameters {
         let parameters = Self {
             network_name: "Regtest".to_string(),
             network_magic: magics::REGTEST,
-            pq_activation_height,
             ..parameters.finish()
         };
         check_derived_nsm_seed_schedule(&Network::new_configured_testnet(parameters.clone()))?;
         check_checkpoint_coverage(&Network::new_configured_testnet(parameters.clone()))?;
-        if let Some(pq_activation_height) = pq_activation_height {
-            if !crate::parameters::network_upgrade::NU8_HAS_BRANCH_ID {
-                return Err(ParametersBuilderError::PqWithoutNu8BranchId);
-            }
-            let nu8_activation_height = NetworkUpgrade::Nu8
-                .activation_height(&Network::new_configured_testnet(parameters.clone()));
-            if nu8_activation_height.is_none_or(|nu8| pq_activation_height < nu8) {
-                return Err(ParametersBuilderError::PqBeforeV7 {
-                    pq_activation_height,
-                    nu8_activation_height,
-                });
-            }
-        }
         Ok(parameters)
     }
 
@@ -1637,8 +1651,6 @@ impl Parameters {
             network_name,
             // Already checked network magic above
             network_magic: _,
-            // A local activation height is a validation rule, not part of Regtest's identity.
-            pq_activation_height: _,
             genesis_hash,
             // Activation heights are configurable on Regtest
             activation_heights: _,
@@ -1803,29 +1815,6 @@ impl Parameters {
 }
 
 impl Network {
-    /// The height at which this chain starts applying the post-quantum transparent output
-    /// rules, if it ever does.
-    ///
-    /// Only a Regtest chain can answer with a height: the public networks and ordinary
-    /// configured Testnets return `None`, because the format is not deployed on any of
-    /// them. Activating it on a public network will be a network upgrade with its own
-    /// height, not this setting.
-    pub fn pq_activation_height(&self) -> Option<Height> {
-        match self {
-            Self::Testnet(parameters) if parameters.is_regtest() => parameters.pq_activation_height,
-            _ => None,
-        }
-    }
-
-    /// Returns whether `height` is the first height at which the v7 post-quantum (PQ)
-    /// transparent bundle is active.
-    ///
-    /// Returns `false` at every height on a network without a PQ activation height. A caller
-    /// that resets state at rule changes, such as the mempool, can use this height as one.
-    pub fn is_pq_activation_height(&self, height: Height) -> bool {
-        self.pq_activation_height() == Some(height)
-    }
-
     /// Returns the parameters of this network if it is a Testnet.
     pub fn parameters(&self) -> Option<Arc<Parameters>> {
         if let Self::Testnet(parameters) = self {

@@ -10,10 +10,7 @@ use crate::{
 
 /// An unspent `transparent::Output`, with accompanying metadata.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(
-    any(test, feature = "proptest-impl"),
-    derive(proptest_derive::Arbitrary, serde::Serialize)
-)]
+#[cfg_attr(any(test, feature = "proptest-impl"), derive(serde::Serialize))]
 pub struct Utxo {
     /// The output itself.
     pub output: transparent::Output,
@@ -35,7 +32,6 @@ pub struct Utxo {
     /// The lock is boxed so that legacy coins, the common case, keep `Utxo` small.
     #[cfg_attr(
         any(test, feature = "proptest-impl"),
-        proptest(value = "None"),
         serde(skip_serializing_if = "Option::is_none")
     )]
     pub pq_lock: Option<Box<transparent::PqLock>>,
@@ -49,6 +45,34 @@ const _: () = assert!(std::mem::size_of::<Utxo>() == 48);
 /// code that only reads legacy coins: a lone `OP_RETURN`, which fails every legacy
 /// script check and has no address.
 pub const PQ_COIN_LEGACY_SCRIPT: [u8; 1] = [0x6a];
+
+/// An output that a transaction creates, with its kind: a legacy output, or a
+/// post-quantum (PQ) output.
+///
+/// The mempool keeps the outputs of unmined transactions in this form, so that an input
+/// that spends one is checked against the kind of coin it spends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CreatedOutput {
+    /// A legacy transparent output.
+    Legacy(transparent::Output),
+    /// A PQ output.
+    Pq(transparent::PqOutput),
+}
+
+impl CreatedOutput {
+    /// Returns the coin this output becomes at `height`.
+    pub fn into_utxo(self, height: block::Height, from_coinbase: bool) -> Utxo {
+        match self {
+            CreatedOutput::Legacy(output) => Utxo::new(output, height, from_coinbase),
+            CreatedOutput::Pq(output) => Utxo::new_pq(output, height, from_coinbase),
+        }
+    }
+
+    /// Returns `true` if this is a PQ output.
+    pub fn is_pq(&self) -> bool {
+        matches!(self, CreatedOutput::Pq(_))
+    }
+}
 
 /// A [`Utxo`], and the index of its transaction within its block.
 ///
@@ -302,15 +326,45 @@ pub fn created_utxo(
     height: block::Height,
     tx_index_in_block: usize,
 ) -> Option<OrderedUtxo> {
+    Some(OrderedUtxo {
+        utxo: created_output(transaction, index)?.into_utxo(height, tx_index_in_block == 0),
+        tx_index_in_block,
+    })
+}
+
+/// Returns the output that `transaction` creates at output index `index`, with its kind:
+/// a legacy output, or past the legacy outputs, a PQ output. Returns `None` if the
+/// transaction has no such output.
+pub fn created_output(transaction: &Transaction, index: u32) -> Option<CreatedOutput> {
     let index = usize::try_from(index).ok()?;
     let tx_out_count = transaction.outputs().len();
     match transaction.outputs().get(index) {
-        Some(output) => Some(OrderedUtxo::new(output.clone(), height, tx_index_in_block)),
+        Some(output) => Some(CreatedOutput::Legacy(output.clone())),
         None => transaction
             .pq_outputs()
             .get(index - tx_out_count)
-            .map(|output| OrderedUtxo::new_pq(*output, height, tx_index_in_block)),
+            .map(|output| CreatedOutput::Pq(*output)),
     }
+}
+
+/// Returns every output that `transaction` creates, with its output index: the legacy
+/// outputs, then the PQ outputs, which follow them at `outputs().len() + j`.
+pub fn created_outputs(
+    transaction: &Transaction,
+) -> impl Iterator<Item = (usize, CreatedOutput)> + '_ {
+    transaction
+        .outputs()
+        .iter()
+        .cloned()
+        .map(CreatedOutput::Legacy)
+        .chain(
+            transaction
+                .pq_outputs()
+                .iter()
+                .copied()
+                .map(CreatedOutput::Pq),
+        )
+        .enumerate()
 }
 
 /// Compute an index of newly created [`OrderedUtxo`]s, given a transaction,

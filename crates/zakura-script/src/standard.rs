@@ -30,18 +30,9 @@ pub const MAX_STANDARD_TX_SIGOPS: u32 = 4000;
 /// <https://github.com/zcash/zcash/blob/v6.11.0/src/policy/policy.cpp#L92-L99>
 pub const MAX_STANDARD_SCRIPTSIG_SIZE: usize = 1650;
 
-/// The largest standard input script of a post-quantum (PQ) input: one PQ signature push
-/// for each of the [`MAX_P2SH_SIGOPS`] checks a standard PQ input may run, and one push of
-/// the largest committed script, each with its three-byte push opcode and length.
-///
-/// A smaller bound would refuse threshold spends, such as a 2-of-3, that the check limit
-/// accepts. zcashd sizes its legacy `MAX_STANDARD_SCRIPTSIG_SIZE` the same way, to fit a
-/// 15-of-15 multisig.
-pub const MAX_STANDARD_PQ_SCRIPTSIG_SIZE: usize =
-    // `MAX_P2SH_SIGOPS` is 15, which fits in `usize` on every target.
-    MAX_P2SH_SIGOPS as usize
-        * (zcash_script::pq::MAX_ARGUMENT_BYTES + 3)
-        + (zcash_script::pq::MAX_BODY_BYTES + 3);
+/// The relay limit rounds twenty signature pushes plus the largest pushed body up
+/// to the next KiB, leaving 609 bytes for other arguments, including empty signature slots.
+pub const MAX_STANDARD_PQ_SCRIPTSIG_SIZE: usize = 163 * 1024;
 
 /// Classify a script using the `zcash_script` solver.
 ///
@@ -200,23 +191,32 @@ pub fn are_inputs_standard(tx: &Transaction, spent_outputs: &[transparent::Outpu
 /// standard, given the PQ coins they spend in PQ input order.
 ///
 /// A PQ input is standard when its script is at most [`MAX_STANDARD_PQ_SCRIPTSIG_SIZE`]
-/// bytes, reveals the script its coin commits to, and that script runs at most
-/// [`MAX_P2SH_SIGOPS`] signature checks, the bound a legacy P2SH redeem script has.
+/// bytes. The interpreter already limits execution to [`zcash_script::pq::MAX_INPUT_CHECKS`]
+/// signature checks per input, so relay needs no stricter check limit.
+///
+/// # Errors
+///
+/// Returns [`Error::Pq`](crate::Error::Pq) if an input does not reveal the script its coin
+/// commits to as a well-formed push-only script. Consensus rejects that input, so it is
+/// invalid rather than non-standard.
 pub fn are_pq_inputs_standard(
     tx: &Transaction,
     spent_pq_outputs: &[transparent::PqOutput],
-) -> bool {
+) -> Result<bool, crate::Error> {
     let inputs = tx.pq_inputs();
     if inputs.len() != spent_pq_outputs.len() {
-        return false;
+        return Ok(false);
     }
-    inputs.iter().zip(spent_pq_outputs).all(|(input, output)| {
-        input.unlock_script.as_raw_bytes().len() <= MAX_STANDARD_PQ_SCRIPTSIG_SIZE
-            && zcash_transparent::pq::output::PqOutput::new(
-                output.lock.parameters.into(),
-                output.lock.commitment,
-            )
-            .authenticate_spend(input.unlock_script.as_raw_bytes())
-            .is_ok_and(|spend| spend.sig_op_count() <= MAX_P2SH_SIGOPS)
-    })
+    let mut standard = true;
+    for (input, output) in inputs.iter().zip(spent_pq_outputs) {
+        let script = input.unlock_script.as_raw_bytes();
+        zcash_transparent::pq::output::PqOutput::new(
+            output.lock.parameters.into(),
+            output.lock.commitment,
+        )
+        .authenticate_spend(script)
+        .map_err(|error| crate::Error::Pq(error.to_string()))?;
+        standard &= script.len() <= MAX_STANDARD_PQ_SCRIPTSIG_SIZE;
+    }
+    Ok(standard)
 }

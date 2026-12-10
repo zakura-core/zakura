@@ -1669,14 +1669,18 @@ impl DiskDb {
             let old_path = loop {
                 let candidate = config.db_path(db_kind, old_major_db_ver, network);
                 if fs::exists(&candidate).ok()? {
-                    // Regtest format 33 can contain PQ transfers without PQ index rows.
-                    // The node leaves that database in place and starts a new Regtest
-                    // chain at genesis, even if PQ is now disabled.
-                    if network.is_regtest() && old_major_db_ver == 33 && major_db_ver >= 34 {
+                    // On Regtest and configured Testnets, which can set their own NU8
+                    // height, format 33 can contain PQ transfers without PQ index rows.
+                    // The node leaves that database in place and starts a new chain at
+                    // genesis, even if PQ is now disabled. Mainnet and the default Testnet
+                    // had no NU8 height while format 33 was written.
+                    let may_hold_pq_coins =
+                        *network != Network::Mainnet && !network.is_default_testnet();
+                    if may_hold_pq_coins && old_major_db_ver == 33 && major_db_ver >= 34 {
                         warn!(
-                            "not reusing the format 33 Regtest {db_kind} database at \
+                            "not reusing the format 33 {network} {db_kind} database at \
                              {candidate:?}: format 33 lacks post-quantum index rows, so the \
-                             Regtest chain restarts at genesis"
+                             chain restarts at genesis"
                         );
                         return None;
                     }

@@ -25,7 +25,7 @@ use zakura_chain::{
     },
     serialization::ZcashDeserializeInto,
     transaction::{
-        v7::{BundleKind, CoinbaseBundle, RuleCheckError, ShieldedBundle, V7Fields, ValueDeltas},
+        v7::{BundleKind, CoinbaseBundle, ShieldedBundle, V7Fields, ValueDeltas},
         LockTime, SigHash, SigHasher, Transaction,
     },
     transparent,
@@ -155,7 +155,7 @@ fn zip248_check(
     network_upgrade: NetworkUpgrade,
     spent_outputs: &[transparent::Output],
 ) -> Result<(), TransactionError> {
-    zip248::check_bundles_and_deltas(tx, network_upgrade, false)?;
+    zip248::check_bundles_and_deltas(tx, network_upgrade)?;
     zip248::check_spent_outputs(tx, spent_outputs, &[])
 }
 
@@ -184,21 +184,14 @@ fn coinbase_balancing_its_subsidy_passes() {
     assert_eq!(check_at_nu8(&tx, &[]), Ok(()));
 }
 
-/// NU8 activates every bundle except ZIP 233's NSM bundle, and no bundle before
+/// NU8 activates every bundle, ZIP 233's NSM bundle included, and no bundle before
 /// NU8.
 #[test]
 fn bundles_must_be_active() {
     let _init_guard = zakura_test::init();
-    assert_eq!(zip248::activation(BundleKind::Nsm), None);
-
-    let (with_nsm, spent) = transfer(ValueDeltas {
-        nsm: amount(-1),
-        fee: amount(-9_998),
-        ..balanced_transfer_deltas()
-    });
     assert_eq!(
-        check_at_nu8(&with_nsm, &spent),
-        Err(TransactionError::V7BundleNotActive(BundleKind::Nsm))
+        zip248::activation(BundleKind::Nsm),
+        Some(NetworkUpgrade::Nu8)
     );
 
     let (tx, spent) = transfer(balanced_transfer_deltas());
@@ -264,31 +257,27 @@ fn fee_sign_depends_on_the_transaction_kind() {
     );
 }
 
-/// NU8 does not activate ZIP 233's NSM bundle, so an NSM delta of either sign is
-/// rejected as inactive. That check runs before the transaction is converted for the
-/// `zcash_primitives` rule check, which cannot represent an NSM delta.
+/// A ZIP 233 removal is a negative NSM delta. A positive one would mint value, so it is
+/// rejected.
 #[test]
-fn nsm_delta_is_rejected_before_the_rule_check() {
+fn nsm_delta_must_not_add_value() {
     let _init_guard = zakura_test::init();
-    for nsm in [-1, 1] {
-        let (tx, _) = transfer(ValueDeltas {
-            nsm: amount(nsm),
-            fee: amount(-9_999 - nsm),
-            ..balanced_transfer_deltas()
-        });
-        assert_eq!(
-            zip248::check_bundles_and_deltas(&tx, NetworkUpgrade::Nu8, false),
-            Err(TransactionError::V7BundleNotActive(BundleKind::Nsm)),
-            "{nsm}"
-        );
-        assert!(
-            matches!(
-                tx.check_v7_transaction_rules(NetworkUpgrade::Nu8),
-                Err(RuleCheckError::Unrepresentable(_))
-            ),
-            "{nsm}"
-        );
-    }
+    let (removal, spent) = transfer(ValueDeltas {
+        nsm: amount(-1),
+        fee: amount(-9_998),
+        ..balanced_transfer_deltas()
+    });
+    assert_eq!(check_at_nu8(&removal, &spent), Ok(()));
+
+    let (mint, spent) = transfer(ValueDeltas {
+        nsm: amount(1),
+        fee: amount(-10_000),
+        ..balanced_transfer_deltas()
+    });
+    assert_eq!(
+        check_at_nu8(&mint, &spent),
+        Err(TransactionError::V7NsmAddsValue)
+    );
 }
 
 /// A coinbase transaction's delta is its bundle's subsidy less its lockbox deposit and
@@ -404,7 +393,7 @@ fn rules_checked_twice_keep_their_errors() {
 
     let (null_prevout, _) = spends_the_null_prevout();
     assert_eq!(
-        zip248::check_bundles_and_deltas(&null_prevout, NetworkUpgrade::Nu8, false),
+        zip248::check_bundles_and_deltas(&null_prevout, NetworkUpgrade::Nu8),
         Err(TransactionError::NonCoinbaseHasNullPrevout)
     );
 
@@ -418,7 +407,7 @@ fn rules_checked_twice_keep_their_errors() {
     };
     ironwood.flags = zakura_chain::orchard::Flags::empty();
     assert_eq!(
-        zip248::check_bundles_and_deltas(&no_flags, NetworkUpgrade::Nu8, false),
+        zip248::check_bundles_and_deltas(&no_flags, NetworkUpgrade::Nu8),
         Err(TransactionError::NotEnoughFlags)
     );
 
@@ -449,7 +438,7 @@ fn rules_checked_twice_keep_their_errors() {
         .expect("the fixture has an Orchard bundle")
         .flags = zakura_chain::orchard::Flags::ENABLE_OUTPUTS;
     assert_eq!(
-        zip248::check_bundles_and_deltas(&orchard_coinbase, NetworkUpgrade::Nu8, false),
+        zip248::check_bundles_and_deltas(&orchard_coinbase, NetworkUpgrade::Nu8),
         Err(TransactionError::CoinbaseHasOrchardShieldedData)
     );
 }
@@ -477,7 +466,7 @@ fn ironwood_rk_that_is_not_a_point_is_invalid() {
         .action
         .rk = [0xff; 32].into();
 
-    let error = zip248::check_bundles_and_deltas(&tx, NetworkUpgrade::Nu8, false)
+    let error = zip248::check_bundles_and_deltas(&tx, NetworkUpgrade::Nu8)
         .expect_err("zcash_primitives rejects the rk");
     assert!(
         matches!(error, TransactionError::V7RuleViolated(_)),
@@ -1088,8 +1077,13 @@ fn orchard_style_bundles_verify_only_against_their_per_signature_digests() {
         (ShieldedBundle::Ironwood, &SHIELDING_TO_IRONWOOD),
     ] {
         let Signed { tx, spent_outputs } = &**fixture;
-        let sighasher = SigHasher::new(tx, NetworkUpgrade::Nu8, Arc::new(spent_outputs.clone()))
-            .expect("the transaction converts");
+        let sighasher = SigHasher::new(
+            tx,
+            NetworkUpgrade::Nu8,
+            Arc::new(spent_outputs.clone()),
+            &[],
+        )
+        .expect("the transaction converts");
         let bundle = match pool {
             ShieldedBundle::Orchard => sighasher.orchard_bundle(),
             _ => sighasher.ironwood_bundle(),
@@ -1127,8 +1121,13 @@ fn sapling_signatures_verify_only_against_their_per_signature_digests() {
     use sapling_crypto::value::CommitmentSum;
 
     let _init_guard = zakura_test::init();
-    let sighasher = SigHasher::new(&SAPLING_SPENDING, NetworkUpgrade::Nu8, Arc::new(Vec::new()))
-        .expect("the transaction converts");
+    let sighasher = SigHasher::new(
+        &SAPLING_SPENDING,
+        NetworkUpgrade::Nu8,
+        Arc::new(Vec::new()),
+        &[],
+    )
+    .expect("the transaction converts");
     let bundle = sighasher
         .sapling_bundle()
         .expect("the transaction has a Sapling bundle");

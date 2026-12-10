@@ -97,10 +97,12 @@ pub struct VerifiedSet {
     /// spend or create outputs of other transactions in the mempool.
     transaction_dependencies: TransactionDependencies,
 
-    /// The [`transparent::Output`]s created by verified transactions in the mempool.
+    /// The outputs, legacy and post-quantum (PQ), created by verified transactions in the
+    /// mempool, at their shared output indexes.
     ///
-    /// These outputs may be spent by other transactions in the mempool.
-    created_outputs: HashMap<transparent::OutPoint, transparent::Output>,
+    /// These outputs may be spent by other transactions in the mempool, each by an input
+    /// of its own kind.
+    created_outputs: HashMap<transparent::OutPoint, transparent::CreatedOutput>,
 
     /// The total size of the transactions in the mempool if they were
     /// serialized.
@@ -155,9 +157,12 @@ impl VerifiedSet {
         &self.transaction_dependencies
     }
 
-    /// Returns a [`transparent::Output`] created by a mempool transaction for the provided
-    /// [`transparent::OutPoint`] if one exists, or None otherwise.
-    pub fn created_output(&self, outpoint: &transparent::OutPoint) -> Option<transparent::Output> {
+    /// Returns the output, legacy or post-quantum (PQ), created by a mempool transaction
+    /// for the provided [`transparent::OutPoint`] if one exists, or None otherwise.
+    pub fn created_output(
+        &self,
+        outpoint: &transparent::OutPoint,
+    ) -> Option<transparent::CreatedOutput> {
         self.created_outputs.get(outpoint).cloned()
     }
 
@@ -279,7 +284,7 @@ impl VerifiedSet {
         if let Some(expiry_height) = tx.expiry_height() {
             self.expiry_order.insert((expiry_height, tx_id));
         }
-        for (index, output) in tx.outputs().iter().cloned().enumerate() {
+        for (index, output) in transparent::created_outputs(tx) {
             let outpoint = transparent::OutPoint::from_usize(tx_id, index);
             self.created_outputs.insert(outpoint, output.clone());
             pending_outputs.respond(&outpoint, output)
@@ -891,7 +896,7 @@ impl VerifiedSet {
     fn remove_outputs(&mut self, unmined_tx: &UnminedTx) {
         let tx = unmined_tx.transaction();
 
-        for index in 0..tx.outputs().len() {
+        for index in 0..tx.outputs().len() + tx.pq_outputs().len() {
             self.created_outputs
                 .remove(&transparent::OutPoint::from_usize(
                     unmined_tx.id().mined_id(),

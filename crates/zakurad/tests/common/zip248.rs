@@ -56,6 +56,7 @@ use super::{
     regtest::MiningRpcMethods,
 };
 
+pub(crate) mod threshold;
 mod wallet;
 
 use wallet::{
@@ -94,7 +95,7 @@ const TEST_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// - One block mixes a v6 and two v7 transactions with its v7 coinbase, whose fee bundle
 ///   collects their fees.
 /// - The mempool rejects v7 transactions with a wrong transparent delta, unbalanced
-///   deltas, an NSM delta, or a `CHECKSIG` or `CHECKMULTISIG` signature without
+///   deltas, a positive NSM delta, or a `CHECKSIG` or `CHECKMULTISIG` signature without
 ///   `SIGHASH_ALL`, including one whose failure a script would otherwise negate.
 /// - `sendrawtransaction` fails to decode a v7 encoding with a pre-NU8 branch ID, so
 ///   it never reaches the mempool.
@@ -829,6 +830,17 @@ impl V7Chain {
                 "value pool deltas of a v7 transaction MUST sum to zero",
             ),
             (
+                "a positive NSM delta",
+                ValueDeltas {
+                    transparent: amount(fee),
+                    fee: amount(-fee - 1),
+                    nsm: amount(1),
+                    ..ValueDeltas::default()
+                },
+                SIGHASH_ALL,
+                "ZIP 233 NSM delta of a v7 transaction MUST NOT add value",
+            ),
+            (
                 "a SIGHASH_NONE signature",
                 stated_fee_deltas(),
                 SIGHASH_NONE,
@@ -842,32 +854,6 @@ impl V7Chain {
                 "a v7 transaction with {description} is rejected with {error:?}: {message}",
             );
         }
-
-        // NU8 does not activate the NSM bundle. Signing converts the transaction to
-        // zcash_primitives, which cannot represent an NSM delta, so this signs the
-        // transfer without it and adds it afterwards. The node rejects the inactive bundle
-        // before it checks any script, so it never reaches the stale signature.
-        let mut with_nsm = signed_transfer(
-            key,
-            &coin,
-            to_key_less_fee(&coin)?,
-            stated_fee_deltas(),
-            SIGHASH_ALL,
-        )?;
-        let Transaction::V7 { v7_fields, .. } = &mut with_nsm else {
-            unreachable!("signed_transfer builds a v7 transaction");
-        };
-        v7_fields.value_deltas = ValueDeltas {
-            transparent: amount(fee),
-            fee: amount(-fee + 1),
-            nsm: amount(-1),
-            ..ValueDeltas::default()
-        };
-        let message = self.node.send_rejected(&with_nsm).await?;
-        assert!(
-            message.contains("v7 bundle Nsm is not active"),
-            "a v7 transaction with an NSM delta is rejected as inactive: {message}",
-        );
 
         // A v7 transaction encodes its consensus branch ID, and v7 starts at NU8, so
         // the v7 decoder rejects an earlier one before the transaction reaches the

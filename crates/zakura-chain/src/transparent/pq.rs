@@ -40,7 +40,7 @@ pub const PQ_LOOKUP_KEY_BYTES: usize = 1 + 1 + PQ_COMMITMENT_BYTES;
     derive(Arbitrary, serde::Serialize)
 )]
 pub enum PqParameters {
-    /// Bonsai (ZPQ-SHA2-160): format 0, scheme 1.
+    /// Bonsai (ZPQ-B2SB-160): format 0, scheme 1.
     Bonsai,
 }
 

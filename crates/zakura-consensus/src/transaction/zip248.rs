@@ -24,8 +24,14 @@ use crate::error::TransactionError;
 /// Returns the network upgrade that activates `bundle` in v7 transactions, or `None` if
 /// no upgrade this node knows activates it.
 ///
-/// Post-quantum (PQ) inputs and outputs, which the transparent bundle carries, have no
-/// network upgrade: see [`pq_entries_are_active`], which activates them on Regtest alone.
+/// Post-quantum (PQ) inputs and outputs have no activation of their own. The transparent
+/// bundle carries them, so they activate with it at each network's NU8 activation height,
+/// as the Deployment section of zcash/zips#1518 requires. A transaction with a PQ input or
+/// output always has a transparent bundle, so [`check_bundles_and_deltas`] refuses it with
+/// [`TransactionError::V7BundleNotActive`] in a block before NU8. The rule reads only the
+/// network upgrade schedule and the block height, so nodes that agree on NU8 agree on PQ.
+/// Nodes that disagree on NU8 already disagree on the consensus branch ID that every v7
+/// transaction commits to.
 ///
 /// # Consensus
 ///
@@ -42,12 +48,8 @@ pub(crate) fn activation(bundle: BundleKind) -> Option<NetworkUpgrade> {
         | BundleKind::Sapling
         | BundleKind::Orchard
         | BundleKind::Ironwood
-        | BundleKind::Fee => Some(NetworkUpgrade::Nu8),
-        // This build doesn't activate ZIP 233 for NU8 yet. Activating it also needs `zcash_primitives` to
-        // decode an NSM delta and to check ZIP 233's sign rule on it in
-        // `check_v7_transaction_rules`, and its output rule to count a ZIP 233 amount as
-        // an output, as `check::has_inputs_and_outputs` does.
-        BundleKind::Nsm => None,
+        | BundleKind::Fee
+        | BundleKind::Nsm => Some(NetworkUpgrade::Nu8),
     }
 }
 
@@ -63,13 +65,9 @@ pub(crate) fn is_active(bundle: BundleKind, network_upgrade: NetworkUpgrade) -> 
 ///
 /// These run before the spent outputs are loaded, so a transaction that fails them costs
 /// no state lookups. The transaction verifier checks the expiry height range before them.
-///
-/// `pq_active` says whether post-quantum (PQ) inputs and outputs are active, see
-/// [`pq_entries_are_active`].
 pub(crate) fn check_bundles_and_deltas(
     tx: &Transaction,
     network_upgrade: NetworkUpgrade,
-    pq_active: bool,
 ) -> Result<(), TransactionError> {
     let Some(fields) = tx.v7_fields() else {
         return Ok(());
@@ -78,7 +76,6 @@ pub(crate) fn check_bundles_and_deltas(
     // `zcash_primitives` checks these when decoding, so they run before
     // `transaction_rules_hold` converts the transaction, and their errors name the rule.
     bundles_are_active(tx, network_upgrade)?;
-    pq_entries_are_active(tx, pq_active)?;
     deltas_have_bundles(tx, &fields.value_deltas)?;
     transaction_rules_hold(tx, network_upgrade)
 }
@@ -117,21 +114,6 @@ fn bundles_are_active(
     {
         Some(inactive) => Err(TransactionError::V7BundleNotActive(inactive)),
         None => Ok(()),
-    }
-}
-
-/// Rejects a post-quantum (PQ) input or output in a block where they are not active.
-///
-/// `pq_active` says whether they are active at the block's height, see
-/// [`zakura_script::pq_active`]: never on a public network, and on Regtest from the
-/// configured PQ activation height, which the network configuration requires to be at or
-/// after NU8. This runs with the bundle availability check, before any spent coin is
-/// looked up.
-fn pq_entries_are_active(tx: &Transaction, pq_active: bool) -> Result<(), TransactionError> {
-    if pq_active || (tx.pq_inputs().is_empty() && tx.pq_outputs().is_empty()) {
-        Ok(())
-    } else {
-        Err(TransactionError::V7PqNotActive)
     }
 }
 
@@ -178,6 +160,10 @@ fn deltas_have_bundles(tx: &Transaction, deltas: &ValueDeltas) -> Result<(), Tra
 ///
 /// <https://zips.z.cash/zip-0248#cross-bundle-and-chain-context-rules>
 ///
+/// > The value of mValuePoolDeltas[NSMBundleId], if present, MUST be nonpositive.
+///
+/// <https://zips.z.cash/zip-0233#changes-to-the-zcash-protocol-specification>
+///
 /// The check also covers the input and output, Orchard pool, and coinbase rules that
 /// [`TransactionRuleError`] lists. Its coinbase rules check the coinbase bundle against
 /// itself. The block checks the bundle against the block.
@@ -205,10 +191,14 @@ fn rule_error(tx: &Transaction, rule: TransactionRuleError) -> TransactionError 
     match rule {
         TransactionRuleError::CoinbaseFeeNegative => TransactionError::V7CoinbaseFeeRemovesValue,
         TransactionRuleError::FeePositive => TransactionError::V7FeeAddsValue,
+        TransactionRuleError::NsmDeltaPositive => TransactionError::V7NsmAddsValue,
         TransactionRuleError::Unbalanced => TransactionError::V7UnbalancedValuePoolDeltas,
         TransactionRuleError::TransparentDeltaMismatch => {
             TransactionError::V7TransparentDeltaMismatch
         }
+        TransactionRuleError::PqInputScriptTooLarge(_) => TransactionError::Script(
+            zakura_script::Error::Pq(zcash_script::pq::Error::InputSize.to_string()),
+        ),
         TransactionRuleError::NoInputs => TransactionError::NoInputs,
         TransactionRuleError::NoOutputs => TransactionError::NoOutputs,
         TransactionRuleError::OrchardBalanceNegative => TransactionError::DisabledAddToOrchardPool,
@@ -433,16 +423,16 @@ mod tests {
         }
     }
 
+    /// A PQ entry gives a v7 transaction a transparent bundle, so bundle availability
+    /// refuses it before NU8 and admits it from NU8.
     #[test]
-    fn pq_entries_are_rejected_before_activation() {
+    fn pq_entries_activate_with_the_transparent_bundle() {
         let tx = pq_outputs_only(vec![pq_output(1)], -1);
+        assert_eq!(tx.v7_bundles(), vec![BundleKind::Transparent]);
         assert_eq!(
-            pq_entries_are_active(&tx, false),
-            Err(TransactionError::V7PqNotActive)
+            bundles_are_active(&tx, NetworkUpgrade::Nu7),
+            Err(TransactionError::V7BundleNotActive(BundleKind::Transparent))
         );
-        assert_eq!(pq_entries_are_active(&tx, true), Ok(()));
-
-        let legacy_only = pq_outputs_only(vec![], 0);
-        assert_eq!(pq_entries_are_active(&legacy_only, false), Ok(()));
+        assert_eq!(bundles_are_active(&tx, NetworkUpgrade::Nu8), Ok(()));
     }
 }

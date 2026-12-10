@@ -318,6 +318,66 @@ fn nu7_default_testnet_activation_matches_common() {
     }
 }
 
+/// Default Testnet selects NU8 at Common's activation height. NU8 keeps NU7's timing rules,
+/// and Mainnet has no NU8 activation height.
+#[test]
+fn nu8_default_testnet_activation_matches_common() {
+    let activation_height = zp_consensus::TEST_NETWORK
+        .activation_height(zp_consensus::NetworkUpgrade::Nu8)
+        .expect("Common schedules NU8 on Testnet");
+    let activation_height = Height(u32::from(activation_height));
+    assert_eq!(activation_height, Height(4_726_000));
+    assert_eq!(
+        NetworkUpgrade::Nu8.activation_height(&Network::Mainnet),
+        None
+    );
+
+    for network in [
+        Network::new_default_testnet(),
+        testnet::Parameters::build()
+            .to_network()
+            .expect("default Testnet parameters are valid"),
+    ] {
+        assert_eq!(
+            NetworkUpgrade::Nu8.activation_height(&network),
+            Some(activation_height),
+        );
+        for (height, upgrade) in [
+            (
+                activation_height.previous().expect("NU8 is not genesis"),
+                NetworkUpgrade::Nu7,
+            ),
+            (activation_height, NetworkUpgrade::Nu8),
+            (
+                activation_height
+                    .next()
+                    .expect("NU8 is below the maximum height"),
+                NetworkUpgrade::Nu8,
+            ),
+        ] {
+            assert_eq!(NetworkUpgrade::current(&network, height), upgrade);
+            assert_eq!(
+                ConsensusBranchId::current(&network, height),
+                upgrade.branch_id()
+            );
+            assert_eq!(
+                zp_consensus::BranchId::for_height(&network, height.0.into()),
+                zp_consensus::BranchId::for_height(&zp_consensus::TEST_NETWORK, height.0.into()),
+            );
+            assert_eq!(
+                NetworkUpgrade::target_spacing_for_height(&network, height).num_seconds(),
+                25,
+            );
+            assert_eq!(
+                NetworkUpgrade::minimum_difficulty_spacing_for_height(&network, height)
+                    .expect("the Testnet minimum-difficulty rule is active by NU8")
+                    .num_seconds(),
+                450,
+            );
+        }
+    }
+}
+
 /// NU6.3 does not change the post-Blossom timing rules used by difficulty validation.
 #[test]
 fn nu6_3_keeps_post_blossom_timing_rules() {
@@ -1523,30 +1583,4 @@ fn regtest_rejects_checkpoints_from_another_genesis() {
         }),
         Err(ParametersBuilderError::CheckpointGenesisMismatch)
     ));
-}
-
-/// Checks that Regtest refuses post-quantum outputs that activate before NU8, since only a
-/// v7 transaction can create or spend one.
-#[test]
-fn regtest_refuses_pq_activation_before_nu8() {
-    let regtest = |pq: u32, nu8: Option<u32>| {
-        testnet::Parameters::new_regtest(RegtestParameters {
-            pq_activation_height: Some(Height(pq)),
-            activation_heights: ConfiguredActivationHeights {
-                nu8,
-                ..Default::default()
-            },
-            ..Default::default()
-        })
-    };
-    for (pq, nu8) in [(4, Some(5)), (5, None)] {
-        assert_eq!(
-            regtest(pq, nu8).unwrap_err(),
-            ParametersBuilderError::PqBeforeV7 {
-                pq_activation_height: Height(pq),
-                nu8_activation_height: nu8.map(Height),
-            }
-        );
-    }
-    assert!(regtest(5, Some(5)).is_ok());
 }

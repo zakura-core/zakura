@@ -7,7 +7,7 @@ name = "zakura"
 # [package.metadata.release] below does it automatically, but only under the
 # full `cargo release` flow (`cargo release version` skips the replace step) -
 # keep the two in sync when bumping by hand.
-version = "1.9.0"
+version = "1.9.2"
 authors.workspace = true
 description = "Zakura, an independent, consensus-compatible implementation of a Zcash node"
 license.workspace = true
@@ -58,14 +58,6 @@ features = [
 ]
 
 [features]
-# Enable the draft NU8 branch ID for a private pqnet release build. CI checks only that
-# a normal release build (`default-release-binaries`) leaves this feature off. Nothing
-# stops an operator who deliberately builds with it from running that build on a public
-# network, so this warning is the safeguard: never run a `nu8-private` build on Mainnet
-# or public Testnet. It advertises the NU8 protocol version (170_210) on every network
-# and parses draft-branch-ID v7 transactions.
-nu8-private = ["zakura-chain/nu8-private"]
-
 # In release builds, don't compile debug logging code, to improve performance.
 default-release-binaries = ["release_max_level_info", "prometheus", "indexer-rpc", "x86_64-asm"]
 
@@ -165,7 +157,7 @@ zakura-consensus = { path = "../zakura-consensus", version = "19.0.0" }
 zakura-header-chain = { path = "../zakura-header-chain", version = "6.0.0" }
 zakura-jsonl-trace = { path = "../zakura-jsonl-trace", version = "1.2.0" }
 zakura-network = { path = "../zakura-network", version = "20.0.0" }
-zakura-mempool = { path = "../zakura-mempool", version = "0.1.0" }
+zakura-mempool = { path = "../zakura-mempool", version = "0.2.0" }
 zakura-node-services = { path = "../zakura-node-services", version = "7.0.0" }
 zakura-rpc = { path = "../zakura-rpc", version = "20.0.0", default-features = false }
 zakura-state = { path = "../zakura-state", version = "20.0.0" }
@@ -177,7 +169,7 @@ zcash_script = { workspace = true }
 orchard = { workspace = true, optional = true }
 
 # Required for crates.io publishing, but it's only used in tests
-zakura-utils = { path = "../zakura-utils", version = "2.4.1", optional = true }
+zakura-utils = { path = "../zakura-utils", version = "2.5.0", optional = true }
 
 clap = { workspace = true, features = ["cargo", "derive"] }
 chrono = { workspace = true }
@@ -248,13 +240,13 @@ zakura-consensus = { path = "../zakura-consensus", version = "19.0.0", features 
 zakura-header-chain = { path = "../zakura-header-chain", version = "6.0.0", features = ["test-support"] }
 zakura-network = { path = "../zakura-network", version = "20.0.0", features = ["proptest-impl", "zakura-testkit"] }
 zakura-state = { path = "../zakura-state", version = "20.0.0", features = ["proptest-impl"] }
-zakura-mempool = { path = "../zakura-mempool", version = "0.1.0", features = ["proptest-impl"] }
+zakura-mempool = { path = "../zakura-mempool", version = "0.2.0", features = ["proptest-impl"] }
 zakura-rpc = { path = "../zakura-rpc", version = "20.0.0", default-features = false, features = ["proptest-impl"] }
 
 zakura-test = { path = "../zakura-test", version = "4.0.0" }
 # Node keys and addresses for the regtest network harness, which dials its
 # `zakurad` children from in-process test nodes.
-zakura-quic = { path = "../zakura-quic", version = "2.0.0" }
+zakura-quic = { path = "../zakura-quic", version = "3.0.0" }
 
 # Builds, signs, and proves the ZIP 248 v7 transactions that the regtest acceptance tests
 # submit, with the same wallet builder that block templates use for coinbases.
@@ -286,7 +278,7 @@ zakura-node-services = { path = "../zakura-node-services", version = "7.0.0", fe
 # When `-Z bindeps` is stabilised, enable this binary dependency instead:
 # https://github.com/rust-lang/cargo/issues/9096
 # zakura-utils { path = "../zakura-utils", artifact = "bin:zakura-checkpoints" }
-zakura-utils = { path = "../zakura-utils", version = "2.4.1" }
+zakura-utils = { path = "../zakura-utils", version = "2.5.0" }
 
 [package.metadata.cargo-udeps.ignore]
 # These dependencies are used indirectly or constrain transitive resolution.

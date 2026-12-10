@@ -78,6 +78,9 @@ pub enum TransactionError {
     #[error("the fee bundle of a non-coinbase v7 transaction MUST NOT add value")]
     V7FeeAddsValue,
 
+    #[error("the ZIP 233 NSM delta of a v7 transaction MUST NOT add value")]
+    V7NsmAddsValue,
+
     #[error("the fee bundle of a v7 coinbase transaction MUST NOT remove value")]
     V7CoinbaseFeeRemovesValue,
 
@@ -89,11 +92,6 @@ pub enum TransactionError {
          spent outputs minus the value of its transparent outputs"
     )]
     V7TransparentDeltaMismatch,
-
-    #[error(
-        "post-quantum transparent inputs and outputs are not active at the height of the block"
-    )]
-    V7PqNotActive,
 
     #[error(
         "the per-signature digests of a v7 shielded bundle are unavailable because the \
@@ -509,6 +507,7 @@ impl TransactionError {
                 consensus("transaction.v7_unbalanced_value_pool_deltas")
             }
             Self::V7FeeAddsValue => consensus("transaction.v7_fee_adds_value"),
+            Self::V7NsmAddsValue => consensus("transaction.v7_nsm_adds_value"),
             Self::V7CoinbaseFeeRemovesValue => {
                 consensus("transaction.v7_coinbase_fee_removes_value")
             }
@@ -516,7 +515,6 @@ impl TransactionError {
             Self::V7TransparentDeltaMismatch => {
                 consensus("transaction.v7_transparent_delta_mismatch")
             }
-            Self::V7PqNotActive => consensus("transaction.v7_pq_not_active"),
             Self::CoinbaseOutputsNotDecryptable => {
                 consensus("transaction.coinbase_outputs_not_decryptable")
             }
@@ -673,10 +671,10 @@ impl TransactionError {
             | V7DeltaWithoutBundle(_)
             | V7UnbalancedValuePoolDeltas
             | V7FeeAddsValue
+            | V7NsmAddsValue
             | V7CoinbaseFeeRemovesValue
             | V7RuleViolated(_)
             | V7TransparentDeltaMismatch
-            | V7PqNotActive
             | CoinbaseOutputsNotDecryptable
             | CoinbaseInMempool
             | NonCoinbaseHasCoinbaseInput

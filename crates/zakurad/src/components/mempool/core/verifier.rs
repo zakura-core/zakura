@@ -241,7 +241,7 @@ impl Service<Request> for VerifierPool {
             Request::AwaitOutput(outpoint) => self
                 .pool
                 .snapshot()
-                .and_then(|snapshot| snapshot.created_output(&outpoint).cloned())
+                .and_then(|snapshot| snapshot.created_output(&outpoint))
                 .map(Response::UnspentOutput)
                 .ok_or_else(|| BoxError::from(OutputNotInPool)),
             _ => Err("the verifier's pool handle only answers output lookups".into()),

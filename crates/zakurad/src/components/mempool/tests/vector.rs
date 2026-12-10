@@ -2873,12 +2873,14 @@ async fn mempool_responds_to_await_output() -> Result<(), Report> {
     let unmined_tx_id = unmined_tx.id();
     let output_index = 0;
     let outpoint = OutPoint::from_usize(unmined_tx.id().mined_id(), output_index);
-    let expected_output = unmined_tx
-        .transaction()
-        .outputs()
-        .get(output_index)
-        .expect("already checked that tx has outputs")
-        .clone();
+    let expected_output = transparent::CreatedOutput::Legacy(
+        unmined_tx
+            .transaction()
+            .outputs()
+            .get(output_index)
+            .expect("already checked that tx has outputs")
+            .clone(),
+    );
 
     // Call mempool with an AwaitOutput request
 
@@ -4221,4 +4223,77 @@ fn a_body_that_passed_once_draws_no_charge_on_a_new_tip() {
         NetworkUpgrade::Nu6_1,
         Some(NetworkUpgrade::Nu6),
     ));
+}
+
+/// An honest peer can relay a PQ spend that this node refuses by relay policy, or one that is
+/// valid in the next block on the peer's chain while this node is a block behind. None of
+/// these failures bans the peer. Decision N-D7 on consensus-invalid PQ input scripts is open,
+/// so this pins the penalty that each such failure draws today. zakura-consensus's PQ tests
+/// pin which error each case returns.
+#[test]
+fn pq_spend_failures_an_honest_peer_can_cause_never_ban() {
+    use zakura_chain::parameters::NetworkUpgrade::{Nu7, Nu8};
+    use zakura_consensus::error::TransactionError::*;
+
+    use crate::components::mempool::{failure_bans, failure_cools_down};
+
+    // Relay policy refuses a consensus-valid PQ spend: an input over the standard size or
+    // a transaction over the standard sigop total. A PQ input whose coin is in neither the
+    // best chain nor the mempool is not found.
+    for error in [
+        NonStandardInputs,
+        NonStandardSigops { sigops: 4_001 },
+        TransparentInputNotFound,
+    ] {
+        assert!(!failure_bans(&error, 7), "{error:?}");
+        assert!(
+            !failure_cools_down(&error, 7, Some(Nu8), Nu8, None),
+            "{error:?}"
+        );
+    }
+
+    // NU8 follows NU7, as on a public network. A node one block behind verifies the spend
+    // under NU7, and the spend declares NU8.
+    assert!(!failure_bans(&WrongConsensusBranchId, 7));
+    assert!(!failure_cools_down(
+        &WrongConsensusBranchId,
+        7,
+        Some(Nu8),
+        Nu7,
+        None
+    ));
+}
+
+/// Where NU8 follows an upgrade before NU5, which only Regtest and a configured Testnet can
+/// schedule, the verifier checks no branch ID one block before NU8. A valid v7 spend from a
+/// peer one block ahead then fails as `V7BundleNotActive`, which bans the peer. This pins
+/// today's ban of an honest peer, so the fix that removes it shows the change.
+/// zakura-consensus's PQ tests pin the error.
+#[test]
+fn a_valid_v7_spend_one_block_before_nu8_after_a_pre_nu5_upgrade_bans_its_relayer() {
+    use zakura_chain::transaction::v7::BundleKind;
+    use zakura_consensus::error::TransactionError;
+
+    use crate::components::mempool::failure_bans;
+
+    assert!(failure_bans(
+        &TransactionError::V7BundleNotActive(BundleKind::Transparent),
+        7
+    ));
+}
+
+/// A consensus-invalid PQ input script bans the peer that relayed its v7 transaction,
+/// whether the script fails authentication, such as a body that does not match the coin's
+/// commitment, or fails verification after it (decision N-D7). Both return the PQ script
+/// error. zakura-consensus's PQ tests pin the error for each case.
+#[test]
+fn pq_script_failures_ban_the_relayer() {
+    use zakura_consensus::error::TransactionError;
+
+    use crate::components::mempool::failure_bans;
+
+    let script_failure = TransactionError::Script(zakura_script::Error::Pq(
+        "PQ input failed: spending script failed".to_string(),
+    ));
+    assert!(failure_bans(&script_failure, 7));
 }

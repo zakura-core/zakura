@@ -133,9 +133,9 @@ fn late_broadcast_completion_does_not_rewind_the_tip_cursor() {
 
 /// The mempool must revalidate what it holds when the post-quantum rules begin to apply.
 ///
-/// From that height a payment to the namespace is validated differently, so the pool is
-/// checked again under the new rules rather than carried across, as at every rule change.
-/// Growing the pool would carry it across.
+/// Post-quantum (PQ) inputs and outputs activate with NU8, so the pool resets at the NU8
+/// activation and is checked again under the new rules rather than carried across, as at
+/// every rule change. Growing the pool would carry it across.
 #[test]
 fn post_quantum_activation_resets_the_chain_tip() {
     // The chain reaches the activation height by growing onto the block below it, so the tip
@@ -146,9 +146,8 @@ fn post_quantum_activation_resets_the_chain_tip() {
         reason = "test-only fields depend on feature unification"
     )]
     let network = Network::new_regtest(RegtestParameters {
-        pq_activation_height: Some(block::Height(activation)),
         activation_heights: ConfiguredActivationHeights {
-            nu8: Some(1),
+            nu8: Some(activation),
             ..Default::default()
         },
         ..Default::default()
@@ -199,6 +198,6 @@ fn post_quantum_activation_resets_the_chain_tip() {
     sender.set_best_non_finalized_tip(Some(tip(activation - 1, 11, 10)));
     assert!(
         matches!(changes.last_tip_change(), Some(TipAction::Grow { .. })),
-        "without a configured height there is nothing to reset for"
+        "without NU8 there is nothing to reset for"
     );
 }

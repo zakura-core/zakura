@@ -180,14 +180,21 @@ fn format_upgrades(
             "record post-quantum coins in the UTXO set",
             Version::new(33, 0, 0),
         )),
-        // Only Regtest could activate PQ before this index existed. Cache selection
-        // doesn't reuse a format 33 Regtest database, so a Regtest chain restarts at
-        // genesis and every PQ block it commits writes its index rows.
+        // Only Regtest and configured Testnets could activate PQ before this index existed.
+        // Cache selection doesn't reuse their format 33 databases, so their chains restart at
+        // genesis and every PQ block they commit writes its index rows.
         Box::new(no_migration::NoMigration::new(
             "index post-quantum coins by key",
             Version::new(34, 0, 0),
         )),
-    ] as [Box<dyn DiskFormatUpgrade>; 17])
+        // Reuse the existing cache. Value pool records gain the FDLDF lockbox, which older
+        // binaries can't read. Records without it hold a zero FDLDF balance, which is correct,
+        // because no earlier version had an FDLDF stream.
+        Box::new(no_migration::NoMigration::new(
+            "add the FDLDF lockbox chain value pool",
+            Version::new(35, 0, 0),
+        )),
+    ] as [Box<dyn DiskFormatUpgrade>; 18])
         .into_iter()
         .filter(move |upgrade| upgrade.version() > min_version())
 }
@@ -1183,7 +1190,7 @@ fn vct_format_changes_include_root_auth_metadata_updates() {
 
     let upgrades: Vec<_> = format_upgrades(Some(Version::new(27, 3, 0))).collect();
 
-    assert_eq!(upgrades.len(), 13);
+    assert_eq!(upgrades.len(), 14);
     assert_eq!(upgrades[0].version(), Version::new(28, 0, 0));
     assert_eq!(upgrades[1].version(), Version::new(28, 0, 1));
     assert_eq!(upgrades[2].version(), Version::new(28, 0, 2));
@@ -1203,6 +1210,9 @@ fn vct_format_changes_include_root_auth_metadata_updates() {
     assert!(upgrades[11].is_reusable_major_upgrade());
     assert!(!upgrades[11].needs_migration());
     assert_eq!(upgrades[12].version(), Version::new(34, 0, 0));
+    assert_eq!(upgrades[13].version(), Version::new(35, 0, 0));
+    assert!(upgrades[13].is_reusable_major_upgrade());
+    assert!(!upgrades[13].needs_migration());
     assert!(
         !upgrades[3].needs_migration(),
         "the header-chain column families are created on open without rebasing authenticated roots"

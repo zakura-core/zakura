@@ -443,7 +443,7 @@ fn roundtrip_block_info_with_ironwood_value_pool() {
     let ironwood_amount = Amount::<NonNegative>::try_from(7).expect("7 zatoshi is a valid amount");
     let block_info = BlockInfo::new(ValueBalance::from_ironwood_amount(ironwood_amount), 123);
 
-    assert_eq!(block_info.as_bytes().len(), 60);
+    assert_eq!(block_info.as_bytes().len(), 68);
     assert_value_properties(block_info);
 }
 

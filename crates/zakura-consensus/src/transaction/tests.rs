@@ -250,6 +250,7 @@ async fn block_utxo_lookups_are_bounded_and_preserve_input_order() {
                     transaction,
                     NetworkUpgrade::Nu5,
                     Arc::new(outputs),
+                    &[],
                 )
                 .unwrap()
                 .sighash(HashType::ALL, None)
@@ -314,6 +315,7 @@ async fn block_utxo_lookups_are_bounded_and_preserve_input_order() {
                     &transaction,
                     NetworkUpgrade::Nu5,
                     Arc::new(outputs),
+                    &[],
                 )
                 .unwrap()
                 .sighash(HashType::ALL, None),
@@ -634,7 +636,7 @@ async fn mempool_utxo_lookups_remain_serial_and_preserve_input_order() {
         assert!(mempool_received.try_recv().is_err());
         respond
             .send(Ok::<_, BoxError>(mempool::Response::UnspentOutput(
-                expected[&outpoint].output.clone(),
+                transparent::CreatedOutput::Legacy(expected[&outpoint].output.clone()),
             )))
             .unwrap();
     }
@@ -1742,12 +1744,14 @@ async fn mempool_request_with_unmined_output_spends_is_accepted() {
             .await
             .expect("verifier should call mock state service with correct request")
             .respond(mempool::Response::UnspentOutput(
-                known_utxos
-                    .get(&input_outpoint)
-                    .expect("input outpoint should exist in known_utxos")
-                    .utxo
-                    .output
-                    .clone(),
+                transparent::CreatedOutput::Legacy(
+                    known_utxos
+                        .get(&input_outpoint)
+                        .expect("input outpoint should exist in known_utxos")
+                        .utxo
+                        .output
+                        .clone(),
+                ),
             ));
     });
 
@@ -1862,7 +1866,7 @@ async fn dont_skip_verification_of_block_transactions_in_mempool() {
         .clone();
 
     let mut mempool_clone = mempool.clone();
-    let output = utxo.output.clone();
+    let output = transparent::CreatedOutput::Legacy(utxo.output.clone());
     tokio::spawn(async move {
         mempool_clone
             .expect_request(mempool::Request::AwaitOutput(input_outpoint))
@@ -3898,6 +3902,7 @@ fn v4_with_invalid_sapling_proof_returns_typed_error() {
                 .sighasher(
                     NetworkUpgrade::current(&network, height),
                     Arc::new(Vec::new()),
+                    &[],
                 )
                 .expect("test fixture has no transparent inputs");
             let valid_bundle_one = sighasher
@@ -3921,6 +3926,7 @@ fn v4_with_invalid_sapling_proof_returns_typed_error() {
             .sighasher(
                 NetworkUpgrade::current(&network, height),
                 Arc::new(Vec::new()),
+                &[],
             )
             .expect("test fixture has no transparent inputs");
         let batch_bundle = sighasher
@@ -4100,6 +4106,7 @@ fn v4_with_malformed_sapling_proof_returns_typed_error() {
             .sighasher(
                 NetworkUpgrade::current(&network, height),
                 Arc::new(Vec::new()),
+                &[],
             )
             .expect("test fixture has no transparent inputs");
         let check_bundle = sighasher
@@ -6735,11 +6742,11 @@ fn p2sh_transaction_with_redeem_sigops(
     (tx, vec![spent_output; redeem_sigops.len()])
 }
 
-/// Test the mempool standardness gate that runs before script verification:
-/// inputs that are each within `MAX_P2SH_SIGOPS` must still be rejected when the transaction's
-/// total exceeds `MAX_STANDARD_TX_SIGOPS` (4000), while a total at the limit is accepted.
+/// Test the mempool sigop total that runs before script verification: inputs that are each
+/// within `MAX_P2SH_SIGOPS` must still be rejected when the transaction's total exceeds
+/// `MAX_STANDARD_TX_SIGOPS` (4000), while a total at the limit is accepted.
 #[test]
-fn mempool_standard_input_scripts_limits_total_sigops() {
+fn mempool_standard_sigops_limits_the_legacy_and_p2sh_total() {
     let _init_guard = zakura_test::init();
 
     // 266 inputs of 15 sigops and one of 10: exactly 4000.
@@ -6748,7 +6755,7 @@ fn mempool_standard_input_scripts_limits_total_sigops() {
 
     let (tx, spent_outputs) = p2sh_transaction_with_redeem_sigops(&redeem_sigops, Height(0));
     assert_eq!(
-        check::mempool_standard_input_scripts(&tx, &spent_outputs),
+        check::mempool_standard_sigops(&tx, &spent_outputs, &[]),
         Ok(()),
         "a transaction with MAX_STANDARD_TX_SIGOPS sigops should be standard"
     );
@@ -6758,7 +6765,7 @@ fn mempool_standard_input_scripts_limits_total_sigops() {
 
     let (tx, spent_outputs) = p2sh_transaction_with_redeem_sigops(&redeem_sigops, Height(0));
     assert_eq!(
-        check::mempool_standard_input_scripts(&tx, &spent_outputs),
+        check::mempool_standard_sigops(&tx, &spent_outputs, &[]),
         Err(TransactionError::NonStandardSigops { sigops: 4001 }),
         "a transaction above MAX_STANDARD_TX_SIGOPS should be rejected"
     );
@@ -7115,7 +7122,7 @@ fn cacheable_mainnet_orchard_transaction() -> Transaction {
 /// [`cacheable_mainnet_orchard_transaction`] has no transparent inputs.
 fn orchard_item(tx: &Transaction, network_upgrade: NetworkUpgrade) -> primitives::halo2::Item {
     let sighasher = tx
-        .sighasher(network_upgrade, Arc::new(Vec::new()))
+        .sighasher(network_upgrade, Arc::new(Vec::new()), &[])
         .expect("a mainnet Orchard transaction has a sighasher at its own network upgrade");
     let bundle = sighasher
         .orchard_bundle()
@@ -7455,7 +7462,7 @@ fn assert_cache_fixture_is_unshared(fixture: &Transaction) {
 /// [`cacheable_mainnet_sapling_transaction`] has no transparent inputs.
 fn sapling_item(tx: &Transaction, network_upgrade: NetworkUpgrade) -> primitives::sapling::Item {
     let sighasher = tx
-        .sighasher(network_upgrade, Arc::new(Vec::new()))
+        .sighasher(network_upgrade, Arc::new(Vec::new()), &[])
         .expect("a mainnet Sapling transaction has a sighasher at its own network upgrade");
     let bundle = sighasher
         .sapling_bundle()

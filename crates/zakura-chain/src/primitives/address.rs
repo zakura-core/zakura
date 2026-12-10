@@ -263,9 +263,10 @@ mod tests {
         }
     }
 
-    /// Encodes `receivers` as a Mainnet Revision 2 address and converts the string.
+    /// Encodes `receivers` as a Mainnet Revision 2 address under Common's Consumer rules
+    /// (which allow an unknown receiver beside a PQ receiver) and converts the string.
     fn convert_r2(receivers: Vec<unified::Receiver>) -> Result<Address, String> {
-        let encoded = unified::Address::try_from_items(
+        let encoded = unified::Address::try_from_decoded_items(
             unified::Revision::R2,
             receivers.into_iter().map(unified::Uitem::Data).collect(),
         )

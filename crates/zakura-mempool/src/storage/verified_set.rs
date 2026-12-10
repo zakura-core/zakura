@@ -98,10 +98,12 @@ pub struct VerifiedSet {
     /// spend or create outputs of other transactions in the mempool.
     transaction_dependencies: TransactionDependencies,
 
-    /// The [`transparent::Output`]s created by verified transactions in the mempool.
+    /// The outputs, legacy and post-quantum (PQ), created by verified transactions in the
+    /// mempool, at their shared output indexes.
     ///
-    /// These outputs may be spent by other transactions in the mempool.
-    created_outputs: HashMap<transparent::OutPoint, transparent::Output>,
+    /// These outputs may be spent by other transactions in the mempool, each by an input
+    /// of its own kind.
+    created_outputs: HashMap<transparent::OutPoint, transparent::CreatedOutput>,
 
     /// The total size of the transactions in the mempool if they were
     /// serialized.
@@ -154,9 +156,12 @@ impl VerifiedSet {
         &self.transaction_dependencies
     }
 
-    /// Returns a [`transparent::Output`] created by a mempool transaction for the provided
-    /// [`transparent::OutPoint`] if one exists, or None otherwise.
-    pub fn created_output(&self, outpoint: &transparent::OutPoint) -> Option<transparent::Output> {
+    /// Returns the output, legacy or post-quantum (PQ), created by a mempool transaction
+    /// for the provided [`transparent::OutPoint`] if one exists, or None otherwise.
+    pub fn created_output(
+        &self,
+        outpoint: &transparent::OutPoint,
+    ) -> Option<transparent::CreatedOutput> {
         self.created_outputs.get(outpoint).cloned()
     }
 
@@ -310,7 +315,7 @@ impl VerifiedSet {
         if let Some(expiry_height) = tx.expiry_height() {
             self.expiry_order.insert((expiry_height, tx_id));
         }
-        for (index, output) in tx.outputs().iter().cloned().enumerate() {
+        for (index, output) in transparent::created_outputs(tx) {
             let outpoint = transparent::OutPoint::from_usize(tx_id, index);
             self.created_outputs.insert(outpoint, output);
         }
@@ -776,7 +781,9 @@ impl VerifiedSet {
                 }
                 report.push((tx.transaction.id(), reason));
                 removed.push(id);
-                let outputs = tx.transaction.transaction().outputs().len();
+                // Legacy and PQ outputs share the output indexes their spenders name.
+                let transaction = tx.transaction.transaction();
+                let outputs = transaction.outputs().len() + transaction.pq_outputs().len();
                 let spenders = (0..outputs).filter_map(|index| {
                     self.spent_outpoints
                         .get(&transparent::OutPoint::from_usize(id, index))
@@ -973,6 +980,17 @@ impl VerifiedSet {
             }
         }
         assert_eq!(self.spent_outpoints, spent_outpoints);
+        // Every legacy and PQ output of a stored transaction is recorded, and nothing else.
+        let created_outputs: HashMap<_, _> = self
+            .transactions
+            .keys()
+            .flat_map(|&id| {
+                transparent::created_outputs(self.transactions[&id].transaction.transaction()).map(
+                    move |(index, output)| (transparent::OutPoint::from_usize(id, index), output),
+                )
+            })
+            .collect();
+        assert_eq!(self.created_outputs, created_outputs);
         assert_eq!(self.sapling_nullifiers, sapling_nullifiers);
         assert_eq!(self.orchard_nullifiers, orchard_nullifiers);
         assert_eq!(self.ironwood_nullifiers, ironwood_nullifiers);
@@ -1030,7 +1048,7 @@ impl VerifiedSet {
     fn remove_outputs(&mut self, unmined_tx: &UnminedTx) {
         let tx = unmined_tx.transaction();
 
-        for index in 0..tx.outputs().len() {
+        for index in 0..tx.outputs().len() + tx.pq_outputs().len() {
             self.created_outputs
                 .remove(&transparent::OutPoint::from_usize(
                     unmined_tx.id().mined_id(),
@@ -1205,7 +1223,7 @@ mod tests {
 
     /// The node's default limit on one transaction's size, which bounds the
     /// cost of a newcomer and so how many victims it can need.
-    const MAX_TRANSACTION_BYTES: u64 = 250_000;
+    const MAX_TRANSACTION_BYTES: u64 = 320_000;
 
     #[test]
     fn selection_rescores_only_changed_groups() {

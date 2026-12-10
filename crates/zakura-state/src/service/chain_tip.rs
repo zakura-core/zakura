@@ -711,10 +711,9 @@ impl ChainTipChange {
         // reaches its activation height, the mempool must drop any transactions
         // that are no longer valid under the new rule. So we also reset there.
         //
-        // The post-quantum (PQ) activation is the same kind of boundary: from that height
-        // transactions may carry PQ inputs and outputs, so the pool is checked again under
-        // the new rules rather than carried across. The verifier refuses them before the
-        // height, so this is a second line of defence.
+        // Post-quantum (PQ) inputs and outputs activate with NU8, so the network upgrade
+        // reset covers them: the pool is checked again under the new rules rather than
+        // carried across.
         // The next height is what the mempool verifies against; it always exists because the
         // chain tip height is far below `Height::MAX`.
         // TODO: confirm whether resetting at `activation_height - 1` (the `.next()` semantics
@@ -729,7 +728,6 @@ impl ChainTipChange {
             || self
                 .network
                 .is_temporary_orchard_disabling_soft_fork_activation_height(next_height)
-            || self.network.is_pq_activation_height(next_height)
         {
             TipAction::reset_with(block)
         } else {

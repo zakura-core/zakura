@@ -19,14 +19,6 @@ default = []
 
 # Production features that activate extra functionality
 
-# Enable the draft NU8 branch ID for a private pqnet release build. CI checks only that
-# a normal release build (`default-release-binaries`) leaves this feature off. Nothing
-# stops an operator who deliberately builds with it from running that build on a public
-# network, so this warning is the safeguard: never run a `nu8-private` build on Mainnet
-# or public Testnet. It advertises the NU8 protocol version (170_210) on every network
-# and parses draft-branch-ID v7 transactions.
-nu8-private = []
-
 # Consensus-critical conversion from JSON to Zcash types
 json-conversion = [
     "serde_json",

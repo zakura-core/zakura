@@ -62,7 +62,7 @@ use zakura_chain::{
     parameters::{
         subsidy::{
             block_subsidy, founders_reward, funding_stream_values, is_zip234_active, miner_subsidy,
-            parent_nsm_value_balance, FundingStreamReceiver,
+            parent_nsm_value_balance,
         },
         ConsensusBranchId, Network, NetworkUpgrade, GENESIS_PREVIOUS_BLOCK_HASH,
     },
@@ -422,8 +422,8 @@ pub trait RpcServer {
     /// Some fields from the zcashd reference are missing from Zebra's [`GetBlockchainInfoResponse`]. It only contains the fields
     /// [required for lightwalletd support.](https://github.com/zcash/lightwalletd/blob/v0.4.9/common/common.go#L72-L89)
     ///
-    /// Zebra includes an `ironwood` value pool entry. Like other value pool
-    /// entries, it can be present with a zero balance.
+    /// Zebra includes `ironwood` and `fdldf` value pool entries. Like other value
+    /// pool entries, they can be present with a zero balance.
     #[method(name = "getblockchaininfo")]
     async fn get_blockchain_info(&self) -> Result<GetBlockchainInfoResponse>;
 
@@ -2627,9 +2627,17 @@ where
         // <https://github.com/zcash/zcash/blob/99ad6fdc3a549ab510422820eea5e5ce9f60a5fd/src/rpc/rawtransaction.cpp#L1259-L1260>
         let raw_transaction_bytes = Vec::from_hex(raw_transaction_hex)
             .map_error(server::error::LegacyCode::Deserialization)?;
-        let raw_transaction =
-            Transaction::zcash_deserialize_bounded(&mut raw_transaction_bytes.as_slice())
-                .map_error(server::error::LegacyCode::Deserialization)?;
+        let mut raw_transaction_reader = raw_transaction_bytes.as_slice();
+        let raw_transaction = Transaction::zcash_deserialize_bounded(&mut raw_transaction_reader)
+            .map_error(server::error::LegacyCode::Deserialization)?;
+        // The submitted bytes must hold exactly one transaction.
+        raw_transaction_reader
+            .is_empty()
+            .then_some(())
+            .ok_or_error(
+                server::error::LegacyCode::Deserialization,
+                "unexpected bytes after the transaction",
+            )?;
 
         let transaction_hash = raw_transaction.hash();
 
@@ -4584,12 +4592,12 @@ where
 
         let subsidy = block_subsidy(height, &net, nsm_value_balance).map_misc_error()?;
 
-        let (lockbox_streams, mut funding_streams): (Vec<_>, Vec<_>) =
+        let (mut lockbox_streams, mut funding_streams): (Vec<_>, Vec<_>) =
             funding_stream_values(height, &net, subsidy)
                 .map_misc_error()?
                 .into_iter()
-                // Separate the funding streams into deferred and non-deferred streams
-                .partition(|(receiver, _)| matches!(receiver, FundingStreamReceiver::Deferred));
+                // Separate the funding streams into lockbox and non-lockbox streams
+                .partition(|(receiver, _)| receiver.is_lockbox());
 
         let [lockbox_total, funding_streams_total] =
             [&lockbox_streams, &funding_streams].map(|streams| {
@@ -4600,6 +4608,9 @@ where
                     .map(Zec::from)
                     .map_misc_error()
             });
+
+        // List the NU6 lockbox before the FDLDF lockbox, so the order doesn't depend on hashing.
+        lockbox_streams.sort_unstable_by_key(|(receiver, _)| !receiver.is_deferred());
 
         // Use the same funding stream order as zcashd
         funding_streams.sort_unstable_by_key(|(receiver, _funding_stream)| {
@@ -5209,7 +5220,7 @@ pub struct EndOfService {
 }
 
 /// Type alias for the array of `GetBlockchainInfoBalance` objects
-pub type BlockchainValuePoolBalances = [GetBlockchainInfoBalance; 6];
+pub type BlockchainValuePoolBalances = [GetBlockchainInfoBalance; 7];
 
 fn deserialize_blockchain_value_pool_balances<'de, D>(
     deserializer: D,
@@ -5238,20 +5249,31 @@ fn blockchain_value_pool_balances_from_vec<E>(
 where
     E: serde::de::Error,
 {
+    // Servers without the Ironwood or FDLDF pools leave them off the end.
+    let missing_delta = || {
+        value_pools
+            .iter()
+            .any(|pool| pool.value_delta().is_some() || pool.value_delta_zat().is_some())
+            .then(Amount::zero)
+    };
+
     match value_pools.len() {
         5 => {
-            let ironwood_delta = value_pools
-                .iter()
-                .any(|pool| pool.value_delta().is_some() || pool.value_delta_zat().is_some())
-                .then(Amount::zero);
-
-            value_pools.push(GetBlockchainInfoBalance::ironwood(
-                Amount::zero(),
-                ironwood_delta,
-            ));
+            let delta = missing_delta();
+            value_pools.push(GetBlockchainInfoBalance::ironwood(Amount::zero(), delta));
+            value_pools.push(GetBlockchainInfoBalance::fdldf(Amount::zero(), delta));
         }
-        6 => {}
-        len => return Err(E::invalid_length(len, &"five or six value pool balances")),
+        6 => {
+            let delta = missing_delta();
+            value_pools.push(GetBlockchainInfoBalance::fdldf(Amount::zero(), delta));
+        }
+        7 => {}
+        len => {
+            return Err(E::invalid_length(
+                len,
+                &"five, six or seven value pool balances",
+            ))
+        }
     }
 
     value_pools

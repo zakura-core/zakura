@@ -205,3 +205,164 @@ fn pq_inputs_and_outputs_are_transparent() {
         crate::transparent::CoinbaseSpendRestriction::DisallowCoinbaseSpend
     );
 }
+
+/// Exact ZIP 317 input/output byte sizes and action boundaries for PQ entries across
+/// CompactSize thresholds (252/253, 65,535/65,536), the single-key 7,858-byte spend,
+/// and the 42/43 PQ-output threshold beside one single-key input.
+///
+/// Properties: N-T15, PP-94, PP-95, PP-96.
+#[test]
+fn zip317_pq_input_and_output_size_vectors() {
+    // Each PQ input contributes 36 (outpoint) + 4 (sequence) + 2 (sighashInfo)
+    // + CompactSizeLen(L) + L bytes; P2PKH_STANDARD_INPUT_SIZE = 150.
+    for (script_len, expected_input_bytes, expected_actions) in [
+        (252usize, 295usize, 2u32),
+        (253, 298, 2),
+        (7_858, 7_903, 53),
+        (7_905, 7_950, 53), // 53 * 150 exactly
+        (7_906, 7_951, 54), // 53 * 150 + 1 -> 54 actions
+        (65_535, 65_580, 438),
+        (65_536, 65_583, 438),
+    ] {
+        let cs_len = if script_len < 253 {
+            1
+        } else if script_len <= 0xffff {
+            3
+        } else {
+            5
+        };
+        assert_eq!(42 + cs_len + script_len, expected_input_bytes);
+        assert_eq!(
+            conventional_actions(&pq_only_transaction(1, script_len, 0)),
+            expected_actions,
+            "script_len = {script_len}"
+        );
+    }
+
+    // One 7,858-byte single-key PQ input counts 53 input actions (7,903 bytes).
+    // 42 PQ outputs are 42 * 42 = 1,764 bytes -> ceil(1,764 / 34) = 52 <= 53 -> 53 actions.
+    // 43 PQ outputs are 43 * 42 = 1,806 bytes -> ceil(1,806 / 34) = 54 > 53 -> 54 actions.
+    assert_eq!(conventional_actions(&pq_only_transaction(1, 7_858, 42)), 53);
+    assert_eq!(conventional_actions(&pq_only_transaction(1, 7_858, 43)), 54);
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig { cases: 64, failure_persistence: None, ..Default::default() })]
+
+    /// Differential check: Zakura's ZIP 317 `conventional_actions` matches Common's
+    /// `FeeRule::standard()` action count (`fee_required / marginal_fee`) for mixed
+    /// legacy and PQ inputs and outputs.
+    ///
+    /// Properties: N-T15, PP-94, PP-95, PP-96.
+    #[test]
+    fn prop_zip317_conventional_actions_matches_common_fee_rule(
+        legacy_in_lens in proptest::collection::vec(0usize..=200, 0..=4),
+        legacy_out_lens in proptest::collection::vec(0usize..=64, 0..=4),
+        pq_in_lens in proptest::collection::vec(0usize..=8_000, 0..=4),
+        n_pq_out in 0usize..=10,
+    ) {
+        use crate::{
+            serialization::ZcashSerialize,
+            transaction::{v7::V7Fields, Hash},
+            transparent,
+        };
+        use zcash_primitives::transaction::fees::{
+            transparent::InputSize, zip317::FeeRule, FeeRule as _,
+        };
+        use zcash_protocol::consensus::{BlockHeight, MainNetwork};
+
+        let inputs: Vec<transparent::Input> = legacy_in_lens
+            .iter()
+            .enumerate()
+            .map(|(i, &len)| transparent::Input::PrevOut {
+                outpoint: transparent::OutPoint {
+                    hash: Hash([0x10 + i as u8; 32]),
+                    index: i as u32,
+                },
+                unlock_script: transparent::Script::new(&vec![0x51; len]),
+                sequence: u32::MAX,
+            })
+            .collect();
+        let outputs: Vec<transparent::Output> = legacy_out_lens
+            .iter()
+            .map(|&len| {
+                transparent::Output::new(
+                    Amount::try_from(1_000).unwrap(),
+                    transparent::Script::new(&vec![0x51; len]),
+                )
+            })
+            .collect();
+        let pq_inputs: Vec<transparent::PqInput> = pq_in_lens
+            .iter()
+            .enumerate()
+            .map(|(i, &len)| transparent::PqInput {
+                outpoint: transparent::OutPoint {
+                    hash: Hash([0x40 + i as u8; 32]),
+                    index: i as u32,
+                },
+                sequence: u32::MAX,
+                unlock_script: transparent::Script::new(&vec![0x51; len]),
+            })
+            .collect();
+        let pq_outputs: Vec<transparent::PqOutput> = (0..n_pq_out)
+            .map(|i| transparent::PqOutput {
+                value: Amount::try_from(1_000).unwrap(),
+                lock: transparent::PqLock {
+                    parameters: transparent::PqParameters::Bonsai,
+                    commitment: [i as u8; 32],
+                },
+            })
+            .collect();
+
+        let input_sizes: Vec<InputSize> = inputs
+            .iter()
+            .map(|i| InputSize::Known(i.zcash_serialized_size()))
+            .chain(pq_inputs.iter().map(|i| {
+                InputSize::Known(
+                    36 + 4
+                        + crate::transaction::v7::SIGHASH_INFO_V0.len()
+                        + i.unlock_script.zcash_serialized_size(),
+                )
+            }))
+            .collect();
+        let output_sizes: Vec<usize> = outputs
+            .iter()
+            .map(|o| o.zcash_serialized_size())
+            .chain(pq_outputs.iter().map(|_| transparent::PQ_OUTPUT_BYTES))
+            .collect();
+
+        let tx = Transaction::V7 {
+            network_upgrade: NetworkUpgrade::Nu8,
+            lock_time: LockTime::unlocked(),
+            expiry_height: Height(1),
+            inputs,
+            outputs,
+            sapling_shielded_data: None,
+            orchard_shielded_data: None,
+            ironwood_shielded_data: None,
+            v7_fields: Box::new(V7Fields {
+                pq_inputs,
+                pq_outputs,
+                ..V7Fields::default()
+            }),
+        };
+
+        let fee_rule = FeeRule::standard();
+        let common_fee = fee_rule
+            .fee_required(
+                &MainNetwork,
+                BlockHeight::from_u32(1),
+                input_sizes,
+                output_sizes,
+                0,
+                0,
+                0,
+                0,
+            )
+            .expect("common ZIP 317 fee calculation succeeds");
+        let common_actions =
+            u32::try_from(u64::from(common_fee) / u64::from(fee_rule.marginal_fee())).unwrap();
+
+        proptest::prop_assert_eq!(conventional_actions(&tx), common_actions);
+    }
+}

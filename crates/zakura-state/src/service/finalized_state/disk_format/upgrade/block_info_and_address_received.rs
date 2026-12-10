@@ -132,10 +132,15 @@ impl DiskFormatUpgrade for Upgrade {
                                 // the `AddressBalanceLocationInner` addition
                                 // operator) will ignore these dummy values when
                                 // adding balances during the merge operator.
-                                *address_balance_changes
+                                //
+                                // The received total saturates at `u64::MAX`, as the merge
+                                // operator's addition does: one block can respend a coin to
+                                // its own address many times.
+                                let received = address_balance_changes
                                     .entry(address)
                                     .or_insert_with(AddressBalanceLocationChange::empty)
-                                    .received_mut() += u64::from(output.value());
+                                    .received_mut();
+                                *received = received.saturating_add(u64::from(output.value()));
                             }
                         }
                     }

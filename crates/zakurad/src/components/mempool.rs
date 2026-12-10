@@ -391,11 +391,9 @@ fn peer_action(error: &TransactionError) -> PeerAction {
         | V7DeltaWithoutBundle(_)
         | V7UnbalancedValuePoolDeltas
         | V7FeeAddsValue
+        | V7NsmAddsValue
         | V7RuleViolated(_)
         | V7TransparentDeltaMismatch => Ban,
-
-        // A peer one block ahead can relay a valid spend across activation.
-        V7PqNotActive => Cooldown,
 
         // Spends that repeat inside one transaction, and an expiry height above
         // the maximum. Spends that conflict with the chain or the mempool fail

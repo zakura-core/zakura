@@ -4,7 +4,7 @@ expression: json
 ---
 {
   "in_active_chain": true,
-  "hex": "07000080f7ffffff9230e142e8030000030000e09a37dfffffffff0100103ec82000000000050010270000000000000200000e00012065c8200000000001510000010036e803000040be4025000000000100c0687804000000000af09f8cb83a20706f6f6c0201020300abababababababababababababababab00",
+  "hex": "0700008020a387879230e142e8030000030000e09a37dfffffffff0100103ec82000000000050010270000000000000200000e00012065c8200000000001510000010036e803000040be4025000000000100c0687804000000000af09f8cb83a20706f6f6c0201020300abababababababababababababababab00",
   "height": 1000,
   "confirmations": 1,
   "vin": [],
@@ -77,11 +77,11 @@ expression: json
   "valueBalance": 0.0,
   "valueBalanceZat": 0,
   "size": 123,
-  "txid": "4a66adda2d886da64b986abbdbd238770297cbb1f821d41177504604defe8db7",
+  "txid": "3cc5bd3fd5c3e40422fe8f88c1189da93d0697c200578a74ca2fa8b936f59552",
   "authdigest": "91220e8ae1fb8984cb269ffed543d3997e8fa7fd321bce1a1d0a8e3e681b89a5",
   "overwintered": true,
   "version": 7,
-  "versiongroupid": "fffffff7",
+  "versiongroupid": "8787a320",
   "locktime": 0,
   "expiryheight": 1000
 }

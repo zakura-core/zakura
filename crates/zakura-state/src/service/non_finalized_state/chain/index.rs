@@ -152,14 +152,8 @@ impl BlockTransparentTransfers {
                 let Some(address) = output.address(network) else {
                     continue;
                 };
-                let value = output.value();
                 let transfers = by_address.entry(AddressKey::new(address)).or_default();
-                transfers.balance = (transfers.balance
-                    + value
-                        .constrain()
-                        .expect("NonNegative values are always valid NegativeAllowed values"))
-                .expect("total UTXO value has already been checked");
-                transfers.received += u64::from(value);
+                transfers.receive(output.value());
                 transfers.created.push(OutputLocation::from_usize(
                     block.height,
                     transaction_index,
@@ -227,13 +221,17 @@ impl BlockTransparentTransfers {
 
 impl AddressBlockTransfers {
     /// Adds a created output's `value` to the balance and the received total.
+    ///
+    /// The received total saturates at `u64::MAX`, as the finalized index does. Coins that
+    /// one block respends to the same address or key count again each time, so the total
+    /// is not bounded by the money supply.
     fn receive(&mut self, value: Amount<NonNegative>) {
         self.balance = (self.balance
             + value
                 .constrain()
                 .expect("NonNegative values are always valid NegativeAllowed values"))
         .expect("total UTXO value has already been checked");
-        self.received += u64::from(value);
+        self.received = self.received.saturating_add(u64::from(value));
     }
 
     /// Subtracts a spent output's `value` from the balance.

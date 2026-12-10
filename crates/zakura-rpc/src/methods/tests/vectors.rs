@@ -6233,13 +6233,14 @@ const ORCHARD_AND_PQ_REVISION_0: &str = "u1h7aznc9n50mqxgr9mfmf4wpqcmaduvn7vwqr7
 /// `nonzero_padding_bits` case of Common's shared PQ address vectors.
 const NONZERO_PADDING_BITS: &str = "tu1hqlp6sxr2sqh6xv5v77f6hgn6gysr4ag9psen325xfr26fs7a0tcdq7gf677vnh5d6sctj5lmc25f5k5xrp6lms3dpwpxvtmsk";
 
-/// Encodes `items` as a Mainnet Revision 2 address.
+/// Encodes `items` as a Mainnet Revision 2 address under Common's Consumer rules
+/// (which allow an unknown receiver beside a PQ receiver).
 fn mainnet_r2_address(
     items: Vec<zcash_address::unified::Uitem<zcash_address::unified::Receiver>>,
 ) -> String {
     use zcash_address::unified::{Address, Encoding, Revision};
 
-    Address::try_from_items(Revision::R2, items)
+    Address::try_from_decoded_items(Revision::R2, items)
         .expect("the items form a valid Revision 2 address")
         .encode(&NetworkType::Main)
 }

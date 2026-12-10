@@ -2700,6 +2700,12 @@ async fn regtest_v7_transactions_across_nu8() -> Result<()> {
     common::zip248::v7_transactions_across_nu8_test().await
 }
 
+/// Four 10-of-20 inputs fit the default mempool limit and a fifth exceeds it.
+#[tokio::test(flavor = "multi_thread")]
+async fn regtest_four_input_threshold_payment() -> Result<()> {
+    common::zip248::threshold::four_input_payment().await
+}
+
 /// Mines a ZIP 248 v7 coinbase that pays a unified miner address through Ironwood.
 #[tokio::test(flavor = "multi_thread")]
 async fn regtest_v7_coinbase_pays_ironwood() -> Result<()> {
@@ -4510,8 +4516,8 @@ fn retired_seed_ids_never_stop_startup() -> Result<()> {
     Ok(())
 }
 
-/// A PQ output is funded and spent through RPC admission and mining once PQ inputs and
-/// outputs activate, and refused before that.
+/// A PQ output is funded and spent through RPC admission and mining from the NU8 activation
+/// height, which activates PQ inputs and outputs, and refused before that.
 #[tokio::test(flavor = "multi_thread")]
 async fn regtest_pq_mempool_and_template() -> Result<()> {
     tokio::time::timeout(

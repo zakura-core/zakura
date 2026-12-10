@@ -218,8 +218,11 @@ impl FromDisk for BlockInfo {
 
         let bytes = bytes.as_ref();
 
-        // We want to be forward-compatible, so this must work even if the
-        // size of the buffer is larger than expected.
+        // Historical `BlockInfo` layouts have exact frozen widths (44, 52, 60 bytes); only the
+        // current layout (`FDLDF_BLOCK_INFO_LEN..`) tolerates trailing bytes appended by a later
+        // format for downgrade/forward compatibility. Matching exact widths on legacy arms stops
+        // truncated rows (e.g. a 67-byte truncated v35 row) from silently decoding as an older
+        // format with zeroed pools.
         match bytes.len() {
             FDLDF_BLOCK_INFO_LEN.. => {
                 let value_pools =
@@ -232,7 +235,7 @@ impl FromDisk for BlockInfo {
                 );
                 BlockInfo::new(value_pools, size)
             }
-            NU7_BLOCK_INFO_LEN.. => {
+            NU7_BLOCK_INFO_LEN => {
                 let value_pools =
                     ValueBalance::<NonNegative>::from_bytes(&bytes[..NU7_VALUE_BALANCE_LEN])
                         .expect("must work for 56 bytes");
@@ -243,7 +246,7 @@ impl FromDisk for BlockInfo {
                 );
                 BlockInfo::new(value_pools, size)
             }
-            IRONWOOD_BLOCK_INFO_LEN.. => {
+            IRONWOOD_BLOCK_INFO_LEN => {
                 let value_pools =
                     ValueBalance::<NonNegative>::from_bytes(&bytes[..IRONWOOD_VALUE_BALANCE_LEN])
                         .expect("must work for 48 bytes");
@@ -254,7 +257,7 @@ impl FromDisk for BlockInfo {
                 );
                 BlockInfo::new(value_pools, size)
             }
-            NU6_1_BLOCK_INFO_LEN.. => {
+            NU6_1_BLOCK_INFO_LEN => {
                 let value_pools =
                     ValueBalance::<NonNegative>::from_bytes(&bytes[..NU6_1_VALUE_BALANCE_LEN])
                         .expect("must work for 40 bytes");

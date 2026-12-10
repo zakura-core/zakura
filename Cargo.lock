@@ -3453,7 +3453,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-mempool"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "eyre",
@@ -3669,7 +3669,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-quic"
-version = "2.0.0"
+version = "3.0.0"
 dependencies = [
  "blake2b_simd",
  "bytes",
@@ -4076,7 +4076,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-utils"
-version = "2.4.1"
+version = "2.5.0"
 dependencies = [
  "clap",
  "eyre",

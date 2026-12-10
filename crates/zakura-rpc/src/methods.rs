@@ -2627,9 +2627,17 @@ where
         // <https://github.com/zcash/zcash/blob/99ad6fdc3a549ab510422820eea5e5ce9f60a5fd/src/rpc/rawtransaction.cpp#L1259-L1260>
         let raw_transaction_bytes = Vec::from_hex(raw_transaction_hex)
             .map_error(server::error::LegacyCode::Deserialization)?;
-        let raw_transaction =
-            Transaction::zcash_deserialize_bounded(&mut raw_transaction_bytes.as_slice())
-                .map_error(server::error::LegacyCode::Deserialization)?;
+        let mut raw_transaction_reader = raw_transaction_bytes.as_slice();
+        let raw_transaction = Transaction::zcash_deserialize_bounded(&mut raw_transaction_reader)
+            .map_error(server::error::LegacyCode::Deserialization)?;
+        // The submitted bytes must hold exactly one transaction.
+        raw_transaction_reader
+            .is_empty()
+            .then_some(())
+            .ok_or_error(
+                server::error::LegacyCode::Deserialization,
+                "unexpected bytes after the transaction",
+            )?;
 
         let transaction_hash = raw_transaction.hash();
 

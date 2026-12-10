@@ -145,6 +145,24 @@ check_version_level() {
   case "$base" in
     "$((major + 1)).0.0" | "${major}.$((minor + 1)).0" | "${major}.${minor}.$((patch + 1))") return 0 ;;
   esac
+  # The node binary can ship on GitHub without a crates.io upload. Its next
+  # patch follows that release when the tag contains the matching package.
+  if [ "$crate" = zakura ]; then
+    IFS=. read -r major minor patch <<<"$base"
+    if (( patch > 0 )); then
+      local previous="${major}.${minor}.$((patch - 1))"
+      if git show "refs/tags/v${previous}:crates/zakurad/Cargo.toml" 2>/dev/null |
+        awk -v expected="$previous" '
+          /^\[/ { package = ($0 == "[package]") }
+          package && $1 == "name" && $3 == "\"zakura\"" { node = 1 }
+          package && $1 == "version" && $3 == "\"" expected "\"" { version = 1 }
+          END { exit !(node && version) }
+        '; then
+        echo "  zakura@$base follows tagged binary release v$previous"
+        return 0
+      fi
+    fi
+  fi
   printf 'ERROR: %s is at %s, more than one release step above its newest stable release %s; collapse the pending bumps into a single step\n' \
     "$crate" "$version" "$latest" >&2
   oversized=1

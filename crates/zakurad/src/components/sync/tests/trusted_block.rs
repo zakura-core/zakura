@@ -7,6 +7,7 @@ mod native;
 mod pow;
 mod wire;
 
+use chrono::Utc;
 use futures::FutureExt;
 use http_body_util::{BodyExt, Full};
 use hyper::{body::Bytes, Request as HttpRequest, StatusCode};
@@ -31,7 +32,9 @@ use zakura_chain::{
     transparent::Address,
 };
 use zakura_consensus::{router::RouterError, Request as VerifyRequest};
-use zakura_network::{types::PeerServices, P2pStack, Request, Response};
+use zakura_network::{
+    address_book_peers::AddressBookPeers, types::PeerServices, P2pStack, Request, Response,
+};
 use zakura_rpc::{
     client::{BlockTemplateTimeSource, SubmitBlockResponse},
     methods::RpcImpl,
@@ -283,6 +286,17 @@ impl Node {
         )
         .await;
         let p2p = address_book.lock().unwrap().local_listener_socket_addr();
+        // `init` returns before its startup dials finish. Tests submit as soon as a
+        // seeded node exists, so wait here for the seed's handshake.
+        if seed.is_some() {
+            timeout(Duration::from_secs(20), async {
+                while address_book.recently_live_peers(Utc::now()).is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the seed listens on loopback, so its handshake finishes in time");
+        }
         let (sync, mut recent) = SyncStatus::new();
         SyncStatus::sync_close_to_tip(&mut recent);
         let (mut pool, _) = Mempool::new(

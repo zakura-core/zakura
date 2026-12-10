@@ -710,6 +710,10 @@ impl ChainTipChange {
         // upgrade, but it has the same memory-pool requirement: once the chain tip
         // reaches its activation height, the mempool must drop any transactions
         // that are no longer valid under the new rule. So we also reset there.
+        //
+        // Post-quantum (PQ) inputs and outputs activate with NU8, so the network upgrade
+        // reset covers them: the pool is checked again under the new rules rather than
+        // carried across.
         // The next height is what the mempool verifies against; it always exists because the
         // chain tip height is far below `Height::MAX`.
         // TODO: confirm whether resetting at `activation_height - 1` (the `.next()` semantics

@@ -10,7 +10,8 @@ use crate::{
 };
 
 use super::{
-    decode, rejection::coinbase_payload, transparent_effects, transparent_envelope, Envelope,
+    decode, drop_input, rejection::coinbase_payload, transparent_effects, transparent_envelope,
+    Envelope,
 };
 
 /// The encoding of the null previous output.
@@ -27,12 +28,11 @@ fn null_outpoint() -> [u8; 36] {
 pub(super) fn v7_coinbase_envelope(height: u32) -> Envelope {
     let mut envelope = Envelope::empty();
     let mut outputs_only = transparent_effects(null_outpoint(), 0);
-    outputs_only.drain(..41);
-    outputs_only.insert(0, 0);
+    drop_input(&mut outputs_only);
     envelope.effects.push((0, 0, outputs_only));
     envelope
         .effects
-        .push((1, 0, coinbase_payload(height, 10, 0, b"miner", &[], None)));
+        .push((1, 0, coinbase_payload(height, 10, &[], b"miner", &[], None)));
     envelope
 }
 

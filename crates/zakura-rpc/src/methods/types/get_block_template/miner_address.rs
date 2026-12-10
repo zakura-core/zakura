@@ -46,6 +46,17 @@ impl MinerAddress {
         zaddr.convert_if_network(params.network_type())
     }
 
+    /// Returns the transparent receiver a coinbase can pay, if the address has one.
+    ///
+    /// A TEX address has none, because coinbases don't pay TEX addresses.
+    pub fn transparent_receiver(&self) -> Option<TransparentAddress> {
+        match self {
+            Self::Transparent(addr) => Some(*addr),
+            Self::Unified { transparent, .. } => *transparent,
+            Self::Sapling(_) | Self::Tex(_) => None,
+        }
+    }
+
     /// Decodes an encoded address, returning `None` on any error.
     #[cfg(test)]
     pub(crate) fn decode<P: consensus::Parameters>(params: &P, s: &str) -> Option<Self> {
@@ -82,6 +93,17 @@ impl TryFromAddress for MinerAddress {
         // The unified decoder checks only receiver typecodes and lengths, so the receiver
         // bytes must be validated here instead of assumed canonical.
         for item in ua.items_as_parsed() {
+            let item = match item {
+                unified::Uitem::Data(receiver) => receiver,
+                // The node cannot enforce an address's expiry against the blocks it
+                // mines, so a miner address that carries one is refused rather than
+                // paid after it lapses. The decoder has already rejected unknown
+                // MUST-understand items, and the rest carry nothing a payer needs.
+                unified::Uitem::Metadata(
+                    unified::MetadataItem::ExpiryHeight(_) | unified::MetadataItem::ExpiryTime(_),
+                ) => return Err("Unified miner address must not carry an expiry".into()),
+                unified::Uitem::Metadata(_) => continue,
+            };
             match item {
                 unified::Receiver::Orchard(data) => {
                     orchard = Some(
@@ -101,8 +123,19 @@ impl TryFromAddress for MinerAddress {
                 unified::Receiver::P2sh(data) => {
                     transparent = Some(TransparentAddress::ScriptHash(*data));
                 }
+                // A post-quantum receiver is never the miner-reward destination. The node
+                // cannot build the coinbase output that pays one, and such an output is
+                // invalid before PQ activation. A unified miner address offering nothing
+                // else payable fails the check below.
+                unified::Receiver::PqTransparent(_) => {}
                 unified::Receiver::Unknown { .. } => {}
             }
+        }
+
+        // A Revision 0 address always holds a shielded receiver, but a Revision 2 `tu`
+        // address can hold only receivers the node never pays, such as a post-quantum one.
+        if orchard.is_none() && sapling.is_none() && transparent.is_none() {
+            return Err("Unified miner address has no receiver the node can pay".into());
         }
 
         Ok(Self::Unified {

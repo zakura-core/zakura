@@ -20,17 +20,17 @@ use zakura_chain::{
     transaction::{LockTime, Transaction},
     transparent,
 };
+use zakura_script::{p2sh_sigop_count, pq_sigop_count, Sigops as _};
 use zcash_script::script::{self, Evaluable as _};
 
 use crate::error::TransactionError;
 
-/// Rejects v1 to v3 transactions, and v7 transactions until ZIP 248 validation is
-/// implemented, since this node has no verifier for them.
+/// Rejects v1 to v3 transactions, since this node has no verifier for them.
 ///
 /// This runs first among the quick checks so that the mempool's unconditional ban
 /// for the wrong version is never replaced by a tip-dependent chain error.
 pub fn version_has_a_verifier(tx: &Transaction) -> Result<(), TransactionError> {
-    if !(4..=6).contains(&tx.version()) {
+    if !(4..=7).contains(&tx.version()) {
         return Err(TransactionError::WrongVersion);
     }
     Ok(())
@@ -135,11 +135,28 @@ pub fn lock_time_has_passed(
 ///
 /// <https://zips.z.cash/protocol/protocol.pdf#txnconsensus>
 ///
+/// ZIP 248 adds, for v7 transactions, a coinbase bundle to the input-side conditions and
+/// a positive ZIP 233 amount to the output-side conditions:
+///
+/// > [NU6.3 onward] If effectiveVersion ≥ 6, at least one of these input-side conditions
+/// > MUST be satisfied: effectiveVersion ≥ 7 and mEffectBundles contains an entry with
+/// > bundleType = CoinbaseBundleId; [...]
+///
+/// > [NU6.3 onward] If effectiveVersion ≥ 6, at least one of these output-side conditions
+/// > MUST be satisfied: [...] zip233_amount > 0, as defined in ZIP 233.
+///
+/// <https://zips.z.cash/zip-0248#changes-to-the-protocol-specification>
+///
 /// This check counts both `Coinbase` and `PrevOut` transparent inputs.
 pub fn has_inputs_and_outputs(tx: &Transaction) -> Result<(), TransactionError> {
-    if !tx.has_transparent_or_shielded_inputs() {
+    // ZIP 233's NSM bundle removes `zip233_amount` from the transparent transaction value
+    // pool, so its delta is the negated amount.
+    let zip233_amount_is_positive = tx
+        .v7_fields()
+        .is_some_and(|fields| i64::from(fields.value_deltas.nsm) < 0);
+    if !tx.has_transparent_or_shielded_inputs() && tx.v7_coinbase().is_none() {
         Err(TransactionError::NoInputs)
-    } else if !tx.has_transparent_or_shielded_outputs() {
+    } else if !tx.has_transparent_or_shielded_outputs() && !zip233_amount_is_positive {
         Err(TransactionError::NoOutputs)
     } else {
         Ok(())
@@ -258,6 +275,13 @@ pub(super) fn shielded_proof_size_is_canonical(tx: &Transaction) -> Result<(), T
 /// <https://zips.z.cash/protocol/protocol.pdf#txnconsensus>
 pub fn coinbase_tx_no_prevout_joinsplit_spend(tx: &Transaction) -> Result<(), TransactionError> {
     if tx.is_coinbase() {
+        // Before v7, a coinbase transaction's only input is its coinbase input. A v7
+        // coinbase transaction has a coinbase bundle instead, and ZIP 248 requires:
+        //
+        // > A coinbase transaction MUST NOT spend any transparent output.
+        if tx.version() >= 7 && tx.has_transparent_inputs() {
+            return Err(TransactionError::CoinbaseHasTransparentInput);
+        }
         if tx.joinsplit_count() > 0 {
             return Err(TransactionError::CoinbaseHasJoinSplit);
         } else if tx.sapling_spends_per_anchor().count() > 0 {
@@ -277,6 +301,30 @@ pub fn coinbase_tx_no_prevout_joinsplit_spend(tx: &Transaction) -> Result<(), Tr
         }
     }
 
+    Ok(())
+}
+
+/// Checks that no transparent input of a non-coinbase transaction spends the null
+/// previous output.
+///
+/// # Consensus
+///
+/// > A transparent input in a non-coinbase transaction MUST NOT have a null prevout.
+///
+/// <https://zips.z.cash/protocol/protocol.pdf#txnconsensus>
+///
+/// Before v7, decoding reads a null prevout as a coinbase input, which
+/// [`Transaction::is_valid_non_coinbase`] rejects. A v7 transaction has no coinbase
+/// inputs, so it decodes a null prevout as a spend. Callers run this before looking up
+/// spent outputs, because no lookup can find the null previous output.
+pub fn non_coinbase_has_no_null_prevout(tx: &Transaction) -> Result<(), TransactionError> {
+    if !tx.is_coinbase()
+        && tx
+            .spent_outpoints()
+            .any(|outpoint| outpoint == transparent::OutPoint::NULL)
+    {
+        return Err(TransactionError::NonCoinbaseHasNullPrevout);
+    }
     Ok(())
 }
 
@@ -384,6 +432,60 @@ pub fn coinbase_has_no_orchard_shielded_data(
     if height >= nu6_3_activation_height && tx.is_coinbase() && tx.orchard_shielded_data().is_some()
     {
         return Err(TransactionError::CoinbaseHasOrchardShieldedData);
+    }
+
+    Ok(())
+}
+
+/// Checks that a transaction adds no value to the Sapling pool from NU8 activation.
+///
+/// # Consensus
+///
+/// > [NU8 onward]: v^SaplingPoolBalance MUST be nonnegative.
+///
+/// <https://zips.z.cash/zip-0219#consensus-rules>
+///
+/// A transaction without Sapling data has a zero balance. Sapling-to-Sapling transfers
+/// and withdrawals stay valid.
+pub fn disabled_add_to_sapling_pool(
+    tx: &Transaction,
+    height: Height,
+    network: &Network,
+) -> Result<(), TransactionError> {
+    // Reading the balance is cheaper than looking up NU8, and most transactions pass it.
+    if tx.sapling_value_balance().sapling_amount() < Amount::<NegativeAllowed>::zero()
+        && NetworkUpgrade::Nu8
+            .activation_height(network)
+            .is_some_and(|nu8| height >= nu8)
+    {
+        return Err(TransactionError::DisabledAddToSaplingPool);
+    }
+
+    Ok(())
+}
+
+/// Checks that a coinbase transaction has no Sapling outputs from NU8 activation.
+///
+/// # Consensus
+///
+/// > [NU8 onward]: A coinbase transaction MUST NOT contain any Sapling Output
+/// > descriptions; that is, `nOutputsSapling` MUST be zero.
+///
+/// <https://zips.z.cash/zip-0219#consensus-rules>
+///
+/// This also rejects zero-valued outputs, which [`disabled_add_to_sapling_pool`] allows.
+pub fn coinbase_has_no_sapling_outputs(
+    tx: &Transaction,
+    height: Height,
+    network: &Network,
+) -> Result<(), TransactionError> {
+    if tx.is_coinbase()
+        && tx.sapling_outputs().next().is_some()
+        && NetworkUpgrade::Nu8
+            .activation_height(network)
+            .is_some_and(|nu8| height >= nu8)
+    {
+        return Err(TransactionError::CoinbaseHasSaplingOutputs);
     }
 
     Ok(())
@@ -708,6 +810,9 @@ pub fn tx_transparent_coinbase_spends_maturity(
 // public ones are defined here over that copy, not re-exported, because the
 // semver check does not see a re-export from another crate.
 
+/// See [`zakura_script::standard::MAX_STANDARD_TX_SIGOPS`].
+pub const MAX_STANDARD_TX_SIGOPS: u32 = zakura_script::standard::MAX_STANDARD_TX_SIGOPS;
+
 /// See [`zakura_script::standard::MAX_P2SH_SIGOPS`].
 pub const MAX_P2SH_SIGOPS: u32 = zakura_script::standard::MAX_P2SH_SIGOPS;
 
@@ -737,13 +842,11 @@ pub(super) use zakura_script::standard::{
 /// by `Storage::reject_if_non_standard_tx()`; this is a subset of the checks
 /// in that function.
 ///
+/// The checks bound each legacy input's scripts. [`mempool_standard_sigops`] then bounds the
+/// transaction's total signature operations.
+///
 /// `spent_outputs` must contain the output spent by each of the transaction's transparent inputs,
-/// in input order.
-///
-/// # Correctness
-///
-/// `spent_outputs.len()` must equal the number of transparent inputs in `tx`: if the lengths
-/// differ, `zip()` silently truncates, and some inputs are not checked.
+/// in input order. An error is returned if its length differs from the number of inputs.
 pub fn mempool_standard_input_scripts(
     tx: &Transaction,
     spent_outputs: &[transparent::Output],
@@ -776,8 +879,61 @@ pub fn mempool_standard_input_scripts(
 
     // Rule: all transparent inputs must pass `AreInputsStandard()` checks:
     // https://github.com/zcash/zcash/blob/v6.11.0/src/policy/policy.cpp#L137
-    if !are_inputs_standard(tx, spent_outputs) {
+    if !zakura_script::standard::are_inputs_standard(tx, spent_outputs) {
         return Err(TransactionError::NonStandardInputs);
+    }
+
+    Ok(())
+}
+
+/// Rejects a transaction whose post-quantum (PQ) inputs are non-standard, before the
+/// expensive verification of their signatures.
+///
+/// `spent_pq_outputs` are the PQ coins the PQ inputs spend, in PQ input order. The
+/// legacy scriptSig size and push-only rules do not apply to PQ inputs, whose single
+/// signature is larger than the standard scriptSig limit. PQ inputs have their own
+/// standard size limit, and consensus requires them to be push-only. See
+/// [`zakura_script::standard::are_pq_inputs_standard`].
+///
+/// An input that does not reveal its coin's committed script fails with the PQ script error
+/// that block verification returns, so its relayer is penalized like for any other script
+/// failure.
+pub fn mempool_standard_pq_inputs(
+    tx: &Transaction,
+    spent_pq_outputs: &[transparent::PqOutput],
+) -> Result<(), TransactionError> {
+    if !zakura_script::standard::are_pq_inputs_standard(tx, spent_pq_outputs)? {
+        return Err(TransactionError::NonStandardInputs);
+    }
+    Ok(())
+}
+
+/// Rejects a mempool transaction whose total signature operations exceed
+/// [`MAX_STANDARD_TX_SIGOPS`], before the expensive verification of its scripts.
+///
+/// The total counts each operation once: the legacy sigops of the transaction's scripts, the
+/// sigops of the P2SH redeem scripts its legacy inputs reveal, and the signature checks of its
+/// post-quantum (PQ) inputs. The mempool's storage checks the same total on the verified
+/// transaction, so a transaction this check accepts never fails there on its sigops. The
+/// per-input limits alone leave the total unbounded, because a transaction can spend many
+/// inputs that are each within them.
+///
+/// Run it after [`mempool_standard_input_scripts`] and [`mempool_standard_pq_inputs`], which
+/// check that `spent_outputs` and `spent_pq_outputs` match the inputs.
+pub fn mempool_standard_sigops(
+    tx: &Transaction,
+    spent_outputs: &[transparent::Output],
+    spent_pq_outputs: &[transparent::PqOutput],
+) -> Result<(), TransactionError> {
+    // Rule: the signature operations of the whole transaction must be within the standard
+    // limit. zcashd checks the legacy and P2SH total before `ContextualCheckInputs()`:
+    // https://github.com/zcash/zcash/blob/v6.11.0/src/main.cpp#L1903
+    let sigops = tx
+        .sigops()
+        .saturating_add(p2sh_sigop_count(tx, spent_outputs))
+        .saturating_add(pq_sigop_count(tx, spent_pq_outputs));
+    if sigops > MAX_STANDARD_TX_SIGOPS {
+        return Err(TransactionError::NonStandardSigops { sigops });
     }
 
     Ok(())

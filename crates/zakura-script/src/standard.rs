@@ -17,11 +17,22 @@ mod tests;
 /// <https://github.com/zcash/zcash/blob/v6.11.0/src/policy/policy.h#L20>
 pub const MAX_P2SH_SIGOPS: u32 = 15;
 
+/// The maximum number of signature operations in a standard transaction, counting both its
+/// legacy sigops and the sigops of the P2SH redeem scripts it spends.
+///
+/// This is zcashd's `MAX_STANDARD_TX_SIGOPS` standardness (policy) constant:
+/// <https://github.com/zcash/zcash/blob/v6.11.0/src/policy/policy.h#L22>
+pub const MAX_STANDARD_TX_SIGOPS: u32 = 4000;
+
 /// The maximum size in bytes of the scriptSig of a standard transaction input.
 ///
 /// This is zcashd's `MAX_STANDARD_SCRIPTSIG_SIZE` standardness (policy) constant:
 /// <https://github.com/zcash/zcash/blob/v6.11.0/src/policy/policy.cpp#L92-L99>
 pub const MAX_STANDARD_SCRIPTSIG_SIZE: usize = 1650;
+
+/// The relay limit rounds twenty signature pushes plus the largest pushed body up
+/// to the next KiB, leaving 609 bytes for other arguments, including empty signature slots.
+pub const MAX_STANDARD_PQ_SCRIPTSIG_SIZE: usize = 163 * 1024;
 
 /// Classify a script using the `zcash_script` solver.
 ///
@@ -98,6 +109,9 @@ pub fn count_script_push_ops(script_bytes: &[u8]) -> usize {
 ///
 /// Callers must ensure `spent_outputs.len()` matches the number of transparent inputs.
 /// If the lengths differ, `false` is returned.
+///
+/// These rules cover the legacy transparent inputs only: the inputs of the post-quantum
+/// (PQ) bundle have their own, see [`are_pq_inputs_standard`].
 pub fn are_inputs_standard(tx: &Transaction, spent_outputs: &[transparent::Output]) -> bool {
     if tx.inputs().len() != spent_outputs.len() {
         return false;
@@ -171,4 +185,38 @@ pub fn are_inputs_standard(tx: &Transaction, spent_outputs: &[transparent::Outpu
         }
     }
     true
+}
+
+/// Returns `true` if every input of the transaction's post-quantum (PQ) bundle is
+/// standard, given the PQ coins they spend in PQ input order.
+///
+/// A PQ input is standard when its script is at most [`MAX_STANDARD_PQ_SCRIPTSIG_SIZE`]
+/// bytes. The interpreter already limits execution to [`zcash_script::pq::MAX_INPUT_CHECKS`]
+/// signature checks per input, so relay needs no stricter check limit.
+///
+/// # Errors
+///
+/// Returns [`Error::Pq`](crate::Error::Pq) if an input does not reveal the script its coin
+/// commits to as a well-formed push-only script. Consensus rejects that input, so it is
+/// invalid rather than non-standard.
+pub fn are_pq_inputs_standard(
+    tx: &Transaction,
+    spent_pq_outputs: &[transparent::PqOutput],
+) -> Result<bool, crate::Error> {
+    let inputs = tx.pq_inputs();
+    if inputs.len() != spent_pq_outputs.len() {
+        return Ok(false);
+    }
+    let mut standard = true;
+    for (input, output) in inputs.iter().zip(spent_pq_outputs) {
+        let script = input.unlock_script.as_raw_bytes();
+        zcash_transparent::pq::output::PqOutput::new(
+            output.lock.parameters.into(),
+            output.lock.commitment,
+        )
+        .authenticate_spend(script)
+        .map_err(|error| crate::Error::Pq(error.to_string()))?;
+        standard &= script.len() <= MAX_STANDARD_PQ_SCRIPTSIG_SIZE;
+    }
+    Ok(standard)
 }

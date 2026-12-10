@@ -359,15 +359,16 @@ pub struct VerifiedUnminedTx {
     /// The number of legacy transparent signature operations in this transaction.
     ///
     /// This is the legacy sigop count only (`GetLegacySigOpCount()`).
-    /// The mempool adds P2SH sigops (`GetP2SHSigOpCount()`) when checking
-    /// `MAX_STANDARD_TX_SIGOPS`.
+    /// The mempool adds `p2sh_sigop_count` when checking `MAX_STANDARD_TX_SIGOPS`.
     pub legacy_sigop_count: u32,
 
-    /// The number of P2SH redeem-script signature operations in this transaction.
+    /// The number of signature operations in this transaction's inputs: the sigops of the P2SH
+    /// redeem scripts its legacy inputs reveal, plus the signature checks of its post-quantum
+    /// (PQ) inputs.
     ///
-    /// This mirrors zcashd's `GetP2SHSigOpCount()`. It must be added to `legacy_sigop_count` for
-    /// the block-level `MAX_BLOCK_SIGOPS` check and for `getblocktemplate` sigop budgeting,
-    /// matching zcashd's consensus behavior.
+    /// The P2SH part mirrors zcashd's `GetP2SHSigOpCount()`. The count must be added to
+    /// `legacy_sigop_count` for the block-level `MAX_BLOCK_SIGOPS` check and for
+    /// `getblocktemplate` sigop budgeting, matching zcashd's consensus behavior.
     pub p2sh_sigop_count: u32,
 
     /// The number of conventional actions for `transaction`, as defined by [ZIP-317].
@@ -428,7 +429,7 @@ impl fmt::Display for VerifiedUnminedTx {
 
 impl VerifiedUnminedTx {
     /// Create a new verified unmined transaction from an unmined transaction, its miner fee, its
-    /// legacy and P2SH sigop counts, and the spent outputs for its transparent inputs.
+    /// legacy and input sigop counts, and the spent outputs for its transparent inputs.
     pub fn new(
         transaction: UnminedTx,
         miner_fee: Amount<NonNegative>,
@@ -456,8 +457,8 @@ impl VerifiedUnminedTx {
         })
     }
 
-    /// The total number of transparent signature operations for block-level accounting: legacy +
-    /// P2SH.
+    /// The total number of transparent signature operations for block-level accounting: legacy,
+    /// P2SH redeem scripts, and post-quantum (PQ) input checks.
     ///
     /// This is the value that must be used for the consensus `MAX_BLOCK_SIGOPS` limit and for
     /// `getblocktemplate` sigop budgeting.

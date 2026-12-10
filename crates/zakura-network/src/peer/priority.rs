@@ -63,19 +63,22 @@ pub fn address_is_valid_for_inbound_listeners(
 ) -> Result<(), &'static str> {
     // TODO: make private IP addresses an error unless a debug config is set (#3117)
 
+    let network = network.into();
+
     // A port does not identify the network; message framing checks network magic.
     if network
-        .into()
+        .as_ref()
         .is_some_and(|network| listener_addr.port() == network.default_port())
     {
         return Ok(());
     }
 
-    // Ignore ports used by potentially compatible nodes: other coins and unsupported Zcash regtest.
-    if listener_addr.port() == 18344 {
-        return Err(
-            "invalid peer port: port is for Regtest, but Zakura does not support that network",
-        );
+    // Reject ports used by potentially compatible nodes on other networks.
+    // Regtest returns early above, because its default port is 18344. Without a network,
+    // 18344 may be Regtest's own port, so only a known non-Regtest network rejects it.
+    // The address book checks each peer against its network before storing it.
+    if listener_addr.port() == 18344 && network.is_some() {
+        return Err("invalid peer port: port is for Regtest, but this node is not on Regtest");
     } else if [8033, 18033, 16125, 26125].contains(&listener_addr.port()) {
         // These coins use the same network magic numbers as Zcash, so we have to reject them by port:
         // - ZClassic: 8033/18033
@@ -108,6 +111,37 @@ mod tests {
                     network.clone()
                 )
                 .is_err());
+            }
+        }
+    }
+
+    /// Regtest accepts its own 18344 port, and other networks reject it.
+    #[test]
+    fn regtest_port_is_valid_only_on_regtest() {
+        let regtest_addr = SocketAddr::from(([127, 0, 0, 1], 18344));
+        let regtest = Network::new_regtest(Default::default());
+        assert!(
+            address_is_valid_for_outbound_connections(regtest_addr.into(), regtest.clone()).is_ok()
+        );
+        assert!(address_is_valid_for_inbound_listeners(regtest_addr, regtest.clone()).is_ok());
+
+        for network in [Network::Mainnet, Network::new_default_testnet()] {
+            assert!(address_is_valid_for_outbound_connections(
+                regtest_addr.into(),
+                network.clone()
+            )
+            .is_err());
+            assert!(address_is_valid_for_inbound_listeners(regtest_addr, network).is_err());
+        }
+
+        for network in [Network::Mainnet, Network::new_default_testnet(), regtest] {
+            for port in [8033, 18033, 16125, 26125] {
+                let addr = SocketAddr::from(([127, 0, 0, 1], port));
+                assert!(
+                    address_is_valid_for_outbound_connections(addr.into(), network.clone())
+                        .is_err()
+                );
+                assert!(address_is_valid_for_inbound_listeners(addr, network.clone()).is_err());
             }
         }
     }

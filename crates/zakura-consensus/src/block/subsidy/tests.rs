@@ -5,7 +5,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use eyre::Report;
-use zakura_chain::amount::{Amount, DeferredPoolBalanceChange};
+use zakura_chain::amount::Amount;
 use zakura_chain::block::Block;
 use zakura_chain::parameters::NetworkUpgrade::*;
 use zakura_chain::parameters::{subsidy::FundingStreamReceiver, NetworkKind};
@@ -382,13 +382,13 @@ fn mainnet_coinbase_boundaries_match_fixed_oracle() -> Result<(), Report> {
         let block = coinbase_block(height, outputs);
         let deferred = subsidy_is_valid(&block, &network, subsidy)?;
         assert_eq!(
-            i64::from(deferred.value()),
+            i64::from(deferred.balance_change().value()),
             deferred_zats,
             "deferred at {height:?}"
         );
         assert_eq!(
             checkpoint_deferred(height, &network, Some(Amount::zero()))?,
-            deferred
+            deferred.balance_change()
         );
         miner_fees_are_valid(
             &block.transactions[0],
@@ -697,13 +697,13 @@ fn configured_nu7_fork_coinbase_boundaries_match_fixed_oracle() -> Result<(), Re
         let block = coinbase_block(height, outputs);
         let deferred = subsidy_is_valid(&block, &network, subsidy)?;
         assert_eq!(
-            i64::from(deferred.value()),
+            i64::from(deferred.balance_change().value()),
             deferred_zats,
             "deferred at {height:?}"
         );
         assert_eq!(
             checkpoint_deferred(height, &network, Some(Amount::zero()))?,
-            deferred
+            deferred.balance_change()
         );
         miner_fees_are_valid(
             &block.transactions[0],
@@ -919,10 +919,14 @@ fn revision_2_funding_streams_are_required_until_the_zip_218_third_halving() -> 
             ],
         );
         let deferred = subsidy_is_valid(&block, &network, subsidy)?;
-        assert_eq!(i64::from(deferred.value()), 6_249_999, "at {height:?}");
+        assert_eq!(
+            i64::from(deferred.balance_change().value()),
+            6_249_999,
+            "at {height:?}"
+        );
         assert_eq!(
             checkpoint_deferred(height, &network, Some(Amount::zero()))?,
-            deferred,
+            deferred.balance_change(),
         );
         miner_fees_are_valid(
             &block.transactions[0],
@@ -970,10 +974,10 @@ fn revision_2_funding_streams_are_required_until_the_zip_218_third_halving() -> 
     assert_eq!(i64::from(subsidy), 26_041_666);
     let block = coinbase_block(height, vec![output(26_041_666, miner_script)]);
     let deferred = subsidy_is_valid(&block, &network, subsidy)?;
-    assert_eq!(deferred, DeferredPoolBalanceChange::zero());
+    assert_eq!(deferred, crate::block::check::LockboxFlows::default());
     assert_eq!(
         checkpoint_deferred(height, &network, Some(Amount::zero()))?,
-        deferred,
+        deferred.balance_change(),
     );
     miner_fees_are_valid(
         &block.transactions[0],
@@ -983,6 +987,120 @@ fn revision_2_funding_streams_are_required_until_the_zip_218_third_halving() -> 
         deferred,
         &network,
     )?;
+
+    Ok(())
+}
+
+/// From NU8, the coinbase pays no Major Grants output, and the miner can't claim the FDLDF
+/// lockbox share, as ZIP 1018 adds it to the coinbase total output value.
+#[test]
+fn the_fdldf_share_is_unclaimed_from_nu8() -> Result<(), Report> {
+    use zakura_chain::parameters::testnet::{ConfiguredActivationHeights, Parameters};
+
+    let _init_guard = zakura_test::init();
+
+    const NU8: u32 = 4_500_000;
+    let mut activation_heights: ConfiguredActivationHeights = Network::new_default_testnet()
+        .parameters()
+        .expect("Testnet has parameters")
+        .activation_heights()
+        .into();
+    activation_heights.nu7 = Some(TESTNET_NU7);
+    activation_heights.nu8 = Some(NU8);
+    let network = Parameters::build()
+        .with_activation_heights(activation_heights)
+        .expect("activation heights are valid")
+        .to_network()
+        .expect("configured network is valid");
+
+    assert_fdldf_share_is_unclaimed(&network, Height(NU8), 12)
+}
+
+/// A configured FDLDF stream counts wherever it's active, as `DEFERRED_POOL` does, so a block
+/// template that leaves its share unclaimed stays valid before NU8 too.
+#[test]
+fn a_configured_fdldf_stream_is_unclaimed_before_nu8() -> Result<(), Report> {
+    use zakura_chain::parameters::testnet::{
+        ConfiguredActivationHeights, ConfiguredFundingStreamRecipient, ConfiguredFundingStreams,
+        Parameters,
+    };
+
+    let _init_guard = zakura_test::init();
+
+    let mut activation_heights: ConfiguredActivationHeights = Network::new_default_testnet()
+        .parameters()
+        .expect("Testnet has parameters")
+        .activation_heights()
+        .into();
+    activation_heights.nu7 = Some(TESTNET_NU7);
+    let height = Height(TESTNET_NU7 + 10);
+    let network = Parameters::build()
+        .with_activation_heights(activation_heights)
+        .expect("activation heights are valid")
+        .with_funding_streams(vec![ConfiguredFundingStreams {
+            height_range: Some(height..Height(height.0 + 100)),
+            recipients: Some(vec![ConfiguredFundingStreamRecipient::new_for(
+                FundingStreamReceiver::Fdldf,
+            )]),
+        }])
+        .to_network()
+        .expect("configured network is valid");
+
+    assert_fdldf_share_is_unclaimed(&network, height, 0)
+}
+
+/// Checks that a coinbase at `height` paying the miner the subsidy less the 8% FDLDF share and
+/// `deferred_percent` is valid, and that one also claiming the FDLDF share isn't.
+fn assert_fdldf_share_is_unclaimed(
+    network: &Network,
+    height: Height,
+    deferred_percent: i64,
+) -> Result<(), Report> {
+    use crate::{
+        block::check::{miner_fees_are_valid, subsidy_is_valid},
+        BlockError,
+    };
+    use zakura_chain::parameters::subsidy::deferred_pool_balance_change;
+
+    let miner_script = transparent::Script::new(&[0]);
+    let output = |value: i64| transparent::Output {
+        value: Amount::try_from(value).expect("valid amount"),
+        lock_script: miner_script.clone(),
+    };
+
+    let subsidy = block_subsidy(height, network, Some(Amount::zero()))?;
+    let share = |percent: i64| i64::from(subsidy) * percent / 100;
+    let check = |miner: i64| -> Result<(), BlockError> {
+        let block = coinbase_block(height, vec![output(miner)]);
+        let deferred = subsidy_is_valid(&block, network, subsidy)?;
+        assert_eq!(
+            i64::from(deferred.balance_change().value()),
+            share(deferred_percent)
+        );
+        assert_eq!(i64::from(deferred.balance_change().fdldf_value()), share(8));
+        // Checkpoint sync, rollback and the RPC secondary credit the pools from this helper.
+        assert_eq!(
+            deferred_pool_balance_change(height, network, Some(Amount::zero()))
+                .expect("the subsidy at this height is valid, as subsidy_is_valid just used it"),
+            deferred.balance_change(),
+        );
+        miner_fees_are_valid(
+            &block.transactions[0],
+            height,
+            Amount::zero(),
+            subsidy,
+            deferred,
+            network,
+        )
+    };
+
+    check(i64::from(subsidy) - share(8) - share(deferred_percent))?;
+    assert_eq!(
+        check(i64::from(subsidy) - share(deferred_percent)),
+        Err(BlockError::Transaction(
+            crate::error::TransactionError::Subsidy(SubsidyError::InvalidMinerFees)
+        )),
+    );
 
     Ok(())
 }

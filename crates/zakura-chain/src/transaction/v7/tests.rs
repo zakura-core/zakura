@@ -1,10 +1,11 @@
 //! Tests for v7 transactions: known answers, differential tests against
-//! `zcash_primitives`, decoding rejections, and coinbase accessors.
+//! `zcash_primitives`, decoding rejections, and coinbase and lock time accessors.
 
 mod agreement;
 mod coinbase;
 mod differential;
 mod known_answers;
+mod pq;
 mod preallocate;
 mod registry;
 mod rejection;
@@ -14,9 +15,10 @@ use std::sync::Arc;
 
 use crate::{
     amount::Amount,
+    block,
     parameters::NetworkUpgrade,
     serialization::{SerializationError, ZcashDeserializeInto, ZcashSerialize},
-    transaction::{HashType, SigHasher, Transaction},
+    transaction::{HashType, LockTime, SigHasher, Transaction},
     transparent,
 };
 
@@ -24,7 +26,7 @@ use super::ShieldedBundle;
 
 /// The consensus branch ID that v7 test transactions use.
 fn branch_id() -> zcash_protocol::consensus::BranchId {
-    zcash_protocol::consensus::BranchId::Nu7_1
+    zcash_protocol::consensus::BranchId::Nu8
 }
 
 fn decode(bytes: &[u8]) -> Result<Transaction, SerializationError> {
@@ -52,12 +54,13 @@ fn vector_transaction(bytes: &[u8]) -> Transaction {
 /// - a ZIP 248 bundle-local rule: a transparent or coinbase delta without its bundle, or
 ///   a coinbase transaction that spends from a pool. A coinbase transaction's Sapling
 ///   spends are the exception: both decoders reject them;
-/// - bundle availability: an NSM delta, since no consensus branch activates the ZIP 233
-///   bundle;
 /// - the ZIP 203 expiry height range.
 fn breaks_rule_checked_at_consensus(tx: &Transaction) -> bool {
     let fields = tx.v7_fields().expect("the transaction is v7");
-    let has_transparent = !tx.inputs().is_empty() || !tx.outputs().is_empty();
+    let has_transparent = !tx.inputs().is_empty()
+        || !tx.outputs().is_empty()
+        || !tx.pq_inputs().is_empty()
+        || !tx.pq_outputs().is_empty();
     let spends = !tx.inputs().is_empty()
         || tx.sapling_nullifiers().next().is_some()
         || tx
@@ -69,10 +72,10 @@ fn breaks_rule_checked_at_consensus(tx: &Transaction) -> bool {
     (!fields.value_deltas.transparent.is_zero() && !has_transparent)
         || (!fields.value_deltas.coinbase.is_zero() && fields.coinbase.is_none())
         || (fields.coinbase.is_some() && spends)
-        || !fields.value_deltas.nsm.is_zero()
-        || tx
-            .expiry_height()
-            .is_some_and(|height| height > crate::block::Height::MAX_EXPIRY_HEIGHT)
+        || (fields.coinbase.is_none()
+            && tx
+                .expiry_height()
+                .is_some_and(|height| height > crate::block::Height::MAX_EXPIRY_HEIGHT))
 }
 
 /// Returns `true` if `error` is `zcash_primitives` rejecting, when decoding, a transaction
@@ -96,9 +99,19 @@ fn common_read(bytes: &[u8]) -> std::io::Result<zcash_primitives::transaction::T
     zcash_primitives::transaction::Transaction::read(bytes, branch_id())
 }
 
-fn sighasher(tx: &Transaction, previous_outputs: Vec<transparent::Output>) -> SigHasher {
-    tx.sighasher(NetworkUpgrade::Nu7_1, Arc::new(previous_outputs))
-        .expect("zcash_primitives accepts the v7 transaction")
+/// Prepares the signature digests of `tx`, whose legacy inputs spend `previous_outputs`
+/// and whose PQ inputs spend `previous_pq_outputs`.
+fn sighasher(
+    tx: &Transaction,
+    previous_outputs: Vec<transparent::Output>,
+    previous_pq_outputs: &[transparent::PqOutput],
+) -> SigHasher {
+    tx.sighasher(
+        NetworkUpgrade::Nu8,
+        Arc::new(previous_outputs),
+        previous_pq_outputs,
+    )
+    .expect("zcash_primitives accepts the v7 transaction")
 }
 
 fn previous_output(value: u64, lock_script: &[u8]) -> transparent::Output {
@@ -108,13 +121,14 @@ fn previous_output(value: u64, lock_script: &[u8]) -> transparent::Output {
     }
 }
 
-/// Returns each signature digest of `tx` as `(label, digest)`, labelled as in
-/// [`vectors::TestVector::sighashes`].
+/// Returns each legacy transparent and shielded signature digest of `tx` as
+/// `(label, digest)`, labelled as in [`vectors::TestVector::sighashes`].
 fn native_sighashes(
     tx: &Transaction,
     previous_outputs: Vec<transparent::Output>,
+    previous_pq_outputs: &[transparent::PqOutput],
 ) -> Vec<(String, [u8; 32])> {
-    let hasher = sighasher(tx, previous_outputs);
+    let hasher = sighasher(tx, previous_outputs, previous_pq_outputs);
     let mut digests: Vec<_> = (0..tx.inputs().len())
         .map(|index| {
             let digest = hasher
@@ -187,7 +201,7 @@ struct Envelope {
 }
 
 impl Envelope {
-    /// The common fields of an empty NU7.1 transaction.
+    /// The common fields of an empty NU8 transaction.
     fn empty() -> Self {
         let mut header = Vec::new();
         let header_field = crate::transaction::serialize::header_field(
@@ -197,7 +211,6 @@ impl Envelope {
         header.extend_from_slice(&header_field.to_le_bytes());
         header.extend_from_slice(&super::V7_VERSION_GROUP_ID.to_le_bytes());
         header.extend_from_slice(&u32::from(branch_id()).to_le_bytes());
-        header.extend_from_slice(&0u32.to_le_bytes());
         header.extend_from_slice(&0u32.to_le_bytes());
         Self {
             header,
@@ -238,7 +251,7 @@ impl Envelope {
             }
         }
         let mut cursor = Cursor(bytes);
-        let header = cursor.take(20);
+        let header = cursor.take(16);
         let deltas = (0..cursor.compact_size())
             .map(|_| {
                 let (t, v) = (cursor.compact_size(), cursor.compact_size());
@@ -304,7 +317,8 @@ impl Envelope {
 }
 
 /// The transparent effecting payload of one input spending `outpoint` with
-/// `sequence`, and one output.
+/// `sequence`, one output, and no post-quantum (PQ) inputs or outputs: the payload ends
+/// with the two zero PQ counts.
 fn transparent_effects(outpoint: [u8; 36], sequence: u32) -> Vec<u8> {
     let mut payload = compact_size(1);
     payload.extend_from_slice(&outpoint);
@@ -313,7 +327,17 @@ fn transparent_effects(outpoint: [u8; 36], sequence: u32) -> Vec<u8> {
     payload.extend_from_slice(&5000u64.to_le_bytes());
     payload.extend(compact_size(2));
     payload.extend_from_slice(&[0x51, 0x87]);
+    payload.extend_from_slice(&[0, 0]);
+    payload.extend_from_slice(&0u32.to_le_bytes());
     payload
+}
+
+/// Removes the one input of a [`transparent_effects`] payload, and the lock time that
+/// only a bundle with inputs encodes, leaving its output.
+fn drop_input(effects: &mut Vec<u8>) {
+    effects.drain(..41);
+    effects.insert(0, 0);
+    effects.truncate(effects.len() - 4);
 }
 
 /// The transparent authorizing payload of one input with a two-byte scriptSig.
@@ -336,3 +360,29 @@ fn transparent_envelope(outpoint: [u8; 36]) -> Envelope {
 
 /// A non-null previous output.
 const OUTPOINT: [u8; 36] = [7; 36];
+
+/// A v7 transaction reports the lock time it encodes: its `lock_time` field with
+/// transparent inputs, and 0 without them, even when the field was set directly.
+#[test]
+fn raw_lock_time_matches_the_encoding() {
+    let _init_guard = zakura_test::init();
+
+    let mut outputs_only = transparent_envelope(OUTPOINT);
+    drop_input(outputs_only.effect_mut(0));
+    outputs_only.auths.clear();
+
+    for (case, envelope, expected) in [
+        ("with inputs", transparent_envelope(OUTPOINT), 5),
+        ("without inputs", outputs_only, 0),
+    ] {
+        let mut tx = decode(&envelope.encode()).expect("a valid v7 transaction");
+        let Transaction::V7 { lock_time, .. } = &mut tx else {
+            unreachable!("the envelope is v7");
+        };
+        *lock_time = LockTime::Height(block::Height(5));
+
+        assert_eq!(tx.raw_lock_time(), expected, "{case}");
+        let round_trip = decode(&encode(&tx)).expect("the transaction re-encodes");
+        assert_eq!(round_trip.raw_lock_time(), expected, "{case}");
+    }
+}

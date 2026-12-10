@@ -270,6 +270,19 @@ jobs:
             echo "Deploying the release commit to \`us-east-0\`: ${run_url}"
           } >> "$GITHUB_STEP_SUMMARY"
 
+          # A dispatched run can take a few seconds to appear at the endpoint used by gh run watch.
+          for attempt in {1..7}; do
+            if lookup_error="$(gh api --silent "repos/$GITHUB_REPOSITORY/actions/runs/$run_id?exclude_pull_requests=true" 2>&1)"; then
+              break
+            fi
+            echo "$lookup_error" >&2
+            if [[ "$lookup_error" != *"HTTP 404"* || "$attempt" == 7 ]]; then
+              echo "::error::Could not look up the dispatched canary at ${run_url}."
+              exit 1
+            fi
+            sleep 5
+          done
+
           set +e
           timeout 40m gh run watch "$run_id" \
             --repo "$GITHUB_REPOSITORY" \

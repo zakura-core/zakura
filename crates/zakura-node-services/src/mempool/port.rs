@@ -712,14 +712,15 @@ impl PoolSnapshot {
         self.by_mined_id.get(id).map(|tx| &**tx)
     }
 
-    /// The output a pooled transaction creates at `outpoint`.
-    pub fn created_output(&self, outpoint: &transparent::OutPoint) -> Option<&transparent::Output> {
-        let index = usize::try_from(outpoint.index).ok()?;
-        self.transaction(&outpoint.hash)?
-            .transaction
-            .transaction()
-            .outputs()
-            .get(index)
+    /// The output a pooled transaction creates at `outpoint`, legacy or post-quantum (PQ).
+    pub fn created_output(
+        &self,
+        outpoint: &transparent::OutPoint,
+    ) -> Option<transparent::CreatedOutput> {
+        transparent::created_output(
+            self.transaction(&outpoint.hash)?.transaction.transaction(),
+            outpoint.index,
+        )
     }
 
     /// Whether a pooled transaction spends `outpoint`.

@@ -3612,6 +3612,25 @@ impl Service<ReadRequest> for ReadStateService {
             )
             .map(ReadResponse::AddressUtxos),
 
+            // For the get_address_utxos RPC.
+            ReadRequest::UtxosByPqKeys(keys) => {
+                read::pq_key_utxos(state.latest_best_chain(), &state.db, keys)
+                    .map(ReadResponse::PqKeyUtxos)
+            }
+
+            // For the get_address_balance RPC.
+            ReadRequest::PqKeyBalance(keys) => {
+                let (balance, received) =
+                    read::pq_key_balance(state.latest_best_chain(), &state.db, keys)?;
+                Ok(ReadResponse::PqKeyBalance { balance, received })
+            }
+
+            // For the get_address_tx_ids RPC.
+            ReadRequest::TransactionIdsByPqKeys { keys, height_range } => {
+                read::pq_key_tx_ids(state.latest_best_chain(), &state.db, keys, height_range)
+                    .map(ReadResponse::PqKeysTransactionIds)
+            }
+
             ReadRequest::CheckBestChainTipNullifiersAndAnchors(unmined_tx) => {
                 let latest_non_finalized_best_chain = state.latest_best_chain();
 

@@ -380,7 +380,20 @@ fn peer_action(error: &TransactionError) -> PeerAction {
         | OrchardProofSize
         | IronwoodProofSize
         | CoinbaseInMempool
-        | NonCoinbaseHasCoinbaseInput => Ban,
+        | NonCoinbaseHasCoinbaseInput
+        | NonCoinbaseHasNullPrevout => Ban,
+
+        // ZIP 248 rules on a v7 transaction's bundles and value pool deltas. A v7
+        // transaction commits to its branch ID, which must match this node's, so these
+        // do not depend on the peer's upgrade; the spent outputs that the transparent
+        // delta is checked against are fixed by their outpoints.
+        V7BundleNotActive(_)
+        | V7DeltaWithoutBundle(_)
+        | V7UnbalancedValuePoolDeltas
+        | V7FeeAddsValue
+        | V7NsmAddsValue
+        | V7RuleViolated(_)
+        | V7TransparentDeltaMismatch => Ban,
 
         // Spends that repeat inside one transaction, and an expiry height above
         // the maximum. Spends that conflict with the chain or the mempool fail
@@ -418,8 +431,9 @@ fn peer_action(error: &TransactionError) -> PeerAction {
         | RedJubjub(_)
         | RedPallas(_) => BanV5AndLater,
 
-        // Only v5 and later transactions contain Orchard actions.
-        DisabledAddToOrchardPool => BanV5AndLater,
+        // Only v5 and later transactions contain Orchard actions. ZIP 219's Sapling
+        // rule applies from NU8, and a v4 transaction declares no upgrade.
+        DisabledAddToOrchardPool | DisabledAddToSaplingPool => BanV5AndLater,
 
         // ZIP 218 limits apply from NU7. A v5 or later transaction declares
         // its upgrade, and a branch ID mismatch fails first. A v4 transaction
@@ -434,6 +448,9 @@ fn peer_action(error: &TransactionError) -> PeerAction {
         // Canopy forbids Sprout deposits. Replace the previous ban with a
         // cooldown because an honest peer can still be before activation.
         DisabledAddToSproutPool => Cooldown,
+
+        // The creating transaction commits to the coin kind at each outpoint.
+        LegacyInputSpendsPqCoin { .. } | PqInputSpendsLegacyCoin { .. } => Ban,
 
         // These failures already received no mempool penalty. Preserve that
         // policy when peers disagree about the tip or network upgrade.
@@ -462,7 +479,8 @@ fn peer_action(error: &TransactionError) -> PeerAction {
         Zip317(_)
         | NonStandardScriptSigSize { .. }
         | NonStandardScriptSigNotPushOnly { .. }
-        | NonStandardInputs => Ignore,
+        | NonStandardInputs
+        | NonStandardSigops { .. } => Ignore,
 
         // Only block verification returns these. The mempool rejects coinbase
         // transactions before their coinbase checks.
@@ -474,14 +492,19 @@ fn peer_action(error: &TransactionError) -> PeerAction {
         | CoinbaseHasEnableSpendsOrchard
         | CoinbaseHasEnableSpendsIronwood
         | CoinbaseHasOrchardShieldedData
+        | CoinbaseHasSaplingOutputs
+        | CoinbaseHasTransparentInput
+        | V7CoinbaseFeeRemovesValue
         | CoinbaseOutputsNotDecryptable
         | NotCoinbase
         | CoinbaseExpiryBlockHeight { .. }
         | CoinbaseConstruction(_)
         | Subsidy(_) => Ignore,
 
-        // The verifier failed, or the error does not name the rule that failed.
-        Script(_)
+        // The verifier failed, or the error does not name the rule that failed. Missing
+        // v7 shielded digests mean this node's spent output lookup broke an invariant.
+        V7ShieldedSighashesUnavailable
+        | Script(_)
         | InternalDowncastError(_)
         | StateUnavailable(_)
         | Io(_)

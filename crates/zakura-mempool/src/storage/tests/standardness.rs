@@ -12,7 +12,7 @@ use eyre::Result;
 use zakura_chain::{
     amount::Amount,
     block::Height,
-    parameters::Network,
+    parameters::{Network, NetworkUpgrade},
     transaction::{Transaction, VerifiedUnminedTx},
     transparent,
 };
@@ -66,6 +66,11 @@ fn mempool_reject_non_standard() -> Result<()> {
         insert_err,
         MempoolError::NonStandardTransaction(NonStandardTransactionError::IsDust)
     );
+    // RPC callers see only this text, so it has to name the reason.
+    assert_eq!(
+        insert_err.to_string(),
+        "transaction is non-standard: transaction is dust"
+    );
 
     Ok(())
 }
@@ -105,6 +110,74 @@ fn mempool_reject_sprout_joinsplit() {
         error,
         MempoolError::NonStandardTransaction(NonStandardTransactionError::SproutJoinSplit)
     );
+}
+
+/// A transaction with a bundle in a pool the operator lists is refused, and a
+/// list without that pool lets it through.
+#[test]
+fn mempool_reject_listed_shielded_pools() {
+    use crate::ShieldedPool::{self, Ironwood, Orchard, Sapling};
+
+    let find = |is_wanted: fn(&Transaction) -> bool| {
+        Network::Mainnet
+            .unmined_transactions_in_blocks(..)
+            .find(|tx| is_wanted(tx.transaction.transaction()))
+            .expect("mainnet test vectors include Sapling-only and Orchard-only transfers")
+    };
+    let sapling = find(|tx| {
+        tx.has_sapling_shielded_data()
+            && !tx.has_orchard_shielded_data()
+            && !tx.has_sprout_joinsplit_data()
+    });
+    let orchard = find(|tx| tx.has_orchard_shielded_data() && !tx.has_sapling_shielded_data());
+
+    // An Ironwood bundle has an Orchard bundle's shape, so the Orchard bundle stands in.
+    let Transaction::V5 {
+        lock_time,
+        expiry_height,
+        inputs,
+        outputs,
+        orchard_shielded_data,
+        ..
+    } = orchard.transaction.transaction().as_ref().clone()
+    else {
+        panic!("mainnet Orchard transfers before NU6.3 are V5");
+    };
+    let mut ironwood = orchard.clone();
+    ironwood.transaction = Arc::new(Transaction::V6 {
+        network_upgrade: NetworkUpgrade::Nu6_3,
+        lock_time,
+        expiry_height,
+        inputs,
+        outputs,
+        sapling_shielded_data: None,
+        orchard_shielded_data: None,
+        ironwood_shielded_data: orchard_shielded_data.map(|data| *data),
+    })
+    .into();
+
+    let storage = |reject_shielded_pools: Vec<ShieldedPool>| -> Storage {
+        Storage::new(&config::Config {
+            reject_shielded_pools,
+            ..config::Config::default()
+        })
+    };
+    for (pool, tx) in [
+        (Sapling, &sapling),
+        (Orchard, &orchard),
+        (Ironwood, &ironwood),
+    ] {
+        assert_eq!(
+            storage(vec![pool]).standardness(tx),
+            Err(NonStandardTransactionError::RejectedShieldedPool(pool)),
+            "{pool}",
+        );
+        let others = [Sapling, Orchard, Ironwood]
+            .into_iter()
+            .filter(|other| *other != pool)
+            .collect();
+        assert_eq!(storage(others).standardness(tx), Ok(()), "{pool}");
+    }
 }
 
 /// Check that standard OP_RETURN outputs are accepted when datacarrier is enabled.
@@ -495,6 +568,424 @@ fn mempool_reject_too_many_sigops() -> Result<()> {
     );
 
     Ok(())
+}
+
+/// Check that the sigop limit counts the signature checks of a transaction with no legacy
+/// spent outputs, such as one whose inputs are all post-quantum (PQ). The verifier records
+/// PQ signature checks in the P2SH count.
+#[test]
+fn mempool_reject_too_many_sigops_without_legacy_spent_outputs() -> Result<()> {
+    let network = Network::Mainnet;
+
+    let mut last_transaction = network
+        .unmined_transactions_in_blocks(1..=10)
+        .next()
+        .expect("missing transaction");
+
+    last_transaction.height = Some(Height(100_000));
+    assert!(last_transaction.spent_outputs.is_empty());
+    last_transaction.legacy_sigop_count = 0;
+    last_transaction.p2sh_sigop_count = 4001;
+
+    let cost_limit = last_transaction.cost();
+
+    let mut storage: Storage = Storage::new(&config::Config {
+        tx_cost_limit: cost_limit,
+        ..config::Config::default()
+    });
+
+    let insert_err = storage
+        .insert(
+            last_transaction.clone(),
+            Vec::new(),
+            None,
+            crate::Instant::now(),
+            chrono::Utc::now(),
+        )
+        .expect_err("expected insert to fail for too many sigops");
+
+    assert_eq!(
+        insert_err,
+        MempoolError::NonStandardTransaction(NonStandardTransactionError::TooManySigops)
+    );
+
+    Ok(())
+}
+
+/// A v7 transaction with one post-quantum (PQ) input whose script is `script_len` bytes and
+/// one PQ output worth `pq_value` zatoshis, and no legacy transparent entries.
+fn pq_transaction(script_len: usize, pq_value: i64) -> VerifiedUnminedTx {
+    use zakura_chain::{
+        transaction::{
+            v7::{V7Fields, ValueDeltas},
+            LockTime,
+        },
+        transparent::{PqInput, PqLock, PqOutput, PqParameters},
+    };
+
+    let mut verified = Network::Mainnet
+        .unmined_transactions_in_blocks(1..=10)
+        .next()
+        .expect("missing transaction");
+    let lock = PqLock {
+        parameters: PqParameters::Bonsai,
+        commitment: [0; 32],
+    };
+    let transaction = Transaction::V7 {
+        network_upgrade: NetworkUpgrade::Nu8,
+        lock_time: LockTime::unlocked(),
+        expiry_height: Height(0),
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        sapling_shielded_data: None,
+        orchard_shielded_data: None,
+        ironwood_shielded_data: None,
+        v7_fields: Box::new(V7Fields {
+            value_deltas: ValueDeltas::default(),
+            coinbase: None,
+            pq_inputs: vec![PqInput {
+                outpoint: transparent::OutPoint {
+                    hash: zakura_chain::transaction::Hash([1; 32]),
+                    index: 0,
+                },
+                sequence: u32::MAX,
+                unlock_script: transparent::Script::new(&vec![0; script_len]),
+            }],
+            pq_outputs: vec![PqOutput {
+                value: Amount::new(pq_value),
+                lock,
+            }],
+        }),
+    };
+    verified.transaction = transaction.into();
+    verified.spent_outputs = Arc::new(Vec::new());
+    verified.legacy_sigop_count = 0;
+    verified.p2sh_sigop_count = 1;
+    verified
+}
+
+fn check_standardness(tx: &VerifiedUnminedTx) -> Result<(), NonStandardTransactionError> {
+    Storage::new(&config::Config::default()).standardness(tx)
+}
+
+/// Check the mempool's 166,912-byte bound on a PQ input's script.
+#[test]
+fn mempool_limit_pq_input_script_size() {
+    assert_eq!(check_standardness(&pq_transaction(166_912, 10_000)), Ok(()));
+    assert_eq!(
+        check_standardness(&pq_transaction(166_913, 10_000)),
+        Err(NonStandardTransactionError::ScriptSigTooLarge),
+    );
+}
+
+/// Check the ZIP's dust threshold for a PQ output: 57 zatoshis.
+#[test]
+fn mempool_reject_dust_pq_output() {
+    assert_eq!(
+        check_standardness(&pq_transaction(1_000, 56)),
+        Err(NonStandardTransactionError::IsDust),
+    );
+    assert_eq!(check_standardness(&pq_transaction(1_000, 57)), Ok(()));
+}
+
+/// Checks mempool spend-conflict tracking across PQ inputs and legacy inputs sharing an
+/// outpoint, both on insertion (`SpendConflict`) and when a mined block spends the outpoint
+/// through a PQ input (`RemovalReason::Conflicted` + `DuplicateSpend`).
+///
+/// Properties: N-T10, PP-87.
+#[test]
+fn mempool_rejects_pq_and_cross_kind_double_spend_conflicts() {
+    use zakura_chain::{
+        transaction::{
+            v7::{V7Fields, ValueDeltas},
+            LockTime,
+        },
+        transparent::{Input, OutPoint, PqInput, PqLock, PqOutput, PqParameters},
+    };
+    use zakura_node_services::mempool::port::RemovalReason;
+
+    let shared_outpoint = OutPoint {
+        hash: zakura_chain::transaction::Hash([0x33; 32]),
+        index: 0,
+    };
+    let pq_lock = PqLock {
+        parameters: PqParameters::Bonsai,
+        commitment: [0x11; 32],
+    };
+
+    let mut base = Network::Mainnet
+        .unmined_transactions_in_blocks(1..=10)
+        .next()
+        .expect("missing transaction");
+    base.spent_outputs = Arc::new(Vec::new());
+    base.legacy_sigop_count = 0;
+    base.p2sh_sigop_count = 1;
+
+    let make_pq_spender = |expiry: u32| {
+        let mut verified = base.clone();
+        verified.transaction = Transaction::V7 {
+            network_upgrade: NetworkUpgrade::Nu8,
+            lock_time: LockTime::unlocked(),
+            expiry_height: Height(expiry),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            sapling_shielded_data: None,
+            orchard_shielded_data: None,
+            ironwood_shielded_data: None,
+            v7_fields: Box::new(V7Fields {
+                value_deltas: ValueDeltas::default(),
+                coinbase: None,
+                pq_inputs: vec![PqInput {
+                    outpoint: shared_outpoint,
+                    sequence: u32::MAX,
+                    unlock_script: transparent::Script::new(&[0x51]),
+                }],
+                pq_outputs: vec![PqOutput {
+                    value: Amount::new(1_000),
+                    lock: pq_lock,
+                }],
+            }),
+        }
+        .into();
+        verified
+    };
+
+    let mut legacy_rival = base.clone();
+    legacy_rival.transaction = Transaction::V7 {
+        network_upgrade: NetworkUpgrade::Nu8,
+        lock_time: LockTime::unlocked(),
+        expiry_height: Height(200),
+        inputs: vec![Input::PrevOut {
+            outpoint: shared_outpoint,
+            unlock_script: transparent::Script::new(&[0x51, 0x51]),
+            sequence: u32::MAX,
+        }],
+        outputs: vec![transparent::Output {
+            value: Amount::new(1_000),
+            lock_script: p2pkh_script([0x22; 20]),
+        }],
+        sapling_shielded_data: None,
+        orchard_shielded_data: None,
+        ironwood_shielded_data: None,
+        v7_fields: Box::new(V7Fields::default()),
+    }
+    .into();
+    legacy_rival.spent_outputs = Arc::new(vec![transparent::Output {
+        value: Amount::new(2_000),
+        lock_script: p2pkh_script([0x23; 20]),
+    }]);
+
+    let first_pq = make_pq_spender(100);
+    let rival_pq = make_pq_spender(101);
+    let mined_pq = make_pq_spender(102);
+
+    let mut storage = Storage::new(&config::Config::default());
+    storage
+        .insert(
+            first_pq.clone(),
+            Vec::new(),
+            None,
+            crate::Instant::now(),
+            chrono::Utc::now(),
+        )
+        .expect("first PQ spend inserts cleanly");
+
+    // Rival PQ spend naming the same outpoint fails with SpendConflict.
+    assert_eq!(
+        storage.insert(
+            rival_pq,
+            Vec::new(),
+            None,
+            crate::Instant::now(),
+            chrono::Utc::now(),
+        ),
+        Err(MempoolError::StorageEffectsTip(
+            SameEffectsTipRejectionError::SpendConflict
+        ))
+    );
+
+    // Cross-kind rival (legacy input naming the same outpoint) also fails with SpendConflict.
+    assert_eq!(
+        storage.insert(
+            legacy_rival,
+            Vec::new(),
+            None,
+            crate::Instant::now(),
+            chrono::Utc::now(),
+        ),
+        Err(MempoolError::StorageEffectsTip(
+            SameEffectsTipRejectionError::SpendConflict
+        ))
+    );
+
+    // A block transaction spending the outpoint via PQ input evicts the pooled transaction
+    // as Conflicted and caches DuplicateSpend.
+    let removed = storage.connect_block(
+        &[mined_pq.transaction.id().mined_id()],
+        [mined_pq.transaction.transaction().as_ref()],
+        Height(10),
+        crate::Instant::now(),
+    );
+    assert_eq!(
+        removed.dropped,
+        vec![(first_pq.transaction.id(), RemovalReason::Conflicted)]
+    );
+    assert_eq!(
+        storage.rejected_effects(&first_pq.transaction.id().mined_id(), crate::Instant::now()),
+        Some(EffectsRejection::Chain(
+            SameEffectsChainRejectionError::DuplicateSpend
+        ))
+    );
+}
+
+/// Verifies in mempool `Storage` that:
+/// 1. Exact-tip rejections for five witness-mutated variants sharing the same `txid` (with
+///    distinct `wtxid`s) do not block inserting the valid spend with that `txid`.
+/// 2. Dust PQ outputs at 0 and 56 zatoshis fail with `IsDust`, while 57 zatoshis succeeds.
+/// 3. `Storage::created_output` returns a pooled v7 transaction's legacy and PQ outputs, each
+///    with its kind, at their shared output indexes.
+///
+/// Properties: N-T7, PP-31, PP-94.
+#[test]
+fn mempool_storage_same_txid_exact_rejections_dust_and_pq_output_lookup() {
+    use std::collections::HashSet;
+    use zakura_chain::{
+        transaction::{
+            v7::{V7Fields, ValueDeltas},
+            LockTime,
+        },
+        transparent::{OutPoint, PqInput, PqLock, PqOutput, PqParameters},
+    };
+
+    let pq_lock = PqLock {
+        parameters: PqParameters::Bonsai,
+        commitment: [0x44; 32],
+    };
+    let spent_op = OutPoint {
+        hash: zakura_chain::transaction::Hash([0x55; 32]),
+        index: 0,
+    };
+
+    let mut base = Network::Mainnet
+        .unmined_transactions_in_blocks(1..=10)
+        .next()
+        .expect("missing transaction");
+    base.spent_outputs = Arc::new(Vec::new());
+    base.legacy_sigop_count = 1;
+    base.p2sh_sigop_count = 1;
+
+    let make_variant = |unlock: Vec<u8>, pq_value: i64| {
+        let mut verified = base.clone();
+        verified.transaction = Transaction::V7 {
+            network_upgrade: NetworkUpgrade::Nu8,
+            lock_time: LockTime::unlocked(),
+            expiry_height: Height(100),
+            inputs: Vec::new(),
+            outputs: vec![transparent::Output {
+                value: Amount::new(10_000),
+                lock_script: p2pkh_script([0x21; 20]),
+            }],
+            sapling_shielded_data: None,
+            orchard_shielded_data: None,
+            ironwood_shielded_data: None,
+            v7_fields: Box::new(V7Fields {
+                value_deltas: ValueDeltas::default(),
+                coinbase: None,
+                pq_inputs: vec![PqInput {
+                    outpoint: spent_op,
+                    sequence: u32::MAX,
+                    unlock_script: transparent::Script::new(&unlock),
+                }],
+                pq_outputs: vec![PqOutput {
+                    value: Amount::new(pq_value),
+                    lock: pq_lock,
+                }],
+            }),
+        }
+        .into();
+        verified
+    };
+
+    // Dust boundary in Storage: 0 and 56 zatoshis -> IsDust; 57 zatoshis -> Ok.
+    for dust_val in [0i64, 56] {
+        assert_eq!(
+            check_standardness(&make_variant(vec![0x51; 100], dust_val)),
+            Err(NonStandardTransactionError::IsDust),
+            "{dust_val}-zatoshi PQ output must be rejected as dust"
+        );
+    }
+    let valid = make_variant(vec![0x51; 100], 57);
+    assert_eq!(check_standardness(&valid), Ok(()));
+
+    // Five same-txid, distinct-wtxid variants (4 verification failures + 1 oversized 166,913B).
+    let v1_flipped = make_variant(vec![0x52; 100], 57);
+    let v2_wrong_net = make_variant(vec![0x53; 100], 57);
+    let v3_wrong_body = make_variant(vec![0x54; 100], 57);
+    let v4_non_minimal = make_variant(vec![0x55; 100], 57);
+    let v5_oversized = make_variant(vec![0x51; 166_913], 57);
+
+    let mut wtxids = HashSet::new();
+    for tx in [
+        &valid,
+        &v1_flipped,
+        &v2_wrong_net,
+        &v3_wrong_body,
+        &v4_non_minimal,
+        &v5_oversized,
+    ] {
+        assert_eq!(
+            tx.transaction.id().mined_id(),
+            valid.transaction.id().mined_id(),
+            "variants differing only in PQ unlock_script must share txid"
+        );
+        assert!(wtxids.insert(tx.transaction.id()), "distinct wtxid");
+    }
+
+    let mut storage = Storage::new(&config::Config::default());
+    let now = crate::Instant::now();
+    for rejected in [&v1_flipped, &v2_wrong_net, &v3_wrong_body, &v4_non_minimal] {
+        storage.reject_exact(
+            rejected.transaction.id(),
+            ExactTipRejectionError::FailedVerification(super::TestVerifyError),
+        );
+    }
+    assert_eq!(
+        storage.insert(
+            v5_oversized.clone(),
+            Vec::new(),
+            None,
+            now,
+            chrono::Utc::now(),
+        ),
+        Err(MempoolError::NonStandardTransaction(
+            NonStandardTransactionError::ScriptSigTooLarge
+        ))
+    );
+
+    // None of the five same-txid exact rejections block the valid witness.
+    assert_eq!(storage.rejection(&valid.transaction.id(), now), None);
+    let inserted_id = storage
+        .insert(valid.clone(), Vec::new(), None, now, chrono::Utc::now())
+        .expect("valid witness with same txid inserts cleanly");
+    assert_eq!(inserted_id, valid.transaction.id());
+
+    // The pooled legacy output (index 0) and PQ output (index 1) are both spendable by an
+    // unmined child, each with its kind.
+    let txid = valid.transaction.id().mined_id();
+    let pooled = valid.transaction.transaction();
+    assert_eq!(
+        storage.created_output(&OutPoint::from_usize(txid, 0)),
+        Some(transparent::CreatedOutput::Legacy(
+            pooled.outputs()[0].clone()
+        )),
+        "the legacy output at index 0 is a legacy mempool output"
+    );
+    assert_eq!(
+        storage.created_output(&OutPoint::from_usize(txid, 1)),
+        Some(transparent::CreatedOutput::Pq(pooled.pq_outputs()[0])),
+        "the PQ output at index 1 is a PQ mempool output"
+    );
+    assert_eq!(storage.created_output(&OutPoint::from_usize(txid, 2)), None);
 }
 
 /// Check that transactions with non-standard inputs (non-standard spent output script)

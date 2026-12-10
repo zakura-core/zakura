@@ -16,15 +16,16 @@ pub(crate) fn block_precommit_metrics(
     height: block::Height,
 ) {
     let transaction_count = block.transactions().len();
-    let transparent_prevout_count = block.transactions()
-        .flat_map(|t| t.inputs().iter())
-        .count()
-        // Each block has a single coinbase input which is not a previous output.
-        - 1;
-    let transparent_newout_count = block
+    // Legacy and post-quantum coins share the transparent UTXO set, so both count here.
+    // Coinbase inputs spend no previous output.
+    let transparent_prevout_count: usize = block
         .transactions()
-        .flat_map(|t| t.outputs().iter())
-        .count();
+        .map(|t| t.spent_outpoints().count())
+        .sum();
+    let transparent_newout_count: usize = block
+        .transactions()
+        .map(|t| t.outputs().len() + t.pq_outputs().len())
+        .sum();
 
     let sprout_nullifier_count = block.sprout_nullifiers().count();
     let sapling_nullifier_count = block.sapling_nullifiers().count();
@@ -94,13 +95,10 @@ pub(crate) fn value_pool_metrics(value_pool: &ValueBalance<NonNegative>) {
         .set(u64::from(value_pool.ironwood_amount()) as f64);
     metrics::gauge!("state.finalized.value_pool.deferred")
         .set(u64::from(value_pool.deferred_amount()) as f64);
+    metrics::gauge!("state.finalized.value_pool.fdldf")
+        .set(u64::from(value_pool.fdldf_amount()) as f64);
 
     // Total chain supply (sum of all pools)
-    let total_supply = u64::from(value_pool.transparent_amount())
-        + u64::from(value_pool.sprout_amount())
-        + u64::from(value_pool.sapling_amount())
-        + u64::from(value_pool.orchard_amount())
-        + u64::from(value_pool.ironwood_amount())
-        + u64::from(value_pool.deferred_amount());
-    metrics::gauge!("state.finalized.chain_supply.total").set(total_supply as f64);
+    metrics::gauge!("state.finalized.chain_supply.total")
+        .set(u64::from(value_pool.issued_supply()) as f64);
 }

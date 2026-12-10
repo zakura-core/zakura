@@ -1,6 +1,6 @@
 [package]
 name = "zakura-mempool"
-version = "0.1.0"
+version = "0.2.0"
 authors.workspace = true
 description = "Zakura's transaction pool: its storage, its rules and the pool core. Internal crate, published to support cargo install zakura"
 license.workspace = true
@@ -27,6 +27,7 @@ zcash_script = { workspace = true }
 
 chrono = { workspace = true }
 metrics = { workspace = true }
+serde = { workspace = true, features = ["serde_derive"] }
 thiserror = { workspace = true }
 
 # test feature proptest-impl
@@ -41,6 +42,7 @@ proptest = { workspace = true }
 proptest-derive = { workspace = true }
 zakura-chain = { path = "../zakura-chain", version = "17.0.0", features = ["proptest-impl"] }
 zakura-test = { path = "../zakura-test", version = "4.0.0" }
+zcash_transparent = { workspace = true }
 
 [lints]
 workspace = true

@@ -6,7 +6,12 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import tomllib
 
+
+# The Cargo.lock source of Common crates that the root `[patch.crates-io]`
+# takes from git.
+COMMON_GIT_SOURCE = "git+https://github.com/zakura-core/common.git"
 
 # `zakura` is the node binary package, rather than a supported Rust library API.
 # Its command and configuration types can change without library SemVer bumps.
@@ -146,6 +151,70 @@ def affected_publishable_packages(metadata, changed_files=None, check_all=False)
     ]
 
 
+def git_common_dependents(metadata, lock):
+    """Return the workspace package names whose library build reaches Common from git.
+
+    cargo-semver-checks builds each crate without the root `[patch.crates-io]`,
+    so it takes Common from crates.io, and a crate that needs Common API from
+    git fails to build there. Dev-dependencies don't count, since only the
+    library is built. Optional ones do, even when off by default. The set is
+    empty once Common comes from crates.io again.
+    """
+    entries = lock["package"]
+    entries_by_name = {}
+    for entry in entries:
+        entries_by_name.setdefault(entry["name"], []).append(entry)
+
+    def lock_key(entry):
+        return entry["name"], entry["version"], entry.get("source")
+
+    def resolve(dependency):
+        # Cargo.lock adds the version and then the source only when the name
+        # alone would be ambiguous.
+        name, *rest = dependency.split(" ", 2)
+        candidates = entries_by_name[name]
+        if rest:
+            candidates = [entry for entry in candidates if entry["version"] == rest[0]]
+        if len(rest) == 2:
+            candidates = [entry for entry in candidates if entry.get("source") == rest[1].strip("()")]
+        (entry,) = candidates
+        return lock_key(entry)
+
+    workspace_ids = set(metadata["workspace_members"])
+    library_dependencies = {
+        package["name"]: {
+            dependency["name"]
+            for dependency in package["dependencies"]
+            if dependency.get("kind") != "dev"
+        }
+        for package in metadata["packages"]
+        if package["id"] in workspace_ids
+    }
+
+    # Cargo.lock lists dev-dependencies only for workspace packages.
+    dependents = {}
+    for entry in entries:
+        kept = library_dependencies.get(entry["name"]) if entry.get("source") is None else None
+        for dependency in entry.get("dependencies", []):
+            key = resolve(dependency)
+            if kept is None or key[0] in kept:
+                dependents.setdefault(key, set()).add(lock_key(entry))
+
+    pending = [
+        lock_key(entry)
+        for entry in entries
+        if entry.get("source", "").startswith(COMMON_GIT_SOURCE)
+    ]
+    reached = set(pending)
+    while pending:
+        for dependent in dependents.get(pending.pop(), ()):
+            if dependent not in reached:
+                reached.add(dependent)
+                pending.append(dependent)
+
+    return {name for name, _, source in reached if source is None}
+
+
 def command_output(command, cwd):
     return subprocess.run(
         command,
@@ -206,6 +275,16 @@ def main():
         changed_files=changed_files,
         check_all=args.all,
     )
+    lock = tomllib.loads((repo_root / "Cargo.lock").read_text())
+    on_git_common = git_common_dependents(metadata, lock)
+    skipped = [package for package in packages if package in on_git_common]
+    if skipped:
+        print(
+            "::notice::Skipping semver checks for crates that build on Common from git, "
+            f"until a Common release replaces the pin: {', '.join(skipped)}",
+            file=sys.stderr,
+        )
+    packages = [package for package in packages if package not in on_git_common]
     sys.stdout.write("".join(f"{package}\n" for package in packages))
 
 

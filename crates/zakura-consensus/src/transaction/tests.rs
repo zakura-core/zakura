@@ -57,6 +57,19 @@ use super::{check, Request, Verifier};
 
 #[cfg(test)]
 mod prop;
+mod v7;
+mod zip219;
+
+/// The post-quantum transparent output, once per signature scheme: the file is written
+/// against `crypto` and `PARAMETERS`, so each scheme runs every case. One is defined.
+mod pq {
+    mod bonsai {
+        use zcash_transparent::pq::bonsai as crypto;
+        const PARAMETERS: zcash_transparent::pq::ParameterSet =
+            zcash_transparent::pq::ParameterSet::Bonsai;
+        include!("tests/pq.rs");
+    }
+}
 
 #[tokio::test]
 async fn cancelled_owned_transaction_verification_keeps_queued_script_charge() {
@@ -98,6 +111,7 @@ async fn cancelled_owned_transaction_verification_keeps_queued_script_charge() {
                         },
                         height: Height(1),
                         from_coinbase: false,
+                        pq_lock: None,
                     },
                     tx_index_in_block: 0,
                 },
@@ -236,6 +250,7 @@ async fn block_utxo_lookups_are_bounded_and_preserve_input_order() {
                     transaction,
                     NetworkUpgrade::Nu5,
                     Arc::new(outputs),
+                    &[],
                 )
                 .unwrap()
                 .sighash(HashType::ALL, None)
@@ -291,7 +306,7 @@ async fn block_utxo_lookups_are_bounded_and_preserve_input_order() {
                 }
             }
 
-            let (utxos, outputs, mempool_outpoints) =
+            let (utxos, outputs, _pq_outputs, mempool_outpoints) =
                 timeout(test_timeout(), lookup).await.unwrap().unwrap();
             assert_eq!(utxos, expected);
             assert_eq!(outputs, expected_outputs);
@@ -300,6 +315,7 @@ async fn block_utxo_lookups_are_bounded_and_preserve_input_order() {
                     &transaction,
                     NetworkUpgrade::Nu5,
                     Arc::new(outputs),
+                    &[],
                 )
                 .unwrap()
                 .sighash(HashType::ALL, None),
@@ -620,11 +636,11 @@ async fn mempool_utxo_lookups_remain_serial_and_preserve_input_order() {
         assert!(mempool_received.try_recv().is_err());
         respond
             .send(Ok::<_, BoxError>(mempool::Response::UnspentOutput(
-                expected[&outpoint].output.clone(),
+                transparent::CreatedOutput::Legacy(expected[&outpoint].output.clone()),
             )))
             .unwrap();
     }
-    let (utxos, outputs, mempool_outpoints) =
+    let (utxos, outputs, _pq_outputs, mempool_outpoints) =
         timeout(test_timeout(), lookup).await.unwrap().unwrap();
     assert_eq!(outputs, expected_outputs);
     assert_eq!(mempool_outpoints, vec![outpoints[0], outpoints[2]]);
@@ -1728,12 +1744,14 @@ async fn mempool_request_with_unmined_output_spends_is_accepted() {
             .await
             .expect("verifier should call mock state service with correct request")
             .respond(mempool::Response::UnspentOutput(
-                known_utxos
-                    .get(&input_outpoint)
-                    .expect("input outpoint should exist in known_utxos")
-                    .utxo
-                    .output
-                    .clone(),
+                transparent::CreatedOutput::Legacy(
+                    known_utxos
+                        .get(&input_outpoint)
+                        .expect("input outpoint should exist in known_utxos")
+                        .utxo
+                        .output
+                        .clone(),
+                ),
             ));
     });
 
@@ -1848,7 +1866,7 @@ async fn dont_skip_verification_of_block_transactions_in_mempool() {
         .clone();
 
     let mut mempool_clone = mempool.clone();
-    let output = utxo.output.clone();
+    let output = transparent::CreatedOutput::Legacy(utxo.output.clone());
     tokio::spawn(async move {
         mempool_clone
             .expect_request(mempool::Request::AwaitOutput(input_outpoint))
@@ -3884,6 +3902,7 @@ fn v4_with_invalid_sapling_proof_returns_typed_error() {
                 .sighasher(
                     NetworkUpgrade::current(&network, height),
                     Arc::new(Vec::new()),
+                    &[],
                 )
                 .expect("test fixture has no transparent inputs");
             let valid_bundle_one = sighasher
@@ -3907,6 +3926,7 @@ fn v4_with_invalid_sapling_proof_returns_typed_error() {
             .sighasher(
                 NetworkUpgrade::current(&network, height),
                 Arc::new(Vec::new()),
+                &[],
             )
             .expect("test fixture has no transparent inputs");
         let batch_bundle = sighasher
@@ -4086,6 +4106,7 @@ fn v4_with_malformed_sapling_proof_returns_typed_error() {
             .sighasher(
                 NetworkUpgrade::current(&network, height),
                 Arc::new(Vec::new()),
+                &[],
             )
             .expect("test fixture has no transparent inputs");
         let check_bundle = sighasher
@@ -4916,7 +4937,7 @@ fn configured_network_with_nu7(nu7: Option<Height>) -> Network {
             nu6_2: Some(10),
             nu6_3: Some(11),
             nu7: nu7.map(|height| height.0),
-            nu7_1: None,
+            nu8: None,
             #[cfg(zcash_unstable = "zfuture")]
             zfuture: None,
         })
@@ -6666,6 +6687,138 @@ fn mempool_standard_input_scripts_limits_p2sh_redeem_sigops() {
     );
 }
 
+/// Builds a V5 transaction whose inputs each spend a P2SH output with a non-standard redeem
+/// script of the given number of `OP_CHECKSIG`s, and returns it with the outputs it spends.
+///
+/// Each redeem script is within `MAX_P2SH_SIGOPS`, so every input is standard on its own. The
+/// redeem scripts do not hash to the spent `scriptPubKey`, so script verification fails.
+fn p2sh_transaction_with_redeem_sigops(
+    redeem_sigops: &[u8],
+    expiry_height: Height,
+) -> (Transaction, Vec<transparent::Output>) {
+    const OP_CHECKSIG: u8 = 0xac;
+
+    // scriptPubKey: OP_HASH160 <20 bytes> OP_EQUAL
+    let mut p2sh_lock_bytes = vec![0xa9, 0x14];
+    p2sh_lock_bytes.extend_from_slice(&[0u8; 20]);
+    p2sh_lock_bytes.push(0x87);
+
+    let spent_output = transparent::Output {
+        value: Amount::try_from(1_000_000).expect("valid amount"),
+        lock_script: transparent::Script::new(&p2sh_lock_bytes),
+    };
+
+    let inputs = redeem_sigops
+        .iter()
+        .zip(0u32..)
+        .map(|(&sigops, index)| {
+            // A single direct push of `sigops` OP_CHECKSIGs: the pushed data is the redeem
+            // script, and each OP_CHECKSIG counts as one accurate sigop.
+            let mut unlock_bytes = vec![sigops];
+            unlock_bytes.extend_from_slice(&vec![OP_CHECKSIG; usize::from(sigops)]);
+
+            transparent::Input::PrevOut {
+                outpoint: transparent::OutPoint {
+                    hash: Hash([1u8; 32]),
+                    index,
+                },
+                unlock_script: transparent::Script::new(&unlock_bytes),
+                sequence: u32::MAX,
+            }
+        })
+        .collect();
+
+    let tx = Transaction::V5 {
+        network_upgrade: NetworkUpgrade::Nu5,
+        inputs,
+        // A P2SH output has no legacy sigops, so the total is the sum of `redeem_sigops`.
+        outputs: vec![spent_output.clone()],
+        lock_time: LockTime::unlocked(),
+        expiry_height,
+        sapling_shielded_data: None,
+        orchard_shielded_data: None,
+    };
+
+    (tx, vec![spent_output; redeem_sigops.len()])
+}
+
+/// Test the mempool sigop total that runs before script verification: inputs that are each
+/// within `MAX_P2SH_SIGOPS` must still be rejected when the transaction's total exceeds
+/// `MAX_STANDARD_TX_SIGOPS` (4000), while a total at the limit is accepted.
+#[test]
+fn mempool_standard_sigops_limits_the_legacy_and_p2sh_total() {
+    let _init_guard = zakura_test::init();
+
+    // 266 inputs of 15 sigops and one of 10: exactly 4000.
+    let mut redeem_sigops = vec![15u8; 266];
+    redeem_sigops.push(10);
+
+    let (tx, spent_outputs) = p2sh_transaction_with_redeem_sigops(&redeem_sigops, Height(0));
+    assert_eq!(
+        check::mempool_standard_sigops(&tx, &spent_outputs, &[]),
+        Ok(()),
+        "a transaction with MAX_STANDARD_TX_SIGOPS sigops should be standard"
+    );
+
+    // One more sigop, still with every input within the per-input limit.
+    *redeem_sigops.last_mut().expect("the list is not empty") = 11;
+
+    let (tx, spent_outputs) = p2sh_transaction_with_redeem_sigops(&redeem_sigops, Height(0));
+    assert_eq!(
+        check::mempool_standard_sigops(&tx, &spent_outputs, &[]),
+        Err(TransactionError::NonStandardSigops { sigops: 4001 }),
+        "a transaction above MAX_STANDARD_TX_SIGOPS should be rejected"
+    );
+}
+
+/// A mempool transaction above `MAX_STANDARD_TX_SIGOPS` is rejected as non-standard before its
+/// scripts are verified.
+///
+/// Every input is standard on its own and fails in the script interpreter, and the fee passes
+/// ZIP-317. So a verifier that ran the scripts first would return a script error instead.
+#[tokio::test]
+async fn mempool_transaction_above_the_standard_sigop_total_skips_script_verification() {
+    let mut state: MockService<_, _, _, _> = MockService::build().for_prop_tests();
+    let verifier = Verifier::new_for_tests(&Network::Mainnet, state.clone());
+
+    let height = NetworkUpgrade::Nu5
+        .activation_height(&Network::Mainnet)
+        .expect("Nu5 activation height is specified");
+    let fund_height = (height - 1).expect("fake source fund block height is too small");
+
+    // 267 inputs of 15 sigops: 4005.
+    let (tx, spent_outputs) = p2sh_transaction_with_redeem_sigops(&[15; 267], height);
+    let spent_utxo = transparent::Utxo::new(spent_outputs[0].clone(), fund_height, false);
+
+    tokio::spawn(async move {
+        // Answers every state request until the verifier stops sending them.
+        while let Ok(responder) = state.expect_request_that(|_| true).await {
+            let response = match responder.request() {
+                zakura_state::Request::UnspentBestChainUtxo(_) => {
+                    zakura_state::Response::UnspentBestChainUtxo(Some(spent_utxo.clone()))
+                }
+                zakura_state::Request::CheckBestChainTipNullifiersAndAnchors(_) => {
+                    zakura_state::Response::ValidBestChainTipNullifiersAndAnchors
+                }
+                request => panic!("unexpected state request: {request:?}"),
+            };
+            responder.respond(response);
+        }
+    });
+
+    let verifier_response = verifier
+        .oneshot(Request::Mempool {
+            transaction: tx.into(),
+            height,
+        })
+        .await;
+
+    assert_eq!(
+        verifier_response,
+        Err(TransactionError::NonStandardSigops { sigops: 4005 })
+    );
+}
+
 /// Test the mempool standardness gate that runs before script verification:
 /// spending a non-standard (high-sigop) scriptPubKey must be rejected via `AreInputsStandard`,
 /// so the interpreter is never asked to run its signature operations; a genuinely standard
@@ -6969,7 +7122,7 @@ fn cacheable_mainnet_orchard_transaction() -> Transaction {
 /// [`cacheable_mainnet_orchard_transaction`] has no transparent inputs.
 fn orchard_item(tx: &Transaction, network_upgrade: NetworkUpgrade) -> primitives::halo2::Item {
     let sighasher = tx
-        .sighasher(network_upgrade, Arc::new(Vec::new()))
+        .sighasher(network_upgrade, Arc::new(Vec::new()), &[])
         .expect("a mainnet Orchard transaction has a sighasher at its own network upgrade");
     let bundle = sighasher
         .orchard_bundle()
@@ -7309,7 +7462,7 @@ fn assert_cache_fixture_is_unshared(fixture: &Transaction) {
 /// [`cacheable_mainnet_sapling_transaction`] has no transparent inputs.
 fn sapling_item(tx: &Transaction, network_upgrade: NetworkUpgrade) -> primitives::sapling::Item {
     let sighasher = tx
-        .sighasher(network_upgrade, Arc::new(Vec::new()))
+        .sighasher(network_upgrade, Arc::new(Vec::new()), &[])
         .expect("a mainnet Sapling transaction has a sighasher at its own network upgrade");
     let bundle = sighasher
         .sapling_bundle()

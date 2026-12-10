@@ -110,6 +110,11 @@ impl ConfiguredFundingStreamRecipient {
                 numerator: 0,
                 addresses: None,
             },
+            Fdldf => Self {
+                receiver,
+                numerator: 8,
+                addresses: None,
+            },
         }
     }
 
@@ -196,7 +201,7 @@ impl From<&BTreeMap<Height, NetworkUpgrade>> for ConfiguredActivationHeights {
                 NetworkUpgrade::Nu6_2 => &mut configured_activation_heights.nu6_2,
                 NetworkUpgrade::Nu6_3 => &mut configured_activation_heights.nu6_3,
                 NetworkUpgrade::Nu7 => &mut configured_activation_heights.nu7,
-                NetworkUpgrade::Nu7_1 => &mut configured_activation_heights.nu7_1,
+                NetworkUpgrade::Nu8 => &mut configured_activation_heights.nu8,
                 #[cfg(zcash_unstable = "zfuture")]
                 NetworkUpgrade::ZFuture => &mut configured_activation_heights.zfuture,
                 NetworkUpgrade::Genesis => continue,
@@ -342,8 +347,8 @@ fn check_funding_stream_address_period(funding_streams: &FundingStreams, network
     );
 
     for (&receiver, recipient) in funding_streams.recipients() {
-        if receiver == FundingStreamReceiver::Deferred {
-            // The `Deferred` receiver doesn't need any addresses.
+        if receiver.is_lockbox() {
+            // Lockbox receivers don't need any addresses.
             continue;
         }
 
@@ -400,8 +405,8 @@ fn check_funding_stream_address_types(
     funding_streams: &FundingStreams,
 ) -> Result<(), ParametersBuilderError> {
     for (&receiver, recipient) in funding_streams.recipients() {
-        if receiver == FundingStreamReceiver::Deferred {
-            // The `Deferred` receiver has no addresses, and pays no outputs.
+        if receiver.is_lockbox() {
+            // Lockbox receivers have no addresses, and pay no outputs.
             continue;
         }
 
@@ -580,9 +585,9 @@ pub struct ConfiguredActivationHeights {
     /// Activation height for `NU7` network upgrade.
     #[serde(rename = "NU7")]
     pub nu7: Option<u32>,
-    /// Activation height for `NU7.1` network upgrade.
-    #[serde(rename = "NU7.1")]
-    pub nu7_1: Option<u32>,
+    /// Activation height for `NU8` network upgrade.
+    #[serde(rename = "NU8")]
+    pub nu8: Option<u32>,
     /// Activation height for `ZFuture` network upgrade.
     #[serde(rename = "ZFuture")]
     #[cfg(zcash_unstable = "zfuture")]
@@ -606,7 +611,7 @@ impl ConfiguredActivationHeights {
             nu6_2,
             nu6_3,
             nu7,
-            nu7_1,
+            nu8,
             #[cfg(zcash_unstable = "zfuture")]
             zfuture,
         } = self;
@@ -630,7 +635,7 @@ impl ConfiguredActivationHeights {
             nu6_2,
             nu6_3,
             nu7,
-            nu7_1,
+            nu8,
             #[cfg(zcash_unstable = "zfuture")]
             zfuture,
         }
@@ -651,7 +656,7 @@ impl ConfiguredActivationHeights {
             self.nu6_2,
             self.nu6_3,
             self.nu7,
-            self.nu7_1,
+            self.nu8,
             #[cfg(zcash_unstable = "zfuture")]
             self.zfuture,
         ]
@@ -675,7 +680,7 @@ impl ConfiguredActivationHeights {
             nu6_2: self.nu6_2.or(base.nu6_2),
             nu6_3: self.nu6_3.or(base.nu6_3),
             nu7: self.nu7.or(base.nu7),
-            nu7_1: self.nu7_1.or(base.nu7_1),
+            nu8: self.nu8.or(base.nu8),
             #[cfg(zcash_unstable = "zfuture")]
             zfuture: self.zfuture.or(base.zfuture),
         }
@@ -921,7 +926,7 @@ impl ParametersBuilder {
             nu6_2,
             nu6_3,
             nu7,
-            nu7_1,
+            nu8,
             #[cfg(zcash_unstable = "zfuture")]
             zfuture,
         }: ConfiguredActivationHeights,
@@ -951,7 +956,7 @@ impl ParametersBuilder {
                 .chain(nu6_2.into_iter().map(|h| (h, Nu6_2)))
                 .chain(nu6_3.into_iter().map(|h| (h, Nu6_3)))
                 .chain(nu7.into_iter().map(|h| (h, Nu7)))
-                .chain(nu7_1.into_iter().map(|h| (h, Nu7_1)));
+                .chain(nu8.into_iter().map(|h| (h, Nu8)));
 
             #[cfg(zcash_unstable = "zfuture")]
             let activation_heights =
@@ -1275,9 +1280,12 @@ impl ParametersBuilder {
         };
 
         // ZIP 218 moves the third halving, and ZIP 214 Revision 3 moves the end of the
-        // Revision 2 streams there. Explicitly configured height ranges stay as configured.
-        let nu7_activation = NetworkUpgrade::Nu7
-            .activation_height(&Network::new_configured_testnet(parameters.clone()));
+        // Revision 2 streams there. At NU8, ZIP 1018 moves the Major Grants share to its
+        // lockbox. Explicitly configured height ranges stay as configured.
+        let configured = Network::new_configured_testnet(parameters.clone());
+        let nu7_activation = NetworkUpgrade::Nu7.activation_height(&configured);
+        let nu8_activation = NetworkUpgrade::Nu8.activation_height(&configured);
+        let mut fdldf_streams = None;
         if let Some(funding_streams) = parameters
             .funding_streams
             .get_mut(REVISION_2_FUNDING_STREAMS_INDEX)
@@ -1287,10 +1295,15 @@ impl ParametersBuilder {
                     .is_some_and(|is_range_inherited| *is_range_inherited)
             })
         {
-            *funding_streams = funding_streams
+            let revision_2;
+            (revision_2, fdldf_streams) = funding_streams
                 .clone()
-                .with_nu7_adjusted_end_height(nu7_activation);
+                .with_nu7_adjusted_end_height(nu7_activation)
+                .with_fdldf_split(nu8_activation);
+            *funding_streams = revision_2;
         }
+        // Appending keeps the configured streams at their indexes.
+        parameters.funding_streams.extend(fdldf_streams);
 
         parameters
     }
@@ -1300,10 +1313,36 @@ impl ParametersBuilder {
         Network::new_configured_testnet(self.clone().finish())
     }
 
+    /// Reject ambiguous custom recipients before checking address counts in the split ranges.
+    fn check_fdldf_split(&self, network: &Network) -> Result<(), ParametersBuilderError> {
+        use FundingStreamReceiver::{Fdldf, MajorGrants};
+
+        let index = REVISION_2_FUNDING_STREAMS_INDEX;
+        let Some(original) = self.funding_streams.get(index) else {
+            return Ok(());
+        };
+        let streams = network.all_funding_streams();
+        let split = streams.len() > self.funding_streams.len();
+        let replaced = original.recipient(MajorGrants).is_some()
+            && streams[index].recipient(MajorGrants).is_none();
+
+        if (split || replaced) && original.recipient(Fdldf).is_some()
+            || split
+                && original
+                    .recipients()
+                    .keys()
+                    .any(|r| !r.is_lockbox() && *r != MajorGrants)
+        {
+            return Err(ParametersBuilderError::AmbiguousFdldfSplit);
+        }
+        Ok(())
+    }
+
     /// Checks that funding stream ranges do not overlap, validates each stream, and converts the
     /// builder to a configured [`Network::Testnet`].
     pub fn to_network(self) -> Result<Network, ParametersBuilderError> {
         let network = self.to_network_unchecked();
+        self.check_fdldf_split(&network)?;
         if NetworkUpgrade::Nu7.activation_height(&network).is_some() {
             super::subsidy::block_subsidy_fraction_numerator(&network)
                 .map_err(|_| ParametersBuilderError::InvalidReissuanceFraction)?;
@@ -1577,6 +1616,8 @@ impl Parameters {
         if let Some(balance) = initial_nsm_value_balance {
             parameters = parameters.with_initial_nsm_value_balance(balance);
         }
+
+        parameters.check_fdldf_split(&parameters.to_network_unchecked())?;
 
         // Regtest does not run the `to_network()` checks, so run them here: block validation
         // panics on a funding stream or lockbox disbursement address that is not P2SH.

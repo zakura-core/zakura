@@ -19,7 +19,7 @@ impl Signer {
         let key = bytes
             .try_into()
             .map_err(|_| eyre!("expected a 32-byte raw key"))?;
-        Ok(Self(SecretKey::from_byte_array(key)?))
+        Ok(Self(SecretKey::from_secret_bytes(key)?))
     }
 
     pub(super) fn address(&self, network: NetworkKind) -> Address {

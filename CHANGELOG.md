@@ -263,6 +263,8 @@ independently.
   Wallets restoring keys from earlier versions need the matching Bonsai implementation.
   Generate new PQ transparent receivers with the updated wallet before funding them
   ([#2975](https://github.com/zakura-core/zakura/pull/2975)).
+- `sendrawtransaction` rejects hex that holds a transaction followed by extra bytes, with the deserialization error ([#2973](https://github.com/zakura-core/zakura/pull/2973)).
+- A configured Testnet no longer reuses a format 33 state database, which can lack post-quantum index rows; the node starts a fresh database and syncs from genesis ([#2973](https://github.com/zakura-core/zakura/pull/2973)).
 
 ### Removed
 
@@ -359,6 +361,7 @@ independently.
 - The mempool counts the signature checks of post-quantum (PQ) inputs in the standard sigop total it checks before script verification, so a transaction over the total no longer runs PQ signature verification before storage refuses it. `Response::sigops()` returns the same block-limit total for block and mempool responses ([#2939](https://github.com/zakura-core/zakura/pull/2939)).
 - The received total that the address and PQ key balance RPCs report saturates instead of overflowing in the non-finalized index and in the database format upgrade that rebuilds it, as the finalized index already did ([#2939](https://github.com/zakura-core/zakura/pull/2939)).
 - Block templates now reserve the two empty PQ list counts in a v7 coinbase's transparent bundle. The reservation undercounted v7 coinbases with transparent outputs by two bytes, though unused coinbase data space has covered the gap in every template so far ([#2967](https://github.com/zakura-core/zakura/pull/2967)).
+- A checkpoint-verified block that spends a coin with the wrong input kind is refused with an error instead of stopping the block writer ([#2973](https://github.com/zakura-core/zakura/pull/2973)).
 
 ### Security
 

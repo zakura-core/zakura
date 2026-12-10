@@ -52,3 +52,35 @@ doc = false
 bench = false
 
 [workspace]
+
+# Use the v7 transparent authorization rule from Common until its next release.
+[patch.crates-io]
+zakura-address = { git = "https://github.com/zakura-core/common.git", rev = "ce26ec2cc5c35789277a8dde530046ea01663115" }
+zakura-bellman = { git = "https://github.com/zakura-core/common.git", rev = "ce26ec2cc5c35789277a8dde530046ea01663115" }
+zakura-bento = { git = "https://github.com/zakura-core/common.git", rev = "ce26ec2cc5c35789277a8dde530046ea01663115" }
+zakura-bento-core = { git = "https://github.com/zakura-core/common.git", rev = "ce26ec2cc5c35789277a8dde530046ea01663115" }
+zakura-bento-macros = { git = "https://github.com/zakura-core/common.git", rev = "ce26ec2cc5c35789277a8dde530046ea01663115" }
+zakura-bls12-381 = { git = "https://github.com/zakura-core/common.git", rev = "ce26ec2cc5c35789277a8dde530046ea01663115" }
+zakura-equihash = { git = "https://github.com/zakura-core/common.git", rev = "ce26ec2cc5c35789277a8dde530046ea01663115" }
+zakura-halo2-gadgets = { git = "https://github.com/zakura-core/common.git", rev = "ce26ec2cc5c35789277a8dde530046ea01663115" }
+zakura-halo2-poseidon = { git = "https://github.com/zakura-core/common.git", rev = "ce26ec2cc5c35789277a8dde530046ea01663115" }
+zakura-halo2-proofs = { git = "https://github.com/zakura-core/common.git", rev = "ce26ec2cc5c35789277a8dde530046ea01663115" }
+zakura-jubjub = { git = "https://github.com/zakura-core/common.git", rev = "ce26ec2cc5c35789277a8dde530046ea01663115" }
+zakura-note-encryption = { git = "https://github.com/zakura-core/common.git", rev = "ce26ec2cc5c35789277a8dde530046ea01663115" }
+zakura-orchard = { git = "https://github.com/zakura-core/common.git", rev = "ce26ec2cc5c35789277a8dde530046ea01663115" }
+zakura-orchard-legacy = { git = "https://github.com/zakura-core/common.git", rev = "ce26ec2cc5c35789277a8dde530046ea01663115" }
+zakura-pairing = { git = "https://github.com/zakura-core/common.git", rev = "ce26ec2cc5c35789277a8dde530046ea01663115" }
+zakura-pasta-curves = { git = "https://github.com/zakura-core/common.git", rev = "ce26ec2cc5c35789277a8dde530046ea01663115" }
+zakura-primitives = { git = "https://github.com/zakura-core/common.git", rev = "ce26ec2cc5c35789277a8dde530046ea01663115" }
+zakura-protocol = { git = "https://github.com/zakura-core/common.git", rev = "ce26ec2cc5c35789277a8dde530046ea01663115" }
+zakura-reddsa = { git = "https://github.com/zakura-core/common.git", rev = "ce26ec2cc5c35789277a8dde530046ea01663115" }
+zakura-redjubjub = { git = "https://github.com/zakura-core/common.git", rev = "ce26ec2cc5c35789277a8dde530046ea01663115" }
+zakura-sapling-crypto = { git = "https://github.com/zakura-core/common.git", rev = "ce26ec2cc5c35789277a8dde530046ea01663115" }
+zakura-sensei = { git = "https://github.com/zakura-core/common.git", rev = "ce26ec2cc5c35789277a8dde530046ea01663115" }
+zakura-sensei-artifacts = { git = "https://github.com/zakura-core/common.git", rev = "ce26ec2cc5c35789277a8dde530046ea01663115" }
+zakura-sensei-macros = { git = "https://github.com/zakura-core/common.git", rev = "ce26ec2cc5c35789277a8dde530046ea01663115" }
+zakura-sensei-shared = { git = "https://github.com/zakura-core/common.git", rev = "ce26ec2cc5c35789277a8dde530046ea01663115" }
+zakura-sinsemilla = { git = "https://github.com/zakura-core/common.git", rev = "ce26ec2cc5c35789277a8dde530046ea01663115" }
+zakura-transparent = { git = "https://github.com/zakura-core/common.git", rev = "ce26ec2cc5c35789277a8dde530046ea01663115" }
+zakura-udon = { git = "https://github.com/zakura-core/common.git", rev = "ce26ec2cc5c35789277a8dde530046ea01663115" }
+zakura-zcash-script = { git = "https://github.com/zakura-core/common.git", rev = "ce26ec2cc5c35789277a8dde530046ea01663115" }

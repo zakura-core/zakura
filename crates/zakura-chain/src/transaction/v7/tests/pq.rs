@@ -127,7 +127,7 @@ fn expected_transparent_digests(pq_effects: &[u8], pq_auth: &[u8]) -> ([u8; 32],
         ],
     );
     let auth = blake(
-        b"ZTxAuthTransHash",
+        b"ZTxAuthTransH_v7",
         &[&transparent_auth(), &blake(b"ZTxAuthPqTrnHash", &[pq_auth])],
     );
     (effects, auth)
@@ -226,7 +226,7 @@ fn the_legacy_only_transaction_matches_the_common_vectors() {
     );
     assert_eq!(
         hex::encode(tx.auth_digest().expect("v7 has an auth digest").0),
-        "33c94ced49250111183486755a69939f5f54189411efe54780252bccae38d8ef"
+        "df4276f821e13d2ffcf85740200d133d20689c8175f8df1c3d2afddfd9f21351"
     );
     // With no PQ inputs, S.4b is the digest of no coins.
     assert_eq!(
@@ -618,7 +618,7 @@ mod with_pq {
         );
         assert_eq!(
             hex::encode(tx.auth_digest().expect("v7 has an auth digest").0),
-            "e16e06a5559c5f800ee83904db357cdeddcca2d5eba2bc173a551cd750438f07"
+            "992c2298731149d2fee3aeee28c32ea9ea6f97410e577000014ab3d6b7489ab2"
         );
 
         let v7 = super::V7Ref::of(&tx).expect("v7");
@@ -629,7 +629,7 @@ mod with_pq {
         );
         assert_eq!(
             hex::encode(auth),
-            "8210924fcf12cf45eba47ea510900c4fa54f999785a212f664e0d57a66e25677"
+            "03acb666778d612da5fdafc5751c3baee9c9b6431ea6a44b689c66cacc74d8ce"
         );
         assert_eq!(
             hex::encode(v7.pq_effects_digest()),
@@ -702,7 +702,7 @@ mod with_pq {
                 "222222222222222222b6c62d000100000d01000502aabb01510100020151",
             ),
             "d765acc70476c25586e2abb1a03674ad656112465515558bb320f6df3996093d",
-            "9939e5e4801f5781d2fbb4151bf867ef97f8a87f31420e5412dc5d00976b43d2",
+            "a31f3d6baf41ab48d649e172bf76070544f4d7b37cb3a2d2f84a62dda03d7304",
         );
         assert!(tx.inputs().is_empty() && tx.outputs().is_empty());
         let coins = vector_pq_coins();
@@ -738,7 +738,7 @@ mod with_pq {
             "4feb6f42b6ce2018e3eea83103bdd1116a5e09f443074cee1f8d21292fc1449e",
             // The same as the legacy-only vector's: the authorizing data is the one legacy
             // record, and the PQ authorizing digest is over no records in both.
-            "33c94ced49250111183486755a69939f5f54189411efe54780252bccae38d8ef",
+            "df4276f821e13d2ffcf85740200d133d20689c8175f8df1c3d2afddfd9f21351",
         );
         assert!(tx.pq_inputs().is_empty());
         assert_eq!(tx.pq_outputs().len(), 2);

@@ -11,6 +11,380 @@ independently.
 
 ## [Unreleased]
 
+## [1.9.2] - 2026-12-10
+
+### Added
+
+- Added the NU7.1 network upgrade ahead of the NU7.1 coinholder poll. It has
+  no Mainnet or Testnet activation height and keeps the NU7 rules for now.
+  Configured Testnets and Regtest accept an `NU7.1` activation height
+  ([#2774](https://github.com/zakura-core/zakura/pull/2774)).
+- Added ZIP 248 v7 transaction validation from NU7.1, including v7 coinbase
+  transactions that state their block's height, subsidy, and lockbox deposit.
+  NU7.1 has no Mainnet or Testnet activation height and release builds still
+  reject NU7.1 blocks, so this only applies to test builds on Regtest or
+  configured Testnets that set an NU7.1 height
+  ([#2813](https://github.com/zakura-core/zakura/pull/2813)).
+- Added v7 coinbase transactions to `getblocktemplate` from NU7.1, falling
+  back to the earlier coinbase format at a ZIP 271 lockbox disbursement
+  height. Like NU7.1 validation, this only applies to test builds on Regtest
+  or configured Testnets that set an NU7.1 height
+  ([#2814](https://github.com/zakura-core/zakura/pull/2814)).
+- Added the `valuePoolDeltas` and `coinbase` fields to verbose
+  `getrawtransaction` and `getblock` transaction output for v7 transactions,
+  which only those test networks contain. A v7 coinbase transaction has no
+  coinbase input, so its verbose `vin` is empty, and pool and explorer
+  software that detects a coinbase by `vin[0].coinbase` misclassifies it.
+  Detect a v7 coinbase by its `coinbase` object instead, which states the
+  block height in `blockHeight`, the issuance in `blockSubsidy` and
+  `lockboxValue`, and the miner's data in `coinbaseData` and, when the miner
+  answers a poll, `minerPoll`, which is omitted otherwise
+  ([#2814](https://github.com/zakura-core/zakura/pull/2814)).
+- From NU8, ZCG's 8% funding stream ends and the same share goes to the new
+  Future Dev and Legal Defense Fund Lockbox until the stream's scheduled end,
+  as ZIP 1018 specifies. v7 coinbases state it as a deposit into lockbox 1
+  (`FDLDF_POOL`), and `getblocksubsidy` lists it as a lockbox stream.
+  Mainnet has no NU8 height yet, and Testnet's NU8 height comes after the
+  stream ends, so neither network changes. Configured Testnets must use explicit
+  height ranges if the redirect would restart another recipient’s address list
+  or overwrite a configured FDLDF share
+  ([#2835](https://github.com/zakura-core/zakura/pull/2835)).
+- From NU8, the Future Dev and Legal Defense Fund Lockbox's share goes into
+  its own chain value pool, which counts toward the chain supply instead of
+  the NSM balance. `getblockchaininfo` and `getblock` list it as the `fdldf`
+  value pool, and the `state.finalized.value_pool.fdldf` metric reports it.
+  `zakura-rpc` clients from earlier versions reject the seventh value pool, so
+  upgrade them along with the node. The state database moves to format 35,
+  which reuses the existing cache, and older Zakura versions can't open it
+  ([#2837](https://github.com/zakura-core/zakura/pull/2837)).
+- Added the experimental `[network.zakura.bpv1] proposer_source_first_push`
+  setting, off by default. A proposer with it on has its BPv1 holders push
+  only source parts, so receivers can assemble without a Reed–Solomon decode
+  and holders upload less, at the cost of the default tolerance for
+  withholding holders. A `zakura.p2p.bpv1.stripe.jobs` counter now reports
+  stripe jobs by kind
+  ([#2857](https://github.com/zakura-core/zakura/pull/2857)).
+- The optional `[network.zakura.quic] unsent_low_watermark_bytes` limits the
+  stream data a QUIC connection holds unsent to about that many bytes beyond
+  its congestion window. Unset keeps today's static send window
+  ([#2859](https://github.com/zakura-core/zakura/pull/2859)).
+- Added the `[mempool] reject_shielded_pools` setting and the `zakurad start --reject-shielded-pool` flag. They take `sapling`, `orchard` or `ironwood`, and the node then doesn't accept, relay or mine transactions with a bundle in a listed pool. It still accepts blocks that contain them. With `ironwood` listed, coinbases the node builds pay the miner address's transparent receiver ([#2876](https://github.com/zakura-core/zakura/pull/2876)).
+- The node decodes v7 transparent bundles with post-quantum inputs and outputs and computes their transaction and signing digests. The verifier rejects transactions with these entries pending activation support ([#2914](https://github.com/zakura-core/zakura/pull/2914)).
+- `z_listunifiedreceivers` and `z_validateaddress` accept Revision 2 unified addresses. `z_listunifiedreceivers` refuses a Revision 2 address that carries an expiry height or expiry time ([#2914](https://github.com/zakura-core/zakura/pull/2914)).
+- The state database indexes Bonsai balances, unspent outputs and transaction IDs by PQ lock ([#2915](https://github.com/zakura-core/zakura/pull/2915)).
+- Wallets can query balances, transaction IDs and unspent outputs by Revision 2 PQ address alongside legacy transparent addresses ([#2916](https://github.com/zakura-core/zakura/pull/2916)).
+- Operators can use `pqnet-smoke` to fund and spend a Bonsai coin and check balances, unspent outputs and transaction history on Regtest. It authenticates with `--rpc-cookie` or `--rpc-user`/`--rpc-password`, and pays each transaction's ZIP 317 conventional fee unless `--fee` overrides it ([#2917](https://github.com/zakura-core/zakura/pull/2917)).
+- The state stores post-quantum coins alongside legacy transparent UTXOs in database format 33. ([#2918](https://github.com/zakura-core/zakura/pull/2918)).
+- Regtest operators can enable post-quantum transparent block validation at a configured height. ([#2919](https://github.com/zakura-core/zakura/pull/2919)).
+- Both mempools relay activated post-quantum spends on Regtest, including standard threshold spends with up to 15 signature checks. ([#2920](https://github.com/zakura-core/zakura/pull/2920)).
+- Private pqnet release builds can select the draft NU8 branch ID with the `nu8-private` feature. CI checks that a normal release build leaves the feature off. An operator who deliberately builds with it must never run that build on Mainnet or public Testnet: it advertises the NU8 protocol version (170_210) on every network and parses draft-branch-ID v7 transactions. ([#2922](https://github.com/zakura-core/zakura/pull/2922)).
+- Added the ZIP 219 consensus rules from NU8. Blocks and the mempool reject
+  any transaction whose Sapling value balance is negative, which would add
+  value to the Sapling pool, and any coinbase transaction with Sapling
+  outputs, even zero-valued ones. Sapling-to-Sapling transfers and
+  withdrawals from Sapling stay valid. Release builds still reject NU8
+  blocks, so this only affects test builds on networks that set an NU8
+  height ([#2924](https://github.com/zakura-core/zakura/pull/2924)).
+- Added ZIP 233 from NU8. A v7 transaction can remove value from circulation
+  with a nonpositive NSM value pool delta, and a positive one is rejected. A
+  coinbase transaction's removal counts toward its total output value, and
+  removed value comes off the issued supply and is added to the ZIP 234 NSM
+  value balance. Release builds apply these rules on public Testnet from NU8 at
+  height 4,726,000. Mainnet has no NU8 height yet
+  ([#2928](https://github.com/zakura-core/zakura/pull/2928)).
+- `pqnet-smoke --to ADDRESS` funds a Regtest PQ or transparent address from an anyone-can-spend coinbase output and sends the transaction without mining it. `--outpoint TXID:INDEX` selects the output, so concurrent wallet test runs can each claim their own coin ([#2932](https://github.com/zakura-core/zakura/pull/2932)).
+- `pqnet-smoke --case NAME` builds the transactions for one PQ transparent chain property, such as a corrupted signature, a multisig with an empty slot or an input script at the standardness limit, and prints them without sending them. `--case list` names every case, and `--to` takes `--count N` to pay an address several coins at once ([#2936](https://github.com/zakura-core/zakura/pull/2936)).
+- A configured Testnet with its own `network_magic` can set
+  `allow_unshielded_coinbase_spends = true` to spend coinbase outputs to transparent and
+  PQ outputs, as Regtest does. Public Testnet's magic refuses it
+  ([#2948](https://github.com/zakura-core/zakura/pull/2948)).
+- `pqnet-smoke --profile high-volume` signs the ordinary smoke run with an unpruned, high-volume Bonsai key. The default stays the regular key that wallets use. `--address-only` now derives the ordinary run's funding address offline ([#2970](https://github.com/zakura-core/zakura/pull/2970)).
+
+### Changed
+
+- Bump `zakura-network` to 20.0.0 for the new `LegacyGossipError::ResponseFrameBudget` variant. Consumers with exhaustive `LegacyGossipError` matches must handle it ([#1564](https://github.com/zakura-core/zakura/pull/1564)).
+- Start the node's other services while legacy startup connections finish. A
+  Mainnet restart now reaches RPC and the chain tip about 6 s sooner
+  ([#2332](https://github.com/zakura-core/zakura/pull/2332)).
+- `getaddressutxos` does less work for addresses with many recent transactions. The node
+  now reads the transaction ID of each returned UTXO directly, instead of first collecting
+  every transaction ID of the requested addresses in the non-finalized chain
+  ([#2583](https://github.com/zakura-core/zakura/pull/2583)).
+- A v2 node now uses its Zakura bootstrap peers only to find its first peers. Only the bootstrap dialer dials them, at most two at a time, while the node has outbound peers on fewer than two other hosts. After a failed dial to a bootstrap peer's configured address, the next dial tries the addresses the peer's signed record advertises, so a bootstrap peer that moved stays reachable. Once outbound peers on four other hosts have stayed connected for a minute, it closes the connections it opened to them. A node whose connection cap leaves few slots for its own dials waits for fewer hosts, but at least two. A connection a bootstrap peer opened, a pinned peer's, or a legacy-to-v2 upgrade's stays. The bootstrap peers' inbound slots no longer fill once the v2 network outgrows them. A node whose own ID is among its bootstrap peers, such as a default seed or a node in a fleet that lists all its nodes, still keeps every other bootstrap peer connected, so those nodes stay a full mesh. Any other node that finds no other peers keeps two bootstrap peers connected instead of all. A private fleet whose nodes list only each other can therefore split, so give every node the same list, itself included ([#2786](https://github.com/zakura-core/zakura/pull/2786)).
+- A v2 node now has a discovery dial target of 23 ordinary outbound
+  connections, bootstrap peers included. Discovery stops starting ordinary
+  dials once the node has 23, instead of dialing until it holds 83 of the
+  Mainnet default of 92 connections. Bootstrap dials and, on the Dual stack,
+  legacy upgrade dials don't check the target, so a seed redialing the other
+  seeds, or a Dual-stack node upgrading legacy peers, can still go above 23
+  within the 92. The node still accepts up to 69 inbound connections within
+  the same 92 total. Reachable nodes used to dial each other up to 83 and
+  leave about 9 slots each for nodes whose discovery record carries no
+  address, such as one on the default wildcard listener without
+  `network.external_addr`, which can only dial. Now most of their 69 inbound
+  slots stay free for those nodes. In a network of about 25 to 83 reachable
+  nodes with few dial-only nodes, a reachable node can end up with fewer peers
+  than before ([#2806](https://github.com/zakura-core/zakura/pull/2806)).
+- BPv1 now sends `HeaderMeta` on the data stream, ahead of the block's parts and `Have`s. A peer that sends a block's parts or `Have`s before its `HeaderMeta` crossed the connection is now disconnected. BPv1 moves to stream version 2 under capability bit 13 and retires bit 12, so a node on this release runs no BPv1 session with a `v1.9.0` BPv1 peer but keeps the connection ([#2810](https://github.com/zakura-core/zakura/pull/2810)).
+- Updated Common to 6.0.0-rc.1, including faster proof verification
+  ([#2819](https://github.com/zakura-core/zakura/pull/2819)).
+- BPv1 block propagation now runs by default on the `zakura` and `dual` P2P stacks. Testnet and Regtest default to `dual`, so a default node there now runs BPv1. A mining node running BPv1 adds BPv1's commitment, a null-data output, to the `getblocktemplate` coinbase. The default `[network.zakura.bpv1] max_sessions` rises from 64 to 102, so every admitted connection gets a BPv1 session. Set `[network.zakura.bpv1] enabled = false` to turn BPv1 off. A `legacy` node still runs without it ([#2826](https://github.com/zakura-core/zakura/pull/2826)).
+- The default `[network.zakura] peer_memory_budget_bytes` rises from 17 GiB to 18 GiB, so it funds BPv1's receive shares on 92 ordinary peers and ten preferred gateways. A config that sets 17 GiB explicitly, as `zakurad generate` wrote in v1.9.0, funds 101 connections on Mainnet with BPv1 on. A config that sets the budget near the old minimum of 17 connections may now fund fewer and refuse to load; raise the budget or turn BPv1 off ([#2826](https://github.com/zakura-core/zakura/pull/2826)).
+- A `zakura`-only stack refuses `[mempool] implementation = "classic"` at startup, because the classic pool has no transaction relay on v2. Use the default pool core, or `dual` with the classic pool ([#2828](https://github.com/zakura-core/zakura/pull/2828)).
+- The classic pool exchanges transactions only with legacy TCP peers. A `dual` node with the classic pool exchanges none with its P2P v2 peers, and warns at startup. A `zakura` node with `[network.zakura.tx_relay] enabled = false` relays no transactions, and also warns ([#2828](https://github.com/zakura-core/zakura/pull/2828)).
+- On a `zakura`-only node, legacy peer requests fail at once instead of waiting for a legacy peer that never connects, and the node runs no legacy block gossip task. `mempool.gossiped.transactions.total` now counts only advertisements that reached peers ([#2828](https://github.com/zakura-core/zakura/pull/2828)).
+- A default discovery record lists two fewer services, so it shrinks from 361 B to 309 B ([#2828](https://github.com/zakura-core/zakura/pull/2828)).
+- The default `[network.zakura] peer_memory_budget_bytes` falls from 18 GiB to 16 GiB, because a connection no longer funds the two legacy streams' receive shares. It still funds 92 ordinary peers and ten preferred gateways ([#2828](https://github.com/zakura-core/zakura/pull/2828)).
+- Defaulted `[network.zakura.quic] initial_window_bytes` to 512 KiB (`524,288`
+  bytes) instead of `quinn-proto`'s ~12 KiB controller default so short BPv1
+  part bursts on fresh QUIC connections are not stalled by CUBIC's
+  application-limited congestion-window ceiling. Operators can still override
+  `initial_window_bytes` in `zakura.toml`
+  ([#2830](https://github.com/zakura-core/zakura/pull/2830)).
+- Reduced CPU and scheduling overhead on BPv1 block-propagation hot paths:
+  compact `submitsolution` solves from server templates now reuse the template's
+  serialized transaction bytes when publishing to BPv1, stripe decode and
+  re-encode checks reuse verified part leaf digests, full block assembly runs on
+  blocking worker threads instead of async reactors, session broadcasts wake
+  buffered early-part peers first on admission and highest-RTT peers first on
+  holder pushes, and exact-header admission avoids a duplicate parent
+  validation-lease lookup
+  ([#2832](https://github.com/zakura-core/zakura/pull/2832)).
+- Each v2 connection's memory cost rises by 30,740 bytes, to 155,803,351 bytes at the defaults, for the larger `Status` allowance. The default `[network.zakura] peer_memory_budget_bytes` of 18 GiB still funds 108 connections on Mainnet. A budget set just above the minimum connection count may now fund one connection fewer, and it refuses to load if that drops it below the minimum; raise it slightly ([#2834](https://github.com/zakura-core/zakura/pull/2834)).
+- Replaced `quinn-proto`'s CUBIC with an RFC 9438 controller whose
+  congestion-avoidance epoch skips idle time. The first block burst after an
+  idle gap no longer doubles the congestion window every round trip and loses
+  packets. The new optional `[network.zakura.quic] min_window_bytes` limits how far
+  a non-persistent loss can reduce the window
+  ([#2843](https://github.com/zakura-core/zakura/pull/2843)).
+- BPv1 and header sync now send ahead of block sync, discovery, legacy gossip
+  and tx relay on a shared QUIC connection. BPv1 control outranks BPv1 data.
+  The priority is local and never on the wire
+  ([#2845](https://github.com/zakura-core/zakura/pull/2845)).
+- With BPv1, a node now batches the `Have`s it sends a block's proposer like
+  its other announcements, up to 32 indices or 2 ms, instead of one frame per
+  verified part
+  ([#2847](https://github.com/zakura-core/zakura/pull/2847)).
+- Stopped v2 transaction relay from announcing every pooled transaction to
+  every peer again after a reorg resets the mempool. Peers already told about a
+  transaction, or that announced it, are not told again, which removes the
+  repeated body fetches that followed each reorg
+  ([#2848](https://github.com/zakura-core/zakura/pull/2848)).
+- Reduced the time from state admission to BPv1 publish for a solved block:
+  the proposer now records the coinbase Merkle paths and body identity when it
+  builds a mining template, and reuses them for `submitsolution`,
+  `submitblock` and trusted submissions instead of hashing every transaction
+  again. Blocks that miss the recorded paths hash each transaction once
+  instead of twice
+  ([#2849](https://github.com/zakura-core/zakura/pull/2849)).
+- Reduced block-sync task wakeups: a peer's `Status` no longer wakes every
+  block-sync peer routine, only those that deferred floor work to a faster
+  peer. This removes millions of spurious wakeups per run on large networks
+  ([#2851](https://github.com/zakura-core/zakura/pull/2851)).
+- With BPv1, a proposer now sends each neighbour its seeds from every stripe
+  in turn instead of one whole stripe after another, so a multi-stripe block's
+  last stripe no longer waits behind the first
+  ([#2852](https://github.com/zakura-core/zakura/pull/2852)).
+- Moved block-sync decoding of bodies of 64 KiB or more, and their Merkle-root
+  check, from async workers to the blocking pool, so a large block no longer
+  stalls QUIC I/O on the worker that receives it. Exact-header admission now
+  logs each stage's wall time under the `bpv1_stage` target
+  ([#2853](https://github.com/zakura-core/zakura/pull/2853)).
+- A QUIC receiver no longer sends a MAX_DATA packet for every frame it
+  handles. Receive-window grows smaller than an eighth of the window wait up
+  to 10 ms for more, unless the peer's credit is down to half the window
+  ([#2854](https://github.com/zakura-core/zakura/pull/2854)).
+- On Linux, the QUIC endpoint receives up to 32 datagrams per `recvmmsg`
+  system call instead of one per `recvmsg`, and routes up to 64 per wakeup.
+  This cuts receive system calls when many peers send at once
+  ([#2856](https://github.com/zakura-core/zakura/pull/2856)).
+- QUIC stream reads now take up to 64 KiB from the connection per request,
+  up from 4 KiB, so a run of small frames costs one request
+  ([#2858](https://github.com/zakura-core/zakura/pull/2858)).
+- QUIC writers blocked on a connection's send window resume highest stream
+  priority first, and the BPv1 data stream's outbound transport queue holds
+  two frames instead of 128, so queued block parts stay cancellable
+  ([#2859](https://github.com/zakura-core/zakura/pull/2859)).
+- A node with an empty state now commits the bundled genesis block at startup on
+  Mainnet and Testnet, as it already did on Regtest, instead of downloading genesis
+  from a peer ([#2861](https://github.com/zakura-core/zakura/pull/2861)).
+- Replaced `lockboxValue` and `lockboxValueZat` in the verbose v7 `coinbase`
+  object with `lockboxDeposits`, a list of `{lockboxId, value, valueZat}`
+  entries in ascending order of `lockboxId`, following the latest ZIP 248
+  revision. A lockbox with no deposit in the block has no entry. Like the rest
+  of NU8, this only applies to test builds on Regtest or configured Testnets
+  that set an NU8 height
+  ([#2910](https://github.com/zakura-core/zakura/pull/2910)).
+- Renamed the NU7.1 network upgrade to NU8, following the NU8 deployment ZIP
+  draft, and changed its consensus branch ID from the `0xfffffffe`
+  placeholder to `0x42e13092`. Configured Testnets and Regtest now take an
+  `NU8` activation height instead of `NU7.1`. Release builds still reject
+  NU8 blocks, so this only affects test builds on networks that set an NU8
+  height ([#2912](https://github.com/zakura-core/zakura/pull/2912)).
+- The v7 transparent bundle encodes a PQ input count and a PQ output count. A legacy-only bundle gains two zero bytes. Every v7 transaction with a transparent bundle gets a new transaction ID. The transparent authorization digest also changes when the transaction spends a legacy or PQ transparent input. ([#2914](https://github.com/zakura-core/zakura/pull/2914)).
+- `mining.miner_address` refuses a unified address that carries an expiry or that has no receiver the node can pay ([#2914](https://github.com/zakura-core/zakura/pull/2914)).
+- The state database format moves to version 34. Mainnet and Testnet reuse their format 33 databases. A Regtest node doesn't reuse a format 33 database, because format 33 lacks post-quantum index rows: it logs a warning naming the old directory, leaves that directory in place and restarts its chain at genesis ([#2915](https://github.com/zakura-core/zakura/pull/2915)).
+- `zakura_rpc::methods::Utxo::address()` now returns `&UtxoAddress` instead of `&transparent::Address`, and `Utxo::into_parts()` returns a `UtxoAddress` in place of the `transparent::Address`. `UtxoAddress` is either a transparent address or a PQ address. The JSON of legacy coins is unchanged ([#2916](https://github.com/zakura-core/zakura/pull/2916)).
+- Post-quantum input scripts are now capped at 174,080 bytes (170 KiB), down
+  from 512 KiB, matching the draft PQ transparent ZIP. PQ spends are active
+  only on Regtest, so this doesn't affect Mainnet or Testnet
+  ([#2930](https://github.com/zakura-core/zakura/pull/2930)).
+- Post-quantum transparent inputs and outputs activate at each network's NU8
+  activation height. They previously activated only on Regtest, at a separate
+  height that the network identity did not include
+  ([#2933](https://github.com/zakura-core/zakura/pull/2933)).
+- Every v7 signature digest now commits to the post-quantum coins that the
+  transaction's PQ inputs spend (S.4b, from Common #829), so legacy transparent
+  and shielded signers can no longer be shown inconsistent descriptions of
+  those coins. This changes every v7 signature digest; v7 is not active on
+  Mainnet or Testnet
+  ([#2935](https://github.com/zakura-core/zakura/pull/2935)).
+- `zakura-chain`: `SigHasher::new` and `Transaction::sighasher` take the PQ
+  coins that the PQ inputs spend
+  ([#2935](https://github.com/zakura-core/zakura/pull/2935)).
+- A transaction the mempool refuses as non-standard now names the reason, so `sendrawtransaction` reports, for example, `transaction is non-standard: transaction is dust` rather than only `transaction is non-standard` ([#2936](https://github.com/zakura-core/zakura/pull/2936)).
+- The mempool now accepts transparent post-quantum multisig spends with up to 20 signature checks per input, up from 15. The legacy P2SH limit stays at 15 ([#2942](https://github.com/zakura-core/zakura/pull/2942)).
+- Regtest nodes now verify PQ transparent spends with Bonsai BLAKE2 0.4.0-rc.1.
+  Signatures from SHA-2 and Bonsai 0.3.0 no longer verify. Use a matching wallet and generate
+  new PQ transparent receivers before funding them
+  ([#2943](https://github.com/zakura-core/zakura/pull/2943)).
+- NU8 v7 transactions now use the final ZIP 248 version group ID `0x8787A320` in place of the placeholder `0xFFFFFFF7`. The ID is part of every v7 txid and signature digest, so nodes reject v7 transactions and blocks built with the placeholder. Networks that already mined v7 blocks with the placeholder must be reset to before NU8 ([#2949](https://github.com/zakura-core/zakura/pull/2949)).
+- The mempool accepts PQ transparent input scripts up to 163 KiB (166,912 bytes). The consensus limit remains 170 KiB ([#2955](https://github.com/zakura-core/zakura/pull/2955)).
+- Scheduled NU8 on Testnet at block height 4,726,000. Testnet nodes must upgrade before that height: an older node keeps NU7 rules there and leaves the network ([#2956](https://github.com/zakura-core/zakura/pull/2956)).
+- Every build now validates NU8 blocks, so the NU8 rules in this release apply to release builds too, not only to test builds ([#2956](https://github.com/zakura-core/zakura/pull/2956)).
+- `zakurad` advertises network protocol version 170200, ZIP 204's NU8 Testnet version, on every network. From 4,726,000, Testnet nodes disconnect peers that advertise a lower version, such as older Zakura releases and Zebra 7 nodes, which advertise 170190 ([#2956](https://github.com/zakura-core/zakura/pull/2956)).
+- A configured Testnet with no `activation_heights`, or with `inherit_activation_heights = true` and no `NU8` entry, also activates NU8 at 4,726,000. To keep a configured Testnet off NU8, list every activation height without `inherit_activation_heights`, or set its own `NU8` height ([#2956](https://github.com/zakura-core/zakura/pull/2956)).
+- The mempool now accepts transactions up to 320,000 bytes by default. A wallet can combine two fully signed 20-of-20 Bonsai inputs in one transaction. [#2958](https://github.com/zakura-core/zakura/pull/2958)
+- PQ transparent scripts now reject RIPEMD160, SHA1 and HASH160, restrict which operations can copy stack items, and limit the size of values that can be moved, hashed or compared ([#2959](https://github.com/zakura-core/zakura/pull/2959)).
+- The mempool lets a post-quantum (PQ) transparent input spend a PQ output of another unmined transaction, as a legacy transparent input may spend a legacy one, within the same three-transaction package limit. An input still spends only a coin of its own kind, and a PQ child leaves the mempool with its parent. The mempool's `UnspentOutput` answer now carries a `transparent::CreatedOutput`, which names the output's kind ([#2965](https://github.com/zakura-core/zakura/pull/2965)).
+- PQ transparent outputs now commit to their spending script with BLAKE2b-256 personalized with `ZcashIP273Script`, as ZIP 273 specifies, instead of SHA-256. Every PQ address changes, and outputs that commit with SHA-256 can no longer be spent ([#2968](https://github.com/zakura-core/zakura/pull/2968)).
+- NU8 PQ transparent spends now push the raw Bonsai signature. Zakura rejects a signature with the former trailing hash type byte ([#2969](https://github.com/zakura-core/zakura/pull/2969)).
+- PQ transparent spends now use Bonsai 0.4.0-rc.2 and the same signing context on every network.
+  Wallets restoring keys from earlier versions need the matching Bonsai implementation.
+  Generate new PQ transparent receivers with the updated wallet before funding them
+  ([#2975](https://github.com/zakura-core/zakura/pull/2975)).
+
+### Removed
+
+- Zakura nodes no longer carry legacy Zebra gossip and requests over P2P v2 streams (stream kinds 2 and 3, capability bit 0). Block propagation and transaction relay on v2 use the native paths: header sync, block sync, BPv1 and `tx-relay`. On a configured network with its own genesis hash, only legacy TCP peers serve genesis, so a `zakura`-only node, or a `dual` node with no legacy TCP peer, takes genesis through `submitblock`. A fresh v1.9.0 `zakura`-only node fetches genesis only over those legacy streams, so it needs a v1.9.0 peer to start ([#2828](https://github.com/zakura-core/zakura/pull/2828)).
+- The `zakura.p2p.compat_exchange.held_bytes`, `zakura.p2p.legacy.inbound.queue_full`, `zakura.p2p.legacy.inbound.refused` and `zakura.p2p.legacy.inbound.tx_messages` metrics and the `legacy_request.jsonl` trace table are gone with the legacy streams ([#2828](https://github.com/zakura-core/zakura/pull/2828)).
+- The node refuses a configuration that sets the removed
+  `network.testnet_parameters.pq_activation_height`, with an error that says to
+  set `activation_heights.NU8` instead
+  ([#2933](https://github.com/zakura-core/zakura/pull/2933)).
+- The `V7PqNotActive` transaction error. A post-quantum input or output in a
+  block before NU8 fails with the v7 transparent bundle's `V7BundleNotActive`
+  error, or earlier with `WrongConsensusBranchId`
+  ([#2933](https://github.com/zakura-core/zakura/pull/2933)).
+- Removed the `nu8-private` build feature and the `zakurad start` check that refused to run it on Mainnet or public Testnet. Every build now carries the NU8 branch ID, so builds that passed `--features nu8-private` must drop the flag ([#2956](https://github.com/zakura-core/zakura/pull/2956)).
+
+### Fixed
+
+- The Docker image now starts as a non-root user (for example with
+  `--user 10001:10001`, `--cap-drop=ALL` or `--read-only`). The entrypoint
+  changes data directory ownership only when it runs as root; otherwise each
+  configured directory must already be writable by that user or its group
+  ([#2741](https://github.com/zakura-core/zakura/pull/2741)).
+- With BPv1 enabled, a block that native block sync commits while BPv1 is still collecting it is now retired at once, so BPv1 stops requesting its parts, frees its slot, and no longer submits a second copy for verification ([#2800](https://github.com/zakura-core/zakura/pull/2800)).
+- With BPv1 enabled, native block sync no longer downloads a second copy of a near-tip block that BPv1 is about to deliver. BPv1 claims the body before headerchain sees the header, and native block sync briefly reserves a body whose header arrives first. Header sync no longer fetches a near-tip header from a BPv1 peer whose `HeaderMeta` carries it ([#2809](https://github.com/zakura-core/zakura/pull/2809)).
+- A transaction download now goes to, or waits up to two seconds for, the peer whose announcement it came from, even before that announcement is recorded, instead of a random peer that does not have it. Transactions a zcashd sidecar wallet announces are no longer lost this way ([#2811](https://github.com/zakura-core/zakura/pull/2811)).
+
+- While syncing, a transaction download can still fall back to a ready peer after two seconds even if a block request is waiting for an archive peer ([#2811](https://github.com/zakura-core/zakura/pull/2811)).
+
+- If a legacy peer reports a transaction missing or disconnects during a download, the node can ask one other peer that announced it within the original download deadline ([#2811](https://github.com/zakura-core/zakura/pull/2811)).
+- Dual-stack nodes no longer abandon a legacy block download that takes more
+  than three seconds to arrive. Before, a dual node fell back to Zakura peers
+  mid-transfer, and if no Zakura peer had the block, its chain stalled until the
+  sync watchdog fired
+  ([#2829](https://github.com/zakura-core/zakura/pull/2829)).
+- A block that a `NODE_BLOCK_PUSH` peer pushes while the node is already
+  downloading the same block is now verified at once, instead of dropped while
+  the download finishes
+  ([#2831](https://github.com/zakura-core/zakura/pull/2831)).
+- A v2 node now announces its newest block to its peers within a second, however fast blocks arrive. Blocks less than a second apart share one announcement. Block sync held a new tip's `Status` back once a token bucket that refilled every 15 s ran low, so when blocks came faster than that for a few minutes, v2 peers got them up to 15 s late. Block-sync `Status` now follows header sync's cadence: at most one a second, with range corrections still 30 s apart. A node on an older version still accepts every announcement, but it logs a `cadence.exhausted` trace and counts it in `zakura.p2p.cadence.exhausted` whenever a peer announces tips faster than one per 15 s, for example while that peer catches up ([#2834](https://github.com/zakura-core/zakura/pull/2834)).
+- Fixed v2 header sync holding each new tip for up to 5 s when blocks arrive
+  faster than one every 5 s. A peer that reopens its header subscription a
+  few headers behind each new tip now gets its `Open` walk token back when
+  the first page reaches the target within 16 headers, the selected tip is
+  at most 16 headers past the target, and the subscription asks for no
+  auxiliary records, so it no longer drains the connection's walk meter
+  ([#2836](https://github.com/zakura-core/zakura/pull/2836)).
+- An RPC secondary started with `zakura_rpc::sync::init_read_state_with_syncer` now adds the lockbox funding stream of each non-finalized block to its chain value pools, so `getblockchaininfo` and `getblock` report the same `valuePools`, `chainSupply` and `nsmValueBalance` as the primary ([#2841](https://github.com/zakura-core/zakura/pull/2841)).
+- A peer that serves a gossiped block with a rewritten coinbase height, or with
+  authorizing data the node can't yet check against the header, no longer
+  makes the node drop an honest second copy of the same block
+  ([#2842](https://github.com/zakura-core/zakura/pull/2842)).
+- BPv1 now pauses reading a peer's data stream while the per-peer early record
+  lacks room for one more part during local header admission. If admission
+  needs a missing parent, the receiver keeps reading so its header can arrive
+  ([#2844](https://github.com/zakura-core/zakura/pull/2844)).
+- Enabled TCP_NODELAY for indexer gRPC connections to avoid Nagle delays on small
+  writes ([#2846](https://github.com/zakura-core/zakura/pull/2846)).
+- With BPv1, a node no longer asks one peer for more parts than its pull
+  window and transfer cap allow when it plans several stripes or several
+  announcements in a row, and it no longer re-requests a pushed part that is
+  still queued behind the same peer's earlier parts
+  ([#2850](https://github.com/zakura-core/zakura/pull/2850)).
+- On Linux, a QUIC socket whose segmented send fails with `EIO` now resends
+  the batch one datagram at a time instead of dropping it, and turns off
+  segmentation offload only after three such failures in a row
+  ([#2855](https://github.com/zakura-core/zakura/pull/2855)).
+- Fixed two `p2p_stack = "dual"` nodes that can reach each other over TCP but
+  not UDP, for example behind a firewall that opens only the TCP port, failing
+  every handshake. The P2P v2 upgrade's native QUIC hand-off now gives up
+  before the legacy handshake times out, so the nodes stay connected over the
+  legacy protocol ([#2865](https://github.com/zakura-core/zakura/pull/2865)).
+- A block that a legacy peer announces while its previous block is still
+  verifying is now downloaded once that block finishes, instead of waiting up
+  to 10 seconds for the syncer. The
+  `gossip.source.queue.dropped.block.hash.count` metric is now
+  `gossip.source.queue.deferred.block.hash.count`
+  ([#2867](https://github.com/zakura-core/zakura/pull/2867)).
+- Fixed the mempool verifying the scripts of a transaction that exceeds the
+  4,000 signature operation limit for standard transactions before rejecting
+  it. The limit is now checked before script verification
+  ([#2901](https://github.com/zakura-core/zakura/pull/2901)).
+- Use zcashd's port 18344 as the Regtest default port, and accept Regtest
+  listeners and peers on that port. A Regtest config without a `listen_addr`
+  port now listens on 18344 instead of 18233. Mainnet and Testnet still reject
+  port 18344 ([#2906](https://github.com/zakura-core/zakura/pull/2906)).
+- Rank Regtest peers on port 18344 with peers on other ports, instead of after
+  them ([#2909](https://github.com/zakura-core/zakura/pull/2909)).
+- Verbose transaction RPCs include post-quantum inputs and outputs in v7 transactions. ([#2921](https://github.com/zakura-core/zakura/pull/2921)).
+- `zakurad rollback-state` keeps the balance row of a transparent address or
+  post-quantum key that still holds an unspent zero-value output. Before, the
+  next block that spent that output crashed the node on every start, and a
+  later rollback below the output failed
+  ([#2927](https://github.com/zakura-core/zakura/pull/2927)).
+- The mempool counts the signature checks of post-quantum (PQ) inputs in the standard sigop total it checks before script verification, so a transaction over the total no longer runs PQ signature verification before storage refuses it. `Response::sigops()` returns the same block-limit total for block and mempool responses ([#2939](https://github.com/zakura-core/zakura/pull/2939)).
+- The received total that the address and PQ key balance RPCs report saturates instead of overflowing in the non-finalized index and in the database format upgrade that rebuilds it, as the finalized index already did ([#2939](https://github.com/zakura-core/zakura/pull/2939)).
+- Block templates now reserve the two empty PQ list counts in a v7 coinbase's transparent bundle. The reservation undercounted v7 coinbases with transparent outputs by two bytes, though unused coinbase data space has covered the gap in every template so far ([#2967](https://github.com/zakura-core/zakura/pull/2967)).
+
+### Security
+
+- Bound legacy P2P response framing and decoded gossip. A responder stops at 8,192 frames per response, a requester accepts only the frames its responder's chunks need, and decoded gossip takes at most 8 places in the queue it shares with requests, no more than 2 from one peer ([#1564](https://github.com/zakura-core/zakura/pull/1564)).
+- A peer with two header sync subscriptions can no longer make every page re-walk retained header ancestry without spending its walk meter. State now keeps a path continuation for each subscription a session may hold ([#2838](https://github.com/zakura-core/zakura/pull/2838)).
+- A v2 header sync peer can no longer make this node re-walk retained header ancestry for free. Peers taking turns could evict each other's cached header paths, and a follower whose next header lacked a record could retry its empty page with each `Grant`, so each page or retry walked again. A page whose leases walked more retained headers than it carries now spends the connection's walk meter, and every page job waits while the meter owes a token ([#2839](https://github.com/zakura-core/zakura/pull/2839)).
+- The mempool rejects a post-quantum (PQ) input script that a block would reject, such as an empty script or one that doesn't match its coin, with the PQ script error instead of as non-standard, so the peer that relayed its v7 transaction is banned as for any other invalid script ([#2939](https://github.com/zakura-core/zakura/pull/2939)).
+- `zakurad start` refuses to run a build with the `nu8-private` feature on Mainnet, on the default Testnet, or on a configured Testnet that keeps public Testnet's network magic ([#2939](https://github.com/zakura-core/zakura/pull/2939)).
+
+## [1.9.1] - 2026-12-07
+
+### Added
+
+- Added the `[mempool] reject_shielded_pools` setting and the `zakurad start --reject-shielded-pool` flag. They take `sapling`, `orchard` or `ironwood`, and the node then doesn't accept, relay or mine transactions with a bundle in a listed pool. It still accepts blocks that contain them. With `ironwood` listed, coinbases the node builds pay the miner address's transparent receiver ([#2876](https://github.com/zakura-core/zakura/pull/2876)).
+
+### Changed
+
+- Mainnet support ends after block 3,678,627, projected for December 14 at 11 PM Pacific. Actual timing depends on block production ([#2951](https://github.com/zakura-core/zakura/pull/2951)).
+
+### Fixed
+
+- Fixed the mempool verifying the scripts of a transaction that exceeds the
+  4,000 signature operation limit for standard transactions before rejecting
+  it. The limit is now checked before script verification
+  ([#2901](https://github.com/zakura-core/zakura/pull/2901)).
+
 ## [1.9.0] - 2026-11-26
 
 ### Added

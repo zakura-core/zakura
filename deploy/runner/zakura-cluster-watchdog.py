@@ -54,6 +54,15 @@ from zakura_monitoring.suppression import suppression_until  # noqa: E402
 
 DOWN_HEALTH = {"down", "rpc_error"}
 MAC_NODE_NAME = "mac-os-cranelift"
+COMPARISON_FAILURE_DETAILS = {
+    "linux_tip": "could not read the Linux reference tip",
+    "mac_probe": "could not get a status sample from the Mac probe",
+    "mac_status": "the Mac status sample failed validation",
+    "block_comparison": "could not finish comparing blocks and commitment trees",
+    "save_cursor": "could not save comparison progress",
+    "save_private_status": "could not write private comparison status",
+    "publish_status": "could not publish comparison status",
+}
 PROPAGATION_GRACE_SECONDS = 120
 RELEASE_STATE_FETCH_GRACE_SECONDS = 3600
 MAX_DECISION_HISTORY = 16
@@ -1406,6 +1415,7 @@ class Watchdog:
         """One bounded child isolates comparison I/O from the other alert lanes."""
         started = time.time()
         condition = "unavailable"
+        detail = None
         muted = not self.args.mac_comparison_alerts
         command = [sys.executable, str(self.args.mac_comparison),
                    "--directory", str(self.args.mac_comparison_state),
@@ -1423,16 +1433,22 @@ class Watchdog:
             if sample.get("condition") in {"matching", "catching_up", "chain_disagreement",
                                            "tree_mismatch", "coverage_gap", "unavailable"}:
                 condition = sample["condition"]
+                if condition == "unavailable":
+                    stage = sample.get("failure_stage")
+                    if isinstance(stage, str):
+                        detail = COMPARISON_FAILURE_DETAILS.get(stage)
+        except subprocess.TimeoutExpired:
+            detail = "the comparison process timed out"
         except (OSError, ValueError, TypeError, subprocess.SubprocessError):
-            pass
+            detail = "the comparison process did not return a usable result"
         # Paging latches independently of Slack acceptance, with the same samples,
         # thresholds and mute/suppression rules as the Slack lane.
         self.observe_mac_comparison(state.setdefault("mac_comparison_paging", {}),
                                     condition, now, suppressed or muted, lambda *_: True)
         self.observe_mac_comparison(state.setdefault("mac_comparison", {}),
-                                    condition, now, suppressed or muted, self.notify)
+                                    condition, now, suppressed or muted, self.notify, detail)
 
-    def observe_mac_comparison(self, bucket, condition, now, suppressed, notify):
+    def observe_mac_comparison(self, bucket, condition, now, suppressed, notify, detail=None):
         entry = bucket.get("mainnet", {})
         alert_condition = "ok" if condition == "matching" else condition
         since = entry.get("bad_since", now) if entry.get("condition", "ok") != "ok" else now
@@ -1446,9 +1462,12 @@ class Watchdog:
             if condition == "tree_mismatch" and not mismatch_notified:
                 entry["alerting"] = False
             bucket["mainnet"] = entry
+        alert_text = "Zakura compiler comparison: " + condition
+        if detail:
+            alert_text += f" ({detail})"
         update_alert_state(bucket, "mainnet", alert_condition, since,
                            0 if condition == "tree_mismatch" else 180,
-                           "Zakura compiler comparison: " + condition,
+                           alert_text,
                            "Zakura compiler comparison recovered: matching blocks and commitment trees",
                            now, suppressed, self.args,
                            notify=(lambda *_: False) if suppressed else notify)

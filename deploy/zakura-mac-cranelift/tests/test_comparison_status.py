@@ -143,18 +143,39 @@ class ComparisonTests(unittest.TestCase):
                     self.assertEqual(result["condition"], "tree_mismatch")
                     self.assertEqual(result["compared_through"], height if at_cursor else 10)
 
+    def test_unavailability_identifies_the_failed_stage_without_exception_text(self):
+        self.mac.now = 30
+        failure = Unavailable("private endpoint")
+        for target, method, stage in (
+            (self.linux, "tip", "linux_tip"),
+            (self.mac, "status", "mac_probe"),
+            (self.monitor, "validate_status", "mac_status"),
+            (self.monitor, "compare", "block_comparison"),
+        ):
+            with self.subTest(stage=stage), patch.object(target, method, side_effect=failure):
+                result = self.monitor.step(30)
+                self.assertEqual(result["condition"], "unavailable")
+                self.assertEqual(result["failure_stage"], stage)
+                self.assertNotIn("private endpoint", json.dumps(result))
+
     def test_matching_requires_successful_cursor_and_private_status_writes(self):
         self.mac.now = 30
+        self.linux.height = self.mac.height = 23
+        self.assertEqual(self.monitor.step(30)["condition"], "matching")
         for method in ("save",):
             with patch.object(self.monitor, method, side_effect=OSError("fixture")):
-                self.assertEqual(self.monitor.step(30)["condition"], "unavailable")
+                result = self.monitor.step(30)
+                self.assertEqual(result["condition"], "unavailable")
+                self.assertEqual(result["failure_stage"], "save_cursor")
         original = atomic_json
         def fail_status(path, value, **kwargs):
             if Path(path).name == "status.json":
                 raise OSError("fixture")
             return original(path, value, **kwargs)
         with patch("comparison.atomic_json", side_effect=fail_status):
-            self.assertEqual(self.monitor.step(30)["condition"], "unavailable")
+            result = self.monitor.step(30)
+            self.assertEqual(result["condition"], "unavailable")
+            self.assertEqual(result["failure_stage"], "save_private_status")
 
     def test_validated_sample_drops_unused_fields_and_rejects_bad_ancestry(self):
         self.mac.now = 30
@@ -428,11 +449,13 @@ class PublicFileTests(unittest.TestCase):
             raw = {"sample_time": 123, "caught_up": True, "condition": "matching",
                    "verifier": {"tip": {"height": 15, "hash": "a" * 64},
                                 "receipt": {"host": private}, "resources": {"host": private}},
-                   "reference": {"height": 15, "host": private}, "private": private}
+                   "reference": {"height": 15, "host": private}, "private": private,
+                   "failure_stage": "mac_probe"}
             self.assertEqual(publish_result(raw, identity, target, False), "matching")
             content = target.read_text()
             self.assertNotIn(private, content)
             self.assertNotIn("receipt", content)
+            self.assertNotIn("failure_stage", content)
             self.assertEqual(json.loads(content)["condition"], "matching")
             self.assertEqual(target.stat().st_mode & 0o777, 0o644)
             self.assertFalse(list(root.glob(".pending-*")))

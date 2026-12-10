@@ -2461,6 +2461,30 @@ class MacComparisonLaneTests(unittest.TestCase):
                 patch.object(watchdog.time, "time", return_value=now):
             self.lane.handle_mac_comparison(self.state, now, suppressed)
 
+    def test_sustained_unavailability_reports_only_known_failure_details(self):
+        for now, stage in ((1000, "private endpoint"), (1179, "mac_probe"),
+                           (1180, "mac_probe"), (1240, "linux_tip")):
+            sample = {"condition": "unavailable", "sample_time": now, "failure_stage": stage}
+            with patch.object(watchdog, "run_comparison", return_value=sample), \
+                    patch.object(watchdog.time, "time", return_value=now):
+                self.lane.handle_mac_comparison(self.state, now, False)
+            if now < 1180:
+                self.assertEqual(self.messages, [])
+        self.assertEqual(self.messages, [
+            "Zakura compiler comparison: unavailable (could not get a status sample from the Mac probe)"
+        ])
+        self.observe("matching", 1300)
+        self.assertEqual(len(self.messages), 2)
+        self.assertIn("recovered", self.messages[-1])
+
+    def test_unknown_failure_detail_is_omitted_from_alert(self):
+        for now in (1000, 1180):
+            sample = {"condition": "unavailable", "sample_time": now, "failure_stage": "private endpoint"}
+            with patch.object(watchdog, "run_comparison", return_value=sample), \
+                    patch.object(watchdog.time, "time", return_value=now):
+                self.lane.handle_mac_comparison(self.state, now, False)
+        self.assertEqual(self.messages, ["Zakura compiler comparison: unavailable"])
+
     def test_existing_alert_lifecycle_deduplicates_and_recovers(self):
         self.observe("tree_mismatch", 1000)
         self.observe("tree_mismatch", 1060)

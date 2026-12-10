@@ -180,9 +180,9 @@ fn format_upgrades(
             "record post-quantum coins in the UTXO set",
             Version::new(33, 0, 0),
         )),
-        // Only Regtest could activate PQ before this index existed. Cache selection
-        // doesn't reuse a format 33 Regtest database, so a Regtest chain restarts at
-        // genesis and every PQ block it commits writes its index rows.
+        // Only Regtest and configured Testnets could activate PQ before this index existed.
+        // Cache selection doesn't reuse their format 33 databases, so their chains restart at
+        // genesis and every PQ block they commit writes its index rows.
         Box::new(no_migration::NoMigration::new(
             "index post-quantum coins by key",
             Version::new(34, 0, 0),

@@ -1,5 +1,6 @@
 //! The configured miner address, decoded into the receivers coinbase construction can use.
 
+use zakura_chain::transparent::{PqLock, PqParameters};
 use zcash_address::{
     unified::{self, Container},
     ConversionError, TryFromAddress, ZcashAddress,
@@ -29,6 +30,9 @@ pub enum MinerAddress {
         sapling: Option<sapling_crypto::PaymentAddress>,
         /// The transparent receiver.
         transparent: Option<TransparentAddress>,
+        /// The lock of the post-quantum (PQ) transparent receiver, which only a v7 coinbase
+        /// can pay.
+        pq_transparent: Option<PqLock>,
     },
 
     /// A [ZIP 320] transparent-source-only P2PKH address, or "TEX address".
@@ -89,6 +93,7 @@ impl TryFromAddress for MinerAddress {
         let mut orchard = None;
         let mut sapling = None;
         let mut transparent = None;
+        let mut pq_transparent = None;
 
         // The unified decoder checks only receiver typecodes and lengths, so the receiver
         // bytes must be validated here instead of assumed canonical.
@@ -123,18 +128,30 @@ impl TryFromAddress for MinerAddress {
                 unified::Receiver::P2sh(data) => {
                     transparent = Some(TransparentAddress::ScriptHash(*data));
                 }
-                // A post-quantum receiver is never the miner-reward destination. The node
-                // cannot build the coinbase output that pays one, and such an output is
-                // invalid before PQ activation. A unified miner address offering nothing
-                // else payable fails the check below.
-                unified::Receiver::PqTransparent(_) => {}
+                // The receiver's typecode selects format 0. A receiver of a scheme that
+                // consensus doesn't define has no lock, so no coinbase can pay it and it is
+                // skipped like an unknown receiver.
+                unified::Receiver::PqTransparent(receiver) => {
+                    pq_transparent =
+                        PqParameters::from_header(0, receiver.scheme().byte()).map(|parameters| {
+                            PqLock {
+                                parameters,
+                                commitment: *receiver.commitment(),
+                            }
+                        });
+                }
                 unified::Receiver::Unknown { .. } => {}
             }
         }
 
         // A Revision 0 address always holds a shielded receiver, but a Revision 2 `tu`
-        // address can hold only receivers the node never pays, such as a post-quantum one.
-        if orchard.is_none() && sapling.is_none() && transparent.is_none() {
+        // address can hold only receivers the node never pays, such as one of an unknown
+        // type.
+        if orchard.is_none()
+            && sapling.is_none()
+            && transparent.is_none()
+            && pq_transparent.is_none()
+        {
             return Err("Unified miner address has no receiver the node can pay".into());
         }
 
@@ -142,6 +159,7 @@ impl TryFromAddress for MinerAddress {
             orchard,
             sapling,
             transparent,
+            pq_transparent,
         })
     }
 

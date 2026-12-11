@@ -591,10 +591,12 @@ fn miner_params_reject_malformed_unified_receivers() {
 }
 
 /// A Revision 2 `tu` address is refused as the miner address when it holds only a
-/// post-quantum receiver, which the node never pays, or when it carries an expiry, which
-/// the node cannot enforce against the blocks it mines.
+/// post-quantum receiver of a scheme consensus doesn't define, which no coinbase can pay,
+/// or when it carries an expiry, which the node cannot enforce against the blocks it
+/// mines. A Bonsai-only address is accepted, so a node can be configured with one before
+/// NU8.
 #[test]
-fn miner_params_reject_pq_only_and_expiring_tu_addresses() {
+fn miner_params_accept_bonsai_only_and_reject_unpayable_or_expiring_tu_addresses() {
     use zcash_address::{
         unified::{
             Address as UnifiedAddress, Encoding, MetadataItem, PqReceiver, PqScheme, Receiver,
@@ -606,18 +608,32 @@ fn miner_params_reject_pq_only_and_expiring_tu_addresses() {
 
     use crate::config::mining;
 
-    let pq_only = vec![Uitem::Data(Receiver::PqTransparent(PqReceiver::new(
-        PqScheme::Bonsai,
-        [0x5a; 32],
-    )))];
+    let pq_only = |scheme| {
+        vec![Uitem::Data(Receiver::PqTransparent(PqReceiver::new(
+            scheme, [0x5a; 32],
+        )))]
+    };
     let expiring_p2pkh = vec![
         Uitem::Data(Receiver::P2pkh([0x7e; 20])),
         Uitem::Metadata(MetadataItem::ExpiryHeight(1_000_000)),
     ];
+    let bonsai_only = MinerAddress::Unified {
+        orchard: None,
+        sapling: None,
+        transparent: None,
+        pq_transparent: Some(transparent::PqLock {
+            parameters: transparent::PqParameters::Bonsai,
+            commitment: [0x5a; 32],
+        }),
+    };
 
-    for items in [pq_only, expiring_p2pkh] {
+    for (items, accepted) in [
+        (pq_only(PqScheme::Bonsai), Some(bonsai_only)),
+        (pq_only(PqScheme::Unknown(0x7f)), None),
+        (expiring_p2pkh, None),
+    ] {
         let unified = UnifiedAddress::try_from_items(Revision::R2, items)
-            .expect("both containers are valid Revision 2 addresses");
+            .expect("the containers are valid Revision 2 addresses");
         let encoded = unified.encode(&NetworkType::Main);
         assert!(encoded.starts_with("tu1"), "got {encoded}");
         let miner_address: ZcashAddress = encoded.parse().expect("the encoded address parses");
@@ -629,10 +645,15 @@ fn miner_params_reject_pq_only_and_expiring_tu_addresses() {
                 ..Default::default()
             },
         );
-        assert!(
-            matches!(result, Err(super::MinerParamsError::InvalidAddr(_))),
-            "the address must be refused as a miner address, got {result:?}",
-        );
+        match accepted {
+            Some(expected) => {
+                assert_eq!(result.expect("the address is accepted").addr(), &expected)
+            }
+            None => assert!(
+                matches!(result, Err(super::MinerParamsError::InvalidAddr(_))),
+                "the address must be refused as a miner address, got {result:?}",
+            ),
+        }
     }
 }
 
@@ -710,6 +731,7 @@ fn coinbase_addresses_without_sapling() -> anyhow::Result<()> {
         orchard: None,
         sapling: Some(sapling_receiver),
         transparent: None,
+        pq_transparent: None,
     });
     for upgrade in [
         NetworkUpgrade::Sapling,
@@ -800,6 +822,7 @@ fn disabled_ironwood_rewards_pay_the_transparent_receiver() -> anyhow::Result<()
         orchard: *orchard,
         sapling: None,
         transparent: None,
+        pq_transparent: None,
     });
     orchard_only.disable_ironwood_rewards();
     assert!(coinbase_transaction(&net, height, &orchard_only).is_err());

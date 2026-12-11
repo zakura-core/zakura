@@ -1981,8 +1981,9 @@ impl StartCmd {
             }
         }
 
-        // Coinbases then pay the transparent receiver. An address that doesn't decode starts
-        // the node without miner parameters, as it does without this setting.
+        // Coinbases then pay the transparent receiver, or from NU8 the post-quantum one. An
+        // address that doesn't decode starts the node without miner parameters, as it does
+        // without this setting.
         if config
             .mempool
             .reject_shielded_pools
@@ -1991,7 +1992,16 @@ impl StartCmd {
             if let Some(address) = &config.mining.miner_address {
                 let decoded =
                     MinerAddress::try_from_zcash_address(&config.network.network, address.clone());
-                if decoded.is_ok_and(|address| address.transparent_receiver().is_none()) {
+                if decoded.is_ok_and(|address| {
+                    address.transparent_receiver().is_none()
+                        && !matches!(
+                            address,
+                            MinerAddress::Unified {
+                                pq_transparent: Some(_),
+                                ..
+                            }
+                        )
+                }) {
                     return Err(config_error(
                         "mempool.reject_shielded_pools lists ironwood, so coinbases pay the \
                          miner address's transparent receiver, but mining.miner_address has none",

@@ -358,6 +358,10 @@ type CommitBatch<'a> = Box<
         + 'a,
 >;
 
+fn pq_address_queries_unavailable(network: &Network, db: &ZakuraDb) -> bool {
+    NetworkUpgrade::Nu8.activation_height(network).is_some() && db.skips_transparent_indexes()
+}
+
 impl FinalizedState {
     /// Returns an on-disk database instance for `config` and `network`.
     /// If there is no existing database, creates a new database on disk.
@@ -434,6 +438,14 @@ impl FinalizedState {
                 .map(ToString::to_string),
             read_only,
         )?;
+
+        if !read_only && pq_address_queries_unavailable(network, &db) {
+            tracing::warn!(
+                "PQ address indexes are unavailable. Wallet backends using getaddressutxos, \
+                 getaddressbalance, or getaddresstxids need a fully indexed archive node. \
+                 Use gettxout to check a known outpoint."
+            );
+        }
 
         let vct = VctState::from_config(config.checkpoint_sync, config.vct_fast_sync, network);
 

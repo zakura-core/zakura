@@ -825,7 +825,7 @@ async fn admitted_body_is_served_by_every_query(mode: Mode) {
     assert!(matches!(
         harness.ask(Request::UnspentOutput(outpoint)).await,
         Response::TransparentOutput(Some(CreatedOrSpent::Created { output: answered, tx_version, last_seen_hash }))
-            if transparent::CreatedOutput::Legacy(answered.clone()) == output
+            if answered == output
                 && tx_version == sample.transaction.transaction().version()
                 && last_seen_hash == tip
     ));

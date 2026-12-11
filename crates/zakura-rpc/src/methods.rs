@@ -1140,11 +1140,9 @@ pub trait RpcServer {
     ///
     /// # Notes
     ///
-    /// Returns null for every post-quantum (PQ) output, whose index `n` is at
-    /// least the transaction's legacy output count, including an unspent one.
-    /// A null response therefore does not mean that a PQ coin was spent. Use
-    /// `getaddressutxos` to list a PQ address's unspent coins, or read PQ outputs
-    /// from the `pqvout` field of verbose `getrawtransaction`.
+    /// PQ output indexes follow the legacy outputs. A live PQ coin returns `pqLock`
+    /// with `parameterSet`, `format`, `scheme`, and hex `commitment`. A legacy coin
+    /// returns `scriptPubKey`. Known PQ outpoints can be checked on pruned nodes.
     #[method(name = "gettxout")]
     async fn get_tx_out(
         &self,
@@ -4922,68 +4920,61 @@ where
             };
         }
 
-        // TODO: Ensure that the returned tip hash is always valid for the response, i.e. that Zebra can't return a tip that
-        //       hadn't yet included the queried transaction output.
-
-        // Get the best block tip hash
-        let tip_rsp = call_service(self.read_state.clone(), zakura_state::ReadRequest::Tip).await?;
-
-        let best_block_hash = match tip_rsp {
-            zakura_state::ReadResponse::Tip(tip) => tip.ok_or_misc_error("No blocks in state")?.1,
-            _ => unreachable!("unmatched response to a `Tip` request"),
-        };
-
-        // State path
         let rsp = call_service(
             self.read_state.clone(),
-            zakura_state::ReadRequest::Transaction(txid),
+            zakura_state::ReadRequest::UnspentBestChainUtxo(outpoint),
         )
         .await?;
+        let zakura_state::ReadResponse::UnspentBestChainUtxo(coin) = rsp else {
+            unreachable!("unmatched response to an UnspentBestChainUtxo request")
+        };
 
-        match rsp {
-            zakura_state::ReadResponse::Transaction(Some(tx)) => {
-                let outputs = tx.tx.outputs();
-                let index: usize = n.try_into().expect("u32 always fits in usize");
-                let output = match outputs.get(index) {
-                    Some(output) => output,
-                    // return null if the output is not found
-                    None => return Ok(GetTxOutResponse(None)),
-                };
+        let tip_rsp = call_service(self.read_state.clone(), zakura_state::ReadRequest::Tip).await?;
+        let zakura_state::ReadResponse::Tip(tip) = tip_rsp else {
+            unreachable!("unmatched response to a Tip request")
+        };
+        let (height, hash) = tip.ok_or_misc_error("No blocks in state")?;
+        let Some(coin) = coin else {
+            return Ok(GetTxOutResponse(None));
+        };
 
-                // Prune state outputs that are spent
-                let is_spent = {
-                    let rsp = call_service(
-                        self.read_state.clone(),
-                        zakura_state::ReadRequest::IsTransparentOutputSpent(outpoint),
-                    )
-                    .await?;
+        let (output, version, confirmations) = if let Some(output) = coin.pq_output() {
+            // Only v7 creates PQ coins. All metadata survives body pruning.
+            let depth = height
+                .0
+                .checked_sub(coin.height.0)
+                .ok_or_misc_error("Chain tip moved below output height")?;
+            (transparent::CreatedOutput::Pq(output), 7, depth + 1)
+        } else {
+            // Legacy coins can originate from multiple transaction versions.
+            let rsp = call_service(
+                self.read_state.clone(),
+                zakura_state::ReadRequest::Transaction(txid),
+            )
+            .await?;
+            let zakura_state::ReadResponse::Transaction(tx) = rsp else {
+                unreachable!("unmatched response to a Transaction request")
+            };
+            let Some(tx) = tx else {
+                return Ok(GetTxOutResponse(None));
+            };
+            (
+                transparent::CreatedOutput::Legacy(coin.output),
+                tx.tx.version(),
+                tx.confirmations,
+            )
+        };
 
-                    match rsp {
-                        zakura_state::ReadResponse::IsTransparentOutputSpent(spent) => spent,
-                        _ => unreachable!(
-                            "unmatched response to an `IsTransparentOutputSpent` request"
-                        ),
-                    }
-                };
-
-                if is_spent {
-                    return Ok(GetTxOutResponse(None));
-                }
-
-                Ok(GetTxOutResponse(Some(
-                    types::transaction::OutputObject::from_output(
-                        output,
-                        best_block_hash.to_string(),
-                        tx.confirmations,
-                        tx.tx.version(),
-                        tx.tx.is_coinbase(),
-                        self.network(),
-                    ),
-                )))
-            }
-            zakura_state::ReadResponse::Transaction(None) => Ok(GetTxOutResponse(None)),
-            _ => unreachable!("unmatched response to a `Transaction` request"),
-        }
+        Ok(GetTxOutResponse(Some(
+            types::transaction::OutputObject::from_output(
+                &output,
+                hash.to_string(),
+                confirmations,
+                version,
+                coin.from_coinbase,
+                self.network(),
+            ),
+        )))
     }
 }
 

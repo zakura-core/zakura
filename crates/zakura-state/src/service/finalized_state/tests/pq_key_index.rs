@@ -869,6 +869,19 @@ fn skipped_transparent_indexes_skip_and_refuse_the_pq_key_index() {
     assert!(state.db.skips_transparent_indexes());
     commit_checkpoint(&mut state, &chain.blocks);
 
+    let mut batch = crate::DiskWriteBatch::new();
+    batch.prepare_prune_batch(&state.db, Height(2), Height(3));
+    state.db.write_batch(batch).expect("funding body pruned");
+    assert!(state.db.transaction(chain.fund.hash()).unwrap().is_none());
+    let coin =
+        |index| read::unspent_utxo(None::<Arc<Chain>>, &state.db, outpoint(&chain.fund, index));
+    assert!(coin(1).is_none(), "the first PQ coin was spent");
+    let live = coin(2).expect("the second PQ coin survives pruning");
+    assert_eq!(live.pq_output(), Some(pq_output(10_000, chain.b)));
+    assert_eq!(live.height, Height(2));
+    assert!(!live.from_coinbase);
+    assert!(coin(3).is_none(), "past the last output");
+
     assert!(pq_key_index_rows(&state.db).iter().all(Vec::is_empty));
     assert_eq!(
         state.db.pq_key_utxos(&chain.b),
@@ -893,6 +906,40 @@ fn skipped_transparent_indexes_skip_and_refuse_the_pq_key_index() {
     let tx_ids = read::pq_key_tx_ids(None::<Arc<Chain>>, &state.db, keys, full_range())
         .expect_err("the read refuses PQ queries");
     assert!(tx_ids.is::<TransparentIndexesUnavailable>());
+}
+
+#[test]
+fn startup_warning_tracks_nu8_and_persisted_index_availability() {
+    use crate::service::finalized_state::pq_address_queries_unavailable;
+    use zakura_chain::parameters::testnet::ConfiguredActivationHeights;
+
+    let _guard = zakura_test::init();
+    let network = Network::new_regtest(
+        ConfiguredActivationHeights {
+            nu8: Some(100),
+            ..Default::default()
+        }
+        .into(),
+    );
+    let dir = TempDir::new().unwrap();
+    let mut config = config_at(dir.path());
+    {
+        let state = FinalizedState::new(&config, &network).unwrap();
+        assert!(!pq_address_queries_unavailable(&network, &state.db));
+    }
+    config.storage_mode = StorageMode::Pruned(PruningConfig::default());
+    config.checkpoint_sync = true;
+    {
+        let mut state = FinalizedState::new(&config, &network).unwrap();
+        assert!(pq_address_queries_unavailable(&network, &state.db));
+        let unscheduled = Network::new_regtest(Default::default());
+        assert!(!pq_address_queries_unavailable(&unscheduled, &state.db));
+        let genesis = block::genesis::bundled_genesis_block(&network).unwrap();
+        commit_checkpoint(&mut state, &[genesis]);
+    }
+    config.checkpoint_sync = false;
+    let state = FinalizedState::new(&config, &network).unwrap();
+    assert!(pq_address_queries_unavailable(&network, &state.db));
 }
 
 /// Rolling back undoes the PQ key index rows of the removed blocks, so the rolled-back

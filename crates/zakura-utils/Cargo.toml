@@ -92,7 +92,7 @@ serde_json = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true }
 thiserror = { workspace = true, optional = true }
 
-zakura-node-services = { path = "../zakura-node-services", version = "7.0.0", optional = true }
+zakura-node-services = { path = "../zakura-node-services", version = "8.0.0", optional = true }
 zakura-chain = { path = "../zakura-chain", version = "17.0.0", optional = true }
 zakura-script = { path = "../zakura-script", version = "6.0.0", optional = true }
 

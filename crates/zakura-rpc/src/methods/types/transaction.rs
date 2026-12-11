@@ -1010,6 +1010,13 @@ pub struct PqOutput {
     /// transaction with `k` legacy outputs has the index `k + j`.
     #[getset(get_copy = "pub")]
     n: u32,
+    #[serde(flatten)]
+    lock: PqLockObject,
+}
+
+/// The public lock fields shared by verbose transactions and unspent PQ outputs.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, Getters, CopyGetters)]
+pub struct PqLockObject {
     /// The name of the parameter set that the output's header selects, eg `bonsai`.
     #[serde(rename = "parameterSet")]
     #[getset(get = "pub")]
@@ -1028,20 +1035,39 @@ pub struct PqOutput {
 
 impl PqOutput {
     fn from_output(output: &zakura_chain::transparent::PqOutput, n: u32) -> Self {
-        let parameters = output.lock.parameters;
         Self {
             value: Zec::from(output.value).lossy_zec(),
             value_zat: output.value.zatoshis(),
             n,
+            lock: output.lock.into(),
+        }
+    }
+}
+
+impl From<zakura_chain::transparent::PqLock> for PqLockObject {
+    fn from(lock: zakura_chain::transparent::PqLock) -> Self {
+        let parameters = lock.parameters;
+        Self {
             parameter_set: match parameters {
                 zakura_chain::transparent::PqParameters::Bonsai => "bonsai",
             }
             .to_string(),
             format: parameters.format(),
             scheme: parameters.scheme(),
-            commitment: output.lock.commitment,
+            commitment: lock.commitment,
         }
     }
+}
+
+/// The lock on an output returned by `gettxout`.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum OutputLock {
+    /// A legacy locking script.
+    #[serde(rename = "scriptPubKey")]
+    Script(ScriptPubKey),
+    /// A post-quantum lock.
+    #[serde(rename = "pqLock")]
+    Pq(PqLockObject),
 }
 
 /// The output object returned by `gettxout` RPC requests.
@@ -1059,10 +1085,10 @@ pub struct OutputObject {
     /// The value of this output in ZEC.
     #[getset(get_copy = "pub")]
     value: f64,
-    /// The locking script for this output.
-    #[serde(rename = "scriptPubKey")]
+    /// The legacy script or PQ lock for this output.
+    #[serde(flatten)]
     #[getset(get = "pub")]
-    script_pub_key: ScriptPubKey,
+    lock: OutputLock,
     /// The version of the transaction containing this output.
     #[getset(get_copy = "pub")]
     version: u32,
@@ -1072,18 +1098,40 @@ pub struct OutputObject {
 }
 impl OutputObject {
     pub fn from_output(
-        output: &zakura_chain::transparent::Output,
+        output: &zakura_chain::transparent::CreatedOutput,
         best_block: String,
         confirmations: u32,
         version: u32,
         coinbase: bool,
         network: &Network,
     ) -> Self {
+        use zakura_chain::transparent::CreatedOutput;
+
+        let (value, lock) = match output {
+            CreatedOutput::Pq(output) => (output.value, OutputLock::Pq(output.lock.into())),
+            CreatedOutput::Legacy(output) => (
+                output.value(),
+                OutputLock::Script(ScriptPubKey::from_output(output, network)),
+            ),
+        };
+        Self {
+            best_block,
+            confirmations,
+            value: Zec::from(value).lossy_zec(),
+            lock,
+            version,
+            coinbase,
+        }
+    }
+}
+
+impl ScriptPubKey {
+    fn from_output(output: &zakura_chain::transparent::Output, network: &Network) -> Self {
         let lock_script = &output.lock_script;
         let addresses = output.address(network).map(|addr| vec![addr.to_string()]);
         let req_sigs = addresses.as_ref().map(|a| a.len() as u32);
 
-        let script_pub_key = ScriptPubKey::new(
+        Self::new(
             zcash_script::script::Code(lock_script.as_raw_bytes().to_vec()).to_asm(false),
             lock_script.clone(),
             req_sigs,
@@ -1102,16 +1150,7 @@ impl OutputObject {
                 .unwrap_or("nonstandard")
                 .to_string(),
             addresses,
-        );
-
-        Self {
-            best_block,
-            confirmations,
-            value: crate::methods::types::zec::Zec::from(output.value()).lossy_zec(),
-            script_pub_key,
-            version,
-            coinbase,
-        }
+        )
     }
 }
 

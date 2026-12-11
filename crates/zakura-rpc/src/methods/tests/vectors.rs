@@ -6303,6 +6303,60 @@ async fn rpc_addnode() {
     mempool.expect_no_requests().await;
 }
 
+#[tokio::test]
+async fn rpc_gettxout_serves_a_pq_coin_without_a_transaction_body() {
+    let output = transparent::PqOutput {
+        value: 10_000.try_into().unwrap(),
+        lock: transparent::PqLock {
+            parameters: transparent::PqParameters::Bonsai,
+            commitment: [0xab; transparent::PQ_COMMITMENT_BYTES],
+        },
+    };
+    let hash = Hash([42; 32]);
+    let txid = transaction::Hash([3; 32]);
+    let read_state = tower::service_fn(move |request| async move {
+        Ok::<_, BoxError>(match request {
+            ReadRequest::UnspentBestChainUtxo(outpoint) => {
+                assert_eq!(outpoint.hash, txid);
+                ReadResponse::UnspentBestChainUtxo(
+                    (outpoint.index == 0)
+                        .then(|| transparent::Utxo::new_pq(output, Height(10), true)),
+                )
+            }
+            ReadRequest::Tip => ReadResponse::Tip(Some((Height(12), hash))),
+            other => panic!("unexpected query while serving a pruned coin: {other:?}"),
+        })
+    });
+    let (_tx, rx) = tokio::sync::watch::channel(None);
+    let (rpc, _queue) = mock_rpc(
+        Mainnet,
+        MockService::build().for_unit_tests(),
+        MockService::build().for_unit_tests(),
+        Buffer::new(read_state, 1),
+        NoChainTip,
+        rx,
+    );
+    let response = rpc
+        .get_tx_out(txid.to_string(), 0, Some(false))
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(response).unwrap(),
+        serde_json::json!({
+            "bestblock": hash.to_string(), "confirmations": 3, "value": 0.0001,
+            "version": 7, "coinbase": true,
+            "pqLock": {"parameterSet": "bonsai", "format": 0, "scheme": 1,
+                       "commitment": hex::encode(output.lock.commitment)},
+        })
+    );
+    assert!(rpc
+        .get_tx_out(txid.to_string(), 1, Some(false))
+        .await
+        .unwrap()
+        .0
+        .is_none());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn rpc_gettxout() {
     let _init_guard = zakura_test::init();
@@ -6330,8 +6384,6 @@ async fn rpc_gettxout() {
         rx,
     );
 
-    // TODO: Create a mempool test
-
     // Build a state test for all transactions
     let run_test_case = |_block_idx: usize, _block: Arc<Block>, tx: Arc<Transaction>| {
         let read_state = read_state.clone();
@@ -6349,8 +6401,13 @@ async fn rpc_gettxout() {
                 output_object.value(),
                 crate::methods::types::zec::Zec::from(tx.outputs()[0].value()).lossy_zec()
             );
+            let crate::methods::types::transaction::OutputLock::Script(script) =
+                output_object.lock()
+            else {
+                panic!("expected a legacy locking script");
+            };
             assert_eq!(
-                output_object.script_pub_key().hex().as_raw_bytes(),
+                script.hex().as_raw_bytes(),
                 tx.outputs()[0].lock_script.as_raw_bytes()
             );
             let depth_response = read_state

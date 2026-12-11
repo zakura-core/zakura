@@ -15,6 +15,8 @@ independently.
 
 ### Changed
 
+- Mempool and mining fee policy count one logical action per 160 aggregate transparent input bytes across all transaction versions, including each v7 legacy input's sighash record
+  ([#2994](https://github.com/zakura-core/zakura/pull/2994)).
 - Change the authorization commitment for v7 transactions that spend transparent inputs, including post-quantum inputs. Nodes using the previous rule calculate a different block authorization root for blocks that contain these spends ([#2990](https://github.com/zakura-core/zakura/pull/2990)).
 
 ### Fixed

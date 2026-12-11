@@ -621,7 +621,7 @@ fn miner_params_accept_bonsai_only_and_reject_unpayable_or_expiring_tu_addresses
         orchard: None,
         sapling: None,
         transparent: None,
-        pq: Some(transparent::PqLock {
+        pq_transparent: Some(transparent::PqLock {
             parameters: transparent::PqParameters::Bonsai,
             commitment: [0x5a; 32],
         }),
@@ -731,7 +731,7 @@ fn coinbase_addresses_without_sapling() -> anyhow::Result<()> {
         orchard: None,
         sapling: Some(sapling_receiver),
         transparent: None,
-        pq: None,
+        pq_transparent: None,
     });
     for upgrade in [
         NetworkUpgrade::Sapling,
@@ -822,7 +822,7 @@ fn disabled_ironwood_rewards_pay_the_transparent_receiver() -> anyhow::Result<()
         orchard: *orchard,
         sapling: None,
         transparent: None,
-        pq: None,
+        pq_transparent: None,
     });
     orchard_only.disable_ironwood_rewards();
     assert!(coinbase_transaction(&net, height, &orchard_only).is_err());

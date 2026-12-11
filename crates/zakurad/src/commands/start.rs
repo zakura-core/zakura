@@ -1994,7 +1994,13 @@ impl StartCmd {
                     MinerAddress::try_from_zcash_address(&config.network.network, address.clone());
                 if decoded.is_ok_and(|address| {
                     address.transparent_receiver().is_none()
-                        && !matches!(address, MinerAddress::Unified { pq: Some(_), .. })
+                        && !matches!(
+                            address,
+                            MinerAddress::Unified {
+                                pq_transparent: Some(_),
+                                ..
+                            }
+                        )
                 }) {
                     return Err(config_error(
                         "mempool.reject_shielded_pools lists ironwood, so coinbases pay the \

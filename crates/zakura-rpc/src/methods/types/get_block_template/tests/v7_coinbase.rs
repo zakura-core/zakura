@@ -191,7 +191,7 @@ fn orchard_only_miner(network: &Network) -> MinerParams {
         orchard: Some(orchard),
         sapling: None,
         transparent: None,
-        pq: None,
+        pq_transparent: None,
     })
 }
 

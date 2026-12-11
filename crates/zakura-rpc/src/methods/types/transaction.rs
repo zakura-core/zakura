@@ -163,8 +163,8 @@ enum MinerRewardAddress {
     /// A shielded output, which the coinbase needs a proof for.
     Ironwood(::orchard::Address),
     Transparent(TransparentAddress),
-    /// A post-quantum (PQ) output, which only a v7 coinbase can carry.
-    Pq(PqLock),
+    /// A post-quantum (PQ) transparent output, which only a v7 coinbase can carry.
+    PqTransparent(PqLock),
 }
 
 impl MinerRewardAddress {
@@ -178,15 +178,15 @@ impl MinerRewardAddress {
             MinerAddress::Unified {
                 orchard,
                 transparent,
-                pq,
+                pq_transparent,
                 ..
             } => {
                 // ZIP 316 prefers receivers with higher typecodes, and the PQ typecode is
                 // above Orchard's, the only receiver a PQ one can share an address with.
                 // Only a v7 coinbase, from NU8, can pay it.
-                if let Some(lock) = pq {
+                if let Some(lock) = pq_transparent {
                     if coinbase_version_at(net, height) == TxVersion::V7 {
-                        return Ok(Self::Pq(*lock));
+                        return Ok(Self::PqTransparent(*lock));
                     }
                 }
 
@@ -203,7 +203,7 @@ impl MinerRewardAddress {
                 };
 
                 reward_address.ok_or_else(|| {
-                    TransactionError::CoinbaseConstruction(if pq.is_some() {
+                    TransactionError::CoinbaseConstruction(if pq_transparent.is_some() {
                         format!(
                             "Miner address has no receiver the coinbase at height {} can pay: \
                              a post-quantum receiver needs a v7 coinbase, from NU8",
@@ -427,7 +427,7 @@ impl CoinbasePlan {
                 // coinbase has no inputs, but the bundle still encodes the empty lists.
                 let pq_output_count = usize::from(matches!(
                     self.miner_reward_address,
-                    MinerRewardAddress::Pq(_)
+                    MinerRewardAddress::PqTransparent(_)
                 ));
                 let transparent_effects = compact_size_bytes(0)
                     + compact_size_bytes(transparent_output_count)
@@ -527,7 +527,7 @@ impl CoinbasePlan {
                 ironwood_actions: 1,
                 ..Default::default()
             },
-            MinerRewardAddress::Transparent(_) | MinerRewardAddress::Pq(_) => {
+            MinerRewardAddress::Transparent(_) | MinerRewardAddress::PqTransparent(_) => {
                 ShieldedActionCounts::default()
             }
         };
@@ -664,7 +664,7 @@ impl TransactionTemplate<NegativeOrZero> {
             MinerRewardAddress::Transparent(addr) => {
                 builder.add_transparent_output(&addr, miner_reward)?;
             }
-            MinerRewardAddress::Pq(lock) => {
+            MinerRewardAddress::PqTransparent(lock) => {
                 builder
                     .add_transparent_pq_output::<String>(
                         lock.parameters.into(),

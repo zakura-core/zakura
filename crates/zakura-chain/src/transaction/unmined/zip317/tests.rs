@@ -208,7 +208,21 @@ fn legacy_inputs_use_160_bytes_per_action_across_versions() {
     {
         *legacy_inputs = inputs;
     }
-    assert_eq!(conventional_actions(&v5), 2);
+    use crate::parameters::Network;
+    let network = Network::new_default_testnet();
+    let activation = NetworkUpgrade::Nu8.activation_height(&network).unwrap();
+    let mut candidate = UnminedTx::from(v5);
+    for (height, expected) in [((activation - 1).unwrap(), 1_200), (activation, 800)] {
+        candidate.set_fee_upgrade(NetworkUpgrade::current(&network, height));
+        assert_eq!(
+            candidate.conventional_fee(),
+            Amount::<NonNegative>::try_from(expected).unwrap()
+        );
+        assert_eq!(
+            unpaid_actions(&candidate, Amount::try_from(800).unwrap()),
+            u32::from(height < activation)
+        );
+    }
     // V7 encodes two additional sighash bytes per input, crossing the boundary.
     assert_eq!(conventional_actions(&v7), 3);
 }

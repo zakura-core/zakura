@@ -12,6 +12,7 @@ use thiserror::Error;
 use crate::{
     amount::{Amount, NonNegative},
     block::MAX_BLOCK_BYTES,
+    parameters::NetworkUpgrade,
     serialization::ZcashSerialize,
     transaction::{Transaction, UnminedTx},
 };
@@ -62,12 +63,14 @@ pub const MEMPOOL_TX_FEE_REQUIREMENT_CAP: usize = 800;
 ///
 /// [ZIP-317]: https://zips.z.cash/zip-0317#fee-calculation
 pub fn conventional_fee(transaction: &Transaction) -> Amount<NonNegative> {
-    // The action count follows ZIP-317; Zakura's marginal fee is lower.
+    fee_for_actions(conventional_actions(transaction))
+}
 
+pub(super) fn fee_for_actions(actions: u32) -> Amount<NonNegative> {
     let marginal_fee: Amount<NonNegative> = MARGINAL_FEE.try_into().expect("fits in amount");
 
     // marginal_fee * max(logical_actions, GRACE_ACTIONS)
-    let conventional_fee = marginal_fee * conventional_actions(transaction).into();
+    let conventional_fee = marginal_fee * actions.into();
 
     conventional_fee.expect("conventional fee is positive and limited by serialized size limit")
 }
@@ -77,7 +80,7 @@ pub fn conventional_fee(transaction: &Transaction) -> Amount<NonNegative> {
 /// [ZIP-317]: https://zips.z.cash/zip-0317#block-production
 pub fn unpaid_actions(transaction: &UnminedTx, miner_fee: Amount<NonNegative>) -> u32 {
     // max(logical_actions, GRACE_ACTIONS)
-    let conventional_actions = conventional_actions(&transaction.transaction);
+    let conventional_actions = transaction.conventional_actions;
 
     // floor(tx.fee / marginal_fee)
     let marginal_fee_weight_ratio = miner_fee / MARGINAL_FEE;
@@ -116,7 +119,7 @@ pub fn conventional_fee_weight_ratio(
 
     let miner_fee = max(miner_fee.into(), MIN_BLOCK_PRODUCTION_SUBSTITUTE_FEE) as f32;
 
-    let conventional_fee = i64::from(transaction.conventional_fee) as f32;
+    let conventional_fee = i64::from(transaction.conventional_fee()) as f32;
 
     miner_fee / conventional_fee
 }
@@ -131,6 +134,19 @@ const PQ_INPUT_FIXED_SIZE: usize = 36 + 4 + crate::transaction::v7::SIGHASH_INFO
 ///
 /// [ZIP-317]: https://zips.z.cash/zip-0317#fee-calculation
 pub fn conventional_actions(transaction: &Transaction) -> u32 {
+    // Before a target height is assigned, use the transaction's declared upgrade.
+    conventional_actions_for_upgrade(
+        transaction,
+        transaction
+            .network_upgrade()
+            .unwrap_or(NetworkUpgrade::Genesis),
+    )
+}
+
+pub(super) fn conventional_actions_for_upgrade(
+    transaction: &Transaction,
+    upgrade: NetworkUpgrade,
+) -> u32 {
     // Post-quantum inputs and outputs count at their encoded sizes: an input as its
     // outpoint, sequence number, `sighashInfo` and script, and an output as its 42 bytes.
     // V7 encodes a sighash record alongside each legacy input's script.
@@ -169,7 +185,11 @@ pub fn conventional_actions(transaction: &Transaction) -> u32 {
     let n_actions_orchard = transaction.orchard_actions().count();
     let n_actions_ironwood = transaction.ironwood_actions().count();
 
-    let tx_in_logical_actions = tx_in_total_size.div_ceil(P2PKH_STANDARD_INPUT_SIZE);
+    let tx_in_logical_actions = tx_in_total_size.div_ceil(if upgrade >= NetworkUpgrade::Nu8 {
+        P2PKH_STANDARD_INPUT_SIZE
+    } else {
+        150
+    });
     let tx_out_logical_actions = tx_out_total_size.div_ceil(P2PKH_STANDARD_OUTPUT_SIZE);
 
     let logical_actions = max(tx_in_logical_actions, tx_out_logical_actions)

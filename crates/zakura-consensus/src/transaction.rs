@@ -485,7 +485,7 @@ where
     }
 
     // TODO: break up each chunk into its own method
-    fn call(&mut self, req: Request) -> Self::Future {
+    fn call(&mut self, mut req: Request) -> Self::Future {
         let script_verifier = self.script_verifier;
         let network = self.network.clone();
         let state = self.state.clone();
@@ -607,6 +607,9 @@ where
             check::spend_conflicts(&tx)?;
 
             let nu = req.upgrade(&network);
+            if let Request::Mempool { transaction, .. } = &mut req {
+                transaction.set_fee_upgrade(nu);
+            }
             zip248::check_bundles_and_deltas(&tx, nu)?;
 
             tracing::trace!(?tx_id, "passed quick checks");

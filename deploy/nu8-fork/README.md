@@ -54,7 +54,7 @@ cargo build --release --locked -p zakura-utils --bin pqnet-smoke --features pqne
 install target/release/pqnet-smoke /opt/nu8-fork/bin/
 # in a ztreamer checkout at v0.4.1-nu8 or later. Older ztreamer can't read the
 # seven value pools that a node built from main reports.
-cargo build --release --locked -p ztreamerd --features bonsai-regtest
+cargo build --release --locked -p ztreamerd
 install target/release/ztreamerd /opt/nu8-fork/bin/
 ```
 

@@ -23,7 +23,7 @@ use zakura_chain::{
         subsidy::FundingStreamReceiver,
         testnet::{
             ConfiguredActivationHeights, ConfiguredFundingStreamRecipient,
-            ConfiguredFundingStreams, ConfiguredLockboxDisbursement, RegtestParameters,
+            ConfiguredFundingStreams, ConfiguredLockboxDisbursement, Parameters, RegtestParameters,
         },
         Network, NetworkKind, NetworkUpgrade,
     },
@@ -60,7 +60,7 @@ pub(crate) mod threshold;
 mod wallet;
 
 use wallet::{
-    output, p2sh, push_script, v7_transfer, with_unlock_script, Coin, CommonBuilt, TestKey,
+    output, p2sh, push_script, v7_transfer, with_unlock_script, Coin, CommonBuilt, PqKey, TestKey,
     IRONWOOD_FEE, SIGHASH_ALL, SIGHASH_NONE, TRANSPARENT_FEE,
 };
 
@@ -250,6 +250,106 @@ pub(crate) async fn v7_coinbase_pays_pq_receiver_test() -> Result<()> {
         Ok(())
     })
     .await?
+}
+
+/// Mines coinbases that pay a post-quantum (PQ) miner address on a configured Testnet,
+/// which like public Testnet and Mainnet only lets a coinbase coin be spent into a
+/// shielded pool. At maturity, the node refuses a spend of the PQ coin to a PQ output,
+/// and accepts and mines a spend of it to an Ironwood output.
+pub(crate) async fn pq_coinbase_reward_shields_on_testnet_test() -> Result<()> {
+    let _init_guard = zakura_test::init();
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let net = nu8_testnet();
+        assert!(!net.should_allow_unshielded_coinbase_spends());
+        let key = PqKey;
+        let lock = key.lock()?;
+
+        // The height 1 coinbase pays the NU6.1 lockbox disbursement, so it stays v6 and
+        // can't pay a PQ receiver.
+        let mut config = node_config(&net)?;
+        config.network.initial_testnet_peers = [].into();
+        config.mining.miner_address = Some(
+            default_miner_address(NetworkKind::Testnet, &MinerAddressType::Transparent).parse()?,
+        );
+        let node = Node::start(testdir()?, config.clone()).await?;
+        node.rpc.mine_proposed_block(&net).await?;
+
+        config.mining.miner_address = Some(
+            PqAddress::new(NetworkKind::Testnet, lock)
+                .to_string()
+                .parse()?,
+        );
+        let node = Node::spawn(node.stop()?.replace_config(&mut config)?).await?;
+
+        // The height 2 coinbase matures at height 102. `generate` is a Regtest RPC.
+        for _ in 2..=101 {
+            node.rpc.mine_proposed_block(&net).await?;
+        }
+        let coinbase = node.block(2).await?.transactions[0].clone();
+        let [reward] = coinbase.pq_outputs() else {
+            panic!("the coinbase pays one PQ output");
+        };
+        assert_eq!(reward.lock, lock);
+        let outpoint = OutPoint {
+            hash: coinbase.hash(),
+            index: u32::try_from(coinbase.outputs().len())?,
+        };
+        let value = u64::from(reward.value);
+
+        let unshielded = wallet::pq_spend(&net, Height(102), &key, outpoint, value, false)?;
+        let error = node
+            .send_rejected_bytes(&unshielded.tx.zcash_serialize_to_vec()?)
+            .await?;
+        assert!(
+            error.contains("unshielded transparent coinbase spend"),
+            "got {error}"
+        );
+
+        let shielded = wallet::pq_spend(&net, Height(102), &key, outpoint, value, true)?;
+        shielded.assert_digests_agree();
+        node.mine_with(&net, &[&shielded.tx]).await?;
+        let deltas = value_pool_deltas(&node.verbose_tx(shielded.tx.hash()).await?)?;
+        assert_eq!(deltas[&TRANSPARENT], signed(value));
+        assert!(deltas[&IRONWOOD] < 0, "the spend shields into Ironwood");
+
+        node.stop()?;
+        Ok(())
+    })
+    .await?
+}
+
+/// A configured Testnet without proof of work whose upgrades activate as on
+/// [`nu8_regtest`]`(1)`, and which keeps Testnet's rule that coinbase coins may only be
+/// spent into a shielded pool.
+fn nu8_testnet() -> Network {
+    Parameters::build()
+        .with_network_name("PqShieldTestnet")
+        .expect("the name is valid")
+        .with_disable_pow(true)
+        .with_slow_start_interval(Height::MIN)
+        .clear_checkpoints()
+        .expect("the genesis checkpoint is valid")
+        .with_activation_heights(ConfiguredActivationHeights {
+            nu6_3: Some(1),
+            nu7: Some(1),
+            nu8: Some(1),
+            ..Default::default()
+        })
+        .expect("the activation heights are ordered")
+        .with_funding_streams(vec![ConfiguredFundingStreams {
+            height_range: Some(Height(1)..Height(1_000)),
+            recipients: Some(vec![ConfiguredFundingStreamRecipient {
+                receiver: FundingStreamReceiver::Deferred,
+                numerator: LOCKBOX_PERCENT,
+                addresses: None,
+            }]),
+        }])
+        .with_lockbox_disbursements(vec![ConfiguredLockboxDisbursement {
+            address: "t2RnBRiqrN1nW4ecZs1Fj3WWjNdnSs4kiX8".to_string(),
+            amount: Amount::new(1_500_000),
+        }])
+        .to_network()
+        .expect("the configured Testnet is valid")
 }
 
 /// Returns the Revision 2 Regtest address with the default unified miner address's

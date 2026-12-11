@@ -221,6 +221,120 @@ async fn subsidy_before_activation_does_not_read_parent() {
         .is_ok());
 }
 
+/// Every upgrade from NU6 onwards keeps the NU6-era funding stream metadata, while pre-NU6
+/// upgrades keep the ZIP 214 metadata, and NU8 lists lockboxes in ZIP 248 `lockboxId` order.
+#[tokio::test]
+async fn subsidy_uses_post_nu6_metadata_and_orders_lockboxes_by_id() {
+    let read_zero_pools = || {
+        tower::service_fn(|request| async move {
+            assert!(matches!(request, ReadRequest::BlockInfo(_)));
+            Ok::<_, BoxError>(ReadResponse::BlockInfo(Some(BlockInfo::new(
+                Default::default(),
+                0,
+            ))))
+        })
+    };
+
+    // Pre-NU6 (NU5) keeps the pre-NU6 Major Grants label and ZIP 214 URL.
+    let (tip, _) = MockChainTip::new();
+    let (mainnet_rpc, _) = rpc(
+        Network::Mainnet,
+        MockService::build().for_unit_tests(),
+        read_zero_pools(),
+        tip,
+    );
+    let nu5_height = NetworkUpgrade::Nu5
+        .activation_height(&Network::Mainnet)
+        .expect("NU5 is activated on Mainnet");
+    let nu5_subsidy = mainnet_rpc
+        .get_block_subsidy(Some(nu5_height.0))
+        .await
+        .expect("NU5 subsidy should succeed");
+    assert!(
+        nu5_subsidy.funding_streams().iter().any(|stream| {
+            stream.recipient() == "Major Grants"
+                && stream.specification() == "https://zips.z.cash/zip-0214"
+        }),
+        "NU5 must keep pre-NU6 metadata: {:?}",
+        nu5_subsidy.funding_streams()
+    );
+
+    // NU6, NU6.1, NU6.2, NU6.3, and NU7 all keep the NU6-era ZIP 1015 metadata.
+    for upgrade in [
+        NetworkUpgrade::Nu6,
+        NetworkUpgrade::Nu6_1,
+        NetworkUpgrade::Nu6_2,
+        NetworkUpgrade::Nu6_3,
+        NetworkUpgrade::Nu7,
+    ] {
+        let Some(height) = upgrade.activation_height(&Network::Mainnet) else {
+            continue;
+        };
+        let subsidy = mainnet_rpc
+            .get_block_subsidy(Some(height.0))
+            .await
+            .expect("post-NU6 subsidy should succeed");
+
+        assert!(
+            subsidy.funding_streams().iter().any(|stream| {
+                stream.recipient() == "Zcash Community Grants NU6"
+                    && stream.specification() == "https://zips.z.cash/zip-1015"
+            }),
+            "{upgrade:?} must keep post-NU6 ZCG metadata: {:?}",
+            subsidy.funding_streams()
+        );
+        assert!(
+            subsidy.lockbox_streams().iter().any(|stream| {
+                stream.recipient() == "Lockbox NU6"
+                    && stream.specification() == "https://zips.z.cash/zip-1015"
+            }),
+            "{upgrade:?} must keep post-NU6 lockbox metadata: {:?}",
+            subsidy.lockbox_streams()
+        );
+    }
+
+    // At NU8 with both lockboxes active, Deferred (ID 0, ZIP 1015) precedes FDLDF (ID 1, ZIP 1018).
+    let mut activation_heights: ConfiguredActivationHeights = Network::new_default_testnet()
+        .parameters()
+        .expect("Testnet has parameters")
+        .activation_heights()
+        .into();
+    activation_heights.nu7 = Some(4_386_000);
+    activation_heights.nu8 = Some(4_400_000);
+    let nu8_net = zakura_chain::parameters::testnet::Parameters::build()
+        .with_activation_heights(activation_heights)
+        .expect("activation heights are valid")
+        .to_network()
+        .expect("configured network is valid");
+    let (tip, _) = MockChainTip::new();
+    let (nu8_rpc, _) = rpc(
+        nu8_net,
+        MockService::build().for_unit_tests(),
+        read_zero_pools(),
+        tip,
+    );
+    let nu8_subsidy = nu8_rpc
+        .get_block_subsidy(Some(4_400_000))
+        .await
+        .expect("NU8 subsidy should succeed");
+    assert!(nu8_subsidy.funding_streams().is_empty());
+    let lockbox_meta: Vec<(&str, &str)> = nu8_subsidy
+        .lockbox_streams()
+        .iter()
+        .map(|s| (s.recipient().as_str(), s.specification().as_str()))
+        .collect();
+    assert_eq!(
+        lockbox_meta,
+        vec![
+            ("Lockbox NU6", "https://zips.z.cash/zip-1015"),
+            (
+                "Future Dev and Legal Defense Fund Lockbox",
+                "https://zips.z.cash/zip-1018",
+            ),
+        ]
+    );
+}
+
 fn chain_info(height: u32, hash: u8, balance: i64) -> GetBlockTemplateChainInfo {
     let mut pools = ValueBalance::default();
     pools.set_nsm_value_balance_amount(balance.try_into().unwrap());

@@ -2039,7 +2039,7 @@ async fn signed_single_key_v7_spend_matches_independent_oracle_common_and_block_
     let coins = HashMap::from([(LEGACY_OUTPOINT, Utxo::new_pq(coin, Height(1), false))]);
     let regtest = network(Some(ACTIVATION));
 
-    let expected_auth = "d40f8d5c325dee36b35b9c5cc153e5cafd6b9494dc970d9c2ed80d9a3d5df7d2";
+    let expected_auth = "3054eaff6d7a20730f341e66a501589a5dadf2170334649624f940a942724e80";
     let expected_wire_sha256 = "2baf94dc1c9f4045e6c4976e9f3f7ca31ac6bc5a3384c2b55a2034a96befe449";
     let mut tx = Transaction::V7 {
         network_upgrade: NetworkUpgrade::Nu8,

@@ -481,14 +481,14 @@ version = "0.52.5"
 criteria = "safe-to-deploy"
 
 [[exemptions.zakura-address]]
-version = "7.0.0-alpha.6"
+version = "7.0.0-alpha.7"
 criteria = "safe-to-deploy"
-notes = "Common alpha.6 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common alpha.7 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-bellman]]
-version = "7.0.0-alpha.6"
+version = "7.0.0-alpha.7"
 criteria = "safe-to-deploy"
-notes = "Common alpha.6 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common alpha.7 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-bento]]
 version = "0.1.0"
@@ -506,84 +506,84 @@ criteria = "safe-to-deploy"
 notes = "Introduced by Common v5.0.0-rc.2; exact-version audit backlog entry pending dedicated package review. This exemption is not an audit certification."
 
 [[exemptions.zakura-bls12-381]]
-version = "7.0.0-alpha.6"
+version = "7.0.0-alpha.7"
 criteria = "safe-to-deploy"
-notes = "Common alpha.6 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common alpha.7 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-equihash]]
-version = "7.0.0-alpha.6"
+version = "7.0.0-alpha.7"
 criteria = "safe-to-deploy"
-notes = "Common alpha.6 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common alpha.7 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-halo2-gadgets]]
-version = "7.0.0-alpha.6"
+version = "7.0.0-alpha.7"
 criteria = "safe-to-deploy"
-notes = "Common alpha.6 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common alpha.7 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-halo2-poseidon]]
-version = "7.0.0-alpha.6"
+version = "7.0.0-alpha.7"
 criteria = "safe-to-deploy"
-notes = "Common alpha.6 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common alpha.7 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-halo2-proofs]]
-version = "7.0.0-alpha.6"
+version = "7.0.0-alpha.7"
 criteria = "safe-to-deploy"
-notes = "Common alpha.6 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common alpha.7 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-jubjub]]
-version = "7.0.0-alpha.6"
+version = "7.0.0-alpha.7"
 criteria = "safe-to-deploy"
-notes = "Common alpha.6 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common alpha.7 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-note-encryption]]
-version = "7.0.0-alpha.6"
+version = "7.0.0-alpha.7"
 criteria = "safe-to-deploy"
-notes = "Common alpha.6 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common alpha.7 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-orchard]]
-version = "7.0.0-alpha.6"
+version = "7.0.0-alpha.7"
 criteria = "safe-to-deploy"
-notes = "Common alpha.6 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common alpha.7 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-orchard-legacy]]
-version = "7.0.0-alpha.6"
+version = "7.0.0-alpha.7"
 criteria = "safe-to-deploy"
-notes = "Common alpha.6 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common alpha.7 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-pairing]]
-version = "7.0.0-alpha.6"
+version = "7.0.0-alpha.7"
 criteria = "safe-to-deploy"
-notes = "Common alpha.6 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common alpha.7 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-pasta-curves]]
-version = "7.0.0-alpha.6"
+version = "7.0.0-alpha.7"
 criteria = "safe-to-deploy"
-notes = "Common alpha.6 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common alpha.7 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-primitives]]
-version = "7.0.0-alpha.6"
+version = "7.0.0-alpha.7"
 criteria = "safe-to-deploy"
-notes = "Common alpha.6 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common alpha.7 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-protocol]]
-version = "7.0.0-alpha.6"
+version = "7.0.0-alpha.7"
 criteria = "safe-to-deploy"
-notes = "Common alpha.6 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common alpha.7 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-reddsa]]
-version = "7.0.0-alpha.6"
+version = "7.0.0-alpha.7"
 criteria = "safe-to-deploy"
-notes = "Common alpha.6 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common alpha.7 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-redjubjub]]
-version = "7.0.0-alpha.6"
+version = "7.0.0-alpha.7"
 criteria = "safe-to-deploy"
-notes = "Common alpha.6 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common alpha.7 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-sapling-crypto]]
-version = "7.0.0-alpha.6"
+version = "7.0.0-alpha.7"
 criteria = "safe-to-deploy"
-notes = "Common alpha.6 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common alpha.7 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-sensei]]
 version = "0.2.0-rc.1"
@@ -606,14 +606,14 @@ criteria = "safe-to-deploy"
 notes = "Common v6.0.0-rc.1 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-sinsemilla]]
-version = "7.0.0-alpha.6"
+version = "7.0.0-alpha.7"
 criteria = "safe-to-deploy"
-notes = "Common alpha.6 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common alpha.7 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-transparent]]
-version = "7.0.0-alpha.6"
+version = "7.0.0-alpha.7"
 criteria = "safe-to-deploy"
-notes = "Common alpha.6 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common alpha.7 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-udon]]
 version = "0.4.0-rc.1"
@@ -621,9 +621,9 @@ criteria = "safe-to-deploy"
 notes = "Common v6.0.0-rc.1 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zakura-zcash-script]]
-version = "0.0.4-alpha.6"
+version = "0.0.4-alpha.7"
 criteria = "safe-to-deploy"
-notes = "Common alpha.6 release. Carries forward the existing exact-version exemption pending direct package review."
+notes = "Common alpha.7 release. Carries forward the existing exact-version exemption pending direct package review."
 
 [[exemptions.zerovec]]
 version = "0.11.6"

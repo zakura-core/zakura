@@ -11,6 +11,19 @@ independently.
 
 ## [Unreleased]
 
+## [1.9.3] - 2026-12-10
+
+### Changed
+
+- Change the authorization commitment for v7 transactions that spend transparent inputs, including post-quantum inputs. Nodes using the previous rule calculate a different block authorization root for blocks that contain these spends ([#2990](https://github.com/zakura-core/zakura/pull/2990)).
+
+### Fixed
+
+- `getblocksubsidy` now returns NU6-era funding stream labels and ZIP 1015 specification URLs for all upgrades from NU6 onwards (instead of falling back to pre-NU6 metadata on NU6.1 and later) and orders `lockboxstreams` by ZIP 248 lockbox ID
+  ([#2989](https://github.com/zakura-core/zakura/pull/2989)).
+- Rejected corrupted negative trailing FDLDF changes in non-finalized backup files and truncated intermediate legacy `BlockInfo` rows on disk instead of silently decoding them as older formats
+  ([#2989](https://github.com/zakura-core/zakura/pull/2989)).
+
 ## [1.9.2] - 2026-12-10
 
 ### Added

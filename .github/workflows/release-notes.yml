@@ -83,7 +83,6 @@ jobs:
           fi
           {
             echo "release_id=$(jq -r '.id' "$RUNNER_TEMP/release.json")"
-            echo "published_at=$(jq -r '.published_at' "$RUNNER_TEMP/release.json")"
             echo "body_sha256=$(sha256sum "$RUNNER_TEMP/release-body.md" | cut -d ' ' -f 1)"
             echo "placeholder=${placeholder}"
           } >> "$GITHUB_OUTPUT"
@@ -92,12 +91,10 @@ jobs:
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           RELEASE_REVIEW_MODELS: ${{ vars.RELEASE_REVIEW_MODELS }}
-          PUBLISHED_AT: ${{ steps.release.outputs.published_at }}
         run: >-
           python3 .github/scripts/release_notes.py generate
           --tag "$RELEASE_TAG"
           --source-dir release-source
-          --published-at "$PUBLISHED_AT"
           --output "$RUNNER_TEMP/release-notes/notes.md"
           --summary "$GITHUB_STEP_SUMMARY"
 

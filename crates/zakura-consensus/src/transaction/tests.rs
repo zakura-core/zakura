@@ -6281,6 +6281,76 @@ async fn mempool_zip317_error() {
 }
 
 #[tokio::test]
+async fn mempool_zip317_uses_nu8_fees_at_the_activation_height() {
+    let network = Network::new_default_testnet();
+    let activation = NetworkUpgrade::Nu8.activation_height(&network).unwrap();
+    let before = (activation - 1).unwrap();
+    let previous_upgrade = NetworkUpgrade::current(&network, before);
+
+    // Seven 43-byte P2SH inputs total 301 bytes: three actions before NU8, two at NU8.
+    let mut inputs = Vec::new();
+    let mut utxos = HashMap::new();
+    for index in 0..7 {
+        let (input, _, funding) = mock_transparent_transfer(
+            (before - 1).unwrap(),
+            true,
+            index,
+            1_000.try_into().unwrap(),
+        );
+        inputs.push(input);
+        utxos.extend(funding);
+    }
+    let state = service_fn(move |request| {
+        let response = match request {
+            zakura_state::Request::UnspentBestChainUtxo(outpoint) => {
+                zakura_state::Response::UnspentBestChainUtxo(Some(utxos[&outpoint].utxo.clone()))
+            }
+            zakura_state::Request::CheckBestChainTipNullifiersAndAnchors(_) => {
+                zakura_state::Response::ValidBestChainTipNullifiersAndAnchors
+            }
+            other => panic!("unexpected state request: {other:?}"),
+        };
+        async move { Ok::<_, BoxError>(response) }
+    });
+
+    for (height, upgrade) in [
+        (before, previous_upgrade),
+        (activation, NetworkUpgrade::Nu8),
+    ] {
+        let tx = Transaction::V5 {
+            inputs: inputs.clone(),
+            outputs: vec![transparent_output(6_200)],
+            lock_time: LockTime::unlocked(),
+            network_upgrade: upgrade,
+            expiry_height: activation,
+            sapling_shielded_data: None,
+            orchard_shielded_data: None,
+        };
+        let mut transaction = zakura_chain::transaction::UnminedTx::from(tx);
+        // Start with the pre-activation estimate so admission must price the target block.
+        transaction.set_fee_upgrade(previous_upgrade);
+        let result = Verifier::new_for_tests(&network, state.clone())
+            .oneshot(Request::Mempool {
+                transaction,
+                height,
+            })
+            .await;
+        if height == before {
+            assert_eq!(
+                result.unwrap_err(),
+                TransactionError::Zip317(zip317::Error::UnpaidActions)
+            );
+        } else {
+            let super::Response::Mempool { transaction, .. } = result.unwrap() else {
+                panic!("expected a verified mempool transaction");
+            };
+            assert_eq!(transaction.conventional_actions, 2);
+            assert_eq!(transaction.unpaid_actions, 0);
+        }
+    }
+}
+
+#[tokio::test]
 async fn mempool_zip317_ok() {
     let mut state: MockService<_, _, _, _> = MockService::build().for_prop_tests();
     let verifier = Verifier::new_for_tests(&Network::Mainnet, state.clone());

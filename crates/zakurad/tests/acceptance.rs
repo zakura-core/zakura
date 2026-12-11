@@ -4542,3 +4542,27 @@ async fn regtest_pq_core_mempool_and_template() -> Result<()> {
     .await??;
     Ok(())
 }
+
+/// PQ coins answer the same through the address index RPCs before and after they are
+/// finalized and after the node restarts, and a finalized PQ coin is spent after the restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn regtest_pq_coins_survive_finalization_and_restart() -> Result<()> {
+    tokio::time::timeout(
+        Duration::from_secs(600),
+        common::regtest::pq_coins_survive_finalization_and_restart_test(),
+    )
+    .await??;
+    Ok(())
+}
+
+/// Invalidating blocks undoes a PQ spend and then the PQ coin, and both are mined again in
+/// one block.
+#[tokio::test(flavor = "multi_thread")]
+async fn regtest_pq_spend_is_undone_and_mined_again_after_a_reorg() -> Result<()> {
+    tokio::time::timeout(
+        Duration::from_secs(300),
+        common::regtest::pq_spend_reorg_test(),
+    )
+    .await??;
+    Ok(())
+}

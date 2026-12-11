@@ -39,6 +39,10 @@ use crate::common::{
     launch::{ZakuradTestDirExt, EXTENDED_LAUNCH_DELAY},
 };
 
+mod pq_coins;
+
+pub(crate) use pq_coins::{pq_coins_survive_finalization_and_restart_test, pq_spend_reorg_test};
+
 /// The early NU5 boundary used to cover pre-NU5 and NU5 block submissions.
 const NU5_ACTIVATION_HEIGHT: u32 = 5;
 
@@ -692,96 +696,17 @@ impl MiningRpcMethods for RpcRequestClient {
 #[allow(clippy::print_stdout)]
 pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()> {
     use zakura_chain::{
-        amount::NegativeAllowed,
-        parameters::{
-            subsidy::FundingStreamReceiver,
-            testnet::{
-                ConfiguredFundingStreamRecipient, ConfiguredFundingStreams,
-                ConfiguredLockboxDisbursement, RegtestParameters,
-            },
-        },
-        transaction::{
-            v7::{V7Fields, ValueDeltas},
-            HashType,
-        },
+        transaction::HashType,
         transparent::{PqAddress, PqInput, PqLock, PqOutput, PqParameters},
     };
     use zcash_transparent::pq::{output, single_key, ParameterSet};
-
-    /// Pushes `bytes` with the shortest opcode that can carry them, which PQ inputs must
-    /// use. The pushed values here are a signature and a script.
-    fn push(bytes: &[u8]) -> Vec<u8> {
-        let mut encoded = match bytes.len() {
-            length @ 2..=0x4b => vec![u8::try_from(length).unwrap()],
-            length @ 0x4c..=0xff => vec![0x4c, u8::try_from(length).unwrap()],
-            length => {
-                let mut prefix = vec![0x4d];
-                prefix.extend(u16::try_from(length).unwrap().to_le_bytes());
-                prefix
-            }
-        };
-        encoded.extend(bytes);
-        encoded
-    }
-    /// A v7 transaction with these legacy and PQ inputs and outputs, whose deltas say it
-    /// pays `fee`. Its transparent delta counts legacy and PQ entries alike, so it is the
-    /// fee for a transaction with no shielded parts.
-    fn v7(
-        inputs: Vec<Input>,
-        outputs: Vec<Output>,
-        pq_inputs: Vec<PqInput>,
-        pq_outputs: Vec<PqOutput>,
-        fee: i64,
-    ) -> Result<Transaction> {
-        Ok(Transaction::V7 {
-            network_upgrade: NetworkUpgrade::Nu8,
-            lock_time: LockTime::unlocked(),
-            expiry_height: Height(0),
-            inputs,
-            outputs,
-            sapling_shielded_data: None,
-            orchard_shielded_data: None,
-            ironwood_shielded_data: None,
-            v7_fields: Box::new(V7Fields {
-                value_deltas: ValueDeltas {
-                    transparent: Amount::<NegativeAllowed>::try_from(fee)?,
-                    fee: Amount::<NegativeAllowed>::try_from(-fee)?,
-                    ..ValueDeltas::default()
-                },
-                coinbase: None,
-                pq_inputs,
-                pq_outputs,
-            }),
-        })
-    }
 
     let _guard = zakura_test::init();
     let maturity = transparent::MIN_TRANSPARENT_COINBASE_MATURITY;
     // NU8, which activates v7 transactions and the PQ inputs and outputs they carry, activates
     // a few blocks after the first coinbase output matures, so the pool can refuse them first.
     let nu8 = Height(maturity + 4);
-    let net = Network::new_regtest(RegtestParameters {
-        activation_heights: ConfiguredActivationHeights {
-            nu5: Some(1),
-            nu8: Some(nu8.0),
-            ..Default::default()
-        },
-        // NU8 is also this chain's NU6.1 activation block, whose coinbase pays a lockbox
-        // disbursement out of that block's own lockbox deposit.
-        funding_streams: Some(vec![ConfiguredFundingStreams {
-            height_range: Some(nu8..Height(1_000)),
-            recipients: Some(vec![ConfiguredFundingStreamRecipient {
-                receiver: FundingStreamReceiver::Deferred,
-                numerator: 1,
-                addresses: None,
-            }]),
-        }]),
-        lockbox_disbursements: Some(vec![ConfiguredLockboxDisbursement {
-            address: "t2RnBRiqrN1nW4ecZs1Fj3WWjNdnSs4kiX8".to_string(),
-            amount: Amount::new(1_000_000),
-        }]),
-        ..Default::default()
-    });
+    let net = pq_regtest_network(nu8);
     let miner = Address::from_script_hash(NetworkKind::Regtest, OP_TRUE_SCRIPT_HASH);
     let key = PqTestKey::new(1);
     let body = single_key::body(ParameterSet::Bonsai, &key.public_key())?;
@@ -826,7 +751,7 @@ pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()
     let fee: i64 = 100_000;
     let pq_value: i64 = 10_000_000;
     let change = i64::from(value) - pq_value - fee;
-    let funding = v7(
+    let funding = pq_v7(
         vec![Input::PrevOut {
             outpoint,
             unlock_script: Script::new(&[0x01, 0x51]),
@@ -916,7 +841,7 @@ pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()
     }
 
     // A legacy input may not spend the PQ coin.
-    let wrong_kind = v7(
+    let wrong_kind = pq_v7(
         vec![Input::PrevOut {
             outpoint: pq_outpoint,
             unlock_script: Script::new(&[0x01, 0x51]),
@@ -937,7 +862,7 @@ pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()
         value: pq_value.try_into()?,
         lock,
     };
-    let mut spend = v7(
+    let mut spend = pq_v7(
         Vec::new(),
         vec![Output::new((pq_value - fee).try_into()?, miner.script())],
         vec![PqInput {
@@ -952,8 +877,8 @@ pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()
         .v7_pq_input_sighash(&[], &[spent], HashType::ALL, 0)
         .ok_or_else(|| eyre!("the PQ input has a signature digest"))?;
     let signature = key.sign(&digest.0, output::SIGNING_CONTEXT);
-    let mut unlock = push(&signature);
-    unlock.extend(push(&body.0));
+    let mut unlock = pq_push(&signature);
+    unlock.extend(pq_push(&body.0));
     if let Transaction::V7 { v7_fields, .. } = &mut spend {
         v7_fields.pq_inputs[0].unlock_script = Script::new(&unlock);
     }
@@ -990,6 +915,94 @@ pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()
         reader.join().expect("node log reader finished");
     }
     Ok(())
+}
+
+/// Returns a Regtest network where NU8, which activates v7 transactions and the PQ inputs and
+/// outputs they carry, activates at `nu8`.
+fn pq_regtest_network(nu8: Height) -> Network {
+    use zakura_chain::parameters::{
+        subsidy::FundingStreamReceiver,
+        testnet::{
+            ConfiguredFundingStreamRecipient, ConfiguredFundingStreams,
+            ConfiguredLockboxDisbursement, RegtestParameters,
+        },
+    };
+
+    Network::new_regtest(RegtestParameters {
+        activation_heights: ConfiguredActivationHeights {
+            nu5: Some(1),
+            nu8: Some(nu8.0),
+            ..Default::default()
+        },
+        // NU8 is also this chain's NU6.1 activation block, whose coinbase pays a lockbox
+        // disbursement out of that block's own lockbox deposit.
+        funding_streams: Some(vec![ConfiguredFundingStreams {
+            height_range: Some(nu8..Height(1_000)),
+            recipients: Some(vec![ConfiguredFundingStreamRecipient {
+                receiver: FundingStreamReceiver::Deferred,
+                numerator: 1,
+                addresses: None,
+            }]),
+        }]),
+        lockbox_disbursements: Some(vec![ConfiguredLockboxDisbursement {
+            address: "t2RnBRiqrN1nW4ecZs1Fj3WWjNdnSs4kiX8".to_string(),
+            amount: Amount::new(1_000_000),
+        }]),
+        ..Default::default()
+    })
+}
+
+/// Pushes `bytes` with the shortest opcode that can carry them, which PQ inputs must
+/// use. The pushed values here are a signature and a script.
+fn pq_push(bytes: &[u8]) -> Vec<u8> {
+    let mut encoded = match bytes.len() {
+        length @ 2..=0x4b => vec![u8::try_from(length).unwrap()],
+        length @ 0x4c..=0xff => vec![0x4c, u8::try_from(length).unwrap()],
+        length => {
+            let mut prefix = vec![0x4d];
+            prefix.extend(u16::try_from(length).unwrap().to_le_bytes());
+            prefix
+        }
+    };
+    encoded.extend(bytes);
+    encoded
+}
+
+/// A v7 transaction with these legacy and PQ inputs and outputs, whose deltas say it
+/// pays `fee`. Its transparent delta counts legacy and PQ entries alike, so it is the
+/// fee for a transaction with no shielded parts.
+fn pq_v7(
+    inputs: Vec<Input>,
+    outputs: Vec<Output>,
+    pq_inputs: Vec<transparent::PqInput>,
+    pq_outputs: Vec<transparent::PqOutput>,
+    fee: i64,
+) -> Result<Transaction> {
+    use zakura_chain::{
+        amount::NegativeAllowed,
+        transaction::v7::{V7Fields, ValueDeltas},
+    };
+
+    Ok(Transaction::V7 {
+        network_upgrade: NetworkUpgrade::Nu8,
+        lock_time: LockTime::unlocked(),
+        expiry_height: Height(0),
+        inputs,
+        outputs,
+        sapling_shielded_data: None,
+        orchard_shielded_data: None,
+        ironwood_shielded_data: None,
+        v7_fields: Box::new(V7Fields {
+            value_deltas: ValueDeltas {
+                transparent: Amount::<NegativeAllowed>::try_from(fee)?,
+                fee: Amount::<NegativeAllowed>::try_from(-fee)?,
+                ..ValueDeltas::default()
+            },
+            coinbase: None,
+            pq_inputs,
+            pq_outputs,
+        }),
+    })
 }
 
 /// A signing key of the one post-quantum parameter set.

@@ -56,7 +56,7 @@ expression: json
   "valueBalanceZat": 0,
   "size": 107,
   "txid": "58680379ed0905e166e0ea877e61401c45660297fe038991bb614e433866995b",
-  "authdigest": "efd838aecc2b258047e5ef119418545f9f93695a7586341811012549ed4cc933",
+  "authdigest": "5113f2d9dffd2a3d1cdff875819c68203d130d204057f8fc2f3de121f87642df",
   "overwintered": true,
   "version": 7,
   "versiongroupid": "8787a320",

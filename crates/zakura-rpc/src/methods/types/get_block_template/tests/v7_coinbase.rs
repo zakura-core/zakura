@@ -220,6 +220,8 @@ fn template(
     template_for(network, &miner(network), height, mempool).expect("the template builds")
 }
 
+// The `expect`s check fixed test inputs, not the template that the caller checks.
+#[allow(clippy::unwrap_in_result)]
 fn template_for(
     network: &Network,
     miner: &MinerParams,

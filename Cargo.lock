@@ -3485,7 +3485,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-network"
-version = "20.0.0"
+version = "21.0.0"
 dependencies = [
  "bitflags",
  "blake2b_simd",
@@ -3532,7 +3532,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-node-services"
-version = "7.0.0"
+version = "8.0.0"
 dependencies = [
  "base64",
  "bytes",
@@ -3962,7 +3962,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-state"
-version = "20.1.0"
+version = "21.0.0"
 dependencies = [
  "blake2b_simd",
  "chrono",

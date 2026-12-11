@@ -12,7 +12,6 @@ use thiserror::Error;
 use crate::{
     amount::{Amount, NonNegative},
     block::MAX_BLOCK_BYTES,
-    parameters::NetworkUpgrade,
     serialization::ZcashSerialize,
     transaction::{Transaction, UnminedTx},
 };
@@ -134,19 +133,6 @@ const PQ_INPUT_FIXED_SIZE: usize = 36 + 4 + crate::transaction::v7::SIGHASH_INFO
 ///
 /// [ZIP-317]: https://zips.z.cash/zip-0317#fee-calculation
 pub fn conventional_actions(transaction: &Transaction) -> u32 {
-    // Before a target height is assigned, use the transaction's declared upgrade.
-    conventional_actions_for_upgrade(
-        transaction,
-        transaction
-            .network_upgrade()
-            .unwrap_or(NetworkUpgrade::Genesis),
-    )
-}
-
-pub(super) fn conventional_actions_for_upgrade(
-    transaction: &Transaction,
-    upgrade: NetworkUpgrade,
-) -> u32 {
     // Post-quantum inputs and outputs count at their encoded sizes: an input as its
     // outpoint, sequence number, `sighashInfo` and script, and an output as its 42 bytes.
     // V7 encodes a sighash record alongside each legacy input's script.
@@ -185,11 +171,7 @@ pub(super) fn conventional_actions_for_upgrade(
     let n_actions_orchard = transaction.orchard_actions().count();
     let n_actions_ironwood = transaction.ironwood_actions().count();
 
-    let tx_in_logical_actions = tx_in_total_size.div_ceil(if upgrade >= NetworkUpgrade::Nu8 {
-        P2PKH_STANDARD_INPUT_SIZE
-    } else {
-        150
-    });
+    let tx_in_logical_actions = tx_in_total_size.div_ceil(P2PKH_STANDARD_INPUT_SIZE);
     let tx_out_logical_actions = tx_out_total_size.div_ceil(P2PKH_STANDARD_OUTPUT_SIZE);
 
     let logical_actions = max(tx_in_logical_actions, tx_out_logical_actions)

@@ -18,7 +18,6 @@ use std::{fmt, sync::Arc};
 use crate::{
     amount::{Amount, NonNegative},
     block::Height,
-    parameters::NetworkUpgrade,
     serialization::ZcashSerialize,
     transaction::{
         AuthDigest, Hash,
@@ -232,7 +231,7 @@ pub struct UnminedTx {
     /// The size in bytes of the serialized transaction data
     size: usize,
 
-    /// The billable action count under the fee policy for the target block.
+    /// The billable action count used for mempool admission and block production.
     ///
     /// [ZIP-317]: https://zips.z.cash/zip-0317#fee-calculation
     conventional_actions: u32,
@@ -253,12 +252,6 @@ impl fmt::Display for UnminedTx {
 }
 
 impl UnminedTx {
-    /// Selects ZIP 317 fees for the network upgrade active at the next block's height.
-    pub fn set_fee_upgrade(&mut self, upgrade: NetworkUpgrade) {
-        self.conventional_actions =
-            zip317::conventional_actions_for_upgrade(&self.transaction, upgrade);
-    }
-
     /// Returns the unmined transaction.
     pub fn transaction(&self) -> &Arc<Transaction> {
         &self.transaction

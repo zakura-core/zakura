@@ -6281,13 +6281,13 @@ async fn mempool_zip317_error() {
 }
 
 #[tokio::test]
-async fn mempool_zip317_uses_nu8_fees_at_the_activation_height() {
+async fn mempool_zip317_accepts_two_action_fee_before_and_at_nu8() {
     let network = Network::new_default_testnet();
     let activation = NetworkUpgrade::Nu8.activation_height(&network).unwrap();
     let before = (activation - 1).unwrap();
     let previous_upgrade = NetworkUpgrade::current(&network, before);
 
-    // Seven 43-byte P2SH inputs total 301 bytes: three actions before NU8, two at NU8.
+    // Seven 43-byte P2SH inputs total 301 bytes: two 160-byte actions, but three 150-byte actions.
     let mut inputs = Vec::new();
     let mut utxos = HashMap::new();
     for index in 0..7 {
@@ -6326,27 +6326,18 @@ async fn mempool_zip317_uses_nu8_fees_at_the_activation_height() {
             sapling_shielded_data: None,
             orchard_shielded_data: None,
         };
-        let mut transaction = zakura_chain::transaction::UnminedTx::from(tx);
-        // Start with the pre-activation estimate so admission must price the target block.
-        transaction.set_fee_upgrade(previous_upgrade);
-        let result = Verifier::new_for_tests(&network, state.clone())
+        let response = Verifier::new_for_tests(&network, state.clone())
             .oneshot(Request::Mempool {
-                transaction,
+                transaction: tx.into(),
                 height,
             })
-            .await;
-        if height == before {
-            assert_eq!(
-                result.unwrap_err(),
-                TransactionError::Zip317(zip317::Error::UnpaidActions)
-            );
-        } else {
-            let super::Response::Mempool { transaction, .. } = result.unwrap() else {
-                panic!("expected a verified mempool transaction");
-            };
-            assert_eq!(transaction.conventional_actions, 2);
-            assert_eq!(transaction.unpaid_actions, 0);
-        }
+            .await
+            .expect("800 zatoshis cover 301 input bytes on either side of NU8");
+        let super::Response::Mempool { transaction, .. } = response else {
+            panic!("expected a verified mempool transaction");
+        };
+        assert_eq!(transaction.conventional_actions, 2);
+        assert_eq!(transaction.unpaid_actions, 0);
     }
 }
 

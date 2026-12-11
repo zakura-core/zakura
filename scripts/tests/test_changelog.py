@@ -266,6 +266,24 @@ class ChangelogTests(unittest.TestCase):
         with self.assertRaisesRegex(changelog.ChangelogError, "Unreleased is empty"):
             changelog.release_plan(self.root, "v1.1.0", "2026-07-21")
 
+    def test_empty_release_candidate_keeps_the_previous_release(self):
+        path = self.root / "CHANGELOG.md"
+        previous = path.read_text()
+
+        writes, removals = changelog.release_plan(self.root, "v1.1.0-rc0", "2026-07-21")
+        self.assertEqual(
+            writes[path],
+            previous.replace(
+                "## [1.0.0]", "## [1.1.0-rc0] - 2026-07-21\n\n## [1.0.0]"
+            ),
+        )
+        self.assertEqual(removals, [])
+
+        path.write_text(writes[path])
+        self.assertEqual(
+            changelog.release_plan(self.root, "v1.1.0-rc0", "2026-07-22"), ({}, [])
+        )
+
     def test_release_retargets_unpublished_version_without_new_entries(self):
         with mock.patch.object(changelog, "ensure_retargetable") as safety_check:
             writes, removals = changelog.release_plan(

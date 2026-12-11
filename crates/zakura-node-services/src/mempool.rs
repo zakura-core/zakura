@@ -262,7 +262,7 @@ pub enum CreatedOrSpent {
     /// An unspent output that was created by a transaction in the mempool and not spent by any other mempool tx.
     Created {
         /// The output
-        output: transparent::Output,
+        output: transparent::CreatedOutput,
         /// The version
         tx_version: u32,
         /// The last seen hash

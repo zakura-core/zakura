@@ -853,11 +853,45 @@ pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()
     assert!(refusal.to_string().contains(&wrong_branch), "{refusal}");
     client.mine_proposed_block(&net).await?;
     client.send_raw_transaction(&funding).await?;
+    let tx_out = |index: u32, include_mempool: bool| {
+        let params = serde_json::json!([funding.hash().to_string(), index, include_mempool]);
+        let client = &client;
+        async move {
+            client
+                .json_result_from_call::<serde_json::Value>("gettxout", params.to_string())
+                .await
+                .map_err(|e| eyre!(e))
+        }
+    };
+    let pq_index = u32::try_from(funding.outputs().len())?;
+    let unconfirmed = tx_out(pq_index, true).await?;
+    assert_eq!(unconfirmed["confirmations"], 0);
+    assert_eq!(unconfirmed["version"], 7);
+    assert_eq!(unconfirmed["coinbase"], false);
+    assert_eq!(unconfirmed["value"], 0.1);
+    assert_eq!(
+        unconfirmed["pqLock"],
+        serde_json::json!({
+            "parameterSet": "bonsai", "format": 0, "scheme": 1,
+            "commitment": hex::encode(lock.commitment),
+        })
+    );
+    assert!(unconfirmed.get("scriptPubKey").is_none());
+    assert!(tx_out(pq_index, false).await?.is_null());
+    assert!(tx_out(pq_index + 1, true).await?.is_null());
+
     let block = client.mine_proposed_block(&net).await?;
     assert!(block
         .transactions
         .iter()
         .any(|tx| tx.hash() == funding.hash()));
+    let confirmed = tx_out(pq_index, false).await?;
+    assert_eq!(confirmed["confirmations"], 1);
+    assert_eq!(confirmed["bestblock"], block.hash().to_string());
+    assert_eq!(confirmed["pqLock"], unconfirmed["pqLock"]);
+    let legacy = tx_out(pq_index - 1, false).await?;
+    assert!(legacy.get("scriptPubKey").is_some());
+    assert!(legacy.get("pqLock").is_none());
     assert_pq_rpc_bytes(&client, &funding).await?;
 
     // The PQ coin's outpoint follows the funding transaction's legacy outputs.
@@ -958,11 +992,14 @@ pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()
         v7_fields.pq_inputs[0].unlock_script = Script::new(&unlock);
     }
     client.send_raw_transaction(&spend).await?;
+    assert!(tx_out(pq_index, true).await?.is_null());
+    assert_eq!(tx_out(pq_index, false).await?, confirmed);
     let block = client.mine_proposed_block(&net).await?;
     assert!(block
         .transactions
         .iter()
         .any(|tx| tx.hash() == spend.hash()));
+    assert!(tx_out(pq_index, false).await?.is_null());
     assert_pq_rpc_bytes(&client, &spend).await?;
 
     // The spend removes the coin from the index and adds the spending transaction.

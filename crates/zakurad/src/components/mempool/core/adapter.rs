@@ -459,15 +459,13 @@ async fn answer(
             }
             Response::TransparentOutput(snapshot.transaction(&outpoint.hash).and_then(|tx| {
                 let transaction = tx.transaction.transaction();
-                let index = usize::try_from(outpoint.index).ok()?;
-                transaction
-                    .outputs()
-                    .get(index)
-                    .map(|output| CreatedOrSpent::Created {
-                        output: output.clone(),
+                zakura_chain::transparent::created_output(transaction, outpoint.index).map(
+                    |output| CreatedOrSpent::Created {
+                        output,
                         tx_version: transaction.version(),
                         last_seen_hash: snapshot.tip.hash,
-                    })
+                    },
+                )
             }))
         }
     })

@@ -375,7 +375,7 @@
     {
       "name": "gettxout",
       "summary": "Returns details about an unspent transaction output.",
-      "description": "Returns details about an unspent transaction output.\n\nzcashd reference: [`gettxout`](https://zcash.github.io/rpc/gettxout.html)\nmethod: post\ntags: transaction\n\n# Parameters\n\n- `txid`: (string, required, example=\"mytxid\") The transaction ID that contains the output.\n- `n`: (number, required) The output index number.\n- `include_mempool` (bool, optional, default=true) Whether to include the mempool in the search.\n\n# Notes\n\nReturns null for every post-quantum (PQ) output, whose index `n` is at\nleast the transaction's legacy output count, including an unspent one.\nA null response therefore does not mean that a PQ coin was spent. Use\n`getaddressutxos` to list a PQ address's unspent coins, or read PQ outputs\nfrom the `pqvout` field of verbose `getrawtransaction`.",
+      "description": "Returns details about an unspent transaction output.\n\nzcashd reference: [`gettxout`](https://zcash.github.io/rpc/gettxout.html)\nmethod: post\ntags: transaction\n\n# Parameters\n\n- `txid`: (string, required, example=\"mytxid\") The transaction ID that contains the output.\n- `n`: (number, required) The output index number.\n- `include_mempool` (bool, optional, default=true) Whether to include the mempool in the search.\n\n# Notes\n\nPQ output indexes follow the legacy outputs. A live PQ coin returns `pqLock`\nwith `parameterSet`, `format`, `scheme`, and hex `commitment`. A legacy coin\nreturns `scriptPubKey`. Known PQ outpoints can be checked on pruned nodes.",
       "params": [
         {
           "name": "txid",

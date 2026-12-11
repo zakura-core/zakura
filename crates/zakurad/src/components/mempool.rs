@@ -1541,14 +1541,11 @@ impl Service<Request> for Mempool {
                         .boxed();
                     }
 
-                    if let Some((tx_version, output)) = storage
-                        .transactions()
-                        .get(&outpoint.hash)
-                        .map(|tx| tx.transaction.transaction().clone())
-                        .and_then(|tx| {
-                            tx.outputs()
-                                .get(outpoint.index as usize)
-                                .map(|output| (tx.version(), output.clone()))
+                    if let Some((tx_version, output)) =
+                        storage.transactions().get(&outpoint.hash).and_then(|tx| {
+                            let tx = tx.transaction.transaction();
+                            zakura_chain::transparent::created_output(tx, outpoint.index)
+                                .map(|output| (tx.version(), output))
                         })
                     {
                         trace!(?req, "answered mempool request");

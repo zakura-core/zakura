@@ -52,7 +52,8 @@ const PQ_EFFECTS_PERSONALIZATION: &[u8; 16] = b"ZTxIdPqTrnspHash";
 /// A.1 `auth_bundles_digest`.
 const AUTH_BUNDLES_PERSONALIZATION: &[u8; 16] = b"ZTxAuthBnd__Hash";
 /// A.1.0 `transparent_auth_digest`. It differs from ZIP 244's because it commits to each
-/// legacy input's sighashInfo and to the PQ inputs' authorizing records.
+/// legacy input's sighashInfo and to the PQ inputs' authorizing records. ZIP 244 is
+/// being updated concurrently with this change to specify this personalization.
 const TRANSPARENT_AUTH_PERSONALIZATION: &[u8; 16] = b"ZTxAuthTransH_v7";
 /// A.1.2 `sapling_auth_digest`.
 const SAPLING_AUTH_PERSONALIZATION: &[u8; 16] = b"ZTxAuthSapliH_v7";

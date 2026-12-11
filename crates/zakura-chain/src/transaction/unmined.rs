@@ -231,10 +231,10 @@ pub struct UnminedTx {
     /// The size in bytes of the serialized transaction data
     size: usize,
 
-    /// The conventional fee for this transaction, as defined by [ZIP-317].
+    /// The billable action count used for mempool admission and block production.
     ///
     /// [ZIP-317]: https://zips.z.cash/zip-0317#fee-calculation
-    conventional_fee: Amount<NonNegative>,
+    conventional_actions: u32,
 }
 
 impl fmt::Debug for UnminedTx {
@@ -277,7 +277,7 @@ impl UnminedTx {
     ///
     /// [ZIP-317]: https://zips.z.cash/zip-0317#fee-calculation
     pub fn conventional_fee(&self) -> Amount<NonNegative> {
-        self.conventional_fee
+        zip317::fee_for_actions(self.conventional_actions)
     }
 }
 
@@ -287,14 +287,14 @@ impl UnminedTx {
 impl From<Transaction> for UnminedTx {
     fn from(transaction: Transaction) -> Self {
         let size = transaction.zcash_serialized_size();
-        let conventional_fee = zip317::conventional_fee(&transaction);
+        let conventional_actions = zip317::conventional_actions(&transaction);
 
         // The borrow is actually needed to avoid taking ownership
         #[allow(clippy::needless_borrow)]
         Self {
             id: (&transaction).into(),
             size,
-            conventional_fee,
+            conventional_actions,
             transaction: Arc::new(transaction),
         }
     }
@@ -303,12 +303,12 @@ impl From<Transaction> for UnminedTx {
 impl From<&Transaction> for UnminedTx {
     fn from(transaction: &Transaction) -> Self {
         let size = transaction.zcash_serialized_size();
-        let conventional_fee = zip317::conventional_fee(transaction);
+        let conventional_actions = zip317::conventional_actions(transaction);
 
         Self {
             id: transaction.into(),
             size,
-            conventional_fee,
+            conventional_actions,
             transaction: Arc::new(transaction.clone()),
         }
     }
@@ -317,12 +317,12 @@ impl From<&Transaction> for UnminedTx {
 impl From<Arc<Transaction>> for UnminedTx {
     fn from(transaction: Arc<Transaction>) -> Self {
         let size = transaction.zcash_serialized_size();
-        let conventional_fee = zip317::conventional_fee(&transaction);
+        let conventional_actions = zip317::conventional_actions(&transaction);
 
         Self {
             id: transaction.as_ref().into(),
             size,
-            conventional_fee,
+            conventional_actions,
             transaction,
         }
     }
@@ -331,12 +331,12 @@ impl From<Arc<Transaction>> for UnminedTx {
 impl From<&Arc<Transaction>> for UnminedTx {
     fn from(transaction: &Arc<Transaction>) -> Self {
         let size = transaction.zcash_serialized_size();
-        let conventional_fee = zip317::conventional_fee(transaction);
+        let conventional_actions = zip317::conventional_actions(transaction);
 
         Self {
             id: transaction.as_ref().into(),
             size,
-            conventional_fee,
+            conventional_actions,
             transaction: transaction.clone(),
         }
     }
@@ -438,7 +438,7 @@ impl VerifiedUnminedTx {
         spent_outputs: Arc<Vec<transparent::Output>>,
     ) -> Result<Self, zip317::Error> {
         let fee_weight_ratio = zip317::conventional_fee_weight_ratio(&transaction, miner_fee);
-        let conventional_actions = zip317::conventional_actions(&transaction.transaction);
+        let conventional_actions = transaction.conventional_actions;
         let unpaid_actions = zip317::unpaid_actions(&transaction, miner_fee);
 
         zip317::mempool_checks(unpaid_actions, miner_fee, transaction.size)?;
@@ -471,7 +471,7 @@ impl VerifiedUnminedTx {
     ///
     /// [ZIP-317]: https://zips.z.cash/zip-0317#mempool-size-limiting
     pub fn pays_conventional_fee(&self) -> bool {
-        self.miner_fee >= self.transaction.conventional_fee
+        self.miner_fee >= self.transaction.conventional_fee()
     }
 
     /// The cost in bytes of the transaction, as defined in [ZIP-401].

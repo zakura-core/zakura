@@ -178,14 +178,50 @@ fn pq_only_transaction(inputs: usize, script_len: usize, outputs: usize) -> Tran
 }
 
 #[test]
+fn legacy_inputs_use_160_bytes_per_action_across_versions() {
+    use crate::transparent::{Input, OutPoint, Script};
+
+    // Two 160-byte legacy inputs exactly fill two actions before v7.
+    let input = Input::PrevOut {
+        outpoint: OutPoint {
+            hash: crate::transaction::Hash([1; 32]),
+            index: 0,
+        },
+        sequence: u32::MAX,
+        unlock_script: Script::new(&[0x51; 119]),
+    };
+    let inputs = vec![input; 2];
+    let v5 = Transaction::V5 {
+        network_upgrade: NetworkUpgrade::Nu5,
+        lock_time: LockTime::unlocked(),
+        expiry_height: Height(1),
+        inputs: inputs.clone(),
+        outputs: vec![],
+        sapling_shielded_data: None,
+        orchard_shielded_data: None,
+    };
+    let mut v7 = pq_only_transaction(0, 0, 0);
+    if let Transaction::V7 {
+        inputs: legacy_inputs,
+        ..
+    } = &mut v7
+    {
+        *legacy_inputs = inputs;
+    }
+    assert_eq!(conventional_actions(&v5), 2);
+    // V7 encodes two additional sighash bytes per input, crossing the boundary.
+    assert_eq!(conventional_actions(&v7), 3);
+}
+
+#[test]
 fn zip317_counts_pq_inputs_and_outputs() {
     // Five 42-byte outputs are 210 bytes, which is seven 34-byte standard outputs.
     assert_eq!(conventional_actions(&pq_only_transaction(0, 0, 5)), 7);
-    // A PQ input is 42 bytes plus its script with its length prefix: three with 107-byte
-    // scripts are 450 bytes, three 150-byte standard inputs, and one more script byte
+    // A PQ input is 42 bytes plus its script with its length prefix: three with 117-byte
+    // scripts are 480 bytes, three 160-byte standard inputs, and one more script byte
     // each pushes the total past that.
-    assert_eq!(conventional_actions(&pq_only_transaction(3, 107, 0)), 3);
-    assert_eq!(conventional_actions(&pq_only_transaction(3, 108, 0)), 4);
+    assert_eq!(conventional_actions(&pq_only_transaction(3, 117, 0)), 3);
+    assert_eq!(conventional_actions(&pq_only_transaction(3, 118, 0)), 4);
 }
 
 #[test]
@@ -208,21 +244,22 @@ fn pq_inputs_and_outputs_are_transparent() {
 
 /// Exact ZIP 317 input/output byte sizes and action boundaries for PQ entries across
 /// CompactSize thresholds (252/253, 65,535/65,536), the single-key 7,858-byte spend,
-/// and the 42/43 PQ-output threshold beside one single-key input.
+/// and the 40/41 PQ-output threshold beside one single-key input.
 ///
 /// Properties: N-T15, PP-94, PP-95, PP-96.
 #[test]
 fn zip317_pq_input_and_output_size_vectors() {
     // Each PQ input contributes 36 (outpoint) + 4 (sequence) + 2 (sighashInfo)
-    // + CompactSizeLen(L) + L bytes; P2PKH_STANDARD_INPUT_SIZE = 150.
+    // + CompactSizeLen(L) + L bytes; P2PKH_STANDARD_INPUT_SIZE = 160.
     for (script_len, expected_input_bytes, expected_actions) in [
         (252usize, 295usize, 2u32),
         (253, 298, 2),
-        (7_858, 7_903, 53),
-        (7_905, 7_950, 53), // 53 * 150 exactly
-        (7_906, 7_951, 54), // 53 * 150 + 1 -> 54 actions
-        (65_535, 65_580, 438),
-        (65_536, 65_583, 438),
+        (7_858, 7_903, 50),
+        (15_761, 15_806, 99),
+        (7_955, 8_000, 50), // 50 * 160 exactly
+        (7_956, 8_001, 51), // 50 * 160 + 1 -> 51 actions
+        (65_535, 65_580, 410),
+        (65_536, 65_583, 410),
     ] {
         let cs_len = if script_len < 253 {
             1
@@ -239,18 +276,18 @@ fn zip317_pq_input_and_output_size_vectors() {
         );
     }
 
-    // One 7,858-byte single-key PQ input counts 53 input actions (7,903 bytes).
-    // 42 PQ outputs are 42 * 42 = 1,764 bytes -> ceil(1,764 / 34) = 52 <= 53 -> 53 actions.
-    // 43 PQ outputs are 43 * 42 = 1,806 bytes -> ceil(1,806 / 34) = 54 > 53 -> 54 actions.
-    assert_eq!(conventional_actions(&pq_only_transaction(1, 7_858, 42)), 53);
-    assert_eq!(conventional_actions(&pq_only_transaction(1, 7_858, 43)), 54);
+    // One 7,858-byte single-key PQ input counts 50 input actions (7,903 bytes).
+    // 40 PQ outputs total 1,680 bytes, which take 50 output actions.
+    // 41 PQ outputs total 1,722 bytes, which take 51 output actions.
+    assert_eq!(conventional_actions(&pq_only_transaction(1, 7_858, 40)), 50);
+    assert_eq!(conventional_actions(&pq_only_transaction(1, 7_858, 41)), 51);
 }
 
 proptest::proptest! {
     #![proptest_config(proptest::prelude::ProptestConfig { cases: 64, failure_persistence: None, ..Default::default() })]
 
     /// Differential check: Zakura's ZIP 317 `conventional_actions` matches Common's
-    /// `FeeRule::standard()` action count (`fee_required / marginal_fee`) for mixed
+    /// `FeeRule` action count (`fee_required / marginal_fee`) for mixed
     /// legacy and PQ inputs and outputs.
     ///
     /// Properties: N-T15, PP-94, PP-95, PP-96.
@@ -316,7 +353,7 @@ proptest::proptest! {
 
         let input_sizes: Vec<InputSize> = inputs
             .iter()
-            .map(|i| InputSize::Known(i.zcash_serialized_size()))
+            .map(|i| InputSize::Known(i.zcash_serialized_size() + 2))
             .chain(pq_inputs.iter().map(|i| {
                 InputSize::Known(
                     36 + 4
@@ -347,7 +384,9 @@ proptest::proptest! {
             }),
         };
 
-        let fee_rule = FeeRule::standard();
+        // The published Common dependency supports the updated divisors via its configurable rule.
+        let standard = FeeRule::standard();
+        let fee_rule = FeeRule::non_standard(standard.marginal_fee(), standard.grace_actions(), 160, 34).unwrap();
         let common_fee = fee_rule
             .fee_required(
                 &MainNetwork,

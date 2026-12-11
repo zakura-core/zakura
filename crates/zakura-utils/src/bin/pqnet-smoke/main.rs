@@ -1376,7 +1376,7 @@ mod tests {
         assert!(check_spend_fields(&with_pqvout, outpoint(), &unlock).is_err());
     }
 
-    /// ZIP "Worked example": a single-key spend counts 53 logical actions. The funding
+    /// ZIP "Worked example": a single-key spend counts 50 logical actions. The funding
     /// transaction's 43-byte input and 74 output bytes count ceiling(74 / 34) = 3.
     #[test]
     fn fees_follow_the_final_encoded_sizes() {
@@ -1384,7 +1384,7 @@ mod tests {
         let miner = Address::from_script_hash(NetworkKind::Regtest, OP_TRUE_SCRIPT_HASH);
         let unlock = single_key_unlock(&[0x55; ZIP_SIGNATURE_BYTES], &body);
         let spend = spend_tx(outpoint(), 10_000_000, 0, &unlock, &miner).unwrap();
-        assert_eq!(zip317::conventional_actions(&spend), 53);
+        assert_eq!(zip317::conventional_actions(&spend), 50);
 
         let lock = PqLock {
             parameters: PqParameters::Bonsai,

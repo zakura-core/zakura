@@ -28,7 +28,7 @@ pub const MARGINAL_FEE: u64 = 400;
 const GRACE_ACTIONS: u32 = 2;
 
 /// The standard size of p2pkh inputs for the ZIP-317 fee calculation, in bytes.
-const P2PKH_STANDARD_INPUT_SIZE: usize = 150;
+const P2PKH_STANDARD_INPUT_SIZE: usize = 160;
 
 /// The standard size of p2pkh outputs for the ZIP-317 fee calculation, in bytes.
 const P2PKH_STANDARD_OUTPUT_SIZE: usize = 34;
@@ -133,10 +133,16 @@ const PQ_INPUT_FIXED_SIZE: usize = 36 + 4 + crate::transaction::v7::SIGHASH_INFO
 pub fn conventional_actions(transaction: &Transaction) -> u32 {
     // Post-quantum inputs and outputs count at their encoded sizes: an input as its
     // outpoint, sequence number, `sighashInfo` and script, and an output as its 42 bytes.
+    // V7 encodes a sighash record alongside each legacy input's script.
+    let legacy_sighash_size = if transaction.version() == 7 {
+        crate::transaction::v7::SIGHASH_INFO_V0.len()
+    } else {
+        0
+    };
     let tx_in_total_size: usize = transaction
         .inputs()
         .iter()
-        .map(|input| input.zcash_serialized_size())
+        .map(|input| input.zcash_serialized_size() + legacy_sighash_size)
         .chain(
             transaction
                 .pq_inputs()

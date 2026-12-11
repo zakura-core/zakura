@@ -25,7 +25,7 @@ use zakura_chain::{
             ConfiguredActivationHeights, ConfiguredFundingStreamRecipient,
             ConfiguredFundingStreams, ConfiguredLockboxDisbursement, RegtestParameters,
         },
-        Network, NetworkUpgrade,
+        Network, NetworkKind, NetworkUpgrade,
     },
     serialization::{BytesInDisplayOrder, ZcashSerialize},
     transaction::{
@@ -33,7 +33,7 @@ use zakura_chain::{
         v7::{CoinbaseBundle, ValueDeltas},
         Transaction,
     },
-    transparent::{OutPoint, Output},
+    transparent::{OutPoint, Output, PqLock, PqParameters},
 };
 use zakura_network::P2pStack;
 use zakura_node_services::rpc_client::RpcRequestClient;
@@ -43,7 +43,7 @@ use zakura_rpc::{
         BlockProposalResponse, BlockTemplateResponse, BlockTemplateTimeSource,
         SubmitBlockErrorResponse, SubmitBlockResponse,
     },
-    config::mining::MinerAddressType,
+    config::mining::{default_miner_address, MinerAddressType},
     proposal_block_from_template,
     server::OPENED_RPC_ENDPOINT_MSG,
 };
@@ -196,6 +196,72 @@ pub(crate) async fn v7_coinbase_pays_ironwood_test() -> Result<()> {
         Ok(())
     })
     .await?
+}
+
+/// Mines coinbases for a miner address with Orchard and post-quantum receivers through
+/// block proposals and submissions, which run the node's block rules. The v6 coinbase at
+/// the lockbox disbursement height pays the Orchard receiver through Ironwood, and the v7
+/// coinbase after it pays the post-quantum receiver.
+pub(crate) async fn v7_coinbase_pays_pq_receiver_test() -> Result<()> {
+    let _init_guard = zakura_test::init();
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let net = nu8_regtest(1);
+        let lock = PqLock {
+            parameters: PqParameters::Bonsai,
+            commitment: [0x5a; 32],
+        };
+        let mut config = node_config(&net)?;
+        config.mining.miner_address = Some(orchard_and_pq_address(lock)?.parse()?);
+        let node = Node::start(testdir()?, config).await?;
+
+        let first = node.rpc.mine_proposed_block(&net).await?;
+        let coinbase = &first.transactions[0];
+        assert_eq!(coinbase.version(), 6);
+        assert!(coinbase.ironwood_shielded_data().is_some());
+
+        let second = node.rpc.mine_proposed_block(&net).await?;
+        let coinbase = &second.transactions[0];
+        assert_eq!(coinbase.version(), 7);
+        assert!(coinbase.ironwood_shielded_data().is_none());
+        assert_eq!(
+            coinbase
+                .pq_outputs()
+                .iter()
+                .map(|output| output.lock)
+                .collect::<Vec<_>>(),
+            [lock],
+        );
+
+        node.stop()?;
+        Ok(())
+    })
+    .await?
+}
+
+/// Returns the Revision 2 Regtest address with the default unified miner address's
+/// Orchard receiver and `lock`'s post-quantum receiver.
+fn orchard_and_pq_address(lock: PqLock) -> Result<String> {
+    use zcash_address::unified::{self, Container, Encoding, PqReceiver, PqScheme, Receiver};
+
+    let default = default_miner_address(NetworkKind::Regtest, &MinerAddressType::Unified);
+    let (_, _, default) = unified::Address::decode(default)?;
+    let orchard = default
+        .items()
+        .into_iter()
+        .find(|receiver| matches!(receiver, Receiver::Orchard(_)))
+        .ok_or_else(|| eyre!("the default unified address has an Orchard receiver"))?;
+    let pq = Receiver::PqTransparent(PqReceiver::new(
+        PqScheme::from_byte(lock.parameters.scheme()),
+        lock.commitment,
+    ));
+    Ok(unified::Address::try_from_items(
+        unified::Revision::R2,
+        [orchard, pq]
+            .into_iter()
+            .map(unified::Uitem::Data)
+            .collect(),
+    )?
+    .encode(&zcash_protocol::consensus::NetworkType::Regtest))
 }
 
 /// Shields a mature v7 coinbase output into Ironwood and spends the note back to a

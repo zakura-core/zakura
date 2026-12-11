@@ -255,6 +255,8 @@ zakura-quic = { path = "../zakura-quic", version = "3.0.0" }
 zcash_primitives = { workspace = true, features = ["transparent-inputs", "wallet"] }
 zcash_transparent = { workspace = true, features = ["transparent-inputs"] }
 zcash_protocol = { workspace = true }
+# Encodes the Orchard and post-quantum miner address of the PQ coinbase acceptance test.
+zcash_address = { workspace = true }
 orchard = { workspace = true }
 sapling-crypto = { workspace = true }
 incrementalmerkletree = { workspace = true }

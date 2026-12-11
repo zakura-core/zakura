@@ -3139,6 +3139,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "windows-sys 0.61.2",
+ "zakura-address",
  "zakura-bls12-381",
  "zakura-chain",
  "zakura-consensus",

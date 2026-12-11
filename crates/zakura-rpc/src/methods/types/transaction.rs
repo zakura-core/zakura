@@ -28,7 +28,7 @@ use zakura_chain::{
         self, v7::MAX_COINBASE_DATA_LEN, SerializedTransaction, ShieldedActionCounts, Transaction,
         VerifiedUnminedTx,
     },
-    transparent::Script,
+    transparent::{PqLock, Script},
 };
 use zakura_consensus::{error::TransactionError, funding_stream_address};
 use zakura_script::Sigops;
@@ -163,6 +163,8 @@ enum MinerRewardAddress {
     /// A shielded output, which the coinbase needs a proof for.
     Ironwood(::orchard::Address),
     Transparent(TransparentAddress),
+    /// A post-quantum (PQ) output, which only a v7 coinbase can carry.
+    Pq(PqLock),
 }
 
 impl MinerRewardAddress {
@@ -176,8 +178,18 @@ impl MinerRewardAddress {
             MinerAddress::Unified {
                 orchard,
                 transparent,
+                pq,
                 ..
             } => {
+                // ZIP 316 prefers receivers with higher typecodes, and the PQ typecode is
+                // above Orchard's, the only receiver a PQ one can share an address with.
+                // Only a v7 coinbase, from NU8, can pay it.
+                if let Some(lock) = pq {
+                    if coinbase_version_at(net, height) == TxVersion::V7 {
+                        return Ok(Self::Pq(*lock));
+                    }
+                }
+
                 let fallback = || transparent.map(Self::Transparent);
                 // Orchard receivers are payable through Ironwood after NU6.3.
                 // Earlier templates, and miners whose Ironwood rewards are
@@ -191,11 +203,17 @@ impl MinerRewardAddress {
                 };
 
                 reward_address.ok_or_else(|| {
-                    TransactionError::CoinbaseConstruction(
+                    TransactionError::CoinbaseConstruction(if pq.is_some() {
+                        format!(
+                            "Miner address has no receiver the coinbase at height {} can pay: \
+                             a post-quantum receiver needs a v7 coinbase, from NU8",
+                            height.0
+                        )
+                    } else {
                         "Miner address needs an Ironwood-compatible or transparent receiver; \
                          Sapling coinbase construction is not supported"
-                            .to_string(),
-                    )
+                            .to_string()
+                    })
                 })
             }
             MinerAddress::Sapling(_) => Err(TransactionError::CoinbaseConstruction(
@@ -406,13 +424,18 @@ impl CoinbasePlan {
                     |payload: usize| BUNDLE_ID_BYTES + compact_size_bytes(payload) + payload;
 
                 // The legacy input and output lists, then the PQ input and output lists. A
-                // coinbase has no inputs and no PQ outputs, but the bundle still encodes the
-                // empty lists.
+                // coinbase has no inputs, but the bundle still encodes the empty lists.
+                let pq_output_count = usize::from(matches!(
+                    self.miner_reward_address,
+                    MinerRewardAddress::Pq(_)
+                ));
                 let transparent_effects = compact_size_bytes(0)
                     + compact_size_bytes(transparent_output_count)
                     + transparent_output_bytes
                     + compact_size_bytes(0)
-                    + compact_size_bytes(0);
+                    + compact_size_bytes(pq_output_count)
+                    // A `u32` size always fits in `usize` on supported targets.
+                    + pq_output_count * zakura_chain::transparent::PqOutput::SERIALIZED_SIZE as usize;
                 const SIGNAL_BYTES: usize = 2;
                 const POLL_DIGEST_BYTES: usize = 16;
                 let signal_count = self
@@ -504,7 +527,9 @@ impl CoinbasePlan {
                 ironwood_actions: 1,
                 ..Default::default()
             },
-            MinerRewardAddress::Transparent(_) => ShieldedActionCounts::default(),
+            MinerRewardAddress::Transparent(_) | MinerRewardAddress::Pq(_) => {
+                ShieldedActionCounts::default()
+            }
         };
 
         Ok(CoinbaseResourceUsage {
@@ -638,6 +663,19 @@ impl TransactionTemplate<NegativeOrZero> {
             }
             MinerRewardAddress::Transparent(addr) => {
                 builder.add_transparent_output(&addr, miner_reward)?;
+            }
+            MinerRewardAddress::Pq(lock) => {
+                builder
+                    .add_transparent_pq_output::<String>(
+                        lock.parameters.into(),
+                        &lock.commitment,
+                        miner_reward,
+                    )
+                    .map_err(|error| {
+                        TransactionError::CoinbaseConstruction(format!(
+                            "Failed to add post-quantum output: {error}"
+                        ))
+                    })?;
             }
         }
 

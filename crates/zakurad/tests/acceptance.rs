@@ -4549,7 +4549,7 @@ async fn regtest_pq_core_mempool_and_template() -> Result<()> {
 async fn regtest_pq_coins_survive_finalization_and_restart() -> Result<()> {
     tokio::time::timeout(
         Duration::from_secs(600),
-        common::regtest::pq_coins_survive_finalization_and_restart_test(),
+        common::regtest::pq_coins::pq_coins_survive_finalization_and_restart_test(),
     )
     .await??;
     Ok(())
@@ -4561,7 +4561,7 @@ async fn regtest_pq_coins_survive_finalization_and_restart() -> Result<()> {
 async fn regtest_pq_spend_is_undone_and_mined_again_after_a_reorg() -> Result<()> {
     tokio::time::timeout(
         Duration::from_secs(300),
-        common::regtest::pq_spend_reorg_test(),
+        common::regtest::pq_coins::pq_spend_reorg_test(),
     )
     .await??;
     Ok(())

@@ -39,9 +39,7 @@ use crate::common::{
     launch::{ZakuradTestDirExt, EXTENDED_LAUNCH_DELAY},
 };
 
-mod pq_coins;
-
-pub(crate) use pq_coins::{pq_coins_survive_finalization_and_restart_test, pq_spend_reorg_test};
+pub(crate) mod pq_coins;
 
 /// The early NU5 boundary used to cover pre-NU5 and NU5 block submissions.
 const NU5_ACTIVATION_HEIGHT: u32 = 5;

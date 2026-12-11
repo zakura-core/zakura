@@ -181,19 +181,18 @@ impl MinerRewardAddress {
                 pq_transparent,
                 ..
             } => {
-                // ZIP 316 prefers receivers with higher typecodes, and the PQ typecode is
-                // above Orchard's, the only receiver a PQ one can share an address with.
-                // Only a v7 coinbase, from NU8, can pay it.
-                if let Some(lock) = pq_transparent {
-                    if coinbase_version_at(net, height) == TxVersion::V7 {
-                        return Ok(Self::PqTransparent(*lock));
-                    }
-                }
-
-                let fallback = || transparent.map(Self::Transparent);
+                // Receivers are tried in `DataTypecode::preference_order`: Orchard, then PQ
+                // transparent, then legacy transparent. A PQ transparent receiver is payable
+                // only by a v7 coinbase, from NU8.
+                let fallback = || {
+                    pq_transparent
+                        .filter(|_| coinbase_version_at(net, height) == TxVersion::V7)
+                        .map(Self::PqTransparent)
+                        .or_else(|| transparent.map(Self::Transparent))
+                };
                 // Orchard receivers are payable through Ironwood after NU6.3.
                 // Earlier templates, and miners whose Ironwood rewards are
-                // disabled, use the transparent receiver, if present.
+                // disabled, use the next receiver, if present.
                 let reward_address = if miner_params.ironwood_rewards()
                     && NetworkUpgrade::current(net, height) >= NetworkUpgrade::Nu6_3
                 {

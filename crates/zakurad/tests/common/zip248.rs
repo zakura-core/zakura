@@ -33,7 +33,7 @@ use zakura_chain::{
         v7::{CoinbaseBundle, ValueDeltas},
         Transaction,
     },
-    transparent::{OutPoint, Output, PqLock, PqParameters},
+    transparent::{OutPoint, Output, PqAddress, PqLock, PqParameters},
 };
 use zakura_network::P2pStack;
 use zakura_node_services::rpc_client::RpcRequestClient;
@@ -198,10 +198,10 @@ pub(crate) async fn v7_coinbase_pays_ironwood_test() -> Result<()> {
     .await?
 }
 
-/// Mines coinbases for a miner address with Orchard and post-quantum receivers through
-/// block proposals and submissions, which run the node's block rules. The v6 coinbase at
-/// the lockbox disbursement height pays the Orchard receiver through Ironwood, and the v7
-/// coinbase after it pays the post-quantum receiver.
+/// Mines coinbases through block proposals and submissions, which run the node's block
+/// rules. A miner address with Orchard and post-quantum receivers is paid through Ironwood,
+/// at the v6 lockbox disbursement height and in the v7 coinbase after it. After a restart
+/// with an address that holds only the post-quantum receiver, v7 coinbases pay it.
 pub(crate) async fn v7_coinbase_pays_pq_receiver_test() -> Result<()> {
     let _init_guard = zakura_test::init();
     tokio::time::timeout(TEST_TIMEOUT, async {
@@ -212,25 +212,39 @@ pub(crate) async fn v7_coinbase_pays_pq_receiver_test() -> Result<()> {
         };
         let mut config = node_config(&net)?;
         config.mining.miner_address = Some(orchard_and_pq_address(lock)?.parse()?);
-        let node = Node::start(testdir()?, config).await?;
+        let node = Node::start(testdir()?, config.clone()).await?;
 
-        let first = node.rpc.mine_proposed_block(&net).await?;
-        let coinbase = &first.transactions[0];
-        assert_eq!(coinbase.version(), 6);
-        assert!(coinbase.ironwood_shielded_data().is_some());
+        for version in [6, 7] {
+            let block = node.rpc.mine_proposed_block(&net).await?;
+            let coinbase = &block.transactions[0];
+            assert_eq!(coinbase.version(), version);
+            assert!(coinbase.ironwood_shielded_data().is_some());
+            assert!(coinbase.pq_outputs().is_empty());
+        }
 
-        let second = node.rpc.mine_proposed_block(&net).await?;
-        let coinbase = &second.transactions[0];
-        assert_eq!(coinbase.version(), 7);
-        assert!(coinbase.ironwood_shielded_data().is_none());
-        assert_eq!(
-            coinbase
-                .pq_outputs()
-                .iter()
-                .map(|output| output.lock)
-                .collect::<Vec<_>>(),
-            [lock],
+        config.mining.miner_address = Some(
+            PqAddress::new(NetworkKind::Regtest, lock)
+                .to_string()
+                .parse()?,
         );
+        let node = Node::spawn(node.stop()?.replace_config(&mut config)?).await?;
+
+        // The second block builds on a block whose coinbase pays only a PQ output to the
+        // miner.
+        for _ in 0..2 {
+            let block = node.rpc.mine_proposed_block(&net).await?;
+            let coinbase = &block.transactions[0];
+            assert_eq!(coinbase.version(), 7);
+            assert!(coinbase.ironwood_shielded_data().is_none());
+            assert_eq!(
+                coinbase
+                    .pq_outputs()
+                    .iter()
+                    .map(|output| output.lock)
+                    .collect::<Vec<_>>(),
+                [lock],
+            );
+        }
 
         node.stop()?;
         Ok(())

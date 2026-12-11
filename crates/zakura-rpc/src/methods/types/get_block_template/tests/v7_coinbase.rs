@@ -395,15 +395,18 @@ fn template_coinbase_before_nu8_is_v6() {
 }
 
 /// From NU8, a miner address's post-quantum receiver is paid the whole miner reward as
-/// the coinbase's PQ output, whether the address holds only that receiver or an Orchard
-/// one too, without a proof, and the block rules accept the coinbase.
+/// the coinbase's PQ output, without a proof, when the address holds only that receiver,
+/// or an Orchard one too but the miner's Ironwood rewards are disabled. The block rules
+/// accept the coinbase.
 #[test]
 fn template_coinbase_from_nu8_pays_the_pq_receiver() {
     let _init_guard = zakura_test::init();
     let network = network();
     let fee = 10_000;
+    let mut mixed_without_ironwood = mixed_miner(&network);
+    mixed_without_ironwood.disable_ironwood_rewards();
 
-    for miner in [pq_only_miner(&network), mixed_miner(&network)] {
+    for miner in [pq_only_miner(&network), mixed_without_ironwood] {
         assert!(!coinbase_needs_proof(&network, NU8_HEIGHT, &miner));
         let template = template_for(&network, &miner, NU8_HEIGHT, vec![v7_transfer(fee)])
             .expect("the template builds");
@@ -429,37 +432,51 @@ fn template_coinbase_from_nu8_pays_the_pq_receiver() {
     }
 }
 
-/// Before NU8 an address with Orchard and post-quantum receivers is paid as an
-/// Orchard-only address is, and an address with only a post-quantum receiver fails to
-/// build a template.
+/// An address with Orchard and post-quantum receivers is paid as an Orchard-only address
+/// is, through Ironwood, both before and from NU8, because ZIP 316 prefers Orchard.
 #[test]
-fn template_coinbase_before_nu8_skips_the_pq_receiver() {
+fn mixed_address_prefers_its_orchard_receiver() {
+    let _init_guard = zakura_test::init();
+    let network = network();
+    let mixed = mixed_miner(&network);
+    let orchard_only = orchard_only_miner(&network);
+
+    // Building an Ironwood coinbase takes a proof, so this compares the coinbase plans.
+    for height in [(NU8_HEIGHT - 1).expect("valid height"), NU8_HEIGHT] {
+        assert!(coinbase_needs_proof(&network, height, &mixed));
+        let usage = |miner| {
+            crate::client::TransactionTemplate::coinbase_resource_usage(
+                &network, height, miner, None, None,
+            )
+            .expect("the coinbase's resource usage is known")
+        };
+        let (mixed, orchard_only) = (usage(&mixed), usage(&orchard_only));
+        assert_eq!(mixed.max_serialized_size, orchard_only.max_serialized_size);
+        assert_eq!(mixed.sigops, orchard_only.sigops);
+        assert_eq!(
+            mixed.shielded_action_counts,
+            orchard_only.shielded_action_counts
+        );
+    }
+}
+
+/// Before NU8 no coinbase can pay a post-quantum receiver, so an address with only that
+/// receiver, or an Orchard one too when Ironwood rewards are disabled, fails to build a
+/// template.
+#[test]
+fn template_coinbase_before_nu8_cannot_pay_the_pq_receiver() {
     let _init_guard = zakura_test::init();
     let network = network();
     let height = (NU8_HEIGHT - 1).expect("valid height");
+    let mut mixed_without_ironwood = mixed_miner(&network);
+    mixed_without_ironwood.disable_ironwood_rewards();
 
-    // Building an Ironwood coinbase takes a proof, so this compares the coinbase plans.
-    let mixed = mixed_miner(&network);
-    let orchard_only = orchard_only_miner(&network);
-    assert!(coinbase_needs_proof(&network, height, &mixed));
-    let usage = |miner| {
-        crate::client::TransactionTemplate::coinbase_resource_usage(
-            &network, height, miner, None, None,
-        )
-        .expect("the coinbase's resource usage is known")
-    };
-    let (mixed, orchard_only) = (usage(&mixed), usage(&orchard_only));
-    assert_eq!(mixed.max_serialized_size, orchard_only.max_serialized_size);
-    assert_eq!(mixed.sigops, orchard_only.sigops);
-    assert_eq!(
-        mixed.shielded_action_counts,
-        orchard_only.shielded_action_counts
-    );
-
-    let error = template_for(&network, &pq_only_miner(&network), height, Vec::new())
-        .expect_err("no coinbase before NU8 can pay a PQ receiver");
-    assert!(
-        error.to_string().contains("post-quantum receiver"),
-        "got {error}"
-    );
+    for miner in [pq_only_miner(&network), mixed_without_ironwood] {
+        let error = template_for(&network, &miner, height, Vec::new())
+            .expect_err("no coinbase before NU8 can pay a PQ receiver");
+        assert!(
+            error.to_string().contains("post-quantum receiver"),
+            "got {error}"
+        );
+    }
 }

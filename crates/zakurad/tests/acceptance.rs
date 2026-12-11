@@ -2718,6 +2718,13 @@ async fn regtest_v7_coinbase_pays_pq_receiver() -> Result<()> {
     common::zip248::v7_coinbase_pays_pq_receiver_test().await
 }
 
+/// Shields a post-quantum coinbase reward into Ironwood on a configured Testnet, where
+/// coinbase coins may only be spent into a shielded pool.
+#[tokio::test(flavor = "multi_thread")]
+async fn testnet_pq_coinbase_reward_shields_to_ironwood() -> Result<()> {
+    common::zip248::pq_coinbase_reward_shields_on_testnet_test().await
+}
+
 /// Relays ZIP 248 v7 blocks, by BPv1, and a v7 transaction between two Regtest nodes.
 #[tokio::test(flavor = "multi_thread")]
 async fn regtest_v7_transactions_relay_between_nodes() -> Result<()> {

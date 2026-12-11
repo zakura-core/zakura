@@ -19,6 +19,7 @@ use secp256k1::{Message, PublicKey, SecretKey};
 use zcash_primitives::transaction::{
     builder::{BuildConfig, BuildResult, Builder, BundlePadding},
     fees::zip317::FeeRule,
+    v7::PqTxOut,
     TxVersion,
 };
 use zcash_protocol::{memo::MemoBytes, value::Zatoshis};
@@ -26,6 +27,7 @@ use zcash_transparent::{
     address::{Script as CommonScript, TransparentAddress},
     builder::TransparentSigningSet,
     bundle::{OutPoint as CommonOutPoint, TxOut},
+    pq::{bonsai, output as pq_output, single_key, ParameterSet},
 };
 
 use zakura_chain::{
@@ -34,7 +36,7 @@ use zakura_chain::{
     parameters::{Network, NetworkKind, NetworkUpgrade},
     serialization::ZcashDeserializeInto,
     transaction::{v7::ValueDeltas, HashType, LockTime, SigHasher, Transaction},
-    transparent::{Address, Input, OutPoint, Output, Script},
+    transparent::{Address, Input, OutPoint, Output, PqLock, PqParameters, Script},
 };
 
 /// The ZIP 317 fee of a transaction with at most two transparent inputs and outputs.
@@ -298,6 +300,80 @@ pub(crate) fn shield_to_ironwood(
             commitments,
         },
     ))
+}
+
+/// The post-quantum (PQ) key that the tests mine to and spend from, with the Bonsai
+/// scheme.
+pub(crate) struct PqKey;
+
+impl PqKey {
+    /// The key's signing key, which the builder takes by value.
+    fn signing_key(&self) -> bonsai::SigningKey {
+        bonsai::SigningKey::from_seed(bonsai::KeyMode::Regular, &[0x5b; bonsai::SEED_BYTES])
+    }
+
+    /// The lock of the key's single-key script, which a wallet gives out as its PQ
+    /// receiver.
+    pub fn lock(&self) -> Result<PqLock> {
+        let body = single_key::body(ParameterSet::Bonsai, &self.signing_key().public_key())
+            .map_err(|error| eyre!("{error:?}"))?;
+        let output = pq_output::PqOutput::committing_to(ParameterSet::Bonsai, &body)
+            .map_err(|error| eyre!("{error:?}"))?;
+        Ok(PqLock {
+            parameters: PqParameters::Bonsai,
+            commitment: *output.commitment(),
+        })
+    }
+}
+
+/// Builds a v7 transaction for the block at `height` that spends `key`'s PQ coin
+/// `value` at `outpoint`, and pays its value less the ZIP 317 fee to [`ironwood_address`]
+/// with real proofs if `to_ironwood`, or back to `key`'s PQ lock otherwise.
+pub(crate) fn pq_spend(
+    net: &Network,
+    height: Height,
+    key: &PqKey,
+    outpoint: OutPoint,
+    value: u64,
+    to_ironwood: bool,
+) -> Result<CommonBuilt> {
+    let lock = key.lock()?;
+    let builder = |paid: u64| -> Result<Builder<Network, ()>> {
+        let anchor = to_ironwood.then(orchard::Anchor::empty_tree);
+        let mut builder = builder(net, height, TxVersion::V7, anchor)?;
+        builder
+            .add_transparent_pq_input::<Infallible>(
+                key.signing_key(),
+                CommonOutPoint::new(outpoint.hash.0, outpoint.index),
+                PqTxOut::new(zatoshis(value)?, ParameterSet::Bonsai, lock.commitment),
+            )
+            .map_err(|error| eyre!("{error:?}"))?;
+        if to_ironwood {
+            builder
+                .add_ironwood_output::<Infallible>(
+                    None,
+                    ironwood_address(),
+                    zatoshis(paid)?,
+                    MemoBytes::empty(),
+                )
+                .map_err(|error| eyre!("{error:?}"))?;
+        } else {
+            builder
+                .add_transparent_pq_output::<Infallible>(
+                    ParameterSet::Bonsai,
+                    &lock.commitment,
+                    zatoshis(paid)?,
+                )
+                .map_err(|error| eyre!("{error:?}"))?;
+        }
+        Ok(builder)
+    };
+    let fee = u64::from(
+        builder(0)?
+            .get_fee(&FeeRule::standard())
+            .map_err(|error| eyre!("{error:?}"))?,
+    );
+    build(builder(value - fee)?, &TransparentSigningSet::new(), &[])
 }
 
 /// A note that [`shield_to_ironwood`] created, with the commitments that its block adds to

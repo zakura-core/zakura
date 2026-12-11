@@ -4609,8 +4609,9 @@ where
                     .map_misc_error()
             });
 
-        // List the NU6 lockbox before the FDLDF lockbox, so the order doesn't depend on hashing.
-        lockbox_streams.sort_unstable_by_key(|(receiver, _)| !receiver.is_deferred());
+        // List lockbox streams in canonical ZIP 248 lockbox ID order, so the order doesn't
+        // depend on hashing and scales deterministically to future lockboxes.
+        lockbox_streams.sort_unstable_by_key(|(receiver, _)| receiver.lockbox_id());
 
         // Use the same funding stream order as zcashd
         funding_streams.sort_unstable_by_key(|(receiver, _funding_stream)| {
@@ -4619,7 +4620,10 @@ where
                 .position(|zcashd_receiver| zcashd_receiver == receiver)
         });
 
-        let is_nu6 = NetworkUpgrade::current(&net, height) == NetworkUpgrade::Nu6;
+        // Every upgrade from NU6 onwards uses the NU6-era funding stream metadata, so this is an
+        // ordering comparison: an exact match falls back to pre-NU6 metadata on NU6.1 and later.
+        // `NetworkUpgrade`'s variants are ordered by activation height.
+        let is_post_nu6 = NetworkUpgrade::current(&net, height) >= NetworkUpgrade::Nu6;
 
         // Format the funding streams and lockbox streams
         let [funding_streams, lockbox_streams] =
@@ -4629,7 +4633,10 @@ where
                     .map(|(receiver, value)| {
                         let address = funding_stream_address(height, &net, receiver);
                         types::subsidy::FundingStream::new_internal(
-                            is_nu6, receiver, value, address,
+                            is_post_nu6,
+                            receiver,
+                            value,
+                            address,
                         )
                     })
                     .collect()

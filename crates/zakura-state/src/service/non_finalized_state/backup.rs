@@ -10,7 +10,7 @@ use zakura_node_services::block_memory::BlockHandle;
 
 use hex::ToHex;
 use zakura_chain::{
-    amount::{Amount, DeferredPoolBalanceChange},
+    amount::{Amount, DeferredPoolBalanceChange, NonNegative},
     block::{self, Block, Height},
     parameters::subsidy::{self, SubsidyError},
     serialization::{ZcashDeserialize, ZcashSerialize},
@@ -256,7 +256,12 @@ impl NonFinalizedBlockBackup {
         let fdldf = if block_bytes.is_empty() {
             Amount::zero()
         } else {
-            amount(block_bytes)?
+            let bytes: [u8; size_of::<Amount>()] = block_bytes
+                .try_into()
+                .map_err(|_| io::Error::new(ErrorKind::InvalidData, "trailing bytes"))?;
+            Amount::<NonNegative>::from_bytes(bytes)
+                .and_then(Amount::constrain)
+                .map_err(|err| io::Error::new(ErrorKind::InvalidData, err))?
         };
 
         Ok(Self {
@@ -514,5 +519,32 @@ mod tests {
                 .deferred_pool_balance_change,
             deferred
         );
+    }
+
+    /// Corrupted negative trailing FDLDF changes are rejected at decode time, while
+    /// negative leading deferred pool changes (ZIP 271 disbursements) remain valid.
+    #[test]
+    fn backup_bytes_reject_negative_fdldf_change() {
+        let negative_deferred = DeferredPoolBalanceChange::new(Amount::try_from(-1000).unwrap());
+        let valid_backup = NonFinalizedBlockBackup {
+            block: regtest_genesis_block().into(),
+            deferred_pool_balance_change: negative_deferred
+                .with_fdldf(Amount::try_from(8).unwrap()),
+        };
+        let mut bytes = valid_backup.as_bytes();
+        assert_eq!(
+            NonFinalizedBlockBackup::from_bytes(bytes.clone()).unwrap(),
+            valid_backup
+        );
+
+        let negative_fdldf = Amount::<zakura_chain::amount::NegativeAllowed>::try_from(-1000)
+            .unwrap()
+            .as_bytes();
+        let len = bytes.len();
+        bytes[len - size_of::<Amount>()..].copy_from_slice(&negative_fdldf);
+
+        let error = NonFinalizedBlockBackup::from_bytes(bytes)
+            .expect_err("negative trailing FDLDF change must be rejected");
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
     }
 }

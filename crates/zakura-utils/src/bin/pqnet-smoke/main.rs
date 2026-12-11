@@ -72,6 +72,7 @@ use zakura_node_services::rpc_client::RpcRequestClient;
 use zcash_transparent::pq::{bonsai, output, single_key, ParameterSet};
 
 mod cases;
+mod reserve;
 
 /// HASH160 of the one-byte redeem script `OP_TRUE`, which pqnet's coinbase pays.
 const OP_TRUE_SCRIPT_HASH: [u8; 20] = [
@@ -148,10 +149,15 @@ struct Args {
     #[arg(long, conflicts_with_all = ["seed", "no_spend"])]
     to: Option<String>,
 
-    /// The mature, unspent `OP_TRUE` output that `--to` spends, as `TXID:INDEX`. Without
-    /// it, the tool picks one at random.
+    /// Funding output for --to, as TXID:INDEX. By default use a mature OP_TRUE coin.
+    /// With --reserve-key-file, spend a confirmed ordinary output owned by the key.
     #[arg(long, requires = "to", value_parser = parse_outpoint)]
     outpoint: Option<OutPoint>,
+
+    /// File containing the 32 raw bytes of the dedicated transparent reserve key.
+    /// With --address-only, print its funding address. With --to, sign for --outpoint.
+    #[arg(long, conflicts_with = "case")]
+    reserve_key_file: Option<PathBuf>,
 
     /// With `--to`, the number of coins of `--value` to pay the address, in one
     /// transaction.
@@ -206,6 +212,19 @@ async fn main() -> Result<()> {
         args.count >= 1 && (args.count == 1 || args.to.is_some()),
         "--count must be at least 1, and above 1 only with --to"
     );
+    if let Some(path) = &args.reserve_key_file {
+        ensure!(
+            args.address_only || (args.to.is_some() && args.outpoint.is_some()),
+            "--reserve-key-file needs --address-only or --to with --outpoint"
+        );
+        if args.address_only {
+            println!(
+                "{}",
+                json!({"address": reserve::Signer::read(path)?.address(offline_network).to_string()})
+            );
+            return Ok(());
+        }
+    }
     if args.address_only {
         let key = PqKey::from_seed(args.seed, args.profile.into());
         let (_, lock) = key.single_key_lock()?;
@@ -527,6 +546,13 @@ async fn fund_address(
     network: NetworkKind,
 ) -> Result<()> {
     let payee = Payee::parse(to, network)?;
+    let signer = args
+        .reserve_key_file
+        .as_deref()
+        .map(reserve::Signer::read)
+        .transpose()?;
+    let source = signer.as_ref().map(|key| key.address(network));
+    let miner = source.as_ref().unwrap_or(miner);
     // As in `main`, price the final shape: one input, the payment, and change.
     let placeholder = OutPoint {
         hash: transaction::Hash([0; 32]),
@@ -560,14 +586,14 @@ async fn fund_address(
         .and_then(|needed| needed.checked_add(1))
         .ok_or_else(overflow)?;
     let (outpoint, coin_value) = match args.outpoint {
-        Some(outpoint) => named_op_true_output(rpc, miner, outpoint, needed)
+        Some(outpoint) => named_output(rpc, miner, outpoint, needed, signer.is_some())
             .await
-            .wrap_err_with(|| format!("checking OP_TRUE output {outpoint:?}"))?,
+            .wrap_err_with(|| format!("checking funding output {outpoint:?}"))?,
         None => pick_mature_op_true_output(rpc, miner, needed)
             .await
             .wrap_err("picking a mature OP_TRUE output")?,
     };
-    let funding = funding_tx(
+    let mut funding = funding_tx(
         outpoint,
         coin_value - total - fee,
         args.value,
@@ -576,6 +602,12 @@ async fn fund_address(
         &payee,
         miner,
     )?;
+    if let Some(key) = signer {
+        key.sign(
+            &mut funding,
+            Output::new(amount(coin_value)?, miner.script()),
+        )?;
+    }
     check_fee("funding", &funding, fee, args.fee.is_some())?;
     rpc.send(&funding)
         .await
@@ -600,13 +632,13 @@ async fn fund_address(
     Ok(())
 }
 
-/// Returns `outpoint` and its value if it is a mature, unspent `OP_TRUE` output worth at
-/// least `min_value` that no mempool transaction spends.
-async fn named_op_true_output(
+/// Check ownership, value, and spendability of the selected funding output.
+async fn named_output(
     rpc: &Rpc,
     miner: &Address,
     outpoint: OutPoint,
     min_value: i64,
+    reserve: bool,
 ) -> Result<(OutPoint, i64)> {
     let tip: u32 = serde_json::from_value(rpc.call("getblockcount", json!([])).await?)?;
     let utxos = rpc
@@ -630,10 +662,23 @@ async fn named_op_true_output(
         value >= min_value,
         "the output is worth {value} zats, expected at least {min_value}"
     );
-    ensure!(
-        height.saturating_add(MIN_TRANSPARENT_COINBASE_MATURITY) <= tip,
-        "the output at height {height} is not mature at tip {tip}"
-    );
+    if reserve {
+        let coin = rpc
+            .call(
+                "gettxout",
+                json!([outpoint.hash.to_string(), outpoint.index, true]),
+            )
+            .await?;
+        ensure!(
+            coin["coinbase"] == false && field::<u32>(&coin, "confirmations")? > 0,
+            "the reserve must be a confirmed ordinary output"
+        );
+    } else {
+        ensure!(
+            height.saturating_add(MIN_TRANSPARENT_COINBASE_MATURITY) <= tip,
+            "the output at height {height} is not mature at tip {tip}"
+        );
+    }
     ensure!(
         !rpc.mempool_spent_outpoints().await?.contains(&outpoint),
         "a mempool transaction already spends the output"

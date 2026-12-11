@@ -2712,6 +2712,12 @@ async fn regtest_v7_coinbase_pays_ironwood() -> Result<()> {
     common::zip248::v7_coinbase_pays_ironwood_test().await
 }
 
+/// Mines ZIP 248 v7 coinbases that pay a miner address's post-quantum receiver.
+#[tokio::test(flavor = "multi_thread")]
+async fn regtest_v7_coinbase_pays_pq_receiver() -> Result<()> {
+    common::zip248::v7_coinbase_pays_pq_receiver_test().await
+}
+
 /// Relays ZIP 248 v7 blocks, by BPv1, and a v7 transaction between two Regtest nodes.
 #[tokio::test(flavor = "multi_thread")]
 async fn regtest_v7_transactions_relay_between_nodes() -> Result<()> {

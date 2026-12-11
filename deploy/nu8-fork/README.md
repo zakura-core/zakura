@@ -54,7 +54,7 @@ cargo build --release --locked -p zakura-utils --bin pqnet-smoke --features pqne
 install target/release/pqnet-smoke /opt/nu8-fork/bin/
 # in a ztreamer checkout at v0.4.1-nu8 or later. Older ztreamer can't read the
 # seven value pools that a node built from main reports.
-cargo build --release --locked -p ztreamerd --features bonsai-regtest
+cargo build --release --locked -p ztreamerd
 install target/release/ztreamerd /opt/nu8-fork/bin/
 ```
 
@@ -147,10 +147,41 @@ remote keeps one generation. Each node tags its coinbase with its own name, so n
 two search the same work.
 
 The first blocks come at the 450-second minimum-difficulty gap until difficulty
-settles (see [Block pace](#block-pace)), so the faucet has nothing to pay until
-the first coinbase matures, 100 blocks in.
+settles (see [Block pace](#block-pace)), so coinbase funds arrive 100 blocks after mining begins. To pay earlier,
+prepare a [first-block faucet reserve](#first-block-faucet-reserve).
 
 ## Tests
 
 `python3 -m unittest discover -s deploy/nu8-fork -p 'test_*.py'` checks the
 rendered configs and units. The host commands are checked on the host.
+
+### First-block faucet reserve
+
+For a proof-of-work reset, prepare several ordinary transparent outputs on public
+Testnet with a dedicated faucet key, one output per expected payout during warm-up.
+Keep the 32-byte raw secp256k1 key in a mode-0600 file supplied by the secret
+manager on the primary. Display its public address with
+`pqnet-smoke --testnet --address-only --reserve-key-file PATH`. Send the outputs
+in one transaction after the previous fork point. Allow at least the configured
+payout plus 1,000,000 zats per output. Return change to a separate operator address
+when preparing that transaction.
+
+Add the following section to the primary's fork configuration:
+
+```toml
+[faucet_reserve]
+generation = 4   # the upcoming generation
+funding_txid = "<confirmed public Testnet funding transaction ID>"
+key_file = "/run/secrets/nu8-faucet-key"
+```
+
+Prepare a second, public Testnet wallet transaction sweeping those outputs back
+to the operator. Hold it until the new snapshot is frozen and the fork has
+opened the expected seed hash, then broadcast it **on public Testnet**. The
+public sweep must confirm before the first faucet payment. Preparing it ahead
+of time lets that confirmation overlap the wait for NU8. The reset records the
+confirmed reserve outpoints. Each payout spends one on the fork and returns
+change to the dedicated key. Only the recorded outputs are selected during
+warm-up. The public sweep prevents the same payout spending the reserve on
+Testnet or on future forks of its state. Normal coinbase selection resumes
+after maturity. A generation without a matching reserve uses the ordinary faucet.

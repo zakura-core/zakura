@@ -298,10 +298,14 @@ fn announcing_a_gateway_requires_a_key_that_survives_restarts() {
 }
 
 /// `--reject-shielded-pool` adds to the configured pools without repeating one. With
-/// Ironwood listed, startup needs a miner address with a transparent receiver.
+/// Ironwood listed, startup needs a miner address with a transparent or post-quantum
+/// receiver.
 #[test]
 fn reject_shielded_pool_flag_and_ironwood_miner_address() {
-    use zakura_chain::parameters::NetworkKind;
+    use zakura_chain::{
+        parameters::NetworkKind,
+        transparent::{PqAddress, PqLock, PqParameters},
+    };
     use zakura_mempool::ShieldedPool::{Ironwood, Sapling};
     use zakura_rpc::config::mining::{default_miner_address, MinerAddressType};
 
@@ -319,22 +323,29 @@ fn reject_shielded_pool_flag_and_ironwood_miner_address() {
         vec![Sapling, Ironwood]
     );
 
-    for (address_type, starts) in [
-        (MinerAddressType::Unified, true),
-        (MinerAddressType::Transparent, true),
-        (MinerAddressType::Sapling, false),
+    let default =
+        |address_type| default_miner_address(NetworkKind::Mainnet, &address_type).to_string();
+    let pq_only = PqAddress::new(
+        NetworkKind::Mainnet,
+        PqLock {
+            parameters: PqParameters::Bonsai,
+            commitment: [0x5a; 32],
+        },
+    )
+    .to_string();
+    for (address, starts) in [
+        (default(MinerAddressType::Unified), true),
+        (default(MinerAddressType::Transparent), true),
+        (default(MinerAddressType::Sapling), false),
+        (pq_only, true),
     ] {
         let mut config = config.clone();
-        config.mining.miner_address = Some(
-            default_miner_address(NetworkKind::Mainnet, &address_type)
-                .parse()
-                .expect("hard-coded miner addresses parse"),
-        );
+        config.mining.miner_address =
+            Some(address.parse().expect("the test miner addresses parse"));
         assert_eq!(
             plain_start().override_config(config).is_ok(),
             starts,
-            "{}",
-            default_miner_address(NetworkKind::Mainnet, &address_type),
+            "{address}",
         );
     }
 }

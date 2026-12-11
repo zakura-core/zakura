@@ -55,3 +55,18 @@ fn vectors_round_trip_and_match_known_digests() {
         assert_eq!(digests, expected, "{}", vector.bundles);
     }
 }
+
+#[test]
+fn block_auth_root_commits_to_a_v7_transparent_spend() {
+    // A coinbase without authorizing data followed by a transaction with transparent inputs.
+    let transactions = [&TEST_VECTORS[4], &TEST_VECTORS[0]].map(|vector| {
+        std::sync::Arc::new(vector_transaction(
+            &hex::decode(vector.tx).expect("vectors are hex"),
+        ))
+    });
+    let root: crate::block::merkle::AuthDataRoot = transactions.into_iter().collect();
+    assert_eq!(
+        hex32(root.into()),
+        "50a9d34c132e7d84861fb8ee5b52823979be6f3a4dcd942b6a6d9ce1c645fac6"
+    );
+}

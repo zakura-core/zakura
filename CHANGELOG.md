@@ -11,6 +11,8 @@ independently.
 
 ## [Unreleased]
 
+## [1.9.4-rc0] - 2026-12-11
+
 ## [1.9.3] - 2026-12-10
 
 ### Changed

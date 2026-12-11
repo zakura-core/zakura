@@ -30,37 +30,29 @@ independently.
 
 ### Added
 
-- Added the NU7.1 network upgrade ahead of the NU7.1 coinholder poll. It has
-  no Mainnet or Testnet activation height and keeps the NU7 rules for now.
-  Configured Testnets and Regtest accept an `NU7.1` activation height
-  ([#2774](https://github.com/zakura-core/zakura/pull/2774)).
-- Added ZIP 248 v7 transaction validation from NU7.1, including v7 coinbase
-  transactions that state their block's height, subsidy, and lockbox deposit.
-  NU7.1 has no Mainnet or Testnet activation height and release builds still
-  reject NU7.1 blocks, so this only applies to test builds on Regtest or
-  configured Testnets that set an NU7.1 height
+- Added the NU8 network upgrade, with consensus branch ID `0x42e13092`.
+  Configured Testnets and Regtest accept an `NU8` activation height
+  ([#2774](https://github.com/zakura-core/zakura/pull/2774), [#2912](https://github.com/zakura-core/zakura/pull/2912)).
+- Added ZIP 248 v7 transaction validation from NU8, including v7 coinbase
+  transactions that state their block's height, subsidy, and lockbox deposits
   ([#2813](https://github.com/zakura-core/zakura/pull/2813)).
-- Added v7 coinbase transactions to `getblocktemplate` from NU7.1, falling
+- Added v7 coinbase transactions to `getblocktemplate` from NU8, falling
   back to the earlier coinbase format at a ZIP 271 lockbox disbursement
-  height. Like NU7.1 validation, this only applies to test builds on Regtest
-  or configured Testnets that set an NU7.1 height
-  ([#2814](https://github.com/zakura-core/zakura/pull/2814)).
+  height ([#2814](https://github.com/zakura-core/zakura/pull/2814)).
 - Added the `valuePoolDeltas` and `coinbase` fields to verbose
-  `getrawtransaction` and `getblock` transaction output for v7 transactions,
-  which only those test networks contain. A v7 coinbase transaction has no
-  coinbase input, so its verbose `vin` is empty, and pool and explorer
-  software that detects a coinbase by `vin[0].coinbase` misclassifies it.
-  Detect a v7 coinbase by its `coinbase` object instead, which states the
-  block height in `blockHeight`, the issuance in `blockSubsidy` and
-  `lockboxValue`, and the miner's data in `coinbaseData` and, when the miner
-  answers a poll, `minerPoll`, which is omitted otherwise
-  ([#2814](https://github.com/zakura-core/zakura/pull/2814)).
+  `getrawtransaction` and `getblock` transaction output for v7 transactions.
+  The `coinbase` object states the block height in `blockHeight`, the
+  issuance in `blockSubsidy` and `lockboxDeposits`, and the miner's data in
+  `coinbaseData` and, when the miner answers a poll, `minerPoll`, which is
+  omitted otherwise. `lockboxDeposits` lists `{lockboxId, value, valueZat}`
+  entries in ascending order of `lockboxId`, with no entry for a lockbox that
+  gets no deposit in the block ([#2814](https://github.com/zakura-core/zakura/pull/2814), [#2910](https://github.com/zakura-core/zakura/pull/2910)).
 - From NU8, ZCG's 8% funding stream ends and the same share goes to the new
   Future Dev and Legal Defense Fund Lockbox until the stream's scheduled end,
   as ZIP 1018 specifies. v7 coinbases state it as a deposit into lockbox 1
   (`FDLDF_POOL`), and `getblocksubsidy` lists it as a lockbox stream.
-  Mainnet has no NU8 height yet, and Testnet's NU8 height comes after the
-  stream ends, so neither network changes. Configured Testnets must use explicit
+  Testnet's NU8 height comes after the stream ends, so Testnet's funding
+  doesn't change. Configured Testnets must use explicit
   height ranges if the redirect would restart another recipient’s address list
   or overwrite a configured FDLDF share
   ([#2835](https://github.com/zakura-core/zakura/pull/2835)).
@@ -84,29 +76,24 @@ independently.
   its congestion window. Unset keeps today's static send window
   ([#2859](https://github.com/zakura-core/zakura/pull/2859)).
 - Added the `[mempool] reject_shielded_pools` setting and the `zakurad start --reject-shielded-pool` flag. They take `sapling`, `orchard` or `ironwood`, and the node then doesn't accept, relay or mine transactions with a bundle in a listed pool. It still accepts blocks that contain them. With `ironwood` listed, coinbases the node builds pay the miner address's transparent receiver ([#2876](https://github.com/zakura-core/zakura/pull/2876)).
-- The node decodes v7 transparent bundles with post-quantum inputs and outputs and computes their transaction and signing digests. The verifier rejects transactions with these entries pending activation support ([#2914](https://github.com/zakura-core/zakura/pull/2914)).
+- The node decodes v7 transparent bundles with post-quantum inputs and outputs and computes their transaction and signing digests ([#2914](https://github.com/zakura-core/zakura/pull/2914)).
 - `z_listunifiedreceivers` and `z_validateaddress` accept Revision 2 unified addresses. `z_listunifiedreceivers` refuses a Revision 2 address that carries an expiry height or expiry time ([#2914](https://github.com/zakura-core/zakura/pull/2914)).
 - The state database indexes Bonsai balances, unspent outputs and transaction IDs by PQ lock ([#2915](https://github.com/zakura-core/zakura/pull/2915)).
 - Wallets can query balances, transaction IDs and unspent outputs by Revision 2 PQ address alongside legacy transparent addresses ([#2916](https://github.com/zakura-core/zakura/pull/2916)).
 - Operators can use `pqnet-smoke` to fund and spend a Bonsai coin and check balances, unspent outputs and transaction history on Regtest. It authenticates with `--rpc-cookie` or `--rpc-user`/`--rpc-password`, and pays each transaction's ZIP 317 conventional fee unless `--fee` overrides it ([#2917](https://github.com/zakura-core/zakura/pull/2917)).
 - The state stores post-quantum coins alongside legacy transparent UTXOs in database format 33. ([#2918](https://github.com/zakura-core/zakura/pull/2918)).
-- Regtest operators can enable post-quantum transparent block validation at a configured height. ([#2919](https://github.com/zakura-core/zakura/pull/2919)).
-- Both mempools relay activated post-quantum spends on Regtest, including standard threshold spends with up to 15 signature checks. ([#2920](https://github.com/zakura-core/zakura/pull/2920)).
-- Private pqnet release builds can select the draft NU8 branch ID with the `nu8-private` feature. CI checks that a normal release build leaves the feature off. An operator who deliberately builds with it must never run that build on Mainnet or public Testnet: it advertises the NU8 protocol version (170_210) on every network and parses draft-branch-ID v7 transactions. ([#2922](https://github.com/zakura-core/zakura/pull/2922)).
+- Both mempools relay post-quantum spends from NU8, including standard threshold spends ([#2920](https://github.com/zakura-core/zakura/pull/2920)).
 - Added the ZIP 219 consensus rules from NU8. Blocks and the mempool reject
   any transaction whose Sapling value balance is negative, which would add
   value to the Sapling pool, and any coinbase transaction with Sapling
   outputs, even zero-valued ones. Sapling-to-Sapling transfers and
-  withdrawals from Sapling stay valid. Release builds still reject NU8
-  blocks, so this only affects test builds on networks that set an NU8
-  height ([#2924](https://github.com/zakura-core/zakura/pull/2924)).
+  withdrawals from Sapling stay valid
+  ([#2924](https://github.com/zakura-core/zakura/pull/2924)).
 - Added ZIP 233 from NU8. A v7 transaction can remove value from circulation
   with a nonpositive NSM value pool delta, and a positive one is rejected. A
   coinbase transaction's removal counts toward its total output value, and
   removed value comes off the issued supply and is added to the ZIP 234 NSM
-  value balance. Release builds apply these rules on public Testnet from NU8 at
-  height 4,726,000. Mainnet has no NU8 height yet
-  ([#2928](https://github.com/zakura-core/zakura/pull/2928)).
+  value balance ([#2928](https://github.com/zakura-core/zakura/pull/2928)).
 - `pqnet-smoke --to ADDRESS` funds a Regtest PQ or transparent address from an anyone-can-spend coinbase output and sends the transaction without mining it. `--outpoint TXID:INDEX` selects the output, so concurrent wallet test runs can each claim their own coin ([#2932](https://github.com/zakura-core/zakura/pull/2932)).
 - `pqnet-smoke --case NAME` builds the transactions for one PQ transparent chain property, such as a corrupted signature, a multisig with an empty slot or an input script at the standardness limit, and prints them without sending them. `--case list` names every case, and `--to` takes `--count N` to pay an address several coins at once ([#2936](https://github.com/zakura-core/zakura/pull/2936)).
 - A configured Testnet with its own `network_magic` can set
@@ -223,50 +210,32 @@ independently.
 - A node with an empty state now commits the bundled genesis block at startup on
   Mainnet and Testnet, as it already did on Regtest, instead of downloading genesis
   from a peer ([#2861](https://github.com/zakura-core/zakura/pull/2861)).
-- Replaced `lockboxValue` and `lockboxValueZat` in the verbose v7 `coinbase`
-  object with `lockboxDeposits`, a list of `{lockboxId, value, valueZat}`
-  entries in ascending order of `lockboxId`, following the latest ZIP 248
-  revision. A lockbox with no deposit in the block has no entry. Like the rest
-  of NU8, this only applies to test builds on Regtest or configured Testnets
-  that set an NU8 height
-  ([#2910](https://github.com/zakura-core/zakura/pull/2910)).
-- Renamed the NU7.1 network upgrade to NU8, following the NU8 deployment ZIP
-  draft, and changed its consensus branch ID from the `0xfffffffe`
-  placeholder to `0x42e13092`. Configured Testnets and Regtest now take an
-  `NU8` activation height instead of `NU7.1`. Release builds still reject
-  NU8 blocks, so this only affects test builds on networks that set an NU8
-  height ([#2912](https://github.com/zakura-core/zakura/pull/2912)).
+- From NU8, a coinbase transaction's verbose `vin` is empty, because a v7
+  coinbase has no coinbase input. Mining pool and explorer software that
+  detects a coinbase by `vin[0].coinbase` misclassifies it. Detect a v7
+  coinbase by its `coinbase` object instead ([#2814](https://github.com/zakura-core/zakura/pull/2814)).
 - The v7 transparent bundle encodes a PQ input count and a PQ output count. A legacy-only bundle gains two zero bytes. Every v7 transaction with a transparent bundle gets a new transaction ID. The transparent authorization digest also changes when the transaction spends a legacy or PQ transparent input. ([#2914](https://github.com/zakura-core/zakura/pull/2914)).
 - `mining.miner_address` refuses a unified address that carries an expiry or that has no receiver the node can pay ([#2914](https://github.com/zakura-core/zakura/pull/2914)).
 - The state database format moves to version 34. Mainnet and Testnet reuse their format 33 databases. A Regtest node doesn't reuse a format 33 database, because format 33 lacks post-quantum index rows: it logs a warning naming the old directory, leaves that directory in place and restarts its chain at genesis ([#2915](https://github.com/zakura-core/zakura/pull/2915)).
 - `zakura_rpc::methods::Utxo::address()` now returns `&UtxoAddress` instead of `&transparent::Address`, and `Utxo::into_parts()` returns a `UtxoAddress` in place of the `transparent::Address`. `UtxoAddress` is either a transparent address or a PQ address. The JSON of legacy coins is unchanged ([#2916](https://github.com/zakura-core/zakura/pull/2916)).
 - Post-quantum input scripts are now capped at 174,080 bytes (170 KiB), down
-  from 512 KiB, matching the draft PQ transparent ZIP. PQ spends are active
-  only on Regtest, so this doesn't affect Mainnet or Testnet
+  from 512 KiB, matching the PQ transparent ZIP
   ([#2930](https://github.com/zakura-core/zakura/pull/2930)).
 - Post-quantum transparent inputs and outputs activate at each network's NU8
-  activation height. They previously activated only on Regtest, at a separate
-  height that the network identity did not include
-  ([#2933](https://github.com/zakura-core/zakura/pull/2933)).
+  activation height ([#2933](https://github.com/zakura-core/zakura/pull/2933)).
 - Every v7 signature digest now commits to the post-quantum coins that the
-  transaction's PQ inputs spend (S.4b, from Common #829), so legacy transparent
-  and shielded signers can no longer be shown inconsistent descriptions of
-  those coins. This changes every v7 signature digest; v7 is not active on
-  Mainnet or Testnet
+  transaction's PQ inputs spend, so legacy transparent and shielded signers
+  can no longer be shown inconsistent descriptions of those coins. This
+  changes every v7 signature digest
   ([#2935](https://github.com/zakura-core/zakura/pull/2935)).
 - `zakura-chain`: `SigHasher::new` and `Transaction::sighasher` take the PQ
   coins that the PQ inputs spend
   ([#2935](https://github.com/zakura-core/zakura/pull/2935)).
 - A transaction the mempool refuses as non-standard now names the reason, so `sendrawtransaction` reports, for example, `transaction is non-standard: transaction is dust` rather than only `transaction is non-standard` ([#2936](https://github.com/zakura-core/zakura/pull/2936)).
 - The mempool now accepts transparent post-quantum multisig spends with up to 20 signature checks per input, up from 15. The legacy P2SH limit stays at 15 ([#2942](https://github.com/zakura-core/zakura/pull/2942)).
-- Regtest nodes now verify PQ transparent spends with Bonsai BLAKE2 0.4.0-rc.1.
-  Signatures from SHA-2 and Bonsai 0.3.0 no longer verify. Use a matching wallet and generate
-  new PQ transparent receivers before funding them
-  ([#2943](https://github.com/zakura-core/zakura/pull/2943)).
 - NU8 v7 transactions now use the final ZIP 248 version group ID `0x8787A320` in place of the placeholder `0xFFFFFFF7`. The ID is part of every v7 txid and signature digest, so nodes reject v7 transactions and blocks built with the placeholder. Networks that already mined v7 blocks with the placeholder must be reset to before NU8 ([#2949](https://github.com/zakura-core/zakura/pull/2949)).
 - The mempool accepts PQ transparent input scripts up to 163 KiB (166,912 bytes). The consensus limit remains 170 KiB ([#2955](https://github.com/zakura-core/zakura/pull/2955)).
 - Scheduled NU8 on Testnet at block height 4,726,000. Testnet nodes must upgrade before that height: an older node keeps NU7 rules there and leaves the network ([#2956](https://github.com/zakura-core/zakura/pull/2956)).
-- Every build now validates NU8 blocks, so the NU8 rules in this release apply to release builds too, not only to test builds ([#2956](https://github.com/zakura-core/zakura/pull/2956)).
 - `zakurad` advertises network protocol version 170200, ZIP 204's NU8 Testnet version, on every network. From 4,726,000, Testnet nodes disconnect peers that advertise a lower version, such as older Zakura releases and Zebra 7 nodes, which advertise 170190 ([#2956](https://github.com/zakura-core/zakura/pull/2956)).
 - A configured Testnet with no `activation_heights`, or with `inherit_activation_heights = true` and no `NU8` entry, also activates NU8 at 4,726,000. To keep a configured Testnet off NU8, list every activation height without `inherit_activation_heights`, or set its own `NU8` height ([#2956](https://github.com/zakura-core/zakura/pull/2956)).
 - The mempool now accepts transactions up to 320,000 bytes by default. A wallet can combine two fully signed 20-of-20 Bonsai inputs in one transaction. [#2958](https://github.com/zakura-core/zakura/pull/2958)
@@ -293,7 +262,6 @@ independently.
   block before NU8 fails with the v7 transparent bundle's `V7BundleNotActive`
   error, or earlier with `WrongConsensusBranchId`
   ([#2933](https://github.com/zakura-core/zakura/pull/2933)).
-- Removed the `nu8-private` build feature and the `zakurad start` check that refused to run it on Mainnet or public Testnet. Every build now carries the NU8 branch ID, so builds that passed `--features nu8-private` must drop the flag ([#2956](https://github.com/zakura-core/zakura/pull/2956)).
 
 ### Fixed
 
@@ -384,7 +352,6 @@ independently.
 - A peer with two header sync subscriptions can no longer make every page re-walk retained header ancestry without spending its walk meter. State now keeps a path continuation for each subscription a session may hold ([#2838](https://github.com/zakura-core/zakura/pull/2838)).
 - A v2 header sync peer can no longer make this node re-walk retained header ancestry for free. Peers taking turns could evict each other's cached header paths, and a follower whose next header lacked a record could retry its empty page with each `Grant`, so each page or retry walked again. A page whose leases walked more retained headers than it carries now spends the connection's walk meter, and every page job waits while the meter owes a token ([#2839](https://github.com/zakura-core/zakura/pull/2839)).
 - The mempool rejects a post-quantum (PQ) input script that a block would reject, such as an empty script or one that doesn't match its coin, with the PQ script error instead of as non-standard, so the peer that relayed its v7 transaction is banned as for any other invalid script ([#2939](https://github.com/zakura-core/zakura/pull/2939)).
-- `zakurad start` refuses to run a build with the `nu8-private` feature on Mainnet, on the default Testnet, or on a configured Testnet that keeps public Testnet's network magic ([#2939](https://github.com/zakura-core/zakura/pull/2939)).
 
 ## [1.9.1] - 2026-12-07
 

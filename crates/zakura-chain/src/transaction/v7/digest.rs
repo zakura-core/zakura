@@ -17,8 +17,7 @@ use crate::{
     transaction::serialize::header_field,
     transaction::zip244::{
         self, finalize_node_hash, hasher, BundleCommitmentFormat, HashWriter, Zip244Version,
-        ZCASH_AUTH_PERSONALIZATION_PREFIX, ZCASH_TRANSPARENT_SCRIPTS_HASH_PERSONALIZATION,
-        ZCASH_TX_PERSONALIZATION_PREFIX,
+        ZCASH_AUTH_PERSONALIZATION_PREFIX, ZCASH_TX_PERSONALIZATION_PREFIX,
     },
 };
 
@@ -52,6 +51,9 @@ const IRONWOOD_EFFECTS_PERSONALIZATION: &[u8; 16] = b"ZTxIdIronwd_Hash";
 const PQ_EFFECTS_PERSONALIZATION: &[u8; 16] = b"ZTxIdPqTrnspHash";
 /// A.1 `auth_bundles_digest`.
 const AUTH_BUNDLES_PERSONALIZATION: &[u8; 16] = b"ZTxAuthBnd__Hash";
+/// A.1.0 `transparent_auth_digest`. It differs from ZIP 244's because it commits to each
+/// legacy input's sighashInfo and to the PQ inputs' authorizing records.
+const TRANSPARENT_AUTH_PERSONALIZATION: &[u8; 16] = b"ZTxAuthTransH_v7";
 /// A.1.2 `sapling_auth_digest`.
 const SAPLING_AUTH_PERSONALIZATION: &[u8; 16] = b"ZTxAuthSapliH_v7";
 /// A.1.3 `orchard_auth_digest`.
@@ -172,7 +174,7 @@ impl V7Ref<'_> {
             // includes, even when there are none.
             digests.push((
                 BundleKind::Transparent,
-                hash_encoding(ZCASH_TRANSPARENT_SCRIPTS_HASH_PERSONALIZATION, |w| {
+                hash_encoding(TRANSPARENT_AUTH_PERSONALIZATION, |w| {
                     self.write_transparent_auth(w)?;
                     w.write_all(&self.pq_auth_digest())
                 }),

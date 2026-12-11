@@ -127,7 +127,7 @@ fn expected_transparent_digests(pq_effects: &[u8], pq_auth: &[u8]) -> ([u8; 32],
         ],
     );
     let auth = blake(
-        b"ZTxAuthTransHash",
+        b"ZTxAuthTransH_v7",
         &[&transparent_auth(), &blake(b"ZTxAuthPqTrnHash", &[pq_auth])],
     );
     (effects, auth)

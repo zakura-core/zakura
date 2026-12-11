@@ -38,9 +38,12 @@ and the run summary lists them for review.
 The support window is computed, not written by the model. The height is
 `zakurad`'s own end-of-support height: `ESTIMATED_RELEASE_HEIGHT` plus
 `EOS_PANIC_AFTER` days of target spacing, capped at `MAINNET_EOS_HEIGHT`. The
-date assumes the chain is at `ESTIMATED_RELEASE_HEIGHT` when the release is
-published. A tested parser reads these from the Rust sources at the tag, so a
-change to them fails CI on that pull request rather than at release time.
+generator reads these constants from the Rust sources at the tag. It uses the
+latest block height and header timestamp from the public ZecBlock Mainnet API,
+then applies the tag's target block spacing through the first unsupported
+block. The date is an estimate in UTC. If the block lookup fails, returns
+stale data, or shows Mainnet has already passed the support height, the notes
+give the last supported height without a projected date.
 
 ## When it runs
 

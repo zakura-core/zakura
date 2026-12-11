@@ -28,7 +28,7 @@ pub const MARGINAL_FEE: u64 = 400;
 const GRACE_ACTIONS: u32 = 2;
 
 /// The standard size of p2pkh inputs for the ZIP-317 fee calculation, in bytes.
-const P2PKH_STANDARD_INPUT_SIZE: usize = 150;
+const P2PKH_STANDARD_INPUT_SIZE: usize = 160;
 
 /// The standard size of p2pkh outputs for the ZIP-317 fee calculation, in bytes.
 const P2PKH_STANDARD_OUTPUT_SIZE: usize = 34;
@@ -62,12 +62,14 @@ pub const MEMPOOL_TX_FEE_REQUIREMENT_CAP: usize = 800;
 ///
 /// [ZIP-317]: https://zips.z.cash/zip-0317#fee-calculation
 pub fn conventional_fee(transaction: &Transaction) -> Amount<NonNegative> {
-    // The action count follows ZIP-317; Zakura's marginal fee is lower.
+    fee_for_actions(conventional_actions(transaction))
+}
 
+pub(super) fn fee_for_actions(actions: u32) -> Amount<NonNegative> {
     let marginal_fee: Amount<NonNegative> = MARGINAL_FEE.try_into().expect("fits in amount");
 
     // marginal_fee * max(logical_actions, GRACE_ACTIONS)
-    let conventional_fee = marginal_fee * conventional_actions(transaction).into();
+    let conventional_fee = marginal_fee * actions.into();
 
     conventional_fee.expect("conventional fee is positive and limited by serialized size limit")
 }
@@ -77,7 +79,7 @@ pub fn conventional_fee(transaction: &Transaction) -> Amount<NonNegative> {
 /// [ZIP-317]: https://zips.z.cash/zip-0317#block-production
 pub fn unpaid_actions(transaction: &UnminedTx, miner_fee: Amount<NonNegative>) -> u32 {
     // max(logical_actions, GRACE_ACTIONS)
-    let conventional_actions = conventional_actions(&transaction.transaction);
+    let conventional_actions = transaction.conventional_actions;
 
     // floor(tx.fee / marginal_fee)
     let marginal_fee_weight_ratio = miner_fee / MARGINAL_FEE;
@@ -116,7 +118,7 @@ pub fn conventional_fee_weight_ratio(
 
     let miner_fee = max(miner_fee.into(), MIN_BLOCK_PRODUCTION_SUBSTITUTE_FEE) as f32;
 
-    let conventional_fee = i64::from(transaction.conventional_fee) as f32;
+    let conventional_fee = i64::from(transaction.conventional_fee()) as f32;
 
     miner_fee / conventional_fee
 }
@@ -133,10 +135,16 @@ const PQ_INPUT_FIXED_SIZE: usize = 36 + 4 + crate::transaction::v7::SIGHASH_INFO
 pub fn conventional_actions(transaction: &Transaction) -> u32 {
     // Post-quantum inputs and outputs count at their encoded sizes: an input as its
     // outpoint, sequence number, `sighashInfo` and script, and an output as its 42 bytes.
+    // V7 encodes a sighash record alongside each legacy input's script.
+    let legacy_sighash_size = if transaction.version() == 7 {
+        crate::transaction::v7::SIGHASH_INFO_V0.len()
+    } else {
+        0
+    };
     let tx_in_total_size: usize = transaction
         .inputs()
         .iter()
-        .map(|input| input.zcash_serialized_size())
+        .map(|input| input.zcash_serialized_size() + legacy_sighash_size)
         .chain(
             transaction
                 .pq_inputs()

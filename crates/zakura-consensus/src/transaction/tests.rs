@@ -6281,6 +6281,67 @@ async fn mempool_zip317_error() {
 }
 
 #[tokio::test]
+async fn mempool_zip317_accepts_two_action_fee_before_and_at_nu8() {
+    let network = Network::new_default_testnet();
+    let activation = NetworkUpgrade::Nu8.activation_height(&network).unwrap();
+    let before = (activation - 1).unwrap();
+    let previous_upgrade = NetworkUpgrade::current(&network, before);
+
+    // Seven 43-byte P2SH inputs total 301 bytes: two 160-byte actions, but three 150-byte actions.
+    let mut inputs = Vec::new();
+    let mut utxos = HashMap::new();
+    for index in 0..7 {
+        let (input, _, funding) = mock_transparent_transfer(
+            (before - 1).unwrap(),
+            true,
+            index,
+            1_000.try_into().unwrap(),
+        );
+        inputs.push(input);
+        utxos.extend(funding);
+    }
+    let state = service_fn(move |request| {
+        let response = match request {
+            zakura_state::Request::UnspentBestChainUtxo(outpoint) => {
+                zakura_state::Response::UnspentBestChainUtxo(Some(utxos[&outpoint].utxo.clone()))
+            }
+            zakura_state::Request::CheckBestChainTipNullifiersAndAnchors(_) => {
+                zakura_state::Response::ValidBestChainTipNullifiersAndAnchors
+            }
+            other => panic!("unexpected state request: {other:?}"),
+        };
+        async move { Ok::<_, BoxError>(response) }
+    });
+
+    for (height, upgrade) in [
+        (before, previous_upgrade),
+        (activation, NetworkUpgrade::Nu8),
+    ] {
+        let tx = Transaction::V5 {
+            inputs: inputs.clone(),
+            outputs: vec![transparent_output(6_200)],
+            lock_time: LockTime::unlocked(),
+            network_upgrade: upgrade,
+            expiry_height: activation,
+            sapling_shielded_data: None,
+            orchard_shielded_data: None,
+        };
+        let response = Verifier::new_for_tests(&network, state.clone())
+            .oneshot(Request::Mempool {
+                transaction: tx.into(),
+                height,
+            })
+            .await
+            .expect("800 zatoshis cover 301 input bytes on either side of NU8");
+        let super::Response::Mempool { transaction, .. } = response else {
+            panic!("expected a verified mempool transaction");
+        };
+        assert_eq!(transaction.conventional_actions, 2);
+        assert_eq!(transaction.unpaid_actions, 0);
+    }
+}
+
+#[tokio::test]
 async fn mempool_zip317_ok() {
     let mut state: MockService<_, _, _, _> = MockService::build().for_prop_tests();
     let verifier = Verifier::new_for_tests(&Network::Mainnet, state.clone());

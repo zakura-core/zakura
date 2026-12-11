@@ -590,9 +590,9 @@ fn miner_params_reject_malformed_unified_receivers() {
     }
 }
 
-/// A Revision 2 `tu` address is refused as the miner address when it holds only a
-/// post-quantum receiver, which the node never pays, or when it carries an expiry, which
-/// the node cannot enforce against the blocks it mines.
+/// A Revision 2 `tu` address is refused as the miner address when it holds only receivers
+/// the node never pays (a post-quantum receiver, alone or beside an unknown receiver), or
+/// when it carries an expiry, which the node cannot enforce against the blocks it mines.
 #[test]
 fn miner_params_reject_pq_only_and_expiring_tu_addresses() {
     use zcash_address::{
@@ -606,18 +606,32 @@ fn miner_params_reject_pq_only_and_expiring_tu_addresses() {
 
     use crate::config::mining;
 
-    let pq_only = vec![Uitem::Data(Receiver::PqTransparent(PqReceiver::new(
+    let pq = Uitem::Data(Receiver::PqTransparent(PqReceiver::new(
         PqScheme::Bonsai,
         [0x5a; 32],
-    )))];
+    )));
+    let pq_only = vec![pq.clone()];
+    // ZIP 316 makes the node ignore the unknown receiver, so the address stays valid but
+    // offers nothing the node can pay.
+    let pq_and_unknown = vec![
+        pq,
+        Uitem::Data(Receiver::Unknown {
+            typecode: 0x05,
+            data: vec![0x11; 32],
+        }),
+    ];
     let expiring_p2pkh = vec![
         Uitem::Data(Receiver::P2pkh([0x7e; 20])),
         Uitem::Metadata(MetadataItem::ExpiryHeight(1_000_000)),
     ];
 
-    for items in [pq_only, expiring_p2pkh] {
-        let unified = UnifiedAddress::try_from_items(Revision::R2, items)
-            .expect("both containers are valid Revision 2 addresses");
+    for (items, reason) in [
+        (pq_only, "no receiver the node can pay"),
+        (pq_and_unknown, "no receiver the node can pay"),
+        (expiring_p2pkh, "must not carry an expiry"),
+    ] {
+        let unified = UnifiedAddress::try_from_decoded_items(Revision::R2, items)
+            .expect("each container is a valid Revision 2 address");
         let encoded = unified.encode(&NetworkType::Main);
         assert!(encoded.starts_with("tu1"), "got {encoded}");
         let miner_address: ZcashAddress = encoded.parse().expect("the encoded address parses");
@@ -630,10 +644,65 @@ fn miner_params_reject_pq_only_and_expiring_tu_addresses() {
             },
         );
         assert!(
-            matches!(result, Err(super::MinerParamsError::InvalidAddr(_))),
-            "the address must be refused as a miner address, got {result:?}",
+            matches!(&result, Err(error @ super::MinerParamsError::InvalidAddr(_))
+                if error.to_string().contains(reason)),
+            "the address must be refused with {reason:?}, got {result:?}",
         );
     }
+}
+
+/// A configured miner address follows the Revision 2 receiver rules: an unknown receiver
+/// beside Orchard and a PQ receiver is ignored, an all-uppercase string reads as its
+/// lowercase form, and a Revision 0 address with a PQ receiver is refused, because Revision
+/// 0 does not define typecode 0x04.
+#[test]
+fn miner_address_follows_the_revision_2_receiver_rules() {
+    use zcash_address::unified::{
+        Address as UnifiedAddress, Container, Encoding, PqReceiver, PqScheme, Receiver, Revision,
+        Uitem,
+    };
+    use zcash_protocol::consensus::NetworkType;
+
+    // The Orchard-only Revision 0 address of the ZIP 316 test vectors.
+    let orchard_address = "u10c5q7qkhu6f0ktaz7jqu4sfsujg0gpsglzudmy982mku7t0uma52jmsaz8h24a3wa7p0jwtsjqt8shpg25cvyexzlsw3jtdz4v6w70lv";
+    // The `orchard_and_pq_revision_0` case of Common's shared PQ address vectors.
+    let orchard_and_pq_revision_0 = "u1h7aznc9n50mqxgr9mfmf4wpqcmaduvn7vwqr7dn8lxcn6a8s2zwyv5qh8peleq78su54xwa84l43v4pmvkv47svg08xvuxf8fsxfhupp480u5wd06uuhttsxkhgqru9p437gpn9twkawtj4m4m27wznmjvl3vgh5";
+
+    let expected = MinerAddress::decode(&Network::Mainnet, orchard_address)
+        .expect("the ZIP 316 test vector is a valid miner address");
+    let (_, _, orchard) =
+        UnifiedAddress::decode(orchard_address).expect("the ZIP 316 test vector decodes");
+    let with_pq_and_unknown = UnifiedAddress::try_from_decoded_items(
+        Revision::R2,
+        vec![
+            orchard.items_as_parsed()[0].clone(),
+            Uitem::Data(Receiver::PqTransparent(PqReceiver::new(
+                PqScheme::Bonsai,
+                [0x5a; 32],
+            ))),
+            Uitem::Data(Receiver::Unknown {
+                typecode: 0x05,
+                data: vec![0x11; 32],
+            }),
+        ],
+    )
+    .expect("an unknown receiver may accompany Orchard and a PQ receiver")
+    .encode(&NetworkType::Main);
+
+    for spelling in [
+        with_pq_and_unknown.clone(),
+        with_pq_and_unknown.to_ascii_uppercase(),
+    ] {
+        assert_eq!(
+            MinerAddress::decode(&Network::Mainnet, &spelling),
+            Some(expected.clone()),
+            "{spelling}",
+        );
+    }
+    assert_eq!(
+        MinerAddress::decode(&Network::Mainnet, orchard_and_pq_revision_0),
+        None
+    );
 }
 
 /// The node logs why it refuses a configured miner address, instead of starting without

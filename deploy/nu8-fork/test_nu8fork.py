@@ -286,5 +286,28 @@ class RpcFilterTest(unittest.TestCase):
         self.assertEqual(rpc_filter.refusal(b'{"method": "submitblock"')["code"], -32700)
 
 
+class ReserveTest(unittest.TestCase):
+    def test_public_sweep_must_confirm_before_using_reserve(self):
+        config = {**CONFIG, "seed": {"rpc": "public"}}
+        generation = {**record(), "reserve_outputs": ["ab:1"]}
+        coin = {"coinbase": False, "confirmations": 2}
+
+        def lookup(host, method, params, **kwargs):
+            if method == "getblockhash":
+                return generation["seed"]["hash"]
+            if method == "getrawtransaction":
+                return {"confirmations": 2}
+            self.assertEqual(method, "gettxout")
+            self.assertEqual(params, ["ab", 1, host != "public"])
+            return public_coin if host == "public" else coin
+
+        with mock.patch.object(nu8fork, "rpc", side_effect=lookup):
+            public_coin = coin
+            with self.assertRaisesRegex(nu8fork.ForkError, "confirmed public sweep"):
+                nu8fork.reserve_outpoint(config, generation, "fork", Path("cookie"))
+            public_coin = None
+            self.assertEqual(nu8fork.reserve_outpoint(config, generation, "fork", Path("cookie")), "ab:1")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -526,6 +526,30 @@ def push_remote(config: dict, record: dict, remote: dict) -> None:
     raise ForkError(f"{remote['name']} did not confirm the seed hash within 10 minutes")
 
 
+def reserve_outputs(config: dict, generation: int, previous: dict | None) -> list[str]:
+    """Capture the new generation's confirmed reserve before stopping either node."""
+    reserve = config.get("faucet_reserve")
+    if not proof_of_work(config) or not reserve or reserve["generation"] != generation:
+        return []
+    address = json.loads(run(f"{config['paths']['bin']}/pqnet-smoke", "--address-only",
+                             "--testnet", "--reserve-key-file", reserve["key_file"]).stdout)["address"]
+    seed = config["seed"]["rpc"]
+    coins = rpc(seed, "getaddressutxos", [{"addresses": [address]}])
+    oldest = previous["seed"]["height"] if previous else -1
+    outputs = []
+    for coin in coins:
+        if (coin["txid"] != reserve["funding_txid"] or coin["height"] <= oldest
+                or coin["satoshis"] < config["faucet"]["value"] + 1_000_000):
+            continue
+        index = coin["outputIndex"]
+        utxo = rpc(seed, "gettxout", [coin["txid"], index, True])
+        if utxo and not utxo["coinbase"] and utxo["confirmations"] > 0:
+            outputs.append(f"{coin['txid']}:{index}")
+    if not outputs:
+        raise ForkError("no confirmed ordinary reserve outputs for the new generation")
+    return outputs
+
+
 def cmd_reset(config: dict, args) -> int:
     """Start a new fork generation from the seed's current tip."""
     hosts = remotes(config)
@@ -541,6 +565,7 @@ def cmd_reset(config: dict, args) -> int:
     primary_state = target / "zakura"
     snapshot = target / "seed-snapshot" if hosts else primary_state
     tip = check_seed(config)
+    reserve = reserve_outputs(config, generation, previous)
     print(f"[reset] generation {generation}: {name}, magic "
           f"{''.join(f'{byte:02x}' for byte in magic)}, seed tip {tip['height']}")
 
@@ -578,6 +603,8 @@ def cmd_reset(config: dict, args) -> int:
         "nu8_height": tip["height"] + config["fork"]["nu8_offset"],
         "reset_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
     }
+    if reserve:
+        record["reserve_outputs"] = reserve
     (ETC / "fork-node.toml").write_text(render_fork_config(config, record))
     current = root / "fork" / "current"
     current.unlink(missing_ok=True)
@@ -603,6 +630,11 @@ def cmd_reset(config: dict, args) -> int:
     elif not tip["height"] <= opened["height"] < record["nu8_height"]:
         raise ForkError(f"the fork opened at height {opened['height']}, outside "
                         f"{tip['height']}..{record['nu8_height'] - 1}")
+    for outpoint in reserve:
+        txid, index = outpoint.split(":")
+        coin = rpc(config["node"]["admin_rpc"], "gettxout", [txid, int(index), False], cookie=cookie)
+        if not coin or coin["coinbase"] or not coin["confirmations"]:
+            raise ForkError(f"confirmed faucet reserve output missing from fork snapshot: {outpoint}")
     record["seed"] = {key: opened[key] for key in ("height", "hash", "time")}
     current_record_path(config).write_text(json.dumps(record, indent=2) + "\n")
     if proof_of_work(config):
@@ -689,6 +721,26 @@ def mature_outpoint(config: dict, node_rpc: str, value: int, *,
     return f"{coin['txid']}:{coin['outputIndex']}"
 
 
+def reserve_outpoint(config: dict, record: dict, node_rpc: str, cookie: Path) -> str:
+    """Select a recorded output still on the fork and already spent on public Testnet."""
+    seed = config["seed"]["rpc"]
+    height, expected = record["seed"]["height"], record["seed"]["hash"]
+    if (rpc(seed, "getblockhash", [height]) != expected or
+            rpc(node_rpc, "getblockhash", [height], cookie=cookie) != expected):
+        raise ForkError("public seed and fork disagree on the reserve snapshot")
+    for outpoint in record["reserve_outputs"]:
+        txid, index = outpoint.split(":")
+        params = [txid, int(index)]
+        coin = rpc(node_rpc, "gettxout", [*params, True], cookie=cookie)
+        if not coin or coin["coinbase"] or not coin["confirmations"]:
+            continue
+        # A missing UTXO alone could mean an unknown funding transaction.
+        public_tx = rpc(seed, "getrawtransaction", [txid, 1])
+        if public_tx.get("confirmations", 0) > 0 and rpc(seed, "gettxout", [*params, False]) is None:
+            return outpoint
+    raise ForkError("no reserve output is spendable on the fork with a confirmed public sweep")
+
+
 def fund(config: dict, address: str, value: int) -> dict:
     """Pay an address on the fork. Without proof of work, pqnet-smoke may mine blocks
     to mature an output if none is. With it, `generate` is refused, so the payment
@@ -697,6 +749,12 @@ def fund(config: dict, address: str, value: int) -> dict:
     if record is None:
         raise ForkError("no fork generation yet; run `reset`")
     node_rpc, cookie = config["node"]["admin_rpc"], admin_cookie(config, record)
+    reserve = config.get("faucet_reserve", {})
+    if (record.get("reserve_outputs") and reserve.get("generation") == record["generation"]
+            and rpc(node_rpc, "getblockcount", cookie=cookie) <= record["seed"]["height"] + COINBASE_MATURITY):
+        outpoint = reserve_outpoint(config, record, node_rpc, cookie)
+        return pay(config, node_rpc, address, value, "--rpc-cookie", str(cookie),
+                   "--outpoint", outpoint, "--reserve-key-file", reserve["key_file"])
     extra = (["--outpoint", mature_outpoint(config, node_rpc, value, cookie=cookie)]
              if proof_of_work(config) else [])
     return pay(config, node_rpc, address, value, "--rpc-cookie", str(cookie), *extra)

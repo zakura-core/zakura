@@ -5,6 +5,7 @@ use std::{collections::HashMap, fmt, iter, sync::Arc};
 use halo2::pasta::pallas;
 
 mod auth_digest;
+pub mod branch_proof;
 mod hash;
 mod joinsplit;
 mod lock_time;

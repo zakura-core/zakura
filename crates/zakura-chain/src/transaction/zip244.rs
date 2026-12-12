@@ -689,10 +689,9 @@ fn combine_txid_digests(
     h.finalize()
 }
 
-fn txid_inner(parts: &Zip244Parts) -> Hash {
+fn components(parts: &Zip244Parts) -> ([[u8; 32]; 3], Option<[u8; 32]>) {
     // Compute the level-1 nodes, substituting personalized empty hashes
     // for absent bundles.
-    let header = hash_header(parts);
     let transparent = hash_transparent_txid(parts.inputs, parts.outputs);
     let sapling = hash_sapling_txid(parts.sapling, parts.version);
     let orchard = hash_bundle_txid(parts.orchard, parts.version.orchard_format());
@@ -701,6 +700,28 @@ fn txid_inner(parts: &Zip244Parts) -> Hash {
         .has_ironwood()
         .then(|| hash_bundle_txid(parts.ironwood, BundleCommitmentFormat::IronwoodV6));
 
+    ([transparent, sapling, orchard], ironwood)
+}
+
+pub(super) fn proof_parts(tx: &Transaction) -> Option<(Vec<u8>, Vec<[u8; 32]>)> {
+    let parts = zip244_parts(tx)?;
+    let header = [
+        parts.version.header(),
+        parts.version.version_group_id(),
+        consensus_branch_id(&parts),
+        parts.lock_time,
+        parts.expiry_height.0,
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect();
+    let (base, ironwood) = components(&parts);
+    Some((header, base.into_iter().chain(ironwood).collect()))
+}
+
+fn txid_inner(parts: &Zip244Parts) -> Hash {
+    let header = hash_header(parts);
+    let ([transparent, sapling, orchard], ironwood) = components(parts);
     Hash(
         combine_txid_digests(
             consensus_branch_id(parts),

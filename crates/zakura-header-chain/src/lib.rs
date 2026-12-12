@@ -8,6 +8,7 @@ mod discovery;
 mod error;
 mod graph;
 mod identity;
+pub mod segment;
 mod transition;
 mod validation;
 mod work;

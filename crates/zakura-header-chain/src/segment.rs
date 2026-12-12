@@ -164,7 +164,7 @@ mod tests {
         let now = Utc::now();
         for header in headers {
             let before = segment.tip();
-            let mut invalid = header.clone();
+            let mut invalid = header;
             invalid.merkle_root.0[0] ^= 1;
             assert!(segment.append(&invalid, now).is_err());
             assert_eq!(segment.tip(), before);

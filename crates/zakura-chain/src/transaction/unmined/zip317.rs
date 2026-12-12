@@ -30,6 +30,11 @@ const GRACE_ACTIONS: u32 = 2;
 /// The standard size of p2pkh inputs for the ZIP-317 fee calculation, in bytes.
 const P2PKH_STANDARD_INPUT_SIZE: usize = 160;
 
+/// ZIP 273 counts one action per 800 aggregate PQ input bytes.
+const PQ_STANDARD_INPUT_SIZE: usize = 800;
+const PQ_INPUT_DISCOUNT: usize = PQ_STANDARD_INPUT_SIZE / P2PKH_STANDARD_INPUT_SIZE;
+const _: () = assert!(PQ_STANDARD_INPUT_SIZE.is_multiple_of(P2PKH_STANDARD_INPUT_SIZE));
+
 /// The standard size of p2pkh outputs for the ZIP-317 fee calculation, in bytes.
 const P2PKH_STANDARD_OUTPUT_SIZE: usize = 34;
 
@@ -133,25 +138,25 @@ const PQ_INPUT_FIXED_SIZE: usize = 36 + 4 + crate::transaction::v7::SIGHASH_INFO
 ///
 /// [ZIP-317]: https://zips.z.cash/zip-0317#fee-calculation
 pub fn conventional_actions(transaction: &Transaction) -> u32 {
-    // Post-quantum inputs and outputs count at their encoded sizes: an input as its
-    // outpoint, sequence number, `sighashInfo` and script, and an output as its 42 bytes.
     // V7 encodes a sighash record alongside each legacy input's script.
     let legacy_sighash_size = if transaction.version() == 7 {
         crate::transaction::v7::SIGHASH_INFO_V0.len()
     } else {
         0
     };
-    let tx_in_total_size: usize = transaction
+    let legacy_input_bytes: usize = transaction
         .inputs()
         .iter()
         .map(|input| input.zcash_serialized_size() + legacy_sighash_size)
-        .chain(
-            transaction
-                .pq_inputs()
-                .iter()
-                .map(|input| PQ_INPUT_FIXED_SIZE + input.unlock_script.zcash_serialized_size()),
-        )
         .sum();
+    let pq_input_bytes: usize = transaction
+        .pq_inputs()
+        .iter()
+        .map(|input| PQ_INPUT_FIXED_SIZE + input.unlock_script.zcash_serialized_size())
+        .sum();
+
+    // Scale the aggregate PQ size so both input types can share a partial action.
+    let tx_in_total_size = legacy_input_bytes + pq_input_bytes.div_ceil(PQ_INPUT_DISCOUNT);
 
     let tx_out_total_size: usize = transaction
         .outputs()

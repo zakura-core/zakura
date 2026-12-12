@@ -925,18 +925,27 @@ pub fn mempool_standard_sigops(
     spent_outputs: &[transparent::Output],
     spent_pq_outputs: &[transparent::PqOutput],
 ) -> Result<(), TransactionError> {
+    checked_mempool_sigop_counts(tx, spent_outputs, spent_pq_outputs).map(|_| ())
+}
+
+/// Returns the legacy and combined P2SH/PQ counts for the verified transaction.
+pub(super) fn checked_mempool_sigop_counts(
+    tx: &Transaction,
+    spent_outputs: &[transparent::Output],
+    spent_pq_outputs: &[transparent::PqOutput],
+) -> Result<(u32, u32), TransactionError> {
     // Rule: the signature operations of the whole transaction must be within the standard
     // limit. zcashd checks the legacy and P2SH total before `ContextualCheckInputs()`:
     // https://github.com/zcash/zcash/blob/v6.11.0/src/main.cpp#L1903
-    let sigops = tx
-        .sigops()
-        .saturating_add(p2sh_sigop_count(tx, spent_outputs))
-        .saturating_add(pq_sigop_count(tx, spent_pq_outputs));
+    let legacy = tx.sigops();
+    let p2sh_and_pq =
+        p2sh_sigop_count(tx, spent_outputs).saturating_add(pq_sigop_count(tx, spent_pq_outputs));
+    let sigops = legacy.saturating_add(p2sh_and_pq);
     if sigops > MAX_STANDARD_TX_SIGOPS {
         return Err(TransactionError::NonStandardSigops { sigops });
     }
 
-    Ok(())
+    Ok((legacy, p2sh_and_pq))
 }
 
 /// Checks the `nConsensusBranchId` field.

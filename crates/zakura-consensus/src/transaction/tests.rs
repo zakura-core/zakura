@@ -55,12 +55,6 @@ use crate::{error::TransactionError, primitives, BoxError};
 
 use super::{check, Request, Verifier};
 
-tokio::task_local! {
-    /// Records `(ThreadId, rayon::current_thread_index())` for each Rayon job spawned by
-    /// `spawn_fifo_tx` during the current transaction-verification test.
-    pub(super) static PQ_OFFLOAD_THREADS: Arc<std::sync::Mutex<Vec<(std::thread::ThreadId, Option<usize>)>>>;
-}
-
 #[cfg(test)]
 mod prop;
 mod v7;

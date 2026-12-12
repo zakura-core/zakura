@@ -3785,15 +3785,36 @@ async fn mempool_consensus_invalid_pq_input_reports_script_error_not_non_standar
     }
 }
 
-/// Scanning post-quantum (PQ) unlock scripts, hashing their revealed bodies with BLAKE2b-256,
-/// counting sigops, and preparing sighash/PQ verification state must run on the Rayon worker pool
-/// off the Tokio async worker thread for both mempool (up to 320,000 bytes) and block (up to
-/// ~2 MB) transaction verification, while transactions without PQ inputs avoid extra Rayon
-/// channel hops.
+/// Count the Rayon jobs between polls of a verifier with immediate state responses.
+/// The poll occupies the pool's only worker, so each queued job waits for `yield_local`.
+fn rayon_jobs<F: std::future::Future>(start: impl FnOnce() -> F + Send) -> (F::Output, Vec<usize>)
+where
+    F::Output: Send,
+{
+    let runtime = tokio::runtime::Handle::current();
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+    pool.install(move || {
+        let _guard = runtime.enter();
+        let mut future = std::pin::pin!(start());
+        let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
+        let mut batches = Vec::new();
+        loop {
+            if let std::task::Poll::Ready(result) = future.as_mut().poll(&mut cx) {
+                return (result, batches);
+            }
+            let mut jobs = 0;
+            while matches!(rayon::yield_local(), Some(rayon::Yield::Executed)) {
+                jobs += 1;
+            }
+            assert!(jobs > 0, "only Rayon jobs can delay these requests");
+            batches.push(jobs);
+        }
+    })
+}
+
+/// Verify the order of PQ preparation, script verification and sigop counting.
 #[tokio::test]
 async fn pq_script_scanning_and_sigop_counting_run_on_rayon_off_tokio() {
-    use crate::transaction::tests::PQ_OFFLOAD_THREADS;
-    use std::{future::Future, sync::Mutex, thread::ThreadId};
     use zakura_script::standard::MAX_STANDARD_PQ_SCRIPTSIG_SIZE;
     use zcash_script::pq::{MAX_ARGUMENT_BYTES, MAX_BODY_BYTES, OP_CHECKPQSIG};
 
@@ -3804,23 +3825,7 @@ async fn pq_script_scanning_and_sigop_counting_run_on_rayon_off_tokio() {
     const OP_ENDIF: u8 = 0x68;
     const OP_DROP: u8 = 0x75;
 
-    async fn record_offloads<F: Future>(future: F) -> (F::Output, Vec<(ThreadId, Option<usize>)>) {
-        let recorded = Arc::new(Mutex::new(Vec::new()));
-        let output = PQ_OFFLOAD_THREADS.scope(recorded.clone(), future).await;
-        let threads = recorded
-            .lock()
-            .expect("test thread recorder mutex is not poisoned")
-            .clone();
-        (output, threads)
-    }
-
     let _init_guard = zakura_test::init();
-    let tokio_thread = std::thread::current().id();
-    assert_eq!(
-        rayon::current_thread_index(),
-        None,
-        "Tokio test thread is not a Rayon worker"
-    );
 
     // P2PKH output script (contributes 1 legacy OP_CHECKSIG sigop).
     let mut p2pkh = vec![0x76, 0xa9, 0x14];
@@ -3956,16 +3961,13 @@ async fn pq_script_scanning_and_sigop_counting_run_on_rayon_off_tokio() {
 
     let net = network(Some(ACTIVATION));
 
-    // 1. Valid 320,000-byte (31-input) V7 PQ transaction in mempool verification offloads both
-    //    mempool prechecks (standardness, BLAKE2b body hashing, sigop counting, ZIP-317) and
-    //    CachedFfiTransaction preparation onto Rayon worker threads.
-    let (mempool_result, mempool_threads) = record_offloads(verify_mempool_with(
+    // Mempool prechecks, sighash preparation, then one job per input.
+    let (mempool_result, mempool_jobs) = rayon_jobs(|| verify_mempool_with(
         &mempool_tx,
         mempool_coins.clone(),
         &net,
         ACTIVATION,
-    ))
-    .await;
+    ));
     let Response::Mempool {
         transaction: verified_mempool_tx,
         ..
@@ -3973,87 +3975,51 @@ async fn pq_script_scanning_and_sigop_counting_run_on_rayon_off_tokio() {
     else {
         panic!("expected Response::Mempool");
     };
-    assert_eq!(
-        mempool_threads.len(),
-        2,
-        "mempool verification must offload PQ prechecks and CachedFfiTransaction prep to Rayon"
-    );
-    assert!(
-        mempool_threads
-            .iter()
-            .all(|(tid, rayon_idx)| *tid != tokio_thread && rayon_idx.is_some()),
-        "mempool PQ preparation must execute on Rayon, not Tokio: {mempool_threads:?}"
-    );
+    assert_eq!(mempool_jobs, [1, 1, mempool_input_count]);
     assert_eq!(verified_mempool_tx.legacy_sigop_count, 1);
     assert_eq!(verified_mempool_tx.p2sh_sigop_count, 31);
     assert_eq!(verified_mempool_tx.block_sigop_count(), 32);
 
-    // 2. Valid 320 KB and ~1.96 MB V7 PQ transactions in block verification offload both
-    //    CachedFfiTransaction preparation and block p2sh_sigops counting onto Rayon, and agree
-    //    with mempool sigops.
-    let (mempool_in_block_result, mempool_in_block_threads) = record_offloads(verify_transaction(
+    // Block verification prepares sighashes, checks each input, then counts sigops.
+    let (mempool_in_block_result, mempool_in_block_jobs) = rayon_jobs(|| verify_transaction(
         &mempool_tx,
         mempool_coins.clone(),
         &net,
         ACTIVATION,
         DateTime::<Utc>::MAX_UTC,
-    ))
-    .await;
+    ));
     let mempool_in_block =
         mempool_in_block_result.expect("320 KB V7 PQ transaction passes block verification");
-    assert_eq!(mempool_in_block_threads.len(), 2);
-    assert!(
-        mempool_in_block_threads
-            .iter()
-            .all(|(tid, rayon_idx)| *tid != tokio_thread && rayon_idx.is_some()),
-        "block PQ prep/sigops must execute on Rayon, not Tokio: {mempool_in_block_threads:?}"
-    );
+    assert_eq!(mempool_in_block_jobs, [1, mempool_input_count, 1]);
     assert_eq!(
         mempool_in_block.sigops(),
         verified_mempool_tx.block_sigop_count()
     );
 
-    let (block_result, block_threads) = record_offloads(verify_transaction(
+    let (block_result, block_jobs) = rayon_jobs(|| verify_transaction(
         &block_tx,
         block_coins,
         &net,
         ACTIVATION,
         DateTime::<Utc>::MAX_UTC,
-    ))
-    .await;
+    ));
     let block_response =
         block_result.expect("valid ~1.96 MB V7 PQ transaction passes block verification");
-    assert_eq!(
-        block_threads.len(),
-        2,
-        "block verification must offload PQ preparation and PQ sigop counting to Rayon"
-    );
-    assert!(
-        block_threads
-            .iter()
-            .all(|(tid, rayon_idx)| *tid != tokio_thread && rayon_idx.is_some()),
-        "block PQ preparation and sigop counting must execute on Rayon, not Tokio: {block_threads:?}"
-    );
+    assert_eq!(block_jobs, [1, block_tx.pq_inputs().len(), 1]);
     assert_eq!(block_response.sigops(), 196);
 
-    // 3. Early rejections inside mempool PQ prechecks (bad body commitment -> score 100;
-    //    oversized >166,912-byte PQ script -> score 0) run on Rayon off Tokio and stop before
-    //    CachedFfiTransaction preparation (1 Rayon job).
+    // Both invalid requests stop after the mempool prechecks.
     let mut bad_commitment = mempool_tx.clone();
     if let Transaction::V7 { v7_fields, .. } = &mut bad_commitment {
         v7_fields.pq_inputs[mempool_input_count - 1].unlock_script = Script::new(&push(&[OP_1]));
     }
-    let (bad_result, bad_threads) = record_offloads(verify_mempool_with(
+    let (bad_result, bad_jobs) = rayon_jobs(|| verify_mempool_with(
         &bad_commitment,
         mempool_coins.clone(),
         &net,
         ACTIVATION,
-    ))
-    .await;
-    assert_eq!(bad_threads.len(), 1);
-    assert!(bad_threads
-        .iter()
-        .all(|(tid, rayon_idx)| *tid != tokio_thread && rayon_idx.is_some()));
+    ));
+    assert_eq!(bad_jobs, [1]);
     let bad_err = bad_result.expect_err("uncommitted PQ body must fail");
     assert!(
         matches!(bad_err, TransactionError::Script(zakura_script::Error::Pq(_))),
@@ -4079,23 +4045,18 @@ async fn pq_script_scanning_and_sigop_counting_run_on_rayon_off_tokio() {
         v7_fields.pq_inputs[0].unlock_script = Script::new(&oversized_script);
     }
     let oversized_coins = HashMap::from([(PQ_OUTPOINT, Utxo::new_pq(oversized_coin, Height(1), false))]);
-    let (oversized_result, oversized_threads) = record_offloads(verify_mempool_with(
+    let (oversized_result, oversized_jobs) = rayon_jobs(|| verify_mempool_with(
         &oversized_tx,
         oversized_coins,
         &net,
         ACTIVATION,
-    ))
-    .await;
-    assert_eq!(oversized_threads.len(), 1);
-    assert!(oversized_threads
-        .iter()
-        .all(|(tid, rayon_idx)| *tid != tokio_thread && rayon_idx.is_some()));
+    ));
+    assert_eq!(oversized_jobs, [1]);
     let oversized_err = oversized_result.expect_err("oversized PQ input must fail standardness");
     assert_eq!(oversized_err, TransactionError::NonStandardInputs);
     assert_eq!(oversized_err.mempool_misbehavior_score(), 0);
 
-    // 4. Non-PQ transactions (including V7 PQ-funding transactions without PQ inputs) skip extra
-    //    Rayon preparation channel hops in both mempool and block verification.
+    // Only the legacy input script needs a Rayon job when funding a PQ output.
     let funding_coin = Output {
         value: 200_000u64.try_into().unwrap(),
         lock_script: Script::new(&[OP_1]),
@@ -4125,30 +4086,22 @@ async fn pq_script_scanning_and_sigop_counting_run_on_rayon_off_tokio() {
         }),
     };
     let funding_coins = HashMap::from([(LEGACY_OUTPOINT, Utxo::new(funding_coin, Height(1), false))]);
-    let (non_pq_mempool, non_pq_mempool_threads) = record_offloads(verify_mempool_with(
+    let (non_pq_mempool, non_pq_mempool_jobs) = rayon_jobs(|| verify_mempool_with(
         &funding_tx,
         funding_coins.clone(),
         &net,
         ACTIVATION,
-    ))
-    .await;
+    ));
     assert_eq!(non_pq_mempool, Err(TransactionError::NonStandardInputs));
-    assert!(
-        non_pq_mempool_threads.is_empty(),
-        "mempool transactions without PQ inputs must not incur extra Rayon preparation hops"
-    );
+    assert!(non_pq_mempool_jobs.is_empty());
 
-    let (non_pq_block, non_pq_block_threads) = record_offloads(verify_transaction(
+    let (non_pq_block, non_pq_block_jobs) = rayon_jobs(|| verify_transaction(
         &funding_tx,
         funding_coins,
         &net,
         ACTIVATION,
         DateTime::<Utc>::MAX_UTC,
-    ))
-    .await;
+    ));
     non_pq_block.expect("valid V7 PQ-funding transaction with no PQ inputs passes block check");
-    assert!(
-        non_pq_block_threads.is_empty(),
-        "block transactions without PQ inputs must not incur extra Rayon preparation hops"
-    );
+    assert_eq!(non_pq_block_jobs, [1]);
 }

@@ -649,102 +649,64 @@ where
             // value it leaves, so it runs before any fee is read.
             zip248::check_spent_outputs(&tx, &spent_outputs, &spent_pq_outputs)?;
 
-            // WONTFIX: Return an error for Request::Block as well to replace this check in
-            //       the state once #2336 has been implemented?
             let offload_pq = has_pq_inputs(tx.as_ref(), &spent_pq_outputs);
             let spent_outputs = Arc::new(spent_outputs);
             let spent_pq_outputs = Arc::new(spent_pq_outputs);
-            let mut spent_utxos = Some(spent_utxos);
 
-            let mempool_transaction = req.mempool_transaction();
-            let mut miner_fee = None;
-            let mut mempool_sigops = None;
-            if let Some(unmined_tx) = mempool_transaction.as_ref() {
-                Self::check_maturity_height(
-                    &network,
-                    &req,
-                    spent_utxos
-                        .as_ref()
-                        .expect("mempool requests retain spent_utxos until prechecks"),
-                )?;
+            let (block_utxos, mempool_prechecks) = if let Some(unmined_tx) = req.mempool_transaction() {
+                Self::check_maturity_height(&network, &req, &spent_utxos)?;
 
-                // Offload post-quantum script scanning, BLAKE2b commitment hashing, sigop
-                // counting, and ZIP-317 fee policy checks onto Rayon when the transaction
-                // carries PQ inputs, without copying input scripts or spent-output vectors,
-                // while keeping non-PQ transactions inline with zero extra channel hops.
-                let spent_utxos_for_mempool = spent_utxos
-                    .take()
-                    .expect("mempool requests retain spent_utxos until prechecks");
-                let (fee, sigops, p2sh_sigops) = if offload_pq {
-                    let unmined_tx_for_prep = unmined_tx.clone();
-                    let spent_outputs_for_prep = spent_outputs.clone();
-                    let spent_pq_outputs_for_prep = spent_pq_outputs.clone();
-                    spawn_fifo_tx(move || {
+                // Share the spent outputs with the sighash cache. Only block requests
+                // need the UTXO map after the prechecks.
+                let prechecks = {
+                    let spent_outputs = spent_outputs.clone();
+                    let spent_pq_outputs = spent_pq_outputs.clone();
+                    let unmined_tx = unmined_tx.clone();
+                    run_transaction_work(offload_pq, move || {
                         prepare_mempool_prechecks(
-                            &unmined_tx_for_prep,
-                            &spent_utxos_for_mempool,
-                            &spent_outputs_for_prep,
-                            &spent_pq_outputs_for_prep,
+                            &unmined_tx,
+                            &spent_utxos,
+                            &spent_outputs,
+                            &spent_pq_outputs,
                         )
                     })
                     .await?
-                } else {
-                    prepare_mempool_prechecks(
-                        unmined_tx,
-                        &spent_utxos_for_mempool,
-                        &spent_outputs,
-                        &spent_pq_outputs,
-                    )?
                 };
-                miner_fee = Some(fee);
-                mempool_sigops = Some((sigops, p2sh_sigops));
 
                 // Reject unknown anchors and already-spent nullifiers before dispatching
                 // cryptographic work to the verifiers shared with block verification.
                 let response = state
                     .clone()
                     .oneshot(zs::Request::CheckBestChainTipNullifiersAndAnchors(
-                        unmined_tx.clone(),
+                        unmined_tx,
                     ))
                     .await?;
                 assert!(
                     response == zs::Response::ValidBestChainTipNullifiersAndAnchors,
                     "unexpected response to CheckBestChainTipNullifiersAndAnchors request"
                 );
-            }
-
-            // Offload PQ input preparation and sighash construction onto Rayon when the
-            // transaction carries PQ inputs, so large V7 PQ unlock scripts never block a
-            // Tokio worker thread.
-            let cached_ffi_transaction = if offload_pq {
-                let tx_for_prep = tx.clone();
-                let network_for_prep = network.clone();
-                let height = req.height();
-                spawn_fifo_tx(move || {
-                    let version = tx_for_prep.version();
-                    let cached = CachedFfiTransaction::new_for_network(
-                        tx_for_prep,
-                        spent_outputs,
-                        spent_pq_outputs,
-                        &network_for_prep,
-                        height,
-                    )
-                    .map_err(|_| TransactionError::UnsupportedByNetworkUpgrade(version, nu))?;
-
-                    Ok(Arc::new(cached))
-                })
-                .await?
+                (None, Some(prechecks))
             } else {
-                Arc::new(
+                (Some(spent_utxos), None)
+            };
+
+            let cached_ffi_transaction = {
+                let tx = tx.clone();
+                let network = network.clone();
+                let height = req.height();
+                run_transaction_work(offload_pq, move || {
+                    let version = tx.version();
                     CachedFfiTransaction::new_for_network(
-                        tx.clone(),
+                        tx,
                         spent_outputs,
                         spent_pq_outputs,
                         &network,
-                        req.height(),
+                        height,
                     )
-                    .map_err(|_| TransactionError::UnsupportedByNetworkUpgrade(tx.version(), nu))?,
-                )
+                    .map(Arc::new)
+                    .map_err(|_| TransactionError::UnsupportedByNetworkUpgrade(version, nu))
+                })
+                .await?
             };
 
             tracing::trace!(?tx_id, "got state UTXOs");
@@ -805,39 +767,27 @@ where
 
             tracing::trace!(?tx_id, "finished async checks");
 
-            // Mempool fees were calculated before the expensive async checks.
-            // Calculate the fee here only for non-coinbase block transactions.
-            if miner_fee.is_none() && !tx.is_coinbase() {
-                miner_fee = Some(miner_fee_for_transaction(
-                    tx.as_ref(),
-                    spent_utxos
-                        .as_ref()
-                        .expect("block requests retain spent_utxos"),
-                )?);
-            }
-
             let rsp = match req {
                 Request::Block { .. } => {
+                    let miner_fee = if tx.is_coinbase() {
+                        None
+                    } else {
+                        Some(miner_fee_for_transaction(
+                            tx.as_ref(),
+                            &block_utxos.expect("block requests retain spent UTXOs"),
+                        )?)
+                    };
+
                     // In block validation, the consensus sigop total must include P2SH
                     // redeem-script sigops, matching zcashd's `ConnectBlock` which sums
                     // `GetLegacySigOpCount` and `GetP2SHSigOpCount` per transaction before
                     // comparing against `MAX_BLOCK_SIGOPS`. Coinbase inputs contribute zero P2SH
                     // sigops. See
                     // <https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-jv4h-j224-23cc>.
-                    //
-                    // Offload post-quantum script scanning and BLAKE2b commitment hashing for
-                    // block sigop accounting onto Rayon when the transaction carries PQ inputs.
-                    let sigops = if offload_pq {
-                        spawn_fifo_tx(move || {
-                            Ok(tx
-                                .sigops()
-                                .saturating_add(cached_ffi_transaction.p2sh_sigops()))
-                        })
-                        .await?
-                    } else {
-                        tx.sigops()
-                            .saturating_add(cached_ffi_transaction.p2sh_sigops())
-                    };
+                    let sigops = run_transaction_work(offload_pq, move || {
+                        Ok(tx.sigops().saturating_add(cached_ffi_transaction.p2sh_sigops()))
+                    })
+                    .await?;
 
                     Response::Block {
                         tx_id,
@@ -846,17 +796,12 @@ where
                     }
                 }
                 Request::Mempool { transaction: tx, .. } => {
-                    let (sigops, p2sh_sigops) =
-                        mempool_sigops.expect("mempool requests compute sigops during prechecks");
-                    // TODO: `spent_outputs` may not align with `tx.inputs()` when a transaction
-                    // spends both chain and mempool UTXOs (mempool outputs are appended last by
-                    // `spent_utxos()`), causing policy checks to pair the wrong input with
-                    // the wrong spent output.
-                    // https://github.com/ZcashFoundation/zebra/issues/10346
+                    let (miner_fee, sigops, p2sh_sigops) =
+                        mempool_prechecks.expect("mempool requests run prechecks");
                     let spent_outputs = cached_ffi_transaction.all_previous_outputs().clone();
                     let transaction = VerifiedUnminedTx::new(
                         tx,
-                        miner_fee.expect("fee should have been checked earlier"),
+                        miner_fee,
                         sigops,
                         p2sh_sigops,
                         spent_outputs.into(),
@@ -1949,15 +1894,8 @@ fn prepare_mempool_prechecks(
     check::mempool_standard_input_scripts(tx, spent_outputs)?;
     check::mempool_standard_pq_inputs(tx, spent_pq_outputs)?;
 
-    let sigops = tx.sigops();
-    let p2sh_sigops = zakura_script::p2sh_sigop_count(tx, spent_outputs)
-        .saturating_add(zakura_script::pq_sigop_count(tx, spent_pq_outputs));
-    let total_sigops = sigops.saturating_add(p2sh_sigops);
-    if total_sigops > check::MAX_STANDARD_TX_SIGOPS {
-        return Err(TransactionError::NonStandardSigops {
-            sigops: total_sigops,
-        });
-    }
+    let (sigops, p2sh_sigops) =
+        check::checked_mempool_sigop_counts(tx, spent_outputs, spent_pq_outputs)?;
 
     // Apply ZIP-317 policy before expensive cryptographic verification.
     // VerifiedUnminedTx::new() repeats this check to preserve its constructor invariant.
@@ -1968,29 +1906,17 @@ fn prepare_mempool_prechecks(
     Ok((fee, sigops, p2sh_sigops))
 }
 
-/// Runs CPU-bound post-quantum transaction preparation or signature-operation counting on the
-/// Rayon thread pool, so scanning and hashing large PQ unlock scripts never blocks a Tokio worker
-/// thread.
-async fn spawn_fifo_tx<T, F>(f: F) -> Result<T, TransactionError>
+/// Runs PQ work on Rayon and keeps transactions without PQ inputs on the calling thread.
+async fn run_transaction_work<T, F>(offload_pq: bool, f: F) -> Result<T, TransactionError>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T, TransactionError> + Send + 'static,
 {
-    #[cfg(test)]
-    let recorded_threads = tests::PQ_OFFLOAD_THREADS.try_with(Clone::clone).ok();
+    if !offload_pq {
+        return f();
+    }
 
-    primitives::spawn_fifo(move || {
-        #[cfg(test)]
-        if let Some(threads) = recorded_threads {
-            threads
-                .lock()
-                .expect("test thread recorder mutex is not poisoned")
-                .push((std::thread::current().id(), rayon::current_thread_index()));
-        }
-        f()
-    })
-    .await
-    .map_err(|_| {
+    primitives::spawn_fifo(f).await.map_err(|_| {
         BoxError::from(
             "threadpool unexpectedly dropped response channel sender. Is Zakura shutting down?",
         )

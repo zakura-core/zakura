@@ -32,6 +32,7 @@ Keep entries **newest-first**. Each row records:
 
 | Parameter | Location | Old → New | PR | Why |
 | --- | --- | --- | --- | --- |
+| `PQ_STANDARD_INPUT_SIZE` | `crates/zakura-chain/src/transaction/unmined/zip317.rs` | 160 → 800 bytes per action | [#3002](https://github.com/zakura-core/zakura/pull/3002) | ZIP 273 gives PQ input bytes one fifth the weight of legacy input bytes. |
 | `MAINNET_EOS_HEIGHT` | `crates/zakurad/src/components/sync/end_of_support.rs` | `3,660,343` → `3,678,627` | [#2980](https://github.com/zakura-core/zakura/pull/2980) | Match v1.9.1 ([#2951](https://github.com/zakura-core/zakura/pull/2951)) so builds from `main` stop halting on December 10. The first unsupported block, 3,678,628, projects to December 15 at 07:00:16 UTC from Mainnet block 3,652,810 at 25-second target spacing. Warnings start about three days earlier. |
 | `mempool.max_transaction_bytes` | `crates/zakurad/src/components/mempool/config.rs` | 250,000 → 320,000 bytes | [#2958](https://github.com/zakura-core/zakura/pull/2958) | Admit two fully signed 20-of-20 Bonsai inputs and a change output. |
 | `MAX_STANDARD_PQ_SCRIPTSIG_SIZE` | `crates/zakura-script/src/standard.rs` | 166,323 → 166,912 bytes | [#2955](https://github.com/zakura-core/zakura/pull/2955) | Allow 589 bytes for arguments alongside twenty signature pushes and a maximum-size body. |

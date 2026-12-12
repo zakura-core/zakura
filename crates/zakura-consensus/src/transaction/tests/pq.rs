@@ -19,7 +19,7 @@ use zakura_chain::{
     serialization::{ZcashDeserializeInto, ZcashSerialize},
     transaction::{
         v7::{BundleKind, V7Fields, ValueDeltas},
-        Hash, HashType, LockTime, Transaction,
+        zip317, Hash, HashType, LockTime, Transaction,
     },
     transparent::{
         self, Input, OutPoint, Output, PqInput, PqLock, PqOutput, PqParameters, Script, Utxo,
@@ -1856,6 +1856,8 @@ async fn the_mempool_accepts_a_twenty_of_twenty_pq_spend() {
     }
     body.extend([1, 20, 0x9c]); // Push 20, then OP_NUMEQUAL.
     let (transaction, coins) = relayed_pq_spend(&Code(body), 20);
+    // Twenty signature pushes and the threshold body give a 157,193-byte input.
+    assert_eq!(zip317::conventional_actions(&transaction), 197);
     verify_mempool(&transaction, coins)
         .await
         .expect("a signed 20-of-20 PQ input passes relay policy");
@@ -2186,11 +2188,13 @@ fn standard_p2pkh_script(hash: [u8; 20]) -> Script {
     Script::new(&bytes)
 }
 
-/// Builds a signed PQ-only v7 spend paying a standard P2PKH output and sufficient ZIP 317 fee
-/// (25,000 zatoshis >= 53 actions * 400 zat/action = 21,200 zatoshis) for mempool admission.
+/// Builds a signed single-key spend with a P2PKH output and optional PQ change.
 fn standard_signed_pq_only_spend(pq_output_value: Option<u64>) -> (Transaction, PqOutput) {
+    signed_pq_spend_with_fee(pq_output_value, 25_000)
+}
+
+fn signed_pq_spend_with_fee(pq_output_value: Option<u64>, fee: i64) -> (Transaction, PqOutput) {
     let coin = pq_coin(100_000);
-    let fee = 25_000i64;
     let pq_out_val = pq_output_value.unwrap_or(0);
     let legacy_out_val = 100_000 - (fee as u64) - pq_out_val;
     let pq_outputs = pq_output_value.map(pq_coin).into_iter().collect();
@@ -2238,6 +2242,31 @@ fn standard_signed_pq_only_spend(pq_output_value: Option<u64>) -> (Transaction, 
         .zcash_deserialize_into()
         .unwrap();
     (tx, coin)
+}
+
+#[tokio::test]
+async fn single_key_pq_spend_requires_ten_paid_actions_only_in_the_mempool() {
+    let _init_guard = zakura_test::init();
+    let net = network(Some(ACTIVATION));
+    for fee in [4_000, 3_999] {
+        let (tx, prev) = signed_pq_spend_with_fee(None, fee);
+        let coins = HashMap::from([(PQ_OUTPOINT, Utxo::new_pq(prev, Height(1), false))]);
+        verify_transaction(&tx, coins.clone(), &net, ACTIVATION, DateTime::<Utc>::MAX_UTC)
+            .await
+            .expect("block verification accepts either fee");
+
+        let result = verify_mempool_with(&tx, coins, &net, ACTIVATION).await;
+        if fee == 4_000 {
+            let Response::Mempool { transaction, .. } = result.unwrap() else {
+                panic!("expected a mempool response");
+            };
+            assert_eq!(transaction.conventional_actions, 10);
+            assert_eq!(transaction.unpaid_actions, 0);
+            assert_eq!(transaction.fee_weight_ratio, 1.0);
+        } else {
+            assert_eq!(result, Err(TransactionError::Zip317(zip317::Error::UnpaidActions)));
+        }
+    }
 }
 
 /// Exercises previous height (`h - 1`), NU8 height (`h`), and following height (`h + 1`)
@@ -3344,6 +3373,8 @@ async fn relay_policy_boundaries_vs_block_admission_for_pq_spends() {
         MAX_STANDARD_PQ_SCRIPTSIG_SIZE + 1,
     ] {
         let (tx, coin) = build_spend(&sized_body, 1, 21, Some(size), None, 500_000);
+        // Filler bytes get the same fee discount on either side of the relay limit.
+        assert_eq!(zip317::conventional_actions(&tx), 209);
         let coins = HashMap::from([(PQ_OUTPOINT, Utxo::new_pq(coin, Height(1), false))]);
         let relay = verify_mempool_with(&tx, coins.clone(), &net, ACTIVATION).await;
         if size == MAX_STANDARD_PQ_SCRIPTSIG_SIZE {

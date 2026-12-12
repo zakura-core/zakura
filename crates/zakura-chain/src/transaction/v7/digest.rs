@@ -206,21 +206,41 @@ impl V7Ref<'_> {
         hash_encoding(PQ_AUTH_PERSONALIZATION, |w| self.write_pq_auth(w))
     }
 
-    /// `txid_digest`: the transaction identifier.
-    pub(super) fn txid_digest(&self) -> [u8; 32] {
+    fn effects_root(&self) -> [u8; 32] {
         let mut effects = hasher(EFFECTS_BUNDLES_PERSONALIZATION);
         for (bundle, digest) in self.effects_digests() {
             write_bundle_id(&mut effects, bundle);
             effects.update(&digest);
         }
 
+        finalize_node_hash(effects)
+    }
+
+    pub(crate) fn proof_parts(&self) -> (Vec<u8>, Vec<[u8; 32]>) {
+        let header = [
+            V7_HEADER,
+            V7_VERSION_GROUP_ID,
+            self.consensus_branch_id(),
+            self.expiry_height.0,
+        ]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+        (
+            header,
+            vec![self.value_pool_deltas_digest(), self.effects_root()],
+        )
+    }
+
+    /// The transaction identifier.
+    pub(super) fn txid_digest(&self) -> [u8; 32] {
         let mut h = hasher(&branch_personalization(
             ZCASH_TX_PERSONALIZATION_PREFIX,
             self.consensus_branch_id(),
         ));
         h.update(&self.header_digest());
         h.update(&self.value_pool_deltas_digest());
-        h.update(&finalize_node_hash(effects));
+        h.update(&self.effects_root());
         finalize_node_hash(h)
     }
 

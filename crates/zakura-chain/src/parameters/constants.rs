@@ -113,5 +113,8 @@ pub mod activation_heights {
         /// The block height at which [`NU7`](crate::parameters::NetworkUpgrade::Nu7)
         /// activates on Mainnet, assigned by [ZIP 259](https://zips.z.cash/zip-0259).
         pub(in crate::parameters) const NU7: Height = Height(3_543_405);
+        /// The block height at which [`NU8`](crate::parameters::NetworkUpgrade::Nu8)
+        /// activates on Mainnet, assigned by [ZIP 280](https://zips.z.cash/zip-0280).
+        pub(in crate::parameters) const NU8: Height = Height(3_685_000);
     }
 }

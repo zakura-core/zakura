@@ -447,7 +447,7 @@ pub const MAX_ADDRS_IN_ADDRESS_BOOK: usize =
 pub const TIMESTAMP_TRUNCATION_SECONDS: u32 = 30 * 60;
 
 /// The Zcash network protocol version implemented by this crate, and advertised
-/// during connection setup: ZIP 204's NU8 Testnet version.
+/// during connection setup: ZIP 204's NU8 Mainnet version.
 ///
 /// The current protocol version is checked by our peers. If it is too old,
 /// newer peers will disconnect from us.
@@ -456,12 +456,10 @@ pub const TIMESTAMP_TRUNCATION_SECONDS: u32 = 30 * 60;
 /// network upgrades.
 ///
 /// ZIP 204 assigns NU8 170_200 on Testnet and 170_210 on Mainnet, as
-/// `Version::min_specified_for_upgrade` records. Testnet has an NU8 activation height
-/// and Mainnet does not, so this binary advertises the Testnet version. It meets the NU7
-/// minimum on every network (170_190 on Mainnet) and the NU8 minimum on Testnet and
-/// Regtest. It stays below the Mainnet NU8 minimum, so Mainnet NU8 nodes will disconnect
-/// this build once NU8 activates on Mainnet.
-pub const CURRENT_NETWORK_PROTOCOL_VERSION: Version = Version(170_200);
+/// `Version::min_specified_for_upgrade` records. Both networks schedule NU8, so this
+/// binary advertises the higher Mainnet version, which meets the NU8 minimum on every
+/// network.
+pub const CURRENT_NETWORK_PROTOCOL_VERSION: Version = Version(170_210);
 
 /// The default RTT estimate for peer responses.
 ///

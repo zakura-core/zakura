@@ -11,6 +11,12 @@ independently.
 
 ## [Unreleased]
 
+## [1.9.4] - 2026-12-13
+
+### Changed
+
+- Mainnet support ends after block 3,680,355, 12 hours later than v1.9.3, projected for December 15 at 19:00 UTC (11 AM Pacific). Actual timing depends on block production ([#3007](https://github.com/zakura-core/zakura/pull/3007)).
+
 ## [1.9.3] - 2026-12-10
 
 ### Changed

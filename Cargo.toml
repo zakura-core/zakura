@@ -74,7 +74,7 @@ clap = { version = "4.5", default-features = false, features = ["std", "help", "
 const-hex = "1.19.3"
 corosensei = "=0.3.4"
 criterion = { version = "0.8.2", default-features = false, features = ["rayon", "cargo_bench_support"] }
-curve25519-dalek = "4.1"
+curve25519-dalek = "5.1"
 derive-new = "0.7"
 ed25519-zebra = "4.2"
 equihash = { version = "=7.0.0-alpha.8", package = "zakura-equihash" }

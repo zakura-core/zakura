@@ -79,8 +79,7 @@ pub mod activation_heights {
         /// activates on Testnet.
         pub(in crate::parameters) const NU7: Height = Height(4_465_026);
         /// The block height at which [`NU8`](crate::parameters::NetworkUpgrade::Nu8)
-        /// activates on Testnet. The NU8 deployment ZIP draft leaves the Testnet height
-        /// to be determined.
+        /// activates on Testnet, assigned by [ZIP 280](https://zips.z.cash/zip-0280).
         pub(in crate::parameters) const NU8: Height = Height(4_726_000);
     }
 

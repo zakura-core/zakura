@@ -34,7 +34,8 @@ use crate::{
 
 use super::magic::Magic;
 
-/// Reserved network names that should not be allowed for configured Testnets.
+/// Reserved network names that should not be allowed for configured Testnets, in any ASCII case.
+/// A network's state directory is its lowercase name, so `testnet` would share public Testnet's state.
 pub const RESERVED_NETWORK_NAMES: [&str; 6] = [
     "Mainnet",
     "Testnet",
@@ -855,7 +856,10 @@ impl ParametersBuilder {
     ) -> Result<Self, ParametersBuilderError> {
         let network_name = network_name.to_string();
 
-        if RESERVED_NETWORK_NAMES.contains(&network_name.as_str()) {
+        if RESERVED_NETWORK_NAMES
+            .iter()
+            .any(|reserved_name| reserved_name.eq_ignore_ascii_case(&network_name))
+        {
             return Err(ParametersBuilderError::ReservedNetworkName {
                 network_name,
                 reserved_names: RESERVED_NETWORK_NAMES.to_vec(),

@@ -24,19 +24,23 @@ fn test_funding_stream_values() -> Result<(), Report> {
     let nu6_activation_height = Nu6.activation_height(network).unwrap();
     let nu6_1_activation_height = Nu6_1.activation_height(network).unwrap();
     let nu7_activation_height = Nu7.activation_height(network).unwrap();
+    let nu8_activation_height = Nu8.activation_height(network).unwrap();
 
     let dev_fund_height_range = network.all_funding_streams()[0].height_range();
     let nu6_fund_height_range = network.all_funding_streams()[1].height_range();
     let nu6_1_fund_height_range = network.all_funding_streams()[2].height_range();
+    let fdldf_fund_height_range = network.all_funding_streams()[3].height_range();
 
     let nu6_fund_end = Height(3_146_400);
-    // The ZIP 218 moved third halving, where the NU6.1 stream now ends.
-    let nu6_1_fund_end = Height(6_132_390);
+    // ZIP 1018 ends the NU6.1 Major Grants stream at NU8, and the FDLDF stream takes its share
+    // until the ZIP 218 moved third halving.
+    let fdldf_fund_end = Height(6_132_390);
 
     assert_eq!(canopy_activation_height, Height(1_046_400));
     assert_eq!(nu6_activation_height, Height(2_726_400));
     assert_eq!(nu6_1_activation_height, Height(3_146_400));
     assert_eq!(nu7_activation_height, Height(3_543_405));
+    assert_eq!(nu8_activation_height, Height(3_685_000));
 
     assert_eq!(dev_fund_height_range.start, canopy_activation_height);
     assert_eq!(dev_fund_height_range.end, nu6_activation_height);
@@ -45,7 +49,11 @@ fn test_funding_stream_values() -> Result<(), Report> {
     assert_eq!(nu6_fund_height_range.end, nu6_fund_end);
 
     assert_eq!(nu6_1_fund_height_range.start, nu6_1_activation_height);
-    assert_eq!(nu6_1_fund_height_range.end, nu6_1_fund_end);
+    assert_eq!(nu6_1_fund_height_range.end, nu8_activation_height);
+    assert_eq!(
+        fdldf_fund_height_range,
+        &(nu8_activation_height..fdldf_fund_end)
+    );
 
     assert_eq!(dev_fund_height_range.end, nu6_fund_height_range.start);
 
@@ -86,6 +94,13 @@ fn test_funding_stream_values() -> Result<(), Report> {
     );
     let expected_post_nu7_fund = expected_post_nu7_fund;
 
+    let mut expected_post_nu8_fund = expected_post_nu7_fund.clone();
+    let grants = expected_post_nu8_fund
+        .remove(&FundingStreamReceiver::MajorGrants)
+        .expect("the NU7 streams pay Major Grants");
+    expected_post_nu8_fund.insert(FundingStreamReceiver::Fdldf, grants);
+    let expected_post_nu8_fund = expected_post_nu8_fund;
+
     for height in [
         dev_fund_height_range.start.previous().unwrap(),
         dev_fund_height_range.start,
@@ -105,9 +120,12 @@ fn test_funding_stream_values() -> Result<(), Report> {
         nu7_activation_height.previous().unwrap(),
         nu7_activation_height,
         nu7_activation_height.next().unwrap(),
-        nu6_1_fund_height_range.end.previous().unwrap(),
-        nu6_1_fund_height_range.end,
-        nu6_1_fund_height_range.end.next().unwrap(),
+        nu8_activation_height.previous().unwrap(),
+        nu8_activation_height,
+        nu8_activation_height.next().unwrap(),
+        fdldf_fund_height_range.end.previous().unwrap(),
+        fdldf_fund_height_range.end,
+        fdldf_fund_height_range.end.next().unwrap(),
     ] {
         let fsv =
             funding_stream_values(height, network, block_subsidy(height, network, None)?).unwrap();
@@ -119,8 +137,10 @@ fn test_funding_stream_values() -> Result<(), Report> {
         } else if height < nu7_activation_height {
             // NU6 and NU6.1 funding streams are in the same halving and expected to have the same values
             assert_eq!(fsv, expected_nu6_fund);
-        } else if height < nu6_1_fund_end {
+        } else if height < nu8_activation_height {
             assert_eq!(fsv, expected_post_nu7_fund);
+        } else if height < fdldf_fund_end {
+            assert_eq!(fsv, expected_post_nu8_fund);
         } else {
             assert!(fsv.is_empty());
         }

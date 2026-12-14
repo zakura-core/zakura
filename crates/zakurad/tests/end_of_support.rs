@@ -22,7 +22,7 @@ use zakurad::components::sync::end_of_support::{
 
 /// The release supports this height and halts at the next block.
 fn last_supported_height() -> Height {
-    Height(3_678_627)
+    Height(3_728_739)
 }
 
 /// The number of blocks per day at the halt height, which is past the ZIP 259
@@ -132,9 +132,9 @@ fn end_of_support_date() {
     assert!(!logs.contains(EOS_WARN_MESSAGE_HEADER));
 }
 
-/// Keep Mainnet EOS within one target-spaced block of December 15, 2026 at 07:00 UTC.
+/// Keep Mainnet EOS within one target-spaced block of December 29, 2026 at 19:00 UTC.
 #[test]
-fn mainnet_end_of_support_targets_december_15() {
+fn mainnet_end_of_support_targets_december_29() {
     let network = Network::Mainnet;
     // Mainnet block 3,652,810 is the v1.9.1 release height. Its block
     // timestamp anchors the projection across later releases.
@@ -144,7 +144,7 @@ fn mainnet_end_of_support_targets_december_15() {
         .expect("the reference timestamp is valid");
     let reference_height = Height(3_652_810);
     let deadline = Utc
-        .with_ymd_and_hms(2026, 12, 15, 7, 0, 0)
+        .with_ymd_and_hms(2026, 12, 29, 19, 0, 0)
         .single()
         .expect("the EOS deadline is valid");
     let first_unsupported_height = end_of_support::end_of_support_height(&network)

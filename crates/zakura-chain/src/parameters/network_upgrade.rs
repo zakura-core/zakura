@@ -68,7 +68,7 @@ pub enum NetworkUpgrade {
     /// The Zcash protocol after the NU8 upgrade.
     ///
     /// This implementation covers a subset of the draft NU8 rules. NU8 activates on
-    /// Testnet and has no Mainnet activation height.
+    /// Testnet and Mainnet at the heights [ZIP 280](https://zips.z.cash/zip-0280) sets.
     #[serde(rename = "NU8")]
     Nu8,
 
@@ -151,6 +151,7 @@ pub(super) const MAINNET_ACTIVATION_HEIGHTS: &[(block::Height, NetworkUpgrade)] 
         (NU6_2, Nu6_2),
         (NU6_3, Nu6_3),
         (NU7, Nu7),
+        (NU8, Nu8),
     ]
 };
 /// Testnet network upgrade activation heights.

@@ -392,6 +392,7 @@ fn local_genesis_activation_coinbase_includes_lockbox_marker() -> anyhow::Result
 /// the limit.
 #[test]
 fn coinbase_tag_and_limit() {
+    use zakura_chain::transaction::v7::MAX_COINBASE_DATA_LEN;
     use zcash_address::ZcashAddress;
     use zcash_transparent::coinbase::{MAX_COINBASE_HEIGHT_LEN, MAX_COINBASE_SCRIPT_LEN};
 
@@ -416,20 +417,20 @@ fn coinbase_tag_and_limit() {
     );
 
     let net = Network::Mainnet;
-    let addr: ZcashAddress = default_miner_address(net.kind(), &MinerAddressType::Transparent)
-        .parse()
-        .expect("default miner address parses");
-
-    let params = |extra: Option<ExtraCoinbaseData>| {
+    let params_for = |net: &Network, extra: Option<ExtraCoinbaseData>| {
+        let addr: ZcashAddress = default_miner_address(net.kind(), &MinerAddressType::Transparent)
+            .parse()
+            .expect("default miner address parses");
         MinerParams::new(
-            &net,
+            net,
             Config {
-                miner_address: Some(addr.clone()),
+                miner_address: Some(addr),
                 extra_coinbase_data: extra,
                 ..Default::default()
             },
         )
     };
+    let params = |extra: Option<ExtraCoinbaseData>| params_for(&net, extra);
 
     // The marker is prepended whether or not `extra_coinbase_data` is set, so every
     // block Zakura builds is tagged. Without extra data, the coinbase data is exactly
@@ -456,23 +457,44 @@ fn coinbase_tag_and_limit() {
     // real coinbase builder at the maximum supported Zakura height.
     let max_tag = ExtraCoinbaseData::try_from("x".repeat(MAX_USER_COINBASE_DATA_LEN))
         .expect("maximum-length tag is valid");
-    let max_params = params(Some(max_tag)).expect("maximum-length tag fits miner params");
-    let max_coinbase = TransactionTemplate::new_coinbase(
-        &net,
-        Height::MAX,
-        &max_params,
-        Amount::zero(),
-        // NU7 is active at the maximum height, so the ZIP 234 subsidy needs a
-        // parent NSM value balance.
-        Some(Amount::zero()),
-        None,
-    )
-    .expect("maximum-length tag fits a coinbase transaction")
-    .data()
-    .as_ref()
-    .zcash_deserialize_into::<Transaction>()
-    .expect("maximum-length coinbase transaction deserializes");
-    let coinbase_script = max_coinbase.inputs()[0]
+    let max_coinbase = |net: &Network| {
+        let max_params =
+            params_for(net, Some(max_tag.clone())).expect("maximum-length tag fits miner params");
+        TransactionTemplate::new_coinbase(
+            net,
+            Height::MAX,
+            &max_params,
+            Amount::zero(),
+            // NU7 is active at the maximum height, so the ZIP 234 subsidy needs a
+            // parent NSM value balance.
+            Some(Amount::zero()),
+            None,
+        )
+        .expect("maximum-length tag fits a coinbase transaction")
+        .data()
+        .as_ref()
+        .zcash_deserialize_into::<Transaction>()
+        .expect("maximum-length coinbase transaction deserializes")
+    };
+
+    // NU8 is active on Mainnet at the maximum height, so the tag goes in the v7 coinbase data.
+    let v7_coinbase = max_coinbase(&net);
+    let coinbase_data = v7_coinbase
+        .v7_coinbase()
+        .expect("Mainnet builds a v7 coinbase after NU8")
+        .coinbase_data();
+    assert!(coinbase_data.len() <= MAX_COINBASE_DATA_LEN);
+
+    // A network without NU8 puts it in the transparent coinbase script, after the
+    // worst-case height.
+    let without_nu8 = Network::new_regtest(testnet::RegtestParameters {
+        activation_heights: ConfiguredActivationHeights {
+            nu7: Some(1),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let coinbase_script = max_coinbase(&without_nu8).inputs()[0]
         .coinbase_script()
         .expect("built coinbase input has a canonical script");
     assert!(

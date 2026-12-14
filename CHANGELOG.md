@@ -31,6 +31,18 @@ independently.
 - Mainnet support ends after block 3,728,739, projected for December 29 at 19:00 UTC (11 AM Pacific). Actual timing depends on block production ([#3008](https://github.com/zakura-core/zakura/pull/3008)).
 - Updated Common to 7.0.0-rc.1, which schedules NU8 on Mainnet and uses Bonsai 0.4.0-rc.3 for post-quantum transparent signatures ([#3008](https://github.com/zakura-core/zakura/pull/3008)).
 
+### Fixed
+
+- `getblocksubsidy` always includes `fundingstreams`, as an empty list when no
+  direct funding stream is active, which is the case from NU8 on Mainnet. Some
+  pool software, such as S-NOMP, reads the field unconditionally and would
+  otherwise stop at activation
+  ([#3012](https://github.com/zakura-core/zakura/pull/3012)).
+- The `zakura-rpc` client parses `getblocksubsidy` replies without
+  `fundingstreams`, and `getblock` and `getblockheader` replies without
+  `nextblockhash`, as at the chain tip
+  ([#3012](https://github.com/zakura-core/zakura/pull/3012)).
+
 ## [1.9.3] - 2026-12-10
 
 ### Changed

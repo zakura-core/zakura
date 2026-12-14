@@ -11,6 +11,39 @@ independently.
 
 ## [Unreleased]
 
+## [1.10.0] - 2026-12-14
+
+### Added
+
+- `mining.miner_address` accepts a Unified Address with a post-quantum (Bonsai)
+  receiver. From NU8, `getblocktemplate` and the internal miner pay the miner
+  reward to it as a post-quantum output of the v7 coinbase. An address that
+  also has an Orchard receiver is still paid through Ironwood, unless
+  `mempool.reject_shielded_pools` lists Ironwood. Before NU8, an address that
+  can only be paid through its post-quantum receiver fails to build a template
+  ([#3000](https://github.com/zakura-core/zakura/pull/3000)).
+
+### Changed
+
+- Mempool and mining policy now count one action per 800 post-quantum input bytes or 160 legacy transparent input bytes. A single-key Bonsai spend with one standard output now requires 4,000 zatoshis instead of 20,000
+  ([#3002](https://github.com/zakura-core/zakura/pull/3002)).
+- NU8 activates on Mainnet at height 3,685,000, expected around 03:15 UTC on December 17, 2026. Nodes now advertise protocol version 170210, ZIP 204's NU8 Mainnet version ([#3008](https://github.com/zakura-core/zakura/pull/3008)).
+- Mainnet support ends after block 3,728,739, projected for December 29 at 19:00 UTC (11 AM Pacific). Actual timing depends on block production ([#3008](https://github.com/zakura-core/zakura/pull/3008)).
+- Updated Common to 7.0.0-rc.1, which schedules NU8 on Mainnet and uses Bonsai 0.4.0-rc.3 for post-quantum transparent signatures ([#3008](https://github.com/zakura-core/zakura/pull/3008)).
+- Updated the managed zcashd sidecar to [v1.4.0](https://github.com/valargroup/zcashd/releases/tag/v1.4.0) for NU8. Operators running a separate sidecar must upgrade it alongside Zakura before activation ([#3013](https://github.com/zakura-core/zakura/pull/3013)).
+
+### Fixed
+
+- `getblocksubsidy` always includes `fundingstreams`, as an empty list when no
+  direct funding stream is active, which is the case from NU8 on Mainnet. Some
+  pool software, such as S-NOMP, reads the field unconditionally and would
+  otherwise stop at activation
+  ([#3012](https://github.com/zakura-core/zakura/pull/3012)).
+- The `zakura-rpc` client parses `getblocksubsidy` replies without
+  `fundingstreams`, and `getblock` and `getblockheader` replies without
+  `nextblockhash`, as at the chain tip
+  ([#3012](https://github.com/zakura-core/zakura/pull/3012)).
+
 ## [1.9.3] - 2026-12-10
 
 ### Changed

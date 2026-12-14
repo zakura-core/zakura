@@ -3098,7 +3098,7 @@ dependencies = [
 
 [[package]]
 name = "zakura"
-version = "1.9.3"
+version = "1.10.0"
 dependencies = [
  "base64",
  "bytes",
@@ -3180,9 +3180,9 @@ dependencies = [
 
 [[package]]
 name = "zakura-assets"
-version = "0.3659787.0"
+version = "0.3670187.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d9517e5a4c27572af561da067fc748bd0ea01b77acc6dbd4f6339bca0ddbe016"
+checksum = "d0b594b1c3d24f05db38b45b8631aab1837e20f0eb186e8f6a71f1bdfd1cb131"
 
 [[package]]
 name = "zakura-bellman"
@@ -3243,7 +3243,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-chain"
-version = "17.1.0"
+version = "17.2.0"
 dependencies = [
  "bech32",
  "bitflags",
@@ -3299,7 +3299,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-consensus"
-version = "20.1.0"
+version = "20.2.0"
 dependencies = [
  "blake2b_simd",
  "chrono",
@@ -3402,7 +3402,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-header-chain"
-version = "6.0.1"
+version = "6.1.0"
 dependencies = [
  "chrono",
  "criterion",
@@ -3455,7 +3455,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-mempool"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "chrono",
  "eyre",
@@ -3487,7 +3487,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-network"
-version = "20.0.0"
+version = "20.1.0"
 dependencies = [
  "bitflags",
  "blake2b_simd",
@@ -3857,7 +3857,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-script"
-version = "6.0.1"
+version = "6.0.2"
 dependencies = [
  "hex",
  "ripemd 0.1.3",
@@ -3964,7 +3964,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-state"
-version = "20.1.0"
+version = "20.2.0"
 dependencies = [
  "blake2b_simd",
  "chrono",
@@ -4078,7 +4078,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-utils"
-version = "2.5.1"
+version = "2.6.0"
 dependencies = [
  "clap",
  "eyre",

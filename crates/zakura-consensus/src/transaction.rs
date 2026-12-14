@@ -649,50 +649,65 @@ where
             // value it leaves, so it runs before any fee is read.
             zip248::check_spent_outputs(&tx, &spent_outputs, &spent_pq_outputs)?;
 
-            // WONTFIX: Return an error for Request::Block as well to replace this check in
-            //       the state once #2336 has been implemented?
-            if req.is_mempool() {
+            let offload_pq = has_pq_inputs(tx.as_ref(), &spent_pq_outputs);
+            let spent_outputs = Arc::new(spent_outputs);
+            let spent_pq_outputs = Arc::new(spent_pq_outputs);
+
+            let (block_utxos, mempool_prechecks) = if let Some(unmined_tx) = req.mempool_transaction() {
                 Self::check_maturity_height(&network, &req, &spent_utxos)?;
 
-                // Reject non-standard input scripts (oversized or non-push-only
-                // scriptSigs, high-sigop P2SH redeem scripts, and non-standard PQ
-                // inputs) and transactions above the standard sigop total, which
-                // counts legacy, P2SH and PQ signature operations once each, *before*
-                // doing expensive script verification, to avoid DoS attacks on the
-                // script interpreter.
-                check::mempool_standard_input_scripts(tx.as_ref(), &spent_outputs)?;
-                check::mempool_standard_pq_inputs(tx.as_ref(), &spent_pq_outputs)?;
-                check::mempool_standard_sigops(tx.as_ref(), &spent_outputs, &spent_pq_outputs)?;
-            }
-
-            let mempool_transaction = req.mempool_transaction();
-            let mut miner_fee = None;
-            if let Some(unmined_tx) = mempool_transaction.as_ref() {
-                // Apply ZIP-317 policy before expensive cryptographic verification.
-                // VerifiedUnminedTx::new() repeats this check to preserve its constructor
-                // invariant.
-                let fee = Self::miner_fee(tx.as_ref(), &spent_utxos)?;
-                let unpaid_actions = transaction::zip317::unpaid_actions(unmined_tx, fee);
-
-                transaction::zip317::mempool_checks(unpaid_actions, fee, unmined_tx.size())?;
-                miner_fee = Some(fee);
+                // Share the spent outputs with the sighash cache. Only block requests
+                // need the UTXO map after the prechecks.
+                let prechecks = {
+                    let spent_outputs = spent_outputs.clone();
+                    let spent_pq_outputs = spent_pq_outputs.clone();
+                    let unmined_tx = unmined_tx.clone();
+                    run_transaction_work(offload_pq, move || {
+                        prepare_mempool_prechecks(
+                            &unmined_tx,
+                            &spent_utxos,
+                            &spent_outputs,
+                            &spent_pq_outputs,
+                        )
+                    })
+                    .await?
+                };
 
                 // Reject unknown anchors and already-spent nullifiers before dispatching
                 // cryptographic work to the verifiers shared with block verification.
                 let response = state
                     .clone()
                     .oneshot(zs::Request::CheckBestChainTipNullifiersAndAnchors(
-                        unmined_tx.clone(),
+                        unmined_tx,
                     ))
                     .await?;
                 assert!(
                     response == zs::Response::ValidBestChainTipNullifiersAndAnchors,
                     "unexpected response to CheckBestChainTipNullifiersAndAnchors request"
                 );
-            }
+                (None, Some(prechecks))
+            } else {
+                (Some(spent_utxos), None)
+            };
 
-            let cached_ffi_transaction =
-                Arc::new(CachedFfiTransaction::new_for_network(tx.clone(), Arc::new(spent_outputs), Arc::new(spent_pq_outputs), &network, req.height()).map_err(|_| TransactionError::UnsupportedByNetworkUpgrade(tx.version(), nu))?);
+            let cached_ffi_transaction = {
+                let tx = tx.clone();
+                let network = network.clone();
+                let height = req.height();
+                run_transaction_work(offload_pq, move || {
+                    let version = tx.version();
+                    CachedFfiTransaction::new_for_network(
+                        tx,
+                        spent_outputs,
+                        spent_pq_outputs,
+                        &network,
+                        height,
+                    )
+                    .map(Arc::new)
+                    .map_err(|_| TransactionError::UnsupportedByNetworkUpgrade(version, nu))
+                })
+                .await?
+            };
 
             tracing::trace!(?tx_id, "got state UTXOs");
 
@@ -752,43 +767,51 @@ where
 
             tracing::trace!(?tx_id, "finished async checks");
 
-            // Mempool fees were calculated before the expensive async checks.
-            // Calculate the fee here only for non-coinbase block transactions.
-            if miner_fee.is_none() && !tx.is_coinbase() {
-                miner_fee = Some(Self::miner_fee(tx.as_ref(), &spent_utxos)?);
-            }
-
-            let sigops = tx.sigops();
-
             let rsp = match req {
-                Request::Block { .. } => Response::Block {
-                    tx_id,
-                    miner_fee,
+                Request::Block { .. } => {
+                    let miner_fee = if tx.is_coinbase() {
+                        None
+                    } else {
+                        Some(miner_fee_for_transaction(
+                            tx.as_ref(),
+                            &block_utxos.expect("block requests retain spent UTXOs"),
+                        )?)
+                    };
+
                     // In block validation, the consensus sigop total must include P2SH
                     // redeem-script sigops, matching zcashd's `ConnectBlock` which sums
                     // `GetLegacySigOpCount` and `GetP2SHSigOpCount` per transaction before
                     // comparing against `MAX_BLOCK_SIGOPS`. Coinbase inputs contribute zero P2SH
                     // sigops. See
                     // <https://github.com/ZcashFoundation/zebra/security/advisories/GHSA-jv4h-j224-23cc>.
-                    sigops: sigops.saturating_add(cached_ffi_transaction.p2sh_sigops()),
-                },
+                    let sigops = run_transaction_work(offload_pq, move || {
+                        Ok(tx.sigops().saturating_add(cached_ffi_transaction.p2sh_sigops()))
+                    })
+                    .await?;
+
+                    Response::Block {
+                        tx_id,
+                        miner_fee,
+                        sigops,
+                    }
+                }
                 Request::Mempool { transaction: tx, .. } => {
-                    // TODO: `spent_outputs` may not align with `tx.inputs()` when a transaction
-                    // spends both chain and mempool UTXOs (mempool outputs are appended last by
-                    // `spent_utxos()`), causing policy checks to pair the wrong input with
-                    // the wrong spent output.
-                    // https://github.com/ZcashFoundation/zebra/issues/10346
+                    let (miner_fee, sigops, p2sh_sigops) =
+                        mempool_prechecks.expect("mempool requests run prechecks");
                     let spent_outputs = cached_ffi_transaction.all_previous_outputs().clone();
                     let transaction = VerifiedUnminedTx::new(
                         tx,
-                        miner_fee.expect("fee should have been checked earlier"),
+                        miner_fee,
                         sigops,
-                        cached_ffi_transaction.p2sh_sigops(),
+                        p2sh_sigops,
                         spent_outputs.into(),
                     )?;
 
-                    Response::Mempool { transaction, spent_mempool_outpoints }
-                },
+                    Response::Mempool {
+                        transaction,
+                        spent_mempool_outpoints,
+                    }
+                }
             };
 
             Ok(rsp)
@@ -831,29 +854,6 @@ where
             Ok(median_time_past)
         } else {
             unreachable!("Request::BestChainNextMedianTimePast always responds with BestChainNextMedianTimePast")
-        }
-    }
-
-    /// Calculates the fee a non-coinbase transaction pays to the miner.
-    ///
-    /// A v7 transaction states its fee in its fee bundle (ZIP 2002). The ZIP 248 checks
-    /// have already established that its deltas balance and that its transparent delta
-    /// matches its spent outputs, so the stated fee equals the value the transaction
-    /// leaves. Earlier versions pay what their value balance leaves.
-    fn miner_fee(
-        tx: &Transaction,
-        spent_utxos: &HashMap<transparent::OutPoint, transparent::Utxo>,
-    ) -> Result<Amount<NonNegative>, TransactionError> {
-        if let Some(fields) = tx.v7_fields() {
-            return (-fields.value_deltas.fee)
-                .constrain()
-                .map_err(|_| TransactionError::IncorrectFee);
-        }
-        match tx.value_balance(spent_utxos) {
-            Ok(value_balance) => value_balance
-                .remaining_transaction_value()
-                .map_err(|_| TransactionError::IncorrectFee),
-            Err(_) => Err(TransactionError::IncorrectFee),
         }
     }
 
@@ -1843,6 +1843,84 @@ where
 
         async_checks
     }
+}
+
+/// Returns `true` if `tx` or `spent_pq_outputs` carries post-quantum (PQ) transparent inputs,
+/// whose unlock scripts can reach up to ~2 MB and must be scanned and hashed off the Tokio
+/// runtime threads.
+fn has_pq_inputs(tx: &Transaction, spent_pq_outputs: &[transparent::PqOutput]) -> bool {
+    !spent_pq_outputs.is_empty() || !tx.pq_inputs().is_empty()
+}
+
+/// Calculates the fee a non-coinbase transaction pays to the miner.
+///
+/// A v7 transaction states its fee in its fee bundle (ZIP 2002). The ZIP 248 checks
+/// have already established that its deltas balance and that its transparent delta
+/// matches its spent outputs, so the stated fee equals the value the transaction
+/// leaves. Earlier versions pay what their value balance leaves.
+fn miner_fee_for_transaction(
+    tx: &Transaction,
+    spent_utxos: &HashMap<transparent::OutPoint, transparent::Utxo>,
+) -> Result<Amount<NonNegative>, TransactionError> {
+    if let Some(fields) = tx.v7_fields() {
+        return (-fields.value_deltas.fee)
+            .constrain()
+            .map_err(|_| TransactionError::IncorrectFee);
+    }
+    match tx.value_balance(spent_utxos) {
+        Ok(value_balance) => value_balance
+            .remaining_transaction_value()
+            .map_err(|_| TransactionError::IncorrectFee),
+        Err(_) => Err(TransactionError::IncorrectFee),
+    }
+}
+
+/// Validates standardness, signature-operation limits, and ZIP-317 fee policy for a mempool
+/// transaction, returning `(miner_fee, legacy_sigops, p2sh_and_pq_sigops)` so the response
+/// does not re-scan post-quantum scripts on Tokio.
+fn prepare_mempool_prechecks(
+    unmined_tx: &UnminedTx,
+    spent_utxos: &HashMap<transparent::OutPoint, transparent::Utxo>,
+    spent_outputs: &[transparent::Output],
+    spent_pq_outputs: &[transparent::PqOutput],
+) -> Result<(Amount<NonNegative>, u32, u32), TransactionError> {
+    let tx = unmined_tx.transaction();
+
+    // Reject non-standard input scripts (oversized or non-push-only scriptSigs,
+    // high-sigop P2SH redeem scripts, and non-standard PQ inputs) and transactions
+    // above the standard sigop total, which counts legacy, P2SH and PQ signature
+    // operations once each, *before* doing expensive script verification, to avoid
+    // DoS attacks on the script interpreter.
+    check::mempool_standard_input_scripts(tx, spent_outputs)?;
+    check::mempool_standard_pq_inputs(tx, spent_pq_outputs)?;
+
+    let (sigops, p2sh_sigops) =
+        check::checked_mempool_sigop_counts(tx, spent_outputs, spent_pq_outputs)?;
+
+    // Apply ZIP-317 policy before expensive cryptographic verification.
+    // VerifiedUnminedTx::new() repeats this check to preserve its constructor invariant.
+    let fee = miner_fee_for_transaction(tx, spent_utxos)?;
+    let unpaid_actions = transaction::zip317::unpaid_actions(unmined_tx, fee);
+    transaction::zip317::mempool_checks(unpaid_actions, fee, unmined_tx.size())?;
+
+    Ok((fee, sigops, p2sh_sigops))
+}
+
+/// Runs PQ work on Rayon and keeps transactions without PQ inputs on the calling thread.
+async fn run_transaction_work<T, F>(offload_pq: bool, f: F) -> Result<T, TransactionError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, TransactionError> + Send + 'static,
+{
+    if !offload_pq {
+        return f();
+    }
+
+    primitives::spawn_fifo(f).await.map_err(|_| {
+        BoxError::from(
+            "threadpool unexpectedly dropped response channel sender. Is Zakura shutting down?",
+        )
+    })?
 }
 
 /// A set of unordered asynchronous checks that should succeed.

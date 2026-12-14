@@ -3454,7 +3454,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-mempool"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "chrono",
  "eyre",
@@ -3856,7 +3856,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-script"
-version = "6.0.1"
+version = "6.0.2"
 dependencies = [
  "hex",
  "ripemd 0.1.3",

@@ -293,6 +293,8 @@ zcash_net_peers_connected{user_agent="/Gone:1.0/",remote_version="170160"} 0
                 length = int(self.headers.get("Content-Length", "0"))
                 payload = json.loads(self.rfile.read(length).decode())
                 method = payload.get("method")
+                if hasattr(outer, "rpc_failure"):
+                    return self.reply(500, json.dumps({"error": outer.rpc_failure}).encode())
                 if method in outer.rpc_results:
                     body = json.dumps({
                         "jsonrpc": "2.0",
@@ -364,6 +366,21 @@ zcash_net_peers_connected{user_agent="/Gone:1.0/",remote_version="170160"} 0
             Path(script).unlink()
         self.assertEqual(completed.returncode, 0, completed.stderr)
         return json.loads(completed.stdout)
+
+    def test_only_zcashd_warmup_reports_a_safe_startup_phase(self):
+        for kind, code, message, phase in (
+            ("zcashd", -28, "Loading block index...", "Loading block index..."),
+            ("zcashd", -28, "private text", "Starting..."),
+            ("zcashd", -1, "private text", None),
+            ("zebra", -28, "private text", None),
+        ):
+            with self.subTest(kind=kind, code=code, phase=phase):
+                self.rpc_failure = {"code": code, "message": message}
+                probe = self.run_probe(rpc_url="http://" + self.endpoint, probe_kind=kind)
+                self.assertEqual(probe.get("rpc_warmup", False), phase is not None)
+                self.assertNotIn("private text", probe["rpc_error"])
+                if phase:
+                    self.assertIn(phase, probe["rpc_error"])
 
     def test_metrics_scrape_keeps_only_allowlisted_series(self):
         probe = self.run_probe(metrics_endpoint=self.endpoint)

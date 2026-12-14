@@ -805,8 +805,26 @@ def rpc_call(method, params=None):
         headers=rpc_headers(),
         method="POST",
     )
-    with urllib.request.urlopen(request, timeout=6) as response:
-        payload = json.loads(response.read().decode())
+    try:
+        with urllib.request.urlopen(request, timeout=6) as response:
+            payload = json.loads(response.read().decode())
+    except urllib.error.HTTPError as exc:
+        if probe_kind != "zcashd" or exc.code != 500 or method != "getblockchaininfo":
+            raise
+        try:
+            # A warmup reply fits in 4 KiB. Limit reads from other HTTP failures.
+            with exc:
+                reply = json.loads(exc.read(4096))
+        except (ValueError, RecursionError):
+            reply = None
+        error = reply.get("error") if isinstance(reply, dict) else None
+        if not isinstance(error, dict) or type(error.get("code")) is not int or error["code"] != -28:
+            raise
+        out["rpc_warmup"] = True
+        message = error.get("message")
+        if message not in ("Loading block index...", "Scanning wallet history for Ironwood payments..."):
+            message = "Starting..."
+        raise RuntimeError("zcashd: " + message) from None
     if payload.get("error"):
         raise RuntimeError(str(payload["error"]))
     return payload.get("result")
@@ -1857,6 +1875,7 @@ class ClusterCollector:
             "healthy": healthy,
             "health": health,
             "detail": detail,
+            "rpc_warmup": probe.get("rpc_warmup") is True,
             "commit": probe.get("commit") or "",
             "block_hash": block_hash,
             "previous_hash": previous_block_hash,

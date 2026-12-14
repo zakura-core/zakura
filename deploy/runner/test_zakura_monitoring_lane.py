@@ -133,6 +133,36 @@ class LaneCase(unittest.TestCase):
 
 
 class TransitionTests(LaneCase):
+    def warmup(self, elapsed, kind="loading_index", until=None):
+        at = NOW + elapsed
+        self.step(monitor.ProbeResult(
+            True, "fail", "zcashd_getconnectioncount", kind, {}, at,
+            "active" if until else "missing", until, completed_at=at,
+        ), now=at)
+
+    def test_warmup_grace_spans_deploy_cleanup_phase_changes_and_restart(self):
+        self.warmup(0, until=NOW + 1200)
+        self.agent = self.make_agent()
+        self.warmup(899, "scanning_wallet")
+        self.assertEqual(self.posted, [])
+        self.warmup(900, "scanning_wallet")
+        self.assertEqual(len(self.posted), 1)
+        self.assertIn("scanning wallet", self.posted[0])
+        self.warmup(960)
+        self.step(passing(at=NOW + 970), now=NOW + 970)
+        self.assertEqual(len(self.posted), 2)
+        self.warmup(1000)
+        self.assertEqual(len(self.posted), 2)
+
+    def test_other_failures_interrupt_warmup_and_only_a_pass_recovers(self):
+        self.warmup(0)
+        self.step(failing("zcashd_process", at=NOW + 1), now=NOW + 1)
+        self.assertEqual(len(self.posted), 1)
+        self.warmup(2)
+        self.assertEqual(len(self.posted), 1)
+        self.step(passing(at=NOW + 3), now=NOW + 3)
+        self.assertEqual(len(self.posted), 2)
+
     def test_live_consumption_samples_clock_after_collecting_result(self):
         wall = [NOW]
         def poll():
@@ -601,6 +631,14 @@ def outcome_dict(nonce="n", status="pass", predicate="in_sync", observed_at=NOW,
 class ParseTests(unittest.TestCase):
     def parse(self, result, nonce="n"):
         return monitor.parse_probe_output(result, nonce, NOW - 5, NOW + 5, 10)
+
+    def test_warmup_requires_a_zcashd_rpc_predicate(self):
+        for predicate, valid in (("zcashd_process", False), ("zakura_getblockcount", False),
+                                 ("zcashd_getconnectioncount", True), ("zcashd_getblockcount", True)):
+            result = self.parse(bounded(outcome_dict(
+                status="fail", predicate=predicate, error_kind="rpc_warmup",
+            )))
+            self.assertEqual(result.valid, valid)
 
     def test_valid_pass(self):
         result = self.parse(bounded(outcome_dict()))

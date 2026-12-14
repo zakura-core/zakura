@@ -365,6 +365,37 @@ fn test_get_block_1() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// The node omits `nextblockhash` at the chain tip, `finalorchardroot` before NU5 and empty
+/// note commitment trees, so a client must parse verbose blocks and headers without them.
+#[test]
+fn test_get_block_and_header_parse_without_omitted_fields() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut json: serde_json::Value = serde_json::from_str(GET_BLOCK_RESPONSE_1)?;
+    let object = json.as_object_mut().expect("the block is an object");
+    object.remove("nextblockhash");
+    object.remove("finalorchardroot");
+    object.insert("trees".into(), serde_json::json!({}));
+
+    let GetBlockResponse::Object(block) = serde_json::from_value(json)? else {
+        panic!("the test response is a verbose block object");
+    };
+    assert_eq!(block.next_block_hash(), None);
+    assert_eq!(block.final_orchard_root(), None);
+    assert_eq!(block.trees(), GetBlockTrees::new(0, 0, None));
+
+    let mut json = serde_json::to_value(BlockHeaderObject::default())?;
+    json.as_object_mut()
+        .expect("the header is an object")
+        .remove("nextblockhash");
+
+    let GetBlockHeaderResponse::Object(header) = serde_json::from_value(json)? else {
+        panic!("the test response is a verbose header object");
+    };
+    assert_eq!(header.next_block_hash(), None);
+
+    Ok(())
+}
+
 #[test]
 fn test_get_block_trees_serializes_empty_ironwood() -> Result<(), Box<dyn std::error::Error>> {
     let trees = GetBlockTrees::new(0, 2, None);

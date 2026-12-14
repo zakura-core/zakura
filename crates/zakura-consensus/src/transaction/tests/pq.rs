@@ -422,9 +422,8 @@ async fn the_nu8_boundary_resets_the_mempool_and_gates_pq_spends_across_a_reorg(
     }
 }
 
-/// Mainnet schedules no NU8, so it never activates PQ entries. The default Testnet and a
-/// configured Testnet activate them at their own NU8 heights: a block one below it rejects
-/// the PQ spend, and a block at it accepts the spend.
+/// The default Testnet and a configured Testnet activate PQ entries at their own NU8
+/// heights: a block one below it rejects the PQ spend, and a block at it accepts the spend.
 ///
 /// The block below the default Testnet's NU8 height follows NU7, whose branch ID the spend
 /// does not carry. The configured Testnet activates every upgrade at its NU8 height, so
@@ -432,10 +431,6 @@ async fn the_nu8_boundary_resets_the_mempool_and_gates_pq_spends_across_a_reorg(
 #[tokio::test]
 async fn pq_entries_follow_each_networks_nu8_height() {
     let _init_guard = zakura_test::init();
-    assert_eq!(
-        NetworkUpgrade::Nu8.activation_height(&Network::Mainnet),
-        None
-    );
     let spend = testnet_spend();
     for (network, nu8, below_nu8) in [
         (

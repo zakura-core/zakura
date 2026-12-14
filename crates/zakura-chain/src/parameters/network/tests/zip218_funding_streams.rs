@@ -49,10 +49,12 @@ const REVISION_2: usize = 2;
 
 /// Returns a configured network with the Mainnet activation heights and NU7 at `nu7`,
 /// replacing the built-in ZIP 259 Mainnet activation height (or removing it for `None`).
+/// It drops Mainnet's NU8, so ZIP 1018 doesn't split the streams these NU7 cases check.
 pub(super) fn mainnet_with_nu7(nu7: Option<u32>) -> Network {
     let mut activation_heights: testnet::ConfiguredActivationHeights =
         Network::Mainnet.activation_list().into();
     activation_heights.nu7 = nu7;
+    activation_heights.nu8 = None;
 
     testnet::Parameters::build()
         .with_activation_heights(activation_heights)
@@ -329,16 +331,21 @@ fn nu7_adjusted_funding_stream_height_cases() {
 fn revision_2_funding_streams_end_at_the_zip_218_third_halving() {
     let _init_guard = zakura_test::init();
 
-    // The built-in Mainnet Revision 2 stream ends at the ZIP 218 moved third halving.
+    // The built-in Mainnet Revision 2 streams run to the ZIP 218 moved third halving. ZIP 1018
+    // ends the Major Grants stream at NU8, and the FDLDF stream runs from there to the halving.
     let mainnet_streams = Network::Mainnet.all_funding_streams();
-    assert_eq!(mainnet_streams.len(), 3);
+    assert_eq!(mainnet_streams.len(), 4);
     assert_eq!(
         mainnet_streams[REVISION_2].height_range(),
-        &(activation_heights::mainnet::NU6_1
+        &(activation_heights::mainnet::NU6_1..activation_heights::mainnet::NU8),
+    );
+    assert_eq!(
+        mainnet_streams[REVISION_2 + 1].height_range(),
+        &(activation_heights::mainnet::NU8
             ..height_for_halving(3, &Network::Mainnet).expect("the halving has a height")),
     );
     assert_eq!(
-        mainnet_streams[REVISION_2].height_range().end,
+        mainnet_streams[REVISION_2 + 1].height_range().end,
         Height(6_132_390)
     );
     assert_eq!(mainnet_streams, &*mainnet::FUNDING_STREAMS);
@@ -530,8 +537,9 @@ fn testnet_network_with_nu8(nu7: u32, nu8: u32) -> Network {
 }
 
 /// From NU8, the FDLDF lockbox takes the Major Grants share until the end of the
-/// Revision 2 streams at the third halving. Before NU8, Major Grants keeps its addresses,
-/// and networks without NU8 don't change.
+/// Revision 2 streams at the third halving. Before NU8, Major Grants keeps its addresses.
+/// Mainnet's NU8 is before that end, so Mainnet splits. The default Testnet's NU8 is after
+/// it, so the default Testnet doesn't change.
 #[test]
 fn fdldf_takes_the_major_grants_share_from_nu8() {
     use FundingStreamReceiver::*;
@@ -571,13 +579,26 @@ fn fdldf_takes_the_major_grants_share_from_nu8() {
     pays(end.0 - 1, &[(Fdldf, 8_000_000), (Deferred, 12_000_000)]);
     pays(end.0, &[]);
 
-    for network in [Network::Mainnet, Network::new_default_testnet()] {
-        assert_eq!(network.all_funding_streams().len(), 3);
-        assert!(network
-            .all_funding_streams()
-            .iter()
-            .all(|streams| streams.recipient(Fdldf).is_none()));
-    }
+    let default_testnet = Network::new_default_testnet();
+    assert_eq!(default_testnet.all_funding_streams().len(), 3);
+    assert!(default_testnet
+        .all_funding_streams()
+        .iter()
+        .all(|streams| streams.recipient(Fdldf).is_none()));
+
+    let mainnet_nu8 = activation_heights::mainnet::NU8;
+    let mainnet_values = |height: Height| {
+        funding_stream_values(height, &Network::Mainnet, subsidy).expect("values fit")
+    };
+    let before = mainnet_values(mainnet_nu8.previous().expect("NU8 is not genesis"));
+    assert!(before.contains_key(&MajorGrants) && !before.contains_key(&Fdldf));
+    let after = mainnet_values(mainnet_nu8);
+    assert_eq!(after.get(&Fdldf), before.get(&MajorGrants));
+    assert_eq!(after.get(&Deferred), before.get(&Deferred));
+    assert!(!after.contains_key(&MajorGrants));
+    let last = mainnet_values(Height(6_132_389));
+    assert_eq!(last.get(&Fdldf), after.get(&Fdldf));
+    assert!(mainnet_values(Height(6_132_390)).is_empty());
 }
 
 #[test]
@@ -607,11 +628,19 @@ fn moved_heights_keep_their_address_period() {
         assert_eq!(period(new_end), old_period(TESTNET_THIRD_HALVING));
     }
 
-    // The Mainnet Revision 2 stream still needs exactly its 36 recipient addresses,
-    // both with the built-in moved end and with the pre-ZIP 218 end without NU7.
+    // The Mainnet Revision 2 stream still has exactly the 36 recipient addresses its full
+    // range needs, both with the ZIP 218 moved end and with the pre-ZIP 218 end without NU7.
+    // ZIP 1018 ends it at NU8 but keeps its addresses.
     let mainnet_revision_2 = &mainnet::FUNDING_STREAMS[REVISION_2];
     assert_eq!(
-        required_addresses(mainnet_revision_2.height_range(), &Network::Mainnet),
+        mainnet_revision_2.height_range().end,
+        activation_heights::mainnet::NU8,
+    );
+    assert_eq!(
+        required_addresses(
+            &(activation_heights::mainnet::NU6_1..Height(6_132_390)),
+            &Network::Mainnet
+        ),
         36,
     );
     assert_eq!(

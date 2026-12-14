@@ -261,12 +261,11 @@ mod test {
         }
     }
 
-    /// Checks that Zakura advertises ZIP 204's NU8 Testnet version. It meets the minimum
+    /// Checks that Zakura advertises ZIP 204's NU8 Mainnet version. It meets the minimum
     /// of the latest upgrade scheduled on every network, and of NU8 on any Regtest that
-    /// schedules it. It stays below the Mainnet NU8 minimum, because Mainnet has no NU8
-    /// activation height.
+    /// schedules it.
     #[test]
-    fn current_protocol_version_is_the_nu8_testnet_version() {
+    fn current_protocol_version_is_the_nu8_mainnet_version() {
         let _init_guard = zakura_test::init();
 
         let testnet = Network::new_default_testnet();
@@ -274,7 +273,10 @@ mod test {
 
         assert_eq!(
             CURRENT_NETWORK_PROTOCOL_VERSION,
-            Version::min_specified_for_upgrade(&testnet, Nu8)
+            Version::min_specified_for_upgrade(&Mainnet, Nu8)
+        );
+        assert!(
+            Version::min_specified_for_upgrade(&testnet, Nu8) <= CURRENT_NETWORK_PROTOCOL_VERSION
         );
         assert!(
             Version::min_specified_for_upgrade(&regtest, Nu8) <= CURRENT_NETWORK_PROTOCOL_VERSION
@@ -285,11 +287,6 @@ mod test {
                     <= CURRENT_NETWORK_PROTOCOL_VERSION
             );
         }
-
-        assert_eq!(Nu8.activation_height(&Mainnet), None);
-        assert!(
-            CURRENT_NETWORK_PROTOCOL_VERSION < Version::min_specified_for_upgrade(&Mainnet, Nu8)
-        );
     }
 
     /// Checks the NU7 protocol versions against the ZIP 204 assignment rule.

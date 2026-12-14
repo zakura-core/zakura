@@ -290,10 +290,9 @@ fn full_activation_list_contains_all_upgrades() {
     let network = Network::Mainnet;
     let full_list = network.full_activation_list();
 
-    // ZIP 259 schedules every upgrade through NU7 on Mainnet. NU8 has no
-    // Mainnet height yet.
+    // ZIP 259 and ZIP 280 schedule every upgrade through NU8 on Mainnet.
     let scheduled: Vec<_> = NetworkUpgrade::iter()
-        .filter(|nu| *nu <= NetworkUpgrade::Nu7)
+        .filter(|nu| *nu <= NetworkUpgrade::Nu8)
         .collect();
     let listed: Vec<_> = full_list.into_iter().map(|(_, nu)| nu).collect();
     assert_eq!(listed, scheduled);

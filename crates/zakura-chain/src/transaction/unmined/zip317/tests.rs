@@ -9,6 +9,7 @@ use crate::{
     amount::NonNegative,
     block::Height,
     parameters::NetworkUpgrade,
+    serialization::ZcashSerialize,
     transaction::{LockTime, Transaction, UnminedTx},
 };
 
@@ -130,7 +131,7 @@ fn zip317_counts_ironwood_actions() {
         outputs: Vec::new(),
         sapling_shielded_data: None,
         orchard_shielded_data: None,
-        ironwood_shielded_data: Some(ironwood_shielded_data),
+        ironwood_shielded_data: Some(ironwood_shielded_data.clone()),
     };
 
     assert_eq!(conventional_actions(&transaction), 3);
@@ -138,6 +139,18 @@ fn zip317_counts_ironwood_actions() {
         conventional_fee(&transaction),
         Amount::<NonNegative>::try_from(1_200).unwrap()
     );
+
+    // Add the one PQ action before applying the two-action minimum.
+    let mut mixed = pq_only_transaction(1, 755, 0);
+    let Transaction::V7 {
+        ironwood_shielded_data: data,
+        ..
+    } = &mut mixed
+    else {
+        unreachable!()
+    };
+    *data = Some(Box::new(ironwood_shielded_data));
+    assert_eq!(conventional_actions(&mixed), 4);
 }
 
 /// A v7 transaction whose only transparent parts are `inputs` PQ inputs, each with a
@@ -217,11 +230,39 @@ fn legacy_inputs_use_160_bytes_per_action_across_versions() {
 fn zip317_counts_pq_inputs_and_outputs() {
     // Five 42-byte outputs are 210 bytes, which is seven 34-byte standard outputs.
     assert_eq!(conventional_actions(&pq_only_transaction(0, 0, 5)), 7);
-    // A PQ input is 42 bytes plus its script with its length prefix: three with 117-byte
-    // scripts are 480 bytes, three 160-byte standard inputs, and one more script byte
-    // each pushes the total past that.
-    assert_eq!(conventional_actions(&pq_only_transaction(3, 117, 0)), 3);
-    assert_eq!(conventional_actions(&pq_only_transaction(3, 118, 0)), 4);
+    // Three 755-byte scripts plus 45 bytes each exactly fill 2,400 bytes.
+    assert_eq!(conventional_actions(&pq_only_transaction(3, 755, 0)), 3);
+    assert_eq!(conventional_actions(&pq_only_transaction(3, 756, 0)), 4);
+}
+
+#[test]
+fn zip317_rounds_once_across_transparent_inputs() {
+    use crate::transparent::{Input, OutPoint, Script};
+
+    for (script_len, actions) in [(1_460, 3), (1_461, 4)] {
+        let mut tx = pq_only_transaction(1, script_len, 0);
+        let Transaction::V7 { inputs, .. } = &mut tx else {
+            unreachable!()
+        };
+        // 179 legacy bytes and 1,505 PQ bytes exactly fill three actions.
+        inputs.push(Input::PrevOut {
+            outpoint: OutPoint {
+                hash: crate::transaction::Hash([2; 32]),
+                index: 0,
+            },
+            sequence: u32::MAX,
+            unlock_script: Script::new(&[0x51; 136]),
+        });
+        assert_eq!(conventional_actions(&tx), actions);
+    }
+
+    // 801 + 1,599 bytes also fill three actions. Rounding each input would charge four.
+    let mut tx = pq_only_transaction(2, 756, 0);
+    let Transaction::V7 { v7_fields, .. } = &mut tx else {
+        unreachable!()
+    };
+    v7_fields.pq_inputs[1].unlock_script = Script::new(&[0x51; 1_554]);
+    assert_eq!(conventional_actions(&tx), 3);
 }
 
 #[test]
@@ -244,51 +285,45 @@ fn pq_inputs_and_outputs_are_transparent() {
 
 /// Exact ZIP 317 input/output byte sizes and action boundaries for PQ entries across
 /// CompactSize thresholds (252/253, 65,535/65,536), the single-key 7,858-byte spend,
-/// and the 40/41 PQ-output threshold beside one single-key input.
+/// and the 8/9 PQ-output threshold beside one single-key input.
 ///
 /// Properties: N-T15, PP-94, PP-95, PP-96.
 #[test]
 fn zip317_pq_input_and_output_size_vectors() {
     // Each PQ input contributes 36 (outpoint) + 4 (sequence) + 2 (sighashInfo)
-    // + CompactSizeLen(L) + L bytes; P2PKH_STANDARD_INPUT_SIZE = 160.
+    // + CompactSizeLen(L) + L bytes; 800 bytes per input action.
     for (script_len, expected_input_bytes, expected_actions) in [
         (252usize, 295usize, 2u32),
         (253, 298, 2),
-        (7_858, 7_903, 50),
-        (15_761, 15_806, 99),
-        (7_955, 8_000, 50), // 50 * 160 exactly
-        (7_956, 8_001, 51), // 50 * 160 + 1 -> 51 actions
-        (65_535, 65_580, 410),
-        (65_536, 65_583, 410),
+        (7_858, 7_903, 10),
+        (15_761, 15_806, 20),
+        (7_955, 8_000, 10),
+        (7_956, 8_001, 11),
+        (65_535, 65_580, 82),
+        (65_536, 65_583, 82),
     ] {
-        let cs_len = if script_len < 253 {
-            1
-        } else if script_len <= 0xffff {
-            3
-        } else {
-            5
-        };
-        assert_eq!(42 + cs_len + script_len, expected_input_bytes);
+        let tx = pq_only_transaction(1, script_len, 0);
         assert_eq!(
-            conventional_actions(&pq_only_transaction(1, script_len, 0)),
+            42 + tx.pq_inputs()[0].unlock_script.zcash_serialized_size(),
+            expected_input_bytes
+        );
+        assert_eq!(
+            conventional_actions(&tx),
             expected_actions,
             "script_len = {script_len}"
         );
     }
 
-    // One 7,858-byte single-key PQ input counts 50 input actions (7,903 bytes).
-    // 40 PQ outputs total 1,680 bytes, which take 50 output actions.
-    // 41 PQ outputs total 1,722 bytes, which take 51 output actions.
-    assert_eq!(conventional_actions(&pq_only_transaction(1, 7_858, 40)), 50);
-    assert_eq!(conventional_actions(&pq_only_transaction(1, 7_858, 41)), 51);
+    // Eight outputs occupy 336 bytes. Nine occupy 378 bytes and require 12 actions.
+    assert_eq!(conventional_actions(&pq_only_transaction(1, 7_858, 8)), 10);
+    assert_eq!(conventional_actions(&pq_only_transaction(1, 7_858, 9)), 12);
 }
 
 proptest::proptest! {
     #![proptest_config(proptest::prelude::ProptestConfig { cases: 64, failure_persistence: None, ..Default::default() })]
 
-    /// Differential check: Zakura's ZIP 317 `conventional_actions` matches Common's
-    /// `FeeRule` action count (`fee_required / marginal_fee`) for mixed
-    /// legacy and PQ inputs and outputs.
+    /// Check mixed inputs against the weighted byte formula and Common's fee rule
+    /// with an adapter for the aggregate PQ size.
     ///
     /// Properties: N-T15, PP-94, PP-95, PP-96.
     #[test]
@@ -299,7 +334,6 @@ proptest::proptest! {
         n_pq_out in 0usize..=10,
     ) {
         use crate::{
-            serialization::ZcashSerialize,
             transaction::{v7::V7Fields, Hash},
             transparent,
         };
@@ -351,16 +385,20 @@ proptest::proptest! {
             })
             .collect();
 
+        // These legacy scripts have one-byte lengths. PQ lengths need one or three bytes.
+        let legacy_bytes: usize = legacy_in_lens.iter().map(|len| 43 + len).sum();
+        let pq_bytes: usize = pq_in_lens.iter()
+            .map(|&len| 42 + if len < 253 { 1 } else { 3 } + len)
+            .sum();
+        let input_actions = (5 * legacy_bytes + pq_bytes).div_ceil(800);
+        let output_bytes = legacy_out_lens.iter().map(|len| 9 + len).sum::<usize>() + 42 * n_pq_out;
+        let expected = input_actions.max(output_bytes.div_ceil(34)).max(2);
+
+        // Common's InputSize has no PQ variant. Supply one effective size for all PQ inputs.
         let input_sizes: Vec<InputSize> = inputs
             .iter()
             .map(|i| InputSize::Known(i.zcash_serialized_size() + 2))
-            .chain(pq_inputs.iter().map(|i| {
-                InputSize::Known(
-                    36 + 4
-                        + crate::transaction::v7::SIGHASH_INFO_V0.len()
-                        + i.unlock_script.zcash_serialized_size(),
-                )
-            }))
+            .chain((pq_bytes > 0).then(|| InputSize::Known(pq_bytes.div_ceil(5))))
             .collect();
         let output_sizes: Vec<usize> = outputs
             .iter()
@@ -402,6 +440,8 @@ proptest::proptest! {
         let common_actions =
             u32::try_from(u64::from(common_fee) / u64::from(fee_rule.marginal_fee())).unwrap();
 
-        proptest::prop_assert_eq!(conventional_actions(&tx), common_actions);
+        let actions = conventional_actions(&tx);
+        proptest::prop_assert_eq!(actions as usize, expected);
+        proptest::prop_assert_eq!(actions, common_actions);
     }
 }

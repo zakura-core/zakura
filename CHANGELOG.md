@@ -15,9 +15,6 @@ independently.
 
 ### Added
 
-- Added an optional prefunded reserve to the NU8 fork faucet so testers can
-  receive payments before the first mining reward matures
-  ([#2979](https://github.com/zakura-core/zakura/pull/2979)).
 - `mining.miner_address` accepts a Unified Address with a post-quantum (Bonsai)
   receiver. From NU8, `getblocktemplate` and the internal miner pay the miner
   reward to it as a post-quantum output of the v7 coinbase. An address that

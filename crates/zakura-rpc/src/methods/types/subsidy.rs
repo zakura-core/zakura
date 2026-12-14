@@ -25,13 +25,11 @@ use super::zec::Zec;
 )]
 pub struct GetBlockSubsidyResponse {
     /// An array of funding stream descriptions.
-    /// Omitted when no direct funding streams are active, as in zcashd, for example from NU8 on
-    /// Mainnet, where every active stream pays a lockbox.
-    #[serde(
-        rename = "fundingstreams",
-        default,
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    ///
+    /// Empty when no direct funding streams are active, for example from NU8 on Mainnet, where
+    /// every active stream pays a lockbox. zcashd omits the field then, but pool software reads
+    /// it unconditionally, so it is always present. A missing field still parses as empty.
+    #[serde(rename = "fundingstreams", default)]
     #[getset(get = "pub")]
     pub(crate) funding_streams: Vec<FundingStream>,
 

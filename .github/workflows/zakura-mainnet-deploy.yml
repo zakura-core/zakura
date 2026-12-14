@@ -380,8 +380,7 @@ jobs:
             168.144.173.250 \
             159.203.113.196 \
             104.131.174.28 \
-            68.183.178.89 \
-            206.189.45.15; do
+            68.183.178.89; do
             ssh-keyscan -T 30 -H "$host" >> ~/.ssh/known_hosts
           done
           chmod 600 ~/.ssh/known_hosts
@@ -523,15 +522,6 @@ jobs:
           ssh_string = "root@68.183.178.89"
           monitor    = { profiler_url = "http://127.0.0.1:8107" }
           commit     = "${REF}"
-          rpc_listen_addr = "127.0.0.1:8232"
-          p2p_stack  = "legacy"
-
-          [[nodes]]
-          name       = "asia-scored"
-          ssh_string = "root@206.189.45.15"
-          monitor    = { profiler_url = "http://127.0.0.1:8108" }
-          # Keep the build that supports this node's hand-written experiment config.
-          commit     = "2063d360d69ce2ffdced871c6e06bf7b0c2bf394"
           rpc_listen_addr = "127.0.0.1:8232"
           p2p_stack  = "legacy"
           EOF

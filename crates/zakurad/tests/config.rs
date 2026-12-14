@@ -641,6 +641,233 @@ fn config_env_advert_delay_overrides_previous_file_name() {
     );
 }
 
+/// The settings the loader knows by a previous name, as `(section, previous, current)`, followed
+/// by two different values that are each valid and differ from the defaults.
+const RENAMED_SETTINGS: [(&str, &str, &str, &str, &str); 7] = [
+    ("network", "enable_p2p_v2", "v2_p2p", "true", "false"),
+    (
+        "network",
+        "new_peer_interval",
+        "crawl_new_peer_interval",
+        "20s",
+        "30s",
+    ),
+    (
+        "network",
+        "advert_window_min",
+        "advert_window_full_block",
+        "3",
+        "5",
+    ),
+    (
+        "network",
+        "advert_window_max",
+        "advert_window_small_block",
+        "70",
+        "80",
+    ),
+    (
+        "network",
+        "advert_delay_max",
+        "advert_delay",
+        "200ms",
+        "400ms",
+    ),
+    (
+        "sync",
+        "max_concurrent_block_requests",
+        "download_concurrency_limit",
+        "7",
+        "9",
+    ),
+    (
+        "sync",
+        "lookahead_limit",
+        "checkpoint_verify_concurrency_limit",
+        "300",
+        "500",
+    ),
+];
+
+/// Returns the environment variable that sets `section.name` under `prefix`.
+fn env_name(prefix: &str, section: &str, name: &str) -> String {
+    format!("{prefix}_{section}__{name}").to_uppercase()
+}
+
+/// Writes `value` as a TOML integer or boolean when it parses as one, otherwise as a string.
+fn toml_value(value: &str) -> String {
+    if value.parse::<i64>().is_ok() || value.parse::<bool>().is_ok() {
+        value.to_owned()
+    } else {
+        format!("\"{value}\"")
+    }
+}
+
+/// A higher-precedence source replaces a renamed setting from every lower-precedence source,
+/// whichever name each source uses, and the replaced value is never parsed.
+#[test]
+fn config_renamed_settings_follow_source_precedence() {
+    let dir = TempDir::new().expect("create temp dir");
+    let path = dir.path().join("config.toml");
+    let mut cases = 0;
+    let mut failures = Vec::new();
+
+    for (section, previous, current, lower_value, higher_value) in RENAMED_SETTINGS {
+        for (lower_name, higher_name) in [
+            (previous, current),
+            (current, previous),
+            (previous, previous),
+            (current, current),
+        ] {
+            for lower_value in [lower_value, "not-a-value"] {
+                for (lower_prefix, higher_prefix) in
+                    [(None, "ZEBRA"), (None, "ZAKURA"), (Some("ZEBRA"), "ZAKURA")]
+                {
+                    cases += 1;
+                    let lower_source = lower_prefix.unwrap_or("file");
+                    let case = format!(
+                        "{lower_source} {section}.{lower_name} = {lower_value:?}, \
+                         {higher_prefix} {section}.{higher_name} = {higher_value:?}"
+                    );
+                    let env = EnvGuard::new();
+                    env.set_var(&env_name(higher_prefix, section, higher_name), higher_value);
+                    let expected = ZakuradConfig::load(None)
+                        .unwrap_or_else(|error| panic!("{case}: load the higher source: {error}"));
+
+                    let config_path = if let Some(lower_prefix) = lower_prefix {
+                        env.set_var(&env_name(lower_prefix, section, lower_name), lower_value);
+                        None
+                    } else {
+                        let file =
+                            format!("[{section}]\n{lower_name} = {}\n", toml_value(lower_value));
+                        fs::write(&path, file).expect("write config");
+                        Some(path.clone())
+                    };
+                    match ZakuradConfig::load(config_path) {
+                        Ok(config) if config == expected => {}
+                        Ok(_) => failures.push(format!("{case}: the higher source did not win")),
+                        Err(error) => failures.push(format!("{case}: {error}")),
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "{} of {cases} cases failed:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// A source that sets both names of a renamed setting is handled as before: both names of a
+/// serde alias are a duplicate field, and `advert_delay` wins over `advert_delay_max`.
+#[test]
+fn config_renamed_settings_keep_same_source_rules() {
+    let dir = TempDir::new().expect("create temp dir");
+    let path = dir.path().join("config.toml");
+
+    for (section, previous, current, value, other_value) in RENAMED_SETTINGS {
+        if current == "advert_delay" {
+            continue;
+        }
+        let env = EnvGuard::new();
+        let file = format!(
+            "[{section}]\n{previous} = {}\n{current} = {}\n",
+            toml_value(value),
+            toml_value(other_value)
+        );
+        fs::write(&path, file).expect("write config");
+        let error = ZakuradConfig::load(Some(path.clone()))
+            .expect_err("reject both names in one file")
+            .to_string();
+        assert!(
+            error.contains("duplicate field"),
+            "{section}.{current}: {error}"
+        );
+
+        env.set_var(&env_name("ZAKURA", section, previous), value);
+        env.set_var(&env_name("ZAKURA", section, current), other_value);
+        let error = ZakuradConfig::load(None)
+            .expect_err("reject both names in one environment prefix")
+            .to_string();
+        assert!(
+            error.contains("duplicate field"),
+            "{section}.{current}: {error}"
+        );
+    }
+
+    let env = EnvGuard::new();
+    fs::write(
+        &path,
+        "[network]\nadvert_delay = \"250ms\"\nadvert_delay_max = \"10s\"\n",
+    )
+    .expect("write config");
+    let config = ZakuradConfig::load(Some(path.clone())).expect("load both delay names");
+    assert_eq!(
+        config.network.advert_delay,
+        std::time::Duration::from_millis(250)
+    );
+    fs::write(
+        &path,
+        "[network]\nadvert_delay = \"250ms\"\nadvert_delay_max = \"bad\"\n",
+    )
+    .expect("write config");
+    ZakuradConfig::load(Some(path)).expect_err("reject an invalid advert_delay_max");
+
+    env.set_var("ZAKURA_NETWORK__ADVERT_DELAY", "250ms");
+    env.set_var("ZAKURA_NETWORK__ADVERT_DELAY_MAX", "10s");
+    let config = ZakuradConfig::load(None).expect("load both delay names from one prefix");
+    assert_eq!(
+        config.network.advert_delay,
+        std::time::Duration::from_millis(250)
+    );
+}
+
+/// Renamed settings are matched by their whole key: a nested key with the same last name removes
+/// nothing, quoted and dotted spellings of a renamed key count, and `p2p_stack`, which replaces
+/// two deprecated settings, still can't be combined with them across sources.
+#[test]
+fn config_renamed_settings_match_whole_keys() {
+    let dir = TempDir::new().expect("create temp dir");
+    let path = dir.path().join("config.toml");
+
+    {
+        let env = EnvGuard::new();
+        fs::write(&path, "[network]\nadvert_delay_max = \"200ms\"\n").expect("write config");
+        env.set_var("ZAKURA_NETWORK__ZAKURA__TX_RELAY__ADVERT_DELAY", "0s");
+        let config = ZakuradConfig::load(Some(path.clone())).expect("load nested advert_delay");
+        assert_eq!(
+            config.network.advert_delay,
+            std::time::Duration::from_millis(200)
+        );
+        assert_eq!(
+            config.network.zakura.tx_relay.advert_delay,
+            std::time::Duration::ZERO
+        );
+    }
+
+    {
+        let env = EnvGuard::new();
+        fs::write(&path, "\"network.new_peer_interval\" = \"20s\"\n").expect("write config");
+        env.set_var("ZAKURA_NETWORK.CRAWL_NEW_PEER_INTERVAL", "30s");
+        let config = ZakuradConfig::load(Some(path.clone())).expect("load dotted keys");
+        assert_eq!(
+            config.network.crawl_new_peer_interval,
+            std::time::Duration::from_secs(30)
+        );
+    }
+
+    let env = EnvGuard::new();
+    fs::write(&path, "[network]\nv2_p2p = false\n").expect("write config");
+    env.set_var("ZAKURA_NETWORK__P2P_STACK", "dual");
+    let error = ZakuradConfig::load(Some(path))
+        .expect_err("reject p2p_stack with a deprecated stack setting")
+        .to_string();
+    assert!(error.contains("p2p_stack"), "{error}");
+}
+
 #[test]
 fn config_env_preserves_file_siblings() {
     let env = EnvGuard::new();

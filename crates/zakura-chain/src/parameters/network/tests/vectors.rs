@@ -318,8 +318,8 @@ fn nu7_default_testnet_activation_matches_common() {
     }
 }
 
-/// Default Testnet selects NU8 at Common's activation height. NU8 keeps NU7's timing rules,
-/// and Mainnet has no NU8 activation height.
+/// Default Testnet selects NU8 at Common's activation height, and NU8 keeps NU7's timing
+/// rules. Mainnet activates NU8 at ZIP 280's height.
 #[test]
 fn nu8_default_testnet_activation_matches_common() {
     let activation_height = zp_consensus::TEST_NETWORK
@@ -329,7 +329,7 @@ fn nu8_default_testnet_activation_matches_common() {
     assert_eq!(activation_height, Height(4_726_000));
     assert_eq!(
         NetworkUpgrade::Nu8.activation_height(&Network::Mainnet),
-        None
+        Some(Height(3_685_000))
     );
 
     for network in [

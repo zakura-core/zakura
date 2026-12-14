@@ -335,6 +335,53 @@ async fn subsidy_uses_post_nu6_metadata_and_orders_lockboxes_by_id() {
     );
 }
 
+/// From NU8 on Mainnet every active stream pays a lockbox, so the reply has an empty
+/// `fundingstreams` list, and a client parses it back with or without that field.
+#[tokio::test]
+async fn mainnet_nu8_subsidy_keeps_empty_funding_streams_and_round_trips() {
+    let read = tower::service_fn(|request| async move {
+        assert!(matches!(request, ReadRequest::BlockInfo(_)));
+        Ok::<_, BoxError>(ReadResponse::BlockInfo(Some(BlockInfo::new(
+            Default::default(),
+            0,
+        ))))
+    });
+    let (tip, _) = MockChainTip::new();
+    let (rpc, _) = rpc(
+        Network::Mainnet,
+        MockService::build().for_unit_tests(),
+        read,
+        tip,
+    );
+    let nu8_height = NetworkUpgrade::Nu8
+        .activation_height(&Network::Mainnet)
+        .expect("NU8 activates on Mainnet");
+
+    let subsidy = rpc
+        .get_block_subsidy(Some(nu8_height.0))
+        .await
+        .expect("the NU8 subsidy is available");
+    assert!(subsidy.funding_streams().is_empty());
+    assert_eq!(subsidy.lockbox_streams().len(), 2);
+
+    let mut json = serde_json::to_value(&subsidy).expect("the reply serializes");
+    assert_eq!(json["fundingstreams"], serde_json::json!([]));
+    assert_eq!(json["fundingstreamstotal"], serde_json::json!(0.0));
+    assert_eq!(json["lockboxstreams"].as_array().map(Vec::len), Some(2));
+
+    let parsed: GetBlockSubsidyResponse =
+        serde_json::from_value(json.clone()).expect("a client parses the reply");
+    assert_eq!(parsed, subsidy);
+
+    // zcashd omits the field when it is empty.
+    json.as_object_mut()
+        .expect("the reply is an object")
+        .remove("fundingstreams");
+    let parsed: GetBlockSubsidyResponse =
+        serde_json::from_value(json).expect("a client parses a zcashd-style reply");
+    assert_eq!(parsed, subsidy);
+}
+
 fn chain_info(height: u32, hash: u8, balance: i64) -> GetBlockTemplateChainInfo {
     let mut pools = ValueBalance::default();
     pools.set_nsm_value_balance_amount(balance.try_into().unwrap());

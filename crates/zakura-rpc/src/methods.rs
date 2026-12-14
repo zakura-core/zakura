@@ -6044,14 +6044,14 @@ pub struct BlockObject {
     version: Option<u32>,
 
     /// The merkle root of the requested block.
-    #[serde(with = "opthex", rename = "merkleroot")]
+    #[serde(default, with = "opthex", rename = "merkleroot")]
     #[serde(skip_serializing_if = "Option::is_none")]
     #[getset(get_copy = "pub")]
     merkle_root: Option<block::merkle::Root>,
 
     /// The blockcommitments field of the requested block. Its interpretation changes
     /// depending on the network and height.
-    #[serde(with = "opthex", rename = "blockcommitments")]
+    #[serde(default, with = "opthex", rename = "blockcommitments")]
     #[serde(skip_serializing_if = "Option::is_none")]
     #[getset(get_copy = "pub")]
     block_commitments: Option<[u8; 32]>,
@@ -6059,13 +6059,13 @@ pub struct BlockObject {
     // `authdataroot` would be here. Undocumented. TODO: decide if we want to support it
     //
     /// The root of the Sapling commitment tree after applying this block.
-    #[serde(with = "opthex", rename = "finalsaplingroot")]
+    #[serde(default, with = "opthex", rename = "finalsaplingroot")]
     #[serde(skip_serializing_if = "Option::is_none")]
     #[getset(get_copy = "pub")]
     final_sapling_root: Option<[u8; 32]>,
 
     /// The root of the Orchard commitment tree after applying this block.
-    #[serde(with = "opthex", rename = "finalorchardroot")]
+    #[serde(default, with = "opthex", rename = "finalorchardroot")]
     #[serde(skip_serializing_if = "Option::is_none")]
     #[getset(get_copy = "pub")]
     final_orchard_root: Option<[u8; 32]>,
@@ -6088,20 +6088,20 @@ pub struct BlockObject {
     time: Option<i64>,
 
     /// The nonce of the requested block header.
-    #[serde(with = "opthex")]
+    #[serde(default, with = "opthex")]
     #[serde(skip_serializing_if = "Option::is_none")]
     #[getset(get_copy = "pub")]
     nonce: Option<[u8; 32]>,
 
     /// The Equihash solution in the requested block header.
     /// Note: presence of this field in getblock is not documented in zcashd.
-    #[serde(with = "opthex")]
+    #[serde(default, with = "opthex")]
     #[serde(skip_serializing_if = "Option::is_none")]
     #[getset(get_copy = "pub")]
     solution: Option<Solution>,
 
     /// The difficulty threshold of the requested block header displayed in compact form.
-    #[serde(with = "opthex")]
+    #[serde(default, with = "opthex")]
     #[serde(skip_serializing_if = "Option::is_none")]
     #[getset(get_copy = "pub")]
     bits: Option<CompactDifficulty>,
@@ -6147,13 +6147,13 @@ pub struct BlockObject {
 
     /// The previous block hash of the requested block header.
     #[serde(rename = "previousblockhash", skip_serializing_if = "Option::is_none")]
-    #[serde(with = "opthex")]
+    #[serde(default, with = "opthex")]
     #[getset(get_copy = "pub")]
     previous_block_hash: Option<block::Hash>,
 
     /// The next block hash after the requested block header.
     #[serde(rename = "nextblockhash", skip_serializing_if = "Option::is_none")]
-    #[serde(with = "opthex")]
+    #[serde(default, with = "opthex")]
     #[getset(get_copy = "pub")]
     next_block_hash: Option<block::Hash>,
 }
@@ -6261,7 +6261,7 @@ pub struct BlockHeaderObject {
     /// The next block hash after the requested block header.
     #[serde(rename = "nextblockhash", skip_serializing_if = "Option::is_none")]
     #[getset(get_copy = "pub")]
-    #[serde(with = "opthex")]
+    #[serde(default, with = "opthex")]
     next_block_hash: Option<block::Hash>,
 }
 
@@ -6563,9 +6563,9 @@ impl ValidateAddresses for GetAddressTxIdsRequest {
 /// Information about note commitment trees if any.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct GetBlockTrees {
-    #[serde(skip_serializing_if = "SaplingTrees::is_empty")]
+    #[serde(default, skip_serializing_if = "SaplingTrees::is_empty")]
     sapling: SaplingTrees,
-    #[serde(skip_serializing_if = "OrchardTrees::is_empty")]
+    #[serde(default, skip_serializing_if = "OrchardTrees::is_empty")]
     orchard: OrchardTrees,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ironwood: Option<IronwoodTrees>,
@@ -6608,7 +6608,7 @@ impl GetBlockTrees {
 }
 
 /// Sapling note commitment tree information.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct SaplingTrees {
     size: u64,
 }
@@ -6620,7 +6620,7 @@ impl SaplingTrees {
 }
 
 /// Orchard note commitment tree information.
-#[derive(Copy, Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct OrchardTrees {
     size: u64,
 }

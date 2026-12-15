@@ -69,3 +69,26 @@ fn each_bundle_has_its_own_delta_field() {
         assert_eq!(deltas.nonzero(variant)[0].0, BundleKind::Ironwood(variant));
     }
 }
+
+/// Errors name bundles as they did before Ironwood had a second variant, and name the
+/// delivery variant in their own words.
+#[test]
+fn bundles_keep_their_names_in_messages() {
+    let names: Vec<String> = BundleKind::ALL.iter().map(ToString::to_string).collect();
+    assert_eq!(
+        names,
+        [
+            "Transparent",
+            "Coinbase",
+            "Sapling",
+            "Orchard",
+            "Ironwood",
+            "Fee",
+            "Nsm"
+        ]
+    );
+    assert_eq!(
+        BundleKind::Ironwood(IronwoodVariant::Delivery).to_string(),
+        "Ironwood with delivery fields"
+    );
+}

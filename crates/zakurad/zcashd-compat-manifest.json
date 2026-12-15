@@ -1,11 +1,11 @@
 {
   "schema_version": 2,
-  "release_tag": "v1.4.0",
+  "release_tag": "v1.4.1",
   "artifacts": [
     {
       "target_triple": "x86_64-pc-linux-gnu",
-      "runtime_binary_url": "https://github.com/valargroup/zcashd/releases/download/v1.4.0/zcashd-zakura-compat-v1.4.0-linux-x86_64",
-      "runtime_binary_sha256": "f1279c26632e783f375cbc93f6c1f9eaea13cfa76e96cce394e8126c7353007f"
+      "runtime_binary_url": "https://github.com/valargroup/zcashd/releases/download/v1.4.1/zcashd-zakura-compat-v1.4.1-linux-x86_64",
+      "runtime_binary_sha256": "74e53e7346227f73c21cf8d627100219cff83c580889ccff95d912f358b97aa5"
     }
   ]
 }

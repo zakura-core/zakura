@@ -989,48 +989,72 @@ fn json_number(value: u32) -> Value {
 }
 
 /// After NU9 a block whose coinbase carries an Ironwood bundle with delivery fields is
-/// rejected, and the node mines on.
+/// rejected, while the same block without them, whose coinbase pays the unified miner
+/// address through a variant 0 Ironwood bundle, is valid and mined.
 pub(crate) async fn coinbase_with_delivery_fields_is_rejected_after_nu9_test() -> Result<()> {
     let _init_guard = zakura_test::init();
     tokio::time::timeout(TEST_TIMEOUT, async {
-        let mut chain = DeliveryChain::start(2, 1).await?;
-        let coin = chain.coin().await?;
-        let donor = chain.transfer(
-            &[Source::Coin(&coin)],
-            &[pay(&IronwoodKey::new(1), entry(8, 1))],
-            &Variant::Delivery(NonPaymentEntry::Random { len: 8 }),
-            2,
-        )?;
-        let mut bundle = donor
-            .tx
-            .ironwood_shielded_data()
-            .cloned()
-            .ok_or_else(|| eyre!("the donor has an Ironwood bundle"))?;
-        // A coinbase must not enable spends, which is checked first.
-        bundle.flags = zakura_chain::orchard::Flags::ENABLE_OUTPUTS;
+        let net = nu9_regtest(2);
+        let config = node_config(&net)?.with(MinerAddressType::Unified);
+        let mut node = Node::start(testdir()?, config).await?;
+        // Height 1 pays a ZIP 271 lockbox disbursement, so its coinbase is v6.
+        node.rpc.mine_proposed_block(&net).await?;
 
-        let template = chain.node.template().await?;
-        let block = template_block_with_coinbase(&template, &chain.net, |coinbase| {
+        let template = node.template().await?;
+        let control = template_block_with_coinbase(&template, &net, |coinbase| {
+            coinbase
+                .ironwood_shielded_data()
+                .filter(|bundle| bundle.delivery().is_none())
+                .map(|_| ())
+                .ok_or_else(|| eyre!("the template's coinbase pays through variant 0 Ironwood"))
+        })?;
+        let with_fields = template_block_with_coinbase(&template, &net, |coinbase| {
             let Transaction::V7 {
-                ironwood_shielded_data,
+                ironwood_shielded_data: Some(bundle),
                 ..
             } = coinbase
             else {
-                return Err(eyre!("the template's coinbase is v7"));
+                return Err(eyre!("the template's v7 coinbase pays through Ironwood"));
             };
-            *ironwood_shielded_data = Some(Box::new(bundle));
+            let fields = vec![zakura_chain::orchard::Delivery::default(); bundle.actions.len()];
+            **bundle = bundle.as_ref().clone().with_delivery(
+                fields
+                    .try_into()
+                    .map_err(|_| eyre!("a bundle has an action"))?,
+            )?;
             Ok(())
         })?;
+        assert_eq!(
+            control.coinbase_height(),
+            Some(Height(2)),
+            "the block is after NU9"
+        );
+
         assert_block_rejected(
-            &mut chain.node,
-            &block,
+            &mut node,
+            &with_fields,
             "block-source-block-source-transaction-coinbasehasironwooddelivery",
             "CoinbaseHasIronwoodDelivery",
         )
         .await?;
 
-        chain.mine(&[]).await?;
-        chain.node.stop()?;
+        // Without the fields, the same block is valid.
+        assert_eq!(
+            node.rpc.propose(&control).await?,
+            BlockProposalResponse::Valid
+        );
+        assert_eq!(
+            node.rpc.submit_block_response(&control).await?,
+            SubmitBlockResponse::Accepted
+        );
+        assert_eq!(
+            node.call("getbestblockhash", "[]".to_owned()).await?,
+            Value::from(control.hash().to_string()),
+        );
+        let json = node.verbose_tx(control.transactions[0].hash()).await?;
+        assert_eq!(value_pool_variant(&json, IRONWOOD)?, 0);
+
+        node.stop()?;
         Ok(())
     })
     .await?

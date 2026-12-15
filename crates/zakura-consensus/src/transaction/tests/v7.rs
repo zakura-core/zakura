@@ -18,7 +18,6 @@ use zcash_primitives::transaction::{
 use zakura_chain::{
     amount::{Amount, NegativeAllowed, NonNegative},
     block::Height,
-    ironwood,
     parameters::{
         subsidy::SubsidyError,
         testnet::{ConfiguredActivationHeights, Parameters},
@@ -27,7 +26,7 @@ use zakura_chain::{
     serialization::ZcashDeserializeInto,
     shielded_pool::ShieldedPool,
     transaction::{
-        v7::{BundleKind, CoinbaseBundle, IronwoodVariant, ShieldedBundle, V7Fields, ValueDeltas},
+        v7::{BundleKind, CoinbaseBundle, ShieldedBundle, V7Fields, ValueDeltas},
         LockTime, SigHash, SigHasher, Transaction,
     },
     transparent,
@@ -41,11 +40,18 @@ use crate::{
 
 use super::{mock_transparent_transfer, TestVerifier};
 
+mod delivery;
+
 /// The height at which [`network`] activates NU8.
 pub(super) const NU8_HEIGHT: Height = Height(13);
 
 /// A network that activates every upgrade by height 12, and NU8 at [`NU8_HEIGHT`].
 pub(super) fn network() -> Network {
+    network_with_nu9(None)
+}
+
+/// A network like [`network`] that activates NU9 at `nu9`, if any.
+fn network_with_nu9(nu9: Option<Height>) -> Network {
     Parameters::build()
         .with_activation_heights(ConfiguredActivationHeights {
             before_overwinter: Some(1),
@@ -61,7 +67,7 @@ pub(super) fn network() -> Network {
             nu6_3: Some(11),
             nu7: Some(12),
             nu8: Some(NU8_HEIGHT.0),
-            nu9: None,
+            nu9: nu9.map(|height| height.0),
             #[cfg(zcash_unstable = "zfuture")]
             zfuture: None,
         })
@@ -202,56 +208,6 @@ fn bundles_must_be_active() {
         zip248_check(&tx, NetworkUpgrade::Nu7, &spent),
         Err(TransactionError::V7BundleNotActive(BundleKind::Transparent))
     );
-}
-
-/// No network upgrade this node knows activates the delivery variant of the Ironwood
-/// bundle, so every block rejects a transaction that has one, while variant 0 stays
-/// active from NU8.
-#[test]
-fn ironwood_delivery_variant_is_never_active() {
-    let _init_guard = zakura_test::init();
-    let delivery = BundleKind::Ironwood(IronwoodVariant::Delivery);
-    let base = BundleKind::Ironwood(IronwoodVariant::Base);
-    assert_eq!(zip248::activation(delivery), None);
-    assert_eq!(zip248::activation(base), Some(NetworkUpgrade::Nu8));
-    for network_upgrade in NetworkUpgrade::iter() {
-        assert!(
-            !zip248::is_active(delivery, network_upgrade),
-            "{network_upgrade:?}"
-        );
-    }
-
-    let (mut tx, spent) = transfer(balanced_transfer_deltas());
-    let bundle = super::ironwood_shielded_data(0, ironwood::Flags::empty());
-    let fields = vec![ironwood::Delivery::default(); bundle.actions.len()]
-        .try_into()
-        .expect("the fixture has an action");
-    let bundle = bundle
-        .with_delivery(fields)
-        .expect("the fixture has one field per action");
-    let Transaction::V7 {
-        ironwood_shielded_data,
-        ..
-    } = &mut tx
-    else {
-        unreachable!("transfer builds a v7 transaction");
-    };
-    *ironwood_shielded_data = Some(Box::new(bundle));
-    assert!(tx.v7_bundles().contains(&delivery));
-
-    for network_upgrade in NetworkUpgrade::iter() {
-        assert_eq!(
-            zip248_check(&tx, network_upgrade, &spent),
-            Err(TransactionError::V7BundleNotActive(
-                if network_upgrade < NetworkUpgrade::Nu8 {
-                    BundleKind::Transparent
-                } else {
-                    delivery
-                }
-            )),
-            "{network_upgrade:?}"
-        );
-    }
 }
 
 #[test]
@@ -727,8 +683,19 @@ async fn verify_in_block(
     known_utxos: HashMap<transparent::OutPoint, transparent::OrderedUtxo>,
     height: Height,
 ) -> Result<Option<Amount<NonNegative>>, TransactionError> {
+    verify_in_block_of(&network(), tx, known_utxos, height).await
+}
+
+/// Verifies `tx` as a transaction of the block at `height` of `network`, spending
+/// `known_utxos`.
+async fn verify_in_block_of(
+    network: &Network,
+    tx: Transaction,
+    known_utxos: HashMap<transparent::OutPoint, transparent::OrderedUtxo>,
+    height: Height,
+) -> Result<Option<Amount<NonNegative>>, TransactionError> {
     let verifier = Verifier::new_for_tests(
-        &network(),
+        network,
         service_fn(|_| async { unreachable!("block transactions do not query the state") }),
     );
     let response = verifier
@@ -822,6 +789,12 @@ fn orchard_address() -> ::orchard::Address {
 }
 
 fn build_ironwood_shielding() -> Signed {
+    build_ironwood_shielding_at(network(), NU8_HEIGHT)
+}
+
+/// Builds the transaction of [`SHIELDING_TO_IRONWOOD`] for the block at `height` of
+/// `network`.
+fn build_ironwood_shielding_at(network: Network, height: Height) -> Signed {
     use zcash_protocol::{memo::MemoBytes, value::Zatoshis};
     use zcash_transparent::{
         address::{Script, TransparentAddress},
@@ -829,13 +802,17 @@ fn build_ironwood_shielding() -> Signed {
         bundle::{OutPoint, TxOut},
     };
 
-    let mut builder = v7_builder(BuildConfig::Standard {
-        sapling_anchor: None,
-        orchard_anchor: None,
-        ironwood_anchor: Some(::orchard::Anchor::empty_tree()),
-        orchard_padding: BundlePadding::DEFAULT,
-        ironwood_padding: BundlePadding::DEFAULT,
-    });
+    let mut builder = v7_builder_at(
+        network,
+        height,
+        BuildConfig::Standard {
+            sapling_anchor: None,
+            orchard_anchor: None,
+            ironwood_anchor: Some(::orchard::Anchor::empty_tree()),
+            orchard_padding: BundlePadding::DEFAULT,
+            ironwood_padding: BundlePadding::DEFAULT,
+        },
+    );
 
     let mut signing_set = TransparentSigningSet::new();
     let pubkey = signing_set
@@ -991,10 +968,16 @@ fn build_sapling_spending_transaction() -> Transaction {
 
 /// A `zcash_primitives` builder for a v7 transaction at [`NU8_HEIGHT`].
 fn v7_builder(config: BuildConfig) -> Builder<Network, ()> {
-    let mut builder = Builder::new(network(), NU8_HEIGHT.0.into(), config);
+    v7_builder_at(network(), NU8_HEIGHT, config)
+}
+
+/// A builder for a v7 transaction in the block at `height` of `network`, which must be
+/// at or after NU8.
+fn v7_builder_at(network: Network, height: Height, config: BuildConfig) -> Builder<Network, ()> {
+    let mut builder = Builder::new(network, height.0.into(), config);
     builder
         .propose_version::<Infallible>(TxVersion::V7)
-        .expect("NU8 accepts v7 transactions");
+        .expect("v7 is valid from NU8, and callers build at or after it");
     builder
 }
 

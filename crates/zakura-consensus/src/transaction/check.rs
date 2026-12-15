@@ -512,6 +512,26 @@ pub fn coinbase_has_no_sapling_outputs(
     Ok(())
 }
 
+/// Checks that a coinbase transaction has no Ironwood delivery fields, at any height.
+///
+/// # Consensus
+///
+/// The delivery variant `(4, 2)` of the v7 Ironwood bundle is never valid in a coinbase
+/// transaction. Before NU9 the bundle availability rule also rejects it; this error names
+/// the coinbase rule wherever both apply, and the block verifier runs it before the
+/// coinbase output decryption check, so neither can hide it.
+pub fn coinbase_has_no_ironwood_delivery(tx: &Transaction) -> Result<(), TransactionError> {
+    if tx.is_coinbase()
+        && tx
+            .ironwood_shielded_data()
+            .is_some_and(|ironwood| ironwood.delivery().is_some())
+    {
+        return Err(TransactionError::CoinbaseHasIronwoodDelivery);
+    }
+
+    Ok(())
+}
+
 /// Check if a transaction has any internal spend conflicts.
 ///
 /// An internal spend conflict happens if the transaction spends a UTXO more than once or if it

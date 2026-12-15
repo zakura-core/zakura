@@ -593,6 +593,7 @@ where
                 check::coinbase_tx_no_prevout_joinsplit_spend(&tx)?;
                 check::coinbase_has_no_orchard_shielded_data(&tx, req.height(), &network)?;
                 check::coinbase_has_no_sapling_outputs(&tx, req.height(), &network)?;
+                check::coinbase_has_no_ironwood_delivery(&tx)?;
             } else if !tx.is_valid_non_coinbase() {
                 return Err(TransactionError::NonCoinbaseHasCoinbaseInput);
             } else {

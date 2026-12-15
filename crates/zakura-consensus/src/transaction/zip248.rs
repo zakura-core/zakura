@@ -40,8 +40,11 @@ use crate::error::TransactionError;
 /// > verify that the pair is registered for v7 and activated for the consensus epoch of
 /// > the block containing the transaction.
 ///
-/// The delivery variant of the Ironwood bundle is registered, but no network upgrade this
-/// node knows activates it, so every block rejects it.
+/// NU9 activates the delivery variant `(4, 2)` of the Ironwood bundle; variant 0 stays
+/// active from NU8, in NU9 too. Like every rule here, this reads only the network upgrade
+/// of the block that holds the transaction, which its height and the network's schedule
+/// fix, so a reorg across the NU9 activation height re-runs it with the new block's
+/// height and cannot carry a verdict across.
 ///
 /// <https://zips.z.cash/zip-0248#bundle-availability>
 pub(crate) fn activation(bundle: BundleKind) -> Option<NetworkUpgrade> {
@@ -53,7 +56,7 @@ pub(crate) fn activation(bundle: BundleKind) -> Option<NetworkUpgrade> {
         | BundleKind::Ironwood(IronwoodVariant::Base)
         | BundleKind::Fee
         | BundleKind::Nsm => Some(NetworkUpgrade::Nu8),
-        BundleKind::Ironwood(IronwoodVariant::Delivery) => None,
+        BundleKind::Ironwood(IronwoodVariant::Delivery) => Some(NetworkUpgrade::Nu9),
     }
 }
 

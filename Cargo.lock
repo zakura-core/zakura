@@ -3098,7 +3098,7 @@ dependencies = [
 
 [[package]]
 name = "zakura"
-version = "1.10.0"
+version = "1.10.1"
 dependencies = [
  "base64",
  "bytes",
@@ -3180,9 +3180,9 @@ dependencies = [
 
 [[package]]
 name = "zakura-assets"
-version = "0.3670187.0"
+version = "0.3673787.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d0b594b1c3d24f05db38b45b8631aab1837e20f0eb186e8f6a71f1bdfd1cb131"
+checksum = "f453ab59e264fbf2f49f3e5145d57db2ea6383efbdc00c336714c9711592dcf9"
 
 [[package]]
 name = "zakura-bellman"
@@ -3243,7 +3243,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-chain"
-version = "17.2.0"
+version = "17.3.0"
 dependencies = [
  "bech32",
  "bitflags",
@@ -3299,7 +3299,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-consensus"
-version = "20.2.0"
+version = "20.3.0"
 dependencies = [
  "blake2b_simd",
  "chrono",
@@ -3455,7 +3455,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-mempool"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "chrono",
  "eyre",
@@ -3742,7 +3742,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-rpc"
-version = "22.0.0"
+version = "22.0.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3857,7 +3857,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-script"
-version = "6.0.2"
+version = "6.0.3"
 dependencies = [
  "hex",
  "ripemd 0.1.3",
@@ -4078,7 +4078,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-utils"
-version = "2.6.0"
+version = "2.6.1"
 dependencies = [
  "clap",
  "eyre",

@@ -11,6 +11,20 @@ independently.
 
 ## [Unreleased]
 
+## [1.10.1] - 2026-12-15
+
+### Changed
+
+- Offloaded post-quantum (PQ) unlock script scanning, revealed-body BLAKE2b-256
+  hashing, signature-operation accounting, sighash preparation, and block
+  authorizing-data digest hashing onto Rayon so large V7 PQ transactions and
+  blocks no longer block Tokio async worker threads
+  ([#3003](https://github.com/zakura-core/zakura/pull/3003)).
+- Updated the node to use stable releases of Common 7.0.0, Zcash Script 0.0.4
+  and Bonsai 0.4.0 for PQ transparent signature verification
+  ([#3018](https://github.com/zakura-core/zakura/pull/3018)).
+- Updated the managed zcashd sidecar to [v1.4.1](https://github.com/valargroup/zcashd/releases/tag/v1.4.1). Settling a PQ transparent payment no longer requires unlocking the wallet to derive another key ([#3019](https://github.com/zakura-core/zakura/pull/3019)).
+
 ## [1.10.0] - 2026-12-14
 
 ### Added

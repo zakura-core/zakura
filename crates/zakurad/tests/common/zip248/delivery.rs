@@ -10,6 +10,7 @@
 use std::time::Instant;
 
 use orchard::builder::delivery::NonPaymentEntry;
+use zakura_state::constants::MAX_BLOCK_REORG_HEIGHT;
 
 use super::{
     wallet::{
@@ -18,6 +19,7 @@ use super::{
     },
     *,
 };
+use crate::common::regtest::wait_for_reorg_window_finalized;
 
 /// The coinbase maturity: a coinbase output is spendable this many blocks after its own.
 const COINBASE_MATURITY: u32 = 100;
@@ -57,6 +59,8 @@ fn pay(to: &IronwoodKey, entry: Vec<u8>) -> Payment {
 struct DeliveryChain {
     net: Network,
     node: Node,
+    /// The node's state config, which reads its database while it runs.
+    state_config: zakura_state::Config,
     key: TestKey,
     tree: IronwoodTree,
     tip: u32,
@@ -72,8 +76,10 @@ impl DeliveryChain {
         let key = TestKey::new();
         let mut config = node_config(&net)?;
         config.mining.miner_address = Some(key.address().to_string().parse()?);
+        let dir = testdir()?.with_config(&mut config)?;
         let mut chain = Self {
-            node: Node::start(testdir()?, config).await?,
+            node: Node::spawn(dir).await?,
+            state_config: config.mirrored_state_config(),
             net,
             key,
             tree: IronwoodTree::default(),
@@ -86,6 +92,14 @@ impl DeliveryChain {
 
     fn next_height(&self) -> Height {
         Height(self.tip + 1)
+    }
+
+    /// Stops the node and starts it again on the same database.
+    async fn restart(self) -> Result<Self> {
+        Ok(Self {
+            node: Node::spawn(self.node.stop()?).await?,
+            ..self
+        })
     }
 
     /// Mines `count` blocks with the `generate` RPC, adding their Ironwood note
@@ -680,8 +694,11 @@ pub(crate) async fn base_ironwood_still_works_after_nu9_test() -> Result<()> {
 }
 
 /// After `(4, 2)` and `(4, 0)` transactions are mined, a restarted node has the same
-/// best chain and serves every transaction, its delivery fields included, unchanged
-/// from disk.
+/// best chain and serves every transaction, its delivery fields included, unchanged.
+///
+/// The blocks are recent, so the node restores them from its backup of the blocks it has
+/// not finalized yet; [`delivery_fields_survive_a_restart_from_the_finalized_state_test`]
+/// covers the permanent database.
 pub(crate) async fn delivery_fields_survive_a_restart_test() -> Result<()> {
     let _init_guard = zakura_test::init();
     tokio::time::timeout(TEST_TIMEOUT, async {
@@ -727,22 +744,7 @@ pub(crate) async fn delivery_fields_survive_a_restart_test() -> Result<()> {
             before.push(chain.node.verbose_tx(built.tx.hash()).await?);
         }
         let best = chain.node.call("getbestblockhash", "[]".to_owned()).await?;
-        let DeliveryChain {
-            net,
-            node,
-            key,
-            tree,
-            tip,
-            spent_coinbases,
-        } = chain;
-        let mut chain = DeliveryChain {
-            node: Node::spawn(node.stop()?).await?,
-            net,
-            key,
-            tree,
-            tip,
-            spent_coinbases,
-        };
+        let mut chain = chain.restart().await?;
 
         assert_eq!(
             chain.node.call("getbestblockhash", "[]".to_owned()).await?,
@@ -763,6 +765,56 @@ pub(crate) async fn delivery_fields_survive_a_restart_test() -> Result<()> {
         )?;
         chain.mine(&[&after.tx]).await?;
         chain.assert_reads_back(&after).await?;
+
+        chain.node.stop()?;
+        Ok(())
+    })
+    .await?
+}
+
+/// A `(4, 2)` transaction mined more than [`MAX_BLOCK_REORG_HEIGHT`] blocks below the tip
+/// is written to the node's permanent (finalized) database, and after a restart the node
+/// serves it from there with the bytes and delivery entries Common built.
+pub(crate) async fn delivery_fields_survive_a_restart_from_the_finalized_state_test() -> Result<()>
+{
+    let _init_guard = zakura_test::init();
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let mut chain = DeliveryChain::start(2, 1).await?;
+        let coin = chain.coin().await?;
+        let lengths = [2048, 0, 253];
+        let payments: Vec<_> = lengths
+            .into_iter()
+            .zip(1u8..)
+            .map(|(len, fill)| pay(&IronwoodKey::new(fill), entry(len, fill)))
+            .collect();
+        let built = chain.transfer(
+            &[Source::Coin(&coin)],
+            &payments,
+            &Variant::Delivery(NonPaymentEntry::Random { len: 1088 }),
+            4,
+        )?;
+        chain.mine(&[&built.tx]).await?;
+        let mined_at = Height(chain.tip);
+
+        // Mine until the block holding it leaves the reorg window, and wait for the node to
+        // write it to the finalized state.
+        chain.generate(MAX_BLOCK_REORG_HEIGHT + 1).await?;
+        let tip = Height(chain.tip);
+        assert!(
+            Height(tip.0 - MAX_BLOCK_REORG_HEIGHT) > mined_at,
+            "the node finalizes the block holding the transaction",
+        );
+        wait_for_reorg_window_finalized(chain.state_config.clone(), &chain.net, tip).await?;
+        let best = chain.node.call("getbestblockhash", "[]".to_owned()).await?;
+
+        let chain = chain.restart().await?;
+        assert_eq!(
+            chain.node.call("getbestblockhash", "[]".to_owned()).await?,
+            best
+        );
+        // The restarted node's database has finalized the transaction's block.
+        wait_for_reorg_window_finalized(chain.state_config.clone(), &chain.net, tip).await?;
+        chain.assert_reads_back(&built).await?;
 
         chain.node.stop()?;
         Ok(())

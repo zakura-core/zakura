@@ -250,9 +250,24 @@ pub const MAX_DELIVERY_LEN: usize = 2048;
 ///
 /// It holds at most [`MAX_DELIVERY_LEN`] bytes, and is encoded as a `compactSize` length
 /// followed by the bytes.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[derive(Clone, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(try_from = "Vec<u8>", into = "Vec<u8>")]
 pub struct Delivery(Vec<u8>);
+
+/// How many leading bytes of a delivery field its `Debug` output shows.
+const DELIVERY_DEBUG_PREFIX: usize = 8;
+
+impl fmt::Debug for Delivery {
+    /// Shows the length and the first few bytes, so logs stay short however long the
+    /// field is.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let prefix = &self.0[..self.0.len().min(DELIVERY_DEBUG_PREFIX)];
+        f.debug_struct("Delivery")
+            .field("len", &self.0.len())
+            .field("prefix", &hex::encode(prefix))
+            .finish()
+    }
+}
 
 /// Delivery fields whose count differs from the bundle's action count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]

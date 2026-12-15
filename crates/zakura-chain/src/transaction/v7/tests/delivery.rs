@@ -607,6 +607,20 @@ fn transaction_with_extra_action() -> Transaction {
     tx
 }
 
+/// A delivery field's `Debug` output shows its length and first bytes only.
+#[test]
+fn delivery_debug_output_is_short() {
+    let field = Delivery::new((0..=255).cycle().take(MAX_DELIVERY_LEN).collect()).expect("fits");
+    assert_eq!(
+        format!("{field:?}"),
+        r#"Delivery { len: 2048, prefix: "0001020304050607" }"#
+    );
+    assert_eq!(
+        format!("{:?}", Delivery::default()),
+        r#"Delivery { len: 0, prefix: "" }"#
+    );
+}
+
 #[test]
 fn delivery_fields_are_bounded() {
     let _init_guard = zakura_test::init();

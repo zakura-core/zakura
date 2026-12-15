@@ -2784,6 +2784,13 @@ async fn regtest_delivery_fields_survive_a_restart() -> Result<()> {
     common::zip248::delivery::delivery_fields_survive_a_restart_test().await
 }
 
+/// A `(4, 2)` transaction in the finalized state is served unchanged after a restart.
+#[tokio::test(flavor = "multi_thread")]
+async fn regtest_delivery_fields_survive_a_restart_from_the_finalized_state() -> Result<()> {
+    common::zip248::delivery::delivery_fields_survive_a_restart_from_the_finalized_state_test()
+        .await
+}
+
 /// A chain with `(4, 2)` transactions is rolled back below NU9 and replaced.
 #[tokio::test(flavor = "multi_thread")]
 async fn regtest_delivery_transactions_across_a_reorg_below_nu9() -> Result<()> {

@@ -979,6 +979,7 @@ fn v7_shielded_coinbase_with_every_part_fills_its_reservation() -> anyhow::Resul
             nu6_3: Some(10),
             nu7: Some(11),
             nu8: Some(nu8.0),
+            nu9: None,
             ..Default::default()
         })?
         .with_funding_streams(vec![ConfiguredFundingStreams {
@@ -1079,6 +1080,7 @@ fn shielded_coinbase_testnet() -> Network {
             nu6_3: Some(10),
             nu7: Some(11),
             nu8: Some(12),
+            nu9: None,
             ..Default::default()
         })
         .expect("configured activation heights are valid")

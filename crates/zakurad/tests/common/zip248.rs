@@ -509,6 +509,7 @@ fn nu8_regtest(nu8: u32) -> Network {
             nu6_3: Some(1),
             nu7: Some(1),
             nu8: Some(nu8),
+            nu9: None,
             ..Default::default()
         },
         funding_streams: Some(vec![ConfiguredFundingStreams {

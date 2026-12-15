@@ -488,11 +488,13 @@ fn activates_network_upgrades_correctly() {
     let expected_nu6_3_activation_height = 1;
     let expected_nu7_activation_height = 2;
     let expected_nu8_activation_height = 3;
+    let expected_nu9_activation_height = 4;
     let network = testnet::Parameters::build()
         .with_activation_heights(ConfiguredActivationHeights {
             nu6_3: Some(expected_nu6_3_activation_height),
             nu7: Some(expected_nu7_activation_height),
             nu8: Some(expected_nu8_activation_height),
+            nu9: Some(expected_nu9_activation_height),
             ..Default::default()
         })
         .expect("failed to set activation heights")
@@ -514,6 +516,7 @@ fn activates_network_upgrades_correctly() {
         let expected_activation_height = match nu {
             NetworkUpgrade::Nu7 => expected_nu7_activation_height,
             NetworkUpgrade::Nu8 => expected_nu8_activation_height,
+            NetworkUpgrade::Nu9 => expected_nu9_activation_height,
             _ => expected_nu6_3_activation_height,
         };
 

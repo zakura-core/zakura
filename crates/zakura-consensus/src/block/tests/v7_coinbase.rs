@@ -46,6 +46,7 @@ fn network_paying(lockboxes: &[(FundingStreamReceiver, u64)]) -> Network {
             nu6_3: Some(1),
             nu7: Some(5),
             nu8: Some(6),
+            nu9: None,
             ..Default::default()
         },
         funding_streams: Some(vec![ConfiguredFundingStreams {
@@ -458,6 +459,7 @@ fn mixed_network() -> Network {
             nu6_3: Some(1),
             nu7: Some(MIXED_HEIGHT.0),
             nu8: Some(MIXED_HEIGHT.0),
+            nu9: None,
             ..Default::default()
         },
         test_nsm_reissuance_height: Some(Height(1_000)),
@@ -1225,6 +1227,7 @@ async fn block_proposal_pq_activation_boundaries_and_devnet_at_height_1() {
     let devnet = Network::new_regtest(RegtestParameters {
         activation_heights: ConfiguredActivationHeights {
             nu8: Some(1),
+            nu9: None,
             ..Default::default()
         },
         lockbox_disbursements: Some(vec![
@@ -1537,6 +1540,7 @@ async fn v7_pq_null_prevout_coinbase_pq_input_and_funding_stream_isolation() {
             nu6_3: Some(1),
             nu7: Some(5),
             nu8: Some(6),
+            nu9: None,
             ..Default::default()
         },
         funding_streams: Some(vec![ConfiguredFundingStreams {

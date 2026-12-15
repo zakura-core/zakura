@@ -6,3 +6,4 @@
 # everyone who runs the test benefits from these saved cases.
 cc 6e9fc24006e07a4e3f2b33a0b96bbe93a5e23606c6d344f5f7c69b5137afbf12 # shrinks to network = Mainnet, transaction = VerifiedUnminedTx("private")
 cc 43cdf4141e7c998c30f9215ad61b29ea086709f96b813919c3f334ea387ffc50 # shrinks to error = CoinbaseHasTransparentInput
+cc c2b275fa3fea5fdcffabdfc747c0fe3f319081eefa439e91559885b07ba952f3 # shrinks to error = CoinbaseHasIronwoodDelivery

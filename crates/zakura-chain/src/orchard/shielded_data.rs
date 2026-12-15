@@ -39,7 +39,11 @@ pub(crate) fn expected_proof_size(num_actions: usize) -> usize {
 }
 
 /// A bundle of [`Action`] descriptions and signature data.
+///
+/// Deserializing one checks that it has a `delivery` field per action, as
+/// [`ShieldedData::with_delivery`] does.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(try_from = "UncheckedShieldedData")]
 pub struct ShieldedData {
     /// The orchard flags for this transaction.
     /// Denoted as `flagsOrchard` in the spec.
@@ -63,8 +67,9 @@ pub struct ShieldedData {
     /// without them. They are boxed so that bundles without them stay small.
     ///
     /// Only the delivery variant of the v7 Ironwood bundle encodes these fields, and it
-    /// is the variant exactly when they are present. [`ShieldedData::with_delivery`] is
-    /// the only way to add them, and it checks there is one per action. `actions` stays
+    /// is the variant exactly when they are present. [`ShieldedData::with_delivery`] and
+    /// deserialization are the only ways to add them, and both check there is one per
+    /// action. `actions` stays
     /// public, so the transaction encoder and the txid, authorizing digest and signature
     /// digest paths check the count again, and also refuse the fields on an Orchard bundle
     /// or in a v5 or v6 transaction.
@@ -73,6 +78,48 @@ pub struct ShieldedData {
     // absent field from the next one. No non-self-describing format serializes this type.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     delivery: Option<Box<AtLeastOne<Delivery>>>,
+}
+
+/// The serde form of [`ShieldedData`], before the delivery field count is checked.
+#[derive(Deserialize)]
+struct UncheckedShieldedData {
+    flags: Flags,
+    value_balance: Amount,
+    shared_anchor: tree::Root,
+    proof: Halo2Proof,
+    actions: AtLeastOne<AuthorizedAction>,
+    binding_sig: Signature<Binding>,
+    #[serde(default)]
+    delivery: Option<Box<AtLeastOne<Delivery>>>,
+}
+
+impl TryFrom<UncheckedShieldedData> for ShieldedData {
+    type Error = DeliveryCountMismatch;
+
+    fn try_from(unchecked: UncheckedShieldedData) -> Result<Self, Self::Error> {
+        let UncheckedShieldedData {
+            flags,
+            value_balance,
+            shared_anchor,
+            proof,
+            actions,
+            binding_sig,
+            delivery,
+        } = unchecked;
+        let bundle = Self {
+            flags,
+            value_balance,
+            shared_anchor,
+            proof,
+            actions,
+            binding_sig,
+            delivery: None,
+        };
+        match delivery {
+            Some(delivery) => bundle.with_delivery(*delivery),
+            None => Ok(bundle),
+        }
+    }
 }
 
 impl AttributedMemorySize for ShieldedData {

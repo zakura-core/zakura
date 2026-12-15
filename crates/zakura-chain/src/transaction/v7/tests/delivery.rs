@@ -766,3 +766,51 @@ proptest! {
         prop_assert!(ironwood_entries(&bytes).iter().all(|(_, variant, _)| *variant == 2));
     }
 }
+
+/// Deserializing a bundle checks its delivery field count as
+/// [`orchard::ShieldedData::with_delivery`] does, so a bundle with too many or too few
+/// fields never reaches the encoder or the digests.
+#[test]
+fn deserialized_delivery_fields_match_the_actions() {
+    let tx = transaction(&[3, 0, 7], true);
+    let Transaction::V7 {
+        ironwood_shielded_data: Some(bundle),
+        ..
+    } = &tx
+    else {
+        unreachable!("the test transaction has a v7 Ironwood bundle")
+    };
+    let json = serde_json::to_value(bundle).expect("a bundle serializes to JSON");
+    let decoded: orchard::ShieldedData =
+        serde_json::from_value(json.clone()).expect("a bundle with a field per action decodes");
+    assert_eq!(&decoded, &**bundle);
+
+    let mut base_tx = transaction(&[3, 0, 7], false);
+    let base = ironwood_mut(&mut base_tx).clone();
+    let base_json = serde_json::to_value(&base).expect("a bundle serializes to JSON");
+    assert!(base_json.get("delivery").is_none());
+    assert_eq!(
+        serde_json::from_value::<orchard::ShieldedData>(base_json).expect("variant 0 decodes"),
+        base,
+    );
+
+    for change in [-1, 1] {
+        let mut json = json.clone();
+        let fields = json["delivery"]
+            .as_array_mut()
+            .expect("the delivery fields serialize as a sequence");
+        if change < 0 {
+            fields.pop();
+        } else {
+            fields.push(fields[0].clone());
+        }
+        let error = serde_json::from_value::<orchard::ShieldedData>(json)
+            .expect_err("a bundle with a different number of fields is refused");
+        assert!(
+            error
+                .to_string()
+                .contains("3 actions needs 3 delivery fields"),
+            "{error}"
+        );
+    }
+}

@@ -211,9 +211,16 @@ fn the_variant_follows_the_delivery_fields() {
         let tx = transaction(&[32], delivery_data);
         assert!(tx.v7_bundles().contains(&kind), "{kind:?}");
         let deltas = tx.value_pool_deltas().expect("v7 has value pool deltas");
-        assert!(deltas
+        let ironwood_deltas: Vec<_> = deltas
             .iter()
-            .all(|(bundle, _)| !matches!(bundle, BundleKind::Ironwood(_)) || *bundle == kind));
+            .filter(|(bundle, _)| matches!(bundle, BundleKind::Ironwood(_)))
+            .map(|(bundle, _)| *bundle)
+            .collect();
+        assert_eq!(
+            ironwood_deltas,
+            [kind],
+            "the vector's Ironwood bundle has a delta"
+        );
     }
     assert_eq!(delivery_variant.id(), (4, 2));
 }
@@ -405,17 +412,19 @@ fn set_variant(envelope: &mut Envelope, maps: [bool; 3], variant: u64) {
     }
 }
 
+/// Asserts that decoding `bytes` fails with the parse error `expected`.
 #[track_caller]
-fn assert_rejected(bytes: &[u8], case: &str) -> SerializationError {
-    decode(bytes).expect_err(case)
+fn assert_rejected(bytes: &[u8], case: &str, expected: &str) {
+    match decode(bytes) {
+        Err(SerializationError::Parse(message)) => assert_eq!(message, expected, "{case}"),
+        other => panic!("{case}: expected the parse error {expected:?}, got {other:?}"),
+    }
 }
 
-fn is_too_long(error: &SerializationError) -> bool {
-    matches!(
-        error,
-        SerializationError::Parse("an Ironwood delivery field is longer than MAX_DELIVERY_LEN")
-    )
-}
+const TOO_LONG: &str = "an Ironwood delivery field is longer than MAX_DELIVERY_LEN";
+const TRAILING: &str = "trailing bytes in a v7 bundle payload";
+const MISSING: &str = "Vector exceeds available input";
+const MIXED_VARIANTS: &str = "v7 entries for one bundle type must use the same variant";
 
 #[test]
 fn rejects_malformed_delivery_fields() {
@@ -427,30 +436,30 @@ fn rejects_malformed_delivery_fields() {
     decode(&fields(&[0])).expect("the unchanged encoding decodes");
 
     let too_long = [compact_size(2049), vec![7; 2049]].concat();
-    assert!(is_too_long(&assert_rejected(
-        &fields(&too_long),
-        "2049 bytes"
-    )));
+    assert_rejected(&fields(&too_long), "2049 bytes", TOO_LONG);
     // The length is checked before the bytes are read: a length far beyond the input is
     // rejected for its size, not for the missing bytes.
-    assert!(is_too_long(&assert_rejected(
-        &fields(&compact_size(0xffff)),
-        "a huge length"
-    )));
-    assert!(is_too_long(&assert_rejected(
+    assert_rejected(&fields(&compact_size(0xffff)), "a huge length", TOO_LONG);
+    assert_rejected(
         &fields(&compact_size(2049)),
-        "2049 bytes, without the bytes"
-    )));
+        "2049 bytes, without the bytes",
+        TOO_LONG,
+    );
 
     // 5 encoded in three bytes instead of one.
     assert_rejected(
         &fields(&[0xfd, 0x05, 0x00, 1, 2, 3, 4, 5]),
         "non-canonical length",
+        "non-canonical CompactSize",
     );
-    assert_rejected(&fields(&[0x20, 0, 0]), "truncated field");
-    assert_rejected(&fields(&[]), "missing field");
-    assert_rejected(&fields(&[0, 0]), "an extra field");
-    assert_rejected(&fields(&[0, 0xff]), "a trailing byte");
+    assert_rejected(
+        &fields(&[0x20, 0, 0]),
+        "truncated field",
+        "Byte vector exceeds available input",
+    );
+    assert_rejected(&fields(&[]), "missing field", MISSING);
+    assert_rejected(&fields(&[0, 0]), "an extra field", TRAILING);
+    assert_rejected(&fields(&[0, 0xff]), "a trailing byte", TRAILING);
 
     // Two actions need two fields.
     let (two, index) = delivery_envelope(&[0, 0]);
@@ -458,6 +467,7 @@ fn rejects_malformed_delivery_fields() {
     assert_rejected(
         &with_fields(two, index, 2, &[0]),
         "one field for two actions",
+        MISSING,
     );
 }
 
@@ -480,26 +490,46 @@ fn rejects_mismatched_and_unregistered_variants() {
     ] {
         let mut mismatched = envelope.clone();
         set_variant(&mut mismatched, maps, 0);
-        assert_rejected(&mismatched.encode(), case);
+        assert_rejected(&mismatched.encode(), case, MIXED_VARIANTS);
     }
 
     // Variant 0 with delivery fields has trailing bytes, and variant 2 without them is
     // missing its fields.
     let mut base = envelope.clone();
     set_variant(&mut base, [true; 3], 0);
-    assert_rejected(&base.encode(), "variant 0 followed by delivery fields");
+    assert_rejected(
+        &base.encode(),
+        "variant 0 followed by delivery fields",
+        TRAILING,
+    );
     let mut missing = envelope.clone();
     let effect = &mut missing.effects[index].2;
     effect.truncate(effect.len() - 33);
-    assert_rejected(&missing.encode(), "variant 2 without delivery fields");
+    assert_rejected(
+        &missing.encode(),
+        "variant 2 without delivery fields",
+        MISSING,
+    );
     set_variant(&mut missing, [true; 3], 0);
     decode(&missing.encode()).expect("the same bundle as variant 0 decodes");
 
-    for variant in [1, 3, 4, u64::from(u32::MAX)] {
+    for variant in [1, 3, 4] {
         let mut unregistered = envelope.clone();
         set_variant(&mut unregistered, [true; 3], variant);
-        assert_rejected(&unregistered.encode(), &format!("variant {variant}"));
+        assert_rejected(
+            &unregistered.encode(),
+            &format!("variant {variant}"),
+            "the v7 bundle is not registered",
+        );
     }
+    // A variant above the protocol message size is refused as a `compactSize` first.
+    let mut huge = envelope.clone();
+    set_variant(&mut huge, [true; 3], u64::from(u32::MAX));
+    assert_rejected(
+        &huge.encode(),
+        "variant u32::MAX",
+        "CompactSize larger than protocol message limit",
+    );
     decode(&bytes).expect("the unchanged encoding decodes");
 }
 
@@ -605,6 +635,33 @@ fn transaction_with_extra_action() -> Transaction {
     ironwood.proof = Halo2Proof(vec![0; orchard::shielded_data::expected_proof_size(2)]);
     assert!(!ironwood.delivery_matches_actions());
     tx
+}
+
+/// The delivery fields count toward the memory attributed to a bundle and to its
+/// transaction: the boxed list, one slot per field, and each field's bytes.
+#[test]
+fn delivery_fields_count_toward_attributed_memory() {
+    use crate::memory::{inline_size_bytes, AttributedMemorySize};
+
+    let _init_guard = zakura_test::init();
+    let lengths = [32, 0, 1088];
+    let base = transaction(&lengths, false);
+    let with_delivery = transaction(&lengths, true);
+    let field_bytes: u64 = lengths.iter().map(|len| usize_to_u64(*len)).sum();
+    let expected = inline_size_bytes::<crate::serialization::AtLeastOne<Delivery>>()
+        + 3 * inline_size_bytes::<Delivery>()
+        + field_bytes;
+
+    let bundle_size = |tx: &Transaction| {
+        tx.ironwood_shielded_data()
+            .expect("Ironwood")
+            .attributed_memory_size_bytes()
+    };
+    assert_eq!(bundle_size(&with_delivery) - bundle_size(&base), expected);
+    assert_eq!(
+        with_delivery.attributed_memory_size_bytes() - base.attributed_memory_size_bytes(),
+        expected
+    );
 }
 
 /// A delivery field's `Debug` output shows its length and first bytes only.

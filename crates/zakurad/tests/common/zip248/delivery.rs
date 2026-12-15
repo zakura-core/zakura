@@ -12,7 +12,10 @@ use std::time::Instant;
 use orchard::builder::delivery::NonPaymentEntry;
 
 use super::{
-    wallet::{ironwood_transfer, IronwoodKey, IronwoodTree, OwnedNote, Payment, Source, Variant},
+    wallet::{
+        ironwood_transfer, IronwoodKey, IronwoodTree, OwnedNote, Payment, RequestedDelivery,
+        Source, Variant,
+    },
     *,
 };
 
@@ -158,15 +161,16 @@ impl DeliveryChain {
         Ok(built)
     }
 
-    /// Checks that the node serves `built` with the bytes Common built, and each delivery
-    /// field in its verbose output byte for byte.
+    /// Checks that the node serves `built` with the bytes Common built and the delivery
+    /// entries the builder was asked for.
     async fn assert_reads_back(&self, built: &CommonBuilt) -> Result<()> {
         assert_reads_back(&self.node, built).await
     }
 }
 
-/// Checks that `node` serves `built` with the bytes Common built, its delivery fields in
-/// action order in the verbose output, and no delivery key on any action of variant 0.
+/// Checks that `node` serves `built` with the bytes Common built, and the delivery fields
+/// Common built in action order in the verbose output, which are the entries the builder
+/// was asked for. Actions of variant 0 have no delivery key.
 async fn assert_reads_back(node: &Node, built: &CommonBuilt) -> Result<()> {
     let hash = built.tx.hash();
     let raw = node
@@ -174,8 +178,8 @@ async fn assert_reads_back(node: &Node, built: &CommonBuilt) -> Result<()> {
         .await?;
     assert_eq!(
         raw.as_str(),
-        Some(hex::encode(built.tx.zcash_serialize_to_vec()?).as_str()),
-        "the node serves the bytes of {hash}",
+        Some(hex::encode(&built.common_bytes).as_str()),
+        "the node serves the bytes Common built for {hash}",
     );
 
     let json = node.verbose_tx(hash).await?;
@@ -183,28 +187,20 @@ async fn assert_reads_back(node: &Node, built: &CommonBuilt) -> Result<()> {
         .as_array()
         .ok_or_else(|| eyre!("{hash} has Ironwood actions"))?;
     let variant = value_pool_variant(&json, IRONWOOD)?;
-    match built.delivery_fields() {
-        Some(fields) => {
+    match (built.delivery_fields(), &built.requested_delivery) {
+        (Some(fields), Some(requested)) => {
             assert_eq!(variant, 2, "{hash} has the delivery variant");
+            assert_fields_follow_request(&fields, requested);
             assert_eq!(actions.len(), fields.len());
             for (index, (action, field)) in actions.iter().zip(&fields).enumerate() {
                 assert_eq!(
                     action["delivery"].as_str(),
                     Some(hex::encode(field).as_str()),
-                    "action {index} of {hash} carries its delivery field",
+                    "action {index} of {hash} carries the field Common built",
                 );
             }
-            let decoded = built
-                .tx
-                .ironwood_shielded_data()
-                .and_then(|bundle| bundle.delivery())
-                .ok_or_else(|| eyre!("Zakura decodes the delivery fields of {hash}"))?;
-            assert!(decoded
-                .iter()
-                .map(|field| field.as_bytes())
-                .eq(fields.iter().map(Vec::as_slice)));
         }
-        None => {
+        (None, None) => {
             assert_eq!(variant, 0, "{hash} has Ironwood variant 0");
             assert!(
                 actions
@@ -213,8 +209,48 @@ async fn assert_reads_back(node: &Node, built: &CommonBuilt) -> Result<()> {
                 "the actions of {hash} have no delivery fields",
             );
         }
+        (fields, requested) => {
+            return Err(eyre!(
+                "{hash} was built with delivery fields {} but asked for {}",
+                fields.is_some(),
+                requested.is_some(),
+            ))
+        }
     }
     Ok(())
+}
+
+/// Checks that `fields`, in action order, hold each requested payment entry once and the
+/// filler in every other action. The builder shuffles the actions, so the payments' fields
+/// can be in any order.
+fn assert_fields_follow_request(fields: &[Vec<u8>], requested: &RequestedDelivery) {
+    let mut unmatched: Vec<&Vec<u8>> = fields.iter().collect();
+    for (index, entry) in requested.payments.iter().enumerate() {
+        let position = unmatched
+            .iter()
+            .position(|field| *field == entry)
+            .unwrap_or_else(|| panic!("payment {index}'s entry is in an action"));
+        unmatched.swap_remove(position);
+    }
+    for field in unmatched {
+        match &requested.filler {
+            NonPaymentEntry::Empty => assert!(field.is_empty(), "a non-payment entry is empty"),
+            NonPaymentEntry::Fixed(bytes) => {
+                assert_eq!(
+                    field.as_slice(),
+                    bytes.as_bytes(),
+                    "a non-payment entry is fixed"
+                )
+            }
+            NonPaymentEntry::Random { len } => {
+                assert_eq!(
+                    field.len(),
+                    *len,
+                    "a non-payment entry has the filler length"
+                )
+            }
+        }
+    }
 }
 
 /// Returns the `bundleVariant` of the value pool delta of `bundle_type` in `json`.

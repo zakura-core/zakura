@@ -182,9 +182,21 @@ impl TestKey {
 /// digests Common computed for it.
 pub(crate) struct CommonBuilt {
     pub tx: Transaction,
+    /// The transaction's encoding, as Common wrote it.
+    pub common_bytes: Vec<u8>,
     pub common_txid: [u8; 32],
     pub common_auth_digest: [u8; 32],
+    /// The delivery entries the builder was asked for, or `None` for variant 0.
+    pub requested_delivery: Option<RequestedDelivery>,
     result: BuildResult,
+}
+
+/// The delivery entries a transfer asked the builder for.
+pub(crate) struct RequestedDelivery {
+    /// Each payment's entry, in the order the payments were added.
+    pub payments: Vec<Vec<u8>>,
+    /// The entry of every action that pays no requested output.
+    pub filler: NonPaymentEntry,
 }
 
 impl CommonBuilt {
@@ -192,13 +204,15 @@ impl CommonBuilt {
         let mut bytes = Vec::new();
         result.transaction().write(&mut bytes)?;
         Ok(Self {
-            tx: bytes.zcash_deserialize_into()?,
+            tx: bytes.as_slice().zcash_deserialize_into()?,
+            common_bytes: bytes,
             common_txid: *result.transaction().txid().as_ref(),
             common_auth_digest: result
                 .transaction()
                 .auth_commitment()
                 .as_bytes()
                 .try_into()?,
+            requested_delivery: None,
             result,
         })
     }
@@ -818,7 +832,17 @@ pub(crate) fn ironwood_transfer(
             Source::Coin(_) => None,
         })
         .collect();
-    build(builder, &signing_set, &spend_keys)
+    let mut built = build(builder, &signing_set, &spend_keys)?;
+    if let Variant::Delivery(filler) = variant {
+        built.requested_delivery = Some(RequestedDelivery {
+            payments: payments
+                .iter()
+                .map(|payment| payment.entry.clone())
+                .collect(),
+            filler: filler.clone(),
+        });
+    }
+    Ok(built)
 }
 
 impl CommonBuilt {

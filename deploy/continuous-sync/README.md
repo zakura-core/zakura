@@ -578,6 +578,9 @@ For a fresh Ubuntu x86_64 host:
 - A failed cleanup halts the controller before `zakurad` starts.
 - `zakura.service` uses `Restart=no`; crashes are failures, not hidden
   restarts.
+- Deploys install a needrestart drop-in that keeps unattended upgrades from
+  restarting `zakura.service` or the controller mid-run. A shared-library
+  upgrade otherwise stops `zakurad` and halts the controller.
 - Secrets are read from host env files or GitHub secrets and are never written to
   repository-managed templates.
 

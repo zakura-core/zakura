@@ -506,9 +506,13 @@ The lane passes `height_max_drift = 10` from that target explicitly, so a host
 env file cannot loosen monitoring unnoticed. Validation runs parity with the
 same explicit limit.
 
-- The first completed failure alerts immediately, including after a restart
-  with no open incident. A persistent failure, whatever its predicate, is one
-  incident. A complete, valid pass after a reported incident sends one recovery.
+- The compatibility watchdog alerts on the first failure except during zcashd
+  startup. When zcashd returns HTTP 500 with RPC code `-28`, the watchdog
+  waits up to 15 minutes from the first warmup observation. Mainnet restarts
+  took 11–12 minutes on December 14. The fleet watchdog applies the same
+  minimum threshold to the `zcashd-compat` downtime while it reports warmup.
+  Both timers include time under the deployment mute. Other errors use the
+  usual alert rules. Only a complete, valid pass resolves a compatibility incident.
 - An SSH timeout or failure, a missing checker, or malformed, stale, oversized
   or mismatched output is a monitoring failure. It can open or continue an
   incident but never recovers one.

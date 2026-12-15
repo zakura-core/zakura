@@ -32,7 +32,7 @@ from typing import Any, Callable
 # shipped with this script.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from zakura_monitoring import difficulty, monitor, nu7, slack  # noqa: E402,F401 - tests patch slack limits
+from zakura_monitoring import compat, difficulty, monitor, nu7, slack  # noqa: E402,F401 - tests patch slack limits
 from zakura_monitoring.delivery import deliver_pending, queue_transitions  # noqa: E402
 from zakura_monitoring.slack import (  # noqa: E402
     bounded_text,
@@ -53,6 +53,8 @@ from zakura_monitoring.suppression import suppression_until  # noqa: E402
 
 
 DOWN_HEALTH = {"down", "rpc_error"}
+# Mainnet sidecar startup took 11–12 minutes on December 14.
+ZCASHD_WARMUP_SECONDS = 15 * 60
 MAC_NODE_NAME = "mac-os-cranelift"
 COMPARISON_FAILURE_DETAILS = {
     "linux_tip": "could not read the Linux reference tip",
@@ -565,7 +567,14 @@ def node_condition(
         return ("ok", now, 0)
 
     if health in DOWN_HEALTH:
-        return ("down", now, 180.0 if row.get("name") == MAC_NODE_NAME else args.down_after)
+        threshold = 180.0 if row.get("name") == MAC_NODE_NAME else args.down_after
+        if (
+            health == "rpc_error"
+            and row.get("name") == "zcashd-compat"
+            and row.get("rpc_warmup") is True
+        ):
+            threshold = max(threshold, ZCASHD_WARMUP_SECONDS)
+        return ("down", now, threshold)
 
     if (
         seconds_since_advanced is not None
@@ -1335,6 +1344,13 @@ class Watchdog:
                 record.pop("suppressed_until", None)
             else:
                 record["suppressed_until"] = result.suppressed_until
+        # Count warmup during the deployment mute. A change of phase does
+        # not restart the timer or resolve an existing incident.
+        warming = result.valid and result.error_kind in compat.WARMUP_KINDS
+        if warming:
+            record.setdefault("warmup_since", now)
+        elif result.passed:
+            record.pop("warmup_since", None)
         # An unavailable probe cannot read the marker; keep honoring the last
         # bounded window a valid probe reported, never extending it.
         suppressed_until = coerce_float(record.get("suppressed_until"))
@@ -1346,6 +1362,8 @@ class Watchdog:
             )
             return
         record.pop("suppressed_until", None)
+        if warming and now - record["warmup_since"] < ZCASHD_WARMUP_SECONDS:
+            return
 
         previous = dict(bucket.get(name, {}))
         condition = "ok" if result.passed else "failing"

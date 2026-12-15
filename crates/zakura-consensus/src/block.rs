@@ -641,8 +641,26 @@ where
                 }
 
                 // Hash each transaction's authorizing data once, for the transaction requests
-                // and the state's authorizing-data check.
-                let auth_data_digests = block.view().auth_data_digests();
+                // and the state's authorizing-data check. Offload onto Rayon when the block
+                // carries post-quantum inputs, so hashing up to ~2 MB of PQ unlock scripts
+                // never blocks a Tokio worker thread.
+                let auth_data_digests = if block
+                    .view()
+                    .transactions()
+                    .any(|tx| !tx.pq_inputs().is_empty())
+                {
+                    let block_for_auth = block.clone();
+                    primitives::spawn_fifo(move || block_for_auth.view().auth_data_digests())
+                        .await
+                        .map_err(|_| VerifyBlockError::Block {
+                            source: BlockError::Other(
+                                "threadpool unexpectedly dropped response channel sender. Is Zakura shutting down?"
+                                    .to_owned(),
+                            ),
+                        })?
+                } else {
+                    block.view().auth_data_digests()
+                };
                 auth_data_root = Some(auth_data_digests.root);
 
                 // ZIP 234 derives the block subsidy from the NSM value balance after the parent

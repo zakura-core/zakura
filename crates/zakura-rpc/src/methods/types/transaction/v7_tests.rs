@@ -211,6 +211,108 @@ fn v7_shielded_transaction_object() {
     insta::assert_json_snapshot!("v7_shielded_transaction", json);
 }
 
+/// In the delivery variant of the Ironwood bundle, each action shows its delivery field
+/// as hex, an empty field as an empty string. Actions of variant 0 have no such key.
+#[test]
+fn v7_delivery_transaction_object() {
+    let _init_guard = zakura_test::init();
+    let mut runner = TestRunner::deterministic();
+    let mut action = || ironwood::AuthorizedAction {
+        action: any::<ironwood::Action>()
+            .new_tree(&mut runner)
+            .expect("the action strategy creates a value")
+            .current(),
+        spend_auth_sig: [7u8; 64].into(),
+    };
+    let ironwood = ironwood::ShieldedData::new(
+        ironwood::Flags::ENABLE_SPENDS | ironwood::Flags::ENABLE_OUTPUTS,
+        amount(15_000),
+        tree::Root::default(),
+        Halo2Proof(vec![1; ::orchard::Proof::expected_proof_size(2)]),
+        at_least_one![action(), action()],
+        [9u8; 64].into(),
+    );
+    let fields = vec![
+        ironwood::Delivery::default(),
+        ironwood::Delivery::new(vec![0xde, 0xad, 0xbe, 0xef]).expect("the field is short"),
+    ]
+    .try_into()
+    .expect("there are two fields");
+    let ironwood = ironwood
+        .with_delivery(fields)
+        .expect("there is one field per action");
+    let mut tx = v7(
+        Vec::new(),
+        Vec::new(),
+        Some(ironwood),
+        V7Fields {
+            value_deltas: ValueDeltas {
+                fee: amount(-15_000),
+                ..ValueDeltas::default()
+            },
+            coinbase: None,
+            pq_inputs: Vec::new(),
+            pq_outputs: Vec::new(),
+        },
+    );
+    if let Transaction::V7 {
+        network_upgrade, ..
+    } = Arc::make_mut(&mut tx)
+    {
+        *network_upgrade = NetworkUpgrade::Nu9;
+    }
+
+    let mut json = transaction_json(tx);
+    let actions = &json["ironwood"]["actions"];
+    assert_eq!(actions[0]["delivery"], "");
+    assert_eq!(actions[1]["delivery"], "deadbeef");
+    let object: TransactionObject =
+        serde_json::from_value(json.clone()).expect("the transaction object deserializes");
+    let ironwood = object.ironwood().as_ref().expect("the bundle is shown");
+    assert_eq!(ironwood.actions()[0].delivery(), Some(&[][..]));
+    assert_eq!(
+        ironwood.actions()[1].delivery(),
+        Some(&[0xde, 0xad, 0xbe, 0xef][..])
+    );
+
+    // The txid and auth digest commit to these bulk bytes.
+    json["hex"] = "[elided]".into();
+    json["ironwood"]["proof"] = "[elided]".into();
+    insta::assert_json_snapshot!("v7_delivery_transaction", json);
+}
+
+/// The verbose output of a v7 Ironwood bundle of variant 0 has no delivery fields.
+#[test]
+fn v7_base_ironwood_actions_have_no_delivery_key() {
+    let _init_guard = zakura_test::init();
+    let action = any::<ironwood::Action>()
+        .new_tree(&mut TestRunner::deterministic())
+        .expect("the action strategy creates a value")
+        .current();
+    let ironwood = ironwood::ShieldedData::new(
+        ironwood::Flags::ENABLE_OUTPUTS,
+        amount(0),
+        tree::Root::default(),
+        Halo2Proof(vec![1; ::orchard::Proof::expected_proof_size(1)]),
+        at_least_one![ironwood::AuthorizedAction {
+            action,
+            spend_auth_sig: [7u8; 64].into(),
+        }],
+        [9u8; 64].into(),
+    );
+    let tx = v7(
+        Vec::new(),
+        vec![output(1)],
+        Some(ironwood),
+        V7Fields::default(),
+    );
+    let json = transaction_json(tx);
+    let action = json["ironwood"]["actions"][0]
+        .as_object()
+        .expect("the action is an object");
+    assert!(!action.contains_key("delivery"), "{action:?}");
+}
+
 fn pq_output(zatoshis: i64, commitment: u8) -> PqOutput {
     PqOutput {
         value: zatoshis.try_into().expect("valid amount"),

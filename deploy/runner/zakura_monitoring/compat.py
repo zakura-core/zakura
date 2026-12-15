@@ -67,7 +67,14 @@ PREDICATES = (
     "invalid_config",
     "in_sync",
 )
+# Only fixed messages may cross the probe boundary.
+WARMUP_PHASES = {
+    "Loading block index...": "loading_index",
+    "Scanning wallet history for Ironwood payments...": "scanning_wallet",
+}
+WARMUP_KINDS = ("rpc_warmup", *WARMUP_PHASES.values())
 ERROR_KINDS = (
+    *WARMUP_KINDS,
     "auth_unavailable",
     "auth_malformed",
     "connection",
@@ -429,7 +436,16 @@ def json_rpc(endpoint: Endpoint, method: str, deadline: float, rpc_timeout: floa
         raise RpcFailure("timeout") from None
     except (OSError, ValueError):
         raise RpcFailure("connection") from None
-    # Match `curl --fail`: an HTTP error status fails the predicate.
+    if status == 500 and endpoint.name == "zcashd":
+        try:
+            reply = json.loads(payload)
+        except (ValueError, RecursionError):
+            reply = None
+        error = reply.get("error") if isinstance(reply, dict) else None
+        if isinstance(error, dict) and type(error.get("code")) is int and error["code"] == -28:
+            message = error.get("message")
+            phase = WARMUP_PHASES.get(message) if isinstance(message, str) else None
+            raise RpcFailure(phase or "rpc_warmup")
     if status >= 400:
         raise RpcFailure("http_status")
 

@@ -1034,6 +1034,21 @@ class FleetBurstTests(WatchdogFixture, unittest.TestCase):
         self.run_snapshot(self.arriving(180), now=self.NOW + 120)
         self.assertEqual(len(self.posted), 1)
 
+    def test_sidecar_warmup_delays_only_the_warmup_alert(self):
+        down = self.row("zcashd-compat", None, None, "rpc_error", "")
+        warming = dict(down, rpc_warmup=True)
+        self.run_snapshot([warming])
+        self.run_snapshot([warming], now=self.NOW + 899)
+        self.assertEqual(self.posted, [])
+        self.run_snapshot([warming], now=self.NOW + 900)
+        self.assertEqual(len(self.posted), 1)
+        self.run_snapshot([self.row("zcashd-compat", self.HEIGHT, 0, "healthy")],
+                          now=self.NOW + 901)
+        self.assertEqual(len(self.posted), 2)
+        self.run_snapshot([warming], now=self.NOW + 1000)
+        self.run_snapshot([down], now=self.NOW + 1600)
+        self.assertEqual(len(self.posted), 3)
+
     def test_compat_sidecar_alert_resumes_after_deploy_cleanup_or_expiry(self):
         down = self.row("zcashd-compat", None, None, "rpc_error", "")
         recovered = self.row("zcashd-compat", self.HEIGHT, 0, "healthy")

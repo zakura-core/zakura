@@ -22,5 +22,6 @@ pub(crate) use action::ActionEncoding;
 pub use commitment::ValueCommitment;
 pub use note::{EncryptedNote, Nullifier, WrappedNoteKey};
 pub use shielded_data::{
-    AuthorizedAction, Delivery, DeliveryTooLong, Flags, ShieldedData, MAX_DELIVERY_LEN,
+    AuthorizedAction, Delivery, DeliveryCountMismatch, DeliveryTooLong, Flags, ShieldedData,
+    MAX_DELIVERY_LEN,
 };

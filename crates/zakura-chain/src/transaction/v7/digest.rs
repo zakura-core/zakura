@@ -264,13 +264,9 @@ fn orchard_effects_digest(bundle: &orchard::ShieldedData, pool: Pool) -> [u8; 32
     }
     h.update(&[bundle.flags.bits()]);
     if pool == Pool::Ironwood(IronwoodVariant::Delivery) {
-        // `IronwoodVariant::of` gives this variant exactly when the fields are present.
-        h.update(&ironwood_delivery_digest(
-            bundle
-                .delivery
-                .as_deref()
-                .map_or(&[], |delivery| delivery.as_slice()),
-        ));
+        h.update(&ironwood_delivery_digest(bundle.delivery().expect(
+            "`IronwoodVariant::of` gives the delivery variant only to a bundle with delivery fields",
+        )));
     }
     finalize_node_hash(h)
 }

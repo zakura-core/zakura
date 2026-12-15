@@ -2293,18 +2293,17 @@ fn v6_txid_commits_to_ironwood_digest() {
         .expect("test action strategy creates a value")
         .current();
 
-    let ironwood_shielded_data = ironwood::ShieldedData {
-        flags: Flags::ENABLE_SPENDS | Flags::ENABLE_OUTPUTS,
-        value_balance: crate::amount::Amount::try_from(0).expect("zero is a valid amount"),
-        shared_anchor: tree::Root::default(),
-        proof: Halo2Proof(vec![0; ::orchard::Proof::expected_proof_size(1)]),
-        actions: at_least_one![ironwood::AuthorizedAction {
+    let ironwood_shielded_data = ironwood::ShieldedData::new(
+        Flags::ENABLE_SPENDS | Flags::ENABLE_OUTPUTS,
+        crate::amount::Amount::try_from(0).expect("zero is a valid amount"),
+        tree::Root::default(),
+        Halo2Proof(vec![0; ::orchard::Proof::expected_proof_size(1)]),
+        at_least_one![ironwood::AuthorizedAction {
             action,
             spend_auth_sig: [0u8; 64].into(),
         }],
-        binding_sig: [0u8; 64].into(),
-        delivery: None,
-    };
+        [0u8; 64].into(),
+    );
 
     let mut tx_with_ironwood = tx_without_ironwood.clone();
     let Transaction::V6 {
@@ -2352,18 +2351,17 @@ fn v6_ironwood_anchor_changes_auth_digest_not_txid() {
         .expect("test action strategy creates a value")
         .current();
 
-    let ironwood_shielded_data = ironwood::ShieldedData {
-        flags: Flags::ENABLE_SPENDS | Flags::ENABLE_OUTPUTS,
-        value_balance: crate::amount::Amount::try_from(0).expect("zero is a valid amount"),
-        shared_anchor: test_anchor(1),
-        proof: Halo2Proof(vec![0; ::orchard::Proof::expected_proof_size(1)]),
-        actions: at_least_one![ironwood::AuthorizedAction {
+    let ironwood_shielded_data = ironwood::ShieldedData::new(
+        Flags::ENABLE_SPENDS | Flags::ENABLE_OUTPUTS,
+        crate::amount::Amount::try_from(0).expect("zero is a valid amount"),
+        test_anchor(1),
+        Halo2Proof(vec![0; ::orchard::Proof::expected_proof_size(1)]),
+        at_least_one![ironwood::AuthorizedAction {
             action,
             spend_auth_sig: [0u8; 64].into(),
         }],
-        binding_sig: [0u8; 64].into(),
-        delivery: None,
-    };
+        [0u8; 64].into(),
+    );
 
     let tx_a = Transaction::V6 {
         network_upgrade: NetworkUpgrade::Nu6_3,
@@ -2660,22 +2658,20 @@ fn orchard_rk_identity_point_rejected_during_deserialization() {
         out_ciphertext: WrappedNoteKey([0u8; 80]),
     };
 
-    let shielded_data = ShieldedData {
-        flags: Flags::ENABLE_SPENDS | Flags::ENABLE_OUTPUTS,
-        value_balance: crate::amount::Amount::try_from(0).expect("zero is a valid amount"),
-        shared_anchor: tree::Root::default(),
-        // Keep the proof canonical so only the identity `rk` causes rejection.
-        proof: Halo2Proof(vec![
+    let shielded_data = ShieldedData::new(
+        Flags::ENABLE_SPENDS | Flags::ENABLE_OUTPUTS,
+        crate::amount::Amount::try_from(0).expect("zero is a valid amount"),
+        tree::Root::default(), // Keep the proof canonical so only the identity `rk` causes rejection.
+        Halo2Proof(vec![
             0;
             crate::orchard::shielded_data::expected_proof_size(1)
         ]),
-        actions: at_least_one![AuthorizedAction {
+        at_least_one![AuthorizedAction {
             action,
             spend_auth_sig: Signature::from([0u8; 64]),
         }],
-        binding_sig: Signature::from([0u8; 64]),
-        delivery: None,
-    };
+        Signature::from([0u8; 64]),
+    );
 
     let v5_tx = Transaction::V5 {
         network_upgrade: NetworkUpgrade::Nu5,

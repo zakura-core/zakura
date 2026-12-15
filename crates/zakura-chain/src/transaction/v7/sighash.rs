@@ -94,7 +94,7 @@ pub(crate) struct V7SighashCache {
 
 impl V7SighashCache {
     /// Precomputes the digests shared by every signature of a v7 transaction, or returns
-    /// `None` for other versions.
+    /// `None` for other versions and for transactions with no encoding.
     ///
     /// `previous_outputs` must contain the output each legacy transparent input spends, in
     /// input order, and `previous_pq_outputs` the coin each PQ input spends, in PQ input
@@ -104,7 +104,7 @@ impl V7SighashCache {
         previous_outputs: &[transparent::Output],
         previous_pq_outputs: &[transparent::PqOutput],
     ) -> Option<Self> {
-        let v7 = V7Ref::of(tx)?;
+        let v7 = V7Ref::of(tx).filter(|_| tx.delivery_is_encodable())?;
         let spent_outputs_match = previous_outputs.len() == v7.inputs.len()
             && previous_pq_outputs.len() == v7.fields.pq_inputs.len();
         let prefix = spent_outputs_match.then(|| {

@@ -1017,8 +1017,6 @@ impl Arbitrary for VerifiedUnminedTx {
 
 // Utility functions
 
-/// Generates variant 0 Ironwood bundles for v7 transactions, which may set the
-/// cross-address flag.
 /// Generates a v7 Ironwood bundle of the delivery variant: [`v7_ironwood_strategy`]'s
 /// bundle with a `delivery` field of up to [`orchard::MAX_DELIVERY_LEN`] bytes for each
 /// action.
@@ -1038,6 +1036,8 @@ fn v7_ironwood_delivery_bundle_strategy() -> BoxedStrategy<orchard::ShieldedData
         .boxed()
 }
 
+/// Generates variant 0 Ironwood bundles for v7 transactions, which may set the
+/// cross-address flag.
 fn v7_ironwood_strategy() -> impl Strategy<Value = orchard::ShieldedData> {
     (any::<orchard::ShieldedData>(), any::<bool>()).prop_map(|(mut data, cross_address)| {
         data.flags

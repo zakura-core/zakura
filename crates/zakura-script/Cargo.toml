@@ -1,6 +1,6 @@
 [package]
 name = "zakura-script"
-version = "6.0.2"
+version = "6.0.3"
 authors.workspace = true
 description = "Zakura transparent script verification. Internal crate, published to support cargo install zakura"
 license.workspace = true
@@ -22,7 +22,7 @@ zcash_script = { workspace = true }
 zcash_primitives = { workspace = true }
 zcash_transparent = { workspace = true }
 zcash_protocol = { workspace = true }
-zakura-chain = { path = "../zakura-chain", version = "17.0.0" }
+zakura-chain = { path = "../zakura-chain", version = "17.3.0" }
 
 thiserror = { workspace = true }
 

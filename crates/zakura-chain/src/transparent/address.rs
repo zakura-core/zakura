@@ -13,6 +13,7 @@ use crate::{
 #[cfg(test)]
 use proptest::prelude::*;
 use zcash_address::{ToAddress, ZcashAddress};
+use zcash_protocol::consensus::NetworkType;
 use zcash_transparent::address::TransparentAddress;
 
 /// Transparent Zcash Addresses
@@ -141,56 +142,50 @@ impl fmt::Debug for Address {
 
 impl fmt::Display for Address {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        let mut bytes = io::Cursor::new(Vec::new());
-        let _ = self.zcash_serialize(&mut bytes);
-
-        f.write_str(&bs58::encode(bytes.get_ref()).with_check().into_string())
+        f.write_str(&ZcashAddress::from(*self).encode())
     }
 }
 
 impl std::str::FromStr for Address {
     type Err = SerializationError;
 
+    /// Parses a Base58Check P2PKH or P2SH address, or a [ZIP 320] TEX address.
+    ///
+    /// Common's `zcash_address` decodes the string. It ignores surrounding
+    /// whitespace, requires the Bech32m checksum on a TEX address, and requires
+    /// exactly a 20-byte hash in a Base58Check address.
+    ///
+    /// [ZIP 320]: https://zips.z.cash/zip-0320
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        // Try Base58Check (prefixes: t1, t3, tm, t2)
-        if let Ok(data) = bs58::decode(s).with_check(None).into_vec() {
-            return Address::zcash_deserialize(&data[..]);
-        }
+        ZcashAddress::try_from_encoded(s)
+            .map_err(|_| SerializationError::Parse("invalid Zcash address encoding"))?
+            .convert()
+            .map_err(|_| SerializationError::Parse("not a transparent address"))
+    }
+}
 
-        // Try Bech32m (prefixes: tex, textest). ZIP 320 requires the Bech32m
-        // checksum, so a TEX address with a Bech32 checksum is rejected.
-        let decoded = bech32::primitives::decode::CheckedHrpstring::new::<bech32::Bech32m>(s)
-            .map_err(|_| SerializationError::Parse("invalid Bech32m encoding"))?;
-        let hrp = decoded.hrp();
-        let payload: Vec<u8> = decoded.byte_iter().collect();
+impl zcash_address::TryFromAddress for Address {
+    type Error = std::convert::Infallible;
 
-        // We can’t meaningfully call `Address::zcash_deserialize` for Bech32 addresses, because
-        // that method is explicitly reading two binary prefix bytes (the Base58Check version) + 20 hash bytes.
-        // Bech32 textual addresses carry no such binary "version" on the wire, so there’s nothing in the
-        // reader for zcash_deserialize to match.
+    fn try_from_transparent_p2pkh(
+        network: NetworkType,
+        data: [u8; 20],
+    ) -> Result<Self, zcash_address::ConversionError<Self::Error>> {
+        Ok(Self::from_pub_key_hash(network.into(), data))
+    }
 
-        // Instead, we deserialize the Bech32 address here:
+    fn try_from_transparent_p2sh(
+        network: NetworkType,
+        data: [u8; 20],
+    ) -> Result<Self, zcash_address::ConversionError<Self::Error>> {
+        Ok(Self::from_script_hash(network.into(), data))
+    }
 
-        if payload.len() != 20 {
-            return Err(SerializationError::Parse("unexpected payload length"));
-        }
-
-        let mut hash_bytes = [0u8; 20];
-        hash_bytes.copy_from_slice(&payload);
-
-        match hrp.as_str() {
-            zcash_protocol::constants::mainnet::HRP_TEX_ADDRESS => Ok(Address::Tex {
-                network_kind: NetworkKind::Mainnet,
-                validating_key_hash: hash_bytes,
-            }),
-
-            zcash_protocol::constants::testnet::HRP_TEX_ADDRESS => Ok(Address::Tex {
-                network_kind: NetworkKind::Testnet,
-                validating_key_hash: hash_bytes,
-            }),
-
-            _ => Err(SerializationError::Parse("unknown Bech32 HRP")),
-        }
+    fn try_from_tex(
+        network: NetworkType,
+        data: [u8; 20],
+    ) -> Result<Self, zcash_address::ConversionError<Self::Error>> {
+        Ok(Self::from_tex(network.into(), data))
     }
 }
 

@@ -18,6 +18,7 @@ use zcash_primitives::transaction::{
 use zakura_chain::{
     amount::{Amount, NegativeAllowed, NonNegative},
     block::Height,
+    ironwood,
     parameters::{
         subsidy::SubsidyError,
         testnet::{ConfiguredActivationHeights, Parameters},
@@ -26,7 +27,7 @@ use zakura_chain::{
     serialization::ZcashDeserializeInto,
     shielded_pool::ShieldedPool,
     transaction::{
-        v7::{BundleKind, CoinbaseBundle, ShieldedBundle, V7Fields, ValueDeltas},
+        v7::{BundleKind, CoinbaseBundle, IronwoodVariant, ShieldedBundle, V7Fields, ValueDeltas},
         LockTime, SigHash, SigHasher, Transaction,
     },
     transparent,
@@ -214,6 +215,55 @@ fn bundles_must_be_active() {
         zip248_check(&tx, NetworkUpgrade::Nu7, &spent),
         Err(TransactionError::V7BundleNotActive(BundleKind::Transparent))
     );
+}
+
+/// No network upgrade this node knows activates the delivery variant of the Ironwood
+/// bundle, so every block rejects a transaction that has one, while variant 0 stays
+/// active from NU8.
+#[test]
+fn ironwood_delivery_variant_is_never_active() {
+    let _init_guard = zakura_test::init();
+    let delivery = BundleKind::Ironwood(IronwoodVariant::Delivery);
+    let base = BundleKind::Ironwood(IronwoodVariant::Base);
+    assert_eq!(zip248::activation(delivery), None);
+    assert_eq!(zip248::activation(base), Some(NetworkUpgrade::Nu8));
+    for network_upgrade in NetworkUpgrade::iter() {
+        assert!(
+            !zip248::is_active(delivery, network_upgrade),
+            "{network_upgrade:?}"
+        );
+    }
+
+    let (mut tx, spent) = transfer(balanced_transfer_deltas());
+    let mut bundle = super::ironwood_shielded_data(0, ironwood::Flags::empty());
+    bundle.delivery = Some(Box::new(
+        vec![ironwood::Delivery::default(); bundle.actions.len()]
+            .try_into()
+            .expect("the fixture has an action"),
+    ));
+    let Transaction::V7 {
+        ironwood_shielded_data,
+        ..
+    } = &mut tx
+    else {
+        unreachable!("transfer builds a v7 transaction");
+    };
+    *ironwood_shielded_data = Some(Box::new(bundle));
+    assert!(tx.v7_bundles().contains(&delivery));
+
+    for network_upgrade in NetworkUpgrade::iter() {
+        assert_eq!(
+            zip248_check(&tx, network_upgrade, &spent),
+            Err(TransactionError::V7BundleNotActive(
+                if network_upgrade < NetworkUpgrade::Nu8 {
+                    BundleKind::Transparent
+                } else {
+                    delivery
+                }
+            )),
+            "{network_upgrade:?}"
+        );
+    }
 }
 
 #[test]

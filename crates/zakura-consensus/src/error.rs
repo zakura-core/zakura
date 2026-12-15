@@ -65,6 +65,9 @@ pub enum TransactionError {
     #[error("coinbase transaction MUST NOT have any Sapling Output descriptions after NU8")]
     CoinbaseHasSaplingOutputs,
 
+    #[error("coinbase transaction MUST NOT have Ironwood delivery fields")]
+    CoinbaseHasIronwoodDelivery,
+
     #[error("a v7 coinbase transaction MUST NOT spend any transparent output")]
     CoinbaseHasTransparentInput,
 
@@ -517,6 +520,9 @@ impl TransactionError {
             Self::CoinbaseHasSaplingOutputs => {
                 consensus("transaction.coinbase_has_sapling_outputs")
             }
+            Self::CoinbaseHasIronwoodDelivery => {
+                consensus("transaction.coinbase_has_ironwood_delivery")
+            }
             Self::CoinbaseHasTransparentInput => {
                 consensus("transaction.coinbase_has_transparent_input")
             }
@@ -695,6 +701,7 @@ impl TransactionError {
             | CoinbaseHasEnableSpendsIronwood
             | CoinbaseHasOrchardShieldedData
             | CoinbaseHasSaplingOutputs
+            | CoinbaseHasIronwoodDelivery
             | CoinbaseHasTransparentInput
             | V7BundleNotActive(_)
             | V7SharedPqAuthorizationNotActive

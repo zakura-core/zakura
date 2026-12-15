@@ -500,6 +500,7 @@ fn peer_action(error: &TransactionError) -> PeerAction {
         | CoinbaseHasEnableSpendsIronwood
         | CoinbaseHasOrchardShieldedData
         | CoinbaseHasSaplingOutputs
+        | CoinbaseHasIronwoodDelivery
         | CoinbaseHasTransparentInput
         | V7CoinbaseFeeRemovesValue
         | CoinbaseOutputsNotDecryptable

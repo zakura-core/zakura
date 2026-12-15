@@ -749,6 +749,15 @@ impl TransactionTemplate<NegativeOrZero> {
             builder.build_coinbase(rand_10::rng(), &NoSaplingProver, &NoSaplingProver)?;
 
         let tx = build_result.transaction();
+        // The builder never adds delivery fields to a coinbase transaction, and
+        // `zcash_primitives` refuses them there, but a template must not offer a coinbase
+        // transaction that consensus rejects.
+        if tx
+            .ironwood_bundle()
+            .is_some_and(|ironwood| ironwood.delivery().is_some())
+        {
+            return Err(TransactionError::CoinbaseHasIronwoodDelivery);
+        }
         let mut data = vec![];
         tx.write(&mut data)?;
 

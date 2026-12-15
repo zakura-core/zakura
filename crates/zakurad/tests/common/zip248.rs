@@ -57,6 +57,7 @@ use super::{
 };
 
 pub(crate) mod shared;
+pub(crate) mod delivery;
 pub(crate) mod threshold;
 mod wallet;
 

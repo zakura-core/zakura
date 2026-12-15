@@ -71,6 +71,7 @@ fn ironwood_v6_tx(
                 spend_auth_sig: [0u8; 64].into(),
             }],
             binding_sig: [0u8; 64].into(),
+            delivery: None,
         }),
     })
 }
@@ -581,6 +582,7 @@ fn verified_v7_tx(
                 spend_auth_sig: [0u8; 64].into(),
             }],
             binding_sig: [0u8; 64].into(),
+            delivery: None,
         })),
         v7_fields: Box::new(V7Fields {
             value_deltas: ValueDeltas {

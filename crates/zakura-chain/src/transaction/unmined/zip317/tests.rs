@@ -122,6 +122,7 @@ fn zip317_counts_ironwood_actions() {
         proof: Halo2Proof(vec![]),
         actions: at_least_one![action; 3],
         binding_sig: [0u8; 64].into(),
+        delivery: None,
     };
     let transaction = Transaction::V6 {
         network_upgrade: NetworkUpgrade::Nu6_3,

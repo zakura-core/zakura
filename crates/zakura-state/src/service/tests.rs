@@ -4400,6 +4400,7 @@ async fn v6_anchor_failures_defer_to_the_auth_data_commitment() {
                 spend_auth_sig: [0u8; 64].into(),
             }],
             binding_sig: [0u8; 64].into(),
+            delivery: None,
         }),
     };
     let matching = nu5_child_of_genesis(&network, &genesis, vec![ironwood_spend]);

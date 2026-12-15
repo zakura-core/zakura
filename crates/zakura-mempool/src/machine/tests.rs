@@ -146,6 +146,7 @@ pub(crate) fn build(
                 spend_auth_sig: [0u8; 64].into(),
             }],
             binding_sig: [0u8; 64].into(),
+            delivery: None,
         }),
     };
     Tx {

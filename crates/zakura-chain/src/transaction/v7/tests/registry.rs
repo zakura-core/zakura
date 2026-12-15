@@ -56,20 +56,16 @@ fn each_bundle_has_its_own_delta_field() {
         let mut deltas = PoolDeltas::default();
         let value = i64::try_from(index + 1).expect("few bundles");
         *deltas.get_mut(bundle) = value.try_into().expect("in range");
-        let nonzero = deltas.nonzero();
+        let nonzero = deltas.nonzero(IronwoodVariant::Base);
         assert_eq!(nonzero.len(), 1, "{bundle:?}");
         assert_eq!(nonzero[0].0, bundle);
         assert_eq!(i64::from(nonzero[0].1), value);
     }
 
-    // The Ironwood delta is encoded with its bundle's variant.
-    let mut deltas = PoolDeltas {
-        ironwood_variant: IronwoodVariant::Delivery,
-        ..PoolDeltas::default()
-    };
+    // The Ironwood delta is encoded with the variant its caller names, its bundle's.
+    let mut deltas = PoolDeltas::default();
     *deltas.get_mut(BundleKind::Ironwood(IronwoodVariant::Base)) = 1.try_into().expect("in range");
-    assert_eq!(
-        deltas.nonzero()[0].0,
-        BundleKind::Ironwood(IronwoodVariant::Delivery)
-    );
+    for variant in [IronwoodVariant::Base, IronwoodVariant::Delivery] {
+        assert_eq!(deltas.nonzero(variant)[0].0, BundleKind::Ironwood(variant));
+    }
 }

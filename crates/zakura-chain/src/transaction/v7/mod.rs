@@ -114,7 +114,7 @@ impl<'a> V7Ref<'a> {
 
     /// Returns `mValuePoolDeltas` in encoding order, which omits zero deltas.
     pub(crate) fn value_pool_deltas(&self) -> Vec<(BundleKind, Amount<NegativeAllowed>)> {
-        self.pool_deltas().nonzero()
+        self.pool_deltas().nonzero(self.ironwood_variant())
     }
 
     /// Returns the variant of the Ironwood bundle, or variant 0 without one.

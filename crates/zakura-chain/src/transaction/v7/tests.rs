@@ -3,6 +3,7 @@
 
 mod agreement;
 mod coinbase;
+mod delivery;
 mod differential;
 mod known_answers;
 mod pq;

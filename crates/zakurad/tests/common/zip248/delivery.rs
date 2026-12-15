@@ -22,6 +22,9 @@ use super::{
 /// The coinbase maturity: a coinbase output is spendable this many blocks after its own.
 const COINBASE_MATURITY: u32 = 100;
 
+/// How long a test waits for a log line, or for the mempool to settle after a reset.
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// The value of each Ironwood payment the tests make, in zatoshis.
 const PAYMENT: u64 = 100_000;
 
@@ -324,19 +327,65 @@ fn with_transaction(
     Ok(block)
 }
 
-/// Checks that `node` rejects a proposal and a submission of `block`, and returns the
-/// proposal's rejection reason.
-async fn assert_block_rejected(node: &Node, block: &Block) -> Result<String> {
-    let reason = match node.rpc.propose(block).await? {
-        BlockProposalResponse::Rejected(reason) => reason,
-        BlockProposalResponse::Valid => return Err(eyre!("the proposal is rejected")),
-    };
-    let submitted = node.rpc.submit_block_response(block).await?;
-    assert!(
-        !matches!(submitted, SubmitBlockResponse::Accepted),
-        "submitblock rejects the block: {submitted:?}",
+impl Node {
+    /// Reads the node's log until a line matches `regex`, and returns it. The node is
+    /// killed if no line matches within [`SETTLE_TIMEOUT`], since a read only checks its
+    /// deadline when a line arrives.
+    fn expect_log(&mut self, regex: &str) -> Result<String> {
+        self.child.deadline = Some(Instant::now() + SETTLE_TIMEOUT);
+        let pid = self
+            .child
+            .child
+            .as_ref()
+            .ok_or_else(|| eyre!("the node is still running"))?
+            .id();
+        let (found, deadline) = std::sync::mpsc::channel::<()>();
+        let watchdog = std::thread::spawn(move || {
+            if deadline.recv_timeout(SETTLE_TIMEOUT).is_err() {
+                let _ = std::process::Command::new("kill")
+                    .args(["-KILL", &pid.to_string()])
+                    .status();
+            }
+        });
+        let line = self.child.expect_stdout_line_matches(regex);
+        let _ = found.send(());
+        let _ = watchdog.join();
+        line
+    }
+}
+
+/// Checks that `node` rejects `block` for the same reason as a proposal and as a
+/// submission, and keeps its best chain.
+///
+/// A proposal's response names the verification error as `proposal_reason`. A submission
+/// is answered only with `rejected`, as BIP 22 specifies, so the node's log of the failed
+/// verification of that block must match `log_reason`.
+async fn assert_block_rejected(
+    node: &mut Node,
+    block: &Block,
+    proposal_reason: &str,
+    log_reason: &str,
+) -> Result<()> {
+    let best = node.call("getbestblockhash", "[]".to_owned()).await?;
+    assert_eq!(
+        node.rpc.propose(block).await?,
+        BlockProposalResponse::Rejected(proposal_reason.to_owned()),
+        "the proposal is rejected for its named reason",
     );
-    Ok(reason)
+    assert_eq!(
+        node.rpc.submit_block_response(block).await?,
+        SubmitBlockResponse::ErrorResponse(SubmitBlockErrorResponse::Rejected),
+    );
+    node.expect_log(&format!(
+        "mined block failed verification.*{log_reason}.*{}",
+        block.hash()
+    ))?;
+    assert_eq!(
+        node.call("getbestblockhash", "[]".to_owned()).await?,
+        best,
+        "the best chain is unchanged",
+    );
+    Ok(())
 }
 
 /// Before NU9 the mempool rejects a `(4, 2)` transaction, whether it commits to the NU9
@@ -378,11 +427,22 @@ pub(crate) async fn delivery_variant_is_rejected_before_nu9_test() -> Result<()>
         );
         assert!(mempool(&chain.node).await?.is_empty());
 
+        // A block holding either is rejected for the same reason as the transaction.
         let template = chain.node.template().await?;
-        for tx in [&early.tx, &inactive] {
+        for (tx, proposal_reason, log_reason) in [
+            (
+                &early.tx,
+                "block-source-block-source-wrongtransactionconsensusbranchid",
+                "WrongTransactionConsensusBranchId",
+            ),
+            (
+                &inactive,
+                "block-source-transaction-v7bundlenotactive-ironwood-delivery",
+                r"V7BundleNotActive\(Ironwood\(Delivery\)\)",
+            ),
+        ] {
             let block = with_transaction(&template, &chain.net, tx)?;
-            let reason = assert_block_rejected(&chain.node, &block).await?;
-            tracing::info!(?reason, "a block before NU9 with a (4, 2) transaction");
+            assert_block_rejected(&mut chain.node, &block, proposal_reason, log_reason).await?;
         }
 
         // The node is still up, and variant 0 is valid at the same height.
@@ -860,8 +920,13 @@ pub(crate) async fn coinbase_with_delivery_fields_is_rejected_after_nu9_test() -
             *ironwood_shielded_data = Some(Box::new(bundle));
             Ok(())
         })?;
-        let reason = assert_block_rejected(&chain.node, &block).await?;
-        assert!(reason.contains("delivery"), "{reason}");
+        assert_block_rejected(
+            &mut chain.node,
+            &block,
+            "block-source-block-source-transaction-coinbasehasironwooddelivery",
+            "CoinbaseHasIronwoodDelivery",
+        )
+        .await?;
 
         chain.mine(&[]).await?;
         chain.node.stop()?;

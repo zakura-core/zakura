@@ -1,10 +1,11 @@
 //! Encodings that the v7 decoder rejects, each of which `zcash_primitives` also rejects.
 
-use crate::transaction::Transaction;
+use crate::{serialization::ZcashSerialize, transaction::Transaction};
 
 use super::{
-    common_read, compact_size, decode, drop_input, encode, transparent_auth, transparent_envelope,
-    vectors::TEST_VECTORS, Envelope, OUTPOINT,
+    common_read, compact_size, decode, delivery_vectors::TEST_VECTORS as DELIVERY_VECTORS,
+    drop_input, encode, transparent_auth, transparent_envelope, vectors::TEST_VECTORS, Envelope,
+    OUTPOINT,
 };
 
 #[track_caller]
@@ -467,4 +468,133 @@ fn rejects_coinbase_sapling_spends_early() {
     assert!(super::is_coinbase_sapling_spends(&decode(
         &envelope.encode()
     )));
+}
+
+/// The first Ironwood delivery variant vector, with every delivery field empty, and its
+/// number of Ironwood actions.
+fn delivery_vector() -> (Envelope, usize) {
+    let mut envelope = Envelope::parse(&hex::decode(DELIVERY_VECTORS[0].tx).expect("hex"));
+    let ironwood = decode(&envelope.encode())
+        .expect("the vector decodes")
+        .ironwood_shielded_data()
+        .expect("the vector has an Ironwood bundle")
+        .clone();
+    let fields_len: usize = ironwood
+        .delivery()
+        .expect("the vector has delivery fields")
+        .iter()
+        .map(ZcashSerialize::zcash_serialized_size)
+        .sum();
+    let actions = ironwood.actions.len();
+    let effect = envelope.effect_mut(4);
+    effect.truncate(effect.len() - fields_len);
+    effect.extend(vec![0; actions]);
+    (envelope, actions)
+}
+
+/// The delivery vector with its delivery fields replaced by `fields`.
+fn with_delivery_fields(base: &Envelope, actions: usize, fields: &[u8]) -> Vec<u8> {
+    let mut envelope = base.clone();
+    let effect = envelope.effect_mut(4);
+    effect.truncate(effect.len() - actions);
+    effect.extend_from_slice(fields);
+    envelope.encode()
+}
+
+#[test]
+fn rejects_malformed_delivery_fields() {
+    let _init_guard = zakura_test::init();
+
+    let (base, actions) = delivery_vector();
+    assert!(actions >= 2, "the vector has several Ironwood actions");
+    assert_accepted(&base.encode(), "empty delivery fields");
+    let rest = vec![0; actions - 1];
+    let fields = |first: &[u8]| [first, &rest].concat();
+    assert_accepted(
+        &with_delivery_fields(
+            &base,
+            actions,
+            &fields(&[[0xfc].as_slice(), &[7; 0xfc]].concat()),
+        ),
+        "the longest one-byte length",
+    );
+    assert_accepted(
+        &with_delivery_fields(
+            &base,
+            actions,
+            &fields(&[compact_size(2048), vec![7; 2048]].concat()),
+        ),
+        "a 2048-byte field",
+    );
+
+    for (first, case) in [
+        ([compact_size(2049), vec![7; 2049]].concat(), "2049 bytes"),
+        (compact_size(0xffff), "a length beyond the input"),
+        (
+            vec![0xfd, 0x05, 0x00, 1, 2, 3, 4, 5],
+            "a non-canonical length",
+        ),
+    ] {
+        assert_rejected(&with_delivery_fields(&base, actions, &fields(&first)), case);
+    }
+    assert_rejected(
+        &with_delivery_fields(&base, actions, &[rest.as_slice(), &[0x20, 0, 0]].concat()),
+        "a truncated last field",
+    );
+    assert_rejected(
+        &with_delivery_fields(&base, actions, &rest),
+        "a missing field",
+    );
+    assert_rejected(
+        &with_delivery_fields(&base, actions, &vec![0; actions + 1]),
+        "an extra field",
+    );
+    assert_rejected(
+        &with_delivery_fields(&base, actions, &[]),
+        "no delivery fields",
+    );
+}
+
+#[test]
+fn rejects_mismatched_and_unregistered_ironwood_variants() {
+    let _init_guard = zakura_test::init();
+
+    let (base, _) = delivery_vector();
+    let set_variant = |envelope: &mut Envelope, maps: [bool; 3], variant: u64| {
+        for (t, v, _) in envelope.deltas.iter_mut().filter(|_| maps[0]) {
+            if *t == 4 {
+                *v = variant;
+            }
+        }
+        for (t, v, _) in envelope.effects.iter_mut().filter(|_| maps[1]) {
+            if *t == 4 {
+                *v = variant;
+            }
+        }
+        for (t, v, _) in envelope.auths.iter_mut().filter(|_| maps[2]) {
+            if *t == 4 {
+                *v = variant;
+            }
+        }
+    };
+    for maps in [
+        [true, false, false],
+        [false, true, false],
+        [false, false, true],
+    ] {
+        let mut mismatched = base.clone();
+        set_variant(&mut mismatched, maps, 0);
+        assert_rejected(&mismatched.encode(), &format!("variant 0 in maps {maps:?}"));
+    }
+    let mut base_variant = base.clone();
+    set_variant(&mut base_variant, [true; 3], 0);
+    assert_rejected(
+        &base_variant.encode(),
+        "variant 0 followed by delivery fields",
+    );
+    for variant in [1, 3] {
+        let mut unregistered = base.clone();
+        set_variant(&mut unregistered, [true; 3], variant);
+        assert_rejected(&unregistered.encode(), &format!("variant {variant}"));
+    }
 }

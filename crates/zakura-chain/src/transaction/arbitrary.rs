@@ -190,33 +190,37 @@ impl Transaction {
     /// Default strategies never generate v7 transactions, so this is not tied to a
     /// ledger state.
     ///
-    /// The Ironwood bundle, when present, is variant 0;
-    /// [`Self::v7_ironwood_delivery_strategy`] generates its delivery variant.
+    /// The Ironwood bundle, when present, is either variant: a transaction with the
+    /// delivery variant is in NU9, which activates it, and any other is in NU8 or NU9.
+    /// A coinbase transaction never has delivery fields.
+    /// [`Self::v7_ironwood_delivery_strategy`] always generates the delivery variant.
     ///
     /// [ZIP 248]: https://zips.z.cash/zip-0248
     pub fn v7_strategy() -> BoxedStrategy<Self> {
-        Self::v7_strategy_with_ironwood(option::of(v7_ironwood_strategy()).boxed())
+        Self::v7_strategy_with_ironwood(
+            option::of(prop_oneof![
+                v7_ironwood_strategy().boxed(),
+                v7_ironwood_delivery_bundle_strategy(),
+            ])
+            .boxed(),
+        )
     }
 
     /// Generate a proptest strategy for V7 transactions as [`Self::v7_strategy`] does,
     /// whose Ironwood bundle is always present and is the delivery variant: each of its
-    /// actions has a `delivery` field of up to [`orchard::MAX_DELIVERY_LEN`] bytes.
+    /// actions has a `delivery` field of up to [`orchard::MAX_DELIVERY_LEN`] bytes. These
+    /// transactions are never coinbase transactions.
     pub fn v7_ironwood_delivery_strategy() -> BoxedStrategy<Self> {
-        let ironwood = v7_ironwood_strategy()
-            .prop_flat_map(|data| {
-                let actions = data.actions.len();
-                (Just(data), vec(any::<orchard::Delivery>(), actions))
-            })
-            .prop_map(|(data, delivery)| {
-                let delivery = delivery
-                    .try_into()
-                    .expect("an Ironwood bundle has at least one action");
-                Some(
-                    data.with_delivery(delivery)
-                        .expect("the strategy makes one delivery field per action"),
-                )
-            });
-        Self::v7_strategy_with_ironwood(ironwood.boxed())
+        Self::v7_strategy_with_ironwood(
+            v7_ironwood_delivery_bundle_strategy()
+                .prop_map(Some)
+                .boxed(),
+        )
+        .prop_filter(
+            "a coinbase transaction cannot carry delivery fields",
+            |tx| !tx.is_coinbase(),
+        )
+        .boxed()
     }
 
     /// Generates V7 transactions as [`Self::v7_strategy`] describes, with an Ironwood
@@ -247,6 +251,7 @@ impl Transaction {
             option::of(any::<orchard::ShieldedData>()),
             ironwood,
             v7_fields_strategy(),
+            any::<bool>(),
         )
             .prop_map(
                 |(
@@ -258,11 +263,24 @@ impl Transaction {
                     mut orchard_shielded_data,
                     mut ironwood_shielded_data,
                     mut v7_fields,
+                    in_nu9,
                 )| {
                     // Fit the parts to the ZIP 248 bundle-local rules, which zcash_primitives
                     // checks when decoding: a coinbase transaction spends nothing, and a
                     // transparent or coinbase delta has its bundle.
                     if v7_fields.coinbase.is_some() {
+                        // ZIP 248's delivery variant is never valid in a coinbase
+                        // transaction, which zcash_primitives checks when decoding.
+                        ironwood_shielded_data = ironwood_shielded_data.map(|data| {
+                            orchard::ShieldedData::new(
+                                data.flags,
+                                data.value_balance,
+                                data.shared_anchor,
+                                data.proof,
+                                data.actions,
+                                data.binding_sig,
+                            )
+                        });
                         inputs.clear();
                         sapling_shielded_data = sapling_shielded_data
                             .filter(|sapling| sapling.spends().next().is_none());
@@ -284,8 +302,17 @@ impl Transaction {
                     } else {
                         lock_time
                     };
+                    // zcash_primitives decodes the delivery variant only from NU9.
+                    let has_delivery = ironwood_shielded_data
+                        .as_ref()
+                        .is_some_and(|data| data.delivery().is_some());
+                    let network_upgrade = if has_delivery || in_nu9 {
+                        NetworkUpgrade::Nu9
+                    } else {
+                        NetworkUpgrade::Nu8
+                    };
                     Transaction::V7 {
-                        network_upgrade: NetworkUpgrade::Nu8,
+                        network_upgrade,
                         lock_time,
                         expiry_height,
                         inputs,
@@ -992,6 +1019,25 @@ impl Arbitrary for VerifiedUnminedTx {
 
 /// Generates variant 0 Ironwood bundles for v7 transactions, which may set the
 /// cross-address flag.
+/// Generates a v7 Ironwood bundle of the delivery variant: [`v7_ironwood_strategy`]'s
+/// bundle with a `delivery` field of up to [`orchard::MAX_DELIVERY_LEN`] bytes for each
+/// action.
+fn v7_ironwood_delivery_bundle_strategy() -> BoxedStrategy<orchard::ShieldedData> {
+    v7_ironwood_strategy()
+        .prop_flat_map(|data| {
+            let actions = data.actions.len();
+            (Just(data), vec(any::<orchard::Delivery>(), actions))
+        })
+        .prop_map(|(data, delivery)| {
+            let delivery = delivery
+                .try_into()
+                .expect("an Ironwood bundle has at least one action");
+            data.with_delivery(delivery)
+                .expect("the strategy makes one delivery field per action")
+        })
+        .boxed()
+}
+
 fn v7_ironwood_strategy() -> impl Strategy<Value = orchard::ShieldedData> {
     (any::<orchard::ShieldedData>(), any::<bool>()).prop_map(|(mut data, cross_address)| {
         data.flags

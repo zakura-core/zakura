@@ -28,7 +28,7 @@ use super::{
         registry::{BundleKind, IronwoodVariant},
         ShieldedBundle, V7Ref, V7SighashCache,
     },
-    compact_size, decode, encode, previous_output, usize_to_u64,
+    common_read, compact_size, decode, encode, previous_output, usize_to_u64,
     vectors::{TestVector, TEST_VECTORS},
     Envelope,
 };
@@ -363,7 +363,50 @@ fn delivery_digest_known_answers() {
         let digest = ironwood_delivery_digest(&fields);
         assert_eq!(digest.to_vec(), independent(&wire));
         assert_eq!(hex::encode(digest), expected);
+        assert_common_answers(fields, expected);
     }
+}
+
+/// Checks that `zcash_primitives` gives a NU9 transaction whose Ironwood bundle has the
+/// delivery fields `fields` the specified Ironwood effects digest around the fixed
+/// `ironwood_delivery_digest` answer `expected`, and the same transaction identifier
+/// and authorizing data commitment as this node.
+#[track_caller]
+fn assert_common_answers(fields: Vec<Delivery>, expected: &str) {
+    let mut tx = transaction(&vec![0; fields.len()], false);
+    set_fields(ironwood_mut(&mut tx), fields);
+    let Transaction::V7 {
+        network_upgrade, ..
+    } = &mut tx
+    else {
+        unreachable!("the test transaction is v7");
+    };
+    *network_upgrade = NetworkUpgrade::Nu9;
+
+    let common = common_read(&encode(&tx)).expect("zcash_primitives decodes (4, 2) in NU9");
+    assert_eq!(*common.txid().as_ref(), tx.hash().0);
+    assert_eq!(
+        common.auth_commitment().as_bytes(),
+        tx.auth_digest().expect("v7").0
+    );
+
+    let bundle = common.ironwood_bundle().expect("an Ironwood bundle");
+    let common_effects = ::orchard::bundle::commitments::hash_v7_ironwood_delivery_effects(
+        bundle.actions().iter(),
+        tx.ironwood_flags().expect("Ironwood").bits(),
+        bundle.delivery().expect("delivery fields"),
+    );
+    let ironwood = tx.ironwood_shielded_data().expect("Ironwood");
+    let mut h = hasher(b"ZTxIdIronwd_Hash");
+    for digest in crate::transaction::zip244::hash_bundle_actions(
+        ironwood,
+        crate::transaction::zip244::BundleCommitmentFormat::IronwoodV6,
+    ) {
+        h.update(digest.as_bytes());
+    }
+    h.update(&[ironwood.flags.bits()]);
+    h.update(&hex::decode(expected).expect("hex"));
+    assert_eq!(common_effects.as_bytes(), finalize_node_hash(h));
 }
 
 /// The encoding of [`transaction`] with delivery fields of `lengths`, split into its

@@ -1,0 +1,835 @@
+//! End-to-end Regtest tests of the delivery variant `(4, 2)` of the v7 Ironwood bundle
+//! ([ZIP 248]), with real proofs, on each side of NU9.
+//!
+//! The transactions come from the `zcash_primitives` builder with a delivery scheme that
+//! gives each payment a chosen entry, so every test that mines one shows that Zakura
+//! accepts, stores and serves the delivery fields Common built, byte for byte.
+//!
+//! [ZIP 248]: https://zips.z.cash/zip-0248
+
+use std::time::Instant;
+
+use orchard::builder::delivery::NonPaymentEntry;
+
+use super::{
+    wallet::{ironwood_transfer, IronwoodKey, IronwoodTree, OwnedNote, Payment, Source, Variant},
+    *,
+};
+
+/// The coinbase maturity: a coinbase output is spendable this many blocks after its own.
+const COINBASE_MATURITY: u32 = 100;
+
+/// The value of each Ironwood payment the tests make, in zatoshis.
+const PAYMENT: u64 = 100_000;
+
+/// The entry lengths that ZIP 248's delivery fields must carry unchanged: empty, one
+/// byte, the largest and smallest lengths on each side of the one-byte `compactSize`
+/// boundary, a middle length, and the largest field.
+const ENTRY_LENGTHS: [usize; 6] = [0, 1, 252, 253, 1088, 2048];
+
+/// A Regtest network with NU8 from height 1 and NU9 at `nu9`.
+fn nu9_regtest(nu9: u32) -> Network {
+    regtest_with(1, Some(nu9))
+}
+
+/// An entry of `len` bytes, each `fill`, so that entries of the same length differ.
+fn entry(len: usize, fill: u8) -> Vec<u8> {
+    vec![fill; len]
+}
+
+/// A payment of [`PAYMENT`] to `to`, whose action carries `entry`.
+fn pay(to: &IronwoodKey, entry: Vec<u8>) -> Payment {
+    Payment {
+        to: to.address(),
+        value: PAYMENT,
+        entry,
+    }
+}
+
+/// The Regtest chain of a delivery test, mined to the test key, with the Ironwood note
+/// commitment tree of its best chain.
+struct DeliveryChain {
+    net: Network,
+    node: Node,
+    key: TestKey,
+    tree: IronwoodTree,
+    tip: u32,
+    /// The height of the last coinbase whose output [`DeliveryChain::coin`] handed out.
+    spent_coinbases: u32,
+}
+
+impl DeliveryChain {
+    /// Starts a node on [`nu9_regtest`] and mines until the coinbase outputs of the first
+    /// `coins` blocks are spendable in the next block.
+    async fn start(nu9: u32, coins: u32) -> Result<Self> {
+        let net = nu9_regtest(nu9);
+        let key = TestKey::new();
+        let mut config = node_config(&net)?;
+        config.mining.miner_address = Some(key.address().to_string().parse()?);
+        let mut chain = Self {
+            node: Node::start(testdir()?, config).await?,
+            net,
+            key,
+            tree: IronwoodTree::default(),
+            tip: 0,
+            spent_coinbases: 0,
+        };
+        chain.generate(COINBASE_MATURITY + coins - 1).await?;
+        Ok(chain)
+    }
+
+    fn next_height(&self) -> Height {
+        Height(self.tip + 1)
+    }
+
+    /// Mines `count` blocks with the `generate` RPC, adding their Ironwood note
+    /// commitments to the tree.
+    async fn generate(&mut self, count: u32) -> Result<()> {
+        self.node.rpc.generate(count).await?;
+        for height in self.tip + 1..=self.tip + count {
+            let block = self.node.block(i32::try_from(height)?).await?;
+            self.tree.add_block(&block)?;
+        }
+        self.tip += count;
+        Ok(())
+    }
+
+    /// Submits `txs` and mines them in a block from a template, checked in proposal mode
+    /// first.
+    async fn mine(&mut self, txs: &[&Transaction]) -> Result<Block> {
+        let (block, _) = self.node.mine_with(&self.net, txs).await?;
+        self.tip += 1;
+        assert_eq!(block.coinbase_height(), Some(Height(self.tip)));
+        self.tree.add_block(&block)?;
+        Ok(block)
+    }
+
+    /// Returns the test key's output in the next coinbase that is spendable in the next
+    /// block and not handed out yet.
+    async fn coin(&mut self) -> Result<Coin> {
+        let height = self.spent_coinbases + 1;
+        if height + COINBASE_MATURITY > self.tip + 1 {
+            return Err(eyre!("the coinbase at {height} is not mature yet"));
+        }
+        self.spent_coinbases = height;
+        let block = self.node.block(i32::try_from(height)?).await?;
+        self.key.coin_in(&block.transactions[0])
+    }
+
+    /// Builds a transfer for the next block, with real proofs.
+    fn transfer(
+        &self,
+        sources: &[Source<'_>],
+        payments: &[Payment],
+        variant: &Variant,
+        actions: u8,
+    ) -> Result<CommonBuilt> {
+        self.transfer_on(&self.net, sources, payments, variant, actions)
+    }
+
+    /// Builds a transfer for the next block of `net`, which may schedule NU9 differently
+    /// from the node's network, with real proofs.
+    fn transfer_on(
+        &self,
+        net: &Network,
+        sources: &[Source<'_>],
+        payments: &[Payment],
+        variant: &Variant,
+        actions: u8,
+    ) -> Result<CommonBuilt> {
+        let started = Instant::now();
+        let built = ironwood_transfer(
+            net,
+            self.next_height(),
+            &self.key,
+            sources,
+            payments,
+            variant,
+            actions,
+            &self.tree,
+        )?;
+        built.assert_digests_agree();
+        tracing::info!(
+            actions = built.tx.ironwood_actions().count(),
+            size = built.tx.zcash_serialize_to_vec()?.len(),
+            elapsed = ?started.elapsed(),
+            "built an Ironwood transfer",
+        );
+        Ok(built)
+    }
+
+    /// Checks that the node serves `built` with the bytes Common built, and each delivery
+    /// field in its verbose output byte for byte.
+    async fn assert_reads_back(&self, built: &CommonBuilt) -> Result<()> {
+        assert_reads_back(&self.node, built).await
+    }
+}
+
+/// Checks that `node` serves `built` with the bytes Common built, its delivery fields in
+/// action order in the verbose output, and no delivery key on any action of variant 0.
+async fn assert_reads_back(node: &Node, built: &CommonBuilt) -> Result<()> {
+    let hash = built.tx.hash();
+    let raw = node
+        .call("getrawtransaction", format!(r#"["{hash}", 0]"#))
+        .await?;
+    assert_eq!(
+        raw.as_str(),
+        Some(hex::encode(built.tx.zcash_serialize_to_vec()?).as_str()),
+        "the node serves the bytes of {hash}",
+    );
+
+    let json = node.verbose_tx(hash).await?;
+    let actions = json["ironwood"]["actions"]
+        .as_array()
+        .ok_or_else(|| eyre!("{hash} has Ironwood actions"))?;
+    let variant = value_pool_variant(&json, IRONWOOD)?;
+    match built.delivery_fields() {
+        Some(fields) => {
+            assert_eq!(variant, 2, "{hash} has the delivery variant");
+            assert_eq!(actions.len(), fields.len());
+            for (index, (action, field)) in actions.iter().zip(&fields).enumerate() {
+                assert_eq!(
+                    action["delivery"].as_str(),
+                    Some(hex::encode(field).as_str()),
+                    "action {index} of {hash} carries its delivery field",
+                );
+            }
+            let decoded = built
+                .tx
+                .ironwood_shielded_data()
+                .and_then(|bundle| bundle.delivery())
+                .ok_or_else(|| eyre!("Zakura decodes the delivery fields of {hash}"))?;
+            assert!(decoded
+                .iter()
+                .map(|field| field.as_bytes())
+                .eq(fields.iter().map(Vec::as_slice)));
+        }
+        None => {
+            assert_eq!(variant, 0, "{hash} has Ironwood variant 0");
+            assert!(
+                actions
+                    .iter()
+                    .all(|action| action.get("delivery").is_none()),
+                "the actions of {hash} have no delivery fields",
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Returns the `bundleVariant` of the value pool delta of `bundle_type` in `json`.
+fn value_pool_variant(json: &Value, bundle_type: u64) -> Result<u64> {
+    json["valuePoolDeltas"]
+        .as_array()
+        .ok_or_else(|| eyre!("the transaction has value pool deltas"))?
+        .iter()
+        .find(|delta| delta["bundleType"].as_u64() == Some(bundle_type))
+        .and_then(|delta| delta["bundleVariant"].as_u64())
+        .ok_or_else(|| eyre!("the transaction has a delta of bundle type {bundle_type}"))
+}
+
+/// Returns the transaction ids in `node`'s mempool.
+async fn mempool(node: &Node) -> Result<Vec<String>> {
+    let ids = node.call("getrawmempool", "[]".to_owned()).await?;
+    Ok(ids
+        .as_array()
+        .ok_or_else(|| eyre!("getrawmempool returns an array"))?
+        .iter()
+        .filter_map(|id| id.as_str().map(str::to_owned))
+        .collect())
+}
+
+/// Returns `tx` with the delivery fields of `with` on its Ironwood bundle, keeping
+/// everything else, including the signatures that the fields invalidate.
+fn with_delivery_of(tx: &Transaction, with: &Transaction) -> Result<Transaction> {
+    let fields = with
+        .ironwood_shielded_data()
+        .and_then(|bundle| bundle.delivery())
+        .ok_or_else(|| eyre!("the donor has delivery fields"))?
+        .to_vec();
+    let mut tx = tx.clone();
+    let Transaction::V7 {
+        ironwood_shielded_data: Some(bundle),
+        ..
+    } = &mut tx
+    else {
+        return Err(eyre!("the transaction is v7 with an Ironwood bundle"));
+    };
+    **bundle = bundle
+        .as_ref()
+        .clone()
+        .with_delivery(
+            fields
+                .try_into()
+                .map_err(|_| eyre!("the donor has a field"))?,
+        )
+        .map_err(|error| eyre!("{error}"))?;
+    Ok(tx)
+}
+
+/// Returns `block` with `tx` appended and its header roots recomputed for the changed
+/// transactions, from the `template` it was made from.
+fn with_transaction(
+    template: &BlockTemplateResponse,
+    net: &Network,
+    tx: &Transaction,
+) -> Result<Block> {
+    let mut block =
+        proposal_block_from_template(template, BlockTemplateTimeSource::default(), net)?;
+    block.transactions.push(Arc::new(tx.clone()));
+    let merkle_root: merkle::Root = block.transactions.iter().collect();
+    let commitment = ChainHistoryBlockTxAuthCommitmentHash::from_commitments(
+        &template.default_roots().chain_history_root(),
+        &block.auth_data_root(),
+    );
+    let header = Arc::make_mut(&mut block.header);
+    header.merkle_root = merkle_root;
+    header.commitment_bytes = commitment.bytes_in_serialized_order().into();
+    Ok(block)
+}
+
+/// Checks that `node` rejects a proposal and a submission of `block`, and returns the
+/// proposal's rejection reason.
+async fn assert_block_rejected(node: &Node, block: &Block) -> Result<String> {
+    let reason = match node.rpc.propose(block).await? {
+        BlockProposalResponse::Rejected(reason) => reason,
+        BlockProposalResponse::Valid => return Err(eyre!("the proposal is rejected")),
+    };
+    let submitted = node.rpc.submit_block_response(block).await?;
+    assert!(
+        !matches!(submitted, SubmitBlockResponse::Accepted),
+        "submitblock rejects the block: {submitted:?}",
+    );
+    Ok(reason)
+}
+
+/// Before NU9 the mempool rejects a `(4, 2)` transaction, whether it commits to the NU9
+/// branch ID, as an honest wallet a block early builds it, or to the NU8 one, as only a
+/// faulty or hostile builder can, and a block holding either is rejected. The node stays
+/// up and still accepts a `(4, 0)` transaction at that height.
+pub(crate) async fn delivery_variant_is_rejected_before_nu9_test() -> Result<()> {
+    let _init_guard = zakura_test::init();
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let mut chain = DeliveryChain::start(150, 2).await?;
+        let recipient = IronwoodKey::new(1);
+        let next = chain.next_height();
+
+        // A wallet that thinks NU9 activates at the next block.
+        let early_net = nu9_regtest(next.0);
+        let coin = chain.coin().await?;
+        let early = chain.transfer_on(
+            &early_net,
+            &[Source::Coin(&coin)],
+            &[pay(&recipient, entry(32, 0xe1))],
+            &Variant::Delivery(NonPaymentEntry::Random { len: 32 }),
+            2,
+        )?;
+        let message = chain.node.send_rejected(&early.tx).await?;
+        assert!(message.contains("branch"), "{message}");
+
+        // The same fields on a transaction that commits to the NU8 branch ID.
+        let base = chain.transfer(
+            &[Source::Coin(&coin)],
+            &[pay(&recipient, Vec::new())],
+            &Variant::Base,
+            2,
+        )?;
+        let inactive = with_delivery_of(&base.tx, &early.tx)?;
+        let message = chain.node.send_rejected(&inactive).await?;
+        assert!(
+            message.contains("Ironwood with delivery fields"),
+            "{message}"
+        );
+        assert!(mempool(&chain.node).await?.is_empty());
+
+        let template = chain.node.template().await?;
+        for tx in [&early.tx, &inactive] {
+            let block = with_transaction(&template, &chain.net, tx)?;
+            let reason = assert_block_rejected(&chain.node, &block).await?;
+            tracing::info!(?reason, "a block before NU9 with a (4, 2) transaction");
+        }
+
+        // The node is still up, and variant 0 is valid at the same height.
+        chain.mine(&[&base.tx]).await?;
+        chain.assert_reads_back(&base).await?;
+
+        chain.node.stop()?;
+        Ok(())
+    })
+    .await?
+}
+
+/// After NU9 a `(4, 2)` transaction is accepted, mined and served back with every
+/// delivery field unchanged: entries of each length in [`ENTRY_LENGTHS`] with random
+/// filler, and a bundle whose fields are all empty.
+pub(crate) async fn delivery_variant_is_mined_and_read_back_after_nu9_test() -> Result<()> {
+    let _init_guard = zakura_test::init();
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let mut chain = DeliveryChain::start(2, 2).await?;
+        let recipients: Vec<_> = (1..=6).map(IronwoodKey::new).collect();
+
+        let coin = chain.coin().await?;
+        let payments: Vec<_> = recipients
+            .iter()
+            .zip(ENTRY_LENGTHS)
+            .zip(1u8..)
+            .map(|((to, len), fill)| pay(to, entry(len, fill)))
+            .collect();
+        let every_length = chain.transfer(
+            &[Source::Coin(&coin)],
+            &payments,
+            &Variant::Delivery(NonPaymentEntry::Random { len: 64 }),
+            8,
+        )?;
+
+        let coin = chain.coin().await?;
+        let all_empty = chain.transfer(
+            &[Source::Coin(&coin)],
+            &[
+                pay(&recipients[0], Vec::new()),
+                pay(&recipients[1], Vec::new()),
+            ],
+            &Variant::Delivery(NonPaymentEntry::Empty),
+            3,
+        )?;
+        assert!(all_empty
+            .delivery_fields()
+            .is_some_and(|fields| fields.iter().all(Vec::is_empty)));
+
+        chain.mine(&[&every_length.tx]).await?;
+        chain.mine(&[&all_empty.tx]).await?;
+        for built in [&every_length, &all_empty] {
+            chain.assert_reads_back(built).await?;
+        }
+        let fields = every_length
+            .delivery_fields()
+            .ok_or_else(|| eyre!("the transaction has delivery fields"))?;
+        for len in ENTRY_LENGTHS {
+            assert!(
+                fields.iter().any(|field| field.len() == len),
+                "an entry of {len} bytes was mined"
+            );
+        }
+
+        chain.node.stop()?;
+        Ok(())
+    })
+    .await?
+}
+
+/// One block holds three `(4, 2)` transactions, each with several actions and entries of
+/// mixed lengths, a `(4, 0)` transaction, and a transparent one.
+pub(crate) async fn block_mixes_delivery_base_and_transparent_transactions_test() -> Result<()> {
+    let _init_guard = zakura_test::init();
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let mut chain = DeliveryChain::start(2, 5).await?;
+        let to = |seed| IronwoodKey::new(seed);
+
+        let mut built = Vec::new();
+        for (lengths, actions) in [
+            (vec![0, 2048, 17], 4),
+            (vec![253, 252, 1], 3),
+            (vec![1088, 0, 2048, 5], 6),
+        ] {
+            let coin = chain.coin().await?;
+            let payments: Vec<_> = lengths
+                .into_iter()
+                .zip(1u8..)
+                .map(|(len, fill)| pay(&to(fill), entry(len, fill)))
+                .collect();
+            built.push(chain.transfer(
+                &[Source::Coin(&coin)],
+                &payments,
+                &Variant::Delivery(NonPaymentEntry::Random { len: 2048 }),
+                actions,
+            )?);
+        }
+        let coin = chain.coin().await?;
+        built.push(chain.transfer(
+            &[Source::Coin(&coin)],
+            &[pay(&to(9), entry(2048, 9))],
+            &Variant::Base,
+            2,
+        )?);
+        let coin = chain.coin().await?;
+        let transparent = wallet::transparent_transfer(
+            &chain.net,
+            chain.next_height(),
+            TxVersion::V7,
+            &chain.key,
+            &[coin],
+            2,
+        )?;
+
+        let txs: Vec<&Transaction> = built
+            .iter()
+            .map(|built| &built.tx)
+            .chain([&transparent.tx])
+            .collect();
+        let block = chain.mine(&txs).await?;
+        for built in &built {
+            chain.assert_reads_back(built).await?;
+        }
+
+        let delivery_bytes: Vec<usize> = built
+            .iter()
+            .filter_map(CommonBuilt::delivery_fields)
+            .map(|fields| fields.iter().map(Vec::len).sum())
+            .collect();
+        let sizes: Vec<usize> = txs
+            .iter()
+            .map(|tx| tx.zcash_serialize_to_vec().map(|bytes| bytes.len()))
+            .collect::<Result<_, _>>()?;
+        tracing::info!(
+            ?delivery_bytes,
+            ?sizes,
+            block_size = block.zcash_serialize_to_vec()?.len(),
+            "the delivery fields and sizes of the mixed block",
+        );
+
+        chain.node.stop()?;
+        Ok(())
+    })
+    .await?
+}
+
+/// The notes a `(4, 2)` transaction creates are spent later, one into another `(4, 2)`
+/// transaction and one into a `(4, 0)` transaction.
+pub(crate) async fn delivery_notes_are_spent_later_test() -> Result<()> {
+    let _init_guard = zakura_test::init();
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let mut chain = DeliveryChain::start(2, 1).await?;
+        let owner = IronwoodKey::new(1);
+        let next_owner = IronwoodKey::new(2);
+
+        let coin = chain.coin().await?;
+        let shield = chain.transfer(
+            &[Source::Coin(&coin)],
+            &[
+                Payment {
+                    value: 3 * PAYMENT,
+                    ..pay(&owner, entry(40, 1))
+                },
+                Payment {
+                    value: 3 * PAYMENT,
+                    ..pay(&owner, entry(0, 0))
+                },
+            ],
+            &Variant::Delivery(NonPaymentEntry::Random { len: 40 }),
+            2,
+        )?;
+        chain.mine(&[&shield.tx]).await?;
+        let notes: Vec<OwnedNote> = owner.notes_in(&shield)?;
+        assert_eq!(notes.len(), 2, "the owner receives both payments");
+
+        let into_delivery = chain.transfer(
+            &[Source::Note(&notes[0])],
+            &[pay(&next_owner, entry(2048, 0xd2))],
+            &Variant::Delivery(NonPaymentEntry::Random { len: 2048 }),
+            2,
+        )?;
+        let into_base = chain.transfer(
+            &[Source::Note(&notes[1])],
+            &[pay(&next_owner, Vec::new())],
+            &Variant::Base,
+            2,
+        )?;
+        chain.mine(&[&into_delivery.tx, &into_base.tx]).await?;
+        for built in [&into_delivery, &into_base] {
+            chain.assert_reads_back(built).await?;
+        }
+        assert_eq!(next_owner.notes_in(&into_delivery)?.len(), 1);
+        assert_eq!(next_owner.notes_in(&into_base)?.len(), 1);
+
+        chain.node.stop()?;
+        Ok(())
+    })
+    .await?
+}
+
+/// `(4, 0)` transactions still shield and spend after NU9.
+pub(crate) async fn base_ironwood_still_works_after_nu9_test() -> Result<()> {
+    let _init_guard = zakura_test::init();
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let mut chain = DeliveryChain::start(2, 1).await?;
+        let owner = IronwoodKey::new(1);
+
+        let coin = chain.coin().await?;
+        let shield = chain.transfer(
+            &[Source::Coin(&coin)],
+            &[Payment {
+                value: 3 * PAYMENT,
+                ..pay(&owner, Vec::new())
+            }],
+            &Variant::Base,
+            2,
+        )?;
+        chain.mine(&[&shield.tx]).await?;
+        let notes = owner.notes_in(&shield)?;
+        let spend = chain.transfer(
+            &[Source::Note(&notes[0])],
+            &[pay(&IronwoodKey::new(2), Vec::new())],
+            &Variant::Base,
+            2,
+        )?;
+        chain.mine(&[&spend.tx]).await?;
+        for built in [&shield, &spend] {
+            chain.assert_reads_back(built).await?;
+        }
+
+        chain.node.stop()?;
+        Ok(())
+    })
+    .await?
+}
+
+/// After `(4, 2)` and `(4, 0)` transactions are mined, a restarted node has the same
+/// best chain and serves every transaction, its delivery fields included, unchanged
+/// from disk.
+pub(crate) async fn delivery_fields_survive_a_restart_test() -> Result<()> {
+    let _init_guard = zakura_test::init();
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let mut chain = DeliveryChain::start(2, 3).await?;
+        let owner = IronwoodKey::new(1);
+
+        let mut built = Vec::new();
+        for (variant, lengths) in [
+            (
+                Variant::Delivery(NonPaymentEntry::Random { len: 2048 }),
+                vec![2048, 0],
+            ),
+            (Variant::Delivery(NonPaymentEntry::Empty), vec![0, 0]),
+            (Variant::Base, vec![0]),
+        ] {
+            let coin = chain.coin().await?;
+            let payments: Vec<_> = lengths
+                .into_iter()
+                .zip(1u8..)
+                // Each note pays for a later spend of `PAYMENT` and its fee.
+                .map(|(len, fill)| Payment {
+                    value: 3 * PAYMENT,
+                    ..pay(&owner, entry(len, fill))
+                })
+                .collect();
+            built.push(chain.transfer(&[Source::Coin(&coin)], &payments, &variant, 3)?);
+        }
+        chain
+            .mine(&built.iter().map(|built| &built.tx).collect::<Vec<_>>())
+            .await?;
+        let notes = owner.notes_in(&built[0])?;
+        let spend = chain.transfer(
+            &[Source::Note(&notes[0])],
+            &[pay(&IronwoodKey::new(2), entry(253, 2))],
+            &Variant::Delivery(NonPaymentEntry::Random { len: 253 }),
+            2,
+        )?;
+        chain.mine(&[&spend.tx]).await?;
+        built.push(spend);
+
+        let mut before = Vec::new();
+        for built in &built {
+            before.push(chain.node.verbose_tx(built.tx.hash()).await?);
+        }
+        let best = chain.node.call("getbestblockhash", "[]".to_owned()).await?;
+        let DeliveryChain {
+            net,
+            node,
+            key,
+            tree,
+            tip,
+            spent_coinbases,
+        } = chain;
+        let mut chain = DeliveryChain {
+            node: Node::spawn(node.stop()?).await?,
+            net,
+            key,
+            tree,
+            tip,
+            spent_coinbases,
+        };
+
+        assert_eq!(
+            chain.node.call("getbestblockhash", "[]".to_owned()).await?,
+            best
+        );
+        for (built, before) in built.iter().zip(before) {
+            assert_eq!(chain.node.verbose_tx(built.tx.hash()).await?, before);
+            chain.assert_reads_back(built).await?;
+        }
+
+        // The restarted node mines on: a (4, 2) transaction spends a note from before.
+        let notes = owner.notes_in(&built[1])?;
+        let after = chain.transfer(
+            &[Source::Note(&notes[0])],
+            &[pay(&IronwoodKey::new(3), entry(1, 3))],
+            &Variant::Delivery(NonPaymentEntry::Random { len: 1 }),
+            2,
+        )?;
+        chain.mine(&[&after.tx]).await?;
+        chain.assert_reads_back(&after).await?;
+
+        chain.node.stop()?;
+        Ok(())
+    })
+    .await?
+}
+
+/// A chain with `(4, 2)` transactions after NU9 is rolled back below NU9, and a competing
+/// chain replaces it. The `(4, 2)` transactions leave the mempool exactly as a `(4, 0)`
+/// transaction built for the same blocks does, and one is mined again once the new chain
+/// passes NU9.
+pub(crate) async fn delivery_transactions_across_a_reorg_below_nu9_test() -> Result<()> {
+    let _init_guard = zakura_test::init();
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        // The coins mature at heights 101 to 104, before NU9 at 106.
+        const NU9: u32 = 106;
+        let mut chain = DeliveryChain::start(NU9, 5).await?;
+        chain.generate(NU9 - 1 - chain.tip).await?;
+        assert_eq!(chain.next_height(), Height(NU9));
+        let owner = IronwoodKey::new(1);
+        let delivery = Variant::Delivery(NonPaymentEntry::Random { len: 100 });
+
+        // Block NU9 mines a (4, 2) and a (4, 0) transaction.
+        let mut coins = Vec::new();
+        for _ in 0..5 {
+            coins.push(chain.coin().await?);
+        }
+        let mined_delivery = chain.transfer(
+            &[Source::Coin(&coins[0])],
+            &[pay(&owner, entry(100, 1))],
+            &delivery,
+            2,
+        )?;
+        let mined_base = chain.transfer(
+            &[Source::Coin(&coins[1])],
+            &[pay(&owner, Vec::new())],
+            &Variant::Base,
+            2,
+        )?;
+        let first_nu9_block = chain.mine(&[&mined_delivery.tx, &mined_base.tx]).await?;
+
+        // A (4, 2) and a (4, 0) transaction wait in the mempool for the next block.
+        let pending_delivery = chain.transfer(
+            &[Source::Coin(&coins[2])],
+            &[pay(&owner, entry(2, 2))],
+            &delivery,
+            2,
+        )?;
+        let pending_base = chain.transfer(
+            &[Source::Coin(&coins[3])],
+            &[pay(&owner, Vec::new())],
+            &Variant::Base,
+            2,
+        )?;
+        for pending in [&pending_delivery, &pending_base] {
+            chain.node.rpc.send_raw_transaction(&pending.tx).await?;
+        }
+        let pool = mempool(&chain.node).await?;
+        assert_eq!(pool.len(), 2, "{pool:?}");
+
+        // Roll back below NU9: invalidating the last NU8 block leaves the tip two blocks
+        // before NU9, so the next block is an NU8 block again.
+        let last_nu8_block = first_nu9_block.header.previous_block_hash;
+        chain
+            .node
+            .call("invalidateblock", format!(r#"["{last_nu8_block}"]"#))
+            .await?;
+        chain.tip = NU9 - 2;
+        assert_eq!(
+            chain.node.call("getblockcount", "[]".to_owned()).await?,
+            json_number(chain.tip)
+        );
+
+        // Every transaction built for NU9 commits to its branch ID, so none of them is
+        // valid in the next block: the mempool drops the pending ones, variant 0 and the
+        // delivery variant alike, and the rolled-back ones do not return.
+        let pool = mempool(&chain.node).await?;
+        assert!(pool.is_empty(), "{pool:?}");
+        let mut tree = IronwoodTree::default();
+        for height in 1..=chain.tip {
+            tree.add_block(&chain.node.block(i32::try_from(height)?).await?)?;
+        }
+        chain.tree = tree;
+
+        // A competing chain passes the old tip and NU9.
+        chain.generate(4).await?;
+        assert!(chain.tip > NU9);
+        for rolled_back in [&mined_delivery, &mined_base] {
+            let json = chain
+                .node
+                .call(
+                    "getrawtransaction",
+                    format!(r#"["{}", 1]"#, rolled_back.tx.hash()),
+                )
+                .await;
+            assert!(
+                json.map_or(true, |json| json.get("height").is_none()
+                    || json["height"].as_i64() == Some(-1)),
+                "{} is not in the new best chain",
+                rolled_back.tx.hash(),
+            );
+        }
+
+        // Its coin is unspent in the new chain, so a new (4, 2) transaction spends it.
+        let again = chain.transfer(
+            &[Source::Coin(&coins[0])],
+            &[pay(&owner, entry(100, 3))],
+            &delivery,
+            2,
+        )?;
+        chain.mine(&[&again.tx]).await?;
+        chain.assert_reads_back(&again).await?;
+
+        chain.node.stop()?;
+        Ok(())
+    })
+    .await?
+}
+
+/// A JSON number for `value`, as `getblockcount` returns it.
+fn json_number(value: u32) -> Value {
+    Value::from(value)
+}
+
+/// After NU9 a block whose coinbase carries an Ironwood bundle with delivery fields is
+/// rejected, and the node mines on.
+pub(crate) async fn coinbase_with_delivery_fields_is_rejected_after_nu9_test() -> Result<()> {
+    let _init_guard = zakura_test::init();
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let mut chain = DeliveryChain::start(2, 1).await?;
+        let coin = chain.coin().await?;
+        let donor = chain.transfer(
+            &[Source::Coin(&coin)],
+            &[pay(&IronwoodKey::new(1), entry(8, 1))],
+            &Variant::Delivery(NonPaymentEntry::Random { len: 8 }),
+            2,
+        )?;
+        let mut bundle = donor
+            .tx
+            .ironwood_shielded_data()
+            .cloned()
+            .ok_or_else(|| eyre!("the donor has an Ironwood bundle"))?;
+        // A coinbase must not enable spends, which is checked first.
+        bundle.flags = zakura_chain::orchard::Flags::ENABLE_OUTPUTS;
+
+        let template = chain.node.template().await?;
+        let block = template_block_with_coinbase(&template, &chain.net, |coinbase| {
+            let Transaction::V7 {
+                ironwood_shielded_data,
+                ..
+            } = coinbase
+            else {
+                return Err(eyre!("the template's coinbase is v7"));
+            };
+            *ironwood_shielded_data = Some(Box::new(bundle));
+            Ok(())
+        })?;
+        let reason = assert_block_rejected(&chain.node, &block).await?;
+        assert!(reason.contains("delivery"), "{reason}");
+
+        chain.mine(&[]).await?;
+        chain.node.stop()?;
+        Ok(())
+    })
+    .await?
+}

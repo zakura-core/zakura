@@ -11,6 +11,8 @@ use std::{convert::Infallible, sync::Arc};
 use eyre::{eyre, Result};
 use incrementalmerkletree::{frontier::CommitmentTree, witness::IncrementalWitness};
 use orchard::{
+    builder::delivery::{FixedEntries, NonPaymentEntry},
+    bundle::delivery::DeliveryBytes,
     keys::{FullViewingKey, Scope, SpendAuthorizingKey, SpendingKey},
     tree::MerkleHashOrchard,
     Note,
@@ -558,5 +560,279 @@ impl sapling_crypto::prover::OutputProver for NoSaplingProver {
 
     fn encode_proof(proof: Self::Proof) -> sapling_crypto::bundle::GrothProofBytes {
         match proof {}
+    }
+}
+
+/// An Ironwood key that the delivery tests pay and spend from.
+#[derive(Clone)]
+pub(crate) struct IronwoodKey(SpendingKey);
+
+impl IronwoodKey {
+    pub fn new(seed: u8) -> Self {
+        Self(SpendingKey::from_bytes([seed; 32]).expect(
+            "a spending key is invalid only if its spend authorizing key is zero, which no \
+             small fixed seed derives",
+        ))
+    }
+
+    pub fn address(&self) -> orchard::Address {
+        FullViewingKey::from(&self.0).address(
+            orchard::keys::Diversifier::from_bytes([0; 11]),
+            Scope::External,
+        )
+    }
+
+    /// Returns the notes of `built` that this key can decrypt.
+    pub fn notes_in(&self, built: &CommonBuilt) -> Result<Vec<OwnedNote>> {
+        let bundle = built
+            .result
+            .transaction()
+            .ironwood_bundle()
+            .ok_or_else(|| eyre!("the transaction has an Ironwood bundle"))?;
+        let ivk = FullViewingKey::from(&self.0).to_ivk(Scope::External);
+        Ok(bundle
+            .decrypt_outputs_with_keys(&[ivk])
+            .into_iter()
+            .map(|(index, _, note, _, _)| OwnedNote {
+                key: self.clone(),
+                note,
+                cmx: MerkleHashOrchard::from_cmx(bundle.actions()[index].cmx()),
+            })
+            .collect())
+    }
+}
+
+/// An Ironwood note that an [`IronwoodKey`] owns, with its note commitment.
+#[derive(Clone)]
+pub(crate) struct OwnedNote {
+    key: IronwoodKey,
+    note: Note,
+    cmx: MerkleHashOrchard,
+}
+
+impl OwnedNote {
+    pub fn value(&self) -> u64 {
+        self.note.value().inner()
+    }
+}
+
+/// The Ironwood note commitment tree of a chain, as the commitments of its blocks in
+/// chain order.
+#[derive(Clone, Default)]
+pub(crate) struct IronwoodTree(Vec<MerkleHashOrchard>);
+
+impl IronwoodTree {
+    /// Appends the Ironwood note commitments of `block`, which extends the chain.
+    pub fn add_block(&mut self, block: &zakura_chain::block::Block) -> Result<()> {
+        for action in block
+            .transactions
+            .iter()
+            .flat_map(|tx| tx.ironwood_actions())
+        {
+            let bytes: [u8; 32] = action.cm_x.into();
+            let commitment = Option::from(MerkleHashOrchard::from_bytes(&bytes))
+                .ok_or_else(|| eyre!("a mined note commitment is a field element"))?;
+            self.0.push(commitment);
+        }
+        Ok(())
+    }
+
+    /// Returns the anchor of the whole tree and the path of `note` to it.
+    fn witness(&self, note: &OwnedNote) -> Result<(orchard::Anchor, orchard::tree::MerklePath)> {
+        let position = self
+            .0
+            .iter()
+            .position(|commitment| *commitment == note.cmx)
+            .ok_or_else(|| eyre!("the note is in a mined block"))?;
+        let mut tree = CommitmentTree::<MerkleHashOrchard, 32>::empty();
+        let mut witness = None;
+        for (index, commitment) in self.0.iter().enumerate() {
+            match &mut witness {
+                None => {
+                    tree.append(*commitment)
+                        .map_err(|_| eyre!("the tree has room"))?;
+                    if index == position {
+                        witness = IncrementalWitness::from_tree(tree.clone());
+                    }
+                }
+                Some(witness) => witness
+                    .append(*commitment)
+                    .map_err(|_| eyre!("the witness has room"))?,
+            }
+        }
+        let witness = witness.ok_or_else(|| eyre!("the tree has the note"))?;
+        let path = witness
+            .path()
+            .ok_or_else(|| eyre!("the witness has a path"))?;
+        Ok((witness.root().into(), path.into()))
+    }
+}
+
+/// What an Ironwood transfer spends.
+pub(crate) enum Source<'a> {
+    /// A P2PKH coin of the [`TestKey`].
+    Coin(&'a Coin),
+    /// An Ironwood note, which must be in a mined block.
+    Note(&'a OwnedNote),
+}
+
+impl Source<'_> {
+    fn value(&self) -> u64 {
+        match self {
+            Source::Coin(coin) => coin.value(),
+            Source::Note(note) => note.value(),
+        }
+    }
+}
+
+/// An Ironwood output of a transfer, with the delivery entry of its action.
+#[derive(Clone)]
+pub(crate) struct Payment {
+    pub to: orchard::Address,
+    pub value: u64,
+    pub entry: Vec<u8>,
+}
+
+/// The Ironwood bundle variant a transfer builds.
+#[derive(Clone)]
+pub(crate) enum Variant {
+    /// Variant 0, without delivery fields. The payments' entries are ignored.
+    Base,
+    /// The delivery variant: each payment's action carries its entry, and every other
+    /// action carries the filler.
+    Delivery(NonPaymentEntry),
+}
+
+/// Builds a v7 transaction for the block at `height`, with real proofs, that spends
+/// `sources`, makes `payments` in an Ironwood bundle of `variant` padded to at least
+/// `actions` actions, and pays the rest, less the ZIP 317 fee, to the test key.
+///
+/// Every note source must be in `tree`, the chain's tree at the tip the transaction
+/// is built on.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ironwood_transfer(
+    net: &Network,
+    height: Height,
+    key: &TestKey,
+    sources: &[Source<'_>],
+    payments: &[Payment],
+    variant: &Variant,
+    actions: u8,
+    tree: &IronwoodTree,
+) -> Result<CommonBuilt> {
+    let has_notes = sources
+        .iter()
+        .any(|source| matches!(source, Source::Note(_)));
+    let anchor = if has_notes {
+        let note = sources
+            .iter()
+            .find_map(|source| match source {
+                Source::Note(note) => Some(*note),
+                Source::Coin(_) => None,
+            })
+            .ok_or_else(|| eyre!("a source is a note"))?;
+        tree.witness(note)?.0
+    } else {
+        orchard::Anchor::empty_tree()
+    };
+
+    // The fee does not depend on the change, so a first builder finds it.
+    let assemble = |change: u64| -> Result<(Builder<Network, ()>, TransparentSigningSet)> {
+        let mut builder = Builder::new(
+            net.clone(),
+            height.0.into(),
+            BuildConfig::Standard {
+                sapling_anchor: None,
+                orchard_anchor: None,
+                ironwood_anchor: Some(anchor),
+                orchard_padding: BundlePadding::DEFAULT,
+                ironwood_padding: BundlePadding {
+                    bundle_required: false,
+                    pad_to_minimum: Some(actions),
+                },
+            },
+        );
+        builder
+            .propose_version::<Infallible>(TxVersion::V7)
+            .map_err(|error| eyre!("{error:?}"))?;
+        if let Variant::Delivery(filler) = variant {
+            let entries = payments
+                .iter()
+                .map(|payment| DeliveryBytes::from_bytes(payment.entry.clone()))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|error| eyre!("{error:?}"))?;
+            let scheme =
+                FixedEntries::new(entries, filler.clone()).map_err(|error| eyre!("{error:?}"))?;
+            builder
+                .enable_ironwood_delivery::<Infallible>(Box::new(scheme))
+                .map_err(|error| eyre!("{error:?}"))?;
+        }
+        let mut signing_set = TransparentSigningSet::new();
+        for source in sources {
+            match source {
+                Source::Coin(coin) => key.add_input(&mut builder, &mut signing_set, coin)?,
+                Source::Note(note) => {
+                    let (_, path) = tree.witness(note)?;
+                    builder
+                        .add_ironwood_spend::<Infallible>(
+                            FullViewingKey::from(&note.key.0),
+                            note.note,
+                            path,
+                        )
+                        .map_err(|error| eyre!("{error:?}"))?;
+                }
+            }
+        }
+        for payment in payments {
+            builder
+                .add_ironwood_output::<Infallible>(
+                    None,
+                    payment.to,
+                    zatoshis(payment.value)?,
+                    MemoBytes::empty(),
+                )
+                .map_err(|error| eyre!("{error:?}"))?;
+        }
+        key.add_output(&mut builder, change)?;
+        Ok((builder, signing_set))
+    };
+
+    let (probe, _) = assemble(1)?;
+    let fee = u64::from(
+        probe
+            .get_fee(&FeeRule::standard())
+            .map_err(|error| eyre!("{error:?}"))?,
+    );
+    let spent: u64 = sources.iter().map(Source::value).sum();
+    let paid: u64 = payments.iter().map(|payment| payment.value).sum();
+    let change = spent
+        .checked_sub(paid + fee)
+        .filter(|change| *change > 0)
+        .ok_or_else(|| eyre!("the sources pay for the payments and the fee"))?;
+    let (builder, signing_set) = assemble(change)?;
+    let spend_keys: Vec<_> = sources
+        .iter()
+        .filter_map(|source| match source {
+            Source::Note(note) => Some(SpendAuthorizingKey::from(&note.key.0)),
+            Source::Coin(_) => None,
+        })
+        .collect();
+    build(builder, &signing_set, &spend_keys)
+}
+
+impl CommonBuilt {
+    /// The delivery fields of the Ironwood bundle Common built, in action order, or
+    /// `None` for variant 0.
+    pub fn delivery_fields(&self) -> Option<Vec<Vec<u8>>> {
+        self.result
+            .transaction()
+            .ironwood_bundle()?
+            .delivery()
+            .map(|fields| {
+                fields
+                    .iter()
+                    .map(|field| field.as_bytes().to_vec())
+                    .collect()
+            })
     }
 }

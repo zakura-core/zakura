@@ -63,11 +63,16 @@ pub struct ShieldedData {
     /// without them. They are boxed so that bundles without them stay small.
     ///
     /// Only the delivery variant of the v7 Ironwood bundle encodes these fields, and it
-    /// is the variant exactly when they are present. A bundle that has them must have
-    /// exactly one per action, and cannot be encoded as an Orchard bundle or in a v5 or
-    /// v6 transaction.
+    /// is the variant exactly when they are present. [`ShieldedData::with_delivery`] is
+    /// the only way to add them, and it checks there is one per action. `actions` stays
+    /// public, so the transaction encoder and the txid, authorizing digest and signature
+    /// digest paths check the count again, and also refuse the fields on an Orchard bundle
+    /// or in a v5 or v6 transaction.
+    //
+    // Omitting `None` is only safe in self-describing serde formats, which can tell an
+    // absent field from the next one. No non-self-describing format serializes this type.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub delivery: Option<Box<AtLeastOne<Delivery>>>,
+    delivery: Option<Box<AtLeastOne<Delivery>>>,
 }
 
 impl AttributedMemorySize for ShieldedData {
@@ -105,6 +110,61 @@ impl fmt::Display for ShieldedData {
 }
 
 impl ShieldedData {
+    /// Returns a bundle without delivery fields.
+    pub fn new(
+        flags: Flags,
+        value_balance: Amount,
+        shared_anchor: tree::Root,
+        proof: Halo2Proof,
+        actions: AtLeastOne<AuthorizedAction>,
+        binding_sig: Signature<Binding>,
+    ) -> Self {
+        Self {
+            flags,
+            value_balance,
+            shared_anchor,
+            proof,
+            actions,
+            binding_sig,
+            delivery: None,
+        }
+    }
+
+    /// Returns this bundle carrying `delivery`, one field per action in action order, or
+    /// an error if the counts differ.
+    ///
+    /// Only an Ironwood bundle in a v7 transaction can carry delivery fields: see
+    /// [`ShieldedData::delivery_matches_actions`].
+    pub fn with_delivery(
+        self,
+        delivery: AtLeastOne<Delivery>,
+    ) -> Result<Self, DeliveryCountMismatch> {
+        if delivery.len() != self.actions.len() {
+            return Err(DeliveryCountMismatch {
+                actions: self.actions.len(),
+                fields: delivery.len(),
+            });
+        }
+        Ok(Self {
+            delivery: Some(Box::new(delivery)),
+            ..self
+        })
+    }
+
+    /// Returns the `delivery` field of each action, in action order, or `None` for a
+    /// bundle without them.
+    pub fn delivery(&self) -> Option<&[Delivery]> {
+        self.delivery.as_deref().map(|delivery| delivery.as_slice())
+    }
+
+    /// Returns `true` unless the bundle has delivery fields and a different number of
+    /// actions, which can only happen if `actions` changed after
+    /// [`ShieldedData::with_delivery`].
+    pub fn delivery_matches_actions(&self) -> bool {
+        self.delivery()
+            .is_none_or(|delivery| delivery.len() == self.actions.len())
+    }
+
     /// Iterate over the [`Action`]s for the [`AuthorizedAction`]s in this
     /// transaction, in the order they appear in it.
     pub fn actions(&self) -> impl Iterator<Item = &Action> {
@@ -193,6 +253,16 @@ pub const MAX_DELIVERY_LEN: usize = 2048;
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(try_from = "Vec<u8>", into = "Vec<u8>")]
 pub struct Delivery(Vec<u8>);
+
+/// Delivery fields whose count differs from the bundle's action count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("an Ironwood bundle with {actions} actions needs {actions} delivery fields, not {fields}")]
+pub struct DeliveryCountMismatch {
+    /// The number of actions in the bundle.
+    pub actions: usize,
+    /// The number of delivery fields offered for it.
+    pub fields: usize,
+}
 
 /// A `delivery` field longer than [`MAX_DELIVERY_LEN`] bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]

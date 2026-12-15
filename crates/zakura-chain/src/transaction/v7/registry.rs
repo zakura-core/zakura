@@ -57,7 +57,7 @@ impl IronwoodVariant {
     /// Returns the variant that encodes `bundle`: the delivery variant exactly when the
     /// bundle carries delivery fields.
     pub(super) fn of(bundle: &orchard::ShieldedData) -> Self {
-        if bundle.delivery.is_some() {
+        if bundle.delivery().is_some() {
             Self::Delivery
         } else {
             Self::Base

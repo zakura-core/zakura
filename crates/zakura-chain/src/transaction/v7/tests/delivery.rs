@@ -12,9 +12,10 @@ use crate::{
     orchard::{self, Delivery, MAX_DELIVERY_LEN},
     parameters::NetworkUpgrade,
     primitives::Halo2Proof,
-    serialization::{AtLeastOne, SerializationError, TrustedPreallocate, ZcashSerialize},
+    serialization::{SerializationError, TrustedPreallocate, ZcashSerialize},
     transaction::{
         arbitrary::fake_v6_with_orchard_and_ironwood_actions,
+        txid::TxIdBuilder,
         zip244::{finalize_node_hash, hash_amounts, hash_scriptpubkeys, hasher},
         Transaction,
     },
@@ -94,25 +95,28 @@ fn transaction(lengths: &[usize], delivery_data: bool) -> Transaction {
         .expect("the tests give at least one length");
     let proof_size = orchard::shielded_data::expected_proof_size(lengths.len());
     ironwood.proof = Halo2Proof(vec![0; proof_size]);
-    ironwood.delivery = delivery_data.then(|| {
-        let fields: Vec<_> = lengths
+    if delivery_data {
+        let fields = lengths
             .iter()
             .enumerate()
             .map(|(seed, len)| delivery(*len, seed))
             .collect();
-        Box::new(
-            fields
-                .try_into()
-                .expect("the tests give at least one length"),
-        )
-    });
+        set_fields(ironwood, fields);
+    }
     tx
 }
 
+/// Gives `bundle` the delivery fields `fields`, one per action.
+fn set_fields(bundle: &mut orchard::ShieldedData, fields: Vec<Delivery>) {
+    *bundle = bundle
+        .clone()
+        .with_delivery(fields.try_into().expect("a bundle has an action"))
+        .expect("the tests give one field per action");
+}
+
 /// `count` empty delivery fields.
-fn empty_fields(count: usize) -> Option<Box<AtLeastOne<Delivery>>> {
-    let fields = vec![Delivery::default(); count];
-    Some(Box::new(fields.try_into().expect("a bundle has an action")))
+fn empty_fields(count: usize) -> Vec<Delivery> {
+    vec![Delivery::default(); count]
 }
 
 /// The Ironwood entries of the three maps of `bytes`, as `(variant, payload)`; the delta
@@ -140,7 +144,7 @@ fn ironwood_entries(bytes: &[u8]) -> Vec<(&'static str, u64, Vec<u8>)> {
 /// The wire encoding of the delivery fields of `tx`'s Ironwood bundle.
 fn delivery_encoding(tx: &Transaction) -> Vec<u8> {
     tx.ironwood_shielded_data()
-        .and_then(|ironwood| ironwood.delivery.as_ref())
+        .and_then(orchard::ShieldedData::delivery)
         .expect("the bundle has delivery fields")
         .iter()
         .flat_map(|entry| {
@@ -249,14 +253,12 @@ fn digests_commit_to_the_variant_and_the_delivery_fields() {
     let base = transaction(&lengths, false);
     let with_delivery = transaction(&lengths, true);
     let mut changed = with_delivery.clone();
-    let entry = ironwood_mut(&mut changed)
-        .delivery
-        .as_mut()
-        .and_then(|delivery| delivery.iter_mut().nth(2))
-        .expect("the third action has a delivery field");
-    let mut bytes = entry.as_bytes().to_vec();
+    let ironwood = ironwood_mut(&mut changed);
+    let mut fields = ironwood.delivery().expect("delivery fields").to_vec();
+    let mut bytes = fields[2].as_bytes().to_vec();
     bytes[1087] ^= 1;
-    *entry = Delivery::new(bytes).expect("same length");
+    fields[2] = Delivery::new(bytes).expect("same length");
+    set_fields(ironwood, fields);
 
     // The variant and every delivery byte change the transaction identifier.
     assert_ne!(base.hash(), with_delivery.hash());
@@ -300,11 +302,7 @@ fn delivery_digests_have_the_specified_shape() {
     }
     h.update(&[ironwood.flags.bits()]);
     h.update(&ironwood_delivery_digest(
-        ironwood
-            .delivery
-            .as_deref()
-            .expect("delivery fields")
-            .as_slice(),
+        ironwood.delivery().expect("delivery fields"),
     ));
     let effects = v7.effects_digests();
     assert!(effects.contains(&(
@@ -505,11 +503,40 @@ fn rejects_mismatched_and_unregistered_variants() {
     decode(&bytes).expect("the unchanged encoding decodes");
 }
 
+/// Asserts that `tx` holds delivery fields no encoding can carry, so it has no encoding,
+/// transaction ID, authorizing data commitment or signature digests.
+#[track_caller]
+fn assert_unencodable(tx: &Transaction, case: &str) {
+    assert!(!tx.delivery_is_encodable(), "{case}");
+    assert!(tx.zcash_serialize_to_vec().is_err(), "{case}: encoding");
+    assert_eq!(TxIdBuilder::new(tx).txid(), None, "{case}: txid");
+    assert!(
+        std::panic::catch_unwind(|| tx.hash()).is_err(),
+        "{case}: hash"
+    );
+    assert_eq!(tx.auth_digest(), None, "{case}: authorizing digest");
+    if let Some(network_upgrade) = tx.network_upgrade() {
+        let previous = Arc::new(vec![previous_output(0, &[]); tx.inputs().len()]);
+        assert!(
+            tx.sighasher(network_upgrade, previous, &[]).is_err(),
+            "{case}: signature digests"
+        );
+    }
+    if matches!(tx, Transaction::V7 { .. }) {
+        let previous = previous_outputs(ironwood_vector());
+        assert!(
+            V7SighashCache::new(tx, &previous, &[]).is_none(),
+            "{case}: native signature digests"
+        );
+    }
+}
+
 #[test]
-fn only_the_v7_ironwood_bundle_encodes_delivery_fields() {
+fn only_the_v7_ironwood_bundle_carries_delivery_fields() {
     let _init_guard = zakura_test::init();
     let carrying_fields = |mut data: orchard::ShieldedData| {
-        data.delivery = empty_fields(data.actions.len());
+        let count = data.actions.len();
+        set_fields(&mut data, empty_fields(count));
         data
     };
 
@@ -518,6 +545,7 @@ fn only_the_v7_ironwood_bundle_encodes_delivery_fields() {
         1,
         1,
     ));
+    assert!(v6.delivery_is_encodable());
     v6.zcash_serialize_to_vec()
         .expect("the v6 transaction encodes");
     for pool in ["orchard", "ironwood"] {
@@ -538,7 +566,7 @@ fn only_the_v7_ironwood_bundle_encodes_delivery_fields() {
             }
             _ => *ironwood_shielded_data = ironwood_shielded_data.take().map(carrying_fields),
         }
-        assert!(tx.zcash_serialize_to_vec().is_err(), "v6 {pool}");
+        assert_unencodable(&tx, &format!("v6 {pool}"));
     }
 
     // A v7 Orchard bundle cannot carry them.
@@ -551,15 +579,32 @@ fn only_the_v7_ironwood_bundle_encodes_delivery_fields() {
         unreachable!("the vector has an Orchard bundle");
     };
     **orchard = carrying_fields((**orchard).clone());
-    assert!(tx.zcash_serialize_to_vec().is_err(), "v7 Orchard");
+    assert_unencodable(&tx, "v7 Orchard");
 
     // A v7 Ironwood bundle needs exactly one per action.
-    let mut tx = transaction(&[0], true);
-    ironwood_mut(&mut tx).delivery = empty_fields(2);
-    assert!(
-        tx.zcash_serialize_to_vec().is_err(),
-        "2 fields for 1 action"
+    let tx = transaction(&[0], true);
+    assert!(tx.delivery_is_encodable());
+    let ironwood = tx.ironwood_shielded_data().expect("Ironwood").clone();
+    assert_eq!(
+        ironwood.with_delivery(empty_fields(2).try_into().expect("two fields")),
+        Err(orchard::DeliveryCountMismatch {
+            actions: 1,
+            fields: 2
+        })
     );
+    assert_unencodable(&transaction_with_extra_action(), "1 field for 2 actions");
+}
+
+/// A delivery-variant transaction whose Ironwood bundle gained an action after its
+/// delivery fields were set, so it has two actions and one field.
+fn transaction_with_extra_action() -> Transaction {
+    let mut tx = transaction(&[0], true);
+    let ironwood = ironwood_mut(&mut tx);
+    let action = ironwood.actions.first().clone();
+    ironwood.actions = vec![action; 2].try_into().expect("two actions");
+    ironwood.proof = Halo2Proof(vec![0; orchard::shielded_data::expected_proof_size(2)]);
+    assert!(!ironwood.delivery_matches_actions());
+    tx
 }
 
 #[test]
@@ -596,7 +641,7 @@ proptest! {
         let _init_guard = zakura_test::init();
         let ironwood = tx.ironwood_shielded_data().expect("the strategy adds an Ironwood bundle");
         prop_assert_eq!(
-            ironwood.delivery.as_ref().map(|delivery| delivery.len()),
+            ironwood.delivery().map(<[Delivery]>::len),
             Some(ironwood.actions.len())
         );
         let bytes = encode(&tx);

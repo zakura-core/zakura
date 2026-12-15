@@ -214,14 +214,15 @@ impl Factory {
                 })
             }),
             orchard_shielded_data: None,
-            ironwood_shielded_data: (actions > 0).then(|| ironwood::ShieldedData {
-                flags: ironwood::Flags::ENABLE_SPENDS,
-                value_balance: Amount::zero(),
-                shared_anchor: Default::default(),
-                proof: Halo2Proof(vec![0; ::orchard::Proof::expected_proof_size(actions)]),
-                actions: authorized.try_into().unwrap(),
-                binding_sig: [0; 64].into(),
-                delivery: None,
+            ironwood_shielded_data: (actions > 0).then(|| {
+                ironwood::ShieldedData::new(
+                    ironwood::Flags::ENABLE_SPENDS,
+                    Amount::zero(),
+                    Default::default(),
+                    Halo2Proof(vec![0; ::orchard::Proof::expected_proof_size(actions)]),
+                    authorized.try_into().unwrap(),
+                    [0; 64].into(),
+                )
             }),
         };
         if let Some(shielded) = tx.ironwood_shielded_data() {

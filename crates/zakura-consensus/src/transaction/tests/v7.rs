@@ -222,12 +222,13 @@ fn ironwood_delivery_variant_is_never_active() {
     }
 
     let (mut tx, spent) = transfer(balanced_transfer_deltas());
-    let mut bundle = super::ironwood_shielded_data(0, ironwood::Flags::empty());
-    bundle.delivery = Some(Box::new(
-        vec![ironwood::Delivery::default(); bundle.actions.len()]
-            .try_into()
-            .expect("the fixture has an action"),
-    ));
+    let bundle = super::ironwood_shielded_data(0, ironwood::Flags::empty());
+    let fields = vec![ironwood::Delivery::default(); bundle.actions.len()]
+        .try_into()
+        .expect("the fixture has an action");
+    let bundle = bundle
+        .with_delivery(fields)
+        .expect("the fixture has one field per action");
     let Transaction::V7 {
         ironwood_shielded_data,
         ..

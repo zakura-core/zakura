@@ -61,18 +61,17 @@ fn ironwood_v6_tx(
         outputs: Vec::new(),
         sapling_shielded_data: None,
         orchard_shielded_data: None,
-        ironwood_shielded_data: Some(ironwood::ShieldedData {
-            flags: orchard::Flags::ENABLE_SPENDS,
-            value_balance: Amount::zero(),
-            shared_anchor: tree::Root::default(),
-            proof: Halo2Proof(vec![0; 4992]),
-            actions: at_least_one![ironwood::AuthorizedAction {
+        ironwood_shielded_data: Some(ironwood::ShieldedData::new(
+            orchard::Flags::ENABLE_SPENDS,
+            Amount::zero(),
+            tree::Root::default(),
+            Halo2Proof(vec![0; 4992]),
+            at_least_one![ironwood::AuthorizedAction {
                 action,
                 spend_auth_sig: [0u8; 64].into(),
             }],
-            binding_sig: [0u8; 64].into(),
-            delivery: None,
-        }),
+            [0u8; 64].into(),
+        )),
     })
 }
 
@@ -572,18 +571,17 @@ fn verified_v7_tx(
         outputs: Vec::new(),
         sapling_shielded_data: None,
         orchard_shielded_data: None,
-        ironwood_shielded_data: Some(Box::new(ironwood::ShieldedData {
-            flags: orchard::Flags::ENABLE_SPENDS,
-            value_balance: ironwood_delta,
-            shared_anchor: tree::Root::default(),
-            proof: Halo2Proof(vec![0; 4992]),
-            actions: at_least_one![ironwood::AuthorizedAction {
+        ironwood_shielded_data: Some(Box::new(ironwood::ShieldedData::new(
+            orchard::Flags::ENABLE_SPENDS,
+            ironwood_delta,
+            tree::Root::default(),
+            Halo2Proof(vec![0; 4992]),
+            at_least_one![ironwood::AuthorizedAction {
                 action,
                 spend_auth_sig: [0u8; 64].into(),
             }],
-            binding_sig: [0u8; 64].into(),
-            delivery: None,
-        })),
+            [0u8; 64].into(),
+        ))),
         v7_fields: Box::new(V7Fields {
             value_deltas: ValueDeltas {
                 transparent: transparent_delta,

@@ -749,11 +749,11 @@ fn read_orchard(
             return Err(parse("invalid reserved orchard flags"));
         }
         let delivery = match pool {
-            Pool::Ironwood(IronwoodVariant::Delivery) => Some(Box::new(
+            Pool::Ironwood(IronwoodVariant::Delivery) => Some(
                 reader
                     .read_external_count::<orchard::Delivery>(actions.len())?
                     .try_into()?,
-            )),
+            ),
             Pool::Orchard | Pool::Ironwood(IronwoodVariant::Base) => None,
         };
         Ok((actions, orchard::Flags::from_bits_retain(bits), delivery))
@@ -775,15 +775,20 @@ fn read_orchard(
         .map(|(action, sig)| orchard::AuthorizedAction::from_parts(action, sig))
         .collect::<Vec<_>>()
         .try_into()?;
-    Ok(orchard::ShieldedData {
+    let bundle = orchard::ShieldedData::new(
         flags,
         value_balance,
         shared_anchor,
         proof,
         actions,
         binding_sig,
-        delivery,
-    })
+    );
+    match delivery {
+        None => Ok(bundle),
+        Some(delivery) => bundle
+            .with_delivery(delivery)
+            .map_err(|_| parse("an Ironwood bundle needs exactly one delivery field per action")),
+    }
 }
 
 // --- encoding ---------------------------------------------------------------
@@ -1065,10 +1070,10 @@ fn write_orchard_effects<W: io::Write + ?Sized>(
         ));
     }
     writer.write_u8(bundle.flags.bits())?;
-    match (pool, &bundle.delivery) {
+    match (pool, bundle.delivery()) {
         (_, None) => Ok(()),
         (Pool::Ironwood(IronwoodVariant::Delivery), Some(delivery))
-            if delivery.len() == bundle.actions.len() =>
+            if bundle.delivery_matches_actions() =>
         {
             delivery
                 .iter()

@@ -2303,6 +2303,7 @@ fn v6_txid_commits_to_ironwood_digest() {
             spend_auth_sig: [0u8; 64].into(),
         }],
         binding_sig: [0u8; 64].into(),
+        delivery: None,
     };
 
     let mut tx_with_ironwood = tx_without_ironwood.clone();
@@ -2361,6 +2362,7 @@ fn v6_ironwood_anchor_changes_auth_digest_not_txid() {
             spend_auth_sig: [0u8; 64].into(),
         }],
         binding_sig: [0u8; 64].into(),
+        delivery: None,
     };
 
     let tx_a = Transaction::V6 {
@@ -2672,6 +2674,7 @@ fn orchard_rk_identity_point_rejected_during_deserialization() {
             spend_auth_sig: Signature::from([0u8; 64]),
         }],
         binding_sig: Signature::from([0u8; 64]),
+        delivery: None,
     };
 
     let v5_tx = Transaction::V5 {

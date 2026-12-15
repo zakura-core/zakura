@@ -6,6 +6,6 @@
 #![warn(missing_docs)]
 
 pub use crate::orchard::{
-    tree, Action, AuthorizedAction, EncryptedNote, Flags, Nullifier, ShieldedData, ValueCommitment,
-    WrappedNoteKey,
+    tree, Action, AuthorizedAction, Delivery, DeliveryTooLong, EncryptedNote, Flags, Nullifier,
+    ShieldedData, ValueCommitment, WrappedNoteKey, MAX_DELIVERY_LEN,
 };

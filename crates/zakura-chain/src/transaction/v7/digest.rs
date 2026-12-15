@@ -23,7 +23,7 @@ use crate::{
 
 use super::{
     codec::{self, Pool, V7_VERSION_GROUP_ID},
-    registry::BundleKind,
+    registry::{BundleKind, IronwoodVariant},
     V7Ref,
 };
 
@@ -44,6 +44,9 @@ const SAPLING_EFFECTS_PERSONALIZATION: &[u8; 16] = b"ZTxIdSaplingH_v7";
 const ORCHARD_EFFECTS_PERSONALIZATION: &[u8; 16] = b"ZTxIdOrchardH_v7";
 /// T.3.4 `ironwood_effects_digest`.
 const IRONWOOD_EFFECTS_PERSONALIZATION: &[u8; 16] = b"ZTxIdIronwd_Hash";
+/// `ironwood_delivery_digest`, the last input to T.3.4 for the delivery variant of the
+/// Ironwood bundle. It hashes the delivery fields as they are encoded.
+const IRONWOOD_DELIVERY_PERSONALIZATION: &[u8; 16] = b"ZTxIdIrnDlvrHash";
 /// `pq_effects_digest`, the last input to T.3.0 `transparent_effects_digest`. It hashes
 /// the post-quantum (PQ) part of the transparent effecting data as it is encoded, from
 /// the PQ input count to the last PQ output. PQ inputs and outputs are not in ZIP 248
@@ -241,7 +244,8 @@ impl V7Ref<'_> {
     }
 }
 
-/// T.3.3 and T.3.4: the ZIP 229 action digests of the bundle's pool, and its flags.
+/// T.3.3 and T.3.4: the ZIP 229 action digests of the bundle's pool, and its flags. The
+/// delivery variant of the Ironwood bundle appends `ironwood_delivery_digest`.
 fn orchard_effects_digest(bundle: &orchard::ShieldedData, pool: Pool) -> [u8; 32] {
     // ZIP 248 keeps each pool's v6 action-level personalizations.
     let (personalization, format) = match pool {
@@ -249,7 +253,7 @@ fn orchard_effects_digest(bundle: &orchard::ShieldedData, pool: Pool) -> [u8; 32
             ORCHARD_EFFECTS_PERSONALIZATION,
             BundleCommitmentFormat::OrchardV6,
         ),
-        Pool::Ironwood => (
+        Pool::Ironwood(_) => (
             IRONWOOD_EFFECTS_PERSONALIZATION,
             BundleCommitmentFormat::IronwoodV6,
         ),
@@ -259,15 +263,38 @@ fn orchard_effects_digest(bundle: &orchard::ShieldedData, pool: Pool) -> [u8; 32
         h.update(digest.as_bytes());
     }
     h.update(&[bundle.flags.bits()]);
+    if pool == Pool::Ironwood(IronwoodVariant::Delivery) {
+        // `IronwoodVariant::of` gives this variant exactly when the fields are present.
+        h.update(&ironwood_delivery_digest(
+            bundle
+                .delivery
+                .as_deref()
+                .map_or(&[], |delivery| delivery.as_slice()),
+        ));
+    }
+    finalize_node_hash(h)
+}
+
+/// `ironwood_delivery_digest`: each action's `delivery` field in its encoding, a
+/// `compactSize` length followed by the bytes, in action order, with no count.
+pub(super) fn ironwood_delivery_digest(delivery: &[orchard::Delivery]) -> [u8; 32] {
+    let mut h = hasher(IRONWOOD_DELIVERY_PERSONALIZATION);
+    for entry in delivery {
+        entry.zcash_serialize(&mut HashWriter(&mut h)).expect(
+            "a delivery field's length is at most MAX_DELIVERY_LEN, which fits in a \
+             compactSize, and hashing cannot fail",
+        );
+    }
     finalize_node_hash(h)
 }
 
 /// A.1.3 and A.1.4: the anchor, the proof bytes without their length prefix (as in
 /// ZIP 244), and each signature in its field encoding, which includes `sighashInfo`.
 fn orchard_auth_digest(bundle: &orchard::ShieldedData, pool: Pool) -> [u8; 32] {
+    // Both Ironwood variants have the same authorizing data.
     let mut h = hasher(match pool {
         Pool::Orchard => ORCHARD_AUTH_PERSONALIZATION,
-        Pool::Ironwood => IRONWOOD_AUTH_PERSONALIZATION,
+        Pool::Ironwood(_) => IRONWOOD_AUTH_PERSONALIZATION,
     });
     h.update(&<[u8; 32]>::from(bundle.shared_anchor));
     h.update(&bundle.proof.0);

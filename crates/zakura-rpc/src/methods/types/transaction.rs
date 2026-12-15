@@ -2219,6 +2219,7 @@ mod tests {
                 spend_auth_sig: [7u8; 64].into(),
             }],
             binding_sig: [9u8; 64].into(),
+            delivery: None,
         };
 
         let tx = Arc::new(Transaction::V6 {

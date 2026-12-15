@@ -13,7 +13,7 @@ use zakura_chain::{
     amount::{Amount, NonNegative},
     parameters::{subsidy::SubsidyError, NetworkUpgrade},
     transaction::{
-        v7::{BundleKind, RuleCheckError, TransactionRuleError, V7Fields, ValueDeltas},
+        v7::{BundleKind, IronwoodVariant, RuleCheckError, TransactionRuleError, V7Fields, ValueDeltas},
         Transaction,
     },
     transparent,
@@ -40,6 +40,9 @@ use crate::error::TransactionError;
 /// > verify that the pair is registered for v7 and activated for the consensus epoch of
 /// > the block containing the transaction.
 ///
+/// The delivery variant of the Ironwood bundle is registered, but no network upgrade this
+/// node knows activates it, so every block rejects it.
+///
 /// <https://zips.z.cash/zip-0248#bundle-availability>
 pub(crate) fn activation(bundle: BundleKind) -> Option<NetworkUpgrade> {
     match bundle {
@@ -47,9 +50,10 @@ pub(crate) fn activation(bundle: BundleKind) -> Option<NetworkUpgrade> {
         | BundleKind::Coinbase
         | BundleKind::Sapling
         | BundleKind::Orchard
-        | BundleKind::Ironwood
+        | BundleKind::Ironwood(IronwoodVariant::Base)
         | BundleKind::Fee
         | BundleKind::Nsm => Some(NetworkUpgrade::Nu8),
+        BundleKind::Ironwood(IronwoodVariant::Delivery) => None,
     }
 }
 

@@ -620,6 +620,7 @@ pub(super) fn ironwood_v6_tx(expiry_height: Height) -> (Arc<Transaction>, ironwo
             spend_auth_sig: [0u8; 64].into(),
         }],
         binding_sig: [0u8; 64].into(),
+        delivery: None,
     };
 
     (

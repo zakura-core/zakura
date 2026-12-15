@@ -14,11 +14,14 @@ use reddsa::{orchard::Binding, orchard::SpendAuth, Signature};
 use crate::{
     amount::{Amount, NegativeAllowed},
     block::MAX_BLOCK_BYTES,
-    memory::{bounded_vec_capacity_bytes, vec_capacity_bytes, AttributedMemorySize},
+    memory::{
+        bounded_vec_capacity_bytes, inline_size_bytes, vec_capacity_bytes, AttributedMemorySize,
+    },
     orchard::{tree, Action, Nullifier},
     primitives::Halo2Proof,
     serialization::{
-        AtLeastOne, SerializationError, TrustedPreallocate, ZcashDeserialize, ZcashSerialize,
+        AtLeastOne, CompactSizeMessage, SerializationError, TrustedPreallocate, ZcashDeserialize,
+        ZcashSerialize,
     },
 };
 
@@ -56,11 +59,32 @@ pub struct ShieldedData {
     /// A signature on the transaction `sighash`.
     /// Denoted as `bindingSigOrchard` in the spec.
     pub binding_sig: Signature<Binding>,
+    /// The `delivery` field of each action, in action order, or `None` for a bundle
+    /// without them. They are boxed so that bundles without them stay small.
+    ///
+    /// Only the delivery variant of the v7 Ironwood bundle encodes these fields, and it
+    /// is the variant exactly when they are present. A bundle that has them must have
+    /// exactly one per action, and cannot be encoded as an Orchard bundle or in a v5 or
+    /// v6 transaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<Box<AtLeastOne<Delivery>>>,
 }
 
 impl AttributedMemorySize for ShieldedData {
     fn attributed_memory_size_bytes(&self) -> u64 {
-        bounded_vec_capacity_bytes(&self.actions).saturating_add(vec_capacity_bytes(&self.proof.0))
+        let delivery = self.delivery.as_ref().map_or(0, |delivery| {
+            delivery
+                .iter()
+                .map(|entry| vec_capacity_bytes(&entry.0))
+                .fold(
+                    inline_size_bytes::<AtLeastOne<Delivery>>()
+                        .saturating_add(bounded_vec_capacity_bytes(delivery)),
+                    u64::saturating_add,
+                )
+        });
+        bounded_vec_capacity_bytes(&self.actions)
+            .saturating_add(vec_capacity_bytes(&self.proof.0))
+            .saturating_add(delivery)
     }
 }
 
@@ -155,6 +179,88 @@ impl AuthorizedAction {
             action,
             spend_auth_sig,
         }
+    }
+}
+
+/// The most bytes that the `delivery` field of one Ironwood action may hold.
+pub const MAX_DELIVERY_LEN: usize = 2048;
+
+/// The `delivery` field of one Ironwood action: opaque bytes for the action's
+/// recipient, such as a key encapsulation ciphertext. Consensus never interprets them.
+///
+/// It holds at most [`MAX_DELIVERY_LEN`] bytes, and is encoded as a `compactSize` length
+/// followed by the bytes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(try_from = "Vec<u8>", into = "Vec<u8>")]
+pub struct Delivery(Vec<u8>);
+
+/// A `delivery` field longer than [`MAX_DELIVERY_LEN`] bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("an Ironwood delivery field holds at most {MAX_DELIVERY_LEN} bytes")]
+pub struct DeliveryTooLong;
+
+impl Delivery {
+    /// Returns the field holding `bytes`, or an error if there are more than
+    /// [`MAX_DELIVERY_LEN`] of them.
+    pub fn new(bytes: Vec<u8>) -> Result<Self, DeliveryTooLong> {
+        if bytes.len() > MAX_DELIVERY_LEN {
+            return Err(DeliveryTooLong);
+        }
+        Ok(Self(bytes))
+    }
+
+    /// Returns the bytes of the field.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl TryFrom<Vec<u8>> for Delivery {
+    type Error = DeliveryTooLong;
+
+    fn try_from(bytes: Vec<u8>) -> Result<Self, Self::Error> {
+        Self::new(bytes)
+    }
+}
+
+impl From<Delivery> for Vec<u8> {
+    fn from(delivery: Delivery) -> Self {
+        delivery.0
+    }
+}
+
+impl ZcashSerialize for Delivery {
+    fn zcash_serialize<W: io::Write + ?Sized>(&self, writer: &mut W) -> Result<(), io::Error> {
+        CompactSizeMessage::try_from(self.0.len())?.zcash_serialize(&mut *writer)?;
+        writer.write_all(&self.0)
+    }
+}
+
+impl ZcashDeserialize for Delivery {
+    /// Reads a canonical `compactSize` length, rejects one above [`MAX_DELIVERY_LEN`]
+    /// before reading or allocating anything for the bytes, then reads the bytes.
+    fn zcash_deserialize_from<R: io::Read>(
+        reader: &mut ZcashReader<R>,
+    ) -> Result<Self, SerializationError> {
+        let len = usize::from(reader.read_value::<CompactSizeMessage>()?);
+        if len > MAX_DELIVERY_LEN {
+            return Err(SerializationError::Parse(
+                "an Ironwood delivery field is longer than MAX_DELIVERY_LEN",
+            ));
+        }
+        Ok(Self(reader.read_bytes(len)?))
+    }
+}
+
+/// An encoded `delivery` field is at least its one-byte length, and a bundle has one per
+/// action, so it shares the action limit.
+impl TrustedPreallocate for Delivery {
+    fn min_serialized_size() -> u64 {
+        1
+    }
+
+    fn max_allocation() -> u64 {
+        Action::max_allocation()
     }
 }
 

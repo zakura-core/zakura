@@ -121,6 +121,7 @@ fn ironwood_bundle(count: usize) -> crate::ironwood::ShieldedData {
         proof: Halo2Proof(vec![]),
         actions: at_least_one![action; count],
         binding_sig: [0u8; 64].into(),
+        delivery: None,
     }
 }
 

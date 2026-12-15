@@ -9,7 +9,10 @@ use reddsa::{orchard::SpendAuth, Signature, SigningKey, VerificationKey, Verific
 
 use proptest::{array, collection::vec, prelude::*};
 
-use super::{keys::*, note, tree, Action, AuthorizedAction, Flags, ValueCommitment};
+use super::{
+    keys::*, note, tree, Action, AuthorizedAction, Delivery, Flags, ValueCommitment,
+    MAX_DELIVERY_LEN,
+};
 
 impl Arbitrary for Action {
     type Parameters = ();
@@ -61,6 +64,18 @@ impl Arbitrary for AuthorizedAction {
                 action,
                 spend_auth_sig: spend_auth_sig.0,
             })
+            .boxed()
+    }
+
+    type Strategy = BoxedStrategy<Self>;
+}
+
+impl Arbitrary for Delivery {
+    type Parameters = ();
+
+    fn arbitrary_with(_args: Self::Parameters) -> Self::Strategy {
+        vec(any::<u8>(), 0..=MAX_DELIVERY_LEN)
+            .prop_map(|bytes| Delivery::new(bytes).expect("the length range ends at the maximum"))
             .boxed()
     }
 

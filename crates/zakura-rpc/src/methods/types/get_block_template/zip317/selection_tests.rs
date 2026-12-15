@@ -221,6 +221,7 @@ impl Factory {
                 proof: Halo2Proof(vec![0; ::orchard::Proof::expected_proof_size(actions)]),
                 actions: authorized.try_into().unwrap(),
                 binding_sig: [0; 64].into(),
+                delivery: None,
             }),
         };
         if let Some(shielded) = tx.ironwood_shielded_data() {

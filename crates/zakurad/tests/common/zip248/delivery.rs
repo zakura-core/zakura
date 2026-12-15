@@ -836,11 +836,40 @@ pub(crate) async fn delivery_transactions_across_a_reorg_below_nu9_test() -> Res
             json_number(chain.tip)
         );
 
-        // Every transaction built for NU9 commits to its branch ID, so none of them is
-        // valid in the next block: the mempool drops the pending ones, variant 0 and the
-        // delivery variant alike, and the rolled-back ones do not return.
+        // The mempool resets at the new tip and verifies the two pending transactions
+        // again. Every transaction built for NU9 commits to its branch ID, so none of them
+        // is valid in the next block: both are rejected, variant 0 and the delivery variant
+        // alike, and the rolled-back ones do not return.
+        chain.node.expect_log(&format!(
+            r"resetting mempool.*tip_height=.*Height\({}\).*requeued_transactions=2",
+            chain.tip
+        ))?;
+        for pending in [&pending_delivery, &pending_base] {
+            let message = settled_rejection(&chain.node, &pending.tx).await?;
+            assert!(
+                message.contains("incorrect consensus branch id"),
+                "{}: {message}",
+                pending.tx.hash(),
+            );
+        }
         let pool = mempool(&chain.node).await?;
         assert!(pool.is_empty(), "{pool:?}");
+
+        // A new (4, 2) transaction from a wallet that expects NU9 in the next block is
+        // rejected the same way.
+        let fresh = chain.transfer_on(
+            &nu9_regtest(chain.next_height().0),
+            &[Source::Coin(&coins[4])],
+            &[pay(&owner, entry(5, 5))],
+            &delivery,
+            2,
+        )?;
+        let message = chain.node.send_rejected(&fresh.tx).await?;
+        assert!(
+            message.contains("incorrect consensus branch id"),
+            "{message}"
+        );
+        assert!(mempool(&chain.node).await?.is_empty());
         let mut tree = IronwoodTree::default();
         for height in 1..=chain.tip {
             tree.add_block(&chain.node.block(i32::try_from(height)?).await?)?;
@@ -851,18 +880,17 @@ pub(crate) async fn delivery_transactions_across_a_reorg_below_nu9_test() -> Res
         chain.generate(4).await?;
         assert!(chain.tip > NU9);
         for rolled_back in [&mined_delivery, &mined_base] {
-            let json = chain
+            let hash = rolled_back.tx.hash();
+            let error = chain
                 .node
-                .call(
-                    "getrawtransaction",
-                    format!(r#"["{}", 1]"#, rolled_back.tx.hash()),
-                )
-                .await;
+                .call("getrawtransaction", format!(r#"["{hash}", 1]"#))
+                .await
+                .expect_err("a rolled-back transaction is not served");
             assert!(
-                json.map_or(true, |json| json.get("height").is_none()
-                    || json["height"].as_i64() == Some(-1)),
-                "{} is not in the new best chain",
-                rolled_back.tx.hash(),
+                error
+                    .to_string()
+                    .contains("Transaction not found in mempool or best chain"),
+                "{hash}: {error}",
             );
         }
 
@@ -880,6 +908,27 @@ pub(crate) async fn delivery_transactions_across_a_reorg_below_nu9_test() -> Res
         Ok(())
     })
     .await?
+}
+
+/// Submits `tx` until the mempool has finished verifying the copy it queued, and returns
+/// the rejection message of its final answer.
+///
+/// Fails if `tx` is accepted or still queued after [`SETTLE_TIMEOUT`].
+async fn settled_rejection(node: &Node, tx: &Transaction) -> Result<String> {
+    let deadline = Instant::now() + SETTLE_TIMEOUT;
+    loop {
+        let message = node.send_rejected(tx).await?;
+        if !message.contains("already queued") {
+            return Ok(message);
+        }
+        if Instant::now() >= deadline {
+            return Err(eyre!(
+                "{} was still queued after {SETTLE_TIMEOUT:?}",
+                tx.hash()
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// A JSON number for `value`, as `getblockcount` returns it.

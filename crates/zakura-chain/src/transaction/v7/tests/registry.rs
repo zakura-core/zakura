@@ -1,11 +1,17 @@
 //! The registry is the one source of which pairs decode, where, and with which value
 //! pool delta.
 
-use super::super::{deltas::PoolDeltas, registry::BundleKind};
+use super::super::{
+    deltas::PoolDeltas,
+    registry::{BundleKind, IronwoodVariant},
+};
 
 #[test]
 fn registered_pairs_round_trip_in_type_order() {
-    for kind in BundleKind::ALL {
+    for kind in BundleKind::ALL
+        .into_iter()
+        .chain(BundleKind::OTHER_VARIANTS)
+    {
         assert_eq!(BundleKind::of(kind.id()), Some(kind), "{kind:?}");
     }
     // The map entry cap counts bundle types, so it relies on one pair per type.
@@ -17,9 +23,31 @@ fn registered_pairs_round_trip_in_type_order() {
     );
     // Type 7 carried post-quantum (PQ) inputs and outputs before they moved into the
     // transparent bundle. It is unregistered in every build.
-    for unregistered in [(7, 0), (8, 0), (7, 1), (0, 1), (5, 1), (u32::MAX, 0)] {
+    for unregistered in [
+        (7, 0),
+        (8, 0),
+        (7, 1),
+        (0, 1),
+        (5, 1),
+        (4, 1),
+        (4, 3),
+        (3, 2),
+        (u32::MAX, 0),
+    ] {
         assert_eq!(BundleKind::of(unregistered), None, "{unregistered:?}");
     }
+}
+
+/// The delivery variant of the Ironwood bundle is `(4, 2)`, another variant of the
+/// Ironwood type that every map may contain, like variant 0.
+#[test]
+fn ironwood_delivery_is_a_second_ironwood_variant() {
+    let base = BundleKind::Ironwood(IronwoodVariant::Base);
+    let delivery = BundleKind::Ironwood(IronwoodVariant::Delivery);
+    assert_eq!(BundleKind::OTHER_VARIANTS, [delivery]);
+    assert_eq!((base.id(), delivery.id()), ((4, 0), (4, 2)));
+    assert_eq!(BundleKind::of((4, 2)), Some(delivery));
+    assert_eq!(delivery.registration(), base.registration());
 }
 
 #[test]
@@ -33,4 +61,15 @@ fn each_bundle_has_its_own_delta_field() {
         assert_eq!(nonzero[0].0, bundle);
         assert_eq!(i64::from(nonzero[0].1), value);
     }
+
+    // The Ironwood delta is encoded with its bundle's variant.
+    let mut deltas = PoolDeltas {
+        ironwood_variant: IronwoodVariant::Delivery,
+        ..PoolDeltas::default()
+    };
+    *deltas.get_mut(BundleKind::Ironwood(IronwoodVariant::Base)) = 1.try_into().expect("in range");
+    assert_eq!(
+        deltas.nonzero()[0].0,
+        BundleKind::Ironwood(IronwoodVariant::Delivery)
+    );
 }

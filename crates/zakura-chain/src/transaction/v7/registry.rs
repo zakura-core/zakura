@@ -90,6 +90,23 @@ const DELTA_ONLY: Registration = Registration {
     authorizing: false,
 };
 
+impl std::fmt::Display for BundleKind {
+    /// Names the bundle in error messages: its type, and for Ironwood a variant other
+    /// than the base one.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            BundleKind::Transparent => "Transparent",
+            BundleKind::Coinbase => "Coinbase",
+            BundleKind::Sapling => "Sapling",
+            BundleKind::Orchard => "Orchard",
+            BundleKind::Ironwood(IronwoodVariant::Base) => "Ironwood",
+            BundleKind::Ironwood(IronwoodVariant::Delivery) => "Ironwood with delivery fields",
+            BundleKind::Fee => "Fee",
+            BundleKind::Nsm => "Nsm",
+        })
+    }
+}
+
 impl BundleKind {
     /// Every bundle type this node represents, in bundle type order, each in its
     /// variant 0. Encoding and hashing go through this list, and decoding through

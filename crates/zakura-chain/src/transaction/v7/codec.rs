@@ -808,7 +808,7 @@ pub(crate) fn write<W: io::Write + ?Sized>(tx: &V7Ref<'_>, writer: &mut W) -> io
     )?))?;
     writer.write_u32::<LittleEndian>(tx.expiry_height.0)?;
 
-    let deltas = tx.pool_deltas().nonzero();
+    let deltas = tx.pool_deltas().nonzero(tx.ironwood_variant());
     CompactSizeMessage::try_from(deltas.len())?.zcash_serialize(writer)?;
     for (bundle, value) in deltas {
         write_bundle_id(writer, bundle)?;

@@ -18,8 +18,6 @@ pub(super) struct PoolDeltas {
     pub(super) sapling: Amount<NegativeAllowed>,
     pub(super) orchard: Amount<NegativeAllowed>,
     pub(super) ironwood: Amount<NegativeAllowed>,
-    /// The variant that the Ironwood delta is encoded with, which is its bundle's.
-    pub(super) ironwood_variant: IronwoodVariant,
 }
 
 impl PoolDeltas {
@@ -37,9 +35,13 @@ impl PoolDeltas {
         }
     }
 
-    /// Returns `mValuePoolDeltas` in encoding order, which omits zero deltas.
-    pub(super) fn nonzero(mut self) -> Vec<(BundleKind, Amount<NegativeAllowed>)> {
-        let ironwood = BundleKind::Ironwood(self.ironwood_variant);
+    /// Returns `mValuePoolDeltas` in encoding order, which omits zero deltas, naming the
+    /// Ironwood delta with `ironwood_variant`, its bundle's variant.
+    pub(super) fn nonzero(
+        mut self,
+        ironwood_variant: IronwoodVariant,
+    ) -> Vec<(BundleKind, Amount<NegativeAllowed>)> {
+        let ironwood = BundleKind::Ironwood(ironwood_variant);
         BundleKind::ALL
             .into_iter()
             .map(|bundle| match bundle {
@@ -65,7 +67,6 @@ impl V7Ref<'_> {
                 .map_or(Amount::zero(), |sapling| sapling.value_balance),
             orchard: balance(self.orchard),
             ironwood: balance(self.ironwood),
-            ironwood_variant: self.ironwood_variant(),
         }
     }
 }

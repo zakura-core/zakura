@@ -15,7 +15,7 @@ use zakura_state::constants::MAX_BLOCK_REORG_HEIGHT;
 
 use super::{
     wallet::{
-        ironwood_transfer, IronwoodKey, IronwoodTree, OwnedNote, Payment, RequestedDelivery,
+        ironwood_transfer, Fee, IronwoodKey, IronwoodTree, OwnedNote, Payment, RequestedDelivery,
         Source, Variant,
     },
     *,
@@ -143,7 +143,8 @@ impl DeliveryChain {
         self.key.coin_in(&block.transactions[0])
     }
 
-    /// Builds a transfer for the next block, with real proofs.
+    /// Builds a transfer for the next block that pays Common's standard fee, with real
+    /// proofs.
     fn transfer(
         &self,
         sources: &[Source<'_>],
@@ -151,11 +152,18 @@ impl DeliveryChain {
         variant: &Variant,
         actions: u8,
     ) -> Result<CommonBuilt> {
-        self.transfer_on(&self.net, sources, payments, variant, actions)
+        self.transfer_on(
+            &self.net,
+            sources,
+            payments,
+            variant,
+            actions,
+            Fee::Standard,
+        )
     }
 
     /// Builds a transfer for the next block of `net`, which may schedule NU9 differently
-    /// from the node's network, with real proofs.
+    /// from the node's network, that pays `fee`, with real proofs.
     fn transfer_on(
         &self,
         net: &Network,
@@ -163,6 +171,7 @@ impl DeliveryChain {
         payments: &[Payment],
         variant: &Variant,
         actions: u8,
+        fee: Fee,
     ) -> Result<CommonBuilt> {
         let started = Instant::now();
         let built = ironwood_transfer(
@@ -174,6 +183,7 @@ impl DeliveryChain {
             variant,
             actions,
             &self.tree,
+            fee,
         )?;
         built.assert_digests_agree();
         tracing::info!(
@@ -459,6 +469,7 @@ pub(crate) async fn delivery_variant_is_rejected_before_nu9_test() -> Result<()>
             &[pay(&recipient, entry(32, 0xe1))],
             &delivery_of(32),
             2,
+            Fee::Standard,
         )?;
         let message = chain.node.send_rejected(&early.tx).await?;
         assert!(message.contains("branch"), "{message}");
@@ -564,6 +575,63 @@ pub(crate) async fn delivery_variant_is_mined_and_read_back_after_nu9_test() -> 
         // The valid transaction it was made from is still accepted and mined.
         chain.mine(&[&one_length.tx]).await?;
         chain.assert_reads_back(&one_length).await?;
+
+        chain.node.stop()?;
+        Ok(())
+    })
+    .await?
+}
+
+/// A `(4, 2)` transaction that pays this node's marginal fee for each of its actions but
+/// not for its delivery chunks underpays by exactly those chunks, so the mempool rejects
+/// it. The same transaction paying for the chunks too is accepted and mined from a block
+/// template.
+pub(crate) async fn delivery_transaction_pays_for_its_delivery_chunks_test() -> Result<()> {
+    use zakura_chain::transaction::{zip317, UnminedTx};
+
+    let _init_guard = zakura_test::init();
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let mut chain = DeliveryChain::start(2, 1).await?;
+        let coin = chain.coin().await?;
+        let build = |chain: &DeliveryChain, fee: Fee| {
+            chain.transfer_on(
+                &chain.net,
+                &[Source::Coin(&coin)],
+                &[pay(&IronwoodKey::new(1), entry(1088, 1))],
+                &delivery_of(1088),
+                2,
+                fee,
+            )
+        };
+
+        // Two actions with 1,088-byte entries add four logical actions each.
+        let probe = build(&chain, Fee::Standard)?;
+        let chunks = u32::try_from(zip317::delivery_chunks(&probe.tx))?;
+        assert_eq!(chunks, 8);
+        let actions = zip317::conventional_actions(&probe.tx);
+        let marginal = zip317::MARGINAL_FEE;
+
+        let per_action = u64::from(actions - chunks) * marginal;
+        let underpaying = build(&chain, Fee::Exact(per_action))?;
+        assert_eq!(zip317::conventional_actions(&underpaying.tx), actions);
+        assert_eq!(
+            zip317::unpaid_actions(
+                &UnminedTx::from(underpaying.tx.clone()),
+                per_action.try_into()?
+            ),
+            chunks,
+        );
+        let message = chain.node.send_rejected(&underpaying.tx).await?;
+        assert!(
+            message.contains("Unpaid actions is higher than the limit"),
+            "{message}"
+        );
+        assert!(mempool(&chain.node).await?.is_empty());
+
+        let paying = build(&chain, Fee::Exact(u64::from(actions) * marginal))?;
+        assert_eq!(zip317::conventional_actions(&paying.tx), actions);
+        chain.mine(&[&paying.tx]).await?;
+        chain.assert_reads_back(&paying).await?;
 
         chain.node.stop()?;
         Ok(())
@@ -942,6 +1010,7 @@ pub(crate) async fn delivery_transactions_across_a_reorg_below_nu9_test() -> Res
             &[pay(&owner, entry(100, 5))],
             &delivery,
             2,
+            Fee::Standard,
         )?;
         let message = chain.node.send_rejected(&fresh.tx).await?;
         assert!(

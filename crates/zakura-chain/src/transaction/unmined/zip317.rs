@@ -38,6 +38,12 @@ const _: () = assert!(PQ_STANDARD_INPUT_SIZE.is_multiple_of(P2PKH_STANDARD_INPUT
 /// The standard size of p2pkh outputs for the ZIP-317 fee calculation, in bytes.
 const P2PKH_STANDARD_OUTPUT_SIZE: usize = 34;
 
+/// The size of one logical action's worth of Ironwood `delivery` entry, in bytes.
+///
+/// Each action of a bundle of the delivery variant `(4, 2)` adds one logical action per
+/// started chunk of this many bytes of its entry, so a 1,088-byte entry adds four.
+pub const DELIVERY_CHUNK_SIZE: usize = 272;
+
 /// The minimum fee for the block production weight ratio calculation, in zatoshis.
 /// If a transaction has a lower fee, this value is used instead.
 ///
@@ -175,6 +181,7 @@ pub fn conventional_actions(transaction: &Transaction) -> u32 {
     let n_outputs_sapling = transaction.sapling_outputs().count();
     let n_actions_orchard = transaction.orchard_actions().count();
     let n_actions_ironwood = transaction.ironwood_actions().count();
+    let n_delivery_chunks = delivery_chunks(transaction);
 
     let tx_in_logical_actions = tx_in_total_size.div_ceil(P2PKH_STANDARD_INPUT_SIZE);
     let tx_out_logical_actions = tx_out_total_size.div_ceil(P2PKH_STANDARD_OUTPUT_SIZE);
@@ -183,12 +190,24 @@ pub fn conventional_actions(transaction: &Transaction) -> u32 {
         + 2 * n_join_split
         + max(n_spends_sapling, n_outputs_sapling)
         + n_actions_orchard
-        + n_actions_ironwood;
+        + n_actions_ironwood
+        + n_delivery_chunks;
     let logical_actions: u32 = logical_actions
         .try_into()
         .expect("transaction items are limited by serialized size limit");
 
     max(GRACE_ACTIONS, logical_actions)
+}
+
+/// Returns the logical actions that the Ironwood `delivery` entries of `transaction` add:
+/// `nActions * ceil(deliveryLen / DELIVERY_CHUNK_SIZE)`, or zero without them.
+pub fn delivery_chunks(transaction: &Transaction) -> usize {
+    transaction
+        .ironwood_shielded_data()
+        .and_then(|ironwood| ironwood.delivery())
+        .map_or(0, |delivery| {
+            delivery.entry_count() * delivery.entry_len().div_ceil(DELIVERY_CHUNK_SIZE)
+        })
 }
 
 /// Make ZIP-317 checks before inserting a transaction into the mempool.

@@ -986,9 +986,11 @@ pub(crate) async fn delivery_fields_survive_a_restart_from_the_finalized_state_t
 }
 
 /// A chain with `(4, 2)` transactions after NU9 is rolled back below NU9, and a competing
-/// chain replaces it. The `(4, 2)` transactions leave the mempool exactly as a `(4, 0)`
-/// transaction built for the same blocks does, and one is mined again once the new chain
-/// passes NU9.
+/// chain replaces it. The pending `(4, 2)` transactions leave the mempool exactly as a
+/// `(4, 0)` transaction built for the same blocks does, since both commit to the NU9
+/// branch ID. Below NU9 again, the delivery variant itself is not active: delivery entries
+/// on a transaction that commits to the NU8 branch ID are rejected for that. One `(4, 2)`
+/// transaction is mined again once the new chain passes NU9.
 pub(crate) async fn delivery_transactions_across_a_reorg_below_nu9_test() -> Result<()> {
     let _init_guard = zakura_test::init();
     tokio::time::timeout(TEST_TIMEOUT, async {
@@ -1086,6 +1088,24 @@ pub(crate) async fn delivery_transactions_across_a_reorg_below_nu9_test() -> Res
             "{message}"
         );
         assert!(mempool(&chain.node).await?.is_empty());
+
+        // The delivery activation rule applies below NU9 again: a transaction for the next
+        // block, which commits to the NU8 branch ID, is rejected for carrying delivery
+        // entries.
+        let base_below_nu9 = chain.transfer(
+            &[Source::Coin(&coins[4])],
+            &[pay(&owner, Vec::new())],
+            &Variant::Base,
+            2,
+        )?;
+        let inactive = with_delivery_of(&base_below_nu9.tx, &pending_delivery.tx)?;
+        let message = chain.node.send_rejected(&inactive).await?;
+        assert!(
+            message.contains("Ironwood with delivery fields"),
+            "{message}"
+        );
+        assert!(mempool(&chain.node).await?.is_empty());
+
         let mut tree = IronwoodTree::default();
         for height in 1..=chain.tip {
             tree.add_block(&chain.node.block(i32::try_from(height)?).await?)?;

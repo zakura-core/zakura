@@ -152,6 +152,13 @@ impl VerifyBlockError {
                     | BlockError::TargetDifficultyLimit(..)
                     | BlockError::DifficultyFilter(..),
             } => true,
+            // Header sync retries frozen-pool bodies so a moved freeze can reorganise (see
+            // `TransactionError::body_verification_class`), but under this node's freezes the
+            // proposal is invalid.
+            Self::Transaction(TransactionError::FrozenShieldedPool { .. })
+            | Self::Block {
+                source: BlockError::Transaction(TransactionError::FrozenShieldedPool { .. }),
+            } => true,
             // Header failures cannot condemn a peer's body, but the server must withdraw a
             // template whose default header fails proposal validation.
             Self::ValidateProposal(source) => {

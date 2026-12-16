@@ -2231,6 +2231,35 @@ impl Transaction {
         self.has_shielded_inputs() || self.has_shielded_outputs()
     }
 
+    /// Returns `true` if this transaction has a component in `pool`, which a frozen pool forbids.
+    ///
+    /// # Consensus
+    ///
+    /// This is the rule of the draft ZIP "Emergency Freeze of Shielded Pools"
+    /// (<https://github.com/zcash/zips/pull/1540>), for a pool that is frozen:
+    ///
+    /// > * If P is the Sapling pool: nSpendsSapling MUST be 0 and nOutputsSapling MUST be 0.
+    /// > * If P is the Orchard pool: nActionsOrchard MUST be 0.
+    /// > * If P is the Ironwood pool: nActionsIronwood MUST be 0.
+    /// > * If ZIP 248 is deployed: in a version 7 transaction, `mValuePoolDeltas`,
+    /// >   `mEffectBundles` and `mAuthBundles` MUST NOT contain an entry whose `bundleType` is that
+    /// >   of P (`SaplingBundleId`, `OrchardBundleId` or `IronwoodBundleId` respectively), for any
+    /// >   `bundleVariant`.
+    ///
+    /// A pool's shielded data is present exactly when it has a spend, an output or an action. In
+    /// a version 7 transaction it is the pool's entry in `mEffectBundles`, which an entry in
+    /// `mAuthBundles` needs, and its value balance is the pool's `mValuePoolDeltas` entry, so the
+    /// transaction has no entry for the pool without it.
+    pub fn uses_shielded_pool(&self, pool: crate::shielded_pool::ShieldedPool) -> bool {
+        use crate::shielded_pool::ShieldedPool::*;
+
+        match pool {
+            Sapling => self.has_sapling_shielded_data(),
+            Orchard => self.has_orchard_shielded_data(),
+            Ironwood => self.has_ironwood_shielded_data(),
+        }
+    }
+
     /// Get the version group ID for this transaction, if any.
     pub fn version_group_id(&self) -> Option<u32> {
         // We could store the parsed version group ID and return that,

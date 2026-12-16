@@ -947,6 +947,12 @@ fn template_rejection_distinguishes_expiry_from_service_failure() {
     ))
     .rejects_template());
     assert!(VerifyBlockError::from(BlockError::MissingHeight(block.hash())).rejects_template());
+    let frozen = || TransactionError::FrozenShieldedPool {
+        pool: zakura_chain::shielded_pool::ShieldedPool::Sapling,
+        freeze_height: Height(2),
+    };
+    assert!(VerifyBlockError::Transaction(frozen()).rejects_template());
+    assert!(VerifyBlockError::from(BlockError::Transaction(frozen())).rejects_template());
     assert!(!VerifyBlockError::StateService {
         source: "service unavailable".into(),
         hash: block.hash()

@@ -25,7 +25,7 @@ use zcash_protocol::value::ZatBalance;
 use zakura_chain::{
     amount::{Amount, NonNegative},
     block,
-    parameters::{Network, NetworkUpgrade},
+    parameters::{Network, NetworkUpgrade, ShieldedPoolFreezes},
     primitives::Groth16Proof,
     serialization::DateTime32,
     transaction::{
@@ -111,6 +111,7 @@ fn is_nu6_3_branch_id_misbehavior_grace_period(
 /// module documentation for details.
 pub struct Verifier<ZS, Mempool> {
     network: Network,
+    shielded_pool_freezes: ShieldedPoolFreezes,
     state: Timeout<ZS>,
     // TODO: Use an enum so that this can either be Pending(oneshot::Receiver) or Initialized(MempoolService)
     mempool: Option<Timeout<Mempool>>,
@@ -128,15 +129,29 @@ where
         + 'static,
     Mempool::Future: Send + 'static,
 {
-    /// Create a new transaction verifier.
+    /// Create a new transaction verifier, which applies the shielded pool freeze heights built
+    /// into this release for `network`.
     pub fn new(network: &Network, state: ZS, mempool_setup_rx: oneshot::Receiver<Mempool>) -> Self {
         Self {
             network: network.clone(),
+            shielded_pool_freezes: ShieldedPoolFreezes::builtin(network),
             state: Timeout::new(state, UTXO_LOOKUP_TIMEOUT),
             mempool: None,
             script_verifier: script::Verifier,
             mempool_setup_rx,
         }
+    }
+}
+
+impl<ZS, Mempool> Verifier<ZS, Mempool> {
+    /// Returns this verifier, applying `shielded_pool_freezes` instead of the built-in freeze
+    /// heights.
+    pub fn with_shielded_pool_freezes(
+        mut self,
+        shielded_pool_freezes: ShieldedPoolFreezes,
+    ) -> Self {
+        self.shielded_pool_freezes = shielded_pool_freezes;
+        self
     }
 }
 
@@ -192,6 +207,7 @@ impl
     {
         Self {
             network: network.clone(),
+            shielded_pool_freezes: ShieldedPoolFreezes::builtin(network),
             state: Timeout::new(TestStateService::new(state), UTXO_LOOKUP_TIMEOUT),
             mempool: None,
             script_verifier: script::Verifier,
@@ -488,6 +504,7 @@ where
     fn call(&mut self, req: Request) -> Self::Future {
         let script_verifier = self.script_verifier;
         let network = self.network.clone();
+        let shielded_pool_freezes = self.shielded_pool_freezes;
         let state = self.state.clone();
         let mempool = self.mempool.clone();
 
@@ -608,6 +625,14 @@ where
 
             let nu = req.upgrade(&network);
             zip248::check_bundles_and_deltas(&tx, nu)?;
+
+            // Soft fork: a frozen shielded pool can't be used, from its freeze height onward.
+            //
+            // This comes after the other structural rules, so a transaction that also breaks
+            // one of them gets that rule's error and misbehaviour score, and before the state
+            // lookups, proofs and signatures, so a transaction in a frozen pool is rejected
+            // cheaply.
+            check::shielded_pools_not_frozen(&tx, req.height(), &shielded_pool_freezes)?;
 
             tracing::trace!(?tx_id, "passed quick checks");
 

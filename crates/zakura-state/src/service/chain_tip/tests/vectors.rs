@@ -201,3 +201,38 @@ fn post_quantum_activation_resets_the_chain_tip() {
         "without NU8 there is nothing to reset for"
     );
 }
+
+/// The tip change resets when the next block is at a shielded pool freeze height, so that the
+/// mempool drops the transactions that the freeze makes invalid. Without a freeze, it grows there.
+#[test]
+fn chain_tip_change_resets_before_a_freeze_height() {
+    use zakura_chain::{parameters::ShieldedPoolFreezes, shielded_pool::ShieldedPool};
+
+    let _init_guard = zakura_test::init();
+
+    let block_1 = tip(1, 1, 0);
+    let block_2 = tip(2, 2, 1);
+    let frozen = ShieldedPoolFreezes::default()
+        .with_configured_height(ShieldedPool::Sapling, block::Height(3));
+
+    for (freezes, expected) in [
+        (
+            ShieldedPoolFreezes::builtin(&Mainnet),
+            TipAction::grow_with(block_2.clone()),
+        ),
+        (frozen, TipAction::reset_with(block_2.clone())),
+    ] {
+        let (mut chain_tip_sender, _latest_chain_tip, chain_tip_change) =
+            ChainTipSender::new(None, &Mainnet);
+        let mut chain_tip_change = chain_tip_change.with_shielded_pool_freezes(freezes);
+
+        chain_tip_sender.set_finalized_tip(block_1.clone());
+        assert_eq!(
+            chain_tip_change.last_tip_change(),
+            Some(TipAction::reset_with(block_1.clone()))
+        );
+
+        chain_tip_sender.set_finalized_tip(block_2.clone());
+        assert_eq!(chain_tip_change.last_tip_change(), Some(expected));
+    }
+}

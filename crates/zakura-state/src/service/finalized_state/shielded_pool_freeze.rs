@@ -3,12 +3,11 @@
 //! Zakura doesn't verify the transactions of the blocks that it already stores when it starts. So
 //! when a freeze height is set, or lowered, Zakura checks the finalized blocks at and above it
 //! before it syncs. It records the freeze heights and the finalized tip of each check in a file
-//! next to the database, so that later starts only check the blocks finalized since then. A pruned
-//! node advances the record before it prunes blocks that the record doesn't cover.
+//! next to the database, so that later starts only check the blocks finalized since then.
 
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    sync::Arc,
     time::Instant,
 };
 
@@ -61,17 +60,18 @@ pub enum StoredChainFreezeError {
         freeze: ShieldedPoolFreeze,
     },
 
-    /// The check needs the transactions of finalized blocks that pruning deleted.
+    /// The check needs a finalized block whose transactions pruning deleted, and the state has
+    /// no shielded transaction counts for it.
     #[error(
-        "the shielded pool freeze check must read the finalized blocks from height {}, but this \
-         pruned state only keeps the transactions of the blocks from height {}, so it can't \
-         check them or roll back below them. Delete the state cache directory, and let Zakura \
+        "the shielded pool freeze check must read the finalized block at height {}, but this \
+         pruned state only keeps the transactions of the blocks from height {}, and has no \
+         shielded transaction counts for it. Delete the state cache directory, and let Zakura \
          sync again",
         from.0,
         lowest_retained.0
     )]
     PrunedBlocks {
-        /// The lowest height that the check must read.
+        /// The height of the block that the check can't read.
         from: Height,
         /// The lowest height whose transactions the state keeps.
         lowest_retained: Height,
@@ -95,8 +95,7 @@ impl CheckedFreezes {
     /// The comment at the start of the record.
     const HEADER: &'static str = "\
         # The shielded pool freeze heights that Zakura checked its finalized blocks under,\n\
-        # and the finalized tip it checked up to. Zakura rewrites this file on each start,\n\
-        # and before it prunes blocks that the file doesn't cover.\n";
+        # and the finalized tip it checked up to. Zakura rewrites this file on each start.\n";
 
     /// Returns the record of a check of the blocks up to `tip` under `freezes`.
     fn new(freezes: &ShieldedPoolFreezes, tip: Option<(Height, block::Hash)>) -> Self {
@@ -224,44 +223,6 @@ impl CheckedFreezes {
     }
 }
 
-/// The record of the check that this process ran at startup, shared by database clones.
-///
-/// It is empty until the check runs, so a process that didn't check the blocks against its
-/// freezes never advances the record.
-#[derive(Clone, Debug, Default)]
-pub(super) struct CheckedFreezesHandle(Arc<Mutex<Option<CheckedFreezes>>>);
-
-impl ZakuraDb {
-    /// Advances the freeze check record to the finalized tip before pruning deletes the
-    /// transactions below `prune_until`, if the record doesn't cover them yet.
-    ///
-    /// This process checked the finalized blocks under the recorded freezes at startup, and it
-    /// verifies each block that it finalizes since then under the same freezes, so the record can
-    /// cover them. Otherwise a later start would need the pruned transactions to check them
-    /// again, and would refuse to start. This writes the file about once per retention window.
-    pub(super) fn advance_shielded_pool_freeze_check_before_pruning(&self, prune_until: Height) {
-        let mut checked = self
-            .checked_shielded_pool_freezes()
-            .0
-            .lock()
-            // The record is only replaced, so a panic can't leave it inconsistent.
-            .unwrap_or_else(PoisonError::into_inner);
-        let Some(record) = checked.as_mut() else {
-            return;
-        };
-        let covered_until = record
-            .tip
-            .and_then(|(height, _)| height.next().ok())
-            .unwrap_or(Height::MIN);
-        if record.freeze_heights.is_empty() || prune_until <= covered_until {
-            return;
-        }
-
-        record.tip = self.tip();
-        record.write(self.path().join(CHECKED_FREEZES_FILE_NAME));
-    }
-}
-
 impl ZakuraDb {
     /// Lowers the tip of the freeze check record to `new_tip` before a rollback to it, if the
     /// record covers the finalized chain up to a higher block.
@@ -297,10 +258,17 @@ impl ReadStateService {
     /// The non-finalized blocks don't need a check: Zakura doesn't restore a non-finalized block
     /// in a frozen pool from its backup.
     ///
+    /// Below the lowest height whose transactions a pruned state keeps, the check reads each
+    /// block's stored count of transactions in each pool instead. A transaction is counted in a
+    /// pool exactly when [`Transaction::uses_shielded_pool`] says that it uses the pool.
+    ///
     /// # Errors
     ///
-    /// Returns the lowest finalized block with a component in a frozen pool, or an error if
-    /// pruning deleted blocks that the check must read. Doesn't record the check then.
+    /// Returns the lowest finalized block with a component in a frozen pool, or an error if the
+    /// check must read a block that the state keeps neither the transactions nor the counts of.
+    /// Doesn't record the check then.
+    ///
+    /// [`Transaction::uses_shielded_pool`]: zakura_chain::transaction::Transaction::uses_shielded_pool
     pub async fn check_stored_chain_shielded_pool_freezes(
         &self,
         shielded_pool_freezes: ShieldedPoolFreezes,
@@ -361,17 +329,6 @@ fn check_finalized_blocks(
     if let (Some((tip_height, _)), Some(first)) =
         (tip, starts.iter().map(|(_, _, start)| *start).min())
     {
-        // A pruned state may have deleted the transactions below its retention floor, and the
-        // range read below skips the missing rows.
-        if let Some(lowest_retained) = db.lowest_retained_height() {
-            if first < lowest_retained {
-                return Err(StoredChainFreezeError::PrunedBlocks {
-                    from: first,
-                    lowest_retained,
-                });
-            }
-        }
-
         tracing::info!(
             from = ?first,
             to = ?tip_height,
@@ -379,13 +336,7 @@ fn check_finalized_blocks(
         );
         let started = Instant::now();
         let mut last_progress = first;
-
-        let transactions = db.stored_transactions_by_location_range(
-            TransactionLocation::min_for_height(first)
-                ..=TransactionLocation::max_for_height(tip_height),
-        );
-        for (location, transaction) in transactions {
-            let height = location.height;
+        let mut check_block = |height: Height, uses: &dyn Fn(ShieldedPool) -> bool| {
             if height.0 >= last_progress.0.saturating_add(PROGRESS_INTERVAL) {
                 tracing::info!(
                     ?height,
@@ -397,16 +348,51 @@ fn check_finalized_blocks(
 
             let frozen = starts
                 .iter()
-                .find(|(pool, _, start)| height >= *start && transaction.uses_shielded_pool(*pool));
-            if let Some(&(pool, freeze, _)) = frozen {
-                return Err(StoredChainFreezeError::FrozenBlock {
+                .find(|(pool, _, start)| height >= *start && uses(*pool));
+            match frozen {
+                Some(&(pool, freeze, _)) => Err(StoredChainFreezeError::FrozenBlock {
                     hash: db
                         .hash(height)
-                        .expect("the block of a finalized transaction is finalized"),
+                        .expect("the check reads only finalized blocks"),
                     height,
                     pool,
                     freeze,
-                });
+                }),
+                None => Ok(()),
+            }
+        };
+
+        // A pruned state may have deleted the transactions below its retention floor, and the
+        // transaction read below skips the missing rows.
+        let lowest_retained = db.lowest_retained_height().unwrap_or(Height::MIN);
+        let retained_from = first.max(lowest_retained);
+        for height in first.0..retained_from.0.min(tip_height.0.saturating_add(1)) {
+            let height = Height(height);
+            let counts =
+                db.commitment_roots(height)
+                    .ok_or(StoredChainFreezeError::PrunedBlocks {
+                        from: height,
+                        lowest_retained,
+                    })?;
+            check_block(height, &|pool| {
+                let count = match pool {
+                    ShieldedPool::Sapling => counts.sapling_tx,
+                    ShieldedPool::Orchard => counts.orchard_tx,
+                    ShieldedPool::Ironwood => counts.ironwood_tx,
+                };
+                count > 0
+            })?;
+        }
+
+        if retained_from <= tip_height {
+            let transactions = db.stored_transactions_by_location_range(
+                TransactionLocation::min_for_height(retained_from)
+                    ..=TransactionLocation::max_for_height(tip_height),
+            );
+            for (location, transaction) in transactions {
+                check_block(location.height, &|pool| {
+                    transaction.uses_shielded_pool(pool)
+                })?;
             }
         }
 
@@ -416,12 +402,7 @@ fn check_finalized_blocks(
         );
     }
 
-    let checked = CheckedFreezes::new(freezes, tip);
-    checked.write(path);
-    *db.checked_shielded_pool_freezes()
-        .0
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner) = Some(checked);
+    CheckedFreezes::new(freezes, tip).write(path);
 
     Ok(())
 }

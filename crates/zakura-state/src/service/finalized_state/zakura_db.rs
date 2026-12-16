@@ -154,9 +154,6 @@ pub struct ZakuraDb {
 
     /// Finalized transaction bodies moved out of `tx_by_loc`, see [`static_file`].
     static_files: Arc<StaticFiles>,
-
-    /// The shielded pool freeze check record that this process wrote at startup.
-    checked_shielded_pool_freezes: super::shielded_pool_freeze::CheckedFreezesHandle,
 }
 
 impl ZakuraDb {
@@ -282,7 +279,6 @@ impl ZakuraDb {
             format_change_handle: None,
             db: disk_db,
             static_files: Arc::new(static_files),
-            checked_shielded_pool_freezes: Default::default(),
         };
 
         // Like reth, check the static files against the database before anything
@@ -460,13 +456,6 @@ impl ZakuraDb {
     /// Returns the configured network for this database.
     pub fn network(&self) -> Network {
         self.db.network()
-    }
-
-    /// Returns the shielded pool freeze check record that this process wrote at startup.
-    pub(super) fn checked_shielded_pool_freezes(
-        &self,
-    ) -> &super::shielded_pool_freeze::CheckedFreezesHandle {
-        &self.checked_shielded_pool_freezes
     }
 
     /// Returns the `Path` where the files used by this database are located.

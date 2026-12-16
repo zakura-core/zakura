@@ -93,12 +93,11 @@ either:
 A rollback reads the blocks that it removes, so a pruned node may have to delete
 its state cache directory instead.
 
-A pruned node advances the record before it prunes blocks that the record
-doesn't cover, so it keeps starting after it prunes the blocks above a freeze
-height. But when a new or lower freeze height makes the check start below the
-lowest height whose transactions the state keeps, Zakura refuses to start with
-an error that names both heights. Delete the state cache directory, and let
-Zakura sync again.
+A pruned node doesn't keep the transactions below its retention window, so the
+check reads the count of transactions in each shielded pool that Zakura stores
+for every finalized block instead. If the state has no counts for a block that
+the check must read, Zakura refuses to start with an error that names its
+height. Delete the state cache directory, and let Zakura sync again.
 
 If the network didn't enforce the freeze at that height, check the freeze
 announcement for a replacement height.

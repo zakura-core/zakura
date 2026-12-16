@@ -1771,7 +1771,6 @@ impl RetentionPlan {
                     );
                 }
 
-                zakura_db.advance_shielded_pool_freeze_check_before_pruning(until);
                 batch.prepare_prune_batch(zakura_db, from, until);
             }
 

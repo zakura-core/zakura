@@ -178,20 +178,20 @@ fn finalized_blocks_in_a_frozen_pool_are_refused() {
     );
 }
 
-/// A pruned state refuses a check that must read blocks below its retention floor, and allows one
-/// that starts at or above it.
+/// Below its retention floor, a pruned state checks the stored shielded transaction counts of each
+/// block, and refuses a check that must read a block without them.
 #[test]
-fn checks_below_the_pruning_floor_are_refused() {
+fn checks_below_the_pruning_floor_read_the_shielded_transaction_counts() {
     let _init_guard = zakura_test::init();
 
-    let state = finalized_chain(16, &[14]);
+    let state = finalized_chain(16, &[12, 15]);
     let pruning_metadata = state
         .db
         .db()
         .cf_handle(PRUNING_METADATA)
         .expect("the pruning metadata column family is opened from the running schema");
     let mut batch = DiskWriteBatch::new();
-    batch.zs_insert(&pruning_metadata, (), Height(13));
+    batch.zs_insert(&pruning_metadata, (), Height(14));
     state
         .db
         .write_batch(batch)
@@ -204,17 +204,35 @@ fn checks_below_the_pruning_floor_are_refused() {
         )
     };
 
+    // Block 12 is below the floor, and block 15 is above it.
+    assert_eq!(check(11), Err(sapling_error(&state, 12, 11)));
+    assert_eq!(check(13), Err(sapling_error(&state, 15, 13)));
+
+    let mut batch = DiskWriteBatch::new();
+    batch.delete_range_commitment_roots_by_height(&state.db, &Height(13), &Height(14));
+    state
+        .db
+        .write_batch(batch)
+        .expect("the counts of block 13 are deleted");
     assert_eq!(
-        check(12),
+        check(13),
         Err(StoredChainFreezeError::PrunedBlocks {
-            from: Height(12),
-            lowest_retained: Height(13),
+            from: Height(13),
+            lowest_retained: Height(14),
         })
     );
     assert!(!record_path(&state).exists());
 
-    assert_eq!(check(13), Err(sapling_error(&state, 14, 13)));
-    assert_eq!(check(15), Ok(()));
+    assert_eq!(check(16), Ok(()));
+
+    // Checkpoint sync moves the floor past the block that it skips, which can be the tip.
+    let mut batch = DiskWriteBatch::new();
+    batch.zs_insert(&pruning_metadata, (), Height(17));
+    state
+        .db
+        .write_batch(batch)
+        .expect("the retention floor is written");
+    assert_eq!(check(14), Err(sapling_error(&state, 15, 14)));
 }
 
 /// The check skips only the blocks up to the highest checkpoint at or below the finalized tip,
@@ -411,71 +429,6 @@ fn rollback_shortens_the_record() {
     );
     // The record covers block 14, which has a Sapling output.
     assert_eq!(check(), Ok(()));
-}
-
-/// Before pruning deletes blocks that the record doesn't cover, a process that checked the blocks
-/// at startup advances the record to the finalized tip, so a later start doesn't need the pruned
-/// blocks. A process that didn't check them leaves the record alone.
-#[test]
-fn pruning_advances_the_record_of_the_startup_check() {
-    let _init_guard = zakura_test::init();
-
-    let state = finalized_chain(16, &[]);
-    let path = record_path(&state);
-    let tip = state.db.tip().expect("the state has blocks");
-    let block_12 = (
-        Height(12),
-        state.db.hash(Height(12)).expect("the block is finalized"),
-    );
-    let started_at_12 = CheckedFreezes::new(&sapling_frozen_from(11), Some(block_12));
-    started_at_12.write(path.clone());
-
-    // This process didn't run the check.
-    state
-        .db
-        .advance_shielded_pool_freeze_check_before_pruning(Height(15));
-    assert_eq!(CheckedFreezes::read(&path), Some(started_at_12.clone()));
-
-    // This process checked the blocks up to 12 at startup.
-    *state
-        .db
-        .checked_shielded_pool_freezes()
-        .0
-        .lock()
-        .expect("the test doesn't panic while it holds the lock") = Some(started_at_12.clone());
-
-    // Pruning below 13 deletes only blocks that the record covers.
-    state
-        .db
-        .advance_shielded_pool_freeze_check_before_pruning(Height(13));
-    assert_eq!(CheckedFreezes::read(&path), Some(started_at_12));
-
-    state
-        .db
-        .advance_shielded_pool_freeze_check_before_pruning(Height(14));
-    let advanced = CheckedFreezes::new(&sapling_frozen_from(11), Some(tip));
-    assert_eq!(CheckedFreezes::read(&path), Some(advanced));
-
-    // A later start with the same freeze heights doesn't need the pruned blocks.
-    let pruning_metadata = state
-        .db
-        .db()
-        .cf_handle(PRUNING_METADATA)
-        .expect("the pruning metadata column family is opened from the running schema");
-    let mut batch = DiskWriteBatch::new();
-    batch.zs_insert(&pruning_metadata, (), Height(14));
-    state
-        .db
-        .write_batch(batch)
-        .expect("the retention floor is written");
-    assert_eq!(
-        check_finalized_blocks(
-            &state.db,
-            &sapling_frozen_from(11),
-            &checkpoints(&state, &[])
-        ),
-        Ok(())
-    );
 }
 
 /// The record is read back as written, and a record with a missing, unknown, repeated or invalid

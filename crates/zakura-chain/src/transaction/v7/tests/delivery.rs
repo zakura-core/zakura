@@ -878,7 +878,8 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(32))]
 
     /// Every generated delivery-variant transaction round trips through this node's
-    /// encoding, and its digests do not depend on how it was built.
+    /// encoding, its digests do not depend on how it was built, and zcash_primitives
+    /// reads the same bytes with the same transaction ID and authorizing data digest.
     #[test]
     fn delivery_variant_round_trips(tx in Transaction::v7_ironwood_delivery_strategy()) {
         let _init_guard = zakura_test::init();
@@ -892,6 +893,12 @@ proptest! {
         prop_assert_eq!(decoded.hash(), tx.hash());
         prop_assert_eq!(decoded.auth_digest(), tx.auth_digest());
         prop_assert!(ironwood_entries(&bytes).iter().all(|(_, variant, _)| *variant == 2));
+
+        let common = common_read(&bytes).expect("zcash_primitives decodes the encoding");
+        prop_assert_eq!(*common.txid().as_ref(), tx.hash().0);
+        let common_auth = <[u8; 32]>::try_from(common.auth_commitment().as_bytes())
+            .expect("the commitment is 32 bytes");
+        prop_assert_eq!(common_auth, tx.auth_digest().expect("v7 has an auth digest").0);
     }
 }
 

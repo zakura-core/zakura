@@ -20,7 +20,7 @@ use orchard::{
 use secp256k1::{Message, PublicKey, SecretKey};
 use zcash_primitives::transaction::{
     builder::{BuildConfig, BuildResult, Builder, BundlePadding},
-    fees::zip317::FeeRule,
+    fees::{fixed, zip317::FeeRule},
     TxVersion,
 };
 use zcash_protocol::{memo::MemoBytes, value::Zatoshis};
@@ -419,6 +419,20 @@ fn build(
     signing_set: &TransparentSigningSet,
     ironwood_keys: &[SpendAuthorizingKey],
 ) -> Result<CommonBuilt> {
+    build_with(builder, signing_set, ironwood_keys, &FeeRule::standard())
+}
+
+/// Builds `builder`'s transaction with the fee that `fee_rule` requires.
+fn build_with<FR>(
+    builder: Builder<Network, ()>,
+    signing_set: &TransparentSigningSet,
+    ironwood_keys: &[SpendAuthorizingKey],
+    fee_rule: &FR,
+) -> Result<CommonBuilt>
+where
+    FR: zcash_primitives::transaction::fees::FeeRule,
+    FR::Error: std::fmt::Debug,
+{
     let result = builder
         .build(
             signing_set,
@@ -427,7 +441,7 @@ fn build(
             rand_10::rng(),
             &NoSaplingProver,
             &NoSaplingProver,
-            &FeeRule::standard(),
+            fee_rule,
         )
         .map_err(|error| eyre!("the transaction builds: {error:?}"))?;
     CommonBuilt::new(result)
@@ -718,9 +732,19 @@ pub(crate) enum Variant {
     Delivery(NonPaymentEntry),
 }
 
+/// The fee a transfer pays.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Fee {
+    /// The fee of Common's standard ZIP 317 rule, which pays more per action than this
+    /// node's.
+    Standard,
+    /// Exactly this many zatoshis.
+    Exact(u64),
+}
+
 /// Builds a v7 transaction for the block at `height`, with real proofs, that spends
 /// `sources`, makes `payments` in an Ironwood bundle of `variant` padded to at least
-/// `actions` actions, and pays the rest, less the ZIP 317 fee, to the test key.
+/// `actions` actions, and pays the rest, less `fee`, to the test key.
 ///
 /// Every note source must be in `tree`, the chain's tree at the tip the transaction
 /// is built on.
@@ -734,6 +758,7 @@ pub(crate) fn ironwood_transfer(
     variant: &Variant,
     actions: u8,
     tree: &IronwoodTree,
+    fee: Fee,
 ) -> Result<CommonBuilt> {
     let has_notes = sources
         .iter()
@@ -812,12 +837,17 @@ pub(crate) fn ironwood_transfer(
         Ok((builder, signing_set))
     };
 
-    let (probe, _) = assemble(1)?;
-    let fee = u64::from(
-        probe
-            .get_fee(&FeeRule::standard())
-            .map_err(|error| eyre!("{error:?}"))?,
-    );
+    let fee = match fee {
+        Fee::Standard => {
+            let (probe, _) = assemble(1)?;
+            u64::from(
+                probe
+                    .get_fee(&FeeRule::standard())
+                    .map_err(|error| eyre!("{error:?}"))?,
+            )
+        }
+        Fee::Exact(fee) => fee,
+    };
     let spent: u64 = sources.iter().map(Source::value).sum();
     let paid: u64 = payments.iter().map(|payment| payment.value).sum();
     let change = spent
@@ -832,7 +862,12 @@ pub(crate) fn ironwood_transfer(
             Source::Coin(_) => None,
         })
         .collect();
-    let mut built = build(builder, &signing_set, &spend_keys)?;
+    let mut built = build_with(
+        builder,
+        &signing_set,
+        &spend_keys,
+        &fixed::FeeRule::non_standard(zatoshis(fee)?),
+    )?;
     if let Variant::Delivery(filler) = variant {
         built.requested_delivery = Some(RequestedDelivery {
             payments: payments

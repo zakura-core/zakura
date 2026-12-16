@@ -2760,6 +2760,13 @@ async fn regtest_delivery_variant_is_mined_and_read_back_after_nu9() -> Result<(
     common::zip248::delivery::delivery_variant_is_mined_and_read_back_after_nu9_test().await
 }
 
+/// A `(4, 2)` transaction that does not pay for its delivery chunks is rejected by the
+/// mempool, and is mined once it pays for them.
+#[tokio::test(flavor = "multi_thread")]
+async fn regtest_delivery_transaction_pays_for_its_delivery_chunks() -> Result<()> {
+    common::zip248::delivery::delivery_transaction_pays_for_its_delivery_chunks_test().await
+}
+
 /// One block holds several `(4, 2)` transactions, a `(4, 0)` one and a transparent one.
 #[tokio::test(flavor = "multi_thread")]
 async fn regtest_block_mixes_delivery_base_and_transparent_transactions() -> Result<()> {

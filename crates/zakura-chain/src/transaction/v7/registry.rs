@@ -45,8 +45,8 @@ pub enum IronwoodVariant {
     /// Variant 0: the actions and flags.
     #[default]
     Base,
-    /// Variant 2: variant 0's effecting data followed by one opaque `delivery` field per
-    /// action, in action order.
+    /// Variant 2: variant 0's effecting data followed by one entry length, `deliveryLen`,
+    /// and one opaque `delivery` entry of that length per action, in action order.
     ///
     /// The number 2 is a prototype placeholder: variant 1 is provisionally ZIP 231's, and
     /// neither is assigned in ZIP 248 yet.
@@ -55,7 +55,7 @@ pub enum IronwoodVariant {
 
 impl IronwoodVariant {
     /// Returns the variant that encodes `bundle`: the delivery variant exactly when the
-    /// bundle carries delivery fields.
+    /// bundle carries delivery entries.
     pub(super) fn of(bundle: &orchard::ShieldedData) -> Self {
         if bundle.delivery().is_some() {
             Self::Delivery

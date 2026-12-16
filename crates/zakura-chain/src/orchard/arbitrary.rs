@@ -70,16 +70,24 @@ impl Arbitrary for AuthorizedAction {
     type Strategy = BoxedStrategy<Self>;
 }
 
-impl Arbitrary for Delivery {
-    type Parameters = ();
-
-    fn arbitrary_with(_args: Self::Parameters) -> Self::Strategy {
-        vec(any::<u8>(), 0..=MAX_DELIVERY_LEN)
-            .prop_map(|bytes| Delivery::new(bytes).expect("the length range ends at the maximum"))
-            .boxed()
+impl Delivery {
+    /// Generates delivery entries for `actions` actions, all of one length from 1 to
+    /// [`MAX_DELIVERY_LEN`] bytes. Half of the lengths are ones where the encoding or the
+    /// fee changes: both sides of the one-byte `compactSize` limit, of the first fee
+    /// chunk, and the ends of the range. A bundle has at least one action, so `actions` is
+    /// at least 1.
+    pub fn arbitrary_for_actions(actions: usize) -> BoxedStrategy<Self> {
+        prop_oneof![
+            prop::sample::select(vec![1, 252, 253, 271, 272, 273, 1088, MAX_DELIVERY_LEN]),
+            1..=MAX_DELIVERY_LEN,
+        ]
+        .prop_flat_map(move |len| vec(vec(any::<u8>(), len), actions))
+        .prop_map(|entries| {
+            Delivery::new(entries)
+                .expect("there is at least one entry, and they have one length in the range")
+        })
+        .boxed()
     }
-
-    type Strategy = BoxedStrategy<Self>;
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]

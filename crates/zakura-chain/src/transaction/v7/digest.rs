@@ -13,7 +13,7 @@ use blake2b_simd::State;
 
 use crate::{
     orchard,
-    serialization::ZcashSerialize,
+    serialization::{CompactSizeMessage, ZcashSerialize},
     transaction::serialize::header_field,
     transaction::zip244::{
         self, finalize_node_hash, hasher, BundleCommitmentFormat, HashWriter, Zip244Version,
@@ -45,8 +45,10 @@ const ORCHARD_EFFECTS_PERSONALIZATION: &[u8; 16] = b"ZTxIdOrchardH_v7";
 /// T.3.4 `ironwood_effects_digest`.
 const IRONWOOD_EFFECTS_PERSONALIZATION: &[u8; 16] = b"ZTxIdIronwd_Hash";
 /// `ironwood_delivery_digest`, the last input to T.3.4 for the delivery variant of the
-/// Ironwood bundle. It hashes the delivery fields as they are encoded.
+/// Ironwood bundle. It hashes the entry length and the hash of each entry.
 const IRONWOOD_DELIVERY_PERSONALIZATION: &[u8; 16] = b"ZTxIdIrnDlvrHash";
+/// The hash of one `delivery` entry, an input to `ironwood_delivery_digest`.
+const IRONWOOD_DELIVERY_ENTRY_PERSONALIZATION: &[u8; 16] = b"ZTxIdIrnDlvEHash";
 /// `pq_effects_digest`, the last input to T.3.0 `transparent_effects_digest`. It hashes
 /// the post-quantum (PQ) part of the transparent effecting data as it is encoded, from
 /// the PQ input count to the last PQ output. PQ inputs and outputs are not in ZIP 248
@@ -271,16 +273,24 @@ fn orchard_effects_digest(bundle: &orchard::ShieldedData, pool: Pool) -> [u8; 32
     finalize_node_hash(h)
 }
 
-/// `ironwood_delivery_digest`: each action's `delivery` field in its encoding, a
-/// `compactSize` length followed by the bytes, in action order, with no count.
-pub(super) fn ironwood_delivery_digest(delivery: &[orchard::Delivery]) -> [u8; 32] {
+/// `ironwood_delivery_digest`: the entry length `deliveryLen` as a `compactSize`, then
+/// the hash of each action's `delivery` entry, in action order, with no count.
+pub(super) fn ironwood_delivery_digest(delivery: &orchard::Delivery) -> [u8; 32] {
     let mut h = hasher(IRONWOOD_DELIVERY_PERSONALIZATION);
-    for entry in delivery {
-        entry.zcash_serialize(&mut HashWriter(&mut h)).expect(
-            "a delivery field's length is at most MAX_DELIVERY_LEN, which fits in a \
-             compactSize, and hashing cannot fail",
-        );
+    CompactSizeMessage::try_from(delivery.entry_len())
+        .expect("the entry length is at most MAX_DELIVERY_LEN, which fits in a compactSize")
+        .zcash_serialize(&mut HashWriter(&mut h))
+        .expect("hashing cannot fail");
+    for entry in delivery.entries() {
+        h.update(&ironwood_delivery_entry_hash(entry));
     }
+    finalize_node_hash(h)
+}
+
+/// The hash of one `delivery` entry, its bytes without a length.
+pub(super) fn ironwood_delivery_entry_hash(entry: &[u8]) -> [u8; 32] {
+    let mut h = hasher(IRONWOOD_DELIVERY_ENTRY_PERSONALIZATION);
+    h.update(entry);
     finalize_node_hash(h)
 }
 

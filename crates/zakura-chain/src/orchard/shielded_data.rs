@@ -40,7 +40,7 @@ pub(crate) fn expected_proof_size(num_actions: usize) -> usize {
 
 /// A bundle of [`Action`] descriptions and signature data.
 ///
-/// Deserializing one checks that it has a `delivery` field per action, as
+/// Deserializing one checks that it has a `delivery` entry per action, as
 /// [`ShieldedData::with_delivery`] does.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(try_from = "UncheckedShieldedData")]
@@ -63,24 +63,23 @@ pub struct ShieldedData {
     /// A signature on the transaction `sighash`.
     /// Denoted as `bindingSigOrchard` in the spec.
     pub binding_sig: Signature<Binding>,
-    /// The `delivery` field of each action, in action order, or `None` for a bundle
+    /// The `delivery` entry of each action, in action order, or `None` for a bundle
     /// without them. They are boxed so that bundles without them stay small.
     ///
-    /// Only the delivery variant of the v7 Ironwood bundle encodes these fields, and it
+    /// Only the delivery variant of the v7 Ironwood bundle encodes these entries, and it
     /// is the variant exactly when they are present. [`ShieldedData::with_delivery`] and
     /// deserialization are the only ways to add them, and both check there is one per
-    /// action. `actions` stays
-    /// public, so the transaction encoder and the txid, authorizing digest and signature
-    /// digest paths check the count again, and also refuse the fields on an Orchard bundle
-    /// or in a v5 or v6 transaction.
+    /// action. `actions` stays public, so the transaction encoder and the txid,
+    /// authorizing digest and signature digest paths check the count again, and also
+    /// refuse the entries on an Orchard bundle or in a v5 or v6 transaction.
     //
     // Omitting `None` is only safe in self-describing serde formats, which can tell an
     // absent field from the next one. No non-self-describing format serializes this type.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    delivery: Option<Box<AtLeastOne<Delivery>>>,
+    delivery: Option<Box<Delivery>>,
 }
 
-/// The serde form of [`ShieldedData`], before the delivery field count is checked.
+/// The serde form of [`ShieldedData`], before the delivery entry count is checked.
 #[derive(Deserialize)]
 struct UncheckedShieldedData {
     flags: Flags,
@@ -90,7 +89,7 @@ struct UncheckedShieldedData {
     actions: AtLeastOne<AuthorizedAction>,
     binding_sig: Signature<Binding>,
     #[serde(default)]
-    delivery: Option<Box<AtLeastOne<Delivery>>>,
+    delivery: Option<Box<Delivery>>,
 }
 
 impl TryFrom<UncheckedShieldedData> for ShieldedData {
@@ -125,14 +124,7 @@ impl TryFrom<UncheckedShieldedData> for ShieldedData {
 impl AttributedMemorySize for ShieldedData {
     fn attributed_memory_size_bytes(&self) -> u64 {
         let delivery = self.delivery.as_ref().map_or(0, |delivery| {
-            delivery
-                .iter()
-                .map(|entry| vec_capacity_bytes(&entry.0))
-                .fold(
-                    inline_size_bytes::<AtLeastOne<Delivery>>()
-                        .saturating_add(bounded_vec_capacity_bytes(delivery)),
-                    u64::saturating_add,
-                )
+            inline_size_bytes::<Delivery>().saturating_add(vec_capacity_bytes(&delivery.bytes))
         });
         bounded_vec_capacity_bytes(&self.actions)
             .saturating_add(vec_capacity_bytes(&self.proof.0))
@@ -177,19 +169,16 @@ impl ShieldedData {
         }
     }
 
-    /// Returns this bundle carrying `delivery`, one field per action in action order, or
+    /// Returns this bundle carrying `delivery`, one entry per action in action order, or
     /// an error if the counts differ.
     ///
-    /// Only an Ironwood bundle in a v7 transaction can carry delivery fields: see
+    /// Only an Ironwood bundle in a v7 transaction can carry delivery entries: see
     /// [`ShieldedData::delivery_matches_actions`].
-    pub fn with_delivery(
-        self,
-        delivery: AtLeastOne<Delivery>,
-    ) -> Result<Self, DeliveryCountMismatch> {
-        if delivery.len() != self.actions.len() {
+    pub fn with_delivery(self, delivery: Delivery) -> Result<Self, DeliveryCountMismatch> {
+        if delivery.entry_count() != self.actions.len() {
             return Err(DeliveryCountMismatch {
                 actions: self.actions.len(),
-                fields: delivery.len(),
+                entries: delivery.entry_count(),
             });
         }
         Ok(Self {
@@ -198,18 +187,17 @@ impl ShieldedData {
         })
     }
 
-    /// Returns the `delivery` field of each action, in action order, or `None` for a
-    /// bundle without them.
-    pub fn delivery(&self) -> Option<&[Delivery]> {
-        self.delivery.as_deref().map(|delivery| delivery.as_slice())
+    /// Returns the `delivery` entries of the actions, or `None` for a bundle without them.
+    pub fn delivery(&self) -> Option<&Delivery> {
+        self.delivery.as_deref()
     }
 
-    /// Returns `true` unless the bundle has delivery fields and a different number of
+    /// Returns `true` unless the bundle has delivery entries and a different number of
     /// actions, which can only happen if `actions` changed after
     /// [`ShieldedData::with_delivery`].
     pub fn delivery_matches_actions(&self) -> bool {
         self.delivery()
-            .is_none_or(|delivery| delivery.len() == self.actions.len())
+            .is_none_or(|delivery| delivery.entry_count() == self.actions.len())
     }
 
     /// Iterate over the [`Action`]s for the [`AuthorizedAction`]s in this
@@ -289,110 +277,187 @@ impl AuthorizedAction {
     }
 }
 
-/// The most bytes that the `delivery` field of one Ironwood action may hold.
+/// The most bytes that each `delivery` entry of an Ironwood bundle may hold.
 pub const MAX_DELIVERY_LEN: usize = 2048;
 
-/// The `delivery` field of one Ironwood action: opaque bytes for the action's
-/// recipient, such as a key encapsulation ciphertext. Consensus never interprets them.
+/// The `delivery` entries of an Ironwood bundle: one opaque entry per action, in action
+/// order, for the action's recipient, such as a key encapsulation ciphertext. Consensus
+/// never interprets them.
 ///
-/// It holds at most [`MAX_DELIVERY_LEN`] bytes, and is encoded as a `compactSize` length
-/// followed by the bytes.
-#[derive(Clone, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
-#[serde(try_from = "Vec<u8>", into = "Vec<u8>")]
-pub struct Delivery(Vec<u8>);
+/// Every entry has the same length, `deliveryLen`, of 1 to [`MAX_DELIVERY_LEN`] bytes.
+/// They are encoded as one canonical `compactSize` `deliveryLen` followed by the entries,
+/// which have no length of their own. [`Delivery::new`] is the only way to build one, so
+/// an empty entry or entries of different lengths cannot be represented.
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(try_from = "Vec<Vec<u8>>", into = "Vec<Vec<u8>>")]
+pub struct Delivery {
+    /// The length of every entry, `deliveryLen`.
+    entry_len: usize,
+    /// The entries, concatenated in action order: a positive multiple of `entry_len`
+    /// bytes.
+    bytes: Vec<u8>,
+}
 
-/// How many leading bytes of a delivery field its `Debug` output shows.
+/// How many leading bytes of the first entry the `Debug` output of [`Delivery`] shows.
 const DELIVERY_DEBUG_PREFIX: usize = 8;
 
 impl fmt::Debug for Delivery {
-    /// Shows the length and the first few bytes, so logs stay short however long the
-    /// field is.
+    /// Shows the entry length, the entry count and the first few bytes, so logs stay
+    /// short however long the entries are.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let prefix = &self.0[..self.0.len().min(DELIVERY_DEBUG_PREFIX)];
+        let prefix = &self.bytes[..self.bytes.len().min(DELIVERY_DEBUG_PREFIX)];
         f.debug_struct("Delivery")
-            .field("len", &self.0.len())
+            .field("entry_len", &self.entry_len)
+            .field("entries", &self.entry_count())
             .field("prefix", &hex::encode(prefix))
             .finish()
     }
 }
 
-/// Delivery fields whose count differs from the bundle's action count.
+/// Delivery entries whose count differs from the bundle's action count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("an Ironwood bundle with {actions} actions needs {actions} delivery fields, not {fields}")]
+#[error(
+    "an Ironwood bundle with {actions} actions needs {actions} delivery entries, not {entries}"
+)]
 pub struct DeliveryCountMismatch {
     /// The number of actions in the bundle.
     pub actions: usize,
-    /// The number of delivery fields offered for it.
-    pub fields: usize,
+    /// The number of delivery entries offered for it.
+    pub entries: usize,
 }
 
-/// A `delivery` field longer than [`MAX_DELIVERY_LEN`] bytes.
+/// Entries that [`Delivery::new`] refuses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("an Ironwood delivery field holds at most {MAX_DELIVERY_LEN} bytes")]
-pub struct DeliveryTooLong;
+pub enum DeliveryError {
+    /// There are no entries, so there is no entry length.
+    #[error("an Ironwood bundle has at least one delivery entry")]
+    NoEntries,
+    /// The entries are empty: the entry length must be at least 1.
+    #[error("Ironwood delivery entries hold at least one byte")]
+    Empty,
+    /// The entries are longer than [`MAX_DELIVERY_LEN`] bytes.
+    #[error("Ironwood delivery entries hold at most {MAX_DELIVERY_LEN} bytes, not {len}")]
+    TooLong {
+        /// The length of the first entry.
+        len: usize,
+    },
+    /// An entry's length differs from the first entry's.
+    #[error("every Ironwood delivery entry has {expected} bytes, but entry {index} has {len}")]
+    UnequalLengths {
+        /// The length of the first entry.
+        expected: usize,
+        /// The position of the first entry with another length.
+        index: usize,
+        /// Its length.
+        len: usize,
+    },
+}
 
 impl Delivery {
-    /// Returns the field holding `bytes`, or an error if there are more than
-    /// [`MAX_DELIVERY_LEN`] of them.
-    pub fn new(bytes: Vec<u8>) -> Result<Self, DeliveryTooLong> {
-        if bytes.len() > MAX_DELIVERY_LEN {
-            return Err(DeliveryTooLong);
+    /// Returns the delivery entries `entries`, in action order, or an error if there are
+    /// none, if they are empty or longer than [`MAX_DELIVERY_LEN`] bytes, or if their
+    /// lengths differ.
+    pub fn new<E: AsRef<[u8]>>(
+        entries: impl IntoIterator<Item = E>,
+    ) -> Result<Self, DeliveryError> {
+        let mut entries = entries.into_iter();
+        let first = entries.next().ok_or(DeliveryError::NoEntries)?;
+        let entry_len = Self::check_entry_len(first.as_ref().len())?;
+        // The entries' own allocations bound the hint, which is exact for collections.
+        let mut bytes =
+            Vec::with_capacity(entry_len.saturating_mul(entries.size_hint().0.saturating_add(1)));
+        bytes.extend_from_slice(first.as_ref());
+        for (index, entry) in entries.enumerate() {
+            let entry = entry.as_ref();
+            if entry.len() != entry_len {
+                return Err(DeliveryError::UnequalLengths {
+                    expected: entry_len,
+                    index: index + 1,
+                    len: entry.len(),
+                });
+            }
+            bytes.extend_from_slice(entry);
         }
-        Ok(Self(bytes))
+        Ok(Self { entry_len, bytes })
     }
 
-    /// Returns the bytes of the field.
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.0
+    /// Returns `len` if it is a valid entry length, from 1 to [`MAX_DELIVERY_LEN`].
+    fn check_entry_len(len: usize) -> Result<usize, DeliveryError> {
+        match len {
+            0 => Err(DeliveryError::Empty),
+            len if len > MAX_DELIVERY_LEN => Err(DeliveryError::TooLong { len }),
+            len => Ok(len),
+        }
+    }
+
+    /// Returns the length of every entry, `deliveryLen`.
+    pub fn entry_len(&self) -> usize {
+        self.entry_len
+    }
+
+    /// Returns the number of entries.
+    pub fn entry_count(&self) -> usize {
+        self.bytes.len() / self.entry_len
+    }
+
+    /// Returns the entries, in action order.
+    pub fn entries(&self) -> std::slice::ChunksExact<'_, u8> {
+        self.bytes.chunks_exact(self.entry_len)
+    }
+
+    /// Reads delivery entries for `actions` actions: a canonical `compactSize`
+    /// `deliveryLen`, which is rejected unless it is from 1 to [`MAX_DELIVERY_LEN`] before
+    /// any entry is read or allocated, then `actions` entries of that length.
+    pub(crate) fn read_for_actions<R: io::Read>(
+        reader: &mut ZcashReader<R>,
+        actions: usize,
+    ) -> Result<Self, SerializationError> {
+        let len = usize::from(reader.read_value::<CompactSizeMessage>()?);
+        let entry_len = Self::check_entry_len(len).map_err(|error| {
+            SerializationError::Parse(match error {
+                DeliveryError::Empty => "an Ironwood bundle's delivery entry length is zero",
+                _ => "an Ironwood bundle's delivery entry length is above MAX_DELIVERY_LEN",
+            })
+        })?;
+        if actions == 0 {
+            return Err(SerializationError::Parse(
+                "an Ironwood bundle has at least one action",
+            ));
+        }
+        // The action count is bounded by the bytes its actions took, so this cannot
+        // overflow; `read_bytes` checks the product against the bytes that remain before
+        // allocating it.
+        let total = actions
+            .checked_mul(entry_len)
+            .ok_or(SerializationError::Parse(
+                "the Ironwood delivery entries are longer than the input",
+            ))?;
+        Ok(Self {
+            entry_len,
+            bytes: reader.read_bytes(total)?,
+        })
     }
 }
 
-impl TryFrom<Vec<u8>> for Delivery {
-    type Error = DeliveryTooLong;
+impl TryFrom<Vec<Vec<u8>>> for Delivery {
+    type Error = DeliveryError;
 
-    fn try_from(bytes: Vec<u8>) -> Result<Self, Self::Error> {
-        Self::new(bytes)
+    fn try_from(entries: Vec<Vec<u8>>) -> Result<Self, Self::Error> {
+        Self::new(entries)
     }
 }
 
-impl From<Delivery> for Vec<u8> {
+impl From<Delivery> for Vec<Vec<u8>> {
     fn from(delivery: Delivery) -> Self {
-        delivery.0
+        delivery.entries().map(<[u8]>::to_vec).collect()
     }
 }
 
 impl ZcashSerialize for Delivery {
+    /// Writes `deliveryLen` as a `compactSize`, then the entries in action order.
     fn zcash_serialize<W: io::Write + ?Sized>(&self, writer: &mut W) -> Result<(), io::Error> {
-        CompactSizeMessage::try_from(self.0.len())?.zcash_serialize(&mut *writer)?;
-        writer.write_all(&self.0)
-    }
-}
-
-impl ZcashDeserialize for Delivery {
-    /// Reads a canonical `compactSize` length, rejects one above [`MAX_DELIVERY_LEN`]
-    /// before reading or allocating anything for the bytes, then reads the bytes.
-    fn zcash_deserialize_from<R: io::Read>(
-        reader: &mut ZcashReader<R>,
-    ) -> Result<Self, SerializationError> {
-        let len = usize::from(reader.read_value::<CompactSizeMessage>()?);
-        if len > MAX_DELIVERY_LEN {
-            return Err(SerializationError::Parse(
-                "an Ironwood delivery field is longer than MAX_DELIVERY_LEN",
-            ));
-        }
-        Ok(Self(reader.read_bytes(len)?))
-    }
-}
-
-/// An encoded `delivery` field is at least its one-byte length, and a bundle has one per
-/// action, so it shares the action limit.
-impl TrustedPreallocate for Delivery {
-    fn min_serialized_size() -> u64 {
-        1
-    }
-
-    fn max_allocation() -> u64 {
-        Action::max_allocation()
+        CompactSizeMessage::try_from(self.entry_len)?.zcash_serialize(&mut *writer)?;
+        writer.write_all(&self.bytes)
     }
 }
 

@@ -1745,8 +1745,8 @@ pub struct OrchardAction {
     )]
     #[getset(get_copy = "pub")]
     out_ciphertext: [u8; 80],
-    /// The delivery field of this action, present only in the delivery variant of the
-    /// v7 Ironwood bundle. It may be empty.
+    /// The delivery entry of this action, present only in the delivery variant of the
+    /// v7 Ironwood bundle. Every entry of a bundle has the same length, at least 1 byte.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -1779,7 +1779,7 @@ impl Orchard {
     ) -> Self {
         Self {
             actions: shielded_data.map_or_else(Vec::new, |data| {
-                let mut delivery = data.delivery().map(<[_]>::iter);
+                let mut delivery = data.delivery().map(orchard::Delivery::entries);
                 data.actions
                     .iter()
                     .map(|authorized_action| {
@@ -1787,9 +1787,9 @@ impl Orchard {
                             &authorized_action.action,
                             authorized_action.spend_auth_sig.into(),
                         );
-                        // A decoded bundle has one delivery field per action, or none.
+                        // A decoded bundle has one delivery entry per action, or none.
                         match delivery.as_mut().and_then(Iterator::next) {
-                            Some(field) => action.with_delivery(field.as_bytes().to_vec()),
+                            Some(entry) => action.with_delivery(entry.to_vec()),
                             None => action,
                         }
                     })

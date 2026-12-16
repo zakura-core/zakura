@@ -470,8 +470,8 @@ fn rejects_coinbase_sapling_spends_early() {
     )));
 }
 
-/// The first Ironwood delivery variant vector, with every delivery field empty, and its
-/// number of Ironwood actions.
+/// The first Ironwood delivery variant vector, with its delivery data replaced by
+/// one-byte entries, and its number of Ironwood actions.
 fn delivery_vector() -> (Envelope, usize) {
     let mut envelope = Envelope::parse(&hex::decode(DELIVERY_VECTORS[0].tx).expect("hex"));
     let ironwood = decode(&envelope.encode())
@@ -479,80 +479,86 @@ fn delivery_vector() -> (Envelope, usize) {
         .ironwood_shielded_data()
         .expect("the vector has an Ironwood bundle")
         .clone();
-    let fields_len: usize = ironwood
+    let delivery_len = ironwood
         .delivery()
-        .expect("the vector has delivery fields")
-        .iter()
-        .map(ZcashSerialize::zcash_serialized_size)
-        .sum();
+        .expect("the vector has delivery entries")
+        .zcash_serialized_size();
     let actions = ironwood.actions.len();
     let effect = envelope.effect_mut(4);
-    effect.truncate(effect.len() - fields_len);
-    effect.extend(vec![0; actions]);
+    effect.truncate(effect.len() - delivery_len);
+    effect.extend(one_byte_entries(actions));
     (envelope, actions)
 }
 
-/// The delivery vector with its delivery fields replaced by `fields`.
-fn with_delivery_fields(base: &Envelope, actions: usize, fields: &[u8]) -> Vec<u8> {
+/// The delivery data of `actions` one-byte entries.
+fn one_byte_entries(actions: usize) -> Vec<u8> {
+    [vec![1], vec![0; actions]].concat()
+}
+
+/// The delivery vector with its delivery data replaced by `delivery`.
+fn with_delivery(base: &Envelope, actions: usize, delivery: &[u8]) -> Vec<u8> {
     let mut envelope = base.clone();
     let effect = envelope.effect_mut(4);
-    effect.truncate(effect.len() - actions);
-    effect.extend_from_slice(fields);
+    effect.truncate(effect.len() - one_byte_entries(actions).len());
+    effect.extend_from_slice(delivery);
     envelope.encode()
 }
 
+/// The delivery data of `actions` entries of `len` bytes, each byte 7.
+fn entries_of(len: u64, actions: usize) -> Vec<u8> {
+    let bytes = usize::try_from(len).expect("test lengths fit in a usize") * actions;
+    [compact_size(len), vec![7; bytes]].concat()
+}
+
 #[test]
-fn rejects_malformed_delivery_fields() {
+fn rejects_malformed_delivery_entries() {
     let _init_guard = zakura_test::init();
 
     let (base, actions) = delivery_vector();
     assert!(actions >= 2, "the vector has several Ironwood actions");
-    assert_accepted(&base.encode(), "empty delivery fields");
-    let rest = vec![0; actions - 1];
-    let fields = |first: &[u8]| [first, &rest].concat();
-    assert_accepted(
-        &with_delivery_fields(
-            &base,
-            actions,
-            &fields(&[[0xfc].as_slice(), &[7; 0xfc]].concat()),
-        ),
-        "the longest one-byte length",
-    );
-    assert_accepted(
-        &with_delivery_fields(
-            &base,
-            actions,
-            &fields(&[compact_size(2048), vec![7; 2048]].concat()),
-        ),
-        "a 2048-byte field",
-    );
-
-    for (first, case) in [
-        ([compact_size(2049), vec![7; 2049]].concat(), "2049 bytes"),
-        (compact_size(0xffff), "a length beyond the input"),
-        (
-            vec![0xfd, 0x05, 0x00, 1, 2, 3, 4, 5],
-            "a non-canonical length",
-        ),
+    assert_accepted(&base.encode(), "one-byte entries");
+    for (len, case) in [
+        (0xfc, "the longest one-byte length"),
+        (0xfd, "the shortest three-byte length"),
+        (2048, "2048-byte entries"),
     ] {
-        assert_rejected(&with_delivery_fields(&base, actions, &fields(&first)), case);
+        assert_accepted(
+            &with_delivery(&base, actions, &entries_of(len, actions)),
+            case,
+        );
     }
-    assert_rejected(
-        &with_delivery_fields(&base, actions, &[rest.as_slice(), &[0x20, 0, 0]].concat()),
-        "a truncated last field",
-    );
-    assert_rejected(
-        &with_delivery_fields(&base, actions, &rest),
-        "a missing field",
-    );
-    assert_rejected(
-        &with_delivery_fields(&base, actions, &vec![0; actions + 1]),
-        "an extra field",
-    );
-    assert_rejected(
-        &with_delivery_fields(&base, actions, &[]),
-        "no delivery fields",
-    );
+
+    let entries = one_byte_entries(actions);
+    let mut cases = vec![
+        ([vec![0], vec![0; actions]].concat(), "a zero length"),
+        (vec![0], "a zero length without entries"),
+        (entries_of(2049, actions), "2049-byte entries"),
+        (compact_size(0xffff), "a length beyond the input"),
+        (entries[..entries.len() - 1].to_vec(), "one entry missing"),
+        ([entries.as_slice(), &[0]].concat(), "an extra entry"),
+        (vec![1], "no entries"),
+        (Vec::new(), "no entry length"),
+    ];
+    // The length 1 in each wider `compactSize` form.
+    for prefix in [
+        vec![0xfd, 1, 0],
+        vec![0xfe, 1, 0, 0, 0],
+        vec![0xff, 1, 0, 0, 0, 0, 0, 0, 0],
+    ] {
+        cases.push((
+            [prefix, vec![0; actions]].concat(),
+            "a non-canonical length",
+        ));
+    }
+    // Two-byte entries whose last entry has one byte.
+    let two_byte = entries_of(2, actions);
+    cases.push((
+        two_byte[..two_byte.len() - 1].to_vec(),
+        "a truncated last entry",
+    ));
+    for (delivery, case) in cases {
+        assert_rejected(&with_delivery(&base, actions, &delivery), case);
+    }
 }
 
 #[test]

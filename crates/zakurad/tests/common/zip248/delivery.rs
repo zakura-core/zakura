@@ -3,7 +3,8 @@
 //!
 //! The transactions come from the `zcash_primitives` builder with a delivery scheme that
 //! gives each payment a chosen entry, so every test that mines one shows that Zakura
-//! accepts, stores and serves the delivery fields Common built, byte for byte.
+//! accepts, stores and serves the delivery entries Common built, byte for byte. Every
+//! entry of a bundle has the same length.
 //!
 //! [ZIP 248]: https://zips.z.cash/zip-0248
 
@@ -30,10 +31,10 @@ const SETTLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// The value of each Ironwood payment the tests make, in zatoshis.
 const PAYMENT: u64 = 100_000;
 
-/// The entry lengths that ZIP 248's delivery fields must carry unchanged: empty, one
-/// byte, the largest and smallest lengths on each side of the one-byte `compactSize`
-/// boundary, a middle length, and the largest field.
-const ENTRY_LENGTHS: [usize; 6] = [0, 1, 252, 253, 1088, 2048];
+/// The entry lengths that the delivery variant must carry unchanged: the shortest, the
+/// lengths on each side of the one-byte `compactSize` boundary and of the first fee
+/// chunk, an ML-KEM ciphertext, and the longest.
+const ENTRY_LENGTHS: [usize; 8] = [1, 252, 253, 271, 272, 273, 1088, 2048];
 
 /// A Regtest network with NU8 from height 1 and NU9 at `nu9`.
 fn nu9_regtest(nu9: u32) -> Network {
@@ -43,6 +44,12 @@ fn nu9_regtest(nu9: u32) -> Network {
 /// An entry of `len` bytes, each `fill`, so that entries of the same length differ.
 fn entry(len: usize, fill: u8) -> Vec<u8> {
     vec![fill; len]
+}
+
+/// The delivery variant whose entries are all `len` bytes long: the payments' entries,
+/// which must have that length, and random filler for every other action.
+fn delivery_of(len: usize) -> Variant {
+    Variant::Delivery(NonPaymentEntry::Random { len })
 }
 
 /// A payment of [`PAYMENT`] to `to`, whose action carries `entry`.
@@ -185,9 +192,9 @@ impl DeliveryChain {
     }
 }
 
-/// Checks that `node` serves `built` with the bytes Common built, and the delivery fields
+/// Checks that `node` serves `built` with the bytes Common built, and the delivery entries
 /// Common built in action order in the verbose output, which are the entries the builder
-/// was asked for. Actions of variant 0 have no delivery key.
+/// was asked for, all of one length. Actions of variant 0 have no delivery key.
 async fn assert_reads_back(node: &Node, built: &CommonBuilt) -> Result<()> {
     let hash = built.tx.hash();
     let raw = node
@@ -209,11 +216,15 @@ async fn assert_reads_back(node: &Node, built: &CommonBuilt) -> Result<()> {
             assert_eq!(variant, 2, "{hash} has the delivery variant");
             assert_fields_follow_request(&fields, requested);
             assert_eq!(actions.len(), fields.len());
+            assert!(
+                fields.iter().all(|field| field.len() == fields[0].len()),
+                "the entries of {hash} have one length",
+            );
             for (index, (action, field)) in actions.iter().zip(&fields).enumerate() {
                 assert_eq!(
                     action["delivery"].as_str(),
                     Some(hex::encode(field).as_str()),
-                    "action {index} of {hash} carries the field Common built",
+                    "action {index} of {hash} carries the entry Common built",
                 );
             }
         }
@@ -223,12 +234,12 @@ async fn assert_reads_back(node: &Node, built: &CommonBuilt) -> Result<()> {
                 actions
                     .iter()
                     .all(|action| action.get("delivery").is_none()),
-                "the actions of {hash} have no delivery fields",
+                "the actions of {hash} have no delivery entries",
             );
         }
         (fields, requested) => {
             return Err(eyre!(
-                "{hash} was built with delivery fields {} but asked for {}",
+                "{hash} was built with delivery entries {} but asked for {}",
                 fields.is_some(),
                 requested.is_some(),
             ))
@@ -292,14 +303,14 @@ async fn mempool(node: &Node) -> Result<Vec<String>> {
         .collect())
 }
 
-/// Returns `tx` with the delivery fields of `with` on its Ironwood bundle, keeping
-/// everything else, including the signatures that the fields invalidate.
+/// Returns `tx` with the delivery entries of `with` on its Ironwood bundle, keeping
+/// everything else, including the signatures that the entries invalidate.
 fn with_delivery_of(tx: &Transaction, with: &Transaction) -> Result<Transaction> {
-    let fields = with
+    let entries = with
         .ironwood_shielded_data()
         .and_then(|bundle| bundle.delivery())
-        .ok_or_else(|| eyre!("the donor has delivery fields"))?
-        .to_vec();
+        .ok_or_else(|| eyre!("the donor has delivery entries"))?
+        .clone();
     let mut tx = tx.clone();
     let Transaction::V7 {
         ironwood_shielded_data: Some(bundle),
@@ -311,13 +322,39 @@ fn with_delivery_of(tx: &Transaction, with: &Transaction) -> Result<Transaction>
     **bundle = bundle
         .as_ref()
         .clone()
-        .with_delivery(
-            fields
-                .try_into()
-                .map_err(|_| eyre!("the donor has a field"))?,
-        )
+        .with_delivery(entries)
         .map_err(|error| eyre!("{error}"))?;
     Ok(tx)
+}
+
+/// Returns the encoding of `tx`, a transaction of the delivery variant, with its entry
+/// length set to zero and everything else unchanged, so the entries that follow are bytes
+/// the decoder never reaches.
+///
+/// The entry length must fit in one byte, and the length and entries together must not
+/// occur elsewhere in the encoding, which entries of 32 random bytes make sure of.
+fn with_zero_entry_length(tx: &Transaction) -> Result<Vec<u8>> {
+    let delivery = tx
+        .ironwood_shielded_data()
+        .and_then(|bundle| bundle.delivery())
+        .ok_or_else(|| eyre!("the transaction has delivery entries"))?;
+    let encoded_delivery = delivery.zcash_serialize_to_vec()?;
+    let mut bytes = tx.zcash_serialize_to_vec()?;
+    let mut found = bytes
+        .windows(encoded_delivery.len())
+        .enumerate()
+        .filter(|(_, window)| *window == encoded_delivery.as_slice())
+        .map(|(position, _)| position);
+    let position = found
+        .next()
+        .ok_or_else(|| eyre!("the encoding holds the delivery entries"))?;
+    if found.next().is_some() || encoded_delivery[0] != u8::try_from(delivery.entry_len())? {
+        return Err(eyre!(
+            "the entries are unique and their length takes one byte"
+        ));
+    }
+    bytes[position] = 0;
+    Ok(bytes)
 }
 
 /// Returns `block` with `tx` appended and its header roots recomputed for the changed
@@ -420,13 +457,13 @@ pub(crate) async fn delivery_variant_is_rejected_before_nu9_test() -> Result<()>
             &early_net,
             &[Source::Coin(&coin)],
             &[pay(&recipient, entry(32, 0xe1))],
-            &Variant::Delivery(NonPaymentEntry::Random { len: 32 }),
+            &delivery_of(32),
             2,
         )?;
         let message = chain.node.send_rejected(&early.tx).await?;
         assert!(message.contains("branch"), "{message}");
 
-        // The same fields on a transaction that commits to the NU8 branch ID.
+        // The same entries on a transaction that commits to the NU8 branch ID.
         let base = chain.transfer(
             &[Source::Coin(&coin)],
             &[pay(&recipient, Vec::new())],
@@ -469,57 +506,64 @@ pub(crate) async fn delivery_variant_is_rejected_before_nu9_test() -> Result<()>
     .await?
 }
 
-/// After NU9 a `(4, 2)` transaction is accepted, mined and served back with every
-/// delivery field unchanged: entries of each length in [`ENTRY_LENGTHS`] with random
-/// filler, and a bundle whose fields are all empty.
+/// After NU9 `(4, 2)` transactions are accepted, mined and served back with every
+/// delivery entry unchanged: one transaction for each length in [`ENTRY_LENGTHS`], each
+/// with two payments' entries and random filler of that length. A transaction whose
+/// entry length is zero has no valid encoding and is rejected.
 pub(crate) async fn delivery_variant_is_mined_and_read_back_after_nu9_test() -> Result<()> {
     let _init_guard = zakura_test::init();
     tokio::time::timeout(TEST_TIMEOUT, async {
-        let mut chain = DeliveryChain::start(2, 2).await?;
-        let recipients: Vec<_> = (1..=6).map(IronwoodKey::new).collect();
+        let coins = u32::try_from(ENTRY_LENGTHS.len())? + 1;
+        let mut chain = DeliveryChain::start(2, coins).await?;
 
-        let coin = chain.coin().await?;
-        let payments: Vec<_> = recipients
-            .iter()
-            .zip(ENTRY_LENGTHS)
-            .zip(1u8..)
-            .map(|((to, len), fill)| pay(to, entry(len, fill)))
-            .collect();
-        let every_length = chain.transfer(
-            &[Source::Coin(&coin)],
-            &payments,
-            &Variant::Delivery(NonPaymentEntry::Random { len: 64 }),
-            8,
-        )?;
-
-        let coin = chain.coin().await?;
-        let all_empty = chain.transfer(
-            &[Source::Coin(&coin)],
-            &[
-                pay(&recipients[0], Vec::new()),
-                pay(&recipients[1], Vec::new()),
-            ],
-            &Variant::Delivery(NonPaymentEntry::Empty),
-            3,
-        )?;
-        assert!(all_empty
-            .delivery_fields()
-            .is_some_and(|fields| fields.iter().all(Vec::is_empty)));
-
-        chain.mine(&[&every_length.tx]).await?;
-        chain.mine(&[&all_empty.tx]).await?;
-        for built in [&every_length, &all_empty] {
-            chain.assert_reads_back(built).await?;
+        let mut built = Vec::new();
+        for (len, fill) in ENTRY_LENGTHS.into_iter().zip(1u8..) {
+            let coin = chain.coin().await?;
+            built.push(chain.transfer(
+                &[Source::Coin(&coin)],
+                &[
+                    pay(&IronwoodKey::new(fill), entry(len, fill)),
+                    pay(&IronwoodKey::new(fill), entry(len, fill.wrapping_add(100))),
+                ],
+                &delivery_of(len),
+                3,
+            )?);
         }
-        let fields = every_length
-            .delivery_fields()
-            .ok_or_else(|| eyre!("the transaction has delivery fields"))?;
-        for len in ENTRY_LENGTHS {
+
+        // The zero length: the same transaction with its entry length set to zero.
+        let coin = chain.coin().await?;
+        let one_length = chain.transfer(
+            &[Source::Coin(&coin)],
+            &[pay(&IronwoodKey::new(9), entry(32, 9))],
+            &delivery_of(32),
+            2,
+        )?;
+        let message = chain
+            .node
+            .send_rejected_bytes(&with_zero_entry_length(&one_length.tx)?)
+            .await?;
+        assert!(
+            message.contains("delivery entry length is zero"),
+            "{message}"
+        );
+        assert!(mempool(&chain.node).await?.is_empty());
+
+        let txs: Vec<&Transaction> = built.iter().map(|built| &built.tx).collect();
+        chain.mine(&txs).await?;
+        for (built, len) in built.iter().zip(ENTRY_LENGTHS) {
+            chain.assert_reads_back(built).await?;
+            let fields = built
+                .delivery_fields()
+                .ok_or_else(|| eyre!("the transaction has delivery entries"))?;
             assert!(
-                fields.iter().any(|field| field.len() == len),
-                "an entry of {len} bytes was mined"
+                fields.iter().all(|field| field.len() == len),
+                "every entry of the transaction has {len} bytes"
             );
         }
+
+        // The valid transaction it was made from is still accepted and mined.
+        chain.mine(&[&one_length.tx]).await?;
+        chain.assert_reads_back(&one_length).await?;
 
         chain.node.stop()?;
         Ok(())
@@ -527,8 +571,8 @@ pub(crate) async fn delivery_variant_is_mined_and_read_back_after_nu9_test() -> 
     .await?
 }
 
-/// One block holds three `(4, 2)` transactions, each with several actions and entries of
-/// mixed lengths, a `(4, 0)` transaction, and a transparent one.
+/// One block holds three `(4, 2)` transactions, each with several actions and its own
+/// entry length, a `(4, 0)` transaction, and a transparent one.
 pub(crate) async fn block_mixes_delivery_base_and_transparent_transactions_test() -> Result<()> {
     let _init_guard = zakura_test::init();
     tokio::time::timeout(TEST_TIMEOUT, async {
@@ -536,21 +580,15 @@ pub(crate) async fn block_mixes_delivery_base_and_transparent_transactions_test(
         let to = |seed| IronwoodKey::new(seed);
 
         let mut built = Vec::new();
-        for (lengths, actions) in [
-            (vec![0, 2048, 17], 4),
-            (vec![253, 252, 1], 3),
-            (vec![1088, 0, 2048, 5], 6),
-        ] {
+        for (len, payments, actions) in [(2048, 3, 4), (253, 3, 3), (1088, 4, 6)] {
             let coin = chain.coin().await?;
-            let payments: Vec<_> = lengths
-                .into_iter()
-                .zip(1u8..)
-                .map(|(len, fill)| pay(&to(fill), entry(len, fill)))
+            let payments: Vec<_> = (1u8..=payments)
+                .map(|fill| pay(&to(fill), entry(len, fill)))
                 .collect();
             built.push(chain.transfer(
                 &[Source::Coin(&coin)],
                 &payments,
-                &Variant::Delivery(NonPaymentEntry::Random { len: 2048 }),
+                &delivery_of(len),
                 actions,
             )?);
         }
@@ -584,7 +622,7 @@ pub(crate) async fn block_mixes_delivery_base_and_transparent_transactions_test(
         let delivery_bytes: Vec<usize> = built
             .iter()
             .filter_map(CommonBuilt::delivery_fields)
-            .map(|fields| fields.iter().map(Vec::len).sum())
+            .map(|entries| entries.iter().map(Vec::len).sum())
             .collect();
         let sizes: Vec<usize> = txs
             .iter()
@@ -594,7 +632,7 @@ pub(crate) async fn block_mixes_delivery_base_and_transparent_transactions_test(
             ?delivery_bytes,
             ?sizes,
             block_size = block.zcash_serialize_to_vec()?.len(),
-            "the delivery fields and sizes of the mixed block",
+            "the delivery entries and sizes of the mixed block",
         );
 
         chain.node.stop()?;
@@ -622,10 +660,10 @@ pub(crate) async fn delivery_notes_are_spent_later_test() -> Result<()> {
                 },
                 Payment {
                     value: 3 * PAYMENT,
-                    ..pay(&owner, entry(0, 0))
+                    ..pay(&owner, entry(40, 2))
                 },
             ],
-            &Variant::Delivery(NonPaymentEntry::Random { len: 40 }),
+            &delivery_of(40),
             2,
         )?;
         chain.mine(&[&shield.tx]).await?;
@@ -635,7 +673,7 @@ pub(crate) async fn delivery_notes_are_spent_later_test() -> Result<()> {
         let into_delivery = chain.transfer(
             &[Source::Note(&notes[0])],
             &[pay(&next_owner, entry(2048, 0xd2))],
-            &Variant::Delivery(NonPaymentEntry::Random { len: 2048 }),
+            &delivery_of(2048),
             2,
         )?;
         let into_base = chain.transfer(
@@ -694,7 +732,7 @@ pub(crate) async fn base_ironwood_still_works_after_nu9_test() -> Result<()> {
 }
 
 /// After `(4, 2)` and `(4, 0)` transactions are mined, a restarted node has the same
-/// best chain and serves every transaction, its delivery fields included, unchanged.
+/// best chain and serves every transaction, its delivery entries included, unchanged.
 ///
 /// The blocks are recent, so the node restores them from its backup of the blocks it has
 /// not finalized yet; [`delivery_fields_survive_a_restart_from_the_finalized_state_test`]
@@ -707,11 +745,8 @@ pub(crate) async fn delivery_fields_survive_a_restart_test() -> Result<()> {
 
         let mut built = Vec::new();
         for (variant, lengths) in [
-            (
-                Variant::Delivery(NonPaymentEntry::Random { len: 2048 }),
-                vec![2048, 0],
-            ),
-            (Variant::Delivery(NonPaymentEntry::Empty), vec![0, 0]),
+            (delivery_of(2048), vec![2048, 2048]),
+            (delivery_of(1), vec![1, 1]),
             (Variant::Base, vec![0]),
         ] {
             let coin = chain.coin().await?;
@@ -733,7 +768,7 @@ pub(crate) async fn delivery_fields_survive_a_restart_test() -> Result<()> {
         let spend = chain.transfer(
             &[Source::Note(&notes[0])],
             &[pay(&IronwoodKey::new(2), entry(253, 2))],
-            &Variant::Delivery(NonPaymentEntry::Random { len: 253 }),
+            &delivery_of(253),
             2,
         )?;
         chain.mine(&[&spend.tx]).await?;
@@ -760,7 +795,7 @@ pub(crate) async fn delivery_fields_survive_a_restart_test() -> Result<()> {
         let after = chain.transfer(
             &[Source::Note(&notes[0])],
             &[pay(&IronwoodKey::new(3), entry(1, 3))],
-            &Variant::Delivery(NonPaymentEntry::Random { len: 1 }),
+            &delivery_of(1),
             2,
         )?;
         chain.mine(&[&after.tx]).await?;
@@ -781,18 +816,10 @@ pub(crate) async fn delivery_fields_survive_a_restart_from_the_finalized_state_t
     tokio::time::timeout(TEST_TIMEOUT, async {
         let mut chain = DeliveryChain::start(2, 1).await?;
         let coin = chain.coin().await?;
-        let lengths = [2048, 0, 253];
-        let payments: Vec<_> = lengths
-            .into_iter()
-            .zip(1u8..)
-            .map(|(len, fill)| pay(&IronwoodKey::new(fill), entry(len, fill)))
+        let payments: Vec<_> = (1u8..=3)
+            .map(|fill| pay(&IronwoodKey::new(fill), entry(1088, fill)))
             .collect();
-        let built = chain.transfer(
-            &[Source::Coin(&coin)],
-            &payments,
-            &Variant::Delivery(NonPaymentEntry::Random { len: 1088 }),
-            4,
-        )?;
+        let built = chain.transfer(&[Source::Coin(&coin)], &payments, &delivery_of(1088), 4)?;
         chain.mine(&[&built.tx]).await?;
         let mined_at = Height(chain.tip);
 
@@ -835,7 +862,7 @@ pub(crate) async fn delivery_transactions_across_a_reorg_below_nu9_test() -> Res
         chain.generate(NU9 - 1 - chain.tip).await?;
         assert_eq!(chain.next_height(), Height(NU9));
         let owner = IronwoodKey::new(1);
-        let delivery = Variant::Delivery(NonPaymentEntry::Random { len: 100 });
+        let delivery = delivery_of(100);
 
         // Block NU9 mines a (4, 2) and a (4, 0) transaction.
         let mut coins = Vec::new();
@@ -859,7 +886,7 @@ pub(crate) async fn delivery_transactions_across_a_reorg_below_nu9_test() -> Res
         // A (4, 2) and a (4, 0) transaction wait in the mempool for the next block.
         let pending_delivery = chain.transfer(
             &[Source::Coin(&coins[2])],
-            &[pay(&owner, entry(2, 2))],
+            &[pay(&owner, entry(100, 2))],
             &delivery,
             2,
         )?;
@@ -912,7 +939,7 @@ pub(crate) async fn delivery_transactions_across_a_reorg_below_nu9_test() -> Res
         let fresh = chain.transfer_on(
             &nu9_regtest(chain.next_height().0),
             &[Source::Coin(&coins[4])],
-            &[pay(&owner, entry(5, 5))],
+            &[pay(&owner, entry(100, 5))],
             &delivery,
             2,
         )?;
@@ -988,7 +1015,7 @@ fn json_number(value: u32) -> Value {
     Value::from(value)
 }
 
-/// After NU9 a block whose coinbase carries an Ironwood bundle with delivery fields is
+/// After NU9 a block whose coinbase carries an Ironwood bundle with delivery entries is
 /// rejected, while the same block without them, whose coinbase pays the unified miner
 /// address through a variant 0 Ironwood bundle, is valid and mined.
 pub(crate) async fn coinbase_with_delivery_fields_is_rejected_after_nu9_test() -> Result<()> {
@@ -1016,12 +1043,8 @@ pub(crate) async fn coinbase_with_delivery_fields_is_rejected_after_nu9_test() -
             else {
                 return Err(eyre!("the template's v7 coinbase pays through Ironwood"));
             };
-            let fields = vec![zakura_chain::orchard::Delivery::default(); bundle.actions.len()];
-            **bundle = bundle.as_ref().clone().with_delivery(
-                fields
-                    .try_into()
-                    .map_err(|_| eyre!("a bundle has an action"))?,
-            )?;
+            let entries = zakura_chain::orchard::Delivery::new(vec![[0xd1]; bundle.actions.len()])?;
+            **bundle = bundle.as_ref().clone().with_delivery(entries)?;
             Ok(())
         })?;
         assert_eq!(
@@ -1038,7 +1061,7 @@ pub(crate) async fn coinbase_with_delivery_fields_is_rejected_after_nu9_test() -
         )
         .await?;
 
-        // Without the fields, the same block is valid.
+        // Without the entries, the same block is valid.
         assert_eq!(
             node.rpc.propose(&control).await?,
             BlockProposalResponse::Valid

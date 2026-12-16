@@ -711,10 +711,10 @@ pub(crate) struct Payment {
 /// The Ironwood bundle variant a transfer builds.
 #[derive(Clone)]
 pub(crate) enum Variant {
-    /// Variant 0, without delivery fields. The payments' entries are ignored.
+    /// Variant 0, without delivery entries. The payments' entries are ignored.
     Base,
     /// The delivery variant: each payment's action carries its entry, and every other
-    /// action carries the filler.
+    /// action carries the filler. Every entry of a bundle has the same length.
     Delivery(NonPaymentEntry),
 }
 
@@ -846,7 +846,7 @@ pub(crate) fn ironwood_transfer(
 }
 
 impl CommonBuilt {
-    /// The delivery fields of the Ironwood bundle Common built, in action order, or
+    /// The delivery entries of the Ironwood bundle Common built, in action order, or
     /// `None` for variant 0.
     pub fn delivery_fields(&self) -> Option<Vec<Vec<u8>>> {
         self.result

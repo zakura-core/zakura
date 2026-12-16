@@ -792,13 +792,12 @@ async fn v7_coinbase_with_delivery_fields_fails_the_block_quick_checks() {
         .expect("the test vectors have an Orchard bundle");
     // A coinbase transaction must not enable spends, which is checked first.
     bundle.flags = zakura_chain::orchard::Flags::ENABLE_OUTPUTS;
-    let fields = vec![ironwood::Delivery::default(); bundle.actions.len()]
-        .try_into()
+    let entries = ironwood::Delivery::new(vec![[0xd1]; bundle.actions.len()])
         .expect("an Orchard bundle has an action");
     let with_fields = bundle
         .clone()
-        .with_delivery(fields)
-        .expect("there is one field per action");
+        .with_delivery(entries)
+        .expect("there is one entry per action");
     let block_with = |network: &Network, ironwood: ironwood::ShieldedData| {
         let mut block = mixed_block(network, 6_000);
         let coinbase = Arc::make_mut(&mut block.transactions[0]);

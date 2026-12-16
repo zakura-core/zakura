@@ -2753,8 +2753,8 @@ async fn regtest_delivery_variant_is_rejected_before_nu9() -> Result<()> {
     common::zip248::delivery::delivery_variant_is_rejected_before_nu9_test().await
 }
 
-/// After NU9 `(4, 2)` transactions are mined and read back with every delivery field
-/// unchanged, including empty and 2048-byte fields.
+/// After NU9 `(4, 2)` transactions are mined and read back with every delivery entry
+/// unchanged, from 1-byte to 2048-byte entries, and a zero entry length is rejected.
 #[tokio::test(flavor = "multi_thread")]
 async fn regtest_delivery_variant_is_mined_and_read_back_after_nu9() -> Result<()> {
     common::zip248::delivery::delivery_variant_is_mined_and_read_back_after_nu9_test().await
@@ -2778,7 +2778,7 @@ async fn regtest_base_ironwood_still_works_after_nu9() -> Result<()> {
     common::zip248::delivery::base_ironwood_still_works_after_nu9_test().await
 }
 
-/// A restarted node serves `(4, 2)` transactions and their delivery fields unchanged.
+/// A restarted node serves `(4, 2)` transactions and their delivery entries unchanged.
 #[tokio::test(flavor = "multi_thread")]
 async fn regtest_delivery_fields_survive_a_restart() -> Result<()> {
     common::zip248::delivery::delivery_fields_survive_a_restart_test().await
@@ -2797,7 +2797,7 @@ async fn regtest_delivery_transactions_across_a_reorg_below_nu9() -> Result<()> 
     common::zip248::delivery::delivery_transactions_across_a_reorg_below_nu9_test().await
 }
 
-/// A block whose coinbase has delivery fields is rejected after NU9.
+/// A block whose coinbase has delivery entries is rejected after NU9.
 #[tokio::test(flavor = "multi_thread")]
 async fn regtest_coinbase_with_delivery_fields_is_rejected_after_nu9() -> Result<()> {
     common::zip248::delivery::coinbase_with_delivery_fields_is_rejected_after_nu9_test().await

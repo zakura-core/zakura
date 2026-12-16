@@ -32,7 +32,7 @@ jobs:
           cache-shared-key: zakura-drb-debug
           cache-on-failure: true
           cache-save-if: false
-      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c #v2.90.8
+      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f #v2.90.18
         with:
           tool: cargo-nextest
       - uses: ./.github/actions/setup-zakura-build

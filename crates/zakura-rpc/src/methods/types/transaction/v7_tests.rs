@@ -208,8 +208,8 @@ fn v7_shielded_transaction_object() {
     insta::assert_json_snapshot!("v7_shielded_transaction", json);
 }
 
-/// In the delivery variant of the Ironwood bundle, each action shows its delivery field
-/// as hex, an empty field as an empty string. Actions of variant 0 have no such key.
+/// In the delivery variant of the Ironwood bundle, each action shows its delivery entry
+/// as one hex string. Actions of variant 0 have no such key.
 #[test]
 fn v7_delivery_transaction_object() {
     let _init_guard = zakura_test::init();
@@ -229,15 +229,11 @@ fn v7_delivery_transaction_object() {
         at_least_one![action(), action()],
         [9u8; 64].into(),
     );
-    let fields = vec![
-        ironwood::Delivery::default(),
-        ironwood::Delivery::new(vec![0xde, 0xad, 0xbe, 0xef]).expect("the field is short"),
-    ]
-    .try_into()
-    .expect("there are two fields");
+    let entries = ironwood::Delivery::new([[0xca, 0xfe, 0xf0, 0x0d], [0xde, 0xad, 0xbe, 0xef]])
+        .expect("the entries have one valid length");
     let ironwood = ironwood
-        .with_delivery(fields)
-        .expect("there is one field per action");
+        .with_delivery(entries)
+        .expect("there is one entry per action");
     let mut tx = v7(
         Vec::new(),
         Vec::new(),
@@ -261,12 +257,15 @@ fn v7_delivery_transaction_object() {
 
     let mut json = transaction_json(tx);
     let actions = &json["ironwood"]["actions"];
-    assert_eq!(actions[0]["delivery"], "");
+    assert_eq!(actions[0]["delivery"], "cafef00d");
     assert_eq!(actions[1]["delivery"], "deadbeef");
     let object: TransactionObject =
         serde_json::from_value(json.clone()).expect("the transaction object deserializes");
     let ironwood = object.ironwood().as_ref().expect("the bundle is shown");
-    assert_eq!(ironwood.actions()[0].delivery(), Some(&[][..]));
+    assert_eq!(
+        ironwood.actions()[0].delivery(),
+        Some(&[0xca, 0xfe, 0xf0, 0x0d][..])
+    );
     assert_eq!(
         ironwood.actions()[1].delivery(),
         Some(&[0xde, 0xad, 0xbe, 0xef][..])
@@ -278,7 +277,7 @@ fn v7_delivery_transaction_object() {
     insta::assert_json_snapshot!("v7_delivery_transaction", json);
 }
 
-/// The verbose output of a v7 Ironwood bundle of variant 0 has no delivery fields.
+/// The verbose output of a v7 Ironwood bundle of variant 0 has no delivery entries.
 #[test]
 fn v7_base_ironwood_actions_have_no_delivery_key() {
     let _init_guard = zakura_test::init();

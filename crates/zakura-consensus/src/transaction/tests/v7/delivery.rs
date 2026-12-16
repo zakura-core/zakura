@@ -21,10 +21,10 @@ fn nu9_network() -> Network {
 static SHIELDING_AT_NU9: LazyLock<Signed> =
     LazyLock::new(|| build_ironwood_shielding_at(nu9_network(), NU9_HEIGHT));
 
-/// `tx` with one delivery field per Ironwood action and the branch ID of
+/// `tx` with one 1,088-byte delivery entry per Ironwood action and the branch ID of
 /// `network_upgrade`, after a round trip through its encoding, as a peer sends it.
 ///
-/// The fields change the transaction's digests, so its signatures no longer verify.
+/// The entries change the transaction's digests, so its signatures no longer verify.
 fn carrying_delivery(tx: &Transaction, network_upgrade: NetworkUpgrade) -> Transaction {
     let mut tx = tx.clone();
     let Transaction::V7 {
@@ -36,16 +36,13 @@ fn carrying_delivery(tx: &Transaction, network_upgrade: NetworkUpgrade) -> Trans
         unreachable!("the fixtures are v7 transactions with an Ironwood bundle");
     };
     *upgrade = network_upgrade;
-    let fields = (0..bundle.actions.len())
-        .map(|index| ironwood::Delivery::new(vec![0xd1; index * 3]).expect("the fields are short"))
-        .collect::<Vec<_>>()
-        .try_into()
-        .expect("an Ironwood bundle has an action");
+    let entries = ironwood::Delivery::new(vec![vec![0xd1; 1088]; bundle.actions.len()])
+        .expect("an Ironwood bundle has an action, and the entries have one valid length");
     **bundle = bundle
         .as_ref()
         .clone()
-        .with_delivery(fields)
-        .expect("there is one field per action");
+        .with_delivery(entries)
+        .expect("there is one entry per action");
     assert!(tx.v7_bundles().contains(&DELIVERY));
 
     let bytes = tx
@@ -231,12 +228,11 @@ fn coinbase_with_ironwood(delivery: bool) -> Transaction {
     let mut bundle =
         super::super::ironwood_shielded_data(0, zakura_chain::orchard::Flags::ENABLE_OUTPUTS);
     if delivery {
-        let fields = vec![ironwood::Delivery::default(); bundle.actions.len()]
-            .try_into()
+        let entries = ironwood::Delivery::new(vec![[0xd1]; bundle.actions.len()])
             .expect("the fixture has an action");
         bundle = bundle
-            .with_delivery(fields)
-            .expect("there is one field per action");
+            .with_delivery(entries)
+            .expect("there is one entry per action");
     }
     let Transaction::V7 {
         network_upgrade,

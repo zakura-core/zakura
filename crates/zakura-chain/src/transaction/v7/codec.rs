@@ -6,8 +6,8 @@
 //! rules on each bundle's own encoding: exact payload lengths, canonical omission of
 //! empty bundles, authorizing data present exactly when required, sighash variant 0 for
 //! every signature, the coinbase fields, Orchard flags per pool, the canonical Orchard
-//! proof size, and one bounded `delivery` field per action in the delivery variant of the
-//! Ironwood bundle. Rules that relate the parts of a transaction to each other or to the
+//! proof size, and in the delivery variant of the Ironwood bundle one bounded entry
+//! length and one `delivery` entry of that length per action. Rules that relate the parts of a transaction to each other or to the
 //! chain are consensus checks.
 //!
 //! [ZIP 248]: https://zips.z.cash/zip-0248
@@ -730,7 +730,8 @@ impl<'a> V7Ref<'a> {
 /// Decodes a v7 Orchard or Ironwood bundle from its effecting and authorizing payloads.
 ///
 /// The effecting data of the delivery variant of the Ironwood bundle ends with one
-/// `delivery` field per action, with no count of its own.
+/// `deliveryLen` and one `delivery` entry of that length per action, with no count of its
+/// own.
 fn read_orchard(
     effect: &[u8],
     auth: &[u8],
@@ -749,11 +750,9 @@ fn read_orchard(
             return Err(parse("invalid reserved orchard flags"));
         }
         let delivery = match pool {
-            Pool::Ironwood(IronwoodVariant::Delivery) => Some(
-                reader
-                    .read_external_count::<orchard::Delivery>(actions.len())?
-                    .try_into()?,
-            ),
+            Pool::Ironwood(IronwoodVariant::Delivery) => {
+                Some(orchard::Delivery::read_for_actions(reader, actions.len())?)
+            }
             Pool::Orchard | Pool::Ironwood(IronwoodVariant::Base) => None,
         };
         Ok((actions, orchard::Flags::from_bits_retain(bits), delivery))
@@ -787,7 +786,7 @@ fn read_orchard(
         None => Ok(bundle),
         Some(delivery) => bundle
             .with_delivery(delivery)
-            .map_err(|_| parse("an Ironwood bundle needs exactly one delivery field per action")),
+            .map_err(|_| parse("an Ironwood bundle needs exactly one delivery entry per action")),
     }
 }
 
@@ -1075,17 +1074,15 @@ fn write_orchard_effects<W: io::Write + ?Sized>(
         (Pool::Ironwood(IronwoodVariant::Delivery), Some(delivery))
             if bundle.delivery_matches_actions() =>
         {
-            delivery
-                .iter()
-                .try_for_each(|entry| entry.zcash_serialize(&mut *writer))
+            delivery.zcash_serialize(&mut *writer)
         }
         (Pool::Ironwood(IronwoodVariant::Delivery), Some(_)) => Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "an Ironwood bundle needs exactly one delivery field per action",
+            "an Ironwood bundle needs exactly one delivery entry per action",
         )),
         (_, Some(_)) => Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "only the Ironwood bundle encodes delivery fields",
+            "only the Ironwood bundle encodes delivery entries",
         )),
     }
 }

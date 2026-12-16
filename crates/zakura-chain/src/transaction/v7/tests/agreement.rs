@@ -13,8 +13,8 @@
 //!   delivery variant in a coinbase transaction, and the ZIP 203 expiry height range.
 //!
 //! The mutations start from both the variant 0 vectors and the Ironwood delivery variant
-//! vectors, and the delivery fields get every mutation at every byte: the two decoders
-//! decode `(4, 2)` alike.
+//! vectors, and the delivery data, its entry length and entries, gets every mutation at
+//! every byte: the two decoders decode `(4, 2)` alike.
 //! - The decoder rejects a coinbase `blockHeight` above `Height::MAX`, which
 //!   `zcash_primitives` accepts up to 2^32 - 1. Consensus requires the block's own
 //!   height, so no valid block has one.
@@ -160,17 +160,15 @@ fn bases() -> Vec<Envelope> {
         .collect()
 }
 
-/// The length of the delivery fields at the end of the Ironwood effecting data of
-/// `bytes`, which decodes to a transaction of the delivery variant.
+/// The length of the delivery data at the end of the Ironwood effecting data of `bytes`,
+/// its entry length and entries, which decodes to a transaction of the delivery variant.
 fn delivery_fields_len(bytes: &[u8]) -> usize {
     decode(bytes)
         .expect("the vector decodes")
         .ironwood_shielded_data()
         .and_then(crate::orchard::ShieldedData::delivery)
-        .expect("the vector has delivery fields")
-        .iter()
-        .map(ZcashSerialize::zcash_serialized_size)
-        .sum()
+        .expect("the vector has delivery entries")
+        .zcash_serialized_size()
 }
 
 #[test]
@@ -224,7 +222,7 @@ fn mutated_vectors_decode_alike() {
         }
     }
 
-    // Every byte of the delivery fields of each delivery variant vector.
+    // Every byte of the delivery data of each delivery variant vector.
     let mut delivery_outcomes = Vec::new();
     for (index, base) in bases().into_iter().enumerate().skip(TEST_VECTORS.len()) {
         let fields_len = delivery_fields_len(&base.encode());
@@ -244,7 +242,7 @@ fn mutated_vectors_decode_alike() {
                 match compare(&envelope.encode()) {
                     Ok(outcome) => delivery_outcomes.push(outcome),
                     Err(divergence) => divergences.push(format!(
-                        "base {index}, delivery fields {description}: {divergence}"
+                        "base {index}, delivery data {description}: {divergence}"
                     )),
                 }
             }

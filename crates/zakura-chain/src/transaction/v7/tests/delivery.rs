@@ -1,18 +1,20 @@
 //! The delivery variant of the Ironwood bundle, `(bundleType 4, bundleVariant 2)`: its
 //! encoding, digests and signature digests, as this node computes them.
 //!
-//! `zcash_primitives` does not know this variant yet, so these tests use only this
-//! node's decoder, encoder, digests, and signature digests.
+//! Its effecting data is variant 0's followed by one `compactSize` entry length,
+//! `deliveryLen`, and one entry of exactly that length per action. Apart from
+//! [`common_agrees_with_the_delivery_digest_known_answers`], these tests use only this
+//! node's decoder, encoder, digests and signature digests.
 
 use std::sync::Arc;
 
 use proptest::prelude::*;
 
 use crate::{
-    orchard::{self, Delivery, MAX_DELIVERY_LEN},
+    orchard::{self, Delivery, DeliveryError, MAX_DELIVERY_LEN},
     parameters::NetworkUpgrade,
     primitives::Halo2Proof,
-    serialization::{SerializationError, TrustedPreallocate, ZcashSerialize},
+    serialization::{SerializationError, ZcashSerialize},
     transaction::{
         arbitrary::fake_v6_with_orchard_and_ironwood_actions,
         txid::TxIdBuilder,
@@ -24,7 +26,7 @@ use crate::{
 
 use super::{
     super::{
-        digest::ironwood_delivery_digest,
+        digest::{ironwood_delivery_digest, ironwood_delivery_entry_hash},
         registry::{BundleKind, IronwoodVariant},
         ShieldedBundle, V7Ref, V7SighashCache,
     },
@@ -36,10 +38,22 @@ use super::{
 /// The Ironwood bundle type.
 const IRONWOOD: u64 = 4;
 
-/// The delivery field lengths that the round trip covers: the ends of the range, both
-/// sides of the one-byte `compactSize` limit, and ML-KEM ciphertext sizes with and
-/// without a 32-byte tag.
-const LENGTHS: [usize; 9] = [0, 32, 252, 253, 1088, 1120, 1568, 1600, MAX_DELIVERY_LEN];
+/// The entry lengths that the round trip covers: the ends of the range, both sides of
+/// the one-byte `compactSize` limit and of the first fee chunk, and ML-KEM ciphertext
+/// sizes with and without a 32-byte tag.
+const LENGTHS: [usize; 11] = [
+    1,
+    32,
+    252,
+    253,
+    271,
+    272,
+    273,
+    1088,
+    1120,
+    1568,
+    MAX_DELIVERY_LEN,
+];
 
 /// The first known-answer vector with an Ironwood bundle, which is not a coinbase
 /// transaction.
@@ -74,53 +88,45 @@ fn ironwood_mut(tx: &mut Transaction) -> &mut orchard::ShieldedData {
     }
 }
 
-/// A delivery field of `len` bytes whose contents depend on `seed`.
-fn delivery(len: usize, seed: usize) -> Delivery {
-    let bytes = (0..len)
-        .map(|i| u8::try_from((i + seed) % 256).expect("reduced modulo 256"))
-        .collect();
-    Delivery::new(bytes).expect("test lengths are at most MAX_DELIVERY_LEN")
+/// `count` delivery entries of `len` bytes each, whose contents differ from entry to
+/// entry.
+fn entries(len: usize, count: usize) -> Delivery {
+    Delivery::new((0..count).map(|seed| {
+        (0..len)
+            .map(|i| u8::try_from((i + 7 * seed) % 256).expect("reduced modulo 256"))
+            .collect::<Vec<u8>>()
+    }))
+    .expect("the tests use at least one entry of a valid length")
 }
 
-/// The Ironwood vector transaction with one action per entry of `lengths`, each a copy
-/// of its first action, and a proof of the canonical size for them. With `delivery_data`,
-/// action `i` has a delivery field of `lengths[i]` bytes; without it, the bundle is
-/// variant 0.
-fn transaction(lengths: &[usize], delivery_data: bool) -> Transaction {
+/// The Ironwood vector transaction with `actions` actions, each a copy of its first
+/// action, and a proof of the canonical size for them. With `entry_len`, each action has
+/// a delivery entry of that many bytes; without it, the bundle is variant 0.
+fn transaction(actions: usize, entry_len: Option<usize>) -> Transaction {
     let mut tx = decode(&hex::decode(ironwood_vector().tx).expect("hex")).expect("vectors decode");
     let ironwood = ironwood_mut(&mut tx);
     let action = ironwood.actions.first().clone();
-    ironwood.actions = vec![action; lengths.len()]
+    ironwood.actions = vec![action; actions]
         .try_into()
-        .expect("the tests give at least one length");
-    let proof_size = orchard::shielded_data::expected_proof_size(lengths.len());
+        .expect("the tests use at least one action");
+    let proof_size = orchard::shielded_data::expected_proof_size(actions);
     ironwood.proof = Halo2Proof(vec![0; proof_size]);
-    if delivery_data {
-        let fields = lengths
-            .iter()
-            .enumerate()
-            .map(|(seed, len)| delivery(*len, seed))
-            .collect();
-        set_fields(ironwood, fields);
+    if let Some(len) = entry_len {
+        set_entries(ironwood, entries(len, actions));
     }
     tx
 }
 
-/// Gives `bundle` the delivery fields `fields`, one per action.
-fn set_fields(bundle: &mut orchard::ShieldedData, fields: Vec<Delivery>) {
+/// Gives `bundle` the delivery entries `delivery`, one per action.
+fn set_entries(bundle: &mut orchard::ShieldedData, delivery: Delivery) {
     *bundle = bundle
         .clone()
-        .with_delivery(fields.try_into().expect("a bundle has an action"))
-        .expect("the tests give one field per action");
+        .with_delivery(delivery)
+        .expect("the tests give one entry per action");
 }
 
-/// `count` empty delivery fields.
-fn empty_fields(count: usize) -> Vec<Delivery> {
-    vec![Delivery::default(); count]
-}
-
-/// The Ironwood entries of the three maps of `bytes`, as `(variant, payload)`; the delta
-/// has no payload.
+/// The Ironwood entries of the three maps of `bytes`, as `(map, variant, payload)`; the
+/// delta has no payload.
 fn ironwood_entries(bytes: &[u8]) -> Vec<(&'static str, u64, Vec<u8>)> {
     let envelope = Envelope::parse(bytes);
     let deltas = envelope
@@ -141,34 +147,31 @@ fn ironwood_entries(bytes: &[u8]) -> Vec<(&'static str, u64, Vec<u8>)> {
     deltas.chain(effects).chain(auths).collect()
 }
 
-/// The wire encoding of the delivery fields of `tx`'s Ironwood bundle.
+/// The delivery part of the effecting data of `tx`'s Ironwood bundle, built by hand: the
+/// entry length as a `compactSize`, then the entries with no length of their own.
 fn delivery_encoding(tx: &Transaction) -> Vec<u8> {
-    tx.ironwood_shielded_data()
+    let delivery = tx
+        .ironwood_shielded_data()
         .and_then(orchard::ShieldedData::delivery)
-        .expect("the bundle has delivery fields")
-        .iter()
-        .flat_map(|entry| {
-            entry
-                .zcash_serialize_to_vec()
-                .expect("writing to a Vec cannot fail")
-        })
-        .collect()
+        .expect("the bundle has delivery entries");
+    let mut bytes = compact_size(usize_to_u64(delivery.entry_len()));
+    for entry in delivery.entries() {
+        bytes.extend_from_slice(entry);
+    }
+    bytes
 }
 
 #[track_caller]
-fn assert_round_trips(lengths: &[usize]) {
-    let tx = transaction(lengths, true);
+fn assert_round_trips(actions: usize, entry_len: usize) {
+    let tx = transaction(actions, Some(entry_len));
     let bytes = encode(&tx);
-    assert_eq!(
-        decode(&bytes).expect("the encoding decodes"),
-        tx,
-        "{lengths:?}"
-    );
-    assert_eq!(tx.zcash_serialized_size(), bytes.len());
+    let case = format!("{actions} entries of {entry_len} bytes");
+    assert_eq!(decode(&bytes).expect("the encoding decodes"), tx, "{case}");
+    assert_eq!(tx.zcash_serialized_size(), bytes.len(), "{case}");
 
     // Every Ironwood entry names variant 2. The effecting data is variant 0's followed by
-    // the delivery fields, and the authorizing data is variant 0's.
-    let base = encode(&transaction(lengths, false));
+    // the entry length and the entries, and the authorizing data is variant 0's.
+    let base = encode(&transaction(actions, None));
     let base_entries = ironwood_entries(&base);
     let entries = ironwood_entries(&bytes);
     assert_eq!(entries.len(), base_entries.len());
@@ -180,35 +183,28 @@ fn assert_round_trips(lengths: &[usize]) {
             "effect" => [base_payload.clone(), delivery_encoding(&tx)].concat(),
             _ => base_payload.clone(),
         };
-        assert_eq!(payload, &expected, "{map} of {lengths:?}");
+        assert_eq!(payload, &expected, "{map} of {case}");
     }
 }
 
 #[test]
-fn each_delivery_length_round_trips() {
+fn each_entry_length_round_trips() {
     let _init_guard = zakura_test::init();
     for len in LENGTHS {
-        assert_round_trips(&[len]);
+        assert_round_trips(1, len);
+        assert_round_trips(3, len);
     }
 }
 
 #[test]
-fn mixed_delivery_lengths_round_trip() {
-    let _init_guard = zakura_test::init();
-    assert_round_trips(&[0, MAX_DELIVERY_LEN, 1, 253, 1088]);
-    assert_round_trips(&[0, 0, 0]);
-    assert_round_trips(&LENGTHS);
-}
-
-#[test]
-fn the_variant_follows_the_delivery_fields() {
+fn the_variant_follows_the_delivery_entries() {
     let _init_guard = zakura_test::init();
     let delivery_variant = BundleKind::Ironwood(IronwoodVariant::Delivery);
-    for (delivery_data, kind) in [
-        (false, BundleKind::Ironwood(IronwoodVariant::Base)),
-        (true, delivery_variant),
+    for (entry_len, kind) in [
+        (None, BundleKind::Ironwood(IronwoodVariant::Base)),
+        (Some(32), delivery_variant),
     ] {
-        let tx = transaction(&[32], delivery_data);
+        let tx = transaction(1, entry_len);
         assert!(tx.v7_bundles().contains(&kind), "{kind:?}");
         let deltas = tx.value_pool_deltas().expect("v7 has value pool deltas");
         let ironwood_deltas: Vec<_> = deltas
@@ -254,25 +250,30 @@ fn ironwood_auth_digest(tx: &Transaction) -> [u8; 32] {
 }
 
 #[test]
-fn digests_commit_to_the_variant_and_the_delivery_fields() {
+fn digests_commit_to_the_variant_and_the_delivery_entries() {
     let _init_guard = zakura_test::init();
-    let lengths = [32, 0, 1088];
-    let base = transaction(&lengths, false);
-    let with_delivery = transaction(&lengths, true);
+    let base = transaction(3, None);
+    let with_delivery = transaction(3, Some(1088));
     let mut changed = with_delivery.clone();
     let ironwood = ironwood_mut(&mut changed);
-    let mut fields = ironwood.delivery().expect("delivery fields").to_vec();
-    let mut bytes = fields[2].as_bytes().to_vec();
-    bytes[1087] ^= 1;
-    fields[2] = Delivery::new(bytes).expect("same length");
-    set_fields(ironwood, fields);
+    let mut changed_entries: Vec<Vec<u8>> = ironwood
+        .delivery()
+        .expect("delivery entries")
+        .entries()
+        .map(<[u8]>::to_vec)
+        .collect();
+    changed_entries[2][1087] ^= 1;
+    set_entries(
+        ironwood,
+        Delivery::new(changed_entries).expect("same lengths"),
+    );
 
     // The variant and every delivery byte change the transaction identifier.
     assert_ne!(base.hash(), with_delivery.hash());
     assert_ne!(with_delivery.hash(), changed.hash());
 
     // The Ironwood authorizing data, and so its digest, is the same in both variants and
-    // does not depend on the delivery fields. The authorizing data commitment still
+    // does not depend on the delivery entries. The authorizing data commitment still
     // differs between the variants, because it names each bundle's variant.
     assert_eq!(
         ironwood_auth_digest(&base),
@@ -290,15 +291,44 @@ fn digests_commit_to_the_variant_and_the_delivery_fields() {
     }
 }
 
+/// A plain BLAKE2b-256 hash of `input` with `personalization`, computed without this
+/// node's digest code.
+fn blake2b_256(personalization: &[u8; 16], input: &[u8]) -> [u8; 32] {
+    blake2b_simd::Params::new()
+        .hash_length(32)
+        .personal(personalization)
+        .hash(input)
+        .as_bytes()
+        .try_into()
+        .expect("the hash length is 32")
+}
+
+/// `ironwood_delivery_digest` computed without this node's digest code: the entry length
+/// as a `compactSize`, followed by the hash of each entry.
+fn independent_delivery_digest(entry_len: usize, entries: &[Vec<u8>]) -> [u8; 32] {
+    let mut input = compact_size(usize_to_u64(entry_len));
+    for entry in entries {
+        input.extend_from_slice(&blake2b_256(b"ZTxIdIrnDlvEHash", entry));
+    }
+    blake2b_256(b"ZTxIdIrnDlvrHash", &input)
+}
+
 /// The Ironwood effects digest of the delivery variant is variant 0's computation with
 /// `ironwood_delivery_digest` appended after the flags, and its signatures name
 /// `(4, 2)`.
 #[test]
 fn delivery_digests_have_the_specified_shape() {
     let _init_guard = zakura_test::init();
-    let tx = transaction(&[0, 253], true);
+    let tx = transaction(2, Some(253));
     let ironwood = tx.ironwood_shielded_data().expect("Ironwood");
+    let delivery = ironwood.delivery().expect("delivery entries");
     let v7 = V7Ref::of(&tx).expect("v7");
+
+    let entries: Vec<Vec<u8>> = delivery.entries().map(<[u8]>::to_vec).collect();
+    assert_eq!(
+        ironwood_delivery_digest(delivery),
+        independent_delivery_digest(253, &entries)
+    );
 
     let mut h = hasher(b"ZTxIdIronwd_Hash");
     for digest in crate::transaction::zip244::hash_bundle_actions(
@@ -308,9 +338,7 @@ fn delivery_digests_have_the_specified_shape() {
         h.update(digest.as_bytes());
     }
     h.update(&[ironwood.flags.bits()]);
-    h.update(&ironwood_delivery_digest(
-        ironwood.delivery().expect("delivery fields"),
-    ));
+    h.update(&independent_delivery_digest(253, &entries));
     let effects = v7.effects_digests();
     assert!(effects.contains(&(
         BundleKind::Ironwood(IronwoodVariant::Delivery),
@@ -334,85 +362,96 @@ fn delivery_digests_have_the_specified_shape() {
     );
 }
 
-/// `ironwood_delivery_digest` of hand-built inputs, against an independent BLAKE2b-256
-/// call and a fixed answer.
+/// The known answers for `ironwood_delivery_digest`, computed by an independent
+/// implementation: the entries, and the digest as hex.
+fn delivery_known_answers() -> [(Vec<Vec<u8>>, &'static str); 3] {
+    [
+        (
+            vec![vec![0xab]],
+            "3f34e9506914b36b396c41323e00c2517383266491ee12c0277a88c615e2416d",
+        ),
+        (
+            vec![vec![0x00, 0x01, 0x02], vec![0x03, 0x04, 0x05]],
+            "bf56ab306f1f3984a3668d490a7a6471d85b29d080f2bf7fd5049dbd58bbe1d6",
+        ),
+        (
+            vec![vec![0x01; 1088], vec![0x02; 1088]],
+            "5b7ce30209d3db918e8caa262edfcf80ead3c5bc5790017663f34d6aded9c9b1",
+        ),
+    ]
+}
+
+/// `ironwood_delivery_digest` and the entry hash give the known answers, which a plain
+/// BLAKE2b-256 computation of the specification also gives.
 #[test]
 fn delivery_digest_known_answers() {
     let _init_guard = zakura_test::init();
-    let independent = |wire: &[u8]| {
-        blake2b_simd::Params::new()
-            .hash_length(32)
-            .personal(b"ZTxIdIrnDlvrHash")
-            .hash(wire)
-            .as_bytes()
-            .to_vec()
-    };
-    let field = |bytes: &[u8]| Delivery::new(bytes.to_vec()).expect("short");
-    for (fields, wire, expected) in [
-        (
-            vec![field(&[])],
-            vec![0x00],
-            "b71baed486acb35efd4766a0b3a13584ca320bdce9329c54b013c51351cbdccc",
-        ),
-        (
-            vec![field(&[]), field(&[0xab]), field(&[0x00, 0x01, 0x02])],
-            vec![0x00, 0x01, 0xab, 0x03, 0x00, 0x01, 0x02],
-            "94f034a4814396f250f554b0cf144d44c81d86a5ce4129d442ba498ac0db4874",
-        ),
-    ] {
-        let digest = ironwood_delivery_digest(&fields);
-        assert_eq!(digest.to_vec(), independent(&wire));
-        assert_eq!(hex::encode(digest), expected);
-        assert_common_answers(fields, expected);
-    }
-}
-
-/// Checks that `zcash_primitives` gives a NU9 transaction whose Ironwood bundle has the
-/// delivery fields `fields` the specified Ironwood effects digest around the fixed
-/// `ironwood_delivery_digest` answer `expected`, and the same transaction identifier
-/// and authorizing data commitment as this node.
-#[track_caller]
-fn assert_common_answers(fields: Vec<Delivery>, expected: &str) {
-    let mut tx = transaction(&vec![0; fields.len()], false);
-    set_fields(ironwood_mut(&mut tx), fields);
-    let Transaction::V7 {
-        network_upgrade, ..
-    } = &mut tx
-    else {
-        unreachable!("the test transaction is v7");
-    };
-    *network_upgrade = NetworkUpgrade::Nu9;
-
-    let common = common_read(&encode(&tx)).expect("zcash_primitives decodes (4, 2) in NU9");
-    assert_eq!(*common.txid().as_ref(), tx.hash().0);
     assert_eq!(
-        common.auth_commitment().as_bytes(),
-        tx.auth_digest().expect("v7").0
+        hex::encode(ironwood_delivery_entry_hash(&[0xab])),
+        "b8d271ecacce6799b1253cee23fe8701771853a92df0c954bd0a9d028dac609e"
     );
-
-    let bundle = common.ironwood_bundle().expect("an Ironwood bundle");
-    let common_effects = ::orchard::bundle::commitments::hash_v7_ironwood_delivery_effects(
-        bundle.actions().iter(),
-        tx.ironwood_flags().expect("Ironwood").bits(),
-        bundle.delivery().expect("delivery fields"),
-    );
-    let ironwood = tx.ironwood_shielded_data().expect("Ironwood");
-    let mut h = hasher(b"ZTxIdIronwd_Hash");
-    for digest in crate::transaction::zip244::hash_bundle_actions(
-        ironwood,
-        crate::transaction::zip244::BundleCommitmentFormat::IronwoodV6,
-    ) {
-        h.update(digest.as_bytes());
+    for (entries, expected) in delivery_known_answers() {
+        let delivery = Delivery::new(&entries).expect("the known answers are valid");
+        let digest = ironwood_delivery_digest(&delivery);
+        assert_eq!(
+            digest,
+            independent_delivery_digest(delivery.entry_len(), &entries)
+        );
+        assert_eq!(hex::encode(digest), expected);
     }
-    h.update(&[ironwood.flags.bits()]);
-    h.update(&hex::decode(expected).expect("hex"));
-    assert_eq!(common_effects.as_bytes(), finalize_node_hash(h));
 }
 
-/// The encoding of [`transaction`] with delivery fields of `lengths`, split into its
-/// maps, and the position of the Ironwood effecting entry.
-fn delivery_envelope(lengths: &[usize]) -> (Envelope, usize) {
-    let envelope = Envelope::parse(&encode(&transaction(lengths, true)));
+/// `zcash_primitives` gives a NU9 transaction whose Ironwood bundle has the entries of
+/// each known answer the specified Ironwood effects digest around that answer, and the
+/// same transaction identifier and authorizing data commitment as this node.
+#[test]
+fn common_agrees_with_the_delivery_digest_known_answers() {
+    let _init_guard = zakura_test::init();
+    for (entries, expected) in delivery_known_answers() {
+        let mut tx = transaction(entries.len(), None);
+        set_entries(
+            ironwood_mut(&mut tx),
+            Delivery::new(&entries).expect("the known answers are valid"),
+        );
+        let Transaction::V7 {
+            network_upgrade, ..
+        } = &mut tx
+        else {
+            unreachable!("the test transaction is v7");
+        };
+        *network_upgrade = NetworkUpgrade::Nu9;
+
+        let common = common_read(&encode(&tx)).expect("zcash_primitives decodes (4, 2) in NU9");
+        assert_eq!(*common.txid().as_ref(), tx.hash().0);
+        assert_eq!(
+            common.auth_commitment().as_bytes(),
+            tx.auth_digest().expect("v7").0
+        );
+
+        let bundle = common.ironwood_bundle().expect("an Ironwood bundle");
+        let common_effects = ::orchard::bundle::commitments::hash_v7_ironwood_delivery_effects(
+            bundle.actions().iter(),
+            tx.ironwood_flags().expect("Ironwood").bits(),
+            bundle.delivery().expect("delivery entries"),
+        );
+        let ironwood = tx.ironwood_shielded_data().expect("Ironwood");
+        let mut h = hasher(b"ZTxIdIronwd_Hash");
+        for digest in crate::transaction::zip244::hash_bundle_actions(
+            ironwood,
+            crate::transaction::zip244::BundleCommitmentFormat::IronwoodV6,
+        ) {
+            h.update(digest.as_bytes());
+        }
+        h.update(&[ironwood.flags.bits()]);
+        h.update(&hex::decode(expected).expect("hex"));
+        assert_eq!(common_effects.as_bytes(), finalize_node_hash(h));
+    }
+}
+
+/// The encoding of [`transaction`] with `actions` entries of `entry_len` bytes, split into
+/// its maps, and the position of the Ironwood effecting entry.
+fn delivery_envelope(actions: usize, entry_len: usize) -> (Envelope, usize) {
+    let envelope = Envelope::parse(&encode(&transaction(actions, Some(entry_len))));
     let index = envelope
         .effects
         .iter()
@@ -421,17 +460,17 @@ fn delivery_envelope(lengths: &[usize]) -> (Envelope, usize) {
     (envelope, index)
 }
 
-/// Replaces the delivery fields of a [`delivery_envelope`] payload, which has
-/// `delivery_len` bytes of them, with `fields`.
-fn with_fields(
+/// Replaces the last `delivery_len` bytes of the Ironwood effecting data of a
+/// [`delivery_envelope`], its entry length and entries, with `delivery`.
+fn with_delivery_bytes(
     mut envelope: Envelope,
     index: usize,
     delivery_len: usize,
-    fields: &[u8],
+    delivery: &[u8],
 ) -> Vec<u8> {
     let payload = &mut envelope.effects[index].2;
     payload.truncate(payload.len() - delivery_len);
-    payload.extend_from_slice(fields);
+    payload.extend_from_slice(delivery);
     envelope.encode()
 }
 
@@ -464,60 +503,123 @@ fn assert_rejected(bytes: &[u8], case: &str, expected: &str) {
     }
 }
 
-const TOO_LONG: &str = "an Ironwood delivery field is longer than MAX_DELIVERY_LEN";
+/// Asserts that decoding `bytes` fails because a bundle payload ends before the entry
+/// length.
+#[track_caller]
+fn assert_ends_early(bytes: &[u8], case: &str) {
+    match decode(bytes) {
+        Err(SerializationError::Io(error)) => {
+            assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof, "{case}")
+        }
+        other => panic!("{case}: expected the payload to end early, got {other:?}"),
+    }
+}
+
+const ZERO_LENGTH: &str = "an Ironwood bundle's delivery entry length is zero";
+const TOO_LONG: &str = "an Ironwood bundle's delivery entry length is above MAX_DELIVERY_LEN";
+const NON_CANONICAL: &str = "non-canonical CompactSize";
 const TRAILING: &str = "trailing bytes in a v7 bundle payload";
-const MISSING: &str = "Vector exceeds available input";
+const MISSING: &str = "Byte vector exceeds available input";
 const MIXED_VARIANTS: &str = "v7 entries for one bundle type must use the same variant";
 
 #[test]
-fn rejects_malformed_delivery_fields() {
+fn rejects_malformed_delivery_entries() {
     let _init_guard = zakura_test::init();
 
-    // One action with an empty field: its encoding is the single byte 0.
-    let (envelope, index) = delivery_envelope(&[0]);
-    let fields = |fields: &[u8]| with_fields(envelope.clone(), index, 1, fields);
-    decode(&fields(&[0])).expect("the unchanged encoding decodes");
+    // Two actions with 3-byte entries: the length byte 3 and six entry bytes.
+    let (envelope, index) = delivery_envelope(2, 3);
+    let delivery = |bytes: &[u8]| with_delivery_bytes(envelope.clone(), index, 7, bytes);
+    let valid = [3, 1, 2, 3, 4, 5, 6];
+    decode(&delivery(&valid)).expect("two 3-byte entries decode");
 
-    let too_long = [compact_size(2049), vec![7; 2049]].concat();
-    assert_rejected(&fields(&too_long), "2049 bytes", TOO_LONG);
-    // The length is checked before the bytes are read: a length far beyond the input is
-    // rejected for its size, not for the missing bytes.
-    assert_rejected(&fields(&compact_size(0xffff)), "a huge length", TOO_LONG);
+    // An entry length of zero, with or without bytes after it.
+    assert_rejected(&delivery(&[0]), "a zero length", ZERO_LENGTH);
     assert_rejected(
-        &fields(&compact_size(2049)),
-        "2049 bytes, without the bytes",
+        &delivery(&[0, 1, 2, 3, 4, 5, 6]),
+        "a zero length followed by bytes",
+        ZERO_LENGTH,
+    );
+
+    // A length above the maximum is rejected before the entries are read: with the
+    // entries, without them, and far beyond the input.
+    let too_long = [compact_size(2049), vec![7; 2 * 2049]].concat();
+    assert_rejected(&delivery(&too_long), "2049 bytes", TOO_LONG);
+    assert_rejected(
+        &delivery(&compact_size(2049)),
+        "2049 bytes, without the entries",
         TOO_LONG,
     );
+    assert_rejected(&delivery(&compact_size(0xffff)), "a huge length", TOO_LONG);
 
-    // 5 encoded in three bytes instead of one.
-    assert_rejected(
-        &fields(&[0xfd, 0x05, 0x00, 1, 2, 3, 4, 5]),
-        "non-canonical length",
-        "non-canonical CompactSize",
-    );
-    assert_rejected(
-        &fields(&[0x20, 0, 0]),
-        "truncated field",
-        "Byte vector exceeds available input",
-    );
-    assert_rejected(&fields(&[]), "missing field", MISSING);
-    assert_rejected(&fields(&[0, 0]), "an extra field", TRAILING);
-    assert_rejected(&fields(&[0, 0xff]), "a trailing byte", TRAILING);
+    // The length 3 encoded in each wider `compactSize` form.
+    for (prefix, width) in [
+        (vec![0xfd, 3, 0], "three bytes"),
+        (vec![0xfe, 3, 0, 0, 0], "five bytes"),
+        (vec![0xff, 3, 0, 0, 0, 0, 0, 0, 0], "nine bytes"),
+    ] {
+        assert_rejected(
+            &delivery(&[prefix.as_slice(), &valid[1..]].concat()),
+            &format!("the length in {width}"),
+            NON_CANONICAL,
+        );
+    }
 
-    // Two actions need two fields.
-    let (two, index) = delivery_envelope(&[0, 0]);
-    decode(&with_fields(two.clone(), index, 2, &[0, 0])).expect("two empty fields decode");
+    assert_rejected(&delivery(&valid[..6]), "a truncated last entry", MISSING);
+    assert_rejected(&delivery(&valid[..4]), "one entry missing", MISSING);
+    assert_rejected(&delivery(&[3]), "no entries", MISSING);
+    assert_ends_early(&delivery(&[]), "no entry length");
     assert_rejected(
-        &with_fields(two, index, 2, &[0]),
-        "one field for two actions",
-        MISSING,
+        &delivery(&[valid.as_slice(), &[7, 8, 9]].concat()),
+        "one extra entry",
+        TRAILING,
     );
+    assert_rejected(
+        &delivery(&[valid.as_slice(), &[0xff]].concat()),
+        "a trailing byte",
+        TRAILING,
+    );
+
+    // The longest entries decode, and their length takes three bytes.
+    let longest = [compact_size(2048), vec![7; 2 * 2048]].concat();
+    decode(&delivery(&longest)).expect("two 2048-byte entries decode");
+}
+
+/// A `(4, 2)` bundle with no actions is invalid: its effecting data is rejected whether
+/// it is the action count alone or the count followed by flags and an entry length. A
+/// bundle cannot hold zero actions or zero entries, so the encoder never writes either.
+#[test]
+fn rejects_delivery_bundles_without_actions() {
+    let _init_guard = zakura_test::init();
+    const EMPTY: &str = "an empty v7 Orchard-protocol bundle must be omitted";
+
+    let (envelope, index) = delivery_envelope(1, 32);
+    let flags = envelope.effects[index].2[envelope.effects[index].2.len() - 34];
+    for (effect, case) in [
+        (vec![0], "the action count alone"),
+        (
+            vec![0, flags, 1],
+            "the action count, flags and an entry length",
+        ),
+        (
+            vec![0, flags, 1, 0xab],
+            "the action count, flags, an entry length and an entry",
+        ),
+    ] {
+        let mut empty = envelope.clone();
+        empty.effects[index].2 = effect;
+        assert_rejected(&empty.encode(), case, EMPTY);
+    }
+
+    let no_actions: Vec<orchard::AuthorizedAction> = Vec::new();
+    assert!(crate::serialization::AtLeastOne::try_from(no_actions).is_err());
+    let no_entries: [&[u8]; 0] = [];
+    assert_eq!(Delivery::new(no_entries), Err(DeliveryError::NoEntries));
 }
 
 #[test]
 fn rejects_mismatched_and_unregistered_variants() {
     let _init_guard = zakura_test::init();
-    let (envelope, index) = delivery_envelope(&[32]);
+    let (envelope, index) = delivery_envelope(1, 32);
     let bytes = envelope.encode();
     let has_delta = envelope.deltas.iter().any(|(t, _, _)| *t == IRONWOOD);
     assert!(
@@ -536,23 +638,19 @@ fn rejects_mismatched_and_unregistered_variants() {
         assert_rejected(&mismatched.encode(), case, MIXED_VARIANTS);
     }
 
-    // Variant 0 with delivery fields has trailing bytes, and variant 2 without them is
-    // missing its fields.
+    // Variant 0 with delivery entries has trailing bytes, and variant 2 without them is
+    // missing its entry length.
     let mut base = envelope.clone();
     set_variant(&mut base, [true; 3], 0);
     assert_rejected(
         &base.encode(),
-        "variant 0 followed by delivery fields",
+        "variant 0 followed by delivery entries",
         TRAILING,
     );
     let mut missing = envelope.clone();
     let effect = &mut missing.effects[index].2;
     effect.truncate(effect.len() - 33);
-    assert_rejected(
-        &missing.encode(),
-        "variant 2 without delivery fields",
-        MISSING,
-    );
+    assert_ends_early(&missing.encode(), "variant 2 without delivery entries");
     set_variant(&mut missing, [true; 3], 0);
     decode(&missing.encode()).expect("the same bundle as variant 0 decodes");
 
@@ -576,7 +674,7 @@ fn rejects_mismatched_and_unregistered_variants() {
     decode(&bytes).expect("the unchanged encoding decodes");
 }
 
-/// Asserts that `tx` holds delivery fields no encoding can carry, so it has no encoding,
+/// Asserts that `tx` holds delivery entries no encoding can carry, so it has no encoding,
 /// transaction ID, authorizing data commitment or signature digests.
 #[track_caller]
 fn assert_unencodable(tx: &Transaction, case: &str) {
@@ -605,11 +703,11 @@ fn assert_unencodable(tx: &Transaction, case: &str) {
 }
 
 #[test]
-fn only_the_v7_ironwood_bundle_carries_delivery_fields() {
+fn only_the_v7_ironwood_bundle_carries_delivery_entries() {
     let _init_guard = zakura_test::init();
-    let carrying_fields = |mut data: orchard::ShieldedData| {
+    let carrying_entries = |mut data: orchard::ShieldedData| {
         let count = data.actions.len();
-        set_fields(&mut data, empty_fields(count));
+        set_entries(&mut data, entries(1, count));
         data
     };
 
@@ -635,15 +733,15 @@ fn only_the_v7_ironwood_bundle_carries_delivery_fields() {
             "orchard" => {
                 *orchard_shielded_data = orchard_shielded_data
                     .take()
-                    .map(|data| Box::new(carrying_fields(*data)))
+                    .map(|data| Box::new(carrying_entries(*data)))
             }
-            _ => *ironwood_shielded_data = ironwood_shielded_data.take().map(carrying_fields),
+            _ => *ironwood_shielded_data = ironwood_shielded_data.take().map(carrying_entries),
         }
         assert_unencodable(&tx, &format!("v6 {pool}"));
     }
 
     // A v7 Orchard bundle cannot carry them.
-    let mut tx = transaction(&[0], false);
+    let mut tx = transaction(1, None);
     let Transaction::V7 {
         orchard_shielded_data: Some(orchard),
         ..
@@ -651,27 +749,27 @@ fn only_the_v7_ironwood_bundle_carries_delivery_fields() {
     else {
         unreachable!("the vector has an Orchard bundle");
     };
-    **orchard = carrying_fields((**orchard).clone());
+    **orchard = carrying_entries((**orchard).clone());
     assert_unencodable(&tx, "v7 Orchard");
 
     // A v7 Ironwood bundle needs exactly one per action.
-    let tx = transaction(&[0], true);
+    let tx = transaction(1, Some(1));
     assert!(tx.delivery_is_encodable());
     let ironwood = tx.ironwood_shielded_data().expect("Ironwood").clone();
     assert_eq!(
-        ironwood.with_delivery(empty_fields(2).try_into().expect("two fields")),
+        ironwood.with_delivery(entries(1, 2)),
         Err(orchard::DeliveryCountMismatch {
             actions: 1,
-            fields: 2
+            entries: 2
         })
     );
-    assert_unencodable(&transaction_with_extra_action(), "1 field for 2 actions");
+    assert_unencodable(&transaction_with_extra_action(), "1 entry for 2 actions");
 }
 
 /// A delivery-variant transaction whose Ironwood bundle gained an action after its
-/// delivery fields were set, so it has two actions and one field.
+/// delivery entries were set, so it has two actions and one entry.
 fn transaction_with_extra_action() -> Transaction {
-    let mut tx = transaction(&[0], true);
+    let mut tx = transaction(1, Some(1));
     let ironwood = ironwood_mut(&mut tx);
     let action = ironwood.actions.first().clone();
     ironwood.actions = vec![action; 2].try_into().expect("two actions");
@@ -680,68 +778,99 @@ fn transaction_with_extra_action() -> Transaction {
     tx
 }
 
-/// The delivery fields count toward the memory attributed to a bundle and to its
-/// transaction: the boxed list, one slot per field, and each field's bytes.
+/// The delivery entries count toward the memory attributed to a bundle and to its
+/// transaction: the boxed entries and their bytes.
 #[test]
-fn delivery_fields_count_toward_attributed_memory() {
+fn delivery_entries_count_toward_attributed_memory() {
     use crate::memory::{inline_size_bytes, AttributedMemorySize};
 
     let _init_guard = zakura_test::init();
-    let lengths = [32, 0, 1088];
-    let base = transaction(&lengths, false);
-    let with_delivery = transaction(&lengths, true);
-    let field_bytes: u64 = lengths.iter().map(|len| usize_to_u64(*len)).sum();
-    let expected = inline_size_bytes::<crate::serialization::AtLeastOne<Delivery>>()
-        + 3 * inline_size_bytes::<Delivery>()
-        + field_bytes;
-
-    let bundle_size = |tx: &Transaction| {
-        tx.ironwood_shielded_data()
-            .expect("Ironwood")
-            .attributed_memory_size_bytes()
-    };
-    assert_eq!(bundle_size(&with_delivery) - bundle_size(&base), expected);
-    assert_eq!(
-        with_delivery.attributed_memory_size_bytes() - base.attributed_memory_size_bytes(),
-        expected
-    );
+    let base = transaction(3, None);
+    for with_delivery in [
+        transaction(3, Some(1088)),
+        decode(&encode(&transaction(3, Some(1088)))).expect("the encoding decodes"),
+    ] {
+        let expected = inline_size_bytes::<Delivery>() + 3 * 1088;
+        let bundle_size = |tx: &Transaction| {
+            tx.ironwood_shielded_data()
+                .expect("Ironwood")
+                .attributed_memory_size_bytes()
+        };
+        assert_eq!(bundle_size(&with_delivery) - bundle_size(&base), expected);
+        assert_eq!(
+            with_delivery.attributed_memory_size_bytes() - base.attributed_memory_size_bytes(),
+            expected
+        );
+    }
 }
 
-/// A delivery field's `Debug` output shows its length and first bytes only.
+/// The `Debug` output of delivery entries shows their length, their count and the first
+/// bytes only.
 #[test]
 fn delivery_debug_output_is_short() {
-    let field = Delivery::new((0..=255).cycle().take(MAX_DELIVERY_LEN).collect()).expect("fits");
+    let entry: Vec<u8> = (0..=255).cycle().take(MAX_DELIVERY_LEN).collect();
+    let delivery = Delivery::new([&entry, &entry, &entry]).expect("fits");
     assert_eq!(
-        format!("{field:?}"),
-        r#"Delivery { len: 2048, prefix: "0001020304050607" }"#
+        format!("{delivery:?}"),
+        r#"Delivery { entry_len: 2048, entries: 3, prefix: "0001020304050607" }"#
     );
     assert_eq!(
-        format!("{:?}", Delivery::default()),
-        r#"Delivery { len: 0, prefix: "" }"#
+        format!("{:?}", Delivery::new([[0xab]]).expect("one byte")),
+        r#"Delivery { entry_len: 1, entries: 1, prefix: "ab" }"#
     );
 }
 
+/// The checked constructor and deserialization refuse no entries, empty entries, entries
+/// above the maximum and entries of different lengths.
 #[test]
-fn delivery_fields_are_bounded() {
+fn delivery_entries_are_checked() {
     let _init_guard = zakura_test::init();
+    let delivery = entries(MAX_DELIVERY_LEN, 2);
     assert_eq!(
-        Delivery::max_allocation(),
-        orchard::Action::max_allocation()
+        (delivery.entry_len(), delivery.entry_count()),
+        (MAX_DELIVERY_LEN, 2)
     );
-    assert_eq!(
-        usize_to_u64(
-            Delivery::default()
-                .zcash_serialize_to_vec()
-                .expect("Vec")
-                .len()
+    assert_eq!(delivery.entries().len(), 2);
+
+    let none: [Vec<u8>; 0] = [];
+    for (entries, expected) in [
+        (none.to_vec(), DeliveryError::NoEntries),
+        (vec![vec![]], DeliveryError::Empty),
+        (vec![vec![], vec![]], DeliveryError::Empty),
+        (
+            vec![vec![0; MAX_DELIVERY_LEN + 1]],
+            DeliveryError::TooLong {
+                len: MAX_DELIVERY_LEN + 1,
+            },
         ),
-        Delivery::min_serialized_size()
-    );
-    assert!(Delivery::new(vec![0; MAX_DELIVERY_LEN]).is_ok());
-    assert!(Delivery::new(vec![0; MAX_DELIVERY_LEN + 1]).is_err());
-    assert!(
-        serde_json::from_str::<Delivery>(&format!("{:?}", vec![0u8; MAX_DELIVERY_LEN + 1]))
-            .is_err()
+        (
+            vec![vec![0; 3], vec![0; 3], vec![0; 4]],
+            DeliveryError::UnequalLengths {
+                expected: 3,
+                index: 2,
+                len: 4,
+            },
+        ),
+        (
+            vec![vec![0; 3], vec![]],
+            DeliveryError::UnequalLengths {
+                expected: 3,
+                index: 1,
+                len: 0,
+            },
+        ),
+    ] {
+        assert_eq!(Delivery::new(&entries), Err(expected), "{entries:?}");
+        let json = serde_json::to_string(&entries).expect("a list of byte lists");
+        assert!(
+            serde_json::from_str::<Delivery>(&json).is_err(),
+            "{entries:?}"
+        );
+    }
+    let json = serde_json::to_string(&delivery).expect("entries serialize");
+    assert_eq!(
+        serde_json::from_str::<Delivery>(&json).expect("valid entries deserialize"),
+        delivery
     );
 }
 
@@ -754,10 +883,9 @@ proptest! {
     fn delivery_variant_round_trips(tx in Transaction::v7_ironwood_delivery_strategy()) {
         let _init_guard = zakura_test::init();
         let ironwood = tx.ironwood_shielded_data().expect("the strategy adds an Ironwood bundle");
-        prop_assert_eq!(
-            ironwood.delivery().map(<[Delivery]>::len),
-            Some(ironwood.actions.len())
-        );
+        let delivery = ironwood.delivery().expect("the strategy adds delivery entries");
+        prop_assert_eq!(delivery.entry_count(), ironwood.actions.len());
+        prop_assert!(delivery.entries().all(|entry| entry.len() == delivery.entry_len()));
         let bytes = encode(&tx);
         let decoded = decode(&bytes).expect("generated transactions decode");
         prop_assert_eq!(&decoded, &tx);
@@ -767,12 +895,12 @@ proptest! {
     }
 }
 
-/// Deserializing a bundle checks its delivery field count as
+/// Deserializing a bundle checks its delivery entry count as
 /// [`orchard::ShieldedData::with_delivery`] does, so a bundle with too many or too few
-/// fields never reaches the encoder or the digests.
+/// entries never reaches the encoder or the digests.
 #[test]
-fn deserialized_delivery_fields_match_the_actions() {
-    let tx = transaction(&[3, 0, 7], true);
+fn deserialized_delivery_entries_match_the_actions() {
+    let tx = transaction(3, Some(7));
     let Transaction::V7 {
         ironwood_shielded_data: Some(bundle),
         ..
@@ -782,10 +910,10 @@ fn deserialized_delivery_fields_match_the_actions() {
     };
     let json = serde_json::to_value(bundle).expect("a bundle serializes to JSON");
     let decoded: orchard::ShieldedData =
-        serde_json::from_value(json.clone()).expect("a bundle with a field per action decodes");
+        serde_json::from_value(json.clone()).expect("a bundle with an entry per action decodes");
     assert_eq!(&decoded, &**bundle);
 
-    let mut base_tx = transaction(&[3, 0, 7], false);
+    let mut base_tx = transaction(3, None);
     let base = ironwood_mut(&mut base_tx).clone();
     let base_json = serde_json::to_value(&base).expect("a bundle serializes to JSON");
     assert!(base_json.get("delivery").is_none());
@@ -796,21 +924,31 @@ fn deserialized_delivery_fields_match_the_actions() {
 
     for change in [-1, 1] {
         let mut json = json.clone();
-        let fields = json["delivery"]
+        let entries = json["delivery"]
             .as_array_mut()
-            .expect("the delivery fields serialize as a sequence");
+            .expect("the delivery entries serialize as a sequence");
         if change < 0 {
-            fields.pop();
+            entries.pop();
         } else {
-            fields.push(fields[0].clone());
+            entries.push(entries[0].clone());
         }
         let error = serde_json::from_value::<orchard::ShieldedData>(json)
-            .expect_err("a bundle with a different number of fields is refused");
+            .expect_err("a bundle with a different number of entries is refused");
         assert!(
             error
                 .to_string()
-                .contains("3 actions needs 3 delivery fields"),
+                .contains("3 actions needs 3 delivery entries"),
             "{error}"
         );
     }
+
+    // An entry of another length is refused too.
+    let mut json = json.clone();
+    json["delivery"][1]
+        .as_array_mut()
+        .expect("an entry serializes as a sequence of bytes")
+        .pop();
+    let error = serde_json::from_value::<orchard::ShieldedData>(json)
+        .expect_err("entries of different lengths are refused");
+    assert!(error.to_string().contains("entry 1 has 6"), "{error}");
 }

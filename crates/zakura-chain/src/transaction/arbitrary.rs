@@ -192,7 +192,7 @@ impl Transaction {
     ///
     /// The Ironwood bundle, when present, is either variant: a transaction with the
     /// delivery variant is in NU9, which activates it, and any other is in NU8 or NU9.
-    /// A coinbase transaction never has delivery fields.
+    /// A coinbase transaction never has delivery entries.
     /// [`Self::v7_ironwood_delivery_strategy`] always generates the delivery variant.
     ///
     /// [ZIP 248]: https://zips.z.cash/zip-0248
@@ -208,8 +208,9 @@ impl Transaction {
 
     /// Generate a proptest strategy for V7 transactions as [`Self::v7_strategy`] does,
     /// whose Ironwood bundle is always present and is the delivery variant: each of its
-    /// actions has a `delivery` field of up to [`orchard::MAX_DELIVERY_LEN`] bytes. These
-    /// transactions are never coinbase transactions.
+    /// actions has a `delivery` entry, all of one length from 1 to
+    /// [`orchard::MAX_DELIVERY_LEN`] bytes. These transactions are never coinbase
+    /// transactions.
     pub fn v7_ironwood_delivery_strategy() -> BoxedStrategy<Self> {
         Self::v7_strategy_with_ironwood(
             v7_ironwood_delivery_bundle_strategy()
@@ -217,7 +218,7 @@ impl Transaction {
                 .boxed(),
         )
         .prop_filter(
-            "a coinbase transaction cannot carry delivery fields",
+            "a coinbase transaction cannot carry delivery entries",
             |tx| !tx.is_coinbase(),
         )
         .boxed()
@@ -1018,20 +1019,19 @@ impl Arbitrary for VerifiedUnminedTx {
 // Utility functions
 
 /// Generates a v7 Ironwood bundle of the delivery variant: [`v7_ironwood_strategy`]'s
-/// bundle with a `delivery` field of up to [`orchard::MAX_DELIVERY_LEN`] bytes for each
-/// action.
+/// bundle with a `delivery` entry for each action, all of one length.
 fn v7_ironwood_delivery_bundle_strategy() -> BoxedStrategy<orchard::ShieldedData> {
     v7_ironwood_strategy()
         .prop_flat_map(|data| {
             let actions = data.actions.len();
-            (Just(data), vec(any::<orchard::Delivery>(), actions))
+            (
+                Just(data),
+                orchard::Delivery::arbitrary_for_actions(actions),
+            )
         })
         .prop_map(|(data, delivery)| {
-            let delivery = delivery
-                .try_into()
-                .expect("an Ironwood bundle has at least one action");
             data.with_delivery(delivery)
-                .expect("the strategy makes one delivery field per action")
+                .expect("the strategy makes one delivery entry per action")
         })
         .boxed()
 }

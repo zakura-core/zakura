@@ -124,6 +124,34 @@ impl DeliveryChain {
         Ok(block)
     }
 
+    /// Mines `tx`, which pays `fee` zatoshis, in a block from an empty template without
+    /// sending it to the mempool, so only consensus rules check its fee, and checks that
+    /// the node accepts the block as a proposal and as a submission.
+    async fn mine_directly(&mut self, tx: &Transaction, fee: u64) -> Result<Block> {
+        let template = self.node.template().await?;
+        assert!(
+            template.transactions().is_empty(),
+            "the template has no transactions"
+        );
+        let block = with_paid_transaction(&template, &self.net, &self.key, tx, fee)?;
+        assert_eq!(
+            self.node.rpc.propose(&block).await?,
+            BlockProposalResponse::Valid
+        );
+        assert_eq!(
+            self.node.rpc.submit_block_response(&block).await?,
+            SubmitBlockResponse::Accepted
+        );
+        assert_eq!(
+            self.node.call("getbestblockhash", "[]".to_owned()).await?,
+            Value::from(block.hash().to_string()),
+        );
+        self.tip += 1;
+        assert_eq!(block.coinbase_height(), Some(Height(self.tip)));
+        self.tree.add_block(&block)?;
+        Ok(block)
+    }
+
     /// Returns the test key's output in the next coinbase that is spendable in the next
     /// block and not handed out yet.
     async fn coin(&mut self) -> Result<Coin> {
@@ -348,15 +376,63 @@ fn with_zero_entry_length(tx: &Transaction) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Returns `block` with `tx` appended and its header roots recomputed for the changed
-/// transactions, from the `template` it was made from.
+/// Returns the block of `template` with `tx` appended and its header roots recomputed for
+/// the changed transactions.
 fn with_transaction(
     template: &BlockTemplateResponse,
     net: &Network,
     tx: &Transaction,
 ) -> Result<Block> {
-    let mut block =
-        proposal_block_from_template(template, BlockTemplateTimeSource::default(), net)?;
+    let block = proposal_block_from_template(template, BlockTemplateTimeSource::default(), net)?;
+    Ok(with_appended(template, block, tx))
+}
+
+/// Returns the block of `template`, which has no transactions, with `tx` appended and a
+/// coinbase that collects `tx`'s fee of `fee` zatoshis: it pays the ZIP 235 contribution
+/// and gives the rest to `key`, the miner.
+fn with_paid_transaction(
+    template: &BlockTemplateResponse,
+    net: &Network,
+    key: &TestKey,
+    tx: &Transaction,
+    fee: u64,
+) -> Result<Block> {
+    let block =
+        template_block_with_coinbase(template, net, |coinbase| collect_fee(coinbase, key, fee))?;
+    Ok(with_appended(template, block, tx))
+}
+
+/// Has the v7 `coinbase` of a block without other transactions collect `fee` zatoshis of
+/// fees, burn their ZIP 235 contribution, and pay the rest to `key`.
+fn collect_fee(coinbase: &mut Transaction, key: &TestKey, fee: u64) -> Result<()> {
+    let Transaction::V7 {
+        outputs, v7_fields, ..
+    } = coinbase
+    else {
+        return Err(eyre!("the template's coinbase is v7"));
+    };
+    let delta = |zatoshis: i64| Amount::<NegativeAllowed>::try_from(zatoshis);
+    let deltas = &mut v7_fields.value_deltas;
+    assert_eq!(deltas.fee, delta(0)?, "the template collects no fees");
+    let fee = i64::try_from(fee)?;
+    let contribution = fee * NSM_FEE_TENTHS / 10;
+    let miner_share = fee - contribution;
+    deltas.fee = delta(fee)?;
+    deltas.coinbase = (deltas.coinbase - delta(contribution)?)?;
+    // The transparent delta pays the coinbase's outputs.
+    deltas.transparent = (deltas.transparent - delta(miner_share)?)?;
+    let miner = outputs
+        .iter_mut()
+        .find(|output| output.lock_script == key.address().script())
+        .ok_or_else(|| eyre!("the coinbase pays the test key"))?;
+    let value = Amount::<NonNegative>::try_from(i64::from(miner.value()) + miner_share)?;
+    *miner = Output::new(value, miner.lock_script.clone());
+    Ok(())
+}
+
+/// Returns `block`, made from `template`, with `tx` appended and its header roots
+/// recomputed for the changed transactions.
+fn with_appended(template: &BlockTemplateResponse, mut block: Block, tx: &Transaction) -> Block {
     block.transactions.push(Arc::new(tx.clone()));
     let merkle_root: merkle::Root = block.transactions.iter().collect();
     let commitment = ChainHistoryBlockTxAuthCommitmentHash::from_commitments(
@@ -366,7 +442,7 @@ fn with_transaction(
     let header = Arc::make_mut(&mut block.header);
     header.merkle_root = merkle_root;
     header.commitment_bytes = commitment.bytes_in_serialized_order().into();
-    Ok(block)
+    block
 }
 
 impl Node {
@@ -565,19 +641,19 @@ pub(crate) async fn delivery_variant_is_mined_and_read_back_after_nu9_test() -> 
 
 /// A `(4, 2)` transaction that pays this node's marginal fee for each of its actions but
 /// not for its delivery chunks underpays by exactly those chunks, so the mempool rejects
-/// it. The same transaction paying for the chunks too is accepted and mined from a block
-/// template.
+/// it. The fee rule is policy, not consensus: a block holding that transaction is valid.
+/// A transaction paying for the chunks too is accepted by the mempool and mined from a
+/// block template.
 pub(crate) async fn delivery_transaction_pays_for_its_delivery_chunks_test() -> Result<()> {
     use zakura_chain::transaction::{zip317, UnminedTx};
 
     let _init_guard = zakura_test::init();
     tokio::time::timeout(TEST_TIMEOUT, async {
-        let mut chain = DeliveryChain::start(2, 1).await?;
-        let coin = chain.coin().await?;
-        let build = |chain: &DeliveryChain, fee: Fee| {
+        let mut chain = DeliveryChain::start(2, 2).await?;
+        let build = |chain: &DeliveryChain, coin: &Coin, fee: Fee| {
             chain.transfer_on(
                 &chain.net,
-                &[Source::Coin(&coin)],
+                &[Source::Coin(coin)],
                 &[pay(&IronwoodKey::new(1), entry(1088, 1))],
                 &Variant::Delivery(1088),
                 2,
@@ -586,14 +662,15 @@ pub(crate) async fn delivery_transaction_pays_for_its_delivery_chunks_test() -> 
         };
 
         // Two actions with 1,088-byte entries add four logical actions each.
-        let probe = build(&chain, Fee::Standard)?;
+        let coin = chain.coin().await?;
+        let probe = build(&chain, &coin, Fee::Standard)?;
         let chunks = u32::try_from(zip317::delivery_chunks(&probe.tx))?;
         assert_eq!(chunks, 8);
         let actions = zip317::conventional_actions(&probe.tx);
         let marginal = zip317::MARGINAL_FEE;
 
         let per_action = u64::from(actions - chunks) * marginal;
-        let underpaying = build(&chain, Fee::Exact(per_action))?;
+        let underpaying = build(&chain, &coin, Fee::Exact(per_action))?;
         assert_eq!(zip317::conventional_actions(&underpaying.tx), actions);
         assert_eq!(
             zip317::unpaid_actions(
@@ -609,7 +686,12 @@ pub(crate) async fn delivery_transaction_pays_for_its_delivery_chunks_test() -> 
         );
         assert!(mempool(&chain.node).await?.is_empty());
 
-        let paying = build(&chain, Fee::Exact(u64::from(actions) * marginal))?;
+        // A block holding the underpaying transaction is valid.
+        chain.mine_directly(&underpaying.tx, per_action).await?;
+        chain.assert_reads_back(&underpaying).await?;
+
+        let coin = chain.coin().await?;
+        let paying = build(&chain, &coin, Fee::Exact(u64::from(actions) * marginal))?;
         assert_eq!(zip317::conventional_actions(&paying.tx), actions);
         chain.mine(&[&paying.tx]).await?;
         chain.assert_reads_back(&paying).await?;

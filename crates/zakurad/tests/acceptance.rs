@@ -2761,7 +2761,7 @@ async fn regtest_delivery_variant_is_mined_and_read_back_after_nu9() -> Result<(
 }
 
 /// A `(4, 2)` transaction that does not pay for its delivery chunks is rejected by the
-/// mempool, and is mined once it pays for them.
+/// mempool but valid in a block, and one that pays for them is mined from a template.
 #[tokio::test(flavor = "multi_thread")]
 async fn regtest_delivery_transaction_pays_for_its_delivery_chunks() -> Result<()> {
     common::zip248::delivery::delivery_transaction_pays_for_its_delivery_chunks_test().await

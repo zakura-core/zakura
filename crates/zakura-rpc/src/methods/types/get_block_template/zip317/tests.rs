@@ -680,3 +680,156 @@ fn excludes_txs_in_frozen_pools() {
         ids(&[&sapling_tx, &independent_tx, &dependent_tx])
     );
 }
+
+/// A NU9 v7 transaction whose Ironwood bundle has two actions, with 1,088-byte delivery
+/// entries when `delivery` is set. Its proof and signatures are placeholders.
+fn ironwood_v7_tx(delivery: bool) -> transaction::UnminedTx {
+    use proptest::{
+        prelude::any,
+        strategy::{Strategy, ValueTree},
+        test_runner::TestRunner,
+    };
+    use zakura_chain::{
+        ironwood,
+        orchard::{self, tree},
+        parameters::NetworkUpgrade,
+        primitives::Halo2Proof,
+        transaction::{
+            v7::{V7Fields, ValueDeltas},
+            LockTime, Transaction,
+        },
+    };
+
+    let action = any::<ironwood::Action>()
+        .new_tree(&mut TestRunner::deterministic())
+        .expect("the action strategy creates a value")
+        .current();
+    let actions: Vec<_> = (0..2)
+        .map(|_| ironwood::AuthorizedAction {
+            action: action.clone(),
+            spend_auth_sig: [0u8; 64].into(),
+        })
+        .collect();
+    let mut bundle = ironwood::ShieldedData::new(
+        orchard::Flags::ENABLE_SPENDS,
+        Amount::zero(),
+        tree::Root::default(),
+        Halo2Proof(vec![0; 7264]),
+        actions.try_into().expect("two actions"),
+        [0u8; 64].into(),
+    );
+    if delivery {
+        bundle = bundle
+            .with_delivery(
+                ironwood::Delivery::new([[0xd1; 1088], [0xd2; 1088]]).expect("valid entries"),
+            )
+            .expect("one entry per action");
+    }
+    std::sync::Arc::new(Transaction::V7 {
+        network_upgrade: NetworkUpgrade::Nu9,
+        lock_time: LockTime::unlocked(),
+        expiry_height: Height(0),
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        sapling_shielded_data: None,
+        orchard_shielded_data: None,
+        ironwood_shielded_data: Some(Box::new(bundle)),
+        v7_fields: Box::new(V7Fields {
+            value_deltas: ValueDeltas::default(),
+            coinbase: None,
+            pq_inputs: Vec::new(),
+            pq_outputs: Vec::new(),
+        }),
+    })
+    .into()
+}
+
+/// The unpaid actions that the block template checks, and the fee-weight ratio that the
+/// mempool keeps with each transaction, count the delivery chunks of a `(4, 2)` bundle:
+/// four for each 1,088-byte entry.
+///
+/// Paying the marginal fee for its two actions, a `(4, 0)` transaction is selected, while
+/// the `(4, 2)` one has eight unpaid actions, a fifth of the ratio, and is left out of the
+/// template, as the mempool would refuse it. Paying for its chunks too, it is selected.
+#[test]
+fn template_selection_counts_delivery_chunks() {
+    use transaction::{
+        zip317::{self, MARGINAL_FEE},
+        VerifiedUnminedTx,
+    };
+
+    let base = ironwood_v7_tx(false);
+    let delivery = ironwood_v7_tx(true);
+    assert_eq!(zip317::conventional_actions(base.transaction()), 2);
+    assert_eq!(zip317::conventional_actions(delivery.transaction()), 10);
+
+    let verify = |tx: &transaction::UnminedTx, fee: u64| {
+        VerifiedUnminedTx::new(
+            tx.clone(),
+            Amount::try_from(fee).expect("a small fee"),
+            0,
+            0,
+            std::sync::Arc::new(Vec::new()),
+        )
+    };
+    let miner_params = MinerParams::from(MinerAddress::from(TransparentAddress::PublicKeyHash(
+        [0x7e; 20],
+    )));
+    let select = |txs: Vec<transaction::VerifiedUnminedTx>| {
+        let selected = select_mempool_transactions(
+            &Network::Mainnet,
+            Height(1_000_000),
+            &miner_params,
+            None,
+            txs,
+            TransactionDependencies::default(),
+            None,
+        )
+        .expect("block template is valid");
+        selected
+            .into_iter()
+            .map(|(_, tx)| tx.transaction.id().mined_id())
+            .collect::<Vec<_>>()
+    };
+
+    // Each pays the marginal fee for its two actions.
+    let per_action = 2 * MARGINAL_FEE;
+    let paid_base = verify(&base, per_action).expect("the base transaction pays its fee");
+    assert_eq!(paid_base.unpaid_actions, 0);
+    assert_eq!(paid_base.fee_weight_ratio, 1.0);
+    assert_eq!(
+        verify(&delivery, per_action).err(),
+        Some(zip317::Error::UnpaidActions),
+        "the mempool refuses the delivery transaction",
+    );
+    // The same transaction with the counts the mempool computes for it.
+    let fee = Amount::try_from(per_action).expect("a small fee");
+    let underpaid = VerifiedUnminedTx {
+        transaction: delivery.clone(),
+        miner_fee: fee,
+        legacy_sigop_count: 0,
+        p2sh_sigop_count: 0,
+        fee_weight_ratio: zip317::conventional_fee_weight_ratio(&delivery, fee),
+        conventional_actions: zip317::conventional_actions(delivery.transaction()),
+        unpaid_actions: zip317::unpaid_actions(&delivery, fee),
+        time: None,
+        height: None,
+        spent_outputs: std::sync::Arc::new(Vec::new()),
+    };
+    assert_eq!(underpaid.unpaid_actions, 8);
+    assert_eq!(underpaid.fee_weight_ratio, 0.2);
+    assert_eq!(
+        select(vec![underpaid, paid_base.clone()]),
+        [base.id().mined_id()]
+    );
+
+    // Paying for the chunks too, the delivery transaction is selected beside the other.
+    let paid_delivery =
+        verify(&delivery, 10 * MARGINAL_FEE).expect("the delivery transaction pays its fee");
+    assert_eq!(paid_delivery.unpaid_actions, 0);
+    assert_eq!(paid_delivery.fee_weight_ratio, 1.0);
+    assert_eq!(
+        select(vec![paid_delivery, paid_base]),
+        [delivery.id().mined_id(), base.id().mined_id()]
+    );
+}

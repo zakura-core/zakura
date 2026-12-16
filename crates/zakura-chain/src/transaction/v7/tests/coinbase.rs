@@ -10,12 +10,12 @@ use crate::{
 };
 
 use super::{
-    decode, drop_input, rejection::coinbase_payload, transparent_effects, transparent_envelope,
-    Envelope,
+    super::codec::SIGHASH_INFO_V0, compact_size, decode, drop_input, encode, is_null_prevout,
+    rejection::coinbase_payload, transparent_effects, transparent_envelope, usize_to_u64, Envelope,
 };
 
 /// The encoding of the null previous output.
-fn null_outpoint() -> [u8; 36] {
+pub(super) fn null_outpoint() -> [u8; 36] {
     transparent::OutPoint::NULL
         .zcash_serialize_to_vec()
         .expect("an outpoint serializes to a vector")
@@ -53,21 +53,45 @@ fn v7_coinbase_bundle_makes_a_coinbase_transaction() {
     assert!(tx.inputs().is_empty());
 }
 
+/// A null previous output does not make a v7 transaction a coinbase transaction: the
+/// decoder rejects it, whatever its scriptSig, and the nearest valid previous outputs
+/// decode as spends.
 #[test]
-fn v7_null_prevout_is_a_prevout_input() {
+fn v7_null_prevout_is_not_a_coinbase_input() {
     let _init_guard = zakura_test::init();
 
-    let tx = decode(&transparent_envelope(null_outpoint()).encode())
-        .expect("a v7 transaction spending the null previous output decodes");
-    let [input] = tx.inputs() else {
-        panic!("one input");
-    };
-    assert!(matches!(input, transparent::Input::PrevOut { .. }));
-    assert_eq!(input.outpoint(), Some(transparent::OutPoint::NULL));
-    assert!(!tx.is_coinbase());
-    assert!(tx.is_valid_non_coinbase());
-    assert_eq!(tx.coinbase_height(), None);
-    assert_eq!(tx.v7_coinbase(), None);
+    // A scriptSig that encodes a coinbase height, which earlier versions read from a
+    // coinbase input, and one that does not.
+    for script_sig in [&[0x51][..], &[0x01, 0x02]] {
+        let mut envelope = transparent_envelope(null_outpoint());
+        let mut auth = SIGHASH_INFO_V0.to_vec();
+        auth.extend(compact_size(usize_to_u64(script_sig.len())));
+        auth.extend_from_slice(script_sig);
+        *envelope.auth_mut(0) = auth;
+        assert!(
+            is_null_prevout(&decode(&envelope.encode())),
+            "scriptSig {script_sig:?}"
+        );
+    }
+
+    // The null previous output with one bit of its index or its hash changed.
+    let mut index = null_outpoint();
+    index[35] ^= 0x80;
+    let mut hash = null_outpoint();
+    hash[0] ^= 1;
+    for outpoint in [index, hash] {
+        let bytes = transparent_envelope(outpoint).encode();
+        let tx = decode(&bytes).expect("a non-null previous output decodes");
+        assert_eq!(encode(&tx), bytes);
+        let [input] = tx.inputs() else {
+            panic!("one input");
+        };
+        assert!(matches!(input, transparent::Input::PrevOut { .. }));
+        assert!(!tx.is_coinbase());
+        assert!(tx.is_valid_non_coinbase());
+        assert_eq!(tx.coinbase_height(), None);
+        assert_eq!(tx.v7_coinbase(), None);
+    }
 }
 
 #[test]

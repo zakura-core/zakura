@@ -43,6 +43,15 @@ fn is_coinbase_sapling_spends<T>(result: &Result<T, SerializationError>) -> bool
     )
 }
 
+/// Returns `true` if `result` is the rejection of a transparent input that spends the null
+/// previous output.
+fn is_null_prevout<T>(result: &Result<T, SerializationError>) -> bool {
+    matches!(
+        result,
+        Err(SerializationError::Parse(message)) if *message == super::codec::NULL_PREVOUT
+    )
+}
+
 /// Returns the transaction that a known-answer vector encodes.
 fn vector_transaction(bytes: &[u8]) -> Transaction {
     decode(bytes).expect("vectors decode")

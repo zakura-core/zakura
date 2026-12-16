@@ -581,8 +581,9 @@ fn v7_coinbase_must_not_spend_transparent_outputs() {
     );
 }
 
-/// A v7 transfer whose second input spends the null previous output, which a v7
-/// transaction decodes as a spend, with the known output its first input spends.
+/// A v7 transfer whose second input spends the null previous output, which the v7
+/// decoder rejects but a transaction built in memory can hold, with the known output its
+/// first input spends.
 fn spends_the_null_prevout() -> (
     Transaction,
     HashMap<transparent::OutPoint, transparent::OrderedUtxo>,

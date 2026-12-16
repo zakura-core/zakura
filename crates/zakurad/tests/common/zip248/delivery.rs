@@ -10,7 +10,6 @@
 
 use std::time::Instant;
 
-use orchard::builder::delivery::NonPaymentEntry;
 use zakura_state::constants::MAX_BLOCK_REORG_HEIGHT;
 
 use super::{
@@ -44,12 +43,6 @@ fn nu9_regtest(nu9: u32) -> Network {
 /// An entry of `len` bytes, each `fill`, so that entries of the same length differ.
 fn entry(len: usize, fill: u8) -> Vec<u8> {
     vec![fill; len]
-}
-
-/// The delivery variant whose entries are all `len` bytes long: the payments' entries,
-/// which must have that length, and random filler for every other action.
-fn delivery_of(len: usize) -> Variant {
-    Variant::Delivery(NonPaymentEntry::Random { len })
 }
 
 /// A payment of [`PAYMENT`] to `to`, whose action carries `entry`.
@@ -258,9 +251,9 @@ async fn assert_reads_back(node: &Node, built: &CommonBuilt) -> Result<()> {
     Ok(())
 }
 
-/// Checks that `fields`, in action order, hold each requested payment entry once and the
-/// filler in every other action. The builder shuffles the actions, so the payments' fields
-/// can be in any order.
+/// Checks that `fields`, in action order, hold each requested payment entry once and
+/// filler of the requested length in every other action. The builder shuffles the
+/// actions, so the payments' entries can be in any order.
 fn assert_fields_follow_request(fields: &[Vec<u8>], requested: &RequestedDelivery) {
     let mut unmatched: Vec<&Vec<u8>> = fields.iter().collect();
     for (index, entry) in requested.payments.iter().enumerate() {
@@ -271,23 +264,11 @@ fn assert_fields_follow_request(fields: &[Vec<u8>], requested: &RequestedDeliver
         unmatched.swap_remove(position);
     }
     for field in unmatched {
-        match &requested.filler {
-            NonPaymentEntry::Empty => assert!(field.is_empty(), "a non-payment entry is empty"),
-            NonPaymentEntry::Fixed(bytes) => {
-                assert_eq!(
-                    field.as_slice(),
-                    bytes.as_bytes(),
-                    "a non-payment entry is fixed"
-                )
-            }
-            NonPaymentEntry::Random { len } => {
-                assert_eq!(
-                    field.len(),
-                    *len,
-                    "a non-payment entry has the filler length"
-                )
-            }
-        }
+        assert_eq!(
+            field.len(),
+            requested.entry_len,
+            "a non-payment entry has the requested length"
+        );
     }
 }
 
@@ -467,7 +448,7 @@ pub(crate) async fn delivery_variant_is_rejected_before_nu9_test() -> Result<()>
             &early_net,
             &[Source::Coin(&coin)],
             &[pay(&recipient, entry(32, 0xe1))],
-            &delivery_of(32),
+            &Variant::Delivery(32),
             2,
             Fee::Standard,
         )?;
@@ -536,7 +517,7 @@ pub(crate) async fn delivery_variant_is_mined_and_read_back_after_nu9_test() -> 
                     pay(&IronwoodKey::new(fill), entry(len, fill)),
                     pay(&IronwoodKey::new(fill), entry(len, fill.wrapping_add(100))),
                 ],
-                &delivery_of(len),
+                &Variant::Delivery(len),
                 3,
             )?);
         }
@@ -546,7 +527,7 @@ pub(crate) async fn delivery_variant_is_mined_and_read_back_after_nu9_test() -> 
         let one_length = chain.transfer(
             &[Source::Coin(&coin)],
             &[pay(&IronwoodKey::new(9), entry(32, 9))],
-            &delivery_of(32),
+            &Variant::Delivery(32),
             2,
         )?;
         let message = chain
@@ -598,7 +579,7 @@ pub(crate) async fn delivery_transaction_pays_for_its_delivery_chunks_test() -> 
                 &chain.net,
                 &[Source::Coin(&coin)],
                 &[pay(&IronwoodKey::new(1), entry(1088, 1))],
-                &delivery_of(1088),
+                &Variant::Delivery(1088),
                 2,
                 fee,
             )
@@ -656,7 +637,7 @@ pub(crate) async fn block_mixes_delivery_base_and_transparent_transactions_test(
             built.push(chain.transfer(
                 &[Source::Coin(&coin)],
                 &payments,
-                &delivery_of(len),
+                &Variant::Delivery(len),
                 actions,
             )?);
         }
@@ -731,7 +712,7 @@ pub(crate) async fn delivery_notes_are_spent_later_test() -> Result<()> {
                     ..pay(&owner, entry(40, 2))
                 },
             ],
-            &delivery_of(40),
+            &Variant::Delivery(40),
             2,
         )?;
         chain.mine(&[&shield.tx]).await?;
@@ -741,7 +722,7 @@ pub(crate) async fn delivery_notes_are_spent_later_test() -> Result<()> {
         let into_delivery = chain.transfer(
             &[Source::Note(&notes[0])],
             &[pay(&next_owner, entry(2048, 0xd2))],
-            &delivery_of(2048),
+            &Variant::Delivery(2048),
             2,
         )?;
         let into_base = chain.transfer(
@@ -813,8 +794,8 @@ pub(crate) async fn delivery_fields_survive_a_restart_test() -> Result<()> {
 
         let mut built = Vec::new();
         for (variant, lengths) in [
-            (delivery_of(2048), vec![2048, 2048]),
-            (delivery_of(1), vec![1, 1]),
+            (Variant::Delivery(2048), vec![2048, 2048]),
+            (Variant::Delivery(1), vec![1, 1]),
             (Variant::Base, vec![0]),
         ] {
             let coin = chain.coin().await?;
@@ -836,7 +817,7 @@ pub(crate) async fn delivery_fields_survive_a_restart_test() -> Result<()> {
         let spend = chain.transfer(
             &[Source::Note(&notes[0])],
             &[pay(&IronwoodKey::new(2), entry(253, 2))],
-            &delivery_of(253),
+            &Variant::Delivery(253),
             2,
         )?;
         chain.mine(&[&spend.tx]).await?;
@@ -863,7 +844,7 @@ pub(crate) async fn delivery_fields_survive_a_restart_test() -> Result<()> {
         let after = chain.transfer(
             &[Source::Note(&notes[0])],
             &[pay(&IronwoodKey::new(3), entry(1, 3))],
-            &delivery_of(1),
+            &Variant::Delivery(1),
             2,
         )?;
         chain.mine(&[&after.tx]).await?;
@@ -887,7 +868,12 @@ pub(crate) async fn delivery_fields_survive_a_restart_from_the_finalized_state_t
         let payments: Vec<_> = (1u8..=3)
             .map(|fill| pay(&IronwoodKey::new(fill), entry(1088, fill)))
             .collect();
-        let built = chain.transfer(&[Source::Coin(&coin)], &payments, &delivery_of(1088), 4)?;
+        let built = chain.transfer(
+            &[Source::Coin(&coin)],
+            &payments,
+            &Variant::Delivery(1088),
+            4,
+        )?;
         chain.mine(&[&built.tx]).await?;
         let mined_at = Height(chain.tip);
 
@@ -930,7 +916,7 @@ pub(crate) async fn delivery_transactions_across_a_reorg_below_nu9_test() -> Res
         chain.generate(NU9 - 1 - chain.tip).await?;
         assert_eq!(chain.next_height(), Height(NU9));
         let owner = IronwoodKey::new(1);
-        let delivery = delivery_of(100);
+        let delivery = Variant::Delivery(100);
 
         // Block NU9 mines a (4, 2) and a (4, 0) transaction.
         let mut coins = Vec::new();

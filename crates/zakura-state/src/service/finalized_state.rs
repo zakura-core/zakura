@@ -83,6 +83,7 @@ pub(crate) mod commitment_aux_verify;
 mod disk_db;
 mod disk_format;
 pub(super) mod header_chain;
+mod shielded_pool_freeze;
 pub(crate) mod static_file;
 pub mod treestate_artifact;
 pub mod treestate_export;
@@ -124,6 +125,7 @@ pub use header_chain::{
 };
 #[cfg(any(test, feature = "header-fuzz"))]
 pub use header_chain::{replay_recovery_rows_bytes, RecoveryRowsReplaySummary};
+pub use shielded_pool_freeze::StoredChainFreezeError;
 pub(crate) use treestate_artifact::{
     embedded_historical_frontier_artifact, embedded_historical_subtrees,
 };

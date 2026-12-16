@@ -39,7 +39,7 @@ use zakura_chain::{
     block::{self, HeightDiff},
     diagnostic::CodeTimer,
     parallel::commitment_aux::BlockCommitmentRoots,
-    parameters::{Network, NetworkUpgrade},
+    parameters::{Network, NetworkUpgrade, ShieldedPoolFreezes},
     serialization::ZcashSerialize,
     subtree::{NoteCommitmentSubtreeData, NoteCommitmentSubtreeIndex},
 };
@@ -424,10 +424,35 @@ impl StateService {
     // The 1,000-block reorg bound fits every supported usize target.
     const FAILED_ANCESTOR_LIMIT: usize = MAX_BLOCK_REORG_HEIGHT as usize * 2;
 
+    /// Creates a new state service for the state `config` and `network`, with the shielded pool
+    /// freeze heights built into this release for `network`.
+    ///
+    /// See [`Self::new_with_shielded_pool_freezes`].
+    #[cfg(any(test, feature = "proptest-impl"))]
+    pub async fn new(
+        config: Config,
+        network: &Network,
+        max_checkpoint_height: block::Height,
+        checkpoint_verify_concurrency_limit: usize,
+    ) -> Result<InitializedState<Self>, StateInitError> {
+        Self::new_with_shielded_pool_freezes(
+            config,
+            network,
+            max_checkpoint_height,
+            ShieldedPoolFreezes::builtin(network),
+            checkpoint_verify_concurrency_limit,
+        )
+        .await
+    }
+
     /// Creates a new state service for the state `config` and `network`.
     ///
     /// Uses the `max_checkpoint_height` and `checkpoint_verify_concurrency_limit`
     /// to work out when it is near the final checkpoint.
+    ///
+    /// The chain tip change resets at the `shielded_pool_freezes` heights, and the non-finalized
+    /// state doesn't restore a backup block in a frozen pool, so the freeze heights must be the
+    /// ones that the verifiers apply.
     ///
     /// Returns the state services and update receivers in [`InitializedState`].
     ///
@@ -435,10 +460,11 @@ impl StateService {
     ///
     /// Returns a [`StateInitError`] if historical tree derivation is misconfigured or its
     /// frontier artifact cannot be loaded.
-    pub async fn new(
+    async fn new_with_shielded_pool_freezes(
         config: Config,
         network: &Network,
         max_checkpoint_height: block::Height,
+        shielded_pool_freezes: ShieldedPoolFreezes,
         checkpoint_verify_concurrency_limit: usize,
     ) -> Result<InitializedState<Self>, StateInitError> {
         let (finalized_state, finalized_tip, historical_trees, timer) = {
@@ -509,6 +535,7 @@ impl StateService {
                     &finalized_state.db,
                     is_finalized_tip_past_max_checkpoint,
                     config.debug_skip_non_finalized_state_backup_task,
+                    shielded_pool_freezes,
                 )
                 .await;
 
@@ -529,6 +556,7 @@ impl StateService {
 
         let (chain_tip_sender, latest_chain_tip, chain_tip_change) =
             ChainTipSender::new(initial_tip, network);
+        let chain_tip_change = chain_tip_change.with_shielded_pool_freezes(shielded_pool_freezes);
         let (chain_tip_sender, block_announcements) = chain_tip_sender.with_block_announcements();
 
         let finalized_state_for_writing = finalized_state.clone();
@@ -3960,16 +3988,37 @@ pub async fn init(
     max_checkpoint_height: block::Height,
     checkpoint_verify_concurrency_limit: usize,
 ) -> Result<InitializedState<BoxService<Request, Response, BoxError>>, StateInitError> {
+    init_with_shielded_pool_freezes(
+        config,
+        network,
+        max_checkpoint_height,
+        ShieldedPoolFreezes::builtin(network),
+        checkpoint_verify_concurrency_limit,
+    )
+    .await
+}
+
+/// Initializes the state like [`init`], with `shielded_pool_freezes`.
+///
+/// See [`StateService::new_with_shielded_pool_freezes`].
+async fn init_with_shielded_pool_freezes(
+    config: Config,
+    network: &Network,
+    max_checkpoint_height: block::Height,
+    shielded_pool_freezes: ShieldedPoolFreezes,
+    checkpoint_verify_concurrency_limit: usize,
+) -> Result<InitializedState<BoxService<Request, Response, BoxError>>, StateInitError> {
     let InitializedState {
         state,
         read_state,
         latest_chain_tip,
         chain_tip_change,
         block_announcements,
-    } = StateService::new(
+    } = StateService::new_with_shielded_pool_freezes(
         config,
         network,
         max_checkpoint_height,
+        shielded_pool_freezes,
         checkpoint_verify_concurrency_limit,
     )
     .await?;
@@ -3986,6 +4035,10 @@ pub async fn init(
 /// Initialize state and return the separate capability used to seal completion-gated body
 /// evidence before it enters the general-purpose state request service.
 ///
+/// The returned [`ChainTipChange`] resets at the `shielded_pool_freezes` heights, and the state
+/// doesn't restore a non-finalized backup block in a frozen pool. They must be the freeze heights
+/// that the verifiers apply.
+///
 /// # Errors
 ///
 /// Returns a [`StateInitError`] if historical tree derivation is misconfigured or its frontier
@@ -3994,6 +4047,7 @@ pub async fn init_with_header_chain_body_evidence(
     config: Config,
     network: &Network,
     max_checkpoint_height: block::Height,
+    shielded_pool_freezes: ShieldedPoolFreezes,
     checkpoint_verify_concurrency_limit: usize,
 ) -> Result<
     (
@@ -4002,10 +4056,11 @@ pub async fn init_with_header_chain_body_evidence(
     ),
     StateInitError,
 > {
-    let initialized = init(
+    let initialized = init_with_shielded_pool_freezes(
         config,
         network,
         max_checkpoint_height,
+        shielded_pool_freezes,
         checkpoint_verify_concurrency_limit,
     )
     .await?;

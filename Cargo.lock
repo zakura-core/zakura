@@ -3570,7 +3570,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4cb469933bd072f1a076047f2c26b53d41c9e7bb991ba677a80a79671d4a51ec"
 dependencies = [
  "blake2b_simd",
- "chacha20poly1305",
  "corez",
  "getset",
  "hex",

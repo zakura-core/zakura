@@ -2730,6 +2730,12 @@ async fn regtest_v7_ironwood_round_trip() -> Result<()> {
     common::zip248::v7_ironwood_round_trip_test().await
 }
 
+/// Recovers from a failed Ironwood freeze on Regtest by moving its height and restarting.
+#[tokio::test(flavor = "multi_thread")]
+async fn regtest_shielded_pool_freeze_recovers_after_restart() -> Result<()> {
+    common::zip248::shielded_pool_freeze_recovers_after_restart_test().await
+}
+
 #[cfg(feature = "indexer-rpc")]
 #[tokio::test(flavor = "multi_thread")]
 async fn trusted_chain_sync_handles_forks_correctly() -> Result<()> {

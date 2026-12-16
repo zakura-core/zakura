@@ -119,12 +119,30 @@ enum Outcome {
 }
 
 /// Decodes `bytes` with both decoders, returning a description of any divergence other
-/// than the three known ones.
+/// than the three known ones. When both accept the bytes, they must also agree on the
+/// transaction ID and the authorizing data digest.
 fn compare(bytes: &[u8]) -> Result<Outcome, String> {
     let zakura = decode(bytes);
     let common = common_read(bytes);
     match (&zakura, &common) {
-        (Ok(_), Ok(_)) => Ok(Outcome::BothAccept),
+        (Ok(tx), Ok(common)) => {
+            let txids = (tx.hash().0, *common.txid().as_ref());
+            let auth_digests = (
+                tx.auth_digest().map(|digest| digest.0),
+                <[u8; 32]>::try_from(common.auth_commitment().as_bytes()).ok(),
+            );
+            if txids.0 != txids.1 || auth_digests.0 != auth_digests.1 {
+                return Err(format!(
+                    "both accept, but zakura has txid {} and auth digest {:?}, and \
+                     zcash_primitives has txid {} and auth digest {:?}",
+                    hex::encode(txids.0),
+                    auth_digests.0.map(hex::encode),
+                    hex::encode(txids.1),
+                    auth_digests.1.map(hex::encode),
+                ));
+            }
+            Ok(Outcome::BothAccept)
+        }
         (Err(_), Err(_)) => Ok(Outcome::BothReject),
         (Ok(tx), Err(error)) if has_invalid_rk(tx) && is_invalid_rk_error(error) => {
             Ok(Outcome::InvalidRk)

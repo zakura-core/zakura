@@ -262,6 +262,28 @@ impl ZakuraDb {
     }
 }
 
+impl ZakuraDb {
+    /// Lowers the tip of the freeze check record to `new_tip` before a rollback to it, if the
+    /// record covers the finalized chain up to a higher block.
+    ///
+    /// The rolled back chain is a prefix of the chain that the record covers. Call this before the
+    /// rollback commits: after it, the record's tip isn't in the finalized chain, so a later start
+    /// can't tell that the record covers the new tip.
+    pub(super) fn shorten_shielded_pool_freeze_check(&self, new_tip: (Height, block::Hash)) {
+        let path = self.path().join(CHECKED_FREEZES_FILE_NAME);
+        let Some(mut record) = CheckedFreezes::read(&path) else {
+            return;
+        };
+        if record
+            .tip
+            .is_some_and(|(height, hash)| height > new_tip.0 && self.hash(height) == Some(hash))
+        {
+            record.tip = Some(new_tip);
+            record.write(path);
+        }
+    }
+}
+
 impl ReadStateService {
     /// Checks that no finalized block at or above a freeze height in `shielded_pool_freezes` has
     /// a component in the frozen pool, and records the check next to the database.

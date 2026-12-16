@@ -12,6 +12,7 @@ use zakura_chain::{
 };
 
 use crate::{
+    service::finalized_state::RollbackFinalizedStateOptions,
     service::finalized_state::{
         disk_db::WriteDisk, DiskWriteBatch, FinalizedState, PRUNING_METADATA,
     },
@@ -356,6 +357,60 @@ fn checks_skip_the_blocks_that_a_previous_check_covered() {
         check(&sapling_frozen_from(13)),
         Err(sapling_error(&state, 14, 13))
     );
+}
+
+/// A rollback lowers the tip of a record that covers the rolled back blocks to the new tip, so the
+/// record still covers the blocks below it. It leaves a record whose tip isn't in the finalized
+/// chain alone.
+#[test]
+fn rollback_shortens_the_record() {
+    let _init_guard = zakura_test::init();
+
+    let state = finalized_chain(16, &[14]);
+    let path = record_path(&state);
+    let hash = |height| {
+        state
+            .db
+            .hash(Height(height))
+            .expect("the block is finalized")
+    };
+    let rollback = |target| {
+        state
+            .db
+            .rollback_for_test(
+                &Network::Mainnet,
+                RollbackFinalizedStateOptions {
+                    target_height: Height(target),
+                    keep_rolled_back_blocks: false,
+                    max_checkpoint_height: None,
+                },
+            )
+            .expect("the rollback succeeds")
+    };
+    let check = || {
+        check_finalized_blocks(
+            &state.db,
+            &sapling_frozen_from(13),
+            &checkpoints(&state, &[]),
+        )
+    };
+
+    let not_in_chain = CheckedFreezes::new(&sapling_frozen_from(13), Some((Height(16), hash(15))));
+    not_in_chain.write(path.clone());
+    rollback(15);
+    assert_eq!(CheckedFreezes::read(&path), Some(not_in_chain));
+
+    CheckedFreezes::new(&sapling_frozen_from(13), Some((Height(15), hash(15)))).write(path.clone());
+    rollback(14);
+    assert_eq!(
+        CheckedFreezes::read(&path),
+        Some(CheckedFreezes::new(
+            &sapling_frozen_from(13),
+            Some((Height(14), hash(14)))
+        ))
+    );
+    // The record covers block 14, which has a Sapling output.
+    assert_eq!(check(), Ok(()));
 }
 
 /// Before pruning deletes blocks that the record doesn't cover, a process that checked the blocks

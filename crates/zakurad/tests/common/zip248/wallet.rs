@@ -12,7 +12,7 @@ use eyre::{eyre, Result};
 use incrementalmerkletree::{frontier::CommitmentTree, witness::IncrementalWitness};
 use orchard::{
     builder::delivery::{FixedEntries, NonPaymentEntry},
-    bundle::delivery::DeliveryBytes,
+    bundle::delivery::{DeliveryEntry, DeliveryLen},
     keys::{FullViewingKey, Scope, SpendAuthorizingKey, SpendingKey},
     tree::MerkleHashOrchard,
     Note,
@@ -195,8 +195,9 @@ pub(crate) struct CommonBuilt {
 pub(crate) struct RequestedDelivery {
     /// Each payment's entry, in the order the payments were added.
     pub payments: Vec<Vec<u8>>,
-    /// The entry of every action that pays no requested output.
-    pub filler: NonPaymentEntry,
+    /// The length of every entry. Each action that pays no requested output gets random
+    /// bytes of this length.
+    pub entry_len: usize,
 }
 
 impl CommonBuilt {
@@ -727,9 +728,10 @@ pub(crate) struct Payment {
 pub(crate) enum Variant {
     /// Variant 0, without delivery entries. The payments' entries are ignored.
     Base,
-    /// The delivery variant: each payment's action carries its entry, and every other
-    /// action carries the filler. Every entry of a bundle has the same length.
-    Delivery(NonPaymentEntry),
+    /// The delivery variant with entries of this many bytes: each payment's action
+    /// carries its entry, which must have that length, and every other action carries
+    /// random bytes of that length.
+    Delivery(usize),
 }
 
 /// The fee a transfer pays.
@@ -795,14 +797,15 @@ pub(crate) fn ironwood_transfer(
         builder
             .propose_version::<Infallible>(TxVersion::V7)
             .map_err(|error| eyre!("{error:?}"))?;
-        if let Variant::Delivery(filler) = variant {
+        if let Variant::Delivery(entry_len) = variant {
             let entries = payments
                 .iter()
-                .map(|payment| DeliveryBytes::from_bytes(payment.entry.clone()))
+                .map(|payment| DeliveryEntry::from_bytes(payment.entry.clone()))
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|error| eyre!("{error:?}"))?;
-            let scheme =
-                FixedEntries::new(entries, filler.clone()).map_err(|error| eyre!("{error:?}"))?;
+            let entry_len = DeliveryLen::new(*entry_len).map_err(|error| eyre!("{error:?}"))?;
+            let scheme = FixedEntries::new(entry_len, entries, NonPaymentEntry::Random)
+                .map_err(|error| eyre!("{error:?}"))?;
             builder
                 .enable_ironwood_delivery::<Infallible>(Box::new(scheme))
                 .map_err(|error| eyre!("{error:?}"))?;
@@ -868,13 +871,13 @@ pub(crate) fn ironwood_transfer(
         &spend_keys,
         &fixed::FeeRule::non_standard(zatoshis(fee)?),
     )?;
-    if let Variant::Delivery(filler) = variant {
+    if let Variant::Delivery(entry_len) = variant {
         built.requested_delivery = Some(RequestedDelivery {
             payments: payments
                 .iter()
                 .map(|payment| payment.entry.clone())
                 .collect(),
-            filler: filler.clone(),
+            entry_len: *entry_len,
         });
     }
     Ok(built)
@@ -888,11 +891,6 @@ impl CommonBuilt {
             .transaction()
             .ironwood_bundle()?
             .delivery()
-            .map(|fields| {
-                fields
-                    .iter()
-                    .map(|field| field.as_bytes().to_vec())
-                    .collect()
-            })
+            .map(|delivery| delivery.entries().map(<[u8]>::to_vec).collect())
     }
 }

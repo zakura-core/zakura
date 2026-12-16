@@ -631,6 +631,16 @@ fn zip317_counts_delivery_chunks() {
         let transaction = delivery_transaction(3, entry_len);
         let chunks = 3 * chunks_per_entry;
         assert_eq!(delivery_chunks(&transaction), chunks, "{entry_len} bytes");
+        let entry_len_of_library =
+            ::orchard::bundle::delivery::DeliveryLen::new(entry_len).expect("a valid length");
+        assert_eq!(
+            zcash_primitives::transaction::fees::zip317::ironwood_logical_actions(
+                3,
+                Some(entry_len_of_library),
+            ),
+            3 + chunks,
+            "zcash_primitives counts the same logical actions for {entry_len} bytes",
+        );
         let actions = 3 + u32::try_from(chunks).expect("few chunks");
         assert_eq!(
             conventional_actions(&transaction),
@@ -668,6 +678,10 @@ fn zip317_counts_delivery_chunks() {
     }
     assert_eq!(delivery_chunks(&base), 0);
     assert_eq!(conventional_actions(&base), 3);
+    assert_eq!(
+        zcash_primitives::transaction::fees::zip317::ironwood_logical_actions(3, None),
+        3
+    );
 }
 
 /// `bundle` without its delivery entries.

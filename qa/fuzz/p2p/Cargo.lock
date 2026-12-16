@@ -2282,6 +2282,7 @@ name = "zakura-orchard"
 version = "7.0.0"
 dependencies = [
  "blake2b_simd",
+ "chacha20poly1305",
  "corez",
  "getset",
  "hex",

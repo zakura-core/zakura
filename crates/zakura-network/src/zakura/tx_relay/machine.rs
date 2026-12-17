@@ -678,7 +678,7 @@ pub(crate) enum Paid {
 pub(crate) struct HaveRoom<F> {
     /// Places free in the data writer's queue.
     pub(crate) free: usize,
-    /// When the byte rate pays for a frame of so many payload bytes.
+    /// When the byte rate pays for an announcement of so many ids.
     pub(crate) paid: F,
 }
 
@@ -1580,7 +1580,7 @@ impl RelayMachine {
     pub(crate) fn next_have(
         &mut self,
         session: SessionId,
-        room: HaveRoom<impl FnOnce(u64) -> Paid>,
+        room: HaveRoom<impl FnOnce(usize) -> Paid>,
         now: Time,
     ) -> Vec<(UnminedTxId, u32)> {
         let (pool, now) = (&self.pool, self.now.max(now));

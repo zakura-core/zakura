@@ -994,7 +994,10 @@ impl RelayPeer {
                     }
                 }
             }
-            TxRelayMessage::Hello { .. }
+            // This peer offers only version 1, whose streams never carry
+            // `HaveFees`.
+            TxRelayMessage::HaveFees(_)
+            | TxRelayMessage::Hello { .. }
             | TxRelayMessage::Tx { .. }
             | TxRelayMessage::NotFound(_) => {}
         }

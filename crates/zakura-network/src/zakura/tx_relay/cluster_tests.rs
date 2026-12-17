@@ -33,16 +33,18 @@ use super::{
     test_node::{Held, RelayNode, TestPool},
     tx_relay_service,
     wire::{
-        TxRelayMessage, MAX_TX_BYTES, TX_RELAY_DATA_KIND, TX_RELAY_STREAMS, ZAKURA_CAP_TX_RELAY,
+        TxRelayMessage, MAX_TX_BYTES, TX_RELAY_DATA_KIND, TX_RELAY_STREAMS, TX_RELAY_V2_STREAMS,
+        ZAKURA_CAP_TX_RELAY, ZAKURA_CAP_TX_RELAY_V2,
     },
 };
 use crate::{
     zakura::{
         testkit::{await_until, stream_conformance::RawLayoutPeer, HostilePeer, TEST_NET_TIMEOUT},
         wire_codec::{decode_frame, encode_frame},
-        CloseOutcome, CloseRow, SessionStep, TransportEvent, TransportObserver, ZakuraConnId,
-        ZakuraLocalLimits, ZakuraPeerId, ZAKURA_CAP_DISCOVERY, ZAKURA_DISCOVERY_STREAM_VERSION,
-        ZAKURA_SAME_IP_DUPLICATE_EVICT_MIN_AGE, ZAKURA_STREAM_DISCOVERY,
+        CloseOutcome, CloseRow, SessionStep, Stream, TransportEvent, TransportObserver,
+        ZakuraConnId, ZakuraLocalLimits, ZakuraPeerId, ZAKURA_CAP_DISCOVERY,
+        ZAKURA_DISCOVERY_STREAM_VERSION, ZAKURA_SAME_IP_DUPLICATE_EVICT_MIN_AGE,
+        ZAKURA_STREAM_DISCOVERY,
     },
     BoxError, Config,
 };
@@ -298,6 +300,8 @@ enum Got {
 struct RawRelay {
     raw: RawLayoutPeer,
     max_frame: u32,
+    /// The layout it opens: version 2's if it offers that version.
+    streams: [Stream; 2],
     data: Option<SendStream>,
     state: Option<SendStream>,
     /// A stream's receive side, until [`Self::read_data`] or
@@ -333,9 +337,15 @@ impl RawRelay {
         let raw =
             RawLayoutPeer::connect(victim.node.node_addr().await, &limits, seed, capabilities)
                 .await?;
+        let streams = if capabilities & ZAKURA_CAP_TX_RELAY_V2 != 0 {
+            TX_RELAY_V2_STREAMS
+        } else {
+            TX_RELAY_STREAMS
+        };
         Ok(Self {
             raw,
             max_frame: limits.max_frame_bytes,
+            streams,
             data: None,
             state: None,
             data_recv: None,
@@ -379,7 +389,7 @@ impl RawRelay {
         self.state_rx = None;
         let wire_id = rand_10::random::<u64>().max(1);
         let mut opened = Vec::new();
-        for member in TX_RELAY_STREAMS.iter().take(members) {
+        for member in self.streams.iter().take(members) {
             let (mut send, recv) = self.raw.open_stream(member.kind, member.version).await?;
             send.write_all(&wire_id.to_le_bytes()).await?;
             opened.push((send, recv));
@@ -398,7 +408,7 @@ impl RawRelay {
 
     /// Opens a session's two streams and reads neither.
     async fn open(&mut self) -> Result<(), BoxError> {
-        self.offer(TX_RELAY_STREAMS.len()).await
+        self.offer(self.streams.len()).await
     }
 
     /// Starts reading the data stream.
@@ -676,6 +686,42 @@ async fn a_transaction_moves_between_two_relay_nodes() -> Result<(), BoxError> {
     assert!(sessions.is_live(&peer_id(&a).await?));
     a.node.shutdown().await;
     b.node.shutdown().await;
+    Ok(())
+}
+
+/// A node offering both versions announces to a peer that offers only
+/// version 1 with `Have`, and to a peer that offers version 2 with
+/// `HaveFees`, which carries the fee of the transaction its pool holds.
+#[tokio::test]
+async fn each_peer_gets_the_announcement_of_the_version_it_shares() -> Result<(), BoxError> {
+    let _guard = zakura_test::init();
+    let tx = transaction();
+    let victim = RelayNode::spawn(
+        150,
+        Some(TestPool::new(Held {
+            transactions: vec![tx.clone()],
+            ..Held::default()
+        })),
+    )
+    .await?;
+
+    let mut old = RawRelay::connect(&victim, 1_150).await?;
+    old.start().await?;
+    old.announced(id(&tx)).await?;
+
+    let both = ZAKURA_CAP_TX_RELAY | ZAKURA_CAP_TX_RELAY_V2;
+    let mut new = RawRelay::connect_with(&victim, 1_151, both, None).await?;
+    new.start().await?;
+    let entries = loop {
+        if let TxRelayMessage::HaveFees(entries) = new.next_data().await? {
+            break entries;
+        }
+    };
+    assert_eq!(entries, vec![(id(&tx), size(&tx), tx.miner_fee)]);
+
+    old.shutdown().await;
+    new.shutdown().await;
+    victim.node.shutdown().await;
     Ok(())
 }
 

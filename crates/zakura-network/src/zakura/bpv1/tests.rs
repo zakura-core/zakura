@@ -983,13 +983,16 @@ fn bpv1_layout_passes_frame_suite_and_matches_family() {
 fn bpv1_streams_outrank_the_other_services() {
     use crate::zakura::{
         block_sync::BLOCK_SYNC_SERVICE_STREAMS, header_sync::v9::CommonMessage,
-        tx_relay::wire::TX_RELAY_STREAMS,
+        tx_relay::wire::TX_RELAY_SERVICE_STREAMS,
     };
     let [control, data] = BPV1_STREAMS;
     assert!(control.priority > data.priority);
     let header_sync = CommonMessage::LAYOUT[0].priority;
     assert!(data.priority > header_sync);
-    for bulk in BLOCK_SYNC_SERVICE_STREAMS.iter().chain(&TX_RELAY_STREAMS) {
+    for bulk in BLOCK_SYNC_SERVICE_STREAMS
+        .iter()
+        .chain(&TX_RELAY_SERVICE_STREAMS)
+    {
         assert!(header_sync > bulk.priority, "kind {}", bulk.kind);
         assert_eq!(bulk.priority, 0);
     }

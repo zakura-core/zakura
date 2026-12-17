@@ -131,6 +131,11 @@ fn bundles_are_active(
 /// The common library's transaction rules, which run next, reject shared authorization
 /// in a transaction whose branch is not NU9. This check holds the rule to the block's
 /// network upgrade too, before the transaction is converted for those rules.
+///
+/// This check allows NU9 and every later upgrade, and the common library's gate,
+/// `shares_pq_authorization` in `zcash_primitives::transaction::v7::pq`, lists the
+/// branches that allow it, today NU9 alone. A later network upgrade changes both
+/// together.
 fn shared_pq_authorization_is_active(
     fields: &V7Fields,
     network_upgrade: NetworkUpgrade,

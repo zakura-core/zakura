@@ -179,6 +179,7 @@ impl Node {
             },
             &network,
             Height(0),
+            zakura_chain::parameters::ShieldedPoolFreezes::builtin(&network),
             0,
         )
         .await

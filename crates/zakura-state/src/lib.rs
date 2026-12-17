@@ -72,6 +72,7 @@ pub use response::{
     MinedTx, NonFinalizedBlock, NonFinalizedBlocksListener, ParentInputs,
     PreparedMinedRelayEligibility, ReadResponse, Response,
 };
+pub use service::finalized_state::StoredChainFreezeError;
 #[cfg(any(test, feature = "header-fuzz"))]
 pub use service::finalized_state::{replay_recovery_rows_bytes, RecoveryRowsReplaySummary};
 pub use service::{

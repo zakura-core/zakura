@@ -64,9 +64,11 @@ use zakura_chain::{
             block_subsidy, founders_reward, funding_stream_values, is_zip234_active, miner_subsidy,
             parent_nsm_value_balance,
         },
-        ConsensusBranchId, Network, NetworkUpgrade, GENESIS_PREVIOUS_BLOCK_HASH,
+        ConsensusBranchId, Network, NetworkUpgrade, ShieldedPoolFreeze, ShieldedPoolFreezes,
+        GENESIS_PREVIOUS_BLOCK_HASH,
     },
     serialization::{BytesInDisplayOrder, Duration32, ZcashDeserialize, ZcashSerialize},
+    shielded_pool::ShieldedPool,
     subtree::NoteCommitmentSubtreeIndex,
     transaction::{self, SerializedTransaction, Transaction, UnminedTx},
     transparent::{self, Address, OutputIndex},
@@ -1188,6 +1190,9 @@ where
     /// The estimated last height this release supports, if enforced.
     end_of_support_height: Option<Height>,
 
+    /// The shielded pool freezes, reported by `getblockchaininfo`.
+    shielded_pool_freezes: ShieldedPoolFreezes,
+
     /// The services this node sends in its legacy P2P handshake, reported by `getnetworkinfo`.
     local_services: PeerServices,
 
@@ -1565,6 +1570,7 @@ where
             debug_force_finished_sync,
             rpc_surface: RpcSurface::Full,
             end_of_support_height: None,
+            shielded_pool_freezes: ShieldedPoolFreezes::builtin(&network),
             local_services: PeerServices::NODE_NETWORK,
             miner_mesh: MinerMeshSources::default(),
             mempool: mempool.clone(),
@@ -2287,6 +2293,20 @@ where
         self
     }
 
+    /// Sets the shielded pool freezes, which default to the built-in freeze heights of the
+    /// network.
+    ///
+    /// `getblockchaininfo` reports them, and block templates have no component in a frozen pool.
+    /// Call this before spawning the block template updater.
+    pub fn with_shielded_pool_freezes(
+        mut self,
+        shielded_pool_freezes: ShieldedPoolFreezes,
+    ) -> Self {
+        self.shielded_pool_freezes = shielded_pool_freezes;
+        self.gbt.set_shielded_pool_freezes(shielded_pool_freezes);
+        self
+    }
+
     /// Selects the method set and OpenRPC schema exposed by this instance.
     pub(crate) fn with_rpc_surface(mut self, rpc_surface: RpcSurface) -> Self {
         self.rpc_surface = rpc_surface;
@@ -2577,6 +2597,7 @@ where
             // TODO: Investigate whether this needs to be implemented (it's sprout-only in zcashd)
             commitments: 0,
             header_chain,
+            shielded_pool_freezes: self.shielded_pool_freezes.iter().collect(),
         };
 
         Ok(response)
@@ -4041,19 +4062,21 @@ where
                     // ZIP 234 derives the subsidy from the new tip's value pools. Those pools
                     // are unknown until the tip arrives, so this optimization cannot construct
                     // a valid post-activation coinbase in advance.
+                    //
+                    // A coinbase that can't be built at that height, such as one for a miner
+                    // address with no receiver outside a pool frozen there, doesn't end this
+                    // wait for the current template. The template for that height reports it.
                     let precomputed_coinbase =
                         if is_zip234_active(&self.network, precomputed_height) {
                             None
                         } else {
-                            Some(
-                                precompute_coinbase(
-                                    self.network.clone(),
-                                    precomputed_height,
-                                    miner_params.clone(),
-                                )
-                                .await?
-                                .map_misc_error()?,
+                            precompute_coinbase(
+                                self.network.clone(),
+                                precomputed_height,
+                                miner_params.clone(),
                             )
+                            .await?
+                            .ok()
                         };
 
                     let _ = wait_for_new_tip.await;
@@ -5409,6 +5432,16 @@ pub struct GetBlockchainInfoResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[getset(get = "pub")]
     header_chain: Option<HeaderChainInfo>,
+
+    /// The height that each frozen shielded pool is frozen from, and whether the height is built
+    /// into this release or configured. Omitted when no pool has a freeze height.
+    #[serde(
+        rename = "shieldedPoolFreezes",
+        skip_serializing_if = "BTreeMap::is_empty",
+        default
+    )]
+    #[getset(get = "pub")]
+    shielded_pool_freezes: BTreeMap<ShieldedPool, ShieldedPoolFreeze>,
 }
 
 /// One hash-qualified frontier in the authoritative header-chain state.
@@ -5575,6 +5608,7 @@ impl Default for GetBlockchainInfoResponse {
             size_on_disk: 0,
             commitments: 0,
             header_chain: None,
+            shielded_pool_freezes: BTreeMap::new(),
         }
     }
 }
@@ -5624,6 +5658,7 @@ impl GetBlockchainInfoResponse {
             size_on_disk,
             commitments,
             header_chain: None,
+            shielded_pool_freezes: BTreeMap::new(),
         }
     }
 

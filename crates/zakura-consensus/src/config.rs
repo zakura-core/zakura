@@ -1,6 +1,9 @@
 //! Configuration for semantic verification which is run in parallel.
 
 use serde::{Deserialize, Serialize};
+use zakura_chain::parameters::{
+    Network, ShieldedPoolFreezeError, ShieldedPoolFreezeHeights, ShieldedPoolFreezes,
+};
 
 /// Configuration for parallel semantic verification:
 /// <https://zebra.zfnd.org/dev/rfcs/0002-parallel-verification.html#definitions>
@@ -49,9 +52,41 @@ pub struct Config {
     /// The fast path only runs under `checkpoint_sync = true`; when checkpoint sync is disabled
     /// this option is unused, and *explicitly* setting it to `true` is rejected at startup.
     pub vct_fast_sync: Option<bool>,
+
+    /// The heights from which shielded pools are frozen, under the draft ZIP "Emergency Freeze
+    /// of Shielded Pools" (<https://github.com/zcash/zips/pull/1540>).
+    ///
+    /// From a pool's freeze height, Zakura rejects every transaction with a component in the
+    /// pool, including coinbase transactions. Set a height only when a freeze announcement asks
+    /// you to. A later Zakura release builds the height in.
+    ///
+    /// Zakura refuses to start if a height differs from the one built into this release, was
+    /// replaced by a later announcement, or, when the pool has no built-in height, is at or below
+    /// the last checkpoint of this release. It also refuses to start if a stored block at or
+    /// above a freeze height has a component in the frozen pool.
+    pub shielded_pool_freeze_heights: ShieldedPoolFreezeHeights,
 }
 
 impl Config {
+    /// Returns the effective shielded pool freeze heights on `network`, from the heights built
+    /// into this release and the configured heights.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a configured height is one that a node must refuse to start with.
+    pub fn shielded_pool_freezes(
+        &self,
+        network: &Network,
+    ) -> Result<ShieldedPoolFreezes, ShieldedPoolFreezeError> {
+        // Zakura doesn't verify the transactions of checkpointed blocks, whether or not it syncs
+        // with checkpoints, so this is the whole list's last checkpoint.
+        ShieldedPoolFreezes::new(
+            network,
+            &self.shielded_pool_freeze_heights,
+            network.checkpoint_list().max_height(),
+        )
+    }
+
     /// Whether the verified-commitment-trees fast sync knob is enabled
     /// (`true` unless explicitly disabled).
     pub fn vct_fast_sync_enabled(&self) -> bool {
@@ -73,12 +108,14 @@ impl From<InnerConfig> for Config {
         InnerConfig {
             checkpoint_sync,
             vct_fast_sync,
+            shielded_pool_freeze_heights,
             ..
         }: InnerConfig,
     ) -> Self {
         Self {
             checkpoint_sync,
             vct_fast_sync,
+            shielded_pool_freeze_heights,
         }
     }
 }
@@ -88,11 +125,13 @@ impl From<Config> for InnerConfig {
         Config {
             checkpoint_sync,
             vct_fast_sync,
+            shielded_pool_freeze_heights,
         }: Config,
     ) -> Self {
         Self {
             checkpoint_sync,
             vct_fast_sync,
+            shielded_pool_freeze_heights,
             _debug_skip_parameter_preload: false,
         }
     }
@@ -115,6 +154,12 @@ pub struct InnerConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vct_fast_sync: Option<bool>,
 
+    /// See [`Config`] for more details.
+    ///
+    /// Left out of generated configs while no height is set.
+    #[serde(skip_serializing_if = "ShieldedPoolFreezeHeights::is_empty")]
+    pub shielded_pool_freeze_heights: ShieldedPoolFreezeHeights,
+
     #[serde(skip_serializing, rename = "debug_skip_parameter_preload")]
     /// Unused config field for backwards compatibility.
     pub _debug_skip_parameter_preload: bool,
@@ -128,6 +173,7 @@ impl Default for Config {
         Self {
             checkpoint_sync: true,
             vct_fast_sync: None,
+            shielded_pool_freeze_heights: ShieldedPoolFreezeHeights::default(),
         }
     }
 }
@@ -137,6 +183,7 @@ impl Default for InnerConfig {
         Self {
             checkpoint_sync: Config::default().checkpoint_sync,
             vct_fast_sync: Config::default().vct_fast_sync,
+            shielded_pool_freeze_heights: Config::default().shielded_pool_freeze_heights,
             _debug_skip_parameter_preload: false,
         }
     }
@@ -154,7 +201,7 @@ mod tests {
         let force_disabled = Config::from(InnerConfig {
             checkpoint_sync: true,
             vct_fast_sync: Some(false),
-            _debug_skip_parameter_preload: false,
+            ..InnerConfig::default()
         });
 
         assert!(force_disabled.checkpoint_sync);
@@ -169,18 +216,21 @@ mod tests {
         let valid_default = Config {
             checkpoint_sync: true,
             vct_fast_sync: None,
+            ..Config::default()
         };
         assert!(valid_default.validate().is_ok());
 
         let valid_explicit = Config {
             checkpoint_sync: true,
             vct_fast_sync: Some(true),
+            ..Config::default()
         };
         assert!(valid_explicit.validate().is_ok());
 
         let valid_legacy_recompute = Config {
             checkpoint_sync: true,
             vct_fast_sync: Some(false),
+            ..Config::default()
         };
         assert!(valid_legacy_recompute.validate().is_ok());
 
@@ -189,18 +239,21 @@ mod tests {
         let valid_full_verification = Config {
             checkpoint_sync: false,
             vct_fast_sync: None,
+            ..Config::default()
         };
         assert!(valid_full_verification.validate().is_ok());
 
         let valid_full_verification_explicit_off = Config {
             checkpoint_sync: false,
             vct_fast_sync: Some(false),
+            ..Config::default()
         };
         assert!(valid_full_verification_explicit_off.validate().is_ok());
 
         let invalid = Config {
             checkpoint_sync: false,
             vct_fast_sync: Some(true),
+            ..Config::default()
         };
         assert_eq!(
             invalid.validate(),

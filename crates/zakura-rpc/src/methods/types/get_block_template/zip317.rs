@@ -112,6 +112,20 @@ pub fn select_mempool_transactions(
     )?;
     let limits = BlockTemplateLimits::initial(net, height, coinbase_resources);
 
+    // The mempool drops the transactions in a frozen pool before the freeze height, but a
+    // template is built from a mempool snapshot that can be older than the tip. Dropping a
+    // transaction also leaves out the transactions that depend on it. Templates below every
+    // freeze height skip the scan.
+    let freezes = miner_params.shielded_pool_freezes();
+    let mut mempool_txs = mempool_txs;
+    if freezes.iter().any(|(_, freeze)| height >= freeze.height) {
+        mempool_txs.retain(|tx| {
+            freezes
+                .frozen_pool_used_by(tx.transaction.transaction(), height)
+                .is_none()
+        });
+    }
+
     Ok(IndexedSelector::new(mempool_txs, mempool_tx_deps, limits).select())
 }
 

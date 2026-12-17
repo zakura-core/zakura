@@ -12,7 +12,10 @@ use hex::ToHex;
 use zakura_chain::{
     amount::{Amount, DeferredPoolBalanceChange, NonNegative},
     block::{self, Block, Height},
-    parameters::subsidy::{self, SubsidyError},
+    parameters::{
+        subsidy::{self, SubsidyError},
+        ShieldedPoolFreezes,
+    },
     serialization::{ZcashDeserialize, ZcashSerialize},
 };
 
@@ -32,13 +35,21 @@ pub(crate) const MIN_DURATION_BETWEEN_BACKUP_UPDATES: Duration = Duration::from_
 /// Looks for blocks above the finalized tip height in the backup directory (if a path was provided) and
 /// attempts to commit them to the non-finalized state.
 ///
+/// Doesn't restore a block with a component in a pool that `shielded_pool_freezes` freezes at its
+/// height, or the blocks after it in its chain. Restoring doesn't verify transactions, and the
+/// block write task can finalize the restored blocks before Zakura checks its stored chain.
+///
 /// Returns the resulting non-finalized state.
 pub(super) fn restore_backup(
     mut non_finalized_state: NonFinalizedState,
     backup_dir_path: &Path,
     finalized_state: &ZakuraDb,
+    shielded_pool_freezes: &ShieldedPoolFreezes,
 ) -> NonFinalizedState {
     let mut store: BTreeMap<Height, Vec<SemanticallyVerifiedBlock>> = BTreeMap::new();
+    // The blocks with a component in a frozen pool, and the blocks after them in their chains.
+    let mut frozen_chain_blocks: HashSet<block::Hash> = HashSet::new();
+    let mut blocks_after_frozen_blocks: usize = 0;
 
     for block in read_non_finalized_blocks_from_backup(backup_dir_path, finalized_state) {
         store.entry(block.height).or_default().push(block);
@@ -46,6 +57,30 @@ pub(super) fn restore_backup(
 
     for (height, blocks) in store {
         for block in blocks {
+            // A block can't be committed without its parent, and a failed commit logs the whole
+            // block, so skip the blocks after a block in a frozen pool here. Blocks are restored
+            // in height order, so a parent is always checked before its children.
+            if frozen_chain_blocks.contains(&block.block.header().previous_block_hash) {
+                frozen_chain_blocks.insert(block.hash);
+                blocks_after_frozen_blocks += 1;
+                continue;
+            }
+
+            if let Some((pool, freeze)) = block.block.transactions().find_map(|transaction| {
+                shielded_pool_freezes.frozen_pool_used_by(&transaction, height)
+            }) {
+                tracing::warn!(
+                    ?height,
+                    hash = ?block.hash,
+                    %pool,
+                    freeze_height = ?freeze.height,
+                    "not restoring a non-finalized block from the backup directory: it has a \
+                     component in a frozen shielded pool"
+                );
+                frozen_chain_blocks.insert(block.hash);
+                continue;
+            }
+
             let block = match restore_pool_change(block, &non_finalized_state, finalized_state) {
                 Ok(block) => block,
                 Err(error) => {
@@ -79,6 +114,14 @@ pub(super) fn restore_backup(
                 );
             }
         }
+    }
+
+    if blocks_after_frozen_blocks > 0 {
+        tracing::warn!(
+            blocks_after_frozen_blocks,
+            "not restoring the non-finalized blocks in the backup directory that come after a \
+             block with a component in a frozen shielded pool"
+        );
     }
 
     non_finalized_state

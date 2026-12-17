@@ -26,7 +26,10 @@ pub mod arbitrary;
 pub use genesis::*;
 pub use network::{magic::Magic, subsidy, testnet, Network, NetworkKind};
 pub use network_upgrade::*;
-pub use shielded_pool_freeze::{FreezeHeightSource, ShieldedPoolFreeze, ShieldedPoolFreezes};
+pub use shielded_pool_freeze::{
+    FreezeHeightSource, ShieldedPoolFreeze, ShieldedPoolFreezeError, ShieldedPoolFreezeHeights,
+    ShieldedPoolFreezes,
+};
 pub use transaction::*;
 
 pub use constants::MAX_NON_FINALIZED_CHAIN_FORKS;

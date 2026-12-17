@@ -4277,10 +4277,14 @@ fn retained_frontier_hits_and_misses_read_no_header_nodes_from_disk() {
     let (runtime, path, _) = hashed_evidence_fixture();
     let tip = path.last().expect("the fixture path is nonempty");
     let reader = runtime.reader();
+    let lease = reader.validation_context(tip.hash).unwrap().unwrap();
     HeaderChainStore::reset_header_node_disk_reads();
     assert_eq!(
         reader.retained_header_frontier(tip.hash).unwrap(),
-        Some(Frontier::new(tip.height, tip.hash))
+        Some((
+            Frontier::new(tip.height, tip.hash),
+            zakura_header_chain::HeaderRules::for_validation_lease(&lease).unwrap()
+        ))
     );
     assert_eq!(
         reader

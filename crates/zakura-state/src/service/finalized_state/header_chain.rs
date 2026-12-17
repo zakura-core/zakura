@@ -1677,7 +1677,16 @@ impl HeaderChainReader {
     pub(crate) fn retained_header_frontier(
         &self,
         hash: block::Hash,
-    ) -> Result<Option<Frontier>, HeaderChainStoreError> {
+    ) -> Result<Option<(Frontier, zakura_header_chain::HeaderRules)>, HeaderChainStoreError> {
+        let Some(frontier) = self.graph_frontier(hash)? else {
+            return Ok(None);
+        };
+        let rules = zakura_header_chain::HeaderRules::from_engine_config(&self.config)
+            .map_err(|_| HeaderChainStoreError::Incoherent("invalid header preparation rules"))?;
+        Ok(Some((frontier, rules)))
+    }
+
+    fn graph_frontier(&self, hash: block::Hash) -> Result<Option<Frontier>, HeaderChainStoreError> {
         let _writer = self
             .store
             .writer

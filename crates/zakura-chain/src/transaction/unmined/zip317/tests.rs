@@ -467,10 +467,11 @@ fn pq_input_bytes(tx: &Transaction) -> usize {
         .sum()
 }
 
-/// A later shared input is 43 bytes and needs no change to the fee rule. The figures are
+/// A later shared input is 43 bytes and counts at the legacy weight of 160 bytes per
+/// action, while the first input's bytes count at the PQ weight of 800. The figures are
 /// those of the shared authorization ZIP: ten single-key inputs take 99 input actions
-/// individually and 11 shared, and 512 shared inputs take 29,876 bytes, 38 input actions.
-/// One PQ output takes two output actions, fewer than the inputs.
+/// individually and 13 shared, three shared take 11, and 512 shared inputs take 29,876
+/// bytes, 148 input actions. One PQ output takes two output actions, fewer than the inputs.
 #[test]
 fn zip317_counts_shared_pq_inputs_by_their_bytes() {
     const SINGLE_KEY_SCRIPT_BYTES: usize = 7_858;
@@ -481,7 +482,11 @@ fn zip317_counts_shared_pq_inputs_by_their_bytes() {
 
     let shared = shared_pq_transaction(10, SINGLE_KEY_SCRIPT_BYTES, 1);
     assert_eq!(pq_input_bytes(&shared), 8_290);
-    assert_eq!(conventional_actions(&shared), 11);
+    assert_eq!(conventional_actions(&shared), 13);
+
+    let three = shared_pq_transaction(3, SINGLE_KEY_SCRIPT_BYTES, 1);
+    assert_eq!(pq_input_bytes(&three), 7_989);
+    assert_eq!(conventional_actions(&three), 11);
 
     let largest = shared_pq_transaction(512, SINGLE_KEY_SCRIPT_BYTES, 1);
     assert_eq!(
@@ -490,5 +495,5 @@ fn zip317_counts_shared_pq_inputs_by_their_bytes() {
         43
     );
     assert_eq!(pq_input_bytes(&largest), 29_876);
-    assert_eq!(conventional_actions(&largest), 38);
+    assert_eq!(conventional_actions(&largest), 148);
 }

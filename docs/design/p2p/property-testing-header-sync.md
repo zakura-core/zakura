@@ -1,8 +1,8 @@
 # Header sync regulation tests
 
-> **Status: first draft.** This plan covers header sync version 9 under the
-> [testing design](property-testing.md). The
-> [specification](../specs/peer-message-regulation.md) defines behavior.
+> **Status:** Test architecture and measured evidence for header sync version 9 under the
+> [testing design](property-testing.md).
+> [`04-reactor-header-sync.md`](../../specs/p2p/04-reactor-header-sync.md) defines behavior.
 
 ## Scope
 
@@ -17,16 +17,16 @@ it.
 
 | Capability | Existing path | Use |
 | --- | --- | --- |
-| Subscription tools | [Subscriptions and Publications](../../crates/zakura-network/src/zakura/regulation/subscription.rs) | Credit window, slots, tombstones with their own credit window, and crossed-update sequences |
-| Generated codec checks | [Message suite](../../crates/zakura-network/src/zakura/wire_codec/message_suite.rs) | Row coverage, tight bounds, round trips, mutations, and allocation |
-| Header checks | [Frame suite](../../crates/zakura-network/src/zakura/transport/message_rule/frame_suite.rs) | Every row against every reader of a layout |
-| Real QUIC properties | [Stream conformance suite](../../crates/zakura-network/src/zakura/testkit/stream_conformance/mod.rs) | Unsolicited responses, pages beyond their credit, the subscription margin, retirement, paused siblings, partial frames, and Close progress |
-| Cadence buckets | [CadenceBuckets](../../crates/zakura-network/src/zakura/regulation/cadence.rs) | Status observation, outage bursts, and read-pause credit |
-| Reactor tests | [Header sync reactor tests](../../crates/zakura-network/src/zakura/header_sync/reactor/tests/mod.rs) | Admission, completion, peer faults, repair, and timeouts over version 9 |
-| Codec fuzzing | [header_codec_v9](../../qa/fuzz/header-chain/fuzz_targets/header_codec_v9.rs) | Arbitrary payload decode and re-encode |
-| Multi-node harness | [Cluster](../../crates/zakura-network/src/zakura/testkit/cluster.rs) | Honest multi-node sync |
-| Monotonic test time | [TestClock](../../crates/zakura-network/src/zakura/testkit/clock.rs) | Existing clock-dependent checks |
-| Parameter evidence and load | [Publisher load tests](../../crates/zakura-network/src/zakura/header_sync/v9/publisher/tests/load.rs) | Production credit and ring, Grant floods, throughput, and many sessions |
+| Subscription tools | [Subscriptions and Publications](../../../crates/zakura-network/src/zakura/regulation/subscription.rs) | Credit window, slots, tombstones with their own credit window, and crossed-update sequences |
+| Generated codec checks | [Message suite](../../../crates/zakura-network/src/zakura/wire_codec/message_suite.rs) | Row coverage, tight bounds, round trips, mutations, and allocation |
+| Header checks | [Frame suite](../../../crates/zakura-network/src/zakura/transport/message_rule/frame_suite.rs) | Every row against every reader of a layout |
+| Real QUIC properties | [Stream conformance suite](../../../crates/zakura-network/src/zakura/testkit/stream_conformance/mod.rs) | Unsolicited responses, pages beyond their credit, the subscription margin, retirement, paused siblings, partial frames, and Close progress |
+| Cadence buckets | [CadenceBuckets](../../../crates/zakura-network/src/zakura/regulation/cadence.rs) | Status observation, outage bursts, and read-pause credit |
+| Reactor tests | [Header sync reactor tests](../../../crates/zakura-network/src/zakura/header_sync/reactor/tests/mod.rs) | Admission, completion, peer faults, repair, and timeouts over version 9 |
+| Codec fuzzing | [header_codec_v9](../../../qa/fuzz/header-chain/fuzz_targets/header_codec_v9.rs) | Arbitrary payload decode and re-encode |
+| Multi-node harness | [Cluster](../../../crates/zakura-network/src/zakura/testkit/cluster.rs) | Honest multi-node sync |
+| Monotonic test time | [TestClock](../../../crates/zakura-network/src/zakura/testkit/clock.rs) | Existing clock-dependent checks |
+| Parameter evidence and load | [Publisher load tests](../../../crates/zakura-network/src/zakura/header_sync/v9/publisher/tests/load.rs) | Production credit and ring, Grant floods, throughput, and many sessions |
 
 The subscription tools test their own counters with integer cursors.
 
@@ -163,6 +163,7 @@ after each pass ends, still pays a full pass of about 100 µs at 512 sessions, s
 most about 9% of the reactor. At the 2.1 µs average, it takes about 475,000 statuses per second,
 roughly 57 MB/s from one peer, to saturate the reactor with 512 sessions. An honest peer event behind
 a full event queue of 128 waits about 0.27 ms instead of about 13 ms. The committed-snapshot and VCT
-repair watches are different. The loop polls them only once the event queue drains, so a sustained
-flood can hold them off longer (#1516). What still grows with peers is the deadline scan, at about 3
+repair watches were previously polled only once the event queue drained (a starvation path closed by
+watch-first turn ordering in [header-sync-reactor-internals.md](header-sync-reactor-internals.md)).
+What still grows with peers is the deadline scan, at about 3
 ns per session.

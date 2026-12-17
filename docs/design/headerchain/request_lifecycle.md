@@ -144,8 +144,9 @@ a peer attaches to a header never becomes evidence, because height comes from a 
 parent increment further down.
 
 Message framing, schema evolution, and the per-message limits that stop a peer from exhausting
-the node belong to the wire protocol rather than to this path. A separate specification for
-message expectations and DoS resistance will cover them.
+the node belong to the wire protocol rather than to this path; see
+[`docs/specs/p2p/02-handshake-sessions-and-regulation.md`](../../specs/p2p/02-handshake-sessions-and-regulation.md)
+and [`docs/specs/p2p/04-reactor-header-sync.md`](../../specs/p2p/04-reactor-header-sync.md).
 
 The reactor owns one decision about a response it has already accepted: whether the response
 still belongs to the branch that was requested.

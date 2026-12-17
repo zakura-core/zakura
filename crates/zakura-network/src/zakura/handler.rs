@@ -191,7 +191,7 @@ pub const ZAKURA_ALPN_MISMATCH_BACKOFF: Duration = Duration::from_secs(10 * 60);
 /// Startup error for `[network.zakura] nat_traversal = true`.
 pub const ZAKURA_NAT_TRAVERSAL_REMOVED: &str =
     "zakura.nat_traversal = true is no longer supported: the zakura-quic transport removed \
-     QUIC hole punching (see docs/specs/zakura-quic.md, section 9.1); set it to false or remove it";
+     QUIC hole punching (see docs/specs/p2p/zakura-quic.md, section 9.1); set it to false or remove it";
 /// Initial backoff before re-dialing a configured Zakura bootstrap peer.
 pub const DEFAULT_ZAKURA_REDIAL_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 /// Maximum backoff between re-dials of a configured Zakura bootstrap peer.
@@ -269,12 +269,12 @@ pub struct ZakuraConfig {
     ///
     /// Only `false` is accepted. `true` fails at startup, because the
     /// `zakura-quic` transport has no hole punching (see
-    /// `docs/specs/zakura-quic.md`). The key stays so existing configs parse.
+    /// `docs/specs/p2p/zakura-quic.md`). The key stays so existing configs parse.
     pub nat_traversal: bool,
     /// Native QUIC transport settings (`[network.zakura.quic]`).
     ///
     /// The defaults reproduce the previous transport's behavior. See
-    /// `docs/specs/zakura-quic.md` section 9 for every key and its range.
+    /// `docs/specs/p2p/01-quic-transport-and-identity.md` section 9 for every key and its range.
     pub quic: QuicConfig,
     /// Ordinary concurrent Zakura connections, inbound plus outbound. Up to ten
     /// preferred gateways may connect in addition when the memory budget permits.
@@ -13413,7 +13413,10 @@ mod tests {
             .expect_err("nat_traversal = true must fail at startup");
         let message = error.to_string();
         assert!(message.contains("hole punching"), "{message}");
-        assert!(message.contains("docs/specs/zakura-quic.md"), "{message}");
+        assert!(
+            message.contains("docs/specs/p2p/zakura-quic.md"),
+            "{message}"
+        );
     }
 
     #[tokio::test]

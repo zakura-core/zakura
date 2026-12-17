@@ -1,7 +1,9 @@
 # Property testing
 
-> **Status: first draft.** This document describes focused tests for the
-> [design](peer-message-regulation.md) and [specification](../specs/peer-message-regulation.md).
+> **Status:** Focused tests for the regulated P2P v2 stack
+> ([`docs/specs/p2p/02`](../../specs/p2p/02-handshake-sessions-and-regulation.md)
+> through [`06`](../../specs/p2p/06-reactor-tx-relay.md); design overview in
+> [`02-handshake-sessions-and-regulation.md`](02-handshake-sessions-and-regulation.md)).
 > The [GetBlocks plan](property-testing-block-sync-infrastructure.md) identifies the initial paths,
 > and the [header sync plan](property-testing-header-sync.md) covers header subscriptions.
 
@@ -54,7 +56,7 @@ The stream conformance adapter only encodes a valid message for a row and names 
 message belongs to. For a subscription row it also encodes and reads updates and encodes and reads
 pages. The suite's harness serves, downloads, publishes, and subscribes through the tools, so it
 tests the tools and the transport together. The
-[suite's module docs](../../crates/zakura-network/src/zakura/testkit/stream_conformance/mod.rs) say
+[suite's module docs](../../../crates/zakura-network/src/zakura/testkit/stream_conformance/mod.rs) say
 which rows each property checks. A reactor that bypasses the tools gets no coverage from it.
 
 Tuples and lists of items are items, so the item suite checks composition once. A message whose

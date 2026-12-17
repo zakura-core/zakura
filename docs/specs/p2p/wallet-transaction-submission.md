@@ -10,7 +10,7 @@ Scope: Native wallet submission sessions, node capacity limits, and wallet
 behavior
 
 This specification defines the protocol in the
-[design document](../design/wallet-transaction-submission.md). A wallet opens a
+[design document](../../design/p2p/wallet-transaction-submission.md). A wallet opens a
 short session with a Zakura node, sends signed transactions, and receives one
 admission result per transaction. Wallets keep lightwalletd as a fallback.
 
@@ -54,11 +54,10 @@ identifiers, and partially signed transactions are not request fields.
 | Stream mode | `RequestResponse` |
 | Stream version | `1` |
 
-Main uses capability bits 0, 2, 3, and 5, and retired bits 1 and 4. Main uses
-stream kinds 2 through 6. Draft zakura#961 uses bit 6 and stream kind 8.
-Regulated block sync reserves bit 8 for version 3 of stream kind 6.
-Implementation MUST register these values centrally and recheck open
-allocations before merge. Retired values MUST NOT be reused.
+See [`00-architecture-and-registry.md`](00-architecture-and-registry.md) for the live,
+retired, and reserved capability-bit and stream-kind allocations (`1 << 7` and stream
+kind `7` are reserved there for this proposal). Implementation MUST register these values
+centrally and recheck open allocations before merge. Retired values MUST NOT be reused.
 
 ### 2.2 Admission before the handshake
 
@@ -107,7 +106,6 @@ it. The wallet profile bounds what one session can make the node buffer.
 | Datagrams | Disabled |
 | Idle timeout | At most `Tsession` |
 | Keep-alive | Disabled |
-| Remote NAT traversal addresses | 0 |
 
 The 32 KiB margin covers the control exchange (`MAX_CONTROL_PAYLOAD_BYTES` is
 16 KiB), stream preludes, frame headers, and `Finish`. The 64-byte margin
@@ -393,7 +391,7 @@ queue's background retention.
    verifications for the same identity.
 5. Run the existing policy, consensus, and contextual validation pipeline.
 6. Attempt verified mempool insertion and record the chain context.
-7. Return the result. Existing gossip relays admitted transactions.
+7. Return the result. Native transaction relay (`tx-relay`) and legacy gossip (in dual-stack mode) relay admitted transactions.
 
 A request that expires or is cancelled before its commit point MUST release its
 capacity and return `NotAdmitted / Busy` if the session still exists. After the
@@ -713,14 +711,14 @@ v2.
 
 ## 10. References
 
-- [Design document](../design/wallet-transaction-submission.md).
+- [Design document](../../design/p2p/wallet-transaction-submission.md).
+- [P2P v2 architecture and registry](00-architecture-and-registry.md) and [handshake, sessions, and regulation](02-handshake-sessions-and-regulation.md).
 - [zakura#906][pr-906]: version 0.1 of this design and specification.
 - [Zakura stream prelude and frame encoding][framing].
 - [Shared unmined transaction identities][identities] and
   [identifier wire serialization][identity-wire].
 - [zakura#1233][fee-eviction]: fee-rate eviction, which defines the full-pool
   admission threshold behind `min_fee_rate`.
-- [Peer message regulation specification][regulation-spec].
 - [ZIP 239][zip-239]: witnessed transaction identity.
 - [ZIP 317][zip-317]: proportional transfer fee mechanism.
 - [ZIP 401][zip-401]: mempool cost and eviction.
@@ -730,7 +728,6 @@ v2.
 [framing]: https://github.com/zakura-core/zakura/blob/4127aa19644a5a7a4aa91f82088929624bdd7c20/crates/zakura-network/src/zakura/handshake.rs#L1197-L1255
 [identities]: https://github.com/zakura-core/zakura/blob/4127aa19644a5a7a4aa91f82088929624bdd7c20/crates/zakura-chain/src/transaction/unmined.rs#L1-L13
 [identity-wire]: https://github.com/zakura-core/zakura/blob/4127aa19644a5a7a4aa91f82088929624bdd7c20/crates/zakura-chain/src/transaction/hash.rs
-[regulation-spec]: https://github.com/zakura-core/zakura/blob/4127aa19644a5a7a4aa91f82088929624bdd7c20/docs/specs/peer-message-regulation.md
 [mainnet-default]: https://github.com/zakura-core/zakura/blob/4127aa19644a5a7a4aa91f82088929624bdd7c20/crates/zakura-network/src/config.rs
 [zip-239]: https://zips.z.cash/zip-0239
 [zip-317]: https://zips.z.cash/zip-0317

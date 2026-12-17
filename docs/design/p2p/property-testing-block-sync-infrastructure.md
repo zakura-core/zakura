@@ -1,8 +1,8 @@
 # GetBlocks regulation tests
 
-> **Status: first draft.** This plan covers regulated block-sync version 3 under the
-> [testing design](property-testing.md). The
-> [specification](../specs/peer-message-regulation.md) defines behavior.
+> **Status:** Test architecture and activation measurements for regulated block-sync version 3
+> under the [testing design](property-testing.md).
+> [`05-reactor-block-sync.md`](../../specs/p2p/05-reactor-block-sync.md) defines behavior.
 
 ## Scope
 
@@ -19,12 +19,12 @@ Version 2 is retired, so every block-sync session is regulated.
 
 | Capability | Existing path | Use |
 | --- | --- | --- |
-| Production in-memory peers | [SyntheticBlockSyncPeers](../../crates/zakura-network/src/zakura/testkit/block_sync_peer.rs) | Real stream-6 encoding, decoding, and peer routines |
-| Multi-peer configuration | [Scenario and PeerSpec](../../crates/zakura-network/src/zakura/testkit/blocksync_fuzz/scenario.rs) | Peer, timing, range, queue, and corpus helpers |
-| Adversarial behavior | [Synthetic serve loop](../../crates/zakura-network/src/zakura/testkit/blocksync_fuzz/peer.rs) | Withhold, reorder, stall, and disconnect |
-| Reactor harness | [run_scenario](../../crates/zakura-network/src/zakura/testkit/blocksync_fuzz/mod.rs) | Work queue, byte budget, peer routines, and sequencer |
-| Trace-derived checks | [invariants.rs](../../crates/zakura-network/src/zakura/testkit/blocksync_fuzz/invariants.rs) | Request, byte, and progress bounds |
-| Monotonic test time | [TestClock](../../crates/zakura-network/src/zakura/testkit/clock.rs) | Existing clock-dependent checks |
+| Production in-memory peers | [SyntheticBlockSyncPeers](../../../crates/zakura-network/src/zakura/testkit/block_sync_peer.rs) | Real stream-6 encoding, decoding, and peer routines |
+| Multi-peer configuration | [Scenario and PeerSpec](../../../crates/zakura-network/src/zakura/testkit/blocksync_fuzz/scenario.rs) | Peer, timing, range, queue, and corpus helpers |
+| Adversarial behavior | [Synthetic serve loop](../../../crates/zakura-network/src/zakura/testkit/blocksync_fuzz/peer.rs) | Withhold, reorder, stall, and disconnect |
+| Reactor harness | [run_scenario](../../../crates/zakura-network/src/zakura/testkit/blocksync_fuzz/mod.rs) | Work queue, byte budget, peer routines, and sequencer |
+| Trace-derived checks | [invariants.rs](../../../crates/zakura-network/src/zakura/testkit/blocksync_fuzz/invariants.rs) | Request, byte, and progress bounds |
+| Monotonic test time | [TestClock](../../../crates/zakura-network/src/zakura/testkit/clock.rs) | Existing clock-dependent checks |
 
 Reuse workspace Proptest for legal values and short sequences. These helpers do not establish real
 QUIC backpressure or control every runtime interleaving. Use real transport for flow-control claims.

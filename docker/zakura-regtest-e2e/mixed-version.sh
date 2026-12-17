@@ -5,7 +5,7 @@
 # run.sh execs this script for ZAKURA_E2E_MODE=mixed-version; its header
 # describes the topology and the assertions. The released binary speaks
 # p2p-v2/3 and the binary under test speaks p2p-v2/5, so the two cohorts can
-# only meet over legacy TCP (docs/specs/zakura-quic.md, COMPAT-7 and COMPAT-8).
+# only meet over legacy TCP (docs/specs/p2p/zakura-quic.md, COMPAT-7 and COMPAT-8).
 #
 # Environment:
 #   ZAKURAD_BIN                the binary under test (default: target/debug/zakurad,

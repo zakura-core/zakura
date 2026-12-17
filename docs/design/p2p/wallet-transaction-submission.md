@@ -14,7 +14,7 @@ keep their existing chain queries, transaction construction, and confirmation
 tracking. They also keep lightwalletd as a fallback.
 
 Status: **Proposed**. Not implemented or deployed. The
-[specification](../specs/wallet-transaction-submission.md) is authoritative for
+[specification](../../specs/p2p/wallet-transaction-submission.md) is authoritative for
 wire formats, limits, and required behavior.
 
 ## 1. A submission session
@@ -104,7 +104,7 @@ ALPN to `Acceptor::admit` in
 `IncomingInfo`. For the wallet ALPN, the node checks `W` and the per-source
 share. It then accepts with a small transport profile, which the driver
 passes to `Endpoint::accept`: a receive window of one in-flight budget plus
-control overhead, and `K + 2` streams. Full peers keep `p2p-v2/3` and their
+control overhead, and `K + 2` streams. Full peers keep `p2p-v2/5` and their
 current profile. Wallet sessions never take a peer connection slot.
 
 Two alternatives were rejected:
@@ -153,8 +153,8 @@ reserved inputs.
 | Admission | `zakura-node-services` [mempool requests][mempool-requests], `zakurad` mempool | `AdmitTransaction` returns the verified-insertion result and marks the commit point. A new `QueueSource::Wallet` never reaches [`mempool_misbehavior_score`][misbehavior]. |
 | Client | New small crate in the workspace | Shared handshake and codec, endpoint list, per-endpoint queues. No node state. |
 
-Existing [post-admission gossip][gossip] relays accepted transactions,
-including the [bridge to legacy peers][legacy-bridge]. Miners need no changes.
+Existing [post-admission gossip][gossip] and native [`tx-relay`](06-reactor-tx-relay.md)
+relay accepted transactions. Miners need no changes.
 
 [vizor-providers]: https://github.com/chainapsis/vizor-wallet/blob/4ecdfa4cb748d7b37dd893acc295d81e6de87807/lib/src/core/config/rpc_endpoint_config.dart#L64-L150
 [zodl-providers]: https://github.com/zodl-inc/zodl-ios/blob/7cb54efd696bf78a3a135a4d50d52ad80c33ee94/secant/Sources/Dependencies/ZcashSDKEnvironment/ZcashSDKEnvironmentInterface.swift#L19-L112
@@ -162,4 +162,3 @@ including the [bridge to legacy peers][legacy-bridge]. Miners need no changes.
 [mempool-requests]: https://github.com/zakura-core/zakura/blob/4127aa19644a5a7a4aa91f82088929624bdd7c20/crates/zakura-node-services/src/mempool.rs#L55-L64
 [misbehavior]: https://github.com/zakura-core/zakura/blob/4127aa19644a5a7a4aa91f82088929624bdd7c20/crates/zakurad/src/components/mempool.rs#L182
 [gossip]: https://github.com/zakura-core/zakura/blob/4127aa19644a5a7a4aa91f82088929624bdd7c20/crates/zakurad/src/components/mempool/gossip.rs
-[legacy-bridge]: https://github.com/zakura-core/zakura/blob/4127aa19644a5a7a4aa91f82088929624bdd7c20/crates/zakura-network/src/zakura/legacy_gossip.rs

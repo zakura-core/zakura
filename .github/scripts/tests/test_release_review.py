@@ -692,7 +692,7 @@ class ConfigurationAndReportTests(unittest.TestCase):
         self.assertEqual(conf.budget, Decimal(25))
         for path in (".github/workflows/example.yml", "crates/zakura-sim/src/lib.rs",
                      "crates/zakura-rt/src/sim/task.rs", "crates/zakura-consensus/src/block/tests.rs",
-                     "crates/zakurad/tests/acceptance.rs", "docs/specs/zakura-quic.md"):
+                     "crates/zakurad/tests/acceptance.rs", "docs/specs/p2p/zakura-quic.md"):
             self.assertIsNotNone(matching_exclusion(path, conf.excluded_paths))
         for path in ("Cargo.lock", "crates/zakura-chain/Cargo.toml", "crates/zakura-rt/src/lib.rs",
                      "crates/zakura-network/src/zakura/block_sync.rs", "crates/xtask/src/main.rs",

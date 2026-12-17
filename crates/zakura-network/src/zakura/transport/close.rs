@@ -196,7 +196,7 @@ impl CloseRow {
 }
 
 /// The `tx-relay` close table's rows that name a fault, from
-/// `docs/specs/peer-message-regulation.md`.
+/// `docs/specs/p2p/06-reactor-tx-relay.md`.
 impl CloseRow {
     /// A payload that doesn't decode as its message.
     pub const RELAY_CLOSE_3: Self = Self("relay-close-3");

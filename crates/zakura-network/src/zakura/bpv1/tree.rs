@@ -1,6 +1,6 @@
 //! BPv1 part Merkle tree, BLAKE3 key-derivation hashing, and [`VerifiedPart`].
 //!
-//! Tree geometry follows `docs/specs/bpv1.md`:
+//! Tree geometry follows `docs/specs/p2p/07-reactor-bpv1.md`:
 //! - `encoding_id = T("encoding", coding)`
 //! - `leaf[i]     = T("leaf", encoding_id || u32(i) || payload[i])`
 //! - `pad[p]      = T("pad",  encoding_id || u32(p))`

@@ -35,7 +35,7 @@
 //! ending that agrees with the bodies before it, and a request that
 //! overlaps no live range of its sender's. A body no open range expects
 //! next is the receiver's local incompatibility, not a fault
-//! (peer-message-regulation.md, `Block`), so it's `Conformant` and changes
+//! (`docs/specs/p2p/05-reactor-block-sync.md`, `Block`), so it's `Conformant` and changes
 //! no range. The verifier's verdicts aren't on the wire, so no label reads
 //! them.
 //!

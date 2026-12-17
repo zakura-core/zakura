@@ -1,7 +1,8 @@
 # Block-sync resource ledger
 
-> **Status:** conformance evidence for regulated block-sync version 3 (stream 6) under the
-> [regulation specification](../specs/peer-message-regulation.md). The
+> **Status:** conformance evidence for regulated block-sync version 3 (stream 6) under
+> [`05-reactor-block-sync.md`](../../specs/p2p/05-reactor-block-sync.md) and
+> [`02-handshake-sessions-and-regulation.md`](../../specs/p2p/02-handshake-sessions-and-regulation.md). The
 > [GetBlocks test plan](property-testing-block-sync-infrastructure.md) lists the tests and
 > probes this ledger cites.
 
@@ -34,16 +35,16 @@ live connections; the application rows count the 102 admitted peers.
 | QUIC send buffers | 32 MiB | 4.2 GiB | `DEFAULT_ZAKURA_SEND_WINDOW`; serving output below sits inside it |
 | Serving bookkeeping | 1 MiB (144 KiB + 2 × 2,816 × 160 B) | 512 MiB | `BOOKKEEPING_BUDGET_BYTES` in `regulated/session.rs`; config validation refuses a config that cannot fund one request per slot |
 | Serving storage results | 12 jobs | 24 jobs × one read (≤ `blocks_per_response` decoded blocks) | `NODE_EXECUTION` / `PEER_EXECUTION`; a lease lives until the blocking read and encode return |
-| Serving encoded output | 64 MiB | 1.25 GB, 1 response slot per 4 KiB | `regulation/sizing.rs` (`peer_output_bytes`, `node_output_bytes`) |
+| Serving encoded output | 64 MiB | 6,528 MiB (`64 MiB × 102` admitted peers), 1 response slot per 4 KiB | `regulation/sizing.rs` (`peer_output_bytes`, `node_output_bytes`) |
 | Requester bookkeeping | ≤ live ranges | 32,768 ranges; ≤ 128 MiB of expected hashes | `MAX_BS_INFLIGHT_REQUESTS` request pool in `reactor.rs` |
-| Raw stream-6 frames awaiting the routine | ≤ 10 frames, about 20 MB, and ≤ what live reservations owe | 1.8 GB | `BLOCK_SYNC_INBOUND_QUEUE_DEPTH` in `block_sync/service.rs`; `Reservations::admit` in `regulation/reservations.rs` disconnects over-sending |
+| Raw stream-6 frames awaiting the routine | ≤ 10 frames, about 20 MB, and ≤ what live reservations owe | ~2.0 GB across 102 peers | `BLOCK_SYNC_INBOUND_QUEUE_DEPTH` in `block_sync/service.rs`; `Reservations::admit` in `regulation/reservations.rs` disconnects over-sending |
 | Look-ahead backlog (raw) | — | `max_reorder_lookahead_bytes` = 1.5 GiB plus one range | `admission.rs` byte gate, re-checked by the sequencer on every body |
 | Decoded bodies | one transient junk decode before rejection | 401 submissions × measured decoded size | `max_submitted_block_applies`; admission charges `max(4 × wire, measured decoded)` |
 | Control state | bounded maps | 8,192 supplier cooldowns; Status keeps the latest value | `MAX_SUPPLIER_RETRIES` in `peer_registry.rs` |
 
-At defaults, block-sync application memory sums to about 11 GB in the worst case: 0.5 GiB
-serving bookkeeping, 1.25 GB serving output, 1.3 GB of worst-case serving reads (about 170 MB
-for real blocks), 0.13 GiB requester hashes, 1.8 GB of raw frames awaiting their routines and
+At defaults, block-sync application memory sums to about 16 GiB in the worst case: 0.5 GiB
+serving bookkeeping, 6.4 GiB serving output (`64 MiB × 102`), 1.3 GB of worst-case serving reads (about 170 MB
+for real blocks), 0.13 GiB requester hashes, ~2.0 GB of raw frames awaiting their routines and
 5.6 GB of requested bodies (both derived below). The QUIC windows
 add 10.7 + 4.2 GiB, and the datagram queues 256 MiB more per bound socket, however many
 connections it serves. They are shared with every other service on the connection: the 16 GiB
@@ -77,8 +78,9 @@ frame right after encoding, so the transient copy is one block.
 
 ### Output
 
-Unsent encoded responses are bounded at 64 MiB per peer (twice the send window) and 1.25 GB
-per node (twice the 10 Gbps × 500 ms bandwidth-delay product). One response slot per 4 KiB
+Unsent encoded responses are bounded at 64 MiB per peer (twice the send window) and
+`64 MiB × admitted peers` (`6,528 MiB` at 102 admitted peers) per node, so one conformant
+peer cannot pause another. One response slot per 4 KiB
 bounds the per-response bookkeeping (about 2.5 KiB each). That term becomes the binding one
 only if an operator sets a tiny `max_response_bytes`; the ledger records it but no change was
 needed.
@@ -118,8 +120,8 @@ range's cap, and the padding survives until consensus checks the auth-data commi
 Stream 6 therefore also declares an inbound queue depth of 8 frames
 (`BLOCK_SYNC_INBOUND_QUEUE_DEPTH`). A session holds at most those 8, the one the reader is
 forwarding and the one the routine keeps while it waits for decode capacity. Its raw frames
-therefore stay under 10 × 2 MB, about 20 MB, whatever the window. That is 1.8 GB across 92
-connections. Later frames wait in the 16 MiB QUIC stream receive
+therefore stay under 10 × 2 MB, about 20 MB, whatever the window. That is ~2.0 GB across 102
+admitted connections. Later frames wait in the QUIC stream receive
 window the transport already budgets. The owed check still disconnects a peer that sends more
 than it was asked for. `block_sync_queues_a_fixed_number_of_bodies_whatever_the_reservations_owe`
 pins the depth with a precheck that owes an unlimited window.

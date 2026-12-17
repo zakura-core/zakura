@@ -2,8 +2,10 @@
 //!
 //! `zakura-quic` runs Zakura's `p2p-v2/*` protocols over [`quinn_proto`], the
 //! sans-I/O QUIC state machine, with its own socket layer and async driver.
-//! `docs/specs/zakura-quic.md` is authoritative for its behavior; code
-//! comments cite requirement IDs such as `ADM-3`.
+//! `docs/specs/p2p/zakura-quic.md` (crate contract) and
+//! `docs/specs/p2p/01-quic-transport-and-identity.md` (wire protocol) are
+//! authoritative for its behavior; code comments cite requirement IDs such as
+//! `ADM-3`.
 //!
 //! The crate provides:
 //! - node identity types ([`NodeId`], [`NodeKey`], [`NodeSecretKey`], [`NodeAddr`]);

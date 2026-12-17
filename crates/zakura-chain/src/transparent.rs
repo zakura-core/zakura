@@ -3,6 +3,8 @@
 mod address;
 mod keys;
 mod opcodes;
+mod pq;
+mod pq_address;
 mod script;
 mod serialize;
 mod utxo;
@@ -21,11 +23,17 @@ use crate::{
 };
 
 pub use address::Address;
+pub use pq::{
+    PqInput, PqLock, PqOutput, PqParameters, PQ_COMMITMENT_BYTES, PQ_LOOKUP_KEY_BYTES,
+    PQ_OUTPUT_BYTES,
+};
+pub use pq_address::{PqAddress, PqAddressError};
 pub use script::Script;
 pub use serialize::GENESIS_COINBASE_SCRIPT_SIG;
 pub use utxo::{
-    new_ordered_outputs, new_outputs, outputs_from_utxos, utxos_from_ordered_utxos,
-    CoinbaseSpendRestriction, OrderedUtxo, Utxo,
+    created_output, created_outputs, created_utxo, new_ordered_outputs, new_outputs,
+    outputs_from_utxos, utxos_from_ordered_utxos, CoinbaseSpendRestriction, CreatedOutput,
+    OrderedUtxo, Utxo, PQ_COIN_LEGACY_SCRIPT,
 };
 
 #[cfg(any(test, feature = "proptest-impl"))]

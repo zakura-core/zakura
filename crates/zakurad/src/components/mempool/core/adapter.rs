@@ -416,7 +416,7 @@ async fn answer(
         // one caller of this request, and it has a handle of its own that
         // answers at once, as this does.
         Request::AwaitOutput(outpoint) => match snapshot.created_output(&outpoint) {
-            Some(output) => Response::UnspentOutput(output.clone()),
+            Some(output) => Response::UnspentOutput(output),
             None => return Err(OutputNotInPool.into()),
         },
         Request::FullTransactions => Response::FullTransactions {

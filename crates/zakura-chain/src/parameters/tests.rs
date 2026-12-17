@@ -274,7 +274,7 @@ const NETWORK_UPGRADES_IN_ORDER: &[NetworkUpgrade] = &[
     #[cfg(any(test, feature = "zakura-test"))]
     Nu6_3,
     Nu7,
-    Nu7_1,
+    Nu8,
 ];
 
 #[test]
@@ -290,11 +290,219 @@ fn full_activation_list_contains_all_upgrades() {
     let network = Network::Mainnet;
     let full_list = network.full_activation_list();
 
-    // ZIP 259 schedules every upgrade through NU7 on Mainnet. NU7.1 has no
-    // Mainnet height yet.
+    // ZIP 259 and ZIP 280 schedule every upgrade through NU8 on Mainnet.
     let scheduled: Vec<_> = NetworkUpgrade::iter()
-        .filter(|nu| *nu <= NetworkUpgrade::Nu7)
+        .filter(|nu| *nu <= NetworkUpgrade::Nu8)
         .collect();
     let listed: Vec<_> = full_list.into_iter().map(|(_, nu)| nu).collect();
     assert_eq!(listed, scheduled);
+}
+
+/// No release builds in a shielded pool freeze height until the freeze has been enforced, or
+/// lists a superseded one until a freeze has been announced.
+#[test]
+fn no_shielded_pool_freeze_height_is_built_in() {
+    let _init_guard = zakura_test::init();
+
+    for network in [
+        Mainnet,
+        Network::new_default_testnet(),
+        Network::new_regtest(Default::default()),
+    ] {
+        assert_eq!(
+            ShieldedPoolFreezes::builtin(&network),
+            ShieldedPoolFreezes::default(),
+            "{network}",
+        );
+        for pool in crate::shielded_pool::ShieldedPool::ALL {
+            assert_eq!(
+                shielded_pool_freeze::superseded_freeze_heights(&network, pool),
+                [],
+                "{network} {pool}",
+            );
+        }
+    }
+}
+
+/// A pool is frozen from its freeze height, and its freeze applies only to transactions that use
+/// it.
+#[test]
+fn shielded_pool_freeze_applies_from_its_height() {
+    use crate::{shielded_pool::ShieldedPool::*, transaction::Transaction};
+
+    let _init_guard = zakura_test::init();
+
+    let freeze_height = block::Height(100);
+    let below = block::Height(99);
+    let above = block::Height(101);
+    let freezes = ShieldedPoolFreezes::default().with_configured_height(Sapling, freeze_height);
+    let freeze = ShieldedPoolFreeze {
+        height: freeze_height,
+        source: FreezeHeightSource::Configured,
+    };
+
+    assert_eq!(freezes.get(Sapling), Some(freeze));
+    assert_eq!(freezes.get(Orchard), None);
+    assert!(!freezes.is_freeze_height(below));
+    assert!(freezes.is_freeze_height(freeze_height));
+    assert!(!freezes.is_freeze_height(above));
+
+    let find = |kind: &dyn Fn(&Transaction) -> bool| {
+        crate::transaction::arbitrary::transactions_from_blocks(Mainnet.block_iter())
+            .map(|(_, tx)| tx)
+            .find(|tx| kind(tx))
+            .expect("the Mainnet block test vectors have a transaction of each kind")
+    };
+    let sapling = find(&|tx| tx.uses_shielded_pool(Sapling));
+    let orchard = find(&|tx| tx.uses_shielded_pool(Orchard) && !tx.uses_shielded_pool(Sapling));
+
+    assert_eq!(freezes.frozen_pool_used_by(&sapling, below), None);
+    assert_eq!(
+        freezes.frozen_pool_used_by(&sapling, freeze_height),
+        Some((Sapling, freeze))
+    );
+    assert_eq!(
+        freezes.frozen_pool_used_by(&sapling, above),
+        Some((Sapling, freeze))
+    );
+    assert_eq!(freezes.frozen_pool_used_by(&orchard, above), None);
+
+    // A transaction that uses two frozen pools is reported in the first of them.
+    let both = find(&|tx| tx.uses_shielded_pool(Orchard) && tx.uses_shielded_pool(Sapling));
+    let all_frozen = freezes.with_configured_height(Orchard, below);
+    assert_eq!(
+        all_frozen.frozen_pool_used_by(&both, freeze_height),
+        Some((Sapling, freeze))
+    );
+    assert_eq!(
+        all_frozen
+            .frozen_pool_used_by(&both, below)
+            .map(|(pool, _)| pool),
+        Some(Orchard)
+    );
+}
+
+/// A configured freeze height applies when the pool has no built-in height, and is above the
+/// last checkpoint and not superseded. A built-in height takes precedence, and a different
+/// configured height is refused.
+#[test]
+fn configured_shielded_pool_freeze_heights_are_checked() {
+    use crate::shielded_pool::ShieldedPool::*;
+
+    let _init_guard = zakura_test::init();
+
+    let builtin_height = block::Height(1_000);
+    let superseded_height = block::Height(2_000);
+    let max_checkpoint_height = block::Height(500);
+
+    // Sapling has a built-in height, and Orchard a superseded one.
+    let builtin = |pool| (pool == Sapling).then_some(builtin_height);
+    let superseded = |pool| -> &'static [block::Height] {
+        if pool == Orchard {
+            &[block::Height(2_000)]
+        } else {
+            &[]
+        }
+    };
+    let freezes = |configured: ShieldedPoolFreezeHeights| {
+        ShieldedPoolFreezes::with_tables(builtin, superseded, &configured, max_checkpoint_height)
+    };
+    let freeze = |height, source| Some(ShieldedPoolFreeze { height, source });
+
+    // With no configured height, the built-in height applies.
+    let unconfigured = freezes(ShieldedPoolFreezeHeights::default()).expect("no height is refused");
+    assert_eq!(
+        unconfigured.get(Sapling),
+        freeze(builtin_height, FreezeHeightSource::Builtin)
+    );
+    assert_eq!(unconfigured.get(Orchard), None);
+
+    // The same height as the built-in one is accepted, and stays built-in.
+    let same = freezes(ShieldedPoolFreezeHeights {
+        sapling: Some(builtin_height),
+        ..Default::default()
+    })
+    .expect("the built-in height is accepted");
+    assert_eq!(same, unconfigured);
+
+    // Heights for pools without built-in heights apply, unless they are refused.
+    let configured = freezes(ShieldedPoolFreezeHeights {
+        orchard: Some(block::Height(3_000)),
+        ironwood: Some(block::Height(501)),
+        ..Default::default()
+    })
+    .expect("the heights are above the last checkpoint and not superseded");
+    assert_eq!(
+        configured.get(Orchard),
+        freeze(block::Height(3_000), FreezeHeightSource::Configured)
+    );
+    assert_eq!(
+        configured.get(Ironwood),
+        freeze(block::Height(501), FreezeHeightSource::Configured)
+    );
+    assert_eq!(
+        configured.get(Sapling),
+        freeze(builtin_height, FreezeHeightSource::Builtin)
+    );
+
+    let refused = [
+        (
+            ShieldedPoolFreezeHeights {
+                sapling: Some(block::Height(1_001)),
+                ..Default::default()
+            },
+            ShieldedPoolFreezeError::ConflictsWithBuiltin {
+                pool: Sapling,
+                configured: block::Height(1_001),
+                builtin: builtin_height,
+            },
+        ),
+        (
+            ShieldedPoolFreezeHeights {
+                orchard: Some(superseded_height),
+                ..Default::default()
+            },
+            ShieldedPoolFreezeError::Superseded {
+                pool: Orchard,
+                configured: superseded_height,
+            },
+        ),
+        (
+            ShieldedPoolFreezeHeights {
+                ironwood: Some(max_checkpoint_height),
+                ..Default::default()
+            },
+            ShieldedPoolFreezeError::AtOrBelowCheckpoint {
+                pool: Ironwood,
+                configured: max_checkpoint_height,
+                max_checkpoint_height,
+            },
+        ),
+    ];
+    for (configured, error) in refused {
+        assert_eq!(freezes(configured), Err(error), "{configured:?}");
+    }
+
+    // This release builds in no height, so a configured height above the last checkpoint applies
+    // on every network.
+    for network in [
+        Mainnet,
+        Network::new_default_testnet(),
+        Network::new_regtest(Default::default()),
+    ] {
+        let freezes = ShieldedPoolFreezes::new(
+            &network,
+            &ShieldedPoolFreezeHeights {
+                sapling: Some(block::Height(10)),
+                ..Default::default()
+            },
+            block::Height(9),
+        )
+        .expect("the height is above the last checkpoint");
+        assert_eq!(
+            freezes.get(Sapling),
+            freeze(block::Height(10), FreezeHeightSource::Configured),
+            "{network}",
+        );
+    }
 }

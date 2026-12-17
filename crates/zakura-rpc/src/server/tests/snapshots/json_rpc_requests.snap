@@ -372,9 +372,9 @@ POST content-type=Some("application/json")
 HTTP/1.1 200 OK
 content-type: application/json; charset=utf-8
 connection: close
-content-length: 52557
+content-length: 54185
 
-<52557 bytes, FNV-1a 7b4e024abf617971>
+<54185 bytes, FNV-1a 66ff5b42b8256072>
 
 === extra params are ignored
 POST content-type=Some("application/json")
@@ -680,9 +680,9 @@ POST content-type=Some("application/json")
 HTTP/1.1 200 OK
 content-type: application/json; charset=utf-8
 connection: close
-content-length: 133
+content-length: 153
 
-{"jsonrpc":"2.0","id":1,"result":{"miner":6.25,"founders":0.0,"fundingstreamstotal":0.0,"lockboxtotal":0.0,"totalblocksubsidy":6.25}}
+{"jsonrpc":"2.0","id":1,"result":{"fundingstreams":[],"miner":6.25,"founders":0.0,"fundingstreamstotal":0.0,"lockboxtotal":0.0,"totalblocksubsidy":6.25}}
 
 === optional param wrong type
 POST content-type=Some("application/json")
@@ -724,9 +724,9 @@ POST content-type=Some("application/json")
 HTTP/1.1 200 OK
 content-type: application/json; charset=utf-8
 connection: close
-content-length: 133
+content-length: 153
 
-{"jsonrpc":"2.0","id":1,"result":{"miner":6.25,"founders":0.0,"fundingstreamstotal":0.0,"lockboxtotal":0.0,"totalblocksubsidy":6.25}}
+{"jsonrpc":"2.0","id":1,"result":{"fundingstreams":[],"miner":6.25,"founders":0.0,"fundingstreamstotal":0.0,"lockboxtotal":0.0,"totalblocksubsidy":6.25}}
 
 === optional named param null
 POST content-type=Some("application/json")

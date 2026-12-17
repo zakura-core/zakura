@@ -57,12 +57,12 @@ expression: json
   ],
   "valueBalance": 0.0,
   "valueBalanceZat": 0,
-  "size": 6034,
-  "txid": "6fa6335ebc8c1ff08658cdd616c0a667abf975a98b04ddaf81f723954220cf26",
-  "authdigest": "2e427a0e3895620e8df41a7bda5ac216cec146c818cb903539e7125082cf187a",
+  "size": 6030,
+  "txid": "2aee2ab3aec26f1f9ca84b379a7eff7a5e04110facc21762e0648c335b6dd520",
+  "authdigest": "222348305de3516deac8503b3b1b9b371e19a244735f4db4d2d045a14188ad9a",
   "overwintered": true,
   "version": 7,
-  "versiongroupid": "fffffff7",
+  "versiongroupid": "8787a320",
   "locktime": 0,
   "expiryheight": 1000
 }

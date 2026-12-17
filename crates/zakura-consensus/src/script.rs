@@ -85,3 +85,48 @@ impl<T: Deref<Target = Transaction> + Send + Sync + 'static> tower::Service<Requ
         .boxed()
     }
 }
+
+/// A request to verify the post-quantum (PQ) input at `pq_input_index` of a transaction's
+/// transparent bundle, with the rules that `zcash_primitives` defines.
+#[derive(Debug)]
+pub struct PqRequest<T = Arc<Transaction>> {
+    /// A cached transaction, prepared with the PQ coins its PQ inputs spend.
+    pub cached_ffi_transaction: Arc<CachedFfiTransaction<T>>,
+    /// The index of the PQ input to verify, among the transaction's PQ inputs.
+    pub pq_input_index: usize,
+}
+
+impl<T: Deref<Target = Transaction> + Send + Sync + 'static> tower::Service<PqRequest<T>>
+    for Verifier
+{
+    type Response = ();
+    type Error = BoxError;
+    type Future =
+        Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send + 'static>>;
+
+    fn poll_ready(
+        &mut self,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, req: PqRequest<T>) -> Self::Future {
+        use futures_util::FutureExt;
+
+        let PqRequest {
+            cached_ffi_transaction,
+            pq_input_index,
+        } = req;
+
+        let span = tracing::trace_span!("pq_script");
+        async move {
+            spawn_fifo_and_convert(move || cached_ffi_transaction.is_valid_pq(pq_input_index))
+                .await?;
+            tracing::trace!(pq_input_index, "post-quantum input verification succeeded");
+            Ok(())
+        }
+        .instrument(span)
+        .boxed()
+    }
+}

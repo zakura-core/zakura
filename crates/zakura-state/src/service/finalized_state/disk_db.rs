@@ -41,7 +41,7 @@ use crate::{
 };
 
 use super::zakura_db::transparent::{
-    fetch_add_balance_and_received, BALANCE_BY_TRANSPARENT_ADDR,
+    fetch_add_balance_and_received, BALANCE_BY_PQ_KEY, BALANCE_BY_TRANSPARENT_ADDR,
     BALANCE_BY_TRANSPARENT_ADDR_MERGE_OP,
 };
 // Doc-only imports
@@ -1234,7 +1234,7 @@ impl DiskDb {
             .map(move |cf_name: String| {
                 let mut cf_options = db_options.clone();
 
-                if cf_name == BALANCE_BY_TRANSPARENT_ADDR {
+                if cf_name == BALANCE_BY_TRANSPARENT_ADDR || cf_name == BALANCE_BY_PQ_KEY {
                     cf_options.set_merge_operator_associative(
                         BALANCE_BY_TRANSPARENT_ADDR_MERGE_OP,
                         fetch_add_balance_and_received,
@@ -1669,6 +1669,21 @@ impl DiskDb {
             let old_path = loop {
                 let candidate = config.db_path(db_kind, old_major_db_ver, network);
                 if fs::exists(&candidate).ok()? {
+                    // On Regtest and configured Testnets, which can set their own NU8
+                    // height, format 33 can contain PQ transfers without PQ index rows.
+                    // The node leaves that database in place and starts a new chain at
+                    // genesis, even if PQ is now disabled. Mainnet and the default Testnet
+                    // had no NU8 height while format 33 was written.
+                    let may_hold_pq_coins =
+                        *network != Network::Mainnet && !network.is_default_testnet();
+                    if may_hold_pq_coins && old_major_db_ver == 33 && major_db_ver >= 34 {
+                        warn!(
+                            "not reusing the format 33 {network} {db_kind} database at \
+                             {candidate:?}: format 33 lacks post-quantum index rows, so the \
+                             chain restarts at genesis"
+                        );
+                        return None;
+                    }
                     break candidate;
                 }
                 if !restorable_db_versions.contains(&old_major_db_ver) {

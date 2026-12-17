@@ -15,7 +15,7 @@ use indexmap::IndexMap;
 use tokio::sync::watch;
 use zakura_chain::{
     block::{self, merkle::AuthDataRoot, Hash, Height},
-    parameters::Network,
+    parameters::{Network, ShieldedPoolFreezes},
     sprout::{self},
     transparent,
 };
@@ -233,6 +233,9 @@ impl NonFinalizedState {
     /// - Unless `skip_backup_task` is true, spawns a task that updates the non-finalized
     ///   backup cache with the latest non-finalized state sent to the returned watch channel.
     ///
+    /// Doesn't restore a block with a component in a pool that `shielded_pool_freezes` freezes at
+    /// its height.
+    ///
     /// Returns the non-finalized state with a watch channel sender and receiver.
     pub async fn with_backup(
         self,
@@ -240,6 +243,7 @@ impl NonFinalizedState {
         finalized_state: &ZakuraDb,
         should_restore_backup: bool,
         skip_backup_task: bool,
+        shielded_pool_freezes: ShieldedPoolFreezes,
     ) -> (
         Self,
         watch::Sender<NonFinalizedState>,
@@ -278,7 +282,12 @@ impl NonFinalizedState {
                     .expect("failed to create non-finalized state backup directory");
 
                 if should_restore_backup {
-                    backup::restore_backup(self, &backup_dir_path, &finalized_state)
+                    backup::restore_backup(
+                        self,
+                        &backup_dir_path,
+                        &finalized_state,
+                        &shielded_pool_freezes,
+                    )
                 } else {
                     self
                 }

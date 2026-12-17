@@ -53,6 +53,14 @@ IRONWOOD_ACTIVATION_HEIGHTS = {
     "mainnet": 3_428_143,
     "testnet": 4_134_000,
 }
+# NU8 adds post-quantum (PQ) transparent outputs (ZIP 280). Mainnet matches
+# crates/zakura-chain/src/parameters/constants.rs.
+BONSAI_ACTIVATION_HEIGHTS = {
+    "mainnet": 3_685_000,
+    "testnet": 4_726_000,
+}
+# Blocks have targeted 25 s since NU7 (ZIP 218), on both networks.
+POST_NU7_TARGET_SPACING_SECONDS = 25
 RPC_CHAIN_NAMES = {
     "mainnet": "main",
     "testnet": "test",
@@ -63,6 +71,7 @@ PUBLIC_RATE_WINDOW = 60.0
 PUBLIC_RATE_CLIENT_LIMIT = 4_096
 PUBLIC_SCHEMA_VERSION = 1
 PUBLIC_ERROR_MESSAGE = "A fresh Ironwood status is not available."
+BONSAI_ERROR_MESSAGE = "A fresh Bonsai status is not available."
 # The public routes are reachable from the internet through a reverse proxy, on
 # hosts that also run nodes. Bound the threads they can hold, and how long a client
 # that stalls mid-request keeps one.
@@ -88,7 +97,14 @@ PROFILER_API = {
     "sources": ("hours",),
 }
 PUBLIC_ORIGINS = {
-    "mainnet": frozenset({"https://zakura.com"}),
+    # The Bonsai explainer sites (and their local preview) read /bonsai-status.json.
+    "mainnet": frozenset({
+        "https://zakura.com",
+        "https://bonsai.zakura.com",
+        "https://pq-transparent.valargroup.dev",
+        "http://127.0.0.1:4160",
+        "http://localhost:4160",
+    }),
     "testnet": frozenset({
         "https://zakura.com",
         "http://127.0.0.1:1111",
@@ -805,8 +821,26 @@ def rpc_call(method, params=None):
         headers=rpc_headers(),
         method="POST",
     )
-    with urllib.request.urlopen(request, timeout=6) as response:
-        payload = json.loads(response.read().decode())
+    try:
+        with urllib.request.urlopen(request, timeout=6) as response:
+            payload = json.loads(response.read().decode())
+    except urllib.error.HTTPError as exc:
+        if probe_kind != "zcashd" or exc.code != 500 or method != "getblockchaininfo":
+            raise
+        try:
+            # A warmup reply fits in 4 KiB. Limit reads from other HTTP failures.
+            with exc:
+                reply = json.loads(exc.read(4096))
+        except (ValueError, RecursionError):
+            reply = None
+        error = reply.get("error") if isinstance(reply, dict) else None
+        if not isinstance(error, dict) or type(error.get("code")) is not int or error["code"] != -28:
+            raise
+        out["rpc_warmup"] = True
+        message = error.get("message")
+        if message not in ("Loading block index...", "Scanning wallet history for Ironwood payments..."):
+            message = "Starting..."
+        raise RuntimeError("zcashd: " + message) from None
     if payload.get("error"):
         raise RuntimeError(str(payload["error"]))
     return payload.get("result")
@@ -1080,6 +1114,7 @@ if rpc_url:
                     # observed at another height while the chain advances.
                     if header.get("hash") == best_hash and header.get("height") == tip_height:
                         out["difficulty_bits"] = header.get("bits")
+                        out["tip_time"] = header.get("time")
             except Exception as error:
                 out["previous_hash_error"] = str(error)
 
@@ -1087,6 +1122,20 @@ if rpc_url:
         if not isinstance(value_pools, list):
             out["ironwood_pool_error"] = "valuePools is unavailable"
         else:
+            # PQ coins count toward the transparent pool; the dashboard host's
+            # PQ tracker splits them out.
+            transparent_pool = next(
+                (
+                    pool
+                    for pool in value_pools
+                    if isinstance(pool, dict) and pool.get("id") == "transparent"
+                ),
+                None,
+            )
+            if transparent_pool is not None and "chainValueZat" in transparent_pool:
+                out["transparent_chain_value_zat"] = str(
+                    transparent_pool["chainValueZat"]
+                )
             ironwood_pool = next(
                 (
                     pool
@@ -1506,9 +1555,11 @@ class ClusterCollector:
         expose_logs: bool = False,
         metrics_min_interval: float | None = None,
         nu7: "Nu7Status | None" = None,
+        bonsai: "PqPoolTracker | None" = None,
     ):
         self.nodes = nodes
         self.nu7 = nu7
+        self.bonsai = bonsai
         self.interval = interval
         self.stale_after = stale_after
         self.network = network
@@ -1522,6 +1573,7 @@ class ClusterCollector:
         # Last successful scrape per node, reused on the polls that skip it.
         self.last_metrics: dict[str, dict] = {}
         self.ironwood_activation_height = IRONWOOD_ACTIVATION_HEIGHTS[network]
+        self.bonsai_activation_height = BONSAI_ACTIVATION_HEIGHTS[network]
         self.lock = threading.Lock()
         restored_progress = load_progress(state_file)
         self.private_mac_progress = restored_progress.get("mac-os-cranelift", {})
@@ -1857,6 +1909,7 @@ class ClusterCollector:
             "healthy": healthy,
             "health": health,
             "detail": detail,
+            "rpc_warmup": probe.get("rpc_warmup") is True,
             "commit": probe.get("commit") or "",
             "block_hash": block_hash,
             "previous_hash": previous_block_hash,
@@ -1881,6 +1934,8 @@ class ClusterCollector:
                 "ironwood_chain_balance_zat"
             ),
             "ironwood_pool_error": probe.get("ironwood_pool_error"),
+            "transparent_chain_value_zat": probe.get("transparent_chain_value_zat"),
+            "tip_time": probe.get("tip_time"),
             "client_name": probe.get("client_name") or "",
             "client_version": probe.get("client_version") or "",
             "rpc_metadata_error": probe.get("rpc_metadata_error"),
@@ -1945,15 +2000,23 @@ class ClusterCollector:
             "rows": rows,
         }
 
-    def ironwood_status(self, now: float | None = None) -> tuple[int, dict]:
-        now = time.time() if now is None else now
+    def agreed_public_source(
+        self,
+        now: float,
+        balance_field: str,
+        pool_error: str,
+        message: str,
+    ) -> tuple[dict | None, tuple[int, dict] | None]:
+        """The freshest healthy node on the tip most nodes agree on, or a 503."""
         with self.lock:
             rows = [dict(row) for row in self.rows]
 
         candidates = []
         rejected = set()
         for row in rows:
-            candidate, error_code = self.public_candidate(row, now)
+            candidate, error_code = self.public_candidate(
+                row, now, balance_field, pool_error
+            )
             if candidate is not None:
                 candidates.append(candidate)
             elif error_code is not None:
@@ -1965,7 +2028,7 @@ class ClusterCollector:
                     code
                     for code in (
                         "network_mismatch",
-                        "ironwood_pool_unavailable",
+                        pool_error,
                         "source_stale",
                         "upstream_unavailable",
                     )
@@ -1973,7 +2036,7 @@ class ClusterCollector:
                 ),
                 "upstream_unavailable",
             )
-            return 503, public_error(self.network, error_code)
+            return None, (503, public_error(self.network, error_code, message))
 
         groups = defaultdict(list)
         for candidate in candidates:
@@ -1992,6 +2055,18 @@ class ClusterCollector:
                 candidate["name"],
             ),
         )
+        return source, None
+
+    def ironwood_status(self, now: float | None = None) -> tuple[int, dict]:
+        now = time.time() if now is None else now
+        source, failure = self.agreed_public_source(
+            now,
+            "ironwood_chain_balance_zat",
+            "ironwood_pool_unavailable",
+            PUBLIC_ERROR_MESSAGE,
+        )
+        if failure is not None:
+            return failure
 
         tip_height = source["height"]
         activated = tip_height >= self.ironwood_activation_height
@@ -2015,10 +2090,62 @@ class ClusterCollector:
             },
         }
 
+    def bonsai_status(self, now: float | None = None) -> tuple[int, dict]:
+        """NU8 progress and the transparent pool split into legacy and PQ coins.
+
+        The node reports one transparent pool that includes PQ coins. The PQ
+        part comes from this host's tracker, which counts PQ outputs block by
+        block from activation; legacy is the rest.
+        """
+        now = time.time() if now is None else now
+        source, failure = self.agreed_public_source(
+            now,
+            "transparent_chain_value_zat",
+            "transparent_pool_unavailable",
+            BONSAI_ERROR_MESSAGE,
+        )
+        if failure is not None:
+            return failure
+
+        tip_height = source["height"]
+        activation = self.bonsai_activation_height
+        activated = tip_height >= activation
+        pq_zat, scanned_height = 0, None
+        if activated:
+            if self.bonsai is None:
+                return 503, public_error(
+                    self.network, "pq_pool_unavailable", BONSAI_ERROR_MESSAGE
+                )
+            scanned_height, pq_zat = self.bonsai.snapshot()
+        transparent_zat = int(source["balance_zat"])
+        tip_time = source.get("tip_time")
+        return 200, {
+            "schema_version": PUBLIC_SCHEMA_VERSION,
+            "network": self.network,
+            "activation_height": activation,
+            "activated": activated,
+            "tip_height": tip_height,
+            "tip_time": rfc3339_utc(tip_time) if tip_time is not None else None,
+            "blocks_remaining": max(activation - tip_height, 0),
+            "target_spacing_s": POST_NU7_TARGET_SPACING_SECONDS,
+            "transparent_pool_zat": str(transparent_zat),
+            "pq_pool_zat": str(pq_zat),
+            # The tracker can trail the agreed tip by a block, so never below zero.
+            "legacy_pool_zat": str(max(transparent_zat - pq_zat, 0)),
+            "pq_scanned_height": scanned_height,
+            "updated_at": rfc3339_utc(source["observed_at"]),
+            "source": {
+                "client_name": source["client_name"],
+                "client_version": source["client_version"],
+            },
+        }
+
     def public_candidate(
         self,
         row: dict,
         now: float,
+        balance_field: str = "ironwood_chain_balance_zat",
+        pool_error: str = "ironwood_pool_unavailable",
     ) -> tuple[dict | None, str | None]:
         observed_at = row.get("last_seen_at")
         if not isinstance(observed_at, (int, float)):
@@ -2031,12 +2158,12 @@ class ClusterCollector:
         ):
             return None, "network_mismatch"
 
-        balance_zat = row.get("ironwood_chain_balance_zat")
+        balance_zat = row.get(balance_field)
         if (
             not isinstance(balance_zat, str)
             or re.fullmatch(r"0|[1-9][0-9]*", balance_zat) is None
         ):
-            return None, "ironwood_pool_unavailable"
+            return None, pool_error
 
         if now - observed_at > PUBLIC_STATUS_MAX_AGE:
             return None, "source_stale"
@@ -2065,6 +2192,7 @@ class ClusterCollector:
             "block_hash": block_hash,
             "balance_zat": balance_zat,
             "observed_at": float(observed_at),
+            "tip_time": row.get("tip_time") if isinstance(row.get("tip_time"), int) else None,
             "client_name": client_name,
             "client_version": client_version,
         }, None
@@ -2409,13 +2537,13 @@ def enrich_chain_roles(rows: list[dict], chain: dict) -> None:
             row["chain_role"] = "behind"
 
 
-def public_error(network: str, code: str) -> dict:
+def public_error(network: str, code: str, message: str = PUBLIC_ERROR_MESSAGE) -> dict:
     return {
         "schema_version": PUBLIC_SCHEMA_VERSION,
         "network": network,
         "error": {
             "code": code,
-            "message": PUBLIC_ERROR_MESSAGE,
+            "message": message,
         },
     }
 
@@ -2426,6 +2554,177 @@ def rfc3339_utc(timestamp: float) -> str:
         .isoformat(timespec="seconds")
         .replace("+00:00", "Z")
     )
+
+
+# --------------------------------------------------------------------------- #
+# PQ transparent pool (/bonsai-status.json)
+# --------------------------------------------------------------------------- #
+
+PQ_POOL_STATE_VERSION = 1
+# Blocks kept with what they added and spent, so a reorg this deep rolls back in
+# place; a deeper one recounts from activation.
+PQ_POOL_UNDO_DEPTH = 100
+PQ_POOL_BATCH = 500
+PQ_POOL_INTERVAL_SECONDS = 10
+PQ_POOL_RPC_TIMEOUT = 10
+
+
+def json_rpc(url: str, method: str, params: list | None = None,
+             timeout: float = PQ_POOL_RPC_TIMEOUT):
+    request = urllib.request.Request(
+        url,
+        json.dumps({"jsonrpc": "2.0", "id": 1, "method": method,
+                    "params": params or []}).encode(),
+        {"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        result = json.load(response)
+    if result.get("error") is not None:
+        raise RuntimeError(f"{method} failed: {result['error']}")
+    return result["result"]
+
+
+class PqPoolTracker:
+    """Counts the ZEC held in unspent PQ transparent outputs.
+
+    The node folds PQ coins into its transparent pool and keeps no total of its
+    own, so this reads every block from NU8 activation through the node's RPC
+    (`getblock <hash> 2` lists `pqvout` and `pqvin`) and keeps the unspent PQ
+    outputs with their values. Only a PQ input can spend a PQ output, and a PQ
+    input can spend nothing else, so the PQ total is exactly what PQ outputs
+    created minus what PQ inputs spent. The state is saved after each pass, so
+    a restart resumes from the last counted block.
+    """
+
+    def __init__(self, rpc_url: str, activation_height: int,
+                 state_path: Path | None = None, rpc=json_rpc):
+        self.rpc_url = rpc_url
+        self.activation_height = activation_height
+        self.state_path = state_path
+        self.call = rpc
+        self.lock = threading.Lock()
+        self.reset()
+        self.load()
+
+    def reset(self) -> None:
+        # height and hash name the last counted block; None before the first.
+        self.height: int | None = None
+        self.hash: str | None = None
+        self.unspent: dict[str, int] = {}
+        self.undo: deque[dict] = deque(maxlen=PQ_POOL_UNDO_DEPTH)
+        self.total = 0
+
+    def load(self) -> None:
+        if self.state_path is None or not self.state_path.exists():
+            return
+        try:
+            state = json.loads(self.state_path.read_text())
+            if (state.get("version") != PQ_POOL_STATE_VERSION
+                    or state.get("activation_height") != self.activation_height):
+                raise ValueError("state is for another version or activation height")
+            unspent = {str(key): int(value) for key, value in state["unspent"].items()}
+            undo = deque(state["undo"], maxlen=PQ_POOL_UNDO_DEPTH)
+            height, block_hash = state["height"], state["hash"]
+        except Exception as error:
+            logging.warning("PQ pool state %s is unusable (%s); recounting from activation",
+                            self.state_path, error)
+            return
+        with self.lock:
+            self.height, self.hash = height, block_hash
+            self.unspent, self.undo = unspent, undo
+            self.total = sum(unspent.values())
+
+    def save(self) -> None:
+        if self.state_path is None:
+            return
+        state = {
+            "version": PQ_POOL_STATE_VERSION,
+            "activation_height": self.activation_height,
+            "height": self.height,
+            "hash": self.hash,
+            "unspent": self.unspent,
+            "undo": list(self.undo),
+        }
+        temporary = self.state_path.with_name(self.state_path.name + ".tmp")
+        temporary.write_text(json.dumps(state, separators=(",", ":")))
+        os.replace(temporary, self.state_path)
+
+    def snapshot(self) -> tuple[int | None, int]:
+        """The last counted height (None before the first block) and the PQ total."""
+        with self.lock:
+            return self.height, self.total
+
+    def rpc(self, method: str, params: list | None = None):
+        return self.call(self.rpc_url, method, params)
+
+    def loop(self) -> None:
+        while True:
+            try:
+                self.sync()
+            except Exception as error:
+                logging.warning("PQ pool tracker: %s", error)
+            time.sleep(PQ_POOL_INTERVAL_SECONDS)
+
+    def sync(self, batch: int = PQ_POOL_BATCH) -> None:
+        """Counts up to `batch` new blocks, first undoing any the node reorged away."""
+        tip = int(self.rpc("getblockcount"))
+        if tip < self.activation_height:
+            return
+        changed = False
+        while self.height is not None and (
+                self.height > tip or self.rpc("getblockhash", [self.height]) != self.hash):
+            self.roll_back()
+            changed = True
+        start = self.activation_height if self.height is None else self.height + 1
+        for height in range(start, min(tip, start + batch - 1) + 1):
+            block = self.rpc("getblock", [self.rpc("getblockhash", [height]), 2])
+            if self.hash is not None and block.get("previousblockhash") != self.hash:
+                break  # the chain moved under us; the next pass rolls back
+            self.apply(height, block)
+            changed = True
+        if changed:
+            self.save()
+
+    def apply(self, height: int, block: dict) -> None:
+        created: dict[str, int] = {}
+        spent: dict[str, int] = {}
+        for transaction in block["tx"]:
+            for pq_input in transaction.get("pqvin") or ():
+                key = f"{pq_input['txid']}:{pq_input['vout']}"
+                if key in created:
+                    created.pop(key)  # created and spent in this block
+                elif key in self.unspent and key not in spent:
+                    spent[key] = self.unspent[key]
+                else:
+                    raise RuntimeError(f"block {height} spends unknown PQ output {key}")
+            for pq_output in transaction.get("pqvout") or ():
+                created[f"{transaction['txid']}:{pq_output['n']}"] = int(pq_output["valueZat"])
+        with self.lock:
+            for key in spent:
+                del self.unspent[key]
+            self.unspent.update(created)
+            self.total += sum(created.values()) - sum(spent.values())
+            self.undo.append({"height": height, "hash": block["hash"], "previous": self.hash,
+                              "created": sorted(created), "spent": spent})
+            self.height, self.hash = height, block["hash"]
+
+    def roll_back(self) -> None:
+        with self.lock:
+            if not self.undo:
+                logging.warning("PQ pool tracker: reorg deeper than %d blocks; recounting",
+                                PQ_POOL_UNDO_DEPTH)
+                self.reset()
+                return
+            block = self.undo.pop()
+            for key in block["created"]:
+                self.total -= self.unspent.pop(key)
+            for key, value in block["spent"].items():
+                self.unspent[key] = value
+                self.total += value
+            if block["height"] <= self.activation_height:
+                self.height, self.hash = None, None
+            else:
+                self.height, self.hash = block["height"] - 1, block["previous"]
 
 
 # --------------------------------------------------------------------------- #
@@ -5744,6 +6043,25 @@ class Handler(BaseHTTPRequestHandler):
                 )
             status, payload = COLLECTOR.ironwood_status()
             return self.send_json(status, payload, headers)
+        if parsed.path == "/bonsai-status.json":
+            assert COLLECTOR is not None
+            headers = self.public_headers()
+            if not RATE_LIMITER.allow(self.rate_limit_client()):
+                headers["Retry-After"] = str(int(PUBLIC_RATE_WINDOW))
+                return self.send_json(
+                    429,
+                    {
+                        "schema_version": PUBLIC_SCHEMA_VERSION,
+                        "network": COLLECTOR.network,
+                        "error": {
+                            "code": "rate_limited",
+                            "message": "Request rate limit exceeded.",
+                        },
+                    },
+                    headers,
+                )
+            status, payload = COLLECTOR.bonsai_status()
+            return self.send_json(status, payload, headers)
         if parsed.path == "/v1/dashboard" and ACTIVATION_FEED is not None:
             headers = self.public_headers()
             if not RATE_LIMITER.allow(self.rate_limit_client()):
@@ -5789,7 +6107,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
-        public_paths = {"/ironwood-status.json"}
+        public_paths = {"/ironwood-status.json", "/bonsai-status.json"}
         if COLLECTOR is not None and COLLECTOR.nu7 is not None:
             public_paths.add("/v1/status")
         if ACTIVATION_FEED is not None:
@@ -5872,6 +6190,11 @@ def main() -> None:
                         help="approved profile/selector JSON; serves coherent /v1/dashboard")
     parser.add_argument("--trusted-proxy", action="append", default=[], type=ipaddress.ip_address,
                         help="explicit reverse-proxy IP allowed to supply X-Forwarded-For; repeat per IP")
+    parser.add_argument("--bonsai-rpc", default="",
+                        help="node JSON-RPC URL whose blocks the PQ pool tracker counts, "
+                             "eg http://127.0.0.1:8232; /bonsai-status.json needs it after NU8")
+    parser.add_argument("--bonsai-state", default="",
+                        help="JSON path where the PQ pool tracker saves its count")
     parser.add_argument("--geo-db", default="",
                         help="DB-IP City Lite .mmdb that locates outside peers on the propagation page")
     args = parser.parse_args()
@@ -5883,6 +6206,9 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     nu7 = (Nu7Status(nodes, Path(args.nu7_config), args.nu7_generation_start)
            if args.nu7_config else None)
+    bonsai = (PqPoolTracker(args.bonsai_rpc, BONSAI_ACTIVATION_HEIGHTS[args.network],
+                            Path(args.bonsai_state) if args.bonsai_state else None)
+              if args.bonsai_rpc else None)
     COLLECTOR = ClusterCollector(
         nodes,
         args.interval,
@@ -5893,8 +6219,11 @@ def main() -> None:
         expose_logs=args.expose_logs,
         metrics_min_interval=args.metrics_min_interval,
         nu7=nu7,
+        bonsai=bonsai,
     )
     threading.Thread(target=COLLECTOR.loop, daemon=True).start()
+    if bonsai is not None:
+        threading.Thread(target=bonsai.loop, daemon=True).start()
     if any(node.profiler_url for node in nodes):
         # Only a fleet with profilers has a cluster view, so only its dashboard host
         # needs the module that builds it.

@@ -122,7 +122,7 @@ class CandidateTests(unittest.TestCase):
         for key in ['source_sha', 'cargo_lock_sha256']:
             self.assertEqual(new[key], self.receipt[key])
             self.assertNotEqual(new[key], old[key])
-    def deployment_hosts(self, fail_receipt=False):
+    def deployment_hosts(self, fail_receipt=False, catch_up=0, stalled=False):
         old = {'bootstrap_height': 10, 'bootstrap_record': {'hash': 'a' * 64},
                'config_sha256': 'b' * 64, 'binary_sha256': 'c' * 64}
         class Host:
@@ -142,7 +142,10 @@ class CandidateTests(unittest.TestCase):
                 if script == 'sudo -n cat /var/lib/zakura-mac-verifier/status.json':
                     host.samples += 1
                     new = json.loads(host.files['/etc/zakura-mac-verifier/receipt.json'])
-                    return json.dumps({'sample_time': deploy.time.time(), 'condition': 'matching',
+                    behind = host.samples <= catch_up
+                    return json.dumps({'sample_time': deploy.time.time(),
+                        'condition': 'catching_up' if behind else 'matching',
+                        'compared_through': 50 if stalled else 50 + host.samples,
                         'verifier': {'receipt': new, 'binary_sha256': new['binary_sha256'],
                                      'tip': {'height': 100 + host.samples}}})
                 return ''
@@ -159,6 +162,24 @@ class CandidateTests(unittest.TestCase):
         self.assertIn('systemctl stop zakura-fleet-watchdog', commands)
         self.assertIn('systemctl start zakura-fleet-watchdog', commands)
         self.assertTrue(mac.scripts[-1].startswith('rm -rf -- '))
+
+    def test_binary_deploy_waits_while_comparison_catches_up(self):
+        # 80 catching_up samples 15 seconds apart take 20 minutes, twice the base window.
+        for stalled in [False, True]:
+            with self.subTest(stalled=stalled):
+                mac, linux = self.deployment_hosts(catch_up=80, stalled=stalled)
+                clock = [0.0]
+                def sleep(seconds):
+                    clock[0] += seconds
+                with patch.object(deploy.time, 'sleep', side_effect=sleep), \
+                        patch.object(deploy.time, 'monotonic', side_effect=lambda: clock[0]):
+                    if stalled:
+                        with self.assertRaises(RuntimeError):
+                            deploy.deploy_candidate(mac, linux, self.path, self.receipt)
+                        self.assertIn('receipt.json.previous', '\n'.join(mac.scripts))
+                    else:
+                        deploy.deploy_candidate(mac, linux, self.path, self.receipt)
+                        self.assertEqual(linux.samples, 82)
 
     def test_binary_deploy_failure_restores_both_receipts_and_rebinds_cursor(self):
         mac, linux = self.deployment_hosts(fail_receipt=True)

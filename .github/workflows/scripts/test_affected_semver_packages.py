@@ -196,6 +196,30 @@ class AffectedSemverPackagesTest(unittest.TestCase):
 
         self.assertEqual(affected, ["library"])
 
+    def test_finds_library_dependents_of_git_common(self):
+        git_source = f"{affected_semver_packages.COMMON_GIT_SOURCE}?rev=abc#abc"
+        registry_source = "registry+https://github.com/rust-lang/crates.io-index"
+        packages = [
+            self.package("zakura-chain", dependencies=[{"name": "zakura-protocol", "kind": None}]),
+            self.package("zakura-rpc", dependencies=[self.dependency("zakura-chain")]),
+            self.package("zakura-utils", dependencies=[self.dependency("zakura-chain", kind="dev")]),
+            self.package("zakura-test", dependencies=[{"name": "zakura-protocol", "kind": None}]),
+        ]
+        lock = {
+            "package": [
+                {"name": "zakura-protocol", "version": "7.0.0", "source": git_source},
+                {"name": "zakura-protocol", "version": "6.0.0", "source": registry_source},
+                {"name": "zakura-chain", "version": "1.0.0", "dependencies": ["zakura-protocol 7.0.0"]},
+                {"name": "zakura-rpc", "version": "1.0.0", "dependencies": ["zakura-chain"]},
+                {"name": "zakura-utils", "version": "1.0.0", "dependencies": ["zakura-chain"]},
+                {"name": "zakura-test", "version": "1.0.0", "dependencies": ["zakura-protocol 6.0.0"]},
+            ]
+        }
+
+        dependents = affected_semver_packages.git_common_dependents(self.metadata(packages), lock)
+
+        self.assertEqual(dependents, {"zakura-chain", "zakura-rpc"})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -32,7 +32,7 @@ use zakura_db::{
     block::{RetentionPlan, ZAKURA_HEADER_BODY_SIZE_BY_HEIGHT},
     chain::BLOCK_INFO,
     static_file::StaticFileMover,
-    transparent::{BALANCE_BY_TRANSPARENT_ADDR, TX_LOC_BY_SPENT_OUT_LOC},
+    transparent::{BALANCE_BY_PQ_KEY, BALANCE_BY_TRANSPARENT_ADDR, TX_LOC_BY_SPENT_OUT_LOC},
 };
 
 use crate::{
@@ -83,6 +83,7 @@ pub(crate) mod commitment_aux_verify;
 mod disk_db;
 mod disk_format;
 pub(super) mod header_chain;
+mod shielded_pool_freeze;
 pub(crate) mod static_file;
 pub mod treestate_artifact;
 pub mod treestate_export;
@@ -124,6 +125,7 @@ pub use header_chain::{
 };
 #[cfg(any(test, feature = "header-fuzz"))]
 pub use header_chain::{replay_recovery_rows_bytes, RecoveryRowsReplaySummary};
+pub use shielded_pool_freeze::StoredChainFreezeError;
 pub(crate) use treestate_artifact::{
     embedded_historical_frontier_artifact, embedded_historical_subtrees,
 };
@@ -200,6 +202,9 @@ pub const STATE_COLUMN_FAMILIES_IN_CODE: &[&str] = &[
     "utxo_by_out_loc",
     "utxo_loc_by_transparent_addr_loc",
     TX_LOC_BY_SPENT_OUT_LOC,
+    // Post-quantum key balances. Post-quantum key locations go in the transparent address
+    // location column families.
+    BALANCE_BY_PQ_KEY,
     // Sprout
     "sprout_nullifiers",
     "sprout_anchors",

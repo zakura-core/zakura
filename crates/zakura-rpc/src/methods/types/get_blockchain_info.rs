@@ -41,9 +41,9 @@ pub struct GetBlockchainInfoBalance {
 }
 
 impl GetBlockchainInfoBalance {
-    /// Returns zero-value transparent, Sprout, Sapling, Orchard, Lockbox, and
-    /// Ironwood value pools.
-    pub fn zero_pools() -> [Self; 6] {
+    /// Returns zero-value transparent, Sprout, Sapling, Orchard, Lockbox, Ironwood, and
+    /// FDLDF value pools.
+    pub fn zero_pools() -> [Self; 7] {
         Self::value_pools(Default::default(), None)
     }
 
@@ -121,13 +121,19 @@ impl GetBlockchainInfoBalance {
         Self::new_internal("lockbox", amount, delta)
     }
 
+    /// Creates a [`GetBlockchainInfoBalance`] for the Future Dev and Legal Defense Fund
+    /// lockbox pool.
+    pub fn fdldf(amount: Amount<NonNegative>, delta: Option<Amount<NegativeAllowed>>) -> Self {
+        Self::new_internal("fdldf", amount, delta)
+    }
+
     /// Converts a [`ValueBalance`] to transparent, Sprout, Sapling, Orchard,
-    /// Lockbox, and Ironwood value pool entries, keeping the pre-Ironwood pool
-    /// indexes stable.
+    /// Lockbox, Ironwood, and FDLDF value pool entries, keeping the indexes of
+    /// earlier pools stable.
     pub fn value_pools(
         value_balance: ValueBalance<NonNegative>,
         delta_balance: Option<ValueBalance<NegativeAllowed>>,
-    ) -> [Self; 6] {
+    ) -> [Self; 7] {
         [
             Self::transparent(
                 value_balance.transparent_amount(),
@@ -152,6 +158,10 @@ impl GetBlockchainInfoBalance {
             Self::ironwood(
                 value_balance.ironwood_amount(),
                 delta_balance.map(|b| b.ironwood_amount()),
+            ),
+            Self::fdldf(
+                value_balance.fdldf_amount(),
+                delta_balance.map(|b| b.fdldf_amount()),
             ),
         ]
     }

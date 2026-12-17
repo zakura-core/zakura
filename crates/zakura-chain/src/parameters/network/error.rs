@@ -133,6 +133,9 @@ pub enum ParametersBuilderError {
         address: String,
     },
 
+    #[error("configure explicit funding stream height ranges when the NU8 redirect would replace an existing FDLDF recipient or restart another recipient’s address list")]
+    AmbiguousFdldfSplit,
+
     #[error(
         "configured funding stream ranges must not overlap: stream {first_index} {first_range:?} \
          overlaps stream {second_index} {second_range:?}"

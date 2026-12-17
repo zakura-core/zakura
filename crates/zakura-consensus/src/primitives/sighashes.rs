@@ -20,8 +20,8 @@ impl BundleSighashes {
     /// the verification cache key.
     ///
     /// A v7 binding signature's digest commits to the transaction identifier, the spent
-    /// outputs, and the bundle, which are everything a spend authorization digest commits
-    /// to except its position.
+    /// outputs and PQ coins, and the bundle, which are everything a spend authorization
+    /// digest commits to except its position.
     pub(crate) fn commitment(&self) -> [u8; 32] {
         match self {
             Self::Shared(sighash) => sighash.0,

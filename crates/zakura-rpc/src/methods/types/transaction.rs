@@ -1047,8 +1047,10 @@ pub struct PqInput {
     script_sig: PqScriptSig,
     /// How the input is authorized: `"individual"` (sighash variant 0) when it carries
     /// its own script and signatures, or `"shared"` (sighash variant 1) when the first PQ
-    /// input's script and signatures authorize every PQ input of the transaction.
-    #[serde(rename = "sighashVariant")]
+    /// input's script and signatures authorize every PQ input of the transaction. Output
+    /// from a node that predates the field omits it, and could only have shown individual
+    /// authorization, so a missing field reads as `"individual"`.
+    #[serde(rename = "sighashVariant", default)]
     #[getset(get_copy = "pub")]
     sighash_variant: PqSighashVariant,
     /// The input's sequence number.
@@ -1074,10 +1076,11 @@ impl PqInput {
 }
 
 /// How a post-quantum (PQ) input is authorized, as the RPC shows it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PqSighashVariant {
     /// Sighash variant 0: the input carries its own script and signatures.
+    #[default]
     Individual,
     /// Sighash variant 1: the first PQ input's script and signatures authorize every PQ
     /// input of the transaction.

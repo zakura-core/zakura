@@ -324,6 +324,21 @@ fn shared_pq_inputs_show_the_shared_variant() {
     assert_eq!(json["pqvin"][1]["scriptSig"]["hex"], "");
 }
 
+/// A `pqvin` entry from a node that predates `sighashVariant` still parses, as an
+/// individually authorized input.
+#[test]
+fn a_pq_input_without_a_sighash_variant_parses_as_individual() {
+    let input: super::PqInput = serde_json::from_value(serde_json::json!({
+        "txid": transaction::Hash([2; 32]).encode_hex::<String>(),
+        "vout": 3,
+        "scriptSig": { "hex": "050102030405" },
+        "sequence": 7,
+    }))
+    .expect("the field is optional");
+    assert_eq!(input.sighash_variant(), PqSighashVariant::Individual);
+    assert_eq!(input.vout(), 3);
+}
+
 /// A transaction without PQ inputs or outputs has no `pqvin` or `pqvout` field, so its
 /// verbose output is unchanged.
 #[test]

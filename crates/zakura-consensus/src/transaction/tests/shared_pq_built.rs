@@ -512,8 +512,8 @@ async fn a_shared_script_that_runs_no_signature_check_is_rejected() {
 
 /// The same effects authorized input by input verify too, with one script check per input,
 /// and keep the shared form's transaction identifier. The first input's individual
-/// signature does not authorize the shared form: the verifier checks the shared digest
-/// only and does not retry the input as individually authorized.
+/// signature does not authorize the shared form, because it signs another digest: a
+/// shared spend whose first script fails is rejected.
 #[tokio::test]
 async fn an_individual_signature_does_not_authorize_the_shared_form() {
     let _init_guard = zakura_test::init();

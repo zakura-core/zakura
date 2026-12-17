@@ -364,8 +364,8 @@ async fn verify_block_at(
     .await
 }
 
-/// A signed shared spend whose first signature has one byte flipped fails its one script
-/// check in a block and in the mempool, and is not retried as individually authorized.
+/// A shared spend whose first script fails is rejected: with one byte of the first
+/// signature flipped, the signature does not verify in a block or in the mempool.
 #[tokio::test]
 async fn a_corrupted_shared_signature_is_rejected() {
     let _init_guard = zakura_test::init();

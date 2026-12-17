@@ -900,7 +900,8 @@ impl Transaction {
 
     /// Returns the digest that the signature on the PQ input at `input_index` of a v7
     /// transaction signs, or `None` if the transaction is not v7, has no such input,
-    /// `hash_type` is not `SIGHASH_ALL`, or the spent outputs do not match the inputs.
+    /// `hash_type` is not `SIGHASH_ALL`, the spent outputs do not match the inputs, or its
+    /// PQ inputs share one authorization and it also has legacy transparent inputs.
     ///
     /// `previous_outputs` are the outputs the legacy inputs spend, in input order, and
     /// `previous_pq_outputs` the PQ coins the PQ inputs spend, in PQ input order.

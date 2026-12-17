@@ -323,12 +323,15 @@ pub(crate) async fn shared_pq_authorization_across_nu9() -> Result<()> {
         chain.call_with_block("invalidateblock", before_nu9).await?;
 
         // The rollback resets the mempool, which verifies the waiting spend again for the
-        // block before NU9. Until that ends, resubmitting it finds it queued; afterwards
+        // block before NU9. Until the mempool sees the new tip, resubmitting the spend finds
+        // it still held, and until the new verification ends, finds it queued. Afterwards
         // the mempool answers with the rejection it stored, not a fresh verification.
         let rejection = tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 let rejection = chain.node.send_rejected(waiting).await?;
-                if !rejection.contains("already queued") {
+                if !rejection.contains("already queued")
+                    && !rejection.contains("already exists in mempool")
+                {
                     return Ok::<_, eyre::Report>(rejection);
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;

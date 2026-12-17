@@ -30,7 +30,7 @@ const GRACE_ACTIONS: u32 = 2;
 /// The standard size of p2pkh inputs for the ZIP-317 fee calculation, in bytes.
 const P2PKH_STANDARD_INPUT_SIZE: usize = 160;
 
-/// ZIP 273 counts one action per 800 aggregate PQ input bytes.
+/// ZIP 273 counts one action per 800 aggregate bytes of the PQ inputs that carry a script.
 const PQ_STANDARD_INPUT_SIZE: usize = 800;
 const PQ_INPUT_DISCOUNT: usize = PQ_STANDARD_INPUT_SIZE / P2PKH_STANDARD_INPUT_SIZE;
 const _: () = assert!(PQ_STANDARD_INPUT_SIZE.is_multiple_of(P2PKH_STANDARD_INPUT_SIZE));

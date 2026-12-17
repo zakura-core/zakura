@@ -698,9 +698,16 @@ pub fn by_peer(seeds: &[PlannedSeed]) -> Vec<(NodeId, Vec<PlannedSeed>)> {
 /// and deal-2 seeds, then its direct copies, the neighbours in order of
 /// their first seed.
 ///
-/// A neighbour's seeds take their stripes in turn, so the proposer's link
-/// never writes one stripe whole before the next one starts. The stripe that
-/// leads rotates across neighbours that hold seeds of more than one stripe.
+/// A neighbour's source seeds go before its parity seeds. The proposer
+/// queues every seed at once, and its link drains the neighbours' queues
+/// side by side, so the source parts mostly leave before the parity parts.
+/// Parity mixed in delays the last stripe's `k`-th seed: in B9's 32 MB
+/// blocks, 127 of the first 496 seeds were parity.
+///
+/// Within each class, a neighbour's seeds take their stripes in turn, so
+/// the proposer's link never writes one stripe whole before the next one
+/// starts. The stripe that leads rotates across neighbours that hold seeds
+/// of more than one stripe.
 pub fn queue_seeds(
     block_id: block::Hash,
     coding: &Coding,
@@ -712,8 +719,15 @@ pub fn queue_seeds(
     let mut copies = by_peer(&plan.direct);
     let mut outputs = Vec::new();
     let mut leading_stripe = 0;
+    let parity = |seed: &PlannedSeed| {
+        coding
+            .split_index(seed.index)
+            .is_some_and(|(_, slot)| slot >= coding.k)
+    };
     for (peer, seeds) in by_peer(&plan.covering) {
-        let seeds = interleave_stripes(coding, seeds, &mut leading_stripe);
+        let mut seeds = interleave_stripes(coding, seeds, &mut leading_stripe);
+        // A stable sort keeps each class in its stripe turns.
+        seeds.sort_by_key(parity);
         let copies = copies
             .iter()
             .position(|(p, _)| *p == peer)

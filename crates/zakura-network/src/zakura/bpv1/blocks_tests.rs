@@ -4316,10 +4316,11 @@ fn plan_paths(peers: &[(NodeId, u64, u64)], rtt: Duration) -> PeerPaths {
     paths
 }
 
-/// Each neighbour's seeds take their stripes in turn, for any stripe
-/// count, and the leading stripe rotates across neighbours. The proposer's
-/// link once wrote every stripe-0 seed before the first stripe-1 seed, so
-/// receivers finished stripe 0 about 100 ms before stripe 1 on 8 MB blocks.
+/// Each neighbour's seeds take their stripes in turn, source seeds before
+/// parity seeds, for any stripe count, and the leading stripe rotates
+/// across neighbours. The proposer's link once wrote every stripe-0 seed
+/// before the first stripe-1 seed, so receivers finished stripe 0 about
+/// 100 ms before stripe 1 on 8 MB blocks.
 #[test]
 fn queue_seeds_takes_stripes_in_turn_for_any_stripe_count() {
     let local = node_id(1);
@@ -4365,12 +4366,46 @@ fn queue_seeds_takes_stripes_in_turn_for_any_stripe_count() {
                     }
                 }
             }
+            let parity = |index: &u32| coding.split_index(*index).unwrap().1 >= coding.k;
+            expected.sort_by_key(parity);
             assert_eq!(queued, expected, "{stripes} stripes");
         }
         if stripes > 1 {
             assert!(multi_stripe > 1, "several neighbours hold several stripes");
         }
     }
+}
+
+/// A neighbour's source seeds leave before its parity seeds even when the
+/// stripe turns would put a parity seed first: the B9 32 MB proposer queued
+/// 127 parity parts among its first 496 seeds, which delayed the last
+/// stripe's `k`-th seed.
+#[test]
+fn queue_seeds_puts_parity_after_every_source_seed() {
+    let encoded = encode_body(&Profile::TINY, &[0x5A; 200], 2).unwrap();
+    let coding = encoded.coding;
+    assert_eq!(coding.stripes, 2);
+    let peer = node_id(2);
+    let seed = |stripe: u32, slot: u32| PlannedSeed {
+        peer,
+        index: coding.wire_index(stripe, slot).unwrap(),
+        pushed: true,
+        deal: SeedDeal::One,
+    };
+    // Stripe 0 leads the turns, so without the source-first order its
+    // parity seed would go before stripe 1's source seed.
+    let parity = seed(0, coding.k);
+    let source = seed(1, 0);
+    let plan = SeedPlan {
+        covering: vec![parity, source],
+        ..SeedPlan::default()
+    };
+    let outputs = queue_seeds(block::Hash([0x5A; 32]), &coding, &plan, &encoded.parts);
+    let [ProposerOutput::QueueSeeds { seeds, .. }] = outputs.as_slice() else {
+        unreachable!("one neighbour gets one QueueSeeds");
+    };
+    let queued: Vec<u32> = seeds.iter().map(|seed| seed.part.index()).collect();
+    assert_eq!(queued, vec![source.index, parity.index]);
 }
 
 /// decision-19 seed plan: deal-1 pushes every part once within the `n − k`

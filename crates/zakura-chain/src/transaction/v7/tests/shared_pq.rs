@@ -353,3 +353,32 @@ fn a_shared_spend_covers_two_to_512_inputs() {
         );
     }
 }
+
+/// A transaction with PQ outputs and no PQ inputs has no authorization records, so both
+/// decoders read it as individually authorized.
+#[test]
+fn pq_outputs_without_pq_inputs_decode_as_individually_authorized() {
+    let _init_guard = zakura_test::init();
+
+    // Without inputs the bundle has no lock time and no authorizing data.
+    let mut outputs_only = envelope(NetworkUpgrade::Nu9, &[], &[], false);
+    outputs_only.auths.clear();
+    let effect = &mut outputs_only.effects[0].2;
+    effect.truncate(effect.len() - 4);
+    let bytes = outputs_only.encode();
+    let tx = decode_alike(&bytes);
+    assert!(tx.pq_inputs().is_empty());
+    assert_eq!(tx.pq_outputs().len(), 1);
+    assert_eq!(
+        tx.pq_sighash_variant(),
+        transparent::PqSighashVariant::Individual
+    );
+    let common = common_read(&bytes).expect("zcash_primitives decodes the encoding");
+    assert_eq!(
+        common
+            .pq_parts()
+            .expect("the transaction has PQ parts")
+            .sighash_variant(),
+        transparent::PqSighashVariant::Individual
+    );
+}

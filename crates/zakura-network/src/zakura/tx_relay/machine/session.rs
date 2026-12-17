@@ -710,7 +710,7 @@ impl PeerMachine {
         let held = &self.state.held;
         self.state.announced.take(
             max,
-            |id| pool.holds(id).then(|| pool.size(id)).flatten(),
+            |id| pool.size(id),
             |id| pool.parents(id),
             |parent| held.contains(*parent),
         )

@@ -707,17 +707,18 @@ async fn each_peer_gets_the_announcement_of_the_version_it_shares() -> Result<()
 
     let mut old = RawRelay::connect(&victim, 1_150).await?;
     old.start().await?;
-    old.announced(id(&tx)).await?;
+    assert_eq!(
+        old.next_data().await?,
+        TxRelayMessage::Have(vec![entry(&tx)])
+    );
 
     let both = ZAKURA_CAP_TX_RELAY | ZAKURA_CAP_TX_RELAY_V2;
     let mut new = RawRelay::connect_with(&victim, 1_151, both, None).await?;
     new.start().await?;
-    let entries = loop {
-        if let TxRelayMessage::HaveFees(entries) = new.next_data().await? {
-            break entries;
-        }
-    };
-    assert_eq!(entries, vec![(id(&tx), size(&tx), tx.miner_fee)]);
+    assert_eq!(
+        new.next_data().await?,
+        TxRelayMessage::HaveFees(vec![(id(&tx), size(&tx), tx.miner_fee)])
+    );
 
     old.shutdown().await;
     new.shutdown().await;

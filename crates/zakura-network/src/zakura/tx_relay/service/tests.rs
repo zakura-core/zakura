@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use zakura_chain::{
+    amount::Amount,
     block,
     parameters::Network,
     serialization::ZcashSerialize,
@@ -479,17 +480,25 @@ fn a_connection_stays_owned_through_the_reopen_gap() {
     assert!(!ownership.claims(ended + REOPEN_GAP));
 }
 
-/// `Have` frames queued on the data stream reach the machine as one `Have`,
-/// so a peer that sends one-entry frames costs one lock step per queued
-/// run. The frame after them is still handled, after them: here a body
-/// nobody asked for, which closes the peer only once all three ids are
-/// taken.
+/// Announcement frames queued on the data stream reach the machine as one
+/// `Have`, in either version, so a peer that sends one-entry frames costs
+/// one lock step per queued run. The frame after them is still handled,
+/// after them: here a body nobody asked for, which closes the peer only once
+/// all three ids are taken, with a fault on the session's version.
 #[tokio::test]
 async fn queued_have_frames_reach_the_machine_as_one() {
+    for version in [RelayVersion::V1, RelayVersion::V2] {
+        queued_announcements_reach_the_machine_as_one(version).await;
+    }
+}
+
+/// Runs [`queued_have_frames_reach_the_machine_as_one`] on a `version`
+/// session.
+async fn queued_announcements_reach_the_machine_as_one(version: RelayVersion) {
     let (handle, inbox) = pool_port();
     publish(&inbox, Vec::new(), Vec::new());
     let (wiring, _handed) = wiring(handle);
-    let mut session = Session::open(&wiring);
+    let mut session = Session::open_at(&wiring, version);
     session
         .deliver(TxRelayMessage::Hello {
             serves: 16,
@@ -500,8 +509,14 @@ async fn queued_have_frames_reach_the_machine_as_one() {
     let announced = transactions(4);
     let frame = |message: &TxRelayMessage| encode_frame(message).expect("a valid frame");
     let have = |tx: &VerifiedUnminedTx| {
-        let size = u32::try_from(tx.transaction.size()).expect("a test body is small");
-        frame(&TxRelayMessage::Have(vec![(tx.transaction.id(), size)]))
+        let (id, size) = (
+            tx.transaction.id(),
+            u32::try_from(tx.transaction.size()).expect("a test body is small"),
+        );
+        frame(&match version {
+            RelayVersion::V1 => TxRelayMessage::Have(vec![(id, size)]),
+            RelayVersion::V2 => TxRelayMessage::HaveFees(vec![(id, size, tx.miner_fee)]),
+        })
     };
     let (send, mut data) = framed_channel(8);
     for tx in &announced[1..3] {
@@ -527,17 +542,24 @@ async fn queued_have_frames_reach_the_machine_as_one() {
     );
     assert_eq!(
         session.cause.get(),
-        Some(fault(RelayVersion::V1, CloseRow::RELAY_CLOSE_9)),
+        Some(fault(version, CloseRow::RELAY_CLOSE_9)),
         "the unrequested body closes the peer"
     );
 }
 
 /// A version 2 session announces each transaction with the size and the fee
-/// of the transaction its pool holds, and pays the version 2 rate for the
-/// larger frame.
+/// of the transaction its pool holds.
 #[tokio::test]
 async fn a_v2_session_announces_each_fee() {
-    let pool = transactions(3);
+    // The vectors all pay one fee, so give each its own.
+    let pool: Vec<VerifiedUnminedTx> = transactions(3)
+        .into_iter()
+        .zip(1..)
+        .map(|(mut tx, n)| {
+            tx.miner_fee = Amount::try_from(1_000_000 + n).expect("a valid test fee");
+            tx
+        })
+        .collect();
     let expected: Vec<_> = pool
         .iter()
         .map(|tx| {
@@ -568,47 +590,4 @@ async fn a_v2_session_announces_each_fee() {
     let mut expected = expected;
     expected.sort_by_key(|(id, ..)| id.mined_id());
     assert_eq!(entries, expected);
-}
-
-/// A version 2 session hands a peer's `HaveFees` frames, queued ones
-/// included, to the machine as announcements of their ids.
-#[tokio::test]
-async fn a_v2_session_reads_have_fees_as_announcements() {
-    let (handle, inbox) = pool_port();
-    publish(&inbox, Vec::new(), Vec::new());
-    let (wiring, _handed) = wiring(handle);
-    let mut session = Session::open_at(&wiring, RelayVersion::V2);
-    session
-        .deliver(TxRelayMessage::Hello {
-            serves: 16,
-            max_tx_bytes: MAX_TX_BYTES,
-        })
-        .await;
-
-    let announced = transactions(2);
-    let have_fees = |tx: &VerifiedUnminedTx| {
-        let size = u32::try_from(tx.transaction.size()).expect("a test body is small");
-        encode_frame(&TxRelayMessage::HaveFees(vec![(
-            tx.transaction.id(),
-            size,
-            tx.miner_fee,
-        )]))
-        .expect("a valid frame")
-    };
-    let (send, mut data) = framed_channel(8);
-    send.try_send(have_fees(&announced[1]))
-        .expect("the queue has room");
-
-    let open = session
-        .routine
-        .data_frame(&have_fees(&announced[0]), &mut data)
-        .await;
-    assert!(open, "every frame decodes");
-    assert!(data.try_recv().is_err(), "the queued frame is taken");
-    assert_eq!(
-        session.routine.calls.len(),
-        2,
-        "each announced id is reserved"
-    );
-    assert_eq!(session.cause.get(), None);
 }

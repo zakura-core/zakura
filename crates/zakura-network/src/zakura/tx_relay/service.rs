@@ -1242,9 +1242,8 @@ impl Routine {
         let message = match message {
             TxRelayMessage::Hello { .. } => Received::Hello,
             TxRelayMessage::Have(entries) => Received::Have(entries.clone()),
-            TxRelayMessage::HaveFees(entries) => {
-                Received::Have(entries.iter().map(|(id, size, _)| (*id, *size)).collect())
-            }
+            // `decode` hands a `HaveFees` on as a `Have`.
+            TxRelayMessage::HaveFees(_) => return,
             TxRelayMessage::GetTxs(id) => Received::GetTxs(*id),
             TxRelayMessage::Tx { id, body } => Received::Tx {
                 id: *id,

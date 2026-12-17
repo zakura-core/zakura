@@ -1,7 +1,7 @@
 # Zakura peer message regulation: specification
 
 > **Status: first draft.** This specification defines the rules introduced by
-> the [peer message regulation design](../design/peer-message-regulation.md). It covers the 19 native
+> the [peer message regulation design](../design/peer-message-regulation.md). It covers the 20 native
 > application messages in discovery, header sync, block sync, and transaction relay.
 
 ## Regulation model
@@ -1131,9 +1131,9 @@ MAX_SERVES        = 16        requests this node serves at once, sent in its Hel
 | `Tx` | Data | the requested id, then the body | Answers a request outstanding to that peer, once. Exactly the announced size, at most the requester's limit, hashes to the id, and decodes as one transaction. | Close rows 9 to 12 |
 | `NotFound` | State | the requested id | Answers a request outstanding to that peer | Close row 9 |
 
-A `HaveFees` fee is the transaction's full miner fee as the sender's pool verified it, before any
-part of it is burned. Together with the size, it lets a block builder rank and fit a peer's
-transactions before fetching them. The receiver checks only that each fee is a valid amount, and
+A `HaveFees` fee is the transaction's full fee as the sender's pool verified it, before the block's
+aggregate fee split. With the size, it lets a node rank a peer's transactions by advertised fee rate
+before fetching them. The receiver checks only that each fee is a valid amount, and
 uses an entry as it would a `Have` entry: no rule compares the fee with the body yet, so a wrong
 fee costs the sender nothing.
 

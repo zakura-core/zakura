@@ -109,8 +109,8 @@ impl RelayVersion {
     /// of at most 3 bytes, then each entry.
     pub(crate) const fn have_payload_bound(self, entries: usize) -> usize {
         let entry = match self {
-            Self::V1 => HAVE_ENTRY_BYTES,
-            Self::V2 => HAVE_FEES_ENTRY_BYTES,
+            Self::V1 => HaveEntry::MAX_LEN,
+            Self::V2 => HaveFeesEntry::MAX_LEN,
         };
         3 + entries * entry
     }
@@ -119,12 +119,6 @@ impl RelayVersion {
 /// The bytes of an exact id on the wire: the mined id, then the
 /// authorizing-data digest.
 const TX_ID_BYTES: usize = 64;
-
-/// The bytes of a `Have` entry: an exact id and its size.
-const HAVE_ENTRY_BYTES: usize = TX_ID_BYTES + 4;
-
-/// The bytes of a `HaveFees` entry: a `Have` entry and its fee.
-const HAVE_FEES_ENTRY_BYTES: usize = HAVE_ENTRY_BYTES + 8;
 
 /// The authorizing-data digest a transaction before v5 has, as ZIP 239
 /// defines it for inventory.
@@ -279,7 +273,7 @@ const HAVE: MessageRule = MessageRule {
 
 /// `HaveFees`'s byte rate: [`HAVE_RATE`]'s, with an opening allowance of the
 /// same 8,000 entries at their larger size.
-pub const HAVE_FEES_RATE: ByteRate = ByteRate {
+const HAVE_FEES_RATE: ByteRate = ByteRate {
     opening_allowance: 8_000 * 76,
     ..HAVE_RATE
 };

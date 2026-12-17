@@ -893,6 +893,29 @@ impl DiskDb {
             .map(V::from_bytes))
     }
 
+    /// Reads a batch in bytewise key order without admitting the blocks to the cache.
+    /// Callers must sort the encoded keys before splitting them into batches.
+    pub(super) fn sorted_get<K: AsRef<[u8]>, V: FromDisk>(
+        &self,
+        cf: &rocksdb::ColumnFamily,
+        keys: &[K],
+    ) -> Vec<Option<V>> {
+        debug_assert!(keys
+            .windows(2)
+            .all(|pair| pair[0].as_ref() <= pair[1].as_ref()));
+        let mut options = ReadOptions::default();
+        options.fill_cache(false);
+        self.db
+            .batched_multi_get_cf_opt(cf, keys, true, &options)
+            .into_iter()
+            .map(|value| {
+                value
+                    .expect("unexpected database failure")
+                    .map(V::from_bytes)
+            })
+            .collect()
+    }
+
     /// Returns `true` if `cf` contains `key`, like [`ReadDisk::zs_contains`], but
     /// returns a database error instead of panicking.
     pub(crate) fn zs_try_contains<C, K>(&self, cf: &C, key: &K) -> Result<bool, rocksdb::Error>

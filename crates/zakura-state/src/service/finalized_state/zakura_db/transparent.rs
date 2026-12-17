@@ -255,6 +255,42 @@ impl ZakuraDb {
         }))
     }
 
+    /// Resolve finalized inputs in transaction-hash order, then schedule their
+    /// coin reads in disk order. Preserve the input index for error reporting.
+    pub(crate) fn parent_output_locations(
+        &self,
+        outpoints: &[transparent::OutPoint],
+    ) -> Vec<(usize, Option<OutputLocation>)> {
+        use rayon::prelude::*;
+
+        // Bound the number of pinned transaction-index blocks per worker.
+        const LOCATION_BATCH_SIZE: usize = 128;
+        let cf = self
+            .db
+            .cf_handle("tx_loc_by_hash")
+            .expect("the transaction index is a required column");
+        let mut positions: Vec<_> = (0..outpoints.len()).collect();
+        positions.sort_unstable_by_key(|&i| outpoints[i].hash.as_bytes());
+        let mut locations: Vec<_> = positions
+            .par_chunks(LOCATION_BATCH_SIZE)
+            .flat_map_iter(|indices| {
+                let hashes: Vec<_> = indices
+                    .iter()
+                    .map(|&i| outpoints[i].hash.as_bytes())
+                    .collect();
+                let transactions = self.db.sorted_get::<_, TransactionLocation>(cf, &hashes);
+                indices.iter().zip(transactions).map(|(&i, tx)| {
+                    (
+                        i,
+                        tx.map(|tx| OutputLocation::from_outpoint(tx, &outpoints[i])),
+                    )
+                })
+            })
+            .collect();
+        locations.sort_unstable_by_key(|&(_, location)| location);
+        locations
+    }
+
     /// Returns the transparent output for an [`OutputLocation`],
     /// if it is unspent in the finalized state.
     #[allow(clippy::unwrap_in_result)]

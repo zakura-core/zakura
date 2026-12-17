@@ -478,48 +478,80 @@ static PARENT_INPUT_READ_POOL: LazyLock<Option<rayon::ThreadPool>> = LazyLock::n
 /// checks look up only those outputs again. A missing input still gets [`ParentInputs::Missing`].
 const MAX_KEPT_PARENT_INPUT_BYTES: usize = 4 * 1024 * 1024;
 
-/// The result of reading one input in [`read_parent_inputs`].
-enum ParentInputRead {
-    /// The output, kept for the transaction checks.
-    Kept(Utxo),
-    /// The output exists, but keeping it would pass the byte limit.
-    Dropped,
-    /// The output is not unspent at the parent.
-    Missing,
-    /// Not read, because an earlier input is already known to be missing.
-    Skipped,
-}
+/// At 20,480 distinct outpoints, 160 batches of 128 give the 64 workers
+/// enough parallel work to offset sorting in the measured lookup paths.
+const MIN_BATCHED_PARENT_INPUTS: usize = 20_480;
 
-/// Reads `outpoints` with `lookup`, which returns an output if it is unspent at the parent.
-///
-/// Returns [`ParentInputs::Missing`] with the first missing input in `outpoints` order, or
-/// [`ParentInputs::Unspent`] if every input was found, retaining only outputs whose locking
-/// scripts fit in `max_kept_bytes`. Repeated outpoints are read once, and inputs after one
-/// already known to be missing are not read, so an invalid block can't
-/// make this keep more than `max_kept_bytes` of scripts.
-fn read_parent_inputs(
-    outpoints: &[transparent::OutPoint],
-    max_kept_bytes: usize,
-    lookup: impl Fn(&transparent::OutPoint) -> Option<Utxo> + Sync,
-) -> ParentInputs {
+/// Keep the first occurrence so repeated inputs do not trigger duplicate reads.
+fn distinct_outpoints(outpoints: &[transparent::OutPoint]) -> Vec<transparent::OutPoint> {
     let mut seen = HashSet::with_capacity(outpoints.len());
-    let outpoints: Vec<transparent::OutPoint> = outpoints
+    outpoints
         .iter()
         .copied()
         .filter(|outpoint| seen.insert(*outpoint))
-        .collect();
+        .collect()
+}
 
+/// Use the regular chain-aware reader unless every input needs finalized state.
+fn read_at_parent(
+    chain: Option<&Arc<Chain>>,
+    db: &ZakuraDb,
+    outpoints: &[transparent::OutPoint],
+) -> ParentInputs {
+    let outpoints = distinct_outpoints(outpoints);
+    let pool = (outpoints.len() >= MIN_BATCHED_PARENT_INPUTS)
+        .then(|| PARENT_INPUT_READ_POOL.as_ref())
+        .flatten();
+    let read_individually = || {
+        read_parent_coins(
+            &outpoints,
+            MAX_KEPT_PARENT_INPUT_BYTES,
+            |i| i,
+            |i| unspent_utxo(chain, db, outpoints[i]),
+        )
+    };
+    let Some(pool) = pool else {
+        return read_individually();
+    };
+    if chain.is_some_and(|chain| {
+        outpoints
+            .iter()
+            .any(|op| chain.spent_utxo(op).is_some() || chain.created_ordered_utxo(op).is_some())
+    }) {
+        return read_individually();
+    }
+
+    let locations = pool.install(|| db.parent_output_locations(&outpoints));
+    // A coin can contain a large script. Pin only one coin at a time per
+    // worker so a batch cannot retain many scripts before accounting.
+    read_parent_coins(
+        &outpoints,
+        MAX_KEPT_PARENT_INPUT_BYTES,
+        |i| locations[i].0,
+        |i| db.utxo_by_location(locations[i].1?).map(|coin| coin.utxo),
+    )
+}
+
+/// Read distinct inputs in the requested order, reporting the first missing
+/// input in block order. Retain at most `max_kept_bytes` of locking scripts.
+fn read_parent_coins(
+    outpoints: &[transparent::OutPoint],
+    max_kept_bytes: usize,
+    input_index: impl Fn(usize) -> usize + Sync,
+    lookup: impl Fn(usize) -> Option<Utxo> + Sync,
+) -> ParentInputs {
     // The lowest index found missing so far. Only inputs after it are skipped, so every input
     // before the first missing one is still read and the reported input stays first in order.
     let first_missing = AtomicUsize::new(usize::MAX);
     let kept_bytes = AtomicUsize::new(0);
-    let read = |(index, outpoint): (usize, &transparent::OutPoint)| {
+    let read = |position: usize| {
+        let index = input_index(position);
         if index > first_missing.load(Ordering::Relaxed) {
-            return ParentInputRead::Skipped;
+            return None;
         }
-        let Some(utxo) = lookup(outpoint) else {
+        let Some(utxo) = lookup(position) else {
             first_missing.fetch_min(index, Ordering::Relaxed);
-            return ParentInputRead::Missing;
+            return None;
         };
         let size = utxo.output.lock_script.as_raw_bytes().len();
         let fits = kept_bytes
@@ -528,15 +560,11 @@ fn read_parent_inputs(
                     .filter(|&total| total <= max_kept_bytes)
             })
             .is_ok();
-        if fits {
-            ParentInputRead::Kept(utxo)
-        } else {
-            ParentInputRead::Dropped
-        }
+        fits.then_some(utxo)
     };
-    let reads: Vec<ParentInputRead> = if outpoints.len() >= MIN_PARALLEL_PARENT_INPUT_READS {
+    let reads: Vec<Option<Utxo>> = if outpoints.len() >= MIN_PARALLEL_PARENT_INPUT_READS {
         use rayon::prelude::*;
-        let read_all = || outpoints.par_iter().enumerate().map(read).collect();
+        let read_all = || (0..outpoints.len()).into_par_iter().map(read).collect();
         let wide_pool = (outpoints.len() >= MIN_WIDE_PARENT_INPUT_READS)
             .then(|| PARENT_INPUT_READ_POOL.as_ref())
             .flatten();
@@ -545,18 +573,16 @@ fn read_parent_inputs(
             None => read_all(),
         }
     } else {
-        outpoints.iter().enumerate().map(read).collect()
+        (0..outpoints.len()).map(read).collect()
     };
 
+    if let Some(missing) = outpoints.get(first_missing.into_inner()) {
+        return ParentInputs::Missing(*missing);
+    }
     let mut utxos = HashMap::with_capacity(outpoints.len());
-    for (outpoint, read) in outpoints.iter().zip(reads) {
-        match read {
-            ParentInputRead::Kept(utxo) => {
-                utxos.insert(*outpoint, utxo);
-            }
-            ParentInputRead::Missing => return ParentInputs::Missing(*outpoint),
-            // Skipped inputs only follow a missing one, which returns above.
-            ParentInputRead::Dropped | ParentInputRead::Skipped => {}
+    for (position, read) in reads.into_iter().enumerate() {
+        if let Some(utxo) = read {
+            utxos.insert(outpoints[input_index(position)], utxo);
         }
     }
     ParentInputs::Unspent(Arc::new(utxos))
@@ -566,7 +592,7 @@ fn read_parent_inputs(
 ///
 /// Returns [`ParentInputs::Unspent`] with a bounded subset of spent outputs, or
 /// [`ParentInputs::Missing`] with the first missing input in `outpoints` order, as
-/// [`read_parent_inputs`] describes. Returns
+/// [`read_parent_coins`] describes. Returns
 /// either one only if `parent` is the finalized tip, or if `parent` is in a non-finalized chain
 /// that continues the finalized tip. Finalization can remove an output that a block after
 /// `parent` spends, so callers must discard the result if the finalized tip changes during this
@@ -578,11 +604,7 @@ pub fn parent_inputs(
     parent: block::Hash,
     outpoints: &[transparent::OutPoint],
 ) -> ParentInputs {
-    let read_inputs = |chain: Option<&Arc<Chain>>| {
-        read_parent_inputs(outpoints, MAX_KEPT_PARENT_INPUT_BYTES, |outpoint| {
-            unspent_utxo(chain, db, *outpoint)
-        })
-    };
+    let read_inputs = |chain| read_at_parent(chain, db, outpoints);
 
     // The database holds exactly the finalized tip's UTXO set.
     if parent == finalized_hash {
@@ -742,6 +764,15 @@ mod tests {
 
     use super::*;
 
+    fn read_parent_inputs(
+        outpoints: &[transparent::OutPoint],
+        max_kept_bytes: usize,
+        lookup: impl Fn(&transparent::OutPoint) -> Option<Utxo> + Sync,
+    ) -> ParentInputs {
+        let inputs = distinct_outpoints(outpoints);
+        read_parent_coins(&inputs, max_kept_bytes, |i| i, |i| lookup(&inputs[i]))
+    }
+
     /// Returns `count` distinct outpoints.
     fn outpoints(count: usize) -> Vec<transparent::OutPoint> {
         (0..count)
@@ -762,6 +793,90 @@ mod tests {
             Height(1),
             false,
         )
+    }
+
+    #[test]
+    fn dense_parent_reads_preserve_coin_identity_and_first_missing_input() {
+        use crate::service::finalized_state::{
+            DiskWriteBatch, FinalizedState, OutputLocation, TransactionLocation, WriteDisk,
+        };
+
+        let _guard = zakura_test::init();
+        let state = FinalizedState::new(
+            &crate::Config::ephemeral(),
+            &zakura_chain::parameters::Network::Mainnet,
+        )
+        .unwrap();
+        let db = state.db.db();
+        let transactions = db.cf_handle("tx_loc_by_hash").unwrap();
+        let coins = db.cf_handle("utxo_by_out_loc").unwrap();
+        let mut batch = DiskWriteBatch::new();
+        let mut inputs = Vec::new();
+        // Reverse transaction order and use two different outputs of every transaction.
+        // Include a partial batch at the end of the sorted hash list.
+        for n in (1..=u32::try_from(MIN_BATCHED_PARENT_INPUTS / 2 + 1).unwrap()).rev() {
+            let mut bytes = [0; 32];
+            bytes[..4].copy_from_slice(&n.to_le_bytes());
+            let hash = transaction::Hash(bytes);
+            let tx = TransactionLocation::from_usize(Height(n), 1);
+            batch.zs_insert(&transactions, hash, tx);
+            for index in [1, 0] {
+                let op = transparent::OutPoint { hash, index };
+                let value = Amount::try_from(u64::from(n)).unwrap();
+                let coin = if index == 0 {
+                    Utxo::new(
+                        transparent::Output::new(value, Script::new(&[0x51])),
+                        Height(n),
+                        false,
+                    )
+                } else {
+                    Utxo::new_pq(
+                        transparent::PqOutput {
+                            value,
+                            lock: transparent::PqLock {
+                                parameters: transparent::PqParameters::Bonsai,
+                                commitment: bytes,
+                            },
+                        },
+                        Height(n),
+                        false,
+                    )
+                };
+                batch.zs_insert(&coins, OutputLocation::from_outpoint(tx, &op), &coin);
+                inputs.push(op);
+            }
+        }
+        db.write(batch).unwrap();
+        // A duplicate must not change which coins are returned at the cutoff.
+        for count in [
+            MIN_BATCHED_PARENT_INPUTS - 1,
+            MIN_BATCHED_PARENT_INPUTS,
+            inputs.len(),
+        ] {
+            let mut requested = inputs[..count].to_vec();
+            requested.push(inputs[0]);
+            let ParentInputs::Unspent(kept) = read_at_parent(None, &state.db, &requested) else {
+                panic!("all indexed outputs are unspent");
+            };
+            assert_eq!(kept.len(), count);
+            for op in &inputs[..count] {
+                assert_eq!(kept[op], state.db.utxo(op).unwrap().utxo);
+            }
+        }
+
+        // A missing transaction sorts before a known transaction with a spent coin.
+        // The spent coin still comes first in the block.
+        inputs[1].index = 2;
+        inputs[2].hash = transaction::Hash([0; 32]);
+        assert_eq!(
+            read_at_parent(None, &state.db, &inputs),
+            ParentInputs::Missing(inputs[1])
+        );
+        inputs.swap(1, 2);
+        assert_eq!(
+            read_at_parent(None, &state.db, &inputs),
+            ParentInputs::Missing(inputs[1])
+        );
     }
 
     /// Both parallel paths return every output, and report the first missing input in order.

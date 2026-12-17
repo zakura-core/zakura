@@ -1,7 +1,7 @@
 //! Regtest coverage of post-quantum (PQ) inputs that share one authorization, across the
 //! NU9 activation and a reorganisation that crosses it.
 
-use std::{convert::Infallible, sync::Arc};
+use std::{convert::Infallible, sync::Arc, time::Duration};
 
 use eyre::{eyre, Result};
 use zcash_primitives::transaction::{
@@ -35,6 +35,10 @@ use super::{
 
 /// The height at which [`shared_pq_authorization_across_nu9`] activates NU9.
 const NU9: u32 = 106;
+
+/// How the mempool words a rejection it stored for the current tip, rather than one it
+/// has just verified.
+const STORED_REJECTION: &str = "until the next chain tip block";
 
 /// The value of each PQ coin the test spends.
 const COIN_VALUE: u64 = 20_000;
@@ -227,9 +231,12 @@ impl V7Chain {
 ///   wrong branch.
 /// - At NU9 the mempool admits it and a block mines it, and the verbose transaction RPC
 ///   shows every PQ input as shared.
-/// - Invalidating the block before NU9 takes the chain back below the activation height,
-///   where the spend is the wrong branch again; reconsidering it restores the spend.
-/// - Two 512-input shared spends are mined in one block.
+/// - A 512-input shared spend waiting in the mempool is dropped when invalidating the
+///   block before NU9 takes the chain back below the activation height: the mempool
+///   verifies it again there and rejects it as the wrong branch, and neither the mempool
+///   nor a block template offers it. The shared spend mined at NU9 is refused too.
+/// - Reconsidering the block restores the chain. The dropped spend is admitted again and
+///   mined with another 512-input shared spend, two in one block.
 /// - Records that mix sighash variants fail to decode.
 pub(crate) async fn shared_pq_authorization_across_nu9() -> Result<()> {
     let _guard = zakura_test::init();
@@ -286,6 +293,11 @@ pub(crate) async fn shared_pq_authorization_across_nu9() -> Result<()> {
         ] {
             let rejection = chain.node.send_rejected(&tx).await?;
             assert!(rejection.contains(reason), "mempool: {rejection}");
+            // A fresh verification does not word its rejection as a stored one.
+            assert!(
+                !rejection.contains(STORED_REJECTION),
+                "mempool: {rejection}"
+            );
             let rejection = chain.proposal_rejection(&tx).await?;
             assert!(rejection.contains(error), "proposal: {rejection}");
         }
@@ -303,14 +315,49 @@ pub(crate) async fn shared_pq_authorization_across_nu9() -> Result<()> {
             .collect();
         assert_eq!(variants, vec![serde_json::json!("shared"); 3]);
 
-        // Back below NU9, and forward again.
+        // A shared spend waiting in the mempool when the chain rolls back below NU9.
+        let waiting = &largest[0];
+        chain.node.rpc.send_raw_transaction(waiting).await?;
+        chain.node.wait_for_mempool(waiting.hash()).await?;
         let before_nu9 = chain.node.block(i32::try_from(NU9 - 1)?).await?.hash();
         chain.call_with_block("invalidateblock", before_nu9).await?;
+
+        // The rollback resets the mempool, which verifies the waiting spend again for the
+        // block before NU9. Until that ends, resubmitting it finds it queued; afterwards
+        // the mempool answers with the rejection it stored, not a fresh verification.
+        let rejection = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let rejection = chain.node.send_rejected(waiting).await?;
+                if !rejection.contains("already queued") {
+                    return Ok::<_, eyre::Report>(rejection);
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        })
+        .await??;
+        assert!(
+            rejection.contains(STORED_REJECTION) && rejection.contains(wrong_branch),
+            "the rollback drops the waiting spend: {rejection}"
+        );
+        let mempool = chain.node.call("getrawmempool", "[]".to_owned()).await?;
+        assert_eq!(mempool, serde_json::json!([]), "the mempool is empty");
+        let template = chain.node.template().await?;
+        assert!(
+            template
+                .transactions()
+                .iter()
+                .all(|tx| tx.hash() != waiting.hash()),
+            "the template does not offer the dropped spend"
+        );
+        // The shared spend mined in the disconnected NU9 block is refused as well.
         let rejection = chain.node.send_rejected(&small).await?;
         assert!(
             rejection.contains(wrong_branch),
-            "after the reorganisation: {rejection}"
+            "after the rollback: {rejection}"
         );
+
+        // Reconsidering the block restores the chain through the NU9 block that mined
+        // the first shared spend.
         chain.call_with_block("reconsiderblock", before_nu9).await?;
         let small_hash = small.hash();
         chain
@@ -325,7 +372,8 @@ pub(crate) async fn shared_pq_authorization_across_nu9() -> Result<()> {
             })
             .await?;
 
-        // Two 512-input shared spends in one block.
+        // Back at NU9, the dropped spend is admitted again and mined beside another
+        // 512-input shared spend.
         assert_eq!(chain.next_height(), Height(NU9 + 1));
         let (block, _) = chain.mine(&[&largest[0], &largest[1]]).await?;
         assert_eq!(block.transactions.len(), 3);

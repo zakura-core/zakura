@@ -594,21 +594,25 @@ fn built_shared_spends_match_the_zip_317_figures() {
 /// A shared spend can pay an Ironwood output. The Ironwood signatures sign their own
 /// per-signature digests as in any v7 transaction, while the one PQ signature signs the
 /// shared digest, and the spend verifies.
-#[tokio::test]
-async fn a_shared_spend_with_an_ironwood_output_verifies() {
+///
+/// Runs on the shared runtime because verifying the Ironwood proof can be what first starts
+/// the global Halo2 verifier's batch worker. A per-test runtime would cancel that worker
+/// when the test ends, and every later test that verifies a Halo2 proof would fail.
+#[test]
+fn a_shared_spend_with_an_ironwood_output_verifies() {
     let _init_guard = zakura_test::init();
     let built = built_shared_spend(2, true);
     assert_eq!(built.signatures, 1);
     assert!(built.transaction.has_ironwood_shielded_data());
 
-    let response = verify_transaction(
-        &built.transaction,
-        built.utxos(),
-        &network_with_nu9(),
-        NU9_ACTIVATION,
-        DateTime::<Utc>::MAX_UTC,
-    )
-    .await
-    .expect("a shared spend that pays an Ironwood output is valid");
+    let response = zakura_test::MULTI_THREADED_RUNTIME
+        .block_on(verify_transaction(
+            &built.transaction,
+            built.utxos(),
+            &network_with_nu9(),
+            NU9_ACTIVATION,
+            DateTime::<Utc>::MAX_UTC,
+        ))
+        .expect("a shared spend that pays an Ironwood output is valid");
     assert_eq!(response.sigops(), 1);
 }

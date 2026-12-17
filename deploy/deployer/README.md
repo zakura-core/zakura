@@ -297,7 +297,8 @@ The workflow refreshes a fleet status dashboard on `us-east-0`:
 
 The fleet pages (`/`, `/node/*`, `/profile/*`) and their data (`/data*`) need a
 shared password: visitors sign in at a login page and get a one-week cookie
-(`/logout` clears it). The public APIs (`/ironwood-status.json`, `/v1/*`) and
+(`/logout` clears it). The public APIs (`/ironwood-status.json`,
+`/bonsai-status.json`, `/v1/*`) and
 `/healthz` stay open, and processes on the host reading `127.0.0.1:8090`
 directly (the fleet watchdog) need no login. The password is the repository
 secret `ZAKURA_STATUS_DASHBOARD_PASSWORD`; each deploy writes only its hash to

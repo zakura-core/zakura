@@ -21,9 +21,10 @@ use zakura_chain::{
     parameters::{
         subsidy::SubsidyError,
         testnet::{ConfiguredActivationHeights, Parameters},
-        Network, NetworkUpgrade,
+        Network, NetworkUpgrade, ShieldedPoolFreezes,
     },
     serialization::ZcashDeserializeInto,
+    shielded_pool::ShieldedPool,
     transaction::{
         v7::{BundleKind, CoinbaseBundle, ShieldedBundle, V7Fields, ValueDeltas},
         LockTime, SigHash, SigHasher, Transaction,
@@ -1203,4 +1204,57 @@ async fn mempool_admits_a_signed_v7_shielding_transaction() {
     assert_eq!(i64::from(transaction.miner_fee), 15_000);
     assert_eq!(transaction.unpaid_actions, 0);
     assert_eq!(transaction.transaction.id(), tx.unmined_id());
+}
+
+/// A freeze from before NU8 still applies to v7 transactions after NU8 activates, in block and
+/// mempool requests, for each pool. The freeze rejects them before any state lookup.
+#[tokio::test]
+async fn v7_transactions_in_a_frozen_pool_are_rejected_after_nu8() {
+    let _init_guard = zakura_test::init();
+    let freeze_height = Height(11);
+    assert!(freeze_height < NU8_HEIGHT);
+
+    let cases = [
+        (ShieldedPool::Sapling, SAPLING_SPENDING.clone()),
+        (ShieldedPool::Orchard, SPENDING_FROM_ORCHARD.tx.clone()),
+        (ShieldedPool::Ironwood, SHIELDING_TO_IRONWOOD.tx.clone()),
+    ];
+    for (pool, tx) in cases {
+        assert!(tx.uses_shielded_pool(pool), "{pool}");
+        let tx = Arc::new(tx);
+        let verifier = || {
+            Verifier::new_for_tests(
+                &network(),
+                service_fn(|_| async { unreachable!("the freeze rejects before any lookup") }),
+            )
+            .with_shielded_pool_freezes(
+                ShieldedPoolFreezes::default().with_configured_height(pool, freeze_height),
+            )
+        };
+        let expected = Err(TransactionError::FrozenShieldedPool {
+            pool,
+            freeze_height,
+        });
+
+        let block = verifier()
+            .oneshot(Request::Block {
+                transaction_id: tx.unmined_id(),
+                transaction: tx.clone().into(),
+                known_utxos: Arc::new(HashMap::new()),
+                parent_utxos: Arc::new(HashMap::new()),
+                known_outpoint_hashes: Arc::new(HashSet::new()),
+                height: NU8_HEIGHT,
+                time: DateTime::<Utc>::MAX_UTC,
+            })
+            .await;
+        assert_eq!(block.map(|response| response.tx_id()), expected, "{pool}");
+
+        let mempool = verifier()
+            .oneshot(Request::Mempool {
+                transaction: tx.into(),
+                height: NU8_HEIGHT,
+            })
+            .await;
+        assert_eq!(mempool.map(|response| response.tx_id()), expected, "{pool}");
+    }
 }

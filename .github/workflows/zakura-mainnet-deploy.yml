@@ -899,7 +899,7 @@ jobs:
           Type=simple
           WorkingDirectory=/opt/zakura-mainnet-dashboard
           EnvironmentFile=/etc/zakura-mainnet-dashboard/dashboard.env
-          ExecStart=/usr/bin/python3 /opt/zakura-mainnet-dashboard/zakura-cluster-status.py --config /opt/zakura-mainnet-dashboard/nodes.toml --host 127.0.0.1 --port 8090 --network mainnet --interval 10 --stale-after 300 --state-file /var/lib/zakura-mainnet-dashboard/orphan-pairs.json --geo-db /var/lib/zakura-mainnet-dashboard/geo/dbip-city-lite.mmdb
+          ExecStart=/usr/bin/python3 /opt/zakura-mainnet-dashboard/zakura-cluster-status.py --config /opt/zakura-mainnet-dashboard/nodes.toml --host 127.0.0.1 --port 8090 --network mainnet --interval 10 --stale-after 300 --state-file /var/lib/zakura-mainnet-dashboard/orphan-pairs.json --bonsai-rpc http://127.0.0.1:8232 --bonsai-state /var/lib/zakura-mainnet-dashboard/bonsai-pq-pool.json --geo-db /var/lib/zakura-mainnet-dashboard/geo/dbip-city-lite.mmdb
           Restart=always
           RestartSec=5
 

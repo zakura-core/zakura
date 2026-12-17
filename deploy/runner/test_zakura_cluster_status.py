@@ -716,6 +716,224 @@ class IronwoodStatusTests(unittest.TestCase):
         self.assertEqual(payload["chain"]["status"], "unknown")
 
 
+def bonsai_row(*, height: int, transparent_zat: str = "500000000000", tip_time: int = 1_800_000_000,
+               observed_at: float = 1_000):
+    row = public_row(height=height, network="mainnet", observed_at=observed_at)
+    row["transparent_chain_value_zat"] = transparent_zat
+    row["tip_time"] = tip_time
+    return row
+
+
+class FakeChain:
+    """A node's RPC answering from a list of blocks, the first at `base`."""
+
+    def __init__(self, base: int):
+        self.base = base
+        self.blocks: list[dict] = []
+
+    def add(self, transactions: list[dict], tag: str = "") -> dict:
+        height = self.base + len(self.blocks)
+        block = {
+            "hash": f"{height}{tag}".rjust(64, "0"),
+            "previousblockhash": self.blocks[-1]["hash"] if self.blocks else "p" * 64,
+            "tx": transactions,
+        }
+        self.blocks.append(block)
+        return block
+
+    def __call__(self, url, method, params=None):
+        if method == "getblockcount":
+            return self.base + len(self.blocks) - 1
+        if method == "getblockhash":
+            return self.blocks[params[0] - self.base]["hash"]
+        if method == "getblock":
+            return next(block for block in self.blocks if block["hash"] == params[0])
+        raise AssertionError(method)
+
+
+def pq_tx(txid: str, outputs: list[tuple[int, int]] = (), spends: list[tuple[str, int]] = ()) -> dict:
+    transaction = {"txid": txid}
+    if outputs:
+        transaction["pqvout"] = [{"n": n, "valueZat": value} for n, value in outputs]
+    if spends:
+        transaction["pqvin"] = [{"txid": spent, "vout": vout} for spent, vout in spends]
+    return transaction
+
+
+class PqPoolTrackerTests(unittest.TestCase):
+    ACTIVATION = 100
+
+    def tracker(self, chain, state_path=None):
+        return status.PqPoolTracker("http://node", self.ACTIVATION, state_path, rpc=chain)
+
+    def test_counts_outputs_minus_spends_and_ignores_legacy_transactions(self):
+        chain = FakeChain(self.ACTIVATION)
+        # A legacy output at index 0 puts the PQ output at index 1.
+        chain.add([{"txid": "coinbase"}, pq_tx("a", outputs=[(1, 700), (2, 300)])])
+        # Spends one, and a later transaction in the same block spends a coin made earlier in it.
+        chain.add([pq_tx("b", outputs=[(0, 50)], spends=[("a", 1)]), pq_tx("c", spends=[("b", 0)])])
+        subject = self.tracker(chain)
+
+        subject.sync()
+
+        self.assertEqual(subject.snapshot(), (101, 300))
+        self.assertEqual(subject.unspent, {"a:2": 300})
+
+    def test_before_activation_nothing_is_counted(self):
+        chain = FakeChain(self.ACTIVATION - 3)
+        chain.add([])
+        subject = self.tracker(chain)
+
+        subject.sync()
+
+        self.assertEqual(subject.snapshot(), (None, 0))
+
+    def test_reorg_rolls_back_the_replaced_block_and_counts_the_new_one(self):
+        chain = FakeChain(self.ACTIVATION)
+        chain.add([pq_tx("a", outputs=[(0, 1_000)])])
+        chain.add([pq_tx("b", outputs=[(0, 5)], spends=[("a", 0)])])
+        subject = self.tracker(chain)
+        subject.sync()
+        self.assertEqual(subject.snapshot(), (101, 5))
+
+        # The node replaces block 101 with one that leaves `a` unspent and adds 102.
+        chain.blocks.pop()
+        chain.add([pq_tx("c", outputs=[(0, 20)])], tag="x")
+        chain.add([])
+        subject.sync()
+
+        self.assertEqual(subject.snapshot(), (102, 1_020))
+        self.assertEqual(subject.unspent, {"a:0": 1_000, "c:0": 20})
+
+    def test_reorg_of_the_activation_block_recounts_from_it(self):
+        chain = FakeChain(self.ACTIVATION)
+        chain.add([pq_tx("a", outputs=[(0, 9)])])
+        subject = self.tracker(chain)
+        subject.sync()
+
+        chain.blocks.pop()
+        chain.add([], tag="x")
+        subject.sync()
+
+        self.assertEqual(subject.snapshot(), (100, 0))
+
+    def test_resumes_from_saved_state_and_recounts_from_unusable_state(self):
+        chain = FakeChain(self.ACTIVATION)
+        chain.add([pq_tx("a", outputs=[(0, 40)])])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "pq.json"
+            self.tracker(chain, path).sync()
+
+            chain.add([pq_tx("b", outputs=[(0, 2)])])
+            resumed = self.tracker(chain, path)
+            self.assertEqual(resumed.snapshot(), (100, 40))
+            # Only the new block is read after a restart.
+            calls = []
+            resumed.call = lambda url, method, params=None: calls.append((method, params)) or chain(url, method, params)
+            resumed.sync()
+            self.assertEqual(resumed.snapshot(), (101, 42))
+            self.assertEqual([params for method, params in calls if method == "getblockhash"], [[100], [101]])
+
+            path.write_text("{not json")
+            self.assertEqual(self.tracker(chain, path).snapshot(), (None, 0))
+
+    def test_a_spend_of_an_unknown_output_stops_without_changing_the_count(self):
+        chain = FakeChain(self.ACTIVATION)
+        chain.add([pq_tx("a", outputs=[(0, 40)])])
+        chain.add([pq_tx("b", outputs=[(0, 1)], spends=[("missing", 0)])])
+        subject = self.tracker(chain)
+
+        with self.assertRaises(RuntimeError):
+            subject.sync()
+
+        self.assertEqual(subject.snapshot(), (100, 40))
+
+
+class BonsaiStatusTests(unittest.TestCase):
+    def test_before_activation_reports_the_countdown_and_all_value_as_legacy(self):
+        subject = collector("mainnet")
+        subject.rows = [bonsai_row(height=3_683_034)]
+
+        http_status, payload = subject.bonsai_status(now=1_010)
+
+        self.assertEqual(http_status, 200)
+        self.assertEqual(payload, {
+            "schema_version": 1,
+            "network": "mainnet",
+            "activation_height": 3_685_000,
+            "activated": False,
+            "tip_height": 3_683_034,
+            "tip_time": "2027-01-15T08:00:00Z",
+            "blocks_remaining": 1_966,
+            "target_spacing_s": 25,
+            "transparent_pool_zat": "500000000000",
+            "pq_pool_zat": "0",
+            "legacy_pool_zat": "500000000000",
+            "pq_scanned_height": None,
+            "updated_at": "1970-01-01T00:16:40Z",
+            "source": {"client_name": "zakurad", "client_version": "1.0.4-rc0+g061af8a"},
+        })
+
+    def test_after_activation_splits_the_transparent_pool(self):
+        tracker = mock.Mock()
+        tracker.snapshot.return_value = (3_685_010, 1_200)
+        subject = collector("mainnet")
+        subject.bonsai = tracker
+        subject.rows = [bonsai_row(height=3_685_011, transparent_zat="5000")]
+
+        http_status, payload = subject.bonsai_status(now=1_010)
+
+        self.assertEqual(http_status, 200)
+        self.assertTrue(payload["activated"])
+        self.assertEqual(payload["blocks_remaining"], 0)
+        self.assertEqual(payload["pq_scanned_height"], 3_685_010)
+        self.assertEqual(payload["pq_pool_zat"], "1200")
+        self.assertEqual(payload["legacy_pool_zat"], "3800")
+
+    def test_after_activation_without_a_tracker_is_unavailable(self):
+        subject = collector("mainnet")
+        subject.rows = [bonsai_row(height=3_685_000)]
+
+        http_status, payload = subject.bonsai_status(now=1_010)
+
+        self.assertEqual(http_status, 503)
+        self.assertEqual(payload["error"]["code"], "pq_pool_unavailable")
+
+    def test_a_node_without_the_transparent_pool_is_not_a_source(self):
+        subject = collector("mainnet")
+        row = bonsai_row(height=3_683_034)
+        del row["transparent_chain_value_zat"]
+        subject.rows = [row]
+
+        http_status, payload = subject.bonsai_status(now=1_010)
+
+        self.assertEqual(http_status, 503)
+        self.assertEqual(payload["error"]["code"], "transparent_pool_unavailable")
+        self.assertEqual(payload["error"]["message"], status.BONSAI_ERROR_MESSAGE)
+
+    def test_route_is_public_with_cors_for_the_bonsai_site(self):
+        original = status.COLLECTOR
+        status.COLLECTOR = collector("mainnet")
+        status.COLLECTOR.rows = [bonsai_row(height=3_683_034, observed_at=time.time())]
+        server = status.ThreadingHTTPServer(("127.0.0.1", 0), status.Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            request = urllib.request.Request(
+                f"http://127.0.0.1:{server.server_port}/bonsai-status.json",
+                headers={"Origin": "https://bonsai.zakura.com"},
+            )
+            with urllib.request.urlopen(request) as response:
+                payload = json.load(response)
+            self.assertEqual(response.headers["Access-Control-Allow-Origin"], "https://bonsai.zakura.com")
+            self.assertEqual(payload["activation_height"], 3_685_000)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+            status.COLLECTOR = original
+
+
 class TipAgreementTests(unittest.TestCase):
     def test_classify_tip_event_detects_reorg_signals(self):
         self.assertEqual(

@@ -16,7 +16,7 @@ categories = ["asynchronous", "cryptography::cryptocurrencies"]
 default = []
 
 # Arbitrary error values, for the property tests of crates that share these errors.
-proptest-impl = ["proptest", "proptest-derive"]
+proptest-impl = ["proptest", "proptest-derive", "zakura-chain/proptest-impl"]
 
 [dependencies]
 zakura-chain = { path = "../zakura-chain", version = "17.3.0" }
@@ -27,7 +27,6 @@ zcash_script = { workspace = true }
 
 chrono = { workspace = true }
 metrics = { workspace = true }
-serde = { workspace = true, features = ["serde_derive"] }
 thiserror = { workspace = true }
 
 # test feature proptest-impl

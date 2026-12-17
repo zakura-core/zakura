@@ -15,7 +15,7 @@ use zakura_chain::{
     amount::{Amount, NegativeAllowed, NonNegative},
     block::Height,
     orchard::Flags,
-    parameters::{Network, NetworkUpgrade},
+    parameters::{Network, NetworkUpgrade, ShieldedPoolFreezes},
     primitives::zcash_note_encryption,
     transaction::{LockTime, Transaction},
     transparent,
@@ -462,6 +462,27 @@ pub fn disabled_add_to_sapling_pool(
     }
 
     Ok(())
+}
+
+/// Checks that a transaction has no component in a shielded pool that `freezes` freeze at
+/// `height`.
+///
+/// # Consensus
+///
+/// The freeze persists across network upgrades, and applies to coinbase transactions too. See
+/// [`Transaction::uses_shielded_pool`] for the components each pool forbids.
+pub fn shielded_pools_not_frozen(
+    tx: &Transaction,
+    height: Height,
+    freezes: &ShieldedPoolFreezes,
+) -> Result<(), TransactionError> {
+    match freezes.frozen_pool_used_by(tx, height) {
+        Some((pool, freeze)) => Err(TransactionError::FrozenShieldedPool {
+            pool,
+            freeze_height: freeze.height,
+        }),
+        None => Ok(()),
+    }
 }
 
 /// Checks that a coinbase transaction has no Sapling outputs from NU8 activation.

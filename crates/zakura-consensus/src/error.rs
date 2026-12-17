@@ -13,7 +13,9 @@ use thiserror::Error;
 use zakura_chain::{
     amount, block, ironwood, orchard,
     parameters::subsidy::SubsidyError,
-    sapling, sprout,
+    sapling,
+    shielded_pool::ShieldedPool,
+    sprout,
     transparent::{self, MIN_TRANSPARENT_COINBASE_MATURITY},
 };
 use zakura_state::ValidateContextError;
@@ -240,6 +242,15 @@ pub enum TransactionError {
 
     #[error("adding to the sapling pool is disabled after NU8")]
     DisabledAddToSaplingPool,
+
+    /// A transaction has a component in a shielded pool that is frozen at its height.
+    #[error("transaction has {pool} components, but the {pool} pool is frozen from height {}", freeze_height.0)]
+    FrozenShieldedPool {
+        /// The frozen pool that the transaction has a component in.
+        pool: ShieldedPool,
+        /// The first height at which the pool is frozen.
+        freeze_height: block::Height,
+    },
 
     #[error("could not calculate the transaction fee")]
     IncorrectFee,
@@ -575,6 +586,12 @@ impl TransactionError {
             Self::DisabledAddToSproutPool => consensus("transaction.disabled_sprout_pool_add"),
             Self::DisabledAddToOrchardPool => consensus("transaction.disabled_orchard_pool_add"),
             Self::DisabledAddToSaplingPool => consensus("transaction.disabled_sapling_pool_add"),
+            // Retryable because the freeze heights are local configuration: an operator moves a
+            // failed freeze to a later height and restarts, and the draft ZIP expects the node to
+            // reorganise onto the majority chain then, which a durable invalid record would block.
+            Self::FrozenShieldedPool { .. } => {
+                BodyVerificationClass::Retryable(TransientBodyFailureKind::VerifierUnavailable)
+            }
             Self::IncorrectFee => consensus("transaction.incorrect_fee"),
             Self::DuplicateTransparentSpend(_) => {
                 consensus("transaction.duplicate_transparent_spend")
@@ -720,6 +737,10 @@ impl TransactionError {
             // No honest wallet spends a coin with an input of the other kind.
             | LegacyInputSpendsPqCoin { .. }
             | PqInputSpendsLegacyCoin { .. } => 100,
+
+            // Nodes that haven't adopted a shielded pool freeze relay transactions and blocks
+            // that break it honestly, so a peer that sends one isn't misbehaving.
+            FrozenShieldedPool { .. } => 0,
 
             // NU6.2 mempool transactions are invalid under NU6.3 rules, but
             // honest peers can relay them briefly while their chain tips converge.

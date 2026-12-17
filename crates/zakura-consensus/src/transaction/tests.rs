@@ -57,6 +57,7 @@ use super::{check, Request, Verifier};
 
 #[cfg(test)]
 mod prop;
+mod shielded_pool_freeze;
 mod v7;
 mod zip219;
 

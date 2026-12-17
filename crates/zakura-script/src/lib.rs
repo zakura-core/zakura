@@ -462,15 +462,17 @@ pub fn pq_input_sigop_count(input: &transparent::PqInput, output: &transparent::
 /// only the first input counts, against the coin it spends. Every later input carries an
 /// empty script and counts nothing.
 ///
+/// A sighash variant this node does not know counts `u32::MAX`, more than any block or
+/// transaction may hold, so the count alone rejects it. Verification rejects it too.
+///
 /// `spent_pq_outputs` must hold the PQ coin each PQ input spends, in PQ input order. A PQ
 /// input without one counts nothing here, and verification rejects its transaction.
 pub fn pq_sigop_count(
     tx: &zakura_chain::transaction::Transaction,
     spent_pq_outputs: &[transparent::PqOutput],
 ) -> u32 {
-    let counted_inputs = match tx.pq_sighash_variant() {
-        transparent::PqSighashVariant::Individual => tx.pq_inputs().len(),
-        transparent::PqSighashVariant::Shared => 1,
+    let Some(counted_inputs) = tx.scripted_pq_inputs() else {
+        return u32::MAX;
     };
     tx.pq_inputs()
         .iter()

@@ -119,8 +119,9 @@ fn bundles_are_active(
 }
 
 /// Rejects post-quantum (PQ) inputs that share one authorization (sighash variant 1) in
-/// a block before NU9. Block validation, mempool admission and block proposals all reach
-/// this check before any state lookup.
+/// a block before NU9, and PQ inputs that use a sighash variant this node does not know.
+/// Block validation, mempool admission and block proposals all reach this check before
+/// any state lookup.
 ///
 /// # Consensus
 ///
@@ -134,12 +135,23 @@ fn shared_pq_authorization_is_active(
     fields: &V7Fields,
     network_upgrade: NetworkUpgrade,
 ) -> Result<(), TransactionError> {
-    if fields.pq_sighash_variant == transparent::PqSighashVariant::Shared
-        && network_upgrade < NetworkUpgrade::Nu9
-    {
-        return Err(TransactionError::V7SharedPqAuthorizationNotActive);
+    match fields.pq_sighash_variant {
+        transparent::PqSighashVariant::Individual => Ok(()),
+        transparent::PqSighashVariant::Shared if network_upgrade < NetworkUpgrade::Nu9 => {
+            Err(TransactionError::V7SharedPqAuthorizationNotActive)
+        }
+        transparent::PqSighashVariant::Shared => Ok(()),
+        _ => Err(unknown_pq_sighash_variant()),
     }
-    Ok(())
+}
+
+/// The rejection of post-quantum inputs that use a sighash variant this node does not
+/// know. The decoder accepts only variants 0 and 1, so only a transaction built in memory
+/// can carry another.
+pub(super) fn unknown_pq_sighash_variant() -> TransactionError {
+    TransactionError::V7RuleViolated(
+        "the post-quantum inputs use an unknown sighash variant".to_owned(),
+    )
 }
 
 /// Rejects a transparent or coinbase value pool delta without its effecting bundle.

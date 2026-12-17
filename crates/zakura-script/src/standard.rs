@@ -201,8 +201,9 @@ pub fn are_inputs_standard(tx: &Transaction, spent_outputs: &[transparent::Outpu
 /// # Errors
 ///
 /// Returns [`Error::Pq`](crate::Error::Pq) if a checked input does not reveal the script
-/// its coin commits to as a well-formed push-only script. Consensus rejects that input, so
-/// it is invalid rather than non-standard.
+/// its coin commits to as a well-formed push-only script, or if the inputs use a sighash
+/// variant this node does not know. Consensus rejects both, so they are invalid rather
+/// than non-standard.
 pub fn are_pq_inputs_standard(
     tx: &Transaction,
     spent_pq_outputs: &[transparent::PqOutput],
@@ -211,10 +212,9 @@ pub fn are_pq_inputs_standard(
     if inputs.len() != spent_pq_outputs.len() {
         return Ok(false);
     }
-    let scripted_inputs = match tx.pq_sighash_variant() {
-        transparent::PqSighashVariant::Individual => inputs.len(),
-        transparent::PqSighashVariant::Shared => 1,
-    };
+    let scripted_inputs = tx.scripted_pq_inputs().ok_or_else(|| {
+        crate::Error::Pq("the post-quantum inputs use an unknown sighash variant".to_owned())
+    })?;
     let mut standard = true;
     for (input, output) in inputs.iter().zip(spent_pq_outputs).take(scripted_inputs) {
         let script = input.unlock_script.as_raw_bytes();

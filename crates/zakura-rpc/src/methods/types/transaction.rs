@@ -1082,6 +1082,9 @@ pub enum PqSighashVariant {
     /// Sighash variant 1: the first PQ input's script and signatures authorize every PQ
     /// input of the transaction.
     Shared,
+    /// A variant this node does not know. Validation rejects such a transaction, and the
+    /// RPC never calls it individual or shared.
+    Unknown,
 }
 
 impl From<zakura_chain::transparent::PqSighashVariant> for PqSighashVariant {
@@ -1089,6 +1092,7 @@ impl From<zakura_chain::transparent::PqSighashVariant> for PqSighashVariant {
         match variant {
             zakura_chain::transparent::PqSighashVariant::Individual => Self::Individual,
             zakura_chain::transparent::PqSighashVariant::Shared => Self::Shared,
+            _ => Self::Unknown,
         }
     }
 }

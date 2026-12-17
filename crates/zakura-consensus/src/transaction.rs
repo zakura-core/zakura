@@ -1561,10 +1561,9 @@ where
         // unless the PQ inputs share one authorization. Then the first input's script runs
         // once, and its verdict, which covers every input and every spent coin, is the
         // verdict of the whole transparent bundle, so one request is the work to do.
-        let pq_requests = match transaction.pq_sighash_variant() {
-            transparent::PqSighashVariant::Individual => transaction.pq_inputs().len(),
-            transparent::PqSighashVariant::Shared => transaction.pq_inputs().len().min(1),
-        };
+        let pq_requests = transaction
+            .scripted_pq_inputs()
+            .ok_or_else(zip248::unknown_pq_sighash_variant)?;
         checks = checks.and(
             (0..pq_requests)
                 .map(|pq_input_index| {

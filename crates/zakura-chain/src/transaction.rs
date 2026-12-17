@@ -873,6 +873,22 @@ impl Transaction {
             .map_or_else(Default::default, |fields| fields.pq_sighash_variant)
     }
 
+    /// Returns how many of the post-quantum (PQ) inputs, from the first, carry a script
+    /// that runs: every input when each is authorized on its own, and only the first when
+    /// they share one authorization.
+    ///
+    /// Returns `None` for a sighash variant this node does not know. The decoder never
+    /// produces one, and every caller rejects it rather than treat it as either known
+    /// variant.
+    pub fn scripted_pq_inputs(&self) -> Option<usize> {
+        let inputs = self.pq_inputs().len();
+        match self.pq_sighash_variant() {
+            transparent::PqSighashVariant::Individual => Some(inputs),
+            transparent::PqSighashVariant::Shared => Some(inputs.min(1)),
+            _ => None,
+        }
+    }
+
     /// Access the post-quantum (PQ) outputs of a v7 transaction's transparent bundle, or
     /// nothing for other transactions.
     ///

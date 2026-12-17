@@ -204,6 +204,24 @@ fn shared_script_rejection(
     ))
 }
 
+/// The verifier's rejection of a PQ input whose spending script `error` stops.
+fn pq_script_rejection(error: zcash_script::pq::Error) -> TransactionError {
+    TransactionError::Script(zakura_script::Error::Pq(
+        zcash_primitives::transaction::pq::PqInputError::Output(output::Error::Pq(error))
+            .to_string(),
+    ))
+}
+
+/// The verifier's rejection of a PQ input whose non-empty signature does not verify.
+fn failed_pq_signature() -> TransactionError {
+    pq_script_rejection(zcash_script::pq::Error::Script(
+        zcash_script::script::Error::Interpreter(
+            None,
+            zcash_script::interpreter::Error::PqNullFail,
+        ),
+    ))
+}
+
 /// The builder signs 2 and 512 shared inputs once. Each spend verifies in a block with one
 /// script check and counts one signature operation, and the 512-input spend is admitted
 /// to the mempool with one script check too.
@@ -528,13 +546,7 @@ async fn an_individual_signature_does_not_authorize_the_shared_form() {
         DateTime::<Utc>::MAX_UTC,
     )
     .await;
-    assert!(
-        matches!(
-            result,
-            Err(TransactionError::Script(zakura_script::Error::Pq(_)))
-        ),
-        "{result:?}"
-    );
+    assert_eq!(result, Err(failed_pq_signature()));
 }
 
 /// The relay policy accepts empty later scripts in a shared spend. In the same spend
@@ -551,10 +563,10 @@ fn empty_later_scripts_pass_relay_checks_only_when_shared() {
 
     let mut individual = shared.transaction.clone();
     v7_fields_mut(&mut individual).pq_sighash_variant = transparent::PqSighashVariant::Individual;
-    assert!(matches!(
+    assert_eq!(
         check::mempool_standard_pq_inputs(&individual, &shared.coins),
-        Err(TransactionError::Script(zakura_script::Error::Pq(_)))
-    ));
+        Err(pq_script_rejection(zcash_script::pq::Error::MissingBody))
+    );
 }
 
 /// The builder and the node count the same ZIP 317 actions for a shared spend: the

@@ -388,13 +388,7 @@ async fn a_corrupted_shared_signature_is_rejected() {
         )
         .await,
     ] {
-        assert!(
-            matches!(
-                result,
-                Err(TransactionError::Script(zakura_script::Error::Pq(_)))
-            ),
-            "{result:?}"
-        );
+        assert_eq!(result, Err(failed_pq_signature()));
     }
 }
 
@@ -531,13 +525,9 @@ async fn shared_coins_may_differ_in_value_but_not_in_order() {
     for (index, coin) in swapped.iter().enumerate() {
         coins.insert(shared_outpoint(index), Utxo::new_pq(*coin, Height(1), false));
     }
-    let result = verify_block_at(&spend.transaction, coins, NU9_ACTIVATION).await;
-    assert!(
-        matches!(
-            result,
-            Err(TransactionError::Script(zakura_script::Error::Pq(_)))
-        ),
-        "{result:?}"
+    assert_eq!(
+        verify_block_at(&spend.transaction, coins, NU9_ACTIVATION).await,
+        Err(failed_pq_signature())
     );
 }
 
@@ -557,12 +547,9 @@ async fn empty_later_scripts_are_invalid_in_an_individual_spend() {
         NU9_ACTIVATION,
     )
     .await;
-    assert!(
-        matches!(
-            result,
-            Err(TransactionError::Script(zakura_script::Error::Pq(_)))
-        ),
-        "{result:?}"
+    assert_eq!(
+        result,
+        Err(pq_script_rejection(zcash_script::pq::Error::MissingBody))
     );
 }
 

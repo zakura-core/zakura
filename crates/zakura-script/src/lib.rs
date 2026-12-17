@@ -462,8 +462,8 @@ pub fn pq_input_sigop_count(input: &transparent::PqInput, output: &transparent::
 /// only the first input counts, against the coin it spends. Every later input carries an
 /// empty script and counts nothing.
 ///
-/// A sighash variant this node does not know counts `u32::MAX`, more than any block or
-/// transaction may hold, so the count alone rejects it. Verification rejects it too.
+/// A sighash variant this node does not know counts `u32::MAX`, more than any
+/// transaction may hold. Transaction verification is what rejects such a transaction.
 ///
 /// `spent_pq_outputs` must hold the PQ coin each PQ input spends, in PQ input order. A PQ
 /// input without one counts nothing here, and verification rejects its transaction.

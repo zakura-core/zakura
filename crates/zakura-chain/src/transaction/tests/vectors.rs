@@ -3437,3 +3437,100 @@ fn shielded_action_counts_separate_orchard_and_ironwood_actions() {
         assert_eq!(counts.cost(), count(orchard_actions + ironwood_actions));
     }
 }
+
+/// A transaction uses a shielded pool when it has a spend, an output or an action in it,
+/// coinbase transactions included. JoinSplits are in none of these pools.
+#[test]
+fn uses_shielded_pool_counts_spends_outputs_and_actions() {
+    use crate::shielded_pool::ShieldedPool::{self, *};
+
+    let _init_guard = zakura_test::init();
+
+    let pools_used_by = |tx: &Transaction| -> Vec<ShieldedPool> {
+        ShieldedPool::ALL
+            .into_iter()
+            .filter(|pool| tx.uses_shielded_pool(*pool))
+            .collect()
+    };
+    let find = |version, kind: &dyn Fn(&Transaction) -> bool| {
+        arbitrary::transactions_from_blocks(Network::Mainnet.block_iter())
+            .map(|(_, tx)| tx)
+            .find(|tx| tx.version() == version && kind(tx))
+            .expect("the Mainnet block test vectors have a transaction of each kind")
+    };
+    let has_spends = |tx: &Transaction| tx.sapling_spends_per_anchor().next().is_some();
+    let has_outputs = |tx: &Transaction| tx.sapling_outputs().next().is_some();
+
+    let cases = [
+        (
+            "a V4 transaction with only Sapling spends",
+            find(4, &|tx| {
+                has_spends(tx) && !has_outputs(tx) && tx.joinsplit_count() == 0
+            }),
+            vec![Sapling],
+        ),
+        (
+            "a V4 transaction with only Sapling outputs",
+            find(4, &|tx| {
+                !has_spends(tx) && has_outputs(tx) && tx.joinsplit_count() == 0
+            }),
+            vec![Sapling],
+        ),
+        (
+            "a V4 transaction with only JoinSplits",
+            find(4, &|tx| {
+                tx.joinsplit_count() > 0 && !tx.has_sapling_shielded_data()
+            }),
+            vec![],
+        ),
+        (
+            "a transparent V4 coinbase transaction",
+            find(4, &|tx| tx.is_coinbase() && !tx.has_shielded_data()),
+            vec![],
+        ),
+        (
+            "a V5 transaction with only Orchard actions",
+            find(5, &|tx| {
+                tx.has_orchard_shielded_data() && !tx.has_sapling_shielded_data()
+            }),
+            vec![Orchard],
+        ),
+        (
+            "a V5 transaction with Sapling and Orchard components",
+            find(5, &|tx| {
+                tx.has_orchard_shielded_data() && tx.has_sapling_shielded_data()
+            }),
+            vec![Sapling, Orchard],
+        ),
+    ];
+    for (name, tx, expected) in cases {
+        assert_eq!(pools_used_by(&tx), expected, "{name}");
+    }
+
+    let shielded_data = Network::iter()
+        .flat_map(|network| v5_transactions(network.block_iter()))
+        .find_map(|transaction| transaction.orchard_shielded_data().cloned())
+        .expect("test vectors include an Orchard transaction");
+    let v6 = |orchard, ironwood| Transaction::V6 {
+        network_upgrade: NetworkUpgrade::Nu6_3,
+        lock_time: LockTime::unlocked(),
+        expiry_height: Height(1),
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        sapling_shielded_data: None,
+        orchard_shielded_data: orchard,
+        ironwood_shielded_data: ironwood,
+    };
+    assert_eq!(
+        pools_used_by(&v6(None, Some(shielded_data.clone()))),
+        [Ironwood]
+    );
+    assert_eq!(
+        pools_used_by(&v6(
+            Some(Box::new(shielded_data.clone())),
+            Some(shielded_data)
+        )),
+        [Orchard, Ironwood]
+    );
+    assert_eq!(pools_used_by(&EMPTY_V5_TX), []);
+}

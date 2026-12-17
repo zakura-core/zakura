@@ -467,6 +467,10 @@ fn peer_action(error: &TransactionError) -> PeerAction {
         | LockedUntilAfterBlockTime(_)
         | ImmatureTransparentCoinbaseSpend { .. } => Ignore,
 
+        // Nodes that haven't adopted a shielded pool freeze relay transactions
+        // in the frozen pool honestly.
+        FrozenShieldedPool { .. } => Ignore,
+
         // Parents can arrive late or never, and this node's own state lookup
         // can fail.
         TransparentInputNotFound | ValidateMempoolLockTimeError(_) => Ignore,
@@ -974,7 +978,7 @@ impl Service<Request> for Mempool {
             info!(
                 tip_height = ?tip_action.as_ref().unwrap().best_tip_height(),
                 requeued_transactions = tx_retries.len(),
-                "resetting mempool: switched best chain, skipped blocks, or activated network upgrade"
+                "resetting mempool: switched best chain, skipped blocks, or activated network upgrade or soft fork"
             );
 
             // Use the same code for dropping and resetting the mempool,

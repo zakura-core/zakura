@@ -639,3 +639,55 @@ async fn threshold_shared_spends_verify_and_count_their_first_script() {
             .unwrap_or_else(|error| panic!("{case} in the mempool: {error:?}"));
     }
 }
+
+impl SharedSpend {
+    /// Makes the spend leave `fee`, paying the rest to its PQ output. Sign afterwards.
+    fn set_fee(&mut self, fee: u64) {
+        let total: u64 = self.coins.iter().map(|coin| u64::from(coin.value)).sum();
+        let fields = self.fields_mut();
+        let fee = i64::try_from(fee).unwrap();
+        fields.value_deltas.transparent = fee.try_into().unwrap();
+        fields.value_deltas.fee = (-fee).try_into().unwrap();
+        fields.pq_outputs[0].value = (total - u64::try_from(fee).unwrap()).try_into().unwrap();
+    }
+}
+
+/// Later shared inputs count at the legacy ZIP 317 weight, so ten single-key shared
+/// inputs take 13 conventional actions. A spend that pays for 13 is admitted to the
+/// mempool, and one that pays the 11 actions of pricing every PQ input byte at the PQ
+/// weight is rejected for unpaid actions, as any transaction paying below its
+/// conventional fee is. Blocks accept either fee.
+#[tokio::test]
+async fn shared_spends_pay_for_later_inputs_at_the_legacy_weight() {
+    let _init_guard = zakura_test::init();
+    let marginal_fee = zakura_chain::transaction::zip317::MARGINAL_FEE;
+    for actions in [13, 11] {
+        let mut spend = SharedSpend::unsigned(NetworkUpgrade::Nu9, 10);
+        spend.set_fee(actions * marginal_fee);
+        spend.sign();
+        verify_block_at(&spend.transaction, spend.utxos(), NU9_ACTIVATION)
+            .await
+            .expect("blocks do not check the conventional fee");
+
+        let result = verify_mempool_with(
+            &spend.transaction,
+            spend.utxos(),
+            &network_with_nu9(),
+            NU9_ACTIVATION,
+        )
+        .await;
+        if actions == 13 {
+            let Ok(Response::Mempool { transaction, .. }) = result else {
+                panic!("the mempool admits a spend paying its conventional fee: {result:?}");
+            };
+            assert_eq!(transaction.conventional_actions, 13);
+            assert_eq!(transaction.unpaid_actions, 0);
+        } else {
+            assert_eq!(
+                result,
+                Err(TransactionError::Zip317(zip317::Error::UnpaidActions))
+            );
+        }
+    }
+}
+

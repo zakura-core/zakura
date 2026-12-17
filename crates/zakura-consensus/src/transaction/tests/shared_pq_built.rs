@@ -571,25 +571,24 @@ fn empty_later_scripts_pass_relay_checks_only_when_shared() {
 
 /// The builder and the node count the same ZIP 317 actions for a shared spend: the
 /// builder's fee is the ZIP's 5,000 zatoshis for each action the node counts. The PQ
-/// inputs occupy the ZIP's figures: 7,989 bytes for 3 inputs, 8,290 bytes or 11 actions
-/// for 10, and 29,876 bytes or 38 actions for 512.
+/// inputs occupy the ZIP's figures: 7,989 bytes or 11 actions for 3 inputs, 8,290 bytes
+/// or 13 actions for 10, and 29,876 bytes or 148 actions for 512, where each later
+/// input's 43 bytes count at the legacy weight.
 #[test]
 fn built_shared_spends_match_the_zip_317_figures() {
     const ZIP_317_MARGINAL_FEE: i64 = 5_000;
 
     let _init_guard = zakura_test::init();
     for (built, bytes, actions) in [
-        (&*BUILT_3, 7_989, None),
-        (&*BUILT_10, 8_290, Some(11)),
-        (&*BUILT_512, 29_876, Some(38)),
+        (&*BUILT_3, 7_989, 11),
+        (&*BUILT_10, 8_290, 13),
+        (&*BUILT_512, 29_876, 148),
     ] {
         let transaction = &built.transaction;
         let count = built.coins.len();
         assert_eq!(pq_input_bytes(transaction), bytes, "{count} inputs");
         let counted = zip317::conventional_actions(transaction);
-        if let Some(actions) = actions {
-            assert_eq!(counted, actions, "{count} inputs");
-        }
+        assert_eq!(counted, actions, "{count} inputs");
         let stated_fee = transaction
             .v7_fields()
             .expect("the builder builds v7 transactions")

@@ -30,7 +30,8 @@ use super::{super::MetaAddr, check};
 /// [`DateTime32`]s.
 const TEST_TIME_ERROR_MARGIN: Duration32 = Duration32::from_seconds(1);
 
-/// Default ports do not override the address tie-breaker for otherwise identical peers.
+/// Default ports do not override the address tie-breaker for otherwise identical peers,
+/// including Regtest's 18344, which the network-free preference check cannot reject.
 #[test]
 fn peer_cache_port_does_not_override_book_order() {
     let now = Instant::now();
@@ -41,7 +42,7 @@ fn peer_cache_port_does_not_override_book_order() {
             .unwrap()
     };
     let custom = peer("127.0.0.1:9000".parse().unwrap());
-    for port in [8233, 18233] {
+    for port in [8233, 18233, 18344] {
         let default = peer(SocketAddr::from(([127, 0, 0, 2], port)).into());
         assert_eq!(
             custom.peer_preference().unwrap(),

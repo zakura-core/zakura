@@ -13,9 +13,19 @@ impl Arbitrary for ValueBalance<NegativeAllowed> {
             any::<Amount<NegativeAllowed>>(),
             any::<Amount<NegativeAllowed>>(),
             any::<Amount<NegativeAllowed>>(),
+            any::<Amount<NegativeAllowed>>(),
         )
             .prop_map(
-                |(transparent, sprout, sapling, orchard, deferred, ironwood, nsm_value_balance)| {
+                |(
+                    transparent,
+                    sprout,
+                    sapling,
+                    orchard,
+                    deferred,
+                    ironwood,
+                    fdldf,
+                    nsm_value_balance,
+                )| {
                     Self {
                         transparent,
                         sprout,
@@ -23,6 +33,7 @@ impl Arbitrary for ValueBalance<NegativeAllowed> {
                         orchard,
                         deferred,
                         ironwood,
+                        fdldf,
                         nsm_value_balance,
                     }
                 },
@@ -44,10 +55,20 @@ impl Arbitrary for ValueBalance<NonNegative> {
             any::<Amount<NonNegative>>(),
             any::<Amount<NonNegative>>(),
             any::<Amount<NonNegative>>(),
+            any::<Amount<NonNegative>>(),
             any::<Amount<NegativeAllowed>>(),
         )
             .prop_map(
-                |(transparent, sprout, sapling, orchard, deferred, ironwood, nsm_value_balance)| {
+                |(
+                    transparent,
+                    sprout,
+                    sapling,
+                    orchard,
+                    deferred,
+                    ironwood,
+                    fdldf,
+                    nsm_value_balance,
+                )| {
                     Self {
                         transparent,
                         sprout,
@@ -55,6 +76,7 @@ impl Arbitrary for ValueBalance<NonNegative> {
                         orchard,
                         deferred,
                         ironwood,
+                        fdldf,
                         nsm_value_balance,
                     }
                 },

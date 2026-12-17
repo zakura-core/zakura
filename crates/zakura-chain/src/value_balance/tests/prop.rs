@@ -18,10 +18,11 @@ proptest! {
         let orchard = value_balance1.orchard + value_balance2.orchard;
         let deferred = value_balance1.deferred + value_balance2.deferred;
         let ironwood = value_balance1.ironwood + value_balance2.ironwood;
+        let fdldf = value_balance1.fdldf + value_balance2.fdldf;
         let nsm_value_balance = value_balance1.nsm_value_balance + value_balance2.nsm_value_balance;
 
-        match (transparent, sprout, sapling, orchard, deferred, ironwood, nsm_value_balance) {
-            (Ok(transparent), Ok(sprout), Ok(sapling), Ok(orchard), Ok(deferred), Ok(ironwood), Ok(nsm_value_balance)) => prop_assert_eq!(
+        match (transparent, sprout, sapling, orchard, deferred, ironwood, fdldf, nsm_value_balance) {
+            (Ok(transparent), Ok(sprout), Ok(sapling), Ok(orchard), Ok(deferred), Ok(ironwood), Ok(fdldf), Ok(nsm_value_balance)) => prop_assert_eq!(
                 value_balance1 + value_balance2,
                 Ok(ValueBalance {
                     transparent,
@@ -30,6 +31,7 @@ proptest! {
                     orchard,
                     deferred,
                     ironwood,
+                    fdldf,
                     nsm_value_balance
                 })
             ),
@@ -42,6 +44,7 @@ proptest! {
                         | ValueBalanceError::Orchard(_)
                         | ValueBalanceError::Deferred(_)
                         | ValueBalanceError::Ironwood(_)
+                        | ValueBalanceError::Fdldf(_)
                         | ValueBalanceError::NsmValueBalance(_))
                 )
             ),
@@ -60,10 +63,11 @@ proptest! {
         let orchard = value_balance1.orchard - value_balance2.orchard;
         let deferred = value_balance1.deferred - value_balance2.deferred;
         let ironwood = value_balance1.ironwood - value_balance2.ironwood;
+        let fdldf = value_balance1.fdldf - value_balance2.fdldf;
         let nsm_value_balance = value_balance1.nsm_value_balance - value_balance2.nsm_value_balance;
 
-        match (transparent, sprout, sapling, orchard, deferred, ironwood, nsm_value_balance) {
-            (Ok(transparent), Ok(sprout), Ok(sapling), Ok(orchard), Ok(deferred), Ok(ironwood), Ok(nsm_value_balance)) => prop_assert_eq!(
+        match (transparent, sprout, sapling, orchard, deferred, ironwood, fdldf, nsm_value_balance) {
+            (Ok(transparent), Ok(sprout), Ok(sapling), Ok(orchard), Ok(deferred), Ok(ironwood), Ok(fdldf), Ok(nsm_value_balance)) => prop_assert_eq!(
                 value_balance1 - value_balance2,
                 Ok(ValueBalance {
                     transparent,
@@ -72,6 +76,7 @@ proptest! {
                     orchard,
                     deferred,
                     ironwood,
+                    fdldf,
                     nsm_value_balance
                 })
             ),
@@ -83,6 +88,7 @@ proptest! {
                         | ValueBalanceError::Orchard(_)
                         | ValueBalanceError::Deferred(_)
                         | ValueBalanceError::Ironwood(_)
+                        | ValueBalanceError::Fdldf(_)
                         | ValueBalanceError::NsmValueBalance(_))
                 )),
         }
@@ -103,10 +109,11 @@ proptest! {
         let orchard = value_balance1.orchard + value_balance2.orchard;
         let deferred = value_balance1.deferred + value_balance2.deferred;
         let ironwood = value_balance1.ironwood + value_balance2.ironwood;
+        let fdldf = value_balance1.fdldf + value_balance2.fdldf;
         let nsm_value_balance = value_balance1.nsm_value_balance + value_balance2.nsm_value_balance;
 
-        match (transparent, sprout, sapling, orchard, deferred, ironwood, nsm_value_balance) {
-            (Ok(transparent), Ok(sprout), Ok(sapling), Ok(orchard), Ok(deferred), Ok(ironwood), Ok(nsm_value_balance)) => prop_assert_eq!(
+        match (transparent, sprout, sapling, orchard, deferred, ironwood, fdldf, nsm_value_balance) {
+            (Ok(transparent), Ok(sprout), Ok(sapling), Ok(orchard), Ok(deferred), Ok(ironwood), Ok(fdldf), Ok(nsm_value_balance)) => prop_assert_eq!(
                 collection.iter().sum::<Result<ValueBalance<NegativeAllowed>, ValueBalanceError>>(),
                 Ok(ValueBalance {
                     transparent,
@@ -115,6 +122,7 @@ proptest! {
                     orchard,
                     deferred,
                     ironwood,
+                    fdldf,
                     nsm_value_balance
                 })
             ),
@@ -126,6 +134,7 @@ proptest! {
                         | ValueBalanceError::Orchard(_)
                         | ValueBalanceError::Deferred(_)
                         | ValueBalanceError::Ironwood(_)
+                        | ValueBalanceError::Fdldf(_)
                         | ValueBalanceError::NsmValueBalance(_))
                  ))
         }
@@ -141,7 +150,7 @@ proptest! {
     }
 
     #[test]
-    fn value_balance_deserialization(bytes in any::<[u8; 56]>()) {
+    fn value_balance_deserialization(bytes in any::<[u8; 64]>()) {
         let _init_guard = zakura_test::init();
 
         if let Ok(deserialized) = ValueBalance::<NonNegative>::from_bytes(&bytes) {
@@ -149,7 +158,7 @@ proptest! {
         }
     }
 
-    /// The legacy version of [`ValueBalance`] had 32 bytes compared to the current 56 bytes,
+    /// The legacy version of [`ValueBalance`] had 32 bytes compared to the current 64 bytes,
     /// but it's possible to correctly instantiate the current version of [`ValueBalance`] from
     /// the legacy format, so we test if Zebra can still deserialize the legacy format.
     #[test]
@@ -158,7 +167,7 @@ proptest! {
 
         if let Ok(deserialized) = ValueBalance::<NonNegative>::from_bytes(&bytes) {
             let deserialized = deserialized.to_bytes();
-            let mut extended_bytes = [0u8; 56];
+            let mut extended_bytes = [0u8; 64];
             extended_bytes[..32].copy_from_slice(&bytes);
             prop_assert_eq!(extended_bytes, deserialized);
         }
@@ -174,33 +183,47 @@ proptest! {
 
         if let Ok(deserialized) = ValueBalance::<NonNegative>::from_bytes(&bytes) {
             let deserialized = deserialized.to_bytes();
-            let mut extended_bytes = [0u8; 56];
+            let mut extended_bytes = [0u8; 64];
             extended_bytes[..40].copy_from_slice(&bytes);
             prop_assert_eq!(extended_bytes, deserialized);
         }
     }
 
+    /// Records written before the FDLDF lockbox leg are the first 56 bytes of the current
+    /// format, and read back with every earlier pool intact and a zero FDLDF balance.
+    #[test]
+    fn pre_fdldf_value_balance_deserialization(
+        mut value_balance in any::<ValueBalance<NonNegative>>(),
+    ) {
+        let _init_guard = zakura_test::init();
+
+        value_balance.fdldf = Amount::zero();
+        let bytes = value_balance.to_bytes();
+
+        prop_assert_eq!(ValueBalance::from_bytes(&bytes[..56])?, value_balance);
+    }
+
 }
 
-// Partition the cap across all six monetary pools and vary NSM independently.
+// Partition the cap across all seven monetary pools and vary NSM independently.
 proptest! {
     #[test]
     fn max_money_total_bounds_random_pool_distributions(
-        cuts in prop::array::uniform5(0i64..=MAX_MONEY),
+        cuts in prop::array::uniform6(0i64..=MAX_MONEY),
         nsm in prop_oneof![Just(0), Just(1), Just(MAX_MONEY - 1), Just(MAX_MONEY), 0i64..=MAX_MONEY],
     ) {
         let mut cuts = cuts;
         cuts.sort_unstable();
-        let mut edges = [0; 7];
-        edges[1..6].copy_from_slice(&cuts);
-        edges[6] = MAX_MONEY;
+        let mut edges = [0; 8];
+        edges[1..7].copy_from_slice(&cuts);
+        edges[7] = MAX_MONEY;
         let amounts: Vec<_> = edges.windows(2)
             .map(|pair| Amount::<NonNegative>::try_from(pair[1] - pair[0]).unwrap())
             .collect();
         let pools = ValueBalance {
             transparent: amounts[0], sprout: amounts[1], sapling: amounts[2],
             orchard: amounts[3], deferred: amounts[4], ironwood: amounts[5],
-            nsm_value_balance: Amount::try_from(nsm).unwrap(),
+            fdldf: amounts[6], nsm_value_balance: Amount::try_from(nsm).unwrap(),
         };
         prop_assert_eq!(i64::from(pools.total().unwrap()), MAX_MONEY);
         prop_assert_eq!(pools.add_chain_value_pool_change(ValueBalance::zero()), Ok(pools));
@@ -208,7 +231,8 @@ proptest! {
             for delta in [-1i64, 0, 1] {
                 let mut change = ValueBalance::<NegativeAllowed>::zero();
                 let slots = [&mut change.transparent, &mut change.sprout, &mut change.sapling,
-                    &mut change.orchard, &mut change.deferred, &mut change.ironwood];
+                    &mut change.orchard, &mut change.deferred, &mut change.ironwood,
+                    &mut change.fdldf];
                 *slots.into_iter().nth(index).unwrap() = Amount::try_from(delta).unwrap();
                 let result = pools.add_chain_value_pool_change(change);
                 let individual = i64::from(*amount) + delta;
@@ -229,24 +253,26 @@ proptest! {
     #[test]
     fn max_money_transfers_preserve_supply_and_reverse(
         value in prop_oneof![Just(0), Just(1), Just(MAX_MONEY - 1), Just(MAX_MONEY), 0i64..=MAX_MONEY],
-        source in 0usize..6,
-        destination_offset in 1usize..6,
+        source in 0usize..7,
+        destination_offset in 1usize..7,
         nsm in prop_oneof![Just(0), Just(1), Just(MAX_MONEY - 1), Just(MAX_MONEY), 0i64..=MAX_MONEY],
     ) {
-        let destination = (source + destination_offset) % 6;
+        let destination = (source + destination_offset) % 7;
         let mut pools = ValueBalance::<NonNegative>::zero();
         let slots = [&mut pools.transparent, &mut pools.sprout, &mut pools.sapling,
-            &mut pools.orchard, &mut pools.deferred, &mut pools.ironwood];
+            &mut pools.orchard, &mut pools.deferred, &mut pools.ironwood, &mut pools.fdldf];
         *slots.into_iter().nth(source).unwrap() = Amount::try_from(MAX_MONEY).unwrap();
         pools.set_nsm_value_balance_amount(Amount::try_from(nsm).unwrap());
         let mut change = ValueBalance::<NegativeAllowed>::zero();
         for (index, slot) in [&mut change.transparent, &mut change.sprout, &mut change.sapling,
-            &mut change.orchard, &mut change.deferred, &mut change.ironwood].into_iter().enumerate() {
+            &mut change.orchard, &mut change.deferred, &mut change.ironwood,
+            &mut change.fdldf].into_iter().enumerate() {
             *slot = Amount::try_from(if index == source { -value } else if index == destination { value } else { 0 }).unwrap();
         }
         let updated = pools.add_chain_value_pool_change(change).unwrap();
         for (index, amount) in [updated.transparent, updated.sprout, updated.sapling,
-            updated.orchard, updated.deferred, updated.ironwood].into_iter().enumerate() {
+            updated.orchard, updated.deferred, updated.ironwood, updated.fdldf]
+            .into_iter().enumerate() {
             let expected = if index == source { MAX_MONEY - value }
                 else if index == destination { value } else { 0 };
             prop_assert_eq!(i64::from(amount), expected);

@@ -1,4 +1,4 @@
-//! Pending [`transparent::Output`] tracker for [`AwaitOutput` requests](zakura_node_services::mempool::Request::AwaitOutput).
+//! Pending [`transparent::CreatedOutput`] tracker for [`AwaitOutput` requests](zakura_node_services::mempool::Request::AwaitOutput).
 
 use std::{collections::HashMap, future::Future};
 
@@ -21,16 +21,16 @@ pub(crate) const MAX_PENDING_OUTPUTS: usize = 65_536;
 #[error("too many callers are waiting for mempool outputs")]
 pub struct PendingOutputsFull;
 
-/// Pending [`transparent::Output`] tracker for handling the mempool's
+/// Pending [`transparent::CreatedOutput`] tracker for handling the mempool's
 /// [`AwaitOutput` requests](zakura_node_services::mempool::Request::AwaitOutput).
 #[derive(Debug, Default)]
 pub struct PendingOutputs {
-    waiting: HashMap<transparent::OutPoint, broadcast::Sender<transparent::Output>>,
+    waiting: HashMap<transparent::OutPoint, broadcast::Sender<transparent::CreatedOutput>>,
     prune_cadence: PruneCadence,
 }
 
 impl PendingOutputs {
-    /// Returns a future that will resolve to the `transparent::Output` pointed
+    /// Returns a future that will resolve to the `transparent::CreatedOutput` pointed
     /// to by the given `transparent::OutPoint` when it is available.
     ///
     /// The future returns [`PendingOutputsFull`] if a new outpoint would exceed
@@ -64,11 +64,14 @@ impl PendingOutputs {
         }
     }
 
-    /// Notify all requests waiting for the [`transparent::Output`] pointed to by
-    /// the given [`transparent::OutPoint`] that the [`transparent::Output`] has
-    /// arrived.
+    /// Notify all requests waiting for the [`transparent::CreatedOutput`] pointed to by
+    /// the given [`transparent::OutPoint`] that the output has arrived.
     #[inline]
-    pub fn respond(&mut self, outpoint: &transparent::OutPoint, output: transparent::Output) {
+    pub fn respond(
+        &mut self,
+        outpoint: &transparent::OutPoint,
+        output: transparent::CreatedOutput,
+    ) {
         if let Some(sender) = self.waiting.remove(outpoint) {
             // Adding the outpoint as a field lets us cross-reference
             // with the trace of the verification that made the request.

@@ -2238,6 +2238,7 @@ fn a_v7_legacy_signature_commits_to_the_spent_pq_coins() {
     let network = Network::new_regtest(RegtestParameters {
         activation_heights: ConfiguredActivationHeights {
             nu8: Some(1),
+            nu9: None,
             ..Default::default()
         },
         ..Default::default()
@@ -2307,6 +2308,7 @@ mod pq_conformance {
         Network::new_regtest(RegtestParameters {
             activation_heights: ConfiguredActivationHeights {
                 nu8: Some(1),
+                nu9: None,
                 ..Default::default()
             },
             ..Default::default()

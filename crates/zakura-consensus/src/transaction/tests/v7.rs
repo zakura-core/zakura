@@ -60,6 +60,7 @@ pub(super) fn network() -> Network {
             nu6_3: Some(11),
             nu7: Some(12),
             nu8: Some(NU8_HEIGHT.0),
+            nu9: None,
             #[cfg(zcash_unstable = "zfuture")]
             zfuture: None,
         })

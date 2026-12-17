@@ -856,30 +856,20 @@ fn load_transition_engine(
     store: &HeaderChainStore,
 ) -> Result<HeaderChainEngine, HeaderChainStoreError> {
     let metadata = store.metadata()?;
-    let finalized_hash = metadata.frontiers.finalized.hash;
     let graph = MemHeaderStore::reconstruct(zakura_header_chain::HeaderGraphReconstruction::new(
         metadata.frontiers.finalized,
         store.load_header_nodes()?,
         store.load_consensus_invalid_body_tombstones()?,
     ))
     .map_err(|_| HeaderChainStoreError::Incoherent("audited node graph is invalid"))?;
-    let finalized_context = authenticated_context_headers_with_hashes(store, finalized_hash, None)?;
-    let engine = HeaderChainEngine::from_untrusted_durable_state(
+    HeaderChainEngine::from_untrusted_durable_state(
         graph,
         metadata,
         store.selected_projection()?,
         store.verified_projection()?,
         store.load_aux_deliveries()?,
     )
-    .map_err(|_| HeaderChainStoreError::Incoherent("audited engine state is invalid"))?;
-    engine
-        .with_finalized_context(
-            finalized_context
-                .into_iter()
-                .rev()
-                .map(|(context, header)| (Frontier::new(context.height, header.hash()), header)),
-        )
-        .map_err(|_| HeaderChainStoreError::Incoherent("audited finalized context is invalid"))
+    .map_err(|_| HeaderChainStoreError::Incoherent("audited engine state is invalid"))
 }
 
 /// Return true when a recovered deferral is due, comparing every entry against one instant.

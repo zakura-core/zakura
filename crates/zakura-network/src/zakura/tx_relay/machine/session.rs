@@ -26,7 +26,7 @@ use super::{
     HAVE_RETRY, INITIAL_WINDOW, MAX_OUTSTANDING_BYTES, MAX_SERVES, MAX_TX_BYTES, PARK_COOLDOWN,
     PENDING_CAP, PENDING_PER_PEER, PENDING_SHARE,
 };
-use crate::zakura::tx_relay::wire::MAX_HAVE_ENTRIES;
+use crate::zakura::tx_relay::wire::{have_payload_bound, MAX_HAVE_ENTRIES};
 
 /// A reserve call on its way to the pool.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -675,7 +675,7 @@ impl PeerMachine {
     pub(crate) fn next_have(
         &mut self,
         pool: &dyn PoolView,
-        room: HaveRoom<impl FnOnce(usize) -> Paid>,
+        room: HaveRoom<impl FnOnce(u64) -> Paid>,
         now: Time,
     ) -> Vec<(UnminedTxId, u32)> {
         let queued = self.state.announced.queued().min(MAX_HAVE_ENTRIES);
@@ -686,7 +686,8 @@ impl PeerMachine {
         let wait = if room.free <= MAX_SERVES {
             Some(now.saturating_add(HAVE_RETRY))
         } else {
-            match (room.paid)(queued) {
+            // Widening usize to u64 is lossless on supported targets.
+            match (room.paid)(have_payload_bound(queued) as u64) {
                 Paid::Now => None,
                 Paid::At(at) => Some(at).filter(|at| *at > now),
                 Paid::Unwritten => Some(now.saturating_add(HAVE_RETRY)),
@@ -710,7 +711,7 @@ impl PeerMachine {
         let held = &self.state.held;
         self.state.announced.take(
             max,
-            |id| pool.size(id),
+            |id| pool.holds(id).then(|| pool.size(id)).flatten(),
             |id| pool.parents(id),
             |parent| held.contains(*parent),
         )

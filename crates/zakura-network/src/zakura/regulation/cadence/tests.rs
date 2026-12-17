@@ -778,7 +778,7 @@ fn only_streams_whose_every_row_is_paced_park() {
         discovery::wire::RULES as DISCOVERY,
         header_sync::v9::{CommonMessage, RegtestMessage},
         regulation::test_family::RULES as TEST_FAMILY,
-        tx_relay::wire::TX_RELAY_SERVICE_STREAMS,
+        tx_relay::wire::TX_RELAY_STREAMS,
     };
 
     assert!(parks_on_exhaustion(DISCOVERY));
@@ -788,10 +788,7 @@ fn only_streams_whose_every_row_is_paced_park() {
     assert!(!parks_on_exhaustion(&RegtestMessage::ROWS));
     // Block sync's Status shares its stream with GetBlocks and bodies, and
     // transaction relay's Hello shares its stream with GetTxs.
-    for stream in BLOCK_SYNC_SERVICE_STREAMS
-        .iter()
-        .chain(&TX_RELAY_SERVICE_STREAMS)
-    {
+    for stream in BLOCK_SYNC_SERVICE_STREAMS.iter().chain(&TX_RELAY_STREAMS) {
         let rules = stream
             .messages
             .expect("every production stream has a table");

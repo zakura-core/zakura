@@ -1,7 +1,7 @@
 # Zakura peer message regulation: specification
 
 > **Status: first draft.** This specification defines the rules introduced by
-> the [peer message regulation design](../design/peer-message-regulation.md). It covers the 20 native
+> the [peer message regulation design](../design/peer-message-regulation.md). It covers the 19 native
 > application messages in discovery, header sync, block sync, and transaction relay.
 
 ## Regulation model
@@ -1091,21 +1091,21 @@ The ending closes the entire original range. The handler MUST requeue every unre
 that original range, not just the reported count. A retry policy MAY avoid this peer for the
 immediate retry.
 
-### Transaction relay — streams 9 and 10, versions 1 and 2 (experimental)
+### Transaction relay — streams 9 and 10, version 2 (experimental)
 
-`tx-relay` uses two stream kinds negotiated together as one session. A node runs it only with the
-v2 stack and the pool core. The source is `crates/zakura-network/src/zakura/tx_relay/`, and its
-contract is the module docs of `tx_relay/machine.rs`.
+`tx-relay` uses capability bit 14 and two stream kinds negotiated together as one session. A node
+runs it only with the v2 stack and the pool core. The source is
+`crates/zakura-network/src/zakura/tx_relay/`, and its contract is the module docs of
+`tx_relay/machine.rs`. Discovery advertises it as `txrelay2`.
 
-Each version has its own capability bit, and a node declares both. A session runs the highest
-version both sides declared: version 2 under capability bit 14, otherwise version 1 under bit 11.
-The two versions differ only in how the data stream announces transactions. Everything else in
-this section applies to both.
+Version 1 used capability bit 11, and its `Have` carried no fee. It is retired, and bit 11 is not
+reused. A version 1 node and a version 2 node open no `tx-relay` session, so they relay no
+transactions to each other over P2P v2.
 
-| Stream | Kind | Version 1 carries | Version 2 carries | Frame cap |
-|--------|------|-------------------|-------------------|-----------|
-| Data | 9 | `Have` (2) and `Tx` (4) | `HaveFees` (6) and `Tx` (4) | 2,000,000 bytes plus 4 KiB |
-| State | 10 | `Hello` (1), `GetTxs` (3) and `NotFound` (5) | the same | 4 KiB |
+| Stream | Kind | Carries | Frame cap |
+|--------|------|---------|-----------|
+| Data | 9 | `Have` (2) and `Tx` (4) | 2,000,000 bytes plus 4 KiB |
+| State | 10 | `Hello` (1), `GetTxs` (3) and `NotFound` (5) | 4 KiB |
 
 Haves sit behind data in one flow control, so a peer learns of new transactions only as fast as it
 drains bodies. Wants never wait behind uploads. A `GetTxs` is answered on either stream: `Tx` on
@@ -1125,19 +1125,15 @@ MAX_SERVES        = 16        requests this node serves at once, sent in its Hel
 | Message | Stream | Payload | Rule | Breach |
 |---------|--------|---------|------|--------|
 | `Hello` | State | requests served at once (`u16`), largest transaction accepted (`u32`) | First on the state stream, once. Served requests 1 to the table's maximum. Size at most `MAX_TX_BYTES`. | Close rows 4 and 5 |
-| `Have` | Data, version 1 | 1 to 1,024 entries, each an exact id and the serialized size (`u32`) | Well formed. Within the connection's `Have` byte rate. | Close rows 2 and 3 |
-| `HaveFees` | Data, version 2 | 1 to 1,024 entries, each an exact id, the serialized size (`u32`) and the fee in zatoshis (`u64`) | As `Have`. Each fee at most `MAX_MONEY`. | Close rows 2 and 3 |
+| `Have` | Data | 1 to 1,024 entries, each an exact id, the serialized size (`u32`) and the fee in zatoshis (`u64`) | Well formed. Each fee at most `MAX_MONEY`. Within the connection's `Have` byte rate. | Close rows 2 and 3 |
 | `GetTxs` | State | one exact id | Sent only after the receiver's `Hello`. Within the requests that `Hello` serves. No id outstanding twice. The receiver counts a request it serves until it starts writing the `Tx`. One it answers `NotFound` takes no place, since that answer is queued at once. | Close rows 6 to 8 |
 | `Tx` | Data | the requested id, then the body | Answers a request outstanding to that peer, once. Exactly the announced size, at most the requester's limit, hashes to the id, and decodes as one transaction. | Close rows 9 to 12 |
 | `NotFound` | State | the requested id | Answers a request outstanding to that peer | Close row 9 |
 
-A `HaveFees` fee is the transaction's full fee as the sender's pool verified it, before the block's
+A `Have` fee is the transaction's full fee as the sender's pool verified it, before the block's
 aggregate fee split. With the size, it lets a node rank a peer's transactions by advertised fee rate
-before fetching them. The receiver checks only that each fee is a valid amount, and
-uses an entry as it would a `Have` entry: no rule compares the fee with the body yet, so a wrong
-fee costs the sender nothing.
-
-In this section, "a `Have`" means the announcement of the session's version.
+before fetching them. The receiver checks only that each fee is a valid amount: no rule compares the
+fee with the body yet, so a wrong fee costs the sender nothing.
 
 The sender serves an id only once it has queued a `Have` carrying it on the data stream. The body
 then follows that `Have` on the same ordered stream, so the peer always reads the `Have` first. It
@@ -1185,15 +1181,12 @@ charge.
   - `Hello`: capacity = 3, refill = 1 message / 300 seconds
   - on_empty = record and forward (exhaustion is not a violation)
 - **Byte rate**
-  - `Have`: 256,000 payload bytes a second, an opening allowance of 544,000 bytes (8,000
+  - `Have`: 256,000 payload bytes a second, an opening allowance of 608,000 bytes (8,000
     entries) and a sender allowance of 512 KiB, all provisional. The receiver's depth adds the
     stream receive window this node granted on the connection.
-  - `HaveFees`: the same, but with an opening allowance of 608,000 bytes, the same 8,000 entries
-    at 76 bytes each.
   - The sender sends new ids at once and folds new ones into the frame it holds only while it
     waits for the rate, so it batches only under load. It keeps one `Have` unwritten at most,
-    about 70 KB, or 78 KB as a `HaveFees`, which with 64 KiB of write-ahead keeps it within the
-    allowance.
+    about 78 KB, which with 64 KiB of write-ahead keeps it within the allowance.
   - on_empty = close the connection (`ordered_byte_rate_overrun`), row 2
 - **Capacity**
   - requester: ids requested or awaiting a verdict per peer within a window that starts at 5,

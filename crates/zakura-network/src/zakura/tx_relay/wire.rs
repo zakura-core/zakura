@@ -1,17 +1,13 @@
-//! `tx-relay`'s wire: two streams, and six messages, in two versions.
+//! `tx-relay`'s wire: two streams behind one capability bit, and five
+//! messages.
 //!
-//! The data stream carries the announcements and `Tx`, so a peer learns of
-//! new transactions only as fast as it drains bodies. The state stream
-//! carries `Hello`, `GetTxs` and `NotFound`, so this node's wants never wait
-//! behind its uploads. A `GetTxs` is answered on either stream: `Tx` on the
-//! data stream, `NotFound` on the state stream.
-//!
-//! Version 1 announces with `Have`: each id and its serialized size. Version
-//! 2 announces with `HaveFees`: each id, its size and its fee, so a node can
-//! rank transactions by fee rate before it fetches them. A connection uses
-//! version 2 when both peers offer [`ZAKURA_CAP_TX_RELAY_V2`], and version 1
-//! when only [`ZAKURA_CAP_TX_RELAY`] is common. The other messages are the
-//! same in both.
+//! The data stream carries `Have` and `Tx`, so a peer learns of new
+//! transactions only as fast as it drains bodies. A `Have` names each
+//! transaction with its size and fee, so a node can rank a peer's
+//! transactions by fee rate before it fetches them. The state stream carries
+//! `Hello`, `GetTxs` and `NotFound`, so this node's wants never wait behind
+//! its uploads. A `GetTxs` is answered on either stream: `Tx` on the data
+//! stream, `NotFound` on the state stream.
 
 use std::time::Duration;
 
@@ -27,14 +23,11 @@ use crate::zakura::{
     StreamQueueDepths,
 };
 
-/// Capability bit for `tx-relay` stream version 1.
-pub const ZAKURA_CAP_TX_RELAY: u64 = 1 << 11;
+/// Capability bit for `tx-relay` (stream version 2). Bit `1 << 11`
+/// identified version 1, whose `Have` carried no fee. Do not reuse it.
+pub const ZAKURA_CAP_TX_RELAY: u64 = 1 << 14;
 
-/// Capability bit for `tx-relay` stream version 2, whose announcements carry
-/// each transaction's fee.
-pub const ZAKURA_CAP_TX_RELAY_V2: u64 = 1 << 14;
-
-/// The data stream's kind: the announcements and `Tx`.
+/// The data stream's kind: `Have` and `Tx`.
 pub const TX_RELAY_DATA_KIND: u16 = 9;
 
 /// The state stream's kind: `Hello`, `GetTxs` and `NotFound`.
@@ -43,7 +36,7 @@ pub const TX_RELAY_STATE_KIND: u16 = 10;
 /// The protocol's largest transaction, in bytes.
 pub(crate) const MAX_TX_BYTES: u32 = 2_000_000;
 
-/// Most ids one `Have` or `HaveFees` carries.
+/// Most ids one `Have` carries.
 pub const MAX_HAVE_ENTRIES: usize = 1_024;
 
 /// The `Tx` frame that serves `transaction` as `id`, serialized straight
@@ -70,50 +63,10 @@ pub(crate) fn tx_frame(id: UnminedTxId, transaction: &UnminedTx) -> Option<Frame
     })
 }
 
-/// A session's `tx-relay` stream version, which decides how it announces.
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub(crate) enum RelayVersion {
-    /// Version 1: `Have`, each id and its size.
-    V1,
-    /// Version 2: `HaveFees`, each id, its size and its fee.
-    V2,
-}
-
-impl RelayVersion {
-    /// The version a negotiated stream version names, if `tx-relay` has it.
-    pub(crate) fn of(stream_version: u16) -> Option<Self> {
-        match stream_version {
-            1 => Some(Self::V1),
-            2 => Some(Self::V2),
-            _ => None,
-        }
-    }
-
-    /// The session's first stream, which names it in a close.
-    pub(crate) fn primary(self) -> Stream {
-        match self {
-            Self::V1 => TX_RELAY_STREAMS[0],
-            Self::V2 => TX_RELAY_V2_STREAMS[0],
-        }
-    }
-
-    /// The byte rate the session's announcements pay.
-    pub(crate) fn have_rate(self) -> ByteRate {
-        match self {
-            Self::V1 => HAVE_RATE,
-            Self::V2 => HAVE_FEES_RATE,
-        }
-    }
-
-    /// The most payload bytes an announcement of `entries` ids takes: a count
-    /// of at most 3 bytes, then each entry.
-    pub(crate) const fn have_payload_bound(self, entries: usize) -> usize {
-        let entry = match self {
-            Self::V1 => HaveEntry::MAX_LEN,
-            Self::V2 => HaveFeesEntry::MAX_LEN,
-        };
-        3 + entries * entry
-    }
+/// The most payload bytes a `Have` of `entries` ids takes: a count of at
+/// most 3 bytes, then each entry.
+pub(crate) const fn have_payload_bound(entries: usize) -> usize {
+    3 + entries * HaveEntry::MAX_LEN
 }
 
 /// The bytes of an exact id on the wire: the mined id, then the
@@ -131,7 +84,6 @@ mod message_type {
     pub(super) const GET_TXS: u16 = 3;
     pub(super) const TX: u16 = 4;
     pub(super) const NOT_FOUND: u16 = 5;
-    pub(super) const HAVE_FEES: u16 = 6;
 }
 
 /// An exact transaction id: its mined id and its authorizing-data digest, or
@@ -203,7 +155,7 @@ impl Wire for TxBody {
 }
 
 /// A transaction's fee in zatoshis: the full fee its verification found,
-/// before any split of the block's fees. At most `MAX_MONEY`.
+/// before the block's aggregate fee split. At most `MAX_MONEY`.
 #[derive(Debug)]
 pub(crate) enum FeeItem {}
 
@@ -228,14 +180,10 @@ impl Wire for FeeItem {
 
 /// `Hello`: requests the sender serves at once, and its largest transaction.
 type HelloPayload = (LeU16, LeU32);
-/// One announced id and its serialized size.
-type HaveEntry = (TxIdItem, LeU32);
+/// One announced id, its serialized size and its fee.
+type HaveEntry = (TxIdItem, LeU32, FeeItem);
 /// `Have`: 1 to 1,024 announced ids.
 type HavePayload = List<HaveEntry, 1, MAX_HAVE_ENTRIES>;
-/// One announced id, its serialized size and its fee.
-type HaveFeesEntry = (TxIdItem, LeU32, FeeItem);
-/// `HaveFees`: 1 to 1,024 announced ids.
-type HaveFeesPayload = List<HaveFeesEntry, 1, MAX_HAVE_ENTRIES>;
 /// `Tx`: the requested id, then its body.
 type TxPayload = (TxIdItem, TxBody);
 
@@ -254,12 +202,12 @@ const HELLO: MessageRule = MessageRule {
     },
 };
 
-/// `Have`'s byte rate: 256 KB a second, about 3,800 ids, far above Zcash's
+/// `Have`'s byte rate: 256 KB a second, about 3,400 ids, far above Zcash's
 /// transaction rate. A sender opens with 8,000 entries and holds at most
 /// 512 KiB of paid frames unwritten. *Provisional.*
 pub const HAVE_RATE: ByteRate = ByteRate {
     bytes_per_second: 256_000,
-    opening_allowance: 8_000 * 68,
+    opening_allowance: 8_000 * 76,
     sender_allowance: 512 * 1024,
 };
 
@@ -269,23 +217,6 @@ const HAVE: MessageRule = MessageRule {
     message_type: message_type::HAVE,
     payload: PayloadLen::of::<HavePayload>(),
     role: MessageRole::Metered { rate: HAVE_RATE },
-};
-
-/// `HaveFees`'s byte rate: [`HAVE_RATE`]'s, with an opening allowance of the
-/// same 8,000 entries at their larger size.
-const HAVE_FEES_RATE: ByteRate = ByteRate {
-    opening_allowance: 8_000 * 76,
-    ..HAVE_RATE
-};
-
-/// `HaveFees`: charged by payload bytes at [`HAVE_FEES_RATE`].
-const HAVE_FEES: MessageRule = MessageRule {
-    name: "have-fees",
-    message_type: message_type::HAVE_FEES,
-    payload: PayloadLen::of::<HaveFeesPayload>(),
-    role: MessageRole::Metered {
-        rate: HAVE_FEES_RATE,
-    },
 };
 
 /// `GetTxs`: one exact id. A peer may have as many outstanding as this
@@ -328,14 +259,13 @@ const DATA_FRAME_CAP: u32 = MAX_TX_BYTES + 4 * 1024;
 
 /// Bytes one session holds for the transport outside its output gate: a
 /// served `Tx`, built at its full size before it waits for its output
-/// grant, and one unwritten announcement, whose frame is guarded and skips
-/// the gate. A `Tx` is built in a buffer of its exact size. An announcement
-/// is encoded in a buffer that grows by doubling, so it is counted at twice
-/// the larger version's bound. The node envelope counts them for each
-/// connection.
+/// grant, and one unwritten `Have`, whose frame is guarded and skips the
+/// gate. A `Tx` is built in a buffer of its exact size. A `Have` is encoded
+/// in a buffer that grows by doubling, so it is counted at twice its bound.
+/// The node envelope counts them for each connection.
 // Widening `u32` and `usize` to `u64` is lossless on supported targets.
 pub(crate) const SESSION_HELD_OUTPUT_BYTES: u64 =
-    DATA_FRAME_CAP as u64 + 2 * RelayVersion::V2.have_payload_bound(MAX_HAVE_ENTRIES) as u64;
+    DATA_FRAME_CAP as u64 + 2 * have_payload_bound(MAX_HAVE_ENTRIES) as u64;
 
 /// The state stream's frame cap.
 const STATE_FRAME_CAP: u32 = 4 * 1024;
@@ -357,11 +287,11 @@ pub(crate) const TX_RELAY_STATE_BUDGET: ReactorBudget = ReactorBudget {
 }
 .assert_frame_cap(STATE_FRAME_CAP);
 
-/// `tx-relay`'s two version 1 streams, admitted together as one session.
+/// `tx-relay`'s two streams, admitted together as one session.
 pub const TX_RELAY_STREAMS: [Stream; 2] = [
     Stream {
         kind: TX_RELAY_DATA_KIND,
-        version: 1,
+        version: 2,
         frame_cap: DATA_FRAME_CAP,
         capability: ZAKURA_CAP_TX_RELAY,
         messages: Some(&[HAVE, TX]),
@@ -375,7 +305,7 @@ pub const TX_RELAY_STREAMS: [Stream; 2] = [
     },
     Stream {
         kind: TX_RELAY_STATE_KIND,
-        version: 1,
+        version: 2,
         frame_cap: STATE_FRAME_CAP,
         capability: ZAKURA_CAP_TX_RELAY,
         messages: Some(&[HELLO, GET_TXS, NOT_FOUND]),
@@ -389,32 +319,6 @@ pub const TX_RELAY_STREAMS: [Stream; 2] = [
 
 const _: () = Stream::validate_layout(&TX_RELAY_STREAMS);
 
-/// `tx-relay`'s two version 2 streams: version 1's, with `HaveFees` in place
-/// of `Have`.
-pub const TX_RELAY_V2_STREAMS: [Stream; 2] = [
-    Stream {
-        version: 2,
-        capability: ZAKURA_CAP_TX_RELAY_V2,
-        messages: Some(&[HAVE_FEES, TX]),
-        ..TX_RELAY_STREAMS[0]
-    },
-    Stream {
-        version: 2,
-        capability: ZAKURA_CAP_TX_RELAY_V2,
-        ..TX_RELAY_STREAMS[1]
-    },
-];
-
-const _: () = Stream::validate_layout(&TX_RELAY_V2_STREAMS);
-
-/// Every stream `tx-relay` declares: both versions' layouts.
-pub(crate) const TX_RELAY_SERVICE_STREAMS: [Stream; 4] = [
-    TX_RELAY_STREAMS[0],
-    TX_RELAY_STREAMS[1],
-    TX_RELAY_V2_STREAMS[0],
-    TX_RELAY_V2_STREAMS[1],
-];
-
 /// One `tx-relay` message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TxRelayMessage {
@@ -425,10 +329,8 @@ pub enum TxRelayMessage {
         /// The sender's largest transaction, in bytes.
         max_tx_bytes: u32,
     },
-    /// Announced ids with their serialized sizes, in version 1.
-    Have(Vec<(UnminedTxId, u32)>),
-    /// Announced ids with their serialized sizes and fees, in version 2.
-    HaveFees(Vec<(UnminedTxId, u32, Amount<NonNegative>)>),
+    /// Announced ids with their serialized sizes and fees.
+    Have(Vec<(UnminedTxId, u32, Amount<NonNegative>)>),
     /// A request for one exact id.
     GetTxs(UnminedTxId),
     /// The requested id and its body.
@@ -447,7 +349,7 @@ impl TxRelayMessage {
     #[cfg(test)]
     pub(crate) fn stream_kind(&self) -> u16 {
         match self {
-            Self::Have(_) | Self::HaveFees(_) | Self::Tx { .. } => TX_RELAY_DATA_KIND,
+            Self::Have(_) | Self::Tx { .. } => TX_RELAY_DATA_KIND,
             Self::Hello { .. } | Self::GetTxs(_) | Self::NotFound(_) => TX_RELAY_STATE_KIND,
         }
     }
@@ -455,13 +357,12 @@ impl TxRelayMessage {
 
 impl WireMessage for TxRelayMessage {
     type Error = WireError;
-    const RULES: &'static [MessageRule] = &[HELLO, HAVE, GET_TXS, TX, NOT_FOUND, HAVE_FEES];
+    const RULES: &'static [MessageRule] = &[HELLO, HAVE, GET_TXS, TX, NOT_FOUND];
 
     fn message_type(&self) -> u16 {
         match self {
             Self::Hello { .. } => message_type::HELLO,
             Self::Have(_) => message_type::HAVE,
-            Self::HaveFees(_) => message_type::HAVE_FEES,
             Self::GetTxs(_) => message_type::GET_TXS,
             Self::Tx { .. } => message_type::TX,
             Self::NotFound(_) => message_type::NOT_FOUND,
@@ -475,7 +376,6 @@ impl WireMessage for TxRelayMessage {
                 max_tx_bytes,
             } => HelloPayload::encode(&(*serves, *max_tx_bytes), out),
             Self::Have(entries) => HavePayload::encode(entries, out),
-            Self::HaveFees(entries) => HaveFeesPayload::encode(entries, out),
             Self::GetTxs(id) | Self::NotFound(id) => TxIdItem::encode(id, out),
             Self::Tx { id, body } => {
                 TxIdItem::encode(id, out)?;
@@ -497,7 +397,6 @@ impl WireMessage for TxRelayMessage {
                 }
             }
             message_type::HAVE => Self::Have(reader.read::<HavePayload>()?),
-            message_type::HAVE_FEES => Self::HaveFees(reader.read::<HaveFeesPayload>()?),
             message_type::GET_TXS => Self::GetTxs(reader.read::<TxIdItem>()?),
             message_type::TX => {
                 let (id, body) = reader.read::<TxPayload>()?;
@@ -511,7 +410,6 @@ impl WireMessage for TxRelayMessage {
     fn max_heap_bytes(message_type: u16, payload_len: usize) -> usize {
         match message_type {
             message_type::HAVE => HavePayload::max_heap_bytes(payload_len),
-            message_type::HAVE_FEES => HaveFeesPayload::max_heap_bytes(payload_len),
             message_type::TX => TxPayload::max_heap_bytes(payload_len),
             _ => 0,
         }

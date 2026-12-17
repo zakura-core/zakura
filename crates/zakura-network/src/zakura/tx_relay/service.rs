@@ -19,6 +19,7 @@ use std::{fmt, future::Future, net::IpAddr, pin::Pin, sync::Arc, time::Duration}
 use futures::{stream::FuturesUnordered, StreamExt};
 use rand_10::Rng;
 use zakura_chain::{
+    amount::{Amount, NonNegative},
     block,
     transaction::{self, Transaction, UnminedTx, UnminedTxId, VerifiedUnminedTx},
 };
@@ -44,8 +45,8 @@ use super::{
     },
     sessions::{LiveSession, TxRelaySessions},
     wire::{
-        tx_frame, RelayVersion, TxRelayMessage, MAX_HAVE_ENTRIES, MAX_TX_BYTES, TX_RELAY_DATA_KIND,
-        TX_RELAY_SERVICE_STREAMS, TX_RELAY_STATE_KIND,
+        tx_frame, TxRelayMessage, HAVE_RATE, MAX_HAVE_ENTRIES, MAX_TX_BYTES, TX_RELAY_DATA_KIND,
+        TX_RELAY_STATE_KIND, TX_RELAY_STREAMS,
     },
     ZakuraTxRelayConfig,
 };
@@ -55,7 +56,7 @@ use crate::{
         regulation::{ByteBucket, MeteredReady, MeteredSender},
         resume_task_panic,
         transport::OrderedStreamFailure,
-        wire_codec::{decode_frame, encode_frame, WireError},
+        wire_codec::{decode_frame, encode_frame},
         CloseOutcome, CloseRow, Frame, FrameGuard, FramedRecv, FramedSend, NeutralCause, Peer,
         Service, SessionOpening, SessionPolicy, Stream, ZakuraConnId, ZakuraPeerId,
     },
@@ -296,7 +297,7 @@ impl Service for TxRelayService {
     }
 
     fn streams(&self) -> &[Stream] {
-        &TX_RELAY_SERVICE_STREAMS
+        &TX_RELAY_STREAMS
     }
 
     /// A session that ends while its connection stays up opens again, as
@@ -320,15 +321,10 @@ impl Service for TxRelayService {
     }
 
     fn add_peer(&self, mut peer: Peer) {
-        // The transport opens one version's layout whole, so the data
-        // stream's version is the session's.
-        let (Some((_, version, data_recv, data_send)), Some((state_recv, state_send))) = (
-            peer.take_versioned_stream_with_session_id(TX_RELAY_DATA_KIND),
+        let (Some((data_recv, data_send)), Some((state_recv, state_send))) = (
+            peer.take_stream(TX_RELAY_DATA_KIND),
             peer.take_stream(TX_RELAY_STATE_KIND),
         ) else {
-            return;
-        };
-        let Some(version) = RelayVersion::of(version) else {
             return;
         };
         let connection = (peer.id.clone(), peer.conn_id);
@@ -350,7 +346,6 @@ impl Service for TxRelayService {
         let close = Closer {
             conn_cancel,
             close_cause,
-            version,
         };
         let state = spawn_writer(state_send, STATE_QUEUE, session_cancel.clone(), None);
         let (reports, reports_rx) = mpsc::unbounded_channel();
@@ -360,11 +355,7 @@ impl Service for TxRelayService {
             reports,
         };
         let data = spawn_writer(data_send, DATA_QUEUE, session_cancel.clone(), Some(bodies));
-        let have = MeteredSender::new(open_have_bucket(
-            &self.wiring.have_buckets,
-            &connection,
-            version,
-        ));
+        let have = MeteredSender::new(open_have_bucket(&self.wiring.have_buckets, &connection));
         let routine = Routine::open(
             self.wiring.clone(),
             peer_key,
@@ -390,8 +381,6 @@ impl Service for TxRelayService {
 struct Closer {
     conn_cancel: CancellationToken,
     close_cause: crate::zakura::transport::CloseCause,
-    /// The session's stream version, which a fault names.
-    version: RelayVersion,
 }
 
 impl Closer {
@@ -399,16 +388,6 @@ impl Closer {
     fn close(&self, reason: CloseOutcome) {
         self.close_cause.record(reason);
         self.conn_cancel.cancel();
-    }
-
-    /// Closes for the machine's `reason`, as [`close_outcome`] records it.
-    fn close_for(&self, reason: CloseReason) {
-        self.close(close_outcome(self.version, reason));
-    }
-
-    /// Closes for a frame that does not decode.
-    fn undecodable(&self) {
-        self.close(fault(self.version, CloseRow::RELAY_CLOSE_3));
     }
 }
 
@@ -532,10 +511,10 @@ struct SessionIo {
     reports: mpsc::UnboundedReceiver<WriterReport>,
     /// A writer's queue was full at this step: the peer stopped reading.
     stalled: bool,
-    /// Pays the connection's `Have` byte rate and keeps one announcement
-    /// unwritten at most. One unwritten announcement of at most about 78 KB,
-    /// with the transport's 64 KiB of write-ahead, stays within the row's
-    /// 512 KiB sender allowance.
+    /// Pays the connection's `Have` byte rate and keeps one `Have` unwritten
+    /// at most. One unwritten `Have` of at most about 78 KB, with the
+    /// transport's 64 KiB of write-ahead, stays within the row's 512 KiB
+    /// sender allowance.
     have: MeteredSender,
     /// The peer and connection the session runs on.
     connection: (ZakuraPeerId, ZakuraConnId),
@@ -569,39 +548,33 @@ impl SessionIo {
     }
 }
 
-/// One connection's `Have` byte rate, the opening allowance it refills to,
-/// and how many of its sessions are live.
+/// One connection's `Have` byte rate, and how many of its sessions are live.
 struct ConnectionHave {
     bucket: Arc<Mutex<ByteBucket>>,
-    full: u64,
     sessions: usize,
 }
 
 /// Counts a new session on `connection` in its `Have` bucket, making the
-/// bucket at `version`'s rate if the connection has none, and returns the
-/// bucket. A connection negotiates its version once, so every session on it
-/// pays the same rate. A bucket no session uses that has refilled is the
-/// same as a new one, so it goes.
+/// bucket if the connection has none, and returns the bucket. A bucket no
+/// session uses that has refilled is the same as a new one, so it goes.
 fn open_have_bucket(
     buckets: &HaveBuckets,
     connection: &(ZakuraPeerId, ZakuraConnId),
-    version: RelayVersion,
 ) -> Arc<Mutex<ByteBucket>> {
     let opened = Instant::now();
     let mut buckets = buckets.lock().expect("the bucket map is never poisoned");
+    // Widening u32 to u64 is lossless.
+    let full = u64::from(HAVE_RATE.opening_allowance);
     buckets.retain(|_, have| {
         let mut bucket = have.bucket.lock().expect("a bucket is never poisoned");
-        have.sessions > 0 || bucket.ready_at(have.full, opened) != Some(opened)
+        have.sessions > 0 || bucket.ready_at(full, opened) != Some(opened)
     });
-    let have = buckets.entry(connection.clone()).or_insert_with(|| {
-        let rate = version.have_rate();
-        ConnectionHave {
-            bucket: Arc::new(Mutex::new(ByteBucket::sender(rate, opened))),
-            // Widening u32 to u64 is lossless.
-            full: u64::from(rate.opening_allowance),
+    let have = buckets
+        .entry(connection.clone())
+        .or_insert_with(|| ConnectionHave {
+            bucket: Arc::new(Mutex::new(ByteBucket::sender(HAVE_RATE, opened))),
             sessions: 0,
-        }
-    });
+        });
     have.sessions += 1;
     have.bucket.clone()
 }
@@ -892,7 +865,7 @@ impl Routine {
             let result = input(&mut self.machine, &mut node.shared, &view, now);
             let effects = std::mem::take(&mut node.shared.effects);
             #[cfg(zakura_sim)]
-            self.report_step(node, &effects);
+            self.report_step(&node.shared, &effects);
             let closes = closers(node, &effects, Some(session));
             let wakes = route(node, marks, Some(session));
             (result, effects, closes, wakes)
@@ -901,7 +874,7 @@ impl Routine {
             wake.notify_one();
         }
         for (close, reason) in closes {
-            close.close_for(reason);
+            close.close(close_outcome(reason));
         }
         for effect in effects {
             self.effect(effect);
@@ -974,13 +947,13 @@ impl Routine {
     /// Handles one frame from the peer. Returns `false` for a frame that
     /// does not decode, which closes the connection and ends the session.
     async fn frame(&mut self, frame: &Frame) -> bool {
-        match decode(frame) {
+        match decode_frame::<TxRelayMessage>(frame) {
             Ok(message) => {
                 self.message(message).await;
                 true
             }
             Err(_) => {
-                self.io.close.undecodable();
+                self.io.close.close(fault(CloseRow::RELAY_CLOSE_3));
                 false
             }
         }
@@ -993,12 +966,12 @@ impl Routine {
     /// first frame that does not join is handled after them, in order.
     /// Returns `false` as [`Self::frame`] does.
     async fn data_frame(&mut self, frame: &Frame, data: &mut FramedRecv) -> bool {
-        let mut first = decode(frame);
+        let mut first = decode_frame::<TxRelayMessage>(frame);
         let mut next = None;
         if let Ok(TxRelayMessage::Have(entries)) = &mut first {
             // The data stream's inbound queue bounds how many frames wait.
             while let Ok(frame) = data.try_recv() {
-                match decode(&frame) {
+                match decode_frame::<TxRelayMessage>(&frame) {
                     Ok(TxRelayMessage::Have(more))
                         if entries.len() + more.len() <= MAX_HAVE_ENTRIES =>
                     {
@@ -1013,7 +986,7 @@ impl Routine {
         }
         for decoded in std::iter::once(first).chain(next) {
             let Ok(message) = decoded else {
-                self.io.close.undecodable();
+                self.io.close.close(fault(CloseRow::RELAY_CLOSE_3));
                 return false;
             };
             self.message(message).await;
@@ -1039,10 +1012,14 @@ impl Routine {
                 self.step(|machine, shared, pool, now| machine.hello(shared, pool, hello, now));
             }
             TxRelayMessage::Have(entries) => {
+                // The decode checked each fee's range, and nothing on this
+                // node reads a fee yet.
+                let entries: Vec<_> = entries
+                    .into_iter()
+                    .map(|(id, size, _fee)| (id, size))
+                    .collect();
                 self.step(|machine, shared, pool, now| machine.have(shared, pool, &entries, now));
             }
-            // `decode` hands a `HaveFees` on as a `Have`.
-            TxRelayMessage::HaveFees(_) => {}
             TxRelayMessage::GetTxs(id) => {
                 // The writer reports an answer it started before handing it
                 // to the transport, so each answer the peer has seen is read
@@ -1241,9 +1218,9 @@ impl Routine {
         };
         let message = match message {
             TxRelayMessage::Hello { .. } => Received::Hello,
-            TxRelayMessage::Have(entries) => Received::Have(entries.clone()),
-            // `decode` hands a `HaveFees` on as a `Have`.
-            TxRelayMessage::HaveFees(_) => return,
+            TxRelayMessage::Have(entries) => {
+                Received::Have(entries.iter().map(|(id, size, _)| (*id, *size)).collect())
+            }
             TxRelayMessage::GetTxs(id) => Received::GetTxs(*id),
             TxRelayMessage::Tx { id, body } => Received::Tx {
                 id: *id,
@@ -1260,8 +1237,7 @@ impl Routine {
     /// Reports the step that produced `effects`, under the node's lock, so
     /// every session's steps reach the observer in order.
     #[cfg(zakura_sim)]
-    fn report_step(&self, node: &Node, effects: &[RelayEffect]) {
-        let shared = &node.shared;
+    fn report_step(&self, shared: &Shared, effects: &[RelayEffect]) {
         let Some(observer) = &self.wiring.observer else {
             return;
         };
@@ -1289,12 +1265,7 @@ impl Routine {
                     reason,
                 } => Some(SimEffect::Close {
                     session: closed.0,
-                    outcome: close_outcome(
-                        node.sessions
-                            .get(closed)
-                            .map_or(self.io.close.version, |handle| handle.close.version),
-                        *reason,
-                    ),
+                    outcome: close_outcome(*reason),
                 }),
                 _ => None,
             })
@@ -1343,7 +1314,7 @@ impl Routine {
             }
             RelayEffect::Close { session, reason } => {
                 if session == self.machine.session() {
-                    self.io.close.close_for(reason);
+                    self.io.close.close(close_outcome(reason));
                 }
             }
             // Ending the session leaves the connection, and its other
@@ -1458,12 +1429,10 @@ impl Routine {
             // machine take ids the rate then refuses to pay for.
             let now = Instant::now();
             let (have, base) = (&self.io.have, self.wiring.base);
-            let version = self.io.close.version;
             let at = now.saturating_duration_since(base);
             let room = HaveRoom {
                 free: self.io.data.capacity(),
-                // Widening usize to u64 is lossless on supported targets.
-                paid: |entries| match have.ready(version.have_payload_bound(entries) as u64, now) {
+                paid: |bytes| match have.ready(bytes, now) {
                     MeteredReady::Now => Paid::Now,
                     MeteredReady::At(paid) => Paid::At(paid.saturating_duration_since(base)),
                     MeteredReady::Unwritten => Paid::Unwritten,
@@ -1473,9 +1442,7 @@ impl Routine {
             if entries.is_empty() {
                 return;
             }
-            #[cfg(zakura_sim)]
-            let sent = entries.clone();
-            let message = announcement(version, &self.view.0, entries);
+            let message = TxRelayMessage::Have(with_fees(&self.view.0, entries));
             let Ok(frame) = encode_frame(&message) else {
                 return;
             };
@@ -1496,10 +1463,12 @@ impl Routine {
             {
                 count(&message, "sent");
                 #[cfg(zakura_sim)]
-                if let Some(observer) = &self.wiring.observer {
+                if let (Some(observer), TxRelayMessage::Have(entries)) =
+                    (&self.wiring.observer, &message)
+                {
                     observer(TxRelayEvent::HaveSent {
                         session: self.machine.session().0,
-                        entries: sent,
+                        entries: entries.iter().map(|(id, size, _)| (*id, *size)).collect(),
                     });
                 }
             }
@@ -1668,7 +1637,7 @@ fn ended_result(
         wake.notify_one();
     }
     for (close, reason) in closes {
-        close.close_for(reason);
+        close.close(close_outcome(reason));
     }
 }
 
@@ -1677,9 +1646,8 @@ fn ended_result(
 fn count(message: &TxRelayMessage, direction: &'static str) {
     let (name, amount) = match message {
         TxRelayMessage::Hello { .. } => return,
-        // An announcement holds at most 1,024 ids.
+        // A `Have` holds at most 1,024 ids.
         TxRelayMessage::Have(entries) => ("zakura.p2p.tx_relay.have_ids", entries.len() as u64),
-        TxRelayMessage::HaveFees(entries) => ("zakura.p2p.tx_relay.have_ids", entries.len() as u64),
         TxRelayMessage::GetTxs(_) => ("zakura.p2p.tx_relay.get_txs", 1),
         TxRelayMessage::Tx { .. } => ("zakura.p2p.tx_relay.tx", 1),
         TxRelayMessage::NotFound(_) => ("zakura.p2p.tx_relay.not_found", 1),
@@ -1715,10 +1683,10 @@ fn verdict_of(verdict: PortVerdict) -> Verdict {
     }
 }
 
-/// A fault of `row` on a `tx-relay` session of `version`, which its first
-/// stream names.
-fn fault(version: RelayVersion, row: CloseRow) -> CloseOutcome {
-    let primary = version.primary();
+/// A fault of `row` on the `tx-relay` session, which its first stream
+/// names.
+fn fault(row: CloseRow) -> CloseOutcome {
+    let [primary, _] = TX_RELAY_STREAMS;
     CloseOutcome::fault(primary.kind, primary.version, row)
 }
 
@@ -1729,17 +1697,17 @@ fn fault(version: RelayVersion, row: CloseRow) -> CloseOutcome {
 /// depends on when this node's writer freed the earlier request's place,
 /// which no peer sees, so those closes stay neutral. So do the pool's
 /// verdicts on a body, which a conformant peer can relay.
-fn close_outcome(version: RelayVersion, reason: CloseReason) -> CloseOutcome {
+fn close_outcome(reason: CloseReason) -> CloseOutcome {
     use NeutralCause::{LocalCancellation, ResourceRefusal, StallPolicy};
     match reason {
         CloseReason::Violation(violation) => match violation {
-            Violation::HelloTwice => fault(version, CloseRow::RELAY_CLOSE_4),
-            Violation::BadHello => fault(version, CloseRow::RELAY_CLOSE_5),
-            Violation::NoHelloFirst => fault(version, CloseRow::RELAY_CLOSE_6),
-            Violation::Unrequested => fault(version, CloseRow::RELAY_CLOSE_9),
-            Violation::WrongSize => fault(version, CloseRow::RELAY_CLOSE_10),
-            Violation::WrongId => fault(version, CloseRow::RELAY_CLOSE_11),
-            Violation::Undecodable => fault(version, CloseRow::RELAY_CLOSE_12),
+            Violation::HelloTwice => fault(CloseRow::RELAY_CLOSE_4),
+            Violation::BadHello => fault(CloseRow::RELAY_CLOSE_5),
+            Violation::NoHelloFirst => fault(CloseRow::RELAY_CLOSE_6),
+            Violation::Unrequested => fault(CloseRow::RELAY_CLOSE_9),
+            Violation::WrongSize => fault(CloseRow::RELAY_CLOSE_10),
+            Violation::WrongId => fault(CloseRow::RELAY_CLOSE_11),
+            Violation::Undecodable => fault(CloseRow::RELAY_CLOSE_12),
             Violation::RequestedTwice => {
                 CloseOutcome::neutral(ResourceRefusal, "tx-relay: id requested twice")
             }
@@ -1763,42 +1731,21 @@ fn close_outcome(version: RelayVersion, reason: CloseReason) -> CloseOutcome {
     }
 }
 
-/// Decodes a frame from the peer. A `HaveFees` comes out as the `Have` of
-/// its ids and sizes: its fees passed the decode's range check, and nothing
-/// on this node reads them yet.
-fn decode(frame: &Frame) -> Result<TxRelayMessage, WireError> {
-    decode_frame::<TxRelayMessage>(frame).map(|message| match message {
-        TxRelayMessage::HaveFees(entries) => TxRelayMessage::Have(
-            entries
-                .into_iter()
-                .map(|(id, size, _fee)| (id, size))
-                .collect(),
-        ),
-        other => other,
-    })
-}
-
-/// The announcement of `entries`, as `version` sends it. A version 2 entry
-/// carries the fee of the transaction `snapshot` holds, the snapshot that
-/// [`PeerMachine::next_have`] took the entries and their sizes from.
-fn announcement(
-    version: RelayVersion,
+/// `entries` with the fee of each transaction `snapshot` holds, the
+/// snapshot that [`PeerMachine::next_have`] took the entries and their
+/// sizes from.
+fn with_fees(
     snapshot: &PoolSnapshot,
     entries: Vec<(UnminedTxId, u32)>,
-) -> TxRelayMessage {
-    match version {
-        RelayVersion::V1 => TxRelayMessage::Have(entries),
-        RelayVersion::V2 => TxRelayMessage::HaveFees(
-            entries
-                .into_iter()
-                .map(|(id, size)| {
-                    let tx = exact(snapshot, id)
-                        .expect("the machine announces only ids the snapshot holds exactly");
-                    (id, size, tx.miner_fee)
-                })
-                .collect(),
-        ),
-    }
+) -> Vec<(UnminedTxId, u32, Amount<NonNegative>)> {
+    entries
+        .into_iter()
+        .map(|(id, size)| {
+            let tx = exact(snapshot, id)
+                .expect("the machine announces only ids the snapshot holds exactly");
+            (id, size, tx.miner_fee)
+        })
+        .collect()
 }
 
 /// The snapshot's transaction with exactly `id`.

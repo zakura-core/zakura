@@ -1,5 +1,4 @@
-//! The stream conformance suite over `tx-relay`'s two streams, in each
-//! version.
+//! The stream conformance suite over `tx-relay`'s two streams.
 //!
 //! Exchange `e` asks for the id whose mined hash starts with `e`, little
 //! endian. Its `Tx` answer carries that id and a one-byte body, and its
@@ -10,7 +9,7 @@ use zakura_chain::{
     transaction::{self, UnminedTxId},
 };
 
-use super::wire::{TxRelayMessage, MAX_TX_BYTES, TX_RELAY_STREAMS, TX_RELAY_V2_STREAMS};
+use super::wire::{TxRelayMessage, MAX_TX_BYTES, TX_RELAY_STREAMS};
 use crate::zakura::{
     testkit::stream_conformance::{
         stream_conformance_suite, StreamConformance, SubscriptionUpdate,
@@ -43,15 +42,14 @@ impl StreamConformance for TxRelayConformance {
                 serves: 16,
                 max_tx_bytes: MAX_TX_BYTES,
             },
-            2 => TxRelayMessage::Have(vec![(id(exchange), 1)]),
+            2 => TxRelayMessage::Have(vec![(id(exchange), 1, Amount::zero())]),
             3 => TxRelayMessage::GetTxs(id(exchange)),
             4 => TxRelayMessage::Tx {
                 id: id(exchange),
                 body: vec![1],
             },
             5 => TxRelayMessage::NotFound(id(exchange)),
-            6 => TxRelayMessage::HaveFees(vec![(id(exchange), 1, Amount::zero())]),
-            _ => unreachable!("tx-relay declares six message kinds"),
+            _ => unreachable!("tx-relay declares five message kinds"),
         }
     }
 
@@ -60,10 +58,7 @@ impl StreamConformance for TxRelayConformance {
             TxRelayMessage::GetTxs(id)
             | TxRelayMessage::NotFound(id)
             | TxRelayMessage::Tx { id, .. } => exchange_of(id),
-            TxRelayMessage::Have(entries) => entries.first().map_or(0, |(id, _)| exchange_of(id)),
-            TxRelayMessage::HaveFees(entries) => {
-                entries.first().map_or(0, |(id, _, _)| exchange_of(id))
-            }
+            TxRelayMessage::Have(entries) => entries.first().map_or(0, |(id, ..)| exchange_of(id)),
             TxRelayMessage::Hello { .. } => 0,
         }
     }
@@ -86,4 +81,3 @@ impl StreamConformance for TxRelayConformance {
 }
 
 stream_conformance_suite!(tx_relay_streams, TX_RELAY_STREAMS, TxRelayConformance);
-stream_conformance_suite!(tx_relay_v2_streams, TX_RELAY_V2_STREAMS, TxRelayConformance);

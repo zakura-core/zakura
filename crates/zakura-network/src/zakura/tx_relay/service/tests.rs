@@ -46,15 +46,14 @@ fn publish(inbox: &PoolInbox, changes: Vec<Change>, transactions: Vec<VerifiedUn
     });
 }
 
-/// A closer of a `version` session whose cause the test reads.
-fn closer(version: RelayVersion) -> (Closer, CloseCause, CancellationToken) {
+/// A closer whose cause the test reads.
+fn closer() -> (Closer, CloseCause, CancellationToken) {
     let cause = CloseCause::new();
     let cancel = CancellationToken::new();
     (
         Closer {
             conn_cancel: cancel.clone(),
             close_cause: cause.clone(),
-            version,
         },
         cause,
         cancel,
@@ -107,7 +106,8 @@ async fn a_body_evicted_while_its_job_waits_is_answered_not_found() {
     // next holds the writer, so the job waits behind them.
     let filler = || {
         Outgoing::Frame(
-            encode_frame(&TxRelayMessage::Have(vec![(id, 1)])).expect("a valid frame"),
+            encode_frame(&TxRelayMessage::Have(vec![(id, 1, Amount::zero())]))
+                .expect("a valid frame"),
             None,
         )
     };
@@ -198,23 +198,14 @@ struct Session {
 }
 
 impl Session {
-    /// Opens a version 1 session. See [`Self::open_at`].
+    /// Opens a session of peer 1 on [`connection`] from [`peer_ip`], as
+    /// `add_peer` does, and lets it read the pool.
     fn open(wiring: &Wiring) -> Self {
-        Self::open_at(wiring, RelayVersion::V1)
-    }
-
-    /// Opens a `version` session of peer 1 on [`connection`] from
-    /// [`peer_ip`], as `add_peer` does, and lets it read the pool.
-    fn open_at(wiring: &Wiring, version: RelayVersion) -> Self {
         let (data, data_recv) = mpsc::channel(DATA_QUEUE);
         let (state, state_recv) = mpsc::channel(STATE_QUEUE);
         let (reports, reports_rx) = mpsc::unbounded_channel();
-        let (close, cause, cancel) = closer(version);
-        let have = MeteredSender::new(open_have_bucket(
-            &wiring.have_buckets,
-            &connection(),
-            version,
-        ));
+        let (close, cause, cancel) = closer();
+        let have = MeteredSender::new(open_have_bucket(&wiring.have_buckets, &connection()));
         let io = SessionIo::new(data, state, close, reports_rx, have, connection());
         let mut routine = Routine::open(
             wiring.clone(),
@@ -380,7 +371,7 @@ fn a_body_keeps_the_exemption_its_supplier_had_when_it_arrived() {
                 })
                 .await;
             session
-                .deliver(TxRelayMessage::Have(vec![(id, size)]))
+                .deliver(TxRelayMessage::Have(vec![(id, size, Amount::zero())]))
                 .await;
 
             // The core grants the fetch.
@@ -480,25 +471,17 @@ fn a_connection_stays_owned_through_the_reopen_gap() {
     assert!(!ownership.claims(ended + REOPEN_GAP));
 }
 
-/// Announcement frames queued on the data stream reach the machine as one
-/// `Have`, in either version, so a peer that sends one-entry frames costs
-/// one lock step per queued run. The frame after them is still handled,
-/// after them: here a body nobody asked for, which closes the peer only once
-/// all three ids are taken, with a fault on the session's version.
+/// `Have` frames queued on the data stream reach the machine as one `Have`,
+/// so a peer that sends one-entry frames costs one lock step per queued
+/// run. The frame after them is still handled, after them: here a body
+/// nobody asked for, which closes the peer only once all three ids are
+/// taken.
 #[tokio::test]
 async fn queued_have_frames_reach_the_machine_as_one() {
-    for version in [RelayVersion::V1, RelayVersion::V2] {
-        queued_announcements_reach_the_machine_as_one(version).await;
-    }
-}
-
-/// Runs [`queued_have_frames_reach_the_machine_as_one`] on a `version`
-/// session.
-async fn queued_announcements_reach_the_machine_as_one(version: RelayVersion) {
     let (handle, inbox) = pool_port();
     publish(&inbox, Vec::new(), Vec::new());
     let (wiring, _handed) = wiring(handle);
-    let mut session = Session::open_at(&wiring, version);
+    let mut session = Session::open(&wiring);
     session
         .deliver(TxRelayMessage::Hello {
             serves: 16,
@@ -509,14 +492,12 @@ async fn queued_announcements_reach_the_machine_as_one(version: RelayVersion) {
     let announced = transactions(4);
     let frame = |message: &TxRelayMessage| encode_frame(message).expect("a valid frame");
     let have = |tx: &VerifiedUnminedTx| {
-        let (id, size) = (
+        let size = u32::try_from(tx.transaction.size()).expect("a test body is small");
+        frame(&TxRelayMessage::Have(vec![(
             tx.transaction.id(),
-            u32::try_from(tx.transaction.size()).expect("a test body is small"),
-        );
-        frame(&match version {
-            RelayVersion::V1 => TxRelayMessage::Have(vec![(id, size)]),
-            RelayVersion::V2 => TxRelayMessage::HaveFees(vec![(id, size, tx.miner_fee)]),
-        })
+            size,
+            tx.miner_fee,
+        )]))
     };
     let (send, mut data) = framed_channel(8);
     for tx in &announced[1..3] {
@@ -542,15 +523,15 @@ async fn queued_announcements_reach_the_machine_as_one(version: RelayVersion) {
     );
     assert_eq!(
         session.cause.get(),
-        Some(fault(version, CloseRow::RELAY_CLOSE_9)),
+        Some(fault(CloseRow::RELAY_CLOSE_9)),
         "the unrequested body closes the peer"
     );
 }
 
-/// A version 2 session announces each transaction with the size and the fee
-/// of the transaction its pool holds.
+/// A session announces each transaction with the size and the fee of the
+/// transaction its pool holds.
 #[tokio::test]
-async fn a_v2_session_announces_each_fee() {
+async fn a_session_announces_each_fee() {
     // The vectors all pay one fee, so give each its own.
     let pool: Vec<VerifiedUnminedTx> = transactions(3)
         .into_iter()
@@ -560,7 +541,7 @@ async fn a_v2_session_announces_each_fee() {
             tx
         })
         .collect();
-    let expected: Vec<_> = pool
+    let mut expected: Vec<_> = pool
         .iter()
         .map(|tx| {
             let size = u32::try_from(tx.transaction.size()).expect("a test body is small");
@@ -574,7 +555,7 @@ async fn a_v2_session_announces_each_fee() {
         pool,
     );
     let (wiring, _handed) = wiring(handle);
-    let mut session = Session::open_at(&wiring, RelayVersion::V2);
+    let mut session = Session::open(&wiring);
     session
         .deliver(TxRelayMessage::Hello {
             serves: 16,
@@ -583,11 +564,10 @@ async fn a_v2_session_announces_each_fee() {
         .await;
 
     let sent = message(session.data.try_recv().expect("the session announces"));
-    let TxRelayMessage::HaveFees(mut entries) = sent else {
-        panic!("expected a HaveFees, got {sent:?}");
+    let TxRelayMessage::Have(mut entries) = sent else {
+        panic!("expected a Have, got {sent:?}");
     };
     entries.sort_by_key(|(id, ..)| id.mined_id());
-    let mut expected = expected;
     expected.sort_by_key(|(id, ..)| id.mined_id());
     assert_eq!(entries, expected);
 }

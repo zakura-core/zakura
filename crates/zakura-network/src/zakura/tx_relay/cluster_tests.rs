@@ -15,7 +15,7 @@ use std::{
 
 use tokio::{sync::mpsc, task::JoinHandle, time::Instant};
 use zakura_chain::{
-    amount::Amount,
+    amount::{Amount, NonNegative},
     block::Height,
     parameters::Network,
     serialization::ZcashSerialize,
@@ -33,18 +33,16 @@ use super::{
     test_node::{Held, RelayNode, TestPool},
     tx_relay_service,
     wire::{
-        TxRelayMessage, MAX_TX_BYTES, TX_RELAY_DATA_KIND, TX_RELAY_STREAMS, TX_RELAY_V2_STREAMS,
-        ZAKURA_CAP_TX_RELAY, ZAKURA_CAP_TX_RELAY_V2,
+        TxRelayMessage, MAX_TX_BYTES, TX_RELAY_DATA_KIND, TX_RELAY_STREAMS, ZAKURA_CAP_TX_RELAY,
     },
 };
 use crate::{
     zakura::{
         testkit::{await_until, stream_conformance::RawLayoutPeer, HostilePeer, TEST_NET_TIMEOUT},
         wire_codec::{decode_frame, encode_frame},
-        CloseOutcome, CloseRow, SessionStep, Stream, TransportEvent, TransportObserver,
-        ZakuraConnId, ZakuraLocalLimits, ZakuraPeerId, ZAKURA_CAP_DISCOVERY,
-        ZAKURA_DISCOVERY_STREAM_VERSION, ZAKURA_SAME_IP_DUPLICATE_EVICT_MIN_AGE,
-        ZAKURA_STREAM_DISCOVERY,
+        CloseOutcome, CloseRow, SessionStep, TransportEvent, TransportObserver, ZakuraConnId,
+        ZakuraLocalLimits, ZakuraPeerId, ZAKURA_CAP_DISCOVERY, ZAKURA_DISCOVERY_STREAM_VERSION,
+        ZAKURA_SAME_IP_DUPLICATE_EVICT_MIN_AGE, ZAKURA_STREAM_DISCOVERY,
     },
     BoxError, Config,
 };
@@ -116,8 +114,8 @@ fn size(tx: &VerifiedUnminedTx) -> u32 {
 }
 
 /// The `Have` entry for `tx`.
-fn entry(tx: &VerifiedUnminedTx) -> (UnminedTxId, u32) {
-    (id(tx), size(tx))
+fn entry(tx: &VerifiedUnminedTx) -> (UnminedTxId, u32, Amount<NonNegative>) {
+    (id(tx), size(tx), tx.miner_fee)
 }
 
 /// The `Tx` answer carrying `tx`.
@@ -300,8 +298,6 @@ enum Got {
 struct RawRelay {
     raw: RawLayoutPeer,
     max_frame: u32,
-    /// The layout it opens: version 2's if it offers that version.
-    streams: [Stream; 2],
     data: Option<SendStream>,
     state: Option<SendStream>,
     /// A stream's receive side, until [`Self::read_data`] or
@@ -337,15 +333,9 @@ impl RawRelay {
         let raw =
             RawLayoutPeer::connect(victim.node.node_addr().await, &limits, seed, capabilities)
                 .await?;
-        let streams = if capabilities & ZAKURA_CAP_TX_RELAY_V2 != 0 {
-            TX_RELAY_V2_STREAMS
-        } else {
-            TX_RELAY_STREAMS
-        };
         Ok(Self {
             raw,
             max_frame: limits.max_frame_bytes,
-            streams,
             data: None,
             state: None,
             data_recv: None,
@@ -389,7 +379,7 @@ impl RawRelay {
         self.state_rx = None;
         let wire_id = rand_10::random::<u64>().max(1);
         let mut opened = Vec::new();
-        for member in self.streams.iter().take(members) {
+        for member in TX_RELAY_STREAMS.iter().take(members) {
             let (mut send, recv) = self.raw.open_stream(member.kind, member.version).await?;
             send.write_all(&wire_id.to_le_bytes()).await?;
             opened.push((send, recv));
@@ -408,7 +398,7 @@ impl RawRelay {
 
     /// Opens a session's two streams and reads neither.
     async fn open(&mut self) -> Result<(), BoxError> {
-        self.offer(self.streams.len()).await
+        self.offer(TX_RELAY_STREAMS.len()).await
     }
 
     /// Starts reading the data stream.
@@ -555,7 +545,7 @@ impl RawRelay {
     async fn announced(&mut self, id: UnminedTxId) -> Result<(), BoxError> {
         loop {
             if let TxRelayMessage::Have(entries) = self.next_data().await? {
-                if entries.iter().any(|(announced, _)| *announced == id) {
+                if entries.iter().any(|(announced, ..)| *announced == id) {
                     return Ok(());
                 }
             }
@@ -689,39 +679,20 @@ async fn a_transaction_moves_between_two_relay_nodes() -> Result<(), BoxError> {
     Ok(())
 }
 
-/// A node offering both versions announces to a peer that offers only
-/// version 1 with `Have`, and to a peer that offers version 2 with
-/// `HaveFees`, which carries the fee of the transaction its pool holds.
+/// The cutover from version 1: a peer offering only bit 11, as a version 1
+/// node does, negotiates no `tx-relay` with a version 2 node, so no session
+/// opens even when it opens the streams.
 #[tokio::test]
-async fn each_peer_gets_the_announcement_of_the_version_it_shares() -> Result<(), BoxError> {
+async fn a_version_1_peer_opens_no_session() -> Result<(), BoxError> {
     let _guard = zakura_test::init();
-    let tx = transaction();
-    let victim = RelayNode::spawn(
-        150,
-        Some(TestPool::new(Held {
-            transactions: vec![tx.clone()],
-            ..Held::default()
-        })),
-    )
-    .await?;
-
-    let mut old = RawRelay::connect(&victim, 1_150).await?;
-    old.start().await?;
-    assert_eq!(
-        old.next_data().await?,
-        TxRelayMessage::Have(vec![entry(&tx)])
-    );
-
-    let both = ZAKURA_CAP_TX_RELAY | ZAKURA_CAP_TX_RELAY_V2;
-    let mut new = RawRelay::connect_with(&victim, 1_151, both, None).await?;
-    new.start().await?;
-    assert_eq!(
-        new.next_data().await?,
-        TxRelayMessage::HaveFees(vec![(id(&tx), size(&tx), tx.miner_fee)])
-    );
-
-    old.shutdown().await;
-    new.shutdown().await;
+    let victim = RelayNode::spawn(147, Some(TestPool::new(Held::default()))).await?;
+    let sessions = victim.sessions.clone().expect("the node runs tx-relay");
+    let mut peer = RawRelay::connect_with(&victim, 1_147, 1 << 11, None).await?;
+    // The node may refuse the streams it never negotiated.
+    let _ = peer.open().await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(!sessions.is_live(&peer.id()));
+    peer.shutdown().await;
     victim.node.shutdown().await;
     Ok(())
 }
@@ -1214,8 +1185,8 @@ async fn a_slow_honest_peer_has_every_body_accepted() -> Result<(), BoxError> {
         .await?;
     peer.asked_all(&bodies.iter().map(id).collect::<Vec<_>>())
         .await?;
-    // Seven frames of about 70 KB, under the 512 KiB sender allowance.
-    let mut paced = have_backlog(&held, 7);
+    // Six frames of about 78 KB, under the 512 KiB sender allowance.
+    let mut paced = have_backlog(&held, 6);
     paced.extend(bodies.iter().rev().map(answer));
     peer.send_paced(&paced, SLOW_RATE).await?;
 
@@ -1259,7 +1230,7 @@ async fn a_sole_announcer_behind_a_deep_backlog_is_asked_again_without_charge(
     let body = large(9, 10_000);
     peer.send(&TxRelayMessage::Have(vec![entry(&body)])).await?;
     peer.asked(id(&body)).await?;
-    // About 770 KB at 50 KB/s, so the body arrives about 15.5 seconds after
+    // About 866 KB at 50 KB/s, so the body arrives about 17.3 seconds after
     // the ask: past its 13.3 second deadline, before the second one.
     let mut paced = have_backlog(&held, 11);
     paced.push(answer(&body));
@@ -1741,7 +1712,11 @@ async fn a_wire_violation_closes_the_connection() -> Result<(), BoxError> {
     let mut resized = RawRelay::connect(&victim, 1_129).await?;
     resized.start().await?;
     resized
-        .send(&TxRelayMessage::Have(vec![(id(&tx), size(&tx) + 1)]))
+        .send(&TxRelayMessage::Have(vec![(
+            id(&tx),
+            size(&tx) + 1,
+            tx.miner_fee,
+        )]))
         .await?;
     resized.asked(id(&tx)).await?;
     resized.send(&answer(&tx)).await?;
@@ -1769,7 +1744,7 @@ async fn an_undecodable_body_closes_the_connection() -> Result<(), BoxError> {
     let garbage = unknown(1);
     let mut peer = RawRelay::connect(&victim, 1_145).await?;
     peer.start().await?;
-    peer.send(&TxRelayMessage::Have(vec![(garbage, 200)]))
+    peer.send(&TxRelayMessage::Have(vec![(garbage, 200, Amount::zero())]))
         .await?;
     peer.asked(garbage).await?;
     peer.send(&TxRelayMessage::Tx {
@@ -1790,7 +1765,11 @@ async fn an_undecodable_body_closes_the_connection() -> Result<(), BoxError> {
     let mut trailing = RawRelay::connect(&victim, 1_146).await?;
     trailing.start().await?;
     trailing
-        .send(&TxRelayMessage::Have(vec![(id(&tx), size(&tx) + 1)]))
+        .send(&TxRelayMessage::Have(vec![(
+            id(&tx),
+            size(&tx) + 1,
+            tx.miner_fee,
+        )]))
         .await?;
     trailing.asked(id(&tx)).await?;
     trailing

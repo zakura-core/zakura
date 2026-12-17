@@ -34,7 +34,10 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use zakura_chain::transaction::{Hash, UnminedTxId};
+use zakura_chain::{
+    amount::{Amount, NonNegative},
+    transaction::{Hash, UnminedTxId},
+};
 use zakura_network::zakura::{
     tx_relay_sim::{
         TxRelayMessage, HAVE_RATE, KNOWN_CAP, MAX_HAVE_ENTRIES, MAX_SERVES, MAX_TX_BYTES,
@@ -409,6 +412,12 @@ pub fn fake_id(peer: usize, n: u32) -> UnminedTxId {
 
 /// The size a fresh id is announced with.
 const FAKE_SIZE: u32 = 250;
+
+/// The `Have` entry this peer sends for `id` of `size` bytes. It names no
+/// fee, since the node reads none.
+fn have_entry(id: UnminedTxId, size: u32) -> (UnminedTxId, u32, Amount<NonNegative>) {
+    (id, size, Amount::zero())
+}
 
 /// The gap between two steps.
 const STEP_GAP: Duration = Duration::from_millis(250);
@@ -988,16 +997,13 @@ impl RelayPeer {
                 connection.asked.push_back(id);
             }
             TxRelayMessage::Have(entries) => {
-                for (id, _) in entries {
+                for (id, ..) in entries {
                     if session.told.insert(TxKey(id)) {
                         session.announced.push_back(id);
                     }
                 }
             }
-            // This peer offers only version 1, whose streams never carry
-            // `HaveFees`.
-            TxRelayMessage::HaveFees(_)
-            | TxRelayMessage::Hello { .. }
+            TxRelayMessage::Hello { .. }
             | TxRelayMessage::Tx { .. }
             | TxRelayMessage::NotFound(_) => {}
         }
@@ -1112,7 +1118,12 @@ impl RelayPeer {
         let take = connection.to_announce.len().min(MAX_HAVE_ENTRIES);
         let entries: Vec<(UnminedTxId, u32)> = connection.to_announce.drain(..take).collect();
         connection.announced.extend(entries.iter().copied());
-        let have = TxRelayMessage::Have(entries);
+        let have = TxRelayMessage::Have(
+            entries
+                .iter()
+                .map(|&(id, size)| have_entry(id, size))
+                .collect(),
+        );
         self.write_all(connection, &mut session.data, vec![Out::conformant(&have)])
             .await
     }
@@ -1252,7 +1263,9 @@ impl RelayPeer {
             RelayStep::MalformedHave => {
                 let ids = [self.fresh(connection), self.fresh(connection)];
                 let mut out = Out::breaking(
-                    &TxRelayMessage::Have(ids.iter().map(|id| (*id, FAKE_SIZE)).collect()),
+                    &TxRelayMessage::Have(
+                        ids.iter().map(|id| have_entry(*id, FAKE_SIZE)).collect(),
+                    ),
                     Label::BadContent,
                     CloseRow::RELAY_CLOSE_3,
                 );
@@ -1275,7 +1288,7 @@ impl RelayPeer {
                     },
                     RelayRow::GetTxs => TxRelayMessage::GetTxs(id),
                     RelayRow::NotFound => TxRelayMessage::NotFound(id),
-                    RelayRow::Have => TxRelayMessage::Have(vec![(id, FAKE_SIZE)]),
+                    RelayRow::Have => TxRelayMessage::Have(vec![have_entry(id, FAKE_SIZE)]),
                     RelayRow::Tx => TxRelayMessage::Tx {
                         id: self.bodies[0].0,
                         body: self.bodies[0].1.clone(),
@@ -1385,7 +1398,7 @@ fn stream_of(row: RelayRow) -> u16 {
 
 /// The payload bytes of a `Have` of `entries` entries.
 fn have_bytes(entries: usize) -> u64 {
-    let entry = (UnminedTxId::from_legacy_id(Hash([0; 32])), FAKE_SIZE);
+    let entry = have_entry(UnminedTxId::from_legacy_id(Hash([0; 32])), FAKE_SIZE);
     let frame = encode_frame(&TxRelayMessage::Have(vec![entry; entries]))
         .expect("a Have within its row encodes");
     frame.payload.len() as u64

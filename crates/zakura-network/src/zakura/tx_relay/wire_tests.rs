@@ -6,16 +6,13 @@ use zakura_chain::{
     transaction::{AuthDigest, Hash, UnminedTxId, WtxId},
 };
 
-use super::wire::{
-    TxRelayMessage, MAX_HAVE_ENTRIES, MAX_TX_BYTES, TX_RELAY_SERVICE_STREAMS, TX_RELAY_STREAMS,
-    TX_RELAY_V2_STREAMS,
-};
+use super::wire::{TxRelayMessage, MAX_HAVE_ENTRIES, MAX_TX_BYTES, TX_RELAY_STREAMS};
 use crate::zakura::{
     wire_codec::{
-        message_suite::{message_suite, MessageSample, Violation},
+        message_suite::{check_layout_carries_family, message_suite, MessageSample, Violation},
         WireError, WireMessage,
     },
-    Frame, MessageRule, Stream,
+    Frame,
 };
 
 /// A transaction before v5, named by its mined id alone.
@@ -37,21 +34,6 @@ fn frame(message_type: u16, payload: Vec<u8>) -> Frame {
         flags: 0,
         payload,
     }
-}
-
-/// A fee of `zatoshis`.
-fn fee(zatoshis: u64) -> Amount<NonNegative> {
-    Amount::try_from(zatoshis).expect("a test fee is within MAX_MONEY")
-}
-
-/// The largest fee: all the money there is.
-fn max_fee() -> Amount<NonNegative> {
-    Amount::try_from(MAX_MONEY).expect("MAX_MONEY is a valid amount")
-}
-
-fn any_fee() -> impl Strategy<Value = Amount<NonNegative>> {
-    // `MAX_MONEY` is positive, so it fits a `u64`.
-    (0..=MAX_MONEY as u64).prop_map(fee)
 }
 
 fn any_id() -> impl Strategy<Value = UnminedTxId> {
@@ -77,16 +59,16 @@ impl MessageSample for TxRelayMessage {
                 serves: 1,
                 max_tx_bytes: MAX_TX_BYTES,
             },
-            Self::Have(vec![(legacy(1), 300)]),
+            Self::Have(vec![(legacy(1), 300, Amount::zero())]),
             Self::Have(
                 (0..MAX_HAVE_ENTRIES)
-                    .map(|n| (witnessed(u8::try_from(n % 250).unwrap()), 1_000))
-                    .collect(),
-            ),
-            Self::HaveFees(vec![(legacy(1), 300, fee(0))]),
-            Self::HaveFees(
-                (0..MAX_HAVE_ENTRIES)
-                    .map(|n| (witnessed(u8::try_from(n % 250).unwrap()), 1_000, max_fee()))
+                    .map(|n| {
+                        (
+                            witnessed(u8::try_from(n % 250).unwrap()),
+                            1_000,
+                            Amount::new(MAX_MONEY),
+                        )
+                    })
                     .collect(),
             ),
             Self::GetTxs(legacy(2)),
@@ -109,9 +91,8 @@ impl MessageSample for TxRelayMessage {
                 serves,
                 max_tx_bytes
             }),
-            prop::collection::vec((any_id(), any::<u32>()), 1..8).prop_map(Self::Have),
-            prop::collection::vec((any_id(), any::<u32>(), any_fee()), 1..8)
-                .prop_map(Self::HaveFees),
+            prop::collection::vec((any_id(), any::<u32>(), any::<Amount<NonNegative>>()), 1..8)
+                .prop_map(Self::Have),
             any_id().prop_map(Self::GetTxs),
             (any_id(), prop::collection::vec(any::<u8>(), 1..64))
                 .prop_map(|(id, body)| Self::Tx { id, body }),
@@ -121,21 +102,12 @@ impl MessageSample for TxRelayMessage {
     }
 
     fn violations() -> Vec<Violation<Self>> {
-        let have_fees = Self::HaveFees(vec![(legacy(1), 1, fee(0))]).message_type();
+        let have = Self::Have(vec![(legacy(1), 1, Amount::zero())]).message_type();
         vec![
             Violation {
                 // A zero count, padded to the row's minimum length.
                 name: "have with no ids",
-                frame: frame(Self::Have(vec![(legacy(1), 1)]).message_type(), {
-                    let mut payload = vec![0];
-                    payload.extend_from_slice(&[0; 68]);
-                    payload
-                }),
-                rejected_by: |error| matches!(error, WireError::CountOutOfRange { count: 0, .. }),
-            },
-            Violation {
-                name: "have-fees with no ids",
-                frame: frame(have_fees, {
+                frame: frame(have, {
                     let mut payload = vec![0];
                     payload.extend_from_slice(&[0; 76]);
                     payload
@@ -144,8 +116,8 @@ impl MessageSample for TxRelayMessage {
             },
             Violation {
                 // One entry whose fee is one zatoshi more than all the money.
-                name: "have-fees with a fee past MAX_MONEY",
-                frame: frame(have_fees, {
+                name: "have with a fee past MAX_MONEY",
+                frame: frame(have, {
                     let mut payload = vec![1];
                     payload.extend_from_slice(&[0; 68]);
                     // `MAX_MONEY` is positive, so it fits a `u64`.
@@ -166,47 +138,24 @@ impl MessageSample for TxRelayMessage {
 
 message_suite!(message_family, TxRelayMessage);
 
-/// Version 1 carries every row but `HaveFees`, and version 2 every row but
-/// `Have`, so between them they carry the family.
 #[test]
-fn each_version_carries_the_family_but_the_other_announcement() {
-    let rows = |layout: &[Stream]| {
-        let mut rows: Vec<MessageRule> = layout
-            .iter()
-            .flat_map(|stream| stream.messages.expect("both layouts declare tables"))
-            .copied()
-            .collect();
-        rows.sort_by_key(|rule| rule.message_type);
-        rows
-    };
-    let family_but = |name: &str| {
-        let mut rows: Vec<MessageRule> = TxRelayMessage::RULES
-            .iter()
-            .filter(|rule| rule.name != name)
-            .copied()
-            .collect();
-        rows.sort_by_key(|rule| rule.message_type);
-        rows
-    };
-    assert_eq!(rows(&TX_RELAY_STREAMS), family_but("have-fees"));
-    assert_eq!(rows(&TX_RELAY_V2_STREAMS), family_but("have"));
+fn the_layout_carries_exactly_the_family_rows() {
+    check_layout_carries_family::<TxRelayMessage>(&TX_RELAY_STREAMS);
 }
 
 #[test]
 fn every_message_names_its_stream() {
     for message in TxRelayMessage::samples() {
         let kind = message.stream_kind();
-        assert!(
-            TX_RELAY_SERVICE_STREAMS
-                .iter()
-                .filter(|stream| stream.kind == kind)
-                .any(|stream| stream
-                    .messages
-                    .unwrap()
-                    .iter()
-                    .any(|rule| rule.message_type == message.message_type())),
-            "each message rides its kind's stream in some version"
-        );
+        let stream = TX_RELAY_STREAMS
+            .iter()
+            .find(|stream| stream.kind == kind)
+            .expect("each message has a stream");
+        assert!(stream
+            .messages
+            .unwrap()
+            .iter()
+            .any(|rule| rule.message_type == message.message_type()));
     }
 }
 

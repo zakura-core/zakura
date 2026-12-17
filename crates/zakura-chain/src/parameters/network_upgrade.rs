@@ -73,9 +73,8 @@ pub enum NetworkUpgrade {
     Nu8,
     /// The Zcash protocol after the NU9 upgrade.
     ///
-    /// NU9 keeps every NU8 rule and activates the Ironwood delivery bundle variant of
-    /// [ZIP 248](https://zips.z.cash/zip-0248). Mainnet and Testnet have no NU9 height;
-    /// only configured Testnets and Regtest can activate it.
+    /// NU9 keeps every NU8 rule. Mainnet and Testnet have no NU9 height; only configured
+    /// Testnets and Regtest can activate it.
     #[serde(rename = "NU9")]
     Nu9,
 

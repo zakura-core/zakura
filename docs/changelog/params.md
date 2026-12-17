@@ -32,6 +32,8 @@ Keep entries **newest-first**. Each row records:
 
 | Parameter | Location | Old → New | PR | Why |
 | --- | --- | --- | --- | --- |
+| `MIN_BATCHED_PARENT_INPUTS` | `crates/zakura-state/src/service/read/block.rs` | new, 32,768 distinct outpoints | [#3037](https://github.com/zakura-core/zakura/pull/3037) | Reserve sorted lookups for dense blocks where the batches can occupy the parent read pool. |
+| `LOCATION_BATCH_SIZE` | `crates/zakura-state/src/service/finalized_state/zakura_db/transparent.rs` | new, 128 hashes per call | [#3037](https://github.com/zakura-core/zakura/pull/3037) | Bound the number of transaction locations each worker reads at once. |
 | `PQ_STANDARD_INPUT_SIZE` | `crates/zakura-chain/src/transaction/unmined/zip317.rs` | 160 → 800 bytes per action | [#3002](https://github.com/zakura-core/zakura/pull/3002) | ZIP 273 gives PQ input bytes one fifth the weight of legacy input bytes. |
 | `MAINNET_EOS_HEIGHT` | `crates/zakurad/src/components/sync/end_of_support.rs` | `3,678,627` → `3,728,739` | [#3008](https://github.com/zakura-core/zakura/pull/3008) | Support Mainnet through NU8 at 3,685,000 until December 29. The first unsupported block, 3,728,740, projects to December 29 at 19:00:16 UTC from Mainnet block 3,652,810 at 25-second target spacing. |
 | `MAINNET_EOS_HEIGHT` | `crates/zakurad/src/components/sync/end_of_support.rs` | `3,660,343` → `3,678,627` | [#2980](https://github.com/zakura-core/zakura/pull/2980) | Match v1.9.1 ([#2951](https://github.com/zakura-core/zakura/pull/2951)) so builds from `main` stop halting on December 10. The first unsupported block, 3,678,628, projects to December 15 at 07:00:16 UTC from Mainnet block 3,652,810 at 25-second target spacing. Warnings start about three days earlier. |

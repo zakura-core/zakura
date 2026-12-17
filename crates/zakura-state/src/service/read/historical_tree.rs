@@ -200,7 +200,10 @@ pub enum HistoricalTreeDerivationError {
 #[derive(Debug, Default)]
 pub struct HistoricalTreeCache {
     /// Verified frontiers, keyed by the height they are the state at the end of.
-    frontiers: BTreeMap<Height, Arc<DerivedFrontiers>>,
+    frontiers: BTreeMap<Height, CachedFrontiers>,
+
+    /// How many times entries have been cached or looked up, which orders them by recent use.
+    uses: u64,
 
     /// A published frontier grid to fall back on when the cache has nothing nearby.
     ///
@@ -210,11 +213,22 @@ pub struct HistoricalTreeCache {
     artifact: Option<Arc<FrontierArtifact>>,
 }
 
+/// A cached frontier, and when it was last used.
+#[derive(Debug)]
+struct CachedFrontiers {
+    /// The verified frontiers.
+    frontiers: Arc<DerivedFrontiers>,
+
+    /// The cache's use count when this entry was last cached or looked up.
+    last_used: u64,
+}
+
 impl HistoricalTreeCache {
     /// Returns a cache that can also anchor on `artifact`'s published grid.
     pub fn with_artifact(artifact: Arc<FrontierArtifact>) -> Self {
         Self {
             frontiers: BTreeMap::new(),
+            uses: 0,
             artifact: Some(artifact),
         }
     }
@@ -241,22 +255,45 @@ impl HistoricalTreeCache {
     }
 
     /// Returns the highest cached frontier at or below `height`, if any.
-    fn cached_anchor_at_or_below(&self, height: Height) -> Option<(Height, Arc<DerivedFrontiers>)> {
-        self.frontiers
-            .range(..=height)
-            .next_back()
-            .map(|(anchor, frontiers)| (*anchor, frontiers.clone()))
+    ///
+    /// The lookup counts as a use of that entry, so an anchor that requests keep replaying from
+    /// stays cached.
+    fn cached_anchor_at_or_below(
+        &mut self,
+        height: Height,
+    ) -> Option<(Height, Arc<DerivedFrontiers>)> {
+        let (anchor, entry) = self.frontiers.range_mut(..=height).next_back()?;
+        self.uses = self.uses.saturating_add(1);
+        entry.last_used = self.uses;
+
+        Some((*anchor, entry.frontiers.clone()))
     }
 
     /// Caches `frontiers` as the verified state at the end of `height`.
     ///
-    /// Evicts the lowest height when full. Clients sweep forward, so the lowest entry is the one
-    /// least likely to anchor the next request.
+    /// Evicts the least recently used entry when full, never the one being inserted. A client's
+    /// next request replays from the frontier its previous request cached, so that frontier stays
+    /// cached, whatever its height, while the entries other clients used since fit in the rest of
+    /// the cache. Evicting the lowest height would drop it at once whenever every other entry is
+    /// higher.
     fn insert(&mut self, height: Height, frontiers: Arc<DerivedFrontiers>) {
-        self.frontiers.insert(height, frontiers);
+        self.uses = self.uses.saturating_add(1);
+        self.frontiers.insert(
+            height,
+            CachedFrontiers {
+                frontiers,
+                last_used: self.uses,
+            },
+        );
 
         while self.frontiers.len() > MAX_CACHED_FRONTIERS {
-            self.frontiers.pop_first();
+            let least_recently_used = self
+                .frontiers
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(cached_height, _)| *cached_height)
+                .expect("a cache holding more entries than its bound is not empty");
+            self.frontiers.remove(&least_recently_used);
         }
     }
 }
@@ -756,7 +793,8 @@ mod tests {
             STATE_DATABASE_KIND,
         },
         service::finalized_state::{
-            DiskWriteBatch, FrontierArtifact, FrontierEntry, STATE_COLUMN_FAMILIES_IN_CODE,
+            vct_fast_sync_fixture::VctFastSyncedChain, DiskWriteBatch, FrontierArtifact,
+            FrontierEntry, STATE_COLUMN_FAMILIES_IN_CODE,
         },
     };
 
@@ -1028,5 +1066,118 @@ mod tests {
             },
             "the serving bound is what stops a fall-through to genesis"
         );
+    }
+
+    /// A client scanning the absent band below a cache full of other clients' frontiers replays at
+    /// most one block per request, and nothing when it asks for the same height again, as
+    /// `z_gettreestate` does for each pool. Evicting the lowest height used to drop each frontier
+    /// the scan derived as soon as it was cached, so every request, repeats included, replayed
+    /// from the nearest grid entry.
+    #[test]
+    fn a_scan_below_a_full_cache_replays_one_block_per_request() {
+        let _init_guard = zakura_test::init();
+        let chain = VctFastSyncedChain::generate();
+        let node = chain.node(Config::ephemeral());
+        let db = &node.state.db;
+        let cache = &node.read_state.historical_trees;
+        let handoff = chain.handoff_height();
+
+        // Entries for other clients' requests fill the cache above every height the scan
+        // requests, so none of them can anchor it.
+        for offset in 1..=MAX_CACHED_FRONTIERS {
+            let offset = u32::try_from(offset).expect("the cache bound fits in a height");
+            lock(cache).insert(
+                Height(handoff.0 + offset),
+                Arc::new(DerivedFrontiers::empty()),
+            );
+        }
+
+        let upgrade = db
+            .vct_upgrade_height()
+            .expect("the fixture database records its VCT upgrade height");
+        let replayed: Vec<(u64, u64)> = (upgrade.0..handoff.0)
+            .map(|height| {
+                let derive = || {
+                    derive_historical_frontiers_measured(db, cache, Height(height), u64::MAX)
+                        .expect("every absent-band height derives from the fixture grid")
+                        .replayed_blocks
+                };
+                (derive(), derive())
+            })
+            .collect();
+
+        assert!(
+            replayed
+                .iter()
+                .all(|&(first, repeat)| first <= 1 && repeat == 0),
+            "each request replays at most the block after the previous one, and a repeat replays \
+             nothing: {replayed:?}"
+        );
+    }
+
+    /// Looks up the cached anchor for a request at `height`, then caches the request's result, in
+    /// the order a derivation does.
+    fn request(cache: &mut HistoricalTreeCache, height: Height) -> Option<Height> {
+        let anchor = cache
+            .cached_anchor_at_or_below(height)
+            .map(|(anchor, _)| anchor);
+        cache.insert(height, Arc::new(DerivedFrontiers::empty()));
+
+        anchor
+    }
+
+    /// Two clients scanning at different heights each keep the frontier they cached last, so
+    /// every request after a client's first replays from its previous one, however often the
+    /// other client inserts in between.
+    #[test]
+    fn interleaved_scans_each_keep_their_latest_frontier() {
+        let bound = u32::try_from(MAX_CACHED_FRONTIERS).expect("the cache bound fits in a height");
+        let mut cache = HistoricalTreeCache::default();
+
+        // The higher client's scan fills the cache first.
+        for height in HIGH.0 - bound..HIGH.0 {
+            request(&mut cache, Height(height));
+        }
+
+        for step in 0..2 * bound {
+            let low = Height(LOW.0 + step);
+            let high = Height(HIGH.0 + step);
+            let previous_low = if step == 0 {
+                None
+            } else {
+                Some(Height(low.0 - 1))
+            };
+
+            assert_eq!(
+                request(&mut cache, low),
+                previous_low,
+                "lower scan at {low:?}"
+            );
+            assert_eq!(
+                request(&mut cache, high),
+                Some(Height(high.0 - 1)),
+                "higher scan at {high:?}"
+            );
+            assert_eq!(cache.frontiers.len(), MAX_CACHED_FRONTIERS);
+        }
+    }
+
+    /// A lookup counts as a use, so a frontier that requests keep replaying from outlives
+    /// entries cached before its latest use.
+    #[test]
+    fn an_anchor_in_use_outlives_entries_cached_before_its_last_use() {
+        let bound = u32::try_from(MAX_CACHED_FRONTIERS).expect("the cache bound fits in a height");
+        let mut cache = HistoricalTreeCache::default();
+
+        // LOW is cached first, then other requests fill the cache above it.
+        request(&mut cache, LOW);
+        for height in HIGH.0..HIGH.0 + bound - 1 {
+            request(&mut cache, Height(height));
+        }
+
+        // Both requests replay from LOW. Caching the first one's result evicts an entry, which
+        // must not be LOW.
+        assert_eq!(request(&mut cache, Height(LOW.0 + 10)), Some(LOW));
+        assert_eq!(request(&mut cache, Height(LOW.0 + 5)), Some(LOW));
     }
 }

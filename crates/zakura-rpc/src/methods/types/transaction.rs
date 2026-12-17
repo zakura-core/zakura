@@ -24,6 +24,7 @@ use zakura_chain::{
     },
     sapling::ValueCommitment,
     serialization::{CompactSizeMessage, ZcashSerialize},
+    shielded_pool::ShieldedPool,
     transaction::{
         self, v7::MAX_COINBASE_DATA_LEN, SerializedTransaction, ShieldedActionCounts, Transaction,
         VerifiedUnminedTx,
@@ -181,19 +182,19 @@ impl MinerRewardAddress {
                 pq_transparent,
                 ..
             } => {
-                // Receivers are tried in `DataTypecode::preference_order`: Orchard, then PQ
-                // transparent, then legacy transparent. A PQ transparent receiver is payable
-                // only by a v7 coinbase, from NU8.
-                let fallback = || {
-                    pq_transparent
-                        .filter(|_| coinbase_version_at(net, height) == TxVersion::V7)
-                        .map(Self::PqTransparent)
-                        .or_else(|| transparent.map(Self::Transparent))
-                };
+                // Receivers are tried in `DataTypecode::preference_order`: Orchard, then the
+                // transparent ones.
+                let fallback = || Self::transparent(net, height, *transparent, *pq_transparent);
                 // Orchard receivers are payable through Ironwood after NU6.3.
-                // Earlier templates, and miners whose Ironwood rewards are
-                // disabled, use the next receiver, if present.
+                // Earlier templates, miners whose Ironwood rewards are disabled, and
+                // templates from an Ironwood freeze height use the next receiver, if present.
+                let ironwood_frozen_from = miner_params
+                    .shielded_pool_freezes()
+                    .get(ShieldedPool::Ironwood)
+                    .map(|freeze| freeze.height)
+                    .filter(|freeze_height| height >= *freeze_height);
                 let reward_address = if miner_params.ironwood_rewards()
+                    && ironwood_frozen_from.is_none()
                     && NetworkUpgrade::current(net, height) >= NetworkUpgrade::Nu6_3
                 {
                     orchard.map(Self::Ironwood).or_else(fallback)
@@ -202,17 +203,28 @@ impl MinerRewardAddress {
                 };
 
                 reward_address.ok_or_else(|| {
-                    TransactionError::CoinbaseConstruction(if pq_transparent.is_some() {
-                        format!(
-                            "Miner address has no receiver the coinbase at height {} can pay: \
-                             a post-quantum receiver needs a v7 coinbase, from NU8",
-                            height.0
+                    TransactionError::CoinbaseConstruction(
+                        if let Some(freeze_height) =
+                            ironwood_frozen_from.filter(|_| orchard.is_some())
+                        {
+                            format!(
+                            "the Ironwood pool is frozen from height {}, and the miner address \
+                             has no transparent receiver the coinbase at height {} can pay. Use \
+                             a unified address with a transparent receiver",
+                            freeze_height.0, height.0
                         )
-                    } else {
-                        "Miner address needs an Ironwood-compatible or transparent receiver; \
+                        } else if pq_transparent.is_some() {
+                            format!(
+                                "Miner address has no receiver the coinbase at height {} can pay: \
+                             a post-quantum receiver needs a v7 coinbase, from NU8",
+                                height.0
+                            )
+                        } else {
+                            "Miner address needs an Ironwood-compatible or transparent receiver; \
                          Sapling coinbase construction is not supported"
-                            .to_string()
-                    })
+                                .to_string()
+                        },
+                    )
                 })
             }
             MinerAddress::Sapling(_) => Err(TransactionError::CoinbaseConstruction(
@@ -224,6 +236,37 @@ impl MinerRewardAddress {
             MinerAddress::Tex(_) => Err(TransactionError::CoinbaseConstruction(
                 "Address not supported for miner rewards".to_string(),
             )),
+        }
+    }
+
+    /// Returns the transparent receiver that the coinbase at `height` pays: the post-quantum
+    /// (PQ) one in a v7 coinbase, from NU8, or else the legacy one.
+    fn transparent(
+        net: &Network,
+        height: Height,
+        transparent: Option<TransparentAddress>,
+        pq_transparent: Option<PqLock>,
+    ) -> Option<Self> {
+        pq_transparent
+            .filter(|_| coinbase_version_at(net, height) == TxVersion::V7)
+            .map(Self::PqTransparent)
+            .or_else(|| transparent.map(Self::Transparent))
+    }
+}
+
+impl MinerAddress {
+    /// Returns whether the coinbase at `height` can pay this address through a transparent
+    /// receiver, which it pays when the Ironwood pool is frozen.
+    pub fn has_transparent_coinbase_receiver_at(&self, net: &Network, height: Height) -> bool {
+        match self {
+            MinerAddress::Transparent(_) => true,
+            MinerAddress::Unified {
+                transparent,
+                pq_transparent,
+                ..
+            } => MinerRewardAddress::transparent(net, height, *transparent, *pq_transparent)
+                .is_some(),
+            MinerAddress::Sapling(_) | MinerAddress::Tex(_) => false,
         }
     }
 }

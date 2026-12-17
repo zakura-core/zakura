@@ -851,6 +851,83 @@ fn disabled_ironwood_rewards_pay_the_transparent_receiver() -> anyhow::Result<()
     Ok(())
 }
 
+/// From an Ironwood freeze height, a coinbase pays the unified address's transparent receiver
+/// without a proof, and an address without one fails. Below it, the coinbase still pays
+/// Ironwood.
+#[test]
+fn frozen_ironwood_pool_pays_the_transparent_receiver() -> anyhow::Result<()> {
+    use zakura_chain::{parameters::ShieldedPoolFreezes, shielded_pool::ShieldedPool};
+
+    let net = shielded_coinbase_testnet();
+    let below_freeze = NetworkUpgrade::Nu6_3
+        .activation_height(&net)
+        .expect("NU6.3 activation height is configured");
+    let freeze_height = (below_freeze + 1).expect("the height is valid");
+    let freezes = ShieldedPoolFreezes::default()
+        .with_configured_height(ShieldedPool::Ironwood, freeze_height);
+    let mut params = MinerParams::from(
+        MinerAddress::decode(
+            &net,
+            default_miner_address(net.kind(), &MinerAddressType::Unified),
+        )
+        .expect("hard-coded unified miner address is valid"),
+    );
+    params.set_shielded_pool_freezes(freezes);
+
+    assert!(super::coinbase_needs_proof(&net, below_freeze, &params));
+    assert!(!super::coinbase_needs_proof(&net, freeze_height, &params));
+    let tx = coinbase_transaction(&net, freeze_height, &params)?;
+    assert!(tx.ironwood_shielded_data().is_none());
+    let script = params
+        .addr()
+        .transparent_receiver()
+        .expect("the hard-coded unified address has a transparent receiver")
+        .script()
+        .to_bytes();
+    assert!(tx
+        .outputs()
+        .iter()
+        .any(|output| output.lock_script.as_raw_bytes() == script));
+
+    let MinerAddress::Unified { orchard, .. } = params.addr() else {
+        unreachable!("the hard-coded unified address decodes as unified");
+    };
+    let mut orchard_only = MinerParams::from(MinerAddress::Unified {
+        orchard: *orchard,
+        sapling: None,
+        transparent: None,
+        pq_transparent: None,
+    });
+    orchard_only.set_shielded_pool_freezes(freezes);
+    let error = coinbase_transaction(&net, freeze_height, &orchard_only)
+        .expect_err("the address has no receiver outside the frozen pool");
+    assert!(
+        error.to_string().contains("the Ironwood pool is frozen"),
+        "{error}"
+    );
+
+    // Only a v7 coinbase, from NU8, can pay a post-quantum transparent receiver instead.
+    let nu8 = NetworkUpgrade::Nu8
+        .activation_height(&net)
+        .expect("NU8 activation height is configured");
+    assert!(freeze_height < nu8);
+    let orchard_and_pq = MinerAddress::Unified {
+        orchard: *orchard,
+        sapling: None,
+        transparent: None,
+        pq_transparent: Some(zakura_chain::transparent::PqLock {
+            parameters: zakura_chain::transparent::PqParameters::Bonsai,
+            commitment: [0x5a; 32],
+        }),
+    };
+    assert!(!orchard_and_pq.has_transparent_coinbase_receiver_at(&net, freeze_height));
+    assert!(orchard_and_pq.has_transparent_coinbase_receiver_at(&net, nu8));
+    assert!(params
+        .addr()
+        .has_transparent_coinbase_receiver_at(&net, freeze_height));
+    Ok(())
+}
+
 /// Tests Ironwood coinbase construction with a real proof.
 ///
 /// Run with `--release` because it generates a shielded proof.

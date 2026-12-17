@@ -334,6 +334,7 @@ fn rollback_open_db(
 
     let summary = prepared.summary(backup);
 
+    db.shorten_shielded_pool_freeze_check(prepared.bounds.new_tip);
     db.write_batch(prepared.batch)?;
 
     // The batch lowered the recorded static file tip, so if this fails, the next

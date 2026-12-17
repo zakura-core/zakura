@@ -215,6 +215,7 @@ async fn durable_header_sync_restart_requests_only_missing_suffix() {
             state_config.clone(),
             &network,
             block::Height(0),
+            zakura_chain::parameters::ShieldedPoolFreezes::builtin(&network),
             2,
         )
         .await
@@ -317,6 +318,7 @@ async fn durable_header_sync_restart_requests_only_missing_suffix() {
             state_config,
             &network,
             block::Height(0),
+            zakura_chain::parameters::ShieldedPoolFreezes::builtin(&network),
             2,
         )
         .await

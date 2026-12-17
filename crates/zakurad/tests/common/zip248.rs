@@ -389,38 +389,71 @@ pub(crate) async fn v7_transactions_relay_between_nodes_test() -> Result<()> {
         assert_v7_transfer(&json, &transfer.tx, TRANSPARENT_FEE)?;
         assert_eq!(json["height"], 102);
 
-        let Node { child, rpc } = consumer;
-        let mut consumer = Node {
-            child: child.with_timeout(RELAY_TIMEOUT),
-            rpc,
-        };
-        // Reading the consumer's output line by line keeps its log queue draining, but a
-        // read only checks the timeout when a line arrives. If BPv1 never logs the line,
-        // the idle consumer prints nothing more, so a watchdog kills it at the deadline.
-        // That ends the output and fails the wait instead of blocking until the CI job's
-        // time limit.
-        let pid = consumer
-            .child
-            .child
-            .as_ref()
-            .ok_or_else(|| eyre!("the consumer is still running"))?
-            .id();
-        let (found, deadline) = std::sync::mpsc::channel::<()>();
-        let watchdog = std::thread::spawn(move || {
-            if deadline.recv_timeout(RELAY_TIMEOUT).is_err() {
-                let _ = std::process::Command::new("kill")
-                    .args(["-KILL", &pid.to_string()])
-                    .status();
-            }
-        });
-        let verified = consumer
-            .child
-            .expect_stdout_line_matches(format!("commitment_verified.*{}", block.hash()));
-        let _ = found.send(());
-        let _ = watchdog.join();
-        verified?;
+        let consumer = consumer.wait_for_log(format!("commitment_verified.*{}", block.hash()))?;
 
         consumer.stop()?;
+        producer.stop()?;
+        Ok(())
+    })
+    .await?
+}
+
+/// Recovers from a failed Ironwood freeze by moving its height and restarting.
+///
+/// An enforcing node freezes Ironwood at height 4, and a producer without the freeze
+/// mines coinbases that pay Ironwood. The enforcing node refuses block 4 and stays at
+/// height 3 while the producer extends its chain to 5. Restarted on the same state with
+/// the freeze at 8, the enforcing node accepts the block it refused, reaches the
+/// producer's tip, and refuses block 8.
+pub(crate) async fn shielded_pool_freeze_recovers_after_restart_test() -> Result<()> {
+    let _init_guard = zakura_test::init();
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let net = nu8_regtest(1);
+
+        let producer_id = NodeSecretKey::from_bytes(&[1; 32]);
+        let producer_addr = free_udp_addr()?;
+        let (dir, config) = v2_node(&net, &producer_id, producer_addr, Vec::new())?;
+        let producer = Node::start(dir, config.with(MinerAddressType::Unified)).await?;
+
+        let bootstrap = format!("{}@{producer_addr}", producer_id.public());
+        // Nothing dials the enforcer, so the OS picks its port on each start.
+        let (dir, mut config) = v2_node(
+            &net,
+            &NodeSecretKey::from_bytes(&[2; 32]),
+            "127.0.0.1:0".parse()?,
+            vec![bootstrap],
+        )?;
+        config.mining.miner_address = None;
+        config.consensus.shielded_pool_freeze_heights.ironwood = Some(Height(4));
+        let enforcer = Node::start(dir, config.clone()).await?;
+        let frozen = |hash| format!("could not apply a body.*{hash}.*ironwood pool is frozen");
+
+        let enforced_tip = producer.rpc.generate(3).await?[2];
+        enforcer.wait_for_tip_of(&producer).await?;
+        let refused = producer.rpc.generate(2).await?[0];
+        let enforcer = enforcer.wait_for_log(frozen(refused))?;
+        assert_eq!(
+            enforcer.rpc.blockchain_info().await?.best_block_hash(),
+            enforced_tip,
+        );
+
+        config.consensus.shielded_pool_freeze_heights.ironwood = Some(Height(8));
+        let enforcer = Node::launch(enforcer.stop()?.replace_config(&mut config)?)?;
+        enforcer.wait_for_tip_of(&producer).await?;
+        assert_eq!(enforcer.block(4).await?.hash(), refused);
+
+        // Block 7 commits before block 8 exists, whose refusal is quicker than block 7's
+        // proof checks.
+        let enforced_tip = producer.rpc.generate(2).await?[1];
+        enforcer.wait_for_tip_of(&producer).await?;
+        let refused = producer.rpc.generate(1).await?[0];
+        let enforcer = enforcer.wait_for_log(frozen(refused))?;
+        assert_eq!(
+            enforcer.rpc.blockchain_info().await?.best_block_hash(),
+            enforced_tip,
+        );
+
+        enforcer.stop()?;
         producer.stop()?;
         Ok(())
     })
@@ -523,6 +556,15 @@ impl Node {
     }
 
     async fn spawn(dir: TempDir) -> Result<Self> {
+        let mut node = Self::launch(dir)?;
+        node.child.expect_stdout_line_matches("mempool activated")?;
+        Ok(node)
+    }
+
+    /// Starts `zakurad` in `dir` and connects to its RPC, without waiting for its
+    /// mempool. A node restarted on a chain can activate the mempool before it logs
+    /// its RPC address, so [`Self::spawn`] would miss that line.
+    fn launch(dir: TempDir) -> Result<Self> {
         let mut child = dir
             .spawn_child(args!["start"])?
             .with_timeout(EXTENDED_LAUNCH_DELAY);
@@ -530,7 +572,6 @@ impl Node {
             &mut child,
             OPENED_RPC_ENDPOINT_MSG,
         )?);
-        child.expect_stdout_line_matches("mempool activated")?;
         Ok(Self { child, rpc })
     }
 
@@ -590,6 +631,35 @@ impl Node {
         })
         .await
         .map_err(|error| eyre!("the node reaches the best block {target}: {error}"))
+    }
+
+    /// Waits for a stdout line that matches `regex`, for at most [`RELAY_TIMEOUT`].
+    ///
+    /// Reading the output line by line keeps the node's log queue draining, but a read
+    /// only checks the timeout when a line arrives. If the line never comes, an idle node
+    /// prints nothing more, so a watchdog kills it at the deadline. That ends the output
+    /// and fails the wait instead of blocking until the CI job's time limit.
+    fn wait_for_log(self, regex: String) -> Result<Self> {
+        let Node { child, rpc } = self;
+        let mut child = child.with_timeout(RELAY_TIMEOUT);
+        let pid = child
+            .child
+            .as_ref()
+            .ok_or_else(|| eyre!("the node is still running"))?
+            .id();
+        let (found, deadline) = std::sync::mpsc::channel::<()>();
+        let watchdog = std::thread::spawn(move || {
+            if deadline.recv_timeout(RELAY_TIMEOUT).is_err() {
+                let _ = std::process::Command::new("kill")
+                    .args(["-KILL", &pid.to_string()])
+                    .status();
+            }
+        });
+        let matched = child.expect_stdout_line_matches(regex);
+        let _ = found.send(());
+        let _ = watchdog.join();
+        matched?;
+        Ok(Node { child, rpc })
     }
 
     /// Waits until this node's mempool holds `hash`.

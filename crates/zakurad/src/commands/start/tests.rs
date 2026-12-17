@@ -1136,3 +1136,42 @@ async fn dropping_node_tasks_aborts_supervised_tasks() {
     drop(node_tasks);
     assert_aborted(supervised_aborted).await;
 }
+
+/// Zakura refuses to start with a configured shielded pool freeze height at or below the last
+/// checkpoint, including when checkpoint sync is off, and starts with a higher one.
+#[test]
+fn configured_shielded_pool_freeze_heights_are_checked_at_startup() {
+    for checkpoint_sync in [true, false] {
+        let mut config = ZakuradConfig::default();
+        config.consensus.checkpoint_sync = checkpoint_sync;
+        let max_checkpoint = config.network.network.checkpoint_list().max_height();
+
+        config.consensus.shielded_pool_freeze_heights.ironwood = Some(max_checkpoint);
+        let error = StartCmd::default()
+            .override_config(config.clone())
+            .expect_err("the height is at the last checkpoint");
+        let error = format!("{error:?}");
+        assert!(
+            error.contains("consensus.shielded_pool_freeze_heights.ironwood")
+                && error.contains("at or below the last checkpoint"),
+            "{error}"
+        );
+
+        let above = (max_checkpoint + 1).expect("the height is valid");
+        config.consensus.shielded_pool_freeze_heights.ironwood = Some(above);
+        let config = StartCmd::default()
+            .override_config(config)
+            .expect("the height is above the last checkpoint");
+        let freezes = config
+            .consensus
+            .shielded_pool_freezes(&config.network.network)
+            .expect("the height is valid");
+        assert_eq!(
+            freezes
+                .iter()
+                .map(|(_, freeze)| freeze.height)
+                .collect::<Vec<_>>(),
+            [above]
+        );
+    }
+}

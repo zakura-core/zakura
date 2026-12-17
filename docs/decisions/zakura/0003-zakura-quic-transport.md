@@ -59,8 +59,9 @@ drained event, which the `quinn` crate hides.
 The four `zakura-iroh*` packages leave the dependency graph in the same change.
 No release compiles both backends. Rollback is the previous release binary.
 
-[The zakura-quic spec](../../specs/zakura-quic.md) is authoritative for the
-behavior. This record supersedes 0001 for the transport; 0001's privacy posture
+[The `zakura-quic` crate contract](../../specs/p2p/zakura-quic.md) and
+[the QUIC transport and identity specification](../../specs/p2p/01-quic-transport-and-identity.md)
+are authoritative for the behavior. This record supersedes 0001 for the transport; 0001's privacy posture
 (direct-only, no relay, no external address lookup, no port mapping) still
 holds.
 

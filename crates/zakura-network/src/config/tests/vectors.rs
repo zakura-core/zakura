@@ -1205,7 +1205,7 @@ fn zakura_nat_traversal_fails_and_names_the_transport_spec() {
         .expect_err("nat_traversal = true must fail at startup")
         .to_string();
     assert!(error.contains("hole punching"), "{error}");
-    assert!(error.contains("docs/specs/zakura-quic.md"), "{error}");
+    assert!(error.contains("docs/specs/p2p/zakura-quic.md"), "{error}");
 
     let config: Config = toml::from_str("[zakura]\nnat_traversal = false\n")
         .expect("nat_traversal = false keeps parsing");

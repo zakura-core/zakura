@@ -174,6 +174,11 @@ The Zakura maintainers provide the following resources:
   the connections a node that mines or runs the miner mesh keeps to announced
   gateways, and the `getminermeshinfo` RPC.
 
+- The [P2P v2 protocol specifications](docs/specs/p2p/README.md) and
+  [P2P v2 design overviews](docs/design/p2p/README.md) for Zakura's native
+  QUIC transport, handshake and regulation framework, discovery, header sync,
+  block sync, transaction relay, BPv1, Miner Mesh, and dual-stack integration.
+
 - The [documentation of the public
   APIs](https://docs.rs/zakura/latest/zakurad/#zakura-crates) for the latest
   releases of the individual Zakura crates.

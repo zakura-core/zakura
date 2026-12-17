@@ -3,13 +3,15 @@
 The native v2 handshake (`p2p-v2/5`) uses ML-KEM-1024 in its hybrid key
 exchange, NIST security category 5, and ML-DSA-65 in its composite
 signature, category 3. Until version 0.29 of the
-[`zakura-quic` spec](../specs/zakura-quic.md) the handshake used ML-KEM-768
+[`zakura-quic` spec](../../specs/p2p/zakura-quic.md) the handshake used ML-KEM-768
 (category 3) and ML-DSA-44 (category 2). A draft of version 0.29 signed with
 ML-DSA-87 (category 5). It never shipped.
 
 This note records why we chose these sets, what they cost, and how the costs
-were measured. The spec (TLS-4, TLS-9, ID-13, §17aa) is authoritative for
-the wire format.
+were measured. [`01-quic-transport-and-identity.md`](../../specs/p2p/01-quic-transport-and-identity.md)
+(and [`03-reactor-discovery.md`](../../specs/p2p/03-reactor-discovery.md) for record signatures;
+see also the [`zakura-quic` crate contract](../../specs/p2p/zakura-quic.md)) is authoritative
+for the wire format.
 
 ## 1. Why
 
@@ -287,8 +289,9 @@ runs once per node start. The ML-DSA-65 range spans three runs on 2026-11-25. In
 
 ## 7. Record signatures
 
-A prototype signs every discovery record with the node's ML-DSA-65 key as
-well as its Ed25519 key, and requires both (ID-7). The record carries the
+Every discovery record is signed with the node's ML-DSA-65 key as
+well as its Ed25519 key, and both signatures are required (ID-7; originally measured
+against a prototype before landing in `p2p-v2/5`). The record carries the
 1,952-byte key and the 3,309-byte signature as two extensions, 5,269 bytes
 with their headers. This section records what that costs. "Before" is a
 record signed with Ed25519 alone.
@@ -353,7 +356,7 @@ On a shared connection, live-service queries continue every 15 seconds. Peer
 queries use the same interval until the node meets its ordinary connection
 target and has two unconnected candidates eligible to dial. It then asks
 every 60 seconds and rechecks both conditions every 15 seconds. See the
-[parameter rationale](../changelog/params.md#parameters) for the measured
+[parameter rationale](../../changelog/params.md#parameters) for the measured
 bandwidth and recovery times. The node sends its signed `Hello` on a new stream and when the
 record changes. Each transmission costs 5,638 bytes including framing.
 At 92 persistent connections, one publication costs 518,696 bytes in the

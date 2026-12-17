@@ -544,7 +544,7 @@ pub(crate) enum Verdict {
 }
 
 /// Why the node closes a peer's connection. Each names its row of the
-/// spec's `tx-relay` close table, in `docs/specs/peer-message-regulation.md`.
+/// spec's `tx-relay` close table, in `docs/specs/p2p/06-reactor-tx-relay.md`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub(crate) enum CloseReason {
     /// The peer broke a wire rule.

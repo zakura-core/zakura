@@ -8,7 +8,7 @@
 //!   the seed once.
 //!
 //! The bench uses only the crate's public API, so the same file measures any
-//! release for comparison. `docs/design/pq-handshake-parameters.md` records
+//! release for comparison. `docs/design/p2p/pq-handshake-parameters.md` records
 //! the results.
 
 use std::{

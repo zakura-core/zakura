@@ -338,3 +338,8 @@ one-minute intervals while idle. Networking applies the ranking on its next
 dial round and adjusts places as gateways connect and disconnect. Peers are read
 just before slots, so a connection opening or closing between the two reads
 can appear in only one of them.
+
+## Further reading
+
+- [Miner Mesh design overview](design/p2p/08-overlay-miner-mesh.md)
+- [Miner Mesh protocol specification](specs/p2p/08-overlay-miner-mesh.md)

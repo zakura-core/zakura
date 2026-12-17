@@ -231,7 +231,7 @@ last checkpoint the window is also capped at `BS_MAX_DECODED_SUBMISSION_WINDOW_B
 and the next body is always allowed when no submission is in flight, attached or detached. The peer
 routine rejects a body whose transactions do not match its header's Merkle root, so the
 decoded window holds the real chain's blocks; a chain that decodes larger is charged its
-measured size. The [resource ledger](../../../../../docs/design/block-sync-resource-ledger.md)
+measured size. The [resource ledger](../../../../../docs/design/p2p/block-sync-resource-ledger.md)
 derives the whole-node bound. The plateau can still exceed the budget by:
 
 - the floor's first-item progress margin (≤ one block per request — see liveness below);

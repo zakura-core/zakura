@@ -15,7 +15,7 @@ Version 1.7 excludes targets advertised at or below local finality from ordinary
 
 Version 1.8 preserves the durable selected header tip on equal work in integrated mode. Greater work or loss of eligibility still changes selection. Headers-only mode retains raw-hash ordering. This adds no wire or disk fields.
 
-Version 1.9 replaces header sync stream version 8 with version 9, defined in the [peer message regulation specification](peer-message-regulation.md#header-sync--stream-5-version-9). `SubscribeHeaders` replaces `GetHeaders`, a subscription's renewable credit replaces per-request continuations, and `Busy` is retired. Capability bit 10 offers version 9, and bit 5 is retired. There is no compatibility path. This adds no disk fields.
+Version 1.9 replaces header sync stream version 8 with version 9, defined in the [header sync specification](p2p/04-reactor-header-sync.md). `SubscribeHeaders` replaces `GetHeaders`, a subscription's renewable credit replaces per-request continuations, and `Busy` is retired. Capability bit 10 offers version 9, and bit 5 is retired. There is no compatibility path. This adds no disk fields.
 
 ## Document overview
 
@@ -347,7 +347,7 @@ Protected-path retention pressure that cannot admit work without evicting `heade
 
 Body feedback is keyed by requested header hash and verifier rule identity. The integrated engine distinguishes a bad delivery from an intrinsic property of every body validly committed by that header.
 
-**LC-BODY-01 [ZW] — Body-payload mismatch.** If a delivered body has a different header hash, fails to reproduce the requested header’s transaction Merkle root, ZIP 244 authorization-data commitment, or other applicable body-derived header commitment, the engine MUST classify that delivery as `BodyPayloadMismatch`, attribute it only to the body supplier, discard it, and retry another source without changing header eligibility. Native block sync rejects a body with a different header hash before delivery, as a local incompatibility without a fault report, because its height-only requests do not commit the supplier to the requester's chain (see the [peer message regulation spec](peer-message-regulation.md)).
+**LC-BODY-01 [ZW] — Body-payload mismatch.** If a delivered body has a different header hash, fails to reproduce the requested header’s transaction Merkle root, ZIP 244 authorization-data commitment, or other applicable body-derived header commitment, the engine MUST classify that delivery as `BodyPayloadMismatch`, attribute it only to the body supplier, discard it, and retry another source without changing header eligibility. Native block sync rejects a body with a different header hash before delivery, as a local incompatibility without a fault report, because its height-only requests do not commit the supplier to the requester's chain (see the [block sync specification](p2p/05-reactor-block-sync.md)).
 
 **LC-BODY-02 [ZW] — Consensus-invalid body feedback.** If a body matching all applicable header/body commitments deterministically fails a body or state consensus rule, the engine MUST durably add `ConsensusBodyInvalid(evidence)` to that block and propagate body-ineligibility to its descendants. It MUST then independently rerun header selection. Header suppliers MUST NOT be blamed for this result.
 
@@ -428,7 +428,7 @@ An ambiguous boundary is an exception to the one-target and retained-payload rul
 
 Header sync runs on one ordered Zakura v2 P2P stream at exactly one supported stream version, `9`, which capability bit 10 offers. That number is a compatibility barrier, not a selector: it exists so that a node speaking an obsolete predecessor format (native stream versions 7 and 8, or the draft version 1.2 16-byte work field) cannot open a header-sync stream at all. Capability bit 5, which offered version 8, is retired and MUST NOT be reused. There is no negotiation among header-sync codecs, no per-stream codec enum, and no fallback path.
 
-The [peer message regulation specification](peer-message-regulation.md#header-sync--stream-5-version-9) defines version 9's credit limits, cursors, update rules, and outcome windows. This section states the header-chain rules that apply to them.
+The [header sync specification](p2p/04-reactor-header-sync.md) defines version 9's credit limits, cursors, update rules, and outcome windows. This section states the header-chain rules that apply to them.
 
 Integers below are unsigned little-endian. Hashes are 32 raw internal bytes. Heights are `u32` constrained to `block::Height::MAX`; subscription IDs are nonzero `u64`; work is an unsigned 256-bit integer encoded as exactly 32 little-endian bytes. All messages retain the stream's application frame limit and the local 2 MiB hard message cap.
 
@@ -510,7 +510,7 @@ ironwood_tx_count         u64
 auth_data_root            [u8; 32]
 ```
 
-Each schema-1 height must equal its parallel header’s inferred height. Root decoders must apply their canonical field encodings. Orchard fields use the empty/default root and count zero below NU5; Ironwood fields use the empty/default root and count zero before the configured NU7 activation; `auth_data_root` is all zero below NU5. These defaults are syntactic schema values only and do not authenticate the metadata.
+Each schema-1 height must equal its parallel header’s inferred height. Root decoders must apply their canonical field encodings. Orchard fields use the empty/default root and count zero below NU5; Ironwood fields use the empty/default root and count zero before the configured NU6.3 activation; `auth_data_root` is all zero below NU5. These defaults are syntactic schema values only and do not authenticate the metadata.
 
 `HeadersOutcome` contains `subscription_id`, `initial_target_tip_hash`, and one outcome byte. It ends the subscription. The regulation specification gives each outcome's legal window.
 

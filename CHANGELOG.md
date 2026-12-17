@@ -11,6 +11,22 @@ independently.
 
 ## [Unreleased]
 
+## [1.10.2] - 2026-12-17
+
+### Added
+
+- Added the consensus rule from the draft ZIP "Emergency Freeze of Shielded
+  Pools". No freeze height is set yet, so it changes nothing until a release
+  builds one in or an operator configures one. `ShieldedPool` moved from
+  `zakura-mempool` to `zakura-chain`, which `zakura-mempool` re-exports
+  ([#3024](https://github.com/zakura-core/zakura/pull/3024)).
+- Added `consensus.shielded_pool_freeze_heights`, which adopts an announced
+  shielded pool freeze height before a release builds it in. At startup,
+  Zakura checks its stored blocks against the freeze heights. Block templates
+  follow them, and `getblockchaininfo` reports them in `shieldedPoolFreezes`.
+  See `docs/shielded-pool-freeze.md`
+  ([#3025](https://github.com/zakura-core/zakura/pull/3025)).
+
 ## [1.10.1] - 2026-12-15
 
 ### Changed

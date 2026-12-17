@@ -1076,8 +1076,12 @@ impl PqInput {
 }
 
 /// How a post-quantum (PQ) input is authorized, as the RPC shows it.
+///
+/// Later node versions may show variants this one does not know, so the enum is
+/// non-exhaustive and reads every name it does not know as [`PqSighashVariant::Unknown`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum PqSighashVariant {
     /// Sighash variant 0: the input carries its own script and signatures.
     #[default]
@@ -1085,8 +1089,9 @@ pub enum PqSighashVariant {
     /// Sighash variant 1: the first PQ input's script and signatures authorize every PQ
     /// input of the transaction.
     Shared,
-    /// A variant this node does not know. Validation rejects such a transaction, and the
-    /// RPC never calls it individual or shared.
+    /// A variant this node does not know, or a name this client does not know. Validation
+    /// rejects such a transaction, and the RPC never calls it individual or shared.
+    #[serde(other)]
     Unknown,
 }
 

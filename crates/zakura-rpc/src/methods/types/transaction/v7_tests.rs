@@ -339,6 +339,21 @@ fn a_pq_input_without_a_sighash_variant_parses_as_individual() {
     assert_eq!(input.vout(), 3);
 }
 
+/// A `pqvin` entry whose `sighashVariant` names a variant this client does not know
+/// parses, as an unknown variant, so a client keeps reading a later node's output.
+#[test]
+fn a_pq_input_with_an_unrecognised_sighash_variant_parses_as_unknown() {
+    let input: super::PqInput = serde_json::from_value(serde_json::json!({
+        "txid": transaction::Hash([2; 32]).encode_hex::<String>(),
+        "vout": 3,
+        "scriptSig": { "hex": "050102030405" },
+        "sighashVariant": "a later variant",
+        "sequence": 7,
+    }))
+    .expect("an unrecognised variant name is not an error");
+    assert_eq!(input.sighash_variant(), PqSighashVariant::Unknown);
+}
+
 /// A transaction without PQ inputs or outputs has no `pqvin` or `pqvout` field, so its
 /// verbose output is unchanged.
 #[test]

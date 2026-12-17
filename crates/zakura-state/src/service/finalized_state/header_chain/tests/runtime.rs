@@ -4273,6 +4273,25 @@ fn hashed_evidence_fixture() -> (HeaderChainRuntime, Vec<VerifiedHeaderRef>, Net
 }
 
 #[test]
+fn retained_frontier_hits_and_misses_read_no_header_nodes_from_disk() {
+    let (runtime, path, _) = hashed_evidence_fixture();
+    let tip = path.last().expect("the fixture path is nonempty");
+    let reader = runtime.reader();
+    HeaderChainStore::reset_header_node_disk_reads();
+    assert_eq!(
+        reader.retained_header_frontier(tip.hash).unwrap(),
+        Some(Frontier::new(tip.height, tip.hash))
+    );
+    assert_eq!(
+        reader
+            .retained_header_frontier(block::Hash([0xff; 32]))
+            .unwrap(),
+        None
+    );
+    assert_eq!(HeaderChainStore::header_node_disk_reads(), 0);
+}
+
+#[test]
 fn repeated_validation_contexts_reread_every_row_and_build_identical_leases() {
     let (runtime, path, network) = hashed_evidence_fixture();
     let parent = path.last().expect("the fixture path is nonempty").hash;

@@ -1683,10 +1683,14 @@ impl HeaderChainReader {
             .writer
             .lock()
             .map_err(|_| HeaderChainStoreError::WriterPoisoned)?;
-        Ok(self
-            .store
-            .header_node_hashed_without_reasons(hash)?
-            .map(|(node, _)| Frontier::new(node.height, node.hash)))
+        let engine = self
+            .transition_engine
+            .lock()
+            .map_err(|_| HeaderChainStoreError::WriterPoisoned)?;
+        Ok(engine
+            .graph()
+            .header_node(hash)
+            .map(|node| Frontier::new(node.height, node.hash)))
     }
 
     pub(crate) fn selected_tip(&self) -> Result<Frontier, HeaderChainStoreError> {

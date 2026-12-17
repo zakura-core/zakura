@@ -73,8 +73,9 @@ pub enum NetworkUpgrade {
     Nu8,
     /// The Zcash protocol after the NU9 upgrade.
     ///
-    /// NU9 keeps every NU8 rule. Mainnet and Testnet have no NU9 height; only configured
-    /// Testnets and Regtest can activate it.
+    /// NU9 keeps the NU8 rules and lets the post-quantum inputs of a v7 transaction share
+    /// one authorization. Mainnet and Testnet have no NU9 height; only configured Testnets
+    /// and Regtest can activate it.
     #[serde(rename = "NU9")]
     Nu9,
 

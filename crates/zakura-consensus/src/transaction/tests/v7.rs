@@ -838,7 +838,7 @@ fn orchard_spending_key() -> ::orchard::keys::SpendingKey {
     ::orchard::keys::SpendingKey::from_bytes([0; 32]).expect("valid spending key")
 }
 
-fn orchard_address() -> ::orchard::Address {
+pub(super) fn orchard_address() -> ::orchard::Address {
     ::orchard::keys::FullViewingKey::from(&orchard_spending_key()).address(
         ::orchard::keys::Diversifier::from_bytes([0; 11]),
         ::orchard::keys::Scope::External,

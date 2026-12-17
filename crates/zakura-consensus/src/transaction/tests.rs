@@ -70,6 +70,7 @@ mod pq {
             zcash_transparent::pq::ParameterSet::Bonsai;
         include!("tests/pq.rs");
         include!("tests/shared_pq.rs");
+        include!("tests/shared_pq_built.rs");
     }
 }
 

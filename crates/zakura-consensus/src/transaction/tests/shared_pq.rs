@@ -55,7 +55,13 @@ impl SharedSpend {
     /// A shared spend of `inputs` single-signer coins in `network_upgrade`, whose first
     /// script reveals the committed script without a signature.
     fn unsigned(network_upgrade: NetworkUpgrade, inputs: usize) -> Self {
-        let coins = vec![coin_locked_to(&single_signer()); inputs];
+        Self::locked_to(network_upgrade, inputs, &single_signer())
+    }
+
+    /// A shared spend of `inputs` coins locked to `body` in `network_upgrade`, whose first
+    /// script reveals `body` alone.
+    fn locked_to(network_upgrade: NetworkUpgrade, inputs: usize, body: &Code) -> Self {
+        let coins = vec![coin_locked_to(body); inputs];
         let total = SHARED_COIN_VALUE * u64::try_from(inputs).unwrap();
         let fee = i64::try_from(SHARED_FEE).unwrap();
         let mut pq_inputs: Vec<PqInput> = (0..inputs)
@@ -65,7 +71,7 @@ impl SharedSpend {
                 unlock_script: Script::new(&[]),
             })
             .collect();
-        pq_inputs[0].unlock_script = Script::new(&push(&single_signer().0));
+        pq_inputs[0].unlock_script = Script::new(&push(&body.0));
         let transaction = Transaction::V7 {
             network_upgrade,
             inputs: Vec::new(),

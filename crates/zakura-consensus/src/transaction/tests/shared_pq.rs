@@ -691,3 +691,106 @@ async fn shared_spends_pay_for_later_inputs_at_the_legacy_weight() {
     }
 }
 
+/// A shared spend signed over a digest that still hashes the digests of the empty legacy
+/// amount and script lists (S.3, S.4 or both) fails its signature check. The 67-byte
+/// preimage the ZIP defines, rebuilt here from its fields, gives the digest the node checks.
+#[tokio::test]
+async fn a_shared_signature_over_the_legacy_input_digests_is_rejected() {
+    let _init_guard = zakura_test::init();
+    let blake2b = |personal: &[u8; 16], data: &[u8]| -> [u8; 32] {
+        blake2b_simd::Params::new()
+            .hash_length(32)
+            .personal(personal)
+            .hash(data)
+            .as_bytes()
+            .try_into()
+            .expect("the hash is 32 bytes long")
+    };
+    let mut spend = SharedSpend::unsigned(NetworkUpgrade::Nu9, 3);
+    let s2 = spend.transaction.hash().0;
+    let coins: Vec<u8> = spend
+        .coins
+        .iter()
+        .flat_map(|coin| {
+            // The coin's value, format, scheme and commitment, as ZIP 248 encodes it.
+            let mut bytes = u64::from(coin.value).to_le_bytes().to_vec();
+            bytes.extend([coin.lock.parameters.format(), coin.lock.parameters.scheme()]);
+            bytes.extend(coin.lock.commitment);
+            bytes
+        })
+        .collect();
+    let s4b = blake2b(b"ZTxPqSpentOutHsh", &coins);
+    let digest_with = |legacy: &[[u8; 32]]| {
+        // S.1, S.2, any legacy input digests, S.4b, then S.5 and S.6.
+        let mut preimage = vec![0x01];
+        preimage.extend(s2);
+        for digest in legacy {
+            preimage.extend(digest);
+        }
+        preimage.extend(s4b);
+        preimage.extend([0x00, 0x00]);
+        blake2b(b"ZcashSigHash_v7_", &preimage)
+    };
+    assert_eq!(digest_with(&[]), spend.shared_digest());
+
+    let s3 = blake2b(b"ZTxTrAmountsHash", &[]);
+    let s4 = blake2b(b"ZTxTrScriptsHash", &[]);
+    for legacy in [&[s3, s4][..], &[s3], &[s4]] {
+        let signature = KEY
+            .sign(&digest_with(legacy), output::SIGNING_CONTEXT)
+            .unwrap();
+        let mut script = push(&signature);
+        script.extend(push(&single_signer().0));
+        spend.set_first_script(script);
+        assert_eq!(
+            verify_block_at(&spend.transaction, spend.utxos(), NU9_ACTIVATION).await,
+            Err(failed_pq_signature()),
+            "{} legacy input digests",
+            legacy.len()
+        );
+    }
+}
+
+/// A later shared input may spend a coin that an earlier transaction of the same block
+/// creates, while the first input's coin comes from the chain state.
+#[tokio::test]
+async fn a_later_shared_coin_may_come_from_earlier_in_the_block() {
+    let _init_guard = zakura_test::init();
+    let spend = SharedSpend::signed(3);
+    let later = shared_outpoint(2);
+    let mut chain_coins = spend.utxos();
+    let block_coin = chain_coins
+        .remove(&later)
+        .expect("the spend has a third input");
+    let state = service_fn(move |request| {
+        let zakura_state::Request::AwaitUtxo(outpoint) = request else {
+            panic!("unexpected state request: {request:?}")
+        };
+        let utxo = chain_coins[&outpoint].clone();
+        async move { Ok::<_, BoxError>(zakura_state::Response::Utxo(utxo)) }
+    });
+    let mempool = service_fn(|_: zakura_node_services::mempool::Request| async {
+        Err::<zakura_node_services::mempool::Response, BoxError>(
+            "block verification must not query mempool".into(),
+        )
+    });
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    assert!(sender.send(mempool).is_ok());
+
+    let response = Verifier::new(&network_with_nu9(), state, receiver)
+        .oneshot(Request::Block {
+            transaction_id: spend.transaction.unmined_id(),
+            transaction: Arc::new(spend.transaction.clone()).into(),
+            known_utxos: Arc::new(HashMap::from([(
+                later,
+                transparent::OrderedUtxo::from_utxo(block_coin, 0),
+            )])),
+            known_outpoint_hashes: Arc::default(),
+            parent_utxos: Arc::new(HashMap::new()),
+            height: NU9_ACTIVATION,
+            time: DateTime::<Utc>::MAX_UTC,
+        })
+        .await
+        .expect("a coin created earlier in the block is spendable");
+    assert_eq!(response.sigops(), 1);
+}

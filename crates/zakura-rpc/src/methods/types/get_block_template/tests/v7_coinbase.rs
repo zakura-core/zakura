@@ -131,6 +131,7 @@ fn v7_transfer(fee: i64) -> VerifiedUnminedTx {
             },
             coinbase: None,
             pq_inputs: Vec::new(),
+            pq_sighash_variant: zakura_chain::transparent::PqSighashVariant::Individual,
             pq_outputs: Vec::new(),
         }),
     };

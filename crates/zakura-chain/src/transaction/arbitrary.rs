@@ -1022,6 +1022,7 @@ fn v7_fields_strategy() -> BoxedStrategy<v7::V7Fields> {
                 },
                 coinbase,
                 pq_inputs: Vec::new(),
+                pq_sighash_variant: transparent::PqSighashVariant::Individual,
                 pq_outputs: Vec::new(),
             },
         )

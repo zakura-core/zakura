@@ -750,6 +750,7 @@ pub(crate) async fn pq_mempool_test(implementation: Implementation) -> Result<()
                 },
                 coinbase: None,
                 pq_inputs,
+                pq_sighash_variant: zakura_chain::transparent::PqSighashVariant::Individual,
                 pq_outputs,
             }),
         })

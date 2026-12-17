@@ -478,9 +478,9 @@ static PARENT_INPUT_READ_POOL: LazyLock<Option<rayon::ThreadPool>> = LazyLock::n
 /// checks look up only those outputs again. A missing input still gets [`ParentInputs::Missing`].
 const MAX_KEPT_PARENT_INPUT_BYTES: usize = 4 * 1024 * 1024;
 
-/// Start near the density of a full block of compact inputs. Small sets leave
-/// too few independent batches to occupy the parent read pool.
-const MIN_BATCHED_PARENT_INPUTS: usize = 32_768;
+/// At 20,480 distinct outpoints, 160 batches of 128 give the 64 workers
+/// enough parallel work to offset sorting in the measured lookup paths.
+const MIN_BATCHED_PARENT_INPUTS: usize = 20_480;
 
 /// Keep the first occurrence so repeated inputs do not trigger duplicate reads.
 fn distinct_outpoints(outpoints: &[transparent::OutPoint]) -> Vec<transparent::OutPoint> {
@@ -847,13 +847,21 @@ mod tests {
             }
         }
         db.write(batch).unwrap();
-        inputs.push(inputs[0]);
-        let ParentInputs::Unspent(kept) = read_at_parent(None, &state.db, &inputs) else {
-            panic!("all indexed outputs are unspent");
-        };
-        assert_eq!(kept.len(), inputs.len() - 1);
-        for op in &inputs {
-            assert_eq!(kept[op], state.db.utxo(op).unwrap().utxo);
+        // A duplicate must not change which coins are returned at the cutoff.
+        for count in [
+            MIN_BATCHED_PARENT_INPUTS - 1,
+            MIN_BATCHED_PARENT_INPUTS,
+            inputs.len(),
+        ] {
+            let mut requested = inputs[..count].to_vec();
+            requested.push(inputs[0]);
+            let ParentInputs::Unspent(kept) = read_at_parent(None, &state.db, &requested) else {
+                panic!("all indexed outputs are unspent");
+            };
+            assert_eq!(kept.len(), count);
+            for op in &inputs[..count] {
+                assert_eq!(kept[op], state.db.utxo(op).unwrap().utxo);
+            }
         }
 
         // A missing transaction sorts before a known transaction with a spent coin.

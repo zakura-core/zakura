@@ -194,11 +194,15 @@ pub fn are_inputs_standard(tx: &Transaction, spent_outputs: &[transparent::Outpu
 /// bytes. The interpreter already limits execution to [`zcash_script::pq::MAX_INPUT_CHECKS`]
 /// signature checks per input, so relay needs no stricter check limit.
 ///
+/// When the PQ inputs share one authorization, only the first input carries a script and
+/// it alone is checked here. Every later input's script is empty, which is standard, and
+/// consensus checks that each later coin has the first coin's commitment.
+///
 /// # Errors
 ///
-/// Returns [`Error::Pq`](crate::Error::Pq) if an input does not reveal the script its coin
-/// commits to as a well-formed push-only script. Consensus rejects that input, so it is
-/// invalid rather than non-standard.
+/// Returns [`Error::Pq`](crate::Error::Pq) if a checked input does not reveal the script
+/// its coin commits to as a well-formed push-only script. Consensus rejects that input, so
+/// it is invalid rather than non-standard.
 pub fn are_pq_inputs_standard(
     tx: &Transaction,
     spent_pq_outputs: &[transparent::PqOutput],
@@ -207,8 +211,12 @@ pub fn are_pq_inputs_standard(
     if inputs.len() != spent_pq_outputs.len() {
         return Ok(false);
     }
+    let scripted_inputs = match tx.pq_sighash_variant() {
+        transparent::PqSighashVariant::Individual => inputs.len(),
+        transparent::PqSighashVariant::Shared => 1,
+    };
     let mut standard = true;
-    for (input, output) in inputs.iter().zip(spent_pq_outputs) {
+    for (input, output) in inputs.iter().zip(spent_pq_outputs).take(scripted_inputs) {
         let script = input.unlock_script.as_raw_bytes();
         zcash_transparent::pq::output::PqOutput::new(
             output.lock.parameters.into(),

@@ -69,6 +69,7 @@ mod pq {
         const PARAMETERS: zcash_transparent::pq::ParameterSet =
             zcash_transparent::pq::ParameterSet::Bonsai;
         include!("tests/pq.rs");
+        include!("tests/shared_pq.rs");
     }
 }
 

@@ -13,7 +13,7 @@ use zakura_chain::{
     amount::{Amount, NonNegative},
     parameters::{subsidy::SubsidyError, NetworkUpgrade},
     transaction::{
-        v7::{BundleKind, RuleCheckError, TransactionRuleError, ValueDeltas},
+        v7::{BundleKind, RuleCheckError, TransactionRuleError, V7Fields, ValueDeltas},
         Transaction,
     },
     transparent,
@@ -76,6 +76,7 @@ pub(crate) fn check_bundles_and_deltas(
     // `zcash_primitives` checks these when decoding, so they run before
     // `transaction_rules_hold` converts the transaction, and their errors name the rule.
     bundles_are_active(tx, network_upgrade)?;
+    shared_pq_authorization_is_active(fields, network_upgrade)?;
     deltas_have_bundles(tx, &fields.value_deltas)?;
     transaction_rules_hold(tx, network_upgrade)
 }
@@ -115,6 +116,30 @@ fn bundles_are_active(
         Some(inactive) => Err(TransactionError::V7BundleNotActive(inactive)),
         None => Ok(()),
     }
+}
+
+/// Rejects post-quantum (PQ) inputs that share one authorization (sighash variant 1) in
+/// a block before NU9. Block validation, mempool admission and block proposals all reach
+/// this check before any state lookup.
+///
+/// # Consensus
+///
+/// > Before the adopting network upgrade activates, full validators MUST reject shared
+/// > authorization.
+///
+/// The common library's transaction rules, which run next, reject shared authorization
+/// in a transaction whose branch is not NU9. This check holds the rule to the block's
+/// network upgrade too, before the transaction is converted for those rules.
+fn shared_pq_authorization_is_active(
+    fields: &V7Fields,
+    network_upgrade: NetworkUpgrade,
+) -> Result<(), TransactionError> {
+    if fields.pq_sighash_variant == transparent::PqSighashVariant::Shared
+        && network_upgrade < NetworkUpgrade::Nu9
+    {
+        return Err(TransactionError::V7SharedPqAuthorizationNotActive);
+    }
+    Ok(())
 }
 
 /// Rejects a transparent or coinbase value pool delta without its effecting bundle.
@@ -199,6 +224,9 @@ fn rule_error(tx: &Transaction, rule: TransactionRuleError) -> TransactionError 
         TransactionRuleError::PqInputScriptTooLarge(_) => TransactionError::Script(
             zakura_script::Error::Pq(zcash_script::pq::Error::InputSize.to_string()),
         ),
+        TransactionRuleError::SharedPqAuthorization(error) => {
+            TransactionError::V7SharedPqAuthorization(error.to_string())
+        }
         TransactionRuleError::NoInputs => TransactionError::NoInputs,
         TransactionRuleError::NoOutputs => TransactionError::NoOutputs,
         TransactionRuleError::OrchardBalanceNegative => TransactionError::DisabledAddToOrchardPool,

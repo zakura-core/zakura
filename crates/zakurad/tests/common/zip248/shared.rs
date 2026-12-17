@@ -123,7 +123,7 @@ impl PqKey {
                     .add_transparent_pq_input_external::<Infallible>(
                         &self.key.public_key(),
                         CommonOutPoint::new(funding.hash().0, index),
-                        coin.clone(),
+                        coin,
                     )
                     .map_err(|e| eyre!("adding a PQ input: {e:?}"))?;
             }

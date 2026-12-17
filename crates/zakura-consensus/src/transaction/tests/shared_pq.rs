@@ -326,10 +326,10 @@ impl SharedSpend {
     /// Gives coin `index` the value `value`, and moves the difference to the PQ output so
     /// that the transaction still balances. Sign afterwards.
     fn set_coin_value(&mut self, index: usize, value: u64) {
-        let old = u64::try_from(self.coins[index].value).unwrap();
+        let old = u64::from(self.coins[index].value);
         self.coins[index].value = value.try_into().unwrap();
         let output = &mut self.fields_mut().pq_outputs[0];
-        let paid = u64::try_from(output.value).unwrap() + value - old;
+        let paid = u64::from(output.value) + value - old;
         output.value = paid.try_into().unwrap();
     }
 

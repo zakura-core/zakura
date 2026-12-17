@@ -80,7 +80,7 @@ fn shared_builder(
             .add_transparent_pq_input_external::<std::convert::Infallible>(
                 &KEY.public_key(),
                 common_outpoint(index),
-                coin.clone(),
+                coin,
             )
             .expect("the coin commits to the key's single-key script");
     }
@@ -274,7 +274,7 @@ async fn one_and_513_shared_inputs_are_rejected() {
                 .add_transparent_pq_input_external::<std::convert::Infallible>(
                     &KEY.public_key(),
                     common_outpoint(index),
-                    coin.clone(),
+                    coin,
                 )
                 .unwrap();
         }

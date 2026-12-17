@@ -321,3 +321,334 @@ fn the_two_of_three_example_counts_two_signature_operations() {
     spend.fields_mut().pq_inputs[0].unlock_script = Script::new(&script);
     assert_eq!(zakura_script::pq_sigop_count(&spend.transaction, &spend.coins), 2);
 }
+
+impl SharedSpend {
+    /// Gives coin `index` the value `value`, and moves the difference to the PQ output so
+    /// that the transaction still balances. Sign afterwards.
+    fn set_coin_value(&mut self, index: usize, value: u64) {
+        let old = u64::try_from(self.coins[index].value).unwrap();
+        self.coins[index].value = value.try_into().unwrap();
+        let output = &mut self.fields_mut().pq_outputs[0];
+        let paid = u64::try_from(output.value).unwrap() + value - old;
+        output.value = paid.try_into().unwrap();
+    }
+
+    /// The shared digest, which every input's signature digest is.
+    fn shared_digest(&self) -> [u8; 32] {
+        self.transaction
+            .v7_pq_input_sighash(&[], &self.coins, HashType::ALL, 0)
+            .expect("the spent coins match the inputs")
+            .0
+    }
+
+    /// Installs `script` as the first input's script.
+    fn set_first_script(&mut self, script: Vec<u8>) {
+        self.fields_mut().pq_inputs[0].unlock_script = Script::new(&script);
+        self.round_trip();
+    }
+}
+
+/// Verifies `transaction` in a block at `height` on [`network_with_nu9`], spending `coins`.
+async fn verify_block_at(
+    transaction: &Transaction,
+    coins: HashMap<OutPoint, Utxo>,
+    height: Height,
+) -> Result<Response, TransactionError> {
+    verify_transaction(
+        transaction,
+        coins,
+        &network_with_nu9(),
+        height,
+        DateTime::<Utc>::MAX_UTC,
+    )
+    .await
+}
+
+/// A signed shared spend whose first signature has one byte flipped fails its one script
+/// check in a block and in the mempool, and is not retried as individually authorized.
+#[tokio::test]
+async fn a_corrupted_shared_signature_is_rejected() {
+    let _init_guard = zakura_test::init();
+    let mut spend = SharedSpend::signed(3);
+    let mut script = spend.transaction.pq_inputs()[0]
+        .unlock_script
+        .as_raw_bytes()
+        .to_vec();
+    // The signature push starts with three bytes of opcode and length.
+    script[10] ^= 1;
+    spend.set_first_script(script);
+
+    for result in [
+        verify_block_at(&spend.transaction, spend.utxos(), NU9_ACTIVATION).await,
+        verify_mempool_with(
+            &spend.transaction,
+            spend.utxos(),
+            &network_with_nu9(),
+            NU9_ACTIVATION,
+        )
+        .await,
+    ] {
+        assert!(
+            matches!(
+                result,
+                Err(TransactionError::Script(zakura_script::Error::Pq(_)))
+            ),
+            "{result:?}"
+        );
+    }
+}
+
+/// A shared first script that runs no signature check fails, while the same coins spent
+/// input by input, each revealing that script, are valid and count no signature
+/// operations.
+#[tokio::test]
+async fn coins_that_need_no_signature_can_be_spent_only_individually() {
+    use zcash_primitives::transaction::{pq::PqInputError, v7::SharedPqError};
+
+    let _init_guard = zakura_test::init();
+    // `OP_1 OP_1 OP_DROP` leaves true on the stack without checking anything.
+    let body = Code(vec![0x51, 0x51, 0x75]);
+    let shared = SharedSpend::locked_to(NetworkUpgrade::Nu9, 3, &body);
+    assert_eq!(
+        verify_block_at(&shared.transaction, shared.utxos(), NU9_ACTIVATION).await,
+        Err(TransactionError::Script(zakura_script::Error::Pq(
+            PqInputError::SharedAuthorization(SharedPqError::NoSignatureCheck).to_string()
+        )))
+    );
+
+    let mut individual = SharedSpend::locked_to(NetworkUpgrade::Nu9, 3, &body);
+    individual.fields_mut().pq_sighash_variant = transparent::PqSighashVariant::Individual;
+    for input in &mut individual.fields_mut().pq_inputs {
+        input.unlock_script = Script::new(&push(&body.0));
+    }
+    individual.round_trip();
+    let response = verify_block_at(&individual.transaction, individual.utxos(), NU9_ACTIVATION)
+        .await
+        .expect("each input reveals its committed script");
+    assert_eq!(response.sigops(), 0);
+}
+
+/// A transaction commits to its branch: the NU9 branch one block before NU9 and the NU8
+/// branch at NU9 are the wrong branch, and a shared spend under the NU8 branch before NU9
+/// is shared authorization before NU9. Blocks and the mempool agree.
+#[tokio::test]
+async fn shared_spends_need_the_nu9_branch_and_an_nu9_height() {
+    let _init_guard = zakura_test::init();
+    let before_nu9 = Height(NU9_ACTIVATION.0 - 1);
+    let nu9_branch = SharedSpend::signed(3);
+    let nu8_branch = SharedSpend::unsigned(NetworkUpgrade::Nu8, 3);
+
+    for (case, spend, height, expected) in [
+        (
+            "the NU9 branch before NU9",
+            &nu9_branch,
+            before_nu9,
+            TransactionError::WrongConsensusBranchId,
+        ),
+        (
+            "the NU8 branch at NU9",
+            &nu8_branch,
+            NU9_ACTIVATION,
+            TransactionError::WrongConsensusBranchId,
+        ),
+        (
+            "the NU8 branch before NU9",
+            &nu8_branch,
+            before_nu9,
+            TransactionError::V7SharedPqAuthorizationNotActive,
+        ),
+    ] {
+        assert_eq!(
+            verify_without_lookups(&spend.transaction, &network_with_nu9(), height).await,
+            Err(expected.clone()),
+            "block: {case}"
+        );
+        assert_eq!(
+            verify_mempool_with(&spend.transaction, spend.utxos(), &network_with_nu9(), height)
+                .await,
+            Err(expected),
+            "mempool: {case}"
+        );
+    }
+}
+
+/// Two inputs of a shared spend cannot spend one outpoint.
+#[tokio::test]
+async fn a_shared_spend_cannot_spend_one_outpoint_twice() {
+    let _init_guard = zakura_test::init();
+    let mut spend = SharedSpend::signed(3);
+    spend.fields_mut().pq_inputs[2].outpoint = shared_outpoint(0);
+    spend.round_trip();
+
+    let result = verify_without_lookups(&spend.transaction, &network_with_nu9(), NU9_ACTIVATION)
+        .await;
+    assert!(
+        matches!(result, Err(TransactionError::DuplicateTransparentSpend(_))),
+        "{result:?}"
+    );
+}
+
+/// A later input of a shared spend must spend a PQ coin, like the first.
+#[tokio::test]
+async fn a_later_shared_input_cannot_spend_a_legacy_coin() {
+    let _init_guard = zakura_test::init();
+    let spend = SharedSpend::signed(3);
+    let mut coins = spend.utxos();
+    coins.insert(
+        shared_outpoint(2),
+        Utxo::new(
+            Output {
+                value: SHARED_COIN_VALUE.try_into().unwrap(),
+                lock_script: Script::new(&[0x51]),
+            },
+            Height(1),
+            false,
+        ),
+    );
+
+    assert_eq!(
+        verify_block_at(&spend.transaction, coins, NU9_ACTIVATION).await,
+        Err(TransactionError::PqInputSpendsLegacyCoin { pq_input_index: 2 }),
+    );
+}
+
+/// Shared coins may hold different values. The shared digest commits to each coin's
+/// value in input order, so swapping the values of two later coins breaks the signature.
+#[tokio::test]
+async fn shared_coins_may_differ_in_value_but_not_in_order() {
+    let _init_guard = zakura_test::init();
+    let mut spend = SharedSpend::unsigned(NetworkUpgrade::Nu9, 3);
+    spend.set_coin_value(1, 150_000);
+    spend.set_coin_value(2, 120_000);
+    spend.sign();
+    verify_block_at(&spend.transaction, spend.utxos(), NU9_ACTIVATION)
+        .await
+        .expect("shared coins may differ in value");
+
+    let mut swapped = spend.coins.clone();
+    swapped.swap(1, 2);
+    let mut coins = spend.utxos();
+    for (index, coin) in swapped.iter().enumerate() {
+        coins.insert(shared_outpoint(index), Utxo::new_pq(*coin, Height(1), false));
+    }
+    let result = verify_block_at(&spend.transaction, coins, NU9_ACTIVATION).await;
+    assert!(
+        matches!(
+            result,
+            Err(TransactionError::Script(zakura_script::Error::Pq(_)))
+        ),
+        "{result:?}"
+    );
+}
+
+/// In a spend authorized input by input, an empty later script reveals no committed
+/// script, so the mempool rejects it as invalid.
+#[tokio::test]
+async fn empty_later_scripts_are_invalid_in_an_individual_spend() {
+    let _init_guard = zakura_test::init();
+    let mut spend = SharedSpend::signed(3);
+    spend.fields_mut().pq_sighash_variant = transparent::PqSighashVariant::Individual;
+    spend.round_trip();
+
+    let result = verify_mempool_with(
+        &spend.transaction,
+        spend.utxos(),
+        &network_with_nu9(),
+        NU9_ACTIVATION,
+    )
+    .await;
+    assert!(
+        matches!(
+            result,
+            Err(TransactionError::Script(zakura_script::Error::Pq(_)))
+        ),
+        "{result:?}"
+    );
+}
+
+/// A later coin locked to another script fails the shared spend through the verifier,
+/// in a block and in the mempool.
+#[tokio::test]
+async fn a_later_coin_with_another_lock_fails_the_verifier() {
+    use zcash_primitives::transaction::{pq::PqInputError, v7::SharedPqError};
+
+    let _init_guard = zakura_test::init();
+    let mut spend = SharedSpend::signed(3);
+    spend.coins[2] = coin_locked_to(&Code(vec![0x51, 0x51, 0x75]));
+    let expected = Err(TransactionError::Script(zakura_script::Error::Pq(
+        PqInputError::SharedAuthorization(SharedPqError::CoinMismatch(2)).to_string(),
+    )));
+
+    assert_eq!(
+        verify_block_at(&spend.transaction, spend.utxos(), NU9_ACTIVATION).await,
+        expected
+    );
+    assert_eq!(
+        verify_mempool_with(
+            &spend.transaction,
+            spend.utxos(),
+            &network_with_nu9(),
+            NU9_ACTIVATION
+        )
+        .await,
+        expected
+    );
+}
+
+/// The threshold body `<K1> CHECKPQSIG <K2> CHECKPQSIGADD ... <m> NUMEQUAL` over `keys`.
+fn threshold_body(keys: &[SigningKey], required: u8) -> Code {
+    use zcash_script::pq::{OP_CHECKPQSIG, OP_CHECKPQSIGADD};
+
+    let mut body = Vec::new();
+    for (index, key) in keys.iter().enumerate() {
+        body.extend(push(&key.public_key()));
+        body.push(if index == 0 {
+            OP_CHECKPQSIG
+        } else {
+            OP_CHECKPQSIGADD
+        });
+    }
+    // `OP_m OP_NUMEQUAL`.
+    body.extend([0x50 + required, 0x9c]);
+    Code(body)
+}
+
+/// Real threshold spends that share one authorization: keys 1 and 3 of a 2-of-3 and key 1
+/// of a 1-of-2 sign the shared digest once. Each spend verifies in a block and in the
+/// mempool, and counts its first script's signature operations: two and one.
+#[tokio::test]
+async fn threshold_shared_spends_verify_and_count_their_first_script() {
+    let _init_guard = zakura_test::init();
+    let keys: Vec<SigningKey> = [7, 8, 9]
+        .map(|seed| SigningKey::from_seed(crypto::KeyMode::Regular, &[seed; crypto::SEED_BYTES]))
+        .into();
+    let network = network_with_nu9();
+
+    // Stack arguments are pushed in reverse key order; `OP_0` abstains.
+    for (case, keys, required, signers, sigops) in [
+        ("2-of-3", &keys[..], 2, &[true, false, true][..], 2),
+        ("1-of-2", &keys[..2], 1, &[true, false][..], 1),
+    ] {
+        let body = threshold_body(keys, required);
+        let mut spend = SharedSpend::locked_to(NetworkUpgrade::Nu9, 5, &body);
+        let digest = spend.shared_digest();
+        let mut script = Vec::new();
+        for (key, signs) in keys.iter().zip(signers).rev() {
+            if *signs {
+                script.extend(push(&key.sign(&digest, output::SIGNING_CONTEXT).unwrap()));
+            } else {
+                script.push(0x00);
+            }
+        }
+        script.extend(push(&body.0));
+        spend.set_first_script(script);
+
+        let block = verify_block_at(&spend.transaction, spend.utxos(), NU9_ACTIVATION)
+            .await
+            .unwrap_or_else(|error| panic!("{case}: {error:?}"));
+        assert_eq!(block.sigops(), sigops, "{case}");
+        verify_mempool_with(&spend.transaction, spend.utxos(), &network, NU9_ACTIVATION)
+            .await
+            .unwrap_or_else(|error| panic!("{case} in the mempool: {error:?}"));
+    }
+}

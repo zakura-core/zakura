@@ -387,21 +387,32 @@ sudo -n launchctl kickstart -k system/dev.valargroup.zakura-verifier-node
         print('Updating the Linux receipt while retaining comparison state', flush=True)
         linux.put((json.dumps(new) + '\n').encode(), '/etc/zakura-mac-verifier/receipt.json')
         rebind_cursor(linux)
-        deadline = time.monotonic() + 600
+        # The comparison checks at most 16 blocks a minute, so after a long outage
+        # it can need more than 10 minutes to catch up. Each matched block resets
+        # the window, and the cap keeps rollback inside the job's 180-minute timeout.
+        started = time.monotonic()
+        deadline = started + 600
         print('Waiting for new mainnet progress and matching state comparison', flush=True)
-        previous_height = None
+        previous_height = compared = None
         while time.monotonic() < deadline:
             raw = json.loads(linux.run('sudo -n cat /var/lib/zakura-mac-verifier/status.json'))
             verifier = raw.get('verifier') or {}
             tip = (verifier.get('tip') or {}).get('height')
             if (raw.get('sample_time', 0) >= new['deployed_at']
                     and verifier.get('binary_sha256') == new['binary_sha256']
-                    and verifier.get('receipt') == new and raw.get('condition') == 'matching'):
-                if previous_height is not None and tip > previous_height:
-                    print('Accepted Cranelift binary installed; mainnet height advanced and comparison caught up')
-                    return
-                if previous_height is None:
-                    previous_height = tip
+                    and verifier.get('receipt') == new):
+                through = raw.get('compared_through')
+                if raw.get('condition') == 'matching':
+                    if previous_height is not None and tip > previous_height:
+                        print('Accepted Cranelift binary installed; mainnet height advanced and comparison caught up')
+                        return
+                    if previous_height is None:
+                        previous_height = tip
+                elif raw.get('condition') == 'catching_up' and type(through) is int:
+                    if compared is not None and through > compared:
+                        deadline = min(time.monotonic() + 600, started + 7200)
+                        print(f'Comparison catching up: matched through {through}', flush=True)
+                    compared = through if compared is None else max(compared, through)
             time.sleep(15)
         raise RuntimeError('deployed node did not advance with healthy comparison')
     except Exception:

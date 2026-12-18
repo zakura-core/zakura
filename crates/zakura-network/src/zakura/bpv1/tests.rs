@@ -350,6 +350,46 @@ fn deterministic_codec_tree_and_v6_commitment_vectors() {
     assert_eq!(raw, block.zcash_serialize_to_vec().unwrap());
 }
 
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(24))]
+
+    /// Plan 15 Fix 4.6: the verifier's assembly from the admitted header
+    /// bytes parses the same block as the canonical assembly, byte for byte,
+    /// across one or more stripes. A header with a trailing byte misaligns
+    /// the parse and fails.
+    #[test]
+    fn verifier_assembly_from_header_bytes_matches_the_canonical_block(extra in 1usize..48) {
+        let committed = build_committed_nu7_block(&Profile::TINY, extra);
+        let Committed { block, encoded, binding, .. } = &committed;
+        let header = block.header.zcash_serialize_to_vec().unwrap();
+        let sources = committed.source_parts();
+        let assemble = |header: &[u8]| {
+            assemble::assemble_for_verifier(
+                &Profile::TINY,
+                header,
+                &encoded.coding,
+                &binding.coinbase,
+                &sources,
+            )
+        };
+        let assembled = assemble(&header).expect("the verifier's assembly succeeds");
+        let (raw, _) = assemble_block(
+            &Profile::TINY,
+            &block.header,
+            &encoded.coding,
+            &binding.coinbase,
+            &sources,
+        )
+        .expect("the canonical assembly succeeds");
+        prop_assert_eq!(&assembled, block);
+        prop_assert_eq!(&raw, &block.zcash_serialize_to_vec().unwrap());
+        prop_assert_eq!(assembled.zcash_serialize_to_vec().unwrap(), raw);
+        let mut long_header = header;
+        long_header.push(0);
+        prop_assert!(assemble(&long_header).is_err());
+    }
+}
+
 /// bpv1-68: a coinbase far above a few KB, which consensus accepts, still
 /// takes the fast path. Its `HeaderMeta` encodes, decodes, passes the layout
 /// check, and verifies (decision-23).
@@ -715,8 +755,8 @@ fn restored_source_part_with_a_nonzero_tail_fails_reencode_check() {
     // A malicious proposer commits a consistent codeword whose trimmed source
     // part has nonzero bytes past its wire length. That part never verifies on
     // the wire, so every node restores it from parity.
-    let body = vec![0x5Au8; 10];
-    let encoded = encode_body(&Profile::TINY, &body, 2).expect("encode succeeds");
+    let body = vec![0x5Au8; 1_990_000];
+    let encoded = encode_body(&Profile::W2, &body, 2).expect("encode succeeds");
     let coding = encoded.coding;
     assert_eq!(coding.stripes, 1);
     let k = coding.k as usize;
@@ -754,8 +794,12 @@ fn restored_source_part_with_a_nonzero_tail_fails_reencode_check() {
         }
     }
 
-    let result = decode_and_check_stripe(&coding, &enc_id, 0, &held);
-    assert_eq!(result.unwrap_err(), CodecError::CodewordCheckFailed);
+    assert!(coding.wire_len(trimmed as u32).unwrap() > coding.part_bytes * 3 / 4);
+    for columns in [1, 4] {
+        let result =
+            super::codec::decode_and_check_stripe_in_columns(&coding, &enc_id, 0, &held, columns);
+        assert_eq!(result.unwrap_err(), CodecError::CodewordCheckFailed);
+    }
 }
 
 #[test]
@@ -911,7 +955,6 @@ fn fifo_queue_keeps_every_item_and_cancels_parts_but_never_ends() {
             block_id: block,
             stripe: 0,
             part: part.clone(),
-            push: false,
         });
     }
     queue.push_back(DataQueueItem::Have {
@@ -950,14 +993,21 @@ fn fifo_queue_cancels_only_the_named_holder_push() {
     let encoded = encode_body(&Profile::TINY, &[7u8; 64], 2).expect("TINY body encodes");
     let part = |index: usize| encoded.parts[index].clone();
     let mut queue = Bpv1FifoQueue::default();
-    for (index, push) in [(0, true), (0, false), (1, true)] {
-        queue.push_back(DataQueueItem::Part {
-            block_id: block,
-            stripe: 0,
-            part: part(index),
-            push,
-        });
-    }
+    let push = |index: usize| DataQueueItem::FlaggedPart {
+        block_id: block,
+        stripe: 0,
+        part: part(index),
+        flags: HaveFlags::Push,
+        form: HaveForm::List,
+        holder_push: true,
+    };
+    queue.push_back(push(0));
+    queue.push_back(DataQueueItem::Part {
+        block_id: block,
+        stripe: 0,
+        part: part(0),
+    });
+    queue.push_back(push(1));
     assert_eq!(queue.cancel_push(block, 0), 1);
     assert_eq!(queue.cancel_push(block, 0), 0);
     assert!(matches!(
@@ -966,8 +1016,122 @@ fn fifo_queue_cancels_only_the_named_holder_push() {
     ));
     assert!(matches!(
         queue.pop_front(),
-        Some(DataQueueItem::Part { push: true, ref part, .. }) if part.index() == 1
+        Some(DataQueueItem::FlaggedPart { ref part, .. }) if part.index() == 1
     ));
+}
+
+/// A `Want` reply overtakes queued holder pushes, and replies
+/// keep their order, so the `WantEnd` still follows its part.
+#[test]
+fn fifo_queue_promotes_want_replies_in_order() {
+    let block = zakura_chain::block::Hash([1u8; 32]);
+    let encoded = encode_body(&Profile::TINY, &[7u8; 64], 2).expect("TINY body encodes");
+    let part = |index: usize| encoded.parts[index].clone();
+    let holder = |index: usize| DataQueueItem::FlaggedPart {
+        block_id: block,
+        stripe: 0,
+        part: part(index),
+        flags: HaveFlags::Plain,
+        form: HaveForm::List,
+        holder_push: true,
+    };
+    let mut queue = Bpv1FifoQueue::default();
+    queue.push_back(holder(0));
+    queue.push_back(holder(1));
+    queue.push_back(DataQueueItem::Part {
+        block_id: block,
+        stripe: 0,
+        part: part(2),
+    });
+    queue.push_back(DataQueueItem::WantEnd {
+        want_id: 3,
+        sent: 1,
+        reason: WantEndReason::Served,
+    });
+    let bytes = queue.part_bytes();
+    assert!(matches!(
+        queue.pop_for_write(),
+        Some(DataQueueItem::Part { ref part, .. }) if part.index() == 2
+    ));
+    assert_eq!(queue.part_bytes(), bytes - part(2).wire_payload().len());
+    assert!(matches!(
+        queue.pop_for_write(),
+        Some(DataQueueItem::WantEnd { want_id: 3, .. })
+    ));
+    assert!(
+        matches!(
+            queue.pop_for_write(),
+            Some(DataQueueItem::FlaggedPart { ref part, .. }) if part.index() == 0
+        ),
+        "only holder pushes remain, in order"
+    );
+}
+
+/// A holder queues its pushes to one peer in the peer's stripe
+/// rotation, so peers with different offsets get different first stripes.
+#[test]
+fn fifo_queue_rotates_holder_push_stripes_per_peer() {
+    let block = zakura_chain::block::Hash([1u8; 32]);
+    let encoded = encode_body(&Profile::TINY, &[7u8; 64], 2).expect("TINY body encodes");
+    let push = |stripe: u32| DataQueueItem::FlaggedPart {
+        block_id: block,
+        stripe,
+        part: encoded.parts[0].clone(),
+        flags: HaveFlags::Plain,
+        form: HaveForm::List,
+        holder_push: true,
+    };
+    let order = |offset: u32| {
+        let mut queue = Bpv1FifoQueue::default();
+        for stripe in [0, 1, 2] {
+            queue.push_holder_interleaved(push(stripe), offset, 3);
+        }
+        std::iter::from_fn(|| queue.pop_front())
+            .map(|item| match item {
+                DataQueueItem::FlaggedPart { stripe, .. } => stripe,
+                _ => unreachable!("only pushes were queued"),
+            })
+            .collect::<Vec<u32>>()
+    };
+    assert_eq!(order(0), [0, 1, 2]);
+    assert_eq!(order(1), [2, 0, 1]);
+    assert_eq!(order(2), [1, 2, 0]);
+}
+
+#[test]
+fn holder_rotation_preserves_reply_priority() {
+    let block_id = zakura_chain::block::Hash([1; 32]);
+    let encoded = encode_body(&Profile::TINY, &[7u8; 64], 2).unwrap();
+    let part = encoded.parts[0].clone();
+    let mut queue = Bpv1FifoQueue::default();
+    for stripe in [0, 1] {
+        queue.push_holder_interleaved(
+            DataQueueItem::FlaggedPart {
+                block_id,
+                stripe,
+                part: part.clone(),
+                flags: HaveFlags::Push,
+                form: HaveForm::List,
+                holder_push: true,
+            },
+            1,
+            2,
+        );
+    }
+    queue.push_back(DataQueueItem::Part {
+        block_id,
+        stripe: 0,
+        part,
+    });
+    assert!(matches!(
+        queue.pop_for_write(),
+        Some(DataQueueItem::Part { .. })
+    ));
+    for expected in [1, 0] {
+        assert!(
+            matches!(queue.pop_for_write(), Some(DataQueueItem::FlaggedPart { stripe, .. }) if stripe == expected)
+        );
+    }
 }
 
 #[test]

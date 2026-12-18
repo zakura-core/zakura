@@ -45,9 +45,11 @@ pub const DEFAULT_PART_RETENTION_BUDGET_BYTES: u64 = DEFAULT_PART_BUFFER_BYTES;
 /// Default BLAKE3 proof-verification concurrency per lane (`opt-3`).
 pub const DEFAULT_VERIFY_CONCURRENCY: usize = 8;
 
-/// Two jobs cover both stripes of an 8 MB block. Each job also runs
-/// columns in parallel on the shared Rayon pool.
-pub const DEFAULT_DECODE_CONCURRENCY: usize = 2;
+/// Default stripe-job permits, for decodes and re-encode checks together.
+/// A job runs on the blocking pool and codes its columns on Rayon's shared
+/// pool, so a permit adds no thread of its own: an extra job waits on that
+/// pool instead of waiting for a permit. Every B5–B8 fleet run used 4.
+pub const DEFAULT_DECODE_CONCURRENCY: usize = 4;
 
 /// Default maximum simultaneous BPv1 peer sessions: one for every connection a
 /// default node admits, ordinary peers plus preferred gateways.

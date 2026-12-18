@@ -1386,7 +1386,7 @@ impl Bpv1Service {
                 direct_copies: config.proposer_direct_copies,
                 source_first_push: config.proposer_source_first_push,
                 holder_policy: config.holder_policy,
-                max_degraded_holder_ppm: config.max_degraded_holder_ppm(),
+                max_degraded_holder_ppm: config.max_degraded_holder_ppm,
                 ..ProposerConfig::new(chain_id, local_node)
             })),
             sessions: Mutex::new(HashMap::new()),

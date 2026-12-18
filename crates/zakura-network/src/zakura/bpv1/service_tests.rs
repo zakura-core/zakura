@@ -123,26 +123,16 @@ fn pipeline_pulls_is_off_by_default_and_reaches_the_block_config() {
     assert!(block.pipeline_pulls);
 }
 
-/// `max_degraded_holder_fraction` parses from TOML, defaults to
-/// 0.2, and must be between 0 and 1. Old configs without it still parse.
 #[test]
-fn max_degraded_holder_fraction_parses_and_stays_in_bounds() {
+fn max_degraded_holder_ppm_parses_and_stays_in_bounds() {
     use super::config::ZakuraBpv1Config;
-    let old: ZakuraBpv1Config = toml::from_str("holder_policy = \"spread\"").unwrap();
-    assert_eq!(old.max_degraded_holder_ppm(), 200_000);
-    assert!(old.validate().is_ok());
-    let new: ZakuraBpv1Config = toml::from_str("max_degraded_holder_fraction = 0.25").unwrap();
-    assert_eq!(new.max_degraded_holder_ppm(), 250_000);
-    let mut bpv1 = new;
-    for (fraction, ok) in [
-        (0.0, true),
-        (1.0, true),
-        (-0.1, false),
-        (1.5, false),
-        (f64::NAN, false),
-    ] {
-        bpv1.max_degraded_holder_fraction = fraction;
-        assert_eq!(bpv1.validate().is_ok(), ok, "{fraction}");
+    let default: ZakuraBpv1Config = toml::from_str("").unwrap();
+    assert_eq!(default.max_degraded_holder_ppm, 200_000);
+    for ppm in [0, 250_000, 1_000_000, 1_000_001] {
+        let cfg: ZakuraBpv1Config =
+            toml::from_str(&format!("max_degraded_holder_ppm = {ppm}")).unwrap();
+        assert_eq!(cfg.max_degraded_holder_ppm, ppm);
+        assert_eq!(cfg.validate().is_ok(), ppm <= 1_000_000);
     }
 }
 

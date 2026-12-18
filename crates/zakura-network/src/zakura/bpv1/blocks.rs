@@ -1083,7 +1083,7 @@ impl NearbyRescue {
         done.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
         Self {
             nearby,
-            takes_tail: !proof_backed_up || block.repair_round > 0,
+            takes_tail: !proof_backed_up,
             proposer,
             done,
             seed: block.tiebreak_seed,
@@ -1128,7 +1128,7 @@ impl NearbyRescue {
         grants: &mut HashMap<NodeId, PlannedPull>,
     ) {
         if self.nearby.is_zero()
-            || !self.takes_tail
+            || (!self.takes_tail && st.repair_round == 0)
             || st.held_count.saturating_add(NEARBY_RESCUE_TAIL_PARTS) < coding.k
         {
             return;
@@ -1186,7 +1186,7 @@ impl NearbyRescue {
                     room_waiters.push(peer);
                     continue;
                 };
-                let rank = SupplierRank::new(paths, now, &arrival, ahead, &peer, self.seed);
+                let rank = SupplierRank::new(paths, part_bytes, &arrival, ahead, &peer, self.seed);
                 if best.is_none_or(|(_, b_rank, _)| rank < b_rank) {
                     best = Some((arrival, rank, peer));
                 }
@@ -1510,14 +1510,17 @@ struct SupplierRank {
 impl SupplierRank {
     fn new(
         paths: &PeerPaths,
-        now: Instant,
+        part_bytes: u64,
         arrival: &Arrival,
         ahead: u64,
         peer: &NodeId,
         seed: u64,
     ) -> Self {
         Self {
-            bucket: arrival.at.saturating_duration_since(now).as_nanos() / TIE_BUCKET.as_nanos(),
+            bucket: paths
+                .ranked_duration(peer, arrival, ahead.saturating_add(part_bytes))
+                .as_nanos()
+                / TIE_BUCKET.as_nanos(),
             degraded: paths.is_degraded(peer),
             ahead,
             tiebreak: peer_tiebreak(seed, peer),
@@ -1911,11 +1914,18 @@ impl ActiveBlock {
         if let Some((stripe, slot)) = self.meta.coding.split_index(charge.0) {
             if let Some(st) = self.stripes.get_mut(stripe as usize) {
                 *st.verifying.entry(slot).or_default() += 1;
-                // The rescued supplier delivered: its copy crossed the link.
+                // The copy crossed the link. Proof queue time belongs to us.
+                if st
+                    .incoming
+                    .get(&slot)
+                    .is_some_and(|p| p.sender == (charge.1, charge.2))
+                {
+                    st.incoming.remove(&slot);
+                }
                 if st
                     .rescued
                     .get(&slot)
-                    .is_some_and(|r| r.sender.0 == charge.1)
+                    .is_some_and(|r| r.sender == (charge.1, charge.2))
                 {
                     st.rescued.remove(&slot);
                 }
@@ -2370,6 +2380,10 @@ impl BlockTable {
         let mut step = BlockStep::default();
         self.paths.tick(now);
         self.step_input(now, input, &mut step);
+        step
+    }
+
+    fn record_misses(&mut self, now: Instant, step: &BlockStep) {
         // A late pull or push demotes its supplier at once. One
         // deadline is one miss: the slots of one late `Want` or push batch,
         // and the batch's `PushLate`, count once per peer.
@@ -2388,7 +2402,6 @@ impl BlockTable {
         for peer in late {
             self.paths.record_miss(peer, now);
         }
-        step
     }
 
     fn step_input(&mut self, now: Instant, input: BlockInput, step: &mut BlockStep) {
@@ -2504,6 +2517,9 @@ impl BlockTable {
                     reason,
                     step,
                 );
+                if reason == ReleaseReason::Late {
+                    self.record_misses(now, step);
+                }
                 let own: &[(block::Hash, u32)] = if released { &[(block_id, stripe)] } else { &[] };
                 self.plan_freed(now, peer, own, &peer_states, step);
             }
@@ -3596,10 +3612,9 @@ impl BlockTable {
         // A nearby `BlockDone` peer serves source slots before repair.
         let rescues = peer != block.meta.proposer_node
             && is_nearby(&self.paths, &peer, self.config.nearby_backup_pull_rtt);
-        if block.repair_round == 0 && !rescues {
-            return;
-        }
-        let stripes: Vec<u32> = (0..block.meta.coding.stripes).collect();
+        let stripes: Vec<u32> = (0..block.meta.coding.stripes)
+            .filter(|&stripe| rescues || block.stripes[stripe as usize].repair_round > 0)
+            .collect();
         self.plan_stripes(now, block_id, &stripes, peer_states, step);
     }
 
@@ -3761,6 +3776,11 @@ impl BlockTable {
 
         let mut replan: Vec<(block::Hash, u32)> = Vec::new();
         for (&block_id, block) in &mut self.blocks {
+            if block.phase == BlockPhase::Verifying {
+                for stripe in &mut block.stripes {
+                    stripe.rescued.retain(|_, rescued| !ended(rescued.sender));
+                }
+            }
             if block.phase != BlockPhase::Collecting {
                 continue;
             }
@@ -4077,7 +4097,7 @@ impl BlockTable {
                 return true;
             }
             let distant_tail = !nearby.is_zero()
-                && (!proof_backed_up || block.repair_round > 0)
+                && (!proof_backed_up || st.repair_round > 0)
                 && st.held_count.saturating_add(NEARBY_RESCUE_TAIL_PARTS) >= k
                 && st
                     .incoming
@@ -4122,13 +4142,6 @@ impl BlockTable {
         }
         let coding = block.meta.coding;
         let part_bytes = u64::from(coding.part_bytes);
-        // decision-20: a repair round may also ask any `BlockDone` peer.
-        let mut done_peers: Vec<NodeId> = if block.repair_round > 0 {
-            block.done_peers.iter().copied().collect()
-        } else {
-            Vec::new()
-        };
-        done_peers.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
         let nearby = self.config.nearby_backup_pull_rtt;
         let rescue = NearbyRescue::new(&self.paths, block, nearby, proof_backed_up);
         let seed = block.tiebreak_seed;
@@ -4139,16 +4152,26 @@ impl BlockTable {
         if st.assemblable || st.decoding() {
             return;
         }
+        // decision-20: a repair round may also ask any `BlockDone` peer.
+        let mut done_peers: Vec<NodeId> = if st.repair_round > 0 {
+            block.done_peers.iter().copied().collect()
+        } else {
+            Vec::new()
+        };
+        done_peers.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
         let mut grants: HashMap<NodeId, PlannedPull> = HashMap::new();
         rescue.take_distant_tail(now, &self.paths, st, &coding, room, &mut grants);
         let already = st.held_count.saturating_add(st.pending_count());
         let mut needed = coding.k.saturating_sub(already);
 
+        // Only the winner spends room. Keep other suppliers' estimates
+        // across slots and grants in this plan, including full windows.
+        let mut ranks = HashMap::new();
         while needed > 0 && !room.is_empty() {
             // Find the best `(slot, peer)` pair across all open slots:
             // earliest arrival bucket, then source before parity
-            // (`decision-10`), then slot, then the supplier rank.
-            let mut best: Option<((u128, bool, u32, SupplierRank), Arrival, u32, NodeId)> = None;
+            // (`decision-10`), then supplier rank, then slot.
+            let mut best: Option<((u128, bool, SupplierRank, u32), Arrival, u32, NodeId)> = None;
 
             for slot in 0..coding.n {
                 if !st.open(slot, coding.k) {
@@ -4164,18 +4187,27 @@ impl BlockTable {
                     if tried.contains(&peer) {
                         continue;
                     }
-                    let Some(&(ahead, window, _)) = room.get(&peer) else {
+                    let Some((arrival, rank)) = *ranks.entry(peer).or_insert_with(|| {
+                        let &(ahead, window, _) = room.get(&peer)?;
+                        if window == 0 {
+                            return None;
+                        }
+                        let arrival = self
+                            .paths
+                            .arrival_with_room(&peer, ahead, part_bytes, now)?;
+                        let rank = SupplierRank::new(
+                            &self.paths,
+                            part_bytes,
+                            &arrival,
+                            ahead,
+                            &peer,
+                            seed,
+                        );
+                        Some((arrival, rank))
+                    }) else {
                         continue;
                     };
-                    if window == 0 {
-                        continue;
-                    }
-                    let Some(arrival) = self.paths.arrival_with_room(&peer, ahead, part_bytes, now)
-                    else {
-                        continue;
-                    };
-                    let rank = SupplierRank::new(&self.paths, now, &arrival, ahead, &peer, seed);
-                    let key = (rank.bucket, slot >= coding.k, slot, rank);
+                    let key = (rank.bucket, slot >= coding.k, rank, slot);
                     if best.as_ref().is_none_or(|(b_key, ..)| key < *b_key) {
                         best = Some((key, arrival, slot, peer));
                     }
@@ -4186,6 +4218,7 @@ impl BlockTable {
                 break;
             };
 
+            ranks.remove(&peer);
             let Some((ahead, window, session_gen)) = room.get_mut(&peer) else {
                 break;
             };
@@ -4274,7 +4307,7 @@ impl BlockTable {
                 PartAuth::Seed if st.pushed.contains(&slot) => PartSource::Seed,
                 PartAuth::Seed => PartSource::Direct,
                 PartAuth::Push => PartSource::Push,
-                PartAuth::Want(_) if block.repair_round > 0 => PartSource::Repair,
+                PartAuth::Want(_) if st.repair_round > 0 => PartSource::Repair,
                 PartAuth::Want(_) => PartSource::Pull,
             };
             if !st.store(slot, coding.k, part) {
@@ -4333,17 +4366,10 @@ impl BlockTable {
             if st.held_count == coding.k && st.job.is_none() {
                 st.claims.clear();
                 st.incoming.clear();
-                // `StripeDone` stops a supplier's unsent parts (bpv1-38), so
-                // a rescued supplier stays judged only when a copy it had
-                // not written by then could not have arrived in time anyway.
-                let paths = &self.paths;
-                st.rescued.retain(|_, rescued| {
-                    let rtt = paths
-                        .get(&rescued.sender.0)
-                        .and_then(|e| e.min_rtt)
-                        .unwrap_or_default();
-                    rescued.late_at.is_some_and(|at| at <= now + rtt)
-                });
+                // After StripeDone we discard even on-time copies before
+                // charging them. Only deadlines already due can count.
+                st.rescued
+                    .retain(|_, rescued| rescued.late_at.is_some_and(|at| at <= now));
                 step.events
                     .push(BlockEvent::StripeReachedK { block_id, stripe });
                 step.outputs
@@ -4796,6 +4822,7 @@ impl BlockTable {
                 }
             }
         }
+        self.record_misses(now, step);
         // 3. Repair rounds repeat on stall; the monotonic deadline alone ends them (bpv1-57, decision-17).
         let mut to_fallback: Vec<block::Hash> = Vec::new();
         let mut to_repair: Vec<(block::Hash, u32)> = Vec::new();

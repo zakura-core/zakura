@@ -2,7 +2,9 @@
 //! messages.
 //!
 //! The data stream carries `Have` and `Tx`, so a peer learns of new
-//! transactions only as fast as it drains bodies. The state stream carries
+//! transactions only as fast as it drains bodies. A `Have` names each
+//! transaction with its size and fee, so a node can rank a peer's
+//! transactions by fee rate before it fetches them. The state stream carries
 //! `Hello`, `GetTxs` and `NotFound`, so this node's wants never wait behind
 //! its uploads. A `GetTxs` is answered on either stream: `Tx` on the data
 //! stream, `NotFound` on the state stream.
@@ -10,18 +12,20 @@
 use std::time::Duration;
 
 use zakura_chain::{
+    amount::{Amount, NonNegative},
     serialization::ZcashSerialize,
     transaction::{AuthDigest, Hash, UnminedTx, UnminedTxId, WtxId},
 };
 
 use crate::zakura::{
-    wire_codec::{BoundedReader, LeU16, LeU32, List, Wire, WireError, WireMessage},
+    wire_codec::{BoundedReader, LeU16, LeU32, LeU64, List, Wire, WireError, WireMessage},
     ByteRate, Cadence, Frame, MessageRole, MessageRule, PayloadLen, ReactorBudget, Stream,
     StreamQueueDepths,
 };
 
-/// Capability bit for `tx-relay`.
-pub const ZAKURA_CAP_TX_RELAY: u64 = 1 << 11;
+/// Capability bit for `tx-relay` (stream version 2). Bit `1 << 11`
+/// identified version 1, whose `Have` carried no fee. Do not reuse it.
+pub const ZAKURA_CAP_TX_RELAY: u64 = 1 << 14;
 
 /// The data stream's kind: `Have` and `Tx`.
 pub const TX_RELAY_DATA_KIND: u16 = 9;
@@ -60,9 +64,9 @@ pub(crate) fn tx_frame(id: UnminedTxId, transaction: &UnminedTx) -> Option<Frame
 }
 
 /// The most payload bytes a `Have` of `entries` ids takes: a count of at
-/// most 3 bytes, then 68 bytes for each id and its size.
+/// most 3 bytes, then each entry.
 pub(crate) const fn have_payload_bound(entries: usize) -> usize {
-    3 + entries * 68
+    3 + entries * HaveEntry::MAX_LEN
 }
 
 /// The bytes of an exact id on the wire: the mined id, then the
@@ -150,10 +154,34 @@ impl Wire for TxBody {
     }
 }
 
+/// A transaction's fee in zatoshis: the full fee its verification found,
+/// before the block's aggregate fee split. At most `MAX_MONEY`.
+#[derive(Debug)]
+pub(crate) enum FeeItem {}
+
+impl Wire for FeeItem {
+    type Value = Amount<NonNegative>;
+    const MIN_LEN: usize = 8;
+    const MAX_LEN: usize = 8;
+
+    fn max_heap_bytes(_input_len: usize) -> usize {
+        0
+    }
+
+    fn encode(value: &Amount<NonNegative>, out: &mut Vec<u8>) -> Result<(), WireError> {
+        LeU64::encode(&u64::from(*value), out)
+    }
+
+    fn decode(reader: &mut BoundedReader<'_>) -> Result<Amount<NonNegative>, WireError> {
+        Amount::try_from(LeU64::decode(reader)?)
+            .map_err(|_| WireError::OutOfRange("transaction fee"))
+    }
+}
+
 /// `Hello`: requests the sender serves at once, and its largest transaction.
 type HelloPayload = (LeU16, LeU32);
-/// One announced id and its serialized size.
-type HaveEntry = (TxIdItem, LeU32);
+/// One announced id, its serialized size and its fee.
+type HaveEntry = (TxIdItem, LeU32, FeeItem);
 /// `Have`: 1 to 1,024 announced ids.
 type HavePayload = List<HaveEntry, 1, MAX_HAVE_ENTRIES>;
 /// `Tx`: the requested id, then its body.
@@ -174,12 +202,12 @@ const HELLO: MessageRule = MessageRule {
     },
 };
 
-/// `Have`'s byte rate: 256 KB a second, about 3,800 ids, far above Zcash's
+/// `Have`'s byte rate: 256 KB a second, about 3,400 ids, far above Zcash's
 /// transaction rate. A sender opens with 8,000 entries and holds at most
 /// 512 KiB of paid frames unwritten. *Provisional.*
 pub const HAVE_RATE: ByteRate = ByteRate {
     bytes_per_second: 256_000,
-    opening_allowance: 8_000 * 68,
+    opening_allowance: 8_000 * 76,
     sender_allowance: 512 * 1024,
 };
 
@@ -263,7 +291,7 @@ pub(crate) const TX_RELAY_STATE_BUDGET: ReactorBudget = ReactorBudget {
 pub const TX_RELAY_STREAMS: [Stream; 2] = [
     Stream {
         kind: TX_RELAY_DATA_KIND,
-        version: 1,
+        version: 2,
         frame_cap: DATA_FRAME_CAP,
         capability: ZAKURA_CAP_TX_RELAY,
         messages: Some(&[HAVE, TX]),
@@ -277,7 +305,7 @@ pub const TX_RELAY_STREAMS: [Stream; 2] = [
     },
     Stream {
         kind: TX_RELAY_STATE_KIND,
-        version: 1,
+        version: 2,
         frame_cap: STATE_FRAME_CAP,
         capability: ZAKURA_CAP_TX_RELAY,
         messages: Some(&[HELLO, GET_TXS, NOT_FOUND]),
@@ -301,8 +329,8 @@ pub enum TxRelayMessage {
         /// The sender's largest transaction, in bytes.
         max_tx_bytes: u32,
     },
-    /// Announced ids with their serialized sizes.
-    Have(Vec<(UnminedTxId, u32)>),
+    /// Announced ids with their serialized sizes and fees.
+    Have(Vec<(UnminedTxId, u32, Amount<NonNegative>)>),
     /// A request for one exact id.
     GetTxs(UnminedTxId),
     /// The requested id and its body.

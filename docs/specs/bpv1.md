@@ -1589,10 +1589,12 @@ push. A direct copy can cross the holder push of the same part; the receiver
 drops the second copy as surplus.
 
 The proposer queues each neighbour's deal-1 and deal-2 seeds after its
-`HeaderMeta`. A neighbour's seeds take their stripes in turn, each stripe in
-plan order, so no stripe waits for another to finish on the proposer's link.
-The leading stripe rotates across the neighbours that hold seeds of more than
-one stripe. It releases that neighbour's direct copies once the
+`HeaderMeta`. For each neighbour the planner queues source seeds before
+parity seeds. Each class takes the stripes in turn and preserves plan
+order within a stripe. The leading stripe rotates independently for each
+class across neighbours with seeds from multiple stripes. The session
+sends relay seeds before other seeds, so a relay parity seed can still
+precede a deal-2 source copy. It releases that neighbour's direct copies once the
 connection's data writer has nothing queued or in flight, so they follow the
 neighbour's own seeds and wait for no other connection. Each release takes up
 to `COPY_BATCH` copies, each behind its own one-index push-flagged `Have`. Before each copy the

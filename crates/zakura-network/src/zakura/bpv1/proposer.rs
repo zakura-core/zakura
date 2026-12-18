@@ -718,16 +718,16 @@ pub fn queue_seeds(
     let part = |seed: &PlannedSeed| parts[seed.index as usize].clone();
     let mut copies = by_peer(&plan.direct);
     let mut outputs = Vec::new();
-    let mut leading_stripe = 0;
+    let (mut source_lead, mut parity_lead) = (0, 0);
     let parity = |seed: &PlannedSeed| {
         coding
             .split_index(seed.index)
             .is_some_and(|(_, slot)| slot >= coding.k)
     };
     for (peer, seeds) in by_peer(&plan.covering) {
-        let mut seeds = interleave_stripes(coding, seeds, &mut leading_stripe);
-        // A stable sort keeps each class in its stripe turns.
-        seeds.sort_by_key(parity);
+        let (parity_seeds, sources) = seeds.into_iter().partition(parity);
+        let mut seeds = interleave_stripes(coding, sources, &mut source_lead);
+        seeds.extend(interleave_stripes(coding, parity_seeds, &mut parity_lead));
         let copies = copies
             .iter()
             .position(|(p, _)| *p == peer)
@@ -1225,71 +1225,34 @@ pub(super) fn seed_plan_with_options(
         }
     }
 
-    // deal-2: survive the loss of any one neighbour (bpv1-67). Losing a
-    // neighbour costs a stripe exactly the parts it alone holds, so the
-    // others keep `distinct - sole` of them.
+    // Deal 1 gives each non-padding part to exactly one neighbour.
+    // Losing that neighbour leaves k parts if it holds at most n - k.
+    // Select all excess indices before giving copies to other shares.
     if shares.len() >= 2 {
-        // How many neighbours hold each part, and each neighbour's parts
-        // by stripe in ascending index order.
-        let mut holder_count: HashMap<u32, u32> = HashMap::new();
-        let mut held_by_stripe: Vec<Vec<Vec<u32>>> = Vec::with_capacity(shares.len());
-        // Widening u32 to usize is lossless on supported targets.
-        let stripes = coding.stripes as usize;
-        for share in &shares {
-            let mut by_stripe = vec![Vec::new(); stripes];
-            for &index in &share.held {
-                *holder_count.entry(index).or_insert(0) += 1;
-                by_stripe[stripe_of(index) as usize].push(index);
-            }
-            for indices in &mut by_stripe {
-                indices.sort_unstable();
-            }
-            held_by_stripe.push(by_stripe);
-        }
-        // Widening u32 to usize is lossless on supported targets.
+        let mut copies = Vec::new();
         for stripe in 0..coding.stripes {
-            let real: Vec<u32> = parts
-                .iter()
-                .copied()
-                .filter(|&index| stripe_of(index) == stripe)
-                .collect();
-            // Widening usize to u32 is lossless: a stripe has at most `MAX_N` parts.
-            let padding = n - real.len() as u32;
-            // deal-2 copies only held parts, so the distinct count stays put.
-            let distinct = real
-                .iter()
-                .filter(|index| holder_count.contains_key(index))
-                .count();
-            for lost in 0..shares.len() {
-                loop {
-                    let mut sole = held_by_stripe[lost][stripe as usize]
-                        .iter()
-                        .copied()
-                        .filter(|index| holder_count.get(index) == Some(&1));
-                    let Some(index) = sole.next() else {
-                        break;
-                    };
-                    let sole = 1 + sole.count();
-                    // Widening usize to u32 is lossless: a stripe has at most `MAX_N` parts.
-                    if (distinct - sole) as u32 + padding >= k {
-                        break;
-                    }
-                    let lost_peer = shares[lost].peer;
-                    let at = earliest(&shares, index, &|share| share.peer != lost_peer)
-                        .expect("deal-2 runs with at least two neighbours");
-                    shares[at].give(coding, index, false);
-                    *holder_count.entry(index).or_insert(0) += 1;
-                    let given = &mut held_by_stripe[at][stripe as usize];
-                    let slot = given.binary_search(&index).unwrap_or_else(|slot| slot);
-                    given.insert(slot, index);
-                    plan.covering.push(PlannedSeed {
-                        peer: shares[at].peer,
-                        index,
-                        pushed: false,
-                        deal: SeedDeal::Two,
-                    });
+            for share in &shares {
+                let excess = share.held_in[stripe as usize].saturating_sub(parity);
+                if excess == 0 {
+                    continue;
                 }
+                let indices = (0..n)
+                    .filter_map(|slot| coding.wire_index(stripe, slot))
+                    .filter(|index| share.held.contains(index))
+                    .take(excess as usize);
+                copies.extend(indices.map(|index| (share.peer, index)));
             }
+        }
+        for (lost, index) in copies {
+            let at = earliest(&shares, index, &|share| share.peer != lost)
+                .expect("deal-2 runs with at least two neighbours");
+            shares[at].give(coding, index, false);
+            plan.covering.push(PlannedSeed {
+                peer: shares[at].peer,
+                index,
+                pushed: false,
+                deal: SeedDeal::Two,
+            });
         }
     }
 

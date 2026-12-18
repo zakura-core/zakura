@@ -4332,7 +4332,7 @@ fn queue_seeds_takes_stripes_in_turn_for_any_stripe_count() {
         let peers: Vec<NodeId> = (2..5).map(node_id).collect();
         let plan = seed_plan(&coding, local, &peers, &PeerPaths::new(), false, false);
         let outputs = queue_seeds(block::Hash([0x5A; 32]), &coding, &plan, &encoded.parts);
-        let mut multi_stripe = 0u32;
+        let mut multi_stripe = [0u32; 2];
         for (output, (peer, planned)) in outputs.iter().zip(by_peer(&plan.covering)) {
             let ProposerOutput::QueueSeeds {
                 peer: queued_peer,
@@ -4345,33 +4345,36 @@ fn queue_seeds_takes_stripes_in_turn_for_any_stripe_count() {
             assert_eq!(*queued_peer, peer);
             let queued: Vec<u32> = seeds.iter().map(|seed| seed.part.index()).collect();
 
-            // Each stripe keeps its planned order. The turns start at the
-            // rotating lead, or the next stripe the neighbour holds.
-            let mut by_stripe: Vec<Vec<u32>> = vec![Vec::new(); stripes as usize];
-            for seed in &planned {
-                by_stripe[stripe(seed.index) as usize].push(seed.index);
-            }
-            let held = by_stripe.iter().filter(|s| !s.is_empty()).count();
-            let lead = if held > 1 {
-                multi_stripe += 1;
-                (multi_stripe - 1) % stripes
-            } else {
-                0
-            };
             let mut expected = Vec::new();
-            for round in 0..by_stripe.iter().map(Vec::len).max().unwrap_or(0) {
-                for turn in 0..stripes {
-                    if let Some(&index) = by_stripe[((lead + turn) % stripes) as usize].get(round) {
-                        expected.push(index);
+            for (class, turns) in multi_stripe.iter_mut().enumerate() {
+                let mut by_stripe = vec![Vec::new(); stripes as usize];
+                for seed in &planned {
+                    let slot = coding.split_index(seed.index).unwrap().1;
+                    if usize::from(slot >= coding.k) == class {
+                        by_stripe[stripe(seed.index) as usize].push(seed.index);
+                    }
+                }
+                let lead = *turns % stripes;
+                if by_stripe.iter().filter(|s| !s.is_empty()).count() > 1 {
+                    *turns += 1;
+                }
+                for round in 0..by_stripe.iter().map(Vec::len).max().unwrap_or(0) {
+                    for turn in 0..stripes {
+                        if let Some(&index) =
+                            by_stripe[((lead + turn) % stripes) as usize].get(round)
+                        {
+                            expected.push(index);
+                        }
                     }
                 }
             }
-            let parity = |index: &u32| coding.split_index(*index).unwrap().1 >= coding.k;
-            expected.sort_by_key(parity);
             assert_eq!(queued, expected, "{stripes} stripes");
         }
         if stripes > 1 {
-            assert!(multi_stripe > 1, "several neighbours hold several stripes");
+            assert!(
+                multi_stripe.iter().sum::<u32>() > 1,
+                "several neighbours hold several stripes"
+            );
         }
     }
 }
@@ -4392,12 +4395,16 @@ fn queue_seeds_puts_parity_after_every_source_seed() {
         pushed: true,
         deal: SeedDeal::One,
     };
-    // Stripe 0 leads the turns, so without the source-first order its
-    // parity seed would go before stripe 1's source seed.
-    let parity = seed(0, coding.k);
-    let source = seed(1, 0);
+    // Stripe 0 has two extra sources. Rotating before separating the
+    // classes would queue both parity parts of stripe 1 together.
     let plan = SeedPlan {
-        covering: vec![parity, source],
+        covering: vec![
+            seed(0, 0),
+            seed(0, 1),
+            seed(0, coding.k),
+            seed(1, coding.k),
+            seed(1, coding.k + 1),
+        ],
         ..SeedPlan::default()
     };
     let outputs = queue_seeds(block::Hash([0x5A; 32]), &coding, &plan, &encoded.parts);
@@ -4405,7 +4412,10 @@ fn queue_seeds_puts_parity_after_every_source_seed() {
         unreachable!("one neighbour gets one QueueSeeds");
     };
     let queued: Vec<u32> = seeds.iter().map(|seed| seed.part.index()).collect();
-    assert_eq!(queued, vec![source.index, parity.index]);
+    assert_eq!(
+        queued,
+        vec![0, 1, coding.k, coding.n + coding.k, coding.n + coding.k + 1]
+    );
 }
 
 /// decision-19 seed plan: deal-1 pushes every part once within the `n − k`

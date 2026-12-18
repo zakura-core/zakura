@@ -1574,9 +1574,7 @@ many as there are pushed parts. It prices each holder's fanout to every
 expected recipient with the loss above the median peer loss, at no more than a
 fixed aggregate egress rate. It deals the pushed parts slot by slot across the
 stripes and queues the seeds of the longest links first. The cap and deal-2
-stay as above, so bpv1-67 holds and nodes interoperate. The proposer applies
-the same seed time cutoff as `legacy` when the remaining peers cover each
-stripe at three parts per peer and number at least `k / 2`. Under `spread`, the
+stay as above, so bpv1-67 holds and nodes interoperate. Under `spread`, the
 proposer leaves out degraded neighbours, whose path loss exceeds the median
 peer loss by more than `holder_max_loss_ppm` or who recently missed three
 pull or push deadlines, when the healthy neighbours number at least `k / 2`

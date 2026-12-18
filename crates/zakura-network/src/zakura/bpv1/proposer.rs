@@ -868,12 +868,6 @@ pub fn seed_plan(
 /// `Spread` falls back to degraded holders.
 const MAX_HEALTHY_HOLDER_CAP: u32 = 3;
 
-fn covers_stripe(count: usize, pushed_per_stripe: u32, k: u32) -> bool {
-    let count = count as u64;
-    count.saturating_mul(u64::from(MAX_HEALTHY_HOLDER_CAP)) >= u64::from(pushed_per_stripe)
-        && count >= u64::from(k / 2).max(1)
-}
-
 /// `Spread`'s holders without the degraded peers ([`PeerPaths::is_degraded`])
 /// when the healthy ones can push every stripe's `pushed_per_stripe` parts
 /// at most [`MAX_HEALTHY_HOLDER_CAP`] each and number at least `k / 2`.
@@ -922,7 +916,12 @@ fn healthy_holders(
         .copied()
         .filter(|peer| !excluded.contains(peer))
         .collect();
-    if !covers_stripe(healthy.len(), pushed_per_stripe, k) {
+    // Widening usize to u64 is lossless on supported targets.
+    let count = healthy.len() as u64;
+    let covers = count.saturating_mul(u64::from(MAX_HEALTHY_HOLDER_CAP))
+        >= u64::from(pushed_per_stripe)
+        && count >= u64::from(k / 2).max(1);
+    if !covers {
         return (holders, audit);
     }
     audit.excluded_total = excluded.len();
@@ -1049,13 +1048,7 @@ pub(super) fn seed_plan_with_options(
         let target = to_push
             .len()
             .max(pushed_per_stripe.div_ceil(parity.max(1)) as usize);
-        let timely = paths.eligible_seed_peers(&unique, share_bytes);
-        let candidates = if covers_stripe(timely.len(), pushed_per_stripe, k) {
-            &timely
-        } else {
-            &unique
-        };
-        let ordered = paths.spread_seed_peers(candidates, share_bytes, target);
+        let ordered = paths.spread_seed_peers(&unique, share_bytes, target);
         let (healthy, exclusion) = healthy_holders(
             paths,
             ordered,

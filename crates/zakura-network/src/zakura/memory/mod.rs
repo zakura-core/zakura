@@ -23,6 +23,7 @@ mod config;
 mod credit;
 pub mod draft;
 mod peer_pool;
+mod plan;
 mod pool;
 #[cfg(test)]
 mod tests;

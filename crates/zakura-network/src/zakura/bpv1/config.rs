@@ -45,9 +45,9 @@ pub const DEFAULT_PART_RETENTION_BUDGET_BYTES: u64 = DEFAULT_PART_BUFFER_BYTES;
 /// Default BLAKE3 proof-verification concurrency per lane (`opt-3`).
 pub const DEFAULT_VERIFY_CONCURRENCY: usize = 8;
 
-/// Default Reed–Solomon decode/re-encode worker concurrency. Every B5–B8
-/// fleet run used 4.
-pub const DEFAULT_DECODE_CONCURRENCY: usize = 4;
+/// Two jobs cover both stripes of an 8 MB block. Each job also runs
+/// columns in parallel on the shared Rayon pool.
+pub const DEFAULT_DECODE_CONCURRENCY: usize = 2;
 
 /// Default maximum simultaneous BPv1 peer sessions: one for every connection a
 /// default node admits, ordinary peers plus preferred gateways.
@@ -270,6 +270,21 @@ impl Default for ZakuraBpv1Config {
 }
 
 impl ZakuraBpv1Config {
+    pub(super) fn proposer_config(
+        &self,
+        chain_id: [u8; 32],
+        local_node: zakura_quic::NodeId,
+    ) -> super::proposer::ProposerConfig {
+        super::proposer::ProposerConfig {
+            chain_id,
+            local_node,
+            direct_copies: self.proposer_direct_copies,
+            source_first_push: self.proposer_source_first_push,
+            holder_policy: self.holder_policy,
+            max_degraded_holder_ppm: self.max_degraded_holder_ppm,
+        }
+    }
+
     /// Validates that configured bounds are non-zero and self-consistent.
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.max_sessions == 0 {

@@ -23,13 +23,14 @@ use zakura_quic::NodeId;
 use zakura_rt::time::Instant;
 
 use super::{
-    BlockConfig, BlockInput, BlockOutput, BlockTable, HeaderAdmissionResult, MetaEnvelope,
-    PullPeerState, ReleaseReason, VerifierVerdict, WorkId,
+    BlockInput, BlockOutput, BlockTable, HeaderAdmissionResult, MetaEnvelope, PullPeerState,
+    ReleaseReason, VerifierVerdict, WorkId,
 };
 use crate::zakura::bpv1::{
     close::Bpv1CloseRow,
     codec::decode_and_check_stripe,
     commitment::CoinbaseBinding,
+    config::{HavePacing, ZakuraBpv1Config},
     fuzz::{
         fuzz_node, geometries,
         quality::{hit_block_step, phase_name, Reached},
@@ -198,7 +199,7 @@ pub fn replay_bpv1_block_bytes(bytes: &[u8]) -> BlockReplaySummary {
     } else {
         Profile::TINY
     };
-    let mut config = BlockConfig::for_profile(profile);
+    let mut config = ZakuraBpv1Config::default().block_config(profile, HavePacing::default());
     if head & 0x80 != 0 {
         config.max_concurrent_blocks = 2;
         config.part_buffer_bytes = u64::from(profile.s_max);

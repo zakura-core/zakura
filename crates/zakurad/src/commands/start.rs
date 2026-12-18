@@ -500,6 +500,9 @@ impl StartCmd {
     /// Resolves `[memory] budget` (probing host and cgroup limits for `"auto"`),
     /// publishes `zakura.memory.budget_bytes{source}`, and derives `B` for `zakura-network`
     /// (`02 §2`, `03 §5`, decision-2).
+    ///
+    /// A fixed budget probes too, best effort, and warns when the budget is
+    /// above the detected limit.
     fn resolve_memory_budget(
         config: &ZakuradConfig,
     ) -> Result<zakura_network::zakura::memory::ResolvedMemoryBudget, Report> {
@@ -508,7 +511,19 @@ impl StartCmd {
             zakura_network::zakura::memory::MemoryBudget::Auto => {
                 (auto_host_budget_bytes(detect_host_memory())?, "auto")
             }
-            zakura_network::zakura::memory::MemoryBudget::Fixed(size) => (size.bytes(), "config"),
+            zakura_network::zakura::memory::MemoryBudget::Fixed(size) => {
+                if let Some(detected_bytes) =
+                    limit_below_fixed_budget(size.bytes(), detect_host_memory())
+                {
+                    warn!(
+                        budget_bytes = size.bytes(),
+                        detected_bytes,
+                        "[memory] budget is above the memory this host or its cgroup allows, \
+                         so the node can be throttled or killed before it reaches its budget"
+                    );
+                }
+                (size.bytes(), "config")
+            }
         };
         metrics::gauge!("zakura.memory.budget_bytes", "source" => source)
             .set(host_budget_bytes as f64);
@@ -2228,6 +2243,14 @@ fn auto_host_budget_bytes(probe: Result<HostMemory, Report>) -> Result<u64, Repo
         }
         ProcessCgroup::Absent | ProcessCgroup::Mapped => Ok(host.budget_bytes()),
     }
+}
+
+/// The detected memory limit, when a fixed `[memory] budget` of
+/// `budget_bytes` exceeds it. A failed probe gives `None`: a fixed budget is
+/// the workaround where the probe fails.
+fn limit_below_fixed_budget(budget_bytes: u64, probe: Result<HostMemory, Report>) -> Option<u64> {
+    let detected_bytes = probe.ok()?.budget_bytes();
+    (budget_bytes > detected_bytes).then_some(detected_bytes)
 }
 
 /// `error`, with how to set `[memory] budget` explicitly instead.

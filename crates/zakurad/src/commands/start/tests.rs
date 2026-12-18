@@ -3,7 +3,8 @@ use tokio_util::sync::CancellationToken;
 use zakura_chain::{block, miner_mesh::GatewayId};
 
 use super::{
-    auto_host_budget_bytes, error_exit_status, supervise_block_sync_driver, NodeTasks, StartCmd,
+    auto_host_budget_bytes, error_exit_status, limit_below_fixed_budget,
+    supervise_block_sync_driver, NodeTasks, StartCmd,
 };
 use crate::components::{
     memory_probe::{HostMemory, ProcessCgroup},
@@ -1186,6 +1187,25 @@ fn unmapped_cgroup_names_memory_budget_setting() {
     };
     let error = auto_host_budget_bytes(Ok(host)).unwrap_err().to_string();
     assert!(error.contains("[memory] budget"), "{error}");
+}
+
+/// A fixed budget warns when it is above the detected budget limit, and
+/// ignores a failed probe.
+#[test]
+fn fixed_budget_warns_above_the_detected_limit() {
+    let host = || {
+        Ok(HostMemory {
+            hard_bytes: 24 * GIB,
+            high_bytes: Some(12 * GIB),
+            cgroup: ProcessCgroup::Mapped,
+        })
+    };
+    assert_eq!(limit_below_fixed_budget(16 * GIB, host()), Some(12 * GIB));
+    assert_eq!(limit_below_fixed_budget(12 * GIB, host()), None);
+    assert_eq!(
+        limit_below_fixed_budget(16 * GIB, Err(eyre!("unsupported platform"))),
+        None
+    );
 }
 
 /// The budget governs only the v2 stack (`02 §2`): a legacy node starts with a

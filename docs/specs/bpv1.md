@@ -53,7 +53,8 @@ the BPv1 implementation decisions:
   batched like other `Have`s. The proposer never pulls these parts. Its trace
   then records when each neighbour obtained each part.
 - **Estimate-based repair (decision-22):** Repair starts after `SLOW_X` × one
-  part's estimated arrival time without progress, doubling per round. The first
+  part's estimated arrival time without progress, at least 250 ms, doubling per
+  round. The first
   repair round releases the body claim, so native block sync races.
 - **Arrival-ordered pull planning & liveness (decision-3, decision-12):** Pulls
   and seed plans compare estimated arrival time `now + rtt + (ahead + bytes) / bw`
@@ -1277,7 +1278,7 @@ Recovery follows a fixed ladder. A block's recovery state never moves backward.
    pull.
 2. **Repair.** After the stall interval without a new verified part of the
    block, the node enters repair. The stall interval is `SLOW_X` times one
-   part's estimated arrival through the median path, at least 1 ms
+   part's estimated arrival through the median path, at least 250 ms
    (decision-22). The first repair round releases the body claim once, so
    native block sync races the block; the first commit wins. For each undecoded stripe it sends `Want`s for
    `k - held - pending` parts, with the missing indices split disjointly across
@@ -1677,7 +1678,7 @@ registry.
 
 | Parameter | Reference value | Meaning and authority |
 | --- | --- | --- |
-| Stall interval; `STALL_BACKOFF` | `SLOW_X` × one part's estimated arrival (decision-22); 2.0 | Recovery; the reconstruction deadline is the only bound (decision-17). |
+| Stall interval; `STALL_BACKOFF` | `SLOW_X` × one part's estimated arrival, at least 250 ms (decision-22); 2.0 | Recovery; the reconstruction deadline is the only bound (decision-17). |
 | Metadata grace; `META_GRACE_FLOOR`; `META_GRACE_MAX` | `2 ×` median path RTT + `META_GRACE_FLOOR`, at most `META_GRACE_MAX`; 250 ms; 1 s | How long native block sync reserves a body in BPv1's window for its `HeaderMeta`. One round trip for the header and one for the metadata. A peer can delay its packets to raise its measured RTT, so the grace stops at `META_GRACE_MAX`. |
 | Reconstruction deadline | 15 s | Monotonic from metadata admission. |
 | Verification deadline | 120 s | Monotonic from the first verifier submission. The verifier's wait for another delivery's pending commit. |

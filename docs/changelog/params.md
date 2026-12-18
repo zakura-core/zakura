@@ -32,6 +32,7 @@ Keep entries **newest-first**. Each row records:
 
 | Parameter | Location | Old → New | PR | Why |
 | --- | --- | --- | --- | --- |
+| `STALL_BASE_FLOOR` | `crates/zakura-network/src/zakura/bpv1/blocks.rs` | first repair round after `SLOW_X` × one part's estimate, at least 1 ms → at least 250 ms | [#2889](https://github.com/zakura-core/zakura/pull/2889) | Part proofs now wait for the blocking pool. On a near link the first stall interval was a few milliseconds, so a repair round released the body claim while the parts were still in proof. |
 | `HAVE_RATE` opening allowance | `crates/zakura-network/src/zakura/tx_relay/wire.rs` | 544,000 → 608,000 bytes, provisional | [#3038](https://github.com/zakura-core/zakura/pull/3038) | A `Have` entry now carries an 8-byte fee, 76 bytes instead of 68, so the allowance still covers about 8,000 entries. |
 | `PQ_STANDARD_INPUT_SIZE` | `crates/zakura-chain/src/transaction/unmined/zip317.rs` | 160 → 800 bytes per action | [#3002](https://github.com/zakura-core/zakura/pull/3002) | ZIP 273 gives PQ input bytes one fifth the weight of legacy input bytes. |
 | `MAINNET_EOS_HEIGHT` | `crates/zakurad/src/components/sync/end_of_support.rs` | `3,678,627` → `3,728,739` | [#3008](https://github.com/zakura-core/zakura/pull/3008) | Support Mainnet through NU8 at 3,685,000 until December 29. The first unsupported block, 3,728,740, projects to December 29 at 19:00:16 UTC from Mainnet block 3,652,810 at 25-second target spacing. |

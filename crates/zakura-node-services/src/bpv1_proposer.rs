@@ -78,9 +78,10 @@ pub trait Bpv1ProposerHook: Send + Sync + fmt::Debug {
     /// legacy broadcast.
     ///
     /// Returns `true` if the block's v6 coinbase held a valid commitment
-    /// matching a prepared encoding for the same body, and `false` otherwise
-    /// (e.g. pool-built coinbases or external submissions that missed the
-    /// prepared encoding — left cleanly to existing relay).
+    /// matching an encoding of the same body: a prepared one, or one encoded
+    /// again after eviction for a commitment this node issued. Returns
+    /// `false` otherwise (e.g. pool-built coinbases or another node's
+    /// template), and existing relay carries the block.
     fn publish_solved_block(&self, block: Arc<Block>, height: Height) -> bool;
 
     /// Publishes a compact solution reconstructed from a server template. The caller must

@@ -829,9 +829,16 @@ pub fn by_peer(seeds: &[PlannedSeed]) -> Vec<(NodeId, Vec<PlannedSeed>)> {
 /// and deal-2 seeds, then its direct copies, the neighbours in order of
 /// their first seed.
 ///
-/// A neighbour's seeds take their stripes in turn, so the proposer's link
-/// never writes one stripe whole before the next one starts. The stripe that
-/// leads rotates across neighbours that hold seeds of more than one stripe.
+/// A neighbour's source seeds go before its parity seeds. The proposer
+/// queues every seed at once, and its link drains the neighbours' queues
+/// side by side, so the source parts mostly leave before the parity parts.
+/// Parity mixed in delays the last stripe's `k`-th seed: in B9's 32 MB
+/// blocks, 127 of the first 496 seeds were parity.
+///
+/// Within each class, a neighbour's seeds take their stripes in turn, so
+/// the proposer's link never writes one stripe whole before the next one
+/// starts. The stripe that leads rotates across neighbours that hold seeds
+/// of more than one stripe.
 pub fn queue_seeds(
     block_id: block::Hash,
     coding: &Coding,
@@ -842,9 +849,16 @@ pub fn queue_seeds(
     let part = |seed: &PlannedSeed| parts[seed.index as usize].clone();
     let mut copies = by_peer(&plan.direct);
     let mut outputs = Vec::new();
-    let mut leading_stripe = 0;
+    let (mut source_lead, mut parity_lead) = (0, 0);
+    let parity = |seed: &PlannedSeed| {
+        coding
+            .split_index(seed.index)
+            .is_some_and(|(_, slot)| slot >= coding.k)
+    };
     for (peer, seeds) in by_peer(&plan.covering) {
-        let seeds = interleave_stripes(coding, seeds, &mut leading_stripe);
+        let (parity_seeds, sources) = seeds.into_iter().partition(parity);
+        let mut seeds = interleave_stripes(coding, sources, &mut source_lead);
+        seeds.extend(interleave_stripes(coding, parity_seeds, &mut parity_lead));
         let copies = copies
             .iter()
             .position(|(p, _)| *p == peer)
@@ -919,27 +933,37 @@ struct Share {
     /// Pushed seed bytes given so far, in push order.
     pushed_bytes: u64,
     held: HashSet<u32>,
-    /// Seeds per stripe.
-    held_in: HashMap<u32, u32>,
-    /// Pushed seeds per stripe.
-    pushed_in: HashMap<u32, u32>,
+    /// Seeds per stripe, indexed by stripe.
+    held_in: Vec<u32>,
+    /// Pushed seeds per stripe, indexed by stripe.
+    pushed_in: Vec<u32>,
 }
 
 impl Share {
-    fn give(&mut self, coding: &Coding, index: u32, pushed: bool) {
-        let stripe = coding.split_index(index).map_or(0, |(s, _)| s);
-        let bytes = u64::from(coding.wire_len(index).unwrap_or(0));
-        self.bytes = self.bytes.saturating_add(bytes);
-        self.held.insert(index);
-        *self.held_in.entry(stripe).or_insert(0) += 1;
-        if pushed {
-            self.pushed_bytes = self.pushed_bytes.saturating_add(bytes);
-            *self.pushed_in.entry(stripe).or_insert(0) += 1;
+    fn new(coding: &Coding, peer: NodeId) -> Self {
+        // Widening u32 to usize is lossless on supported targets.
+        let stripes = coding.stripes as usize;
+        Self {
+            peer,
+            bytes: 0,
+            pushed_bytes: 0,
+            held: HashSet::new(),
+            held_in: vec![0; stripes],
+            pushed_in: vec![0; stripes],
         }
     }
 
-    fn count(per_stripe: &HashMap<u32, u32>, stripe: u32) -> u32 {
-        per_stripe.get(&stripe).copied().unwrap_or(0)
+    fn give(&mut self, coding: &Coding, index: u32, pushed: bool) {
+        // Widening u32 to usize is lossless on supported targets.
+        let stripe = coding.split_index(index).map_or(0, |(s, _)| s) as usize;
+        let bytes = u64::from(coding.wire_len(index).unwrap_or(0));
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.held.insert(index);
+        self.held_in[stripe] += 1;
+        if pushed {
+            self.pushed_bytes = self.pushed_bytes.saturating_add(bytes);
+            self.pushed_in[stripe] += 1;
+        }
     }
 }
 
@@ -1198,14 +1222,7 @@ pub(super) fn seed_plan_with_options(
     };
     let mut shares: Vec<Share> = eligible
         .iter()
-        .map(|&peer| Share {
-            peer,
-            bytes: 0,
-            pushed_bytes: 0,
-            held: HashSet::new(),
-            held_in: HashMap::new(),
-            pushed_in: HashMap::new(),
-        })
+        .map(|&peer| Share::new(coding, peer))
         .collect();
     if !spread {
         audit.eligible = eligible.len();
@@ -1238,35 +1255,49 @@ pub(super) fn seed_plan_with_options(
     }
     // Past u32::MAX neighbours the share is one part either way.
     let eligible_count = u32::try_from(shares.len()).unwrap_or(u32::MAX);
-    let cap = |stripe: u32| {
-        parity.min(
-            push_in
-                .get(&stripe)
-                .copied()
-                .unwrap_or(0)
-                .div_ceil(eligible_count),
-        )
-    };
+    let caps: Vec<u32> = (0..coding.stripes)
+        .map(|stripe| {
+            parity.min(
+                push_in
+                    .get(&stripe)
+                    .copied()
+                    .unwrap_or(0)
+                    .div_ceil(eligible_count),
+            )
+        })
+        .collect();
     // Each pushed part's holder, and the holder's pushed bytes through it.
     let mut pushed_by: HashMap<u32, (usize, u64)> = HashMap::new();
+    // Each share's push arrival with one more part of the given size. Only
+    // the share that takes a part changes, so the others keep theirs.
+    let mut next_push: Vec<Option<(u64, Duration)>> = vec![None; shares.len()];
     for &index in &to_push {
-        let stripe = stripe_of(index);
+        // Widening u32 to usize is lossless on supported targets.
+        let stripe = stripe_of(index) as usize;
         let bytes = bytes_of(index);
-        let holder = shares
-            .iter()
-            .enumerate()
-            .filter(|(_, share)| Share::count(&share.pushed_in, stripe) < cap(stripe))
-            .min_by_key(|(_, share)| {
-                (
-                    push_arrival(
+        let mut holder: Option<((Duration, [u8; 32]), usize)> = None;
+        for (at, share) in shares.iter().enumerate() {
+            if share.pushed_in[stripe] >= caps[stripe] {
+                continue;
+            }
+            let arrival = match next_push[at] {
+                Some((cached, arrival)) if cached == bytes => arrival,
+                _ => {
+                    let arrival = push_arrival(
                         &share.peer,
                         share.bytes.saturating_add(bytes),
                         share.pushed_bytes.saturating_add(bytes),
-                    ),
-                    *share.peer.as_bytes(),
-                )
-            })
-            .map(|(at, _)| at);
+                    );
+                    next_push[at] = Some((bytes, arrival));
+                    arrival
+                }
+            };
+            let key = (arrival, *share.peer.as_bytes());
+            if holder.as_ref().is_none_or(|(best, _)| key < *best) {
+                holder = Some((key, at));
+            }
+        }
+        let holder = holder.map(|(_, at)| at);
         let (at, pushed) = match holder {
             Some(at) => (at, true),
             None => (
@@ -1275,6 +1306,7 @@ pub(super) fn seed_plan_with_options(
             ),
         };
         shares[at].give(coding, index, pushed);
+        next_push[at] = None;
         if direct_copies && pushed {
             pushed_by.insert(index, (at, shares[at].pushed_bytes));
         }
@@ -1302,7 +1334,8 @@ pub(super) fn seed_plan_with_options(
             .enumerate()
             .min_by_key(|(_, share)| {
                 (
-                    Share::count(&share.pushed_in, stripe),
+                    // Widening u32 to usize is lossless on supported targets.
+                    share.pushed_in[stripe as usize],
                     paths.seed_time(&share.peer, share.bytes.saturating_add(bytes)),
                     *share.peer.as_bytes(),
                 )
@@ -1320,52 +1353,34 @@ pub(super) fn seed_plan_with_options(
         }
     }
 
-    // deal-2: survive the loss of any one neighbour (bpv1-67).
+    // Deal 1 gives each non-padding part to exactly one neighbour.
+    // Losing that neighbour leaves k parts if it holds at most n - k.
+    // Select all excess indices before giving copies to other shares.
     if shares.len() >= 2 {
+        let mut copies = Vec::new();
         for stripe in 0..coding.stripes {
-            let real: Vec<u32> = parts
-                .iter()
-                .copied()
-                .filter(|&index| stripe_of(index) == stripe)
-                .collect();
-            // Widening usize to u32 is lossless: a stripe has at most `MAX_N` parts.
-            let padding = n - real.len() as u32;
-            for lost in 0..shares.len() {
-                loop {
-                    let others = real
-                        .iter()
-                        .filter(|index| {
-                            shares
-                                .iter()
-                                .enumerate()
-                                .any(|(at, share)| at != lost && share.held.contains(index))
-                        })
-                        .count() as u32;
-                    if others + padding >= k {
-                        break;
-                    }
-                    let index = *real
-                        .iter()
-                        .find(|index| {
-                            shares[lost].held.contains(index)
-                                && shares
-                                    .iter()
-                                    .enumerate()
-                                    .all(|(at, share)| at == lost || !share.held.contains(index))
-                        })
-                        .expect("the lost neighbour holds the parts the others lack");
-                    let lost_peer = shares[lost].peer;
-                    let at = earliest(&shares, index, &|share| share.peer != lost_peer)
-                        .expect("deal-2 runs with at least two neighbours");
-                    shares[at].give(coding, index, false);
-                    plan.covering.push(PlannedSeed {
-                        peer: shares[at].peer,
-                        index,
-                        pushed: false,
-                        deal: SeedDeal::Two,
-                    });
+            for share in &shares {
+                let excess = share.held_in[stripe as usize].saturating_sub(parity);
+                if excess == 0 {
+                    continue;
                 }
+                let indices = (0..n)
+                    .filter_map(|slot| coding.wire_index(stripe, slot))
+                    .filter(|index| share.held.contains(index))
+                    .take(excess as usize);
+                copies.extend(indices.map(|index| (share.peer, index)));
             }
+        }
+        for (lost, index) in copies {
+            let at = earliest(&shares, index, &|share| share.peer != lost)
+                .expect("deal-2 runs with at least two neighbours");
+            shares[at].give(coding, index, false);
+            plan.covering.push(PlannedSeed {
+                peer: shares[at].peer,
+                index,
+                pushed: false,
+                deal: SeedDeal::Two,
+            });
         }
     }
 
@@ -1375,8 +1390,8 @@ pub(super) fn seed_plan_with_options(
         } else {
             push_arrival(&share.peer, share.bytes, share.pushed_bytes)
         };
-        let pushed: u32 = share.pushed_in.values().sum();
-        let held: u32 = share.held_in.values().sum();
+        let pushed: u32 = share.pushed_in.iter().sum();
+        let held: u32 = share.held_in.iter().sum();
         if pushed > 0 {
             plan.audit.active_holders += 1;
         }
@@ -1451,7 +1466,8 @@ pub(super) fn seed_plan_with_options(
     for at in closest {
         for &index in &order {
             let share = &shares[at];
-            if share.held.contains(&index) || Share::count(&share.held_in, stripe_of(index)) >= k {
+            // Widening u32 to usize is lossless on supported targets.
+            if share.held.contains(&index) || share.held_in[stripe_of(index) as usize] >= k {
                 continue;
             }
             shares[at].give(coding, index, false);

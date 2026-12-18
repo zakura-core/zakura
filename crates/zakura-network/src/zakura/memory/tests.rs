@@ -1431,6 +1431,59 @@ fn serving_pool_caps_stalled_reader_and_shrinks_cleanly() {
     assert_eq!(pool.consumer_leased(Consumer::Serving), 0);
 }
 
+/// Send-window growth isn't a response, so it never takes the room
+/// serving's floor keeps for one (`02 §5`). Growth is granted only when the
+/// room covers the growth plus the floor.
+#[test]
+fn send_window_growth_leaves_the_serving_floor_free() {
+    // The plan's serving floor: one full Mainnet header page, which holds a
+    // full block response.
+    const FLOOR: u64 = 2_096_721;
+    const RESPONSE: u64 = 2_000_026;
+    const GROWTH: u64 = 256 * KIB;
+    let (p1, p2) = (serving_peer(1), serving_peer(2));
+    let pool_with_shared = |shared: u64| {
+        MemoryPool::new(
+            PoolConfig::new(FLOOR + shared, 0)
+                .with_consumer(Consumer::Serving, ConsumerSpec::bulk(FLOOR, 64 * MIB, 1))
+                .with_serving_per_peer_cap(16 * MIB),
+        )
+    };
+
+    // With no shared space, growth gets nothing, and a block response for
+    // another peer leases at once.
+    let pool = pool_with_shared(0);
+    let _reg1 = pool.register_serving_connection(&p1, RESPONSE);
+    let _reg2 = pool.register_serving_connection(&p2, RESPONSE);
+    assert_eq!(
+        pool.try_acquire_send_window(&p1, 1, RESPONSE, GROWTH)
+            .unwrap_err(),
+        LeaseDenied::PoolFull
+    );
+    let response = pool
+        .try_acquire_serving(&p2, Some(2), RESPONSE, RESPONSE)
+        .expect("the floor holds a block response");
+    assert_eq!(response.bytes(), RESPONSE);
+
+    // With shared space for the growth, growth one byte larger is refused,
+    // the growth itself is granted, and the response still leases at once.
+    let pool = pool_with_shared(GROWTH);
+    let _reg1 = pool.register_serving_connection(&p1, RESPONSE);
+    let _reg2 = pool.register_serving_connection(&p2, RESPONSE);
+    assert_eq!(
+        pool.try_acquire_send_window(&p1, 1, RESPONSE, GROWTH + 1)
+            .unwrap_err(),
+        LeaseDenied::PoolFull
+    );
+    let growth = pool
+        .try_acquire_send_window(&p1, 1, RESPONSE, GROWTH)
+        .expect("the room covers the growth plus the floor");
+    let response = pool
+        .try_acquire_serving(&p2, Some(2), RESPONSE, RESPONSE)
+        .expect("the floor still holds a block response");
+    assert_eq!((growth.bytes(), response.bytes()), (GROWTH, RESPONSE));
+}
+
 #[tokio::test]
 async fn waiting_peer_below_its_part_holds_back_a_peer_above_its_part() {
     let pool = serving_pool(16 * MIB, |config| config);

@@ -9,9 +9,10 @@
 //! `Consumer::Serving` has two levels: the node-wide machine and the per-peer
 //! sub-pool (`02 §4–5`, `#1888`). Serving output leases (`Serve`, `Push`) and
 //! per-connection send-window growth leases (`ConnectionCredit`) draw from
-//! both. Every serving peer has equal weight, a floor of one largest
-//! response, and a dynamic per-peer cap (`max(largest_response, 2 × cwnd)`
-//! plus send window), bounded by [`PoolConfig::serving_per_peer_cap`].
+//! both. Growth leaves serving's node floor free for responses. Every
+//! serving peer has equal weight, a floor of one largest response, and a
+//! dynamic per-peer cap (`max(largest_response, 2 × cwnd)` plus send
+//! window), bounded by [`PoolConfig::serving_per_peer_cap`].
 
 use std::{fmt, future::Future, sync::Arc};
 
@@ -563,28 +564,7 @@ impl MemoryPoolMachine {
         if bytes == 0 {
             return Ok(());
         }
-        let state = self.consumers[consumer.index()];
-        let floor = self.floor(consumer);
-        let protected = self.protected_share(consumer);
-        let reachable = if consumer.can_borrow() {
-            state.cap.min(floor.saturating_add(self.shared_capacity))
-        } else {
-            state.cap.min(protected)
-        };
-        let input = PoolRuleInput {
-            leased: state.leased,
-            request: bytes,
-            floor,
-            cap: state.cap,
-            share_of_s: protected - floor,
-            shared_free: Some(self.shared_free()),
-            reachable,
-            can_borrow: consumer.can_borrow(),
-            long_lived: consumer.long_lived(),
-            other_below_share_waiting: self.any_below_share_waiting_except(Some(consumer)),
-        };
-
-        match check_pool_rule(input) {
+        match check_pool_rule(self.rule_input(consumer, bytes)) {
             Ok(need_from_shared) => {
                 self.consumers[consumer.index()].leased += bytes;
                 self.shared_used += need_from_shared;
@@ -599,6 +579,51 @@ impl MemoryPoolMachine {
                 }
                 Err(refusal)
             }
+        }
+    }
+
+    /// Decide a lease of `bytes` for `consumer` that leaves room for one more
+    /// floor's worth of its leases, and take only `bytes` when granted.
+    ///
+    /// The pool rule must grant `bytes` plus `consumer`'s floor. A lease that
+    /// isn't the consumer's own work, such as serving's send-window growth,
+    /// asks this way, so it never takes the room the floor keeps for that
+    /// work (`02 §5`). A refusal arms no poll: the caller retries on its own
+    /// schedule.
+    pub fn try_lease_keeping_floor(
+        &mut self,
+        consumer: Consumer,
+        bytes: u64,
+    ) -> Result<(), Refusal> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let with_floor = bytes.saturating_add(self.floor(consumer));
+        check_pool_rule(self.rule_input(consumer, with_floor))?;
+        self.try_lease(consumer, bytes)
+    }
+
+    /// The pool rule's input for `bytes` more of `consumer`.
+    fn rule_input(&self, consumer: Consumer, bytes: u64) -> PoolRuleInput {
+        let state = self.consumers[consumer.index()];
+        let floor = self.floor(consumer);
+        let protected = self.protected_share(consumer);
+        let reachable = if consumer.can_borrow() {
+            state.cap.min(floor.saturating_add(self.shared_capacity))
+        } else {
+            state.cap.min(protected)
+        };
+        PoolRuleInput {
+            leased: state.leased,
+            request: bytes,
+            floor,
+            cap: state.cap,
+            share_of_s: protected - floor,
+            shared_free: Some(self.shared_free()),
+            reachable,
+            can_borrow: consumer.can_borrow(),
+            long_lived: consumer.long_lived(),
+            other_below_share_waiting: self.any_below_share_waiting_except(Some(consumer)),
         }
     }
 
@@ -1011,9 +1036,25 @@ impl<'a> Request<'a> {
             serving: Some(ServingTarget {
                 peer,
                 floor: Some(floor),
+                keep_floor: false,
             }),
             bytes,
         }
+    }
+
+    /// [`Self::serving`] for send-window growth, which must leave serving's
+    /// node floor free for a response.
+    fn send_window(
+        peer: &'a ZakuraPeerId,
+        conn: Option<ZakuraConnId>,
+        floor: u64,
+        bytes: u64,
+    ) -> Self {
+        let mut request = Self::serving(peer, conn, floor, bytes);
+        if let Some(target) = &mut request.serving {
+            target.keep_floor = true;
+        }
+        request
     }
 
     /// A request to grow `lease` by `bytes`.
@@ -1024,6 +1065,7 @@ impl<'a> Request<'a> {
             serving: lease.serving.as_ref().map(|key| ServingTarget {
                 peer: key.peer(),
                 floor: None,
+                keep_floor: false,
             }),
             bytes,
         }
@@ -1039,6 +1081,9 @@ struct ServingTarget<'a> {
     /// requesting reactor. A new lease adds a missing peer with the plan's
     /// per-peer cap. Growing an existing lease (`None`) never adds the peer.
     floor: Option<u64>,
+    /// Whether the request must leave serving's node floor free (see
+    /// [`MemoryPoolMachine::try_lease_keeping_floor`]).
+    keep_floor: bool,
 }
 
 /// One async waiter's registration in [`PoolState`].
@@ -1090,6 +1135,7 @@ impl PoolState {
                     &mut self.serving,
                     target.peer,
                     request.bytes,
+                    target.keep_floor,
                 )
                 .map(Some)
             }
@@ -1519,6 +1565,7 @@ impl MemoryPool {
     /// Try to lease `bytes` of `Consumer::Serving` for `peer` from both
     /// levels without waiting. `peer_floor` is one largest response of the
     /// requesting reactor. A refusal marks nothing waiting.
+    #[cfg(test)]
     pub(crate) fn try_acquire_serving(
         &self,
         peer: &ZakuraPeerId,
@@ -1527,6 +1574,23 @@ impl MemoryPool {
         bytes: u64,
     ) -> Result<PoolLease, LeaseDenied> {
         self.try_request(&Request::serving(peer, conn, peer_floor, bytes))
+    }
+
+    /// Try to lease `bytes` of send-window growth for `peer`'s connection
+    /// `conn` from both levels of `Consumer::Serving`, without waiting.
+    /// `peer_floor` is the peer's serving floor.
+    ///
+    /// Growth isn't a response, so the node level grants it only while
+    /// serving keeps its floor free for one (`02 §5`). A refusal marks
+    /// nothing waiting.
+    pub(crate) fn try_acquire_send_window(
+        &self,
+        peer: &ZakuraPeerId,
+        conn: ZakuraConnId,
+        peer_floor: u64,
+        bytes: u64,
+    ) -> Result<PoolLease, LeaseDenied> {
+        self.try_request(&Request::send_window(peer, Some(conn), peer_floor, bytes))
     }
 
     /// Wait until `bytes` of `Consumer::Serving` can be leased for `peer`

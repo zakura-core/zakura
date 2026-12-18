@@ -5,7 +5,8 @@
 //! base send window. Live request leases raise the QUIC receive window via
 //! `set_limits` (API-9) before the request goes out, and lower it when the
 //! request ends. Output waiting on the send window grows that window toward
-//! `2 × cwnd`, up to the admitted send window, with a serving lease.
+//! `2 × cwnd`, up to the admitted send window, with a serving lease that
+//! leaves serving's floor free for responses.
 //!
 //! Granted QUIC credit can't be revoked (`02 §6`). A lowered receive window
 //! keeps its unspent lease until `ConnLoad.receive_credit_excess` shows the
@@ -782,7 +783,7 @@ impl ConnectionCredit {
         let SendStep::Grow(need) = step.send else {
             return;
         };
-        let grown = pool.try_acquire_serving(peer, Some(self.inner.conn_id), peer_floor, need);
+        let grown = pool.try_acquire_send_window(peer, self.inner.conn_id, peer_floor, need);
         self.step(|shell, connection, released| match grown {
             Ok(lease) => shell.send_grown(connection, lease, released),
             Err(_) => shell.machine.send_refused(),

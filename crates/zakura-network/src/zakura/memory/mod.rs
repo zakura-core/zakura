@@ -19,10 +19,12 @@
 //! machine's wakeups.
 
 mod config;
+#[allow(dead_code, reason = "Block sync and relay attach request credit in parts 5 and 6.")]
 mod credit;
 pub mod draft;
 mod peer_pool;
 mod plan;
+#[allow(dead_code, reason = "Block sync tracks draining receive bytes in part 5.")]
 mod pool;
 #[cfg(test)]
 mod tests;

@@ -206,8 +206,8 @@ pub fn check_txid_path(
 /// coinbase of at most `W2_MAX_COINBASE_BYTES` (decision-9).
 ///
 /// The check needs no chain context, so it accepts either version at any height
-/// [`verify_commitment`] admits. A v7 coinbase decodes only with the NU7.1 branch ID,
-/// and full block validation rejects one in a block before NU7.1.
+/// [`verify_commitment`] admits. A v7 coinbase decodes only with the NU8 branch ID,
+/// and full block validation rejects one in a block before NU8.
 ///
 /// The proposer runs this check before it announces a block, so a coinbase
 /// that receivers refuse never leaves through BPv1.

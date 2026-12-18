@@ -399,7 +399,7 @@ fn sapling_transaction_with_spends() -> Transaction {
 /// Returns the verification item for `tx`'s Sapling bundle under `nu`, if it has one.
 fn item(tx: &Transaction, nu: NetworkUpgrade) -> Option<Item> {
     let all_previous_outputs: Arc<Vec<transparent::Output>> = Arc::new(Vec::new());
-    let sighasher = tx.sighasher(nu, all_previous_outputs).ok()?;
+    let sighasher = tx.sighasher(nu, all_previous_outputs, &[]).ok()?;
     let bundle = sighasher.sapling_bundle()?;
 
     Some(Item::new(

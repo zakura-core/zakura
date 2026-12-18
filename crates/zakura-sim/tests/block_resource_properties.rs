@@ -186,8 +186,8 @@ fn the_floor_churn_holds_the_reserved_bound() {
     );
     // Every mirror withholds height 7, so a request for it ends only at its
     // timeout or its link's close. The first one goes out on a link the
-    // harness never closes, and once the 8 s request timeout passes, the
-    // work queue holds height 7 unowned again, before the reset.
+    // harness never closes, and once its deadline passes, the work queue
+    // holds height 7 unowned again, before the reset.
     let (asked, session) = facts
         .iter()
         .find_map(|(step, fact)| match fact {

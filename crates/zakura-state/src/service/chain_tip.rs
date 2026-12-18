@@ -16,7 +16,7 @@ use tracing::{field, instrument};
 use zakura_chain::{
     block,
     chain_tip::ChainTip,
-    parameters::{Network, NetworkUpgrade},
+    parameters::{Network, NetworkUpgrade, ShieldedPoolFreezes},
     transaction::{self},
 };
 
@@ -519,6 +519,9 @@ pub struct ChainTipChange {
 
     /// The network for the chain tip.
     network: Network,
+
+    /// The shielded pool freeze heights, which reset the chain tip like activation heights.
+    shielded_pool_freezes: ShieldedPoolFreezes,
 }
 
 /// Actions that we can take in response to a [`ChainTipChange`].
@@ -643,6 +646,7 @@ impl ChainTipChange {
             latest_chain_tip: self.latest_chain_tip.clone(),
             last_change_hash: self.last_change_hash,
             network: self.network.clone(),
+            shielded_pool_freezes: self.shielded_pool_freezes,
         }
     }
 
@@ -709,7 +713,12 @@ impl ChainTipChange {
         // The soft fork that temporarily disables Orchard actions is not a network
         // upgrade, but it has the same memory-pool requirement: once the chain tip
         // reaches its activation height, the mempool must drop any transactions
-        // that are no longer valid under the new rule. So we also reset there.
+        // that are no longer valid under the new rule. So we also reset there, and at
+        // each shielded pool freeze height for the same reason.
+        //
+        // Post-quantum (PQ) inputs and outputs activate with NU8, so the network upgrade
+        // reset covers them: the pool is checked again under the new rules rather than
+        // carried across.
         // The next height is what the mempool verifies against; it always exists because the
         // chain tip height is far below `Height::MAX`.
         // TODO: confirm whether resetting at `activation_height - 1` (the `.next()` semantics
@@ -724,6 +733,7 @@ impl ChainTipChange {
             || self
                 .network
                 .is_temporary_orchard_disabling_soft_fork_activation_height(next_height)
+            || self.shielded_pool_freezes.is_freeze_height(next_height)
         {
             TipAction::reset_with(block)
         } else {
@@ -731,13 +741,27 @@ impl ChainTipChange {
         }
     }
 
-    /// Create a new [`ChainTipChange`] from a [`LatestChainTip`] receiver and [`Network`].
+    /// Create a new [`ChainTipChange`] from a [`LatestChainTip`] receiver and [`Network`], with
+    /// the shielded pool freeze heights built into this release for `network`.
     fn new(latest_chain_tip: LatestChainTip, network: &Network) -> Self {
         Self {
             latest_chain_tip,
             last_change_hash: None,
             network: network.clone(),
+            shielded_pool_freezes: ShieldedPoolFreezes::builtin(network),
         }
+    }
+
+    /// Returns this chain tip change monitor, resetting at `shielded_pool_freezes` instead of the
+    /// built-in freeze heights.
+    ///
+    /// Clones made before this call keep the freeze heights they had.
+    pub fn with_shielded_pool_freezes(
+        mut self,
+        shielded_pool_freezes: ShieldedPoolFreezes,
+    ) -> Self {
+        self.shielded_pool_freezes = shielded_pool_freezes;
+        self
     }
 
     /// Wait until the next chain tip change, then return the corresponding [`ChainTipBlock`].
@@ -792,6 +816,7 @@ impl Clone for ChainTipChange {
             last_change_hash: None,
 
             network: self.network.clone(),
+            shielded_pool_freezes: self.shielded_pool_freezes,
         }
     }
 }

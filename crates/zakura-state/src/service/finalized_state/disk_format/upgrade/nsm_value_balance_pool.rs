@@ -366,8 +366,10 @@ fn read_block_info(db: &ZakuraDb, height: Height) -> Result<BlockInfo, FormatCha
     let pool_len = match bytes.0.len() {
         44 => 40,
         52 => 48,
-        // Later formats may append fields, as `BlockInfo::from_bytes` allows.
-        60.. => 56,
+        60 => 56,
+        // Later formats may append fields after the current 68-byte layout, as
+        // `BlockInfo::from_bytes` allows.
+        68.. => 64,
         length => {
             return Err(FormatChangeError::InvalidPostcondition(format!(
                 "invalid BlockInfo length {length} at {height:?}"
@@ -916,12 +918,12 @@ mod database_tests {
                 for h in 1..rows {
                     assert_eq!(
                         db.raw_block_info_cf().zs_get(&Height(h)).unwrap().0.len(),
-                        60
+                        68
                     );
                 }
                 assert_eq!(
                     db.raw_chain_value_pools_cf().zs_get(&()).unwrap().0.len(),
-                    56
+                    64
                 );
             }
         }
@@ -1627,6 +1629,25 @@ mod database_tests {
             } else {
                 assert!(result.unwrap().is_err());
             }
+        }
+    }
+
+    #[test]
+    fn read_block_info_rejects_truncated_intermediate_rows() {
+        let db = legacy_db(2, 48);
+        for len in [43, 45, 51, 53, 59, 61, 67] {
+            let mut batch = DiskWriteBatch::new();
+            let _ = db
+                .raw_block_info_cf()
+                .with_batch_for_writing(&mut batch)
+                .zs_insert(&Height(1), &RawBytes(vec![0u8; len]));
+            db.write_batch(batch).unwrap();
+            let err = read_block_info(&db, Height(1))
+                .expect_err("truncated intermediate BlockInfo length must fail");
+            assert!(
+                matches!(err, FormatChangeError::InvalidPostcondition(_)),
+                "length {len} returned unexpected error: {err:?}"
+            );
         }
     }
 }

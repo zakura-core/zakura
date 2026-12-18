@@ -64,6 +64,7 @@ jobs:
           if [ "${SCHEDULE}" = "43 5 * * 0" ]; then
             seconds="${WEEKLY_SECONDS}"
           fi
+          cargo metadata --locked --format-version 1 > /dev/null
           # cargo-fuzz otherwise looks for `fuzz/` under the workspace root.
           cargo fuzz run --fuzz-dir . "${TARGET}" -- \
             -max_total_time="${seconds}" \

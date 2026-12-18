@@ -12,7 +12,7 @@
 # workspace from the packaged archives, which takes as long as a full
 # workspace build. Run with --verify before an actual publish.
 #
-# Packaging requires a registry-only dependency graph: cargo does not honor
+# Packaging with a lockfile requires a registry-only dependency graph: cargo does not honor
 # [patch.crates-io] or git dependencies for consumers of published crates
 # (enforced by the check-no-git-dependencies CI job on A-release pull requests).
 #
@@ -22,17 +22,24 @@
 # scripts/check-crate-publish-graph.sh, which dry-run-publishes only the
 # crates actually absent from the index.
 #
+# CI checks archive contents and size without asking Cargo to resolve unpublished
+# Git pins on crates.io. Release checks keep the generated lockfile.
 # Usage:
+#   ./scripts/check-crate-packaging.sh --exclude-lockfile  # CI archive checks
 #   ./scripts/check-crate-packaging.sh           # package all, skip verify builds
 #   ./scripts/check-crate-packaging.sh --verify  # package all, build each from its archive
 set -euo pipefail
 
-VERIFY_FLAG="--no-verify"
-if [ $# -gt 0 ]; then
+package_args=(--no-verify)
+if [ $# -gt 1 ]; then
+  echo "Choose either --verify or --exclude-lockfile" >&2
+  exit 1
+elif [ $# -gt 0 ]; then
   case "$1" in
-    --verify) VERIFY_FLAG="" ;;
+    --verify) package_args=() ;;
+    --exclude-lockfile) package_args+=(--exclude-lockfile) ;;
     *)
-      echo "Usage: $0 [--verify]" >&2
+      echo "Usage: $0 [--verify | --exclude-lockfile]" >&2
       exit 1
       ;;
   esac
@@ -71,7 +78,6 @@ metadata="$(
   cargo metadata --format-version 1 --no-deps --manifest-path "${repo_root}/Cargo.toml"
 )"
 
-package_args=()
 for crate in "${PUBLISH_ORDER[@]}"; do
   package_args+=(-p "$crate")
 done
@@ -79,8 +85,7 @@ done
 echo "Packaging ${#PUBLISH_ORDER[@]} crates..."
 package_log="$(mktemp)"
 trap 'rm -f "$package_log"' EXIT
-# shellcheck disable=SC2086 # VERIFY_FLAG is intentionally empty or one flag
-cargo package --locked $VERIFY_FLAG "${package_args[@]}" 2>&1 | tee "$package_log"
+cargo package --locked "${package_args[@]}" 2>&1 | tee "$package_log"
 
 if grep -Fq "is a reserved Windows filename" "$package_log"; then
   echo "ERROR: a crate package contains a reserved Windows filename." >&2

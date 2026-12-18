@@ -40,7 +40,7 @@ use zakura_chain::{
     miner_mesh::MinerMeshCommitment,
     parameters::{
         subsidy::{is_zip234_active, parent_nsm_value_balance},
-        Network,
+        Network, ShieldedPoolFreezes,
     },
     serialization::DateTime32,
     transaction::VerifiedUnminedTx,
@@ -804,6 +804,9 @@ pub struct MinerParams {
     /// Whether coinbases may pay the miner through Ironwood. See
     /// [`Self::disable_ironwood_rewards`].
     ironwood_rewards: bool,
+
+    /// The shielded pool freezes. No block template has a component in a frozen pool.
+    shielded_pool_freezes: ShieldedPoolFreezes,
 }
 
 /// Builds the coinbase input data for a block Zakura constructs.
@@ -853,6 +856,7 @@ impl MinerParams {
             // `mining.miner_mesh_gateways` names.
             mesh_commitment: None,
             ironwood_rewards: true,
+            shielded_pool_freezes: ShieldedPoolFreezes::builtin(net),
         })
     }
 
@@ -893,6 +897,18 @@ impl MinerParams {
         self.ironwood_rewards = false;
     }
 
+    /// Returns the shielded pool freezes that the block templates follow.
+    pub(crate) fn shielded_pool_freezes(&self) -> &ShieldedPoolFreezes {
+        &self.shielded_pool_freezes
+    }
+
+    /// Sets the shielded pool freezes, which default to the built-in freeze heights of the
+    /// network. From a freeze height, coinbases don't pay into the frozen pool, and templates
+    /// leave out mempool transactions with a component in it.
+    pub fn set_shielded_pool_freezes(&mut self, shielded_pool_freezes: ShieldedPoolFreezes) {
+        self.shielded_pool_freezes = shielded_pool_freezes;
+    }
+
     /// Randomizes the memo.
     pub fn randomize_memo(&mut self) {
         let mut random = [0u8; 512];
@@ -916,6 +932,7 @@ impl From<MinerAddress> for MinerParams {
             memo: None,
             mesh_commitment: None,
             ironwood_rewards: true,
+            shielded_pool_freezes: ShieldedPoolFreezes::default(),
         }
     }
 }
@@ -1006,8 +1023,18 @@ where
         mined_block_sender: Option<mpsc::UnboundedSender<EarlyMinedBlock>>,
     ) -> Self {
         let optimistic_block_inventory = conf.optimistic_block_inventory;
+        let miner_params = MinerParams::new(net, conf)
+            .inspect_err(|error| {
+                if !matches!(error, MinerParamsError::MissingAddr) {
+                    tracing::warn!(
+                        %error,
+                        "refused the configured mining.miner_address: getblocktemplate is unavailable"
+                    );
+                }
+            })
+            .ok();
         Self {
-            miner_params: MinerParams::new(net, conf).ok(),
+            miner_params,
             block_verifier_router,
             prepared_candidates: PreparedCandidateResolver::default(),
             sync_status,
@@ -1176,6 +1203,16 @@ where
     pub(crate) fn disable_ironwood_rewards(&mut self) {
         if let Some(miner_params) = &mut self.miner_params {
             miner_params.disable_ironwood_rewards();
+        }
+    }
+
+    /// Sets the shielded pool freezes that the coinbases and templates this handler builds follow.
+    /// See [`MinerParams::set_shielded_pool_freezes`].
+    ///
+    /// Does nothing without miner parameters, because the handler then builds no template.
+    pub(crate) fn set_shielded_pool_freezes(&mut self, shielded_pool_freezes: ShieldedPoolFreezes) {
+        if let Some(miner_params) = &mut self.miner_params {
+            miner_params.set_shielded_pool_freezes(shielded_pool_freezes);
         }
     }
 

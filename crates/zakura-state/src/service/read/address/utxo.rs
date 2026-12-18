@@ -25,7 +25,9 @@ use zakura_chain::{
 
 use crate::{
     service::{
-        finalized_state::ZakuraDb, non_finalized_state::Chain, read::FINALIZED_STATE_QUERY_RETRIES,
+        finalized_state::ZakuraDb,
+        non_finalized_state::Chain,
+        read::{chain_extending_finalized_tip, FINALIZED_STATE_QUERY_RETRIES},
     },
     BoxError, OutputLocation, TransactionLocation, TransparentIndexesUnavailable,
 };
@@ -131,7 +133,10 @@ where
     for attempt in 0..=FINALIZED_STATE_QUERY_RETRIES {
         debug!(?attempt, ?address_count, "starting address UTXO query");
 
-        let (finalized_utxos, finalized_tip_range) = finalized_address_utxos(db, &addresses)?;
+        let (finalized_utxos, finalized_tip_range, finalized_tip) =
+            finalized_address_utxos(db, &addresses)?;
+        // Ignore the chain if finalization committed a different fork after the query took it.
+        let chain = chain_extending_finalized_tip(chain.as_ref(), finalized_tip);
 
         debug!(
             finalized_utxo_count = ?finalized_utxos.len(),
@@ -212,7 +217,7 @@ where
 }
 
 /// Returns the unspent transparent outputs (UTXOs) for `addresses` in the finalized chain,
-/// and the finalized tip heights the UTXOs were queried at.
+/// the finalized tip heights the UTXOs were queried at, and the last finalized tip.
 ///
 /// If the addresses do not exist in the finalized `db`, returns an empty list.
 //
@@ -224,6 +229,7 @@ fn finalized_address_utxos(
     (
         BTreeMap<OutputLocation, transparent::Output>,
         Option<RangeInclusive<Height>>,
+        Option<(Height, block::Hash)>,
     ),
     TransparentIndexesUnavailable,
 > {
@@ -236,9 +242,9 @@ fn finalized_address_utxos(
 
     let finalized_utxos = db.partial_finalized_address_utxos(addresses)?;
 
-    let end_finalized_tip = db.finalized_tip_height();
+    let end_finalized_tip = db.tip();
 
-    let finalized_tip_range = if let (Some(start_finalized_tip), Some(end_finalized_tip)) =
+    let finalized_tip_range = if let (Some(start_finalized_tip), Some((end_finalized_tip, _))) =
         (start_finalized_tip, end_finalized_tip)
     {
         Some(start_finalized_tip..=end_finalized_tip)
@@ -247,7 +253,7 @@ fn finalized_address_utxos(
         None
     };
 
-    Ok((finalized_utxos, finalized_tip_range))
+    Ok((finalized_utxos, finalized_tip_range, end_finalized_tip))
 }
 
 /// Returns the UTXO changes (created and spent) for `addresses` in the

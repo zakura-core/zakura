@@ -2691,19 +2691,31 @@ async fn regtest_coinbase_names_the_gateway() -> Result<()> {
     common::coinbase::regtest_coinbase_names_the_gateway().await
 }
 
-/// Mines through NU7.1 activation and spends, rejects, and reloads ZIP 248 v7
+/// Mines through NU8 activation and spends, rejects, and reloads ZIP 248 v7
 /// transactions on Regtest.
 ///
-/// See [`common::zip248::v7_transactions_across_nu7_1_test`] for the steps.
+/// See [`common::zip248::v7_transactions_across_nu8_test`] for the steps.
 #[tokio::test(flavor = "multi_thread")]
-async fn regtest_v7_transactions_across_nu7_1() -> Result<()> {
-    common::zip248::v7_transactions_across_nu7_1_test().await
+async fn regtest_v7_transactions_across_nu8() -> Result<()> {
+    common::zip248::v7_transactions_across_nu8_test().await
+}
+
+/// Four 10-of-20 inputs fit the default mempool limit and a fifth exceeds it.
+#[tokio::test(flavor = "multi_thread")]
+async fn regtest_four_input_threshold_payment() -> Result<()> {
+    common::zip248::threshold::four_input_payment().await
 }
 
 /// Mines a ZIP 248 v7 coinbase that pays a unified miner address through Ironwood.
 #[tokio::test(flavor = "multi_thread")]
 async fn regtest_v7_coinbase_pays_ironwood() -> Result<()> {
     common::zip248::v7_coinbase_pays_ironwood_test().await
+}
+
+/// Mines ZIP 248 v7 coinbases that pay a miner address's post-quantum receiver.
+#[tokio::test(flavor = "multi_thread")]
+async fn regtest_v7_coinbase_pays_pq_receiver() -> Result<()> {
+    common::zip248::v7_coinbase_pays_pq_receiver_test().await
 }
 
 /// Relays ZIP 248 v7 blocks, by BPv1, and a v7 transaction between two Regtest nodes.
@@ -2716,6 +2728,12 @@ async fn regtest_v7_transactions_relay_between_nodes() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn regtest_v7_ironwood_round_trip() -> Result<()> {
     common::zip248::v7_ironwood_round_trip_test().await
+}
+
+/// Recovers from a failed Ironwood freeze on Regtest by moving its height and restarting.
+#[tokio::test(flavor = "multi_thread")]
+async fn regtest_shielded_pool_freeze_recovers_after_restart() -> Result<()> {
+    common::zip248::shielded_pool_freeze_recovers_after_restart_test().await
 }
 
 #[cfg(feature = "indexer-rpc")]
@@ -4507,6 +4525,32 @@ fn retired_seed_ids_never_stop_startup() -> Result<()> {
         &[warning.as_str(), "Starting zakurad"],
     )?;
     assert_eq!(fs::read(&config_path)?, before, "the file is left alone");
+    Ok(())
+}
 
+/// A PQ output is funded and spent through RPC admission and mining from the NU8 activation
+/// height, which activates PQ inputs and outputs, and refused before that.
+#[tokio::test(flavor = "multi_thread")]
+async fn regtest_pq_mempool_and_template() -> Result<()> {
+    tokio::time::timeout(
+        Duration::from_secs(300),
+        common::regtest::pq_mempool_test(
+            zakurad::components::mempool::config::Implementation::Classic,
+        ),
+    )
+    .await??;
+    Ok(())
+}
+
+/// The same funding and spend on the pool core, which v2 nodes run.
+#[tokio::test(flavor = "multi_thread")]
+async fn regtest_pq_core_mempool_and_template() -> Result<()> {
+    tokio::time::timeout(
+        Duration::from_secs(300),
+        common::regtest::pq_mempool_test(
+            zakurad::components::mempool::config::Implementation::Core,
+        ),
+    )
+    .await??;
     Ok(())
 }

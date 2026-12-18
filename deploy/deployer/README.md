@@ -217,7 +217,6 @@ and deploys it to:
 - `zakura-compat` — `root@159.203.113.196`
 - `archive-vct-off` — `root@104.131.174.28`
 - `asia-hedged` — `root@68.183.178.89`
-- `asia-scored` — `root@206.189.45.15`
 
 The first nine run a hand-provisioned `zakurad` systemd service.
 `zakura-compat` runs `zakurad-compat` alongside a native `zcashd` sidecar on the
@@ -234,8 +233,7 @@ lifecycle is failed`. The fleet is binary-only, so that setting lives in the
 node's own config; flipping this host to config-managed without carrying it
 across would silently reintroduce the stall.
 
-Mainnet Linux nodes use the selected deployment ref except for `asia-scored`,
-which stays pinned to the build that supports its experiment config. The default
+Mainnet Linux nodes use the selected deployment ref. The default
 deployment template enables scoring and hedging when it renders a Mainnet node
 config. Set `manage_config = true` on a new fleet entry if the deployer will
 install its config and service. For a hand-provisioned node, include the same
@@ -299,7 +297,8 @@ The workflow refreshes a fleet status dashboard on `us-east-0`:
 
 The fleet pages (`/`, `/node/*`, `/profile/*`) and their data (`/data*`) need a
 shared password: visitors sign in at a login page and get a one-week cookie
-(`/logout` clears it). The public APIs (`/ironwood-status.json`, `/v1/*`) and
+(`/logout` clears it). The public APIs (`/ironwood-status.json`,
+`/bonsai-status.json`, `/v1/*`) and
 `/healthz` stay open, and processes on the host reading `127.0.0.1:8090`
 directly (the fleet watchdog) need no login. The password is the repository
 secret `ZAKURA_STATUS_DASHBOARD_PASSWORD`; each deploy writes only its hash to

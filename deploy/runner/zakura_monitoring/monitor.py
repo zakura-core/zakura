@@ -79,6 +79,9 @@ RPC_ERROR_SUMMARIES = {
     "connection": "The node did not accept the connection.",
     "timeout": "The request timed out.",
     "http_status": "The node rejected the request.",
+    "rpc_warmup": "zcashd is starting.",
+    "loading_index": "zcashd is loading the block index.",
+    "scanning_wallet": "zcashd is scanning wallet history for Ironwood payments.",
     "oversized_response": "The node response was too large.",
     "malformed_json": "The node returned an invalid response.",
     "rpc_error": "The node returned an RPC error.",
@@ -264,6 +267,11 @@ def parse_probe_output(
             key not in compat.DETAIL_KEYS or type(value) is not int or value < 0
             for key, value in details.items()
         )
+    ):
+        return malformed()
+
+    if error_kind in compat.WARMUP_KINDS and predicate not in (
+        "zcashd_getconnectioncount", "zcashd_getblockcount"
     ):
         return malformed()
 

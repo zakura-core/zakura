@@ -41,7 +41,11 @@ fn counters() -> &'static Counters {
         // Unset means `on` where libFuzzer reads the counters, and `off`
         // elsewhere, so a target still starts off Linux. A value that isn't
         // UTF-8 reaches the panic below, not the default.
-        let default = if cfg!(target_os = "linux") { "on" } else { "off" };
+        let default = if cfg!(target_os = "linux") {
+            "on"
+        } else {
+            "off"
+        };
         let mode = env::var_os(FEEDBACK_VAR).map_or_else(
             || default.to_owned(),
             |value| value.to_string_lossy().into_owned(),

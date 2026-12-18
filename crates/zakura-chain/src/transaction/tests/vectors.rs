@@ -1000,6 +1000,7 @@ fn test_vec143_1() -> Result<()> {
         &transaction,
         NetworkUpgrade::Overwinter,
         Arc::new(Vec::new()),
+        &[],
     )
     .expect("network upgrade is valid for tx");
 
@@ -1037,6 +1038,7 @@ fn test_vec143_2() -> Result<()> {
         &transaction,
         NetworkUpgrade::Overwinter,
         Arc::new(all_previous_outputs),
+        &[],
     )
     .expect("network upgrade is valid for tx");
 
@@ -1065,8 +1067,13 @@ fn test_vec243_1() -> Result<()> {
 
     let transaction = ZIP243_1.zcash_deserialize_into::<Transaction>()?;
 
-    let hasher = SigHasher::new(&transaction, NetworkUpgrade::Sapling, Arc::new(Vec::new()))
-        .expect("network upgrade is valid for tx");
+    let hasher = SigHasher::new(
+        &transaction,
+        NetworkUpgrade::Sapling,
+        Arc::new(Vec::new()),
+        &[],
+    )
+    .expect("network upgrade is valid for tx");
 
     let hash = hasher.sighash(HashType::ALL, None);
     let expected = "63d18534de5f2d1c9e169b73f9c783718adbef5c8a7d55b5e7a37affa1dd3ff3";
@@ -1110,6 +1117,7 @@ fn test_vec243_2() -> Result<()> {
         &transaction,
         NetworkUpgrade::Sapling,
         Arc::new(all_previous_outputs),
+        &[],
     )
     .expect("network upgrade is valid for tx");
 
@@ -1173,6 +1181,7 @@ fn test_vec243_3() -> Result<()> {
         &transaction,
         NetworkUpgrade::Sapling,
         Arc::new(all_previous_outputs),
+        &[],
     )
     .expect("network upgrade is valid for tx");
 
@@ -1237,6 +1246,7 @@ fn v4_raw_sighashes_match_librustzcash() -> Result<()> {
         &transaction,
         NetworkUpgrade::Sapling,
         previous_outputs.clone(),
+        &[],
     )?;
     let librustzcash =
         PrecomputedTxData::new(&transaction, NetworkUpgrade::Sapling, previous_outputs)?;
@@ -1281,6 +1291,7 @@ fn v4_raw_sighash_single_without_output_matches_zip243() -> Result<()> {
         &transaction,
         NetworkUpgrade::try_from(test.consensus_branch_id).expect("network upgrade"),
         Arc::new(mock_pre_v5_output_list(previous_output, input_index)),
+        &[],
     )?;
     let raw_hash_type = u8::try_from(test.hash_type).expect("ZIP-243 hash type fits in one byte");
     let input = Some((input_index, test.script_code.clone()));
@@ -1397,7 +1408,7 @@ fn zip244_sighash() -> Result<()> {
                 .collect(),
         );
         let sighasher = transaction
-            .sighasher(NetworkUpgrade::Nu5, all_previous_outputs)
+            .sighasher(NetworkUpgrade::Nu5, all_previous_outputs, &[])
             .expect("network upgrade is valid for tx");
 
         let result = hex::encode(sighasher.sighash(HashType::ALL, None));
@@ -1452,7 +1463,7 @@ fn zip244_sighash() -> Result<()> {
 #[should_panic(expected = "raw signature hash types are only supported for pre-V5 transactions")]
 fn zip244_rejects_the_raw_pre_v5_sighash_path() {
     let sighasher = EMPTY_V5_TX
-        .sighasher(NetworkUpgrade::Nu5, Arc::new(Vec::new()))
+        .sighasher(NetworkUpgrade::Nu5, Arc::new(Vec::new()), &[])
         .expect("NU5 is valid for a V5 transaction");
 
     let _ = sighasher.sighash_v4_raw(0x41, None);
@@ -1504,6 +1515,7 @@ fn v6_zip244_sighash_matches_librustzcash() -> Result<()> {
         &transaction,
         NetworkUpgrade::Nu6_3,
         previous_outputs.clone(),
+        &[],
     )?;
     let librustzcash =
         PrecomputedTxData::new(&transaction, NetworkUpgrade::Nu6_3, previous_outputs)?;
@@ -1543,7 +1555,7 @@ fn script_code_commitment_is_version_specific() -> Result<()> {
         input_index: usize,
         script_code_is_committed: bool,
     ) -> Result<()> {
-        let native = SigHasher::new(transaction, network_upgrade, previous_outputs.clone())?;
+        let native = SigHasher::new(transaction, network_upgrade, previous_outputs.clone(), &[])?;
         let librustzcash = PrecomputedTxData::new(transaction, network_upgrade, previous_outputs)?;
         let [(native_a, librustzcash_a), (native_b, librustzcash_b)] = [vec![0x51], vec![0x52]]
             .map(|script_code| {
@@ -1693,7 +1705,7 @@ fn consensus_branch_id() {
                 .expect("tx is convertible under tx nu");
             PrecomputedTxData::new(&tx, tx_nu, Arc::new(Vec::new()))
                 .expect("network upgrade is valid for tx");
-            sighash::SigHasher::new(&tx, tx_nu, Arc::new(Vec::new()))
+            sighash::SigHasher::new(&tx, tx_nu, Arc::new(Vec::new()), &[])
                 .expect("network upgrade is valid for tx");
             tx.sighash(tx_nu, HashType::ALL, Arc::new(Vec::new()), None)
                 .expect("network upgrade is valid for tx");
@@ -1709,7 +1721,8 @@ fn consensus_branch_id() {
                 "precomputing tx sighash data errors under nu other than the tx one"
             );
 
-            let err = sighash::SigHasher::new(&tx, any_other_nu, Arc::new(Vec::new())).unwrap_err();
+            let err =
+                sighash::SigHasher::new(&tx, any_other_nu, Arc::new(Vec::new()), &[]).unwrap_err();
             assert!(
                 matches!(err, crate::Error::InvalidConsensusBranchId),
                 "creating the sighasher errors under nu other than the tx one"
@@ -2026,7 +2039,7 @@ fn v6_sighasher_preserves_distinct_orchard_and_ironwood_bundle_slots() {
     };
 
     let sighasher = tx
-        .sighasher(NetworkUpgrade::Nu6_3, Arc::new(Vec::new()))
+        .sighasher(NetworkUpgrade::Nu6_3, Arc::new(Vec::new()), &[])
         .expect("the mixed-pool V6 transaction converts to librustzcash");
     let orchard_bundle = sighasher
         .orchard_bundle()
@@ -3423,4 +3436,101 @@ fn shielded_action_counts_separate_orchard_and_ironwood_actions() {
         );
         assert_eq!(counts.cost(), count(orchard_actions + ironwood_actions));
     }
+}
+
+/// A transaction uses a shielded pool when it has a spend, an output or an action in it,
+/// coinbase transactions included. JoinSplits are in none of these pools.
+#[test]
+fn uses_shielded_pool_counts_spends_outputs_and_actions() {
+    use crate::shielded_pool::ShieldedPool::{self, *};
+
+    let _init_guard = zakura_test::init();
+
+    let pools_used_by = |tx: &Transaction| -> Vec<ShieldedPool> {
+        ShieldedPool::ALL
+            .into_iter()
+            .filter(|pool| tx.uses_shielded_pool(*pool))
+            .collect()
+    };
+    let find = |version, kind: &dyn Fn(&Transaction) -> bool| {
+        arbitrary::transactions_from_blocks(Network::Mainnet.block_iter())
+            .map(|(_, tx)| tx)
+            .find(|tx| tx.version() == version && kind(tx))
+            .expect("the Mainnet block test vectors have a transaction of each kind")
+    };
+    let has_spends = |tx: &Transaction| tx.sapling_spends_per_anchor().next().is_some();
+    let has_outputs = |tx: &Transaction| tx.sapling_outputs().next().is_some();
+
+    let cases = [
+        (
+            "a V4 transaction with only Sapling spends",
+            find(4, &|tx| {
+                has_spends(tx) && !has_outputs(tx) && tx.joinsplit_count() == 0
+            }),
+            vec![Sapling],
+        ),
+        (
+            "a V4 transaction with only Sapling outputs",
+            find(4, &|tx| {
+                !has_spends(tx) && has_outputs(tx) && tx.joinsplit_count() == 0
+            }),
+            vec![Sapling],
+        ),
+        (
+            "a V4 transaction with only JoinSplits",
+            find(4, &|tx| {
+                tx.joinsplit_count() > 0 && !tx.has_sapling_shielded_data()
+            }),
+            vec![],
+        ),
+        (
+            "a transparent V4 coinbase transaction",
+            find(4, &|tx| tx.is_coinbase() && !tx.has_shielded_data()),
+            vec![],
+        ),
+        (
+            "a V5 transaction with only Orchard actions",
+            find(5, &|tx| {
+                tx.has_orchard_shielded_data() && !tx.has_sapling_shielded_data()
+            }),
+            vec![Orchard],
+        ),
+        (
+            "a V5 transaction with Sapling and Orchard components",
+            find(5, &|tx| {
+                tx.has_orchard_shielded_data() && tx.has_sapling_shielded_data()
+            }),
+            vec![Sapling, Orchard],
+        ),
+    ];
+    for (name, tx, expected) in cases {
+        assert_eq!(pools_used_by(&tx), expected, "{name}");
+    }
+
+    let shielded_data = Network::iter()
+        .flat_map(|network| v5_transactions(network.block_iter()))
+        .find_map(|transaction| transaction.orchard_shielded_data().cloned())
+        .expect("test vectors include an Orchard transaction");
+    let v6 = |orchard, ironwood| Transaction::V6 {
+        network_upgrade: NetworkUpgrade::Nu6_3,
+        lock_time: LockTime::unlocked(),
+        expiry_height: Height(1),
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        sapling_shielded_data: None,
+        orchard_shielded_data: orchard,
+        ironwood_shielded_data: ironwood,
+    };
+    assert_eq!(
+        pools_used_by(&v6(None, Some(shielded_data.clone()))),
+        [Ironwood]
+    );
+    assert_eq!(
+        pools_used_by(&v6(
+            Some(Box::new(shielded_data.clone())),
+            Some(shielded_data)
+        )),
+        [Orchard, Ironwood]
+    );
+    assert_eq!(pools_used_by(&EMPTY_V5_TX), []);
 }

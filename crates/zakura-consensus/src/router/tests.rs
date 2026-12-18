@@ -359,11 +359,13 @@ async fn verify_checkpoint_test() -> Result<(), Report> {
     verify_checkpoint(Config {
         checkpoint_sync: true,
         vct_fast_sync: None,
+        ..Config::default()
     })
     .await?;
     verify_checkpoint(Config {
         checkpoint_sync: false,
         vct_fast_sync: None,
+        ..Config::default()
     })
     .await?;
 
@@ -951,5 +953,73 @@ async fn forged_height_across_upgrade_is_a_payload_mismatch() {
         error.body_verification_class(),
         BodyVerificationClass::PayloadMismatch(BodyCommitmentKind::TransactionMerkleRoot),
         "{error:?}"
+    );
+}
+
+/// A shielded pool freeze height in the config reaches the mempool transaction verifier that the
+/// router returns.
+#[tokio::test]
+async fn router_applies_configured_shielded_pool_freeze_heights() {
+    use zakura_chain::{
+        parameters::ShieldedPoolFreezeHeights,
+        shielded_pool::ShieldedPool::Sapling,
+        transaction::{arbitrary::test_transactions, Transaction},
+    };
+
+    use crate::{error::TransactionError, transaction::Request as TransactionRequest};
+
+    let _init_guard = zakura_test::init();
+
+    // The only checkpoint on Regtest is its genesis block, so the freeze height can be low.
+    let network = Network::new_regtest(Default::default());
+    let (_, sapling_spend) = test_transactions(&Network::Mainnet)
+        .find(|(_, tx): &(Height, Arc<Transaction>)| {
+            !tx.has_transparent_inputs() && tx.sapling_spends_per_anchor().next().is_some()
+        })
+        .expect("the Mainnet test vectors have a shielded Sapling spend");
+    let freeze_height = Height(10);
+
+    let verify = |config: Config| {
+        let network = network.clone();
+        let sapling_spend = sapling_spend.clone();
+        async move {
+            let state = zs::init_test(&network).await;
+            let (_router, mempool_verifier, _handles, _max_checkpoint_height) =
+                init_test(config, &network, state).await;
+            mempool_verifier
+                .oneshot(TransactionRequest::Mempool {
+                    transaction: sapling_spend.into(),
+                    height: freeze_height,
+                })
+                .await
+                .map(|_response| ())
+                .map_err(|error| {
+                    *error
+                        .downcast::<TransactionError>()
+                        .expect("the mempool verifier returns transaction errors")
+                })
+        }
+    };
+
+    let frozen = Config {
+        shielded_pool_freeze_heights: ShieldedPoolFreezeHeights {
+            sapling: Some(freeze_height),
+            ..Default::default()
+        },
+        ..Config::default()
+    };
+    assert_eq!(
+        verify(frozen).await,
+        Err(TransactionError::FrozenShieldedPool {
+            pool: Sapling,
+            freeze_height,
+        })
+    );
+
+    // Without the config, the transaction fails a later check.
+    let result = verify(Config::default()).await;
+    assert!(
+        !matches!(result, Err(TransactionError::FrozenShieldedPool { .. })),
+        "{result:?}"
     );
 }

@@ -15,7 +15,6 @@ use zakura_chain::{
         Network::{self, *},
         NetworkKind,
         NetworkUpgrade::*,
-        NU7_1_HAS_BRANCH_ID,
     },
     serialization::Duration32,
 };
@@ -447,24 +446,8 @@ pub const MAX_ADDRS_IN_ADDRESS_BOOK: usize =
 /// messages from each of our peers.
 pub const TIMESTAMP_TRUNCATION_SECONDS: u32 = 30 * 60;
 
-/// The protocol version release builds advertise: ZIP 204's NU7 Mainnet version.
-///
-/// ZIP 204 assigns NU7 170_180 on Testnet and 170_190 on Mainnet, as
-/// `Version::min_specified_for_upgrade` records. Mainnet and Testnet both have an NU7 height,
-/// so one binary advertises the Mainnet value, which also meets the Testnet minimum.
-pub(crate) const NU7_PROTOCOL_VERSION: Version = Version(170_190);
-
-/// The protocol version test builds advertise: ZIP 204's NU7.1 Mainnet version.
-///
-/// ZIP 204 assigns NU7.1 170_200 on Testnet and 170_210 on Mainnet. Release builds advertise
-/// NU7.1 support only once the deployment ZIP assigns its heights and every NU7.1 rule
-/// ships. Test builds know NU7.1's placeholder branch ID, so they advertise NU7.1 to run
-/// Regtest and configured Testnets past its activation: a node whose own version is below
-/// an active upgrade's minimum stops.
-pub(crate) const NU7_1_PROTOCOL_VERSION: Version = Version(170_210);
-
 /// The Zcash network protocol version implemented by this crate, and advertised
-/// during connection setup.
+/// during connection setup: ZIP 204's NU8 Mainnet version.
 ///
 /// The current protocol version is checked by our peers. If it is too old,
 /// newer peers will disconnect from us.
@@ -472,15 +455,11 @@ pub(crate) const NU7_1_PROTOCOL_VERSION: Version = Version(170_210);
 /// The current protocol version typically changes before Mainnet and Testnet
 /// network upgrades.
 ///
-/// This version of Zebra draws the current network protocol version from
-/// [ZIP-255](https://zips.z.cash/zip-0255).
-// The version follows the branch ID table, so the advertised version and the accepted
-// branch IDs cannot disagree.
-pub const CURRENT_NETWORK_PROTOCOL_VERSION: Version = if NU7_1_HAS_BRANCH_ID {
-    NU7_1_PROTOCOL_VERSION
-} else {
-    NU7_PROTOCOL_VERSION
-};
+/// ZIP 204 assigns NU8 170_200 on Testnet and 170_210 on Mainnet, as
+/// `Version::min_specified_for_upgrade` records. Both networks schedule NU8, so this
+/// binary advertises the higher Mainnet version, which meets the NU8 minimum on every
+/// network.
+pub const CURRENT_NETWORK_PROTOCOL_VERSION: Version = Version(170_210);
 
 /// The default RTT estimate for peer responses.
 ///

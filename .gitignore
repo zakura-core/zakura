@@ -110,7 +110,6 @@ target/
 /qa/fuzz/p2p/coverage/
 /qa/fuzz/p2p/*.profdata
 /qa/fuzz/p2p/*.profraw
-/qa/fuzz/rpc/Cargo.lock
 /qa/fuzz/rpc/artifacts/
 /qa/fuzz/rpc/corpus/
 /qa/fuzz/rpc/coverage/

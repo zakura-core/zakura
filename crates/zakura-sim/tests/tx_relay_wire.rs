@@ -515,23 +515,23 @@ fn each_neutral_close_closes_in_its_witness() {
 /// The generated IDs no `tx-relay` scenario reaches, each with why.
 const UNREACHED: [(&str, &str); 5] = [
     (
-        "tx-relay/s9v1/have/over-rate-closes",
+        "tx-relay/s9v2/have/over-rate-closes",
         "no peer floods: it can't tell which Have overran the node's bucket",
     ),
     (
-        "tx-relay/s10v1/get-txs/over-margin-closes",
+        "tx-relay/s10v2/get-txs/over-margin-closes",
         "a request past the Hello depends on the node's writer, so its close is neutral",
     ),
     (
-        "tx-relay/s10v1/not-found/bad-content-closes",
+        "tx-relay/s10v2/not-found/bad-content-closes",
         "an unrequested NotFound is unsolicited, row 9",
     ),
     (
-        "tx-relay/s10v1/not-found/over-owed-closes",
+        "tx-relay/s10v2/not-found/over-owed-closes",
         "a second answer is unsolicited, never over-owed",
     ),
     (
-        "tx-relay/s9v1/tx/over-owed-closes",
+        "tx-relay/s9v2/tx/over-owed-closes",
         "a second answer is unsolicited, never over-owed",
     ),
 ];

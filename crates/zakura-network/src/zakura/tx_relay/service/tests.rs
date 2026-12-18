@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use zakura_chain::{
+    amount::Amount,
     block,
     parameters::Network,
     serialization::ZcashSerialize,
@@ -106,7 +107,8 @@ async fn a_body_evicted_while_its_job_waits_is_answered_not_found() {
     // next holds the writer, so the job waits behind them.
     let filler = || {
         Outgoing::Frame(
-            encode_frame(&TxRelayMessage::Have(vec![(id, 1)])).expect("a valid frame"),
+            encode_frame(&TxRelayMessage::Have(vec![(id, 1, Amount::zero())]))
+                .expect("a valid frame"),
             None,
         )
     };
@@ -385,7 +387,7 @@ fn a_body_keeps_the_exemption_its_supplier_had_when_it_arrived() {
                 })
                 .await;
             session
-                .deliver(TxRelayMessage::Have(vec![(id, size)]))
+                .deliver(TxRelayMessage::Have(vec![(id, size, Amount::zero())]))
                 .await;
 
             // The core grants the fetch.
@@ -507,7 +509,11 @@ async fn queued_have_frames_reach_the_machine_as_one() {
     let frame = |message: &TxRelayMessage| encode_frame(message).expect("a valid frame");
     let have = |tx: &VerifiedUnminedTx| {
         let size = u32::try_from(tx.transaction.size()).expect("a test body is small");
-        frame(&TxRelayMessage::Have(vec![(tx.transaction.id(), size)]))
+        frame(&TxRelayMessage::Have(vec![(
+            tx.transaction.id(),
+            size,
+            tx.miner_fee,
+        )]))
     };
     let (send, mut data) = framed_channel(8);
     for tx in &announced[1..3] {
@@ -536,6 +542,50 @@ async fn queued_have_frames_reach_the_machine_as_one() {
         Some(fault(CloseRow::RELAY_CLOSE_9)),
         "the unrequested body closes the peer"
     );
+}
+
+/// A session announces each transaction with the size and the fee of the
+/// transaction its pool holds.
+#[tokio::test]
+async fn a_session_announces_each_fee() {
+    // The vectors all pay one fee, so give each its own.
+    let pool: Vec<VerifiedUnminedTx> = transactions(3)
+        .into_iter()
+        .zip(1..)
+        .map(|(mut tx, n)| {
+            tx.miner_fee = Amount::try_from(1_000_000 + n).expect("a valid test fee");
+            tx
+        })
+        .collect();
+    let mut expected: Vec<_> = pool
+        .iter()
+        .map(|tx| {
+            let size = u32::try_from(tx.transaction.size()).expect("a test body is small");
+            (tx.transaction.id(), size, tx.miner_fee)
+        })
+        .collect();
+    let (handle, inbox) = pool_port();
+    publish(
+        &inbox,
+        expected.iter().map(|(id, ..)| Change::Added(*id)).collect(),
+        pool,
+    );
+    let (wiring, _handed) = wiring(handle);
+    let mut session = Session::open(&wiring);
+    session
+        .deliver(TxRelayMessage::Hello {
+            serves: 16,
+            max_tx_bytes: MAX_TX_BYTES,
+        })
+        .await;
+
+    let sent = message(session.data.try_recv().expect("the session announces"));
+    let TxRelayMessage::Have(mut entries) = sent else {
+        panic!("expected a Have, got {sent:?}");
+    };
+    entries.sort_by_key(|(id, ..)| id.mined_id());
+    expected.sort_by_key(|(id, ..)| id.mined_id());
+    assert_eq!(entries, expected);
 }
 
 /// Answers the core's next reservation with `answer` while `session` applies
@@ -618,7 +668,7 @@ async fn a_fetch_holds_its_tx_lease_until_the_core_ends_it() {
 
     // The core grants `tx_a`'s fetch and counts its lease.
     session
-        .deliver(TxRelayMessage::Have(vec![(id_a, size_a)]))
+        .deliver(TxRelayMessage::Have(vec![(id_a, size_a, Amount::zero())]))
         .await;
     assert_eq!(tx_leased(), u64::from(size_a));
     let (reservation, hold) = inbox.grant_relayed(ReservationId(1), id_a, CancellationToken::new());
@@ -635,7 +685,7 @@ async fn a_fetch_holds_its_tx_lease_until_the_core_ends_it() {
 
     // `Consumer::Tx` is full, so `tx_b`'s fetch leases nothing and says so.
     session
-        .deliver(TxRelayMessage::Have(vec![(id_b, size_b)]))
+        .deliver(TxRelayMessage::Have(vec![(id_b, size_b, Amount::zero())]))
         .await;
     let unleased = RelayedFetch {
         announced_size: u64::from(size_b),
@@ -694,7 +744,7 @@ async fn a_decoded_body_is_leased_before_the_core_holds_it() {
             })
             .await;
         session
-            .deliver(TxRelayMessage::Have(vec![(id, size)]))
+            .deliver(TxRelayMessage::Have(vec![(id, size, Amount::zero())]))
             .await;
         let (reservation, _hold) =
             inbox.grant_relayed(ReservationId(1), id, CancellationToken::new());
@@ -816,7 +866,7 @@ mod receive_credit {
 
         // The empty-pool exception grants the unleased fetch, which asks.
         session
-            .deliver(TxRelayMessage::Have(vec![(id, size)]))
+            .deliver(TxRelayMessage::Have(vec![(id, size, Amount::zero())]))
             .await;
         let (reservation, hold) =
             inbox.grant_relayed(ReservationId(1), id, CancellationToken::new());
@@ -896,7 +946,7 @@ mod receive_credit {
 
         // The fetch is leased and asks, which grows the window.
         session
-            .deliver(TxRelayMessage::Have(vec![(id, size)]))
+            .deliver(TxRelayMessage::Have(vec![(id, size, Amount::zero())]))
             .await;
         let (reservation, hold) =
             inbox.grant_relayed(ReservationId(1), id, CancellationToken::new());
@@ -990,7 +1040,7 @@ mod receive_credit {
         // The first fetch asks, the peer has no body, and the fetch's
         // credit drains once the core ends its lease.
         session
-            .deliver(TxRelayMessage::Have(vec![(id_a, size_a)]))
+            .deliver(TxRelayMessage::Have(vec![(id_a, size_a, Amount::zero())]))
             .await;
         let (reservation, hold) =
             inbox.grant_relayed(ReservationId(1), id_a, CancellationToken::new());
@@ -1014,7 +1064,7 @@ mod receive_credit {
         // The draining credit counts against the peer, so the next fetch is
         // refused here, as retryable, without a call to the core.
         session
-            .deliver(TxRelayMessage::Have(vec![(id_b, size_b)]))
+            .deliver(TxRelayMessage::Have(vec![(id_b, size_b, Amount::zero())]))
             .await;
         tokio::time::timeout(
             Duration::from_secs(5),

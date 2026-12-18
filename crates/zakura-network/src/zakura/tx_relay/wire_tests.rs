@@ -1,7 +1,10 @@
 //! The message suite for `tx-relay`'s wire.
 
 use proptest::prelude::*;
-use zakura_chain::transaction::{AuthDigest, Hash, UnminedTxId, WtxId};
+use zakura_chain::{
+    amount::{Amount, NonNegative, MAX_MONEY},
+    transaction::{AuthDigest, Hash, UnminedTxId, WtxId},
+};
 
 use super::wire::{TxRelayMessage, MAX_HAVE_ENTRIES, MAX_TX_BYTES, TX_RELAY_STREAMS};
 use crate::zakura::{
@@ -56,10 +59,16 @@ impl MessageSample for TxRelayMessage {
                 serves: 1,
                 max_tx_bytes: MAX_TX_BYTES,
             },
-            Self::Have(vec![(legacy(1), 300)]),
+            Self::Have(vec![(legacy(1), 300, Amount::zero())]),
             Self::Have(
                 (0..MAX_HAVE_ENTRIES)
-                    .map(|n| (witnessed(u8::try_from(n % 250).unwrap()), 1_000))
+                    .map(|n| {
+                        (
+                            witnessed(u8::try_from(n % 250).unwrap()),
+                            1_000,
+                            Amount::new(MAX_MONEY),
+                        )
+                    })
                     .collect(),
             ),
             Self::GetTxs(legacy(2)),
@@ -82,7 +91,8 @@ impl MessageSample for TxRelayMessage {
                 serves,
                 max_tx_bytes
             }),
-            prop::collection::vec((any_id(), any::<u32>()), 1..8).prop_map(Self::Have),
+            prop::collection::vec((any_id(), any::<u32>(), any::<Amount<NonNegative>>()), 1..8)
+                .prop_map(Self::Have),
             any_id().prop_map(Self::GetTxs),
             (any_id(), prop::collection::vec(any::<u8>(), 1..64))
                 .prop_map(|(id, body)| Self::Tx { id, body }),
@@ -92,16 +102,31 @@ impl MessageSample for TxRelayMessage {
     }
 
     fn violations() -> Vec<Violation<Self>> {
-        vec![Violation {
-            // A zero count, padded to the row's minimum length.
-            name: "have with no ids",
-            frame: frame(Self::Have(vec![(legacy(1), 1)]).message_type(), {
-                let mut payload = vec![0];
-                payload.extend_from_slice(&[0; 68]);
-                payload
-            }),
-            rejected_by: |error| matches!(error, WireError::CountOutOfRange { count: 0, .. }),
-        }]
+        let have = Self::Have(vec![(legacy(1), 1, Amount::zero())]).message_type();
+        vec![
+            Violation {
+                // A zero count, padded to the row's minimum length.
+                name: "have with no ids",
+                frame: frame(have, {
+                    let mut payload = vec![0];
+                    payload.extend_from_slice(&[0; 76]);
+                    payload
+                }),
+                rejected_by: |error| matches!(error, WireError::CountOutOfRange { count: 0, .. }),
+            },
+            Violation {
+                // One entry whose fee is one zatoshi more than all the money.
+                name: "have with a fee past MAX_MONEY",
+                frame: frame(have, {
+                    let mut payload = vec![1];
+                    payload.extend_from_slice(&[0; 68]);
+                    // `MAX_MONEY` is positive, so it fits a `u64`.
+                    payload.extend_from_slice(&(MAX_MONEY as u64 + 1).to_le_bytes());
+                    payload
+                }),
+                rejected_by: |error| matches!(error, WireError::OutOfRange("transaction fee")),
+            },
+        ]
     }
 
     fn opaque_types() -> &'static [u16] {

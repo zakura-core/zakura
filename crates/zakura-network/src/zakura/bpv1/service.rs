@@ -3290,6 +3290,7 @@ pub struct Bpv1Startup {
 }
 
 impl Bpv1Startup {
+    /// Starts the service after the endpoint builds the node pool.
     pub fn start(self, _pool: crate::zakura::memory::MemoryPool) -> (CustomService, Bpv1Handle) {
         bpv1_custom_service(
             self.config,

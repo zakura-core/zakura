@@ -45,6 +45,7 @@ fn session_with_want(peer: u8, block_id: block::Hash) -> (PeerState, u32, Vec<Ve
     let now = Instant::now();
     let mut state = PeerState::new(PeerConfig::for_profile(Profile::TINY), node_id(peer), 1);
     let meta = Box::new(Bpv1Message::HeaderMeta {
+        compact: None,
         header: block_id.0.to_vec(),
         binding: CoinbaseBinding {
             coinbase: vec![0x01],

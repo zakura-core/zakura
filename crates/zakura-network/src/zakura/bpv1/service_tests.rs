@@ -65,10 +65,10 @@ fn engine_snapshot(header_best: Frontier, verified_best: Frontier) -> EngineSnap
     }
 }
 
-/// COMPAT-9: BPv1 stream version 2 rides capability bit 13. A `v1.9.0` peer
+/// COMPAT-9: BPv1 stream version 3 rides capability bit 15. A `v1.9.0` peer
 /// offers only the retired bit 12, which selects no BPv1 stream.
 #[tokio::test]
-async fn bpv1_streams_need_the_stream_version_2_bit() {
+async fn bpv1_streams_need_the_stream_version_3_bit() {
     let shutdown = CancellationToken::new();
     let ports = ports(
         10,
@@ -77,15 +77,15 @@ async fn bpv1_streams_need_the_stream_version_2_bit() {
     );
     let (svc, _handle) = start(Profile::TINY, regtest_nu7(), node_id(70), ports, &shutdown);
     let registry = ServiceRegistry::new(vec![svc as Arc<dyn Service>]).unwrap();
-    assert_eq!(ZAKURA_CAP_BPV1, 1 << 13);
+    assert_eq!(ZAKURA_CAP_BPV1, 1 << 15);
     assert!(registry
-        .persistent_streams_for_negotiated(1 << 12)
+        .persistent_streams_for_negotiated((1 << 12) | (1 << 13))
         .is_empty());
     let streams = registry.persistent_streams_for_negotiated(ZAKURA_CAP_BPV1 | (1 << 12));
     assert_eq!(streams.len(), 2);
     assert!(streams
         .iter()
-        .all(|s| s.version == 2 && s.capability == ZAKURA_CAP_BPV1));
+        .all(|s| s.version == 3 && s.capability == ZAKURA_CAP_BPV1));
     shutdown.cancel();
 }
 
@@ -264,7 +264,7 @@ async fn solve_reuses_template_paths_and_hashes_the_block_when_they_miss() {
     let prepare = |after_coinbase: &[_], body: &Transaction| {
         let body = body.zcash_serialize_to_vec().unwrap();
         let payload = handle_a
-            .prepare_commitment(lcr, height, after_coinbase, &body)
+            .prepare_commitment(lcr, height, after_coinbase, &body, &[])
             .expect("post-NU7 template with live peer gets commitment");
         Arc::new(committed_coinbase(height, &payload.script))
     };
@@ -615,6 +615,7 @@ async fn fix3_parent_admitted_through_snapshots_wakes_pending_child() {
     let (snapshots_b, committed_snapshots) = watch::channel(None);
     let verifier_b = ScriptedVerifier::new(VerifierVerdict::Valid);
     let ports_b = Bpv1Ports {
+        pool: None,
         header_admission: Arc::new(ParentGatedHeaderAdmission {
             parent_admitted: parent_admitted.clone(),
             calls: admissions.clone(),
@@ -941,4 +942,64 @@ async fn data_writer_delays_but_never_drops_behind_a_slow_reader() {
         ],
         "every frame arrives, in order, with the Have and WantEnd behind the parts"
     );
+}
+
+/// C03, C04, C16. A format switch only affects new templates. A receiver
+/// without a pool verifies the compact proposal from the ordinary seed.
+#[tokio::test]
+async fn compact_proposal_survives_a_switch_to_ordinary_templates() {
+    use zakura_node_services::bpv1_proposer::Bpv1ProposerHook;
+
+    let shutdown = CancellationToken::new();
+    let verifier = ScriptedVerifier::new(VerifierVerdict::Valid);
+    let (a, proposer) = start(
+        Profile::W2,
+        regtest_nu7(),
+        node_id(1),
+        Bpv1Ports::default(),
+        &shutdown,
+    );
+    let (b, receiver) = start(
+        Profile::W2,
+        regtest_nu7(),
+        node_id(2),
+        ports(1, verifier.clone(), SharedBodyClaims::new()),
+        &shutdown,
+    );
+    connect(&a, node_id(1), &b, node_id(2), &shutdown);
+    let height = Height(1);
+    let tx = Arc::new(build_v6_tx(height, 1));
+    let tx2 = Arc::new(build_v6_tx(height, 2));
+    let mut body = tx.zcash_serialize_to_vec().unwrap();
+    tx2.zcash_serialize(&mut body).unwrap();
+    let prepare = |root| {
+        proposer
+            .prepare_template_with_lengths(
+                root,
+                height,
+                &[tx.unmined_id(), tx2.unmined_id()],
+                &[80, 80],
+                &body,
+            )
+            .unwrap()
+    };
+    proposer.set_compact_proposals(true);
+    let payload = prepare([1; 32]);
+    assert_eq!(&payload[..3], b"BP\x02");
+    assert_eq!(payload, prepare([2; 32]));
+    proposer.set_compact_proposals(false);
+    assert_eq!(&prepare([1; 32])[..3], b"BP\x01");
+    let script = [&[0x6a, 0x23][..], &payload].concat();
+    let cb = Arc::new(committed_coinbase(height, &script));
+    let changed = block_of([1; 32], vec![cb.clone(), tx2.clone(), tx.clone()]);
+    assert!(!proposer.publish_solved_block(&changed, height.0));
+    let solved = block_of([1; 32], vec![cb, tx, tx2]);
+    receiver.set_compact_reuse(true);
+    assert!(proposer.publish_solved_block(&solved, height.0));
+    wait_until("the cold peer verifies the compact block", || {
+        !verifier.seen().is_empty()
+    })
+    .await;
+    assert_eq!(verifier.seen(), [solved.hash()]);
+    shutdown.cancel();
 }

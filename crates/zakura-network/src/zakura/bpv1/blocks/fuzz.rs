@@ -95,6 +95,7 @@ impl FuzzBlock {
             coding.n = coding.n.saturating_add(1);
         }
         Box::new(MetaEnvelope {
+            compact: None,
             block_id: self.id,
             header_bytes: self.id.0.to_vec(),
             binding: CoinbaseBinding {
@@ -133,6 +134,7 @@ enum Work {
     },
     UnknownParent,
     Commitment,
+    Compact,
     Stripe {
         block_id: block::Hash,
         stripe: u32,
@@ -151,6 +153,7 @@ impl Work {
             Work::Commitment => 2,
             Work::Stripe { .. } => 3,
             Work::Verify { .. } => 4,
+            Work::Compact => 5,
         }
     }
 }
@@ -263,7 +266,28 @@ pub fn replay_bpv1_block_bytes(bytes: &[u8]) -> BlockReplaySummary {
             },
             // `b` bit 0 sends a second session's copy, bit 1 a bad layout.
             2 => BlockInput::MetaReceived {
-                envelope: block.envelope(peers[usize::from(b >> 2) % 3], b & 2 != 0),
+                envelope: {
+                    let mut env = block.envelope(peers[usize::from(b >> 2) % 3], b & 2 != 0);
+                    if b & 0x80 != 0 && env.coding.tx_count > 1 {
+                        let m = env.coding.tx_count - 1;
+                        let len = u32::try_from(env.coding.body_bytes).unwrap() / m;
+                        let ids = (0..m)
+                            .map(|i| {
+                                super::super::fuzz::chain::build_v6_tx(
+                                    block::Height(1),
+                                    u8::try_from(i).unwrap(),
+                                )
+                                .unmined_id()
+                            })
+                            .collect::<Vec<_>>();
+                        env.compact = super::super::compact::Compact::prepare(
+                            &block.geometry.encoded,
+                            &ids,
+                            &vec![len; ids.len()],
+                        );
+                    }
+                    env
+                },
                 from_peer: peer,
                 session_gen: 1 + u64::from(b & 1),
             },
@@ -303,6 +327,21 @@ pub fn replay_bpv1_block_bytes(bytes: &[u8]) -> BlockReplaySummary {
                     UnknownParentVerdict::Invalid(Bpv1CloseRow::Row3InvalidHeader),
                     UnknownParentVerdict::Invalid(Bpv1CloseRow::Row4BadMetaOrCommitment),
                 ][usize::from(a % 4)],
+            },
+            // Bit 7 completes a local job. Select the body independently to cross results.
+            5 if a & 0x80 != 0 => BlockInput::CompactDone {
+                work_id: ledger
+                    .answer(5, b, reached)
+                    .map_or_else(|| unknown_work(reached, b), |(id, _)| id),
+                parts: block
+                    .geometry
+                    .encoded
+                    .parts
+                    .iter()
+                    .filter(|part| b & (1 << (part.index() % 8)) != 0)
+                    .cloned()
+                    .collect(),
+                peer_states,
             },
             5 => BlockInput::CommitmentChecked {
                 work_id: ledger
@@ -563,6 +602,7 @@ fn step(
             }
             BlockOutput::CheckUnknownParent { work_id, .. } => Some((work_id, Work::UnknownParent)),
             BlockOutput::VerifyCommitment { work_id, .. } => Some((work_id, Work::Commitment)),
+            BlockOutput::StartCompact { work_id, .. } => Some((work_id, Work::Compact)),
             BlockOutput::StartStripeJob {
                 work_id,
                 block_id,

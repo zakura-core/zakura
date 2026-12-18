@@ -339,6 +339,25 @@ fn block_seeds() -> Vec<Bpv1Seed> {
         (BLOCK_VERDICT, 0x20, 0),
     ]);
     vec![
+        seed(
+            target,
+            "compact",
+            ops(
+                6,
+                &[
+                    (2, 1, 128),
+                    (3, 0, 0),
+                    (5, 0, 0),
+                    (5, 128, 255),
+                    (5, 128, 255),
+                ],
+            ),
+        ),
+        seed(
+            target,
+            "compact-refusal",
+            ops(134, &[(2, 1, 128), (3, 0, 0), (5, 0, 0)]),
+        ),
         seed(target, "collect", ops(BLOCK_EXACT, &collect)),
         seed(target, "fallback", ops(BLOCK_EXACT, &fallback)),
         seed(target, "verify-late", ops(BLOCK_EXACT, &verify_late)),
@@ -550,6 +569,7 @@ fn mesh_seeds() -> Vec<Bpv1Seed> {
     commit_failed.push((MESH_COMMIT_FAILED, 0, 0));
     commit_failed.extend(pump(3));
     vec![
+        seed(target, "compact", ops(0x54, &honest)),
         seed(target, "honest", ops(MESH_ONE_TX, &honest)),
         seed(target, "orphan", ops(MESH_ONE_TX, &orphan)),
         seed(target, "pull", ops(MESH_ONE_TX, &pull)),
@@ -585,6 +605,7 @@ fn genesis_meta() -> Bpv1Message {
         .derive_coding(0, 1)
         .expect("an empty body has a layout");
     Bpv1Message::HeaderMeta {
+        compact: None,
         header: genesis
             .header
             .zcash_serialize_to_vec()
@@ -610,6 +631,7 @@ fn wire_seeds() -> Vec<Bpv1Seed> {
     requested.set(1);
     let messages = [
         (0u8, "header-meta", genesis_meta()),
+        (0u8, "compact", super::chain::compact_meta()),
         (
             1,
             "want",
@@ -704,6 +726,8 @@ fn codec_seeds() -> Vec<Bpv1Seed> {
         bytes
     };
     vec![
+        seed(target, "compact", codec(0x10, 3, 8)),
+        seed(target, "ambiguous", codec(0x30, 3, 8)),
         seed(target, "empty", codec(0x08, 1, 0)),
         seed(target, "trimmed", codec(0x0E, 2, 21)),
         seed(target, "exact", codec(0x06, 2, 32)),

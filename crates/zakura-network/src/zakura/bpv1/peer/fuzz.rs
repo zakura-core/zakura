@@ -73,6 +73,7 @@ impl FuzzBlock {
             coding.n = coding.n.saturating_add(1);
         }
         Bpv1Message::HeaderMeta {
+            compact: None,
             header: self.id.0.to_vec(),
             binding: CoinbaseBinding {
                 coinbase: vec![0x01],

@@ -6,7 +6,7 @@ the BPv1 implementation decisions:
 
 - **Coinbase commitment (decision-1, decision-9, decision-25):** The proposer
   commits `C` in one zero-value post-NU7 v6 coinbase `OP_RETURN` output
-  (`6a 23 "BP" 01 C`), proven via both txid and ZIP 244 auth-data index-0
+  (`6a 23 "BP" version C`), proven via both txid and ZIP 244 auth-data index-0
   paths plus `hashBlockCommitments`. The byte after the tag is the format
   version. Readers ignore every output in another form. `block_id` is the
   consensus block hash; Ed25519 signatures, variant identifiers, and the
@@ -275,8 +275,8 @@ job to `k` parts. Forwarding a verified part MUST NOT wait for decoding.
 
 The proposer MUST finish every stripe's codeword and the part root before it
 publishes `HeaderMeta`. It SHOULD precompute them for the candidate body while
-mining. A change to the body, including its coinbase, invalidates that cached
-encoding. A header-only change does not change the encoded body or the part
+mining. A change to the transaction count or any byte after the coinbase invalidates
+the cached encoding. A coinbase change requires new binding checks. A header-only change does not change the encoded body or the part
 root. `C` still binds the root to the final block through the coinbase.
 Bare-header propagation MAY proceed through headerchain while encoding runs. It
 MUST NOT authorize part processing.
@@ -296,6 +296,7 @@ HeaderMeta {
     coding: Coding,                // codec, body_bytes, tx_count, part_bytes, stripes, k, n
     part_root: Hash,               // 32-byte BLAKE3 KDF Merkle root over all stripes*n parts
     proposer_node: NodeId,         // transport identity that sends the seed parts
+    compact: Compact,              // mandatory mode followed by the selected fields
 }
 ```
 
@@ -334,27 +335,20 @@ and only that connection may flag every index of a stripe for push.
 
 ### Bind the proposer to the proof of work
 
-The proposer commits `C = T("commit", chain_id || profile_id || coding || part_root || proposer_node)`
-in a single zero-value transparent `OP_RETURN` output of the post-NU7 v6
-coinbase transaction before mining:
+Before mining, the proposer MUST write exactly one zero-value transparent
+output with a 37-byte script. The two forms cost 46 bytes each on the block
+wire. The tag selects the BPv1 commitment and the next byte selects its
+format. Readers recognize both formats and ignore every other output.
 
 ```text
-6a 23 || ASCII("BP") || 01 || C[32]
+common = chain_id || u16(profile_id) || coding || part_root || proposer_node
+ordinary script = 6a 23 || ASCII("BP") || 01 || T("commit", common)
+compact script  = 6a 23 || ASCII("BP") || 02 || T("commit-v2", common || compact)
 ```
 
-`6a` is `OP_RETURN`; `23` directly pushes the following 35 bytes (total script
-length 37 bytes, serialized transparent output 46 bytes). The byte after
-`"BP"` is the commitment format version (decision-25). BPv1 defines version
-`01` only; the profile lives inside `C`, not in this byte.
-
-An output is a version-01 commitment only if its value is zero and its script
-is exactly the form above. Readers MUST ignore every other output, including
-another version, length, push encoding, or value. A coinbase MUST hold exactly
-one version-01 commitment for a binding. With none or two, the block has no
-binding: it travels by block sync, and its `HeaderMeta` returns `Disconnect`
-(close-4). A later version is negotiated with the BPv1 service version. During
-a transition a proposer MAY write one output per version, and each reader reads
-only the versions it supports.
+The receiver MUST reject a missing commitment, two recognized commitments
+in any combination, a version that disagrees with the mode, or a hash
+mismatch (close-4). Native block sync can still fetch the block.
 
 A miner mesh coinbase MAY also carry its own output
 ([#2666](https://github.com/zakura-core/zakura/pull/2666)), which names a
@@ -383,6 +377,92 @@ headerchain (checking proof of work and all contextual header rules), and only
 after header admission verify the coinbase commitment and allocate assembly
 state. Section 5 states how the verifier treats copies of one block's
 `HeaderMeta` from other peers.
+
+### Compact metadata and local recovery
+
+Stream version 3 ends every `HeaderMeta` with one of the following forms.
+The ordinary mode byte does not enter the format-01 hash. Format 02 binds
+the entire extension, including its mode byte. Use the same BLAKE3
+derive-key function `T` as the part tree, little-endian integers and raw
+hash bytes.
+
+```text
+ordinary = 00
+compact  = 01 || entry[tx_count - 1] || leaf_hash[stripes * n]
+entry    = u32(serialized_length) || key[8]
+key      = first_8_bytes(T("tx-key-v1", part_root || id_bytes))
+legacy id_bytes    = 00 || txid[32]
+witnessed id_bytes = 01 || txid[32] || auth_digest[32]
+```
+
+The proposer serializes transactions after the coinbase in block order.
+Lengths exclude the transaction count and the coinbase. Each entry covers
+the next contiguous range of the body. The leaf list contains one 32-byte
+hash for each coded slot in wire order, including parity and zero-only source
+slots. Omit tree padding leaves. The receiver derives those leaves from
+their tree positions.
+
+1. Check the mode, counts and exact extent before allocating the extension.
+   Cap it at 64 KiB per frame. The largest representable extent is 65,533
+   bytes because entries and leaves occupy multiples of four bytes.
+   Reject unknown modes, truncation and trailing bytes at decode (close-2).
+   Reject an impossible extent or compact mode with no transactions after
+   the coinbase (close-4).
+2. Apply the ordinary coding, header and coinbase checks. During commitment
+   verification require lengths between `MIN_TRANSPARENT_TX_SIZE` and
+   `MAX_BLOCK_BYTES` inclusive. Checked prefix sums MUST end exactly at
+   `body_bytes`. Require the leaf tree to reach `part_root` (close-4).
+   Compare complete copies, including the extension, for fault attribution.
+   A repeated key is legal.
+3. Publish admission before announcing any part. A node MAY start one
+   independent job per admitted block. Take at most one immutable snapshot
+   of the active core pool. Never wait for it, reserve a slot on a hint,
+   subscribe to changes or request a transaction. Continue ordinary BPv1
+   even if the job never finishes.
+4. Match cached unmined IDs and exact sizes. Skip ambiguous and repeated
+   keys. A missing range excludes only the source slots it intersects.
+   Serialize unique matches in block order into complete slots. For global
+   source number `g`, use index `floor(g/k)*n + g mod k`. Use the real wire
+   length, the ordinary zero padding and the sibling path from the admitted
+   leaves to verify each candidate. A miss or a failed proof has no effect
+   on peers, inventory, claims or timers.
+5. Only a first verified copy changes inventory. Transfer its charge to
+   the retained part budget, resolve claims, replan the stripe and use the
+   same paced announcements and serving rules as a network part. Record
+   no peer delivery for local work. Discard stale work after collection.
+   A local job cannot extend the reconstruction deadline.
+
+The node limits simultaneous jobs to `max_concurrent_blocks`. It reserves
+padded source bytes and sibling paths before starting each job. The jobs
+share a separate scratch allowance of `part_retention_budget_bytes` bytes
+so a suspended job cannot deny an ordinary part. The node releases that
+charge when it consumes the result. It can skip any work without capacity.
+
+Both `[network.zakura.bpv1]` settings `compact_proposals` and
+`compact_reuse` default to false. Every version 3 node checks and forwards
+both formats. The proposer selects ordinary mode for empty bodies, oversized
+lists and extensions at least as large as the body. It also falls back to
+ordinary mode if compact preparation fails. The implementation allows 5 ms
+for this optional pass, 1% of the 500 ms propagation target. It checks the
+clock every 64 transactions and after it validates the completed list.
+Issued templates retain their commitment.
+
+#### Compact test vector
+
+The `bpv1_wire` seed `compact` uses NU7 regtest at height 1, a light-client
+root of 32 bytes of `03`, a proposer ID of 32 bytes of `01` and the
+80-byte v6 transaction from `build_v6_tx(Height(1), 7)`. Each leaf is
+the sibling for the other slot. The compact bytes concatenate the entry
+line and both leaf lines.
+
+```text
+coding      020050000000000000000200000000100000010000000100000002000000
+part_root   fc1887df192f9aef6f41206832b15090cdc4aaa3d8b61b88b87e62f16a6a02bd
+mode+entry  01500000003b182e168235ac05
+source leaf 69257cec7d8b63afe4a09f7fe4bf840d4d71136c1a2c8a6f9be364b0acbf28db
+parity leaf 450e79496c3cf27c26652a594c0b8b41db3a3c2eaccd0b6e9733e981ac09c7b0
+script      6a23425002bff3c4d5f6950ee82f62a4cdd35288811fa31c27f5695bb854b74b206f60fcc1
+```
 
 ### Authenticate parts and reconstruction
 
@@ -764,11 +844,17 @@ streams carrying seven messages (`decision-13`):
 - The **control stream** carries `Want`, `StripeDone`, and `BlockDone`.
 - The **data stream** carries `HeaderMeta`, `Part`, `Have`, and `WantEnd`.
 
-Both streams are at stream version 2, which capability bit 13 offers.
-Version 1 carried `HeaderMeta` on the control stream. Capability bit 12,
-which offered version 1, is retired and MUST NOT be reused. A node offers
-only version 2, so a peer that offers only bit 12 runs no BPv1 session with it
-and keeps the connection (COMPAT-9). There is no compatibility path.
+BPv1 offers only stream version 3 on both streams. The capability registry
+reserves the earlier bits permanently (COMPAT-9).
+
+| Capability bit | Control kind | Data kind | Stream version | Status |
+| --- | --- | --- | --- | --- |
+| 12 | 11 | 12 | 1 | Retired |
+| 13 | 11 | 12 | 2 | Retired |
+| 15 | 11 | 12 | 3 | Ordinary and compact metadata |
+
+Peers without a shared version keep the connection and use header sync
+and native block sync. Bit 14 belongs to transaction relay.
 
 `Subscribe`, `Unsubscribe`, `Refuse`, `SubscriptionEnd`, and `Advert` from
 revision 2 are omitted in BPv1 (`decision-13`).
@@ -810,7 +896,7 @@ describes. Payload caps below are W2 values (`01-wire.md` §1).
 
 | Discriminator | Message | Stream | Role | Answers or ends | Payload cap |
 | --- | --- | --- | --- | --- | --- |
-| 1 | `HeaderMeta` | data | Announcement | — | 2,006,278 |
+| 1 | `HeaderMeta` | data | Announcement | — | 2,071,811 |
 | 4 | `Want` | control | Request | — | 51 |
 | 5 | `StripeDone` | control | Announcement | — | 36 |
 | 6 | `BlockDone` | control | Announcement | — | 32 |
@@ -981,7 +1067,7 @@ _(Discriminators 2 `Subscribe`, 3 `Unsubscribe`, 7 `Advert`, 10 `Refuse`, and
 #### `HeaderMeta` — Announcement, discriminator 1
 
 - **Frame**
-  - payload cap = 2,006,278 bytes
+  - payload cap = 2,071,811 bytes
 - **Decode**
   - header length = 1..=4,096 bytes
   - binding length = 1..=2,002,086 bytes
@@ -997,8 +1083,8 @@ _(Discriminators 2 `Subscribe`, 3 `Unsubscribe`, 7 `Advert`, 10 `Refuse`, and
   - headerchain admits the header, including proof of work and contextual
     difficulty
   - the binding's txid and auth-data paths match the admitted header
-  - the coinbase holds exactly one version-01 commitment, and its `C` equals
-    the recomputed hash (section 2)
+  - the coinbase holds exactly one recognized commitment for the mode
+  - the hash and any compact lengths and leaf hashes pass section 2
 - **Cadence**
   - at most one `HeaderMeta` per block per connection
   - capacity = 64 messages; refill = 16 messages/s; on_empty = record and
@@ -1571,7 +1657,7 @@ fields, trailing bytes, and lengths above these bounds before allocation.
 | Pushed seeds per stripe per holder; flagged indices per stripe per connection | `min(n - k, ceil(real / eligible))`; `n` from `proposer_node`, of which `n - k` relay, and `n - k` from any other peer |
 | Header bytes; key-binding bytes | 4,096; 2,002,086 |
 | Coinbase bytes; coinbase Merkle siblings | `MAX_BLOCK_BYTES` (the consensus bound); 32 |
-| Control-stream frame cap; data-stream frame cap | 59 bytes; 2,006,286 bytes |
+| Control-stream frame cap; data-stream frame cap | 59 bytes; 2,071,819 bytes |
 
 These are syntax limits, not assembly reservations or performance guarantees.
 The profile MUST impose lower admission bounds where consensus or node-wide work
@@ -1599,7 +1685,7 @@ The following table lists each payload's fields in transmission order.
 
 | Message | Fields |
 | --- | --- |
-| `HeaderMeta` | `u16(header_length)`, header, binding, coding tuple (30), part root (32), proposer node (32) |
+| `HeaderMeta` | `u16(header_length)`, header, binding, coding tuple (30), part root (32), proposer node (32), ordinary or compact extension (1 to 65,533) |
 | `Subscribe` | scope, `u16(count)`, lanes (32 each) |
 | `Unsubscribe` | scope, `u16(count)`, lanes (32 each) |
 | `Refuse` | scope, `u16(count)`, lanes (32 each), `u8(reason)` |
@@ -1699,7 +1785,7 @@ The profile MUST fix these before implementations claim interoperability:
 | Part payload and stripes | W2 fixes `S_MIN`, `S_MAX`, `ALIGN`, `STRIPE_K`, and `parity_parts` |
 | Codec construction | Candidate `reed-solomon-simd` 3.1 construction; vectors `TBD` |
 | Hashing | W2 fixes BLAKE3 key derivation with BPv1 contexts; vectors `TBD` |
-| Proposer authentication | W2 fixes the `BP 01` coinbase commitment; supported chain formats and admission adapter remain `TBD` |
+| Proposer authentication | W2 supports `BP 01` and `BP 02` coinbase commitments; supported chain formats and admission adapter remain `TBD` |
 | Serialization | W2 fixes payload encoding; service identifier, capability, stream kinds, and negotiation remain `TBD` |
 | Resource bounds | W2 fixes syntax limits; accept limits, early-record, retention, and work bounds remain `TBD` |
 

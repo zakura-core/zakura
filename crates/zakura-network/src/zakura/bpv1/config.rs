@@ -129,6 +129,10 @@ pub struct ZakuraBpv1Config {
     ///
     /// Ignored in `Legacy` mode (no headerchain). Default: `true`.
     pub enabled: bool,
+    /// Prepare compact commitments for new mining templates. Defaults to false.
+    pub compact_proposals: bool,
+    /// Rebuild source parts from one core pool snapshot. Defaults to false.
+    pub compact_reuse: bool,
     /// Enable experimental proposer direct copies. Default: `false`.
     ///
     /// The session writer can enqueue a full stripe per peer before feedback
@@ -167,6 +171,8 @@ impl Default for ZakuraBpv1Config {
     fn default() -> Self {
         Self {
             enabled: true,
+            compact_proposals: false,
+            compact_reuse: false,
             proposer_direct_copies: false,
             proposer_source_first_push: false,
             max_sessions: DEFAULT_MAX_BPV1_SESSIONS,

@@ -123,6 +123,7 @@ where
 /// Sizes `DecodedBlockPool` to cover `decoded_backend_blocks` (non-finalized
 /// state retention) plus active BPv1 collection headroom.
 /// The service runs as `local_node` and submits assembled blocks to `verifier`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_bpv1_service(
     config: &ZakuraBpv1Config,
     have_pacing: HavePacing,
@@ -130,6 +131,7 @@ pub(crate) fn build_bpv1_service(
     local_node: NodeId,
     verifier: Arc<dyn BlockVerifierPort>,
     driver_startup: &mut ZakuraHeaderSyncDriverStartup,
+    pool: Option<zakura_node_services::mempool::port::PoolReader>,
     shutdown: CancellationToken,
 ) -> (CustomService, Bpv1Handle) {
     let body_claims = SharedBodyClaims::new();
@@ -145,6 +147,7 @@ pub(crate) fn build_bpv1_service(
         NonZeroU64::new(pool_blocks).expect("non-zero decoded block count"),
     );
     let ports = Bpv1Ports {
+        pool,
         header_admission: Arc::new(HeaderChainAdmissionAdapter::new(
             driver_startup.header_chain_port.clone(),
         )),

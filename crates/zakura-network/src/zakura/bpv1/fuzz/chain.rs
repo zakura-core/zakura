@@ -124,3 +124,47 @@ pub(crate) fn block_of(lcr: [u8; 32], txs: Vec<Arc<Transaction>>) -> Block {
         transactions: txs,
     }
 }
+
+/// A compact proposal with a real coinbase binding for the wire replay.
+pub(crate) fn compact_meta() -> crate::zakura::bpv1::Bpv1Message {
+    use crate::zakura::bpv1::{
+        coinbase_paths, commit_hash, commitment_script, compact::Compact, encode_body, Bpv1Message,
+        CoinbaseBinding, CommitmentFields, Profile, W2_PROFILE_ID,
+    };
+    use zakura_chain::serialization::ZcashSerialize;
+
+    let tx = build_v6_tx(Height(1), 7);
+    let bytes = tx.zcash_serialize_to_vec().unwrap();
+    let encoded = encode_body(&Profile::W2, &bytes, 2).unwrap();
+    let compact = Compact::prepare(
+        &encoded,
+        &[tx.unmined_id()],
+        &[u32::try_from(bytes.len()).unwrap()],
+    );
+    let fields = CommitmentFields {
+        compact: compact.clone(),
+        chain_id: regtest_nu7().genesis_hash().0,
+        profile_id: W2_PROFILE_ID,
+        coding: encoded.coding,
+        part_root: encoded.part_root,
+        proposer_node: super::fuzz_node(1),
+    };
+    let mut script = commitment_script(commit_hash(&fields));
+    script[4] = 2;
+    let coinbase = committed_coinbase(Height(1), &script);
+    let block = block_of([3; 32], vec![Arc::new(coinbase), Arc::new(tx)]);
+    let paths = coinbase_paths(&block).unwrap();
+    Bpv1Message::HeaderMeta {
+        header: block.header.zcash_serialize_to_vec().unwrap(),
+        binding: CoinbaseBinding {
+            coinbase: paths.coinbase,
+            txid_siblings: paths.txid_siblings,
+            auth_siblings: paths.auth_siblings,
+            light_client_root: [3; 32],
+        },
+        coding: encoded.coding,
+        part_root: encoded.part_root,
+        proposer_node: fields.proposer_node,
+        compact,
+    }
+}

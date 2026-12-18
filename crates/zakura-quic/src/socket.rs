@@ -308,8 +308,9 @@ impl Gso {
     }
 
     /// Sends `transmit` through `send`, which makes one system call. A
-    /// segmented batch that fails with `EIO` goes out again unsegmented
-    /// through the same `send`, so it keeps its source address and
+    /// segmented batch goes out one datagram at a time through the same
+    /// `send` when its segmented send fails with `EIO`, or at once if
+    /// segmenting has stopped. Either way it keeps its source address and
     /// don't-fragment option.
     ///
     /// A retry the socket refuses returns `WouldBlock`, so the caller keeps
@@ -329,22 +330,26 @@ impl Gso {
         else {
             return send(transmit, contents);
         };
-        let error = match send(transmit, contents) {
-            Err(error) if is_eio(&error) => error,
-            other => {
-                if other.is_ok() {
-                    self.eio_streak.store(0, Ordering::Relaxed);
+        // A batch can still carry a segment size after segmenting stopped:
+        // the rest of a transmit the socket blocked part-way keeps it.
+        if self.enabled() {
+            let error = match send(transmit, contents) {
+                Err(error) if is_eio(&error) => error,
+                other => {
+                    if other.is_ok() {
+                        self.eio_streak.store(0, Ordering::Relaxed);
+                    }
+                    return other;
                 }
-                return other;
+            };
+            metrics::counter!("zakura.quic.socket.gso_eio").increment(1);
+            let streak = self
+                .eio_streak
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1);
+            if streak >= GSO_EIO_LIMIT && self.enabled.swap(false, Ordering::Relaxed) {
+                tracing::info!(target: "zakura_quic", %error, streak, "disabling GSO after repeated EIO");
             }
-        };
-        metrics::counter!("zakura.quic.socket.gso_eio").increment(1);
-        let streak = self
-            .eio_streak
-            .fetch_add(1, Ordering::Relaxed)
-            .saturating_add(1);
-        if streak >= GSO_EIO_LIMIT && self.enabled.swap(false, Ordering::Relaxed) {
-            tracing::info!(target: "zakura_quic", %error, streak, "disabling GSO after repeated EIO");
         }
         let mut sent_bytes = 0;
         for datagram in contents.chunks(segment) {
@@ -1277,6 +1282,30 @@ mod tests {
             }
         }
         assert!(gso.enabled());
+    }
+
+    /// SOCK-13: once segmenting stopped, a batch that still carries a
+    /// segment size, such as the rest of a transmit the socket blocked
+    /// part-way, goes out one datagram at a time with no segmented try.
+    #[test]
+    fn a_batch_after_segmenting_stopped_skips_the_segmented_send() {
+        let gso = Gso::new(false);
+        let (transmit, contents) = batch();
+        let mut sends = Vec::new();
+        let result = gso.send(&transmit, &contents, |sent, data| {
+            sends.push((sent.segment_size, data.len()));
+            Ok(())
+        });
+        assert!(result.is_ok());
+        assert_eq!(
+            sends,
+            [
+                (None, DATAGRAM),
+                (None, DATAGRAM),
+                (None, DATAGRAM),
+                (None, 500),
+            ]
+        );
     }
 
     /// SOCK-6: a retry the socket refuses returns

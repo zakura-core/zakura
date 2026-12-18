@@ -639,7 +639,10 @@ at fork tag `zakura-iroh-v1.1.0-rc.1`, and it keeps their MIT/Apache-2.0 notices
     that already left, and the connection counts them as sent and keeps the
     rest of the transmit (SOCK-6). **Changed in 0.48.**
     Three segmented sends in a row that fail with `EIO` disable GSO on that
-    socket for good; a segmented send that succeeds resets the count.
+    socket for good; a segmented send that succeeds resets the count. Once
+    GSO is off, a transmit that still carries a segment size, such as the
+    rest of one the socket blocked part-way, goes out one datagram at a time
+    without a segmented try.
     **Changed in 0.42.**
   - `recvmmsg` with `UDP_GRO`, up to 32 messages per call, splitting each
     GRO batch by the reported segment size. Each message has its own 64 KiB

@@ -37,8 +37,8 @@ use zakura_chain::{
 };
 use zakura_node_services::mempool::port::{
     ChainReason, ChainTip, Change, ChangeSeq, Charge, ConnectedBlock, LocalFault, PoolSnapshot,
-    Rejection, RejectionDetail, RejectionScope, RelayedFetch, RemovalReason, ReservationId,
-    Unreserved, Verdict, MAX_PENDING, MAX_READMITTING, MAX_RELAYED, T_PARK, T_VERIFY,
+    Rejection, RejectionDetail, RejectionScope, RemovalReason, ReservationId, Unreserved, Verdict,
+    MAX_PENDING, MAX_READMITTING, MAX_RELAYED, T_PARK, T_VERIFY,
 };
 use zakura_rt::collections::{HashMap, HashSet};
 
@@ -237,9 +237,9 @@ struct Admission<E> {
     /// body until `body` is set. `None` for a pooled transaction that a
     /// reset sent back through admission: nobody waits for its verdict.
     owner: Option<ReservationId>,
-    /// What the `tx-relay` fetch that reserved it said of its body. See
+    /// The `tx-relay` fetch that reserved it, if one did. See
     /// [`Limits::relayed`].
-    relayed: Option<RelayedFetch>,
+    relayed: Option<Relayed>,
     body: Option<UnminedTx>,
     /// The submission that brought the body, which gets the verdict.
     waiter: Option<WaiterId>,
@@ -308,9 +308,26 @@ struct Lease {
     tx_id: UnminedTxId,
     /// The verdict its admission got, which its caller gets too.
     verdict: Verdict,
-    /// What the `tx-relay` fetch that holds it said of its body. See
+    /// The `tx-relay` fetch that holds it, if one does. See
     /// [`Limits::relayed`].
-    relayed: Option<RelayedFetch>,
+    relayed: Option<Relayed>,
+}
+
+/// A `tx-relay` fetch's place in the machine. [`Limits::relayed`] counts it,
+/// and its caller holds a `Consumer::Tx` memory lease for its body from the
+/// body's arrival on (`02 §7` item 7, `mem-7`).
+#[derive(Copy, Clone, Debug, Default)]
+struct Relayed {
+    /// The bytes of the caller's memory lease, from the body's submission
+    /// on.
+    leased_bytes: Option<u64>,
+}
+
+impl Relayed {
+    /// Whether the caller's memory lease covers a body of `bytes`.
+    fn covers(self, bytes: u64) -> bool {
+        self.leased_bytes.is_some_and(|leased| bytes <= leased)
+    }
 }
 
 /// The tip before the chain names one. The pool is off until then.
@@ -418,17 +435,16 @@ impl<E: VerifyError> MempoolState<E> {
     }
 
     /// [`Self::reserve`] for a `tx-relay` fetch, which also needs room under
-    /// [`Limits::relayed`]. The machine counts the fetch's bytes against
-    /// `fetch`'s memory lease until [`Effect::EndTxLease`] names the
-    /// reservation.
+    /// [`Limits::relayed`]. Its caller leases the body's bytes when the body
+    /// arrives and names the lease with [`Self::submit`]. The machine counts
+    /// the fetch's bytes until [`Effect::EndTxLease`] names the reservation.
     pub fn reserve_relayed(
         &mut self,
         tx_id: UnminedTxId,
-        fetch: RelayedFetch,
         now: Instant,
     ) -> (Result<ReservationId, Unreserved>, Step) {
         self.enter(now);
-        let answer = self.grant(tx_id, Some(fetch));
+        let answer = self.grant(tx_id, Some(Relayed::default()));
         (answer, self.take_step())
     }
 
@@ -436,7 +452,7 @@ impl<E: VerifyError> MempoolState<E> {
     fn grant(
         &mut self,
         tx_id: UnminedTxId,
-        relayed: Option<RelayedFetch>,
+        relayed: Option<Relayed>,
     ) -> Result<ReservationId, Unreserved> {
         if !self.active {
             return Err(Unreserved::Inactive);
@@ -464,13 +480,6 @@ impl<E: VerifyError> MempoolState<E> {
         if self.slots_in_use() >= self.limits.pending
             || (relayed.is_some() && self.relaying >= self.limits.relayed)
         {
-            return Err(Unreserved::NoRoom);
-        }
-        // `02 §7` item 7 (`mem-7`): a relayed fetch needs a memory lease that
-        // covers its announced body, except one transaction into a pool that
-        // holds nothing, so a node whose `Consumer::Tx` is at its floor still
-        // takes transactions in. This is the one place that decides it.
-        if relayed.is_some_and(unleased) && !self.holds_nothing() {
             return Err(Unreserved::NoRoom);
         }
         let owner = ReservationId(self.fresh());
@@ -524,10 +533,10 @@ impl<E: VerifyError> MempoolState<E> {
 
     /// A body under `reservation`. Returns the waiter the verdict will name,
     /// which can be in the returned step. An admission still undecided at
-    /// `give_up` ends then as a timeout. `tx_lease_bytes`, when set, is what
-    /// a relayed fetch's memory lease holds now that its caller grew it to
-    /// cover the decoded body, and the machine counts that many for the
-    /// fetch from here on.
+    /// `give_up` ends then as a timeout. `tx_lease_bytes` is what a relayed
+    /// fetch's memory lease holds. The machine counts that many for the
+    /// fetch from here on, and fails a relayed body that no lease covers
+    /// (`mem-7`).
     pub fn submit(
         &mut self,
         reservation: ReservationId,
@@ -565,14 +574,15 @@ impl<E: VerifyError> MempoolState<E> {
         };
         let now = self.now;
         let admission = self.admission_at(key);
-        if let (Some(fetch), Some(bytes)) = (admission.relayed.as_mut(), tx_lease_bytes) {
-            fetch.leased_bytes = bytes;
+        if let Some(fetch) = admission.relayed.as_mut() {
+            fetch.leased_bytes = tx_lease_bytes;
         }
-        // `mem-7`: a leased body larger than its lease is not the body the
-        // peer announced, which `relay-1` already closes the peer for.
+        // `mem-7`: the caller leases a relayed body's bytes as the body
+        // arrives and grows the lease to cover it decoded, so a body its
+        // lease doesn't cover is not the body the caller fetched.
         let unfunded = admission
             .relayed
-            .is_some_and(|fetch| !unleased(fetch) && body_bytes(&tx) > fetch.leased_bytes);
+            .is_some_and(|fetch| !fetch.covers(body_bytes(&tx)));
         admission.waiter = Some(waiter);
         admission.body = Some(tx);
         admission.give_up = give_up;
@@ -1032,21 +1042,11 @@ impl<E: VerifyError> MempoolState<E> {
             "pool/relayed-within-limit: the tx-relay share"
         );
         // mem-7 (`mempool-pending-bytes`): each undecided relayed body stays
-        // within its fetch's memory lease, except one transaction that came
-        // into a pool that held nothing.
-        let fetches = self
-            .admissions
-            .values()
-            .filter_map(|admission| admission.relayed)
-            .chain(self.leases.values().filter_map(|lease| lease.relayed));
-        assert!(
-            fetches.filter(|fetch| unleased(*fetch)).count() <= 1,
-            "mem-7: at most one unleased relayed transaction, into an empty pool"
-        );
+        // within its fetch's memory lease.
         for admission in self.admissions.values() {
             if let (Some(fetch), Some(body)) = (admission.relayed, &admission.body) {
                 assert!(
-                    unleased(fetch) || body_bytes(body) <= fetch.leased_bytes,
+                    fetch.covers(body_bytes(body)),
                     "mem-7: an undecided relayed body stays within its memory lease"
                 );
             }
@@ -1231,21 +1231,10 @@ impl<E: VerifyError> MempoolState<E> {
     /// Tells the caller of a relayed fetch under `reservation` that the
     /// machine no longer counts the fetch's bytes. This is the only place
     /// that emits [`Effect::EndTxLease`].
-    fn end_tx_lease(&mut self, reservation: ReservationId, relayed: Option<RelayedFetch>) {
+    fn end_tx_lease(&mut self, reservation: ReservationId, relayed: Option<Relayed>) {
         if relayed.is_some() {
             self.step.effects.push(Effect::EndTxLease(reservation));
         }
-    }
-
-    /// Whether the machine holds no transaction at all: none pooled,
-    /// undecided, kept for a fetch that is still out, or waiting to be
-    /// verified again. Only then may a relayed fetch come in without a
-    /// covering memory lease (`02 §7` item 7).
-    fn holds_nothing(&self) -> bool {
-        self.storage.transaction_count() == 0
-            && self.admissions.is_empty()
-            && self.leases.is_empty()
-            && self.queue.is_empty()
     }
 
     /// Applies a fresh outcome to an undecided transaction.
@@ -1771,12 +1760,6 @@ impl<E: VerifyError> MempoolState<E> {
         self.next_id = self.next_id.saturating_add(1);
         self.next_id
     }
-}
-
-/// Whether `fetch` comes without a memory lease that covers its announced
-/// body, which only the empty-pool exception admits (`02 §7` item 7).
-fn unleased(fetch: RelayedFetch) -> bool {
-    fetch.leased_bytes < fetch.announced_size
 }
 
 /// The bytes `tx`'s body holds.

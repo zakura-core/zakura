@@ -251,16 +251,27 @@ impl PeerMachine {
     /// answer to nothing is a violation, and a late body or one from a peer
     /// that started cooling is dropped unread, all as [`Self::tx`] does,
     /// so the IO never decodes a body the machine would not read.
+    ///
+    /// `funded` says whether the IO leased the body's bytes from
+    /// `Consumer::Tx` and charged them to the peer's part of it (`02 §7`
+    /// item 7). A body the checks pass that is not funded is dropped unread
+    /// too, as a cooling peer's is. The full memory is this node's doing,
+    /// so the peer had no try and is not charged.
     pub(crate) fn tx_arrived(
         &mut self,
         shared: &mut Shared,
         pool: &dyn PoolView,
         id: UnminedTxId,
         size: u32,
+        funded: bool,
         now: Time,
     ) -> bool {
         self.enter(shared, pool, now);
-        let read = !self.ended && self.check_arrival(shared, id, size);
+        let mut read = !self.ended && self.check_arrival(shared, id, size);
+        if read && !funded {
+            self.drop_unread(shared, id);
+            read = false;
+        }
         self.settle(shared, pool);
         read
     }
@@ -274,23 +285,17 @@ impl PeerMachine {
             return false;
         };
         let peer = self.state.peer;
-        let Some(reservation) = request.reservation else {
+        if request.reservation.is_none() {
             // Late: the node stopped waiting. The body is dropped before it
             // is checked, with no penalty.
             self.state.requests.shift_remove(&id);
             self.state.reannounced.remove(&id);
             return false;
-        };
+        }
         if shared.reactor.is_cooling(peer, self.now) {
             // The peer started cooling while the body was in flight. Dropped
             // unread, as the legacy adapter drops it.
-            self.state.requests.shift_remove(&id);
-            self.state.reannounced.remove(&id);
-            self.reservations.remove(&reservation);
-            shared.give_back(reservation);
-            shared
-                .wanted
-                .release(id, request.generation, self.session, self.now, true);
+            self.drop_unread(shared, id);
             return false;
         }
         if size != request.size {
@@ -298,6 +303,26 @@ impl PeerMachine {
             return false;
         }
         true
+    }
+
+    /// Drops the body for `id`, which answers a request that holds its
+    /// reservation, unread and with no penalty: the request ends, the
+    /// reservation goes back, and the id waits a retry delay.
+    fn drop_unread(&mut self, shared: &mut Shared, id: UnminedTxId) {
+        let request = self
+            .state
+            .requests
+            .shift_remove(&id)
+            .expect("the caller checked that the request is outstanding");
+        let reservation = request
+            .reservation
+            .expect("the caller checked that the request holds its reservation");
+        self.state.reannounced.remove(&id);
+        self.reservations.remove(&reservation);
+        shared.give_back(reservation);
+        shared
+            .wanted
+            .release(id, request.generation, self.session, self.now, true);
     }
 
     /// Checks the body of `id` and, if it passes, submits it, exempt from
@@ -1455,7 +1480,6 @@ impl PeerMachine {
             shared.effects.push(RelayEffect::Reserve {
                 call,
                 id: pending.id,
-                announced_size: pending.size,
             });
         }
     }
@@ -1558,13 +1582,6 @@ impl PeerMachine {
                 if remembered {
                     wanted.decide(id, pending.generation);
                 }
-                return_probe(wanted, probe);
-            }
-            Err(Unreserved::PeerFull) => {
-                // This node's limit, not the peer's fault: the id waits a
-                // retry delay, and this peer or another brings it once the
-                // peer's held credit frees.
-                wanted.release(id, pending.generation, session, now, true);
                 return_probe(wanted, probe);
             }
             Err(Unreserved::Inactive) => {

@@ -413,6 +413,10 @@ impl Run {
                 self.bench.arrived(session, id, SIZE + 7);
             }
             (Peer::Honest, 5) => self.bench.undecodable(session, id),
+            (Peer::Honest, 6) => {
+                // This node has no memory for the body.
+                self.bench.arrived_funded(session, id, SIZE, false);
+            }
             (Peer::Honest, other) => {
                 let other = if other == 4 { self.any_id() } else { id };
                 let body = self.body(other);

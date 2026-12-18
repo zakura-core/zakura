@@ -29,8 +29,7 @@ use zakura_chain::{
 use zakura_node_services::{
     block_memory::TransactionHandle,
     mempool::port::{
-        ChainTip, Charge, ConnectedBlock, LocalFault, RelayedFetch, ReservationId, Unreserved,
-        Verdict,
+        ChainTip, Charge, ConnectedBlock, LocalFault, ReservationId, Unreserved, Verdict,
     },
 };
 use zakura_rt::collections::HashSet;
@@ -273,19 +272,10 @@ impl Bench {
         (answer, self.took(step))
     }
 
-    /// Reserves `tx` for a `tx-relay` fetch whose peer announced
-    /// `announced_size` and whose caller leased `leased_bytes` for it.
-    fn reserve_relayed(
-        &mut self,
-        tx: &Tx,
-        announced_size: u64,
-        leased_bytes: u64,
-    ) -> (Result<ReservationId, Unreserved>, Step) {
-        let fetch = RelayedFetch {
-            announced_size,
-            leased_bytes,
-        };
-        let (answer, step) = self.machine.reserve_relayed(tx.id(), fetch, self.at());
+    /// Reserves `tx` for a `tx-relay` fetch. Returns the answer, and what
+    /// else the input caused.
+    fn reserve_relayed(&mut self, tx: &Tx) -> (Result<ReservationId, Unreserved>, Step) {
+        let (answer, step) = self.machine.reserve_relayed(tx.id(), self.at());
         self.tracker.reserve_answered(tx.id(), &answer);
         if let Ok(reservation) = answer {
             self.tracker.tx_leased(reservation);
@@ -301,25 +291,39 @@ impl Bench {
         }
     }
 
-    /// Submits the body of `tx` under `reservation`.
+    /// Submits the body of `tx` under `reservation`. A relayed fetch's memory
+    /// lease covers the body.
     fn submit(&mut self, reservation: ReservationId, tx: &Tx) -> (WaiterId, Step) {
         self.submit_until(reservation, tx, None)
     }
 
     /// Submits the body of `tx` under `reservation`, whose submitter stops
-    /// waiting at `give_up` on the test's clock, if set.
+    /// waiting at `give_up` on the test's clock, if set. A relayed fetch's
+    /// memory lease covers the body.
     fn submit_until(
         &mut self,
         reservation: ReservationId,
         tx: &Tx,
         give_up: Option<Duration>,
     ) -> (WaiterId, Step) {
+        self.submit_leased(reservation, tx, give_up, Some(size(tx)))
+    }
+
+    /// [`Self::submit_until`], with a relayed fetch's memory lease holding
+    /// `tx_lease_bytes`.
+    fn submit_leased(
+        &mut self,
+        reservation: ReservationId,
+        tx: &Tx,
+        give_up: Option<Duration>,
+        tx_lease_bytes: Option<u64>,
+    ) -> (WaiterId, Step) {
         let give_up = give_up.map(|at| self.base + at);
         let (waiter, step) = self.machine.submit(
             reservation,
             tx.real.transaction.clone(),
             give_up,
-            None,
+            tx_lease_bytes,
             self.at(),
         );
         self.tracker.waits(waiter, tx.id());
@@ -508,67 +512,52 @@ fn ends_tx_lease(step: &Step, reservation: ReservationId) -> bool {
 }
 
 /// mem-7 (`mempool-pending-bytes`), `02 §7` item 7:
-/// - A relayed fetch without a covering memory lease is reserved only into a
-///   pool that holds nothing. A second one, or one into a pool that holds a
-///   transaction, gets `NoRoom`.
-/// - A leased fetch's lease stays counted through verification, and ends
-///   when the transaction is decided or the reservation is dropped.
-/// - A body larger than the memory lease its fetch announced is not the body
-///   announced. It never reaches a verifier, and its lease ends.
+/// - A relayed fetch is reserved before its caller leases anything: the
+///   caller leases the body's bytes when the body arrives.
+/// - A body its memory lease covers keeps the lease counted through
+///   verification, and the lease ends when the transaction is decided. A
+///   dropped reservation ends its lease too.
+/// - A body past its lease, or with no lease, is not the body the caller
+///   fetched. It never reaches a verifier, and its lease ends.
 #[test]
-fn mem7_relayed_lease_lifecycle_and_oversized_body() {
+fn mem7_relayed_lease_lifecycle_and_unfunded_body() {
     let mut bench = Bench::new();
     let mut runner = TestRunner::deterministic();
     let txs: Vec<Tx> = (0..4).map(|_| build(&mut runner, &[], 0, None)).collect();
 
-    let (unleased, step) = bench.reserve_relayed(&txs[0], size(&txs[0]), 0);
-    let unleased = unleased.expect("a pool that holds nothing takes one unleased fetch");
-    assert!(!ends_tx_lease(&step, unleased));
-    assert!(
-        matches!(
-            bench.reserve_relayed(&txs[1], size(&txs[1]), 0).0,
-            Err(Unreserved::NoRoom)
-        ),
-        "a second unleased fetch waits for the first"
-    );
-
-    // A leased fetch comes in beside it, and its lease stays counted until
-    // the verdict.
-    let leased = bench
-        .reserve_relayed(&txs[1], size(&txs[1]), size(&txs[1]))
+    // Relayed fetches are reserved beside each other with nothing leased.
+    let (covered, step) = bench.reserve_relayed(&txs[0]);
+    let covered = covered.expect("a relayed fetch is reserved");
+    assert!(!ends_tx_lease(&step, covered));
+    let dropped = bench
+        .reserve_relayed(&txs[1])
         .0
-        .expect("a leased fetch is reserved");
-    let (_, step) = bench.submit(leased, &txs[1]);
+        .expect("a second relayed fetch is reserved beside the first");
+
+    // A covered body keeps its lease counted until the verdict.
+    let (_, step) = bench.submit(covered, &txs[0]);
     assert!(
-        !ends_tx_lease(&step, leased),
+        !ends_tx_lease(&step, covered),
         "verification holds the lease"
     );
     let job = started(&step)[0];
-    assert!(ends_tx_lease(&bench.pass(job, &txs[1]), leased));
+    assert!(ends_tx_lease(&bench.pass(job, &txs[0]), covered));
 
-    // Dropping the unleased fetch ends it. The pool holds a transaction now,
-    // so the next unleased fetch waits.
-    assert!(ends_tx_lease(&bench.release(unleased), unleased));
-    assert!(matches!(
-        bench.reserve_relayed(&txs[2], size(&txs[2]), 0).0,
-        Err(Unreserved::NoRoom)
-    ));
-    let leased = bench
-        .reserve_relayed(&txs[2], size(&txs[2]), size(&txs[2]))
-        .0
-        .expect("a leased fetch is reserved");
-    assert!(ends_tx_lease(&bench.release(leased), leased));
+    // Dropping a reservation ends its lease.
+    assert!(ends_tx_lease(&bench.release(dropped), dropped));
 
-    let announced = size(&txs[3]) - 1;
-    let reservation = bench
-        .reserve_relayed(&txs[3], announced, announced)
-        .0
-        .expect("a leased fetch is reserved");
-    let (waiter, step) = bench.submit(reservation, &txs[3]);
-    assert!(started(&step).is_empty());
-    assert!(matches!(
-        step.verdict(waiter),
-        Some(Verdict::LocalFault(LocalFault::WrongTransaction))
-    ));
-    assert!(ends_tx_lease(&step, reservation));
+    // A body past its lease, or with none, fails without a verifier.
+    for (tx, lease) in [(&txs[2], Some(size(&txs[2]) - 1)), (&txs[3], None)] {
+        let reservation = bench
+            .reserve_relayed(tx)
+            .0
+            .expect("a relayed fetch is reserved");
+        let (waiter, step) = bench.submit_leased(reservation, tx, None, lease);
+        assert!(started(&step).is_empty(), "{lease:?}");
+        assert!(matches!(
+            step.verdict(waiter),
+            Some(Verdict::LocalFault(LocalFault::WrongTransaction))
+        ));
+        assert!(ends_tx_lease(&step, reservation));
+    }
 }

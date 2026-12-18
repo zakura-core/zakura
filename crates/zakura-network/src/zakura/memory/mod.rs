@@ -30,7 +30,7 @@ mod tests;
 use std::time::Duration;
 
 pub use config::{ByteSize, ByteSizeParseError, MemoryBudget, MemoryConfig, ResolvedMemoryBudget};
-pub(crate) use credit::{CloseCreditOnDrop, ConnectionCredit, DrainHold};
+pub(crate) use credit::{CloseCreditOnDrop, ConnectionCredit};
 pub use draft::{derive_p2p_budget, BudgetDerivation};
 pub use plan::{
     derived_read_result_byte_limit, inbound_sessions_share, legacy_read_result_share,
@@ -82,7 +82,8 @@ pub enum Consumer {
     Serving = 4,
     /// Connection transport bases and per-reactor session bases (no borrowing).
     Sessions = 5,
-    /// Transaction-relay request leases carried into mempool pending bytes.
+    /// Relayed transaction bodies, each from its arrival until the mempool
+    /// decides it.
     Tx = 6,
 }
 

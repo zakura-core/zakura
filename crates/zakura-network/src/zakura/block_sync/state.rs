@@ -56,6 +56,7 @@ pub(super) struct NeededBlocksQueryFailure {
 pub struct BlockSyncMemory {
     pub(super) pool: MemoryPool,
     /// An optional ceiling that lowers the derived look-ahead cap.
+    #[allow(dead_code, reason = "Block sync applies this cap in part 5.")]
     pub(super) look_ahead_cap: Option<u64>,
 }
 

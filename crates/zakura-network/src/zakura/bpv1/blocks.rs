@@ -3734,9 +3734,13 @@ impl BlockTable {
             let pending = st.incoming.get(&slot);
             let pending_elsewhere = pending
                 .is_some_and(|pending| pending.sender.0 != peer || pending.sender.1 == session_gen);
+            // A copy already in its proof crossed the link. The flag can
+            // reach the table after it, because a flag that doesn't relay
+            // waits on the driver's normal lane and the copy charges at once.
             if st.assemblable
                 || st.decoding()
                 || st.has(slot, coding.k)
+                || st.verifying(slot)
                 || st.claims.contains_key(&slot)
                 || pending_elsewhere
             {

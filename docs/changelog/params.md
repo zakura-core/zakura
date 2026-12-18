@@ -32,6 +32,8 @@ Keep entries **newest-first**. Each row records:
 
 | Parameter | Location | Old → New | PR | Why |
 | --- | --- | --- | --- | --- |
+| `[network.zakura.bpv1]` settings `compact_proposals` and `compact_reuse` | `crates/zakura-network/src/zakura/bpv1/config.rs` | new → both false | [#3050](https://github.com/zakura-core/zakura/pull/3050) | Operators can test proposals and local reconstruction independently. Dense metadata slowed receivers with empty pools in simulation. |
+| BPv1 compact preparation budget | `crates/zakura-network/src/zakura/bpv1/service.rs` | new → 5 ms per template | [#3050](https://github.com/zakura-core/zakura/pull/3050) | The proposer checks the budget every 64 transactions and after validation. It falls back to ordinary metadata if preparation exceeds 1% of the 500 ms propagation target. |
 | `HAVE_RATE` opening allowance | `crates/zakura-network/src/zakura/tx_relay/wire.rs` | 544,000 → 608,000 bytes, provisional | [#3038](https://github.com/zakura-core/zakura/pull/3038) | A `Have` entry now carries an 8-byte fee, 76 bytes instead of 68, so the allowance still covers about 8,000 entries. |
 | `PQ_STANDARD_INPUT_SIZE` | `crates/zakura-chain/src/transaction/unmined/zip317.rs` | 160 → 800 bytes per action | [#3002](https://github.com/zakura-core/zakura/pull/3002) | ZIP 273 gives PQ input bytes one fifth the weight of legacy input bytes. |
 | `MAINNET_EOS_HEIGHT` | `crates/zakurad/src/components/sync/end_of_support.rs` | `3,678,627` → `3,728,739` | [#3008](https://github.com/zakura-core/zakura/pull/3008) | Support Mainnet through NU8 at 3,685,000 until December 29. The first unsupported block, 3,728,740, projects to December 29 at 19:00:16 UTC from Mainnet block 3,652,810 at 25-second target spacing. |

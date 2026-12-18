@@ -216,7 +216,6 @@ and deploys it to:
 - `asia-pacific-0` — `root@168.144.173.250`
 - `zakura-compat` — `root@159.203.113.196`
 - `archive-vct-off` — `root@104.131.174.28`
-- `asia-hedged` — `root@68.183.178.89`
 
 The first nine run a hand-provisioned `zakurad` systemd service.
 `zakura-compat` runs `zakurad-compat` alongside a native `zcashd` sidecar on the

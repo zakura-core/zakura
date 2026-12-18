@@ -355,6 +355,112 @@ mod tests {
         }
     }
 
+    /// The signature digest indexes each input list separately with two bytes.
+    /// Either full list exceeds the wire size limit, so add the inputs in memory
+    /// after converting the transaction to the data checked by Common.
+    #[test]
+    fn each_transparent_input_list_allows_65_536_entries() {
+        use zcash_primitives::transaction::{
+            v7::{PqParts, PqTxIn},
+            Authorized,
+        };
+        use zcash_transparent::{
+            address::Script,
+            bundle::{self, OutPoint, TxIn},
+        };
+
+        let tx = pq_outputs_only(vec![pq_output(0)], 0);
+        let check = |legacy_count: u32, pq_count: u32| {
+            let data = tx.to_librustzcash_data(NetworkUpgrade::Nu8).unwrap();
+            let legacy = bundle::Bundle {
+                vin: (0..legacy_count)
+                    .map(|i| TxIn::from_parts(OutPoint::new([1; 32], i), Script::default(), 0))
+                    .collect(),
+                vout: vec![],
+                authorization: bundle::Authorized,
+            };
+            let pq = (0..pq_count)
+                .map(|i| PqTxIn::from_parts(OutPoint::new([2; 32], i), Script::default(), 0))
+                .collect();
+            let data = data.map_bundles::<Authorized>(
+                |_| Some(legacy),
+                |sapling| sapling,
+                |orchard| orchard,
+                |parts| {
+                    let parts = parts.expect("the transaction has one PQ output");
+                    Some(PqParts::from_parts(pq, parts.outputs().to_vec()))
+                },
+            );
+            data.check_v7_transaction_rules()
+                .map_err(|rule| rule_error(&tx, rule))
+        };
+
+        for (legacy, pq) in [(65_536, 1), (1, 65_536), (65_536, 65_536)] {
+            assert_eq!(
+                check(legacy, pq),
+                Ok(()),
+                "{legacy} legacy and {pq} PQ inputs"
+            );
+        }
+        let too_many =
+            TransactionError::V7RuleViolated(TransactionRuleError::TooManyInputs.to_string());
+        assert_eq!(check(65_537, 1), Err(too_many.clone()));
+        assert_eq!(check(1, 65_537), Err(too_many));
+    }
+
+    /// Legacy and PQ outputs share one limit. In a coinbase the excess also
+    /// disagrees with the transparent delta, but the output total is checked first.
+    #[test]
+    fn mixed_transparent_outputs_share_the_max_money_limit() {
+        use zakura_chain::{amount::MAX_MONEY, transaction::v7::CoinbaseBundle};
+
+        let check = |pq_value, coinbase: bool| {
+            let mut tx = pq_outputs_only(vec![pq_output(pq_value)], 0);
+            let Transaction::V7 {
+                outputs,
+                expiry_height,
+                v7_fields,
+                ..
+            } = &mut tx
+            else {
+                unreachable!()
+            };
+            outputs.push(transparent::Output {
+                value: (MAX_MONEY - 1).try_into().unwrap(),
+                lock_script: transparent::Script::new(&[0x51]),
+            });
+            if coinbase {
+                *expiry_height = Height(1);
+                v7_fields.coinbase = Some(
+                    CoinbaseBundle::new(
+                        *expiry_height,
+                        MAX_MONEY.try_into().unwrap(),
+                        vec![],
+                        vec![],
+                        None,
+                    )
+                    .unwrap(),
+                );
+                v7_fields.value_deltas.coinbase = MAX_MONEY.try_into().unwrap();
+                v7_fields.value_deltas.transparent = (-MAX_MONEY).try_into().unwrap();
+            } else {
+                v7_fields.pq_inputs.push(pq_input());
+            }
+            check_bundles_and_deltas(&tx, NetworkUpgrade::Nu8)
+        };
+
+        for coinbase in [false, true] {
+            assert_eq!(check(1, coinbase), Ok(()), "coinbase: {coinbase}");
+            assert_eq!(
+                check(2, coinbase),
+                Err(TransactionError::V7RuleViolated(
+                    TransactionRuleError::TransparentOutputTotalTooLarge.to_string()
+                )),
+                "coinbase: {coinbase}"
+            );
+        }
+    }
+
     /// The transparent delta must equal every coin spent, legacy and PQ, less every output
     /// created, legacy and PQ: a delta above that would create value, and one below it
     /// would destroy value, so both are rejected.

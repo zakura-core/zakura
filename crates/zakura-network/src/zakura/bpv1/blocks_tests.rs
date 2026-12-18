@@ -1798,7 +1798,13 @@ fn proposer_does_not_publish_a_v5_coinbase_that_receivers_refuse() {
         paths: Box::new(paths),
     });
     assert!(solved.outputs.is_empty(), "a v5 coinbase publishes nothing");
-    assert!(solved.events.is_empty());
+    assert_eq!(
+        solved.events,
+        [ProposerEvent::PublishSkipped {
+            block_id: block::Hash([0xCC; 32]),
+            reason: Bpv1PublishSkip::CoinbaseDecode,
+        }]
+    );
 }
 
 #[test]

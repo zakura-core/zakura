@@ -17,7 +17,6 @@ use zakura_chain::{
     transaction::UnminedTxId,
 };
 use zakura_header_chain::{EngineSnapshot, FrontierSet};
-use zakura_node_services::bpv1_proposer::Bpv1PublishSkip;
 use zakura_quic::{ConnLoad, NodeId};
 use zakura_rt::{
     collections::HashMap,
@@ -51,8 +50,8 @@ use super::{
     ports::{BlockFallbackPort, BlockVerifierPort, BodyStorePort, HeaderAdmissionPort},
     profile::{Coding, Profile, W2_PROFILE_ID},
     proposer::{
-        compute_body_identity, PreparedCommitment, ProposerConfig, ProposerEvent, ProposerInput,
-        ProposerOutput, ProposerState, SeedDeal, TemplateId, TemplatePaths,
+        compute_body_identity, Bpv1PublishSkip, PreparedCommitment, ProposerConfig, ProposerEvent,
+        ProposerInput, ProposerOutput, ProposerState, SeedDeal, TemplateId, TemplatePaths,
     },
     pull_trace::{is_sampled_part, PullOutcome, PullTraceRecord},
     route::{
@@ -806,7 +805,12 @@ impl Bpv1Handle {
             .is_ok()
     }
 
-    fn publish_solved_block_with_transactions(
+    /// Publishes `block` as [`Self::publish_solved_block`] does, with
+    /// `server_transactions` from the server template it came from, if any.
+    ///
+    /// Returns why BPv1 skipped the block, after it counts the skip in
+    /// `zakura.p2p.bpv1.origin_publish_skipped`.
+    pub(super) fn publish_solved_block_with_transactions(
         &self,
         block: &Block,
         height: u32,
@@ -1130,12 +1134,8 @@ impl zakura_node_services::bpv1_proposer::Bpv1ProposerHook for Bpv1Handle {
         Some(commitment_payload(commitment_hash))
     }
 
-    fn publish_solved_block(
-        &self,
-        block: Arc<Block>,
-        height: Height,
-    ) -> Result<(), Bpv1PublishSkip> {
-        self.publish_solved_block_with_transactions(&block, height.0, None)
+    fn publish_solved_block(&self, block: Arc<Block>, height: Height) -> bool {
+        Bpv1Handle::publish_solved_block(self, &block, height.0)
     }
 
     fn publish_prepared_server_block(
@@ -1143,8 +1143,9 @@ impl zakura_node_services::bpv1_proposer::Bpv1ProposerHook for Bpv1Handle {
         block: Arc<Block>,
         height: Height,
         server_transactions: &[u8],
-    ) -> Result<(), Bpv1PublishSkip> {
+    ) -> bool {
         self.publish_solved_block_with_transactions(&block, height.0, Some(server_transactions))
+            .is_ok()
     }
 
     fn retire_failed_block(&self, hash: block::Hash) {

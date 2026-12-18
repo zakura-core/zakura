@@ -319,13 +319,9 @@ async fn trusted_rpc_publishes_to_bpv1_only_after_commit() {
             None
         }
 
-        fn publish_solved_block(
-            &self,
-            _block: Arc<Block>,
-            _height: Height,
-        ) -> std::result::Result<(), zakura_node_services::bpv1_proposer::Bpv1PublishSkip> {
+        fn publish_solved_block(&self, _block: Arc<Block>, _height: Height) -> bool {
             self.published.fetch_add(1, Ordering::AcqRel);
-            Ok(())
+            true
         }
 
         fn retire_failed_block(&self, _hash: zakura_chain::block::Hash) {}
@@ -423,8 +419,8 @@ struct RecordingBpv1Proposer {
         tokio::sync::mpsc::UnboundedReceiver<crate::methods::types::submit_block::EarlyMinedBlock>,
     >,
     calls: std::sync::Mutex<Vec<Bpv1Call>>,
-    /// Why every publish skips the block, or `None` to publish it.
-    skip: Option<zakura_node_services::bpv1_proposer::Bpv1PublishSkip>,
+    /// Whether every publish skips the block.
+    skips: bool,
 }
 
 impl zakura_node_services::bpv1_proposer::Bpv1ProposerHook for RecordingBpv1Proposer {
@@ -449,13 +445,13 @@ impl zakura_node_services::bpv1_proposer::Bpv1ProposerHook for RecordingBpv1Prop
         &self,
         _block: Arc<Block>,
         _height: zakura_chain::block::Height,
-    ) -> std::result::Result<(), zakura_node_services::bpv1_proposer::Bpv1PublishSkip> {
+    ) -> bool {
         let announced_first = self.early.lock().unwrap().try_recv().is_ok();
         self.calls
             .lock()
             .unwrap()
             .push(Bpv1Call::Publish { announced_first });
-        self.skip.map_or(Ok(()), Err)
+        !self.skips
     }
 
     fn publish_prepared_server_block(
@@ -463,7 +459,7 @@ impl zakura_node_services::bpv1_proposer::Bpv1ProposerHook for RecordingBpv1Prop
         block: Arc<Block>,
         height: zakura_chain::block::Height,
         bytes: &[u8],
-    ) -> std::result::Result<(), zakura_node_services::bpv1_proposer::Bpv1PublishSkip> {
+    ) -> bool {
         assert_eq!(bytes, block.transactions.zcash_serialize_to_vec().unwrap());
         self.calls.lock().unwrap().push(Bpv1Call::PreparedServer);
         self.publish_solved_block(block, height)
@@ -482,15 +478,15 @@ async fn bpv1_calls_after_admission(
     solution_ready: bool,
     verdict: fn(zakura_chain::block::Hash) -> Result<zakura_chain::block::Hash, tower::BoxError>,
 ) -> Vec<Bpv1Call> {
-    bpv1_calls_with_skip(prepared_server, solution_ready, None, verdict).await
+    bpv1_calls_with_skip(prepared_server, solution_ready, false, verdict).await
 }
 
 /// [`bpv1_calls_after_admission`] with a proposer that skips every publish
-/// for `skip`.
+/// when `skips` holds.
 async fn bpv1_calls_with_skip(
     prepared_server: bool,
     solution_ready: bool,
-    skip: Option<zakura_node_services::bpv1_proposer::Bpv1PublishSkip>,
+    skips: bool,
     verdict: fn(zakura_chain::block::Hash) -> Result<zakura_chain::block::Hash, tower::BoxError>,
 ) -> Vec<Bpv1Call> {
     let block: Arc<Block> = zakura_test::vectors::BLOCK_MAINNET_GENESIS_BYTES
@@ -501,7 +497,7 @@ async fn bpv1_calls_with_skip(
     let bpv1 = Arc::new(RecordingBpv1Proposer {
         early: std::sync::Mutex::new(early),
         calls: Default::default(),
-        skip,
+        skips,
     });
     let calls_at_verification = bpv1.clone();
     let verifier = tower::service_fn(move |request: zakura_consensus::Request| {
@@ -628,26 +624,18 @@ async fn bpv1_publishes_before_admission_and_retires_a_failed_compact_solve() {
 /// published, so a failed commit retires nothing.
 #[tokio::test(start_paused = true)]
 async fn a_skipped_early_publish_is_not_retried() {
-    use zakura_node_services::bpv1_proposer::Bpv1PublishSkip;
     let once = [
         Bpv1Call::PreparedServer,
         Bpv1Call::Publish {
             announced_first: false,
         },
     ];
-    for skip in [Bpv1PublishSkip::NotPrepared, Bpv1PublishSkip::NoCommitment] {
-        assert_eq!(
-            bpv1_calls_with_skip(true, true, Some(skip), Ok).await,
-            once,
-            "{skip:?}"
-        );
-        assert_eq!(
-            bpv1_calls_with_skip(true, true, Some(skip), |_| Err(
-                "the write queue rejected the block".into()
-            ))
-            .await,
-            once,
-            "{skip:?}"
-        );
-    }
+    assert_eq!(bpv1_calls_with_skip(true, true, true, Ok).await, once);
+    assert_eq!(
+        bpv1_calls_with_skip(true, true, true, |_| Err(
+            "the write queue rejected the block".into()
+        ))
+        .await,
+        once,
+    );
 }

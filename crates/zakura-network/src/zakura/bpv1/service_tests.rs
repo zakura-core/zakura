@@ -158,7 +158,7 @@ fn sampled_part_hash_is_deterministic_and_picks_about_one_in_sixteen() {
 
 #[tokio::test]
 async fn bpv1_proposer_hook_handles_post_nu7_pre_nu7_reuse_and_pool_coinbase() {
-    use zakura_node_services::bpv1_proposer::{Bpv1ProposerHook, Bpv1PublishSkip};
+    use zakura_node_services::bpv1_proposer::Bpv1ProposerHook;
 
     let network = regtest_nu7_at(10);
     let shutdown = CancellationToken::new();
@@ -205,9 +205,8 @@ async fn bpv1_proposer_hook_handles_post_nu7_pre_nu7_reuse_and_pool_coinbase() {
         lcr,
         vec![Arc::new(pool_cb), Arc::new(tx1.clone())],
     ));
-    assert_eq!(
-        Bpv1ProposerHook::publish_solved_block(&handle_a, pool_block, Height(12)),
-        Err(Bpv1PublishSkip::NoCommitment),
+    assert!(
+        !Bpv1ProposerHook::publish_solved_block(&handle_a, pool_block, Height(12)),
         "pool-built coinbase without commitment must fall back to existing relay"
     );
 
@@ -216,9 +215,8 @@ async fn bpv1_proposer_hook_handles_post_nu7_pre_nu7_reuse_and_pool_coinbase() {
     full_script.extend_from_slice(&payload2);
     let cb = committed_coinbase(Height(12), &full_script);
     let solved = Arc::new(block_of(lcr, vec![Arc::new(cb), Arc::new(tx1)]));
-    assert_eq!(
+    assert!(
         Bpv1ProposerHook::publish_solved_block(&handle_a, solved, Height(12)),
-        Ok(()),
         "committed post-NU7 block must publish via BPv1ProposerHook"
     );
 
@@ -237,14 +235,8 @@ async fn bpv1_proposer_hook_handles_post_nu7_pre_nu7_reuse_and_pool_coinbase() {
     *changed.last_mut().unwrap() ^= 1;
     // Server bytes that miss the block key no prepared body, so publication
     // hashes the block's own body, which the commitment encodes.
-    assert_eq!(
-        handle_a.publish_prepared_server_block(prepared.clone(), Height(12), &changed),
-        Ok(())
-    );
-    assert_eq!(
-        handle_a.publish_prepared_server_block(prepared, Height(12), &bytes),
-        Ok(())
-    );
+    assert!(handle_a.publish_prepared_server_block(prepared.clone(), Height(12), &changed));
+    assert!(handle_a.publish_prepared_server_block(prepared, Height(12), &bytes));
 
     shutdown.cancel();
 }
@@ -355,9 +347,8 @@ async fn empty_template_commitment_matches_and_keeps_issued_templates() {
     let script = [&[0x6a, 0x23][..], &payload].concat();
     let cb = committed_coinbase(Height(12), &script);
     let solved = Arc::new(block_of(lcr, vec![Arc::new(cb), Arc::new(tx)]));
-    assert_eq!(
+    assert!(
         Bpv1ProposerHook::publish_solved_block(&handle_a, solved, Height(12)),
-        Ok(()),
         "the precompute must not evict an issued template"
     );
 
@@ -376,8 +367,7 @@ async fn empty_template_commitment_matches_and_keeps_issued_templates() {
 /// existing relay returns why.
 #[tokio::test]
 async fn evicted_prepared_template_reencodes_on_demand_and_never_silently_aborts() {
-    use super::proposer::MAX_PREPARED_ENCODINGS;
-    use zakura_node_services::bpv1_proposer::{Bpv1ProposerHook, Bpv1PublishSkip};
+    use super::proposer::{Bpv1PublishSkip, MAX_PREPARED_ENCODINGS};
 
     let network = regtest_nu7_at(10);
     let shutdown = CancellationToken::new();
@@ -408,6 +398,10 @@ async fn evicted_prepared_template_reencodes_on_demand_and_never_silently_aborts
         let cb = committed_coinbase(height, &script);
         Arc::new(block_of(lcr, vec![Arc::new(cb), Arc::new(tx)]))
     };
+    // The hook returns only whether BPv1 published; this also says why not.
+    let publish = |solved: Arc<block::Block>| {
+        handle_a.publish_solved_block_with_transactions(&solved, height.0, None)
+    };
 
     // Two more bodies than the proposer keeps evict the first two encodings.
     let issued: Vec<_> = (1..=MAX_PREPARED_ENCODINGS + 2)
@@ -415,7 +409,7 @@ async fn evicted_prepared_template_reencodes_on_demand_and_never_silently_aborts
         .collect();
     let (tx, payload) = issued[0].clone();
     assert_eq!(
-        Bpv1ProposerHook::publish_solved_block(&handle_a, solve(tx, &payload), height),
+        publish(solve(tx, &payload)),
         Ok(()),
         "an evicted template encodes again and publishes"
     );
@@ -423,18 +417,14 @@ async fn evicted_prepared_template_reencodes_on_demand_and_never_silently_aborts
     // A body other than the one the commitment encodes does not publish.
     let (_, payload) = issued[1].clone();
     assert_eq!(
-        Bpv1ProposerHook::publish_solved_block(
-            &handle_a,
-            solve(build_v6_tx(height, 0x70), &payload),
-            height
-        ),
+        publish(solve(build_v6_tx(height, 0x70), &payload)),
         Err(Bpv1PublishSkip::CommitmentMismatch)
     );
 
     // Another node's commitment is not this node's to publish.
     let (tx, payload) = issue(&handle_b, 0x71);
     assert_eq!(
-        Bpv1ProposerHook::publish_solved_block(&handle_a, solve(tx, &payload), height),
+        publish(solve(tx, &payload)),
         Err(Bpv1PublishSkip::NotPrepared)
     );
 
@@ -444,10 +434,7 @@ async fn evicted_prepared_template_reencodes_on_demand_and_never_silently_aborts
         lcr,
         vec![Arc::new(pool_cb), Arc::new(build_v6_tx(height, 0x72))],
     ));
-    assert_eq!(
-        Bpv1ProposerHook::publish_solved_block(&handle_a, pool_block, height),
-        Err(Bpv1PublishSkip::NoCommitment)
-    );
+    assert_eq!(publish(pool_block), Err(Bpv1PublishSkip::NoCommitment));
 
     shutdown.cancel();
 }

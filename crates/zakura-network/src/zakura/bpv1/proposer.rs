@@ -15,7 +15,6 @@ use zakura_chain::{
     block::{self, Header},
     serialization::ZcashDeserialize,
 };
-use zakura_node_services::bpv1_proposer::Bpv1PublishSkip;
 use zakura_quic::NodeId;
 use zakura_rt::collections::{HashMap, HashSet};
 
@@ -202,6 +201,47 @@ pub struct QueuedSeed {
     pub relay: bool,
     /// The deal that gave it, for `seed.bytes{deal}`.
     pub deal: SeedDeal,
+}
+
+/// Why BPv1 did not publish a solved block. The block still goes out
+/// through existing relay.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum Bpv1PublishSkip {
+    /// The block has no transactions.
+    NoCoinbase,
+    /// The coinbase holds no single BPv1 commitment: a pool-built or
+    /// pre-NU7 block, or a template built while BPv1 had no peers.
+    NoCommitment,
+    /// The header, transaction count, or body did not serialize.
+    Serialize,
+    /// No prepared encoding holds the body, and this node issued no recent
+    /// template with the block's commitment, so it cannot be this node's.
+    NotPrepared,
+    /// Encoding the body again on demand failed.
+    EncodeFailed,
+    /// The coinbase is not a form BPv1 receivers accept, such as v5.
+    CoinbaseDecode,
+    /// The header did not parse.
+    HeaderDecode,
+    /// No prepared commitment matches both the coinbase's `C` and the
+    /// header's block commitments.
+    CommitmentMismatch,
+}
+
+impl Bpv1PublishSkip {
+    /// The metric and trace label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NoCoinbase => "no_coinbase",
+            Self::NoCommitment => "no_commitment",
+            Self::Serialize => "serialize",
+            Self::NotPrepared => "not_prepared",
+            Self::EncodeFailed => "encode_failed",
+            Self::CoinbaseDecode => "coinbase_decode",
+            Self::HeaderDecode => "header_decode",
+            Self::CommitmentMismatch => "commitment_mismatch",
+        }
+    }
 }
 
 /// Typed event emitted by [`ProposerState::step`].

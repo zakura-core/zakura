@@ -1722,7 +1722,7 @@ fn proposer_does_not_publish_a_v5_coinbase_that_receivers_refuse() {
         solved.events,
         [ProposerEvent::PublishSkipped {
             block_id: block::Hash([0xCC; 32]),
-            reason: zakura_node_services::bpv1_proposer::Bpv1PublishSkip::CoinbaseDecode,
+            reason: Bpv1PublishSkip::CoinbaseDecode,
         }]
     );
 }

@@ -694,10 +694,17 @@ impl<F: SocketFactory> EndpointTask<F> {
         let counters = std::mem::take(&mut self.counters);
         // A gauge: the most datagrams one connection handed the socket in
         // one transmit pass since the last flush, so a later smaller peak
-        // shows. Counts fit in f64.
+        // shows. Counts fit in f64. Each socket sets its own series, so an
+        // idle socket can't overwrite a busy one's peak.
         #[allow(clippy::cast_precision_loss)]
         let max_burst = self.max_burst_datagrams.swap(0, Ordering::Relaxed) as f64;
-        metrics::gauge!("zakura.quic.socket.max_burst_datagrams").set(max_burst);
+        let family = if self.slot.local_addr.is_ipv4() {
+            "ipv4"
+        } else {
+            "ipv6"
+        };
+        metrics::gauge!("zakura.quic.socket.max_burst_datagrams", "family" => family)
+            .set(max_burst);
         metrics::counter!("zakura.quic.socket.recv_calls").increment(counters.calls);
         metrics::counter!("zakura.quic.socket.datagrams_received").increment(counters.datagrams);
         metrics::counter!("zakura.quic.endpoint.queue_drops").increment(counters.queue_drops);

@@ -1321,7 +1321,7 @@ These are not configurable. Changing one needs a spec change.
 | `zakura.quic.socket.recv_truncated` | counter | Datagrams dropped for `MSG_TRUNC` or `MSG_CTRUNC` (SOCK-13) |
 | `zakura.quic.socket.send_dropped` / `.send_errors` | counter | Sends dropped for a droppable error (an oversized MTU probe or a vanished source address), and other send errors |
 | `zakura.quic.socket.send_wouldblock` | counter | Connection transmits the socket refused with `WouldBlock`, in whole or after some datagrams left (SOCK-6) |
-| `zakura.quic.socket.max_burst_datagrams` | gauge | The most datagrams one connection handed the socket in one transmit pass during the last 10 s flush interval |
+| `zakura.quic.socket.max_burst_datagrams{family}` | gauge | The most datagrams one connection handed the socket in one transmit pass during the last 10 s flush interval; `family` is the socket's `ipv4` or `ipv6` |
 | `zakura.quic.socket.gso_eio` | counter | Segmented sends that failed with `EIO` and went out again unsegmented (SOCK-13) |
 | `zakura.quic.endpoint.queue_drops` | counter | Datagrams dropped at a full connection queue (DRV-3) |
 | `zakura.quic.network_changes` | counter | SOCK-12 interface changes passed to connections |

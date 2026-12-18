@@ -57,16 +57,16 @@ pub struct TxRelayStartup {
 
 impl TxRelayStartup {
     /// Starts `tx-relay` with its config's fan-out and returns it as a
-    /// service to register.
-    pub(crate) fn start(self, _memory_pool: MemoryPool) -> CustomService {
+    /// service to register. Each fetch leases its announced bytes from
+    /// `memory_pool`'s `Consumer::Tx`. A session whose address is in
+    /// [`Self::unconditional`] is never charged for a body, as
+    /// `network.unconditional_peers` promises.
+    ///
+    /// The service carries its live-session record.
+    pub(crate) fn start(self, memory_pool: MemoryPool) -> CustomService {
         let sessions = TxRelaySessions::default();
-        let service: Arc<TxRelayService> = TxRelayService::spawn(
-            self.pool,
-            self.may_cool,
-            &self.config,
-            self.unconditional,
-            sessions.clone(),
-        );
+        let service: Arc<TxRelayService> =
+            TxRelayService::spawn(self, memory_pool, sessions.clone());
         CustomService {
             service,
             provides: vec![tx_relay_service_id()],

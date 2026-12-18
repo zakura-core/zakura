@@ -32,6 +32,7 @@
 use super::{geometries, quality::Reached, FuzzBytes};
 use crate::zakura::{
     bpv1::{
+        blocks::PartProofKey,
         close::Bpv1CloseRow,
         peer::PeerInput,
         profile::Profile,
@@ -317,8 +318,12 @@ fn check_part(
         return;
     };
     let index = u32::from_le_bytes(index_bytes.try_into().expect("the slice has four bytes"));
-    let proved =
-        parse_and_verify_part_frame(&frame.payload, &encoded.coding, encoded.part_root, index);
+    let key = PartProofKey {
+        coding: encoded.coding,
+        part_root: encoded.part_root,
+        enc_id: encoded.encoding_id,
+    };
+    let proved = parse_and_verify_part_frame(&frame.payload, &key, index);
     let honest = usize::try_from(index)
         .ok()
         .and_then(|i| encoded.parts.get(i));

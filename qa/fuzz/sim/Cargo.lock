@@ -2292,7 +2292,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-network"
-version = "20.1.0"
+version = "21.0.0"
 dependencies = [
  "bitflags",
  "blake2b_simd",
@@ -2457,7 +2457,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-quic"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "blake2b_simd",
  "bytes",

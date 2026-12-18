@@ -156,7 +156,38 @@ fn bounded_blocks_match_streaming_fixtures_and_preserve_trailing_input() {
         let actual = Block::zcash_deserialize_from_slice(&mut bytes).unwrap();
         assert_eq!(actual, expected);
         assert_eq!(bytes, [0x12, 0x34]);
+
+        let mut chunks: Vec<_> = encoded.chunks(4093).collect();
+        chunks.extend([&[][..], &[0x12][..], &[], &[0x34], &[]]);
+        let (actual, trailing) = Block::zcash_deserialize_bounded_from_slices(&chunks).unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(trailing, 2);
     }
+}
+
+#[test]
+fn bounded_block_slices_enforce_input_and_block_limits() {
+    let raw = &zakura_test::vectors::BLOCK_MAINNET_1_BYTES;
+    let truncated: Vec<_> = raw[..raw.len() - 1].chunks(1).collect();
+    assert!(Block::zcash_deserialize_bounded_from_slices(&truncated).is_err());
+
+    let block = Block::zcash_deserialize_bounded(&mut raw.as_slice()).unwrap();
+    let header = block.header.zcash_serialize_to_vec().unwrap();
+    let bad_count = [&header[..], &[0xfd], &[0xe8, 0x03], &[]];
+    assert!(matches!(
+        Block::zcash_deserialize_bounded_from_slices(&bad_count),
+        Err(SerializationError::Parse("Vector exceeds available input"))
+    ));
+
+    let chunk = [0u8; 4096];
+    let oversized =
+        vec![chunk.as_slice(); usize::try_from(MAX_BLOCK_BYTES).unwrap() / chunk.len() + 1];
+    assert!(matches!(
+        Block::zcash_deserialize_bounded_from_slices(&oversized),
+        Err(SerializationError::Parse(
+            "block is larger than MAX_BLOCK_BYTES"
+        ))
+    ));
 }
 
 #[test]

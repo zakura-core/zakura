@@ -1309,7 +1309,13 @@ fn close_16_have_bitmap_length_padding_or_repeat() {
 fn close_18_want_end_without_a_live_want_or_with_a_wrong_count() {
     let now = Instant::now();
     let block_id = block::Hash([0x61; 32]);
-    let end = |want_id, sent| PeerInput::RecvWantEnd(RecvWantEnd { want_id, sent });
+    let end = |want_id, sent| {
+        PeerInput::RecvWantEnd(RecvWantEnd {
+            want_id,
+            sent,
+            reason: super::WantEndReason::Served,
+        })
+    };
 
     let mut peer = tiny_session(block_id, now);
     peer.step(now, end(1, 0));

@@ -1,46 +1,91 @@
 //! Differential tests against `zcash_primitives`: both implementations agree on the
 //! encoding, the transaction identifier, the authorizing data commitment, and every
-//! signature digest of arbitrary v7 transactions.
+//! signature digest of arbitrary v7 transactions, with and without post-quantum (PQ)
+//! inputs.
 
 use proptest::{collection::vec, prelude::*};
 
 use crate::{
     parameters::NetworkUpgrade,
     primitives::zcash_primitives::{
-        sighash, v7_shielded_sighash_via_librustzcash, PrecomputedTxData,
+        v7_shielded_sighash_via_librustzcash, v7_transparent_sighash_via_librustzcash,
+        PrecomputedTxData,
     },
+    serialization::ZcashSerialize,
     transaction::{HashType, Transaction},
     transparent,
 };
 
-use super::{common_read, decode, encode, native_sighashes, sighasher};
+use super::{
+    common_read, decode, encode, native_sighashes, previous_output, sighasher, vector_transaction,
+    vectors::TEST_VECTORS,
+};
 
-/// An arbitrary v7 transaction, and an arbitrary output spent by each of its inputs.
-fn tx_with_previous_outputs() -> impl Strategy<Value = (Transaction, Vec<transparent::Output>)> {
-    Transaction::v7_strategy().prop_flat_map(|tx| {
-        let count = tx.inputs().len();
-        (Just(tx), vec(any::<transparent::Output>(), count))
-    })
+/// An arbitrary v7 transaction with up to three PQ inputs and outputs unless it is a
+/// coinbase transaction, an arbitrary output spent by each legacy input, and an
+/// arbitrary coin spent by each PQ input.
+fn tx_with_previous_outputs() -> impl Strategy<
+    Value = (
+        Transaction,
+        Vec<transparent::Output>,
+        Vec<transparent::PqOutput>,
+    ),
+> {
+    (
+        Transaction::v7_strategy(),
+        vec(any::<transparent::PqInput>(), 0..4),
+        vec(any::<transparent::PqOutput>(), 0..4),
+    )
+        .prop_flat_map(|(mut tx, pq_inputs, pq_outputs)| {
+            // A coinbase transaction spends nothing, which `zcash_primitives` checks when
+            // decoding.
+            if !tx.is_coinbase() {
+                let fields = fields_mut(&mut tx);
+                fields.pq_inputs = pq_inputs;
+                fields.pq_outputs = pq_outputs;
+            }
+            let count = tx.inputs().len();
+            let pq_count = tx.pq_inputs().len();
+            (
+                Just(tx),
+                vec(any::<transparent::Output>(), count),
+                vec(any::<transparent::PqOutput>(), pq_count),
+            )
+        })
 }
 
-/// Computes the digest that `label` names with `zcash_primitives`.
-fn common_sighash(precomputed: &PrecomputedTxData, label: &str) -> [u8; 32] {
+fn fields_mut(tx: &mut Transaction) -> &mut super::super::V7Fields {
+    let Transaction::V7 { v7_fields, .. } = tx else {
+        panic!("the transaction is v7");
+    };
+    v7_fields
+}
+
+/// Computes the digest that `label` names with `zcash_primitives`, whose PQ inputs spend
+/// `previous_pq_outputs`.
+fn common_sighash(
+    precomputed: &PrecomputedTxData,
+    previous_pq_outputs: &[transparent::PqOutput],
+    label: &str,
+) -> [u8; 32] {
     let parts: Vec<&str> = label.split(' ').collect();
     let digest = match parts[..] {
-        ["t", index] => sighash(
+        ["t", index] => v7_transparent_sighash_via_librustzcash(
             precomputed,
-            HashType::ALL,
-            // The script code is unused: variant 0 commits to the spent script instead.
-            Some((index.parse().expect("an input index"), Vec::new())),
-        ),
+            previous_pq_outputs,
+            index.parse().expect("an input index"),
+        )
+        .expect("the input exists"),
         ["s", bundle_type, "b"] => v7_shielded_sighash_via_librustzcash(
             precomputed,
+            previous_pq_outputs,
             bundle_type.parse().expect("a bundle type"),
             None,
         )
         .expect("the binding signature exists"),
         ["s", bundle_type, index] => v7_shielded_sighash_via_librustzcash(
             precomputed,
+            previous_pq_outputs,
             bundle_type.parse().expect("a bundle type"),
             Some(index.parse().expect("a spend index")),
         )
@@ -50,13 +95,144 @@ fn common_sighash(precomputed: &PrecomputedTxData, label: &str) -> [u8; 32] {
     digest.0
 }
 
+/// Returns every signature digest of `tx` as the node computes it: each legacy
+/// transparent and shielded digest, labelled as in [`native_sighashes`], then each PQ
+/// input's digest, labelled `p <input>`.
+fn every_native_sighash(
+    tx: &Transaction,
+    previous_outputs: &[transparent::Output],
+    previous_pq_outputs: &[transparent::PqOutput],
+) -> Vec<(String, [u8; 32])> {
+    let mut digests = native_sighashes(tx, previous_outputs.to_vec(), previous_pq_outputs);
+    for index in 0..tx.pq_inputs().len() {
+        let digest = tx
+            .v7_pq_input_sighash(previous_outputs, previous_pq_outputs, HashType::ALL, index)
+            .expect("each PQ input has a digest");
+        digests.push((format!("p {index}"), digest.0));
+    }
+    digests
+}
+
+/// Checks that the node's legacy transparent and shielded digests of `tx` equal
+/// `zcash_primitives`' for the same spent outputs and PQ coins.
+fn check_native_matches_common(
+    tx: &Transaction,
+    previous_outputs: &[transparent::Output],
+    previous_pq_outputs: &[transparent::PqOutput],
+) -> Result<(), TestCaseError> {
+    let precomputed =
+        PrecomputedTxData::new(tx, NetworkUpgrade::Nu8, previous_outputs.to_vec().into()).map_err(
+            |error| {
+                TestCaseError::fail(format!("zcash_primitives rejects the transaction: {error}"))
+            },
+        )?;
+    for (label, digest) in native_sighashes(tx, previous_outputs.to_vec(), previous_pq_outputs) {
+        prop_assert_eq!(
+            digest,
+            common_sighash(&precomputed, previous_pq_outputs, &label),
+            "{}",
+            label
+        );
+    }
+    Ok(())
+}
+
+/// Descriptions of the PQ coins that differ from `truth`, for the same transaction: the
+/// values swapped, coin 0 locked to another commitment, and the coins swapped, which all
+/// keep the total that the transparent delta pins, then one value one zatoshi higher.
+fn other_coin_stories(
+    truth: &[transparent::PqOutput; 2],
+) -> Vec<(&'static str, [transparent::PqOutput; 2])> {
+    let mut values_swapped = *truth;
+    values_swapped[0].value = truth[1].value;
+    values_swapped[1].value = truth[0].value;
+    let mut relocked = *truth;
+    relocked[0].lock.commitment = [0x99; 32];
+    let coins_swapped = [truth[1], truth[0]];
+    let mut value_changed = *truth;
+    value_changed[0].value = (u64::from(truth[0].value) + 1)
+        .try_into()
+        .expect("the test value is far below the maximum");
+    vec![
+        ("values swapped", values_swapped),
+        ("coin 0 relocked", relocked),
+        ("coins swapped", coins_swapped),
+        ("one value changed", value_changed),
+    ]
+}
+
+/// Every signer of a transaction with legacy inputs, Sapling, Orchard and Ironwood
+/// bundles, and PQ inputs commits to each spent PQ coin: any other description of the
+/// coins changes every digest, and `zcash_primitives` computes the same digests for
+/// every description.
+#[test]
+fn every_signer_commits_to_each_spent_pq_coin() {
+    let _init_guard = zakura_test::init();
+
+    // The first frozen ZIP 248 vector has two legacy inputs and every shielded bundle.
+    let vector = &TEST_VECTORS[0];
+    let mut tx = vector_transaction(&hex::decode(vector.tx).expect("vectors are hex"));
+    fields_mut(&mut tx).pq_inputs = vec![
+        transparent::PqInput {
+            outpoint: transparent::OutPoint {
+                hash: crate::transaction::Hash([2; 32]),
+                index: 5,
+            },
+            sequence: 0xffff_fffe,
+            unlock_script: transparent::Script::new(&[0x51]),
+        },
+        transparent::PqInput {
+            outpoint: transparent::OutPoint {
+                hash: crate::transaction::Hash([3; 32]),
+                index: 1,
+            },
+            sequence: 0,
+            unlock_script: transparent::Script::new(&[0xaa, 0xbb]),
+        },
+    ];
+    let tx = decode(&tx.zcash_serialize_to_vec().expect("encodes")).expect("decodes");
+    let previous_outputs: Vec<_> = vector
+        .amounts
+        .iter()
+        .zip(vector.script_pubkeys)
+        .map(|(value, script)| previous_output(*value, &hex::decode(script).expect("hex")))
+        .collect();
+    let truth = [(2_000u64, 0x33), (1, 0x44)].map(|(value, commitment)| transparent::PqOutput {
+        value: value.try_into().expect("valid"),
+        lock: transparent::PqLock {
+            parameters: transparent::PqParameters::Bonsai,
+            commitment: [commitment; 32],
+        },
+    });
+
+    let truth_digests = every_native_sighash(&tx, &previous_outputs, &truth);
+    // 2 legacy inputs, 3 signatures in each of 3 shielded bundles, and 2 PQ inputs.
+    assert_eq!(truth_digests.len(), 13);
+    let stories = other_coin_stories(&truth);
+    for (story, coins) in &stories {
+        let digests = every_native_sighash(&tx, &previous_outputs, coins);
+        for ((label, truth_digest), (_, digest)) in truth_digests.iter().zip(&digests) {
+            assert_ne!(
+                truth_digest, digest,
+                "{label} does not commit to the PQ coins: {story}"
+            );
+        }
+    }
+
+    for coins in std::iter::once(&truth).chain(stories.iter().map(|(_, coins)| coins)) {
+        check_native_matches_common(&tx, &previous_outputs, coins).expect("the digests agree");
+    }
+}
+
 proptest! {
     // Each case parses the transaction with both implementations and hashes every
     // signature, so fewer cases than the default keep the test fast.
     #![proptest_config(ProptestConfig::with_cases(64))]
 
     #[test]
-    fn v7_matches_zcash_primitives((tx, previous_outputs) in tx_with_previous_outputs()) {
+    fn v7_matches_zcash_primitives(
+        (tx, previous_outputs, previous_pq_outputs) in tx_with_previous_outputs(),
+    ) {
         let _init_guard = zakura_test::init();
 
         let bytes = encode(&tx);
@@ -75,18 +251,10 @@ proptest! {
             .expect("the commitment is 32 bytes");
         prop_assert_eq!(tx.auth_digest().expect("v7 has an auth digest").0, common_auth);
 
-        let precomputed = PrecomputedTxData::new(
-            &tx,
-            NetworkUpgrade::Nu7_1,
-            previous_outputs.clone().into(),
-        )
-        .expect("zcash_primitives accepts the v7 transaction");
-        for (label, digest) in native_sighashes(&tx, previous_outputs.clone()) {
-            prop_assert_eq!(digest, common_sighash(&precomputed, &label), "{}", label);
-        }
+        check_native_matches_common(&tx, &previous_outputs, &previous_pq_outputs)?;
 
         // Variant 0 signs SIGHASH_ALL only.
-        let hasher = sighasher(&tx, previous_outputs);
+        let hasher = sighasher(&tx, previous_outputs, &previous_pq_outputs);
         for hash_type in [
             HashType::NONE,
             HashType::SINGLE,
@@ -101,17 +269,26 @@ proptest! {
         prop_assert_eq!(hasher.v7_transparent_sighash(HashType::ALL, tx.inputs().len()), None);
     }
 
-    /// Spent outputs that do not match the inputs give no signature digests.
+    /// Spent outputs or PQ coins that do not match the inputs give no signature digests.
     #[test]
     fn v7_sighashes_need_one_spent_output_per_input(
-        (tx, mut previous_outputs) in tx_with_previous_outputs(),
+        (tx, mut previous_outputs, mut previous_pq_outputs) in tx_with_previous_outputs(),
         extra in any::<transparent::Output>(),
+        extra_pq in any::<transparent::PqOutput>(),
+        pq_mismatch in any::<bool>(),
     ) {
         let _init_guard = zakura_test::init();
 
-        previous_outputs.push(extra);
-        let hasher = super::super::V7SighashCache::new(&tx, &previous_outputs)
-            .expect("the transaction is v7");
+        if pq_mismatch {
+            if previous_pq_outputs.pop().is_none() {
+                previous_pq_outputs.push(extra_pq);
+            }
+        } else {
+            previous_outputs.push(extra);
+        }
+        let hasher =
+            super::super::V7SighashCache::new(&tx, &previous_outputs, &previous_pq_outputs)
+                .expect("the transaction is v7");
         prop_assert_eq!(hasher.transparent(HashType::ALL, 0), None);
         for bundle in [
             super::ShieldedBundle::Sapling,

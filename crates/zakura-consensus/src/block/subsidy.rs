@@ -20,7 +20,7 @@ fn funding_stream_address_index(
     network: &Network,
     receiver: FundingStreamReceiver,
 ) -> Option<usize> {
-    if receiver == FundingStreamReceiver::Deferred {
+    if receiver.is_lockbox() {
         return None;
     }
 

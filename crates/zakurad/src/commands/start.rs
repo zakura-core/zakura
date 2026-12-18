@@ -791,10 +791,46 @@ impl StartCmd {
             .validate_storage_mode(&config.network.network)
             .map_err(|error| eyre!("invalid state storage configuration: {error}"))?;
 
-        let (_, max_checkpoint_height) = zakura_consensus::router::init_checkpoint_list(
-            config.consensus.clone(),
-            &config.network.network,
-        );
+        let (checkpoint_list, max_checkpoint_height) =
+            zakura_consensus::router::init_checkpoint_list(
+                config.consensus.clone(),
+                &config.network.network,
+            );
+
+        // The state, the verifiers, and block templates must apply the same shielded pool freeze
+        // heights. `override_config()` has already refused the configured heights that this
+        // release rejects.
+        let shielded_pool_freezes = config
+            .consensus
+            .shielded_pool_freezes(&config.network.network)?;
+        for (pool, freeze) in shielded_pool_freezes.iter() {
+            info!(
+                %pool,
+                height = ?freeze.height,
+                source = %freeze.source,
+                "the {pool} pool is frozen from height {}",
+                freeze.height.0,
+            );
+        }
+        if let (Some(freeze), Some(address)) = (
+            shielded_pool_freezes.get(ShieldedPool::Ironwood),
+            &config.mining.miner_address,
+        ) {
+            let decoded =
+                MinerAddress::try_from_zcash_address(&config.network.network, address.clone());
+            if decoded.is_ok_and(|address| {
+                !address
+                    .has_transparent_coinbase_receiver_at(&config.network.network, freeze.height)
+            }) {
+                warn!(
+                    "the Ironwood pool is frozen from height {}, and mining.miner_address has no \
+                     transparent receiver that the coinbase at that height can pay, so \
+                     getblocktemplate will fail from that height. Use a unified address with a \
+                     transparent receiver",
+                    freeze.height.0,
+                );
+            }
+        }
 
         if config.network.v2_p2p() {
             // Report boundaries from this binary's effective network configuration.
@@ -842,6 +878,7 @@ impl StartCmd {
             state_config,
             &config.network.network,
             max_checkpoint_height,
+            shielded_pool_freezes,
             config.sync.checkpoint_verify_concurrency_limit
                 * (VERIFICATION_PIPELINE_SCALING_MULTIPLIER + 1),
         )
@@ -856,6 +893,16 @@ impl StartCmd {
 
         info!("logging database metrics on startup");
         read_only_state_service.log_db_metrics();
+
+        // Zakura doesn't verify the blocks that it already has, so check that they follow the
+        // freezes before syncing on top of them. The check skips the blocks up to a checkpoint
+        // in the full checkpoint list that the stored chain has.
+        read_only_state_service
+            .check_stored_chain_shielded_pool_freezes(
+                shielded_pool_freezes,
+                checkpoint_list.clone(),
+            )
+            .await?;
 
         let (blocksync_throughput_probe, mut blocksync_throughput_completion_rx) =
             if let Some(target_height) = config.sync.debug_blocksync_throughput_target_height {
@@ -1322,6 +1369,7 @@ impl StartCmd {
             sync::end_of_support::end_of_support_height(&config.network.network),
         );
         let rpc_impl = rpc_impl
+            .with_shielded_pool_freezes(shielded_pool_freezes)
             .with_template_trace(template_path_trace)
             .with_local_services(config.network.handshake_services(advertised_services));
         let rpc_impl = if let Some(bpv1) = bpv1_handle.as_ref() {
@@ -1981,8 +2029,9 @@ impl StartCmd {
             }
         }
 
-        // Coinbases then pay the transparent receiver. An address that doesn't decode starts
-        // the node without miner parameters, as it does without this setting.
+        // Coinbases then pay the transparent receiver, or from NU8 the post-quantum one. An
+        // address that doesn't decode starts the node without miner parameters, as it does
+        // without this setting.
         if config
             .mempool
             .reject_shielded_pools
@@ -1991,7 +2040,16 @@ impl StartCmd {
             if let Some(address) = &config.mining.miner_address {
                 let decoded =
                     MinerAddress::try_from_zcash_address(&config.network.network, address.clone());
-                if decoded.is_ok_and(|address| address.transparent_receiver().is_none()) {
+                if decoded.is_ok_and(|address| {
+                    address.transparent_receiver().is_none()
+                        && !matches!(
+                            address,
+                            MinerAddress::Unified {
+                                pq_transparent: Some(_),
+                                ..
+                            }
+                        )
+                }) {
                     return Err(config_error(
                         "mempool.reject_shielded_pools lists ironwood, so coinbases pay the \
                          miner address's transparent receiver, but mining.miner_address has none",
@@ -1999,6 +2057,11 @@ impl StartCmd {
                 }
             }
         }
+
+        config
+            .consensus
+            .shielded_pool_freezes(&config.network.network)
+            .map_err(config_error)?;
 
         if !config.zcashd_compat.enabled && !config.zcashd_compat.block_gossip_peer_ips.is_empty() {
             return Err(config_error(

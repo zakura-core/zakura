@@ -1947,6 +1947,15 @@ fn startup_reconciles_restored_full_state_before_first_publication() {
             .expect("reset projection is readable"),
         vec![anchor_frontier]
     );
+    // Full state doesn't hold the child's body any more, so block sync must be able to
+    // download and verify it again, possibly with a different verdict.
+    assert!(matches!(
+        reopened.store.header_node(child.hash),
+        Ok(Some(HeaderNode {
+            body_validation_state: BodyValidationState::Unknown,
+            ..
+        }))
+    ));
 
     drop(reopened);
     let finalized_child = Frontier::new(child.height, child.hash);

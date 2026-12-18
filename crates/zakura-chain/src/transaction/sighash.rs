@@ -168,6 +168,12 @@ pub struct SigHasher {
 impl SigHasher {
     /// Create a new SigHasher for the given transaction.
     ///
+    /// `all_previous_outputs` are the outputs the legacy transparent inputs spend, in
+    /// input order, and `previous_pq_outputs` the coins the post-quantum (PQ) inputs of a
+    /// v7 transaction spend, in PQ input order. Every v7 signature digest commits to both,
+    /// so a v7 transaction with PQ inputs has no digests unless the caller supplies one
+    /// coin per PQ input. Earlier versions have no PQ inputs.
+    ///
     /// # Panics
     ///
     /// - If `trans` can't be converted to its `librustzcash` equivalent. This could happen, for
@@ -179,6 +185,7 @@ impl SigHasher {
         trans: &Transaction,
         nu: NetworkUpgrade,
         all_previous_outputs: Arc<Vec<transparent::Output>>,
+        previous_pq_outputs: &[transparent::PqOutput],
     ) -> Result<Self, Error> {
         let precomputed_tx_data = PrecomputedTxData::new(trans, nu, all_previous_outputs.clone())?;
 
@@ -186,7 +193,7 @@ impl SigHasher {
             precomputed_tx_data,
             v4: V4Sighash::new(trans, nu, &all_previous_outputs),
             zip244: Zip244SighashCache::new(trans, &all_previous_outputs),
-            v7: V7SighashCache::new(trans, &all_previous_outputs),
+            v7: V7SighashCache::new(trans, &all_previous_outputs, previous_pq_outputs),
         })
     }
 
@@ -306,7 +313,7 @@ impl SigHasher {
     ///
     /// Returns `None`, so that the signature check fails, if the transaction is not v7,
     /// if `hash_type` is not `SIGHASH_ALL` (the only hash type variant 0 signs), if the
-    /// input does not exist, or if the spent outputs do not match the inputs.
+    /// input does not exist, or if the spent outputs or PQ coins do not match the inputs.
     ///
     /// [ZIP 248]: https://zips.z.cash/zip-0248
     pub fn v7_transparent_sighash(
@@ -321,7 +328,7 @@ impl SigHasher {
     /// Ironwood bundle sign, for that bundle's batch validator.
     ///
     /// Returns `None` if the transaction is not v7, has no such bundle, or its spent
-    /// outputs do not match its inputs.
+    /// outputs or PQ coins do not match its inputs.
     pub fn v7_shielded_sighashes(&self, bundle: ShieldedBundle) -> Option<ShieldedSighashes> {
         self.v7.as_ref()?.shielded(bundle)
     }

@@ -4,7 +4,7 @@ expression: json
 ---
 {
   "in_active_chain": true,
-  "hex": "07000080f7fffffffeffffff00000000e8030000030000e09a37dfffffffff0100103ec82000000000050010270000000000000200000c00012065c820000000000151010034e803000040be402500000000c0687804000000000af09f8cb83a20706f6f6c0201020300abababababababababababababababab00",
+  "hex": "0700008020a387879230e142e8030000030000e09a37dfffffffff0100103ec82000000000050010270000000000000200000e00012065c8200000000001510000010036e803000040be4025000000000100c0687804000000000af09f8cb83a20706f6f6c0201020300abababababababababababababababab00",
   "height": 1000,
   "confirmations": 1,
   "vin": [],
@@ -52,8 +52,13 @@ expression: json
     "blockHeight": 1000,
     "blockSubsidy": 6.25,
     "blockSubsidyZat": 625000000,
-    "lockboxValue": 0.75,
-    "lockboxValueZat": 75000000,
+    "lockboxDeposits": [
+      {
+        "lockboxId": 0,
+        "value": 0.75,
+        "valueZat": 75000000
+      }
+    ],
     "coinbaseData": "f09f8cb83a20706f6f6c",
     "minerPoll": {
       "pollDigest": "abababababababababababababababab",
@@ -72,11 +77,11 @@ expression: json
   "valueBalance": 0.0,
   "valueBalanceZat": 0,
   "size": 123,
-  "txid": "8f77316cd3565da83216a66ac0a44b06df4a9d7bf095aa8b16780a2aea6d556d",
-  "authdigest": "1bff15c452f7600bc8ffa0f57292c4a6fbde4db1e5f5cafacde0ac92e9507d5e",
+  "txid": "3cc5bd3fd5c3e40422fe8f88c1189da93d0697c200578a74ca2fa8b936f59552",
+  "authdigest": "91220e8ae1fb8984cb269ffed543d3997e8fa7fd321bce1a1d0a8e3e681b89a5",
   "overwintered": true,
   "version": 7,
-  "versiongroupid": "fffffff7",
+  "versiongroupid": "8787a320",
   "locktime": 0,
   "expiryheight": 1000
 }

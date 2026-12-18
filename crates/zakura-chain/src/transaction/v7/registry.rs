@@ -55,7 +55,11 @@ const DELTA_ONLY: Registration = Registration {
 };
 
 impl BundleKind {
-    /// Every registered bundle, in bundle type order. Each has its own bundle type.
+    /// Every bundle this node represents, in bundle type order. Each has its own bundle
+    /// type. Encoding and hashing go through this list, and decoding through [`Self::of`].
+    ///
+    /// Post-quantum (PQ) inputs and outputs are part of the transparent bundle, so type 7,
+    /// which carried them before, is not registered and does not parse in any build.
     pub(super) const ALL: [BundleKind; 7] = [
         BundleKind::Transparent,
         BundleKind::Coinbase,

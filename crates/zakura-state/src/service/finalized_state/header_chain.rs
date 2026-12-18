@@ -856,30 +856,20 @@ fn load_transition_engine(
     store: &HeaderChainStore,
 ) -> Result<HeaderChainEngine, HeaderChainStoreError> {
     let metadata = store.metadata()?;
-    let finalized_hash = metadata.frontiers.finalized.hash;
     let graph = MemHeaderStore::reconstruct(zakura_header_chain::HeaderGraphReconstruction::new(
         metadata.frontiers.finalized,
         store.load_header_nodes()?,
         store.load_consensus_invalid_body_tombstones()?,
     ))
     .map_err(|_| HeaderChainStoreError::Incoherent("audited node graph is invalid"))?;
-    let finalized_context = authenticated_context_headers_with_hashes(store, finalized_hash, None)?;
-    let engine = HeaderChainEngine::from_untrusted_durable_state(
+    HeaderChainEngine::from_untrusted_durable_state(
         graph,
         metadata,
         store.selected_projection()?,
         store.verified_projection()?,
         store.load_aux_deliveries()?,
     )
-    .map_err(|_| HeaderChainStoreError::Incoherent("audited engine state is invalid"))?;
-    engine
-        .with_finalized_context(
-            finalized_context
-                .into_iter()
-                .rev()
-                .map(|(context, header)| (Frontier::new(context.height, header.hash()), header)),
-        )
-        .map_err(|_| HeaderChainStoreError::Incoherent("audited finalized context is invalid"))
+    .map_err(|_| HeaderChainStoreError::Incoherent("audited engine state is invalid"))
 }
 
 /// Return true when a recovered deferral is due, comparing every entry against one instant.
@@ -1687,16 +1677,29 @@ impl HeaderChainReader {
     pub(crate) fn retained_header_frontier(
         &self,
         hash: block::Hash,
-    ) -> Result<Option<Frontier>, HeaderChainStoreError> {
+    ) -> Result<Option<(Frontier, zakura_header_chain::HeaderRules)>, HeaderChainStoreError> {
+        let Some(frontier) = self.graph_frontier(hash)? else {
+            return Ok(None);
+        };
+        let rules = zakura_header_chain::HeaderRules::from_engine_config(&self.config)
+            .map_err(|_| HeaderChainStoreError::Incoherent("invalid header preparation rules"))?;
+        Ok(Some((frontier, rules)))
+    }
+
+    fn graph_frontier(&self, hash: block::Hash) -> Result<Option<Frontier>, HeaderChainStoreError> {
         let _writer = self
             .store
             .writer
             .lock()
             .map_err(|_| HeaderChainStoreError::WriterPoisoned)?;
-        Ok(self
-            .store
-            .header_node_hashed_without_reasons(hash)?
-            .map(|(node, _)| Frontier::new(node.height, node.hash)))
+        let engine = self
+            .transition_engine
+            .lock()
+            .map_err(|_| HeaderChainStoreError::WriterPoisoned)?;
+        Ok(engine
+            .graph()
+            .header_node(hash)
+            .map(|node| Frontier::new(node.height, node.hash)))
     }
 
     pub(crate) fn selected_tip(&self) -> Result<Frontier, HeaderChainStoreError> {
@@ -4516,14 +4519,14 @@ impl HeaderChainStore {
                     .ok_or(HeaderChainStoreError::Incoherent(
                         "oversized reconciliation has an empty finalized chunk",
                     ))?;
-                self.reconcile_verified_path(config, chunk)?;
+                self.reconcile_verified_path(config, chunk, false)?;
                 self.reconcile_finalized(config, chunk_tip)?;
             }
-            self.reconcile_verified_path(config, restored_path)?;
+            self.reconcile_verified_path(config, restored_path, true)?;
         } else {
             let mut authoritative_path = finalized_path;
             authoritative_path.extend(restored_path);
-            self.reconcile_verified_path(config, authoritative_path)?;
+            self.reconcile_verified_path(config, authoritative_path, true)?;
             self.reconcile_finalized(config, full_state_finalized)?;
         }
 
@@ -4708,7 +4711,7 @@ impl HeaderChainStore {
                     .ok_or(HeaderChainStoreError::Incoherent(
                         "header reconstruction produced an empty chunk",
                     ))?;
-                self.reconcile_verified_path(config, chunk)?;
+                self.reconcile_verified_path(config, chunk, false)?;
                 progress.last_committed = chunk_tip;
                 progress.next_height = chunk_tip.height.next().unwrap_or(chunk_tip.height);
                 self.reconcile_finalized_with_progress(config, chunk_tip, Some(&progress))?;
@@ -4724,7 +4727,7 @@ impl HeaderChainStore {
 
         progress.phase = HeaderReconstructionPhaseDisk::RestoredPath;
         self.write_reconstruction_progress(&progress)?;
-        self.reconcile_verified_path(config, restored_path)?;
+        self.reconcile_verified_path(config, restored_path, true)?;
         progress.phase = HeaderReconstructionPhaseDisk::FinalAudit;
         self.write_reconstruction_progress(&progress)?;
         report_progress(HeaderReconstructionProgress {
@@ -4773,19 +4776,36 @@ impl HeaderChainStore {
         ))
     }
 
+    /// Resets the verified path to `authoritative_path`, above the finalized frontier.
+    ///
+    /// With `forget_unrestored`, it also forgets the verified bodies above the finalized frontier
+    /// that aren't on `authoritative_path`. Full state doesn't hold those bodies after a restart,
+    /// so block sync downloads them again, and their verdict can change: a newly configured
+    /// shielded pool freeze rejects a body that this node verified before. Startup restores the
+    /// verified side paths that full state still holds after this.
     fn reconcile_verified_path(
         &self,
         config: &EngineConfig,
         authoritative_path: Vec<VerifiedHeaderRef>,
+        forget_unrestored: bool,
     ) -> Result<(), HeaderChainStoreError> {
         struct Authority {
             event: zakura_header_chain::TransitionFingerprint,
             validation_context: [u8; 32],
+            unrestored_bodies: Vec<block::Hash>,
         }
 
         impl FullStateEvidenceAuthority for Authority {
             fn authorizes_full_state(&self, event: &TransitionEvent) -> bool {
                 event.fingerprint() == Some(self.event)
+            }
+
+            fn evicted_bodies(&self, event: &TransitionEvent) -> &[block::Hash] {
+                if self.authorizes_full_state(event) {
+                    &self.unrestored_bodies
+                } else {
+                    &[]
+                }
             }
 
             fn authorizes_validation_lease(&self, lease: &ValidationLease) -> bool {
@@ -4800,7 +4820,27 @@ impl HeaderChainStore {
                 .iter()
                 .map(|header| Frontier::new(header.height, header.hash)),
         );
-        if self.verified_projection()? == expected_projection {
+        let unrestored_bodies: Vec<block::Hash> = if forget_unrestored {
+            let restored: HashSet<block::Hash> = authoritative_path
+                .iter()
+                .map(|header| header.hash)
+                .collect();
+            self.load_header_nodes()?
+                .into_iter()
+                .filter(|node| {
+                    node.height > snapshot.frontiers.finalized.height
+                        && matches!(
+                            node.body_validation_state,
+                            zakura_header_chain::BodyValidationState::Verified { .. }
+                        )
+                        && !restored.contains(&node.hash)
+                })
+                .map(|node| node.hash)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if unrestored_bodies.is_empty() && self.verified_projection()? == expected_projection {
             return Ok(());
         }
         let mut hasher = Sha256::new();
@@ -4825,6 +4865,7 @@ impl HeaderChainStore {
                 .fingerprint()
                 .expect("startup reconciliation carries stable evidence"),
             validation_context: validation_context.context_digest(),
+            unrestored_bodies,
         };
         let context = TransitionContext {
             config,

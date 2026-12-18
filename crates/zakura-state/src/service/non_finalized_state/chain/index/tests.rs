@@ -6,7 +6,7 @@ use std::{
 };
 
 use zakura_chain::{
-    amount::{Amount, NegativeAllowed},
+    amount::{Amount, NegativeAllowed, NonNegative, MAX_MONEY},
     block::{Block, Height},
     parameters::Network,
     serialization::ZcashDeserializeInto,
@@ -21,8 +21,8 @@ use crate::{
 };
 
 use super::{
-    super::{Chain, FINALIZED_PARTITIONS_PER_ROOT},
-    AddressKey,
+    super::{sum_balance_changes, Chain, FINALIZED_PARTITIONS_PER_ROOT},
+    AddressBlockTransfers, AddressKey,
 };
 
 const VALUE: i64 = 1_000;
@@ -271,6 +271,92 @@ fn balance_query_cancels_large_transfers_between_addresses() {
             )
         );
     }
+}
+
+/// A block that pays an address more than half of `MAX_MONEY`, then spends that coin back to
+/// the same address, leaves the address with one coin. Crediting the second output before
+/// debiting its input would count both coins and overflow the running balance.
+#[test]
+fn block_index_debits_a_self_spend_before_crediting_it() {
+    let (chain, template) = chain_and_template(false);
+    let (address, script) = p2pkh(7);
+    let value = 11_000_000 * zakura_chain::amount::COIN;
+    let fee = 1_000;
+    let (funding, mut funding_output) = finalized_output(99);
+    funding_output.utxo.output =
+        transparent::Output::new(Amount::try_from(value).unwrap(), p2pkh(99).1);
+    let pay = |outpoint, value| {
+        Arc::new(Transaction::V4 {
+            inputs: vec![transparent::Input::PrevOut {
+                outpoint,
+                unlock_script: transparent::Script::new(&[]),
+                sequence: u32::MAX,
+            }],
+            outputs: vec![transparent::Output::new(
+                Amount::try_from(value).unwrap(),
+                script.clone(),
+            )],
+            lock_time: LockTime::unlocked(),
+            expiry_height: Height(0),
+            joinsplit_data: None,
+            sapling_shielded_data: None,
+        })
+    };
+
+    let receive = pay(funding, value);
+    let coin = transparent::OutPoint {
+        hash: receive.hash(),
+        index: 0,
+    };
+    let mut block = template.make_fake_child();
+    let transactions = &mut Arc::make_mut(&mut block).transactions;
+    transactions.truncate(1);
+    transactions.push(receive);
+    transactions.push(pay(coin, value - fee));
+    let prepared = block.prepare();
+    let coin_output = prepared.new_outputs[&coin].clone();
+    let height = prepared.height;
+    let contextual = ContextuallyVerifiedBlock::with_block_and_spent_utxos(
+        &Network::Mainnet,
+        prepared,
+        HashMap::from([(funding, funding_output), (coin, coin_output)]),
+    )
+    .expect("the block preserves value");
+    let chain = push(chain, contextual);
+
+    assert_eq!(
+        chain.partial_transparent_balance_change(&HashSet::from([address]), height),
+        (
+            Amount::try_from(value - fee).unwrap(),
+            u64::try_from(2 * value - fee).unwrap()
+        )
+    );
+}
+
+/// One block can respend a coin to its own address or key many times, and each respend
+/// counts toward the received total again. The non-finalized totals saturate at
+/// `u64::MAX`, as the finalized index does, instead of overflowing.
+#[test]
+fn received_totals_saturate_instead_of_overflowing() {
+    let max_money = Amount::<NonNegative>::try_from(MAX_MONEY).unwrap();
+    // Enough cycles of a `MAX_MONEY` coin to receive more than `u64::MAX` in total.
+    let cycles = u64::MAX / u64::from(max_money) + 1;
+    let mut transfers = AddressBlockTransfers::default();
+    for _ in 0..cycles {
+        transfers.receive(max_money);
+        transfers.spend(max_money);
+    }
+    assert_eq!(transfers.received(), u64::MAX);
+    assert_eq!(transfers.balance(), Amount::<NegativeAllowed>::zero());
+
+    // One cycle per block, summed across blocks.
+    let mut one_cycle = AddressBlockTransfers::default();
+    one_cycle.receive(max_money);
+    one_cycle.spend(max_money);
+    let blocks = std::iter::repeat_n(&one_cycle, usize::try_from(cycles).unwrap())
+        .zip(1..)
+        .map(|(transfers, height)| (Height(height), transfers));
+    assert_eq!(sum_balance_changes(blocks), (Amount::zero(), u64::MAX));
 }
 
 /// Returns a pay-to-public-key-hash address and its lock script.

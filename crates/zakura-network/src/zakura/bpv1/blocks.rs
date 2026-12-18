@@ -2358,10 +2358,10 @@ impl BlockTable {
         self.blocks.values().map(ActiveBlock::charged_bytes).sum()
     }
 
-    /// Bytes the table retains: part charges, pending and admitting metadata,
-    /// each admitted block's `HeaderMeta`, the parts of blocks this node
-    /// proposed, which it stores without a charge, and the parts its stripe
-    /// jobs regenerated.
+    /// Bytes the table retains: part charges, pending and admitting metadata
+    /// with their alternates, each admitted block's `HeaderMeta`, the parts
+    /// of blocks this node proposed, which it stores without a charge, and
+    /// the parts its stripe jobs regenerated.
     pub fn retained_bytes(&self) -> u64 {
         let blocks = self
             .blocks
@@ -2381,13 +2381,8 @@ impl BlockTable {
                     .saturating_add(local)
             })
             .fold(0, u64::saturating_add);
-        let admitting: usize = self
-            .admitting
-            .values()
-            .map(|entry| entry.envelope.estimated_bytes())
-            .sum();
         // Widening usize to u64 is lossless on supported targets.
-        blocks.saturating_add(self.pending_bytes.saturating_add(admitting) as u64)
+        blocks.saturating_add(self.pending_bytes.saturating_add(self.admitting_bytes()) as u64)
     }
 
     /// The most blocks that hold an assembled block while their verdict is
@@ -2403,10 +2398,11 @@ impl BlockTable {
     }
 
     /// The most bytes [`Self::retained_bytes`] reaches under `config`: the part
-    /// buffer budget, the metadata budget, and, for every concurrent block, a
-    /// largest `HeaderMeta` and a largest encoding. That encoding holds this
-    /// node's own block's parts, or the parts a peer block's stripe jobs
-    /// regenerated, which never exceed the block's encoded bytes.
+    /// buffer budget, the pending and admitting metadata budgets, and, for
+    /// every concurrent block, a largest `HeaderMeta` and a largest
+    /// encoding. That encoding holds this node's own block's parts, or the
+    /// parts a peer block's stripe jobs regenerated, which never exceed the
+    /// block's encoded bytes.
     pub fn retained_bound(config: &BlockConfig) -> u64 {
         // Widening usize to u64 is lossless on supported targets.
         let per_block = (MetaEnvelope::MAX_ESTIMATED_BYTES as u64)
@@ -2414,6 +2410,7 @@ impl BlockTable {
         config
             .part_buffer_bytes
             .saturating_add(MAX_PENDING_META_BYTES as u64)
+            .saturating_add(MAX_ADMITTING_META_BYTES as u64)
             .saturating_add((config.max_concurrent_blocks as u64).saturating_mul(per_block))
     }
 

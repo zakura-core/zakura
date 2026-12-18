@@ -15,6 +15,7 @@ use zakura_chain::{
 };
 use zakura_node_services::block_memory::{MAX_DECODED_BLOCK_BYTES, READ_RESULT_BLOCKS_PER_PEER};
 use zakura_quic::{NodeId, SOCKET_DATAGRAM_QUEUE_BYTES};
+use zakura_rt::collections::HashMap;
 
 use super::{
     config::ByteSize,
@@ -47,7 +48,7 @@ use crate::{
             MAX_TX_BYTES, SESSION_HELD_OUTPUT_BYTES, TX_RELAY_DATA_BUDGET, TX_RELAY_STATE_BUDGET,
             ZAKURA_CAP_TX_RELAY,
         },
-        ServicePeerDirection, ZakuraLocalLimits, MAX_BS_FRAME_BYTES,
+        ServicePeerDirection, ZakuraConnId, ZakuraLocalLimits, MAX_BS_FRAME_BYTES,
         ZAKURA_CAP_BLOCK_SYNC_REGULATED, ZAKURA_CAP_HEADER_SYNC,
     },
 };
@@ -403,11 +404,131 @@ impl SessionDirections {
         *held = held.saturating_sub(cost);
     }
 
+    /// How many more connections of `cost` bytes each [`Self::admits`] on
+    /// `side`, one after another.
+    pub fn fundable(&self, side: SessionSide, cost: u64, sessions_share: u64) -> usize {
+        let ordinary = self.inbound.saturating_add(self.outbound);
+        let ordinary_share = sessions_share.saturating_sub(self.gateway_reserve);
+        let share_room = sessions_share.saturating_sub(ordinary.saturating_add(self.gateways));
+        let ordinary_room = ordinary_share.saturating_sub(ordinary);
+        let room = match side {
+            SessionSide::Gateway => share_room,
+            SessionSide::Outbound => share_room.min(ordinary_room),
+            SessionSide::Inbound => share_room
+                .min(ordinary_room)
+                .min(inbound_sessions_share(ordinary_share).saturating_sub(self.inbound)),
+        };
+        usize::try_from(room / cost.max(1)).unwrap_or(usize::MAX)
+    }
+
     fn side_mut(&mut self, side: SessionSide) -> &mut u64 {
         match side {
             SessionSide::Inbound => &mut self.inbound,
             SessionSide::Outbound => &mut self.outbound,
             SessionSide::Gateway => &mut self.gateways,
+        }
+    }
+}
+
+/// One live connection's charge in the [`SessionLedger`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FundedConnection {
+    /// The node the connection reached, if it proved one.
+    pub node: Option<NodeId>,
+    /// Which side dialed the connection.
+    pub direction: ServicePeerDirection,
+    /// The side its charge sits on now.
+    pub side: SessionSide,
+    /// The bytes it charged.
+    pub charged: u64,
+}
+
+/// `Consumer::Sessions`' direction ledger, with each live connection whose
+/// charge makes it up (`02 §8` rule 1).
+///
+/// A connection's side follows the preferred gateway set. When the set
+/// changes, [`Self::rerank`] moves each charge to its new side and never
+/// refuses one, so no connection closes. Only the next admission sees the
+/// moved bytes.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SessionLedger {
+    directions: SessionDirections,
+    connections: HashMap<ZakuraConnId, FundedConnection>,
+}
+
+impl SessionLedger {
+    /// The bytes leased on each side.
+    pub const fn directions(&self) -> &SessionDirections {
+        &self.directions
+    }
+
+    /// The live connection `conn_id`'s charge, if it holds one.
+    pub fn connection(&self, conn_id: ZakuraConnId) -> Option<&FundedConnection> {
+        self.connections.get(&conn_id)
+    }
+
+    /// Sets the bytes that ordinary connections leave for the held gateway
+    /// places ([`MemoryPlan::gateway_reserve`]).
+    pub fn set_gateway_reserve(&mut self, bytes: u64) {
+        self.directions.gateway_reserve = bytes;
+    }
+
+    /// Charges `cost` bytes for connection `conn_id` if
+    /// [`SessionDirections::admits`] allows them on its side: a preferred
+    /// gateway's when `gateway` is set, its direction's otherwise.
+    pub fn try_fund(
+        &mut self,
+        conn_id: ZakuraConnId,
+        node: Option<NodeId>,
+        direction: ServicePeerDirection,
+        gateway: bool,
+        cost: u64,
+        sessions_share: u64,
+    ) -> bool {
+        debug_assert!(
+            !self.connections.contains_key(&conn_id),
+            "a connection is funded once"
+        );
+        let side = SessionSide::new(direction, gateway);
+        if !self.directions.try_charge(side, cost, sessions_share) {
+            return false;
+        }
+        self.connections.insert(
+            conn_id,
+            FundedConnection {
+                node,
+                direction,
+                side,
+                charged: cost,
+            },
+        );
+        true
+    }
+
+    /// Returns connection `conn_id`'s charge from the side it sits on now.
+    /// Later calls do nothing.
+    pub fn release(&mut self, conn_id: ZakuraConnId) {
+        if let Some(funded) = self.connections.remove(&conn_id) {
+            self.directions.release(funded.side, funded.charged);
+        }
+    }
+
+    /// Moves each live connection's charge to the side that `is_gateway`
+    /// gives it now. A moved charge may leave its new side over what
+    /// [`SessionDirections::admits`] would allow, which only refuses later
+    /// connections there.
+    pub fn rerank(&mut self, is_gateway: impl Fn(&NodeId) -> bool) {
+        for funded in self.connections.values_mut() {
+            let side = SessionSide::new(
+                funded.direction,
+                funded.node.as_ref().is_some_and(&is_gateway),
+            );
+            if side != funded.side {
+                self.directions.release(funded.side, funded.charged);
+                let held = self.directions.side_mut(side);
+                *held = held.saturating_add(funded.charged);
+                funded.side = side;
+            }
         }
     }
 }
@@ -1313,6 +1434,67 @@ mod tests {
         assert!(!directions.try_charge(SessionSide::Outbound, 1, share));
         directions.release(SessionSide::Gateway, 200);
         assert!(directions.try_charge(SessionSide::Outbound, 200, share));
+    }
+
+    /// `fundable` counts the connections that `try_charge` then admits one
+    /// after another, on every side and with every reserve.
+    #[test]
+    fn fundable_counts_the_connections_each_side_admits() {
+        let share = 1_000;
+        for gateway_reserve in [0, 150, 1_000] {
+            for side in [
+                SessionSide::Inbound,
+                SessionSide::Outbound,
+                SessionSide::Gateway,
+            ] {
+                let mut directions = SessionDirections {
+                    inbound: 120,
+                    outbound: 40,
+                    gateways: 30,
+                    gateway_reserve,
+                };
+                let fundable = directions.fundable(side, 70, share);
+                let mut charged = 0;
+                while directions.try_charge(side, 70, share) {
+                    charged += 1;
+                }
+                assert_eq!(fundable, charged, "{side:?} with reserve {gateway_reserve}");
+                assert_eq!(directions.fundable(side, 70, share), 0);
+            }
+        }
+    }
+
+    /// A ranking change moves each live charge to its new side, even past
+    /// what that side admits, and a release returns it from there.
+    #[test]
+    fn rerank_moves_charges_and_release_follows_them() {
+        let gateway = NodeId::from_bytes(&[7; 32]);
+        let mut ledger = SessionLedger::default();
+        assert!(ledger.try_fund(
+            1,
+            Some(gateway),
+            ServicePeerDirection::Inbound,
+            true,
+            300,
+            400
+        ));
+        assert!(ledger.try_fund(2, None, ServicePeerDirection::Inbound, false, 100, 400));
+        assert_eq!(ledger.directions().gateways, 300);
+
+        ledger.rerank(|_| false);
+        assert_eq!(ledger.directions().gateways, 0);
+        assert_eq!(ledger.directions().inbound, 400);
+        assert_eq!(
+            ledger.connection(1).map(|funded| funded.side),
+            Some(SessionSide::Inbound)
+        );
+
+        ledger.rerank(|node| *node == gateway);
+        assert_eq!(ledger.directions().gateways, 300);
+        ledger.release(1);
+        ledger.release(1);
+        ledger.release(2);
+        assert_eq!(ledger, SessionLedger::default());
     }
 
     /// The reserve funds one full connection per held place, but never

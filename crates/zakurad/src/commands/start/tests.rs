@@ -2,8 +2,14 @@ use eyre::eyre;
 use tokio_util::sync::CancellationToken;
 use zakura_chain::{block, miner_mesh::GatewayId};
 
-use super::{error_exit_status, supervise_block_sync_driver, NodeTasks, StartCmd};
-use crate::components::{miner_mesh::LocalGateway, zcashd_compat};
+use super::{
+    auto_host_budget_bytes, error_exit_status, supervise_block_sync_driver, NodeTasks, StartCmd,
+};
+use crate::components::{
+    memory_probe::{HostMemory, ProcessCgroup},
+    miner_mesh::LocalGateway,
+    zcashd_compat,
+};
 use crate::config::ZakuradConfig;
 use zakura_network::types::PeerServices;
 use zakura_network::P2pStack;
@@ -1135,6 +1141,51 @@ async fn dropping_node_tasks_aborts_supervised_tasks() {
 
     drop(node_tasks);
     assert_aborted(supervised_aborted).await;
+}
+
+const GIB: u64 = 1 << 30;
+
+/// `auto` sizes from the probe's budget limit, `memory.high` included, and
+/// with no cgroup mount from host RAM.
+#[test]
+fn auto_budget_uses_the_probe_budget_limit() {
+    let host = HostMemory {
+        hard_bytes: 24 * GIB,
+        high_bytes: Some(12 * GIB),
+        cgroup: ProcessCgroup::Mapped,
+    };
+    assert_eq!(auto_host_budget_bytes(Ok(host)).unwrap(), 12 * GIB);
+    for cgroup in [ProcessCgroup::Absent, ProcessCgroup::Unmounted] {
+        let host = HostMemory {
+            hard_bytes: 64 * GIB,
+            high_bytes: None,
+            cgroup,
+        };
+        assert_eq!(auto_host_budget_bytes(Ok(host)).unwrap(), 64 * GIB);
+    }
+}
+
+/// An unreadable probe fails startup and names `[memory] budget` (`02 §2`).
+#[test]
+fn unreadable_probe_names_memory_budget_setting() {
+    let error = auto_host_budget_bytes(Err(eyre!("failed to read /proc/meminfo")))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("/proc/meminfo"), "{error}");
+    assert!(error.contains("[memory] budget"), "{error}");
+}
+
+/// A mounted cgroup hierarchy that doesn't show the process's cgroup fails
+/// startup and names `[memory] budget`: the probe could miss the limit.
+#[test]
+fn unmapped_cgroup_names_memory_budget_setting() {
+    let host = HostMemory {
+        hard_bytes: 64 * GIB,
+        high_bytes: None,
+        cgroup: ProcessCgroup::Unmapped,
+    };
+    let error = auto_host_budget_bytes(Ok(host)).unwrap_err().to_string();
+    assert!(error.contains("[memory] budget"), "{error}");
 }
 
 /// The budget governs only the v2 stack (`02 §2`): a legacy node starts with a

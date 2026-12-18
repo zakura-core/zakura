@@ -122,6 +122,7 @@ use crate::{
     components::{
         health,
         inbound::{self, InboundSetupData, MAX_INBOUND_RESPONSE_TIME},
+        memory_probe::{detect_host_memory, HostMemory, ProcessCgroup},
         mempool::{self, Mempool},
         miner_mesh,
         sync::{self, show_block_chain_progress, VERIFICATION_PIPELINE_SCALING_MULTIPLIER},
@@ -504,10 +505,9 @@ impl StartCmd {
     ) -> Result<zakura_network::zakura::memory::ResolvedMemoryBudget, Report> {
         config.memory.validate().map_err(|error| eyre!(error))?;
         let (host_budget_bytes, source) = match config.memory.budget {
-            zakura_network::zakura::memory::MemoryBudget::Auto => (
-                crate::components::memory_probe::detect_host_memory_bytes()?,
-                "auto",
-            ),
+            zakura_network::zakura::memory::MemoryBudget::Auto => {
+                (auto_host_budget_bytes(detect_host_memory())?, "auto")
+            }
             zakura_network::zakura::memory::MemoryBudget::Fixed(size) => (size.bytes(), "config"),
         };
         metrics::gauge!("zakura.memory.budget_bytes", "source" => source)
@@ -2202,6 +2202,37 @@ impl StartCmd {
 
         Ok(config)
     }
+}
+
+/// The host budget `[memory] budget = "auto"` sizes from: the probe's budget
+/// limit, `memory.high` included (`02 §2`).
+///
+/// Refuses, naming `[memory] budget`, when the probe fails, or when a cgroup
+/// hierarchy is mounted but doesn't show the process's cgroup, since the
+/// probe can then miss the process's limit. With no cgroup mount at all, it
+/// warns and uses host RAM.
+fn auto_host_budget_bytes(probe: Result<HostMemory, Report>) -> Result<u64, Report> {
+    let host = probe.map_err(with_budget_hint)?;
+    match host.cgroup {
+        ProcessCgroup::Unmapped => Err(with_budget_hint(eyre!(
+            "the mounted cgroup hierarchy doesn't show this process's cgroup, so the memory \
+             probe can't read its memory limit"
+        ))),
+        ProcessCgroup::Unmounted => {
+            warn!(
+                host_budget_bytes = host.budget_bytes(),
+                "no cgroup mount shows this process's memory cgroup, so the budget uses host \
+                 RAM; set [memory] budget explicitly if the process has a memory limit"
+            );
+            Ok(host.budget_bytes())
+        }
+        ProcessCgroup::Absent | ProcessCgroup::Mapped => Ok(host.budget_bytes()),
+    }
+}
+
+/// `error`, with how to set `[memory] budget` explicitly instead.
+fn with_budget_hint(error: Report) -> Report {
+    eyre!("{error}; set [memory] budget explicitly in zakura.toml")
 }
 
 #[cfg(test)]

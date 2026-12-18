@@ -26,6 +26,7 @@ pub mod proposer;
 mod pull_trace;
 mod route;
 pub mod service;
+pub mod stripe_gate;
 pub mod tree;
 pub mod unknown_parent;
 pub mod wire;
@@ -61,8 +62,8 @@ pub use blocks::{replay_bpv1_block_bytes, BlockReplaySummary};
 pub use blocks::{
     AdmittedBlock, BlockConfig, BlockEvent, BlockInput, BlockOutcome, BlockOutput, BlockPhase,
     BlockStep, BlockTable, ClaimRelease, FallbackReason, HeaderAdmissionResult, MetaEnvelope,
-    PartRefusal, PartSource, PullPeerState, ReleaseReason, StripeJob, VerifierVerdict, WorkId,
-    VERIFY_DEADLINE,
+    PartProofKey, PartRefusal, PartSource, PullPeerState, ReleaseReason, StripeJob,
+    VerifierVerdict, WorkId, VERIFY_DEADLINE,
 };
 pub use close::{Bpv1CloseCause, Bpv1CloseRow};
 pub use codec::{decode_and_check_stripe, encode_body, CodecError, EncodedBody};
@@ -71,7 +72,7 @@ pub use commitment::{
     extract_single_commitment, verify_commitment, CoinbaseBinding, CommitmentError,
     CommitmentFields, COMMITMENT_PAYLOAD_LEN, COMMITMENT_SCRIPT_LEN, COMMITMENT_SCRIPT_PREFIX,
 };
-pub use config::{HavePacing, ZakuraBpv1Config, BPV1_SESSION_HELD_OUTPUT_BYTES};
+pub use config::{HavePacing, HolderPolicy, ZakuraBpv1Config, BPV1_SESSION_HELD_OUTPUT_BYTES};
 pub use memory::{block_push_bytes, PropagationReserve, SessionBase, ASSEMBLED_BLOCK_BYTES};
 pub use paths::{
     arrival_duration, Arrival, PathDirection, PathEstimate, PeerPaths, DEFAULT_UNMEASURED_RATE_BPS,
@@ -89,8 +90,9 @@ pub use ports::{
 };
 pub use profile::{Coding, LayoutError, Profile, NODE_PROFILE, W2_PROFILE_ID};
 pub use proposer::{
-    compute_body_identity, seed_plan, PreparedCommitment, ProposerConfig, ProposerEvent,
-    ProposerInput, ProposerOutput, ProposerState, ProposerStep, SeedPlan, TemplateId,
+    compute_body_identity, seed_plan, Bpv1PublishSkip, PreparedCommitment, ProposerConfig,
+    ProposerEvent, ProposerInput, ProposerOutput, ProposerState, ProposerStep, SeedPlan,
+    SeedPlanAudit, TemplateId,
 };
 pub use service::{bpv1_service_id, Bpv1Handle, Bpv1Ports, Bpv1Service, Bpv1Startup};
 pub use tree::{

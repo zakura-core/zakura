@@ -47,18 +47,11 @@ impl<R: Read> ZcashReader<R> {
         self.remaining
     }
 
-    pub(crate) fn with_byte_limit<T>(
-        &mut self,
-        limit: usize,
-        decode: impl FnOnce(&mut Self) -> Result<T, SerializationError>,
-    ) -> Result<T, SerializationError> {
-        let previous = self.remaining;
-        let available = previous.map_or(limit, |remaining| remaining.min(limit));
-        self.remaining = Some(available);
-        let result = decode(self);
-        let consumed = available - self.remaining.expect("the decoder retains the byte limit");
-        self.remaining = previous.map(|remaining| remaining - consumed);
-        result
+    pub(crate) fn from_bounded_stream(inner: R, remaining: usize) -> Self {
+        Self {
+            inner,
+            remaining: Some(remaining),
+        }
     }
 
     /// Decode one value, letting its decoder see how many bytes remain.

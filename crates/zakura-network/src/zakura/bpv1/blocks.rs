@@ -690,14 +690,30 @@ impl BlockInput {
     /// with, or `None` for an input that plans nothing or that the driver
     /// builds itself (`SessionEnded`, `Tick`). The driver replaces them with
     /// the capacities it reads when it takes the input.
-    pub(crate) fn peer_states_mut(&mut self) -> Option<&mut Vec<PullPeerState>> {
+    pub(crate) fn peer_states_mut(&mut self) -> Option<(NodeId, &mut Vec<PullPeerState>)> {
         match self {
-            Self::PeerBlockDone { peer_states, .. }
-            | Self::PeerAnnounced { peer_states, .. }
-            | Self::PlanPulls { peer_states, .. }
-            | Self::ReleaseClaims { peer_states, .. }
-            | Self::ReleasePartCharge { peer_states, .. }
-            | Self::InsertPart { peer_states, .. } => Some(peer_states),
+            Self::PeerBlockDone {
+                peer, peer_states, ..
+            }
+            | Self::PeerAnnounced {
+                peer, peer_states, ..
+            }
+            | Self::PlanPulls {
+                peer, peer_states, ..
+            }
+            | Self::ReleaseClaims {
+                peer, peer_states, ..
+            }
+            | Self::ReleasePartCharge {
+                from_peer: peer,
+                peer_states,
+                ..
+            }
+            | Self::InsertPart {
+                from_peer: peer,
+                peer_states,
+                ..
+            } => Some((*peer, peer_states)),
             _ => None,
         }
     }
@@ -3637,7 +3653,7 @@ impl BlockTable {
         step: &mut BlockStep,
     ) {
         // A relay flag can reach the table after the block's other parts
-        // made it assemblable: the urgent lane runs inserts ahead of it. The
+        // made it assemblable through another session. The
         // block still holds its parts, and this holder still owes its relay
         // seeds, so the flag counts in every phase that keeps parts.
         let Some(block) = self.blocks.get_mut(&block_id).filter(|b| {

@@ -291,11 +291,13 @@ impl DriverLane {
     /// The lane of `input` (Plan 15 Fix 4.3). Inputs that finish verified
     /// work go first: a stripe job's result gates the block's assembly, and
     /// a verified part's insert can complete a stripe or start this node's
-    /// holder push. Announcements, pull plans and push flags wait behind
-    /// them. Every input of one lane keeps its queued order.
+    /// holder push. Relay flags share this lane so an insert cannot
+    /// advertise a seed before the driver knows it must relay it.
     fn of(input: &BlockInput) -> Self {
         match input {
-            BlockInput::InsertPart { .. } | BlockInput::StripeJobDone { .. } => Self::Urgent,
+            BlockInput::InsertPart { .. }
+            | BlockInput::StripeJobDone { .. }
+            | BlockInput::PushFlagged { relay: true, .. } => Self::Urgent,
             _ => Self::Normal,
         }
     }
@@ -1665,21 +1667,28 @@ impl DriverQueues {
         }
     }
 
-    /// Runs `first`, a `normal` message, and the `normal` messages already
-    /// queued behind it, up to [`DRIVER_BATCH`], as one batch. Before each
-    /// `normal` message it runs every queued `urgent` one.
+    /// Reserve one slot for the normal message we already dequeued.
+    /// Both lanes count toward the limit between timer checks.
     fn run_batch(&mut self, first: Queued, mut run: impl FnMut(Queued, DriverLane)) {
-        let mut next = Some(first);
-        let mut taken = 0;
-        while let Some(msg) = next.take() {
-            while let Ok(urgent) = self.urgent.try_recv() {
+        let mut normal = first;
+        let mut remaining = DRIVER_BATCH;
+        loop {
+            while remaining > 1 {
+                let Ok(urgent) = self.urgent.try_recv() else {
+                    break;
+                };
                 run(urgent, DriverLane::Urgent);
+                remaining -= 1;
             }
-            run(msg, DriverLane::Normal);
-            taken += 1;
-            if taken < DRIVER_BATCH {
-                next = self.normal.try_recv().ok();
+            run(normal, DriverLane::Normal);
+            remaining -= 1;
+            if remaining == 0 {
+                break;
             }
+            let Ok(next) = self.normal.try_recv() else {
+                break;
+            };
+            normal = next;
         }
     }
 }
@@ -1743,7 +1752,20 @@ fn run_driver_msg(
                     .map(|snapshot| snapshot.frontiers);
                 apply_frontiers(node, frontiers, next);
             }
-            if let Some(peer_states) = input.peer_states_mut() {
+            if let Some((peer, peer_states)) = input.peer_states_mut() {
+                if let Some(cached) = states {
+                    // The sender may have freed its window since the batch began.
+                    let snapshot = node.lock_sessions().get(&peer).map(|s| s.snapshot.clone());
+                    let at = cached.iter().position(|s| s.peer == peer);
+                    match (at, snapshot) {
+                        (Some(i), Some(s)) => cached[i] = *lock(&s),
+                        (None, Some(s)) => cached.push(*lock(&s)),
+                        (Some(i), None) => {
+                            cached.remove(i);
+                        }
+                        (None, None) => {}
+                    }
+                }
                 *peer_states = states
                     .get_or_insert_with(|| node.collect_peer_states())
                     .clone();
@@ -1840,6 +1862,10 @@ async fn run_bpv1_driver(
 /// path tick once `next_path_at` has. Returns when the next of them is due.
 fn run_due_timers(node: &Arc<SharedNode>, next_path_at: &mut Instant) -> Instant {
     let now = Instant::now();
+    if *next_path_at <= now {
+        run_path_tick(node);
+        *next_path_at = now + PATH_POLL_INTERVAL;
+    }
     let mut deadline = node.lock_table().next_deadline();
     if deadline.is_some_and(|at| at <= now) {
         let states = node.collect_peer_states();
@@ -1847,10 +1873,6 @@ fn run_due_timers(node: &Arc<SharedNode>, next_path_at: &mut Instant) -> Instant
             peer_states: states,
         });
         deadline = node.lock_table().next_deadline();
-    }
-    if *next_path_at <= now {
-        run_path_tick(node);
-        *next_path_at = now + PATH_POLL_INTERVAL;
     }
     deadline.map_or(*next_path_at, |at| at.min(*next_path_at))
 }
@@ -1991,6 +2013,8 @@ impl Session {
     /// Records `step`'s events and runs its outputs in order, including the
     /// outputs of the serve steps that a `ServeWant` takes.
     async fn execute(&mut self, now: Instant, step: PeerStep) -> bool {
+        // Publish freed capacity before a planning input can reach the driver.
+        *lock(&self.snapshot) = pull_state(&self.state, now);
         self.observe(now, &step);
         let mut work: VecDeque<PeerOutput> = step.outputs.into();
         let mut flagged = None;
@@ -2082,12 +2106,6 @@ impl Session {
                     if let BlockInput::PushFlagged { live, .. } = &mut input {
                         *live = !self.cancel.is_cancelled();
                     }
-                    // A verified part's insert goes ahead of queued `Have`s
-                    // and pulls (`DriverLane::of`). The table skips a flagged
-                    // or announced slot it already holds, so the insert may
-                    // overtake the flag or `Have` that preceded its part. A
-                    // relay flag that arrives after the block left
-                    // `Collecting` still relays the held seeds.
                     node.drive(input);
                     return true;
                 }
@@ -2140,8 +2158,12 @@ impl Session {
                         debug_assert!(false, "holder push has no flagged announcement");
                         return true;
                     };
-                    let offset = holder_push_offset(&node.local_node, &peer, stripes);
-                    self.data.push_holder(item, offset, stripes);
+                    if stripes == 1 {
+                        self.data.push(item);
+                    } else {
+                        let offset = holder_push_offset(&node.local_node, &peer, stripes);
+                        self.data.push_holder(item, offset, stripes);
+                    }
                 }
             }
             PeerOutput::SendSeedPart { block_id, part } => {
@@ -2815,6 +2837,7 @@ async fn run_peer_routine(
     let peer_cfg = node.config.peer_config(node.profile);
     let (verify_tx, mut verify_rx) = mpsc::unbounded_channel::<(PartToken, Option<VerifiedPart>)>();
     let mut session = Session {
+        snapshot,
         state: PeerState::new(peer_cfg, peer_node, session_gen),
         node: Arc::clone(&node),
         peer_node,
@@ -2824,13 +2847,10 @@ async fn run_peer_routine(
         pulls: PullTelemetry::default(),
         pushes: PushTelemetry::default(),
         early_data_bytes,
-        snapshot: Arc::clone(&snapshot),
         cancel: session_cancel.clone(),
     };
 
     loop {
-        // Update the pull-capacity snapshot `BlockTable::plan_stripe` reads.
-        *lock(&snapshot) = pull_state(&session.state, Instant::now());
         session
             .early_data_bytes
             .store(session.state.early_data_bytes(), Ordering::Release);
@@ -3148,6 +3168,8 @@ impl Session {
                 }
                 PeerEvent::WantLate { want_id, .. } => {
                     if let Some(pull) = active_pulls.get_mut(want_id) {
+                        tracing::debug!(target: "bpv1_stage", block_id = %pull.block_id, peer = ?peer_node,
+                            stripe = pull.stripe, want_id, "pull_late");
                         pull.outcome = PullOutcome::Late;
                     }
                 }
@@ -3287,14 +3309,6 @@ fn record_block_event(event: &BlockEvent) {
         BlockEvent::PushLate { peer, block_id } => {
             metrics::counter!("zakura.p2p.bpv1.push.late_released").increment(1);
             tracing::debug!(target: "bpv1_stage", %block_id, ?peer, "push_late");
-        }
-        BlockEvent::PullLate {
-            peer,
-            block_id,
-            stripe,
-            slot,
-        } => {
-            tracing::debug!(target: "bpv1_stage", %block_id, ?peer, stripe, slot, "pull_late");
         }
         BlockEvent::RepairRound { block_id, round } => {
             tracing::debug!(target: "bpv1_stage", %block_id, round, "repair_round");
@@ -3494,7 +3508,7 @@ mod tests {
     }
 
     /// Plan 15 Fix 4.3: stripe results and verified parts take the urgent
-    /// lane, and announcements, pull plans and push flags the normal one.
+    /// lane with relay flags. Other flags take the normal lane.
     /// The driver runs every queued urgent input first and keeps each
     /// lane's order, so one block's inserts and stripe results reach the
     /// table in the order the sessions and stripe jobs queued them.
@@ -3541,6 +3555,14 @@ mod tests {
                 relay: false,
                 live: true,
             },
+            BlockInput::PushFlagged {
+                peer,
+                session_gen: 1,
+                block_id,
+                indices: vec![1],
+                relay: true,
+                live: true,
+            },
             insert(1),
             stripe_done(1),
         ];
@@ -3567,6 +3589,7 @@ mod tests {
             [
                 (urgent, "insert:0".to_string()),
                 (urgent, "stripe_done:0".to_string()),
+                (urgent, "flagged:1".to_string()),
                 (urgent, "insert:1".to_string()),
                 (urgent, "stripe_done:1".to_string()),
                 (normal, "announced:5".to_string()),
@@ -3574,6 +3597,24 @@ mod tests {
                 (normal, "flagged:6".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn mixed_batch_bounds_urgent_work_and_keeps_the_dequeued_message() {
+        let (normal_tx, normal) = mpsc::unbounded_channel();
+        let (urgent_tx, urgent) = mpsc::unbounded_channel();
+        let (normal_tx, urgent_tx) = (DriverTx(normal_tx), DriverTx(urgent_tx));
+        normal_tx.send(DriverMsg::WakeTick);
+        for _ in 0..DRIVER_BATCH {
+            urgent_tx.send(DriverMsg::WakeTick);
+        }
+        let mut queues = DriverQueues { normal, urgent };
+        let first = queues.normal.try_recv().unwrap();
+        let mut lanes = Vec::new();
+        queues.run_batch(first, |_, lane| lanes.push(lane));
+        assert_eq!(lanes.len(), DRIVER_BATCH);
+        assert_eq!(lanes.last(), Some(&DriverLane::Normal));
+        assert_eq!(queues.urgent.len(), 1);
     }
 
     /// An urgent batch takes every queued urgent input in order and leaves

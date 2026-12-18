@@ -1060,16 +1060,11 @@ impl PlanTerms {
         // together (`02 §8` rules 3 and 4). Reactor caps and `N_cap` are
         // ceilings, not reservations, so they never raise the floor.
         let floor_sessions = (min_connections as u64).saturating_mul(bases.full_connection_bytes());
-        // Receive parts follow negotiation, so every connection may hold
-        // them. Session parts follow each reactor's sessions.
-        let cap_sessions = bases.entries().into_iter().fold(
-            (admitted_cap as u64).saturating_mul(bases.transport_base),
-            |cap, (_, capability, base)| {
-                let sessions = reactor_session_cap(config, capability, admitted_cap) as u64;
-                cap.saturating_add((admitted_cap as u64).saturating_mul(base.receive))
-                    .saturating_add(sessions.saturating_mul(base.session))
-            },
-        );
+        // Admission charges every negotiated reactor's whole base, whatever
+        // the reactor caps, so the cap counts every admitted connection at
+        // the full cost too (`SessionBases::connection_cost`). Widening usize
+        // to u64 is lossless on supported targets.
+        let cap_sessions = (admitted_cap as u64).saturating_mul(bases.full_connection_bytes());
 
         let floor_tx = u64::from(MAX_TX_BYTES);
         let tx_cap = memory.mempool_tx_cost_limit.max(floor_tx);
@@ -1245,21 +1240,6 @@ fn raised_settings(config: &Config, network: &Network) -> Vec<RaisedSetting> {
         );
     }
     raised
-}
-
-/// The most sessions the reactor with `capability` runs at once under a
-/// connection cap of `connection_cap`.
-fn reactor_session_cap(config: &Config, capability: u64, connection_cap: usize) -> usize {
-    let zakura = &config.zakura;
-    match capability {
-        ZAKURA_CAP_HEADER_SYNC => zakura.header_sync.serving_sessions(connection_cap),
-        ZAKURA_CAP_BLOCK_SYNC_REGULATED => zakura.block_sync.block_sync_connections(connection_cap),
-        ZAKURA_CAP_BPV1 => zakura
-            .bpv1
-            .max_sessions
-            .map_or(connection_cap, |max| max.min(connection_cap)),
-        _ => connection_cap,
-    }
 }
 
 /// Verify that every native reactor passes `check_frame_cap` using its
@@ -1495,6 +1475,24 @@ mod tests {
         ledger.release(1);
         ledger.release(2);
         assert_eq!(ledger, SessionLedger::default());
+    }
+
+    /// Review 4982016539: an explicit reactor cap doesn't lower the sessions
+    /// cap, because admission charges every negotiated reactor whatever the
+    /// caps. The cap counts each admitted connection at the cost of every
+    /// reactor, so a large host funds every connection.
+    #[test]
+    fn the_sessions_cap_counts_every_admitted_connection_in_full() {
+        let mut config = zakura_cfg(&Network::Mainnet);
+        config.zakura.bpv1.max_sessions = Some(1);
+        let plan = MemoryPlan::size(256 * GIB, &config, &Network::Mainnet).expect("sizes");
+        let admitted = plan.connection_cap + crate::zakura::MAX_PREFERRED_GATEWAYS;
+        let connection_cost = plan.bases.connection_cost(u64::MAX, true).total();
+        // Test connection counts fit in u64.
+        let admitted_cost = admitted as u64 * connection_cost;
+        assert_eq!(plan.consumer_spec(Consumer::Sessions).cap, admitted_cost);
+        assert_eq!(plan.sessions_share, admitted_cost);
+        assert_eq!(plan.planned_full_connections, plan.connection_cap);
     }
 
     /// The reserve funds one full connection per held place, but never

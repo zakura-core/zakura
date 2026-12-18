@@ -1016,6 +1016,7 @@ impl Bpv1Handle {
         let mut body_identity = compute_body_identity(tx_count, body_after_coinbase);
         let compact = self.node.compact_proposals.load(Ordering::Acquire)
             && lengths.len() == after_coinbase.len()
+            && tx_count - 1 <= self.node.config.compact_max_transactions
             && self
                 .node
                 .profile

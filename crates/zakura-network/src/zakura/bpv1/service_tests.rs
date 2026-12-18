@@ -944,6 +944,53 @@ async fn data_writer_delays_but_never_drops_behind_a_slow_reader() {
     );
 }
 
+/// C03. A template above the transaction limit gets an ordinary proposal.
+#[tokio::test]
+async fn compact_proposal_respects_the_transaction_limit() {
+    use super::service::Bpv1Service;
+    use crate::zakura::{bpv1::HavePacing, ZakuraBpv1Config};
+    use zakura_node_services::bpv1_proposer::Bpv1ProposerHook;
+
+    let shutdown = CancellationToken::new();
+    let height = Height(1);
+    let txs = [build_v6_tx(height, 1), build_v6_tx(height, 2)];
+    let ids = txs.each_ref().map(|tx| tx.unmined_id());
+    let body = [
+        txs[0].zcash_serialize_to_vec().unwrap(),
+        txs[1].zcash_serialize_to_vec().unwrap(),
+    ]
+    .concat();
+    for (limit, version) in [(1, 1), (2, 2)] {
+        // A proposer prepares templates only while it has a session.
+        let (peer, _handle) = start(
+            Profile::W2,
+            regtest_nu7(),
+            node_id(2),
+            Bpv1Ports::default(),
+            &shutdown,
+        );
+        let (service, proposer) = Bpv1Service::start(
+            ZakuraBpv1Config {
+                compact_proposals: true,
+                compact_max_transactions: limit,
+                ..ZakuraBpv1Config::default()
+            },
+            HavePacing::default(),
+            Profile::W2,
+            regtest_nu7(),
+            node_id(1),
+            Bpv1Ports::default(),
+            shutdown.clone(),
+        );
+        connect(&service, node_id(1), &peer, node_id(2), &shutdown);
+        let payload = proposer
+            .prepare_template_with_lengths([1; 32], height, &ids, &[80, 80], &body)
+            .unwrap();
+        assert_eq!(payload[..3], [b'B', b'P', version]);
+    }
+    shutdown.cancel();
+}
+
 /// C03, C04, C16. A format switch only affects new templates. A receiver
 /// without a pool verifies the compact proposal from the ordinary seed.
 #[tokio::test]

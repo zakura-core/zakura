@@ -3670,7 +3670,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-quic"
-version = "3.0.0"
+version = "3.1.0"
 dependencies = [
  "blake2b_simd",
  "bytes",
@@ -3741,7 +3741,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-rpc"
-version = "23.0.0"
+version = "24.0.0"
 dependencies = [
  "anyhow",
  "async-trait",

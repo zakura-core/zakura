@@ -231,9 +231,10 @@ impl<F: SocketFactory> EndpointTask<F> {
         }
         drop(io);
         self.flush_counters();
-        // API-7 step 4: release the socket even if a connection task still
-        // holds the cell.
-        self.socket.close();
+        // API-7 step 4: release the socket. Connection tasks drop their
+        // handles on the generation change, so answer `shutdown` only once
+        // the last one has closed the socket and freed the port.
+        self.socket.close_and_wait().await;
         for reply in self.shutdown_replies.drain(..) {
             let _ = reply.send(());
         }
@@ -693,10 +694,17 @@ impl<F: SocketFactory> EndpointTask<F> {
         let counters = std::mem::take(&mut self.counters);
         // A gauge: the most datagrams one connection handed the socket in
         // one transmit pass since the last flush, so a later smaller peak
-        // shows. Counts fit in f64.
+        // shows. Counts fit in f64. Each socket sets its own series, so an
+        // idle socket can't overwrite a busy one's peak.
         #[allow(clippy::cast_precision_loss)]
         let max_burst = self.max_burst_datagrams.swap(0, Ordering::Relaxed) as f64;
-        metrics::gauge!("zakura.quic.socket.max_burst_datagrams").set(max_burst);
+        let family = if self.slot.local_addr.is_ipv4() {
+            "ipv4"
+        } else {
+            "ipv6"
+        };
+        metrics::gauge!("zakura.quic.socket.max_burst_datagrams", "family" => family)
+            .set(max_burst);
         metrics::counter!("zakura.quic.socket.recv_calls").increment(counters.calls);
         metrics::counter!("zakura.quic.socket.datagrams_received").increment(counters.datagrams);
         metrics::counter!("zakura.quic.endpoint.queue_drops").increment(counters.queue_drops);
@@ -811,6 +819,33 @@ mod tests {
         assert_eq!(task.slot.rebinds.load(Ordering::Relaxed), 1);
         let rebound_at = task.last_rebind.expect("the rebind succeeded");
         assert!(rebound_at >= started + Duration::from_millis(500));
+    }
+
+    /// API-7: `shutdown` answers only once the socket has closed, so its
+    /// caller can bind the port again even when a connection task still held
+    /// the socket as the endpoint stopped.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_answers_after_the_last_socket_holder_lets_go() {
+        let (task, cmds) = sim_task();
+        // A connection task's cached handle, which it lets go 200 ms later.
+        let held = task.socket.get().unwrap();
+        let let_go = Arc::new(AtomicBool::new(false));
+        tokio::spawn({
+            let let_go = Arc::clone(&let_go);
+            async move {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let_go.store(true, Ordering::SeqCst);
+                drop(held);
+            }
+        });
+        let (reply, answered) = oneshot::channel();
+        cmds.send(EndpointCmd::Shutdown { reply }).unwrap();
+        tokio::spawn(task.run());
+        answered.await.unwrap();
+        assert!(
+            let_go.load(Ordering::SeqCst),
+            "shutdown answered while a connection task still held the socket"
+        );
     }
 
     /// OBS-1: each flush reports the largest burst since the last one and

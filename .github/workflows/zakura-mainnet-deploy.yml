@@ -379,8 +379,7 @@ jobs:
             139.59.64.115 \
             168.144.173.250 \
             159.203.113.196 \
-            104.131.174.28 \
-            68.183.178.89; do
+            104.131.174.28; do
             ssh-keyscan -T 30 -H "$host" >> ~/.ssh/known_hosts
           done
           chmod 600 ~/.ssh/known_hosts
@@ -515,14 +514,6 @@ jobs:
           # failed" and the header chain ran ~6,000 blocks ahead of the verified
           # tip. Using the configured P2P stack cleared the stall. Do not flip
           # this host to config-managed without carrying that setting across.
-          p2p_stack  = "legacy"
-
-          [[nodes]]
-          name       = "asia-hedged"
-          ssh_string = "root@68.183.178.89"
-          monitor    = { profiler_url = "http://127.0.0.1:8107" }
-          commit     = "${REF}"
-          rpc_listen_addr = "127.0.0.1:8232"
           p2p_stack  = "legacy"
           EOF
 

@@ -395,6 +395,18 @@ pub(super) fn admit_meta(
     height: u32,
     peers: &[NodeId],
 ) -> BlockStep {
+    admit_meta_seeded(table, now, envelope, height, peers, 7)
+}
+
+/// [`admit_meta`] with the node's random block seed `rng_seed`.
+pub(super) fn admit_meta_seeded(
+    table: &mut BlockTable,
+    now: Instant,
+    envelope: Box<MetaEnvelope>,
+    height: u32,
+    peers: &[NodeId],
+    rng_seed: u64,
+) -> BlockStep {
     let block_id = envelope.block_id;
     let from_peer = envelope.proposer_node;
     let s1 = table.step(
@@ -421,7 +433,7 @@ pub(super) fn admit_meta(
             work_id: commit_work(&s2),
             ok: true,
             peers: peers.to_vec(),
-            rng_seed: 7,
+            rng_seed,
         },
     );
     assert_claim_precedes_admission(&s1, block_id);

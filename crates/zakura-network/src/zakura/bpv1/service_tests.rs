@@ -28,6 +28,7 @@ use zakura_rt::{
 
 use super::{
     blocks::{BlockPhase, HeaderAdmissionResult, VerifierVerdict, WorkId, RECONSTRUCTION_DEADLINE},
+    config::HavePacing,
     ports::{BlockVerifierPort, HeaderAdmissionPort, PortFuture},
     profile::Profile,
     service::{Bpv1Handle, Bpv1Ports},
@@ -96,6 +97,43 @@ fn default_session_cap_covers_every_admitted_connection() {
     let cfg = Config::default();
     let limits = ZakuraLocalLimits::from_config(&cfg);
     assert!(cfg.zakura.bpv1.max_sessions >= limits.total_connections());
+}
+
+#[test]
+fn nearby_backup_pull_rtt_is_off_by_default_and_at_most_50_ms() {
+    let mut bpv1 = Config::default().zakura.bpv1;
+    assert_eq!(bpv1.nearby_backup_pull_rtt_ms, 0);
+    let block = bpv1.block_config(Profile::W2, HavePacing::default());
+    assert_eq!(block.nearby_backup_pull_rtt, Duration::ZERO);
+    for (ms, ok) in [(0, true), (25, true), (50, true), (51, false)] {
+        bpv1.nearby_backup_pull_rtt_ms = ms;
+        assert_eq!(bpv1.validate().is_ok(), ok, "{ms}");
+    }
+}
+
+#[test]
+fn pipeline_pulls_is_off_by_default_and_reaches_the_block_config() {
+    let mut bpv1 = Config::default().zakura.bpv1;
+    assert!(!bpv1.pipeline_pulls);
+    let block = bpv1.block_config(Profile::W2, HavePacing::default());
+    assert!(!block.pipeline_pulls);
+    bpv1.pipeline_pulls = true;
+    assert!(bpv1.validate().is_ok());
+    let block = bpv1.block_config(Profile::W2, HavePacing::default());
+    assert!(block.pipeline_pulls);
+}
+
+#[test]
+fn max_degraded_holder_ppm_parses_and_stays_in_bounds() {
+    use super::config::ZakuraBpv1Config;
+    let default: ZakuraBpv1Config = toml::from_str("").unwrap();
+    assert_eq!(default.max_degraded_holder_ppm, 200_000);
+    for ppm in [0, 250_000, 1_000_000, 1_000_001] {
+        let cfg: ZakuraBpv1Config =
+            toml::from_str(&format!("max_degraded_holder_ppm = {ppm}")).unwrap();
+        assert_eq!(cfg.max_degraded_holder_ppm, ppm);
+        assert_eq!(cfg.validate().is_ok(), ppm <= 1_000_000);
+    }
 }
 
 #[test]

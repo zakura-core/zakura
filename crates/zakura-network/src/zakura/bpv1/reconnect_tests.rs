@@ -507,6 +507,7 @@ fn a_replaced_sessions_stale_release_keeps_the_replacements_charge() {
             index: part.index(),
             from_peer: p,
             session_gen: 1,
+            peer_states: Vec::new(),
         },
     );
     // Session 2's proof passes.

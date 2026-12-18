@@ -856,30 +856,20 @@ fn load_transition_engine(
     store: &HeaderChainStore,
 ) -> Result<HeaderChainEngine, HeaderChainStoreError> {
     let metadata = store.metadata()?;
-    let finalized_hash = metadata.frontiers.finalized.hash;
     let graph = MemHeaderStore::reconstruct(zakura_header_chain::HeaderGraphReconstruction::new(
         metadata.frontiers.finalized,
         store.load_header_nodes()?,
         store.load_consensus_invalid_body_tombstones()?,
     ))
     .map_err(|_| HeaderChainStoreError::Incoherent("audited node graph is invalid"))?;
-    let finalized_context = authenticated_context_headers_with_hashes(store, finalized_hash, None)?;
-    let engine = HeaderChainEngine::from_untrusted_durable_state(
+    HeaderChainEngine::from_untrusted_durable_state(
         graph,
         metadata,
         store.selected_projection()?,
         store.verified_projection()?,
         store.load_aux_deliveries()?,
     )
-    .map_err(|_| HeaderChainStoreError::Incoherent("audited engine state is invalid"))?;
-    engine
-        .with_finalized_context(
-            finalized_context
-                .into_iter()
-                .rev()
-                .map(|(context, header)| (Frontier::new(context.height, header.hash()), header)),
-        )
-        .map_err(|_| HeaderChainStoreError::Incoherent("audited finalized context is invalid"))
+    .map_err(|_| HeaderChainStoreError::Incoherent("audited engine state is invalid"))
 }
 
 /// Return true when a recovered deferral is due, comparing every entry against one instant.
@@ -1687,16 +1677,29 @@ impl HeaderChainReader {
     pub(crate) fn retained_header_frontier(
         &self,
         hash: block::Hash,
-    ) -> Result<Option<Frontier>, HeaderChainStoreError> {
+    ) -> Result<Option<(Frontier, zakura_header_chain::HeaderRules)>, HeaderChainStoreError> {
+        let Some(frontier) = self.graph_frontier(hash)? else {
+            return Ok(None);
+        };
+        let rules = zakura_header_chain::HeaderRules::from_engine_config(&self.config)
+            .map_err(|_| HeaderChainStoreError::Incoherent("invalid header preparation rules"))?;
+        Ok(Some((frontier, rules)))
+    }
+
+    fn graph_frontier(&self, hash: block::Hash) -> Result<Option<Frontier>, HeaderChainStoreError> {
         let _writer = self
             .store
             .writer
             .lock()
             .map_err(|_| HeaderChainStoreError::WriterPoisoned)?;
-        Ok(self
-            .store
-            .header_node_hashed_without_reasons(hash)?
-            .map(|(node, _)| Frontier::new(node.height, node.hash)))
+        let engine = self
+            .transition_engine
+            .lock()
+            .map_err(|_| HeaderChainStoreError::WriterPoisoned)?;
+        Ok(engine
+            .graph()
+            .header_node(hash)
+            .map(|node| Frontier::new(node.height, node.hash)))
     }
 
     pub(crate) fn selected_tip(&self) -> Result<Frontier, HeaderChainStoreError> {

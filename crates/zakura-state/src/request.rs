@@ -2151,7 +2151,7 @@ pub enum ReadRequest {
         parent_hash: block::Hash,
     },
 
-    /// Get the frontier of a retained header without reading its predecessors.
+    /// Get the retained frontier and preparation rules without reading predecessors.
     RetainedHeaderFrontier {
         /// Hash on the selected chain or a retained fork.
         hash: block::Hash,

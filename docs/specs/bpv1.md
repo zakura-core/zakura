@@ -1533,7 +1533,10 @@ The plan runs three deals:
 3. deal-3 lists direct copies. A neighbour may get a direct copy of any part
    it lacks while it holds fewer than `k` of the stripe's parts. A neighbour's
    copies go latest `push_arrival` first; a part nobody pushes counts as latest.
-   The neighbours go closest first, by their seed arrival.
+   The neighbours go closest first, by their seed arrival. A proposer MAY
+   skip deal-3, except for a block whose body fits one part: every neighbour
+   that holds no part of it gets the source part as a direct copy, so the
+   block reaches every neighbour in one hop. That part is at most `S_MIN`.
 
 A proposer MAY run deal-1 source first, an experimental policy that the
 `proposer_source_first_push` setting enables. Its flags stay within the bounds

@@ -1173,6 +1173,12 @@ impl Bpv1Handle {
         self.node.lock_table().block_phase(block_id)
     }
 
+    /// The [`Coding`] `BlockTable` admitted for `block_id`, if known.
+    #[cfg(any(test, zakura_sim))]
+    pub fn block_coding(&self, block_id: &block::Hash) -> Option<Coding> {
+        self.node.lock_table().block_coding(block_id)
+    }
+
     /// Current number of path entries tracked in `PeerPaths` (`bpv1-65`).
     #[cfg(any(test, zakura_sim))]
     pub fn path_entries(&self) -> usize {

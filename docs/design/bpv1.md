@@ -111,7 +111,10 @@ block.
    announces the part, finishes the stripe, or can already decode it.
    An empty writer can still have frames queued in QUIC. Direct copies need an
    endpoint-wide spare upload estimate before they can use the shared uplink
-   safely by default.
+   safely by default. A block whose body fits one part is the exception: its
+   part is at most 4 KiB, about what each neighbour's `HeaderMeta` costs, so
+   the proposer always copies it to every neighbour that holds no part, and
+   the block reaches every neighbour in one hop.
 
 The experimental `network.zakura.bpv1.proposer_source_first_push` setting
 defaults to `false`. When enabled, the pushed seeds are the source parts only,

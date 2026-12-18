@@ -2244,6 +2244,12 @@ impl BlockTable {
         self.blocks.get(block_id).map(|b| b.phase)
     }
 
+    /// The admitted [`Coding`] of `block_id`, if admitted or retired.
+    #[cfg(any(test, zakura_sim))]
+    pub fn block_coding(&self, block_id: &block::Hash) -> Option<Coding> {
+        self.blocks.get(block_id).map(|b| b.meta.coding)
+    }
+
     /// Returns the held [`VerifiedPart`] for `(block_id, index)`, if present.
     pub fn get_part(&self, block_id: &block::Hash, index: u32) -> Option<&VerifiedPart> {
         let block = self.blocks.get(block_id)?;
@@ -3728,9 +3734,13 @@ impl BlockTable {
             let pending = st.incoming.get(&slot);
             let pending_elsewhere = pending
                 .is_some_and(|pending| pending.sender.0 != peer || pending.sender.1 == session_gen);
+            // A copy already in its proof crossed the link. The flag can
+            // reach the table after it, because a flag that doesn't relay
+            // waits on the driver's normal lane and the copy charges at once.
             if st.assemblable
                 || st.decoding()
                 || st.has(slot, coding.k)
+                || st.verifying(slot)
                 || st.claims.contains_key(&slot)
                 || pending_elsewhere
             {

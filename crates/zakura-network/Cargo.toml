@@ -174,5 +174,9 @@ name = "bpv1_codec"
 harness = false
 
 [[bench]]
+name = "bpv1_assembly"
+harness = false
+
+[[bench]]
 name = "discovery_record"
 harness = false

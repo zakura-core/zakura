@@ -90,3 +90,60 @@ proptest! {
         );
     }
 }
+
+/// One path poll's estimate of a peer: optional RTT and rates.
+type PolledEstimate = (Option<u64>, Option<u64>, Option<u64>);
+
+fn polled_estimate() -> impl Strategy<Value = PolledEstimate> {
+    (
+        proptest::option::of(0..=500u64),
+        proptest::option::of(0..=1_000_000_000u64),
+        proptest::option::of(0..=1_000_000_000u64),
+    )
+}
+
+proptest! {
+    /// Plan 15 Fix 4.1: observing a path poll's estimates in one batch
+    /// leaves the same entries and medians as observing them one peer at a
+    /// time, including peers known only by delivery samples.
+    #[test]
+    fn batched_observation_matches_per_peer_observation(
+        polled in proptest::collection::vec(polled_estimate(), 0..=79),
+        sampled in proptest::collection::vec((0..100u8, 2_048..=65_536u64), 0..=8),
+    ) {
+        let now = Instant::now();
+        let mut base = PeerPaths::new();
+        for &(peer, bytes) in &sampled {
+            base.record_sample(node_id(peer), RateSample {
+                bytes,
+                sent_at: now,
+                first_at: now,
+                last_at: now + Duration::from_millis(2),
+            });
+        }
+        let estimates: Vec<_> = polled
+            .iter()
+            .zip(0u8..)
+            .map(|(&(rtt, rate_in, rate_out), peer)| {
+                (node_id(peer), PathEstimate {
+                    min_rtt: rtt.map(Duration::from_millis),
+                    rate_in,
+                    rate_out,
+                })
+            })
+            .collect();
+
+        let mut one_by_one = base.clone();
+        for &(peer, estimate) in &estimates {
+            one_by_one.observe(peer, estimate);
+        }
+        let mut batched = base;
+        batched.observe_batch(estimates.iter().copied());
+
+        prop_assert_eq!(batched.medians, one_by_one.medians);
+        prop_assert_eq!(batched.len(), one_by_one.len());
+        for peer in (0..100u8).map(node_id) {
+            prop_assert_eq!(batched.get(&peer), one_by_one.get(&peer));
+        }
+    }
+}

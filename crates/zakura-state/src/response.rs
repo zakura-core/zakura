@@ -588,6 +588,14 @@ pub enum ReadResponse {
     /// State returns `None` before attachment or after it stops retaining the requested parent.
     HeaderValidationLease(Option<zakura_header_chain::ValidationLease>),
 
+    /// State returns the retained frontier and authenticated preparation rules for a known header.
+    RetainedHeaderFrontier(
+        Option<(
+            zakura_header_chain::Frontier,
+            zakura_header_chain::HeaderRules,
+        )>,
+    ),
+
     /// Response to [`ReadRequest::VctRepairContext`].
     /// State returns `None` when the owner is stale.
     VctRepairContext(Option<zakura_header_chain::VctRepairContext>),
@@ -864,6 +872,7 @@ impl TryFrom<ReadResponse> for Response {
             | ReadResponse::HeaderChainSnapshot(_)
             | ReadResponse::HeaderLocator(_)
             | ReadResponse::HeaderValidationLease(_)
+            | ReadResponse::RetainedHeaderFrontier(_)
             | ReadResponse::VctRepairContext(_)
             | ReadResponse::RetainedHeaderPathLease(_)
             | ReadResponse::RetainedHeaderPathPage(_)

@@ -43,9 +43,9 @@ mod invariants;
 pub use fuzz::{replay_bpv1_block_bytes, BlockReplaySummary};
 
 /// The stall interval before the first repair round: `SLOW_X` × one part's
-/// estimated arrival through the median path, at least 1 ms (decision-22).
-/// Round `r` waits this × `2^r` after the previous one; rounds repeat until
-/// the deadline (decision-17).
+/// estimated arrival through the median path, at least [`STALL_BASE_FLOOR`]
+/// (decision-22). Round `r` waits this × `2^r` after the previous one;
+/// rounds repeat until the deadline (decision-17).
 pub fn stall_base(paths: &PeerPaths, coding: &Coding) -> Duration {
     arrival_duration(
         paths.median_rtt(),
@@ -54,7 +54,19 @@ pub fn stall_base(paths: &PeerPaths, coding: &Coding) -> Duration {
     )
     .max(Duration::from_millis(1))
     .saturating_mul(SLOW_X)
+    .max(STALL_BASE_FLOOR)
 }
+
+/// The shortest stall interval before the first repair round. Part proofs
+/// wait for the blocking pool and holder pushes arrive in bursts, so on a
+/// near link a shorter first round releases the body claim and pulls parts
+/// that are still in flight or in proof.
+pub const STALL_BASE_FLOOR: Duration = Duration::from_millis(250);
+
+/// The extra grace a holder's push gets past twice the holder's RTT before it
+/// turns late. A holder writes each pushed part to every node in its push
+/// group, so its last copy leaves well after its first.
+pub const HOLDER_PUSH_LATE_GRACE: Duration = Duration::from_millis(150);
 
 /// Monotonic reconstruction deadline from admission (`W2` baseline, `bpv1-57`).
 /// It is the only recovery bound (decision-17).
@@ -159,6 +171,18 @@ impl BlockConfig {
             have_pacing: HavePacing::default(),
         }
     }
+}
+
+/// What a part's proof check needs from its admitted block, as
+/// [`BlockTable::charge_part`] returns it.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct PartProofKey {
+    /// The block's admitted coding.
+    pub coding: Coding,
+    /// The block's admitted `part_root`.
+    pub part_root: [u8; 32],
+    /// `encoding_id(coding)`, which the table computes once per block.
+    pub enc_id: [u8; 32],
 }
 
 /// Why [`BlockTable::charge_part`] refused a part before proof. The IO shell
@@ -465,12 +489,12 @@ pub enum BlockInput {
         /// no longer deliver, so its flag expects no part (bpv1-89).
         live: bool,
     },
-    /// Path estimate update from `PathSource` (`decision-12`, `bpv1-40`, `bpv1-65`).
-    PathObserved {
-        /// Live peer connection.
-        peer: NodeId,
-        /// Measured path estimate.
-        estimate: PathEstimate,
+    /// Path estimate updates from `PathSource` (`decision-12`, `bpv1-40`,
+    /// `bpv1-65`): one per live peer connection of a path poll. The table
+    /// recomputes its medians once per batch.
+    PathsObservedBatch {
+        /// Live peer connections and their measured path estimates.
+        estimates: Vec<(NodeId, PathEstimate)>,
     },
     /// A delivery-rate sample from `peer`'s answer to one `Want` (decision-21).
     RateSample {
@@ -585,13 +609,6 @@ pub enum BlockInput {
         /// Generation of the session that accepted the part.
         session_gen: u64,
     },
-    /// This node uploaded `bytes` of `block_id` part payloads to a peer (`upload.bytes_over_body`).
-    PartUploaded {
-        /// Block hash.
-        block_id: block::Hash,
-        /// Uploaded part bytes.
-        bytes: u64,
-    },
     /// Completion of a stripe decode or re-encode check (`bpv1-41`, `bpv1-63`).
     StripeJobDone {
         /// Work identity from `StartStripeJob`.
@@ -636,6 +653,35 @@ pub enum BlockInput {
         /// Snapshot of live peers' pull capacities for repair pulls.
         peer_states: Vec<PullPeerState>,
     },
+}
+
+impl BlockInput {
+    /// The live sessions' pull capacities that a session's input plans
+    /// with, or `None` for an input that plans nothing or that the driver
+    /// builds itself (`SessionEnded`, `Tick`). The driver replaces them with
+    /// the capacities it reads when it takes the input.
+    pub(crate) fn peer_states_mut(&mut self) -> Option<(NodeId, &mut Vec<PullPeerState>)> {
+        match self {
+            Self::PeerBlockDone {
+                peer, peer_states, ..
+            }
+            | Self::PeerAnnounced {
+                peer, peer_states, ..
+            }
+            | Self::PlanPulls {
+                peer, peer_states, ..
+            }
+            | Self::ReleaseClaims {
+                peer, peer_states, ..
+            }
+            | Self::InsertPart {
+                from_peer: peer,
+                peer_states,
+                ..
+            } => Some((*peer, peer_states)),
+            _ => None,
+        }
+    }
 }
 
 /// Effect emitted by [`BlockTable::step`] for IO to execute.
@@ -910,12 +956,12 @@ pub enum BlockEvent {
         /// How the block ended.
         outcome: BlockOutcome,
     },
-    /// Upload total of a retired block this node did not propose (`upload.bytes_over_body`).
+    /// A block this node did not propose retired: the IO shell records the
+    /// part bytes it uploaded to peers over `body_bytes`
+    /// (`upload.bytes_over_body`).
     Uploaded {
         /// Block hash.
         block_id: block::Hash,
-        /// Part bytes uploaded to peers.
-        uploaded_bytes: u64,
         /// The block's `body_bytes`.
         body_bytes: u64,
     },
@@ -1214,6 +1260,20 @@ fn shed_alternates<E>(
     freed
 }
 
+/// A per-peer pseudorandom rank from `seed`. The holder push rotation seeds
+/// it with this node's id, so a peer's first stripe differs from holder to
+/// holder but stays the same from block to block.
+pub(super) fn peer_tiebreak(seed: u64, peer: &NodeId) -> u64 {
+    let bytes = peer.as_bytes();
+    let mut word = [0u8; 8];
+    word.copy_from_slice(&bytes[..8]);
+    // SplitMix64's finalizer.
+    let mut z = seed ^ u64::from_le_bytes(word);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
 /// Picks a block's `Have` initial group the way main's block gossip picks
 /// its advertisement group (`peer/block_gossip.rs` `select_peers`,
 /// decision-26). Peers rank by the send-direction arrival of one part,
@@ -1441,8 +1501,6 @@ struct ActiveBlock {
     first_part_at: Option<Instant>,
     /// True once the first peer part was stored.
     first_part_stored: bool,
-    /// Part bytes this node uploaded to peers.
-    uploaded_bytes: u64,
     /// Peers that hear of each verified part at once (decision-26).
     have_group: Vec<NodeId>,
     /// When every other peer may hear of parts (decision-26).
@@ -1484,7 +1542,6 @@ impl ActiveBlock {
             meta_arrived_at,
             first_part_at: None,
             first_part_stored: false,
-            uploaded_bytes: 0,
             have_group: Vec::new(),
             have_deadline: None,
             duplicates: 0,
@@ -1797,8 +1854,8 @@ impl BlockTable {
 
     /// Charges `bytes` of a peer part frame, plus the zeros that pad its
     /// payload to `S`, against the part buffer budget before
-    /// proof and returns the block's admitted
-    /// `(coding, part_root)` to verify the part against.
+    /// proof and returns the block's [`PartProofKey`] to verify the part
+    /// against.
     ///
     /// The IO shell calls this when it accepts a part prefix, because it needs
     /// the answer before it starts proof work. A later `InsertPart` stores the
@@ -1814,7 +1871,7 @@ impl BlockTable {
         from_peer: NodeId,
         session_gen: u64,
         bytes: u64,
-    ) -> Result<(Coding, [u8; 32]), PartRefusal> {
+    ) -> Result<PartProofKey, PartRefusal> {
         let charged = self.part_buffer_bytes();
         let budget = self.config.part_buffer_bytes;
         let block = self
@@ -1836,7 +1893,11 @@ impl BlockTable {
         }
         block.part_charges.insert(charge, bytes);
         block.first_part_at.get_or_insert(now);
-        Ok((block.meta.coding, block.meta.part_root))
+        Ok(PartProofKey {
+            coding: block.meta.coding,
+            part_root: block.meta.part_root,
+            enc_id: block.enc_id,
+        })
     }
 
     /// Peer part bytes charged against the part buffer budget, in flight or stored.
@@ -1942,7 +2003,7 @@ impl BlockTable {
                     self.expect_incoming(now, (peer, session_gen), block_id, &indices);
                 }
             }
-            BlockInput::PathObserved { peer, estimate } => self.paths.observe(peer, estimate),
+            BlockInput::PathsObservedBatch { estimates } => self.paths.observe_batch(estimates),
             BlockInput::RateSample { peer, sample } => {
                 self.paths.record_sample(peer, sample);
             }
@@ -2031,15 +2092,6 @@ impl BlockTable {
             } => {
                 if let Some(block) = self.blocks.get_mut(&block_id) {
                     block.part_charges.remove(&(index, from_peer, session_gen));
-                }
-            }
-            BlockInput::PartUploaded { block_id, bytes } => {
-                if let Some(block) = self
-                    .blocks
-                    .get_mut(&block_id)
-                    .filter(|b| b.phase != BlockPhase::Retired)
-                {
-                    block.uploaded_bytes = block.uploaded_bytes.saturating_add(bytes);
                 }
             }
             BlockInput::StripeJobDone {
@@ -3095,11 +3147,8 @@ impl BlockTable {
         if !block.done_peers.insert(peer) || block.repair_round == 0 {
             return;
         }
-        let stripes = block.meta.coding.stripes;
-        let mut room = self.pull_room(peer_states);
-        for stripe in 0..stripes {
-            self.plan_stripe(now, block_id, stripe, &mut room, step);
-        }
+        let stripes: Vec<u32> = (0..block.meta.coding.stripes).collect();
+        self.plan_stripes(now, block_id, &stripes, peer_states, step);
     }
 
     /// Handles `peer`'s push flags. `expect_incoming` records a live
@@ -3120,11 +3169,16 @@ impl BlockTable {
         relay: bool,
         step: &mut BlockStep,
     ) {
-        let Some(block) = self
-            .blocks
-            .get_mut(&block_id)
-            .filter(|b| b.phase == BlockPhase::Collecting)
-        else {
+        // A relay flag can reach the table after the block's other parts
+        // made it assemblable through another session. The
+        // block still holds its parts, and this holder still owes its relay
+        // seeds, so the flag counts in every phase that keeps parts.
+        let Some(block) = self.blocks.get_mut(&block_id).filter(|b| {
+            matches!(
+                b.phase,
+                BlockPhase::Collecting | BlockPhase::Verifying | BlockPhase::Done
+            )
+        }) else {
             return;
         };
         let mut held: Vec<u32> = Vec::new();
@@ -3151,7 +3205,8 @@ impl BlockTable {
     /// Marks each of `indices` that the block lacks and that no claim or
     /// other peer's push covers as pending from session `session_gen` of
     /// `peer`. They turn late at `SLOW_X` × the estimated arrival of this
-    /// batch. A later batch from the same session keeps its own late time,
+    /// batch, or for a holder's push at least twice its RTT plus
+    /// [`HOLDER_PUSH_LATE_GRACE`]. A later batch from the same session keeps its own late time,
     /// so it never delays this one (bpv1-64). A slot pending from another
     /// session of `peer` moves to this live session, so the other session's
     /// end can't drop the live push (bpv1-89). It keeps the earlier of its
@@ -3209,7 +3264,12 @@ impl BlockTable {
             .at
             .saturating_duration_since(now)
             .max(Duration::from_millis(1));
-        let late_at = now + estimate.saturating_mul(SLOW_X);
+        let mut late = estimate.saturating_mul(SLOW_X);
+        if peer != block.meta.proposer_node {
+            // A holder sends a copy to each node in its push group.
+            late = late.max(arrival.rtt.saturating_mul(2) + HOLDER_PUSH_LATE_GRACE);
+        }
+        let late_at = now + late;
         for (stripe, slot) in batch {
             let incoming = &mut block.stripes[stripe as usize].incoming;
             // Only another session of `peer` can hold a slot in the batch.
@@ -3305,9 +3365,32 @@ impl BlockTable {
             }
         }
         touched_stripes.sort_unstable();
+        self.plan_stripes(now, block_id, &touched_stripes, peer_states, step);
+    }
+
+    /// Plans `stripes` of `block_id` against one room. The room is built
+    /// only when one of them can grant a pull, so a burst of `Have`s for
+    /// stripes whose parts are all held or on the way costs no room or
+    /// plan.
+    fn plan_stripes(
+        &mut self,
+        now: Instant,
+        block_id: block::Hash,
+        stripes: &[u32],
+        peer_states: &[PullPeerState],
+        step: &mut BlockStep,
+    ) {
+        let plannable: Vec<u32> = stripes
+            .iter()
+            .copied()
+            .filter(|&stripe| self.stripe_can_grant(block_id, stripe))
+            .collect();
+        if plannable.is_empty() {
+            return;
+        }
         let mut room = self.pull_room(peer_states);
-        for s in touched_stripes {
-            self.plan_stripe(now, block_id, s, &mut room, step);
+        for stripe in plannable {
+            self.plan_stripe(now, block_id, stripe, &mut room, step);
         }
     }
 
@@ -3374,11 +3457,16 @@ impl BlockTable {
         step: &mut BlockStep,
     ) {
         let waiting = self.waiting_for_room(Some(peer));
+        let own: Vec<(block::Hash, u32)> = own
+            .iter()
+            .copied()
+            .filter(|&(block_id, stripe)| self.stripe_can_grant(block_id, stripe))
+            .collect();
         if own.is_empty() && waiting.is_empty() {
             return;
         }
         let mut room = self.pull_room(peer_states);
-        for &(block_id, stripe) in own {
+        for &(block_id, stripe) in &own {
             self.plan_stripe(now, block_id, stripe, &mut room, step);
         }
         if !room.get(&peer).is_some_and(|&(_, window, _)| window > 0) {
@@ -3468,6 +3556,31 @@ impl BlockTable {
                 (window > 0).then_some((ps.peer, (ahead, window, ps.session_gen)))
             })
             .collect()
+    }
+
+    /// Whether a plan of `stripe` of `block_id` could grant a pull: the
+    /// stripe still collects and lacks `k` held or pending parts. A stripe
+    /// that can't is settled here as [`Self::plan_stripe`] would leave it:
+    /// waiting for no peer's room.
+    fn stripe_can_grant(&mut self, block_id: block::Hash, stripe: u32) -> bool {
+        let Some(block) = self
+            .blocks
+            .get_mut(&block_id)
+            .filter(|block| block.phase == BlockPhase::Collecting)
+        else {
+            return false;
+        };
+        let k = block.meta.coding.k;
+        // Widening u32 to usize is lossless on supported targets.
+        let Some(st) = block.stripes.get_mut(stripe as usize) else {
+            return false;
+        };
+        if !st.assemblable && !st.decoding() && st.held_count.saturating_add(st.pending_count()) < k
+        {
+            return true;
+        }
+        st.waits_for_room.clear();
+        false
     }
 
     /// Arrival-ordered pull planner (`decision-12`).
@@ -4254,7 +4367,6 @@ impl BlockTable {
         if !block.as_proposer {
             step.events.push(BlockEvent::Uploaded {
                 block_id,
-                uploaded_bytes: block.uploaded_bytes,
                 body_bytes: block.meta.coding.body_bytes,
             });
             step.events.push(BlockEvent::PartDuplicates {

@@ -147,13 +147,14 @@ fn pipeline_plans_before_the_pulled_parts_proof_finishes() {
     assert!(plan(&disabled, owed + 1).is_none());
 }
 
+/// An old config that sets the previous values still parses.
 #[test]
-fn holder_policy_defaults_to_spread_with_two_decode_workers() {
+fn holder_policy_defaults_to_spread_with_four_decode_workers() {
     use super::config::{HolderPolicy, ZakuraBpv1Config, DEFAULT_DECODE_CONCURRENCY};
     let bpv1 = Config::default().zakura.bpv1;
     assert_eq!(bpv1.holder_policy, HolderPolicy::Spread);
-    assert_eq!(bpv1.decode_concurrency, 2);
-    assert_eq!(DEFAULT_DECODE_CONCURRENCY, 2);
+    assert_eq!(bpv1.decode_concurrency, 4);
+    assert_eq!(DEFAULT_DECODE_CONCURRENCY, 4);
     let old: ZakuraBpv1Config = toml::from_str(
         "holder_policy = \"legacy\"\n\
          nearby_backup_pull_rtt_ms = 0\n\

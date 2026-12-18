@@ -99,9 +99,8 @@ fn bench_stripe_check(c: &mut Criterion, group: &str, profile: &Profile, len: us
     let mut group = c.benchmark_group(group);
     group.sample_size(20);
     // Widening u32 to u64 is lossless.
-    group.throughput(Throughput::Bytes(
-        u64::from(coding.k) * u64::from(coding.part_bytes),
-    ));
+    let stripe_bytes = u64::from(coding.k) * u64::from(coding.part_bytes);
+    group.throughput(Throughput::Bytes(stripe_bytes));
 
     let held: Vec<_> = (0..coding.stripes)
         .map(|stripe| held_parts(&encoded, stripe))
@@ -110,6 +109,7 @@ fn bench_stripe_check(c: &mut Criterion, group: &str, profile: &Profile, len: us
         b.iter(|| decode_and_check_stripe(&coding, &enc_id, 0, &held[0]).expect("stripe check"));
     });
     if coding.stripes == 2 {
+        group.throughput(Throughput::Bytes(2 * stripe_bytes));
         group.bench_function("two_stripes_two_threads", |b| {
             b.iter(|| {
                 std::thread::scope(|scope| {

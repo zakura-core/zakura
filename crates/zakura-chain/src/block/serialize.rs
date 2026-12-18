@@ -218,22 +218,20 @@ impl Block {
                 "block is larger than MAX_BLOCK_BYTES",
             ))?;
         check_max_block_bytes(len, "block is larger than MAX_BLOCK_BYTES")?;
-        let mut input = BlockSlices {
+        let input = BlockSlices {
             remaining: slices,
             current: &[],
         };
         // The parser reads `BlockSlices` directly, with no dynamic dispatch
         // per field.
-        let mut reader = ZcashReader::from_stream(&mut input);
-        reader.with_byte_limit(len, |reader| {
-            let block = Self::zcash_deserialize_from(reader)?;
-            Ok((
-                block,
-                reader
-                    .remaining_bytes()
-                    .expect("the reader has a byte limit"),
-            ))
-        })
+        let mut reader = ZcashReader::from_bounded_stream(input, len);
+        let block = Self::zcash_deserialize_from(&mut reader)?;
+        Ok((
+            block,
+            reader
+                .remaining_bytes()
+                .expect("the reader has a byte limit"),
+        ))
     }
 }
 

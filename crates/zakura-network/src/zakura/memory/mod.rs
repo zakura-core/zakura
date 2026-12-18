@@ -18,6 +18,7 @@
 //! [`MemoryPoolMachine`] decides; [`MemoryPool`] locks, waits and applies the
 //! machine's wakeups.
 
+mod config;
 #[cfg(test)]
 mod credit;
 pub mod draft;
@@ -28,6 +29,7 @@ mod tests;
 
 use std::time::Duration;
 
+pub use config::{ByteSize, ByteSizeParseError, MemoryBudget, MemoryConfig, ResolvedMemoryBudget};
 pub use draft::{derive_p2p_budget, BudgetDerivation};
 pub use pool::{
     ConsumerSnapshot, LeaseDenied, MemoryPool, MemoryPoolMachine, OverrunReport, PoolLease,

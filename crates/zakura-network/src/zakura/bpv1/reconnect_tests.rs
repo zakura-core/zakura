@@ -413,8 +413,14 @@ fn a_grant_planned_for_a_replaced_session_returns_to_the_table() {
     assert_eq!(node.grants_to(q), 0, "session 2 holds part 0");
 
     // Session 2's `Want` ends without the part.
-    node.to_session
-        .push_back((p, PeerInput::RecvWantEnd(RecvWantEnd { want_id, sent: 0 })));
+    node.to_session.push_back((
+        p,
+        PeerInput::RecvWantEnd(RecvWantEnd {
+            want_id,
+            sent: 0,
+            reason: super::WantEndReason::Served,
+        }),
+    ));
     node.pump();
     assert_eq!(node.grants_to(q), 1, "part 0 moves to q");
     assert_eq!(node.wrote(q), (0, 1));

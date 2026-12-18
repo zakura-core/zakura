@@ -29,10 +29,11 @@ use zakura_rt::{
 };
 
 use super::{
-    assemble::assemble_block,
+    assemble::assemble_for_verifier,
     blocks::{
-        BlockEvent, BlockInput, BlockOutcome, BlockOutput, BlockStep, BlockTable, FallbackReason,
-        MetaEnvelope, PartSource, PullPeerState, StripeJob, VerifierVerdict,
+        peer_tiebreak, BlockEvent, BlockInput, BlockOutcome, BlockOutput, BlockStep, BlockTable,
+        FallbackReason, MetaEnvelope, PartProofKey, PartSource, PullPeerState, StripeJob,
+        VerifierVerdict,
     },
     close::{Bpv1CloseCause, Bpv1CloseRow},
     codec::{decode_and_check_stripe, encode_body},
@@ -48,7 +49,7 @@ use super::{
         ServeDone, ServePartQueued, PULL_WINDOW,
     },
     ports::{BlockFallbackPort, BlockVerifierPort, BodyStorePort, HeaderAdmissionPort},
-    profile::{Coding, Profile, W2_PROFILE_ID},
+    profile::{Profile, W2_PROFILE_ID},
     proposer::{
         compute_body_identity, Bpv1PublishSkip, PreparedCommitment, ProposerConfig, ProposerEvent,
         ProposerInput, ProposerOutput, ProposerState, SeedDeal, TemplateId, TemplatePaths,
@@ -58,6 +59,7 @@ use super::{
         charge_part, held_parts, pull_state, refused_grant, replay_admitted, route_block_output,
         route_peer_output, BlockRoute, Broadcast, PeerRoute,
     },
+    stripe_gate::StripeJobGate,
     tree::{verify_part_proof, VerifiedPart},
     unknown_parent::{
         check_binding_and_height, check_proof_of_work, check_target_bound, target_bound_applies,
@@ -65,7 +67,7 @@ use super::{
     },
     wire::{
         message_type, read_part_prefix, Bpv1FifoQueue, Bpv1Message, DataQueueItem, HaveFlags,
-        WantEndReason, BPV1_CONTROL_KIND, BPV1_DATA_KIND, BPV1_STREAMS,
+        PushPrefix, WantEndReason, BPV1_CONTROL_KIND, BPV1_DATA_KIND, BPV1_STREAMS,
     },
 };
 use crate::zakura::{
@@ -73,6 +75,22 @@ use crate::zakura::{
     CustomService, Frame, FramedRecv, FramedSend, Peer, Service, ServicePeerDirection,
     SessionOpening, SessionPolicy, Stream, ZakuraConnId, ZakuraPeerId, ZakuraServiceId,
 };
+
+/// This node's seed for its holder push stripe rotation: its id's first
+/// eight bytes.
+fn local_rotation_seed(local: &NodeId) -> u64 {
+    let mut word = [0u8; 8];
+    word.copy_from_slice(&local.as_bytes()[..8]);
+    u64::from_le_bytes(word)
+}
+
+/// The first stripe of `peer`'s holder push rotation at node `local`, for
+/// [`Bpv1FifoQueue::push_holder_interleaved`].
+pub(super) fn holder_push_offset(local: &NodeId, peer: &NodeId, stripes: u32) -> u32 {
+    let offset = peer_tiebreak(local_rotation_seed(local), peer);
+    // The remainder of a `u32` stripe count fits u32.
+    (offset % u64::from(stripes.max(1))) as u32
+}
 
 /// Converts a `zakura-quic` [`ConnLoad`] snapshot into a routing [`PathEstimate`].
 fn conn_load_to_path_estimate(load: &ConnLoad) -> PathEstimate {
@@ -134,6 +152,64 @@ enum DriverMsg {
         session_gen: u64,
     },
     WakeTick,
+    /// Runs a test's check in the driver at the message's place in its
+    /// queue.
+    #[cfg(test)]
+    Probe(Box<dyn FnOnce(&Arc<SharedNode>) + Send>),
+}
+
+/// The driver queue that carries an input.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum DriverLane {
+    /// Taken before any queued `Normal` input.
+    Urgent,
+    /// Taken in arrival order after every queued `Urgent` input.
+    Normal,
+}
+
+impl DriverLane {
+    /// The lane of `input` (Plan 15 Fix 4.3). Inputs that finish verified
+    /// work go first: a stripe job's result gates the block's assembly, and
+    /// a verified part's insert can complete a stripe or start this node's
+    /// holder push. Relay flags share this lane so an insert cannot
+    /// advertise a seed before the driver knows it must relay it.
+    fn of(input: &BlockInput) -> Self {
+        match input {
+            BlockInput::InsertPart { .. }
+            | BlockInput::StripeJobDone { .. }
+            | BlockInput::PushFlagged { relay: true, .. } => Self::Urgent,
+            _ => Self::Normal,
+        }
+    }
+
+    /// The lane's metric label.
+    fn label(self) -> &'static str {
+        match self {
+            Self::Urgent => "urgent",
+            Self::Normal => "normal",
+        }
+    }
+}
+
+/// A driver message and when it was queued.
+struct Queued {
+    msg: DriverMsg,
+    at: Instant,
+}
+
+/// One driver queue's sender. It stamps each message with the time it was
+/// queued, for `driver.queue_wait_seconds`.
+#[derive(Clone)]
+struct DriverTx(mpsc::UnboundedSender<Queued>);
+
+impl DriverTx {
+    /// Queues `msg`. A driver that stopped drops it.
+    fn send(&self, msg: DriverMsg) {
+        let _ = self.0.send(Queued {
+            msg,
+            at: Instant::now(),
+        });
+    }
 }
 
 /// Active pull timing state for `arrival_error.seconds` and [`PullTraceRecord`].
@@ -167,14 +243,26 @@ struct SharedNode {
     verifier: Arc<dyn BlockVerifierPort>,
     fallback: Arc<dyn BlockFallbackPort>,
     verify_sem: Arc<Semaphore>,
-    decode_sem: Arc<Semaphore>,
-    driver_tx: mpsc::UnboundedSender<DriverMsg>,
+    /// Proof permits for proposer seeds (`PartAuth::Seed`: relay seeds,
+    /// direct copies and covers), apart from `verify_sem`, so a seed never
+    /// waits behind pulled or pushed parts' proofs: its holder push waits on
+    /// it. A relay seed can still wait behind other seeds' proofs.
+    seed_verify_sem: Arc<Semaphore>,
+    /// Stripe job permits: decodes go before checks.
+    stripe_jobs: Arc<StripeJobGate>,
+    driver_tx: DriverTx,
+    /// Inputs the driver takes before any queued on `driver_tx`: the
+    /// [`DriverLane::Urgent`] inputs.
+    driver_urgent_tx: DriverTx,
     shutdown: CancellationToken,
     /// Monotonic template id generator for [`Bpv1ProposerHook`].
     next_template_id: AtomicU64,
     /// In-flight encodes that other templates can join, keyed by
     /// body identity.
     encodes: Mutex<HashMap<[u8; 32], EncodeResults>>,
+    /// Part bytes this node wrote to peers, per block
+    /// (`upload.bytes_over_body`).
+    uploads: UploadCounts,
 }
 
 impl fmt::Debug for SharedNode {
@@ -183,6 +271,56 @@ impl fmt::Debug for SharedNode {
             .field("local_node", &self.local_node)
             .field("profile", &self.profile)
             .finish_non_exhaustive()
+    }
+}
+
+/// Part bytes this node wrote to peers, per admitted block that has not
+/// retired. Sessions add to a block's count as they write its parts, so a
+/// part write queues no driver input.
+#[derive(Debug, Default)]
+struct UploadCounts {
+    blocks: Mutex<HashMap<block::Hash, u64>>,
+}
+
+impl UploadCounts {
+    /// Counts `bytes` of `block_id` parts written to a peer. A block that is
+    /// not admitted or already retired counts nothing.
+    fn add(&self, block_id: block::Hash, bytes: u64) {
+        if let Some(uploaded) = lock(&self.blocks).get_mut(&block_id) {
+            *uploaded = uploaded.saturating_add(bytes);
+        }
+    }
+
+    /// Opens a block's count at its admission and drops it when the block
+    /// retires. For `Uploaded`, returns the block's uploaded bytes and its
+    /// `body_bytes`.
+    ///
+    /// Admission's event runs before the step's `BlockAdmitted` broadcast,
+    /// so the count opens before any session can write a part of the block.
+    fn on_event(&self, event: &BlockEvent) -> Option<(u64, u64)> {
+        match event {
+            BlockEvent::BlockAdmitted { block_id } => {
+                lock(&self.blocks).insert(*block_id, 0);
+                None
+            }
+            BlockEvent::Uploaded {
+                block_id,
+                body_bytes,
+            } => {
+                let uploaded = lock(&self.blocks).remove(block_id).unwrap_or(0);
+                Some((uploaded, *body_bytes))
+            }
+            BlockEvent::Retired { block_id } => {
+                lock(&self.blocks).remove(block_id);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn open_blocks(&self) -> usize {
+        lock(&self.blocks).len()
     }
 }
 
@@ -364,10 +502,14 @@ impl SharedNode {
         }
     }
 
-    /// Queues `input` for the driver, the sole ordered executor of
-    /// `BlockTable` transitions.
+    /// Queues `input` on its [`DriverLane`] for the driver, the sole
+    /// ordered executor of `BlockTable` transitions.
     fn drive(&self, input: BlockInput) {
-        let _ = self.driver_tx.send(DriverMsg::BlockInput(Box::new(input)));
+        let tx = match DriverLane::of(&input) {
+            DriverLane::Urgent => &self.driver_urgent_tx,
+            DriverLane::Normal => &self.driver_tx,
+        };
+        tx.send(DriverMsg::BlockInput(Box::new(input)));
     }
 
     fn collect_peer_states(&self) -> Vec<PullPeerState> {
@@ -452,10 +594,22 @@ impl SharedNode {
 
     fn dispatch_block_step(self: &Arc<Self>, step: BlockStep) {
         for event in step.events {
+            self.track_uploads(&event);
             record_block_event(&event);
         }
         for output in step.outputs {
             self.execute_block_output(output);
+        }
+    }
+
+    /// Records a retired block's uploaded part bytes over its body size.
+    fn track_uploads(&self, event: &BlockEvent) {
+        if let Some((uploaded, body_bytes)) = self.uploads.on_event(event) {
+            if body_bytes > 0 {
+                // Byte counts stay far below 2^53, so the f64 ratio is exact enough.
+                let ratio = uploaded as f64 / body_bytes as f64;
+                metrics::histogram!("zakura.p2p.bpv1.upload.bytes_over_body").record(ratio);
+            }
         }
     }
 
@@ -476,8 +630,9 @@ impl SharedNode {
                 input,
             } => {
                 if let Err(input) = self.send_to(&peer, session_gen, input) {
-                    let states = || self.collect_peer_states();
-                    if let Some(release) = refused_grant(peer, session_gen, input, states) {
+                    // The driver reads the pull capacities when it takes the
+                    // release.
+                    if let Some(release) = refused_grant(peer, session_gen, input, Vec::new) {
                         self.drive(release);
                     }
                 }
@@ -485,7 +640,7 @@ impl SharedNode {
             BlockRoute::Broadcast(broadcast) => {
                 self.broadcast(&broadcast);
                 if broadcast.admits() {
-                    let _ = self.driver_tx.send(DriverMsg::WakeTick);
+                    self.driver_tx.send(DriverMsg::WakeTick);
                 }
             }
             BlockRoute::Shell(output) => self.run_shell_output(output),
@@ -549,12 +704,23 @@ impl SharedNode {
                 drop(task::spawn_named("bpv1-verify-commit", async move {
                     tracing::debug!(target: "bpv1_stage", %block_id,
                         work_id = work_id.0, "commitment_check_started");
-                    let ok = verify_envelope_commitment(
-                        &node.network,
-                        Height(height),
-                        node.chain_id,
-                        &envelope,
-                    );
+                    let network = node.network.clone();
+                    let chain_id = node.chain_id;
+                    let ok = match task::spawn_blocking(move || {
+                        verify_envelope_commitment(&network, Height(height), chain_id, &envelope)
+                    })
+                    .await
+                    {
+                        Ok(ok) => ok,
+                        // The check ends early only by panicking on the
+                        // peer's envelope or at shutdown. A rerun on the
+                        // runtime worker would panic there too, so the
+                        // envelope fails.
+                        Err(error) => {
+                            tracing::warn!(%block_id, %error, "BPv1 commitment check did not finish");
+                            false
+                        }
+                    };
                     tracing::debug!(target: "bpv1_stage", %block_id,
                         work_id = work_id.0, ok, "commitment_check_finished");
                     // decision-26: admission picks the `Have` initial group
@@ -599,9 +765,10 @@ impl SharedNode {
                 // The `check` share is the all-systematic fast-path rate (decision-10).
                 metrics::counter!("zakura.p2p.bpv1.stripe.jobs", "kind" => label).increment(1);
                 drop(task::spawn_named("bpv1-stripe-job", async move {
-                    let Ok(_permit) = node.decode_sem.clone().acquire_owned().await else {
-                        return;
-                    };
+                    let _permit = node.stripe_jobs.acquire(kind).await;
+                    tracing::debug!(target: "bpv1_stage", %block_id, stripe, job = label,
+                        "stripe_job_started");
+                    let started = Instant::now();
                     metrics::gauge!("zakura.p2p.bpv1.work.leases", "kind" => label).increment(1.0);
                     let res = task::spawn_blocking(move || {
                         decode_and_check_stripe(&coding, &enc_id, stripe, &held).map_err(|_| ())
@@ -609,6 +776,10 @@ impl SharedNode {
                     .await
                     .unwrap_or(Err(()));
                     metrics::gauge!("zakura.p2p.bpv1.work.leases", "kind" => label).decrement(1.0);
+                    tracing::debug!(target: "bpv1_stage", %block_id, stripe, job = label,
+                        ok = res.is_ok(), duration_ms = started.elapsed().as_millis(),
+                        "stripe_job_finished");
+                    // An urgent input: the result gates the block's assembly.
                     node.drive(BlockInput::StripeJobDone {
                         work_id,
                         block_id,
@@ -629,16 +800,14 @@ impl SharedNode {
                 drop(task::spawn_named("bpv1-assemble-verify", async move {
                     let profile = node.profile;
                     let assembled = match task::spawn_blocking(move || {
-                        parse_header(&header_bytes).and_then(|header| {
-                            assemble_block(
-                                &profile,
-                                &header,
-                                &coding,
-                                &coinbase_bytes,
-                                &stripe_sources,
-                            )
-                            .ok()
-                        })
+                        assemble_for_verifier(
+                            &profile,
+                            &header_bytes,
+                            &coding,
+                            &coinbase_bytes,
+                            &stripe_sources,
+                        )
+                        .ok()
                     })
                     .await
                     {
@@ -646,11 +815,9 @@ impl SharedNode {
                         Err(_) => return,
                     };
                     let verdict = match assembled {
-                        Some((_raw, block)) => {
+                        Some(block) => {
                             tracing::info!(target: "bpv1_measure", %block_id, "bpv1_body_assembled");
-                            // Notify BlockTable ONLY after canonical
-                            // `assemble_block` succeeds so `BlockDone` is never sent
-                            // for a block that failed assembly/padding validation.
+                            // BlockTable sends BlockDone only after canonical assembly succeeds.
                             node.drive(BlockInput::BlockAssembled { work_id, block_id });
                             match node.body_store.admit_assembled(block) {
                                 Ok(owned) => {
@@ -1228,6 +1395,7 @@ impl Bpv1Service {
     ) -> (Arc<Self>, Bpv1Handle) {
         let chain_id = network.genesis_hash().0;
         let (driver_tx, driver_rx) = mpsc::unbounded_channel();
+        let (driver_urgent_tx, driver_urgent_rx) = mpsc::unbounded_channel();
         let node = Arc::new(SharedNode {
             table: Mutex::new(BlockTable::new(config.block_config(profile, have_pacing))),
             proposer: Mutex::new(ProposerState::new(ProposerConfig {
@@ -1241,23 +1409,33 @@ impl Bpv1Service {
             verifier: ports.verifier,
             fallback: ports.fallback,
             verify_sem: Arc::new(Semaphore::new(config.verify_concurrency.max(1))),
-            decode_sem: Arc::new(Semaphore::new(config.decode_concurrency.max(1))),
+            seed_verify_sem: Arc::new(Semaphore::new(config.verify_concurrency.max(1))),
+            stripe_jobs: StripeJobGate::new(config.decode_concurrency),
             config,
             profile,
             network,
             chain_id,
             local_node,
             next_session_gen: AtomicU64::new(1),
-            driver_tx,
+            driver_tx: DriverTx(driver_tx),
+            driver_urgent_tx: DriverTx(driver_urgent_tx),
             shutdown,
             next_template_id: AtomicU64::new(1),
             encodes: Mutex::new(HashMap::new()),
+            uploads: UploadCounts::default(),
         });
 
         let driver_node = Arc::clone(&node);
         drop(task::spawn_named(
             "bpv1-driver",
-            run_bpv1_driver(driver_node, driver_rx, ports.committed_snapshots),
+            run_bpv1_driver(
+                driver_node,
+                DriverQueues {
+                    normal: driver_rx,
+                    urgent: driver_urgent_rx,
+                },
+                ports.committed_snapshots,
+            ),
         ));
 
         let handle = Bpv1Handle {
@@ -1391,7 +1569,7 @@ impl Service for Bpv1Service {
         let node = Arc::clone(&self.node);
         // Audit crossing #5: replay currently active admitted blocks so a newly joined
         // or reconnected session learns in-flight blocks immediately.
-        let _ = self.node.driver_tx.send(DriverMsg::ReplayActiveToPeer {
+        self.node.driver_tx.send(DriverMsg::ReplayActiveToPeer {
             peer_node,
             session_gen,
         });
@@ -1480,137 +1658,270 @@ async fn next_frontiers(
         .map(|snapshot| snapshot.frontiers)
 }
 
-async fn run_bpv1_driver(
-    node: Arc<SharedNode>,
-    mut rx: mpsc::UnboundedReceiver<DriverMsg>,
-    mut snapshots: watch::Receiver<Option<EngineSnapshot>>,
-) {
-    let mut path_interval = time::interval(PATH_POLL_INTERVAL);
-    let mut frontiers = None;
-    let mut apply_frontiers = |next: Option<FrontierSet>| {
-        let Some(next) = next else { return };
-        for input in frontier_inputs(frontiers.replace(next), next) {
-            node.apply_block_input(input);
-        }
-    };
-    apply_frontiers(
-        snapshots
-            .borrow_and_update()
-            .as_ref()
-            .map(|snapshot| snapshot.frontiers),
-    );
+/// The driver's two input queues. It takes every `urgent` input before the
+/// next `normal` one.
+struct DriverQueues {
+    normal: mpsc::UnboundedReceiver<Queued>,
+    urgent: mpsc::UnboundedReceiver<Queued>,
+}
 
-    loop {
-        let next_tick_at = node.lock_table().next_deadline();
-        let tick_sleep = async move {
-            match next_tick_at {
-                Some(deadline) => time::sleep_until(deadline).await,
-                None => std::future::pending().await,
-            }
-        };
-        zakura_rt::pin!(tick_sleep);
-
-        zakura_rt::select! {
-            _ = node.shutdown.cancelled() => break,
-            msg = rx.recv() => {
-                let Some(msg) = msg else { break };
-                match msg {
-                    DriverMsg::BlockInput(input) => {
-                        // Headerchain publishes a header's snapshot before it
-                        // answers the header's admission, so a snapshot can
-                        // wait here behind the answer. Apply it first: the
-                        // sessions then hear that `top` rose before they hear
-                        // that the table rejected the header's metadata
-                        // (bpv1-21).
-                        if snapshots.has_changed().unwrap_or(false) {
-                            apply_frontiers(
-                                snapshots
-                                    .borrow_and_update()
-                                    .as_ref()
-                                    .map(|snapshot| snapshot.frontiers),
-                            );
-                        }
-                        node.apply_block_input(*input)
-                    }
-                    DriverMsg::ReplayActiveToPeer {
-                        peer_node,
-                        session_gen,
-                    } => {
-                        let inputs = replay_admitted(&node.lock_table());
-                        for input in inputs {
-                            let _ = node.send_to(&peer_node, Some(session_gen), input);
-                        }
-                    }
-                    DriverMsg::SessionEnded {
-                        peer_node,
-                        session_gen,
-                    } => {
-                        // Hold `sessions` while the table ends the session.
-                        // Another session of the peer that is already live
-                        // shows in `peer_states` and keeps the node's facts
-                        // (bpv1-89). One that opens later registers after
-                        // this end, so the end never clears what it rebuilt.
-                        let step = {
-                            let sessions = node.lock_sessions();
-                            let peer_states =
-                                sessions.values().map(|s| *lock(&s.snapshot)).collect();
-                            let mut table = node.lock_table();
-                            step_block_table(
-                                &mut table,
-                                &*node.fallback,
-                                Instant::now(),
-                                BlockInput::SessionEnded {
-                                    peer: peer_node,
-                                    session_gen,
-                                    peer_states,
-                                },
-                            )
-                        };
-                        node.dispatch_block_step(step);
-                    }
-                    DriverMsg::WakeTick => {}
-                }
-            }
-            next = next_frontiers(&mut snapshots) => apply_frontiers(next),
-            _ = &mut tick_sleep => {
-                let states = node.collect_peer_states();
-                node.apply_block_input(BlockInput::Tick { peer_states: states });
-            }
-            _ = path_interval.tick() => {
-                // Hold `sessions` while updating `table` so `PathObserved` can never
-                // race past a peer's `SessionEnded` cleanup (`bpv1-65`).
-                let steps: Vec<BlockStep> = {
-                    let sessions = node.lock_sessions();
-                    let mut table = node.lock_table();
-                    let now = Instant::now();
-                    let mut out = Vec::new();
-                    for (peer, live) in sessions.iter() {
-                        if let Some(load) = &live.load {
-                            let estimate = conn_load_to_path_estimate(&load.borrow());
-                            // New round trips change the grace.
-                            out.push(step_block_table(
-                                &mut table,
-                                &*node.fallback,
-                                now,
-                                BlockInput::PathObserved {
-                                    peer: *peer,
-                                    estimate,
-                                },
-                            ));
-                        }
-                    }
-                    metrics::gauge!("zakura.p2p.bpv1.path.entries")
-                        .set(table.paths().len() as f64);
-                    metrics::gauge!("zakura.p2p.bpv1.path.unmeasured_peers")
-                        .set(table.paths().unmeasured_pull_peers() as f64);
-                    out
-                };
-                for step in steps {
-                    node.dispatch_block_step(step);
-                }
-            }
+impl DriverQueues {
+    /// Runs `first`, an `urgent` message, and the `urgent` messages already
+    /// queued behind it, up to [`DRIVER_BATCH`], as one batch.
+    fn run_urgent_batch(&mut self, first: Queued, mut run: impl FnMut(Queued, DriverLane)) {
+        run(first, DriverLane::Urgent);
+        for _ in 1..DRIVER_BATCH {
+            let Ok(msg) = self.urgent.try_recv() else {
+                break;
+            };
+            run(msg, DriverLane::Urgent);
         }
     }
+
+    /// Reserve one slot for the normal message we already dequeued.
+    /// Both lanes count toward the limit between timer checks.
+    fn run_batch(&mut self, first: Queued, mut run: impl FnMut(Queued, DriverLane)) {
+        let mut normal = first;
+        let mut remaining = DRIVER_BATCH;
+        loop {
+            while remaining > 1 {
+                let Ok(urgent) = self.urgent.try_recv() else {
+                    break;
+                };
+                run(urgent, DriverLane::Urgent);
+                remaining -= 1;
+            }
+            run(normal, DriverLane::Normal);
+            remaining -= 1;
+            if remaining == 0 {
+                break;
+            }
+            let Ok(next) = self.normal.try_recv() else {
+                break;
+            };
+            normal = next;
+        }
+    }
+}
+
+/// Runs one queued driver message and records how long it waited in its
+/// lane and how long it ran.
+fn run_queued(
+    node: &Arc<SharedNode>,
+    queued: Queued,
+    lane: DriverLane,
+    snapshots: &mut watch::Receiver<Option<EngineSnapshot>>,
+    frontiers: &mut Option<FrontierSet>,
+    states: &mut Option<Vec<PullPeerState>>,
+) {
+    let started = Instant::now();
+    metrics::histogram!("zakura.p2p.bpv1.driver.queue_wait_seconds", "lane" => lane.label())
+        .record(started.saturating_duration_since(queued.at).as_secs_f64());
+    run_driver_msg(node, queued.msg, snapshots, frontiers, states);
+    metrics::histogram!("zakura.p2p.bpv1.driver.step_duration_seconds", "lane" => lane.label())
+        .record(started.elapsed().as_secs_f64());
+}
+
+/// The most queued messages the driver takes in one batch before it runs
+/// its due timers and polls its queues again.
+const DRIVER_BATCH: usize = 256;
+
+/// Applies `next` frontiers after `frontiers`, and keeps them as the last.
+fn apply_frontiers(
+    node: &Arc<SharedNode>,
+    frontiers: &mut Option<FrontierSet>,
+    next: Option<FrontierSet>,
+) {
+    let Some(next) = next else { return };
+    for input in frontier_inputs(frontiers.replace(next), next) {
+        node.apply_block_input(input);
+    }
+}
+
+/// Runs one driver message. A session's planning input plans with the pull
+/// capacities in `states`, read once per batch, instead of each session
+/// locking every session's snapshot per input.
+fn run_driver_msg(
+    node: &Arc<SharedNode>,
+    msg: DriverMsg,
+    snapshots: &mut watch::Receiver<Option<EngineSnapshot>>,
+    frontiers: &mut Option<FrontierSet>,
+    states: &mut Option<Vec<PullPeerState>>,
+) {
+    match msg {
+        DriverMsg::BlockInput(mut input) => {
+            // Headerchain publishes a header's snapshot before it
+            // answers the header's admission, so a snapshot can
+            // wait here behind the answer. Apply it first: the
+            // sessions then hear that `top` rose before they hear
+            // that the table rejected the header's metadata
+            // (bpv1-21).
+            if snapshots.has_changed().unwrap_or(false) {
+                let next = snapshots
+                    .borrow_and_update()
+                    .as_ref()
+                    .map(|snapshot| snapshot.frontiers);
+                apply_frontiers(node, frontiers, next);
+            }
+            if let Some((peer, peer_states)) = input.peer_states_mut() {
+                if let Some(cached) = states {
+                    // The sender may have freed its window since the batch began.
+                    let snapshot = node.lock_sessions().get(&peer).map(|s| s.snapshot.clone());
+                    let at = cached.iter().position(|s| s.peer == peer);
+                    match (at, snapshot) {
+                        (Some(i), Some(s)) => cached[i] = *lock(&s),
+                        (None, Some(s)) => cached.push(*lock(&s)),
+                        (Some(i), None) => {
+                            cached.remove(i);
+                        }
+                        (None, None) => {}
+                    }
+                }
+                *peer_states = states
+                    .get_or_insert_with(|| node.collect_peer_states())
+                    .clone();
+            }
+            node.apply_block_input(*input)
+        }
+        DriverMsg::ReplayActiveToPeer {
+            peer_node,
+            session_gen,
+        } => {
+            let inputs = replay_admitted(&node.lock_table());
+            for input in inputs {
+                let _ = node.send_to(&peer_node, Some(session_gen), input);
+            }
+        }
+        DriverMsg::SessionEnded {
+            peer_node,
+            session_gen,
+        } => {
+            // The batch's capacities still list the ended session.
+            *states = None;
+            // Hold `sessions` while the table ends the session.
+            // Another session of the peer that is already live
+            // shows in `peer_states` and keeps the node's facts
+            // (bpv1-89). One that opens later registers after
+            // this end, so the end never clears what it rebuilt.
+            let step = {
+                let sessions = node.lock_sessions();
+                let peer_states = sessions.values().map(|s| *lock(&s.snapshot)).collect();
+                let mut table = node.lock_table();
+                step_block_table(
+                    &mut table,
+                    &*node.fallback,
+                    Instant::now(),
+                    BlockInput::SessionEnded {
+                        peer: peer_node,
+                        session_gen,
+                        peer_states,
+                    },
+                )
+            };
+            node.dispatch_block_step(step);
+        }
+        DriverMsg::WakeTick => {}
+        #[cfg(test)]
+        DriverMsg::Probe(probe) => probe(node),
+    }
+}
+
+async fn run_bpv1_driver(
+    node: Arc<SharedNode>,
+    mut queues: DriverQueues,
+    mut snapshots: watch::Receiver<Option<EngineSnapshot>>,
+) {
+    let mut next_path_at = Instant::now();
+    let mut frontiers = None;
+    let initial = snapshots
+        .borrow_and_update()
+        .as_ref()
+        .map(|snapshot| snapshot.frontiers);
+    apply_frontiers(&node, &mut frontiers, initial);
+
+    loop {
+        // The select takes a ready queue before it polls a timer, so a
+        // steady backlog would starve a timer arm. The driver instead runs
+        // its due timers here, between any two batches (F-1008).
+        let wake_at = run_due_timers(&node, &mut next_path_at);
+        zakura_rt::select! {
+            biased;
+            _ = node.shutdown.cancelled() => break,
+            msg = queues.urgent.recv() => {
+                let Some(msg) = msg else { break };
+                let mut states = None;
+                queues.run_urgent_batch(msg, |msg, lane| {
+                    run_queued(&node, msg, lane, &mut snapshots, &mut frontiers, &mut states);
+                });
+            }
+            msg = queues.normal.recv() => {
+                let Some(msg) = msg else { break };
+                // Take what is already queued as one batch, each urgent
+                // input first.
+                let mut states = None;
+                queues.run_batch(msg, |msg, lane| {
+                    run_queued(&node, msg, lane, &mut snapshots, &mut frontiers, &mut states);
+                });
+            }
+            next = next_frontiers(&mut snapshots) => apply_frontiers(&node, &mut frontiers, next),
+            _ = time::sleep_until(wake_at) => {}
+        }
+    }
+}
+
+/// Steps the table's `Tick` once its earliest deadline has passed, and the
+/// path tick once `next_path_at` has. Returns when the next of them is due.
+fn run_due_timers(node: &Arc<SharedNode>, next_path_at: &mut Instant) -> Instant {
+    let now = Instant::now();
+    if *next_path_at <= now {
+        run_path_tick(node);
+        *next_path_at = now + PATH_POLL_INTERVAL;
+    }
+    let mut deadline = node.lock_table().next_deadline();
+    if deadline.is_some_and(|at| at <= now) {
+        let states = node.collect_peer_states();
+        node.apply_block_input(BlockInput::Tick {
+            peer_states: states,
+        });
+        deadline = node.lock_table().next_deadline();
+    }
+    deadline.map_or(*next_path_at, |at| at.min(*next_path_at))
+}
+
+/// Feeds every live peer's path estimate to the table in one batch, which
+/// recomputes the path medians once.
+///
+/// The tick reads the estimates under `sessions` alone and steps the table
+/// after releasing it. A session leaves `sessions` before it queues its
+/// `SessionEnded`, and only this driver runs `SessionEnded`, so the table
+/// takes the batch before the end of any session the batch saw (`bpv1-65`).
+fn run_path_tick(node: &Arc<SharedNode>) {
+    let started = Instant::now();
+    let estimates: Vec<(NodeId, PathEstimate)> = node
+        .lock_sessions()
+        .iter()
+        .filter_map(|(peer, live)| {
+            let load = live.load.as_ref()?.borrow();
+            Some((*peer, conn_load_to_path_estimate(&load)))
+        })
+        .collect();
+    // New round trips change the grace.
+    let step = {
+        let mut table = node.lock_table();
+        let step = step_block_table(
+            &mut table,
+            &*node.fallback,
+            Instant::now(),
+            BlockInput::PathsObservedBatch { estimates },
+        );
+        metrics::gauge!("zakura.p2p.bpv1.path.entries").set(table.paths().len() as f64);
+        metrics::gauge!("zakura.p2p.bpv1.path.unmeasured_peers")
+            .set(table.paths().unmeasured_pull_peers() as f64);
+        step
+    };
+    node.dispatch_block_step(step);
+    metrics::histogram!("zakura.p2p.bpv1.driver.path_tick_seconds")
+        .record(started.elapsed().as_secs_f64());
 }
 
 // ============================================================================
@@ -1621,6 +1932,7 @@ async fn run_bpv1_driver(
 /// IO that runs the machine's outputs. Every input goes through
 /// [`Session::apply`].
 struct Session {
+    snapshot: Arc<Mutex<PullPeerState>>,
     node: Arc<SharedNode>,
     state: PeerState,
     peer_node: NodeId,
@@ -1696,6 +2008,9 @@ impl Session {
     async fn apply(&mut self, now: Instant, input: PeerInput) -> bool {
         if let PeerInput::PullGranted(grant) = &input {
             self.pulls.granted_arrival = Some(grant.arrival);
+            tracing::debug!(target: "bpv1_stage", block_id = %grant.block_id,
+                peer = ?self.peer_node, stripe = grant.stripe, requested = ?grant.requested,
+                session_gen = self.state.session_gen(), "pull_granted");
         }
         let step = self.state.step(now, input);
         self.early_data_bytes
@@ -1706,8 +2021,11 @@ impl Session {
     /// Records `step`'s events and runs its outputs in order, including the
     /// outputs of the serve steps that a `ServeWant` takes.
     async fn execute(&mut self, now: Instant, step: PeerStep) -> bool {
+        // Publish freed capacity before a planning input can reach the driver.
+        *lock(&self.snapshot) = pull_state(&self.state, now);
         self.observe(now, &step);
         let mut work: VecDeque<PeerOutput> = step.outputs.into();
+        let mut flagged = None;
         while let Some(output) = work.pop_front() {
             match output {
                 PeerOutput::ServeWant {
@@ -1728,8 +2046,16 @@ impl Session {
                     self.observe(now, &done);
                     work.extend(done.outputs);
                 }
+                PeerOutput::SendHave {
+                    block_id,
+                    flags,
+                    form,
+                    indices,
+                } if flags.push() => {
+                    flagged = Some(PushPrefix::new(block_id, flags, form, indices));
+                }
                 other => {
-                    if !self.run(other).await {
+                    if !self.run(other, flagged.as_ref()).await {
                         return false;
                     }
                 }
@@ -1756,7 +2082,6 @@ impl Session {
                 block_id,
                 stripe,
                 part,
-                push: false,
             });
             // A queued part only marks the send-once record; it emits nothing.
             let _ = self.state.step(
@@ -1773,12 +2098,13 @@ impl Session {
 
     /// Runs one machine output other than `ServeWant`. Returns `false` once
     /// the session must end.
-    async fn run(&mut self, output: PeerOutput) -> bool {
+    async fn run(&mut self, output: PeerOutput, flagged: Option<&PushPrefix>) -> bool {
         let node = &self.node;
         let peer = self.peer_node;
         let session_gen = self.state.session_gen();
         let output =
-            match route_peer_output(peer, session_gen, output, || node.collect_peer_states()) {
+            // The driver reads the pull capacities when it takes the input.
+            match route_peer_output(peer, session_gen, output, Vec::new) {
                 // The driver is the sole ordered executor of `BlockTable`
                 // transitions and their effects.
                 PeerRoute::Table(mut input) => {
@@ -1816,16 +2142,14 @@ impl Session {
                 });
             }
             PeerOutput::PushPart { block_id, index } => {
-                // The flagged `Have` is already queued, so the part follows it
-                // (bpv1-72).
                 let held = {
                     let table = node.lock_table();
                     table
                         .admitted_descriptor(&block_id)
-                        .and_then(|(c, _)| c.split_index(index))
+                        .and_then(|(c, _)| Some((c.split_index(index)?, c.stripes)))
                         .zip(table.get_part(&block_id, index).cloned())
                 };
-                if let Some(((stripe, _), part)) = held {
+                if let Some((((stripe, _), stripes), part)) = held {
                     if tracing::enabled!(target: "bpv1_stage", tracing::Level::DEBUG) {
                         let path = node
                             .lock_sessions()
@@ -1836,12 +2160,18 @@ impl Session {
                         tracing::debug!(target: "bpv1_stage", %block_id, ?peer, index, ?path,
                             "holder_push_queued");
                     }
-                    self.data.push(DataQueueItem::Part {
-                        block_id,
-                        stripe,
-                        part,
-                        push: true,
-                    });
+                    let Some(item) =
+                        flagged.and_then(|f| f.flagged_part(block_id, stripe, part, true))
+                    else {
+                        debug_assert!(false, "holder push has no flagged announcement");
+                        return true;
+                    };
+                    if stripes == 1 {
+                        self.data.push(item);
+                    } else {
+                        let offset = holder_push_offset(&node.local_node, &peer, stripes);
+                        self.data.push_holder(item, offset, stripes);
+                    }
                 }
             }
             PeerOutput::SendSeedPart { block_id, part } => {
@@ -1851,14 +2181,13 @@ impl Session {
                     .and_then(|(c, _)| c.split_index(part.index()))
                     .map(|(s, _)| s)
                     .unwrap_or(0);
-                // The flagged `Have` is already queued, so the seed follows
-                // it (bpv1-72).
-                self.data.push(DataQueueItem::Part {
-                    block_id,
-                    stripe,
-                    part,
-                    push: true,
-                });
+                let Some(item) =
+                    flagged.and_then(|f| f.flagged_part(block_id, stripe, part, false))
+                else {
+                    debug_assert!(false, "proposer seed has no flagged announcement");
+                    return true;
+                };
+                self.data.push(item);
             }
             PeerOutput::SendWantEnd {
                 want_id,
@@ -1895,8 +2224,8 @@ impl Session {
                 let bytes = payload.len() as u64;
                 let charge =
                     charge_part(&mut node.lock_table(), Instant::now(), peer, token, bytes);
-                let (coding, part_root) = match charge {
-                    Ok(descriptor) => descriptor,
+                let key = match charge {
+                    Ok(key) => key,
                     // A refusal only clears the attempt and records the drop.
                     Err(refused) => {
                         let now = Instant::now();
@@ -1905,15 +2234,34 @@ impl Session {
                         return true;
                     }
                 };
-                let sem = node.verify_sem.clone();
+                let sem = if self.state.verifying_seed(&token) {
+                    node.seed_verify_sem.clone()
+                } else {
+                    node.verify_sem.clone()
+                };
                 let tx = self.verify_tx.clone();
                 let release_tx = node.driver_tx.clone();
                 drop(task::spawn_named("bpv1-verify-part", async move {
                     let Ok(_permit) = sem.acquire_owned().await else {
                         return;
                     };
-                    let verified =
-                        parse_and_verify_part_frame(&payload, &coding, part_root, token.index);
+                    tracing::debug!(target: "bpv1_stage", block_id = %token.block_id, ?peer,
+                        index = token.index, session_gen = token.session_gen,
+                        "part_proof_started");
+                    let verified = match task::spawn_blocking(move || {
+                        parse_and_verify_part_frame(&payload, &key, token.index)
+                    })
+                    .await
+                    {
+                        Ok(verified) => verified,
+                        // The proof ends early only by panicking on the
+                        // peer's frame or at shutdown. A rerun on the runtime
+                        // worker would panic there too, so the part fails.
+                        Err(error) => {
+                            tracing::warn!(block_id = %token.block_id, %error, "BPv1 part proof did not finish");
+                            None
+                        }
+                    };
                     tracing::debug!(target: "bpv1_stage", block_id = %token.block_id, ?peer,
                         index = token.index, session_gen = token.session_gen,
                         ok = verified.is_some(), "part_proof_finished");
@@ -1966,29 +2314,38 @@ impl Session {
         match written {
             Written::Part {
                 block_id,
+                stripe,
                 index,
                 bytes,
-                push,
+            } => self.part_written(block_id, stripe, index, bytes, false, false),
+            Written::FlaggedPart {
+                block_id,
+                stripe,
+                index,
+                bytes,
+                flags,
+                holder_push,
             } => {
-                tracing::debug!(target: "bpv1_stage", %block_id, peer = ?self.peer_node,
-                    index, bytes, push, session_gen = conn_id, "part_written");
-                self.node
-                    .drive(BlockInput::PartUploaded { block_id, bytes });
-                if push {
-                    self.pushes
-                        .written(block_id, &self.peer_node, Instant::now());
-                }
+                self.have_written(block_id, flags, &[index]);
+                self.part_written(block_id, stripe, index, bytes, true, holder_push);
             }
             Written::Have {
                 block_id,
                 flags,
                 indices,
+            } => self.have_written(block_id, flags, &indices),
+            Written::WantEnd {
+                want_id,
+                sent,
+                reason,
             } => {
-                tracing::debug!(target: "bpv1_stage", %block_id, peer = ?self.peer_node,
-                    push = flags.push(), relay = flags.relay(), ?indices,
-                    session_gen = conn_id, "have_written");
-            }
-            Written::WantEnd => {
+                // The supplier logs the receiver as `peer`.
+                if tracing::enabled!(target: "bpv1_stage", tracing::Level::DEBUG) {
+                    if let Some(block_id) = self.state.unwritten_end_block(want_id) {
+                        tracing::debug!(target: "bpv1_stage", %block_id, peer = ?self.peer_node,
+                            want_id, sent, ?reason, session_gen = conn_id, "want_end_sent");
+                    }
+                }
                 if !self.apply(Instant::now(), PeerInput::WantEndWritten).await {
                     return false;
                 }
@@ -2003,6 +2360,31 @@ impl Session {
         self.data.start();
         true
     }
+
+    fn have_written(&self, block_id: block::Hash, flags: HaveFlags, indices: &[u32]) {
+        tracing::debug!(target: "bpv1_stage", %block_id, peer = ?self.peer_node,
+            push = flags.push(), relay = flags.relay(), ?indices,
+            session_gen = self.state.session_gen(), "have_written");
+    }
+
+    fn part_written(
+        &mut self,
+        block_id: block::Hash,
+        stripe: u32,
+        index: u32,
+        bytes: u64,
+        push: bool,
+        holder_push: bool,
+    ) {
+        tracing::debug!(target: "bpv1_stage", %block_id, peer = ?self.peer_node,
+            stripe, index, bytes, push, holder_push, session_gen = self.state.session_gen(),
+            "part_written");
+        self.node.uploads.add(block_id, bytes);
+        if push {
+            self.pushes
+                .written(block_id, &self.peer_node, Instant::now());
+        }
+    }
 }
 
 /// What the data writer just handed to the transport.
@@ -2010,18 +2392,29 @@ impl Session {
 pub(super) enum Written {
     Part {
         block_id: block::Hash,
+        stripe: u32,
         index: u32,
         bytes: u64,
-        /// A part behind a flagged `Have`: a holder push or a proposer seed
-        /// (decision-24).
-        push: bool,
+    },
+    FlaggedPart {
+        block_id: block::Hash,
+        stripe: u32,
+        index: u32,
+        bytes: u64,
+        flags: HaveFlags,
+        /// This node relays a proposer's seed as its holder.
+        holder_push: bool,
     },
     Have {
         block_id: block::Hash,
         flags: HaveFlags,
         indices: Vec<u32>,
     },
-    WantEnd,
+    WantEnd {
+        want_id: u32,
+        sent: u16,
+        reason: WantEndReason,
+    },
     /// The block a `HeaderMeta` names, when stage tracing is on.
     HeaderMeta(Option<block::Hash>),
 }
@@ -2034,15 +2427,30 @@ impl Written {
             }
             DataQueueItem::Part {
                 block_id,
+                stripe,
                 part,
-                push,
-                ..
             } => Written::Part {
                 block_id,
+                stripe,
                 index: part.index(),
                 // usize -> u64 widens on every supported target.
                 bytes: part.wire_payload().len() as u64,
-                push,
+            },
+            DataQueueItem::FlaggedPart {
+                block_id,
+                stripe,
+                part,
+                flags,
+                holder_push,
+                ..
+            } => Written::FlaggedPart {
+                block_id,
+                stripe,
+                index: part.index(),
+                // usize -> u64 widens on every supported target.
+                bytes: part.wire_payload().len() as u64,
+                flags,
+                holder_push,
             },
             DataQueueItem::Have {
                 block_id,
@@ -2054,7 +2462,15 @@ impl Written {
                 flags,
                 indices,
             },
-            DataQueueItem::WantEnd { .. } => Written::WantEnd,
+            DataQueueItem::WantEnd {
+                want_id,
+                sent,
+                reason,
+            } => Written::WantEnd {
+                want_id,
+                sent,
+                reason,
+            },
         }
     }
 }
@@ -2143,14 +2559,14 @@ impl ControlWriter {
 /// takes the charge instead.
 fn finish_part_proof(
     session: &mpsc::UnboundedSender<(PartToken, Option<VerifiedPart>)>,
-    driver: &mpsc::UnboundedSender<DriverMsg>,
+    driver: &DriverTx,
     peer: NodeId,
     token: PartToken,
     verified: Option<VerifiedPart>,
 ) {
     let failed = verified.is_none();
     if session.send((token, verified)).is_err() || failed {
-        let _ = driver.send(DriverMsg::BlockInput(Box::new(
+        driver.send(DriverMsg::BlockInput(Box::new(
             BlockInput::ReleasePartCharge {
                 block_id: token.block_id,
                 index: token.index,
@@ -2189,6 +2605,8 @@ pub(super) struct DataWriter {
     send: FramedSend,
     pub(super) queue: Bpv1FifoQueue,
     in_flight: Option<(Written, BoxFuture<'static, bool>)>,
+    /// The peer this writer sends to, for stage tracing.
+    peer: Option<NodeId>,
 }
 
 impl DataWriter {
@@ -2197,12 +2615,42 @@ impl DataWriter {
             send,
             queue: Bpv1FifoQueue::default(),
             in_flight: None,
+            peer: None,
         }
+    }
+
+    pub(super) fn with_peer(mut self, peer: NodeId) -> Self {
+        self.peer = Some(peer);
+        self
+    }
+
+    /// Traces the holder push `item` that starts its write.
+    fn trace_holder_push(&self, item: &DataQueueItem) {
+        let DataQueueItem::FlaggedPart {
+            block_id,
+            stripe,
+            part,
+            holder_push: true,
+            ..
+        } = item
+        else {
+            return;
+        };
+        let (peer, index) = (self.peer, part.index());
+        tracing::debug!(target: "bpv1_stage", %block_id, ?peer, stripe, index,
+            "holder_push_write_started");
     }
 
     /// Queues `item` behind every queued item and starts writing if idle.
     pub(super) fn push(&mut self, item: DataQueueItem) {
         self.queue.push_back(item);
+        self.start();
+    }
+
+    /// Queues the holder push `item` in this peer's stripe rotation and
+    /// starts writing if idle ([`Bpv1FifoQueue::push_holder_interleaved`]).
+    pub(super) fn push_holder(&mut self, item: DataQueueItem, offset: u32, stripes: u32) {
+        self.queue.push_holder_interleaved(item, offset, stripes);
         self.start();
     }
 
@@ -2219,23 +2667,33 @@ impl DataWriter {
         if self.in_flight.is_some() {
             return;
         }
-        while let Some(item) = self.queue.pop_front() {
+        while let Some(item) = self.queue.pop_for_write() {
+            if tracing::enabled!(target: "bpv1_stage", tracing::Level::DEBUG) {
+                self.trace_holder_push(&item);
+            }
             let Some(frame) = item.encode() else {
+                continue;
+            };
+            let Ok(prefix) = item.encode_prefix() else {
                 continue;
             };
             let written = Written::of(item);
             let send = self.send.clone();
             let write = async move {
-                match send.try_send(frame) {
-                    Ok(()) => true,
-                    Err(mpsc::error::TrySendError::Closed(_)) => false,
-                    Err(mpsc::error::TrySendError::Full(frame)) => {
-                        // The output gate is full: wait for it, never drop.
-                        metrics::counter!("zakura.p2p.bpv1.data.write.waits").increment(1);
-                        tracing::trace!("bpv1 data writer waits for the output gate");
-                        send.send(frame).await.is_ok()
+                for frame in prefix.into_iter().chain([frame]) {
+                    match send.try_send(frame) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Closed(_)) => return false,
+                        Err(mpsc::error::TrySendError::Full(frame)) => {
+                            metrics::counter!("zakura.p2p.bpv1.data.write.waits").increment(1);
+                            tracing::trace!("bpv1 data writer waits for the output gate");
+                            if send.send(frame).await.is_err() {
+                                return false;
+                            }
+                        }
                     }
                 }
+                true
             };
             self.in_flight = Some((written, Box::pin(write)));
             return;
@@ -2319,9 +2777,15 @@ pub(super) fn data_input(frame: Frame) -> Result<PeerInput, Bpv1CloseRow> {
                     indices,
                     frame_bytes: frame.payload.len(),
                 }),
-                Ok(Bpv1Message::WantEnd { want_id, sent, .. }) => {
-                    PeerInput::RecvWantEnd(RecvWantEnd { want_id, sent })
-                }
+                Ok(Bpv1Message::WantEnd {
+                    want_id,
+                    sent,
+                    reason,
+                }) => PeerInput::RecvWantEnd(RecvWantEnd {
+                    want_id,
+                    sent,
+                    reason,
+                }),
                 // A `Have` flags byte other than none, push, or push and relay,
                 // each with or without the bitmap bit, is a reserved flag
                 // (decision-24, decision-33).
@@ -2352,11 +2816,12 @@ async fn run_peer_routine(
     let peer_cfg = node.config.peer_config(node.profile);
     let (verify_tx, mut verify_rx) = mpsc::unbounded_channel::<(PartToken, Option<VerifiedPart>)>();
     let mut session = Session {
+        snapshot,
         state: PeerState::new(peer_cfg, peer_node, session_gen),
         node: Arc::clone(&node),
         peer_node,
         ctrl: ControlWriter::new(ctrl_send),
-        data: DataWriter::new(data_send),
+        data: DataWriter::new(data_send).with_peer(peer_node),
         verify_tx,
         pulls: PullTelemetry::default(),
         pushes: PushTelemetry::default(),
@@ -2365,8 +2830,6 @@ async fn run_peer_routine(
     };
 
     loop {
-        // Update the pull-capacity snapshot `BlockTable::plan_stripe` reads.
-        *lock(&snapshot) = pull_state(&session.state, Instant::now());
         session
             .early_data_bytes
             .store(session.state.early_data_bytes(), Ordering::Release);
@@ -2521,7 +2984,7 @@ async fn run_peer_routine(
     }
     // `SessionEnded` releases every claim and pending push of this session,
     // including the claims of grants still queued in its inbox.
-    let _ = node.driver_tx.send(DriverMsg::SessionEnded {
+    node.driver_tx.send(DriverMsg::SessionEnded {
         peer_node,
         session_gen,
     });
@@ -2532,10 +2995,10 @@ async fn run_peer_routine(
 /// frame.
 pub(super) fn parse_and_verify_part_frame(
     payload: &[u8],
-    coding: &Coding,
-    part_root: [u8; 32],
+    key: &PartProofKey,
     expected_index: u32,
 ) -> Option<VerifiedPart> {
+    let coding = &key.coding;
     // Format: block_id(32) || index(4) || depth(1) || siblings(32*depth) || payload(wire_len(index))
     let mut reader = BoundedReader::new(payload);
     let (_block_id, index) = reader.read::<(BlockHash, LeU32)>().ok()?;
@@ -2552,8 +3015,15 @@ pub(super) fn parse_and_verify_part_frame(
     }
     // The proof check pads the payload to `S` after checking its exact length.
     let wire_payload = reader.bytes(reader.remaining(), "part_payload").ok()?;
-    let enc_id = super::tree::encoding_id(coding);
-    verify_part_proof(coding, &enc_id, &part_root, index, siblings, wire_payload).ok()
+    verify_part_proof(
+        coding,
+        &key.enc_id,
+        &key.part_root,
+        index,
+        siblings,
+        wire_payload,
+    )
+    .ok()
 }
 
 /// Parses `bytes` as exactly one block header, with no trailing bytes.
@@ -2676,6 +3146,8 @@ impl Session {
                 }
                 PeerEvent::WantLate { want_id, .. } => {
                     if let Some(pull) = active_pulls.get_mut(want_id) {
+                        tracing::debug!(target: "bpv1_stage", block_id = %pull.block_id, peer = ?peer_node,
+                            stripe = pull.stripe, want_id, "pull_late");
                         pull.outcome = PullOutcome::Late;
                     }
                 }
@@ -2727,6 +3199,16 @@ fn record_close_metric(cause: Bpv1CloseCause) {
 
 fn record_peer_event(event: &PeerEvent, peer: &NodeId) {
     match event {
+        PeerEvent::WantEnded {
+            block_id,
+            want_id,
+            sent,
+            attributed,
+            reason,
+        } => {
+            tracing::debug!(target: "bpv1_stage", %block_id, ?peer, want_id, sent, attributed,
+                ?reason, "want_end_read");
+        }
         PeerEvent::PartDropped {
             block_id,
             index,
@@ -2802,8 +3284,12 @@ fn record_peer_event(event: &PeerEvent, peer: &NodeId) {
 
 fn record_block_event(event: &BlockEvent) {
     match event {
-        BlockEvent::PushLate { .. } => {
+        BlockEvent::PushLate { peer, block_id } => {
             metrics::counter!("zakura.p2p.bpv1.push.late_released").increment(1);
+            tracing::debug!(target: "bpv1_stage", %block_id, ?peer, "push_late");
+        }
+        BlockEvent::RepairRound { block_id, round } => {
+            tracing::debug!(target: "bpv1_stage", %block_id, round, "repair_round");
         }
         BlockEvent::PartDuplicates { count, .. } => {
             metrics::histogram!("zakura.p2p.bpv1.part.duplicates").record(f64::from(*count));
@@ -2887,15 +3373,6 @@ fn record_block_event(event: &BlockEvent) {
                 BlockOutcome::Fallback => "fallback",
             };
             metrics::counter!("zakura.p2p.bpv1.ladder.outcome", "outcome" => label).increment(1);
-        }
-        BlockEvent::Uploaded {
-            uploaded_bytes,
-            body_bytes,
-            ..
-        } if *body_bytes > 0 => {
-            // Byte counts stay far below 2^53, so the f64 ratio is exact enough.
-            let ratio = *uploaded_bytes as f64 / *body_bytes as f64;
-            metrics::histogram!("zakura.p2p.bpv1.upload.bytes_over_body").record(ratio);
         }
         _ => {}
     }
@@ -2987,6 +3464,261 @@ fn step_block_table(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One driver message for the lane tests: its input's variant and the
+    /// part index or stripe that tells it apart.
+    fn lane_label(msg: &DriverMsg) -> String {
+        let DriverMsg::BlockInput(input) = msg else {
+            return "other".to_string();
+        };
+        match &**input {
+            BlockInput::InsertPart { part, .. } => format!("insert:{}", part.index()),
+            BlockInput::StripeJobDone { stripe, .. } => format!("stripe_done:{stripe}"),
+            BlockInput::PeerAnnounced { indices, .. } => format!("announced:{}", indices[0]),
+            BlockInput::PlanPulls { stripe, .. } => format!("plan:{stripe}"),
+            BlockInput::PushFlagged { indices, .. } => format!("flagged:{}", indices[0]),
+            _ => "other".to_string(),
+        }
+    }
+
+    /// Plan 15 Fix 4.3: stripe results and verified parts take the urgent
+    /// lane with relay flags. Other flags take the normal lane.
+    /// The driver runs every queued urgent input first and keeps each
+    /// lane's order, so one block's inserts and stripe results reach the
+    /// table in the order the sessions and stripe jobs queued them.
+    #[test]
+    fn urgent_lane_keeps_each_blocks_order_ahead_of_normal_inputs() {
+        let encoded = super::super::codec::encode_body(&Profile::W2, &[7u8; 4_096], 1)
+            .expect("a small body encodes");
+        let block_id = block::Hash([9; 32]);
+        let peer = super::super::test_support::node_id(1);
+        let insert = |index: usize| BlockInput::InsertPart {
+            block_id,
+            part: encoded.parts[index].clone(),
+            from_peer: peer,
+            session_gen: 1,
+            auth: PartAuth::Want(1),
+            peer_states: Vec::new(),
+        };
+        let stripe_done = |stripe| BlockInput::StripeJobDone {
+            work_id: super::super::blocks::WorkId(1),
+            block_id,
+            stripe,
+            result: Err(()),
+        };
+        let inputs = vec![
+            BlockInput::PeerAnnounced {
+                peer,
+                block_id,
+                indices: vec![5],
+                peer_states: Vec::new(),
+            },
+            insert(0),
+            BlockInput::PlanPulls {
+                peer,
+                block_id,
+                stripe: 0,
+                peer_states: Vec::new(),
+            },
+            stripe_done(0),
+            BlockInput::PushFlagged {
+                peer,
+                session_gen: 1,
+                block_id,
+                indices: vec![6],
+                relay: false,
+                live: true,
+            },
+            BlockInput::PushFlagged {
+                peer,
+                session_gen: 1,
+                block_id,
+                indices: vec![1],
+                relay: true,
+                live: true,
+            },
+            insert(1),
+            stripe_done(1),
+        ];
+        let (normal_tx, normal) = mpsc::unbounded_channel();
+        let (urgent_tx, urgent) = mpsc::unbounded_channel();
+        let (normal_tx, urgent_tx) = (DriverTx(normal_tx), DriverTx(urgent_tx));
+        for input in inputs {
+            let tx = match DriverLane::of(&input) {
+                DriverLane::Urgent => &urgent_tx,
+                DriverLane::Normal => &normal_tx,
+            };
+            tx.send(DriverMsg::BlockInput(Box::new(input)));
+        }
+        let mut queues = DriverQueues { normal, urgent };
+        let first = queues.normal.try_recv().expect("a normal input is queued");
+        let mut ran = Vec::new();
+        queues.run_batch(first, |queued, lane| {
+            ran.push((lane, lane_label(&queued.msg)));
+        });
+        let urgent = DriverLane::Urgent;
+        let normal = DriverLane::Normal;
+        assert_eq!(
+            ran,
+            [
+                (urgent, "insert:0".to_string()),
+                (urgent, "stripe_done:0".to_string()),
+                (urgent, "flagged:1".to_string()),
+                (urgent, "insert:1".to_string()),
+                (urgent, "stripe_done:1".to_string()),
+                (normal, "announced:5".to_string()),
+                (normal, "plan:0".to_string()),
+                (normal, "flagged:6".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn mixed_batch_bounds_urgent_work_and_keeps_the_dequeued_message() {
+        let (normal_tx, normal) = mpsc::unbounded_channel();
+        let (urgent_tx, urgent) = mpsc::unbounded_channel();
+        let (normal_tx, urgent_tx) = (DriverTx(normal_tx), DriverTx(urgent_tx));
+        normal_tx.send(DriverMsg::WakeTick);
+        for _ in 0..DRIVER_BATCH {
+            urgent_tx.send(DriverMsg::WakeTick);
+        }
+        let mut queues = DriverQueues { normal, urgent };
+        let first = queues.normal.try_recv().unwrap();
+        let mut lanes = Vec::new();
+        queues.run_batch(first, |_, lane| lanes.push(lane));
+        assert_eq!(lanes.len(), DRIVER_BATCH);
+        assert_eq!(lanes.last(), Some(&DriverLane::Normal));
+        assert_eq!(queues.urgent.len(), 1);
+    }
+
+    /// An urgent batch takes every queued urgent input in order and leaves
+    /// the normal queue alone.
+    #[test]
+    fn urgent_batch_runs_only_urgent_inputs_in_order() {
+        let (normal_tx, normal) = mpsc::unbounded_channel();
+        let (urgent_tx, urgent) = mpsc::unbounded_channel();
+        let (normal_tx, urgent_tx) = (DriverTx(normal_tx), DriverTx(urgent_tx));
+        let replay = |session_gen| DriverMsg::ReplayActiveToPeer {
+            peer_node: super::super::test_support::node_id(2),
+            session_gen,
+        };
+        normal_tx.send(replay(10));
+        for session_gen in 1..=3 {
+            urgent_tx.send(replay(session_gen));
+        }
+        let mut queues = DriverQueues { normal, urgent };
+        let first = queues.urgent.try_recv().expect("an urgent input is queued");
+        let mut ran = Vec::new();
+        queues.run_urgent_batch(first, |queued, lane| {
+            if let DriverMsg::ReplayActiveToPeer { session_gen, .. } = queued.msg {
+                ran.push((lane, session_gen));
+            }
+        });
+        let urgent = DriverLane::Urgent;
+        assert_eq!(ran, [(urgent, 1), (urgent, 2), (urgent, 3)]);
+        assert!(queues.normal.try_recv().is_ok());
+    }
+
+    /// F-1008: a table deadline that passes while the driver works through
+    /// a backlog runs after the batch in flight, ahead of the batches queued
+    /// behind it.
+    #[tokio::test(start_paused = true)]
+    async fn a_due_deadline_runs_between_backlogged_batches() {
+        use super::super::{
+            blocks::PENDING_META_AGE,
+            blocks_tests::missing_parent,
+            test_support::{make_envelope, node_id},
+        };
+        let shutdown = CancellationToken::new();
+        let (_service, handle) = Bpv1Service::start(
+            ZakuraBpv1Config::default(),
+            HavePacing::default(),
+            Profile::TINY,
+            zakura_chain::parameters::Network::new_regtest(Default::default()),
+            node_id(1),
+            Bpv1Ports::default(),
+            shutdown.clone(),
+        );
+        let node = &handle.node;
+        // Let the driver reach its select.
+        tokio::task::yield_now().await;
+
+        // Metadata whose parent is missing waits until `PENDING_META_AGE`.
+        {
+            let mut table = node.lock_table();
+            let now = Instant::now();
+            let coding = Profile::TINY.derive_coding(64, 2).unwrap();
+            let received = table.step(
+                now,
+                BlockInput::MetaReceived {
+                    envelope: make_envelope(
+                        block::Hash([0x62; 32]),
+                        coding,
+                        [0xAA; 32],
+                        node_id(2),
+                    ),
+                    from_peer: node_id(2),
+                    session_gen: 1,
+                },
+            );
+            missing_parent(&mut table, now, &received, block::Hash([0x61; 32]));
+            assert_eq!(table.pending_meta_len(), 1);
+        }
+
+        // A full batch, then a probe in the next one.
+        for _ in 0..DRIVER_BATCH {
+            node.driver_tx.send(DriverMsg::WakeTick);
+        }
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        node.driver_tx.send(DriverMsg::Probe(Box::new(move |node| {
+            let _ = seen_tx.send(node.lock_table().pending_meta_len());
+        })));
+        // The deadline passes before the driver takes the first batch.
+        tokio::time::advance(PENDING_META_AGE).await;
+        assert_eq!(
+            seen_rx.await.expect("the driver runs the probe"),
+            0,
+            "the entry ages out before the second batch"
+        );
+        shutdown.cancel();
+    }
+
+    /// Plan 15 Fix 4.2: part writes add to the block's count without a
+    /// driver input, and the count reaches `upload.bytes_over_body` once,
+    /// when the block retires.
+    #[test]
+    fn upload_counts_sum_part_writes_from_admission_to_retirement() {
+        let counts = UploadCounts::default();
+        let block_id = block::Hash([7; 32]);
+        let other = block::Hash([8; 32]);
+        // Writes before admission and of unknown blocks count nothing.
+        counts.add(block_id, 100);
+        counts.add(other, 100);
+        assert_eq!(
+            counts.on_event(&BlockEvent::BlockAdmitted { block_id }),
+            None
+        );
+        counts.add(block_id, 65_536);
+        counts.add(block_id, 65_536);
+        counts.add(other, 1);
+        counts.add(block_id, 1_000);
+        assert_eq!(
+            counts.on_event(&BlockEvent::Uploaded {
+                block_id,
+                body_bytes: 7_902_865,
+            }),
+            Some((132_072, 7_902_865))
+        );
+        assert_eq!(counts.on_event(&BlockEvent::Retired { block_id }), None);
+        // Writes after retirement count nothing and leave no entry behind.
+        counts.add(block_id, 65_536);
+        assert_eq!(counts.open_blocks(), 0);
+        // A proposed block retires without `Uploaded`; its count still closes.
+        counts.on_event(&BlockEvent::BlockAdmitted { block_id: other });
+        counts.add(other, 10);
+        counts.on_event(&BlockEvent::Retired { block_id: other });
+        assert_eq!(counts.open_blocks(), 0);
+    }
 
     #[test]
     fn prepared_body_excludes_the_count_and_exact_coinbase() {
@@ -3117,6 +3849,37 @@ mod tests {
         );
     }
 
+    /// Plan 15 Fix 4.5: a part verified from its wire frame, with the
+    /// block's cached `encoding_id`, equals the proposer's part, including
+    /// the short last part that the check pads with zeros.
+    #[test]
+    fn a_part_verified_from_its_frame_equals_the_proposers_part() {
+        let encoded = super::super::codec::encode_body(&Profile::W2, &[0x5A; 100_003], 3)
+            .expect("the body encodes");
+        let coding = encoded.coding;
+        let key = PartProofKey {
+            coding,
+            part_root: encoded.part_root,
+            enc_id: encoded.encoding_id,
+        };
+        let block_id = block::Hash([3; 32]);
+        let short = encoded
+            .parts
+            .iter()
+            .filter(|part| part.wire_payload().len() < part.payload().len())
+            .count();
+        assert!(short > 0, "the body leaves a short part to pad");
+        for part in &encoded.parts {
+            let frame = super::super::wire::encode_part_frame(block_id, part);
+            let verified = parse_and_verify_part_frame(&frame.payload, &key, part.index())
+                .expect("the proposer's frame verifies");
+            assert_eq!(verified.payload(), part.payload());
+            assert_eq!(verified.wire_payload(), part.wire_payload());
+            assert_eq!(verified.leaf_hash(), part.leaf_hash());
+            assert_eq!(verified.stripe_root(), part.stripe_root());
+        }
+    }
+
     /// A verified part whose session already ended releases its charge, as a
     /// failed proof does; a delivered part keeps it for its insert.
     #[test]
@@ -3132,7 +3895,8 @@ mod tests {
         };
         let peer = NodeId::from_bytes(&[5; 32]);
         let (driver, mut released) = mpsc::unbounded_channel();
-        let releases = |released: &mut mpsc::UnboundedReceiver<DriverMsg>| {
+        let driver = DriverTx(driver);
+        let releases = |released: &mut mpsc::UnboundedReceiver<Queued>| {
             std::iter::from_fn(|| released.try_recv().ok()).count()
         };
 

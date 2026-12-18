@@ -6223,6 +6223,15 @@ async fn spawn_zakura_endpoint_inner(
             "the memory plan needs more than [memory] budget: {shortfall}"
         );
     }
+    for cap in memory_plan.operator_caps.iter().filter(|cap| cap.raised()) {
+        warn!(
+            setting = cap.setting,
+            configured_bytes = cap.configured,
+            cap_bytes = cap.cap,
+            consumer = cap.consumer.label(),
+            "a set legacy byte setting is below its memory consumer's floor, so the plan caps the consumer at the floor"
+        );
+    }
     let limits = memory_plan.local_limits(config);
     if let Some(ranking) = &miner_gateways {
         let always_preferred = ranking.borrow().always_preferred.len();

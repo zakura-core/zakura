@@ -699,6 +699,9 @@ pub struct MemoryPlan {
     pub serving_per_peer_cap: u64,
     /// Tx pending-bytes cap: the mempool cost limit.
     pub tx_cap: u64,
+    /// The consumer caps that set legacy byte settings give. Startup warns
+    /// for each one the plan raised to its consumer's floor.
+    pub operator_caps: Vec<OperatorCap>,
     /// Set when the minimum plan needs more than `B`. The node then runs with
     /// no shared space `S` while every floor and reserve stays funded, so it
     /// can hold more than `B` and the pool reports the live overrun. Startup
@@ -773,6 +776,7 @@ impl MemoryPlan {
             look_ahead_cap: terms.look_ahead_cap,
             serving_per_peer_cap: terms.serving_per_peer_cap,
             tx_cap: terms.cap(Consumer::Tx),
+            operator_caps: terms.operator_caps,
             shortfall,
         })
     }
@@ -916,7 +920,7 @@ impl fmt::Display for MemoryPlan {
 
 /// Every term [`MemoryPlan::size_for_node`] derives from one config (`02 §4`,
 /// `02 §8`).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct PlanTerms {
     connection_cap: usize,
     min_connections: usize,
@@ -926,6 +930,67 @@ struct PlanTerms {
     consumers: [ConsumerSpec; Consumer::COUNT],
     look_ahead_cap: u64,
     serving_per_peer_cap: u64,
+    operator_caps: Vec<OperatorCap>,
+}
+
+/// A bulk consumer's cap that an operator's legacy byte setting sets (`02
+/// §8`). Where several set one consumer's cap, the smallest applies.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OperatorCap {
+    /// TOML setting path.
+    pub setting: &'static str,
+    /// The consumer the setting caps.
+    pub consumer: Consumer,
+    /// The value the operator set.
+    pub configured: u64,
+    /// The cap the setting gives: the set value, raised to the consumer's
+    /// floor.
+    pub cap: u64,
+}
+
+impl OperatorCap {
+    /// Whether the plan raised the set value to the consumer's floor.
+    pub const fn raised(&self) -> bool {
+        self.cap > self.configured
+    }
+}
+
+/// The consumer caps that `config`'s set legacy byte settings give, each
+/// raised to its consumer's floor: `node_serve_output_bytes` caps
+/// `Consumer::Serving`, and `max_inflight_block_bytes` caps
+/// `Consumer::BlockSync`. Neither brings back a static node gate (#1888).
+fn operator_caps(config: &Config, floor_block_sync: u64, floor_serving: u64) -> Vec<OperatorCap> {
+    let zakura = &config.zakura;
+    [
+        (
+            "[network.zakura.block_sync] node_serve_output_bytes",
+            zakura.block_sync.node_serve_output_bytes,
+            Consumer::Serving,
+            floor_serving,
+        ),
+        (
+            "[network.zakura.header_sync] node_serve_output_bytes",
+            zakura.header_sync.node_serve_output_bytes,
+            Consumer::Serving,
+            floor_serving,
+        ),
+        (
+            "[network.zakura.block_sync] max_inflight_block_bytes",
+            zakura.block_sync.max_inflight_block_bytes,
+            Consumer::BlockSync,
+            floor_block_sync,
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(setting, configured, consumer, floor)| {
+        configured.map(|configured| OperatorCap {
+            setting,
+            consumer,
+            configured,
+            cap: configured.max(floor),
+        })
+    })
+    .collect()
 }
 
 impl PlanTerms {
@@ -1045,7 +1110,6 @@ impl PlanTerms {
             .max(floor_block_sync);
         let block_sync_inflight_cap =
             (admitted_cap as u64).saturating_mul(config.zakura.block_sync.bbr_max_cwnd_bytes);
-        let cap_block_sync = block_sync_inflight_cap.saturating_add(look_ahead_cap);
 
         // Serving queues block responses and header pages, so its floor holds
         // the larger of the two even when `S` is 0.
@@ -1053,7 +1117,21 @@ impl PlanTerms {
         let serving_per_peer_cap = DEFAULT_ZAKURA_SEND_WINDOW
             .saturating_add(SERVE_PEER_OUTPUT_BYTES)
             .max(floor_serving);
-        let cap_serving = (admitted_cap as u64).saturating_mul(serving_per_peer_cap);
+
+        // A legacy byte setting the operator set caps its consumer instead
+        // of the derived cap (`02 §8`: operator overrides win).
+        let operator_caps = operator_caps(config, floor_block_sync, floor_serving);
+        let operator_cap = |consumer| {
+            operator_caps
+                .iter()
+                .filter(|cap| cap.consumer == consumer)
+                .map(|cap| cap.cap)
+                .min()
+        };
+        let cap_block_sync = operator_cap(Consumer::BlockSync)
+            .unwrap_or_else(|| block_sync_inflight_cap.saturating_add(look_ahead_cap));
+        let cap_serving = operator_cap(Consumer::Serving)
+            .unwrap_or_else(|| (admitted_cap as u64).saturating_mul(serving_per_peer_cap));
 
         // The floor funds `min_connections` connections that each run every
         // reactor, because admission funds every reactor a peer supports
@@ -1108,6 +1186,7 @@ impl PlanTerms {
             consumers,
             look_ahead_cap,
             serving_per_peer_cap,
+            operator_caps,
         }
     }
 
@@ -1493,6 +1572,66 @@ mod tests {
         assert_eq!(plan.consumer_spec(Consumer::Sessions).cap, admitted_cost);
         assert_eq!(plan.sessions_share, admitted_cost);
         assert_eq!(plan.planned_full_connections, plan.connection_cap);
+    }
+
+    /// Decision D3: a set `node_serve_output_bytes` caps `Consumer::Serving`
+    /// and a set `max_inflight_block_bytes` caps `Consumer::BlockSync`. A
+    /// value below the consumer's floor caps it at the floor, and the plan
+    /// says so for startup to warn. Unset settings leave the derived caps.
+    #[test]
+    fn set_legacy_byte_settings_cap_their_consumers_at_or_above_the_floor() {
+        let budget = 64 * GIB;
+        let unset = zakura_cfg(&Network::Mainnet);
+        let derived = MemoryPlan::size(budget, &unset, &Network::Mainnet).expect("sizes");
+        assert!(derived.operator_caps.is_empty());
+
+        for (consumer, set) in [
+            (
+                Consumer::Serving,
+                (|config: &mut Config, bytes| {
+                    config.zakura.block_sync.node_serve_output_bytes = Some(bytes);
+                }) as fn(&mut Config, u64),
+            ),
+            (Consumer::Serving, |config, bytes| {
+                config.zakura.header_sync.node_serve_output_bytes = Some(bytes);
+            }),
+            (Consumer::BlockSync, |config, bytes| {
+                config.zakura.block_sync.max_inflight_block_bytes = Some(bytes);
+            }),
+        ] {
+            let spec = derived.consumer_spec(consumer);
+            let between = spec.floor + (spec.cap - spec.floor) / 2;
+            for (configured, cap, raised) in [
+                (between, between, false),
+                (spec.floor / 2, spec.floor, true),
+            ] {
+                let mut config = unset.clone();
+                set(&mut config, configured);
+                let plan = MemoryPlan::size(budget, &config, &Network::Mainnet).expect("sizes");
+                assert_eq!(plan.consumer_spec(consumer).cap, cap, "{consumer:?}");
+                let [operator_cap] = plan.operator_caps.as_slice() else {
+                    panic!("one set setting gives one cap");
+                };
+                assert_eq!(operator_cap.consumer, consumer);
+                assert_eq!(operator_cap.configured, configured);
+                assert_eq!(operator_cap.raised(), raised);
+                for other in Consumer::BULK.into_iter().filter(|c| *c != consumer) {
+                    assert_eq!(
+                        plan.consumer_spec(other).cap,
+                        derived.consumer_spec(other).cap,
+                        "{other:?}"
+                    );
+                }
+            }
+        }
+
+        // Both serving settings cap one consumer, and the smaller applies.
+        let floor = derived.consumer_spec(Consumer::Serving).floor;
+        let mut config = unset;
+        config.zakura.block_sync.node_serve_output_bytes = Some(floor * 3);
+        config.zakura.header_sync.node_serve_output_bytes = Some(floor * 2);
+        let plan = MemoryPlan::size(budget, &config, &Network::Mainnet).expect("sizes");
+        assert_eq!(plan.consumer_spec(Consumer::Serving).cap, floor * 2);
     }
 
     /// The reserve funds one full connection per held place, but never

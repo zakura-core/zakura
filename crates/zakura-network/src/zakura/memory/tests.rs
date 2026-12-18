@@ -1283,6 +1283,49 @@ async fn woken_waiter_that_does_not_fit_passes_its_turn_on() {
     assert!(!pool.snapshot().consumers[Consumer::BlockSync.index()].waiting);
 }
 
+/// A waiter cancelled after its wakeup but before it runs passes its turn
+/// on. Its `Notify` forwards the wakeup only within its own class, so
+/// without that a waiter of the other class sleeps until the next change.
+#[tokio::test]
+async fn a_waiter_cancelled_after_its_wakeup_passes_its_turn_on() {
+    // BlockSync's protected share is 5 MiB, below its 8 MiB cap.
+    let pool = MemoryPool::new(two_bulk_config(8 * MIB));
+    let _holder = pool
+        .try_acquire(Consumer::BlockSync, None, 2 * MIB)
+        .expect("BlockSync fits below its share");
+
+    // Below its share, a 7 MiB request waits on BlockSync's own cap.
+    let below = {
+        let pool = pool.clone();
+        tokio::spawn(async move { pool.acquire(Consumer::BlockSync, None, 7 * MIB).await })
+    };
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    // At or above its share, a 3 MiB request waits on the cap too.
+    let above_share = pool
+        .try_acquire(Consumer::BlockSync, None, 4 * MIB)
+        .expect("BlockSync borrows up to its cap");
+    let above = {
+        let pool = pool.clone();
+        tokio::spawn(async move { pool.acquire(Consumer::BlockSync, None, 3 * MIB).await })
+    };
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!below.is_finished() && !above.is_finished());
+
+    // The release starts a round that wakes the below-share waiter first.
+    // It is cancelled before it runs, and only the 3 MiB request fits.
+    drop(above_share);
+    below.abort();
+    let lease = joined(above, "the cancelled waiter's turn reaches the other class")
+        .await
+        .expect("the above-share waiter gets its lease");
+    assert_eq!(lease.bytes(), 3 * MIB);
+    assert!(below.await.is_err_and(|error| error.is_cancelled()));
+}
+
 /// `mem-15`'s labels: a split or moved lease keeps its height, a regrant
 /// from zero reports it again, and a move that leaves bytes behind clears
 /// the source's height.

@@ -723,8 +723,9 @@ impl MemoryPoolMachine {
         wake
     }
 
-    /// Wake `consumer`'s next waiter due a turn in the current round. A woken
-    /// waiter calls this once it has tried, whatever the outcome.
+    /// Wake `consumer`'s next waiter due a turn in the current round. A
+    /// waiter that may hold a turn calls this after each retry, whatever the
+    /// outcome, and when it leaves, so a lost wakeup never ends the round.
     pub fn take_turn(&mut self, consumer: Consumer) -> Wake {
         let mut wake = Wake::default();
         let state = &mut self.consumers[consumer.index()];
@@ -1587,9 +1588,14 @@ impl MemoryPool {
             pool: self,
             slot: None,
         };
-        let mut woken = false;
+        let mut retry = false;
         loop {
-            let (attempt, version) = self.attempt(request, &mut registration.slot, woken);
+            let (attempt, version) = self.attempt(request, &mut registration.slot, retry);
+            // From here on this waiter may hold a turn. `enable` consumes a
+            // wakeup that landed before it, and dropping `notified` after
+            // the version check leaves a later wakeup in this class's
+            // `Notify`. Neither passes the turn on, so every retry does.
+            retry = true;
             let class = match attempt {
                 Attempt::Granted(lease) => return Ok(lease),
                 Attempt::Final(reason) => return Err(reason),
@@ -1600,25 +1606,27 @@ impl MemoryPool {
             notified.as_mut().enable();
             // A wakeup between the attempt and `enable` bumped the version.
             if self.capacity_version() != version {
-                woken = false;
                 continue;
             }
             zakura_rt::select! {
                 biased;
                 reason = &mut stop => return Err(reason),
-                () = notified => woken = true,
+                () = notified => {}
             }
         }
     }
 
     /// One attempt of [`Self::wait_for_lease`]. Updates `slot` under the same
-    /// lock as the decision, passes the turn on when a wakeup caused this
-    /// attempt, and returns the capacity version that lock saw.
+    /// lock as the decision, passes a turn on when `retry` says this waiter
+    /// may hold one, and returns the capacity version that lock saw.
+    ///
+    /// A spare turn only wakes the next waiter early: `turns` still bounds
+    /// the round.
     fn attempt(
         &self,
         request: &Request<'_>,
         slot: &mut Option<WaitSlot>,
-        woken: bool,
+        retry: bool,
     ) -> (Attempt, u64) {
         self.with_state(|state, effects| {
             let version = self.inner.capacity_version.load(Ordering::Acquire);
@@ -1663,7 +1671,7 @@ impl MemoryPool {
             if let Some(target) = request.serving {
                 state.serving.remove_if_idle(target.peer);
             }
-            if woken {
+            if retry {
                 effects
                     .wake
                     .merge(state.machine.take_turn(request.consumer));
@@ -1907,8 +1915,14 @@ struct WaitRegistration<'a> {
 impl Drop for WaitRegistration<'_> {
     fn drop(&mut self) {
         if let Some(slot) = self.slot.take() {
-            // Rule 3 may have held consumers back for this waiter.
-            self.pool.with_state(|state, _| state.remove_slot(&slot));
+            // Rule 3 may have held consumers back for this waiter. A waiter
+            // that stops or is cancelled may hold a turn it never passed on.
+            // Its `Notify` forwards an unread wakeup only within its own
+            // class, so the next turn passes on here.
+            self.pool.with_state(|state, effects| {
+                state.remove_slot(&slot);
+                effects.wake.merge(state.machine.take_turn(slot.consumer));
+            });
         }
     }
 }

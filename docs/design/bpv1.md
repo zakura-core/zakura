@@ -140,12 +140,13 @@ keeps a proposer that drops its own outbound packets from blaming its
 peers. Each late pull or push deadline adds one to the peer's score, however
 many parts it covers. The score halves every 90 s, and each miss halves the
 peer's recent delivery rate. The pull planner
-divides each peer's rate by `1 + 8 × loss + 0.5 × misses`, ranks arrivals in
+uses `rate / (1 + 8 × excess loss + 0.5 × misses)` only to rank suppliers.
+It keeps the measured rate for deadlines and pull limits. It ranks arrivals in
 2 ms steps, prefers healthy peers within a step, and breaks the remaining
 ties in each node's own random order, so nearby receivers spread over equal
 suppliers. Under `spread`, the proposer leaves degraded holders out while the
-healthy ones suffice, but at most `max_degraded_holder_fraction` of them,
-default 0.2, the worst first. The `seed_plan_audit` trace line counts the
+healthy ones suffice, but at most `max_degraded_holder_ppm` of them,
+default 200,000 ppm (20%), the worst first. The `seed_plan_audit` trace line counts the
 exclusions of each block. The planner never asks a second peer for a part whose
 copy waits for its proof. Pipelined pulls (`pipeline_pulls`) keep an arrived
 part owed while the node holds four times `verify_concurrency` unverified

@@ -1571,15 +1571,17 @@ restore a margin of `floor(δ / cap)` holders, but a node's first `k` of
 A proposer MAY also choose holders under a holder policy. The default
 `holder_policy = "spread"` setting admits near, low-loss neighbours first, as
 many as there are pushed parts. It prices each holder's fanout to every
-expected recipient with the locally observed path loss, at no more than a
+expected recipient with the loss above the median peer loss, at no more than a
 fixed aggregate egress rate. It deals the pushed parts slot by slot across the
 stripes and queues the seeds of the longest links first. The cap and deal-2
-stay as above, so bpv1-67 holds and nodes interoperate. Under `spread`, the
+stay as above, so bpv1-67 holds and nodes interoperate. The proposer applies
+the same seed time cutoff as `legacy` when the remaining peers cover each
+stripe at three parts per peer and number at least `k / 2`. Under `spread`, the
 proposer leaves out degraded neighbours, whose path loss exceeds the median
 peer loss by more than `holder_max_loss_ppm` or who recently missed three
 pull or push deadlines, when the healthy neighbours number at least `k / 2`
 and can push every stripe at three parts or fewer each. It leaves out at most
-`max_degraded_holder_fraction` of the eligible neighbours, the worst by
+`max_degraded_holder_ppm` of the eligible neighbours, the worst by
 excess loss and then by recent misses.
 
 A direct copy carries the push flag only, so it never starts a second holder
@@ -1736,7 +1738,7 @@ registry.
 | `Have` initial group; `advert_delay` | main's `advert_window_full_block` (32) to `advert_window_small_block` (64) by body size; 500 ms | Main's block gossip settings (decision-26). BPv1 adds no setting. |
 | `TIE_BUCKET` | 2 ms | Supplier arrivals within one step tie. Healthy peers win a tie, then the peer that owes fewer bytes, then each node's own random order. |
 | `MISS_HALF_LIFE`; `DEGRADED_MISSES` | 90 s; 3 misses | Experimental. Each late pull or push deadline adds one miss. A peer at three decayed misses is degraded. |
-| `holder_max_loss_ppm`; `max_degraded_holder_fraction` | 25,000 ppm above the median peer loss; 0.2 | Experimental. When a peer is degraded by loss, and the largest share of `spread`'s holders the proposer leaves out for it. |
+| `holder_max_loss_ppm`; `max_degraded_holder_ppm` | 25,000 ppm above the median peer loss; 200,000 ppm (20%) | Experimental. When a peer is degraded by loss, and the largest share of `spread`'s holders the proposer leaves out for it. |
 | `HOLDER_EGRESS_BYTES_PER_SEC` | 80 MB/s | Experimental. The most fanout bandwidth `spread` assumes for one holder. |
 | `NEARBY_RESCUE_TAIL_PARTS`; nearby RTT limit | 4 parts; 50 ms | Experimental. The nearby rescue takes over distant pushes and races distant `Want`s once a stripe needs at most this many parts, at most this many raced `Want`s per plan. A peer above the RTT limit is distant. |
 | Proof backlog guard | 4 × `verify_concurrency` unverified parts | Experimental. At or above it, an arrived part keeps its pull room until its proof finishes, and the nearby rescue takes over no distant push outside repair. |

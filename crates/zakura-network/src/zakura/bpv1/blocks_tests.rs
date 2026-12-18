@@ -7438,6 +7438,28 @@ fn nearby_rescue_races_distant_pull_claims_in_the_tail() {
     );
 }
 
+#[test]
+fn proof_queue_time_does_not_count_against_a_holder() {
+    let now = Instant::now();
+    let encoded = encode_body(&Profile::TINY, &[0x63; 128], 2).unwrap();
+    let id = block::Hash([0x63; 32]);
+    let holder = node_id(40);
+    let mut table = BlockTable::new(nearby_config(25));
+    admit(&mut table, now, id, encoded.coding, encoded.part_root);
+    observe(&mut table, now, holder, 10, 10_000_000);
+    flag_push(&mut table, now, holder, id, vec![0], false);
+    table
+        .charge_part(now, &id, 0, holder, 1, u64::from(encoded.coding.part_bytes))
+        .unwrap();
+    let step = tick(&mut table, now + Duration::from_secs(1), &[]);
+    assert!(!step
+        .events
+        .iter()
+        .any(|e| matches!(e, BlockEvent::PushLate { .. })));
+    assert_eq!(table.paths().decayed_misses_milli(&holder), 0);
+    table.assert_invariants();
+}
+
 /// A push the nearby rescue takes over still has its deadline. The distant
 /// holder counts as tried for the slot, so a late nearby pull reopens the
 /// slot to other peers only. If the holder's copy is still missing at its
@@ -7775,8 +7797,15 @@ fn peer_paths_ewma_and_miss_decay_demote_degraded_supplier() {
     }
     paths.tick(t0);
     let part = 65_536;
-    let at = |paths: &PeerPaths, peer: NodeId| paths.pull_arrival(&peer, 0, part, t0).at;
+    let at = |paths: &PeerPaths, peer: NodeId| {
+        let arrival = paths.pull_arrival(&peer, 0, part, t0);
+        paths.ranked_duration(&peer, &arrival, part)
+    };
     assert_eq!(at(&paths, fast), at(&paths, missed));
+    assert_eq!(
+        paths.pull_arrival(&lossy, 0, part, t0),
+        paths.pull_arrival(&fast, 0, part, t0)
+    );
     assert!(!paths.is_degraded(&fast), "0.1% loss is healthy");
     assert!(paths.is_degraded(&lossy), "5% loss exceeds 2.5%");
     assert!(

@@ -255,7 +255,20 @@ fn stripe_leaves_with_precomputed(
     };
     #[cfg(not(zakura_sim))]
     if part_len >= PARALLEL_MIN_LEAF_BYTES {
-        return (0..width).into_par_iter().map(leaf).collect();
+        // Cached leaves and padding need no payload hash. Give each
+        // parallel job at least a quarter of the tree.
+        let cached = precomputed_leaves
+            .iter()
+            .take(payloads.len())
+            .flatten()
+            .count();
+        if payloads.len() - cached >= 4 && rayon::current_num_threads() > 1 {
+            return (0..width)
+                .into_par_iter()
+                .with_min_len((width as usize).div_ceil(4))
+                .map(leaf)
+                .collect();
+        }
     }
     (0..width).map(leaf).collect()
 }

@@ -753,8 +753,8 @@ fn restored_source_part_with_a_nonzero_tail_fails_reencode_check() {
     // A malicious proposer commits a consistent codeword whose trimmed source
     // part has nonzero bytes past its wire length. That part never verifies on
     // the wire, so every node restores it from parity.
-    let body = vec![0x5Au8; 10];
-    let encoded = encode_body(&Profile::TINY, &body, 2).expect("encode succeeds");
+    let body = vec![0x5Au8; 1_990_000];
+    let encoded = encode_body(&Profile::W2, &body, 2).expect("encode succeeds");
     let coding = encoded.coding;
     assert_eq!(coding.stripes, 1);
     let k = coding.k as usize;
@@ -792,8 +792,12 @@ fn restored_source_part_with_a_nonzero_tail_fails_reencode_check() {
         }
     }
 
-    let result = decode_and_check_stripe(&coding, &enc_id, 0, &held);
-    assert_eq!(result.unwrap_err(), CodecError::CodewordCheckFailed);
+    assert!(coding.wire_len(trimmed as u32).unwrap() > coding.part_bytes * 3 / 4);
+    for columns in [1, 4] {
+        let result =
+            super::codec::decode_and_check_stripe_in_columns(&coding, &enc_id, 0, &held, columns);
+        assert_eq!(result.unwrap_err(), CodecError::CodewordCheckFailed);
+    }
 }
 
 #[test]
@@ -1090,6 +1094,42 @@ fn fifo_queue_rotates_holder_push_stripes_per_peer() {
     assert_eq!(order(0), [0, 1, 2]);
     assert_eq!(order(1), [2, 0, 1]);
     assert_eq!(order(2), [1, 2, 0]);
+}
+
+#[test]
+fn holder_rotation_preserves_reply_priority() {
+    let block_id = zakura_chain::block::Hash([1; 32]);
+    let encoded = encode_body(&Profile::TINY, &[7u8; 64], 2).unwrap();
+    let part = encoded.parts[0].clone();
+    let mut queue = Bpv1FifoQueue::default();
+    for stripe in [0, 1] {
+        queue.push_holder_interleaved(
+            DataQueueItem::FlaggedPart {
+                block_id,
+                stripe,
+                part: part.clone(),
+                flags: HaveFlags::Push,
+                form: HaveForm::List,
+                holder_push: true,
+            },
+            1,
+            2,
+        );
+    }
+    queue.push_back(DataQueueItem::Part {
+        block_id,
+        stripe: 0,
+        part,
+    });
+    assert!(matches!(
+        queue.pop_for_write(),
+        Some(DataQueueItem::Part { .. })
+    ));
+    for expected in [1, 0] {
+        assert!(
+            matches!(queue.pop_for_write(), Some(DataQueueItem::FlaggedPart { stripe, .. }) if stripe == expected)
+        );
+    }
 }
 
 #[test]

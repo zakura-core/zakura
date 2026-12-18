@@ -326,7 +326,7 @@ impl PeerPaths {
 
     /// `rate` scaled by `peer`'s loss and recent misses ([`effective_rate`]).
     fn penalized(&self, peer: &NodeId, rate: u64) -> u64 {
-        let loss = self.get(peer).and_then(|path| path.loss_ppm).unwrap_or(0);
+        let loss = self.excess_loss_ppm(peer);
         effective_rate(rate, loss, self.decayed_misses_milli(peer))
     }
 
@@ -457,15 +457,17 @@ impl PeerPaths {
         now: Instant,
     ) -> Arrival {
         let (rtt, rate_bps) = self.resolve(peer, direction);
-        let rate_bps = match direction {
-            PathDirection::Pull => self.penalized(peer, rate_bps),
-            PathDirection::Seed => rate_bps,
-        };
         Arrival {
             at: now + arrival_duration(rtt, ahead_bytes.saturating_add(bytes), rate_bps),
             rtt,
             rate_bps,
         }
+    }
+
+    /// Only supplier selection discounts the measured rate. Deadlines
+    /// and the pull window use the original arrival estimate.
+    pub(super) fn ranked_duration(&self, peer: &NodeId, arrival: &Arrival, bytes: u64) -> Duration {
+        arrival_duration(arrival.rtt, bytes, self.penalized(peer, arrival.rate_bps))
     }
 
     /// When `bytes` pulled from `peer` behind `ahead_bytes` would arrive.

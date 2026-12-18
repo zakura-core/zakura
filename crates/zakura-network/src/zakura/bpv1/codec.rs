@@ -85,7 +85,7 @@ pub fn encode_body(
 /// after an all-systematic assembly (decision-10). A padding source part
 /// (decision-18) needs no entry in `held`: the layout fixes it as zeros.
 ///
-/// Parts of at least [`PARALLEL_MIN_PART_BYTES`] split into [`COLUMNS`]
+/// Parts of at least [`PARALLEL_MIN_PART_BYTES`] split into up to [`COLUMNS`]
 /// columns, which decode and re-encode in parallel on rayon's global pool.
 /// Shorter parts code as one column on the calling thread.
 pub fn decode_and_check_stripe(
@@ -94,23 +94,27 @@ pub fn decode_and_check_stripe(
     stripe: u32,
     held: &[Option<VerifiedPart>],
 ) -> Result<Vec<VerifiedPart>, CodecError> {
-    // Widening u32 to usize is lossless on supported targets.
+    #[cfg(zakura_sim)]
+    let columns = 1;
+    #[cfg(not(zakura_sim))]
     let columns = if (coding.part_bytes as usize) < PARALLEL_MIN_PART_BYTES {
         1
     } else {
-        COLUMNS
+        COLUMNS.min(rayon::current_num_threads())
     };
     decode_and_check_stripe_in_columns(coding, enc_id, stripe, held, columns)
 }
 
-/// Parts at least this long split into [`COLUMNS`] columns that code in
+/// Parts at least this long split into up to [`COLUMNS`] columns that code in
 /// parallel. Below it, the split costs more than the parallel work saves.
+#[cfg(not(zakura_sim))]
 const PARALLEL_MIN_PART_BYTES: usize = 16 * 1024;
 
 /// Columns a long part splits into. At the 65,536-byte part size, each column
 /// codes 16,384 bytes, which the codec codes about as fast per byte as the
 /// whole part. Eight columns checked an 8 MB stripe faster on 8 idle threads,
 /// but slower on 2. Fleet nodes share their cores with a miner.
+#[cfg(not(zakura_sim))]
 const COLUMNS: usize = 4;
 
 /// Bytes in one block of the codec's shard layout. The codec codes every

@@ -639,7 +639,10 @@ at fork tag `zakura-iroh-v1.1.0-rc.1`, and it keeps their MIT/Apache-2.0 notices
     that already left, and the connection counts them as sent and keeps the
     rest of the transmit (SOCK-6). **Changed in 0.48.**
     Three segmented sends in a row that fail with `EIO` disable GSO on that
-    socket for good; a segmented send that succeeds resets the count.
+    socket for good; a segmented send that succeeds resets the count. Once
+    GSO is off, a transmit that still carries a segment size, such as the
+    rest of one the socket blocked part-way, goes out one datagram at a time
+    without a segmented try.
     **Changed in 0.42.**
   - `recvmmsg` with `UDP_GRO`, up to 32 messages per call, splitting each
     GRO batch by the reported segment size. Each message has its own 64 KiB
@@ -1318,7 +1321,7 @@ These are not configurable. Changing one needs a spec change.
 | `zakura.quic.socket.recv_truncated` | counter | Datagrams dropped for `MSG_TRUNC` or `MSG_CTRUNC` (SOCK-13) |
 | `zakura.quic.socket.send_dropped` / `.send_errors` | counter | Sends dropped for a droppable error (an oversized MTU probe or a vanished source address), and other send errors |
 | `zakura.quic.socket.send_wouldblock` | counter | Connection transmits the socket refused with `WouldBlock`, in whole or after some datagrams left (SOCK-6) |
-| `zakura.quic.socket.max_burst_datagrams` | gauge | The most datagrams one connection handed the socket in one transmit pass during the last 10 s flush interval |
+| `zakura.quic.socket.max_burst_datagrams{family}` | gauge | The most datagrams one connection handed the socket in one transmit pass during the last 10 s flush interval; `family` is the socket's `ipv4` or `ipv6` |
 | `zakura.quic.socket.gso_eio` | counter | Segmented sends that failed with `EIO` and went out again unsegmented (SOCK-13) |
 | `zakura.quic.endpoint.queue_drops` | counter | Datagrams dropped at a full connection queue (DRV-3) |
 | `zakura.quic.network_changes` | counter | SOCK-12 interface changes passed to connections |
@@ -1509,9 +1512,10 @@ The public surface of `zakura-quic`. Changing it is a semver change of the crate
   3. wait for every connection to drain, for at most 3 s;
   4. drop the sockets.
 
-  An endpoint task that hasn't stopped 1 s after the drain bound is aborted,
-  and dropping the task closes its socket, so `shutdown` never returns with a
-  socket still bound.
+  Step 4 waits up to 1 s for connection tasks to drop their handles to the
+  socket, so the port is free when `shutdown` returns. An endpoint task that
+  hasn't stopped 2 s after the drain bound is aborted, and dropping the task
+  gives up its handle to the socket.
 
   Dropping the last `QuicEndpoint` handle without `shutdown` MUST still stop
   accepting, close every connection with code 0 and free the sockets.
@@ -1536,7 +1540,8 @@ The public surface of `zakura-quic`. Changing it is a semver change of the crate
     queued datagram bytes and queue drops (DRV-3), the peer's open streams,
     the current limits, received UDP and frame counters (ACK, PING, STREAM,
     `DATA_BLOCKED`, `STREAM_DATA_BLOCKED`, `RESET_STREAM` and the rest),
-    send errors, and the packets sent and declared lost on the current path.
+    send errors, and the packets sent and declared lost since the connection
+    opened, across path migrations.
     **Changed in 0.48.**
   - `quinn-proto` 0.11 exposes neither the unread bytes in its receive
     buffers nor a runtime per-stream receive window. The receive windows bound
@@ -3103,11 +3108,16 @@ Changed:
   millisecond. The rebind always waits for that wake-up (V12 F-1006).
 - **SOCK-13.** A retried datagram the socket refuses with `WouldBlock` ends
   the send with an error that names the bytes already sent. The connection
-  counts them as sent and keeps the rest instead of dropping it.
+  counts them as sent and keeps the rest instead of dropping it. Once GSO is
+  off, the kept rest skips the segmented try.
 - **OBS-1.** `send_dropped` no longer counts a refused GSO retry. New
   metrics: `zakura.quic.socket.send_wouldblock` and
-  `zakura.quic.socket.max_burst_datagrams`.
-- **API-9.** `ConnLoad` holds `path_sent_packets` and `path_lost_packets`.
+  `zakura.quic.socket.max_burst_datagrams`, labelled by socket family.
+- **API-7.** Step 4 waits up to 1 s for connection tasks to drop their
+  socket handles before `shutdown` answers, and the abort bound grows by
+  that second.
+- **API-9.** `ConnLoad` holds `path_sent_packets` and `path_lost_packets`,
+  counted over the connection's life.
 - **§16.** The GSO fallback row covers a retry the socket blocks part-way.
   New rows: a per-stream write-ahead, and a rebind that waits for the old
   socket to close.

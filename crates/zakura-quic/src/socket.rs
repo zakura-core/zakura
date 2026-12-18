@@ -41,6 +41,9 @@ const MAX_GSO_SEGMENTS: usize = 10;
 /// segmenting (SOCK-13).
 #[cfg(any(target_os = "linux", all(test, unix)))]
 const GSO_EIO_LIMIT: u8 = 3;
+/// The longest a rebind or shutdown waits for connection tasks to drop their
+/// handles to a closed socket (SOCK-9, API-7).
+pub(crate) const RELEASE_WAIT: Duration = Duration::from_secs(1);
 
 /// The effective socket buffer sizes read back after bind (SOCK-3).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -305,8 +308,9 @@ impl Gso {
     }
 
     /// Sends `transmit` through `send`, which makes one system call. A
-    /// segmented batch that fails with `EIO` goes out again unsegmented
-    /// through the same `send`, so it keeps its source address and
+    /// segmented batch goes out one datagram at a time through the same
+    /// `send` when its segmented send fails with `EIO`, or at once if
+    /// segmenting has stopped. Either way it keeps its source address and
     /// don't-fragment option.
     ///
     /// A retry the socket refuses returns `WouldBlock`, so the caller keeps
@@ -326,22 +330,26 @@ impl Gso {
         else {
             return send(transmit, contents);
         };
-        let error = match send(transmit, contents) {
-            Err(error) if is_eio(&error) => error,
-            other => {
-                if other.is_ok() {
-                    self.eio_streak.store(0, Ordering::Relaxed);
+        // A batch can still carry a segment size after segmenting stopped:
+        // the rest of a transmit the socket blocked part-way keeps it.
+        if self.enabled() {
+            let error = match send(transmit, contents) {
+                Err(error) if is_eio(&error) => error,
+                other => {
+                    if other.is_ok() {
+                        self.eio_streak.store(0, Ordering::Relaxed);
+                    }
+                    return other;
                 }
-                return other;
+            };
+            metrics::counter!("zakura.quic.socket.gso_eio").increment(1);
+            let streak = self
+                .eio_streak
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1);
+            if streak >= GSO_EIO_LIMIT && self.enabled.swap(false, Ordering::Relaxed) {
+                tracing::info!(target: "zakura_quic", %error, streak, "disabling GSO after repeated EIO");
             }
-        };
-        metrics::counter!("zakura.quic.socket.gso_eio").increment(1);
-        let streak = self
-            .eio_streak
-            .fetch_add(1, Ordering::Relaxed)
-            .saturating_add(1);
-        if streak >= GSO_EIO_LIMIT && self.enabled.swap(false, Ordering::Relaxed) {
-            tracing::info!(target: "zakura_quic", %error, streak, "disabling GSO after repeated EIO");
         }
         let mut sent_bytes = 0;
         for datagram in contents.chunks(segment) {
@@ -681,11 +689,19 @@ impl<S: UdpIo> SocketCell<S> {
 
     /// Closes the socket for good once its last in-flight user lets go.
     pub(crate) fn close(&self) {
-        self.current
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        self.generation.send_modify(|generation| *generation += 1);
+        self.take();
+    }
+
+    /// Closes the socket for good and waits up to [`RELEASE_WAIT`] for its
+    /// last users to let go, so its port is free once this returns.
+    pub(crate) async fn close_and_wait(&self) {
+        if let Some(released) = self.take() {
+            // The last handle's drop closes the socket and then stores a
+            // permit in `released`. Wait for that permit whoever drops last:
+            // a zero strong count only says the drop started, not that the
+            // socket closed (SOCK-9).
+            let _ = zakura_rt::time::timeout(RELEASE_WAIT, released.notified()).await;
+        }
     }
 
     /// Changes whenever the socket is taken or replaced.
@@ -693,27 +709,29 @@ impl<S: UdpIo> SocketCell<S> {
         self.generation.subscribe()
     }
 
-    /// Closes the current socket, waits up to 1 s for its last users to let
-    /// go, and installs the socket `rebind` returns.
+    /// Closes the current socket, waits up to [`RELEASE_WAIT`] for its last
+    /// users to let go, and installs the socket `rebind` returns.
     pub(crate) async fn replace(&self, rebind: impl FnOnce() -> io::Result<S>) -> io::Result<()> {
-        let old = self
+        self.close_and_wait().await;
+        let io = rebind()?;
+        *self.current.lock().unwrap_or_else(PoisonError::into_inner) = Some(SocketHandle::new(io));
+        self.generation.send_modify(|generation| *generation += 1);
+        Ok(())
+    }
+
+    /// Empties the cell and drops its handle to the socket. Returns what the
+    /// socket's last handle notifies once it has closed the socket, or `None`
+    /// if the cell was already empty.
+    fn take(&self) -> Option<Arc<Notify>> {
+        let current = self
             .current
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         self.generation.send_modify(|generation| *generation += 1);
-        if let Some((old, released)) = old {
-            drop(old);
-            // The last handle's drop closes the socket and then stores a
-            // permit in `released`. Wait for that permit whoever drops last:
-            // a zero strong count only says the drop started, not that the
-            // socket closed (SOCK-9).
-            let _ = zakura_rt::time::timeout(Duration::from_secs(1), released.notified()).await;
-        }
-        let io = rebind()?;
-        *self.current.lock().unwrap_or_else(PoisonError::into_inner) = Some(SocketHandle::new(io));
-        self.generation.send_modify(|generation| *generation += 1);
-        Ok(())
+        let (handle, released) = current?;
+        drop(handle);
+        Some(released)
     }
 }
 
@@ -1264,6 +1282,30 @@ mod tests {
             }
         }
         assert!(gso.enabled());
+    }
+
+    /// SOCK-13: once segmenting stopped, a batch that still carries a
+    /// segment size, such as the rest of a transmit the socket blocked
+    /// part-way, goes out one datagram at a time with no segmented try.
+    #[test]
+    fn a_batch_after_segmenting_stopped_skips_the_segmented_send() {
+        let gso = Gso::new(false);
+        let (transmit, contents) = batch();
+        let mut sends = Vec::new();
+        let result = gso.send(&transmit, &contents, |sent, data| {
+            sends.push((sent.segment_size, data.len()));
+            Ok(())
+        });
+        assert!(result.is_ok());
+        assert_eq!(
+            sends,
+            [
+                (None, DATAGRAM),
+                (None, DATAGRAM),
+                (None, DATAGRAM),
+                (None, 500),
+            ]
+        );
     }
 
     /// SOCK-6: a retry the socket refuses returns

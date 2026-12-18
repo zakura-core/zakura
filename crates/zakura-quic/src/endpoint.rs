@@ -32,7 +32,7 @@ use crate::{
     error::{BindError, ConnectError},
     inputs::EndpointInputs,
     key::{NodeAddr, NodeId, NodeSecretKey},
-    socket::{SocketBuffers, SocketFactory, UdpFactory, UdpIo},
+    socket::{SocketBuffers, SocketFactory, UdpFactory, UdpIo, RELEASE_WAIT},
     sys::{canonical_addr, local_interface_ips},
     tls::{RuntimeUtc, TlsConfig},
 };
@@ -690,17 +690,17 @@ impl QuicEndpoint {
                 done.push(stopped);
             }
         }
-        // The endpoint tasks enforce the 3 s drain; the extra second covers
+        // The endpoint tasks enforce the 3 s drain and then wait up to
+        // `RELEASE_WAIT` for the socket to close; the extra second covers
         // their exit.
         let all = futures::future::join_all(done);
-        if zakura_rt::time::timeout(SHUTDOWN_DRAIN + Duration::from_secs(1), all)
-            .await
-            .is_ok()
-        {
+        let bound = SHUTDOWN_DRAIN + RELEASE_WAIT + Duration::from_secs(1);
+        if zakura_rt::time::timeout(bound, all).await.is_ok() {
             return;
         }
-        // A task that missed the bound is aborted. Dropping it closes its
-        // socket, so `shutdown` never returns with the socket still bound.
+        // A task that missed the bound is aborted. Dropping it gives up its
+        // handle to the socket; a connection task still holding one drops it
+        // on its next wake.
         tracing::warn!(target: "zakura_quic", "an endpoint task didn't stop within the drain bound; aborting it");
         for socket in &self.inner.sockets {
             let task = socket

@@ -1429,17 +1429,14 @@ impl MemoryPool {
         });
     }
 
-    /// Current live ceiling available to `consumer`.
-    pub fn available_ceiling(&self, consumer: Consumer) -> u64 {
-        self.lock().machine.available_ceiling(consumer)
-    }
-
     /// Protected total (`floor + share_of_S`) for `consumer`.
+    #[cfg(any(test, zakura_sim))]
     pub fn protected_share(&self, consumer: Consumer) -> u64 {
         self.lock().machine.protected_share(consumer)
     }
 
     /// Bytes currently leased by `consumer`.
+    #[cfg(test)]
     pub fn consumer_leased(&self, consumer: Consumer) -> u64 {
         self.lock().machine.leased(consumer)
     }
@@ -1456,15 +1453,6 @@ impl MemoryPool {
     /// Take an immutable snapshot of the pool state.
     pub fn snapshot(&self) -> PoolSnapshot {
         self.lock().machine.snapshot()
-    }
-
-    /// Check and log any live budget overrun using the current clock.
-    pub fn check_overrun(&self) -> Option<OverrunReport> {
-        let report = self.lock().machine.check_overrun(Instant::now());
-        if let Some(report) = report {
-            log_overrun(report);
-        }
-        report
     }
 
     /// Register one live serving connection of `peer` with the floor `floor`.
@@ -2090,6 +2078,7 @@ impl PoolLease {
     }
 
     /// Shrink this lease by `delta` bytes (clamped to `self.bytes`).
+    #[cfg(test)]
     pub fn shrink_by(&mut self, delta: u64) {
         self.shrink_to(self.bytes.saturating_sub(delta));
     }

@@ -231,9 +231,10 @@ impl<F: SocketFactory> EndpointTask<F> {
         }
         drop(io);
         self.flush_counters();
-        // API-7 step 4: release the socket even if a connection task still
-        // holds the cell.
-        self.socket.close();
+        // API-7 step 4: release the socket. Connection tasks drop their
+        // handles on the generation change, so answer `shutdown` only once
+        // the last one has closed the socket and freed the port.
+        self.socket.close_and_wait().await;
         for reply in self.shutdown_replies.drain(..) {
             let _ = reply.send(());
         }
@@ -811,6 +812,33 @@ mod tests {
         assert_eq!(task.slot.rebinds.load(Ordering::Relaxed), 1);
         let rebound_at = task.last_rebind.expect("the rebind succeeded");
         assert!(rebound_at >= started + Duration::from_millis(500));
+    }
+
+    /// API-7: `shutdown` answers only once the socket has closed, so its
+    /// caller can bind the port again even when a connection task still held
+    /// the socket as the endpoint stopped.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_answers_after_the_last_socket_holder_lets_go() {
+        let (task, cmds) = sim_task();
+        // A connection task's cached handle, which it lets go 200 ms later.
+        let held = task.socket.get().unwrap();
+        let let_go = Arc::new(AtomicBool::new(false));
+        tokio::spawn({
+            let let_go = Arc::clone(&let_go);
+            async move {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let_go.store(true, Ordering::SeqCst);
+                drop(held);
+            }
+        });
+        let (reply, answered) = oneshot::channel();
+        cmds.send(EndpointCmd::Shutdown { reply }).unwrap();
+        tokio::spawn(task.run());
+        answered.await.unwrap();
+        assert!(
+            let_go.load(Ordering::SeqCst),
+            "shutdown answered while a connection task still held the socket"
+        );
     }
 
     /// OBS-1: each flush reports the largest burst since the last one and

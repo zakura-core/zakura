@@ -41,6 +41,9 @@ const MAX_GSO_SEGMENTS: usize = 10;
 /// segmenting (SOCK-13).
 #[cfg(any(target_os = "linux", all(test, unix)))]
 const GSO_EIO_LIMIT: u8 = 3;
+/// The longest a rebind or shutdown waits for connection tasks to drop their
+/// handles to a closed socket (SOCK-9, API-7).
+pub(crate) const RELEASE_WAIT: Duration = Duration::from_secs(1);
 
 /// The effective socket buffer sizes read back after bind (SOCK-3).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -681,11 +684,19 @@ impl<S: UdpIo> SocketCell<S> {
 
     /// Closes the socket for good once its last in-flight user lets go.
     pub(crate) fn close(&self) {
-        self.current
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        self.generation.send_modify(|generation| *generation += 1);
+        self.take();
+    }
+
+    /// Closes the socket for good and waits up to [`RELEASE_WAIT`] for its
+    /// last users to let go, so its port is free once this returns.
+    pub(crate) async fn close_and_wait(&self) {
+        if let Some(released) = self.take() {
+            // The last handle's drop closes the socket and then stores a
+            // permit in `released`. Wait for that permit whoever drops last:
+            // a zero strong count only says the drop started, not that the
+            // socket closed (SOCK-9).
+            let _ = zakura_rt::time::timeout(RELEASE_WAIT, released.notified()).await;
+        }
     }
 
     /// Changes whenever the socket is taken or replaced.
@@ -693,27 +704,29 @@ impl<S: UdpIo> SocketCell<S> {
         self.generation.subscribe()
     }
 
-    /// Closes the current socket, waits up to 1 s for its last users to let
-    /// go, and installs the socket `rebind` returns.
+    /// Closes the current socket, waits up to [`RELEASE_WAIT`] for its last
+    /// users to let go, and installs the socket `rebind` returns.
     pub(crate) async fn replace(&self, rebind: impl FnOnce() -> io::Result<S>) -> io::Result<()> {
-        let old = self
+        self.close_and_wait().await;
+        let io = rebind()?;
+        *self.current.lock().unwrap_or_else(PoisonError::into_inner) = Some(SocketHandle::new(io));
+        self.generation.send_modify(|generation| *generation += 1);
+        Ok(())
+    }
+
+    /// Empties the cell and drops its handle to the socket. Returns what the
+    /// socket's last handle notifies once it has closed the socket, or `None`
+    /// if the cell was already empty.
+    fn take(&self) -> Option<Arc<Notify>> {
+        let current = self
             .current
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         self.generation.send_modify(|generation| *generation += 1);
-        if let Some((old, released)) = old {
-            drop(old);
-            // The last handle's drop closes the socket and then stores a
-            // permit in `released`. Wait for that permit whoever drops last:
-            // a zero strong count only says the drop started, not that the
-            // socket closed (SOCK-9).
-            let _ = zakura_rt::time::timeout(Duration::from_secs(1), released.notified()).await;
-        }
-        let io = rebind()?;
-        *self.current.lock().unwrap_or_else(PoisonError::into_inner) = Some(SocketHandle::new(io));
-        self.generation.send_modify(|generation| *generation += 1);
-        Ok(())
+        let (handle, released) = current?;
+        drop(handle);
+        Some(released)
     }
 }
 

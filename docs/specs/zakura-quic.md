@@ -1509,9 +1509,10 @@ The public surface of `zakura-quic`. Changing it is a semver change of the crate
   3. wait for every connection to drain, for at most 3 s;
   4. drop the sockets.
 
-  An endpoint task that hasn't stopped 1 s after the drain bound is aborted,
-  and dropping the task closes its socket, so `shutdown` never returns with a
-  socket still bound.
+  Step 4 waits up to 1 s for connection tasks to drop their handles to the
+  socket, so the port is free when `shutdown` returns. An endpoint task that
+  hasn't stopped 2 s after the drain bound is aborted, and dropping the task
+  gives up its handle to the socket.
 
   Dropping the last `QuicEndpoint` handle without `shutdown` MUST still stop
   accepting, close every connection with code 0 and free the sockets.

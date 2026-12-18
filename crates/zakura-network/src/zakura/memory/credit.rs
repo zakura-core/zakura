@@ -245,6 +245,7 @@ impl CreditMachine {
     }
 
     /// The receive window: the base plus live request credit.
+    #[allow(dead_code, reason = "Relay tests inspect this window in part 6.")]
     pub(crate) fn receive_window(&self) -> u64 {
         self.base_receive_window
             .saturating_add(self.active_receive_credit)
@@ -689,6 +690,7 @@ impl ConnectionCredit {
     /// The receive window the machine sets: the base plus live request
     /// credit.
     #[cfg(test)]
+    #[allow(dead_code, reason = "Relay tests inspect this window in part 6.")]
     pub(crate) fn receive_window(&self) -> u64 {
         self.lock().machine.receive_window()
     }

@@ -298,10 +298,14 @@ fn announcing_a_gateway_requires_a_key_that_survives_restarts() {
 }
 
 /// `--reject-shielded-pool` adds to the configured pools without repeating one. With
-/// Ironwood listed, startup needs a miner address with a transparent receiver.
+/// Ironwood listed, startup needs a miner address with a transparent or post-quantum
+/// receiver.
 #[test]
 fn reject_shielded_pool_flag_and_ironwood_miner_address() {
-    use zakura_chain::parameters::NetworkKind;
+    use zakura_chain::{
+        parameters::NetworkKind,
+        transparent::{PqAddress, PqLock, PqParameters},
+    };
     use zakura_mempool::ShieldedPool::{Ironwood, Sapling};
     use zakura_rpc::config::mining::{default_miner_address, MinerAddressType};
 
@@ -319,22 +323,29 @@ fn reject_shielded_pool_flag_and_ironwood_miner_address() {
         vec![Sapling, Ironwood]
     );
 
-    for (address_type, starts) in [
-        (MinerAddressType::Unified, true),
-        (MinerAddressType::Transparent, true),
-        (MinerAddressType::Sapling, false),
+    let default =
+        |address_type| default_miner_address(NetworkKind::Mainnet, &address_type).to_string();
+    let pq_only = PqAddress::new(
+        NetworkKind::Mainnet,
+        PqLock {
+            parameters: PqParameters::Bonsai,
+            commitment: [0x5a; 32],
+        },
+    )
+    .to_string();
+    for (address, starts) in [
+        (default(MinerAddressType::Unified), true),
+        (default(MinerAddressType::Transparent), true),
+        (default(MinerAddressType::Sapling), false),
+        (pq_only, true),
     ] {
         let mut config = config.clone();
-        config.mining.miner_address = Some(
-            default_miner_address(NetworkKind::Mainnet, &address_type)
-                .parse()
-                .expect("hard-coded miner addresses parse"),
-        );
+        config.mining.miner_address =
+            Some(address.parse().expect("the test miner addresses parse"));
         assert_eq!(
             plain_start().override_config(config).is_ok(),
             starts,
-            "{}",
-            default_miner_address(NetworkKind::Mainnet, &address_type),
+            "{address}",
         );
     }
 }
@@ -1124,4 +1135,43 @@ async fn dropping_node_tasks_aborts_supervised_tasks() {
 
     drop(node_tasks);
     assert_aborted(supervised_aborted).await;
+}
+
+/// Zakura refuses to start with a configured shielded pool freeze height at or below the last
+/// checkpoint, including when checkpoint sync is off, and starts with a higher one.
+#[test]
+fn configured_shielded_pool_freeze_heights_are_checked_at_startup() {
+    for checkpoint_sync in [true, false] {
+        let mut config = ZakuradConfig::default();
+        config.consensus.checkpoint_sync = checkpoint_sync;
+        let max_checkpoint = config.network.network.checkpoint_list().max_height();
+
+        config.consensus.shielded_pool_freeze_heights.ironwood = Some(max_checkpoint);
+        let error = StartCmd::default()
+            .override_config(config.clone())
+            .expect_err("the height is at the last checkpoint");
+        let error = format!("{error:?}");
+        assert!(
+            error.contains("consensus.shielded_pool_freeze_heights.ironwood")
+                && error.contains("at or below the last checkpoint"),
+            "{error}"
+        );
+
+        let above = (max_checkpoint + 1).expect("the height is valid");
+        config.consensus.shielded_pool_freeze_heights.ironwood = Some(above);
+        let config = StartCmd::default()
+            .override_config(config)
+            .expect("the height is above the last checkpoint");
+        let freezes = config
+            .consensus
+            .shielded_pool_freezes(&config.network.network)
+            .expect("the height is valid");
+        assert_eq!(
+            freezes
+                .iter()
+                .map(|(_, freeze)| freeze.height)
+                .collect::<Vec<_>>(),
+            [above]
+        );
+    }
 }

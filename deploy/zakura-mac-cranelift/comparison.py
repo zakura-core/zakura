@@ -216,10 +216,14 @@ class Comparison:
     def step(self, now=None):
         now = time.time() if now is None else now
         status, reference, condition = None, None, "unavailable"
+        stage = "linux_tip"
         try:
             reference = self.linux.tip()
+            stage = "mac_probe"
             status = self.remote.status()
+            stage = "mac_status"
             status = self.validate_status(status, now)
+            stage = "block_comparison"
             if self.state["coverage_gap"]:
                 condition = "coverage_gap"
             else:
@@ -241,14 +245,18 @@ class Comparison:
         except (OSError, ValueError):
             if condition == "matching":
                 condition = "unavailable"
+                stage = "save_cursor"
         result = {"schema_version": 1, "sample_time": now, "reference": reference,
                   "verifier": status, "compared_through": self.state["cursor"],
                   "condition": condition}
+        if condition == "unavailable":
+            result["failure_stage"] = stage
         try:
             atomic_json(self.directory / "status.json", result)
         except (OSError, ValueError):
             if condition == "matching":
                 result["condition"] = "unavailable"
+                result["failure_stage"] = "save_private_status"
 
         return result
 
@@ -273,7 +281,7 @@ def publish_result(result, identity_path, destination, alerts_muted):
     return condition
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--directory", default="/var/lib/zakura-mac-verifier")
     parser.add_argument("--ssh-config", default="/etc/zakura-mac-verifier/ssh/config")
@@ -281,12 +289,15 @@ def main():
     parser.add_argument("--identity", default="/etc/zakura-mac-verifier/dashboard.json")
     parser.add_argument("--public-status", default="/var/lib/zakura-mac-cranelift-public/status.json")
     parser.add_argument("--alerts-enabled", action="store_true")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     reported = False
-    def report(condition, sample_time):
+    def report(condition, sample_time, failure_stage=None):
         nonlocal reported
         if not reported:
-            print(json.dumps({"condition": condition, "sample_time": sample_time}), flush=True)
+            outcome = {"condition": condition, "sample_time": sample_time}
+            if condition == "unavailable" and failure_stage is not None:
+                outcome["failure_stage"] = failure_stage
+            print(json.dumps(outcome), flush=True)
             reported = True
     with exclusive(args.directory):
         expected = read_json(args.receipt)
@@ -296,7 +307,10 @@ def main():
             result = Comparison(args.directory, expected, RPC("http://127.0.0.1:8232", transport), remote,
                                 report=report).step()
             condition = publish_result(result, args.identity, args.public_status, not args.alerts_enabled)
-            report(condition, result["sample_time"])
+            failure_stage = result.get("failure_stage")
+            if result["condition"] == "matching" and condition == "unavailable":
+                failure_stage = "publish_status"
+            report(condition, result["sample_time"], failure_stage)
         finally:
             remote.close()
 

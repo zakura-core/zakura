@@ -119,7 +119,7 @@ fn chain_pool_total_limit_includes_every_pool() {
     let _init_guard = zakura_test::init();
 
     // Every pool contributes to a total exactly at the cap.
-    let share = Amount::<NonNegative>::try_from(MAX_MONEY / 6).unwrap();
+    let share = Amount::<NonNegative>::try_from(MAX_MONEY / 7).unwrap();
     let at_cap = ValueBalance {
         transparent: share,
         sprout: share,
@@ -127,6 +127,7 @@ fn chain_pool_total_limit_includes_every_pool() {
         orchard: share,
         deferred: share,
         ironwood: share,
+        fdldf: share,
         // The NSM value balance holds value that is in no pool, so `total` excludes it.
         nsm_value_balance: Amount::zero(),
     };
@@ -139,6 +140,8 @@ fn chain_pool_total_limit_includes_every_pool() {
     let one = Amount::<NegativeAllowed>::try_from(1).unwrap();
     let mut deferred_change = ValueBalance::zero();
     deferred_change.set_deferred_amount(one);
+    let mut fdldf_change = ValueBalance::zero();
+    fdldf_change.set_fdldf_amount(one);
     for change in [
         ValueBalance::from_transparent_amount(one),
         ValueBalance::from_sprout_amount(one),
@@ -146,6 +149,7 @@ fn chain_pool_total_limit_includes_every_pool() {
         ValueBalance::from_orchard_amount(one),
         deferred_change,
         ValueBalance::from_ironwood_amount(one),
+        fdldf_change,
     ] {
         // Every individual pool remains valid, but the combined total is one zatoshi over.
         assert!(matches!(
@@ -159,6 +163,28 @@ fn chain_pool_total_limit_includes_every_pool() {
         );
         assert_eq!(below_cap.add_chain_value_pool_change(change), Ok(at_cap));
     }
+}
+
+/// The FDLDF lockbox is part of the issued supply, and ZIP 209 rejects a negative balance.
+#[test]
+fn fdldf_pool_is_issued_and_never_negative() {
+    let _init_guard = zakura_test::init();
+
+    let seven = Amount::<NegativeAllowed>::try_from(7).unwrap();
+    let mut deposit = ValueBalance::zero();
+    deposit.set_fdldf_amount(seven);
+    let pools = ValueBalance::<NonNegative>::zero()
+        .add_chain_value_pool_change(deposit)
+        .unwrap();
+    assert_eq!(i64::from(pools.fdldf_amount()), 7);
+    assert_eq!(i64::from(pools.issued_supply()), 7);
+
+    let mut overdraw = ValueBalance::zero();
+    overdraw.set_fdldf_amount(Amount::try_from(-8).unwrap());
+    assert!(matches!(
+        pools.add_chain_value_pool_change(overdraw),
+        Err(ValueBalanceError::Fdldf(_))
+    ));
 }
 
 #[test]

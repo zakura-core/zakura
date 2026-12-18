@@ -117,8 +117,8 @@ impl Version {
             // Regtest and custom testnets use the Testnet version.
             (Testnet(_), Nu7) => 170_180,
             (Mainnet, Nu7) => 170_190,
-            (Testnet(_), Nu7_1) => 170_200,
-            (Mainnet, Nu7_1) => 170_210,
+            (Testnet(_), Nu8) => 170_200,
+            (Mainnet, Nu8) => 170_210,
 
             #[cfg(zcash_unstable = "zfuture")]
             (Testnet(_), ZFuture) => constants::CURRENT_NETWORK_PROTOCOL_VERSION.0,
@@ -181,9 +181,7 @@ impl Default for Nonce {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::constants::{
-        CURRENT_NETWORK_PROTOCOL_VERSION, NU7_1_PROTOCOL_VERSION, NU7_PROTOCOL_VERSION,
-    };
+    use crate::constants::CURRENT_NETWORK_PROTOCOL_VERSION;
 
     #[test]
     fn version_extremes_mainnet() {
@@ -230,7 +228,10 @@ mod test {
 
         let highest_network_upgrade = NetworkUpgrade::current(network, block::Height::MAX);
         assert!(
-            matches!(highest_network_upgrade, Nu6 | Nu6_1 | Nu6_2 | Nu6_3 | Nu7),
+            matches!(
+                highest_network_upgrade,
+                Nu6 | Nu6_1 | Nu6_2 | Nu6_3 | Nu7 | Nu8
+            ),
             "expected coverage of all network upgrades: \
             add the new network upgrade to the list in this test"
         );
@@ -248,6 +249,7 @@ mod test {
             Nu6_2,
             Nu6_3,
             Nu7,
+            Nu8,
         ] {
             let height = network_upgrade.activation_height(network);
             if let Some(height) = height {
@@ -259,59 +261,30 @@ mod test {
         }
     }
 
-    /// Checks that the release protocol version is the Mainnet NU7 version, which meets
-    /// the NU7 minimum on every network. Test builds advertise the NU7.1 version instead,
-    /// so this checks the constant rather than the advertised version.
+    /// Checks that Zakura advertises ZIP 204's NU8 Mainnet version. It meets the minimum
+    /// of the latest upgrade scheduled on every network, and of NU8 on any Regtest that
+    /// schedules it.
     #[test]
-    fn nu7_protocol_version_matches_nu7_minimum() {
+    fn current_protocol_version_is_the_nu8_mainnet_version() {
         let _init_guard = zakura_test::init();
+
+        let testnet = Network::new_default_testnet();
+        let regtest = Network::new_regtest(Default::default());
 
         assert_eq!(
-            Version::min_specified_for_upgrade(&Mainnet, Nu7),
-            NU7_PROTOCOL_VERSION
+            CURRENT_NETWORK_PROTOCOL_VERSION,
+            Version::min_specified_for_upgrade(&Mainnet, Nu8)
         );
-        for network in [
-            Network::new_default_testnet(),
-            Network::new_regtest(Default::default()),
-        ] {
-            assert!(Version::min_specified_for_upgrade(&network, Nu7) <= NU7_PROTOCOL_VERSION);
-        }
-    }
-
-    /// Checks that the test-build protocol version is the Mainnet NU7.1 version, which
-    /// meets the NU7.1 minimum on every network.
-    #[test]
-    fn nu7_1_protocol_version_matches_nu7_1_minimum() {
-        let _init_guard = zakura_test::init();
-
-        assert_eq!(
-            Version::min_specified_for_upgrade(&Mainnet, Nu7_1),
-            NU7_1_PROTOCOL_VERSION
+        assert!(
+            Version::min_specified_for_upgrade(&testnet, Nu8) <= CURRENT_NETWORK_PROTOCOL_VERSION
         );
-        for network in [
-            Network::new_default_testnet(),
-            Network::new_regtest(Default::default()),
-        ] {
-            assert!(Version::min_specified_for_upgrade(&network, Nu7_1) <= NU7_1_PROTOCOL_VERSION);
-        }
-    }
-
-    /// Checks that Zakura meets the NU7.1 minimum exactly when it knows NU7.1's branch
-    /// ID: release builds stay at NU7, and test builds can run past NU7.1 on networks
-    /// that activate it.
-    #[test]
-    fn nu7_1_protocol_version_follows_its_branch_id() {
-        let _init_guard = zakura_test::init();
-
-        for network in [Mainnet, Network::new_regtest(Default::default())] {
+        assert!(
+            Version::min_specified_for_upgrade(&regtest, Nu8) <= CURRENT_NETWORK_PROTOCOL_VERSION
+        );
+        for network in [&Mainnet, &testnet, &regtest] {
             assert!(
-                Version::min_specified_for_upgrade(&network, Nu7)
+                Version::min_specified_for_height(network, block::Height::MAX)
                     <= CURRENT_NETWORK_PROTOCOL_VERSION
-            );
-            assert_eq!(
-                Version::min_specified_for_upgrade(&network, Nu7_1)
-                    <= CURRENT_NETWORK_PROTOCOL_VERSION,
-                Nu7_1.branch_id().is_some(),
             );
         }
     }
@@ -350,14 +323,14 @@ mod test {
             Version(base + 10)
         );
 
-        // NU7.1 follows the same rule from NU7's Mainnet version.
+        // NU8 follows the same rule from NU7's Mainnet version.
         let base = base + 20;
         assert_eq!(
-            Version::min_specified_for_upgrade(&testnet, Nu7_1),
+            Version::min_specified_for_upgrade(&testnet, Nu8),
             Version(base)
         );
         assert_eq!(
-            Version::min_specified_for_upgrade(&Mainnet, Nu7_1),
+            Version::min_specified_for_upgrade(&Mainnet, Nu8),
             Version(base + 10)
         );
     }

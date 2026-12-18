@@ -15,6 +15,8 @@ use crate::{arbitrary::Prepare, service::check, SemanticallyVerifiedBlock};
 mod issuance_accounting;
 mod max_money;
 mod nsm_value_balance;
+mod pq_coins;
+mod pq_key_index;
 mod prop;
 mod rollback;
 mod sprout_tree;

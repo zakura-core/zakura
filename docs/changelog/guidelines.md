@@ -126,7 +126,7 @@ workspace version is already above it, the pending bump covers further
 changes of the same or lower level, and a change needing a bigger bump
 raises the pending bump's level in place (a pending `7.1.0` over a published
 `7.0.0` becomes `8.0.0`, not `7.1.0 -> 8.0.0` stacked as `9.0.0`). The
-`crates.io publish graph` CI job fails versions that skip numbers the
+`make pre-release` publication check rejects versions that skip numbers the
 project never published. Never hand-write `-rcN` suffixes; release
 preparation owns them.
 

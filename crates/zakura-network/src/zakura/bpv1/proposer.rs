@@ -45,7 +45,8 @@ pub struct ProposerConfig {
     pub chain_id: [u8; 32],
     /// Local node's transport identity (`proposer_node`).
     pub local_node: NodeId,
-    /// Permit the experimental deal-3 scheduler to queue direct copies.
+    /// Permit the experimental deal-3 scheduler to queue direct copies. A
+    /// one-part block's copies go out without it ([`seed_plan`]).
     pub direct_copies: bool,
     /// Push only the source parts in deal-1, and seed each stripe's parity
     /// to one neighbour with the push flag only ([`seed_plan`]).
@@ -841,6 +842,10 @@ impl Share {
 ///   the neighbours go closest first: earliest arrival of their seeds. The
 ///   session releases copies only while its data writer would idle, and
 ///   drops each one the neighbour turns out not to need.
+///
+///   A one-part block always gets deal-3, whatever `direct_copies` says:
+///   every neighbour that holds no part gets the source part, so the block
+///   reaches every neighbour in one hop. The part is at most `S_MIN`.
 pub fn seed_plan(
     coding: &Coding,
     local: NodeId,
@@ -1254,6 +1259,32 @@ pub(super) fn seed_plan_with_options(
         });
     }
 
+    if coding.stripes == 1 && k == 1 {
+        // A body that fits one part is at most the profile's smallest part,
+        // so a copy costs each neighbour about what its `HeaderMeta` costs.
+        // Every neighbour that holds no part gets the source part in one hop
+        // (decision-19), whatever `direct_copies` says.
+        let source = parts[0];
+        let source_bytes = bytes_of(source);
+        let mut lacking: Vec<NodeId> = unique
+            .iter()
+            .copied()
+            .filter(|peer| {
+                !shares
+                    .iter()
+                    .any(|share| share.peer == *peer && !share.held.is_empty())
+            })
+            .collect();
+        lacking.sort_by_key(|peer| (paths.seed_time(peer, source_bytes), *peer.as_bytes()));
+        plan.direct
+            .extend(lacking.into_iter().map(|peer| PlannedSeed {
+                peer,
+                index: source,
+                pushed: false,
+                deal: SeedDeal::Direct,
+            }));
+        return plan;
+    }
     if !direct_copies {
         return plan;
     }

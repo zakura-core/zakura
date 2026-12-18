@@ -152,6 +152,8 @@ pub struct ZakuraBpv1Config {
     ///
     /// The session writer can enqueue a full stripe per peer before feedback
     /// arrives. Leave copies off unless measuring that policy explicitly.
+    /// A block whose body fits one part sends its part to every neighbour
+    /// whatever this setting says.
     pub proposer_direct_copies: bool,
     /// Experimental: as proposer, push only the source parts in deal-1.
     /// Default: `false`.

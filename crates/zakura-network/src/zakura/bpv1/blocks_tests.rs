@@ -4653,6 +4653,51 @@ fn default_proposer_seeds_the_mesh_without_direct_copies() {
     );
 }
 
+/// A block whose body fits one part reaches every neighbour in one hop under
+/// each holder policy, with direct copies off. With `source_first_push` one
+/// holder can take both parts, and the copies keep the block at every other
+/// neighbour if that holder is lost (bpv1-67).
+#[test]
+fn a_one_part_block_reaches_every_neighbour_in_one_hop() {
+    use super::{config::HolderPolicy, proposer::seed_plan_with_holders};
+    let local = node_id(1);
+    let peers: Vec<(NodeId, u64, u64)> = (2..81)
+        .map(|id| (node_id(id), 50_000_000, 50_000_000))
+        .collect();
+    let paths = plan_paths(&peers, Duration::from_millis(40));
+    let ids: Vec<NodeId> = peers.iter().map(|peer| peer.0).collect();
+    let coding = Profile::W2.derive_coding(2_000, 3).unwrap();
+    assert_eq!((coding.stripes, coding.k), (1, 1));
+    for (policy, source_first) in [
+        (HolderPolicy::Legacy, false),
+        (HolderPolicy::Spread, false),
+        (HolderPolicy::Spread, true),
+    ] {
+        let plan =
+            seed_plan_with_holders(&coding, local, &ids, &paths, false, source_first, policy);
+        let lists = seed_lists(&plan);
+        for &peer in &ids {
+            assert!(
+                lists
+                    .iter()
+                    .any(|(p, pushed, other)| *p == peer && pushed.len() + other.len() >= 1),
+                "{policy:?}, source first {source_first}: {peer:?} gets the block"
+            );
+        }
+        assert!(
+            plan.covering.iter().any(|seed| seed.pushed),
+            "holders still push the block onward"
+        );
+        for copy in &plan.direct {
+            assert_eq!((copy.index, copy.pushed), (0, false));
+            assert!(
+                !plan.covering.iter().any(|seed| seed.peer == copy.peer),
+                "only a neighbour the plan seeded nothing gets a copy"
+            );
+        }
+    }
+}
+
 /// 05 §3 "Small block, 50 neighbours": nearly every neighbour gets the whole
 /// block from the proposer, by its own seeds and direct copies.
 #[test]

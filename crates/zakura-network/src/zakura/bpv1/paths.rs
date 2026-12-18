@@ -146,13 +146,26 @@ impl PeerPaths {
 
     /// Records or replaces a live connection's path estimate (`bpv1-65`).
     pub fn observe(&mut self, peer: NodeId, estimate: PathEstimate) {
-        let normalized = PathEstimate {
-            min_rtt: estimate.min_rtt,
-            rate_in: estimate.rate_in.filter(|&r| r > 0),
-            rate_out: estimate.rate_out.filter(|&r| r > 0),
-        };
-        self.entries.insert(peer, normalized);
-        self.recompute_medians();
+        self.observe_batch([(peer, estimate)]);
+    }
+
+    /// Records or replaces the path estimates of several live connections
+    /// (`bpv1-65`), then recomputes the medians once. The driver's path tick
+    /// observes every live peer in one batch.
+    pub fn observe_batch(&mut self, estimates: impl IntoIterator<Item = (NodeId, PathEstimate)>) {
+        let mut observed = false;
+        for (peer, estimate) in estimates {
+            let normalized = PathEstimate {
+                min_rtt: estimate.min_rtt,
+                rate_in: estimate.rate_in.filter(|&r| r > 0),
+                rate_out: estimate.rate_out.filter(|&r| r > 0),
+            };
+            self.entries.insert(peer, normalized);
+            observed = true;
+        }
+        if observed {
+            self.recompute_medians();
+        }
     }
 
     /// Records one delivery-rate sample from `peer` (decision-21, 03 §6.4):

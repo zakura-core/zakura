@@ -98,13 +98,15 @@ fn admit(
 fn observe(table: &mut BlockTable, now: Instant, peer: NodeId, rtt_ms: u64, rate_in: u64) {
     table.step(
         now,
-        BlockInput::PathObserved {
-            peer,
-            estimate: PathEstimate {
-                min_rtt: Some(Duration::from_millis(rtt_ms)),
-                rate_in: Some(rate_in),
-                rate_out: None,
-            },
+        BlockInput::PathsObservedBatch {
+            estimates: vec![(
+                peer,
+                PathEstimate {
+                    min_rtt: Some(Duration::from_millis(rtt_ms)),
+                    rate_in: Some(rate_in),
+                    rate_out: None,
+                },
+            )],
         },
     );
 }
@@ -1149,6 +1151,51 @@ fn one_announce_plans_every_stripe_against_one_window() {
     table.assert_invariants();
 }
 
+/// A stripe with `k` parts held or pending plans nothing on later
+/// announcements: the table skips its room and plan, and the stripe stops
+/// waiting for the room of a peer it waited on before.
+#[test]
+fn announcements_for_a_fully_pending_stripe_grant_nothing() {
+    let now = Instant::now();
+    let block_id = block::Hash([0x63; 32]);
+    let coding = Profile::TINY.derive_coding(200, 2).unwrap();
+    let (full, free) = (node_id(10), node_id(11));
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    admit(&mut table, now, block_id, coding, [0x67; 32]);
+    for peer in [full, free] {
+        observe(
+            &mut table,
+            now,
+            peer,
+            100,
+            80 * u64::from(coding.part_bytes),
+        );
+    }
+    let all: Vec<u32> = (0..coding.total_parts().unwrap())
+        .filter(|&i| !coding.is_padding(i))
+        .collect();
+    // `full` has no room, so every stripe waits for it.
+    let s = announce(
+        &mut table,
+        now,
+        full,
+        block_id,
+        all.clone(),
+        &[pull_window(full, 0)],
+    );
+    assert!(granted_slots(&s, full).is_empty());
+    let states = [pull_window(full, 0), pull_window(free, 16)];
+    let s = announce(&mut table, now, free, block_id, all.clone(), &states);
+    // `free` takes every part each stripe lacks; the padding needs none.
+    assert!(!granted_slots(&s, free).is_empty());
+    // Room on `full` now plans nothing: every slot is pending from `free`.
+    let states = [pull_window(full, 16), pull_window(free, 0)];
+    let s = announce(&mut table, now, full, block_id, all, &states);
+    assert!(granted_slots(&s, full).is_empty());
+    assert!(granted_slots(&s, free).is_empty());
+    table.assert_invariants();
+}
+
 /// Root cause of the stale-snapshot `Want` overcommit: a session counts a
 /// grant only once it takes the `GrantPull`, so a second input planned
 /// against a snapshot with nothing ahead and spent the 2 x BDP cap again.
@@ -1188,13 +1235,14 @@ fn a_later_push_batch_turns_late_behind_the_parts_ahead_of_it() {
     let p = node_id(2);
     let t0 = Instant::now();
     let target = coding.wire_index(1, 0).unwrap();
-    // Whether the push of `target` turns late 100 ms after its flag, behind
+    // Whether the push of `target` turns late 200 ms after its flag, behind
     // flagged pushes of stripe 0's `ahead` slots.
-    let late_at_100ms = |ahead: u32| {
+    let late_at_200ms = |ahead: u32| {
         let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
         admit(&mut table, t0, block_id, coding, [0xAB; 32]);
-        // 10 ms and 1 KB/s: one 32-byte part arrives in 42 ms and turns late
-        // at 84 ms. Slow peers keep the stall interval, and so repair, far off.
+        // 10 ms and 1 KB/s: one 32-byte part arrives in 42 ms. A holder push
+        // turns late at the later of 84 ms and the 170 ms holder deadline.
+        // Slow peers keep the stall interval, and so repair, far off.
         for (peer, rtt, rate) in [
             (p, 10, 1_000),
             (node_id(23), 500, 1_000),
@@ -1225,7 +1273,7 @@ fn a_later_push_batch_turns_late_behind_the_parts_ahead_of_it() {
         }
         flag(&mut table, vec![target]);
         table.assert_invariants();
-        let s = tick(&mut table, t0 + Duration::from_millis(100), &[]);
+        let s = tick(&mut table, t0 + Duration::from_millis(200), &[]);
         assert!(!s
             .events
             .iter()
@@ -1234,10 +1282,10 @@ fn a_later_push_batch_turns_late_behind_the_parts_ahead_of_it() {
             |e| matches!(e, BlockEvent::PullLate { peer, stripe: 1, slot: 0, .. } if *peer == p),
         )
     };
-    assert!(late_at_100ms(0), "a lone part turns late at 84 ms");
+    assert!(late_at_200ms(0), "a lone part turns late at 170 ms");
     assert!(
-        !late_at_100ms(4),
-        "four parts ahead delay the batch past 100 ms"
+        !late_at_200ms(4),
+        "four parts ahead delay the batch past 200 ms"
     );
 }
 
@@ -1481,6 +1529,36 @@ fn pull_cap_is_two_bdp_with_a_two_part_floor() {
     table.assert_invariants();
 }
 
+/// A holder's pushes count against its pull room, and a holder push turns
+/// late only after twice the holder's RTT plus the fanout grace.
+#[test]
+fn holder_pushes_count_against_pulls_and_keep_the_fanout_deadline() {
+    let now = Instant::now();
+    let block_id = block::Hash([0x63; 32]);
+    let coding = Profile::TINY.derive_coding(160, 2).unwrap();
+    let peer = node_id(20);
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    admit(&mut table, now, block_id, coding, [0x6a; 32]);
+    observe(&mut table, now, peer, 5, 1_000);
+    flag_push(&mut table, now, peer, block_id, vec![0, 1], false);
+    let snapshot = [pull_window(peer, super::peer::PULL_WINDOW)];
+    let step = announce(&mut table, now, peer, block_id, vec![coding.k], &snapshot);
+    assert!(granted_slots(&step, peer).is_empty());
+    let early = tick(&mut table, now + Duration::from_millis(25), &snapshot);
+    assert!(!early
+        .events
+        .iter()
+        .any(|event| matches!(event, BlockEvent::PushLate { .. })));
+    let late = table.next_deadline().unwrap();
+    assert!(late >= now + 2 * Duration::from_millis(5) + super::blocks::HOLDER_PUSH_LATE_GRACE);
+    let step = tick(&mut table, late, &snapshot);
+    assert!(step
+        .events
+        .iter()
+        .any(|event| matches!(event, BlockEvent::PushLate { .. })));
+    table.assert_invariants();
+}
+
 #[test]
 fn scenario_peer_paths_under_connection_churn() {
     let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
@@ -1491,13 +1569,15 @@ fn scenario_peer_paths_under_connection_churn() {
         let p = node_id(i);
         table.step(
             now,
-            BlockInput::PathObserved {
-                peer: p,
-                estimate: PathEstimate {
-                    min_rtt: Some(Duration::from_millis(u64::from(i) * 5)),
-                    rate_in: Some(u64::from(i) * 100_000),
-                    rate_out: Some(u64::from(i) * 100_000),
-                },
+            BlockInput::PathsObservedBatch {
+                estimates: vec![(
+                    p,
+                    PathEstimate {
+                        min_rtt: Some(Duration::from_millis(u64::from(i) * 5)),
+                        rate_in: Some(u64::from(i) * 100_000),
+                        rate_out: Some(u64::from(i) * 100_000),
+                    },
+                )],
             },
         );
         live.insert(p);
@@ -5245,8 +5325,8 @@ fn decision24_flagged_pushes_wait_for_late_then_release_once() {
     let holder = node_id(21);
     let other = node_id(22);
     let states = vec![pull_state(holder), pull_state(other)];
-    // Two slow neighbours lift the median, so the pushes turn late (about
-    // 20 ms) well before the stall interval starts repair (about 510 ms).
+    // Two slow neighbours lift the median, so the 170 ms holder deadline
+    // still expires before repair starts at about 510 ms.
     for (peer, rtt) in [
         (holder, 10),
         (other, 10),
@@ -5347,11 +5427,9 @@ fn decision24_later_flags_never_delay_a_withheld_push() {
         }
         table.assert_invariants();
     }
-    // Its estimate is about 10 ms, so it turns late near 20 ms.
-    assert!(
-        released_at.is_some_and(|ms| ms <= 50),
-        "the withheld push turned late at {released_at:?} ms"
-    );
+    // The original flag's 10 ms RTT sets its 170 ms holder deadline.
+    // Later flags leave that deadline unchanged.
+    assert_eq!(released_at, Some(2 * 10 + 150));
 }
 
 /// bpv1-71: a pushed seed goes on from whichever source delivered it first:
@@ -5470,6 +5548,65 @@ fn decision24_pushed_seeds_go_on_from_any_source() {
         })
         .collect();
     assert_eq!(ready, vec![(vec![0], true)]);
+    table.assert_invariants();
+}
+
+/// A relay flag that reaches the table after the block's other parts made it
+/// assemblable still relays the seeds this holder holds. The urgent lane
+/// lets inserts overtake the flag, so the block can be `Verifying` by then.
+#[test]
+fn a_relay_flag_after_assembly_still_relays_the_held_seeds() {
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    let t0 = Instant::now();
+    let block_id = block::Hash([0xD7; 32]);
+    let encoded = encode_body(&Profile::TINY, &[0x47; 128], 2).unwrap();
+    let coding = encoded.coding;
+    let proposer = node_id(1);
+    admit(&mut table, t0, block_id, coding, encoded.part_root);
+    let wire = |stripe: u32, slot: u32| coding.wire_index(stripe, slot).unwrap();
+    // Every stripe's source parts arrive by pull, and each check passes.
+    for stripe in 0..coding.stripes {
+        let mut work = None;
+        for slot in 0..coding.k {
+            let s = insert(
+                &mut table,
+                t0,
+                block_id,
+                &encoded.parts[wire(stripe, slot) as usize],
+                node_id(5),
+                PartAuth::Want(slot),
+            );
+            work = work.or(s.outputs.iter().find_map(|o| match o {
+                BlockOutput::StartStripeJob { work_id, .. } => Some(*work_id),
+                _ => None,
+            }));
+        }
+        table.step(
+            t0,
+            BlockInput::StripeJobDone {
+                work_id: work.expect("the stripe reached k"),
+                block_id,
+                stripe,
+                result: Ok((0..coding.n)
+                    .map(|slot| encoded.parts[wire(stripe, slot) as usize].clone())
+                    .collect()),
+            },
+        );
+    }
+    assert_eq!(table.block_phase(&block_id), Some(BlockPhase::Verifying));
+
+    // The proposer's relay flag for a source and a parity slot comes last.
+    let seeds = vec![wire(0, 0), wire(0, coding.n - 1)];
+    let listed = flag_push(&mut table, t0, proposer, block_id, seeds.clone(), true);
+    let ready: Vec<(Vec<u32>, bool)> = listed
+        .outputs
+        .iter()
+        .filter_map(|o| match o {
+            BlockOutput::PartReady { indices, push, .. } => Some((indices.clone(), *push)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ready, vec![(seeds, true)]);
     table.assert_invariants();
 }
 

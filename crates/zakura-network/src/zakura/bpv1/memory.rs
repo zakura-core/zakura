@@ -2,8 +2,9 @@
 //!
 //! - The `Propagation` reserve covers what BPv1 holds for its concurrent
 //!   blocks: the block table's parts and metadata, the proposer's encodings,
-//!   and assembled blocks until their verdict. Proof-of-work bounds each of
-//!   them, so the reserve is held in full and never waits on bulk.
+//!   assembled blocks until their verdict, and the Reed–Solomon coders'
+//!   scratch. Proof-of-work bounds each of them, so the reserve is held in
+//!   full and never waits on bulk.
 //! - Each admitted session holds its base from `Consumer::Sessions`: its
 //!   unsolicited receive credit, its output gates for `Want` serving and
 //!   pushes, its held frames and its early records.
@@ -15,7 +16,7 @@ use super::{
     blocks::BlockTable,
     config::{ZakuraBpv1Config, BPV1_SESSION_HELD_OUTPUT_BYTES},
     peer::EARLY_CONTROL_BYTES,
-    profile::{Profile, PART_PROOF_BYTES, W2_MAX_COMMITMENT_PATH_DEPTH},
+    profile::{Coding, Profile, PART_PROOF_BYTES, W2_MAX_COMMITMENT_PATH_DEPTH},
     proposer::MAX_PREPARED_ENCODINGS,
     wire::{BPV1_CONTROL_BUDGET, BPV1_DATA_BUDGET},
 };
@@ -35,6 +36,24 @@ pub const ASSEMBLED_BLOCK_BYTES: u64 = MAX_BLOCK_BYTES + MAX_DECODED_BLOCK_BYTES
 // Widening usize to u64 is lossless on supported targets.
 const MAX_ENCODING_PATH_BYTES: u64 = (2 * W2_MAX_COMMITMENT_PATH_DEPTH * 32) as u64;
 
+/// The most work-buffer bytes one Reed–Solomon coder holds while it codes a
+/// stripe of `coding`.
+///
+/// The bound counts shards, not the codec's buffer layout. An FFT
+/// Reed–Solomon coder over GF(2^16), such as `reed-solomon-simd`, transforms
+/// power-of-two chunks of the `n` shards, so an encoder or a decoder works
+/// on at most `2 × next_pow2(n)` shards, whatever the split between source
+/// and parity. Each shard is a part rounded up to the codec's SIMD block,
+/// which `part_bytes + 64` covers. A stripe that splits into columns codes
+/// the same shards in pieces, and only its last column is partial, so its
+/// column coders together stay within this bound.
+pub fn coder_scratch_bytes(coding: &Coding) -> u64 {
+    u64::from(coding.n)
+        .next_power_of_two()
+        .saturating_mul(2)
+        .saturating_mul(u64::from(coding.part_bytes).saturating_add(64))
+}
+
 /// The `Propagation` reserve's terms with BPv1 on.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct PropagationReserve {
@@ -53,6 +72,11 @@ pub struct PropagationReserve {
     /// block above the next height is displaced at most once
     /// ([`BlockTable::max_owed_verdicts`]).
     pub assembled: u64,
+    /// Reed–Solomon scratch: a decoder and an encoder for each of the
+    /// `decode_concurrency` stripe jobs, which decode and then re-encode,
+    /// plus an encoder for each encode in flight and the restore
+    /// ([`coder_scratch_bytes`]).
+    pub coder_scratch: u64,
 }
 
 impl PropagationReserve {
@@ -61,7 +85,10 @@ impl PropagationReserve {
         let block_config = config.block_config(profile, Default::default());
         let coding = profile.max_coding();
         // Widening usize to u64 is lossless on supported targets.
-        let encodings = 2 * MAX_PREPARED_ENCODINGS as u64 + 1;
+        let encodes = MAX_PREPARED_ENCODINGS as u64 + 1;
+        let encodings = encodes + MAX_PREPARED_ENCODINGS as u64;
+        let stripe_jobs = config.decode_concurrency as u64;
+        let coder = coder_scratch_bytes(&coding);
         Self {
             table: BlockTable::retained_bound(&block_config),
             proposer: encodings.saturating_mul(
@@ -72,6 +99,10 @@ impl PropagationReserve {
             // Widening usize to u64 is lossless on supported targets.
             assembled: (BlockTable::max_owed_verdicts(&block_config) as u64)
                 .saturating_mul(ASSEMBLED_BLOCK_BYTES),
+            coder_scratch: stripe_jobs
+                .saturating_mul(2)
+                .saturating_add(encodes)
+                .saturating_mul(coder),
         }
     }
 
@@ -80,6 +111,7 @@ impl PropagationReserve {
         self.table
             .saturating_add(self.proposer)
             .saturating_add(self.assembled)
+            .saturating_add(self.coder_scratch)
     }
 }
 
@@ -129,4 +161,36 @@ pub fn block_push_bytes(profile: Profile) -> u64 {
     u64::from(coding.stripes)
         .saturating_mul(u64::from(coding.n))
         .saturating_mul(frame)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The Mainnet reserve's terms at the default BPv1 config, so a change
+    /// to any of them shows here and in `docs/changelog/params.md`.
+    #[test]
+    fn the_mainnet_reserve_terms_match_their_derivations() {
+        let config = ZakuraBpv1Config::default();
+        let coding = Profile::W2.max_coding();
+        assert_eq!(coding.encoded_bytes(), 2_735_488);
+        assert_eq!(coder_scratch_bytes(&coding), 8_028_160);
+
+        let reserve = PropagationReserve::new(&config, Profile::W2);
+        assert_eq!(
+            reserve,
+            PropagationReserve {
+                // 32 MiB of parts, 8 MiB of each metadata budget, and 4 ×
+                // (2,006,272 B of `HeaderMeta` + 2,735,488 B of encoding).
+                table: 69_298_688,
+                // 33 × (2,735,488 B of encoding + 2,048 B of paths).
+                proposer: 90_338_688,
+                // 8 × 26,000,000 B.
+                assembled: 208_000_000,
+                // (2 × 2 stripe-job coders + 17 encoders) × 8,028,160 B.
+                coder_scratch: 168_591_360,
+            }
+        );
+        assert_eq!(reserve.total(), 536_228_736);
+    }
 }

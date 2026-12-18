@@ -13,6 +13,8 @@
 //!   The throttle point is the minimum cgroup v2 `memory.high`. The probe
 //!   ignores `"max"`, the v1 unlimited sentinels, `MemAvailable` and
 //!   `RLIMIT_AS`.
+//! - **Windows:** reads physical RAM with `GlobalMemoryStatusEx`. No job
+//!   object detection.
 //! - **Other Unix targets:** queries physical RAM via `sysconf(_SC_PHYS_PAGES)
 //!   * sysconf(_SC_PAGESIZE)`. No container detection.
 //! - **Other targets, or an unreadable limit:** returns an error.
@@ -73,7 +75,7 @@ pub fn detect_host_memory() -> Result<HostMemory, Report> {
         linux::detect_memory(&linux::ProbePaths::system())
     }
 
-    #[cfg(all(unix, not(target_os = "linux")))]
+    #[cfg(any(windows, all(unix, not(target_os = "linux"))))]
     {
         Ok(HostMemory {
             hard_bytes: detect_physical_memory_bytes()?,
@@ -82,7 +84,7 @@ pub fn detect_host_memory() -> Result<HostMemory, Report> {
         })
     }
 
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         Err(eyre!(
             "automatic host memory detection is not supported on this platform"
@@ -103,6 +105,32 @@ fn detect_physical_memory_bytes() -> Result<u64, Report> {
     let pages = u64::try_from(pages).map_err(|_| eyre!("invalid sysconf _SC_PHYS_PAGES"))?;
     let page_size = u64::try_from(page_size).map_err(|_| eyre!("invalid sysconf _SC_PAGESIZE"))?;
     Ok(pages.saturating_mul(page_size))
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn detect_physical_memory_bytes() -> Result<u64, Report> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    let mut status = MEMORYSTATUSEX {
+        // The struct is 64 bytes, so its size fits in `u32`.
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..MEMORYSTATUSEX::default()
+    };
+    // SAFETY: `status` is a writable `MEMORYSTATUSEX` whose `dwLength` holds
+    // its size, as `GlobalMemoryStatusEx` requires.
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+        return Err(eyre!(
+            "failed to detect physical memory via GlobalMemoryStatusEx: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    if status.ullTotalPhys == 0 {
+        return Err(eyre!(
+            "GlobalMemoryStatusEx reported 0 bytes of physical memory"
+        ));
+    }
+    Ok(status.ullTotalPhys)
 }
 
 #[cfg(target_os = "linux")]

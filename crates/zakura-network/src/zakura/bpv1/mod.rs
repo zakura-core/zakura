@@ -90,8 +90,9 @@ pub use ports::{
 };
 pub use profile::{Coding, LayoutError, Profile, NODE_PROFILE, W2_PROFILE_ID};
 pub use proposer::{
-    compute_body_identity, seed_plan, PreparedCommitment, ProposerConfig, ProposerEvent,
-    ProposerInput, ProposerOutput, ProposerState, ProposerStep, SeedPlan, TemplateId,
+    compute_body_identity, seed_plan, Bpv1PublishSkip, PreparedCommitment, ProposerConfig,
+    ProposerEvent, ProposerInput, ProposerOutput, ProposerState, ProposerStep, SeedPlan,
+    TemplateId,
 };
 pub use service::{bpv1_service_id, Bpv1Handle, Bpv1Ports, Bpv1Service, Bpv1Startup};
 pub use tree::{

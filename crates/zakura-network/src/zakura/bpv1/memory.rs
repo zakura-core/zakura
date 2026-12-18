@@ -242,6 +242,6 @@ mod tests {
         let reserve = PropagationReserve::new(&ZakuraBpv1Config::default(), NODE_PROFILE);
         assert_eq!(ASSEMBLED_BLOCK_BYTES, 26_000_000);
         assert_eq!(reserve.assembled, 8 * ASSEMBLED_BLOCK_BYTES);
-        assert_eq!(reserve.total(), 290_793_984);
+        assert_eq!(reserve.total(), 356_445_696);
     }
 }

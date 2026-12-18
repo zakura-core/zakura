@@ -1304,12 +1304,13 @@ reads as unset, so those nodes also get the small handshake windows.
     per block a next block displaces (`bpv1-83`), because a displaced block
     stays in the verifier until its verdict. Each assembled block counts its
     raw bytes and its worst-case decoded block, which assembly holds together
-    while it parses. On Mainnet that is 290,793,984 B, not 32,000,000 B. BPv1 holds these bytes as
+    while it parses. On Mainnet that is 356,445,696 B, not 32,000,000 B. BPv1
+    holds these bytes as
     `Propagation` leases, so they never wait behind bulk consumers. Each
     BPv1 session funds its base `b_bpv1` from `Sessions` when BPv1 admits the
     peer: its unsolicited receive credit, its output gates, its held frames
     and its early records. BPv1 adds 19.0 MiB to a full connection, so a
-    16 GiB Mainnet host funds 54 full connections, not the 89 it funds with
+    16 GiB Mainnet host funds 54 full connections, not the 88 it funds with
     `enabled = false`, and the smallest Mainnet host is about 10.3 GiB, not
     9.6 GiB.
   - **Preferred gateways.** A mining node holds up to ten connection places

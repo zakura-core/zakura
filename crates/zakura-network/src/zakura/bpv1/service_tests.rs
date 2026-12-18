@@ -235,7 +235,7 @@ async fn bpv1_proposer_hook_handles_post_nu7_pre_nu7_reuse_and_pool_coinbase() {
         .expect("header-only refresh reuses encoding");
     assert_eq!(&payload2[..3], b"BP\x01");
 
-    // 4. Pool-built coinbase without a BPv1 commitment returns false (falls back to existing relay).
+    // 4. Pool-built coinbase without a BPv1 commitment falls back to existing relay.
     let pool_cb = build_v6_coinbase(Height(12), &[0x51], 1_000_000, vec![], &[]);
     let pool_block = Arc::new(block_of(
         lcr,
@@ -269,7 +269,9 @@ async fn bpv1_proposer_hook_handles_post_nu7_pre_nu7_reuse_and_pool_coinbase() {
     let bytes = prepared.transactions.zcash_serialize_to_vec().unwrap();
     let mut changed = bytes.clone();
     *changed.last_mut().unwrap() ^= 1;
-    assert!(!handle_a.publish_prepared_server_block(prepared.clone(), Height(12), &changed));
+    // Server bytes that miss the block key no prepared body, so publication
+    // hashes the block's own body, which the commitment encodes.
+    assert!(handle_a.publish_prepared_server_block(prepared.clone(), Height(12), &changed));
     assert!(handle_a.publish_prepared_server_block(prepared, Height(12), &bytes));
 
     shutdown.cancel();
@@ -391,6 +393,192 @@ async fn empty_template_commitment_matches_and_keeps_issued_templates() {
         handle_a.prepare_template_commitment([0x5a; 32], Height(12), &[], &[]),
         Some(precomputed)
     );
+
+    shutdown.cancel();
+}
+
+/// A miner can solve a template many refreshes old. When the proposer has
+/// evicted that template's encoding, a solve of a commitment this node issued
+/// encodes the block's own body again and publishes, whether or not server
+/// template bytes came with it. Every solve that BPv1 leaves to existing relay
+/// returns why.
+#[tokio::test]
+async fn evicted_prepared_template_reencodes_on_demand_and_never_silently_aborts() {
+    use super::proposer::{Bpv1PublishSkip, MAX_PREPARED_ENCODINGS};
+    use zakura_node_services::bpv1_proposer::Bpv1ProposerHook;
+
+    let network = regtest_nu7_at(10);
+    let shutdown = CancellationToken::new();
+    let (id_a, id_b) = (node_id(57), node_id(58));
+    let tiny = |id| {
+        start(
+            Profile::TINY,
+            network.clone(),
+            id,
+            Bpv1Ports::default(),
+            &shutdown,
+        )
+    };
+    let ((svc_a, handle_a), (svc_b, handle_b)) = (tiny(id_a), tiny(id_b));
+    connect(&svc_a, id_a, &svc_b, id_b, &shutdown);
+
+    let (lcr, height) = ([0x44; 32], Height(12));
+    let issue = |handle: &Bpv1Handle, tag: u8| {
+        let tx = build_v6_tx(height, tag);
+        let tx_bytes = tx.zcash_serialize_to_vec().unwrap();
+        let payload = handle
+            .prepare_template_commitment(lcr, height, &[tx.unmined_id()], &tx_bytes)
+            .expect("post-NU7 template with live peer gets commitment");
+        (tx, payload)
+    };
+    let solve = |tx: Transaction, payload: &[u8]| {
+        let script = [&[0x6a, 0x23][..], payload].concat();
+        let cb = committed_coinbase(height, &script);
+        block_of(lcr, vec![Arc::new(cb), Arc::new(tx)])
+    };
+    // The hook returns only whether BPv1 published; this also says why not.
+    let publish = |solved: &block::Block, server_transactions: Option<&[u8]>| {
+        handle_a.publish_solved_block_with_transactions(solved, height.0, server_transactions)
+    };
+
+    // Four more bodies than the proposer keeps evict the first four
+    // encodings. Each restore below evicts the oldest prepared encoding, which
+    // is never one of those four.
+    let issued: Vec<_> = (1..=MAX_PREPARED_ENCODINGS + 4)
+        .map(|tag| issue(&handle_a, u8::try_from(tag).unwrap()))
+        .collect();
+    let (tx, payload) = issued[0].clone();
+    assert_eq!(
+        publish(&solve(tx, &payload), None),
+        Ok(()),
+        "an evicted template encodes again and publishes"
+    );
+
+    // A compact solve brings its server template's bytes.
+    let (tx, payload) = issued[1].clone();
+    let solved = solve(tx, &payload);
+    let server_bytes = solved.transactions.zcash_serialize_to_vec().unwrap();
+    assert_eq!(publish(&solved, Some(&server_bytes)), Ok(()));
+
+    // Server bytes that miss the block do not key the encoding: the block's
+    // own body does, and it encodes to the coinbase's commitment.
+    let (tx, payload) = issued[2].clone();
+    let solved = solve(tx, &payload);
+    let mut changed = solved.transactions.zcash_serialize_to_vec().unwrap();
+    *changed.last_mut().unwrap() ^= 1;
+    assert_eq!(publish(&solved, Some(&changed)), Ok(()));
+
+    // A body other than the one the commitment encodes does not publish.
+    let (_, payload) = issued[3].clone();
+    assert_eq!(
+        publish(&solve(build_v6_tx(height, 0x70), &payload), None),
+        Err(Bpv1PublishSkip::CommitmentMismatch)
+    );
+
+    // Another node's commitment is not this node's to publish.
+    let (tx, payload) = issue(&handle_b, 0x71);
+    assert_eq!(
+        publish(&solve(tx, &payload), None),
+        Err(Bpv1PublishSkip::NotPrepared)
+    );
+
+    // A coinbase with no commitment goes to existing relay.
+    let pool_cb = build_v6_coinbase(height, &[0x51], 1_000_000, vec![], &[]);
+    let pool_block = block_of(
+        lcr,
+        vec![Arc::new(pool_cb), Arc::new(build_v6_tx(height, 0x72))],
+    );
+    assert_eq!(
+        publish(&pool_block, None),
+        Err(Bpv1PublishSkip::NoCommitment)
+    );
+    assert_eq!(
+        handle_a.unfunded_bytes(),
+        0,
+        "the proposer's lease covers each restored encoding"
+    );
+
+    shutdown.cancel();
+}
+
+/// `mem-5`: encoding an evicted template's body again leases its bytes from
+/// `Propagation` first. With the reserve full, the solve goes to existing
+/// relay as a local limit, and once the reserve has room it publishes.
+#[tokio::test]
+async fn an_evicted_template_encodes_again_only_with_propagation_room() {
+    use super::{
+        config::ZakuraBpv1Config,
+        proposer::{Bpv1PublishSkip, MAX_PREPARED_ENCODINGS},
+        service::Bpv1Service,
+        test_support::{propagation_pool, startup},
+    };
+    use crate::zakura::memory::Consumer;
+    use zakura_node_services::bpv1_proposer::Bpv1ProposerHook;
+
+    let network = regtest_nu7_at(10);
+    let shutdown = CancellationToken::new();
+    let (id_a, id_b) = (node_id(59), node_id(60));
+    let pool = propagation_pool(&ZakuraBpv1Config::default(), Profile::TINY);
+    let (svc_a, handle_a) = Bpv1Service::start(
+        startup(
+            Profile::TINY,
+            network.clone(),
+            id_a,
+            Bpv1Ports::default(),
+            &shutdown,
+        ),
+        pool.clone(),
+    );
+    let (svc_b, _handle_b) = start(
+        Profile::TINY,
+        network,
+        id_b,
+        Bpv1Ports::default(),
+        &shutdown,
+    );
+    connect(&svc_a, id_a, &svc_b, id_b, &shutdown);
+
+    let (lcr, height) = ([0x45; 32], Height(12));
+    // One more body than the proposer keeps evicts the first encoding.
+    let issued: Vec<_> = (1..=MAX_PREPARED_ENCODINGS + 1)
+        .map(|tag| {
+            let tx = build_v6_tx(height, u8::try_from(tag).unwrap());
+            let tx_bytes = tx.zcash_serialize_to_vec().unwrap();
+            let payload = handle_a
+                .prepare_template_commitment(lcr, height, &[tx.unmined_id()], &tx_bytes)
+                .expect("post-NU7 template with live peer gets commitment");
+            (tx, payload)
+        })
+        .collect();
+    let (tx, payload) = issued[0].clone();
+    let script = [&[0x6a, 0x23][..], &payload].concat();
+    let solved = block_of(
+        lcr,
+        vec![Arc::new(committed_coinbase(height, &script)), Arc::new(tx)],
+    );
+
+    // Another holder takes the rest of the reserve.
+    let propagation = |pool: &crate::zakura::memory::MemoryPool| {
+        pool.snapshot().consumers[Consumer::Propagation.index()]
+    };
+    let state = propagation(&pool);
+    let rest = state.cap.saturating_sub(state.leased);
+    let filler = pool
+        .try_acquire(Consumer::Propagation, None, rest)
+        .expect("the rest of the reserve is free");
+    assert_eq!(
+        handle_a.publish_solved_block_with_transactions(&solved, height.0, None),
+        Err(Bpv1PublishSkip::LocalCapacity),
+        "a full reserve leaves the evicted body to existing relay"
+    );
+
+    drop(filler);
+    assert_eq!(
+        handle_a.publish_solved_block_with_transactions(&solved, height.0, None),
+        Ok(()),
+        "with room, the evicted body encodes again and publishes"
+    );
+    assert_eq!(handle_a.unfunded_bytes(), 0);
 
     shutdown.cancel();
 }

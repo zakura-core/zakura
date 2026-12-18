@@ -1,6 +1,6 @@
 [package]
 name = "zakura-network"
-version = "20.1.0"
+version = "21.0.0"
 authors.workspace = true
 description = "Networking code for the Zakura node. Internal crate, published to support cargo install zakura"
 # # Legal
@@ -171,6 +171,10 @@ required-features = ["internal-bench"]
 
 [[bench]]
 name = "bpv1_codec"
+harness = false
+
+[[bench]]
+name = "bpv1_assembly"
 harness = false
 
 [[bench]]

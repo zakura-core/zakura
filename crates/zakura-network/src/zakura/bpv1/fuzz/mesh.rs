@@ -76,7 +76,7 @@ use crate::zakura::{
         assemble::assemble_block,
         blocks::{
             BlockConfig, BlockInput, BlockOutput, BlockPhase, BlockTable, HeaderAdmissionResult,
-            MetaEnvelope, PullPeerState, VerifierVerdict, WorkId,
+            MetaEnvelope, PartProofKey, PullPeerState, VerifierVerdict, WorkId,
         },
         codec::{decode_and_check_stripe, encode_body, EncodedBody},
         commitment::coinbase_paths,
@@ -211,8 +211,7 @@ enum Job {
         session_gen: u64,
         token: PartToken,
         payload: Vec<u8>,
-        coding: Coding,
-        part_root: [u8; 32],
+        key: PartProofKey,
     },
     Encode {
         work_id: WorkId,
@@ -652,11 +651,9 @@ impl Mesh {
                 session_gen,
                 token,
                 payload,
-                coding,
-                part_root,
+                key,
             } => {
-                let verified =
-                    parse_and_verify_part_frame(&payload, &coding, part_root, token.index);
+                let verified = parse_and_verify_part_frame(&payload, &key, token.index);
                 let live = self.nodes[node]
                     .sessions
                     .get(&peer)
@@ -1423,13 +1420,12 @@ impl Mesh {
                 // usize -> u64 widens on every supported target.
                 let bytes = payload.len() as u64;
                 match charge_part(&mut self.nodes[node].table, self.now, from, token, bytes) {
-                    Ok((coding, part_root)) => self.nodes[node].jobs.push(Job::Proof {
+                    Ok(key) => self.nodes[node].jobs.push(Job::Proof {
                         peer,
                         session_gen,
                         token,
                         payload,
-                        coding,
-                        part_root,
+                        key,
                     }),
                     Err(refused) => self.step_peer(node, peer, refused),
                 }

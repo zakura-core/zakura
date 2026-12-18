@@ -919,7 +919,7 @@ impl SharedNode {
                 let node = Arc::clone(self);
                 drop(task::spawn_named("bpv1-assemble-verify", async move {
                     let profile = node.profile;
-                    let assembled = match task::spawn_blocking(move || {
+                    let assembled = task::spawn_blocking(move || {
                         assemble_for_verifier(
                             &profile,
                             &header_bytes,
@@ -929,13 +929,13 @@ impl SharedNode {
                         )
                         .ok()
                     })
-                    .await
-                    {
-                        Ok(assembled) => assembled,
-                        Err(_) => return,
-                    };
+                    .await;
                     let verdict = match assembled {
-                        Some(block) => {
+                        // The assembly task ended without a result, which says
+                        // nothing about the body. The table still needs a
+                        // verdict to end verification and free the slot.
+                        Err(_) => VerifierVerdict::LocalCapacity,
+                        Ok(Some(block)) => {
                             tracing::info!(target: "bpv1_measure", %block_id, "bpv1_body_assembled");
                             // BlockTable sends BlockDone only after canonical assembly succeeds.
                             node.drive(BlockInput::BlockAssembled { work_id, block_id });
@@ -948,7 +948,7 @@ impl SharedNode {
                                 Err(_) => VerifierVerdict::LocalCapacity,
                             }
                         }
-                        None => VerifierVerdict::RootMismatch,
+                        Ok(None) => VerifierVerdict::RootMismatch,
                     };
                     tracing::info!(target: "bpv1_measure", %block_id, ?verdict, "bpv1_verifier_result");
                     node.drive(BlockInput::VerifierVerdict {

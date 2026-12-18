@@ -4750,7 +4750,11 @@ impl BlockTable {
         block.repair_round = 0;
         block.phase = BlockPhase::Fallback;
         // bpv1-63: fallback ends the submission, so a later verdict is stale.
-        block.verify_work_id = None;
+        // The verifier still holds the assembled block's lease until that
+        // verdict, so the verdict is owed and keeps a slot (mem-5).
+        if let Some(work_id) = block.verify_work_id.take() {
+            self.owed_verdicts.insert(work_id);
+        }
         // A block in fallback pulls nothing and owes nothing, so its pending
         // pushes no longer hold their senders' pull room.
         for st in &mut block.stripes {

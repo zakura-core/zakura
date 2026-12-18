@@ -2661,6 +2661,60 @@ fn mem5_a_retired_block_keeps_its_slot_until_its_verdict() {
     table.assert_invariants();
 }
 
+/// mem-5: a block that passes its verification deadline falls back, but the
+/// verifier still holds its assembled block until the verdict. The verdict
+/// is owed, so it keeps a slot from peer blocks until it arrives.
+#[test]
+fn mem5_a_block_past_its_verification_deadline_keeps_its_slot_until_its_verdict() {
+    let t0 = Instant::now();
+    let encoded = encode_body(&Profile::TINY, &[0x57; 128], 2).unwrap();
+    let (coding, root) = (encoded.coding, encoded.part_root);
+    let mut cfg = BlockConfig::for_profile(Profile::TINY);
+    cfg.max_concurrent_blocks = 2;
+    let mut table = BlockTable::new(cfg);
+    let late = block::Hash([0x74; 32]);
+    admit(&mut table, t0, late, coding, root);
+    let (verify, _) = assemble(&mut table, t0, late, &encoded);
+
+    let at = t0 + VERIFY_DEADLINE;
+    let expired = tick(&mut table, at, &[]);
+    assert!(expired.events.contains(&BlockEvent::FallbackStarted {
+        block_id: late,
+        reason: FallbackReason::VerifyDeadline,
+    }));
+    table.assert_invariants();
+
+    // The owed verdict holds one of the two slots, so one peer block
+    // admits and the next finds no slot.
+    let first = block::Hash([0x75; 32]);
+    assert!(was_admitted(
+        &offer(&mut table, at, first, 2, coding, root),
+        first
+    ));
+    let second = block::Hash([0x76; 32]);
+    assert!(
+        !was_admitted(&offer(&mut table, at, second, 3, coding, root), second),
+        "the owed verdict holds a slot"
+    );
+    table.assert_invariants();
+
+    // The late verdict frees the slot and changes nothing else.
+    let verdict = table.step(
+        at,
+        BlockInput::VerifierVerdict {
+            work_id: verify,
+            block_id: late,
+            verdict: VerifierVerdict::Valid,
+        },
+    );
+    assert!(verdict.events.is_empty() && verdict.outputs.is_empty());
+    assert!(was_admitted(
+        &offer(&mut table, at, second, 3, coding, root),
+        second
+    ));
+    table.assert_invariants();
+}
+
 /// A Valid verdict is terminal over a late failed stripe check: the block
 /// starts no fallback and no second verification (bpv1-44). The failed check
 /// still stops coded propagation (bpv1-41), so the encoding retires and its

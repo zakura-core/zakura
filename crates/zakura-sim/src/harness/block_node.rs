@@ -884,6 +884,7 @@ impl BlockNode {
                 .decoded_block_pool(10_000)
                 .expect("fixture decoded allowance fits"),
             config,
+            zakura_network::zakura::BlockSyncMemory::for_tests(),
         );
         startup.max_checkpoint_height = Some(LAST_CHECKPOINT);
         startup.observer.0 = observer;

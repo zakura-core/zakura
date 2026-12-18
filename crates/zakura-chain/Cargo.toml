@@ -52,7 +52,6 @@ bench = ["zakura-test"]
 getset = { workspace = true }
 bitflags = { workspace = true }
 blake2b_simd = { workspace = true }
-bs58 = { workspace = true, features = ["check"] }
 byteorder = { workspace = true }
 
 equihash = { workspace = true }
@@ -68,7 +67,6 @@ ring = { workspace = true }
 # Matches version used by hdwallet
 secp256k1 = { workspace = true, features = ["serde"] }
 sha2 = { workspace = true, features = ["compress"] }
-bech32 = { workspace = true }
 zcash_script.workspace = true
 
 # ECC deps
@@ -122,6 +120,8 @@ zcash_primitives = { workspace = true, features = ["non-standard-fees"] }
 futures = { workspace = true }
 tempfile = { workspace = true }
 serde_json = { workspace = true }
+bech32 = { workspace = true }
+bs58 = { workspace = true, features = ["check"] }
 
 # Benchmarks
 criterion = { workspace = true }

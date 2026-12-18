@@ -341,3 +341,67 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn tex_addresses_require_bech32m() {
+    use crate::{parameters::NetworkKind, transparent::Address};
+    use zcash_protocol::constants::{mainnet, regtest, testnet};
+
+    let _init_guard = zakura_test::init();
+
+    // The ZIP 320 test vector, followed by the same address with a Bech32 checksum.
+    assert!("tex1s2rt77ggv6q989lr49rkgzmh5slsksa9khdgte"
+        .parse::<Address>()
+        .is_ok());
+    assert!("tex1s2rt77ggv6q989lr49rkgzmh5slsksa9rtaywm"
+        .parse::<Address>()
+        .is_err());
+
+    for (network_kind, hrp) in [
+        (NetworkKind::Mainnet, mainnet::HRP_TEX_ADDRESS),
+        (NetworkKind::Testnet, testnet::HRP_TEX_ADDRESS),
+        (NetworkKind::Regtest, regtest::HRP_TEX_ADDRESS),
+    ] {
+        let hrp = bech32::Hrp::parse(hrp).expect("TEX HRP constants are valid");
+        let bech32 = bech32::encode::<bech32::Bech32>(hrp, &[0; 20])
+            .expect("a 20-byte payload fits in a Bech32 string");
+        let bech32m = bech32::encode::<bech32::Bech32m>(hrp, &[0; 20])
+            .expect("a 20-byte payload fits in a Bech32m string");
+        assert!(bech32.parse::<Address>().is_err(), "accepted {bech32}");
+
+        let address = bech32m
+            .parse::<Address>()
+            .expect("Bech32m TEX addresses parse");
+        assert_eq!(
+            address,
+            Address::Tex {
+                network_kind,
+                validating_key_hash: [0; 20],
+            },
+        );
+        assert_eq!(address.to_string(), bech32m);
+    }
+}
+
+#[test]
+fn base58_addresses_hold_exactly_a_20_byte_hash() {
+    use crate::transparent::Address;
+    use zcash_protocol::constants::mainnet;
+
+    let _init_guard = zakura_test::init();
+
+    for prefix in [
+        mainnet::B58_PUBKEY_ADDRESS_PREFIX,
+        mainnet::B58_SCRIPT_ADDRESS_PREFIX,
+    ] {
+        for hash_len in [19, 20, 21] {
+            let payload = [&prefix[..], &[0; 21][..hash_len]].concat();
+            let encoded = bs58::encode(payload).with_check().into_string();
+            assert_eq!(
+                encoded.parse::<Address>().is_ok(),
+                hash_len == 20,
+                "{hash_len}-byte hash in {encoded}",
+            );
+        }
+    }
+}

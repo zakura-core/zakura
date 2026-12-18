@@ -7460,6 +7460,31 @@ fn proof_queue_time_does_not_count_against_a_holder() {
     table.assert_invariants();
 }
 
+/// A push flag that doesn't relay waits on the driver's normal lane, so the
+/// copy it announces can charge first. The holder delivered on time, so the
+/// late flag sets no deadline and the proof queue gives the holder no miss.
+#[test]
+fn a_flag_after_its_copy_charged_sets_no_deadline() {
+    let now = Instant::now();
+    let encoded = encode_body(&Profile::TINY, &[0x63; 128], 2).unwrap();
+    let id = block::Hash([0x63; 32]);
+    let holder = node_id(40);
+    let mut table = BlockTable::new(nearby_config(25));
+    admit(&mut table, now, id, encoded.coding, encoded.part_root);
+    observe(&mut table, now, holder, 10, 10_000_000);
+    table
+        .charge_part(now, &id, 0, holder, 1, u64::from(encoded.coding.part_bytes))
+        .unwrap();
+    flag_push(&mut table, now, holder, id, vec![0], false);
+    let step = tick(&mut table, now + Duration::from_secs(1), &[]);
+    assert!(!step
+        .events
+        .iter()
+        .any(|e| matches!(e, BlockEvent::PushLate { .. } | BlockEvent::PullLate { .. })));
+    assert_eq!(table.paths().decayed_misses_milli(&holder), 0);
+    table.assert_invariants();
+}
+
 /// A push the nearby rescue takes over still has its deadline. The distant
 /// holder counts as tried for the slot, so a late nearby pull reopens the
 /// slot to other peers only. If the holder's copy is still missing at its

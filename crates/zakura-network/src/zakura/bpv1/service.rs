@@ -743,6 +743,15 @@ pub struct Bpv1Handle {
     node: Arc<SharedNode>,
 }
 
+/// The body after a solved block's coinbase, as BPv1 keys its encoding.
+struct SolvedBody {
+    /// [`compute_body_identity`] of the body.
+    identity: [u8; 32],
+    /// The body serialized from the block's own transactions, or `None` when
+    /// the identity came from server template bytes or a prepared template.
+    own_bytes: Option<Vec<u8>>,
+}
+
 /// Builds `block`'s coinbase Merkle paths and the identity of its body after
 /// the coinbase by hashing every transaction.
 ///
@@ -754,9 +763,8 @@ fn hash_solved_body(
     block_id: block::Hash,
     tx_count: u32,
     server_transactions: Option<&[u8]>,
-) -> Option<(CoinbasePaths, [u8; 32])> {
+) -> Option<(CoinbasePaths, SolvedBody)> {
     let cb_paths = coinbase_paths(block).ok()?;
-    let mut serialized_body = Vec::new();
     let prepared_body = server_transactions.and_then(|bytes| {
         prepared_body_after_coinbase(bytes, block.transactions.len(), &cb_paths.coinbase)
     });
@@ -768,17 +776,29 @@ fn hash_solved_body(
                 body_bytes = body.len(),
                 "prepared_server_body_reused"
             );
-            body
+            SolvedBody {
+                identity: compute_body_identity(tx_count, body),
+                own_bytes: None,
+            }
         }
         None => {
-            for tx in block.transactions.iter().skip(1) {
-                tx.zcash_serialize(&mut serialized_body).ok()?;
+            let body = serialize_body_after_coinbase(block)?;
+            SolvedBody {
+                identity: compute_body_identity(tx_count, &body),
+                own_bytes: Some(body),
             }
-            &serialized_body
         }
     };
-    let body_identity = compute_body_identity(tx_count, body);
-    Some((cb_paths, body_identity))
+    Some((cb_paths, body))
+}
+
+/// Serializes `block`'s transactions after its coinbase.
+fn serialize_body_after_coinbase(block: &Block) -> Option<Vec<u8>> {
+    let mut body = Vec::new();
+    for tx in block.transactions.iter().skip(1) {
+        tx.zcash_serialize(&mut body).ok()?;
+    }
+    Some(body)
 }
 
 /// Returns the transaction bytes BPv1 encodes from a resolved server template.
@@ -852,17 +872,33 @@ impl Bpv1Handle {
         if reused.is_some() {
             tracing::debug!(target: "bpv1_stage", %block_id, "template_paths_reused");
         }
-        let (cb_paths, mut body_identity) = reused
-            .or_else(|| hash_solved_body(block, block_id, tx_count, server_transactions))
-            .ok_or(Bpv1PublishSkip::Serialize)?;
+        let (cb_paths, body) = match reused {
+            Some((cb_paths, identity)) => (
+                cb_paths,
+                SolvedBody {
+                    identity,
+                    own_bytes: None,
+                },
+            ),
+            None => hash_solved_body(block, block_id, tx_count, server_transactions)
+                .ok_or(Bpv1PublishSkip::Serialize)?,
+        };
         let evicted = self
             .node
             .lock_proposer()
-            .needs_encoding(body_identity, commitment_hash);
-        if evicted {
-            body_identity =
-                self.restore_evicted_encoding(block_id, block, commitment_hash, tx_count)?;
-        }
+            .needs_encoding(body.identity, commitment_hash);
+        let body_identity = if evicted {
+            self.restore_evicted_encoding(
+                block_id,
+                block,
+                commitment_hash,
+                tx_count,
+                &cb_paths,
+                body,
+            )?
+        } else {
+            body.identity
+        };
         let peers: Vec<NodeId> = self.node.lock_sessions().keys().copied().collect();
         let paths = self.node.lock_table().paths().clone();
 
@@ -901,45 +937,57 @@ impl Bpv1Handle {
     /// relay. Returns the identity of the body the block carries.
     ///
     /// The body comes from the block's own transactions, so server template
-    /// bytes that miss the block cannot key the encoding.
+    /// bytes that miss the block cannot key the encoding. The restore reuses
+    /// `body`'s bytes when the caller serialized them from the block, and
+    /// serializes the block's transactions otherwise. `cb_paths` are the
+    /// block's own index-0 Merkle paths. Those paths hold for any coinbase,
+    /// so they serve as the template paths.
+    ///
+    /// The encode runs on the calling thread, because only a solve whose
+    /// template fell out of the [`MAX_PREPARED_ENCODINGS`] prepared
+    /// encodings gets here.
+    ///
+    /// [`MAX_PREPARED_ENCODINGS`]: super::proposer::MAX_PREPARED_ENCODINGS
     fn restore_evicted_encoding(
         &self,
         block_id: block::Hash,
         block: &Block,
         commitment_hash: [u8; 32],
         tx_count: u32,
+        cb_paths: &CoinbasePaths,
+        body: SolvedBody,
     ) -> Result<[u8; 32], Bpv1PublishSkip> {
-        let mut body = Vec::new();
-        for tx in block.transactions.iter().skip(1) {
-            tx.zcash_serialize(&mut body)
-                .map_err(|_| Bpv1PublishSkip::Serialize)?;
-        }
-        let body_identity = compute_body_identity(tx_count, &body);
-        let evicted = self
-            .node
-            .lock_proposer()
-            .needs_encoding(body_identity, commitment_hash);
-        if !evicted {
-            return Ok(body_identity);
-        }
+        let (body_identity, body) = match body.own_bytes {
+            Some(own_bytes) => (body.identity, own_bytes),
+            None => {
+                let own_bytes =
+                    serialize_body_after_coinbase(block).ok_or(Bpv1PublishSkip::Serialize)?;
+                let body_identity = compute_body_identity(tx_count, &own_bytes);
+                // Server bytes that miss the block key no prepared body, but
+                // the block's own body may still have one.
+                let evicted = self
+                    .node
+                    .lock_proposer()
+                    .needs_encoding(body_identity, commitment_hash);
+                if !evicted {
+                    return Ok(body_identity);
+                }
+                (body_identity, own_bytes)
+            }
+        };
         let encoded = encode_body(&self.node.profile, &body, tx_count)
             .map_err(|_| Bpv1PublishSkip::EncodeFailed)?;
-        let after_coinbase: Vec<UnminedTxId> = block
-            .transactions
-            .iter()
-            .skip(1)
-            .map(|tx| tx.unmined_id())
-            .collect();
-        let (txid_siblings, auth_siblings) = template_paths(&after_coinbase);
         let paths = TemplatePaths {
             tx_count,
-            txid_siblings,
-            auth_siblings,
+            txid_siblings: cb_paths.txid_siblings.clone(),
+            auth_siblings: cb_paths.auth_siblings.clone(),
         };
-        let restored = self
-            .node
-            .lock_proposer()
-            .restore_encoding(body_identity, encoded, paths);
+        let restored = self.node.lock_proposer().restore_encoding(
+            body_identity,
+            commitment_hash,
+            encoded,
+            paths,
+        );
         tracing::debug!(target: "bpv1_stage", %block_id, restored, "origin_encoding_restored");
         if restored {
             Ok(body_identity)

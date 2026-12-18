@@ -398,15 +398,19 @@ impl ProposerState {
 
     /// Prepares `encoded` again for `body_identity` after its encoding was
     /// evicted, with every recent commitment issued for it. Returns `false`,
-    /// and keeps nothing, when this node issued no recent commitment to the
-    /// encoding.
+    /// and keeps nothing, unless `encoded` hashes to `commitment_hash`, the
+    /// commitment the solved coinbase holds, and this node issued that
+    /// commitment to a recent template.
     pub fn restore_encoding(
         &mut self,
         body_identity: [u8; 32],
+        commitment_hash: [u8; 32],
         encoded: EncodedBody,
         paths: TemplatePaths,
     ) -> bool {
-        let commitment_hash = self.commitment_hash(encoded.coding, encoded.part_root);
+        if self.commitment_hash(encoded.coding, encoded.part_root) != commitment_hash {
+            return false;
+        }
         let mut commitments: Vec<PreparedCommitment> = self
             .recent
             .iter()

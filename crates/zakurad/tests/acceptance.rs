@@ -2708,7 +2708,7 @@ async fn regtest_four_input_threshold_payment() -> Result<()> {
 
 /// Post-quantum inputs that share one authorization are rejected before NU9 and accepted
 /// from it, across a reorganisation that crosses the activation height, and two
-/// 512-input shared spends fit one block.
+/// 513-input shared spends fit one block.
 ///
 /// See [`common::zip248::shared::shared_pq_authorization_across_nu9`] for the steps.
 #[tokio::test(flavor = "multi_thread")]

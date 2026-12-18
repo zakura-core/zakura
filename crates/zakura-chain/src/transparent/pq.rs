@@ -155,9 +155,8 @@ impl PqOutput {
     }
 }
 
-/// How the PQ inputs of a v7 transaction are authorized, and the most PQ inputs that one
-/// shared authorization covers, as the common library defines them.
-pub use zcash_primitives::transaction::v7::{PqSighashVariant, MAX_SHARED_PQ_INPUTS};
+/// How the PQ inputs of a v7 transaction are authorized.
+pub use zcash_primitives::transaction::v7::PqSighashVariant;
 
 /// A PQ input of the v7 transparent bundle: the PQ coin it spends, its sequence number,
 /// and the script arguments that its authorizing data carries.

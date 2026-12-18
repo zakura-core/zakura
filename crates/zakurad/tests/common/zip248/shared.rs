@@ -43,12 +43,12 @@ const STORED_REJECTION: &str = "until the next chain tip block";
 /// The value of each PQ coin the test spends.
 const COIN_VALUE: u64 = 20_000;
 
-/// The number of inputs in the largest shared spend.
-const MAX_INPUTS: usize = 512;
+/// The number of inputs in each large shared spend.
+const LARGE_SPEND_INPUTS: usize = 513;
 
 /// The PQ coins the funding transaction creates: three for the small shared spend and
-/// two sets of 512 for the largest ones.
-const COINS: usize = 3 + 2 * MAX_INPUTS;
+/// two sets of 513 for the large ones.
+const COINS: usize = 3 + 2 * LARGE_SPEND_INPUTS;
 
 /// The fee of the funding transaction, above the ZIP 317 fee of its PQ outputs.
 const FUNDING_FEE: u64 = 7_000_000;
@@ -231,12 +231,12 @@ impl V7Chain {
 ///   wrong branch.
 /// - At NU9 the mempool admits it and a block mines it, and the verbose transaction RPC
 ///   shows every PQ input as shared.
-/// - A 512-input shared spend waiting in the mempool is dropped when invalidating the
+/// - A 513-input shared spend waiting in the mempool is dropped when invalidating the
 ///   block before NU9 takes the chain back below the activation height: the mempool
 ///   verifies it again there and rejects it as the wrong branch, and neither the mempool
 ///   nor a block template offers it. The shared spend mined at NU9 is refused too.
 /// - Reconsidering the block restores the chain. The dropped spend is admitted again and
-///   mined with another 512-input shared spend, two in one block.
+///   mined with another 513-input shared spend, two in one block.
 /// - Records that mix sighash variants fail to decode.
 pub(crate) async fn shared_pq_authorization_across_nu9() -> Result<()> {
     let _guard = zakura_test::init();
@@ -269,9 +269,14 @@ pub(crate) async fn shared_pq_authorization_across_nu9() -> Result<()> {
         chain.mine(&[&funding]).await?;
 
         let small = pq.shared_spend(&net, Height(NU9), &funding, 0..3)?;
-        let largest = [
-            pq.shared_spend(&net, Height(NU9 + 1), &funding, 3..3 + MAX_INPUTS)?,
-            pq.shared_spend(&net, Height(NU9 + 1), &funding, 3 + MAX_INPUTS..COINS)?,
+        let large = [
+            pq.shared_spend(&net, Height(NU9 + 1), &funding, 3..3 + LARGE_SPEND_INPUTS)?,
+            pq.shared_spend(
+                &net,
+                Height(NU9 + 1),
+                &funding,
+                3 + LARGE_SPEND_INPUTS..COINS,
+            )?,
         ];
         let not_active = "MUST NOT share one authorization before NU9";
         let wrong_branch = "incorrect consensus branch id";
@@ -316,7 +321,7 @@ pub(crate) async fn shared_pq_authorization_across_nu9() -> Result<()> {
         assert_eq!(variants, vec![serde_json::json!("shared"); 3]);
 
         // A shared spend waiting in the mempool when the chain rolls back below NU9.
-        let waiting = &largest[0];
+        let waiting = &large[0];
         chain.node.rpc.send_raw_transaction(waiting).await?;
         chain.node.wait_for_mempool(waiting.hash()).await?;
         let before_nu9 = chain.node.block(i32::try_from(NU9 - 1)?).await?.hash();
@@ -376,13 +381,13 @@ pub(crate) async fn shared_pq_authorization_across_nu9() -> Result<()> {
             .await?;
 
         // Back at NU9, the dropped spend is admitted again and mined beside another
-        // 512-input shared spend.
+        // 513-input shared spend.
         assert_eq!(chain.next_height(), Height(NU9 + 1));
-        let (block, _) = chain.mine(&[&largest[0], &largest[1]]).await?;
+        let (block, _) = chain.mine(&[&large[0], &large[1]]).await?;
         assert_eq!(block.transactions.len(), 3);
 
         // Mixed variants: the last record `01 01 00` becomes `01 00 00`.
-        let mut bytes = largest[0].zcash_serialize_to_vec()?;
+        let mut bytes = large[0].zcash_serialize_to_vec()?;
         let last = bytes
             .windows(3)
             .rposition(|record| record == [0x01, 0x01, 0x00])

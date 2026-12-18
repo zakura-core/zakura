@@ -24,8 +24,8 @@ use crate::{
 
 pub use address::Address;
 pub use pq::{
-    PqInput, PqLock, PqOutput, PqParameters, PqSighashVariant, MAX_SHARED_PQ_INPUTS,
-    PQ_COMMITMENT_BYTES, PQ_LOOKUP_KEY_BYTES, PQ_OUTPUT_BYTES,
+    PqInput, PqLock, PqOutput, PqParameters, PqSighashVariant, PQ_COMMITMENT_BYTES,
+    PQ_LOOKUP_KEY_BYTES, PQ_OUTPUT_BYTES,
 };
 pub use pq_address::{PqAddress, PqAddressError};
 pub use script::Script;

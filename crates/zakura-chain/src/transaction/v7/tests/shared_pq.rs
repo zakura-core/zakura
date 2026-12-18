@@ -332,10 +332,10 @@ fn the_conditions_of_a_shared_spend_are_transaction_rules() {
     );
 }
 
-/// A shared authorization covers 2 to 512 inputs, and the input count's encoding
+/// A shared authorization requires at least two inputs, and the input count's encoding
 /// changes length between 252 and 253.
 #[test]
-fn a_shared_spend_covers_two_to_512_inputs() {
+fn shared_spends_require_two_inputs_and_allow_large_consolidations() {
     let _init_guard = zakura_test::init();
 
     for (count, expected) in [
@@ -343,8 +343,9 @@ fn a_shared_spend_covers_two_to_512_inputs() {
         (2, Ok(())),
         (252, Ok(())),
         (253, Ok(())),
-        (transparent::MAX_SHARED_PQ_INPUTS, Ok(())),
-        (513, Err(SharedPqError::InputCount(513))),
+        (512, Ok(())),
+        (513, Ok(())),
+        (7_250, Ok(())),
     ] {
         assert_eq!(
             broken_condition(&shared(NetworkUpgrade::Nu9, count).encode()),

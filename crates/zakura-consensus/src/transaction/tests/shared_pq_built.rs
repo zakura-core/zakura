@@ -5,11 +5,11 @@
 /// The value of the Ironwood output that [`built_shared_spend`] can add.
 const BUILT_IRONWOOD_VALUE: u64 = 30_000;
 
-/// Shared spends of 2, 3, 10 and 512 single-signer coins, built once for every test.
+/// Shared spends of 2, 3, 10 and 513 single-signer coins, built once for every test.
 static BUILT_2: LazyLock<Built> = LazyLock::new(|| built_shared_spend(2, false));
 static BUILT_3: LazyLock<Built> = LazyLock::new(|| built_shared_spend(3, false));
 static BUILT_10: LazyLock<Built> = LazyLock::new(|| built_shared_spend(10, false));
-static BUILT_512: LazyLock<Built> = LazyLock::new(|| built_shared_spend(512, false));
+static BUILT_513: LazyLock<Built> = LazyLock::new(|| built_shared_spend(513, false));
 
 /// A transaction the common library's builder built and signed, decoded by the node.
 struct Built {
@@ -31,7 +31,12 @@ fn utxos_of(coins: &[PqOutput]) -> HashMap<OutPoint, Utxo> {
     coins
         .iter()
         .enumerate()
-        .map(|(index, coin)| (shared_outpoint(index), Utxo::new_pq(*coin, Height(1), false)))
+        .map(|(index, coin)| {
+            (
+                shared_outpoint(index),
+                Utxo::new_pq(*coin, Height(1), false),
+            )
+        })
         .collect()
 }
 
@@ -138,7 +143,8 @@ fn built_shared_spend(inputs: usize, ironwood: bool) -> Built {
         .map(|request| {
             (
                 request.id(),
-                KEY.sign(request.digest(), request.signing_context()).unwrap(),
+                KEY.sign(request.digest(), request.signing_context())
+                    .unwrap(),
             )
         })
         .collect();
@@ -222,14 +228,14 @@ fn failed_pq_signature() -> TransactionError {
     ))
 }
 
-/// The builder signs 2 and 512 shared inputs once. Each spend verifies in a block with one
-/// script check and counts one signature operation, and the 512-input spend is admitted
+/// The builder signs 2 and 513 shared inputs once. Each spend verifies in a block with one
+/// script check and counts one signature operation, and the 513-input spend is admitted
 /// to the mempool with one script check too.
 #[tokio::test]
-async fn two_and_512_built_shared_inputs_verify_with_one_script_check() {
+async fn two_and_513_built_shared_inputs_verify_with_one_script_check() {
     let _init_guard = zakura_test::init();
     let network = network_with_nu9();
-    for built in [&*BUILT_2, &*BUILT_512] {
+    for built in [&*BUILT_2, &*BUILT_513] {
         assert_eq!(built.signatures, 1);
         assert_eq!(
             built.transaction.pq_sighash_variant(),
@@ -251,74 +257,36 @@ async fn two_and_512_built_shared_inputs_verify_with_one_script_check() {
 
     let (mempool, jobs) = rayon_jobs(|| {
         verify_mempool_with(
-            &BUILT_512.transaction,
-            BUILT_512.utxos(),
+            &BUILT_513.transaction,
+            BUILT_513.utxos(),
             &network,
             NU9_ACTIVATION,
         )
     });
-    mempool.expect("a built 512-input shared spend is standard");
+    mempool.expect("a built 513-input shared spend is standard");
     assert_eq!(jobs, [1, 1, 1]);
 }
 
-/// One input cannot share an authorization and 513 inputs exceed the limit: the builder
-/// refuses both, and the verifier rejects them before looking up any coin.
+/// The builder and the verifier both reject sharing a single input.
 #[tokio::test]
-async fn one_and_513_shared_inputs_are_rejected() {
+async fn one_shared_input_is_rejected() {
     use zcash_primitives::transaction::v7::SharedPqError;
 
     let _init_guard = zakura_test::init();
     let network = network_with_nu9();
 
-    for count in [1, 513] {
-        let mut builder = zcash_primitives::transaction::builder::Builder::new(
-            network_with_nu9(),
-            NU9_ACTIVATION.0.into(),
-            zcash_primitives::transaction::builder::BuildConfig::Standard {
-                sapling_anchor: None,
-                orchard_anchor: None,
-                ironwood_anchor: None,
-                orchard_padding: zcash_primitives::transaction::builder::BundlePadding::DEFAULT,
-                ironwood_padding: zcash_primitives::transaction::builder::BundlePadding::DEFAULT,
-            },
-        );
-        let coin = zcash_primitives::transaction::v7::PqTxOut::new(
-            zcash_protocol::value::Zatoshis::const_from_u64(SHARED_COIN_VALUE),
-            PARAMETERS,
-            single_signer_commitment(),
-        );
-        for index in 0..count {
-            builder
-                .add_transparent_pq_input_external::<std::convert::Infallible>(
-                    &KEY.public_key(),
-                    common_outpoint(index),
-                    coin,
-                )
-                .unwrap();
-        }
-        assert_eq!(
-            builder.share_pq_authorization(),
-            Err(SharedPqError::InputCount(count))
-        );
-        assert!(!builder.shares_pq_authorization());
-    }
+    let mut builder = builder_with_pq_inputs(1);
+    assert_eq!(
+        builder.share_pq_authorization(),
+        Err(SharedPqError::InputCount(1))
+    );
+    assert!(!builder.shares_pq_authorization());
 
     let mut one = BUILT_2.transaction.clone();
     v7_fields_mut(&mut one).pq_inputs.truncate(1);
     assert_eq!(
         verify_without_lookups(&one, &network, NU9_ACTIVATION).await,
         Err(shared_rejection(SharedPqError::InputCount(1)))
-    );
-
-    let mut too_many = BUILT_512.transaction.clone();
-    v7_fields_mut(&mut too_many).pq_inputs.push(PqInput {
-        outpoint: shared_outpoint(512),
-        sequence: BUILT_512.transaction.pq_inputs()[0].sequence,
-        unlock_script: Script::new(&[]),
-    });
-    assert_eq!(
-        verify_without_lookups(&too_many, &network, NU9_ACTIVATION).await,
-        Err(shared_rejection(SharedPqError::InputCount(513)))
     );
 }
 
@@ -387,7 +355,7 @@ fn the_builder_refuses_a_legacy_input_or_different_locks() {
     use zcash_protocol::value::Zatoshis;
 
     let _init_guard = zakura_test::init();
-    let mut legacy = shared_builder_without_sharing();
+    let mut legacy = builder_with_pq_inputs(2);
     let key = secp256k1::SecretKey::from_secret_bytes([0xcd; 32]).unwrap();
     let mut signing_set = zcash_transparent::builder::TransparentSigningSet::new();
     let pubkey = signing_set.add_key(key);
@@ -414,7 +382,7 @@ fn the_builder_refuses_a_legacy_input_or_different_locks() {
     )
     .unwrap()
     .commitment();
-    let mut different_locks = shared_builder_without_sharing();
+    let mut different_locks = builder_with_pq_inputs(2);
     different_locks
         .add_transparent_pq_input_external::<std::convert::Infallible>(
             &other.public_key(),
@@ -432,8 +400,9 @@ fn the_builder_refuses_a_legacy_input_or_different_locks() {
     );
 }
 
-/// A builder with two single-signer PQ inputs that has not asked them to share.
-fn shared_builder_without_sharing(
+/// A builder with single-signer PQ inputs before opting in to sharing.
+fn builder_with_pq_inputs(
+    count: usize,
 ) -> zcash_primitives::transaction::builder::Builder<Network, ()> {
     use zcash_primitives::transaction::builder::{BuildConfig, Builder, BundlePadding};
 
@@ -448,7 +417,7 @@ fn shared_builder_without_sharing(
             ironwood_padding: BundlePadding::DEFAULT,
         },
     );
-    for index in 0..2 {
+    for index in 0..count {
         builder
             .add_transparent_pq_input_external::<std::convert::Infallible>(
                 &KEY.public_key(),
@@ -572,7 +541,7 @@ fn empty_later_scripts_pass_relay_checks_only_when_shared() {
 /// The builder and the node count the same ZIP 317 actions for a shared spend: the
 /// builder's fee is the ZIP's 5,000 zatoshis for each action the node counts. The PQ
 /// inputs occupy the ZIP's figures: 7,989 bytes or 11 actions for 3 inputs, 8,290 bytes
-/// or 13 actions for 10, and 29,876 bytes or 148 actions for 512, where each later
+/// or 13 actions for 10, and 29,919 bytes or 148 actions for 513, where each later
 /// input's 43 bytes count at the legacy weight.
 #[test]
 fn built_shared_spends_match_the_zip_317_figures() {
@@ -582,7 +551,7 @@ fn built_shared_spends_match_the_zip_317_figures() {
     for (built, bytes, actions) in [
         (&*BUILT_3, 7_989, 11),
         (&*BUILT_10, 8_290, 13),
-        (&*BUILT_512, 29_876, 148),
+        (&*BUILT_513, 29_919, 148),
     ] {
         let transaction = &built.transaction;
         let count = built.coins.len();

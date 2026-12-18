@@ -160,7 +160,7 @@ zakura-network = { path = "../zakura-network", version = "21.0.0" }
 zakura-mempool = { path = "../zakura-mempool", version = "0.4.0" }
 zakura-node-services = { path = "../zakura-node-services", version = "8.0.0" }
 zakura-rpc = { path = "../zakura-rpc", version = "23.0.0", default-features = false }
-zakura-state = { path = "../zakura-state", version = "21.0.0" }
+zakura-state = { path = "../zakura-state", version = "22.0.0" }
 zakura-script = { path = "../zakura-script", version = "6.0.3" }
 zcash_script = { workspace = true }
 
@@ -239,7 +239,7 @@ zakura-chain = { path = "../zakura-chain", version = "17.3.0", features = ["prop
 zakura-consensus = { path = "../zakura-consensus", version = "21.0.0", features = ["proptest-impl"] }
 zakura-header-chain = { path = "../zakura-header-chain", version = "6.0.0", features = ["test-support"] }
 zakura-network = { path = "../zakura-network", version = "21.0.0", features = ["proptest-impl", "zakura-testkit"] }
-zakura-state = { path = "../zakura-state", version = "21.0.0", features = ["proptest-impl"] }
+zakura-state = { path = "../zakura-state", version = "22.0.0", features = ["proptest-impl"] }
 zakura-mempool = { path = "../zakura-mempool", version = "0.4.0", features = ["proptest-impl"] }
 zakura-rpc = { path = "../zakura-rpc", version = "23.0.0", default-features = false, features = ["proptest-impl"] }
 

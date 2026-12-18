@@ -536,24 +536,25 @@ where
             let started = tokio::time::Instant::now();
             // Coalesce by hash with header sync: a header already retained on
             // the selected chain or a retained fork is admitted as known.
-            if let Ok(Some(lease)) = read_validation_lease(read_state.clone(), hash).await {
-                return Ok(already_known(&lease));
+            if let Ok(Some((frontier, _))) = read_retained_frontier(read_state.clone(), hash).await
+            {
+                return Ok(already_known(frontier));
             }
             let known_read_at = tokio::time::Instant::now();
 
             let parent_hash = header.previous_block_hash;
-            let parent_lease = match read_validation_lease(read_state.clone(), parent_hash).await {
-                Ok(Some(lease)) => lease,
-                Ok(None) => {
-                    return Ok(port::ExactHeaderAdmission::MissingParent { parent_hash });
-                }
-                Err(failure) => {
-                    tracing::debug!(target: "bpv1_stage", block_id = %hash, %parent_hash,
+            let (parent_frontier, rules) =
+                match read_retained_frontier(read_state.clone(), parent_hash).await {
+                    Ok(Some(parent)) => parent,
+                    Ok(None) => {
+                        return Ok(port::ExactHeaderAdmission::MissingParent { parent_hash });
+                    }
+                    Err(failure) => {
+                        tracing::debug!(target: "bpv1_stage", block_id = %hash, %parent_hash,
                         ?failure, "exact_header_parent_read_failed");
-                    return Ok(port::ExactHeaderAdmission::LocalError);
-                }
-            };
-            let parent_frontier = parent_lease.parent();
+                        return Ok(port::ExactHeaderAdmission::LocalError);
+                    }
+                };
             let parent_read_at = tokio::time::Instant::now();
 
             let request = {
@@ -582,9 +583,7 @@ where
             };
             let height = request.target.height;
             let prepared =
-                match prepare_header_target_with_lease(adapter_key.clone(), request, parent_lease)
-                    .await
-                {
+                match prepare_header_target_with_rules(adapter_key.clone(), request, rules).await {
                     Ok(prepared) => prepared,
                     Err(error) => {
                         tracing::debug!(target: "bpv1_stage", block_id = %hash, ?error,
@@ -623,8 +622,8 @@ where
                     port::ExactHeaderAdmission::LocalError => {
                         tracing::debug!(target: "bpv1_stage", block_id = %hash, ?error,
                             "exact_header_apply_failed");
-                        match read_validation_lease(read_state, hash).await {
-                            Ok(Some(lease)) => Ok(already_known(&lease)),
+                        match read_retained_frontier(read_state, hash).await {
+                            Ok(Some((frontier, _))) => Ok(already_known(frontier)),
                             _ => Ok(port::ExactHeaderAdmission::LocalError),
                         }
                     }
@@ -764,10 +763,42 @@ where
     }
 }
 
+async fn read_retained_frontier<ReadState>(
+    read_state: ReadState,
+    hash: block::Hash,
+) -> Result<
+    Option<(
+        zakura_header_chain::Frontier,
+        zakura_header_chain::HeaderRules,
+    )>,
+    PortError,
+>
+where
+    ReadState: Service<
+        zakura_state::ReadRequest,
+        Response = zakura_state::ReadResponse,
+        Error = zakura_state::BoxError,
+    >,
+{
+    match tokio::time::timeout(
+        ZAKURA_HEADER_SYNC_DRIVER_TIMEOUT,
+        read_state.oneshot(zakura_state::ReadRequest::RetainedHeaderFrontier { hash }),
+    )
+    .await
+    {
+        Ok(Ok(zakura_state::ReadResponse::RetainedHeaderFrontier(frontier))) => Ok(frontier),
+        Ok(Err(error)) => Err(PortError::Unavailable {
+            source: Some(Arc::from(error)),
+        }),
+        Ok(Ok(_)) => Err(PortError::Unavailable { source: None }),
+        Err(_) => Err(PortError::Timeout),
+    }
+}
+
 /// An exact header that state already retains.
-fn already_known(lease: &zakura_header_chain::ValidationLease) -> port::ExactHeaderAdmission {
+fn already_known(frontier: zakura_header_chain::Frontier) -> port::ExactHeaderAdmission {
     port::ExactHeaderAdmission::Admitted {
-        height: lease.parent().height,
+        height: frontier.height,
         already_known: true,
     }
 }
@@ -845,6 +876,28 @@ async fn prepare_header_target_with_lease(
     request: port::PrepareHeaderTarget,
     lease: zakura_header_chain::ValidationLease,
 ) -> port::PrepareHeaderTargetReply {
+    if lease.parent() != request.common_ancestor {
+        return Err(Arc::new(
+            zakura_header_chain::HeaderChainError::stale_target(
+                zakura_header_chain::ErrorSubject::Branch(request.owner.header_authority().branch),
+            ),
+        ));
+    }
+    let rules =
+        zakura_header_chain::HeaderRules::for_validation_lease(&lease).map_err(|error| {
+            Arc::new(zakura_header_chain::HeaderChainError::unknown_anchor(
+                zakura_header_chain::ErrorSubject::Branch(request.owner.header_authority().branch),
+                Some(Box::new(error)),
+            ))
+        })?;
+    prepare_header_target_with_rules(adapter_key, request, rules).await
+}
+
+async fn prepare_header_target_with_rules(
+    adapter_key: port::AdapterKey,
+    request: port::PrepareHeaderTarget,
+    rules: zakura_header_chain::HeaderRules,
+) -> port::PrepareHeaderTargetReply {
     let port::PrepareHeaderTarget {
         source,
         owner,
@@ -853,23 +906,9 @@ async fn prepare_header_target_with_lease(
         entries,
         completion,
     } = request;
-    if lease.parent() != common_ancestor {
-        return Err(Arc::new(
-            zakura_header_chain::HeaderChainError::stale_target(
-                zakura_header_chain::ErrorSubject::Branch(owner.header_authority().branch),
-            ),
-        ));
-    }
     let entries = entries.into_vec();
 
     let prepared = tokio::task::spawn_blocking(move || {
-        let rules =
-            zakura_header_chain::HeaderRules::for_validation_lease(&lease).map_err(|error| {
-                Arc::new(zakura_header_chain::HeaderChainError::unknown_anchor(
-                    zakura_header_chain::ErrorSubject::Branch(owner.header_authority().branch),
-                    Some(Box::new(error)),
-                ))
-            })?;
         let headers: Vec<_> = entries.iter().map(|entry| entry.header.clone()).collect();
         let batch = zakura_header_chain::prepare_headers(
             zakura_header_chain::HeaderBatchInput::new(&headers),
@@ -2521,7 +2560,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn admit_exact_header_reads_the_parent_validation_lease_once() {
+    async fn admit_exact_header_reads_only_retained_frontiers() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use zakura_header_chain::{
             ChainScore, EngineMode, EngineSnapshot, Frontier, FrontierSet, HeaderContextFact,
@@ -2566,22 +2605,22 @@ mod tests {
 
         let parent_reads = Arc::new(AtomicUsize::new(0));
         let parent_reads_clone = Arc::clone(&parent_reads);
-        let lease_for_read = parent_lease.clone();
+        let rules = zakura_header_chain::HeaderRules::for_validation_lease(&parent_lease).unwrap();
         let read_state = tower::service_fn(move |request| {
             let parent_reads = Arc::clone(&parent_reads_clone);
-            let lease = lease_for_read.clone();
+            let rules = rules.clone();
             async move {
                 Ok::<_, zakura_state::BoxError>(match request {
-                    zakura_state::ReadRequest::HeaderValidationLease { parent_hash }
-                        if parent_hash == child_hash =>
+                    zakura_state::ReadRequest::RetainedHeaderFrontier { hash }
+                        if hash == child_hash =>
                     {
-                        zakura_state::ReadResponse::HeaderValidationLease(None)
+                        zakura_state::ReadResponse::RetainedHeaderFrontier(None)
                     }
-                    zakura_state::ReadRequest::HeaderValidationLease { parent_hash }
-                        if parent_hash == parent.hash =>
+                    zakura_state::ReadRequest::RetainedHeaderFrontier { hash }
+                        if hash == parent.hash =>
                     {
                         parent_reads.fetch_add(1, Ordering::SeqCst);
-                        zakura_state::ReadResponse::HeaderValidationLease(Some(lease))
+                        zakura_state::ReadResponse::RetainedHeaderFrontier(Some((parent, rules)))
                     }
                     request => panic!("unexpected exact-header read request: {request:?}"),
                 })
@@ -2600,20 +2639,20 @@ mod tests {
             zakura_consensus::AnnouncementClaims::default(),
         );
 
-        let _ = port
-            .admit_exact_header(
-                child,
+        let admit = || {
+            port.admit_exact_header(
+                child.clone(),
                 SourceId::from_digest([0x5a; 32]),
                 1,
                 std::num::NonZeroU64::MIN,
             )
-            .await
-            .expect("exact-header admission returns a structured outcome");
-        assert_eq!(
-            parent_reads.load(Ordering::SeqCst),
-            1,
-            "admit_exact_header must reuse the fetched parent validation lease instead of reading it twice"
-        );
+        };
+        for _ in 0..2 {
+            admit()
+                .await
+                .expect("exact-header admission returns a structured outcome");
+        }
+        assert_eq!(parent_reads.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

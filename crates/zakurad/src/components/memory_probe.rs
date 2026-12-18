@@ -1,54 +1,98 @@
 //! Host and cgroup memory limit probing (`02 §2`, `mem-8`, `03 §5`).
 //!
-//! Shared by both `[memory] budget = "auto"` and `zcashd-compat` preflight:
+//! Shared by `[memory] budget` sizing and the `zcashd-compat` preflight. The
+//! probe reports the hard limit and the throttle point apart: the preflight
+//! checks the hard limit, and `auto` sizing takes the tighter of the two.
 //!
 //! - **Linux:** reads `MemTotal` from `/proc/meminfo`. It finds the cgroup v2
 //!   and v1 `memory` hierarchies in `/proc/self/mountinfo`, maps the process's
 //!   cgroup from `/proc/self/cgroup` into each mount through the mount's root,
-//!   and walks every visible ancestor up to the mount point. It reads both
-//!   `memory.max` and `memory.high` in cgroup v2, and `memory.limit_in_bytes`
-//!   and `memory.stat`'s `hierarchical_memory_limit` in cgroup v1 (ignoring
-//!   `"max"` and unlimited sentinels), and returns the minimum finite limit.
-//!   Ignores `MemAvailable` and `RLIMIT_AS`.
+//!   and walks every visible ancestor up to the mount point. The hard limit
+//!   is the minimum of `MemTotal`, cgroup v2 `memory.max`, and cgroup v1
+//!   `memory.limit_in_bytes` and `memory.stat`'s `hierarchical_memory_limit`.
+//!   The throttle point is the minimum cgroup v2 `memory.high`. The probe
+//!   ignores `"max"`, the v1 unlimited sentinels, `MemAvailable` and
+//!   `RLIMIT_AS`.
 //! - **Other Unix targets:** queries physical RAM via `sysconf(_SC_PHYS_PAGES)
 //!   * sysconf(_SC_PAGESIZE)`. No container detection.
-//! - **Unreadable / unsupported:** returns an error naming `[memory] budget`.
+//! - **Other targets, or an unreadable limit:** returns an error.
 
-use eyre::{eyre, Report};
+#[cfg(not(target_os = "linux"))]
+use eyre::eyre;
+use eyre::Report;
 
 #[cfg(target_os = "linux")]
 pub use linux::read_process_rss_bytes;
 
-/// Detect the tightest host or cgroup memory limit for this process, in bytes.
-///
-/// Any failure explains how to set `[memory] budget` explicitly (`02 §2`).
-pub fn detect_host_memory_bytes() -> Result<u64, Report> {
+/// The memory limits the probe found for this process.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HostMemory {
+    /// The tightest hard limit: physical RAM, or a cgroup limit past which
+    /// the kernel kills the process.
+    pub hard_bytes: u64,
+    /// The tightest cgroup v2 `memory.high`, past which the kernel throttles
+    /// the process and reclaims its memory.
+    pub high_bytes: Option<u64>,
+    /// Whether the probe found the cgroup that holds the process's memory
+    /// controller.
+    pub cgroup: ProcessCgroup,
+}
+
+impl HostMemory {
+    /// The most memory the process can use without throttling: the smaller
+    /// of [`Self::hard_bytes`] and [`Self::high_bytes`].
+    pub fn budget_bytes(&self) -> u64 {
+        self.high_bytes
+            .map_or(self.hard_bytes, |high| high.min(self.hard_bytes))
+    }
+}
+
+/// Whether the probe found the cgroup that holds the process's memory
+/// controller, and so could read every limit on the process.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ProcessCgroup {
+    /// The process has no memory cgroup, or the platform has no cgroups.
+    Absent,
+    /// The probe read every directory from the process's cgroup up to the
+    /// mount point.
+    Mapped,
+    /// A cgroup hierarchy is mounted, but no mount's root holds the
+    /// process's cgroup, as in a private cgroup namespace that kept the
+    /// host's mount. The probe read only the mount points, so it can miss the
+    /// process's limit.
+    Unmapped,
+    /// No mount shows the process's cgroup hierarchy, so the probe read no
+    /// cgroup limit.
+    Unmounted,
+}
+
+/// Detect this process's memory limits.
+pub fn detect_host_memory() -> Result<HostMemory, Report> {
     #[cfg(target_os = "linux")]
     {
-        linux::detect_memory_bytes(&linux::ProbePaths::system())
+        linux::detect_memory(&linux::ProbePaths::system())
     }
 
     #[cfg(all(unix, not(target_os = "linux")))]
     {
-        detect_unix_sysconf_memory_bytes().map_err(with_budget_hint)
+        Ok(HostMemory {
+            hard_bytes: detect_physical_memory_bytes()?,
+            high_bytes: None,
+            cgroup: ProcessCgroup::Absent,
+        })
     }
 
     #[cfg(not(unix))]
     {
-        Err(with_budget_hint(eyre!(
+        Err(eyre!(
             "automatic host memory detection is not supported on this platform"
-        )))
+        ))
     }
-}
-
-/// `error`, with how to set `[memory] budget` explicitly instead.
-fn with_budget_hint(error: Report) -> Report {
-    eyre!("{error}; set [memory] budget explicitly in zakura.toml")
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
 #[allow(unsafe_code)]
-fn detect_unix_sysconf_memory_bytes() -> Result<u64, Report> {
+fn detect_physical_memory_bytes() -> Result<u64, Report> {
     // SAFETY: `sysconf` takes only integer selector constants and returns a
     // scalar configuration value or `-1` on failure.
     let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
@@ -70,7 +114,7 @@ mod linux {
 
     use eyre::{eyre, Report};
 
-    use super::with_budget_hint;
+    use super::{HostMemory, ProcessCgroup};
 
     /// Cgroup v1 unlimited sentinel threshold (`02 §2`, matching Linux kernel
     /// `PAGE_COUNTER_MAX` / `LONG_MAX` rounded down to page alignment).
@@ -113,14 +157,26 @@ mod linux {
         }
     }
 
-    /// The smallest of `MemTotal` and every finite cgroup limit under `paths`.
-    pub(super) fn detect_memory_bytes(paths: &ProbePaths<'_>) -> Result<u64, Report> {
-        let detect = || {
-            let mem_total = read_meminfo_total_bytes(paths.meminfo)?;
-            let cgroup_limit = read_cgroup_memory_limit_bytes(paths)?;
-            Ok(cgroup_limit.map_or(mem_total, |limit| limit.min(mem_total)))
-        };
-        detect().map_err(with_budget_hint)
+    /// The finite cgroup limits on the process, and whether the probe found
+    /// its memory cgroup.
+    struct CgroupLimits {
+        /// The smallest hard limit.
+        hard: Option<u64>,
+        /// The smallest `memory.high`.
+        high: Option<u64>,
+        cgroup: ProcessCgroup,
+    }
+
+    /// The process's memory limits under `paths`: the hard limit is the
+    /// smallest of `MemTotal` and every finite cgroup hard limit.
+    pub(super) fn detect_memory(paths: &ProbePaths<'_>) -> Result<HostMemory, Report> {
+        let mem_total = read_meminfo_total_bytes(paths.meminfo)?;
+        let limits = read_cgroup_limits(paths)?;
+        Ok(HostMemory {
+            hard_bytes: limits.hard.map_or(mem_total, |limit| limit.min(mem_total)),
+            high_bytes: limits.high,
+            cgroup: limits.cgroup,
+        })
     }
 
     fn read_meminfo_total_bytes(meminfo_path: &Path) -> Result<u64, Report> {
@@ -136,63 +192,60 @@ mod linux {
         }
     }
 
-    fn read_cgroup_memory_limit_bytes(paths: &ProbePaths<'_>) -> Result<Option<u64>, Report> {
+    fn read_cgroup_limits(paths: &ProbePaths<'_>) -> Result<CgroupLimits, Report> {
+        let mut limits = CgroupLimits {
+            hard: None,
+            high: None,
+            cgroup: ProcessCgroup::Absent,
+        };
         let Some(self_cgroup) = read_optional(paths.self_cgroup)? else {
-            return Ok(None);
+            return Ok(limits);
         };
         let (v2_rel, v1_rel) = parse_self_cgroup_paths(&self_cgroup);
         if v2_rel.is_none() && v1_rel.is_none() {
-            return Ok(None);
+            return Ok(limits);
         }
         let mountinfo = read_optional(paths.self_mountinfo)?.unwrap_or_default();
         let mounts = parse_cgroup_mounts(&mountinfo);
-        let mut min_limit: Option<u64> = None;
 
         // cgroup v2: read `memory.max` and `memory.high` across EVERY directory
         // from the process's cgroup up to the mount point inclusive (`02 §2`).
         if let Some(rel) = v2_rel {
-            let dirs = cgroup_dirs(&mounts, CgroupHierarchy::V2, &rel);
-            warn_if_unmounted(&dirs, "v2", &rel);
+            let (dirs, cgroup) = cgroup_dirs(&mounts, CgroupHierarchy::V2, &rel);
+            limits.cgroup = cgroup;
             for dir in dirs {
-                for file in ["memory.max", "memory.high"] {
-                    tighten(&mut min_limit, parse_cgroup_limit_file(&dir.join(file))?);
-                }
+                tighten(
+                    &mut limits.hard,
+                    parse_cgroup_limit_file(&dir.join("memory.max"))?,
+                );
+                tighten(
+                    &mut limits.high,
+                    parse_cgroup_limit_file(&dir.join("memory.high"))?,
+                );
             }
         }
 
         // cgroup v1: read `memory.limit_in_bytes` and `memory.stat`'s
         // `hierarchical_memory_limit` across every ancestor directory (`02 §2`).
         // The leaf's `hierarchical_memory_limit` also covers ancestors above
-        // the mount's root.
+        // the mount's root. A process with a v1 `memory` cgroup has its memory
+        // controller there, so v1's mapping decides `cgroup`.
         if let Some(rel) = v1_rel {
-            let dirs = cgroup_dirs(&mounts, CgroupHierarchy::V1Memory, &rel);
-            warn_if_unmounted(&dirs, "v1 memory", &rel);
+            let (dirs, cgroup) = cgroup_dirs(&mounts, CgroupHierarchy::V1Memory, &rel);
+            limits.cgroup = cgroup;
             for dir in dirs {
                 tighten(
-                    &mut min_limit,
+                    &mut limits.hard,
                     parse_cgroup_limit_file(&dir.join("memory.limit_in_bytes"))?,
                 );
                 tighten(
-                    &mut min_limit,
+                    &mut limits.hard,
                     parse_cgroup_v1_hierarchical_limit(&dir.join("memory.stat"))?,
                 );
             }
         }
 
-        Ok(min_limit)
-    }
-
-    /// Logs that the process's cgroup in `hierarchy` has no visible mount, so
-    /// its limits can't be read.
-    fn warn_if_unmounted(dirs: &[PathBuf], hierarchy: &str, cgroup: &str) {
-        if dirs.is_empty() {
-            tracing::warn!(
-                hierarchy,
-                cgroup,
-                "no cgroup mount covers this process, so its memory limits are unreadable; \
-                 set [memory] budget explicitly if the process has a memory limit"
-            );
-        }
+        Ok(limits)
     }
 
     /// Lowers `min_limit` to `limit` when `limit` is finite and smaller.
@@ -306,17 +359,19 @@ mod linux {
     }
 
     /// The directories to read for the process's cgroup `cgroup` in
-    /// `hierarchy`: in each mount whose root holds `cgroup`, every directory
-    /// from the mount point down to the cgroup's own.
+    /// `hierarchy`, and whether a mount holds `cgroup`: in each mount whose
+    /// root holds `cgroup`, every directory from the mount point down to the
+    /// cgroup's own.
     ///
-    /// A mount whose root doesn't hold `cgroup`, such as one made before the
-    /// process moved, gives only its mount point, and only when no mount holds
-    /// `cgroup`. Reading a limit that may not apply can only lower the budget.
+    /// When no mount holds `cgroup`, as when the process runs in a private
+    /// cgroup namespace or moved after the mount, the directories are the
+    /// mount points. Reading a limit that may not apply can only lower the
+    /// budget.
     fn cgroup_dirs(
         mounts: &[CgroupMount],
         hierarchy: CgroupHierarchy,
         cgroup: &str,
-    ) -> Vec<PathBuf> {
+    ) -> (Vec<PathBuf>, ProcessCgroup) {
         let mounts = mounts.iter().filter(|mount| mount.hierarchy == hierarchy);
         let holding: Vec<PathBuf> = mounts
             .clone()
@@ -326,10 +381,14 @@ mod linux {
             })
             .flatten()
             .collect();
-        if holding.is_empty() {
-            mounts.map(|mount| mount.mount_point.clone()).collect()
+        if !holding.is_empty() {
+            return (holding, ProcessCgroup::Mapped);
+        }
+        let mount_points: Vec<PathBuf> = mounts.map(|mount| mount.mount_point.clone()).collect();
+        if mount_points.is_empty() {
+            (mount_points, ProcessCgroup::Unmounted)
         } else {
-            holding
+            (mount_points, ProcessCgroup::Unmapped)
         }
     }
 
@@ -407,7 +466,7 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::linux::{detect_memory_bytes, proc_kib_field_bytes, ProbePaths};
+    use super::linux::{detect_memory, proc_kib_field_bytes, ProbePaths};
     use super::*;
 
     const GIB: u64 = 1024 * 1024 * 1024;
@@ -458,11 +517,11 @@ mod tests {
             fs::write(target_dir.join(file), format!("{value}\n")).unwrap();
         }
 
-        fn probe(&self) -> Result<u64, Report> {
+        fn probe(&self) -> Result<HostMemory, Report> {
             let meminfo = self.dir.path().join("proc/meminfo");
             let self_cgroup = self.dir.path().join("proc/self/cgroup");
             let self_mountinfo = self.dir.path().join("proc/self/mountinfo");
-            detect_memory_bytes(&ProbePaths {
+            detect_memory(&ProbePaths {
                 meminfo: &meminfo,
                 self_cgroup: &self_cgroup,
                 self_mountinfo: &self_mountinfo,
@@ -474,14 +533,16 @@ mod tests {
     type Write = (&'static str, &'static str, &'static str, &'static str);
 
     /// One probe case: name, `MemTotal` in GiB, `/proc/self/cgroup`,
-    /// `/proc/self/mountinfo`, and steps of writes, each followed by the
-    /// probe's expected GiB.
+    /// `/proc/self/mountinfo`, the expected [`ProcessCgroup`], and steps of
+    /// writes, each followed by the probe's expected hard limit and budget in
+    /// GiB.
     type Case = (
         &'static str,
         u64,
         &'static str,
         &'static str,
-        &'static [(&'static [Write], u64)],
+        ProcessCgroup,
+        &'static [(&'static [Write], u64, u64)],
     );
 
     const V2_LEAF: &str = "/system.slice/zakura.slice/worker.scope";
@@ -491,15 +552,17 @@ mod tests {
     const SENTINEL: &str = "9223372036854771712";
     const I64_MAX: &str = "9223372036854775807";
 
-    const CASES: [Case; 6] = [
+    const CASES: [Case; 7] = [
         // Root unlimited, an intermediate ancestor sets a tight `memory.high`,
-        // a deeper parent sets `memory.max`, the leaf is `max`. Then
-        // tightening the leaf's `memory.max` wins.
+        // a deeper parent sets `memory.max`, the leaf is `max`. The hard
+        // limit ignores `memory.high`. Then tightening the leaf's
+        // `memory.max` wins.
         (
             "nested v2",
             64,
             "0::/system.slice/zakura.slice/worker.scope\n",
             STANDARD_MOUNTS,
+            ProcessCgroup::Mapped,
             &[
                 (
                     &[
@@ -511,9 +574,10 @@ mod tests {
                         (V2, V2_LEAF, "memory.max", "max"),
                         (V2, V2_LEAF, "memory.high", "max"),
                     ],
+                    24,
                     12,
                 ),
-                (&[(V2, V2_LEAF, "memory.max", "8G")], 8),
+                (&[(V2, V2_LEAF, "memory.max", "8G")], 8, 8),
             ],
         ),
         // Unlimited sentinels at the leaf and root, a tighter limit at an
@@ -524,6 +588,7 @@ mod tests {
             64,
             "4:memory:/kubepods/burstable/pod123\n",
             STANDARD_MOUNTS,
+            ProcessCgroup::Mapped,
             &[
                 (
                     &[
@@ -534,8 +599,9 @@ mod tests {
                         (V1, V1_LEAF, "memory.stat", SENTINEL),
                     ],
                     20,
+                    20,
                 ),
-                (&[(V1, V1_LEAF, "memory.stat", "14G")], 14),
+                (&[(V1, V1_LEAF, "memory.stat", "14G")], 14, 14),
             ],
         ),
         // `MemTotal` is tighter than both hierarchies. Then tightening a v1
@@ -545,6 +611,7 @@ mod tests {
             16,
             "0::/user.slice/app.scope\n2:cpu,memory:/containers/app\n",
             STANDARD_MOUNTS,
+            ProcessCgroup::Mapped,
             &[
                 (
                     &[
@@ -552,8 +619,9 @@ mod tests {
                         (V1, "/containers/app", "memory.limit_in_bytes", "24G"),
                     ],
                     16,
+                    16,
                 ),
-                (&[(V1, "/containers", "memory.limit_in_bytes", "10G")], 10),
+                (&[(V1, "/containers", "memory.limit_in_bytes", "10G")], 10, 10),
             ],
         ),
         // F-905: a container's view, where `/sys/fs/cgroup` mounts the
@@ -564,6 +632,7 @@ mod tests {
             64,
             "0::/machine.slice/c1.scope/payload/app.service\n",
             "30 25 0:26 /machine.slice/c1.scope {tmp}/sys/fs/cgroup rw shared:4 - cgroup2 cgroup2 rw\n",
+            ProcessCgroup::Mapped,
             &[
                 (
                     &[
@@ -571,8 +640,9 @@ mod tests {
                         (V2, "/payload/app.service", "memory.max", "4G"),
                     ],
                     4,
+                    4,
                 ),
-                (&[(V2, "/payload", "memory.high", "3G")], 3),
+                (&[(V2, "/payload", "memory.high", "3G")], 4, 3),
             ],
         ),
         // F-905: the v1 `memory` controller mounted away from
@@ -583,6 +653,7 @@ mod tests {
             64,
             "5:cpu,memory:/kubepods/pod9\n",
             "40 25 0:30 / {tmp}/cg\\040mem rw shared:7 - cgroup cgroup rw,cpu,memory\n",
+            ProcessCgroup::Mapped,
             &[
                 (
                     &[
@@ -590,36 +661,55 @@ mod tests {
                         (MOVED_V1, "/kubepods/pod9", "memory.limit_in_bytes", "6G"),
                     ],
                     6,
+                    6,
                 ),
-                (&[(MOVED_V1, "/kubepods", "memory.limit_in_bytes", "5G")], 5),
+                (
+                    &[(MOVED_V1, "/kubepods", "memory.limit_in_bytes", "5G")],
+                    5,
+                    5,
+                ),
             ],
         ),
         // A mount whose root doesn't hold the process's cgroup gives only its
-        // mount point. With no cgroup mount at all, the probe uses `MemTotal`.
+        // mount point, and the probe reports the cgroup unmapped.
         (
             "unmapped cgroup",
             64,
             "0::/elsewhere/app\n",
             "30 25 0:26 /ns-root {tmp}/sys/fs/cgroup rw shared:4 - cgroup2 cgroup2 rw\n",
+            ProcessCgroup::Unmapped,
             &[(
                 &[
                     (V2, "/", "memory.max", "10G"),
                     (V2, "/elsewhere/app", "memory.max", "1G"),
                 ],
                 10,
+                10,
             )],
+        ),
+        // A private cgroup namespace that kept the host's mount: the process
+        // sees its cgroup as `/`, and the mount's root lies above the
+        // namespace. The root cgroup has no `memory.max`, so the probe falls
+        // back to `MemTotal` and reports the cgroup unmapped.
+        (
+            "private namespace, host mount",
+            64,
+            "0::/\n",
+            "30 25 0:26 /../.. {tmp}/sys/fs/cgroup rw shared:4 - cgroup2 cgroup2 rw\n",
+            ProcessCgroup::Unmapped,
+            &[(&[], 64, 64)],
         ),
     ];
 
-    /// mem-8: the probe takes the minimum of `MemTotal` and every finite
-    /// limit across every cgroup v2 and v1 ancestor that the mounts in
-    /// `mountinfo` show, ignoring `"max"`, the v1 unlimited sentinels and
-    /// `MemAvailable`.
+    /// mem-8: the probe's hard limit is the minimum of `MemTotal` and every
+    /// finite hard limit across every cgroup v2 and v1 ancestor that the
+    /// mounts in `mountinfo` show, and its budget also counts `memory.high`.
+    /// It ignores `"max"`, the v1 unlimited sentinels and `MemAvailable`.
     #[test]
     fn mem8_probe_takes_the_minimum_across_memtotal_and_cgroup_ancestors() {
-        for (name, mem_total_gib, self_cgroup, mountinfo, steps) in CASES {
+        for (name, mem_total_gib, self_cgroup, mountinfo, cgroup, steps) in CASES {
             let tree = SyntheticTree::new(mem_total_gib, self_cgroup, mountinfo);
-            for &(writes, expected_gib) in steps {
+            for &(writes, hard_gib, budget_gib) in steps {
                 for &(root, rel_dir, file, value) in writes {
                     // `N G` is N GiB. `memory.stat` holds the limit among
                     // other fields.
@@ -634,12 +724,16 @@ mod tests {
                     };
                     tree.write(root, rel_dir, file, &value);
                 }
-                assert_eq!(tree.probe().unwrap(), expected_gib * GIB, "{name}");
+                let host = tree.probe().unwrap();
+                assert_eq!(host.hard_bytes, hard_gib * GIB, "{name}: hard limit");
+                assert_eq!(host.budget_bytes(), budget_gib * GIB, "{name}: budget");
+                assert_eq!(host.cgroup, cgroup, "{name}: cgroup");
             }
         }
     }
 
-    /// A process in a cgroup that no mount shows keeps `MemTotal`.
+    /// A process in a cgroup that no mount shows keeps `MemTotal`, and the
+    /// probe reports the cgroup unmounted.
     #[test]
     fn an_unmounted_cgroup_keeps_memtotal() {
         let tree = SyntheticTree::new(
@@ -653,24 +747,28 @@ mod tests {
             "memory.max",
             "1073741824",
         );
-        assert_eq!(tree.probe().unwrap(), 48 * GIB);
+        let host = tree.probe().unwrap();
+        assert_eq!(host.hard_bytes, 48 * GIB);
+        assert_eq!(host.cgroup, ProcessCgroup::Unmounted);
     }
 
-    /// Unreadable `/proc/meminfo` fails and names `[memory] budget` (`02 §2`).
+    /// Unreadable `/proc/meminfo` fails and names the file. The error has no
+    /// `[memory] budget` hint: the preflight never reads that setting.
     #[test]
-    fn unreadable_probe_names_memory_budget_setting() {
+    fn unreadable_meminfo_fails_and_names_the_file() {
         let dir = TempDir::new().expect("tempdir");
         let missing = dir.path().join("no-meminfo");
         let self_cgroup = dir.path().join("no-cgroup");
         let self_mountinfo = dir.path().join("no-mountinfo");
-        let err = detect_memory_bytes(&ProbePaths {
+        let err = detect_memory(&ProbePaths {
             meminfo: &missing,
             self_cgroup: &self_cgroup,
             self_mountinfo: &self_mountinfo,
         })
         .unwrap_err()
         .to_string();
-        assert!(err.contains("[memory] budget"), "unexpected error: {err}");
+        assert!(err.contains("no-meminfo"), "unexpected error: {err}");
+        assert!(!err.contains("[memory] budget"), "unexpected hint: {err}");
     }
 
     #[test]

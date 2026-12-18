@@ -2842,7 +2842,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-rpc"
-version = "23.0.0"
+version = "24.0.0"
 dependencies = [
  "async-trait",
  "base64",

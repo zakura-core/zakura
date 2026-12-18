@@ -2085,6 +2085,34 @@ async fn write_ahead_is_bounded_and_reported() {
     .unwrap();
 }
 
+/// DRV-4: each stream sets its own write-ahead, up to 256 KiB. A write the
+/// peer's window can't take waits at the default and returns at once on a
+/// stream that raised it.
+#[tokio::test]
+async fn write_ahead_is_set_per_stream() {
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        let (_server, _client, conn, _inbound) = held_pair_with(&small_windows(), 64).await;
+        let part = vec![0; 100 * 1024];
+        let (mut default, _recv) = conn.open_bi().await.unwrap();
+        assert_eq!(default.write_ahead(), crate::WRITE_AHEAD_BYTES);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), default.write_all(&part))
+                .await
+                .is_err(),
+            "100 KiB past a 64 KiB window waits at the default write-ahead"
+        );
+        let (mut raised, _recv) = conn.open_bi().await.unwrap();
+        raised.set_write_ahead(usize::MAX);
+        assert_eq!(raised.write_ahead(), crate::MAX_WRITE_AHEAD_BYTES);
+        tokio::time::timeout(Duration::from_millis(200), raised.write_all(&part))
+            .await
+            .expect("a raised write-ahead holds 100 KiB without waiting")
+            .unwrap();
+    })
+    .await
+    .unwrap();
+}
+
 /// DRV-4: an earlier write's failure surfaces on the next write, even if the
 /// call that waited for it was cancelled.
 #[tokio::test]

@@ -57,9 +57,9 @@ pub struct TxRelayStartup {
 
 impl TxRelayStartup {
     /// Starts `tx-relay` with its config's fan-out and returns it as a
-    /// service to register. Each fetch leases its announced bytes from
-    /// `memory_pool`'s `Consumer::Tx`. A session whose address is in
-    /// [`Self::unconditional`] is never charged for a body, as
+    /// service to register. Each fetched body leases its bytes from
+    /// `memory_pool`'s `Consumer::Tx` when it arrives. A session whose
+    /// address is in [`Self::unconditional`] is never charged for a body, as
     /// `network.unconditional_peers` promises.
     ///
     /// The service carries its live-session record.
@@ -76,7 +76,7 @@ impl TxRelayStartup {
     }
 }
 
-/// Starts `tx-relay` on `pool` with `config`, funding its fetches from
+/// Starts `tx-relay` on `pool` with `config`, funding its fetched bodies from
 /// `memory_pool`, as [`TxRelayStartup::start`] does. `may_cool` says whether a
 /// verdict at a height may start a cooldown.
 pub fn tx_relay_service(
@@ -95,8 +95,7 @@ pub fn tx_relay_service(
     .start(memory_pool)
 }
 
-/// A memory pool whose `Consumer::Tx` funds every fetch a test makes, so no
-/// fetch waits on the empty-pool exception.
+/// A memory pool whose `Consumer::Tx` funds every body a test fetches.
 #[cfg(test)]
 pub(crate) fn test_memory_pool() -> MemoryPool {
     use super::memory::{Consumer, ConsumerSpec, PoolConfig};

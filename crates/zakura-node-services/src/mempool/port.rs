@@ -99,18 +99,6 @@ pub const COMMAND_QUEUE: usize = 1_024;
 #[derive(Copy, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct ReservationId(pub u64);
 
-/// What a `tx-relay` fetch tells the core about the body it will bring
-/// (`02 §7` item 7, `mem-7`).
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-pub struct RelayedFetch {
-    /// The body size the peer announced, which `relay-1` holds it to.
-    pub announced_size: u64,
-    /// The bytes of the `Consumer::Tx` memory lease the caller holds for the
-    /// body. Fewer than `announced_size` asks for the empty-pool exception:
-    /// the core grants it only into an empty pool.
-    pub leased_bytes: u64,
-}
-
 /// The core's hold on a relayed fetch's memory lease. Dropping it tells the
 /// caller, through its [`TxLeaseEnd`], that the core no longer counts the
 /// fetch's bytes.
@@ -202,15 +190,17 @@ impl Reservation {
         self.give_up
     }
 
-    /// Tells the core that the relayed fetch's memory lease now holds
-    /// `bytes`, grown to cover the decoded body, so the core counts that
-    /// many for the fetch from the submission on.
+    /// Tells the core that the relayed fetch's memory lease holds `bytes`,
+    /// which cover the decoded body, so the core counts that many for the
+    /// fetch from the submission on. The core fails a relayed body that no
+    /// lease covers as [`LocalFault::WrongTransaction`] (`02 §7` item 7,
+    /// `mem-7`).
     pub fn with_tx_lease_bytes(mut self, bytes: u64) -> Self {
         self.tx_lease_bytes = Some(bytes);
         self
     }
 
-    /// What the relayed fetch's memory lease holds, if its caller grew it.
+    /// What the relayed fetch's memory lease holds, if its caller said.
     /// See [`Self::with_tx_lease_bytes`].
     pub fn tx_lease_bytes(&self) -> Option<u64> {
         self.tx_lease_bytes
@@ -736,9 +726,9 @@ pub enum PoolCommand {
     Reserve {
         /// The transaction id.
         tx_id: UnminedTxId,
-        /// What a `tx-relay` fetch says of its body, when one asks. It also
-        /// needs room under [`MAX_RELAYED`].
-        relayed: Option<RelayedFetch>,
+        /// Whether a `tx-relay` fetch asks, which also needs room under
+        /// [`MAX_RELAYED`].
+        relayed: bool,
         /// Where the answer goes.
         reply: oneshot::Sender<Result<Reservation, Unreserved>>,
     },
@@ -897,28 +887,27 @@ impl PoolHandle {
         tx_id: UnminedTxId,
         deadline: Instant,
     ) -> Result<Result<Reservation, Unreserved>, Elapsed> {
-        self.reserve_as(tx_id, None, deadline).await
+        self.reserve_as(tx_id, false, deadline).await
     }
 
     /// [`Self::reserve`] for a `tx-relay` fetch, which also needs room under
-    /// [`MAX_RELAYED`]. The core counts the fetch's bytes against `fetch`'s
-    /// memory lease until it decides the transaction or the reservation
-    /// ends. A fetch without a covering lease gets a reservation only into
-    /// an empty pool, and [`Unreserved::NoRoom`] otherwise.
+    /// [`MAX_RELAYED`]. The caller leases the body's bytes when the body
+    /// arrives and names the lease with [`Reservation::with_tx_lease_bytes`].
+    /// The core counts those bytes until it decides the transaction or the
+    /// reservation ends, and [`Reservation::take_tx_lease_end`] says when.
     pub async fn reserve_relayed(
         &self,
         tx_id: UnminedTxId,
-        fetch: RelayedFetch,
         deadline: Instant,
     ) -> Result<Result<Reservation, Unreserved>, Elapsed> {
-        self.reserve_as(tx_id, Some(fetch), deadline).await
+        self.reserve_as(tx_id, true, deadline).await
     }
 
     /// Sends a reserve command and waits for its answer until `deadline`.
     async fn reserve_as(
         &self,
         tx_id: UnminedTxId,
-        relayed: Option<RelayedFetch>,
+        relayed: bool,
         deadline: Instant,
     ) -> Result<Result<Reservation, Unreserved>, Elapsed> {
         by(deadline, async {

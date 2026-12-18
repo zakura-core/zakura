@@ -31,7 +31,7 @@ use zakura_node_services::{
     block_memory::TransactionHandle,
     mempool::port::{
         pool_port, ChainEvent, ChainTip, Change, ChangeSeq, ChangesSince, Charge, ConnectedBlock,
-        PoolHandle, PoolSnapshot, RelayedFetch, Reservation, ReservationId, Verdict,
+        PoolHandle, PoolSnapshot, Reservation, ReservationId, Verdict,
     },
 };
 use zakura_rt::{
@@ -463,18 +463,20 @@ impl Mirror {
         assert_eq!(read, self.log.iter().collect::<Vec<_>>(), "{what}: the log");
     }
 
-    /// Reserves `tx`, for a relayed fetch if `relayed` says what it brings,
-    /// and holds the reservation if one is granted.
-    async fn reserve(&mut self, tx: usize, relayed: Option<RelayedFetch>) {
+    /// Reserves `tx`, for a relayed fetch if `relayed`, and holds the
+    /// reservation if one is granted.
+    async fn reserve(&mut self, tx: usize, relayed: bool) {
         let id = self.txs[tx].id();
-        let (expected, step) = match relayed {
-            Some(fetch) => self.reference.reserve_relayed(id, fetch, Instant::now()),
-            None => self.reference.reserve(id, Instant::now()),
+        let (expected, step) = if relayed {
+            self.reference.reserve_relayed(id, Instant::now())
+        } else {
+            self.reference.reserve(id, Instant::now())
         };
         self.absorb(step);
-        let answer = match relayed {
-            Some(fetch) => answered(self.handle.reserve_relayed(id, fetch, far())).await,
-            None => answered(self.handle.reserve(id, far())).await,
+        let answer = if relayed {
+            answered(self.handle.reserve_relayed(id, far())).await
+        } else {
+            answered(self.handle.reserve(id, far())).await
         };
         match (expected, answer.expect("the test's deadline is far off")) {
             (Ok(granted), Ok(mut reservation)) => {
@@ -484,7 +486,7 @@ impl Mirror {
                     "{}: a grant reaches its caller as the machine made it",
                     self.at
                 );
-                if relayed.is_some() {
+                if relayed {
                     let ended = reservation.take_tx_lease_end();
                     self.tx_leases.insert(granted, tokio::spawn(ended.ended()));
                 }
@@ -505,13 +507,19 @@ impl Mirror {
         }
     }
 
-    /// Submits the body under a held reservation.
-    fn submit(&mut self, held: usize) {
+    /// Submits the body under a held reservation, saying a relayed fetch's
+    /// memory lease holds `leased` bytes.
+    fn submit(&mut self, held: usize, leased: u64) {
         let (tx, reservation) = self.held.remove(held);
+        let reservation = reservation.with_tx_lease_bytes(leased);
         let body = self.txs[tx].real.transaction.clone();
-        let (waiter, step) =
-            self.reference
-                .submit(reservation.id(), body.clone(), None, None, Instant::now());
+        let (waiter, step) = self.reference.submit(
+            reservation.id(),
+            body.clone(),
+            None,
+            reservation.tx_lease_bytes(),
+            Instant::now(),
+        );
         let handle = self.handle.clone();
         let task = tokio::spawn(async move {
             handle
@@ -662,24 +670,18 @@ impl Mirror {
         let any_tx = dice.below(self.txs.len());
         match dice.below(100) {
             0..=24 => {
-                // Half are relayed fetches, which lease the body's size or,
-                // now and then, nothing.
-                let size = u64::try_from(self.txs[any_tx].real.transaction.size())
-                    .expect("a test body's size fits in u64");
-                let relayed = match dice.below(8) {
-                    0..=3 => None,
-                    4 => Some(0),
-                    _ => Some(size),
-                }
-                .map(|leased_bytes| RelayedFetch {
-                    announced_size: size,
-                    leased_bytes,
-                });
-                self.reserve(any_tx, relayed).await;
+                // Half are relayed fetches.
+                self.reserve(any_tx, dice.below(2) == 0).await;
                 self.compare("a reservation").await;
             }
             25..=44 if !self.held.is_empty() => {
-                self.submit(dice.below(self.held.len()));
+                // A relayed fetch's caller leases the body as it arrives.
+                // Now and then the lease falls short of the body.
+                let held = dice.below(self.held.len());
+                let size = u64::try_from(self.txs[self.held[held].0].real.transaction.size())
+                    .expect("a test body's size fits in u64");
+                let leased = if dice.below(8) == 0 { size - 1 } else { size };
+                self.submit(held, leased);
                 self.compare("a submission").await;
             }
             45..=49 if !self.held.is_empty() => {

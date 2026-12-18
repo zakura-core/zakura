@@ -443,7 +443,7 @@ fn spawn(sim: &mut Sim, scenario: &RelayScenario, evidence: SharedRelay) -> TxRe
     let may_cool: MayCool = Arc::new(|_| true);
     let relay_config = config.zakura.tx_relay.clone();
     // The node's memory pool, sized as the endpoint sizes it, funds each
-    // fetch.
+    // fetched body.
     let memory_pool = MemoryPlan::size_for_node(
         config.zakura.memory_budget.p2p_budget_b(),
         &config,

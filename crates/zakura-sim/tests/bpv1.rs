@@ -15,9 +15,9 @@ use zakura_chain::block;
 use zakura_header_chain::Frontier;
 use zakura_network::zakura::bpv1::{
     encode_body, encode_part_frame, Arrival, BlockAdmitted, BlockPhase, Bpv1Message,
-    CoinbaseBinding, HolderPolicy, PeerConfig, PeerEvent, PeerInput, PeerOutput, PeerState,
-    PeerStep, Profile, PullGranted, RecvPartPrefix, RecvWantEnd, VerifiedPart, WantBitmap,
-    WantEndReason, ZakuraBpv1Config, LIVENESS_COOLDOWN, PROPAGATION_DEPTH,
+    CoinbaseBinding, PeerConfig, PeerEvent, PeerInput, PeerOutput, PeerState, PeerStep, Profile,
+    PullGranted, RecvPartPrefix, RecvWantEnd, VerifiedPart, WantBitmap, WantEndReason,
+    ZakuraBpv1Config, LIVENESS_COOLDOWN, PROPAGATION_DEPTH,
 };
 use zakura_quic::{NodeId, NodeSecretKey};
 use zakura_rt::{
@@ -751,31 +751,34 @@ fn bpv1_57_a_repair_round_race_commits_once() {
     );
 }
 
-/// A smoke test of the B8-0 settings: pipelined pulls, the nearby rescue,
-/// and the spread holder policy. Every BPv1 data frame from the proposing
-/// mirror waits 40 ms, as from a CPU-starved host. Three blocks each commit
-/// once through BPv1, with no block-sync fetch. The tip-sized body has one
-/// stripe of `k = 1`, so this test never reaches the proof backlog guard or
-/// the rescue's tail.
+/// With the node's default BPv1 configuration and three mirrors, mirror 0
+/// mines three blocks whose 32 KiB bodies each code to more than one source
+/// part, while its link holds every data frame but `HeaderMeta` for 40 ms.
+/// BPv1 commits every block, and block sync fetches none.
 #[test]
 fn a_throttled_proposer_link_still_commits_through_bpv1() {
-    let bpv1 = ZakuraBpv1Config {
-        holder_policy: HolderPolicy::Spread,
-        pipeline_pulls: true,
-        nearby_backup_pull_rtt_ms: 25,
-        decode_concurrency: 4,
-        ..ZakuraBpv1Config::default()
-    };
     let scenario = MeshScenario {
         mirrors: 3,
-        bpv1,
+        body_bytes: 32_768,
         data_delays: vec![Duration::from_millis(40)],
         ..at_tip()
     };
     let seen = run_mesh(scenario, |director| async move {
+        let mesh = &director.mesh;
+        until("BPv1 path estimates", Duration::from_secs(1), || {
+            mesh.node.bpv1.path_entries() == 3 && mesh.mirrors[0].bpv1.path_entries() == 1
+        })
+        .await?;
         for _ in 0..3 {
             let block = director.mine().await;
             director.committed(block).await?;
+            let coding = mesh.node.bpv1.block_coding(&block.hash);
+            if !coding.is_some_and(|coding| coding.stripes * coding.k > 1) {
+                return Err(format!(
+                    "the node holds no multi-part coding for h{}: {coding:?}",
+                    block.height.0
+                ));
+            }
         }
         Ok(())
     });

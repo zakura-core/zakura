@@ -153,6 +153,8 @@ if [ "$dry_run" = 0 ]; then
         case "$dirty_path" in
           Cargo.toml|\
           Cargo.lock|\
+          qa/fuzz/header-chain/Cargo.lock|\
+          qa/fuzz/rpc/Cargo.lock|\
           crates/zakura-chain/src/parameters/checkpoint/main-checkpoints.txt|\
           crates/zakura-state/src/service/finalized_state/vct/mainnet-frontier.bin|\
           crates/zakura-state/src/service/finalized_state/vct/mainnet-subtrees.bin|\

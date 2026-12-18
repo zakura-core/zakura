@@ -20,10 +20,13 @@
 
 mod config;
 #[cfg(test)]
+#[allow(dead_code, reason = "Session admission wires credit into QUIC in #3045.")]
 mod credit;
 pub mod draft;
+#[allow(dead_code, reason = "Serving registers peers in #3045.")]
 mod peer_pool;
 mod plan;
+#[allow(dead_code, reason = "Serving uses the pool registration interfaces in #3045.")]
 mod pool;
 #[cfg(test)]
 mod tests;

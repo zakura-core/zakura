@@ -88,7 +88,7 @@ use zakura_node_services::{
     bpv1_proposer::Bpv1ProposerHook,
     header_chain::{ApplyHeaderTargetOutcome, Port},
 };
-use zakura_quic::{NodeId, NodeSecretKey};
+use zakura_quic::{ConnLoad, NodeId, NodeSecretKey};
 use zakura_rt::{
     collections::HashMap,
     sync::{mpsc, watch, CancellationToken},
@@ -1024,14 +1024,20 @@ fn link(
             block,
             token.clone(),
         ));
-        local.bpv1_service.add_peer(Peer::new_with_direction(
-            remote.peer_id(),
-            None,
-            ZAKURA_CAP_BPV1,
-            direction,
-            HashMap::from(bpv1),
-            token.clone(),
-        ));
+        // Model a nearby 10 MB/s link. Include the relay delay in the RTT
+        // so the throttled proposer falls outside the 25 ms rescue radius.
+        let load = ConnLoad::with_path(Duration::from_millis(10) + delay, 10_000_000, 10_000_000);
+        local.bpv1_service.add_peer(
+            Peer::new_with_direction(
+                remote.peer_id(),
+                None,
+                ZAKURA_CAP_BPV1,
+                direction,
+                HashMap::from(bpv1),
+                token.clone(),
+            )
+            .with_load(watch::channel(load).1),
+        );
     }
     tokens
 }

@@ -45,9 +45,9 @@ pub const DEFAULT_PART_RETENTION_BUDGET_BYTES: u64 = DEFAULT_PART_BUFFER_BYTES;
 /// Default BLAKE3 proof-verification concurrency per lane (`opt-3`).
 pub const DEFAULT_VERIFY_CONCURRENCY: usize = 8;
 
-/// Default Reed–Solomon decode/re-encode worker concurrency. Every B5–B8
-/// fleet run used 4.
-pub const DEFAULT_DECODE_CONCURRENCY: usize = 4;
+/// Two jobs cover both stripes of an 8 MB block. Each job also runs
+/// columns in parallel on the shared Rayon pool.
+pub const DEFAULT_DECODE_CONCURRENCY: usize = 2;
 
 /// Default maximum simultaneous BPv1 peer sessions: one for every connection a
 /// default node admits, ordinary peers plus preferred gateways.
@@ -142,7 +142,7 @@ pub enum HolderPolicy {
 ///
 /// On by default (`enabled = true`). When disabled, BPv1 advertises no
 /// capability bit, opens no streams, and adds zero bytes to `NodeEnvelope`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct ZakuraBpv1Config {
     /// Enable BPv1 block propagation on `Zakura` and `Dual` stacks.
@@ -191,7 +191,7 @@ pub struct ZakuraBpv1Config {
     /// holders are too few.
     pub holder_max_loss_ppm: u32,
     /// The largest share of `spread`'s eligible holders that degraded-holder
-    /// exclusion drops. Default: 0.2. Must be between 0 and 1.
+    /// exclusion drops, in parts per million. Defaults to 200,000 ppm (20%).
     ///
     /// When more holders are degraded, the proposer drops only the worst,
     /// by excess loss and then by recent misses. The share counts the
@@ -201,7 +201,7 @@ pub struct ZakuraBpv1Config {
     /// peers to the trim. The trim still keeps one candidate per pushed part,
     /// or every neighbour when there are fewer, and the cap drops at most
     /// this share of those.
-    pub max_degraded_holder_fraction: f64,
+    pub max_degraded_holder_ppm: u32,
     /// Nearby-peer straggler rescue, in milliseconds. Default: 25. Zero
     /// turns it off. Must be at most 50.
     ///
@@ -255,7 +255,7 @@ impl Default for ZakuraBpv1Config {
             proposer_source_first_push: false,
             holder_policy: HolderPolicy::Spread,
             holder_max_loss_ppm: DEFAULT_HOLDER_MAX_LOSS_PPM,
-            max_degraded_holder_fraction: f64::from(DEFAULT_MAX_DEGRADED_HOLDER_PPM) / 1e6,
+            max_degraded_holder_ppm: DEFAULT_MAX_DEGRADED_HOLDER_PPM,
             nearby_backup_pull_rtt_ms: 25,
             pipeline_pulls: true,
             max_sessions: DEFAULT_MAX_BPV1_SESSIONS,
@@ -269,54 +269,20 @@ impl Default for ZakuraBpv1Config {
     }
 }
 
-/// Compares `max_degraded_holder_fraction` by its bits, so equality stays
-/// reflexive for any parsed value, NaN included, before `validate` runs.
-impl PartialEq for ZakuraBpv1Config {
-    fn eq(&self, other: &Self) -> bool {
-        let Self {
-            enabled,
-            proposer_direct_copies,
-            proposer_source_first_push,
-            holder_policy,
-            holder_max_loss_ppm,
-            max_degraded_holder_fraction,
-            nearby_backup_pull_rtt_ms,
-            pipeline_pulls,
-            max_sessions,
-            max_concurrent_blocks,
-            early_peer_bytes_cap,
-            early_age_ms,
-            part_retention_budget_bytes,
-            verify_concurrency,
-            decode_concurrency,
-        } = self;
-        *enabled == other.enabled
-            && *proposer_direct_copies == other.proposer_direct_copies
-            && *proposer_source_first_push == other.proposer_source_first_push
-            && *holder_policy == other.holder_policy
-            && *holder_max_loss_ppm == other.holder_max_loss_ppm
-            && max_degraded_holder_fraction.to_bits()
-                == other.max_degraded_holder_fraction.to_bits()
-            && *nearby_backup_pull_rtt_ms == other.nearby_backup_pull_rtt_ms
-            && *pipeline_pulls == other.pipeline_pulls
-            && *max_sessions == other.max_sessions
-            && *max_concurrent_blocks == other.max_concurrent_blocks
-            && *early_peer_bytes_cap == other.early_peer_bytes_cap
-            && *early_age_ms == other.early_age_ms
-            && *part_retention_budget_bytes == other.part_retention_budget_bytes
-            && *verify_concurrency == other.verify_concurrency
-            && *decode_concurrency == other.decode_concurrency
-    }
-}
-
-impl Eq for ZakuraBpv1Config {}
-
 impl ZakuraBpv1Config {
-    /// `max_degraded_holder_fraction` in parts per million, clamped to
-    /// `0..=1_000_000`.
-    pub fn max_degraded_holder_ppm(&self) -> u32 {
-        // The clamp keeps the product in `0..=1e6`; NaN casts to zero.
-        (self.max_degraded_holder_fraction.clamp(0.0, 1.0) * 1e6).round() as u32
+    pub(super) fn proposer_config(
+        &self,
+        chain_id: [u8; 32],
+        local_node: zakura_quic::NodeId,
+    ) -> super::proposer::ProposerConfig {
+        super::proposer::ProposerConfig {
+            chain_id,
+            local_node,
+            direct_copies: self.proposer_direct_copies,
+            source_first_push: self.proposer_source_first_push,
+            holder_policy: self.holder_policy,
+            max_degraded_holder_ppm: self.max_degraded_holder_ppm,
+        }
     }
 
     /// Validates that configured bounds are non-zero and self-consistent.
@@ -327,8 +293,8 @@ impl ZakuraBpv1Config {
         if self.holder_max_loss_ppm > 1_000_000 {
             return Err("bpv1.holder_max_loss_ppm must be at most 1000000");
         }
-        if !(0.0..=1.0).contains(&self.max_degraded_holder_fraction) {
-            return Err("bpv1.max_degraded_holder_fraction must be between 0 and 1");
+        if self.max_degraded_holder_ppm > 1_000_000 {
+            return Err("bpv1.max_degraded_holder_ppm must be at most 1000000");
         }
         // The 50 ms constant fits u64.
         if self.nearby_backup_pull_rtt_ms > MAX_NEARBY_BACKUP_PULL_RTT.as_millis() as u64 {

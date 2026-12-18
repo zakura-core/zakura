@@ -278,6 +278,27 @@ fn control_stall_closes_neutrally() {
 }
 
 #[test]
+fn pull_late_waits_for_rtt_plus_grace() {
+    let now = Instant::now();
+    let id = block::Hash([3; 32]);
+    let mut peer = tiny_session(id, now);
+    let PeerInput::PullGranted(mut grant) = pull(id, 0, &[0], now) else {
+        unreachable!()
+    };
+    grant.arrival.at = now + grant.arrival.rtt;
+    let due = grant.arrival.at + super::peer::PULL_LATE_GRACE;
+    peer.step(now, PeerInput::PullGranted(grant));
+    let mut late = |at| {
+        peer.step(at, PeerInput::Tick)
+            .events
+            .iter()
+            .any(|e| matches!(e, PeerEvent::WantLate { .. }))
+    };
+    assert!(!late(due - Duration::from_millis(1)));
+    assert!(late(due));
+}
+
+#[test]
 fn scenario_unanswered_want_deadline_park_and_repeat_stall_close() {
     let t0 = Instant::now();
     let block_id = block::Hash([0x33; 32]);

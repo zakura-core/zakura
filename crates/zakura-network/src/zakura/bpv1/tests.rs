@@ -1015,6 +1015,42 @@ fn fifo_queue_cancels_only_the_named_holder_push() {
 }
 
 #[test]
+fn holder_rotation_preserves_reply_priority() {
+    let block_id = zakura_chain::block::Hash([1; 32]);
+    let encoded = encode_body(&Profile::TINY, &[7u8; 64], 2).unwrap();
+    let part = encoded.parts[0].clone();
+    let mut queue = Bpv1FifoQueue::default();
+    for stripe in [0, 1] {
+        queue.push_holder_interleaved(
+            DataQueueItem::FlaggedPart {
+                block_id,
+                stripe,
+                part: part.clone(),
+                flags: HaveFlags::Push,
+                form: HaveForm::List,
+                holder_push: true,
+            },
+            1,
+            2,
+        );
+    }
+    queue.push_back(DataQueueItem::Part {
+        block_id,
+        stripe: 0,
+        part,
+    });
+    assert!(matches!(
+        queue.pop_for_write(),
+        Some(DataQueueItem::Part { .. })
+    ));
+    for expected in [1, 0] {
+        assert!(
+            matches!(queue.pop_for_write(), Some(DataQueueItem::FlaggedPart { stripe, .. }) if stripe == expected)
+        );
+    }
+}
+
+#[test]
 fn bpv1_layout_passes_frame_suite_and_matches_family() {
     check_frame_filter(&BPV1_STREAMS);
     check_layout_carries_family::<Bpv1Message>(&BPV1_STREAMS);

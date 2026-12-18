@@ -18,6 +18,7 @@
 //! [`MemoryPoolMachine`] decides; [`MemoryPool`] locks, waits and applies the
 //! machine's wakeups.
 
+#[cfg(test)]
 mod credit;
 pub mod draft;
 mod peer_pool;
@@ -27,7 +28,6 @@ mod tests;
 
 use std::time::Duration;
 
-pub(crate) use credit::{CloseCreditOnDrop, ConnectionCredit, DrainHold};
 pub use draft::{derive_p2p_budget, BudgetDerivation};
 pub use pool::{
     ConsumerSnapshot, LeaseDenied, MemoryPool, MemoryPoolMachine, OverrunReport, PoolLease,

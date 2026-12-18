@@ -7276,3 +7276,58 @@ fn early_bpv1_needs_a_compact_solve_at_the_prepared_time_with_proof_of_work() {
         &regtest
     ));
 }
+
+/// An early-publish candidate publishes over BPv1 before state admission only
+/// while its parent is the best tip and its proof of work holds, checked here
+/// with Mainnet block 1 on a network that checks proof of work.
+#[test]
+fn early_bpv1_needs_the_best_tip_as_parent_and_valid_proof_of_work() {
+    let _init_guard = zakura_test::init();
+
+    let block: Block = zakura_test::vectors::BLOCK_MAINNET_1_BYTES
+        .zcash_deserialize_into()
+        .expect("block 1 is a valid Mainnet block");
+    let height = block
+        .coinbase_height()
+        .expect("block 1 has a coinbase height");
+    let hash = block.hash();
+    let parent = block.header.previous_block_hash;
+    assert_eq!(parent, Mainnet.genesis_hash());
+    assert!(!Mainnet.disable_pow());
+    let ready = |best_tip_hash, header: &Header, hash| {
+        extends_best_tip_with_valid_pow(best_tip_hash, header, &Mainnet, &height, &hash)
+    };
+
+    assert!(
+        ready(Some(parent), &block.header, hash),
+        "a solve on the best tip with valid proof of work publishes early"
+    );
+    assert!(
+        !ready(Some(hash), &block.header, hash),
+        "a solve whose parent lost the best tip waits for admission"
+    );
+    assert!(
+        !ready(None, &block.header, hash),
+        "a node without a best tip waits for admission"
+    );
+
+    let mut bad_nonce = *block.header;
+    bad_nonce.nonce.0[0] ^= 1;
+    assert!(
+        !ready(Some(parent), &bad_nonce, bad_nonce.hash()),
+        "a changed nonce breaks the proof of work"
+    );
+
+    // Keep the block's real hash, which passes the difficulty filter, so only
+    // the Equihash check can reject the header.
+    let mut bad_solution = *block.header;
+    let zakura_chain::work::equihash::Solution::Common(solution) = &mut bad_solution.solution
+    else {
+        unreachable!("Mainnet headers carry a Mainnet-size solution");
+    };
+    solution[0] ^= 1;
+    assert!(
+        !ready(Some(parent), &bad_solution, hash),
+        "a corrupted Equihash solution breaks the proof of work"
+    );
+}

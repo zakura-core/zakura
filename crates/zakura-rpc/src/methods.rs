@@ -1500,6 +1500,20 @@ fn may_publish_bpv1_early(
         && !network.disable_pow()
 }
 
+/// Whether a solve that [`may_publish_bpv1_early`] admits can publish over BPv1 now. It can when
+/// its parent is the best tip, `best_tip_hash`, and `header` passes the context-free proof of work
+/// checks on `network`. Otherwise it publishes after state admission.
+fn extends_best_tip_with_valid_pow(
+    best_tip_hash: Option<block::Hash>,
+    header: &Header,
+    network: &Network,
+    height: &Height,
+    hash: &block::Hash,
+) -> bool {
+    best_tip_hash == Some(header.previous_block_hash)
+        && zakura_consensus::proof_of_work_is_valid(header, network, height, hash)
+}
+
 /// A type alias for the last event logged by the server.
 pub type LoggedLastEvent = watch::Receiver<Option<(String, tracing::Level, chrono::DateTime<Utc>)>>;
 
@@ -2119,13 +2133,13 @@ where
                 let network = self.network.clone();
                 let header = block.header.clone();
                 Box::new(move || {
-                    tip.best_tip_hash() == Some(header.previous_block_hash)
-                        && zakura_consensus::proof_of_work_is_valid(
-                            &header,
-                            &network,
-                            &height,
-                            &block_hash,
-                        )
+                    extends_best_tip_with_valid_pow(
+                        tip.best_tip_hash(),
+                        &header,
+                        &network,
+                        &height,
+                        &block_hash,
+                    )
                 }) as Box<dyn Fn() -> bool + Send + Sync>
             });
         let lifecycle = submission_lifecycle::Submission {

@@ -14,6 +14,10 @@ serves both the existing fleet dashboard and a narrow public API:
 
 - `GET /ironwood-status.json` returns a fresh, verified website response.
 - `OPTIONS /ironwood-status.json` handles the allow-listed CORS preflight.
+- `GET /bonsai-status.json` returns NU8 progress (tip, activation height, blocks
+  remaining, tip time) and the transparent pool split into legacy and post-quantum
+  (PQ) coins, with the same agreement, freshness and rate limits as the Ironwood
+  response. `OPTIONS` handles its preflight.
 - `GET /healthz` reports service liveness.
 - `GET /data` retains the existing fleet dashboard and watchdog response.
 - `GET /node/<name>` serves the per-node detail page.
@@ -27,7 +31,20 @@ serves both the existing fleet dashboard and a narrow public API:
 The public Ironwood response is unavailable with HTTP `503` if the service
 cannot verify a matching network, Ironwood pool, tip, or source client, or if
 the most recent complete observation is more than 120 seconds old. The endpoint
-is rate-limited and permits cross-origin reads from `https://zakura.com`.
+is rate-limited and permits cross-origin reads from `https://zakura.com`, and on
+mainnet also from the Bonsai explainer sites (`https://bonsai.zakura.com`,
+`https://pq-transparent.valargroup.dev`) and their local preview on port 4160.
+
+The node reports one transparent pool that already includes PQ coins, and keeps
+no PQ total of its own. With `--bonsai-rpc <node RPC URL>` the service counts
+them itself: from NU8 activation it reads each block with `getblock <hash> 2`,
+keeps the unspent PQ outputs (`pqvout`) and drops the ones PQ inputs (`pqvin`)
+spend. Only a PQ input can spend a PQ output and it can spend nothing else, so
+that total is exact. The count is saved to `--bonsai-state` after each pass and
+resumes from there after a restart; a reorg up to 100 blocks deep rolls back in
+place and a deeper one recounts from activation. `pq_scanned_height` names the
+last block counted. After activation and without `--bonsai-rpc`, the response is
+`503` with `pq_pool_unavailable`.
 Testnet additionally permits the two development origins on port `1111`.
 
 ### Per-Node Detail
@@ -417,9 +434,11 @@ Activation and real-channel acceptance are separate from merging the code.
 
 ## NU7 Dashboard Availability
 
-The existing fleet watchdog also checks
-`https://api.nu7.valargroup.dev/v1/dashboard` through its public HTTPS route.
-The `[[nu7_dashboard]]` target shares the service's 60-second polling,
+The fleet watchdog can check a public NU7 dashboard endpoint through its HTTPS
+route. No target is configured now: the NU7 fork host behind
+`https://api.nu7.valargroup.dev/v1/dashboard` was torn down. To watch a new
+fork, add a `[[nu7_dashboard]]` entry with `name`, `url` and `dashboard_url` to
+`fleet-watchdog.toml`. The target shares the service's 60-second polling,
 request timeout, 10-minute dashboard threshold, deployment suppression,
 persisted state and durable Slack delivery to `#zakura-alerts`.
 
@@ -506,9 +525,13 @@ The lane passes `height_max_drift = 10` from that target explicitly, so a host
 env file cannot loosen monitoring unnoticed. Validation runs parity with the
 same explicit limit.
 
-- The first completed failure alerts immediately, including after a restart
-  with no open incident. A persistent failure, whatever its predicate, is one
-  incident. A complete, valid pass after a reported incident sends one recovery.
+- The compatibility watchdog alerts on the first failure except during zcashd
+  startup. When zcashd returns HTTP 500 with RPC code `-28`, the watchdog
+  waits up to 15 minutes from the first warmup observation. Mainnet restarts
+  took 11–12 minutes on December 14. The fleet watchdog applies the same
+  minimum threshold to the `zcashd-compat` downtime while it reports warmup.
+  Both timers include time under the deployment mute. Other errors use the
+  usual alert rules. Only a complete, valid pass resolves a compatibility incident.
 - An SSH timeout or failure, a missing checker, or malformed, stale, oversized
   or mismatched output is a monitoring failure. It can open or continue an
   incident but never recovers one.

@@ -379,9 +379,7 @@ jobs:
             139.59.64.115 \
             168.144.173.250 \
             159.203.113.196 \
-            104.131.174.28 \
-            68.183.178.89 \
-            206.189.45.15; do
+            104.131.174.28; do
             ssh-keyscan -T 30 -H "$host" >> ~/.ssh/known_hosts
           done
           chmod 600 ~/.ssh/known_hosts
@@ -516,23 +514,6 @@ jobs:
           # failed" and the header chain ran ~6,000 blocks ahead of the verified
           # tip. Using the configured P2P stack cleared the stall. Do not flip
           # this host to config-managed without carrying that setting across.
-          p2p_stack  = "legacy"
-
-          [[nodes]]
-          name       = "asia-hedged"
-          ssh_string = "root@68.183.178.89"
-          monitor    = { profiler_url = "http://127.0.0.1:8107" }
-          commit     = "${REF}"
-          rpc_listen_addr = "127.0.0.1:8232"
-          p2p_stack  = "legacy"
-
-          [[nodes]]
-          name       = "asia-scored"
-          ssh_string = "root@206.189.45.15"
-          monitor    = { profiler_url = "http://127.0.0.1:8108" }
-          # Keep the build that supports this node's hand-written experiment config.
-          commit     = "2063d360d69ce2ffdced871c6e06bf7b0c2bf394"
-          rpc_listen_addr = "127.0.0.1:8232"
           p2p_stack  = "legacy"
           EOF
 
@@ -909,7 +890,7 @@ jobs:
           Type=simple
           WorkingDirectory=/opt/zakura-mainnet-dashboard
           EnvironmentFile=/etc/zakura-mainnet-dashboard/dashboard.env
-          ExecStart=/usr/bin/python3 /opt/zakura-mainnet-dashboard/zakura-cluster-status.py --config /opt/zakura-mainnet-dashboard/nodes.toml --host 127.0.0.1 --port 8090 --network mainnet --interval 10 --stale-after 300 --state-file /var/lib/zakura-mainnet-dashboard/orphan-pairs.json --geo-db /var/lib/zakura-mainnet-dashboard/geo/dbip-city-lite.mmdb
+          ExecStart=/usr/bin/python3 /opt/zakura-mainnet-dashboard/zakura-cluster-status.py --config /opt/zakura-mainnet-dashboard/nodes.toml --host 127.0.0.1 --port 8090 --network mainnet --interval 10 --stale-after 300 --state-file /var/lib/zakura-mainnet-dashboard/orphan-pairs.json --bonsai-rpc http://127.0.0.1:8232 --bonsai-state /var/lib/zakura-mainnet-dashboard/bonsai-pq-pool.json --geo-db /var/lib/zakura-mainnet-dashboard/geo/dbip-city-lite.mmdb
           Restart=always
           RestartSec=5
 

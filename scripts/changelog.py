@@ -272,7 +272,9 @@ def render_unreleased(prefix: str, body: str, suffix: str) -> str:
 def render_release(
     prefix: str, body: str, suffix: str, version: str, release_date: str
 ) -> str:
-    parts = [prefix, "", f"## [{version}] - {release_date}", "", body]
+    parts = [prefix, "", f"## [{version}] - {release_date}"]
+    if body:
+        parts.extend(["", body])
     if suffix:
         parts.extend(["", suffix.rstrip("\n")])
     return "\n".join(parts) + "\n"
@@ -322,6 +324,7 @@ def release_plan(
     merged = merge_entries(promoted, additions)
     body = render_categories(merged)
     latest = latest_changelog_version(suffix, path)
+    release_candidate = re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+-rc[0-9]+", root_version)
 
     if latest == root_version:
         if body:
@@ -330,26 +333,25 @@ def release_plan(
                 "entries remain; bump the release version first"
             )
         rendered = render_unreleased(prefix, body, suffix)
+    elif body or (release_candidate and not retarget_latest):
+        rendered = render_release(prefix, body, suffix, root_version, release_date)
+    elif retarget_latest:
+        ensure_retargetable(repo_root, latest, tag_remote)
+        latest_heading = VERSION_HEADING.search(suffix)
+        if latest_heading is None or latest_heading.group(1) != latest:
+            raise ChangelogError(f"{path}: could not retarget latest release {latest}")
+        replacement = f"## [{root_version}] - {release_date}"
+        suffix = (
+            suffix[: latest_heading.start()]
+            + replacement
+            + suffix[latest_heading.end() :]
+        )
+        rendered = render_unreleased(prefix, body, suffix)
     else:
-        if not body:
-            if not retarget_latest:
-                raise ChangelogError(
-                    f"{path}: release version is {root_version}, latest changelog "
-                    f"version is {latest}, but Unreleased is empty"
-                )
-            ensure_retargetable(repo_root, latest, tag_remote)
-            latest_heading = VERSION_HEADING.search(suffix)
-            if latest_heading is None or latest_heading.group(1) != latest:
-                raise ChangelogError(f"{path}: could not retarget latest release {latest}")
-            replacement = f"## [{root_version}] - {release_date}"
-            suffix = (
-                suffix[: latest_heading.start()]
-                + replacement
-                + suffix[latest_heading.end() :]
-            )
-            rendered = render_unreleased(prefix, body, suffix)
-        else:
-            rendered = render_release(prefix, body, suffix, root_version, release_date)
+        raise ChangelogError(
+            f"{path}: release version is {root_version}, latest changelog "
+            f"version is {latest}, but Unreleased is empty"
+        )
 
     writes = {path: rendered} if rendered != original else {}
 

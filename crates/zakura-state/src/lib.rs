@@ -72,6 +72,7 @@ pub use response::{
     MinedTx, NonFinalizedBlock, NonFinalizedBlocksListener, ParentInputs,
     PreparedMinedRelayEligibility, ReadResponse, Response,
 };
+pub use service::finalized_state::StoredChainFreezeError;
 #[cfg(any(test, feature = "header-fuzz"))]
 pub use service::finalized_state::{replay_recovery_rows_bytes, RecoveryRowsReplaySummary};
 pub use service::{
@@ -130,8 +131,8 @@ pub use service::non_finalized_state::{
     TransparentIndexBenchmarkSample,
 };
 pub use service::read::{
-    derive_historical_frontiers, ChainTipInfo, ChainTipStatus, DerivedFrontiers,
-    HistoricalTreeCache, MAX_CACHED_FRONTIERS,
+    derive_historical_frontiers, AddressUtxos, ChainTipInfo, ChainTipStatus, DerivedFrontiers,
+    HistoricalTreeCache, PqKeyUtxos, MAX_CACHED_FRONTIERS,
 };
 pub use service::{
     finalized_state::{DiskWriteBatch, FallibleDiskValue, FromDisk, IntoDisk, WriteDisk, ZakuraDb},

@@ -1540,7 +1540,8 @@ The public surface of `zakura-quic`. Changing it is a semver change of the crate
     queued datagram bytes and queue drops (DRV-3), the peer's open streams,
     the current limits, received UDP and frame counters (ACK, PING, STREAM,
     `DATA_BLOCKED`, `STREAM_DATA_BLOCKED`, `RESET_STREAM` and the rest),
-    send errors, and the packets sent and declared lost on the current path.
+    send errors, and the packets sent and declared lost since the connection
+    opened, across path migrations.
     **Changed in 0.48.**
   - `quinn-proto` 0.11 exposes neither the unread bytes in its receive
     buffers nor a runtime per-stream receive window. The receive windows bound
@@ -3107,11 +3108,16 @@ Changed:
   millisecond. The rebind always waits for that wake-up (V12 F-1006).
 - **SOCK-13.** A retried datagram the socket refuses with `WouldBlock` ends
   the send with an error that names the bytes already sent. The connection
-  counts them as sent and keeps the rest instead of dropping it.
+  counts them as sent and keeps the rest instead of dropping it. Once GSO is
+  off, the kept rest skips the segmented try.
 - **OBS-1.** `send_dropped` no longer counts a refused GSO retry. New
   metrics: `zakura.quic.socket.send_wouldblock` and
-  `zakura.quic.socket.max_burst_datagrams`.
-- **API-9.** `ConnLoad` holds `path_sent_packets` and `path_lost_packets`.
+  `zakura.quic.socket.max_burst_datagrams`, labelled by socket family.
+- **API-7.** Step 4 waits up to 1 s for connection tasks to drop their
+  socket handles before `shutdown` answers, and the abort bound grows by
+  that second.
+- **API-9.** `ConnLoad` holds `path_sent_packets` and `path_lost_packets`,
+  counted over the connection's life.
 - **§16.** The GSO fallback row covers a retry the socket blocks part-way.
   New rows: a per-stream write-ahead, and a rebind that waits for the old
   socket to close.

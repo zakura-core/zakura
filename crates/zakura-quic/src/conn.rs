@@ -197,9 +197,11 @@ pub struct ConnLoad {
     pub frame_rx: quinn_proto::FrameStats,
     /// Sends that failed with an error other than `WouldBlock`.
     pub send_errors: u64,
-    /// Packets sent on the current QUIC path.
+    /// Packets sent since the connection opened. `quinn-proto` keeps
+    /// counting across path migrations, so this covers every path.
     pub path_sent_packets: u64,
-    /// Packets declared lost on the current QUIC path.
+    /// Packets declared lost since the connection opened, across path
+    /// migrations as [`Self::path_sent_packets`] is.
     pub path_lost_packets: u64,
     /// Minimum RTT observed on the current path, if any ACK has arrived.
     pub min_rtt: Option<Duration>,

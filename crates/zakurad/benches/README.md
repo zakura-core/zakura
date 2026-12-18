@@ -37,7 +37,7 @@ For each fixture, the benchmark measures:
   the cost of maintaining the index during ordinary insertion.
 
 Each path covers an insufficient-fee rejection, a small successful admission,
-and a successful admission at the default 250,000-byte transaction limit.
+and a successful admission at the default 320,000-byte transaction limit.
 Rejections clear between measured admissions so the benchmark exercises actual
 admission rather than measuring a rejection-cache hit. Setup, restoration, and
 correctness assertions are excluded from admission timings.

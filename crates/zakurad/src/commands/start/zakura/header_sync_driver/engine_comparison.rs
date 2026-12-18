@@ -79,6 +79,7 @@ impl ProductionState {
             config,
             &network,
             block::Height(0),
+            zakura_chain::parameters::ShieldedPoolFreezes::builtin(&network),
             2,
         )
         .await

@@ -533,6 +533,11 @@ where
 ///
 /// Dropped requests are cancelled on a best-effort basis, but may continue to be processed.
 ///
+/// # Panics
+///
+/// If [`Config::shielded_pool_freezes`] rejects the configured shielded pool freeze heights.
+/// Callers should check them first, as `zakurad start` does.
+///
 /// # Correctness
 ///
 /// Block and transaction verification requests should be wrapped in a timeout,
@@ -653,9 +658,17 @@ where
         .instrument(Span::current()),
     );
 
+    // The transaction verifier applies the shielded pool freeze heights to block and mempool
+    // transactions alike.
+    let shielded_pool_freezes = config.shielded_pool_freezes(network).expect(
+        "zakurad refuses to start with configured shielded pool freeze heights that this release \
+         rejects, before it initializes the verifiers",
+    );
+
     // transaction verification
 
-    let transaction = transaction::Verifier::new(network, transaction_state, mempool);
+    let transaction = transaction::Verifier::new(network, transaction_state, mempool)
+        .with_shielded_pool_freezes(shielded_pool_freezes);
     let transaction = spawn_buffer(
         BoxService::new(transaction),
         TRANSACTION_VERIFIER_BUFFER_BOUND,

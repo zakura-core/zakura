@@ -344,3 +344,25 @@ fn legacy_history_entry_keeps_its_unprefixed_bytes() {
         bincode_format::deserialize::<LegacyEntry>(&encoded[..LEGACY_MAX_ENTRY_SIZE - 1]).is_err()
     );
 }
+
+/// Historical `BlockInfo` layouts only decode at their exact frozen widths (44, 52, 60 bytes),
+/// while the current layout (`>= 68` bytes) allows forward-compatible trailing fields. Truncated
+/// intermediate rows (such as a 67-byte truncated v35 row) must panic instead of silently falling
+/// back to an older format with zeroed pools.
+#[test]
+fn block_info_rejects_truncated_intermediate_record_widths() {
+    for len in 0..=80 {
+        let bytes = vec![0u8; len];
+        let result = std::panic::catch_unwind(|| BlockInfo::from_bytes(&bytes));
+        if matches!(len, 44 | 52 | 60) || len >= 68 {
+            let info =
+                result.unwrap_or_else(|_| panic!("valid BlockInfo length {len} must decode"));
+            assert_eq!(info.size(), 0);
+        } else {
+            assert!(
+                result.is_err(),
+                "truncated/corrupted BlockInfo length {len} must not decode"
+            );
+        }
+    }
+}

@@ -89,17 +89,24 @@ See `install-zakura.sh --help` for the full list, including `--dry-run`.
 
 ## The sidecar zcashd build
 
-Use the sidecar `zcashd` build from
-[valargroup/zcashd](https://github.com/valargroup/zcashd). Zakura's embedded
-download pins the [v1.3.1 release](https://github.com/valargroup/zcashd/releases/tag/v1.3.1)'s
-standalone `zcashd` executable by SHA256. The
-split-container mode uses the
-[zakuracore/zcashd v1.3.1 image](https://hub.docker.com/r/zakuracore/zcashd/tags).
-This release schedules Mainnet NU7 at height 3,543,405, matching
-Zakura. The v1.2.0 sidecar supports NU7 on Testnet but leaves Mainnet NU7
-unscheduled; sidecars before v1.2.0 do not support NU7 on either network.
-Upgrade before activation to keep following Mainnet. The build differs from
-stock `zcash/zcash` in three ways:
+Zakura's embedded manifest pins the standalone Linux x86_64 executable from
+[zcashd v1.4.1](https://github.com/valargroup/zcashd/releases/tag/v1.4.1)
+by SHA-256. Split-container deployments use the matching
+[zakuracore/zcashd:v1.4.1 image](https://hub.docker.com/r/zakuracore/zcashd/tags).
+
+Upgrade both Zakura and the sidecar before NU8 activates at Mainnet block
+3,685,000 or Testnet block 4,726,000. Sidecars older than v1.4.0 lose their
+connection to Zakura at activation. If you supply your own `zcashd` binary,
+update it separately.
+
+With v1.4.1, settling a PQ transparent payment no longer requires an unlock
+to derive another key. The wallet keeps watching all stored receivers and
+returns PQ transparent change to index 0. Ordinary upgrades need no rescan.
+If you restore a backup that may be missing previously issued higher indices,
+follow the [recovery instructions](https://github.com/valargroup/zcashd/releases/tag/v1.4.1)
+for `-recoverlegacypq`.
+
+The build differs from stock `zcash/zcash` in three ways:
 
 1. **P2P sidecar mode is hard-locked.** The binary refuses to start unless
    exactly one `-connect=<zakura-address>` peer is configured. It never opens a

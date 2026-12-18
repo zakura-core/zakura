@@ -216,6 +216,21 @@ class RpcResultTests(CheckerCase):
     def test_rpc_error_object(self):
         self.assert_kind({"result": 5, "error": {"code": -28, "message": "warming up"}}, "rpc_error")
 
+    def test_only_zcashd_warmup_maps_to_fixed_phases(self):
+        for code, message, kind in (
+            (-28, "Loading block index...", "loading_index"),
+            (-28, "Scanning wallet history for Ironwood payments...", "scanning_wallet"),
+            (-28, "private text", "rpc_warmup"),
+            (-1, "Loading block index...", "http_status"),
+            ("-28", "private text", "http_status"),
+        ):
+            reply = (500, {"result": None, "error": {"code": code, "message": message}})
+            outcome = self.assert_kind(reply, kind, "getconnectioncount", self.zcashd)
+            self.assertNotIn("private text", str(outcome))
+        self.assert_kind((500, b"not json"), "http_status", "getconnectioncount", self.zcashd)
+        self.healthy()
+        self.assert_kind((500, {"error": {"code": -28}}), "http_status")
+
     def test_http_error_status(self):
         self.assert_kind((500, {"result": None, "error": {"code": -1}}), "http_status")
 

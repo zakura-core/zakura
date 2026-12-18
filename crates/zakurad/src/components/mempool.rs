@@ -391,6 +391,7 @@ fn peer_action(error: &TransactionError) -> PeerAction {
         | V7DeltaWithoutBundle(_)
         | V7UnbalancedValuePoolDeltas
         | V7FeeAddsValue
+        | V7NsmAddsValue
         | V7RuleViolated(_)
         | V7TransparentDeltaMismatch => Ban,
 
@@ -430,8 +431,9 @@ fn peer_action(error: &TransactionError) -> PeerAction {
         | RedJubjub(_)
         | RedPallas(_) => BanV5AndLater,
 
-        // Only v5 and later transactions contain Orchard actions.
-        DisabledAddToOrchardPool => BanV5AndLater,
+        // Only v5 and later transactions contain Orchard actions. ZIP 219's Sapling
+        // rule applies from NU8, and a v4 transaction declares no upgrade.
+        DisabledAddToOrchardPool | DisabledAddToSaplingPool => BanV5AndLater,
 
         // ZIP 218 limits apply from NU7. A v5 or later transaction declares
         // its upgrade, and a branch ID mismatch fails first. A v4 transaction
@@ -446,6 +448,9 @@ fn peer_action(error: &TransactionError) -> PeerAction {
         // Canopy forbids Sprout deposits. Replace the previous ban with a
         // cooldown because an honest peer can still be before activation.
         DisabledAddToSproutPool => Cooldown,
+
+        // The creating transaction commits to the coin kind at each outpoint.
+        LegacyInputSpendsPqCoin { .. } | PqInputSpendsLegacyCoin { .. } => Ban,
 
         // These failures already received no mempool penalty. Preserve that
         // policy when peers disagree about the tip or network upgrade.
@@ -462,6 +467,10 @@ fn peer_action(error: &TransactionError) -> PeerAction {
         | LockedUntilAfterBlockTime(_)
         | ImmatureTransparentCoinbaseSpend { .. } => Ignore,
 
+        // Nodes that haven't adopted a shielded pool freeze relay transactions
+        // in the frozen pool honestly.
+        FrozenShieldedPool { .. } => Ignore,
+
         // Parents can arrive late or never, and this node's own state lookup
         // can fail.
         TransparentInputNotFound | ValidateMempoolLockTimeError(_) => Ignore,
@@ -474,7 +483,8 @@ fn peer_action(error: &TransactionError) -> PeerAction {
         Zip317(_)
         | NonStandardScriptSigSize { .. }
         | NonStandardScriptSigNotPushOnly { .. }
-        | NonStandardInputs => Ignore,
+        | NonStandardInputs
+        | NonStandardSigops { .. } => Ignore,
 
         // Only block verification returns these. The mempool rejects coinbase
         // transactions before their coinbase checks.
@@ -486,6 +496,7 @@ fn peer_action(error: &TransactionError) -> PeerAction {
         | CoinbaseHasEnableSpendsOrchard
         | CoinbaseHasEnableSpendsIronwood
         | CoinbaseHasOrchardShieldedData
+        | CoinbaseHasSaplingOutputs
         | CoinbaseHasTransparentInput
         | V7CoinbaseFeeRemovesValue
         | CoinbaseOutputsNotDecryptable
@@ -967,7 +978,7 @@ impl Service<Request> for Mempool {
             info!(
                 tip_height = ?tip_action.as_ref().unwrap().best_tip_height(),
                 requeued_transactions = tx_retries.len(),
-                "resetting mempool: switched best chain, skipped blocks, or activated network upgrade"
+                "resetting mempool: switched best chain, skipped blocks, or activated network upgrade or soft fork"
             );
 
             // Use the same code for dropping and resetting the mempool,

@@ -7,6 +7,12 @@
 //! - Each admitted session holds its base from `Consumer::Sessions`: its
 //!   unsolicited receive credit, its output gates for `Want` serving and
 //!   pushes, its held frames and its early records.
+//! - [`Leased`] is the IO shell's side: it holds each machine beside the
+//!   `Propagation` lease that covers it and resizes the lease to the size
+//!   the machine reports. [`Bpv1Memory`] leases each encode and each
+//!   assembled block.
+
+use std::ops::Deref;
 
 use zakura_chain::block::MAX_BLOCK_BYTES;
 use zakura_node_services::block_memory::MAX_DECODED_BLOCK_BYTES;
@@ -16,10 +22,13 @@ use super::{
     config::{ZakuraBpv1Config, BPV1_SESSION_HELD_OUTPUT_BYTES},
     peer::EARLY_CONTROL_BYTES,
     profile::{Profile, PART_PROOF_BYTES},
-    proposer::MAX_PREPARED_ENCODINGS,
+    proposer::{ProposerState, MAX_PREPARED_ENCODINGS},
     wire::{BPV1_CONTROL_BUDGET, BPV1_DATA_BUDGET},
 };
-use crate::zakura::FRAME_HEADER_BYTES;
+use crate::zakura::{
+    memory::{Consumer, MemoryPool, PoolLease},
+    FRAME_HEADER_BYTES,
+};
 
 /// Bytes a `Part` payload carries besides its padded part and proof: the
 /// block hash, the index and the sibling count.
@@ -116,4 +125,123 @@ pub fn block_push_bytes(profile: Profile) -> u64 {
     u64::from(coding.stripes)
         .saturating_mul(u64::from(coding.n))
         .saturating_mul(frame)
+}
+
+/// The pool that funds BPv1's `Propagation` leases.
+pub(super) struct Bpv1Memory {
+    pool: MemoryPool,
+}
+
+impl Bpv1Memory {
+    /// Funds BPv1 from `pool`'s `Consumer::Propagation`.
+    pub(super) fn new(pool: MemoryPool) -> Self {
+        Self { pool }
+    }
+
+    /// `machine` with an empty `Propagation` lease, which its first change
+    /// sizes.
+    pub(super) fn leased<M>(&self, machine: M) -> Leased<M> {
+        Leased {
+            machine,
+            lease: self.pool.empty_lease(Consumer::Propagation, None),
+        }
+    }
+
+    /// A lease of `bytes` for one encode or one assembled block, or `None`
+    /// when the reserve is full. A caller that gets `None` skips the work as
+    /// a local limit: the template gets no commitment, or the block falls
+    /// back to native block sync.
+    pub(super) fn lease(&self, bytes: u64) -> Option<PoolLease> {
+        let lease = self
+            .pool
+            .try_acquire(Consumer::Propagation, None, bytes)
+            .ok();
+        if lease.is_none() {
+            metrics::counter!("zakura.p2p.bpv1.propagation.work_refused").increment(1);
+        }
+        lease
+    }
+}
+
+/// A pure machine whose held bytes one `Propagation` lease covers.
+pub(super) trait LeaseSized {
+    /// The bytes the machine's lease covers now.
+    fn lease_bytes(&self) -> u64;
+}
+
+impl LeaseSized for BlockTable {
+    fn lease_bytes(&self) -> u64 {
+        BlockTable::lease_bytes(self)
+    }
+}
+
+impl LeaseSized for ProposerState {
+    fn lease_bytes(&self) -> u64 {
+        self.prepared_bytes()
+    }
+}
+
+/// A machine and the `Propagation` lease that covers what it holds.
+///
+/// The shell keeps it inside the machine's lock, so the lock order is
+/// structural: the machine's lock, then the pool's. Reads go through
+/// `Deref`. Only [`Self::change`] changes the machine, and it resizes the
+/// lease before it returns, so sizes apply in the order the machine reports
+/// them.
+///
+/// The reserve covers every such lease, so a refused resize is a sizing bug:
+/// it counts `zakura.p2p.bpv1.propagation.lease_refused`, and tests and the
+/// simulator panic on it.
+pub(super) struct Leased<M> {
+    machine: M,
+    lease: PoolLease,
+}
+
+impl<M: LeaseSized> Leased<M> {
+    /// Runs `change` on the machine, then resizes the lease to what the
+    /// machine now holds. A refused resize keeps the lease's size.
+    pub(super) fn change<R>(&mut self, change: impl FnOnce(&mut M) -> R) -> R {
+        let result = change(&mut self.machine);
+        let bytes = self.machine.lease_bytes();
+        if self.lease.bytes() != bytes && self.lease.try_grow_to(bytes).is_err() {
+            metrics::counter!("zakura.p2p.bpv1.propagation.lease_refused").increment(1);
+            #[cfg(any(test, zakura_sim))]
+            panic!("Propagation refused a {bytes}-byte BPv1 lease that its reserve covers (mem-5)");
+        }
+        result
+    }
+
+    /// The bytes the machine holds beyond its lease, which only a refused
+    /// resize leaves.
+    #[cfg(any(test, zakura_sim))]
+    pub(super) fn unfunded_bytes(&self) -> u64 {
+        self.machine
+            .lease_bytes()
+            .saturating_sub(self.lease.bytes())
+    }
+}
+
+impl<M> Deref for Leased<M> {
+    type Target = M;
+
+    fn deref(&self) -> &M {
+        &self.machine
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::zakura::bpv1::NODE_PROFILE;
+
+    /// The Mainnet reserve at the default config, which the specs quote. Each
+    /// of its eight owed verdicts holds a 2 MB raw block and its 24 MB
+    /// decoded worst case.
+    #[test]
+    fn the_mainnet_reserve_funds_each_assembled_block_at_its_parse_peak() {
+        let reserve = PropagationReserve::new(&ZakuraBpv1Config::default(), NODE_PROFILE);
+        assert_eq!(ASSEMBLED_BLOCK_BYTES, 26_000_000);
+        assert_eq!(reserve.assembled, 8 * ASSEMBLED_BLOCK_BYTES);
+        assert_eq!(reserve.total(), 290_793_984);
+    }
 }

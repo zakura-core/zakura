@@ -5423,6 +5423,7 @@ async fn ordinary_submission_without_optimistic_relay_still_validates_and_releas
                     std::time::Instant::now(),
                     MinedBlockSubmission::FullBlock,
                     None,
+                    false,
                 )
                 .await
             }
@@ -5525,6 +5526,7 @@ async fn completed_mined_verification_precedes_admission() {
                 std::time::Instant::now(),
                 MinedBlockSubmission::CompactHeader,
                 None,
+                false,
             )
             .await
             .expect("the RPC returns its verification response")
@@ -7243,4 +7245,89 @@ async fn rpc_preciousblock_malformed_hash_is_an_invalid_parameter() {
     state.expect_no_requests().await;
     read_state.expect_no_requests().await;
     mempool.expect_no_requests().await;
+}
+
+/// Only a compact solve that keeps its prepared time may publish over BPv1
+/// before state admission, and never on a network that waives proof of work.
+#[test]
+fn early_bpv1_needs_a_compact_solve_at_the_prepared_time_with_proof_of_work() {
+    let regtest = Network::new_regtest(Default::default());
+    assert!(regtest.disable_pow());
+    for network in [Mainnet, Network::new_default_testnet()] {
+        assert!(may_publish_bpv1_early(
+            MinedBlockSubmission::CompactHeader,
+            true,
+            &network
+        ));
+        assert!(!may_publish_bpv1_early(
+            MinedBlockSubmission::CompactHeader,
+            false,
+            &network
+        ));
+        assert!(!may_publish_bpv1_early(
+            MinedBlockSubmission::FullBlock,
+            true,
+            &network
+        ));
+    }
+    assert!(!may_publish_bpv1_early(
+        MinedBlockSubmission::CompactHeader,
+        true,
+        &regtest
+    ));
+}
+
+/// An early-publish candidate publishes over BPv1 before state admission only
+/// while its parent is the best tip and its proof of work holds, checked here
+/// with Mainnet block 1 on a network that checks proof of work.
+#[test]
+fn early_bpv1_needs_the_best_tip_as_parent_and_valid_proof_of_work() {
+    let _init_guard = zakura_test::init();
+
+    let block: Block = zakura_test::vectors::BLOCK_MAINNET_1_BYTES
+        .zcash_deserialize_into()
+        .expect("block 1 is a valid Mainnet block");
+    let height = block
+        .coinbase_height()
+        .expect("block 1 has a coinbase height");
+    let hash = block.hash();
+    let parent = block.header.previous_block_hash;
+    assert_eq!(parent, Mainnet.genesis_hash());
+    assert!(!Mainnet.disable_pow());
+    let ready = |best_tip_hash, header: &Header, hash| {
+        extends_best_tip_with_valid_pow(best_tip_hash, header, &Mainnet, &height, &hash)
+    };
+
+    assert!(
+        ready(Some(parent), &block.header, hash),
+        "a solve on the best tip with valid proof of work publishes early"
+    );
+    assert!(
+        !ready(Some(hash), &block.header, hash),
+        "a solve whose parent lost the best tip waits for admission"
+    );
+    assert!(
+        !ready(None, &block.header, hash),
+        "a node without a best tip waits for admission"
+    );
+
+    let mut bad_nonce = *block.header;
+    bad_nonce.nonce.0[0] ^= 1;
+    assert!(
+        !ready(Some(parent), &bad_nonce, bad_nonce.hash()),
+        "a changed nonce breaks the proof of work"
+    );
+
+    // Keep the block's real hash, which passes the difficulty filter, so only
+    // the Equihash check can reject the header.
+    let mut bad_solution = *block.header;
+    let zakura_chain::work::equihash::Solution::Common(solution) = &mut bad_solution.solution
+    else {
+        unreachable!("Mainnet headers carry a Mainnet-size solution");
+    };
+    solution[0] ^= 1;
+    assert!(
+        !ready(Some(parent), &bad_solution, hash),
+        "a corrupted Equihash solution breaks the proof of work"
+    );
 }

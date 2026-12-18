@@ -245,7 +245,11 @@ fn scenario_part_after_want_end_closes_14_and_after_block_done_drops_surplus() {
     // WantEnd arrives with sent=1 (matching attributed=1).
     peer.step(
         now,
-        PeerInput::RecvWantEnd(RecvWantEnd { want_id, sent: 1 }),
+        PeerInput::RecvWantEnd(RecvWantEnd {
+            want_id,
+            sent: 1,
+            reason: WantEndReason::Served,
+        }),
     );
     assert!(!peer.is_closed());
     assert_eq!(peer.live_wants_out(), 0);
@@ -271,6 +275,27 @@ fn control_stall_closes_neutrally() {
     assert_eq!(peer.close_cause(), None);
     let ended = peer.step(t0, PeerInput::SessionEnd);
     assert!(ended.outputs.is_empty(), "{:?}", ended.outputs);
+}
+
+#[test]
+fn pull_late_waits_for_rtt_plus_grace() {
+    let now = Instant::now();
+    let id = block::Hash([3; 32]);
+    let mut peer = tiny_session(id, now);
+    let PeerInput::PullGranted(mut grant) = pull(id, 0, &[0], now) else {
+        unreachable!()
+    };
+    grant.arrival.at = now + grant.arrival.rtt;
+    let due = grant.arrival.at + super::peer::PULL_LATE_GRACE;
+    peer.step(now, PeerInput::PullGranted(grant));
+    let mut late = |at| {
+        peer.step(at, PeerInput::Tick)
+            .events
+            .iter()
+            .any(|e| matches!(e, PeerEvent::WantLate { .. }))
+    };
+    assert!(!late(due - Duration::from_millis(1)));
+    assert!(late(due));
 }
 
 #[test]
@@ -580,7 +605,11 @@ fn scenario_partial_want_server_ends_early_without_closing() {
     );
     let end = b.step(
         now,
-        PeerInput::RecvWantEnd(RecvWantEnd { want_id, sent: 1 }),
+        PeerInput::RecvWantEnd(RecvWantEnd {
+            want_id,
+            sent: 1,
+            reason: WantEndReason::Served,
+        }),
     );
     assert!(end.outputs.iter().any(|o| matches!(
         o,
@@ -695,7 +724,13 @@ fn empty_body_session_sends_block_done_and_closes_on_part_traffic() {
 fn tool6_lying_relay_adversary_close_rows() {
     let now = Instant::now();
     let block_id = block::Hash([0xDE; 32]);
-    let want_end = |sent| PeerInput::RecvWantEnd(RecvWantEnd { want_id: 1, sent });
+    let want_end = |sent| {
+        PeerInput::RecvWantEnd(RecvWantEnd {
+            want_id: 1,
+            sent,
+            reason: WantEndReason::Served,
+        })
+    };
     let stripe_done = || PeerInput::RecvStripeDone {
         block_id,
         stripe: 0,
@@ -1469,7 +1504,11 @@ fn decision21_want_end_with_parts_emits_one_rate_sample() {
     }
     let end = peer.step(
         t0 + Duration::from_millis(46),
-        PeerInput::RecvWantEnd(RecvWantEnd { want_id, sent: 2 }),
+        PeerInput::RecvWantEnd(RecvWantEnd {
+            want_id,
+            sent: 2,
+            reason: WantEndReason::Served,
+        }),
     );
     assert_eq!(
         samples(&end),
@@ -1498,7 +1537,11 @@ fn decision21_want_end_with_parts_emits_one_rate_sample() {
     let want_id = want(&mut peer, &[2]);
     let end = peer.step(
         t0 + Duration::from_millis(60),
-        PeerInput::RecvWantEnd(RecvWantEnd { want_id, sent: 0 }),
+        PeerInput::RecvWantEnd(RecvWantEnd {
+            want_id,
+            sent: 0,
+            reason: WantEndReason::Served,
+        }),
     );
     assert!(samples(&end).is_empty(), "an empty Want yields no sample");
 }
@@ -3058,6 +3101,7 @@ fn copies_start_before_a_slower_neighbours_seeds_finish() {
             min_rtt: Some(Duration::from_millis(20)),
             rate_in: Some(rate),
             rate_out: Some(rate),
+            loss_ppm: None,
         })
     };
     mesh.connect(

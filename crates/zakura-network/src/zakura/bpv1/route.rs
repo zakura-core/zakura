@@ -10,13 +10,12 @@ use zakura_rt::time::Instant;
 
 use super::{
     blocks::{
-        AdmittedBlock, BlockInput, BlockOutput, BlockTable, PartRefusal, PullPeerState,
-        ReleaseReason,
+        AdmittedBlock, BlockInput, BlockOutput, BlockTable, PartProofKey, PartRefusal,
+        PullPeerState, ReleaseReason,
     },
     peer::{
         BlockAdmitted, DropReason, PartToken, PeerInput, PeerOutput, PeerState, PullGranted, Retire,
     },
-    profile::Coding,
     tree::VerifiedPart,
 };
 
@@ -161,7 +160,7 @@ pub(crate) fn charge_part(
     peer: NodeId,
     token: PartToken,
     bytes: u64,
-) -> Result<(Coding, [u8; 32]), PeerInput> {
+) -> Result<PartProofKey, PeerInput> {
     table
         .charge_part(
             now,

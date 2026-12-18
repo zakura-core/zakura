@@ -2715,6 +2715,44 @@ fn mem5_a_block_past_its_verification_deadline_keeps_its_slot_until_its_verdict(
     table.assert_invariants();
 }
 
+/// The parts a stripe job regenerates stay in the table, so the retained
+/// bytes, and the `Propagation` lease sized from them, count them.
+#[test]
+fn retained_bytes_count_the_parts_a_stripe_job_regenerates() {
+    let now = Instant::now();
+    let mut table = BlockTable::new(BlockConfig::for_profile(Profile::TINY));
+    let block_id = block::Hash([0x77; 32]);
+    let encoded = encode_body(&Profile::TINY, &[0x58; 128], 2).unwrap();
+    assert_eq!(encoded.coding.stripes, 1);
+    admit(&mut table, now, block_id, encoded.coding, encoded.part_root);
+    let (_, check) = assemble(&mut table, now, block_id, &encoded);
+    table.step(
+        now,
+        BlockInput::StripeJobDone {
+            work_id: check,
+            block_id,
+            stripe: 0,
+            result: Ok(encoded.parts.clone()),
+        },
+    );
+    assert_eq!(table.retained_part_count(), encoded.parts.len());
+
+    let meta = make_envelope(block_id, encoded.coding, encoded.part_root, node_id(1));
+    // Widening usize to u64 is lossless on supported targets.
+    let held = encoded
+        .parts
+        .iter()
+        .map(|part| part.payload().len() as u64)
+        .sum::<u64>()
+        + meta.estimated_bytes() as u64;
+    assert!(
+        table.retained_bytes() >= held,
+        "retained {} < held {held}",
+        table.retained_bytes()
+    );
+    table.assert_invariants();
+}
+
 /// A Valid verdict is terminal over a late failed stripe check: the block
 /// starts no fallback and no second verification (bpv1-44). The failed check
 /// still stops coded propagation (bpv1-41), so the encoding retires and its

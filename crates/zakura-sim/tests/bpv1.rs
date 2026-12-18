@@ -751,8 +751,10 @@ fn bpv1_57_a_repair_round_race_commits_once() {
     );
 }
 
-/// Exercise the node defaults with multiple source parts and a proposer
-/// whose data frames each wait 40 ms.
+/// With the node's default BPv1 configuration and three mirrors, mirror 0
+/// mines three blocks whose 32 KiB bodies each code to more than one source
+/// part, while its link holds every data frame but `HeaderMeta` for 40 ms.
+/// BPv1 commits every block, and block sync fetches none.
 #[test]
 fn a_throttled_proposer_link_still_commits_through_bpv1() {
     let scenario = MeshScenario {
@@ -762,14 +764,21 @@ fn a_throttled_proposer_link_still_commits_through_bpv1() {
         ..at_tip()
     };
     let seen = run_mesh(scenario, |director| async move {
+        let mesh = &director.mesh;
         until("BPv1 path estimates", Duration::from_secs(1), || {
-            director.mesh.node.bpv1.path_entries() == 3
-                && director.mesh.mirrors[0].bpv1.path_entries() == 1
+            mesh.node.bpv1.path_entries() == 3 && mesh.mirrors[0].bpv1.path_entries() == 1
         })
         .await?;
         for _ in 0..3 {
             let block = director.mine().await;
             director.committed(block).await?;
+            let coding = mesh.node.bpv1.block_coding(&block.hash);
+            if !coding.is_some_and(|coding| coding.stripes * coding.k > 1) {
+                return Err(format!(
+                    "the node holds no multi-part coding for h{}: {coding:?}",
+                    block.height.0
+                ));
+            }
         }
         Ok(())
     });

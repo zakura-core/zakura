@@ -2244,6 +2244,12 @@ impl BlockTable {
         self.blocks.get(block_id).map(|b| b.phase)
     }
 
+    /// The admitted [`Coding`] of `block_id`, if admitted or retired.
+    #[cfg(any(test, zakura_sim))]
+    pub fn block_coding(&self, block_id: &block::Hash) -> Option<Coding> {
+        self.blocks.get(block_id).map(|b| b.meta.coding)
+    }
+
     /// Returns the held [`VerifiedPart`] for `(block_id, index)`, if present.
     pub fn get_part(&self, block_id: &block::Hash, index: u32) -> Option<&VerifiedPart> {
         let block = self.blocks.get(block_id)?;

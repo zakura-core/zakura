@@ -1190,7 +1190,9 @@ impl Service for Bpv1Service {
         _negotiated: u64,
         _direction: ServicePeerDirection,
     ) -> bool {
-        self.node.lock_sessions().len() < self.node.config.max_sessions
+        self.node
+            .config
+            .admits_session(self.node.lock_sessions().len())
     }
 
     fn owns_connection_for_peer(&self, peer: &ZakuraPeerId, conn_id: ZakuraConnId) -> bool {
@@ -1223,7 +1225,8 @@ impl Service for Bpv1Service {
         // sessions enter the map in generation order.
         let (session_gen, snapshot, early_data_bytes) = {
             let mut sessions = self.node.lock_sessions();
-            if sessions.len() >= self.node.config.max_sessions && !sessions.contains_key(&peer_node)
+            if !self.node.config.admits_session(sessions.len())
+                && !sessions.contains_key(&peer_node)
             {
                 session_cancel.cancel();
                 return;
@@ -3264,5 +3267,38 @@ mod tests {
                 Ok(PeerInput::Ready { push: true, .. })
             ));
         }
+    }
+}
+/// What BPv1 needs to start, apart from the memory pool. The endpoint starts
+/// BPv1 once it has built the pool that funds it (`02 §4`).
+pub struct Bpv1Startup {
+    /// The operator's `[network.zakura.bpv1]` settings.
+    pub config: ZakuraBpv1Config,
+    /// Block gossip's advertisement pacing, which unflagged `Have`s follow
+    /// (decision-26).
+    pub have_pacing: HavePacing,
+    /// The coding profile.
+    pub profile: Profile,
+    /// The network the node runs on.
+    pub network: Network,
+    /// The endpoint's node id.
+    pub local_node: NodeId,
+    /// The node-service ports.
+    pub ports: Bpv1Ports,
+    /// Ends BPv1's tasks.
+    pub shutdown: CancellationToken,
+}
+
+impl Bpv1Startup {
+    pub fn start(self, _pool: crate::zakura::memory::MemoryPool) -> (CustomService, Bpv1Handle) {
+        bpv1_custom_service(
+            self.config,
+            self.have_pacing,
+            self.profile,
+            self.network,
+            self.local_node,
+            self.ports,
+            self.shutdown,
+        )
     }
 }

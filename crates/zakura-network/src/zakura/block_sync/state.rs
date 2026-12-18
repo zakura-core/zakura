@@ -1,6 +1,8 @@
 use zakura_node_services::block_memory::DecodedBlockPool;
 use zakura_rt::sync::{atomic::AtomicU64, Mutex};
 
+use crate::zakura::memory::MemoryPool;
+
 use super::{
     admission::min_rate_transfer_time,
     bbr::{rounded_usize, BbrState},
@@ -45,6 +47,58 @@ pub(super) struct NeededBlocksQueryFailure {
     pub(super) scope: zakura_header_chain::BodyWorkAuthority,
 }
 
+/// Block sync's leases from the node-wide memory pool (`02 §3–5`).
+///
+/// Requests above the commit window, and the bodies that answer them, lease
+/// from `Consumer::BlockSync`. Commit-window requests lease from the reserved
+/// `Consumer::Consensus`. GetBlocks output leases from serving's per-peer pool.
+#[derive(Clone, Debug)]
+pub struct BlockSyncMemory {
+    pub(super) pool: MemoryPool,
+    /// An optional ceiling that lowers the derived look-ahead cap.
+    pub(super) look_ahead_cap: Option<u64>,
+}
+
+impl BlockSyncMemory {
+    /// Block sync's memory from the node's `pool`.
+    pub fn new(pool: MemoryPool, look_ahead_cap: Option<u64>) -> Self {
+        Self {
+            pool,
+            look_ahead_cap,
+        }
+    }
+
+    /// Block sync's memory on the plan a default Mainnet node sizes at
+    /// `budget_b`, built by the plan and pool constructors the node uses.
+    #[cfg(any(test, zakura_sim, feature = "zakura-testkit"))]
+    pub fn for_default_node(budget_b: u64) -> Self {
+        let config = crate::Config::default();
+        let plan = crate::zakura::memory::MemoryPlan::size(budget_b, &config, &config.network)
+            .expect("a default node's plan fits the test budget");
+        Self::new(plan.build_pool(), None)
+    }
+
+    /// Block sync's memory on a pool that reserves `consensus` bytes and caps
+    /// block sync at `block_sync` bytes, for tests and fuzzers that bound
+    /// block sync's leases.
+    #[cfg(any(test, zakura_sim, feature = "zakura-testkit"))]
+    pub fn with_block_bytes(consensus: u64, block_sync: u64) -> Self {
+        use crate::zakura::memory::{Consumer, ConsumerSpec, PoolConfig};
+        let config = PoolConfig::new(consensus.saturating_add(block_sync.saturating_mul(2)), 0)
+            .with_consumer(Consumer::Consensus, ConsumerSpec::reserved(consensus))
+            .with_consumer(Consumer::BlockSync, ConsumerSpec::bulk(0, block_sync, 1))
+            .with_consumer(Consumer::Serving, ConsumerSpec::bulk(0, block_sync, 1))
+            .with_serving_per_peer_cap(block_sync);
+        Self::new(MemoryPool::new(config), None)
+    }
+
+    /// Block sync's memory on a 16 GiB default node's plan, for tests.
+    #[cfg(any(test, zakura_sim, feature = "zakura-testkit"))]
+    pub fn for_tests() -> Self {
+        Self::for_default_node(16 << 30)
+    }
+}
+
 /// Startup inputs for the dependency-neutral block-sync reactor.
 #[derive(Clone, Debug)]
 pub struct BlockSyncStartup {
@@ -77,6 +131,8 @@ pub struct BlockSyncStartup {
     /// Native block sync skips any hash with an unexpired claim and re-queries
     /// when a claim releases with `Fallback` or expires.
     pub body_claims: Option<zakura_node_services::body_claims::SharedBodyClaims>,
+    /// Block sync's leases from the node-wide memory pool.
+    pub memory: BlockSyncMemory,
     /// Receives block sync's events in test and simulator builds.
     #[cfg(any(test, zakura_sim))]
     pub observer: super::block_sync_observe::ObserverSlot,
@@ -92,6 +148,7 @@ impl BlockSyncStartup {
         header_tip: watch::Receiver<(block::Height, block::Hash)>,
         decoded_pool: DecodedBlockPool,
         config: ZakuraBlockSyncConfig,
+        memory: BlockSyncMemory,
     ) -> Self {
         Self {
             body_retention: None,
@@ -107,6 +164,7 @@ impl BlockSyncStartup {
             trace: ZakuraTrace::noop(),
             max_checkpoint_height: None,
             body_claims: None,
+            memory,
             #[cfg(any(test, zakura_sim))]
             observer: Default::default(),
         }
@@ -121,6 +179,7 @@ impl BlockSyncStartup {
         committed_views: watch::Receiver<Option<zakura_header_chain::CommittedHeaderChainView>>,
         decoded_pool: DecodedBlockPool,
         config: ZakuraBlockSyncConfig,
+        memory: BlockSyncMemory,
     ) -> Self {
         Self {
             body_retention: None,
@@ -136,6 +195,7 @@ impl BlockSyncStartup {
             trace: ZakuraTrace::noop(),
             max_checkpoint_height: None,
             body_claims: None,
+            memory,
             #[cfg(any(test, zakura_sim))]
             observer: Default::default(),
         }
@@ -175,7 +235,10 @@ impl BlockSyncStartup {
         self
     }
 
-    pub(super) fn inert(config: ZakuraBlockSyncConfig) -> Result<Self, BlockSyncStartError> {
+    pub(super) fn inert(
+        config: ZakuraBlockSyncConfig,
+        memory: BlockSyncMemory,
+    ) -> Result<Self, BlockSyncStartError> {
         let decoded_pool = config
             .decoded_block_pool(0)
             .map_err(BlockSyncStartError::InvalidConfig)?;
@@ -197,6 +260,7 @@ impl BlockSyncStartup {
             trace: ZakuraTrace::noop(),
             max_checkpoint_height: None,
             body_claims: None,
+            memory,
             #[cfg(any(test, zakura_sim))]
             observer: Default::default(),
         })

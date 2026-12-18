@@ -28,6 +28,7 @@ use zakura_rt::{
 
 use super::{
     blocks::{BlockPhase, HeaderAdmissionResult, VerifierVerdict, WorkId, RECONSTRUCTION_DEADLINE},
+    config::HavePacing,
     ports::{BlockVerifierPort, HeaderAdmissionPort, PortFuture},
     profile::Profile,
     service::{Bpv1Handle, Bpv1Ports},
@@ -101,6 +102,43 @@ fn default_session_cap_covers_every_admitted_connection() {
         .zakura
         .bpv1
         .admits_session(limits.total_connections() - 1));
+}
+
+#[test]
+fn nearby_backup_pull_rtt_is_off_by_default_and_at_most_50_ms() {
+    let mut bpv1 = Config::default().zakura.bpv1;
+    assert_eq!(bpv1.nearby_backup_pull_rtt_ms, 0);
+    let block = bpv1.block_config(Profile::W2, HavePacing::default());
+    assert_eq!(block.nearby_backup_pull_rtt, Duration::ZERO);
+    for (ms, ok) in [(0, true), (25, true), (50, true), (51, false)] {
+        bpv1.nearby_backup_pull_rtt_ms = ms;
+        assert_eq!(bpv1.validate().is_ok(), ok, "{ms}");
+    }
+}
+
+#[test]
+fn pipeline_pulls_is_off_by_default_and_reaches_the_block_config() {
+    let mut bpv1 = Config::default().zakura.bpv1;
+    assert!(!bpv1.pipeline_pulls);
+    let block = bpv1.block_config(Profile::W2, HavePacing::default());
+    assert!(!block.pipeline_pulls);
+    bpv1.pipeline_pulls = true;
+    assert!(bpv1.validate().is_ok());
+    let block = bpv1.block_config(Profile::W2, HavePacing::default());
+    assert!(block.pipeline_pulls);
+}
+
+#[test]
+fn max_degraded_holder_ppm_parses_and_stays_in_bounds() {
+    use super::config::ZakuraBpv1Config;
+    let default: ZakuraBpv1Config = toml::from_str("").unwrap();
+    assert_eq!(default.max_degraded_holder_ppm, 200_000);
+    for ppm in [0, 250_000, 1_000_000, 1_000_001] {
+        let cfg: ZakuraBpv1Config =
+            toml::from_str(&format!("max_degraded_holder_ppm = {ppm}")).unwrap();
+        assert_eq!(cfg.max_degraded_holder_ppm, ppm);
+        assert_eq!(cfg.validate().is_ok(), ppm <= 1_000_000);
+    }
 }
 
 #[test]
@@ -235,7 +273,7 @@ async fn bpv1_proposer_hook_handles_post_nu7_pre_nu7_reuse_and_pool_coinbase() {
         .expect("header-only refresh reuses encoding");
     assert_eq!(&payload2[..3], b"BP\x01");
 
-    // 4. Pool-built coinbase without a BPv1 commitment returns false (falls back to existing relay).
+    // 4. Pool-built coinbase without a BPv1 commitment falls back to existing relay.
     let pool_cb = build_v6_coinbase(Height(12), &[0x51], 1_000_000, vec![], &[]);
     let pool_block = Arc::new(block_of(
         lcr,
@@ -269,7 +307,9 @@ async fn bpv1_proposer_hook_handles_post_nu7_pre_nu7_reuse_and_pool_coinbase() {
     let bytes = prepared.transactions.zcash_serialize_to_vec().unwrap();
     let mut changed = bytes.clone();
     *changed.last_mut().unwrap() ^= 1;
-    assert!(!handle_a.publish_prepared_server_block(prepared.clone(), Height(12), &changed));
+    // Server bytes that miss the block key no prepared body, so publication
+    // hashes the block's own body, which the commitment encodes.
+    assert!(handle_a.publish_prepared_server_block(prepared.clone(), Height(12), &changed));
     assert!(handle_a.publish_prepared_server_block(prepared, Height(12), &bytes));
 
     shutdown.cancel();
@@ -390,6 +430,105 @@ async fn empty_template_commitment_matches_and_keeps_issued_templates() {
     assert_eq!(
         handle_a.prepare_template_commitment([0x5a; 32], Height(12), &[], &[]),
         Some(precomputed)
+    );
+
+    shutdown.cancel();
+}
+
+/// A miner can solve a template many refreshes old. When the proposer has
+/// evicted that template's encoding, a solve of a commitment this node issued
+/// encodes the block's own body again and publishes, whether or not server
+/// template bytes came with it. Every solve that BPv1 leaves to existing relay
+/// returns why.
+#[tokio::test]
+async fn evicted_prepared_template_reencodes_on_demand_and_never_silently_aborts() {
+    use super::proposer::{Bpv1PublishSkip, MAX_PREPARED_ENCODINGS};
+    use zakura_node_services::bpv1_proposer::Bpv1ProposerHook;
+
+    let network = regtest_nu7_at(10);
+    let shutdown = CancellationToken::new();
+    let (id_a, id_b) = (node_id(57), node_id(58));
+    let tiny = |id| {
+        start(
+            Profile::TINY,
+            network.clone(),
+            id,
+            Bpv1Ports::default(),
+            &shutdown,
+        )
+    };
+    let ((svc_a, handle_a), (svc_b, handle_b)) = (tiny(id_a), tiny(id_b));
+    connect(&svc_a, id_a, &svc_b, id_b, &shutdown);
+
+    let (lcr, height) = ([0x44; 32], Height(12));
+    let issue = |handle: &Bpv1Handle, tag: u8| {
+        let tx = build_v6_tx(height, tag);
+        let tx_bytes = tx.zcash_serialize_to_vec().unwrap();
+        let payload = handle
+            .prepare_template_commitment(lcr, height, &[tx.unmined_id()], &tx_bytes)
+            .expect("post-NU7 template with live peer gets commitment");
+        (tx, payload)
+    };
+    let solve = |tx: Transaction, payload: &[u8]| {
+        let script = [&[0x6a, 0x23][..], payload].concat();
+        let cb = committed_coinbase(height, &script);
+        block_of(lcr, vec![Arc::new(cb), Arc::new(tx)])
+    };
+    // The hook returns only whether BPv1 published; this also says why not.
+    let publish = |solved: &block::Block, server_transactions: Option<&[u8]>| {
+        handle_a.publish_solved_block_with_transactions(solved, height.0, server_transactions)
+    };
+
+    // Four more bodies than the proposer keeps evict the first four
+    // encodings. Each restore below evicts the oldest prepared encoding, which
+    // is never one of those four.
+    let issued: Vec<_> = (1..=MAX_PREPARED_ENCODINGS + 4)
+        .map(|tag| issue(&handle_a, u8::try_from(tag).unwrap()))
+        .collect();
+    let (tx, payload) = issued[0].clone();
+    assert_eq!(
+        publish(&solve(tx, &payload), None),
+        Ok(()),
+        "an evicted template encodes again and publishes"
+    );
+
+    // A compact solve brings its server template's bytes.
+    let (tx, payload) = issued[1].clone();
+    let solved = solve(tx, &payload);
+    let server_bytes = solved.transactions.zcash_serialize_to_vec().unwrap();
+    assert_eq!(publish(&solved, Some(&server_bytes)), Ok(()));
+
+    // Server bytes that miss the block do not key the encoding: the block's
+    // own body does, and it encodes to the coinbase's commitment.
+    let (tx, payload) = issued[2].clone();
+    let solved = solve(tx, &payload);
+    let mut changed = solved.transactions.zcash_serialize_to_vec().unwrap();
+    *changed.last_mut().unwrap() ^= 1;
+    assert_eq!(publish(&solved, Some(&changed)), Ok(()));
+
+    // A body other than the one the commitment encodes does not publish.
+    let (_, payload) = issued[3].clone();
+    assert_eq!(
+        publish(&solve(build_v6_tx(height, 0x70), &payload), None),
+        Err(Bpv1PublishSkip::CommitmentMismatch)
+    );
+
+    // Another node's commitment is not this node's to publish.
+    let (tx, payload) = issue(&handle_b, 0x71);
+    assert_eq!(
+        publish(&solve(tx, &payload), None),
+        Err(Bpv1PublishSkip::NotPrepared)
+    );
+
+    // A coinbase with no commitment goes to existing relay.
+    let pool_cb = build_v6_coinbase(height, &[0x51], 1_000_000, vec![], &[]);
+    let pool_block = block_of(
+        lcr,
+        vec![Arc::new(pool_cb), Arc::new(build_v6_tx(height, 0x72))],
+    );
+    assert_eq!(
+        publish(&pool_block, None),
+        Err(Bpv1PublishSkip::NoCommitment)
     );
 
     shutdown.cancel();
@@ -753,6 +892,30 @@ impl BlockVerifierPort for ParentWaitingVerifier {
     }
 }
 
+/// Header admission that admits every header at one height and counts its
+/// calls.
+struct CountingHeaderAdmission {
+    height: u32,
+    calls: Arc<AtomicUsize>,
+}
+
+impl HeaderAdmissionPort for CountingHeaderAdmission {
+    fn admit(
+        &self,
+        header: Arc<Header>,
+        _source_peer: NodeId,
+        _session_gen: u64,
+        _work_id: WorkId,
+    ) -> PortFuture<'_, HeaderAdmissionResult> {
+        self.calls.fetch_add(1, Ordering::AcqRel);
+        let result = HeaderAdmissionResult::Admitted {
+            height: self.height,
+            parent_hash: header.previous_block_hash,
+        };
+        Box::pin(async move { result })
+    }
+}
+
 /// The catch-up handoff (bpv1-76, bpv1-44, bpv1-82): while B's verified tip is
 /// more than `PROPAGATION_DEPTH` below a tip block, B leaves the block to block
 /// sync. Once block sync brings the verified tip close, B admits the next tip
@@ -773,7 +936,12 @@ async fn bpv1_82_a_caught_up_node_verifies_the_next_tip_block_once() {
         seen: Arc::default(),
     };
     let claims_b = SharedBodyClaims::new();
+    let admissions = Arc::new(AtomicUsize::new(0));
     let ports_b = Bpv1Ports {
+        header_admission: Arc::new(CountingHeaderAdmission {
+            height,
+            calls: admissions.clone(),
+        }),
         committed_snapshots,
         ..ports(height, verifier_b.clone(), claims_b.clone())
     };
@@ -787,7 +955,16 @@ async fn bpv1_82_a_caught_up_node_verifies_the_next_tip_block_once() {
 
     let early = solved_block(&handle_a, Height(height), 21);
     assert!(handle_a.publish_solved_block(&early, height));
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // B claims the body before it asks headerchain, and releases the claim
+    // once the answer puts the block outside its window.
+    wait_until("B asks headerchain about the early block", || {
+        admissions.load(Ordering::Acquire) > 0
+    })
+    .await;
+    wait_until("B leaves the early block to block sync", || {
+        !claims_b.is_claimed(early.hash(), Instant::now())
+    })
+    .await;
     assert_eq!(
         handle_b.block_phase(&early.hash()),
         None,
@@ -873,24 +1050,22 @@ async fn a_stalled_data_stream_keeps_its_backlog_cancellable() {
         service::DataWriter,
         wire::{DataQueueItem, BPV1_STREAMS},
     };
-    const PARTS: usize = 10;
-
     let depth = BPV1_STREAMS[1]
         .queue_depths
         .expect("the data stream declares its depths")
         .outbound;
+    let parts_queued = depth + 8;
     let (send, _recv) = framed_channel(depth);
     let mut writer = DataWriter::new(send);
     let block_id = block::Hash([4; 32]);
     let parts = encode_body(&Profile::TINY, &[5u8; 96], 2)
         .expect("TINY body encodes")
         .parts;
-    for part in parts.iter().cycle().take(PARTS) {
+    for part in parts.iter().cycle().take(parts_queued) {
         writer.push(DataQueueItem::Part {
             block_id,
             stripe: 0,
             part: part.clone(),
-            push: false,
         });
     }
     // The writer hands frames on until the reader's queue is full.
@@ -901,8 +1076,11 @@ async fn a_stalled_data_stream_keeps_its_backlog_cancellable() {
     {
         writer.start();
     }
-    // Two frames wait in the transport queue and one in flight.
-    assert_eq!(writer.queue.cancel_stripe(block_id, 0), PARTS - 3);
+    // `depth` frames wait in the transport queue and one in flight.
+    assert_eq!(
+        writer.queue.cancel_stripe(block_id, 0),
+        parts_queued - depth - 1
+    );
 }
 
 #[tokio::test]
@@ -925,7 +1103,6 @@ async fn data_writer_delays_but_never_drops_behind_a_slow_reader() {
             block_id,
             stripe: 0,
             part: part.clone(),
-            push: false,
         });
     }
     writer.push(DataQueueItem::Have {
@@ -977,4 +1154,114 @@ async fn data_writer_delays_but_never_drops_behind_a_slow_reader() {
         ],
         "every frame arrives, in order, with the Have and WantEnd behind the parts"
     );
+}
+
+/// Plan 15 Fix 3.3: a `Want` reply queued behind a holder push goes first.
+#[tokio::test]
+async fn a_reply_overtakes_a_holder_push_without_waves() {
+    use super::{
+        codec::encode_body,
+        service::{DataWriter, Written},
+        wire::{DataQueueItem, HaveFlags, HaveForm, WantEndReason},
+    };
+    use crate::zakura::transport::worker_framed_channel;
+
+    let (sender, mut receiver) = worker_framed_channel(8);
+    let mut writer = DataWriter::new(sender);
+    let body = encode_body(&Profile::TINY, &[0x2a; 128], 2).unwrap();
+    let block_id = zakura_chain::block::Hash([0x36; 32]);
+    let push = |index: usize| DataQueueItem::FlaggedPart {
+        block_id,
+        stripe: 0,
+        part: body.parts[index].clone(),
+        flags: HaveFlags::Push,
+        form: HaveForm::List,
+        holder_push: true,
+    };
+    // The first push starts writing; the second waits behind it with a reply.
+    writer.push(push(0));
+    writer.push(push(1));
+    writer.push(DataQueueItem::WantEnd {
+        want_id: 7,
+        sent: 0,
+        reason: WantEndReason::Served,
+    });
+    tokio::spawn(async move {
+        while let Some(queued) = receiver.recv().await {
+            queued
+                .write_with(|_| async { Ok::<_, ()>(()) })
+                .await
+                .unwrap();
+        }
+    });
+    let mut order = Vec::new();
+    for _ in 0..3 {
+        order.push(match writer.written().await {
+            Some(Written::FlaggedPart { .. }) => "push",
+            Some(Written::WantEnd { .. }) => "reply",
+            other => panic!("unexpected write {other:?}"),
+        });
+        writer.start();
+    }
+    assert_eq!(order, ["push", "reply", "push"]);
+}
+
+#[tokio::test]
+async fn cancelling_a_queued_push_removes_its_flag() {
+    use super::{
+        codec::encode_body,
+        service::{DataWriter, Written},
+        wire::{message_type, Bpv1Message, DataQueueItem, HaveFlags, HaveForm, WantEndReason},
+    };
+    use crate::zakura::wire_codec::decode_frame;
+
+    let (send, mut recv) = framed_channel(1);
+    let mut writer = DataWriter::new(send);
+    let block_id = block::Hash([4; 32]);
+    let encoded = encode_body(&Profile::TINY, &[5u8; 256], 2).unwrap();
+    let n = encoded.coding.n;
+    writer.push(DataQueueItem::WantEnd {
+        want_id: 1,
+        sent: 0,
+        reason: WantEndReason::Served,
+    });
+    for index in [0, 1, n, n + 1] {
+        writer.push(DataQueueItem::FlaggedPart {
+            block_id,
+            stripe: index / n,
+            part: encoded.parts[index as usize].clone(),
+            flags: HaveFlags::Push,
+            form: HaveForm::List,
+            holder_push: true,
+        });
+    }
+    assert_eq!(writer.queue.cancel_push(block_id, 1), 1);
+    assert_eq!(writer.queue.cancel_stripe(block_id, 1), 2);
+    assert_eq!(writer.queue.len(), 1);
+
+    assert!(matches!(
+        writer.written().await,
+        Some(Written::WantEnd { .. })
+    ));
+    writer.start();
+    let reader = tokio::spawn(async move {
+        assert_eq!(
+            recv.recv().await.unwrap().message_type,
+            message_type::WANT_END
+        );
+        let flag = recv.recv().await.unwrap();
+        assert!(matches!(decode_frame::<Bpv1Message>(&flag).unwrap(),
+            Bpv1Message::Have { block_id: named, flags: HaveFlags::Push, indices, .. }
+                if named == block_id && indices == vec![0]));
+        let part = recv.recv().await.unwrap();
+        assert_eq!(part.message_type, message_type::PART);
+        assert_eq!(&part.payload[32..36], &0u32.to_le_bytes());
+    });
+    assert!(matches!(
+        writer.written().await,
+        Some(Written::FlaggedPart { index: 0, .. })
+    ));
+    writer.start();
+    assert!(!writer.is_writing());
+    reader.await.unwrap();
 }

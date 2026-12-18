@@ -434,9 +434,11 @@ Activation and real-channel acceptance are separate from merging the code.
 
 ## NU7 Dashboard Availability
 
-The existing fleet watchdog also checks
-`https://api.nu7.valargroup.dev/v1/dashboard` through its public HTTPS route.
-The `[[nu7_dashboard]]` target shares the service's 60-second polling,
+The fleet watchdog can check a public NU7 dashboard endpoint through its HTTPS
+route. No target is configured now: the NU7 fork host behind
+`https://api.nu7.valargroup.dev/v1/dashboard` was torn down. To watch a new
+fork, add a `[[nu7_dashboard]]` entry with `name`, `url` and `dashboard_url` to
+`fleet-watchdog.toml`. The target shares the service's 60-second polling,
 request timeout, 10-minute dashboard threshold, deployment suppression,
 persisted state and durable Slack delivery to `#zakura-alerts`.
 

@@ -52,6 +52,14 @@ impl BlockTable {
             self.admitting_bytes(),
             MAX_ADMITTING_META_BYTES
         );
+        assert!(self.compact_jobs.len() <= self.config.max_concurrent_blocks);
+        assert!(
+            self.compact_jobs
+                .values()
+                .map(|(_, charge)| charge)
+                .sum::<u64>()
+                <= self.config.part_buffer_bytes
+        );
         // bpv1-52: charged part bytes stay within the part buffer budget.
         assert!(
             self.part_buffer_bytes() <= self.config.part_buffer_bytes,
@@ -90,6 +98,7 @@ impl BlockTable {
 
         for block in self.blocks.values() {
             if block.phase == BlockPhase::Retired {
+                assert!(block.meta.compact.is_none() && block.compact_work.is_none());
                 assert_eq!(
                     block.retained_part_count(),
                     0,

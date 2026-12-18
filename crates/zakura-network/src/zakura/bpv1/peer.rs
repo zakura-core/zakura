@@ -1827,6 +1827,13 @@ impl PeerState {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn flush_compact_batch(&mut self, block_id: block::Hash) -> PeerStep {
+        let mut step = PeerStep::default();
+        self.flush_block_have(block_id, &mut step);
+        step
+    }
+
     fn handle_ready(
         &mut self,
         now: Instant,

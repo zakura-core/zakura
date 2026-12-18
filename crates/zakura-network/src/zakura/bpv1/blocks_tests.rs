@@ -2628,6 +2628,7 @@ fn template_paths_live_and_die_with_their_encoding() {
     let mut proposer = ProposerState::new(ProposerConfig::new([0x22; 32], node_id(1)));
     let body = |tag: u8| vec![tag; 64];
     let paths = |tag: u8| TemplatePaths {
+        compact: None,
         tx_count: 2,
         txid_siblings: vec![[tag; 32]],
         auth_siblings: vec![[tag; 32]],

@@ -2292,7 +2292,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-network"
-version = "20.1.0"
+version = "21.0.0"
 dependencies = [
  "bitflags",
  "blake2b_simd",
@@ -2329,7 +2329,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-node-services"
-version = "7.0.0"
+version = "7.1.0"
 dependencies = [
  "serde",
  "tokio",

@@ -118,6 +118,9 @@ impl HavePacing {
     }
 }
 
+/// Default limit of 8 transactions for each of the 64 source parts in a stripe.
+pub const DEFAULT_COMPACT_MAX_TRANSACTIONS: u32 = 512;
+
 /// Operator configuration for `[network.zakura.bpv1]`.
 ///
 /// On by default (`enabled = true`). When disabled, BPv1 advertises no
@@ -129,6 +132,17 @@ pub struct ZakuraBpv1Config {
     ///
     /// Ignored in `Legacy` mode (no headerchain). Default: `true`.
     pub enabled: bool,
+    /// Prepare compact commitments for new mining templates. Defaults to false.
+    pub compact_proposals: bool,
+    /// Rebuild source parts from one core pool snapshot. Defaults to false.
+    pub compact_reuse: bool,
+    /// Largest number of transactions after the coinbase in a compact proposal.
+    /// A larger template uses an ordinary proposal. Default: `512`.
+    ///
+    /// A receiver rebuilds a part only if it holds every transaction in it.
+    /// Dense blocks rarely meet that condition and carry the largest hints.
+    /// Temporary: experiments will replace this setting with a fixed rule.
+    pub compact_max_transactions: u32,
     /// Enable experimental proposer direct copies. Default: `false`.
     ///
     /// The session writer can enqueue a full stripe per peer before feedback
@@ -167,6 +181,9 @@ impl Default for ZakuraBpv1Config {
     fn default() -> Self {
         Self {
             enabled: true,
+            compact_proposals: false,
+            compact_reuse: false,
+            compact_max_transactions: DEFAULT_COMPACT_MAX_TRANSACTIONS,
             proposer_direct_copies: false,
             proposer_source_first_push: false,
             max_sessions: DEFAULT_MAX_BPV1_SESSIONS,

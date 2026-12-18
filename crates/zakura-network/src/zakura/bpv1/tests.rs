@@ -100,6 +100,7 @@ fn build_committed_nu7_block_with_outputs(
 
     let chain_id = network.genesis_hash().0;
     let fields = CommitmentFields {
+        compact: None,
         chain_id,
         profile_id: W2_PROFILE_ID,
         coding: encoded.coding,
@@ -377,6 +378,7 @@ fn large_coinbase_keeps_the_fast_path() {
         .expect("the layout admits a large coinbase");
 
     let meta = Bpv1Message::HeaderMeta {
+        compact: None,
         header,
         binding: binding.clone(),
         coding: encoded.coding,
@@ -489,9 +491,8 @@ fn commitment_rejects_auth_data_mutation_and_coinbase_edge_cases() {
     );
 }
 
-/// bpv1-70 (decision-25): only an exact zero-value `6a 23 "BP" 01 C`
-/// output is a commitment. Readers ignore every other output, and a coinbase
-/// with two commitments has no binding.
+/// bpv1-70 counts exact zero-value commitments across formats 01 and 02.
+/// Readers ignore other outputs and reject two commitments.
 #[test]
 fn commitment_ignores_unusual_outputs_and_needs_exactly_one() {
     let zero = |script: &[u8]| Output::new(Amount::zero(), Script::new(script));
@@ -503,8 +504,8 @@ fn commitment_ignores_unusual_outputs_and_needs_exactly_one() {
 
     // `BP 01` outputs of another version, length, push encoding, or value.
     let script = commitment_script(c);
-    let mut version_02 = script;
-    version_02[4] = 0x02;
+    let mut version_03 = script;
+    version_03[4] = 0x03;
     let mut long = script.to_vec();
     long.push(0x00);
     let short = &script[..script.len() - 1];
@@ -513,7 +514,7 @@ fn commitment_ignores_unusual_outputs_and_needs_exactly_one() {
     let mut junk = script[..4].to_vec();
     junk.extend_from_slice(&[0xee; 40]);
     let unusual = vec![
-        zero(&version_02),
+        zero(&version_03),
         zero(&long),
         zero(short),
         zero(&pushdata1),
@@ -531,8 +532,16 @@ fn commitment_ignores_unusual_outputs_and_needs_exactly_one() {
         Err(CommitmentError::MultipleCommitmentOutputs)
     );
 
+    // C08 counts both versions even when the two outputs carry the same hash.
+    let mut version_02 = script;
+    version_02[4] = 2;
+    assert_eq!(
+        verify(vec![zero(&version_02)]),
+        Err(CommitmentError::MultipleCommitmentOutputs)
+    );
+
     // Only unusual outputs: no binding.
-    let only_unusual = build_v6_coinbase(Height(10), &version_02, 0, vec![], &[]);
+    let only_unusual = build_v6_coinbase(Height(10), &version_03, 0, vec![], &[]);
     assert_eq!(
         extract_single_commitment(&only_unusual),
         Err(CommitmentError::MissingCommitmentOutput)
@@ -1060,6 +1069,7 @@ fn sample_want_bitmap() -> WantBitmap {
 impl MessageSample for Bpv1Message {
     fn samples() -> Vec<Self> {
         let min_header_meta = Bpv1Message::HeaderMeta {
+            compact: None,
             header: vec![0x11],
             binding: CoinbaseBinding {
                 coinbase: vec![0x22],
@@ -1072,6 +1082,9 @@ impl MessageSample for Bpv1Message {
             proposer_node: node_id(1),
         };
         let max_header_meta = Bpv1Message::HeaderMeta {
+            compact: Some(super::compact::Compact(
+                vec![1; super::compact::MAX_BYTES].into(),
+            )),
             header: vec![0xAA; profile::W2_MAX_HEADER_BYTES],
             binding: CoinbaseBinding {
                 coinbase: vec![0xBB; profile::W2_MAX_COINBASE_BYTES],
@@ -1079,7 +1092,12 @@ impl MessageSample for Bpv1Message {
                 auth_siblings: vec![[0xDD; 32]; profile::W2_MAX_COMMITMENT_PATH_DEPTH],
                 light_client_root: [0xEE; 32],
             },
-            coding: sample_coding(),
+            coding: Coding {
+                tx_count: 5454,
+                n: 3,
+                stripes: 1,
+                ..sample_coding()
+            },
             part_root: [0x55; 32],
             proposer_node: NodeSecretKey::from_bytes(&[0u8; 32]).public(),
         };
@@ -1193,6 +1211,7 @@ impl MessageSample for Bpv1Message {
     fn arbitrary_valid() -> BoxedStrategy<Self> {
         prop_oneof![
             Just(Bpv1Message::HeaderMeta {
+                compact: None,
                 header: vec![0x11; 80],
                 binding: CoinbaseBinding {
                     coinbase: vec![0x22; 64],
@@ -1470,6 +1489,7 @@ fn golden_external_hex_vectors_for_w2_discontinuities_and_wire() {
     // 3. Frozen 37-byte `OP_RETURN BP 01 C` script, 35-byte payload, 46-byte
     //    output, and 51-byte `Want` frame hex.
     let commit = commit_hash(&CommitmentFields {
+        compact: None,
         chain_id: [0x11; 32],
         profile_id: W2_PROFILE_ID,
         coding: Profile::W2.derive_coding(1_000, 2).unwrap(),

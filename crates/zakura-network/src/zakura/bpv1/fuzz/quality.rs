@@ -169,6 +169,7 @@ pub fn block_input_name(input: &BlockInput) -> &'static str {
         BlockInput::PeerAnnounced { .. } => "block-in:PeerAnnounced",
         BlockInput::PlanPulls { .. } => "block-in:PlanPulls",
         BlockInput::ReleaseClaims { .. } => "block-in:ReleaseClaims",
+        BlockInput::CompactDone { .. } => "block-in:CompactDone",
         BlockInput::InsertPart { .. } => "block-in:InsertPart",
         BlockInput::ReleasePartCharge { .. } => "block-in:ReleasePartCharge",
         BlockInput::PartUploaded { .. } => "block-in:PartUploaded",
@@ -182,7 +183,7 @@ pub fn block_input_name(input: &BlockInput) -> &'static str {
 }
 
 /// Every name [`block_input_name`] returns.
-pub const BLOCK_INPUTS: [&str; 25] = [
+pub const BLOCK_INPUTS: [&str; 26] = [
     "block-in:TipHeight",
     "block-in:ParentAdmitted",
     "block-in:MetaReceived",
@@ -199,6 +200,7 @@ pub const BLOCK_INPUTS: [&str; 25] = [
     "block-in:PeerAnnounced",
     "block-in:PlanPulls",
     "block-in:ReleaseClaims",
+    "block-in:CompactDone",
     "block-in:InsertPart",
     "block-in:ReleasePartCharge",
     "block-in:PartUploaded",
@@ -225,6 +227,7 @@ pub fn block_output_name(output: &BlockOutput) -> &'static str {
         BlockOutput::PartReady { .. } => "block-out:PartReady",
         BlockOutput::NotifyStripeDone { .. } => "block-out:NotifyStripeDone",
         BlockOutput::NotifyBlockDone { .. } => "block-out:NotifyBlockDone",
+        BlockOutput::StartCompact { .. } => "block-out:StartCompact",
         BlockOutput::StartStripeJob { .. } => "block-out:StartStripeJob",
         BlockOutput::SubmitVerifier { .. } => "block-out:SubmitVerifier",
         BlockOutput::PublishRetire { .. } => "block-out:PublishRetire",

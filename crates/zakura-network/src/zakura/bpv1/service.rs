@@ -21,7 +21,7 @@ use zakura_quic::{ConnLoad, NodeId};
 use zakura_rt::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc, watch, CancellationToken, Mutex, MutexGuard, PoisonError, Semaphore,
     },
     task,
@@ -85,6 +85,8 @@ fn conn_load_to_path_estimate(load: &ConnLoad) -> PathEstimate {
 
 /// Bundle of the node-service ports injected into [`Bpv1Service`].
 pub struct Bpv1Ports {
+    /// Read-only view of the core pool, independent of transaction relay.
+    pub pool: Option<zakura_node_services::mempool::port::PoolReader>,
     /// Exact-header headerchain admission port.
     pub header_admission: Arc<dyn HeaderAdmissionPort>,
     /// Retained part & decoded block memory store.
@@ -153,6 +155,9 @@ struct ActivePullTelemetry {
 /// Shared node state accessed by peer routines, driver task, and proposer driver
 /// strictly under short, non-awaited locks (`opt-6`).
 struct SharedNode {
+    pool: Option<zakura_node_services::mempool::port::PoolReader>,
+    compact_reuse: AtomicBool,
+    compact_proposals: AtomicBool,
     config: ZakuraBpv1Config,
     profile: Profile,
     network: Network,
@@ -582,6 +587,77 @@ impl SharedNode {
             | BlockOutput::ReleaseBodyClaim { .. } => {
                 unreachable!("step_block_table applies body-claim outputs under the table lock")
             }
+            BlockOutput::StartCompact {
+                work_id,
+                coding,
+                part_root,
+                compact,
+            } => {
+                let started = Instant::now();
+                let snapshot = self
+                    .pool
+                    .as_ref()
+                    .filter(|_| self.compact_reuse.load(Ordering::Acquire))
+                    .and_then(|pool| pool.snapshot())
+                    .filter(|snapshot| snapshot.active && snapshot.transactions().len() != 0);
+                let Some(snapshot) = snapshot else {
+                    self.drive(BlockInput::CompactDone {
+                        work_id,
+                        parts: Vec::new(),
+                        peer_states: Vec::new(),
+                    });
+                    return;
+                };
+                metrics::histogram!("zakura.p2p.bpv1.compact.snapshot.seconds")
+                    .record(started.elapsed().as_secs_f64());
+                let node = Arc::clone(self);
+                metrics::counter!("zakura.p2p.bpv1.compact.jobs").increment(1);
+                drop(task::spawn_named("bpv1-compact", async move {
+                    let parts = task::spawn_blocking_named("bpv1-compact-rebuild", move || {
+                        let lookup = Instant::now();
+                        let matches = compact.lookup(
+                            &coding,
+                            &part_root,
+                            snapshot.transactions().map(|tx| &tx.transaction),
+                        );
+                        drop(snapshot);
+                        let matched = Instant::now();
+                        metrics::histogram!("zakura.p2p.bpv1.compact.lookup.seconds")
+                            .record(matched.saturating_duration_since(lookup).as_secs_f64());
+                        let parts = compact.rebuild(&coding, &part_root, matches);
+                        metrics::histogram!("zakura.p2p.bpv1.compact.rebuild.seconds")
+                            .record(matched.elapsed().as_secs_f64());
+                        metrics::histogram!("zakura.p2p.bpv1.compact.verified.parts")
+                            .record(parts.len() as f64);
+                        let bytes: usize = parts.iter().map(|part| part.wire_payload().len()).sum();
+                        metrics::histogram!("zakura.p2p.bpv1.compact.verified.bytes")
+                            .record(bytes as f64);
+                        parts
+                    })
+                    .await
+                    .unwrap_or_else(|error| {
+                        tracing::warn!(?error, "BPv1 compact worker failed");
+                        Vec::new()
+                    });
+                    metrics::histogram!("zakura.p2p.bpv1.compact.job.seconds")
+                        .record(started.elapsed().as_secs_f64());
+                    let parts = if node.compact_reuse.load(Ordering::Acquire) {
+                        parts
+                    } else {
+                        Vec::new()
+                    };
+                    let peer_states = if parts.is_empty() {
+                        Vec::new()
+                    } else {
+                        node.collect_peer_states()
+                    };
+                    node.drive(BlockInput::CompactDone {
+                        work_id,
+                        parts,
+                        peer_states,
+                    });
+                }));
+            }
             BlockOutput::StartStripeJob {
                 work_id,
                 kind,
@@ -688,6 +764,7 @@ pub(super) fn verify_envelope_commitment(
         return false;
     };
     let fields = CommitmentFields {
+        compact: envelope.compact.clone(),
         chain_id,
         profile_id: W2_PROFILE_ID,
         coding: envelope.coding,
@@ -898,9 +975,20 @@ impl Bpv1Handle {
         self.node.lock_table().part_buffer_bytes()
     }
 
-    /// Prepares the commitment for a post-NU7 mining template (`decision-1`)
-    /// whose transactions after the coinbase have the IDs `after_coinbase` and
-    /// serialize to `body_after_coinbase`.
+    /// Select the proposal format for future templates. Issued templates keep their format.
+    pub fn set_compact_proposals(&self, enabled: bool) {
+        self.node
+            .compact_proposals
+            .store(enabled, Ordering::Release);
+    }
+
+    /// Stop or resume local work without dropping any verified parts.
+    pub fn set_compact_reuse(&self, enabled: bool) {
+        self.node.compact_reuse.store(enabled, Ordering::Release);
+    }
+
+    /// Prepare the commitment for the canonical body and cached transaction IDs.
+    /// An empty length list selects an ordinary template.
     ///
     /// A template whose body is already encoding waits for that encode
     /// instead of starting another. The encoding keeps the body's Merkle
@@ -911,6 +999,7 @@ impl Bpv1Handle {
         height: Height,
         after_coinbase: &[UnminedTxId],
         body_after_coinbase: &[u8],
+        lengths: &[u32],
     ) -> Option<PreparedCommitment> {
         use zakura_chain::parameters::NetworkUpgrade;
 
@@ -924,7 +1013,21 @@ impl Bpv1Handle {
 
         // The coinbase is the one transaction outside the body.
         let tx_count = u32::try_from(after_coinbase.len().saturating_add(1)).ok()?;
-        let body_identity = compute_body_identity(tx_count, body_after_coinbase);
+        let mut body_identity = compute_body_identity(tx_count, body_after_coinbase);
+        let compact = self.node.compact_proposals.load(Ordering::Acquire)
+            && lengths.len() == after_coinbase.len()
+            && tx_count - 1 <= self.node.config.compact_max_transactions
+            && self
+                .node
+                .profile
+                .derive_coding(u64::try_from(body_after_coinbase.len()).ok()?, tx_count)
+                .ok()
+                .and_then(|coding| super::compact::Compact::size(&coding))
+                .is_some_and(|size| size < body_after_coinbase.len());
+        if compact {
+            // Separate the cache and in-flight waiters across proposal mode changes.
+            body_identity = blake3::derive_key("Zakura BPv1 compact template", &body_identity);
+        }
         let template_id = TemplateId(self.node.next_template_id.fetch_add(1, Ordering::AcqRel));
 
         // Lock this call's results before the proposer step, so a template
@@ -973,7 +1076,24 @@ impl Bpv1Handle {
                         // A large body has thousands of leaves, so the paths
                         // build before the proposer lock.
                         let (txid_siblings, auth_siblings) = template_paths(after_coinbase);
+                        let compact = compact
+                            .then(|| {
+                                let start = Instant::now();
+                                // Give optional work 1% of the 500 ms propagation target.
+                                let result = super::compact::Compact::prepare_until(
+                                    &encoded,
+                                    after_coinbase,
+                                    lengths,
+                                    || start.elapsed() > Duration::from_millis(5),
+                                );
+                                let elapsed = start.elapsed();
+                                metrics::histogram!("zakura.p2p.bpv1.compact.prepare.seconds")
+                                    .record(elapsed.as_secs_f64());
+                                result
+                            })
+                            .flatten();
                         let paths = TemplatePaths {
+                            compact,
                             tx_count,
                             txid_siblings,
                             auth_siblings,
@@ -1027,13 +1147,31 @@ impl zakura_node_services::bpv1_proposer::Bpv1ProposerHook for Bpv1Handle {
         after_coinbase: &[UnminedTxId],
         body_after_coinbase: &[u8],
     ) -> Option<[u8; COMMITMENT_PAYLOAD_LEN]> {
-        self.prepare_commitment(
+        self.prepare_template_with_lengths(
+            light_client_root,
+            height,
+            after_coinbase,
+            &[],
+            body_after_coinbase,
+        )
+    }
+
+    fn prepare_template_with_lengths(
+        &self,
+        light_client_root: [u8; 32],
+        height: Height,
+        after_coinbase: &[UnminedTxId],
+        lengths: &[u32],
+        body_after_coinbase: &[u8],
+    ) -> Option<[u8; COMMITMENT_PAYLOAD_LEN]> {
+        let commitment = self.prepare_commitment(
             light_client_root,
             height,
             after_coinbase,
             body_after_coinbase,
-        )
-        .map(|commitment| commitment_payload(commitment.commitment_hash))
+            lengths,
+        )?;
+        commitment.script[2..].try_into().ok()
     }
 
     fn empty_template_commitment(&self, height: Height) -> Option<[u8; COMMITMENT_PAYLOAD_LEN]> {
@@ -1095,6 +1233,9 @@ impl Bpv1Service {
         let chain_id = network.genesis_hash().0;
         let (driver_tx, driver_rx) = mpsc::unbounded_channel();
         let node = Arc::new(SharedNode {
+            pool: ports.pool,
+            compact_reuse: AtomicBool::new(config.compact_reuse),
+            compact_proposals: AtomicBool::new(config.compact_proposals),
             table: Mutex::new(BlockTable::new(config.block_config(profile, have_pacing))),
             proposer: Mutex::new(ProposerState::new(ProposerConfig {
                 direct_copies: config.proposer_direct_copies,
@@ -2191,6 +2332,9 @@ pub(super) fn data_input(frame: Frame) -> Result<PeerInput, Bpv1CloseRow> {
                 // A `Have` flags byte other than none, push, or push and relay,
                 // each with or without the bitmap bit, is a reserved flag
                 // (decision-24, decision-33).
+                Err(WireError::OutOfRange("compact extent")) => {
+                    return Err(Bpv1CloseRow::Row4BadMetaOrCommitment)
+                }
                 Err(WireError::ReservedFlags(_)) => return Err(Bpv1CloseRow::Row1FrameHeader),
                 _ => return Err(Bpv1CloseRow::Row2Decode),
             }
@@ -2443,13 +2587,14 @@ pub(super) fn decode_meta_envelope(
         coding,
         part_root,
         proposer_node,
-        ..
+        compact,
     } = message
     else {
         return None;
     };
     parse_header(&header)?;
     Some(Box::new(MetaEnvelope {
+        compact,
         block_id,
         header_bytes: header,
         binding,
@@ -2717,6 +2862,9 @@ fn record_block_event(event: &BlockEvent) {
         BlockEvent::Assembled { since_meta, .. } => {
             metrics::histogram!("zakura.p2p.bpv1.assembly.seconds")
                 .record(since_meta.as_secs_f64());
+        }
+        BlockEvent::CompactInstalled => {
+            metrics::counter!("zakura.p2p.bpv1.compact.installed").increment(1)
         }
         BlockEvent::PartInserted {
             block_id,
@@ -3081,7 +3229,7 @@ mod tests {
                         let after_coinbase = [UnminedTxId::Legacy(
                             zakura_chain::transaction::Hash([7; 32]),
                         )];
-                        handle.prepare_commitment([i; 32], Height(5), &after_coinbase, &body)
+                        handle.prepare_commitment([i; 32], Height(5), &after_coinbase, &body, &[])
                     })
                 })
                 .collect();
@@ -3181,6 +3329,7 @@ mod tests {
                     coding,
                     proposer_node: local,
                     header_meta: Box::new(Bpv1Message::HeaderMeta {
+                        compact: None,
                         header: vec![0u8; 140],
                         binding: super::super::commitment::CoinbaseBinding {
                             coinbase: vec![1u8; 16],
@@ -3264,5 +3413,77 @@ mod tests {
                 Ok(PeerInput::Ready { push: true, .. })
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod compact_tests {
+    use super::*;
+    use crate::zakura::bpv1::{
+        fuzz::chain::compact_meta,
+        test_support::{
+            build_v6_tx, node_id, ports, regtest_nu7, start, wait_until, ScriptedVerifier,
+        },
+    };
+    use zakura_chain::transaction::VerifiedUnminedTx;
+    use zakura_node_services::{
+        body_claims::SharedBodyClaims,
+        mempool::port::{pool_port, ChainTip, PoolSnapshot},
+    };
+
+    #[tokio::test]
+    async fn c10_c16_pool_alone_completes_an_admitted_block() {
+        let shutdown = CancellationToken::new();
+        let (pool, inbox) = pool_port();
+        let tx = VerifiedUnminedTx::new(
+            build_v6_tx(Height(1), 7).into(),
+            100_000i64.try_into().unwrap(),
+            0,
+            0,
+            Arc::default(),
+        )
+        .unwrap();
+        let tip = ChainTip {
+            height: Height(0),
+            hash: block::Hash([0; 32]),
+        };
+        inbox.publish([], |seq| {
+            PoolSnapshot::new(tip, seq, vec![tx], Default::default())
+        });
+        let verifier = ScriptedVerifier::new(VerifierVerdict::Valid);
+        let mut ports = ports(1, verifier.clone(), SharedBodyClaims::new());
+        ports.pool = Some(pool.reader());
+        let (_service, handle) = start(Profile::W2, regtest_nu7(), node_id(2), ports, &shutdown);
+        handle.set_compact_reuse(true);
+        let frame = encode_frame(&compact_meta()).unwrap();
+        let PeerInput::RecvHeaderMeta { block_id, message } = data_input(frame).unwrap() else {
+            unreachable!()
+        };
+        let envelope = decode_meta_envelope(block_id, *message).unwrap();
+        for peer in [1, 3] {
+            handle.node.drive(BlockInput::MetaReceived {
+                envelope: envelope.clone(),
+                from_peer: node_id(peer),
+                session_gen: 1,
+            });
+        }
+        wait_until("snapshot alone submits the block", || {
+            !verifier.seen().is_empty()
+        })
+        .await;
+        assert_eq!(verifier.seen(), [block_id]);
+        handle.set_compact_reuse(false);
+        let part = handle
+            .node
+            .lock_table()
+            .get_part(&block_id, 0)
+            .unwrap()
+            .clone();
+        let frame = super::super::encode_part_frame(block_id, &part);
+        assert_eq!(
+            parse_and_verify_part_frame(&frame.payload, &envelope.coding, envelope.part_root, 0),
+            Some(part)
+        );
+        shutdown.cancel();
     }
 }

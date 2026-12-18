@@ -125,6 +125,7 @@ fn close_2_decode_errors() {
     let mut short_want = frame(&want(1));
     short_want.payload.pop();
     let bad_header = frame(&super::wire::Bpv1Message::HeaderMeta {
+        compact: None,
         header: vec![0xAA; 140],
         binding: super::commitment::CoinbaseBinding {
             coinbase: vec![0x01],

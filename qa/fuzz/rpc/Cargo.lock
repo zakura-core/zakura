@@ -2358,9 +2358,9 @@ dependencies = [
 
 [[package]]
 name = "zakura-assets"
-version = "0.3673787.0"
+version = "0.3684187.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f453ab59e264fbf2f49f3e5145d57db2ea6383efbdc00c336714c9711592dcf9"
+checksum = "45b1bace211da32f2221318751efd5415de7f4ea17975a6a804f4dfefd41e7f8"
 
 [[package]]
 name = "zakura-bellman"
@@ -2611,7 +2611,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-network"
-version = "20.1.0"
+version = "21.0.0"
 dependencies = [
  "bitflags",
  "blake2b_simd",
@@ -2648,7 +2648,7 @@ dependencies = [
 
 [[package]]
 name = "zakura-node-services"
-version = "7.0.0"
+version = "7.1.0"
 dependencies = [
  "serde",
  "tokio",

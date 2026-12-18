@@ -6298,6 +6298,7 @@ async fn spawn_zakura_endpoint_inner(
             // a checkpoint range.
             let checkpoints = config.network.checkpoint_list();
             startup.max_checkpoint_height = Some(checkpoints.max_height());
+            startup.commit_window = crate::zakura::CommitWindow::new(checkpoints);
             let (handle, actions, task) = spawn_block_sync_reactor(startup.with_retention(
                 driver_startup.retained_block_height.clone(),
                 config.network.genesis_hash(),

@@ -771,6 +771,7 @@ impl Service for BlockSyncService {
         let service_cancel_token = session.cancel_token();
         let connection_cancel_token = peer.cancel_token();
         let close_cause = peer.close_cause();
+        let conn_credit = peer.connection_credit();
         let mut block_sync_session = BlockSyncPeerSession::new(&session, peer.direction);
         let session_id = self.inner.next_session_id.fetch_add(1, Ordering::Relaxed);
         let conn_id = peer.conn_id;
@@ -1008,6 +1009,7 @@ impl Service for BlockSyncService {
                             wiring.trace,
                             wiring.decoded_pool.clone(),
                         );
+                        let routine = routine.with_conn_credit(conn_credit);
                         #[cfg(any(test, zakura_sim))]
                         let routine = routine.with_observer(wiring.observer);
                         zakura_rt::select! {

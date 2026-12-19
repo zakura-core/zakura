@@ -244,13 +244,13 @@ impl QuicConfig {
             check("receive_window_bytes", u64::from(window), 64 * KIB, GIB)?;
         }
         check("send_window_bytes", self.send_window_bytes, 64 * KIB, GIB)?;
+        // `set_limits` can raise a connection's send window above
+        // `send_window_bytes` (API-9), and the gate stays within the
+        // connection's current send window. So the largest send window bounds
+        // the watermark, and an application that raises windows bounds it by
+        // the window it raises them to.
         if let Some(lowat) = self.unsent_low_watermark_bytes {
-            check(
-                "unsent_low_watermark_bytes",
-                lowat,
-                16 * KIB,
-                self.send_window_bytes,
-            )?;
+            check("unsent_low_watermark_bytes", lowat, 16 * KIB, GIB)?;
         }
         check("idle_timeout_secs", self.idle_timeout_secs, 30, 600)?;
         check(
@@ -650,12 +650,13 @@ mod tests {
         };
         assert_eq!(config.validate().unwrap_err().key, "min_window_bytes");
 
-        // CTRL-42: at least 16 KiB and at most the send window.
+        // CTRL-42: at least 16 KiB and at most the largest send window.
         for (lowat, valid) in [
             (16 * KIB - 1, false),
             (16 * KIB, true),
-            (32 * MIB, true),
-            (32 * MIB + 1, false),
+            (32 * MIB + 1, true),
+            (GIB, true),
+            (GIB + 1, false),
         ] {
             let config = QuicConfig {
                 unsent_low_watermark_bytes: Some(lowat),
@@ -663,15 +664,15 @@ mod tests {
             };
             assert_eq!(config.validate().is_ok(), valid, "{lowat}");
         }
+        // An endpoint that starts connections at a small send window and
+        // raises it once it admits a peer (API-9) binds with a watermark
+        // above that first window.
         let config = QuicConfig {
             send_window_bytes: 64 * KIB,
-            unsent_low_watermark_bytes: Some(128 * KIB),
+            unsent_low_watermark_bytes: Some(192 * KIB),
             ..QuicConfig::default()
         };
-        assert_eq!(
-            config.validate().unwrap_err().key,
-            "unsent_low_watermark_bytes"
-        );
+        assert!(config.validate().is_ok());
     }
 
     #[test]

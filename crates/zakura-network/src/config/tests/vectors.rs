@@ -1249,6 +1249,37 @@ fn zakura_quic_out_of_range_value_fails_and_names_the_key() {
     assert!(error.contains("not_a_key"), "{error}");
 }
 
+/// Review 4986063932 (F-1143): config load bounds the unsent low watermark
+/// by `send_window_bytes`, the admitted send window, so the 1.9.2 knob
+/// above the 64 KiB handshake send window still loads, and the bound
+/// endpoint config it gives validates.
+#[test]
+fn zakura_unsent_low_watermark_is_bounded_by_the_admitted_send_window() {
+    let _init_guard = zakura_test::init();
+    let config = |lowat: u64| {
+        format!(
+            "p2p_stack = \"dual\"\n[zakura.quic]\nsend_window_bytes = 1048576\n\
+             unsent_low_watermark_bytes = {lowat}\n"
+        )
+    };
+
+    for lowat in [192 * 1024, 1024 * 1024] {
+        let loaded = toml::from_str::<Config>(&config(lowat))
+            .expect("a watermark within the admitted send window loads");
+        let limits = crate::zakura::ZakuraLocalLimits::from_config(&loaded);
+        assert!(limits.quic.send_window_bytes < lowat, "{lowat}");
+        limits
+            .quic
+            .validate()
+            .expect("the endpoint binds with the loaded watermark");
+    }
+
+    let error = toml::from_str::<Config>(&config(1024 * 1024 + 1))
+        .expect_err("a watermark above the admitted send window must fail at startup")
+        .to_string();
+    assert!(error.contains("unsent_low_watermark_bytes"), "{error}");
+}
+
 #[test]
 fn configured_regtest_checkpoints_preserve_regtest_identity() {
     let _init_guard = zakura_test::init();

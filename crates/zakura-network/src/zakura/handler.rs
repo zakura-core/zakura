@@ -481,6 +481,27 @@ impl ZakuraConfig {
         })
     }
 
+    /// Refuses an unsent low watermark above `send_window_bytes`, the send
+    /// window an admitted connection gets (CTRL-42).
+    ///
+    /// The endpoint binds with the smaller handshake send window
+    /// ([`HANDSHAKE_SEND_WINDOW_BYTES`]), and admission raises it. The gate
+    /// stays within the current window, so the watermark's bound is the
+    /// admitted window, not the handshake one.
+    pub fn validate_unsent_low_watermark(&self) -> Result<(), zakura_quic::ConfigError> {
+        let admitted = self.quic.send_window_bytes;
+        match self.quic.unsent_low_watermark_bytes {
+            Some(lowat) if lowat > admitted => Err(zakura_quic::ConfigError {
+                key: "unsent_low_watermark_bytes",
+                reason: format!(
+                    "{lowat} is above send_window_bytes ({admitted}), the send window an \
+                     admitted connection gets"
+                ),
+            }),
+            _ => Ok(()),
+        }
+    }
+
     /// Effective connection policy ceiling `N_cap` (`DEFAULT_SERVICE_MAX_PEERS` = 256
     /// when unset, `02 §8`).
     pub fn effective_max_connections(&self) -> usize {
@@ -10305,6 +10326,31 @@ mod tests {
         let endpoint = spawn_zakura_endpoint(&config)
             .await
             .expect("the reactor shares fund every native frame");
+        drop(endpoint);
+    }
+
+    /// Review 4986063932 (F-1143): an unsent low watermark above the 64 KiB
+    /// handshake send window passes config load, so the endpoint must bind
+    /// with it too.
+    #[tokio::test]
+    async fn a_watermark_above_the_handshake_send_window_binds() {
+        let _guard = zakura_test::init();
+        let mut config = Config::for_test(P2pStack::Dual);
+        config.zakura.quic.unsent_low_watermark_bytes = Some(192 * 1024);
+        config
+            .zakura
+            .validate_unsent_low_watermark()
+            .expect("192 KiB is within the default admitted send window");
+        assert!(
+            ZakuraLocalLimits::from_config(&config)
+                .quic
+                .send_window_bytes
+                < 192 * 1024,
+            "the endpoint binds with the smaller handshake send window"
+        );
+        let endpoint = spawn_zakura_endpoint(&config)
+            .await
+            .expect("the watermark binds above the handshake send window");
         drop(endpoint);
     }
 

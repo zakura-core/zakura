@@ -52,19 +52,22 @@ pub fn encode_body(
     let k = coding.k as usize;
     let n = coding.n as usize;
 
+    // Each part is written once, into its final buffer, and the encoder
+    // reads the source parts from there. Besides the parts, an encode holds
+    // only its stripe's encoder.
     let mut payloads: Vec<Arc<[u8]>> = Vec::with_capacity((coding.stripes as usize) * n);
     for stripe in 0..coding.stripes as usize {
-        let originals: Vec<Vec<u8>> = (0..k)
-            .map(|slot| {
-                let start = ((stripe * k + slot) * part_len).min(body_bytes.len());
-                let end = (start + part_len).min(body_bytes.len());
-                let mut shard = vec![0u8; part_len];
-                shard[..end - start].copy_from_slice(&body_bytes[start..end]);
-                shard
-            })
-            .collect();
-        let recovery = reed_solomon_simd::encode(k, n - k, &originals)?;
-        payloads.extend(originals.into_iter().chain(recovery).map(Arc::from));
+        let mut encoder = ReedSolomonEncoder::new(k, n - k, part_len)?;
+        for slot in 0..k {
+            let start = ((stripe * k + slot) * part_len).min(body_bytes.len());
+            let end = (start + part_len).min(body_bytes.len());
+            let mut shard = zeroed(part_len);
+            Arc::get_mut(&mut shard).expect("a new buffer has a single owner")[..end - start]
+                .copy_from_slice(&body_bytes[start..end]);
+            encoder.add_original_shard(&*shard)?;
+            payloads.push(shard);
+        }
+        payloads.extend(encoder.encode()?.recovery_iter().map(Arc::from));
     }
 
     let encoding_id = encoding_id(&coding);

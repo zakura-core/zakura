@@ -1296,26 +1296,30 @@ reads as unset, so those nodes also get the small handshake windows.
     the last checkpoint, whichever is larger. The `Sessions` floor funds 19
     full connections on Mainnet. With the draft values, BPv1 on and
     `p2p_stack = "zakura"`, Mainnet, Testnet and Regtest need a host of
-    about 10.3 GiB. In `Dual` mode, legacy TCP ingress and one legacy read
-    add 1.2 GiB of fixed terms, and Mainnet needs about 11.8 GiB. Below its minimum, the node starts with no shared space and
+    about 10.5 GiB. In `Dual` mode, legacy TCP ingress and one legacy read
+    add 1.2 GiB of fixed terms, and Mainnet needs about 11.9 GiB. Below its minimum, the node starts with no shared space and
     logs one warning that lists every term and each raised setting that adds
     to them. It refuses only once the draft constants are measured.
   - **BPv1.** BPv1 runs by default on v2 stacks. While it runs, the
     `Propagation` reserve covers what BPv1 retains for its concurrent blocks, in place of
     the tip-block term. It holds the block table's part and metadata budgets,
     one largest `HeaderMeta` and local encoding per concurrent block, the
-    proposer's prepared encodings plus as many encodes in flight, and
-    assembled blocks until their verdict: one per concurrent block, plus one
+    proposer's prepared encodings plus as many encodes in flight and one
+    restore of an evicted encoding, and assembled blocks until their verdict: one per concurrent block, plus one
     per block a next block displaces (`bpv1-83`), because a displaced block
     stays in the verifier until its verdict. Each assembled block counts its
     raw bytes and its worst-case decoded block, which assembly holds together
-    while it parses. On Mainnet that is 290,793,984 B, not 32,000,000 B. BPv1 holds these bytes as
+    while it parses. The reserve also holds the Reed–Solomon coders' work
+    buffers: the coders the stripe jobs share, four for each stripe-job
+    permit on a host with four or more threads, and an encoder for each
+    encode in flight and for the restore. On Mainnet, with 4 stripe-job
+    permits, that is 451,822,464 B, not 32,000,000 B. BPv1 holds these bytes as
     `Propagation` leases, so they never wait behind bulk consumers. Each
     BPv1 session funds its base `b_bpv1` from `Sessions` when BPv1 admits the
     peer: its unsolicited receive credit, its output gates, its held frames
     and its early records. BPv1 adds 19.0 MiB to a full connection, so a
-    16 GiB Mainnet host funds 54 full connections, not the 89 it funds with
-    `enabled = false`, and the smallest Mainnet host is about 10.3 GiB, not
+    16 GiB Mainnet host funds 53 full connections, not the 88 it funds with
+    `enabled = false`, and the smallest Mainnet host is about 10.5 GiB, not
     9.6 GiB.
   - **Preferred gateways.** A mining node holds up to ten connection places
     above `max_connections` for the mining gateways it ranks highest. While

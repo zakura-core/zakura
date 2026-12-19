@@ -1501,6 +1501,41 @@ impl fmt::Debug for Bpv1Service {
     }
 }
 
+/// What BPv1 needs to start, apart from the memory pool. The endpoint starts
+/// BPv1 once it has built the pool that funds it (`02 §4`).
+pub struct Bpv1Startup {
+    /// The operator's `[network.zakura.bpv1]` settings.
+    pub config: ZakuraBpv1Config,
+    /// Block gossip's advertisement pacing, which unflagged `Have`s follow
+    /// (decision-26).
+    pub have_pacing: HavePacing,
+    /// The coding profile.
+    pub profile: Profile,
+    /// The network the node runs on.
+    pub network: Network,
+    /// The endpoint's node id.
+    pub local_node: NodeId,
+    /// The node-service ports.
+    pub ports: Bpv1Ports,
+    /// Ends BPv1's tasks.
+    pub shutdown: CancellationToken,
+}
+
+impl Bpv1Startup {
+    /// Starts the service after the endpoint builds the node pool.
+    pub fn start(self, _pool: crate::zakura::memory::MemoryPool) -> (CustomService, Bpv1Handle) {
+        bpv1_custom_service(
+            self.config,
+            self.have_pacing,
+            self.profile,
+            self.network,
+            self.local_node,
+            self.ports,
+            self.shutdown,
+        )
+    }
+}
+
 impl Bpv1Service {
     /// Creates a new [`Bpv1Service`] and its control [`Bpv1Handle`], spawning the
     /// node-wide BPv1 driver task.
@@ -4351,39 +4386,5 @@ mod tests {
                 Ok(PeerInput::Ready { push: true, .. })
             ));
         }
-    }
-}
-/// What BPv1 needs to start, apart from the memory pool. The endpoint starts
-/// BPv1 once it has built the pool that funds it (`02 §4`).
-pub struct Bpv1Startup {
-    /// The operator's `[network.zakura.bpv1]` settings.
-    pub config: ZakuraBpv1Config,
-    /// Block gossip's advertisement pacing, which unflagged `Have`s follow
-    /// (decision-26).
-    pub have_pacing: HavePacing,
-    /// The coding profile.
-    pub profile: Profile,
-    /// The network the node runs on.
-    pub network: Network,
-    /// The endpoint's node id.
-    pub local_node: NodeId,
-    /// The node-service ports.
-    pub ports: Bpv1Ports,
-    /// Ends BPv1's tasks.
-    pub shutdown: CancellationToken,
-}
-
-impl Bpv1Startup {
-    /// Starts the service after the endpoint builds the node pool.
-    pub fn start(self, _pool: crate::zakura::memory::MemoryPool) -> (CustomService, Bpv1Handle) {
-        bpv1_custom_service(
-            self.config,
-            self.have_pacing,
-            self.profile,
-            self.network,
-            self.local_node,
-            self.ports,
-            self.shutdown,
-        )
     }
 }

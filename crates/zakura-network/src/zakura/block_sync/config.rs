@@ -595,25 +595,24 @@ impl ZakuraBlockSyncConfig {
             .saturating_mul(self.bbr_max_cwnd_bytes)
     }
 
-    /// The node in-flight byte budget: the configured `max_inflight_block_bytes`,
-    /// or [`Self::derived_max_inflight_block_bytes`] at the default connection
-    /// count until [`Self::for_node_connections`] sets it.
+    /// The in-flight byte budget that [`Self::validate`] checks: the configured
+    /// `max_inflight_block_bytes`, or [`Self::derived_max_inflight_block_bytes`]
+    /// at `DEFAULT_ZAKURA_MAX_CONNECTIONS`. The memory plan, not this budget,
+    /// bounds requests: a set value replaces `Consumer::BlockSync`'s derived
+    /// cap (`02 §8`).
     pub fn inflight_block_bytes(&self) -> u64 {
         self.max_inflight_block_bytes.unwrap_or_else(|| {
             self.derived_inflight_block_bytes(crate::zakura::DEFAULT_ZAKURA_MAX_CONNECTIONS)
         })
     }
 
-    /// This config for a node that admits `max_connections`: an unset
-    /// in-flight byte budget becomes `x × C` for those connections, and an
-    /// unset serving output budget becomes one session's budget on each of
-    /// those `x` connections. A configured value stays.
+    /// This config for a node that admits `max_connections`: the peer limits
+    /// resolve for those connections, and an unset serving output budget
+    /// becomes one session's budget on each of those `x` connections. A
+    /// configured value stays, and `max_inflight_block_bytes` stays as the
+    /// operator set it.
     pub fn for_node_connections(mut self, max_connections: usize) -> Self {
         self.peer_limits = self.peer_limits.resolved_for_connections(max_connections);
-        if self.max_inflight_block_bytes.is_none() {
-            self.max_inflight_block_bytes =
-                Some(self.derived_inflight_block_bytes(max_connections));
-        }
         if self.node_serve_output_bytes.is_none() {
             self.node_serve_output_bytes = Some(
                 super::regulated::session::derived_serving_limits(&self, max_connections)
@@ -812,16 +811,17 @@ mod owner_cap_tests {
             config.derived_max_inflight_block_bytes(DEFAULT_ZAKURA_MAX_CONNECTIONS),
             92 * DEFAULT_BS_BBR_MAX_CWND_BYTES
         );
-        // Unset, the node budget derives from the connections the node admits,
-        // 2,944 MiB at the defaults instead of the old fixed 6 GiB.
+        // Unset, validation reads the budget at the default connection count.
         assert_eq!(config.max_inflight_block_bytes, None);
         assert_eq!(config.inflight_block_bytes(), 3_087_007_744);
+        // Resolving the connections leaves the setting unset, so the memory
+        // plan keeps its derived `Consumer::BlockSync` cap.
         assert_eq!(
             config
                 .clone()
                 .for_node_connections(16)
                 .max_inflight_block_bytes,
-            Some(16 * DEFAULT_BS_BBR_MAX_CWND_BYTES)
+            None
         );
         // A configured budget stays.
         let configured = ZakuraBlockSyncConfig {
@@ -842,10 +842,7 @@ mod owner_cap_tests {
             ..config.clone()
         };
         assert_eq!(
-            no_peers
-                .clone()
-                .for_node_connections(92)
-                .inflight_block_bytes(),
+            no_peers.inflight_block_bytes(),
             no_peers.floor_request_byte_reservation() + 1
         );
         // Unset peer limits follow the node connection cap; explicit limits bind when smaller.

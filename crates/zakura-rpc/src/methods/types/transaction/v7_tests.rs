@@ -277,9 +277,9 @@ fn v7_delivery_transaction_object() {
     insta::assert_json_snapshot!("v7_delivery_transaction", json);
 }
 
-/// The verbose output of a v7 Ironwood bundle of variant 0 has no delivery entries.
+/// Verbose output distinguishes an absent delivery field from an empty payload.
 #[test]
-fn v7_base_ironwood_actions_have_no_delivery_key() {
+fn v7_ironwood_distinguishes_empty_and_absent_delivery() {
     let _init_guard = zakura_test::init();
     let action = any::<ironwood::Action>()
         .new_tree(&mut TestRunner::deterministic())
@@ -296,17 +296,33 @@ fn v7_base_ironwood_actions_have_no_delivery_key() {
         }],
         [9u8; 64].into(),
     );
-    let tx = v7(
-        Vec::new(),
-        vec![output(1)],
-        Some(ironwood),
-        V7Fields::default(),
-    );
-    let json = transaction_json(tx);
+    let verbose = |bundle| {
+        let mut tx = v7(
+            Vec::new(),
+            vec![output(1)],
+            Some(bundle),
+            V7Fields::default(),
+        );
+        if let Transaction::V7 {
+            network_upgrade, ..
+        } = Arc::make_mut(&mut tx)
+        {
+            *network_upgrade = NetworkUpgrade::Nu9;
+        }
+        transaction_json(tx)
+    };
+    let json = verbose(ironwood.clone());
     let action = json["ironwood"]["actions"][0]
         .as_object()
         .expect("the action is an object");
     assert!(!action.contains_key("delivery"), "{action:?}");
+
+    let empty = ironwood::Delivery::new([Vec::<u8>::new()]).expect("one empty payload");
+    let json = verbose(ironwood.with_delivery(empty).expect("one entry per action"));
+    assert_eq!(json["ironwood"]["actions"][0]["delivery"], "");
+    let object: TransactionObject = serde_json::from_value(json).expect("valid verbose output");
+    let bundle = object.ironwood().as_ref().expect("Ironwood bundle");
+    assert_eq!(bundle.actions()[0].delivery(), Some([].as_slice()));
 }
 
 fn pq_output(zatoshis: i64, commitment: u8) -> PqOutput {

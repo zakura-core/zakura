@@ -746,10 +746,10 @@ fn ironwood_v7_tx(delivery: bool) -> transaction::UnminedTx {
 
 /// The unpaid actions that the block template checks, and the fee-weight ratio that the
 /// mempool keeps with each transaction, count the delivery chunks of a `(4, 2)` bundle:
-/// four for each 1,088-byte entry.
+/// three for each 1,088-byte entry.
 ///
 /// Paying the marginal fee for its two actions, a `(4, 0)` transaction is selected, while
-/// the `(4, 2)` one has eight unpaid actions, a fifth of the ratio, and is left out of the
+/// the `(4, 2)` one has six unpaid actions, a quarter of the ratio, and is left out of the
 /// template, as the mempool would refuse it. Paying for its chunks too, it is selected.
 #[test]
 fn template_selection_counts_delivery_chunks() {
@@ -761,7 +761,7 @@ fn template_selection_counts_delivery_chunks() {
     let base = ironwood_v7_tx(false);
     let delivery = ironwood_v7_tx(true);
     assert_eq!(zip317::conventional_actions(base.transaction()), 2);
-    assert_eq!(zip317::conventional_actions(delivery.transaction()), 10);
+    assert_eq!(zip317::conventional_actions(delivery.transaction()), 8);
 
     let verify = |tx: &transaction::UnminedTx, fee: u64| {
         VerifiedUnminedTx::new(
@@ -816,8 +816,8 @@ fn template_selection_counts_delivery_chunks() {
         height: None,
         spent_outputs: std::sync::Arc::new(Vec::new()),
     };
-    assert_eq!(underpaid.unpaid_actions, 8);
-    assert_eq!(underpaid.fee_weight_ratio, 0.2);
+    assert_eq!(underpaid.unpaid_actions, 6);
+    assert_eq!(underpaid.fee_weight_ratio, 0.25);
     assert_eq!(
         select(vec![underpaid, paid_base.clone()]),
         [base.id().mined_id()]
@@ -825,7 +825,7 @@ fn template_selection_counts_delivery_chunks() {
 
     // Paying for the chunks too, the delivery transaction is selected beside the other.
     let paid_delivery =
-        verify(&delivery, 10 * MARGINAL_FEE).expect("the delivery transaction pays its fee");
+        verify(&delivery, 8 * MARGINAL_FEE).expect("the delivery transaction pays its fee");
     assert_eq!(paid_delivery.unpaid_actions, 0);
     assert_eq!(paid_delivery.fee_weight_ratio, 1.0);
     assert_eq!(

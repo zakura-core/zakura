@@ -2744,7 +2744,7 @@ async fn regtest_delivery_variant_is_rejected_before_nu9() -> Result<()> {
 }
 
 /// After NU9 `(4, 2)` transactions are mined and read back with every delivery entry
-/// unchanged, from 1-byte to 2048-byte entries, and a zero entry length is rejected.
+/// unchanged, from empty entries to 2048-byte entries.
 #[tokio::test(flavor = "multi_thread")]
 async fn regtest_delivery_variant_is_mined_and_read_back_after_nu9() -> Result<()> {
     common::zip248::delivery::delivery_variant_is_mined_and_read_back_after_nu9_test().await

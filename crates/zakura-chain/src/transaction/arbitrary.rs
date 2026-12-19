@@ -208,7 +208,7 @@ impl Transaction {
 
     /// Generate a proptest strategy for V7 transactions as [`Self::v7_strategy`] does,
     /// whose Ironwood bundle is always present and is the delivery variant: each of its
-    /// actions has a `delivery` entry, all of one length from 1 to
+    /// actions has a `delivery` entry, all of one length from 0 to
     /// [`orchard::MAX_DELIVERY_LEN`] bytes. These transactions are never coinbase
     /// transactions.
     pub fn v7_ironwood_delivery_strategy() -> BoxedStrategy<Self> {

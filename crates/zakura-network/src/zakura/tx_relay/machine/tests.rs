@@ -218,10 +218,22 @@ impl Bench {
         self.took(Cause::Have(session, ids));
     }
 
-    /// A body frame for `id` of `size` bytes arrives on `session`. Returns
-    /// whether the machine reads it.
+    /// A body frame for `id` of `size` bytes arrives on `session`, and the IO
+    /// leases its bytes. Returns whether the machine reads it.
     pub(super) fn arrived(&mut self, session: SessionId, id: UnminedTxId, size: u32) -> bool {
-        let read = self.machine.tx_arrived(session, id, size, self.now);
+        self.arrived_funded(session, id, size, true)
+    }
+
+    /// [`Self::arrived`], with the IO leasing the body's bytes only if
+    /// `funded`.
+    pub(super) fn arrived_funded(
+        &mut self,
+        session: SessionId,
+        id: UnminedTxId,
+        size: u32,
+        funded: bool,
+    ) -> bool {
+        let read = self.machine.tx_arrived(session, id, size, funded, self.now);
         self.took(Cause::Arrived(session, id, read));
         read
     }

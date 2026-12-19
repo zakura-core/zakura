@@ -108,6 +108,8 @@ fn universe(rng: &mut TestRng, runner: &mut TestRunner, size: usize) -> Vec<Tx> 
 struct Held {
     id: ReservationId,
     tx: usize,
+    /// Whether a `tx-relay` fetch holds it.
+    relayed: bool,
 }
 
 /// One run: the machine, the callers' side of it, and the chain.
@@ -239,18 +241,8 @@ impl Run {
         };
         let body = self.txs[tx].clone();
         let relayed = chance(&mut self.rng, 2);
-        // A relayed fetch's caller usually leases the announced size. Some
-        // find `Consumer::Tx` full and lease nothing, and some peers announce
-        // less than the body holds.
-        let size = u64::try_from(body.real.transaction.size()).expect("a test body fits u64");
-        let (announced, leased) = match pick(&mut self.rng, 16) {
-            0 => (size, 0),
-            1 => (size - 1, size - 1),
-            _ => (size, size),
-        };
-        let unleased = relayed && leased < announced;
         let (answer, step) = if relayed {
-            self.bench.reserve_relayed(&body, announced, leased)
+            self.bench.reserve_relayed(&body)
         } else {
             self.bench.reserve(&body)
         };
@@ -262,14 +254,11 @@ impl Run {
             Ok(reservation) => {
                 assert!(self.active, "a reservation from a pool that is off");
                 assert!(!pooled, "a reservation for a pooled transaction");
-                self.bench.tracker.saw(if unleased {
-                    "reserved unleased"
-                } else {
-                    "reserved"
-                });
+                self.bench.tracker.saw("reserved");
                 self.held.push(Held {
                     id: *reservation,
                     tx,
+                    relayed,
                 });
             }
             Err(refused) => {
@@ -286,12 +275,11 @@ impl Run {
                         "Pooled"
                     }
                     Unreserved::NoRoom if self.bench.machine.slots_in_use() < LIMITS.pending => {
-                        if relayed && self.bench.machine.relaying == LIMITS.relayed {
-                            "NoRoom relayed"
-                        } else {
-                            assert!(unleased, "no room, with slots free");
-                            "NoRoom unleased"
-                        }
+                        assert!(
+                            relayed && self.bench.machine.relaying == LIMITS.relayed,
+                            "no room, with slots free"
+                        );
+                        "NoRoom relayed"
                     }
                     Unreserved::NoRoom => {
                         assert_eq!(
@@ -341,7 +329,18 @@ impl Run {
             held.tx
         };
         let body = self.txs[tx].clone();
-        let (_, step) = self.bench.submit(held.id, &body);
+        // A relayed fetch's caller leases the body as it arrives. Rarely,
+        // the lease falls short of the body, or there is none.
+        let size = u64::try_from(body.real.transaction.size()).expect("a test body fits u64");
+        let lease = match pick(&mut self.rng, 16) {
+            0 => None,
+            1 => Some(size - 1),
+            _ => Some(size),
+        };
+        if held.relayed && lease != Some(size) {
+            self.bench.tracker.saw("submitted past its lease");
+        }
+        let (_, step) = self.bench.submit_leased(held.id, &body, None, lease);
         self.took("submit", &step);
     }
 
@@ -645,8 +644,7 @@ fn random_runs_keep_the_invariants_and_drain() {
             "unreserved Inactive",
             "unreserved NoRoom",
             "unreserved NoRoom relayed",
-            "reserved unleased",
-            "unreserved NoRoom unleased",
+            "submitted past its lease",
             "end tx lease",
         ] {
             assert!(

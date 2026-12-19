@@ -23,13 +23,14 @@ use zakura_quic::NodeId;
 use zakura_rt::time::Instant;
 
 use super::{
-    BlockConfig, BlockInput, BlockOutput, BlockTable, HeaderAdmissionResult, MetaEnvelope,
-    PullPeerState, ReleaseReason, VerifierVerdict, WorkId,
+    BlockInput, BlockOutput, BlockTable, HeaderAdmissionResult, MetaEnvelope, PullPeerState,
+    ReleaseReason, VerifierVerdict, WorkId,
 };
 use crate::zakura::bpv1::{
     close::Bpv1CloseRow,
-    codec::decode_and_check_stripe,
+    codec::{decode_and_check_stripe, CoderPool, COLUMNS},
     commitment::CoinbaseBinding,
+    config::{HavePacing, ZakuraBpv1Config},
     fuzz::{
         fuzz_node, geometries,
         quality::{hit_block_step, phase_name, Reached},
@@ -155,6 +156,9 @@ impl Work {
     }
 }
 
+/// The coders the replay's stripe jobs share, as one node's do.
+static CODERS: CoderPool = CoderPool::new(1, COLUMNS);
+
 /// The table's work, recorded from its outputs.
 #[derive(Default)]
 struct Ledger {
@@ -198,7 +202,7 @@ pub fn replay_bpv1_block_bytes(bytes: &[u8]) -> BlockReplaySummary {
     } else {
         Profile::TINY
     };
-    let mut config = BlockConfig::for_profile(profile);
+    let mut config = ZakuraBpv1Config::default().block_config(profile, HavePacing::default());
     if head & 0x80 != 0 {
         config.max_concurrent_blocks = 2;
         config.part_buffer_bytes = u64::from(profile.s_max);
@@ -592,7 +596,7 @@ fn step(
                 Work::Stripe {
                     block_id,
                     stripe,
-                    result: decode_and_check_stripe(&coding, &enc_id, stripe, &held)
+                    result: decode_and_check_stripe(&coding, &enc_id, stripe, &held, &CODERS)
                         .map_err(|_| ()),
                 },
             )),

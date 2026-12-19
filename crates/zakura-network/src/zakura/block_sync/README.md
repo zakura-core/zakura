@@ -267,7 +267,7 @@ so only a reader that sees no request in transition can compare them.
 | Knob | Default | Notes |
 | --- | --- | --- |
 | `max_reorder_lookahead_bytes` | 1.5 GiB | sizes the decoded pipeline bound; the pool, not this knob, bounds retained bodies |
-| `max_inflight_block_bytes` | unset: `x × C` (92 × 32 MiB = 2,944 MiB) | only validated; the pool, not this knob, bounds requests |
+| `max_inflight_block_bytes` | unset: the memory plan's derived `BlockSync` cap | a set value replaces that cap, raised to the consumer's floor, with a startup warning when the floor raised it; the `Consensus` reserve funds the commit window separately |
 | `max_blocks_per_response` | 1 (fixed) | deprecated and ignored; requests always carry one block, and serving answers a larger request with a one-block prefix |
 | `floor_bypass_slots` | 2 | extra slots past a saturated cwnd, floor lane only |
 | `request_timeout` / `floor_rescue_timeout` | 8 s / 2 s | above-floor base deadline / floor rescue leash |

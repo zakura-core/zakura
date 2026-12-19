@@ -6,8 +6,9 @@ use std::{collections::BTreeMap, sync::Arc};
 use proptest::prelude::*;
 
 use super::{
-    column_ranges, decode_and_check_stripe, decode_and_check_stripe_in_columns, encode_body,
-    CodecError, EncodedBody, COLUMN_ALIGN,
+    coder_holders, coder_work_bytes, coding_threads, column_ranges, decode_and_check_stripe,
+    decode_and_check_stripe_in_columns, encode_body, CodecError, CoderPool, EncodedBody,
+    COLUMN_ALIGN,
 };
 use crate::zakura::bpv1::{
     profile::{Coding, Profile},
@@ -161,14 +162,15 @@ fn assert_all_paths_match(
     expected: &Result<Vec<VerifiedPart>, CodecError>,
 ) -> Result<(), TestCaseError> {
     let coding = &encoded.coding;
+    let coders = CoderPool::new(1, coding_threads());
     prop_assert_eq!(&reference_check(coding, enc_id, stripe, held), expected);
     prop_assert_eq!(
-        &decode_and_check_stripe(coding, enc_id, stripe, held),
+        &decode_and_check_stripe(coding, enc_id, stripe, held, &coders),
         expected
     );
     for columns in [1, 2, 3, 4, 8] {
         prop_assert_eq!(
-            &decode_and_check_stripe_in_columns(coding, enc_id, stripe, held, columns),
+            &decode_and_check_stripe_in_columns(coding, enc_id, stripe, held, columns, &coders),
             expected,
             "columns: {}",
             columns
@@ -207,6 +209,72 @@ fn column_ranges_cover_the_part_on_block_boundaries() {
             assert!(ranges.iter().all(|range| !range.is_empty()));
         }
     }
+}
+
+/// A pool keeps no more idle coders than its stripe checks hold at once. A
+/// column that codes while every kept coder is busy gets a new one, which
+/// the pool drops after use.
+#[test]
+fn a_pool_keeps_at_most_its_holders() {
+    let pool = CoderPool::new(1, 1);
+    assert_eq!(coder_holders(1, 1), 1);
+    pool.with_coders(|_| pool.with_coders(|_| ()));
+    assert_eq!(pool.lock().len(), 1);
+}
+
+/// A pooled coder holds the work-buffer bytes the `Propagation` reserve
+/// counts for it. A check that needs larger buffers rebuilds the coder at
+/// their exact size, where a reset would grow them by up to twice.
+#[test]
+fn a_pooled_coder_holds_the_bytes_the_reserve_counts() {
+    // Parts of 16,256 and then 16,320 bytes, which code whole on this thread.
+    let profile = Profile {
+        max_block_bytes: 64 * 16_320,
+        ..Profile::W2
+    };
+    let stripes: Vec<_> = [64 * 16_256, 64 * 16_320]
+        .into_iter()
+        .map(|len| {
+            let encoded = encode_body(&profile, &body(len), 2).expect("the body fits");
+            let held = held_without(&encoded, 0, &[0, 1]);
+            (encoded, held)
+        })
+        .collect();
+    let check = |coders: &CoderPool, (encoded, held): &(EncodedBody, Vec<_>)| {
+        decode_and_check_stripe(&encoded.coding, &encoded.encoding_id, 0, held, coders)
+            .expect("the stripe checks");
+    };
+    // The first check builds the codec's static tables, which no coder holds.
+    check(&CoderPool::new(1, 1), &stripes[1]);
+
+    let coders = CoderPool::new(1, 1);
+    let ((), allocations) =
+        zakura_test::allocations::measure(|| stripes.iter().for_each(|s| check(&coders, s)));
+    let counted = coder_work_bytes(&profile, 1);
+    // 128 decoder and 64 encoder shards of 16,320 bytes.
+    assert_eq!(counted, 192 * 16_320);
+    // The rest is the pool's list and each coder's boxed engine.
+    let held = allocations.retained_bytes as u64;
+    assert!(
+        (counted..counted + 4_096).contains(&held),
+        "held {held} B, counted {counted} B"
+    );
+}
+
+/// One stripe check codes one column per rayon thread, up to four, so the
+/// holders stop growing at four threads.
+#[test]
+fn holders_grow_with_columns_up_to_four_threads() {
+    let holders: Vec<usize> = [1, 2, 3, 4, 8, 32]
+        .into_iter()
+        .map(|threads| coder_holders(2, threads))
+        .collect();
+    if cfg!(zakura_sim) {
+        assert_eq!(holders, [2; 6]);
+    } else {
+        assert_eq!(holders, [2, 4, 6, 8, 8, 8]);
+    }
+    assert_eq!(coder_holders(0, 8), coder_holders(1, 8));
 }
 
 /// At the fleet geometries, every split returns the encoder's own parts for

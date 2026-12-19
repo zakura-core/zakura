@@ -271,14 +271,15 @@ impl<E: VerifyError, V: Verifier<E>> MempoolIO<E, V> {
                 relayed,
                 reply,
             } => {
-                let (answer, step) = match relayed {
-                    Some(fetch) => self.machine.reserve_relayed(tx_id, fetch, now),
-                    None => self.machine.reserve(tx_id, now),
+                let (answer, step) = if relayed {
+                    self.machine.reserve_relayed(tx_id, now)
+                } else {
+                    self.machine.reserve(tx_id, now)
                 };
                 let answer = answer.map(|id| {
                     let cancel = CancellationToken::new();
                     self.fetches.insert(id, cancel.clone());
-                    if relayed.is_none() {
+                    if !relayed {
                         return self.inbox.grant(id, tx_id, cancel);
                     }
                     let (reservation, hold) = self.inbox.grant_relayed(id, tx_id, cancel);

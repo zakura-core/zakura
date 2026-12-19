@@ -99,8 +99,9 @@
 //!   answered `NotFound`, reached the deadline without an answer, ended a
 //!   session with the claim out, or supplied a body the pool rejected
 //!   without settling the id. What this node caused is no try: a `NoRoom`
-//!   answer, a stopped core, a local fault, a cancelled fetch, a reserve
-//!   call given up, or an admission a pool restart erased. The table keeps
+//!   answer, a body this node had no memory for, a stopped core, a local
+//!   fault, a cancelled fetch, a reserve call given up, or an admission a
+//!   pool restart erased. The table keeps
 //!   the tries on the entry, by peer, for its life, so announcing the id
 //!   again or reconnecting gives no second try, and every session of the
 //!   peer drops its reference when it reads the ring. Past [`TRIED_PER_ENTRY`] peers at an entry
@@ -517,9 +518,6 @@ pub(crate) enum Unreserved {
     },
     /// The node's limit is reached.
     NoRoom,
-    /// The node holds as much of the peer's transaction credit as it lets
-    /// one peer hold. The IO answers this without asking the core.
-    PeerFull,
     /// The core has stopped.
     Stopped,
 }
@@ -641,8 +639,6 @@ pub(crate) enum RelayEffect {
         call: CallId,
         /// The id.
         id: UnminedTxId,
-        /// The serialized body size announced by this peer (`02 §7` item 7).
-        announced_size: u32,
     },
     /// Submit `body` under `reservation`, and answer its verdict through
     /// [`PeerMachine::verdict`] with `waiter`.
@@ -1355,18 +1351,20 @@ impl RelayMachine {
         });
     }
 
-    /// A `Tx` for `id` with a body of `size` bytes arrived, not yet decoded.
-    /// See [`PeerMachine::tx_arrived`].
+    /// A `Tx` for `id` with a body of `size` bytes arrived, not yet decoded,
+    /// and the IO could lease its bytes if `funded`. See
+    /// [`PeerMachine::tx_arrived`].
     pub(crate) fn tx_arrived(
         &mut self,
         session: SessionId,
         id: UnminedTxId,
         size: u32,
+        funded: bool,
         now: Time,
     ) -> bool {
         let mut read = false;
         self.on(session, now, |machine, shared, pool, now| {
-            read = machine.tx_arrived(shared, pool, id, size, now);
+            read = machine.tx_arrived(shared, pool, id, size, funded, now);
         });
         read
     }

@@ -30,7 +30,7 @@ use super::{
         BlockConfig, BlockEvent, BlockInput, BlockOutput, BlockPhase, BlockStep, BlockTable,
         HeaderAdmissionResult, MetaEnvelope, PullPeerState, StripeJob, VerifierVerdict, WorkId,
     },
-    codec::decode_and_check_stripe,
+    codec::{decode_and_check_stripe, CoderPool, COLUMNS},
     commitment::CoinbaseBinding,
     config::{HavePacing, ZakuraBpv1Config},
     memory::PropagationReserve,
@@ -54,6 +54,7 @@ use super::{
         PushPrefix, WantBitmap, WantEndReason, BPV1_CONTROL_KIND, BPV1_DATA_KIND, ZAKURA_CAP_BPV1,
     },
 };
+
 use crate::zakura::{
     memory::{Consumer, ConsumerSpec, MemoryPool, PoolConfig},
     transport::{framed_channel, Peer, Service},
@@ -64,6 +65,9 @@ use super::fuzz::chain::v6_tx;
 pub(super) use super::fuzz::chain::{
     block_of, build_v6_coinbase, build_v6_tx, committed_coinbase, regtest_nu7, regtest_nu7_at,
 };
+
+/// The coders the harness's stripe jobs share.
+static CODERS: CoderPool = CoderPool::new(1, COLUMNS);
 
 // ============================================================================
 // Identities, transactions, and ports
@@ -176,6 +180,56 @@ impl BlockVerifierPort for ScriptedVerifier {
     }
 }
 
+/// A block-verifier port that holds each block until the test opens its
+/// gate, then answers every block with one verdict. It records the hash of
+/// each block it receives.
+#[derive(Clone)]
+pub(super) struct GatedVerifier {
+    verdict: VerifierVerdict,
+    seen: Arc<Mutex<Vec<block::Hash>>>,
+    gate: watch::Sender<bool>,
+}
+
+impl GatedVerifier {
+    pub(super) fn new(verdict: VerifierVerdict) -> Self {
+        Self {
+            verdict,
+            seen: Arc::default(),
+            gate: watch::channel(false).0,
+        }
+    }
+
+    /// The hashes of the blocks submitted so far, in submission order.
+    pub(super) fn seen(&self) -> Vec<block::Hash> {
+        self.seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Lets every held block and every later one through.
+    pub(super) fn open(&self) {
+        self.gate.send_replace(true);
+    }
+}
+
+impl BlockVerifierPort for GatedVerifier {
+    fn submit(&self, block: OwnedBlock, _work_id: WorkId) -> PortFuture<'_, VerifierVerdict> {
+        self.seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(block.hash());
+        let mut gate = self.gate.subscribe();
+        let verdict = self.verdict;
+        Box::pin(async move {
+            // The verifier holds the block until its verdict.
+            let _held = block;
+            let _ = gate.wait_for(|open| *open).await;
+            verdict
+        })
+    }
+}
+
 /// A committed snapshot whose verified tip and best header are both at `height`.
 fn snapshot_at(height: u32) -> zakura_header_chain::EngineSnapshot {
     let tip = zakura_header_chain::Frontier {
@@ -254,7 +308,7 @@ impl Default for Bpv1Ports {
 /// A memory pool that holds only the `Propagation` reserve that `config`
 /// needs under `profile`, as the node plan sizes it.
 pub(super) fn propagation_pool(config: &ZakuraBpv1Config, profile: Profile) -> MemoryPool {
-    let reserve = PropagationReserve::new(config, profile).total();
+    let reserve = PropagationReserve::new(config, profile, super::codec::coding_threads()).total();
     MemoryPool::new(
         PoolConfig::new(reserve, 0)
             .with_consumer(Consumer::Propagation, ConsumerSpec::reserved(reserve)),
@@ -1167,7 +1221,7 @@ impl MachineMesh {
                     work_id,
                     block_id,
                     stripe,
-                    result: decode_and_check_stripe(&coding, &enc_id, stripe, &held)
+                    result: decode_and_check_stripe(&coding, &enc_id, stripe, &held, &CODERS)
                         .map_err(|_| ()),
                 }
             }

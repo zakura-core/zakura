@@ -188,7 +188,8 @@ fn startup(
             .expect("fixture decoded allowance fits"),
         ZakuraBlockSyncConfig::default(),
         zakura_network::zakura::BlockSyncMemory::for_tests(),
-    );
+    )
+    .with_checkpoints(Network::new_regtest(Default::default()).checkpoint_list());
     assert!(startup.state_queries_enabled, "the constructor's default");
     startup.shutdown = shutdown;
     startup

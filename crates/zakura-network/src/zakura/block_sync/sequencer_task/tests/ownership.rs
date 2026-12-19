@@ -1013,3 +1013,90 @@ async fn detached_submissions_keep_their_leases_until_completion() {
         );
     }
 }
+
+/// A decoded body whose lease BlockSync's own cap refuses waits for
+/// BlockSync's own releases without marking BlockSync waiting, so rule 3
+/// holds nobody back for it. A refusal on contention holds a wait token
+/// (`02 §5`). Either refusal arms the notifier the run loop awaits.
+#[tokio::test]
+async fn a_lease_refusal_marks_block_sync_waiting_only_on_contention() {
+    use crate::zakura::memory::{Consumer, ConsumerSpec, MemoryPool, PoolConfig};
+
+    for contended in [true, false] {
+        // `S` is 10,000 bytes. On contention Serving holds all but 500 of
+        // them. Otherwise another body holds 1,000 of BlockSync's 1,500.
+        let block_sync_cap = if contended { 10_000 } else { 1_500 };
+        let pool = MemoryPool::new(
+            PoolConfig::new(4_000_000 + 10_000, 0)
+                .with_consumer(Consumer::Consensus, ConsumerSpec::reserved(4_000_000))
+                .with_consumer(
+                    Consumer::BlockSync,
+                    ConsumerSpec::bulk(0, block_sync_cap, 1),
+                )
+                .with_consumer(Consumer::Serving, ConsumerSpec::bulk(0, 10_000, 1)),
+        );
+        let other = if contended {
+            pool.try_acquire(Consumer::Serving, None, 9_500)
+        } else {
+            pool.try_acquire(Consumer::BlockSync, None, 1_000)
+        }
+        .unwrap();
+        let (_body_tx, body_rx) = mpsc::channel(1);
+        let (_control_tx, control_rx) = mpsc::unbounded_channel();
+        let (actions, _actions_rx) = mpsc::channel(8);
+        let frontiers = genesis_frontiers();
+        let (view_tx, _view_rx) = watch::channel(initial_view(frontiers, &Default::default()));
+        let mut task = SequencerIO::new(
+            Sequencer::new(block::Height(0), 2),
+            Arc::new(WorkQueue::new(
+                block::Height(0),
+                ByteBudget::new(u64::MAX),
+                pool.clone(),
+            )),
+            Arc::new(PeerRegistry::new()),
+            actions,
+            ThroughputMeter::new(Instant::now()),
+            frontiers,
+            Some(super::super::test_work_scope()),
+            crate::zakura::header_sync::SeededRetryJitter::new([0; 32]),
+            Arc::new(crate::zakura::block_sync::BlockSyncClock),
+            body_rx,
+            control_rx,
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            view_tx,
+            Duration::from_secs(60),
+            ZakuraTrace::noop(),
+            crate::zakura::block_sync::test_decoded_pool(),
+        );
+        // A raw body's lease that the decoded copy grows by 1,000 bytes.
+        let mut lease = pool.try_acquire(Consumer::BlockSync, None, 400).unwrap();
+        let version = pool.capacity_version();
+        let shortfall = lease_decoded_body(&mut lease, 1_400, Admission::WithinLimit, &pool)
+            .expect_err("the pool can't fund the decoded copy");
+        let notified = pool.notifier(Consumer::BlockSync).notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        task.wait_on_pool(version, shortfall);
+
+        let (_, consumer, token) = task
+            .pool_capacity_blocked
+            .as_ref()
+            .expect("the refusal blocks submission");
+        assert_eq!(*consumer, Consumer::BlockSync);
+        assert_eq!(token.is_some(), contended);
+        assert_eq!(
+            pool.snapshot().consumers[Consumer::BlockSync.index()].waiting,
+            contended,
+            "only contention marks BlockSync waiting"
+        );
+        drop(other);
+        assert!(
+            futures::poll!(notified.as_mut()).is_ready(),
+            "the release wakes the task (contended: {contended})"
+        );
+        drop(task);
+        drop(lease);
+    }
+}

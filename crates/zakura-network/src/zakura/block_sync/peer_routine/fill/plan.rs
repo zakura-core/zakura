@@ -80,7 +80,9 @@ pub(super) fn plan_floor(
         AdmissionOutcome::LookaheadAtCap => Err(FillStop::LookaheadCap),
         // Unreachable for floor-priority starts (their cap is floored at one
         // byte); attribute honestly if it ever fires.
-        AdmissionOutcome::InflightBudgetEmpty => Err(FillStop::InflightBudget),
+        AdmissionOutcome::InflightBudgetEmpty(shortfall) => {
+            Err(FillStop::InflightBudget(shortfall))
+        }
     }
 }
 
@@ -118,7 +120,9 @@ pub(super) fn plan_above_floor(
         }
         AdmissionOutcome::Admit(_) => Err(FillStop::NoWork),
         AdmissionOutcome::LookaheadAtCap => Err(FillStop::LookaheadCap),
-        AdmissionOutcome::InflightBudgetEmpty => Err(FillStop::InflightBudget),
+        AdmissionOutcome::InflightBudgetEmpty(shortfall) => {
+            Err(FillStop::InflightBudget(shortfall))
+        }
     }
 }
 

@@ -13,11 +13,14 @@ those requests. A peer that sends more than its live reservations owe, or a body
 with its own header, breaks the protocol, and the node disconnects it.
 
 While the node's `[memory] budget` covers the work's demand, the node adds no cap below the
-benefit signals: the link's congestion window and the commit rate. When the budget is smaller than
-demand, the shared memory pool holds bulk requests, look-ahead, serving output and send windows
-within it. That can cost a peer throughput, and it never faults or penalizes a peer. The reserved
-`Consensus` consumer funds commit-window blocks (`height ≤ verified_tip + 401`), so commit progress
-never waits behind bulk work.
+benefit signals: the link's congestion window and the commit rate. A set `max_inflight_block_bytes`
+is the one exception: it replaces the derived `BlockSync` cap, raised to the consumer's floor. When
+the budget is smaller than demand, the shared memory pool holds bulk requests, look-ahead, serving
+output and send windows within it. That can cost a peer throughput, and it never faults or
+penalizes a peer. The reserved `Consensus` consumer funds commit-window blocks, so commit progress
+never waits behind bulk work. The commit window ends at the next listed checkpoint above the
+verified tip. Past the last listed checkpoint, it ends 53 heights above the verified tip
+(`CommitWindow`).
 
 ## Node budget
 

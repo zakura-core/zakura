@@ -133,9 +133,13 @@ still delivering the earlier response.
 **Unbounded memory under attacker-controlled bodies or stalls.**
 
 - Outstanding request reservations MUST stay within the node-wide memory pool's leases: the
-  `BlockSync` consumer above the commit window and the reserved `Consensus` consumer inside it
-  (`height ≤ verified_tip + 401`). An explicit `max_inflight_block_bytes` MUST also bound them.
-  Each reservation MUST raise the peer's QUIC receive window (API-9) before the request goes out.
+  `BlockSync` consumer above the commit window and the reserved `Consensus` consumer inside it.
+  The commit window ends at the next listed checkpoint above the verified tip. Past the last
+  listed checkpoint, it ends 53 heights above the verified tip (`CommitWindow`). A set
+  `max_inflight_block_bytes` replaces the derived `BlockSync` cap, raised to the consumer's floor,
+  with a startup warning when the floor raised it. That cap MUST hold while the node runs. The
+  `Consensus` reserve funds the commit window separately, so the setting doesn't bound
+  commit-window requests. Each reservation MUST raise the peer's QUIC receive window (API-9) before the request goes out.
   A request that ends short MUST lower the window by its unspent bytes and keep them leased until
   the peer can no longer spend them. When the node's `[memory] budget` is smaller than demand, the
   pool MAY defer requests above the commit window. That costs throughput and never penalizes a
@@ -229,6 +233,6 @@ window.
 | `no_progress_peer_cooldown` | 180 s | park after a no-progress disconnect |
 | `floor_rescue_timeout` | 2 s | floor leash before rescue |
 | `floor_bypass_slots` | 2 | floor borrow beyond the window |
-| `max_inflight_block_bytes` | `x × C` (2,944 MiB) | global in-flight byte ceiling |
+| `max_inflight_block_bytes` | unset: the memory plan's derived `BlockSync` cap | a set value replaces that cap, raised to the consumer's floor |
 | timeout dip / delay-cap down / delay EWMA α / reliability EWMA α | ×0.85 / ×0.9 / 0.25 / 0.1 | (constants) |
 | `block_peer_bbr` heartbeat | 10 s | per-peer controller-state trace cadence |

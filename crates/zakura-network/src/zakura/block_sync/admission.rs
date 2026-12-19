@@ -8,7 +8,7 @@ use super::{
     config::{BS_MAX_DECODED_SUBMISSION_WINDOW_BYTES, MIN_BS_CHECKPOINT_SUBMITTED_BLOCK_APPLIES},
     state::next_height,
 };
-use crate::zakura::memory::draft::ADMISSION_CHARGE_PER_MAX_BLOCK;
+use crate::zakura::memory::{draft::ADMISSION_CHARGE_PER_MAX_BLOCK, Consumer};
 
 /// Minimum rate used for deadline estimates. One maximum-size body adds about
 /// eight seconds; earlier unreceived bodies add their bounded transfer estimates.
@@ -86,7 +86,17 @@ pub(super) enum AdmissionOutcome {
     /// The consumer the take leases from has no bytes to lease now. Never
     /// returned for floor-priority starts: their byte cap is floored at one so
     /// the floor block always reaches the pool and waits there.
-    InflightBudgetEmpty,
+    InflightBudgetEmpty(PoolShortfall),
+}
+
+/// Bytes a block-sync lease needs from a consumer that can't lease them now.
+/// The routine that needs them waits until the consumer can (`02 §5`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(super) struct PoolShortfall {
+    /// The consumer the lease draws from.
+    pub(super) consumer: Consumer,
+    /// The bytes the lease needs.
+    pub(super) bytes: u64,
 }
 
 /// Complete geometry and sizing for one contiguous take. Produced only by
@@ -329,16 +339,17 @@ pub(super) fn admit(
     let priority = request_priority(snapshot.download_floor, start_height);
     let window_high = snapshot.commit_window_top;
 
-    let (take_high, max_request_bytes) = if start_height <= window_high {
-        let consensus_available = match priority {
-            RequestPriority::Floor => snapshot.consensus_available,
-            RequestPriority::AboveFloor => snapshot
-                .consensus_available
-                .saturating_sub(FLOOR_CONSENSUS_HEADROOM_BYTES),
+    // `kept` is the consumer's bytes the take must leave free.
+    let (take_high, consumer, kept, available) = if start_height <= window_high {
+        let kept = match priority {
+            RequestPriority::Floor => 0,
+            RequestPriority::AboveFloor => FLOOR_CONSENSUS_HEADROOM_BYTES,
         };
         (
             servable_high.min(window_high),
-            consensus_available.min(response_byte_cap),
+            Consumer::Consensus,
+            kept,
+            snapshot.consensus_available,
         )
     } else {
         if held_blocks(&snapshot) >= LOOKAHEAD_BLOCK_HARD_CAP {
@@ -346,9 +357,12 @@ pub(super) fn admit(
         }
         (
             servable_high,
-            snapshot.budget_available.min(response_byte_cap),
+            Consumer::BlockSync,
+            0,
+            snapshot.budget_available,
         )
     };
+    let max_request_bytes = available.saturating_sub(kept).min(response_byte_cap);
 
     let max_request_bytes = if priority == RequestPriority::Floor {
         max_request_bytes.max(1)
@@ -356,7 +370,11 @@ pub(super) fn admit(
         max_request_bytes
     };
     if max_request_bytes == 0 {
-        return AdmissionOutcome::InflightBudgetEmpty;
+        // One byte past what the take must leave free funds a take.
+        return AdmissionOutcome::InflightBudgetEmpty(PoolShortfall {
+            consumer,
+            bytes: kept.saturating_add(1),
+        });
     }
     AdmissionOutcome::Admit(AdmissionGrant {
         priority,
@@ -514,7 +532,10 @@ mod tests {
         let above = next_height(top).expect("the window top has a successor");
         assert_eq!(
             admit(snapshot, above, above, response_cap),
-            AdmissionOutcome::InflightBudgetEmpty
+            AdmissionOutcome::InflightBudgetEmpty(PoolShortfall {
+                consumer: Consumer::BlockSync,
+                bytes: 1,
+            })
         );
     }
 

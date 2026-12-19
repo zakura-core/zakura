@@ -19,7 +19,7 @@ use zakura_rt::{
 };
 
 use super::super::{
-    admission::AdmissionSnapshot,
+    admission::{AdmissionSnapshot, PoolShortfall},
     events::RoutineToReactor,
     peer_registry::PeerRegistry,
     regulated::{live_requester::LiveRequester, session::ServingSession},
@@ -32,7 +32,7 @@ use super::super::{
 };
 use super::{state::unreceived_heights, SinkReject};
 use crate::zakura::{
-    memory::{ConnectionCredit, Consumer, MemoryPool, PoolLease, PoolWaitToken},
+    memory::{ConnectionCredit, Consumer, MemoryPool, PoolLease, PoolWaitToken, Refusal},
     transport::ByteReservation,
     FramedRecv, ZakuraConnId,
 };
@@ -88,9 +88,10 @@ pub(super) struct PeerIO {
     pub(super) memory_pool: MemoryPool,
     /// Per-connection QUIC receive-credit controller (`02 §3`, `02 §6`).
     pub(super) conn_credit: Option<ConnectionCredit>,
-    /// Marks the consumer whose refusal stopped the last fill pass waiting.
-    /// The routine polls that consumer's notifier.
-    pub(super) pool_wait: Option<(Consumer, PoolWaitToken)>,
+    /// The consumer whose shortfall stopped the last fill pass. The routine
+    /// polls that consumer's notifier. The token marks the consumer waiting
+    /// while contention causes the shortfall.
+    pub(super) pool_wait: Option<(Consumer, Option<PoolWaitToken>)>,
     /// Receives the routine's events and snapshots, in test and simulator
     /// builds.
     #[cfg(any(test, zakura_sim))]
@@ -221,15 +222,24 @@ impl PeerIO {
         snapshot
     }
 
-    /// Mark `consumer` waiting after its refusal stopped a fill (`02 §5`).
-    pub(super) fn hold_pool_wait(&mut self, consumer: Consumer) {
-        if self
-            .pool_wait
-            .as_ref()
-            .is_none_or(|(waiting, _)| *waiting != consumer)
-        {
-            self.pool_wait = Some((consumer, self.memory_pool.wait_token(consumer)));
-        }
+    /// Wait on the pool after `shortfall` stopped a fill (`02 §5`). Returns
+    /// whether the consumer can lease the bytes now, so the pass can try
+    /// again.
+    ///
+    /// Otherwise the shortfall armed the consumer's notifier, which the
+    /// routine polls. The routine holds a wait token, which marks the
+    /// consumer waiting for rule 3, only while contention causes the
+    /// shortfall. The consumer's own cap or share marks nothing.
+    pub(super) fn wait_on_pool(&mut self, shortfall: PoolShortfall) -> bool {
+        let PoolShortfall { consumer, bytes } = shortfall;
+        let polled = self.memory_pool.poll_available(consumer, bytes);
+        let contended = matches!(polled, Err(Refusal::Contended(_)));
+        let token = match self.pool_wait.take() {
+            Some((waiting, token @ Some(_))) if contended && waiting == consumer => token,
+            _ => contended.then(|| self.memory_pool.wait_token(consumer)),
+        };
+        self.pool_wait = Some((consumer, token));
+        polled.is_ok()
     }
 
     /// End the wait: a request leased, or a pass stopped for another reason.
@@ -237,7 +247,7 @@ impl PeerIO {
         self.pool_wait = None;
     }
 
-    /// The consumer this routine waits on, if a refusal stopped its fill.
+    /// The consumer this routine waits on, if a shortfall stopped its fill.
     pub(super) fn pool_wait_consumer(&self) -> Option<Consumer> {
         self.pool_wait.as_ref().map(|(consumer, _)| *consumer)
     }

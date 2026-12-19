@@ -19,6 +19,9 @@ use tracing::warn;
 use zakura_chain::parameters::{Network, NetworkKind};
 
 #[cfg(target_os = "linux")]
+use crate::components::memory_probe::{HostMemory, ProcessCgroup};
+
+#[cfg(target_os = "linux")]
 use super::{
     datadir::resolve_zcashd_conf_path,
     effective_zcashd_datadir, effective_zcashd_source, ensure_zcashd_datadir,
@@ -486,7 +489,28 @@ fn check_cpu(summary: &mut PreflightSummary) -> Result<(), Report> {
 
 #[cfg(target_os = "linux")]
 fn check_memory(summary: &mut PreflightSummary) -> Result<(), Report> {
-    let effective_memory = crate::components::memory_probe::detect_host_memory_bytes()?;
+    evaluate_memory(
+        summary,
+        &crate::components::memory_probe::detect_host_memory()?,
+    );
+    Ok(())
+}
+
+/// Checks the host's hard memory limit against the minimum and the
+/// recommendation. `memory.high` only throttles, so it doesn't count.
+#[cfg(target_os = "linux")]
+fn evaluate_memory(summary: &mut PreflightSummary, host: &HostMemory) {
+    let effective_memory = host.hard_bytes;
+    if matches!(
+        host.cgroup,
+        ProcessCgroup::Unmapped | ProcessCgroup::Unmounted
+    ) {
+        summary.warnings.push(format!(
+            "no cgroup mount shows this process's memory cgroup, so the memory check \
+             uses {} and may miss a cgroup limit",
+            human_gib(effective_memory)
+        ));
+    }
 
     if effective_memory < MIN_RAM_BYTES {
         summary.errors.push(format!(
@@ -501,8 +525,6 @@ fn check_memory(summary: &mut PreflightSummary) -> Result<(), Report> {
             human_gib(RECOMMENDED_RAM_BYTES)
         ));
     }
-
-    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -836,6 +858,54 @@ mod tests {
             "expected testnet recommendation warning: {:?}",
             summary.warnings
         );
+    }
+
+    /// The preflight checks the hard limit: a host with `MemoryMax=24G` and
+    /// `MemoryHigh=12G` passes the 16 GiB minimum, as it did before the
+    /// probe read `memory.high`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn memory_check_uses_the_hard_limit_not_memory_high() {
+        let host = HostMemory {
+            hard_bytes: 24 * GIB,
+            high_bytes: Some(12 * GIB),
+            cgroup: ProcessCgroup::Mapped,
+        };
+        let mut summary = PreflightSummary::default();
+        evaluate_memory(&mut summary, &host);
+        assert_eq!(summary.errors, Vec::<String>::new());
+        assert_eq!(summary.warnings.len(), 1, "{:?}", summary.warnings);
+        assert!(summary.warnings[0].contains("recommended is 32.0 GiB"));
+
+        let mut summary = PreflightSummary::default();
+        evaluate_memory(
+            &mut summary,
+            &HostMemory {
+                hard_bytes: 12 * GIB,
+                ..host
+            },
+        );
+        assert_eq!(summary.errors.len(), 1, "{:?}", summary.errors);
+    }
+
+    /// A memory cgroup the probe can't find adds one warning.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn memory_check_warns_when_the_cgroup_is_hidden() {
+        for cgroup in [ProcessCgroup::Unmapped, ProcessCgroup::Unmounted] {
+            let mut summary = PreflightSummary::default();
+            evaluate_memory(
+                &mut summary,
+                &HostMemory {
+                    hard_bytes: 64 * GIB,
+                    high_bytes: None,
+                    cgroup,
+                },
+            );
+            assert_eq!(summary.errors, Vec::<String>::new());
+            assert_eq!(summary.warnings.len(), 1, "{cgroup:?}");
+            assert!(summary.warnings[0].contains("may miss a cgroup limit"));
+        }
     }
 
     #[cfg(target_os = "linux")]

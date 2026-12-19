@@ -66,7 +66,9 @@ pub use blocks::{
     VerifierVerdict, WorkId, VERIFY_DEADLINE,
 };
 pub use close::{Bpv1CloseCause, Bpv1CloseRow};
-pub use codec::{decode_and_check_stripe, encode_body, CodecError, EncodedBody};
+pub use codec::{
+    coding_threads, decode_and_check_stripe, encode_body, CodecError, CoderPool, EncodedBody,
+};
 pub use commitment::{
     coinbase_paths, commit_hash, commitment_payload, commitment_script, expected_tx_path_depth,
     extract_single_commitment, verify_commitment, CoinbaseBinding, CommitmentError,

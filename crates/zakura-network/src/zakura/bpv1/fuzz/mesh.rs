@@ -75,20 +75,20 @@ use crate::zakura::{
     bpv1::{
         assemble::assemble_block,
         blocks::{
-            BlockConfig, BlockInput, BlockOutput, BlockPhase, BlockTable, HeaderAdmissionResult,
-            MetaEnvelope, PartProofKey, PullPeerState, VerifierVerdict, WorkId,
+            BlockInput, BlockOutput, BlockPhase, BlockTable, HeaderAdmissionResult, MetaEnvelope,
+            PartProofKey, PullPeerState, VerifierVerdict, WorkId,
         },
-        codec::{decode_and_check_stripe, encode_body, EncodedBody},
+        codec::{decode_and_check_stripe, encode_body, CoderPool, EncodedBody, COLUMNS},
         commitment::coinbase_paths,
+        config::{HavePacing, ZakuraBpv1Config},
         paths::PathEstimate,
         peer::{
-            PartToken, PeerConfig, PeerInput, PeerOutput, PeerState, Seed, Seeds, ServeDone,
-            ServePartQueued,
+            PartToken, PeerInput, PeerOutput, PeerState, Seed, Seeds, ServeDone, ServePartQueued,
         },
         profile::{Coding, Profile},
         proposer::{
-            compute_body_identity, PreparedCommitment, ProposerConfig, ProposerInput,
-            ProposerOutput, ProposerState, TemplateId, TemplatePaths,
+            compute_body_identity, PreparedCommitment, ProposerInput, ProposerOutput,
+            ProposerState, TemplateId, TemplatePaths,
         },
         route::{
             admitted_input, charge_part, held_parts, pull_state, refused_grant, route_block_output,
@@ -96,7 +96,7 @@ use crate::zakura::{
         },
         service::{
             control_input, data_input, holder_push_offset, parse_and_verify_part_frame,
-            verify_envelope_commitment,
+            pipeline_next_want, verify_envelope_commitment,
         },
         unknown_parent::UnknownParentVerdict,
         wire::{
@@ -107,6 +107,9 @@ use crate::zakura::{
     wire_codec::encode_frame,
     Frame,
 };
+
+/// The coders the mesh's stripe jobs share.
+static CODERS: CoderPool = CoderPool::new(1, COLUMNS);
 
 /// The block a `HeaderMeta` names.
 fn header_meta_block(message: &Bpv1Message) -> block::Hash {
@@ -241,6 +244,7 @@ struct Link {
 }
 
 struct Mesh {
+    config: ZakuraBpv1Config,
     profile: Profile,
     network: Network,
     chain_id: [u8; 32],
@@ -290,9 +294,13 @@ impl Mesh {
         let network = regtest_nu7();
         let chain_id = network.genesis_hash().0;
         let stress = head & 0x80 != 0;
+        let defaults = ZakuraBpv1Config {
+            proposer_direct_copies: stress,
+            ..Default::default()
+        };
         let nodes = (0..NODES)
             .map(|i| {
-                let mut config = BlockConfig::for_profile(profile);
+                let mut config = defaults.block_config(profile, HavePacing::default());
                 if stress && i == 2 {
                     config.part_buffer_bytes = u64::from(profile.s_max);
                 }
@@ -309,10 +317,7 @@ impl Mesh {
                 tip: 0,
             })
             .collect::<Vec<_>>();
-        let proposer = ProposerState::new(ProposerConfig {
-            direct_copies: stress,
-            ..ProposerConfig::new(chain_id, nodes[PROPOSER].id)
-        });
+        let proposer = ProposerState::new(defaults.proposer_config(chain_id, nodes[PROPOSER].id));
         let planned = (0..BLOCKS)
             .map(|i| {
                 // `i` is below `BLOCKS`, so the casts keep it.
@@ -338,6 +343,7 @@ impl Mesh {
             })
             .collect();
         let mut mesh = Self {
+            config: defaults,
             profile,
             network,
             chain_id,
@@ -615,7 +621,8 @@ impl Mesh {
                 let result = if local_failure {
                     Err(())
                 } else {
-                    decode_and_check_stripe(&coding, &enc_id, stripe, &held).map_err(|_| ())
+                    decode_and_check_stripe(&coding, &enc_id, stripe, &held, &CODERS)
+                        .map_err(|_| ())
                 };
                 self.step_table(
                     node,
@@ -1072,7 +1079,7 @@ impl Mesh {
                 continue;
             }
             let state = PeerState::new(
-                PeerConfig::for_profile(self.profile),
+                self.config.peer_config(self.profile),
                 self.nodes[remote].id,
                 session_gen,
             );
@@ -1437,13 +1444,26 @@ impl Mesh {
                 // usize -> u64 widens on every supported target.
                 let bytes = payload.len() as u64;
                 match charge_part(&mut self.nodes[node].table, self.now, from, token, bytes) {
-                    Ok(key) => self.nodes[node].jobs.push(Job::Proof {
-                        peer,
-                        session_gen,
-                        token,
-                        payload,
-                        key,
-                    }),
+                    Ok(key) => {
+                        let plan = pipeline_next_want(
+                            &self.config,
+                            &self.nodes[node].sessions[&peer].state,
+                            token,
+                            &key.coding,
+                            || self.nodes[node].table.paths().pull_bdp(&from),
+                            || self.peer_states(node),
+                        );
+                        self.nodes[node].jobs.push(Job::Proof {
+                            peer,
+                            session_gen,
+                            token,
+                            payload,
+                            key,
+                        });
+                        if let Some(input) = plan {
+                            self.step_table(node, input);
+                        }
+                    }
                     Err(refused) => self.step_peer(node, peer, refused),
                 }
             }

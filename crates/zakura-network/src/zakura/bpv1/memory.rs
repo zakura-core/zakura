@@ -2,8 +2,9 @@
 //!
 //! - The `Propagation` reserve covers what BPv1 holds for its concurrent
 //!   blocks: the block table's parts and metadata, the proposer's encodings,
-//!   and assembled blocks until their verdict. Proof-of-work bounds each of
-//!   them, so the reserve is held in full and never waits on bulk.
+//!   assembled blocks until their verdict, and the Reed–Solomon coders'
+//!   scratch. Proof-of-work bounds each of them, so the reserve is held in
+//!   full and never waits on bulk.
 //! - Each admitted session holds its base from `Consumer::Sessions`: its
 //!   unsolicited receive credit, its output gates for `Want` serving and
 //!   pushes, its held frames and its early records.
@@ -19,9 +20,10 @@ use zakura_node_services::block_memory::MAX_DECODED_BLOCK_BYTES;
 
 use super::{
     blocks::BlockTable,
+    codec::{coder_holders, coder_work_bytes, encode_work_bytes},
     config::{ZakuraBpv1Config, BPV1_SESSION_HELD_OUTPUT_BYTES},
     peer::EARLY_CONTROL_BYTES,
-    profile::{Profile, PART_PROOF_BYTES},
+    profile::{Profile, PART_PROOF_BYTES, W2_MAX_COMMITMENT_PATH_DEPTH},
     proposer::{ProposerState, MAX_PREPARED_ENCODINGS},
     wire::{BPV1_CONTROL_BUDGET, BPV1_DATA_BUDGET},
 };
@@ -39,15 +41,22 @@ const PART_PREFIX_BYTES: u64 = 32 + 4 + 1;
 /// verdict, plus its worst-case decoded block.
 pub const ASSEMBLED_BLOCK_BYTES: u64 = MAX_BLOCK_BYTES + MAX_DECODED_BLOCK_BYTES;
 
+/// The most bytes the Merkle paths of one prepared encoding hold: a txid
+/// path and an auth-data path of the deepest W2 depth, 32 bytes a sibling.
+// Widening usize to u64 is lossless on supported targets.
+const MAX_ENCODING_PATH_BYTES: u64 = (2 * W2_MAX_COMMITMENT_PATH_DEPTH * 32) as u64;
+
 /// The `Propagation` reserve's terms with BPv1 on.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct PropagationReserve {
-    /// What the block table retains: the part buffer budget, the metadata
-    /// budget, and a largest `HeaderMeta` and local encoding per concurrent
-    /// block ([`BlockTable::retained_bound`]).
+    /// What the block table retains: the part buffer budget, the pending and
+    /// admitting metadata budgets, and a largest `HeaderMeta` and encoding
+    /// per concurrent block ([`BlockTable::retained_bound`]).
     pub table: u64,
-    /// The proposer's prepared encodings plus as many encodes in flight,
-    /// which [`ProposerState`] bounds.
+    /// The proposer's prepared encodings, as many encodes in flight, and one
+    /// restore of an evicted encoding, each with its Merkle paths.
+    /// [`ProposerState`] bounds the first two at [`MAX_PREPARED_ENCODINGS`]
+    /// each.
     pub proposer: u64,
     /// Assembled blocks until their verdict: one per concurrent block, plus
     /// one per block a next block displaces (`bpv1-83`). A displaced block
@@ -55,19 +64,37 @@ pub struct PropagationReserve {
     /// block above the next height is displaced at most once
     /// ([`BlockTable::max_owed_verdicts`]).
     pub assembled: u64,
+    /// Reed–Solomon work buffers: the stripe jobs' shared coders
+    /// ([`coder_holders`] of [`coder_work_bytes`] each), and an encoder for
+    /// each encode in flight and the restore ([`encode_work_bytes`]).
+    pub coder_scratch: u64,
 }
 
 impl PropagationReserve {
-    /// The reserve's terms for `config` under `profile`.
-    pub fn new(config: &ZakuraBpv1Config, profile: Profile) -> Self {
+    /// The reserve's terms for `config` under `profile`, on a node whose
+    /// stripe checks code on `coding_threads` threads
+    /// ([`coding_threads`](super::codec::coding_threads)).
+    pub fn new(config: &ZakuraBpv1Config, profile: Profile, coding_threads: usize) -> Self {
         let block_config = config.block_config(profile, Default::default());
-        let encodings = (2 * MAX_PREPARED_ENCODINGS) as u64;
+        let coding = profile.max_coding();
+        // Widening usize to u64 is lossless on supported targets.
+        let encodes = MAX_PREPARED_ENCODINGS as u64 + 1;
+        let encodings = encodes + MAX_PREPARED_ENCODINGS as u64;
+        // Widening usize to u64 is lossless on supported targets.
+        let holders = coder_holders(config.decode_concurrency, coding_threads) as u64;
         Self {
             table: BlockTable::retained_bound(&block_config),
-            proposer: encodings.saturating_mul(profile.max_coding().encoded_bytes()),
+            proposer: encodings.saturating_mul(
+                coding
+                    .encoded_bytes()
+                    .saturating_add(MAX_ENCODING_PATH_BYTES),
+            ),
             // Widening usize to u64 is lossless on supported targets.
             assembled: (BlockTable::max_owed_verdicts(&block_config) as u64)
                 .saturating_mul(ASSEMBLED_BLOCK_BYTES),
+            coder_scratch: holders
+                .saturating_mul(coder_work_bytes(&profile, coding_threads))
+                .saturating_add(encodes.saturating_mul(encode_work_bytes(&profile))),
         }
     }
 
@@ -76,6 +103,7 @@ impl PropagationReserve {
         self.table
             .saturating_add(self.proposer)
             .saturating_add(self.assembled)
+            .saturating_add(self.coder_scratch)
     }
 }
 
@@ -229,19 +257,52 @@ impl<M> Deref for Leased<M> {
     }
 }
 
-#[cfg(test)]
+// The simulator build codes one column a check, so its figures differ.
+#[cfg(all(test, not(zakura_sim)))]
 mod tests {
     use super::*;
-    use crate::zakura::bpv1::NODE_PROFILE;
+    use crate::zakura::bpv1::{config::DEFAULT_DECODE_CONCURRENCY, NODE_PROFILE};
 
-    /// The Mainnet reserve at the default config, which the specs quote. Each
-    /// of its eight owed verdicts holds a 2 MB raw block and its 24 MB
-    /// decoded worst case.
+    /// The Mainnet reserve's terms at the default BPv1 config on an 8-thread
+    /// and a 32-thread host, which the specs quote, so a change to any of
+    /// them shows here and in `docs/changelog/params.md`. The coders' term
+    /// follows the default decode workers. Each of the eight owed verdicts
+    /// holds a 2 MB raw block and its 24 MB decoded worst case.
     #[test]
-    fn the_mainnet_reserve_funds_each_assembled_block_at_its_parse_peak() {
-        let reserve = PropagationReserve::new(&ZakuraBpv1Config::default(), NODE_PROFILE);
+    fn the_mainnet_reserve_terms_match_their_derivations() {
+        let config = ZakuraBpv1Config::default();
+        assert_eq!(NODE_PROFILE.max_coding().encoded_bytes(), 2_735_488);
+        // 64 encoder shards of a 31,296-byte part.
+        assert_eq!(encode_work_bytes(&NODE_PROFILE), 2_002_944);
         assert_eq!(ASSEMBLED_BLOCK_BYTES, 26_000_000);
-        assert_eq!(reserve.assembled, 8 * ASSEMBLED_BLOCK_BYTES);
-        assert_eq!(reserve.total(), 290_793_984);
+
+        for threads in [8, 32] {
+            // Each stripe job codes four columns at once.
+            let holders = coder_holders(config.decode_concurrency, threads);
+            assert_eq!(holders, 4 * DEFAULT_DECODE_CONCURRENCY);
+            // 16,320-byte parts, the longest that code whole, make the widest
+            // columns: (128 decoder + 64 encoder shards) × 16,320 B.
+            assert_eq!(coder_work_bytes(&NODE_PROFILE, threads), 3_133_440);
+            // The stripe jobs' coders and 17 encoders: 59,117,568 B at 2
+            // decode workers, 84,185,088 B at 4.
+            // Widening usize to u64 is lossless on supported targets.
+            let coder_scratch = holders as u64 * 3_133_440 + 17 * 2_002_944;
+            let reserve = PropagationReserve::new(&config, NODE_PROFILE, threads);
+            assert_eq!(
+                reserve,
+                PropagationReserve {
+                    // 32 MiB of parts, 8 MiB of each metadata budget, and 4 ×
+                    // (2,006,272 B of `HeaderMeta` + 2,735,488 B of encoding).
+                    table: 69_298_688,
+                    // 33 × (2,735,488 B of encoding + 2,048 B of paths).
+                    proposer: 90_338_688,
+                    // 8 × 26,000,000 B.
+                    assembled: 8 * ASSEMBLED_BLOCK_BYTES,
+                    coder_scratch,
+                }
+            );
+            // 426,754,944 B at 2 decode workers, 451,822,464 B at 4.
+            assert_eq!(reserve.total(), 367_637_376 + coder_scratch);
+        }
     }
 }

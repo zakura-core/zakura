@@ -820,10 +820,12 @@ impl SequencerState {
         if matches!(result, BlockApplyResult::Rejected) {
             self.sequencer.forget_measured_decoded_bytes(height, hash);
         }
-        // Frontier updates can remove applying entries before their completions.
-        // Every committed exit below retires the exact submission, so a repeated
-        // completion cannot count its cached wire size again.
-        #[cfg(feature = "sync-metrics")]
+        // A `Committed` result newly extended the chain, so its wire size counts
+        // toward commit throughput, which sizes the look-ahead cap in every
+        // build. Frontier updates can remove applying entries before their
+        // completions, so the size comes from the exact live submission. Every
+        // committed exit below retires that submission, so a repeated
+        // completion cannot count its size again.
         if matches!(result, BlockApplyResult::Committed) {
             outputs.committed_bytes = self
                 .sequencer
@@ -937,11 +939,6 @@ impl SequencerState {
             .remove_applying(height)
             .expect("applying entry exists because it was just checked");
 
-        // A `Committed` result is a body that newly extended the chain; count it
-        // toward commit throughput (the apply rate the download path is racing).
-        if !cfg!(feature = "sync-metrics") && matches!(result, BlockApplyResult::Committed) {
-            outputs.committed_bytes = Some(applying.bytes);
-        }
         match result {
             BlockApplyResult::Committed | BlockApplyResult::Duplicate => {}
             BlockApplyResult::Rejected

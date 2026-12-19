@@ -64,7 +64,7 @@ enum Spend {
     Single(bonsai::SigningKey),
     TwoOfThree {
         policy: Threshold,
-        signers: [bonsai::SigningKey; 2],
+        signers: Box<[bonsai::SigningKey; 2]>,
     },
 }
 
@@ -85,7 +85,7 @@ impl Spend {
         let [first, second, _] = keys;
         Self::TwoOfThree {
             policy,
-            signers: [first, second],
+            signers: Box::new([first, second]),
         }
     }
 

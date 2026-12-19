@@ -526,6 +526,9 @@ impl StartCmd {
             .state
             .read_result_byte_limit
             .map(std::num::NonZeroU64::get);
+        // BPv1's stripe checks code on rayon's global pool, which the
+        // application built before the start command runs.
+        resolved.coding_threads = zakura_network::zakura::bpv1::coding_threads();
         info!(
             source,
             host_budget_bytes = resolved.derivation.host_budget_bytes,

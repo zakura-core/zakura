@@ -36,7 +36,7 @@ use super::{
         VerifierVerdict,
     },
     close::{Bpv1CloseCause, Bpv1CloseRow},
-    codec::{decode_and_check_stripe, encode_body},
+    codec::{coding_threads, decode_and_check_stripe, encode_body, CoderPool},
     commitment::{
         check_txid_path, coinbase_paths, commitment_payload, extract_single_commitment,
         template_paths, verify_commitment, CoinbasePaths, CommitmentFields, COMMITMENT_PAYLOAD_LEN,
@@ -370,6 +370,8 @@ struct SharedNode {
     seed_verify_sem: Arc<Semaphore>,
     /// Stripe job permits: decodes go before checks.
     stripe_jobs: Arc<StripeJobGate>,
+    /// The Reed–Solomon coders that stripe jobs share.
+    coders: Arc<CoderPool>,
     driver_tx: DriverTx,
     /// Inputs the driver takes before any queued on `driver_tx`: the
     /// [`DriverLane::Urgent`] inputs.
@@ -890,8 +892,10 @@ impl SharedNode {
                         "stripe_job_started");
                     let started = Instant::now();
                     metrics::gauge!("zakura.p2p.bpv1.work.leases", "kind" => label).increment(1.0);
+                    let coders = Arc::clone(&node.coders);
                     let res = task::spawn_blocking(move || {
-                        decode_and_check_stripe(&coding, &enc_id, stripe, &held).map_err(|_| ())
+                        decode_and_check_stripe(&coding, &enc_id, stripe, &held, &coders)
+                            .map_err(|_| ())
                     })
                     .await
                     .unwrap_or(Err(()));
@@ -1568,6 +1572,7 @@ impl Bpv1Service {
             verify_sem: Arc::new(Semaphore::new(config.verify_concurrency.max(1))),
             seed_verify_sem: Arc::new(Semaphore::new(config.verify_concurrency.max(1))),
             stripe_jobs: StripeJobGate::new(config.decode_concurrency),
+            coders: Arc::new(CoderPool::new(config.decode_concurrency, coding_threads())),
             config,
             profile,
             network,

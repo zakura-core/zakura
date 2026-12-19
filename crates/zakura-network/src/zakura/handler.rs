@@ -93,9 +93,13 @@ use crate::{peer_registry::PeerRegistry, BoxError, Config};
 // `ZakuraLocalLimits::quic_bind_config`).
 const _: () = assert!(super::MAX_IROH_DIRECT_ADDRESSES <= discovery::MAX_DIRECT_ADDRS_PER_RECORD);
 
-/// Default total Zakura connections when P2P v2 is enabled: 92, the count
-/// the previous 8 GiB budget admitted at the default windows. The default peer
-/// memory budget funds this many at every reactor's share (see `peer_memory`).
+/// The connection count that sizing uses before it knows the node's limits:
+/// `DiscoveryService::new`'s serving pools, and block sync's serving and
+/// in-flight budgets until `ZakuraBlockSyncConfig::for_node_connections`
+/// resolves them. It isn't the default connection cap: an unset
+/// `max_connections` is [`DEFAULT_SERVICE_MAX_PEERS`](super::DEFAULT_SERVICE_MAX_PEERS)
+/// (256), which `MemoryPlan::local_limits` lowers to the connections the
+/// memory plan funds.
 pub const DEFAULT_ZAKURA_MAX_CONNECTIONS: usize = 92;
 /// Default per-IP Zakura connection cap.
 pub const DEFAULT_ZAKURA_MAX_CONNS_PER_IP: usize = 16;

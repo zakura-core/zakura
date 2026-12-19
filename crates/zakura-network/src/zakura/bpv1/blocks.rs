@@ -1865,6 +1865,10 @@ struct ActiveBlock {
     part_charges: HashMap<(u32, NodeId, u64), u64>,
     /// Charged bytes of stored peer parts, held until retirement.
     stored_charge: u64,
+    /// Bytes of the parts this node's stripe jobs regenerated, held until
+    /// retirement. The table retains them, but the part buffer budget
+    /// bounds only peer parts (`bpv1-52`).
+    regenerated_bytes: u64,
     /// When `HeaderMeta` arrived, or when the proposer admitted the block.
     meta_arrived_at: Instant,
     /// When the first peer part was charged, before proof.
@@ -1911,6 +1915,7 @@ impl ActiveBlock {
             block_done_notified: false,
             part_charges: HashMap::new(),
             stored_charge: 0,
+            regenerated_bytes: 0,
             meta_arrived_at,
             first_part_at: None,
             first_part_stored: false,
@@ -2008,6 +2013,7 @@ impl ActiveBlock {
         }
         self.part_charges.clear();
         self.stored_charge = 0;
+        self.regenerated_bytes = 0;
         self.meta.header_bytes = Vec::new();
         self.meta.binding.coinbase = Vec::new();
         self.meta.binding.txid_siblings = Vec::new();
@@ -2163,6 +2169,10 @@ pub struct BlockTable {
     pending_bytes: usize,
     /// Admitted (and retired-in-window) blocks.
     blocks: HashMap<block::Hash, ActiveBlock>,
+    /// Verifier work of retired blocks whose verdict has not arrived. Each
+    /// still holds an assembled block's lease, so it keeps a slot from peer
+    /// blocks until its verdict (mem-5).
+    owed_verdicts: HashSet<WorkId>,
     /// Count of best-header moves (`ParentAdmitted`). A move during an
     /// entry's admission or checks wakes nothing for it, so the entry retries
     /// admission instead of parking.
@@ -2186,6 +2196,7 @@ impl BlockTable {
             pending: HashMap::new(),
             pending_bytes: 0,
             blocks: HashMap::new(),
+            owed_verdicts: HashSet::new(),
             best_moves: 0,
             published_window: None,
         }
@@ -2351,6 +2362,74 @@ impl BlockTable {
     /// Peer part bytes charged against the part buffer budget, in flight or stored.
     pub fn part_buffer_bytes(&self) -> u64 {
         self.blocks.values().map(ActiveBlock::charged_bytes).sum()
+    }
+
+    /// Bytes the table retains: part charges, pending and admitting metadata
+    /// with their alternates, each admitted block's `HeaderMeta`, the parts
+    /// of blocks this node proposed, which it stores without a charge, and
+    /// the parts its stripe jobs regenerated.
+    pub fn retained_bytes(&self) -> u64 {
+        let blocks = self
+            .blocks
+            .values()
+            .filter(|block| block.phase != BlockPhase::Retired)
+            .map(|block| {
+                // Widening usize to u64 is lossless on supported targets.
+                let meta = block.meta.estimated_bytes() as u64;
+                let local = if block.as_proposer {
+                    block.meta.coding.encoded_bytes()
+                } else {
+                    block.regenerated_bytes
+                };
+                block
+                    .charged_bytes()
+                    .saturating_add(meta)
+                    .saturating_add(local)
+            })
+            .fold(0, u64::saturating_add);
+        // Widening usize to u64 is lossless on supported targets.
+        blocks.saturating_add(self.pending_bytes.saturating_add(self.admitting_bytes()) as u64)
+    }
+
+    /// The most blocks that hold an assembled block while their verdict is
+    /// owed: up to `max_concurrent_blocks` live blocks, plus each block above
+    /// the next height that a next block displaces (`bpv1-83`).
+    ///
+    /// A peer block takes a slot only while live and owed blocks together
+    /// stay below `max_concurrent_blocks`, so at most that many blocks sit
+    /// above the next height to be displaced, each at most once. A local
+    /// solve assembles nothing.
+    pub fn max_owed_verdicts(config: &BlockConfig) -> usize {
+        config.max_concurrent_blocks.saturating_mul(2)
+    }
+
+    /// The most bytes [`Self::retained_bytes`] reaches under `config`: the part
+    /// buffer budget, the pending and admitting metadata budgets, and, for
+    /// every concurrent block, a largest `HeaderMeta` and a largest
+    /// encoding. That encoding holds this node's own block's parts, or the
+    /// parts a peer block's stripe jobs regenerated, which never exceed the
+    /// block's encoded bytes.
+    pub fn retained_bound(config: &BlockConfig) -> u64 {
+        // Widening usize to u64 is lossless on supported targets.
+        let per_block = (MetaEnvelope::MAX_ESTIMATED_BYTES as u64)
+            .saturating_add(config.profile.max_coding().encoded_bytes());
+        config
+            .part_buffer_bytes
+            .saturating_add(MAX_PENDING_META_BYTES as u64)
+            .saturating_add(MAX_ADMITTING_META_BYTES as u64)
+            .saturating_add((config.max_concurrent_blocks as u64).saturating_mul(per_block))
+    }
+
+    /// The `Propagation` lease that covers [`Self::retained_bytes`]: the
+    /// retained bytes rounded up to a whole largest block's parts, so the IO
+    /// shell resizes its lease a few times per block, not once per part, and
+    /// never past [`Self::retained_bound`].
+    pub fn lease_bytes(&self) -> u64 {
+        let step = self.config.profile.max_coding().encoded_bytes().max(1);
+        self.retained_bytes()
+            .div_ceil(step)
+            .saturating_mul(step)
+            .min(Self::retained_bound(&self.config))
     }
 
     /// Returns the number of retained parts across all non-retired blocks.
@@ -3467,35 +3546,41 @@ impl BlockTable {
     /// Retires the lowest `Done` block, else the lowest `Fallback` block so a
     /// stalled fallback never wedges admission. With `force`, retires the lowest
     /// non-retired block as a last resort. Returns whether a slot is free.
+    ///
+    /// A peer block may assemble, so its slots also count each owed verdict,
+    /// which holds an assembled block's lease (mem-5). A `force` admission is
+    /// a local solve, which assembles nothing, so it counts only live blocks.
     fn evict_for_slot(&mut self, force: bool, step: &mut BlockStep) -> bool {
-        let lowest = |phases: &[BlockPhase]| {
-            self.blocks
+        loop {
+            let lowest = |phases: &[BlockPhase]| {
+                self.blocks
+                    .values()
+                    .filter(|b| phases.contains(&b.phase))
+                    .min_by_key(|b| b.height)
+                    .map(|b| b.meta.block_id)
+            };
+            let active = self
+                .blocks
                 .values()
-                .filter(|b| phases.contains(&b.phase))
-                .min_by_key(|b| b.height)
-                .map(|b| b.meta.block_id)
-        };
-        let active = self
-            .blocks
-            .values()
-            .filter(|b| b.phase != BlockPhase::Retired)
-            .count();
-        if active < self.config.max_concurrent_blocks {
-            return true;
-        }
-        let victim = lowest(&[BlockPhase::Done])
-            .or_else(|| lowest(&[BlockPhase::Fallback]))
-            .or_else(|| {
-                force
-                    .then(|| lowest(&[BlockPhase::Collecting, BlockPhase::Verifying]))
-                    .flatten()
-            });
-        match victim {
-            Some(id) => {
-                self.retire_block(id, step);
-                true
+                .filter(|b| b.phase != BlockPhase::Retired)
+                .count();
+            let owed = if force { 0 } else { self.owed_verdicts.len() };
+            if active.saturating_add(owed) < self.config.max_concurrent_blocks {
+                return true;
             }
-            None => false,
+            let victim = lowest(&[BlockPhase::Done])
+                .or_else(|| lowest(&[BlockPhase::Fallback]))
+                .or_else(|| {
+                    force
+                        .then(|| lowest(&[BlockPhase::Collecting, BlockPhase::Verifying]))
+                        .flatten()
+                });
+            // Retiring a block whose verdict is owed frees no slot for a peer
+            // block, so the loop retires the next one.
+            match victim {
+                Some(id) => self.retire_block(id, step),
+                None => return false,
+            }
         }
     }
 
@@ -4466,10 +4551,14 @@ impl BlockTable {
                     // (bpv1-41). A regenerated pushed seed goes on (bpv1-71).
                     let mut newly_ready = Vec::new();
                     let mut newly_pushed = Vec::new();
+                    let mut regenerated = 0u64;
                     for part in all_parts {
                         let index = part.index();
+                        // Widening usize to u64 is lossless on supported targets.
+                        let bytes = (part.payload().len() + 32 * part.siblings().len()) as u64;
                         if let Some((s, slot)) = coding.split_index(index) {
                             if s == stripe && st.store(slot, coding.k, part) {
+                                regenerated = regenerated.saturating_add(bytes);
                                 if st.pushed.contains(&slot) {
                                     newly_pushed.push(index);
                                 } else {
@@ -4486,6 +4575,12 @@ impl BlockTable {
                                 push,
                             });
                         }
+                    }
+                    // This node's own block counts its whole encoding as
+                    // retained already.
+                    if !block.as_proposer {
+                        block.regenerated_bytes =
+                            block.regenerated_bytes.saturating_add(regenerated);
                     }
                 }
                 Err(()) => {
@@ -4607,6 +4702,10 @@ impl BlockTable {
         verdict: VerifierVerdict,
         step: &mut BlockStep,
     ) {
+        // The block retired before its verdict, which now frees its slot.
+        if self.owed_verdicts.remove(&work_id) {
+            return;
+        }
         let Some(block) = self.blocks.get_mut(&block_id) else {
             return;
         };
@@ -4673,7 +4772,11 @@ impl BlockTable {
         block.repair_round = 0;
         block.phase = BlockPhase::Fallback;
         // bpv1-63: fallback ends the submission, so a later verdict is stale.
-        block.verify_work_id = None;
+        // The verifier still holds the assembled block's lease until that
+        // verdict, so the verdict is owed and keeps a slot (mem-5).
+        if let Some(work_id) = block.verify_work_id.take() {
+            self.owed_verdicts.insert(work_id);
+        }
         // A block in fallback pulls nothing and owes nothing, so its pending
         // pushes no longer hold their senders' pull room.
         for st in &mut block.stripes {
@@ -4976,7 +5079,9 @@ impl BlockTable {
         let stripes = block.meta.coding.stripes;
         let n = block.meta.coding.n;
         let release_claim = std::mem::take(&mut block.body_claimed);
-        block.verify_work_id = None;
+        if let Some(work_id) = block.verify_work_id.take() {
+            self.owed_verdicts.insert(work_id);
+        }
         if !block.as_proposer {
             step.events.push(BlockEvent::Uploaded {
                 block_id,

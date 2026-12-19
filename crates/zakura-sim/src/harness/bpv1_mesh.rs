@@ -813,6 +813,7 @@ fn spawn_actor(
             .decoded_block_pool(10_000)
             .expect("the fixture's decoded allowance fits"),
         config,
+        zakura_network::zakura::BlockSyncMemory::for_tests(),
     )
     .with_body_claims(claims.clone());
     // Regtest's checkpoint list holds only genesis.

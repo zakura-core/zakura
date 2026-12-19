@@ -30,7 +30,7 @@ use super::{
         BlockConfig, BlockEvent, BlockInput, BlockOutput, BlockPhase, BlockStep, BlockTable,
         HeaderAdmissionResult, MetaEnvelope, PullPeerState, StripeJob, VerifierVerdict, WorkId,
     },
-    codec::decode_and_check_stripe,
+    codec::{decode_and_check_stripe, CoderPool, COLUMNS},
     commitment::CoinbaseBinding,
     config::{HavePacing, ZakuraBpv1Config},
     paths::PathEstimate,
@@ -53,6 +53,7 @@ use super::{
         PushPrefix, WantBitmap, WantEndReason, BPV1_CONTROL_KIND, BPV1_DATA_KIND, ZAKURA_CAP_BPV1,
     },
 };
+
 use crate::zakura::{
     transport::{framed_channel, Peer, Service},
     ServicePeerDirection, ZakuraPeerId,
@@ -62,6 +63,9 @@ use super::fuzz::chain::v6_tx;
 pub(super) use super::fuzz::chain::{
     block_of, build_v6_coinbase, build_v6_tx, committed_coinbase, regtest_nu7, regtest_nu7_at,
 };
+
+/// The coders the harness's stripe jobs share.
+static CODERS: CoderPool = CoderPool::new(1, COLUMNS);
 
 // ============================================================================
 // Identities, transactions, and ports
@@ -1142,7 +1146,7 @@ impl MachineMesh {
                     work_id,
                     block_id,
                     stripe,
-                    result: decode_and_check_stripe(&coding, &enc_id, stripe, &held)
+                    result: decode_and_check_stripe(&coding, &enc_id, stripe, &held, &CODERS)
                         .map_err(|_| ()),
                 }
             }

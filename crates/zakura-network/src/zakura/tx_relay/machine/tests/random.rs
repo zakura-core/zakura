@@ -32,8 +32,8 @@ use zakura_node_services::mempool::port::{
 
 use super::{body, script_len, Bench, SIZE};
 use crate::zakura::tx_relay::machine::{
-    peer::Hello, FanOut, Paid, PeerKey, RelayEffect, SessionId, Unreserved, Verdict, WaiterId,
-    ADVERT_DELAY, MAX_SERVES, MAX_TX_BYTES,
+    peer::Hello, FanOut, Paid, PeerKey, RelayEffect, SessionId, Unfunded, Unreserved, Verdict,
+    WaiterId, ADVERT_DELAY, MAX_SERVES, MAX_TX_BYTES,
 };
 
 /// The ids a run's peers announce.
@@ -291,6 +291,7 @@ impl Run {
             23 => self.end(),
             24 | 25 => self.served(),
             26 if self.rng.one_in(2) => self.stopped_reading(),
+            27 => self.memory_freed(),
             29..=34 => self.answer_call(near_end),
             35..=38 => self.verdict(near_end),
             39 => self.cancel(),
@@ -415,7 +416,13 @@ impl Run {
             (Peer::Honest, 5) => self.bench.undecodable(session, id),
             (Peer::Honest, 6) => {
                 // This node has no memory for the body.
-                self.bench.arrived_funded(session, id, SIZE, false);
+                let unfunded = self.unfunded();
+                self.bench.arrived_funded(session, id, SIZE, Err(unfunded));
+            }
+            (Peer::Honest, 7) => {
+                // This node has no memory for the decoded body.
+                let (body, unfunded) = (self.body(id), self.unfunded());
+                self.bench.deliver_funded(session, id, body, Err(unfunded));
             }
             (Peer::Honest, other) => {
                 let other = if other == 4 { self.any_id() } else { id };
@@ -423,6 +430,24 @@ impl Run {
                 self.bench.deliver(session, id, body);
             }
         }
+    }
+
+    /// Why the IO could not lease a body's bytes.
+    fn unfunded(&mut self) -> Unfunded {
+        if self.rng.one_in(2) {
+            Unfunded::OwnLimit
+        } else {
+            Unfunded::Contended(u64::from(SIZE))
+        }
+    }
+
+    /// A routine finds that memory freed for the bodies that waited for it.
+    fn memory_freed(&mut self) {
+        let Some(session) = self.session() else {
+            return self.tick();
+        };
+        self.note(|_| format!("{} finds memory freed", session.0));
+        self.bench.memory_freed(session);
     }
 
     /// A peer answers something it was not asked for.
@@ -810,6 +835,10 @@ impl Run {
             if !self.admitted.is_empty() && !self.stopped {
                 let admitted = std::mem::take(&mut self.admitted);
                 self.bench.add(&admitted);
+                continue;
+            }
+            if self.bench.machine.wanted().memory_wait().is_some() {
+                self.memory_freed();
                 continue;
             }
             self.note(|_| "time moves to the next deadline".to_owned());

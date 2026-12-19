@@ -68,6 +68,17 @@
 //!   outstanding requests end by their deadlines or bodies, and nothing goes
 //!   back to the core. An `Inactive` answer while the snapshot shows an
 //!   active pool waits a retry delay, so a missed restart costs one delay.
+//! - **A body short of memory waits for memory.** The IO leases a body's
+//!   bytes from `Consumer::Tx` when it arrives, and grows the lease once
+//!   the body decodes. It drops a body it can't fund unread, with no try
+//!   and no charge. When other consumers hold the memory, the id keeps its
+//!   place in line, and nobody claims it until the IO finds that
+//!   `Consumer::Tx` can lease what the body lacked. While an id waits so,
+//!   or is fetched again after it did, the IO marks `Consumer::Tx` waiting,
+//!   so the pool's rule 3 holds other consumers to their shares (`02 §5`).
+//!   A body that `Consumer::Tx`'s own cap or the peer's part refuses waits
+//!   a retry delay instead. A stopped core or a pool that is off needs no
+//!   memory.
 //! - **One attempt at a time.** A claim lasts from the reserve call until
 //!   the body's verdict, even if the session ends meanwhile, so no other
 //!   fetch of the same entry starts while the pool decides it. A verdict
@@ -281,7 +292,7 @@ use self::{
     peer::{PeerState, ReadyKey},
     reactor::{Reactor, Recorded},
     session::Submitted,
-    wanted::{Entry, WantedIds},
+    wanted::{Entry, Memory, WantedIds},
 };
 
 /// Time since a base the IO holds.
@@ -542,6 +553,18 @@ pub(crate) enum Verdict {
     NoRoom,
     /// A failure on this node.
     LocalFault(LocalFault),
+}
+
+/// Why the IO could not lease a body's bytes from `Consumer::Tx`, which
+/// holds every fetched body from its arrival (`02 §5`, `02 §7` item 7).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub(crate) enum Unfunded {
+    /// Other consumers hold the memory, and the lease lacked this many
+    /// bytes. The id waits until `Consumer::Tx` can lease them.
+    Contended(u64),
+    /// `Consumer::Tx`'s own cap, or the peer's part of it, holds the bytes.
+    /// The id waits a retry delay.
+    OwnLimit,
 }
 
 /// Why the node closes a peer's connection. Each names its row of the
@@ -1343,23 +1366,32 @@ impl RelayMachine {
         });
     }
 
-    /// A `Tx` arrived answering the request for `id`, carrying `body`.
-    pub(crate) fn tx(&mut self, session: SessionId, id: UnminedTxId, body: UnminedTx, now: Time) {
+    /// A `Tx` arrived answering the request for `id`, carrying `body`, and
+    /// the IO could lease its decoded bytes unless `funded` says why not.
+    /// See [`PeerMachine::tx`].
+    pub(crate) fn tx(
+        &mut self,
+        session: SessionId,
+        id: UnminedTxId,
+        body: UnminedTx,
+        funded: Result<(), Unfunded>,
+        now: Time,
+    ) {
         let exempt = self.exempt.contains(&session);
         self.on(session, now, |machine, shared, pool, now| {
-            machine.tx(shared, pool, id, body, exempt, now);
+            machine.tx(shared, pool, id, body, funded, exempt, now);
         });
     }
 
     /// A `Tx` for `id` with a body of `size` bytes arrived, not yet decoded,
-    /// and the IO could lease its bytes if `funded`. See
+    /// and the IO could lease its bytes unless `funded` says why not. See
     /// [`PeerMachine::tx_arrived`].
     pub(crate) fn tx_arrived(
         &mut self,
         session: SessionId,
         id: UnminedTxId,
         size: u32,
-        funded: bool,
+        funded: Result<(), Unfunded>,
         now: Time,
     ) -> bool {
         let mut read = false;
@@ -1415,6 +1447,14 @@ impl RelayMachine {
     }
 
     // Inputs from the node and the pool.
+
+    /// `session`'s routine found that memory freed for the bodies that
+    /// waited for it. See [`PeerMachine::memory_freed`].
+    pub(crate) fn memory_freed(&mut self, session: SessionId, now: Time) {
+        self.on(session, now, |machine, shared, pool, now| {
+            machine.memory_freed(shared, pool, now);
+        });
+    }
 
     /// Time passed: each session with something due by now wakes, as its
     /// routine's timer does.
@@ -1893,7 +1933,7 @@ impl RelayMachine {
                 assert!(once.insert(pending.id), "relay/one-reference-per-id");
                 let tried = entry.tried.contains(&state.peer);
                 assert!(!tried, "relay/one-try-per-peer");
-                if entry.claim.is_none() {
+                if entry.claim.is_none() && entry.memory != Memory::Waiting {
                     claimable.insert(pending.id, ready_key(entry));
                 }
             }
@@ -1928,7 +1968,16 @@ impl RelayMachine {
             assert_eq!(entry.holders, counted.unwrap_or(0), "relay/holder-count");
             let alive = entry.holders > 0 || entry.claim.is_some();
             assert!(alive, "relay/entry-held-or-claimed");
+            let unclaimed = entry.memory != Memory::Waiting || entry.claim.is_none();
+            assert!(unclaimed, "relay/memory-wait-holds-no-claim");
         }
+        let count = |memory: Memory| {
+            let entries = wanted.entries();
+            entries.filter(|(_, entry)| memory == entry.memory).count()
+        };
+        let waiting = count(Memory::Waiting);
+        let counts = (waiting + count(Memory::Refetching), waiting);
+        assert_eq!(wanted.memory_counts(), counts, "relay/memory-counts");
 
         // One attempt at a time: each attempt holds its entry's claim, and
         // each claim covers one attempt. A body awaiting its verdict has one
@@ -2070,11 +2119,14 @@ fn ready_key(entry: &Entry) -> ReadyKey {
 
 /// Files `id` in `state` if its session may claim it now, apart from timing
 /// and its own calls, and unfiles it otherwise. It may when the session
-/// holds the current entry pending and nobody claims it.
+/// holds the current entry pending, nobody claims it, and it does not wait
+/// for memory.
 fn file(state: &mut PeerState, wanted: &WantedIds, id: UnminedTxId) {
-    let claimable = wanted
-        .entry(id)
-        .filter(|entry| entry.claim.is_none() && state.pending.holds(id, entry.generation));
+    let claimable = wanted.entry(id).filter(|entry| {
+        entry.claim.is_none()
+            && entry.memory != Memory::Waiting
+            && state.pending.holds(id, entry.generation)
+    });
     match claimable {
         Some(entry) => state.pending.file(id, ready_key(entry)),
         None => state.pending.unfile(id),

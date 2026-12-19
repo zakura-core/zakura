@@ -1935,3 +1935,63 @@ async fn two_large_bodies_at_once_while_the_pool_is_slow_are_both_handed_over(
     victim.node.shutdown().await;
     Ok(())
 }
+
+/// `02 §5`: a body that finds no memory because block sync borrowed it
+/// marks `Consumer::Tx` waiting, so rule 3 holds block sync to its share.
+/// The node asks again only once the pool can fund the body, not after a
+/// retry delay, and stops waiting once the body reaches the core.
+#[tokio::test]
+async fn a_body_short_of_memory_block_sync_holds_is_asked_again_once_it_frees(
+) -> Result<(), BoxError> {
+    use crate::zakura::memory::{Consumer, ConsumerSpec, LeaseDenied, MemoryPool, PoolConfig};
+
+    let _guard = zakura_test::init();
+    // `S` is all of the budget, and each consumer's share is half of it.
+    let budget = 1 << 20;
+    let memory = MemoryPool::new(
+        PoolConfig::new(budget, 0)
+            .with_consumer(Consumer::Tx, ConsumerSpec::bulk(0, budget, 1))
+            .with_consumer(Consumer::BlockSync, ConsumerSpec::bulk(0, budget, 1)),
+    );
+    let waiting = || memory.snapshot().consumers[Consumer::Tx.index()].waiting;
+    let mut block_sync = memory
+        .try_acquire(Consumer::BlockSync, None, budget)
+        .expect("block sync may borrow all of `S`");
+
+    let tx = transaction();
+    let pool = TestPool::new(Held::default());
+    let victim =
+        RelayNode::spawn_funded(150, Some(pool), cools(), memory.clone(), |builder| builder)
+            .await?;
+    let pool = victim.pool.as_ref().expect("the node runs tx-relay");
+    let mut peer = RawRelay::connect(&victim, 1_150).await?;
+    peer.start().await?;
+    peer.send(&TxRelayMessage::Have(vec![entry(&tx)])).await?;
+    peer.asked(id(&tx)).await?;
+    peer.send(&answer(&tx)).await?;
+    await_until("the unfunded body marks Tx waiting", NET, waiting).await?;
+    peer.not_asked(id(&tx)).await?;
+
+    // Block sync returns bytes for the body. It stays above its share, so
+    // rule 3 keeps it from borrowing them back while Tx waits.
+    block_sync.shrink_by(2 * tx.transaction.transaction().retained_memory_size_bytes());
+    assert_eq!(
+        memory.try_acquire(Consumer::BlockSync, None, 1).err(),
+        Some(LeaseDenied::BelowShareWaiting)
+    );
+    peer.asked(id(&tx)).await?;
+    peer.send(&answer(&tx)).await?;
+    await_until("the funded body reaches the pool", NET, || {
+        pool.received().contains(&id(&tx))
+    })
+    .await?;
+    await_until("Tx stops waiting", NET, || !waiting()).await?;
+    assert!(
+        !peer.is_closed(),
+        "a body this node had no memory for is no fault"
+    );
+
+    peer.shutdown().await;
+    victim.node.shutdown().await;
+    Ok(())
+}

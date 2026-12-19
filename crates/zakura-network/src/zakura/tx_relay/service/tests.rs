@@ -171,6 +171,7 @@ fn wiring_with(
             short_id_key: 7,
         }),
         sessions: HashMap::default(),
+        tx_wait: None,
     };
     let wiring = Wiring {
         node: Arc::new(Mutex::new(node)),
@@ -731,8 +732,8 @@ async fn a_body_holds_its_tx_lease_from_arrival_until_the_core_ends_it() {
 /// `mem-7`: a decoded body can hold several times its wire bytes, so its
 /// lease grows to cover the decoded size before the core holds the body,
 /// and the core learns the lease's new size with the submission. A
-/// `Consumer::Tx` with no room for the growth drops the body with a
-/// `NoRoom` verdict, which charges no one.
+/// `Consumer::Tx` whose own cap has no room for the growth drops the body,
+/// which charges no one and marks `Consumer::Tx` waiting for nothing.
 #[tokio::test]
 async fn a_decoded_body_is_leased_before_the_core_holds_it() {
     use crate::zakura::memory::{ConsumerSpec, PoolConfig};
@@ -778,13 +779,11 @@ async fn a_decoded_body_is_leased_before_the_core_holds_it() {
                 matches!(command, PoolCommand::Released(ReservationId(1))),
                 "the body is dropped with its reservation"
             );
-            tokio::time::timeout(
-                Duration::from_secs(5),
-                apply_calls(&mut session, |r| matches!(r, PoolResult::Verdict { .. })),
-            )
-            .await
-            .expect("the verdict reaches the routine promptly");
             assert_eq!(session.cause.get(), None, "a full pool charges no one");
+            assert!(
+                !memory_pool.snapshot().consumers[Consumer::Tx.index()].waiting,
+                "its own cap marks `Consumer::Tx` waiting for nothing"
+            );
             assert_eq!(
                 tx_leased(&memory_pool),
                 u64::from(size),
@@ -963,6 +962,10 @@ async fn a_peer_holds_at_most_its_part_of_tx_memory() {
     assert_eq!(full.cause.get(), None, "the peer is not faulted");
     assert!(!full.routine.machine.state.requests.contains_key(&id_a));
     assert_eq!(tx_leased(&memory_pool), 0);
+    assert!(
+        !memory_pool.snapshot().consumers[Consumer::Tx.index()].waiting,
+        "the peer's part marks `Consumer::Tx` waiting for nothing"
+    );
     assert!(matches!(
         next_command(&mut inbox).await,
         PoolCommand::Released(ReservationId(1))
@@ -988,6 +991,94 @@ async fn a_peer_holds_at_most_its_part_of_tx_memory() {
     let decoded = tx_b.transaction().retained_memory_size_bytes();
     assert_eq!(reservation.tx_lease_bytes(), Some(decoded));
     assert_eq!(tx_leased(&memory_pool), decoded);
+}
+
+/// `02 §5`: a body that finds no memory because block sync holds it, at its
+/// arrival or once decoded, marks `Consumer::Tx` waiting, so rule 3 holds
+/// block sync to its share. Its id waits for the pool, not a retry delay:
+/// the routine's check for the bytes resolves only once block sync returns
+/// them. The refetched body reaches the core, and `Consumer::Tx` stops
+/// waiting.
+#[tokio::test]
+async fn a_body_short_of_contended_memory_marks_tx_waiting_until_its_refetch_is_funded() {
+    use crate::zakura::memory::{ConsumerSpec, LeaseDenied, PoolConfig};
+
+    let tx = transactions(1).remove(0).transaction;
+    let (id, size) = (tx.id(), u32::try_from(tx.size()).expect("fits u32"));
+    let decoded = tx.transaction().retained_memory_size_bytes();
+    // `S` is all of the budget, and each consumer's share is half of it.
+    let budget = 1 << 20;
+    // `S` has no room for the body at its arrival, or room for its wire
+    // bytes but not its decoded ones.
+    for room in [0, u64::from(size)] {
+        let memory_pool = MemoryPool::new(
+            PoolConfig::new(budget, 0)
+                .with_consumer(Consumer::Tx, ConsumerSpec::bulk(0, budget, 1))
+                .with_consumer(Consumer::BlockSync, ConsumerSpec::bulk(0, budget, 1)),
+        );
+        let waiting = || memory_pool.snapshot().consumers[Consumer::Tx.index()].waiting;
+        let mut block_sync = memory_pool
+            .try_acquire(Consumer::BlockSync, None, budget - room)
+            .expect("block sync may borrow `S`");
+        let (handle, mut inbox) = pool_port();
+        publish(&inbox, Vec::new(), Vec::new());
+        let (wiring, _handed) = wiring_with(handle, memory_pool.clone());
+        let mut session = Session::open(&wiring);
+        session.deliver(hello()).await;
+        session
+            .deliver(TxRelayMessage::Have(vec![(id, size, Amount::zero())]))
+            .await;
+        let _hold = grant(&mut session, &mut inbox, id, 1).await;
+        session
+            .deliver(TxRelayMessage::Tx {
+                id,
+                body: wire(&tx),
+            })
+            .await;
+        assert!(matches!(
+            next_command(&mut inbox).await,
+            PoolCommand::Released(ReservationId(1))
+        ));
+        assert_eq!(session.cause.get(), None, "room {room}: no one is charged");
+        assert!(waiting(), "room {room}: contention marks Tx waiting");
+        let need = if room == 0 {
+            u64::from(size)
+        } else {
+            decoded - u64::from(size)
+        };
+        assert_eq!(session.routine.next_wake().1, Some(need), "room {room}");
+
+        // Block sync returns the bytes and stays above its share, so rule 3
+        // keeps it from borrowing them back. Only then does the check find
+        // them.
+        let mut freed = Box::pin(tx_memory(&memory_pool, need));
+        assert!(futures::poll!(freed.as_mut()).is_pending(), "room {room}");
+        block_sync.shrink_by(2 * decoded);
+        assert_eq!(
+            memory_pool.try_acquire(Consumer::BlockSync, None, 1).err(),
+            Some(LeaseDenied::BelowShareWaiting),
+            "room {room}"
+        );
+        tokio::time::timeout(Duration::from_secs(5), freed)
+            .await
+            .expect("the release wakes the check");
+
+        // The routine fetches the id again, and the funded body reaches the
+        // core.
+        session.routine.memory_freed();
+        let _hold = grant(&mut session, &mut inbox, id, 2).await;
+        session
+            .deliver(TxRelayMessage::Tx {
+                id,
+                body: wire(&tx),
+            })
+            .await;
+        let PoolCommand::Submit { reservation, .. } = next_command(&mut inbox).await else {
+            panic!("room {room}: the refetched body is submitted");
+        };
+        assert_eq!(reservation.tx_lease_bytes(), Some(decoded));
+        assert!(!waiting(), "room {room}: a funded refetch ends the wait");
+    }
 }
 
 /// Sessions on a real connection. The simulator has no local QUIC endpoint.

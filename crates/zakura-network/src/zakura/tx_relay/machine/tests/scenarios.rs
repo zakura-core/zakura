@@ -13,10 +13,10 @@ use crate::zakura::tx_relay::machine::{
     peer::Hello,
     reactor::Recorded,
     session::{Timer, Timers},
-    CloseReason, FanOut, Paid, PeerKey, RelayEffect, SessionId, Unreserved, Verdict, Violation,
-    ADVERT_DELAY, BASE_COOLDOWN, HAVE_RETRY, INITIAL_WINDOW, MAX_COOLDOWN, MAX_COOLDOWN_PEERS,
-    MAX_SERVES, MAX_TX_BYTES, NO_ROOM_FIRST, PARK_COOLDOWN, PENDING_CAP, PENDING_PER_PEER,
-    RANK_INTERVAL, RETRY_FIRST, TRIED_PER_ENTRY,
+    CloseReason, FanOut, Paid, PeerKey, RelayEffect, SessionId, Unfunded, Unreserved, Verdict,
+    Violation, ADVERT_DELAY, BASE_COOLDOWN, HAVE_RETRY, INITIAL_WINDOW, MAX_COOLDOWN,
+    MAX_COOLDOWN_PEERS, MAX_SERVES, MAX_TX_BYTES, NO_ROOM_FIRST, PARK_COOLDOWN, PENDING_CAP,
+    PENDING_PER_PEER, RANK_INTERVAL, RETRY_FIRST, TRIED_PER_ENTRY,
 };
 
 /// A millisecond.
@@ -191,7 +191,9 @@ fn a_peer_that_tried_an_id_is_not_asked_again_while_another_has_not() {
             }
             Cancelled => bench.cancel(bench.tracker.requests[0]),
             Unfunded => {
-                assert!(!bench.arrived_funded(first, id, SIZE, false));
+                // `End::Unfunded` hides the machine's `Unfunded` here.
+                let own_limit = super::super::Unfunded::OwnLimit;
+                assert!(!bench.arrived_funded(first, id, SIZE, Err(own_limit)));
                 assert!(bench.closes().is_empty(), "the peer did nothing wrong");
             }
             NoRoom => {}
@@ -208,6 +210,91 @@ fn a_peer_that_tried_an_id_is_not_asked_again_while_another_has_not() {
             second
         };
         assert_eq!(bench.asked(), vec![(next, id)], "{end:?}");
+    }
+}
+
+/// `02 §5`: a body short of memory that other consumers hold, at its
+/// arrival or once decoded, leaves its id waiting for memory, not for a
+/// retry delay: time alone never asks again. Once memory frees, the same
+/// peer is asked again, since this node's memory is no try. The table
+/// counts the id short of memory, which marks `Consumer::Tx` waiting, until
+/// its body goes to the pool. A body that the consumer's own limit refuses
+/// waits a retry delay and counts nothing.
+#[test]
+fn an_id_short_of_contended_memory_waits_for_memory_not_time() {
+    for (decoded, unfunded) in [
+        (false, Unfunded::Contended(u64::from(SIZE))),
+        (true, Unfunded::Contended(7)),
+        (false, Unfunded::OwnLimit),
+        (true, Unfunded::OwnLimit),
+    ] {
+        let case = format!("decoded {decoded}, {unfunded:?}");
+        let mut bench = Bench::new();
+        let id = bench.id(0);
+        let session = bench.join(1);
+        bench.have(session, &[id]);
+        bench.fetch(session, id);
+        if decoded {
+            assert!(bench.deliver_funded(session, id, bench.tx(0), Err(unfunded)));
+        } else {
+            assert!(!bench.arrived_funded(session, id, SIZE, Err(unfunded)));
+        }
+        assert!(
+            bench.submitted().is_none(),
+            "{case}: nothing reaches the pool"
+        );
+        assert!(
+            bench.closes().is_empty(),
+            "{case}: the peer did nothing wrong"
+        );
+        let wanted = bench.machine.wanted();
+        let Unfunded::Contended(need) = unfunded else {
+            assert!(!wanted.short_of_memory(), "{case}");
+            while bench.calls().is_empty() {
+                assert!(bench.next(), "{case}: a retry delay asks again");
+            }
+            continue;
+        };
+        assert!(wanted.short_of_memory(), "{case}");
+        assert_eq!(wanted.memory_wait(), Some(need), "{case}");
+
+        bench.tick(60 * RETRY_FIRST);
+        assert!(bench.calls().is_empty(), "{case}: time alone asks nothing");
+        bench.memory_freed(session);
+        let wanted = bench.machine.wanted();
+        assert_eq!(wanted.memory_wait(), None, "{case}");
+        assert!(
+            wanted.short_of_memory(),
+            "{case}: the refetch is still short"
+        );
+        bench.fetch(session, id);
+        assert!(bench.deliver(session, id, bench.tx(0)));
+        assert!(bench.submitted().is_some(), "{case}");
+        let wanted = bench.machine.wanted();
+        assert!(
+            !wanted.short_of_memory(),
+            "{case}: a submitted body ends it"
+        );
+    }
+}
+
+/// A pool that turns off is asked for nothing, so an id that waits for
+/// memory stops counting short of it, and is asked for again once the pool
+/// turns on.
+#[test]
+fn a_pool_that_turns_off_ends_the_memory_wait() {
+    let mut bench = Bench::new();
+    let id = bench.id(0);
+    let session = bench.join(1);
+    bench.have(session, &[id]);
+    bench.fetch(session, id);
+    assert!(!bench.arrived_funded(session, id, SIZE, Err(Unfunded::Contended(1))));
+    assert!(bench.machine.wanted().short_of_memory());
+    bench.turn_off();
+    assert!(!bench.machine.wanted().short_of_memory());
+    bench.turn_on();
+    while bench.calls().is_empty() {
+        assert!(bench.next(), "the id is asked about again");
     }
 }
 
